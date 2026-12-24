@@ -25,7 +25,7 @@
 
     subGroups = {
       "" = [ "frontend" ];
-      database = [ "cache" "web" ];
+      database = [ "cache" "visitor" "web" ];
       email = [ "smtp" "from" ];
       eval = [ "cache" ];
       log = [ "level" ];

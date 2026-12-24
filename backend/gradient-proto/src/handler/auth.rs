@@ -11,7 +11,7 @@ use gradient_scheduler::connection_failures::ConnectionDirection;
 use gradient_types::ids::ProjectId;
 use gradient_types::{RuntimeConfig, SecretString};
 use sea_orm::sea_query::SimpleExpr;
-use sea_orm::{ColumnTrait, DbErr, EntityTrait, QueryFilter};
+use sea_orm::{ColumnTrait, ConnectionTrait, DbErr, EntityTrait, QueryFilter};
 use std::collections::HashSet;
 use std::sync::{Arc, LazyLock};
 use tokio::sync::Semaphore;
@@ -90,7 +90,7 @@ fn dial_url_sql_condition_for_connection_direction(
 }
 
 async fn load_active_team_worker_by_worker_id_and_connection_direction(
-    db: &WorkerDb,
+    db: &impl ConnectionTrait,
     worker_id: &str,
     direction: ConnectionDirection,
 ) -> Result<Option<team_worker::Model>, DbErr> {
@@ -108,7 +108,7 @@ async fn load_active_team_worker_by_worker_id_and_connection_direction(
 }
 
 async fn lookup_registered_peers(
-    db: &WorkerDb,
+    db: &impl ConnectionTrait,
     worker_id: &str,
 ) -> Result<Vec<(String, String)>, DbErr> {
     use worker_registration::{Column, Entity};
@@ -134,7 +134,7 @@ pub(super) struct TeamWorkerChallenge {
 }
 
 async fn lookup_team_worker_challenge(
-    db: &WorkerDb,
+    db: &impl ConnectionTrait,
     worker_id: &str,
 ) -> Result<Option<TeamWorkerChallenge>, DbErr> {
     let Some(worker) = load_active_team_worker_by_worker_id_and_connection_direction(
@@ -161,7 +161,7 @@ async fn lookup_team_worker_challenge(
 }
 
 pub(super) async fn load_inbound_worker_challenge(
-    db: &WorkerDb,
+    db: &impl ConnectionTrait,
     worker_id: &str,
 ) -> Result<(Option<TeamWorkerChallenge>, Vec<(String, String)>), DbErr> {
     match lookup_team_worker_challenge(db, worker_id).await? {
@@ -188,6 +188,8 @@ pub(super) struct CheckedWorkerTokens {
     pub proven_peer_token_hashes: Vec<(String, String)>,
     pub failed_peers: Vec<FailedPeer>,
 }
+
+pub(super) static WORKER_CHALLENGE_LOOKUP_SEMAPHORE: Semaphore = Semaphore::const_new(2);
 
 static WORKER_TOKEN_CHECK_SEMAPHORE: LazyLock<Arc<Semaphore>> = LazyLock::new(|| {
     Arc::new(Semaphore::new(

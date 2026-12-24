@@ -84,6 +84,34 @@ async fn a_cache_narinfo_shows_only_the_content_variant_that_cache_serves() {
 }
 
 #[tokio::test]
+async fn narinfo_requests_read_only_through_the_visitor_pool() {
+    use gradient_fixtures::store_path_content_variants::{
+        SHARED, two_variants_of_one_hash_and_one_untrusted_hash,
+    };
+
+    let readers = two_variants_of_one_hash_and_one_untrusted_hash().await;
+    readers
+        .db
+        .execute("UPDATE cache SET public = true, active = true")
+        .await;
+    let web_db = gradient_fixtures::mock::empty_db();
+    let state = TestState::new()
+        .web_db(web_db.clone())
+        .visitor_db(readers.db.connection())
+        .build();
+    let server = TestServer::new(create_router(state).expect("router"));
+    let cache = readers.cache_two.into_inner().simple();
+
+    server
+        .get(&format!("/cache/cache-{cache}/{SHARED}.narinfo"))
+        .await
+        .assert_status_ok();
+    assert!(web_db.into_transaction_log().is_empty());
+    drop(server);
+    readers.db.finish().await;
+}
+
+#[tokio::test]
 async fn narinfo_omits_file_hash_and_size_when_unknown() {
     use gradient_fixtures::store_path_content_variants::{
         SHARED, two_variants_of_one_hash_and_one_untrusted_hash,

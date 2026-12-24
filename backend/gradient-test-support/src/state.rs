@@ -31,6 +31,7 @@ pub struct TestState {
     web_db: DatabaseConnection,
     cache_db: DatabaseConnection,
     worker_db: DatabaseConnection,
+    visitor_db: Option<DatabaseConnection>,
     nar_storage: Option<NarStore>,
     log_storage: Arc<dyn LogStorage>,
     email: Arc<dyn EmailSender>,
@@ -47,6 +48,7 @@ impl Default for TestState {
             web_db: empty_db(),
             cache_db: empty_db(),
             worker_db: empty_db(),
+            visitor_db: None,
             nar_storage: None,
             log_storage: Arc::new(NoopLogStorage),
             email: Arc::new(InMemoryEmailSender::new()),
@@ -74,6 +76,11 @@ impl TestState {
 
     pub fn worker_db(mut self, db: DatabaseConnection) -> Self {
         self.worker_db = db;
+        self
+    }
+
+    pub fn visitor_db(mut self, db: DatabaseConnection) -> Self {
+        self.visitor_db = Some(db);
         self
     }
 
@@ -148,6 +155,7 @@ impl TestState {
             gradient_core::build_http_client_for_user_supplied_urls_from_runtime_config_and_set_as_process_git_client(&config)
                 .expect("build test HTTP client for user-supplied URLs");
         Arc::new(ServerState {
+            visitor_db: WebDb::new(self.visitor_db.unwrap_or_else(|| self.web_db.clone())),
             web_db: WebDb::new(self.web_db),
             cache_db: CacheDb::new(self.cache_db),
             worker_db: WorkerDb::new(self.worker_db),
@@ -210,5 +218,8 @@ impl TestState {
 }
 
 pub fn test_state(worker_db: DatabaseConnection) -> Arc<ServerState> {
-    TestState::new().worker_db(worker_db).build()
+    TestState::new()
+        .visitor_db(worker_db.clone())
+        .worker_db(worker_db)
+        .build()
 }

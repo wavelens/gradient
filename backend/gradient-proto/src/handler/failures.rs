@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-use gradient_db::WorkerDb;
+use gradient_db::WebDb;
 use gradient_scheduler::connection_failures::{ConnectionDirection, ConnectionFailures};
 use gradient_wire::session::handshake::Rejected;
 
@@ -13,7 +13,7 @@ fn rejection_reason(code: u16, reason: &str) -> String {
 }
 
 pub(super) async fn record_inbound(
-    db: &WorkerDb,
+    db: &WebDb,
     failures: &ConnectionFailures,
     rejected: &Rejected,
     before_auth: bool,
@@ -41,7 +41,7 @@ pub(super) fn record_dialed(failures: &ConnectionFailures, worker_id: &str, erro
     failures.record(worker_id, ConnectionDirection::Outbound, false, reason);
 }
 
-async fn is_registered(db: &WorkerDb, worker_id: &str) -> bool {
+async fn is_registered(db: &WebDb, worker_id: &str) -> bool {
     gradient_db::worker_registrations::by_worker_id(db, worker_id)
         .await
         .is_ok_and(|registration| registration.is_some())
@@ -81,7 +81,7 @@ mod tests {
         let state = gradient_test_support::prelude::test_state(db);
         let failures = ConnectionFailures::default();
 
-        record_inbound(&state.worker_db, &failures, &rejected("intruder"), true).await;
+        record_inbound(&state.visitor_db, &failures, &rejected("intruder"), true).await;
 
         assert_eq!(failures.last("intruder"), None);
     }
@@ -92,7 +92,7 @@ mod tests {
             gradient_test_support::prelude::test_state(registered_worker().into_connection());
         let failures = ConnectionFailures::default();
 
-        record_inbound(&state.worker_db, &failures, &rejected("w1"), true).await;
+        record_inbound(&state.visitor_db, &failures, &rejected("w1"), true).await;
 
         let failure = failures.last("w1").expect("recorded");
         assert_eq!(failure.reason, "401 unknown worker id or wrong token");

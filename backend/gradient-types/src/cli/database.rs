@@ -18,8 +18,9 @@ pub struct DatabaseArgs {
 
     /// Maximum connections of the scheduler and worker pool. Server processes each open up to
     /// the sum of {option}`services.gradient.database.maxConnections`,
-    /// {option}`services.gradient.database.cache.maxConnections` and
-    /// {option}`services.gradient.database.web.maxConnections`. PostgreSQL's `max_connections`
+    /// {option}`services.gradient.database.cache.maxConnections`,
+    /// {option}`services.gradient.database.web.maxConnections` and
+    /// {option}`services.gradient.database.visitor.maxConnections`. PostgreSQL's `max_connections`
     /// must accommodate that sum. The scheduler opens 2 more connections in a separate pool
     /// for refreshing waiting evaluations. `max_connections` must also accommodate them.
     #[arg(default_value = "16")]
@@ -45,4 +46,14 @@ pub struct DatabaseArgs {
     /// Minimum connections kept open in the HTTP API pool.
     #[arg(default_value_t = 1)]
     pub web_min_connections: u32,
+
+    /// Maximum number of connections in the pool for binary cache requests, HTTP channel requests,
+    /// and records of refused worker connections. These requests use this separate pool, so they
+    /// don't block the web interface. Queries in this pool can take up to 10 seconds.
+    #[arg(default_value = "8")]
+    pub visitor_max_connections: NonZeroU32,
+
+    /// Minimum connections kept open in the pool for binary cache and channel requests.
+    #[arg(default_value_t = 1)]
+    pub visitor_min_connections: u32,
 }

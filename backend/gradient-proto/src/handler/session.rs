@@ -27,7 +27,9 @@ use gradient_wire::session::handshake::{HandshakeResult, Rejected};
 use gradient_wire::traits::{AuthOutcome, PeerAuthority};
 
 use super::SessionHandles;
-use super::auth::{check_worker_tokens, load_inbound_worker_challenge};
+use super::auth::{
+    WORKER_CHALLENGE_LOOKUP_SEMAPHORE, check_worker_tokens, load_inbound_worker_challenge,
+};
 use super::dialed::DialedWorkerAuthority;
 use super::failures::{record_dialed, record_inbound};
 use super::session_actor::SessionArgs;
@@ -128,7 +130,7 @@ impl ProtoSession<Opening> {
         {
             let before_auth = !authority.proved_any_token();
             let failures = &self.scheduler.connection_failures;
-            record_inbound(&self.handles.db.worker_db, failures, rejected, before_auth).await;
+            record_inbound(&self.handles.visitor_db, failures, rejected, before_auth).await;
         }
 
         Ok((outcome?, authority.into_proof()))
@@ -188,6 +190,7 @@ impl PeerAuthority for ServerAuthority {
     type Challenge = Vec<(String, String)>;
 
     async fn challenge(&self, claimed: &str) -> Result<(Vec<(String, String)>, Vec<String>)> {
+        let _permit = WORKER_CHALLENGE_LOOKUP_SEMAPHORE.acquire().await?;
         let (_, registered_peers) = load_inbound_worker_challenge(&self.db, claimed).await?;
         let names = registered_peers.iter().map(|(id, _)| id.clone()).collect();
         Ok((registered_peers, names))
@@ -663,6 +666,7 @@ mod authority_tests {
         insert_registration(&db, None).await;
         let state = gradient_test_support::state::TestState::new()
             .worker_db(db.connection())
+            .visitor_db(db.connection())
             .config(|config| config.proto.discoverable = true)
             .build();
         let session = |socket| {

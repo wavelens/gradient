@@ -11,7 +11,7 @@ BACKEND = pathlib.Path(__file__).resolve().parents[2] / "backend"
 
 SERVER_SUB_GROUPS = {
     "": ["frontend"],
-    "database": ["cache", "web"],
+    "database": ["cache", "visitor", "web"],
     "email": ["smtp", "from"],
     "eval": ["cache"],
     "log": ["level"],

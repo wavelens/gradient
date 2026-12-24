@@ -7,6 +7,7 @@
 //! Nothing below this facade may name `AppState`. Lower layers are taking the projected
 //! [`StorageCtx`], [`DbContext`] and [`CiContext`] slices.
 
+use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -41,7 +42,7 @@ use crate::ServerExtensions;
 use crate::login_provider::LoginMethods;
 use crate::upstream::UpstreamQueryLimits;
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct InstanceMemory {
     pub db: DbMemory,
     pub last_used_stamps: Arc<Debounce<Uuid>>,
@@ -70,13 +71,17 @@ pub struct InstanceMemory {
     pub verified_drv_cache: Arc<VerifiedDerivationCache>,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct AppState {
     pub worker_db: WorkerDb,
     pub web_db: WebDb,
     /// A dedicated pool is keeping a large evaluation's prefetch storm from exhausting
     /// [`Self::worker_db`] and stalling the scheduler.
     pub cache_db: CacheDb,
+    /// Database connections for requests to the binary cache and to channels over HTTP and for
+    /// records of refused worker connections. Many of these requests can't keep [`Self::web_db`] or
+    /// [`Self::worker_db`] busy.
+    pub visitor_db: WebDb,
     pub config: Arc<RuntimeConfig>,
     pub log_storage: Arc<dyn LogStorage>,
     pub email: Arc<dyn EmailSender>,
@@ -123,6 +128,11 @@ pub fn eval_member_thunks() -> Arc<EvalMemberThunks> {
     Arc::new(MemberSums::new(EVAL_PROGRESS_TTL))
 }
 
+pub fn cache_query_tasks(max_connections: NonZeroU32) -> Arc<Semaphore> {
+    let connections = usize::try_from(max_connections.get()).unwrap_or(32);
+    Arc::new(Semaphore::new(connections.saturating_mul(2)))
+}
+
 pub fn build_status_counts() -> Arc<BuildStatusCountsCache> {
     Arc::new(Latest::new(Duration::from_secs(600)))
 }
@@ -134,6 +144,20 @@ pub fn flake_nix_presence() -> Arc<FlakeNixAnswerCache> {
 }
 
 impl AppState {
+    pub fn with_visitor_pool(&self) -> Arc<Self> {
+        let connections = self.visitor_db.inner().clone();
+        Arc::new(Self {
+            worker_db: WorkerDb::new(connections.clone()),
+            web_db: self.visitor_db.clone(),
+            cache_db: CacheDb::new(connections),
+            memory: InstanceMemory {
+                cache_query_tasks: cache_query_tasks(self.config.database.visitor_max_connections),
+                ..self.memory.clone()
+            },
+            ..self.clone()
+        })
+    }
+
     pub fn storage(&self) -> StorageCtx {
         StorageCtx {
             nar_storage: self.nar_storage.clone(),
@@ -200,6 +224,8 @@ mod tests {
 
     use gradient_entity::ids::ProjectId;
     use gradient_entity::{EXAMPLE_ORIGINAL_HASH, EXAMPLE_STORED_HASH, RotatedHashMapping};
+    use gradient_fixtures::mock::{empty_db, exec_ok, mock_db};
+    use sea_orm::ConnectionTrait;
 
     #[tokio::test]
     async fn the_server_mapping_reaches_the_database_context() {
@@ -211,5 +237,39 @@ mod tests {
             mapper.outbound_text(EXAMPLE_STORED_HASH).unwrap(),
             EXAMPLE_ORIGINAL_HASH
         );
+    }
+
+    #[tokio::test]
+    async fn visitor_state_uses_visitor_pool_and_cache_limit() {
+        let visitors = mock_db()
+            .append_exec_results(vec![exec_ok(); 3])
+            .into_connection();
+        let others = empty_db();
+        let state = gradient_test_support::state::TestState::new()
+            .web_db(others.clone())
+            .worker_db(others.clone())
+            .cache_db(others.clone())
+            .visitor_db(visitors.clone())
+            .build();
+        let for_visitors = state.with_visitor_pool();
+
+        let query = "SELECT 1";
+        for_visitors.web_db.execute_unprepared(query).await.unwrap();
+        for_visitors
+            .worker_db
+            .execute_unprepared(query)
+            .await
+            .unwrap();
+        for_visitors
+            .cache_db
+            .execute_unprepared(query)
+            .await
+            .unwrap();
+        assert_eq!(visitors.into_transaction_log().len(), 3);
+        assert!(others.into_transaction_log().is_empty());
+        assert!(!Arc::ptr_eq(
+            &state.memory.cache_query_tasks,
+            &for_visitors.memory.cache_query_tasks
+        ));
     }
 }

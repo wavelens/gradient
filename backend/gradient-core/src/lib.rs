@@ -32,7 +32,7 @@ use gradient_db::server_instance::{
 };
 use gradient_db::{
     CacheDb, DbMemory, Wakeups, WebDb, WorkerDb,
-    connection::{connect_cache_db, connect_db, connect_web_db},
+    connection::{connect_cache_db, connect_db, connect_visitor_db, connect_web_db},
 };
 use gradient_entity::StorePathMapping;
 use gradient_entity::server_instance::{Column as CServerInstance, Entity as EServerInstance};
@@ -67,6 +67,8 @@ pub enum InitError {
     WebDatabase(#[source] anyhow::Error),
     #[error("cache database pool failed: {0}")]
     CacheDatabase(#[source] anyhow::Error),
+    #[error("Database pool for visitors failed: {0}")]
+    VisitorDatabase(#[source] anyhow::Error),
     #[error("failed to load state configuration: {0}")]
     StateLoad(String),
     #[error("log storage init failed: {0}")]
@@ -440,6 +442,9 @@ pub async fn init_state(
     let cache_db = connect_cache_db(&cli)
         .await
         .map_err(InitError::CacheDatabase)?;
+    let visitor_db = connect_visitor_db(&cli)
+        .await
+        .map_err(InitError::VisitorDatabase)?;
 
     let shutdown = Shutdown::new();
     let host_name = read_host_name();
@@ -516,9 +521,7 @@ pub async fn init_state(
         config.cache.upstream_query_concurrency.get(),
         config.cache.upstream_http2_query_concurrency.get(),
     ));
-    let cache_query_tasks = usize::try_from(config.database.cache_max_connections.get())
-        .unwrap_or(32)
-        .saturating_mul(2);
+    let cache_query_tasks = state_root::cache_query_tasks(config.database.cache_max_connections);
     let nar_downloads = config.nar.max_concurrent_downloads.get();
     let upload_limits = gradient_storage::admission::Limits {
         concurrency: config.upload.concurrency.get(),
@@ -529,6 +532,7 @@ pub async fn init_state(
         worker_db: WorkerDb::new(db),
         web_db: WebDb::new(web_db),
         cache_db: CacheDb::new(cache_db),
+        visitor_db: WebDb::new(visitor_db),
         config,
         log_storage,
         email,
@@ -560,10 +564,7 @@ pub async fn init_state(
             manifest_state: Default::default(),
             pending_credentials: Default::default(),
             upstream_query,
-            cache_query_tasks: Arc::new(tokio::sync::Semaphore::new(cache_query_tasks)),
-            cache_client_query_permits: Arc::new(tokio::sync::Semaphore::new(
-                cache_query_tasks.div_ceil(2),
-            )),
+            cache_query_tasks,
             nar_downloads: Arc::new(tokio::sync::Semaphore::new(nar_downloads)),
             cache_nar_downloads: Arc::new(tokio::sync::Semaphore::new(nar_downloads.div_ceil(2))),
             file_downloads: Arc::new(DownloadLimit::new(64)),

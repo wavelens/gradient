@@ -173,6 +173,7 @@ GitHub can send the browser to `/admin/git-host-connections` after installation 
 
 ### Open Connections and Events
 
+- Binary cache and channel requests use their own database connections. The new options `database.visitor.maxConnections` (default 8) and `database.visitor.minConnections` set that count. PostgreSQL needs to allow 8 more connections per server instance. Queries on such requests can take up to 10 seconds.
 - Live streams, terminals, gRPC store calls and SSH sessions stay open during short database outages. Access checks repeat for two minutes. After that, connections close. WebSocket clients receive close code `1013` instead of `1008`.
 - Events `cache.nar.fetched` and `cache.narinfo.served` no longer appear in the event stream. Download counts remain in the cache statistics.
 

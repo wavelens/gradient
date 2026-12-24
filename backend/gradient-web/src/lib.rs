@@ -561,6 +561,7 @@ pub fn create_router_with_scheduler(
     }
 
     let http = &state.config.http;
+    let visitor_state = state.with_visitor_pool();
     let nar_cache_limit = || {
         rate_limit(
             Duration::from_secs(1) / http.cache_requests_per_second.get(),
@@ -573,12 +574,12 @@ pub fn create_router_with_scheduler(
     let cache_routes = cache_routes
         .merge(
             cache_metadata_routes.route_layer(middleware::from_fn_with_state(
-                Arc::clone(&state),
+                Arc::clone(&visitor_state),
                 binary_cache_browser_redirect::redirect_browser_to_cache_frontend_page,
             )),
         )
         .merge(narinfo_routes.route_layer(middleware::from_fn_with_state(
-            Arc::clone(&state),
+            Arc::clone(&visitor_state),
             binary_cache_browser_redirect::redirect_browser_to_cached_store_path_page,
         )))
         .route_layer(GovernorLayer::new(nar_cache_limit()?));
@@ -589,7 +590,7 @@ pub fn create_router_with_scheduler(
     let cache_inspect = cache_inspect
         .merge(
             cache_nar_file_listing_route.route_layer(middleware::from_fn_with_state(
-                Arc::clone(&state),
+                Arc::clone(&visitor_state),
                 binary_cache_browser_redirect::redirect_browser_from_nar_listing_to_store_path_page,
             )),
         )
@@ -615,7 +616,7 @@ pub fn create_router_with_scheduler(
     let (cache_proto_route, _) = routes::cache_proto_route().split_for_parts();
     let cache_proto_route = cache_proto_route
         .route_layer(middleware::from_fn_with_state(
-            Arc::clone(&state),
+            Arc::clone(&visitor_state),
             authorization::authorize_optional,
         ))
         .route_layer(GovernorLayer::new(nar_cache_limit()?))
@@ -630,12 +631,14 @@ pub fn create_router_with_scheduler(
         ))
         .route_layer(GovernorLayer::new(nar_cache_limit()?));
 
-    app = app
-        .merge(cache_routes)
-        .merge(cache_inspect)
-        .merge(cache_log)
-        .merge(cache_proto_route)
-        .merge(channel_routes);
+    app = app.merge(
+        cache_routes
+            .merge(cache_inspect)
+            .merge(cache_log)
+            .merge(cache_proto_route)
+            .merge(channel_routes)
+            .with_state(visitor_state),
+    );
 
     if let Some(scim) = &state.config.scim {
         let token = authorization::ScimBearerTokenSha256Digest::load(&scim.token_file)

@@ -9,7 +9,7 @@ use std::sync::Arc;
 use gradient_core::upstream::UpstreamQueryLimits;
 use gradient_core::{EvalMemberThunks, ServerState, WorkerJobPolicy};
 use gradient_db::metrics::cache_traffic::CacheTraffic;
-use gradient_db::{CacheDb, DbContext};
+use gradient_db::{CacheDb, DbContext, WebDb};
 use gradient_graph::Graph;
 use gradient_graph::read_derivation_from_trusted_nar::VerifiedDerivationCache;
 use gradient_storage::admission::UploadAdmission;
@@ -21,6 +21,7 @@ use tokio::sync::Semaphore;
 pub struct SessionHandles {
     pub db: DbContext,
     pub cache_db: CacheDb,
+    pub visitor_db: WebDb,
     pub graph: Arc<Graph>,
     pub nar_downloads: Arc<Semaphore>,
     pub cache_nar_downloads: Arc<Semaphore>,
@@ -41,6 +42,7 @@ impl SessionHandles {
         Self {
             db: state.db(),
             cache_db: state.cache_db.clone(),
+            visitor_db: state.visitor_db.clone(),
             graph: Arc::clone(&state.graph),
             nar_downloads: Arc::clone(&state.memory.nar_downloads),
             cache_nar_downloads: Arc::clone(&state.memory.cache_nar_downloads),

@@ -373,7 +373,7 @@
     "flag": "database-max-connections",
     "env": "GRADIENT_DATABASE_MAX_CONNECTIONS",
     "type": "NonZeroU32",
-    "description": "Maximum connections of the scheduler and worker pool. Server processes each open up to\nthe sum of {option}`services.gradient.database.maxConnections`,\n{option}`services.gradient.database.cache.maxConnections` and\n{option}`services.gradient.database.web.maxConnections`. PostgreSQL's `max_connections`\nmust accommodate that sum. The scheduler opens 2 more connections in a separate pool\nfor refreshing waiting evaluations. `max_connections` must also accommodate them.",
+    "description": "Maximum connections of the scheduler and worker pool. Server processes each open up to\nthe sum of {option}`services.gradient.database.maxConnections`,\n{option}`services.gradient.database.cache.maxConnections`,\n{option}`services.gradient.database.web.maxConnections` and\n{option}`services.gradient.database.visitor.maxConnections`. PostgreSQL's `max_connections`\nmust accommodate that sum. The scheduler opens 2 more connections in a separate pool\nfor refreshing waiting evaluations. `max_connections` must also accommodate them.",
     "default": "16",
     "values": []
   },
@@ -424,6 +424,26 @@
     "env": "GRADIENT_DATABASE_WEB_MIN_CONNECTIONS",
     "type": "u32",
     "description": "Minimum connections kept open in the HTTP API pool.",
+    "default": "1",
+    "values": []
+  },
+  {
+    "group": "database",
+    "field": "visitor_max_connections",
+    "flag": "database-visitor-max-connections",
+    "env": "GRADIENT_DATABASE_VISITOR_MAX_CONNECTIONS",
+    "type": "NonZeroU32",
+    "description": "Maximum number of connections in the pool for binary cache requests, HTTP channel requests,\nand records of refused worker connections. These requests use this separate pool, so they\ndon't block the web interface. Queries in this pool can take up to 10 seconds.",
+    "default": "8",
+    "values": []
+  },
+  {
+    "group": "database",
+    "field": "visitor_min_connections",
+    "flag": "database-visitor-min-connections",
+    "env": "GRADIENT_DATABASE_VISITOR_MIN_CONNECTIONS",
+    "type": "u32",
+    "description": "Minimum connections kept open in the pool for binary cache and channel requests.",
     "default": "1",
     "values": []
   },

@@ -46,7 +46,7 @@ With `postgres.enable`, host-independent defaults come from `mkDefault` entries.
 | Setting | Default | Reason |
 |---|---|---|
 | `random_page_cost` | `1.1` | Matches SSD storage and keeps the planner on index-only scans of the graph tables |
-| `max_connections` | `200` | Headroom for three server pools (56 connections by default), a fixed pool of 2 connections for waiting evaluations, a fixed pool of 4 connections for the graph writer, autovacuum and `psql` |
+| `max_connections` | `200` | Headroom for four server pools (64 connections by default), a fixed pool of 2 connections for waiting evaluations, a fixed pool of 4 connections for the graph writer, autovacuum and `psql` |
 | `max_locks_per_transaction` | `2048` | Graph writes lock every shared build they touch. The server logs warnings below `512` |
 | `autovacuum_max_parallel_workers` | `2` | Cleanup of the three indexes of the dependency table by up to two parallel autovacuum workers |
 | `wal_compression` | `zstd` | Shrinks the full page images in the write-ahead log |

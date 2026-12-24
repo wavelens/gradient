@@ -272,6 +272,19 @@ pub async fn connect_web_db(cli: &Cli) -> Result<DatabaseConnection> {
     .context("connect web database pool")
 }
 
+const VISITOR_STATEMENT_TIMEOUT: Duration = Duration::from_secs(10);
+
+pub async fn connect_visitor_db(cli: &Cli) -> Result<DatabaseConnection> {
+    Database::connect(make_connect_options(
+        cli,
+        cli.database.visitor_max_connections.get(),
+        cli.database.visitor_min_connections,
+        Some(VISITOR_STATEMENT_TIMEOUT),
+    )?)
+    .await
+    .context("connect visitor database pool")
+}
+
 pub async fn connect_cache_db(cli: &Cli) -> Result<DatabaseConnection> {
     Database::connect(make_connect_options(
         cli,
