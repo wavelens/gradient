@@ -1248,7 +1248,7 @@ async fn drv_recovery_skips_aborted_report() {
 }
 
 #[tokio::test]
-async fn recovery_evaluation_keeps_pipeline_id() {
+async fn recovery_evaluation_keeps_the_fields_of_its_original() {
     use gradient_fixtures::shape::shape;
 
     let stuck = EvaluationId::now_v7();
@@ -1263,6 +1263,11 @@ async fn recovery_evaluation_keeps_pipeline_id() {
         .expect("the task");
     let stuck_evaluation = MEvaluation {
         gitlab_pipeline_id: Some(42),
+        check_run_ids: Some(serde_json::json!({ "gradient/hosts: Build a010": 7 })),
+        source_comment: Some(serde_json::json!({ "id": 9 })),
+        walk_mode: WalkMode::Full,
+        prioritized: true,
+        waiting_reason: Some(serde_json::json!({ "kind": "eval_workers" })),
         ..db.find::<evaluation::Entity>(stuck)
             .await
             .expect("the stuck evaluation")
@@ -1274,6 +1279,12 @@ async fn recovery_evaluation_keeps_pipeline_id() {
     db.finish().await;
 
     assert_eq!(recovery.gitlab_pipeline_id, Some(42));
+    assert_eq!(recovery.check_run_ids, stuck_evaluation.check_run_ids);
+    assert_eq!(recovery.source_comment, stuck_evaluation.source_comment);
+    assert_eq!(recovery.walk_mode, WalkMode::Full);
+    assert!(recovery.prioritized);
+    assert_eq!(recovery.waiting_reason, None);
+    assert_eq!(recovery.building_started_at, None);
 }
 
 #[tokio::test]
