@@ -141,7 +141,6 @@ async fn session_cookie_past_day_90_after_sign_in_is_refused() {
     let id = SessionId::now_v7();
     let too_old = build_session_signed_in_ago(id, Duration::days(91), Duration::hours(23));
     let db = mock_db()
-        .append_query_results([vec![too_old.clone()]])
         .append_query_results([vec![too_old]])
         .append_query_results([vec![user()]])
         .into_connection();

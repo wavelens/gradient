@@ -28,8 +28,9 @@ use super::api_key::{ApiKeyContext, DecodedRequest, MaybeApiKey};
 use super::cache_or_project_restricted_api_key_route_access::refuse_request_outside_api_key_scope;
 use super::job_scope::{JobScopeRefusal, job_scope_of_request};
 use super::jwt::{
-    bearer_token, clear_jwt_token_cookie, decode_jwt, extend_session_and_return_set_cookie_if_due,
-    extract_bearer_or_cookie, session_cookie_token,
+    bearer_token, clear_jwt_token_cookie, deactivated_user_id_from_token, decode_jwt,
+    extend_session_and_return_set_cookie_if_due, extract_bearer_or_cookie,
+    has_conflicting_session_cookies, session_cookie_token,
 };
 use super::websocket_credential_recheck::{
     ServeUrlOrigin, is_session_cookie_request_without_bearer_token_from_other_site_origin,
@@ -54,6 +55,10 @@ enum Denial {
     MalformedAuthorizationHeader,
     #[error("Authorization header not found")]
     NoCredentials,
+    #[error(
+        "The browser sent two different session cookies. Delete the cookies of this site and sign in again."
+    )]
+    ConflictingSessionCookies,
     #[error("Your session has ended or the API key is no longer valid. Sign in again.")]
     UndecodableToken,
     #[error("User not found")]
@@ -85,6 +90,7 @@ impl Refusal for Denial {
             Self::UndecodableToken | Self::UnknownUser => RefusalStatus::Unauthorized,
             Self::MalformedAuthorizationHeader
             | Self::NoCredentials
+            | Self::ConflictingSessionCookies
             | Self::ApiKeyOnSessionOnlyRoute
             | Self::CliSessionOnBrowserOnlyRoute
             | Self::CrossOriginSessionWrite => RefusalStatus::Forbidden,
@@ -207,6 +213,8 @@ fn token_decode_status_to_web_error(status: StatusCode) -> WebError {
 fn presented_token(headers: &HeaderMap) -> Result<&str, Denial> {
     if headers.contains_key(AUTHORIZATION) {
         bearer_token(headers).ok_or(Denial::MalformedAuthorizationHeader)
+    } else if has_conflicting_session_cookies(headers) {
+        Err(Denial::ConflictingSessionCookies)
     } else {
         session_cookie_token(headers).ok_or(Denial::NoCredentials)
     }
@@ -269,12 +277,20 @@ pub async fn authorize(
         &state.web_db,
         &state.jwt_secret,
         &state.memory.last_used_stamps,
-        token_str,
+        token_str.clone(),
     )
     .await
     {
         Ok(decoded) => decoded,
         Err(StatusCode::UNAUTHORIZED) => {
+            if let Some(user_id) =
+                deactivated_user_id_from_token(&state.web_db, &state.jwt_secret, &token_str)
+                    .await
+                    .map_err(token_decode_status_to_web_error)?
+            {
+                let denial = SharedRefusal::AccountDeactivated;
+                return Err(deny(&audit, Some(user_id), method, path, denial).await);
+            }
             return Err(deny(&audit, None, method, path, Denial::UndecodableToken).await);
         }
         Err(status) => return Err(token_decode_status_to_web_error(status)),
@@ -393,9 +409,21 @@ async fn verify_credential_and_return_user_and_decoded_credential(
     method: &Method,
     client_ip: IpAddr,
 ) -> WebResult<(Option<MUser>, DecodedRequest)> {
-    let decoded = decode_jwt(db, jwt_secret, last_used_stamps, token)
-        .await
-        .map_err(token_decode_status_to_web_error)?;
+    let decoded = match decode_jwt(db, jwt_secret, last_used_stamps, token.clone()).await {
+        Ok(decoded) => decoded,
+        Err(status) => {
+            let deactivated = match status {
+                StatusCode::UNAUTHORIZED => deactivated_user_id_from_token(db, jwt_secret, &token)
+                    .await
+                    .map_err(token_decode_status_to_web_error)?,
+                _ => None,
+            };
+            return Err(match deactivated {
+                Some(_) => SharedRefusal::AccountDeactivated.into(),
+                None => token_decode_status_to_web_error(status),
+            });
+        }
+    };
     let allowed_from_here = decoded
         .api_key_context()
         .is_none_or(|context| ip_allowed(client_ip, &context.allowed_ips));

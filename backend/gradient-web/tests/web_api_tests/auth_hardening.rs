@@ -86,7 +86,10 @@ async fn jwt_with_revoked_session_is_rejected() {
     let session = revoked_session();
     let token = sign_session_jwt(user_id(), session.id, Duration::hours(1));
 
-    let s = server_with(|db| db.append_query_results([vec![session]]));
+    let s = server_with(|db| {
+        db.append_query_results([vec![session]])
+            .append_query_results([vec![user()]])
+    });
 
     let res = s
         .get("/api/v1/user")
@@ -99,7 +102,10 @@ async fn jwt_with_revoked_session_is_rejected() {
 async fn jwt_with_unknown_session_is_rejected() {
     let token = sign_session_jwt(user_id(), SessionId::now_v7(), Duration::hours(1));
 
-    let s = server_with(|db| db.append_query_results([Vec::<session::Model>::new()]));
+    let s = server_with(|db| {
+        db.append_query_results([Vec::<session::Model>::new()])
+            .append_query_results([vec![user()]])
+    });
 
     let res = s
         .get("/api/v1/user")
@@ -115,7 +121,10 @@ async fn jwt_with_expired_session_is_rejected() {
     session.expires_at = now - chrono::Duration::seconds(1);
     let token = sign_session_jwt(user_id(), session.id, Duration::hours(1));
 
-    let s = server_with(|db| db.append_query_results([vec![session]]));
+    let s = server_with(|db| {
+        db.append_query_results([vec![session]])
+            .append_query_results([vec![user()]])
+    });
 
     let res = s
         .get("/api/v1/user")

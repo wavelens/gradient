@@ -326,6 +326,12 @@ ORDER BY cache.name, stored.package;
 - Sign-ins with an unconfirmed email address now get the code `email_not_verified`.
 - Requests for a new verification email get the same response for every account.
 
+### Sign-In Cookies and Links in Mails
+
+- A request with two different session cookies counts as signed out. Delete the cookies of the site and sign in again.
+- Requests with the session of a deactivated account now get `403` instead of `401`.
+- Links in invitation mails and the address in `gradient login` now use `services.gradient.frontend.url`.
+
 ### Deleted Accounts
 
 - SCIM can now delete an account that created a project, cache, task, action, webhook, or connection to a Git host. These entries remain and `created_by` can be `null` in API responses.

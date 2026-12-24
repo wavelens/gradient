@@ -50,14 +50,18 @@ fn unix_seconds(time: chrono::DateTime<Utc>) -> Result<usize, StatusCode> {
     usize::try_from(time.timestamp()).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
 }
 
-pub fn cookie_value<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+fn cookie_values<'a>(headers: &'a HeaderMap, name: &str) -> impl Iterator<Item = &'a str> {
     headers
-        .get(header::COOKIE)?
-        .to_str()
-        .ok()?
-        .split(';')
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|cookies| cookies.to_str().ok())
+        .flat_map(|cookies| cookies.split(';'))
         .map(str::trim)
-        .find_map(|part| part.strip_prefix(name)?.strip_prefix('='))
+        .filter_map(move |part| part.strip_prefix(name)?.strip_prefix('='))
+}
+
+pub fn cookie_value<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    cookie_values(headers, name).next()
 }
 
 pub(crate) fn bearer_token(headers: &HeaderMap) -> Option<&str> {
@@ -71,8 +75,14 @@ pub(crate) fn bearer_token(headers: &HeaderMap) -> Option<&str> {
     parts.next()
 }
 
+pub(super) fn has_conflicting_session_cookies(headers: &HeaderMap) -> bool {
+    let mut tokens = cookie_values(headers, "jwt_token");
+    let first = tokens.next();
+    tokens.any(|token| Some(token) != first)
+}
+
 pub(super) fn session_cookie_token(headers: &HeaderMap) -> Option<&str> {
-    cookie_value(headers, "jwt_token")
+    cookie_value(headers, "jwt_token").filter(|_| !has_conflicting_session_cookies(headers))
 }
 
 pub fn extract_bearer_or_cookie(headers: &HeaderMap) -> Option<&str> {
@@ -315,6 +325,20 @@ pub async fn decode_jwt(
     Ok(DecodedRequest::Session { session })
 }
 
+pub(super) async fn deactivated_user_id_from_token(
+    db: &WebDb,
+    jwt_secret: &SecretString,
+    jwt: &str,
+) -> Result<Option<UserId>, StatusCode> {
+    let Ok(claims) = verify_claims::<Cliams>(jwt_secret, jwt) else {
+        return Ok(None);
+    };
+    let user = by_id::<EUser, _>(db, claims.id)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(user.filter(|user| !user.active).map(|user| user.id))
+}
+
 async fn decode_api_key(
     db: &WebDb,
     last_used_stamps: &Debounce<Uuid>,
@@ -437,7 +461,7 @@ mod tests {
 
     #[test]
     fn extract_bearer_or_cookie_reads_the_presented_token() {
-        let cases: [Case<'_>; 9] = [
+        let cases: [Case<'_>; 13] = [
             (
                 "bearer token",
                 &[(AUTHORIZATION, "Bearer abc.def.ghi")],
@@ -473,6 +497,26 @@ mod tests {
                 "bearer wins over the session cookie",
                 &[(AUTHORIZATION, "Bearer abc"), (COOKIE, "jwt_token=xyz")],
                 Some("abc"),
+            ),
+            (
+                "two different session cookies",
+                &[(COOKIE, "jwt_token=planted; jwt_token=own")],
+                None,
+            ),
+            (
+                "two different session cookies in two headers",
+                &[(COOKIE, "jwt_token=planted"), (COOKIE, "jwt_token=own")],
+                None,
+            ),
+            (
+                "the same session cookie twice",
+                &[(COOKIE, "jwt_token=own; jwt_token=own")],
+                Some("own"),
+            ),
+            (
+                "session cookie in the second header",
+                &[(COOKIE, "other=1"), (COOKIE, "jwt_token=own")],
+                Some("own"),
             ),
             ("no headers", &[], None),
         ];
