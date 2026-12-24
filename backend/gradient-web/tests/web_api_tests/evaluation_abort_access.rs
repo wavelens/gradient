@@ -5,6 +5,7 @@
  */
 
 use axum::http::StatusCode;
+use gradient_entity::evaluation::EvaluationStatus;
 use gradient_entity::ids::EvaluationId;
 use gradient_entity::project_access;
 use gradient_fixtures::rows::{eval_at, project, superuser, task, user};
@@ -21,7 +22,10 @@ async fn abort_status_of_private_project_evaluation(
 ) -> StatusCode {
     let (db, auth) = signed_in_as(caller);
     let db = db
-        .append_query_results([vec![eval_at(evaluation_id(), 0)]])
+        .append_query_results([vec![gradient_entity::evaluation::Model {
+            status: EvaluationStatus::Building,
+            ..eval_at(evaluation_id(), 0)
+        }]])
         .append_query_results([vec![task()]])
         .append_query_results([vec![project()]])
         .append_query_results([Vec::<project_access::Model>::new()]);

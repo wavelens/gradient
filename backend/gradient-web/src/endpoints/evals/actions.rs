@@ -31,7 +31,7 @@ use super::types::{EvaluationAction, MakeEvaluationRequest};
     operation_id = "postEvaluation",
     tag = "evals",
     summary = "Evaluation action",
-    description = "Run actions on an evaluation. `\"abort\"` can cancel all in-progress and queued builds and exec jobs. Exec jobs in a phase that starts with `gradient-phase --abort finish` continue to run until that phase ends. With `\"force_abort\"`, those jobs stop immediately as well. Callers need the `triggerEvaluation` permission on the project, or superuser access.",
+    description = "Run actions on an evaluation. `\"abort\"` can cancel all in-progress and queued builds and exec jobs. Exec jobs in a phase that starts with `gradient-phase --abort finish` continue to run until that phase ends. With `\"force_abort\"`, those jobs stop immediately as well. Callers need the `triggerEvaluation` permission on the project, or superuser access. The endpoint can return 409 if the evaluation already finished. Callers can still use `\"force_abort\"` after an abort, because exec jobs can continue running until the end of the current phase.",
     params(("evaluation" = EvaluationId, Path)),
     request_body = MakeEvaluationRequest,
     responses((status = OK, description = "Success", body = String, content_type = "application/json"), WebError)
@@ -52,6 +52,12 @@ pub async fn post_evaluation(
         ProjectItemAccessRequirement::CanAbortRunningWork,
     )
     .await?;
+    let status = ctx.evaluation.status;
+    let may_have_running_exec_jobs =
+        status == EvaluationStatus::Aborted && matches!(body.method, EvaluationAction::ForceAbort);
+    if !status.is_active() && !may_have_running_exec_jobs {
+        return Err(EvaluationRefusal::EvaluationAlreadyFinished.into());
+    }
     let aborter = match (&user, api_key.as_ref()) {
         (Some(user), _) => Some(EvaluationAborter::User(user.id)),
         (None, Some(key)) => key.project_or_cache_key_id.map(EvaluationAborter::ApiKey),

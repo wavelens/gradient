@@ -11,6 +11,8 @@ use crate::refusal::{Refusal, RefusalStatus};
 pub(crate) enum EvaluationRefusal {
     #[error("The evaluation is still running")]
     StillRunning,
+    #[error("The evaluation has already finished")]
+    EvaluationAlreadyFinished,
     #[error("The evaluation belongs to no task")]
     WithoutTask,
     #[error("Another evaluation of the task is running")]
@@ -24,9 +26,10 @@ pub(crate) enum EvaluationRefusal {
 impl Refusal for EvaluationRefusal {
     fn status(&self) -> RefusalStatus {
         match self {
-            Self::StillRunning | Self::WithoutTask | Self::TaskAlreadyEvaluating => {
-                RefusalStatus::Conflict
-            }
+            Self::StillRunning
+            | Self::EvaluationAlreadyFinished
+            | Self::WithoutTask
+            | Self::TaskAlreadyEvaluating => RefusalStatus::Conflict,
             Self::ManageWorkersRequired => RefusalStatus::Forbidden,
             Self::ReportLimitReached => RefusalStatus::TooManyRequests,
         }
@@ -36,6 +39,7 @@ impl Refusal for EvaluationRefusal {
         match self {
             Self::ManageWorkersRequired => vec![Permission::ManageWorkers.as_wire_name()],
             Self::StillRunning
+            | Self::EvaluationAlreadyFinished
             | Self::WithoutTask
             | Self::TaskAlreadyEvaluating
             | Self::ReportLimitReached => Vec::new(),

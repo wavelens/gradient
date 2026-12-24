@@ -5,6 +5,7 @@
  */
 
 use axum::http::StatusCode;
+use gradient_entity::evaluation::EvaluationStatus;
 use gradient_entity::ids::*;
 use gradient_entity::{project_access, role};
 use gradient_fixtures::ids::{project_id, task_id};
@@ -39,9 +40,16 @@ fn with_membership(db: MockDatabase, role: &role::Model, lookups: usize) -> Mock
 }
 
 fn with_evaluation(db: MockDatabase) -> MockDatabase {
-    db.append_query_results([vec![eval_at(evaluation_id(), 0)]])
-        .append_query_results([vec![task()]])
-        .append_query_results([vec![project()]])
+    with_evaluation_of_status(db, EvaluationStatus::Completed)
+}
+
+fn with_evaluation_of_status(db: MockDatabase, status: EvaluationStatus) -> MockDatabase {
+    db.append_query_results([vec![gradient_entity::evaluation::Model {
+        status,
+        ..eval_at(evaluation_id(), 0)
+    }]])
+    .append_query_results([vec![task()]])
+    .append_query_results([vec![project()]])
 }
 
 fn with_build(db: MockDatabase) -> MockDatabase {
@@ -99,9 +107,33 @@ async fn a_view_member_cannot_abort_or_retry_evaluations_or_builds() {
 }
 
 #[tokio::test]
+async fn a_finished_evaluation_cannot_be_aborted() {
+    for (status, method) in [
+        (EvaluationStatus::Completed, "abort"),
+        (EvaluationStatus::Failed, "force_abort"),
+        (EvaluationStatus::Aborted, "abort"),
+    ] {
+        let (db, auth) = signed_in_as(user());
+        let db = with_membership(with_evaluation_of_status(db, status), &write_role(), 2);
+
+        let res = make_test_server(db.into_connection())
+            .post(&format!("/api/v1/evals/{}", evaluation_id()))
+            .add_header("authorization", auth)
+            .json(&json!({ "method": method }))
+            .await;
+
+        assert_eq!(res.status_code(), StatusCode::CONFLICT, "{method}");
+    }
+}
+
+#[tokio::test]
 async fn a_write_member_aborts_an_evaluation() {
     let (db, auth) = signed_in_as(user());
-    let db = with_membership(with_evaluation(db), &write_role(), 2);
+    let db = with_membership(
+        with_evaluation_of_status(db, EvaluationStatus::Building),
+        &write_role(),
+        2,
+    );
 
     let res = make_test_server(db.into_connection())
         .post(&format!("/api/v1/evals/{}", evaluation_id()))
