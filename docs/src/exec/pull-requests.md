@@ -54,7 +54,9 @@ gradient pr open --title "flake: update inputs" --branch update/flake flake.lock
 - Equal paths without `--branch` update the same pull request.
 - Force updates from Gradient move the branch from `--branch` or `branch_pattern` to the base branch and the new commit. These force updates go through the connection to the Git host of the task. Only the protection measures for branches on the Git host protect the branch.
 - Patches deleting a file fail with `the patch deletes <path>; deleting files is not supported`.
-- Exec jobs mask secret values in the patch, the title and the description before the upload. Binary files and secret values below 8 bytes stay unmasked.
+- Secret values in the title, text, branch and patch receive masks before the upload.
+- Masks cover exact values of at least 8 bytes and their Base64, hex and URL-encoded forms. Shorter values, Base64 with line breaks, escaped values and binary files stay unmasked. Review each pull request before the merge.
+- Pull requests can change any file, including workflow files of the Git host such as `.github/workflows`. Require reviews for those files on the Git host.
 - All options are in the [CLI reference](../reference/cli.md#pull-requests).
 
 ## 4. Open after the Job

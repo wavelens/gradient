@@ -99,6 +99,7 @@ async fn open(request: OpenRequest, out: Output) {
         for text in [&mut body.title, &mut body.patch]
             .into_iter()
             .chain(body.body.as_mut())
+            .chain(body.branch.as_mut())
         {
             *text = mask_secrets(text, out).await;
         }

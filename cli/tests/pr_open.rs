@@ -161,14 +161,15 @@ async fn pr_open_with_yes_uploads_the_changes() {
 }
 
 #[tokio::test]
-async fn a_job_token_alone_masks_title_body_and_patch_through_the_socket_of_the_job() {
+async fn a_job_token_alone_masks_title_body_branch_and_patch_through_the_socket_of_the_job() {
     let server = server_that_opens_pull_requests(1).await;
     let (home, commit) = home_with_changed_repository(&server, "GRJ_job");
     let sockets = TempDir::new().unwrap();
     let socket = sockets.path().join("agent.sock");
     mask_secrets_on(UnixListener::bind(&socket).unwrap());
 
-    gradient(home.path(), &["--body", "body.md", "notes.txt"])
+    let texts = ["--body", "body.md", "--branch", "fix/s3cret-value"];
+    gradient(home.path(), &[&texts[..], &["notes.txt"]].concat())
         .env("GRADIENT_COMMIT", commit)
         .env("GRADIENT_AGENT_HTTP_SOCKET", &socket)
         .assert()
@@ -177,6 +178,7 @@ async fn a_job_token_alone_masks_title_body_and_patch_through_the_socket_of_the_
     let body = sent_body(&server).await;
     assert_eq!(body["title"], "update ***");
     assert_eq!(body["body"], "log: ***");
+    assert_eq!(body["branch"], "fix/***");
     assert!(body["patch"].as_str().unwrap().contains("+***"), "{body}");
     assert!(!body.to_string().contains("s3cret-value"), "{body}");
 }
