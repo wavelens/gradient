@@ -75,7 +75,8 @@ fn encrypt_secret(config: &RuntimeConfig, plain: &str) -> WebResult<String> {
 }
 
 async fn validate_mail_settings(
-    state: &ServerState,
+    db: &WebDb,
+    config: &RuntimeConfig,
     project: ProjectId,
     cfg: &ActionConfig,
 ) -> WebResult<()> {
@@ -105,7 +106,6 @@ async fn validate_mail_settings(
         .into());
     }
 
-    let db = &state.web_db;
     let addresses: Vec<String> = recipients
         .iter()
         .filter(|recipient| !recipient.starts_with("team:"))
@@ -120,8 +120,7 @@ async fn validate_mail_settings(
     let blocked = gradient_db::teams::mail::blocked_mail_recipients(
         db,
         &addresses,
-        state
-            .config
+        config
             .email
             .as_ref()
             .map(|email| email.unregistered_recipient_domains.as_slice())
@@ -373,7 +372,7 @@ pub async fn create_action(
         &body.config,
         state.user_supplied_url_http_client.allowlist(),
     )?;
-    validate_mail_settings(&state, project.id, &body.config).await?;
+    validate_mail_settings(&state.web_db, &state.config, project.id, &body.config).await?;
     validate_start_target(&state.web_db, &proj, &body.config).await?;
     if matches!(
         body.config,
@@ -528,7 +527,7 @@ pub async fn update_action(
         }
 
         validate_destination(new_cfg, state.user_supplied_url_http_client.allowlist())?;
-        validate_mail_settings(&state, project.id, new_cfg).await?;
+        validate_mail_settings(&state.web_db, &state.config, project.id, new_cfg).await?;
         validate_start_target(&state.web_db, &proj, new_cfg).await?;
     }
 

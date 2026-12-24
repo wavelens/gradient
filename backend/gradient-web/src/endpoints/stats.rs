@@ -13,9 +13,10 @@ use axum::Json;
 use axum::extract::State;
 pub use gradient_api_types::{CacheMetricPoint, CacheStatsResponse, StorageMetricPoint};
 use gradient_core::ServerState;
+use gradient_db::WebDb;
 use gradient_db::metrics::cache_traffic;
 use gradient_db::metrics::cache_traffic::CacheTraffic;
-use gradient_db::metrics::series::cached_traffic_series;
+use gradient_db::metrics::series::{LatestCacheTrafficSeries, cached_traffic_series};
 use gradient_entity::metric_rollup::RollupGranularity;
 use gradient_types::*;
 use gradient_util::telemetry::metric;
@@ -55,19 +56,13 @@ pub fn record_nar_traffic(cache_traffic: &CacheTraffic, cache_id: CacheId, bytes
 }
 
 async fn aggregate_traffic(
-    state: &ServerState,
+    series_cache: &LatestCacheTrafficSeries,
+    db: &WebDb,
     cache: CacheId,
     sent: &'static str,
     granularity: RollupGranularity,
 ) -> Result<Vec<CacheMetricPoint>, WebError> {
-    let series = cached_traffic_series(
-        &state.memory.cache_traffic_series,
-        &state.web_db,
-        cache,
-        sent,
-        granularity,
-    )
-    .await?;
+    let series = cached_traffic_series(series_cache, db, cache, sent, granularity).await?;
     Ok(series
         .into_iter()
         .map(|(time, requests, bytes)| CacheMetricPoint {
@@ -79,13 +74,14 @@ async fn aggregate_traffic(
 }
 
 async fn aggregate_storage(
-    state: &ServerState,
+    series_cache: &LatestCacheTrafficSeries,
+    db: &WebDb,
     cache: CacheId,
     granularity: RollupGranularity,
 ) -> Result<Vec<StorageMetricPoint>, WebError> {
     let series = cached_traffic_series(
-        &state.memory.cache_traffic_series,
-        &state.web_db,
+        series_cache,
+        db,
         cache,
         metric::CACHE_BYTES_ADDED,
         granularity,
@@ -140,18 +136,19 @@ pub async fn get_cache_stats(
     .await
     .map_err(WebError::from)?;
 
+    let (series, db) = (&state.memory.cache_traffic_series, &state.web_db);
     Ok(ok_json(CacheStatsResponse {
         total_bytes: totals.as_ref().and_then(|t| t.total_file_size).unwrap_or(0),
         total_nar_bytes: totals.as_ref().and_then(|t| t.total_nar_size).unwrap_or(0),
         total_packages: totals.as_ref().map_or(0, |t| t.total_nars),
-        storage_minutes: aggregate_storage(&state, cache.id, RollupGranularity::Minute).await?,
-        storage_hours: aggregate_storage(&state, cache.id, RollupGranularity::Hour).await?,
-        storage_days: aggregate_storage(&state, cache.id, RollupGranularity::Day).await?,
-        storage_weeks: aggregate_storage(&state, cache.id, RollupGranularity::Week).await?,
-        minutes: aggregate_traffic(&state, cache.id, sent, RollupGranularity::Minute).await?,
-        hours: aggregate_traffic(&state, cache.id, sent, RollupGranularity::Hour).await?,
-        days: aggregate_traffic(&state, cache.id, sent, RollupGranularity::Day).await?,
-        weeks: aggregate_traffic(&state, cache.id, sent, RollupGranularity::Week).await?,
+        storage_minutes: aggregate_storage(series, db, cache.id, RollupGranularity::Minute).await?,
+        storage_hours: aggregate_storage(series, db, cache.id, RollupGranularity::Hour).await?,
+        storage_days: aggregate_storage(series, db, cache.id, RollupGranularity::Day).await?,
+        storage_weeks: aggregate_storage(series, db, cache.id, RollupGranularity::Week).await?,
+        minutes: aggregate_traffic(series, db, cache.id, sent, RollupGranularity::Minute).await?,
+        hours: aggregate_traffic(series, db, cache.id, sent, RollupGranularity::Hour).await?,
+        days: aggregate_traffic(series, db, cache.id, sent, RollupGranularity::Day).await?,
+        weeks: aggregate_traffic(series, db, cache.id, sent, RollupGranularity::Week).await?,
     }))
 }
 
@@ -176,7 +173,8 @@ mod tests {
 
         for _ in 0..2 {
             let series = aggregate_traffic(
-                &state,
+                &state.memory.cache_traffic_series,
+                &state.web_db,
                 CacheId::nil(),
                 TrafficKind::Total.metric(),
                 RollupGranularity::Hour,

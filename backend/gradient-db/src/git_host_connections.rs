@@ -62,6 +62,15 @@ pub async fn of_owner<C: ConnectionTrait>(
         .await
 }
 
+pub async fn commit_status_attempt_belongs_to_task<C: ConnectionTrait>(
+    db: &C,
+    task: TaskId,
+    attempt: TaskCommitStatusPostAttemptId,
+) -> Result<bool, DbErr> {
+    let attempt = post_attempt::Entity::find_by_id(attempt).one(db).await?;
+    Ok(attempt.is_some_and(|attempt| attempt.task == task))
+}
+
 pub async fn list_git_host_connections_available_to_project<C: ConnectionTrait>(
     db: &C,
     project: &MProject,

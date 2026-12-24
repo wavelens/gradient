@@ -28,7 +28,7 @@ use gradient_core::ServerState;
 use gradient_db::DbContext;
 use gradient_db::caches::capacity::{project_caches_all_full, upload_fits_storage_limit};
 use gradient_db::exec_jobs::reads::{
-    count_parent_job_levels, count_unfinished_exec_job_evaluations,
+    count_parent_job_levels, count_unfinished_exec_job_evaluations, load_evaluation_with_job_lock,
 };
 use gradient_db::lookup::by_id;
 use gradient_entity::evaluation::RunOptions;
@@ -47,12 +47,11 @@ use gradient_types::input::{
     decode_blake3_hex, hex_to_vec,
 };
 use gradient_types::{
-    BaseResponse, BuildArgs, ECache, EEvaluation, EExecJob, EProject, EUploadSession, MCommit,
-    MEvaluation, MEvaluationFlakeInputOverride, MProject, MUploadSession, OriginalStorePath,
-    RepositoryUrl, StorePath, StorePathMapper, now,
+    BaseResponse, BuildArgs, ECache, EProject, EUploadSession, MCommit, MEvaluation,
+    MEvaluationFlakeInputOverride, MProject, MUploadSession, OriginalStorePath, RepositoryUrl,
+    StorePath, StorePathMapper, now,
 };
-use sea_orm::sea_query::LockType;
-use sea_orm::{ConnectionTrait, EntityTrait, QuerySelect, TransactionTrait};
+use sea_orm::{ConnectionTrait, TransactionTrait};
 use std::sync::Arc;
 use tempfile::TempDir;
 use tokio::fs;
@@ -338,20 +337,6 @@ pub(super) struct BuildRequestSource {
     pub input_overrides: Vec<(String, String)>,
     pub run_options: Option<RunOptions>,
     pub base: Option<(String, Vec<u8>)>,
-}
-
-async fn load_evaluation_with_job_lock<C: ConnectionTrait>(
-    db: &C,
-    job: gradient_types::ExecJobId,
-) -> Result<Option<MEvaluation>, sea_orm::DbErr> {
-    let Some(job) = EExecJob::find_by_id(job)
-        .lock(LockType::NoKeyUpdate)
-        .one(db)
-        .await?
-    else {
-        return Ok(None);
-    };
-    by_id::<EEvaluation, _>(db, job.evaluation).await
 }
 
 async fn refuse_when_build_limits_reached<C: ConnectionTrait>(

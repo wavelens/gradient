@@ -13,7 +13,7 @@ use serde::Deserialize;
 use serde::de::{DeserializeOwned, Deserializer, Error as _};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::OwnedSemaphorePermit;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 pub struct JsonBody<T>(pub T);
 
@@ -88,8 +88,8 @@ pub struct DependencyClosurePermit {
 }
 
 impl DependencyClosurePermit {
-    pub async fn acquire(state: &ServerState) -> Result<Self, WebError> {
-        let permits = Arc::clone(&state.memory.dependency_closure_permits);
+    pub async fn acquire(permits: &Arc<Semaphore>) -> Result<Self, WebError> {
+        let permits = Arc::clone(permits);
         let busy = || WebError::DependencyWalkBusy {
             retry_after: DEPENDENCY_CLOSURE_PERMIT_WAIT,
         };
@@ -105,7 +105,7 @@ impl FromRequestParts<Arc<ServerState>> for DependencyClosurePermit {
     type Rejection = WebError;
 
     async fn from_request_parts(_: &mut Parts, state: &Arc<ServerState>) -> Result<Self, WebError> {
-        Self::acquire(state).await
+        Self::acquire(&state.memory.dependency_closure_permits).await
     }
 }
 

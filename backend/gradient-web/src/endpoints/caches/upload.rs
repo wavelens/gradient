@@ -99,14 +99,15 @@ pub async fn nars_upload(
     .await?;
     let accepted = async {
         let reservation = try_reserve_upload_bytes(
-            &state,
+            &state.db(),
+            &state.memory.upload_capacity,
             &cache,
             &user,
             upload.admission_bytes(state.config.nar_store_kind),
         )
         .await?;
         upload
-            .refuse_upload_when_reference_missing(&state, cache.id)
+            .refuse_upload_when_reference_missing(&state.db(), cache.id)
             .await?;
         WebResult::Ok(reservation)
     }
@@ -376,14 +377,14 @@ impl MappedUpload {
 
     async fn refuse_upload_when_reference_missing(
         &self,
-        state: &ServerState,
+        db: &DbContext,
         cache: CacheId,
     ) -> WebResult<()> {
-        if !state.config.trust.isolate_projects {
+        if !db.config.trust.isolate_projects {
             return Ok(());
         }
         let missing = first_unreadable_reference_for_uploader(
-            &state.web_db,
+            &db.web_db,
             UploadDestination::Cache(cache),
             &self.stored_hash,
             self.stated.references(),
@@ -474,7 +475,10 @@ pub async fn nar_chunk(
 ) -> WebResult<impl IntoResponse> {
     let cache = ensure_cache_enabled(cache)?;
     if offset == 0 {
-        drop(try_reserve_upload_bytes(&state, &cache, &user, 0).await?);
+        drop(
+            try_reserve_upload_bytes(&state.db(), &state.memory.upload_capacity, &cache, &user, 0)
+                .await?,
+        );
     }
     let store_hash = parse_upload_path_to_store_hash(
         &params.param::<String>("hash")?,
@@ -534,14 +538,15 @@ pub async fn nar_finalize(
         return Err(CacheRefusal::UrlPathStoreHashNarInfoStorePathHashMismatch.into());
     }
     let reservation = try_reserve_upload_bytes(
-        &state,
+        &state.db(),
+        &state.memory.upload_capacity,
         &cache,
         &user,
         upload.admission_bytes(state.config.nar_store_kind),
     )
     .await?;
     upload
-        .refuse_upload_when_reference_missing(&state, cache.id)
+        .refuse_upload_when_reference_missing(&state.db(), cache.id)
         .await?;
 
     let key = ChunkedUploadKey {

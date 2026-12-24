@@ -63,13 +63,9 @@ pub async fn log(
 
     match found {
         Some(BuildLog::Stored(attempt)) => {
-            let body = stream_filtered_log(
-                Arc::clone(&state),
-                Some(attempt),
-                LogBodyFormat::Text,
-                |part| part,
-            )
-            .await?;
+            let body =
+                stream_filtered_log(state.db(), Some(attempt), LogBodyFormat::Text, |part| part)
+                    .await?;
             log_response(body, "HIT")
         }
         Some(BuildLog::Upstream(body)) => log_response(Body::from(body), "MISS"),

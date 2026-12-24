@@ -59,13 +59,13 @@ fn ensure_not_state_managed(membership: &MTeamUser) -> WebResult<()> {
 }
 
 fn ensure_not_identity_provider_group_member(
-    state: &ServerState,
+    config: &RuntimeConfig,
     team: &MTeam,
     membership: &MTeamUser,
 ) -> WebResult<()> {
     let group = match membership.source {
-        TeamMemberSource::SignInGroupSync if state.config.oidc.is_some() => &team.oidc_group,
-        TeamMemberSource::ScimGroup if state.config.scim.is_some() => &team.scim_group,
+        TeamMemberSource::SignInGroupSync if config.oidc.is_some() => &team.oidc_group,
+        TeamMemberSource::ScimGroup if config.scim.is_some() => &team.scim_group,
         _ => return Ok(()),
     };
     match group {
@@ -274,7 +274,7 @@ pub async fn delete_team_members(
     JsonBody(body): JsonBody<RemoveTeamMemberRequest>,
 ) -> WebResult<Json<BaseResponse<String>>> {
     let target = find_user_by_username(&db.web_db, &body.user).await?;
-    remove_member(&state, &db.web_db, &audit, &team, target.id).await?;
+    remove_member(&state.config, &db.web_db, &audit, &team, target.id).await?;
     Ok(ok_json("User removed".to_string()))
 }
 
@@ -293,12 +293,12 @@ pub async fn remove_own_membership(
     state: State<Arc<ServerState>>,
     audit: Audit,
 ) -> WebResult<Json<BaseResponse<String>>> {
-    remove_member(&state, &db.web_db, &audit, &team, user.id).await?;
+    remove_member(&state.config, &db.web_db, &audit, &team, user.id).await?;
     Ok(ok_json("Membership removed".to_string()))
 }
 
 async fn remove_member(
-    state: &ServerState,
+    config: &RuntimeConfig,
     db: &WebDb,
     audit: &Audit,
     team: &MTeam,
@@ -310,7 +310,7 @@ async fn remove_member(
         .await?
         .ok_or(SharedRefusal::NotAMember(Resource::Team))?;
     ensure_not_state_managed(&membership)?;
-    ensure_not_identity_provider_group_member(state, team, &membership)?;
+    ensure_not_identity_provider_group_member(config, team, &membership)?;
     ensure_not_last_admin(&tx, team.id, &membership).await?;
     gradient_db::teams::members::remove_member(&tx, membership).await?;
     tx.commit().await?;

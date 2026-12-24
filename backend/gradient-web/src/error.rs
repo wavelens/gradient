@@ -677,16 +677,15 @@ mod tests {
 
     #[tokio::test]
     async fn null_characters_in_text_and_json_become_400() {
-        use gradient_entity::server_instance::{Column, Entity};
-        use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+        use sea_orm::ConnectionTrait;
         let db = gradient_fixtures::database::TestDatabase::create().await;
-        for filter in [
-            Column::HostName.eq("a\0b"),
-            Column::SharedDatabaseSettings.eq(serde_json::json!({ "name": "a\0b" })),
+        for query in [
+            r"SELECT E'a\000b'",
+            r#"SELECT '{"name":"a\u0000b"}'::jsonb"#,
         ] {
-            let error = Entity::find()
-                .filter(filter)
-                .one(&db.connection())
+            let error = db
+                .connection()
+                .execute_unprepared(query)
                 .await
                 .expect_err("PostgreSQL refuses null characters");
             assert_eq!(WebError::from(error).status(), StatusCode::BAD_REQUEST);

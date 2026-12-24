@@ -602,12 +602,7 @@ mod tests {
 
     async fn disposition_of(uri: &str) -> String {
         let app = axum::Router::new()
-            .route(
-                "/file",
-                axum::routing::get(|| async {
-                    crate::endpoints::build_product_headers("report.html", "html")
-                }),
-            )
+            .fallback(|| async { crate::endpoints::build_product_headers("report.html", "html") })
             .layer(axum::middleware::from_fn(
                 move_token_query_parameter_into_authorization_header,
             ));

@@ -45,9 +45,10 @@ use gradient_db::git_host_connection_repository_grants::{
     check_git_host_connection_task_repository_access_with_grants,
     load_task_project_and_grants_and_check_given_git_host_connection_for_task_repository_access,
 };
-use gradient_db::git_host_connections::list_git_host_connections_available_to_project;
+use gradient_db::git_host_connections::{
+    commit_status_attempt_belongs_to_task, list_git_host_connections_available_to_project,
+};
 use gradient_entity::incoming_webhook_delivery::DeliveryResult;
-use gradient_entity::task_commit_status_post_attempt;
 use gradient_git_host::{GitHostRegistry, WebhookEventKind};
 use gradient_sources::format_public_key;
 use gradient_types::events::EventOwner;
@@ -57,7 +58,7 @@ use gradient_types::input::check_repository_url_is_ssh;
 use gradient_types::triggers::TriggerType;
 use gradient_types::*;
 use sea_orm::ActiveValue::Set;
-use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, TransactionTrait};
+use sea_orm::TransactionTrait;
 use serde::Deserialize;
 use std::sync::Arc;
 
@@ -661,11 +662,9 @@ pub async fn requeue_failed_status_report(
     audit: Audit,
 ) -> WebResult<Json<BaseResponse<serde_json::Value>>> {
     let attempt_id: TaskCommitStatusPostAttemptId = params.param("attempt_id")?;
-    task_commit_status_post_attempt::Entity::find_by_id(attempt_id)
-        .filter(task_commit_status_post_attempt::Column::Task.eq(task.id))
-        .one(&state.web_db)
-        .await?
-        .or_not_found(Resource::Delivery)?;
+    if !commit_status_attempt_belongs_to_task(&state.web_db, task.id, attempt_id).await? {
+        return Err(WebError::not_found(Resource::Delivery));
+    }
     if !send_again(
         &state.web_db,
         PendingDeliveryId::new(attempt_id.into_inner()),

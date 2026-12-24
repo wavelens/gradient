@@ -41,6 +41,7 @@ pub use gradient_api_types::{
     CheckUsernameRequest, CliDevicePollRequest, CliDeviceStartResponse, MakeLoginRequest,
     MakeUserRequest,
 };
+use gradient_ci::CiContext;
 use gradient_core::ServerState;
 use gradient_notify::{EmailSender, generate_token};
 use gradient_types::frontend_page_urls::sign_in_approval_page_url;
@@ -402,7 +403,11 @@ pub(crate) async fn post_basic_login(
     let mut response = Json(res).into_response();
     for cookie in [
         cookie,
-        password_attempt_limit.sign_in_cookie(&state, user_id)?,
+        password_attempt_limit.sign_in_cookie(
+            &state.jwt_secret,
+            state.config.server.use_tls,
+            user_id,
+        )?,
     ] {
         response.headers_mut().append(
             axum::http::header::SET_COOKIE,
@@ -832,9 +837,9 @@ pub async fn post_resend_verification(
         return Err(AuthRefusal::EmailVerificationDisabled.into());
     }
 
-    let server = Arc::clone(&state);
+    let ctx = state.ci();
     state.shutdown.spawn(async move {
-        if let Err(e) = mail_verification_link(&server, &body.username).await {
+        if let Err(e) = mail_verification_link(&ctx, &body.username).await {
             tracing::warn!(error = %e, "Failed to send the verification email");
         }
     });
@@ -844,8 +849,8 @@ pub async fn post_resend_verification(
     ))
 }
 
-async fn mail_verification_link(state: &ServerState, login_name: &str) -> anyhow::Result<()> {
-    let account = gradient_db::users::find_user_for_password_login(&state.web_db, login_name)
+async fn mail_verification_link(ctx: &CiContext, login_name: &str) -> anyhow::Result<()> {
+    let account = gradient_db::users::find_user_for_password_login(&ctx.db.web_db, login_name)
         .await?
         .filter(|user| !user.email_verified || user.pending_email.is_some());
     let Some(user) = account else {
@@ -855,20 +860,19 @@ async fn mail_verification_link(state: &ServerState, login_name: &str) -> anyhow
     let verification_expires = gradient_types::now() + chrono::Duration::hours(24);
 
     gradient_db::users::set_email_verification_token(
-        &state.web_db,
+        &ctx.db.web_db,
         user.clone(),
         verification_token.clone(),
         verification_expires,
     )
     .await?;
 
-    state
-        .email
+    ctx.email
         .send_verification_email(
             user.pending_email.as_ref().unwrap_or(&user.email),
             &user.name,
             &frontend_page_urls::email_verification_page_url(
-                &state.config.server.frontend_url,
+                &ctx.db.config.server.frontend_url,
                 &verification_token,
             ),
         )

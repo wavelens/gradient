@@ -7,7 +7,7 @@
 use crate::endpoints::log_stream::{MAX_CHUNK_BYTES, char_boundary_at_or_below};
 use async_stream::stream;
 use futures::Stream;
-use gradient_core::ServerState;
+use gradient_db::DbContext;
 use gradient_db::lookup::by_id;
 use gradient_db::scheduling::build_attempt::latest_attempt_id;
 use gradient_db::status::log_tail::LogTail;
@@ -68,11 +68,10 @@ enum LogViewerNextStep {
 impl LiveLogReaders {
     pub fn build_log_stream(
         self: &Arc<Self>,
-        state: &Arc<ServerState>,
+        db: DbContext,
         build: DerivationBuildId,
     ) -> impl Stream<Item = Result<String, axum::Error>> + Send + 'static {
-        let mut snapshot = self.watch_or_start_reader(state, build);
-        let state = Arc::clone(state);
+        let mut snapshot = self.watch_or_start_reader(&db, build);
         stream! {
             let mut tail = LogTail::default();
             loop {
@@ -83,7 +82,7 @@ impl LiveLogReaders {
                         yield Ok(text);
                     }
                     LogViewerNextStep::ReadStoredChunk { attempt, recent_start } => {
-                        match tail.read_next_chunk(&state.web_db, state.log_storage.as_ref(), attempt).await {
+                        match tail.read_next_chunk(&db.web_db, db.storage.log_storage.as_ref(), attempt).await {
                             Ok(Some(text)) => yield Ok(text),
                             Ok(None) => tail.set_read_position(attempt, recent_start),
                             Err(error) => {
@@ -111,7 +110,7 @@ impl LiveLogReaders {
 
     fn watch_or_start_reader(
         self: &Arc<Self>,
-        state: &Arc<ServerState>,
+        db: &DbContext,
         build: DerivationBuildId,
     ) -> watch::Receiver<BuildLogSnapshot> {
         let mut open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
@@ -122,12 +121,12 @@ impl LiveLogReaders {
         let sender = Arc::new(sender);
         open.insert(build, Arc::downgrade(&sender));
         let readers = Arc::clone(self);
-        let reader_state = Arc::clone(state);
-        state.shutdown.spawn(async move {
+        let reader_db = db.clone();
+        db.shutdown.spawn(async move {
             let mut tail = LogTail::default();
             loop {
                 let finished =
-                    read_and_publish_build_status_and_log(&reader_state, build, &mut tail, &sender)
+                    read_and_publish_build_status_and_log(&reader_db, build, &mut tail, &sender)
                         .await;
                 if readers.remove_reader(build, &sender, finished) {
                     break;
@@ -204,14 +203,14 @@ impl BuildLogSnapshot {
 }
 
 async fn read_and_publish_build_status_and_log(
-    state: &ServerState,
+    ctx: &DbContext,
     build: DerivationBuildId,
     tail: &mut LogTail,
     snapshot: &watch::Sender<BuildLogSnapshot>,
 ) -> bool {
-    let mut events = state.events.subscribe();
+    let mut events = ctx.events.subscribe();
     loop {
-        let reader_state = read_once(state, build, tail, snapshot)
+        let reader_state = read_once(ctx, build, tail, snapshot)
             .await
             .unwrap_or_else(|error| {
                 tracing::warn!(%build, %error, "the shared reader could not read the build log");
@@ -226,7 +225,7 @@ async fn read_and_publish_build_status_and_log(
             BuildLogReaderState::Finished | BuildLogReaderState::Unavailable => return true,
         };
         tokio::select! {
-            () = state.shutdown.cancelled() => return true,
+            () = ctx.shutdown.cancelled() => return true,
             () = snapshot.closed() => return false,
             () = tokio::time::sleep(interval) => {}
             () = wait_for_status_event(&mut events, build) => {}
@@ -235,12 +234,12 @@ async fn read_and_publish_build_status_and_log(
 }
 
 async fn read_once(
-    state: &ServerState,
+    ctx: &DbContext,
     build: DerivationBuildId,
     tail: &mut LogTail,
     snapshot: &watch::Sender<BuildLogSnapshot>,
 ) -> anyhow::Result<BuildLogReaderState> {
-    let db = &state.web_db;
+    let db = &ctx.web_db;
     let Some(row) = by_id::<EDerivationBuild, _>(db, build).await? else {
         return Ok(BuildLogReaderState::Finished);
     };
@@ -260,7 +259,7 @@ async fn read_once(
         });
     }
     while let Some(text) = tail
-        .appended(db, state.log_storage.as_ref(), attempt)
+        .appended(db, ctx.storage.log_storage.as_ref(), attempt)
         .await?
     {
         let stored_end = tail.stored_end();
@@ -393,7 +392,7 @@ mod tests {
 
         let viewers = (0..20).map(|_| {
             readers
-                .build_log_stream(&state, build)
+                .build_log_stream(state.db(), build)
                 .map(|text| text.expect("the log is readable"))
                 .collect::<String>()
         });
@@ -438,7 +437,7 @@ mod tests {
             .log_storage(Arc::new(logs))
             .build();
         let readers = Arc::new(LiveLogReaders::default());
-        let mut first = readers.watch_or_start_reader(&state, build);
+        let mut first = readers.watch_or_start_reader(&state.db(), build);
         first
             .wait_for(|snapshot| snapshot.state == BuildLogReaderState::Following)
             .await
@@ -468,7 +467,7 @@ mod tests {
         let state = TestState::new().web_db(db).build();
         let readers = Arc::new(LiveLogReaders::default());
 
-        let items: Vec<_> = readers.build_log_stream(&state, build).collect().await;
+        let items: Vec<_> = readers.build_log_stream(state.db(), build).collect().await;
 
         assert_eq!(items.len(), 1);
         assert!(items[0].is_err());

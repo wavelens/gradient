@@ -192,12 +192,12 @@ pub async fn get_pending_jobs(
         state.config.server.public_listing,
     )
     .await?;
-    let (visible, hidden): (Vec<_>, Vec<_>) = pending_jobs(&state, &scheduler)
+    let (visible, hidden): (Vec<_>, Vec<_>) = pending_jobs(&state.web_db, &scheduler)
         .await?
         .into_iter()
         .partition(|j| scope.allows(&Uuid::from(j.project)));
     let jobs = build_pending_job_summaries(
-        &state,
+        &state.web_db,
         &scope,
         visible,
         maybe_user.as_ref(),
@@ -215,14 +215,11 @@ pub async fn get_pending_jobs(
     }))
 }
 
-async fn pending_jobs(
-    state: &ServerState,
-    scheduler: &Scheduler,
-) -> Result<Vec<PendingJobInfo>, WebError> {
+async fn pending_jobs(db: &WebDb, scheduler: &Scheduler) -> Result<Vec<PendingJobInfo>, WebError> {
     let mut tracked = scheduler.pending_jobs_snapshot().await;
     let tracked_evaluations: HashSet<EvaluationId> =
         tracked.iter().map(|j| j.evaluation_id).collect();
-    let waiting = gradient_db::evaluations::list_waiting_evaluations_with_a_task(&state.web_db)
+    let waiting = gradient_db::evaluations::list_waiting_evaluations_with_a_task(db)
         .await?
         .into_iter()
         .filter(|e| !tracked_evaluations.contains(&e.id))
@@ -242,18 +239,18 @@ async fn pending_jobs(
 }
 
 async fn build_pending_job_summaries(
-    state: &ServerState,
+    db: &WebDb,
     scope: &MetricsScope,
     pending: Vec<PendingJobInfo>,
     user: Option<&MUser>,
     api_key: Option<&ApiKeyContext>,
 ) -> Result<Vec<PendingJobSummary>, WebError> {
-    let subjects = JobSubjects::load(&state.web_db, pending.iter().map(pending_subject)).await?;
+    let subjects = JobSubjects::load(db, pending.iter().map(pending_subject)).await?;
     let evaluation_ids: Vec<EvaluationId> = pending.iter().map(|j| j.evaluation_id).collect();
-    let evaluations = board_evaluations(&state.web_db, &evaluation_ids).await?;
+    let evaluations = board_evaluations(db, &evaluation_ids).await?;
     let project_ids: Vec<ProjectId> = pending.iter().map(|j| j.project).collect();
     let projects = board_projects(
-        &state.web_db,
+        db,
         &project_ids
             .iter()
             .copied()
@@ -263,7 +260,7 @@ async fn build_pending_job_summaries(
     .await?;
     let grants = match user {
         Some(user) if !project_ids.is_empty() => {
-            gradient_db::access::project_grants(&state.web_db, user.id, project_ids).await?
+            gradient_db::access::project_grants(db, user.id, project_ids).await?
         }
         _ => HashMap::new(),
     };
@@ -345,7 +342,7 @@ pub async fn get_job_counts(
     let projects: Option<Vec<ProjectId>> = scope
         .project_ids()
         .map(|ids| ids.into_iter().map(ProjectId::from).collect());
-    let all_pending = pending_jobs(&state, &scheduler).await?;
+    let all_pending = pending_jobs(&state.web_db, &scheduler).await?;
     let pending = all_pending
         .iter()
         .filter(|j| scope.allows(&Uuid::from(j.project)))
@@ -400,7 +397,7 @@ pub async fn get_latest_dispatched_job_for_pending_job_page(
     };
 
     let scope = MetricsScope::resolve(&state.web_db, &maybe_user).await?;
-    let pending = pending_jobs(&state, &scheduler)
+    let pending = pending_jobs(&state.web_db, &scheduler)
         .await?
         .into_iter()
         .find(|j| pending_subject(j).id() == id);
@@ -410,7 +407,7 @@ pub async fn get_latest_dispatched_job_for_pending_job_page(
         }
         let evaluation_id = job.evaluation_id.into();
         let pending_job = build_pending_job_summaries(
-            &state,
+            &state.web_db,
             &scope,
             vec![job],
             maybe_user.as_ref(),

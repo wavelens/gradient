@@ -16,6 +16,7 @@ use gradient_types::{
     EEvaluation, EExecJob, EExecJobAttempt, EExecJobPhase, ETask, EntryPointId, EvaluationId,
     ExecJobAttemptId, ExecJobId, MEvaluation, MExecJob, MExecJobAttempt, ProjectId, TaskId,
 };
+use sea_orm::sea_query::LockType;
 use sea_orm::{
     ColumnTrait, ConnectionTrait, DbErr, EntityTrait, FromQueryResult, JoinType, PaginatorTrait,
     QueryFilter, QueryOrder, QueryResult, QuerySelect, RelationTrait, Value,
@@ -146,6 +147,20 @@ pub async fn evaluation_of_job<C: ConnectionTrait>(
     job: ExecJobId,
 ) -> Result<Option<MEvaluation>, DbErr> {
     let Some(job) = by_id::<EExecJob, _>(db, job).await? else {
+        return Ok(None);
+    };
+    by_id::<EEvaluation, _>(db, job.evaluation).await
+}
+
+pub async fn load_evaluation_with_job_lock<C: ConnectionTrait>(
+    db: &C,
+    job: ExecJobId,
+) -> Result<Option<MEvaluation>, DbErr> {
+    let Some(job) = EExecJob::find_by_id(job)
+        .lock(LockType::NoKeyUpdate)
+        .one(db)
+        .await?
+    else {
         return Ok(None);
     };
     by_id::<EEvaluation, _>(db, job.evaluation).await

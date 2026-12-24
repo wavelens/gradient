@@ -593,7 +593,7 @@ pub async fn post_revoke_user_access(
     audit: Audit,
     Path(username): Path<String>,
 ) -> WebResult<Json<BaseResponse<RevokedUserAccessCounts>>> {
-    let user = find_other_user_as_superuser(&state, &caller, &username).await?;
+    let user = find_other_user_as_superuser(&state.web_db, &caller, &username).await?;
     let tx = state.web_db.inner().begin().await?;
     let revoked =
         gradient_db::access::delete_user_memberships_and_pending_invitations_skipping_configured_rows(
@@ -629,7 +629,7 @@ pub async fn set_user_active(
     Path(username): Path<String>,
     JsonBody(body): JsonBody<AccessRequest>,
 ) -> WebResult<Json<BaseResponse<UserAccessSummary>>> {
-    let user = find_other_user_as_superuser(&state, &caller, &username).await?;
+    let user = find_other_user_as_superuser(&state.web_db, &caller, &username).await?;
     if user.managed && user.account_origin == AccountOrigin::DeclaredInStateFile {
         return Err(SharedRefusal::StateManaged(Change::Modify, Resource::User).into());
     }
@@ -653,12 +653,12 @@ pub async fn set_user_active(
 }
 
 async fn find_other_user_as_superuser(
-    state: &ServerState,
+    db: &WebDb,
     caller: &MUser,
     username: &str,
 ) -> WebResult<MUser> {
     require_superuser(caller, Permission::WriteSuperuser)?;
-    let user = find_user_by_username(&state.web_db, username).await?;
+    let user = find_user_by_username(db, username).await?;
     if user.id == caller.id {
         return Err(AccountAdminActionRefusal::CannotRevokeOwnAccess.into());
     }

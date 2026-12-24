@@ -21,6 +21,7 @@ use axum::extract::FromRequestParts;
 use axum::extract::rejection::ExtensionRejection;
 use axum::http::request::Parts;
 use gradient_core::ServerState;
+use gradient_types::SecretString;
 use gradient_types::ids::UserId;
 use password_auth::{generate_hash, verify_password};
 use rand::distr::{Alphanumeric, SampleString};
@@ -352,7 +353,12 @@ impl PasswordAttemptLimit {
             .remove_wrong_sign_in_attempts_through_recorded_attempt(recorded_attempt);
     }
 
-    pub(crate) fn sign_in_cookie(&self, state: &ServerState, user_id: UserId) -> WebResult<String> {
+    pub(crate) fn sign_in_cookie(
+        &self,
+        jwt_secret: &SecretString,
+        use_tls: bool,
+        user_id: UserId,
+    ) -> WebResult<String> {
         let claims = SignInCookieClaims {
             user_id,
             browser_id: self
@@ -360,12 +366,8 @@ impl PasswordAttemptLimit {
                 .unwrap_or_else(Uuid::now_v7),
             exp: (chrono::Utc::now() + SIGN_IN_COOKIE_LIFETIME).timestamp(),
         };
-        let token = sign_claims(&state.jwt_secret, &claims).context("sign the sign-in cookie")?;
-        let secure = if state.config.server.use_tls {
-            "; Secure"
-        } else {
-            ""
-        };
+        let token = sign_claims(jwt_secret, &claims).context("sign the sign-in cookie")?;
+        let secure = if use_tls { "; Secure" } else { "" };
         Ok(format!(
             "{SIGN_IN_COOKIE_NAME}={token}; HttpOnly{secure}; SameSite=Strict; Path=/; Max-Age={}",
             SIGN_IN_COOKIE_LIFETIME.num_seconds()

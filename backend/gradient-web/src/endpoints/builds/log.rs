@@ -96,7 +96,7 @@ pub async fn get_build_log(
     } else {
         (LogBodyFormat::JsonAnswer, "application/json")
     };
-    let body = stream_filtered_log(Arc::clone(&state), log_attempt, body_format, filter).await?;
+    let body = stream_filtered_log(state.db(), log_attempt, body_format, filter).await?;
     Ok(([(header::CONTENT_TYPE, content_type)], body).into_response())
 }
 
@@ -126,7 +126,7 @@ pub(crate) async fn post_build_log(
         ProjectItemAccessRequirement::PublicProjectOrCanViewProject,
     )
     .await?;
-    let log = live_log_readers.build_log_stream(&state, ctx.shared_build.id);
+    let log = live_log_readers.build_log_stream(state.db(), ctx.shared_build.id);
     let db = state.web_db.clone();
     let access =
         credentials.watch_caller_access_with_recheck(Method::POST, move |user, api_key| {

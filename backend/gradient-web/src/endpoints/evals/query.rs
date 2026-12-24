@@ -316,7 +316,8 @@ pub async fn get_evaluation_builds(
                 .await?
                 .ok_or_else(|| WebError::not_found(Resource::Build))?
                 .derivation;
-        let _permit = DependencyClosurePermit::acquire(&state).await?;
+        let _permit =
+            DependencyClosurePermit::acquire(&state.memory.dependency_closure_permits).await?;
         let allowed =
             gradient_db::graph::closure::reachable_through_build_inputs(&state.web_db, &[root])
                 .await?;

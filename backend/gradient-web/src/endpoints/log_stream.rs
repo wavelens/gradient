@@ -10,10 +10,9 @@ use async_stream::stream;
 use axum::body::Body;
 use futures::stream::BoxStream;
 use futures::{Stream, StreamExt, pin_mut};
-use gradient_core::ServerState;
+use gradient_db::DbContext;
 use gradient_db::status::log_tail::LogTail;
 use gradient_types::BuildAttemptId;
-use std::sync::Arc;
 use std::time::Duration;
 
 pub const KEEPALIVE: Duration = Duration::from_secs(15);
@@ -109,7 +108,7 @@ pub enum LogBodyFormat {
 }
 
 pub async fn stream_filtered_log(
-    state: Arc<ServerState>,
+    db: DbContext,
     attempt: Option<BuildAttemptId>,
     format: LogBodyFormat,
     filter: impl Fn(String) -> String + Send + 'static,
@@ -117,7 +116,7 @@ pub async fn stream_filtered_log(
     let mut tail = LogTail::default();
     let first = match attempt {
         Some(attempt) => {
-            tail.appended(&state.web_db, state.log_storage.as_ref(), attempt)
+            tail.appended(&db.web_db, db.storage.log_storage.as_ref(), attempt)
                 .await?
         }
         None => None,
@@ -136,7 +135,7 @@ pub async fn stream_filtered_log(
                 LogBodyFormat::JsonAnswer => json_string_content(&text)?,
             };
             part = tail
-                .appended(&state.web_db, state.log_storage.as_ref(), attempt)
+                .appended(&db.web_db, db.storage.log_storage.as_ref(), attempt)
                 .await
                 .inspect_err(|error| {
                     tracing::warn!(%attempt, error = format!("{error:#}"), "Failed to read the rest of a build log.");

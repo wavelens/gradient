@@ -167,12 +167,22 @@ async fn dependency_closure_permit_is_refused_while_all_are_taken() {
     let state = gradient_test_support::state::TestState::new().build();
     let mut held = Vec::new();
     for _ in 0..8 {
-        held.push(DependencyClosurePermit::acquire(&state).await.unwrap());
+        held.push(
+            DependencyClosurePermit::acquire(&state.memory.dependency_closure_permits)
+                .await
+                .unwrap(),
+        );
     }
 
-    let refused = DependencyClosurePermit::acquire(&state).await.err();
+    let refused = DependencyClosurePermit::acquire(&state.memory.dependency_closure_permits)
+        .await
+        .err();
 
     assert!(matches!(refused, Some(WebError::DependencyWalkBusy { .. })));
     held.pop();
-    assert!(DependencyClosurePermit::acquire(&state).await.is_ok());
+    assert!(
+        DependencyClosurePermit::acquire(&state.memory.dependency_closure_permits)
+            .await
+            .is_ok()
+    );
 }

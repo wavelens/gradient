@@ -79,7 +79,7 @@ jobs:
                -e '[a-z_]+: Arc<(ServerState|AppState)>' . \
                | grep -v -E -e '^\./gradient-(core|test-support)/' \
                    -e '^\./src/scheduler_speed_test/server\.rs' \
-                   -e '^\./gradient-web/src/(lib|otlp|audit|scope|authorization/oidc|endpoints/(webhooks|notices)/scope)\.rs' \
+                   -e '^\./gradient-web/src/(lib|otlp|audit|scope|upload_body|extractors/mod|password_hashing_and_wrong_sign_in_attempts|authorization/oidc|endpoints/(webhooks|notices)/scope)\.rs' \
                    -e '^\./gradient-(effects|ssh|scheduler)/src/lib\.rs' \
                    -e '^\./gradient-ssh/src/session\.rs' \
                    -e '^\./gradient-proto/src/(outbound|handler/handles|handler/inbound|handler/upload/commit)\.rs' \

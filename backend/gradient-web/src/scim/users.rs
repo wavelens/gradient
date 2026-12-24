@@ -14,6 +14,8 @@ use sea_orm::Set;
 use serde::Deserialize;
 
 use gradient_core::ServerState;
+use gradient_db::WebDb;
+use gradient_db::users::ScimAccountAccess;
 use gradient_db::users::{ScimUserFilter, ValidatedNewUser};
 use gradient_entity::user::{ActiveModel as UserActive, Model as UserModel};
 use gradient_types::events::EventOwner;
@@ -123,7 +125,7 @@ pub async fn get(
     State(state): State<Arc<ServerState>>,
     Path(id): Path<String>,
 ) -> ScimResult<impl IntoResponse> {
-    let u = find_user(&state, &id).await?;
+    let u = find_user(&state.web_db, &build_scim_account_access(&state), &id).await?;
     Ok(scim_json(StatusCode::OK, UserResource::from(&u)))
 }
 
@@ -151,10 +153,14 @@ pub async fn create(
         {
             return Err(ScimError::conflict("userName already exists"));
         }
-        let account = find_user(&state, &existing.id.to_string())
-            .await
-            .map_err(|_| ScimError::conflict("userName already exists"))?;
-        let account = overwrite_user(&state, &audit, account, &body).await?;
+        let account = find_user(
+            &state.web_db,
+            &build_scim_account_access(&state),
+            &existing.id.to_string(),
+        )
+        .await
+        .map_err(|_| ScimError::conflict("userName already exists"))?;
+        let account = overwrite_user(&state.web_db, &audit, account, &body).await?;
         return Ok(scim_json(StatusCode::CREATED, UserResource::from(&account)));
     }
 
@@ -197,13 +203,13 @@ pub async fn replace(
     Path(id): Path<String>,
     Json(body): Json<UserRequest>,
 ) -> ScimResult<impl IntoResponse> {
-    let u = find_user(&state, &id).await?;
-    let u = overwrite_user(&state, &audit, u, &body).await?;
+    let u = find_user(&state.web_db, &build_scim_account_access(&state), &id).await?;
+    let u = overwrite_user(&state.web_db, &audit, u, &body).await?;
     Ok(scim_json(StatusCode::OK, UserResource::from(&u)))
 }
 
 async fn overwrite_user(
-    state: &ServerState,
+    web_db: &WebDb,
     audit: &Audit,
     user: UserModel,
     body: &UserRequest,
@@ -222,7 +228,7 @@ async fn overwrite_user(
 
     active.active = Set(body.active);
     let updated = gradient_db::users::update_user_and_delete_credentials_when_inactive(
-        state.web_db.inner(),
+        web_db.inner(),
         active,
     )
     .await
@@ -275,7 +281,7 @@ pub async fn patch(
     Path(id): Path<String>,
     Json(body): Json<PatchRequest>,
 ) -> ScimResult<impl IntoResponse> {
-    let before = find_user(&state, &id).await?;
+    let before = find_user(&state.web_db, &build_scim_account_access(&state), &id).await?;
     let mut active: UserActive = before.clone().into();
     for op in &body.operations {
         if !matches!(op.op.to_ascii_lowercase().as_str(), "replace" | "add") {
@@ -309,7 +315,7 @@ pub async fn delete(
     audit: Audit,
     Path(id): Path<String>,
 ) -> ScimResult<impl IntoResponse> {
-    let before = find_user(&state, &id).await?;
+    let before = find_user(&state.web_db, &build_scim_account_access(&state), &id).await?;
     let hard = before.account_origin == AccountOrigin::ScimProvisionedByIdentityProvider
         && state
             .config
@@ -349,12 +355,11 @@ pub async fn delete(
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn find_user(state: &ServerState, id: &str) -> ScimResult<UserModel> {
+async fn find_user(web_db: &WebDb, access: &ScimAccountAccess, id: &str) -> ScimResult<UserModel> {
     let user_id = id
         .parse::<UserId>()
         .map_err(|_| ScimError::not_found("user not found"))?;
-    let access = build_scim_account_access(state);
-    gradient_db::users::fetch_scim_user_by_id(state.web_db.inner(), &access, user_id)
+    gradient_db::users::fetch_scim_user_by_id(web_db.inner(), access, user_id)
         .await?
         .ok_or_else(|| ScimError::not_found("user not found"))
 }

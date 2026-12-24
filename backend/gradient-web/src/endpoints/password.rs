@@ -23,6 +23,7 @@ use axum::{Extension, Json};
 pub use gradient_api_types::{
     ChangeUserPasswordRequest, PasswordResetRequest, ResetPasswordRequest,
 };
+use gradient_ci::CiContext;
 use gradient_core::ServerState;
 use gradient_db::users::{
     find_active_user_by_reset_token_hash_for_update, find_user_for_password_login,
@@ -106,9 +107,9 @@ pub(super) async fn send_credentials_changed_mail(
     }
 }
 
-async fn send_password_changed_mail(state: &ServerState, user: &MUser) {
+async fn send_password_changed_mail(email: &dyn EmailSender, user: &MUser) {
     send_credentials_changed_mail(
-        state.email.as_ref(),
+        email,
         &user.email,
         "The password of your Gradient account changed",
         &format!(
@@ -166,7 +167,7 @@ pub(crate) async fn put_user_password(
     audit
         .write(Action::UserPasswordChange, EventOwner::default(), None)
         .await;
-    send_password_changed_mail(&state, &user).await;
+    send_password_changed_mail(state.email.as_ref(), &user).await;
     Ok(ok_json("Password changed".to_string()))
 }
 
@@ -190,9 +191,9 @@ pub async fn post_password_reset_request(
     if !state.email.is_enabled() {
         return Err(PasswordRefusal::MailNotConfigured.into());
     }
-    let server = Arc::clone(&state);
+    let ctx = state.ci();
     state.shutdown.spawn(async move {
-        if let Err(e) = mail_reset_link(&server, &body.loginname).await {
+        if let Err(e) = mail_reset_link(&ctx, &body.loginname).await {
             tracing::warn!(error = %e, "Failed to send the password reset email");
         }
     });
@@ -201,27 +202,28 @@ pub async fn post_password_reset_request(
     ))
 }
 
-async fn mail_reset_link(state: &ServerState, loginname: &str) -> anyhow::Result<()> {
-    let requires_verified_email = state
+async fn mail_reset_link(ctx: &CiContext, loginname: &str) -> anyhow::Result<()> {
+    let requires_verified_email = ctx
+        .db
         .config
         .email
         .as_ref()
         .is_some_and(|email| email.require_verification);
-    let account = find_user_for_password_login(&state.web_db, loginname)
+    let account = find_user_for_password_login(&ctx.db.web_db, loginname)
         .await?
         .filter(|user| {
             user.active
                 && user.password.is_some()
                 && !user.email.is_empty()
                 && (user.email_verified || !requires_verified_email)
-                && !is_managed_by_scim_or_state_file(user, state.config.scim.is_some())
+                && !is_managed_by_scim_or_state_file(user, ctx.db.config.scim.is_some())
         });
     let Some(user) = account else {
         return Ok(());
     };
     let token = generate_token();
     if !store_reset_token(
-        &state.web_db,
+        &ctx.db.web_db,
         user.id,
         hash_reset_token(&token),
         gradient_types::now(),
@@ -230,12 +232,11 @@ async fn mail_reset_link(state: &ServerState, loginname: &str) -> anyhow::Result
     {
         return Ok(());
     }
-    state
-        .email
+    ctx.email
         .send_password_reset_email(
             &user.email,
             &user.name,
-            &password_reset_page_url(&state.config.server.frontend_url, &token),
+            &password_reset_page_url(&ctx.db.config.server.frontend_url, &token),
         )
         .await
 }
@@ -292,8 +293,12 @@ pub(crate) async fn post_password_reset(
             None,
         )
         .await;
-    send_password_changed_mail(&state, &user).await;
-    let sign_in_cookie = password_attempt_limit.sign_in_cookie(&state, user.id)?;
+    send_password_changed_mail(state.email.as_ref(), &user).await;
+    let sign_in_cookie = password_attempt_limit.sign_in_cookie(
+        &state.jwt_secret,
+        state.config.server.use_tls,
+        user.id,
+    )?;
     Ok((
         [(SET_COOKIE, sign_in_cookie)],
         ok_json("Password changed".to_string()),

@@ -7,8 +7,9 @@
 use crate::error::{ErrorCode, WebResult};
 use crate::refusal::{Refusal, RefusalStatus};
 use crate::scope::WorkCaller;
-use gradient_core::ServerState;
+use gradient_db::DbContext;
 use gradient_db::caches::capacity::UPLOAD_STORAGE_LIMIT_ERROR;
+use gradient_db::caches::upload_capacity::UploadCapacity;
 use gradient_db::caches::upload_capacity::{StorageLimits, UploadRefusalReason, UploadReservation};
 use gradient_types::MCache;
 use gradient_util::upstream_cache_credential::UpstreamCacheCredentialError;
@@ -149,22 +150,21 @@ pub(crate) enum CacheRefusal {
 }
 
 pub(crate) async fn try_reserve_upload_bytes(
-    state: &ServerState,
+    db: &DbContext,
+    upload_capacity: &UploadCapacity,
     cache: &MCache,
     uploader: &WorkCaller,
     declared: u64,
 ) -> WebResult<UploadReservation> {
     let user = uploader.user_id().or(cache.created_by);
     let limits = StorageLimits {
-        instance_gb: state.config.cache.max_storage_gb,
-        user_gb: state.config.cache.max_user_storage_gb,
+        instance_gb: db.config.cache.max_storage_gb,
+        user_gb: db.config.cache.max_user_storage_gb,
     };
-    let reserved = state
-        .memory
-        .upload_capacity
+    let reserved = upload_capacity
         .reserve_upload(
-            &state.web_db,
-            &state.wake,
+            &db.web_db,
+            &db.wake,
             limits,
             std::slice::from_ref(cache),
             user,
