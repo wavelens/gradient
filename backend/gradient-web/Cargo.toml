@@ -48,7 +48,6 @@ base64        = { workspace = true }
 blake3        = { workspace = true }
 bytes         = { workspace = true }
 chrono        = { workspace = true }
-git-url-parse = { workspace = true }
 hex           = { workspace = true }
 password-auth = { workspace = true }
 prometheus    = { workspace = true }

@@ -34,7 +34,6 @@ chrono      = { workspace = true }
 flate2      = { workspace = true }
 futures     = { workspace = true }
 git2        = { workspace = true }
-git-url-parse = { workspace = true }
 harmonia-file-nar     = { workspace = true }
 harmonia-store-path   = { workspace = true }
 harmonia-store-remote = { workspace = true }
