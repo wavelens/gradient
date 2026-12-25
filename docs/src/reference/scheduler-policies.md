@@ -84,7 +84,7 @@ The saturation check can use live worker load and the predicted peak memory. The
 |---|---|
 | Download | Compressed size of all missing inputs times the time per megabyte of recent downloads by that worker |
 | Paths | Fixed time per transfer, plus the number of missing inputs times the time per path. Both come from recent downloads by that worker |
-| Build | Build time estimate for the selected core count, adjusted by the CPU score of the worker, plus the learned slowdown for each build already running on that worker. 4% when measurements are too few. |
+| Build | Build time estimate for the selected core count, adjusted by the CPU score of the worker, plus the learned slowdown for each build already running on that worker. 4% when that worker has too few measurements. |
 | Upload | A fixed time plus the output size times the time per megabyte, both from recent uploads by that worker. Compression is part of that time |
 
 - A worker that already has every output only performs the upload.
