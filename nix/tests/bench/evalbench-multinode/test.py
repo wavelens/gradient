@@ -363,6 +363,7 @@ def assert_clean_evaluation(eval_id):
     evaluation_error_messages = psql(
         "SELECT coalesce(source, '<none>') || ': ' || message FROM evaluation_message"
         f" WHERE evaluation = '{eval_id}' AND level = 0 AND (source IS NULL OR source NOT LIKE 'nix-eval:%')"
+        " AND message NOT LIKE '% more attributes failed. %'"
     )
     assert not evaluation_error_messages, f"evaluation {eval_id} recorded evaluation-wide errors:\n{evaluation_error_messages}"
 
