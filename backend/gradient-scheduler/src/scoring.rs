@@ -37,9 +37,6 @@ impl Scoring {
         &self,
         db: &impl sea_orm::ConnectionTrait,
     ) -> Result<(), sea_orm::DbErr> {
-        let slowdown_per_extra_build = self.instance.load().slowdown_per_extra_build(None);
-        self.build_history
-            .refresh(db, slowdown_per_extra_build)
-            .await
+        self.build_history.refresh(db).await
     }
 }

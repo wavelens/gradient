@@ -511,10 +511,11 @@ fn ready_chain_step_check_at_scale() {
             assigned_build_job_count: 10,
             ..WorkerMetricsView::default()
         }),
+        worker_id: Some("w1"),
         ..WorkerContext::default()
     };
     let instance = InstanceContext {
-        fallback_slowdown_per_extra_build: Some(0.08),
+        contention_per_worker: [("w1".to_owned(), 0.08)].into(),
         ..InstanceContext::default()
     };
 

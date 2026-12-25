@@ -217,7 +217,7 @@ const RECENT_TRANSFER_WINDOW_HOURS: i64 = 24;
 pub(crate) const TRANSFER_COST_WINDOW_DAYS: i64 = 7;
 #[derive(Debug, FromQueryResult)]
 struct SlowdownPerBuildFitRow {
-    worker_id: Option<String>,
+    worker_id: String,
     fit_row_count: i64,
     build_count_range: Option<f64>,
     intercept: Option<f64>,
@@ -252,7 +252,7 @@ gradient_db::sql! {
                (regr_slope(relative_build_time, concurrency)
                  / NULLIF(regr_intercept(relative_build_time, concurrency), 0))::float8 AS slope
         FROM relative
-        GROUP BY GROUPING SETS ((worker_id), ())
+        GROUP BY worker_id
     "#,
         params = [Now, Int(4000)];
 }
@@ -265,9 +265,7 @@ const MAX_BUILD_CONTENTION_PER_BUILD: f64 = 0.5;
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct LearnedBuildSlopes {
     pub contention_per_worker: HashMap<String, f64>,
-    pub fallback_slowdown_per_extra_build: Option<f64>,
     pub measured_relative_build_time_per_worker: HashMap<String, RelativeBuildTimeCurve>,
-    pub fallback_measured_relative_build_time: Option<RelativeBuildTimeCurve>,
 }
 
 fn trusted_slowdown_slope(row: &SlowdownPerBuildFitRow) -> Option<f64> {
@@ -284,24 +282,18 @@ fn trusted_slowdown_slope(row: &SlowdownPerBuildFitRow) -> Option<f64> {
 }
 
 fn learned_build_slopes(rows: Vec<SlowdownPerBuildFitRow>) -> LearnedBuildSlopes {
-    let mut learned = LearnedBuildSlopes::default();
-    for row in rows {
-        let Some(slope) = trusted_slowdown_slope(&row) else {
-            continue;
-        };
-        match row.worker_id {
-            Some(worker_id) => {
-                learned.contention_per_worker.insert(worker_id, slope);
-            }
-            None => learned.fallback_slowdown_per_extra_build = Some(slope),
-        }
+    LearnedBuildSlopes {
+        contention_per_worker: rows
+            .into_iter()
+            .filter_map(|row| trusted_slowdown_slope(&row).map(|slope| (row.worker_id, slope)))
+            .collect(),
+        ..Default::default()
     }
-    learned
 }
 
 #[derive(Debug, FromQueryResult)]
 struct BuildTimeByRunningBuildsRow {
-    worker_id: Option<String>,
+    worker_id: String,
     architecture: String,
     pname: String,
     concurrent_builds: i32,
@@ -334,8 +326,7 @@ gradient_db::sql! {
                COUNT(*)::bigint AS row_count,
                AVG(LN(build_ms))::float8 AS mean_log_build_ms
         FROM measured
-        GROUP BY GROUPING SETS ((worker_id, architecture, pname, concurrent_builds),
-                                (architecture, pname, concurrent_builds))
+        GROUP BY worker_id, architecture, pname, concurrent_builds
     "#,
         params = [Now, Int(4000)];
 }
@@ -507,43 +498,27 @@ fn build_relative_build_time_curves(
     mut learned: LearnedBuildSlopes,
     rows: Vec<BuildTimeByRunningBuildsRow>,
 ) -> LearnedBuildSlopes {
-    let mut rows_by_worker: HashMap<Option<String>, Vec<BuildTimeByRunningBuildsRow>> =
-        HashMap::new();
+    let mut rows_by_worker: HashMap<String, Vec<BuildTimeByRunningBuildsRow>> = HashMap::new();
     for row in rows {
         rows_by_worker
             .entry(row.worker_id.clone())
             .or_default()
             .push(row);
     }
-    let fleet_parallel_slowdown = learned.fallback_slowdown_per_extra_build;
-    let fleet_curve = rows_by_worker.remove(&None).and_then(|cells| {
-        RelativeBuildTimeCurve::new(
-            &fit_build_time_by_running_builds(&cells),
-            fleet_parallel_slowdown.unwrap_or(0.0),
-            None,
-        )
-    });
     for (worker_id, cells) in rows_by_worker {
-        let Some(worker_id) = worker_id else {
-            continue;
-        };
         let slope = learned
             .contention_per_worker
             .get(&worker_id)
             .copied()
-            .or(fleet_parallel_slowdown)
-            .unwrap_or(0.0);
-        if let Some(curve) = RelativeBuildTimeCurve::new(
-            &fit_build_time_by_running_builds(&cells),
-            slope,
-            fleet_curve.as_ref(),
-        ) {
+            .unwrap_or(gradient_pool::score::weights::BUILD_CONTENTION_PER_BUILD);
+        if let Some(curve) =
+            RelativeBuildTimeCurve::new(&fit_build_time_by_running_builds(&cells), slope)
+        {
             learned
                 .measured_relative_build_time_per_worker
                 .insert(worker_id, curve);
         }
     }
-    learned.fallback_measured_relative_build_time = fleet_curve;
     learned
 }
 
@@ -844,19 +819,10 @@ pub async fn compute_instance_context(
         upload_slots: counts.upload_slots,
         storage_backlog_limit_secs: counts.storage_backlog_limit_secs,
         contention_per_worker: fits.parallel_slowdown.value.contention_per_worker.clone(),
-        fallback_slowdown_per_extra_build: fits
-            .parallel_slowdown
-            .value
-            .fallback_slowdown_per_extra_build,
         measured_relative_build_time_per_worker: fits
             .parallel_slowdown
             .value
             .measured_relative_build_time_per_worker
-            .clone(),
-        fallback_measured_relative_build_time: fits
-            .parallel_slowdown
-            .value
-            .fallback_measured_relative_build_time
             .clone(),
         ..Default::default()
     }
@@ -1229,10 +1195,6 @@ mod tests {
             .await
             .expect("the fit query runs");
 
-        let fleet = learned
-            .fallback_slowdown_per_extra_build
-            .expect("a fleet slope");
-        assert!((0.075..=0.085).contains(&fleet), "fleet slope {fleet}");
         let worker = learned.contention_per_worker["w1"];
         assert!((0.075..=0.085).contains(&worker), "worker slope {worker}");
         db.finish().await;
@@ -1257,10 +1219,6 @@ mod tests {
             .await
             .expect("the fit query runs");
 
-        let fleet = learned
-            .fallback_slowdown_per_extra_build
-            .expect("a fleet slope");
-        assert!((0.075..=0.085).contains(&fleet), "fleet slope {fleet}");
         for worker_id in ["w1", "w2"] {
             let slope = learned.contention_per_worker[worker_id];
             assert!(
@@ -1275,27 +1233,42 @@ mod tests {
     async fn concurrent_build_slowdown_fit_moves_build_times_to_the_reference_core_score() {
         let db = gradient_fixtures::database::TestDatabase::create().await;
         let conn = db.connection();
-        for (pname, alone_ms) in [("hello", 10_000), ("curl", 60_000), ("openssl", 300_000)] {
-            insert_worker_build_metrics(&conn, "fast", Some(4_000), runs_of(pname, 0, alone_ms))
+        for (pname, alone_ms, slow_worker_builds) in [
+            ("hello", 10_000, 10),
+            ("curl", 60_000, 10),
+            ("openssl", 300_000, 10),
+            ("zlib", 5_000, 0),
+            ("bash", 40_000, 0),
+            ("perl", 200_000, 0),
+        ] {
+            for (worker_id, core_score, concurrent_builds) in [
+                ("slow", 2_000, slow_worker_builds),
+                ("fast", 4_000, 10 - slow_worker_builds),
+            ] {
+                let build_ms = alone_ms * 4_000 / i64::from(core_score)
+                    * (100 + 8 * i64::from(concurrent_builds))
+                    / 100;
+                insert_worker_build_metrics(
+                    &conn,
+                    worker_id,
+                    Some(core_score),
+                    runs_of(pname, concurrent_builds, build_ms),
+                )
                 .await;
-            let slow_beside_ten = alone_ms * 2 * 18 / 10;
-            insert_worker_build_metrics(
-                &conn,
-                "slow",
-                Some(2_000),
-                runs_of(pname, 10, slow_beside_ten),
-            )
-            .await;
+            }
         }
 
         let learned = concurrent_build_slowdown_fit(&conn, gradient_types::now())
             .await
             .expect("the fit query runs");
 
-        let fleet = learned
-            .fallback_slowdown_per_extra_build
-            .expect("a fleet slope");
-        assert!((0.075..=0.085).contains(&fleet), "fleet slope {fleet}");
+        for worker_id in ["slow", "fast"] {
+            let slope = learned.contention_per_worker[worker_id];
+            assert!(
+                (0.075..=0.085).contains(&slope),
+                "{worker_id} slope {slope}"
+            );
+        }
         db.finish().await;
     }
 
@@ -1303,7 +1276,7 @@ mod tests {
     fn a_trusted_slowdown_slope_needs_twenty_rows_and_stays_between_zero_and_a_half() {
         let fit = |fit_row_count, slope| {
             trusted_slowdown_slope(&SlowdownPerBuildFitRow {
-                worker_id: None,
+                worker_id: "w1".into(),
                 fit_row_count,
                 build_count_range: Some(10.0),
                 intercept: Some(1.0),
@@ -1322,7 +1295,7 @@ mod tests {
     fn a_trusted_slowdown_slope_needs_a_concurrency_range_of_four_and_a_positive_intercept() {
         let fit = |build_count_range, intercept| {
             trusted_slowdown_slope(&SlowdownPerBuildFitRow {
-                worker_id: Some("w1".into()),
+                worker_id: "w1".into(),
                 fit_row_count: 20,
                 build_count_range: Some(build_count_range),
                 intercept: Some(intercept),
@@ -1337,7 +1310,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn concurrent_build_slowdown_fit_leaves_a_worker_with_close_concurrencies_to_the_fleet() {
+    async fn only_wide_parallel_build_range_gets_slowdown() {
         let db = gradient_fixtures::database::TestDatabase::create().await;
         let conn = db.connection();
         for (pname, alone_ms) in [("hello", 10_000), ("curl", 60_000), ("openssl", 300_000)] {
@@ -1354,7 +1327,6 @@ mod tests {
             .await
             .expect("the fit query runs");
 
-        assert!(learned.fallback_slowdown_per_extra_build.is_some());
         assert!(learned.contention_per_worker.contains_key("w1"));
         assert!(!learned.contention_per_worker.contains_key("w2"));
         db.finish().await;
@@ -1373,7 +1345,6 @@ mod tests {
             .await
             .expect("the fit query runs");
 
-        assert_eq!(learned.fallback_slowdown_per_extra_build, None);
         assert!(learned.contention_per_worker.is_empty());
         db.finish().await;
     }
@@ -1394,14 +1365,13 @@ mod tests {
             .await
             .expect("the fit query runs");
 
-        assert_eq!(learned.fallback_slowdown_per_extra_build, None);
         assert!(learned.contention_per_worker.is_empty());
         db.finish().await;
     }
 
     fn cell(pname: &str, count: i32, rows: i64, build_ms: f64) -> BuildTimeByRunningBuildsRow {
         BuildTimeByRunningBuildsRow {
-            worker_id: None,
+            worker_id: "w1".into(),
             architecture: "x86_64-linux".into(),
             pname: pname.into(),
             concurrent_builds: count,
@@ -1546,16 +1516,11 @@ mod tests {
             .await
             .expect("the fit queries run");
 
-        let worker = &learned.measured_relative_build_time_per_worker["w1"];
-        let fleet = learned
-            .fallback_measured_relative_build_time
-            .expect("a fleet curve");
+        let curve = &learned.measured_relative_build_time_per_worker["w1"];
         for others in [0, 2, 4, 6] {
             let expected = 1.0 + 0.08 * f64::from(others);
-            for curve in [worker, &fleet] {
-                let actual = curve.relative_build_time(others);
-                assert!((actual - expected).abs() < 0.02, "r({others}) = {actual}");
-            }
+            let actual = curve.relative_build_time(others);
+            assert!((actual - expected).abs() < 0.02, "r({others}) = {actual}");
         }
         db.finish().await;
     }
@@ -1574,7 +1539,6 @@ mod tests {
             .expect("the fit queries run");
 
         assert!(learned.measured_relative_build_time_per_worker.is_empty());
-        assert_eq!(learned.fallback_measured_relative_build_time, None);
         db.finish().await;
     }
 

@@ -415,7 +415,6 @@ mod tests {
     fn a_learned_slowdown_of_the_candidate_worker_lengthens_its_run_time() {
         let inst = InstanceContext {
             contention_per_worker: std::collections::HashMap::from([("w1".into(), 0.1)]),
-            fallback_slowdown_per_extra_build: Some(0.08),
             ..Default::default()
         };
         let job = build_job(built(100_000));
@@ -427,8 +426,8 @@ mod tests {
             |worker_id| estimate(&ctx(&job, 0, false), &on_worker(worker_id), &inst).build_secs;
 
         assert!((build_secs(Some("w1")) - 200.0).abs() < 1e-9);
-        assert!((build_secs(Some("w2")) - 180.0).abs() < 1e-9);
-        assert!((build_secs(None) - 180.0).abs() < 1e-9);
+        assert!((build_secs(Some("w2")) - 140.0).abs() < 1e-9);
+        assert!((build_secs(None) - 140.0).abs() < 1e-9);
     }
 
     #[test]

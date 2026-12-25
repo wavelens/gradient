@@ -6683,7 +6683,7 @@ mod tests {
             build.estimate = BuildEstimate::fixed(None, Some(10_000), 3);
         });
         let instance = InstanceContext {
-            fallback_slowdown_per_extra_build: Some(0.08),
+            contention_per_worker: [("w2".to_owned(), 0.08)].into(),
             ..InstanceContext::default()
         };
         let saturated = |chain_step_builds_over_limit| {
