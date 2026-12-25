@@ -689,38 +689,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "axum_typed_multipart"
-version = "0.17.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9d5b17d41717e718fd1f973354ce9447f2406e5ac51781a7f745758e34c63e43"
-dependencies = [
- "anyhow",
- "async-trait",
- "axum",
- "axum_typed_multipart_macros",
- "bytes",
- "futures-core",
- "futures-util",
- "tempfile",
- "thiserror 2.0.21",
- "tokio",
-]
-
-[[package]]
-name = "axum_typed_multipart_macros"
-version = "0.17.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0fbbae315ceda6383fc2268384aa6555600c22c36c4e557f5a236ded183d2bb5"
-dependencies = [
- "darling 0.24.1",
- "heck 0.5.0",
- "proc-macro2",
- "quote",
- "syn 3.0.9",
- "ubyte",
-]
-
-[[package]]
 name = "backtrace"
 version = "0.3.76"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1794,12 +1762,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1aaf95b3e5c8f23aa320147307562d361db0ae0d51242340f558153b4eb2439b"
 
 [[package]]
-name = "downcast"
-version = "0.11.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1435fa1053d8b2fbbe9be7e97eca7f33d37b28409959813daefc1446a14247f1"
-
-[[package]]
 name = "doxygen-bindgen"
 version = "0.1.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2236,15 +2198,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "fragile"
-version = "2.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8878864ba14bb86e818a412bfd6f18f9eabd4ec0f008a28e8f7eb61db532fcf9"
-dependencies = [
- "futures-core",
-]
-
-[[package]]
 name = "fs_extra"
 version = "1.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2487,7 +2440,6 @@ name = "gradient-cache"
 version = "2.1.1"
 dependencies = [
  "anyhow",
- "async-trait",
  "base64 0.23.1",
  "bytes",
  "chrono",
@@ -2499,9 +2451,7 @@ dependencies = [
  "gradient-db",
  "gradient-entity",
  "gradient-fixtures",
- "gradient-git-host",
  "gradient-graph",
- "gradient-notify",
  "gradient-sources",
  "gradient-storage",
  "gradient-test-support",
@@ -2509,15 +2459,11 @@ dependencies = [
  "gradient-util",
  "harmonia-store-path",
  "harmonia-utils-hash",
- "mockall",
  "nix 0.31.3",
- "object_store",
- "ractor",
  "sea-orm",
  "serde",
  "serde_json",
  "tempfile",
- "thiserror 2.0.21",
  "tokio",
  "tokio-test",
  "tracing",
@@ -2533,7 +2479,6 @@ dependencies = [
  "anyhow",
  "async-trait",
  "base64 0.23.1",
- "bytes",
  "chrono",
  "crypter",
  "flate2",
@@ -2553,7 +2498,6 @@ dependencies = [
  "gradient-wire",
  "hex",
  "hmac",
- "num_enum",
  "rand 0.10.3",
  "reqwest",
  "sea-orm",
@@ -2564,7 +2508,6 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tracing",
- "utoipa",
  "uuid",
  "wiremock",
 ]
@@ -2601,7 +2544,6 @@ dependencies = [
  "hex",
  "reqwest",
  "sea-orm",
- "serde",
  "serde_json",
  "sha2 0.11.1",
  "tar",
@@ -2611,7 +2553,6 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "url",
- "utoipa",
  "uuid",
  "wiremock",
  "zstd",
@@ -2663,7 +2604,6 @@ version = "2.1.1"
 dependencies = [
  "anyhow",
  "async-trait",
- "bytes",
  "chrono",
  "clap",
  "futures",
@@ -2749,7 +2689,6 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
- "tokio-test",
  "utoipa",
  "uuid",
 ]
@@ -2797,7 +2736,6 @@ dependencies = [
  "anyhow",
  "async-trait",
  "base64 0.23.1",
- "bytes",
  "chrono",
  "git2",
  "gradient-types",
@@ -2922,7 +2860,6 @@ dependencies = [
  "serde_json",
  "tokio",
  "tracing",
- "utoipa",
 ]
 
 [[package]]
@@ -3045,7 +2982,6 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tracing",
- "utoipa",
  "uuid",
  "wiremock",
 ]
@@ -3307,7 +3243,6 @@ dependencies = [
  "gradient-git-host",
  "gradient-graph",
  "gradient-notify",
- "gradient-proto",
  "gradient-sources",
  "gradient-storage",
  "gradient-types",
@@ -3327,7 +3262,6 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
- "tokio-tungstenite 0.30.0",
  "uuid",
  "zstd",
 ]
@@ -3340,7 +3274,6 @@ dependencies = [
  "base64 0.23.1",
  "chrono",
  "clap",
- "cron",
  "email_address",
  "gradient-api-types",
  "gradient-derive",
@@ -3363,7 +3296,6 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
- "tracing",
  "url",
  "utoipa",
  "uuid",
@@ -3429,7 +3361,6 @@ dependencies = [
  "axum",
  "axum-streams",
  "axum-test",
- "axum_typed_multipart",
  "badgelib",
  "base64 0.23.1",
  "blake3",
@@ -3488,7 +3419,6 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
- "tokio-test",
  "tokio-tungstenite 0.30.0",
  "tokio-util",
  "tonic",
@@ -3566,11 +3496,9 @@ dependencies = [
  "gradient-types",
  "gradient-util",
  "gradient-vm",
- "gradient-wildcard",
  "gradient-wire",
  "gradient-worker-client",
  "harmonia-daemon",
- "harmonia-file-nar",
  "harmonia-protocol",
  "harmonia-store-content-address",
  "harmonia-store-derivation",
@@ -3580,13 +3508,11 @@ dependencies = [
  "harmonia-utils-signature",
  "hex",
  "ipnet",
- "libc",
  "nix 0.31.3",
  "nix-bindings",
  "percent-encoding",
  "rand 0.10.3",
  "reqwest",
- "rkyv",
  "rusqlite",
  "sd-notify",
  "serde",
@@ -5019,32 +4945,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "mockall"
-version = "0.15.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1a6ceddfe3ce334925e96bf420fdb2dcee5bed6c632a168ece622676dadeaf8a"
-dependencies = [
- "cfg-if",
- "downcast",
- "fragile",
- "mockall_derive",
- "predicates",
- "predicates-tree",
-]
-
-[[package]]
-name = "mockall_derive"
-version = "0.15.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9cfe16fbe8a314aeec0b861ac24e60b1e123e97634bab045475b9d6a18416fd8"
-dependencies = [
- "cfg-if",
- "proc-macro2",
- "quote",
- "syn 2.0.119",
-]
-
-[[package]]
 name = "module-lattice"
 version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6103,32 +6003,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "85eae3c4ed2f50dcfe72643da4befc30deadb458a9b590d720cde2f2b1e97da9"
 dependencies = [
  "zerocopy",
-]
-
-[[package]]
-name = "predicates"
-version = "3.1.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ada8f2932f28a27ee7b70dd6c1c39ea0675c55a36879ab92f3a715eaa1e63cfe"
-dependencies = [
- "anstyle",
- "predicates-core",
-]
-
-[[package]]
-name = "predicates-core"
-version = "1.0.10"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cad38746f3166b4031b1a0d39ad9f954dd291e7854fcc0eed52ee41a0b50d144"
-
-[[package]]
-name = "predicates-tree"
-version = "1.0.13"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d0de1b847b39c8131db0467e9df1ff60e6d0562ab8e9a16e568ad0fdb372e2f2"
-dependencies = [
- "predicates-core",
- "termtree",
 ]
 
 [[package]]
@@ -8198,12 +8072,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "termtree"
-version = "0.5.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8f50febec83f5ee1df3015341d8bd429f2d1cc62bcba7ea2076759d315084683"
-
-[[package]]
 name = "thiserror"
 version = "1.0.69"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8851,12 +8719,6 @@ dependencies = [
  "quote",
  "syn 3.0.9",
 ]
-
-[[package]]
-name = "ubyte"
-version = "0.10.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f720def6ce1ee2fc44d40ac9ed6d3a59c361c80a75a7aa8e75bb9baed31cf2ea"
 
 [[package]]
 name = "uds_windows"

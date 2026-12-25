@@ -28,7 +28,6 @@ gradient-storage   = { workspace = true }
 
 anyhow            = { workspace = true }
 async-trait       = { workspace = true }
-bytes             = { workspace = true }
 chrono            = { workspace = true }
 futures           = { workspace = true }
 inventory         = { workspace = true }
@@ -55,3 +54,7 @@ tempfile = { workspace = true }
 harmonia-file-nar = { workspace = true }
 tar               = { workspace = true }
 zstd              = { workspace = true }
+
+[package.metadata.cargo-shear]
+# Kept only to activate Cargo features: `sqlx` and `sqlx-core` enable TLS for database connections and load the root certificates of the system, respectively.
+ignored = ["sqlx", "sqlx-core"]

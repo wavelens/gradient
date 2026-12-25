@@ -42,15 +42,11 @@ base64                = { workspace = true }
 bytes                 = { workspace = true }
 chrono                = { workspace = true }
 futures               = { workspace = true }
-harmonia-file-nar              = { workspace = true }
 governor              = { workspace = true }
 hex                   = { workspace = true }
 sha2                  = { workspace = true }
 reqwest               = { workspace = true }
-utoipa            = { workspace = true }
 sea-orm               = { workspace = true }
-serde                 = { workspace = true }
-serde_json            = { workspace = true }
 tempfile              = { workspace = true }
 thiserror             = { workspace = true }
 tokio                 = { workspace = true, features = ["process", "macros", "fs", "io-util", "rt", "sync", "time"] }
@@ -60,9 +56,9 @@ uuid                  = { workspace = true }
 zstd                  = { workspace = true }
 
 ed25519-compact   = { workspace = true }
-tar               = { workspace = true }
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 harmonia-file-nar = { workspace = true, features = ["test"] }
 gradient-entity = { workspace = true, features = ["testing"] }
 gradient-fixtures = { workspace = true }
@@ -70,3 +66,5 @@ gradient-test-support = { workspace = true }
 tracing-subscriber = { workspace = true }
 wiremock     = { workspace = true }
 zstd         = { workspace = true }
+serde_json = { workspace = true }
+tar = { workspace = true }

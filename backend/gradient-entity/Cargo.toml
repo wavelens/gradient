@@ -33,4 +33,3 @@ uuid       = { workspace = true }
 
 [dev-dependencies]
 tokio      = { workspace = true, features = ["macros"] }
-tokio-test = { workspace = true }

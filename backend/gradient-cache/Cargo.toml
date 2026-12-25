@@ -23,7 +23,6 @@ server = [
     "dep:gradient-core",
     "dep:gradient-ci",
     "dep:gradient-sources",
-    "dep:gradient-git-host",
     "dep:gradient-db",
     "dep:gradient-graph",
     "dep:gradient-util",
@@ -34,12 +33,9 @@ server = [
     "dep:bytes",
     "dep:chrono",
     "dep:futures",
-    "dep:object_store",
-    "dep:ractor",
     "dep:sea-orm",
     "dep:serde",
     "dep:serde_json",
-    "dep:thiserror",
     "dep:tokio",
     "dep:uuid",
     "dep:zstd",
@@ -49,7 +45,6 @@ server = [
 gradient-core       = { workspace = true, optional = true }
 gradient-ci = { workspace = true, optional = true }
 gradient-sources = { workspace = true, optional = true }
-gradient-git-host = { workspace = true, optional = true }
 gradient-db = { workspace = true, optional = true }
 gradient-graph = { workspace = true, optional = true }
 gradient-storage = { workspace = true }
@@ -59,26 +54,20 @@ gradient-entity = { workspace = true, optional = true }
 harmonia-store-path = { workspace = true, optional = true }
 
 anyhow              = { workspace = true }
-async-trait         = { workspace = true }
 base64              = { workspace = true, optional = true }
 bytes               = { workspace = true, optional = true }
 chrono              = { workspace = true, optional = true }
 futures             = { workspace = true, optional = true }
-object_store        = { workspace = true, optional = true }
-ractor              = { workspace = true, optional = true }
 sea-orm             = { workspace = true, optional = true }
 serde               = { workspace = true, optional = true }
 serde_json          = { workspace = true, optional = true }
-thiserror           = { workspace = true, optional = true }
 tokio               = { workspace = true, features = ["process", "macros"], optional = true }
 tracing             = { workspace = true }
 uuid                = { workspace = true, optional = true }
 zstd                = { workspace = true, optional = true }
 
 [dev-dependencies]
-mockall      = { workspace = true }
 tempfile     = { workspace = true }
-gradient-notify = { workspace = true }
 gradient-fixtures = { workspace = true }
 gradient-daemon = { workspace = true, features = ["mock"] }
 ed25519-compact = { workspace = true }
