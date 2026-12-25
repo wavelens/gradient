@@ -19,7 +19,14 @@ use tracing_subscriber::{
 use crate::trace_file;
 
 pub const NOISY_DEPS: &[&str] = &[
-    "hyper", "h2", "sqlx", "sea_orm", "tower", "reqwest", "rustls",
+    "hyper",
+    "h2",
+    "sqlx",
+    "sea_orm",
+    "tower",
+    "reqwest",
+    "rustls",
+    "harmonia_protocol",
 ];
 
 pub type AdditionalTracingLayer = Box<dyn Layer<Registry> + Send + Sync>;
