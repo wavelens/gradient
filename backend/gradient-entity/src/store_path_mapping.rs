@@ -127,6 +127,10 @@ impl StorePathMapper {
         self.mapping.inbound(self.context, hash)
     }
 
+    pub fn outbound_hash(&self, hash: StoreHash) -> StoreHash {
+        self.mapping.outbound(self.context, hash)
+    }
+
     pub fn inbound_text_if_exact_store_path(&self, text: &str) -> Result<String, StorePathError> {
         let path = OriginalStorePath::parse(text)?;
         Ok(TextParts::split(text).join(&self.mapping.inbound(self.context, path.hash().clone())))

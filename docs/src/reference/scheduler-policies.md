@@ -82,23 +82,23 @@ The saturation check can use live worker load and the predicted peak memory. The
 
 | Part | Estimate |
 |---|---|
-| Download | Missing size at the learned storage read cost, shared with the other downloads over 1 MiB in flight. A worker link too slow for that sharing counts with the time at its own speed when that time is longer |
-| Paths | Missing paths times the per-path time of recent prefetches |
+| Download | Compressed size of all missing inputs times the time per megabyte of recent downloads by that worker |
+| Paths | Fixed time per transfer, plus the number of missing inputs times the time per path. Both come from recent downloads by that worker |
 | Build | Build time estimate for the selected core count, adjusted by the CPU score of the worker, plus the learned slowdown for each build already running on that worker. 4% when measurements are too few. |
-| Upload | Output size at the learned storage write cost, shared with the other uploads over 1 MiB in flight. A worker link too slow for that sharing counts with the time at its own speed when that time is longer |
+| Upload | A fixed time plus the output size times the time per megabyte, both from recent uploads by that worker. Compression is part of that time |
 
 - A worker that already has every output only performs the upload.
 - All outputs in an upstream cache remove the build. The download then amounts to a time per output plus a time per megabyte.
-- Medians over the substitutions of the last 7 days can yield both of those times. Below 20 small and 20 large substitutions, the worker download speed is the default.
+- Missing inputs include every path that the direct inputs reference and that the worker lacks.
+- The transfers of the last 7 days yield all transfer times, separately for each worker. Workers with few transfers take values close to those of all workers together.
+- An instance without transfers starts with 0.1 s per transfer, 0.05 s per path, 100 MB/s for downloads and 50 MB/s for uploads.
 - The job's own outputs can supply the output size once all of them have a size. An upstream narinfo can supply it before any build, and otherwise earlier builds of the package can.
 - An evaluation can take the mean fetch time and mean evaluation time of its task over the last 7 days. A job only counts the parts it actually performs, so downloads and paths drop out.
 - With no recorded runs of a part for a task, the mean across all tasks fill in.
-- The storage share split the best total throughput of the last hour across the transfers in flight plus this one.
-- Storage throughput default to 150 MB/s for reads and 140 MB/s for writes until the first measurement.
-- A least-squares fit of prefetch time over its megabytes and paths in the last 24 hours can yield the per-path time. With fewer than 100 prefetches, each path cost 0.18 s.
-- An architecture without build history can use the instance's median build time. Most builds finish in under a second, and a few long builds pull the mean far above a typical build.
+- Packages without earlier builds get a prediction from packages with similar names, inputs and system features.
+- An instance without build history can use its median build time. Most builds finish in under a second and a few long builds pull the mean far above a typical build.
 - Clamp the CPU score ratio between 0.5 and 2.
-- Workers measure upload, download and disk speed from their own NAR transfers, substitutions and builds. Transfers under 1 MiB drop out of these measurements.
+- The upload, download and disk speeds of the job board don't enter the estimate.
 
 The cap of 3600 lie below the 4000 of `WaitTimeRule`, so a long-waiting job can always overtake a shorter one. A prioritized job, with its 5000, can outrank any estimate gap. The penalty of `ResourceSaturationRule` include the cap and can still keep a build off a saturated worker.
 

@@ -18,7 +18,7 @@ use gradient_types::ids::{EvaluationId, ExecJobAttemptId, ExecJobId, ProjectId, 
 use gradient_wire::types::ExecJob;
 
 use crate::exec_secrets::ResolvedSecretNames;
-use crate::pending_job_input_store_paths::PendingJobInputStorePath;
+use crate::missing_download_paths::StorePathNode;
 
 #[derive(Debug, Clone)]
 pub struct PendingExecJob {
@@ -41,8 +41,7 @@ pub struct PendingExecJob {
     pub keep_vm_running: bool,
     pub attempts_done: u32,
     pub last_phase: Option<Phase>,
-    pub shared_direct_input_store_paths_with_probe_words_and_nar_sizes:
-        Arc<[PendingJobInputStorePath]>,
+    pub shared_direct_input_store_paths_with_probe_words_and_nar_sizes: Arc<[Arc<StorePathNode>]>,
     pub queued_at: chrono::NaiveDateTime,
     pub ready_at: chrono::NaiveDateTime,
     pub rescore_count: u32,

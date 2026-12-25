@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use gradient_entity::ids::{DispatchedJobId, EvaluationId};
 use gradient_fixtures::shape::{Shape, shape};
-use gradient_pool::score::{BuildEstimate, InstanceContext, StorageTransferCost};
+use gradient_pool::score::{BuildEstimate, InstanceContext};
 use gradient_wire::types::{BuildStage, JobKind};
 use sea_orm::ConnectionTrait;
 
@@ -30,15 +30,11 @@ fn four_builds() -> Shape {
 }
 
 fn storage_of_one_mb_per_sec() -> InstanceContext {
-    let one_mb_per_sec = StorageTransferCost {
-        shared_storage_mbps: Some(8.0),
-        ..Default::default()
-    };
     InstanceContext {
         storage_backlog_limit_secs: 120,
         compression_ratio: Some(1.0),
-        upload_cost: one_mb_per_sec,
-        download_cost: one_mb_per_sec,
+        storage_upload_rate_mbps: Some(8.0),
+        storage_download_rate_mbps: Some(8.0),
         ..Default::default()
     }
 }

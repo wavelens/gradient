@@ -342,8 +342,6 @@ async fn instance_metrics_pass(
         total_workers: clamp_to_u32(c.workers),
         idle_workers: clamp_to_u32(c.idle_workers),
         cpu_core_score_mean: c.cpu_core_score_mean,
-        upload_speed_mean_mbps: c.upload_speed_mean_mbps,
-        download_speed_mean_mbps: c.download_speed_mean_mbps,
         download_slots: u32::try_from(scheduler.db.config.nar.max_concurrent_downloads.get())
             .unwrap_or(u32::MAX),
         upload_slots: u32::try_from(scheduler.db.config.upload.concurrency.get())

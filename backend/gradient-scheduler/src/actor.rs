@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use gradient_db::graph::can_start::ParentWithPendingInput;
 use gradient_db::scheduling::build_input_closure::ClosureQueryRow;
 use gradient_pool::score::rules::worker_can_take_chain_step_past_limit;
-use gradient_pool::score::weights::{MAX_BUSY_WORKER_WAIT_SECONDS, is_large_transfer};
+use gradient_pool::score::weights::MAX_BUSY_WORKER_WAIT_SECONDS;
 use gradient_pool::score::{InstanceContext, ScoringPolicy, WorkerContext};
 use gradient_types::ids::{
     ClusterAttemptId, DerivationBuildId, DerivationId, DispatchedJobId, EvaluationId, ProjectId,
@@ -30,6 +30,7 @@ use crate::jobs::{
     RefusedAndRevokedReattachedJobs, RevokedJobs, WorkerJobScore,
     score_worker_job_by_missing_inputs, visible_to, worker_capability_flags_allow_job,
 };
+use crate::missing_download_paths::collect_missing_paths;
 use crate::storage_backlog::{AssignedJobTransfers, BuildTransfer, TransferLoadSnapshot};
 use crate::uncommitted_job_assignments::{UncommittedJobAssignment, UncommittedJobAssignments};
 use gradient_pool::session_port::{SessionPort, SessionSignal};
@@ -139,8 +140,6 @@ pub struct Counts {
     pub pending_builds: u32,
     pub active_builds: u32,
     pub cpu_core_score_mean: Option<f64>,
-    pub upload_speed_mean_mbps: Option<f64>,
-    pub download_speed_mean_mbps: Option<f64>,
     pub storage_backlog: crate::jobs::StorageBacklogSnapshot,
 }
 
@@ -1012,9 +1011,7 @@ impl SchedulerCore {
     fn enter_stage(&mut self, worker: &str, job_id: &str, stage: BuildStage) {
         let before = self.transfers.transfer_load();
         if self.pool.enter_stage(worker, job_id, stage) {
-            let large = self.job_transfer_is_large(job_id, stage);
-            self.transfers
-                .set_job_stage_count(worker, job_id, stage, large);
+            self.transfers.set_job_stage(worker, job_id, stage);
         }
         self.fill_after_transfer_load_drop(before);
         self.request_one_worker_fill(worker);
@@ -1058,17 +1055,21 @@ impl SchedulerCore {
         if !matches!(build, PendingJob::Build(_)) {
             return;
         }
-        let present = build
-            .direct_inputs()
-            .iter()
-            .map(|input| input.store_path_bloom_filter_probe_words)
+        let downloaded = collect_missing_paths(
+            self.pool.worker_local_store_bloom_filter(worker),
+            build.direct_inputs(),
+        );
+        let present: Vec<[u64; 2]> = downloaded
+            .into_iter()
+            .map(|path| path.store_path_bloom_filter_probe_words)
             .chain(
                 build
                     .output_path_bloom_filter_probe_words_after_store_path_mapping()
                     .iter()
                     .copied(),
             )
-            .flatten();
+            .flatten()
+            .collect();
         self.pool
             .add_store_path_probe_words_to_worker_local_store_bloom_filter(worker, present);
     }
@@ -1587,14 +1588,14 @@ impl SchedulerCore {
         visible_free_workers.sort_unstable_by(|(a, a_score), (b, b_score)| {
             (
                 a != reporting_worker,
-                a_score.missing_nar_size,
-                a_score.missing_count,
+                a_score.missing.nar_size,
+                a_score.missing.path_count,
                 a,
             )
                 .cmp(&(
                     b != reporting_worker,
-                    b_score.missing_nar_size,
-                    b_score.missing_count,
+                    b_score.missing.nar_size,
+                    b_score.missing.path_count,
                     b,
                 ))
         });
@@ -2050,9 +2051,7 @@ impl SchedulerCore {
 
     fn refresh_instance_context(&self, instance: &mut InstanceContext) {
         instance.downloads_in_flight = self.transfers.downloads;
-        instance.large_downloads_in_flight = self.transfers.large_downloads;
         instance.uploads_in_flight = self.transfers.uploads;
-        instance.large_uploads_in_flight = self.transfers.large_uploads;
         let mut backlog = std::mem::take(&mut instance.storage_backlog);
         if instance.storage_backlog_limit_secs == 0 {
             return;
@@ -2074,18 +2073,6 @@ impl SchedulerCore {
             output_nar_bytes: job.estimate.output_nar_bytes,
             upload_expected_at: self.tracker.active_job_upload_expected_at(job_id),
         })
-    }
-
-    fn job_transfer_is_large(&self, job_id: &str, stage: BuildStage) -> bool {
-        let nar_bytes = match stage {
-            BuildStage::Prefetch => self.tracker.active_job_missing_nar_size(job_id),
-            BuildStage::Upload => self
-                .tracker
-                .active_build_job(job_id)
-                .and_then(|job| job.estimate.output_nar_bytes),
-            BuildStage::Build => return false,
-        };
-        is_large_transfer(nar_bytes)
     }
 
     fn warm_exec_peers(&self, worker: &str, kind: &JobKind) -> Vec<crate::jobs::ExecPeer> {
@@ -3258,8 +3245,6 @@ impl CoreActor {
                     pending_builds,
                     active_builds,
                     cpu_core_score_mean: core.pool.mean_cpu_core_score(),
-                    upload_speed_mean_mbps: core.pool.mean_upload_speed_mbps(),
-                    download_speed_mean_mbps: core.pool.mean_download_speed_mbps(),
                     storage_backlog: core.tracker.latest_storage_backlog(),
                 });
             }
@@ -3496,11 +3481,7 @@ mod tests {
         pending_build(&mut core, 1_000, |job| {
             job.shared_direct_input_store_paths_with_probe_words_and_nar_sizes = hashes
                 .iter()
-                .map(|hash| crate::pending_job_input_store_paths::PendingJobInputStorePath {
-                    store_path_bloom_filter_probe_words:
-                        gradient_wire::worker_store_path_bloom_filter::decode_store_path_hash_into_two_u64_words(hash),
-                    nar_size: 33_000_000,
-                })
+                .map(|hash| crate::missing_download_paths::StorePathNode::without_references(gradient_wire::worker_store_path_bloom_filter::decode_store_path_hash_into_two_u64_words(hash), 33_000_000))
                 .collect::<Vec<_>>()
                 .into();
         });
@@ -3533,11 +3514,7 @@ mod tests {
             pending_build(&mut core, 1_000, |job| {
                 job.shared_direct_input_store_paths_with_probe_words_and_nar_sizes = hashes
                     .iter()
-                    .map(|hash| crate::pending_job_input_store_paths::PendingJobInputStorePath {
-                        store_path_bloom_filter_probe_words:
-                            gradient_wire::worker_store_path_bloom_filter::decode_store_path_hash_into_two_u64_words(hash),
-                        nar_size: 33_000_000,
-                    })
+                    .map(|hash| crate::missing_download_paths::StorePathNode::without_references(gradient_wire::worker_store_path_bloom_filter::decode_store_path_hash_into_two_u64_words(hash), 33_000_000))
                     .collect::<Vec<_>>()
                     .into();
             });
@@ -3595,11 +3572,7 @@ mod tests {
             job.estimate.avg_cores = Some(2.0);
             job.shared_direct_input_store_paths_with_probe_words_and_nar_sizes = hashes
                 .iter()
-                .map(|hash| crate::pending_job_input_store_paths::PendingJobInputStorePath {
-                    store_path_bloom_filter_probe_words:
-                        gradient_wire::worker_store_path_bloom_filter::decode_store_path_hash_into_two_u64_words(hash),
-                    nar_size: 33_000_000,
-                })
+                .map(|hash| crate::missing_download_paths::StorePathNode::without_references(gradient_wire::worker_store_path_bloom_filter::decode_store_path_hash_into_two_u64_words(hash), 33_000_000))
                 .collect::<Vec<_>>()
                 .into();
         });
@@ -3883,11 +3856,7 @@ mod tests {
     ) -> String {
         let inputs: Arc<[_]> = input_hashes
             .iter()
-            .map(|hash| crate::pending_job_input_store_paths::PendingJobInputStorePath {
-                store_path_bloom_filter_probe_words:
-                    gradient_wire::worker_store_path_bloom_filter::decode_store_path_hash_into_two_u64_words(hash),
-                nar_size: 33_000_000,
-            })
+            .map(|hash| crate::missing_download_paths::StorePathNode::without_references(gradient_wire::worker_store_path_bloom_filter::decode_store_path_hash_into_two_u64_words(hash), 33_000_000))
             .collect();
         pending_build(core, 1_000, |job| {
             job.chain = gradient_pool::score::ChainRank {
@@ -4168,10 +4137,7 @@ mod tests {
     const MB: u64 = 1_000_000;
 
     fn storage_of(mb_per_sec: f64, limit_secs: u64) -> InstanceContext {
-        let rate = gradient_pool::score::StorageTransferCost {
-            shared_storage_mbps: Some(mb_per_sec * 8.0),
-            ..Default::default()
-        };
+        let rate = Some(mb_per_sec * 8.0);
         InstanceContext {
             wait_secs: gradient_pool::score::Windowed {
                 w1h: Some(1.0),
@@ -4179,8 +4145,8 @@ mod tests {
             },
             storage_backlog_limit_secs: limit_secs,
             compression_ratio: Some(1.0),
-            upload_cost: rate,
-            download_cost: rate,
+            storage_upload_rate_mbps: rate,
+            storage_download_rate_mbps: rate,
             ..Default::default()
         }
     }
@@ -4258,13 +4224,9 @@ mod tests {
 
     fn pending_large_download(core: &mut SchedulerCore) -> String {
         pending_build(core, 1_000, |job| {
-            job.shared_direct_input_store_paths_with_probe_words_and_nar_sizes = [
-                crate::pending_job_input_store_paths::PendingJobInputStorePath {
-                    store_path_bloom_filter_probe_words: None,
-                    nar_size: 5 << 20,
-                },
-            ]
-            .into();
+            job.shared_direct_input_store_paths_with_probe_words_and_nar_sizes =
+                [crate::missing_download_paths::StorePathNode::without_references(None, 5 << 20)]
+                    .into();
         })
     }
 
@@ -4407,11 +4369,7 @@ mod tests {
         let job_id = pending_build(&mut core, 50_000, |job| {
             job.shared_direct_input_store_paths_with_probe_words_and_nar_sizes = hashes
                 .iter()
-                .map(|hash| crate::pending_job_input_store_paths::PendingJobInputStorePath {
-                    store_path_bloom_filter_probe_words:
-                        gradient_wire::worker_store_path_bloom_filter::decode_store_path_hash_into_two_u64_words(hash),
-                    nar_size: 33_000_000,
-                })
+                .map(|hash| crate::missing_download_paths::StorePathNode::without_references(gradient_wire::worker_store_path_bloom_filter::decode_store_path_hash_into_two_u64_words(hash), 33_000_000))
                 .collect::<Vec<_>>()
                 .into();
         });
@@ -5358,27 +5316,10 @@ mod tests {
         Release(usize, usize),
     }
 
-    fn count_inflight_transfers_by_scan(core: &SchedulerCore) -> [u32; 4] {
-        let large_in = |stage, nar_bytes: &dyn Fn(&str) -> Option<u64>| {
-            u32::try_from(
-                core.pool
-                    .fleet_job_ids_in(stage)
-                    .filter(|job_id| is_large_transfer(nar_bytes(job_id)))
-                    .count(),
-            )
-            .unwrap()
-        };
+    fn count_inflight_transfers_by_scan(core: &SchedulerCore) -> [u32; 2] {
         [
             core.pool.fleet_jobs_in(BuildStage::Prefetch),
-            large_in(BuildStage::Prefetch, &|job_id| {
-                core.tracker.active_job_missing_nar_size(job_id)
-            }),
             core.pool.fleet_jobs_in(BuildStage::Upload),
-            large_in(BuildStage::Upload, &|job_id| {
-                core.tracker
-                    .active_build_job(job_id)
-                    .and_then(|job| job.estimate.output_nar_bytes)
-            }),
         ]
     }
 
@@ -5478,10 +5419,9 @@ mod tests {
                         pending_build(&mut core, 1_000, |job| {
                             let nar_size = if index % 2 == 0 { 100 } else { 5 << 20 };
                             job.shared_direct_input_store_paths_with_probe_words_and_nar_sizes = [
-                                crate::pending_job_input_store_paths::PendingJobInputStorePath {
-                                    store_path_bloom_filter_probe_words: None,
-                                    nar_size,
-                                },
+                                crate::missing_download_paths::StorePathNode::without_references(
+                                    None, nar_size,
+                                ),
                             ]
                             .into();
                             job.estimate.output_nar_bytes = [None, Some(100), Some(5 << 20)]
@@ -5507,12 +5447,7 @@ mod tests {
                     }
                     let counted = &core.transfers;
                     prop_assert_eq!(
-                        [
-                            counted.downloads,
-                            counted.large_downloads,
-                            counted.uploads,
-                            counted.large_uploads
-                        ],
+                        [counted.downloads, counted.uploads],
                         count_inflight_transfers_by_scan(&core)
                     );
                     let now = Instant::now();
@@ -5794,15 +5729,12 @@ mod tests {
 
     fn uncached_100_mb_input_paths(
         count: usize,
-    ) -> Arc<[crate::pending_job_input_store_paths::PendingJobInputStorePath]> {
-        vec![
-            crate::pending_job_input_store_paths::PendingJobInputStorePath {
-                store_path_bloom_filter_probe_words: None,
-                nar_size: 100_000_000,
-            };
-            count
-        ]
-        .into()
+    ) -> Arc<[Arc<crate::missing_download_paths::StorePathNode>]> {
+        (0..count)
+            .map(|_| {
+                crate::missing_download_paths::StorePathNode::without_references(None, 100_000_000)
+            })
+            .collect()
     }
 
     fn make_test_fleet(base_time: chrono::NaiveDateTime) -> SchedulerCore {

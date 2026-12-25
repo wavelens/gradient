@@ -13,7 +13,7 @@ use gradient_entity::store_path::STORE_DIR;
 use gradient_graph::read_derivation_from_trusted_nar::{
     TrustedDerivationFiles, VerifiedDerivationCache,
 };
-use gradient_scheduler::pending_job_input_store_paths::stored_store_path_to_bloom_filter_probe_words;
+use gradient_scheduler::missing_download_paths::stored_store_path_to_bloom_filter_probe_words;
 use gradient_types::StorePathMapper;
 use gradient_types::ids::{DerivationBuildId, ProjectId};
 use gradient_wire::codec::Proto;

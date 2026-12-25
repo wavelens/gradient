@@ -280,7 +280,6 @@ mod tests {
                 reported_build_ms: (!oom).then_some(1.0),
                 cpu_time_ms: None,
                 output_nar_bytes: None,
-                upload_ms: None,
                 lower_bound: oom,
                 created_at: gradient_types::now(),
                 traits: Default::default(),
@@ -343,7 +342,6 @@ mod tests {
         let mut uploaded = row(id, derivation, 64, false);
         uploaded.sample.created_at = created_at;
         uploaded.sample.output_nar_bytes = Some(4_096);
-        uploaded.sample.upload_ms = Some(800.0);
         let expected = uploaded.sample.clone();
 
         store.add(vec![uploaded]);
@@ -356,29 +354,6 @@ mod tests {
         store.add(vec![unchanged]);
         assert_eq!(store.samples(), vec![expected]);
         assert!(!store.samples_changed_since_last_fit);
-    }
-
-    #[test]
-    fn only_upload_times_from_trusted_workers_reach_the_project_estimate() {
-        let mut store = empty_sample_store_trusting_fixed_test_worker_for_fixture_project();
-        let mut trusted = with_inputs(&["cmake"]);
-        trusted.sample.upload_ms = Some(2_000.0);
-        let mut untrusted = with_inputs(&["cmake"]);
-        untrusted.sample.upload_ms = Some(90_000.0);
-        untrusted.worker_registration_id = Some(WorkerRegistrationId::new(Uuid::from_u128(2)));
-        store.add(vec![trusted, untrusted]);
-        let model = gradient_pool::estimate::Model::fit(&store.samples());
-        let key = key(&["cmake"]);
-
-        let upload = |project| {
-            model
-                .estimate(&key, &store.own(&key, project))
-                .own_upload_time
-                .map(|time| time.ms().round())
-        };
-
-        assert_eq!(upload(project_id()), Some(2_000.0));
-        assert_eq!(upload(ProjectId::now_v7()), None);
     }
 
     #[test]

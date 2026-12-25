@@ -43,7 +43,7 @@ use super::{
 };
 use crate::DispatchedJobCompletion;
 use crate::jobs::PendingJob;
-use crate::pending_job_input_store_paths::PendingJobInputStorePath;
+use crate::missing_download_paths::StorePathNode;
 
 const W1: &str = "w1";
 const W2: &str = "w2";
@@ -2957,12 +2957,10 @@ async fn r17_a_completed_fetch_job_enqueues_the_cached_follow_up_for_an_eval_wor
     );
     assert_eq!(
         *follow_up.shared_direct_input_store_paths_with_probe_words_and_nar_sizes,
-        [PendingJobInputStorePath {
-            store_path_bloom_filter_probe_words: decode_store_path_hash_into_two_u64_words(
-                SOURCE_HASH
-            ),
-            nar_size: 0,
-        }],
+        [StorePathNode::without_references(
+            decode_store_path_hash_into_two_u64_words(SOURCE_HASH),
+            0
+        )],
         "after 4: direct inputs of the follow-up"
     );
     assert_eq!(

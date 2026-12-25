@@ -9,8 +9,6 @@ pub mod channel_tarball;
 pub mod context;
 pub mod debug_info;
 pub mod digest;
-#[cfg(any(test, feature = "testing"))]
-pub mod disk_speed_limited_store;
 pub mod eval_cache_segment;
 pub mod hot;
 mod layout;

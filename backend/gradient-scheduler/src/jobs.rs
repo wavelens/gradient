@@ -25,9 +25,10 @@ use gradient_wire::worker_store_path_bloom_filter::WorkerStorePathBloomFilter;
 use crate::cluster::{ClusterBook, PendingCluster, ScoreLookup};
 use crate::count::clamp_to_u32;
 pub use crate::exec_job::{ExecAssignment, ExecPeer, PendingExecJob, exec_job_key};
-use crate::pending_job_input_store_paths::{
-    PendingJobInputStorePath,
-    build_pending_job_shared_inputs_from_stored_path_and_nar_size_pairs_with_optional_project_store_path_mapping,
+use crate::missing_download_paths::{
+    PendingDownload, StorePathNode,
+    build_pending_job_shared_inputs_from_stored_path_and_cache_info_pairs_with_optional_project_store_path_mapping,
+    missing_dependency_totals, store_holds,
 };
 use crate::pending_jobs::PendingJobs;
 use crate::worker_queued_job_counts::WorkerVisibleQueueCounts;
@@ -52,8 +53,7 @@ pub struct PendingEvalJob {
     pub commit_id: CommitId,
     pub repository: String,
     pub job: FlakeJob,
-    pub shared_direct_input_store_paths_with_probe_words_and_nar_sizes:
-        Arc<[PendingJobInputStorePath]>,
+    pub shared_direct_input_store_paths_with_probe_words_and_nar_sizes: Arc<[Arc<StorePathNode>]>,
     pub queued_at: chrono::NaiveDateTime,
     pub ready_at: chrono::NaiveDateTime,
     pub rescore_count: u32,
@@ -78,7 +78,7 @@ impl PendingEvalJob {
         let mut follow = self.clone();
         follow.job.steps = vec![FlakeStep::EvaluateFlake, FlakeStep::EvaluateDerivations];
         follow.shared_direct_input_store_paths_with_probe_words_and_nar_sizes =
-            build_pending_job_shared_inputs_from_stored_path_and_nar_size_pairs_with_optional_project_store_path_mapping(
+            build_pending_job_shared_inputs_from_stored_path_and_cache_info_pairs_with_optional_project_store_path_mapping(
                 mapper,
                 [(store_path.as_str(), None)],
             );
@@ -88,12 +88,6 @@ impl PendingEvalJob {
         };
         follow
     }
-}
-
-fn store_holds(local_store: Option<&WorkerStorePathBloomFilter>, words: Option<[u64; 2]>) -> bool {
-    local_store
-        .zip(words)
-        .is_some_and(|(filter, words)| filter.probably_contains_probe_words(words))
 }
 
 fn outputs_present(local_store: Option<&WorkerStorePathBloomFilter>, job: &PendingJob) -> bool {
@@ -131,20 +125,10 @@ pub fn score_worker_job_by_missing_inputs(
     local_store: Option<&WorkerStorePathBloomFilter>,
     job: &PendingJob,
 ) -> WorkerJobScore {
-    job.direct_inputs()
-        .iter()
-        .filter(|input| !store_holds(local_store, input.store_path_bloom_filter_probe_words))
-        .fold(
-            WorkerJobScore {
-                outputs_present: outputs_present(local_store, job),
-                ..WorkerJobScore::default()
-            },
-            |score, input| WorkerJobScore {
-                missing_count: score.missing_count.saturating_add(1),
-                missing_nar_size: score.missing_nar_size.saturating_add(input.nar_size),
-                ..score
-            },
-        )
+    WorkerJobScore {
+        missing: missing_dependency_totals(local_store, job.direct_inputs()),
+        outputs_present: outputs_present(local_store, job),
+    }
 }
 
 pub fn score_waiting_cluster_member_jobs_for_connected_workers<'a>(
@@ -171,8 +155,7 @@ pub struct PendingBuildJob {
     pub evaluation_id: EvaluationId,
     pub project_id: ProjectId,
     pub job: BuildJob,
-    pub shared_direct_input_store_paths_with_probe_words_and_nar_sizes:
-        Arc<[PendingJobInputStorePath]>,
+    pub shared_direct_input_store_paths_with_probe_words_and_nar_sizes: Arc<[Arc<StorePathNode>]>,
     pub output_path_bloom_filter_probe_words_after_store_path_mapping: Arc<[Option<[u64; 2]>]>,
     pub dependency_count: u32,
     pub critical_path_seconds: f64,
@@ -283,7 +266,7 @@ impl PendingJob {
         }
     }
 
-    pub fn direct_inputs(&self) -> &[PendingJobInputStorePath] {
+    pub fn direct_inputs(&self) -> &[Arc<StorePathNode>] {
         match self {
             PendingJob::Eval(j) => {
                 &j.shared_direct_input_store_paths_with_probe_words_and_nar_sizes
@@ -658,8 +641,9 @@ fn build_scoring_job_context_for_pending_job<'a>(
     now: chrono::NaiveDateTime,
 ) -> JobContext<'a> {
     JobContext {
-        missing_count: score.missing_count,
-        missing_nar_size: score.missing_nar_size,
+        missing_count: score.missing.path_count,
+        missing_nar_size: score.missing.nar_size,
+        missing_download_size: score.missing.download_size,
         outputs_present: score.outputs_present,
         substitute_outputs: job.substitute_outputs(),
         dependency_count: job.dependency_count(),
@@ -836,7 +820,7 @@ fn exec_candidate(
     peers: &[ExecPeer],
     now: chrono::NaiveDateTime,
 ) -> ScoredCandidate {
-    let breakdown = exec.score_on(worker.exec, score.missing_nar_size, peers, now);
+    let breakdown = exec.score_on(worker.exec, score.missing.nar_size, peers, now);
     ScoredCandidate {
         total: breakdown.total,
         choice: None,
@@ -862,7 +846,9 @@ fn assignment_record_with_snapshots(
         caps.map(|c| c.capabilities.clone()).unwrap_or_default(),
     ))
     .unwrap_or(serde_json::Value::Null);
-    let instance_context = serde_json::to_value(instance).unwrap_or(serde_json::Value::Null);
+    let worker_id = worker_ctx.worker_id.unwrap_or_default();
+    let instance_context =
+        serde_json::to_value(instance.for_worker(worker_id)).unwrap_or(serde_json::Value::Null);
     assignment_record_for(
         job_id,
         job,
@@ -957,8 +943,7 @@ fn mark_job_prioritized_if_in_evaluation_or_shared_builds(
 
 #[derive(Debug, Clone, Default)]
 pub struct WorkerJobScore {
-    pub missing_count: u32,
-    pub missing_nar_size: u64,
+    pub missing: PendingDownload,
     pub outputs_present: bool,
 }
 
@@ -1612,7 +1597,8 @@ impl JobTracker {
             free_slots_by_worker: HashMap::new(),
             jobs_left_to_others: HashSet::new(),
             worker_context,
-            instance_context: serde_json::to_value(instance).unwrap_or(serde_json::Value::Null),
+            instance_context: serde_json::to_value(instance.for_worker(worker_id))
+                .unwrap_or(serde_json::Value::Null),
         };
         ranked.first_job_id = waiting_wins.or_else(|| {
             self.first_build_no_better_idle_worker(
@@ -2426,7 +2412,7 @@ impl JobTracker {
                 missing_nar_size: Some(if missing.outputs_present {
                     0
                 } else {
-                    missing.missing_nar_size
+                    missing.missing.nar_size
                 }),
                 ..ActiveJob::new(worker_id, assignment_id, job)
             },
@@ -4162,7 +4148,7 @@ mod tests {
         assert_eq!(largest(&tracker), None);
     }
 
-    fn build_job(peer: ProjectId, required: Vec<PendingJobInputStorePath>) -> PendingJob {
+    fn build_job(peer: ProjectId, required: Vec<Arc<StorePathNode>>) -> PendingJob {
         build_job_arch(peer, required, "x86_64-linux", vec![])
     }
 
@@ -4220,7 +4206,7 @@ mod tests {
 
     fn build_job_arch(
         peer: ProjectId,
-        required: Vec<PendingJobInputStorePath>,
+        required: Vec<Arc<StorePathNode>>,
         architecture: &str,
         required_features: Vec<String>,
     ) -> PendingJob {
@@ -5003,11 +4989,11 @@ mod tests {
         let inputs = hashes
             .iter()
             .zip([100, 200, 300])
-            .map(|(hash, nar_size)| PendingJobInputStorePath {
-                store_path_bloom_filter_probe_words: decode_store_path_hash_into_two_u64_words(
-                    hash,
-                ),
-                nar_size,
+            .map(|(hash, nar_size)| {
+                StorePathNode::without_references(
+                    decode_store_path_hash_into_two_u64_words(hash),
+                    nar_size,
+                )
             })
             .collect();
         let mut tracker = JobTracker::new();
@@ -5654,13 +5640,7 @@ mod tests {
         let peer = ProjectId::now_v7();
         tracker.add_pending(
             "j1".into(),
-            build_job(
-                peer,
-                vec![PendingJobInputStorePath {
-                    store_path_bloom_filter_probe_words: None,
-                    nar_size: 0,
-                }],
-            ),
+            build_job(peer, vec![StorePathNode::without_references(None, 0)]),
         );
         tracker.add_pending("j2".into(), eval_job(peer));
 
@@ -5847,10 +5827,7 @@ mod tests {
         assert!(words.is_some());
         assert_eq!(
             *follow.shared_direct_input_store_paths_with_probe_words_and_nar_sizes,
-            [PendingJobInputStorePath {
-                store_path_bloom_filter_probe_words: words,
-                nar_size: 0,
-            }]
+            [StorePathNode::without_references(words, 0)]
         );
     }
 
@@ -5877,10 +5854,7 @@ mod tests {
     #[test]
     fn an_assigned_job_keeps_the_nar_bytes_it_has_to_fetch() {
         let mut tracker = JobTracker::new();
-        let input = |nar_size| PendingJobInputStorePath {
-            store_path_bloom_filter_probe_words: None,
-            nar_size,
-        };
+        let input = |nar_size| StorePathNode::without_references(None, nar_size);
         tracker.add_pending(
             "build:1".into(),
             build_job(ProjectId::now_v7(), vec![input(300), input(500)]),
@@ -6478,11 +6452,11 @@ mod tests {
     fn build_with_large_inputs() -> PendingJob {
         let inputs = INPUT_HASHES
             .iter()
-            .map(|hash| PendingJobInputStorePath {
-                store_path_bloom_filter_probe_words: decode_store_path_hash_into_two_u64_words(
-                    hash,
-                ),
-                nar_size: 4 << 30,
+            .map(|hash| {
+                StorePathNode::without_references(
+                    decode_store_path_hash_into_two_u64_words(hash),
+                    4 << 30,
+                )
             })
             .collect();
         build_job(ProjectId::now_v7(), inputs)
@@ -6558,11 +6532,11 @@ mod tests {
     ) -> PendingJob {
         let inputs = hashes
             .iter()
-            .map(|hash| PendingJobInputStorePath {
-                store_path_bloom_filter_probe_words: decode_store_path_hash_into_two_u64_words(
-                    hash,
-                ),
-                nar_size,
+            .map(|hash| {
+                StorePathNode::without_references(
+                    decode_store_path_hash_into_two_u64_words(hash),
+                    nar_size,
+                )
             })
             .collect();
         let PendingJob::Build(mut build) = build_job(ProjectId::now_v7(), inputs) else {

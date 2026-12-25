@@ -1056,14 +1056,6 @@ impl WorkerPool {
         })
     }
 
-    pub fn mean_upload_speed_mbps(&self) -> Option<f64> {
-        self.mean_of(|s| s.upload_speed_mbps.map(f64::from))
-    }
-
-    pub fn mean_download_speed_mbps(&self) -> Option<f64> {
-        self.mean_of(|s| s.download_speed_mbps.map(f64::from))
-    }
-
     fn mean_of(&self, value: impl Fn(&WorkerShared) -> Option<f64>) -> Option<f64> {
         let values: Vec<f64> = self
             .workers
@@ -1279,18 +1271,6 @@ mod tests {
         assert_eq!(jobs, vec!["j1", "j2"]);
         assert!(!pool.is_connected("w1"));
         assert_eq!(pool.worker_count(), 0);
-    }
-
-    #[test]
-    fn fleet_speed_means_skip_workers_that_measured_nothing() {
-        let mut pool = WorkerPool::new();
-        for (id, upload) in [("w1", Some(100.0)), ("w2", Some(300.0)), ("w3", None)] {
-            pool.register(id.into(), caps(), ProjectAccess::AllProjects, port().0);
-            pool.update_metrics(id, 0.0, 0, None, upload, None);
-        }
-
-        assert_eq!(pool.mean_upload_speed_mbps(), Some(200.0));
-        assert_eq!(pool.mean_download_speed_mbps(), None);
     }
 
     #[test]

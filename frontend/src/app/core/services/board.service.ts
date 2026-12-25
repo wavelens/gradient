@@ -60,9 +60,7 @@ export interface DerivationRef { build_id: string; drv_path: string; pname: stri
 
 export interface JobEstimateView {
   own_samples: number; cores: number; ram_mb: number | null; build_ms: number | null;
-  output_nar_bytes: number | null; similar_builds: [string, number][];
-  build_time_prior?: BuildTimePriorSource | null;
-  own_upload_ms?: number;
+  output_nar_bytes: number | null;
   core_count_reason?: CoreCountReason;
   ram_need?: RamNeed;
 }
@@ -78,14 +76,6 @@ export type CoreCountReason =
   | { custom_policy: string };
 
 export type RamNeed = 'negligible' | 'unmeasured' | { predicted: number };
-
-export type BuildTimePriorSource =
-  | 'similar_builds'
-  | 'architecture_features_local_outputs'
-  | 'architecture_features_local'
-  | 'architecture_features'
-  | 'features'
-  | 'architecture';
 
 export interface JobContextView {
   kind: 'Build' | 'Eval' | 'Exec';

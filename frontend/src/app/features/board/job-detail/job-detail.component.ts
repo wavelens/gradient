@@ -418,9 +418,6 @@ interface RuleRow {
                   </tr>
                   <tr><td class="label">Output size</td><td class="mono">{{ formatBytes(e.output_nar_bytes) }}</td></tr>
                   <tr><td class="label">Own builds</td><td class="mono">{{ e.own_samples }}</td></tr>
-                  @for (b of e.similar_builds; track b[0]) {
-                    <tr><td class="label">Like {{ b[0] }}</td><td class="mono">{{ b[1] | percent }} same inputs</td></tr>
-                  }
                 </tbody>
               </gr-table>
               <gr-popover #estimatePop [ariaLabel]="activeEstimateHelp()?.label ?? ''">

@@ -5,7 +5,6 @@
  */
 
 import type {
-  BuildTimePriorSource,
   InstanceContextView,
   JobEstimateView,
   WorkerContextView,
@@ -17,16 +16,6 @@ export interface EstimateRowExplanations {
   ram: string;
   buildTime: string;
 }
-
-const PRIOR_SOURCE_LABELS: Record<BuildTimePriorSource, string> = {
-  similar_builds: 'similar builds',
-  architecture_features_local_outputs:
-    'builds with the same architecture, system features, local-build setting and output count',
-  architecture_features_local: 'builds with the same architecture, system features and local-build setting',
-  architecture_features: 'builds with the same architecture and system features',
-  features: 'builds with the same system features',
-  architecture: 'builds with the same architecture',
-};
 
 function plural(count: number, noun: string): string {
   return `${count} ${noun}${count === 1 ? '' : 's'}`;
@@ -55,12 +44,10 @@ function coresExplanation(estimate: JobEstimateView, worker: WorkerContextView):
   }
 }
 
-function predictionSource(estimate: JobEstimateView, prior: BuildTimePriorSource | null | undefined): string {
-  if (estimate.own_samples > 0) return `${plural(estimate.own_samples, 'earlier build')} of this derivation`;
-  if (estimate.similar_builds.length > 0) {
-    return `similar builds (${estimate.similar_builds.map(([name]) => name).join(', ')})`;
-  }
-  return prior ? PRIOR_SOURCE_LABELS[prior] : 'builds of the same kind on this instance';
+function predictionSource(estimate: JobEstimateView): string {
+  return estimate.own_samples > 0
+    ? `${plural(estimate.own_samples, 'earlier build')} of this derivation`
+    : 'builds of packages with a similar name and inputs';
 }
 
 function ramExplanation(estimate: JobEstimateView, instance: InstanceContextView | null): string {
@@ -72,12 +59,12 @@ function ramExplanation(estimate: JobEstimateView, instance: InstanceContextView
     return `No earlier or similar build has a RAM measurement. The build reserves the average peak RAM of recent builds${shownAverage}.`;
   }
   if (estimate.ram_mb == null) return 'This build has no RAM estimate.';
-  return `Predicted from ${predictionSource(estimate, null)}, scaled to ${plural(estimate.cores, 'core')}.`;
+  return `Predicted from ${predictionSource(estimate)}, scaled to ${plural(estimate.cores, 'core')}.`;
 }
 
 function buildTimeExplanation(estimate: JobEstimateView): string {
   if (estimate.build_ms == null) return 'No estimate of build time for this build.';
-  return `Predicted from ${predictionSource(estimate, estimate.build_time_prior)}, scaled to ${plural(estimate.cores, 'core')}.`;
+  return `Predicted from ${predictionSource(estimate)}, scaled to ${plural(estimate.cores, 'core')}.`;
 }
 
 export function getEstimateRowExplanations(

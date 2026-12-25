@@ -11,12 +11,6 @@ use gradient_pool::score::weights::SMALL_TRANSFER_BYTES;
 use gradient_pool::score::{ExpectedUpload, InstanceContext, StorageBacklog};
 use gradient_wire::types::BuildStage;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct TransferCountChange {
-    upload: bool,
-    large: bool,
-}
-
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct BuildTransfer {
     pub(crate) substitute: bool,
@@ -28,7 +22,6 @@ pub(crate) struct BuildTransfer {
 #[derive(Clone, Copy, Debug, Default)]
 struct AssignedJobTransfer {
     stage: Option<BuildStage>,
-    count: Option<TransferCountChange>,
     build: Option<BuildTransfer>,
 }
 
@@ -37,9 +30,7 @@ type ExpectedUploadKey = (Option<Instant>, String, String);
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct TransferLoadSnapshot {
     downloads: u32,
-    large_downloads: u32,
     uploads: u32,
-    large_uploads: u32,
     download_bytes: u64,
     expected_uploads: usize,
 }
@@ -47,9 +38,7 @@ pub(crate) struct TransferLoadSnapshot {
 impl TransferLoadSnapshot {
     pub(crate) fn any_value_decreased(self, after: Self) -> bool {
         after.downloads < self.downloads
-            || after.large_downloads < self.large_downloads
             || after.uploads < self.uploads
-            || after.large_uploads < self.large_uploads
             || after.download_bytes < self.download_bytes
             || after.expected_uploads < self.expected_uploads
     }
@@ -59,9 +48,7 @@ impl TransferLoadSnapshot {
 pub(crate) struct AssignedJobTransfers {
     by_worker: HashMap<String, HashMap<String, AssignedJobTransfer>>,
     pub(crate) downloads: u32,
-    pub(crate) large_downloads: u32,
     pub(crate) uploads: u32,
-    pub(crate) large_uploads: u32,
     download_bytes: u64,
     expected_uploads: BTreeMap<ExpectedUploadKey, u64>,
 }
@@ -70,9 +57,7 @@ impl AssignedJobTransfers {
     pub(crate) fn transfer_load(&self) -> TransferLoadSnapshot {
         TransferLoadSnapshot {
             downloads: self.downloads,
-            large_downloads: self.large_downloads,
             uploads: self.uploads,
-            large_uploads: self.large_uploads,
             download_bytes: self.download_bytes,
             expected_uploads: self.expected_uploads.len(),
         }
@@ -104,31 +89,13 @@ impl AssignedJobTransfers {
         self.replace(worker, job_id, AssignedJobTransfer { build, ..entry });
     }
 
-    pub(crate) fn set_job_stage_count(
-        &mut self,
-        worker: &str,
-        job_id: &str,
-        stage: BuildStage,
-        large: bool,
-    ) {
-        let count = match stage {
-            BuildStage::Prefetch => Some(TransferCountChange {
-                upload: false,
-                large,
-            }),
-            BuildStage::Upload => Some(TransferCountChange {
-                upload: true,
-                large,
-            }),
-            BuildStage::Build => None,
-        };
+    pub(crate) fn set_job_stage(&mut self, worker: &str, job_id: &str, stage: BuildStage) {
         let entry = self.entry(worker, job_id).unwrap_or_default();
         self.replace(
             worker,
             job_id,
             AssignedJobTransfer {
                 stage: Some(stage),
-                count,
                 ..entry
             },
         );
@@ -196,16 +163,10 @@ impl AssignedJobTransfers {
     }
 
     fn apply(&mut self, worker: &str, job_id: &str, entry: &AssignedJobTransfer, add: bool) {
-        if let Some(change) = entry.count {
-            let (count, large_count) = if change.upload {
-                (&mut self.uploads, &mut self.large_uploads)
-            } else {
-                (&mut self.downloads, &mut self.large_downloads)
-            };
-            step(count, add);
-            if change.large {
-                step(large_count, add);
-            }
+        match entry.stage {
+            Some(BuildStage::Prefetch) => step(&mut self.downloads, add),
+            Some(BuildStage::Upload) => step(&mut self.uploads, add),
+            Some(BuildStage::Build) | None => {}
         }
         let Some(build) = entry.build else {
             return;

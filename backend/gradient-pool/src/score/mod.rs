@@ -17,7 +17,7 @@ pub use breakdown::ScoreBreakdown;
 pub use context::{
     BuildTimeEffect, ChainRank, DerivationRef, EvalContext, ExpectedUpload, InstanceContext,
     JobKindContext, RamFit, RamNeed, RelativeBuildTimeCurve, ScoredBuild, ScoredJob,
-    StorageBacklog, StorageTransferCost, SubstituteCost, Windowed, WorkerMetricsView,
+    StorageBacklog, TransferTimings, Windowed, WorkerMetricsView, WorkerTransferCosts,
     is_derivation_build,
 };
 pub use policy::{RulePolicy, ScoringPolicy, policy_for, rule_catalog};

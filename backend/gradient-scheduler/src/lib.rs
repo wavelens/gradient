@@ -25,7 +25,7 @@ pub mod instance;
 pub mod jobs;
 pub mod log_substitution;
 pub mod loops;
-pub mod pending_job_input_store_paths;
+pub mod missing_download_paths;
 mod pending_jobs;
 mod pre_warm;
 pub mod probe;
@@ -44,6 +44,7 @@ mod realisations;
 mod scoring;
 mod storage_backlog;
 mod supersede;
+mod transfer_timing;
 pub mod trigger_firing;
 mod unbuildable;
 mod uncommitted_job_assignments;
@@ -96,6 +97,7 @@ pub struct Scheduler {
     core: Arc<tokio::sync::watch::Sender<Option<ActorRef<SchedulerMsg>>>>,
     pub cluster: ClusterAttempts,
     pub(crate) scoring: Scoring,
+    pub(crate) pending_build_nodes: Arc<missing_download_paths::PendingBuildNodeMap>,
     pub(crate) build_kick: BuildKick,
     pub draining: draining::Draining,
     pub connection_failures: Arc<connection_failures::ConnectionFailures>,
@@ -155,6 +157,7 @@ impl Scheduler {
             core: Arc::new(tokio::sync::watch::channel(None).0),
             cluster: ClusterAttempts::default(),
             scoring: Scoring::new(policy, state.config.server.retention_days),
+            pending_build_nodes: Arc::default(),
             build_kick: BuildKick::default(),
             draining: draining::Draining::default(),
             connection_failures: Arc::default(),

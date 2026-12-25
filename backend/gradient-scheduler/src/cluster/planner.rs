@@ -169,7 +169,7 @@ fn seats_split_member(member: &ClusterMember, slot: &Slot) -> bool {
 fn seat_cost(member: &ClusterMember, worker: &str, scores: &ScoreLookup) -> u128 {
     scores
         .get(&(worker.to_owned(), member.key.clone()))
-        .map_or(UNSCORED_COST, |s| u128::from(s.missing_nar_size))
+        .map_or(UNSCORED_COST, |s| u128::from(s.missing.nar_size))
 }
 
 #[cfg(test)]
@@ -177,6 +177,7 @@ mod tests {
     use super::*;
     use crate::cluster::{ClusterMember, PendingCluster, Slot, SlotKind};
     use crate::jobs::{PendingJob, WorkerJobScore};
+    use crate::missing_download_paths::PendingDownload;
     use gradient_pool::WorkerCaps;
     use gradient_types::ids::{
         ClusterJobId, ClusterMemberId, DerivationBuildId, EvaluationId, ProjectId,
@@ -352,7 +353,10 @@ mod tests {
                 scores.insert(
                     (worker.into(), key.clone()),
                     WorkerJobScore {
-                        missing_nar_size: cost,
+                        missing: PendingDownload {
+                            nar_size: cost,
+                            ..PendingDownload::default()
+                        },
                         ..WorkerJobScore::default()
                     },
                 );

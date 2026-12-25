@@ -8,31 +8,22 @@ use serde::{Deserialize, Serialize};
 
 use crate::estimate::{BuildEstimate, CoreChoice};
 use crate::score::context::{
-    InstanceContext, StorageTransferCost, SubstituteCost, WorkerMetricsView,
+    InstanceContext, TransferTimings, WorkerMetricsView, WorkerTransferCosts,
 };
 use crate::score::rule::{CandidateEstimate, JobContext, ScoreRule, WorkerContext};
 use crate::score::weights;
 
 const BYTES_PER_MB: f64 = 1_000_000.0;
-const BITS_PER_BYTE: f64 = 8.0;
-const BITS_PER_MEGABIT: f64 = 1_000_000.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Fallback {
     BuildHistory,
     CoreScore,
-    DownloadSpeed,
-    UploadSpeed,
-    StorageReadSpeed,
-    StorageWriteSpeed,
-    CompressionRatio,
-    PerPathSecs,
     OutputNarSize,
     SubstituteCost,
     DownloadCost,
     UploadCost,
-    UploadHistory,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -60,114 +51,11 @@ pub fn contention_factor(other_builds: u32, slowdown_per_extra_build: f64) -> f6
     1.0 + slowdown_per_extra_build * f64::from(other_builds)
 }
 
-struct StorageDirection {
-    cost_fallback: Fallback,
-    storage_speed_fallback: Fallback,
-    worker_speed_fallback: Fallback,
-    fallback_storage_mbps: f64,
-}
-
-const UPLOADS: StorageDirection = StorageDirection {
-    cost_fallback: Fallback::UploadCost,
-    storage_speed_fallback: Fallback::StorageWriteSpeed,
-    worker_speed_fallback: Fallback::UploadSpeed,
-    fallback_storage_mbps: weights::STORAGE_WRITE_FALLBACK_MBPS,
-};
-
-const DOWNLOADS: StorageDirection = StorageDirection {
-    cost_fallback: Fallback::DownloadCost,
-    storage_speed_fallback: Fallback::StorageReadSpeed,
-    worker_speed_fallback: Fallback::DownloadSpeed,
-    fallback_storage_mbps: weights::STORAGE_READ_FALLBACK_MBPS,
-};
-
-struct StoredTransfer {
-    stored_mb: f64,
-    transfers_sharing_storage: f64,
-    cost: StorageTransferCost,
-    worker_nar_mbps: Option<f32>,
-    fleet_nar_mbps: Option<f64>,
-    stored_per_nar_byte: f64,
-}
-
-fn stored_transfer_secs(
-    transfer: StoredTransfer,
-    direction: &StorageDirection,
-    fallbacks: &mut Vec<Fallback>,
-) -> f64 {
-    let StorageTransferCost {
-        fixed_secs,
-        alone_secs_per_mb,
-        shared_storage_mbps,
-        most_transfers_at_once,
-    } = transfer.cost;
-    let smallest_sampled_mb =
-        weights::SMALL_TRANSFER_BYTES as f64 * transfer.stored_per_nar_byte / BYTES_PER_MB;
-    let slowest_sample_sharing_explains =
-        shared_storage_mbps
-            .zip(most_transfers_at_once)
-            .map(|(shared, most)| {
-                fixed_secs.unwrap_or(0.0) / smallest_sampled_mb + most * secs_per_mb(shared)
-            });
-    let link_bound_secs_per_mb = transfer
-        .worker_nar_mbps
-        .map(|nar_mbps| f64::from(nar_mbps) * transfer.stored_per_nar_byte)
-        .filter(|mbps| *mbps > 0.0)
-        .map(secs_per_mb)
-        .zip(slowest_sample_sharing_explains)
-        .filter(|(worker, slowest)| worker > slowest)
-        .map(|(worker, _)| worker);
-    if fixed_secs.is_none() || alone_secs_per_mb.is_none() {
-        fallbacks.push(direction.cost_fallback);
-    }
-    let shared_secs_per_mb = known(
-        shared_storage_mbps.filter(|mbps| *mbps > 0.0),
-        direction.storage_speed_fallback,
-        fallbacks,
-    )
-    .map(secs_per_mb);
-    let alone_secs_per_mb = alone_secs_per_mb.or(shared_secs_per_mb).unwrap_or_else(|| {
-        speed(
-            transfer.worker_nar_mbps,
-            transfer.fleet_nar_mbps,
-            direction.worker_speed_fallback,
-            fallbacks,
-        )
-        .filter(|mbps| *mbps > 0.0)
-        .map_or_else(
-            || secs_per_mb(direction.fallback_storage_mbps),
-            |nar_mbps| secs_per_mb(nar_mbps * transfer.stored_per_nar_byte),
-        )
-    });
-    let model_secs_per_mb = alone_secs_per_mb
-        .max(transfer.transfers_sharing_storage * shared_secs_per_mb.unwrap_or(alone_secs_per_mb));
-    fixed_secs.unwrap_or(0.0)
-        + transfer.stored_mb * model_secs_per_mb.max(link_bound_secs_per_mb.unwrap_or(0.0))
-}
-
 fn known<T>(value: Option<T>, fallback: Fallback, fallbacks: &mut Vec<Fallback>) -> Option<T> {
     if value.is_none() {
         fallbacks.push(fallback);
     }
     value
-}
-
-fn stored_per_nar_byte(instance: &InstanceContext, fallbacks: &mut Vec<Fallback>) -> f64 {
-    known(
-        instance.compression_ratio.filter(|r| *r > 0.0),
-        Fallback::CompressionRatio,
-        fallbacks,
-    )
-    .unwrap_or(weights::STORED_PER_NAR_BYTE_FALLBACK)
-}
-
-fn speed(
-    own: Option<f32>,
-    fleet_mean: Option<f64>,
-    fallback: Fallback,
-    fallbacks: &mut Vec<Fallback>,
-) -> Option<f64> {
-    known(own.map(f64::from), fallback, fallbacks).or(fleet_mean)
 }
 
 fn output_nar_bytes(estimate: &BuildEstimate, fallbacks: &mut Vec<Fallback>) -> f64 {
@@ -179,76 +67,33 @@ fn output_nar_bytes(estimate: &BuildEstimate, fallbacks: &mut Vec<Fallback>) -> 
     .unwrap_or(0) as f64
 }
 
-fn download_secs(
-    nar_bytes: f64,
-    worker: Option<&WorkerMetricsView>,
-    instance: &InstanceContext,
+fn transfer_timings(
+    costs: &WorkerTransferCosts,
+    worker_id: Option<&str>,
+    initial: TransferTimings,
+    fallback: Fallback,
     fallbacks: &mut Vec<Fallback>,
-) -> f64 {
-    if nar_bytes <= 0.0 {
-        return 0.0;
-    }
-    let stored_per_nar_byte = stored_per_nar_byte(instance, fallbacks);
-    stored_transfer_secs(
-        StoredTransfer {
-            stored_mb: nar_bytes * stored_per_nar_byte / BYTES_PER_MB,
-            transfers_sharing_storage: f64::from(instance.large_downloads_in_flight) + 1.0,
-            cost: instance.download_cost,
-            worker_nar_mbps: worker.and_then(|m| m.download_speed_mbps),
-            fleet_nar_mbps: instance.download_speed_mean_mbps,
-            stored_per_nar_byte,
-        },
-        &DOWNLOADS,
-        fallbacks,
-    )
-}
-
-fn path_secs(paths: f64, instance: &InstanceContext, fallbacks: &mut Vec<Fallback>) -> f64 {
-    paths
-        * known(instance.per_path_secs, Fallback::PerPathSecs, fallbacks)
-            .unwrap_or(weights::PER_PATH_FALLBACK_SECS)
-}
-
-fn secs_per_mb(mbps: f64) -> f64 {
-    BITS_PER_BYTE * BYTES_PER_MB / BITS_PER_MEGABIT / mbps
+) -> TransferTimings {
+    let own = worker_id.and_then(|id| costs.timings_by_worker.get(id).copied());
+    known(own, fallback, fallbacks)
+        .or(costs.combined_timings)
+        .unwrap_or(initial)
 }
 
 fn upload_secs(
-    estimate: &BuildEstimate,
     output_nar_bytes: f64,
-    uploads_sharing_storage: f64,
-    worker: Option<&WorkerMetricsView>,
+    worker_id: Option<&str>,
     instance: &InstanceContext,
     fallbacks: &mut Vec<Fallback>,
 ) -> f64 {
-    let stored_per_nar_byte = stored_per_nar_byte(instance, fallbacks);
-    let size_secs = stored_transfer_secs(
-        StoredTransfer {
-            stored_mb: output_nar_bytes * stored_per_nar_byte / BYTES_PER_MB,
-            transfers_sharing_storage: uploads_sharing_storage,
-            cost: instance.upload_cost,
-            worker_nar_mbps: worker.and_then(|m| m.upload_speed_mbps),
-            fleet_nar_mbps: instance.upload_speed_mean_mbps,
-            stored_per_nar_byte,
-        },
-        &UPLOADS,
+    let timings = transfer_timings(
+        &instance.output_upload_costs,
+        worker_id,
+        weights::INITIAL_UPLOAD_TIMINGS,
+        Fallback::UploadCost,
         fallbacks,
     );
-    if estimate.output_nar_bytes_known {
-        return size_secs;
-    }
-    known(
-        estimate.own_upload_secs(),
-        Fallback::UploadHistory,
-        fallbacks,
-    )
-    .map_or(size_secs, |own_secs| own_secs.max(size_secs))
-}
-
-fn uploads_sharing_storage_with_this_one(instance: &InstanceContext) -> f64 {
-    instance
-        .uploads_sharing_storage
-        .unwrap_or_else(|| f64::from(instance.large_uploads_in_flight) + 1.0)
+    timings.estimated_seconds(1.0, output_nar_bytes / BYTES_PER_MB)
 }
 
 fn core_ratio(built_on: Option<f64>, runs_on: Option<f64>) -> f64 {
@@ -325,76 +170,40 @@ fn eval_estimate(
 
 fn upload_estimate(
     estimate: &BuildEstimate,
-    worker: Option<&WorkerMetricsView>,
+    worker_id: Option<&str>,
     instance: &InstanceContext,
     fallbacks: &mut Vec<Fallback>,
 ) -> TimeEstimate {
     let output_nar_bytes = output_nar_bytes(estimate, fallbacks);
     TimeEstimate {
-        upload_secs: upload_secs(
-            estimate,
-            output_nar_bytes,
-            f64::from(instance.large_uploads_in_flight) + 1.0,
-            worker,
-            instance,
-            fallbacks,
-        ),
+        upload_secs: upload_secs(output_nar_bytes, worker_id, instance, fallbacks),
         output_nar_bytes,
         ..Default::default()
-    }
-}
-
-fn substitute_secs(
-    outputs: u32,
-    output_nar_bytes: f64,
-    worker: Option<&WorkerMetricsView>,
-    instance: &InstanceContext,
-    fallbacks: &mut Vec<Fallback>,
-) -> f64 {
-    match known(
-        instance.substitute_cost,
-        Fallback::SubstituteCost,
-        fallbacks,
-    ) {
-        Some(SubstituteCost {
-            per_path_secs,
-            secs_per_mb,
-        }) => f64::from(outputs) * per_path_secs + output_nar_bytes / BYTES_PER_MB * secs_per_mb,
-        None => {
-            let nar_mbps = speed(
-                worker.and_then(|m| m.download_speed_mbps),
-                instance.download_speed_mean_mbps,
-                Fallback::DownloadSpeed,
-                fallbacks,
-            )
-            .filter(|mbps| *mbps > 0.0)
-            .unwrap_or(weights::STORAGE_READ_FALLBACK_MBPS);
-            output_nar_bytes / BYTES_PER_MB * secs_per_mb(nar_mbps)
-        }
     }
 }
 
 fn substitute_estimate(
     estimate: &BuildEstimate,
     outputs: u32,
-    worker: Option<&WorkerMetricsView>,
+    worker_id: Option<&str>,
     instance: &InstanceContext,
     fallbacks: &mut Vec<Fallback>,
 ) -> TimeEstimate {
-    let output_nar_bytes = output_nar_bytes(estimate, fallbacks);
+    let timings = transfer_timings(
+        &instance.substitute_transfer_costs_by_bytes,
+        worker_id,
+        weights::INITIAL_DOWNLOAD_TIMINGS,
+        Fallback::SubstituteCost,
+        fallbacks,
+    );
+    let upload = upload_estimate(estimate, worker_id, instance, fallbacks);
+    let paths = f64::from(outputs);
     TimeEstimate {
-        download_secs: substitute_secs(outputs, output_nar_bytes, worker, instance, fallbacks),
-        upload_secs: upload_secs(
-            estimate,
-            output_nar_bytes,
-            uploads_sharing_storage_with_this_one(instance),
-            worker,
-            instance,
-            fallbacks,
-        ),
-        nar_bytes: output_nar_bytes,
-        output_nar_bytes,
-        ..Default::default()
+        download_secs: upload.output_nar_bytes / BYTES_PER_MB * timings.secs_per_mb,
+        path_secs: timings.estimated_seconds(paths, 0.0),
+        nar_bytes: upload.output_nar_bytes,
+        paths,
+        ..upload
     }
 }
 
@@ -408,8 +217,6 @@ fn build_estimate(
 ) -> TimeEstimate {
     let estimate = job.build_estimate();
     let cores = core_choice.map_or(weights::REFERENCE_CORES, |c| c.cores);
-    let nar_bytes = job.missing_nar_size as f64;
-    let paths = f64::from(job.missing_count);
     let median = instance.build_time_median_ms;
     let build_secs = run_secs(
         estimate,
@@ -420,24 +227,33 @@ fn build_estimate(
         median.w1h.or(median.w24h),
         fallbacks,
     );
-    let output_nar_bytes = output_nar_bytes(estimate, fallbacks);
-    TimeEstimate {
-        download_secs: download_secs(nar_bytes, worker, instance, fallbacks),
-        path_secs: path_secs(paths, instance, fallbacks),
-        build_secs,
-        upload_secs: upload_secs(
-            estimate,
-            output_nar_bytes,
-            uploads_sharing_storage_with_this_one(instance),
-            worker,
-            instance,
+    let upload = upload_estimate(estimate, worker_id, instance, fallbacks);
+    let nar_bytes = job.missing_nar_size as f64;
+    let paths = f64::from(job.missing_count);
+    let (download_secs, path_secs) = if job.missing_count == 0 {
+        (0.0, 0.0)
+    } else {
+        let timings = transfer_timings(
+            &instance.input_download_costs_by_bytes,
+            worker_id,
+            weights::INITIAL_DOWNLOAD_TIMINGS,
+            Fallback::DownloadCost,
             fallbacks,
-        ),
+        );
+        let download_mb = job.missing_download_size as f64 / BYTES_PER_MB;
+        (
+            download_mb * timings.secs_per_mb,
+            timings.estimated_seconds(paths, 0.0),
+        )
+    };
+    TimeEstimate {
+        download_secs,
+        path_secs,
+        build_secs,
         nar_bytes,
         paths,
-        output_nar_bytes,
         cores: Some(cores),
-        ..Default::default()
+        ..upload
     }
 }
 
@@ -458,12 +274,17 @@ pub fn estimate(
             &mut fallbacks,
         )
     } else if job.outputs_present {
-        upload_estimate(job.job.estimate(), metrics, instance, &mut fallbacks)
+        upload_estimate(
+            job.job.estimate(),
+            worker.worker_id,
+            instance,
+            &mut fallbacks,
+        )
     } else if let Some(outputs) = job.substitute_outputs {
         substitute_estimate(
             job.job.estimate(),
             outputs,
-            metrics,
+            worker.worker_id,
             instance,
             &mut fallbacks,
         )
@@ -535,7 +356,7 @@ impl ScoreRule for EstimatedTimeRule {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::estimate::{NO_ESTIMATE, OwnUploadTime};
+    use crate::estimate::NO_ESTIMATE;
     use crate::score::context::{ScoredBuild, ScoredJob, Windowed};
     use gradient_types::ids::ProjectId;
 
@@ -549,63 +370,6 @@ mod tests {
 
     const GIGABYTE_BYTES: u64 = 1_000_000_000;
     const GIGABYTE: f64 = GIGABYTE_BYTES as f64;
-
-    #[test]
-    fn downloads_running_at_the_same_time_share_the_storage_read_rate() {
-        let job = build_job(BuildEstimate::default());
-        let inst = InstanceContext {
-            compression_ratio: Some(0.5),
-            download_cost: StorageTransferCost {
-                shared_storage_mbps: Some(80.0),
-                ..learned_transfer_cost()
-            },
-            ..Default::default()
-        };
-        let download = |missing_nar_size, large_downloads_in_flight| {
-            estimate(
-                &ctx(&job, missing_nar_size, false),
-                &WorkerContext::default(),
-                &InstanceContext {
-                    large_downloads_in_flight,
-                    ..inst.clone()
-                },
-            )
-            .download_secs
-        };
-
-        assert!((download(GIGABYTE_BYTES, 0) - 50.2).abs() < 1e-9);
-        assert!((download(GIGABYTE_BYTES, 7) - 400.2).abs() < 1e-9);
-        assert_eq!(download(0, 7), 0.0);
-    }
-
-    #[test]
-    fn prefetches_without_a_large_download_do_not_share_the_storage_read_rate() {
-        let job = build_job(BuildEstimate::default());
-        let inst = InstanceContext {
-            compression_ratio: Some(1.0),
-            download_cost: StorageTransferCost {
-                shared_storage_mbps: Some(800.0),
-                ..learned_transfer_cost()
-            },
-            ..Default::default()
-        };
-        let download = |downloads_in_flight, large_downloads_in_flight| {
-            estimate(
-                &ctx(&job, 2 * GIGABYTE_BYTES, false),
-                &WorkerContext::default(),
-                &InstanceContext {
-                    downloads_in_flight,
-                    large_downloads_in_flight,
-                    ..inst.clone()
-                },
-            )
-            .download_secs
-        };
-
-        assert!((download(0, 0) - 20.2).abs() < 1e-9);
-        assert_eq!(download(12, 0), download(0, 0));
-        assert!((download(12, 12) - 260.2).abs() < 1e-9);
-    }
 
     fn built(ms: u64) -> BuildEstimate {
         BuildEstimate::fixed(None, Some(ms), 3)
@@ -736,6 +500,7 @@ mod tests {
             job,
             missing_count: 0,
             missing_nar_size,
+            missing_download_size: missing_nar_size / 2,
             outputs_present,
             ..Default::default()
         }
@@ -749,24 +514,6 @@ mod tests {
     }
 
     #[test]
-    fn every_missing_path_costs_the_learned_overhead() {
-        let job = build_job(BuildEstimate::default());
-        let inst = InstanceContext {
-            per_path_secs: Some(0.5),
-            ..Default::default()
-        };
-        let c = JobContext {
-            missing_count: 6,
-            ..ctx(&job, 0, false)
-        };
-
-        assert_eq!(
-            estimate(&c, &WorkerContext::default(), &inst).path_secs,
-            3.0
-        );
-    }
-
-    #[test]
     fn the_score_is_the_capped_time_left_unspent() {
         let rule = EstimatedTimeRule::default();
         let inst = InstanceContext::default();
@@ -776,12 +523,16 @@ mod tests {
 
         assert_eq!(
             rule.score(&ctx(&short, 0, false), &w, &inst),
-            rule.points_per_sec * (rule.cap_secs - 100.0)
+            rule.points_per_sec
+                * (rule.cap_secs
+                    - 100.0
+                    - weights::INITIAL_UPLOAD_TIMINGS.estimated_seconds(1.0, 0.0))
         );
         assert_eq!(rule.score(&ctx(&endless, 0, false), &w, &inst), 0.0);
         assert_eq!(
             rule.score(&ctx(&endless, 0, true), &w, &inst),
-            rule.points_per_sec * rule.cap_secs,
+            rule.points_per_sec
+                * (rule.cap_secs - weights::INITIAL_UPLOAD_TIMINGS.estimated_seconds(1.0, 0.0)),
             "a worker holding the outputs builds nothing"
         );
     }
@@ -808,343 +559,98 @@ mod tests {
         assert!((e.build_secs - 600.0 * 16.0 / 43.0).abs() < 1e-6, "{e:?}");
     }
 
-    #[test]
-    fn a_worker_holding_the_outputs_only_uploads_them() {
-        let job = build_job(BuildEstimate {
-            output_nar_bytes: Some(GIGABYTE_BYTES),
-            ..built(100_000)
-        });
-        let w = worker(WorkerMetricsView {
-            upload_speed_mbps: Some(400.0),
-            ..Default::default()
-        });
-        let e = estimate(&ctx(&job, 0, true), &w, &InstanceContext::default());
-        assert!((e.upload_secs - 20.0).abs() < 1e-9);
-        assert_eq!(e.total(), e.upload_secs);
-        assert_eq!(e.build_secs, 0.0);
-        assert!(e.fallbacks.contains(&Fallback::UploadCost), "{e:?}");
-    }
-
-    fn learned_transfer_cost() -> StorageTransferCost {
-        StorageTransferCost {
-            fixed_secs: Some(0.2),
-            alone_secs_per_mb: Some(0.01),
-            shared_storage_mbps: Some(1_000_000.0),
-            most_transfers_at_once: None,
+    fn costs(own: (f64, f64), of_other_workers: (f64, f64)) -> WorkerTransferCosts {
+        let timings = |(secs_per_path, secs_per_mb)| TransferTimings {
+            secs_per_transfer: 0.1,
+            secs_per_path,
+            secs_per_mb,
+        };
+        WorkerTransferCosts {
+            timings_by_worker: [("w1".to_owned(), timings(own))].into(),
+            combined_timings: Some(timings(of_other_workers)),
         }
     }
 
-    #[test]
-    fn a_worker_link_counts_only_when_storage_sharing_cannot_explain_its_speed() {
-        let job = build_job(BuildEstimate {
-            output_nar_bytes: Some(GIGABYTE_BYTES),
-            output_nar_bytes_known: true,
-            ..built(100_000)
-        });
-        let inst = InstanceContext {
-            compression_ratio: Some(0.5),
-            upload_cost: StorageTransferCost {
-                shared_storage_mbps: Some(800.0),
-                most_transfers_at_once: Some(8.0),
-                ..learned_transfer_cost()
-            },
+    fn measured_instance() -> InstanceContext {
+        InstanceContext {
+            input_download_costs_by_bytes: costs((0.5, 0.01), (1.0, 0.1)),
+            output_upload_costs: costs((0.2, 0.02), (0.4, 0.2)),
+            substitute_transfer_costs_by_bytes: costs((5.0, 0.03), (6.0, 0.3)),
             ..Default::default()
-        };
-        let upload = |mbps: f32| {
-            let w = worker(WorkerMetricsView {
-                upload_speed_mbps: Some(mbps),
-                ..Default::default()
-            });
-            estimate(&ctx(&job, 0, true), &w, &inst)
-        };
-
-        let fast = upload(100_000.0);
-        let explained_by_sharing = upload(40.0);
-        let link_bound = upload(20.0);
-        assert!((fast.upload_secs - 5.2).abs() < 1e-9, "{fast:?}");
-        assert!(fast.fallbacks.is_empty(), "{fast:?}");
-        assert_eq!(explained_by_sharing.upload_secs, fast.upload_secs);
-        assert!(
-            (link_bound.upload_secs - 400.2).abs() < 1e-9,
-            "{link_bound:?}"
-        );
-    }
-
-    fn remote_and_lan_link_history() -> StorageTransferCost {
-        StorageTransferCost {
-            fixed_secs: Some(0.05),
-            alone_secs_per_mb: Some(0.20495),
-            shared_storage_mbps: Some(8.0 / 0.20495),
-            most_transfers_at_once: Some(1.0),
         }
     }
 
-    #[test]
-    fn a_remote_worker_downloads_at_its_link_speed_beside_a_lan_worker() {
-        let job = build_job(BuildEstimate::default());
-        let inst = InstanceContext {
-            compression_ratio: Some(1.0),
-            download_cost: remote_and_lan_link_history(),
-            ..Default::default()
-        };
-        let download = |mbps: f32| {
-            let w = worker(WorkerMetricsView {
-                download_speed_mbps: Some(mbps),
-                ..Default::default()
-            });
-            estimate(&ctx(&job, GIGABYTE_BYTES, false), &w, &inst).download_secs
-        };
-
-        assert!((download(20.0) - 400.05).abs() < 1e-6);
-        assert!((download(800.0) - 205.0).abs() < 1e-6);
-    }
-
-    #[test]
-    fn a_remote_worker_uploads_at_its_link_speed_beside_a_lan_worker() {
-        let job = build_job(BuildEstimate {
-            output_nar_bytes: Some(GIGABYTE_BYTES),
-            output_nar_bytes_known: true,
-            ..built(100_000)
-        });
-        let inst = InstanceContext {
-            compression_ratio: Some(1.0),
-            upload_cost: remote_and_lan_link_history(),
-            ..Default::default()
-        };
-        let upload = |mbps: f32| {
-            let w = worker(WorkerMetricsView {
-                upload_speed_mbps: Some(mbps),
-                ..Default::default()
-            });
-            estimate(&ctx(&job, 0, true), &w, &inst).upload_secs
-        };
-
-        assert!((upload(20.0) - 400.05).abs() < 1e-6);
-        assert!((upload(800.0) - 205.0).abs() < 1e-6);
-    }
-
-    #[test]
-    fn an_unlearned_alone_cost_takes_the_shared_rate_then_the_worker_link_then_the_constant() {
-        let job = build_job(BuildEstimate {
-            output_nar_bytes: Some(GIGABYTE_BYTES),
-            output_nar_bytes_known: true,
-            ..built(100_000)
-        });
-        let inst = |storage_mbps| InstanceContext {
-            compression_ratio: Some(0.5),
-            upload_cost: StorageTransferCost {
-                fixed_secs: Some(0.2),
-                alone_secs_per_mb: None,
-                shared_storage_mbps: storage_mbps,
-                most_transfers_at_once: None,
-            },
-            ..Default::default()
-        };
-        let linked = worker(WorkerMetricsView {
-            upload_speed_mbps: Some(80.0),
-            ..Default::default()
-        });
-
-        let by_shared_rate = estimate(&ctx(&job, 0, true), &linked, &inst(Some(2_000.0)));
-        let by_link = estimate(&ctx(&job, 0, true), &linked, &inst(None));
-        let by_constant = estimate(&ctx(&job, 0, true), &WorkerContext::default(), &inst(None));
-        assert!(
-            (by_shared_rate.upload_secs - 2.2).abs() < 1e-9,
-            "{by_shared_rate:?}"
-        );
-        assert_eq!(by_shared_rate.fallbacks, vec![Fallback::UploadCost]);
-        assert!((by_link.upload_secs - 100.2).abs() < 1e-9, "{by_link:?}");
-        assert_eq!(
-            by_link.fallbacks,
-            vec![Fallback::StorageWriteSpeed, Fallback::UploadCost]
-        );
-        let constant_secs = 500.0 * secs_per_mb(weights::STORAGE_WRITE_FALLBACK_MBPS) + 0.2;
-        assert!(
-            (by_constant.upload_secs - constant_secs).abs() < 1e-9,
-            "{by_constant:?}"
-        );
-        assert!(by_constant.fallbacks.contains(&Fallback::StorageWriteSpeed));
-    }
-
-    #[test]
-    fn uploads_running_at_the_same_time_share_the_storage_write_rate() {
-        let estimate_for = |job: &ScoredJob<'_>, outputs_present: bool, inst: InstanceContext| {
-            estimate(
-                &ctx(job, 0, outputs_present),
-                &WorkerContext::default(),
-                &inst,
-            )
-            .upload_secs
-        };
-        let job = build_job(BuildEstimate {
-            output_nar_bytes: Some(GIGABYTE_BYTES),
-            output_nar_bytes_known: true,
-            ..built(0)
-        });
-        let inst = InstanceContext {
-            upload_cost: StorageTransferCost {
-                shared_storage_mbps: Some(80.0),
-                ..learned_transfer_cost()
-            },
-            ..Default::default()
-        };
-        let beside = |large_uploads_in_flight| InstanceContext {
-            large_uploads_in_flight,
-            ..inst.clone()
-        };
-
-        assert!((estimate_for(&job, true, beside(0)) - 100.2).abs() < 1e-9);
-        assert!((estimate_for(&job, true, beside(7)) - 800.2).abs() < 1e-9);
-        let typical = InstanceContext {
-            uploads_sharing_storage: Some(3.0),
-            ..beside(7)
-        };
-        assert!((estimate_for(&job, false, typical) - 300.2).abs() < 1e-9);
-    }
-
-    #[test]
-    fn earlier_uploads_of_a_package_count_only_when_its_output_size_is_not_known() {
-        let inst = InstanceContext {
-            upload_cost: learned_transfer_cost(),
-            ..Default::default()
-        };
-        let w = worker(WorkerMetricsView {
-            upload_speed_mbps: Some(100_000.0),
-            ..Default::default()
-        });
-        let package = |output_nar_bytes_known| {
-            build_job(BuildEstimate {
-                output_nar_bytes: Some(1_000_000),
-                output_nar_bytes_known,
-                own_upload_time: Some(OwnUploadTime {
-                    mean_log_ms: 30_000f64.ln(),
-                }),
-                ..built(100_000)
-            })
-        };
-
-        let learned_size = estimate(&ctx(&package(false), 0, true), &w, &inst);
-        let known_size = estimate(&ctx(&package(true), 0, true), &w, &inst);
-        assert!(
-            (learned_size.upload_secs - 30.0).abs() < 1e-9,
-            "{learned_size:?}"
-        );
-        assert!(
-            (known_size.upload_secs - 0.21).abs() < 1e-9,
-            "{known_size:?}"
-        );
-    }
-
-    #[test]
-    fn without_any_upload_measurement_the_conservative_storage_write_rate_applies() {
-        let job = build_job(BuildEstimate {
-            output_nar_bytes: Some(GIGABYTE_BYTES),
-            output_nar_bytes_known: true,
-            ..built(100_000)
-        });
-
-        let e = estimate(
-            &ctx(&job, 0, true),
-            &WorkerContext::default(),
-            &InstanceContext::default(),
-        );
-        let expected =
-            GIGABYTE * BITS_PER_BYTE / BITS_PER_MEGABIT / weights::STORAGE_WRITE_FALLBACK_MBPS;
-        assert!((e.upload_secs - expected).abs() < 1e-9, "{e:?}");
-        for fallback in [
-            Fallback::UploadCost,
-            Fallback::UploadSpeed,
-            Fallback::StorageWriteSpeed,
-        ] {
-            assert!(e.fallbacks.contains(&fallback), "{e:?}");
+    fn on_worker(worker_id: &str) -> WorkerContext<'_> {
+        WorkerContext {
+            worker_id: Some(worker_id),
+            ..worker(on(4_000, 0))
         }
     }
 
-    #[test]
-    fn the_estimate_records_download_build_and_upload_apart() {
-        let job = build_job(BuildEstimate {
+    fn gigabyte_output() -> ScoredJob<'static> {
+        build_job(BuildEstimate {
             output_nar_bytes: Some(GIGABYTE_BYTES),
             ..built(30_000)
-        });
-        let inst = InstanceContext::default();
-        let w = worker(WorkerMetricsView {
-            download_speed_mbps: Some(800.0),
-            upload_speed_mbps: Some(400.0),
-            ..Default::default()
-        });
-
-        let e = estimate(&ctx(&job, GIGABYTE_BYTES, false), &w, &inst);
-        assert!((e.download_secs - 10.0).abs() < 1e-9, "{e:?}");
-        assert!((e.build_secs - 30.0).abs() < 1e-9, "{e:?}");
-        assert!((e.upload_secs - 20.0).abs() < 1e-9, "{e:?}");
-        assert!((e.total() - 60.0).abs() < 1e-9, "{e:?}");
-        assert_eq!(e.nar_bytes, GIGABYTE);
-        assert_eq!(e.output_nar_bytes, GIGABYTE);
-    }
-
-    fn substituting(output_nar_size: u64) -> ScoredJob<'static> {
-        build_job(BuildEstimate {
-            output_nar_bytes: Some(output_nar_size),
-            ..built(766_000)
         })
     }
 
-    fn substitute_ctx<'a>(job: &'a ScoredJob<'a>, outputs: u32) -> JobContext<'a> {
-        JobContext {
-            substitute_outputs: Some(outputs),
-            ..ctx(job, 0, false)
-        }
+    fn parts(e: &TimeEstimate) -> [f64; 4] {
+        [e.path_secs, e.download_secs, e.build_secs, e.upload_secs]
+            .map(|secs| (secs * 1_000.0).round() / 1_000.0)
     }
 
     #[test]
-    fn a_substitute_pays_the_learned_cost_per_path_and_megabyte_without_building() {
-        let job = substituting(100_000_000);
-        let inst = InstanceContext {
-            substitute_cost: Some(SubstituteCost {
-                per_path_secs: 5.0,
-                secs_per_mb: 0.2,
-            }),
-            ..Default::default()
+    fn a_build_pays_the_measured_transfer_costs_of_its_worker() {
+        let job = gigabyte_output();
+        let c = JobContext {
+            missing_count: 6,
+            ..ctx(&job, GIGABYTE_BYTES, false)
         };
-        let w = worker(WorkerMetricsView {
-            upload_speed_mbps: Some(400.0),
-            ..Default::default()
-        });
+        let inst = measured_instance();
 
-        let e = estimate(&substitute_ctx(&job, 2), &w, &inst);
-        assert!((e.download_secs - 30.0).abs() < 1e-9, "{e:?}");
-        assert!((e.upload_secs - 2.0).abs() < 1e-9, "{e:?}");
-        assert_eq!(e.build_secs, 0.0);
-        assert_eq!(e.nar_bytes, 100_000_000.0);
-        assert!(!e.fallbacks.contains(&Fallback::SubstituteCost), "{e:?}");
+        let e = estimate(&c, &on_worker("w1"), &inst);
+        assert_eq!(parts(&e), [3.1, 5.0, 30.0, 20.3]);
+        assert_eq!(e.nar_bytes, GIGABYTE);
+        assert_eq!(e.output_nar_bytes, GIGABYTE);
+        assert_eq!(e.fallbacks, Vec::new());
+
+        let unmeasured = estimate(&c, &on_worker("w2"), &inst);
+        assert_eq!(parts(&unmeasured), [6.1, 50.0, 30.0, 200.5]);
+        assert_eq!(
+            unmeasured.fallbacks,
+            vec![Fallback::DownloadCost, Fallback::UploadCost]
+        );
     }
 
     #[test]
-    fn an_unlearned_substitute_cost_falls_back_to_the_download_speed() {
-        let job = substituting(GIGABYTE_BYTES);
-        let inst = InstanceContext {
-            large_downloads_in_flight: 7,
-            download_cost: StorageTransferCost {
-                alone_secs_per_mb: Some(1.0),
-                ..learned_transfer_cost()
-            },
-            ..Default::default()
-        };
-        let w = worker(WorkerMetricsView {
-            download_speed_mbps: Some(800.0),
-            ..Default::default()
-        });
+    fn a_worker_holding_the_outputs_only_uploads_them() {
+        let job = gigabyte_output();
+        let e = estimate(&ctx(&job, 0, true), &on_worker("w1"), &measured_instance());
 
-        let e = estimate(&substitute_ctx(&job, 1), &w, &inst);
-        assert!((e.download_secs - 10.0).abs() < 1e-9, "{e:?}");
-        assert!(e.fallbacks.contains(&Fallback::SubstituteCost), "{e:?}");
+        assert_eq!(parts(&e), [0.0, 0.0, 0.0, 20.3]);
+    }
+
+    #[test]
+    fn a_substitute_fetches_and_uploads_its_outputs_without_building() {
+        let job = gigabyte_output();
+        let c = JobContext {
+            substitute_outputs: Some(2),
+            ..ctx(&job, 0, false)
+        };
+        let e = estimate(&c, &on_worker("w1"), &measured_instance());
+
+        assert_eq!(parts(&e), [10.1, 30.0, 0.0, 20.3]);
+        assert_eq!(e.nar_bytes, GIGABYTE);
+        assert_eq!(e.fallbacks, Vec::new());
     }
 
     #[test]
     fn the_estimate_names_each_input_it_had_to_guess() {
         let job = build_job(BuildEstimate::default());
-        let c = ctx(&job, 0, false);
-        let w = WorkerContext::default();
+        let c = JobContext {
+            missing_count: 1,
+            ..ctx(&job, 1, false)
+        };
         let inst = InstanceContext {
             build_time_median_ms: Windowed {
                 w24h: Some(60_000.0),
@@ -1154,49 +660,28 @@ mod tests {
         };
 
         assert_eq!(
-            estimate(&c, &w, &inst).fallbacks,
+            estimate(&c, &WorkerContext::default(), &inst).fallbacks,
             vec![
                 Fallback::BuildHistory,
                 Fallback::CoreScore,
-                Fallback::UploadSpeed,
-                Fallback::StorageWriteSpeed,
-                Fallback::CompressionRatio,
-                Fallback::PerPathSecs,
                 Fallback::OutputNarSize,
+                Fallback::DownloadCost,
                 Fallback::UploadCost,
-                Fallback::UploadHistory,
             ]
         );
     }
 
     #[test]
-    fn a_fully_measured_build_guesses_nothing() {
-        let job = build_job(BuildEstimate {
-            output_nar_bytes: Some(1),
-            own_upload_time: Some(OwnUploadTime {
-                mean_log_ms: 500f64.ln(),
-            }),
-            ..built(30_000)
-        });
+    fn a_large_download_goes_to_the_worker_with_the_cheaper_megabyte() {
+        let rule = EstimatedTimeRule::default();
+        let job = gigabyte_output();
         let c = JobContext {
-            missing_count: 3,
-            ..ctx(&job, 1, false)
+            missing_count: 1,
+            ..ctx(&job, 4 * GIGABYTE_BYTES, false)
         };
-        let w = worker(WorkerMetricsView {
-            cpu_core_score: 2_000,
-            download_speed_mbps: Some(100.0),
-            upload_speed_mbps: Some(100.0),
-            ..Default::default()
-        });
-        let inst = InstanceContext {
-            compression_ratio: Some(0.5),
-            per_path_secs: Some(0.1),
-            upload_cost: learned_transfer_cost(),
-            download_cost: learned_transfer_cost(),
-            ..Default::default()
-        };
+        let inst = measured_instance();
 
-        assert_eq!(estimate(&c, &w, &inst).fallbacks, Vec::new());
+        assert!(rule.score(&c, &on_worker("w1"), &inst) > rule.score(&c, &on_worker("w2"), &inst));
     }
 
     #[test]
@@ -1221,32 +706,12 @@ mod tests {
     }
 
     #[test]
-    fn a_large_download_goes_to_the_faster_downloading_worker() {
-        let rule = EstimatedTimeRule::default();
-        let job = build_job(BuildEstimate::default());
-        let c = ctx(&job, 4 * GIGABYTE_BYTES, false);
-        let downloading = |download_speed_mbps| {
-            worker(WorkerMetricsView {
-                download_speed_mbps: Some(download_speed_mbps),
-                ..Default::default()
-            })
-        };
-        let inst = InstanceContext::default();
-
-        assert!(
-            rule.score(&c, &downloading(1_000.0), &inst)
-                > rule.score(&c, &downloading(100.0), &inst)
-        );
-    }
-
-    #[test]
     fn an_evaluation_is_estimated_by_its_run_time_alone() {
         let rule = EstimatedTimeRule::default();
         let runs = built(100_000);
         let eval = ScoredJob::new_eval("e", ProjectId::now_v7(), true, &runs);
         let unknown = ScoredJob::new_eval("e", ProjectId::now_v7(), true, &NO_ESTIMATE);
         let inst = InstanceContext {
-            per_path_secs: Some(1.0),
             build_time_median_ms: Windowed {
                 w1h: Some(999_000.0),
                 ..Default::default()
