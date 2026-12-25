@@ -20504,7 +20504,6 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/CacheNameAndDisplayName'
-          description: Public caches on this server that download from this private cache with a stored login. Anyone can download packages of this cache through them. Empty for a public cache.
     CacheRoleOwner:
       type: object
       properties:
@@ -26170,7 +26169,6 @@ components:
           - integer
           - 'null'
           format: int32
-          description: Omitted fields leave the local priority unchanged. JSON null can clear the local priority.
         max_storage_gb:
           type:
           - integer
@@ -26354,12 +26352,10 @@ components:
           - 'null'
           items:
             type: string
-          description: Replace the list of hosts that can receive the SSH key and the stored HTTPS credentials of the project. This field needs the `manageSshKey` permission.
         owner_team:
           type:
           - string
           - 'null'
-          description: Omitted fields leave the owner team unchanged. A team name can set the owner team. JSON null can clear the owner team.
       additionalProperties: false
     PatchRequest:
       type: object

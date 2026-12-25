@@ -92,8 +92,7 @@ impl Permission {
         Permission::UseSecrets,
     ];
 
-    /// New permissions must be appended, and an existing one must never be renumbered.
-    /// Persisted role bitmasks are depending on these positions.
+    // Only append new permissions
     pub const fn bit(self) -> PermissionMask {
         let pos: u32 = match self {
             Permission::ViewProject => 0,

@@ -74,7 +74,6 @@ pub struct CacheResponse {
     pub can_edit: bool,
     pub permissions: Vec<CachePermission>,
     pub role: Option<String>,
-    /// Public caches on this server that download from this private cache with a stored login. Anyone can download packages of this cache through them. Empty for a public cache.
     pub public_caches_using_login: Vec<CacheNameAndDisplayName>,
 }
 
@@ -95,7 +94,6 @@ pub struct PatchCacheRequest {
     pub description: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub priority: Option<i32>,
-    /// Omitted fields leave the local priority unchanged. JSON null can clear the local priority.
     #[serde(
         default,
         deserialize_with = "crate::deserialize_optional_field",
