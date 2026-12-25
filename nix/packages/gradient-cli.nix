@@ -6,6 +6,7 @@
 
 { lib
 , cacert
+, cargo-shear
 , craneLib
 , git
 , installShellFiles
@@ -118,6 +119,14 @@ craneLib.buildPackage (commonArgs // rec {
     clippy = craneLib.cargoClippy (commonArgs // {
       inherit cargoArtifacts;
       cargoClippyExtraArgs = "--workspace --all-targets -- -D warnings";
+      doInstallCargoArtifacts = false;
+    });
+
+    unused-dependencies = craneLib.mkCargoDerivation (commonArgs // {
+      cargoArtifacts = null;
+      pnameSuffix = "-unused-dependencies";
+      nativeBuildInputs = commonArgs.nativeBuildInputs ++ [ cargo-shear ];
+      buildPhaseCargoCommand = "cargo shear --deny-warnings --frozen";
       doInstallCargoArtifacts = false;
     });
 

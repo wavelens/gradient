@@ -53,6 +53,7 @@ Gradient uses the **AGPL-3.0-only** license. Contributions fall under the same l
 | VM tests | `nix build .#checks.x86_64-linux.gradient-<name> -L` for `api`, `cluster`, `deploy`, `e2e`, `eval`, `local-worker`, `scheduler`, `standalone`, `standalone-docker` |
 | Format | `cargo fmt --all --check`, in `backend/` and `cli/` |
 | Licenses and advisories | `cargo deny check`, in `backend/` and `cli/`. GPL-family dependencies are banned |
+| Unused dependencies | `nix build .#checks.x86_64-linux.unused-dependencies -L`, `...cli-unused-dependencies -L`. Use `cargo shear --fix` to remove them. Dependencies that only enable a feature, or that exist only for generated code, belong in `ignored` under `[package.metadata.cargo-shear]` with a comment |
 
 CI (`.github/workflows/rust.yml`) runs fmt, the `#[allow]` grep check and cargo-deny across both workspaces. The flake checks include Clippy.
 
