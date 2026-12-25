@@ -25,6 +25,8 @@
 , python3
 , sqlite
 , stdenv
+  # Linux builds may ask for the worker alone (a host that runs no server).
+, workerOnly ? stdenv.hostPlatform.isDarwin
 , virtiofsd
 , xz
 , zlib
@@ -35,7 +37,6 @@ let
 
   # macOS builds contain only the worker and no exec feature. Exec jobs run in Linux VMs. The
   # server, daemon and guest agent need Linux.
-  workerOnly = stdenv.hostPlatform.isDarwin;
   workerOnlyCargoArgs = "--locked -p gradient-worker --no-default-features";
 
   unfilteredRoot = ../../backend;
