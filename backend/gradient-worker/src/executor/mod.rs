@@ -29,7 +29,6 @@ pub mod timeline;
 pub mod watchdog;
 
 use std::sync::Arc;
-use std::time::Instant;
 
 #[cfg(feature = "exec")]
 use anyhow::Context;
@@ -42,6 +41,7 @@ use gradient_wire::messages::{
     FlakeStep,
 };
 use gradient_wire::types::{ExecInventory, ExecJob, WarmGuests};
+use gradient_worker_client::throughput::{ActiveTransfer, UPLOAD};
 use tokio::sync::oneshot;
 use tracing::instrument;
 
@@ -155,7 +155,7 @@ async fn upload_one_nar(
 struct PushSpans<'a> {
     updater: &'a JobUpdater,
     waiting: Mutex<Option<PhaseGuard>>,
-    pushing: Mutex<Option<(PhaseGuard, Instant)>>,
+    pushing: Mutex<Option<(PhaseGuard, ActiveTransfer<'static>)>>,
 }
 
 impl<'a> PushSpans<'a> {
@@ -173,13 +173,15 @@ impl<'a> PushSpans<'a> {
         };
 
         drop(wait);
-        *self.pushing.lock() = Some((self.updater.phase(JobPhase::NarPush), Instant::now()));
+        *self.pushing.lock() = Some((
+            self.updater.phase(JobPhase::NarPush),
+            UPLOAD.start_transfer(),
+        ));
     }
 
     fn finish(self, paths: usize, uploaded: nar::UploadedNar) {
-        if let Some((mut push, started)) = self.pushing.into_inner() {
-            gradient_worker_client::throughput::UPLOAD
-                .observe_transfer(uploaded.nar_size, started.elapsed());
+        if let Some((mut push, transfer)) = self.pushing.into_inner() {
+            transfer.finish(uploaded.file_size);
             push.record(clamp_to_u32(paths), uploaded.file_size);
         }
     }

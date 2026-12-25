@@ -861,7 +861,7 @@ impl<'a> InputPrefetcher<'a> {
         tally: &Tally,
     ) -> Result<Vec<(String, NarPayload, CachedPath)>> {
         let mut fetch = self.updater.phase(JobPhase::NarFetch);
-        let started = std::time::Instant::now();
+        let transfer = gradient_worker_client::throughput::DOWNLOAD.start_transfer();
         let (mut batch, by_url, by_request) =
             self.fetch_grouped_requests(by_url, by_request, tally).await;
         let staging = Staging::from(self.updater);
@@ -871,9 +871,9 @@ impl<'a> InputPrefetcher<'a> {
         );
         batch.extend(requested?);
         batch.extend(downloaded?);
-        let nar_bytes = batch.iter().filter_map(|(_, _, cp)| cp.nar_size).sum();
-        gradient_worker_client::throughput::DOWNLOAD.observe_transfer(nar_bytes, started.elapsed());
-        fetch.record(clamp_to_u32(batch.len()), payload_bytes(&batch).await);
+        let downloaded_bytes = payload_bytes(&batch).await;
+        transfer.finish(downloaded_bytes);
+        fetch.record(clamp_to_u32(batch.len()), downloaded_bytes);
         Ok(batch)
     }
 

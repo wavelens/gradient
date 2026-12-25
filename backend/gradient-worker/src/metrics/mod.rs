@@ -4,6 +4,8 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+mod disk_speed;
+
 use std::path::Path;
 use std::sync::OnceLock;
 use std::time::Instant;
@@ -13,6 +15,8 @@ use gradient_storage::{DiskSpace, disk_space_of_dir};
 use gradient_wire::types::WorkerDiskSpace;
 use sysinfo::{CpuRefreshKind, MemoryRefreshKind, RefreshKind, System};
 use tracing::warn;
+
+pub use disk_speed::read_disk_speed;
 
 const BYTES_PER_MB: u64 = 1024 * 1024;
 

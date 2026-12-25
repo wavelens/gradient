@@ -1353,13 +1353,19 @@ fn send_live_metrics(
                 crate::metrics::host_dynamic(),
                 crate::executor::peak_ram_of_running_builds(daemon_cgroup.as_deref()),
                 crate::executor::running_build_samples(daemon_cgroup.as_deref()),
+                crate::metrics::read_disk_speed(),
             )
         });
-        let (m, build_peak_ram_mb, running_build_cpu_ram_samples) = match sampled.await {
-            Ok((Some(m), build_peak_ram_mb, running_build_cpu_ram_samples)) => {
-                (m, build_peak_ram_mb, running_build_cpu_ram_samples)
-            }
-            Ok((None, _, _)) => return,
+        let (m, build_peak_ram_mb, running_build_cpu_ram_samples, disk_speed_mbps) = match sampled
+            .await
+        {
+            Ok((Some(m), build_peak_ram_mb, running_build_cpu_ram_samples, disk_speed_mbps)) => (
+                m,
+                build_peak_ram_mb,
+                running_build_cpu_ram_samples,
+                disk_speed_mbps,
+            ),
+            Ok((None, ..)) => return,
             Err(e) => {
                 debug!(error = %e, "host_dynamic sampling task failed");
                 return;
@@ -1369,9 +1375,10 @@ fn send_live_metrics(
             .send(ClientMessage::WorkerMetrics {
                 cpu_usage_pct: m.cpu_usage_pct,
                 ram_free_mb: m.ram_free_mb,
-                disk_speed_mbps: gradient_worker_client::throughput::DISK.current(),
-                upload_speed_mbps: gradient_worker_client::throughput::UPLOAD.current(),
-                download_speed_mbps: gradient_worker_client::throughput::DOWNLOAD.current(),
+                disk_speed_mbps,
+                upload_speed_mbps: gradient_worker_client::throughput::UPLOAD.megabits_per_sec(),
+                download_speed_mbps: gradient_worker_client::throughput::DOWNLOAD
+                    .megabits_per_sec(),
                 build_peak_ram_mb,
                 lifetime_left_secs: exit_clock::clock()
                     .lifetime_left(&limits, Instant::now())
