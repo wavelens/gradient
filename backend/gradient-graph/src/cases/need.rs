@@ -1391,6 +1391,18 @@ fn root_shape_with_dependency(root_shape: NeedUpdateRootShape) -> Shape {
     }
 }
 
+async fn transaction_rows_read(txn: &sea_orm::DatabaseTransaction) -> i64 {
+    txn.query_one_raw(raw_sql_statement(
+        "SELECT (sum(coalesce(idx_tup_fetch, 0) + coalesce(seq_tup_read, 0)))::bigint AS n \
+         FROM pg_stat_xact_user_tables",
+    ))
+    .await
+    .unwrap()
+    .expect("one row")
+    .try_get("", "n")
+    .expect("a count")
+}
+
 async fn rows_read_by_need_update(
     root_shape: NeedUpdateRootShape,
     unprobed_dependents: usize,
@@ -1419,16 +1431,7 @@ async fn rows_read_by_need_update(
         .begin()
         .await
         .expect("a transaction opens");
-    let rows_read = "SELECT (sum(coalesce(idx_tup_fetch, 0) + coalesce(seq_tup_read, 0)))::bigint AS n \
-                     FROM pg_stat_xact_user_tables";
-    let read = |row: Option<sea_orm::QueryResult>| -> i64 {
-        row.expect("one row").try_get("", "n").expect("a count")
-    };
-    let before = read(
-        txn.query_one_raw(raw_sql_statement(rows_read))
-            .await
-            .unwrap(),
-    );
+    let before = transaction_rows_read(&txn).await;
     match update {
         NeedUpdateBelowRoot::WalkEveryRoot => {
             gradient_db::graph::can_start::update_and_settle_need(&txn, &[root])
@@ -1441,11 +1444,7 @@ async fn rows_read_by_need_update(
                 .expect("the need update runs");
         }
     }
-    let after = read(
-        txn.query_one_raw(raw_sql_statement(rows_read))
-            .await
-            .unwrap(),
-    );
+    let after = transaction_rows_read(&txn).await;
     txn.rollback().await.expect("Transaction rollback");
     case.finish_with_drift().await;
     after - before
@@ -1494,6 +1493,58 @@ async fn unprobed_dependents_cost_rows_only_in_walks_of_a_root_with_an_open_depe
         "a root with an open dependency still walks and reads every unprobed dependent: {:?}",
         read[2]
     );
+}
+
+async fn rows_read_for_unwanted_root_chain(dependency_count: usize) -> i64 {
+    let paths: Vec<String> = (0..=dependency_count)
+        .map(|index| format!("{index:032}-chain.drv"))
+        .collect();
+    let mut chain = shape().evaluation(EvaluationId::now_v7());
+    for (index, path) in paths.iter().enumerate() {
+        chain = chain
+            .derivation(path)
+            .inputs_recorded()
+            .job()
+            .probed()
+            .drv_cached()
+            .build_status(BuildStatus::Skipped);
+        if let Some(dependency) = paths.get(index + 1) {
+            chain = chain.depends_on(dependency);
+        }
+    }
+    let (case, _) = Case::start_with_drift(chain).await;
+    case.sql("ANALYZE derivation, derivation_build, derivation_dependency")
+        .await;
+    let root = case.db.id_of(&paths[0]).await.into_inner();
+    let gain_need = gradient_db::sql::registry()
+        .find(|query| query.name == "GAIN_NEED")
+        .expect("the statement registry holds the query");
+    let txn = case
+        .db
+        .connection()
+        .begin()
+        .await
+        .expect("a transaction opens");
+    txn.execute_unprepared("SET LOCAL enable_seqscan = off")
+        .await
+        .expect("Sequential scan is off.");
+    let before = transaction_rows_read(&txn).await;
+    let marked = txn
+        .query_all_raw(gain_need.bind([sea_orm::Value::from(vec![root])]))
+        .await
+        .unwrap();
+    assert_eq!(marked.len(), 1, "only the root is answered");
+    let after = transaction_rows_read(&txn).await;
+    txn.rollback().await.expect("Transaction rollback");
+    case.finish_with_drift().await;
+    after - before
+}
+
+#[tokio::test]
+async fn gain_query_rows_same_for_small_and_large_unwanted_closures() {
+    let small = rows_read_for_unwanted_root_chain(5).await;
+    let large = rows_read_for_unwanted_root_chain(200).await;
+    assert_eq!(small, large);
 }
 
 async fn wanted_rows(db: &impl ConnectionTrait) -> Vec<(uuid::Uuid, bool)> {
