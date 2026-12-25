@@ -47,6 +47,7 @@ pub async fn start_sbom_evaluation<C: ConnectionTrait>(
         concurrent: true,
         status: EvaluationStatus::Building,
         kind: EvaluationKind::Sbom,
+        excluded_from_task_status: true,
         previous: Some(source.id),
         created_at: now,
         updated_at: now,

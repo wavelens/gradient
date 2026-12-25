@@ -10,12 +10,14 @@ use gradient_db::evaluations::build_output_hash_pipeline::insert_reported_hashes
 use gradient_db::evaluations::compute_pipeline::{
     DerivationToCompute, MissingResultTarget, any_missing_result, collect_pending_derivations,
 };
+use gradient_db::evaluations::latest_evaluation_status_of_tasks;
 use gradient_db::evaluations::sbom::{active_evaluation_ids, start_sbom_evaluation};
 use gradient_entity::evaluation::EvaluationStatus;
 use gradient_fixtures::database::TestDatabase;
 use gradient_fixtures::shape::{Shape, shape};
-use gradient_types::{DerivationId, EvaluationId};
+use gradient_types::{DerivationId, EEvaluation, EvaluationId};
 use gradient_wire::types::{ComputeStep, DerivationOutput, FileHash, HashValue, OutputPathHashes};
+use sea_orm::EntityTrait;
 
 const A: &str = "d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0-a.drv";
 const A_OUT: &str = "a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0";
@@ -168,6 +170,23 @@ async fn a_started_sbom_evaluation_is_active_and_misses_every_hash() {
     );
     assert_eq!(pending[0].steps, every_hash_step());
     assert!(f.any_missing_result().await);
+    f.db.finish().await;
+}
+
+#[tokio::test]
+async fn a_started_sbom_evaluation_does_not_replace_the_task_status() {
+    let f = fixture().await;
+    let conn = f.db.connection();
+    let sbom = EEvaluation::find_by_id(f.sbom)
+        .one(&conn)
+        .await
+        .expect("the evaluation is readable")
+        .expect("the evaluation exists");
+    let task = sbom.task.expect("the evaluation has a task");
+    let current = latest_evaluation_status_of_tasks(&conn, &[task])
+        .await
+        .expect("the task status is readable");
+    assert_eq!(Some(current[&task].id), sbom.previous);
     f.db.finish().await;
 }
 
