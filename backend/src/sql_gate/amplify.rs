@@ -13,7 +13,8 @@
 //! planner's correct choice there. Clones are copying real rows to keep the graph's own
 //! distribution. Every key is derived from the original and the copy index. A copy of a referencing
 //! row is then pointing at the referenced row's copy, and the database is growing as one consistent
-//! graph.
+//! graph. Copy IDs sort after the IDs of real rows. Runs therefore take query parameters from the
+//! same real rows, not random copies.
 
 use std::collections::HashMap;
 
@@ -284,7 +285,9 @@ pub fn clone_sql(table: &str, columns: &[String], rewrite: &[(&str, Rewrite)]) -
                 .find(|(name, _)| name == column)
                 .map(|(_, r)| r)
             {
-                Some(Rewrite::Remap) => format!("md5(t.{q}::text || g.i::text)::uuid"),
+                Some(Rewrite::Remap) => {
+                    format!("('f' || substr(md5(t.{q}::text || g.i::text), 2))::uuid")
+                }
                 Some(Rewrite::Rehash) => format!("substr(md5(t.{q} || g.i::text), 1, 32)"),
                 Some(Rewrite::References) => format!(
                     "(SELECT string_agg(regexp_replace(r.tok, '[0-9a-z]{{32}}', \
@@ -420,6 +423,15 @@ mod tests {
         assert_eq!(
             scalar(&connection, "SELECT count(DISTINCT hash) FROM derivation").await,
             6
+        );
+        assert_eq!(
+            scalar(
+                &connection,
+                "SELECT count(*) FROM (SELECT name FROM derivation ORDER BY id LIMIT 2) first \
+                 WHERE name LIKE 'amp_-%'"
+            )
+            .await,
+            0
         );
         assert_eq!(
             scalar(
