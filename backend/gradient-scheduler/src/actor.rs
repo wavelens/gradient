@@ -3898,7 +3898,7 @@ mod tests {
 
     fn eight_percent_slowdown() -> InstanceContext {
         InstanceContext {
-            fallback_slowdown_per_extra_build: Some(0.08),
+            contention_per_worker: ["w1", "w2", "net"].map(|id| (id.to_owned(), 0.08)).into(),
             ..InstanceContext::default()
         }
     }

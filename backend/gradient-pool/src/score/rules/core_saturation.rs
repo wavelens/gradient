@@ -325,6 +325,13 @@ mod tests {
         )
     }
 
+    fn context_with_w1_slowdown(slowdown: Option<f64>) -> InstanceContext {
+        InstanceContext {
+            contention_per_worker: slowdown.map(|k| ("w1".to_owned(), k)).into_iter().collect(),
+            ..Default::default()
+        }
+    }
+
     fn vetoed(job: &ScoredJob<'_>, metrics: WorkerMetricsView, slowdown: Option<f64>) -> bool {
         let ctx = JobContext {
             job,
@@ -332,12 +339,10 @@ mod tests {
         };
         let worker = WorkerContext {
             metrics: Some(metrics),
+            worker_id: Some("w1"),
             ..Default::default()
         };
-        let instance = InstanceContext {
-            fallback_slowdown_per_extra_build: slowdown,
-            ..Default::default()
-        };
+        let instance = context_with_w1_slowdown(slowdown);
         let estimate = CandidateEstimate::new(&ctx, &worker, &instance);
         CoreSaturationRule.veto(&ctx, &worker, &instance, &estimate)
     }
@@ -390,7 +395,7 @@ mod tests {
     }
 
     #[test]
-    fn the_slowdown_learned_for_the_worker_overrides_the_fleet_slowdown() {
+    fn learned_slowdown_not_applied_to_other_worker() {
         let job = build_job(None);
         let ctx = JobContext {
             job: &job,
@@ -398,7 +403,6 @@ mod tests {
         };
         let instance = InstanceContext {
             contention_per_worker: [("slow".to_owned(), 0.08)].into(),
-            fallback_slowdown_per_extra_build: Some(0.0),
             ..Default::default()
         };
         let vetoed_on = |worker_id| {
@@ -418,12 +422,10 @@ mod tests {
     fn vetoes_all(metrics: WorkerMetricsView, slowdown: Option<f64>) -> bool {
         let worker = WorkerContext {
             metrics: Some(metrics),
+            worker_id: Some("w1"),
             ..Default::default()
         };
-        let instance = InstanceContext {
-            fallback_slowdown_per_extra_build: slowdown,
-            ..Default::default()
-        };
+        let instance = context_with_w1_slowdown(slowdown);
         CoreSaturationRule.vetoes_all_builds(&worker, &instance)
     }
 
@@ -438,13 +440,11 @@ mod tests {
 
     #[test]
     fn core_full_worker_cannot_take_chain_step() {
-        let instance = InstanceContext {
-            fallback_slowdown_per_extra_build: Some(0.08),
-            ..Default::default()
-        };
+        let instance = context_with_w1_slowdown(Some(0.08));
         let can_take = |metrics: WorkerMetricsView| {
             let worker = WorkerContext {
                 metrics: Some(metrics),
+                worker_id: Some("w1"),
                 ..Default::default()
             };
             worker_can_take_chain_step_past_limit(&worker, &instance)
@@ -485,12 +485,10 @@ mod tests {
             };
             let worker = WorkerContext {
                 metrics: Some(worker_with(20, 16_000)),
+                worker_id: Some("w1"),
                 ..Default::default()
             };
-            let instance = InstanceContext {
-                fallback_slowdown_per_extra_build: Some(0.5),
-                ..Default::default()
-            };
+            let instance = context_with_w1_slowdown(Some(0.5));
             let estimate = CandidateEstimate::new(&ctx, &worker, &instance);
             CoreSaturationRule.veto(&ctx, &worker, &instance, &estimate)
         };
@@ -517,7 +515,7 @@ mod tests {
                 (count, effect)
             })
             .collect();
-        RelativeBuildTimeCurve::new(&measured, slope, None).expect("a measured curve")
+        RelativeBuildTimeCurve::new(&measured, slope).expect("a measured curve")
     }
 
     fn jump_at_three_others() -> RelativeBuildTimeCurve {
@@ -570,18 +568,6 @@ mod tests {
         assert!(vetoed_with_curves(&instance, "w1", 21));
     }
 
-    #[test]
-    fn the_worker_curve_overrides_the_fleet_curve() {
-        let flat = curve(&[(0, 1.0), (1, 1.0), (2, 1.0), (3, 1.0)], 0.04);
-        let instance = InstanceContext {
-            fallback_measured_relative_build_time: Some(jump_at_three_others()),
-            ..with_worker_curve(flat)
-        };
-
-        assert!(!vetoed_with_curves(&instance, "w1", 3));
-        assert!(vetoed_with_curves(&instance, "other", 3));
-    }
-
     fn chain_step(build_ms: u64) -> ScoredJob<'static> {
         let estimate = BuildEstimate::fixed(None, Some(build_ms), 3);
         ScoredJob::new_build(
@@ -611,12 +597,10 @@ mod tests {
         };
         let worker = WorkerContext {
             metrics: Some(metrics),
+            worker_id: Some("w1"),
             ..Default::default()
         };
-        let instance = InstanceContext {
-            fallback_slowdown_per_extra_build: Some(0.08),
-            ..Default::default()
-        };
+        let instance = context_with_w1_slowdown(Some(0.08));
         let estimate = CandidateEstimate::new(&ctx, &worker, &instance);
         CoreSaturationRule.veto(&ctx, &worker, &instance, &estimate)
     }
@@ -748,13 +732,11 @@ mod tests {
         };
         let worker = WorkerContext {
             metrics: Some(metrics),
+            worker_id: Some("w1"),
             running_build_phases: &running,
             ..Default::default()
         };
-        let instance = InstanceContext {
-            fallback_slowdown_per_extra_build: Some(0.5),
-            ..Default::default()
-        };
+        let instance = context_with_w1_slowdown(Some(0.5));
         assert!(!CoreSaturationRule.vetoes_all_builds(&worker, &instance));
 
         let short_est = BuildEstimate {
@@ -813,6 +795,7 @@ mod tests {
         };
         let worker = WorkerContext {
             metrics: Some(worker_with(1, 15_000)),
+            worker_id: Some("w1"),
             ..Default::default()
         };
         let instance = InstanceContext::default();

@@ -32,15 +32,11 @@ impl InstanceContext {
     }
 
     pub fn learned_slowdown_per_extra_build(&self, worker_id: Option<&str>) -> Option<f64> {
-        worker_id
-            .and_then(|id| self.contention_per_worker.get(id).copied())
-            .or(self.fallback_slowdown_per_extra_build)
+        self.contention_per_worker.get(worker_id?).copied()
     }
 
     pub fn build_time_curve(&self, worker_id: Option<&str>) -> Option<&RelativeBuildTimeCurve> {
-        worker_id
-            .and_then(|id| self.measured_relative_build_time_per_worker.get(id))
-            .or(self.fallback_measured_relative_build_time.as_ref())
+        self.measured_relative_build_time_per_worker.get(worker_id?)
     }
 
     pub fn relative_build_time(&self, worker_id: Option<&str>, other_builds: u32) -> Option<f64> {
@@ -103,18 +99,10 @@ pub struct BuildTimeEffect {
 const PRIOR_WEIGHT_ROWS: f64 = 100.0;
 
 impl RelativeBuildTimeCurve {
-    pub fn new(
-        measured: &BTreeMap<u32, BuildTimeEffect>,
-        slope: f64,
-        prior: Option<&RelativeBuildTimeCurve>,
-    ) -> Option<Self> {
+    pub fn new(measured: &BTreeMap<u32, BuildTimeEffect>, slope: f64) -> Option<Self> {
         let (&lowest, lowest_effect) = measured.first_key_value()?;
-        let anchor = 1.0 + slope * f64::from(lowest);
-        let prior_time = |count: u32| {
-            prior.map_or(1.0 + slope * f64::from(count), |prior| {
-                prior.relative_build_time(count)
-            })
-        };
+        let prior_time = |count: u32| 1.0 + slope * f64::from(count);
+        let anchor = prior_time(lowest);
         let mut highest = 0.0_f64;
         let time_by_parallel_count = measured
             .iter()
@@ -236,9 +224,7 @@ pub struct InstanceContext {
     pub output_upload_costs: WorkerTransferCosts,
     pub substitute_transfer_costs_by_bytes: WorkerTransferCosts,
     pub contention_per_worker: HashMap<String, f64>,
-    pub fallback_slowdown_per_extra_build: Option<f64>,
     pub measured_relative_build_time_per_worker: HashMap<String, RelativeBuildTimeCurve>,
-    pub fallback_measured_relative_build_time: Option<RelativeBuildTimeCurve>,
 }
 
 impl InstanceContext {
@@ -598,11 +584,7 @@ mod tests {
         assert_eq!(ChainRank::of(10.0, 0.0, 0.0), ChainRank::default());
     }
 
-    fn measured_curve(
-        points: &[(u32, f64, u64)],
-        slope: f64,
-        prior: Option<&RelativeBuildTimeCurve>,
-    ) -> RelativeBuildTimeCurve {
+    fn measured_curve(points: &[(u32, f64, u64)], slope: f64) -> RelativeBuildTimeCurve {
         let measured = points
             .iter()
             .map(|&(count, r, metric_row_count)| {
@@ -613,7 +595,7 @@ mod tests {
                 (count, effect)
             })
             .collect();
-        RelativeBuildTimeCurve::new(&measured, slope, prior).expect("a measured curve")
+        RelativeBuildTimeCurve::new(&measured, slope).expect("a measured curve")
     }
 
     fn curve(points: &[(u32, f64)], slope: f64) -> RelativeBuildTimeCurve {
@@ -621,12 +603,12 @@ mod tests {
             .iter()
             .map(|&(count, r)| (count, r, 1_000_000_000_000))
             .collect();
-        measured_curve(&points, slope, None)
+        measured_curve(&points, slope)
     }
 
     #[test]
     fn ten_rows_shrink_noisy_build_time_to_prior() {
-        let noisy = measured_curve(&[(0, 1.0, 1_000_000), (4, 2.0, 10)], 0.05, None);
+        let noisy = measured_curve(&[(0, 1.0, 1_000_000), (4, 2.0, 10)], 0.05);
         let prior = 1.2;
         let raw_deviation = 2.0 - prior;
 
@@ -635,20 +617,9 @@ mod tests {
 
     #[test]
     fn parallel_build_time_stays_within_5_percent() {
-        let measured = measured_curve(&[(0, 1.0, 1_000_000), (4, 2.0, 2000)], 0.05, None);
+        let measured = measured_curve(&[(0, 1.0, 1_000_000), (4, 2.0, 2000)], 0.05);
 
         assert!((measured.relative_build_time(4) - 2.0).abs() < 0.05 * 2.0);
-    }
-
-    #[test]
-    fn worker_curve_uses_fleet_prior() {
-        let fleet = curve(&[(0, 1.0), (4, 1.8)], 0.05);
-        let worker = measured_curve(&[(0, 1.0, 10), (4, 1.1, 10)], 0.05, Some(&fleet));
-
-        for count in [0, 2, 4] {
-            let gap = (worker.relative_build_time(count) - fleet.relative_build_time(count)).abs();
-            assert!(gap < 0.1 * (1.8 - 1.1), "r({count}) is {gap} off the fleet");
-        }
     }
 
     fn assert_relative_build_times(curve: &RelativeBuildTimeCurve, expected: &[(u32, f64)]) {
@@ -685,7 +656,7 @@ mod tests {
     #[test]
     fn an_empty_fit_gives_no_curve() {
         assert_eq!(
-            RelativeBuildTimeCurve::new(&std::collections::BTreeMap::new(), 0.05, None),
+            RelativeBuildTimeCurve::new(&std::collections::BTreeMap::new(), 0.05),
             None
         );
     }

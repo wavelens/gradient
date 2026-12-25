@@ -13,34 +13,13 @@ use gradient_pool::score::weights::{MIN_INPUT_OVERLAP, OWN_SAMPLE_WINDOW};
 use gradient_types::ids::{DerivationId, ProjectId, TeamWorkerId, WorkerRegistrationId};
 use uuid::Uuid;
 
-const SLOWDOWN_CHANGE_RENORMALIZE_THRESHOLD: f64 = 0.002;
-
 pub(crate) struct LoadedSample {
     pub id: Uuid,
     pub oom_killed: bool,
     pub worker_registration_id: Option<WorkerRegistrationId>,
     pub reporting_team_worker_id: Option<TeamWorkerId>,
     pub project: Option<ProjectId>,
-    pub reported_build_time: Option<BuildTimeInputs>,
     pub sample: Sample,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct BuildTimeInputs {
-    pub build_time_ms: i64,
-    pub concurrent_builds: Option<i32>,
-    pub cpu_core_score: Option<i32>,
-}
-
-impl BuildTimeInputs {
-    pub fn normalized_ms(self, slowdown_per_extra_build: f64) -> f64 {
-        super::load::normalized_build_ms(
-            self.build_time_ms,
-            self.concurrent_builds,
-            self.cpu_core_score,
-            slowdown_per_extra_build,
-        )
-    }
 }
 
 #[derive(Default)]
@@ -84,7 +63,6 @@ pub(crate) struct SampleStore {
     by_pname: HashMap<(String, String), Vec<usize>>,
     out_of_memory_sample_row_positions_by_derivation: HashMap<DerivationId, Vec<usize>>,
     pub newest: Option<NaiveDateTime>,
-    slowdown_per_build: f64,
     pub samples_changed_since_last_fit: bool,
     pub changes: Changes,
     pub worker_credentials_of_samples: HashSet<WorkerCredentialKey>,
@@ -124,22 +102,6 @@ impl SampleStore {
         }
         self.changes.record(&reread);
         self.rows[position].sample = reread;
-        self.samples_changed_since_last_fit = true;
-    }
-
-    pub fn recompute_normalized_build_times(&mut self, slowdown_per_extra_build: f64) {
-        if (self.slowdown_per_build - slowdown_per_extra_build).abs()
-            < SLOWDOWN_CHANGE_RENORMALIZE_THRESHOLD
-        {
-            return;
-        }
-        self.slowdown_per_build = slowdown_per_extra_build;
-        for row in &mut self.rows {
-            if let Some(reported) = row.reported_build_time {
-                row.sample.build_ms = Some(reported.normalized_ms(slowdown_per_extra_build));
-            }
-        }
-        self.changes = Changes::everything();
         self.samples_changed_since_last_fit = true;
     }
 
@@ -220,7 +182,6 @@ impl SampleStore {
             trusted_projects_by_worker_credential: std::mem::take(
                 &mut self.trusted_projects_by_worker_credential,
             ),
-            slowdown_per_build: self.slowdown_per_build,
             ..Self::default()
         };
         self.add(kept);
@@ -267,7 +228,6 @@ mod tests {
             oom_killed: oom,
             worker_registration_id: Some(trusted_worker_registration_id()),
             reporting_team_worker_id: None,
-            reported_build_time: None,
             project: None,
             sample: Sample {
                 derivation,
@@ -286,38 +246,6 @@ mod tests {
                 usage_phases: Vec::new(),
             },
         }
-    }
-
-    #[test]
-    fn only_a_slowdown_change_of_at_least_two_thousandths_renormalizes_every_sample() {
-        let mut store = SampleStore::default();
-        let mut reported = row(Uuid::now_v7(), DerivationId::now_v7(), 4, false);
-        reported.reported_build_time = Some(BuildTimeInputs {
-            build_time_ms: 18_000,
-            concurrent_builds: Some(10),
-            cpu_core_score: None,
-        });
-        store.add(vec![reported]);
-        store.recompute_normalized_build_times(0.08);
-        let normalized_at_eight_percent = store.samples()[0].build_ms;
-        let unrelated = GroupKey {
-            architecture: "aarch64-linux".into(),
-            pname: "zlib".into(),
-            input_pnames: Vec::new(),
-            traits: Default::default(),
-        };
-        store.changes = Changes::default();
-        store.samples_changed_since_last_fit = false;
-
-        store.recompute_normalized_build_times(0.0815);
-        assert!(store.changes.is_empty());
-        assert!(!store.samples_changed_since_last_fit);
-        assert_eq!(store.samples()[0].build_ms, normalized_at_eight_percent);
-
-        store.recompute_normalized_build_times(0.1);
-        assert!(store.changes.touches(&unrelated, DerivationId::now_v7()));
-        assert!(store.samples_changed_since_last_fit);
-        assert_ne!(store.samples()[0].build_ms, normalized_at_eight_percent);
     }
 
     #[test]
@@ -560,13 +488,7 @@ mod tests {
         .expect("the metric row is written");
 
         let history = super::super::BuildHistory::default();
-        history
-            .refresh(
-                &conn,
-                gradient_pool::score::weights::BUILD_CONTENTION_PER_BUILD,
-            )
-            .await
-            .expect("the history is loaded");
+        history.refresh(&conn).await.expect("the history is loaded");
 
         {
             let store = history.store();
@@ -656,13 +578,7 @@ mod tests {
         };
         let estimate_of_next_build = async || {
             let history = super::super::BuildHistory::new_with_retention_days(90);
-            history
-                .refresh(
-                    &conn,
-                    gradient_pool::score::weights::BUILD_CONTENTION_PER_BUILD,
-                )
-                .await
-                .expect("the history is loaded");
+            history.refresh(&conn).await.expect("the history is loaded");
             history.estimate(&key, DerivationId::now_v7(), project_id())
         };
 
