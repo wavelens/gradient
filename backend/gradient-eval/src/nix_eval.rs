@@ -120,7 +120,11 @@ impl NixEvaluator {
         let ctx = Arc::new(Context::new().context("nix context init")?);
         ctx.set_setting("show-trace", "true")?;
         ctx.set_setting("builders", "")?;
-        ctx.set_setting("substitute", "false")?;
+        // Substitute locked flake inputs and `fetchTree` calls that carry a `narHash` from
+        // the configured substituters before fetching them from their origin: the fetch
+        // workers run without credentials, so a private origin is unreachable while the
+        // source path may already sit in a cache.
+        ctx.set_setting("substitute", "true")?;
 
         let store = Arc::new(Store::open(&ctx, None).context("nix store open")?);
         let flake_settings = Arc::new(FlakeSettings::new(&ctx)?);
