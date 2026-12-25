@@ -205,7 +205,6 @@ harmonia-utils-signature       = { git = "https://github.com/DerDennisOP/harmoni
 
 nix-bindings = { version = "0.2356", default-features = false }
 
-git-url-parse = { version = "0.6" }
 ipnet         = { version = "2.10", default-features = false, features = ["std"] }
 password-auth = { version = "2", default-features = false, features = ["argon2"] }
 prometheus    = { version = "0.14", default-features = false, features = ["process"] }
