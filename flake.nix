@@ -58,6 +58,7 @@
     };
     checks = (import ./nix/tests { inherit self inputs system pkgs; }) // {
       clippy = self.packages.${system}.gradient.clippy;
+      unused-dependencies = self.packages.${system}.gradient.unused-dependencies;
       unittest = self.packages.${system}.gradient.tests;
       api-spec = pkgs.runCommand "gradient-api-spec-check" { } ''
         ${self.packages.${system}.gradient.gate}/bin/gradient-api-spec > spec.yaml
@@ -80,6 +81,7 @@
         touch $out
       '';
       cli-clippy = self.packages.${system}.gradient-cli-full.clippy;
+      cli-unused-dependencies = self.packages.${system}.gradient-cli-full.unused-dependencies;
       cli-unittest = self.packages.${system}.gradient-cli-full.tests;
       cli-static-clippy = self.packages.${system}.gradient-cli-static.clippy;
       frontend-unittest = self.packages.${system}.gradient-frontend.tests;
@@ -136,6 +138,7 @@
         cargo-deny
         # cargo-llvm-cov
         cargo-nextest
+        cargo-shear
         e2fsprogs
         pkg-config
         rustc

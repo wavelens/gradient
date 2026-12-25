@@ -6,6 +6,7 @@
 
 { lib
 , cacert
+, cargo-shear
 , craneLib
 , e2fsprogs
 , git
@@ -177,6 +178,14 @@ craneLib.buildPackage (commonArgs // rec {
       inherit cargoArtifacts;
       cargoClippyExtraArgs =
         lib.optionalString (!workerOnly) "--workspace " + "--all-targets -- -D warnings";
+      doInstallCargoArtifacts = false;
+    });
+
+    unused-dependencies = craneLib.mkCargoDerivation (commonArgs // {
+      cargoArtifacts = null;
+      pnameSuffix = "-unused-dependencies";
+      nativeBuildInputs = commonArgs.nativeBuildInputs ++ [ cargo-shear ];
+      buildPhaseCargoCommand = "cargo shear --deny-warnings --frozen";
       doInstallCargoArtifacts = false;
     });
 
