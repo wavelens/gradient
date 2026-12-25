@@ -330,7 +330,7 @@ pub fn create_router_with_scheduler(
             },
         )
         .on_body_chunk(|chunk: &Bytes, _latency: Duration, _span: &Span| {
-            tracing::debug!(bytes = chunk.len(), "sending chunk")
+            tracing::trace!(bytes = chunk.len(), "sending chunk")
         })
         .on_eos(
             |_trailers: Option<&HeaderMap>, stream_duration: Duration, _span: &Span| {
