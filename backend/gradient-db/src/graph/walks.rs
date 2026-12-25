@@ -347,17 +347,12 @@ pub fn open_closure_cte_body_until(
     )
 }
 
-pub fn need_closure_cte_body_until(
-    name: &str,
-    seed_select: &str,
-    within: Option<&str>,
-    stop_at: &str,
-) -> String {
+pub fn need_closure_cte_body(name: &str, seed_select: &str) -> String {
     closure_cte_body(
         name,
         seed_select,
-        within,
-        stop_at,
+        None,
+        "",
         &crate::graph::predicates::builds_once_wanted_predicate("dep", "w"),
         None,
     )
@@ -367,13 +362,14 @@ pub fn need_walk_dependency_recursive_cte_body_until_after_index_lookup(
     name: &str,
     seed_select: &str,
     within: Option<&str>,
+    stop_at: &str,
     render_stop_condition: &dyn Fn(&str) -> String,
 ) -> String {
     closure_cte_body(
         name,
         seed_select,
         within,
-        "",
+        stop_at,
         &crate::graph::predicates::builds_once_wanted_predicate("dep", "w"),
         Some(render_stop_condition),
     )
@@ -802,6 +798,7 @@ mod tests {
                 "x",
                 "SELECT 1",
                 None,
+                "",
                 &|row| format!("{row}.status = 5"),
             ),
         );
@@ -819,7 +816,7 @@ mod tests {
                 1
             )
             .replacen(" WHERE NOT (s.status = 5)", "", 1),
-            norm(&need_closure_cte_body_until("x", "SELECT 1", None, "")),
+            norm(&need_closure_cte_body("x", "SELECT 1")),
             "Lookups inside a fence match a walk with no stops."
         );
     }

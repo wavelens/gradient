@@ -140,6 +140,7 @@ pub(crate) static RECOUNT_WANTED_SQL: LazyLock<String> = LazyLock::new(|| {
             "wanted",
             &open_entry_points(),
             None,
+            "",
             &|step| aborted_dependency_without_failure_spread_predicate(step, step, None),
         ),
         open = open_predicate("s"),
@@ -196,9 +197,9 @@ pub struct NeedMoved {
     pub lost: Vec<DerivationId>,
 }
 
-static UPDATE_NEED_SQL: LazyLock<String> = LazyLock::new(|| need_sql(""));
+static UPDATE_NEED_SQL: LazyLock<String> = LazyLock::new(need_sql);
 
-static GAIN_NEED_SQL: LazyLock<String> = LazyLock::new(|| need_sql("dep.wanted"));
+static GAIN_NEED_SQL: LazyLock<String> = LazyLock::new(gain_need_sql);
 
 fn walk_may_enter_dependency_sql() -> String {
     format!(
@@ -209,13 +210,10 @@ fn walk_may_enter_dependency_sql() -> String {
     )
 }
 
-fn need_sql(stop_region_at: &str) -> String {
-    let region = crate::graph::walks::need_closure_cte_body_until(
-        "region",
-        "SELECT NULL::uuid AS evaluation, unnest($1::uuid[]) AS derivation, true AS builder",
-        None,
-        stop_region_at,
-    );
+fn needed_by_wanted_parent(
+    derivation: &str,
+    outside_walked_set: &dyn Fn(&str) -> String,
+) -> String {
     let wanted_open_parent = |parent: &str| {
         format!(
             "CROSS JOIN LATERAL (SELECT 1 FROM derivation_build p \
@@ -223,71 +221,113 @@ fn need_sql(stop_region_at: &str) -> String {
             open = open_predicate("p"),
         )
     };
-    let outside_region = |parent: &str| {
-        format!(
-            "{parent} NOT IN (SELECT unnest(region_derivation_ids) FROM region_derivation_id_array)"
-        )
-    };
-    let entered = format!(
-        "region_derivation_id_array(region_derivation_ids) AS MATERIALIZED \
-         (SELECT array_agg(DISTINCT derivation) FROM region), \
-         entered(derivation) AS (SELECT r.derivation \
-         FROM (SELECT DISTINCT derivation FROM region) r \
-         CROSS JOIN LATERAL (SELECT 1 FROM \
+    format!(
+        "SELECT 1 FROM \
           (SELECT e.derivation AS parent FROM derivation_dependency e {build_parent_open} \
-           WHERE e.dependency = r.derivation AND {build_parent_outside} \
+           WHERE e.dependency = {derivation} AND {build_parent_outside} \
            UNION ALL \
            SELECT rr.derivation FROM ({referencing}) rr {referrer_open} \
            WHERE {referrer_outside} \
-           OFFSET 0) wanted_open_outside_region_parent_derivations \
+           OFFSET 0) wanted_open_outside_parent_derivations \
           CROSS JOIN LATERAL (SELECT 1 \
-                              FROM (SELECT wanted_open_outside_region_parent_derivations.parent \
-                                           AS derivation, r.derivation AS dependency) k \
+                              FROM (SELECT wanted_open_outside_parent_derivations.parent \
+                                           AS derivation, {derivation} AS dependency) k \
                               JOIN derivation_build pb ON pb.derivation = k.derivation \
                               JOIN derivation pw ON pw.id = pb.derivation \
                               WHERE ((({builder}) AND EXISTS (SELECT 1 FROM derivation_dependency b \
                                        WHERE (b.derivation, b.dependency) = (k.derivation, k.dependency))) \
                                      OR EXISTS (SELECT 1 FROM ({runtime_needed}) rt \
                                                 WHERE rt.dependency = k.dependency)) \
-                                AND {walk_may_enter_dependency_sql} OFFSET 0) outside_parent_wanted_region_derivation_edge \
-          LIMIT 1) wanting)",
+                                AND {walk_may_enter_dependency_sql} OFFSET 0) outside_parent_wanted_derivation_edge \
+          LIMIT 1",
         build_parent_open = wanted_open_parent("e.derivation"),
-        build_parent_outside = outside_region("e.derivation"),
-        referencing = select_referencing_derivations("r.derivation"),
+        build_parent_outside = outside_walked_set("e.derivation"),
+        referencing = select_referencing_derivations(derivation),
         referrer_open = wanted_open_parent("rr.derivation"),
-        referrer_outside = outside_region("rr.derivation"),
+        referrer_outside = outside_walked_set("rr.derivation"),
         builder = builds_once_wanted_predicate("pb", "pw"),
         runtime_needed = select_runtime_needed_derivations("k.derivation"),
         walk_may_enter_dependency_sql = walk_may_enter_dependency_sql(),
-    );
-    let seeds = format!(
-        "seeds(derivation) AS MATERIALIZED (SELECT r.derivation \
-         FROM (SELECT DISTINCT derivation FROM region) r \
+    )
+}
+
+fn seed_and_walk_sql(candidates: &str, outside_walked_set: &dyn Fn(&str) -> String) -> String {
+    format!(
+        "entered(derivation) AS (SELECT r.derivation \
+         FROM (SELECT DISTINCT derivation FROM {candidates}) r \
+         CROSS JOIN LATERAL ({needed}) wanting), \
+         seeds(derivation) AS MATERIALIZED (SELECT r.derivation \
+         FROM (SELECT DISTINCT derivation FROM {candidates}) r \
          WHERE EXISTS (SELECT 1 FROM entry_point ep {live} WHERE ep.derivation = r.derivation) \
          UNION SELECT derivation FROM entered)",
+        needed = needed_by_wanted_parent("r.derivation", outside_walked_set),
         live = wanted_by_its_evaluation("ep"),
-    );
-    let seed = format!(
+    )
+}
+
+fn wanted_walk_seed_sql() -> String {
+    format!(
         "SELECT NULL::uuid, s.derivation, b.builder FROM seeds s, \
          LATERAL (SELECT ({builder}) AS builder FROM derivation_build rb \
                   JOIN derivation w ON w.id = rb.derivation \
                   WHERE rb.derivation = s.derivation AND {open} OFFSET 0) b",
         builder = builds_once_wanted_predicate("rb", "w"),
         open = open_predicate("rb"),
+    )
+}
+
+fn need_sql() -> String {
+    let region = crate::graph::walks::need_closure_cte_body(
+        "region",
+        "SELECT NULL::uuid AS evaluation, unnest($1::uuid[]) AS derivation, true AS builder",
     );
+    let seeds = seed_and_walk_sql("region", &|parent| {
+        format!(
+            "{parent} NOT IN (SELECT unnest(region_derivation_ids) FROM region_derivation_id_array)"
+        )
+    });
     let wanted =
         crate::graph::walks::need_walk_dependency_recursive_cte_body_until_after_index_lookup(
             "wanted",
-            &seed,
+            &wanted_walk_seed_sql(),
             Some("region"),
+            "",
             &|step| aborted_dependency_without_failure_spread_predicate(step, step, None),
         );
 
     format!(
-        "WITH RECURSIVE {region}, {entered}, {seeds}, {wanted} \
+        "WITH RECURSIVE {region}, \
+         region_derivation_id_array(region_derivation_ids) AS MATERIALIZED \
+         (SELECT array_agg(DISTINCT derivation) FROM region), {seeds}, {wanted} \
          SELECT DISTINCT r.derivation, (d.derivation IS NOT NULL) AS wanted \
          FROM region r LEFT JOIN (SELECT DISTINCT derivation FROM wanted) d \
            ON d.derivation = r.derivation ORDER BY r.derivation",
+    )
+}
+
+/// Callers pass every derivation with a changed input or state as a root. Derivations under a wanted
+/// derivation already carry the mark, so only wanted roots can add it. Queries like this one walk
+/// down only from wanted roots and never read dependencies of non-wanted roots.
+fn gain_need_sql() -> String {
+    let seeds = seed_and_walk_sql("roots", &|parent| {
+        format!("{parent} NOT IN (SELECT derivation FROM roots)")
+    });
+    let wanted =
+        crate::graph::walks::need_walk_dependency_recursive_cte_body_until_after_index_lookup(
+            "wanted",
+            &wanted_walk_seed_sql(),
+            None,
+            "dep.wanted AND dep.derivation NOT IN (SELECT derivation FROM roots)",
+            &|step| aborted_dependency_without_failure_spread_predicate(step, step, None),
+        );
+
+    format!(
+        "WITH RECURSIVE roots(derivation) AS MATERIALIZED (SELECT DISTINCT unnest($1::uuid[])), \
+         {seeds}, {wanted} \
+         SELECT derivation, bool_or(wanted) AS wanted \
+         FROM (SELECT derivation, false AS wanted FROM roots \
+               UNION ALL SELECT derivation, true FROM wanted) marked \
+         GROUP BY derivation ORDER BY derivation",
     )
 }
 
