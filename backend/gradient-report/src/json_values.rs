@@ -11,9 +11,10 @@ use serde_json::Value;
 use crate::redact::Redactor;
 use crate::tables::ColumnValueChange;
 
-const KEYS_WITH_WORKER_NAMES: [&str; 2] = [
+const KEYS_WITH_WORKER_NAMES: [&str; 3] = [
     "contention_per_worker",
     "measured_relative_build_time_per_worker",
+    "timings_by_worker",
 ];
 
 fn change_for_json_key(parent: &str, key: &str) -> ColumnValueChange {
@@ -173,6 +174,7 @@ mod tests {
             "instance_context",
             &json!({
                 "contention_per_worker": {"acme-builder": 0.5},
+                "output_upload_costs": {"timings_by_worker": {"acme-builder": {"secs_per_mb": 0.1}}},
                 "added_later": "acme-value",
                 "dispatched_job": id,
             }),

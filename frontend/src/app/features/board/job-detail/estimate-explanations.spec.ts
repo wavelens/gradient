@@ -17,7 +17,6 @@ function estimate(overrides: Partial<JobEstimateView>): JobEstimateView {
     ram_mb: 30_000,
     build_ms: 60_000,
     output_nar_bytes: null,
-    similar_builds: [],
     ...overrides,
   };
 }
@@ -80,13 +79,13 @@ describe('getEstimateRowExplanations', () => {
     expect(why.cores).toBe('Licence allows 1 core.');
   });
 
-  it('explains the default reservation of unmeasured builds and the build time prior', () => {
+  it('explains the default reservation of unmeasured builds and the prediction of new packages', () => {
     const why = getEstimateRowExplanations(
-      estimate({ ram_need: 'unmeasured', build_time_prior: 'architecture' }),
+      estimate({ ram_need: 'unmeasured' }),
       worker,
       instance,
     );
     expect(why.ram).toContain('average peak RAM');
-    expect(why.buildTime).toBe('Predicted from builds with the same architecture, scaled to 1 core.');
+    expect(why.buildTime).toBe('Predicted from builds of packages with a similar name and inputs, scaled to 1 core.');
   });
 });

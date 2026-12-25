@@ -21,7 +21,7 @@ use gradient_db::scheduling::dependency_graph_load::{
 use gradient_db::scheduling::startable_set::{StartableMoves, StartableSet};
 use gradient_db::{DbContext, WorkerDb};
 use gradient_types::*;
-use sea_orm::{ColumnTrait, Condition, EntityTrait, QueryFilter};
+use sea_orm::{ColumnTrait, Condition, EntityTrait, QueryFilter, QuerySelect};
 
 use gradient_types::events::{Event, EventRx};
 use gradient_util::shutdown::Shutdown;
@@ -40,17 +40,15 @@ use crate::build_time_longest_chain::{
 };
 use crate::cluster::{Membership, Route};
 use crate::jobs::PendingBuildJob;
-use crate::pending_job_input_store_paths::{
-    build_pending_job_shared_inputs_from_stored_path_and_nar_size_pairs_with_optional_project_store_path_mapping,
-    stored_store_path_to_bloom_filter_probe_words,
+use crate::missing_download_paths::{
+    NodesByHash, PendingBuildNodeMap, stored_store_path_to_bloom_filter_probe_words,
 };
 use crate::scoring::Scoring;
 use gradient_entity::build::BuildStatus;
 use gradient_entity::store_path_mapping::StorePathMapper;
 use gradient_pool::estimate::{BuildEstimate, DerivationTraits, GroupKey, estimated_build_seconds};
 use gradient_wire::types::{
-    BuildJob, BuildRequirement, BuildSpec, BuildSpecKind, CacheInfo, DerivationOutput, Realisation,
-    RequiredPath,
+    BuildJob, BuildRequirement, BuildSpec, BuildSpecKind, DerivationOutput, Realisation,
 };
 
 use super::{
@@ -448,7 +446,8 @@ struct BuildAssignMaps {
     features_by_drv: HashMap<DerivationId, Vec<FeatureId>>,
     feature_names: HashMap<FeatureId, String>,
     dep_counts: HashMap<DerivationId, u32>,
-    direct_inputs: HashMap<DerivationId, Vec<RequiredPath>>,
+    direct_input_hashes: HashMap<DerivationId, Vec<String>>,
+    direct_input_nodes_by_project: HashMap<ProjectId, NodesByHash>,
     input_realisations: HashMap<DerivationId, Vec<Realisation>>,
     self_outputs: HashMap<DerivationId, Vec<DerivationOutput>>,
     missing_output_keys: HashMap<DerivationId, HashMap<String, Option<String>>>,
@@ -610,59 +609,26 @@ impl BuildAssignMaps {
                 map
             };
 
-        let direct_dependency_output_store_path_hashes: Vec<String> = outputs_by_drv
-            .values()
-            .flatten()
-            .filter_map(|o| o.hash.clone())
-            .collect::<HashSet<_>>()
-            .into_iter()
-            .collect();
-
-        let dependency_output_hash_to_best_ranked_cache_copy_file_and_nar_sizes: HashMap<String, CacheInfo> =
-            gradient_db::store_path_content_variant_reader_choice::get_best_ranked_stored_copy_in_any_cache_for_each_store_path_hash(db, &direct_dependency_output_store_path_hashes)
-                .await?
-                .into_iter()
-                .map(|(hash, cp)| {
-                    (
-                        hash,
-                        CacheInfo {
-                            file_size: cp.file_size.unwrap_or(cp.nar_size) as u64,
-                            nar_size: cp.nar_size as u64,
-                        },
-                    )
-                })
-                .collect();
-
-        let mut direct_inputs: HashMap<DerivationId, Vec<RequiredPath>> = HashMap::new();
+        let mut direct_input_hashes: HashMap<DerivationId, Vec<String>> = HashMap::new();
         for (drv_id, dep_drvs) in &deps_by_drv {
-            let mut paths: Vec<RequiredPath> = Vec::new();
-            for dep_id in dep_drvs {
-                let Some(outputs) = outputs_by_drv.get(dep_id) else {
-                    continue;
-                };
-                let named = named_inputs.get(&(*drv_id, *dep_id));
-                for o in outputs {
-                    if named.is_some_and(|names| !names.contains(&o.name)) {
-                        continue;
-                    }
-                    let Some(path) = o.store_path() else {
-                        continue;
-                    };
-                    let cache_info = o
-                        .hash
-                        .as_ref()
-                        .and_then(|h| {
-                            dependency_output_hash_to_best_ranked_cache_copy_file_and_nar_sizes
-                                .get(h)
-                        })
-                        .cloned();
-                    paths.push(RequiredPath {
-                        path: path.full(),
-                        cache_info,
-                    });
-                }
-            }
-            direct_inputs.insert(*drv_id, paths);
+            let hashes = dep_drvs
+                .iter()
+                .filter_map(|dep_id| Some((dep_id, outputs_by_drv.get(dep_id)?)))
+                .flat_map(|(dep_id, outputs)| {
+                    let named = named_inputs.get(&(*drv_id, *dep_id));
+                    outputs
+                        .iter()
+                        .filter(move |o| named.is_none_or(|names| names.contains(&o.name)))
+                })
+                .filter_map(|o| o.hash.clone())
+                .collect();
+            direct_input_hashes.insert(*drv_id, hashes);
+        }
+        for (derivation, hash) in load_input_source_hashes(db, &drv_ids).await? {
+            direct_input_hashes
+                .entry(derivation)
+                .or_default()
+                .push(hash);
         }
         let input_realisations = input_realisations(db, &deps_by_drv, &dep_drv_ids).await?;
 
@@ -746,7 +712,8 @@ impl BuildAssignMaps {
             features_by_drv,
             feature_names,
             dep_counts,
-            direct_inputs,
+            direct_input_hashes,
+            direct_input_nodes_by_project: HashMap::new(),
             input_realisations,
             self_outputs,
             missing_output_keys,
@@ -774,6 +741,39 @@ impl BuildAssignMaps {
             .filter(|(_, evaluation)| !evaluation.status.is_terminal())
             .filter_map(|(id, evaluation)| Some((*id, self.resolve_project_id(evaluation)?)))
             .collect()
+    }
+
+    async fn load_build_input_store_paths(
+        &mut self,
+        db: &WorkerDb,
+        shared_builds: &[MDerivationBuild],
+        pending_build_nodes: &PendingBuildNodeMap,
+    ) -> anyhow::Result<()> {
+        let mut hashes_by_project: HashMap<ProjectId, HashSet<String>> = HashMap::new();
+        for shared_build in shared_builds {
+            let project = self
+                .driving_eval
+                .get(&shared_build.id)
+                .and_then(|evaluation| self.evaluations.get(evaluation))
+                .and_then(|evaluation| self.resolve_project_id(evaluation));
+            let hashes = self.direct_input_hashes.get(&shared_build.derivation);
+            if let (Some(project), Some(hashes), false) =
+                (project, hashes, shared_build.cache_available)
+            {
+                hashes_by_project
+                    .entry(project)
+                    .or_default()
+                    .extend(hashes.iter().cloned());
+            }
+        }
+        for (project, hashes) in hashes_by_project {
+            let mapper = self.project_store_path_mappers.get(&project);
+            let nodes = pending_build_nodes
+                .load_missing_nodes(db, project, mapper, hashes)
+                .await?;
+            self.direct_input_nodes_by_project.insert(project, nodes);
+        }
+        Ok(())
     }
 
     fn estimate_of(&self, derivation: DerivationId, project: ProjectId) -> BuildEstimate {
@@ -914,22 +914,17 @@ impl BuildAssignMaps {
             Vec::new()
         };
         let mapper = self.project_store_path_mappers.get(&project_id);
-        let direct_inputs = if anywhere {
-            &[][..]
-        } else {
-            self.direct_inputs
-                .get(&shared_build.derivation)
-                .map_or(&[][..], Vec::as_slice)
-        };
-        let inputs = build_pending_job_shared_inputs_from_stored_path_and_nar_size_pairs_with_optional_project_store_path_mapping(
-            mapper,
-            direct_inputs.iter().map(|required| {
-                (
-                    required.path.as_str(),
-                    required.cache_info.as_ref().map(|info| info.nar_size),
-                )
-            }),
-        );
+        let input_nodes = self
+            .direct_input_nodes_by_project
+            .get(&project_id)
+            .filter(|_| !anywhere);
+        let inputs = self
+            .direct_input_hashes
+            .get(&shared_build.derivation)
+            .into_iter()
+            .flatten()
+            .filter_map(|hash| input_nodes?.get(hash).cloned())
+            .collect();
         let outputs = build_job
             .build
             .outputs
@@ -1044,6 +1039,25 @@ async fn input_realisations(
         })
         .filter(|(_, realisations)| !realisations.is_empty())
         .collect())
+}
+
+async fn load_input_source_hashes(
+    db: &WorkerDb,
+    derivations: &[DerivationId],
+) -> Result<Vec<(DerivationId, String)>, sea_orm::DbErr> {
+    gradient_db::fetch_in_chunks(derivations, |chunk| async move {
+        EDerivationInputSource::find()
+            .select_only()
+            .columns([
+                CDerivationInputSource::Derivation,
+                CDerivationInputSource::Hash,
+            ])
+            .filter(CDerivationInputSource::Derivation.is_in(chunk))
+            .into_tuple()
+            .all(db)
+            .await
+    })
+    .await
 }
 
 async fn load_closure_sizes(
@@ -1365,6 +1379,12 @@ async fn assign_maps(
     maps.project_store_path_mappers = scheduler
         .resolve_store_path_mappers_for_projects(maps.tasks.values().copied())
         .await;
+    maps.load_build_input_store_paths(
+        &scheduler.db.worker_db,
+        shared_builds,
+        &scheduler.pending_build_nodes,
+    )
+    .await?;
     scheduler
         .admitted_evaluations
         .lock()

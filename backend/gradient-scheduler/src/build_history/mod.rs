@@ -137,7 +137,6 @@ impl BuildHistory {
                 reported_build_ms: None,
                 cpu_time_ms: None,
                 output_nar_bytes: None,
-                upload_ms: None,
                 lower_bound: true,
                 created_at: gradient_types::now(),
                 traits: key.traits,
@@ -311,9 +310,9 @@ mod tests {
                 .store()
                 .samples()
                 .into_iter()
-                .map(|s| (s.created_at, s.output_nar_bytes, s.upload_ms))
+                .map(|s| (s.created_at, s.output_nar_bytes))
                 .collect();
-            values.sort_by_key(|(created_at, _, _)| *created_at);
+            values.sort_by_key(|(created_at, _)| *created_at);
             values
         };
         history
@@ -325,11 +324,11 @@ mod tests {
             .expect("the first refresh");
         assert_eq!(
             values_known_after_upload(),
-            vec![(slow_upload.created_at, None, None), (now, None, None)]
+            vec![(slow_upload.created_at, None), (now, None)]
         );
 
         conn.execute_unprepared(&format!(
-            "UPDATE derivation_metric SET output_nar_bytes = 4096, upload_ms = 900, \
+            "UPDATE derivation_metric SET output_nar_bytes = 4096, \
              completed_at = now() AT TIME ZONE 'UTC' WHERE id = '{}'",
             slow_upload.id.into_inner()
         ))
@@ -345,10 +344,7 @@ mod tests {
 
         assert_eq!(
             values_known_after_upload(),
-            vec![
-                (slow_upload.created_at, Some(4096), Some(900.0)),
-                (now, None, None)
-            ]
+            vec![(slow_upload.created_at, Some(4096)), (now, None)]
         );
         db.finish().await;
     }

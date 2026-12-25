@@ -4,7 +4,6 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-use gradient_pool::estimate::PriorSource;
 use gradient_pool::score::weights::REFERENCE_CORES;
 use gradient_pool::score::{
     BuildEstimate, CoreChoice, CoreCountReason, DerivationRef, JobContext, RamNeed, WorkerContext,
@@ -63,10 +62,6 @@ pub struct EstimateView {
     pub ram_mb: Option<u64>,
     pub build_ms: Option<u64>,
     pub output_nar_bytes: Option<u64>,
-    pub similar_builds: Vec<(String, f64)>,
-    pub build_time_prior: Option<PriorSource>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub own_upload_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub core_count_reason: Option<CoreCountReason>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -87,11 +82,6 @@ impl EstimateView {
             ram_mb: estimate.ram_mb(cores),
             build_ms: estimate.build_ms(cores).map(|ms| ms.round() as u64),
             output_nar_bytes: estimate.output_nar_bytes,
-            similar_builds: estimate.similar_builds.clone(),
-            build_time_prior: estimate.build_time_prior,
-            own_upload_ms: estimate
-                .own_upload_time
-                .map(|time| time.ms().round() as u64),
             core_count_reason: choice.map(|c| c.reason.clone()),
             ram_need: choice.map(|c| c.need),
         }
@@ -252,6 +242,7 @@ mod tests {
             job: &scored,
             missing_count: 2,
             missing_nar_size: 100,
+            missing_download_size: 40,
             outputs_present: false,
             substitute_outputs: None,
             dependency_count: 3,

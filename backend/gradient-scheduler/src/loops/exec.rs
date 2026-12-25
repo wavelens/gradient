@@ -27,7 +27,7 @@ use crate::buildability::exec_waiting_reason;
 use crate::cluster::Membership;
 use crate::exec_secrets::{SecretResolutionError, resolve_secret_names, secret_refusal};
 use crate::jobs::{ExecAssignment, PendingExecJob, PendingJob, exec_job_key};
-use crate::pending_job_input_store_paths::build_pending_job_shared_inputs_from_stored_path_and_nar_size_pairs_with_optional_project_store_path_mapping;
+use crate::missing_download_paths::build_pending_job_shared_inputs_from_stored_path_and_cache_info_pairs_with_optional_project_store_path_mapping;
 use crate::unplaceable_exec_jobs::unplaceable_job_message;
 use gradient_entity::store_path_mapping::StorePathMapper;
 
@@ -379,12 +379,12 @@ pub(crate) fn pending_exec_job(
         }
     };
     let required_paths = closures.required_paths(exec_roots(&spec, row));
-    let inputs = build_pending_job_shared_inputs_from_stored_path_and_nar_size_pairs_with_optional_project_store_path_mapping(
+    let inputs = build_pending_job_shared_inputs_from_stored_path_and_cache_info_pairs_with_optional_project_store_path_mapping(
         mapper,
         required_paths.iter().map(|required| {
             (
                 required.path.as_str(),
-                required.cache_info.as_ref().map(|info| info.nar_size),
+                required.cache_info.as_ref(),
             )
         }),
     );

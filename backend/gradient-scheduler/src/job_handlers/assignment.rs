@@ -31,7 +31,7 @@ use crate::actor::{
     UnclaimedReason,
 };
 use crate::jobs::{Assignment, AssignmentRecord, DispatchAction, PendingJob};
-use crate::pending_job_input_store_paths::stored_store_path_to_bloom_filter_probe_words;
+use crate::missing_download_paths::stored_store_path_to_bloom_filter_probe_words;
 use crate::{ReportedTimeline, failed_job_outcome};
 
 #[derive(Default)]

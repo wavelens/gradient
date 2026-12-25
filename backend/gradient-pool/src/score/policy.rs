@@ -664,6 +664,7 @@ mod tests {
             job: &job,
             missing_count: 2,
             missing_nar_size: 1_000_000,
+            missing_download_size: 1_000_000,
             dependency_count: 3,
             queued_at: at - chrono::Duration::seconds(600),
             ready_at: at - chrono::Duration::seconds(600),
@@ -680,7 +681,7 @@ mod tests {
 
         assert_eq!(
             serde_json::to_string(&breakdown).unwrap(),
-            r#"{"rules":{"CriticalPathRule":0.0,"EstimatedTimeRule":3599.633333333333,"QosRule":0.0,"RecentRejectionRule":0.0,"ReserveFetchWorkersRule":0.0,"TransferLimitRule":0.0,"WaitTimeRule":600.0},"total":4199.633333333333,"overlap_check":{"kind":"flat_core_check","reason":"policy_without_core_saturation_rule"}}"#
+            r#"{"rules":{"CriticalPathRule":0.0,"EstimatedTimeRule":3599.64,"QosRule":0.0,"RecentRejectionRule":0.0,"ReserveFetchWorkersRule":0.0,"TransferLimitRule":0.0,"WaitTimeRule":600.0},"total":4199.639999999999,"overlap_check":{"kind":"flat_core_check","reason":"policy_without_core_saturation_rule"}}"#
         );
     }
 

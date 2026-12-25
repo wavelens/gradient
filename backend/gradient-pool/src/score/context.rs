@@ -63,13 +63,18 @@ impl InstanceContext {
     }
 
     pub fn download_storage_secs(&self, nar_bytes: u64) -> f64 {
-        self.download_cost
-            .shared_storage_secs(nar_bytes, self.stored_per_nar_byte())
+        self.storage_secs(nar_bytes, self.storage_download_rate_mbps)
     }
 
     pub fn upload_storage_secs(&self, nar_bytes: u64) -> f64 {
-        self.upload_cost
-            .shared_storage_secs(nar_bytes, self.stored_per_nar_byte())
+        self.storage_secs(nar_bytes, self.storage_upload_rate_mbps)
+    }
+
+    fn storage_secs(&self, nar_bytes: u64, rate_mbps: Option<f64>) -> f64 {
+        const STORED_BYTES_PER_MEGABIT: f64 = 125_000.0;
+        rate_mbps.filter(|mbps| *mbps > 0.0).map_or(0.0, |mbps| {
+            nar_bytes as f64 * self.stored_per_nar_byte() / (mbps * STORED_BYTES_PER_MEGABIT)
+        })
     }
 }
 
@@ -151,18 +156,23 @@ impl RelativeBuildTimeCurve {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
-pub struct SubstituteCost {
-    pub per_path_secs: f64,
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct TransferTimings {
+    pub secs_per_transfer: f64,
+    pub secs_per_path: f64,
     pub secs_per_mb: f64,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
-pub struct StorageTransferCost {
-    pub fixed_secs: Option<f64>,
-    pub alone_secs_per_mb: Option<f64>,
-    pub shared_storage_mbps: Option<f64>,
-    pub most_transfers_at_once: Option<f64>,
+impl TransferTimings {
+    pub fn estimated_seconds(&self, paths: f64, mb: f64) -> f64 {
+        self.secs_per_transfer + paths * self.secs_per_path + mb * self.secs_per_mb
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct WorkerTransferCosts {
+    pub timings_by_worker: HashMap<String, TransferTimings>,
+    pub combined_timings: Option<TransferTimings>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -193,17 +203,6 @@ impl StorageBacklog {
     }
 }
 
-impl StorageTransferCost {
-    pub fn shared_storage_secs(&self, nar_bytes: u64, stored_per_nar_byte: f64) -> f64 {
-        const STORED_BYTES_PER_MEGABIT: f64 = 125_000.0;
-        self.shared_storage_mbps
-            .filter(|mbps| *mbps > 0.0)
-            .map_or(0.0, |mbps| {
-                nar_bytes as f64 * stored_per_nar_byte / (mbps * STORED_BYTES_PER_MEGABIT)
-            })
-    }
-}
-
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct InstanceContext {
     pub wait_secs: Windowed,
@@ -224,26 +223,42 @@ pub struct InstanceContext {
     pub total_workers: u32,
     pub idle_workers: u32,
     pub cpu_core_score_mean: Option<f64>,
-    pub upload_speed_mean_mbps: Option<f64>,
-    pub download_speed_mean_mbps: Option<f64>,
     pub downloads_in_flight: u32,
-    pub large_downloads_in_flight: u32,
     pub uploads_in_flight: u32,
-    pub large_uploads_in_flight: u32,
     pub download_slots: u32,
     pub upload_slots: u32,
     pub storage_backlog_limit_secs: u64,
     pub storage_backlog: StorageBacklog,
-    pub uploads_sharing_storage: Option<f64>,
     pub compression_ratio: Option<f64>,
-    pub per_path_secs: Option<f64>,
-    pub substitute_cost: Option<SubstituteCost>,
-    pub upload_cost: StorageTransferCost,
-    pub download_cost: StorageTransferCost,
+    pub storage_download_rate_mbps: Option<f64>,
+    pub storage_upload_rate_mbps: Option<f64>,
+    pub input_download_costs_by_bytes: WorkerTransferCosts,
+    pub output_upload_costs: WorkerTransferCosts,
+    pub substitute_transfer_costs_by_bytes: WorkerTransferCosts,
     pub contention_per_worker: HashMap<String, f64>,
     pub fallback_slowdown_per_extra_build: Option<f64>,
     pub measured_relative_build_time_per_worker: HashMap<String, RelativeBuildTimeCurve>,
     pub fallback_measured_relative_build_time: Option<RelativeBuildTimeCurve>,
+}
+
+impl InstanceContext {
+    pub fn for_worker(&self, worker_id: &str) -> Self {
+        let mut context = self.clone();
+        for costs in [
+            &mut context.input_download_costs_by_bytes,
+            &mut context.output_upload_costs,
+            &mut context.substitute_transfer_costs_by_bytes,
+        ] {
+            costs.timings_by_worker.retain(|id, _| id == worker_id);
+        }
+        context
+            .contention_per_worker
+            .retain(|id, _| id == worker_id);
+        context
+            .measured_relative_build_time_per_worker
+            .retain(|id, _| id == worker_id);
+        context
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default)]

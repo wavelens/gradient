@@ -93,7 +93,6 @@ const DETAIL: AssignedJobDetail = {
         ram_mb: 777,
         build_ms: 4200,
         output_nar_bytes: null,
-        similar_builds: [['python3.14-torchaudio', 0.75], ['magma', 0.4]],
       },
       derivations: [{ build_id: 'b1', drv_path: '/nix/store/xxx-foo', pname: 'foo' }],
     },
@@ -352,14 +351,11 @@ describe('BoardJobDetailComponent - structured context panels', () => {
     expect(job.textContent).toContain('Architecture');
   });
 
-  it('shows the chosen cores and the builds the estimate is taken from', () => {
+  it('shows the chosen cores', () => {
     const el = setup().nativeElement as HTMLElement;
     const text = el.textContent ?? '';
     expect(text).toContain('Estimate');
     expect(text).toContain('43');
-    expect(text).toContain('Like python3.14-torchaudio');
-    expect(text).toContain('75% same inputs');
-    expect(text).toContain('40% same inputs');
   });
 
   it('keeps the scheduler internals in one closed section, without repeating the timeline dates', () => {

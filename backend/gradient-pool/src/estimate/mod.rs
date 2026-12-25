@@ -5,13 +5,14 @@
  */
 
 pub mod cores;
+mod log_measure_prediction;
 pub mod model;
 pub mod phase_capacity;
 
 pub use cores::{
     CoreChoice, CoreCountReason, choose_cores, core_steps, expected_millicores, fewer_cores,
 };
-pub use model::{DerivationTraits, GroupKey, Model, PriorSource, Sample, input_overlap};
+pub use model::{DerivationTraits, GroupKey, Model, Sample, input_overlap, median};
 pub use phase_capacity::{
     BuildResourceTimeline, CapacityCheck, CapacityStep, FlatCoreCheckReason, OverlapPeaks,
     PhaseOverlapCheck, RunningBuildUsage, WorkerCapacity, candidate_peak_cpu_ram_builds,
@@ -67,27 +68,13 @@ impl LogCurve {
 pub struct BuildEstimate {
     pub ram: Option<LogCurve>,
     pub build_time: Option<LogCurve>,
-    pub build_time_prior: Option<PriorSource>,
     pub avg_cores: Option<f64>,
     pub output_nar_bytes: Option<u64>,
     pub output_nar_bytes_known: bool,
-    pub own_upload_time: Option<OwnUploadTime>,
     pub own_samples: u32,
     pub ram_floor: Vec<(u32, u64)>,
     pub max_cores: Option<u32>,
-    pub similar_builds: Vec<(String, f64)>,
     pub usage_phases: Vec<ResourceUsageSegment>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
-pub struct OwnUploadTime {
-    pub mean_log_ms: f64,
-}
-
-impl OwnUploadTime {
-    pub fn ms(&self) -> f64 {
-        self.mean_log_ms.exp()
-    }
 }
 
 impl Default for &BuildEstimate {
@@ -99,15 +86,12 @@ impl Default for &BuildEstimate {
 pub static NO_ESTIMATE: BuildEstimate = BuildEstimate {
     ram: None,
     build_time: None,
-    build_time_prior: None,
     avg_cores: None,
     output_nar_bytes: None,
     output_nar_bytes_known: false,
-    own_upload_time: None,
     own_samples: 0,
     ram_floor: Vec::new(),
     max_cores: None,
-    similar_builds: Vec::new(),
     usage_phases: Vec::new(),
 };
 
@@ -143,11 +127,6 @@ impl BuildEstimate {
 
     pub fn build_ms(&self, cores: u32) -> Option<f64> {
         self.build_time.map(|curve| curve.median(cores))
-    }
-
-    pub fn own_upload_secs(&self) -> Option<f64> {
-        self.own_upload_time
-            .map(|own| own.ms() / MILLISECONDS_PER_SECOND)
     }
 
     pub fn learn(&mut self, fresh: BuildEstimate) {

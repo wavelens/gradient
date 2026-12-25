@@ -541,8 +541,6 @@ impl SchedulerCase {
                 total_workers: 0,
                 idle_workers: 0,
                 cpu_core_score_mean: None,
-                upload_speed_mean_mbps: None,
-                download_speed_mean_mbps: None,
                 download_slots: 1,
                 upload_slots: 1,
                 storage_backlog_limit_secs: self.scheduler.db.config.scheduler.storage_backlog_secs,

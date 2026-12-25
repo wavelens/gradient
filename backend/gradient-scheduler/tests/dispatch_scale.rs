@@ -8,7 +8,7 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use gradient_pool::estimate::LogCurve;
@@ -21,7 +21,7 @@ use gradient_scheduler::jobs::{
     Assignment, HigherScoringWorker, JobTracker, MAX_SCORED_JOBS_PER_REQUEST, PendingBuildJob,
     PendingJob, SCORED_JOBS_PER_FREE_SLOT, build_job_key,
 };
-use gradient_scheduler::pending_job_input_store_paths::PendingJobInputStorePath;
+use gradient_scheduler::missing_download_paths::StorePathNode;
 use gradient_types::ids::{DerivationBuildId, DerivationId, EvaluationId, ProjectId};
 use gradient_wire::types::{
     BuildJob, BuildRequirement, BuildSpec, BuildSpecKind, GradientCapabilities, JobKind,
@@ -33,6 +33,8 @@ use gradient_wire::worker_store_path_bloom_filter::{
 const STORE_PATH_PROBE_WORD_COUNT_IN_INPUT_POOL: usize = 200_000;
 const PENDING_BUILD_COUNT: usize = 50_000;
 const DIRECT_INPUTS_PER_PENDING_BUILD: usize = 20;
+const STORE_PATHS_PER_SET: usize = 400;
+const REFERENCES_PER_STORE_PATH: usize = 3;
 const NUMBER_OF_PROJECTS: usize = 20;
 const SUPPORTED_BUILD_ARCHITECTURES: [&str; 2] = ["x86_64-linux", "aarch64-linux"];
 const WORKER_COUNT: usize = 200;
@@ -135,15 +137,62 @@ fn build_deterministic_store_path_probe_word_pair_pool() -> Vec<[u64; 2]> {
 
 fn create_job_tracker_with_50000_pending_builds(pool: &[[u64; 2]]) -> JobTracker {
     create_job_tracker_with_pending_builds(
-        pool,
+        &make_unreferenced_inputs(pool),
         PENDING_BUILD_COUNT,
         &SUPPORTED_BUILD_ARCHITECTURES,
         |_| BuildEstimate::default(),
     )
 }
 
+type DirectInputPathFn<'a> = Box<dyn Fn(&mut dyn FnMut() -> u64) -> Vec<Arc<StorePathNode>> + 'a>;
+
+fn random_index_below_length(random: &mut dyn FnMut() -> u64, len: usize) -> usize {
+    usize::try_from(random()).unwrap_or_default() % len
+}
+
+fn make_unreferenced_inputs(pool: &[[u64; 2]]) -> DirectInputPathFn<'_> {
+    Box::new(|random| {
+        (0..DIRECT_INPUTS_PER_PENDING_BUILD)
+            .map(|_| {
+                let words = pool[random_index_below_length(random, pool.len())];
+                StorePathNode::without_references(Some(words), random() % (64 << 20))
+            })
+            .collect()
+    })
+}
+
+fn make_referencing_inputs(pool: &[[u64; 2]]) -> DirectInputPathFn<'static> {
+    let mut state = 3;
+    let mut random = || next_splitmix64_u64(&mut state);
+    let sets: Vec<Vec<Arc<StorePathNode>>> = pool
+        .chunks(STORE_PATHS_PER_SET)
+        .map(|words| {
+            let mut set: Vec<Arc<StorePathNode>> = Vec::with_capacity(words.len());
+            for words in words {
+                let references = (0..REFERENCES_PER_STORE_PATH.min(set.len()))
+                    .map(|_| Arc::clone(&set[random_index_below_length(&mut random, set.len())]))
+                    .collect();
+                let nar_size = random() % (64 << 20);
+                set.push(Arc::new(StorePathNode {
+                    store_path_bloom_filter_probe_words: Some(*words),
+                    nar_size,
+                    download_size: nar_size / 3,
+                    references,
+                }));
+            }
+            set
+        })
+        .collect();
+    Box::new(move |random| {
+        let set = &sets[random_index_below_length(random, sets.len())];
+        (0..DIRECT_INPUTS_PER_PENDING_BUILD)
+            .map(|_| Arc::clone(&set[random_index_below_length(random, set.len())]))
+            .collect()
+    })
+}
+
 fn create_job_tracker_with_pending_builds(
-    pool: &[[u64; 2]],
+    direct_inputs: &DirectInputPathFn<'_>,
     pending_build_count: usize,
     architectures: &[&str],
     estimate_for_random_value: impl Fn(u64) -> BuildEstimate,
@@ -157,14 +206,7 @@ fn create_job_tracker_with_pending_builds(
     for index in 0..pending_build_count {
         let estimate = estimate_for_random_value(next_splitmix64_u64(&mut state));
         let mut random = || next_splitmix64_u64(&mut state);
-        let inputs: Vec<PendingJobInputStorePath> = (0..DIRECT_INPUTS_PER_PENDING_BUILD)
-            .map(|_| PendingJobInputStorePath {
-                store_path_bloom_filter_probe_words: Some(
-                    pool[usize::try_from(random()).unwrap_or_default() % pool.len()],
-                ),
-                nar_size: random() % (64 << 20),
-            })
-            .collect();
+        let inputs = direct_inputs(&mut random);
         let ready_at = now - chrono::Duration::seconds((random() % 86_400) as i64);
         let derivation_build = DerivationBuildId::now_v7();
         let architecture = architectures[index % architectures.len()];
@@ -367,10 +409,12 @@ fn visible_builds_below_request_limit_are_returned_within_time() {
     let pool = build_deterministic_store_path_probe_word_pair_pool();
     let mut architectures = vec!["x86_64-linux"; 1_000];
     architectures[0] = "riscv64-linux";
-    let mut tracker =
-        create_job_tracker_with_pending_builds(&pool, PENDING_BUILD_COUNT, &architectures, |_| {
-            BuildEstimate::default()
-        });
+    let mut tracker = create_job_tracker_with_pending_builds(
+        &make_unreferenced_inputs(&pool),
+        PENDING_BUILD_COUNT,
+        &architectures,
+        |_| BuildEstimate::default(),
+    );
     assign_random_chain_priority(&mut tracker);
     let filter = build_worker_store_path_bloom_filters(&pool).swap_remove(0);
     let caps = build_worker_caps_for_arch("riscv64-linux");
@@ -531,10 +575,6 @@ fn build_estimate_with_history(random: u64) -> BuildEstimate {
         output_nar_bytes: Some((random >> 32) % (512 << 20)),
         output_nar_bytes_known: true,
         own_samples: u32::try_from((random >> 8) % 6).unwrap_or_default(),
-        similar_builds: vec![
-            ("python3.12-requests".to_owned(), 0.8),
-            ("python3.12-urllib3".to_owned(), 0.6),
-        ],
         ..BuildEstimate::default()
     }
 }
@@ -568,6 +608,7 @@ struct DispatchPassScenario {
     scoring_policy: gradient_types::ScoringPolicy,
     job_architectures: &'static [&'static str],
     workers_send_bloom_filters: bool,
+    inputs_have_references: bool,
 }
 
 struct DispatchPassMeasurement {
@@ -583,8 +624,13 @@ fn measure_one_request_per_worker(
     pool: &[[u64; 2]],
     templates: &[WorkerStorePathBloomFilter],
 ) -> DispatchPassMeasurement {
+    let direct_inputs = if scenario.inputs_have_references {
+        make_referencing_inputs(pool)
+    } else {
+        make_unreferenced_inputs(pool)
+    };
     let mut tracker = create_job_tracker_with_pending_builds(
-        pool,
+        &direct_inputs,
         pending_build_count,
         scenario.job_architectures,
         build_estimate_with_history,
@@ -648,18 +694,35 @@ fn dispatch_pass_cost_by_pending_build_count_and_worker_count() {
             scoring_policy: gradient_types::ScoringPolicy::ResourceAware,
             job_architectures: &["x86_64-linux"],
             workers_send_bloom_filters: true,
+            inputs_have_references: false,
         },
         DispatchPassScenario {
             name: "resource-aware-without-bloom-filters",
             scoring_policy: gradient_types::ScoringPolicy::ResourceAware,
             job_architectures: &["x86_64-linux"],
             workers_send_bloom_filters: false,
+            inputs_have_references: false,
+        },
+        DispatchPassScenario {
+            name: "resource-aware-with-references",
+            scoring_policy: gradient_types::ScoringPolicy::ResourceAware,
+            job_architectures: &["x86_64-linux"],
+            workers_send_bloom_filters: true,
+            inputs_have_references: true,
+        },
+        DispatchPassScenario {
+            name: "resource-aware-with-references-without-bloom-filters",
+            scoring_policy: gradient_types::ScoringPolicy::ResourceAware,
+            job_architectures: &["x86_64-linux"],
+            workers_send_bloom_filters: false,
+            inputs_have_references: true,
         },
         DispatchPassScenario {
             name: "simple",
             scoring_policy: gradient_types::ScoringPolicy::Simple,
             job_architectures: &["x86_64-linux"],
             workers_send_bloom_filters: true,
+            inputs_have_references: false,
         },
         DispatchPassScenario {
             name: "resource-aware-three-quarters-other-architecture",
@@ -671,6 +734,7 @@ fn dispatch_pass_cost_by_pending_build_count_and_worker_count() {
                 "x86_64-linux",
             ],
             workers_send_bloom_filters: true,
+            inputs_have_references: false,
         },
     ];
     let pool = build_deterministic_store_path_probe_word_pair_pool();
@@ -721,39 +785,46 @@ fn a_fill_pass_costs_the_same_with_five_thousand_and_fifty_thousand_pending_buil
     let _serial = TEST_ALLOCATION_LOCK
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
-    let scenario = DispatchPassScenario {
-        name: "resource-aware",
-        scoring_policy: gradient_types::ScoringPolicy::ResourceAware,
-        job_architectures: &["x86_64-linux"],
-        workers_send_bloom_filters: true,
-    };
     let pool = build_deterministic_store_path_probe_word_pair_pool();
     let templates = build_worker_store_path_bloom_filters(&pool);
-    let fastest_fill_pass = |pending_build_count| {
-        (0..3)
-            .map(|_| {
-                let pass = measure_one_request_per_worker(
-                    &scenario,
-                    pending_build_count,
-                    16,
-                    &pool,
-                    &templates,
-                );
-                assert_eq!(pass.assigned_job_ids.len(), 16);
-                pass.elapsed
-            })
-            .min()
-            .unwrap()
-    };
+    for inputs_have_references in [false, true] {
+        let scenario = DispatchPassScenario {
+            name: if inputs_have_references {
+                "resource-aware-with-references"
+            } else {
+                "resource-aware"
+            },
+            scoring_policy: gradient_types::ScoringPolicy::ResourceAware,
+            job_architectures: &["x86_64-linux"],
+            workers_send_bloom_filters: true,
+            inputs_have_references,
+        };
+        let fastest_fill_pass = |pending_build_count| {
+            (0..3)
+                .map(|_| {
+                    let pass = measure_one_request_per_worker(
+                        &scenario,
+                        pending_build_count,
+                        16,
+                        &pool,
+                        &templates,
+                    );
+                    assert_eq!(pass.assigned_job_ids.len(), 16);
+                    pass.elapsed
+                })
+                .min()
+                .unwrap()
+        };
 
-    let small = fastest_fill_pass(5_000);
-    let large = fastest_fill_pass(50_000);
+        let small = fastest_fill_pass(5_000);
+        let large = fastest_fill_pass(50_000);
 
-    assert!(
-        large.as_secs_f64() <= 3.0 * small.as_secs_f64(),
-        "{}: a fill pass took {small:?} at 5,000 and {large:?} at 50,000 pending builds",
-        scenario.name
-    );
+        assert!(
+            large.as_secs_f64() <= 3.0 * small.as_secs_f64(),
+            "{}: a fill pass took {small:?} at 5,000 and {large:?} at 50,000 pending builds",
+            scenario.name
+        );
+    }
 }
 
 #[test]
@@ -1031,7 +1102,7 @@ fn measure_fill_duration(
     filter: &WorkerStorePathBloomFilter,
 ) -> Duration {
     let mut tracker = create_job_tracker_with_pending_builds(
-        pool,
+        &make_unreferenced_inputs(pool),
         pending_build_count,
         &["x86_64-linux"],
         build_estimate_with_history,
@@ -1078,7 +1149,7 @@ fn a_fill_with_one_free_slot_scores_a_bounded_window() {
     let instance = InstanceContext::default();
 
     let mut plain = create_job_tracker_with_pending_builds(
-        &pool,
+        &make_unreferenced_inputs(&pool),
         20_000,
         &["x86_64-linux"],
         build_estimate_with_history,

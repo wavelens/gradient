@@ -35,7 +35,7 @@ FEEDS = {
     "per_path_secs": ("paths",),
     "output_nar_size": ("substitute", "upload"),
     "substitute_cost": ("substitute",),
-    "download_cost": ("download",),
+    "download_cost": ("download", "paths"),
     "upload_cost": ("upload",),
 }
 

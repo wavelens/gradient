@@ -22,8 +22,7 @@ SELECT m.id, m.created_at, m.derivation, m.architecture, coalesce(m.pname, '') A
        coalesce(m.input_pnames, '{}') AS input_pnames, m.build_cores, m.peak_ram_mb,
        m.build_time_ms, m.cpu_time_ms, m.concurrent_builds, m.cpu_core_score, m.oom_killed,
        m.worker_registration, m.team_worker, m.project,
-       m.required_features, m.prefer_local_build, m.output_count, m.output_nar_bytes, m.upload_ms,
-       m.cpu_ram_phases
+       m.required_features, m.prefer_local_build, m.output_count, m.output_nar_bytes, m.cpu_ram_phases
 FROM derivation_metric m
 WHERE coalesce(m.completed_at, m.created_at) >= $1 AND m.output_count > 0
 ORDER BY m.created_at
@@ -53,7 +52,6 @@ struct SampleRow {
     output_count: i32,
     prefer_local_build: bool,
     required_features: Vec<String>,
-    upload_ms: Option<i64>,
     cpu_ram_phases: Option<serde_json::Value>,
 }
 
@@ -108,7 +106,6 @@ impl SampleRow {
                 reported_build_ms: positive(self.build_time_ms).map(|ms| ms as f64),
                 cpu_time_ms: positive(self.cpu_time_ms),
                 output_nar_bytes: positive(self.output_nar_bytes),
-                upload_ms: positive(self.upload_ms).map(|ms| ms as f64),
                 lower_bound: self.oom_killed || self.build_time_ms.is_none(),
                 created_at: self.created_at,
                 traits: DerivationTraits {
@@ -386,22 +383,13 @@ mod tests {
         };
         let since = chrono::DateTime::UNIX_EPOCH.naive_utc();
         let loaded = samples_by_derivation(BUILD_SAMPLES_SINCE.bind([since.into()])).await;
-        let read_through_the_derivation = samples_by_derivation(
-            SAMPLES_READ_THROUGH_THE_DERIVATION.bind([since.into(), compress.into()]),
-        )
-        .await;
+        let read_through_the_derivation =
+            samples_by_derivation(SAMPLES_READ_THROUGH_THE_DERIVATION.bind([since.into()])).await;
 
         assert_eq!(loaded, read_through_the_derivation);
         let summary: Vec<_> = loaded
             .iter()
-            .map(|s| {
-                (
-                    s.derivation,
-                    s.traits.clone(),
-                    s.output_nar_bytes,
-                    s.upload_ms,
-                )
-            })
+            .map(|s| (s.derivation, s.traits.clone(), s.output_nar_bytes))
             .collect();
         assert_eq!(
             summary,
@@ -414,7 +402,6 @@ mod tests {
                         outputs: 2,
                     },
                     Some(35),
-                    Some(1_500.0)
                 ),
                 (
                     plain,
@@ -422,7 +409,6 @@ mod tests {
                         outputs: 1,
                         ..DerivationTraits::default()
                     },
-                    None,
                     None
                 ),
             ]
@@ -466,15 +452,6 @@ SELECT m.id, m.created_at, m.derivation, m.architecture, coalesce(m.pname, '') A
                  FROM derivation_feature f JOIN system_requirement s ON s.id = f.feature
                  WHERE f.derivation = m.derivation AND s.kind = 'feature'),
                 '{}') AS required_features,
-       (SELECT sum(p.end_ms - p.start_ms)::bigint
-        FROM derivation_build b
-        CROSS JOIN LATERAL (
-            SELECT j.id FROM dispatched_job j
-            WHERE j.job_id = 'build:' || b.id AND j.worker_id = m.worker_id AND j.outcome = 0
-            ORDER BY j.dispatched_at DESC LIMIT 1
-        ) job
-        JOIN dispatched_job_phase p ON p.dispatched_job = job.id
-        WHERE b.derivation = m.derivation AND p.phase = $2 AND p.parent_seq IS NULL) AS upload_ms,
        m.cpu_ram_phases
 FROM derivation_metric m
 JOIN derivation d ON d.id = m.derivation
@@ -488,6 +465,6 @@ CROSS JOIN LATERAL (
 WHERE m.created_at >= $1
 ORDER BY m.created_at
 "#,
-            params = [Now, Int(11)];
+            params = [Now];
     }
 }

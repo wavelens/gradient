@@ -31,7 +31,7 @@ use super::{
 };
 use crate::actor::INSUFFICIENT_CAPACITY_REASON;
 use crate::jobs::{Assignment, AssignmentMessage, DispatchAction};
-use crate::pending_job_input_store_paths::PendingJobInputStorePath;
+use crate::missing_download_paths::StorePathNode;
 use crate::test_jobs::{RESTRICTED_WORKER, TRUSTED_KEY, TrustedSubstitutionsOnly};
 use gradient_db::scheduling::dependency_graph_load::load_in_flight_evaluations;
 use gradient_db::status::build_change;
@@ -2074,10 +2074,10 @@ async fn c30_a_build_requires_only_the_outputs_its_derivation_names_of_an_input(
         .expect("after 1: W1 gets build:X");
     assert_eq!(
         build.pending.direct_inputs(),
-        [PendingJobInputStorePath {
-            store_path_bloom_filter_probe_words: decode_store_path_hash_into_two_u64_words(A_OUT),
-            nar_size: 5,
-        }],
+        [StorePathNode::without_references(
+            decode_store_path_hash_into_two_u64_words(A_OUT),
+            5
+        )],
         "after 1: result.job.direct_inputs"
     );
     case.check("step 1").await;

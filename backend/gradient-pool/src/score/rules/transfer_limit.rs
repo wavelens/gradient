@@ -131,9 +131,7 @@ impl ScoreRule for TransferLimitRule {
 mod tests {
     use super::*;
     use crate::estimate::BuildEstimate;
-    use crate::score::context::{
-        ExpectedUpload, ScoredBuild, ScoredJob, StorageBacklog, StorageTransferCost, Windowed,
-    };
+    use crate::score::context::{ExpectedUpload, ScoredBuild, ScoredJob, StorageBacklog, Windowed};
     use gradient_types::ids::ProjectId;
 
     fn build(output_nar_size: Option<u64>) -> ScoredJob<'static> {
@@ -214,13 +212,6 @@ mod tests {
 
     const MB: u64 = 1_000_000;
 
-    fn learned_one_mb_per_sec() -> StorageTransferCost {
-        StorageTransferCost {
-            shared_storage_mbps: Some(8.0),
-            ..Default::default()
-        }
-    }
-
     fn backlog(due_download_secs: f64, uploads: &[(f64, u64)]) -> InstanceContext {
         InstanceContext {
             storage_backlog_limit_secs: 120,
@@ -236,8 +227,8 @@ mod tests {
                 ..Default::default()
             },
             compression_ratio: Some(1.0),
-            download_cost: learned_one_mb_per_sec(),
-            upload_cost: learned_one_mb_per_sec(),
+            storage_download_rate_mbps: Some(8.0),
+            storage_upload_rate_mbps: Some(8.0),
             ..Default::default()
         }
     }
@@ -299,8 +290,8 @@ mod tests {
     fn a_direction_without_a_learned_rate_never_holds() {
         let job = build(Some(500 * MB));
         let unlearned = InstanceContext {
-            download_cost: StorageTransferCost::default(),
-            upload_cost: StorageTransferCost::default(),
+            storage_download_rate_mbps: None,
+            storage_upload_rate_mbps: None,
             ..backlog(100.0, &[(0.0, 500 * MB)])
         };
 

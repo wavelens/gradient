@@ -8,6 +8,8 @@
 //! out-budgeting the estimated time against starvation. Resource penalties are keeping doomed
 //! placements out, and the estimated time is ranking everything else.
 
+use crate::score::context::TransferTimings;
+
 pub const ASSIGN_FLOOR: f64 = 0.0;
 
 pub const WAIT_TIME_GAIN: f64 = 60.0;
@@ -25,10 +27,17 @@ pub const MIN_MARGINAL_THROUGHPUT: f64 = 0.3;
 pub const MAX_CHAIN_STEP_EXTRA_SECONDS: f64 = 10.0;
 pub const CORE_SCORE_RATIO_MIN: f64 = 0.5;
 pub const CORE_SCORE_RATIO_MAX: f64 = 2.0;
-pub const STORAGE_READ_FALLBACK_MBPS: f64 = 1200.0;
-pub const STORAGE_WRITE_FALLBACK_MBPS: f64 = 400.0;
 pub const STORED_PER_NAR_BYTE_FALLBACK: f64 = 1.0;
-pub const PER_PATH_FALLBACK_SECS: f64 = 0.18;
+pub const INITIAL_DOWNLOAD_TIMINGS: TransferTimings = TransferTimings {
+    secs_per_transfer: 0.1,
+    secs_per_path: 0.05,
+    secs_per_mb: 0.01,
+};
+pub const INITIAL_UPLOAD_TIMINGS: TransferTimings = TransferTimings {
+    secs_per_transfer: 0.1,
+    secs_per_path: 0.05,
+    secs_per_mb: 0.02,
+};
 pub const SMALL_TRANSFER_BYTES: u64 = 1024 * 1024;
 
 pub fn is_large_transfer(bytes: Option<u64>) -> bool {
@@ -73,9 +82,10 @@ pub const OWN_SAMPLE_DECAY_DAYS: f64 = 14.0;
 pub const OWN_SAMPLE_CLIP_LOG_DISTANCE: f64 = 0.7;
 pub const FEW_SAMPLES_SPREAD: f64 = 0.3;
 pub const MIN_SPREAD: f64 = 0.05;
-pub const RAM_CORE_SLOPE: f64 = 0.5;
-pub const BUILD_TIME_CORE_SLOPE: f64 = -0.5;
-pub const SIMILAR_BUILDS: usize = 10;
-pub const GROUP_PRIOR_MIN_SAMPLES: usize = 5;
+pub const BIG_BUILD_CORE_EXPONENT: f64 = 0.5;
+pub const CORE_EFFECT_RAM_RANGE_MB: (f64, f64) = (500.0, 4_000.0);
+pub const LONG_BUILD_CORE_EXPONENT: f64 = -0.35;
+pub const CORE_EFFECT_GROWTH_BUILD_TIME_RANGE_MS: (f64, f64) = (5_000.0, 120_000.0);
+pub const RIDGE_PENALTY: f64 = 1.0;
 pub const OUTPUT_COUNT_BUCKETS: u32 = 3;
 pub const RAM_FLOOR_MARGIN: f64 = 1.1;

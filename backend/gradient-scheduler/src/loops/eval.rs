@@ -37,9 +37,9 @@ use crate::job_handlers::input::{
     evaluation_fetch_needs_secrets_capability, fetch_needs_secrets_capability,
 };
 use crate::jobs::{PendingEvalJob, PendingJob, continuation_job_key};
-use crate::pending_job_input_store_paths::{
-    PendingJobInputStorePath,
-    build_pending_job_shared_inputs_from_stored_path_and_nar_size_pairs_with_optional_project_store_path_mapping,
+use crate::missing_download_paths::{
+    StorePathNode,
+    build_pending_job_shared_inputs_from_stored_path_and_cache_info_pairs_with_optional_project_store_path_mapping,
 };
 use gradient_db::exec_jobs::continuations::{self, ContinuationRow};
 use gradient_entity::store_path_mapping::StorePathMapper;
@@ -705,13 +705,13 @@ impl EvalAssignMaps {
         &self,
         project: ProjectId,
         required: &[RequiredPath],
-    ) -> Arc<[PendingJobInputStorePath]> {
-        build_pending_job_shared_inputs_from_stored_path_and_nar_size_pairs_with_optional_project_store_path_mapping(
+    ) -> Arc<[Arc<StorePathNode>]> {
+        build_pending_job_shared_inputs_from_stored_path_and_cache_info_pairs_with_optional_project_store_path_mapping(
             self.project_store_path_mappers.get(&project),
             required.iter().map(|path| {
                 (
                     path.path.as_str(),
-                    path.cache_info.as_ref().map(|info| info.nar_size),
+                    path.cache_info.as_ref(),
                 )
             }),
         )
