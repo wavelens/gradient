@@ -91,10 +91,16 @@ crate::sql! {
          WHERE hash = ANY($1::text[]) ORDER BY hash FOR SHARE",
         params = [CachedPathHashes(64)];
 
-    SELECT_DERIVATIONS_REFERENCING_HASHES = "SELECT DISTINCT ro.derivation FROM store_path_reference r \
-         JOIN derivation_output ro ON ro.hash = r.referrer \
-         WHERE r.referenced = ANY($1::text[]) \
-           AND NOT EXISTS (SELECT 1 FROM derivation_output self \
+    SELECT_DERIVATIONS_REFERENCING_HASHES = "WITH requested_hash_references AS MATERIALIZED ( \
+             SELECT referrer, referenced FROM store_path_reference WHERE referenced = ANY($1::text[])), \
+         referrer_derivation_outputs AS MATERIALIZED ( \
+             SELECT derivation, hash FROM derivation_output \
+             WHERE hash = ANY(ARRAY(SELECT referrer FROM requested_hash_references))), \
+         requested_derivation_outputs AS MATERIALIZED ( \
+             SELECT derivation, hash FROM derivation_output WHERE hash = ANY($1::text[])) \
+         SELECT DISTINCT ro.derivation FROM requested_hash_references r \
+         JOIN referrer_derivation_outputs ro ON ro.hash = r.referrer \
+         WHERE NOT EXISTS (SELECT 1 FROM requested_derivation_outputs self \
                            WHERE self.derivation = ro.derivation AND self.hash = r.referenced) \
          ORDER BY ro.derivation",
         params = [CachedPathHashes(64)];
