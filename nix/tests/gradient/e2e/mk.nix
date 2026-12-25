@@ -2413,7 +2413,8 @@ pkgs.testers.runNixOSTest ({ pkgs, lib, ... }: {
             break
         server.sleep(1)
     assert retried == "200", f"the retry answered {retried}"
-    assert kept_status("slow-leaf") in ("0", "1", "2"), f"slow-leaf is {kept_status('slow-leaf')} after the retry"
+    poll(f"SELECT (db.status IN (0, 1, 2))::text {named('slow-leaf', kept)};", "true",
+         "slow-leaf did not start again after the retry")
     assert kept_status("slow-wrap") in ("0", "1"), f"slow-wrap is {kept_status('slow-wrap')} after the retry"
     assert shared_build_drift() == 0, "shared build counters disagree with their recount after the retry"
 
