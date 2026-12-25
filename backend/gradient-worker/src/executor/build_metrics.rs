@@ -496,7 +496,6 @@ pub(super) fn build_metrics(
     cores: u32,
     running: &RunningBuild<'_>,
 ) -> BuildMetrics {
-    observe_disk_speed(usage, build_time_ms);
     let cpu_count = crate::metrics::host_static().cpu_count;
     let usage_phases = running.finalize_usage_phases(build_time_ms);
     BuildMetrics {
@@ -516,14 +515,6 @@ pub(super) fn build_metrics(
 pub(super) fn build_cores_for(spec: Option<u32>, host: Option<NonZeroU32>, cpu_count: u32) -> u32 {
     let host = host.map_or(cpu_count, |cores| cores.get().min(cpu_count));
     spec.map_or(host, |cores| cores.min(host)).max(1)
-}
-
-fn observe_disk_speed(usage: ResourceUsage, build_time_ms: u64) {
-    let bytes = usage.io_read_bytes.unwrap_or(0) + usage.io_write_bytes.unwrap_or(0);
-    if build_time_ms > 0 && bytes > 0 {
-        let mb_per_s = (bytes as f64 / BYTES_PER_MB as f64) / (build_time_ms as f64 / 1000.0);
-        gradient_worker_client::throughput::DISK.observe(mb_per_s);
-    }
 }
 
 fn metrics_from(

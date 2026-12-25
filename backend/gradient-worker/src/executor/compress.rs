@@ -10,7 +10,6 @@
 //! The server is requesting a substitute's runtime references itself.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::time::Instant;
 
 use anyhow::Result;
 use gradient_util::store_path::nix_store_path;
@@ -215,7 +214,7 @@ pub(crate) async fn upload_small_outputs_together<'a>(
             .map(|output| output.nar_upload.clone())
             .collect();
         let mut nar_push_guard = updater.phase(JobPhase::NarPush);
-        let started = Instant::now();
+        let transfer = gradient_worker_client::throughput::UPLOAD.start_transfer();
         let rejected: HashMap<String, String> = updater
             .uploads
             .upload_outputs(&updater.job_id, nars)
@@ -223,7 +222,6 @@ pub(crate) async fn upload_small_outputs_together<'a>(
             .into_iter()
             .collect();
         let mut accepted_outputs = 0usize;
-        let mut total_uncompressed_nar_bytes = 0u64;
         let mut accepted_compressed_bytes = 0u64;
         for output in group {
             let nar = &output.nar_upload;
@@ -234,7 +232,6 @@ pub(crate) async fn upload_small_outputs_together<'a>(
                 }
                 None => {
                     accepted_outputs += 1;
-                    total_uncompressed_nar_bytes += nar.metadata.nar_size;
                     accepted_compressed_bytes += nar.metadata.file_size;
                     output
                         .fallback_upload
@@ -244,8 +241,7 @@ pub(crate) async fn upload_small_outputs_together<'a>(
             }
         }
         if accepted_outputs > 0 {
-            gradient_worker_client::throughput::UPLOAD
-                .observe_transfer(total_uncompressed_nar_bytes, started.elapsed());
+            transfer.finish(accepted_compressed_bytes);
             nar_push_guard.record(clamp_to_u32(accepted_outputs), accepted_compressed_bytes);
         }
     }

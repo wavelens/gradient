@@ -190,18 +190,18 @@ impl UpstreamIo for JobUpdaterIo<'_> {
         progress: &mut Progress<impl ProgressSink>,
     ) -> Result<Option<NarPayload>> {
         let mut fetch = self.0.phase(JobPhase::SubstituteFetch);
-        let started = std::time::Instant::now();
+        let transfer = gradient_worker_client::throughput::DOWNLOAD.start_transfer();
         let (_, body) =
             stage_one_presigned(upstream.clone(), Staging::from(&*self.0), progress).await?;
-        if body.is_some()
-            && let Some(nar_size) = upstream.nar_size
-        {
-            fetch.record(1, nar_size);
-            gradient_worker_client::throughput::DOWNLOAD
-                .observe_transfer(nar_size, started.elapsed());
-        }
+        let Some((nar, _)) = body else {
+            return Ok(None);
+        };
 
-        Ok(body.map(|(staged, _)| staged))
+        transfer.finish(nar.byte_len().await);
+        if let Some(nar_size) = upstream.nar_size {
+            fetch.record(1, nar_size);
+        }
+        Ok(Some(nar))
     }
 }
 
