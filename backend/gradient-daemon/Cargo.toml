@@ -66,3 +66,7 @@ tonic-prost-build = { workspace = true }
 harmonia-store-remote = { workspace = true }
 tempfile              = { workspace = true }
 tonic                 = { workspace = true, features = ["router", "transport"] }
+
+[package.metadata.cargo-shear]
+# The code generated from `proto/nix_remote.proto` uses `tonic-prost`.
+ignored = ["tonic-prost"]

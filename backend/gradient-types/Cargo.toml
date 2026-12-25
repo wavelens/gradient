@@ -42,12 +42,9 @@ serde_json = { workspace = true }
 sha2       = { workspace = true }
 thiserror  = { workspace = true }
 tokio      = { workspace = true, features = ["macros", "sync", "time"] }
-tracing    = { workspace = true }
 utoipa     = { workspace = true }
 url        = { workspace = true }
 uuid       = { workspace = true }
-
-cron       = { workspace = true }
 
 [features]
 test-functions = []

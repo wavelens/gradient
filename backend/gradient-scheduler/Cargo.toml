@@ -46,7 +46,6 @@ serde_json = { workspace = true }
 thiserror  = { workspace = true }
 tokio      = { workspace = true, features = ["macros", "rt", "sync", "time"] }
 tracing    = { workspace = true }
-utoipa     = { workspace = true }
 uuid       = { workspace = true }
 
 [dev-dependencies]

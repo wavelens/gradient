@@ -33,7 +33,6 @@ gradient-wire = { workspace = true, features = ["testing"] }
 gradient-worker-client = { workspace = true, features = ["testing"] }
 gradient-entity = { workspace = true }
 gradient-fixtures = { workspace = true }
-gradient-proto = { workspace = true }
 gradient-web = { workspace = true }
 
 anyhow              = { workspace = true }
@@ -53,7 +52,6 @@ serde               = { workspace = true }
 serde_json          = { workspace = true }
 tempfile            = { workspace = true }
 tokio               = { workspace = true, features = ["macros", "net", "sync", "time"] }
-tokio-tungstenite   = { workspace = true }
 uuid                = { workspace = true }
 zstd                = { workspace = true }
 

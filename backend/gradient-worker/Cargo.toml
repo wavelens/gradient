@@ -23,7 +23,6 @@ exec    = ["dep:gradient-vm"]
 workspace = true
 
 [dependencies]
-gradient-wildcard = { workspace = true }
 gradient-eval = { path = "../gradient-eval" }
 gradient-sources = { workspace = true }
 gradient-redact = { workspace = true }
@@ -46,7 +45,6 @@ clap                  = { workspace = true }
 futures               = { workspace = true }
 git2                  = { workspace = true }
 harmonia-daemon                = { workspace = true }
-harmonia-file-nar              = { workspace = true }
 harmonia-protocol              = { workspace = true }
 harmonia-store-content-address = { workspace = true }
 harmonia-store-derivation      = { workspace = true }
@@ -56,13 +54,11 @@ harmonia-utils-hash            = { workspace = true }
 harmonia-utils-signature       = { workspace = true }
 hex                   = { workspace = true }
 ipnet                 = { workspace = true }
-libc                  = { workspace = true }
 nix                   = { workspace = true }
 nix-bindings          = { workspace = true, features = ["store"] }
 percent-encoding      = { workspace = true }
 rand                  = { workspace = true }
 reqwest               = { workspace = true }
-rkyv                  = { workspace = true }
 rusqlite              = { workspace = true, features = ["cache"] }
 serde                 = { workspace = true }
 serde_json            = { workspace = true }

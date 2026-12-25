@@ -61,7 +61,6 @@ gradient-web          = { path = "gradient-web" }
 gradient-wildcard     = { path = "gradient-wildcard" }
 gradient-wire         = { path = "gradient-wire" }
 gradient-derive       = { path = "gradient-derive" }
-gradient-worker       = { path = "gradient-worker" }
 gradient-worker-client = { path = "gradient-worker-client" }
 
 # Async / runtime
@@ -110,7 +109,6 @@ ed25519-compact = { version = "2.2", default-features = false, features = ["rand
 hex             = { version = "0.4", default-features = false, features = ["std"] }
 hmac            = { version = "0.13", default-features = false }
 percent-encoding = { version = "2.3", default-features = false, features = ["std"] }
-rand_core       = { version = "0.10", default-features = false }
 sha2            = { version = "0.11", default-features = false }
 ssh-key         = { version = "0.7.0-rc.12", default-features = false, features = ["ecdsa", "ed25519", "rand_core", "std"] }
 aes-gcm         = { version = "0.11", default-features = false, features = ["aes", "alloc"] }
@@ -153,7 +151,6 @@ sqlx-core         = { version = "0.9", default-features = false, features = ["ru
 # HTTP / networking
 axum                 = { version = "0.8", default-features = false }
 axum-streams         = { version = "0.30", default-features = false, features = ["json"] }
-axum_typed_multipart = { version = "0.17", default-features = false, features = ["tempfile_3"] }
 badgelib             = { version = "0.5.0", default-features = false }
 email_address        = { version = "0.2", default-features = false }
 governor             = { version = "0.10", default-features = false, features = ["std"] }
@@ -198,9 +195,7 @@ harmonia-store-db              = { git = "https://github.com/DerDennisOP/harmoni
 harmonia-store-path            = { git = "https://github.com/DerDennisOP/harmonia.git", branch = "build-resource-usage", default-features = false }
 harmonia-store-path-info       = { git = "https://github.com/DerDennisOP/harmonia.git", branch = "build-resource-usage", default-features = false }
 harmonia-store-remote          = { git = "https://github.com/DerDennisOP/harmonia.git", branch = "build-resource-usage", default-features = false }
-harmonia-utils-base-encoding   = { git = "https://github.com/DerDennisOP/harmonia.git", branch = "build-resource-usage", default-features = false }
 harmonia-utils-hash            = { git = "https://github.com/DerDennisOP/harmonia.git", branch = "build-resource-usage", default-features = false }
-harmonia-utils-io              = { git = "https://github.com/DerDennisOP/harmonia.git", branch = "build-resource-usage", default-features = false }
 harmonia-utils-signature       = { git = "https://github.com/DerDennisOP/harmonia.git", branch = "build-resource-usage", default-features = false }
 
 nix-bindings = { version = "0.2356", default-features = false }
@@ -231,7 +226,6 @@ tonic-prost-build = { version = "0.14", default-features = false }
 
 # Test utilities
 axum-test = { version = "21.0", default-features = false }
-mockall   = { version = "0.15", default-features = false }
 proptest  = { version = "1.12", default-features = false, features = ["std"] }
 wiremock  = { version = "0.6", default-features = false }
 
