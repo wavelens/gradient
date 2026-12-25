@@ -32,14 +32,27 @@ crate::sql_fn! {
         params = [CachedPathHashes(64), CacheId];
 
     STORED_OR_BUILDING_HASHES_QUERY = || format!(
-        "SELECT wanted.hash FROM unnest($1::text[]) AS wanted(hash) \
-         WHERE EXISTS (SELECT 1 FROM cached_path stored \
-                       WHERE stored.hash = wanted.hash AND {stored_by_project}) \
-            OR EXISTS (SELECT 1 FROM derivation built \
-                       JOIN build_job job ON job.derivation = built.id \
-                       JOIN evaluation ON evaluation.id = job.evaluation \
-                       JOIN task ON task.id = evaluation.task \
-                       WHERE built.hash = wanted.hash AND task.project = $2::uuid)",
+        "WITH requested_hashes_with_usable_copy AS MATERIALIZED ( \
+             SELECT wanted.hash, \
+                    EXISTS (SELECT 1 FROM cached_path stored \
+                            WHERE stored.hash = wanted.hash AND {stored_by_project}) \
+                        AS stored_path_trusted \
+             FROM unnest($1::text[]) AS wanted(hash)), \
+         untrusted_hash_evaluations AS MATERIALIZED ( \
+             SELECT requested.hash, job.evaluation \
+             FROM requested_hashes_with_usable_copy requested \
+             JOIN derivation built ON built.hash = requested.hash \
+             JOIN build_job job ON job.derivation = built.id \
+             WHERE NOT requested.stored_path_trusted) \
+         SELECT hash FROM requested_hashes_with_usable_copy WHERE stored_path_trusted \
+         UNION \
+         SELECT hash FROM untrusted_hash_evaluations \
+         WHERE evaluation IN ( \
+             SELECT evaluation.id \
+             FROM (SELECT DISTINCT evaluation AS id FROM untrusted_hash_evaluations) building \
+             JOIN evaluation ON evaluation.id = building.id \
+             JOIN task ON task.id = evaluation.task \
+             WHERE task.project = $2::uuid)",
         stored_by_project =
             project_trusts_content_variant_copy_sql("stored.id", "$2::uuid", None),
     ),
@@ -104,6 +117,50 @@ pub async fn first_unreadable_reference_for_uploader<C: ConnectionTrait>(
 mod tests {
     use super::*;
     use gradient_types::EvaluationId;
+
+    #[tokio::test]
+    async fn project_allowed_hashes_are_stored_for_the_project_or_built_by_its_evaluations() {
+        let [stored, building, foreign_building, foreign_stored, absent] =
+            ["1", "2", "3", "4", "5"].map(|digit| digit.repeat(32));
+        let (evaluation, foreign) = (EvaluationId::now_v7(), EvaluationId::now_v7());
+        let db = gradient_fixtures::shape::shape()
+            .evaluation(foreign)
+            .derivation(&format!("{building}-building.drv"))
+            .job()
+            .derivation(&format!("{foreign_building}-foreign.drv"))
+            .job()
+            .evaluation(evaluation)
+            .derivation(&format!("{building}-building.drv"))
+            .job()
+            .cached_path(&stored, "stored")
+            .cached_path(&foreign_stored, "foreign")
+            .into_database()
+            .await;
+        let project = db.project_of(evaluation).await;
+        db.execute(&format!(
+            "DELETE FROM project_cache; \
+             DELETE FROM store_path_content_producer; \
+             INSERT INTO store_path_content_producer (cached_path, kind, uploading_member_project_id) \
+             SELECT id, 2, '{project}' FROM cached_path WHERE hash = '{stored}';"
+        ))
+        .await;
+        let allowed = project_allowed_hashes(
+            &db.connection(),
+            project,
+            vec![
+                stored.clone(),
+                building.clone(),
+                foreign_building,
+                foreign_stored,
+                absent,
+            ],
+        )
+        .await
+        .unwrap();
+        db.finish().await;
+
+        assert_eq!(allowed, HashSet::from([stored, building]));
+    }
 
     #[tokio::test]
     async fn isolation_only_readable_or_signed_reference_is_stored() {
