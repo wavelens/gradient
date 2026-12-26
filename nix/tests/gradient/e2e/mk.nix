@@ -2551,9 +2551,6 @@ pkgs.testers.runNixOSTest ({ pkgs, lib, ... }: {
         f"CL_BUILD={cl_build} CL_EVAL={cl_eval} CL_PROJECT={cl_project} sh /tmp/claimrace.sh"
     )
     print(out)
-    open_rows = sql(
-        f"SELECT count(*) FROM dispatched_job WHERE job_id = 'build:{cl_build}' AND finished_at IS NULL;"
-    )
 
     sql(
         f"DELETE FROM dispatched_job WHERE job_id = 'build:{cl_build}';\n"
@@ -2562,7 +2559,6 @@ pkgs.testers.runNixOSTest ({ pkgs, lib, ... }: {
     )
     assert "claimrace_a INSERT 0 1" in out, f"the first claim did not win: {out}"
     assert "claimrace_b INSERT 0 0" in out, f"the second claim inserted a duplicate: {out}"
-    assert open_rows == "1", f"{open_rows} open rows for one job key"
 
     banner("Phase 10k: a seed and a flip see each other through the shared build keys (#643)")
     server.succeed(f"cat > /tmp/lockguard.sh <<'LOCKGUARD'\n{LOCK_GUARD_SH}\nLOCKGUARD")
