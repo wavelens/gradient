@@ -350,7 +350,7 @@ async fn upsert_cached_paths(
         ));
         upserted.push(planned);
     }
-    mark_server_computed_store_paths(db, &upserted).await?;
+    mark_commit_computed_paths(db, &upserted).await?;
     insert_cached_paths(db, commits, &upserted).await?;
     insert_store_path_content_producers(db, &producers).await?;
 
@@ -629,13 +629,24 @@ fn plan_variant_write(
         }
         NarCommitContent::ServerComputedNarAndCompressedFileHashesAndSizes(facts) => {
             let key = facts.object_storage_key_for_store_path_hash_and_compressed_file_sha256(hash);
-            let matching = variants.into_iter().find(|v| {
+            let same_content_address = variants.iter().position(|v| {
                 v.is_server_verified_and_matches_nar_hash_references_text_and_content_address(
                     facts.nar_hash(),
                     &references_text,
                     c.content_address(),
                 )
             });
+            let matching = same_content_address
+                .or_else(|| {
+                    variants.iter().position(|v| {
+                        facts.server_computed_store_path()
+                            && v.matches_server_verified_nar_without_content_address(
+                                facts.nar_hash(),
+                                &references_text,
+                            )
+                    })
+                })
+                .and_then(|index| variants.into_iter().nth(index));
             anyhow::ensure!(
                 matching.is_some() || existing_object_keys.contains(&key),
                 "The commit failed. The uploaded object didn't exist in storage when the commit started. A deletion after the upload can explain the missing object. Upload the content again. ({})",
@@ -644,12 +655,15 @@ fn plan_variant_write(
             // The identity of a variant is always the uncompressed NAR, not the compressed file. Stored variants hold their own object, key and file hash for all later producers. Deletion of the object that such a commit placed is the writer's task.
             Ok(match matching {
                 Some(row)
-                    if facts.server_computed_store_path() && !row.server_computed_store_path =>
+                    if facts.server_computed_store_path()
+                        && (!row.server_computed_store_path
+                            || row.ca.as_deref() != c.content_address()) =>
                 {
                     Upserted {
                         set_server_computed: true,
                         ..kept(MCachedPath {
                             server_computed_store_path: true,
+                            ca: c.content_address().map(str::to_owned),
                             ..row
                         })
                     }
@@ -665,9 +679,12 @@ fn plan_variant_write(
 }
 
 gradient_db::sql! {
-    SET_SERVER_COMPUTED_STORE_PATH =
-        "UPDATE cached_path SET server_computed_store_path = true WHERE id = ANY($1::uuid[])",
-        params = [CachedPathIds(64)],
+    SET_SERVER_COMPUTED_STORE_PATH_AND_FILL_CA = r#"
+UPDATE cached_path cp SET server_computed_store_path = true, ca = coalesce(cp.ca, nullif(v.ca, ''))
+FROM unnest($1::uuid[], $2::text[]) AS v(id, ca)
+WHERE cp.id = v.id
+"#,
+        params = [CachedPathIds(64), Texts("", 64)],
         tier = Bulk;
 
     INSERT_CACHED_PATHS_FROM_JSON = r#"
@@ -708,20 +725,19 @@ ON CONFLICT DO NOTHING
         tier = Bulk;
 }
 
-async fn mark_server_computed_store_paths(
-    db: &WorkerDb,
-    upserted: &[Upserted],
-) -> anyhow::Result<()> {
-    let ids: Vec<uuid::Uuid> = upserted
+async fn mark_commit_computed_paths(db: &WorkerDb, upserted: &[Upserted]) -> anyhow::Result<()> {
+    let (ids, content_addresses): (Vec<uuid::Uuid>, Vec<String>) = upserted
         .iter()
         .filter(|u| u.set_server_computed)
-        .map(|u| u.row.id.into_inner())
-        .collect();
+        .map(|u| (u.row.id.into_inner(), u.row.ca.clone().unwrap_or_default()))
+        .unzip();
     if ids.is_empty() {
         return Ok(());
     }
-    db.execute_raw(SET_SERVER_COMPUTED_STORE_PATH.bind([ids.into()]))
-        .await?;
+    db.execute_raw(
+        SET_SERVER_COMPUTED_STORE_PATH_AND_FILL_CA.bind([ids.into(), content_addresses.into()]),
+    )
+    .await?;
 
     Ok(())
 }
@@ -1030,11 +1046,12 @@ async fn sign_into_caches(
             cache,
             sign_allowed,
             signed_copy_exists,
+            signed_copy_differs,
         } in allowed
         {
             let signing_allowed = sign_allowed && producer.may_be_signed();
             if signed_copy_exists {
-                if signing_allowed {
+                if signing_allowed && signed_copy_differs {
                     outcome.already_holding_caches.push(cache);
                 }
                 continue;

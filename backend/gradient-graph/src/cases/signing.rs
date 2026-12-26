@@ -161,6 +161,61 @@ async fn k02_a_single_cache_target_writes_a_single_row_and_target_none_writes_no
 }
 
 #[tokio::test]
+async fn upload_conflicts_with_signed_copy_only_when_its_nar_differs_or_is_unverified() {
+    let c1 = CacheId::now_v7();
+    let case = Case::start(
+        chain(EvaluationId::now_v7())
+            .into_cache(c1)
+            .keyed(Case::key()),
+    )
+    .await;
+    let upload = |ca: Option<&str>, caches: Vec<CacheId>| NarCommit {
+        ca: ca.map(str::to_owned),
+        producer: StoredContentProducer::Upload {
+            caches,
+            user: None,
+            api_key: None,
+            channel: CacheUploadChannel::RestHttpApiUpload,
+        },
+        ..nar(SOURCE, "source")
+    };
+    let ca = "fixed:r:sha256:1b8m03r63zqhnjf7l5wnldhh7c134ap5vpj0850ymkq1iyzicy5s";
+
+    let with_ca = case.commit_nar(upload(Some(ca), Vec::new())).await;
+    let without_ca = case.commit_nar(upload(None, vec![c1])).await;
+    assert_ne!(with_ca.cached_path, without_ca.cached_path);
+    assert_eq!(without_ca.signed, vec![c1]);
+
+    let again = case.commit_nar(upload(Some(ca), vec![c1])).await;
+    assert_eq!(again.cached_path, with_ca.cached_path);
+    assert!(again.already_holding_caches.is_empty());
+
+    let other_nar = gradient_util::nar::single_file_nar(b"other", false);
+    let different = case
+        .commit_nar(with_verified_content_from_nar_bytes(
+            upload(None, vec![c1]),
+            &other_nar,
+        ))
+        .await;
+    assert_eq!(different.already_holding_caches, vec![c1]);
+    case.zero_drift("the uploads").await;
+
+    cached_path::Entity::update_many()
+        .col_expr(
+            cached_path::Column::ServerComputedHashesAndSizes,
+            Expr::value(false),
+        )
+        .filter(cached_path::Column::Id.eq(without_ca.cached_path))
+        .exec(&case.ctx.worker_db)
+        .await
+        .expect("mark the signed copy as unverified");
+    let unverified = case.commit_nar(upload(Some(ca), vec![c1])).await;
+    assert_eq!(unverified.cached_path, with_ca.cached_path);
+    assert_eq!(unverified.already_holding_caches, vec![c1]);
+    case.finish().await;
+}
+
+#[tokio::test]
 async fn k03_unsigned_cache_subscription_worker_output_commits_unsigned_row_even_when_another_project_signs_that_cache()
  {
     for signing_producer in [false, true] {
