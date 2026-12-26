@@ -16,4 +16,8 @@ workspace = true
 [dependencies]
 anyhow        = { workspace = true }
 gradient-wire = { workspace = true }
+harmonia-store-content-address = { workspace = true }
 serde_json    = { workspace = true }
+
+[dev-dependencies]
+harmonia-utils-hash = { workspace = true }

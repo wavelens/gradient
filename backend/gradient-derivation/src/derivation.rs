@@ -6,6 +6,7 @@
 
 use super::drv_output_spec::DrvOutputSpec;
 use anyhow::{Result, anyhow};
+use harmonia_store_content_address::ContentAddressMethodAlgorithm;
 use std::collections::HashMap;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -87,12 +88,12 @@ impl Derivation {
         let DrvOutputSpec::FixedOutput { hash_algo, .. } = output.as_spec() else {
             return None;
         };
+        let hash_method = hash_algo.parse().ok()?;
         let (_, file_name) = output.path.rsplit('/').next()?.split_once('-')?;
         runs_restrict_message.then(|| FileToAddByHand {
             store_path: &output.path,
             file_name,
-            hash_algo: hash_algo.strip_prefix("r:").unwrap_or(hash_algo),
-            recursive: hash_algo.starts_with("r:"),
+            hash_method,
         })
     }
 }
@@ -101,8 +102,7 @@ impl Derivation {
 pub struct FileToAddByHand<'d> {
     pub store_path: &'d str,
     pub file_name: &'d str,
-    pub hash_algo: &'d str,
-    pub recursive: bool,
+    pub hash_method: ContentAddressMethodAlgorithm,
 }
 
 pub struct DerivationAttributesWithStructuredJsonFallback<'d> {
@@ -436,6 +436,7 @@ pub fn parse_drv(content: &[u8]) -> Result<Derivation> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use harmonia_utils_hash::Algorithm;
 
     const EXAMPLE: &[u8] = br#"Derive([("out","/nix/store/abc-hello","","")],[("/nix/store/xyz.drv",["out"])],["/nix/store/src"],"x86_64-linux","/nix/store/bash",["-e","/nix/store/builder.sh"],[("name","hello"),("requiredSystemFeatures","kvm big-parallel"),("system","x86_64-linux")])"#;
 
@@ -493,15 +494,18 @@ mod tests {
             Some(FileToAddByHand {
                 store_path: "/nix/store/abc-Tern-0.9.42.tar.gz",
                 file_name: "Tern-0.9.42.tar.gz",
-                hash_algo: "sha256",
-                recursive: false,
+                hash_method: ContentAddressMethodAlgorithm::Flat(Algorithm::SHA256),
             })
         );
 
-        let recursive = br#"Derive([("out","/nix/store/abc-sdk","r:sha256","e3b0")],[],[],"x86_64-linux","/nix/store/def-restrict-message",[],[("name","sdk")])"#;
-        let drv = parse_drv(recursive).unwrap();
-        let file = drv.manual_file().unwrap();
-        assert_eq!((file.hash_algo, file.recursive), ("sha256", true));
+        for hash_algo in ["r:sha256", "git:sha1"] {
+            let sdk = format!(
+                r#"Derive([("out","/nix/store/abc-sdk","{hash_algo}","e3b0")],[],[],"x86_64-linux","/nix/store/def-restrict-message",[],[("name","sdk")])"#
+            );
+            let drv = parse_drv(sdk.as_bytes()).unwrap();
+            let file = drv.manual_file().unwrap();
+            assert_eq!(file.hash_method.to_string(), hash_algo);
+        }
 
         let fetch = br#"Derive([("out","/nix/store/abc-src","sha256","e3b0")],[],[],"x86_64-linux","/nix/store/bash",["-e","/nix/store/builder.sh"],[("name","src")])"#;
         assert_eq!(parse_drv(fetch).unwrap().manual_file(), None);

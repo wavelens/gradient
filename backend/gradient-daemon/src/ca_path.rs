@@ -4,7 +4,9 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+use anyhow::Context as _;
 use gradient_wire::content_addressed_store_path_from_name_address_references::path_for;
+use gradient_wire::nar_content_address::ContentAddressHasher;
 use harmonia_store_content_address::{ContentAddress, ContentAddressMethodAlgorithm};
 use harmonia_store_path::{StorePath, StorePathSet};
 use harmonia_utils_hash::Sha256;
@@ -21,6 +23,13 @@ pub fn ca_path(
             ContentAddress::NixArchive(algo.digest(dump))
         }
         ContentAddressMethodAlgorithm::Flat(algo) => ContentAddress::Flat(algo.digest(dump)),
+        ContentAddressMethodAlgorithm::Git(_) => {
+            let mut hasher = ContentAddressHasher::new(method);
+            hasher.feed(dump);
+            hasher
+                .finish()
+                .context("The NAR can't have a Git content address.")?
+        }
     };
     Ok((path_for(name, &ca, refs)?, ca))
 }

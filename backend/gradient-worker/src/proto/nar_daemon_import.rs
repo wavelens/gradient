@@ -10,9 +10,10 @@ use std::sync::Arc;
 use anyhow::{Context, Result};
 use gradient_sources::StoreDaemonError;
 use gradient_wire::messages::CachedPath;
+use gradient_wire::nar_content_address::ContentAddressHasher;
 use harmonia_protocol::valid_path_info::ValidPathInfo;
+use harmonia_store_content_address::{ContentAddress, ContentAddressMethodAlgorithm};
 use harmonia_store_path::StorePath;
-use harmonia_utils_hash::{Algorithm, Hash};
 use sha2::{Digest as _, Sha256};
 use tracing::{debug, warn};
 
@@ -178,21 +179,19 @@ impl FlatFileNar {
             executable,
         }
     }
-
-    pub(crate) async fn file_hash(self: &Arc<Self>, algorithm: Algorithm) -> Result<Hash> {
-        let flat = Arc::clone(self);
-        tokio::task::spawn_blocking(move || {
-            hash_of(algorithm, flat.file.reader()?).context("read downloaded file")
-        })
-        .await
-        .context("digest task panicked")?
-    }
 }
 
-pub(crate) async fn nar_hash(nar: Arc<dyn NarReader>, algorithm: Algorithm) -> Result<Hash> {
-    tokio::task::spawn_blocking(move || hash_of(algorithm, nar.open()?).context("read NAR"))
-        .await
-        .context("digest task panicked")?
+pub(crate) async fn content_address_of(
+    nar: Arc<dyn NarReader>,
+    method: ContentAddressMethodAlgorithm,
+) -> Result<Option<ContentAddress>> {
+    tokio::task::spawn_blocking(move || {
+        let mut hasher = ContentAddressHasher::new(method);
+        read_all(nar.open()?, |bytes| hasher.feed(bytes)).context("read NAR")?;
+        Ok(hasher.finish())
+    })
+    .await
+    .context("digest task panicked")?
 }
 
 impl NarReader for FlatFileNar {
@@ -250,12 +249,6 @@ fn read_all(
             Err(e) => return Err(e),
         }
     }
-}
-
-fn hash_of(algorithm: Algorithm, reader: impl std::io::Read) -> std::io::Result<Hash> {
-    let mut context = harmonia_utils_hash::Context::new(algorithm);
-    read_all(reader, |bytes| context.update(bytes))?;
-    Ok(context.finish())
 }
 
 pub(crate) struct NarDigest {

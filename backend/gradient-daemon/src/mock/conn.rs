@@ -157,8 +157,9 @@ impl MockConn {
         let dump = import::read_with_delays(source, &self.state.config.timing, name).await?;
         let (path, ca) = ca_path::ca_path(name, cam, refs, &dump)?;
         let nar = match cam {
-            ContentAddressMethodAlgorithm::NixArchive(_) => dump,
-            _ => {
+            ContentAddressMethodAlgorithm::NixArchive(_)
+            | ContentAddressMethodAlgorithm::Git(_) => dump,
+            ContentAddressMethodAlgorithm::Flat(_) | ContentAddressMethodAlgorithm::Text => {
                 let file = NarFile {
                     contents: dump,
                     executable: false,

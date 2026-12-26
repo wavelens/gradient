@@ -19,6 +19,7 @@ pub mod guest;
 pub mod host_resource_project_access;
 pub mod limiter;
 pub mod messages;
+pub mod nar_content_address;
 mod port_ranges;
 pub mod rejection;
 pub mod schema;

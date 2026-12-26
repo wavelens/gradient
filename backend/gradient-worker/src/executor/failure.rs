@@ -13,6 +13,7 @@ use gradient_eval::pool::EvalWorkerCrash;
 use gradient_wire::messages::{BuildFailureKind, BuildMetrics};
 use gradient_worker_client::connection::{Unresponsive, WriterUnavailable};
 use gradient_worker_client::upload::CacheFullRefusal;
+use harmonia_store_content_address::ContentAddressMethod;
 
 use gradient_util::http_validation::DestinationUrlRejectedError;
 
@@ -203,16 +204,27 @@ pub(super) fn upload_to_cache_hint(file: &FileToAddByHand) -> String {
     let FileToAddByHand {
         store_path,
         file_name,
-        hash_algo,
-        recursive,
+        hash_method,
     } = file;
-    let recursive = if *recursive { " --recursive" } else { "" };
+    let algorithm = hash_method.algorithm();
+    let add_command = match hash_method.method() {
+        ContentAddressMethod::Git => format!(
+            "nix --extra-experimental-features 'nix-command git-hashing' store add --mode git \
+             --hash-algo {algorithm}"
+        ),
+        ContentAddressMethod::NixArchive => {
+            format!("nix-store --add-fixed --recursive {algorithm}")
+        }
+        ContentAddressMethod::Flat | ContentAddressMethod::Text => {
+            format!("nix-store --add-fixed {algorithm}")
+        }
+    };
     format!(
         "This build can't download one file automatically. Download that file by hand, add it to \
          the local Nix store and upload it to the Gradient cache for this project. Then start \
          a new evaluation, or run `gradient evaluation retry` once this evaluation is \
          complete.\n\n  \
-         nix-store --add-fixed{recursive} {hash_algo} {file_name}\n  \
+         {add_command} {file_name}\n  \
          gradient cache upload <CACHE> {store_path}\n\n\
          `gradient project cache list` shows the caches of this project."
     )
@@ -363,14 +375,22 @@ mod tests {
 
     #[test]
     fn upload_to_cache_hint_names_the_exact_commands() {
-        let hint = upload_to_cache_hint(&FileToAddByHand {
-            store_path: "/nix/store/abc-sdk",
-            file_name: "sdk",
-            hash_algo: "sha256",
-            recursive: true,
-        });
-        assert!(hint.contains("\n  nix-store --add-fixed --recursive sha256 sdk\n"));
-        assert!(hint.contains("\n  gradient cache upload <CACHE> /nix/store/abc-sdk\n"));
+        for (hash_method, command) in [
+            ("sha256", "nix-store --add-fixed sha256 sdk"),
+            ("r:sha256", "nix-store --add-fixed --recursive sha256 sdk"),
+            (
+                "git:sha1",
+                "nix --extra-experimental-features 'nix-command git-hashing' store add --mode git --hash-algo sha1 sdk",
+            ),
+        ] {
+            let hint = upload_to_cache_hint(&FileToAddByHand {
+                store_path: "/nix/store/abc-sdk",
+                file_name: "sdk",
+                hash_method: hash_method.parse().unwrap(),
+            });
+            assert!(hint.contains(&format!("\n  {command}\n")), "{hint}");
+            assert!(hint.contains("\n  gradient cache upload <CACHE> /nix/store/abc-sdk\n"));
+        }
     }
 
     #[test]

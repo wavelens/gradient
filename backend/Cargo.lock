@@ -2641,6 +2641,8 @@ version = "2.1.1"
 dependencies = [
  "anyhow",
  "gradient-wire",
+ "harmonia-store-content-address",
+ "harmonia-utils-hash",
  "serde_json",
 ]
 
@@ -3611,7 +3613,7 @@ dependencies = [
 [[package]]
 name = "harmonia-daemon"
 version = "3.3.0"
-source = "git+https://github.com/DerDennisOP/harmonia.git?branch=build-resource-usage#9b85c80e350d37dc62c2d0395caab0d4bd5b3f52"
+source = "git+https://github.com/DerDennisOP/harmonia.git?branch=build-resource-usage#fbc3c9e50c474db72cf40f13cec7283f4c964cdd"
 dependencies = [
  "futures-core",
  "futures-util",
@@ -3634,7 +3636,7 @@ dependencies = [
 [[package]]
 name = "harmonia-file-core"
 version = "3.3.0"
-source = "git+https://github.com/DerDennisOP/harmonia.git?branch=build-resource-usage#9b85c80e350d37dc62c2d0395caab0d4bd5b3f52"
+source = "git+https://github.com/DerDennisOP/harmonia.git?branch=build-resource-usage#fbc3c9e50c474db72cf40f13cec7283f4c964cdd"
 dependencies = [
  "serde",
  "serde_json",
@@ -3644,7 +3646,7 @@ dependencies = [
 [[package]]
 name = "harmonia-file-nar"
 version = "3.3.0"
-source = "git+https://github.com/DerDennisOP/harmonia.git?branch=build-resource-usage#9b85c80e350d37dc62c2d0395caab0d4bd5b3f52"
+source = "git+https://github.com/DerDennisOP/harmonia.git?branch=build-resource-usage#fbc3c9e50c474db72cf40f13cec7283f4c964cdd"
 dependencies = [
  "bstr",
  "bytes",
@@ -3668,7 +3670,7 @@ dependencies = [
 [[package]]
 name = "harmonia-protocol"
 version = "3.3.0"
-source = "git+https://github.com/DerDennisOP/harmonia.git?branch=build-resource-usage#9b85c80e350d37dc62c2d0395caab0d4bd5b3f52"
+source = "git+https://github.com/DerDennisOP/harmonia.git?branch=build-resource-usage#fbc3c9e50c474db72cf40f13cec7283f4c964cdd"
 dependencies = [
  "async-stream",
  "bstr",
@@ -3702,7 +3704,7 @@ dependencies = [
 [[package]]
 name = "harmonia-protocol-derive"
 version = "3.3.0"
-source = "git+https://github.com/DerDennisOP/harmonia.git?branch=build-resource-usage#9b85c80e350d37dc62c2d0395caab0d4bd5b3f52"
+source = "git+https://github.com/DerDennisOP/harmonia.git?branch=build-resource-usage#fbc3c9e50c474db72cf40f13cec7283f4c964cdd"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -3712,7 +3714,7 @@ dependencies = [
 [[package]]
 name = "harmonia-store-aterm"
 version = "0.0.0-alpha.0"
-source = "git+https://github.com/DerDennisOP/harmonia.git?branch=build-resource-usage#9b85c80e350d37dc62c2d0395caab0d4bd5b3f52"
+source = "git+https://github.com/DerDennisOP/harmonia.git?branch=build-resource-usage#fbc3c9e50c474db72cf40f13cec7283f4c964cdd"
 dependencies = [
  "bytes",
  "harmonia-store-content-address",
@@ -3728,7 +3730,7 @@ dependencies = [
 [[package]]
 name = "harmonia-store-build-result"
 version = "3.3.0"
-source = "git+https://github.com/DerDennisOP/harmonia.git?branch=build-resource-usage#9b85c80e350d37dc62c2d0395caab0d4bd5b3f52"
+source = "git+https://github.com/DerDennisOP/harmonia.git?branch=build-resource-usage#fbc3c9e50c474db72cf40f13cec7283f4c964cdd"
 dependencies = [
  "harmonia-store-derivation",
  "num_enum",
@@ -3739,7 +3741,7 @@ dependencies = [
 [[package]]
 name = "harmonia-store-content-address"
 version = "3.3.0"
-source = "git+https://github.com/DerDennisOP/harmonia.git?branch=build-resource-usage#9b85c80e350d37dc62c2d0395caab0d4bd5b3f52"
+source = "git+https://github.com/DerDennisOP/harmonia.git?branch=build-resource-usage#fbc3c9e50c474db72cf40f13cec7283f4c964cdd"
 dependencies = [
  "derive_more",
  "harmonia-store-path",
@@ -3751,7 +3753,7 @@ dependencies = [
 [[package]]
 name = "harmonia-store-db"
 version = "3.3.0"
-source = "git+https://github.com/DerDennisOP/harmonia.git?branch=build-resource-usage#9b85c80e350d37dc62c2d0395caab0d4bd5b3f52"
+source = "git+https://github.com/DerDennisOP/harmonia.git?branch=build-resource-usage#fbc3c9e50c474db72cf40f13cec7283f4c964cdd"
 dependencies = [
  "foldhash 0.2.0",
  "harmonia-store-content-address",
@@ -3768,7 +3770,7 @@ dependencies = [
 [[package]]
 name = "harmonia-store-derivation"
 version = "0.0.0-alpha.0"
-source = "git+https://github.com/DerDennisOP/harmonia.git?branch=build-resource-usage#9b85c80e350d37dc62c2d0395caab0d4bd5b3f52"
+source = "git+https://github.com/DerDennisOP/harmonia.git?branch=build-resource-usage#fbc3c9e50c474db72cf40f13cec7283f4c964cdd"
 dependencies = [
  "bytes",
  "data-encoding",
@@ -3787,7 +3789,7 @@ dependencies = [
 [[package]]
 name = "harmonia-store-path"
 version = "3.3.0"
-source = "git+https://github.com/DerDennisOP/harmonia.git?branch=build-resource-usage#9b85c80e350d37dc62c2d0395caab0d4bd5b3f52"
+source = "git+https://github.com/DerDennisOP/harmonia.git?branch=build-resource-usage#fbc3c9e50c474db72cf40f13cec7283f4c964cdd"
 dependencies = [
  "derive_more",
  "harmonia-utils-base-encoding",
@@ -3800,7 +3802,7 @@ dependencies = [
 [[package]]
 name = "harmonia-store-path-info"
 version = "3.3.0"
-source = "git+https://github.com/DerDennisOP/harmonia.git?branch=build-resource-usage#9b85c80e350d37dc62c2d0395caab0d4bd5b3f52"
+source = "git+https://github.com/DerDennisOP/harmonia.git?branch=build-resource-usage#fbc3c9e50c474db72cf40f13cec7283f4c964cdd"
 dependencies = [
  "harmonia-store-content-address",
  "harmonia-store-path",
@@ -3812,7 +3814,7 @@ dependencies = [
 [[package]]
 name = "harmonia-store-remote"
 version = "3.3.0"
-source = "git+https://github.com/DerDennisOP/harmonia.git?branch=build-resource-usage#9b85c80e350d37dc62c2d0395caab0d4bd5b3f52"
+source = "git+https://github.com/DerDennisOP/harmonia.git?branch=build-resource-usage#fbc3c9e50c474db72cf40f13cec7283f4c964cdd"
 dependencies = [
  "async-stream",
  "futures-core",
@@ -3832,7 +3834,7 @@ dependencies = [
 [[package]]
 name = "harmonia-utils-base-encoding"
 version = "0.0.0-alpha.0"
-source = "git+https://github.com/DerDennisOP/harmonia.git?branch=build-resource-usage#9b85c80e350d37dc62c2d0395caab0d4bd5b3f52"
+source = "git+https://github.com/DerDennisOP/harmonia.git?branch=build-resource-usage#fbc3c9e50c474db72cf40f13cec7283f4c964cdd"
 dependencies = [
  "data-encoding",
  "derive_more",
@@ -3842,7 +3844,7 @@ dependencies = [
 [[package]]
 name = "harmonia-utils-hash"
 version = "0.0.0-alpha.0"
-source = "git+https://github.com/DerDennisOP/harmonia.git?branch=build-resource-usage#9b85c80e350d37dc62c2d0395caab0d4bd5b3f52"
+source = "git+https://github.com/DerDennisOP/harmonia.git?branch=build-resource-usage#fbc3c9e50c474db72cf40f13cec7283f4c964cdd"
 dependencies = [
  "aws-lc-rs",
  "blake3",
@@ -3860,7 +3862,7 @@ dependencies = [
 [[package]]
 name = "harmonia-utils-io"
 version = "0.0.0-alpha.0"
-source = "git+https://github.com/DerDennisOP/harmonia.git?branch=build-resource-usage#9b85c80e350d37dc62c2d0395caab0d4bd5b3f52"
+source = "git+https://github.com/DerDennisOP/harmonia.git?branch=build-resource-usage#fbc3c9e50c474db72cf40f13cec7283f4c964cdd"
 dependencies = [
  "bytes",
  "futures-util",
@@ -3874,7 +3876,7 @@ dependencies = [
 [[package]]
 name = "harmonia-utils-signature"
 version = "3.3.0"
-source = "git+https://github.com/DerDennisOP/harmonia.git?branch=build-resource-usage#9b85c80e350d37dc62c2d0395caab0d4bd5b3f52"
+source = "git+https://github.com/DerDennisOP/harmonia.git?branch=build-resource-usage#fbc3c9e50c474db72cf40f13cec7283f4c964cdd"
 dependencies = [
  "data-encoding",
  "ed25519-dalek",
