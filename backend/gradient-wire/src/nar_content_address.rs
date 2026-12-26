@@ -16,6 +16,7 @@ pub struct ContentAddressHasher {
 
 enum NarHashInput {
     WholeNar(Context),
+    WholeNarWithOwnHash(ZeroingContentHasher),
     FilesInNar(NarContentHasher),
 }
 
@@ -35,9 +36,22 @@ impl ContentAddressHasher {
         Self { method, input }
     }
 
+    pub fn new_with_own_hash(method: ContentAddressMethodAlgorithm, own_hash: &str) -> Self {
+        match method {
+            ContentAddressMethodAlgorithm::NixArchive(algorithm) => Self {
+                method,
+                input: NarHashInput::WholeNarWithOwnHash(ZeroingContentHasher::new(
+                    algorithm, own_hash,
+                )),
+            },
+            _ => Self::new(method),
+        }
+    }
+
     pub fn feed(&mut self, chunk: &[u8]) {
         match &mut self.input {
             NarHashInput::WholeNar(hash) => hash.update(chunk),
+            NarHashInput::WholeNarWithOwnHash(hasher) => hasher.feed(chunk),
             NarHashInput::FilesInNar(hasher) => hasher.feed(chunk),
         }
     }
@@ -50,9 +64,69 @@ impl ContentAddressHasher {
         }
         let hash = match self.input {
             NarHashInput::WholeNar(hash) => hash.finish(),
+            NarHashInput::WholeNarWithOwnHash(hasher) => hasher.finish()?,
             NarHashInput::FilesInNar(hasher) => hasher.finish()?,
         };
         ContentAddress::from_hash(self.method.method(), hash).ok()
+    }
+}
+
+const MAX_OWN_HASH_POSITIONS: usize = 1 << 20;
+const NAR_CLOSING_BYTES: &[u8; 16] = b"\x01\0\0\0\0\0\0\0)\0\0\0\0\0\0\0";
+
+struct ZeroingContentHasher {
+    hash: Context,
+    own_hash: Vec<u8>,
+    pending: Vec<u8>,
+    hashed_bytes: usize,
+    own_hash_positions: Vec<usize>,
+}
+
+impl ZeroingContentHasher {
+    fn new(algorithm: Algorithm, own_hash: &str) -> Self {
+        Self {
+            hash: Context::new(algorithm),
+            own_hash: own_hash.as_bytes().to_vec(),
+            pending: Vec::new(),
+            hashed_bytes: 0,
+            own_hash_positions: Vec::new(),
+        }
+    }
+
+    fn feed(&mut self, chunk: &[u8]) {
+        if self.own_hash_positions.len() > MAX_OWN_HASH_POSITIONS {
+            return;
+        }
+        self.pending.extend_from_slice(chunk);
+        let length = self.own_hash.len();
+        let mut start = 0;
+        while let Some(offset) = self.pending[start..]
+            .windows(length)
+            .position(|window| window == self.own_hash)
+        {
+            start += offset;
+            self.own_hash_positions.push(self.hashed_bytes + start);
+            self.pending[start..start + length].fill(0);
+            start += length;
+        }
+        let complete = self.pending.len().saturating_sub(length - 1);
+        self.hash.update(&self.pending[..complete]);
+        self.pending.drain(..complete);
+        self.hashed_bytes += complete;
+    }
+
+    // Bytes past the end of the archive can imitate positions and give a modified NAR the same content address.
+    fn finish(mut self) -> Option<Hash> {
+        if self.own_hash_positions.len() > MAX_OWN_HASH_POSITIONS
+            || !self.pending.ends_with(NAR_CLOSING_BYTES)
+        {
+            return None;
+        }
+        self.hash.update(&self.pending);
+        for position in self.own_hash_positions {
+            self.hash.update(format!("|{position}"));
+        }
+        Some(self.hash.finish())
     }
 }
 
@@ -390,6 +464,60 @@ mod tests {
                     Some(expected)
                 );
             }
+        }
+    }
+
+    #[test]
+    fn recursive_hash_with_self_references_matches_nix_for_every_chunk_size() {
+        let own_hash = "6hq42kcs3m6a9cv31m6mkfz0iql1r9zm";
+        let nar = nar(&file(b"/nix/store/6hq42kcs3m6a9cv31m6mkfz0iql1r9zm-self\n"));
+        let expected = "fixed:r:sha256:1wammgn07x6zn9hkbr1lx86smlkabr2vbvai16cp69ywlp0ia1wh"
+            .parse::<ContentAddress>()
+            .unwrap();
+        for chunk_size in [1, 7, 31, 32, 33, nar.len()] {
+            let mut hasher =
+                ContentAddressHasher::new_with_own_hash(expected.method_algorithm(), own_hash);
+            nar.chunks(chunk_size).for_each(|chunk| hasher.feed(chunk));
+            assert_eq!(hasher.finish(), Some(expected), "chunks of {chunk_size}");
+        }
+    }
+
+    fn recursive_sha256_with_own_hash(own_hash: &str, nar: &[u8]) -> Option<ContentAddress> {
+        let method = ContentAddressMethodAlgorithm::NixArchive(Algorithm::SHA256);
+        let mut hasher = ContentAddressHasher::new_with_own_hash(method, own_hash);
+        nar.chunks(1 << 20).for_each(|chunk| hasher.feed(chunk));
+        hasher.finish()
+    }
+
+    #[test]
+    fn trailing_bytes_that_imitate_a_self_reference_position_are_refused() {
+        let own_hash = "0123456789abcdfghijklmnpqrsvwxyz";
+        let genuine = nar(&file(
+            b"0123456789abcdfghijklmnpqrsvwxyz 0123456789abcdfghijklmnpqrsvwxyz",
+        ));
+        let first = genuine
+            .windows(own_hash.len())
+            .position(|window| window == own_hash.as_bytes())
+            .unwrap();
+        let mut forged = genuine.clone();
+        forged[first..first + own_hash.len()].fill(0);
+        forged.extend_from_slice(format!("|{first}").as_bytes());
+
+        assert!(recursive_sha256_with_own_hash(own_hash, &genuine).is_some());
+        assert_eq!(recursive_sha256_with_own_hash(own_hash, &forged), None);
+    }
+
+    #[test]
+    fn number_of_self_references_is_limited() {
+        let own_hash = "0123456789abcdfghijklmnpqrsvwxyz";
+        for (copies, accepted) in [
+            (MAX_OWN_HASH_POSITIONS, true),
+            (MAX_OWN_HASH_POSITIONS + 1, false),
+        ] {
+            let mut nar = own_hash.repeat(copies).into_bytes();
+            nar.extend_from_slice(NAR_CLOSING_BYTES);
+            let computed = recursive_sha256_with_own_hash(own_hash, &nar);
+            assert_eq!(computed.is_some(), accepted, "{copies} copies");
         }
     }
 
