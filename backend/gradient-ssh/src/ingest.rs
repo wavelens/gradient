@@ -19,7 +19,7 @@ use gradient_graph::{NarCommit, NarCommitContent};
 use gradient_proto::import::{
     ImportInput, StoredContentProducer, find_verified_cached_path_by_store_hash, import_nar_reader,
 };
-use gradient_storage::admission::{HeldPermit, ObjectKey, UploadAdmission};
+use gradient_storage::admission::{HeldPermit, ObjectKey};
 use gradient_storage::{
     ClientClaimedNarUploadHashesAndSizes, ServerComputedNarAndCompressedFileHashesAndSizes,
     UploadedStorePathAndContentAddress, verify_zstd_nar_stream_sha256_and_sizes_against_claims,
@@ -111,13 +111,7 @@ pub async fn stage(
         info.original
     );
 
-    let claim = claim_path(
-        &handles.db.config,
-        &handles.upload_admission,
-        info.path.hash(),
-        info.nar_size,
-    )
-    .await?;
+    let claim = claim_path(session, info.path.hash(), info.nar_size).await?;
     // Another upload of this path can commit it during this upload's wait for its turn.
     if let Some(known) =
         find_verified_cached_path_with_existing_nar_for_upload(session, info).await?
@@ -279,15 +273,19 @@ async fn check_uploaded_nar_matches_stored_path(
     Ok(Pending::Known(known))
 }
 
-async fn claim_path(
-    config: &RuntimeConfig,
-    admission: &Arc<UploadAdmission>,
-    hash: &str,
-    size: u64,
-) -> anyhow::Result<HeldPermit> {
-    let wait = Duration::from_secs(config.upload.rest_wait_secs.get());
-    admission
-        .admit("ssh", ObjectKey::Nar(hash.to_owned()), size, wait)
+async fn claim_path(session: &Session, hash: &str, size: u64) -> anyhow::Result<HeldPermit> {
+    let handles = &session.handles;
+    let wait = Duration::from_secs(handles.db.config.upload.rest_wait_secs.get());
+    let uploader = session.owner.identity().uuid().to_string();
+    handles
+        .upload_admission
+        .admit(
+            "ssh",
+            &uploader,
+            ObjectKey::Nar(hash.to_owned()),
+            size,
+            wait,
+        )
         .await
         .ok_or_else(|| anyhow::anyhow!(UPLOAD_BUSY_ERROR))
 }
@@ -364,7 +362,7 @@ mod tests {
     use crate::session::SshHandles;
     use gradient_entity::{EXAMPLE_ORIGINAL_HASH, EXAMPLE_STORED_HASH};
     use gradient_fixtures::mock::{empty_db, mock_db};
-    use gradient_storage::admission::{Admitted, Limits};
+    use gradient_storage::admission::{Admitted, Limits, UploadAdmission};
     use gradient_test_support::content_address_and_store_path::{
         compute_derivation_store_path_and_text_content_address,
         flat_fixed_output_store_path_and_content_address_from_file_name_and_bytes,

@@ -120,7 +120,7 @@ impl AdmissionCore {
             followers.retain(|r| !(r.session == session && r.id == id));
         }
         self.drop_empty(session);
-        Vec::new()
+        self.pump()
     }
 
     pub fn remove_session(&mut self, session: SessionId) -> Vec<Request> {

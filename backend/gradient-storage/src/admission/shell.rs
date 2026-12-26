@@ -5,8 +5,8 @@
  */
 
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use gradient_util::sync::Mutex;
@@ -30,11 +30,18 @@ pub struct AdmissionStats {
     pub wait_seconds_total: f64,
 }
 
+struct QueuedUpload {
+    enqueued_at: Instant,
+    grant_sender: mpsc::UnboundedSender<Admitted>,
+}
+
 pub struct UploadAdmission {
     core: Mutex<AdmissionCore>,
-    sessions: Mutex<HashMap<SessionId, (String, mpsc::UnboundedSender<Admitted>)>>,
-    enqueued_at: Mutex<HashMap<(SessionId, u64), Instant>>,
+    sessions: Mutex<HashMap<SessionId, String>>,
+    open_sessions_by_uploader: Mutex<HashMap<String, Weak<AdmissionSession>>>,
+    queue_entries: Mutex<HashMap<(SessionId, u64), QueuedUpload>>,
     next_session: AtomicU64,
+    next_upload_id: AtomicU64,
     granted_total: AtomicU64,
     wait_micros_total: AtomicU64,
 }
@@ -53,8 +60,10 @@ impl UploadAdmission {
         Arc::new(Self {
             core: Mutex::new(AdmissionCore::new(limits)),
             sessions: Mutex::new(HashMap::new()),
-            enqueued_at: Mutex::new(HashMap::new()),
+            open_sessions_by_uploader: Mutex::new(HashMap::new()),
+            queue_entries: Mutex::new(HashMap::new()),
             next_session: AtomicU64::new(1),
+            next_upload_id: AtomicU64::new(1),
             granted_total: AtomicU64::new(0),
             wait_micros_total: AtomicU64::new(0),
         })
@@ -66,14 +75,31 @@ impl UploadAdmission {
     ) -> (AdmissionSession, mpsc::UnboundedReceiver<Admitted>) {
         let id = self.next_session.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::unbounded_channel();
-        self.sessions.lock().insert(id, (label.to_owned(), tx));
+        self.sessions.lock().insert(id, label.to_owned());
         (
             AdmissionSession {
                 admission: Arc::clone(self),
                 id,
+                grant_sender: tx,
             },
             rx,
         )
+    }
+
+    fn session_for_uploader(
+        self: &Arc<Self>,
+        label: &str,
+        uploader: &str,
+    ) -> Arc<AdmissionSession> {
+        let mut open = self.open_sessions_by_uploader.lock();
+        let uploader = format!("{label}/{uploader}");
+        if let Some(session) = open.get(&uploader).and_then(Weak::upgrade) {
+            return session;
+        }
+        open.retain(|_, session| session.strong_count() > 0);
+        let session = Arc::new(self.open_session(label).0);
+        open.insert(uploader, Arc::downgrade(&session));
+        session
     }
 
     pub fn in_flight(&self) -> usize {
@@ -96,7 +122,7 @@ impl UploadAdmission {
         let sessions = self.sessions.lock();
         let mut queued: HashMap<String, usize> = HashMap::new();
         for (session, n) in by_session {
-            if let Some((label, _)) = sessions.get(&session) {
+            if let Some(label) = sessions.get(&session) {
                 *queued.entry(label.clone()).or_default() += n;
             }
         }
@@ -112,27 +138,30 @@ impl UploadAdmission {
     pub async fn admit(
         self: &Arc<Self>,
         label: &str,
+        uploader: &str,
         object: ObjectKey,
         size: u64,
         wait: Duration,
     ) -> Option<HeldPermit> {
-        let (session, mut admitted) = self.open_session(label);
-        session.request(0, object, size, is_small_upload(size));
+        let (grant_sender, mut admitted) = mpsc::unbounded_channel();
+        let request = UploadRequest {
+            session: self.session_for_uploader(label, uploader),
+            id: self.next_upload_id.fetch_add(1, Ordering::Relaxed),
+        };
+        request.session.enqueue_upload(
+            request.id,
+            object,
+            size,
+            is_small_upload(size),
+            grant_sender,
+        );
         match tokio::time::timeout(wait, admitted.recv()).await {
             Ok(Some(Admitted { permit, .. })) => Some(HeldPermit {
                 _permit: permit,
-                _session: session,
+                _request: request,
             }),
             _ => None,
         }
-    }
-
-    fn record_grant(&self, session: SessionId, id: u64) {
-        if let Some(at) = self.enqueued_at.lock().remove(&(session, id)) {
-            let waited = u64::try_from(at.elapsed().as_micros()).unwrap_or(u64::MAX);
-            self.wait_micros_total.fetch_add(waited, Ordering::Relaxed);
-        }
-        self.granted_total.fetch_add(1, Ordering::Relaxed);
     }
 
     fn apply(self: &Arc<Self>, change: impl FnOnce(&mut AdmissionCore) -> Vec<Request>) {
@@ -149,7 +178,8 @@ impl UploadAdmission {
             object,
             ..
         } = grant;
-        self.record_grant(session, id);
+        self.granted_total.fetch_add(1, Ordering::Relaxed);
+        let entry = self.queue_entries.lock().remove(&(session, id));
         let admitted = Admitted {
             id,
             object,
@@ -159,25 +189,53 @@ impl UploadAdmission {
                 id,
             },
         };
-        let tx = self.sessions.lock().get(&session).map(|(_, tx)| tx.clone());
-        if let Some(tx) = tx {
-            let _ = tx.send(admitted);
+        if let Some(QueuedUpload {
+            enqueued_at,
+            grant_sender,
+        }) = entry
+        {
+            let waited = u64::try_from(enqueued_at.elapsed().as_micros()).unwrap_or(u64::MAX);
+            self.wait_micros_total.fetch_add(waited, Ordering::Relaxed);
+            let _ = grant_sender.send(admitted);
         }
     }
 }
 
 pub struct HeldPermit {
     _permit: UploadPermit,
-    _session: AdmissionSession,
+    _request: UploadRequest,
+}
+
+struct UploadRequest {
+    session: Arc<AdmissionSession>,
+    id: u64,
+}
+
+impl Drop for UploadRequest {
+    fn drop(&mut self) {
+        self.session.cancel(self.id);
+    }
 }
 
 pub struct AdmissionSession {
     admission: Arc<UploadAdmission>,
     id: SessionId,
+    grant_sender: mpsc::UnboundedSender<Admitted>,
 }
 
 impl AdmissionSession {
     pub fn request(&self, id: u64, object: ObjectKey, size: u64, priority: bool) -> bool {
+        self.enqueue_upload(id, object, size, priority, self.grant_sender.clone())
+    }
+
+    fn enqueue_upload(
+        &self,
+        id: u64,
+        object: ObjectKey,
+        size: u64,
+        priority: bool,
+        grant_sender: mpsc::UnboundedSender<Admitted>,
+    ) -> bool {
         let session = self.id;
         let mut accepted = false;
         self.admission.apply(|core| {
@@ -185,10 +243,13 @@ impl AdmissionSession {
                 return Vec::new();
             }
             accepted = true;
-            self.admission
-                .enqueued_at
-                .lock()
-                .insert((session, id), Instant::now());
+            self.admission.queue_entries.lock().insert(
+                (session, id),
+                QueuedUpload {
+                    enqueued_at: Instant::now(),
+                    grant_sender,
+                },
+            );
             core.enqueue(Request {
                 session,
                 id,
@@ -202,7 +263,7 @@ impl AdmissionSession {
 
     pub fn cancel(&self, id: u64) {
         let session = self.id;
-        self.admission.enqueued_at.lock().remove(&(session, id));
+        self.admission.queue_entries.lock().remove(&(session, id));
         self.admission.apply(|core| core.cancel(session, id));
     }
 }
@@ -212,7 +273,7 @@ impl Drop for AdmissionSession {
         self.admission.sessions.lock().remove(&self.id);
         let session = self.id;
         self.admission
-            .enqueued_at
+            .queue_entries
             .lock()
             .retain(|(s, _), _| *s != session);
         self.admission.apply(|core| core.remove_session(session));
@@ -327,20 +388,77 @@ mod tests {
         let admission = admission(1);
         let large = gradient_wire::messages::SMALL_UPLOAD_BYTES + 1;
         let _held = admission
-            .admit("test", nar("a"), large, Duration::from_secs(1))
+            .admit("test", "a", nar("a"), large, Duration::from_secs(1))
             .await;
         assert!(
             admission
-                .admit("test", nar("b"), large, Duration::from_millis(50))
+                .admit("test", "a", nar("b"), large, Duration::from_millis(50))
                 .await
                 .is_none()
         );
         assert!(
             admission
-                .admit("test", nar("c"), 1, Duration::from_millis(50))
+                .admit("test", "a", nar("c"), 1, Duration::from_millis(50))
                 .await
                 .is_some()
         );
+    }
+
+    #[tokio::test]
+    async fn many_parallel_uploads_of_one_uploader_leave_every_second_slot_to_a_worker() {
+        let admission = admission(1);
+        let (worker, mut worker_rx) = admission.open_session("worker");
+        worker.request(0, nar("held"), 1, false);
+        let Admitted { permit, .. } = next(&mut worker_rx).await;
+        let mut uploads = futures::stream::FuturesUnordered::new();
+        for upload in 0..20 {
+            let admission = Arc::clone(&admission);
+            uploads.push(async move {
+                let large = gradient_wire::messages::SMALL_UPLOAD_BYTES + 1;
+                let object = nar(&format!("cli{upload}"));
+                admission
+                    .admit("rest", "user", object, large, Duration::from_secs(5))
+                    .await
+            });
+        }
+        assert!(futures::poll!(futures::StreamExt::next(&mut uploads)).is_pending());
+        worker.request(1, nar("first"), 1, false);
+        worker.request(2, nar("second"), 1, false);
+
+        drop(permit);
+        for id in 1..=2 {
+            let upload = futures::StreamExt::next(&mut uploads).await.flatten();
+            assert!(idle(&mut worker_rx));
+            drop(upload.expect("one upload of the user"));
+            let Admitted {
+                id: granted,
+                permit,
+                ..
+            } = next(&mut worker_rx).await;
+            assert_eq!(granted, id);
+            drop(permit);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_upload_that_gave_up_waiting_leaves_no_queue_entry() {
+        let admission = admission(1);
+        let large = gradient_wire::messages::SMALL_UPLOAD_BYTES + 1;
+        let held = admission
+            .admit("rest", "user", nar("a"), large, Duration::from_secs(1))
+            .await
+            .expect("the first upload");
+        assert!(
+            admission
+                .admit("rest", "user", nar("b"), large, Duration::from_millis(20))
+                .await
+                .is_none()
+        );
+        drop(held);
+
+        assert_eq!(admission.in_flight(), 0);
+        assert!(admission.queue_entries.lock().is_empty());
+        assert!(admission.sessions.lock().is_empty());
     }
 
     #[tokio::test]

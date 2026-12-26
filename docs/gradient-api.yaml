@@ -5004,7 +5004,8 @@ paths:
       - caches
       summary: Upload a NAR to a cache
       description: |-
-        Uploads a single NAR (its bytes plus narinfo metadata) to this cache.
+        Upload a single NAR (its bytes and narinfo metadata) to this cache.
+        Send the `narinfo` part before the `nar` part. The server can then check NARs up to 8 MiB in memory without a temporary copy in storage.
         Requires `writeStore`. The server validates the byte length against the
         declared `file_size`, stores the blob and records the cached path.
         Uploads sign the path for this cache. Re-uploading an existing store path
@@ -5255,6 +5256,8 @@ paths:
         The client can set the next offset to that value, resend the chunk when there is no progress and call `POST .../finalize` when `received` is equal to the NAR size.
 
         The chunk with `offset == 0` can start an upload. The API can return 409 when free storage on the cache or instance is under 10 MiB. Only the first chunk is subject to the check, so later chunks of an upload in progress can complete. Calls to `POST .../finalize` compare the declared `file_size` with free storage again.
+
+        The client can send chunks of one NAR in parallel and in any order, and add `client_upload_id`, a client-created UUID for each upload. Pass the same value in `POST .../finalize`. The server can store each offset once, so the client can safely resend chunks. `received` is the total of all stored chunks. The server can check free storage per chunk. Servers that support this respond to `POST .../nars/missing` with `accepts_parallel_chunks: true`.
       operationId: uploadCacheNarChunk
       parameters:
       - name: cache
@@ -5274,6 +5277,12 @@ paths:
           type: integer
           format: int64
           minimum: 0
+      - name: client_upload_id
+        in: query
+        required: false
+        schema:
+          type: string
+          format: uuid
       requestBody:
         content:
           application/octet-stream:
@@ -5307,6 +5316,7 @@ paths:
       description: |-
         Validate a fully staged NAR against the matching narinfo.
         Require a staged byte length of `file_size`.
+        Pass the same `client_upload_id` as in the chunk requests.
         Import the NAR exactly like a single upload.
         Discard the staged upload.
         Require `writeStore`.
@@ -5326,6 +5336,12 @@ paths:
         required: true
         schema:
           type: string
+      - name: client_upload_id
+        in: query
+        required: false
+        schema:
+          type: string
+          format: uuid
       requestBody:
         content:
           application/json:
@@ -5430,6 +5446,48 @@ paths:
                     type: boolean
                   message:
                     $ref: '#/components/schemas/CachedPathPinStateChangeCount'
+        default:
+          $ref: '#/components/responses/Error'
+      security:
+      - bearerAuth: []
+  /api/v1/caches/{cache}/nars/{hash}/verify:
+    post:
+      tags:
+      - caches
+      summary: Verify a chunked NAR upload
+      description: |-
+        Verify the uploaded chunks against the narinfo and store the NAR. Don't add the path to the cache yet. A client can call this request after sending all chunks, while referenced paths still upload. Later `POST .../finalize` calls with the same narinfo only add the path to the cache.
+
+        This request is optional. Servers support it when responses to `POST .../nars/missing` include `accepts_parallel_chunks: true`.
+
+        Requires `writeStore`. Fails with 409 when the declared `file_size` plus 10 MiB is more than the free storage of the cache or the instance.
+      operationId: verifyCacheNarUpload
+      parameters:
+      - name: cache
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: hash
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: client_upload_id
+        in: query
+        required: false
+        schema:
+          type: string
+          format: uuid
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/NarinfoPart'
+        required: true
+      responses:
+        '204':
+          description: NAR checked and stored
         default:
           $ref: '#/components/responses/Error'
       security:
@@ -25413,6 +25471,9 @@ components:
           type: array
           items:
             type: string
+        accepts_parallel_chunks:
+          type: boolean
+          description: The server can accept chunks of one NAR in parallel and in any order for requests that include `client_upload_id`.
     MostBuiltProject:
       type: object
       properties:

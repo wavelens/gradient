@@ -23,6 +23,7 @@ use gradient_types::ids::*;
 use sea_orm::{ActiveModelTrait, IntoActiveModel};
 use sha2::Digest as _;
 use tempfile::TempDir;
+use uuid::Uuid;
 
 const UPLOADED_STORE_PATH_HASH: &str = "0123456789abcdfghijklmnpqrsvwxyz";
 
@@ -115,9 +116,21 @@ fn nar_upload_path(setup: &CacheTestSetup) -> String {
 }
 
 async fn send_nar_chunk(setup: &CacheTestSetup, server: usize, offset: u64, chunk: &[u8]) -> u64 {
+    send_nar_chunk_with_upload_id(setup, server, offset, chunk, None).await
+}
+
+async fn send_nar_chunk_with_upload_id(
+    setup: &CacheTestSetup,
+    server: usize,
+    offset: u64,
+    chunk: &[u8],
+    client_upload_id: Option<Uuid>,
+) -> u64 {
+    let client_upload_id =
+        client_upload_id.map_or(String::new(), |id| format!("&client_upload_id={id}"));
     let response = setup.servers[server]
         .put(&format!(
-            "{}/{UPLOADED_STORE_PATH_HASH}/chunk?offset={offset}",
+            "{}/{UPLOADED_STORE_PATH_HASH}/chunk?offset={offset}{client_upload_id}",
             nar_upload_path(setup)
         ))
         .add_header("authorization", setup.authorization.clone())
@@ -153,9 +166,21 @@ async fn send_finalize_request(
     nar: &[u8],
     compressed: &[u8],
 ) -> TestResponse {
+    send_finalize_request_with_upload_id(setup, server, nar, compressed, None).await
+}
+
+async fn send_finalize_request_with_upload_id(
+    setup: &CacheTestSetup,
+    server: usize,
+    nar: &[u8],
+    compressed: &[u8],
+    client_upload_id: Option<Uuid>,
+) -> TestResponse {
+    let client_upload_id =
+        client_upload_id.map_or(String::new(), |id| format!("?client_upload_id={id}"));
     setup.servers[server]
         .post(&format!(
-            "{}/{UPLOADED_STORE_PATH_HASH}/finalize",
+            "{}/{UPLOADED_STORE_PATH_HASH}/finalize{client_upload_id}",
             nar_upload_path(setup)
         ))
         .add_header("authorization", setup.authorization.clone())
@@ -197,6 +222,32 @@ fn count_chunk_files(dir: &std::path::Path) -> usize {
     files_below(dir).len()
 }
 
+async fn wait_for_chunk_files_removed(dir: &std::path::Path) -> usize {
+    for _ in 0..500 {
+        if count_chunk_files(dir) == 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    count_chunk_files(dir)
+}
+
+async fn send_verify_request_with_upload_id(
+    setup: &CacheTestSetup,
+    server: usize,
+    narinfo: &serde_json::Value,
+    client_upload_id: Uuid,
+) -> TestResponse {
+    setup.servers[server]
+        .post(&format!(
+            "{}/{UPLOADED_STORE_PATH_HASH}/verify?client_upload_id={client_upload_id}",
+            nar_upload_path(setup)
+        ))
+        .add_header("authorization", setup.authorization.clone())
+        .json(narinfo)
+        .await
+}
+
 async fn stop_servers_drop_database(setup: CacheTestSetup) {
     let CacheTestSetup { db, servers, .. } = setup;
     drop(servers);
@@ -219,11 +270,174 @@ async fn chunks_to_separate_instances_store_nar() {
     assert_eq!(
         (
             count_chunked_uploads(&setup).await,
-            count_chunk_files(&setup.nar_dir.path().join("upload-chunks"))
+            wait_for_chunk_files_removed(&setup.nar_dir.path().join("upload-chunks")).await
         ),
         (0, 0),
         "staged rows, chunk objects after finalize"
     );
+    stop_servers_drop_database(setup).await;
+}
+
+#[tokio::test]
+async fn concurrent_out_of_order_chunks_store_one_nar_with_no_chunks_left() {
+    let setup = start_three_servers_with_cache_admin().await;
+    let (nar, compressed) = example_nar_and_zstd_bytes();
+    let (first, rest) = compressed.split_at(compressed.len() / 3);
+    let (second, third) = rest.split_at(rest.len() / 2);
+    let (second_offset, third_offset) = (first.len() as u64, (first.len() + second.len()) as u64);
+    let id = Some(Uuid::now_v7());
+
+    tokio::join!(
+        send_nar_chunk_with_upload_id(&setup, 0, third_offset, third, id),
+        send_nar_chunk_with_upload_id(&setup, 1, 0, first, id),
+        send_nar_chunk_with_upload_id(&setup, 2, second_offset, second, id),
+        send_nar_chunk_with_upload_id(&setup, 1, second_offset, second, id),
+    );
+    let received = send_nar_chunk_with_upload_id(&setup, 0, 0, first, id).await;
+    send_finalize_request_with_upload_id(&setup, 2, &nar, &compressed, id)
+        .await
+        .assert_status(StatusCode::CREATED);
+
+    assert_eq!(received, compressed.len() as u64);
+    assert_eq!(
+        (
+            count_chunked_uploads(&setup).await,
+            wait_for_chunk_files_removed(&setup.nar_dir.path().join("upload-chunks")).await
+        ),
+        (0, 0),
+        "staged rows, chunk objects after finalize"
+    );
+    stop_servers_drop_database(setup).await;
+}
+
+#[tokio::test]
+async fn finalize_after_verify_reads_no_chunk_again() {
+    let setup = start_three_servers_with_cache_admin().await;
+    let (nar, compressed) = example_nar_and_zstd_bytes();
+    let id = Uuid::now_v7();
+
+    send_nar_chunk_with_upload_id(&setup, 0, 0, &compressed, Some(id)).await;
+    send_verify_request_with_upload_id(&setup, 1, &narinfo_of(&nar, &compressed), id)
+        .await
+        .assert_status(StatusCode::NO_CONTENT);
+    std::fs::remove_dir_all(setup.nar_dir.path().join("upload-chunks")).unwrap();
+    send_finalize_request_with_upload_id(&setup, 2, &nar, &compressed, Some(id))
+        .await
+        .assert_status(StatusCode::CREATED);
+
+    assert_eq!(count_chunked_uploads(&setup).await, 0);
+    stop_servers_drop_database(setup).await;
+}
+
+#[tokio::test]
+async fn finalize_checks_the_chunks_again_when_the_verified_result_does_not_apply() {
+    let setup = start_three_servers_with_cache_admin().await;
+    let (nar, compressed) = example_nar_and_zstd_bytes();
+    let chunk_dir = setup.nar_dir.path().join("upload-chunks");
+    let mut other_narinfo = narinfo_of(&nar, &compressed);
+    other_narinfo["store_path"] = format!("/nix/store/{UPLOADED_STORE_PATH_HASH}-other").into();
+    let (renamed, removed) = (Uuid::now_v7(), Uuid::now_v7());
+
+    for (id, narinfo) in [
+        (renamed, other_narinfo),
+        (removed, narinfo_of(&nar, &compressed)),
+    ] {
+        send_nar_chunk_with_upload_id(&setup, 0, 0, &compressed, Some(id)).await;
+        send_verify_request_with_upload_id(&setup, 0, &narinfo, id)
+            .await
+            .assert_status(StatusCode::NO_CONTENT);
+    }
+    for file in files_below(setup.nar_dir.path()) {
+        if !file.starts_with(&chunk_dir) {
+            std::fs::remove_file(file).unwrap();
+        }
+    }
+    std::fs::remove_dir_all(&chunk_dir).unwrap();
+
+    for id in [renamed, removed] {
+        let response =
+            send_finalize_request_with_upload_id(&setup, 0, &nar, &compressed, Some(id)).await;
+        assert!(!response.status_code().is_success(), "{response:?}");
+    }
+    stop_servers_drop_database(setup).await;
+}
+
+#[tokio::test]
+async fn verify_refuses_an_incomplete_or_corrupt_upload_and_stores_nothing() {
+    let setup = start_three_servers_with_cache_admin().await;
+    let (nar, compressed) = example_nar_and_zstd_bytes();
+    let narinfo = narinfo_of(&nar, &compressed);
+    let (incomplete, corrupt) = (Uuid::now_v7(), Uuid::now_v7());
+    let garbage = vec![0u8; compressed.len()];
+
+    send_nar_chunk_with_upload_id(&setup, 0, 0, &compressed[1..], Some(incomplete)).await;
+    send_nar_chunk_with_upload_id(&setup, 0, 0, &garbage, Some(corrupt)).await;
+    for id in [incomplete, corrupt] {
+        send_verify_request_with_upload_id(&setup, 0, &narinfo, id)
+            .await
+            .assert_status(StatusCode::BAD_REQUEST);
+    }
+
+    let chunk_dir = setup.nar_dir.path().join("upload-chunks");
+    assert_eq!(
+        count_chunk_files(setup.nar_dir.path()),
+        count_chunk_files(&chunk_dir)
+    );
+    stop_servers_drop_database(setup).await;
+}
+
+#[tokio::test]
+async fn finalize_refused_until_middle_chunk_sent() {
+    let setup = start_three_servers_with_cache_admin().await;
+    let (nar, compressed) = example_nar_and_zstd_bytes();
+    let (first, second) = compressed.split_at(compressed.len() / 2);
+    let id = Some(Uuid::now_v7());
+
+    send_nar_chunk_with_upload_id(&setup, 0, first.len() as u64, second, id).await;
+    send_finalize_request_with_upload_id(&setup, 0, &nar, &compressed, id)
+        .await
+        .assert_status(StatusCode::BAD_REQUEST);
+    send_nar_chunk_with_upload_id(&setup, 1, 0, first, id).await;
+    send_finalize_request_with_upload_id(&setup, 0, &nar, &compressed, id)
+        .await
+        .assert_status(StatusCode::CREATED);
+    stop_servers_drop_database(setup).await;
+}
+
+#[tokio::test]
+async fn parallel_uploads_with_different_client_upload_ids_are_isolated() {
+    let setup = start_three_servers_with_cache_admin().await;
+    let (nar, compressed) = example_nar_and_zstd_bytes();
+    let (valid, other) = (Some(Uuid::now_v7()), Some(Uuid::now_v7()));
+
+    send_nar_chunk_with_upload_id(&setup, 0, 0, &compressed, valid).await;
+    send_nar_chunk_with_upload_id(&setup, 0, 0, b"other bytes", other).await;
+    send_nar_chunk(&setup, 0, 0, b"no upload id").await;
+    send_finalize_request_with_upload_id(&setup, 1, &nar, &compressed, valid)
+        .await
+        .assert_status(StatusCode::CREATED);
+
+    assert_eq!(count_chunked_uploads(&setup).await, 2);
+    stop_servers_drop_database(setup).await;
+}
+
+#[tokio::test]
+async fn one_request_nar_upload_stores_without_temp_object() {
+    let setup = start_three_servers_with_cache_admin().await;
+    let (nar, compressed) = example_nar_and_zstd_bytes();
+    std::fs::write(setup.nar_dir.path().join("upload-chunks"), b"no directory").unwrap();
+
+    let narinfo = Part::text(narinfo_of(&nar, &compressed).to_string());
+    setup.servers[0]
+        .post(&nar_upload_path(&setup))
+        .add_header("authorization", setup.authorization.clone())
+        .multipart(
+            MultipartForm::new()
+                .add_part("narinfo", narinfo)
+                .add_part("nar", Part::bytes(compressed.clone())),
+        )
+        .await
+        .assert_status(StatusCode::CREATED);
     stop_servers_drop_database(setup).await;
 }
 
@@ -335,11 +549,11 @@ async fn a_finalize_request_that_fails_on_the_server_can_be_repeated() {
     let setup = start_three_servers_with_cache_admin().await;
     let (nar, compressed) = example_nar_and_zstd_bytes();
     send_nar_chunk(&setup, 0, 0, &compressed).await;
-    let temporary_uploads = setup.nar_dir.path().join("nar-uploads");
-    std::fs::write(&temporary_uploads, b"no directory").unwrap();
+    let stored_nars = setup.nar_dir.path().join("nars");
+    std::fs::write(&stored_nars, b"no directory").unwrap();
 
     let failed = send_finalize_request(&setup, 0, &nar, &compressed).await;
-    std::fs::remove_file(&temporary_uploads).unwrap();
+    std::fs::remove_file(&stored_nars).unwrap();
 
     assert_eq!(failed.status_code(), StatusCode::INTERNAL_SERVER_ERROR);
     finalize_nar_upload_on_server(&setup, 1, &nar, &compressed).await;

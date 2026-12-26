@@ -342,7 +342,6 @@ async fn place(
                         client_original_store_path,
                         &temporary_nar_storage_key,
                         meta,
-                        std::future::ready(()),
                     )
                     .await
                 }
@@ -590,7 +589,6 @@ async fn commit_worker_upload_to_store_path(
     store_path: &str,
     temporary_nar_storage_key: &str,
     meta: &NarUploadMetadata,
-    after_verification_future: impl Future<Output = ()>,
 ) -> Result<ServerComputedNarAndCompressedFileHashesAndSizes, UploadOutcome> {
     db.storage
         .nar_storage
@@ -598,7 +596,6 @@ async fn commit_worker_upload_to_store_path(
             hash,
             temporary_nar_storage_key,
             &borrow_client_claimed_nar_upload_fields(store_path, meta),
-            after_verification_future,
         )
         .await
         .map_err(upload_outcome_for_nar_verification_error)
@@ -628,13 +625,16 @@ async fn complete_and_verify_multipart_nar_upload_if_no_other_content_for_path(
             ));
         }
     };
-    if let Err(e) = nar_storage
+    let completed = match nar_storage
         .complete_multipart(temporary_nar_storage_key, receipt)
         .await
     {
-        super::abort_upload_and_delete_record(db, temporary_nar_storage_key, upload_id).await;
-        return Err(retry(format!("completing the multipart upload: {e:#}")));
-    }
+        Ok(completed) => completed,
+        Err(e) => {
+            super::abort_upload_and_delete_record(db, temporary_nar_storage_key, upload_id).await;
+            return Err(retry(format!("completing the multipart upload: {e:#}")));
+        }
+    };
     if let Err(error) = gradient_db::open_multipart_upload_queries::delete_multipart_upload_record(
         &db.worker_db,
         temporary_nar_storage_key,
@@ -643,15 +643,14 @@ async fn complete_and_verify_multipart_nar_upload_if_no_other_content_for_path(
     {
         warn!(key = temporary_nar_storage_key, %error, "multipart upload record delete failed");
     }
-    commit_worker_upload_to_store_path(
-        db,
-        hash,
-        store_path,
-        temporary_nar_storage_key,
-        meta,
-        std::future::ready(()),
-    )
-    .await
+    nar_storage
+        .verify_temp_nar_and_move_to_final_storage_key(
+            hash,
+            &completed,
+            &borrow_client_claimed_nar_upload_fields(store_path, meta),
+        )
+        .await
+        .map_err(upload_outcome_for_nar_verification_error)
 }
 
 async fn place_eval_cache(
@@ -1396,21 +1395,16 @@ mod tests {
         let UploadMetadata::Nar(meta) = metadata else {
             unreachable!()
         };
-        let swapped = zstd::encode_all(&b"evil"[..], 3).unwrap();
         let key = format!("nar-uploads/{hash}-1.nar.zst");
         let file = put_temporary_upload(&state, &key, &compressed).await;
+        let mut upload_still_open = std::fs::OpenOptions::new().write(true).open(&file).unwrap();
 
         let store_path = format!("/nix/store/{hash}-swapped");
-        let verified = commit_worker_upload_to_store_path(
-            &state.db(),
-            &hash,
-            &store_path,
-            &key,
-            &meta,
-            async { tokio::fs::write(&file, &swapped).await.unwrap() },
-        )
-        .await
-        .unwrap_or_else(|outcome| panic!("{outcome:?}"));
+        let verified =
+            commit_worker_upload_to_store_path(&state.db(), &hash, &store_path, &key, &meta)
+                .await
+                .unwrap_or_else(|outcome| panic!("{outcome:?}"));
+        std::io::Write::write_all(&mut upload_still_open, b"evil").unwrap();
 
         let variant_key =
             verified.object_storage_key_for_store_path_hash_and_compressed_file_sha256(&hash);
@@ -1420,17 +1414,7 @@ mod tests {
             compressed,
             "verified bytes at the variant key"
         );
-        let mut directories = vec![state.nar_storage.local_base().unwrap().to_path_buf()];
-        while let Some(directory) = directories.pop() {
-            for entry in std::fs::read_dir(directory).unwrap() {
-                let path = entry.unwrap().path();
-                if path.is_dir() {
-                    directories.push(path);
-                } else if path != file {
-                    assert_ne!(std::fs::read(&path).unwrap(), swapped, "{path:?}");
-                }
-            }
-        }
+        assert!(!file.exists());
     }
 
     #[tokio::test]

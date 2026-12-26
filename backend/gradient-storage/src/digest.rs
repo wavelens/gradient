@@ -5,7 +5,7 @@
  */
 
 use crate::nar_reader::nar_reader_from_zstd;
-use gradient_util::nix_hash::{NIX32_CHARS, is_nix32_hash, normalize_nar_hash};
+use gradient_util::nix_hash::{is_nix32_char, is_nix32_hash, normalize_nar_hash};
 use gradient_wire::constants::NAR_ZSTD_LEVEL;
 use gradient_wire::content_addressed_store_path_from_name_address_references::path_for;
 use gradient_wire::nar_content_address::ContentAddressHasher;
@@ -85,6 +85,18 @@ pub struct ClientClaimedNarUploadHashesAndSizes<'a> {
         Option<UploadedStorePathAndContentAddress<'a>>,
 }
 
+impl ClientClaimedNarUploadHashesAndSizes<'_> {
+    pub(crate) fn object_storage_key_from_claimed_sha256(
+        &self,
+        hash: &str,
+    ) -> Result<String, VerifyError> {
+        let file_hash = normalize_client_hash_or_reject_if_not_sha256(self.file_hash)?;
+        Ok(storage_key_from_store_path_and_file_hashes(
+            hash, &file_hash,
+        ))
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct UploadedStorePathAndContentAddress<'a> {
     pub store_path: &'a str,
@@ -117,8 +129,8 @@ impl UploadedStorePathAndContentAddress<'_> {
     }
 }
 
-/// Only this module can create a value. The presence of a value is proof that the server read all bytes itself.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Only this module and a saved verification of a chunked upload can create a value. The presence of a value is proof that the server read all bytes itself.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ServerComputedNarAndCompressedFileHashesAndSizes {
     file_hash: String,
     file_size: u64,
@@ -152,12 +164,13 @@ impl ServerComputedNarAndCompressedFileHashesAndSizes {
         &self,
         hash: &str,
     ) -> String {
-        let file_sha256 = self
-            .file_hash
-            .strip_prefix("sha256:")
-            .unwrap_or(&self.file_hash);
-        format!("{hash}-{file_sha256}")
+        storage_key_from_store_path_and_file_hashes(hash, &self.file_hash)
     }
+}
+
+fn storage_key_from_store_path_and_file_hashes(hash: &str, file_hash: &str) -> String {
+    let file_sha256 = file_hash.strip_prefix("sha256:").unwrap_or(file_hash);
+    format!("{hash}-{file_sha256}")
 }
 
 pub fn compress_nar_and_compute_hashes_and_sizes(
@@ -185,12 +198,22 @@ pub fn compress_nar_and_compute_hashes_and_sizes(
 }
 
 #[cfg(feature = "testing")]
+fn run_without_runtime<F: Future<Output: Send> + Send>(future: F) -> F::Output {
+    std::thread::scope(|threads| {
+        threads
+            .spawn(|| futures::executor::block_on(future))
+            .join()
+            .expect("the future does not panic")
+    })
+}
+
+#[cfg(feature = "testing")]
 pub fn compress_nar_bytes_and_verify_stream(
     nar: &[u8],
 ) -> ServerComputedNarAndCompressedFileHashesAndSizes {
     let compressed =
         zstd::encode_all(nar, 0).expect("zstd compression of the in-memory byte slice");
-    futures::executor::block_on(
+    run_without_runtime(
         verify_server_hashes_and_sizes_for_in_memory_nar_and_compressed_bytes(
             nar,
             &compressed,
@@ -210,7 +233,7 @@ pub fn compress_nar_bytes_as_two_zstd_frames_and_verify_hashes_and_sizes(
         zstd::encode_all(head, 0).expect("zstd compression of the in-memory byte slice");
     compressed
         .extend(zstd::encode_all(tail, 0).expect("zstd compression of the in-memory byte slice"));
-    futures::executor::block_on(
+    run_without_runtime(
         verify_server_hashes_and_sizes_for_in_memory_nar_and_compressed_bytes(
             nar,
             &compressed,
@@ -294,7 +317,7 @@ impl<R: AsyncRead + Unpin> AsyncRead for Sha256AndByteCountReaderWithClaimedSize
 
 const NIX32_HASH_PART_CHARACTER_LENGTH: usize = 32;
 
-/// The last 31 bytes of the previous chunk stay in a buffer. The scanner can find hash parts that span two chunks this way. There is one nix32 alphabet check per byte. One set lookup per complete 32-byte window.
+/// The last 31 bytes of the previous chunk stay in the buffer, so the scanner can also find hash parts that span two chunks. The scanner can check each 32-byte window in reverse, starting at its last byte. The first byte outside the nix32 alphabet is the signal for the scanner to skip every window that contains it, so most bytes can go unread.
 struct NarReferenceHashPartScanner<'a> {
     claimed: Vec<(&'a str, [u8; NIX32_HASH_PART_CHARACTER_LENGTH])>,
     unseen: HashSet<[u8; NIX32_HASH_PART_CHARACTER_LENGTH]>,
@@ -348,19 +371,20 @@ impl<'a> NarReferenceHashPartScanner<'a> {
     }
 
     fn remove_hash_parts_found_in_bytes_from_unseen_claimed_references(&mut self, bytes: &[u8]) {
-        let mut nix32_run = 0;
-        for (end, byte) in bytes.iter().enumerate() {
-            nix32_run = if NIX32_CHARS.contains(byte) {
-                nix32_run + 1
-            } else {
-                0
-            };
-            if nix32_run >= NIX32_HASH_PART_CHARACTER_LENGTH {
-                let window = &bytes[end + 1 - NIX32_HASH_PART_CHARACTER_LENGTH..=end];
-                if let Ok(window) = <[u8; NIX32_HASH_PART_CHARACTER_LENGTH]>::try_from(window) {
-                    self.unseen.remove(&window);
-                }
+        let mut start = 0;
+        while let Some(window) = bytes.get(start..start + NIX32_HASH_PART_CHARACTER_LENGTH) {
+            if let Some(outside_alphabet) = window.iter().rposition(|byte| !is_nix32_char(*byte)) {
+                start += outside_alphabet + 1;
+                continue;
             }
+            let nix32_run = bytes[start..]
+                .split(|byte| !is_nix32_char(*byte))
+                .next()
+                .unwrap_or_default();
+            for hash_part in nix32_run.windows(NIX32_HASH_PART_CHARACTER_LENGTH) {
+                self.unseen.remove(hash_part);
+            }
+            start += nix32_run.len();
         }
     }
 
@@ -567,6 +591,7 @@ pub async fn verify_zstd_nar_stream_sha256_and_sizes_against_claims<R: AsyncRead
             });
         }
         verifier.feed(&buf[..n]);
+        tokio::task::yield_now().await;
     }
 
     let compressed = decoder.into_inner().into_inner();

@@ -723,6 +723,7 @@ pub(crate) fn cache_upload_api(limits: &BodyLimits) -> OpenApiRouter<Arc<ServerS
                     routes!(caches::upload::nar_chunk),
                     NAR_UPLOAD_CHUNK_LIMIT,
                 ))
+                .routes(routes!(caches::upload::nar_verify))
                 .routes(routes!(caches::upload::nar_finalize))
                 .routes(routes!(caches::nars::find_missing_nars)),
         ),

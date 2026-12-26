@@ -19,8 +19,8 @@ use crate::nix_store::{
 use crate::timed::{OpGuard, TimedStore, watch_stream};
 use anyhow::{Context, Result};
 use bytes::{Bytes, BytesMut};
-use futures::StreamExt as _;
 use futures::stream::BoxStream;
+use futures::{StreamExt as _, TryStreamExt as _};
 use gradient_types::NarStoreKind;
 use gradient_types::ids::{CacheId, ProjectId};
 use gradient_util::nix_hash::normalize_nar_hash;
@@ -37,6 +37,7 @@ use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
 use tokio::io::{AsyncBufRead, AsyncRead, AsyncReadExt as _, AsyncSeekExt as _, BufReader};
+use tokio::sync::mpsc;
 
 #[derive(Clone, Copy, Debug)]
 pub struct S3Timeouts {
@@ -58,11 +59,16 @@ impl Default for S3Timeouts {
 const OBJECT_STORAGE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
 const TEMPORARY_NAR_UPLOADS: &str = "nar-uploads";
 const S3_COPY_OBJECT_MAX_SIZE_BYTES: u64 = 5 * 1024 * 1024 * 1024;
+pub const MAX_IN_MEMORY_COMPRESSED_NAR_BYTES: u64 = 8 * 1024 * 1024;
+const UPLOAD_PART_SIZE: usize = 8 * 1024 * 1024;
+const CONCURRENT_PART_UPLOADS: usize = 4;
+const CONCURRENT_BATCH_WRITES: usize = 32;
 const S3_HTTP2_STREAM_WINDOW_BYTES: u32 = 16 * 1024 * 1024;
 const S3_HTTP2_CONNECTION_WINDOW_BYTES: u32 = 1024 * 1024 * 1024;
 
-/// A temporary NAR object that only the server can write. Clients never get a link to that key.
-/// The server verifies the bytes there. Those bytes then move to the final key.
+/// A temporary NAR object that the client can no longer modify: either the server alone wrote it, or
+/// the client's multipart upload finished. The server can validate the bytes at that location and
+/// then move them to the final key.
 #[derive(Debug)]
 pub struct ServerWrittenTemporaryNarKey(Path);
 
@@ -158,6 +164,75 @@ async fn write_temp_file_sync_and_rename(
         let _ = tokio::fs::remove_file(&temporary).await;
     }
     written.context("write the object file")
+}
+
+async fn read_upload_part<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Bytes> {
+    let mut part = Vec::with_capacity(UPLOAD_PART_SIZE);
+    reader
+        .take(UPLOAD_PART_SIZE as u64)
+        .read_to_end(&mut part)
+        .await
+        .context("read the object while streaming to storage")?;
+    Ok(part.into())
+}
+
+async fn upload_reader_parts<R: AsyncRead + Unpin>(
+    upload: &mut dyn MultipartUpload,
+    first_part: Bytes,
+    mut reader: R,
+    parts_to_check: Option<mpsc::Sender<Bytes>>,
+) -> Result<u64> {
+    let mut written = 0;
+    let mut part = first_part;
+    let mut parts = tokio::task::JoinSet::new();
+    loop {
+        let last = part.len() < UPLOAD_PART_SIZE;
+        if !part.is_empty() {
+            written += part.len() as u64;
+            parts.spawn(upload.put_part(part.clone().into()));
+            if let Some(parts_to_check) = &parts_to_check
+                && parts_to_check.send(part).await.is_err()
+            {
+                return Ok(written);
+            }
+        }
+        let max_open = if last { 0 } else { CONCURRENT_PART_UPLOADS };
+        while parts.len() > max_open {
+            let finished = tokio::time::timeout(WRITE_STALL_TIMEOUT, parts.join_next())
+                .await
+                .context("multipart upload made no progress")?;
+            if let Some(part) = finished {
+                part.context("multipart upload task")?
+                    .context("upload a part")?;
+            }
+        }
+        if last {
+            return Ok(written);
+        }
+        part = read_upload_part(&mut reader).await?;
+    }
+}
+
+async fn complete_multipart_with_timeout(upload: &mut dyn MultipartUpload) -> Result<()> {
+    bounded(
+        upload.complete(),
+        WRITE_STALL_TIMEOUT,
+        "finish multipart upload",
+    )
+    .await
+    .map(drop)
+}
+
+async fn abort_multipart_log_failure(upload: &mut dyn MultipartUpload, object: &Path) {
+    let aborted = bounded(
+        upload.abort(),
+        OBJECT_STORAGE_TIMEOUT,
+        "abort multipart upload",
+    )
+    .await;
+    if let Err(e) = aborted {
+        tracing::debug!(error = format!("{e:#}"), object = %object, "multipart upload not aborted");
+    }
 }
 
 #[derive(Clone)]
@@ -411,12 +486,11 @@ impl NarStore {
         bounded(head, OBJECT_STORAGE_TIMEOUT, "head object").await
     }
 
-    pub(crate) async fn put_object(&self, path: Path, data: Vec<u8>) -> Result<()> {
-        let budget = single_write_budget(data.len());
+    pub(crate) async fn put_object(&self, path: Path, data: impl Into<PutPayload>) -> Result<()> {
+        let data = data.into();
+        let budget = single_write_budget(data.content_length());
         bounded(
-            self.object_or_host
-                .file_store()
-                .put(&path, PutPayload::from(data)),
+            self.object_or_host.file_store().put(&path, data),
             budget,
             "Failed to upload object",
         )
@@ -621,70 +695,104 @@ impl NarStore {
     pub(crate) async fn put_reader_at<R: AsyncRead + Unpin + Send>(
         &self,
         object: Path,
-        reader: R,
+        mut reader: R,
     ) -> Result<u64> {
-        let mut upload = self
-            .object_or_host
-            .file_store()
-            .put_multipart(&object)
+        let first_part = read_upload_part(&mut reader).await?;
+        let mut next_byte = Vec::with_capacity(1);
+        (&mut reader)
+            .take(1)
+            .read_to_end(&mut next_byte)
             .await
-            .context("initiate multipart upload")?;
-        let uploaded = Self::upload_multipart_stream(upload.as_mut(), reader).await;
-        if uploaded.is_err()
-            && let Err(e) = bounded(
-                upload.abort(),
-                OBJECT_STORAGE_TIMEOUT,
-                "abort multipart upload",
-            )
-            .await
-        {
-            tracing::debug!(error = format!("{e:#}"), object = %object, "multipart upload not aborted");
+            .context("read the object while streaming to storage")?;
+        if next_byte.is_empty() {
+            let size = first_part.len() as u64;
+            self.put_object(object, first_part).await?;
+            return Ok(size);
+        }
+        let mut upload = self.start_multipart_upload(&object).await?;
+        let rest = std::io::Cursor::new(next_byte).chain(reader);
+        let uploaded = async {
+            let size = upload_reader_parts(upload.as_mut(), first_part, rest, None).await?;
+            complete_multipart_with_timeout(upload.as_mut()).await?;
+            Ok(size)
+        }
+        .await;
+        if uploaded.is_err() {
+            abort_multipart_log_failure(upload.as_mut(), &object).await;
         }
         uploaded
     }
 
-    async fn upload_multipart_stream<R: AsyncRead + Unpin + Send>(
-        upload: &mut dyn MultipartUpload,
-        mut reader: R,
-    ) -> Result<u64> {
-        const PART_SIZE: usize = 8 * 1024 * 1024;
-        const MAX_INFLIGHT_PARTS: usize = 2;
-
-        let mut written = 0;
-        let mut parts = tokio::task::JoinSet::new();
-        loop {
-            let mut part = Vec::with_capacity(PART_SIZE);
-            (&mut reader)
-                .take(PART_SIZE as u64)
-                .read_to_end(&mut part)
-                .await
-                .context("read the object while streaming to storage")?;
-            let last = part.len() < PART_SIZE;
-            if !part.is_empty() {
-                written += part.len() as u64;
-                parts.spawn(upload.put_part(part.into()));
-            }
-            let max_open = if last { 0 } else { MAX_INFLIGHT_PARTS };
-            while parts.len() > max_open {
-                let finished = tokio::time::timeout(WRITE_STALL_TIMEOUT, parts.join_next())
-                    .await
-                    .context("multipart upload made no progress")?;
-                if let Some(part) = finished {
-                    part.context("multipart upload task")?
-                        .context("upload a part")?;
-                }
-            }
-            if last {
-                break;
-            }
-        }
+    async fn start_multipart_upload(&self, object: &Path) -> Result<Box<dyn MultipartUpload>> {
         bounded(
-            upload.complete(),
-            WRITE_STALL_TIMEOUT,
-            "finish multipart upload",
+            self.object_or_host.file_store().put_multipart(object),
+            OBJECT_STORAGE_TIMEOUT,
+            "initiate multipart upload",
         )
-        .await?;
-        Ok(written)
+        .await
+    }
+
+    pub async fn store_verified_zstd_nar<R: AsyncRead + Unpin + Send>(
+        &self,
+        hash: &str,
+        mut compressed: R,
+        claimed: &ClientClaimedNarUploadHashesAndSizes<'_>,
+    ) -> std::result::Result<ServerComputedNarAndCompressedFileHashesAndSizes, VerifyError> {
+        let key = claimed.object_storage_key_from_claimed_sha256(hash)?;
+        let object = self.object_path(&key);
+        let verified = if claimed.file_size <= MAX_IN_MEMORY_COMPRESSED_NAR_BYTES {
+            let mut bytes = Vec::new();
+            (&mut compressed)
+                .take(claimed.file_size + 1)
+                .read_to_end(&mut bytes)
+                .await
+                .context("read the uploaded NAR")?;
+            let verified =
+                verify_zstd_nar_stream_sha256_and_sizes_against_claims(bytes.as_slice(), claimed)
+                    .await?;
+            self.put_object(object, bytes).await?;
+            verified
+        } else {
+            self.upload_checked_multipart(&object, compressed, claimed)
+                .await?
+        };
+        self.hot.invalidate(&key);
+        Ok(verified)
+    }
+
+    async fn upload_checked_multipart<R: AsyncRead + Unpin + Send>(
+        &self,
+        object: &Path,
+        mut compressed: R,
+        claimed: &ClientClaimedNarUploadHashesAndSizes<'_>,
+    ) -> std::result::Result<ServerComputedNarAndCompressedFileHashesAndSizes, VerifyError> {
+        let first_part = read_upload_part(&mut compressed).await?;
+        let mut upload = self.start_multipart_upload(object).await?;
+        let (parts_to_check, mut parts) = mpsc::channel(1);
+        let parts = futures::stream::poll_fn(move |cx| parts.poll_recv(cx));
+        let (uploaded, checked) = tokio::join!(
+            upload_reader_parts(
+                upload.as_mut(),
+                first_part,
+                compressed,
+                Some(parts_to_check)
+            ),
+            verify_zstd_nar_stream_sha256_and_sizes_against_claims(
+                tokio_util::io::StreamReader::new(parts.map(Ok::<Bytes, std::io::Error>)),
+                claimed,
+            ),
+        );
+        let stored = async {
+            uploaded?;
+            let verified = checked?;
+            complete_multipart_with_timeout(upload.as_mut()).await?;
+            Ok(verified)
+        }
+        .await;
+        if stored.is_err() {
+            abort_multipart_log_failure(upload.as_mut(), object).await;
+        }
+        stored
     }
 
     pub async fn get(&self, hash: &str) -> Result<Option<Vec<u8>>> {
@@ -721,11 +829,11 @@ impl NarStore {
 
     pub async fn write_batch_and_sync(&self, objects: Vec<(String, Bytes)>) -> Result<()> {
         let Some(base) = self.object_or_host.local_base() else {
-            for (key, data) in objects {
-                self.put_object(self.object_path(&key), data.to_vec())
-                    .await?;
-            }
-            return Ok(());
+            return futures::stream::iter(objects)
+                .map(|(key, data)| self.put_object(self.object_path(&key), data))
+                .buffer_unordered(CONCURRENT_BATCH_WRITES)
+                .try_collect()
+                .await;
         };
         let destinations: Vec<(PathBuf, Bytes)> = objects
             .into_iter()
@@ -834,33 +942,6 @@ impl NarStore {
         Ok((ServerWrittenTemporaryNarKey(upload), size))
     }
 
-    async fn move_client_upload_to_server_temporary_key(
-        &self,
-        hash: &str,
-        client_temporary_nar_storage_key: &str,
-        claimed_file_size: u64,
-    ) -> std::result::Result<ServerWrittenTemporaryNarKey, VerifyError> {
-        let client_upload = Path::from(client_temporary_nar_storage_key);
-        let size = self
-            .head_object(&client_upload)
-            .await?
-            .ok_or(VerifyError::Missing)?
-            .size;
-        if size > claimed_file_size {
-            return Err(VerifyError::CompressedUploadExceedsClaimedFileSize {
-                limit: claimed_file_size,
-            });
-        }
-        let upload = self.temporary_upload_object_path_for_store_path_hash(hash);
-        self.move_storage_object_to_key(&client_upload, &upload, size)
-            .await
-            .map_err(|e| match e.downcast_ref::<object_store::Error>() {
-                Some(object_store::Error::NotFound { .. }) => VerifyError::Missing,
-                _ => VerifyError::from(e),
-            })?;
-        Ok(ServerWrittenTemporaryNarKey(upload))
-    }
-
     async fn move_storage_object_to_key(&self, from: &Path, to: &Path, size: u64) -> Result<()> {
         // An S3 copy request can copy objects up to 5 GiB. Larger objects move through a stream.
         if self.object_or_host.s3_signer().is_some() && size > S3_COPY_OBJECT_MAX_SIZE_BYTES {
@@ -924,52 +1005,78 @@ impl NarStore {
         hash: &str,
         client_temporary_nar_storage_key: &str,
         claimed: &ClientClaimedNarUploadHashesAndSizes<'_>,
-        before_final_move: impl Future<Output = ()>,
     ) -> std::result::Result<ServerComputedNarAndCompressedFileHashesAndSizes, VerifyError> {
-        let temporary = match self
-            .move_client_upload_to_server_temporary_key(
-                hash,
-                client_temporary_nar_storage_key,
-                claimed.file_size,
-            )
-            .await
-        {
-            Ok(temporary) => temporary,
-            Err(e) => {
-                if let Err(e) = self
-                    .delete_temporary_nar_upload(client_temporary_nar_storage_key)
+        let client_object = Path::from(client_temporary_nar_storage_key);
+        let stored = async {
+            if claimed.file_size > MAX_IN_MEMORY_COMPRESSED_NAR_BYTES {
+                let temporary = ServerWrittenTemporaryNarKey(
+                    self.temporary_upload_object_path_for_store_path_hash(hash),
+                );
+                self.move_storage_object_to_key(&client_object, &temporary.0, claimed.file_size)
                     .await
-                {
-                    tracing::warn!(%hash, error = %e, "Failed to delete temporary NAR upload");
-                }
-                return Err(e);
+                    .map_err(|error| match error.downcast_ref() {
+                        Some(object_store::Error::NotFound { .. }) => VerifyError::Missing,
+                        _ => error.into(),
+                    })?;
+                return self
+                    .verify_temp_nar_and_move_to_final_storage_key(hash, &temporary, claimed)
+                    .await;
             }
-        };
-        let checked = match self
-            .read_uploaded_nar_at_temporary_key_and_check_client_hash_and_sizes(&temporary, claimed)
-            .await
-        {
-            Ok(verified) => {
-                let key = verified
-                    .object_storage_key_for_store_path_hash_and_compressed_file_sha256(hash);
-                self.exists(&key)
-                    .await
-                    .map(|stored| (verified, stored))
-                    .map_err(VerifyError::Store)
+            let (size, stream) = self
+                .get_stream_object(&client_object, None)
+                .await?
+                .ok_or(VerifyError::Missing)?;
+            if size > claimed.file_size {
+                return Err(VerifyError::CompressedUploadExceedsClaimedFileSize {
+                    limit: claimed.file_size,
+                });
             }
-            Err(e) => Err(e),
-        };
-        if let Ok((verified, false)) = &checked {
-            before_final_move.await;
-            self.move_verified_upload_to_final_storage_key(hash, &temporary, verified)
-                .await?;
-            return checked.map(|(verified, _)| verified);
+            let reader = tokio_util::io::StreamReader::new(stream.map_err(std::io::Error::other));
+            self.store_verified_zstd_nar(hash, reader, claimed).await
         }
+        .await;
+        if stored.is_err() || claimed.file_size <= MAX_IN_MEMORY_COMPRESSED_NAR_BYTES {
+            self.delete_temporary_upload_ignoring_failure(hash, client_temporary_nar_storage_key)
+                .await;
+        }
+        stored
+    }
 
-        if let Err(e) = self.delete_temporary_nar_upload(temporary.as_str()).await {
+    pub async fn verify_temp_nar_and_move_to_final_storage_key(
+        &self,
+        hash: &str,
+        temporary: &ServerWrittenTemporaryNarKey,
+        claimed: &ClientClaimedNarUploadHashesAndSizes<'_>,
+    ) -> std::result::Result<ServerComputedNarAndCompressedFileHashesAndSizes, VerifyError> {
+        let stored = async {
+            let verified = self
+                .read_uploaded_nar_at_temporary_key_and_check_client_hash_and_sizes(
+                    temporary, claimed,
+                )
+                .await?;
+            self.move_verified_upload_to_final_storage_key(hash, temporary, &verified)
+                .await?;
+            Ok(verified)
+        }
+        .await;
+        if stored.is_err() {
+            self.delete_temporary_upload_ignoring_failure(hash, temporary.as_str())
+                .await;
+        }
+        stored
+    }
+
+    async fn delete_temporary_upload_ignoring_failure(
+        &self,
+        hash: &str,
+        temporary_nar_storage_key: &str,
+    ) {
+        if let Err(e) = self
+            .delete_temporary_nar_upload(temporary_nar_storage_key)
+            .await
+        {
             tracing::warn!(%hash, error = %e, "Failed to delete temporary NAR upload");
         }
-        checked.map(|(verified, _)| verified)
     }
 
     pub async fn delete_temporary_nar_upload(&self, temporary_nar_storage_key: &str) -> Result<()> {
@@ -1015,13 +1122,14 @@ impl NarStore {
         &self,
         temporary_nar_storage_key: &str,
         receipt: &gradient_wire::types::CompletedMultipart,
-    ) -> Result<()> {
+    ) -> Result<ServerWrittenTemporaryNarKey> {
+        let completed = Path::from(temporary_nar_storage_key);
         let s3 = self
             .object_or_host
             .s3_signer()
             .context("multipart upload reported to a store without S3")?;
-        crate::multipart::complete(s3, &STATS, &Path::from(temporary_nar_storage_key), receipt)
-            .await
+        crate::multipart::complete(s3, &STATS, &completed, receipt).await?;
+        Ok(ServerWrittenTemporaryNarKey(completed))
     }
 
     pub async fn abort_multipart(
@@ -1547,7 +1655,6 @@ impl NarStore {
 mod tests {
     use super::*;
     use crate::eval_cache_segment::{eval_cache_segment_key, parse_new_layout_cache_segment_key};
-    use futures::TryStreamExt as _;
     use tempfile::TempDir;
 
     fn directory_syncs() -> usize {
@@ -1974,23 +2081,17 @@ mod tests {
         ] {
             request
                 .respond_with(ResponseTemplate::new(status).set_body_string(body))
-                .expect(1)
+                .expect(1..=2)
                 .mount(&server)
                 .await;
         }
-        let store = NarStore::s3(
-            "bucket",
-            "us-east-1",
-            Some(&server.uri()),
-            Some("key"),
-            Some("secret"),
-            "",
-            false,
-            S3Timeouts::default(),
-        )
-        .unwrap();
+        let store = s3_store(&server.uri());
 
-        let error = store.put_reader("streamed", &b"nar"[..]).await.unwrap_err();
+        let two_parts = vec![0; UPLOAD_PART_SIZE + 1];
+        let error = store
+            .put_reader("streamed", &two_parts[..])
+            .await
+            .unwrap_err();
 
         assert!(format!("{error:#}").contains("upload a part"), "{error:#}");
     }
@@ -2240,11 +2341,273 @@ mod tests {
     #[tokio::test]
     async fn reading_missing_temporary_upload_returns_missing_error() {
         let (_d, store) = local_store();
-        let err = store
-            .move_client_upload_to_server_temporary_key("ab12cd", "nar-uploads/absent.nar.zst", 10)
+        for nar in [
+            CompressedNar::of(b"never uploaded".to_vec()),
+            CompressedNar::with_compressed_size_above_one_part(),
+        ] {
+            let err = store
+                .commit_client_upload_to_final_storage_key(
+                    "ab12cd",
+                    "nar-uploads/absent.nar.zst",
+                    &nar.claimed(),
+                )
+                .await
+                .unwrap_err();
+            assert!(matches!(err, VerifyError::Missing), "{err:?}");
+        }
+    }
+
+    struct CompressedNar {
+        nar: Vec<u8>,
+        compressed: Vec<u8>,
+        file_hash: String,
+        nar_hash: String,
+    }
+
+    impl CompressedNar {
+        fn of(nar: Vec<u8>) -> Self {
+            let compressed = zstd::encode_all(&nar[..], 1).unwrap();
+            Self {
+                file_hash: crate::digest::file_hash_sri(&compressed),
+                nar_hash: crate::digest::file_hash_sri(&nar),
+                nar,
+                compressed,
+            }
+        }
+
+        fn with_compressed_size_above_one_part() -> Self {
+            let blocks = (0_u32..(20 * 1024 * 1024 / 32)).flat_map(|block| {
+                harmonia_utils_hash::Sha256::digest(block.to_le_bytes())
+                    .digest_bytes()
+                    .to_vec()
+            });
+            let nar = Self::of(blocks.collect());
+            assert!(nar.compressed.len() > 2 * UPLOAD_PART_SIZE);
+            nar
+        }
+
+        fn claimed(&self) -> ClientClaimedNarUploadHashesAndSizes<'_> {
+            ClientClaimedNarUploadHashesAndSizes {
+                file_hash: &self.file_hash,
+                file_size: self.compressed.len() as u64,
+                nar_hash: &self.nar_hash,
+                nar_size: self.nar.len() as u64,
+                claimed_store_path_references: &[],
+                uploaded_nar_with_stated_content_address_to_check: None,
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_verified_nar_of_any_size_is_stored_under_its_final_key() {
+        let (_d, store) = local_store();
+        for nar in [
+            CompressedNar::of(b"small".to_vec()),
+            CompressedNar::with_compressed_size_above_one_part(),
+        ] {
+            for _ in 0..2 {
+                let verified = store
+                    .store_verified_zstd_nar("ab12cd", &nar.compressed[..], &nar.claimed())
+                    .await
+                    .unwrap();
+
+                let key = verified
+                    .object_storage_key_for_store_path_hash_and_compressed_file_sha256("ab12cd");
+                assert!(store.get(&key).await.unwrap().unwrap() == nar.compressed);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_nar_that_differs_from_its_claims_is_not_stored() {
+        for nar in [
+            CompressedNar::of(b"small".to_vec()),
+            CompressedNar::with_compressed_size_above_one_part(),
+        ] {
+            let (_d, store) = local_store();
+            let mut longer = nar.compressed.clone();
+            longer.push(0);
+            let shorter = &nar.compressed[..nar.compressed.len() - 1];
+            let wrong_nar_hash = ClientClaimedNarUploadHashesAndSizes {
+                nar_hash: &nar.file_hash,
+                ..nar.claimed()
+            };
+            for (upload, claimed) in [
+                (&longer[..], nar.claimed()),
+                (shorter, nar.claimed()),
+                (&nar.compressed[..], wrong_nar_hash),
+            ] {
+                let error = store
+                    .store_verified_zstd_nar("ab12cd", upload, &claimed)
+                    .await
+                    .unwrap_err();
+                assert!(error.is_caused_by_uploader(), "{error:?}");
+            }
+            assert_eq!(store.list_shard("ab").await.unwrap(), Vec::new());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_read_of_an_upload_is_not_the_fault_of_the_uploader() {
+        let (_d, store) = local_store();
+        for nar in [
+            CompressedNar::of(b"small".to_vec()),
+            CompressedNar::with_compressed_size_above_one_part(),
+        ] {
+            let half = Bytes::copy_from_slice(&nar.compressed[..nar.compressed.len() / 2]);
+            let interrupted = futures::stream::iter([
+                Ok(half),
+                Err(std::io::Error::other("the storage connection ended")),
+            ]);
+
+            let error = store
+                .store_verified_zstd_nar(
+                    "ab12cd",
+                    tokio_util::io::StreamReader::new(interrupted),
+                    &nar.claimed(),
+                )
+                .await
+                .unwrap_err();
+
+            assert!(!error.is_caused_by_uploader(), "{error:?}");
+            assert_eq!(store.list_shard("ab").await.unwrap(), Vec::new());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_completed_multipart_upload_of_a_client_is_verified_and_moved() {
+        let (_d, store) = local_store();
+        let nar = CompressedNar::of(b"multipart".to_vec());
+        let upload = Path::from("nar-uploads/ab12cd-1.nar.zst");
+        store
+            .put_object(upload.clone(), nar.compressed.clone())
             .await
-            .unwrap_err();
-        assert!(matches!(err, VerifyError::Missing));
+            .unwrap();
+
+        let verified = store
+            .verify_temp_nar_and_move_to_final_storage_key(
+                "ab12cd",
+                &ServerWrittenTemporaryNarKey(upload.clone()),
+                &nar.claimed(),
+            )
+            .await
+            .unwrap();
+
+        let key =
+            verified.object_storage_key_for_store_path_hash_and_compressed_file_sha256("ab12cd");
+        assert_eq!(store.get(&key).await.unwrap().unwrap(), nar.compressed);
+        assert!(store.get_object(&upload).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn a_worker_nar_of_any_size_moves_from_the_presigned_link_to_its_final_key() {
+        for nar in [
+            CompressedNar::of(b"small".to_vec()),
+            CompressedNar::with_compressed_size_above_one_part(),
+        ] {
+            let (dir, store) = local_store();
+            let upload = Path::from("nar-uploads/ab12cd-1.nar.zst");
+            store
+                .put_object(upload.clone(), nar.compressed.clone())
+                .await
+                .unwrap();
+
+            let verified = store
+                .commit_client_upload_to_final_storage_key(
+                    "ab12cd",
+                    upload.as_ref(),
+                    &nar.claimed(),
+                )
+                .await
+                .unwrap();
+
+            let key = verified
+                .object_storage_key_for_store_path_hash_and_compressed_file_sha256("ab12cd");
+            assert!(store.get(&key).await.unwrap().unwrap() == nar.compressed);
+            let left: Vec<_> = std::fs::read_dir(dir.path().join("nar-uploads"))
+                .unwrap()
+                .collect();
+            assert!(left.is_empty(), "{left:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_large_worker_nar_reaches_its_final_key_without_an_upload_by_the_server() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let nar = CompressedNar::with_compressed_size_above_one_part();
+        let copied = "<CopyObjectResult><ETag>\"1\"</ETag></CopyObjectResult>";
+        let deleted = "<DeleteResult><Deleted><Key>nar</Key></Deleted></DeleteResult>";
+        for (verb, response) in [
+            ("PUT", ResponseTemplate::new(200).set_body_string(copied)),
+            ("POST", ResponseTemplate::new(200).set_body_string(deleted)),
+            (
+                "GET",
+                ResponseTemplate::new(200)
+                    .insert_header("ETag", "\"1\"")
+                    .insert_header("Last-Modified", "Thu, 01 Jan 2026 00:00:00 GMT")
+                    .set_body_bytes(nar.compressed.clone()),
+            ),
+        ] {
+            Mock::given(method(verb))
+                .respond_with(response)
+                .mount(&server)
+                .await;
+        }
+
+        s3_store(&server.uri())
+            .commit_client_upload_to_final_storage_key(
+                "ab12cd",
+                "nar-uploads/ab12cd-1.nar.zst",
+                &nar.claimed(),
+            )
+            .await
+            .unwrap();
+
+        let requests = server.received_requests().await.unwrap();
+        let uploads = requests.iter().filter(|request| request.method == "PUT");
+        assert_eq!(
+            uploads.map(|copy| copy.body.len()).collect::<Vec<_>>(),
+            [0, 0]
+        );
+        assert_eq!(requests.len(), 5);
+    }
+
+    #[tokio::test]
+    async fn a_small_nar_needs_one_request_to_s3() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("PUT"))
+            .respond_with(ResponseTemplate::new(200).insert_header("ETag", "\"1\""))
+            .mount(&server)
+            .await;
+        let store = s3_store(&server.uri());
+        let nar = CompressedNar::of(b"small".to_vec());
+
+        store
+            .store_verified_zstd_nar("ab12cd", &nar.compressed[..], &nar.claimed())
+            .await
+            .unwrap();
+
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
+
+    fn s3_store(endpoint: &str) -> NarStore {
+        NarStore::s3(
+            "bucket",
+            "us-east-1",
+            Some(endpoint),
+            Some("key"),
+            Some("secret"),
+            "",
+            false,
+            S3Timeouts::default(),
+        )
+        .unwrap()
     }
 
     #[tokio::test]
@@ -2252,23 +2615,12 @@ mod tests {
         let (_d, store) = local_store();
         let nar = b"read back me".to_vec();
         let compressed = zstd::encode_all(&nar[..], 3).unwrap();
-        let client_upload = store.temporary_upload_object_path_for_store_path_hash("ab12cd");
-        store
-            .put_object(client_upload.clone(), compressed.clone())
-            .await
-            .unwrap();
         let file_hash = crate::digest::file_hash_sri(&compressed);
         let nar_hash = crate::digest::file_hash_sri(&nar);
-
-        let temporary = store
-            .move_client_upload_to_server_temporary_key(
-                "ab12cd",
-                client_upload.as_ref(),
-                compressed.len() as u64,
-            )
+        let (temporary, _) = store
+            .stream_reader_to_temporary_upload("ab12cd", &compressed[..])
             .await
             .unwrap();
-        assert!(store.get_object(&client_upload).await.unwrap().is_none());
         let verified = store
             .read_uploaded_nar_at_temporary_key_and_check_client_hash_and_sizes(
                 &temporary,

@@ -12,7 +12,7 @@ use base64::Engine as _;
 
 pub const NIX32_CHARS: &[u8] = b"0123456789abcdfghijklmnpqrsvwxyz";
 
-const NIX32_BYTE_VALUES: [u8; 256] = {
+static NIX32_BYTE_VALUES: [u8; 256] = {
     let mut values = [u8::MAX; 256];
     let mut digit: u8 = 0;
     while (digit as usize) < NIX32_CHARS.len() {
@@ -22,10 +22,12 @@ const NIX32_BYTE_VALUES: [u8; 256] = {
     values
 };
 
+pub fn is_nix32_char(byte: u8) -> bool {
+    NIX32_BYTE_VALUES[usize::from(byte)] != u8::MAX
+}
+
 pub fn is_nix32_hash(s: &str) -> bool {
-    s.len() == 32
-        && s.bytes()
-            .all(|b| NIX32_BYTE_VALUES[usize::from(b)] != u8::MAX)
+    s.len() == 32 && s.bytes().all(is_nix32_char)
 }
 
 pub fn nix32_encode(bytes: &[u8]) -> String {

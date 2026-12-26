@@ -116,6 +116,14 @@ impl WorkCaller {
         }
     }
 
+    pub(crate) fn sender_id(&self) -> String {
+        match self {
+            Self::User(user) => user.id.to_string(),
+            Self::ApiKey(key) => key.to_string(),
+            Self::Job(job) => job.job.to_string(),
+        }
+    }
+
     pub fn job_id(&self) -> Option<ExecJobId> {
         match self {
             Self::Job(job) => Some(job.job),

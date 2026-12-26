@@ -2191,6 +2191,7 @@ export interface MissingNarsRequest {
 
 export interface MissingNarsResponse {
   missing: string[];
+  accepts_parallel_chunks?: boolean;
 }
 
 export interface MostBuiltProject {

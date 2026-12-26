@@ -137,7 +137,13 @@ pub async fn post_dispatch(
         .iter()
         .map(|entry| u64::try_from(entry.size).unwrap_or_default())
         .sum();
-    let permit = admit(&state.config, &state.memory.upload_admission, source_size).await?;
+    let permit = admit(
+        &state.config,
+        &state.memory.upload_admission,
+        &sender,
+        source_size,
+    )
+    .await?;
     let staging = TempDir::new().context("create staging dir")?;
     materialise_staging(
         &state.nar_storage,

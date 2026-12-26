@@ -490,7 +490,10 @@ pub async fn find_missing_nars(
         .filter(|(_, stored)| !served.contains_key(stored))
         .map(|(hash, _)| hash)
         .collect();
-    Ok(ok_json(MissingNarsResponse { missing }))
+    Ok(ok_json(MissingNarsResponse {
+        missing,
+        accepts_parallel_chunks: true,
+    }))
 }
 
 #[utoipa::path(

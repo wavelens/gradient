@@ -162,4 +162,5 @@ include-operation-id = [
   "putBuildRequestSourceChunk",
   "uploadCacheNar",
   "uploadCacheNarChunk",
+  "verifyCacheNarUpload",
 ]

@@ -5,9 +5,10 @@
  */
 
 use crate::nar::NarStore;
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, ensure};
 
 use futures::{StreamExt as _, TryStreamExt as _};
+use object_store::ObjectStoreExt as _;
 use object_store::path::Path;
 use std::collections::HashSet;
 use std::time::{Duration, SystemTime};
@@ -15,6 +16,9 @@ use tokio::io::AsyncRead;
 use uuid::Uuid;
 
 const TEMPORARY_UPLOAD_CHUNKS: &str = "upload-chunks";
+const CHUNK_READ_SIZE: usize = 8 * 1024 * 1024;
+const CONCURRENT_CHUNK_READS: usize = 6;
+const CONCURRENT_CHUNK_DELETIONS: usize = 16;
 
 impl NarStore {
     fn upload_chunks_prefix(&self) -> Path {
@@ -43,22 +47,33 @@ impl NarStore {
     pub fn stream_chunks(
         &self,
         upload_try_id: Uuid,
-        chunk_ids: Vec<Uuid>,
+        chunks_with_sizes: Vec<(Uuid, u64)>,
     ) -> impl AsyncRead + Send + Unpin + 'static {
         let store = self.clone();
-        let chunks = futures::stream::iter(chunk_ids)
-            .then(move |chunk_id| {
+        let ranges = chunks_with_sizes.into_iter().flat_map(|(chunk_id, size)| {
+            (0..size)
+                .step_by(CHUNK_READ_SIZE)
+                .map(move |start| (chunk_id, start..size.min(start + CHUNK_READ_SIZE as u64)))
+        });
+        let chunks = futures::stream::iter(ranges)
+            .map(move |(chunk_id, range)| {
                 let store = store.clone();
                 async move {
                     let path = store.upload_chunk_path(upload_try_id, chunk_id);
-                    store
-                        .get_stream_object(&path, None)
-                        .await?
-                        .map(|(_, stream)| stream)
-                        .ok_or_else(|| anyhow!("upload chunk {chunk_id} is missing"))
+                    let expected_size = range.end - range.start;
+                    let bytes = store
+                        .inner()
+                        .get_range(&path, range)
+                        .await
+                        .with_context(|| format!("read upload chunk {chunk_id}"))?;
+                    ensure!(
+                        bytes.len() as u64 == expected_size,
+                        "upload chunk {chunk_id} is shorter than its recorded size"
+                    );
+                    Ok(bytes)
                 }
             })
-            .try_flatten()
+            .buffered(CONCURRENT_CHUNK_READS)
             .map_err(std::io::Error::other);
         tokio_util::io::StreamReader::new(Box::pin(chunks))
     }
@@ -68,12 +83,18 @@ impl NarStore {
             "{}{TEMPORARY_UPLOAD_CHUNKS}/{upload_try_id}",
             self.prefix()
         ));
-        let mut listing = self.inner().list(Some(&prefix));
-        while let Some(item) = listing.next().await {
-            let meta = item.context("list upload chunks")?;
-            self.delete_object(&meta.location).await?;
-        }
-        Ok(())
+        self.inner()
+            .list(Some(&prefix))
+            .map(|item| item.context("list upload chunks"))
+            .try_for_each_concurrent(CONCURRENT_CHUNK_DELETIONS, async |meta| {
+                self.delete_object(&meta.location).await
+            })
+            .await
+    }
+
+    pub async fn delete_upload_chunk(&self, upload_try_id: Uuid, chunk_id: Uuid) -> Result<()> {
+        self.delete_object(&self.upload_chunk_path(upload_try_id, chunk_id))
+            .await
     }
 
     pub async fn delete_old_chunks_without_live_try(
@@ -125,7 +146,7 @@ mod tests {
 
         let mut read = String::new();
         store
-            .stream_chunks(upload_try_id, vec![first, second])
+            .stream_chunks(upload_try_id, vec![(first, 6), (second, 5)])
             .read_to_string(&mut read)
             .await
             .unwrap();
@@ -135,7 +156,7 @@ mod tests {
         let mut missing = Vec::new();
         assert!(
             store
-                .stream_chunks(upload_try_id, vec![first])
+                .stream_chunks(upload_try_id, vec![(first, 6)])
                 .read_to_end(&mut missing)
                 .await
                 .is_err()
@@ -165,7 +186,7 @@ mod tests {
         assert_eq!((fresh, removed), (0, 1));
         let mut read = Vec::new();
         store
-            .stream_chunks(live, vec![kept])
+            .stream_chunks(live, vec![(kept, 4)])
             .read_to_end(&mut read)
             .await
             .unwrap();

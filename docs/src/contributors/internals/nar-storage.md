@@ -39,6 +39,10 @@ ${baseDir}/nars/<2 chars>/<rest>.nar.zst
 | Passthrough (local storage) | Every upload streams through the server. At commit time, the server checks length and SHA-256, then moves the file in with `adopt_file`. |
 | REST upload (`nix copy`) | Uploads go through server staging into a temporary object. Hash and size checks follow. Next is the move to the storage key through `move_verified_upload_to_final_storage_key`. |
 
+- **Chunks:** Chunked REST uploads (`gradient cache upload`) send 8 MiB chunks in parallel and in any order. Each chunk is a temporary object in S3. The server can read all chunks in order, verify the NAR, and write the storage key in one multipart upload in the same pass. The upload can only complete once all checks pass. The `chunked_uploads` table can store one offset per chunk.
+- **Verify:** A client can send a verify request before the finalize request. The server can then read the NAR once, check both hashes and scan for references. The finalize request can use the saved results while the narinfo and chunks stay the same.
+- **Order:** A client can upload all referenced paths, then send the finalize request. The verify request doesn't wait. Closure NARs can upload in parallel.
+
 ### Stored Contents per Path
 
 Stored paths keep one `cached_path` row per stored content. Storage keys are unique per row. Non-reproducible builds sometimes generate different bytes for one input-addressed path.
