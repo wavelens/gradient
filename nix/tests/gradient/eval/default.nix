@@ -16,16 +16,15 @@
     builder = "59ef7e61-22d3-49d3-b0d0-5529b84334ac";
   };
 
-  workerModule = capabilities: { pkgs, ... }: {
+  workerModule = capabilities: {
     imports = [ ../../../modules/gradient-worker ];
 
-    nix = {
-      package = pkgs.gradient-nix;
-      settings.experimental-features = [ "dynamic-derivations" "impure-derivations" ];
-    };
+    nix.settings.experimental-features = [ "dynamic-derivations" "impure-derivations" ];
+
     services.gradient.worker = {
       enable = true;
       inherit capabilities;
+      build.metrics = true;
     };
   };
 

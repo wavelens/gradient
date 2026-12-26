@@ -65,6 +65,7 @@ let
       gradient.worker = {
         enable = true;
         system.features = workerFeatures.${name};
+        build.metrics = true;
         capabilities = {
           eval = true;
           build = true;

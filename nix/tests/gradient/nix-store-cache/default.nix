@@ -28,6 +28,7 @@
 
     services.gradient.worker = {
       enable = true;
+      build.metrics = true;
       capabilities = {
         eval = true;
         build = true;

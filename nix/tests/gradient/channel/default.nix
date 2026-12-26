@@ -89,7 +89,10 @@ in {
             superuser = true;
           };
 
-          worker.enable = true;
+          worker = {
+            enable = true;
+            build.metrics = true;
+          };
         };
       };
     };
