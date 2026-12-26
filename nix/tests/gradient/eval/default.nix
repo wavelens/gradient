@@ -4,27 +4,140 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-{ pkgs, ... }: {
+{ pkgs, ... }: let
+  inherit (pkgs) lib;
+  inherit (pkgs.stdenv.hostPlatform) system;
+
+  derivationsFlake = pkgs.replaceVars ./flake_repository_derivations.nix { inherit system; };
+
+  workerToken = "C9ve6tvVONhtbRzFks56HQlYQotlRmXel/5NFLk/HjbSFGc+IZjCGfxegW2NKpY5";
+  workerIds = {
+    machine = "89df999c-3918-4a6c-a14b-03120681d2aa";
+    builder = "59ef7e61-22d3-49d3-b0d0-5529b84334ac";
+  };
+
+  workerModule = capabilities: { pkgs, ... }: {
+    imports = [ ../../../modules/gradient-worker ];
+
+    nix = {
+      package = pkgs.gradient-nix;
+      settings.experimental-features = [ "dynamic-derivations" "impure-derivations" ];
+    };
+    services.gradient.worker = {
+      enable = true;
+      inherit capabilities;
+    };
+  };
+
+  topo = import ../../harness/topologies/direct.nix {
+    inherit lib;
+    token = workerToken;
+    workers = {
+      machine = {
+        id = workerIds.machine;
+        module = workerModule { eval = true; build = false; };
+      };
+      builder = {
+        id = workerIds.builder;
+        module = workerModule { eval = false; build = true; };
+      };
+    };
+  };
+in
+assert import ../../harness/contract.nix { inherit lib; topology = topo; workers = workerIds; };
+{
   value = pkgs.testers.runNixOSTest ({ pkgs, lib, ... }: {
     name = "gradient-eval";
     globalTimeout = 1800;
 
-    nodes.machine = { pkgs, lib, ... }: {
+    defaults = {
       networking.firewall.enable = false;
       documentation.enable = false;
+      nix.settings.substituters = lib.mkForce [ ];
       virtualisation = {
         cores = 2;
         memorySize = 2048;
         writableStore = true;
       };
+    };
 
-      nix.settings = {
-        experimental-features = [ "nix-command" "flakes" ];
-        substituters = lib.mkForce [ ];
-        max-jobs = 0;
+    nodes = {
+      machine = { pkgs, ... }: {
+        imports = [ topo.nodes.machine ];
+        nix.settings.max-jobs = 0;
+        environment.systemPackages = [ pkgs.git ];
       };
 
-      environment.systemPackages = with pkgs; [ git ];
+      inherit (topo.nodes) builder;
+
+      server = { pkgs, ... }: {
+        imports = [ ../../../modules/gradient.nix ../../harness/server-secrets.nix ];
+
+        environment = {
+          systemPackages = [ pkgs.curl ];
+          etc."gradient/secrets/worker_token".text = workerToken;
+        };
+
+        services = {
+          postgresql.package = pkgs.postgresql_19;
+
+          gradient = {
+            enable = true;
+            domain = "server";
+            useTls = false;
+            frontend.enable = false;
+            postgres.enable = true;
+            proto.public = true;
+            log.level.default = "debug";
+            outbound.allowedNonPublicNetworkTargets = [ "server" ];
+
+            state = {
+              users.admin = {
+                email = "admin@example.com";
+                password_file = "/etc/gradient/secrets/admin_password";
+                superuser = true;
+              };
+
+              projects.project = {
+                private_key_file = "/etc/gradient/secrets/project_ssh_key";
+                created_by = "admin";
+              };
+
+              tasks.derivations = {
+                project = "project";
+                repository = "git://server/derivations";
+                created_by = "admin";
+                triggers = [{
+                  type = "polling";
+                  active = false;
+                  config.interval_secs = 3600;
+                }];
+              };
+
+              caches.main = {
+                signing_key_file = "/etc/gradient/secrets/main_cache_key";
+                projects = [ "project" ];
+                created_by = "admin";
+              };
+
+              workers = lib.mapAttrs (_: id: {
+                worker_id = id;
+                projects = [ "project" ];
+                token_file = "/etc/gradient/secrets/worker_token";
+                created_by = "admin";
+              }) topo.upstreamPeers;
+            };
+          };
+
+          gitDaemon = {
+            enable = true;
+            basePath = "/var/lib/git";
+            exportAll = true;
+          };
+        };
+
+        systemd.tmpfiles.rules = [ "d /var/lib/git 0755 git git" ];
+      };
     };
 
     testScript = { nodes, ... }:
@@ -172,8 +285,11 @@
       probe = revision[0]["items"][0]["drv_path"]
       assert probe.endswith(f"-revision-{commit[:7]}.drv"), f"self.shortRev is lost: {probe}"
       assert revision[1]["fingerprint"] != revision[2]["fingerprint"], f"two commits share one eval cache: {revision}"
-
-      banner("Eval test PASSED")
-      '';
+      GIT = "${git}"
+      DERIVATIONS_FLAKE = "${derivationsFlake}"
+      ''
+      + import ../../harness/prelude.nix { inherit lib; topology = topo; }
+      + builtins.readFile ../standalone/checks.py
+      + builtins.readFile ./test.py;
   });
 }
