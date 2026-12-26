@@ -20,6 +20,7 @@ pub mod ids;
 pub mod index_and_display_names;
 pub mod member_role_and_invitation_rest_types;
 pub mod membership_invitations;
+pub mod nix_cache;
 pub mod notices;
 pub mod permissions;
 pub mod projects;
