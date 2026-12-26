@@ -60,6 +60,10 @@ The sections for each release cover only the work that admins do after an upgrad
 
 - Gradient can now evaluate, build and cache derivations with `outputHashMode = "git"`. The modules for workers on NixOS and nix-darwin enable the experimental Nix feature `git-hashing` for this. Enable the feature by hand on workers without the module.
 
+### Content Addresses on Uploads
+
+- Uploads from `gradient cache upload` now include the content address of store paths. Upgrade the server before the CLI. Old servers reject uploads of store paths with a content address, such as source files or `.drv` files.
+
 ### Worker Failures
 
 - **Full disks:** Workers with less than 2 GiB of free disk space don't accept new jobs. The board worker page can display "disk full". Older workers continue to run and report no free disk space.
