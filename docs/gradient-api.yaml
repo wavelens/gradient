@@ -25839,14 +25839,14 @@ components:
           type: array
           items:
             type: string
-        Sig:
-          type: array
-          items:
-            type: string
         Deriver:
           type:
           - string
           - 'null'
+        Sig:
+          type: array
+          items:
+            type: string
         CA:
           type:
           - string

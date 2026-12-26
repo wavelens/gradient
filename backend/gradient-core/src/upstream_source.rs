@@ -13,6 +13,7 @@ use bytes::Bytes;
 use chrono::{NaiveDateTime, TimeDelta};
 use futures::StreamExt as _;
 use futures::stream::BoxStream;
+use gradient_api_types::nix_cache::from_str_lenient;
 use gradient_db::caches::upstream::{UpstreamEndpoint, store_want_mass_query};
 use gradient_entity::cache_upstream::{
     CacheUpstreamKind, Model as MCacheUpstream, UpstreamCredentialScheme,
@@ -20,6 +21,7 @@ use gradient_entity::cache_upstream::{
 use gradient_entity::project_cache::CacheSubscriptionMode;
 use gradient_sources::SourceError;
 use gradient_types::ids::CacheUpstreamId;
+use gradient_types::{GradientCacheInfo, NixCacheInfo};
 use gradient_util::error_cause_chain_formatting::error_chain;
 use gradient_util::http::{
     HttpClientForUserSuppliedUrls, HttpProtocolSelection, HttpUpstreamCredential,
@@ -457,10 +459,11 @@ pub async fn fetch_gradient_url(
     let body = read_response_body_with_limit(response, UPSTREAM_NIX_CACHE_INFO_PROBE_MAX_BYTES)
         .await
         .ok()?;
-    String::from_utf8_lossy(&body)
-        .lines()
-        .find_map(|line| line.strip_prefix("GradientUrl:"))
-        .and_then(|url| url.trim().parse().ok())
+    from_str_lenient::<GradientCacheInfo>(&String::from_utf8_lossy(&body))
+        .ok()?
+        .gradient_url
+        .parse()
+        .ok()
 }
 
 async fn fetch_cache_info(
@@ -484,32 +487,12 @@ async fn fetch_cache_info(
     let body = read_response_body_with_limit(response, UPSTREAM_NIX_CACHE_INFO_PROBE_MAX_BYTES)
         .await
         .map_err(|e| (Some(status.as_u16()), error_chain(&e)))?;
-    NixCacheInfo::parse_nix_cache_info(&String::from_utf8_lossy(&body)).ok_or_else(|| {
+    from_str_lenient(&String::from_utf8_lossy(&body)).map_err(|error| {
         (
             Some(status.as_u16()),
-            "nix-cache-info has no StoreDir; not a binary cache".into(),
+            format!("Invalid `nix-cache-info`. Not a binary cache: {error}"),
         )
     })
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NixCacheInfo {
-    pub store_dir: String,
-    pub want_mass_query: bool,
-}
-
-impl NixCacheInfo {
-    pub fn parse_nix_cache_info(body: &str) -> Option<Self> {
-        let field = |name: &str| {
-            body.lines()
-                .find_map(|line| line.strip_prefix(name)?.strip_prefix(':'))
-                .map(str::trim)
-        };
-        Some(Self {
-            store_dir: field("StoreDir")?.to_owned(),
-            want_mass_query: field("WantMassQuery") == Some("1"),
-        })
-    }
 }
 
 pub async fn refresh_stale_upstream_cache_info<C: ConnectionTrait>(
@@ -833,23 +816,17 @@ mod tests {
 
     #[test]
     fn want_mass_query_one_is_parsed_and_zero_or_missing_is_false() {
-        assert!(
-            NixCacheInfo::parse_nix_cache_info(
-                "StoreDir: /nix/store\nWantMassQuery: 1\nPriority: 40\n"
-            )
-            .unwrap()
-            .want_mass_query
-        );
-        assert!(
-            !NixCacheInfo::parse_nix_cache_info("StoreDir: /nix/store\nWantMassQuery: 0\n")
-                .unwrap()
-                .want_mass_query
-        );
-        assert!(
-            !NixCacheInfo::parse_nix_cache_info("StoreDir: /nix/store\n")
-                .unwrap()
-                .want_mass_query
-        );
+        for (body, want_mass_query) in [
+            (
+                "StoreDir: /nix/store\nWantMassQuery: 1\nPriority: 40\n",
+                true,
+            ),
+            ("StoreDir: /nix/store\nWantMassQuery: 0\n", false),
+            ("StoreDir: /nix/store\n", false),
+        ] {
+            let info: NixCacheInfo = from_str_lenient(body).unwrap();
+            assert_eq!(info.want_mass_query, want_mass_query, "{body}");
+        }
     }
 
     #[tokio::test]
