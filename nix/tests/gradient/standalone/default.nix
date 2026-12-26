@@ -16,7 +16,7 @@ in {
 
       virtualisation = { cores = 4; memorySize = 4096; diskSize = 8192; writableStore = true; };
       nix.settings.substituters = lib.mkForce [ ];
-      environment.systemPackages = [ pkgs.curl pkgs.git ];
+      environment.systemPackages = [ pkgs.curl pkgs.git pkgs.gradient-cli ];
 
       services = {
         gitDaemon = { enable = true; basePath = "/srv/git"; exportAll = true; };

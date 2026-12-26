@@ -23,6 +23,25 @@ token = login(machine, BASE, password)
 eval_id = create_personal_project(machine, BASE, token, "git://localhost/personal")
 wait_for_green_evaluation(machine, BASE, token, eval_id)
 assert_imported_derivation_built(machine, BASE, token, eval_id)
+assert_git_package_built_and_cached(machine, BASE, token, eval_id)
+
+
+def verify_git_cache_upload():
+    machine.succeed(f"gradient config Server {BASE} && gradient config AuthToken {token}")
+    nix = "nix --extra-experimental-features 'nix-command git-hashing'"
+    store_path = machine.succeed(
+        "mkdir -p /tmp/source/empty && echo uploaded > /tmp/source/file "
+        f"&& {nix} store add --mode git --hash-algo sha1 /tmp/source"
+    ).strip()
+    machine.succeed(f"gradient cache upload main {store_path}")
+    store_hash = store_path.removeprefix("/nix/store/").split("-")[0]
+    machine.wait_until_succeeds(
+        f"curl -sf -u ':{token}' {BASE}/cache/main/{store_hash}.narinfo "
+        f"| grep -xF 'StorePath: {store_path}'",
+        timeout=timedelta(seconds=120))
+
+
+verify_git_cache_upload()
 
 machine.succeed("systemctl restart gradient-standalone-secrets.service")
 assert machine.succeed("cat /var/lib/gradient-standalone/admin-password").strip() == password, \

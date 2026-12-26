@@ -21,9 +21,18 @@
         builder = "/bin/sh";
         args = [ "-c" "echo '\"imported\"' > $out" ];
       };
+      git-hashed = builtins.derivation {
+        name = "git-hashed";
+        system = "@system@";
+        builder = "/bin/sh";
+        args = [ "-c" "echo git > $out" ];
+        outputHashMode = "git";
+        outputHashAlgo = "sha1";
+        outputHash = "5664e303b5dc2e9ef8e14a0845d9486ec1920afd";
+      };
     in {
-      inherit base left right;
-      top = mk "top" [ left right ];
+      inherit base left right git-hashed;
+      top = mk "top" [ left right git-hashed ];
       imported = mk (import ifd) [ base ];
     };
   };

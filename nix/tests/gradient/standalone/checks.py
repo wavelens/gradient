@@ -70,3 +70,14 @@ def assert_imported_derivation_built(machine, base, token, eval_id):
     assert imports[0]["ifd"] and imports[0]["build_status"] == "Completed", imports[0]
     imported = next(ep for attr, ep in by_attr.items() if attr.endswith(".imported"))
     assert not imported["ifd"] and imported["build_status"] == "Completed", imported
+
+
+def assert_git_package_built_and_cached(machine, base, token, eval_id):
+    page = api(machine, base, "GET",
+               f"tasks/personal/packages/entry-points?evaluation_id={eval_id}&limit=100", token)
+    package = next(ep for ep in page["entry_points"] if ep["eval"].endswith(".git-hashed"))
+    assert package["build_status"] == "Completed", package
+    machine.wait_until_succeeds(
+        f"curl -sf -u ':{token}' {base}/cache/main/s3x2cvrhzya72f6gm97h4vw7aq9dksiq.narinfo "
+        "| grep -xF 'CA: fixed:git:sha1:zl595hbf93cla22aw7w9wbnwnl1y6r2n'",
+        timeout=timedelta(seconds=120))
