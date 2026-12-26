@@ -1340,7 +1340,7 @@ dependencies = [
 [[package]]
 name = "harmonia-file-core"
 version = "3.3.0"
-source = "git+https://github.com/nix-community/harmonia.git#d6ce9ddb4f433ac84e18b25c27f355ccbfb4d6ca"
+source = "git+https://github.com/DerDennisOP/harmonia.git?branch=build-resource-usage#fbc3c9e50c474db72cf40f13cec7283f4c964cdd"
 dependencies = [
  "serde",
  "serde_json",
@@ -1350,7 +1350,7 @@ dependencies = [
 [[package]]
 name = "harmonia-file-nar"
 version = "3.3.0"
-source = "git+https://github.com/nix-community/harmonia.git#d6ce9ddb4f433ac84e18b25c27f355ccbfb4d6ca"
+source = "git+https://github.com/DerDennisOP/harmonia.git?branch=build-resource-usage#fbc3c9e50c474db72cf40f13cec7283f4c964cdd"
 dependencies = [
  "bstr",
  "bytes",
@@ -1360,7 +1360,7 @@ dependencies = [
  "futures-util",
  "harmonia-file-core",
  "harmonia-utils-io",
- "nix 0.31.3",
+ "nix 0.32.0",
  "pin-project-lite",
  "serde",
  "serde_json",
@@ -1374,7 +1374,7 @@ dependencies = [
 [[package]]
 name = "harmonia-protocol"
 version = "3.3.0"
-source = "git+https://github.com/nix-community/harmonia.git#d6ce9ddb4f433ac84e18b25c27f355ccbfb4d6ca"
+source = "git+https://github.com/DerDennisOP/harmonia.git?branch=build-resource-usage#fbc3c9e50c474db72cf40f13cec7283f4c964cdd"
 dependencies = [
  "async-stream",
  "bstr",
@@ -1408,7 +1408,7 @@ dependencies = [
 [[package]]
 name = "harmonia-protocol-derive"
 version = "3.3.0"
-source = "git+https://github.com/nix-community/harmonia.git#d6ce9ddb4f433ac84e18b25c27f355ccbfb4d6ca"
+source = "git+https://github.com/DerDennisOP/harmonia.git?branch=build-resource-usage#fbc3c9e50c474db72cf40f13cec7283f4c964cdd"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -1418,7 +1418,7 @@ dependencies = [
 [[package]]
 name = "harmonia-store-aterm"
 version = "0.0.0-alpha.0"
-source = "git+https://github.com/nix-community/harmonia.git#d6ce9ddb4f433ac84e18b25c27f355ccbfb4d6ca"
+source = "git+https://github.com/DerDennisOP/harmonia.git?branch=build-resource-usage#fbc3c9e50c474db72cf40f13cec7283f4c964cdd"
 dependencies = [
  "bytes",
  "harmonia-store-content-address",
@@ -1434,7 +1434,7 @@ dependencies = [
 [[package]]
 name = "harmonia-store-build-result"
 version = "3.3.0"
-source = "git+https://github.com/nix-community/harmonia.git#d6ce9ddb4f433ac84e18b25c27f355ccbfb4d6ca"
+source = "git+https://github.com/DerDennisOP/harmonia.git?branch=build-resource-usage#fbc3c9e50c474db72cf40f13cec7283f4c964cdd"
 dependencies = [
  "harmonia-store-derivation",
  "num_enum",
@@ -1445,7 +1445,7 @@ dependencies = [
 [[package]]
 name = "harmonia-store-content-address"
 version = "3.3.0"
-source = "git+https://github.com/nix-community/harmonia.git#d6ce9ddb4f433ac84e18b25c27f355ccbfb4d6ca"
+source = "git+https://github.com/DerDennisOP/harmonia.git?branch=build-resource-usage#fbc3c9e50c474db72cf40f13cec7283f4c964cdd"
 dependencies = [
  "derive_more",
  "harmonia-store-path",
@@ -1457,7 +1457,7 @@ dependencies = [
 [[package]]
 name = "harmonia-store-derivation"
 version = "0.0.0-alpha.0"
-source = "git+https://github.com/nix-community/harmonia.git#d6ce9ddb4f433ac84e18b25c27f355ccbfb4d6ca"
+source = "git+https://github.com/DerDennisOP/harmonia.git?branch=build-resource-usage#fbc3c9e50c474db72cf40f13cec7283f4c964cdd"
 dependencies = [
  "bytes",
  "data-encoding",
@@ -1476,7 +1476,7 @@ dependencies = [
 [[package]]
 name = "harmonia-store-path"
 version = "3.3.0"
-source = "git+https://github.com/nix-community/harmonia.git#d6ce9ddb4f433ac84e18b25c27f355ccbfb4d6ca"
+source = "git+https://github.com/DerDennisOP/harmonia.git?branch=build-resource-usage#fbc3c9e50c474db72cf40f13cec7283f4c964cdd"
 dependencies = [
  "derive_more",
  "harmonia-utils-base-encoding",
@@ -1489,7 +1489,7 @@ dependencies = [
 [[package]]
 name = "harmonia-store-path-info"
 version = "3.3.0"
-source = "git+https://github.com/nix-community/harmonia.git#d6ce9ddb4f433ac84e18b25c27f355ccbfb4d6ca"
+source = "git+https://github.com/DerDennisOP/harmonia.git?branch=build-resource-usage#fbc3c9e50c474db72cf40f13cec7283f4c964cdd"
 dependencies = [
  "harmonia-store-content-address",
  "harmonia-store-path",
@@ -1501,7 +1501,7 @@ dependencies = [
 [[package]]
 name = "harmonia-store-remote"
 version = "3.3.0"
-source = "git+https://github.com/nix-community/harmonia.git#d6ce9ddb4f433ac84e18b25c27f355ccbfb4d6ca"
+source = "git+https://github.com/DerDennisOP/harmonia.git?branch=build-resource-usage#fbc3c9e50c474db72cf40f13cec7283f4c964cdd"
 dependencies = [
  "async-stream",
  "futures-core",
@@ -1521,7 +1521,7 @@ dependencies = [
 [[package]]
 name = "harmonia-utils-base-encoding"
 version = "0.0.0-alpha.0"
-source = "git+https://github.com/nix-community/harmonia.git#d6ce9ddb4f433ac84e18b25c27f355ccbfb4d6ca"
+source = "git+https://github.com/DerDennisOP/harmonia.git?branch=build-resource-usage#fbc3c9e50c474db72cf40f13cec7283f4c964cdd"
 dependencies = [
  "data-encoding",
  "derive_more",
@@ -1531,7 +1531,7 @@ dependencies = [
 [[package]]
 name = "harmonia-utils-hash"
 version = "0.0.0-alpha.0"
-source = "git+https://github.com/nix-community/harmonia.git#d6ce9ddb4f433ac84e18b25c27f355ccbfb4d6ca"
+source = "git+https://github.com/DerDennisOP/harmonia.git?branch=build-resource-usage#fbc3c9e50c474db72cf40f13cec7283f4c964cdd"
 dependencies = [
  "aws-lc-rs",
  "blake3",
@@ -1549,13 +1549,13 @@ dependencies = [
 [[package]]
 name = "harmonia-utils-io"
 version = "0.0.0-alpha.0"
-source = "git+https://github.com/nix-community/harmonia.git#d6ce9ddb4f433ac84e18b25c27f355ccbfb4d6ca"
+source = "git+https://github.com/DerDennisOP/harmonia.git?branch=build-resource-usage#fbc3c9e50c474db72cf40f13cec7283f4c964cdd"
 dependencies = [
  "bytes",
  "futures-util",
  "harmonia-utils-hash",
  "libc",
- "nix 0.31.3",
+ "nix 0.32.0",
  "pin-project-lite",
  "tokio",
 ]
@@ -1563,7 +1563,7 @@ dependencies = [
 [[package]]
 name = "harmonia-utils-signature"
 version = "3.3.0"
-source = "git+https://github.com/nix-community/harmonia.git#d6ce9ddb4f433ac84e18b25c27f355ccbfb4d6ca"
+source = "git+https://github.com/DerDennisOP/harmonia.git?branch=build-resource-usage#fbc3c9e50c474db72cf40f13cec7283f4c964cdd"
 dependencies = [
  "data-encoding",
  "ed25519-dalek",
@@ -2255,6 +2255,19 @@ name = "nix"
 version = "0.31.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf20d2fde8ff38632c426f1165ed7436270b44f199fc55284c38276f9db47c3d"
+dependencies = [
+ "bitflags 2.13.2",
+ "cfg-if",
+ "cfg_aliases",
+ "libc",
+ "memoffset",
+]
+
+[[package]]
+name = "nix"
+version = "0.32.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "77730ed34f01f4990cb2ea67fec715ecebc6fab9a6396cf83c5529b13f581bdc"
 dependencies = [
  "bitflags 2.13.2",
  "cfg-if",
