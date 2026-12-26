@@ -190,6 +190,17 @@ The server will handle the API, the worker protocol and the cache. A reverse pro
     | `/nix.remote.NixRemote/`, `/nix.remote.Scheduler/` | Gradient server over HTTP/2 without TLS (gRPC), without a body size limit, only for [Build over SSH](../guides/build-over-ssh.md) |
     | everything else | static files from `${pkgs.gradient-frontend}/share/gradient-frontend` |
 
+    Small nginx buffers slow the binary cache. Set `/cache/` and `/api/` to these values in a standalone instance of nginx.
+
+    ```nginx
+    client_max_body_size 512m;
+    client_body_buffer_size 1m;
+    proxy_buffer_size 256k;
+    proxy_buffers 4 256k;
+    proxy_buffering off;
+    proxy_request_buffering off;
+    ```
+
 !!! warning
     Set `services.gradient.useTls = false` only for plain HTTP end to end. With an HTTPS proxy in the chain, browsers will drop the session cookie and login will fail.
 
