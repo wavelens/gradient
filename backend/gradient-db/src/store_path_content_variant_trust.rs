@@ -25,7 +25,16 @@ crate::sql_fn! {
                         JOIN cached_path committed ON committed.id = candidate.variant \
                         WHERE held.cache = target.id AND held.store_path_hash = committed.hash \
                           AND held.cached_path <> committed.id \
-                          AND held.signing_allowed_at IS NOT NULL) AS signed_copy_exists \
+                          AND held.signing_allowed_at IS NOT NULL) AS signed_copy_exists, \
+                EXISTS (SELECT 1 FROM cached_path_signature held \
+                        JOIN cached_path committed ON committed.id = candidate.variant \
+                        JOIN cached_path held_content ON held_content.id = held.cached_path \
+                        WHERE held.cache = target.id AND held.store_path_hash = committed.hash \
+                          AND held.signing_allowed_at IS NOT NULL \
+                          AND (NOT held_content.server_computed_hashes_and_sizes \
+                               OR held_content.nar_hash <> committed.nar_hash \
+                               OR coalesce(held_content.\"references\", '') <> coalesce(committed.\"references\", ''))) \
+                    AS signed_copy_differs \
          FROM (SELECT submitted.batch_position, submitted.variant, submitted.cache, submitted.is_project_upload_commit, \
                       submitted.has_producer_project, \
                       CASE WHEN submitted.has_producer_project THEN submitted.project END AS project \
@@ -1414,6 +1423,7 @@ pub struct AllowedCache {
     pub cache: CacheId,
     pub sign_allowed: bool,
     pub signed_copy_exists: bool,
+    pub signed_copy_differs: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1430,6 +1440,7 @@ struct AllowedCacheOfCandidate {
     cache: CacheId,
     sign_allowed: bool,
     signed_copy_exists: bool,
+    signed_copy_differs: bool,
 }
 
 pub async fn caches_allowed_to_sign_committed_store_path_content_variants<C: ConnectionTrait>(
@@ -1483,6 +1494,7 @@ pub async fn caches_allowed_to_sign_committed_store_path_content_variants<C: Con
                     cache: row.cache,
                     sign_allowed: row.sign_allowed,
                     signed_copy_exists: row.signed_copy_exists,
+                    signed_copy_differs: row.signed_copy_differs,
                 })
                 .collect()
         })

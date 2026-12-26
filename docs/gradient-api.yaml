@@ -5012,7 +5012,8 @@ paths:
         reuses the cached path and only adds this cache's signature.
         An upload can register the path again even after removal from this cache.
         Responses without a signature for that path in the cache contain `signed: false`.
-        Caches with a separate signed copy of that path send 409.
+        Caches send 409 when they have a signed copy of the path with different content or references,
+        or a copy that the server never verified.
 
         The route's body limit is `GRADIENT_NAR_MAX_UPLOAD_SIZE` (default 512 MiB).
         The bundled reverse proxy additionally caps each request body at 100 MiB,

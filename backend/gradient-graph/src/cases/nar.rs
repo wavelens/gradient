@@ -702,6 +702,56 @@ async fn a_server_computed_commit_of_a_stored_unverified_variant_marks_its_store
 }
 
 #[tokio::test]
+async fn a_verified_content_address_is_added_to_the_same_nar_stored_without_one() {
+    let e1 = EvaluationId::now_v7();
+    let case = Case::start(chain(e1)).await;
+    let contents = b"source";
+    let nar_bytes = gradient_util::nar::single_file_nar(contents, false);
+    let content_address = ContentAddress::Flat(Hash::SHA256(Sha256::digest(contents)));
+    let store_path = format!(
+        "/nix/store/{}",
+        path_for("source", &content_address, &StorePathSet::new()).unwrap()
+    );
+    let hash = &store_path["/nix/store/".len()..][..32];
+    let unverified = NarCommit {
+        store_path: store_path.clone(),
+        ca: None,
+        ..with_verified_content_from_nar_bytes(nar(SOURCE, "source"), &nar_bytes)
+    };
+
+    let first = case.commit_nar(unverified.clone()).await;
+
+    assert!(first.created, "after 1: report.created");
+    assert_eq!(case.cached_path(hash).await.ca, None);
+    let (_, facts) = gradient_storage::compress_nar_and_compute_hashes_and_sizes(
+        &nar_bytes,
+        &[],
+        UploadedStorePathAndContentAddress {
+            store_path: &store_path,
+            content_address: Some(content_address),
+        },
+    )
+    .unwrap();
+    assert!(facts.server_computed_store_path());
+
+    let second = case
+        .commit_nar(NarCommit {
+            content: NarCommitContent::ServerComputedNarAndCompressedFileHashesAndSizes(facts),
+            ca: Some(content_address.to_string()),
+            ..unverified
+        })
+        .await;
+
+    assert!(!second.created, "after 2: report.created");
+    assert_eq!(second.cached_path, first.cached_path);
+    let stored = case.cached_path(hash).await;
+    assert!(stored.server_computed_store_path);
+    assert_eq!(stored.ca, Some(content_address.to_string()));
+    case.zero_drift("step 2").await;
+    case.finish().await;
+}
+
+#[tokio::test]
 async fn n13_a_dependency_landing_in_the_same_flush_as_its_referrer_counts_for_it_once() {
     let e1 = EvaluationId::now_v7();
     let case = Case::start_with_unstored_outputs(

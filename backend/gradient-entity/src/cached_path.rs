@@ -62,6 +62,18 @@ impl Model {
             && self.references.as_deref().unwrap_or_default() == references_text
             && self.ca.as_deref() == ca
     }
+
+    pub fn matches_server_verified_nar_without_content_address(
+        &self,
+        nar_hash: &str,
+        references_text: &str,
+    ) -> bool {
+        self.is_server_verified_and_matches_nar_hash_references_text_and_content_address(
+            nar_hash,
+            references_text,
+            None,
+        )
+    }
 }
 
 pub fn join_sorted_deduplicated_references_with_spaces(references: &[String]) -> String {
