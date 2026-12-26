@@ -101,7 +101,13 @@ pub async fn post_source(
             },
         )
         .await?;
-        let permit = admit(&state.config, &state.memory.upload_admission, nar_size).await?;
+        let permit = admit(
+            &state.config,
+            &state.memory.upload_admission,
+            &sender,
+            nar_size,
+        )
+        .await?;
         finalize_build_request(
             &db,
             &state.graph,
@@ -110,7 +116,7 @@ pub async fn post_source(
             options,
             state
                 .nar_storage
-                .stream_chunks(upload_try_id, vec![nar_chunk]),
+                .stream_chunks(upload_try_id, vec![(nar_chunk, nar_size)]),
             permit,
         )
         .await
@@ -311,6 +317,7 @@ pub async fn source_finalize(
     let permit = admit(
         &state.config,
         &state.memory.upload_admission,
+        &sender,
         staged.received_bytes,
     )
     .await?;
@@ -329,12 +336,19 @@ pub async fn source_finalize(
             options,
             state
                 .nar_storage
-                .stream_chunks(staged.upload_try_id, staged.chunk_ids.clone()),
+                .stream_chunks(staged.upload_try_id, staged.ordered_chunks_with_sizes()),
             permit,
         )
         .await;
-        delete_chunks_or_restore_upload(&state.web_db, &state.nar_storage, key, &staged, &response)
-            .await;
+        delete_chunks_or_restore_upload(
+            &state.web_db,
+            &state.nar_storage,
+            &state.shutdown,
+            key,
+            &staged,
+            &response,
+        )
+        .await;
         response
     })
     .await?;

@@ -10,7 +10,8 @@ use crate::audit::Audit;
 use crate::authorization::RateLimitBucketOwner;
 use crate::endpoints::ChunkReceived;
 use crate::endpoints::upload_chunk::{
-    delete_chunks_or_restore_upload, spawn_detached, write_chunk_at_offset,
+    delete_chunks_or_restore_upload, spawn_detached, write_chunk_at_any_offset,
+    write_chunk_at_offset,
 };
 use crate::error::{WebError, WebResult};
 use crate::extractors::{JsonBody, Query};
@@ -19,25 +20,30 @@ use crate::scope::{CacheScope, RequiresOrJobToken, WorkCaller, can};
 use crate::upload_body::{UploadBody, into_async_read, upload_error_to_http};
 use anyhow::Context;
 use axum::Extension;
-use axum::body::Body;
-use axum::extract::{Multipart, State};
+use axum::body::{Body, Bytes};
+use axum::extract::State;
+use axum::extract::multipart::{Field, Multipart};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
+use bytes::BytesMut;
 pub use gradient_api_types::NarinfoPart;
 use gradient_core::ServerState;
-use gradient_db::DbContext;
 use gradient_db::caches::capacity::admission_bytes;
 use gradient_db::chunked_upload_queries::{
-    ChunkedUploadKey, UploadKind, delete_chunked_upload_if_try_id_matches, find_chunked_upload,
+    ChunkedUploadKey, ChunkedUploadRow, UploadKind, delete_chunked_upload_if_try_id_matches,
+    find_chunked_upload, save_verification_result_if_try_matches_and_no_new_chunk,
 };
 use gradient_db::upload_reference_check::{
     UploadDestination, first_unreadable_reference_for_uploader,
 };
+use gradient_db::{DbContext, WebDb};
 use gradient_entity::store_path_content_producer::CacheUploadChannel;
 use gradient_graph::Graph;
 use gradient_proto::import::{ImportInput, StoredContentProducer};
-use gradient_storage::admission::HeldPermit;
-use gradient_storage::{NarStore, ServerWrittenTemporaryNarKey};
+use gradient_storage::{
+    MAX_IN_MEMORY_COMPRESSED_NAR_BYTES, NarStore, ServerComputedNarAndCompressedFileHashesAndSizes,
+    ServerWrittenTemporaryNarKey, VerifyError,
+};
 use gradient_types::checked_uploader_stated_store_path_metadata::CheckedUploadedStorePathReferencesDeriverAndContentAddress;
 use gradient_types::events::EventOwner;
 use gradient_types::events::audit::Action;
@@ -46,6 +52,7 @@ use gradient_types::*;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::sync::Arc;
+use uuid::Uuid;
 
 const UNPACKED_SIZE_FACTOR: u64 = 128;
 
@@ -74,7 +81,7 @@ pub struct NarUploadForm {
     operation_id = "uploadCacheNar",
     tag = "caches",
     summary = "Upload a NAR to a cache",
-    description = "Uploads a single NAR (its bytes plus narinfo metadata) to this cache.\nRequires `writeStore`. The server validates the byte length against the\ndeclared `file_size`, stores the blob and records the cached path.\nUploads sign the path for this cache. Re-uploading an existing store path\nreuses the cached path and only adds this cache's signature.\nAn upload can register the path again even after removal from this cache.\nResponses without a signature for that path in the cache contain `signed: false`.\nCaches with a separate signed copy of that path send 409.\n\nThe route's body limit is `GRADIENT_NAR_MAX_UPLOAD_SIZE` (default 512 MiB).\nThe bundled reverse proxy additionally caps each request body at 100 MiB,\nso NARs above that must use the chunked endpoints\n(`PUT .../nars/{hash}/chunk` + `POST .../nars/{hash}/finalize`).\n\nDeclared `file_size` plus 10 MiB over free storage on the cache or instance -> 409 upload rejection from the server.\n\nUploads fail with 409 when `trust.isolateProjects` is on and the path refers to a path that this cache does not contain and no public cache signed. Upload the referenced path first.",
+    description = "Upload a single NAR (its bytes and narinfo metadata) to this cache.\nSend the `narinfo` part before the `nar` part. The server can then check NARs up to 8 MiB in memory without a temporary copy in storage.\nRequires `writeStore`. The server validates the byte length against the\ndeclared `file_size`, stores the blob and records the cached path.\nUploads sign the path for this cache. Re-uploading an existing store path\nreuses the cached path and only adds this cache's signature.\nAn upload can register the path again even after removal from this cache.\nResponses without a signature for that path in the cache contain `signed: false`.\nCaches with a separate signed copy of that path send 409.\n\nThe route's body limit is `GRADIENT_NAR_MAX_UPLOAD_SIZE` (default 512 MiB).\nThe bundled reverse proxy additionally caps each request body at 100 MiB,\nso NARs above that must use the chunked endpoints\n(`PUT .../nars/{hash}/chunk` + `POST .../nars/{hash}/finalize`).\n\nDeclared `file_size` plus 10 MiB over free storage on the cache or instance -> 409 upload rejection from the server.\n\nUploads fail with 409 when `trust.isolateProjects` is on and the path refers to a path that this cache does not contain and no public cache signed. Upload the referenced path first.",
     params(CachePath),
     request_body(content = NarUploadForm, content_type = "multipart/form-data"),
     responses((status = CREATED, description = "NAR stored", body = StoredNar), WebError)
@@ -85,19 +92,19 @@ pub async fn nars_upload(
     state: State<Arc<ServerState>>,
     audit: Audit,
     UploadBody {
-        content: multipart, ..
+        content: mut multipart,
+        ..
     }: UploadBody<Multipart>,
 ) -> WebResult<impl IntoResponse> {
     let cache = ensure_cache_enabled(cache)?;
-    let max = max_upload_size(&state.config);
-    let (upload, temporary) = read_nar_upload(
+    let (upload, location) = read_nar_upload(
         &state.cache_mapper(cache.id),
         &state.nar_storage,
-        multipart,
-        max,
+        &mut multipart,
+        max_upload_size(&state.config),
     )
     .await?;
-    let accepted = async {
+    let stored = async {
         let reservation = try_reserve_upload_bytes(
             &state.db(),
             &state.memory.upload_capacity,
@@ -109,34 +116,35 @@ pub async fn nars_upload(
         upload
             .refuse_upload_when_reference_missing(&state.db(), cache.id)
             .await?;
-        WebResult::Ok(reservation)
-    }
-    .await;
-    let reservation = match accepted {
-        Ok(reservation) => reservation,
-        Err(e) => {
-            let _ = state
-                .nar_storage
-                .delete_temporary_nar_upload(temporary.as_str())
-                .await;
-            return Err(e);
-        }
-    };
-    let NarStoreOutcome { created, signed } = admit_verify_import_sign_and_publish_staged_nar(
-        &state.db(),
-        admit_nar(
+        let _permit = admit_nar(
             &state.config,
             &state.memory.upload_admission,
+            &user,
             &upload.stored_hash,
             upload.file_size,
-        ),
-        &state.graph,
-        build_rest_upload_producer_record(cache.id, &user, credential),
-        temporary,
-        &upload,
-    )
-    .await?;
-    reservation.mark_stored();
+        )
+        .await?;
+        let verified = verify_store_nar(&state.nar_storage, &location, &upload).await?;
+        let outcome = insert_and_sign_nar(
+            &state.db(),
+            &state.graph,
+            build_rest_upload_producer_record(cache.id, &user, credential),
+            &verified,
+            &upload,
+        )
+        .await?;
+        reservation.mark_stored();
+        WebResult::Ok(outcome)
+    }
+    .await;
+    match location {
+        NarUploadLocation::InMemory(_) => while let Ok(Some(_)) = multipart.next_field().await {},
+        NarUploadLocation::ServerTemporaryObject(temporary) if stored.is_err() => {
+            delete_temporary_nar(&state.nar_storage, &temporary).await;
+        }
+        NarUploadLocation::ServerTemporaryObject(_) | NarUploadLocation::Chunks { .. } => {}
+    }
+    let NarStoreOutcome { created, signed } = stored?;
 
     audit.write(Action::CacheNarUpload, EventOwner::cache(cache.id), json!({ "cache_id": cache.id.to_string(), "cache_name": cache.name, "store_path": upload.client_path, "created": created, }))
     .await;
@@ -151,105 +159,191 @@ pub async fn nars_upload(
     ))
 }
 
+enum NarUploadLocation {
+    InMemory(Bytes),
+    ServerTemporaryObject(ServerWrittenTemporaryNarKey),
+    Chunks {
+        upload_try_id: Uuid,
+        chunks: Vec<(Uuid, u64)>,
+    },
+}
+
+impl NarUploadLocation {
+    fn from_row(staged: &ChunkedUploadRow) -> Self {
+        Self::Chunks {
+            upload_try_id: staged.upload_try_id,
+            chunks: staged.ordered_chunks_with_sizes(),
+        }
+    }
+}
+
+/// Return a NAR of at most 8 MiB before reading the rest of the form. Unread forms take one of the
+/// limited slots for request bodies. The remaining slots limit the memory that these NARs can use.
 async fn read_nar_upload(
     mapper: &StorePathMapper,
     nar_storage: &NarStore,
-    mut multipart: Multipart,
+    multipart: &mut Multipart,
     max: u64,
-) -> WebResult<(MappedUpload, ServerWrittenTemporaryNarKey)> {
+) -> WebResult<(MappedUpload, NarUploadLocation)> {
+    let mut upload: Option<MappedUpload> = None;
     let mut temporary = None;
-    let upload = async {
-        let mut narinfo: Option<NarinfoPart> = None;
-        let mut staged_size = None;
+    let complete = async {
         while let Some(field) = multipart
             .next_field()
             .await
             .map_err(upload_error_to_http(CacheRefusal::MultipartFieldUnreadable))?
         {
-            match field.name() {
-                Some("narinfo") => {
+            match (field.name(), upload.take()) {
+                (Some("narinfo"), _) => {
                     let text = field
                         .text()
                         .await
                         .map_err(upload_error_to_http(CacheRefusal::MultipartFieldUnreadable))?;
-                    let parsed = serde_json::from_str(&text).map_err(|e| {
+                    let narinfo = serde_json::from_str(&text).map_err(|e| {
                         CacheRefusal::InvalidNarinfoJson {
                             reason: e.to_string(),
                         }
                     })?;
-                    narinfo = Some(parsed);
+                    upload = Some(MappedUpload::new(narinfo, mapper, max)?);
                 }
-                Some("nar") if temporary.is_none() => {
-                    let (key, size) = nar_storage
-                        .stream_reader_to_temporary_upload("oneshot", into_async_read(field))
-                        .await
-                        .context("write the uploaded NAR to a temporary storage object")?;
-                    temporary = Some(key);
-                    staged_size = Some(size);
+                (Some("nar"), Some(small))
+                    if temporary.is_none()
+                        && small.file_size <= MAX_IN_MEMORY_COMPRESSED_NAR_BYTES =>
+                {
+                    let nar = read_nar_of_declared_size(field, small.file_size).await?;
+                    return Ok((small, Some(nar)));
                 }
-                _ => {}
+                (Some("nar"), other) if temporary.is_none() => {
+                    upload = other;
+                    temporary = Some(
+                        nar_storage
+                            .stream_reader_to_temporary_upload("oneshot", into_async_read(field))
+                            .await
+                            .context("write the uploaded NAR to a temporary storage object")?,
+                    );
+                }
+                (_, other) => upload = other,
             }
         }
 
-        let narinfo = narinfo.ok_or(CacheRefusal::MissingPart("narinfo"))?;
-        let upload = MappedUpload::new(narinfo, mapper, max)?;
-        let staged_size = staged_size.ok_or(CacheRefusal::MissingPart("nar"))?;
-        if staged_size != upload.file_size {
+        let upload = upload.ok_or(CacheRefusal::MissingPart("narinfo"))?;
+        let size = temporary
+            .as_ref()
+            .map(|(_, size)| *size)
+            .ok_or(CacheRefusal::MissingPart("nar"))?;
+        if size != upload.file_size {
             return Err(CacheRefusal::UploadedNarSizeMismatch {
                 declared: upload.narinfo.file_size,
-                got: staged_size,
+                got: size,
             }
             .into());
         }
-        WebResult::Ok(upload)
+        WebResult::Ok((upload, None))
     }
     .await;
-    match (upload, temporary) {
-        (Ok(upload), Some(temporary)) => Ok((upload, temporary)),
-        (Ok(_), None) => Err(CacheRefusal::MissingPart("nar").into()),
-        (Err(e), temporary) => {
-            if let Some(temporary) = temporary {
-                let _ = nar_storage
-                    .delete_temporary_nar_upload(temporary.as_str())
-                    .await;
+    match (complete, temporary) {
+        (Ok((upload, Some(nar))), _) => Ok((upload, NarUploadLocation::InMemory(nar))),
+        (Ok((upload, None)), Some((temporary, _))) => {
+            Ok((upload, NarUploadLocation::ServerTemporaryObject(temporary)))
+        }
+        (Ok((_, None)), None) => Err(CacheRefusal::MissingPart("nar").into()),
+        (Err(error), temporary) => {
+            if let Some((temporary, _)) = temporary {
+                delete_temporary_nar(nar_storage, &temporary).await;
             }
-            Err(e)
+            Err(error)
         }
     }
 }
 
-async fn admit_verify_import_sign_and_publish_staged_nar(
+async fn delete_temporary_nar(nar_storage: &NarStore, temporary: &ServerWrittenTemporaryNarKey) {
+    let _ = nar_storage
+        .delete_temporary_nar_upload(temporary.as_str())
+        .await;
+}
+
+async fn read_nar_of_declared_size(mut field: Field<'_>, declared: u64) -> WebResult<Bytes> {
+    let mut nar = BytesMut::with_capacity(usize::try_from(declared).unwrap_or_default());
+    while let Some(bytes) = field
+        .chunk()
+        .await
+        .map_err(upload_error_to_http(CacheRefusal::MultipartFieldUnreadable))?
+    {
+        nar.extend_from_slice(&bytes);
+        if nar.len() as u64 > declared {
+            break;
+        }
+    }
+    if nar.len() as u64 != declared {
+        return Err(CacheRefusal::UploadedNarSizeMismatch {
+            declared: i64::try_from(declared).unwrap_or(i64::MAX),
+            got: nar.len() as u64,
+        }
+        .into());
+    }
+    Ok(nar.freeze())
+}
+
+async fn verify_store_nar(
+    nar_storage: &NarStore,
+    location: &NarUploadLocation,
+    upload: &MappedUpload,
+) -> WebResult<ServerComputedNarAndCompressedFileHashesAndSizes> {
+    let narinfo = &upload.narinfo;
+    let claimed = gradient_storage::ClientClaimedNarUploadHashesAndSizes {
+        file_hash: &narinfo.file_hash,
+        file_size: upload.file_size,
+        nar_hash: &narinfo.nar_hash,
+        nar_size: narinfo.nar_size.unsigned_abs(),
+        claimed_store_path_references: &upload.claimed_store_path_references,
+        uploaded_nar_with_stated_content_address_to_check: Some(
+            gradient_storage::UploadedStorePathAndContentAddress {
+                store_path: &upload.client_path,
+                content_address: None,
+            },
+        ),
+    };
+    let hash = &upload.stored_hash;
+    match location {
+        NarUploadLocation::InMemory(nar) => {
+            nar_storage
+                .store_verified_zstd_nar(hash, nar.as_ref(), &claimed)
+                .await
+        }
+        NarUploadLocation::ServerTemporaryObject(temporary) => {
+            nar_storage
+                .verify_temp_nar_and_move_to_final_storage_key(hash, temporary, &claimed)
+                .await
+        }
+        NarUploadLocation::Chunks {
+            upload_try_id,
+            chunks,
+        } => {
+            let nar = nar_storage.stream_chunks(*upload_try_id, chunks.clone());
+            nar_storage
+                .store_verified_zstd_nar(hash, nar, &claimed)
+                .await
+        }
+    }
+    .map_err(verify_error_to_web_error)
+}
+
+async fn insert_and_sign_nar(
     db: &DbContext,
-    admission: impl Future<Output = WebResult<HeldPermit>>,
     graph: &Graph,
     producer: StoredContentProducer,
-    temporary: ServerWrittenTemporaryNarKey,
+    verified: &ServerComputedNarAndCompressedFileHashesAndSizes,
     upload: &MappedUpload,
 ) -> WebResult<NarStoreOutcome> {
-    let nar_storage = &db.storage.nar_storage;
-    let placed = async {
-        let claim = admission.await?;
-        let verified =
-            verify_temporary_upload_and_move_to_variant_storage_key(db, &temporary, upload).await?;
-        WebResult::Ok((verified, claim))
-    }
-    .await;
-    if placed.is_err() {
-        let _ = nar_storage
-            .delete_temporary_nar_upload(temporary.as_str())
-            .await;
-    }
-    let (verified, claim) = placed?;
     let upload_caches = match &producer {
         StoredContentProducer::Upload { caches, .. } => caches.clone(),
         _ => Vec::new(),
     };
 
     let outcome = graph
-        .commit_nar(upload.import_input(&verified).to_commit(producer))
+        .commit_nar(upload.import_input(verified).to_commit(producer))
         .await
         .map_err(WebError::from)?;
-    drop(claim);
 
     if !outcome.already_holding_caches.is_empty() {
         return Err(CacheRefusal::SignedCopyDiffers {
@@ -274,50 +368,31 @@ async fn admit_verify_import_sign_and_publish_staged_nar(
     })
 }
 
-async fn verify_temporary_upload_and_move_to_variant_storage_key(
-    db: &DbContext,
-    temporary: &ServerWrittenTemporaryNarKey,
-    upload: &MappedUpload,
-) -> WebResult<gradient_storage::ServerComputedNarAndCompressedFileHashesAndSizes> {
-    let nar_storage = &db.storage.nar_storage;
-    let narinfo = &upload.narinfo;
-    let verified = nar_storage
-        .read_uploaded_nar_at_temporary_key_and_check_client_hash_and_sizes(
-            temporary,
-            &gradient_storage::ClientClaimedNarUploadHashesAndSizes {
-                file_hash: &narinfo.file_hash,
-                file_size: upload.file_size,
-                nar_hash: &narinfo.nar_hash,
-                nar_size: narinfo.nar_size.unsigned_abs(),
-                claimed_store_path_references: &upload.claimed_store_path_references,
-                uploaded_nar_with_stated_content_address_to_check: Some(
-                    gradient_storage::UploadedStorePathAndContentAddress {
-                        store_path: &upload.client_path,
-                        content_address: None,
-                    },
-                ),
-            },
-        )
-        .await
-        .map_err(|e| CacheRefusal::NarVerificationFailed {
-            reason: e.to_string(),
-        })?;
-
-    let key = verified
-        .object_storage_key_for_store_path_hash_and_compressed_file_sha256(&upload.stored_hash);
-    if nar_storage
-        .has_object_of_size(&key, verified.file_size())
-        .await?
-    {
-        nar_storage
-            .delete_temporary_nar_upload(temporary.as_str())
-            .await?;
-    } else {
-        nar_storage
-            .move_verified_upload_to_final_storage_key(&upload.stored_hash, temporary, &verified)
-            .await?;
+fn verify_error_to_web_error(error: VerifyError) -> WebError {
+    if error.is_caused_by_uploader() {
+        return CacheRefusal::NarVerificationFailed {
+            reason: error.to_string(),
+        }
+        .into();
     }
-    Ok(verified)
+    anyhow::Error::from(error)
+        .context("check and store the uploaded NAR")
+        .into()
+}
+
+fn chunked_upload_key(store_hash: &str, client_upload_id: Option<Uuid>) -> String {
+    match client_upload_id {
+        Some(id) => format!("{store_hash}/{id}"),
+        None => store_hash.to_owned(),
+    }
+}
+
+fn nar_upload_key(cache: CacheId, name: &str) -> ChunkedUploadKey<'_> {
+    ChunkedUploadKey {
+        kind: UploadKind::Nar,
+        owner: cache.into_inner(),
+        name,
+    }
 }
 
 fn max_upload_size(config: &RuntimeConfig) -> u64 {
@@ -375,6 +450,49 @@ impl MappedUpload {
         })
     }
 
+    fn new_matching_url_hash(
+        narinfo: NarinfoPart,
+        stored_hash: &str,
+        mapper: &StorePathMapper,
+        max_file_size: u64,
+    ) -> WebResult<Self> {
+        let upload = Self::new(narinfo, mapper, max_file_size)?;
+        if stored_hash != upload.stored_hash {
+            return Err(CacheRefusal::UrlPathStoreHashNarInfoStorePathHashMismatch.into());
+        }
+        Ok(upload)
+    }
+
+    fn nar_size_mismatch(&self, staged: u64) -> CacheRefusal {
+        CacheRefusal::StagedNarSizeMismatch {
+            declared: self.narinfo.file_size,
+            staged,
+        }
+    }
+
+    async fn load_complete_upload(
+        &self,
+        db: &WebDb,
+        key: ChunkedUploadKey<'_>,
+    ) -> WebResult<ChunkedUploadRow> {
+        match find_chunked_upload(db, key).await? {
+            Some(staged) if staged.received_bytes == self.file_size => Ok(staged),
+            other => Err(self
+                .nar_size_mismatch(other.map_or(0, |staged| staged.received_bytes))
+                .into()),
+        }
+    }
+
+    async fn is_nar_in_storage(
+        &self,
+        nar_storage: &NarStore,
+        verified: &ServerComputedNarAndCompressedFileHashesAndSizes,
+    ) -> WebResult<bool> {
+        let key = verified
+            .object_storage_key_for_store_path_hash_and_compressed_file_sha256(&self.stored_hash);
+        Ok(nar_storage.exists(&key).await?)
+    }
+
     async fn refuse_upload_when_reference_missing(
         &self,
         db: &DbContext,
@@ -407,7 +525,7 @@ impl MappedUpload {
 
     fn import_input<'a>(
         &'a self,
-        verified: &'a gradient_storage::ServerComputedNarAndCompressedFileHashesAndSizes,
+        verified: &'a ServerComputedNarAndCompressedFileHashesAndSizes,
     ) -> ImportInput<'a> {
         ImportInput {
             store_path: &self.narinfo.store_path,
@@ -423,6 +541,13 @@ impl MappedUpload {
 #[into_params(parameter_in = Query)]
 pub struct NarChunkQuery {
     offset: u64,
+    client_upload_id: Option<Uuid>,
+}
+
+#[derive(Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct NarChunkFinalizeQuery {
+    client_upload_id: Option<Uuid>,
 }
 
 fn build_rest_upload_producer_record(
@@ -454,7 +579,7 @@ fn parse_upload_path_to_store_hash(segment: &str, mapper: &StorePathMapper) -> W
     operation_id = "uploadCacheNarChunk",
     tag = "caches",
     summary = "Append a chunk of a NAR being uploaded",
-    description = "Store one NAR slice per `(cache, hash)` in the staged upload.\nAll server instances share the staged upload, so consecutive chunks can reach different instances.\nUse this endpoint to upload a large NAR in multiple requests when the NAR is larger than the per-request body size limit of the reverse proxy.\nA request to this endpoint must include `writeStore`.\nA `offset == 0` can start a new upload (and discard previously staged bytes).\nAdd a chunk only if the value of `offset` is equal to the bytes that are already staged.\nThe `received` of the response is the authoritative value.\nThe client can set the next offset to that value, resend the chunk when there is no progress and call `POST .../finalize` when `received` is equal to the NAR size.\n\nThe chunk with `offset == 0` can start an upload. The API can return 409 when free storage on the cache or instance is under 10 MiB. Only the first chunk is subject to the check, so later chunks of an upload in progress can complete. Calls to `POST .../finalize` compare the declared `file_size` with free storage again.",
+    description = "Store one NAR slice per `(cache, hash)` in the staged upload.\nAll server instances share the staged upload, so consecutive chunks can reach different instances.\nUse this endpoint to upload a large NAR in multiple requests when the NAR is larger than the per-request body size limit of the reverse proxy.\nA request to this endpoint must include `writeStore`.\nA `offset == 0` can start a new upload (and discard previously staged bytes).\nAdd a chunk only if the value of `offset` is equal to the bytes that are already staged.\nThe `received` of the response is the authoritative value.\nThe client can set the next offset to that value, resend the chunk when there is no progress and call `POST .../finalize` when `received` is equal to the NAR size.\n\nThe chunk with `offset == 0` can start an upload. The API can return 409 when free storage on the cache or instance is under 10 MiB. Only the first chunk is subject to the check, so later chunks of an upload in progress can complete. Calls to `POST .../finalize` compare the declared `file_size` with free storage again.\n\nThe client can send chunks of one NAR in parallel and in any order, and add `client_upload_id`, a client-created UUID for each upload. Pass the same value in `POST .../finalize`. The server can store each offset once, so the client can safely resend chunks. `received` is the total of all stored chunks. The server can check free storage per chunk. Servers that support this respond to `POST .../nars/missing` with `accepts_parallel_chunks: true`.",
     params(CachePath, ("hash" = String, Path), NarChunkQuery),
     request_body(content = Binary, content_type = "application/octet-stream"),
     responses((status = OK, description = "Chunk staged", body = ChunkReceived), WebError)
@@ -467,14 +592,17 @@ pub async fn nar_chunk(
         ..
     }: CacheScope<RequiresOrJobToken<can::WriteStore>>,
     state: State<Arc<ServerState>>,
-    Query(NarChunkQuery { offset }): Query<NarChunkQuery>,
+    Query(NarChunkQuery {
+        offset,
+        client_upload_id,
+    }): Query<NarChunkQuery>,
     UploadBody {
         content: body,
         stated_size,
     }: UploadBody<Body>,
 ) -> WebResult<impl IntoResponse> {
     let cache = ensure_cache_enabled(cache)?;
-    if offset == 0 {
+    if offset == 0 || client_upload_id.is_some() {
         drop(
             try_reserve_upload_bytes(&state.db(), &state.memory.upload_capacity, &cache, &user, 0)
                 .await?,
@@ -490,21 +618,93 @@ pub async fn nar_chunk(
         return Err(CacheRefusal::NarTooLarge { max }.into());
     }
 
-    let received = write_chunk_at_offset(
-        &state.web_db,
-        &state.nar_storage,
-        ChunkedUploadKey {
-            kind: UploadKind::Nar,
-            owner: cache.id.into_inner(),
-            name: &store_hash,
-        },
-        offset,
-        body,
-        max,
-    )
-    .await?;
+    let name = chunked_upload_key(&store_hash, client_upload_id);
+    let key = nar_upload_key(cache.id, &name);
+    let (db, storage) = (&state.web_db, &state.nar_storage);
+    let received = match client_upload_id {
+        Some(_) => write_chunk_at_any_offset(db, storage, key, offset, body, max).await?,
+        None => write_chunk_at_offset(db, storage, key, offset, body, max).await?,
+    };
 
     Ok((StatusCode::OK, ok_json(ChunkReceived { received })))
+}
+
+#[derive(Serialize, Deserialize)]
+struct VerifiedUpload {
+    narinfo: NarinfoPart,
+    server_computed: ServerComputedNarAndCompressedFileHashesAndSizes,
+}
+
+#[utoipa::path(
+    post,
+    path = "/caches/{cache}/nars/{hash}/verify",
+    operation_id = "verifyCacheNarUpload",
+    tag = "caches",
+    summary = "Verify a chunked NAR upload",
+    description = "Verify the uploaded chunks against the narinfo and store the NAR. Don't add the path to the cache yet. A client can call this request after sending all chunks, while referenced paths still upload. Later `POST .../finalize` calls with the same narinfo only add the path to the cache.\n\nThis request is optional. Servers support it when responses to `POST .../nars/missing` include `accepts_parallel_chunks: true`.\n\nRequires `writeStore`. Fails with 409 when the declared `file_size` plus 10 MiB is more than the free storage of the cache or the instance.",
+    params(CachePath, ("hash" = String, Path), NarChunkFinalizeQuery),
+    request_body = NarinfoPart,
+    responses((status = NO_CONTENT, description = "NAR checked and stored"), WebError)
+)]
+pub async fn nar_verify(
+    CacheScope {
+        cache,
+        user,
+        params,
+        ..
+    }: CacheScope<RequiresOrJobToken<can::WriteStore>>,
+    state: State<Arc<ServerState>>,
+    Query(NarChunkFinalizeQuery { client_upload_id }): Query<NarChunkFinalizeQuery>,
+    JsonBody(narinfo): JsonBody<NarinfoPart>,
+) -> WebResult<StatusCode> {
+    let cache = ensure_cache_enabled(cache)?;
+    let mapper = state.cache_mapper(cache.id);
+    let store_hash = parse_upload_path_to_store_hash(&params.param::<String>("hash")?, &mapper)?;
+    let stated_narinfo = narinfo.clone();
+    let upload = MappedUpload::new_matching_url_hash(
+        narinfo,
+        &store_hash,
+        &mapper,
+        max_upload_size(&state.config),
+    )?;
+    let reservation = try_reserve_upload_bytes(
+        &state.db(),
+        &state.memory.upload_capacity,
+        &cache,
+        &user,
+        upload.admission_bytes(state.config.nar_store_kind),
+    )
+    .await?;
+    let name = chunked_upload_key(&store_hash, client_upload_id);
+    let staged = upload
+        .load_complete_upload(&state.web_db, nar_upload_key(cache.id, &name))
+        .await?;
+    let permit = admit_nar(
+        &state.config,
+        &state.memory.upload_admission,
+        &user,
+        &upload.stored_hash,
+        upload.file_size,
+    )
+    .await?;
+    spawn_detached(&state.shutdown.clone(), async move {
+        let _held = (reservation, permit);
+        let chunks = NarUploadLocation::from_row(&staged);
+        let saved = VerifiedUpload {
+            narinfo: stated_narinfo,
+            server_computed: verify_store_nar(&state.nar_storage, &chunks, &upload).await?,
+        };
+        save_verification_result_if_try_matches_and_no_new_chunk(
+            &state.web_db,
+            nar_upload_key(cache.id, &name),
+            &staged,
+            &serde_json::to_value(saved).context("serialize the verified narinfo")?,
+        )
+        .await?;
+        Ok(())
+    })
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 #[utoipa::path(
@@ -513,8 +713,8 @@ pub async fn nar_chunk(
     operation_id = "finalizeCacheNarUpload",
     tag = "caches",
     summary = "Finalize a chunked NAR upload",
-    description = "Validate a fully staged NAR against the matching narinfo.\nRequire a staged byte length of `file_size`.\nImport the NAR exactly like a single upload.\nDiscard the staged upload.\nRequire `writeStore`.\n\nFinalize requests fail with 409 when the declared `file_size` plus 10 MiB go over free storage of the cache or the instance.\n\nUploads fail with 409 when `trust.isolateProjects` is on and the path refers to a path that this cache does not contain and no public cache signed. Upload the referenced path first.",
-    params(CachePath, ("hash" = String, Path)),
+    description = "Validate a fully staged NAR against the matching narinfo.\nRequire a staged byte length of `file_size`.\nPass the same `client_upload_id` as in the chunk requests.\nImport the NAR exactly like a single upload.\nDiscard the staged upload.\nRequire `writeStore`.\n\nFinalize requests fail with 409 when the declared `file_size` plus 10 MiB go over free storage of the cache or the instance.\n\nUploads fail with 409 when `trust.isolateProjects` is on and the path refers to a path that this cache does not contain and no public cache signed. Upload the referenced path first.",
+    params(CachePath, ("hash" = String, Path), NarChunkFinalizeQuery),
     request_body = NarinfoPart,
     responses((status = CREATED, description = "NAR stored", body = StoredNar), WebError)
 )]
@@ -528,15 +728,19 @@ pub async fn nar_finalize(
     credential: Option<Extension<RateLimitBucketOwner>>,
     state: State<Arc<ServerState>>,
     audit: Audit,
+    Query(NarChunkFinalizeQuery { client_upload_id }): Query<NarChunkFinalizeQuery>,
     JsonBody(narinfo): JsonBody<NarinfoPart>,
 ) -> WebResult<impl IntoResponse> {
     let cache = ensure_cache_enabled(cache)?;
     let mapper = state.cache_mapper(cache.id);
     let store_hash = parse_upload_path_to_store_hash(&params.param::<String>("hash")?, &mapper)?;
-    let upload = MappedUpload::new(narinfo, &mapper, max_upload_size(&state.config))?;
-    if store_hash != upload.stored_hash {
-        return Err(CacheRefusal::UrlPathStoreHashNarInfoStorePathHashMismatch.into());
-    }
+    let stated_narinfo = narinfo.clone();
+    let upload = MappedUpload::new_matching_url_hash(
+        narinfo,
+        &store_hash,
+        &mapper,
+        max_upload_size(&state.config),
+    )?;
     let reservation = try_reserve_upload_bytes(
         &state.db(),
         &state.memory.upload_capacity,
@@ -549,64 +753,73 @@ pub async fn nar_finalize(
         .refuse_upload_when_reference_missing(&state.db(), cache.id)
         .await?;
 
-    let key = ChunkedUploadKey {
-        kind: UploadKind::Nar,
-        owner: cache.id.into_inner(),
-        name: &store_hash,
-    };
-    let size_mismatch = |staged| CacheRefusal::StagedNarSizeMismatch {
-        declared: upload.narinfo.file_size,
-        staged,
-    };
-    let staged = match find_chunked_upload(&state.web_db, key).await? {
-        Some(staged) if staged.received_bytes == upload.file_size => staged,
-        other => {
-            return Err(size_mismatch(other.map_or(0, |staged| staged.received_bytes)).into());
+    let name = chunked_upload_key(&store_hash, client_upload_id);
+    let key = nar_upload_key(cache.id, &name);
+    let staged = upload.load_complete_upload(&state.web_db, key).await?;
+    let verified = staged
+        .verified_narinfo
+        .clone()
+        .and_then(|saved| serde_json::from_value::<VerifiedUpload>(saved).ok())
+        .filter(|saved| saved.narinfo == stated_narinfo)
+        .map(|saved| saved.server_computed);
+    let verified = match verified {
+        Some(verified)
+            if upload
+                .is_nar_in_storage(&state.nar_storage, &verified)
+                .await? =>
+        {
+            Some(verified)
         }
+        _ => None,
     };
-    let permit = admit_nar(
-        &state.config,
-        &state.memory.upload_admission,
-        &upload.stored_hash,
-        upload.file_size,
-    )
-    .await?;
-    let already_taken = size_mismatch(0);
+    let permit = match &verified {
+        Some(_) => None,
+        None => Some(
+            admit_nar(
+                &state.config,
+                &state.memory.upload_admission,
+                &user,
+                &upload.stored_hash,
+                upload.file_size,
+            )
+            .await?,
+        ),
+    };
     let stored = spawn_detached(&state.shutdown.clone(), async move {
-        let key = ChunkedUploadKey {
-            kind: UploadKind::Nar,
-            owner: cache.id.into_inner(),
-            name: &upload.stored_hash,
-        };
+        let key = nar_upload_key(cache.id, &name);
         if !delete_chunked_upload_if_try_id_matches(&state.web_db, key, staged.upload_try_id)
             .await?
         {
-            return Err(already_taken.into());
+            return Err(upload.nar_size_mismatch(0).into());
         }
         let outcome = async {
-            let (temporary, _) = state
-                .nar_storage
-                .stream_reader_to_temporary_upload(
-                    &upload.stored_hash,
-                    state
-                        .nar_storage
-                        .stream_chunks(staged.upload_try_id, staged.chunk_ids.clone()),
-                )
-                .await
-                .context("copy the staged NAR to a temporary storage object")?;
-            admit_verify_import_sign_and_publish_staged_nar(
+            let verified = match verified {
+                Some(verified) => verified,
+                None => {
+                    let chunks = NarUploadLocation::from_row(&staged);
+                    verify_store_nar(&state.nar_storage, &chunks, &upload).await?
+                }
+            };
+            insert_and_sign_nar(
                 &state.db(),
-                std::future::ready(Ok(permit)),
                 &state.graph,
                 build_rest_upload_producer_record(cache.id, &user, credential),
-                temporary,
+                &verified,
                 &upload,
             )
             .await
         }
         .await;
-        delete_chunks_or_restore_upload(&state.web_db, &state.nar_storage, key, &staged, &outcome)
-            .await;
+        drop(permit);
+        delete_chunks_or_restore_upload(
+            &state.web_db,
+            &state.nar_storage,
+            &state.shutdown,
+            key,
+            &staged,
+            &outcome,
+        )
+        .await;
         let NarStoreOutcome { created, signed } = outcome?;
         reservation.mark_stored();
 
@@ -700,19 +913,6 @@ mod tests {
             .collect()
     }
 
-    async fn store_temp_nar(
-        state: &gradient_core::ServerState,
-        upload: &MappedUpload,
-        compressed: &[u8],
-    ) -> gradient_storage::ServerWrittenTemporaryNarKey {
-        state
-            .nar_storage
-            .stream_reader_to_temporary_upload(&upload.stored_hash, compressed)
-            .await
-            .unwrap()
-            .0
-    }
-
     #[tokio::test]
     async fn rejects_rest_upload_when_zstd_nar_decodes_to_bytes_not_matching_claimed_nar_hash() {
         let nar_dir = tempfile::TempDir::new().unwrap();
@@ -724,19 +924,10 @@ mod tests {
             MAX_FILE_SIZE,
         )
         .unwrap();
-        let temporary = store_temp_nar(&state, &upload, &compressed).await;
 
-        let refused = super::admit_verify_import_sign_and_publish_staged_nar(
-            &state.db(),
-            super::admit_nar(
-                &state.config,
-                &state.memory.upload_admission,
-                &upload.stored_hash,
-                upload.file_size,
-            ),
-            &state.graph,
-            rest_http_api_upload_producer_with_nil_cache_id_and_no_user_or_api_key(),
-            temporary,
+        let refused = super::verify_store_nar(
+            &state.nar_storage,
+            &super::NarUploadLocation::InMemory(compressed.into()),
             &upload,
         )
         .await;
@@ -752,83 +943,6 @@ mod tests {
             collect_regular_file_paths_recursively(nar_dir.path()),
             Vec::<std::path::PathBuf>::new()
         );
-    }
-
-    #[tokio::test]
-    async fn stored_nar_keeps_original_bytes_when_staging_file_is_overwritten_during_admission_wait()
-     {
-        let nar_dir = tempfile::TempDir::new().unwrap();
-        let state = test_server_state_with_empty_database_and_local_nar_storage(nar_dir.path());
-        let nar = b"nar of the legitimate build";
-        let compressed = zstd::encode_all(&nar[..], 3).unwrap();
-        let replacement = zstd::encode_all(&b"replacement bytes"[..], 3).unwrap();
-        let upload = MappedUpload::new(
-            narinfo_part_for_bytes_with_matching_hashes(&compressed, nar),
-            &rotated(),
-            MAX_FILE_SIZE,
-        )
-        .unwrap();
-        let upload_try_id = uuid::Uuid::now_v7();
-        let (chunk, _) = state
-            .nar_storage
-            .write_upload_chunk(upload_try_id, compressed.as_slice())
-            .await
-            .unwrap();
-        let (temporary, _) = state
-            .nar_storage
-            .stream_reader_to_temporary_upload(
-                &upload.stored_hash,
-                state.nar_storage.stream_chunks(upload_try_id, vec![chunk]),
-            )
-            .await
-            .unwrap();
-
-        let write_replacement_chunk_then_wait_for_admission_future = async {
-            state
-                .nar_storage
-                .write_upload_chunk(uuid::Uuid::now_v7(), replacement.as_slice())
-                .await
-                .unwrap();
-            for staged in
-                collect_regular_file_paths_recursively(&nar_dir.path().join("upload-chunks"))
-            {
-                std::fs::write(staged, &replacement).unwrap();
-            }
-            super::admit_nar(
-                &state.config,
-                &state.memory.upload_admission,
-                &upload.stored_hash,
-                upload.file_size,
-            )
-            .await
-        };
-        super::admit_verify_import_sign_and_publish_staged_nar(
-            &state.db(),
-            write_replacement_chunk_then_wait_for_admission_future,
-            &state.graph,
-            rest_http_api_upload_producer_with_nil_cache_id_and_no_user_or_api_key(),
-            temporary,
-            &upload,
-        )
-        .await
-        .unwrap();
-
-        let key = gradient_storage::verify_zstd_nar_stream_sha256_and_sizes_against_claims(
-            compressed.as_slice(),
-            &gradient_storage::ClientClaimedNarUploadHashesAndSizes {
-                file_hash: &upload.narinfo.file_hash,
-                file_size: upload.file_size,
-                nar_hash: &upload.narinfo.nar_hash,
-                nar_size: nar.len() as u64,
-                claimed_store_path_references: &[],
-                uploaded_nar_with_stated_content_address_to_check: None,
-            },
-        )
-        .await
-        .unwrap()
-        .object_storage_key_for_store_path_hash_and_compressed_file_sha256(&upload.stored_hash);
-        let stored = state.db().storage.nar_storage.get(&key).await.unwrap();
-        assert_eq!(stored, Some(compressed));
     }
 
     const OTHER_EXAMPLE_STORE_PATH_HASH_BEFORE_CACHE_REWRITE: &str =
@@ -866,18 +980,17 @@ mod tests {
             mapper,
             MAX_FILE_SIZE,
         )?;
-        let temporary = store_temp_nar(&state, &upload, &compressed).await;
-        super::admit_verify_import_sign_and_publish_staged_nar(
+        let verified = super::verify_store_nar(
+            &state.nar_storage,
+            &super::NarUploadLocation::InMemory(compressed.into()),
+            &upload,
+        )
+        .await?;
+        super::insert_and_sign_nar(
             &state.db(),
-            super::admit_nar(
-                &state.config,
-                &state.memory.upload_admission,
-                &upload.stored_hash,
-                upload.file_size,
-            ),
             &state.graph,
             rest_http_api_upload_producer_with_nil_cache_id_and_no_user_or_api_key(),
-            temporary,
+            &verified,
             &upload,
         )
         .await

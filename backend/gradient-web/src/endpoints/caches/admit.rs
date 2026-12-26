@@ -10,22 +10,38 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::error::{WebError, WebResult};
+use crate::scope::WorkCaller;
 
 pub(crate) async fn admit(
     config: &RuntimeConfig,
     upload_admission: &Arc<UploadAdmission>,
+    sender: &WorkCaller,
     size: u64,
 ) -> WebResult<HeldPermit> {
-    admit_within(upload_admission, size, rest_wait(config)).await
+    admit_within(
+        upload_admission,
+        &sender.sender_id(),
+        size,
+        rest_wait(config),
+    )
+    .await
 }
 
 pub(super) async fn admit_nar(
     config: &RuntimeConfig,
     upload_admission: &Arc<UploadAdmission>,
+    sender: &WorkCaller,
     hash: &str,
     size: u64,
 ) -> WebResult<HeldPermit> {
-    admit_nar_within(upload_admission, hash, size, rest_wait(config)).await
+    admit_nar_within(
+        upload_admission,
+        &sender.sender_id(),
+        hash,
+        size,
+        rest_wait(config),
+    )
+    .await
 }
 
 fn rest_wait(config: &RuntimeConfig) -> Duration {
@@ -34,21 +50,24 @@ fn rest_wait(config: &RuntimeConfig) -> Duration {
 
 async fn admit_within(
     upload_admission: &Arc<UploadAdmission>,
+    uploader: &str,
     size: u64,
     wait: Duration,
 ) -> WebResult<HeldPermit> {
     let object = ObjectKey::Rest(uuid::Uuid::now_v7().to_string());
-    admit_object(upload_admission, object, size, wait).await
+    admit_object(upload_admission, uploader, object, size, wait).await
 }
 
 async fn admit_nar_within(
     upload_admission: &Arc<UploadAdmission>,
+    uploader: &str,
     hash: &str,
     size: u64,
     wait: Duration,
 ) -> WebResult<HeldPermit> {
     admit_object(
         upload_admission,
+        uploader,
         ObjectKey::Nar(hash.to_owned()),
         size,
         wait,
@@ -58,12 +77,13 @@ async fn admit_nar_within(
 
 async fn admit_object(
     upload_admission: &Arc<UploadAdmission>,
+    uploader: &str,
     object: ObjectKey,
     size: u64,
     wait: Duration,
 ) -> WebResult<HeldPermit> {
     upload_admission
-        .admit("rest", object, size, wait)
+        .admit("rest", uploader, object, size, wait)
         .await
         .ok_or(WebError::UploadBusy { retry_after: wait })
 }
@@ -83,6 +103,7 @@ mod tests {
         let mut held = Vec::new();
         while let Ok(permit) = admit_within(
             &state.memory.upload_admission,
+            "user",
             large,
             Duration::from_millis(50),
         )
@@ -95,6 +116,7 @@ mod tests {
         assert!(
             admit_within(
                 &state.memory.upload_admission,
+                "user",
                 large,
                 Duration::from_secs(1)
             )
@@ -115,6 +137,7 @@ mod tests {
 
         let waiting = admit_nar_within(
             &state.memory.upload_admission,
+            "user",
             &hash,
             1,
             Duration::from_secs(5),

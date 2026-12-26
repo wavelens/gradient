@@ -11,7 +11,8 @@ use anyhow::Context as _;
 use axum::body::Body;
 use gradient_db::chunked_upload_queries::{
     ChunkedUploadKey, ChunkedUploadRow, append_chunk_at_offset, find_chunked_upload,
-    insert_or_reset_upload, reinsert_upload_after_failed_finalize,
+    insert_chunk_at_offset, insert_or_get_upload, insert_or_reset_upload,
+    reinsert_upload_after_failed_finalize,
 };
 use gradient_storage::NarStore;
 use gradient_util::shutdown::Shutdown;
@@ -54,12 +55,7 @@ pub(crate) async fn write_chunk_at_offset<C: ConnectionTrait>(
             return Ok(other.map_or(0, |upload| upload.received_bytes));
         }
     };
-    if upload.chunk_ids.len() >= MAX_CHUNKS_PER_UPLOAD {
-        return Err(SharedRefusal::TooManyUploadChunks {
-            max: MAX_CHUNKS_PER_UPLOAD,
-        }
-        .into());
-    }
+    refuse_upload_with_max_chunks(&upload)?;
     let is_empty = data
         .fill_buf()
         .await
@@ -80,6 +76,56 @@ pub(crate) async fn write_chunk_at_offset<C: ConnectionTrait>(
         .map_or(0, |upload| upload.received_bytes))
 }
 
+pub(crate) async fn write_chunk_at_any_offset<C: ConnectionTrait>(
+    db: &C,
+    nar_storage: &NarStore,
+    key: ChunkedUploadKey<'_>,
+    offset: u64,
+    body: Body,
+    max_end: u64,
+) -> WebResult<u64> {
+    let upload = insert_or_get_upload(db, key, Uuid::now_v7()).await?;
+    let is_stored = i64::try_from(offset).is_ok_and(|o| upload.chunk_offsets.contains(&o));
+    if is_stored {
+        let mut data = into_async_read(body.into_data_stream());
+        tokio::io::copy_buf(&mut data, &mut tokio::io::sink())
+            .await
+            .context("read a chunk that is already stored")?;
+        return Ok(upload.received_bytes);
+    }
+    refuse_upload_with_max_chunks(&upload)?;
+
+    let max_size = max_end.saturating_sub(offset.max(upload.received_bytes));
+    let max_size = usize::try_from(max_size).unwrap_or(usize::MAX);
+    let data = into_async_read(Limited::new(body, max_size).into_data_stream());
+    let (chunk_id, size) = nar_storage
+        .write_upload_chunk(upload.upload_try_id, data)
+        .await?;
+    let received = match size {
+        0 => None,
+        _ => insert_chunk_at_offset(db, key, upload.upload_try_id, offset, chunk_id, size).await?,
+    };
+    if let Some(received) = received {
+        return Ok(received);
+    }
+    nar_storage
+        .delete_upload_chunk(upload.upload_try_id, chunk_id)
+        .await?;
+    Ok(find_chunked_upload(db, key)
+        .await?
+        .map_or(0, |upload| upload.received_bytes))
+}
+
+fn refuse_upload_with_max_chunks(upload: &ChunkedUploadRow) -> WebResult<()> {
+    if upload.chunk_ids.len() >= MAX_CHUNKS_PER_UPLOAD {
+        return Err(SharedRefusal::TooManyUploadChunks {
+            max: MAX_CHUNKS_PER_UPLOAD,
+        }
+        .into());
+    }
+    Ok(())
+}
+
 pub(crate) async fn delete_stored_chunks(nar_storage: &NarStore, upload_try_id: Uuid) {
     if let Err(e) = nar_storage.delete_all_upload_chunks(upload_try_id).await {
         tracing::warn!(error = %e, "Cannot delete chunks of a finished or restarted upload. Later garbage collection runs delete them.");
@@ -89,6 +135,7 @@ pub(crate) async fn delete_stored_chunks(nar_storage: &NarStore, upload_try_id: 
 pub(crate) async fn delete_chunks_or_restore_upload<C: ConnectionTrait, T>(
     db: &C,
     nar_storage: &NarStore,
+    shutdown: &Shutdown,
     key: ChunkedUploadKey<'_>,
     upload: &ChunkedUploadRow,
     result: &WebResult<T>,
@@ -102,7 +149,8 @@ pub(crate) async fn delete_chunks_or_restore_upload<C: ConnectionTrait, T>(
                 false
             });
     if !is_restored {
-        delete_stored_chunks(nar_storage, upload.upload_try_id).await;
+        let (nar_storage, upload_try_id) = (nar_storage.clone(), upload.upload_try_id);
+        shutdown.spawn(async move { delete_stored_chunks(&nar_storage, upload_try_id).await });
     }
 }
 

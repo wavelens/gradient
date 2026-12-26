@@ -211,9 +211,12 @@ pub struct MissingNarsRequest {
 #[derive(Debug, Deserialize, Serialize, utoipa::ToSchema)]
 pub struct MissingNarsResponse {
     pub missing: Vec<String>,
+    /// The server can accept chunks of one NAR in parallel and in any order for requests that include `client_upload_id`.
+    #[serde(default)]
+    pub accepts_parallel_chunks: bool,
 }
 
-#[derive(Deserialize, Serialize, utoipa::ToSchema)]
+#[derive(Clone, PartialEq, Eq, Deserialize, Serialize, utoipa::ToSchema)]
 pub struct NarinfoPart {
     pub store_path: String,
     pub file_hash: String,

@@ -3213,6 +3213,7 @@ dependencies = [
  "object_store",
  "reqwest",
  "rkyv",
+ "serde",
  "tar",
  "tempfile",
  "thiserror 2.0.21",
