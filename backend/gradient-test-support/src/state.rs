@@ -10,6 +10,7 @@ use crate::log_storage::NoopLogStorage;
 use axum_test::TestServer;
 use chrono::{DateTime, Utc};
 use gradient_core::{InstanceMemory, ServerExtensions, ServerState};
+use gradient_db::caches::binary_cache_lookup::BinaryCacheLookup;
 use gradient_db::{CacheDb, WebDb, WorkerDb};
 use gradient_entity::StorePathMapping;
 use gradient_fixtures::mock::empty_db;
@@ -19,6 +20,7 @@ use gradient_storage::{LogStorage, NarStore};
 use gradient_types::{Cli, RuntimeConfig, SecretString};
 use gradient_util::download_limit::DownloadLimit;
 use gradient_util::per_key_open_slot_limit::OpenSlotLimitPerKey;
+use gradient_util::shutdown::Shutdown;
 use sea_orm::DatabaseConnection;
 use std::sync::Arc;
 
@@ -155,6 +157,11 @@ impl TestState {
         let user_supplied_url_http_client =
             gradient_core::build_http_client_for_user_supplied_urls_from_runtime_config_and_set_as_process_git_client(&config)
                 .expect("build test HTTP client for user-supplied URLs");
+        let shutdown = Shutdown::new();
+        let binary_cache_lookup = Arc::new(BinaryCacheLookup::new(
+            &shutdown,
+            config.database.visitor_max_connections,
+        ));
         Arc::new(ServerState {
             visitor_db: WebDb::new(self.visitor_db.unwrap_or_else(|| self.web_db.clone())),
             web_db: WebDb::new(self.web_db),
@@ -168,7 +175,7 @@ impl TestState {
                 .expect("build test HTTP client"),
             user_supplied_url_http_client,
             git_host: gradient_git_host::GitHostRegistry::with_builtin(),
-            shutdown: gradient_util::shutdown::Shutdown::new(),
+            shutdown: shutdown.clone(),
             server_instance_id: gradient_types::ServerInstanceId::now_v7(),
             jwt_secret: SecretString::new(TEST_JWT_SECRET.to_string()),
             started_at: self.started_at.unwrap_or_else(Utc::now),
@@ -178,6 +185,7 @@ impl TestState {
             extensions: self.extensions,
             memory: InstanceMemory {
                 db: Default::default(),
+                binary_cache_lookup,
                 last_used_stamps: gradient_core::last_used_stamps(),
                 cache_traffic: gradient_db::metrics::cache_traffic::CacheTraffic::shared(),
                 build_progress: gradient_core::build_progress(),

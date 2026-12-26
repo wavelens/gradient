@@ -6,11 +6,12 @@
 
 use super::helpers::{
     CacheContext, cache_client_ip, client_with_incremented_forward_count, counted_stream,
-    limit_stream_bytes,
+    fetch_nar_stream, limit_stream_bytes, load_served_path_with_signatures,
 };
 use super::refusal::CacheRefusal;
 use crate::api_spec::Binary;
 use crate::client_ip::OptionalPeer;
+use crate::endpoints::exec_jobs::outputs::unsatisfiable;
 use crate::endpoints::stats::record_nar_traffic;
 use crate::error::{WebError, WebResult};
 use crate::extractors::Path;
@@ -19,8 +20,8 @@ use crate::store_paths::stored_hash;
 use anyhow::Context;
 use axum::body::Body;
 use axum::extract::{RawQuery, State};
-use axum::http::{HeaderMap, header};
-use axum::response::Response;
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
+use axum::response::{IntoResponse as _, Response};
 use bytes::Bytes;
 use futures::stream::BoxStream;
 use futures::{StreamExt as _, TryStreamExt as _};
@@ -29,9 +30,11 @@ use gradient_core::upstream::FileLookup;
 use gradient_core::upstream_source::{
     UpstreamSource, fetch_from_upstream_caches, substitution_sources,
 };
-use gradient_db::caches::upstream::pull_through_upstream_caches;
 use gradient_db::metrics::cache_traffic::StorePathReader;
 use gradient_sources::get_hash_from_url;
+use gradient_storage::NarStore;
+use gradient_types::{MCachedPath, RuntimeConfig};
+use gradient_wire::constants::PRESIGN_TTL;
 use std::sync::Arc;
 use uuid::Uuid;
 
@@ -45,11 +48,18 @@ const MAX_COMPRESSED_NAR_BYTES: u64 = 16 * 1024 * 1024 * 1024;
     summary = "NAR",
     description = "Compressed NAR archive of a store path.",
     params(("cache" = String, Path), ("path" = String, Path)),
-    responses((status = OK, description = "NAR stream", body = Binary, content_type = "application/x-nix-nar"), WebError)
+    responses(
+        (status = OK, description = "NAR stream", body = Binary, content_type = "application/x-nix-nar"),
+        (status = PARTIAL_CONTENT, description = "Rest of the NAR from the offset in the `Range` header", body = Binary, content_type = "application/x-nix-nar"),
+        (status = TEMPORARY_REDIRECT, description = "Signed S3 URL of the NAR"),
+        (status = RANGE_NOT_SATISFIABLE, description = "The range starts at or past the size"),
+        WebError
+    )
 )]
 pub async fn nar(
     state: State<Arc<ServerState>>,
     OptionalPeer(peer): OptionalPeer,
+    method: Method,
     headers: HeaderMap,
     Path((cache, path)): Path<(String, String)>,
 ) -> WebResult<Response> {
@@ -63,7 +73,7 @@ pub async fn nar(
     let ctx = CacheContext::load(
         &state.web_db,
         &state.jwt_secret,
-        &state.memory.last_used_stamps,
+        &state.memory,
         &headers,
         client_ip,
         cache,
@@ -72,22 +82,42 @@ pub async fn nar(
 
     let mapper = state.cache_mapper(ctx.cache.id);
     let effective_hash = stored_hash(&mapper, &path_hash)?;
-    let (size, stream) = super::helpers::fetch_nar_stream(
+    let cache_id = ctx.cache.id;
+    let cached_path = load_served_path_with_signatures(
         &state.web_db,
-        &state.nar_storage,
-        ctx.cache.id,
+        &state.memory.binary_cache_lookup,
+        cache_id,
         &effective_hash,
     )
-    .await?;
+    .await?
+    .cached_path;
+    let stated_size = cached_path
+        .file_size
+        .and_then(|size| u64::try_from(size).ok());
+    let offset = stated_size
+        .and_then(|_| parse_range_start_offset(&headers))
+        .unwrap_or(0);
+    if let Some(size) = stated_size.filter(|size| offset > 0 && offset >= *size) {
+        return unsatisfiable(size);
+    }
+    if let Some((size, url)) =
+        signed_s3_redirect_url(&state.config, &state.nar_storage, &method, &cached_path).await?
+    {
+        let traffic = &state.memory.cache_traffic;
+        record_nar_traffic(traffic, cache_id, (size - offset) as i64);
+        traffic.record_path_read(StorePathReader::Cache(cache_id), &effective_hash);
+        let location = [(header::LOCATION, url)];
+        return Ok((StatusCode::TEMPORARY_REDIRECT, location).into_response());
+    }
+    let (size, stream) = fetch_nar_stream(&state.nar_storage, &cached_path, offset).await?;
 
-    let cache_id = ctx.cache.id;
     let served_state = Arc::clone(&state);
     let record_served = move |size: u64| {
         record_nar_traffic(&served_state.memory.cache_traffic, cache_id, size as i64);
     };
     let stream = match size {
         Some(size) => {
-            record_served(size);
+            record_served(size.saturating_sub(offset));
             stream
         }
         None => counted_stream(stream, record_served),
@@ -97,7 +127,73 @@ pub async fn nar(
         .cache_traffic
         .record_path_read(StorePathReader::Cache(cache_id), &effective_hash);
 
-    nar_response(size, stream)
+    let mut response = match size {
+        Some(size) if offset > 0 => nar_partial_response(offset, size, stream)?,
+        size => nar_response(size, stream)?,
+    };
+    if size.is_some() && stated_size.is_some() {
+        response
+            .headers_mut()
+            .insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    }
+    Ok(response)
+}
+
+fn parse_range_start_offset(headers: &HeaderMap) -> Option<u64> {
+    if headers.contains_key(header::IF_RANGE) {
+        return None;
+    }
+    let range = headers.get(header::RANGE)?.to_str().ok()?;
+    let start = range.strip_prefix("bytes=")?.strip_suffix('-')?;
+    start.parse().ok()
+}
+
+async fn signed_s3_redirect_url(
+    config: &RuntimeConfig,
+    nar_storage: &NarStore,
+    method: &Method,
+    cached_path: &MCachedPath,
+) -> WebResult<Option<(u64, String)>> {
+    let enabled = config
+        .s3
+        .as_ref()
+        .is_some_and(|s3| s3.redirect_to_signed_url);
+    let size = cached_path
+        .file_size
+        .and_then(|size| u64::try_from(size).ok());
+    let Some(size) =
+        size.filter(|size| enabled && method == Method::GET && !nar_storage.hot().admits(*size))
+    else {
+        return Ok(None);
+    };
+    let url = nar_storage
+        .presigned_get_url(&cached_path.nar_object_storage_key, PRESIGN_TTL)
+        .await
+        .context("sign the S3 URL of a NAR")?;
+    Ok(url.map(|url| {
+        (
+            size,
+            url.as_full_url_with_access_credential_query().to_owned(),
+        )
+    }))
+}
+
+fn nar_partial_response(
+    offset: u64,
+    size: u64,
+    stream: BoxStream<'static, anyhow::Result<Bytes>>,
+) -> WebResult<Response> {
+    let rest = size
+        .checked_sub(offset)
+        .context("the NAR in storage ends before the requested range")?;
+    let mut response = nar_response(Some(rest), stream)?;
+    *response.status_mut() = StatusCode::PARTIAL_CONTENT;
+    let range = format!("bytes {offset}-{}/{size}", size - 1);
+    response.headers_mut().insert(
+        header::CONTENT_RANGE,
+        HeaderValue::from_str(&range).context("build the Content-Range header")?,
+    );
+    Ok(response)
 }
 
 #[utoipa::path(
@@ -121,14 +217,18 @@ pub async fn upstream_nar(
     let ctx = CacheContext::load(
         &state.web_db,
         &state.jwt_secret,
-        &state.memory.last_used_stamps,
+        &state.memory,
         &headers,
         client_ip,
         cache_name,
     )
     .await?;
 
-    let upstream_caches = pull_through_upstream_caches(&state.web_db, &ctx.cache).await?;
+    let upstream_caches = state
+        .memory
+        .binary_cache_lookup
+        .upstream_caches_for_passed_paths(&state.web_db, &ctx.cache)
+        .await?;
 
     let sources = named_first(
         substitution_sources(&upstream_caches, &state.config.secrets.crypt_file).await,

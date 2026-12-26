@@ -15,6 +15,7 @@ use gradient_entity::{EXAMPLE_ORIGINAL_HASH, EXAMPLE_STORED_HASH, RotatedHashMap
 use gradient_fixtures::database::TestDatabase;
 use gradient_fixtures::mock::mock_db;
 use gradient_storage::NarStore;
+use gradient_test_support::cache_fixture::mock_narinfo_row;
 use gradient_test_support::prelude::test_cli;
 use gradient_test_support::state::TestState;
 use gradient_types::ids::*;
@@ -67,6 +68,19 @@ fn served(hash: &str) -> gradient_entity::cached_path::Model {
     }
 }
 
+fn mock_narinfo_row_for_test_cache(
+    cached_path: gradient_entity::cached_path::Model,
+) -> std::collections::BTreeMap<&'static str, sea_orm::Value> {
+    mock_narinfo_row(
+        cached_path,
+        gradient_entity::cached_path_signature::Model {
+            cache: cache_id(),
+            signature: Some(vec![0x42; 64]),
+            ..Default::default()
+        },
+    )
+}
+
 /// The blob must span several storage stream chunks to exercise reassembly.
 fn blob() -> Vec<u8> {
     (0..256 * 1024u32)
@@ -80,7 +94,7 @@ async fn nar_serve_streams_stored_blob_byte_for_byte() {
 
     let db = mock_db()
         .append_query_results([vec![cache_row()]])
-        .append_query_results([vec![served(STORE_HASH)]])
+        .append_query_results([vec![mock_narinfo_row_for_test_cache(served(STORE_HASH))]])
         .into_connection();
 
     let nar_storage = NarStore::local(&cli.server.base_dir).expect("create test NarStore");
@@ -136,11 +150,13 @@ async fn nar_route_streams_chunked_when_size_unknown() {
         .concat();
     let db = mock_db()
         .append_query_results([vec![cache_row()]])
-        .append_query_results([vec![gradient_entity::cached_path::Model {
-            nar_object_storage_key: format!("/nix/store/{path}"),
-            file_hash: None,
-            ..served(STORE_HASH)
-        }]])
+        .append_query_results([vec![mock_narinfo_row_for_test_cache(
+            gradient_entity::cached_path::Model {
+                nar_object_storage_key: format!("/nix/store/{path}"),
+                file_hash: None,
+                ..served(STORE_HASH)
+            },
+        )]])
         .into_connection();
     let nar_storage = NarStore::nix_store(
         &tmp.path().join("base"),
@@ -180,9 +196,9 @@ async fn nar_serve_answers_from_the_hot_cache_on_the_second_request() {
     let cli = test_cli();
     let db = mock_db()
         .append_query_results([vec![cache_row()]])
-        .append_query_results([vec![served(STORE_HASH)]])
+        .append_query_results([vec![mock_narinfo_row_for_test_cache(served(STORE_HASH))]])
         .append_query_results([vec![cache_row()]])
-        .append_query_results([vec![served(STORE_HASH)]])
+        .append_query_results([vec![mock_narinfo_row_for_test_cache(served(STORE_HASH))]])
         .into_connection();
 
     let nar_storage = NarStore::local(&cli.server.base_dir)
@@ -279,7 +295,9 @@ async fn a_nar_url_store_hash_is_mapped_inbound() {
     let cli = test_cli();
     let db = mock_db()
         .append_query_results([vec![cache_row()]])
-        .append_query_results([vec![served(EXAMPLE_STORED_HASH)]])
+        .append_query_results([vec![mock_narinfo_row_for_test_cache(served(
+            EXAMPLE_STORED_HASH,
+        ))]])
         .into_connection();
     let nar_storage = NarStore::local(&cli.server.base_dir).expect("create test NarStore");
     nar_storage
@@ -673,4 +691,122 @@ async fn build_trace_realisation_route_returns_output_path_for_each_output_with_
     );
     drop(server);
     readers.db.finish().await;
+}
+
+async fn get_nar_with_range(
+    nar_storage: NarStore,
+    s3: Option<gradient_types::S3Config>,
+    range: &str,
+) -> axum_test::TestResponse {
+    let row = gradient_entity::cached_path::Model {
+        file_size: Some(blob().len() as i64),
+        ..served(STORE_HASH)
+    };
+    let db = mock_db()
+        .append_query_results([vec![cache_row()]])
+        .append_query_results([vec![mock_narinfo_row_for_test_cache(row)]])
+        .into_connection();
+    let state = TestState::new()
+        .web_db(db)
+        .nar_storage(nar_storage)
+        .config(move |config| config.s3 = s3)
+        .build();
+    let router = gradient_web::create_router(state)
+        .expect("router")
+        .layer(MockConnectInfo(
+            "127.0.0.1:0".parse::<SocketAddr>().unwrap(),
+        ));
+    TestServer::new(router)
+        .get(&format!("/cache/test-cache/nar/{STORE_HASH}.nar.zst"))
+        .add_header("range", range)
+        .await
+}
+
+#[tokio::test]
+async fn a_range_request_resumes_a_nar_from_disk_and_from_the_hot_cache() {
+    let data = blob();
+    for hot_bytes in [0, 4 * 1024 * 1024] {
+        let dir = tempfile::tempdir().unwrap();
+        let store = NarStore::local(dir.path())
+            .unwrap()
+            .with_hot_cache(gradient_storage::HotNarCache::new(hot_bytes, hot_bytes));
+        store.put(STORE_HASH, data.clone()).await.unwrap();
+        store.open(STORE_HASH, 0).await.unwrap();
+
+        let rest = get_nar_with_range(store.clone(), None, "bytes=1000-").await;
+        rest.assert_status(axum::http::StatusCode::PARTIAL_CONTENT);
+        assert_eq!(rest.as_bytes().as_ref(), &data[1000..]);
+        assert_eq!(
+            rest.header("content-range").to_str().unwrap(),
+            format!("bytes 1000-{}/{}", data.len() - 1, data.len())
+        );
+
+        for past_the_end in [data.len(), data.len() + 1] {
+            let range = format!("bytes={past_the_end}-");
+            let refused = get_nar_with_range(store.clone(), None, &range).await;
+            refused.assert_status(axum::http::StatusCode::RANGE_NOT_SATISFIABLE);
+            assert_eq!(
+                refused.header("content-range").to_str().unwrap(),
+                format!("bytes */{}", data.len())
+            );
+        }
+
+        for unusable in ["bytes=5-9", "bytes=-5", "bytes=0-", "lines=5-"] {
+            let full = get_nar_with_range(store.clone(), None, unusable).await;
+            full.assert_status_ok();
+            assert_eq!(full.header("accept-ranges"), "bytes");
+            assert_eq!(full.as_bytes().as_ref(), data, "{unusable}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn large_nars_redirect_to_s3_only_with_the_option_enabled() {
+    let s3 = |redirect_to_signed_url| gradient_types::S3Config {
+        bucket: "bucket".into(),
+        region: "us-east-1".into(),
+        endpoint: Some("http://127.0.0.1:1".into()),
+        access_key_id: Some("key".into()),
+        secret_access_key_file: None,
+        prefix: "nars-of-test/".into(),
+        virtual_hosted_style: false,
+        redirect_to_signed_url,
+        no_progress_timeout: std::time::Duration::from_secs(1),
+        max_retries: 0,
+        retry_timeout: std::time::Duration::from_secs(1),
+    };
+    let store = |hot_bytes| {
+        NarStore::s3(
+            "bucket",
+            "us-east-1",
+            Some("http://127.0.0.1:1"),
+            Some("key"),
+            Some("secret"),
+            "nars-of-test/",
+            false,
+            gradient_storage::S3Timeouts {
+                max_retries: 0,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .with_hot_cache(gradient_storage::HotNarCache::new(hot_bytes, hot_bytes))
+    };
+
+    let redirect = get_nar_with_range(store(0), Some(s3(true)), "bytes=0-").await;
+    redirect.assert_status(axum::http::StatusCode::TEMPORARY_REDIRECT);
+    let location = redirect.header("location").to_str().unwrap().to_owned();
+    assert!(
+        location.starts_with("http://127.0.0.1:1/bucket/nars-of-test/"),
+        "{location}"
+    );
+    assert!(location.contains("X-Amz-Signature="), "{location}");
+
+    for (hot_bytes, enabled) in [(0, false), (4 * 1024 * 1024, true)] {
+        let from_server = get_nar_with_range(store(hot_bytes), Some(s3(enabled)), "bytes=0-").await;
+        assert!(
+            from_server.maybe_header("location").is_none(),
+            "{hot_bytes} {enabled}"
+        );
+    }
 }

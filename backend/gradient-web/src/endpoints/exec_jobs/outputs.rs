@@ -108,7 +108,7 @@ fn limited_to(
     })
 }
 
-fn unsatisfiable(size: u64) -> WebResult<Response> {
+pub(crate) fn unsatisfiable(size: u64) -> WebResult<Response> {
     Response::builder()
         .status(StatusCode::RANGE_NOT_SATISFIABLE)
         .header(header::CONTENT_RANGE, format!("bytes */{size}"))

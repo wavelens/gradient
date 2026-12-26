@@ -41,7 +41,7 @@ pub async fn log(
     let ctx = CacheContext::load(
         &state.web_db,
         &state.jwt_secret,
-        &state.memory.last_used_stamps,
+        &state.memory,
         &headers,
         client_ip,
         cache,

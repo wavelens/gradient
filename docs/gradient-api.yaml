@@ -18013,6 +18013,16 @@ paths:
             application/x-nix-nar:
               schema:
                 $ref: '#/components/schemas/Binary'
+        '206':
+          description: Rest of the NAR from the offset in the `Range` header
+          content:
+            application/x-nix-nar:
+              schema:
+                $ref: '#/components/schemas/Binary'
+        '307':
+          description: Signed S3 URL of the NAR
+        '416':
+          description: The range starts at or past the size
         default:
           $ref: '#/components/responses/Error'
       security:

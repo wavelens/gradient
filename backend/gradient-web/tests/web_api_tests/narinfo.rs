@@ -12,6 +12,7 @@
 use axum_test::TestServer;
 use gradient_entity::{EXAMPLE_ORIGINAL_HASH, EXAMPLE_STORED_HASH, RotatedHashMapping};
 use gradient_fixtures::mock::mock_db;
+use gradient_test_support::cache_fixture::mock_narinfo_row;
 use gradient_test_support::state::TestState;
 use gradient_types::ids::*;
 use gradient_web::create_router;
@@ -196,8 +197,7 @@ fn mock_database_for_narinfo_tests_with_public_cache_deriver_and_signature_rows(
 
     mock_db()
         .append_query_results([vec![cache_row]])
-        .append_query_results([vec![cached_path_row]])
-        .append_query_results([vec![cached_path_sig_row]])
+        .append_query_results([vec![mock_narinfo_row(cached_path_row, cached_path_sig_row)]])
         .into_connection()
 }
 
@@ -310,8 +310,7 @@ async fn narinfo_returns_404_when_signature_null() {
 
     let db = mock_db()
         .append_query_results([vec![cache_row]])
-        .append_query_results([vec![cached_path_row]])
-        .append_query_results([vec![unsigned_sig_row]])
+        .append_query_results([vec![mock_narinfo_row(cached_path_row, unsigned_sig_row)]])
         .append_query_results([Vec::<gradient_entity::cache_upstream::Model>::new()])
         .into_connection();
 
@@ -365,8 +364,7 @@ async fn a_narinfo_names_the_path_the_client_asked_for() {
     };
     let db = mock_db()
         .append_query_results([vec![cache_row]])
-        .append_query_results([vec![cached_path_row]])
-        .append_query_results([vec![signature_row]])
+        .append_query_results([vec![mock_narinfo_row(cached_path_row, signature_row)]])
         .into_connection();
     let state = TestState::new()
         .web_db(db.clone())
