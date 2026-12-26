@@ -83,10 +83,12 @@
 
   # Rate limiting and the audit log use X-Forwarded-For from this proxy. Replace the value from the client in nginx. Don't append to it.
   serverLocation = extraConfig: {
-    proxyPass = "http://${cfg.listenAddr}:${toString cfg.port}";
-    proxyWebsockets = true;
+    proxyPass = "http://gradient_server";
     recommendedProxySettings = false;
     extraConfig = ''
+      proxy_http_version 1.1;
+      proxy_set_header Upgrade $http_upgrade;
+      proxy_set_header Connection $gradient_connection_header;
       proxy_set_header X-Forwarded-For $remote_addr;
     '' + extraConfig;
   };
@@ -895,7 +897,16 @@ in {
 
       nginx = lib.mkIf cfg.reverseProxy.nginx.enable {
         enable = true;
-        appendHttpConfig = lib.mkIf cfg.frontend.enable ''
+        upstreams.gradient_server = {
+          servers."${cfg.listenAddr}:${toString cfg.port}" = { };
+          extraConfig = "keepalive 64;";
+        };
+        appendHttpConfig = ''
+          map $http_upgrade $gradient_connection_header {
+            default upgrade;
+            "" "";
+          }
+        '' + lib.optionalString cfg.frontend.enable ''
           map $uri $gradient_content_security_policy {
             /index.html "${indexContentSecurityPolicy}";
           }
@@ -931,6 +942,10 @@ in {
           );
           locations = lib.genAttrs gradient_path_prefixes (_: serverLocation ''
             client_max_body_size ${toString proxyMaxBodyBytes};
+            # The default buffers of Nginx slow the binary cache. Each uploaded chunk must wait for many round trips with a 16 KB buffer for the request body. Parallel NAR downloads run at a quarter of the speed with a 4 KB buffer for the response.
+            client_body_buffer_size 1m;
+            proxy_buffer_size 256k;
+            proxy_buffers 4 256k;
             proxy_buffering off;
             proxy_request_buffering off;
             proxy_connect_timeout 1h;

@@ -285,6 +285,7 @@ ORDER BY cache.name, stored.package;
 - Large NARs upload in parallel in 8 MiB chunks. Chunked REST uploads that started before the upgrade don't resume. The CLI can resend them.
 - NAR downloads accept `Range: bytes=<offset>-` requests. Nix can continue an interrupted download.
 - The option `services.gradient.s3.redirectToSignedUrl` can redirect NAR downloads to S3. The default state is off. All binary cache clients need access to the S3 endpoint once the option is on.
+- The Nginx settings in the module now reuse connections to the server and use larger buffers. Copy the new buffer settings into a custom reverse proxy. See [Reverse Proxy and TLS](../get-started/installation.md#5-reverse-proxy-and-tls).
 
 ### Cache Client Connections
 
