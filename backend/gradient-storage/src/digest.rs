@@ -7,7 +7,7 @@
 use crate::nar_reader::nar_reader_from_zstd;
 use gradient_util::nix_hash::{is_nix32_char, is_nix32_hash, normalize_nar_hash};
 use gradient_wire::constants::NAR_ZSTD_LEVEL;
-use gradient_wire::content_addressed_store_path_from_name_address_references::path_for;
+use gradient_wire::content_addressed_store_path_from_name_address_references::path_for_with_self_reference;
 use gradient_wire::nar_content_address::ContentAddressHasher;
 use harmonia_store_content_address::{ContentAddress, ContentAddressMethodAlgorithm};
 use harmonia_store_path::{StorePath, StorePathSet};
@@ -61,7 +61,7 @@ pub enum VerifyError {
     )]
     ComputedStorePathDiffersFromUploadedStorePath { uploaded: String, computed: String },
     #[error(
-        "The NAR can't have the content address {content_address}. A flat or text address needs exactly one regular file and a Git address needs SHA-1 or SHA-256."
+        "The NAR can't have the content address {content_address}. A flat or text address needs exactly one regular file and a Git address needs SHA-1 or SHA-256. Store paths with their own hash part need a complete NAR with at most 1048576 copies of that hash."
     )]
     NarCannotHaveContentAddressMethod { content_address: String },
     #[error(transparent)]
@@ -421,7 +421,7 @@ fn verify_content_address_and_uploaded_store_path(
             computed: computed.to_string(),
         });
     }
-    let references = references
+    let mut references = references
         .iter()
         .map(|reference| {
             StorePath::from_base_path(reference.rsplit('/').next().unwrap_or(reference)).map_err(
@@ -435,8 +435,11 @@ fn verify_content_address_and_uploaded_store_path(
     let name = base_name
         .split_once('-')
         .map_or(base_name, |(_, name)| name);
-    let computed_path = path_for(name, &computed, &references)
-        .map_or_else(|error| error.to_string(), |path| path.to_string());
+    let refers_to_itself =
+        StorePath::from_base_path(base_name).is_ok_and(|own_path| references.remove(&own_path));
+    let computed_path =
+        path_for_with_self_reference(name, &computed, &references, refers_to_itself)
+            .map_or_else(|error| error.to_string(), |path| path.to_string());
     if computed_path != base_name {
         return Err(VerifyError::ComputedStorePathDiffersFromUploadedStorePath {
             uploaded: uploaded.store_path.to_owned(),
@@ -484,11 +487,17 @@ impl<'a> NarDigestVerifier<'a> {
             Some(uploaded) => uploaded
                 .content_address_method_and_hash_algorithm_to_check()?
                 .map(|method_algorithm| {
-                    (
-                        uploaded,
-                        method_algorithm,
-                        ContentAddressHasher::new(method_algorithm),
-                    )
+                    let base_name = uploaded.base_name();
+                    let refers_to_itself = claimed_store_path_references
+                        .iter()
+                        .any(|reference| reference.rsplit('/').next() == Some(base_name));
+                    let hasher = match base_name.split_once('-') {
+                        Some((own_hash, _)) if refers_to_itself => {
+                            ContentAddressHasher::new_with_own_hash(method_algorithm, own_hash)
+                        }
+                        _ => ContentAddressHasher::new(method_algorithm),
+                    };
+                    (uploaded, method_algorithm, hasher)
                 }),
             None => None,
         };
@@ -623,6 +632,7 @@ pub async fn verify_zstd_nar_stream_sha256_and_sizes_against_claims<R: AsyncRead
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gradient_wire::content_addressed_store_path_from_name_address_references::path_for;
     use harmonia_utils_hash::Hash;
 
     const NAR: &[u8] = b"gradient nar integrity check";
@@ -965,6 +975,35 @@ mod tests {
             zstd::encode_all(nar.as_slice(), NAR_ZSTD_LEVEL).unwrap()
         );
         assert!(hashes.server_computed_store_path());
+    }
+
+    #[tokio::test]
+    async fn content_address_of_a_nix_built_path_that_refers_to_itself_is_verified() {
+        let store_path = "/nix/store/6hq42kcs3m6a9cv31m6mkfz0iql1r9zm-self";
+        let content_address = "fixed:r:sha256:1wammgn07x6zn9hkbr1lx86smlkabr2vbvai16cp69ywlp0ia1wh"
+            .parse::<ContentAddress>()
+            .unwrap();
+        let references = [store_path.to_owned()];
+        let own_text = format!("{store_path}\n");
+        let changed_text = format!("{store_path}!");
+        for (text, valid) in [(own_text, true), (changed_text, false)] {
+            let nar = build_regular_file_nar_bytes_with_contents(text.as_bytes()).await;
+            let result =
+                run_nar_verifier_on_bytes_with_uploaded_path_and_optional_stated_content_address(
+                    &nar,
+                    store_path,
+                    Some(content_address),
+                    &references,
+                )
+                .await;
+            match result {
+                Ok(hashes) => assert!(valid && hashes.server_computed_store_path()),
+                Err(error) => assert!(
+                    !valid && matches!(error, VerifyError::ContentAddressHashMismatch { .. }),
+                    "{error}"
+                ),
+            }
+        }
     }
 
     #[tokio::test]
