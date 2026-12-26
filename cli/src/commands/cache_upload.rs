@@ -12,6 +12,7 @@ use crate::output::{ExitKind, Output};
 use bytes::{Buf as _, Bytes};
 use clap_complete::engine::ArgValueCompleter;
 use connector::api::NarinfoPart;
+use connector::api::nix_cache::from_str_lenient;
 use futures::future::{self, FutureExt as _};
 use futures::stream::{self, Stream, StreamExt as _, TryStreamExt as _};
 use std::path::PathBuf;
@@ -43,7 +44,7 @@ pub async fn handle(args: UploadArgs, out: Output) {
     if let (Some(nar_file), Some(narinfo_path)) = (&args.nar_file, &args.narinfo) {
         let narinfo_text = std::fs::read_to_string(narinfo_path)
             .unwrap_or_else(|e| out.err(ExitKind::Usage, format!("cannot read narinfo: {e}")));
-        let ni = Narinfo::parse(&narinfo_text)
+        let ni = from_str_lenient::<Narinfo>(&narinfo_text)
             .unwrap_or_else(|e| out.err(ExitKind::Usage, format!("bad narinfo: {e}")));
         check_narinfo_compression_is_zstd(&ni).unwrap_or_else(|e| out.err(ExitKind::Usage, e));
         let bytes = std::fs::read(nar_file)
