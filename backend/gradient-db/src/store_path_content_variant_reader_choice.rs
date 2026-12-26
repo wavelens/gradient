@@ -28,6 +28,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
+use uuid::Uuid;
 
 const MIN_INPUT_CLOSURE_SET_RECOMPUTE_INTERVAL: Duration = Duration::from_secs(5);
 
@@ -218,6 +219,17 @@ crate::sql_fn! {
     ),
         params = [CachedPathHashes(64), CacheId];
 
+    CONTENT_VARIANT_ROWS_SERVED_BY_BINARY_CACHE_WITH_SIGNATURES_FOR_STORE_HASHES_QUERY = || format!(
+        "SELECT wanted.cache AS reading_cache, chosen.*, served.signature, \
+                served.previous_signing_key_signature \
+         FROM unnest($1::uuid[], $2::text[]) wanted(cache, hash) \
+         CROSS JOIN LATERAL ({choice}) chosen \
+         JOIN cached_path_signature served \
+           ON served.cached_path = chosen.id AND served.cache = wanted.cache",
+        choice = cached_path_by_store_hash_subquery_sql("wanted.hash", "wanted.cache"),
+    ),
+        params = [RepeatedCacheIds(64), CachedPathHashes(64)];
+
     TRUSTED_CONTENT_VARIANT_PER_STORE_HASH_FOR_PROJECT_QUERY = || per_wanted_hash(
         &single_cached_path_sql_for_project_and_store_hash("wanted.hash", "$2::uuid"),
         "",
@@ -372,6 +384,36 @@ pub async fn get_content_variants_served_by_binary_cache_for_store_path_hashes<
     })
     .await
     .map(by_hash)
+}
+
+#[derive(Debug, Clone, FromQueryResult)]
+pub struct CachedPathWithSignatures {
+    #[sea_orm(nested)]
+    pub cached_path: MCachedPath,
+    pub reading_cache: CacheId,
+    pub signature: Option<Vec<u8>>,
+    pub previous_signing_key_signature: Option<Vec<u8>>,
+}
+
+pub async fn get_content_variants_by_cache_and_store_path_hash<C: ConnectionTrait>(
+    db: &C,
+    wanted: Vec<(CacheId, String)>,
+) -> Result<HashMap<(CacheId, String), CachedPathWithSignatures>, DbErr> {
+    let (caches, hashes): (Vec<Uuid>, Vec<String>) = wanted
+        .into_iter()
+        .map(|(cache, hash)| (cache.into_inner(), hash))
+        .unzip();
+    let rows = CachedPathWithSignatures::find_by_statement(
+        CONTENT_VARIANT_ROWS_SERVED_BY_BINARY_CACHE_WITH_SIGNATURES_FOR_STORE_HASHES_QUERY
+            .bind([caches.into(), hashes.into()]),
+    )
+    .all(db)
+    .await?;
+
+    Ok(rows
+        .into_iter()
+        .map(|row| ((row.reading_cache, row.cached_path.hash.clone()), row))
+        .collect())
 }
 
 pub async fn highest_ranked_trusted_content_variant_by_store_path_hash_for_project<

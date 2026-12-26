@@ -20,7 +20,6 @@ use gradient_core::ServerState;
 use gradient_core::upstream::{FileLookup, UpstreamProbe, find_first_signed_upstream_narinfo};
 use gradient_core::upstream_source::{credential_of_upstream_row, substitutes_from};
 use gradient_db::WebDb;
-use gradient_db::caches::upstream::pull_through_upstream_caches;
 use gradient_sources::{CacheSigner, get_hash_from_url};
 use gradient_types::*;
 use std::sync::Arc;
@@ -83,7 +82,7 @@ pub async fn nix_cache_info(
     let ctx = CacheContext::load(
         &state.web_db,
         &state.jwt_secret,
-        &state.memory.last_used_stamps,
+        &state.memory,
         &headers,
         client_ip,
         cache,
@@ -140,7 +139,7 @@ pub async fn gradient_cache_info(
     CacheContext::load(
         &state.web_db,
         &state.jwt_secret,
-        &state.memory.last_used_stamps,
+        &state.memory,
         &headers,
         client_ip,
         cache,
@@ -197,7 +196,7 @@ pub async fn path(
     let ctx = CacheContext::load(
         &state.web_db,
         &state.jwt_secret,
-        &state.memory.last_used_stamps,
+        &state.memory,
         &headers,
         client_ip,
         cache,
@@ -205,13 +204,14 @@ pub async fn path(
     .await?;
 
     let mapper = state.cache_mapper(ctx.cache.id);
-    let stored_hash = mapper.inbound_hash(store_hash.clone()).to_string();
+    let stored_hash = mapper.inbound_hash(store_hash).to_string();
     let own_path = get_nar_by_hash(
         &state.web_db,
-        &state.config,
-        ctx.cache.clone(),
+        &state.memory.binary_cache_lookup,
+        &state.config.server.serve_url,
+        &ctx.cache,
         &mapper,
-        store_hash,
+        &stored_hash,
     )
     .await;
     match own_path {
@@ -224,14 +224,29 @@ pub async fn path(
         Err(error) => return Err(error),
     }
 
+    let upstream_caches = state
+        .memory
+        .binary_cache_lookup
+        .upstream_caches_for_passed_paths(&state.web_db, &ctx.cache)
+        .await?;
+    if !upstream_caches.iter().any(substitutes_from) {
+        return Err(WebError::not_found(Resource::Path));
+    }
     let Some(http) =
         client_with_incremented_forward_count(&headers, &state.user_supplied_url_http_client)
     else {
         return Err(WebError::not_found(Resource::Path));
     };
     let _lookup = acquire_upstream_lookup(client_ip).await?;
-    let proxied =
-        fetch_from_upstream(&state.web_db, &http, &state.config, &ctx.cache, &path_hash).await?;
+    let proxied = fetch_from_upstream(
+        &state.web_db,
+        &state.config,
+        &http,
+        upstream_caches,
+        &ctx.cache,
+        &path_hash,
+    )
+    .await?;
     if let Some(path_info) = proxied {
         let response =
             build_narinfo_http_response(path_info, flag.is_set(), &path_hash, ctx.cache.id)?;
@@ -264,17 +279,14 @@ fn build_narinfo_http_response(
 
 async fn fetch_from_upstream(
     db: &WebDb,
-    http: &gradient_util::http::HttpClientForUserSuppliedUrls,
     config: &RuntimeConfig,
+    http: &gradient_util::http::HttpClientForUserSuppliedUrls,
+    upstream_rows: Vec<MCacheUpstream>,
     cache: &MCache,
     path_hash: &str,
 ) -> WebResult<Option<NixPathInfo>> {
     let mut upstream_caches: Vec<UpstreamProbe> = Vec::new();
-    for upstream in pull_through_upstream_caches(db, cache)
-        .await?
-        .into_iter()
-        .filter(substitutes_from)
-    {
+    for upstream in upstream_rows.into_iter().filter(substitutes_from) {
         let Some(url) = upstream.url.as_deref().and_then(|stored| {
             gradient_db::caches::upstream::parse_stored_upstream_cache_url(upstream.id, stored)
         }) else {

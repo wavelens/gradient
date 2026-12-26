@@ -1655,6 +1655,19 @@
   },
   {
     "group": "s3",
+    "field": "redirect_to_signed_url",
+    "flag": "s3-redirect-to-signed-url",
+    "env": "GRADIENT_S3_REDIRECT_TO_SIGNED_URL",
+    "type": "bool",
+    "description": "NAR downloads get a redirect to a signed S3 URL that is valid for one hour. The bytes then\nskip the server. All clients of the binary cache need access to the S3 endpoint. NARs small\nenough for the memory cache still come from the server.",
+    "default": "false",
+    "values": [
+      "true",
+      "false"
+    ]
+  },
+  {
+    "group": "s3",
     "field": "read_timeout_secs",
     "flag": "s3-read-timeout-secs",
     "env": "GRADIENT_S3_READ_TIMEOUT_SECS",

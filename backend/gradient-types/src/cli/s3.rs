@@ -38,6 +38,12 @@ pub struct S3Args {
     /// path style. It has no effect without a custom endpoint.
     #[arg(default_value_t = false)]
     pub virtual_hosted_style: bool,
+    /// NAR downloads get a redirect to a signed S3 URL that is valid for one hour. The bytes then
+    /// skip the server. All clients of the binary cache need access to the S3 endpoint. NARs small
+    /// enough for the memory cache still come from the server.
+    #[arg(default_value_t = false)]
+    #[show_in_admin_config_view]
+    pub redirect_to_signed_url: bool,
     /// The number of seconds that pass without progress before an S3 request can fail. Bytes of
     /// the request body that were sent, response headers and response data that was received all
     /// count as progress. Uploads and downloads of any size continue when progress is present.

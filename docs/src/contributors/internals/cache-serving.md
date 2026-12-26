@@ -76,6 +76,10 @@ sequenceDiagram
 | `cached_path` | Sizes, hashes, references, and `CA:` for content-addressed paths. Also serve as fallback for `.drv` files and standalone paths |
 | `cached_path_signature` | `Sig:` lines, plus the access check |
 
+- The server can combine concurrent narinfo lookups into one Postgres query with up to 512 store hashes. These lookups can use at most half of the connections in `database.visitor.maxConnections`. Other lookups wait for the next query (`gradient-db/src/lookup_batching.rs`).
+- `GET /cache/{cache}/nar/<store hash>.nar.zst` can accept `Range: bytes=<offset>-` and respond with `206`. Requests with other range formats or with `If-Range` receive the full NAR with `200`. NARs from the `nix-store` backend always start at byte 0.
+- `s3.redirectToSignedUrl` can respond to NAR requests with `307` to a signed S3 URL. Access checks happen before the redirect. The server can still return NARs that fit in the memory cache.
+
 ### Pull-Through
 
 - The server rewrites the `URL:` of an upstream narinfo to `nar/upstream/{id}/...` paths.

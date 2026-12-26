@@ -17,6 +17,7 @@ use uuid::Uuid;
 
 use gradient_ci::CiContext;
 use gradient_ci::manifest_state::{ManifestStateStore, PendingCredentialsStore};
+use gradient_db::caches::binary_cache_lookup::BinaryCacheLookup;
 use gradient_db::metrics::cache_traffic::CacheTraffic;
 use gradient_db::metrics::observations::ObservedCountsCache;
 use gradient_db::metrics::series::LatestCacheTrafficSeries;
@@ -47,6 +48,7 @@ use crate::upstream::UpstreamQueryLimits;
 #[derive(Clone, Debug)]
 pub struct InstanceMemory {
     pub db: DbMemory,
+    pub binary_cache_lookup: Arc<BinaryCacheLookup>,
     pub last_used_stamps: Arc<Debounce<Uuid>>,
     pub cache_traffic: Arc<CacheTraffic>,
     pub build_progress: Arc<Latest<DerivationBuildId, BuildProgress>>,

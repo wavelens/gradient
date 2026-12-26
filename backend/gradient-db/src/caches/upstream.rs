@@ -16,7 +16,8 @@ use gradient_entity::derivation_output::{
 use gradient_entity::project_cache::{
     CacheSubscriptionMode, Column as CProjectCache, Entity as EProjectCache,
 };
-use sea_orm::sea_query::{Expr, Query};
+use sea_orm::sea_query::extension::postgres::PgFunc;
+use sea_orm::sea_query::{Expr, ExprTrait, Query};
 use sea_orm::{
     ColumnTrait, Condition, ConnectionTrait, DbErr, EntityTrait, PaginatorTrait, QueryFilter,
     QuerySelect, TransactionTrait,
@@ -115,6 +116,26 @@ pub async fn pull_through_upstream_caches<C: ConnectionTrait>(
         .filter(CCacheUpstream::Active.eq(true))
         .all(db)
         .await
+}
+
+pub async fn load_active_upstream_caches_by_cache_id<C: ConnectionTrait>(
+    db: &C,
+    caches: Vec<CacheId>,
+) -> Result<HashMap<CacheId, Vec<MCacheUpstream>>, DbErr> {
+    let rows = ECacheUpstream::find()
+        .filter(ExprTrait::eq(
+            Expr::col(CCacheUpstream::Cache),
+            PgFunc::any(caches),
+        ))
+        .filter(CCacheUpstream::Active.eq(true))
+        .all(db)
+        .await?;
+
+    let mut by_cache: HashMap<CacheId, Vec<MCacheUpstream>> = HashMap::new();
+    for row in rows {
+        by_cache.entry(row.cache).or_default().push(row);
+    }
+    Ok(by_cache)
 }
 
 pub async fn gradient_proto_upstream_caches_for_project<C: ConnectionTrait>(

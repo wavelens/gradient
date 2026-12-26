@@ -26,6 +26,7 @@ pub use state_root::{
     cache_traffic_series, eval_member_thunks, eval_progress, flake_nix_presence, last_used_stamps,
 };
 
+use gradient_db::caches::binary_cache_lookup::BinaryCacheLookup;
 use gradient_db::server_instance::{
     LockedServerInstance, ServerInstanceRow, SharedServerSettings,
     load_differing_settings_and_hosts, register_server_instance, store_or_verify_key_hash,
@@ -467,6 +468,10 @@ pub async fn init_state(
         .map_err(InitError::VisitorDatabase)?;
 
     let shutdown = Shutdown::new();
+    let binary_cache_lookup = Arc::new(BinaryCacheLookup::new(
+        &shutdown,
+        cli.database.visitor_max_connections,
+    ));
     let host_name = read_host_name();
     wait_for_previous_release_to_stop(
         &db,
@@ -608,6 +613,7 @@ pub async fn init_state(
         extensions,
         memory: InstanceMemory {
             db: DbMemory::default(),
+            binary_cache_lookup,
             last_used_stamps: last_used_stamps(),
             cache_traffic: gradient_db::metrics::cache_traffic::CacheTraffic::shared(),
             build_progress: build_progress(),

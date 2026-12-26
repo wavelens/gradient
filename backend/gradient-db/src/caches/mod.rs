@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+pub mod binary_cache_lookup;
 pub mod capacity;
 pub mod debug_info;
 pub mod demotion;
@@ -17,14 +18,25 @@ pub mod usage;
 use gradient_entity::retired_cache_signing_key;
 use gradient_types::*;
 use sea_orm::ActiveValue::Set;
+use sea_orm::sea_query::extension::postgres::PgFunc;
 use sea_orm::sea_query::{Expr, LockBehavior, LockType, Query};
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, Condition, ConnectionTrait, DbErr, EntityTrait, QueryFilter,
-    QueryOrder, QuerySelect, QueryTrait, Select, TransactionTrait,
+    ActiveModelTrait, ColumnTrait, Condition, ConnectionTrait, DbErr, EntityTrait, ExprTrait,
+    QueryFilter, QueryOrder, QuerySelect, QueryTrait, Select, TransactionTrait,
 };
 
 pub async fn by_name<C: ConnectionTrait>(db: &C, name: &str) -> Result<Option<MCache>, DbErr> {
     ECache::find().filter(CCache::Name.eq(name)).one(db).await
+}
+
+pub async fn by_names<C: ConnectionTrait>(
+    db: &C,
+    names: Vec<String>,
+) -> Result<Vec<MCache>, DbErr> {
+    ECache::find()
+        .filter(ExprTrait::eq(Expr::col(CCache::Name), PgFunc::any(names)))
+        .all(db)
+        .await
 }
 
 pub async fn by_ids<C: ConnectionTrait>(db: &C, ids: &[CacheId]) -> Result<Vec<MCache>, DbErr> {

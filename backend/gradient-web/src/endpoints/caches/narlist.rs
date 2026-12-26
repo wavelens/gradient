@@ -3,7 +3,9 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-use super::helpers::{CacheContext, cache_client_ip, fetch_nar_stream};
+use super::helpers::{
+    CacheContext, cache_client_ip, fetch_nar_stream, load_served_path_with_signatures,
+};
 use crate::client_ip::OptionalPeer;
 use crate::endpoints::acquire_file_download_slot;
 use crate::error::{WebError, WebResult};
@@ -78,7 +80,7 @@ pub async fn ls(
     let ctx = CacheContext::load(
         &state.web_db,
         &state.jwt_secret,
-        &state.memory.last_used_stamps,
+        &state.memory,
         &headers,
         client_ip,
         cache,
@@ -87,8 +89,14 @@ pub async fn ls(
     let mapper = state.cache_mapper(ctx.cache.id);
     let stored = stored_hash(&mapper, &hash)?;
     let slot = acquire_file_download_slot(&state.memory.file_downloads, client_ip).await?;
-    let (_size, stream) =
-        fetch_nar_stream(&state.web_db, &state.nar_storage, ctx.cache.id, &stored).await?;
+    let served = load_served_path_with_signatures(
+        &state.web_db,
+        &state.memory.binary_cache_lookup,
+        ctx.cache.id,
+        &stored,
+    )
+    .await?;
+    let (_size, stream) = fetch_nar_stream(&state.nar_storage, &served.cached_path, 0).await?;
     let reader = nar_reader_from_stream(stream);
 
     let mut listing = stream_byte_chunks(move |chunks| async move {

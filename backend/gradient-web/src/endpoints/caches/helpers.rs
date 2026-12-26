@@ -18,7 +18,12 @@ use bytes::Bytes;
 use futures::StreamExt as _;
 use futures::stream::BoxStream;
 use governor::{DefaultKeyedRateLimiter, Quota, RateLimiter};
+use gradient_core::InstanceMemory;
 use gradient_db::WebDb;
+use gradient_db::caches::binary_cache_lookup::BinaryCacheLookup;
+use gradient_db::store_path_content_variant_reader_choice::{
+    CachedPathWithSignatures, get_content_variants_served_by_binary_cache_for_store_path_hashes,
+};
 use gradient_graph::Demotion;
 use gradient_graph::Graph;
 use gradient_storage::NarSource;
@@ -107,7 +112,7 @@ pub(super) async fn content_variant_served_by_cache(
     hash: &str,
 ) -> WebResult<Option<MCachedPath>> {
     Ok(
-        gradient_db::store_path_content_variant_reader_choice::get_content_variants_served_by_binary_cache_for_store_path_hashes(
+        get_content_variants_served_by_binary_cache_for_store_path_hashes(
             db,
             cache,
             &[hash.to_owned()],
@@ -117,34 +122,34 @@ pub(super) async fn content_variant_served_by_cache(
     )
 }
 
+pub(super) async fn load_served_path_with_signatures(
+    db: &WebDb,
+    lookup: &BinaryCacheLookup,
+    cache: CacheId,
+    hash: &str,
+) -> WebResult<CachedPathWithSignatures> {
+    lookup
+        .get_path_with_signatures(db, cache, hash.to_owned())
+        .await?
+        .or_not_found(Resource::Path)
+}
+
 pub(super) async fn get_nar_by_hash(
     db: &WebDb,
-    config: &RuntimeConfig,
-    cache: MCache,
+    lookup: &BinaryCacheLookup,
+    serve_url: &str,
+    cache: &MCache,
     mapper: &StorePathMapper,
-    hash: StoreHash,
+    hash: &str,
 ) -> Result<NixPathInfo, WebError> {
-    let hash = mapper.inbound_hash(hash);
-    let cached_path_row = content_variant_served_by_cache(db, cache.id, hash.as_str())
-        .await?
-        .or_not_found(Resource::Path)?;
+    let served = load_served_path_with_signatures(db, lookup, cache.id, hash).await?;
+    let cached_path_row = served.cached_path;
 
-    let cached_path_sig =
-        gradient_db::cached_paths::signature_in_cache(db, cached_path_row.id, cache.id)
-            .await
-            .map_err(WebError::from)?
-            .or_not_found(Resource::Signature)?;
-
-    let signature_lines: Vec<String> = [
-        cached_path_sig.signature,
-        cached_path_sig.previous_signing_key_signature,
-    ]
-    .into_iter()
-    .flatten()
-    .map(|signature| {
-        gradient_sources::full_signature_token(&signature, &config.server.serve_url, &cache.name)
-    })
-    .collect();
+    let signature_lines: Vec<String> = [served.signature, served.previous_signing_key_signature]
+        .into_iter()
+        .flatten()
+        .map(|signature| gradient_sources::full_signature_token(&signature, serve_url, &cache.name))
+        .collect();
     if signature_lines.is_empty() {
         return Err(CacheRefusal::SignaturePending.into());
     }
@@ -195,14 +200,24 @@ impl CacheContext {
     pub(super) async fn load(
         db: &WebDb,
         jwt_secret: &SecretString,
-        last_used_stamps: &Debounce<Uuid>,
+        memory: &InstanceMemory,
         headers: &HeaderMap,
         client_ip: IpAddr,
         cache_name: String,
     ) -> WebResult<Self> {
-        let cache = gradient_db::caches::by_name(db, &cache_name).await?;
-        let cache =
-            require_cache_auth(db, jwt_secret, last_used_stamps, headers, client_ip, cache).await?;
+        let cache = memory
+            .binary_cache_lookup
+            .cache_by_name(db, cache_name)
+            .await?;
+        let cache = require_cache_auth(
+            db,
+            jwt_secret,
+            &memory.last_used_stamps,
+            headers,
+            client_ip,
+            cache,
+        )
+        .await?;
 
         if !cache.active {
             return Err(CacheRefusal::CacheDisabled.into());
@@ -311,20 +326,12 @@ pub(super) fn client_with_incremented_forward_count(
 }
 
 pub async fn fetch_nar_stream(
-    db: &WebDb,
     nar_storage: &NarStore,
-    cache: CacheId,
-    stored_hash: &str,
+    cached_path: &MCachedPath,
+    offset: u64,
 ) -> WebResult<(Option<u64>, BoxStream<'static, anyhow::Result<Bytes>>)> {
-    let cached_path_row_for_served_content_variant =
-        content_variant_served_by_cache(db, cache, stored_hash)
-            .await?
-            .or_not_found(Resource::Path)?;
     let source = nar_storage
-        .open(
-            &cached_path_row_for_served_content_variant.nar_object_storage_key,
-            0,
-        )
+        .open(&cached_path.nar_object_storage_key, offset)
         .await
         .context("read NAR")?
         .or_not_found(Resource::Path)?;
@@ -333,7 +340,11 @@ pub async fn fetch_nar_stream(
             let size = bytes.len() as u64;
             (
                 Some(size),
-                futures::stream::once(async move { Ok(bytes) }).boxed(),
+                futures::stream::once(async move {
+                    let offset = usize::try_from(offset).unwrap_or(usize::MAX);
+                    Ok(bytes.slice(offset.min(bytes.len())..))
+                })
+                .boxed(),
             )
         }
         NarSource::Stream { size, stream } => (size, stream),

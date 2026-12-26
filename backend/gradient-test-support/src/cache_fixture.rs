@@ -40,8 +40,6 @@ fn test_date() -> chrono::NaiveDateTime {
         .unwrap()
 }
 
-/// The mock results are following the query order: cache by name, cached path by hash, its
-/// signature, references.
 pub async fn public_cache_with_narinfo() -> Arc<ServerState> {
     let cache_row = gradient_entity::cache::Model {
         id: cache_id(),
@@ -85,12 +83,49 @@ pub async fn public_cache_with_narinfo() -> Arc<ServerState> {
 
     let db = mock_db()
         .append_query_results([vec![cache_row]])
-        .append_query_results([vec![cached_path_row]])
-        .append_query_results([vec![cached_path_sig_row]])
-        .append_query_results([Vec::<gradient_entity::cached_path::Model>::new()])
+        .append_query_results([vec![mock_narinfo_row(cached_path_row, cached_path_sig_row)]])
         .into_connection();
 
     TestState::new().web_db(db).build()
+}
+
+pub fn mock_narinfo_row(
+    cached_path: gradient_entity::cached_path::Model,
+    signature: gradient_entity::cached_path_signature::Model,
+) -> std::collections::BTreeMap<&'static str, sea_orm::Value> {
+    std::collections::BTreeMap::from([
+        ("reading_cache", signature.cache.into()),
+        ("signature", signature.signature.into()),
+        (
+            "previous_signing_key_signature",
+            signature.previous_signing_key_signature.into(),
+        ),
+        ("id", cached_path.id.into()),
+        ("hash", cached_path.hash.into()),
+        (
+            "nar_object_storage_key",
+            cached_path.nar_object_storage_key.into(),
+        ),
+        ("package", cached_path.package.into()),
+        ("file_hash", cached_path.file_hash.into()),
+        ("file_size", cached_path.file_size.into()),
+        ("nar_size", cached_path.nar_size.into()),
+        ("nar_hash", cached_path.nar_hash.into()),
+        ("ca", cached_path.ca.into()),
+        ("references", cached_path.references.into()),
+        ("deriver", cached_path.deriver.into()),
+        ("debug_info_indexed", cached_path.debug_info_indexed.into()),
+        (
+            "server_computed_hashes_and_sizes",
+            cached_path.server_computed_hashes_and_sizes.into(),
+        ),
+        (
+            "server_computed_store_path",
+            cached_path.server_computed_store_path.into(),
+        ),
+        ("storage_limit_user", cached_path.storage_limit_user.into()),
+        ("created_at", cached_path.created_at.into()),
+    ])
 }
 
 pub async fn public_cache_state() -> Arc<ServerState> {
@@ -166,9 +201,12 @@ fn build_test_server_state_with_public_cache_answering_whether_it_serves_fixture
     TestState::new().web_db(db).build()
 }
 
-fn served_gate(served: bool) -> Vec<gradient_entity::cached_path::Model> {
+fn served_gate(served: bool) -> Vec<std::collections::BTreeMap<&'static str, sea_orm::Value>> {
     if served {
-        vec![cached_path_row_fixture()]
+        vec![mock_narinfo_row(
+            cached_path_row_fixture(),
+            cached_path_sig_row_fixture(),
+        )]
     } else {
         Vec::new()
     }

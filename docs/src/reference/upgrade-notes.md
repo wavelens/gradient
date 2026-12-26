@@ -279,6 +279,11 @@ ORDER BY cache.name, stored.package;
 - Reads over SSH and gRPC, reads by workers and direct download links from S3 now also renew the time in `gc.narTtlHours`. Earlier, only HTTP downloads did.
 - The deletion of all evaluations before a date now leaves the latest successful evaluation of a task in place, even after newer failed evaluations.
 
+### Cache Transfers
+
+- NAR downloads accept `Range: bytes=<offset>-` requests. Nix can continue an interrupted download.
+- The option `services.gradient.s3.redirectToSignedUrl` can redirect NAR downloads to S3. The default state is off. All binary cache clients need access to the S3 endpoint once the option is on.
+
 ### Cache Client Connections
 
 - Sessions from cache clients on `/cache/{cache}/proto` can use at most half of `proto.maxConnections` and `nar.maxConcurrentDownloads`. Workers always keep the other half. All IPv6 addresses in one /64 network share the `proto.anonymousCache.maxConnectionsPerIp` limit. Sessions end after one hour.
