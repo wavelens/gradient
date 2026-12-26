@@ -63,6 +63,7 @@ gateway = machine.succeed(
     "docker network inspect bridge -f '{{(index .IPAM.Config 0).Gateway}}'").strip()
 eval_id = create_personal_project(machine, BASE, token, f"git://{gateway}/personal")
 wait_for_green_evaluation(machine, BASE, token, eval_id)
+assert_git_package_built_and_cached(machine, BASE, token, eval_id)
 
 machine.succeed("docker stop -t 120 gradient && docker rm gradient")
 start_container()

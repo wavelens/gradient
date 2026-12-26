@@ -76,7 +76,7 @@ in {
 
     nix.settings = lib.mkIf config.nix.enable {
       trusted-users = [ user.name ];
-      experimental-features = [ "nix-command" "flakes" "ca-derivations" ];
+      experimental-features = [ "nix-command" "flakes" "ca-derivations" "git-hashing" ];
     };
 
     users = {

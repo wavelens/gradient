@@ -56,6 +56,10 @@ The sections for each release cover only the work that admins do after an upgrad
 - This release replaced `exec.noSwap` with `exec.useSwap`, off by default. Guests and the worker service no longer use swap. The kernel can kill guests and evaluations under memory pressure instead. Remove `exec.noSwap` from the configuration. Set `exec.useSwap = true` for the old behaviour. Workers without exec jobs keep swap available.
 - Guest network filters now also drop the reserved ranges `192.0.0.0/24`, `192.0.2.0/24`, `198.18.0.0/15`, `198.51.100.0/24`, `203.0.113.0/24` and the Azure platform address `168.63.129.16`. Use `exec.allow.blockedGlobalIPv4Networks` to block more public networks.
 
+### Git Hashes
+
+- Gradient can now evaluate, build and cache derivations with `outputHashMode = "git"`. The modules for workers on NixOS and nix-darwin enable the experimental Nix feature `git-hashing` for this. Enable the feature by hand on workers without the module.
+
 ### Worker Failures
 
 - **Full disks:** Workers with less than 2 GiB of free disk space don't accept new jobs. The board worker page can display "disk full". Older workers continue to run and report no free disk space.

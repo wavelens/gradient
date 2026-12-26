@@ -121,7 +121,7 @@ The ``darwinModules.default`` module can run the worker as a launchd daemon ``or
 - Restart: ``sudo launchctl kickstart -k system/org.nixos.gradient-worker``.
 - System: ``aarch64-darwin`` only. Support for Intel Mac (``x86_64-darwin``) is absent. nixpkgs deprecated this platform.
 - Linux only: exec jobs (``capabilities.exec``), ``build.metrics`` and the reverse proxy options.
-- Nix settings: the module can add ``_gradient-worker`` to ``trusted-users`` and enable the ``nix-command``, ``flakes`` and ``ca-derivations`` features. Add both to the Nix settings manually for ``nix.enable = false``, for example Determinate Nix.
+- Nix settings: the module can add ``_gradient-worker`` to ``trusted-users`` and enable the ``nix-command``, ``flakes``, ``ca-derivations`` and ``git-hashing`` features. Add both to the Nix settings manually for ``nix.enable = false``, for example Determinate Nix.
 
 ## Peers File
 

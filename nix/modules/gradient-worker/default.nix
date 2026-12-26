@@ -146,6 +146,7 @@ in {
           "nix-command"
           "flakes"
           "ca-derivations"
+          "git-hashing"
         ] ++ lib.optional cfg.build.metrics "cgroups";
       };
     };
