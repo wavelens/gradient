@@ -2314,8 +2314,8 @@ export interface NixPathInfo {
   NarHash: string;
   NarSize: number;
   References: string[];
-  Sig: string[];
   Deriver?: string | null;
+  Sig: string[];
   CA?: string | null;
 }
 

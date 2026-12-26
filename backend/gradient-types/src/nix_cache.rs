@@ -4,41 +4,38 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-use std::collections::HashMap;
-
-use serde::{Deserialize, Serialize};
-use thiserror::Error;
+use gradient_api_types::nix_cache::{
+    LineParseError, UnwritableFieldValue, deserialize_deriver, from_str, space_separated_list,
+    to_string,
+};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::{OriginalStorePath, STORE_DIR};
 
-#[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct NixCacheInfo {
-    #[serde(rename = "WantMassQuery")]
+    #[serde(rename = "WantMassQuery", default)]
+    #[schema(required = true)]
     pub want_mass_query: bool,
     #[serde(rename = "StoreDir")]
     pub store_dir: String,
-    #[serde(rename = "Priority")]
+    #[serde(rename = "Priority", default = "default_priority")]
+    #[schema(required = true)]
     pub priority: i32,
 }
 
-impl NixCacheInfo {
-    pub fn to_nix_string(&self) -> String {
-        format!(
-            "WantMassQuery: {}\nStoreDir: {}\nPriority: {}",
-            u8::from(self.want_mass_query),
-            self.store_dir,
-            self.priority
-        )
-    }
+fn default_priority() -> i32 {
+    50
 }
 
-#[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct NixPathInfo {
     #[serde(rename = "StorePath")]
     pub store_path: String,
     #[serde(rename = "URL")]
     pub url: String,
-    #[serde(rename = "Compression")]
+    #[serde(rename = "Compression", default = "default_compression")]
+    #[schema(required = true)]
     pub compression: String,
     #[serde(rename = "FileHash", skip_serializing_if = "Option::is_none")]
     pub file_hash: Option<String>,
@@ -48,12 +45,23 @@ pub struct NixPathInfo {
     pub nar_hash: String,
     #[serde(rename = "NarSize")]
     pub nar_size: u64,
-    #[serde(rename = "References")]
+    #[serde(
+        rename = "References",
+        default,
+        serialize_with = "space_separated_list::serialize",
+        deserialize_with = "deserialize_reference_paths"
+    )]
+    #[schema(required = true)]
     pub references: Vec<String>,
+    #[serde(
+        rename = "Deriver",
+        default,
+        serialize_with = "space_separated_list::serialize",
+        deserialize_with = "deserialize_deriver_path"
+    )]
+    pub deriver: Option<String>,
     #[serde(rename = "Sig")]
     pub signature_lines: Vec<String>,
-    #[serde(rename = "Deriver")]
-    pub deriver: Option<String>,
     #[serde(rename = "CA")]
     pub ca: Option<String>,
 }
@@ -64,116 +72,52 @@ fn store_path_name(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
 }
 
-#[derive(Debug, Error, PartialEq, Eq)]
-pub enum NarInfoFieldValueError {
-    #[error("Control character in narinfo field {key}")]
-    FieldValueContainsControlCharacter { key: &'static str },
-    #[error("Whitespace in the store path for narinfo field {key}")]
-    StorePathValueContainsWhitespace { key: &'static str },
+fn default_compression() -> String {
+    "bzip2".to_owned()
 }
 
-fn append_narinfo_line_rejecting_control_character_in_value(
-    out: &mut String,
-    key: &'static str,
-    value: &str,
-) -> Result<(), NarInfoFieldValueError> {
-    if value.chars().any(char::is_control) {
-        return Err(NarInfoFieldValueError::FieldValueContainsControlCharacter { key });
-    }
-    out.push_str(key);
-    out.push_str(": ");
-    out.push_str(value);
-    out.push('\n');
-    Ok(())
+fn validate_store_path<E: serde::de::Error>(value: &str) -> Result<(), E> {
+    let base_name = value
+        .strip_prefix(STORE_DIR)
+        .and_then(|rest| rest.strip_prefix('/'))
+        .unwrap_or(value);
+    OriginalStorePath::parse_store_path_base_name(base_name)
+        .map(|_| ())
+        .map_err(E::custom)
 }
 
-fn store_path_name_from_narinfo_reference_or_deriver_value_rejecting_whitespace<'value>(
-    key: &'static str,
-    value: &'value str,
-) -> Result<&'value str, NarInfoFieldValueError> {
-    if value.chars().any(char::is_control) {
-        return Err(NarInfoFieldValueError::FieldValueContainsControlCharacter { key });
+fn deserialize_reference_paths<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<String>, D::Error> {
+    let references: Vec<String> = space_separated_list::deserialize(deserializer)?;
+    for reference in &references {
+        validate_store_path(reference)?;
     }
-    if value.chars().any(char::is_whitespace) {
-        return Err(NarInfoFieldValueError::StorePathValueContainsWhitespace { key });
-    }
-    Ok(store_path_name(value))
+    Ok(references)
+}
+
+fn deserialize_deriver_path<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    let deriver = deserialize_deriver(deserializer)?;
+    deriver.as_deref().map(validate_store_path).transpose()?;
+    Ok(deriver)
 }
 
 impl NixPathInfo {
-    pub fn to_nix_string(&self) -> Result<String, NarInfoFieldValueError> {
-        let mut out = String::new();
-        append_narinfo_line_rejecting_control_character_in_value(
-            &mut out,
-            "StorePath",
-            &self.store_path,
-        )?;
-        append_narinfo_line_rejecting_control_character_in_value(&mut out, "URL", &self.url)?;
-        append_narinfo_line_rejecting_control_character_in_value(
-            &mut out,
-            "Compression",
-            &self.compression,
-        )?;
-        if let Some(file_hash) = &self.file_hash {
-            append_narinfo_line_rejecting_control_character_in_value(
-                &mut out, "FileHash", file_hash,
-            )?;
-        }
-        if let Some(file_size) = self.file_size {
-            append_narinfo_line_rejecting_control_character_in_value(
-                &mut out,
-                "FileSize",
-                &file_size.to_string(),
-            )?;
-        }
-        append_narinfo_line_rejecting_control_character_in_value(
-            &mut out,
-            "NarHash",
-            &self.nar_hash,
-        )?;
-        append_narinfo_line_rejecting_control_character_in_value(
-            &mut out,
-            "NarSize",
-            &self.nar_size.to_string(),
-        )?;
-        if !self.references.is_empty() {
-            let refs = self
+    pub fn to_nix_string(&self) -> Result<String, UnwritableFieldValue> {
+        to_string(&Self {
+            references: self
                 .references
                 .iter()
-                .map(|r| {
-                    store_path_name_from_narinfo_reference_or_deriver_value_rejecting_whitespace(
-                        "References",
-                        r,
-                    )
-                })
-                .collect::<Result<Vec<_>, _>>()?
-                .join(" ");
-            append_narinfo_line_rejecting_control_character_in_value(
-                &mut out,
-                "References",
-                &refs,
-            )?;
-        }
-        if let Some(deriver) = self
-            .deriver
-            .as_deref()
-            .map(|deriver| {
-                store_path_name_from_narinfo_reference_or_deriver_value_rejecting_whitespace(
-                    "Deriver", deriver,
-                )
-            })
-            .transpose()?
-            .filter(|d| !d.is_empty())
-        {
-            append_narinfo_line_rejecting_control_character_in_value(&mut out, "Deriver", deriver)?;
-        }
-        for signature in &self.signature_lines {
-            append_narinfo_line_rejecting_control_character_in_value(&mut out, "Sig", signature)?;
-        }
-        if let Some(ca) = self.ca.as_deref().filter(|ca| !ca.is_empty()) {
-            append_narinfo_line_rejecting_control_character_in_value(&mut out, "CA", ca)?;
-        }
-        Ok(out)
+                .map(|reference| store_path_name(reference).to_owned())
+                .collect(),
+            deriver: self
+                .deriver
+                .as_deref()
+                .map(|deriver| store_path_name(deriver).to_owned()),
+            ..self.clone()
+        })
     }
 }
 
@@ -187,7 +131,7 @@ pub struct BuildOutputPath {
     pub signatures: Vec<String>,
 }
 
-#[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct GradientCacheInfo {
     #[serde(rename = "GradientVersion")]
     pub gradient_version: String,
@@ -195,163 +139,10 @@ pub struct GradientCacheInfo {
     pub gradient_url: String,
 }
 
-impl GradientCacheInfo {
-    pub fn to_nix_string(&self) -> String {
-        format!(
-            "GradientVersion: {}\nGradientUrl: {}\n",
-            self.gradient_version, self.gradient_url
-        )
-    }
-}
-
-#[derive(Debug, Error, PartialEq, Eq)]
-pub enum NarInfoParseError {
-    #[error("missing required field: {0}")]
-    MissingField(&'static str),
-    #[error("line {line_number}: invalid value for {field}")]
-    InvalidValue {
-        line_number: usize,
-        field: &'static str,
-    },
-    #[error("line {line_number}: {narinfo_line_error}")]
-    InvalidNarInfoLine {
-        line_number: usize,
-        narinfo_line_error: NarInfoLineFormatError,
-    },
-}
-
-#[derive(Debug, Error, PartialEq, Eq)]
-pub enum NarInfoLineFormatError {
-    #[error("empty line")]
-    EmptyNarinfoLine,
-    #[error("control character")]
-    NarinfoLineHasControlCharacter,
-    #[error("not in the form ``Key: value``")]
-    MissingColonSpaceBetweenKeyAndValue,
-    #[error("key is not only ASCII letters and digits")]
-    EmptyOrNonAlphanumericNarinfoLineKey,
-    #[error("whitespace around the value of {0}")]
-    ValueHasLeadingOrTrailingWhitespace(String),
-    #[error("duplicate key {0}")]
-    DuplicateKey(String),
-}
-
 /// All reads of a narinfo pass through this parser. Signature verification and re-signing never
 /// see different values for the same key.
-pub fn parse_narinfo_body(body: &str) -> Result<NixPathInfo, NarInfoParseError> {
-    let mut fields: HashMap<&str, (usize, &str)> = HashMap::new();
-    let mut signature_lines: Vec<String> = Vec::new();
-
-    let body = body.strip_suffix('\n').unwrap_or(body);
-    for (index, line) in body.split('\n').enumerate() {
-        let line_number = index + 1;
-        let refuse = |narinfo_line_error| NarInfoParseError::InvalidNarInfoLine {
-            line_number,
-            narinfo_line_error,
-        };
-        if line.is_empty() {
-            return Err(refuse(NarInfoLineFormatError::EmptyNarinfoLine));
-        }
-        if line.chars().any(char::is_control) {
-            return Err(refuse(
-                NarInfoLineFormatError::NarinfoLineHasControlCharacter,
-            ));
-        }
-        let Some((key, value)) = line
-            .split_once(": ")
-            .or_else(|| Some((line.strip_suffix(':')?, "")))
-        else {
-            return Err(refuse(
-                NarInfoLineFormatError::MissingColonSpaceBetweenKeyAndValue,
-            ));
-        };
-        if key.is_empty() || !key.bytes().all(|byte| byte.is_ascii_alphanumeric()) {
-            return Err(refuse(
-                NarInfoLineFormatError::EmptyOrNonAlphanumericNarinfoLineKey,
-            ));
-        }
-        if value.trim() != value {
-            return Err(refuse(
-                NarInfoLineFormatError::ValueHasLeadingOrTrailingWhitespace(key.to_string()),
-            ));
-        }
-        if key == "Sig" {
-            signature_lines.push(value.to_string());
-        } else if fields.insert(key, (line_number, value)).is_some() {
-            return Err(refuse(NarInfoLineFormatError::DuplicateKey(
-                key.to_string(),
-            )));
-        }
-    }
-
-    let get = |key: &'static str| {
-        fields
-            .get(key)
-            .copied()
-            .ok_or(NarInfoParseError::MissingField(key))
-    };
-    let number = |key: &'static str, (line_number, value): (usize, &str)| {
-        value
-            .parse::<u64>()
-            .map_err(|_| NarInfoParseError::InvalidValue {
-                line_number,
-                field: key,
-            })
-    };
-    let optional = |key: &str| fields.get(key).map(|(_, value)| value.to_string());
-
-    let store_path = get("StorePath")?.1.to_string();
-    let url = get("URL")?.1.to_string();
-    let compression = optional("Compression").unwrap_or_else(|| "bzip2".to_string());
-    let file_hash = optional("FileHash");
-    let file_size = fields
-        .get("FileSize")
-        .map(|&field| number("FileSize", field))
-        .transpose()?;
-    let nar_hash = get("NarHash")?.1.to_string();
-    let nar_size = number("NarSize", get("NarSize")?)?;
-    let store_path_name = |key: &'static str, (line_number, value): (usize, &str)| {
-        let base_name = value
-            .strip_prefix(STORE_DIR)
-            .and_then(|rest| rest.strip_prefix('/'))
-            .unwrap_or(value);
-        OriginalStorePath::parse_store_path_base_name(base_name)
-            .map(|_| value.to_string())
-            .map_err(|_| NarInfoParseError::InvalidValue {
-                line_number,
-                field: key,
-            })
-    };
-    let references = fields
-        .get("References")
-        .map_or(Ok(Vec::new()), |&(line, value)| {
-            value
-                .split_whitespace()
-                .map(|reference| store_path_name("References", (line, reference)))
-                .collect()
-        })?;
-    let deriver = match fields.get("Deriver") {
-        None | Some((_, "" | "unknown-deriver")) => None,
-        Some(&field) => Some(store_path_name("Deriver", field)?),
-    };
-    let ca = optional("CA");
-    if signature_lines.is_empty() {
-        return Err(NarInfoParseError::MissingField("Sig"));
-    }
-
-    Ok(NixPathInfo {
-        store_path,
-        url,
-        compression,
-        file_hash,
-        file_size,
-        nar_hash,
-        nar_size,
-        references,
-        signature_lines,
-        deriver,
-        ca,
-    })
+pub fn parse_narinfo_body(body: &str) -> Result<NixPathInfo, LineParseError> {
+    from_str(body)
 }
 
 #[cfg(test)]
@@ -366,8 +157,8 @@ mod tests {
             priority: 40,
         };
         assert_eq!(
-            info.to_nix_string(),
-            "WantMassQuery: 1\nStoreDir: /nix/store\nPriority: 40"
+            to_string(&info).unwrap(),
+            "WantMassQuery: 1\nStoreDir: /nix/store\nPriority: 40\n"
         );
     }
 
@@ -378,8 +169,10 @@ mod tests {
             store_dir: "/nix/store".to_string(),
             priority: 0,
         };
-        assert!(info.to_nix_string().contains("WantMassQuery: 0"));
-        assert!(info.to_nix_string().contains("Priority: 0"));
+        assert_eq!(
+            to_string(&info).unwrap(),
+            "WantMassQuery: 0\nStoreDir: /nix/store\nPriority: 0\n"
+        );
     }
 
     const FIRST_REFERENCES_STORE_PATH_BASE_NAME: &str = "0123456789abcdfghijklmnpqrsvwxyz-a";
@@ -525,7 +318,7 @@ mod tests {
         ] {
             assert!(matches!(
                 info.to_nix_string(),
-                Err(NarInfoFieldValueError::StorePathValueContainsWhitespace { .. })
+                Err(UnwritableFieldValue::BlankListItem { .. })
             ));
         }
     }
@@ -558,7 +351,7 @@ mod tests {
         ] {
             assert!(matches!(
                 info.to_nix_string(),
-                Err(NarInfoFieldValueError::FieldValueContainsControlCharacter { .. })
+                Err(UnwritableFieldValue::ControlCharacter { .. })
             ));
         }
     }

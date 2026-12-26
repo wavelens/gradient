@@ -16,21 +16,27 @@ use anyhow::Context;
 use axum::extract::State;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
+use gradient_api_types::nix_cache::{UnwritableFieldValue, to_string};
 use gradient_core::ServerState;
 use gradient_core::upstream::{FileLookup, UpstreamProbe, find_first_signed_upstream_narinfo};
 use gradient_core::upstream_source::{credential_of_upstream_row, substitutes_from};
 use gradient_db::WebDb;
 use gradient_sources::{CacheSigner, get_hash_from_url};
 use gradient_types::*;
+use serde::Serialize;
 use std::sync::Arc;
 use tracing::warn;
 
-fn text_response(content_type: &'static str, body: String) -> WebResult<Response<String>> {
-    Response::builder()
-        .header(header::CONTENT_TYPE, HeaderValue::from_static(content_type))
-        .body(body)
-        .context("build response")
-        .map_err(Into::into)
+fn respond_value_as_json_or_nix_text<T: Serialize>(
+    value: &T,
+    json: bool,
+    content_type: &'static str,
+    to_text: impl FnOnce(&T) -> Result<String, UnwritableFieldValue>,
+) -> anyhow::Result<Response> {
+    if json {
+        return Ok(axum::Json(value).into_response());
+    }
+    Ok(([(header::CONTENT_TYPE, content_type)], to_text(value)?).into_response())
 }
 
 fn with_narinfo_headers(mut response: Response, cache_status: &'static str) -> Response {
@@ -111,11 +117,12 @@ pub async fn nix_cache_info(
         priority,
     };
 
-    if flag.is_set() {
-        Ok(axum::Json(res).into_response())
-    } else {
-        Ok(text_response("text/x-nix-cache-info", res.to_nix_string())?.into_response())
-    }
+    Ok(respond_value_as_json_or_nix_text(
+        &res,
+        flag.is_set(),
+        "text/x-nix-cache-info",
+        to_string,
+    )?)
 }
 
 #[utoipa::path(
@@ -151,11 +158,12 @@ pub async fn gradient_cache_info(
         gradient_url: state.config.server.serve_url.clone(),
     };
 
-    let mut response = if flag.is_set() {
-        axum::Json(info).into_response()
-    } else {
-        text_response("text/x-gradient-cache-info", info.to_nix_string())?.into_response()
-    };
+    let mut response = respond_value_as_json_or_nix_text(
+        &info,
+        flag.is_set(),
+        "text/x-gradient-cache-info",
+        to_string,
+    )?;
     response.headers_mut().insert(
         header::ACCESS_CONTROL_ALLOW_ORIGIN,
         HeaderValue::from_static("*"),
@@ -262,19 +270,15 @@ fn build_narinfo_http_response(
     stored_hash: &str,
     cache_id: CacheId,
 ) -> WebResult<Response> {
-    Ok(if json {
-        axum::Json(path_info).into_response()
-    } else {
-        text_response(
-            "text/x-nix-narinfo",
-            path_info.to_nix_string().with_context(|| {
-                format!(
-                    "render narinfo for the store path with hash {stored_hash} in cache {cache_id}"
-                )
-            })?,
-        )?
-        .into_response()
-    })
+    Ok(respond_value_as_json_or_nix_text(
+        &path_info,
+        json,
+        "text/x-nix-narinfo",
+        NixPathInfo::to_nix_string,
+    )
+    .with_context(|| {
+        format!("render narinfo for the store path with hash {stored_hash} in cache {cache_id}")
+    })?)
 }
 
 async fn fetch_from_upstream(
