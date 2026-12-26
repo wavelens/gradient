@@ -8,9 +8,10 @@ use crate::nar_reader::nar_reader_from_zstd;
 use gradient_util::nix_hash::{NIX32_CHARS, is_nix32_hash, normalize_nar_hash};
 use gradient_wire::constants::NAR_ZSTD_LEVEL;
 use gradient_wire::content_addressed_store_path_from_name_address_references::path_for;
+use gradient_wire::nar_content_address::ContentAddressHasher;
 use harmonia_store_content_address::{ContentAddress, ContentAddressMethodAlgorithm};
 use harmonia_store_path::{StorePath, StorePathSet};
-use harmonia_utils_hash::{Algorithm, Context, Hash, HashFormat as _, Sha256};
+use harmonia_utils_hash::{Algorithm, Context, HashFormat as _, Sha256};
 use std::collections::HashSet;
 use std::pin::Pin;
 use std::task::{Poll, ready};
@@ -60,9 +61,9 @@ pub enum VerifyError {
     )]
     ComputedStorePathDiffersFromUploadedStorePath { uploaded: String, computed: String },
     #[error(
-        "The NAR isn't exactly one regular file. It can't match the content address {content_address} of a single file."
+        "The NAR can't have the content address {content_address}. A flat or text address needs exactly one regular file and a Git address needs SHA-1 or SHA-256."
     )]
-    FlatContentAddressNotSingleRegularFile { content_address: String },
+    NarCannotHaveContentAddressMethod { content_address: String },
     #[error(transparent)]
     Store(#[from] anyhow::Error),
 }
@@ -377,190 +378,17 @@ impl<'a> NarReferenceHashPartScanner<'a> {
     }
 }
 
-fn encode_nix_archive_string(text: &str) -> Vec<u8> {
-    let mut encoded = (text.len() as u64).to_le_bytes().to_vec();
-    encoded.extend_from_slice(text.as_bytes());
-    encoded.resize(encoded.len().next_multiple_of(8), 0);
-    encoded
-}
-
-fn plain_and_executable_regular_file_nar_header_prefixes() -> [Vec<u8>; 2] {
-    let encode_all = |texts: &[&str]| -> Vec<u8> {
-        texts
-            .iter()
-            .flat_map(|text| encode_nix_archive_string(text))
-            .collect()
-    };
-    let opening = ["nix-archive-1", "(", "type", "regular"];
-    [
-        encode_all(&[&opening[..], &["contents"]].concat()),
-        encode_all(&[&opening[..], &["executable", "", "contents"]].concat()),
-    ]
-}
-
-enum SingleFileNarHashParseState {
-    CollectingNarHeaderBytesForFileSize(Vec<u8>),
-    HashingFileContentsWithBytesRemaining { remaining: u64, padding: usize },
-    ClosingZeroPaddingAndParenthesis { expected: Vec<u8>, matched: usize },
-    SingleFileEnded,
-    NotExactlyOneRegularFile,
-}
-
-struct NarSingleRegularFileContentHasher {
-    hash: Context,
-    state: SingleFileNarHashParseState,
-}
-
-impl NarSingleRegularFileContentHasher {
-    fn new(algorithm: Algorithm) -> Self {
-        Self {
-            hash: Context::new(algorithm),
-            state: SingleFileNarHashParseState::CollectingNarHeaderBytesForFileSize(Vec::new()),
-        }
-    }
-
-    fn feed(&mut self, mut chunk: &[u8]) {
-        use SingleFileNarHashParseState as State;
-        while !chunk.is_empty() {
-            match &mut self.state {
-                State::CollectingNarHeaderBytesForFileSize(collected) => {
-                    let prefixes = plain_and_executable_regular_file_nar_header_prefixes();
-                    let longest = prefixes.iter().map(Vec::len).max().unwrap_or(0) + 8;
-                    let taken = chunk.len().min(longest - collected.len());
-                    collected.extend_from_slice(&chunk[..taken]);
-                    chunk = &chunk[taken..];
-                    let parsed = prefixes.iter().find_map(|prefix| {
-                        let size = collected.get(prefix.len()..prefix.len() + 8)?;
-                        collected.starts_with(prefix).then(|| {
-                            let size = u64::from_le_bytes(size.try_into().unwrap_or_default());
-                            (prefix.len() + 8, size)
-                        })
-                    });
-                    let may_still_match = prefixes.iter().any(|prefix| {
-                        let shared = prefix.len().min(collected.len());
-                        prefix[..shared] == collected[..shared]
-                    });
-                    match parsed {
-                        Some((header_len, size)) => {
-                            let after_header = collected.split_off(header_len);
-                            let padding = (8 - (size % 8) as usize) % 8;
-                            self.state = State::HashingFileContentsWithBytesRemaining {
-                                remaining: size,
-                                padding,
-                            };
-                            self.feed(&after_header);
-                        }
-                        None if !may_still_match || collected.len() >= longest => {
-                            self.state = State::NotExactlyOneRegularFile;
-                        }
-                        None => {}
-                    }
-                }
-                State::HashingFileContentsWithBytesRemaining { remaining, padding } => {
-                    let taken = chunk
-                        .len()
-                        .min(usize::try_from(*remaining).unwrap_or(usize::MAX));
-                    self.hash.update(&chunk[..taken]);
-                    chunk = &chunk[taken..];
-                    *remaining -= taken as u64;
-                    if *remaining == 0 {
-                        let mut expected = vec![0; *padding];
-                        expected.extend_from_slice(&encode_nix_archive_string(")"));
-                        self.state = State::ClosingZeroPaddingAndParenthesis {
-                            expected,
-                            matched: 0,
-                        };
-                    }
-                }
-                State::ClosingZeroPaddingAndParenthesis { expected, matched } => {
-                    let taken = chunk.len().min(expected.len() - *matched);
-                    if chunk[..taken] != expected[*matched..*matched + taken] {
-                        self.state = State::NotExactlyOneRegularFile;
-                        return;
-                    }
-                    chunk = &chunk[taken..];
-                    *matched += taken;
-                    if *matched == expected.len() {
-                        self.state = State::SingleFileEnded;
-                    }
-                }
-                State::SingleFileEnded | State::NotExactlyOneRegularFile => {
-                    self.state = State::NotExactlyOneRegularFile;
-                    return;
-                }
-            }
-        }
-        if let State::HashingFileContentsWithBytesRemaining {
-            remaining: 0,
-            padding,
-        } = self.state
-        {
-            let mut expected = vec![0; padding];
-            expected.extend_from_slice(&encode_nix_archive_string(")"));
-            self.state = State::ClosingZeroPaddingAndParenthesis {
-                expected,
-                matched: 0,
-            };
-        }
-    }
-
-    fn finish(self) -> Option<Hash> {
-        matches!(self.state, SingleFileNarHashParseState::SingleFileEnded)
-            .then(|| self.hash.finish())
-    }
-}
-
-enum ContentAddressHashInput {
-    HashWholeNar(Context),
-    SingleFileContents(NarSingleRegularFileContentHasher),
-}
-
-impl ContentAddressHashInput {
-    fn from_content_address_method_and_hash_algorithm(
-        method_algorithm: ContentAddressMethodAlgorithm,
-    ) -> Self {
-        match method_algorithm {
-            ContentAddressMethodAlgorithm::NixArchive(algorithm) => {
-                Self::HashWholeNar(Context::new(algorithm))
-            }
-            other => {
-                Self::SingleFileContents(NarSingleRegularFileContentHasher::new(other.algorithm()))
-            }
-        }
-    }
-
-    fn feed(&mut self, chunk: &[u8]) {
-        match self {
-            Self::HashWholeNar(hash) => hash.update(chunk),
-            Self::SingleFileContents(hasher) => hasher.feed(chunk),
-        }
-    }
-
-    fn finish(self) -> Option<Hash> {
-        match self {
-            Self::HashWholeNar(hash) => Some(hash.finish()),
-            Self::SingleFileContents(hasher) => hasher.finish(),
-        }
-    }
-}
-
 fn verify_content_address_and_uploaded_store_path(
     uploaded: &UploadedStorePathAndContentAddress<'_>,
     method_algorithm: ContentAddressMethodAlgorithm,
-    computed_hash: Option<Hash>,
+    computed: Option<ContentAddress>,
     references: &[String],
 ) -> Result<(), VerifyError> {
-    let computed_hash =
-        computed_hash.ok_or_else(|| VerifyError::FlatContentAddressNotSingleRegularFile {
-            content_address: uploaded
-                .content_address
-                .map_or_else(|| method_algorithm.to_string(), |ca| ca.to_string()),
-        })?;
-    let computed = match (method_algorithm, computed_hash) {
-        (ContentAddressMethodAlgorithm::Text, Hash::SHA256(digest)) => ContentAddress::Text(digest),
-        (ContentAddressMethodAlgorithm::NixArchive(_), hash) => ContentAddress::NixArchive(hash),
-        (_, hash) => ContentAddress::Flat(hash),
-    };
+    let computed = computed.ok_or_else(|| VerifyError::NarCannotHaveContentAddressMethod {
+        content_address: uploaded
+            .content_address
+            .map_or_else(|| method_algorithm.to_string(), |ca| ca.to_string()),
+    })?;
     if let Some(stated) = uploaded.content_address
         && stated != computed
     {
@@ -618,7 +446,7 @@ struct NarDigestVerifier<'a> {
     content_address_check: Option<(
         UploadedStorePathAndContentAddress<'a>,
         ContentAddressMethodAlgorithm,
-        ContentAddressHashInput,
+        ContentAddressHasher,
     )>,
 }
 
@@ -635,9 +463,7 @@ impl<'a> NarDigestVerifier<'a> {
                     (
                         uploaded,
                         method_algorithm,
-                        ContentAddressHashInput::from_content_address_method_and_hash_algorithm(
-                            method_algorithm,
-                        ),
+                        ContentAddressHasher::new(method_algorithm),
                     )
                 }),
             None => None,
@@ -660,8 +486,8 @@ impl<'a> NarDigestVerifier<'a> {
         self.nar_hash.update(chunk);
         self.reference_scanner
             .feed_next_decoded_nar_bytes_chunk(chunk);
-        if let Some((_, _, hash_input)) = &mut self.content_address_check {
-            hash_input.feed(chunk);
+        if let Some((_, _, hasher)) = &mut self.content_address_check {
+            hasher.feed(chunk);
         }
     }
 
@@ -689,11 +515,11 @@ impl<'a> NarDigestVerifier<'a> {
         self.reference_scanner
             .finish_scan_and_error_on_first_unseen_reference_hash_part()?;
         let server_computed_store_path = self.content_address_check.is_some();
-        if let Some((uploaded, method_algorithm, hash_input)) = self.content_address_check {
+        if let Some((uploaded, method_algorithm, hasher)) = self.content_address_check {
             verify_content_address_and_uploaded_store_path(
                 &uploaded,
                 method_algorithm,
-                hash_input.finish(),
+                hasher.finish(),
                 self.claimed_store_path_references,
             )?;
         }
@@ -772,6 +598,7 @@ pub async fn verify_zstd_nar_stream_sha256_and_sizes_against_claims<R: AsyncRead
 #[cfg(test)]
 mod tests {
     use super::*;
+    use harmonia_utils_hash::Hash;
 
     const NAR: &[u8] = b"gradient nar integrity check";
     const BLAKE3: &str = "blake3:11cxppanr71mzl1xnyax8rccaj5milx2fx9vnvzk6la672nb6dv4";
@@ -1198,6 +1025,7 @@ mod tests {
         for ca in [
             ContentAddress::Flat(Hash::SHA256(claimed)),
             ContentAddress::NixArchive(Hash::SHA256(claimed)),
+            ContentAddress::Git(Hash::SHA256(claimed)),
         ] {
             let store_path =
                 test_store_path_from_name_content_address_and_references("source.tar.gz", &ca, &[]);
@@ -1218,12 +1046,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn honest_flat_and_recursive_fixed_output_uploads_pass_content_address_check() {
+    async fn honest_flat_recursive_and_git_fixed_output_uploads_pass_content_address_check() {
         let contents = b"tarball bytes";
         let nar = build_regular_file_nar_bytes_with_contents(contents).await;
         for ca in [
             ContentAddress::Flat(Hash::SHA256(Sha256::digest(contents))),
             ContentAddress::NixArchive(Hash::SHA256(Sha256::digest(&nar))),
+            ContentAddress::Git(Algorithm::SHA1.digest(b"blob 13\0tarball bytes")),
         ] {
             let store_path =
                 test_store_path_from_name_content_address_and_references("source.tar.gz", &ca, &[]);
@@ -1261,26 +1090,8 @@ mod tests {
             .await
             .unwrap_err();
         assert!(
-            matches!(
-                error,
-                VerifyError::FlatContentAddressNotSingleRegularFile { .. }
-            ),
+            matches!(error, VerifyError::NarCannotHaveContentAddressMethod { .. }),
             "{error}"
         );
-    }
-
-    #[tokio::test]
-    async fn single_file_hasher_matches_when_fed_one_byte_at_a_time() {
-        for contents in [&b""[..], b"x", b"exactly8", b"nine bytes"] {
-            let nar = build_regular_file_nar_bytes_with_contents(contents).await;
-            let mut hasher = NarSingleRegularFileContentHasher::new(Algorithm::SHA256);
-            for byte in &nar {
-                hasher.feed(std::slice::from_ref(byte));
-            }
-            assert_eq!(
-                hasher.finish(),
-                Some(Hash::SHA256(Sha256::digest(contents)))
-            );
-        }
     }
 }

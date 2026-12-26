@@ -12,16 +12,14 @@ use std::fmt;
 use anyhow::{Context, Result, bail};
 use gradient_derivation::DrvOutputSpec;
 use gradient_wire::messages::{BuildSpec, QueryMode};
-use harmonia_store_content_address::{
-    ContentAddress, ContentAddressMethod, ContentAddressMethodAlgorithm,
-};
+use harmonia_store_content_address::{ContentAddress, ContentAddressMethodAlgorithm};
 use harmonia_utils_hash::{Algorithm, Hash};
 use std::sync::Arc;
 
 use super::substitute::RawNar;
 use crate::proto::compression::MAX_DRV_NAR_UNCOMPRESSED_SIZE;
 use crate::proto::job::JobUpdater;
-use crate::proto::nar_daemon_import::{FetchedNar, FlatFileNar, digest_of, nar_hash};
+use crate::proto::nar_daemon_import::{FetchedNar, FlatFileNar, content_address_of, digest_of};
 use crate::proto::prefetch::{MissingInputs, download_one_presigned};
 use crate::proto::progress::{Progress, ProgressSink, Tally, stage_body};
 use gradient_util::http::HttpProtocolSelection;
@@ -132,24 +130,19 @@ async fn download_with(
         .get(&spec.url, &spec.output_path, progress)
         .await?
         .ok_or_else(|| anyhow::Error::new(UnsupportedFetch(format!("{} is gone", spec.url))))?;
-    let (nar, flat): (Arc<dyn NarReader>, Option<Arc<FlatFileNar>>) = if spec.unpack {
-        (
-            Arc::new(FetchedNar::new(body, Some(spec.url.clone()))),
-            None,
-        )
+    let nar: Arc<dyn NarReader> = if spec.unpack {
+        Arc::new(FetchedNar::new(body, Some(spec.url.clone())))
     } else {
-        let flat = Arc::new(FlatFileNar::new(body, spec.executable).await);
-        (flat.clone(), Some(flat))
+        Arc::new(FlatFileNar::new(body, spec.executable).await)
     };
     let packed = digest_of(Arc::clone(&nar)).await?;
-    let algorithm = spec.hash.algorithm();
-    let digest = match (&flat, spec.hash.method()) {
-        (Some(flat), ContentAddressMethod::Flat) => flat.file_hash(algorithm).await?,
-        _ if algorithm == Algorithm::SHA256 => Hash::from_slice(algorithm, &packed.sha256)?,
-        _ => nar_hash(Arc::clone(&nar), algorithm).await?,
+    let computed = match spec.hash.method_algorithm() {
+        ContentAddressMethodAlgorithm::NixArchive(Algorithm::SHA256) => Some(
+            ContentAddress::NixArchive(Hash::from_slice(Algorithm::SHA256, &packed.sha256)?),
+        ),
+        method => content_address_of(Arc::clone(&nar), method).await?,
     };
-    let ca = ContentAddress::from_hash(spec.hash.method(), digest)?;
-    if ca != spec.hash {
+    if computed != Some(spec.hash) {
         return Err(anyhow::Error::new(FixedOutputMismatch(
             spec.output_path.clone(),
         )));
@@ -163,7 +156,7 @@ async fn download_with(
             nar_hash: packed.nix32(),
             references: Vec::new(),
             deriver: Some(spec.drv_base),
-            ca: Some(ca.to_string()),
+            ca: Some(spec.hash.to_string()),
         },
     ))
 }
@@ -250,6 +243,7 @@ mod tests {
     use super::*;
     use gradient_util::nar::single_file_nar;
     use gradient_wire::messages::BuildSpecKind;
+    use harmonia_store_content_address::ContentAddressMethod;
     use std::collections::{BTreeMap, HashMap};
 
     const OUT: &str = "/nix/store/oooooooooooooooooooooooooooooooo-hello.txt";
@@ -445,6 +439,36 @@ mod tests {
         );
         assert!(raw.ca.as_deref().unwrap().starts_with("fixed:sha256:"));
         assert!(raw.references.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_git_hashed_download_is_checked_against_its_blob_hash() {
+        const URL: &str = "https://example.org/hello.txt";
+        for algorithm in [Algorithm::SHA1, Algorithm::SHA256] {
+            let blob = hex::encode(algorithm.digest(b"blob 3\0hi\n"));
+            let d = drv(&format!("git:{algorithm}"), &blob, &[("url", URL)]);
+
+            let (_, raw) = download_with(
+                &mut body(URL, b"hi\n"),
+                &d,
+                &task(),
+                &mut Progress::silent(),
+            )
+            .await
+            .unwrap();
+            let prefix = format!("fixed:git:{algorithm}:");
+            assert!(raw.ca.as_deref().unwrap().starts_with(&prefix));
+
+            let changed = download_with(
+                &mut body(URL, b"ho\n"),
+                &d,
+                &task(),
+                &mut Progress::silent(),
+            )
+            .await;
+            let error = changed.err().unwrap();
+            assert!(error.downcast_ref::<FixedOutputMismatch>().is_some());
+        }
     }
 
     #[tokio::test]
