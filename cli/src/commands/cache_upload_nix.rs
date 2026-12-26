@@ -5,32 +5,39 @@
  */
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::io::{self, Write as _};
-use std::path::Path;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
-use futures::StreamExt as _;
+use bytes::{Bytes, BytesMut};
+use connector::api::NarinfoPart;
 use futures::future::{FutureExt as _, join_all};
+use futures::stream::{self, FuturesUnordered, StreamExt as _, TryStreamExt as _};
 use harmonia_file_nar::NarByteStream;
 use harmonia_store_path::StorePath;
 use harmonia_store_remote::DaemonStore as _;
 use harmonia_store_remote::UnkeyedValidPathInfo;
 use harmonia_store_remote::pool::{ConnectionPool, PoolConfig};
-use harmonia_utils_hash::Sha256;
 use harmonia_utils_hash::fmt::HashFormat as _;
-use tokio::sync::oneshot;
+use harmonia_utils_hash::{Algorithm, Context};
+use tokio::runtime::Handle;
+use tokio::sync::{Semaphore, mpsc, oneshot};
 
-use crate::commands::cache_upload::{UploadArgs, store_hash_of, upload_bytes};
+use crate::commands::cache_upload::{NAR_CHUNK_SIZE, UploadArgs, UploadTarget, store_hash_of};
 use crate::error::{CliError, FileAction};
 use crate::input::client_from_config;
-use crate::narinfo::Narinfo;
 use crate::output::{ExitKind, Output};
 
-/// The level is matching the server's source NAR and the worker's `NarPush`. Every object under
-/// `nars/` then decompresses identically.
+/// The level is equal to the server's source NAR and the worker's `NarPush`. All objects under
+/// `nars/` therefore unpack in the same way.
 const NAR_ZSTD_LEVEL: i32 = 6;
 
-const MAX_CONCURRENT_STORE_UPLOADS: usize = 4;
+const MAX_CONCURRENT_STORE_UPLOADS: usize = 64;
+
+const MAX_COMPRESSION_THREADS_PER_NAR: u32 = 16;
+
+const NIX_DAEMON_METADATA_CONNECTIONS: usize = 4;
 
 const DEFAULT_SOCKET: &str = "/nix/var/nix/daemon-socket/socket";
 
@@ -38,7 +45,7 @@ const STORE_DIR: &str = "/nix/store";
 
 fn pool_config() -> PoolConfig {
     PoolConfig {
-        max_size: 1,
+        max_size: NIX_DAEMON_METADATA_CONNECTIONS,
         connection_timeout: Duration::from_secs(600),
         ..Default::default()
     }
@@ -95,6 +102,7 @@ struct PathMeta {
     references: Vec<String>,
     deriver: Option<String>,
     nar_hash_sri: String,
+    nar_size: u64,
 }
 
 async fn query_path_meta(
@@ -102,26 +110,32 @@ async fn query_path_meta(
     seeds: Vec<String>,
     with_closure: bool,
 ) -> anyhow::Result<BTreeMap<String, PathMeta>> {
-    let mut found = BTreeMap::new();
-    let mut waiting = seeds;
-    while let Some(path) = waiting.pop() {
-        if found.contains_key(&path) {
-            continue;
-        }
+    let query = |path: String| async move {
         let info = query_path_info(pool, &path).await?;
-        let references: Vec<String> = info
-            .references
-            .iter()
-            .map(|r: &StorePath| strip_store_prefix(&r.to_string()).to_owned())
-            .collect();
-        if with_closure {
-            waiting.extend(references.iter().map(|r| store_path_of_base(r)));
-        }
         let meta = PathMeta {
-            references,
+            references: info
+                .references
+                .iter()
+                .map(|r: &StorePath| strip_store_prefix(&r.to_string()).to_owned())
+                .collect(),
             deriver: info.deriver.as_ref().map(|d| d.to_string()),
             nar_hash_sri: info.nar_hash.as_sri().to_string(),
+            nar_size: info.nar_size,
         };
+        Ok::<_, anyhow::Error>((path, meta))
+    };
+    let mut found = BTreeMap::new();
+    let mut queried: HashSet<String> = seeds.into_iter().collect();
+    let mut queries: FuturesUnordered<_> = queried.iter().cloned().map(query).collect();
+    while let Some((path, meta)) = queries.try_next().await? {
+        if with_closure {
+            let references = meta.references.iter().map(|r| store_path_of_base(r));
+            queries.extend(
+                references
+                    .filter(|reference| queried.insert(reference.clone()))
+                    .map(query),
+            );
+        }
         found.insert(path, meta);
     }
     Ok(found)
@@ -154,43 +168,117 @@ fn order_paths_by_references(closure: &BTreeMap<String, Vec<String>>) -> Vec<Str
     ordered
 }
 
-/// Uploading the raw NAR instead would make the worker's zstd import fail with "Unknown frame
-/// descriptor".
-async fn compress_store_path_nar(store_path: &Path) -> io::Result<(Vec<u8>, String, i64)> {
-    let mut encoder = zstd::stream::write::Encoder::new(Vec::new(), NAR_ZSTD_LEVEL)?;
-    let mut nar_size = 0;
-    let mut nar = NarByteStream::new(store_path.to_path_buf());
-    while let Some(chunk) = nar.next().await {
-        let chunk = chunk.map_err(io::Error::other)?;
-        nar_size += chunk.len() as i64;
-        encoder.write_all(&chunk)?;
+struct ChunkHashingWriter {
+    chunk: BytesMut,
+    nar_piece_sender: mpsc::Sender<Bytes>,
+    file_hash: Context,
+    file_size: i64,
+}
+
+impl ChunkHashingWriter {
+    fn new(nar_piece_sender: mpsc::Sender<Bytes>) -> Self {
+        Self {
+            chunk: BytesMut::new(),
+            nar_piece_sender,
+            file_hash: Context::new(Algorithm::SHA256),
+            file_size: 0,
+        }
     }
-    let compressed = encoder.finish()?;
-    let file_hash = Sha256::digest(&compressed).as_sri().to_string();
-    Ok((compressed, file_hash, nar_size))
+
+    fn send_chunk(&mut self, end: usize) -> io::Result<()> {
+        self.nar_piece_sender
+            .blocking_send(self.chunk.split_to(end).freeze())
+            .map_err(|_| io::ErrorKind::BrokenPipe.into())
+    }
+}
+
+impl Write for ChunkHashingWriter {
+    fn write(&mut self, compressed: &[u8]) -> io::Result<usize> {
+        self.file_hash.update(compressed);
+        self.file_size += compressed.len() as i64;
+        self.chunk.extend_from_slice(compressed);
+        while self.chunk.len() > NAR_CHUNK_SIZE {
+            self.send_chunk(NAR_CHUNK_SIZE)?;
+        }
+        Ok(compressed.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+struct CompressedNarHashAndSizes {
+    file_hash: String,
+    file_size: i64,
+    nar_size: i64,
+}
+
+fn compression_threads(nar_size: u64, cpus: u32) -> u32 {
+    const NAR_BYTES_PER_THREAD: u64 = 8 * 1024 * 1024;
+    u32::try_from(nar_size / NAR_BYTES_PER_THREAD)
+        .unwrap_or(u32::MAX)
+        .clamp(1, cpus.min(MAX_COMPRESSION_THREADS_PER_NAR))
+}
+
+async fn stream_compressed_nar(
+    store_path: PathBuf,
+    threads: u32,
+    nar_piece_sender: mpsc::Sender<Bytes>,
+) -> io::Result<CompressedNarHashAndSizes> {
+    let runtime = Handle::current();
+    tokio::task::spawn_blocking(move || {
+        let writer = ChunkHashingWriter::new(nar_piece_sender);
+        let mut encoder = zstd::stream::write::Encoder::new(writer, NAR_ZSTD_LEVEL)?;
+        if threads > 1 {
+            encoder.multithread(threads)?;
+        }
+        let mut nar_size = 0;
+        let mut nar = NarByteStream::new(store_path);
+        while let Some(piece) = runtime.block_on(nar.next()) {
+            let piece = piece.map_err(io::Error::other)?;
+            nar_size += piece.len() as i64;
+            encoder.write_all(&piece)?;
+        }
+        let mut writer = encoder.finish()?;
+        writer.send_chunk(writer.chunk.len())?;
+        Ok(CompressedNarHashAndSizes {
+            file_hash: writer.file_hash.finish().as_sri().to_string(),
+            file_size: writer.file_size,
+            nar_size,
+        })
+    })
+    .await?
 }
 
 async fn upload_store_path(
-    client: &connector::Client,
-    cache: &str,
+    target: &UploadTarget,
     store_path: &str,
     meta: PathMeta,
+    compression: impl Future<Output = io::Result<CompressedNarHashAndSizes>> + Send + 'static,
+    nar_pieces: mpsc::Receiver<Bytes>,
+    referenced_uploads: impl Future<Output = ()>,
 ) -> Result<(), CliError> {
-    let (compressed, file_hash, nar_size) = compress_store_path_nar(Path::new(store_path))
-        .await
-        .map_err(|e| CliError::file(FileAction::Read, store_path, e))?;
-    let ni = Narinfo {
-        store_path: store_path.to_owned(),
-        url: None,
-        compression: Some("zstd".to_string()),
-        file_hash,
-        file_size: compressed.len() as i64,
-        nar_hash: meta.nar_hash_sri,
-        nar_size,
-        references: meta.references,
-        deriver: meta.deriver,
+    let compression = tokio::spawn(compression);
+    let narinfo = async {
+        let compressed = compression
+            .await
+            .map_err(io::Error::other)
+            .and_then(|compressed| compressed)
+            .map_err(|e| CliError::file(FileAction::Read, store_path, e))?;
+        Ok(NarinfoPart {
+            store_path: store_path.to_owned(),
+            file_hash: compressed.file_hash,
+            file_size: compressed.file_size,
+            nar_size: compressed.nar_size,
+            nar_hash: meta.nar_hash_sri,
+            references: meta.references,
+            deriver: meta.deriver,
+        })
     };
-    upload_bytes(client, cache, ni, compressed).await
+    target
+        .upload_compressed_nar(store_path, nar_pieces, narinfo, referenced_uploads)
+        .await
 }
 
 pub async fn upload_paths(args: &UploadArgs, out: Output) {
@@ -209,13 +297,12 @@ pub async fn upload_paths(args: &UploadArgs, out: Output) {
         .keys()
         .map(|path| store_hash_of(path).to_owned())
         .collect();
-    let missing: HashSet<String> = client
+    let response = client
         .caches()
         .find_missing_nars(&args.cache, &hashes)
         .await
-        .unwrap_or_else(|e| out.fail(e))
-        .into_iter()
-        .collect();
+        .unwrap_or_else(|e| out.fail(e));
+    let missing: HashSet<String> = response.missing.into_iter().collect();
     let count = found.len();
     let (mut missing, present): (BTreeMap<_, _>, BTreeMap<_, _>) = found
         .into_iter()
@@ -237,9 +324,19 @@ pub async fn upload_paths(args: &UploadArgs, out: Output) {
             (path.clone(), references.collect())
         })
         .collect();
+    let target = Arc::new(UploadTarget::new(
+        client,
+        args.cache.clone(),
+        response.accepts_parallel_chunks,
+    ));
+    let cpus = std::thread::available_parallelism()
+        .ok()
+        .and_then(|cpus| u32::try_from(cpus.get()).ok())
+        .unwrap_or(1);
+    let compression_thread_limit = Arc::new(Semaphore::new(cpus as usize));
     let mut path_upload_futures = HashMap::new();
     let ordered = order_paths_by_references(&missing_path_references);
-    let mut uploads = futures::stream::iter(ordered.into_iter().filter_map(|store_path| {
+    let mut uploads = stream::iter(ordered.into_iter().filter_map(|store_path| {
         let meta = missing.remove(&store_path)?;
         let referenced_uploads: Vec<_> = missing_path_references[&store_path]
             .iter()
@@ -247,11 +344,28 @@ pub async fn upload_paths(args: &UploadArgs, out: Output) {
             .collect();
         let (finished, upload) = oneshot::channel::<()>();
         path_upload_futures.insert(store_path.clone(), upload.shared());
-        let (client, cache) = (client.clone(), args.cache.clone());
+        let target = Arc::clone(&target);
+        let threads = compression_threads(meta.nar_size, cpus);
+        let permits = Arc::clone(&compression_thread_limit).acquire_many_owned(threads);
+        let (nar_piece_sender, nar_pieces) = mpsc::channel(1);
+        let compression = {
+            let store_path = PathBuf::from(&store_path);
+            async move {
+                let _permits = permits.await;
+                stream_compressed_nar(store_path, threads, nar_piece_sender).await
+            }
+        };
         Some(tokio::spawn(async move {
-            join_all(referenced_uploads).await;
             out.step_start(format!("Uploading {store_path}"));
-            upload_store_path(&client, &cache, &store_path, meta).await?;
+            upload_store_path(
+                &target,
+                &store_path,
+                meta,
+                compression,
+                nar_pieces,
+                join_all(referenced_uploads).map(drop),
+            )
+            .await?;
             let _ = finished.send(());
             Ok::<_, CliError>(store_path)
         }))
@@ -306,6 +420,17 @@ mod tests {
     }
 
     #[test]
+    fn large_nars_get_more_threads_up_to_the_cpu_count() {
+        assert_eq!(compression_threads(0, 8), 1);
+        assert_eq!(compression_threads(32 * 1024 * 1024, 8), 4);
+        assert_eq!(compression_threads(u64::MAX, 8), 8);
+        assert_eq!(
+            compression_threads(u64::MAX, 128),
+            MAX_COMPRESSION_THREADS_PER_NAR
+        );
+    }
+
+    #[test]
     fn resolve_store_path_prefixes_a_bare_store_name() {
         assert_eq!(
             resolve_store_path("abc123-hello").expect("bare name"),
@@ -326,20 +451,44 @@ mod tests {
     async fn compressed_nar_round_trips_and_its_hash_covers_the_compressed_bytes() {
         let dir = tempfile::tempdir().expect("tempdir");
         let file = dir.path().join("hello");
-        std::fs::write(&file, "nar-payload-that-compresses".repeat(8)).expect("write");
+        let mut state = 1_u64;
+        let incompressible: Vec<u8> = std::iter::repeat_with(|| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            (state >> 56) as u8
+        })
+        .take(2 * NAR_CHUNK_SIZE + 1)
+        .collect();
+        std::fs::write(&file, incompressible).expect("write");
         let mut raw = Vec::new();
         let mut nar = NarByteStream::new(file.clone());
         while let Some(chunk) = nar.next().await {
             raw.extend_from_slice(&chunk.expect("chunk"));
         }
 
-        let (compressed, file_hash, nar_size) =
-            compress_store_path_nar(&file).await.expect("compress");
+        let (nar_piece_sender, mut nar_pieces) = mpsc::channel(8);
+        let hash_and_sizes = stream_compressed_nar(file, 2, nar_piece_sender)
+            .await
+            .expect("compress");
+        let mut compressed = Vec::new();
+        while let Some(piece) = nar_pieces.recv().await {
+            assert!(piece.len() <= NAR_CHUNK_SIZE);
+            compressed.extend_from_slice(&piece);
+        }
 
         let round = zstd::decode_all(io::Cursor::new(&compressed)).expect("decode");
-        assert_eq!(round, raw);
-        assert_eq!(nar_size, raw.len() as i64);
-        assert_eq!(file_hash, Sha256::digest(&compressed).as_sri().to_string());
+        assert!(round == raw);
+        assert!(compressed.len() > NAR_CHUNK_SIZE);
+        assert_eq!(hash_and_sizes.nar_size, raw.len() as i64);
+        assert_eq!(hash_and_sizes.file_size, compressed.len() as i64);
+        let file_hash = hash_and_sizes.file_hash;
+        assert_eq!(
+            file_hash,
+            harmonia_utils_hash::Sha256::digest(&compressed)
+                .as_sri()
+                .to_string()
+        );
         assert!(file_hash.starts_with("sha256-"));
     }
 }

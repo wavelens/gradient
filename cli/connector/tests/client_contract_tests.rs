@@ -460,8 +460,10 @@ async fn call_every_function(client: &Client) -> Vec<(&'static str, Option<Strin
         nar_unpin_with_include_referenced_paths("c", "h", true),
         nars_stats("c"),
         find_missing_nars("c", &["h".into()]),
-        nar_upload_chunk("c", "h", 0, "a".into()),
-        nar_upload_finalize("c", "h", body()),
+        nar_upload_with_narinfo("c", &body(), "a".into()),
+        nar_upload_chunk("c", "h", Some(uuid::Uuid::nil()), 0, "a".into()),
+        nar_upload_verify("c", "h", uuid::Uuid::nil(), &body()),
+        nar_upload_finalize("c", "h", Some(uuid::Uuid::nil()), &body()),
         nar_delete("c", "h"),
     );
     record_call_errors!(calls, "commits", client.commits(); get(ID));

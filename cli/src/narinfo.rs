@@ -4,6 +4,8 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+use connector::api::NarinfoPart;
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Narinfo {
     pub store_path: String,
@@ -15,6 +17,20 @@ pub struct Narinfo {
     pub nar_size: i64,
     pub references: Vec<String>,
     pub deriver: Option<String>,
+}
+
+impl From<Narinfo> for NarinfoPart {
+    fn from(ni: Narinfo) -> Self {
+        Self {
+            store_path: ni.store_path,
+            file_hash: ni.file_hash,
+            file_size: ni.file_size,
+            nar_size: ni.nar_size,
+            nar_hash: ni.nar_hash,
+            references: ni.references,
+            deriver: ni.deriver,
+        }
+    }
 }
 
 impl Narinfo {
