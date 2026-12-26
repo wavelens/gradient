@@ -271,6 +271,37 @@ async fn pending_lists_only_missing_algorithms() {
 }
 
 #[tokio::test]
+async fn two_evaluations_list_shared_pending_derivation() {
+    let f = fixture().await;
+    let connection = f.db.connection();
+    let source = EEvaluation::find_by_id(f.sbom)
+        .one(&connection)
+        .await
+        .expect("the evaluation is readable")
+        .and_then(|sbom| sbom.previous)
+        .expect("the sbom evaluation has a source");
+    let second = start_sbom_evaluation(&connection, source)
+        .await
+        .expect("a second sbom evaluation starts");
+
+    let pending = f
+        .pending(MissingResultTarget::Evaluations(&[f.sbom, second]))
+        .await;
+
+    let listed: Vec<_> = pending
+        .iter()
+        .map(|pending| (pending.evaluation, pending.derivation))
+        .collect();
+    assert_eq!(listed, [(f.sbom, f.derivation), (second, f.derivation)]);
+    assert!(
+        pending
+            .iter()
+            .all(|pending| pending.steps == every_hash_step())
+    );
+    f.db.finish().await;
+}
+
+#[tokio::test]
 async fn a_file_chunk_without_marker_leaves_files_missing() {
     let f = fixture().await;
     let connection = f.db.connection();
