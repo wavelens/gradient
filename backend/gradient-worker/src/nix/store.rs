@@ -11,7 +11,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::PathBuf;
 use std::pin::{Pin, pin};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::task::{Context as TaskContext, Poll};
 use std::time::Duration;
 
@@ -24,13 +24,16 @@ use gradient_util::nar::single_file_nar;
 use gradient_util::store_path::strip_store_prefix;
 use gradient_util::sync::Mutex;
 use gradient_wire::content_addressed_store_path_from_name_address_references::path_for;
+use harmonia_protocol::daemon::DaemonError;
+use harmonia_protocol::types::ClientOptions;
 use harmonia_protocol::valid_path_info::{UnkeyedValidPathInfo, ValidPathInfo};
 use harmonia_store_content_address::{ContentAddress, make_store_path_from_ca};
 use harmonia_store_derivation::realisation::{DrvOutput, Realisation, UnkeyedRealisation};
 use harmonia_store_path::{StoreDir, StorePath, StorePathName, StorePathSet};
-use harmonia_store_remote::DaemonStore as _;
 use harmonia_store_remote::pool::{ConnectionPool, PoolConfig, PooledConnectionGuard};
+use harmonia_store_remote::{DaemonClient, DaemonStore as _};
 use harmonia_utils_hash::{Algorithm, Hash};
+use harmonia_utils_signature::SecretKey;
 use sha2::{Digest as _, Sha256};
 use tokio::io::{AsyncBufRead, AsyncRead, ReadBuf};
 use tokio::sync::{Semaphore, SemaphorePermit};
@@ -40,6 +43,12 @@ use tracing::{debug, warn};
 use gradient_wire::traits::{FinishedNarArchive, WorkerStore};
 use gradient_wire::types::Realisation as WireRealisation;
 use gradient_worker_client::nar::{PathMeta, PathMetaSource};
+
+/// Nix daemons reject unsigned realisations, even from trusted users. Daemons read the trusted keys once per connection, so the worker must declare this key on a new connection before the first registration.
+static SIGNING_KEY: LazyLock<SecretKey> = LazyLock::new(|| {
+    SecretKey::generate(format!("gradient-worker-{}", uuid::Uuid::now_v7()))
+        .expect("generate the worker's signing key: the system random number generator failed")
+});
 
 const POOL_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(600);
 
@@ -340,19 +349,31 @@ impl LocalNixStore {
     }
 
     pub async fn register_realisations(&self, realisations: &[WireRealisation]) -> Result<()> {
-        for realisation in realisations {
-            let realisation = daemon_realisation(realisation)?;
-            let mut guard = self.acquire().await?;
-            DaemonStallClock::start()
-                .run_with_stall_timeout(guard.execute(|client| async move {
-                    client.register_drv_output(&realisation).await
-                }))
-                .await
-                .context("register_drv_output")?
-                .map_err(|e| anyhow::anyhow!("register_drv_output failed: {e}"))?;
+        if realisations.is_empty() {
+            return Ok(());
         }
+        let realisations = realisations
+            .iter()
+            .map(signed_daemon_realisation)
+            .collect::<Result<Vec<_>>>()?;
+        let options = build_worker_trusting_client_options();
 
-        Ok(())
+        let clock = DaemonStallClock::start();
+        clock
+            .run_with_stall_timeout(async {
+                let mut client = DaemonClient::builder()
+                    .connect_unix(&self.socket_path)
+                    .await?;
+                client.set_options(&options).await?;
+                for realisation in &realisations {
+                    clock.record_move();
+                    client.register_drv_output(realisation).await?;
+                }
+                Ok::<_, DaemonError>(())
+            })
+            .await
+            .context("register_drv_output")?
+            .map_err(|e| anyhow::anyhow!("register_drv_output failed: {e}"))
     }
 
     pub async fn add_indirect_root(&self, gcroot_symlink: &std::path::Path) -> Result<()> {
@@ -432,20 +453,29 @@ fn build_text_drv_valid_path_info(
     })
 }
 
-fn daemon_realisation(realisation: &WireRealisation) -> Result<Realisation> {
-    Ok(Realisation {
-        key: DrvOutput {
-            drv_path: parse_store_path(&realisation.drv_path)?,
-            output_name: realisation
-                .output
-                .parse()
-                .map_err(|e| anyhow::anyhow!("invalid output name {}: {e}", realisation.output))?,
-        },
-        value: UnkeyedRealisation {
-            out_path: parse_store_path(&realisation.path)?,
-            signatures: BTreeSet::new(),
-        },
-    })
+fn build_worker_trusting_client_options() -> ClientOptions {
+    let mut options = ClientOptions::default();
+    options.other_settings.insert(
+        "extra-trusted-public-keys".into(),
+        SIGNING_KEY.to_public_key().to_string().into(),
+    );
+    options
+}
+
+fn signed_daemon_realisation(realisation: &WireRealisation) -> Result<Realisation> {
+    let key = DrvOutput {
+        drv_path: parse_store_path(&realisation.drv_path)?,
+        output_name: realisation
+            .output
+            .parse()
+            .map_err(|e| anyhow::anyhow!("invalid output name {}: {e}", realisation.output))?,
+    };
+    let mut value = UnkeyedRealisation {
+        out_path: parse_store_path(&realisation.path)?,
+        signatures: BTreeSet::new(),
+    };
+    value.signatures.insert(value.sign(&key, &SIGNING_KEY));
+    Ok(Realisation { key, value })
 }
 
 #[async_trait]
@@ -544,6 +574,7 @@ mod tests {
         DaemonResult, DaemonStore, FutureResultExt as _, HandshakeDaemonStore, ResultLog,
         ResultLogExt as _, TrustLevel,
     };
+    use harmonia_utils_signature::PublicKey;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[derive(Default)]
@@ -632,6 +663,7 @@ mod tests {
         }
     }
 
+    #[derive(Clone)]
     struct DaemonRecordingImports(Arc<Mutex<Vec<ValidPathInfo>>>);
 
     impl HandshakeDaemonStore for DaemonRecordingImports {
@@ -675,23 +707,119 @@ mod tests {
         }
     }
 
-    #[allow(
-        clippy::disallowed_methods,
-        reason = "tests stand in for their peers by hand"
-    )]
+    #[derive(Clone, Default)]
+    struct DaemonRequiringTrustedKey {
+        trusted_keys: Vec<PublicKey>,
+        registered: Arc<Mutex<Vec<Realisation>>>,
+    }
+
+    impl HandshakeDaemonStore for DaemonRequiringTrustedKey {
+        type Store = Self;
+
+        fn handshake(self) -> impl ResultLog<Output = DaemonResult<Self>> + Send {
+            std::future::ready(Ok(self)).empty_logs()
+        }
+    }
+
+    impl DaemonStore for DaemonRequiringTrustedKey {
+        fn trust_level(&self) -> Option<TrustLevel> {
+            Some(TrustLevel::Trusted)
+        }
+
+        fn shutdown(&mut self) -> impl Future<Output = DaemonResult<()>> + Send + '_ {
+            std::future::ready(Ok(()))
+        }
+
+        fn set_options<'a>(
+            &'a mut self,
+            options: &'a ClientOptions,
+        ) -> impl ResultLog<Output = DaemonResult<()>> + Send + 'a {
+            if let Some(keys) = options.other_settings.get("extra-trusted-public-keys") {
+                let keys = std::str::from_utf8(keys).unwrap();
+                self.trusted_keys
+                    .extend(keys.split_whitespace().map(|key| key.parse().unwrap()));
+            }
+            std::future::ready(Ok(())).empty_logs()
+        }
+
+        fn register_drv_output<'a>(
+            &'a mut self,
+            realisation: &'a Realisation,
+        ) -> impl ResultLog<Output = DaemonResult<()>> + Send + 'a {
+            let fingerprint = realisation.value.fingerprint(&realisation.key);
+            let signed = realisation.value.signatures.iter().any(|signature| {
+                self.trusted_keys
+                    .iter()
+                    .any(|key| key.verify(&fingerprint, signature))
+            });
+            let answer = if signed {
+                self.registered.lock().push(realisation.clone());
+                Ok(())
+            } else {
+                Err(DaemonError::custom("lacks a signature by a trusted key"))
+            };
+            std::future::ready(answer).empty_logs()
+        }
+    }
+
+    #[tokio::test]
+    async fn worker_store_realisations_pass_signature_check() {
+        let daemon = DaemonRequiringTrustedKey::default();
+        let registered = Arc::clone(&daemon.registered);
+        let (_dir, store) = store_answered_by(daemon).await;
+        let realisations = ["out", "dev"].map(|output| WireRealisation {
+            drv_path: INPUT_DRV.to_owned(),
+            output: output.to_owned(),
+            path: format!("{SOURCE}-{output}"),
+        });
+
+        store.register_realisations(&realisations).await.unwrap();
+
+        let registered: Vec<_> = registered
+            .lock()
+            .iter()
+            .map(|realisation| {
+                (
+                    realisation.key.to_string(),
+                    format!("/nix/store/{}", realisation.value.out_path),
+                )
+            })
+            .collect();
+        let input_drv = strip_store_prefix(INPUT_DRV);
+        assert_eq!(
+            registered,
+            [
+                (format!("{input_drv}^out"), format!("{SOURCE}-out")),
+                (format!("{input_drv}^dev"), format!("{SOURCE}-dev")),
+            ]
+        );
+    }
+
     async fn store_recording_imports() -> (
         tempfile::TempDir,
         LocalNixStore,
         Arc<Mutex<Vec<ValidPathInfo>>>,
     ) {
+        let imported = Arc::new(Mutex::new(Vec::new()));
+        let (dir, store) = store_answered_by(DaemonRecordingImports(Arc::clone(&imported))).await;
+        (dir, store, imported)
+    }
+
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "tests stand in for their peers by hand"
+    )]
+    async fn store_answered_by<H>(daemon: H) -> (tempfile::TempDir, LocalNixStore)
+    where
+        H: HandshakeDaemonStore + Clone + Send + 'static,
+        H::Store: 'static,
+    {
         let dir = tempfile::tempdir().unwrap();
         let socket = dir.path().join("daemon.sock");
         let listener = tokio::net::UnixListener::bind(&socket).unwrap();
-        let imported = Arc::new(Mutex::new(Vec::new()));
-        let recording = Arc::clone(&imported);
         tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
-                let handler = DaemonRecordingImports(Arc::clone(&recording));
+                let handler = daemon.clone();
                 tokio::spawn(async move {
                     let (read, write) = tokio::io::split(stream);
                     let _ = harmonia_daemon::server::Builder::new()
@@ -702,7 +830,7 @@ mod tests {
             }
         });
         let store = LocalNixStore::connect_at(socket.to_str().unwrap(), 2).unwrap();
-        (dir, store, imported)
+        (dir, store)
     }
 
     const INPUT_DRV: &str = "/nix/store/dddddddddddddddddddddddddddddddd-input.drv";
