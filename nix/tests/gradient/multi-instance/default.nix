@@ -38,7 +38,10 @@
 
     services.gradient.worker = {
       enable = true;
-      build.maxConcurrent = 2;
+      build = {
+        maxConcurrent = 2;
+        metrics = true;
+      };
       capabilities = {
         eval = true;
         build = true;

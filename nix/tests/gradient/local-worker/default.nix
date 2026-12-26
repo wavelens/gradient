@@ -34,7 +34,10 @@
 
             # Enabling the worker is the entire configuration under test.
             # No worker id, token, peers file or UI step is needed.
-            worker.enable = true;
+            worker = {
+              enable = true;
+              build.metrics = true;
+            };
           };
         };
       };

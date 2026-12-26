@@ -47,6 +47,7 @@ let
         enable = true;
         zone = zones.${name};
         system.features = features.${name};
+        build.metrics = true;
         capabilities = {
           eval = true;
           build = true;

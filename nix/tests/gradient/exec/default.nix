@@ -152,6 +152,7 @@
       id = workerIds.${name};
       zone = "lab";
       peersFile = "/etc/gradient/secrets/worker_peers";
+      build.metrics = true;
       capabilities = {
         eval = true;
         build = true;
