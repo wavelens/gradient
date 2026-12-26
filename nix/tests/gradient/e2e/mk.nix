@@ -739,7 +739,7 @@ pkgs.testers.runNixOSTest ({ pkgs, lib, ... }: {
     }
 
     claim() {
-      echo "INSERT INTO dispatched_job (id, kind, evaluation_id, project, worker_id, job_id, score, queued_at, dispatched_at, score_breakdown, worker_context, job_context, created_at) SELECT uuidv7(), 1, '$CL_EVAL', '$CL_PROJECT', '$1', 'build:$CL_BUILD', 0, now() AT TIME ZONE 'UTC', now() AT TIME ZONE 'UTC', '{}'::jsonb, '{}'::jsonb, '{}'::jsonb, now() AT TIME ZONE 'UTC' WHERE EXISTS (SELECT 1 FROM derivation_build WHERE id = '$CL_BUILD' AND status = 1 AND cache_available = false) ON CONFLICT (job_id) WHERE finished_at IS NULL DO NOTHING;"
+      echo "INSERT INTO dispatched_job (id, kind, evaluation_id, project, worker_id, job_id, score, queued_at, dispatched_at, score_breakdown, worker_context, job_context, created_at) SELECT uuidv7(), 1, uuidv7(), uuidv7(), '$1', 'build:$CL_BUILD', 0, now() AT TIME ZONE 'UTC', now() AT TIME ZONE 'UTC', '{}'::jsonb, '{}'::jsonb, '{}'::jsonb, now() AT TIME ZONE 'UTC' WHERE EXISTS (SELECT 1 FROM derivation_build WHERE id = '$CL_BUILD' AND status = 1 AND cache_available = false) ON CONFLICT (job_id) WHERE finished_at IS NULL DO NOTHING;"
     }
 
     rm -rf $D
@@ -753,8 +753,8 @@ pkgs.testers.runNixOSTest ({ pkgs, lib, ... }: {
     exec 3>$D/a.in
     exec 4>$D/b.in
 
-    printf '%s\\n' "SET application_name = 'claimrace_a';" >&3
-    printf '%s\\n' "SET application_name = 'claimrace_b';" >&4
+    printf '%s\\n' "SET application_name = 'claimrace_a'; SET search_path = claimrace;" >&3
+    printf '%s\\n' "SET application_name = 'claimrace_b'; SET search_path = claimrace;" >&4
 
     printf '%s\\n' "BEGIN;" >&3
     printf '%s\\n' "$(claim instance-a)" >&3
@@ -2530,33 +2530,21 @@ pkgs.testers.runNixOSTest ({ pkgs, lib, ... }: {
     assert agree == "t", "the evaluation settled but its counters still disagree with their recount"
 
     banner("Phase 10j: two instances claiming one job, one wins (#641)")
-    CL_DRV = "8ef77385-09cc-40f8-833e-732d330a2685"
-    cl_owner = sql("SELECT evaluation_id || ' ' || project FROM dispatched_job LIMIT 1;")
-    assert cl_owner, "no dispatched job to borrow an evaluation and project from"
-    cl_eval, cl_project = cl_owner.split()
     sql(
-        f"INSERT INTO derivation (id, created_at, architecture, hash, name, "
-        f"prefer_local_build, allow_substitutes, is_fixed_output, inputs_recorded) VALUES "
-        f"('{CL_DRV}', now() AT TIME ZONE 'UTC', 'x86_64-linux', '{'claimrace'.ljust(32, '0')}', "
-        f"'claimrace', false, true, false, true);\n"
-        f"INSERT INTO derivation_build (id, derivation, status, cache_available, substituted, "
-        f"fetchable, blocking_deps, attempt, wanted, created_at, updated_at) VALUES "
-        f"(uuidv7(), '{CL_DRV}', 1, false, false, false, 0, 0, true, "
-        f"now() AT TIME ZONE 'UTC', now() AT TIME ZONE 'UTC');"
+        "CREATE SCHEMA claimrace;\n"
+        "CREATE TABLE claimrace.dispatched_job (LIKE public.dispatched_job INCLUDING ALL);\n"
+        "CREATE TABLE claimrace.derivation_build (LIKE public.derivation_build INCLUDING ALL);\n"
+        "INSERT INTO claimrace.derivation_build (id, derivation, status, cache_available, substituted, "
+        "fetchable, blocking_deps, attempt, wanted, created_at, updated_at) VALUES "
+        "(uuidv7(), uuidv7(), 1, false, false, false, 0, 0, true, "
+        "now() AT TIME ZONE 'UTC', now() AT TIME ZONE 'UTC');"
     )
-    cl_build = sql(f"SELECT id FROM derivation_build WHERE derivation = '{CL_DRV}';")
+    cl_build = sql("SELECT id FROM claimrace.derivation_build;")
 
     server.succeed(f"cat > /tmp/claimrace.sh <<'CLAIMRACE'\n{CLAIM_RACE_SH}\nCLAIMRACE")
-    out = server.succeed(
-        f"CL_BUILD={cl_build} CL_EVAL={cl_eval} CL_PROJECT={cl_project} sh /tmp/claimrace.sh"
-    )
+    out = server.succeed(f"CL_BUILD={cl_build} sh /tmp/claimrace.sh")
     print(out)
-
-    sql(
-        f"DELETE FROM dispatched_job WHERE job_id = 'build:{cl_build}';\n"
-        f"DELETE FROM derivation_build WHERE id = '{cl_build}';\n"
-        f"DELETE FROM derivation WHERE id = '{CL_DRV}';"
-    )
+    sql("DROP SCHEMA claimrace CASCADE;")
     assert "claimrace_a INSERT 0 1" in out, f"the first claim did not win: {out}"
     assert "claimrace_b INSERT 0 0" in out, f"the second claim inserted a duplicate: {out}"
 
