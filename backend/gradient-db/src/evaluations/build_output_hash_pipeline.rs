@@ -26,10 +26,10 @@ const MISSING_HASH_OUTPUT_QUERY_BUDGET: crate::sql::Budget = crate::sql::Budget:
 
 crate::sql_fn! {
     CACHED_BUILD_OUTPUT_MISSING_HASHES_QUERY =
-        || missing_hash_outputs_sql("e.id = ANY($1::uuid[])"),
+        missing_hash_outputs_for_evaluations_sql,
         params = [EvaluationIds(4)],
         tier = Sweep,
-        budget = MISSING_HASH_OUTPUT_QUERY_BUDGET;
+        budget = MISSING_HASH_OUTPUT_QUERY_BUDGET.buffers(2_000_000);
 
     SBOM_EVALUATION_DERIVATION_QUERY =
         || missing_hash_outputs_sql("e.id = $1 AND bj.derivation = $2"),
@@ -85,14 +85,19 @@ fn readable_by_evaluation_project(cached_path: &str) -> String {
     project_trusts_content_variant_exists_sql(&format!("{cached_path}.id"), "t.project")
 }
 
-fn missing_hash_outputs_sql(condition: &str) -> String {
+fn all_hash_codes_sql() -> String {
     let all = HashAlgorithm::ALL
         .map(|a| i16::from(a).to_string())
         .join(", ");
+    format!("ARRAY[{all}]::int2[]")
+}
+
+fn missing_hash_outputs_sql(condition: &str) -> String {
+    let all = all_hash_codes_sql();
     let readable = readable_by_evaluation_project("cp");
     let missing = |table: &str| {
         format!(
-            "ARRAY(SELECT unnest(ARRAY[{all}]::int2[]) EXCEPT \
+            "ARRAY(SELECT unnest({all}) EXCEPT \
                SELECT done.algorithm FROM {table} done WHERE done.cached_path = ANY(readable.ids))"
         )
     };
@@ -111,6 +116,47 @@ fn missing_hash_outputs_sql(condition: &str) -> String {
            AND (cardinality(missing.nar) > 0 OR cardinality(missing.files) > 0)",
         nar = missing("nar_extra_hash"),
         files = missing("nar_file_hash_complete"),
+    )
+}
+
+/// The query can check each store path once per project, even when multiple evaluations share that path. The query can join the whole table. `missing_hash_outputs_sql` can check row by row and can handle queries that stop at the first match or read a single derivation.
+fn missing_hash_outputs_for_evaluations_sql() -> String {
+    let all = all_hash_codes_sql();
+    let readable = project_trusts_content_variant_exists_sql("cp.id", "path.project");
+    let missing =
+        |stored: &str| format!("ARRAY(SELECT unnest({all}) EXCEPT SELECT unnest({stored}))");
+    format!(
+        "WITH outputs AS MATERIALIZED ( \
+           SELECT e.id AS evaluation, t.project, bj.derivation, o.name, o.hash, o.package \
+           FROM evaluation e \
+           JOIN task t ON t.id = e.task \
+           JOIN build_job bj ON bj.evaluation = e.previous \
+           JOIN derivation_output o ON o.derivation = bj.derivation \
+           WHERE e.id = ANY($1::uuid[]) \
+         ), readable_copies AS MATERIALIZED ( \
+           SELECT path.project, path.hash, cp.id \
+           FROM (SELECT DISTINCT project, hash FROM outputs) path \
+           JOIN cached_path cp ON cp.hash = path.hash \
+           WHERE {readable} \
+         ), stored_hash_algorithms AS ( \
+           SELECT copy.project, copy.hash, \
+                  array_agg(done.algorithm) FILTER (WHERE NOT done.of_files) AS nar, \
+                  array_agg(done.algorithm) FILTER (WHERE done.of_files) AS files \
+           FROM readable_copies copy \
+           LEFT JOIN ( \
+             SELECT cached_path, algorithm, false AS of_files FROM nar_extra_hash \
+             UNION ALL \
+             SELECT cached_path, algorithm, true FROM nar_file_hash_complete \
+           ) done ON done.cached_path = copy.id \
+           GROUP BY copy.project, copy.hash \
+         ) \
+         SELECT outputs.*, missing.nar, missing.files \
+         FROM (SELECT project, hash, {nar} AS nar, {files} AS files \
+               FROM stored_hash_algorithms stored OFFSET 0) missing \
+         JOIN outputs USING (project, hash) \
+         WHERE cardinality(missing.nar) > 0 OR cardinality(missing.files) > 0",
+        nar = missing("stored.nar"),
+        files = missing("stored.files"),
     )
 }
 
