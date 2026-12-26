@@ -281,6 +281,8 @@ ORDER BY cache.name, stored.package;
 
 ### Cache Transfers
 
+- Uploads through the `gradient` CLI are much faster now. Update the CLI and the server together. An old CLI can still upload to the new server at the previous speed.
+- Large NARs upload in parallel in 8 MiB chunks. Chunked REST uploads that started before the upgrade don't resume. The CLI can resend them.
 - NAR downloads accept `Range: bytes=<offset>-` requests. Nix can continue an interrupted download.
 - The option `services.gradient.s3.redirectToSignedUrl` can redirect NAR downloads to S3. The default state is off. All binary cache clients need access to the S3 endpoint once the option is on.
 

@@ -13,7 +13,9 @@ use crate::api::{
 };
 use crate::{Client, ConnectorError, http};
 use reqwest::Method;
+use reqwest::multipart::{Form, Part};
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
 pub struct NarListQuery {
@@ -463,8 +465,11 @@ impl CachesApi<'_> {
         &self,
         cache: &str,
         hashes: &[String],
-    ) -> Result<Vec<String>, ConnectorError> {
-        let mut missing = Vec::new();
+    ) -> Result<MissingNarsResponse, ConnectorError> {
+        let mut merged = MissingNarsResponse {
+            missing: Vec::new(),
+            accepts_parallel_chunks: true,
+        };
         for hashes in hashes.chunks(MAX_HASHES_PER_MISSING_REQUEST) {
             let req = self
                 .0
@@ -473,17 +478,43 @@ impl CachesApi<'_> {
                     hashes: hashes.to_vec(),
                 });
             let response: MissingNarsResponse = http::decode(req.send().await?).await?;
-            missing.extend(response.missing);
+            merged.missing.extend(response.missing);
+            merged.accepts_parallel_chunks &= response.accepts_parallel_chunks;
         }
-        Ok(missing)
+        Ok(merged)
     }
 
-    /// The returned staged byte count is authoritative. The caller must set its next offset to it
-    /// and resend when it did not advance.
+    pub async fn nar_upload_with_narinfo(
+        &self,
+        cache: &str,
+        narinfo: &NarinfoPart,
+        nar: bytes::Bytes,
+    ) -> Result<(), ConnectorError> {
+        let narinfo = serde_json::to_string(narinfo).map_err(http::io_error)?;
+        let timer = self.0.upload_complete_no_progress_timer();
+        let resp = http::send_upload(&timer, || {
+            let nar_body = timer.request_body_stream_from_bytes_recording_progress(nar.clone());
+            let form = Form::new()
+                .text("narinfo", narinfo.clone())
+                .part("nar", Part::stream_with_length(nar_body, nar.len() as u64));
+            Ok(self
+                .0
+                .authenticated_request_without_time_limit(Method::POST, &["caches", cache, "nars"])?
+                .multipart(form))
+        })
+        .await?;
+        let _: serde_json::Value = http::decode(resp).await?;
+        Ok(())
+    }
+
+    /// Send chunks with the same `client_upload_id` in any order and concurrently. The returned
+    /// byte count is authoritative when the shared value is absent. Callers set the next offset to
+    /// that value and resend when the value did not advance.
     pub async fn nar_upload_chunk(
         &self,
         cache: &str,
         store_hash: &str,
+        client_upload_id: Option<Uuid>,
         offset: u64,
         chunk: bytes::Bytes,
     ) -> Result<u64, ConnectorError> {
@@ -496,6 +527,7 @@ impl CachesApi<'_> {
                     &["caches", cache, "nars", store_hash, "chunk"],
                 )?
                 .query(&[("offset", offset)])
+                .query(&[("client_upload_id", client_upload_id)])
                 .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
                 .header(reqwest::header::CONTENT_LENGTH, chunk.len())
                 .body(timer.request_body_stream_from_bytes_recording_progress(chunk.clone())))
@@ -505,11 +537,34 @@ impl CachesApi<'_> {
         Ok(received.received)
     }
 
+    pub async fn nar_upload_verify(
+        &self,
+        cache: &str,
+        store_hash: &str,
+        client_upload_id: Uuid,
+        narinfo: &NarinfoPart,
+    ) -> Result<(), ConnectorError> {
+        let resp = http::send_upload(&self.0.upload_complete_no_progress_timer(), || {
+            Ok(self
+                .0
+                .authenticated_request_without_time_limit(
+                    Method::POST,
+                    &["caches", cache, "nars", store_hash, "verify"],
+                )?
+                .query(&[("client_upload_id", client_upload_id)])
+                .json(narinfo))
+        })
+        .await?;
+        http::check_success(resp).await?;
+        Ok(())
+    }
+
     pub async fn nar_upload_finalize(
         &self,
         cache: &str,
         store_hash: &str,
-        narinfo: NarinfoPart,
+        client_upload_id: Option<Uuid>,
+        narinfo: &NarinfoPart,
     ) -> Result<(), ConnectorError> {
         let resp = http::send_upload(&self.0.upload_complete_no_progress_timer(), || {
             Ok(self
@@ -518,7 +573,8 @@ impl CachesApi<'_> {
                     Method::POST,
                     &["caches", cache, "nars", store_hash, "finalize"],
                 )?
-                .json(&narinfo))
+                .query(&[("client_upload_id", client_upload_id)])
+                .json(narinfo))
         })
         .await?;
         let _: serde_json::Value = http::decode(resp).await?;

@@ -17,11 +17,12 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 
 const STORE_PATH: &str = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-x";
 const STORE_HASH: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const CHUNK_SIZE: usize = 8 * 1024 * 1024;
 
 #[tokio::test]
 async fn upload_nar_file_with_narinfo_succeeds() {
     let server = MockServer::start().await;
-    mount_nar_chunk_put_and_finalize_post_mocks(&server, 1).await;
+    mount_one_request_upload_mock(&server, 1).await;
 
     run_cache_upload_with_optional_narinfo_compression(&server, None).success();
     server.verify().await;
@@ -29,6 +30,14 @@ async fn upload_nar_file_with_narinfo_succeeds() {
 
 fn run_cache_upload_with_optional_narinfo_compression(
     server: &MockServer,
+    compression: Option<&str>,
+) -> assert_cmd::assert::Assert {
+    run_cache_upload_with_nar_and_optional_narinfo_compression(server, b"abc", compression)
+}
+
+fn run_cache_upload_with_nar_and_optional_narinfo_compression(
+    server: &MockServer,
+    nar_bytes: &[u8],
     compression: Option<&str>,
 ) -> assert_cmd::assert::Assert {
     let home = TempDir::new().unwrap();
@@ -43,7 +52,7 @@ fn run_cache_upload_with_optional_narinfo_compression(
     let work = TempDir::new().unwrap();
     let nar = work.path().join("x.nar");
     let narinfo = work.path().join("x.narinfo");
-    fs::write(&nar, b"abc").unwrap();
+    fs::write(&nar, nar_bytes).unwrap();
     let compression_line = compression
         .map(|value| format!("Compression: {value}\n"))
         .unwrap_or_default();
@@ -69,21 +78,9 @@ fn run_cache_upload_with_optional_narinfo_compression(
         .assert()
 }
 
-async fn mount_nar_chunk_put_and_finalize_post_mocks(server: &MockServer, expected_requests: u64) {
-    Mock::given(method("PUT"))
-        .and(path(format!(
-            "/api/v1/caches/mycache/nars/{STORE_HASH}/chunk"
-        )))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-            "error": false, "message": {"received": 3}
-        })))
-        .expect(expected_requests)
-        .mount(server)
-        .await;
+async fn mount_one_request_upload_mock(server: &MockServer, expected_requests: u64) {
     Mock::given(method("POST"))
-        .and(path(format!(
-            "/api/v1/caches/mycache/nars/{STORE_HASH}/finalize"
-        )))
+        .and(path("/api/v1/caches/mycache/nars"))
         .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
             "error": false, "message": {"store_path": STORE_PATH, "created": true}
         })))
@@ -92,10 +89,114 @@ async fn mount_nar_chunk_put_and_finalize_post_mocks(server: &MockServer, expect
         .await;
 }
 
+async fn upload_nar_larger_than_two_chunks(accepts_parallel_chunks: bool) -> MockServer {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/v1/caches/mycache/nars/missing"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "error": false,
+            "message": {
+                "missing": [STORE_HASH],
+                "accepts_parallel_chunks": accepts_parallel_chunks,
+            }
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("PUT"))
+        .and(path(format!(
+            "/api/v1/caches/mycache/nars/{STORE_HASH}/chunk"
+        )))
+        .respond_with(|request: &wiremock::Request| {
+            let received = query_value(request, "offset")
+                .unwrap()
+                .parse::<usize>()
+                .unwrap()
+                + request.body.len();
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "error": false, "message": {"received": received}
+            }))
+        })
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path(format!(
+            "/api/v1/caches/mycache/nars/{STORE_HASH}/finalize"
+        )))
+        .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+            "error": false, "message": {"store_path": STORE_PATH, "created": true}
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let nar = vec![7; 2 * CHUNK_SIZE + 1];
+    run_cache_upload_with_nar_and_optional_narinfo_compression(&server, &nar, None).success();
+    server.verify().await;
+    server
+}
+
+fn query_value(request: &wiremock::Request, name: &str) -> Option<String> {
+    request
+        .url
+        .query_pairs()
+        .find(|(key, _)| key == name)
+        .map(|(_, value)| value.into_owned())
+}
+
+#[tokio::test]
+async fn parallel_chunks_cover_the_nar_and_share_the_upload_id_of_the_finalize_request() {
+    let server = upload_nar_larger_than_two_chunks(true).await;
+
+    let requests = server.received_requests().await.unwrap();
+    let mut chunks: Vec<(usize, usize)> = requests
+        .iter()
+        .filter(|request| request.method.as_str() == "PUT")
+        .map(|request| {
+            let offset = query_value(request, "offset").unwrap();
+            (offset.parse().unwrap(), request.body.len())
+        })
+        .collect();
+    chunks.sort_unstable();
+    assert_eq!(
+        chunks,
+        [
+            (0, CHUNK_SIZE),
+            (CHUNK_SIZE, CHUNK_SIZE),
+            (2 * CHUNK_SIZE, 1)
+        ]
+    );
+    let upload_ids: std::collections::HashSet<Option<String>> = requests
+        .iter()
+        .filter(|request| !request.url.path().ends_with("/missing"))
+        .map(|request| query_value(request, "client_upload_id"))
+        .collect();
+    assert_eq!(upload_ids.len(), 1);
+    assert!(!upload_ids.contains(&None));
+}
+
+#[tokio::test]
+async fn a_server_without_parallel_chunks_gets_them_in_order_without_an_upload_id() {
+    let server = upload_nar_larger_than_two_chunks(false).await;
+
+    let requests = server.received_requests().await.unwrap();
+    let offsets: Vec<String> = requests
+        .iter()
+        .filter_map(|request| query_value(request, "offset"))
+        .collect();
+    assert_eq!(
+        offsets,
+        [0, CHUNK_SIZE, 2 * CHUNK_SIZE].map(|offset| offset.to_string())
+    );
+    assert!(
+        requests
+            .iter()
+            .all(|request| query_value(request, "client_upload_id").is_none())
+    );
+}
+
 #[tokio::test]
 async fn upload_nar_file_with_compression_none_narinfo_is_refused_without_server_request() {
     let server = MockServer::start().await;
-    mount_nar_chunk_put_and_finalize_post_mocks(&server, 0).await;
+    mount_one_request_upload_mock(&server, 0).await;
 
     run_cache_upload_with_optional_narinfo_compression(&server, Some("none"))
         .failure()
@@ -108,7 +209,7 @@ async fn upload_nar_file_with_compression_none_narinfo_is_refused_without_server
 #[tokio::test]
 async fn upload_nar_file_with_xz_compression_narinfo_is_refused_without_server_request() {
     let server = MockServer::start().await;
-    mount_nar_chunk_put_and_finalize_post_mocks(&server, 0).await;
+    mount_one_request_upload_mock(&server, 0).await;
 
     run_cache_upload_with_optional_narinfo_compression(&server, Some("xz"))
         .failure()
@@ -121,7 +222,7 @@ async fn upload_nar_file_with_xz_compression_narinfo_is_refused_without_server_r
 #[tokio::test]
 async fn upload_nar_file_with_zstd_compression_succeeds() {
     let server = MockServer::start().await;
-    mount_nar_chunk_put_and_finalize_post_mocks(&server, 1).await;
+    mount_one_request_upload_mock(&server, 1).await;
 
     run_cache_upload_with_optional_narinfo_compression(&server, Some("zstd")).success();
     server.verify().await;

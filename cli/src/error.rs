@@ -81,12 +81,8 @@ pub enum CliError {
         .0.display()
     )]
     DownloadsPathIsSymlinkOrNotDirectory(PathBuf),
-    #[error("upload stalled for {store_path}: server stayed at {received} of {total}")]
-    UploadStalled {
-        store_path: String,
-        received: u64,
-        total: u64,
-    },
+    #[error("Upload of {store_path} stalled: the server stayed at {received} bytes.")]
+    UploadStalled { store_path: String, received: u64 },
     #[error(transparent)]
     InvalidName(#[from] NameError),
     #[error(transparent)]

@@ -75,7 +75,13 @@ async fn a_busy_chunk_upload_is_retried_after_the_servers_delay() {
         .unwrap();
     let received = client
         .caches()
-        .nar_upload_chunk("mycache", "abc", 0, bytes::Bytes::from_static(&[1, 2, 3]))
+        .nar_upload_chunk(
+            "mycache",
+            "abc",
+            None,
+            0,
+            bytes::Bytes::from_static(&[1, 2, 3]),
+        )
         .await
         .expect("retried past the 503");
     assert_eq!(received, 3);
@@ -113,7 +119,7 @@ async fn a_rate_limited_finalize_is_retried_after_the_servers_delay() {
     };
     client
         .caches()
-        .nar_upload_finalize("mycache", "abc", info)
+        .nar_upload_finalize("mycache", "abc", None, &info)
         .await
         .expect("retried past the 429");
     assert_eq!(server.received_requests().await.unwrap().len(), 2);
@@ -450,7 +456,8 @@ async fn missing_nars_are_asked_for_in_requests_of_at_most_1000_hashes() {
         .find_missing_nars("my-cache", &hashes)
         .await
         .unwrap();
-    assert_eq!(missing, ["0", "1000", "2000"]);
+    assert_eq!(missing.missing, ["0", "1000", "2000"]);
+    assert!(!missing.accepts_parallel_chunks);
 }
 
 #[tokio::test]
