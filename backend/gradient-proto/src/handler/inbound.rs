@@ -1486,7 +1486,7 @@ impl<'a> InboundContext<'a> {
         }
         if let Err(e) = self
             .scheduler
-            .record_eval_message(&job_id, level, source, message)
+            .record_eval_message(self.peer_id, &job_id, level, source, message)
             .await
         {
             warn!(peer_id = %self.peer_id, %job_id, error = %e, "record_eval_message failed");

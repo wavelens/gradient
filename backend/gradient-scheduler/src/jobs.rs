@@ -1308,6 +1308,16 @@ pub struct AwaitingReclaim {
     pub cluster_attempt_id: Option<ClusterAttemptId>,
 }
 
+#[derive(Debug)]
+pub enum JobHolderAnswer {
+    AskingWorker {
+        job: Box<PendingJob>,
+        assignment_id: DispatchedJobId,
+    },
+    NotHolder,
+    UnknownHolder,
+}
+
 #[derive(Debug, Default)]
 pub struct HeldReclaim {
     pub reattached: Vec<Reattached>,
@@ -2725,27 +2735,32 @@ impl JobTracker {
         self.active.get(job_id).map(|a| &a.job)
     }
 
-    pub fn active_worker_and_dispatch(&self, job_id: &str) -> Option<(String, DispatchedJobId)> {
-        self.active
-            .get(job_id)
-            .map(|a| (a.worker.clone(), a.assignment_id))
-    }
-
     pub fn running_or_reclaim_job(&self, job_id: &str) -> Option<&PendingJob> {
         self.active_job(job_id)
             .or_else(|| self.awaiting_reclaim.get(job_id)?.job.as_ref())
     }
 
-    pub fn worker_and_dispatch_for_running_or_reclaim(
-        &self,
-        job_id: &str,
-    ) -> Option<(String, DispatchedJobId)> {
-        self.active_worker_and_dispatch(job_id).or_else(|| {
-            self.awaiting_reclaim
-                .get(job_id)
-                .filter(|held| held.job.is_some())
-                .map(|held| (held.worker.clone(), held.assignment_id))
-        })
+    pub fn job_holder(&self, worker_id: &str, job_id: &str) -> JobHolderAnswer {
+        let active = self
+            .active
+            .get(job_id)
+            .map(|a| (&a.worker, a.assignment_id, Some(&a.job)));
+        let holder = active.or_else(|| {
+            let held = self.awaiting_reclaim.get(job_id)?;
+            Some((&held.worker, held.assignment_id, held.job.as_ref()))
+        });
+        match holder {
+            Some((worker, assignment_id, job)) if worker == worker_id => {
+                job.map_or(JobHolderAnswer::UnknownHolder, |job| {
+                    JobHolderAnswer::AskingWorker {
+                        job: Box::new(job.clone()),
+                        assignment_id,
+                    }
+                })
+            }
+            None if !self.contains_job(job_id) => JobHolderAnswer::UnknownHolder,
+            _ => JobHolderAnswer::NotHolder,
+        }
     }
 
     pub fn active_job_missing_nar_size(&self, job_id: &str) -> Option<u64> {
@@ -7124,5 +7139,71 @@ mod tests {
 
         tracker.replace_connected_workers(vec![worker("w2", &[])]);
         assert_eq!(tracker.count_eligible_queued_jobs("w1", &JobKind::Build), 0);
+    }
+
+    #[test]
+    fn job_holder_reports_asking_worker_other_worker_queue_or_unknown() {
+        let held = |job: Option<PendingJob>| AwaitingReclaim {
+            worker: "w1".into(),
+            assignment_id: DispatchedJobId::now_v7(),
+            job,
+            deadline: Instant::now(),
+            observed_peak_ram_mb: None,
+            cluster_attempt_id: None,
+        };
+        let job = eval_job(ProjectId::now_v7());
+        let running_assignment = DispatchedJobId::now_v7();
+        let mut tracker = JobTracker::new();
+        tracker.insert_pending_job("queued".into(), job.clone());
+        tracker.restore_active(
+            "w1",
+            Reattached::single("running".into(), running_assignment, job.clone()),
+        );
+        assert!(matches!(
+            tracker.job_holder("w1", "running"),
+            JobHolderAnswer::AskingWorker { assignment_id, .. }
+                if assignment_id == running_assignment
+        ));
+        tracker
+            .awaiting_reclaim
+            .insert("held".into(), held(Some(job)));
+        tracker
+            .awaiting_reclaim
+            .insert("held-after-restart".into(), held(None));
+
+        let holders = |worker: &str| {
+            [
+                "running",
+                "held",
+                "held-after-restart",
+                "queued",
+                "not-tracked",
+            ]
+            .map(|key| match tracker.job_holder(worker, key) {
+                JobHolderAnswer::AskingWorker { .. } => "asking worker",
+                JobHolderAnswer::NotHolder => "not holder",
+                JobHolderAnswer::UnknownHolder => "unknown",
+            })
+        };
+        assert_eq!(
+            holders("w1"),
+            [
+                "asking worker",
+                "asking worker",
+                "unknown",
+                "not holder",
+                "unknown"
+            ]
+        );
+        assert_eq!(
+            holders("w2"),
+            [
+                "not holder",
+                "not holder",
+                "not holder",
+                "not holder",
+                "unknown"
+            ]
+        );
     }
 }

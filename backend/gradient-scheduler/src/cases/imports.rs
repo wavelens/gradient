@@ -414,6 +414,99 @@ async fn f04_an_import_of_a_running_build_waits_and_answers_completed_exactly_on
 }
 
 #[tokio::test]
+async fn requests_before_worker_reregistration_wait_for_builds() {
+    let e1 = EvaluationId::now_v7();
+    let case = SchedulerCase::start(startable_import(e1)).await;
+    let a1 = evaluating(
+        &case,
+        e1,
+        batch(&[(&X_DERIVATION_STORE_FILE_NAME, X_OUTPUT_HASH.as_str())]),
+    )
+    .await;
+    let key = eval_key(e1);
+    let request = |id: &'static str| {
+        case.scheduler.handle_import_request(
+            W1,
+            &key,
+            e1,
+            id.to_owned(),
+            vec![drv_path(&X_DERIVATION_STORE_FILE_NAME)],
+        )
+    };
+
+    case.stop_core().await;
+    request("during-restart").await.expect("the import waits");
+    case.start_core().await;
+    request("before-registration")
+        .await
+        .expect("the import waits");
+    assert_eq!(case.import_waits(), 2, "after 1: both imports wait");
+
+    case.reattach(W1, &[(&key, a1)]).await;
+    case.connect(W2, w_all()).await;
+    let (x, a2) = claimed_by_w2(&case).await;
+    case.commit_nar(output_nar(
+        &X_DERIVATION_STORE_FILE_NAME,
+        X_OUTPUT_HASH.as_str(),
+    ))
+    .await;
+    case.complete(W2, &x, a2, Vec::new(), 5).await;
+    case.build_kick_pass().await;
+    let answers = case.signals(W1);
+    let completed = |id| {
+        let outcome = ImportOutcome::Completed {
+            realisations: Vec::new(),
+        };
+        answer(e1, id, outcome)
+    };
+    assert_eq!(answers.len(), 2, "after 2: {answers:?}");
+    assert!(answers.contains(&completed("during-restart")));
+    assert!(answers.contains(&completed("before-registration")));
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn import_request_returns_database_error_then_waits_for_build() {
+    let e1 = EvaluationId::now_v7();
+    let case = SchedulerCase::start(startable_import(e1)).await;
+    let a1 = evaluating(
+        &case,
+        e1,
+        batch(&[(&X_DERIVATION_STORE_FILE_NAME, X_OUTPUT_HASH.as_str())]),
+    )
+    .await;
+    let key = eval_key(e1);
+    let request = || {
+        case.scheduler.handle_import_request(
+            W1,
+            &key,
+            e1,
+            "r1".to_owned(),
+            vec![drv_path(&X_DERIVATION_STORE_FILE_NAME)],
+        )
+    };
+
+    case.stop_core().await;
+    case.db
+        .execute("ALTER TABLE dispatched_job RENAME TO hidden_dispatched_job")
+        .await;
+    request()
+        .await
+        .expect_err("the assignment of W1 can't be read");
+    assert_eq!(case.import_waits(), 0, "after 1: no wait opened");
+
+    case.db
+        .execute("ALTER TABLE hidden_dispatched_job RENAME TO dispatched_job")
+        .await;
+    request().await.expect("the import waits");
+    assert_eq!(case.import_waits(), 1, "after 2: import wait open");
+
+    case.start_core().await;
+    case.reattach(W1, &[(&key, a1)]).await;
+    case.finish().await;
+}
+
+#[tokio::test]
 async fn f05_an_import_of_an_aborted_build_requeues_it_and_answers_after_the_rebuild() {
     let e1 = EvaluationId::now_v7();
     let case = SchedulerCase::start(
@@ -1139,8 +1232,8 @@ async fn claimed_by_w2(case: &SchedulerCase) -> (String, DispatchedJobId) {
         .expect("after 1: open(build:X)");
     assert_eq!(
         row.job_context["ifd"],
-        serde_json::json!(false),
-        "after 1: open(build:X).job_context.ifd"
+        serde_json::json!(case.import_waits() > 0),
+        "after 1: open(build:X).job_context.ifd is set while an import waits"
     );
     case.signals(W1);
     case.signals(W2);

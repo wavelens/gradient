@@ -5,6 +5,7 @@
  */
 
 pub mod create;
+pub(crate) mod dropped_results;
 pub mod planner;
 pub mod recovery;
 pub mod reply;

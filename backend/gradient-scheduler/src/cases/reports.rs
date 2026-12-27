@@ -41,7 +41,7 @@ use super::{
     nar, narinfo, output_nar, span, test_derivation_store_file_name, w_all, w_eval, w_network_eval,
     with_attr, with_output, with_references,
 };
-use crate::DispatchedJobCompletion;
+use crate::ReportedTimeline;
 use crate::jobs::PendingJob;
 use crate::missing_download_paths::StorePathNode;
 
@@ -3400,7 +3400,7 @@ async fn worker_reported_facts_do_not_replace_uploaded_derivation_file_facts_and
     };
 
     case.scheduler
-        .handle_eval_result(&k1, vec![c, forged], Vec::new(), Vec::new())
+        .handle_eval_result(W1, &k1, vec![c, forged], Vec::new(), Vec::new())
         .await
         .expect("the eval result is handled");
     case.upstream_probed(&[&a_base, &c_base]).await;
@@ -3479,7 +3479,7 @@ async fn dispatch_uses_limits_from_verified_drv_file_instead_of_reported_limits(
         ..uploaded
     };
     case.scheduler
-        .handle_eval_result(&k1, vec![forged], Vec::new(), Vec::new())
+        .handle_eval_result(W1, &k1, vec![forged], Vec::new(), Vec::new())
         .await
         .expect("the eval result is handled");
     case.upstream_probed(&[&a_base]).await;
@@ -3522,7 +3522,7 @@ async fn evaluation_with_unuploaded_derivation_fails_and_records_no_report_deriv
     };
 
     case.scheduler
-        .handle_eval_result(&k1, vec![a, never_uploaded], Vec::new(), Vec::new())
+        .handle_eval_result(W1, &k1, vec![a, never_uploaded], Vec::new(), Vec::new())
         .await
         .expect("the eval result is handled");
     assert_derivation_file_not_uploaded_and_no_derivation_row_exists(&case, e1, &b_base).await;
@@ -3551,7 +3551,7 @@ async fn evaluation_failure_aborts_worker_and_closes_dispatch_after_confirmation
     case.check("step 0").await;
 
     case.scheduler
-        .handle_eval_result(&k1, vec![never_uploaded], Vec::new(), Vec::new())
+        .handle_eval_result(W1, &k1, vec![never_uploaded], Vec::new(), Vec::new())
         .await
         .expect("the eval result is handled");
     assert_eq!(
@@ -3602,7 +3602,7 @@ async fn evaluation_fails_and_records_nothing_when_derivation_only_has_untrusted
         .await;
 
     case.scheduler
-        .handle_eval_result(&k1, vec![a], Vec::new(), Vec::new())
+        .handle_eval_result(W1, &k1, vec![a], Vec::new(), Vec::new())
         .await
         .expect("the eval result is handled");
     assert_derivation_file_not_uploaded_and_no_derivation_row_exists(
@@ -3649,7 +3649,7 @@ async fn test_stored_derivation_text_not_matching_path_hash_fails_and_records_no
         .expect("the replaced NAR is stored");
 
     case.scheduler
-        .handle_eval_result(&k1, vec![a], Vec::new(), Vec::new())
+        .handle_eval_result(W1, &k1, vec![a], Vec::new(), Vec::new())
         .await
         .expect("the eval result is handled");
     assert_derivation_file_not_uploaded_and_no_derivation_row_exists(&case, e1, &a_base).await;
@@ -3670,6 +3670,7 @@ async fn trusted_report_with_another_derivation_output_path_fails_without_deriva
         .await;
     case.scheduler
         .handle_eval_result(
+            W2,
             &eval_key(e2),
             vec![
                 case.upload_reported_derivation_as_evaluation_project_worker(
@@ -3716,7 +3717,7 @@ async fn trusted_report_with_another_derivation_output_path_fails_without_deriva
         .upload_derivation_file_as_project_worker_content_variant(project, forged_derivation_file)
         .await;
     case.scheduler
-        .handle_eval_result(&k1, vec![forged], Vec::new(), Vec::new())
+        .handle_eval_result(W1, &k1, vec![forged], Vec::new(), Vec::new())
         .await
         .expect("the eval result is handled");
 
@@ -4543,7 +4544,7 @@ async fn store_dep_and_top_derivations_as_worker_content_variants_and_report_one
     )
     .await;
     case.scheduler
-        .handle_eval_result(key, vec![dep, top], Vec::new(), Vec::new())
+        .handle_eval_result(W1, key, vec![dep, top], Vec::new(), Vec::new())
         .await
 }
 
@@ -4709,7 +4710,7 @@ async fn dependent_report_in_second_batch_uses_input_hash_from_database_after_de
     )
     .await;
     case.scheduler
-        .handle_eval_result(&k1, vec![dep], Vec::new(), Vec::new())
+        .handle_eval_result(W1, &k1, vec![dep], Vec::new(), Vec::new())
         .await
         .expect("Evaluation results undergo processing.");
     delete_nar_object_for_derivation_file(
@@ -4728,7 +4729,7 @@ async fn dependent_report_in_second_batch_uses_input_hash_from_database_after_de
     )
     .await;
     case.scheduler
-        .handle_eval_result(&k1, vec![top], Vec::new(), Vec::new())
+        .handle_eval_result(W1, &k1, vec![top], Vec::new(), Vec::new())
         .await
         .expect("Reports without dep go through.");
     assert_ne!(
@@ -4764,7 +4765,7 @@ async fn dependent_derivation_reported_in_batch_1_and_input_in_batch_2_fails_nam
     )
     .await;
     case.scheduler
-        .handle_eval_result(&k1, vec![top], Vec::new(), Vec::new())
+        .handle_eval_result(W1, &k1, vec![top], Vec::new(), Vec::new())
         .await
         .expect("Evaluation results undergo processing.");
     let dep = store_derivation_as_evaluation_worker_content_variant_and_return_reported_derivation(
@@ -4775,7 +4776,7 @@ async fn dependent_derivation_reported_in_batch_1_and_input_in_batch_2_fails_nam
     )
     .await;
     case.scheduler
-        .handle_eval_result(&k1, vec![dep], Vec::new(), Vec::new())
+        .handle_eval_result(W1, &k1, vec![dep], Vec::new(), Vec::new())
         .await
         .expect("Evaluation results undergo processing.");
 
@@ -4829,7 +4830,7 @@ async fn batch_store_database_error_marks_evaluation_failed_and_later_batch_is_n
 
     let first_derivation_batch_store_error = case
         .scheduler
-        .handle_eval_result(&k1, vec![dep.clone()], Vec::new(), Vec::new())
+        .handle_eval_result(W1, &k1, vec![dep.clone()], Vec::new(), Vec::new())
         .await
         .expect_err("The trigger rejected inserts into the derivation table, so the first batch didn't save.");
     assert!(
@@ -4866,7 +4867,7 @@ async fn batch_store_database_error_marks_evaluation_failed_and_later_batch_is_n
         .await
         .expect("The test dropped the trigger that rejected inserts into the derivation table.");
     case.scheduler
-        .handle_eval_result(&k1, vec![dep], Vec::new(), Vec::new())
+        .handle_eval_result(W1, &k1, vec![dep], Vec::new(), Vec::new())
         .await
         .expect("Later batches after a failed evaluation have no effect and produce no error.");
     assert_eq!(
@@ -4905,7 +4906,7 @@ async fn test_graph_writer_crash_between_report_batches_fails_evaluation_and_que
     )
     .await;
     case.scheduler
-        .handle_eval_result(&k1, vec![dep.clone()], Vec::new(), Vec::new())
+        .handle_eval_result(W1, &k1, vec![dep.clone()], Vec::new(), Vec::new())
         .await
         .expect("Graph writers save the first batch while they run.");
 
@@ -4924,7 +4925,7 @@ async fn test_graph_writer_crash_between_report_batches_fails_evaluation_and_que
     case.kill_graph_writer_actor().await;
     let unsaved_report_batch_eval_result_error = case
         .scheduler
-        .handle_eval_result(&k1, vec![dep], Vec::new(), Vec::new())
+        .handle_eval_result(W1, &k1, vec![dep], Vec::new(), Vec::new())
         .await
         .expect_err("The graph writer is down. The second batch cannot reach disk.");
     case.start_graph_writer_after_kill().await;
@@ -4943,16 +4944,13 @@ async fn test_graph_writer_crash_between_report_batches_fails_evaluation_and_que
             .expect("The test removed the trigger that blocked updates to the evaluation table.");
     }
 
-    let job_completion = DispatchedJobCompletion {
-        dispatched_job: case
-            .open_assignment(&k1)
-            .await
-            .expect("the evaluation job is assigned")
-            .id,
-        received_at: gradient_types::now(),
-    };
+    let a1 = case
+        .open_assignment(&k1)
+        .await
+        .expect("the evaluation job is assigned")
+        .id;
     case.scheduler
-        .handle_job_completed(W1, &k1, job_completion)
+        .handle_job_completed(W1, &k1, a1, ReportedTimeline::received(Vec::new(), 0))
         .await
         .expect("The scheduler can process completion of evaluation jobs.");
     assert_eq!(
@@ -5009,12 +5007,12 @@ async fn lost_batch_and_unconfirmed_evaluation_job_abort_queues_no_build() {
     )
     .await;
     case.scheduler
-        .handle_eval_result(&k1, vec![dep.clone()], Vec::new(), Vec::new())
+        .handle_eval_result(W1, &k1, vec![dep.clone()], Vec::new(), Vec::new())
         .await
         .expect("Graph writers save the first batch while they run.");
     case.kill_graph_writer_actor().await;
     case.scheduler
-        .handle_eval_result(&k1, vec![dep], Vec::new(), Vec::new())
+        .handle_eval_result(W1, &k1, vec![dep], Vec::new(), Vec::new())
         .await
         .expect_err("The graph writer is down. The second batch cannot reach disk.");
     case.start_graph_writer_after_kill().await;
@@ -5053,12 +5051,12 @@ async fn lost_batch_and_disconnected_evaluation_worker_leaves_no_build_queued() 
     )
     .await;
     case.scheduler
-        .handle_eval_result(&k1, vec![dep.clone()], Vec::new(), Vec::new())
+        .handle_eval_result(W1, &k1, vec![dep.clone()], Vec::new(), Vec::new())
         .await
         .expect("Graph writers save the first batch while they run.");
     case.kill_graph_writer_actor().await;
     case.scheduler
-        .handle_eval_result(&k1, vec![dep], Vec::new(), Vec::new())
+        .handle_eval_result(W1, &k1, vec![dep], Vec::new(), Vec::new())
         .await
         .expect_err("The graph writer is down. The second batch cannot reach disk.");
     case.start_graph_writer_after_kill().await;
@@ -5106,7 +5104,7 @@ async fn second_report_that_omits_dependency_does_not_read_its_deleted_derivatio
     )
     .await;
     case.scheduler
-        .handle_eval_result(&k1, vec![top], Vec::new(), Vec::new())
+        .handle_eval_result(W1, &k1, vec![top], Vec::new(), Vec::new())
         .await
         .expect("Reports without dep go through.");
     assert_ne!(
@@ -5157,6 +5155,7 @@ async fn test_project_p_reports_top_derivation_after_project_q_input_derivation_
         .await;
     case.scheduler
         .handle_eval_result(
+            W1,
             &k1,
             vec![
                 uploaded_input_derivation_reported_by_project_q_worker.clone(),
@@ -5195,6 +5194,7 @@ async fn test_project_p_reports_top_derivation_after_project_q_input_derivation_
         .await;
     case.scheduler
         .handle_eval_result(
+            W2,
             &evaluation_job_key,
             vec![project_p_only_second_top_derivation_depending_on_shared_input_derivation.clone()],
             Vec::new(),
@@ -5303,6 +5303,7 @@ async fn report_input_derivation_with_overwritten_hash_modulo_then_report_top_de
         .await;
     case.scheduler
         .handle_eval_result(
+            W1,
             key,
             vec![uploaded_input_derivation_from_first_evaluation_result],
             Vec::new(),
@@ -5326,6 +5327,7 @@ async fn report_input_derivation_with_overwritten_hash_modulo_then_report_top_de
         .await;
     case.scheduler
         .handle_eval_result(
+            W1,
             key,
             vec![dependent_top_derivation_in_second_result],
             Vec::new(),

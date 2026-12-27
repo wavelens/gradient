@@ -40,8 +40,10 @@ impl Scheduler {
         request_id: String,
         request: String,
     ) -> Result<()> {
-        let Some(PendingJob::Eval(job)) = self.active_or_held_job(job_id).await else {
-            debug!(%worker_id, %job_id, "input request from a job without an evaluation. answer with failure");
+        let Some(PendingJob::Eval(job)) = self
+            .get_job_for_reporting_worker(worker_id, job_id, "input request")
+            .await
+        else {
             let refusal = SessionSignal::InputResult {
                 job_id: job_id.to_owned(),
                 request_id,

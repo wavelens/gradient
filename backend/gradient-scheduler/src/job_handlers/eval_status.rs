@@ -150,6 +150,7 @@ pub struct GraphWriterDidNotSaveReportBatchError {
 impl Scheduler {
     pub async fn handle_eval_status_update(
         &self,
+        worker_id: &str,
         job_id: &str,
         new_status: gradient_entity::evaluation::EvaluationStatus,
     ) {
@@ -157,7 +158,9 @@ impl Scheduler {
             evaluation_id,
             continuation: None,
             ..
-        })) = self.active_or_held_job(job_id).await
+        })) = self
+            .get_job_for_reporting_worker(worker_id, job_id, "evaluation status")
+            .await
         else {
             return;
         };
@@ -178,6 +181,7 @@ impl Scheduler {
 
     pub async fn persist_fetch_result(
         &self,
+        worker_id: &str,
         job_id: &str,
         flake_source: Option<String>,
         flake_generated: bool,
@@ -191,7 +195,9 @@ impl Scheduler {
             continuation: None,
             job,
             ..
-        })) = self.active_or_held_job(job_id).await
+        })) = self
+            .get_job_for_reporting_worker(worker_id, job_id, "fetch result")
+            .await
         else {
             return;
         };
@@ -232,6 +238,7 @@ impl Scheduler {
 
     pub async fn persist_input_update_result(
         &self,
+        worker_id: &str,
         job_id: &str,
         candidate_lock: String,
         bumped: Vec<gradient_wire::types::BumpedInputWire>,
@@ -241,7 +248,10 @@ impl Scheduler {
             ActiveModelTrait, ColumnTrait, EntityTrait, IntoActiveModel, QueryFilter, Set,
         };
 
-        let Some(PendingJob::Eval(j)) = self.active_or_held_job(job_id).await else {
+        let Some(PendingJob::Eval(j)) = self
+            .get_job_for_reporting_worker(worker_id, job_id, "input update result")
+            .await
+        else {
             return;
         };
         let evaluation_id = j.evaluation_id;
@@ -282,10 +292,18 @@ impl Scheduler {
         }
     }
 
-    pub async fn persist_input_update_expansion(&self, job_id: &str, matched: Vec<String>) {
+    pub async fn persist_input_update_expansion(
+        &self,
+        worker_id: &str,
+        job_id: &str,
+        matched: Vec<String>,
+    ) {
         use sea_orm::{ColumnTrait, QueryFilter};
 
-        let Some(PendingJob::Eval(j)) = self.active_or_held_job(job_id).await else {
+        let Some(PendingJob::Eval(j)) = self
+            .get_job_for_reporting_worker(worker_id, job_id, "input update expansion")
+            .await
+        else {
             return;
         };
         let evaluation_id = j.evaluation_id;
@@ -346,18 +364,23 @@ impl Scheduler {
     #[tracing::instrument(level = "debug", skip_all, fields(%job_id, derivations = derivations.len()))]
     pub async fn handle_eval_result(
         &self,
+        worker_id: &str,
         job_id: &str,
         derivations: Vec<DiscoveredDerivation>,
         warnings: Vec<String>,
         errors: Vec<String>,
     ) -> Result<()> {
-        let job = match self.active_or_held_job(job_id).await {
-            Some(PendingJob::Eval(j)) => j,
+        let found = self
+            .get_job_and_assignment_id_for_reporting_worker(worker_id, job_id, "evaluation result")
+            .await
+            .inspect_err(|_| {
+                self.shards_taken_after_drop
+                    .record_dropped_result(worker_id, job_id);
+            })?;
+        let (job, assignment_id) = match found {
+            Some((PendingJob::Eval(j), assignment_id)) => (j, assignment_id),
             Some(_) => anyhow::bail!("job {} is not an eval job", job_id),
-            None => {
-                warn!(%job_id, "eval result for unknown job - ignoring");
-                return Ok(());
-            }
+            None => return Ok(()),
         };
 
         let project = job.project_id;
@@ -374,7 +397,13 @@ impl Scheduler {
             }
         };
         let verified = self
-            .verify_and_store_evaluation_batch_derivations(job_id, project, &mapper, derivations)
+            .verify_and_store_evaluation_batch_derivations(
+                worker_id,
+                assignment_id,
+                project,
+                &mapper,
+                derivations,
+            )
             .await;
         let (mut derivations, inline_drv_nar_commits) = match verified {
             Ok(verified) => verified,
@@ -498,7 +527,8 @@ impl Scheduler {
 
     async fn verify_and_store_evaluation_batch_derivations(
         &self,
-        job_id: &str,
+        worker_id: &str,
+        assignment_id: DispatchedJobId,
         project: ProjectId,
         mapper: &StorePathMapper,
         derivations: Vec<DiscoveredDerivation>,
@@ -510,10 +540,10 @@ impl Scheduler {
         let mut commits = Vec::with_capacity(inline_drv_derivations.len());
         if !inline_drv_derivations.is_empty() {
             let evaluation_worker = self
-                .evaluation_worker_producer(job_id, project)
+                .evaluation_worker_producer(worker_id, assignment_id, project)
                 .await
                 .map_err(|error| {
-                    warn!(%project, %job_id, error = format!("{error:#}"), "Failed to look up the worker that sent the derivation files of the evaluation");
+                    warn!(%project, %worker_id, %assignment_id, error = format!("{error:#}"), "Failed to look up the worker that sent the derivation files of the evaluation");
                     "The server can't find the worker for this evaluation. Run the evaluation again."
                         .to_owned()
                 })?;
@@ -609,19 +639,16 @@ impl Scheduler {
 
     async fn evaluation_worker_producer(
         &self,
-        job_id: &str,
+        worker_id: &str,
+        assignment_id: DispatchedJobId,
         project: ProjectId,
     ) -> Result<StoredContentProducer> {
-        let (worker, dispatched_job) = self
-            .job_dispatch_ids(job_id)
-            .await
-            .with_context(|| format!("job {job_id} has no assigned worker"))?;
         let credentials =
-            find_worker_credentials_for_project_job(&self.db.worker_db, &worker, project).await?;
+            find_worker_credentials_for_project_job(&self.db.worker_db, worker_id, project).await?;
         Ok(StoredContentProducer::Worker {
             project,
             credentials,
-            dispatched_job: Some(dispatched_job),
+            dispatched_job: Some(assignment_id),
         })
     }
 
@@ -813,13 +840,28 @@ impl Scheduler {
         }
     }
 
-    pub async fn mark_evaluation_failed_for_refused_message(&self, job_id: &str, message: &str) {
-        match self.active_or_held_job(job_id).await {
-            Some(PendingJob::Eval(job)) => {
+    pub async fn mark_evaluation_failed_for_refused_message(
+        &self,
+        worker_id: &str,
+        job_id: &str,
+        message: &str,
+    ) {
+        match self
+            .get_job_and_assignment_id_for_reporting_worker(
+                worker_id,
+                job_id,
+                "rejected evaluation result",
+            )
+            .await
+        {
+            Ok(Some((PendingJob::Eval(job), _))) => {
                 self.mark_evaluation_failed_with_message(job.evaluation_id, message)
                     .await;
             }
-            _ => warn!(%job_id, "refused evaluation result of a job that is not running"),
+            Ok(_) => {}
+            Err(_) => self
+                .shards_taken_after_drop
+                .record_dropped_result(worker_id, job_id),
         }
     }
 
@@ -870,17 +912,17 @@ impl Scheduler {
 
     pub async fn record_eval_message(
         &self,
+        worker_id: &str,
         job_id: &str,
         level: gradient_wire::types::EvalMessageLevel,
         source: String,
         message: String,
     ) -> Result<()> {
         let Some(evaluation_id) = self
-            .active_or_held_job(job_id)
+            .get_job_for_reporting_worker(worker_id, job_id, "evaluation message")
             .await
             .map(|j| j.evaluation_id())
         else {
-            debug!(%job_id, "EvalMessage dropped: no active job");
             return Ok(());
         };
 

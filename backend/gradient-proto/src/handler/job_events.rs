@@ -11,9 +11,8 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use gradient_entity::dispatched_job::DispatchedJobOutcome;
 use gradient_graph::writer::RECORD_ROW_COUNT_RANGE;
-use gradient_scheduler::{DispatchedJobCompletion, ReportedTimeline, Scheduler};
+use gradient_scheduler::{ReportedTimeline, Scheduler};
 use gradient_types::ids::{DispatchedJobId, EvaluationId};
 use gradient_util::shutdown::Shutdown;
 use gradient_util::sync::Mutex;
@@ -551,6 +550,7 @@ impl ApplyJobEvent for SchedulerJobEvents {
             JobEvent::ResultRejected { job_id, reason } => {
                 self.scheduler
                     .mark_evaluation_failed_for_refused_message(
+                        &self.peer_id,
                         &job_id,
                         &format!(
                             "The server rejected the evaluation result from the worker: {reason}"
@@ -614,7 +614,7 @@ impl ApplyJobEvent for SchedulerJobEvents {
             } => {
                 if let Err(e) = self
                     .scheduler
-                    .mark_shard_done_and_insert_deferred_shards(&job_id, finished)
+                    .mark_shard_done_and_insert_deferred_shards(&self.peer_id, &job_id, finished)
                     .await
                 {
                     error!(peer_id = %self.peer_id, %job_id, error = %e, "failed to mark reported shard complete -> requeue on job's next shard take");
@@ -648,7 +648,7 @@ impl SchedulerJobEvents {
         match update {
             JobUpdateKind::Fetching => {
                 scheduler
-                    .handle_eval_status_update(&job_id, EvaluationStatus::Fetching)
+                    .handle_eval_status_update(peer_id, &job_id, EvaluationStatus::Fetching)
                     .await;
             }
             JobUpdateKind::FetchResult {
@@ -658,17 +658,27 @@ impl SchedulerJobEvents {
             } => {
                 debug!(%peer_id, %job_id, ?flake_source, "FetchResult");
                 scheduler
-                    .persist_fetch_result(&job_id, flake_source, flake_generated, nix_channel_pins)
+                    .persist_fetch_result(
+                        peer_id,
+                        &job_id,
+                        flake_source,
+                        flake_generated,
+                        nix_channel_pins,
+                    )
                     .await;
             }
             JobUpdateKind::EvaluatingFlake => {
                 scheduler
-                    .handle_eval_status_update(&job_id, EvaluationStatus::EvaluatingFlake)
+                    .handle_eval_status_update(peer_id, &job_id, EvaluationStatus::EvaluatingFlake)
                     .await;
             }
             JobUpdateKind::EvaluatingDerivations => {
                 scheduler
-                    .handle_eval_status_update(&job_id, EvaluationStatus::EvaluatingDerivation)
+                    .handle_eval_status_update(
+                        peer_id,
+                        &job_id,
+                        EvaluationStatus::EvaluatingDerivation,
+                    )
                     .await;
             }
             JobUpdateKind::EvalResult {
@@ -677,7 +687,7 @@ impl SchedulerJobEvents {
                 errors,
             } => {
                 if let Err(e) = scheduler
-                    .handle_eval_result(&job_id, derivations, warnings, errors)
+                    .handle_eval_result(peer_id, &job_id, derivations, warnings, errors)
                     .await
                 {
                     error!(%peer_id, %job_id, error = %e, "handle_eval_result failed");
@@ -758,17 +768,17 @@ impl SchedulerJobEvents {
                 bumped,
             } => {
                 scheduler
-                    .persist_input_update_result(&job_id, candidate_lock, bumped)
+                    .persist_input_update_result(peer_id, &job_id, candidate_lock, bumped)
                     .await;
             }
             JobUpdateKind::InputUpdateExpansion { matched } => {
                 scheduler
-                    .persist_input_update_expansion(&job_id, matched)
+                    .persist_input_update_expansion(peer_id, &job_id, matched)
                     .await;
             }
             JobUpdateKind::InputSources { sources } => {
                 scheduler
-                    .persist_flake_input_sources(&job_id, sources)
+                    .persist_flake_input_sources(peer_id, &job_id, sources)
                     .await;
             }
         }
@@ -782,15 +792,9 @@ impl SchedulerJobEvents {
     ) {
         let peer_id = self.peer_id.as_str();
         info!(%peer_id, %job_id, phases = report.spans.len(), "job completed");
-        let job_completion = DispatchedJobCompletion {
-            dispatched_job: assignment_id,
-            received_at: report.received_at,
-        };
-        self.scheduler
-            .enqueue_job_timeline(assignment_id, DispatchedJobOutcome::Completed, report);
         if let Err(e) = self
             .scheduler
-            .handle_job_completed(peer_id, &job_id, job_completion)
+            .handle_job_completed(peer_id, &job_id, assignment_id, report)
             .await
         {
             error!(%peer_id, %job_id, error = %e, "handle_job_completed failed");
@@ -1388,10 +1392,20 @@ mod tests {
 
     #[tokio::test]
     async fn mark_reported_shard_done_database_error_releases_shard_to_next_take() {
-        let db = gradient_fixtures::mock::empty_db();
+        let key = format!("eval:{}:1", EvaluationId::now_v7());
+        let open_assignment = gradient_entity::dispatched_job::Model {
+            worker_id: "w1".into(),
+            job_id: Some(key.clone()),
+            ..Default::default()
+        };
+        let db = gradient_fixtures::mock::mock_db()
+            .append_query_results([vec![open_assignment]])
+            .append_query_results([Vec::<std::collections::BTreeMap<&str, sea_orm::Value>>::new()])
+            .into_connection();
         let log_db = db.clone();
         let state = gradient_test_support::state::test_state(db);
         let scheduler = Arc::new(Scheduler::new(Arc::clone(&state)));
+        scheduler.spawn_core(None).await.unwrap();
         let mut events = JobEvents::spawn(
             &state.shutdown,
             "w1",
@@ -1404,7 +1418,7 @@ mod tests {
 
         events
             .queue_finished_shard_report_as_unapplied(
-                format!("eval:{}:1", EvaluationId::now_v7()),
+                key,
                 finished(&gradient_types::ids::EvalShardId::now_v7().to_string()),
             )
             .await;

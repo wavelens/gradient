@@ -15,9 +15,12 @@ use tracing::{info, warn};
 use gradient_db::evaluations::compute_pipeline::{
     MissingResultTarget, collect_pending_derivations,
 };
-use gradient_db::scheduling::assignment_record::{eval_attempts, finish_dispatched_job};
+use gradient_db::scheduling::assignment_record::{
+    eval_attempts, exec_job_of_continuation_key, finish_dispatched_job,
+};
 use gradient_db::status::update_evaluation_status;
 use gradient_entity::build::BuildStatus;
+use gradient_entity::dispatched_job::DispatchedJobOutcome;
 use gradient_entity::evaluation::EvaluationStatus;
 use gradient_entity::exec_job_attempt::AttemptEndReason;
 use gradient_graph::{
@@ -27,11 +30,13 @@ use gradient_graph::{
 use gradient_types::*;
 use gradient_wire::types::{BuildFailureKind, BuildMetrics, BuildOutput};
 
-use crate::Scheduler;
 use crate::actor::SchedulerMsg;
 use crate::cluster::{Failure, MemberReport};
 use crate::exec_secrets::SecretResolutionError;
-use crate::jobs::{PendingComputeJob, PendingEvalJob, PendingJob, sbom_outputs_job_key};
+use crate::jobs::{
+    PendingComputeJob, PendingEvalJob, PendingJob, parse_eval_job_key, sbom_outputs_job_key,
+};
+use crate::{ReportedTimeline, Scheduler};
 
 const SBOM_OUTPUTS_JOB_MAX_ATTEMPTS: u64 = 3;
 
@@ -256,8 +261,27 @@ impl Scheduler {
         &self,
         worker_id: &str,
         job_id: &str,
-        job_completion: DispatchedJobCompletion,
+        dispatched_job: DispatchedJobId,
+        report: ReportedTimeline,
     ) -> Result<()> {
+        let job_completion = DispatchedJobCompletion {
+            dispatched_job,
+            received_at: report.received_at,
+        };
+        let failure = (drop_needs_new_attempt(job_id)
+            && self
+                .shards_taken_after_drop
+                .has_dropped_result(worker_id, job_id))
+        .then(|| Failure {
+            error: "The server failed to apply some of the worker's evaluation results.".into(),
+            kind: BuildFailureKind::Transient,
+            missing_paths: Vec::new(),
+        });
+        let outcome = match &failure {
+            Some(failure) => crate::failed_job_outcome(failure.kind),
+            None => DispatchedJobOutcome::Completed,
+        };
+        self.enqueue_job_timeline(dispatched_job, outcome, report);
         let worker = worker_id.to_owned();
         let released = self
             .call(|reply| SchedulerMsg::Release {
@@ -273,26 +297,29 @@ impl Scheduler {
         if self.cluster.book.attempt_of(job_id).await.is_some()
             && !crate::jobs::is_fetch_only_job(&job)
         {
-            return Box::pin(self.on_cluster_member_closed(
-                job_id,
-                MemberReport::Completed {
+            let member_report = match failure {
+                Some(failure) => MemberReport::from_failure(job, dispatched_job, failure),
+                None => MemberReport::Completed {
                     job,
                     job_completion,
                 },
-            ))
-            .await;
+            };
+            return Box::pin(self.on_cluster_member_closed(job_id, member_report)).await;
+        }
+        self.shards_taken_after_drop.clear_job_results(job_id);
+        if let Some(failure) = failure {
+            return self.settle_failed(job, &failure, None).await;
         }
 
         self.settle_completed(job, job_completion, released.worker_idle)
             .await
     }
 
-    pub(crate) async fn settle_completed(
+    async fn close_dispatched_job_row_unless_build(
         &self,
-        job: PendingJob,
-        job_completion: DispatchedJobCompletion,
-        worker_idle: bool,
-    ) -> Result<()> {
+        job: &PendingJob,
+        job_completion: &DispatchedJobCompletion,
+    ) {
         if job.derivation_build().is_none()
             && let Err(e) = finish_dispatched_job(
                 &self.db.worker_db,
@@ -303,6 +330,16 @@ impl Scheduler {
         {
             warn!(dispatch = %job_completion.dispatched_job, error = %e, "Failed to close the dispatch row for a completed job. The writer of the job timeline can close that row later.");
         }
+    }
+
+    pub(crate) async fn settle_completed(
+        &self,
+        job: PendingJob,
+        job_completion: DispatchedJobCompletion,
+        worker_idle: bool,
+    ) -> Result<()> {
+        self.close_dispatched_job_row_unless_build(&job, &job_completion)
+            .await;
         if let PendingJob::Eval(PendingEvalJob {
             derivation_batch_save_failure_message: Some(error),
             ..
@@ -520,6 +557,7 @@ impl Scheduler {
             ))
             .await;
         }
+        self.shards_taken_after_drop.clear_job_results(job_id);
 
         let Some((_, build)) = job.derivation_build_job() else {
             return self.settle_failed(job, &failure, None).await;
@@ -656,6 +694,13 @@ impl Scheduler {
             .transition(Transition::ContinuationEnded { exec_job, outcome })
             .await
             .map(|_| ())
+    }
+}
+
+fn drop_needs_new_attempt(job_id: &str) -> bool {
+    match parse_eval_job_key(job_id) {
+        Some((_, index)) => index == 0,
+        None => exec_job_of_continuation_key(job_id).is_some(),
     }
 }
 

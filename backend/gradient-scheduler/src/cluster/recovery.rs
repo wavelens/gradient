@@ -6,17 +6,19 @@
 
 use anyhow::Result;
 use gradient_db::eval_reports::drop_eval_reports;
+use gradient_db::eval_shards::delete_eval_plan;
 use gradient_db::status::BuildRefusal;
 use gradient_graph::Transition;
 use gradient_pool::session_port::SessionSignal;
 use gradient_types::ids::{ClusterAttemptId, DispatchedJobId};
 use gradient_wire::types::BuildFailureKind;
+use sea_orm::DbErr;
 use tracing::warn;
 
 use super::settlement::*;
 use crate::Scheduler;
 use crate::actor::{Released, SchedulerMsg};
-use crate::jobs::PendingJob;
+use crate::jobs::{PendingJob, parse_eval_job_key};
 
 impl Scheduler {
     pub(crate) async fn on_cluster_member_closed(
@@ -72,6 +74,20 @@ impl Scheduler {
             return Ok(());
         };
         self.write_queued_job_timelines().await;
+        let split_plan_deleted = if fate == Fate::Retry {
+            match self
+                .delete_split_plan_after_dropped_first_result(attempt)
+                .await
+            {
+                Ok(deleted) => deleted,
+                Err(e) => {
+                    self.cluster.book.abort_resolving(attempt).await;
+                    return Err(e.into());
+                }
+            }
+        } else {
+            false
+        };
         let resolved = gradient_db::scheduling::cluster::resolve_cluster_attempt(
             &self.db.worker_db,
             cluster,
@@ -88,6 +104,11 @@ impl Scheduler {
                 return Err(e.into());
             }
         };
+
+        if split_plan_deleted && let Some(primary) = self.cluster.book.primary_job_id(attempt).await
+        {
+            self.shards_taken_after_drop.clear_job_results(&primary);
+        }
 
         let resolution = Resolution {
             fate,
@@ -119,6 +140,24 @@ impl Scheduler {
         self.build_kick.kick();
 
         Ok(())
+    }
+
+    async fn delete_split_plan_after_dropped_first_result(
+        &self,
+        attempt: ClusterAttemptId,
+    ) -> Result<bool, DbErr> {
+        let Some(primary) = self.cluster.book.primary_job_id(attempt).await else {
+            return Ok(false);
+        };
+        let Some((evaluation, _)) = parse_eval_job_key(&primary) else {
+            return Ok(false);
+        };
+        if !self.shards_taken_after_drop.has_dropped_for_job(&primary) {
+            return Ok(false);
+        }
+        delete_eval_plan(&self.db.worker_db, evaluation).await?;
+
+        Ok(true)
     }
 
     async fn drop_reports_of_a_retry(&self, resolution: Resolution, reports: &[MemberReport]) {

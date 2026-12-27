@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use gradient_entity::dispatched_job::{self, DispatchedJobOutcome};
+use gradient_entity::dispatched_job;
 use gradient_entity::evaluation::EvaluationStatus;
 use gradient_entity::ids::{DispatchedJobId, EvaluationId, ProjectId};
 use gradient_pool::ProjectAccess;
@@ -28,7 +28,7 @@ use crate::jobs::{
 };
 use crate::reclaim::Reclaimed;
 use crate::test_jobs;
-use crate::{DispatchedJobCompletion, ReportedTimeline, failed_job_outcome};
+use crate::{ReportedTimeline, failed_job_outcome};
 
 const BUILD_PREFIX: &str = "build:";
 const EVAL_PREFIX: &str = "eval:";
@@ -697,15 +697,9 @@ impl SchedulerCase {
             .release_worker_slot(worker, key, assignment, true)
             .await;
         let report = ReportedTimeline::received(spans, elapsed_ms);
-        let job_completion = DispatchedJobCompletion {
-            dispatched_job: assignment,
-            received_at: report.received_at,
-        };
-        self.scheduler
-            .enqueue_job_timeline(assignment, DispatchedJobOutcome::Completed, report);
         let _ = self
             .scheduler
-            .handle_job_completed(worker, key, job_completion)
+            .handle_job_completed(worker, key, assignment, report)
             .await;
         self.wait_for_timelines().await;
     }
@@ -770,7 +764,9 @@ impl SchedulerCase {
         if !self.owns_remembered(worker, key).await {
             return;
         }
-        self.scheduler.handle_eval_status_update(key, status).await;
+        self.scheduler
+            .handle_eval_status_update(worker, key, status)
+            .await;
     }
 
     pub async fn advance_evaluation(&self, worker: &str, key: &str, to: EvaluationStatus) {
@@ -791,7 +787,7 @@ impl SchedulerCase {
             return;
         }
         self.scheduler
-            .persist_fetch_result(key, Some(path.to_owned()), false, Vec::new())
+            .persist_fetch_result(worker, key, Some(path.to_owned()), false, Vec::new())
             .await;
     }
 
@@ -810,7 +806,7 @@ impl SchedulerCase {
         }
         let _ = self
             .scheduler
-            .handle_eval_result(key, uploaded, Vec::new(), Vec::new())
+            .handle_eval_result(worker, key, uploaded, Vec::new(), Vec::new())
             .await;
     }
 
@@ -839,8 +835,13 @@ impl SchedulerCase {
         let Some(PendingJob::Eval(job)) = self.scheduler.active_or_held_job(key).await else {
             anyhow::bail!("{key} is no active evaluation job");
         };
+        let worker = self
+            .open_assignment(key)
+            .await
+            .expect("a worker runs the active evaluation job")
+            .worker_id;
         self.scheduler
-            .handle_eval_result(key, derivations, Vec::new(), Vec::new())
+            .handle_eval_result(&worker, key, derivations, Vec::new(), Vec::new())
             .await?;
         if self.evaluation(job.evaluation_id).await.status != EvaluationStatus::Failed {
             return Ok(());
@@ -874,7 +875,7 @@ impl SchedulerCase {
 
     pub async fn report_eval_message(
         &self,
-        _worker: &str,
+        worker: &str,
         key: &str,
         level: EvalMessageLevel,
         source: &str,
@@ -882,6 +883,7 @@ impl SchedulerCase {
     ) {
         let _ = aliases::store_eval_message(
             &self.scheduler,
+            worker,
             key,
             level,
             source.to_owned(),
@@ -908,7 +910,7 @@ impl SchedulerCase {
             return;
         }
         self.scheduler
-            .persist_input_update_result(key, candidate_lock.to_owned(), bumped)
+            .persist_input_update_result(worker, key, candidate_lock.to_owned(), bumped)
             .await;
     }
 
@@ -917,7 +919,11 @@ impl SchedulerCase {
             return;
         }
         self.scheduler
-            .persist_input_update_expansion(key, matched.iter().map(|m| (*m).to_owned()).collect())
+            .persist_input_update_expansion(
+                worker,
+                key,
+                matched.iter().map(|m| (*m).to_owned()).collect(),
+            )
             .await;
     }
 

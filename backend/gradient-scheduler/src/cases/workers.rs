@@ -6,10 +6,13 @@
 
 use std::time::Duration;
 
+use gradient_db::eval_shards::{self, NewShard};
 use gradient_entity::build::BuildStatus;
 use gradient_entity::build_attempt::{self, AttemptFailureReason, AttemptOutcome};
+use gradient_entity::derivation;
 use gradient_entity::derivation_build;
 use gradient_entity::dispatched_job::{self, DispatchedJobOutcome};
+use gradient_entity::eval_shard::{self, EvalShardState};
 use gradient_entity::evaluation::EvaluationStatus;
 use gradient_entity::evaluation_message::MessageLevel;
 use gradient_entity::exec_job::{self, ExecJobStatus};
@@ -21,13 +24,16 @@ use gradient_pool::ProjectAccess;
 use gradient_pool::session_port::SessionSignal;
 use gradient_types::exec::ExecInventory;
 use gradient_types::waiting_reason::{EvalCapability, WaitingReason};
-use gradient_wire::types::{BuildFailureKind, FlakeStep, Job, JobKind};
+use gradient_wire::types::{
+    BuildFailureKind, DiscoveredDerivation, FinishedShard, FlakeStep, Job, JobKind,
+};
 
+use super::eval_queue::{drv_file, with_inline_bytes};
 use super::exec::{inventory, spec, with_queued_job};
 use super::{
     A, A_OUT, B, B_OUT, C, C_OUT, CaseShapes, D, D_OUT, N, N_OUT, SchedulerCase, Totals, ago,
-    eval_key, failure, is_recent, output_nar, w_all, w_build, w_eval, w_exec, w_network_build,
-    w_network_eval,
+    attr_of, drv, eval_key, failure, is_recent, output_nar, w_all, w_build, w_eval, w_exec,
+    w_network_build, w_network_eval, with_attr, with_output,
 };
 use crate::jobs::{Assignment, RevokedJobs};
 use crate::reclaim::Reclaimed;
@@ -2833,6 +2839,183 @@ async fn an_admin_drain_and_an_access_recheck_reach_a_worker_of_another_instance
 
     second.finish().await;
     case.finish().await;
+}
+
+#[tokio::test]
+async fn evaluation_result_and_finished_shard_are_applied_while_core_restarts() {
+    let e1 = EvaluationId::now_v7();
+    let case = SchedulerCase::start(shape().evalq(e1).worker_registration(W1)).await;
+    let key = eval_key(e1);
+    let a1 = case.evalrun(W1, e1).await;
+    case.advance_evaluation(W1, &key, EvaluationStatus::EvaluatingDerivation)
+        .await;
+    let first = take_planned_shard(&case, e1).await;
+    let second = take_planned_shard(&case, e1).await;
+    let uploaded = upload_evaluated_derivation(&case, &key).await;
+    let inline = drv_file(B, B_OUT);
+    let inline = with_inline_bytes(&inline, &inline.text);
+
+    case.stop_core().await;
+    send_evaluation_result(&case, W1, &key, &uploaded)
+        .await
+        .expect("the result is applied without a core");
+    send_finished_shard_report(&case, W1, &key, &first).await;
+    case.start_core().await;
+    send_evaluation_result(&case, W1, &key, &inline)
+        .await
+        .expect("the result is applied before the worker is back");
+    send_finished_shard_report(&case, W1, &key, &second).await;
+    case.reattach(W1, &[(&key, a1)]).await;
+
+    assert_eq!(case.db.rows::<derivation::Entity>().await.len(), 2);
+    eval_shards::requeue_shards_of(&case.db.connection(), e1, &key, &[])
+        .await
+        .expect("the shards that the job no longer holds are queued again");
+    assert_eq!(
+        shard_states_and_attempts(&case).await,
+        [(EvalShardState::Done, 0), (EvalShardState::Done, 0)]
+    );
+    assert_eq!(
+        case.evaluation(e1).await.status,
+        EvaluationStatus::EvaluatingDerivation
+    );
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn shard_and_evaluation_run_again_when_core_restart_and_database_error_lose_result() {
+    let e1 = EvaluationId::now_v7();
+    let case = SchedulerCase::start(shape().evalq(e1)).await;
+    let key = eval_key(e1);
+    let a1 = case.evalrun(W1, e1).await;
+    case.advance_evaluation(W1, &key, EvaluationStatus::EvaluatingDerivation)
+        .await;
+    let shard = take_planned_shard(&case, e1).await;
+    let uploaded = upload_evaluated_derivation(&case, &key).await;
+
+    case.stop_core().await;
+    case.db
+        .execute("ALTER TABLE dispatched_job RENAME TO hidden_dispatched_job")
+        .await;
+    send_evaluation_result(&case, W1, &key, &uploaded)
+        .await
+        .expect_err("the assignment of W1 can't be read");
+    case.db
+        .execute("ALTER TABLE hidden_dispatched_job RENAME TO dispatched_job")
+        .await;
+    send_finished_shard_report(&case, W1, &key, &shard).await;
+    case.start_core().await;
+    case.reattach(W1, &[(&key, a1)]).await;
+
+    eval_shards::requeue_shards_of(&case.db.connection(), e1, &key, &[])
+        .await
+        .expect("the shard that the job no longer holds is queued again");
+    assert_eq!(
+        shard_states_and_attempts(&case).await,
+        [(EvalShardState::Queued, 1)]
+    );
+    assert_eq!(
+        case.evaluation(e1).await.status,
+        EvaluationStatus::EvaluatingDerivation
+    );
+
+    case.complete(W1, &key, a1, Vec::new(), 0).await;
+    assert_eq!(case.evaluation(e1).await.status, EvaluationStatus::Queued);
+    assert_eq!(
+        case.assignment_outcomes(&key).await,
+        [(a1, Some(DispatchedJobOutcome::Failed))]
+    );
+    assert!(
+        !case
+            .scheduler
+            .shards_taken_after_drop
+            .has_dropped_for_job(&key)
+    );
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn dropped_result_record_is_removed_when_the_job_is_queued_again_or_its_evaluation_is_aborted()
+ {
+    for aborted in [false, true] {
+        let e1 = EvaluationId::now_v7();
+        let case = SchedulerCase::start(shape().evalq(e1)).await;
+        let key = eval_key(e1);
+        let records = &case.scheduler.shards_taken_after_drop;
+        case.evalrun(W1, e1).await;
+        records.record_dropped_result(W1, &key);
+
+        case.assign_queued_evals().await;
+        assert!(records.has_dropped_result(W1, &key));
+
+        if aborted {
+            case.abort_evaluation(e1).await;
+        }
+        case.disconnect(W1).await;
+        case.assign_queued_evals().await;
+
+        assert!(!records.has_dropped_for_job(&key), "aborted: {aborted}");
+        case.finish().await;
+    }
+}
+
+async fn shard_states_and_attempts(case: &SchedulerCase) -> Vec<(EvalShardState, i16)> {
+    case.db
+        .rows::<eval_shard::Entity>()
+        .await
+        .iter()
+        .map(|shard| (shard.state, shard.attempts))
+        .collect()
+}
+
+async fn upload_evaluated_derivation(case: &SchedulerCase, key: &str) -> DiscoveredDerivation {
+    case.upload_drv(
+        key,
+        &with_attr(with_output(drv(A, &[]), A_OUT), &attr_of(A)),
+    )
+    .await
+}
+
+async fn send_evaluation_result(
+    case: &SchedulerCase,
+    worker: &str,
+    key: &str,
+    derivation: &DiscoveredDerivation,
+) -> anyhow::Result<()> {
+    case.scheduler
+        .handle_eval_result(worker, key, vec![derivation.clone()], vec![], vec![])
+        .await
+}
+
+async fn take_planned_shard(case: &SchedulerCase, evaluation: EvaluationId) -> eval_shard::Model {
+    let connection = case.db.connection();
+    let planned = NewShard {
+        pattern: "packages.*".to_owned(),
+        ..NewShard::default()
+    };
+    eval_shards::insert_shards(&connection, evaluation, &[planned], None)
+        .await
+        .expect("the shard is planned");
+    eval_shards::take_shard(&connection, evaluation, &eval_key(evaluation))
+        .await
+        .expect("the shard is taken")
+        .expect("a planned shard is queued")
+}
+
+async fn send_finished_shard_report(
+    case: &SchedulerCase,
+    worker: &str,
+    key: &str,
+    shard: &eval_shard::Model,
+) {
+    let finished = FinishedShard {
+        id: shard.id.to_string(),
+        deferred: Vec::new(),
+    };
+    case.scheduler
+        .mark_shard_done_and_insert_deferred_shards(worker, key, finished)
+        .await
+        .expect("the shard report is handled");
 }
 
 #[tokio::test]

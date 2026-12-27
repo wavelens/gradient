@@ -126,9 +126,23 @@ impl Scheduler {
 
     pub async fn mark_shard_done_and_insert_deferred_shards(
         &self,
+        worker_id: &str,
         job_id: &str,
         finished: FinishedShard,
     ) -> Result<()> {
+        if !self
+            .reporting_worker_holds_job(worker_id, job_id, "finished shard")
+            .await?
+        {
+            return Ok(());
+        }
+        if self
+            .shards_taken_after_drop
+            .has_dropped_for_shard(worker_id, job_id, &finished.id)
+        {
+            warn!(%worker_id, %job_id, shard = %finished.id, "The server rejected the completed shard report because the previous evaluation result of the job disappeared. The shard went back into the queue.");
+            return Ok(());
+        }
         let deferred = if finished.deferred.is_empty() {
             Vec::new()
         } else {
@@ -154,7 +168,7 @@ impl Scheduler {
         };
         let held: Vec<EvalShardId> = held.iter().filter_map(|id| id.parse().ok()).collect();
         let txn = self.db.worker_db.begin().await?;
-        let mut stale = eval_shards::requeue_shards_of(&txn, job_id, &held).await?;
+        let mut stale = eval_shards::requeue_shards_of(&txn, evaluation, job_id, &held).await?;
         stale.extend(
             eval_shards::requeue_running_shards_whose_job_has_no_open_assignment(&txn, evaluation)
                 .await?,
@@ -166,6 +180,10 @@ impl Scheduler {
             None => EvalShardOutcome::Finished,
         };
         txn.commit().await?;
+        if let EvalShardOutcome::Shard(shard) = &outcome {
+            self.shards_taken_after_drop
+                .record_taken_shard(job_id, &shard.id);
+        }
         self.record_failed_shards(job_id, &stale).await;
 
         Ok(outcome)
@@ -243,7 +261,12 @@ impl Scheduler {
 
         let shards = self.planned_shards(&split, specs).await?;
         let txn = self.db.worker_db.begin().await?;
-        if mark_planned(&txn, split.evaluation).await? {
+        let first_plan = mark_planned(&txn, split.evaluation).await?;
+        if self.cluster.book.is_resolving_job(job_id).await {
+            warn!(%job_id, "The server ignored the shard plan because the job attempt is closed.");
+            return Ok(());
+        }
+        if first_plan {
             eval_shards::insert_shards(&txn, split.evaluation, &shards, None).await?;
         }
         txn.commit().await?;
@@ -314,12 +337,14 @@ async fn finish(
     id: &str,
     deferred: Vec<NewShard>,
 ) -> Result<()> {
-    let Ok(shard) = id.parse::<EvalShardId>() else {
+    let (Some((evaluation, _)), Ok(shard)) =
+        (parse_eval_job_key(job_id), id.parse::<EvalShardId>())
+    else {
         warn!(%job_id, %id, "finished shard with an unparsable id");
         return Ok(());
     };
 
-    if !eval_shards::finish_shard(txn, shard, job_id, &deferred).await? {
+    if !eval_shards::finish_shard(txn, evaluation, shard, job_id, &deferred).await? {
         warn!(%job_id, %shard, "finished shard is not running for this job");
     }
 
@@ -622,16 +647,11 @@ mod tests {
             "Shards with a completion report in the queue never return to the queue."
         );
 
-        scheduler
-            .mark_shard_done_and_insert_deferred_shards(
-                &job,
-                FinishedShard {
-                    id: taken.id,
-                    deferred: Vec::new(),
-                },
-            )
+        let txn = scheduler.db.worker_db.begin().await.expect("begin");
+        finish(&txn, &job, &taken.id, Vec::new())
             .await
             .expect("finish");
+        txn.commit().await.expect("commit");
         assert_eq!(
             scheduler
                 .requeue_lost_shards_and_take_next_shard(&job, &[])
@@ -720,6 +740,8 @@ mod tests {
         let db = mock_db()
             .append_query_results([vec![split(evaluation, true, true)]])
             .append_query_results([vec![evaluating(evaluation)]])
+            .append_query_results([Vec::<MEvalShard>::new()])
+            .append_query_results([Vec::<MEvalShard>::new()])
             .append_query_results([Vec::<MEvalShard>::new()])
             .append_query_results([Vec::<MEvalShard>::new()])
             .append_query_results([Vec::<MEvalShard>::new()])

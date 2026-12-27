@@ -25,6 +25,8 @@ use crate::waiting_state::{EvalTasks, project_worker_caps};
 
 pub(crate) const NO_ENTRY_POINT: &str = "no entry point recorded for the import";
 const BUILD_LOOKUP_INTERNAL_ERROR: &str = "the server can't read the state of the import build";
+const IMPORT_REQUEST_FROM_NON_EVALUATION_WORKER: &str =
+    "job for this import request is not a running evaluation of this worker";
 
 impl Scheduler {
     pub async fn handle_import_request(
@@ -42,13 +44,18 @@ impl Scheduler {
             derivations: Vec::new(),
             outcome,
         };
+        if !self
+            .reporting_worker_holds_job(worker_id, job_id, "import request")
+            .await?
+        {
+            let outcome =
+                refused_import_outcome(drv_paths, IMPORT_REQUEST_FROM_NON_EVALUATION_WORKER);
+            self.answer_imports(vec![answer(outcome)]).await;
+            return Ok(());
+        }
         let builds = match self.requeued_imported_builds(evaluation, &drv_paths).await {
             Err(e) => {
-                let outcome = ImportOutcome::Failed {
-                    drv_path: drv_paths.into_iter().next().unwrap_or_default(),
-                    build_id: String::new(),
-                    status: BUILD_LOOKUP_INTERNAL_ERROR.to_owned(),
-                };
+                let outcome = refused_import_outcome(drv_paths, BUILD_LOOKUP_INTERNAL_ERROR);
                 self.answer_imports(vec![answer(outcome)]).await;
                 return Err(e);
             }
@@ -331,6 +338,14 @@ impl Scheduler {
         }
 
         Ok(())
+    }
+}
+
+fn refused_import_outcome(drv_paths: Vec<String>, message: &str) -> ImportOutcome {
+    ImportOutcome::Failed {
+        drv_path: drv_paths.into_iter().next().unwrap_or_default(),
+        build_id: String::new(),
+        status: message.to_owned(),
     }
 }
 

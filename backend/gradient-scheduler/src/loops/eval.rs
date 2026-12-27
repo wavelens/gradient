@@ -4,15 +4,18 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+use anyhow::Context as _;
 use gradient_db::lookup::{by_id, by_ids};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
 use gradient_db::WorkerDb;
-use gradient_db::scheduling::assignment_record::evaluations_with_completed_job;
+use gradient_db::scheduling::assignment_record::{
+    evaluations_with_completed_job, exec_job_of_continuation_key,
+};
 use gradient_entity::dispatched_job::{
-    Column as CDispatchedJob, DispatchedJobKind, Entity as EDispatchedJob,
+    Column as CDispatchedJob, DispatchedJobKind, Entity as EDispatchedJob, Model as MDispatchedJob,
 };
 use gradient_entity::evaluation::EvaluationStatus;
 use gradient_types::fetch_source_allowlist_and_request_validation::{
@@ -36,7 +39,7 @@ use crate::instance::EvalHistory;
 use crate::job_handlers::input::{
     evaluation_fetch_needs_secrets_capability, fetch_needs_secrets_capability,
 };
-use crate::jobs::{PendingEvalJob, PendingJob, continuation_job_key};
+use crate::jobs::{PendingEvalJob, PendingJob, continuation_job_key, parse_eval_job_key};
 use crate::missing_download_paths::{
     StorePathNode,
     build_pending_job_shared_inputs_from_stored_path_and_cache_info_pairs_with_optional_project_store_path_mapping,
@@ -72,6 +75,7 @@ impl Pass for EvalDispatch {
 
 #[tracing::instrument(level = "debug", skip_all)]
 pub(crate) async fn assign_queued_evals(scheduler: &Scheduler) -> anyhow::Result<()> {
+    scheduler.remove_unassigned_dropped_results().await?;
     if scheduler.draining.is_draining().await {
         return Ok(());
     }
@@ -456,6 +460,41 @@ pub(crate) async fn pending_eval_jobs(
             Some((crate::jobs::eval_job_key(eval.id, 0), pending))
         })
         .collect())
+}
+
+pub(crate) async fn rebuild_eval_job(
+    scheduler: &Scheduler,
+    assignment: &MDispatchedJob,
+) -> anyhow::Result<PendingEvalJob> {
+    let job_id = assignment.job_id.as_deref().unwrap_or_default();
+    anyhow::ensure!(
+        assignment.kind == DispatchedJobKind::Eval,
+        "job {job_id} is not an eval job"
+    );
+    let evaluation = by_id::<EEvaluation, _>(&scheduler.db.worker_db, assignment.evaluation_id)
+        .await?
+        .with_context(|| {
+            format!(
+                "evaluation {} does not exist in the database",
+                assignment.evaluation_id
+            )
+        })?;
+    let (_, pending) = pending_eval_jobs(scheduler, vec![evaluation])
+        .await?
+        .pop()
+        .with_context(|| {
+            format!(
+                "Failed to rebuild the job for evaluation {}",
+                assignment.evaluation_id
+            )
+        })?;
+    let eval_index = parse_eval_job_key(job_id).map_or(0, |(_, index)| index);
+    Ok(PendingEvalJob {
+        eval_index,
+        job: member_job(&pending.job, eval_index),
+        continuation: exec_job_of_continuation_key(job_id),
+        ..pending
+    })
 }
 
 async fn assign_evaluation_maps(
