@@ -273,16 +273,16 @@ mod tests {
     }
 
     #[test]
-    fn uploads_that_storage_takes_within_two_minutes_hold_no_build() {
+    fn storage_within_twenty_seconds_holds_no_build() {
         let job = build(Some(500 * MB));
         assert!(!held(
             &ctx(&job, 0),
-            &backlog(0.0, &[(0.0, 2 * MB); 60]),
+            &backlog(0.0, &[(0.0, 2 * MB); 10]),
             0.0
         ));
         assert!(held(
             &ctx(&job, 0),
-            &backlog(0.0, &[(0.0, 2 * MB); 61]),
+            &backlog(0.0, &[(0.0, 2 * MB); 11]),
             0.0
         ));
     }
@@ -418,13 +418,15 @@ mod tests {
     #[test]
     fn uploads_count_only_near_the_builds_own_upload() {
         let job = build(Some(50 * MB));
-        let later = backlog(0.0, &[(600.0, 100 * MB)]);
+        let later = backlog(0.0, &[(100.0, 100 * MB)]);
         let now = backlog(0.0, &[(0.0, 100 * MB)]);
 
-        assert_eq!(points(&ctx(&job, 0), &later, 60.0), 0.0);
-        assert_eq!(points(&ctx(&job, 0), &later, 600.0), -100.0);
-        assert_eq!(points(&ctx(&job, 0), &now, 60.0), -100.0);
-        assert_eq!(points(&ctx(&job, 0), &now, 600.0), 0.0);
+        assert_eq!(points(&ctx(&job, 0), &later, 79.0), 0.0);
+        assert_eq!(points(&ctx(&job, 0), &later, 80.0), -100.0);
+        assert_eq!(points(&ctx(&job, 0), &later, 120.0), -100.0);
+        assert_eq!(points(&ctx(&job, 0), &later, 121.0), 0.0);
+        assert_eq!(points(&ctx(&job, 0), &now, 20.0), -100.0);
+        assert_eq!(points(&ctx(&job, 0), &now, 21.0), 0.0);
     }
 
     #[test]

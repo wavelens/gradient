@@ -4237,9 +4237,9 @@ mod tests {
     #[test]
     fn large_uploads_leave_job_slots_to_builds_on_the_critical_path() {
         let mut core = core_with_a_128_gb_worker();
-        let instance = storage_of(1.0);
+        let instance = storage_of(45.0);
         for _ in 0..100 {
-            pending_upload(&mut core, 50 * MB, None, 0);
+            pending_upload(&mut core, 250 * MB, None, 0);
         }
 
         let started = assign_all(&mut core, &instance);
@@ -4263,13 +4263,13 @@ mod tests {
     }
 
     #[test]
-    fn many_uploads_that_storage_takes_in_two_minutes_start_together() {
+    fn thirty_small_uploads_stored_within_twenty_seconds_start_together() {
         let mut core = core_with_a_128_gb_worker();
         for _ in 0..30 {
             pending_upload(&mut core, 2 * MB, None, 0);
         }
 
-        assert_eq!(assign_all(&mut core, &storage_of(1.0)).len(), 30);
+        assert_eq!(assign_all(&mut core, &storage_of(5.0)).len(), 30);
         assert_eq!(builds_held_by_transfer_limit(&core), 0);
     }
 
@@ -4338,8 +4338,8 @@ mod tests {
             backlog.expected_uploads.len()
         };
 
-        assert_eq!(expected_uploads_in(60), 1);
-        assert_eq!(expected_uploads_in(180), 0);
+        assert_eq!(expected_uploads_in(10), 1);
+        assert_eq!(expected_uploads_in(60), 0);
     }
 
     #[test]
@@ -5505,7 +5505,7 @@ mod tests {
                     .active_job_upload_expected_at(job_id)
                     .and_then(|at| match at.checked_duration_since(now) {
                         Some(ahead) => Some(ahead.as_secs_f64()),
-                        None => (now.duration_since(at) <= Duration::from_mins(2)).then_some(0.0),
+                        None => (now.duration_since(at) <= Duration::from_secs(20)).then_some(0.0),
                     })
             };
             if let (Some(starts_in_secs), Some(compressed_bytes)) =
