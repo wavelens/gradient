@@ -106,8 +106,6 @@
       inherit (pkgs) gradient-nix;
       inherit gradient-report gradient-evalbench-inspector;
       gradient = mkGradient pkgs pkgs.gradient-nix;
-      # The worker alone, for hosts that run no server, daemon or guest agent.
-      gradient-worker-only = (mkGradient pkgs pkgs.gradient-nix).override { workerOnly = true; };
       gradient-logo = mkGradientLogo pkgs;
       gradient-frontend = mkGradientFrontend pkgs;
       gradient-cli = mkGradientCli pkgs craneLib pkgs.gradient-nix [ "nix" ];
@@ -125,6 +123,7 @@
 
       default = gradient;
     } // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+      gradient-worker-only = (mkGradient pkgs pkgs.gradient-nix).override { workerOnly = true; };
       standalone-image = import ./nix/standalone/image.nix { inherit pkgs; };
       host-agent-systemd-units = import ./nix/packages/host-agent-systemd-units.nix { inherit pkgs; };
     };
