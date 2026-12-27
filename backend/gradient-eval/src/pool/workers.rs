@@ -22,6 +22,7 @@ use super::live_thunks::LiveThunks;
 use super::lock;
 use super::memory::{MemoryGuard, REAP_COOLDOWN, REAPER_INTERVAL, pressured, rss_of_pid, victim};
 use super::transport::{EvalWorker, EvalWorkerCrash, SpawnConfig};
+use crate::ipc::FlakeEvalTarget;
 
 const PRESSURE_BACKOFF: Duration = Duration::from_millis(200);
 
@@ -217,7 +218,18 @@ impl EvalWorkerPool {
     }
 
     pub(super) fn idle_count(&self) -> usize {
-        lock(&self.idle).len()
+        self.count_usable_idle_workers_matching(|_| true)
+    }
+
+    pub(super) fn has_idle_worker_with_flake(&self, eval_target: &FlakeEvalTarget) -> bool {
+        self.count_usable_idle_workers_matching(|worker| worker.is_flake_loaded(eval_target)) > 0
+    }
+
+    fn count_usable_idle_workers_matching(&self, matches: impl Fn(&EvalWorker) -> bool) -> usize {
+        lock(&self.idle)
+            .iter()
+            .filter(|worker| matches(worker) && !worker.needs_shutdown(self.max_rss))
+            .count()
     }
 
     #[cfg(test)]
@@ -431,10 +443,12 @@ pub(super) mod tests {
 
     use super::super::derivation_folder::EvaluatorDerivationFolder;
     use super::super::derivation_folder::tests::{RecordingGcRoots, wait_until_folder_gone};
+    use super::super::fan_out::DOUBLE_EVALUATORS_AFTER;
     use super::super::transport::MAX_WORKER_AGE;
+    use super::super::{EvalPool, EvalPoolConfig, RefuseDependencies};
     use super::*;
-    use crate::ipc::placeholder_repo_eval_target;
-    use std::time::Duration;
+    use crate::ipc::{EvalResponse, placeholder_repo_eval_target};
+    use std::path::PathBuf;
     use tokio::process::Command;
 
     fn fake_worker() -> EvalWorker {
@@ -593,15 +607,12 @@ pub(super) mod tests {
         EvalWorker::from_command(cmd, Arc::default()).expect("spawn sh")
     }
 
-    pub(in crate::pool) fn replying_worker(
-        resp: &crate::ipc::EvalResponse,
-        tag: &str,
-    ) -> EvalWorker {
+    pub(in crate::pool) fn replying_worker(resp: &EvalResponse, tag: &str) -> EvalWorker {
         replying_worker_times(resp, tag, 1)
     }
 
     pub(in crate::pool) fn replying_worker_times(
-        resp: &crate::ipc::EvalResponse,
+        resp: &EvalResponse,
         tag: &str,
         times: usize,
     ) -> EvalWorker {
@@ -609,9 +620,17 @@ pub(super) mod tests {
     }
 
     pub(in crate::pool) fn replying_worker_sequence(
-        resps: &[crate::ipc::EvalResponse],
+        resps: &[EvalResponse],
         tag: &str,
     ) -> EvalWorker {
+        let path = response_file(resps, tag);
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c")
+            .arg(format!("cat '{}'; cat >/dev/null", path.display()));
+        EvalWorker::from_command(cmd, Arc::default()).expect("spawn sh")
+    }
+
+    fn response_file(resps: &[EvalResponse], tag: &str) -> PathBuf {
         let mut frame = Vec::new();
         for resp in resps {
             let payload = crate::ipc::encode_response(resp).expect("encode response");
@@ -627,11 +646,7 @@ pub(super) mod tests {
             std::process::id()
         ));
         std::fs::write(&path, &frame).expect("write response frame");
-
-        let mut cmd = Command::new("sh");
-        cmd.arg("-c")
-            .arg(format!("cat '{}'; cat >/dev/null", path.display()));
-        EvalWorker::from_command(cmd, Arc::default()).expect("spawn sh")
+        path
     }
 
     #[tokio::test]
@@ -643,7 +658,7 @@ pub(super) mod tests {
         let call = worker.plan(
             placeholder_repo_eval_target(),
             vec![],
-            &super::super::RefuseDependencies("a test"),
+            &RefuseDependencies("a test"),
         );
         tokio::time::timeout(Duration::from_millis(200), call)
             .await
@@ -697,8 +712,6 @@ pub(super) mod tests {
 
     #[tokio::test]
     async fn completed_call_worker_returns_to_idle() {
-        use crate::ipc::EvalResponse;
-
         let pool = pool(1, MemoryGuard::None);
         pool.push_for_test(replying_worker(
             &EvalResponse::PlanOk {
@@ -713,7 +726,7 @@ pub(super) mod tests {
             .plan(
                 placeholder_repo_eval_target(),
                 vec![],
-                &super::super::RefuseDependencies("a test"),
+                &RefuseDependencies("a test"),
             )
             .await
             .expect("plan");
@@ -909,5 +922,172 @@ pub(super) mod tests {
 
         let next = tokio::time::timeout(Duration::from_millis(500), pool.acquire()).await;
         assert!(next.is_ok(), "no guard means no backoff");
+    }
+
+    pub(in crate::pool) fn eval_pool(workers: usize, memory: MemoryGuard) -> Arc<EvalPool> {
+        EvalPool::new(EvalPoolConfig {
+            workers,
+            max_rss: u64::MAX,
+            memory,
+            cache_dir: String::new(),
+            trace_dir: None,
+            metrics: false,
+            fetch_through_parent: false,
+            request_timeout: None,
+            daemon_socket_path: None,
+            drv_in_ram: false,
+        })
+    }
+
+    fn silent_worker_with_flake() -> EvalWorker {
+        let mut worker = silent_worker();
+        worker.loaded_flake = Some(placeholder_repo_eval_target());
+        worker
+    }
+
+    fn forty_attributes() -> Vec<String> {
+        (0..40).map(|i| format!("hydraJobs.a{i}")).collect()
+    }
+
+    async fn slots_taken_after_waits(pool: &EvalPool, waits: [Duration; 3]) -> [usize; 3] {
+        let target = placeholder_repo_eval_target();
+        let dependencies = RefuseDependencies("the test");
+        let listed = pool.list_attrs(&target, forty_attributes(), &dependencies, &|_| {});
+        let sampled = async {
+            for _ in 0..12 {
+                pool.workers.push_for_test(silent_worker_with_flake());
+            }
+            let mut slots = [0; 3];
+            for (slot, wait) in slots.iter_mut().zip(waits) {
+                tokio::time::sleep(wait).await;
+                *slot = 16 - pool.workers.semaphore.available_permits();
+            }
+            slots
+        };
+        tokio::select! {
+            biased;
+            _ = listed => panic!("the evaluators never answer"),
+            slots = sampled => slots,
+        }
+    }
+
+    async fn slots_around_two_doublings(pool: &EvalPool) -> [usize; 3] {
+        let doubling = DOUBLE_EVALUATORS_AFTER;
+        slots_taken_after_waits(pool, [doubling / 2, doubling, doubling]).await
+    }
+
+    #[tokio::test]
+    async fn slow_attributes_raise_process_count() {
+        let pool = eval_pool(16, MemoryGuard::None);
+        for _ in 0..4 {
+            pool.workers.push_for_test(silent_worker_with_flake());
+        }
+
+        assert_eq!(slots_around_two_doublings(&pool).await, [4, 8, 16]);
+    }
+
+    #[tokio::test]
+    async fn flake_load_does_not_increase_process_count() {
+        let dir = tempfile::tempdir().unwrap();
+        let requests = dir.path().join("requests");
+        let pool = eval_pool(16, MemoryGuard::None);
+        for _ in 0..4 {
+            let mut cmd = Command::new("sh");
+            cmd.arg("-c").arg(format!("cat >>'{}'", requests.display()));
+            let worker = EvalWorker::from_command(cmd, Arc::default()).expect("spawn sh");
+            pool.workers.push_for_test(worker);
+        }
+
+        assert_eq!(slots_around_two_doublings(&pool).await, [4, 4, 4]);
+        let requests = std::fs::read(requests).unwrap();
+        assert!(String::from_utf8_lossy(&requests).contains("hydraJobs.*"));
+    }
+
+    #[tokio::test]
+    async fn wait_for_memory_does_not_increase_process_count() {
+        let pool = eval_pool(16, MemoryGuard::MinFreeRam(u64::MAX));
+        pool.workers.note_pressure(true);
+        pool.workers.in_use.fetch_add(1, Ordering::SeqCst);
+
+        assert_eq!(slots_around_two_doublings(&pool).await, [4, 4, 4]);
+    }
+
+    #[tokio::test]
+    async fn expired_idle_workers_not_counted_at_start() {
+        let pool = eval_pool(16, MemoryGuard::None);
+        for _ in 0..12 {
+            let mut expired = silent_worker();
+            expired.started_at = Instant::now().checked_sub(MAX_WORKER_AGE).unwrap();
+            pool.workers.push_for_test(expired);
+        }
+        for _ in 0..4 {
+            pool.workers.push_for_test(silent_worker_with_flake());
+        }
+
+        let slots = slots_taken_after_waits(&pool, [Duration::ZERO; 3]).await;
+
+        assert_eq!(slots[0], 4);
+    }
+
+    #[tokio::test]
+    async fn process_switching_flake_counts_as_not_loaded() {
+        let pool = pool(1, MemoryGuard::None);
+        pool.push_for_test(silent_worker_with_flake());
+        let loaded = placeholder_repo_eval_target();
+        let other = FlakeEvalTarget {
+            repository: "other".into(),
+            ..loaded.clone()
+        };
+
+        assert!(pool.has_idle_worker_with_flake(&loaded));
+        assert!(!pool.has_idle_worker_with_flake(&other));
+    }
+
+    #[tokio::test]
+    async fn simultaneous_finish_counts_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = eval_pool(16, MemoryGuard::None);
+        let answer = EvalResponse::ListOk {
+            items: vec![],
+            deferred: vec![],
+            warnings: vec![],
+            errors: vec![],
+            stats: None,
+        };
+        let answer = response_file(&[answer], "together");
+        for i in 0..4 {
+            let mut cmd = Command::new("sh");
+            cmd.current_dir(dir.path()).arg("-c").arg(format!(
+                "until [ -e gate ]; do sleep 0.01; done; cat '{}'; touch done{i}; cat >/dev/null",
+                answer.display()
+            ));
+            let mut worker = EvalWorker::from_command(cmd, Arc::default()).expect("spawn sh");
+            worker.loaded_flake = Some(placeholder_repo_eval_target());
+            pool.workers.push_for_test(worker);
+        }
+
+        let most = AtomicUsize::new(0);
+        let target = placeholder_repo_eval_target();
+        let dependencies = RefuseDependencies("the test");
+        let listed = pool.list_attrs(&target, forty_attributes(), &dependencies, &|_| {});
+        let record_most = std::future::poll_fn(|_| {
+            most.fetch_max(pool.workers.in_use.load(Ordering::SeqCst), Ordering::SeqCst);
+            std::task::Poll::<()>::Pending
+        });
+        let answer_together = async {
+            std::fs::write(dir.path().join("gate"), "").unwrap();
+            while !(0..4).all(|i| dir.path().join(format!("done{i}")).exists()) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        };
+        tokio::select! {
+            biased;
+            _ = listed => panic!("36 calls stay unanswered"),
+            () = record_most => {}
+            () = answer_together => {}
+        }
+
+        assert_eq!(most.load(Ordering::SeqCst), 4);
     }
 }

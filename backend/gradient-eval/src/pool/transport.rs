@@ -226,7 +226,7 @@ pub struct EvalWorker {
     /// request's answer.
     in_flight: bool,
     served: bool,
-    pub(super) answered_list: bool,
+    pub(super) loaded_flake: Option<FlakeEvalTarget>,
     pub(super) request_timeout: Option<Duration>,
     pub(super) has_failed_import_or_fetch: bool,
     pub(super) started_at: Instant,
@@ -370,7 +370,7 @@ impl EvalWorker {
             stdout,
             in_flight: false,
             served: false,
-            answered_list: false,
+            loaded_flake: None,
             request_timeout: None,
             has_failed_import_or_fetch: false,
             started_at: Instant::now(),
@@ -441,6 +441,10 @@ impl EvalWorker {
 
     pub(super) fn is_fresh(&self) -> bool {
         !self.served
+    }
+
+    pub(super) fn is_flake_loaded(&self, eval_target: &FlakeEvalTarget) -> bool {
+        self.loaded_flake.as_ref() == Some(eval_target)
     }
 
     pub(super) fn needs_shutdown(&self, max_rss: u64) -> bool {
@@ -607,6 +611,7 @@ impl EvalWorker {
         dependencies: &dyn EvalDependencies,
     ) -> Result<(Vec<DiscoveryShard>, Vec<AttrError>)> {
         self.served = true;
+        self.loaded_flake = Some(eval_target.clone());
         self.call(
             EvalRequest::Plan {
                 eval_target,
@@ -631,7 +636,7 @@ impl EvalWorker {
         dependencies: &dyn EvalDependencies,
     ) -> Result<Listing> {
         self.served = true;
-        self.answered_list = true;
+        self.loaded_flake = Some(eval_target.clone());
         self.call(
             EvalRequest::List {
                 eval_target,

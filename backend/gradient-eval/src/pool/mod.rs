@@ -14,7 +14,7 @@ pub mod memory;
 mod transport;
 mod workers;
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -25,8 +25,8 @@ use crate::ipc::{AttrError, DiscoveryShard, FlakeEvalTarget, ResolvedItem};
 use crate::nix_eval::EvalMode;
 
 use self::fan_out::{
-    DiscoveryCall, MAX_CRASH_ATTEMPTS, MedianListCallDurations, choose_evaluator_count,
-    crashed_listing, discovery_calls, entry_point_of, pooled_fan_out,
+    DiscoveryCall, EvaluationCallDurations, INITIAL_EVALUATOR_COUNT, MAX_CRASH_ATTEMPTS,
+    RunningListCall, crashed_listing, discovery_calls, entry_point_of, member_attr, pooled_fan_out,
 };
 use self::transport::{EvalErrorResponse, Listing, SpawnConfig};
 use self::workers::{EvalWorkerPool, PooledEvalWorker};
@@ -287,42 +287,55 @@ impl EvalPool {
         {
             let (listed_attrs, warnings, errors, calls_seen, deferred) =
                 (&listed_attrs, &warnings, &errors, &calls_seen, &deferred);
-            let limit = self.workers.max();
-            let idle_evaluators = self.workers.idle_count();
-            let evaluator_count = |waiting: usize| {
-                let durations = MedianListCallDurations::of(&lock(calls_seen));
-                choose_evaluator_count(idle_evaluators, waiting, durations)
+            let flake_load_pending = calls.len().min(self.workers.max()) > INITIAL_EVALUATOR_COUNT
+                && !self.workers.has_idle_worker_with_flake(eval_target);
+            let inputs = &ListInputs {
+                eval_target,
+                patterns,
+                run_overrides,
+                dependencies,
+                call_durations: Mutex::new(EvaluationCallDurations::new(
+                    self.workers.idle_count(),
+                    flake_load_pending,
+                )),
             };
-            pooled_fan_out(limit, calls, evaluator_count, |call| async move {
-                let (listing, call_stats) = self
-                    .list_shard(eval_target, call, patterns, run_overrides, dependencies)
-                    .await?;
-                let fresh: Vec<ResolvedItem> = {
-                    let mut listed = lock(listed_attrs);
-                    listing
-                        .items
-                        .into_iter()
-                        .filter(|item| listed.insert(item.attr.clone()))
-                        .collect()
-                };
-                found(fresh);
-                lock(warnings).extend(listing.warnings);
-                lock(errors).extend(listing.errors);
-                let crashed = call_stats.is_none();
-                if let Some(call_stats) = call_stats {
-                    lock(calls_seen).push(call_stats);
-                }
-                if return_deferred && !crashed {
-                    lock(deferred).extend(listing.deferred);
-                    return Ok(Vec::new());
-                }
+            let evaluator_count = |waiting: &VecDeque<DiscoveryCall>| {
+                let attributes = waiting.iter().map(DiscoveryCall::attribute_count).sum();
+                lock(&inputs.call_durations).choose_evaluator_count(attributes)
+            };
+            pooled_fan_out(
+                self.workers.max(),
+                calls,
+                evaluator_count,
+                |call| async move {
+                    let (listing, call_stats) = self.list_shard(inputs, call).await?;
+                    let fresh: Vec<ResolvedItem> = {
+                        let mut listed = lock(listed_attrs);
+                        listing
+                            .items
+                            .into_iter()
+                            .filter(|item| listed.insert(item.attr.clone()))
+                            .collect()
+                    };
+                    found(fresh);
+                    lock(warnings).extend(listing.warnings);
+                    lock(errors).extend(listing.errors);
+                    let crashed = call_stats.is_none();
+                    if let Some(call_stats) = call_stats {
+                        lock(calls_seen).push(call_stats);
+                    }
+                    if return_deferred && !crashed {
+                        lock(deferred).extend(listing.deferred);
+                        return Ok(Vec::new());
+                    }
 
-                Ok(discovery_calls(
-                    listing.deferred,
-                    excludes,
-                    self.workers.max(),
-                ))
-            })
+                    Ok(discovery_calls(
+                        listing.deferred,
+                        excludes,
+                        self.workers.max(),
+                    ))
+                },
+            )
             .await?;
         }
 
@@ -342,26 +355,13 @@ impl EvalPool {
 
     async fn list_shard(
         &self,
-        eval_target: &FlakeEvalTarget,
+        inputs: &ListInputs<'_>,
         call: DiscoveryCall,
-        patterns: &[String],
-        run_overrides: Option<&str>,
-        dependencies: &dyn EvalDependencies,
     ) -> Result<(Listing, Option<CallStats>)> {
         let mut attempt = 0;
         loop {
             let worker = self.workers.acquire_with_retries().await?;
-            match self
-                .list_once(
-                    worker,
-                    eval_target,
-                    call.clone(),
-                    patterns,
-                    run_overrides,
-                    dependencies,
-                )
-                .await
-            {
+            match self.list_once(worker, inputs, call.clone()).await {
                 Ok((listing, stats)) => return Ok((listing, Some(stats))),
                 Err(flake_error) if flake_error.is::<EvalErrorResponse>() => {
                     attempt += 1;
@@ -389,27 +389,44 @@ impl EvalPool {
     async fn list_once(
         &self,
         mut worker: PooledEvalWorker,
-        eval_target: &FlakeEvalTarget,
+        inputs: &ListInputs<'_>,
         call: DiscoveryCall,
-        patterns: &[String],
-        run_overrides: Option<&str>,
-        dependencies: &dyn EvalDependencies,
     ) -> Result<(Listing, CallStats)> {
         let pattern = call.wildcards.first().cloned().unwrap_or_default();
-        let bucket = entry_point_of(&pattern, patterns);
+        let bucket = entry_point_of(&pattern, inputs.patterns);
         let first_call = worker.is_fresh();
-        let first_list_call = !worker.answered_list;
+        let load_flake_first = lock(&inputs.call_durations).take_flake_load_pending();
         let started = Instant::now();
-        match worker
-            .list(
-                eval_target.clone(),
-                call.wildcards,
-                call.only,
-                run_overrides.map(str::to_owned),
-                dependencies,
-            )
-            .await
-        {
+        let listed = async {
+            if load_flake_first {
+                let siblings = member_attr(&pattern, "*");
+                worker
+                    .plan(
+                        inputs.eval_target.clone(),
+                        vec![siblings],
+                        inputs.dependencies,
+                    )
+                    .await?;
+            }
+            let running = RunningListCall::start_list_call(
+                &inputs.call_durations,
+                worker.is_flake_loaded(inputs.eval_target),
+                &call,
+            );
+            let listing = worker
+                .list(
+                    inputs.eval_target.clone(),
+                    call.wildcards,
+                    call.only,
+                    inputs.run_overrides.map(str::to_owned),
+                    inputs.dependencies,
+                )
+                .await?;
+            running.finish_and_record_duration();
+            Ok(listing)
+        }
+        .await;
+        match listed {
             Ok(mut listing) => {
                 let rss = worker.rss_bytes();
                 let stats = listing.stats.take();
@@ -429,7 +446,6 @@ impl EvalPool {
                         entry_point: bucket,
                         pattern,
                         first_call,
-                        first_list_call,
                         stats,
                         eval_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
                         attrs,
@@ -473,6 +489,14 @@ impl EvalPool {
     }
 }
 
+struct ListInputs<'a> {
+    eval_target: &'a FlakeEvalTarget,
+    patterns: &'a [String],
+    run_overrides: Option<&'a str>,
+    dependencies: &'a dyn EvalDependencies,
+    call_durations: Mutex<EvaluationCallDurations>,
+}
+
 fn excludes_of(wildcards: &[String]) -> Vec<String> {
     wildcards
         .iter()
@@ -494,62 +518,17 @@ mod tests {
     use super::*;
     use crate::ipc::{EvalResponse, placeholder_repo_eval_target};
     use crate::pool::workers::tests::{
-        crashing_worker, replying_worker, replying_worker_sequence, replying_worker_times,
-        silent_worker,
+        crashing_worker, eval_pool, replying_worker, replying_worker_sequence,
+        replying_worker_times, silent_worker,
     };
 
     fn pool(workers: usize) -> Arc<EvalPool> {
-        EvalPool::new(EvalPoolConfig {
-            workers,
-            max_rss: u64::MAX,
-            memory: MemoryGuard::None,
-            cache_dir: String::new(),
-            trace_dir: None,
-            metrics: false,
-            fetch_through_parent: false,
-            request_timeout: None,
-            daemon_socket_path: None,
-            drv_in_ram: false,
-        })
+        eval_pool(workers, MemoryGuard::None)
     }
 
     #[tokio::test]
     async fn no_folder_when_drv_in_ram_false() {
         assert!(pool(1).workers.pending_evaluator_folder().is_none());
-    }
-
-    #[tokio::test]
-    async fn first_list_call_reported_after_plan() {
-        let pool = pool(1);
-        pool.workers.push_for_test(replying_worker_sequence(
-            &[
-                EvalResponse::PlanOk {
-                    shards: vec![python_set(), python_set()],
-                    errors: vec![],
-                },
-                listed(&["a"], vec![]),
-                listed(&["b"], vec![]),
-            ],
-            "plan-then-two-lists",
-        ));
-
-        let discovery = pool
-            .list_shards(
-                &placeholder_repo_eval_target(),
-                vec![],
-                None,
-                &RefuseDependencies("the test"),
-                &|_| {},
-            )
-            .await
-            .expect("list");
-
-        let first_lists: Vec<bool> = discovery
-            .calls
-            .iter()
-            .map(|call| call.first_list_call)
-            .collect();
-        assert_eq!(first_lists, vec![true, false]);
     }
 
     fn listed(attrs: &[&str], deferred: Vec<DiscoveryShard>) -> EvalResponse {
