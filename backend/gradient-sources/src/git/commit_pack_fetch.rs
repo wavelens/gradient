@@ -8,7 +8,6 @@ use super::allowlisted_git_smart_http_subtransport::GitHttpSmartSubtransport;
 use super::git_credentials::CURRENT_THREAD_GIT_TRANSPORT_ERROR;
 use super::git_network_limits::{
     GitNetworkStreamReadDeadlineAndByteLimitChecker, RefAdvertisementEnd,
-    add_fetch_received_bytes_to_operation_total,
     blocking_git_fetch_limit_exceeded_reason_before_connect,
 };
 use git2::transport::Service;
@@ -68,8 +67,7 @@ fn server_supports_v2_filter(
     let stream = transport
         .request_stream_for_service(url, Service::UploadPackLs)?
         .request_protocol_version_2();
-    let mut packets =
-        ByteCountingPacketReader::new(stream, RefAdvertisementEnd::RefAdvertisementIsWholeStream);
+    let mut packets = PacketReader::new(stream, RefAdvertisementEnd::RefAdvertisementIsWholeStream);
     let mut speaks_version_2 = false;
     let mut supports_filter = false;
     for _ in 0..MAX_CAPABILITY_PACKETS {
@@ -128,8 +126,7 @@ fn write_pack_from_fetch_answer(
         .request_stream_for_service(url, Service::UploadPack)?
         .request_protocol_version_2();
     stream.write_all(request_body).map_err(to_git_error)?;
-    let mut packets =
-        ByteCountingPacketReader::new(stream, RefAdvertisementEnd::NoRefAdvertisementInStream);
+    let mut packets = PacketReader::new(stream, RefAdvertisementEnd::NoRefAdvertisementInStream);
 
     let mut shallow_commits = String::new();
     loop {
@@ -179,18 +176,16 @@ enum Packet<'a> {
     Flush,
 }
 
-struct ByteCountingPacketReader<S> {
+struct PacketReader<S> {
     stream: GitNetworkStreamReadDeadlineAndByteLimitChecker<S>,
     packet: Vec<u8>,
-    received_bytes: usize,
 }
 
-impl<S: Read> ByteCountingPacketReader<S> {
+impl<S: Read> PacketReader<S> {
     fn new(stream: S, advertisement: RefAdvertisementEnd) -> Self {
         Self {
             stream: GitNetworkStreamReadDeadlineAndByteLimitChecker::new(stream, advertisement),
             packet: vec![0; MAX_PACKET_BYTES],
-            received_bytes: 0,
         }
     }
 
@@ -202,7 +197,6 @@ impl<S: Read> ByteCountingPacketReader<S> {
             .and_then(|digits| usize::from_str_radix(digits, 16).ok())
             .filter(|length| *length <= MAX_PACKET_BYTES)
             .ok_or_else(|| io::Error::other("The Git server sent an invalid packet length."))?;
-        self.received_bytes += length.max(4);
         match length {
             0 | 2 => Ok(Packet::Flush),
             1 | 3 => Ok(Packet::SectionEnd),
@@ -212,11 +206,5 @@ impl<S: Read> ByteCountingPacketReader<S> {
                 Ok(Packet::Data(contents))
             }
         }
-    }
-}
-
-impl<S> Drop for ByteCountingPacketReader<S> {
-    fn drop(&mut self) {
-        add_fetch_received_bytes_to_operation_total(self.received_bytes);
     }
 }

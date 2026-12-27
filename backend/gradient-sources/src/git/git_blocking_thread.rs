@@ -4,12 +4,18 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-use super::git_credentials::Restore;
-use super::git_network_limits::{CURRENT_THREAD_GIT_CANCEL_TOKEN, GIT_OPERATION_CANCELLED};
+use super::git_credentials::{
+    CURRENT_THREAD_GIT_CREDENTIALS, Restore, run_blocking_libgit2_operation_with_git_credentials,
+};
+use super::git_network_limits::{
+    CURRENT_THREAD_GIT_CANCEL_TOKEN, GIT_OPERATION_CANCELLED,
+    current_thread_blocking_libgit2_fetch_time_and_byte_limits_or_ordinary_fetch_limits,
+};
 use crate::SourceError;
 use gradient_types::ids::ProjectId;
 use std::collections::HashMap;
 use std::io;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError, Weak};
 use tokio::sync::Semaphore;
 use tokio::task::JoinError;
@@ -17,6 +23,7 @@ use tokio_util::sync::CancellationToken;
 
 const MAX_GIT_NETWORK_OPERATIONS: usize = 64;
 const MAX_GIT_NETWORK_OPERATIONS_PER_PROJECT: usize = 8;
+const MAX_PARALLEL_FETCHES: usize = 8;
 
 static GIT_SEMAPHORE: Semaphore = Semaphore::const_new(MAX_GIT_NETWORK_OPERATIONS);
 static PROJECT_GIT_SEMAPHORES: LazyLock<Mutex<HashMap<ProjectId, Weak<Semaphore>>>> =
@@ -74,10 +81,56 @@ pub fn check_caller_waiting() -> io::Result<()> {
     }
 }
 
+pub(super) fn run_on_threads<T: Sync, R: Send>(
+    items: &[T],
+    operation: impl Fn(&T) -> anyhow::Result<R> + Sync,
+) -> anyhow::Result<Vec<R>> {
+    let credentials = CURRENT_THREAD_GIT_CREDENTIALS.with_borrow(Clone::clone);
+    let mut limits =
+        current_thread_blocking_libgit2_fetch_time_and_byte_limits_or_ordinary_fetch_limits();
+    limits.cancellation_token = limits.cancellation_token.child_token();
+    let next = AtomicUsize::new(0);
+    let finished = Mutex::new(Ok(Vec::with_capacity(items.len())));
+    let work = || {
+        while !limits.cancellation_token.is_cancelled()
+            && let index = next.fetch_add(1, Ordering::Relaxed)
+            && let Some(item) = items.get(index)
+        {
+            let result = run_blocking_libgit2_operation_with_git_credentials(
+                &credentials,
+                limits.clone(),
+                || operation(item),
+            );
+            let mut finished = finished.lock().unwrap_or_else(PoisonError::into_inner);
+            match (&mut *finished, result) {
+                (Ok(results), Ok(result)) => results.push((index, result)),
+                (Ok(_), Err(error)) => {
+                    limits.cancellation_token.cancel();
+                    *finished = Err(error);
+                }
+                (Err(_), _) => {}
+            }
+        }
+    };
+    std::thread::scope(|scope| {
+        for _ in 0..items.len().min(MAX_PARALLEL_FETCHES) {
+            scope.spawn(work);
+        }
+    });
+
+    let mut results = finished
+        .into_inner()
+        .unwrap_or_else(PoisonError::into_inner)?;
+    anyhow::ensure!(results.len() == items.len(), GIT_OPERATION_CANCELLED);
+    results.sort_unstable_by_key(|(index, _)| *index);
+    Ok(results.into_iter().map(|(_, result)| result).collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::git::GitOperationCredentials;
+    use crate::git::git_credentials::{GitOperationCredentials, HttpsGitCredential};
+    use crate::git::git_network_limits::BlockingGitFetchOperationLimits;
     use crate::git::guarded_git_network_connections::set_guarded_git_client_to_allow_loopback_for_tests;
     use crate::git::remote::ls_remote_head;
     use crate::git::ssh::SshGitPrivateKeyKnownHostsAndObservations;
@@ -107,6 +160,73 @@ mod tests {
         drop(release);
         operations.join_all().await;
         run_limited_git_network(busy, || Ok(())).await.unwrap();
+    }
+
+    fn https_credentials_for(host: &str) -> GitOperationCredentials {
+        GitOperationCredentials::from_ssh_key_known_hosts_and_https_credentials(
+            None,
+            vec![HttpsGitCredential {
+                host: host.to_owned(),
+                username: "ada".to_owned(),
+                password: "token".into(),
+            }],
+        )
+    }
+
+    #[test]
+    fn run_on_threads_shares_bytes_credentials_and_order() {
+        let items: Vec<usize> = (0..50).collect();
+        let limits = BlockingGitFetchOperationLimits::ordinary_fetch_operation_limits();
+        let received = Arc::clone(&limits.shared_received_bytes);
+
+        let results = run_blocking_libgit2_operation_with_git_credentials(
+            &https_credentials_for("git.example.com"),
+            limits,
+            || {
+                run_on_threads(&items, |item| {
+                    current_thread_blocking_libgit2_fetch_time_and_byte_limits_or_ordinary_fetch_limits()
+                        .shared_received_bytes
+                        .fetch_add(*item, Ordering::Relaxed);
+                    let host = CURRENT_THREAD_GIT_CREDENTIALS
+                        .with_borrow(|used| used.https_git_credentials[0].host.clone());
+                    Ok((*item, host))
+                })
+            },
+        )
+        .unwrap();
+
+        let expected: Vec<_> = items
+            .iter()
+            .map(|item| (*item, "git.example.com".to_owned()))
+            .collect();
+        assert_eq!(results, expected);
+        assert_eq!(
+            received.load(Ordering::Relaxed),
+            items.iter().sum::<usize>()
+        );
+    }
+
+    #[test]
+    fn error_stops_other_threads_and_is_returned() {
+        let started = AtomicUsize::new(0);
+        let items: Vec<usize> = (0..50).collect();
+
+        let error = run_on_threads(&items, |item| {
+            started.fetch_add(1, Ordering::Relaxed);
+            anyhow::ensure!(*item != 0, "item {item} failed");
+            let limits =
+                current_thread_blocking_libgit2_fetch_time_and_byte_limits_or_ordinary_fetch_limits(
+                );
+            while !limits.cancellation_token.is_cancelled() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            anyhow::bail!("stopped")
+        })
+        .map(|_: Vec<()>| ())
+        .unwrap_err();
+
+        assert_eq!(error.to_string(), "item 0 failed");
+        assert!(started.load(Ordering::Relaxed) <= MAX_PARALLEL_FETCHES);
     }
 
     #[tokio::test(flavor = "multi_thread")]

@@ -263,7 +263,7 @@ fn fetch_stops_at_byte_limit_when_git_server_sends_comment_packets_after_wants()
     let limits = BlockingGitFetchOperationLimits {
         deadline: std::time::Instant::now() + std::time::Duration::from_secs(60),
         byte_limit: 1 << 20,
-        finished_fetch_bytes: 0,
+        shared_received_bytes: Default::default(),
         cancellation_token: Default::default(),
     };
 
@@ -292,7 +292,7 @@ fn test_read_with_passed_fetch_deadline_returns_existing_deadline_refusal_text()
             .checked_sub(std::time::Duration::from_secs(1))
             .unwrap(),
         byte_limit: usize::MAX,
-        finished_fetch_bytes: 0,
+        shared_received_bytes: Default::default(),
         cancellation_token: Default::default(),
     };
     let previous = CURRENT_THREAD_BLOCKING_LIBGIT2_FETCH_LIMITS.replace(Some(expired));
@@ -693,7 +693,7 @@ fn fetch_commit_by_hash_fails_after_operation_deadline_and_fetch_all_branches_fa
             .checked_sub(std::time::Duration::from_secs(1))
             .unwrap(),
         byte_limit: usize::MAX,
-        finished_fetch_bytes: 0,
+        shared_received_bytes: Default::default(),
         cancellation_token: Default::default(),
     };
 
@@ -742,8 +742,11 @@ fn test_byte_limit_counts_bytes_across_all_fetches_of_one_operation() {
             origin.fetch_commit(first).unwrap();
             CURRENT_THREAD_BLOCKING_LIBGIT2_FETCH_LIMITS.with_borrow_mut(|limits| {
                 let limits = limits.as_mut().unwrap();
-                assert!(limits.finished_fetch_bytes > 0);
-                limits.byte_limit = limits.finished_fetch_bytes + 1;
+                let received = limits
+                    .shared_received_bytes
+                    .load(std::sync::atomic::Ordering::Relaxed);
+                assert!(received > 0);
+                limits.byte_limit = received + 1;
             });
             let second = commit_file(&repo, "refs/heads/main", "second");
             origin.fetch_commit(second).map_err(anyhow::Error::from)

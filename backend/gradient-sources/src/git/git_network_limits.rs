@@ -8,6 +8,8 @@ use super::url::set_shallow_unless_local;
 use git2::{FetchOptions, RemoteCallbacks};
 use std::cell::RefCell;
 use std::io::{self, Read, Write};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
@@ -35,7 +37,6 @@ pub(super) struct GitNetworkStreamReadDeadlineAndByteLimitChecker<S> {
     unread_packet_payload_bytes: usize,
     advertisement_finished: bool,
     fetch_operation_limits: BlockingGitFetchOperationLimits,
-    total_bytes_read_from_git_network: usize,
 }
 
 impl<S> GitNetworkStreamReadDeadlineAndByteLimitChecker<S> {
@@ -55,7 +56,6 @@ impl<S> GitNetworkStreamReadDeadlineAndByteLimitChecker<S> {
             fetch_operation_limits:
                 current_thread_blocking_libgit2_fetch_time_and_byte_limits_or_ordinary_fetch_limits(
                 ),
-            total_bytes_read_from_git_network: 0,
         }
     }
 
@@ -93,12 +93,11 @@ impl<S> GitNetworkStreamReadDeadlineAndByteLimitChecker<S> {
 impl<S: Read> Read for GitNetworkStreamReadDeadlineAndByteLimitChecker<S> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let read = self.inner.read(buf)?;
-        self.total_bytes_read_from_git_network =
-            self.total_bytes_read_from_git_network.saturating_add(read);
-        if let Some(reason) = self
-            .fetch_operation_limits
-            .fetch_deadline_or_byte_limit_exceeded_reason(self.total_bytes_read_from_git_network)
-        {
+        let limits = &self.fetch_operation_limits;
+        limits
+            .shared_received_bytes
+            .fetch_add(read, Ordering::Relaxed);
+        if let Some(reason) = limits.fetch_deadline_or_byte_limit_exceeded_reason() {
             return Err(io::Error::other(reason));
         }
         if self.advertisement_finished {
@@ -139,7 +138,7 @@ pub(super) const GIT_OPERATION_CANCELLED: &str = "A caller cancelled the Git ope
 pub(crate) struct BlockingGitFetchOperationLimits {
     pub(super) deadline: Instant,
     pub(super) byte_limit: usize,
-    pub(super) finished_fetch_bytes: usize,
+    pub(super) shared_received_bytes: Arc<AtomicUsize>,
     pub(super) cancellation_token: CancellationToken,
 }
 
@@ -156,24 +155,17 @@ impl BlockingGitFetchOperationLimits {
         Self {
             deadline: Instant::now() + duration,
             byte_limit,
-            finished_fetch_bytes: 0,
+            shared_received_bytes: Arc::default(),
             cancellation_token: CURRENT_THREAD_GIT_CANCEL_TOKEN.with_borrow(Clone::clone),
         }
     }
 
-    fn fetch_deadline_or_byte_limit_exceeded_reason(
-        &self,
-        running_fetch_bytes: usize,
-    ) -> Option<&'static str> {
+    fn fetch_deadline_or_byte_limit_exceeded_reason(&self) -> Option<&'static str> {
         if self.cancellation_token.is_cancelled() {
             Some(GIT_OPERATION_CANCELLED)
         } else if Instant::now() > self.deadline {
             Some("fetch deadline exceeded")
-        } else if self
-            .finished_fetch_bytes
-            .saturating_add(running_fetch_bytes)
-            > self.byte_limit
-        {
+        } else if self.shared_received_bytes.load(Ordering::Relaxed) > self.byte_limit {
             Some("The received byte count went past the fetch limit.")
         } else {
             None
@@ -185,17 +177,8 @@ pub(super) fn blocking_git_fetch_limit_exceeded_reason_before_connect() -> Optio
     CURRENT_THREAD_BLOCKING_LIBGIT2_FETCH_LIMITS.with_borrow(|limits| {
         limits
             .as_ref()?
-            .fetch_deadline_or_byte_limit_exceeded_reason(0)
+            .fetch_deadline_or_byte_limit_exceeded_reason()
     })
-}
-
-pub(super) fn add_fetch_received_bytes_to_operation_total(received_bytes: usize) {
-    CURRENT_THREAD_BLOCKING_LIBGIT2_FETCH_LIMITS.with_borrow_mut(|limits| {
-        if let Some(limits) = limits {
-            limits.finished_fetch_bytes =
-                limits.finished_fetch_bytes.saturating_add(received_bytes);
-        }
-    });
 }
 
 pub(super) fn current_thread_blocking_libgit2_fetch_time_and_byte_limits_or_ordinary_fetch_limits()
@@ -213,10 +196,8 @@ pub(super) fn build_fetch_options_with_time_and_size_limits_and_optional_shallow
         current_thread_blocking_libgit2_fetch_time_and_byte_limits_or_ordinary_fetch_limits();
     let sideband_limits = limits.clone();
     let mut callbacks = RemoteCallbacks::new();
-    callbacks.transfer_progress(move |progress| {
-        let Some(reason) =
-            limits.fetch_deadline_or_byte_limit_exceeded_reason(progress.received_bytes())
-        else {
+    callbacks.transfer_progress(move |_| {
+        let Some(reason) = limits.fetch_deadline_or_byte_limit_exceeded_reason() else {
             return true;
         };
         warn!(reason, "git fetch cancelled");
@@ -224,7 +205,7 @@ pub(super) fn build_fetch_options_with_time_and_size_limits_and_optional_shallow
     });
     callbacks.sideband_progress(move |_| {
         sideband_limits
-            .fetch_deadline_or_byte_limit_exceeded_reason(0)
+            .fetch_deadline_or_byte_limit_exceeded_reason()
             .is_none()
     });
 

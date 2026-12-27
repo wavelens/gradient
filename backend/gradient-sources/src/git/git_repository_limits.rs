@@ -120,7 +120,6 @@ impl UnpackedRepositoryTotals {
 mod tests {
     use super::*;
     use crate::git::submodules::fetch_submodules_into_repository;
-    use std::path::Path;
 
     fn nested_directories(repository: &Repository, names: &[&str], levels: usize) -> Oid {
         let blob = repository.blob(b"x").unwrap();
@@ -200,8 +199,6 @@ mod tests {
             &repository,
             &tree,
             &"https://git.example.com/repo".parse().unwrap(),
-            Path::new(""),
-            1,
             &mut UnpackedRepositoryTotals::default(),
             &mut BTreeMap::new(),
         )

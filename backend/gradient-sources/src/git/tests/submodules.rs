@@ -12,6 +12,7 @@ use gradient_types::RepositoryUrl;
 use tempfile::TempDir;
 
 use super::fixtures::run_git_command_in_repository_with_fixed_author_and_return_trimmed_stdout as git;
+use super::git_smart_http_subtransport_and_admin_allowlist_tests::git_operation_credentials_with_admin_allowlist_from_entries;
 use crate::git::checkout::{checkout_commit_into, fetch_commit_into_new_bare_temporary_repository};
 use crate::git::submodules::parse_gitmodules_text;
 use crate::git::{GitOperationCredentials, SubmoduleFetch};
@@ -248,6 +249,52 @@ fn a_skipped_submodule_stays_empty_in_the_working_tree() {
     .unwrap();
 
     assert!(!work.path().join("vendor/lib/lib.txt").exists());
+}
+
+#[test]
+fn submodules_are_fetched_concurrently() {
+    let root = TempDir::new().unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let names = ["a", "b", "c"];
+    let gitmodules: String = names
+        .iter()
+        .map(|name| {
+            format!("[submodule \"{name}\"]\npath = {name}\nurl = http://127.0.0.1:{port}/{name}\n")
+        })
+        .collect();
+    let gitlinks = names.map(|name| (name, Oid::from_str(&name.repeat(40)).unwrap()));
+    let superproject = commit_repository(
+        &root.path().join("super"),
+        &[(".gitmodules", &gitmodules)],
+        &gitlinks,
+    );
+    let url = RepositoryUrl::local_test_repository(&root.path().join("super"));
+
+    let fetch = std::thread::spawn(move || {
+        fetch_commit_into_new_bare_temporary_repository(
+            &url,
+            &superproject.to_string(),
+            SubmoduleFetch::Include,
+            &git_operation_credentials_with_admin_allowlist_from_entries(&["127.0.0.0/8"]),
+        )
+        .map(drop)
+    });
+    let (all_connected, connected) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let waiting = names.map(|_| listener.accept().unwrap());
+        all_connected.send(waiting.len()).unwrap();
+    });
+
+    assert_eq!(
+        connected.recv_timeout(std::time::Duration::from_secs(10)),
+        Ok(names.len())
+    );
+    let error = fetch.join().unwrap().unwrap_err();
+    assert!(
+        format!("{error:#}").contains("fetch submodule"),
+        "{error:#}"
+    );
 }
 
 #[test]

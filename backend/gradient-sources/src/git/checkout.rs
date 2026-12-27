@@ -9,8 +9,7 @@ use super::git_credentials::{
     GitOperationCredentials, run_blocking_libgit2_operation_with_git_credentials,
 };
 use super::git_network_limits::{
-    BlockingGitFetchOperationLimits, add_fetch_received_bytes_to_operation_total,
-    blocking_git_fetch_limit_exceeded_reason_before_connect,
+    BlockingGitFetchOperationLimits, blocking_git_fetch_limit_exceeded_reason_before_connect,
     build_fetch_options_with_time_and_size_limits_and_optional_shallow,
 };
 use super::git_repository_limits::UnpackedRepositoryTotals;
@@ -182,8 +181,6 @@ pub fn fetch_commit_into_new_bare_temporary_repository(
                     &repository,
                     &tree,
                     url,
-                    Path::new(""),
-                    1,
                     &mut totals,
                     &mut submodule_commits_by_path,
                 )?;
@@ -358,9 +355,7 @@ impl<'a> Origin<'a> {
         return_error_if_git_operation_limits_exceeded()?;
         let mut options =
             build_fetch_options_with_time_and_size_limits_and_optional_shallow(self.url, shallow);
-        let fetched = self.remote.fetch(&[refspec], Some(&mut options), None);
-        add_fetch_received_bytes_to_operation_total(self.remote.stats().received_bytes());
-        fetched
+        self.remote.fetch(&[refspec], Some(&mut options), None)
     }
 }
 

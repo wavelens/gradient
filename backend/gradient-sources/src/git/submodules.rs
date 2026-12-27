@@ -5,12 +5,15 @@
  */
 
 use std::collections::BTreeMap;
+use std::io::Write as _;
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, Result};
 use git2::{Oid, Repository, Tree};
 use gradient_types::RepositoryUrl;
 
+use super::checkout::fetch_commit_by_object_id_from_url_into_repository;
+use super::git_blocking_thread::run_on_threads;
 use super::git_repository_limits::UnpackedRepositoryTotals;
 
 const GITLINK_FILE_MODE: i32 = 0o160000;
@@ -168,34 +171,80 @@ pub(super) fn fetch_submodules_into_repository(
     repository: &Repository,
     tree: &Tree<'_>,
     superproject: &RepositoryUrl,
-    below: &Path,
-    depth: usize,
     totals: &mut UnpackedRepositoryTotals,
     submodule_commits_by_path: &mut BTreeMap<PathBuf, Oid>,
 ) -> Result<()> {
-    for submodule in list_submodules_in_tree(repository, tree, superproject)? {
-        totals.add_submodule(depth)?;
-        let path = below.join(&submodule.path);
-        let commit = match repository.find_commit(submodule.commit) {
-            Ok(commit) => commit,
-            Err(_) => super::checkout::fetch_commit_by_object_id_from_url_into_repository(
-                repository,
-                submodule.url.git_connection_url(),
-                submodule.commit,
-            )
-            .with_context(|| format!("fetch submodule {}", path.display()))?,
-        };
-        let tree = commit.tree().context("read the tree of the submodule")?;
-        fetch_submodules_into_repository(
-            repository,
-            &tree,
-            &submodule.url,
-            &path,
-            depth + 1,
-            totals,
-            submodule_commits_by_path,
-        )?;
-        submodule_commits_by_path.insert(path, submodule.commit);
+    let mut parents = vec![(PathBuf::new(), superproject.clone(), tree.id())];
+    for depth in 1.. {
+        let mut submodules = Vec::new();
+        for (below, url, tree) in parents.drain(..) {
+            let tree = repository.find_tree(tree)?;
+            for submodule in list_submodules_in_tree(repository, &tree, &url)? {
+                totals.add_submodule(depth)?;
+                submodules.push(SubmoduleEntry {
+                    path: below.join(&submodule.path),
+                    ..submodule
+                });
+            }
+        }
+        if submodules.is_empty() {
+            break;
+        }
+
+        let missing: BTreeMap<Oid, &SubmoduleEntry> = submodules
+            .iter()
+            .rev()
+            .filter(|submodule| repository.find_commit(submodule.commit).is_err())
+            .map(|submodule| (submodule.commit, submodule))
+            .collect();
+        let missing: Vec<_> = missing.into_values().collect();
+        let objects_directories = run_on_threads(&missing, {
+            let directory = repository.path().join("submodules");
+            move |submodule| {
+                fetch_submodule_objects(&directory, submodule)
+                    .with_context(|| format!("fetch submodule {}", submodule.path.display()))
+            }
+        })?;
+        add_object_alternates(repository, &objects_directories)?;
+
+        for submodule in submodules {
+            let tree = repository
+                .find_commit(submodule.commit)
+                .context("read the tree of the submodule")?
+                .tree_id();
+            submodule_commits_by_path.insert(submodule.path.clone(), submodule.commit);
+            parents.push((submodule.path, submodule.url, tree));
+        }
+    }
+    Ok(())
+}
+
+fn fetch_submodule_objects(directory: &Path, submodule: &SubmoduleEntry) -> Result<PathBuf> {
+    let directory = directory.join(submodule.commit.to_string());
+    let repository = Repository::init_bare(&directory).context("init the bare repository")?;
+    fetch_commit_by_object_id_from_url_into_repository(
+        &repository,
+        submodule.url.git_connection_url(),
+        submodule.commit,
+    )?;
+    Ok(repository.path().join("objects"))
+}
+
+fn add_object_alternates(repository: &Repository, objects_directories: &[PathBuf]) -> Result<()> {
+    let objects = repository.odb().context("open the Git objects")?;
+    let mut alternates = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(repository.path().join("objects/info/alternates"))
+        .context("open the list of object directories")?;
+    for directory in objects_directories {
+        let directory = directory
+            .to_str()
+            .context("The path of the repository isn't UTF-8.")?;
+        writeln!(alternates, "{directory}").context("write the list of object directories")?;
+        objects
+            .add_disk_alternate(directory)
+            .context("add the objects of the submodule")?;
     }
     Ok(())
 }
