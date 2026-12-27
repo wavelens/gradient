@@ -119,10 +119,13 @@ impl WorkerCaps {
             .cloned()
             .partition(|release| job_ids.contains(&release.job_id));
         let metrics = self.metrics.map(|metrics| {
+            let reserved_job_metrics = WorkerMetricsView {
+                ram_free_mb: None,
+                ..metrics
+            };
             removed
                 .iter()
-                .fold(metrics, |metrics, release| WorkerMetricsView {
-                    ram_free_mb: metrics.ram_free_mb.map(|free| free + release.ram_mb),
+                .fold(reserved_job_metrics, |metrics, release| WorkerMetricsView {
                     ram_reserved_mb: metrics.ram_reserved_mb.saturating_sub(release.ram_mb),
                     running_build_millicores: metrics
                         .running_build_millicores
@@ -251,7 +254,7 @@ mod tests {
         let caps = WorkerCaps {
             metrics: Some(WorkerMetricsView {
                 ram_total_mb: 64_000,
-                ram_free_mb: Some(50_000),
+                ram_free_mb: Some(20_000),
                 ram_reserved_mb: 14_000,
                 running_build_millicores: 5_000,
                 assigned_build_job_count: 2,

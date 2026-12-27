@@ -81,8 +81,11 @@ flowchart LR
     - `WaitingBuild::enough_resources_freed_at` can sum releases from running jobs in order of predicted end time. The waiting build can start after jobs finish and free the needed RAM and cores.
     - Jobs with no end time, or jobs past their end time, can finish at any time. The waiting build needs resources at the later of `short_builds_deadline` and the earliest possible start when no known start exists. Earlier known start times have priority.
     - Short builds that start during a wait have an estimated total time of at most `WAITING_BUILD_DELAY_LIMIT_SECS` (600 seconds). Field `short_job_ids` can hold those job IDs.
-    - Each check can set `short_builds_deadline` to 600 seconds from now while jobs other than short builds block the waiting build. The deadline can remain fixed after only short builds block. Short builds can use reserved resources during long jobs. Short builds can delay the waiting build for a limited time.
-    - Assignment of the build to any worker can end the wait. A lost or draining worker can end the wait too. A refusal by another rule, such as `TransferLimitRule`, can end the wait only from 600 seconds after `short_builds_deadline`.
+    - Each check can set `short_builds_deadline` to 600 seconds from now while reservations of other running jobs block the waiting build. Those jobs with a predicted end before that deadline leave the deadline unchanged. Jobs in `short_job_ids` don't count as other jobs. Reported free RAM doesn't count either. Old reports can still include finished jobs.
+    - `short_builds_deadline` can stay fixed while only short builds block the waiting build. New builds can't use the reserved resources after this deadline. The short builds then finish and free their RAM and cores.
+    - A short build can still run 600 seconds after its expected end. The scheduler can then clear `short_job_ids` and set a new deadline. New short builds can start again and the worker doesn't stay idle. The limit is 2 new deadlines of this kind per wait (`SHORT_BUILD_OVERRUN_ACCEPT_LIMIT_PER_WAIT`). This limit can keep repeated overruns from delaying the waiting build forever.
+    - The reported free RAM can be too low even without blocking jobs. The report can be old, or programs outside of jobs use the RAM. The scheduler can set a new deadline 30 seconds after the old one (`FREE_RAM_REPORT_SETTLE_TIME`).
+    - Assignment of the build to any worker can end the wait. A lost or draining worker can end the wait too. A veto by `RecentRejectionRule` can end the wait at once. A refusal by `TransferLimitRule` can end the wait only from 600 seconds after `short_builds_deadline`.
 
 ## Build Stages
 

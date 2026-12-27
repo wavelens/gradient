@@ -602,6 +602,10 @@ fn measure_one_request_per_worker(
         .map(|i| templates[i % templates.len()].clone())
         .collect();
     if scenario.workers_wait_for_ram {
+        caps.metrics = caps.metrics.map(|metrics| WorkerMetricsView {
+            ram_reserved_mb: 32_000,
+            ..metrics
+        });
         caps.job_end_resources = vec![ExpectedJobRelease {
             job_id: "running".into(),
             ram_mb: 4_000,
