@@ -38,6 +38,7 @@ pub mod run_agent_job;
 pub mod sops;
 #[cfg(feature = "exec")]
 pub mod state;
+#[cfg(feature = "exec")]
 pub mod stop_at_phase;
 #[cfg(feature = "exec")]
 pub mod uploads;

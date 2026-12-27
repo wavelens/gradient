@@ -36,7 +36,7 @@ pub enum GuestChannelCommand {
 }
 
 #[cfg_attr(
-    not(feature = "exec"),
+    all(not(feature = "exec"), not(test)),
     expect(dead_code, reason = "only exec jobs read it")
 )]
 pub struct ExecInbox {
