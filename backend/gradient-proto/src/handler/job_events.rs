@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use gradient_graph::writer::RECORD_ROW_COUNT_RANGE;
-use gradient_scheduler::{ReportedTimeline, Scheduler};
+use gradient_scheduler::{CheckedEvaluationReport, ReportedTimeline, Scheduler};
 use gradient_types::ids::{DispatchedJobId, EvaluationId};
 use gradient_util::shutdown::Shutdown;
 use gradient_util::sync::Mutex;
@@ -33,6 +33,7 @@ use super::inbound::ActiveJobs;
 
 const JOB_EVENT_QUEUE: usize = 64;
 const FINAL_JOB_REPORT_QUEUE: usize = 1024;
+const MAX_CONCURRENT_REPORT_CHECKS: usize = 4;
 const SLOW_JOB_EVENT: Duration = Duration::from_secs(5);
 const REPORT_LANE_WAIT_MS: &str = "proto.report_lane_wait_ms";
 
@@ -40,6 +41,11 @@ pub(super) enum JobEvent {
     Update {
         job_id: String,
         update: JobUpdateKind,
+    },
+    ResultWithDerivationCheck {
+        job_id: String,
+        merged_derivation_count: usize,
+        report_tasks: Vec<JoinHandle<anyhow::Result<Option<CheckedEvaluationReport>>>>,
     },
     ResultRejected {
         job_id: String,
@@ -93,6 +99,7 @@ impl JobEvent {
     fn job_id(&self) -> &str {
         match self {
             JobEvent::Update { job_id, .. }
+            | JobEvent::ResultWithDerivationCheck { job_id, .. }
             | JobEvent::ResultRejected { job_id, .. }
             | JobEvent::Completed { job_id, .. }
             | JobEvent::Failed { job_id, .. }
@@ -112,7 +119,8 @@ impl JobEvent {
             JobEvent::Update {
                 update: JobUpdateKind::EvalResult { .. },
                 ..
-            } => "eval_result",
+            }
+            | JobEvent::ResultWithDerivationCheck { .. } => "eval_result",
             JobEvent::Update {
                 update: JobUpdateKind::Building { .. },
                 ..
@@ -139,6 +147,27 @@ impl JobEvent {
     }
 
     fn absorb(&mut self, other: JobEvent) -> Option<JobEvent> {
+        if let JobEvent::ResultWithDerivationCheck {
+            merged_derivation_count,
+            report_tasks,
+            ..
+        } = self
+        {
+            return match other {
+                JobEvent::ResultWithDerivationCheck {
+                    merged_derivation_count: more_derivations,
+                    report_tasks: more_report_tasks,
+                    ..
+                } if *merged_derivation_count + more_derivations
+                    <= *RECORD_ROW_COUNT_RANGE.end() =>
+                {
+                    *merged_derivation_count += more_derivations;
+                    report_tasks.extend(more_report_tasks);
+                    None
+                }
+                other => Some(other),
+            };
+        }
         let JobEvent::Update {
             job_id,
             update:
@@ -175,6 +204,14 @@ impl JobEvent {
 
 pub(super) trait ApplyJobEvent: Send + Sync + 'static {
     fn apply(&self, event: JobEvent) -> impl Future<Output = ()> + Send;
+
+    fn apply_queued_independent(
+        &self,
+        event: JobEvent,
+        _report_check_limit: &Arc<Semaphore>,
+    ) -> JobEvent {
+        event
+    }
 }
 
 struct QueuedJobReport {
@@ -397,6 +434,12 @@ async fn drain(
     let mut applying: HashMap<tokio::task::Id, String> = HashMap::new();
     let mut tasks: JoinSet<Duration> = JoinSet::new();
     let mut inbound_open = true;
+    let report_check_limit = Arc::new(Semaphore::new(MAX_CONCURRENT_REPORT_CHECKS));
+    let queue_worker_report = |queues: &mut HashMap<String, VecDeque<QueuedJobReport>>,
+                               mut report: QueuedJobReport| {
+        report.job_event = handler.apply_queued_independent(report.job_event, &report_check_limit);
+        push_report(queues, report);
+    };
 
     loop {
         if !inbound_open && tasks.is_empty() {
@@ -412,15 +455,15 @@ async fn drain(
                     finish_apply_task(finished, &peer_id, &queues, &mut applying, rx.len());
                 }
                 if inbound_open {
-                    drain_inbound_reports(&mut rx, &mut queues, &mut inbound_open);
+                    drain_inbound_reports(&mut rx, &mut queues, &mut inbound_open, &queue_worker_report);
                 }
                 start_queued_report_applies(&mut queues, &mut applying, &mut tasks, &handler);
             }
             incoming = rx.recv(), if inbound_open => {
                 match incoming {
                     Some(report) => {
-                        push_report(&mut queues, report);
-                        drain_inbound_reports(&mut rx, &mut queues, &mut inbound_open);
+                        queue_worker_report(&mut queues, report);
+                        drain_inbound_reports(&mut rx, &mut queues, &mut inbound_open, &queue_worker_report);
                         start_queued_report_applies(&mut queues, &mut applying, &mut tasks, &handler);
                     }
                     None => {
@@ -468,10 +511,11 @@ fn drain_inbound_reports(
     rx: &mut mpsc::Receiver<QueuedJobReport>,
     queues: &mut HashMap<String, VecDeque<QueuedJobReport>>,
     inbound_open: &mut bool,
+    queue_worker_report: &impl Fn(&mut HashMap<String, VecDeque<QueuedJobReport>>, QueuedJobReport),
 ) {
     loop {
         match rx.try_recv() {
-            Ok(report) => push_report(queues, report),
+            Ok(report) => queue_worker_report(queues, report),
             Err(mpsc::error::TryRecvError::Empty) => break,
             Err(mpsc::error::TryRecvError::Disconnected) => {
                 *inbound_open = false;
@@ -583,6 +627,15 @@ impl ApplyJobEvent for SchedulerJobEvents {
     async fn apply(&self, event: JobEvent) {
         match event {
             JobEvent::Update { job_id, update } => self.update(job_id, update).await,
+            JobEvent::ResultWithDerivationCheck {
+                job_id,
+                report_tasks,
+                ..
+            } => {
+                if let Err(e) = self.merge_and_save_reports(&job_id, report_tasks).await {
+                    error!(peer_id = %self.peer_id, %job_id, error = %e, "handle_eval_result failed");
+                }
+            }
             JobEvent::ResultRejected { job_id, reason } => {
                 self.scheduler
                     .mark_evaluation_failed_for_refused_message(
@@ -668,9 +721,77 @@ impl ApplyJobEvent for SchedulerJobEvents {
             }
         }
     }
+
+    fn apply_queued_independent(
+        &self,
+        event: JobEvent,
+        report_check_limit: &Arc<Semaphore>,
+    ) -> JobEvent {
+        match event {
+            JobEvent::Update {
+                job_id,
+                update:
+                    JobUpdateKind::EvalResult {
+                        derivations,
+                        warnings,
+                        errors,
+                    },
+            } if derivations
+                .iter()
+                .all(|derivation| derivation.drv_bytes.is_some()) =>
+            {
+                let merged_derivation_count = derivations.len();
+                let (this, limit) = (self.clone(), Arc::clone(report_check_limit));
+                let checked_job_id = job_id.clone();
+                let check = self.scheduler.db.shutdown.spawn(async move {
+                    let _permit = limit.acquire_owned().await?;
+                    this.scheduler
+                        .store_derivation_files(
+                            &this.peer_id,
+                            &checked_job_id,
+                            derivations,
+                            warnings,
+                            errors,
+                        )
+                        .await
+                });
+                JobEvent::ResultWithDerivationCheck {
+                    job_id,
+                    merged_derivation_count,
+                    report_tasks: vec![check],
+                }
+            }
+            event => event,
+        }
+    }
 }
 
 impl SchedulerJobEvents {
+    async fn merge_and_save_reports(
+        &self,
+        job_id: &str,
+        report_tasks: Vec<JoinHandle<anyhow::Result<Option<CheckedEvaluationReport>>>>,
+    ) -> anyhow::Result<()> {
+        let mut merged: Option<CheckedEvaluationReport> = None;
+        for task in report_tasks {
+            let Some(checked) = task.await?? else {
+                continue;
+            };
+            match &mut merged {
+                Some(earlier) => earlier.merge_later(checked),
+                None => merged = Some(checked),
+            }
+        }
+        match merged {
+            Some(checked) => {
+                self.scheduler
+                    .save_checked_report(&self.peer_id, job_id, checked)
+                    .await
+            }
+            None => Ok(()),
+        }
+    }
+
     async fn update(&self, job_id: String, update: JobUpdateKind) {
         use gradient_entity::evaluation::EvaluationStatus;
 
@@ -1204,6 +1325,79 @@ mod tests {
         let order = drained(vec![eval_result("j", half), eval_result("j", half)]).await;
 
         assert_eq!(order, [format!("j:{half}"), format!("j:{half}")]);
+    }
+
+    #[derive(Clone)]
+    struct ResultCheckRecorder {
+        checks: UnboundedSender<usize>,
+        applied: UnboundedSender<(usize, usize)>,
+        gate: Arc<Notify>,
+    }
+
+    impl ApplyJobEvent for ResultCheckRecorder {
+        async fn apply(&self, event: JobEvent) {
+            if let JobEvent::ResultWithDerivationCheck {
+                merged_derivation_count,
+                report_tasks,
+                ..
+            } = event
+            {
+                self.gate.notified().await;
+                let _ = self
+                    .applied
+                    .send((merged_derivation_count, report_tasks.len()));
+            }
+        }
+
+        fn apply_queued_independent(
+            &self,
+            event: JobEvent,
+            _report_check_limit: &Arc<Semaphore>,
+        ) -> JobEvent {
+            let JobEvent::Update {
+                job_id,
+                update: JobUpdateKind::EvalResult { derivations, .. },
+            } = event
+            else {
+                return event;
+            };
+            let _ = self.checks.send(derivations.len());
+            JobEvent::ResultWithDerivationCheck {
+                job_id,
+                merged_derivation_count: derivations.len(),
+                report_tasks: vec![Shutdown::new().spawn(async { Ok(None) })],
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn queued_results_are_checked_while_an_earlier_one_is_still_applying() {
+        let (checks, mut checks_rx) = mpsc::unbounded_channel();
+        let (applied, mut applied_rx) = mpsc::unbounded_channel();
+        let gate = Arc::new(Notify::new());
+        let mut events = JobEvents::spawn(
+            &Shutdown::new(),
+            "w1",
+            ResultCheckRecorder {
+                checks,
+                applied,
+                gate: Arc::clone(&gate),
+            },
+        );
+        for derivations in [1, 2, 3] {
+            events.push(eval_result("j", derivations)).await;
+            let checked = tokio::time::timeout(Duration::from_secs(1), checks_rx.recv())
+                .await
+                .expect("the check starts before the first result is applied");
+            assert_eq!(checked, Some(derivations));
+        }
+        assert!(applied_rx.try_recv().is_err());
+
+        gate.notify_one();
+        assert_eq!(applied_rx.recv().await, Some((1, 1)));
+        gate.notify_one();
+        assert_eq!(applied_rx.recv().await, Some((5, 2)));
+        events.finish().await;
     }
 
     #[derive(Clone)]

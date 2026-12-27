@@ -8,7 +8,7 @@ mod abort;
 mod assignment;
 pub(crate) mod build_status;
 mod cluster;
-mod eval_status;
+pub(crate) mod eval_status;
 mod exec_keep_vm;
 pub(crate) mod exec_status;
 mod exec_stop_at_phase;

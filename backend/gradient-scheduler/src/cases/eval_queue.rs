@@ -3253,6 +3253,54 @@ async fn an_inline_drv_batch_is_recorded_without_an_upload() {
 }
 
 #[tokio::test]
+async fn a_report_checked_ahead_changes_the_evaluation_only_at_its_save() {
+    let e1 = EvaluationId::now_v7();
+    let case = SchedulerCase::start(shape().evalq(e1).worker_registration(W1)).await;
+    let key = evaluating_derivations_on(&case, W1, e1).await;
+    let (first, second) = (drv_file(A, A_OUT), drv_file(B, B_OUT));
+    let (first, mismatching) = (
+        with_inline_bytes(&first, &first.text),
+        with_inline_bytes(&second, b"Derive([])"),
+    );
+    let (_, first_hash) = base_and_hash(&first);
+
+    let mut checked = Vec::new();
+    for report in [first, mismatching] {
+        checked.push(
+            case.scheduler
+                .store_derivation_files(W1, &key, vec![report], Vec::new(), Vec::new())
+                .await
+                .unwrap()
+                .expect("W1 runs the evaluation job"),
+        );
+    }
+    assert_eq!(
+        case.evaluation(e1).await.status,
+        EvaluationStatus::EvaluatingDerivation
+    );
+    assert!(case.cached_path(&first_hash).await.is_none());
+
+    let mismatching = checked.pop().unwrap();
+    case.scheduler
+        .save_checked_report(W1, &key, checked.pop().unwrap())
+        .await
+        .unwrap();
+    assert!(case.cached_path(&first_hash).await.is_some());
+    assert_eq!(
+        case.evaluation(e1).await.status,
+        EvaluationStatus::EvaluatingDerivation
+    );
+
+    case.scheduler
+        .save_checked_report(W1, &key, mismatching)
+        .await
+        .unwrap();
+    assert_eq!(case.evaluation(e1).await.status, EvaluationStatus::Failed);
+
+    case.finish().await;
+}
+
+#[tokio::test]
 async fn an_inline_drv_is_stored_with_a_server_computed_store_path() {
     let e1 = EvaluationId::now_v7();
     let case = SchedulerCase::start(shape().evalq(e1).worker_registration(W1)).await;

@@ -45,6 +45,27 @@ use crate::jobs::{PendingEvalJob, PendingJob};
 
 const MAX_CONCURRENT_DERIVATION_FILES: usize = 16;
 
+pub struct CheckedEvaluationReport {
+    check_result: Result<(Vec<EvaluationBatchDerivation>, Vec<NarCommit>), String>,
+    warnings: Vec<String>,
+    errors: Vec<String>,
+}
+
+impl CheckedEvaluationReport {
+    pub fn merge_later(&mut self, later: Self) {
+        self.warnings.extend(later.warnings);
+        self.errors.extend(later.errors);
+        match (&mut self.check_result, later.check_result) {
+            (Ok((derivations, commits)), Ok((later_derivations, later_commits))) => {
+                derivations.extend(later_derivations);
+                commits.extend(later_commits);
+            }
+            (Ok(_), Err(message)) => self.check_result = Err(message),
+            (Err(_), _) => {}
+        }
+    }
+}
+
 enum InlineCommitSource {
     Existing(CachedPathId),
     Compressed {
@@ -117,6 +138,11 @@ fn verify_and_compress_drv_bytes(
         ca,
         source,
     ))
+}
+
+fn unmapped_store_paths_message(project: ProjectId, error: &impl std::fmt::Display) -> String {
+    warn!(%project, %error, "The scheduler can't map the store path for a project. The evaluation can't finish.");
+    "Evaluation can't continue because the server can't map this project's store paths.".to_owned()
 }
 
 fn not_uploaded_or_mismatching(path: &str) -> String {
@@ -354,6 +380,20 @@ impl Scheduler {
         warnings: Vec<String>,
         errors: Vec<String>,
     ) -> Result<()> {
+        let Some(checked) = self
+            .store_derivation_files(worker_id, job_id, derivations, warnings, errors)
+            .await?
+        else {
+            return Ok(());
+        };
+        self.save_checked_report(worker_id, job_id, checked).await
+    }
+
+    async fn find_reported_eval_job(
+        &self,
+        worker_id: &str,
+        job_id: &str,
+    ) -> Result<Option<(PendingEvalJob, DispatchedJobId)>> {
         let found = self
             .get_job_and_assignment_id_for_reporting_worker(worker_id, job_id, "evaluation result")
             .await
@@ -361,42 +401,77 @@ impl Scheduler {
                 self.shards_taken_after_drop
                     .record_dropped_result(worker_id, job_id);
             })?;
-        let (job, assignment_id) = match found {
-            Some((PendingJob::Eval(j), assignment_id)) => (j, assignment_id),
+        match found {
+            Some((PendingJob::Eval(job), assignment_id)) => Ok(Some((job, assignment_id))),
             Some(_) => anyhow::bail!("job {} is not an eval job", job_id),
-            None => return Ok(()),
+            None => Ok(None),
+        }
+    }
+
+    #[tracing::instrument(level = "debug", skip_all, fields(%job_id, derivations = derivations.len()))]
+    pub async fn store_derivation_files(
+        &self,
+        worker_id: &str,
+        job_id: &str,
+        derivations: Vec<DiscoveredDerivation>,
+        warnings: Vec<String>,
+        errors: Vec<String>,
+    ) -> Result<Option<CheckedEvaluationReport>> {
+        let Some((job, assignment_id)) = self.find_reported_eval_job(worker_id, job_id).await?
+        else {
+            return Ok(None);
+        };
+        let check_result = match self.db.project_mapper(job.project_id).await {
+            Ok(mapper) => self
+                .verify_and_store_evaluation_batch_derivations(
+                    worker_id,
+                    assignment_id,
+                    job.project_id,
+                    &mapper,
+                    derivations,
+                )
+                .await
+                .map_err(|message| mapper.rewrite_stored_store_paths_in_text_to_outbound(&message)),
+            Err(error) => Err(unmapped_store_paths_message(job.project_id, &error)),
+        };
+        Ok(Some(CheckedEvaluationReport {
+            check_result,
+            warnings,
+            errors,
+        }))
+    }
+
+    #[tracing::instrument(level = "debug", skip_all, fields(%job_id))]
+    pub async fn save_checked_report(
+        &self,
+        worker_id: &str,
+        job_id: &str,
+        checked: CheckedEvaluationReport,
+    ) -> Result<()> {
+        let Some((job, _)) = self.find_reported_eval_job(worker_id, job_id).await? else {
+            return Ok(());
+        };
+        let CheckedEvaluationReport {
+            check_result,
+            warnings,
+            errors,
+        } = checked;
+        let (mut derivations, inline_drv_nar_commits) = match check_result {
+            Ok(checked) => checked,
+            Err(message) => {
+                self.mark_evaluation_failed_with_message(job.evaluation_id, &message)
+                    .await;
+                return Ok(());
+            }
         };
 
         let project = job.project_id;
         let mapper = match self.db.project_mapper(project).await {
             Ok(mapper) => mapper,
             Err(error) => {
-                warn!(%project, %error, "The scheduler can't map the store path for a project. The evaluation can't finish.");
-                self.mark_evaluation_failed_with_message(
-                    job.evaluation_id,
-                    "Evaluation can't continue because the server can't map this project's store paths.",
-                )
-                .await;
-                return Ok(());
-            }
-        };
-        let verified = self
-            .verify_and_store_evaluation_batch_derivations(
-                worker_id,
-                assignment_id,
-                project,
-                &mapper,
-                derivations,
-            )
-            .await;
-        let (mut derivations, inline_drv_nar_commits) = match verified {
-            Ok(verified) => verified,
-            Err(message) => {
-                self.mark_evaluation_failed_with_message(
-                    job.evaluation_id,
-                    &mapper.rewrite_stored_store_paths_in_text_to_outbound(&message),
-                )
-                .await;
+                let message = unmapped_store_paths_message(project, &error);
+                self.mark_evaluation_failed_with_message(job.evaluation_id, &message)
+                    .await;
                 return Ok(());
             }
         };
