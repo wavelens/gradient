@@ -499,6 +499,10 @@ impl MessageLoopState {
                     debug!(%job_id, "InputsCommitted for a job that waits for no inputs; dropped");
                 }
             }
+            msg @ (ServerMessage::WorkerDecision { .. }
+            | ServerMessage::QueuedAndRunningWork { .. }) => {
+                debug!(variant = msg.variant_name(), "message for a proxy; ignored");
+            }
             ServerMessage::Error { code, message } => {
                 error!(code, %message, "protocol error from server");
             }

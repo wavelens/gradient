@@ -5,9 +5,12 @@
  */
 
 use std::borrow::Cow;
+use std::iter::Sum;
+use std::ops::AddAssign;
 
 use crate::codec::{Proto, impl_proto_for_shared_enum, impl_proto_for_shared_struct};
 use crate::messages::JOB_COMPUTE_SINCE;
+use gradient_secret::SecretString;
 use serde::{Deserialize as SerdeDeserialize, Serialize as SerdeSerialize};
 
 pub use gradient_api_types::{BuildProduct, GradientCapabilities, HashAlgorithm};
@@ -126,6 +129,59 @@ pub struct FlakeInputSourceWire {
 }
 
 pub const NIX_CHANNELS_SINCE: u16 = 71;
+
+#[derive(Proto, SerdeSerialize, SerdeDeserialize, Debug, Clone, Default, PartialEq)]
+#[serde(default)]
+pub struct VmKind {
+    pub architectures: Vec<String>,
+    pub system_features: Vec<String>,
+    pub capabilities: GradientCapabilities,
+    pub cores: u32,
+    pub ram_mb: u64,
+    pub slots: u32,
+    pub exec: Option<ExecInventory>,
+}
+
+#[derive(Proto, Debug, Clone, PartialEq)]
+pub struct WorkerListEntry {
+    pub worker_id: String,
+    pub display_name: String,
+    pub wants_signin: bool,
+}
+
+#[derive(Proto, Debug, Clone, PartialEq)]
+pub enum WorkerAnswer {
+    Accepted { sign_in_token: Option<SecretString> },
+    Refused { reason: String },
+}
+
+#[derive(Proto, SerdeSerialize, SerdeDeserialize, Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct JobTotals {
+    pub jobs: u32,
+    pub exec_jobs: u32,
+    pub core_seconds: u64,
+    pub millicores: u64,
+    pub ram_mb: u64,
+}
+
+impl AddAssign for JobTotals {
+    fn add_assign(&mut self, other: Self) {
+        self.jobs = self.jobs.saturating_add(other.jobs);
+        self.exec_jobs = self.exec_jobs.saturating_add(other.exec_jobs);
+        self.core_seconds = self.core_seconds.saturating_add(other.core_seconds);
+        self.millicores = self.millicores.saturating_add(other.millicores);
+        self.ram_mb = self.ram_mb.saturating_add(other.ram_mb);
+    }
+}
+
+impl Sum for JobTotals {
+    fn sum<I: Iterator<Item = Self>>(totals: I) -> Self {
+        totals.fold(Self::default(), |mut sum, next| {
+            sum += next;
+            sum
+        })
+    }
+}
 
 #[derive(Proto, Debug, Clone, PartialEq)]
 pub struct FlakeJob {
@@ -1156,7 +1212,7 @@ pub enum BuildFailureKind {
 mod tests {
     use super::{
         CachedPath, EvalCachePullOutcome, GrantTarget, JobPhase, PresignedMultipart, SegmentFetch,
-        SegmentSource,
+        SegmentSource, VmKind,
     };
 
     #[test]
@@ -1210,5 +1266,21 @@ mod tests {
         for phase in JobPhase::ALL {
             assert_eq!(JobPhase::from_i16(phase.as_i16()), Some(phase));
         }
+    }
+
+    #[test]
+    fn a_stored_vm_kind_without_the_newer_fields_is_read() {
+        let stored = r#"{"architectures":["x86_64-linux"],"slots":2,"removed_field":1}"#;
+
+        let kind: VmKind = serde_json::from_str(stored).expect("the VM kind is read");
+
+        assert_eq!(
+            kind,
+            VmKind {
+                architectures: vec!["x86_64-linux".into()],
+                slots: 2,
+                ..VmKind::default()
+            }
+        );
     }
 }

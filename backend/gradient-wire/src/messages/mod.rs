@@ -30,6 +30,7 @@ pub use crate::types::{
     ExecJob, ExecLimits, ExecRequirement, ExecSpec, JobContext, Phase, RepositoryCommit, SopsFile,
     exec_image_attr,
 };
+pub use crate::types::{JobTotals, VmKind, WorkerAnswer, WorkerListEntry};
 pub use client::ClientMessage;
 pub use server::{FailedPeer, ServerMessage};
 
@@ -73,6 +74,8 @@ pub const STOP_JOB_AT_PHASE_END_SINCE: u16 = 76;
 pub const HIDE_OTHER_EVAL_STORE_PATHS_SINCE: u16 = 78;
 
 pub const JOB_COMPUTE_SINCE: u16 = 78;
+
+pub const JOB_PROXY_WORKERS_TOTALS_SINCE: u16 = 79;
 
 pub const MAX_PROTO_BATCH_BYTES: usize = 4 * 1024 * 1024;
 
