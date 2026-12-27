@@ -48,6 +48,8 @@ const MAX_STDERR_LINES: usize = 20;
 
 const EXIT_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 
+pub(super) const MAX_WORKER_AGE: Duration = Duration::from_secs(60 * 60);
+
 #[derive(Debug)]
 pub(super) struct SpawnConfig {
     pub(super) cache_dir: String,
@@ -432,10 +434,14 @@ impl EvalWorker {
         !self.served
     }
 
-    pub(super) fn drv_folder_needs_replacement(&self) -> bool {
-        self.derivation_folder
-            .as_ref()
-            .is_some_and(|folder| folder.0.needs_replacement())
+    pub(super) fn needs_shutdown(&self, max_rss: u64) -> bool {
+        self.has_failed_import_or_fetch
+            || self.started_at.elapsed() >= MAX_WORKER_AGE
+            || self
+                .derivation_folder
+                .as_ref()
+                .is_some_and(|folder| folder.0.needs_replacement())
+            || self.rss_bytes() > max_rss
     }
 
     async fn send(&mut self, req: &EvalRequest) -> Result<()> {

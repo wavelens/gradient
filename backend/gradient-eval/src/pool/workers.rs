@@ -27,8 +27,6 @@ const PRESSURE_BACKOFF: Duration = Duration::from_millis(200);
 
 const START_RETRY_PAUSES: [Duration; 2] = [Duration::from_secs(1), Duration::from_secs(5)];
 
-const MAX_WORKER_AGE: Duration = Duration::from_secs(60 * 60);
-
 const IDLE_WORKER_LIFETIME: Duration = Duration::from_secs(5 * 60);
 
 #[derive(Debug)]
@@ -113,10 +111,17 @@ impl EvalWorkerPool {
 
         let in_use = self.wait_for_start().await;
         let worker = loop {
-            let candidate = {
+            let (evaluators_to_shutdown, candidate) = {
                 let mut idle = lock(&self.idle);
-                leanest(&idle).map(|at| idle.swap_remove(at))
+                let evaluators_to_shutdown: Vec<EvalWorker> = idle
+                    .extract_if(.., |worker| worker.needs_shutdown(self.max_rss))
+                    .collect();
+                let candidate = leanest(&idle).map(|at| idle.swap_remove(at));
+                (evaluators_to_shutdown, candidate)
             };
+            for worker in evaluators_to_shutdown {
+                tokio::runtime::Handle::current().spawn(worker.shutdown());
+            }
             match candidate {
                 Some(mut w) => {
                     let pid = w.pid();
@@ -308,11 +313,7 @@ impl Drop for PooledEvalWorker {
         };
 
         let healthy = self.healthy && !worker.in_flight();
-        let ends = self.shutting_down.load(Ordering::SeqCst)
-            || worker.has_failed_import_or_fetch
-            || worker.started_at.elapsed() >= MAX_WORKER_AGE
-            || worker.drv_folder_needs_replacement()
-            || worker.rss_bytes() > self.max_rss;
+        let ends = self.shutting_down.load(Ordering::SeqCst) || worker.needs_shutdown(self.max_rss);
         match dispose(ends, healthy) {
             Disposition::GracefulShutdown => {
                 if let Ok(handle) = tokio::runtime::Handle::try_current() {
@@ -431,6 +432,7 @@ pub(super) mod tests {
 
     use super::super::derivation_folder::EvaluatorDerivationFolder;
     use super::super::derivation_folder::tests::{RecordingGcRoots, wait_until_folder_gone};
+    use super::super::transport::MAX_WORKER_AGE;
     use super::*;
     use crate::ipc::placeholder_repo_eval_target;
     use std::time::Duration;
@@ -501,16 +503,16 @@ pub(super) mod tests {
         let pool = pool(1, MemoryGuard::None);
         let expired = expired_folder();
         *lock(pool.new_evaluator_folder.as_ref().unwrap()) = Arc::downgrade(&expired);
-        let mut old = fake_worker();
+        pool.push_for_test(fake_worker());
+        let mut old = pool.acquire().await.expect("acquire");
         old.derivation_folder = Some(EvaluatorDerivationFolder(Arc::clone(&expired)));
-        pool.push_for_test(old);
 
         let next = pool.pending_evaluator_folder().unwrap();
         assert!(!Arc::ptr_eq(&next, &expired));
         let mut new = fake_worker();
         new.derivation_folder = Some(EvaluatorDerivationFolder(next));
 
-        drop(pool.acquire().await.expect("acquire"));
+        drop(old);
         assert_eq!(pool.idle_count(), 0);
 
         pool.push_for_test(new);
@@ -519,21 +521,28 @@ pub(super) mod tests {
     }
 
     #[tokio::test]
-    async fn a_folder_closed_after_a_failed_evaluation_is_replaced() {
+    async fn failed_evaluation_retry_uses_new_folder_and_removes_old_idle_evaluator() {
         let pool = pool(1, MemoryGuard::None);
+        let push_evaluator = |folder: &Arc<PendingDerivationFolder>| {
+            let mut worker = fake_worker();
+            worker.derivation_folder = Some(EvaluatorDerivationFolder(Arc::clone(folder)));
+            pool.push_for_test(worker);
+        };
         let failed = pool.pending_evaluator_folder().unwrap();
-        let mut worker = fake_worker();
-        worker.derivation_folder = Some(EvaluatorDerivationFolder(Arc::clone(&failed)));
-        pool.push_for_test(worker);
-
+        push_evaluator(&failed);
+        push_evaluator(&failed);
         failed.close_to_new_evaluations();
+        let new = pool.pending_evaluator_folder().unwrap();
+        push_evaluator(&new);
 
-        assert!(!Arc::ptr_eq(
-            &failed,
-            &pool.pending_evaluator_folder().unwrap()
-        ));
-        drop(pool.acquire().await.expect("acquire"));
+        let retry = pool.acquire().await.expect("acquire");
+
+        let folder = &retry.derivation_folder.as_ref().unwrap().0;
+        assert!(Arc::ptr_eq(folder, &new), "the retry got the closed folder");
         assert_eq!(pool.idle_count(), 0);
+        let failed_path = failed.path().to_owned();
+        drop(failed);
+        wait_until_folder_gone(&failed_path).await;
     }
 
     #[tokio::test]
@@ -653,11 +662,11 @@ pub(super) mod tests {
     #[tokio::test]
     async fn a_worker_past_its_maximum_age_is_not_reused() {
         let pool = pool(1, MemoryGuard::None);
-        let mut old = fake_worker();
-        old.started_at = Instant::now().checked_sub(MAX_WORKER_AGE).unwrap();
-        pool.push_for_test(old);
+        pool.push_for_test(fake_worker());
 
-        drop(pool.acquire().await.expect("acquire"));
+        let mut old = pool.acquire().await.expect("acquire");
+        old.started_at = Instant::now().checked_sub(MAX_WORKER_AGE).unwrap();
+        drop(old);
 
         assert_eq!(pool.idle_count(), 0);
     }
@@ -665,11 +674,11 @@ pub(super) mod tests {
     #[tokio::test]
     async fn a_worker_with_a_failed_import_or_fetch_is_not_reused() {
         let pool = pool(1, MemoryGuard::None);
-        let mut failed = fake_worker();
-        failed.has_failed_import_or_fetch = true;
-        pool.push_for_test(failed);
+        pool.push_for_test(fake_worker());
 
-        drop(pool.acquire().await.expect("acquire"));
+        let mut failed = pool.acquire().await.expect("acquire");
+        failed.has_failed_import_or_fetch = true;
+        drop(failed);
 
         assert_eq!(pool.idle_count(), 0);
     }
