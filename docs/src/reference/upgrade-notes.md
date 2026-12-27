@@ -50,7 +50,8 @@ The sections for each release cover only the work that admins do after an upgrad
 
 ### Transfer Costs in the Build Score
 
-- The option `scheduler.storageBacklogSecs` no longer sets a limit on due transfers. Builds with large transfers lose 1 point per second of due transfers instead of waiting. Several large transfers can run at the same time. The value is now the time around the expected upload of a build in which other uploads count. See [Storage Backlog](scheduler-policies.md#storage-backlog).
+- This release removed option `scheduler.storageBacklogSecs`. NixOS hosts that still set this option hit an error at evaluation time. Servers that don't use the NixOS module ignore `GRADIENT_SCHEDULER_STORAGE_BACKLOG_SECS`. Remove both from the configuration.
+- Builds with a large transfer now wait while too many other large transfers are due. Each second of storage time for those transfers also costs 1 point. The builds on the critical path never wait for transfers. See [Transfer Limits](scheduler-policies.md#transfer-limits).
 - Full transfer slots no longer lower the score of a build. The server can still limit the uploads at the same time with `upload.concurrency` and `upload.bytesBudget`.
 
 ### Worker Settings Check

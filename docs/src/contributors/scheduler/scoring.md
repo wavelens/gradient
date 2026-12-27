@@ -37,9 +37,9 @@ flowchart LR
 | Context | Fields | Filled by |
 |---|---|---|
 | `JobContext` | `ScoredJob` (kind, architecture, `prefer_local_build`, `is_fixed_output`, `pname`, closure size, history), `missing_count`, `missing_nar_size`, `missing_download_size`, `outputs_present`, `substitute_outputs`, `dependency_count`, `queued_at`, `ready_at`, `project_work_share`, `prioritized`, `build_request`, `ifd`, `rescore_count`, `now` | `JobTracker::score_candidates` in `gradient-scheduler/src/jobs.rs` |
-| `WorkerContext` | `architectures`, `system_features`, `fetches_flakes`, `metrics`, `rejected_job_ids` | `worker_context_of` from the worker's `WorkerCaps`, `rejected_job_ids` from `JobTracker::rejected_job_ids` |
+| `WorkerContext` | `architectures`, `system_features`, `fetches_flakes`, `metrics`, `rejected_job_ids`, `waiting_build_id` | `worker_context_of` from the worker's `WorkerCaps`, `rejected_job_ids` from `JobTracker::rejected_job_ids`, `waiting_build_id` from `JobTracker::recheck_waiting_build` |
 | `WorkerMetricsView` | `cpu_count`, `cpu_core_score`, `ram_total_mb`, `ram_free_mb`, `cpu_usage_pct`, `disk_speed_mbps`, `upload_speed_mbps`, `download_speed_mbps`, `running_builds`, `ram_reserved_mb`, `ram_reserved_unused_mb`, `ram_reserved_for_waiting_build_mb`, `waiting_build_resources_free_seconds`, `waiting_build_reserved_millicores` | `WorkerCapabilities` (static), the 10 s `WorkerMetrics` heartbeat, the build stages, the assigned jobs and the waiting build (live) |
-| `InstanceContext` | 13 `Windowed` averages, `active_builds`, `pending_builds`, `total_workers`, `idle_workers`, `cpu_core_score_mean`, `compression_ratio`, `storage_download_rate_mbps`, `storage_upload_rate_mbps`, `input_download_costs_by_bytes`, `output_upload_costs`, `substitute_transfer_costs_by_bytes`, `downloads_in_flight`, `uploads_in_flight`, `concurrent_upload_window_secs`, `storage_backlog` | `instance_metrics_pass`, see below. The two in-flight counts and `storage_backlog` come from the build stages at assignment time |
+| `InstanceContext` | 13 `Windowed` averages, `active_builds`, `pending_builds`, `total_workers`, `idle_workers`, `cpu_core_score_mean`, `compression_ratio`, `storage_download_rate_mbps`, `storage_upload_rate_mbps`, `input_download_costs_by_bytes`, `output_upload_costs`, `substitute_transfer_costs_by_bytes`, `upload_concurrency`, `max_concurrent_nar_downloads`, `storage_backlog` | `instance_metrics_pass`, see below. `storage_backlog` comes from the build stages at assignment time |
 
 - `missing_count`, `missing_nar_size`, `missing_download_size` and `outputs_present` are per worker. The server can compare the inputs and outputs of each job against the store summary for that worker (see [Store Summary](../proto/capabilities-and-dispatch.md#store-summary)). The server can count every input as missing and every output as absent for a worker with no summary.
 - `collect_missing_paths` can walk from the direct inputs over all references. The search stops at each path in the worker's store, because a stored path always has its references beside it. Three totals come from that walk: paths, NAR bytes and compressed bytes.
@@ -94,33 +94,37 @@ A build job passes through `Prefetch`, `Build` and `Upload`. On each entry into 
 | Count | Meaning |
 |---|---|
 | `running_builds` | Jobs of this worker in `Build` |
-| `downloads_in_flight` | Jobs of every worker in `Prefetch`, presigned downloads included |
-| `uploads_in_flight` | Jobs of every worker in `Upload`, jobs waiting for their grant included |
 
-A released job drops out of these counts together with its slot.
+A released job drops out of this count together with its slot.
 
-`SchedulerCore::storage_backlog` in `actor.rs` can fill `InstanceContext::storage_backlog` before each assignment round. `TransferLimitRule::score` can read the result.
+`SchedulerCore::refresh_instance_context` in `actor.rs` can fill `InstanceContext::storage_backlog` before each assignment round and after each assignment. `TransferLimitRule` can read the result.
 
 | Field | Meaning |
 |---|---|
-| `concurrent_upload_window_secs` | `scheduler.storageBacklogSecs`, copied by the instance metrics pass. `0` switches the backlog off |
+| `upload_concurrency` | `upload.concurrency`, copied by the instance metrics pass |
+| `max_concurrent_nar_downloads` | `nar.maxConcurrentDownloads`, copied by the instance metrics pass |
 | `storage_backlog.download_secs` | Missing NAR bytes over 1 MiB of build jobs with no stage or in `Prefetch`, over `storage_download_rate_mbps`. Substitutions and jobs with `outputs_present` stay out |
-| `storage_backlog.expected_uploads` | `ExpectedUpload { starts_in_secs, compressed_bytes }` per build job with an expected upload over 1 MiB, sorted by `starts_in_secs`. Not serialized |
-| `storage_backlog.upload_secs` | Uploads of `expected_uploads` with `starts_in_secs <= window`, over `storage_upload_rate_mbps`. Only for the decision record and the metric |
+| `storage_backlog.expected_downloads` | Build jobs that count in `storage_backlog.download_secs` and are not a chain step |
+| `storage_backlog.expected_uploads` | One entry per build job expected to upload over 1 MiB, no serialization. Fields `starts_in_secs`, `compressed_bytes`, `is_chain_step`. List in `starts_in_secs` order |
+| `storage_backlog.upload_secs` | Uploads of `expected_uploads` with `starts_in_secs <= UPLOAD_TIME_MARGIN_SECS`, over `storage_upload_rate_mbps`. Only for the decision record and the metric |
 
 - `upload_expected_at` is the assignment time plus `download_secs + path_secs + build_secs` of the winning `TimeEstimate`. Jobs taken over after a reconnect have no value and enter the list only in `Upload`.
-- `starts_in_secs` = `0` for jobs in `Upload` and for jobs with an `upload_expected_at` at most `window` seconds in the past. All later jobs have `upload_expected_at - now`. Jobs with an earlier `upload_expected_at` don't count.
+- `starts_in_secs` = `0` for jobs in `Upload` and for jobs with an `upload_expected_at` at most `UPLOAD_TIME_MARGIN_SECS` in the past. All later jobs have `upload_expected_at - now`. Jobs with an earlier `upload_expected_at` don't count.
 - `expected_upload_bytes` = `output_nar_bytes * compressed_per_output_byte`. `compression_ratio` can replace missing `compressed_per_output_byte`.
     - `BUILD_SAMPLES_SINCE` can read the ratio of each earlier build from `cached_path.file_size`. The estimate can retain the median of builds for the same package.
     - `uncached_output_compression_ratio` in `loops/build.rs` can set the ratio of substitutions from `derivation_output.file_size`. Outputs that are already stored count as 0 bytes.
 - Directions without a learned rate get only 0 seconds.
-- `t_u` is the `secs_until_upload` of the candidate. `upload_bytes_starting_near(t_u, window)` can sum the uploads with `|starts_in_secs - t_u| <= window`.
-- Build job score = `-min(due_downloads + due_uploads, MAX_TRANSFER_PENALTY)` at 1 point per second.
+- `t_u` is the `secs_until_upload` of the candidate. `uploads_starting_near(t_u)` can return the uploads with `|starts_in_secs - t_u| <= UPLOAD_TIME_MARGIN_SECS` (120 seconds).
+- `TransferLimitRule::veto` can reject a build job in two cases. `waited` is the number of full `HELD_BUILD_EXTRA_TRANSFER_WAIT_SECS` periods (600 seconds) since `ready_at`.
+    - Uploads: the upload of the job itself is over 1 MiB or has an unknown size. The number of `uploads_starting_near(t_u)` entries that aren't chain steps is at least `upload_concurrency.div_ceil(2) + waited`. The storage needs more than 120 seconds for these entries.
+    - Download: the size of the missing input is over 1 MiB and `expected_downloads >= max_concurrent_nar_downloads + waited`. Workers can fetch large files directly from S3. These downloads don't use download slots of the server. Other rules don't limit them across builds.
+- Build job score = `-max(min(due_downloads + due_uploads, MAX_TRANSFER_PENALTY) - seconds_since_ready, 0)` at 1 point per second.
     - `due_downloads` = `storage_backlog.download_secs` for a missing input size over 1 MiB, else 0. Substitutions get 0. Jobs with `outputs_present` get 0 too.
-    - `due_uploads` = `upload_bytes_starting_near(t_u, window)` seconds for the job's own uploads over 1 MiB or with an unknown size, otherwise 0.
-- No veto is part of this rule. Jobs with `prioritized`, `build_request` or `ifd` get the same cost.
+    - `due_uploads` = `upload_storage_secs(uploads_starting_near(t_u))` for the job's own uploads over 1 MiB or with an unknown size, otherwise 0.
+- This rule gives neither cost nor veto to the chain step (`ChainRank::is_chain_step`) and to jobs in `WorkerContext::waiting_build_id`. Those builds hold a RAM reservation on a worker. A veto ends that reservation.
+- Jobs with `prioritized`, `build_request` or `ifd` get the same cost and the same limits.
 - Upload acceptance on the server can limit storage bandwidth with `upload.concurrency` and `upload.bytesBudget`. Reservations keep build RAM until the end of the upload.
-- `builds_held_by_transfer_limit` can count builds with no veto and a total below `ASSIGN_FLOOR` that reach the floor without this rule.
+- `builds_held_by_transfer_limit` can count the builds that only this rule blocks. Other rules don't reject those builds and the total without this rule's cost is at least `ASSIGN_FLOOR`.
 - Limit: running transfers stay in the sum with their full size until the end.
 - Limit: builds without an output size estimate add 0 to the due uploads.
 

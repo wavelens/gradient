@@ -37,7 +37,7 @@ The scheduler can assign the build to the idle worker with the highest score for
 | `QosRule` | Bonus, 5000, 3000 and 3000 | Put prioritized jobs above all others. Jobs of a build request ([`gradient build`](../guides/build-before-push.md) or [SSH](../guides/build-remotely.md)) receive another 3000. Builds of an imported derivation and their unfinished dependencies also receive 3000 while evaluations wait on the import. Both bonuses sit 1000 above the maximum of `CriticalPathRule` and outrank every build chain |
 | `RecentRejectionRule` | Veto | The worker that rejected a build or evaluation doesn't receive it again for 30 minutes. The hold applies only when another connected worker that hasn't rejected the job can run that job |
 | `ReserveFetchWorkersRule` | Penalty, up to 300 | Keep workers with `network` free for flake fetches while capacity run short |
-| `TransferLimitRule` | Penalty, up to 4000 | Subtract the seconds that transfers of other builds need from the score of a build with a large transfer, see [Transfer Limits](#transfer-limits) |
+| `TransferLimitRule` | Penalty, up to 4000 and veto | Hold a build with a large transfer while too many other large transfers are due, see [Transfer Limits](#transfer-limits). Otherwise subtract 1 point per second that those transfers need |
 
 The **Prioritize** entry in the task or evaluation menu set the `QosRule` flag on a build and its dependencies, or on a whole evaluation. A failed or aborted build or evaluation clear the flag. Only superusers can prioritize.
 
@@ -105,11 +105,17 @@ The cap of 3600 lie below the 4000 of `WaitTimeRule`, so a long-waiting job can 
 
 ## Transfer Limits
 
-`TransferLimitRule` can lower the score of a build with a transfer over 1 MiB. The rule can subtract 1 point per second that the storage of the server needs for transfers due at the same time. The most is 4000 points, the cap of `WaitTimeRule`.
+`TransferLimitRule` can hold back a build with an upload or download over 1 MiB. The rule can reject the build while too many large transfers of other builds are due. Otherwise the rule can lower the score of the build.
 
-- This rule can delay builds and can never reject them. A build with a negative score must wait. Other builds can start.
-- One second of transfer for another build and one second of estimated time from `EstimatedTimeRule` carry the same point cost. The bonus from `CriticalPathRule` can exceed that cost. Large builds that block an evaluation can start first.
-- Large transfers can run at the same time. The server can limit uploads with [`upload.concurrency`](configuration.md#upload) and `upload.bytesBudget`.
+- Due: a transfer of a build that already started, either in progress or expected.
+- The upload limit is half of [`upload.concurrency`](configuration.md#upload), with a minimum of 1. A build with a large upload waits while at least that many other large uploads are due near the upload time of that build itself. This limit only applies when those uploads need more than 120 seconds of storage time. Other upload slots stay open for builds on the critical path and small uploads.
+- Builds with a large download wait while too many large downloads are due. The limit is [`nar.maxConcurrentDownloads`](configuration.md#nar). Downloads made directly from S3 count too.
+- Both limits grow by one transfer per 10 minutes that the build has waited. Every held build can start at some point.
+- Count one point per second of storage time for these transfers against the build score, up to 4000 points. Builds with a negative score have to wait.
+- The cost can decrease by 1 point per second of waiting. With this rule, builds never wait forever.
+- Builds on the critical path get an exemption. These are the chain steps of `CriticalPathRule`. The rule doesn't hold them back, lower their score, or count transfers toward the limit.
+- A build with reserved RAM on a worker can start on that worker without these limits.
+- The same limits and costs apply to prioritized builds. Builds of build requests carry these limits and costs too.
 - A build with local inputs and small outputs can keep all its points.
 
 ### Storage Backlog
@@ -117,7 +123,7 @@ The cap of 3600 lie below the 4000 of `WaitTimeRule`, so a long-waiting job can 
 | Due transfer | Window | Builds |
 |---|---|---|
 | Download | From now on | Missing NAR bytes over 1 MiB of builds before or in prefetch. Substitutions download from upstream caches and stay out |
-| Upload | Up to [`scheduler.storageBacklogSecs`](configuration.md#scheduler) before or after the expected upload of the waiting build | Expected upload over 1 MiB of builds in upload and of builds with an expected upload in the window |
+| Upload | Up to 120 seconds before or after the expected upload of the waiting build | Expected upload over 1 MiB of builds in upload and of builds with an expected upload in the window |
 
 - Storage backlog: seconds required by server storage for all counted transfers in one direction. Learned rates cover all transfers together.
 - Builds with a download over 1 MiB lose points for counted downloads. Builds with an expected upload over 1 MiB lose points for counted uploads.
@@ -128,7 +134,6 @@ The cap of 3600 lie below the 4000 of `WaitTimeRule`, so a long-waiting job can 
     - Substitutions get the compressed size from the upstream cache. Outputs that already exist in server storage count as 0 bytes.
     - Other builds get the ratio across all uploads in the instance.
 - Unknown storage rates incur no points. New instances have no learned rates.
-- The value `0` can turn cost off. The default is 120 seconds.
 - The scheduler can score queued builds again after each completed build and every 5 seconds.
 - Limit: uploads that don't start at their scheduled time count until the end of the window. In-progress uploads count until completion.
 - Limit: in-progress transfers count at their full size until completion. The scheduler doesn't track transfer progress.
