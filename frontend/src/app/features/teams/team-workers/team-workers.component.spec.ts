@@ -288,3 +288,79 @@ describe('TeamWorkersComponent', () => {
     expect(root.textContent).toContain('Gradient.CI Servers');
   });
 });
+
+describe('TeamWorkersComponent - workers added by a proxy', () => {
+  const added = (worker_id: string, overrides: Partial<TeamWorkerEntry> = {}): TeamWorkerEntry => ({
+    ...connection, worker_id, display_name: `VM ${worker_id}`, can_manage_workers: false, live,
+    via: { worker_id: 'g1', display_name: 'Gradient.CI Servers' }, ...overrides,
+  });
+  const drainButton = (root: Element) => root.querySelector<HTMLButtonElement>('app-worker-drain-button button');
+
+  it('shows them inside the card of their proxy, with Drain as their only action', () => {
+    const { fixture, root, updateWorker, confirm } = setup('admin', [connection, added('a1')]);
+    const row = root.querySelector('app-worker-card app-worker-card')!;
+    expect(row.textContent).toContain('via Gradient.CI Servers');
+    expect(row.querySelectorAll('button')).toHaveLength(1);
+    expect(row.querySelector('a')).toBeNull();
+    expect(fixture.componentInstance.workerMenus().has('a1')).toBe(false);
+
+    drainButton(row)!.click();
+    expect(confirm).toHaveBeenCalledWith(expect.objectContaining({ title: 'Worker Drain', target: 'VM a1' }));
+    expect(updateWorker).toHaveBeenCalledWith('platform', 'a1', { draining: true });
+  });
+
+  it('stops the drain of one added worker and reports a refusal', () => {
+    const { root, updateWorker, notify } = setup('admin', [connection, added('a1', { requested_by_admin: true })]);
+    const refusal = new ApiError('The proxy is offline.', 409);
+    updateWorker.mockReturnValue(throwError(() => refusal));
+    drainButton(root)!.click();
+    expect(updateWorker).toHaveBeenCalledWith('platform', 'a1', { draining: false });
+    expect(notify.failure).toHaveBeenCalledWith('Failed to stop drain', refusal);
+  });
+
+  it('shows members the workers without a drain', () => {
+    const { root } = setup('member', [connection, added('a1')]);
+    expect(root.textContent).toContain('VM a1');
+    expect(drainButton(root)).toBeNull();
+  });
+
+  it('shows a worker without its proxy on its own, with no menu', () => {
+    const { root } = setup('admin', [added('a1')]);
+    expect(root.querySelector('.worker-source')?.textContent).toContain('via Gradient.CI Servers');
+    expect(root.querySelector('[aria-label="Worker actions"]')).toBeNull();
+    expect(drainButton(root)).not.toBeNull();
+  });
+
+  it('never hides an offline worker of a connected proxy, but hides a proxy that is offline with all its workers', () => {
+    const lost = added('a1', { connected: false, live: null });
+    const partly = setup('admin', [connection, lost]).root;
+    expect(partly.textContent).toContain('VM a1');
+    expect(partly.textContent).not.toContain('Show Offline');
+
+    TestBed.resetTestingModule();
+    const { root } = setup('admin', [{ ...connection, connected: false }, lost]);
+    expect(root.textContent).not.toContain('VM a1');
+    expect(button(root, 'Show Offline (2)')).toBeDefined();
+  });
+
+  it('asks before the switch disconnects the workers and keeps the edit dialog on Cancel', () => {
+    const { fixture, updateWorker, confirm } = setup('admin', [connection, added('a1')]);
+    const cmp = fixture.componentInstance;
+    const save = () => {
+      cmp.editSettings = { can_manage_workers: false, max_added_workers: 50 };
+      fixture.detectChanges();
+      button(document.querySelector('.gr-dialog')!, 'Save')!.click();
+      fixture.detectChanges();
+    };
+    findMenuItemByLabelInAllTeamWorkerMenus(fixture, 'Edit')!.command!();
+    confirm.mockImplementationOnce(() => EMPTY);
+    save();
+    expect(confirm).toHaveBeenCalledWith(expect.objectContaining({ target: 'Gradient.CI Servers', confirmLabel: 'Save and Disconnect' }));
+    expect(updateWorker).not.toHaveBeenCalled();
+    expect(cmp.editing()).not.toBeNull();
+
+    save();
+    expect(updateWorker).toHaveBeenCalledWith('platform', 'g1', { can_manage_workers: false });
+    expect(cmp.editing()).toBeNull();
+  });
+});

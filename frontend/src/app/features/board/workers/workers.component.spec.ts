@@ -134,3 +134,30 @@ describe('BoardWorkersComponent - exec column', () => {
     expect(el.querySelector('td.exec')).toBeNull();
   });
 });
+
+describe('BoardWorkersComponent - workers added by a proxy', () => {
+  const worker = (id: string | null, overrides: Partial<BoardWorker> = {}): BoardWorker => ({
+    id, name: id && `Name ${id}`, projects: [], draining: false, disk_almost_full: false, assigned_jobs: 1, max_concurrent_builds: 4,
+    eval: true, network: true, build: true, architectures: [], ...overrides,
+  } as BoardWorker);
+  const via = { worker_id: 'p1', display_name: 'Name p1' };
+  const groups = (list: BoardWorker[]) =>
+    Array.from((setup(undefined, of(list)).fixture.nativeElement as HTMLElement).querySelectorAll<HTMLTableSectionElement>('.workers tbody'));
+
+  it('puts them below their proxy in any order, without an action', () => {
+    const [proxy, other] = groups([worker('a1', { via }), worker('p1', { assigned_jobs: 0, max_concurrent_builds: 0 }), worker('w1'), worker('a2', { via, disk_almost_full: true })]);
+    expect(Array.from(proxy.rows).map((row) => row.cells[0].querySelector('span')?.textContent)).toEqual(['Name p1', 'Name a2', 'Name a1']);
+    expect(proxy.rows[0].textContent).toContain('proxy \u00b7 2 workers');
+    expect(proxy.rows[0].textContent).toContain('1 disk full');
+    expect(proxy.rows[0].textContent).toContain('2 / 8');
+    expect(proxy.rows[1].textContent).toContain('via Name p1');
+    expect(proxy.querySelectorAll('button')).toHaveLength(1);
+    expect(other.rows).toHaveLength(1);
+  });
+
+  it('keeps workers without an ID or without their proxy as own entries', () => {
+    const list = groups([worker(null), worker(null), worker('a1', { via })]);
+    expect(list.map((group) => group.rows.length)).toEqual([1, 1, 1]);
+    expect(list[0].rows[0].cells[0].textContent?.trim()).toBe('-');
+  });
+});

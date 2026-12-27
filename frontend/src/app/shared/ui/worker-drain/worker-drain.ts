@@ -4,9 +4,10 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-import { ChangeDetectionStrategy, Component, input } from '@angular/core';
+import { ChangeDetectionStrategy, Component, computed, input, output } from '@angular/core';
 import { Observable } from 'rxjs';
-import { BadgeComponent, TooltipDirective } from '@gradient/ui/ui';
+import { WorkerListEntry } from '@core/models';
+import { BadgeComponent, ButtonComponent, TooltipDirective } from '@gradient/ui/ui';
 import { ConfirmService } from '@shared/confirm';
 
 const drainingBadgeWorkerDrainedItselfTooltip =
@@ -31,7 +32,7 @@ export function confirmAndDrainWorker<T>(confirm: ConfirmService, worker: string
     @if (requestedByAdmin()) {
       <gr-badge severity="warning">Draining</gr-badge>
     } @else if (draining()) {
-      <gr-badge severity="warning" tabindex="0" [grTooltip]="selfDrainTooltip">Draining</gr-badge>
+      <gr-badge severity="warning" tabindex="0" [grTooltip]="drainStartTooltip()">Draining</gr-badge>
     }
   `,
   changeDetection: ChangeDetectionStrategy.Eager,
@@ -39,6 +40,36 @@ export function confirmAndDrainWorker<T>(confirm: ConfirmService, worker: string
 export class WorkerDrainingBadgeComponent {
   draining = input(false);
   requestedByAdmin = input(false);
+  proxyName = input<string | null>();
 
-  protected readonly selfDrainTooltip = drainingBadgeWorkerDrainedItselfTooltip;
+  protected readonly drainStartTooltip = computed(() => {
+    const proxyName = this.proxyName();
+    return proxyName
+      ? `The proxy "${proxyName}" or the worker itself started this drain. End the drain there.`
+      : drainingBadgeWorkerDrainedItselfTooltip;
+  });
+}
+
+@Component({
+  selector: 'app-worker-drain-button',
+  standalone: true,
+  imports: [ButtonComponent],
+  template: `
+    @let w = worker();
+    @if (w.requested_by_admin || (w.live && !w.live.draining)) {
+      <button grButton severity="secondary" size="small" [label]="label()" [attr.aria-label]="label() + ' ' + (w.display_name ?? w.worker_id)"
+        [icon]="w.requested_by_admin ? 'play_arrow' : 'pause'" [loading]="loading()" [disabled]="disabled()"
+        (click)="w.requested_by_admin ? undrain.emit() : drain.emit()"></button>
+    }
+  `,
+  changeDetection: ChangeDetectionStrategy.Eager,
+})
+export class WorkerDrainButtonComponent {
+  worker = input.required<WorkerListEntry>();
+  loading = input(false);
+  disabled = input(false);
+  drain = output<void>();
+  undrain = output<void>();
+
+  protected readonly label = computed(() => (this.worker().requested_by_admin ? 'Undrain' : 'Drain'));
 }

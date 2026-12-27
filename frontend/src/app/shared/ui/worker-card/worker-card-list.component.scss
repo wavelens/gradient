@@ -16,3 +16,8 @@
     flex-direction: column;
   }
 }
+
+:host(.is-nested) {
+  grid-template-columns: minmax(0, 1fr) auto auto auto;
+  row-gap: 0;
+}

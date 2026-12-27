@@ -5,15 +5,14 @@
  */
 
 import { ChangeDetectionStrategy, Component, booleanAttribute, computed, input } from '@angular/core';
-import type { ProjectWorkerEntry, TeamWorkerEntry } from '@core/models';
+import { runningJobsText, type ProjectWorkerEntry, type TeamWorkerEntry, type WorkerListEntry } from '@core/models';
 import { BadgeComponent, IconComponent, PopoverComponent } from '@gradient/ui/ui';
 import { AllowedCapabilitiesComponent } from '../allowed-capabilities/allowed-capabilities.component';
 import { WorkerDrainingBadgeComponent } from '../worker-drain/worker-drain';
 
 type SharedWorkerEntryPropertyNames = keyof ProjectWorkerEntry & keyof TeamWorkerEntry;
 
-export type WorkerCardWorkerInput = Pick<ProjectWorkerEntry, SharedWorkerEntryPropertyNames> &
-  Partial<Pick<TeamWorkerEntry, 'requested_by_admin'>>;
+export type WorkerCardWorkerInput = Pick<ProjectWorkerEntry, SharedWorkerEntryPropertyNames>;
 
 @Component({
   selector: 'app-worker-card-list',
@@ -21,8 +20,11 @@ export type WorkerCardWorkerInput = Pick<ProjectWorkerEntry, SharedWorkerEntryPr
   template: '<ng-content></ng-content>',
   changeDetection: ChangeDetectionStrategy.Eager,
   styleUrl: './worker-card-list.component.scss',
+  host: { role: 'list', '[class.is-nested]': 'nested()' },
 })
-export class WorkerCardGridComponent {}
+export class WorkerCardGridComponent {
+  nested = input(false, { transform: booleanAttribute });
+}
 
 @Component({
   selector: 'app-worker-card',
@@ -31,25 +33,25 @@ export class WorkerCardGridComponent {}
   templateUrl: './worker-card.component.html',
   changeDetection: ChangeDetectionStrategy.Eager,
   styleUrl: './worker-card.component.scss',
-  host: { '[class.is-offline]': '!worker().connected', '[class.has-error]': '!!connectionFailureReason()' },
+  host: {
+    role: 'listitem',
+    '[class.is-offline]': '!worker().connected',
+    '[class.has-error]': '!!connectionFailureReason()',
+    '[class.is-nested]': 'nested()',
+  },
 })
 export class WorkerCardComponent {
   worker = input.required<WorkerCardWorkerInput>();
+  addedWorkers = input<WorkerListEntry[]>([]);
+  nested = input(false, { transform: booleanAttribute });
   showWorkerLastConnectionErrorReason = input(false, { transform: booleanAttribute });
 
-  protected readonly liveReportOfActiveWorker = computed(() => {
-    const worker = this.worker();
-    return worker.active ? worker.live ?? null : null;
-  });
-
-  protected readonly workerLoadText = computed(() => {
-    const live = this.liveReportOfActiveWorker();
-    return live ? `${live.assigned_job_count} / ${live.max_concurrent_builds}` : '–';
-  });
+  protected readonly activeWorkerJobsText = computed(() =>
+    this.worker().active ? runningJobsText(this.worker(), this.addedWorkers()) : null);
 
   protected readonly jobCountStatusText = computed(() => {
     const worker = this.worker();
-    if (this.liveReportOfActiveWorker()) return 'Running jobs';
+    if (this.activeWorkerJobsText()) return 'Running jobs';
     if (!worker.active) return '';
     return worker.connected ? 'No jobs for this project' : '';
   });
@@ -62,7 +64,7 @@ export class WorkerCardComponent {
 
   protected readonly jobCountStatusTitle = computed(() => {
     const worker = this.worker();
-    if (worker.active && worker.connected && !this.liveReportOfActiveWorker()) {
+    if (worker.active && worker.connected && !this.activeWorkerJobsText()) {
       return 'Reconnect the worker with the project token to run jobs for this project.';
     }
     return this.jobCountStatusText();

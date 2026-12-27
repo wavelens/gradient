@@ -16,13 +16,9 @@ export interface GradientCiEntry {
 export const CONNECT_WAIT_MS = 30_000;
 
 export function gradientCiEntry(offered: boolean, workers: ProjectWorkerEntry[]): GradientCiEntry {
-  const connected = workers.find((w) => w.gradient_ci);
+  const connected = workers.find((w) => w.gradient_ci && !w.via);
   if (connected) return { state: 'connected', worker: connected };
   return offered ? { state: 'connect', worker: null } : { state: 'hidden', worker: null };
-}
-
-export function listedWorkers(workers: ProjectWorkerEntry[], entry: GradientCiEntry): ProjectWorkerEntry[] {
-  return workers.filter((w) => w !== entry.worker);
 }
 
 export function gradientCiConnectUrl(serviceUrl: string, scope: ConnectionScope, label: string): string {

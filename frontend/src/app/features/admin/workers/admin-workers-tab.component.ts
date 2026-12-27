@@ -10,8 +10,14 @@ import { BadgeComponent, ButtonComponent, LoadStateComponent, TableComponent } f
 import { AdminService } from '@core/services/admin.service';
 import { NotifyService } from '@core/services/notify.service';
 import { ConfirmService } from '@shared/confirm';
-import { AdminWorkerListEntry } from '@core/models';
-import { confirmAndDrainWorker, formatEntityLabel, WorkerDrainingBadgeComponent } from '@shared/ui';
+import { AdminWorkerListEntry, getWorkersAddedByProxy, groupWorkersByProxy, runningJobsText } from '@core/models';
+import {
+  confirmAndDrainWorker,
+  formatEntityLabel,
+  ProxyGroupTableBodyComponent,
+  WorkerDrainButtonComponent,
+  WorkerDrainingBadgeComponent,
+} from '@shared/ui';
 
 type AllWorkersBulkAction = 'drain' | 'undrain';
 
@@ -22,7 +28,10 @@ export function getWorkerOwnerDisplayName(worker: AdminWorkerListEntry): string 
 @Component({
   selector: 'app-admin-workers-tab',
   standalone: true,
-  imports: [BadgeComponent, ButtonComponent, LoadStateComponent, TableComponent, WorkerDrainingBadgeComponent],
+  imports: [
+    BadgeComponent, ButtonComponent, LoadStateComponent, ProxyGroupTableBodyComponent, TableComponent,
+    WorkerDrainButtonComponent, WorkerDrainingBadgeComponent,
+  ],
   template: `
     @if (!loadError()) {
     <div class="actions">
@@ -40,44 +49,38 @@ export function getWorkerOwnerDisplayName(worker: AdminWorkerListEntry): string 
                    emptyMessage="Register a worker on the team or project page." (retry)="load()">
       <gr-table class="workers">
         <thead><tr><th>Worker</th><th>Owner</th><th>Projects</th><th>Status</th><th class="number">Jobs</th><th></th></tr></thead>
-        <tbody>
-          @for (worker of workers(); track worker.worker_id) {
-            <tr>
-              <td>{{ worker.display_name ?? worker.worker_id }}</td>
-              <td>{{ ownerName(worker) }}</td>
-              <td>
-                @for (project of worker.projects; track project.id; let last = $last) {
-                  {{ formatEntityLabel(project) }}{{ last ? '' : ', ' }}
-                } @empty {
-                  <span class="muted">-</span>
-                }
-              </td>
-              <td>
-                <gr-badge [severity]="worker.connected ? 'success' : 'neutral'">{{ worker.connected ? 'Connected' : 'Offline' }}</gr-badge>
-                <app-worker-drain-badge [draining]="!!worker.live?.draining" [requestedByAdmin]="worker.requested_by_admin" />
-              </td>
-              <td class="number">
-                @if (worker.live; as live) {
-                  {{ live.assigned_job_count }} / {{ live.max_concurrent_builds }}
-                } @else {
-                  <span class="muted">-</span>
-                }
-              </td>
-              <td class="actions-cell">
-                @if (worker.requested_by_admin) {
-                  <button grButton label="Undrain" icon="play_arrow" severity="secondary" size="small"
-                    [loading]="busy() === worker.worker_id" [disabled]="runningBulkAction() !== null"
-                    (click)="cancelAdminRequestedWorkerDrain(worker)"></button>
-                } @else if (worker.live && !worker.live.draining) {
-                  <button grButton label="Drain" icon="pause" severity="secondary" size="small"
-                    [disabled]="busy() === worker.worker_id || runningBulkAction() !== null" (click)="confirmAndStartWorkerDrain(worker)"></button>
-                }
-              </td>
-            </tr>
-          }
-        </tbody>
+        @for (group of groups(); track group.worker.worker_id) {
+          <tbody app-proxy-group-table-body [group]="group" [cells]="workerCells"
+                 [showWithoutWorkers]="!!group.worker.live?.capabilities?.federate"></tbody>
+        }
       </gr-table>
     </gr-load-state>
+
+    <ng-template #workerCells let-worker let-added="added">
+      <td>{{ ownerName(worker) }}</td>
+      <td>
+        @for (project of worker.projects; track project.id; let last = $last) {
+          {{ formatEntityLabel(project) }}{{ last ? '' : ', ' }}
+        } @empty {
+          <span class="muted">-</span>
+        }
+      </td>
+      <td>
+        <gr-badge [severity]="worker.connected ? 'success' : 'neutral'">{{ worker.connected ? 'Connected' : 'Offline' }}</gr-badge>
+        <app-worker-drain-badge [draining]="!!worker.live?.draining" [requestedByAdmin]="worker.requested_by_admin" [proxyName]="worker.via?.display_name" />
+      </td>
+      <td class="number">
+        @if (runningJobsText(worker, added); as jobs) {
+          {{ jobs }}
+        } @else {
+          <span class="muted">-</span>
+        }
+      </td>
+      <td class="actions-cell">
+        <app-worker-drain-button [worker]="worker" [loading]="busy() === worker.worker_id" [disabled]="runningBulkAction() !== null"
+          (drain)="confirmAndStartWorkerDrain(worker)" (undrain)="cancelAdminRequestedWorkerDrain(worker)" />
+      </td>
+    </ng-template>
   `,
   changeDetection: ChangeDetectionStrategy.Eager,
   styleUrl: '../admin-area.scss',
@@ -89,8 +92,10 @@ export class AdminWorkersTabComponent implements OnInit {
 
   protected readonly ownerName = getWorkerOwnerDisplayName;
   protected readonly formatEntityLabel = formatEntityLabel;
+  protected readonly runningJobsText = runningJobsText;
 
   workers = signal<AdminWorkerListEntry[]>([]);
+  groups = computed(() => groupWorkersByProxy(this.workers()));
   loading = signal(true);
   loadError = signal<unknown>(null);
   busy = signal<string | null>(null);
@@ -100,7 +105,7 @@ export class AdminWorkersTabComponent implements OnInit {
   readonly drainAllButtonDisabledReason = computed(() => {
     if (this.loading()) return null;
     if (this.workers().length === 0) return 'The worker list is empty.';
-    if (this.workers().every((w) => w.requested_by_admin)) return 'All workers already have an admin drain.';
+    if (this.workers().every((w) => w.requested_by_admin || w.via)) return 'All workers already have an admin drain.';
     return null;
   });
   readonly undrainAllButtonDisabledReason = computed(() =>
@@ -115,6 +120,10 @@ export class AdminWorkersTabComponent implements OnInit {
   load(): void {
     this.loading.set(true);
     this.loadError.set(null);
+    this.refreshWorkers();
+  }
+
+  private refreshWorkers(): void {
     this.admin.listWorkers().subscribe({
       next: (workers) => {
         this.workers.set(workers);
@@ -129,6 +138,7 @@ export class AdminWorkersTabComponent implements OnInit {
 
   private replace(updated: AdminWorkerListEntry): void {
     this.workers.update((workers) => workers.map((w) => (w.worker_id === updated.worker_id ? updated : w)));
+    if (getWorkersAddedByProxy(this.workers(), updated.worker_id).length > 0) this.refreshWorkers();
   }
 
   confirmAndStartWorkerDrain(worker: AdminWorkerListEntry): void {
