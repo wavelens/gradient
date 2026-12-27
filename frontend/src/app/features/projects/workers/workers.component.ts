@@ -19,13 +19,17 @@ import {
   ALL_ALLOWED,
   AllowedCapabilities,
   changedCapabilities,
+  changedSettings,
+  getMaxValueError,
   gradientCiEntry,
   gradientCiHost,
   gradientCiKeysUrl,
   listedWorkers,
+  NEW_REGISTRATION_DEFAULTS,
   ProjectWorkerEntry,
   WorkerConnection,
   PatchWorkerRequest,
+  WorkerRegistrationSettings,
 } from '@core/models';
 import {
   ButtonComponent,
@@ -51,6 +55,7 @@ import {
   GradientCiConnectComponent,
   LabelHelpComponent,
   WorkerCardComponent,
+  WorkerAddPermissionFieldsComponent,
   WorkerCardGridComponent,
   entityKindToIconName,
 } from '@shared/ui';
@@ -89,6 +94,7 @@ import { ProjectSettingsNavigationComponent } from '../project-settings-navigati
     EntityNameComponent,
     WorkerCardComponent,
     WorkerCardGridComponent,
+    WorkerAddPermissionFieldsComponent,
     GradientCiConnectComponent,
     RegisterWorkerDialogComponent,
     TeamGrantsComponent,
@@ -138,6 +144,7 @@ export class WorkersComponent implements OnInit {
   workers = signal<ProjectWorkerEntry[]>([]);
   newName = '';
   editAllowed: AllowedCapabilities = ALL_ALLOWED;
+  editSettings: WorkerRegistrationSettings = NEW_REGISTRATION_DEFAULTS;
 
   gradientCi = computed(() => gradientCiEntry(this.config.gradientCiEnabled, this.workers()));
   otherWorkers = computed(() => listedWorkers(this.workers(), this.gradientCi()));
@@ -307,6 +314,7 @@ export class WorkersComponent implements OnInit {
     this.renamingWorker.set(worker);
     this.newName = worker.display_name;
     this.editAllowed = worker;
+    this.editSettings = worker;
     this.renameError.set(null);
     this.renameAttempted.set(false);
     this.showRenameDialog.set(true);
@@ -316,8 +324,11 @@ export class WorkersComponent implements OnInit {
     const worker = this.renamingWorker();
     if (!worker || this.renaming()) return;
     this.renameAttempted.set(true);
-    if (this.renameNameError) return;
-    const body: PatchWorkerRequest = changedCapabilities(worker, this.editAllowed);
+    if (this.renameNameError || getMaxValueError(this.editSettings)) return;
+    const body: PatchWorkerRequest = {
+      ...changedCapabilities(worker, this.editAllowed),
+      ...changedSettings(worker, this.editSettings),
+    };
     if (this.newName.trim() !== worker.display_name) body.display_name = this.newName.trim();
     if (Object.keys(body).length === 0) {
       this.cancelRename();

@@ -62,6 +62,7 @@
     <gr-form-field label="Allowed" hint="Changes take effect on the worker's next reconnect.">
       <gr-allowed-capabilities editable [(value)]="editAllowed" />
     </gr-form-field>
+    <app-worker-add-permission-fields idPrefix="team-worker-edit" [(value)]="editSettings" />
   }
   <div grDialogFooter>
     <button grButton label="Cancel" severity="secondary" [disabled]="busy() === 'edit'" (click)="editing.set(null)"></button>

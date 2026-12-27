@@ -20,6 +20,8 @@ const offline: WorkerCardWorkerInput = {
   enable_exec: false,
   enable_eval: true,
   enable_build: true,
+  can_manage_workers: false,
+  max_added_workers: 50,
 };
 
 const live = {

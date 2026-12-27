@@ -15,17 +15,22 @@ import {
   ALL_ALLOWED,
   AllowedCapabilities,
   changedCapabilities,
+  changedSettings,
+  getMaxValueError,
   gradientCiHost,
+  NEW_REGISTRATION_DEFAULTS,
   TeamResponse,
   TeamWorkerEntry,
   WorkerConnection,
   PatchWorkerRequest,
+  WorkerRegistrationSettings,
 } from '@core/models';
 import {
   AllowedCapabilitiesComponent,
   confirmAndDrainWorker,
   GradientCiConnectComponent,
   WorkerCardComponent,
+  WorkerAddPermissionFieldsComponent,
   WorkerCardGridComponent,
 } from '@shared/ui';
 import { ConfirmService } from '@shared/confirm';
@@ -62,6 +67,7 @@ import {
     SettingsSectionComponent,
     WorkerCardComponent,
     WorkerCardGridComponent,
+    WorkerAddPermissionFieldsComponent,
   ],
   templateUrl: './team-workers.component.html',
   changeDetection: ChangeDetectionStrategy.Eager,
@@ -85,6 +91,7 @@ export class TeamWorkersComponent implements OnInit {
   editing = signal<TeamWorkerEntry | null>(null);
   editName = '';
   editAllowed: AllowedCapabilities = ALL_ALLOWED;
+  editSettings: WorkerRegistrationSettings = NEW_REGISTRATION_DEFAULTS;
 
   isAdmin = computed(() => canManageTeam(this.team(), this.authService.user()));
   offlineCount = computed(() => this.workers().filter((worker) => !worker.connected).length);
@@ -218,14 +225,18 @@ export class TeamWorkersComponent implements OnInit {
   openEdit(worker: TeamWorkerEntry): void {
     this.editName = worker.display_name;
     this.editAllowed = worker;
+    this.editSettings = worker;
     this.editError.set(null);
     this.editing.set(worker);
   }
 
   saveEdit(): void {
     const worker = this.editing();
-    if (!worker || this.busy() === 'edit' || this.editNameError()) return;
-    const patch: PatchWorkerRequest = changedCapabilities(worker, this.editAllowed);
+    if (!worker || this.busy() === 'edit' || this.editNameError() || getMaxValueError(this.editSettings)) return;
+    const patch: PatchWorkerRequest = {
+      ...changedCapabilities(worker, this.editAllowed),
+      ...changedSettings(worker, this.editSettings),
+    };
     if (this.editName.trim() !== worker.display_name) patch.display_name = this.editName.trim();
     if (Object.keys(patch).length === 0) {
       this.editing.set(null);
