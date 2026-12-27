@@ -201,6 +201,8 @@ pub struct FlakeJob {
     pub nix_channels: Option<Vec<NixChannelInput>>,
     #[proto(78, default)]
     pub hide_other_evaluations: bool,
+    #[proto(80, default)]
+    pub project_id: Option<String>,
     #[proto(81, default)]
     pub max_unacknowledged_eval_results: Option<u32>,
 }

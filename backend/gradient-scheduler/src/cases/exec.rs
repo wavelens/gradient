@@ -1544,6 +1544,11 @@ async fn a_queued_continuation_is_dispatched_as_an_eval_job_of_its_evaluation() 
         "after 1: the flake directory"
     );
     assert_eq!(
+        flake.project_id,
+        Some(case.db.project_of(e1).await.to_string()),
+        "after 1: the project"
+    );
+    assert_eq!(
         flake.wildcards,
         vec![CONTINUED_ATTR.to_owned()],
         "after 1: the wildcards"

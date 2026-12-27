@@ -450,6 +450,7 @@ fn a_flake_job_carries_its_flake_directory() {
         nix_evaluation_fetch_url_access: Default::default(),
         nix_channels: None,
         hide_other_evaluations: false,
+        project_id: None,
         max_unacknowledged_eval_results: None,
     };
     assert_eq!(
@@ -481,6 +482,7 @@ fn flake_job_fetch_url_access_round_trips_and_v60_restricted_default() {
         nix_evaluation_fetch_url_access: NixEvaluationFetchUrlAccess::UnrestrictedEvaluation,
         nix_channels: None,
         hide_other_evaluations: false,
+        project_id: None,
         max_unacknowledged_eval_results: None,
     };
     assert_eq!(
@@ -492,6 +494,44 @@ fn flake_job_fetch_url_access_round_trips_and_v60_restricted_default() {
         older.nix_evaluation_fetch_url_access,
         NixEvaluationFetchUrlAccess::LockedInputsPlusExtraUrlPrefixes {
             extra_allowed_uri_prefixes: vec![],
+        }
+    );
+}
+
+#[test]
+fn a_flake_job_from_before_version_80_has_no_project_id() {
+    use crate::codec::{from_bytes, to_bytes};
+    use crate::types::{FlakeJob, FlakeSource, FlakeStep};
+
+    let job = FlakeJob {
+        steps: vec![FlakeStep::FetchFlake],
+        source: FlakeSource::Repository {
+            url: "https://h/o/r".into(),
+            commit: "0".repeat(40),
+            fetch_submodules: false,
+        },
+        wildcards: vec![],
+        timeout_secs: None,
+        input_overrides: vec![],
+        input_update: None,
+        flake_dir: None,
+        run_overrides: None,
+        nix_evaluation_fetch_url_access: Default::default(),
+        nix_channels: None,
+        hide_other_evaluations: false,
+        project_id: Some("project".into()),
+        max_unacknowledged_eval_results: None,
+    };
+
+    assert_eq!(
+        from_bytes::<FlakeJob>(to_bytes(&job, 80).unwrap(), 80).unwrap(),
+        job
+    );
+    assert_eq!(
+        from_bytes::<FlakeJob>(to_bytes(&job, 79).unwrap(), 79).unwrap(),
+        FlakeJob {
+            project_id: None,
+            ..job
         }
     );
 }
@@ -536,6 +576,7 @@ fn a_flake_job_and_fetch_result_from_before_version_71_carry_no_nix_channels() {
             },
         ]),
         hide_other_evaluations: false,
+        project_id: None,
         max_unacknowledged_eval_results: None,
     };
     assert_eq!(
@@ -1254,6 +1295,7 @@ fn assign_job_message_for_flake_with_git_ssh_key_and_host_keys() -> crate::messa
             nix_evaluation_fetch_url_access: Default::default(),
             nix_channels: None,
             hide_other_evaluations: false,
+            project_id: None,
             max_unacknowledged_eval_results: None,
         })),
         cluster: None,

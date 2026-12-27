@@ -255,6 +255,7 @@ fn continuation_eval_job(
     job.nix_channels = pending.job.nix_channels.clone();
     job.flake_dir = pending.job.flake_dir.clone();
     job.hide_other_evaluations = pending.job.hide_other_evaluations;
+    job.project_id = pending.job.project_id.clone();
     Some(PendingEvalJob {
         job,
         shared_direct_input_store_paths_with_probe_words_and_nar_sizes: maps
@@ -429,6 +430,7 @@ fn assemble_eval_job(
         .unwrap_or_default();
     flake_job.nix_channels = maps.nix_channels_for_flake_job(eval.id, project_id);
     flake_job.hide_other_evaluations = !eval.allows_project_credentials_and_privileged_actions;
+    flake_job.project_id = Some(project_id.to_string());
 
     let estimate = eval_history.for_job(task_id, &flake_job.steps);
     let flake_fetch_needs_secrets = fetch_needs_secrets_capability(
@@ -843,6 +845,7 @@ pub(crate) fn flake_job_for_eval_source(
             nix_evaluation_fetch_url_access: Default::default(),
             nix_channels: None,
             hide_other_evaluations: false,
+            project_id: None,
             max_unacknowledged_eval_results: Some(EVAL_RESULT_WINDOW),
         };
         let required = vec![RequiredPath {
@@ -879,6 +882,7 @@ pub(crate) fn flake_job_for_eval_source(
         nix_evaluation_fetch_url_access: Default::default(),
         nix_channels: None,
         hide_other_evaluations: false,
+        project_id: None,
         max_unacknowledged_eval_results: Some(EVAL_RESULT_WINDOW),
     };
 

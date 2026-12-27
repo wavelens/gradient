@@ -100,6 +100,22 @@ async fn q01_a_queued_evaluation_becomes_one_pending_job_with_wildcards_and_over
 }
 
 #[tokio::test]
+async fn queued_evaluation_flake_job_has_project_id() {
+    let e1 = EvaluationId::now_v7();
+    let case = SchedulerCase::start(shape().evalq(e1)).await;
+    case.connect(W1, w_all()).await;
+
+    case.assign_queued_evals().await;
+
+    let project = case.db.project_of(e1).await.to_string();
+    assert_eq!(
+        flake_job(&case, &eval_key(e1)).await.project_id,
+        Some(project)
+    );
+    case.finish().await;
+}
+
+#[tokio::test]
 async fn q02_an_evaluation_without_commit_or_without_task_is_skipped() {
     let (e1, e2, e3) = (
         EvaluationId::now_v7(),
