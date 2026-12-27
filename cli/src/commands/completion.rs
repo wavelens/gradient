@@ -309,7 +309,9 @@ mod tests {
                         "gradient_ci": false, "url": null,
                         "created_by": null, "enable_network": true, "enable_secrets": true,
                         "enable_exec": false, "enable_eval": true,
-                        "enable_build": true, "live": null
+                        "enable_build": true, "live": null,
+                        "can_manage_workers": false, "max_added_workers": 50,
+                        "requested_by_admin": false
                     }
                 ]
             }),

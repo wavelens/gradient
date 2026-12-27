@@ -1282,7 +1282,7 @@ paths:
       tags:
       - admin
       summary: List workers
-      description: List all workers in the instance. Team workers, project registrations and workers that connect without registration all appear here. Entries include the owning team and the project registration. Entries also list the projects that belong to the worker, the connection status and live information for connected workers. Admin drains keep `requested_by_admin` true while active. A reconnect or server restart doesn't clear the drain. Only an admin can clear the drain. Requests need `superuser`.
+      description: List all workers in the instance. Team workers, project registrations and workers that connect without registration all appear here. Entries include the owning team and the project registration. Entries also list the projects that belong to the worker, the connection status and live information for connected workers. Workers added by a proxy have `via` set to the proxy and take team, registrations and projects from it. Admin drains keep `requested_by_admin` true while active. A reconnect or server restart doesn't clear the drain. Only an admin can clear the drain. Requests need `superuser`.
       operationId: listWorkers
       responses:
         '200':
@@ -1309,7 +1309,7 @@ paths:
       tags:
       - admin
       summary: Drain all workers or undrain them
-      description: 'Start an admin drain on all workers of `listWorkers` that don''t have an admin drain yet (`draining: true`). Include offline workers. These workers drain on connect. Cancel all admin drains (`draining: false`). Workers that drain by themselves continue to drain. Repeated calls leave state unchanged. Treat an empty list as success. Return the full list as `listWorkers`. Require `superuser`.'
+      description: 'Start an admin drain on all workers of `listWorkers` that don''t have an admin drain yet (`draining: true`). Include offline workers. These workers drain on connect. Proxy drains apply to the workers that the proxy added. Those workers don''t get their own admin drain. Cancel all admin drains (`draining: false`). Workers that drain by themselves continue to drain. Repeated calls leave state unchanged. Treat an empty list as success. Return the full list as `listWorkers`. Require `superuser`.'
       operationId: setAllWorkersDraining
       requestBody:
         content:
@@ -2750,7 +2750,7 @@ paths:
       tags:
       - board
       summary: Connected workers
-      description: Connected workers with capability and live load. `projects` lists the served projects visible to the caller; a worker serving none of them has its identity and metrics masked for non-superusers. Each project is `{ id, name, display_name }`. The worker's `name` is its display name from a registration in a project the caller can see.
+      description: Connected workers with capability and live load. `projects` lists the served projects visible to the caller; a worker serving none of them has its identity and metrics masked for non-superusers. Each project is `{ id, name, display_name }`. The worker's `name` is its display name from a registration in a project the caller can see. On a worker added by a proxy, `via` names the proxy. `via` is null whenever `name` is null.
       operationId: getBoardWorkers
       responses:
         '200':
@@ -10506,7 +10506,7 @@ paths:
       tags:
       - projects
       summary: Project Readiness
-      description: Show what this project needs before an evaluation run. These items include workers that can run evaluations, a cache subscription with write access, and repository access for each task. Only callers with `manageWorkers` can view the list of teams that the caller can grant with workers. Only callers with `editTask` can view repository errors.
+      description: Show what this project needs before an evaluation run. These items include workers that can run evaluations, a cache subscription with write access, and repository access for each task. Connected proxies only count, when their VM kind or the added workers can run the evaluation. Only callers with `manageWorkers` can view the list of teams that the caller can grant with workers. Only callers with `editTask` can view repository errors.
       operationId: getProjectReadiness
       parameters:
       - name: project
@@ -12261,7 +12261,7 @@ paths:
       tags:
       - workers
       summary: List registered workers for a project
-      description: Return all workers registered under this project (peer). Merge live status from the scheduler for workers that are connected now. Return workers for all teams that share workers with this project (with `team` set and read-only here). Set `live` only on connected workers that presented a token for this project during the handshake. Connected workers without `live` accept no jobs for this project until those workers reconnect with a token. Set live fields (`architectures`, `system_features`, and so on) only on buildable workers that sent `WorkerCapabilities`.
+      description: Return all workers registered under this project (peer). Merge live status from the scheduler for workers that are connected now. Return workers for all teams that share workers with this project (with `team` set and read-only here). The list shows the workers that a proxy added right after the entry of that proxy, even while they wait to reconnect. Each of these entries has `via` with the worker ID and display name of the proxy. Permissions, team and `gradient_ci` come from the proxy. Workers with their own drain make `requested_by_admin` true. Proxy drains only set `live.draining` on workers that proxies add. Set `live` only on connected workers that presented a token for this project during the handshake. Connected workers without `live` accept no jobs for this project until those workers reconnect with a token. Set live fields (`architectures`, `system_features`, and so on) only on buildable workers that sent `WorkerCapabilities`.
       operationId: listProjectWorkers
       parameters:
       - name: project
@@ -12336,6 +12336,7 @@ paths:
         Removes the worker registration. The worker may still be connected until
         it disconnects naturally - it will not be able to reconnect after that.
         A team worker or a state-managed worker returns `409`. Delete a team worker in its team.
+        A worker added by a proxy returns `409`. Remove it on the proxy.
       operationId: deleteProjectWorker
       parameters:
       - name: project
@@ -12378,6 +12379,7 @@ paths:
         A state-managed worker accepts only `active` and answers `409` for other fields.
         The next server start restores the declared value. A team worker answers `409`;
         it is changed on its team.
+        Proxy-added workers accept only `draining` and answer other fields with `409`. The admin can only drain one if its proxy is registered only in this project and isn't a team worker. Otherwise the request returns `409`.
       operationId: patchProjectWorker
       parameters:
       - name: project
@@ -12420,7 +12422,7 @@ paths:
       tags:
       - board
       summary: Per-worker metrics
-      description: Live-metric sample time-series (CPU, RAM, disk, upload, download, load), connect/disconnect history, and total assigned-job count for one worker. Project members only, and only for a worker registered in the project or enabled for it as a base worker; the telemetry covers everything the worker did, not only this project's jobs.
+      description: Live-metric sample time-series (CPU, RAM, disk, upload, download, load), connect/disconnect history, and total assigned-job count for one worker. Project members only, and only for a worker registered in the project or enabled for it as a base worker; the telemetry covers everything the worker did, not only this project's jobs. Also works for workers that a proxy added, even after their removal. Their samples and connection history cover only the time they were connected through a proxy of this project.
       operationId: getProjectWorkerMetrics
       parameters:
       - name: project
@@ -16373,7 +16375,7 @@ paths:
       tags:
       - teams
       summary: List team workers
-      description: A team worker serves every project that grants the team its workers. `last_error` is shown to team Admins.
+      description: A team worker serves every project that grants the team its workers. `last_error` is shown to team Admins. Entries of added workers follow the entry of their proxy, even while they wait to reconnect. Each has `via` with the worker ID and display name of the proxy and has the permissions of the proxy. Workers with their own drain make `requested_by_admin` true. Proxy drains only set `live.draining` on workers that proxies add.
       operationId: listTeamWorkers
       parameters:
       - name: team
@@ -16481,7 +16483,7 @@ paths:
       tags:
       - teams
       summary: Delete team worker
-      description: Needs Admin in the team.
+      description: Needs Admin in the team. A worker added by a proxy returns `409`. Remove it on the proxy.
       operationId: deleteTeamWorker
       parameters:
       - name: team
@@ -16517,7 +16519,7 @@ paths:
       tags:
       - teams
       summary: Change team worker
-      description: Requests require admin permission for the team. Disabling a worker can abort jobs of that worker that run in granted projects. `draining` can start a drain or cancel a drain. The worker can accept no new jobs and can finish jobs in progress.
+      description: Requests require admin permission for the team. Disabling a worker can abort jobs of that worker that run in granted projects. `draining` can start a drain or cancel a drain. The worker can accept no new jobs and can finish jobs in progress. Workers added by a proxy accept only `draining` and return `409` for other fields.
       operationId: patchTeamWorker
       parameters:
       - name: team
@@ -19351,6 +19353,10 @@ components:
             - type: 'null'
           requested_by_admin:
             type: boolean
+          via:
+            oneOf:
+            - $ref: '#/components/schemas/ProxyWorker'
+            - type: 'null'
     ApiId:
       type: string
       format: uuid
@@ -20077,6 +20083,10 @@ components:
         exec:
           oneOf:
           - $ref: '#/components/schemas/ExecOffer'
+          - type: 'null'
+        via:
+          oneOf:
+          - $ref: '#/components/schemas/ProxyWorker'
           - type: 'null'
     BuildAttemptResponse:
       type: object
@@ -27395,6 +27405,7 @@ components:
         - can_manage_workers
         - max_added_workers
         - gradient_ci
+        - requested_by_admin
         properties:
           worker_id:
             type: string
@@ -27442,6 +27453,12 @@ components:
             oneOf:
             - $ref: '#/components/schemas/WorkerLiveInfo'
             - type: 'null'
+          requested_by_admin:
+            type: boolean
+          via:
+            oneOf:
+            - $ref: '#/components/schemas/ProxyWorker'
+            - type: 'null'
     ProtocolProbe:
       type: object
       required:
@@ -27464,6 +27481,16 @@ components:
           type:
           - string
           - 'null'
+    ProxyWorker:
+      type: object
+      required:
+      - worker_id
+      - display_name
+      properties:
+        worker_id:
+          type: string
+        display_name:
+          type: string
     PublicProjectSummary:
       type: object
       required:
@@ -29715,6 +29742,10 @@ components:
             - type: 'null'
           requested_by_admin:
             type: boolean
+          via:
+            oneOf:
+            - $ref: '#/components/schemas/ProxyWorker'
+            - type: 'null'
     Tier:
       type: string
       enum:

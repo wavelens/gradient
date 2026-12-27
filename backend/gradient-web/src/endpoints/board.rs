@@ -1250,6 +1250,7 @@ pub struct BoardWorker {
     pub base_dir_free_mb: Option<u64>,
     pub disk_almost_full: bool,
     pub exec: Option<gradient_pool::ExecOffer>,
+    pub via: Option<gradient_api_types::ProxyWorker>,
 }
 
 #[utoipa::path(
@@ -1258,7 +1259,7 @@ pub struct BoardWorker {
     operation_id = "getBoardWorkers",
     tag = "board",
     summary = "Connected workers",
-    description = "Connected workers with capability and live load. `projects` lists the served projects visible to the caller; a worker serving none of them has its identity and metrics masked for non-superusers. Each project is `{ id, name, display_name }`. The worker's `name` is its display name from a registration in a project the caller can see.",
+    description = "Connected workers with capability and live load. `projects` lists the served projects visible to the caller; a worker serving none of them has its identity and metrics masked for non-superusers. Each project is `{ id, name, display_name }`. The worker's `name` is its display name from a registration in a project the caller can see. On a worker added by a proxy, `via` names the proxy. `via` is null whenever `name` is null.",
     responses((status = OK, description = "Connected workers", body = Vec<BoardWorker>), WebError)
 )]
 pub async fn get_board_workers(
@@ -1289,25 +1290,28 @@ pub async fn get_board_workers(
         .into_iter()
         .collect();
     let projects_by_id = board_projects(&state.web_db, &visible_projects).await?;
-    let worker_names = WorkerNames::load(
-        &state.web_db,
-        &members,
-        workers
-            .iter()
-            .filter(|(_, w)| members.worker_projects(&w.project_access).is_some())
-            .map(|(_, w)| w.id.clone()),
-    )
-    .await?;
+    let worker_ids: Vec<String> = workers
+        .iter()
+        .filter(|(_, w)| members.worker_projects(&w.project_access).is_some())
+        .flat_map(|(_, w)| [Some(w.id.clone()), w.proxy_worker_id.clone()])
+        .flatten()
+        .collect();
+    let worker_names = WorkerNames::load(&state.web_db, &members, worker_ids).await?;
 
     let out = workers
         .into_iter()
         .map(|(projects, w)| {
             let accessible = members.worker_projects(&w.project_access).is_some();
             let disk_space = w.disk_space.filter(|_| accessible);
+            let name = accessible.then(|| worker_names.name(&w.id)).flatten();
 
             BoardWorker {
                 id: accessible.then(|| w.id.clone()),
-                name: accessible.then(|| worker_names.name(&w.id)).flatten(),
+                via: w
+                    .proxy_worker_id
+                    .filter(|_| name.is_some())
+                    .map(|proxy| worker_names.proxy_worker_for_id(proxy)),
+                name,
                 projects: projects
                     .iter()
                     .flatten()

@@ -186,6 +186,8 @@ pub struct AdminWorkerListEntry {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub live: Option<WorkerInfo>,
     pub requested_by_admin: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub via: Option<ProxyWorker>,
 }
 
 #[derive(Deserialize, Serialize, utoipa::ToSchema)]

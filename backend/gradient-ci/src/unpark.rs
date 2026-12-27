@@ -231,6 +231,7 @@ mod tests {
 
         let db = mock_db()
             .append_query_results([vec![worker_registration(true, true)]])
+            .append_query_results([Vec::<gradient_entity::team_project::Model>::new()])
             .append_query_results([vec![task.clone()]])
             .append_query_results([parked])
             .append_query_results([vec![requeued.clone()]])

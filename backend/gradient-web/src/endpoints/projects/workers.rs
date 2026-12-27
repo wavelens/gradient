@@ -14,6 +14,8 @@ use axum::extract::State;
 use axum::{Extension, Json};
 use gradient_core::ServerState;
 use gradient_db::WebDb;
+use gradient_db::projects::workers::registered_and_shared_worker_ids;
+use gradient_db::worker_names::load_visible_worker_names;
 use gradient_entity::worker_registration::{
     ActiveModel as AWorkerRegistration, Entity as EWorkerRegistration, Model as MWorkerRegistration,
 };
@@ -25,11 +27,16 @@ use gradient_types::events::audit::Action;
 use gradient_types::frontend_page_urls;
 use gradient_types::ids::*;
 use gradient_types::permissions::Permission;
-use gradient_types::{BaseResponse, MTeam, MTeamWorker};
+use gradient_types::{BaseResponse, MProxyAddedWorkers, MTeam, MTeamWorker};
 use sea_orm::ActiveValue::Set;
 use std::sync::Arc;
 
 use super::refusal::ProjectRefusal;
+use crate::endpoints::admin::workers::start_or_cancel_worker_admin_drain;
+use crate::endpoints::proxy_workers::{
+    find_added_worker_in_project, insert_workers_after_proxies, is_project_only_worker,
+    project_worker_display_name, reject_non_draining_added_worker_change,
+};
 use crate::endpoints::worker_setup::WorkerRegistrationResponse;
 use crate::endpoints::worker_setup::make_new_worker_registration_response_with_nixos_config;
 use crate::error::{WebError, WebResult};
@@ -39,7 +46,7 @@ use crate::refusal::SharedRefusal;
 use crate::scope::{Member, ProjectScope, Requires, can};
 use gradient_api_types::MAX_ADDED_WORKERS_RANGE;
 pub use gradient_api_types::{
-    PatchWorkerRequest, ProjectWorkerEntry, RegisterWorkerRequest, WorkerConnection,
+    PatchWorkerRequest, ProjectWorkerEntry, ProxyWorker, RegisterWorkerRequest, WorkerConnection,
     WorkerConnectionEntry, WorkerLiveInfo, WorkerMetricsResponse, WorkerSamplePoint,
     WorkerTestResponse,
 };
@@ -49,6 +56,7 @@ fn project_worker_entry_from_team_worker_row_connection_state_and_live_status(
     worker: MTeamWorker,
     connection: WorkerConnection,
     live: Option<WorkerLiveInfo>,
+    requested_by_admin: bool,
 ) -> ProjectWorkerEntry {
     ProjectWorkerEntry {
         worker_id: worker.worker_id,
@@ -69,6 +77,8 @@ fn project_worker_entry_from_team_worker_row_connection_state_and_live_status(
         gradient_ci: worker.gradient_ci,
         connection,
         live,
+        requested_by_admin,
+        via: None,
     }
 }
 
@@ -76,6 +86,7 @@ fn build_project_worker_entry_from_registration_row_connection_state_and_live_wo
     registration: MWorkerRegistration,
     connection: WorkerConnection,
     live: Option<WorkerLiveInfo>,
+    requested_by_admin: bool,
 ) -> ProjectWorkerEntry {
     ProjectWorkerEntry {
         worker_id: registration.worker_id,
@@ -96,6 +107,42 @@ fn build_project_worker_entry_from_registration_row_connection_state_and_live_wo
         gradient_ci: registration.gradient_ci,
         connection,
         live,
+        requested_by_admin,
+        via: None,
+    }
+}
+
+fn worker_entry_from_proxy_row(
+    proxy: &ProjectWorkerEntry,
+    worker: MProxyAddedWorkers,
+    connection: WorkerConnection,
+    live: Option<WorkerLiveInfo>,
+    requested_by_admin: bool,
+) -> ProjectWorkerEntry {
+    ProjectWorkerEntry {
+        worker_id: worker.worker_id,
+        display_name: worker.display_name,
+        registered_at: worker.added_at,
+        active: proxy.active,
+        url: None,
+        created_by: None,
+        enable_network: proxy.enable_network,
+        enable_secrets: proxy.enable_secrets,
+        enable_exec: proxy.enable_exec,
+        enable_eval: proxy.enable_eval,
+        enable_build: proxy.enable_build,
+        can_manage_workers: false,
+        max_added_workers: 0,
+        team: proxy.team.clone(),
+        team_display_name: proxy.team_display_name.clone(),
+        gradient_ci: proxy.gradient_ci,
+        connection,
+        live,
+        requested_by_admin,
+        via: Some(ProxyWorker {
+            worker_id: proxy.worker_id.clone(),
+            display_name: proxy.display_name.clone(),
+        }),
     }
 }
 
@@ -311,7 +358,7 @@ pub(crate) fn live_workers(
     operation_id = "listProjectWorkers",
     tag = "workers",
     summary = "List registered workers for a project",
-    description = "Return all workers registered under this project (peer). Merge live status from the scheduler for workers that are connected now. Return workers for all teams that share workers with this project (with `team` set and read-only here). Set `live` only on connected workers that presented a token for this project during the handshake. Connected workers without `live` accept no jobs for this project until those workers reconnect with a token. Set live fields (`architectures`, `system_features`, and so on) only on buildable workers that sent `WorkerCapabilities`.",
+    description = "Return all workers registered under this project (peer). Merge live status from the scheduler for workers that are connected now. Return workers for all teams that share workers with this project (with `team` set and read-only here). The list shows the workers that a proxy added right after the entry of that proxy, even while they wait to reconnect. Each of these entries has `via` with the worker ID and display name of the proxy. Permissions, team and `gradient_ci` come from the proxy. Workers with their own drain make `requested_by_admin` true. Proxy drains only set `live.draining` on workers that proxies add. Set `live` only on connected workers that presented a token for this project during the handshake. Connected workers without `live` accept no jobs for this project until those workers reconnect with a token. Set live fields (`architectures`, `system_features`, and so on) only on buildable workers that sent `WorkerCapabilities`.",
     params(ProjectPath),
     responses((status = OK, description = "Worker list", body = Vec<ProjectWorkerEntry>), WebError)
 )]
@@ -348,13 +395,15 @@ pub async fn get_project_workers(
             .filter(|w| worker_live_for_project(w, project.id))
             .map(WorkerLiveInfo::from)
     };
+    let requested_by_admin = |worker_id: &str| scheduler.drained_workers.contains(worker_id);
 
     let mut entries: Vec<ProjectWorkerEntry> = registrations
         .into_iter()
         .map(|reg| {
             let live = live_for(&reg.worker_id);
             let connection = worker_connection(&live_workers, failures, &reg.worker_id);
-            build_project_worker_entry_from_registration_row_connection_state_and_live_worker_process_details(reg, connection, live)
+            let drained = requested_by_admin(&reg.worker_id);
+            build_project_worker_entry_from_registration_row_connection_state_and_live_worker_process_details(reg, connection, live, drained)
         })
         .collect();
 
@@ -363,10 +412,23 @@ pub async fn get_project_workers(
     entries.extend(team_workers.into_iter().map(|(team, worker)| {
         let live = live_for(&worker.worker_id);
         let connection = worker_connection(&live_workers, failures, &worker.worker_id);
+        let drained = requested_by_admin(&worker.worker_id);
         project_worker_entry_from_team_worker_row_connection_state_and_live_status(
-            team, worker, connection, live,
+            team, worker, connection, live, drained,
         )
     }));
+    let mut entries = insert_workers_after_proxies(
+        &db.web_db,
+        entries,
+        |entry| &entry.worker_id,
+        |proxy, worker| {
+            let live = live_for(&worker.worker_id);
+            let connection = worker_connection(&live_workers, failures, &worker.worker_id);
+            let drained = requested_by_admin(&worker.worker_id);
+            worker_entry_from_proxy_row(proxy, worker, connection, live, drained)
+        },
+    )
+    .await?;
     if db.config.trust.restrict_listings && !manages_workers {
         for entry in &mut entries {
             entry.url = None;
@@ -382,7 +444,7 @@ pub async fn get_project_workers(
     operation_id = "getProjectWorkerMetrics",
     tag = "board",
     summary = "Per-worker metrics",
-    description = "Live-metric sample time-series (CPU, RAM, disk, upload, download, load), connect/disconnect history, and total assigned-job count for one worker. Project members only, and only for a worker registered in the project or enabled for it as a base worker; the telemetry covers everything the worker did, not only this project's jobs.",
+    description = "Live-metric sample time-series (CPU, RAM, disk, upload, download, load), connect/disconnect history, and total assigned-job count for one worker. Project members only, and only for a worker registered in the project or enabled for it as a base worker; the telemetry covers everything the worker did, not only this project's jobs. Also works for workers that a proxy added, even after their removal. Their samples and connection history cover only the time they were connected through a proxy of this project.",
     params(ProjectPath, ("worker_id" = String, Path)),
     responses((status = OK, description = "Worker statistics", body = WorkerMetricsResponse), WebError)
 )]
@@ -394,13 +456,18 @@ pub async fn get_project_worker_metrics(
 ) -> WebResult<Json<BaseResponse<WorkerMetricsResponse>>> {
     let worker_id: String = params.param("worker_id")?;
 
-    let display_name = usable_worker_name(&state.web_db, project.id, &worker_id)
+    let WorkerMetricsPage {
+        display_name,
+        history_through_proxies,
+    } = visible_worker_metrics(&state.web_db, project.id, &worker_id)
         .await?
         .or_not_found(Resource::Worker)?;
+    let history_through_proxies = history_through_proxies.as_deref();
 
     let samples = gradient_db::worker_registrations::latest_resource_samples_by_worker_id(
         &state.web_db,
         &worker_id,
+        history_through_proxies,
         2000,
     )
     .await?
@@ -408,12 +475,16 @@ pub async fn get_project_worker_metrics(
     .map(WorkerSamplePoint::from)
     .collect();
 
-    let connections =
-        gradient_db::worker_registrations::latest_connections(&state.web_db, &worker_id, 100)
-            .await?
-            .into_iter()
-            .map(WorkerConnectionEntry::from)
-            .collect();
+    let connections = gradient_db::worker_registrations::latest_connections(
+        &state.web_db,
+        &worker_id,
+        history_through_proxies,
+        100,
+    )
+    .await?
+    .into_iter()
+    .map(WorkerConnectionEntry::from)
+    .collect();
 
     let jobs_dispatched = gradient_db::worker_registrations::dispatched_job_count(
         &state.web_db,
@@ -431,23 +502,72 @@ pub async fn get_project_worker_metrics(
     }))
 }
 
+struct WorkerMetricsPage {
+    display_name: String,
+    history_through_proxies: Option<Vec<String>>,
+}
+
+async fn visible_worker_metrics(
+    db: &WebDb,
+    project: ProjectId,
+    worker_id: &str,
+) -> WebResult<Option<WorkerMetricsPage>> {
+    if let Some(display_name) = project_worker_display_name(db, project, worker_id).await? {
+        return Ok(Some(WorkerMetricsPage {
+            display_name,
+            history_through_proxies: None,
+        }));
+    }
+    let display_name = match find_added_worker_in_project(db, project, worker_id).await? {
+        Some(added) => Some(added.worker.display_name),
+        None => load_visible_worker_names(db, &[worker_id.to_owned()], Some(&[project.into()]))
+            .await?
+            .remove(worker_id),
+    };
+    let Some(display_name) = display_name else {
+        return Ok(None);
+    };
+    let proxies = registered_and_shared_worker_ids(db, project).await?;
+    Ok(Some(WorkerMetricsPage {
+        display_name,
+        history_through_proxies: Some(proxies),
+    }))
+}
+
 async fn usable_worker_name(
     db: &WebDb,
     project: ProjectId,
     worker_id: &str,
 ) -> WebResult<Option<String>> {
-    let registration =
-        gradient_db::worker_registrations::by_project_and_worker_id(db, project, worker_id).await?;
-    if let Some(registration) = registration {
-        return Ok(Some(registration.display_name));
+    if let Some(name) = project_worker_display_name(db, project, worker_id).await? {
+        return Ok(Some(name));
     }
-    Ok(
-        gradient_db::teams::workers::team_workers_for_project(db, project)
-            .await?
-            .into_iter()
-            .find(|(_, worker)| worker.worker_id == worker_id)
-            .map(|(_, worker)| worker.display_name),
-    )
+    Ok(find_added_worker_in_project(db, project, worker_id)
+        .await?
+        .map(|added| added.worker.display_name))
+}
+
+async fn set_added_worker_drain(
+    db: &WebDb,
+    scheduler: &Scheduler,
+    project: ProjectId,
+    worker_id: &str,
+    body: &PatchWorkerRequest,
+) -> WebResult<()> {
+    let added = find_added_worker_in_project(db, project, worker_id)
+        .await?
+        .or_not_found(Resource::WorkerRegistration)?;
+    reject_non_draining_added_worker_change(&added.proxy_name, body)?;
+    if !is_project_only_worker(db, project, &added.worker.proxy_worker_id).await? {
+        return Err(ProjectRefusal::ProjectCannotDrainWorkerOnSharedProxy {
+            proxy: added.proxy_name,
+        }
+        .into());
+    }
+    match body.draining {
+        Some(draining) => start_or_cancel_worker_admin_drain(scheduler, worker_id, draining).await,
+        None => Ok(()),
+    }
 }
 
 fn worker_test_result(connected: bool, authorized_for_project: bool) -> (bool, String) {
@@ -509,7 +629,7 @@ pub async fn post_project_worker_test(
     operation_id = "patchProjectWorker",
     tag = "workers",
     summary = "Activate or deactivate a worker registration",
-    description = "Sets the `active` flag on a worker registration. Deactivating a worker\ntriggers an immediate re-auth request, causing the worker to be disconnected\nif it is currently connected. Active jobs may be aborted.\nA state-managed worker accepts only `active` and answers `409` for other fields.\nThe next server start restores the declared value. A team worker answers `409`;\nit is changed on its team.",
+    description = "Sets the `active` flag on a worker registration. Deactivating a worker\ntriggers an immediate re-auth request, causing the worker to be disconnected\nif it is currently connected. Active jobs may be aborted.\nA state-managed worker accepts only `active` and answers `409` for other fields.\nThe next server start restores the declared value. A team worker answers `409`;\nit is changed on its team.\nProxy-added workers accept only `draining` and answer other fields with `409`. The admin can only drain one if its proxy is registered only in this project and isn't a team worker. Otherwise the request returns `409`.",
     params(ProjectPath, ("worker_id" = String, Path)),
     request_body = PatchWorkerRequest,
     responses((status = OK, description = "Worker updated", body = String, content_type = "application/json"), WebError)
@@ -532,15 +652,26 @@ pub async fn patch_project_worker(
     if gradient_db::teams::workers::is_team_worker(&db.web_db, &worker_id).await? {
         return Err(ProjectRefusal::TeamWorkerManagedOnTeamPage.into());
     }
-    if body.draining.is_some() {
-        return Err(ProjectRefusal::ProjectWorkerPageCannotDrainWorkerOnSharedMachine.into());
-    }
-
-    let reg = gradient_db::worker_registrations::by_project_and_worker_id(
+    let Some(reg) = gradient_db::worker_registrations::by_project_and_worker_id(
         &db.web_db, project.id, &worker_id,
     )
     .await?
-    .or_not_found(Resource::WorkerRegistration)?;
+    else {
+        set_added_worker_drain(&db.web_db, &scheduler, project.id, &worker_id, &body).await?;
+        if body.draining.is_some() {
+            audit
+                .write(
+                    Action::ProjectWorkerUpdate,
+                    EventOwner::project(project.id),
+                    serde_json::json!({ "worker_id": worker_id, "fields": ["draining"] }),
+                )
+                .await;
+        }
+        return Ok(ok_json(format!("worker '{}' updated", worker_id)));
+    };
+    if body.draining.is_some() {
+        return Err(ProjectRefusal::ProjectWorkerPageCannotDrainWorkerOnSharedMachine.into());
+    }
 
     check_max_added_workers(body.max_added_workers)?;
     if reg.managed && patch_edits_managed_fields(&body) {
@@ -620,7 +751,7 @@ pub async fn patch_project_worker(
     operation_id = "deleteProjectWorker",
     tag = "workers",
     summary = "Unregister a worker from a project",
-    description = "Removes the worker registration. The worker may still be connected until\nit disconnects naturally - it will not be able to reconnect after that.\nA team worker or a state-managed worker returns `409`. Delete a team worker in its team.",
+    description = "Removes the worker registration. The worker may still be connected until\nit disconnects naturally - it will not be able to reconnect after that.\nA team worker or a state-managed worker returns `409`. Delete a team worker in its team.\nA worker added by a proxy returns `409`. Remove it on the proxy.",
     params(ProjectPath, ("worker_id" = String, Path)),
     responses((status = OK, description = "Worker unregistered", body = String, content_type = "application/json"), WebError)
 )]
@@ -644,7 +775,13 @@ pub async fn delete_project_worker(
         if gradient_db::teams::workers::is_team_worker(&db.web_db, &worker_id).await? {
             return Err(ProjectRefusal::TeamWorkerManagedOnTeamPage.into());
         }
-        return Err(WebError::not_found(Resource::WorkerRegistration));
+        let added = find_added_worker_in_project(&db.web_db, project.id, &worker_id)
+            .await?
+            .or_not_found(Resource::WorkerRegistration)?;
+        return Err(SharedRefusal::WorkerManagedByProxy {
+            proxy: added.proxy_name,
+        }
+        .into());
     };
     if registration.managed {
         return Err(SharedRefusal::WorkerManagedByState.into());
@@ -767,6 +904,8 @@ mod tests {
                 last_error: None,
             },
             live: None,
+            requested_by_admin: false,
+            via: None,
         };
 
         let json = serde_json::to_value(&entry).unwrap();
@@ -774,6 +913,7 @@ mod tests {
         assert_eq!(json["gradient_ci"], false);
         assert!(json.get("last_error").is_none());
         assert!(json.get("team").is_none());
+        assert!(json.get("via").is_none());
     }
 
     #[test]

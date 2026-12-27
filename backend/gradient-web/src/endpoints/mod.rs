@@ -39,6 +39,7 @@ pub mod metrics_query;
 pub mod notices;
 pub mod password;
 pub mod projects;
+mod proxy_workers;
 mod refusal;
 pub mod search;
 pub mod stars;

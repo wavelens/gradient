@@ -12,22 +12,25 @@ pub async fn project_has_eval_capable_worker_registration<C: ConnectionTrait>(
     db: &C,
     project: ProjectId,
 ) -> Result<bool, sea_orm::DbErr> {
-    use gradient_entity::worker_registration::{Column as CWR, Entity as EWR};
+    Ok(!list_eval_capable_worker_ids(db, project).await?.is_empty())
+}
 
-    let row = EWR::find()
-        .filter(CWR::PeerId.eq(project))
-        .filter(CWR::Active.eq(true))
-        .filter(CWR::EnableEval.eq(true))
-        .one(db)
-        .await?;
-    if row.is_some() {
-        return Ok(true);
-    }
-
-    Ok(crate::teams::workers::team_workers_for_project(db, project)
+pub async fn list_eval_capable_worker_ids<C: ConnectionTrait>(
+    db: &C,
+    project: ProjectId,
+) -> Result<Vec<String>, sea_orm::DbErr> {
+    let registered = registrations_of_project(db, project)
         .await?
-        .iter()
-        .any(|(_, worker)| worker.active && worker.enable_eval))
+        .into_iter()
+        .filter(|registration| registration.active && registration.enable_eval)
+        .map(|registration| registration.worker_id);
+    let shared = crate::teams::workers::team_workers_for_project(db, project)
+        .await?
+        .into_iter()
+        .filter(|(_, worker)| worker.active && worker.enable_eval)
+        .map(|(_, worker)| worker.worker_id);
+
+    Ok(registered.chain(shared).collect())
 }
 
 pub async fn registrations_of_project<C: ConnectionTrait>(
@@ -74,6 +77,7 @@ mod tests {
     async fn returns_true_when_eval_capable_registration_exists() {
         let db = mock_db()
             .append_query_results([vec![worker_registration(true, true)]])
+            .append_query_results([Vec::<gradient_entity::team_project::Model>::new()])
             .into_connection();
 
         let out = project_has_eval_capable_worker_registration(&db, ProjectId::nil())

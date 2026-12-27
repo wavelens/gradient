@@ -7,9 +7,10 @@
 use crate::proxy_added_workers::{WorkerRegistrationError, reject_proxy_added_worker};
 use gradient_entity::{dispatched_job, worker_connection, worker_sample};
 use gradient_types::*;
+use sea_orm::sea_query::{Expr, Query};
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, Condition, ConnectionTrait, DbErr, EntityTrait, IntoActiveModel,
-    PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, QueryTrait,
+    ActiveModelTrait, ColumnTrait, Condition, ConnectionTrait, DbErr, EntityTrait, ExprTrait,
+    IntoActiveModel, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, QueryTrait,
 };
 
 pub async fn by_worker_id<C: ConnectionTrait>(
@@ -53,6 +54,19 @@ pub async fn by_project_and_worker_id<C: ConnectionTrait>(
         .await
 }
 
+pub async fn project_ids_for_worker<C: ConnectionTrait>(
+    db: &C,
+    worker_id: &str,
+) -> Result<Vec<ProjectId>, DbErr> {
+    EWorkerRegistration::find()
+        .select_only()
+        .column(CWorkerRegistration::PeerId)
+        .filter(CWorkerRegistration::WorkerId.eq(worker_id))
+        .into_tuple()
+        .all(db)
+        .await
+}
+
 pub async fn is_gradient_ci_worker<C: ConnectionTrait>(
     db: &C,
     worker_id: &str,
@@ -81,10 +95,15 @@ pub async fn delete_by_project_and_worker_id<C: ConnectionTrait>(
 pub async fn latest_resource_samples_by_worker_id<C: ConnectionTrait>(
     db: &C,
     worker_id: &str,
+    through_proxies: Option<&[String]>,
     limit: u64,
 ) -> Result<Vec<worker_sample::Model>, DbErr> {
-    let mut samples = worker_sample::Entity::find()
-        .filter(worker_sample::Column::WorkerId.eq(worker_id))
+    let mut query =
+        worker_sample::Entity::find().filter(worker_sample::Column::WorkerId.eq(worker_id));
+    if let Some(proxies) = through_proxies {
+        query = query.filter(taken_while_connected_through(worker_id, proxies));
+    }
+    let mut samples = query
         .order_by_desc(worker_sample::Column::At)
         .limit(limit)
         .all(db)
@@ -96,14 +115,39 @@ pub async fn latest_resource_samples_by_worker_id<C: ConnectionTrait>(
 pub async fn latest_connections<C: ConnectionTrait>(
     db: &C,
     worker_id: &str,
+    through_proxies: Option<&[String]>,
     limit: u64,
 ) -> Result<Vec<worker_connection::Model>, DbErr> {
-    worker_connection::Entity::find()
-        .filter(worker_connection::Column::WorkerId.eq(worker_id))
+    let mut query =
+        worker_connection::Entity::find().filter(worker_connection::Column::WorkerId.eq(worker_id));
+    if let Some(proxies) = through_proxies {
+        query = query.filter(worker_connection::Column::ProxyWorkerId.is_in(proxies));
+    }
+    query
         .order_by_desc(worker_connection::Column::ConnectedAt)
         .limit(limit)
         .all(db)
         .await
+}
+
+fn taken_while_connected_through(worker_id: &str, proxies: &[String]) -> Expr {
+    use worker_connection::Column as Connection;
+
+    let sampled_at = || Expr::col((worker_sample::Entity, worker_sample::Column::At));
+    Expr::exists(
+        Query::select()
+            .expr(Expr::val(1))
+            .from(worker_connection::Entity)
+            .and_where(Connection::WorkerId.eq(worker_id))
+            .and_where(Connection::ProxyWorkerId.is_in(proxies))
+            .and_where(sampled_at().gte(Expr::col(Connection::ConnectedAt)))
+            .cond_where(
+                Condition::any()
+                    .add(Connection::DisconnectedAt.is_null())
+                    .add(sampled_at().lte(Expr::col(Connection::DisconnectedAt))),
+            )
+            .to_owned(),
+    )
 }
 
 pub async fn dispatched_job_count<C: ConnectionTrait>(
@@ -331,7 +375,7 @@ mod tests {
             .expect("the sample is written");
         }
 
-        let samples = latest_resource_samples_by_worker_id(&conn, "worker", 2)
+        let samples = latest_resource_samples_by_worker_id(&conn, "worker", None, 2)
             .await
             .expect("the samples are read");
 

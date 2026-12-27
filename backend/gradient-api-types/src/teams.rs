@@ -269,4 +269,6 @@ pub struct TeamWorkerEntry {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub live: Option<WorkerLiveInfo>,
     pub requested_by_admin: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub via: Option<ProxyWorker>,
 }

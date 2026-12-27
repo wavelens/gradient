@@ -381,6 +381,7 @@ fn apply_trigger_db_chain(db: MockDatabase) -> MockDatabase {
         .append_query_results([vec![project_cache_row()]])
         .append_query_results([vec![cache_row()]])
         .append_query_results([vec![worker_registration_row()]])
+        .append_query_results([Vec::<gradient_entity::team_project::Model>::new()])
         .append_query_results([vec![commit_row()]])
         .append_query_results([vec![eval_row(EvaluationStatus::Queued)]])
         .append_query_results([Vec::<gradient_entity::task_flake_input_override::Model>::new()])

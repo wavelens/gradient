@@ -6,6 +6,7 @@
 
 use crate::metrics_scope::MetricsScope;
 pub use gradient_api_types::BoardProject;
+use gradient_api_types::ProxyWorker;
 use gradient_db::exec_jobs::labels::ExecJobLabel;
 use gradient_db::lookup::{by_id, by_ids};
 use gradient_db::scheduling::assignment_record::{exec_job_of_key, shared_build_of_key};
@@ -203,6 +204,13 @@ impl WorkerNames {
 
     pub fn name(&self, worker: &str) -> Option<String> {
         self.0.get(worker).cloned()
+    }
+
+    pub fn proxy_worker_for_id(&self, worker_id: String) -> ProxyWorker {
+        ProxyWorker {
+            display_name: self.name(&worker_id).unwrap_or_else(|| worker_id.clone()),
+            worker_id,
+        }
     }
 }
 

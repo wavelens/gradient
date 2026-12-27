@@ -79,6 +79,12 @@ pub struct RegisterWorkerRequest {
     pub max_added_workers: i32,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, utoipa::ToSchema)]
+pub struct ProxyWorker {
+    pub worker_id: String,
+    pub display_name: String,
+}
+
 #[derive(Deserialize, Serialize, utoipa::ToSchema)]
 pub struct ProjectWorkerEntry {
     pub worker_id: String,
@@ -108,6 +114,11 @@ pub struct ProjectWorkerEntry {
     pub connection: WorkerConnection,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub live: Option<WorkerLiveInfo>,
+    #[serde(default)]
+    #[schema(required = true)]
+    pub requested_by_admin: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub via: Option<ProxyWorker>,
 }
 
 #[derive(Deserialize, Serialize, utoipa::ToSchema)]
