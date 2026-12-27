@@ -41,6 +41,7 @@ async fn sum_visible_connected_worker_build_slots(
         .await
         .unwrap_or_default()
         .into_iter()
+        .filter(|w| !w.manages_workers)
         .filter(|w| scope.worker_projects(&w.project_access).is_some())
         .fold(VisibleWorkerBuildSlotCounts::default(), |sum, w| {
             VisibleWorkerBuildSlotCounts {

@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use gradient_entity::evaluation::EvaluationStatus;
@@ -16,15 +17,17 @@ use sea_orm::{ActiveModelTrait, EntityTrait, Set};
 
 use super::{
     A, A_OUT, CaseShapes, Profile, SchedulerCase, eval_key, output_nar, w_all, w_network_eval,
-    w_network_secrets,
+    w_network_secrets, x86_64_linux_vm_kind,
 };
+use crate::test_jobs::{RESTRICTED_WORKER, TrustedSubstitutionsOnly};
 
 const W1: &str = "w1";
 const W2: &str = "w2";
 const W3: &str = "w3";
 const W4: &str = "w4";
+const PROXY: &str = "proxy";
 
-const SSH_REQUEST: &str = r#"{"builtin":"fetchTree","args":{"rev":"abc","type":"git","url":"git+ssh://git@example.invalid/input.git"},"storePath":"/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-input"}"#;
+pub(super) const SSH_REQUEST: &str = r#"{"builtin":"fetchTree","args":{"rev":"abc","type":"git","url":"git+ssh://git@example.invalid/input.git"},"storePath":"/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-input"}"#;
 const SSH_FETCH_TREE_REQUEST_WITHOUT_STORE_PATH: &str = r#"{"builtin":"fetchTree","args":{"ref":"main","type":"git","url":"git+ssh://git@example.invalid/input.git"}}"#;
 const HTTPS_GIT_FETCH_TREE_REQUEST_WITHOUT_STORE_PATH: &str = r#"{"builtin":"fetchTree","args":{"ref":"main","type":"git","url":"git+https://example.invalid/input.git"}}"#;
 const HTTPS_GIT_FETCH_TREE_REQUEST_WITH_STORE_PATH: &str = r#"{"builtin":"fetchTree","args":{"rev":"abc","type":"git","url":"git+https://example.invalid/input.git"},"storePath":"/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-input"}"#;
@@ -762,6 +765,149 @@ async fn i06_without_a_fetch_worker_the_evaluation_says_it_waits() {
     );
     case.check("step 2").await;
 
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn an_input_that_a_vm_can_fetch_waits_without_a_message() {
+    let e1 = EvaluationId::now_v7();
+    let case = SchedulerCase::start(shape().evalq(e1)).await;
+    evaluating(&case, W1, e1).await;
+    case.connect_proxy_with_vm_kinds(PROXY, vec![x86_64_linux_vm_kind()])
+        .await;
+
+    case.input_request(W1, &eval_key(e1), "r1", SSH_REQUEST)
+        .await;
+    case.build_kick_pass().await;
+    assert!(wait_messages(&case, e1).await.is_empty(), "after 1");
+    assert_eq!(case.input_waits(), 1, "after 1: the request waits");
+    assert!(
+        fetch_signals(&case, PROXY).is_empty(),
+        "after 1: the proxy itself gets no fetch"
+    );
+
+    case.connect_added_worker(W2, PROXY, w_fetch()).await;
+    case.job_limit(W2, JobKind::Build, 1).await;
+    case.build_kick_pass().await;
+    assert_eq!(single_fetch(&case, &[W1, W2]).worker, W2, "after 2");
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn a_worker_added_by_a_restricted_proxy_gets_no_input_fetch() {
+    let e1 = EvaluationId::now_v7();
+    let case =
+        SchedulerCase::start_with_job_policy(shape().evalq(e1), Arc::new(TrustedSubstitutionsOnly))
+            .await;
+    evaluating(&case, W1, e1).await;
+    case.connect_proxy_session(RESTRICTED_WORKER).await;
+    case.connect_added_worker(W2, RESTRICTED_WORKER, w_fetch())
+        .await;
+    case.job_limit(W2, JobKind::Build, 1).await;
+
+    case.input_request(W1, &eval_key(e1), "r1", SSH_REQUEST)
+        .await;
+    case.build_kick_pass().await;
+    assert!(fetch_signals(&case, W2).is_empty(), "after 1");
+
+    case.connect(W3, w_fetch()).await;
+    case.job_limit(W3, JobKind::Build, 1).await;
+    case.build_kick_pass().await;
+    assert_eq!(single_fetch(&case, &[W1, W2, W3]).worker, W3, "after 2");
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn an_input_without_response_from_a_vm_fails_the_request() {
+    let e1 = EvaluationId::now_v7();
+    let case = SchedulerCase::start(shape().evalq(e1)).await;
+    evaluating(&case, W1, e1).await;
+    case.connect_proxy_with_vm_kinds(PROXY, vec![x86_64_linux_vm_kind()])
+        .await;
+    case.connect_added_worker(W2, PROXY, w_fetch()).await;
+    case.job_limit(W2, JobKind::Build, 1).await;
+    case.input_request(W1, &eval_key(e1), "r1", SSH_REQUEST)
+        .await;
+    assert_eq!(single_fetch(&case, &[W1, W2]).worker, W2, "after 1");
+
+    case.run_input_fetch_expiry_after(Duration::from_secs(3600))
+        .await;
+    let answers = case.signals(W1);
+    assert!(
+        matches!(
+            answers.as_slice(),
+            [SessionSignal::InputResult {
+                outcome: InputOutcome::Failed { message },
+                ..
+            }] if message.contains("No worker responded to the input fetch")
+        ),
+        "after 2: the evaluation gets the failure, got {answers:?}"
+    );
+    assert_eq!(case.input_waits(), 0, "after 2: no input wait is left");
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn a_wrong_answer_does_not_end_an_input_wait_that_a_vm_can_serve() {
+    let e1 = EvaluationId::now_v7();
+    let case = SchedulerCase::start(shape().evalq(e1)).await;
+    evaluating(&case, W1, e1).await;
+    case.job_limit(W1, JobKind::Build, 1).await;
+    case.connect_proxy_with_vm_kinds(PROXY, vec![x86_64_linux_vm_kind()])
+        .await;
+    case.input_request(
+        W1,
+        &eval_key(e1),
+        "r1",
+        FETCH_TREE_GITHUB_REQUEST_JSON_WITH_NAR_HASH,
+    )
+    .await;
+    let fetch = single_fetch(&case, &[W1]);
+
+    let without_store_path = InputOutcome::Fetched {
+        response: serde_json::json!({ "narHash": "sha256-unused" }).to_string(),
+    };
+    case.input_fetched(W1, &fetch.fetch_id, without_store_path)
+        .await;
+
+    assert_eq!(
+        case.signals(W1),
+        vec![],
+        "no failure reaches the evaluation"
+    );
+    assert_eq!(case.input_waits(), 1, "the request still waits");
+
+    case.run_input_fetch_expiry_after(Duration::from_secs(3600))
+        .await;
+    let answers = case.signals(W1);
+    assert!(
+        matches!(
+            answers.as_slice(),
+            [SessionSignal::InputResult {
+                outcome: InputOutcome::Failed { message },
+                ..
+            }] if message.contains("that the content hash of the request names")
+        ),
+        "the failure of W1 is the message at the time limit, got {answers:?}"
+    );
+    assert_eq!(case.input_waits(), 0, "no input wait is left");
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn a_proxy_without_vm_kinds_does_not_count_as_a_fetch_worker() {
+    let e1 = EvaluationId::now_v7();
+    let case = SchedulerCase::start(shape().evalq(e1)).await;
+    evaluating(&case, W1, e1).await;
+    case.connect_proxy_session(PROXY).await;
+
+    case.input_request(W1, &eval_key(e1), "r1", SSH_REQUEST)
+        .await;
+
+    assert_eq!(
+        wait_messages(&case, e1).await,
+        vec!["waiting for a worker with network and secrets to fetch an input".to_owned()]
+    );
     case.finish().await;
 }
 

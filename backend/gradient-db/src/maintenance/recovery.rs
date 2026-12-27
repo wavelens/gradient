@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use crate::advisory_locks::LIVE_SERVER_LOCK_CLASS;
 use crate::deliveries::pending::release_dead_instance_claims;
 use crate::instance_event_batches::delete_event_batches_for_instance;
+use crate::proxy_added_workers::DISCONNECTED_WORKER_TIMEOUT;
 use crate::scheduling::cluster::{ClusterRecovery, close_ended_server_attempts};
 use crate::server_instance::liveness_advisory_lock_is_held;
 use crate::worker_connection::close_open_connections;
@@ -43,7 +44,11 @@ crate::sql_fn! {
 fn jobs_held_until(reclaim_grace: Duration) -> Result<Expr, DbErr> {
     let grace =
         chrono::TimeDelta::from_std(reclaim_grace).map_err(|e| DbErr::Custom(e.to_string()))?;
-    Ok(Expr::value(gradient_types::now() + grace))
+    let now = gradient_types::now();
+    Ok(Expr::cust_with_values(
+        r#"CASE WHEN "worker_connection"."proxy_worker_id" IS NULL THEN $1::timestamp ELSE $2::timestamp END"#,
+        [now + grace, now + DISCONNECTED_WORKER_TIMEOUT],
+    ))
 }
 
 #[derive(Debug)]
@@ -446,6 +451,40 @@ mod tests {
             Some(ConnectionCloseReason::ServerEnded)
         );
         assert!(live_row_after_release.jobs_held_until > live_row_after_release.disconnected_at);
+    }
+
+    #[tokio::test]
+    async fn jobs_of_added_workers_are_held_two_minutes_after_the_end_of_their_instance() {
+        let db = shape().into_database().await;
+        let conn = db.connection();
+        let own = open_connection(&conn, "w1", None).await;
+        let added = open_connection(&conn, "w2", None).await;
+        db.execute(&format!(
+            "UPDATE worker_connection SET proxy_worker_id = 'proxy' WHERE id = '{}'",
+            added.into_inner()
+        ))
+        .await;
+
+        end_dead_instances(
+            &conn,
+            Duration::from_secs(600),
+            &FreeLockSince::new(Duration::ZERO),
+        )
+        .await
+        .expect("the pass runs");
+
+        let mut held_seconds = Vec::new();
+        for id in [own, added] {
+            let row = db
+                .find::<EWorkerConnection>(id)
+                .await
+                .expect("the connection");
+            let hold = row.jobs_held_until.expect("a hold")
+                - row.disconnected_at.expect("the connection is closed");
+            held_seconds.push((hold.as_seconds_f64() / 10.0).round() * 10.0);
+        }
+        db.finish().await;
+        assert_eq!(held_seconds, [600.0, 120.0]);
     }
 
     #[test]

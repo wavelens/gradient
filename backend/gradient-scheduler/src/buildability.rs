@@ -231,14 +231,28 @@ pub(crate) fn exec_waiting_reason(
     job: &PendingExecJob,
     workers_by_instance: &[Vec<WorkerCaps>],
 ) -> Option<WaitingReason> {
+    if job.spec.nodes <= 1 {
+        return waiting_reason_on_workers(job, &workers_by_instance.concat());
+    }
+
+    let workers_by_instance: Vec<Vec<WorkerCaps>> = workers_by_instance
+        .iter()
+        .map(|workers| {
+            workers
+                .iter()
+                .filter(|worker| worker.proxy_worker_id.is_none())
+                .cloned()
+                .collect()
+        })
+        .collect();
     let workers = workers_by_instance.concat();
     let reason = waiting_reason_on_workers(job, &workers);
-    if job.spec.nodes <= 1 || !reason.as_ref().is_none_or(waits_for_free_devices) {
+    if !reason.as_ref().is_none_or(waits_for_free_devices) {
         return reason;
     }
 
     let mut busy_instance = None;
-    for workers in workers_by_instance {
+    for workers in &workers_by_instance {
         match waiting_reason_on_workers(job, workers) {
             None => return None,
             Some(reason) if waits_for_free_devices(&reason) => busy_instance = Some(reason),

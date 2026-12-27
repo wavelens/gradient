@@ -16,13 +16,14 @@ use gradient_pool::session_port::SessionSignal;
 use gradient_wire::types::{
     BuildFailureKind, BuildMetrics, BuildOutput, BuildStage, BumpedInputWire, DiscoveredDerivation,
     EvalMessageLevel, EvalStatsReport, GradientCapabilities, InputOutcome, JobKind, JobPhaseSpan,
+    VmKind,
 };
 use gradient_wire::worker_store_path_bloom_filter::WorkerStorePathBloomFilter;
 
 use super::aliases;
 use super::shapes::{Profile, eval_key, w_all};
 use super::{InputsCommitted, SchedulerCase, Session, SessionJob, lock, new_port};
-use crate::actor::SchedulerMsg;
+use crate::actor::{Registered, SchedulerMsg};
 use crate::jobs::{
     Assignment, AssignmentMessage, DispatchAction, PendingJob, Reattached, build_job_key,
 };
@@ -33,6 +34,7 @@ use crate::{ReportedTimeline, failed_job_outcome};
 const BUILD_PREFIX: &str = "build:";
 const EVAL_PREFIX: &str = "eval:";
 const NEWEST_PROTOCOL: u16 = *gradient_wire::PROTO_VERSIONS.end();
+const ADDED_WORKER_RECONNECT_TIMEOUT: Duration = Duration::from_secs(120);
 
 #[derive(Clone, Debug)]
 pub(crate) struct Failure {
@@ -203,6 +205,76 @@ impl SchedulerCase {
         .await;
     }
 
+    pub async fn connect_proxy_session(&self, proxy: &str) {
+        self.register_session_with_connection_facts(
+            proxy,
+            w_all(),
+            ProjectAccess::AllProjects,
+            crate::ConnectionFacts {
+                protocol_version: NEWEST_PROTOCOL,
+                worker_reconnect_timeout: Some(ADDED_WORKER_RECONNECT_TIMEOUT),
+                manages_workers: true,
+                ..Default::default()
+            },
+        )
+        .await;
+    }
+
+    pub async fn connect_proxy_with_vm_kinds(&self, proxy: &str, kinds: Vec<VmKind>) {
+        self.connect_proxy_session(proxy).await;
+        self.scheduler
+            .set_vm_kinds(proxy, kinds)
+            .await
+            .expect("the scheduler stores the VM kinds of the proxy");
+    }
+
+    pub async fn connect_added_worker(&self, worker: &str, proxy: &str, profile: Profile) {
+        self.db
+            .execute(&format!(
+                "INSERT INTO proxy_added_workers \
+                 (worker_id, proxy_worker_id, display_name, proxy_proof, added_at) \
+                 VALUES ('{worker}', '{proxy}', 'VM {worker}', '{{}}'::jsonb, \
+                         now() AT TIME ZONE 'UTC') \
+                 ON CONFLICT DO NOTHING"
+            ))
+            .await;
+        self.register_session_with_connection_facts(
+            worker,
+            profile,
+            ProjectAccess::AllProjects,
+            crate::ConnectionFacts {
+                reclaims_jobs: true,
+                protocol_version: NEWEST_PROTOCOL,
+                worker_reconnect_timeout: Some(ADDED_WORKER_RECONNECT_TIMEOUT),
+                proxy_worker_id: Some(proxy.to_owned()),
+                manages_workers: false,
+            },
+        )
+        .await;
+    }
+
+    pub async fn try_register_added_worker(
+        &self,
+        worker: &str,
+        proxy: &str,
+        profile: Profile,
+    ) -> anyhow::Result<Registered> {
+        self.scheduler
+            .register_worker(
+                worker,
+                profile.caps,
+                ProjectAccess::AllProjects,
+                self.port_of(worker),
+                crate::ConnectionFacts {
+                    protocol_version: NEWEST_PROTOCOL,
+                    proxy_worker_id: Some(proxy.to_owned()),
+                    ..Default::default()
+                },
+                tokio::sync::mpsc::unbounded_channel().0,
+            )
+            .await
+    }
+
     async fn register(
         &self,
         worker: &str,
@@ -210,6 +282,26 @@ impl SchedulerCase {
         project_access: ProjectAccess,
         reclaims_jobs: bool,
         protocol_version: u16,
+    ) {
+        self.register_session_with_connection_facts(
+            worker,
+            profile,
+            project_access,
+            crate::ConnectionFacts {
+                reclaims_jobs,
+                protocol_version,
+                ..Default::default()
+            },
+        )
+        .await;
+    }
+
+    async fn register_session_with_connection_facts(
+        &self,
+        worker: &str,
+        profile: Profile,
+        project_access: ProjectAccess,
+        facts: crate::ConnectionFacts,
     ) {
         let port = self.port_of(worker);
         let (assignment_sender, assignment_receiver) = tokio::sync::mpsc::unbounded_channel();
@@ -220,10 +312,7 @@ impl SchedulerCase {
                 profile.caps.clone(),
                 project_access.clone(),
                 port,
-                crate::ConnectionFacts {
-                    reclaims_jobs,
-                    protocol_version,
-                },
+                facts.clone(),
                 assignment_sender,
             )
             .await
@@ -237,6 +326,7 @@ impl SchedulerCase {
         if let Some(session) = lock(&self.sessions).get_mut(worker) {
             session.caps = profile.caps;
             session.project_access = project_access;
+            session.connection_facts = facts;
             session.last_seen = registered.last_seen;
         }
         lock(&self.connected_workers).insert(worker.to_owned());
@@ -255,6 +345,7 @@ impl SchedulerCase {
                 inbox,
                 caps: Default::default(),
                 project_access: ProjectAccess::no_project_access(),
+                connection_facts: Default::default(),
                 last_seen: Default::default(),
                 jobs: HashMap::new(),
                 sent_ready_jobs: HashMap::new(),
@@ -1030,7 +1121,7 @@ impl SchedulerCase {
             self.remember(worker, key, *assignment_id, job.clone());
             active.push(Reattached::single((*key).to_owned(), *assignment_id, job));
         }
-        let (caps, project_access, port) = {
+        let (caps, project_access, facts, port) = {
             let sessions = lock(&self.sessions);
             let session = sessions
                 .get(worker)
@@ -1038,6 +1129,7 @@ impl SchedulerCase {
             (
                 session.caps.clone(),
                 session.project_access.clone(),
+                session.connection_facts.clone(),
                 std::sync::Arc::clone(&session.port),
             )
         };
@@ -1052,7 +1144,8 @@ impl SchedulerCase {
                 active,
                 crate::ConnectionFacts {
                     reclaims_jobs: false,
-                    protocol_version: *gradient_wire::PROTO_VERSIONS.end(),
+                    protocol_version: NEWEST_PROTOCOL,
+                    ..facts
                 },
                 assignment_sender,
             )

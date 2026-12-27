@@ -7,7 +7,7 @@
 use gradient_db::lookup::by_id;
 use gradient_db::scheduling::assignment_record::{
     abandon_open_except_taken_over, eval_attempts, eval_of_key, exec_job_of_continuation_key,
-    exec_job_of_key, shared_build_of_key,
+    exec_job_of_key, select_jobs_ended_by_proxy_worker_removal, shared_build_of_key,
 };
 use gradient_db::status::{
     EvaluationFailure, set_evaluation_waiting_without_open_dispatch,
@@ -16,7 +16,7 @@ use gradient_db::status::{
 use gradient_db::{DbContext, WorkerDb};
 use gradient_entity::evaluation::EvaluationStatus;
 use gradient_graph::policy::MAX_JOB_ASSIGN_ATTEMPTS;
-use gradient_graph::{ContinuationOutcome, Graph, Transition};
+use gradient_graph::{ContinuationOutcome, Graph, OrphanCause, Transition};
 use gradient_types::*;
 use tracing::{info, warn};
 
@@ -53,7 +53,7 @@ pub(crate) async fn close_dispatch_rows_and_requeue_jobs(
     graph: &Graph,
     dispatch_rows: &[DispatchedJobId],
     observed_peak_ram_mb: &std::collections::HashMap<String, u64>,
-    cause: gradient_graph::OrphanCause,
+    cause: OrphanCause,
 ) {
     let keys = match abandon_open_except_taken_over(
         &db.worker_db,
@@ -82,7 +82,34 @@ pub(crate) async fn requeue_closed_keys(
     graph: &Graph,
     keys: &[String],
     observed_peak_ram_mb: &std::collections::HashMap<String, u64>,
-    cause: gradient_graph::OrphanCause,
+    cause: OrphanCause,
+) {
+    if keys.is_empty() || cause != OrphanCause::WorkerLost {
+        return requeue_keys_for_cause(db, graph, keys, observed_peak_ram_mb, cause).await;
+    }
+
+    let removed = select_jobs_ended_by_proxy_worker_removal(&db.worker_db, keys)
+        .await
+        .unwrap_or_else(|e| {
+            warn!(error = %e, "Failed to look up which jobs ended because a proxy removed their worker. All of them count as jobs whose worker was lost.");
+            Default::default()
+        });
+    let (removed, lost): (Vec<String>, Vec<String>) =
+        keys.iter().cloned().partition(|key| removed.contains(key));
+    for (keys, cause) in [
+        (removed, OrphanCause::ProxyRemovedWorker),
+        (lost, OrphanCause::WorkerLost),
+    ] {
+        requeue_keys_for_cause(db, graph, &keys, observed_peak_ram_mb, cause).await;
+    }
+}
+
+async fn requeue_keys_for_cause(
+    db: &DbContext,
+    graph: &Graph,
+    keys: &[String],
+    observed_peak_ram_mb: &std::collections::HashMap<String, u64>,
+    cause: OrphanCause,
 ) {
     let shared_builds: Vec<DerivationBuildId> = keys
         .iter()
@@ -108,7 +135,7 @@ pub(crate) async fn requeue_closed_keys(
     }
 
     for exec_job in keys.iter().filter_map(|key| exec_job_of_key(key)) {
-        crate::job_handlers::lose_open_attempt(db, graph, exec_job).await;
+        crate::job_handlers::lose_open_attempt(db, graph, exec_job, cause).await;
     }
 
     for exec_job in keys
@@ -181,7 +208,7 @@ pub(crate) async fn requeue_cluster_members(db: &DbContext, graph: &Graph, jobs:
         && let Err(e) = graph
             .transition(Transition::OrphanedBuilds {
                 shared_builds,
-                cause: gradient_graph::OrphanCause::ClusterAttemptEnded,
+                cause: OrphanCause::ClusterAttemptEnded,
                 observed_peak_ram_mb: Default::default(),
             })
             .await

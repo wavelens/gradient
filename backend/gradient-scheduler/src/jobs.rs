@@ -2932,6 +2932,12 @@ impl JobTracker {
             .for_each(|held| held.deadline = held.deadline.max(deadline));
     }
 
+    pub fn reclaim_worker_ids(&self) -> impl Iterator<Item = &str> {
+        self.awaiting_reclaim
+            .values()
+            .map(|held| held.worker.as_str())
+    }
+
     pub fn take_unreclaimed(&mut self, now: Instant) -> Vec<(String, AwaitingReclaim)> {
         self.awaiting_reclaim
             .extract_if(|_, held| held.deadline <= now)
@@ -4873,7 +4879,7 @@ mod tests {
                 build: true,
                 ..Default::default()
             },
-            allowed_jobs: gradient_pool::AllowedJobs::of(worker, &policy),
+            allowed_jobs: gradient_pool::AllowedJobs::of(worker, None, &policy),
             ..Default::default()
         };
         let (restricted, other) = (caps(RESTRICTED_WORKER), caps("other"));

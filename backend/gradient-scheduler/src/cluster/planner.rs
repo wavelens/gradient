@@ -141,6 +141,7 @@ fn candidates(
             group.iter().any(|s| {
                 s.worker == **w
                     && s.kind == kind
+                    && s.caps.proxy_worker_id.is_none()
                     && visible_to(job, &s.authorized, Some(&s.caps))
                     && seats_split_member(member, s)
             })
@@ -249,6 +250,22 @@ mod tests {
         let placement = plan(&c, &slots, &ScoreLookup::new()).expect("placed");
 
         assert_eq!(workers(&placement), vec!["w2", "w1"]);
+    }
+
+    #[test]
+    fn an_added_worker_gets_no_cluster_member() {
+        let c = cluster(
+            false,
+            vec![build_member("a", None), build_member("b", None)],
+        );
+        let mut slots = [
+            slot("w1", None, "x86_64-linux"),
+            slot("w2", None, "x86_64-linux"),
+        ];
+        assert!(plan(&c, &slots, &ScoreLookup::new()).is_some());
+
+        slots[1].caps.proxy_worker_id = Some("proxy".into());
+        assert!(plan(&c, &slots, &ScoreLookup::new()).is_none());
     }
 
     #[test]

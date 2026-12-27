@@ -329,5 +329,8 @@ pub(crate) fn worker_info(id: &str, caps: WorkerCaps) -> WorkerInfo {
         download_speed_mbps: None,
         zone: None,
         exec: caps.exec,
+        proxy_worker_id: None,
+        manages_workers: false,
+        vm_kinds: Vec::new(),
     }
 }

@@ -24,7 +24,7 @@ use gradient_wire::worker_store_path_bloom_filter::decode_store_path_hash_into_t
 
 use super::{
     A, A_DEV, A_OUT, B, B_OUT, CaseShapes, SchedulerCase, drv, drv_path, eval_key, failure,
-    test_derivation_store_file_name, w_all, w_exec, with_attr, with_output,
+    test_derivation_store_file_name, w_all, w_exec, with_attr, with_output, x86_64_linux_vm_kind,
 };
 use crate::jobs::{Assignment, exec_job_key};
 use crate::test_jobs::allow_all;
@@ -286,6 +286,29 @@ async fn a_job_no_worker_can_run_fails_after_the_grace() {
             )
         ),
         "after 2: the job"
+    );
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn an_exec_job_waits_past_the_grace_for_a_vm_kind_that_can_run_it() {
+    let e1 = EvaluationId::now_v7();
+    let case = with_queued_job(e1, ssh_spec()).await;
+    case.connect(W1, w_exec(no_ssh_inventory())).await;
+    let mut vm_kind = x86_64_linux_vm_kind();
+    vm_kind.capabilities.exec = true;
+    vm_kind.exec = Some(inventory());
+    case.connect_proxy_with_vm_kinds("proxy", vec![vm_kind])
+        .await;
+
+    case.assign_exec_jobs().await;
+    case.backdate_unplaceable_exec_jobs(301);
+    case.assign_exec_jobs().await;
+
+    let job = the_job(&case).await;
+    assert_eq!(
+        (job.status, job.waiting_reason),
+        (ExecJobStatus::Queued, None)
     );
     case.finish().await;
 }

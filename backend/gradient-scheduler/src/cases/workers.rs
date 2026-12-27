@@ -12,11 +12,14 @@ use gradient_entity::build_attempt::{self, AttemptFailureReason, AttemptOutcome}
 use gradient_entity::derivation;
 use gradient_entity::derivation_build;
 use gradient_entity::dispatched_job::{self, DispatchedJobOutcome};
+use gradient_entity::eval_cost_report;
 use gradient_entity::eval_shard::{self, EvalShardState};
-use gradient_entity::evaluation::EvaluationStatus;
+use gradient_entity::evaluation::{EvaluationKind, EvaluationStatus};
 use gradient_entity::evaluation_message::MessageLevel;
 use gradient_entity::exec_job::{self, ExecJobStatus};
+use gradient_entity::exec_job_attempt::{self, AttemptEndReason};
 use gradient_entity::ids::{DispatchedJobId, EvaluationId, ProjectId};
+use gradient_entity::task_flake_input_source;
 use gradient_entity::worker_connection::ConnectionCloseReason;
 use gradient_entity::worker_sample::WorkerSampleState;
 use gradient_fixtures::shape::{Shape, shape};
@@ -24,16 +27,19 @@ use gradient_pool::ProjectAccess;
 use gradient_pool::session_port::SessionSignal;
 use gradient_types::exec::ExecInventory;
 use gradient_types::waiting_reason::{EvalCapability, WaitingReason};
+use gradient_wire::Rejection;
 use gradient_wire::types::{
-    BuildFailureKind, DiscoveredDerivation, FinishedShard, FlakeStep, Job, JobKind,
+    BuildFailureKind, DiscoveredDerivation, EvalMessageLevel, EvalStatsReport, FinishedShard,
+    FlakeInputSourceWire, FlakeStep, Job, JobKind,
 };
 
 use super::eval_queue::{drv_file, with_inline_bytes};
 use super::exec::{inventory, spec, with_queued_job};
+use super::inputs::SSH_REQUEST;
 use super::{
     A, A_OUT, B, B_OUT, C, C_OUT, CaseShapes, D, D_OUT, N, N_OUT, SchedulerCase, Totals, ago,
-    attr_of, drv, eval_key, failure, is_recent, output_nar, w_all, w_build, w_eval, w_exec,
-    w_network_build, w_network_eval, with_attr, with_output,
+    attr_of, drv, drv_path, eval_key, failure, is_recent, output_nar, w_all, w_build, w_eval,
+    w_exec, w_network_build, w_network_eval, with_attr, with_output,
 };
 use crate::jobs::{Assignment, RevokedJobs};
 use crate::reclaim::Reclaimed;
@@ -42,6 +48,8 @@ const W1: &str = "w1";
 const W2: &str = "w2";
 const W3: &str = "w3";
 const W9: &str = "w9";
+const PROXY: &str = "proxy";
+const FLAKE_SOURCE: &str = "/nix/store/00000000000000000000000000000000-source";
 
 const DEACTIVATED: &str = "project deactivated worker";
 const CAPABILITY_LOST: &str = "worker lost a capability needed by this job";
@@ -2326,6 +2334,7 @@ async fn w40_second_connection_for_live_worker_id_is_refused_and_first_session_k
             crate::ConnectionFacts {
                 reclaims_jobs: true,
                 protocol_version: *gradient_wire::PROTO_VERSIONS.end(),
+                ..Default::default()
             },
             tokio::sync::mpsc::unbounded_channel().0,
         )
@@ -2841,6 +2850,695 @@ async fn an_admin_drain_and_an_access_recheck_reach_a_worker_of_another_instance
     case.finish().await;
 }
 
+async fn request_running_build(case: &SchedulerCase, worker: &str) -> (String, DispatchedJobId) {
+    let assignment = case
+        .request_job(worker, JobKind::Build)
+        .await
+        .unwrap_or_else(|| panic!("{worker} gets a build job"));
+    let key = assignment.job_id().to_owned();
+    case.report_building(worker, &key).await;
+    (key, assignment.assignment_id())
+}
+
+async fn remove_worker_as_session(case: &SchedulerCase, worker: &str) {
+    case.db
+        .execute(&format!(
+            "DELETE FROM proxy_added_workers WHERE worker_id = '{worker}'"
+        ))
+        .await;
+    case.scheduler
+        .remove_worker(worker)
+        .await
+        .expect("the worker is removed");
+}
+
+#[tokio::test]
+async fn a_proxy_session_never_gets_a_job() {
+    let (e1, e2) = (EvaluationId::now_v7(), EvaluationId::now_v7());
+    let case = SchedulerCase::start(shape().one(e1, A, A_OUT).evalq(e2)).await;
+    case.connect_proxy_session(PROXY).await;
+    case.admit_startable_moves().await;
+    case.assign_queued_evals().await;
+    assert!(case.pending(&eval_key(e2)).await, "after 1: pending");
+
+    for kind in [JobKind::Build, JobKind::Flake, JobKind::Exec] {
+        case.limit_above_used_returns_none(PROXY, kind).await;
+    }
+    let (workers, _, _) = case
+        .scheduler
+        .metrics_snapshot()
+        .await
+        .expect("the scheduler counts");
+    assert_eq!(workers, 0, "after 2: connected workers");
+
+    case.connect_added_worker(W1, PROXY, w_all()).await;
+    assert!(
+        case.request_job(W1, JobKind::Build).await.is_some(),
+        "after 3: W1 gets build:A"
+    );
+    assert!(
+        case.request_job(W1, JobKind::Flake).await.is_some(),
+        "after 3: W1 gets eval:E2"
+    );
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn the_connection_of_an_added_worker_stores_its_proxy_and_display_name() {
+    let case = SchedulerCase::start(shape()).await;
+    case.connect_proxy_session(PROXY).await;
+    case.connect_added_worker(W1, PROXY, w_all()).await;
+
+    let proxy_and_name = |rows: Vec<gradient_entity::worker_connection::Model>| {
+        rows.into_iter()
+            .map(|row| (row.proxy_worker_id, row.display_name))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        proxy_and_name(case.connections(W1).await),
+        vec![(Some(PROXY.to_owned()), Some("VM w1".to_owned()))]
+    );
+    assert_eq!(
+        proxy_and_name(case.connections(PROXY).await),
+        vec![(None, None)]
+    );
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn a_worker_that_left_the_list_of_its_proxy_cannot_register() {
+    let case = SchedulerCase::start(shape()).await;
+    case.connect_added_worker(W1, PROXY, w_all()).await;
+    case.connect_added_worker(W2, "other-proxy", w_all()).await;
+    case.disconnect(W1).await;
+    case.disconnect(W2).await;
+    case.db
+        .execute(&format!(
+            "DELETE FROM proxy_added_workers WHERE worker_id = '{W1}'"
+        ))
+        .await;
+
+    for worker in [W1, W2] {
+        let refused = case
+            .try_register_added_worker(worker, PROXY, w_all())
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("{worker} is refused"));
+        assert_eq!(
+            refused.downcast_ref::<Rejection>(),
+            Some(&Rejection::WorkerDeactivated),
+            "{worker}: {refused:#}"
+        );
+        assert!(
+            !case
+                .scheduler
+                .is_worker_connected_anywhere(worker)
+                .await
+                .expect("the connections are readable"),
+            "{worker} has no open connection"
+        );
+    }
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn jobs_of_a_lost_added_worker_wait_two_minutes() {
+    let case = SchedulerCase::start(shape().one(EvaluationId::now_v7(), A, A_OUT)).await;
+    case.connect_proxy_session(PROXY).await;
+    case.connect_added_worker(W1, PROXY, w_all()).await;
+    let (a, a1) = building_on_w1(&case).await;
+    case.disconnect(W1).await;
+
+    case.requeue_unreclaimed_after(Duration::from_secs(100))
+        .await;
+    assert_eq!(
+        case.sb(A).await.status,
+        BuildStatus::Building,
+        "after 100 s: sb(A).status"
+    );
+    case.check("100 s").await;
+
+    case.requeue_unreclaimed_after(Duration::from_secs(121))
+        .await;
+    assert_eq!(
+        case.sb(A).await.status,
+        BuildStatus::Queued,
+        "after 121 s: sb(A).status"
+    );
+    assert_eq!(
+        closes(&case.assignments(&a).await),
+        vec![(a1, Some(DispatchedJobOutcome::Abandoned))],
+        "after 121 s: dj(build:A)"
+    );
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn jobs_of_a_removed_worker_are_queued_at_once() {
+    let case = SchedulerCase::start(shape().two(EvaluationId::now_v7()).one(
+        EvaluationId::now_v7(),
+        C,
+        C_OUT,
+    ))
+    .await;
+    let second = case.second_instance().await;
+    case.connect_proxy_session(PROXY).await;
+    case.connect_added_worker(W1, PROXY, w_all()).await;
+    case.connect_added_worker(W2, PROXY, w_all()).await;
+    second.connect_added_worker(W3, PROXY, w_all()).await;
+    case.admit_startable_moves().await;
+    let (connected, _) = request_running_build(&case, W1).await;
+    let (held, _) = request_running_build(&case, W2).await;
+    second.resync_startable_set().await;
+    let (on_second_instance, _) = request_running_build(&second, W3).await;
+    case.disconnect(W2).await;
+    drain_signals(&case, &[W1]);
+    drain_signals(&second, &[W3]);
+
+    remove_worker_as_session(&case, W1).await;
+    assert!(case.open_assignment(&connected).await.is_none());
+    assert!(case.pending(&connected).await, "after 1: the build of W1");
+    assert!(case.signals(W1).contains(&SessionSignal::Reauth));
+
+    remove_worker_as_session(&case, W2).await;
+    assert!(case.open_assignment(&held).await.is_none());
+    assert!(case.pending(&held).await, "after 2: the build of W2");
+
+    remove_worker_as_session(&case, W3).await;
+    second
+        .scheduler
+        .apply_worker_commands()
+        .await
+        .expect("the instance of W3 applies the commands");
+    assert!(case.open_assignment(&on_second_instance).await.is_none());
+    assert!(
+        second.pending(&on_second_instance).await,
+        "after 3: the build of W3"
+    );
+    assert!(second.signals(W3).contains(&SessionSignal::Reauth));
+
+    for path in [A, B, C] {
+        assert_eq!(
+            case.sb(path).await.status,
+            BuildStatus::Queued,
+            "after 3: sb({path}).status"
+        );
+    }
+    second.finish().await;
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn a_removed_worker_does_not_count_as_a_worker_loss_of_the_build() {
+    let e1 = EvaluationId::now_v7();
+    let case = SchedulerCase::start(lost_workers(shape().one(e1, A, A_OUT), 9)).await;
+    case.connect_proxy_session(PROXY).await;
+    case.connect_added_worker(W1, PROXY, w_all()).await;
+    building_on_w1(&case).await;
+
+    remove_worker_as_session(&case, W1).await;
+
+    let attempts = verdicts(&case.attempts(A).await);
+    assert_eq!(attempts.len(), 10);
+    assert_eq!(attempts.last(), Some(&(AttemptOutcome::Aborted, None)));
+    assert_eq!(case.sb(A).await.status, BuildStatus::Queued);
+    assert_eq!(case.evaluation(e1).await.status, EvaluationStatus::Building);
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn a_worker_that_disconnected_before_proxy_removal_counts_as_the_tenth_worker_loss() {
+    let e1 = EvaluationId::now_v7();
+    let case = SchedulerCase::start(lost_workers(shape().one(e1, A, A_OUT), 9)).await;
+    case.connect_proxy_session(PROXY).await;
+    case.connect_added_worker(W1, PROXY, w_all()).await;
+    building_on_w1(&case).await;
+    case.disconnect(W1).await;
+    assert_eq!(
+        case.sb(A).await.status,
+        BuildStatus::Building,
+        "after 1: the build is held for W1"
+    );
+
+    remove_worker_as_session(&case, W1).await;
+
+    let attempts = verdicts(&case.attempts(A).await);
+    assert_eq!(attempts.len(), 10);
+    assert_eq!(
+        attempts.last(),
+        Some(&(
+            AttemptOutcome::Failed,
+            Some(AttemptFailureReason::WorkerLost)
+        ))
+    );
+    assert_eq!(case.sb(A).await.status, BuildStatus::FailedPermanent);
+    assert_eq!(case.evaluation(e1).await.status, EvaluationStatus::Failed);
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn added_workers_are_removed_two_minutes_after_the_last_connection_of_their_proxy() {
+    let case = SchedulerCase::start(shape().one(EvaluationId::now_v7(), A, A_OUT)).await;
+    case.connect_proxy_session(PROXY).await;
+    case.connect_added_worker(W1, PROXY, w_all()).await;
+    let (a, _) = building_on_w1(&case).await;
+    case.disconnect(PROXY).await;
+
+    for (seconds, status) in [(110, BuildStatus::Building), (121, BuildStatus::Queued)] {
+        case.db
+            .execute(&format!(
+                "UPDATE worker_connection SET disconnected_at = \
+                 now() AT TIME ZONE 'UTC' - interval '{seconds} seconds' \
+                 WHERE worker_id = '{PROXY}'"
+            ))
+            .await;
+        case.scheduler
+            .apply_worker_commands()
+            .await
+            .expect("the commands are applied");
+        assert_eq!(case.sb(A).await.status, status, "after {seconds} s");
+    }
+    assert!(case.pending(&a).await);
+    assert!(case.signals(W1).contains(&SessionSignal::Reauth));
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn draining_a_proxy_drains_present_and_later_workers() {
+    let case = SchedulerCase::start(shape().two(EvaluationId::now_v7())).await;
+    let second = case.second_instance().await;
+    case.connect_proxy_session(PROXY).await;
+    case.connect_added_worker(W1, PROXY, w_all()).await;
+    second.connect_added_worker(W3, PROXY, w_all()).await;
+    case.admit_startable_moves().await;
+    second.resync_startable_set().await;
+    drain_signals(&case, &[W1]);
+    drain_signals(&second, &[W3]);
+
+    case.scheduler
+        .mark_worker_draining_by_admin(PROXY)
+        .await
+        .expect("the drain is stored");
+    case.connect_added_worker(W2, PROXY, w_all()).await;
+    second
+        .scheduler
+        .apply_worker_commands()
+        .await
+        .expect("the second instance applies the drain");
+    for (instance, worker) in [(&case, W1), (&case, W2), (&second, W3)] {
+        assert!(
+            instance.signals(worker).contains(&SessionSignal::Draining),
+            "after 1: {worker}"
+        );
+        assert!(
+            instance.request_job(worker, JobKind::Build).await.is_none(),
+            "after 1: {worker} gets no job"
+        );
+    }
+
+    case.scheduler
+        .mark_worker_draining_by_admin(W2)
+        .await
+        .expect("the drain of W2 is stored");
+    case.scheduler
+        .cancel_worker_admin_drain(PROXY)
+        .await
+        .expect("the drain of the proxy is removed");
+    assert!(case.signals(W1).contains(&SessionSignal::DrainCancelled));
+    assert!(case.request_job(W1, JobKind::Build).await.is_some());
+    assert!(!case.signals(W2).contains(&SessionSignal::DrainCancelled));
+    assert!(
+        case.request_job(W2, JobKind::Build).await.is_none(),
+        "after 2: W2 keeps its own drain"
+    );
+    second.finish().await;
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn removing_a_worker_deletes_its_drain() {
+    let case = SchedulerCase::start(shape()).await;
+    case.connect_proxy_session(PROXY).await;
+    case.connect_added_worker(W1, PROXY, w_all()).await;
+    case.scheduler
+        .mark_worker_draining_by_admin(W1)
+        .await
+        .expect("the drain is stored");
+    assert!(case.scheduler.drained_workers.contains(W1));
+
+    remove_worker_as_session(&case, W1).await;
+
+    let drained =
+        gradient_db::cross_instance_worker_commands::load_drained_worker_ids(&case.db.connection())
+            .await
+            .expect("the drained workers load");
+    assert!(drained.is_empty(), "{drained:?}");
+    assert!(!case.scheduler.drained_workers.contains(W1));
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn a_drained_worker_removed_with_an_unapplied_report_gets_no_new_job() {
+    let case = SchedulerCase::start(shape().two(EvaluationId::now_v7())).await;
+    case.connect_proxy_session(PROXY).await;
+    case.connect_added_worker(W1, PROXY, w_all().slots(2)).await;
+    case.admit_startable_moves().await;
+    let builds = [
+        request_running_build(&case, W1).await,
+        request_running_build(&case, W1).await,
+    ];
+    let (a, b) = (case.key(A).await, case.key(B).await);
+    let a1 = builds
+        .iter()
+        .find_map(|(key, assignment)| (*key == a).then_some(*assignment))
+        .expect("W1 builds A");
+    let unapplied_reports = tokio::sync::watch::Sender::new(1_usize);
+    case.scheduler
+        .set_unapplied_report_count_receiver(W1, unapplied_reports.subscribe());
+    case.commit_nar(output_nar(A, A_OUT)).await;
+    case.scheduler.release_worker_slot(W1, &a, a1, true).await;
+    case.scheduler
+        .mark_worker_draining_by_admin(W1)
+        .await
+        .expect("the drain is stored");
+    drain_signals(&case, &[W1]);
+
+    remove_worker_as_session(&case, W1).await;
+
+    assert!(case.pending(&b).await, "after 1: build:B is queued at once");
+    assert!(case.open_assignment(&b).await.is_none());
+    assert!(!case.pending(&a).await, "after 1: build:A is not requeued");
+    assert_eq!(
+        closes(&case.assignments(&a).await),
+        vec![(a1, None)],
+        "after 1: dj(build:A) waits for its report"
+    );
+    assert!(!case.signals(W1).contains(&SessionSignal::DrainCancelled));
+    assert!(
+        case.request_job(W1, JobKind::Build).await.is_none(),
+        "after 1: W1 gets no job"
+    );
+
+    unapplied_reports.send_replace(0);
+    case.complete(W1, &a, a1, Vec::new(), 5).await;
+    assert_eq!(case.sb(A).await.status, BuildStatus::Completed);
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn a_worker_listed_again_before_its_removal_keeps_its_job() {
+    let case = SchedulerCase::start(shape().two(EvaluationId::now_v7())).await;
+    case.connect_proxy_session(PROXY).await;
+    case.connect_added_worker(W1, PROXY, w_all()).await;
+    case.connect_added_worker(W2, PROXY, w_all()).await;
+    case.admit_startable_moves().await;
+    let (listed, _) = request_running_build(&case, W1).await;
+    let (unlisted, _) = request_running_build(&case, W2).await;
+    drain_signals(&case, &[W1, W2]);
+    case.db
+        .execute(&format!(
+            "DELETE FROM proxy_added_workers WHERE worker_id = '{W2}'"
+        ))
+        .await;
+
+    case.scheduler
+        .remove_worker_missing_from_proxy(vec![W1.to_owned(), W2.to_owned()])
+        .await
+        .expect("the workers are removed");
+
+    assert!(case.open_assignment(&listed).await.is_some());
+    assert!(!case.signals(W1).contains(&SessionSignal::Reauth));
+    assert!(case.pending(&unlisted).await);
+    assert!(case.signals(W2).contains(&SessionSignal::Reauth));
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn a_removed_worker_stays_drained_after_its_drain_row_is_deleted() {
+    let case = SchedulerCase::start(shape().one(EvaluationId::now_v7(), A, A_OUT)).await;
+    case.connect_proxy_session(PROXY).await;
+    case.connect_added_worker(W1, PROXY, w_all()).await;
+    case.admit_startable_moves().await;
+    case.scheduler
+        .mark_worker_draining_by_admin(W1)
+        .await
+        .expect("the drain is stored");
+    drain_signals(&case, &[W1]);
+    for table in ["proxy_added_workers", "drained_worker"] {
+        case.db
+            .execute(&format!("DELETE FROM {table} WHERE worker_id = '{W1}'"))
+            .await;
+    }
+
+    case.scheduler
+        .sync_worker_drain_state()
+        .await
+        .expect("the drains are read");
+
+    assert!(!case.signals(W1).contains(&SessionSignal::DrainCancelled));
+    assert!(case.request_job(W1, JobKind::Build).await.is_none());
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn a_drain_cancelled_while_its_worker_registers_is_removed_from_the_worker() {
+    let case = SchedulerCase::start(shape().two(EvaluationId::now_v7())).await;
+    case.connect(W1, w_all()).await;
+    case.connect(W2, w_all()).await;
+    case.admit_startable_moves().await;
+    case.scheduler
+        .mark_connected_worker_draining_by_admin(W1)
+        .await;
+    case.draining(W2).await;
+    drain_signals(&case, &[W1, W2]);
+
+    case.scheduler
+        .apply_worker_commands()
+        .await
+        .expect("the commands are applied");
+
+    assert!(case.signals(W1).contains(&SessionSignal::DrainCancelled));
+    assert!(case.request_job(W1, JobKind::Build).await.is_some());
+    assert!(!case.signals(W2).contains(&SessionSignal::DrainCancelled));
+    assert!(
+        case.request_job(W2, JobKind::Build).await.is_none(),
+        "W2 keeps the drain it asked for itself"
+    );
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn a_removed_worker_does_not_count_as_a_worker_loss_of_the_exec_job() {
+    let case = queue_job_with_nine_lost_attempts().await;
+    case.connect_proxy_session(PROXY).await;
+    case.connect_added_worker(W1, PROXY, w_exec(inventory()))
+        .await;
+    request_exec_job_expect_some(&case, W1).await;
+
+    remove_worker_as_session(&case, W1).await;
+
+    assert_eq!(
+        read_job_status_and_last_attempt(&case).await,
+        (
+            ExecJobStatus::Queued,
+            10,
+            Some("the proxy removed the worker running the job".to_owned())
+        ),
+        "after 1: the removal"
+    );
+
+    case.connect(W2, w_exec(inventory())).await;
+    request_exec_job_expect_some(&case, W2).await;
+    case.disconnect(W2).await;
+    assert_eq!(
+        read_job_status_and_last_attempt(&case).await,
+        (
+            ExecJobStatus::Failed,
+            11,
+            Some("the worker running the job was lost".to_owned())
+        ),
+        "after 2: the tenth loss"
+    );
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn exec_job_fails_when_disconnect_before_proxy_removal_is_tenth_worker_loss() {
+    let case = queue_job_with_nine_lost_attempts().await;
+    case.connect_proxy_session(PROXY).await;
+    case.connect_added_worker(W1, PROXY, w_exec(inventory()))
+        .await;
+    request_exec_job_expect_some(&case, W1).await;
+    case.disconnect(W1).await;
+
+    remove_worker_as_session(&case, W1).await;
+
+    assert_eq!(
+        read_job_status_and_last_attempt(&case).await,
+        (
+            ExecJobStatus::Failed,
+            10,
+            Some("the worker running the job was lost".to_owned())
+        )
+    );
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn a_removed_worker_does_not_count_as_a_dispatch_of_the_evaluation() {
+    let e1 = EvaluationId::now_v7();
+    let case = SchedulerCase::start(closed_eval_rows(shape().evalq(e1), 7)).await;
+    let key = eval_key(e1);
+    case.connect_proxy_session(PROXY).await;
+    case.connect_added_worker(W1, PROXY, w_all()).await;
+    case.evalrun(W1, e1).await;
+    case.report_status(W1, &key, EvaluationStatus::Fetching)
+        .await;
+
+    remove_worker_as_session(&case, W1).await;
+    assert_eq!(
+        case.evaluation(e1).await.status,
+        EvaluationStatus::Waiting,
+        "after 1: the removal"
+    );
+
+    case.connect(W2, w_all()).await;
+    case.refresh_waiting_state().await;
+    case.evalrun(W2, e1).await;
+    case.report_status(W2, &key, EvaluationStatus::Fetching)
+        .await;
+    case.disconnect(W2).await;
+    assert_eq!(
+        case.evaluation(e1).await.status,
+        EvaluationStatus::Failed,
+        "after 2: the tenth dispatch"
+    );
+    case.finish().await;
+}
+
+async fn start_evaluation_after_worker_removal(
+    seed: Shape,
+    evaluation: EvaluationId,
+) -> SchedulerCase {
+    let case = SchedulerCase::start(seed).await;
+    case.connect_proxy_session(PROXY).await;
+    case.connect_added_worker(W1, PROXY, w_all()).await;
+    case.evalrun(W1, evaluation).await;
+    remove_worker_as_session(&case, W1).await;
+    case.connect(W2, w_all()).await;
+    case.refresh_waiting_state().await;
+    case.evalrun(W2, evaluation).await;
+    case
+}
+
+#[tokio::test]
+async fn late_input_and_statistics_from_a_removed_worker_are_ignored() {
+    let e1 = EvaluationId::now_v7();
+    let case = start_evaluation_after_worker_removal(shape().evalq(e1), e1).await;
+    let key = eval_key(e1);
+
+    for (worker, applied) in [(W1, 0), (W2, 1)] {
+        case.scheduler
+            .record_eval_metrics(worker, &key, EvalStatsReport::default())
+            .await
+            .expect("the statistics are handled");
+        case.scheduler
+            .handle_input_request(worker, &key, "r1".to_owned(), SSH_REQUEST.to_owned())
+            .await
+            .expect("the input request is handled");
+        assert_eq!(
+            case.db.rows::<eval_cost_report::Entity>().await.len(),
+            applied,
+            "statistics of {worker}"
+        );
+        assert_eq!(case.input_waits(), applied, "input request of {worker}");
+    }
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn late_evaluation_reports_from_a_removed_worker_are_ignored() {
+    let e1 = EvaluationId::now_v7();
+    let case = start_evaluation_after_worker_removal(shape().evalq(e1), e1).await;
+    let key = eval_key(e1);
+
+    let shard = take_planned_shard(&case, e1).await;
+    let reported = upload_evaluated_derivation(&case, &key).await;
+    let status_before = case.evaluation(e1).await.status;
+    assert_ne!(status_before, EvaluationStatus::EvaluatingDerivation);
+
+    for (worker, applied) in [(W1, false), (W2, true)] {
+        let scheduler = &case.scheduler;
+        for status in [
+            EvaluationStatus::Fetching,
+            EvaluationStatus::EvaluatingFlake,
+            EvaluationStatus::EvaluatingDerivation,
+        ] {
+            scheduler
+                .handle_eval_status_update(worker, &key, status)
+                .await;
+        }
+        scheduler
+            .persist_fetch_result(worker, &key, Some(FLAKE_SOURCE.to_owned()), false, vec![])
+            .await;
+        send_evaluation_result(&case, worker, &key, &reported)
+            .await
+            .expect("the evaluation result is handled");
+        send_finished_shard_report(&case, worker, &key, &shard).await;
+
+        let evaluation = case.evaluation(e1).await;
+        let expected_status = if applied {
+            EvaluationStatus::EvaluatingDerivation
+        } else {
+            status_before
+        };
+        assert_eq!(evaluation.status, expected_status, "status of {worker}");
+        assert_eq!(
+            evaluation.flake_source,
+            applied.then(|| FLAKE_SOURCE.to_owned()),
+            "fetch result of {worker}"
+        );
+        assert_eq!(
+            case.db.rows::<derivation::Entity>().await.len(),
+            usize::from(applied),
+            "evaluation result of {worker}"
+        );
+        let shard_states: Vec<_> = case
+            .db
+            .rows::<eval_shard::Entity>()
+            .await
+            .iter()
+            .map(|row| row.state)
+            .collect();
+        let expected_shard = if applied {
+            EvalShardState::Done
+        } else {
+            EvalShardState::Running
+        };
+        assert_eq!(shard_states, [expected_shard], "shard report of {worker}");
+    }
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn a_refused_result_from_a_removed_worker_does_not_fail_the_evaluation() {
+    let e1 = EvaluationId::now_v7();
+    let case = start_evaluation_after_worker_removal(shape().evalq(e1), e1).await;
+    let key = eval_key(e1);
+
+    for (worker, failed) in [(W1, false), (W2, true)] {
+        case.scheduler
+            .mark_evaluation_failed_for_refused_message(worker, &key, "too large")
+            .await;
+        assert_eq!(
+            case.evaluation(e1).await.status == EvaluationStatus::Failed,
+            failed,
+            "refused result of {worker}"
+        );
+    }
+    case.finish().await;
+}
+
 #[tokio::test]
 async fn evaluation_result_and_finished_shard_are_applied_while_core_restarts() {
     let e1 = EvaluationId::now_v7();
@@ -2959,6 +3657,38 @@ async fn dropped_result_record_is_removed_when_the_job_is_queued_again_or_its_ev
     }
 }
 
+#[tokio::test]
+async fn removed_worker_result_and_shard_report_are_ignored_after_core_restart() {
+    let e1 = EvaluationId::now_v7();
+    let case = SchedulerCase::start(shape().evalq(e1)).await;
+    let key = eval_key(e1);
+    case.connect_proxy_session(PROXY).await;
+    case.connect_added_worker(W1, PROXY, w_all()).await;
+    case.evalrun(W1, e1).await;
+    let shard = take_planned_shard(&case, e1).await;
+    let uploaded = upload_evaluated_derivation(&case, &key).await;
+    remove_worker_as_session(&case, W1).await;
+    case.respawn_core().await;
+    let status_before = case.evaluation(e1).await.status;
+
+    send_evaluation_result(&case, W1, &key, &uploaded)
+        .await
+        .expect("the result of the removed worker is ignored");
+    send_finished_shard_report(&case, W1, &key, &shard).await;
+
+    assert!(case.db.rows::<derivation::Entity>().await.is_empty());
+    assert_eq!(
+        shard_states_and_attempts(&case).await,
+        [(EvalShardState::Running, 0)]
+    );
+    assert_eq!(case.evaluation(e1).await.status, status_before);
+
+    case.connect(W2, w_all()).await;
+    case.refresh_waiting_state().await;
+    case.evalrun(W2, e1).await;
+    case.finish().await;
+}
+
 async fn shard_states_and_attempts(case: &SchedulerCase) -> Vec<(EvalShardState, i16)> {
     case.db
         .rows::<eval_shard::Entity>()
@@ -2985,6 +3715,38 @@ async fn send_evaluation_result(
     case.scheduler
         .handle_eval_result(worker, key, vec![derivation.clone()], vec![], vec![])
         .await
+}
+
+#[tokio::test]
+async fn removed_worker_report_ignored_when_other_instance_evaluates() {
+    let e1 = EvaluationId::now_v7();
+    let case = SchedulerCase::start(shape().evalq(e1)).await;
+    let second = case.second_instance().await;
+    let key = eval_key(e1);
+    case.connect_proxy_session(PROXY).await;
+    case.connect_added_worker(W1, PROXY, w_all()).await;
+    case.evalrun(W1, e1).await;
+    remove_worker_as_session(&case, W1).await;
+    second.connect(W2, w_all()).await;
+    second.refresh_waiting_state().await;
+    second.evalrun(W2, e1).await;
+    case.respawn_core().await;
+    assert!(!case.pending(&key).await);
+    let shard = take_planned_shard(&case, e1).await;
+
+    send_finished_shard_report(&case, W1, &key, &shard).await;
+    assert_eq!(
+        case.db.rows::<eval_shard::Entity>().await[0].state,
+        EvalShardState::Running
+    );
+    send_finished_shard_report(&second, W2, &key, &shard).await;
+    assert_eq!(
+        case.db.rows::<eval_shard::Entity>().await[0].state,
+        EvalShardState::Done
+    );
+    drain_signals(&second, &[W2]);
+    second.finish().await;
+    case.finish().await;
 }
 
 async fn take_planned_shard(case: &SchedulerCase, evaluation: EvaluationId) -> eval_shard::Model {
@@ -3016,6 +3778,68 @@ async fn send_finished_shard_report(
         .mark_shard_done_and_insert_deferred_shards(worker, key, finished)
         .await
         .expect("the shard report is handled");
+}
+
+#[tokio::test]
+async fn late_removed_worker_reports_ignored() {
+    const MESSAGE: &str = "reported by the evaluator";
+    let e1 = EvaluationId::now_v7();
+    let seed = shape()
+        .evalq(e1)
+        .input_update("c0", "nix flake update", &["nixpkgs*"], true)
+        .evaluation_kind(EvaluationKind::InputUpdate)
+        .flake_update_pull_request(&["nixpkgs"])
+        .startable(A, A_OUT);
+    let case = start_evaluation_after_worker_removal(seed, e1).await;
+    let key = eval_key(e1);
+
+    for (worker, applied) in [(W1, false), (W2, true)] {
+        let scheduler = &case.scheduler;
+        scheduler
+            .persist_input_update_result(worker, &key, "{...}".to_owned(), Vec::new())
+            .await;
+        scheduler
+            .persist_input_update_expansion(worker, &key, vec!["nixpkgs".to_owned()])
+            .await;
+        let source = FlakeInputSourceWire {
+            name: "nixpkgs".to_owned(),
+            repository_url: "https://github.com/NixOS/nixpkgs".to_owned(),
+            branch: None,
+        };
+        scheduler
+            .persist_flake_input_sources(worker, &key, vec![source])
+            .await;
+        case.report_eval_message(worker, &key, EvalMessageLevel::Warning, "eval", MESSAGE)
+            .await;
+        scheduler
+            .handle_import_request(worker, &key, e1, "r1".to_owned(), vec![drv_path(A)])
+            .await
+            .expect("the import request is handled");
+
+        let update = case.input_update(e1).await.expect("the input update of E1");
+        let messages = case.messages(e1).await;
+        let effects = [
+            ("input update result", update.candidate_lock.is_some()),
+            ("input update expansion", case.evaluations().await.len() > 1),
+            (
+                "flake input sources",
+                !case
+                    .db
+                    .rows::<task_flake_input_source::Entity>()
+                    .await
+                    .is_empty(),
+            ),
+            (
+                "evaluation message",
+                messages.iter().any(|message| message.message == MESSAGE),
+            ),
+            ("import request", case.import_waits() > 0),
+        ];
+        for (report, has_effect) in effects {
+            assert_eq!(has_effect, applied, "{report} of {worker}");
+        }
+    }
+    case.finish().await;
 }
 
 #[tokio::test]
@@ -3600,6 +4424,43 @@ async fn waiting_of(
 ) -> (EvaluationStatus, Option<serde_json::Value>) {
     let row = case.evaluation(evaluation).await;
     (row.status, row.waiting_reason)
+}
+
+async fn queue_job_with_nine_lost_attempts() -> SchedulerCase {
+    let case = with_queued_job(EvaluationId::now_v7(), spec()).await;
+    let lost = i16::from(AttemptEndReason::Lost);
+    case.db
+        .execute(&format!(
+            "INSERT INTO exec_job_attempt \
+             (id, exec_job, assignment_id, worker, number, started_at, ended_at, end_reason) \
+             SELECT gen_random_uuid(), j.id, gen_random_uuid(), '{W9}', n, \
+             j.created_at, j.created_at, {lost} \
+             FROM exec_job j, generate_series(1, 9) n"
+        ))
+        .await;
+    case
+}
+
+async fn request_exec_job_expect_some(case: &SchedulerCase, worker: &str) {
+    case.assign_exec_jobs().await;
+    assert!(
+        case.request_job(worker, JobKind::Exec).await.is_some(),
+        "{worker} gets the exec job"
+    );
+}
+
+async fn read_job_status_and_last_attempt(
+    case: &SchedulerCase,
+) -> (ExecJobStatus, i32, Option<String>) {
+    let status = case.db.rows::<exec_job::Entity>().await[0].status;
+    let last = case
+        .db
+        .rows::<exec_job_attempt::Entity>()
+        .await
+        .into_iter()
+        .max_by_key(|attempt| attempt.number)
+        .expect("the exec job has an attempt");
+    (status, last.number, last.message)
 }
 
 fn lost_workers(seed: Shape, losses: usize) -> Shape {

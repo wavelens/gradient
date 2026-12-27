@@ -39,9 +39,13 @@ pub struct AllowedJobs {
 }
 
 impl AllowedJobs {
-    pub fn of(worker: &str, policy: &Arc<dyn WorkerJobPolicy>) -> Self {
+    pub fn of(
+        worker: &str,
+        proxy_worker_id: Option<&str>,
+        policy: &Arc<dyn WorkerJobPolicy>,
+    ) -> Self {
         Self {
-            worker: worker.to_owned(),
+            worker: proxy_worker_id.unwrap_or(worker).to_owned(),
             policy: Arc::clone(policy),
         }
     }

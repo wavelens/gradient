@@ -41,6 +41,7 @@ mod full_caches;
 mod job_handlers;
 mod nix_channel_polling_trigger_firing;
 mod realisations;
+pub mod requested_worker_dials;
 mod scoring;
 mod storage_backlog;
 mod supersede;
@@ -49,6 +50,7 @@ pub mod trigger_firing;
 mod unbuildable;
 mod uncommitted_job_assignments;
 mod unplaceable_exec_jobs;
+mod vm_kinds_to_workers;
 mod worker_lifecycle;
 mod worker_memory;
 mod worker_queued_job_counts;
@@ -103,6 +105,7 @@ pub struct Scheduler {
     pub(crate) build_kick: BuildKick,
     pub draining: draining::Draining,
     pub connection_failures: Arc<connection_failures::ConnectionFailures>,
+    pub requested_worker_dials: Arc<requested_worker_dials::RequestedWorkerDials>,
     pub drained_workers: Arc<drained_workers::DrainedWorkerSet>,
     pub(crate) import_waits: import_waits::ImportWaits,
     pub(crate) input_waits: input_waits::InputWaits,
@@ -164,6 +167,7 @@ impl Scheduler {
             build_kick: BuildKick::default(),
             draining: draining::Draining::default(),
             connection_failures: Arc::default(),
+            requested_worker_dials: Arc::default(),
             drained_workers: Arc::default(),
             import_waits: import_waits::ImportWaits::default(),
             input_waits: input_waits::InputWaits::default(),

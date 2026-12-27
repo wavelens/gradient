@@ -14,7 +14,7 @@ use gradient_pool::WorkerProfile;
 use gradient_types::exec::ExecInventory;
 use gradient_wire::types::{
     BuildOutput, DerivationOutput, DiscoveredDerivation, GradientCapabilities, JobPhase,
-    JobPhaseSpan,
+    JobPhaseSpan, VmKind,
 };
 
 use gradient_fixtures::shape::Shape;
@@ -174,6 +174,18 @@ pub(crate) fn w_network_secrets() -> Profile {
     Profile {
         caps: caps(true, true, false, false),
         hardware: None,
+    }
+}
+
+pub(crate) fn x86_64_linux_vm_kind() -> VmKind {
+    VmKind {
+        architectures: vec![X86.into()],
+        system_features: Vec::new(),
+        capabilities: caps(true, true, true, true),
+        cores: 4,
+        ram_mb: 8192,
+        slots: 1,
+        exec: None,
     }
 }
 

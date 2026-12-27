@@ -8,10 +8,10 @@ use gradient_db::lookup::by_ids;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use gradient_core::{WorkerJob, WorkerJobPolicy};
 use gradient_db::CacheDb;
 use gradient_db::metrics::cache_traffic::StorePathReader;
 use gradient_db::store_path_content_variant_reader_choice::StorePathContentVariantReader;
+use gradient_pool::{AllowedJobs, WorkerJob};
 use gradient_storage::NarStore;
 use gradient_types::ids::{CacheId, CacheUpstreamId, CachedPathId, ProjectId};
 use gradient_types::*;
@@ -31,6 +31,7 @@ pub(super) struct CacheQueryJob {
     pub(super) project: ProjectId,
     pub(super) content_variant_reader: StorePathContentVariantReader,
     pub(super) mapper: Option<StorePathMapper>,
+    pub(super) proxy_worker_id: Option<String>,
 }
 
 impl CacheQueryJob {
@@ -40,6 +41,7 @@ impl CacheQueryJob {
             project,
             content_variant_reader: StorePathContentVariantReader::Project(project),
             mapper: None,
+            proxy_worker_id: None,
         }
     }
 }
@@ -226,19 +228,13 @@ fn uncached_push_entry(path: &str) -> gradient_wire::types::CachedPath {
 }
 
 #[derive(Clone, Copy)]
-struct AllowedUpstreams<'a> {
-    worker: &'a str,
-    policy: &'a dyn WorkerJobPolicy,
-}
+struct AllowedUpstreams<'a>(&'a AllowedJobs);
 
 impl AllowedUpstreams<'_> {
     fn allow(&self, public_key: Option<&str>) -> bool {
-        self.policy.allows(
-            self.worker,
-            WorkerJob::Substitution {
-                verifying_keys: &[public_key.map(str::to_owned)],
-            },
-        )
+        self.0.contains(WorkerJob::Substitution {
+            verifying_keys: &[public_key.map(str::to_owned)],
+        })
     }
 }
 
@@ -766,10 +762,12 @@ async fn query(
         return Ok(result);
     }
 
-    let allowed = AllowedUpstreams {
+    let allowed_jobs = AllowedJobs::of(
         worker,
-        policy: &*handles.worker_job_policy,
-    };
+        job.proxy_worker_id.as_deref(),
+        &handles.worker_job_policy,
+    );
+    let allowed = AllowedUpstreams(&allowed_jobs);
     let mapper = match job.mapper {
         Some(mapper) => Some(mapper),
         None => project_mapper(&handles.db, project_id).await,
@@ -1033,7 +1031,7 @@ fn expand_references(raw: Option<&str>) -> Option<Vec<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gradient_core::ServerState;
+    use gradient_core::{ServerState, WorkerJobPolicy};
     use gradient_fixtures::mock::mock_db;
     use gradient_test_support::state::TestState;
     use gradient_wire::types::QueryMode;
@@ -1156,13 +1154,20 @@ mod tests {
             .build();
         let handles = SessionHandles::from_state(&state);
         let mut answered = Vec::new();
-        for worker in ["restricted", "other"] {
+        for (worker, proxy) in [
+            ("restricted", None),
+            ("other", None),
+            ("added by restricted", Some("restricted")),
+        ] {
             for (hash, name) in [(A_OUT, "a"), (B_OUT, "b")] {
                 let path = format!("/nix/store/{hash}-{name}");
                 let found = query(
                     &handles,
                     worker,
-                    CacheQueryJob::for_test_project(project),
+                    CacheQueryJob {
+                        proxy_worker_id: proxy.map(str::to_owned),
+                        ..CacheQueryJob::for_test_project(project)
+                    },
                     &[path],
                     &[],
                     QueryMode::Pull,
@@ -1183,6 +1188,8 @@ mod tests {
                 ("restricted", "b", false),
                 ("other", "a", true),
                 ("other", "b", true),
+                ("added by restricted", "a", true),
+                ("added by restricted", "b", false),
             ]
         );
         drop((handles, state));

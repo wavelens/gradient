@@ -60,7 +60,11 @@ impl SplitDecisions {
 pub fn split_seats(slots: &[Slot]) -> usize {
     let workers: BTreeSet<&str> = slots
         .iter()
-        .filter(|slot| slot.kind == SlotKind::Eval && !slot.caps.capabilities.federate)
+        .filter(|slot| {
+            slot.kind == SlotKind::Eval
+                && !slot.caps.capabilities.federate
+                && slot.caps.proxy_worker_id.is_none()
+        })
         .map(|slot| slot.worker.as_str())
         .collect();
 
@@ -321,6 +325,19 @@ mod tests {
 
         assert_eq!(min_free_ram_mb(&costs), Some(901));
         assert_eq!(min_free_ram_mb(&TaskEvalCosts::default()), None);
+    }
+
+    #[test]
+    fn split_evaluations_ignore_added_workers() {
+        let mut added = slot("w3", SlotKind::Eval, false);
+        added.caps.proxy_worker_id = Some("proxy".into());
+        let slots = [
+            slot("w1", SlotKind::Eval, false),
+            slot("w2", SlotKind::Eval, false),
+            added,
+        ];
+
+        assert_eq!(split_seats(&slots), 2);
     }
 
     #[test]

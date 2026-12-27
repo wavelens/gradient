@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use gradient_wire::types::{
     BuildMetrics, BuildStage, BuildUsageSample, DeviceRequest, ExecInventory, GradientCapabilities,
-    GuestSize, JobKind, ResourceUsageSegment, WorkerDiskSpace,
+    GuestSize, JobKind, ResourceUsageSegment, VmKind, WorkerDiskSpace,
 };
 use gradient_wire::worker_store_path_bloom_filter::WorkerStorePathBloomFilter;
 
@@ -57,6 +57,13 @@ impl std::fmt::Debug for WorkerSlot {
             Self::Draining(w) => f.debug_tuple("Draining").field(&w.shared).finish(),
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkerConnection {
+    pub worker_id: String,
+    pub proxy_worker_id: Option<String>,
+    pub admin_stop_requested: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -182,6 +189,25 @@ impl WorkerPool {
         }
     }
 
+    pub fn set_worker_session_facts(
+        &mut self,
+        id: &str,
+        proxy_worker_id: Option<String>,
+        manages_workers: bool,
+    ) {
+        if let Some(slot) = self.workers.get_mut(id) {
+            let shared = slot.shared_mut();
+            shared.proxy_worker_id = proxy_worker_id;
+            shared.manages_workers = manages_workers;
+        }
+    }
+
+    pub fn set_vm_kinds(&mut self, proxy_worker_id: &str, kinds: Vec<VmKind>) {
+        if let Some(slot) = self.workers.get_mut(proxy_worker_id) {
+            slot.shared_mut().vm_kinds = kinds;
+        }
+    }
+
     pub fn worker_protocol_version(&self, id: &str) -> u16 {
         self.workers
             .get(id)
@@ -195,8 +221,11 @@ impl WorkerPool {
     }
 
     pub fn request_reauth(&self, worker_id: &str) {
-        if let Some(slot) = self.workers.get(worker_id) {
-            slot.shared().session.signal(SessionSignal::Reauth);
+        for (id, slot) in &self.workers {
+            let worker = slot.shared();
+            if id == worker_id || worker.proxy_worker_id.as_deref() == Some(worker_id) {
+                worker.session.signal(SessionSignal::Reauth);
+            }
         }
     }
 
@@ -266,8 +295,10 @@ impl WorkerPool {
                 zone: s.zone.clone(),
                 endpoint: s.endpoint.clone(),
                 exec: s.exec_inventory(),
-                allowed_jobs: AllowedJobs::of(id, &self.job_policy),
+                allowed_jobs: AllowedJobs::of(id, s.proxy_worker_id.as_deref(), &self.job_policy),
                 protocol_version: s.protocol_version,
+                proxy_worker_id: s.proxy_worker_id.clone(),
+                manages_workers: s.manages_workers,
                 running_build_phases: Vec::new(),
             }
         })
@@ -542,7 +573,7 @@ impl WorkerPool {
     }
 
     pub fn fleet_observed_build_ram(&self) -> Option<Vec<(String, u64)>> {
-        let workers = || self.workers.values().map(WorkerSlot::shared);
+        let workers = || self.worker_slots_for_jobs().map(|(_, slot)| slot.shared());
         workers().all(|w| w.observes_build_ram).then(|| {
             workers()
                 .flat_map(WorkerShared::observed_build_ram)
@@ -591,10 +622,9 @@ impl WorkerPool {
 
     pub fn aggregate(&self) -> crate::Aggregate {
         crate::aggregate(
-            self.workers
-                .values()
-                .filter(|slot| !slot.is_draining())
-                .map(WorkerSlot::shared),
+            self.worker_slots_for_jobs()
+                .filter(|(_, slot)| !slot.is_draining())
+                .map(|(_, slot)| slot.shared()),
         )
     }
 
@@ -608,8 +638,16 @@ impl WorkerPool {
         }
     }
 
+    pub fn mark_draining_by_admin(&mut self, id: &str) {
+        self.mark_draining(id);
+        if let Some(slot) = self.workers.get_mut(id) {
+            slot.shared_mut().admin_stop_requested = true;
+        }
+    }
+
     pub fn cancel_draining(&mut self, id: &str) {
-        if let Some(slot) = self.workers.remove(id) {
+        if let Some(mut slot) = self.workers.remove(id) {
+            slot.shared_mut().admin_stop_requested = false;
             let new_slot = match slot {
                 WorkerSlot::Draining(w) => WorkerSlot::Active(w.into_active()),
                 active => active,
@@ -662,14 +700,14 @@ impl WorkerPool {
 
     pub fn has_free_build_slot(&self, worker_id: &str) -> bool {
         match self.workers.get(worker_id) {
-            Some(WorkerSlot::Active(worker)) => {
+            Some(WorkerSlot::Active(worker)) if !worker.manages_workers => {
                 if worker.job_kind_limits.contains_key(&JobKind::Build) {
                     worker.remaining_capacity(&JobKind::Build) > 0
                 } else {
                     worker.build_jobs() < worker.max_concurrent_builds
                 }
             }
-            Some(WorkerSlot::Draining(_)) | None => false,
+            Some(_) | None => false,
         }
     }
 
@@ -703,7 +741,7 @@ impl WorkerPool {
         limit: Duration,
         now: Instant,
     ) -> impl Iterator<Item = WorkerSlotFreeSoon> + '_ {
-        self.workers.iter().filter_map(move |(id, slot)| {
+        self.worker_slots_for_jobs().filter_map(move |(id, slot)| {
             let WorkerSlot::Active(w) = slot else {
                 return None;
             };
@@ -719,7 +757,7 @@ impl WorkerPool {
     }
 
     pub fn has_idle_eval_only_worker(&self, fetch_needs_secrets: bool) -> bool {
-        self.workers.values().any(|slot| match slot {
+        self.worker_slots_for_jobs().any(|(_, slot)| match slot {
             WorkerSlot::Active(w) => {
                 let can_fetch =
                     w.capabilities.network && (!fetch_needs_secrets || w.capabilities.secrets);
@@ -1032,16 +1070,21 @@ impl WorkerPool {
         }
     }
 
+    fn worker_slots_for_jobs(&self) -> impl Iterator<Item = (&String, &WorkerSlot)> {
+        self.workers
+            .iter()
+            .filter(|(_, slot)| !slot.shared().manages_workers)
+    }
+
     pub fn worker_count(&self) -> usize {
-        self.workers.len()
+        self.worker_slots_for_jobs().count()
     }
 
     pub fn worker_counts(&self) -> (u32, u32) {
-        let total = u32::try_from(self.workers.len()).unwrap_or(u32::MAX);
+        let total = u32::try_from(self.worker_count()).unwrap_or(u32::MAX);
         let idle = self
-            .workers
-            .values()
-            .filter(|slot| slot.shared().assigned_jobs.is_empty())
+            .worker_slots_for_jobs()
+            .filter(|(_, slot)| slot.shared().assigned_jobs.is_empty())
             .count()
             .try_into()
             .unwrap_or(u32::MAX);
@@ -1087,6 +1130,9 @@ impl WorkerPool {
             zone: s.zone.clone(),
             exec: s.exec_inventory(),
             protocol_version: s.protocol_version,
+            proxy_worker_id: s.proxy_worker_id.clone(),
+            manages_workers: s.manages_workers,
+            vm_kinds: s.vm_kinds.clone(),
         }
     }
 
@@ -1097,9 +1143,26 @@ impl WorkerPool {
             .collect()
     }
 
-    pub fn non_draining_worker_ids(&self) -> impl Iterator<Item = &str> {
+    pub fn connected_worker_connections(&self) -> Vec<WorkerConnection> {
         self.workers
             .iter()
+            .map(|(id, slot)| WorkerConnection {
+                worker_id: id.clone(),
+                proxy_worker_id: slot.shared().proxy_worker_id.clone(),
+                admin_stop_requested: slot.shared().admin_stop_requested,
+            })
+            .collect()
+    }
+
+    pub fn connected_added_worker_ids(&self) -> impl Iterator<Item = &str> {
+        self.workers
+            .iter()
+            .filter(|(_, slot)| slot.shared().proxy_worker_id.is_some())
+            .map(|(id, _)| id.as_str())
+    }
+
+    pub fn non_draining_worker_ids(&self) -> impl Iterator<Item = &str> {
+        self.worker_slots_for_jobs()
             .filter(|(_, slot)| !slot.is_draining())
             .map(|(id, _)| id.as_str())
     }
@@ -1136,6 +1199,12 @@ pub struct WorkerInfo {
     pub zone: Option<String>,
     pub exec: Option<ExecInventory>,
     pub protocol_version: u16,
+    #[serde(default)]
+    pub proxy_worker_id: Option<String>,
+    #[serde(default)]
+    pub manages_workers: bool,
+    #[serde(default)]
+    pub vm_kinds: Vec<VmKind>,
 }
 
 impl From<&WorkerInfo> for gradient_api_types::WorkerInfo {
@@ -1248,6 +1317,35 @@ mod tests {
             !pool.has_idle_eval_only_worker(false),
             "draining worker excluded"
         );
+    }
+
+    #[test]
+    fn a_session_that_manages_workers_has_no_capacity_and_is_not_counted() {
+        let mut pool = WorkerPool::new();
+        pool.register(
+            "proxy".into(),
+            GradientCapabilities {
+                build: true,
+                exec: true,
+                ..eval_caps(true, false)
+            },
+            ProjectAccess::AllProjects,
+            port().0,
+        );
+        assert!(pool.has_idle_eval_only_worker(false));
+        pool.set_worker_session_facts("proxy", None, true);
+
+        for kind in [JobKind::Build, JobKind::Flake, JobKind::Exec] {
+            pool.set_job_limit("proxy", &kind, 5);
+            let caps = pool.worker_caps("proxy").expect("the session is connected");
+            assert!(!caps.takes_jobs_of(&kind), "{kind:?}");
+            assert_eq!(pool.remaining_capacity("proxy", &kind), 0, "{kind:?}");
+        }
+        assert!(!pool.has_free_build_slot("proxy"));
+        assert!(!pool.has_idle_eval_only_worker(false));
+        assert_eq!(pool.worker_count(), 0);
+        assert_eq!(pool.worker_counts(), (0, 0));
+        assert_eq!(pool.non_draining_worker_ids().count(), 0);
     }
 
     #[test]
@@ -2203,6 +2301,29 @@ mod tests {
         pool.request_reauth("w1");
 
         assert_eq!(signals.try_recv(), Ok(SessionSignal::Reauth));
+    }
+
+    #[test]
+    fn a_reauth_of_a_proxy_reaches_its_added_workers_and_no_other_worker() {
+        let mut pool = WorkerPool::new();
+        let mut signals: Vec<_> = [
+            ("proxy", None),
+            ("added", Some("proxy")),
+            ("added-elsewhere", Some("other-proxy")),
+        ]
+        .map(|(id, proxy)| {
+            let (session, signals) = port();
+            pool.register(id.into(), caps(), ProjectAccess::AllProjects, session);
+            pool.set_worker_session_facts(id, proxy.map(Into::into), id == "proxy");
+            signals
+        })
+        .into();
+
+        pool.request_reauth("proxy");
+
+        assert_eq!(signals[0].try_recv(), Ok(SessionSignal::Reauth));
+        assert_eq!(signals[1].try_recv(), Ok(SessionSignal::Reauth));
+        assert!(signals[2].try_recv().is_err());
     }
 
     #[test]

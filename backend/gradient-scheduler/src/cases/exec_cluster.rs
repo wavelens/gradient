@@ -23,7 +23,7 @@ use gradient_wire::types::GuestChannelKind;
 use gradient_wire::types::{BuildFailureKind, ClusterPeer, ExecJob, Job, JobKind};
 
 use super::exec::{W1, W2, exec_shape, inventory, pre_warms, spec};
-use super::{SchedulerCase, SlotKind, failure, w_exec};
+use super::{SchedulerCase, SlotKind, failure, w_exec, x86_64_linux_vm_kind};
 use crate::GuestChannelRefusal;
 use crate::cluster::ReconnectedWorkerNode;
 use crate::jobs::{Assignment, PendingJob, exec_job_key};
@@ -603,6 +603,52 @@ async fn nodes_spread_over_two_servers_wait_with_the_cause() {
     );
     second.finish().await;
     case.finish().await;
+}
+
+#[tokio::test]
+async fn a_multi_node_exec_job_ignores_added_workers() {
+    let (case, _) = with_queued_cluster(pair_spec(1, false)).await;
+    let mut vm_kind = x86_64_linux_vm_kind();
+    vm_kind.capabilities.exec = true;
+    vm_kind.exec = Some(pair_inventory());
+    case.connect_proxy_with_vm_kinds("proxy", vec![vm_kind])
+        .await;
+    case.connect(W1, w_exec(pair_inventory()).zone(ZONE)).await;
+    case.connect_added_worker(W2, "proxy", w_exec(pair_inventory()).zone(ZONE))
+        .await;
+
+    place_pair(&case).await;
+    let reason = node_rows(&case).await[0]
+        .waiting_reason
+        .as_ref()
+        .and_then(WaitingReason::from_json);
+    assert!(
+        matches!(
+            &reason,
+            Some(WaitingReason::ExecWorkers { unmet, connected_workers: 1, .. }) if unmet.nodes == 2
+        ),
+        "after 1: the job waits for a second worker: {reason:?}"
+    );
+    assert!(!is_assigned_a_node(case.signals(W1)), "after 1: W1");
+    assert!(!is_assigned_a_node(case.signals(W2)), "after 1: W2");
+
+    case.connect(W3, w_exec(pair_inventory()).zone(ZONE)).await;
+    case.limit_above_used_returns_none(W3, JobKind::Exec).await;
+    case.assign_exec_jobs().await;
+    case.plan_clusters().await;
+    assert_eq!(node_rows(&case).await[0].waiting_reason, None);
+    for worker in [W1, W3] {
+        let key = assigned_key(&case, worker);
+        case.take_cluster_job(worker, &key).await;
+    }
+    assert!(!is_assigned_a_node(case.signals(W2)), "after 2: W2");
+    case.finish().await;
+}
+
+fn is_assigned_a_node(signals: Vec<SessionSignal>) -> bool {
+    signals
+        .iter()
+        .any(|signal| matches!(signal, SessionSignal::ClusterAssign { .. }))
 }
 
 #[tokio::test]

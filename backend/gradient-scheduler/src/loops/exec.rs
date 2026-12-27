@@ -170,6 +170,8 @@ pub(crate) fn caps_of(worker: &WorkerInfo) -> WorkerCaps {
         capabilities: worker.capabilities.clone(),
         exec: worker.exec.clone(),
         zone: worker.zone.clone(),
+        proxy_worker_id: worker.proxy_worker_id.clone(),
+        manages_workers: worker.manages_workers,
         ..WorkerCaps::default()
     }
 }

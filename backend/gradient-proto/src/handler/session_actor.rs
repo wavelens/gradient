@@ -89,6 +89,10 @@ pub(super) struct CoreRegistration {
 }
 
 impl CoreRegistration {
+    pub(super) fn proxy_id(&self) -> Option<&str> {
+        self.connection.proxy_worker_id.as_deref()
+    }
+
     pub(super) fn is_current(&self) -> bool {
         *self.core.lock() == self.scheduler.published_core_id()
     }
@@ -123,7 +127,7 @@ impl CoreRegistration {
                 ProjectAccess::OnlyListedProjects(self.authorized_peers.clone()),
                 Arc::clone(&self.port),
                 running,
-                self.connection,
+                self.connection.clone(),
                 self.assignment_sender.clone(),
             )
             .await?;
@@ -214,6 +218,7 @@ impl Actor for SessionActor {
         let connection = ConnectionFacts {
             reclaims_jobs: proof.dialed_session().is_none() && protocol_version.is_some(),
             protocol_version: protocol_version.unwrap_or_default(),
+            ..Default::default()
         };
         let (assignment_sender, picked) = tokio::sync::mpsc::unbounded_channel();
         let registered_core = scheduler.published_core_id();
@@ -223,7 +228,7 @@ impl Actor for SessionActor {
                 capabilities.clone(),
                 ProjectAccess::OnlyListedProjects(authorized_peers.clone()),
                 Arc::clone(&port),
-                connection,
+                connection.clone(),
                 assignment_sender.clone(),
             )
             .await
@@ -268,6 +273,7 @@ impl Actor for SessionActor {
             Arc::clone(&scheduler),
             writer.clone(),
             peer_id.clone(),
+            registration.proxy_id().map(str::to_owned),
             active.clone(),
             Some(myself.clone()),
         );
@@ -1123,6 +1129,7 @@ pub(in crate::handler) mod tests {
             connection: ConnectionFacts {
                 reclaims_jobs: true,
                 protocol_version: *PROTO_VERSIONS.end(),
+                ..Default::default()
             },
             assignment_sender,
             core: Mutex::new(None),

@@ -24,13 +24,14 @@ use gradient_types::vec_to_hex;
 use gradient_types::waiting_reason::{EvalCapability, UnmetRequirement, WaitingReason};
 use gradient_wire::types::{
     BuildFailureKind, DiscoveredDerivation, FlakeInputOverride, FlakeJob, FlakeSource, FlakeStep,
-    InputUpdateSpec, JobKind,
+    InputUpdateSpec, JobKind, VmKind,
 };
 
 use super::{
     A, A_OUT, ARM, B, B_OUT, C, C_OUT, CaseShapes, D, D_OUT, REPOSITORY, S_OUT, SchedulerCase, X86,
     ago, attr_of, drv, drv_nar, eval_key, failure, output_nar, store_path, w_all, w_build, w_eval,
     w_network, w_network_eval, w_network_secrets, with_attr, with_output, with_references,
+    x86_64_linux_vm_kind,
 };
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
 use std::time::Duration;
@@ -42,6 +43,7 @@ const HTTPS_REPOSITORY_URL_WITH_STORED_PROJECT_CREDENTIAL: &str =
 const W1: &str = "w1";
 const W2: &str = "w2";
 const W3: &str = "w3";
+const PROXY: &str = "proxy";
 
 #[tokio::test]
 async fn q01_a_queued_evaluation_becomes_one_pending_job_with_wildcards_and_overrides() {
@@ -428,6 +430,171 @@ async fn q09_a_queued_evaluation_without_an_eval_worker_waits_until_one_connects
         "after 3: evaluation(E1)"
     );
     case.check("step 3").await;
+
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn an_evaluation_starts_waiting_no_longer_when_a_proxy_can_start_vms() {
+    let e1 = EvaluationId::now_v7();
+    let case = SchedulerCase::start(shape().evalq(e1)).await;
+    let without_workers = (
+        EvaluationStatus::Waiting,
+        Some(WaitingReason::eval_workers(EvalCapability::Eval, 0)),
+    );
+    case.connect_proxy_with_vm_kinds(PROXY, Vec::new()).await;
+    case.refresh_waiting_state().await;
+    assert_eq!(
+        waiting_state(&case, e1).await,
+        without_workers,
+        "after 1: the proxy session does not count as a worker"
+    );
+
+    case.scheduler
+        .set_vm_kinds(PROXY, vec![x86_64_linux_vm_kind()])
+        .await
+        .expect("the VM kinds are stored");
+    case.refresh_waiting_state().await;
+    assert_eq!(
+        waiting_state(&case, e1).await,
+        (EvaluationStatus::Queued, None),
+        "after 2: evaluation(E1)"
+    );
+
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn vm_kinds_outlive_a_respawn_of_the_scheduler_core() {
+    let e1 = EvaluationId::now_v7();
+    let case = SchedulerCase::start(shape().evalq(e1)).await;
+    case.connect_proxy_with_vm_kinds(PROXY, vec![x86_64_linux_vm_kind()])
+        .await;
+
+    case.respawn_core().await;
+    case.refresh_waiting_state().await;
+    assert_eq!(
+        waiting_state(&case, e1).await.0,
+        EvaluationStatus::Waiting,
+        "after 1: the proxy is not connected to the new core"
+    );
+
+    case.reattach(PROXY, &[]).await;
+    case.refresh_waiting_state().await;
+    assert_eq!(
+        waiting_state(&case, e1).await,
+        (EvaluationStatus::Queued, None),
+        "after 2: evaluation(E1)"
+    );
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn vm_kinds_of_a_drained_proxy_do_not_count() {
+    let e1 = EvaluationId::now_v7();
+    let case = SchedulerCase::start(shape().evalq(e1)).await;
+    case.connect_proxy_with_vm_kinds(PROXY, vec![x86_64_linux_vm_kind()])
+        .await;
+
+    case.scheduler
+        .mark_worker_draining_by_admin(PROXY)
+        .await
+        .expect("the drain is stored");
+    case.refresh_waiting_state().await;
+    assert_eq!(
+        waiting_state(&case, e1).await.0,
+        EvaluationStatus::Waiting,
+        "after 1: status of evaluation(E1)"
+    );
+
+    case.scheduler
+        .cancel_worker_admin_drain(PROXY)
+        .await
+        .expect("the drain is removed");
+    case.refresh_waiting_state().await;
+    assert_eq!(
+        waiting_state(&case, e1).await,
+        (EvaluationStatus::Queued, None),
+        "after 2: evaluation(E1)"
+    );
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn vm_kinds_of_a_proxy_on_another_instance_count() {
+    let e1 = EvaluationId::now_v7();
+    let case = SchedulerCase::start(shape().evalq(e1)).await;
+    case.refresh_waiting_state().await;
+    assert_eq!(waiting_state(&case, e1).await.0, EvaluationStatus::Waiting);
+
+    let second = case.second_instance().await;
+    second
+        .connect_proxy_with_vm_kinds(PROXY, vec![x86_64_linux_vm_kind()])
+        .await;
+    second
+        .authorize(PROXY, &[case.db.project_of(e1).await])
+        .await;
+    second
+        .scheduler
+        .publish_changed_worker_states()
+        .await
+        .expect("the second instance writes its worker state");
+    case.refresh_waiting_state().await;
+    assert_eq!(
+        waiting_state(&case, e1).await,
+        (EvaluationStatus::Queued, None)
+    );
+
+    second.finish().await;
+    case.finish().await;
+}
+
+fn arm_build_waiting_for_a_worker(e1: EvaluationId) -> Shape {
+    let unmet = UnmetRequirement {
+        architecture: ARM.into(),
+        required_features: Vec::new(),
+        build_count: 1,
+    };
+    shape()
+        .one(e1, A, A_OUT)
+        .system(ARM)
+        .evaluation_status(EvaluationStatus::Waiting)
+        .waiting_reason(WaitingReason::workers(vec![unmet], 1, vec![X86.into()]).to_json())
+}
+
+#[tokio::test]
+async fn a_build_is_not_aborted_while_a_vm_kind_can_run_it() {
+    let e1 = EvaluationId::now_v7();
+    let case = SchedulerCase::start(arm_build_waiting_for_a_worker(e1)).await;
+    case.connect(W1, w_all()).await;
+    let arm_vm = VmKind {
+        architectures: vec![ARM.into()],
+        ..x86_64_linux_vm_kind()
+    };
+    case.connect_proxy_with_vm_kinds(PROXY, vec![arm_vm]).await;
+    case.backdate_evaluation(e1, ago(301)).await;
+
+    case.refresh_waiting_state().await;
+    assert_eq!(
+        waiting_state(&case, e1).await,
+        (EvaluationStatus::Building, None)
+    );
+    assert_eq!(case.sb(A).await.status, BuildStatus::Queued);
+
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn a_build_is_aborted_after_the_grace_with_an_empty_vm_kind_list() {
+    let e1 = EvaluationId::now_v7();
+    let case = SchedulerCase::start(arm_build_waiting_for_a_worker(e1)).await;
+    case.connect(W1, w_all()).await;
+    case.connect_proxy_with_vm_kinds(PROXY, Vec::new()).await;
+    case.backdate_evaluation(e1, ago(301)).await;
+
+    case.refresh_waiting_state().await;
+    assert_eq!(case.evaluation(e1).await.status, EvaluationStatus::Aborted);
+    assert_eq!(case.sb(A).await.status, BuildStatus::Aborted);
 
     case.finish().await;
 }

@@ -23,6 +23,7 @@ pub struct InputWaiter {
 pub struct AssignedFetch {
     pub fetch_id: String,
     pub worker: String,
+    pub proxy_worker_id: Option<String>,
     pub input_fetch_handed_to_worker_at: Instant,
     pub bytes_reported: bool,
 }
@@ -48,7 +49,7 @@ pub enum InputFetchProjectGitCredentials {
 
 #[derive(Debug)]
 pub struct InputWait {
-    request: String,
+    pub request: String,
     pub project: ProjectId,
     pub project_git_credentials: InputFetchProjectGitCredentials,
     content_hash_store_path: Option<String>,
@@ -57,6 +58,7 @@ pub struct InputWait {
     pub waiters: Vec<InputWaiter>,
     fetch: Option<AssignedFetch>,
     excluded: HashSet<String>,
+    pub last_failure_message: Option<String>,
     announced: HashSet<EvaluationId>,
     input_wait_created_at: Instant,
 }
@@ -96,6 +98,7 @@ impl InputWaits {
                 waiters: Vec::new(),
                 fetch: None,
                 excluded: HashSet::new(),
+                last_failure_message: None,
                 announced: HashSet::new(),
                 input_wait_created_at: Instant::now(),
             })
@@ -148,12 +151,21 @@ impl InputWaits {
         waits.remove(&key)
     }
 
-    pub fn unplace(&self, worker: &str, fetch_id: &str) -> Option<String> {
+    pub fn unplace(
+        &self,
+        worker: &str,
+        fetch_id: &str,
+        failure_message: Option<String>,
+    ) -> Option<String> {
         let mut waits = self.0.lock();
         let key = key_of_fetch(&waits, worker, fetch_id)?;
         let wait = waits.get_mut(&key)?;
-        wait.fetch = None;
-        wait.excluded.insert(worker.to_owned());
+        let failed = wait.fetch.take()?;
+        wait.excluded.insert(failed.worker);
+        wait.excluded.extend(failed.proxy_worker_id);
+        if failure_message.is_some() {
+            wait.last_failure_message = failure_message;
+        }
         Some(key)
     }
 
@@ -184,7 +196,7 @@ impl InputWaits {
         &self,
         timeout: Duration,
         now: Instant,
-    ) -> Vec<(String, Vec<InputWaiter>)> {
+    ) -> Vec<InputWait> {
         let mut waits = self.0.lock();
         let expired: Vec<String> = waits
             .iter()
@@ -197,7 +209,6 @@ impl InputWaits {
         expired
             .into_iter()
             .filter_map(|key| waits.remove(&key))
-            .map(|w| (w.request, w.waiters))
             .collect()
     }
 

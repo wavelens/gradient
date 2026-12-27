@@ -1055,11 +1055,15 @@ async fn orphaned_builds(
         }
         OrphanCause::ClusterAttemptEnded
         | OrphanCause::AccessRevoked
-        | OrphanCause::AssignmentNotAccepted => {
+        | OrphanCause::AssignmentNotAccepted
+        | OrphanCause::ProxyRemovedWorker => {
             let message = match cause {
                 OrphanCause::AccessRevoked => "the project revoked the worker's access",
                 OrphanCause::AssignmentNotAccepted => {
                     "the worker did not accept the job. The build went back to the queue"
+                }
+                OrphanCause::ProxyRemovedWorker => {
+                    "the proxy removed the worker before the build finished"
                 }
                 _ => "the cluster attempt ended before the build finished",
             };

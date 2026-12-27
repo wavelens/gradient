@@ -21,6 +21,7 @@ use tracing::warn;
 
 use crate::Scheduler;
 use crate::jobs::BoardActiveJob;
+use crate::vm_kinds_to_workers::runnable_workers;
 
 const WRITE_PERIOD: Duration = Duration::from_secs(5);
 
@@ -114,10 +115,23 @@ impl Scheduler {
     }
 
     pub async fn all_connected_workers(&self) -> anyhow::Result<Vec<WorkerInfo>> {
+        Ok(self.raw_sessions_by_instance().await?.concat())
+    }
+
+    pub(crate) async fn all_job_workers(&self) -> anyhow::Result<Vec<WorkerInfo>> {
         Ok(self.workers_by_instance().await?.concat())
     }
 
     pub(crate) async fn workers_by_instance(&self) -> anyhow::Result<Vec<Vec<WorkerInfo>>> {
+        Ok(self
+            .raw_sessions_by_instance()
+            .await?
+            .iter()
+            .map(|sessions| runnable_workers(sessions))
+            .collect())
+    }
+
+    async fn raw_sessions_by_instance(&self) -> anyhow::Result<Vec<Vec<WorkerInfo>>> {
         let local = self.board_workers().await?;
         let mut others: BTreeMap<ServerInstanceId, Vec<WorkerInfo>> = BTreeMap::new();
         for (server, state) in self.load_other_instance_worker_states(&local).await? {
@@ -136,6 +150,7 @@ impl Scheduler {
             jobs.extend(state.active_jobs);
             workers.push(state.worker);
         }
+        workers.retain(|worker| !worker.manages_workers);
         Ok((workers, jobs))
     }
 
@@ -144,8 +159,12 @@ impl Scheduler {
         let local = self.board_workers().await?;
         let others = self.other_instance_worker_states(&local).await;
         let other_active: usize = others.iter().map(|state| state.active_jobs.len()).sum();
+        let other_workers = others
+            .iter()
+            .filter(|state| !state.worker.manages_workers)
+            .count();
         Ok((
-            counts.workers + others.len(),
+            counts.workers + other_workers,
             counts.pending,
             counts.active + other_active,
         ))

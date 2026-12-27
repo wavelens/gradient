@@ -1426,6 +1426,10 @@ impl<'a> InboundContext<'a> {
             scheduler: Arc::clone(self.scheduler),
             writer: self.writer.clone(),
             peer_id: self.peer_id.to_owned(),
+            proxy_worker_id: self
+                .registration
+                .and_then(CoreRegistration::proxy_id)
+                .map(str::to_owned),
             active: self.active.clone(),
             session: None,
         }
@@ -1967,6 +1971,7 @@ pub(super) struct RpcContext {
     scheduler: Arc<Scheduler>,
     writer: ProtoWriter,
     peer_id: String,
+    proxy_worker_id: Option<String>,
     active: ActiveJobs,
     session: Option<ActorRef<SessionMsg>>,
 }
@@ -1977,6 +1982,7 @@ impl RpcContext {
         scheduler: Arc<Scheduler>,
         writer: ProtoWriter,
         peer_id: String,
+        proxy_worker_id: Option<String>,
         active: ActiveJobs,
         session: Option<ActorRef<SessionMsg>>,
     ) -> Self {
@@ -1985,6 +1991,7 @@ impl RpcContext {
             scheduler,
             writer,
             peer_id,
+            proxy_worker_id,
             active,
             session,
         }
@@ -2183,6 +2190,7 @@ impl RpcContext {
                     project: project_id,
                     content_variant_reader,
                     mapper: Some(mapper.clone()),
+                    proxy_worker_id: self.proxy_worker_id.clone(),
                 };
                 self.on_cache_query(
                     querying_job,
@@ -3959,6 +3967,7 @@ mod running_jobs_tests {
                 gradient_scheduler::ConnectionFacts {
                     reclaims_jobs: true,
                     protocol_version: *gradient_wire::PROTO_VERSIONS.end(),
+                    ..Default::default()
                 },
                 tokio::sync::mpsc::unbounded_channel().0,
             )
@@ -3975,6 +3984,7 @@ mod running_jobs_tests {
                 gradient_scheduler::ConnectionFacts {
                     reclaims_jobs: true,
                     protocol_version: *gradient_wire::PROTO_VERSIONS.end(),
+                    ..Default::default()
                 },
                 tokio::sync::mpsc::unbounded_channel().0,
             )
@@ -4103,6 +4113,7 @@ mod exec_report_tests {
                 gradient_scheduler::ConnectionFacts {
                     reclaims_jobs: true,
                     protocol_version: *gradient_wire::PROTO_VERSIONS.end(),
+                    ..Default::default()
                 },
                 tokio::sync::mpsc::unbounded_channel().0,
             )
@@ -4204,6 +4215,7 @@ mod exec_report_tests {
                 gradient_scheduler::ConnectionFacts {
                     reclaims_jobs: true,
                     protocol_version: *gradient_wire::PROTO_VERSIONS.end(),
+                    ..Default::default()
                 },
                 tokio::sync::mpsc::unbounded_channel().0,
             )
@@ -4680,6 +4692,7 @@ mod eval_shard_request_tests {
                 gradient_scheduler::ConnectionFacts {
                     reclaims_jobs: true,
                     protocol_version: *gradient_wire::PROTO_VERSIONS.end(),
+                    ..Default::default()
                 },
                 tokio::sync::mpsc::unbounded_channel().0,
             )

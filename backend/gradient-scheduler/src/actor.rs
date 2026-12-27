@@ -18,7 +18,7 @@ use gradient_types::ids::{
     ClusterAttemptId, DerivationBuildId, DerivationId, DispatchedJobId, EvaluationId, ProjectId,
 };
 use gradient_util::telemetry::{MinuteStats, metric};
-use gradient_wire::types::{BuildMetrics, BuildStage, GradientCapabilities, JobKind};
+use gradient_wire::types::{BuildMetrics, BuildStage, GradientCapabilities, JobKind, VmKind};
 use gradient_wire::worker_store_path_bloom_filter::WorkerStorePathBloomFilter;
 use ractor::{Actor, ActorProcessingErr, ActorRef, RpcReplyPort};
 use tracing::{info, warn};
@@ -34,7 +34,7 @@ use crate::missing_download_paths::collect_missing_paths;
 use crate::storage_backlog::{AssignedJobTransfers, BuildTransfer, TransferLoadSnapshot};
 use crate::uncommitted_job_assignments::{UncommittedJobAssignment, UncommittedJobAssignments};
 use gradient_pool::session_port::{SessionPort, SessionSignal};
-use gradient_pool::worker_pool::WorkerSlotFreeSoon;
+use gradient_pool::worker_pool::{WorkerConnection, WorkerSlotFreeSoon};
 use gradient_pool::{ProjectAccess, WorkerCaps, WorkerInfo, WorkerPool};
 
 pub const CALL_TIMEOUT: Duration = Duration::from_secs(30);
@@ -94,6 +94,8 @@ pub struct Registration {
     pub protocol_version: u16,
     pub held_jobs_wait_deadline: Instant,
     pub is_new_worker_connection: bool,
+    pub proxy_worker_id: Option<String>,
+    pub manages_workers: bool,
     pub assignment_sender: tokio::sync::mpsc::UnboundedSender<AssignmentMessage>,
 }
 
@@ -283,7 +285,19 @@ pub enum SchedulerMsg {
     },
     MarkDraining {
         worker: String,
+        admin_stop_requested: bool,
         reply: RpcReplyPort<()>,
+    },
+    SetVmKinds {
+        proxy_worker_id: String,
+        kinds: Vec<VmKind>,
+        reply: RpcReplyPort<()>,
+    },
+    GetConnectedWorkers {
+        reply: RpcReplyPort<Vec<WorkerConnection>>,
+    },
+    GetWorkersToCheck {
+        reply: RpcReplyPort<HashSet<String>>,
     },
     EnterStage {
         worker: String,
@@ -676,6 +690,9 @@ impl SchedulerMsg {
             Self::MissingDrvFiles { .. } => "MissingDrvFiles",
             Self::CancelDraining { .. } => "CancelDraining",
             Self::MarkDraining { .. } => "MarkDraining",
+            Self::SetVmKinds { .. } => "SetVmKinds",
+            Self::GetConnectedWorkers { .. } => "GetConnectedWorkers",
+            Self::GetWorkersToCheck { .. } => "GetWorkersToCheck",
             Self::EnterStage { .. } => "EnterStage",
             Self::Enqueue { .. } => "Enqueue",
             Self::EnqueueMany { .. } => "EnqueueMany",
@@ -2566,6 +2583,11 @@ impl CoreActor {
                 core.pool.set_reclaims_jobs(&reg.worker, reg.reclaims_jobs);
                 core.pool
                     .set_worker_protocol_version(&reg.worker, reg.protocol_version);
+                core.pool.set_worker_session_facts(
+                    &reg.worker,
+                    reg.proxy_worker_id,
+                    reg.manages_workers,
+                );
                 let unreclaimed = if reg.reclaims_jobs {
                     core.tracker.extend_reclaim_deadlines_for_worker(
                         &reg.worker,
@@ -2768,10 +2790,38 @@ impl CoreActor {
             SchedulerMsg::CancelDraining { worker, reply } => {
                 let _ = reply.send(core.cancel_worker_drain(&worker));
             }
-            SchedulerMsg::MarkDraining { worker, reply } => {
-                core.pool.mark_draining(&worker);
+            SchedulerMsg::MarkDraining {
+                worker,
+                admin_stop_requested,
+                reply,
+            } => {
+                if admin_stop_requested {
+                    core.pool.mark_draining_by_admin(&worker);
+                } else {
+                    core.pool.mark_draining(&worker);
+                }
                 core.tracker.forget_waiting_build(&worker);
                 let _ = reply.send(());
+            }
+            SchedulerMsg::SetVmKinds {
+                proxy_worker_id,
+                kinds,
+                reply,
+            } => {
+                core.pool.set_vm_kinds(&proxy_worker_id, kinds);
+                let _ = reply.send(());
+            }
+            SchedulerMsg::GetConnectedWorkers { reply } => {
+                let _ = reply.send(core.pool.connected_worker_connections());
+            }
+            SchedulerMsg::GetWorkersToCheck { reply } => {
+                let workers = core
+                    .pool
+                    .connected_added_worker_ids()
+                    .chain(core.tracker.reclaim_worker_ids())
+                    .map(str::to_owned)
+                    .collect();
+                let _ = reply.send(workers);
             }
             SchedulerMsg::EnterStage {
                 worker,
@@ -4938,6 +4988,8 @@ mod tests {
                 protocol_version: *gradient_wire::PROTO_VERSIONS.end(),
                 held_jobs_wait_deadline: Instant::now() + Duration::from_secs(60),
                 is_new_worker_connection: true,
+                proxy_worker_id: None,
+                manages_workers: false,
                 assignment_sender: tokio::sync::mpsc::unbounded_channel().0,
             },
             reply.into(),
@@ -5298,6 +5350,8 @@ mod tests {
                 protocol_version: *gradient_wire::PROTO_VERSIONS.end(),
                 held_jobs_wait_deadline: Instant::now(),
                 is_new_worker_connection: true,
+                proxy_worker_id: None,
+                manages_workers: false,
                 assignment_sender,
             },
             reply

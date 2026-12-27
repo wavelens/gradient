@@ -553,7 +553,13 @@ impl Scheduler {
             .iter()
             .filter_map(|m| exec_job_of_key(&m.job_id))
         {
-            lose_open_attempt(&self.db, &self.graph, exec_job).await;
+            lose_open_attempt(
+                &self.db,
+                &self.graph,
+                exec_job,
+                gradient_graph::OrphanCause::ClusterAttemptEnded,
+            )
+            .await;
         }
     }
 
