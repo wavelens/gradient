@@ -25,9 +25,9 @@ use tracing::{info, warn};
 
 use crate::jobs::{
     AssignDecision, Assignment, AssignmentMessage, AssignmentRecord, AwaitingReclaim,
-    BoardActiveJob, CandidateDetail, DispatchAction, HeldReclaim, HigherScoringWorker, JobTracker,
-    LostMember, PendingComputeJob, PendingJob, PendingJobInfo, Reattached,
-    RefusedAndRevokedReattachedJobs, RevokedJobs, WorkerJobScore,
+    BoardActiveJob, CandidateDetail, DispatchAction, HeldReclaim, HigherScoringWorker,
+    JobHolderAnswer, JobTracker, LostMember, PendingComputeJob, PendingJob, PendingJobInfo,
+    Reattached, RefusedAndRevokedReattachedJobs, RevokedJobs, WorkerJobScore,
     score_worker_job_by_missing_inputs, visible_to, worker_capability_flags_allow_job,
 };
 use crate::missing_download_paths::collect_missing_paths;
@@ -422,9 +422,10 @@ pub enum SchedulerMsg {
         job_id: String,
         reply: RpcReplyPort<Option<PendingJob>>,
     },
-    RunningOrHeldJobWorkerIds {
+    GetJobHolder {
+        worker: String,
         job_id: String,
-        reply: RpcReplyPort<Option<(String, DispatchedJobId)>>,
+        reply: RpcReplyPort<JobHolderAnswer>,
     },
     MarkEvaluationJobReportBatchLost {
         job_id: String,
@@ -703,7 +704,7 @@ impl SchedulerMsg {
             Self::Prioritize { .. } => "Prioritize",
             Self::CancelJobs { .. } => "CancelJobs",
             Self::GetJobById { .. } => "GetJobById",
-            Self::RunningOrHeldJobWorkerIds { .. } => "RunningOrHeldJobWorkerIds",
+            Self::GetJobHolder { .. } => "GetJobHolder",
             Self::MarkEvaluationJobReportBatchLost { .. } => "MarkEvaluationJobReportBatchLost",
             Self::ActiveBuildDispatch { .. } => "ActiveBuildDispatch",
             Self::AcceptFirstActiveBuildOutputReport { .. } => "AcceptFirstActiveBuildOutputReport",
@@ -3067,11 +3068,12 @@ impl CoreActor {
             SchedulerMsg::GetJobById { job_id, reply } => {
                 let _ = reply.send(core.tracker.running_or_reclaim_job(&job_id).cloned());
             }
-            SchedulerMsg::RunningOrHeldJobWorkerIds { job_id, reply } => {
-                let _ = reply.send(
-                    core.tracker
-                        .worker_and_dispatch_for_running_or_reclaim(&job_id),
-                );
+            SchedulerMsg::GetJobHolder {
+                worker,
+                job_id,
+                reply,
+            } => {
+                let _ = reply.send(core.tracker.job_holder(&worker, &job_id));
             }
             SchedulerMsg::MarkEvaluationJobReportBatchLost {
                 job_id,

@@ -295,6 +295,22 @@ impl Attempts {
             .is_some_and(|s| s.split)
     }
 
+    pub fn is_resolving_job(&self, job_id: &str) -> bool {
+        self.attempt_of(job_id)
+            .and_then(|attempt| self.attempts.get(&attempt))
+            .is_some_and(|s| s.resolving)
+    }
+
+    pub fn primary_job_id(&self, attempt: ClusterAttemptId) -> Option<String> {
+        self.attempts
+            .get(&attempt)
+            .filter(|s| s.split)?
+            .members
+            .iter()
+            .find(|m| m.primary)
+            .map(|m| m.job_id.clone())
+    }
+
     pub fn pending_verdicts(&self) -> Vec<(ClusterAttemptId, Fate)> {
         self.attempts
             .iter()
@@ -386,6 +402,14 @@ impl AttemptBook {
 
     pub async fn split_member(&self, job_id: &str) -> bool {
         self.0.lock().split_member(job_id)
+    }
+
+    pub async fn is_resolving_job(&self, job_id: &str) -> bool {
+        self.0.lock().is_resolving_job(job_id)
+    }
+
+    pub async fn primary_job_id(&self, attempt: ClusterAttemptId) -> Option<String> {
+        self.0.lock().primary_job_id(attempt)
     }
 
     pub async fn split(&self, attempt: ClusterAttemptId) -> bool {

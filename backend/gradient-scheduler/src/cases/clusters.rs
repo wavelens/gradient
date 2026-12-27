@@ -14,15 +14,18 @@ use gradient_entity::cluster_attempt::ClusterAttemptOutcome;
 use gradient_entity::cluster_job::ClusterJobStatus;
 use gradient_entity::dispatched_job::{DispatchedJobKind, DispatchedJobOutcome};
 use gradient_entity::evaluation::EvaluationStatus;
-use gradient_entity::ids::{ClusterAttemptId, ClusterJobId, EvaluationId, ServerInstanceId};
-use gradient_entity::{cluster_job, cluster_member, eval_split};
+use gradient_entity::ids::{
+    ClusterAttemptId, ClusterJobId, DispatchedJobId, EvaluationId, ServerInstanceId,
+};
+use gradient_entity::{cluster_job, cluster_member, eval_shard, eval_split};
 use gradient_fixtures::shape::shape;
 use gradient_pool::session_port::SessionSignal;
 use gradient_util::shutdown::Shutdown;
 use gradient_wire::types::{
-    BuildFailureKind, ClusterPeer, DiscoveredDerivation, JobKind, SPLIT_COMPANION_ROLE,
-    SPLIT_PRIMARY_ROLE,
+    BuildFailureKind, ClusterPeer, DiscoveredDerivation, EvalShardSpec, JobKind,
+    SPLIT_COMPANION_ROLE, SPLIT_PRIMARY_ROLE,
 };
+use sea_orm::{ConnectionTrait, TransactionTrait};
 
 use super::{
     A, A_OUT, B, B_OUT, CaseShapes, ClusterAssignment, D, D_OUT, SchedulerCase, ago, attr_of, drv,
@@ -1389,26 +1392,7 @@ async fn k33_a_resolve_retried_after_its_write_committed_still_requeues_the_clus
 async fn k34_a_split_cluster_retried_after_its_place_deadline_is_not_dissolved() {
     let (c, e1, _) = cluster_ids();
     let case = SchedulerCase::start(split_of_three(c, e1)).await;
-    case.connect(W1, w_network_eval()).await;
-    case.connect(W2, w_eval()).await;
-    case.assign_queued_evals().await;
-    case.limit_above_used_returns_none(W1, JobKind::Flake).await;
-    case.limit_above_used_returns_none(W2, JobKind::Flake).await;
-    case.plan_clusters().await;
-    let mut seated = Vec::new();
-    for worker in [W1, W2] {
-        let key = case
-            .signals(worker)
-            .into_iter()
-            .find_map(|signal| match signal {
-                SessionSignal::ClusterAssign { job_id } => Some(job_id),
-                _ => None,
-            })
-            .expect("each worker got a split member");
-        let assignment = case.take_cluster_assignment(worker, &key).await;
-        case.accept(worker, &key).await;
-        seated.push((worker, key, assignment.assignment_id));
-    }
+    let seated = two_workers_accept_member_jobs(&case).await;
     case.signals(W1);
     case.signals(W2);
     case.db
@@ -1448,26 +1432,7 @@ async fn k35_rejected_member_report_aborts_every_member_job_and_ends_cluster_job
  {
     let (c, e1, _) = cluster_ids();
     let case = SchedulerCase::start(split_of_three(c, e1)).await;
-    case.connect(W1, w_network_eval()).await;
-    case.connect(W2, w_eval()).await;
-    case.assign_queued_evals().await;
-    case.limit_above_used_returns_none(W1, JobKind::Flake).await;
-    case.limit_above_used_returns_none(W2, JobKind::Flake).await;
-    case.plan_clusters().await;
-    let mut seated = Vec::new();
-    for worker in [W1, W2] {
-        let key = case
-            .signals(worker)
-            .into_iter()
-            .find_map(|signal| match signal {
-                SessionSignal::ClusterAssign { job_id } => Some(job_id),
-                _ => None,
-            })
-            .expect("each worker got a split member");
-        let assignment = case.take_cluster_assignment(worker, &key).await;
-        case.accept(worker, &key).await;
-        seated.push((worker, key, assignment.assignment_id));
-    }
+    let seated = two_workers_accept_member_jobs(&case).await;
     let primary = eval_key(e1);
     let (primary_worker, _, _) = seated
         .iter()
@@ -1488,7 +1453,13 @@ async fn k35_rejected_member_report_aborts_every_member_job_and_ends_cluster_job
         ..with_attr(with_output(drv(B, &[]), B_OUT), &attr_of(B))
     };
     case.scheduler
-        .handle_eval_result(&primary, vec![never_uploaded], Vec::new(), Vec::new())
+        .handle_eval_result(
+            primary_worker,
+            &primary,
+            vec![never_uploaded],
+            Vec::new(),
+            Vec::new(),
+        )
         .await
         .expect("the eval result is handled");
     assert_eq!(
@@ -1542,6 +1513,191 @@ async fn k35_rejected_member_report_aborts_every_member_job_and_ends_cluster_job
     }
     case.check("step 3").await;
 
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn split_evaluation_runs_again_without_its_plan_when_a_result_of_the_first_job_is_dropped() {
+    for disconnects in [false, true] {
+        let (c, e1, _) = cluster_ids();
+        let case = SchedulerCase::start(split_of_three(c, e1)).await;
+        let primary = eval_key(e1);
+        let seated = two_workers_accept_member_jobs(&case).await;
+        let (worker, _, assignment) = seated
+            .iter()
+            .find(|(_, key, _)| *key == primary)
+            .expect("a worker holds the first job");
+        record_single_shard_eval(&case, &primary).await;
+        assert_eq!(has_split_plan_and_shard_count(&case).await, (true, 1));
+
+        case.scheduler
+            .shards_taken_after_drop
+            .record_dropped_result(worker, &primary);
+        if disconnects {
+            case.disconnect(worker).await;
+        } else {
+            case.complete(worker, &primary, *assignment, Vec::new(), 0)
+                .await;
+            assert_eq!(
+                case.assignment_outcomes(&primary).await,
+                [(*assignment, Some(DispatchedJobOutcome::Failed))]
+            );
+        }
+
+        assert_eq!(cluster_state(&case, c).await, (ClusterJobStatus::Queued, 1));
+        assert_eq!(
+            case.evaluation(e1).await.status,
+            EvaluationStatus::Queued,
+            "disconnects: {disconnects}"
+        );
+        assert_eq!(has_split_plan_and_shard_count(&case).await, (false, 0));
+        assert!(
+            !case
+                .scheduler
+                .shards_taken_after_drop
+                .has_dropped_for_job(&primary)
+        );
+        case.signals(W1);
+        case.signals(W2);
+        case.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn split_plan_is_deleted_again_when_the_first_try_to_close_the_attempt_fails() {
+    let (c, e1, _) = cluster_ids();
+    let case = SchedulerCase::start(split_of_three(c, e1)).await;
+    let primary = eval_key(e1);
+    let seated = two_workers_accept_member_jobs(&case).await;
+    let (worker, _, assignment) = seated
+        .iter()
+        .find(|(_, key, _)| *key == primary)
+        .expect("a worker holds the first job");
+    record_single_shard_eval(&case, &primary).await;
+    let records = &case.scheduler.shards_taken_after_drop;
+    records.record_dropped_result(worker, &primary);
+
+    case.db
+        .execute("ALTER TABLE cluster_attempt RENAME TO hidden_cluster_attempt")
+        .await;
+    case.complete(worker, &primary, *assignment, Vec::new(), 0)
+        .await;
+    case.db
+        .execute("ALTER TABLE hidden_cluster_attempt RENAME TO cluster_attempt")
+        .await;
+    assert_eq!(only_attempt(&case, c).await.outcome, None);
+    assert_eq!(has_split_plan_and_shard_count(&case).await, (false, 0));
+    assert!(records.has_dropped_for_job(&primary));
+
+    record_single_shard_eval(&case, &primary).await;
+    assert_eq!(has_split_plan_and_shard_count(&case).await, (true, 1));
+    case.plan_clusters().await;
+
+    assert_eq!(has_split_plan_and_shard_count(&case).await, (false, 0));
+    assert!(!records.has_dropped_for_job(&primary));
+    case.signals(W1);
+    case.signals(W2);
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn result_dropped_while_the_attempt_closes_stays_recorded_until_the_job_is_unassigned() {
+    let (c, e1, _) = cluster_ids();
+    let case = SchedulerCase::start(split_of_three(c, e1)).await;
+    let primary = eval_key(e1);
+    let seated = two_workers_accept_member_jobs(&case).await;
+    let (worker, _, assignment) = seated
+        .iter()
+        .find(|(_, key, _)| *key == primary)
+        .expect("a worker holds the first job");
+    let records = &case.scheduler.shards_taken_after_drop;
+
+    let attempt_lock = case.db.connection().begin().await.expect("begin");
+    attempt_lock
+        .execute_unprepared("SELECT id FROM cluster_attempt FOR NO KEY UPDATE")
+        .await
+        .expect("the attempt row is locked");
+    let lock_waits = format!(
+        "SELECT wait_event_type FROM pg_stat_activity WHERE datname = '{}' AND wait_event_type = 'Lock'",
+        case.db.name()
+    );
+    let drop_result_while_the_attempt_closes = async {
+        let mut polls = 0;
+        while case.db.texts(&lock_waits).await.is_empty() {
+            polls += 1;
+            assert!(polls < 500, "closing the attempt never waited");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        records.record_dropped_result(worker, &primary);
+        attempt_lock.commit().await.expect("commit");
+    };
+    let failed = case.fail(
+        worker,
+        &primary,
+        *assignment,
+        failure(BuildFailureKind::Transient),
+    );
+    tokio::join!(failed, drop_result_while_the_attempt_closes);
+
+    assert_eq!(cluster_state(&case, c).await, (ClusterJobStatus::Queued, 1));
+    assert!(records.has_dropped_result(worker, &primary));
+
+    case.assign_queued_evals().await;
+    assert!(!records.has_dropped_for_job(&primary));
+    case.signals(W1);
+    case.signals(W2);
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn split_primary_stores_no_plan_while_its_attempt_is_being_closed() {
+    let (c, e1, _) = cluster_ids();
+    let case = SchedulerCase::start(split_of_three(c, e1)).await;
+    let primary = eval_key(e1);
+    two_workers_accept_member_jobs(&case).await;
+    let attempt = only_attempt(&case, c).await.id;
+
+    case.scheduler.cluster.book.begin_resolving(attempt).await;
+    record_single_shard_eval(&case, &primary).await;
+    assert_eq!(has_split_plan_and_shard_count(&case).await, (false, 0));
+
+    case.scheduler.cluster.book.abort_resolving(attempt).await;
+    record_single_shard_eval(&case, &primary).await;
+    assert_eq!(has_split_plan_and_shard_count(&case).await, (true, 1));
+    case.signals(W1);
+    case.signals(W2);
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn split_evaluation_keeps_its_plan_when_a_result_of_a_companion_job_is_dropped() {
+    let (c, e1, _) = cluster_ids();
+    let case = SchedulerCase::start(split_of_three(c, e1)).await;
+    let primary = eval_key(e1);
+    let seated = two_workers_accept_member_jobs(&case).await;
+    let (worker, companion, assignment) = seated
+        .iter()
+        .find(|(_, key, _)| *key != primary)
+        .expect("a worker holds a companion job");
+    record_single_shard_eval(&case, &primary).await;
+
+    case.scheduler
+        .shards_taken_after_drop
+        .record_dropped_result(worker, companion);
+    case.complete(worker, companion, *assignment, Vec::new(), 0)
+        .await;
+
+    assert_eq!(
+        cluster_state(&case, c).await,
+        (ClusterJobStatus::Running, 1)
+    );
+    assert_eq!(
+        case.assignment_outcomes(companion).await,
+        [(*assignment, Some(DispatchedJobOutcome::Completed))]
+    );
+    assert_eq!(has_split_plan_and_shard_count(&case).await, (true, 1));
+    case.signals(W1);
+    case.signals(W2);
     case.finish().await;
 }
 
@@ -1611,6 +1767,58 @@ fn split_of_three(
         .cluster_option(cluster, |c| {
             c.dissolve_after = Some(gradient_types::now() + chrono::TimeDelta::seconds(30));
         })
+}
+
+async fn two_workers_accept_member_jobs(
+    case: &SchedulerCase,
+) -> Vec<(&'static str, String, DispatchedJobId)> {
+    case.connect(W1, w_network_eval()).await;
+    case.connect(W2, w_eval()).await;
+    case.assign_queued_evals().await;
+    case.limit_above_used_returns_none(W1, JobKind::Flake).await;
+    case.limit_above_used_returns_none(W2, JobKind::Flake).await;
+    case.plan_clusters().await;
+    let mut seated = Vec::new();
+    for worker in [W1, W2] {
+        let key = case
+            .signals(worker)
+            .into_iter()
+            .find_map(|signal| match signal {
+                SessionSignal::ClusterAssign { job_id } => Some(job_id),
+                _ => None,
+            })
+            .expect("each worker got a split member");
+        let assignment = case.take_cluster_assignment(worker, &key).await;
+        case.accept(worker, &key).await;
+        seated.push((worker, key, assignment.assignment_id));
+    }
+
+    seated
+}
+
+async fn record_single_shard_eval(case: &SchedulerCase, primary: &str) {
+    case.scheduler
+        .record_eval_source(primary, "/nix/store/source".into(), "fingerprint".into())
+        .await
+        .expect("the source is stored");
+    let shard = EvalShardSpec {
+        pattern: "packages.*".into(),
+        set: vec!["packages.a".into()],
+        children: None,
+    };
+    case.scheduler
+        .record_eval_plan(primary, vec![shard])
+        .await
+        .expect("the plan is stored");
+}
+
+async fn has_split_plan_and_shard_count(case: &SchedulerCase) -> (bool, usize) {
+    let splits = case.db.rows::<eval_split::Entity>().await;
+    let shards = case.db.rows::<eval_shard::Entity>().await;
+    (
+        splits.iter().any(|split| split.planned_at.is_some()),
+        shards.len(),
+    )
 }
 
 async fn set_split_creator(case: &SchedulerCase, creator: ServerInstanceId) {

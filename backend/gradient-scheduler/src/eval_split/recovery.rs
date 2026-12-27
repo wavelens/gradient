@@ -6,10 +6,12 @@
 
 use gradient_db::eval_shards::{FailedShard, MAX_SHARD_ATTEMPTS, requeue_shards_of};
 use gradient_graph::RecordBatch;
+use gradient_types::ids::EvaluationId;
 use tracing::{info, warn};
 
 use crate::Scheduler;
 use crate::cluster::{MemberOutcome, MemberReport};
+use crate::jobs::eval_job_key;
 
 impl Scheduler {
     pub(crate) async fn split_member_closed(&self, job_id: &str, report: &MemberReport) -> bool {
@@ -24,21 +26,24 @@ impl Scheduler {
         let Some((split, index)) = split else {
             return false;
         };
-        let planned = split.planned_at.is_some();
+        let planned = split.planned_at.is_some()
+            && !self
+                .shards_taken_after_drop
+                .has_dropped_for_job(&eval_job_key(split.evaluation, 0));
         let lost = matches!(
             report.outcome(),
             MemberOutcome::Failed | MemberOutcome::Lost
         );
         if planned && lost {
-            self.return_lost_shards(job_id).await;
+            self.return_lost_shards(split.evaluation, job_id).await;
         }
 
         let only_member_with_source_lost = lost && index == 0 && split.source_store_path.is_none();
         planned && !only_member_with_source_lost
     }
 
-    async fn return_lost_shards(&self, job_id: &str) {
-        match requeue_shards_of(&self.db.worker_db, job_id, &[]).await {
+    async fn return_lost_shards(&self, evaluation: EvaluationId, job_id: &str) {
+        match requeue_shards_of(&self.db.worker_db, evaluation, job_id, &[]).await {
             Ok(failed) => {
                 info!(%job_id, failed = failed.len(), "shards of a lost split member returned to the queue");
                 self.record_failed_shards(job_id, &failed).await;
@@ -93,14 +98,14 @@ fn shard_error(shard: &FailedShard) -> String {
 mod tests {
     use super::*;
     use crate::cluster::{AttemptMember, AttemptState, Fate, PendingCluster};
-    use crate::jobs::{PendingJob, eval_job_key};
+    use crate::jobs::PendingJob;
     use crate::test_jobs::eval_job;
     use gradient_entity::eval_shard::{EvalShardState, Model as MEvalShard};
     use gradient_entity::eval_split::Model as MEvalSplit;
     use gradient_fixtures::mock::mock_db;
     use gradient_test_support::state::TestState;
     use gradient_types::ids::{
-        ClusterAttemptId, ClusterJobId, DispatchedJobId, EvalShardId, EvaluationId, ProjectId,
+        ClusterAttemptId, ClusterJobId, DispatchedJobId, EvalShardId, ProjectId,
     };
     use std::time::Instant;
 
@@ -160,6 +165,7 @@ mod tests {
                 ..Default::default()
             }]])
             .append_query_results([Vec::<MEvalShard>::new()])
+            .append_query_results([Vec::<MEvalShard>::new()])
             .into_connection();
         let scheduler = Scheduler::new(TestState::new().worker_db(db).build());
         let members = vec![member(primary.clone(), true), member(companion, false)];
@@ -208,6 +214,7 @@ mod tests {
                 planned_at: Some(gradient_types::now()),
                 ..Default::default()
             }]])
+            .append_query_results([Vec::<MEvalShard>::new()])
             .append_query_results([vec![running]])
             .append_exec_results([sea_orm::MockExecResult {
                 last_insert_id: 0,

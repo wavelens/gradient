@@ -25,13 +25,14 @@ pub(super) async fn store_eval_stats(
 
 pub(super) async fn store_eval_message(
     scheduler: &Scheduler,
+    worker: &str,
     key: &str,
     level: EvalMessageLevel,
     source: String,
     message: String,
 ) -> anyhow::Result<()> {
     scheduler
-        .record_eval_message(key, level, source, message)
+        .record_eval_message(worker, key, level, source, message)
         .await
 }
 

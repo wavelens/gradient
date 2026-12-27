@@ -652,6 +652,35 @@ pub async fn assignment_rows<C: ConnectionTrait>(
     .await
 }
 
+pub async fn find_open_dispatched_job<C: ConnectionTrait>(
+    db: &C,
+    job_id: &str,
+) -> Result<Option<MDispatchedJob>, DbErr> {
+    EDispatchedJob::find()
+        .filter(CDispatchedJob::JobId.eq(job_id))
+        .filter(CDispatchedJob::FinishedAt.is_null())
+        .one(db)
+        .await
+}
+
+pub async fn find_open_dispatched_jobs<C: ConnectionTrait>(
+    db: &C,
+    job_ids: &[String],
+) -> Result<Vec<(String, String)>, DbErr> {
+    crate::fetch_in_chunks(job_ids, |chunk| async move {
+        EDispatchedJob::find()
+            .select_only()
+            .column(CDispatchedJob::JobId)
+            .column(CDispatchedJob::WorkerId)
+            .filter(CDispatchedJob::JobId.is_in(chunk))
+            .filter(CDispatchedJob::FinishedAt.is_null())
+            .into_tuple()
+            .all(db)
+            .await
+    })
+    .await
+}
+
 pub async fn find_worker_id_and_project_by_dispatched_job_id<C: ConnectionTrait>(
     db: &C,
     dispatched_job: DispatchedJobId,

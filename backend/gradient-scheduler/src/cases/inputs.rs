@@ -255,6 +255,7 @@ async fn a_repeated_fetch_result_replaces_the_channel_pins_and_stores_flake_gene
 
     case.scheduler
         .persist_fetch_result(
+            W1,
             &eval_key(e1),
             source(),
             true,
@@ -266,6 +267,7 @@ async fn a_repeated_fetch_result_replaces_the_channel_pins_and_stores_flake_gene
         .await;
     case.scheduler
         .persist_fetch_result(
+            W1,
             &eval_key(e1),
             source(),
             true,

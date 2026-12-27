@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+use chrono::NaiveDateTime;
 use gradient_entity::StorePath;
 use gradient_entity::derivation::Column as CDerivation;
 use gradient_entity::dispatched_job::{Column as CDispatchedJob, Entity as EDispatchedJob};
@@ -78,12 +79,14 @@ pub async fn take_shard<C: ConnectionTrait>(
     .await
 }
 
-pub async fn finish_shard<C: ConnectionTrait>(
-    db: &C,
+pub async fn finish_shard(
+    txn: &DatabaseTransaction,
+    evaluation: EvaluationId,
     shard: EvalShardId,
     job: &str,
     deferred: &[NewShard],
 ) -> Result<bool, DbErr> {
+    lock_split(txn, evaluation).await?;
     let finished = EEvalShard::update_many()
         .col_expr(
             CEvalShard::State,
@@ -91,15 +94,16 @@ pub async fn finish_shard<C: ConnectionTrait>(
         )
         .col_expr(CEvalShard::FinishedAt, Expr::value(gradient_types::now()))
         .filter(CEvalShard::Id.eq(shard))
+        .filter(CEvalShard::Evaluation.eq(evaluation))
         .filter(CEvalShard::State.eq(EvalShardState::Running))
         .filter(CEvalShard::TakenJob.eq(job))
-        .exec_with_returning(db)
+        .exec(txn)
         .await?;
-    let Some(finished) = finished.into_iter().next() else {
+    if finished.rows_affected == 0 {
         return Ok(false);
-    };
+    }
 
-    insert_shards(db, finished.evaluation, deferred, Some(job)).await?;
+    insert_shards(txn, evaluation, deferred, Some(job)).await?;
 
     Ok(true)
 }
@@ -170,6 +174,7 @@ fn escape_like(text: &str) -> String {
 
 pub async fn requeue_shards_of<C>(
     db: &C,
+    evaluation: EvaluationId,
     job: &str,
     held: &[EvalShardId],
 ) -> Result<Vec<FailedShard>, DbErr>
@@ -178,6 +183,7 @@ where
 {
     requeue_or_fail_running_shards_matching_and_collect_failed(
         db,
+        evaluation,
         Condition::all()
             .add(CEvalShard::TakenJob.eq(job))
             .add(CEvalShard::Id.is_not_in(held.iter().copied())),
@@ -204,24 +210,47 @@ where
 
     requeue_or_fail_running_shards_matching_and_collect_failed(
         db,
-        Condition::all()
-            .add(CEvalShard::Evaluation.eq(evaluation))
-            .add(Expr::exists(open_assignment).not()),
+        evaluation,
+        Condition::all().add(Expr::exists(open_assignment).not()),
     )
     .await
 }
 
+pub async fn delete_eval_plan<C>(db: &C, evaluation: EvaluationId) -> Result<(), DbErr>
+where
+    C: TransactionTrait<Transaction = DatabaseTransaction>,
+{
+    let txn = db.begin().await?;
+    EEvalSplit::update_many()
+        .col_expr(
+            CEvalSplit::PlannedAt,
+            Expr::value(Option::<NaiveDateTime>::None),
+        )
+        .filter(CEvalSplit::Evaluation.eq(evaluation))
+        .exec(&txn)
+        .await?;
+    EEvalShard::delete_many()
+        .filter(CEvalShard::Evaluation.eq(evaluation))
+        .exec(&txn)
+        .await?;
+
+    txn.commit().await
+}
+
 async fn requeue_or_fail_running_shards_matching_and_collect_failed<C>(
     db: &C,
+    evaluation: EvaluationId,
     matching: Condition,
 ) -> Result<Vec<FailedShard>, DbErr>
 where
     C: TransactionTrait<Transaction = DatabaseTransaction>,
 {
     let txn = db.begin().await?;
+    lock_split(&txn, evaluation).await?;
     let running = EEvalShard::find()
-        .filter(matching)
+        .filter(CEvalShard::Evaluation.eq(evaluation))
         .filter(CEvalShard::State.eq(EvalShardState::Running))
+        .filter(matching)
         .order_by_asc(CEvalShard::Seq)
         .lock(LockType::NoKeyUpdate)
         .all(&txn)
@@ -311,6 +340,8 @@ async fn append<C: ConnectionTrait>(
     insert_in_chunks(db, rows, SHARDS_PER_STATEMENT, None).await
 }
 
+// Take this lock before any `eval_shard` row.
+// `delete_eval_plan` locks in the same order, so the transactions can't deadlock.
 async fn lock_split<C: ConnectionTrait>(db: &C, evaluation: EvaluationId) -> Result<(), DbErr> {
     EEvalSplit::find()
         .select_only()
@@ -379,6 +410,9 @@ async fn queue_again(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gradient_entity::cluster_job::ClusterJobStatus;
+    use gradient_entity::ids::ClusterJobId;
+
     fn shard(evaluation: EvaluationId, seq: i32, children: &[&str]) -> MEvalShard {
         MEvalShard {
             id: EvalShardId::now_v7(),
@@ -440,22 +474,44 @@ mod tests {
         };
         let (split_id, single_id) = (by_seq(2).await.id, by_seq(1).await.id);
 
-        let by_wrong_job = finish_shard(&conn, single_id, "job-B", &[new_shard(&["late"])])
-            .await
-            .unwrap();
+        let txn = conn.begin().await.unwrap();
+        let by_wrong_job = finish_shard(
+            &txn,
+            evaluation,
+            single_id,
+            "job-B",
+            &[new_shard(&["late"])],
+        )
+        .await
+        .unwrap();
         let shards_after_wrong_job = db.rows::<EEvalShard>().await.len();
-        let by_owner = finish_shard(&conn, single_id, "job-A", &[new_shard(&["late"])])
-            .await
-            .unwrap();
-        let held = requeue_shards_of(&conn, "job-A", &[split_id])
+        txn.commit().await.unwrap();
+        let txn = conn.begin().await.unwrap();
+        let by_owner = finish_shard(
+            &txn,
+            evaluation,
+            single_id,
+            "job-A",
+            &[new_shard(&["late"])],
+        )
+        .await
+        .unwrap();
+        txn.commit().await.unwrap();
+        let held = requeue_shards_of(&conn, evaluation, "job-A", &[split_id])
             .await
             .unwrap();
         let held_state = by_seq(2).await.state;
-        let split_failures = requeue_shards_of(&conn, "job-A", &[]).await.unwrap();
-        let single_failures = requeue_shards_of(&conn, "job-B", &[]).await.unwrap();
+        let split_failures = requeue_shards_of(&conn, evaluation, "job-A", &[])
+            .await
+            .unwrap();
+        let single_failures = requeue_shards_of(&conn, evaluation, "job-B", &[])
+            .await
+            .unwrap();
         let requeued_attempts = (by_seq(3).await.attempts, by_seq(3).await.state);
         let retaken = seq_of(take_shard(&conn, evaluation, "job-B").await.unwrap());
-        let failed = requeue_shards_of(&conn, "job-B", &[]).await.unwrap();
+        let failed = requeue_shards_of(&conn, evaluation, "job-B", &[])
+            .await
+            .unwrap();
 
         let mut shards = db.rows::<EEvalShard>().await;
         shards.sort_by_key(|s| s.seq);
@@ -549,5 +605,71 @@ mod tests {
             (EvalShardState::Queued, None)
         );
         db.finish().await;
+    }
+
+    #[tokio::test]
+    async fn shard_update_waits_for_plan_deletion_even_if_the_shard_is_taken_while_it_waits() {
+        for finishes in [false, true] {
+            let (evaluation, cluster) = (EvaluationId::now_v7(), ClusterJobId::now_v7());
+            let db = gradient_fixtures::shape::shape()
+                .evaluation(evaluation)
+                .cluster(
+                    cluster,
+                    false,
+                    2,
+                    ClusterJobStatus::Running,
+                    1,
+                    gradient_types::now(),
+                )
+                .eval_split_of(cluster)
+                .into_database()
+                .await;
+            let conn = db.connection();
+            insert_shards(&conn, evaluation, &[new_shard(&["y", "z"])], None)
+                .await
+                .unwrap();
+            let shard = db.rows::<EEvalShard>().await[0].id;
+
+            let deletion = conn.begin().await.unwrap();
+            lock_split(&deletion, evaluation).await.unwrap();
+            let lock_waits = format!(
+                "SELECT wait_event_type FROM pg_stat_activity WHERE datname = '{}' AND wait_event_type = 'Lock'",
+                db.name()
+            );
+            let delete_once_the_other_waits = async {
+                let mut polls = 0;
+                while db.texts(&lock_waits).await.is_empty() {
+                    polls += 1;
+                    assert!(polls < 500, "the shard update never waited");
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+                take_shard(&conn, evaluation, "job-A")
+                    .await
+                    .unwrap()
+                    .expect("the shard is queued");
+                EEvalShard::delete_many()
+                    .filter(CEvalShard::Evaluation.eq(evaluation))
+                    .exec(&deletion)
+                    .await
+                    .expect("the deletion takes the shard rows");
+                deletion.commit().await.unwrap();
+            };
+            let update = async {
+                if finishes {
+                    let txn = conn.begin().await?;
+                    finish_shard(&txn, evaluation, shard, "job-A", &[new_shard(&["late"])]).await?;
+                    txn.commit().await
+                } else {
+                    requeue_shards_of(&conn, evaluation, "job-A", &[])
+                        .await
+                        .map(drop)
+                }
+            };
+            let (updated, ()) = tokio::join!(update, delete_once_the_other_waits);
+
+            updated.expect("the shard update ends after the deletion");
+            assert!(db.rows::<EEvalShard>().await.is_empty());
+            db.finish().await;
+        }
     }
 }

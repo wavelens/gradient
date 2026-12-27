@@ -19,13 +19,16 @@ use crate::jobs::{PendingEvalJob, PendingJob};
 impl Scheduler {
     pub async fn persist_flake_input_sources(
         &self,
+        worker_id: &str,
         job_id: &str,
         sources: Vec<FlakeInputSourceWire>,
     ) {
         let Some(PendingJob::Eval(PendingEvalJob {
             task_id: Some(task),
             ..
-        })) = self.active_or_held_job(job_id).await
+        })) = self
+            .get_job_for_reporting_worker(worker_id, job_id, "flake input sources")
+            .await
         else {
             return;
         };

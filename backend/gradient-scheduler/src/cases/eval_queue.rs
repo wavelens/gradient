@@ -2988,7 +2988,7 @@ async fn eval_result_of_a_job_held_for_reclaim_is_applied() {
     );
     case.disconnect(W1).await;
     case.scheduler
-        .handle_eval_result(&key, vec![held.clone()], Vec::new(), Vec::new())
+        .handle_eval_result(W1, &key, vec![held.clone()], Vec::new(), Vec::new())
         .await
         .unwrap();
     case.check("step 1").await;
@@ -3034,14 +3034,17 @@ async fn evaluating_derivations_on(
     key
 }
 
-fn drv_file(path: &str, out: &str) -> DerivationFileFromReportedFacts {
+pub(super) fn drv_file(path: &str, out: &str) -> DerivationFileFromReportedFacts {
     DerivationFileFromReportedFacts::from_reported_derivation_facts(&with_attr(
         with_output(drv(path, &[]), out),
         &attr_of(path),
     ))
 }
 
-fn with_inline_bytes(file: &DerivationFileFromReportedFacts, bytes: &[u8]) -> DiscoveredDerivation {
+pub(super) fn with_inline_bytes(
+    file: &DerivationFileFromReportedFacts,
+    bytes: &[u8],
+) -> DiscoveredDerivation {
     DiscoveredDerivation {
         drv_bytes: Some(bytes.to_vec()),
         ..file.derivation.clone()

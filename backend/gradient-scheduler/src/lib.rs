@@ -58,7 +58,9 @@ use std::sync::Arc;
 use gradient_core::ServerState;
 use gradient_core::upstream::UpstreamQueryLimits;
 use gradient_db::DbContext;
-use gradient_entity::ids::{EvaluationId, ProjectId, WorkerConnectionId};
+use gradient_db::scheduling::assignment_record::find_open_dispatched_job;
+use gradient_entity::dispatched_job::Model as MDispatchedJob;
+use gradient_entity::ids::{DispatchedJobId, EvaluationId, ProjectId, WorkerConnectionId};
 use gradient_graph::Graph;
 use gradient_pool::guest_channels::GuestChannels;
 use gradient_types::*;
@@ -68,10 +70,10 @@ use ractor::{Actor, ActorCell, ActorRef, RpcReplyPort, SpawnErr};
 use actor::{CALL_TIMEOUT, CoreActor, CoreArgs, Counts, SchedulerMsg};
 use cluster::ClusterAttempts;
 use job_handlers::timeline::TimelineBatchWriter;
+use jobs::JobHolderAnswer;
 use loops::BuildKick;
 use scoring::Scoring;
 
-pub use job_handlers::build_status::DispatchedJobCompletion;
 pub use job_handlers::guest_channel::{GuestChannelOpened, GuestChannelRefusal};
 pub use job_handlers::timeline::{ReportedTimeline, failed_job_outcome};
 pub use jobs::{AssignDecision, BoardActiveJob, DecisionCandidate, PendingJobInfo};
@@ -117,6 +119,7 @@ pub struct Scheduler {
             std::collections::HashMap<String, tokio::sync::watch::Receiver<usize>>,
         >,
     >,
+    pub(crate) shards_taken_after_drop: eval_split::dropped_results::ShardsTakenAfterDrop,
     pub guest_channels: Arc<GuestChannels>,
     pub(crate) allowed_uri_prefixes: Arc<[String]>,
     pub(crate) critical_path_cache: Arc<build_time_longest_chain::EvaluationCriticalPathCache>,
@@ -169,6 +172,7 @@ impl Scheduler {
             pre_warm: pre_warm::PreWarmCounts::default(),
             unplaceable_exec_jobs: Default::default(),
             last_path_filter_skipped_comparison_by_trigger_id: Default::default(),
+            shards_taken_after_drop: Default::default(),
             guest_channels: GuestChannels::new(),
             worker_connection_ids: Arc::default(),
             worker_unapplied_report_watches: Arc::default(),
@@ -380,15 +384,103 @@ impl Scheduler {
             .flatten()
     }
 
-    pub async fn job_dispatch_ids(
+    pub(crate) async fn get_job_for_reporting_worker(
         &self,
+        worker_id: &str,
         job_id: &str,
-    ) -> Option<(String, gradient_types::ids::DispatchedJobId)> {
-        let job_id = job_id.to_owned();
-        self.call(|reply| SchedulerMsg::RunningOrHeldJobWorkerIds { job_id, reply })
+        report: &'static str,
+    ) -> Option<jobs::PendingJob> {
+        self.get_job_and_assignment_id_for_reporting_worker(worker_id, job_id, report)
             .await
             .ok()
             .flatten()
+            .map(|(job, _)| job)
+    }
+
+    pub(crate) async fn get_job_and_assignment_id_for_reporting_worker(
+        &self,
+        worker_id: &str,
+        job_id: &str,
+        report: &'static str,
+    ) -> anyhow::Result<Option<(jobs::PendingJob, DispatchedJobId)>> {
+        match self.job_holder(worker_id, job_id).await {
+            JobHolderAnswer::AskingWorker { job, assignment_id } => {
+                return Ok(Some((*job, assignment_id)));
+            }
+            JobHolderAnswer::NotHolder => {
+                log_report_ignored_worker_not_running_job(worker_id, job_id, report);
+                return Ok(None);
+            }
+            JobHolderAnswer::UnknownHolder => {}
+        }
+        let Some(assignment) = self
+            .find_worker_open_assignment(worker_id, job_id, report)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let job = loops::rebuild_eval_job(self, &assignment)
+            .await
+            .inspect_err(|error| {
+                tracing::warn!(%worker_id, %job_id, report, error = format!("{error:#}"), "The server ignored the worker's report because loading the evaluation job from the database failed.");
+            })?;
+        Ok(Some((jobs::PendingJob::Eval(job), assignment.id)))
+    }
+
+    pub(crate) async fn reporting_worker_holds_job(
+        &self,
+        worker_id: &str,
+        job_id: &str,
+        report: &'static str,
+    ) -> Result<bool, sea_orm::DbErr> {
+        match self.job_holder(worker_id, job_id).await {
+            JobHolderAnswer::AskingWorker { .. } => Ok(true),
+            JobHolderAnswer::NotHolder => {
+                log_report_ignored_worker_not_running_job(worker_id, job_id, report);
+                Ok(false)
+            }
+            JobHolderAnswer::UnknownHolder => Ok(self
+                .find_worker_open_assignment(worker_id, job_id, report)
+                .await?
+                .is_some()),
+        }
+    }
+
+    async fn job_holder(&self, worker_id: &str, job_id: &str) -> JobHolderAnswer {
+        let (worker, key) = (worker_id.to_owned(), job_id.to_owned());
+        self.call(|reply| SchedulerMsg::GetJobHolder {
+            worker,
+            job_id: key,
+            reply,
+        })
+        .await
+        .unwrap_or_else(|error| {
+            tracing::warn!(%worker_id, %job_id, %error, "The scheduler core did not report which worker had the job. The server checked the open assignment of the job in the database instead.");
+            JobHolderAnswer::UnknownHolder
+        })
+    }
+
+    async fn find_worker_open_assignment(
+        &self,
+        worker_id: &str,
+        job_id: &str,
+        report: &'static str,
+    ) -> Result<Option<MDispatchedJob>, sea_orm::DbErr> {
+        match find_open_dispatched_job(&self.db.worker_db, job_id).await {
+            Ok(Some(assignment)) if assignment.worker_id == worker_id => Ok(Some(assignment)),
+            Ok(Some(_)) => {
+                log_report_ignored_worker_not_running_job(worker_id, job_id, report);
+                Ok(None)
+            }
+            Ok(None) => {
+                tracing::debug!(%worker_id, %job_id, report, "The scheduler couldn't tell which worker held the job, and the database had no unfinished assignment for that job either. The scheduler ignored the report.");
+                Ok(None)
+            }
+            Err(error) => {
+                tracing::warn!(%worker_id, %job_id, report, %error, "Ignored the report because the database read of the job's incomplete assignments failed.");
+                Err(error)
+            }
+        }
     }
 
     pub async fn owns_dispatch(
@@ -522,4 +614,8 @@ impl Scheduler {
             .await
             .unwrap_or_default()
     }
+}
+
+fn log_report_ignored_worker_not_running_job(worker_id: &str, job_id: &str, report: &'static str) {
+    tracing::info!(%worker_id, %job_id, report, "Ignored a report because the worker doesn't run its evaluation job");
 }

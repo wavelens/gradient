@@ -10,7 +10,7 @@ use gradient_db::eval_reports::{fold_eval_reports, stage_eval_report};
 use gradient_db::pool::WorkerDb;
 use gradient_wire::types::{EvalAttrCost, EvalStatsReport, FlakeOutputNode};
 use sea_orm::IntoActiveModel;
-use tracing::{debug, warn};
+use tracing::warn;
 
 use gradient_types::*;
 
@@ -24,11 +24,10 @@ impl Scheduler {
         mut report: EvalStatsReport,
     ) -> anyhow::Result<()> {
         let Some(evaluation_id) = self
-            .active_or_held_job(job_id)
+            .get_job_for_reporting_worker(worker_id, job_id, "evaluation statistics")
             .await
             .map(|j| j.evaluation_id())
         else {
-            debug!(%job_id, "EvalStats dropped: no active job");
             return Ok(());
         };
 

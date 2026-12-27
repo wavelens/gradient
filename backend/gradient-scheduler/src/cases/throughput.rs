@@ -592,6 +592,7 @@ async fn m2_assignment_throughput_while_an_eval_result_is_recorded() {
         for batch in derivations.chunks(EVAL_RESULT_BATCH) {
             let recorded = batches
                 .time(case.scheduler.handle_eval_result(
+                    EVAL_WORKER,
                     &key,
                     batch.to_vec(),
                     Vec::new(),
@@ -636,7 +637,7 @@ async fn m6_foreground_wait_behind_the_evaluation_end_of_a_large_closure() {
     let derivations = uploaded_eval_result(&case, evaluation).await;
     for batch in derivations.chunks(EVAL_RESULT_BATCH) {
         case.scheduler
-            .handle_eval_result(&key, batch.to_vec(), Vec::new(), Vec::new())
+            .handle_eval_result(EVAL_WORKER, &key, batch.to_vec(), Vec::new(), Vec::new())
             .await
             .expect("the batch is recorded");
     }
