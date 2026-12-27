@@ -592,10 +592,10 @@ impl JobExecutor {
         credentials: &JobCredentials,
         abort: &AbortSignal,
     ) -> Result<()> {
+        let drv_reader = self.create_derivation_reader();
         let evaluator = self
             .evaluator
-            .evaluator_for_single_evaluation_job_with_own_statistics();
-        let drv_reader = FsDrvReader::new(self.gcroots.clone());
+            .evaluator_for_single_evaluation_job_with_own_statistics(Arc::clone(&drv_reader));
         let context = eval_split::SplitContext {
             evaluator: &evaluator,
             store: &self.store,
@@ -604,7 +604,9 @@ impl JobExecutor {
             abort,
         };
         if member == eval_split::SplitMember::Companion {
-            return eval_split::run_companion(context, updater).await;
+            return eval_split::run_companion(context, updater)
+                .await
+                .inspect_err(|error| drv_reader.exclude_folders_if_retryable(error));
         }
 
         let fetched = self.fetch_flake(job, updater, credentials).await?;
@@ -627,7 +629,16 @@ impl JobExecutor {
             fetched.input_paths,
         );
         let _g = updater.phase(JobPhase::EvalDerivations);
-        eval_split::run_primary(context, &fetched.source_path, push, updater).await
+        eval_split::run_primary(context, &fetched.source_path, push, updater)
+            .await
+            .inspect_err(|error| drv_reader.exclude_folders_if_retryable(error))
+    }
+
+    fn create_derivation_reader(&self) -> Arc<FsDrvReader> {
+        Arc::new(FsDrvReader::new(
+            self.gcroots.clone(),
+            Arc::clone(&self.store),
+        ))
     }
 
     async fn protect_sources_from_gc(&self, fetched: &fetch::FetchOutcome) -> Vec<GcRootHandle> {
@@ -660,17 +671,21 @@ impl JobExecutor {
                     }
 
                     let _g = updater.phase(JobPhase::EvalDerivations);
+                    let drv_reader = self.create_derivation_reader();
                     eval::evaluate_derivations(
                         &self
                             .evaluator
-                            .evaluator_for_single_evaluation_job_with_own_statistics(),
-                        &FsDrvReader::new(self.gcroots.clone()),
+                            .evaluator_for_single_evaluation_job_with_own_statistics(Arc::clone(
+                                &drv_reader,
+                            )),
+                        &drv_reader,
                         job,
                         local_flake_path,
                         updater,
                         &mut abort.clone(),
                     )
-                    .await?;
+                    .await
+                    .inspect_err(|error| drv_reader.exclude_folders_if_retryable(error))?;
                 }
             }
         }

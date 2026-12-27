@@ -8,10 +8,12 @@ use anyhow::Result;
 use async_trait::async_trait;
 use gradient_wire::traits::DrvReader;
 use std::collections::HashMap;
+use std::sync::Mutex;
 
 #[derive(Debug, Default)]
 pub struct FakeDrvReader {
     drvs: HashMap<String, Vec<u8>>,
+    stored_drv_paths: Mutex<Vec<String>>,
 }
 
 impl FakeDrvReader {
@@ -20,7 +22,14 @@ impl FakeDrvReader {
     }
 
     pub fn from_raw_drvs(drvs: HashMap<String, Vec<u8>>) -> Self {
-        Self { drvs }
+        Self {
+            drvs,
+            ..Self::default()
+        }
+    }
+
+    pub fn stored_drv_paths(&self) -> Vec<String> {
+        self.stored_drv_paths.lock().unwrap().clone()
     }
 
     pub fn with_drv(mut self, store_path: impl Into<String>, data: Vec<u8>) -> Self {
@@ -42,5 +51,13 @@ impl DrvReader for FakeDrvReader {
             .get(&key)
             .cloned()
             .ok_or_else(|| anyhow::anyhow!("FakeDrvReader: no drv for {}", key))
+    }
+
+    async fn store_drv_and_deps(&self, store_path: &str) -> Result<()> {
+        self.stored_drv_paths
+            .lock()
+            .unwrap()
+            .push(store_path.to_owned());
+        Ok(())
     }
 }

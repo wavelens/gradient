@@ -4,9 +4,8 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use async_trait::async_trait;
-use gradient_derivation::{Derivation, parse_drv};
 use gradient_eval::ipc::{DiscoveryShard, ResolvedItem};
 use gradient_eval::pool::{
     CallStats, EvalPool, EvalPoolConfig, LiveThunks, MemoryGuard, PendingDerivationFolder,
@@ -18,7 +17,6 @@ use gradient_sources::{
 use gradient_types::fetch_source_allowlist_and_request_validation::{
     ALLOWED_URI_SCHEMES_FOR_ALL_REMOTE_SOURCES, check_allowed_uri_prefix_has_remote_nix_scheme,
 };
-use gradient_util::store_path::nix_store_path;
 use gradient_util::sync::Mutex;
 use gradient_wire::types::License;
 use gradient_wire::types::NixEvaluationFetchUrlAccess;
@@ -27,27 +25,36 @@ use std::time::Duration;
 
 use super::eval_stats::{EvalStatsAccumulator, EvalStatsTotals};
 use super::exec_app::exec_spec;
+use crate::traits::FsDrvReader;
 
 #[derive(Debug)]
 pub struct WorkerPoolResolver {
     pool: Arc<EvalPool>,
     config: EvalPoolConfig,
     stats: Mutex<EvalStatsAccumulator>,
+    drv_reader: Option<Arc<FsDrvReader>>,
 }
 
-struct SourceDependencies<'a>(&'a dyn EvalDependencies);
+struct SourceDependencies<'a> {
+    dependencies: &'a dyn EvalDependencies,
+    drv_reader: Option<&'a FsDrvReader>,
+}
 
 #[async_trait]
 impl gradient_eval::pool::EvalDependencies for SourceDependencies<'_> {
     async fn build_imports(&self, derived_paths: Vec<String>) -> Result<(), String> {
-        self.0.build_imports(derived_paths).await
+        self.dependencies.build_imports(derived_paths).await
     }
 
     async fn fetch_input(&self, request: String) -> Result<String, String> {
-        self.0.fetch_input(request).await
+        self.dependencies.fetch_input(request).await
     }
 
-    fn share_folder(&self, _folder: &Arc<PendingDerivationFolder>) {}
+    fn share_folder(&self, folder: &Arc<PendingDerivationFolder>) {
+        if let Some(drv_reader) = self.drv_reader {
+            drv_reader.add_search_folder(folder);
+        }
+    }
 }
 
 fn eval_target_to_flake_eval_target(
@@ -151,7 +158,7 @@ impl WorkerPoolResolver {
             fetch_through_parent: true,
             request_timeout,
             daemon_socket_path: None,
-            drv_in_ram: false,
+            drv_in_ram: true,
         };
         Self::from_config(config)
     }
@@ -161,14 +168,19 @@ impl WorkerPoolResolver {
             pool: EvalPool::new(config.clone()),
             config,
             stats: Mutex::default(),
+            drv_reader: None,
         }
     }
 
-    pub(crate) fn evaluation_resolver_with_own_statistics(&self) -> Self {
+    pub(crate) fn evaluation_resolver_with_own_statistics(
+        &self,
+        drv_reader: Arc<FsDrvReader>,
+    ) -> Self {
         Self {
             pool: Arc::clone(&self.pool),
             config: self.config.clone(),
             stats: Mutex::default(),
+            drv_reader: Some(drv_reader),
         }
     }
 
@@ -191,6 +203,16 @@ impl WorkerPoolResolver {
     pub fn take_eval_stats(&self) -> EvalStatsTotals {
         let acc = std::mem::take(&mut *self.stats.lock());
         acc.finish()
+    }
+
+    fn make_source_dependencies<'a>(
+        &'a self,
+        dependencies: &'a dyn EvalDependencies,
+    ) -> SourceDependencies<'a> {
+        SourceDependencies {
+            dependencies,
+            drv_reader: self.drv_reader.as_deref(),
+        }
     }
 
     fn observe(&self, calls: Vec<CallStats>) {
@@ -219,7 +241,7 @@ impl DerivationResolver for WorkerPoolResolver {
             .compute_flake_lock(
                 &eval_target_to_flake_eval_target(eval_target),
                 updated_inputs,
-                &SourceDependencies(dependencies),
+                &self.make_source_dependencies(dependencies),
             )
             .await
     }
@@ -241,7 +263,7 @@ impl DerivationResolver for WorkerPoolResolver {
                 &eval_target_to_flake_eval_target(eval_target),
                 wildcards,
                 run_overrides,
-                &SourceDependencies(dependencies),
+                &self.make_source_dependencies(dependencies),
                 &found_items,
             )
             .await?;
@@ -264,7 +286,7 @@ impl DerivationResolver for WorkerPoolResolver {
             .plan(
                 &eval_target_to_flake_eval_target(eval_target),
                 wildcards,
-                &SourceDependencies(dependencies),
+                &self.make_source_dependencies(dependencies),
             )
             .await?;
 
@@ -300,7 +322,7 @@ impl DerivationResolver for WorkerPoolResolver {
                 shards,
                 wildcards,
                 run_overrides,
-                &SourceDependencies(dependencies),
+                &self.make_source_dependencies(dependencies),
                 &found_items,
             )
             .await?;
@@ -315,28 +337,14 @@ impl DerivationResolver for WorkerPoolResolver {
     async fn release_evaluators(&self) {
         self.pool.release().await;
     }
-
-    async fn get_derivation(&self, drv_path: String) -> Result<Derivation> {
-        let full_path = nix_store_path(&drv_path);
-        let bytes = tokio::fs::read(&full_path)
-            .await
-            .with_context(|| format!("read derivation file: {}", full_path))?;
-        parse_drv(&bytes).with_context(|| format!("parse derivation {}", drv_path))
-    }
-
-    async fn get_features(&self, drv_path: String) -> Result<(String, Vec<String>)> {
-        if !drv_path.ends_with(".drv") {
-            return Ok((gradient_types::BUILTIN_ARCH.to_string(), vec![]));
-        }
-        let drv = self.get_derivation(drv_path).await?;
-        let features = drv.required_system_features();
-        Ok((drv.system.clone(), features))
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::nix::worker_gc_roots::tests::{make_locked_derivation_folder, write_drv_file};
+    use crate::traits::DrvReader as _;
+    use crate::traits::tests::reader_without_nix_daemon;
     use gradient_eval::stats::StatsDelta;
 
     fn call(thunks: u64) -> CallStats {
@@ -392,9 +400,8 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn each_evaluation_takes_only_its_own_statistics() {
-        let shared = WorkerPoolResolver::new(
+    fn single_worker_shared_resolver() -> WorkerPoolResolver {
+        WorkerPoolResolver::new(
             1,
             0,
             MemoryGuard::MaxTotal(1024 * 1024 * 1024),
@@ -402,9 +409,35 @@ mod tests {
             None,
             false,
             None,
+        )
+    }
+
+    #[tokio::test]
+    async fn each_evaluation_reads_the_folders_of_its_own_evaluators() {
+        let parent = tempfile::tempdir().unwrap();
+        let folder = Arc::new(make_locked_derivation_folder(parent.path()));
+        let drv_path = write_drv_file(folder.path(), "target", &[], &[]);
+        let shared = single_worker_shared_resolver();
+        let [first, second] = [(), ()].map(|()| Arc::new(reader_without_nix_daemon("")));
+        let evaluation = shared.evaluation_resolver_with_own_statistics(Arc::clone(&first));
+        let _other = shared.evaluation_resolver_with_own_statistics(Arc::clone(&second));
+
+        gradient_eval::pool::EvalDependencies::share_folder(
+            &evaluation.make_source_dependencies(&gradient_sources::RefuseDependencies("a test")),
+            &folder,
         );
-        let first = shared.evaluation_resolver_with_own_statistics();
-        let second = shared.evaluation_resolver_with_own_statistics();
+
+        assert!(evaluation.config().drv_in_ram);
+        assert!(first.read_drv(&drv_path).await.is_ok());
+        assert!(second.read_drv(&drv_path).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn each_evaluation_takes_only_its_own_statistics() {
+        let shared = single_worker_shared_resolver();
+        let [first, second] = [(), ()].map(|()| {
+            shared.evaluation_resolver_with_own_statistics(Arc::new(reader_without_nix_daemon("")))
+        });
 
         first.observe(vec![call(3)]);
         second.observe(vec![call(40)]);

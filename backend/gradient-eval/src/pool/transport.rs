@@ -26,7 +26,7 @@ use crate::stats::StatsDelta;
 
 use super::EvalPoolConfig;
 use super::dependencies::{EvalDependencies, RefuseDependencies};
-use super::derivation_folder::PendingDerivationFolder;
+use super::derivation_folder::{EvaluatorDerivationFolder, PendingDerivationFolder};
 use super::download::{DownloadSink, DownloadSlot, forward_nix_log};
 use super::live_thunks::LiveThunks;
 use super::lock;
@@ -212,7 +212,7 @@ pub struct EvalWorker {
     downloads: DownloadSlot,
     last_stderr_lines: Arc<Mutex<VecDeque<String>>>,
     stderr_forward_task: JoinHandle<()>,
-    pub(super) derivation_folder: Option<Arc<PendingDerivationFolder>>,
+    pub(super) derivation_folder: Option<EvaluatorDerivationFolder>,
 }
 
 pub(super) struct PidGuard {
@@ -293,7 +293,7 @@ impl EvalWorker {
             }
         }
 
-        worker.derivation_folder = derivation_folder;
+        worker.derivation_folder = derivation_folder.map(EvaluatorDerivationFolder);
         worker.expect_handshake().await?;
         let mut first_message = vec![
             u8::from(config.fetch_through_parent),
@@ -302,7 +302,7 @@ impl EvalWorker {
         let folder_path = worker
             .derivation_folder
             .as_ref()
-            .map_or_else(Default::default, |folder| folder.path().as_os_str());
+            .map_or_else(Default::default, |folder| folder.0.path().as_os_str());
         write_frame(&mut first_message, folder_path.as_encoded_bytes())?;
         worker
             .stdin
@@ -432,10 +432,10 @@ impl EvalWorker {
         !self.served
     }
 
-    pub(super) fn folder_is_too_old(&self) -> bool {
+    pub(super) fn drv_folder_needs_replacement(&self) -> bool {
         self.derivation_folder
             .as_ref()
-            .is_some_and(|folder| folder.is_too_old())
+            .is_some_and(|folder| folder.0.needs_replacement())
     }
 
     async fn send(&mut self, req: &EvalRequest) -> Result<()> {
@@ -560,7 +560,7 @@ impl EvalWorker {
         extract: impl FnOnce(EvalResponse) -> std::result::Result<T, Box<EvalResponse>>,
     ) -> Result<T> {
         if let Some(folder) = &self.derivation_folder {
-            dependencies.share_folder(folder);
+            dependencies.share_folder(&folder.0);
         }
         let exchanged = async {
             self.send(&req).await?;
@@ -739,6 +739,9 @@ impl EvalWorker {
     }
 
     pub async fn shutdown(mut self) {
+        if let Some(folder) = &self.derivation_folder {
+            folder.0.create_gc_roots().await;
+        }
         let pid = self.child.id();
         trace!(pid, "sending Shutdown to eval worker");
         if let Err(e) = self.send(&EvalRequest::Shutdown).await {
@@ -828,8 +831,9 @@ impl std::fmt::Debug for EvalWorker {
 mod tests {
     use tokio::io::AsyncBufReadExt as _;
 
+    use super::super::derivation_folder::FolderGcRootHolder;
     use super::super::derivation_folder::new_folder_directories;
-    use super::super::derivation_folder::tests::wait_until_folder_gone;
+    use super::super::derivation_folder::tests::{RecordingGcRoots, wait_until_folder_gone};
     use super::*;
     use crate::ipc::{decode_request, encode_response, placeholder_repo_eval_target};
 
@@ -878,7 +882,7 @@ mod tests {
         let folder = PendingDerivationFolder::create_locked(&new_folder_directories()).unwrap();
         let path = folder.path().to_owned();
         let mut worker = worker_running("head -c 1 >/dev/null; kill -9 $$");
-        worker.derivation_folder = Some(Arc::new(folder));
+        worker.derivation_folder = Some(EvaluatorDerivationFolder(Arc::new(folder)));
         let evaluation = SharedFolderList::default();
 
         worker
@@ -890,6 +894,59 @@ mod tests {
 
         drop(evaluation);
         wait_until_folder_gone(&path).await;
+    }
+
+    fn worker_with_recorded_gc_roots(
+        script: &str,
+    ) -> (EvalWorker, std::sync::mpsc::Receiver<std::path::PathBuf>) {
+        let (created, gc_roots) = std::sync::mpsc::channel();
+        let folder = PendingDerivationFolder::create_locked(&new_folder_directories()).unwrap();
+        folder.set_gc_roots_source(Arc::new(RecordingGcRoots(created)));
+        let mut worker = worker_running(script);
+        worker.derivation_folder = Some(EvaluatorDerivationFolder(Arc::new(folder)));
+        (worker, gc_roots)
+    }
+
+    #[tokio::test]
+    async fn gc_roots_exist_before_the_evaluator_ends() {
+        #[derive(Debug)]
+        struct ChecksEvaluator(u32, std::sync::mpsc::Sender<bool>);
+
+        #[async_trait::async_trait]
+        impl FolderGcRootHolder for ChecksEvaluator {
+            async fn create_gc_roots_for_new_derivations(&self, _folder: &Path) {
+                let running = std::fs::read_to_string(format!("/proc/{}/stat", self.0))
+                    .is_ok_and(|stat| !stat.contains(") Z "));
+                self.1.send(running).unwrap();
+            }
+        }
+
+        let (created, evaluator_running) = std::sync::mpsc::channel();
+        let folder = PendingDerivationFolder::create_locked(&new_folder_directories()).unwrap();
+        let mut worker = worker_running("cat >/dev/null");
+        folder.set_gc_roots_source(Arc::new(ChecksEvaluator(worker.spawned_pid(), created)));
+        worker.derivation_folder = Some(EvaluatorDerivationFolder(Arc::new(folder)));
+
+        worker.shutdown().await;
+
+        assert_eq!(evaluator_running.try_recv(), Ok(true));
+    }
+
+    #[tokio::test]
+    async fn a_killed_evaluator_leaves_gc_roots_and_releases_its_folder() {
+        let (worker, gc_roots) = worker_with_recorded_gc_roots("cat >/dev/null");
+        let folder = worker
+            .derivation_folder
+            .as_ref()
+            .unwrap()
+            .0
+            .path()
+            .to_owned();
+
+        drop(worker);
+        wait_until_folder_gone(&folder).await;
+
+        assert_eq!(gc_roots.try_recv(), Ok(folder));
     }
 
     fn worker_running(script: &str) -> EvalWorker {

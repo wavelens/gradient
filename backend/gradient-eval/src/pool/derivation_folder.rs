@@ -8,13 +8,21 @@ use std::fs::{File, OpenOptions, Permissions, TryLockError};
 use std::io::ErrorKind;
 use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
+use async_trait::async_trait;
 use tracing::warn;
 
 const MAX_FOLDER_AGE: Duration = Duration::from_secs(10 * 60);
 
 const DERIVATION_FOLDER_PREFIX: &str = "gradient-derivations-";
+
+#[async_trait]
+pub trait FolderGcRootHolder: std::fmt::Debug + Send + Sync {
+    async fn create_gc_roots_for_new_derivations(&self, folder: &Path);
+}
 
 /// An in-RAM folder for `.drv` files of the evaluation process. Other workers recognize the folder
 /// as in use through a file lock. Deleting many files can take a long time. The deletion can run on
@@ -23,6 +31,8 @@ const DERIVATION_FOLDER_PREFIX: &str = "gradient-derivations-";
 pub struct PendingDerivationFolder {
     locked_folder: Option<LockedFolder>,
     pub(super) created_at: Instant,
+    closed_to_new_evaluations: AtomicBool,
+    gc_roots: OnceLock<Arc<dyn FolderGcRootHolder>>,
 }
 
 #[derive(Debug)]
@@ -68,6 +78,8 @@ impl PendingDerivationFolder {
                             _lock_file: lock_file,
                         }),
                         created_at: Instant::now(),
+                        closed_to_new_evaluations: AtomicBool::new(false),
+                        gc_roots: OnceLock::new(),
                     });
                 }
                 Ok(_) => {}
@@ -85,16 +97,50 @@ impl PendingDerivationFolder {
             .path
     }
 
-    pub(super) fn is_too_old(&self) -> bool {
-        self.created_at.elapsed() >= MAX_FOLDER_AGE
+    pub fn set_gc_roots_source(&self, gc_roots: Arc<dyn FolderGcRootHolder>) {
+        let _ = self.gc_roots.set(gc_roots);
+    }
+
+    pub async fn create_gc_roots(&self) {
+        if let Some(gc_roots) = self.gc_roots.get() {
+            gc_roots
+                .create_gc_roots_for_new_derivations(self.path())
+                .await;
+        }
+    }
+
+    pub fn close_to_new_evaluations(&self) {
+        self.closed_to_new_evaluations
+            .store(true, Ordering::Relaxed);
+    }
+
+    pub fn needs_replacement(&self) -> bool {
+        self.closed_to_new_evaluations.load(Ordering::Relaxed)
+            || self.created_at.elapsed() >= MAX_FOLDER_AGE
     }
 }
 
 impl Drop for PendingDerivationFolder {
     fn drop(&mut self) {
         let locked_folder = self.locked_folder.take();
+        let gc_roots = self.gc_roots.take();
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            runtime.spawn_blocking(move || drop(locked_folder));
+            runtime.spawn_blocking(move || {
+                drop(locked_folder);
+                drop(gc_roots);
+            });
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(super) struct EvaluatorDerivationFolder(pub(super) Arc<PendingDerivationFolder>);
+
+impl Drop for EvaluatorDerivationFolder {
+    fn drop(&mut self) {
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            let folder = Arc::clone(&self.0);
+            runtime.spawn(async move { folder.create_gc_roots().await });
         }
     }
 }
@@ -161,7 +207,6 @@ fn try_lock_folder(folder: &Path) -> std::io::Result<Option<File>> {
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
-    use std::sync::Arc;
     use std::sync::mpsc;
     use tokio::runtime::{Builder, Runtime};
 
@@ -239,6 +284,46 @@ pub(super) mod tests {
         let folder = PendingDerivationFolder::create_locked(&[missing.clone(), missing]);
 
         assert!(folder.is_none());
+    }
+
+    #[derive(Debug)]
+    pub(in crate::pool) struct RecordingGcRoots(pub(in crate::pool) mpsc::Sender<PathBuf>);
+
+    #[async_trait]
+    impl FolderGcRootHolder for RecordingGcRoots {
+        async fn create_gc_roots_for_new_derivations(&self, folder: &Path) {
+            self.0.send(folder.to_owned()).unwrap();
+        }
+    }
+
+    #[test]
+    fn gc_roots_outlive_the_files_of_the_folder() {
+        #[derive(Debug)]
+        struct ReportsFolderOnDrop(PathBuf, mpsc::Sender<bool>);
+
+        #[async_trait]
+        impl FolderGcRootHolder for ReportsFolderOnDrop {
+            async fn create_gc_roots_for_new_derivations(&self, _folder: &Path) {}
+        }
+
+        impl Drop for ReportsFolderOnDrop {
+            fn drop(&mut self) {
+                self.1.send(self.0.exists()).unwrap();
+            }
+        }
+
+        let parent = tempfile::tempdir().unwrap();
+        let (folder, path) = one_file_derivation_folder(parent.path());
+        let (dropped, folder_exists) = mpsc::channel();
+        folder.set_gc_roots_source(Arc::new(ReportsFolderOnDrop(path, dropped)));
+        let (runtime, release) = busy_blocking_runtime();
+
+        runtime.block_on(async move { drop(folder) });
+        assert!(folder_exists.try_recv().is_err());
+
+        release.send(()).unwrap();
+        drop(runtime);
+        assert_eq!(folder_exists.recv(), Ok(false));
     }
 
     fn mode_of(folder: &Path) -> u32 {

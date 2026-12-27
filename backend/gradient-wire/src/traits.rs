@@ -34,6 +34,10 @@ pub trait DrvReader: Send + Sync {
     async fn read_drv(&self, store_path: &str) -> Result<Vec<u8>>;
 
     async fn keep_derivation_file(&self, _store_path: &str) {}
+
+    async fn store_drv_and_deps(&self, _store_path: &str) -> Result<()> {
+        Ok(())
+    }
 }
 
 #[async_trait]

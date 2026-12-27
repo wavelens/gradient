@@ -142,6 +142,14 @@ pub struct LocalNixStore {
     metadata_lookup_daemon_connection_semaphore: Arc<Semaphore>,
 }
 
+impl std::fmt::Debug for LocalNixStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LocalNixStore")
+            .field("socket_path", &self.socket_path)
+            .finish_non_exhaustive()
+    }
+}
+
 impl LocalNixStore {
     pub fn connect(pool_size: usize) -> Result<Self> {
         Self::connect_at(DEFAULT_DAEMON_SOCKET, pool_size)
@@ -568,7 +576,7 @@ impl PathMetaSource for LocalNixStore {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use harmonia_protocol::daemon::{
         DaemonResult, DaemonStore, FutureResultExt as _, HandshakeDaemonStore, ResultLog,
@@ -705,6 +713,13 @@ mod tests {
             .empty_logs()
             .boxed_result()
         }
+
+        fn add_indirect_root<'a>(
+            &'a mut self,
+            _path: &'a bytes::Bytes,
+        ) -> impl ResultLog<Output = DaemonResult<()>> + Send + 'a {
+            std::future::ready(Ok(())).empty_logs()
+        }
     }
 
     #[derive(Clone, Default)]
@@ -795,7 +810,7 @@ mod tests {
         );
     }
 
-    async fn store_recording_imports() -> (
+    pub(crate) async fn store_recording_imports() -> (
         tempfile::TempDir,
         LocalNixStore,
         Arc<Mutex<Vec<ValidPathInfo>>>,

@@ -32,7 +32,9 @@ use self::transport::{EvalErrorResponse, Listing, SpawnConfig};
 use self::workers::{EvalWorkerPool, PooledEvalWorker};
 
 pub use self::dependencies::{EvalDependencies, RefuseDependencies};
-pub use self::derivation_folder::{PendingDerivationFolder, remove_unused_folders};
+pub use self::derivation_folder::{
+    FolderGcRootHolder, PendingDerivationFolder, remove_unused_folders,
+};
 pub use self::download::{DownloadSink, forward_nix_log};
 pub use self::driver::run_eval_driver;
 pub use self::fan_out::{CallStats, Discovery, FoundItems};

@@ -6,7 +6,6 @@
 
 use anyhow::Result;
 use async_trait::async_trait;
-use gradient_derivation::Derivation;
 use gradient_wire::types::{ExecSpec, License, NixEvaluationFetchUrlAccess};
 
 pub type ResolvedDerivation = (String, Result<Resolved>);
@@ -120,8 +119,4 @@ pub trait DerivationResolver: Send + Sync + std::fmt::Debug + 'static {
     }
 
     async fn release_evaluators(&self);
-
-    async fn get_derivation(&self, drv_path: String) -> Result<Derivation>;
-
-    async fn get_features(&self, drv_path: String) -> Result<(String, Vec<String>)>;
 }

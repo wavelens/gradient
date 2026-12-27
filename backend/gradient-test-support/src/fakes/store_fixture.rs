@@ -14,7 +14,6 @@ use std::path::Path;
 use gradient_derivation::{Derivation, parse_drv};
 use gradient_wire::messages::{DerivationOutput, DiscoveredDerivation};
 
-use super::derivation_resolver::FakeDerivationResolver;
 use super::nix_store::FakeNixStoreProvider;
 
 pub struct StoreFixture {
@@ -23,7 +22,6 @@ pub struct StoreFixture {
     pub tree: HashMap<String, Vec<String>>,
     pub parsed: HashMap<String, Derivation>,
     pub raw_drvs: HashMap<String, Vec<u8>>,
-    pub resolver: FakeDerivationResolver,
     pub store: FakeNixStoreProvider,
 }
 
@@ -123,13 +121,6 @@ pub fn load_store(dir: &Path) -> StoreFixture {
         });
     }
 
-    let mut resolver = FakeDerivationResolver::new();
-    for (store_path, drv) in &parsed {
-        resolver = resolver.with_derivation(store_path.clone(), drv.clone());
-        let (arch, feats) = (drv.system.clone(), drv.required_system_features());
-        resolver = resolver.with_features(store_path.clone(), arch, feats);
-    }
-
     let store = FakeNixStoreProvider::new();
 
     StoreFixture {
@@ -138,7 +129,6 @@ pub fn load_store(dir: &Path) -> StoreFixture {
         tree,
         parsed,
         raw_drvs,
-        resolver,
         store,
     }
 }

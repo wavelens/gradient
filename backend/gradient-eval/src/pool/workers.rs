@@ -152,7 +152,10 @@ impl EvalWorkerPool {
 
     pub(super) fn pending_evaluator_folder(&self) -> Option<Arc<PendingDerivationFolder>> {
         let mut current = lock(self.new_evaluator_folder.as_ref()?);
-        if let Some(folder) = current.upgrade().filter(|folder| !folder.is_too_old()) {
+        if let Some(folder) = current
+            .upgrade()
+            .filter(|folder| !folder.needs_replacement())
+        {
             return Some(folder);
         }
         let folder = Arc::new(PendingDerivationFolder::create_locked(
@@ -200,6 +203,12 @@ impl EvalWorkerPool {
         debug!(count = drained.len(), "releasing idle eval workers");
         let mut tasks: FuturesUnordered<_> = drained.into_iter().map(|w| w.shutdown()).collect();
         while tasks.next().await.is_some() {}
+    }
+
+    fn take_idle_evaluator(&self, pid: u32) -> Option<EvalWorker> {
+        let mut idle = lock(&self.idle);
+        let at = idle.iter().position(|worker| worker.spawned_pid() == pid)?;
+        Some(idle.swap_remove(at))
     }
 
     #[cfg(test)]
@@ -302,7 +311,7 @@ impl Drop for PooledEvalWorker {
         let ends = self.shutting_down.load(Ordering::SeqCst)
             || worker.has_failed_import_or_fetch
             || worker.started_at.elapsed() >= MAX_WORKER_AGE
-            || worker.folder_is_too_old()
+            || worker.drv_folder_needs_replacement()
             || worker.rss_bytes() > self.max_rss;
         match dispose(ends, healthy) {
             Disposition::GracefulShutdown => {
@@ -401,6 +410,7 @@ pub(super) async fn reap_loop(pool: Weak<EvalWorkerPool>, guard: MemoryGuard) {
         if let Err(err) = kill(Pid::from_raw(pid as i32), Signal::SIGKILL) {
             debug!(pid, %err, "eval subprocess already gone before the reap");
         }
+        drop(pool.take_idle_evaluator(pid));
         last_reap = Some(Instant::now());
         reported_no_victim = false;
     }
@@ -419,7 +429,8 @@ pub(super) mod tests {
         reason = "tests stand in for peers by hand"
     )]
 
-    use super::super::derivation_folder::tests::wait_until_folder_gone;
+    use super::super::derivation_folder::EvaluatorDerivationFolder;
+    use super::super::derivation_folder::tests::{RecordingGcRoots, wait_until_folder_gone};
     use super::*;
     use crate::ipc::placeholder_repo_eval_target;
     use std::time::Duration;
@@ -491,13 +502,13 @@ pub(super) mod tests {
         let expired = expired_folder();
         *lock(pool.new_evaluator_folder.as_ref().unwrap()) = Arc::downgrade(&expired);
         let mut old = fake_worker();
-        old.derivation_folder = Some(Arc::clone(&expired));
+        old.derivation_folder = Some(EvaluatorDerivationFolder(Arc::clone(&expired)));
         pool.push_for_test(old);
 
         let next = pool.pending_evaluator_folder().unwrap();
         assert!(!Arc::ptr_eq(&next, &expired));
         let mut new = fake_worker();
-        new.derivation_folder = Some(next);
+        new.derivation_folder = Some(EvaluatorDerivationFolder(next));
 
         drop(pool.acquire().await.expect("acquire"));
         assert_eq!(pool.idle_count(), 0);
@@ -505,6 +516,59 @@ pub(super) mod tests {
         pool.push_for_test(new);
         drop(pool.acquire().await.expect("acquire"));
         assert_eq!(pool.idle_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_folder_closed_after_a_failed_evaluation_is_replaced() {
+        let pool = pool(1, MemoryGuard::None);
+        let failed = pool.pending_evaluator_folder().unwrap();
+        let mut worker = fake_worker();
+        worker.derivation_folder = Some(EvaluatorDerivationFolder(Arc::clone(&failed)));
+        pool.push_for_test(worker);
+
+        failed.close_to_new_evaluations();
+
+        assert!(!Arc::ptr_eq(
+            &failed,
+            &pool.pending_evaluator_folder().unwrap()
+        ));
+        drop(pool.acquire().await.expect("acquire"));
+        assert_eq!(pool.idle_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn every_kill_of_an_evaluator_creates_gc_roots() {
+        let pool = pool(1, MemoryGuard::None);
+        let (created, gc_roots) = std::sync::mpsc::channel();
+        let evaluator = |mut worker: EvalWorker| {
+            let folder = PendingDerivationFolder::create_locked(&new_folder_directories()).unwrap();
+            folder.set_gc_roots_source(Arc::new(RecordingGcRoots(created.clone())));
+            let path = folder.path().to_owned();
+            worker.derivation_folder = Some(EvaluatorDerivationFolder(Arc::new(folder)));
+            pool.push_for_test(worker);
+            path
+        };
+
+        pool.push_for_test(fake_worker());
+        let dead_while_idle = evaluator(dead_worker().await);
+        drop(pool.acquire().await.expect("acquire"));
+        wait_until_folder_gone(&dead_while_idle).await;
+        assert_eq!(gc_roots.try_recv(), Ok(dead_while_idle));
+        pool.release_idle().await;
+
+        let failed = evaluator(fake_worker());
+        let mut worker = pool.acquire().await.expect("acquire");
+        worker.mark_dead();
+        drop(worker);
+        wait_until_folder_gone(&failed).await;
+        assert_eq!(gc_roots.try_recv(), Ok(failed));
+
+        let idle = evaluator(fake_worker());
+        let pid = lock(&pool.idle)[0].spawned_pid();
+        assert!(pool.take_idle_evaluator(pid + 1).is_none());
+        drop(pool.take_idle_evaluator(pid).expect("the idle evaluator"));
+        wait_until_folder_gone(&idle).await;
+        assert_eq!(gc_roots.try_recv(), Ok(idle));
     }
 
     #[test]

@@ -200,9 +200,15 @@ impl WorkerEvaluator {
         }
     }
 
-    pub(crate) fn evaluator_for_single_evaluation_job_with_own_statistics(&self) -> Self {
+    pub(crate) fn evaluator_for_single_evaluation_job_with_own_statistics(
+        &self,
+        drv_reader: Arc<FsDrvReader>,
+    ) -> Self {
         Self {
-            resolver: Arc::new(self.resolver.evaluation_resolver_with_own_statistics()),
+            resolver: Arc::new(
+                self.resolver
+                    .evaluation_resolver_with_own_statistics(drv_reader),
+            ),
             eval_cache_share: self.eval_cache_share,
         }
     }
@@ -907,7 +913,7 @@ impl<'a> ClosureWalker<'a> {
         let produced = produced_drvs(&self.imports, &parsed_drvs).await?;
         let new_deps = self.unvisited_inputs(&parsed_drvs, &produced);
         self.ask_known(new_deps);
-        self.record_wave(wave, parsed_drvs, produced);
+        self.record_wave(wave, parsed_drvs, produced).await?;
         self.send_pending_paths_and_report_batches_to_publisher()
             .await
     }
@@ -981,13 +987,17 @@ impl<'a> ClosureWalker<'a> {
             .mark_derivation_paths_as_stored(known);
     }
 
-    fn prepare_derivation_upload(
+    async fn prepare_derivation_upload(
         &mut self,
         discovered: &mut DiscoveredDerivation,
         drv: &gradient_derivation::Derivation,
         drv_bytes: Vec<u8>,
-    ) {
+    ) -> Result<()> {
         if self.push_drv_files || drv_bytes.len() > self.chunk_bytes {
+            self.imports
+                .drv_reader
+                .store_drv_and_deps(&discovered.drv_path)
+                .await?;
             self.paths.push((
                 discovered.drv_path.clone(),
                 Some(gradient_util::nar::single_file_nar_len(
@@ -1004,19 +1014,21 @@ impl<'a> ClosureWalker<'a> {
         } else {
             self.concurrent_paths.extend(sources);
         }
+        Ok(())
     }
 
-    fn record_wave(
+    async fn record_wave(
         &mut self,
         wave: Vec<Queued>,
         parsed_drvs: Vec<(gradient_derivation::Derivation, Vec<u8>)>,
         produced: Vec<Vec<String>>,
-    ) {
+    ) -> Result<()> {
         for ((queued, (drv, drv_bytes)), produced) in
             wave.into_iter().zip(parsed_drvs).zip(produced)
         {
             let mut discovered = queued.discovered(&drv, produced);
-            self.prepare_derivation_upload(&mut discovered, &drv, drv_bytes);
+            self.prepare_derivation_upload(&mut discovered, &drv, drv_bytes)
+                .await?;
             self.derivation_records_waiting_for_inputs
                 .add_derivation_record_or_hold_until_inputs_reported(discovered);
             self.walked += 1;
@@ -1030,6 +1042,7 @@ impl<'a> ClosureWalker<'a> {
                 );
             }
         }
+        Ok(())
     }
 }
 
@@ -2236,14 +2249,6 @@ mod tests {
         }
 
         async fn release_evaluators(&self) {}
-
-        async fn get_derivation(&self, _: String) -> Result<gradient_derivation::Derivation> {
-            std::future::pending().await
-        }
-
-        async fn get_features(&self, _: String) -> Result<(String, Vec<String>)> {
-            std::future::pending().await
-        }
     }
 
     #[derive(Debug)]
@@ -2263,14 +2268,6 @@ mod tests {
         }
 
         async fn release_evaluators(&self) {}
-
-        async fn get_derivation(&self, _: String) -> Result<gradient_derivation::Derivation> {
-            unreachable!()
-        }
-
-        async fn get_features(&self, _: String) -> Result<(String, Vec<String>)> {
-            unreachable!()
-        }
     }
 
     #[tokio::test]
@@ -2482,14 +2479,6 @@ mod tests {
         }
 
         async fn release_evaluators(&self) {}
-
-        async fn get_derivation(&self, _: String) -> Result<gradient_derivation::Derivation> {
-            std::future::pending().await
-        }
-
-        async fn get_features(&self, _: String) -> Result<(String, Vec<String>)> {
-            std::future::pending().await
-        }
     }
 
     struct SignalsReads {
@@ -2599,14 +2588,6 @@ mod tests {
         }
 
         async fn release_evaluators(&self) {}
-
-        async fn get_derivation(&self, _: String) -> Result<gradient_derivation::Derivation> {
-            std::future::pending().await
-        }
-
-        async fn get_features(&self, _: String) -> Result<(String, Vec<String>)> {
-            std::future::pending().await
-        }
     }
 
     #[tokio::test]
@@ -2751,6 +2732,70 @@ mod tests {
         assert!(reporter.push_finished_before_report(&big_drv_path));
         assert_eq!(reporter.reported(&big_drv_path).drv_bytes, None);
         assert!(reporter.reported(&small_drv_path).drv_bytes.is_some());
+    }
+
+    struct StoreBeforeUploadReader<'a> {
+        drvs: FakeDrvReader,
+        reporter: &'a RecordingJobReporter,
+    }
+
+    #[async_trait::async_trait]
+    impl DrvReader for StoreBeforeUploadReader<'_> {
+        async fn read_drv(&self, store_path: &str) -> Result<Vec<u8>> {
+            self.drvs.read_drv(store_path).await
+        }
+
+        async fn store_drv_and_deps(&self, store_path: &str) -> Result<()> {
+            assert!(
+                !self
+                    .reporter
+                    .all_pushed_paths()
+                    .contains(&store_path.to_owned())
+            );
+            self.drvs.store_drv_and_deps(store_path).await
+        }
+    }
+
+    #[tokio::test]
+    async fn only_a_drv_uploaded_by_store_path_is_written_to_the_store_first() {
+        let big = numbered_drv(1);
+        let small = numbered_drv(2);
+        let drvs = std::collections::HashMap::from([
+            (big.clone(), drv_padded_to_len(DEFAULT_MAX_BATCH_BYTES + 1)),
+            (small.clone(), drv_needing(&[])),
+        ]);
+        for (reporter, expected) in [
+            (RecordingJobReporter::new(), vec![big.clone()]),
+            (
+                RecordingJobReporter::new().with_required_drv_uploads(),
+                vec![big.clone(), small.clone()],
+            ),
+        ] {
+            let reader = StoreBeforeUploadReader {
+                drvs: FakeDrvReader::from_raw_drvs(drvs.clone()),
+                reporter: &reporter,
+            };
+
+            walk_and_publish(
+                &Imports::new(&reporter, &reader, never_abort()),
+                [&big, &small]
+                    .map(|root| Root {
+                        drv_path: root.clone(),
+                        attr: root.clone(),
+                        ifd: false,
+                        licenses: vec![],
+                        exec: None,
+                    })
+                    .into(),
+                &mut never_abort(),
+            )
+            .await
+            .unwrap();
+
+            let mut stored = reader.drvs.stored_drv_paths();
+            stored.sort_unstable();
+            assert_eq!(stored, expected);
+        }
     }
 
     #[tokio::test]
@@ -3453,14 +3498,6 @@ mod tests {
         }
 
         async fn release_evaluators(&self) {}
-
-        async fn get_derivation(&self, _: String) -> Result<gradient_derivation::Derivation> {
-            std::future::pending().await
-        }
-
-        async fn get_features(&self, _: String) -> Result<(String, Vec<String>)> {
-            std::future::pending().await
-        }
     }
 
     #[tokio::test(start_paused = true)]

@@ -21,11 +21,12 @@ use crate::nix::store::LocalNixStore;
 
 const GC_ROOTS_DIR: &str = "/nix/var/nix/gcroots";
 
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub struct GcRootKeeper {
     inner: Arc<KeeperInner>,
 }
 
+#[derive(Debug)]
 struct KeeperInner {
     dir: Option<PathBuf>,
     store: Arc<LocalNixStore>,
@@ -109,6 +110,7 @@ impl GcRootKeeper {
     }
 }
 
+#[derive(Debug)]
 pub struct GcRootHandle {
     symlink: Option<PathBuf>,
 }
