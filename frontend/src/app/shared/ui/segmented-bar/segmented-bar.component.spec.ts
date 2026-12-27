@@ -64,7 +64,6 @@ describe('SegmentedBarComponent', () => {
     expect(labels).toEqual(expect.objectContaining({ completed: '3 completed', building: '27 building (26 dependencies)' }));
   });
 
-  /// A few builds building among tens of thousands would be thinner than a pixel.
   it('keeps the building segment visible however many other builds there are', () => {
     const minWidth = () => (fixture.nativeElement.querySelector('.seg-building') as HTMLElement).style.minWidth;
     fixture.componentRef.setInput('counts', counts({ completed: 40000, building: 27 }));
