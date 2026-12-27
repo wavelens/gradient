@@ -23,7 +23,8 @@ pub use login_provider::{
 pub use state_root::{
     AppState, BUILD_PROGRESS_TTL, EVAL_PROGRESS_TTL, EvalMemberThunks, FlakeNixAnswerCache,
     InstanceMemory, LAST_USED_STAMP_INTERVAL, ServerState, build_progress, build_status_counts,
-    cache_traffic_series, eval_member_thunks, eval_progress, flake_nix_presence, last_used_stamps,
+    building_dependency_counts, cache_traffic_series, eval_member_thunks, eval_progress,
+    flake_nix_presence, last_used_stamps,
 };
 
 use gradient_db::caches::binary_cache_lookup::BinaryCacheLookup;
@@ -620,6 +621,7 @@ pub async fn init_state(
             eval_progress: eval_progress(),
             eval_member_thunks: eval_member_thunks(),
             build_status_counts: build_status_counts(),
+            building_dependency_counts: building_dependency_counts(),
             cache_traffic_series: cache_traffic_series(),
             observed_counts: Default::default(),
             flake_nix_presence: flake_nix_presence(),
