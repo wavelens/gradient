@@ -18,7 +18,7 @@ use gradient_util::store_path::nix_store_path;
 use gradient_util::sync::Mutex;
 use gradient_wire::types::BuildFailureKind;
 
-use crate::executor::failure::{BuildError, wire_failure};
+use crate::executor::failure::{BuildError, classify_job_failure};
 use crate::nix::gcroots::{GcRootHandle, GcRootKeeper};
 use crate::nix::store::LocalNixStore;
 use crate::nix::worker_gc_roots::WorkerGcRoots;
@@ -53,7 +53,8 @@ impl FsDrvReader {
     }
 
     pub(crate) fn exclude_folders_if_retryable(&self, error: &anyhow::Error) {
-        if wire_failure(error).0 == BuildFailureKind::Transient {
+        if classify_job_failure(error).is_some_and(|(kind, _)| kind == BuildFailureKind::Transient)
+        {
             for folder in self.memory_search_folders.lock().iter() {
                 folder.close_to_new_evaluations();
             }
@@ -126,6 +127,7 @@ impl DrvReader for FsDrvReader {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::executor::failure::wire_failure;
     use crate::nix::store::tests::store_recording_imports;
     use crate::nix::worker_gc_roots::tests::{
         SOURCE, make_locked_derivation_folder, sorted_gc_root_symlink_targets, write_drv_file,

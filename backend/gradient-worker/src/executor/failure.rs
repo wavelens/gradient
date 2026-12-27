@@ -295,30 +295,32 @@ pub(super) fn classify_upload_failure(e: anyhow::Error) -> BuildError {
 }
 
 pub(crate) fn wire_failure(e: &anyhow::Error) -> (BuildFailureKind, Vec<String>) {
+    classify_job_failure(e).unwrap_or_else(|| {
+        tracing::warn!(error = %format!("{e:#}"), "unclassified job error reported as Permanent");
+        (BuildFailureKind::Permanent, Vec::new())
+    })
+}
+
+pub(crate) fn classify_job_failure(e: &anyhow::Error) -> Option<(BuildFailureKind, Vec<String>)> {
     if let Some(c) = e.chain().find_map(|s| s.downcast_ref::<CorruptEvalCache>()) {
-        return (
+        return Some((
             BuildFailureKind::CorruptEvalCache,
             vec![c.fingerprint.clone()],
-        );
+        ));
     }
     if e.chain().any(|s| s.is::<JobAborted>()) {
-        return (BuildFailureKind::Aborted, Vec::new());
+        return Some((BuildFailureKind::Aborted, Vec::new()));
     }
     if e.chain().any(|s| s.is::<WriterUnavailable>())
         || e.is::<Unresponsive>()
         || e.is::<EvalWorkerCrash>()
     {
-        return (BuildFailureKind::Transient, Vec::new());
+        return Some((BuildFailureKind::Transient, Vec::new()));
     }
     match e.downcast_ref::<BuildError>() {
-        Some(be) => (be.kind, be.missing_paths.clone()),
-        None if is_worker_disk_error(e) || gradient_sources::is_retryable_fetch_error(e) => {
-            (BuildFailureKind::Transient, Vec::new())
-        }
-        None => {
-            tracing::warn!(error = %format!("{e:#}"), "unclassified job error reported as Permanent");
-            (BuildFailureKind::Permanent, Vec::new())
-        }
+        Some(be) => Some((be.kind, be.missing_paths.clone())),
+        None => (is_worker_disk_error(e) || gradient_sources::is_retryable_fetch_error(e))
+            .then(|| (BuildFailureKind::Transient, Vec::new())),
     }
 }
 
