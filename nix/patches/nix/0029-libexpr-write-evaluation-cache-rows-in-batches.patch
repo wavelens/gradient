@@ -3,26 +3,27 @@ From: Dennis Wuitz <dennis.wuitz@wavelens.io>
 Date: Sun, 27 Dec 2026 10:53:47 +0100
 Subject: [PATCH] libexpr: write evaluation cache rows in batches
 
-Each attribute was its own transaction, so evaluators that shared the
-cache file waited for each other's write lock on every attribute. Rows
-are now collected in memory and written to SQLite in one immediate
-transaction, at 1000 rows, in `EvalCache::checkpoint()` and in the
-destructor. Reads check the collected rows first. Rows get a temporary
-id until they have a row id. Killed processes lose only the rows that
-were not written yet.
+Because each attribute was its own transaction, evaluators that shared a
+cache file waited on each other's write lock for every attribute. Rows
+now collect in memory and go to SQLite in one immediate transaction. The
+four triggers are 1000 rows, a new row more than one second after the
+last write, `EvalCache::checkpoint()` and the destructor. Reads check
+the collected rows first. Rows that aren't in the file yet get a
+temporary id until the write. Killed processes drop only rows that
+aren't written yet.
 
 Missing rows stay out of the member list. A Missing row can arrive after
 another evaluator saved a complete attribute set. Integers larger than
 32 bits keep all their bits in the cache now.
 ---
- src/libexpr-tests/eval-cache.cc            | 340 ++++++++++++++++++-
- src/libexpr/eval-cache.cc                  | 360 +++++++++++----------
+ src/libexpr-tests/eval-cache.cc            | 359 +++++++++++++++++++-
+ src/libexpr/eval-cache.cc                  | 364 +++++++++++----------
  src/libexpr/include/nix/expr/eval-cache.hh |  10 +-
  src/libflake-c/nix_api_eval_cache.h        |  13 +-
- 4 files changed, 526 insertions(+), 197 deletions(-)
+ 4 files changed, 549 insertions(+), 197 deletions(-)
 
 diff --git a/src/libexpr-tests/eval-cache.cc b/src/libexpr-tests/eval-cache.cc
-index 7b8489f..782a0f7 100644
+index 7b8489f..72e5d5f 100644
 --- a/src/libexpr-tests/eval-cache.cc
 +++ b/src/libexpr-tests/eval-cache.cc
 @@ -4,12 +4,16 @@
@@ -109,7 +110,7 @@ index 7b8489f..782a0f7 100644
      EXPECT_EQ(third->getRoot()->getAttr("b")->getString(), "2");
      EXPECT_EQ(third->getRoot()->getAttr("c")->getString(), "3");
      EXPECT_EQ(rootLoads, 0) << "every evaluator's writes reached the shared cache file";
-@@ -271,4 +288,303 @@ TEST_F(EvalCacheTest, failedAttributeIsEvaluatedAgain)
+@@ -271,4 +288,322 @@ TEST_F(EvalCacheTest, failedAttributeIsEvaluatedAgain)
      EXPECT_EQ(makeCache(fp, vFixed)->getRoot()->getAttr("x")->getString(), "ok");
  }
  
@@ -182,6 +183,25 @@ index 7b8489f..782a0f7 100644
 +    first->checkpoint();
 +    EXPECT_EQ(countRows(fp), 1201);
 +    EXPECT_EQ(second->getRoot()->getAttr("a1199")->getString(), "1199");
++    EXPECT_EQ(rootLoads, 0);
++}
++
++TEST_F(EvalCacheTest, secondCacheSeesRowsAfterOneSecondWriteGap)
++{
++    auto fp = hashString(HashAlgorithm::SHA256, "eval-cache-test-22");
++    Value vRoot = eval(R"({ a = "1"; b = "2"; c = "3"; })");
++    auto first = makeCache(fp, vRoot);
++    auto root = first->getRoot();
++    root->getAttr("a")->getString();
++    EXPECT_EQ(countRows(fp), 0);
++
++    std::this_thread::sleep_for(std::chrono::milliseconds(1100));
++    root->getAttr("b")->getString();
++    root->getAttr("c")->getString();
++    EXPECT_EQ(countRows(fp), 3) << "the root, a and b are written, c waits for the next write";
++
++    rootLoads = 0;
++    EXPECT_EQ(makeCache(fp, vRoot)->getRoot()->getAttr("a")->getString(), "1");
 +    EXPECT_EQ(rootLoads, 0);
 +}
 +
@@ -414,15 +434,16 @@ index 7b8489f..782a0f7 100644
 +
  } // namespace nix
 diff --git a/src/libexpr/eval-cache.cc b/src/libexpr/eval-cache.cc
-index ad951d2..ecbe4b3 100644
+index ad951d2..9ad02e7 100644
 --- a/src/libexpr/eval-cache.cc
 +++ b/src/libexpr/eval-cache.cc
-@@ -30,16 +30,36 @@ struct AttrDb
+@@ -30,16 +30,38 @@ struct AttrDb
  
      const StoreDirConfig & cfg;
  
 +    static constexpr AttrId temporaryIdBitMask = AttrId{1} << 63;
 +    static constexpr size_t rowsPerWrite = 1000;
++    static constexpr std::chrono::seconds maxWriteDelay{1};
 +
 +    struct PendingAttributeRow
 +    {
@@ -446,6 +467,7 @@ index ad951d2..ecbe4b3 100644
 +        std::vector<PendingAttributeRow> unwrittenRows;
 +        std::map<AttrKey, size_t> unwrittenRowIndexByAttrKey;
 +        std::vector<AttrId> rowIdsByTempNumber;
++        std::chrono::steady_clock::time_point lastRowWriteTime = std::chrono::steady_clock::now();
 +
 +        AttrId replaceTempIdWithRowId(AttrId id) const
 +        {
@@ -455,7 +477,7 @@ index ad951d2..ecbe4b3 100644
      };
  
      std::unique_ptr<Sync<State>> _state;
-@@ -63,9 +83,6 @@ struct AttrDb
+@@ -63,9 +85,6 @@ struct AttrDb
          state->db.exec(schema);
  
          state->insertAttribute.create(
@@ -465,7 +487,7 @@ index ad951d2..ecbe4b3 100644
              state->db, "insert or replace into Attributes(parent, name, type, value, context) values (?, ?, ?, ?, ?)");
  
          state->queryAttribute.create(
-@@ -83,194 +100,184 @@ struct AttrDb
+@@ -83,194 +102,186 @@ struct AttrDb
              state->db, "insert or ignore into Attributes(parent, name, type, value) values (?, ?, ?, ?)");
  
          state->deleteMissingChildren.create(state->db, "delete from Attributes where parent = ? and type = 3");
@@ -624,7 +646,8 @@ index ad951d2..ecbe4b3 100644
 +        }
 +        state->unwrittenRowIndexByAttrKey.emplace(key, state->unwrittenRows.size());
 +        state->unwrittenRows.push_back({key, std::move(value), id});
-+        if (state->unwrittenRows.size() >= rowsPerWrite)
++        if (state->unwrittenRows.size() >= rowsPerWrite
++            || std::chrono::steady_clock::now() - state->lastRowWriteTime >= maxWriteDelay)
 +            flushRows(*state);
 +        return id;
      }
@@ -689,6 +712,7 @@ index ad951d2..ecbe4b3 100644
 +                txn.commit();
 +            });
 +            state.rowIdsByTempNumber.insert(state.rowIdsByTempNumber.end(), rowIds.begin(), rowIds.end());
++            state.lastRowWriteTime = std::chrono::steady_clock::now();
 +            state.unwrittenRows.clear();
 +            state.unwrittenRowIndexByAttrKey.clear();
 +        } catch (Error &) {
@@ -807,7 +831,7 @@ index ad951d2..ecbe4b3 100644
          auto queryAttribute(state->queryAttribute.use().apply(key.first).apply(symbols[key.second]));
          if (!queryAttribute.next())
              return {};
-@@ -351,6 +358,7 @@ void EvalCache::checkpoint()
+@@ -351,6 +362,7 @@ void EvalCache::checkpoint()
      if (!db || db->failed)
          return;
      auto state(db->_state->lock());
@@ -815,7 +839,7 @@ index ad951d2..ecbe4b3 100644
      try {
          state->db.exec("pragma wal_checkpoint(passive);");
      } catch (...) {
-@@ -437,23 +445,21 @@ Value & AttrCursor::forceValue()
+@@ -437,23 +449,21 @@ Value & AttrCursor::forceValue()
      root->state.forceValue(v, noPos);
  
      if (root->db && (!cachedValue || std::get_if<placeholder_t>(&cachedValue->second))) {
@@ -847,7 +871,7 @@ index ad951d2..ecbe4b3 100644
      }
  
      return v;
-@@ -508,8 +514,8 @@ std::shared_ptr<AttrCursor> AttrCursor::maybeGetAttr(Symbol name)
+@@ -508,8 +518,8 @@ std::shared_ptr<AttrCursor> AttrCursor::maybeGetAttr(Symbol name)
      if (!attr) {
          if (root->db) {
              if (!cachedValue)
@@ -858,7 +882,7 @@ index ad951d2..ecbe4b3 100644
          }
          return nullptr;
      }
-@@ -517,8 +523,8 @@ std::shared_ptr<AttrCursor> AttrCursor::maybeGetAttr(Symbol name)
+@@ -517,8 +527,8 @@ std::shared_ptr<AttrCursor> AttrCursor::maybeGetAttr(Symbol name)
      std::optional<std::pair<AttrId, AttrValue>> cachedValue2;
      if (root->db) {
          if (!cachedValue)
@@ -869,7 +893,7 @@ index ad951d2..ecbe4b3 100644
      }
  
      return make_ref<AttrCursor>(
-@@ -730,7 +736,7 @@ std::vector<std::string> AttrCursor::getListOfStrings()
+@@ -730,7 +740,7 @@ std::vector<std::string> AttrCursor::getListOfStrings()
              std::string(root->state.forceStringNoCtx(*elem, noPos, "while evaluating an attribute for caching")));
  
      if (root->db)
@@ -878,7 +902,7 @@ index ad951d2..ecbe4b3 100644
  
      return res;
  }
-@@ -762,7 +768,7 @@ std::vector<Symbol> AttrCursor::getAttrs()
+@@ -762,7 +772,7 @@ std::vector<Symbol> AttrCursor::getAttrs()
      });
  
      if (root->db)
