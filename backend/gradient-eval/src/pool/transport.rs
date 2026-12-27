@@ -104,6 +104,26 @@ fn eval_subprocess_command(exe: &Path, config: &SpawnConfig) -> Command {
     command
 }
 
+#[cfg(unix)]
+fn set_child_stack_and_thp(command: &mut Command) {
+    // SAFETY: Only `setrlimit` and `prctl` syscalls run here, both safe between fork and `exec`.
+    // Large pages stay off because evaluator had to wait on kernel compaction.
+    unsafe {
+        command.pre_exec(|| {
+            let lim = libc::rlimit {
+                rlim_cur: EVAL_WORKER_STACK_BYTES,
+                rlim_max: EVAL_WORKER_STACK_BYTES,
+            };
+            if libc::setrlimit(libc::RLIMIT_STACK, &lim) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            #[cfg(target_os = "linux")]
+            let _ = nix::sys::prctl::set_thp_disable(true);
+            Ok(())
+        });
+    }
+}
+
 fn is_env_var_allowed_in_nix_eval_subprocess(name: &std::ffi::OsStr) -> bool {
     const NAMES: &[&str] = &[
         "PATH",
@@ -265,21 +285,8 @@ impl EvalWorker {
         trace!(exe = %exe.display(), "spawning eval worker subprocess");
         let mut command = eval_subprocess_command(&exe, config);
 
-        // SAFETY: a closure body in the forked child before `exec`, async-signal-safe by
-        // construction: building an `rlimit` and calling `setrlimit`, both signal-safe.
         #[cfg(unix)]
-        unsafe {
-            command.pre_exec(|| {
-                let lim = libc::rlimit {
-                    rlim_cur: EVAL_WORKER_STACK_BYTES,
-                    rlim_max: EVAL_WORKER_STACK_BYTES,
-                };
-                if libc::setrlimit(libc::RLIMIT_STACK, &lim) != 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
+        set_child_stack_and_thp(&mut command);
 
         let mut worker = if config.remove_worker_credentials {
             Self::from_command_in_own_process_group(command, thunks)?
@@ -1417,6 +1424,22 @@ mod tests {
                 .as_std()
                 .get_envs()
                 .any(|(k, v)| k == "NIX_SHOW_STATS" && v == Some(std::ffi::OsStr::new("1")))
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn evaluator_subprocess_has_transparent_huge_pages_off() {
+        let mut command = Command::new("cat");
+        command.arg("/proc/self/status");
+        set_child_stack_and_thp(&mut command);
+
+        let status = command.output().await.expect("run cat").stdout;
+
+        let status = String::from_utf8(status).expect("utf-8");
+        assert!(
+            status.lines().any(|line| line == "THP_enabled:\t0"),
+            "{status}"
         );
     }
 }

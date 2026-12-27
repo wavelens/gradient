@@ -146,6 +146,7 @@ Evaluation memory is guarded at three layers.
 - `worker.system.minFreeRamMb` and `worker.eval.maxMemory` are alternatives. A worker with both set fail at startup.
 - The `worker.eval.maxMemory` total does not include the folder for `.drv` files. About 60 MiB per 10,000 files is small next to the evaluation heap. Killing the subprocess cannot free that folder. The free-RAM reaper can recognize the folder inside `MemAvailable`.
 - Evaluation subprocesses run with `oom_score_adj = 600` as the kernel's last resort.
+- Transparent huge pages remain disabled for the whole evaluation subprocess (`PR_SET_THP_DISABLE`). Nix can request these pages for its heap. Memory on a fragmented host can force the kernel to compact memory for each huge page during an evaluation wait.
 
 ## Time Limit and Retries
 
