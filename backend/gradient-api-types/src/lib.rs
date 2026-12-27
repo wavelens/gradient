@@ -132,6 +132,10 @@ where
 pub const DEFAULT_MAX_ADDED_WORKERS: i32 = 50;
 pub const MAX_ADDED_WORKERS_RANGE: std::ops::RangeInclusive<i32> = 0..=1000;
 
+fn default_max_added_workers() -> i32 {
+    DEFAULT_MAX_ADDED_WORKERS
+}
+
 pub(crate) fn default_true() -> bool {
     true
 }

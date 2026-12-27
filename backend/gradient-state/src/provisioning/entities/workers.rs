@@ -117,6 +117,8 @@ impl<'a> StateApplicator<'a> {
                     reg.enable_exec = Set(state_worker.enable_exec);
                     reg.enable_eval = Set(state_worker.enable_eval);
                     reg.enable_build = Set(state_worker.enable_build);
+                    reg.can_manage_workers = Set(state_worker.can_manage_workers);
+                    reg.max_added_workers = Set(state_worker.max_added_workers);
                     reg.created_by = Set(created_by_id);
                     reg.update(self.db).await?;
                     tracing::info!(
@@ -135,9 +137,8 @@ impl<'a> StateApplicator<'a> {
                         url: url.clone(),
                         display_name: state_worker.display_name.clone(),
                         gradient_ci: false,
-                        can_manage_workers: false,
-                        max_added_workers:
-                            gradient_entity::proxy_added_workers::DEFAULT_MAX_ADDED_WORKERS,
+                        can_manage_workers: state_worker.can_manage_workers,
+                        max_added_workers: state_worker.max_added_workers,
                         active: state_worker.enabled,
                         enable_network: state_worker.enable_network,
                         enable_secrets: state_worker.enable_secrets,
@@ -222,6 +223,8 @@ async fn apply_team_worker<C: ConnectionTrait>(
         active.enable_exec = Set(worker.enable_exec);
         active.enable_eval = Set(worker.enable_eval);
         active.enable_build = Set(worker.enable_build);
+        active.can_manage_workers = Set(worker.can_manage_workers);
+        active.max_added_workers = Set(worker.max_added_workers);
         active.active = Set(worker.enabled);
         active.managed = Set(true);
         active.host_name = Set(host_name);
@@ -239,8 +242,8 @@ async fn apply_team_worker<C: ConnectionTrait>(
         url: worker.url.clone(),
         display_name: worker.display_name.clone(),
         gradient_ci: false,
-        can_manage_workers: false,
-        max_added_workers: gradient_entity::proxy_added_workers::DEFAULT_MAX_ADDED_WORKERS,
+        can_manage_workers: worker.can_manage_workers,
+        max_added_workers: worker.max_added_workers,
         enable_network: worker.enable_network,
         enable_secrets: worker.enable_secrets,
         enable_exec: worker.enable_exec,
@@ -279,6 +282,8 @@ mod team_worker_tests {
             enable_exec: true,
             enable_eval: true,
             enable_build: true,
+            can_manage_workers: true,
+            max_added_workers: 7,
             enabled: true,
         }
     }
@@ -333,6 +338,19 @@ mod team_worker_tests {
         assert_eq!(
             inserted_value(&inserted, "managed"),
             sea_orm::Value::Bool(Some(true))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_declared_team_worker_is_inserted_with_its_worker_management_settings() {
+        let inserted = inserted_team_worker(&state_worker(true)).await;
+        assert_eq!(
+            inserted_value(&inserted, "can_manage_workers"),
+            sea_orm::Value::Bool(Some(true))
+        );
+        assert_eq!(
+            inserted_value(&inserted, "max_added_workers"),
+            sea_orm::Value::Int(Some(7))
         );
     }
 

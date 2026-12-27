@@ -454,7 +454,7 @@ pub async fn export_state<C: ConnectionTrait>(db: &C) -> Result<ExportedState, D
             .any(|worker| worker_switches_and_url(worker) != worker_switches_and_url(&exported[0]))
         {
             omission_notes_for_admin.push(format!(
-                "workers.{worker_id}: The projects of this worker have different settings. The export turns on only the options that every one of these projects has on."
+                "workers.{worker_id}: This worker's projects have different configurations. The export enabled only the options that were enabled in all of these projects. It used the lowest value of the maximum number of added workers."
             ));
         }
         if let Some(worker) = exported.into_iter().reduce(|mut worker, other| {
@@ -465,6 +465,8 @@ pub async fn export_state<C: ConnectionTrait>(db: &C) -> Result<ExportedState, D
             worker.enable_exec &= other.enable_exec;
             worker.enable_eval &= other.enable_eval;
             worker.enable_build &= other.enable_build;
+            worker.can_manage_workers &= other.can_manage_workers;
+            worker.max_added_workers = worker.max_added_workers.min(other.max_added_workers);
             worker.enabled &= other.enabled;
             worker
         }) {
@@ -579,7 +581,7 @@ fn placeholder_if_stored(credential: &Option<String>) -> Option<String> {
         .then(|| CREDENTIAL_FILE_PLACEHOLDER.to_owned())
 }
 
-fn worker_switches_and_url(worker: &StateWorker) -> ([bool; 6], &Option<String>) {
+fn worker_switches_and_url(worker: &StateWorker) -> ([bool; 7], i32, &Option<String>) {
     (
         [
             worker.enable_network,
@@ -587,8 +589,10 @@ fn worker_switches_and_url(worker: &StateWorker) -> ([bool; 6], &Option<String>)
             worker.enable_exec,
             worker.enable_eval,
             worker.enable_build,
+            worker.can_manage_workers,
             worker.enabled,
         ],
+        worker.max_added_workers,
         &worker.url,
     )
 }
@@ -776,6 +780,8 @@ fn export_project_worker(
         enable_exec: registration.enable_exec,
         enable_eval: registration.enable_eval,
         enable_build: registration.enable_build,
+        can_manage_workers: registration.can_manage_workers,
+        max_added_workers: registration.max_added_workers,
         enabled: registration.active,
     }
 }
@@ -798,6 +804,8 @@ fn export_team_worker(
         enable_exec: worker.enable_exec,
         enable_eval: worker.enable_eval,
         enable_build: worker.enable_build,
+        can_manage_workers: worker.can_manage_workers,
+        max_added_workers: worker.max_added_workers,
         enabled: worker.active,
     }
 }
@@ -1112,6 +1120,29 @@ mod tests {
     use super::*;
     use gradient_types::triggers::TriggerType;
     use serde_json::json;
+
+    #[test]
+    fn state_export_contains_both_fields() {
+        let registration = gradient_entity::worker_registration::Model {
+            can_manage_workers: true,
+            max_added_workers: 7,
+            ..Default::default()
+        };
+        let team_worker = gradient_entity::team_worker::Model {
+            can_manage_workers: true,
+            max_added_workers: 9,
+            ..Default::default()
+        };
+
+        let project = export_project_worker(&registration, &HashMap::new(), &HashMap::new());
+        let team = export_team_worker(&team_worker, &HashMap::new(), &HashMap::new());
+
+        for (worker, max) in [(project, 7), (team, 9)] {
+            let exported = serde_json::to_value(&worker).unwrap();
+            assert_eq!(exported["can_manage_workers"], true);
+            assert_eq!(exported["max_added_workers"], max);
+        }
+    }
 
     #[test]
     fn export_team_worker_names_its_team() {

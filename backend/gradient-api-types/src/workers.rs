@@ -72,6 +72,11 @@ pub struct RegisterWorkerRequest {
     pub enable_eval: bool,
     #[serde(default = "default_true")]
     pub enable_build: bool,
+    #[serde(default)]
+    pub can_manage_workers: bool,
+    #[serde(default = "default_max_added_workers")]
+    #[schema(minimum = 0, maximum = 1000)]
+    pub max_added_workers: i32,
 }
 
 #[derive(Deserialize, Serialize, utoipa::ToSchema)]
@@ -88,6 +93,12 @@ pub struct ProjectWorkerEntry {
     pub enable_exec: bool,
     pub enable_eval: bool,
     pub enable_build: bool,
+    #[serde(default)]
+    #[schema(required = true)]
+    pub can_manage_workers: bool,
+    #[serde(default)]
+    #[schema(required = true)]
+    pub max_added_workers: i32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub team: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -122,6 +133,11 @@ pub struct PatchWorkerRequest {
     pub enable_eval: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub enable_build: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub can_manage_workers: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(minimum = 0, maximum = 1000)]
+    pub max_added_workers: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub draining: Option<bool>,
 }
@@ -198,4 +214,31 @@ pub struct WorkerInfo {
     pub draining: bool,
     pub authorized_peers: Option<HashSet<ProjectId>>,
     pub exec: Option<ExecOffer>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bounds_of_max_added_workers<T: utoipa::PartialSchema>() -> (Option<i64>, Option<i64>) {
+        let schema = serde_json::to_value(T::schema()).expect("schema serializes");
+        let property = &schema["properties"]["max_added_workers"];
+        (property["minimum"].as_i64(), property["maximum"].as_i64())
+    }
+
+    #[test]
+    fn request_schemas_state_the_accepted_max_added_workers() {
+        let accepted = (
+            Some(i64::from(*MAX_ADDED_WORKERS_RANGE.start())),
+            Some(i64::from(*MAX_ADDED_WORKERS_RANGE.end())),
+        );
+        assert_eq!(
+            bounds_of_max_added_workers::<RegisterWorkerRequest>(),
+            accepted
+        );
+        assert_eq!(
+            bounds_of_max_added_workers::<PatchWorkerRequest>(),
+            accepted
+        );
+    }
 }

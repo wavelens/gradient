@@ -247,6 +247,7 @@ Each worker registration has the following options.
 
 | Option | Type | Default | Description |
 |---|---|---|---|
+| `can_manage_workers` | bool | `false` | Proxies that sign in with this registration can add workers with the same access rights. |
 | `created_by` | null or string | `null` | Name of the user who created the registration. |
 | `display_name` | string | attribute name | Name shown for the worker in the UI. |
 | `enable_build` | bool | `true` | Grant of the worker's `build` capability by the server. |
@@ -255,6 +256,7 @@ Each worker registration has the following options.
 | `enable_network` | bool | `true` | Grant of the worker's `network` capability by the server. |
 | `enable_secrets` | bool | `true` | Grant of the worker's `secrets` capability by the server. |
 | `enabled` | bool | `true` | Activation state of the worker. UI changes persist only until the next server start. |
+| `max_added_workers` | int | `50` | Highest number of workers the proxy can add, from 0 to 1000. |
 | `projects` | list of string | `[ ]` | Projects under which the worker registered, one registration per project. An empty list marks a team worker. |
 | `team` | null or string | `null` | Owning team. A team worker can build for every project that grants the team's workers. Cannot be combined with `projects`. |
 | `token_file` | path | - | File with the worker's authentication token. |

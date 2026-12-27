@@ -201,7 +201,7 @@ impl Default for WorkerConfig {
 #[config_group("capabilities", env = "worker_capabilities")]
 #[derive(Args, Debug, Clone)]
 pub struct CapabilitiesArgs {
-    /// Whether to forward work and NARs between workers and servers (requires `discoverable`).
+    /// Whether to request the proxy `federate` feature. Only registrations with `can_manage_workers` can get this feature from the server. Workers with this feature receive no jobs and add no workers (`discoverable` required).
     #[arg(default_value = "false")]
     pub federate: bool,
 

@@ -26,6 +26,7 @@
 in {
   imports = [
     (removed [ "s3" "enable" ] "Set services.gradient.storage.backend = \"s3\" to store NAR files in S3.")
+    (removed [ "proto" "federate" ] "Set can_manage_workers = true on the worker registration of the proxy.")
   ];
 
   config.assertions = lib.concatMap (def:

@@ -6,13 +6,13 @@
 
 use axum_test::TestServer;
 use gradient_entity::team_user::TeamRole;
-use gradient_entity::{role, team_worker, worker_registration};
+use gradient_entity::{role, team_worker, worker_connection, worker_registration};
 use gradient_fixtures::database::TestDatabase;
 use gradient_fixtures::rows;
 use gradient_test_support::state::TestState;
 use gradient_test_support::web::bearer;
 use gradient_types::consts::BASE_ROLE_VIEW_ID;
-use gradient_types::ids::{RoleId, TeamWorkerId};
+use gradient_types::ids::{RoleId, ServerInstanceId, TeamWorkerId, WorkerConnectionId};
 use gradient_types::permissions::{Permission, mask_from};
 use gradient_types::{
     EAuditLog, EProject, EProjectUser, ERole, ESession, ETeam, ETeamUser, ETeamWorker, EUser,
@@ -235,5 +235,179 @@ async fn test_team_admin_connects_team_to_gradient_ci_and_writes_team_worker_cre
     assert_eq!(workers.len(), 1);
     assert_eq!(workers[0].worker_id, WORKER_ID);
     assert_eq!(audit_events(&instance.db).await, ["team.worker.create"]);
+    instance.db.finish().await;
+}
+
+const PROJECT_WORKERS: &str = "/api/v1/projects/test-project/workers";
+
+async fn worker_manager() -> Instance {
+    project_member_with(Some(&[Permission::ViewProject, Permission::ManageWorkers])).await
+}
+
+async fn register_plain_project_worker(instance: &Instance) -> String {
+    let response = instance
+        .server
+        .post(PROJECT_WORKERS)
+        .add_header("authorization", instance.auth.clone())
+        .json(&json!({ "display_name": "Builder", "enable_secrets": false }))
+        .await;
+    response.assert_status_ok();
+    response.json::<serde_json::Value>()["message"]["id"]
+        .as_str()
+        .expect("a worker ID")
+        .to_owned()
+}
+
+async fn patch_project_worker(
+    instance: &Instance,
+    worker_id: &str,
+    body: serde_json::Value,
+) -> axum_test::TestResponse {
+    instance
+        .server
+        .patch(&format!("{PROJECT_WORKERS}/{worker_id}"))
+        .add_header("authorization", instance.auth.clone())
+        .json(&body)
+        .await
+}
+
+async fn connected_to_another_server_instance(instance: &Instance, worker_id: &str) {
+    insert::<worker_connection::Entity>(
+        &instance.db,
+        worker_connection::Model {
+            id: WorkerConnectionId::now_v7(),
+            worker_id: worker_id.to_owned(),
+            connected_at: gradient_types::now(),
+            capabilities: json!({}),
+            server_instance: Some(ServerInstanceId::now_v7()),
+            ..Default::default()
+        },
+    )
+    .await;
+}
+
+async fn take_requested_recheck(instance: &Instance) -> bool {
+    let connection = instance
+        .db
+        .rows::<worker_connection::Entity>()
+        .await
+        .remove(0);
+    let requested = connection.recheck_access_at.is_some();
+    let mut active: worker_connection::ActiveModel = connection.into();
+    active.recheck_access_at = sea_orm::ActiveValue::Set(None);
+    gradient_db::rows::update::<worker_connection::Entity, _>(&instance.db.connection(), active)
+        .await
+        .expect("the recheck request is cleared");
+    requested
+}
+
+#[tokio::test]
+async fn a_registration_from_a_gradient_ci_token_can_manage_workers() {
+    let instance = worker_manager().await;
+
+    instance
+        .server
+        .post(URL)
+        .add_header("authorization", instance.auth.clone())
+        .json(&json!({ "scope": "project", "project": "test-project", "token": TOKEN }))
+        .await
+        .assert_status_ok();
+
+    let registration = instance.db.rows::<EWorkerRegistration>().await.remove(0);
+    assert!(registration.can_manage_workers);
+    assert_eq!(registration.max_added_workers, 50);
+    instance.db.finish().await;
+}
+
+#[tokio::test]
+async fn a_plain_registration_cannot_manage_workers() {
+    let instance = worker_manager().await;
+
+    register_plain_project_worker(&instance).await;
+
+    let registration = instance.db.rows::<EWorkerRegistration>().await.remove(0);
+    assert!(!registration.can_manage_workers);
+    assert_eq!(registration.max_added_workers, 50);
+    instance.db.finish().await;
+}
+
+#[tokio::test]
+async fn patching_the_switch_or_maximum_rechecks_the_access_of_the_worker() {
+    let instance = worker_manager().await;
+    let worker_id = register_plain_project_worker(&instance).await;
+    connected_to_another_server_instance(&instance, &worker_id).await;
+
+    for body in [
+        json!({ "can_manage_workers": true }),
+        json!({ "max_added_workers": 3 }),
+    ] {
+        patch_project_worker(&instance, &worker_id, body.clone())
+            .await
+            .assert_status_ok();
+        assert!(take_requested_recheck(&instance).await, "{body}");
+    }
+
+    let registration = instance.db.rows::<EWorkerRegistration>().await.remove(0);
+    assert!(registration.can_manage_workers);
+    assert_eq!(registration.max_added_workers, 3);
+    instance.db.finish().await;
+}
+
+#[tokio::test]
+async fn a_maximum_outside_0_to_1000_is_refused() {
+    let instance = worker_manager().await;
+    let worker_id = register_plain_project_worker(&instance).await;
+
+    for max in [-1, 1001] {
+        instance
+            .server
+            .post(PROJECT_WORKERS)
+            .add_header("authorization", instance.auth.clone())
+            .json(
+                &json!({ "display_name": "B", "enable_secrets": false, "max_added_workers": max }),
+            )
+            .await
+            .assert_status_bad_request();
+        patch_project_worker(&instance, &worker_id, json!({ "max_added_workers": max }))
+            .await
+            .assert_status_bad_request();
+    }
+    for max in [0, 1000] {
+        patch_project_worker(&instance, &worker_id, json!({ "max_added_workers": max }))
+            .await
+            .assert_status_ok();
+    }
+
+    assert_eq!(instance.db.rows::<EWorkerRegistration>().await.len(), 1);
+    instance.db.finish().await;
+}
+
+#[tokio::test]
+async fn a_managed_registration_refuses_both_fields() {
+    let instance = worker_manager().await;
+    insert::<EWorkerRegistration>(
+        &instance.db,
+        worker_registration::Model {
+            id: gradient_types::ids::WorkerRegistrationId::now_v7(),
+            peer_id: rows::project().id,
+            worker_id: WORKER_ID.into(),
+            token_hash: "hash".into(),
+            display_name: "Declared".into(),
+            managed: true,
+            active: true,
+            created_at: gradient_types::now(),
+            ..Default::default()
+        },
+    )
+    .await;
+
+    for body in [
+        json!({ "can_manage_workers": true }),
+        json!({ "max_added_workers": 3 }),
+    ] {
+        patch_project_worker(&instance, WORKER_ID, body)
+            .await
+            .assert_status_conflict();
+    }
     instance.db.finish().await;
 }

@@ -60,6 +60,8 @@ async fn create_worker_returns_response() {
                 enable_exec: false,
                 enable_network: true,
                 enable_secrets: true,
+                can_manage_workers: false,
+                max_added_workers: 50,
             },
         )
         .await

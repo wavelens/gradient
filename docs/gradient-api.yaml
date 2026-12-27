@@ -26695,6 +26695,17 @@ components:
           type:
           - boolean
           - 'null'
+        can_manage_workers:
+          type:
+          - boolean
+          - 'null'
+        max_added_workers:
+          type:
+          - integer
+          - 'null'
+          format: int32
+          maximum: 1000
+          minimum: 0
         draining:
           type:
           - boolean
@@ -27381,6 +27392,8 @@ components:
         - enable_exec
         - enable_eval
         - enable_build
+        - can_manage_workers
+        - max_added_workers
         - gradient_ci
         properties:
           worker_id:
@@ -27410,6 +27423,11 @@ components:
             type: boolean
           enable_build:
             type: boolean
+          can_manage_workers:
+            type: boolean
+          max_added_workers:
+            type: integer
+            format: int32
           team:
             type:
             - string
@@ -27660,6 +27678,13 @@ components:
           type: boolean
         enable_build:
           type: boolean
+        can_manage_workers:
+          type: boolean
+        max_added_workers:
+          type: integer
+          format: int32
+          maximum: 1000
+          minimum: 0
       additionalProperties: false
     RemoveMemberRequest:
       type: object
@@ -29648,6 +29673,8 @@ components:
         - enable_exec
         - enable_eval
         - enable_build
+        - can_manage_workers
+        - max_added_workers
         - requested_by_admin
         properties:
           worker_id:
@@ -29677,6 +29704,11 @@ components:
             type: boolean
           enable_build:
             type: boolean
+          can_manage_workers:
+            type: boolean
+          max_added_workers:
+            type: integer
+            format: int32
           live:
             oneOf:
             - $ref: '#/components/schemas/WorkerLiveInfo'

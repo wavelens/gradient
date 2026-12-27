@@ -6,6 +6,7 @@
 
 use crate::validation::ValidationError;
 use gradient_entity::project_cache::CacheSubscriptionMode;
+use gradient_entity::proxy_added_workers::DEFAULT_MAX_ADDED_WORKERS;
 use gradient_git_host::repository_fit::GitHostConnectionAddress;
 use gradient_types::actions::is_matrix_room_id;
 use gradient_types::git_host::{
@@ -537,6 +538,10 @@ pub struct StateWorker {
     pub enable_eval: bool,
     #[serde(default = "default_true")]
     pub enable_build: bool,
+    #[serde(default)]
+    pub can_manage_workers: bool,
+    #[serde(default = "default_max_added_workers")]
+    pub max_added_workers: i32,
     #[serde(default = "default_true")]
     pub enabled: bool,
 }
@@ -667,6 +672,10 @@ fn default_upstream_caches() -> Vec<StateUpstream> {
         basic_auth_password_file: None,
         bearer_token_file: None,
     }]
+}
+
+fn default_max_added_workers() -> i32 {
+    DEFAULT_MAX_ADDED_WORKERS
 }
 
 fn default_priority() -> i32 {

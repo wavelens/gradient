@@ -258,6 +258,12 @@ pub struct TeamWorkerEntry {
     pub enable_exec: bool,
     pub enable_eval: bool,
     pub enable_build: bool,
+    #[serde(default)]
+    #[schema(required = true)]
+    pub can_manage_workers: bool,
+    #[serde(default)]
+    #[schema(required = true)]
+    pub max_added_workers: i32,
     #[serde(flatten)]
     pub connection: WorkerConnection,
     #[serde(skip_serializing_if = "Option::is_none")]

@@ -191,6 +191,13 @@ GitHub can send the browser to `/admin/git-host-connections` after installation 
 - **Passwords in repository URLs:** The server rejects new repository URLs and new flake input URLs with a password. The API and webhooks no longer show passwords of existing repository URLs. Move the login to the HTTPS logins of the project.
 - **Input overrides with a store path:** Overrides of flake inputs can't use `path:/nix/store/...` any more. No worker fetched such a path. Push the source to a Git host and use a remote reference instead.
 
+### Workers of a Proxy
+
+- The upgrade removed option `services.gradient.proto.federate`. NixOS hosts that still set this option fail at evaluation time. Set `can_manage_workers = true` in the worker registration for the proxy instead.
+- The default of `can_manage_workers` is `false`, also for existing registrations. Only registrations and team workers with `gradient_ci = true` differ. They receive `true` during the upgrade. New Gradient.CI connections also receive `true`. The limit is 50 workers for them too. Admins can turn the permission off.
+- The new field `max_added_workers` can limit the worker count of a proxy. The default is 50.
+- Update all server instances before the first proxy connection. 2.1 servers don't recognize workers that a proxy added.
+
 ### Session Lifetime
 
 - Sessions from OIDC or a login provider end one day after sign-in on instances without SCIM. Use of the session does not extend that time.

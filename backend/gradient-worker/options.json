@@ -224,7 +224,7 @@
     "flag": "capabilities-federate",
     "env": "GRADIENT_WORKER_CAPABILITIES_FEDERATE",
     "type": "bool",
-    "description": "Whether to forward work and NARs between workers and servers (requires `discoverable`).",
+    "description": "Whether to request the proxy `federate` feature. Only registrations with `can_manage_workers` can get this feature from the server. Workers with this feature receive no jobs and add no workers (`discoverable` required).",
     "default": "false",
     "values": [
       "true",

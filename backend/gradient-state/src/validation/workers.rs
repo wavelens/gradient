@@ -5,6 +5,7 @@
  */
 
 use super::helpers::{EntityLookup, ErrorCollector};
+use gradient_entity::proxy_added_workers::MAX_ADDED_WORKERS_RANGE;
 use std::collections::HashSet;
 
 pub(super) fn validate(lookup: &EntityLookup, errors: &mut ErrorCollector) {
@@ -14,6 +15,12 @@ pub(super) fn validate(lookup: &EntityLookup, errors: &mut ErrorCollector) {
             errors.push(
                 format!("workers.{}.worker_id", worker.worker_id),
                 "Duplicate worker_id",
+            );
+        }
+        if !MAX_ADDED_WORKERS_RANGE.contains(&worker.max_added_workers) {
+            errors.push(
+                format!("workers.{}.max_added_workers", worker.worker_id),
+                "Keep max_added_workers between 0 and 1000",
             );
         }
         match (&worker.team, worker.projects.is_empty()) {
@@ -52,5 +59,35 @@ pub(super) fn validate(lookup: &EntityLookup, errors: &mut ErrorCollector) {
                 format!("User '{}' does not exist", created_by),
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::config::StateConfiguration;
+
+    fn maximum_is_refused(max: i32) -> bool {
+        let state = serde_json::json!({
+            "workers": { "w1": {
+                "worker_id": "w1",
+                "display_name": "W",
+                "token_file": "/dev/null",
+                "max_added_workers": max,
+            } }
+        });
+        state
+            .to_string()
+            .parse::<StateConfiguration>()
+            .expect("the state parses")
+            .validate()
+            .errors
+            .iter()
+            .any(|error| error.field == "workers.w1.max_added_workers")
+    }
+
+    #[test]
+    fn a_maximum_outside_0_to_1000_is_refused() {
+        assert!(maximum_is_refused(-1) && maximum_is_refused(1001));
+        assert!(!maximum_is_refused(0) && !maximum_is_refused(1000));
     }
 }

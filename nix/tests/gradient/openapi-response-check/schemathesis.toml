@@ -22,7 +22,7 @@ max-examples = 5
 [phases.stateful]
 enabled = false
 
-# Known issues remain. The timestamps lack a UTC offset and use the date-time-local format that the checker doesn't recognize. Format checks stay off. Some operations reject input that conforms to the schema. No rules for those inputs exist in the schema. These operations cover checks for resource names, display names, URL schemes for workers, names of webhook events, version strings, integer ranges, cross-field checks, and saved state. The schema does not include name rules. Builds of the CLI client for that specification fail at tag `pattern`.
+# Known issues remain. The timestamps lack a UTC offset and use the date-time-local format that the checker doesn't recognize. Format checks stay off. Some operations reject input that conforms to the schema. No rules for those inputs exist in the schema. These operations cover checks for resource names, display names, URL schemes for workers, names of webhook events, version strings, integer ranges, integers written as floats such as 5.0, cross-field checks, and saved state. The schema does not include name rules. Builds of the CLI client for that specification fail at tag `pattern`.
 [checks.response_schema_conformance]
 validate-formats = false
 
@@ -63,11 +63,13 @@ include-operation-id = [
   "patchProjectKey",
   "patchTeamGitHostConnection",
   "patchTeamMember",
+  "patchTeamWorker",
   "patchUpstreamCache",
   "patchUserSettings",
   "putProjectSecret",
   "putUserSeenVersion",
   "registerProjectWorker",
+  "registerTeamWorker",
   "removeCacheMember",
   "removeTeamMember",
   "revokeTeamInvitation",
