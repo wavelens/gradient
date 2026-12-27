@@ -6,13 +6,15 @@
 
 use super::commit_pack_fetch::{CommitObjectsToSend, FetchRequest, fetch_commit_v2};
 use super::git_credentials::{
-    GitOperationCredentials, run_blocking_libgit2_operation_with_git_credentials,
+    CURRENT_THREAD_GIT_TRANSPORT_ERROR, GitOperationCredentials,
+    run_blocking_libgit2_operation_with_git_credentials,
 };
 use super::git_network_limits::{
     BlockingGitFetchOperationLimits, blocking_git_fetch_limit_exceeded_reason_before_connect,
     build_fetch_options_with_time_and_size_limits_and_optional_shallow,
 };
-use super::git_repository_limits::UnpackedRepositoryTotals;
+use super::git_repository_limits::{RepositoryLimitExceeded, UnpackedRepositoryTotals};
+use super::repository_cache::{FetchCache, RepositoryCache};
 use super::submodules::{fetch_submodules_into_repository, list_submodules_in_tree};
 use anyhow::{Context, Result};
 use git2::{Commit, Direction, ObjectType, Oid, Remote, Repository, Tree};
@@ -112,6 +114,7 @@ impl FetchedCommitInTemporaryBareRepository {
                     &self.repository,
                     url.git_connection_url(),
                     parse_commit(commit)?,
+                    None,
                 )?
                 .tree()
                 .context("read the tree of the fetched commit")
@@ -154,47 +157,88 @@ pub fn fetch_commit_into_new_bare_temporary_repository(
     submodules: SubmoduleFetch,
     credentials: &GitOperationCredentials,
 ) -> Result<FetchedCommitInTemporaryBareRepository> {
+    run_blocking_libgit2_operation_with_git_credentials(
+        credentials,
+        BlockingGitFetchOperationLimits::ordinary_fetch_operation_limits(),
+        || fetch_commit_with_submodules_once(url, commit, submodules, None),
+    )
+}
+
+impl RepositoryCache {
+    pub fn fetch_commit(
+        &self,
+        url: &RepositoryUrl,
+        commit: &str,
+        submodules: SubmoduleFetch,
+        credentials: &GitOperationCredentials,
+    ) -> Result<FetchedCommitInTemporaryBareRepository> {
+        run_blocking_libgit2_operation_with_git_credentials(
+            credentials,
+            BlockingGitFetchOperationLimits::ordinary_fetch_operation_limits(),
+            || {
+                let cache = FetchCache::new(self);
+                match fetch_commit_with_submodules_once(url, commit, submodules, Some(&cache)) {
+                    Err(error)
+                        if cache.kept_repo_packs_linked()
+                            && !error.is::<RepositoryLimitExceeded>()
+                            && blocking_git_fetch_limit_exceeded_reason_before_connect()
+                                .is_none() =>
+                    {
+                        CURRENT_THREAD_GIT_TRANSPORT_ERROR.take();
+                        let fetched =
+                            fetch_commit_with_submodules_once(url, commit, submodules, None)?;
+                        self.clear_kept();
+                        Ok(fetched)
+                    }
+                    result => result,
+                }
+            },
+        )
+    }
+}
+
+fn fetch_commit_with_submodules_once(
+    url: &RepositoryUrl,
+    commit: &str,
+    submodules: SubmoduleFetch,
+    cache: Option<&FetchCache<'_>>,
+) -> Result<FetchedCommitInTemporaryBareRepository> {
     let directory = tempfile::Builder::new()
         .prefix("gradient-fetch-bare-")
         .tempdir()
         .context("create the bare repository directory")?;
-    run_blocking_libgit2_operation_with_git_credentials(
-        credentials,
-        BlockingGitFetchOperationLimits::ordinary_fetch_operation_limits(),
-        || {
-            let oid = parse_commit(commit)?;
-            let repository =
-                Repository::init_bare(directory.path()).context("init the bare repository")?;
-            let tree = fetch_commit_by_object_id_from_url_into_repository(
-                &repository,
-                url.git_connection_url(),
-                oid,
-            )?
-            .tree_id();
-            let tree = repository
-                .find_tree(tree)
-                .context("read the tree of the fetched commit")?;
-            let mut totals = UnpackedRepositoryTotals::default();
-            let mut submodule_commits_by_path = BTreeMap::new();
-            if submodules == SubmoduleFetch::Include {
-                fetch_submodules_into_repository(
-                    &repository,
-                    &tree,
-                    url,
-                    &mut totals,
-                    &mut submodule_commits_by_path,
-                )?;
-            }
-            totals.add_tree_usage(&repository, &tree, &submodule_commits_by_path)?;
-            drop(tree);
-            Ok(FetchedCommitInTemporaryBareRepository {
-                repository,
-                commit: oid,
-                submodule_commits_by_path,
-                _directory: directory,
-            })
-        },
-    )
+    let oid = parse_commit(commit)?;
+    let repository = Repository::init_bare(directory.path()).context("init the bare repository")?;
+    let tree = fetch_commit_by_object_id_from_url_into_repository(
+        &repository,
+        url.git_connection_url(),
+        oid,
+        cache,
+    )?
+    .tree_id();
+    let tree = repository
+        .find_tree(tree)
+        .context("read the tree of the fetched commit")?;
+    let mut totals = UnpackedRepositoryTotals::default();
+    let mut submodule_commits_by_path = BTreeMap::new();
+    if submodules == SubmoduleFetch::Include {
+        fetch_submodules_into_repository(
+            &repository,
+            &tree,
+            url,
+            cache,
+            &mut totals,
+            &mut submodule_commits_by_path,
+        )?;
+    }
+    totals.add_tree_usage(&repository, &tree, &submodule_commits_by_path)?;
+    drop(tree);
+    Ok(FetchedCommitInTemporaryBareRepository {
+        repository,
+        commit: oid,
+        submodule_commits_by_path,
+        _directory: directory,
+    })
 }
 
 fn parse_commit(commit: &str) -> Result<Oid> {
@@ -205,11 +249,13 @@ pub(super) fn fetch_commit_by_object_id_from_url_into_repository<'repo>(
     repo: &'repo Repository,
     url: &str,
     oid: Oid,
+    cache: Option<&FetchCache<'_>>,
 ) -> Result<Commit<'repo>> {
     let shown_url = redact_credentials(url);
     let request = FetchRequest {
         commit: oid,
         objects: CommitObjectsToSend::CommitAndFiles,
+        cache,
     };
     let fetched = fetch_commit_v2(repo, url, &request)
         .with_context(|| format!("fetch commit {oid} from {shown_url}"))?;
@@ -232,8 +278,12 @@ fn check_out_into(
     totals: &mut UnpackedRepositoryTotals,
 ) -> Result<()> {
     let repo = Repository::init(dir).context("init the checkout")?;
-    let pinned =
-        fetch_commit_by_object_id_from_url_into_repository(&repo, url.git_connection_url(), oid)?;
+    let pinned = fetch_commit_by_object_id_from_url_into_repository(
+        &repo,
+        url.git_connection_url(),
+        oid,
+        None,
+    )?;
     let tree = pinned.tree().context("read the tree of the commit")?;
     totals.add_tree_usage(&repo, &tree, &BTreeMap::new())?;
     let mut options = git2::build::CheckoutBuilder::new();

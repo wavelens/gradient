@@ -120,6 +120,7 @@ impl UnpackedRepositoryTotals {
 mod tests {
     use super::*;
     use crate::git::submodules::fetch_submodules_into_repository;
+    use gradient_types::RepositoryUrl;
 
     fn nested_directories(repository: &Repository, names: &[&str], levels: usize) -> Oid {
         let blob = repository.blob(b"x").unwrap();
@@ -172,11 +173,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let repository = Repository::init_bare(dir.path()).unwrap();
         let author = git2::Signature::now("Ada", "ada@example.com").unwrap();
-        let gitmodules = repository
-            .blob(b"[submodule \"a\"]\npath = a\nurl = ./\n[submodule \"b\"]\npath = b\nurl = ./\n")
-            .unwrap();
+        let name = dir.path().file_name().unwrap().to_str().unwrap();
+        let gitmodules = ["a", "b"]
+            .map(|path| format!("[submodule \"{path}\"]\npath = {path}\nurl = ../{name}\n"))
+            .concat();
+        let gitmodules = repository.blob(gitmodules.as_bytes()).unwrap();
         let mut commit = None;
-        for _ in 0..20 {
+        for level in 0..20 {
             let mut tree = repository.treebuilder(None).unwrap();
             if let Some(commit) = commit {
                 tree.insert(".gitmodules", gitmodules, 0o100644).unwrap();
@@ -186,7 +189,14 @@ mod tests {
             let tree = repository.find_tree(tree.write().unwrap()).unwrap();
             commit = Some(
                 repository
-                    .commit(None, &author, &author, "c", &tree, &[])
+                    .commit(
+                        Some(&format!("refs/heads/{level}")),
+                        &author,
+                        &author,
+                        "c",
+                        &tree,
+                        &[],
+                    )
                     .unwrap(),
             );
         }
@@ -195,10 +205,18 @@ mod tests {
             .unwrap()
             .tree()
             .unwrap();
+        let fetched = tempfile::tempdir().unwrap();
+        let fetched = Repository::init_bare(fetched.path()).unwrap();
+        fetched
+            .odb()
+            .unwrap()
+            .add_disk_alternate(repository.path().join("objects").to_str().unwrap())
+            .unwrap();
         let error = fetch_submodules_into_repository(
-            &repository,
-            &tree,
-            &"https://git.example.com/repo".parse().unwrap(),
+            &fetched,
+            &fetched.find_tree(tree.id()).unwrap(),
+            &RepositoryUrl::local_test_repository(dir.path()),
+            None,
             &mut UnpackedRepositoryTotals::default(),
             &mut BTreeMap::new(),
         )

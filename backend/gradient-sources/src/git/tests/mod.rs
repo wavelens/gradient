@@ -10,6 +10,7 @@ pub(crate) mod fixtures;
 mod git_listing_and_fetch_refuse_loopback_and_private_addresses_without_tcp_connections_tests;
 mod git_smart_http_subtransport_and_admin_allowlist_tests;
 mod remote_file_at_head;
+mod repository_cache;
 mod submodules;
 
 use super::checkout::Origin;

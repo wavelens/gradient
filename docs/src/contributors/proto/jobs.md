@@ -35,6 +35,7 @@ Flake jobs fetch and evaluate a flake. The server can pick the steps at queue ti
 ### Fetch
 
 1. Fetch the pinned commit with depth 1. HTTP servers with version 2 of the Git protocol send no list of all branches and tags. Skip the fetch for a `Cached` source.
+    - Workers keep pack files of recent `http` and `https` repositories in a temporary directory, up to 2 GiB. Repositories download only the changed files for the next commit. Jobs still query the Git server for a commit with their own credentials. Worker restarts delete the kept files.
 2. Run the flake update generator for a job with `input_update`.
 3. Serialise the tree at the pinned commit as a NAR, without a nix process. Add the NAR to the store as `<narHash>-source`, the path of `nix flake prefetch` for the same tree.
 4. Leave out inputs with an override. Overrides apply at evaluation. Override names without a matching input end up as `EvalMessage` warnings.

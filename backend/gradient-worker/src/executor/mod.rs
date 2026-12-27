@@ -368,6 +368,7 @@ async fn realised_output(name: &str, store_path: &str) -> BuildOutput {
 pub struct JobExecutor {
     pub(crate) store: Arc<LocalNixStore>,
     pub(crate) evaluator: Arc<WorkerEvaluator>,
+    repository_cache: Arc<gradient_sources::RepositoryCache>,
     pub(crate) gcroots: GcRootKeeper,
     pub(crate) binpath_ssh: String,
     pub(crate) log_limits: crate::executor::log_limit::LogRateLimits,
@@ -395,6 +396,7 @@ impl JobExecutor {
         Self {
             store: Arc::new(store),
             evaluator: Arc::new(evaluator),
+            repository_cache: Arc::default(),
             gcroots,
             binpath_ssh,
             log_limits,
@@ -712,6 +714,7 @@ impl JobExecutor {
             credentials,
             &*self.store,
             &**self.evaluator.resolver(),
+            &self.repository_cache,
         )
         .await
     }

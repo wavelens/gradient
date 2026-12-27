@@ -11,7 +11,7 @@ use std::sync::Arc;
 use anyhow::{Context, Result};
 use gradient_sources::flake_lock::FlakeLock;
 use gradient_sources::{
-    DerivationResolver, FlakeEvalTarget, GitOperationCredentials,
+    DerivationResolver, FlakeEvalTarget, GitOperationCredentials, RepositoryCache,
     SshGitPrivateKeyKnownHostsAndObservations, SubmoduleFetch,
 };
 use gradient_types::RepositoryUrl;
@@ -91,10 +91,19 @@ pub async fn fetch_repository(
     credentials: &JobCredentials,
     store: &dyn WorkerStore,
     resolver: &dyn DerivationResolver,
+    repository_cache: &Arc<RepositoryCache>,
 ) -> Result<FetchOutcome> {
     let source = ValidatedFlakeSource::of(&job.source)?;
-    fetch_flake_inputs_from_validated_job_source(job, source, updater, credentials, store, resolver)
-        .await
+    fetch_flake_inputs_from_validated_job_source(
+        job,
+        source,
+        updater,
+        credentials,
+        store,
+        resolver,
+        repository_cache,
+    )
+    .await
 }
 
 async fn fetch_flake_inputs_from_validated_job_source(
@@ -104,6 +113,7 @@ async fn fetch_flake_inputs_from_validated_job_source(
     credentials: &JobCredentials,
     store: &dyn WorkerStore,
     resolver: &dyn DerivationResolver,
+    repository_cache: &Arc<RepositoryCache>,
 ) -> Result<FetchOutcome> {
     let git_credentials = credentials.git_credentials_for_clone_and_fetch();
     let fetched = clone_job_repository_and_update_inputs_with_git_credentials(
@@ -113,6 +123,7 @@ async fn fetch_flake_inputs_from_validated_job_source(
         &git_credentials,
         store,
         resolver,
+        repository_cache,
     )
     .await;
     if let Some(ssh) = &git_credentials.ssh_git_private_key_and_known_hosts {
@@ -140,6 +151,7 @@ async fn clone_job_repository_and_update_inputs_with_git_credentials(
     git_credentials: &GitOperationCredentials,
     store: &dyn WorkerStore,
     resolver: &dyn DerivationResolver,
+    repository_cache: &Arc<RepositoryCache>,
 ) -> Result<FetchOutcome> {
     updater.report_fetching().await?;
 
@@ -160,8 +172,9 @@ async fn clone_job_repository_and_update_inputs_with_git_credentials(
             let download = updater.start_phase(JobPhase::CommitDownload);
             let git_credentials_for_clone = git_credentials.clone();
             let commit_for_clone = commit.clone();
+            let cache = Arc::clone(repository_cache);
             let fetched = gradient_sources::run_cancellable_git_operation(move || {
-                gradient_sources::fetch_commit_into_new_bare_temporary_repository(
+                cache.fetch_commit(
                     &url,
                     &commit_for_clone,
                     submodules,
@@ -223,6 +236,7 @@ async fn clone_job_repository_and_update_inputs_with_git_credentials(
                     added,
                 )
                 .await
+                .inspect_err(|_| repository_cache.clear_kept())
             };
             let mut source_path = add_source(&*updater, added).await?;
             if let Some(update) = update {
@@ -1138,6 +1152,7 @@ mod tests {
             &credentials,
             &FakeWorkerStore::new(),
             &FakeDerivationResolver::new(),
+            &Arc::default(),
         )
         .await;
 
@@ -1173,6 +1188,7 @@ mod tests {
             &credentials,
             &FakeWorkerStore::new(),
             &FakeDerivationResolver::new(),
+            &Arc::default(),
         )
         .await;
         let msg = format!("{:?}", result.err());
@@ -1259,6 +1275,7 @@ mod tests {
             credentials,
             store,
             &FakeDerivationResolver::new(),
+            &Arc::default(),
         )
         .await
     }
@@ -1294,6 +1311,7 @@ mod tests {
                 &JobCredentials::default(),
                 &store,
                 &FakeDerivationResolver::new(),
+                &Arc::default(),
             )
             .await;
             assert!(result.is_err(), "{url}");

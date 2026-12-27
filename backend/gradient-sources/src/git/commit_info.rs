@@ -105,6 +105,7 @@ fn fetch_commit_message_and_author<'repo>(
     let request = FetchRequest {
         commit,
         objects: CommitObjectsToSend::CommitOnly,
+        cache: None,
     };
     match fetch_commit_v2(repository, url, &request)? {
         true => repository.find_commit(commit).map(Some),

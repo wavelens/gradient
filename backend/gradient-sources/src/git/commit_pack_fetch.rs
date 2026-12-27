@@ -10,6 +10,7 @@ use super::git_network_limits::{
     GitNetworkStreamReadDeadlineAndByteLimitChecker, RefAdvertisementEnd,
     blocking_git_fetch_limit_exceeded_reason_before_connect,
 };
+use super::repository_cache::FetchCache;
 use git2::transport::Service;
 use git2::{Oid, Repository};
 use gradient_util::http_base_url::remove_user_name_and_password_from_urls_in_error_text;
@@ -25,15 +26,16 @@ pub(super) enum CommitObjectsToSend {
     CommitOnly,
 }
 
-pub(super) struct FetchRequest {
+pub(super) struct FetchRequest<'a> {
     pub(super) commit: Oid,
     pub(super) objects: CommitObjectsToSend,
+    pub(super) cache: Option<&'a FetchCache<'a>>,
 }
 
 pub(super) fn fetch_commit_v2(
     repository: &Repository,
     url: &str,
-    request: &FetchRequest,
+    request: &FetchRequest<'_>,
 ) -> Result<bool, git2::Error> {
     if !url.starts_with("https://") && !url.starts_with("http://") {
         return Ok(false);
@@ -42,22 +44,39 @@ pub(super) fn fetch_commit_v2(
     let Some(supports_filter) = server_supports_v2_filter(&transport, url)? else {
         return Ok(false);
     };
+    let already_have_commit = match request.cache {
+        Some(cache) => cache
+            .link_packs_into(url, repository)
+            .map_err(to_git_error)?,
+        None => None,
+    };
     let fetched = write_pack_from_fetch_answer(
         repository,
         &transport,
         url,
-        &build_fetch_request_body(request, supports_filter),
+        &build_fetch_request_body(request, already_have_commit, supports_filter),
     )
     .and_then(|()| repository.find_commit(request.commit).map(drop));
-    if let Err(error) = &fetched {
-        CURRENT_THREAD_GIT_TRANSPORT_ERROR.take();
-        debug!(
-            commit = %request.commit,
-            error = remove_user_name_and_password_from_urls_in_error_text(&error.to_string()),
-            "fetch with protocol version 2 refused"
-        );
+    match fetched {
+        Ok(()) => {
+            if let Some(cache) = request.cache
+                && already_have_commit != Some(request.commit)
+            {
+                cache.keep_pack_links(url, repository, request.commit);
+            }
+            Ok(true)
+        }
+        Err(error) if already_have_commit.is_some() => Err(error),
+        Err(error) => {
+            CURRENT_THREAD_GIT_TRANSPORT_ERROR.take();
+            debug!(
+                commit = %request.commit,
+                error = remove_user_name_and_password_from_urls_in_error_text(&error.to_string()),
+                "fetch with protocol version 2 refused"
+            );
+            Ok(false)
+        }
     }
-    Ok(fetched.is_ok())
 }
 
 fn server_supports_v2_filter(
@@ -96,7 +115,11 @@ fn server_supports_v2_filter(
     Ok(None)
 }
 
-fn build_fetch_request_body(request: &FetchRequest, supports_filter: bool) -> Vec<u8> {
+fn build_fetch_request_body(
+    request: &FetchRequest<'_>,
+    already_have_commit: Option<Oid>,
+    supports_filter: bool,
+) -> Vec<u8> {
     let mut body = Vec::new();
     append_length_prefixed_line(&mut body, "command=fetch");
     append_length_prefixed_line(&mut body, "object-format=sha1");
@@ -107,6 +130,11 @@ fn build_fetch_request_body(request: &FetchRequest, supports_filter: bool) -> Ve
         append_length_prefixed_line(&mut body, "filter tree:0");
     }
     append_length_prefixed_line(&mut body, &format!("want {}", request.commit));
+    if let Some(commit) = already_have_commit {
+        append_length_prefixed_line(&mut body, "thin-pack");
+        append_length_prefixed_line(&mut body, &format!("shallow {commit}"));
+        append_length_prefixed_line(&mut body, &format!("have {commit}"));
+    }
     append_length_prefixed_line(&mut body, "done");
     body.extend(b"0000");
     body

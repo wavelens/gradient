@@ -19,14 +19,14 @@ use git2::Oid;
 use gradient_types::RepositoryUrl;
 use tempfile::TempDir;
 
-struct ServedRepository {
-    directory: TempDir,
-    first: Oid,
-    tip: Oid,
+pub(super) struct ServedRepository {
+    pub(super) directory: TempDir,
+    pub(super) first: Oid,
+    pub(super) tip: Oid,
 }
 
 impl ServedRepository {
-    fn with_two_commits() -> Self {
+    pub(super) fn with_two_commits() -> Self {
         let directory = TempDir::new().unwrap();
         let repository = git2::Repository::init_bare(directory.path()).unwrap();
         repository
@@ -43,7 +43,7 @@ impl ServedRepository {
         }
     }
 
-    fn serve(
+    pub(super) fn serve(
         &self,
         response: fn(std::path::PathBuf) -> TestGitHttpServerResponse,
     ) -> (StartedGitHttpTestServer, RepositoryUrl) {

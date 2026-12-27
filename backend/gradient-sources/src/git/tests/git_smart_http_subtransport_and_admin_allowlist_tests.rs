@@ -43,6 +43,7 @@ use std::sync::{Arc, Mutex};
 pub(super) enum TestGitHttpServerResponse {
     ServeRepository(PathBuf),
     ServesVersionZero(PathBuf),
+    RequiresAuthorization(PathBuf),
     Unauthorized,
     AnswersEveryRequestWithNotFound,
     RateLimitedUntilUnixSecond(u64),
@@ -130,6 +131,14 @@ fn serve_one_http_request_and_record_head(
         .unwrap()
         .push(String::from_utf8_lossy(&body).into_owned());
 
+    let response = match response {
+        TestGitHttpServerResponse::RequiresAuthorization(_)
+            if !head.to_ascii_lowercase().contains("authorization: ") =>
+        {
+            &TestGitHttpServerResponse::Unauthorized
+        }
+        response => response,
+    };
     let target = head.split(' ').nth(1).unwrap_or_default().to_owned();
     let (status, extra_header, payload) = match response {
         TestGitHttpServerResponse::Unauthorized => (
@@ -171,7 +180,8 @@ fn serve_one_http_request_and_record_head(
             ),
         },
         TestGitHttpServerResponse::ServeRepository(repository)
-        | TestGitHttpServerResponse::ServesVersionZero(repository) => {
+        | TestGitHttpServerResponse::ServesVersionZero(repository)
+        | TestGitHttpServerResponse::RequiresAuthorization(repository) => {
             let protocol = match response {
                 TestGitHttpServerResponse::ServesVersionZero(_) => "version=0",
                 _ if head

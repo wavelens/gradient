@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write as _;
 use std::path::{Component, Path, PathBuf};
 
@@ -15,6 +15,7 @@ use gradient_types::RepositoryUrl;
 use super::checkout::fetch_commit_by_object_id_from_url_into_repository;
 use super::git_blocking_thread::run_on_threads;
 use super::git_repository_limits::UnpackedRepositoryTotals;
+use super::repository_cache::FetchCache;
 
 const GITLINK_FILE_MODE: i32 = 0o160000;
 const MAX_GITMODULES_BYTES: usize = 1024 * 1024;
@@ -171,9 +172,11 @@ pub(super) fn fetch_submodules_into_repository(
     repository: &Repository,
     tree: &Tree<'_>,
     superproject: &RepositoryUrl,
+    cache: Option<&FetchCache<'_>>,
     totals: &mut UnpackedRepositoryTotals,
     submodule_commits_by_path: &mut BTreeMap<PathBuf, Oid>,
 ) -> Result<()> {
+    let mut fetched_commits = BTreeSet::new();
     let mut parents = vec![(PathBuf::new(), superproject.clone(), tree.id())];
     for depth in 1.. {
         let mut submodules = Vec::new();
@@ -194,14 +197,15 @@ pub(super) fn fetch_submodules_into_repository(
         let missing: BTreeMap<Oid, &SubmoduleEntry> = submodules
             .iter()
             .rev()
-            .filter(|submodule| repository.find_commit(submodule.commit).is_err())
+            .filter(|submodule| !fetched_commits.contains(&submodule.commit))
             .map(|submodule| (submodule.commit, submodule))
             .collect();
+        fetched_commits.extend(missing.keys().copied());
         let missing: Vec<_> = missing.into_values().collect();
         let objects_directories = run_on_threads(&missing, {
             let directory = repository.path().join("submodules");
             move |submodule| {
-                fetch_submodule_objects(&directory, submodule)
+                fetch_submodule_objects(&directory, submodule, cache)
                     .with_context(|| format!("fetch submodule {}", submodule.path.display()))
             }
         })?;
@@ -219,13 +223,18 @@ pub(super) fn fetch_submodules_into_repository(
     Ok(())
 }
 
-fn fetch_submodule_objects(directory: &Path, submodule: &SubmoduleEntry) -> Result<PathBuf> {
+fn fetch_submodule_objects(
+    directory: &Path,
+    submodule: &SubmoduleEntry,
+    cache: Option<&FetchCache<'_>>,
+) -> Result<PathBuf> {
     let directory = directory.join(submodule.commit.to_string());
     let repository = Repository::init_bare(&directory).context("init the bare repository")?;
     fetch_commit_by_object_id_from_url_into_repository(
         &repository,
         submodule.url.git_connection_url(),
         submodule.commit,
+        cache,
     )?;
     Ok(repository.path().join("objects"))
 }

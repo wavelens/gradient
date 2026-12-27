@@ -20,6 +20,7 @@ mod guarded_git_network_connections;
 mod recheck_write_grant_creator_push_access;
 mod remote;
 mod remote_file_at_head;
+mod repository_cache;
 mod ssh;
 mod submodules;
 mod update_check;
@@ -57,6 +58,7 @@ pub use guarded_git_network_connections::set_default_git_http_client;
 pub use recheck_write_grant_creator_push_access::recheck_task_write_access;
 pub use remote::BranchHead;
 pub use remote_file_at_head::FileAtHead;
+pub use repository_cache::RepositoryCache;
 
 pub fn is_valid_branch_name(name: &str) -> bool {
     git2::Reference::is_valid_name(&format!("refs/heads/{name}"))
