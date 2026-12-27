@@ -7,19 +7,29 @@
 //! The tree at the pinned commit is serialised as a NAR exactly like nix's git fetcher.
 //! It is added to the store as `<hash>-source` without a nix process.
 
-use std::collections::BTreeMap;
-use std::io::{self, BufWriter, Read as _, Seek as _, Write};
+use std::collections::{BTreeMap, HashMap};
+use std::io::{self, BufWriter, Read as _, Write};
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Component, PathBuf};
+use std::sync::LazyLock;
 
 use anyhow::{Context, Result};
 use git2::{ObjectType, Oid, Repository, Tree};
 use gradient_sources::legacy_flake::ExistingNixFiles;
 use gradient_sources::{check_caller_waiting, run_cancellable_git_operation};
-use gradient_wire::traits::{FinishedNarArchive, WorkerStore};
+use gradient_util::sync::Mutex;
+use gradient_wire::traits::WorkerStore;
 use sha2::{Digest as _, Sha256};
+use tokio::io::DuplexStream;
+use tokio_util::io::SyncIoBridge;
 
 use super::failure::BuildError;
+
+const NAR_PIPE_CAPACITY: usize = 1024 * 1024;
+const MAX_ENTRIES: usize = 4096;
+
+static SOURCE_PATH_CACHE: LazyLock<Mutex<HashMap<[u8; 32], String>>> =
+    LazyLock::new(Mutex::default);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct AddedFile {
@@ -35,20 +45,58 @@ pub(crate) async fn add_git_tree(
     submodule_commits_by_path: BTreeMap<PathBuf, Oid>,
     added: Vec<AddedFile>,
 ) -> Result<String> {
+    let content_key = compute_content_key(repo_path, commit, &submodule_commits_by_path, &added)?;
+    let known_path = SOURCE_PATH_CACHE.lock().get(&content_key).cloned();
+    if let Some(path) = known_path
+        && store.has_path(&path).await.map_err(BuildError::transient)?
+    {
+        return Ok(path);
+    }
+
     let repo_path = repo_path.to_owned();
     let commit = commit.to_owned();
-    let nar = run_cancellable_git_operation(move || {
-        HashingNarWriter::write_to_temporary_file(|nar| {
-            write_nar_of_commit(&repo_path, &commit, &submodule_commits_by_path, &added, nar)
-        })
+    let path = stream_nar_to_store(store, move |nar| {
+        write_nar_of_commit(&repo_path, &commit, &submodule_commits_by_path, &added, nar)
     })
-    .await
-    .context("git export panicked")??;
+    .await?;
 
-    Ok(store
-        .add_nar("source", nar)
-        .await
-        .map_err(BuildError::transient)?)
+    let mut known_paths = SOURCE_PATH_CACHE.lock();
+    if known_paths.len() >= MAX_ENTRIES {
+        known_paths.clear();
+    }
+    known_paths.insert(content_key, path.clone());
+    Ok(path)
+}
+
+fn compute_content_key(
+    repo_path: &str,
+    commit: &str,
+    submodule_commits_by_path: &BTreeMap<PathBuf, Oid>,
+    added: &[AddedFile],
+) -> Result<[u8; 32]> {
+    let tree = Repository::open(repo_path)
+        .with_context(|| format!("open {repo_path}"))?
+        .find_commit(
+            Oid::from_str(commit).with_context(|| format!("invalid commit SHA: {commit}"))?,
+        )
+        .with_context(|| format!("commit {commit} in {repo_path}"))?
+        .tree_id();
+    let mut hasher = Sha256::new();
+    let mut hash_part = |part: &[u8]| {
+        hasher.update((part.len() as u64).to_le_bytes());
+        hasher.update(part);
+    };
+    hash_part(tree.as_bytes());
+    for (path, commit) in submodule_commits_by_path {
+        hash_part(path.as_os_str().as_bytes());
+        hash_part(commit.as_bytes());
+    }
+    hash_part(b"");
+    for file in added {
+        hash_part(file.path.as_os_str().as_bytes());
+        hash_part(&file.contents);
+    }
+    Ok(hasher.finalize().into())
 }
 
 #[tracing::instrument(level = "debug", skip_all)]
@@ -65,61 +113,47 @@ pub(crate) async fn add_directory_to_store(
         "The uploaded source {path} is not a directory."
     );
     let root = LocalDirectorySource(PathBuf::from(path));
-    let nar = run_cancellable_git_operation(move || {
-        HashingNarWriter::write_to_temporary_file(|nar| {
-            write_nar_of_directory_with_added_files(&root, &added, nar)
-        })
+    stream_nar_to_store(store, move |nar| {
+        write_nar_of_directory_with_added_files(&root, &added, nar)
     })
     .await
-    .context("directory export panicked")??;
-
-    Ok(store
-        .add_nar("source", nar)
-        .await
-        .map_err(BuildError::transient)?)
 }
 
-struct HashingNarWriter {
-    file: BufWriter<std::fs::File>,
-    hasher: Sha256,
-    size: u64,
-}
-
-impl HashingNarWriter {
-    fn write_to_temporary_file(
-        write: impl FnOnce(&mut dyn Write) -> Result<()>,
-    ) -> Result<FinishedNarArchive> {
-        let file = tempfile::tempfile().context("create the temporary NAR file")?;
-        let mut nar = Self {
-            file: BufWriter::with_capacity(1024 * 1024, file),
-            hasher: Sha256::new(),
-            size: 0,
-        };
+async fn stream_nar_to_store(
+    store: &dyn WorkerStore,
+    write: impl FnOnce(&mut dyn Write) -> Result<()> + Send + 'static,
+) -> Result<String> {
+    let (pipe, nar) = tokio::io::duplex(NAR_PIPE_CAPACITY);
+    let export = run_cancellable_git_operation(move || {
+        let pipe = CancellablePipeWriter(SyncIoBridge::new(pipe));
+        let mut nar = BufWriter::with_capacity(NAR_PIPE_CAPACITY / 4, pipe);
         write(&mut nar)?;
-        let mut file = nar
-            .file
-            .into_inner()
-            .context("write the temporary NAR file")?;
-        file.rewind().context("read the temporary NAR file")?;
-        Ok(FinishedNarArchive {
-            file,
-            sha256: nar.hasher.finalize().into(),
-            size: nar.size,
-        })
+        nar.flush().context("write the NAR of the source")
+    });
+    let (exported, added) = tokio::join!(export, store.add_nar("source", Box::new(nar)));
+    match (exported.context("source export panicked")?, added) {
+        (Err(error), Err(_)) if !is_closed_pipe(&error) => Err(error),
+        (Err(error), Ok(_)) => Err(error),
+        (_, added) => Ok(added.map_err(BuildError::transient)?),
     }
 }
 
-impl Write for HashingNarWriter {
+fn is_closed_pipe(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<io::Error>()
+        .is_some_and(|error| error.kind() == io::ErrorKind::BrokenPipe)
+}
+
+struct CancellablePipeWriter(SyncIoBridge<DuplexStream>);
+
+impl Write for CancellablePipeWriter {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         check_caller_waiting()?;
-        let written = self.file.write(bytes)?;
-        self.hasher.update(&bytes[..written]);
-        self.size += written as u64;
-        Ok(written)
+        self.0.write(bytes)
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        self.file.flush()
+        self.0.flush()
     }
 }
 
@@ -527,6 +561,105 @@ mod tests {
             .unwrap();
     }
 
+    #[derive(Default)]
+    struct CountingStore {
+        added: std::sync::atomic::AtomicUsize,
+        present: std::sync::Mutex<std::collections::HashSet<String>>,
+        daemon_unreachable: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl WorkerStore for CountingStore {
+        async fn has_path(&self, store_path: &str) -> Result<bool> {
+            Ok(self.present.lock().unwrap().contains(store_path))
+        }
+
+        async fn add_nar(
+            &self,
+            name: &str,
+            mut nar: gradient_wire::traits::NarStream,
+        ) -> Result<String> {
+            anyhow::ensure!(!self.daemon_unreachable, "acquire daemon connection");
+            let mut contents = Vec::new();
+            tokio::io::AsyncReadExt::read_to_end(&mut nar, &mut contents).await?;
+            self.added
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let path = format!("/nix/store/{}-{name}", sha256_hex(&contents));
+            self.present.lock().unwrap().insert(path.clone());
+            Ok(path)
+        }
+
+        async fn local_store_valid_path_hashes(&self) -> Result<Vec<String>> {
+            Ok(Vec::new())
+        }
+    }
+
+    async fn add_head(
+        store: &CountingStore,
+        repo: &std::path::Path,
+        files: Vec<AddedFile>,
+    ) -> Result<String> {
+        add_git_tree(
+            store,
+            repo.to_str().unwrap(),
+            &head(repo),
+            BTreeMap::new(),
+            files,
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn a_commit_with_a_known_tree_is_not_exported_again() {
+        let dir = fixture();
+        let store = CountingStore::default();
+        let added_nars = || store.added.load(std::sync::atomic::Ordering::Relaxed);
+
+        let first = add_head(&store, dir.path(), Vec::new()).await.unwrap();
+        git(
+            dir.path(),
+            &["commit", "-q", "--allow-empty", "-m", "same tree"],
+        );
+        let same_tree = add_head(&store, dir.path(), Vec::new()).await.unwrap();
+        assert_eq!((&same_tree, added_nars()), (&first, 1));
+
+        let files = vec![added("flake.lock", "{}\n")];
+        let with_file = add_head(&store, dir.path(), files).await.unwrap();
+        assert_ne!(with_file, first);
+        assert_eq!(added_nars(), 2);
+
+        store.present.lock().unwrap().clear();
+        let after_removal = add_head(&store, dir.path(), Vec::new()).await.unwrap();
+        assert_eq!((after_removal, added_nars()), (first, 3));
+    }
+
+    #[tokio::test]
+    async fn an_unreachable_daemon_and_a_failed_export_are_told_apart() {
+        let dir = tempfile::tempdir().unwrap();
+        git(dir.path(), &["init", "-q", "-b", "main"]);
+        std::fs::write(dir.path().join("large"), vec![b'x'; 4 * 1024 * 1024]).unwrap();
+        git(dir.path(), &["add", "-A"]);
+        git(dir.path(), &["commit", "-q", "-m", "large"]);
+
+        let unreachable = CountingStore {
+            daemon_unreachable: true,
+            ..CountingStore::default()
+        };
+        let error = add_head(&unreachable, dir.path(), Vec::new())
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("acquire daemon connection"),
+            "{error:#}"
+        );
+
+        let below_file = vec![added("large/flake.nix", "{}\n")];
+        let error = add_head(&CountingStore::default(), dir.path(), below_file)
+            .await
+            .unwrap_err();
+        assert!(error.downcast_ref::<BuildError>().is_none(), "{error:#}");
+    }
+
     #[test]
     fn the_export_hashes_to_what_nix_fetches_for_the_same_commit() {
         let dir = fixture();
@@ -677,16 +810,13 @@ mod tests {
         assert!(git_archive_child.wait().unwrap().success());
         let files = [added("flake.lock", "{}\n")];
 
-        let archive = HashingNarWriter::write_to_temporary_file(|nar| {
-            write_nar_of_directory_with_added_files(
-                &LocalDirectorySource(checkout.path().into()),
-                &files,
-                nar,
-            )
-        })
-        .unwrap();
         let mut local = Vec::new();
-        (&archive.file).read_to_end(&mut local).unwrap();
+        write_nar_of_directory_with_added_files(
+            &LocalDirectorySource(checkout.path().into()),
+            &files,
+            &mut local,
+        )
+        .unwrap();
         let committed = nar_of_commit(
             repo.to_str().unwrap(),
             &head(repo),
@@ -696,8 +826,6 @@ mod tests {
         .unwrap();
 
         assert_eq!(local, committed);
-        assert_eq!(archive.size, local.len() as u64);
-        assert_eq!(archive.sha256[..], Sha256::digest(&local)[..]);
     }
 
     #[test]

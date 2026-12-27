@@ -14,17 +14,13 @@ use crate::messages::{
 };
 use crate::rejection::Rejection;
 
-pub struct FinishedNarArchive {
-    pub file: std::fs::File,
-    pub sha256: [u8; 32],
-    pub size: u64,
-}
+pub type NarStream = Box<dyn tokio::io::AsyncRead + Send + Unpin>;
 
 #[async_trait]
 pub trait WorkerStore: Send + Sync {
     async fn has_path(&self, store_path: &str) -> Result<bool>;
 
-    async fn add_nar(&self, name: &str, nar: FinishedNarArchive) -> Result<String>;
+    async fn add_nar(&self, name: &str, nar: NarStream) -> Result<String>;
 
     async fn local_store_valid_path_hashes(&self) -> Result<Vec<String>>;
 }

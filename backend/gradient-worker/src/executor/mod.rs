@@ -1036,7 +1036,7 @@ mod tests {
         async fn add_nar(
             &self,
             _name: &str,
-            _nar: gradient_wire::traits::FinishedNarArchive,
+            _nar: gradient_wire::traits::NarStream,
         ) -> Result<String> {
             Err(anyhow::anyhow!("acquire daemon connection: no such file"))
         }

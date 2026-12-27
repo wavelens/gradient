@@ -27,9 +27,9 @@ use gradient_wire::content_addressed_store_path_from_name_address_references::pa
 use harmonia_protocol::daemon::DaemonError;
 use harmonia_protocol::types::ClientOptions;
 use harmonia_protocol::valid_path_info::{UnkeyedValidPathInfo, ValidPathInfo};
-use harmonia_store_content_address::{ContentAddress, make_store_path_from_ca};
+use harmonia_store_content_address::{ContentAddress, ContentAddressMethodAlgorithm};
 use harmonia_store_derivation::realisation::{DrvOutput, Realisation, UnkeyedRealisation};
-use harmonia_store_path::{StoreDir, StorePath, StorePathName, StorePathSet};
+use harmonia_store_path::{StoreDir, StorePath, StorePathSet};
 use harmonia_store_remote::pool::{ConnectionPool, PoolConfig, PooledConnectionGuard};
 use harmonia_store_remote::{DaemonClient, DaemonStore as _};
 use harmonia_utils_hash::{Algorithm, Hash};
@@ -40,7 +40,7 @@ use tokio::sync::{Semaphore, SemaphorePermit};
 use tokio::time::Instant;
 use tracing::{debug, warn};
 
-use gradient_wire::traits::{FinishedNarArchive, WorkerStore};
+use gradient_wire::traits::{NarStream, WorkerStore};
 use gradient_wire::types::Realisation as WireRealisation;
 use gradient_worker_client::nar::{PathMeta, PathMetaSource};
 
@@ -325,37 +325,6 @@ impl LocalNixStore {
             .map_err(|e| anyhow::anyhow!("daemon add_to_store_nar({}) failed: {e}", info.path))
     }
 
-    pub(crate) fn content_addressed(
-        name: &str,
-        nar_sha256: &[u8],
-        nar_size: u64,
-    ) -> Result<ValidPathInfo> {
-        let hash = Hash::new(Algorithm::SHA256, nar_sha256);
-        let store_dir = StoreDir::default();
-        let name: StorePathName = name
-            .parse()
-            .map_err(|e| anyhow::anyhow!("invalid store path name {name}: {e}"))?;
-        let path = make_store_path_from_ca(&store_dir, name, ContentAddress::NixArchive(hash));
-        let nar_hash = hash
-            .try_into()
-            .map_err(|e| anyhow::anyhow!("nar hash: {e}"))?;
-
-        Ok(ValidPathInfo {
-            path,
-            info: UnkeyedValidPathInfo {
-                deriver: None,
-                nar_hash,
-                references: BTreeSet::new(),
-                registration_time: None,
-                nar_size,
-                ultimate: false,
-                signatures: BTreeSet::new(),
-                ca: Some(ContentAddress::NixArchive(hash)),
-                store_dir,
-            },
-        })
-    }
-
     pub async fn register_realisations(&self, realisations: &[WireRealisation]) -> Result<()> {
         if realisations.is_empty() {
             return Ok(());
@@ -492,15 +461,30 @@ impl WorkerStore for LocalNixStore {
         self.has_path(store_path).await
     }
 
-    async fn add_nar(&self, name: &str, nar: FinishedNarArchive) -> Result<String> {
-        let info = Self::content_addressed(name, &nar.sha256, nar.size)?;
-        let path = info.info.store_dir.display(&info.path).to_string();
-        if !self.has_path(&path).await? {
-            let contents = tokio::io::BufReader::new(tokio::fs::File::from_std(nar.file));
-            self.import_nar(&info, contents).await?;
-            debug!(%path, bytes = nar.size, "added NAR to local store");
-        }
-
+    async fn add_nar(&self, name: &str, nar: NarStream) -> Result<String> {
+        let mut guard = self.acquire().await?;
+        let clock = DaemonStallClock::start();
+        let nar = NarImportReader {
+            nar: tokio::io::BufReader::with_capacity(256 * 1024, nar),
+            clock: clock.clone(),
+        };
+        let logs_clock = clock.clone();
+        let method = ContentAddressMethodAlgorithm::NixArchive(Algorithm::SHA256);
+        let references = BTreeSet::new();
+        let added = clock
+            .run_with_stall_timeout(guard.execute(|client| async move {
+                let logs = client.add_ca_to_store(name, method, &references, false, nar);
+                let mut logs = pin!(logs);
+                while let Some(_msg) = logs.next().await {
+                    logs_clock.record_move();
+                }
+                logs.await
+            }))
+            .await
+            .with_context(|| format!("daemon add_ca_to_store({name})"))?
+            .map_err(|e| anyhow::anyhow!("daemon add_ca_to_store({name}) failed: {e}"))?;
+        let path = added.info.store_dir.display(&added.path).to_string();
+        debug!(%path, bytes = added.info.nar_size, "added NAR to local store");
         Ok(path)
     }
 
@@ -582,8 +566,41 @@ pub(crate) mod tests {
         DaemonResult, DaemonStore, FutureResultExt as _, HandshakeDaemonStore, ResultLog,
         ResultLogExt as _, TrustLevel,
     };
+    use harmonia_store_content_address::make_store_path_from_ca;
+    use harmonia_store_path::StorePathName;
     use harmonia_utils_signature::PublicKey;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    pub(crate) fn content_addressed(
+        name: &str,
+        nar_sha256: &[u8],
+        nar_size: u64,
+    ) -> Result<ValidPathInfo> {
+        let hash = Hash::new(Algorithm::SHA256, nar_sha256);
+        let store_dir = StoreDir::default();
+        let name: StorePathName = name
+            .parse()
+            .map_err(|e| anyhow::anyhow!("invalid store path name {name}: {e}"))?;
+        let path = make_store_path_from_ca(&store_dir, name, ContentAddress::NixArchive(hash));
+        let nar_hash = hash
+            .try_into()
+            .map_err(|e| anyhow::anyhow!("nar hash: {e}"))?;
+
+        Ok(ValidPathInfo {
+            path,
+            info: UnkeyedValidPathInfo {
+                deriver: None,
+                nar_hash,
+                references: BTreeSet::new(),
+                registration_time: None,
+                nar_size,
+                ultimate: false,
+                signatures: BTreeSet::new(),
+                ca: Some(ContentAddress::NixArchive(hash)),
+                store_dir,
+            },
+        })
+    }
 
     #[derive(Default)]
     struct FakeNixDaemonConnectionAndQueryCounters {
@@ -628,12 +645,8 @@ pub(crate) mod tests {
                 counters.most_running.fetch_max(running, Ordering::SeqCst);
                 tokio::time::sleep(Duration::from_millis(20)).await;
                 counters.running.fetch_sub(1, Ordering::SeqCst);
-                let info = LocalNixStore::content_addressed(
-                    path.name().as_ref(),
-                    &Sha256::digest(b"nar"),
-                    3,
-                )
-                .expect("content addressed path info");
+                let info = content_addressed(path.name().as_ref(), &Sha256::digest(b"nar"), 3)
+                    .expect("content addressed path info");
                 Ok(Some(info.info))
             }
             .empty_logs()

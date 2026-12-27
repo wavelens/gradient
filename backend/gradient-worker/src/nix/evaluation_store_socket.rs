@@ -322,6 +322,7 @@ impl<D: DaemonStore + 'static> DaemonStore for RestrictedStoreConnection<D> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::nix::store::tests::content_addressed;
     use gradient_util::nar::single_file_nar;
     use sha2::{Digest as _, Sha256};
 
@@ -446,9 +447,7 @@ mod tests {
         assert!(!store.has_path(OWN).await.unwrap());
 
         let nar = single_file_nar(b"own", false);
-        let mut info =
-            LocalNixStore::content_addressed("own", &Sha256::digest(&nar), nar.len() as u64)
-                .unwrap();
+        let mut info = content_addressed("own", &Sha256::digest(&nar), nar.len() as u64).unwrap();
         info.path = store_path(OWN);
         store.import_nar(&info, nar.as_slice()).await.unwrap();
 
@@ -522,8 +521,7 @@ mod tests {
         .await
         .unwrap();
         let nar = single_file_nar(b"own", false);
-        let info = LocalNixStore::content_addressed("own", &Sha256::digest(&nar), nar.len() as u64)
-            .unwrap();
+        let info = content_addressed("own", &Sha256::digest(&nar), nar.len() as u64).unwrap();
         let path = format!("/nix/store/{}", info.path);
 
         store.import_nar(&info, nar.as_slice()).await.unwrap();

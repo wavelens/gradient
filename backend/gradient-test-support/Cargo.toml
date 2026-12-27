@@ -51,7 +51,7 @@ sea-orm             = { workspace = true }
 serde               = { workspace = true }
 serde_json          = { workspace = true }
 tempfile            = { workspace = true }
-tokio               = { workspace = true, features = ["macros", "net", "sync", "time"] }
+tokio               = { workspace = true, features = ["io-util", "macros", "net", "sync", "time"] }
 uuid                = { workspace = true }
 zstd                = { workspace = true }
 
