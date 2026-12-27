@@ -875,34 +875,47 @@ struct WaitingBuild {
     total_needed: RamCpuAmounts,
     short_job_ids: HashSet<String>,
     short_builds_deadline: Instant,
+    unblocked_check_time: Option<Instant>,
     overrun_allowance_left: u32,
 }
 
 impl WaitingBuild {
-    fn extend_short_builds_deadline(
+    fn refresh_short_build_reservation(
         &mut self,
         caps: &WorkerCaps,
-        blocked_by_other_jobs_without_short_builds: bool,
+        blocked: bool,
+        block_by_other_jobs: bool,
         now: Instant,
     ) {
-        let other_programs_use_ram = self.short_job_ids.is_empty()
-            && now >= self.short_builds_deadline + FREE_RAM_REPORT_SETTLE_TIME;
-        let short_build_past_deadline = now >= self.short_builds_deadline
+        let short_builds_deadline_passed = now >= self.short_builds_deadline;
+        let blocked_by_resources_and_short_jobs = blocked && !self.short_job_ids.is_empty();
+        self.unblocked_check_time = (short_builds_deadline_passed
+            && !block_by_other_jobs
+            && !blocked_by_resources_and_short_jobs)
+            .then(|| self.unblocked_check_time.unwrap_or(now));
+        let other_programs_use_ram =
+            blocked && self.unblocked_for(FREE_RAM_REPORT_SETTLE_TIME, now);
+        let short_build_overruns = short_builds_deadline_passed
+            && blocked_by_resources_and_short_jobs
             && caps.job_end_resources.iter().any(|release| {
                 self.short_job_ids.contains(&release.job_id)
                     && release
                         .expected_end
                         .is_none_or(|end| end + SHORT_BUILD_TIME_LIMIT <= now)
             });
-        if blocked_by_other_jobs_without_short_builds || other_programs_use_ram {
+        if block_by_other_jobs || other_programs_use_ram {
             self.short_builds_deadline = now + SHORT_BUILD_TIME_LIMIT;
-        } else if short_build_past_deadline && self.overrun_allowance_left > 0 {
+            self.unblocked_check_time = None;
+        } else if short_build_overruns && self.overrun_allowance_left > 0 {
             self.overrun_allowance_left -= 1;
             self.short_job_ids.clear();
             self.short_builds_deadline = now + SHORT_BUILD_TIME_LIMIT;
-        } else if !self.short_job_ids.is_empty() {
-            self.short_builds_deadline = self.short_builds_deadline.max(now);
         }
+    }
+
+    fn unblocked_for(&self, duration: Duration, now: Instant) -> bool {
+        self.unblocked_check_time
+            .is_some_and(|since| now >= since + duration)
     }
 
     fn remaining_need(
@@ -2122,7 +2135,7 @@ impl JobTracker {
             });
             let now = Instant::now();
             let blocked = sc.refused_by_ram_or_cpu();
-            if blocked {
+            let block_by_other_jobs = blocked && {
                 let caps_without_short_jobs = caps.without_running_jobs(&updated.short_job_ids);
                 let metrics = caps_without_short_jobs.metrics.unwrap_or_default();
                 let missing = updated.remaining_need(&metrics, metrics.ram_unreserved_mb());
@@ -2133,20 +2146,16 @@ impl JobTracker {
                     None,
                 )
                 .is_some_and(|(end, _)| end <= updated.short_builds_deadline);
-                let blocked_by_other_jobs_without_short_builds = !enough_resources_by_deadline
+                !enough_resources_by_deadline
                     && score_on(&WorkerContext {
                         rejected_job_ids: alone.rejected_job_ids,
                         ..worker_context_of(Some(worker_id), Some(&caps_without_short_jobs))
                     })
-                    .is_some_and(|sc| sc.refused_by_ram_or_cpu());
-                updated.extend_short_builds_deadline(
-                    caps,
-                    blocked_by_other_jobs_without_short_builds,
-                    now,
-                );
-            }
+                    .is_some_and(|sc| sc.refused_by_ram_or_cpu())
+            };
+            updated.refresh_short_build_reservation(caps, blocked, block_by_other_jobs, now);
             let keeps_waiting =
-                blocked || wins(sc) || now < updated.short_builds_deadline + SHORT_BUILD_TIME_LIMIT;
+                blocked || wins(sc) || !updated.unblocked_for(SHORT_BUILD_TIME_LIMIT, now);
             keeps_waiting.then_some(updated)
         });
         match updated {
@@ -2220,6 +2229,7 @@ impl JobTracker {
             },
             short_job_ids: HashSet::new(),
             short_builds_deadline: Instant::now() + SHORT_BUILD_TIME_LIMIT,
+            unblocked_check_time: None,
             overrun_allowance_left: SHORT_BUILD_OVERRUN_ACCEPT_LIMIT_PER_WAIT,
         })
     }
@@ -6181,7 +6191,9 @@ mod tests {
             }
             self.running.retain(|build| build.end_after_secs > 0.0);
             for waiting in self.tracker.waiting_builds.values_mut() {
-                waiting.short_builds_deadline -= Duration::from_secs_f64(secs);
+                let elapsed = Duration::from_secs_f64(secs);
+                waiting.short_builds_deadline -= elapsed;
+                waiting.unblocked_check_time = waiting.unblocked_check_time.map(|at| at - elapsed);
             }
         }
 
@@ -6600,6 +6612,53 @@ mod tests {
                 100,
             );
         }
+    }
+
+    #[test]
+    fn large_build_starts_after_long_job_with_late_reports() {
+        for run_time_factor in [1.3, 1.5, 2.0] {
+            let mut worker = SimulatedWorker::new(
+                256_000,
+                &[(130_000, None, 3_000.0), (4_000, None, 40_000.0)],
+            );
+            worker.cpu_cores = 16;
+            worker.running[1].cpu_millicores = 1_000;
+            worker.non_job_ram_mb = 4_000;
+            worker.ram_report_interval_secs = 10.0;
+            worker.run_time_factor = run_time_factor;
+            worker.tracker.add_pending(
+                "large".into(),
+                with_cores(build_predicted_ready_for_hour(246_000, Some(900)), 15.0),
+            );
+
+            let run = worker.run_small_builds_each_step(20_000, 5, |_| {
+                with_cores(build_predicted_ready_for_hour(5_000, Some(500)), 15.0)
+            });
+
+            run.assert_large_start_and_gap_limit(
+                &format!("all cores taken, {run_time_factor} times the estimate"),
+                3_000..=3_600,
+                1_020,
+            );
+        }
+    }
+
+    #[test]
+    fn ram_remains_reserved_for_large_build_during_transfer_limit() {
+        let mut worker = SimulatedWorker::new(64_000, &[(45_000, None, 3_000.0)]);
+        worker.cpu_cores = 8;
+        worker.running[0].cpu_millicores = 7_000;
+        worker.large_build_refused_at = |secs| (3_000.0..3_300.0).contains(&secs);
+        worker.tracker.add_pending(
+            "large".into(),
+            with_cores(build_predicted_ready_for_hour(55_000, Some(900)), 7.0),
+        );
+
+        let run = worker.run_small_builds_each_step(20_000, 10, |_| {
+            with_cores(build_predicted_ready_for_hour(5_000, Some(5_000)), 1.0)
+        });
+
+        assert_eq!(run.large_started_after, 3_300);
     }
 
     fn worker_with_waiting_large_build_and_slow_small_builds(
