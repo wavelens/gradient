@@ -19,6 +19,8 @@ use tracing::debug;
 
 const MAX_PACKET_BYTES: usize = 65520;
 const MAX_CAPABILITY_PACKETS: usize = 256;
+const MAX_PACKETS_BEFORE_PACK: usize = 64;
+const MAX_SHALLOW_LINES: usize = 8;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum CommitObjectsToSend {
@@ -156,22 +158,7 @@ fn write_pack_from_fetch_answer(
     stream.write_all(request_body).map_err(to_git_error)?;
     let mut packets = PacketReader::new(stream, RefAdvertisementEnd::NoRefAdvertisementInStream);
 
-    let mut shallow_commits = String::new();
-    loop {
-        match packets.read_packet().map_err(to_git_error)? {
-            Packet::Data(b"packfile\n") => break,
-            Packet::Data(line) => {
-                let line = String::from_utf8_lossy(line);
-                if let Some(commit) = line.strip_prefix("shallow ") {
-                    shallow_commits.push_str(&format!("{}\n", commit.trim_end()));
-                } else if let Some(refusal) = line.strip_prefix("ERR ") {
-                    return Err(git2::Error::from_str(refusal.trim_end()));
-                }
-            }
-            Packet::SectionEnd => {}
-            Packet::Flush => return Err(git2::Error::from_str("The Git server sent no pack.")),
-        }
-    }
+    let shallow_commits = read_shallow_commit_ids(&mut packets)?;
     let objects = repository.odb()?;
     let mut pack = objects.packwriter()?;
     pack.progress(|_| blocking_git_fetch_limit_exceeded_reason_before_connect().is_none());
@@ -189,9 +176,51 @@ fn write_pack_from_fetch_answer(
     }
     pack.commit()?;
     if !shallow_commits.is_empty() {
-        std::fs::write(repository.path().join("shallow"), shallow_commits).map_err(to_git_error)?;
+        let lines: String = shallow_commits
+            .iter()
+            .map(|commit| format!("{commit}\n"))
+            .collect();
+        std::fs::write(repository.path().join("shallow"), lines).map_err(to_git_error)?;
     }
     Ok(())
+}
+
+fn read_shallow_commit_ids<S: Read>(
+    packets: &mut PacketReader<S>,
+) -> Result<Vec<Oid>, git2::Error> {
+    let mut shallow_commits = Vec::new();
+    for _ in 0..MAX_PACKETS_BEFORE_PACK {
+        match packets.read_packet().map_err(to_git_error)? {
+            Packet::Data(b"packfile\n") => return Ok(shallow_commits),
+            Packet::Data(line) => {
+                if let Some(id) = line.strip_prefix(b"shallow ") {
+                    let commit = parse_full_object_id(id.strip_suffix(b"\n").unwrap_or(id))
+                        .filter(|_| shallow_commits.len() < MAX_SHALLOW_LINES)
+                        .ok_or_else(|| {
+                            git2::Error::from_str(
+                                "The Git server sent an invalid or surplus `shallow` line.",
+                            )
+                        })?;
+                    shallow_commits.push(commit);
+                } else if let Some(refusal) = line.strip_prefix(b"ERR ") {
+                    return Err(git2::Error::from_str(
+                        String::from_utf8_lossy(refusal).trim_end(),
+                    ));
+                }
+            }
+            Packet::SectionEnd => {}
+            Packet::Flush => return Err(git2::Error::from_str("The Git server sent no pack.")),
+        }
+    }
+    Err(git2::Error::from_str(
+        "The Git server sent too many lines before the pack.",
+    ))
+}
+
+fn parse_full_object_id(digits: &[u8]) -> Option<Oid> {
+    (digits.len() == 40 && digits.iter().all(u8::is_ascii_hexdigit))
+        .then(|| Oid::from_str(std::str::from_utf8(digits).ok()?).ok())
+        .flatten()
 }
 
 fn to_git_error(error: io::Error) -> git2::Error {

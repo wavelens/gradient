@@ -15,7 +15,7 @@ use crate::git::checkout::{
     FetchedCommitInTemporaryBareRepository, fetch_commit_into_new_bare_temporary_repository,
 };
 use crate::git::commit_info::fetch_commit;
-use git2::Oid;
+use git2::{Oid, Repository};
 use gradient_types::RepositoryUrl;
 use tempfile::TempDir;
 
@@ -67,6 +67,60 @@ fn fetch(
         SubmoduleFetch::Skip,
         &git_operation_credentials_with_admin_allowlist_from_entries(&["127.0.0.0/8"]),
     )
+}
+
+pub(super) fn encode_packet(contents: &[u8]) -> Vec<u8> {
+    [format!("{:04x}", contents.len() + 4).as_bytes(), contents].concat()
+}
+
+pub(super) fn v2_shallow_filter_info_refs() -> Vec<u8> {
+    [
+        encode_packet(b"# service=git-upload-pack\n").as_slice(),
+        b"0000",
+        &encode_packet(b"version 2\n"),
+        &encode_packet(b"fetch=shallow filter\n"),
+        b"0000",
+    ]
+    .concat()
+}
+
+pub(super) fn pack_bytes_for_objects(repository: &Repository, objects: &[Oid]) -> Vec<u8> {
+    let mut builder = repository.packbuilder().unwrap();
+    for object in objects {
+        builder.insert_object(*object, None).unwrap();
+    }
+    let mut pack = git2::Buf::new();
+    builder.write_buf(&mut pack).unwrap();
+    let mut answer = encode_packet(b"packfile\n");
+    for part in pack.chunks(60_000) {
+        answer.extend(encode_packet(&[&[1], part].concat()));
+    }
+    answer.extend(b"0000");
+    answer
+}
+
+fn fetch_commit_with_lines_before_pack(
+    lines: &[Vec<u8>],
+) -> anyhow::Result<FetchedCommitInTemporaryBareRepository> {
+    let served = ServedRepository::with_two_commits();
+    let repository = Repository::open(served.directory.path()).unwrap();
+    let tree = repository.find_commit(served.tip).unwrap().tree().unwrap();
+    let file = tree.get_name("file").unwrap().id();
+    let mut answer: Vec<u8> = lines.iter().flat_map(|line| encode_packet(line)).collect();
+    answer.extend(pack_bytes_for_objects(
+        &repository,
+        &[served.tip, tree.id(), file],
+    ));
+    let server = start_git_http_test_server_with_header_recording(
+        TestGitHttpServerResponse::ServeRefAdvertisementAndUploadPackResponse {
+            advertisement: v2_shallow_filter_info_refs(),
+            upload_pack_response: answer,
+        },
+    );
+    let url = format!("http://127.0.0.1:{}/r.git", server.port)
+        .parse()
+        .unwrap();
+    fetch(&url, served.tip)
 }
 
 fn ref_listings(server: &StartedGitHttpTestServer) -> usize {
@@ -155,4 +209,34 @@ fn message_and_author_of_a_commit_are_read_without_a_download_of_the_files() {
             .iter()
             .any(|body| body.contains("filter tree:0"))
     );
+}
+
+#[test]
+fn shallow_lines_before_pack_are_counted_and_checked() {
+    let correct = format!("shallow {}\n", "a".repeat(40)).into_bytes();
+    let accepted = |lines: Vec<Vec<u8>>| fetch_commit_with_lines_before_pack(&lines).is_ok();
+
+    assert!(accepted(vec![correct.clone()]));
+    assert!(accepted(vec![correct.clone(); 8]));
+
+    assert!(!accepted(vec![correct; 9]));
+    for id in [
+        "a".repeat(41),
+        "a".repeat(39),
+        "g".repeat(40),
+        "a".repeat(60_000),
+    ] {
+        assert!(
+            !accepted(vec![format!("shallow {id}\n").into_bytes()]),
+            "{id:.50}"
+        );
+    }
+}
+
+#[test]
+fn too_many_lines_of_any_kind_before_the_pack_are_refused() {
+    let ignored = [b"ignored ".as_slice(), &[0xff; 65_000]].concat();
+
+    assert!(fetch_commit_with_lines_before_pack(&vec![ignored.clone(); 8]).is_ok());
+    assert!(fetch_commit_with_lines_before_pack(&vec![ignored; 100]).is_err());
 }
