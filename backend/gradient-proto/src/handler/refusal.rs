@@ -99,7 +99,9 @@ fn refusal_for_waiting_request(msg: &ClientMessage, message: String) -> Option<V
         | ClientMessage::VmState { .. }
         | ClientMessage::SshHostKeyObservations { .. }
         | ClientMessage::WorkerLocalStoreBloomFilterChunk { .. }
-        | ClientMessage::ExecMetrics { .. } => return None,
+        | ClientMessage::ExecMetrics { .. }
+        | ClientMessage::SupportedVmKinds { .. }
+        | ClientMessage::AddedWorkers { .. } => return None,
     };
     Some(replies)
 }

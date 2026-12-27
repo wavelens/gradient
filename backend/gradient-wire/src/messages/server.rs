@@ -12,7 +12,7 @@ use crate::types::{
     CachedPath, ClusterAddress, ClusterMembership, ClusterPeer, CompressedNar, CredentialKind,
     CredentialScope, EvalCachePullOutcome, EvalShardOutcome, GitServerSshHostKey,
     GradientCapabilities, GrantTarget, GuestChannelKind, HttpsGitCredential, ImportOutcome,
-    InputOutcome, Job, JobKind, UploadOutcome, WarmGuests,
+    InputOutcome, Job, JobKind, JobTotals, UploadOutcome, WarmGuests, WorkerAnswer,
 };
 
 #[derive(Proto, Debug, Clone, PartialEq)]
@@ -286,6 +286,17 @@ pub enum ServerMessage {
     StopJobAtPhaseEnd {
         job_id: String,
     },
+
+    #[proto(79)]
+    WorkerDecision {
+        answers: Vec<(String, WorkerAnswer)>,
+    },
+
+    #[proto(79)]
+    QueuedAndRunningWork {
+        queued: Vec<(String, JobTotals)>,
+        running: Vec<(String, JobTotals)>,
+    },
 }
 
 impl ServerMessage {
@@ -358,6 +369,8 @@ impl ServerMessage {
             ServerMessage::NarBatch { .. } => "NarBatch",
             ServerMessage::InputsCommitted { .. } => "InputsCommitted",
             ServerMessage::UploadPathResults { .. } => "UploadPathResults",
+            ServerMessage::WorkerDecision { .. } => "WorkerDecision",
+            ServerMessage::QueuedAndRunningWork { .. } => "QueuedAndRunningWork",
         }
     }
 
@@ -366,6 +379,14 @@ impl ServerMessage {
             ServerMessage::Authenticate { .. }
             | ServerMessage::Credential { .. }
             | ServerMessage::GuestChannelData { .. } => true,
+            ServerMessage::WorkerDecision { answers } => answers.iter().any(|(_, answer)| {
+                matches!(
+                    answer,
+                    WorkerAnswer::Accepted {
+                        sign_in_token: Some(_)
+                    }
+                )
+            }),
             ServerMessage::AssignJob {
                 ssh_key,
                 https_git_credentials,

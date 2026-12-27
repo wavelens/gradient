@@ -2030,3 +2030,157 @@ fn output_hashes_round_trip() {
         Err(DecodeError::UnknownVariant { tag: 5, .. })
     ));
 }
+
+fn proxy_client_messages() -> [crate::messages::ClientMessage; 2] {
+    use crate::messages::ClientMessage;
+    use crate::types::{ExecInventory, GradientCapabilities, VmKind, WorkerListEntry};
+
+    [
+        ClientMessage::SupportedVmKinds {
+            kinds: vec![VmKind {
+                architectures: vec!["x86_64-linux".into()],
+                system_features: vec!["kvm".into()],
+                capabilities: GradientCapabilities {
+                    build: true,
+                    exec: true,
+                    ..Default::default()
+                },
+                cores: 8,
+                ram_mb: 16_384,
+                slots: 4,
+                exec: Some(ExecInventory {
+                    labels: vec!["large".into()],
+                    ..Default::default()
+                }),
+            }],
+        },
+        ClientMessage::AddedWorkers {
+            workers: vec![WorkerListEntry {
+                worker_id: "w1".into(),
+                display_name: "vm-1".into(),
+                wants_signin: true,
+            }],
+        },
+    ]
+}
+
+fn proxy_server_messages() -> [crate::messages::ServerMessage; 2] {
+    use crate::messages::ServerMessage;
+    use crate::types::{JobTotals, WorkerAnswer};
+
+    let totals = JobTotals {
+        jobs: 3,
+        exec_jobs: 1,
+        core_seconds: 120,
+        millicores: 4_000,
+        ram_mb: 8_192,
+    };
+
+    [
+        ServerMessage::WorkerDecision {
+            answers: vec![
+                (
+                    "w1".into(),
+                    WorkerAnswer::Accepted {
+                        sign_in_token: Some("token-value".into()),
+                    },
+                ),
+                (
+                    "w2".into(),
+                    WorkerAnswer::Refused {
+                        reason: "limit reached".into(),
+                    },
+                ),
+            ],
+        },
+        ServerMessage::QueuedAndRunningWork {
+            queued: vec![("x86_64-linux".into(), totals)],
+            running: vec![("w1".into(), totals)],
+        },
+    ]
+}
+
+#[test]
+fn proxy_messages_round_trip_at_version_79() {
+    use crate::codec::{from_bytes, to_bytes};
+    use crate::messages::{ClientMessage, JOB_PROXY_WORKERS_TOTALS_SINCE, ServerMessage};
+
+    let since = JOB_PROXY_WORKERS_TOTALS_SINCE;
+    for message in proxy_client_messages() {
+        let bytes = to_bytes(&message, since).unwrap();
+        assert_eq!(from_bytes::<ClientMessage>(bytes, since).unwrap(), message);
+    }
+    for message in proxy_server_messages() {
+        let bytes = to_bytes(&message, since).unwrap();
+        assert_eq!(from_bytes::<ServerMessage>(bytes, since).unwrap(), message);
+    }
+}
+
+#[test]
+fn proxy_messages_are_refused_for_version_78() {
+    use crate::codec::to_bytes;
+    use crate::messages::JOB_PROXY_WORKERS_TOTALS_SINCE;
+
+    let before = JOB_PROXY_WORKERS_TOTALS_SINCE - 1;
+    for message in proxy_client_messages() {
+        assert!(to_bytes(&message, before).is_err(), "{message:?}");
+    }
+    for message in proxy_server_messages() {
+        assert!(to_bytes(&message, before).is_err(), "{message:?}");
+    }
+}
+
+#[test]
+fn debug_output_hides_the_sign_in_token() {
+    use crate::messages::ServerMessage;
+    use crate::session::frame::Redacted;
+    use crate::types::WorkerAnswer;
+
+    let [decision, _] = proxy_server_messages();
+    assert!(!format!("{:?}", Redacted(&decision)).contains("token-value"));
+    assert!(decision.carries_secret());
+
+    let refused = WorkerAnswer::Refused {
+        reason: "limit reached".into(),
+    };
+    let without_token = WorkerAnswer::Accepted {
+        sign_in_token: None,
+    };
+    for answer in [refused, without_token] {
+        let decision = ServerMessage::WorkerDecision {
+            answers: vec![("w1".into(), answer)],
+        };
+        assert!(!decision.carries_secret(), "{decision:?}");
+    }
+}
+
+#[test]
+fn job_totals_sum_saturates() {
+    use crate::types::JobTotals;
+
+    let full = JobTotals {
+        jobs: u32::MAX,
+        core_seconds: u64::MAX,
+        ..Default::default()
+    };
+    let one = JobTotals {
+        jobs: 1,
+        exec_jobs: 1,
+        core_seconds: 1,
+        millicores: 1,
+        ram_mb: 1,
+    };
+
+    let sum: JobTotals = [full, one].into_iter().sum();
+
+    assert_eq!(
+        sum,
+        JobTotals {
+            jobs: u32::MAX,
+            exec_jobs: 1,
+            core_seconds: u64::MAX,
+            millicores: 1,
+            ram_mb: 1,
+        }
+    );
+}

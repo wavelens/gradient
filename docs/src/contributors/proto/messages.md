@@ -49,6 +49,8 @@ The message definitions live in `backend/gradient-wire/src/messages` and cover e
 | `GuestChannelResize` | New terminal size of a guest channel (since 44) | `channel_id`, `cols`, `rows` |
 | `CloseGuestChannel` | Close a guest channel (since 44) | `channel_id` |
 | `GuestChannelTotalOutputBytesRead` | Total output bytes a client has read from a guest channel. The guest can send up to `max_unread_output_bytes` beyond that (since 60). | `channel_id`, `total` |
+| `WorkerDecision` | Server response for each worker the proxy listed, either accepted or refused with a reason (since 79). Accepted workers can obtain a requested single-use sign-in token, except in sessions that the server opened to the proxy. | `answers` |
+| `QueuedAndRunningWork` | Totals of the queued work per architecture and of the running work per worker ID, sent to a proxy (since 79) | `queued`, `running` |
 
 ## Worker -> Server
 
@@ -94,6 +96,8 @@ The message definitions live in `backend/gradient-wire/src/messages` and cover e
 | `EvalShardRequest` | Request for the next shard of a split evaluation. `finished`: the last completed shard. `held`: the shard still in progress (40 onward, `held` is 55 onward). Requests with `finished` set travel on the bulk lane behind the shard's `EvalResult` batches. | `job_id`, `have_source`, `finished`, `held` |
 | `GuestChannelData` | Output bytes of a guest channel, at most 32 KiB (since 44) | `channel_id`, `data` |
 | `CloseGuestChannel` | Close of a guest channel by the worker, with the shell exit code or a refusal text (since 44) | `channel_id`, `exit_code`, `message` |
+| `SupportedVmKinds` | Kinds of VM that a proxy can start (since 79) | `kinds` |
+| `AddedWorkers` | Complete list of the workers of a proxy, one per VM (since 79) | `workers` (`worker_id`, `display_name`, `wants_signin`) |
 
 ## Cache Query Modes
 

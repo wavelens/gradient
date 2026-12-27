@@ -13,8 +13,8 @@ use crate::types::{
     BuildFailureKind, BuildMetrics, BuildProgressPhase, BuildUsageSample, ClusterAddress,
     EvalMessageLevel, EvalProgress, EvalShardSpec, ExecInventory, FinishedShard,
     GitSshHostKeyObservation, GradientCapabilities, InputOutcome, JobKind, JobPhaseSpan,
-    JobUpdateKind, QueryMode, RunningAssignment, UploadMetadata, UploadObject, UploadedNar,
-    VmStateKind, WorkerDiskSpace, WorkerReportAssignment,
+    JobUpdateKind, QueryMode, RunningAssignment, UploadMetadata, UploadObject, UploadedNar, VmKind,
+    VmStateKind, WorkerDiskSpace, WorkerListEntry, WorkerReportAssignment,
 };
 
 #[derive(Proto, Debug, Clone, PartialEq)]
@@ -317,6 +317,16 @@ pub enum ClientMessage {
         request_id: u64,
         nars: Vec<UploadedNar>,
     },
+
+    #[proto(79)]
+    SupportedVmKinds {
+        kinds: Vec<VmKind>,
+    },
+
+    #[proto(79)]
+    AddedWorkers {
+        workers: Vec<WorkerListEntry>,
+    },
 }
 
 impl ClientMessage {
@@ -398,6 +408,8 @@ impl ClientMessage {
             ClientMessage::ExecMetrics { .. } => "ExecMetrics",
             ClientMessage::NarBatchRequest { .. } => "NarBatchRequest",
             ClientMessage::UploadOutputs { .. } => "UploadOutputs",
+            ClientMessage::SupportedVmKinds { .. } => "SupportedVmKinds",
+            ClientMessage::AddedWorkers { .. } => "AddedWorkers",
         }
     }
 

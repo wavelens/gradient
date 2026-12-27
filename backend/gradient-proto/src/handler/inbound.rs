@@ -568,7 +568,9 @@ impl<'a> InboundContext<'a> {
         match msg {
             unexpected @ (ClientMessage::InitConnection { .. }
             | ClientMessage::ReauthRequest
-            | ClientMessage::AuthResponse { .. }) => {
+            | ClientMessage::AuthResponse { .. }
+            | ClientMessage::SupportedVmKinds { .. }
+            | ClientMessage::AddedWorkers { .. }) => {
                 send_error(
                     self.writer,
                     400,
