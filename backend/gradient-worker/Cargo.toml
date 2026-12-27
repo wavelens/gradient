@@ -82,6 +82,7 @@ xz2                   = { workspace = true }
 zstd                  = { workspace = true }
 
 [dev-dependencies]
+gradient-daemon       = { workspace = true, features = ["mock"] }
 gradient-test-support = { workspace = true }
 gradient-types        = { workspace = true, features = ["test-functions"] }
 gradient-util         = { workspace = true, features = ["test-functions"] }

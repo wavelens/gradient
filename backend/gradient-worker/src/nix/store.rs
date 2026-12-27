@@ -562,6 +562,8 @@ impl PathMetaSource for LocalNixStore {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use gradient_daemon::mock::MockBackend;
+    use gradient_daemon::mock::nar::{NarFile, encode};
     use harmonia_protocol::daemon::{
         DaemonResult, DaemonStore, FutureResultExt as _, HandshakeDaemonStore, ResultLog,
         ResultLogExt as _, TrustLevel,
@@ -650,6 +652,90 @@ pub(crate) mod tests {
                 Ok(Some(info.info))
             }
             .empty_logs()
+        }
+    }
+
+    async fn start_mock_daemon_with_store(
+        directory: &std::path::Path,
+    ) -> (
+        Arc<MockBackend>,
+        LocalNixStore,
+        tokio::task::JoinSet<Result<()>>,
+    ) {
+        let config = serde_json::json!({
+            "worker": "worker",
+            "timing": {
+                "seed": 1,
+                "scale": 1.0,
+                "buildMs": { "dist": "fixed", "ms": 0 },
+                "chunkMs": { "dist": "fixed", "ms": 0 },
+                "chunkBytes": 65536,
+            },
+            "derivations": {},
+        });
+        let config = serde_json::from_value(config).unwrap();
+        let backend = MockBackend::new(config, directory.join("store"), None, None)
+            .await
+            .unwrap();
+        let socket = directory.join("daemon.sock");
+        let listener = gradient_daemon::server::bind(&socket).await.unwrap();
+        let mut server = tokio::task::JoinSet::new();
+        server.spawn(gradient_daemon::server::serve(backend.clone(), listener));
+        let store = LocalNixStore::connect_at(socket.to_str().unwrap(), 1).unwrap();
+        (backend, store, server)
+    }
+
+    fn known_tree_nar_bytes() -> Vec<u8> {
+        let file = |contents: &str, executable| NarFile {
+            contents: contents.into(),
+            executable,
+        };
+        encode(&BTreeMap::from([
+            ("bin/run".to_owned(), file("#!/bin/sh\n", true)),
+            (
+                "flake.nix".to_owned(),
+                file("{ outputs = _: { }; }\n", false),
+            ),
+        ]))
+        .to_vec()
+    }
+
+    #[tokio::test]
+    async fn add_nar_matches_nix_store_path() {
+        let directory = tempfile::tempdir().unwrap();
+        let (backend, store, _server) = start_mock_daemon_with_store(directory.path()).await;
+
+        let path = store
+            .add_nar(
+                "source",
+                Box::new(std::io::Cursor::new(known_tree_nar_bytes())),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(path, "/nix/store/dd1j5yh4hhvmx5dvas3823w9di6x9iz9-source");
+        assert!(store.has_path(&path).await.unwrap());
+        assert_eq!(backend.0.store.all_valid_paths().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn add_cut_off_nar_fails_without_new_path() {
+        let directory = tempfile::tempdir().unwrap();
+        let (backend, store, _server) = start_mock_daemon_with_store(directory.path()).await;
+        let nar = known_tree_nar_bytes();
+        let half = nar[..nar.len() / 2].to_vec();
+        let lost_connection = tokio_util::io::StreamReader::new(stream::iter([
+            Ok(bytes::Bytes::from(half.clone())),
+            Err(std::io::Error::from(std::io::ErrorKind::ConnectionReset)),
+        ]));
+        let readers: [NarStream; 2] = [
+            Box::new(std::io::Cursor::new(half)),
+            Box::new(lost_connection),
+        ];
+
+        for cut_off in readers {
+            assert!(store.add_nar("source", cut_off).await.is_err());
+            assert!(backend.0.store.all_valid_paths().unwrap().is_empty());
         }
     }
 
