@@ -74,6 +74,13 @@ describe('SegmentedBarComponent', () => {
     expect(minWidth()).toBe('');
   });
 
+  it('draws a progress ratio at its exact width', () => {
+    fixture.componentRef.setInput('segments', ratioSegments(1, 200));
+    fixture.detectChanges();
+    const done = fixture.nativeElement.querySelector('.seg-building') as HTMLElement;
+    expect([done.style.width, done.style.minWidth]).toEqual(['0.5%', '']);
+  });
+
   it('renders a single full green segment when work finished entirely via substitution', () => {
     fixture.componentRef.setInput('counts', counts({ substituted: 100 }));
     fixture.detectChanges();

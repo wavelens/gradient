@@ -41,7 +41,7 @@ function countSegments(counts: BuildStatusCounts, buildingDependencies: number):
     <span class="segbar" [class.segbar--build-status-counts]="!segments()" (mouseleave)="tip.set(null)">
       @for (s of shown(); track s.tone) {
         <i class="seg seg-{{ s.tone }}" [class.seg-pulsing]="onScreen() && s.tone === 'building' && s.pct > 0"
-           [style.width.%]="s.pct" [style.min-width.px]="s.tone === 'building' && s.pct > 0 ? minBuildingPx : null"
+           [style.width.%]="s.pct" [style.min-width.px]="!segments() && s.tone === 'building' && s.pct > 0 ? minBuildingPx : null"
            (mouseenter)="showTip($event, s.label)"></i>
       } @empty {
         <i class="seg seg-empty"></i>
