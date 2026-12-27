@@ -255,7 +255,7 @@ impl Actor for SessionActor {
         let nar_cfg = &handles.db.config.nar;
         let send_chunk_timeout = Duration::from_secs(nar_cfg.send_chunk_timeout_secs.get());
         let max_serves = nar_cfg.max_concurrent_serves.get();
-        let (reader, writer) = socket.split(send_chunk_timeout, None, &handles.db.shutdown);
+        let (reader, writer, _) = socket.split(send_chunk_timeout, None, &handles.db.shutdown);
         let tap = Arc::new(super::tap::ProtoTap {
             bus: handles.db.events.clone(),
             worker_id: peer_id.clone(),
@@ -1661,7 +1661,7 @@ pub(in crate::handler) mod tests {
     async fn the_reader_stamps_liveness_on_receipt() {
         let (socket, mut client) = connected_pair().await;
         let state = test_state(empty_db());
-        let (reader, _writer) = socket.split(Duration::from_secs(5), None, &state.shutdown);
+        let (reader, _writer, _) = socket.split(Duration::from_secs(5), None, &state.shutdown);
         let (session, join) = Actor::spawn(None, DecliningSession, ()).await.unwrap();
         let last_seen = Arc::new(ArcSwap::from_pointee(AtomicI64::new(0)));
 
@@ -1692,7 +1692,7 @@ pub(in crate::handler) mod tests {
     async fn the_reader_keeps_stamping_while_a_frame_is_in_flight() {
         let (socket, mut client) = connected_pair().await;
         let state = test_state(empty_db());
-        let (reader, _writer) = socket.split(Duration::from_secs(5), None, &state.shutdown);
+        let (reader, _writer, _) = socket.split(Duration::from_secs(5), None, &state.shutdown);
         let received = Arc::new(Notify::new());
         let (session, join) = Actor::spawn(None, HoldingSession, Arc::clone(&received))
             .await
@@ -1732,7 +1732,7 @@ pub(in crate::handler) mod tests {
     async fn a_cache_query_is_served_while_an_earlier_frame_is_held() {
         let (socket, mut client) = connected_pair().await;
         let state = test_state(empty_db());
-        let (reader, _writer) = socket.split(Duration::from_secs(5), None, &state.shutdown);
+        let (reader, _writer, _) = socket.split(Duration::from_secs(5), None, &state.shutdown);
         let received = Arc::new(Notify::new());
         let (session, join) = Actor::spawn(None, HoldingSession, Arc::clone(&received))
             .await
@@ -1787,7 +1787,7 @@ pub(in crate::handler) mod tests {
     async fn a_cache_query_behind_hundreds_of_unanswered_log_chunks_is_served() {
         let (socket, mut client) = connected_pair().await;
         let state = test_state(empty_db());
-        let (reader, _writer) = socket.split(Duration::from_secs(5), None, &state.shutdown);
+        let (reader, _writer, _) = socket.split(Duration::from_secs(5), None, &state.shutdown);
         let (catch_up, graph_caught_up) = tokio::sync::watch::channel(false);
         let (session, join) = Actor::spawn(None, BacklogSession, graph_caught_up)
             .await

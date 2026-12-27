@@ -68,6 +68,8 @@ const WRITE_BATCH: usize = 32;
 
 const BULK_BATCH_BYTES: usize = 256 * 1024;
 
+const CONTROL_BATCH_BYTES: usize = SAFE_INFLIGHT_MESSAGE_SIZE;
+
 pub trait WireMessage: Proto + std::fmt::Debug + Send + 'static {
     fn variant_name(&self) -> &'static str;
 
@@ -119,6 +121,39 @@ fn encode<M: WireMessage>(msg: &M, version: u16) -> Result<Bytes, SendError> {
         return Err(error);
     }
     Ok(bytes)
+}
+
+pub struct EncodedFrame<M> {
+    bytes: Bytes,
+    bulk: bool,
+    _direction: PhantomData<M>,
+}
+
+impl<M> EncodedFrame<M> {
+    pub fn byte_len(&self) -> usize {
+        self.bytes.len()
+    }
+
+    pub fn attach(self, drop_after_write: impl Send + 'static) -> Self {
+        Self {
+            bytes: Bytes::from_owner(BytesWithValue {
+                bytes: self.bytes,
+                _value: drop_after_write,
+            }),
+            ..self
+        }
+    }
+}
+
+struct BytesWithValue<T> {
+    bytes: Bytes,
+    _value: T,
+}
+
+impl<T> AsRef<[u8]> for BytesWithValue<T> {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
+    }
 }
 
 impl WireMessage for ClientMessage {
@@ -427,9 +462,9 @@ impl ProtoSocket {
         send_chunk_timeout: Duration,
         outgoing_frame_accept_timeout: Option<Duration>,
         shutdown: &Shutdown,
-    ) -> (ProtoReader, ProtoWriter) {
+    ) -> (ProtoReader, ProtoWriter, JoinHandle<()>) {
         self.split_typed(send_chunk_timeout, outgoing_frame_accept_timeout, |task| {
-            shutdown.spawn(task);
+            shutdown.spawn(task)
         })
     }
 
@@ -441,23 +476,15 @@ impl ProtoSocket {
         self,
         send_chunk_timeout: Duration,
     ) -> (ServerReader, ClientWriter, JoinHandle<()>) {
-        let mut writer_task = None;
-        let (reader, writer) = self.split_typed(send_chunk_timeout, None, |task| {
-            writer_task = Some(tokio::spawn(task));
-        });
-        (
-            reader,
-            writer,
-            writer_task.expect("split_typed always spawns the writer task"),
-        )
+        self.split_typed(send_chunk_timeout, None, |task| tokio::spawn(task))
     }
 
     fn split_typed<In: WireMessage, Out: WireMessage>(
         self,
         send_chunk_timeout: Duration,
         outgoing_frame_accept_timeout: Option<Duration>,
-        spawn: impl FnOnce(WriterTask),
-    ) -> (MsgReader<In>, MsgWriter<Out>) {
+        spawn: impl FnOnce(WriterTask) -> JoinHandle<()>,
+    ) -> (MsgReader<In>, MsgWriter<Out>, JoinHandle<()>) {
         let version = self
             .version()
             .expect("the handshake agreed a protocol version before the split");
@@ -473,26 +500,26 @@ impl ProtoSocket {
             _direction: PhantomData,
         };
         let lanes = WriterLanes::new(control_rx, bulk_rx);
-        let inner = match self.transport {
+        let (inner, writer_task) = match self.transport {
             Transport::Axum(ws) => {
                 let (sink, stream) = (*ws).split();
-                spawn(Box::pin(write_frame_batches_to_sink(
+                let writer_task = spawn(Box::pin(write_frame_batches_to_sink(
                     lanes,
                     sink,
                     AxumMessage::Binary,
                     outgoing_frame_accept_timeout,
                 )));
-                ReaderInner::Axum(stream)
+                (ReaderInner::Axum(stream), writer_task)
             }
             Transport::Tungstenite(ws) => {
                 let (sink, stream) = (*ws).split();
-                spawn(Box::pin(write_frame_batches_to_sink(
+                let writer_task = spawn(Box::pin(write_frame_batches_to_sink(
                     lanes,
                     sink,
                     TungsteniteMessage::Binary,
                     outgoing_frame_accept_timeout,
                 )));
-                ReaderInner::Tungstenite(stream)
+                (ReaderInner::Tungstenite(stream), writer_task)
             }
         };
         (
@@ -502,6 +529,7 @@ impl ProtoSocket {
                 observer: None,
             },
             writer,
+            writer_task,
         )
     }
 }
@@ -639,14 +667,26 @@ impl<M> MsgWriter<M> {
 }
 
 impl<M: WireMessage> MsgWriter<M> {
-    pub async fn send_msg(&self, msg: &M) -> Result<(), SendError> {
+    pub fn encode(&self, msg: &M) -> Result<EncodedFrame<M>, SendError> {
         let bytes = encode(msg, self.version)?;
         trace!(msg = ?Redacted(msg), bytes = bytes.len(), "send message");
         if let Some(observer) = &self.observer {
             observer.observe(msg, bytes.len());
         }
 
-        let bulk = msg.is_bulk();
+        Ok(EncodedFrame {
+            bytes,
+            bulk: msg.is_bulk(),
+            _direction: PhantomData,
+        })
+    }
+
+    pub async fn send_msg(&self, msg: &M) -> Result<(), SendError> {
+        self.send_encoded(self.encode(msg)?).await
+    }
+
+    pub async fn send_encoded(&self, frame: EncodedFrame<M>) -> Result<(), SendError> {
+        let EncodedFrame { bytes, bulk, .. } = frame;
         let lane = if bulk { &self.tx } else { &self.control_tx };
         let lane_name = if bulk { "bulk" } else { "control" };
 
@@ -770,7 +810,7 @@ impl WriterLanes {
 
 fn batch_full(lane: Lane, count: usize, bytes: usize) -> bool {
     match lane {
-        Lane::Control => count >= WRITE_BATCH,
+        Lane::Control => count >= WRITE_BATCH || bytes >= CONTROL_BATCH_BYTES,
         Lane::Bulk => count >= WRITE_BATCH || bytes >= BULK_BATCH_BYTES,
     }
 }
@@ -821,10 +861,12 @@ async fn write_frame_batch_to_sink_and_flush<S, T>(
 where
     S: Sink<T> + Unpin,
 {
-    for bytes in batch.drain(..) {
+    for bytes in batch.iter().cloned() {
         sink.feed(frame(bytes)).await?;
     }
-    sink.flush().await
+    sink.flush().await?;
+    batch.clear();
+    Ok(())
 }
 
 /// The deadline can grow with batch size, so peers that read at least one 512 KiB chunk per send timeout can keep the connection.
@@ -917,6 +959,27 @@ mod tests {
         bulk_tx.send(bulk(BULK_CHUNK_SIZE)).await.unwrap();
 
         let mut batch = Vec::new();
+        assert!(lanes.next_batch(&mut batch).await);
+        assert_eq!(batch.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_control_batch_stops_at_the_byte_cap() {
+        let (control_tx, control_rx) = mpsc::channel::<Bytes>(CONTROL_QUEUE_DEPTH);
+        let (_bulk_tx, bulk_rx) = mpsc::channel::<Bytes>(WRITER_QUEUE_DEPTH);
+        let mut lanes = WriterLanes::new(control_rx, bulk_rx);
+        for _ in 0..3 {
+            control_tx
+                .send(bulk(CONTROL_BATCH_BYTES / 2 + 1))
+                .await
+                .unwrap();
+        }
+
+        let mut batch = Vec::new();
+        assert!(lanes.next_batch(&mut batch).await);
+        assert_eq!(batch.len(), 2);
+
+        batch.clear();
         assert!(lanes.next_batch(&mut batch).await);
         assert_eq!(batch.len(), 1);
     }
@@ -1279,8 +1342,10 @@ mod tests {
 #[cfg(test)]
 mod writer_tests {
     use super::*;
+    use std::convert::Infallible;
     use std::time::Duration;
-    use tokio::sync::mpsc;
+    use tokio::sync::{Semaphore, mpsc};
+    use tokio::task::JoinSet;
 
     fn unwired_writer(
         capacity: usize,
@@ -1381,6 +1446,144 @@ mod writer_tests {
         writer.send_msg(&msg).await.expect("queue had room");
         let bytes = control_rx.try_recv().expect("byte buffer enqueued");
         assert!(!bytes.is_empty(), "serialised message should be non-empty");
+    }
+
+    fn control_message_at_least_bytes(bytes: usize) -> ServerMessage {
+        ServerMessage::Error {
+            code: 400,
+            message: "x".repeat(bytes),
+        }
+    }
+
+    async fn send_frames_with_permits(writer: &ProtoWriter, count: usize) -> Arc<Semaphore> {
+        let permits = Arc::new(Semaphore::new(count));
+        for _ in 0..count {
+            let permit = Arc::clone(&permits).try_acquire_owned().unwrap();
+            let frame = writer.encode(&control_message_at_least_bytes(1)).unwrap();
+            writer.send_encoded(frame.attach(permit)).await.unwrap();
+        }
+        permits
+    }
+
+    #[tokio::test]
+    async fn an_attached_value_does_not_change_the_sent_bytes() {
+        let (writer, mut control_rx, mut bulk_rx) = unwired_writer(2, Duration::from_secs(5));
+        for (msg, rx) in [
+            (control_message_at_least_bytes(8), &mut control_rx),
+            (bulk_message(), &mut bulk_rx),
+        ] {
+            writer.send_msg(&msg).await.unwrap();
+            let frame = writer.encode(&msg).unwrap();
+            writer.send_encoded(frame.attach([1u8; 4])).await.unwrap();
+            assert_eq!(rx.try_recv().unwrap(), rx.try_recv().unwrap());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn attached_values_are_held_until_their_batch_was_flushed() {
+        let (writer, control_rx, bulk_rx) = unwired_writer(8, Duration::from_secs(5));
+        let accepted = Arc::new(Semaphore::new(0));
+        let sink_that_copies_frames = Box::pin(futures::sink::unfold(
+            Arc::clone(&accepted),
+            |accepted, frame: Bytes| {
+                drop(frame);
+                async move {
+                    accepted.acquire().await.unwrap().forget();
+                    Ok::<_, Infallible>(accepted)
+                }
+            },
+        ));
+        let permits = Arc::new(Semaphore::new(3));
+        for bytes in [CONTROL_BATCH_BYTES, 1, 1] {
+            let permit = Arc::clone(&permits).try_acquire_owned().unwrap();
+            let frame = writer
+                .encode(&control_message_at_least_bytes(bytes))
+                .unwrap();
+            writer.send_encoded(frame.attach(permit)).await.unwrap();
+        }
+        let mut writer_task = JoinSet::new();
+        writer_task.spawn(write_frame_batches_to_sink(
+            WriterLanes::new(control_rx, bulk_rx),
+            sink_that_copies_frames,
+            std::convert::identity,
+            None,
+        ));
+
+        for free_permits in [0, 1, 1, 3] {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            assert_eq!(permits.available_permits(), free_permits);
+            accepted.add_permits(1);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn attached_values_are_freed_when_the_writer_task_ends() {
+        const FRAMES: usize = WRITE_BATCH + 8;
+        let never_accepts = || {
+            Box::pin(futures::sink::unfold((), |(), _: Bytes| {
+                std::future::pending::<Result<(), Infallible>>()
+            }))
+        };
+        let fails = Box::pin(futures::sink::unfold((), |(), _: Bytes| async {
+            Err::<(), _>("connection reset")
+        }));
+        let mut writer_task = JoinSet::new();
+
+        let (writer, control_rx, bulk_rx) = unwired_writer(FRAMES, Duration::from_secs(5));
+        let permits = send_frames_with_permits(&writer, FRAMES).await;
+        writer_task.spawn(write_frame_batches_to_sink(
+            WriterLanes::new(control_rx, bulk_rx),
+            fails,
+            std::convert::identity,
+            None,
+        ));
+        writer_task.join_next().await.unwrap().unwrap();
+        assert_eq!(permits.available_permits(), FRAMES, "sink error");
+
+        let (writer, control_rx, bulk_rx) = unwired_writer(FRAMES, Duration::from_secs(5));
+        let permits = send_frames_with_permits(&writer, FRAMES).await;
+        writer_task.spawn(write_frame_batches_to_sink(
+            WriterLanes::new(control_rx, bulk_rx),
+            never_accepts(),
+            std::convert::identity,
+            Some(Duration::from_secs(30)),
+        ));
+        tokio::time::sleep(Duration::from_secs(29)).await;
+        assert_eq!(permits.available_permits(), 0);
+        writer_task.join_next().await.unwrap().unwrap();
+        assert_eq!(permits.available_permits(), FRAMES, "deadline");
+
+        let (writer, control_rx, bulk_rx) = unwired_writer(FRAMES, Duration::from_secs(5));
+        let permits = send_frames_with_permits(&writer, FRAMES).await;
+        writer_task.spawn(write_frame_batches_to_sink(
+            WriterLanes::new(control_rx, bulk_rx),
+            never_accepts(),
+            std::convert::identity,
+            None,
+        ));
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        assert_eq!(permits.available_permits(), 0);
+        writer_task.shutdown().await;
+        assert_eq!(permits.available_permits(), FRAMES, "aborted task");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_refused_frame_frees_its_attached_value() {
+        let (writer, control_rx, _bulk_rx) = unwired_writer(1, Duration::from_secs(5));
+        let _queued = send_frames_with_permits(&writer, 1).await;
+        let permits = Arc::new(Semaphore::new(1));
+        let frame = || {
+            let permit = Arc::clone(&permits).try_acquire_owned().unwrap();
+            let frame = writer.encode(&control_message_at_least_bytes(1)).unwrap();
+            frame.attach(permit)
+        };
+
+        assert_eq!(writer.send_encoded(frame()).await, Err(SendError::Stalled));
+        assert_eq!(permits.available_permits(), 1);
+
+        drop(control_rx);
+        assert_eq!(writer.send_encoded(frame()).await, Err(SendError::Closed));
+        assert_eq!(permits.available_permits(), 1);
     }
 }
 
@@ -1518,10 +1721,9 @@ mod agreement_tests {
             server.send_msg(&ServerMessage::Draining).await,
             Err(SendError::Closed)
         );
-        assert_eq!(
-            server.refusal(),
-            Some("no shared protocol version: ours 67..=78, peer 66..=66")
-        );
+        let newest = PROTO_VERSIONS.end();
+        let expected = format!("no shared protocol version: ours 67..={newest}, peer 66..=66");
+        assert_eq!(server.refusal(), Some(expected.as_str()));
     }
 
     async fn close_frame(

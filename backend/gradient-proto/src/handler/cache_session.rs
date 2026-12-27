@@ -329,7 +329,7 @@ pub async fn handle_cache_socket(
 
     let send_chunk_timeout =
         Duration::from_secs(handles.db.config.nar.send_chunk_timeout_secs.get());
-    let (reader, writer) = socket.split(
+    let (reader, writer, _) = socket.split(
         send_chunk_timeout,
         Some(send_chunk_timeout),
         &handles.db.shutdown,
@@ -521,7 +521,7 @@ mod tests {
         let (socket, client) = crate::handler::session_actor::tests::connected_pair().await;
         let state = gradient_test_support::state::TestState::new().build();
         let handles = SessionHandles::from_state(&state);
-        let (reader, writer) = socket.split(
+        let (reader, writer, _) = socket.split(
             Duration::from_secs(5),
             Some(Duration::from_secs(5)),
             &handles.db.shutdown,
@@ -564,7 +564,7 @@ mod tests {
         let (socket, _client) = crate::handler::session_actor::tests::connected_pair().await;
         let state = gradient_test_support::state::TestState::new().build();
         let handles = SessionHandles::from_state(&state);
-        let (reader, _socket_writer) =
+        let (reader, _socket_writer, _) =
             socket.split(Duration::from_secs(5), None, &handles.db.shutdown);
         let (writer, writer_task_queue) = ProtoWriter::spy(Duration::from_secs(5));
         let session = CacheSession::new(handles, writer, CacheId::nil());

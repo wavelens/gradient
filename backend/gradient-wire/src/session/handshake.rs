@@ -726,10 +726,9 @@ mod tests {
 
         let ((), (failed, refusal)) = tokio::join!(server, worker);
         assert!(failed);
-        assert_eq!(
-            refusal.as_deref(),
-            Some("no shared protocol version: ours 67..=78, peer 66..=66")
-        );
+        let newest = crate::PROTO_VERSIONS.end();
+        let expected = format!("no shared protocol version: ours 67..={newest}, peer 66..=66");
+        assert_eq!(refusal, Some(expected));
     }
 
     #[tokio::test]
