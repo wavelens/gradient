@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use gradient_wire::types::{BuildStage, JobKind};
 
+use crate::ExpectedRamReturn;
 use crate::worker_state::{AssignedJob, stage_reserves_cpu_cores};
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -195,6 +196,18 @@ impl JobsWithTotals {
         self.totals.ram_reserved_unused_mb
     }
 
+    pub fn reserved_ram_releases(&self) -> Vec<ExpectedRamReturn> {
+        self.jobs
+            .iter()
+            .map(|(job_id, job)| ExpectedRamReturn {
+                job_id: job_id.clone(),
+                ram_mb: job.reserved_ram_mb.max(job.live_ram_mb()),
+                expected_end: job.expected_end,
+            })
+            .filter(|release| release.ram_mb > 0)
+            .collect()
+    }
+
     pub fn in_stage(&self, stage: BuildStage) -> u32 {
         clamp_u32(match stage {
             BuildStage::Prefetch => self.totals.prefetching,
@@ -207,12 +220,12 @@ impl JobsWithTotals {
         usize::try_from(self.totals.waiting_for_input).unwrap_or(usize::MAX)
     }
 
-    pub fn next_build_to_finish(&self, now: Instant) -> Option<(Duration, &AssignedJob)> {
+    pub fn next_build_to_finish(&self, now: Instant) -> Option<(Duration, &str, &AssignedJob)> {
         let (end, job_id) = self
             .jobs_by_expected_end
             .range((now, String::new())..)
             .next()?;
-        Some((end.duration_since(now), self.jobs.get(job_id)?))
+        Some((end.duration_since(now), job_id, self.jobs.get(job_id)?))
     }
 }
 
@@ -280,6 +293,37 @@ mod tests {
     }
 
     #[test]
+    fn reserved_ram_jobs_use_max_ram_and_expected_end() {
+        let now = Instant::now();
+        let mut jobs = JobsWithTotals::default();
+        let (reserved, observed) = (build(3, now), build(7, now));
+        for (job_id, job) in [("reserved", &reserved), ("observed", &observed)] {
+            jobs.insert(job_id.to_owned(), job.clone());
+        }
+        jobs.update_job("observed", |job| job.observed_ram_mb = 900);
+        jobs.insert("without-ram".to_owned(), build(0, now));
+
+        let mut releases = jobs.reserved_ram_releases();
+        releases.sort_by_key(|release| release.ram_mb);
+
+        assert_eq!(
+            releases,
+            [
+                ExpectedRamReturn {
+                    job_id: "reserved".into(),
+                    ram_mb: 300,
+                    expected_end: reserved.expected_end,
+                },
+                ExpectedRamReturn {
+                    job_id: "observed".into(),
+                    ram_mb: 900,
+                    expected_end: observed.expected_end,
+                },
+            ]
+        );
+    }
+
+    #[test]
     fn totals_match_a_recount_after_inserts_changes_and_removals() {
         let now = Instant::now();
         let mut jobs = JobsWithTotals::default();
@@ -301,7 +345,7 @@ mod tests {
 
         assert_eq!(jobs.totals, recount(&jobs));
         assert_eq!(
-            jobs.next_build_to_finish(now).map(|(until, _)| until),
+            jobs.next_build_to_finish(now).map(|(until, ..)| until),
             next_build_by_scan(&jobs, now)
         );
     }

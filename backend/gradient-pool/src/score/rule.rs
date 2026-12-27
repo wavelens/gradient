@@ -10,7 +10,7 @@ use std::sync::LazyLock;
 use crate::estimate::{
     BuildEstimate, BuildResourceTimeline, CapacityCheck, CoreChoice, NO_ESTIMATE, choose_cores,
 };
-use crate::score::context::{InstanceContext, RamNeed, ScoredJob, WorkerMetricsView};
+use crate::score::context::{InstanceContext, RamFit, RamNeed, ScoredJob, WorkerMetricsView};
 use crate::score::rules::estimated_time::TimeEstimate;
 
 static DEFAULT_JOB: LazyLock<ScoredJob<'static>> = LazyLock::new(|| {
@@ -124,6 +124,44 @@ pub struct CandidateEstimate {
 
 impl CandidateEstimate {
     pub fn new(
+        job: &JobContext<'_>,
+        worker: &WorkerContext<'_>,
+        instance: &InstanceContext,
+    ) -> Self {
+        let estimate = Self::estimate_with_available_ram(job, worker, instance);
+        let waits_for_ram = estimate
+            .core_choice
+            .as_ref()
+            .is_some_and(|choice| choice.fit == RamFit::FitsOnceRamIsReleased);
+        worker
+            .metrics
+            .filter(|_| waits_for_ram)
+            .and_then(|metrics| Self::estimate_with_reused_ram(job, worker, instance, metrics))
+            .unwrap_or(estimate)
+    }
+
+    fn estimate_with_reused_ram(
+        job: &JobContext<'_>,
+        worker: &WorkerContext<'_>,
+        instance: &InstanceContext,
+        metrics: WorkerMetricsView,
+    ) -> Option<Self> {
+        let free_seconds = metrics.waiting_build_ram_free_seconds?;
+        let worker = WorkerContext {
+            metrics: Some(WorkerMetricsView {
+                ram_reserved_for_waiting_build_mb: 0,
+                ..metrics
+            }),
+            ..*worker
+        };
+        let estimate = Self::estimate_with_available_ram(job, &worker, instance);
+        let choice = estimate.core_choice.as_ref()?;
+        job.build_estimate().build_ms(choice.cores)?;
+        let ends_in_time = estimate.time.known_total_secs()? <= free_seconds;
+        (choice.fit == RamFit::Fits && ends_in_time).then_some(estimate)
+    }
+
+    fn estimate_with_available_ram(
         job: &JobContext<'_>,
         worker: &WorkerContext<'_>,
         instance: &InstanceContext,

@@ -4,6 +4,8 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+use std::time::Instant;
+
 use gradient_types::ids::ProjectId;
 
 use gradient_wire::types::{
@@ -82,6 +84,13 @@ impl DeviceCount {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExpectedRamReturn {
+    pub job_id: String,
+    pub ram_mb: u64,
+    pub expected_end: Option<Instant>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct WorkerCaps {
     pub architectures: Vec<String>,
@@ -96,6 +105,7 @@ pub struct WorkerCaps {
     pub proxy_worker_id: Option<String>,
     pub manages_workers: bool,
     pub running_build_phases: Vec<crate::estimate::BuildResourceTimeline>,
+    pub job_ram_releases: Vec<ExpectedRamReturn>,
 }
 
 impl WorkerCaps {

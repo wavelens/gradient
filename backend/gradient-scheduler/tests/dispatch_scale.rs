@@ -543,6 +543,7 @@ fn build_worker_caps_with_metrics(architecture: &str) -> WorkerCaps {
             ram_reserved_mb: 16_000,
             ram_reserved_unused_mb: None,
             ram_reserved_for_waiting_build_mb: 0,
+            waiting_build_ram_free_seconds: None,
         }),
         ..build_worker_caps_for_arch(architecture)
     }

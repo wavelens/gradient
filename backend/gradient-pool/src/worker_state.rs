@@ -183,7 +183,7 @@ impl WorkerShared {
         })
     }
 
-    pub fn next_build_to_finish(&self, now: Instant) -> Option<(Duration, &AssignedJob)> {
+    pub fn next_build_to_finish(&self, now: Instant) -> Option<(Duration, &str, &AssignedJob)> {
         self.assigned_jobs.next_build_to_finish(now)
     }
 

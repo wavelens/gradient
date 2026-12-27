@@ -99,7 +99,7 @@ The sections for each release cover only the work that admins do after an upgrad
 - **Secrets during a database outage:** Jobs go back to the queue when the server cannot read their secrets from the database. Earlier versions marked these jobs as failed.
 - **Run again after lost workers:** Only the current run can now count toward the limit of 10 consecutive worker losses. Attempts before **Run again** don't count.
 - **Continue file after Run again:** The continue file of a new run can now replace the file of an earlier run. Earlier versions ignored the new file.
-- **Memory for a waiting build:** Workers now keep memory free for a waiting build in more cases. Large builds can start sooner on busy workers.
+- **Memory for a waiting build:** Workers now keep memory free for a waiting build in more cases. Large builds can start sooner on busy workers. Small builds can use that memory when they look likely to finish before a large build starts.
 
 ### Virtual Machines of Exec Jobs
 

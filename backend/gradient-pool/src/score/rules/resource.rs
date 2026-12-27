@@ -109,7 +109,7 @@ impl ScoreRule for ResourceSaturationRule {
     }
 
     fn description(&self) -> &'static str {
-        "Strong penalties apply to an actual build on a worker with saturated CPU or RAM. Each build can keep the maximum core count where predicted peak RAM can fit in total RAM of workers available to the project. Each step down can cut core count by a third, down to 1. Available RAM on a worker is free RAM minus RAM reserved for assigned jobs and pending builds that wait for that worker. A build can wait while that available RAM can't fit the predicted peak. Only workers with no reservations they can release start a build with fewer cores. A priority build or a build held for 60 seconds can set aside its RAM share on a single worker and start there first. A build that no instance measured yet can count as the average peak RAM of builds for that instance. Substitute-only builtin fetches get a more lenient CPU threshold. Each build too large for any worker available to the project can get a cap equal to total RAM of the largest such worker. Such a build can wait for that worker and run there. Smaller workers don't take part. An idle worker with the highest total RAM among the available workers can start a build when no core steps fit in free RAM. This is a last resort. That build can use the smallest core step, normally 1 core, with no penalty."
+        "Strong penalties apply to an actual build on a worker with saturated CPU or RAM. Each build can keep the maximum core count where predicted peak RAM can fit in total RAM of workers available to the project. Each step down can cut core count by a third, down to 1. Available RAM on a worker is free RAM minus RAM reserved for assigned jobs and pending builds that wait for that worker. A build can wait while that available RAM can't fit the predicted peak. Only workers with no reservations they can release start a build with fewer cores. A build with priority can wait for the RAM of builds that run on a single worker. A build that waited 60 seconds can do the same. Other builds can start on that worker if their predicted finish time is before the predicted start time of the waiting build. Other builds can also use RAM that the waiting build doesn't need. A build that no instance measured yet can count as the average peak RAM of builds for that instance. Substitute-only builtin fetches get a more lenient CPU threshold. Each build too large for any worker available to the project can get a cap equal to total RAM of the largest such worker. Such a build can wait for that worker and run there. Smaller workers don't take part. An idle worker with the highest total RAM among the available workers can start a build when no core steps fit in free RAM. This is a last resort. That build can use the smallest core step, normally 1 core, with no penalty."
     }
 }
 
@@ -402,6 +402,33 @@ mod tests {
 
         assert!(!held(&rule, &ctx(&job), &keeping(90_000)));
         assert!(held(&rule, &ctx(&job), &keeping(100_000)));
+    }
+
+    #[test]
+    fn candidate_can_use_waiting_build_ram_if_done_before_needed() {
+        let rule = ResourceSaturationRule::default();
+        let held_until = |build_ms, ram_mb, waiting_build_ram_free_seconds| {
+            let job = job_with_estimate(BuildEstimate::fixed(Some(ram_mb), build_ms, 4));
+            held(
+                &rule,
+                &ctx(&job),
+                &worker_with(WorkerMetricsView {
+                    ram_total_mb: 128_000,
+                    ram_free_mb: Some(50_000),
+                    ram_reserved_mb: 78_000,
+                    ram_reserved_for_waiting_build_mb: 40_000,
+                    waiting_build_ram_free_seconds,
+                    ..Default::default()
+                }),
+            )
+        };
+
+        assert!(!held_until(Some(60_000), 24_000, Some(300.0)));
+        assert!(held_until(Some(600_000), 24_000, Some(300.0)));
+        assert!(held_until(Some(60_000), 60_000, Some(300.0)));
+        assert!(held_until(Some(60_000), 24_000, None));
+        assert!(held_until(None, 24_000, Some(300.0)));
+        assert!(!held_until(None, 9_000, None));
     }
 
     #[test]

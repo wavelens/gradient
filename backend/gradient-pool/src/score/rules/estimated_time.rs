@@ -45,6 +45,10 @@ impl TimeEstimate {
     pub fn total(&self) -> f64 {
         self.download_secs + self.path_secs + self.build_secs + self.upload_secs + self.eval_secs
     }
+
+    pub fn known_total_secs(&self) -> Option<f64> {
+        (self.build_secs > 0.0).then(|| self.total())
+    }
 }
 
 pub fn contention_factor(other_builds: u32, slowdown_per_extra_build: f64) -> f64 {

@@ -2299,6 +2299,7 @@ impl SchedulerCore {
                         authorized,
                         caps: caps.map(|caps| WorkerCaps {
                             metrics: Some(soon.metrics),
+                            job_ram_releases: soon.job_ram_releases,
                             ..caps
                         }),
                     },

@@ -71,6 +71,7 @@ pub struct WorkerSlotFreeSoon {
     pub worker_id: String,
     pub time_until_free: Duration,
     pub metrics: WorkerMetricsView,
+    pub job_ram_releases: Vec<crate::ExpectedRamReturn>,
 }
 
 #[expect(
@@ -274,9 +275,11 @@ impl WorkerPool {
     }
 
     pub fn worker_caps(&self, id: &str) -> Option<crate::WorkerCaps> {
+        let shared = self.workers.get(id)?.shared();
         self.capabilities_without_timelines(id)
             .map(|caps| crate::WorkerCaps {
                 running_build_phases: self.running_build_phase_timelines(id, Instant::now()),
+                job_ram_releases: shared.assigned_jobs.reserved_ram_releases(),
                 ..caps
             })
     }
@@ -297,6 +300,7 @@ impl WorkerPool {
                 proxy_worker_id: s.proxy_worker_id.clone(),
                 manages_workers: s.manages_workers,
                 running_build_phases: Vec::new(),
+                job_ram_releases: Vec::new(),
             }
         })
     }
@@ -623,6 +627,7 @@ impl WorkerPool {
                 ram_reserved_mb: s.ram_reserved_mb(),
                 ram_reserved_unused_mb: s.ram_reserved_unused_mb(),
                 ram_reserved_for_waiting_build_mb: 0,
+                waiting_build_ram_free_seconds: None,
             }
         })
     }
@@ -767,13 +772,16 @@ impl WorkerPool {
             let WorkerSlot::Active(w) = slot else {
                 return None;
             };
-            let (time_until_free, ending) = w
+            let (time_until_free, ending_job_id, ending) = w
                 .next_build_to_finish(now)
-                .filter(|(time_until_free, _)| *time_until_free <= limit)?;
+                .filter(|(time_until_free, ..)| *time_until_free <= limit)?;
+            let mut job_ram_releases = w.assigned_jobs.reserved_ram_releases();
+            job_ram_releases.retain(|release| release.job_id != ending_job_id);
             Some(WorkerSlotFreeSoon {
                 worker_id: id.clone(),
                 time_until_free,
                 metrics: remove_build_from_metrics(self.metrics_for(id)?, ending),
+                job_ram_releases,
             })
         })
     }
@@ -1776,7 +1784,7 @@ mod tests {
             pool.workers["w1"]
                 .shared()
                 .next_build_to_finish(at)
-                .map(|(until_end, job)| (until_end, job.reserved_cpu_millicores))
+                .map(|(until_end, _, job)| (until_end, job.reserved_cpu_millicores))
         };
         assert_eq!(next(&pool, now), None);
 
@@ -1789,6 +1797,28 @@ mod tests {
             next(&pool, now + Duration::from_secs(25)),
             Some((Duration::from_secs(15), 4_000))
         );
+    }
+
+    #[test]
+    fn ram_for_slot_freed_soon_not_listed_again() {
+        let mut pool = WorkerPool::new();
+        pool.register("w1".into(), caps(), ProjectAccess::AllProjects, port().0);
+        let now = Instant::now();
+        let in_secs = |secs| Some(now + Duration::from_secs(secs));
+        pool.assign_job("w1", "ending", JobKind::Build, 2_000, 0, in_secs(10));
+        pool.assign_job("w1", "slow", JobKind::Build, 3_000, 0, in_secs(40));
+        let slow = crate::ExpectedRamReturn {
+            job_id: "slow".into(),
+            ram_mb: 3_000,
+            expected_end: in_secs(40),
+        };
+
+        let soon: Vec<_> = pool
+            .workers_freeing_slot_within(Duration::from_secs(30), now)
+            .collect();
+
+        assert_eq!(soon[0].job_ram_releases, [slow]);
+        assert_eq!(pool.worker_caps("w1").unwrap().job_ram_releases.len(), 2);
     }
 
     #[test]
