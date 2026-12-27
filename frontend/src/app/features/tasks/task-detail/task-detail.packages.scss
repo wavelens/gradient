@@ -64,6 +64,7 @@
   .pkg-deps { grid-column: 5; color: var(--gr-text-muted); font-size: $font-size-xs; line-height: $line-height-tight; }
   .pkg-deps .tally-piece { white-space: nowrap; }
   .pkg-deps .tally-failed { color: var(--gr-status-danger-text); }
+  .pkg-deps .tally-building { color: var(--gr-status-info-text); }
   .pkg-blocked { grid-column: 4 / 6; color: var(--gr-status-danger-text); font-size: $font-size-xs; line-height: $line-height-tight; overflow-wrap: anywhere; }
   .pkg-blocker { position: relative; z-index: 2; color: inherit; text-decoration: underline; }
   .pkg-error { grid-column: 3 / 7; color: var(--err); font-size: $font-size-xs; white-space: nowrap; }

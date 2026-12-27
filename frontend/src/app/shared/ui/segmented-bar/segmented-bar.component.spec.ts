@@ -56,6 +56,25 @@ describe('SegmentedBarComponent', () => {
     expect(pulsing()).toBe(1);
   });
 
+  it('names the dependencies among the building builds in the tooltip of the building segment', () => {
+    fixture.componentRef.setInput('counts', counts({ completed: 3, building: 27 }));
+    fixture.componentRef.setInput('buildingDependencies', 26);
+    fixture.detectChanges();
+    const labels = Object.fromEntries(fixture.componentInstance.shown().map((s) => [s.tone, s.label]));
+    expect(labels).toEqual(expect.objectContaining({ completed: '3 completed', building: '27 building (26 dependencies)' }));
+  });
+
+  /// A few builds building among tens of thousands would be thinner than a pixel.
+  it('keeps the building segment visible however many other builds there are', () => {
+    const minWidth = () => (fixture.nativeElement.querySelector('.seg-building') as HTMLElement).style.minWidth;
+    fixture.componentRef.setInput('counts', counts({ completed: 40000, building: 27 }));
+    fixture.detectChanges();
+    expect(minWidth()).toBe('6px');
+    fixture.componentRef.setInput('counts', counts({ completed: 40000 }));
+    fixture.detectChanges();
+    expect(minWidth()).toBe('');
+  });
+
   it('renders a single full green segment when work finished entirely via substitution', () => {
     fixture.componentRef.setInput('counts', counts({ substituted: 100 }));
     fixture.detectChanges();

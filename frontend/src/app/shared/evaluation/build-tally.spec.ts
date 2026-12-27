@@ -5,7 +5,7 @@
  */
 
 import { BuildStatusCounts } from '@core/models';
-import { buildTally, getBuildCountTextPieces } from './build-tally';
+import { buildTally, buildingCountText, getBuildCountTextPieces } from './build-tally';
 
 const counts = (c: Partial<BuildStatusCounts>): BuildStatusCounts => ({
   completed: 0, failed: 0, building: 0, queued: 0, substituted: 0, aborted: 0, dependency_failed: 0, ...c,
@@ -26,6 +26,20 @@ describe('buildTally', () => {
     expect(tally.aborted).toBe(3);
     expect(tally.counts).toEqual(counts({ completed: 1, aborted: 3 }));
   });
+
+  it('carries the building builds and the dependencies among them, never more dependencies than builds', () => {
+    expect(buildTally(counts({ completed: 1, building: 27, queued: 2 }), 'Building', 26)).toEqual(expect.objectContaining({ building: 27, buildingDependencies: 26 }));
+    expect(buildTally(counts({ completed: 1, building: 3 }), 'Building', 9)).toEqual(expect.objectContaining({ building: 3, buildingDependencies: 3 }));
+    expect(buildTally(counts({ completed: 1, building: 3 }), 'Aborted', 3)).toEqual(expect.objectContaining({ building: 0, buildingDependencies: 0 }));
+  });
+});
+
+describe('buildingCountText', () => {
+  it('names the dependencies among the building builds, singular and plural, and nothing when all are packages', () => {
+    expect(buildingCountText(27, 26)).toBe('27 building (26 dependencies)');
+    expect(buildingCountText(2, 1)).toBe('2 building (1 dependency)');
+    expect(buildingCountText(2)).toBe('2 building');
+  });
 });
 
 describe('getBuildCountTextPieces', () => {
@@ -38,6 +52,13 @@ describe('getBuildCountTextPieces', () => {
     const text = (status: 'EvaluatingDerivation' | 'Building') => getBuildCountTextPieces(buildTally(counts({ completed: 1, queued: 281 }), status))[0].text;
     expect(text('EvaluatingDerivation')).toBe('1 of at least 282 built');
     expect(text('Building')).toBe('1 of 282 built');
+  });
+
+  it('names the building builds after the built count while the evaluation runs, and not once it finished', () => {
+    const running = getBuildCountTextPieces(buildTally(counts({ completed: 547, building: 27, queued: 2000, failed: 39 }), 'Building', 26));
+    expect(running.map((piece) => [piece.tone, piece.text])).toEqual([['built', '547 of 2613 built'], ['building', '27 building (26 dependencies)'], ['failed', '39 failed']]);
+    const finished = getBuildCountTextPieces(buildTally(counts({ completed: 1, building: 1 }), 'Aborted', 1));
+    expect(finished.map((piece) => piece.text)).toEqual(['1 of 2 built', '1 aborted']);
   });
 
   it('names the unit when one is given', () => {

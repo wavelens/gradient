@@ -281,6 +281,7 @@ h1 { font-size: $font-size-xxl; margin: 0; overflow-wrap: anywhere; }
   flex-wrap: wrap;
 
   .tally-built { color: var(--gr-text-primary); font-weight: 600; }
+  .tally-building { color: var(--gr-status-info-text); font-weight: 600; }
   .tally-blocked, .tally-aborted { color: var(--gr-text-muted); }
   .tally-failed { color: var(--gr-status-danger-text); font-weight: 600; }
   .eval-only { display: inline-flex; align-items: center; gap: $spacing-xs; color: var(--gr-text-secondary); }
