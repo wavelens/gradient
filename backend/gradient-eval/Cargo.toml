@@ -37,3 +37,4 @@ tracing      = { version = "0.1", default-features = false, features = ["std", "
 
 [dev-dependencies]
 proptest = { version = "1.12", default-features = false, features = ["std"] }
+tokio    = { version = "1.50", default-features = false, features = ["test-util"] }

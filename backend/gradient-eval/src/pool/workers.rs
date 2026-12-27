@@ -216,7 +216,6 @@ impl EvalWorkerPool {
         Some(idle.swap_remove(at))
     }
 
-    #[cfg(test)]
     pub(super) fn idle_count(&self) -> usize {
         lock(&self.idle).len()
     }

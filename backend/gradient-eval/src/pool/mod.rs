@@ -25,8 +25,8 @@ use crate::ipc::{AttrError, DiscoveryShard, FlakeEvalTarget, ResolvedItem};
 use crate::nix_eval::EvalMode;
 
 use self::fan_out::{
-    DiscoveryCall, MAX_CRASH_ATTEMPTS, crashed_listing, discovery_calls, entry_point_of,
-    pooled_fan_out,
+    DiscoveryCall, MAX_CRASH_ATTEMPTS, MedianListCallDurations, choose_evaluator_count,
+    crashed_listing, discovery_calls, entry_point_of, pooled_fan_out,
 };
 use self::transport::{EvalErrorResponse, Listing, SpawnConfig};
 use self::workers::{EvalWorkerPool, PooledEvalWorker};
@@ -287,7 +287,13 @@ impl EvalPool {
         {
             let (listed_attrs, warnings, errors, calls_seen, deferred) =
                 (&listed_attrs, &warnings, &errors, &calls_seen, &deferred);
-            pooled_fan_out(self.workers.max(), calls, |call| async move {
+            let limit = self.workers.max();
+            let idle_evaluators = self.workers.idle_count();
+            let evaluator_count = |waiting: usize| {
+                let durations = MedianListCallDurations::of(&lock(calls_seen));
+                choose_evaluator_count(idle_evaluators, waiting, durations)
+            };
+            pooled_fan_out(limit, calls, evaluator_count, |call| async move {
                 let (listing, call_stats) = self
                     .list_shard(eval_target, call, patterns, run_overrides, dependencies)
                     .await?;
@@ -392,6 +398,7 @@ impl EvalPool {
         let pattern = call.wildcards.first().cloned().unwrap_or_default();
         let bucket = entry_point_of(&pattern, patterns);
         let first_call = worker.is_fresh();
+        let first_list_call = !worker.answered_list;
         let started = Instant::now();
         match worker
             .list(
@@ -422,6 +429,7 @@ impl EvalPool {
                         entry_point: bucket,
                         pattern,
                         first_call,
+                        first_list_call,
                         stats,
                         eval_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
                         attrs,
@@ -508,6 +516,40 @@ mod tests {
     #[tokio::test]
     async fn no_folder_when_drv_in_ram_false() {
         assert!(pool(1).workers.pending_evaluator_folder().is_none());
+    }
+
+    #[tokio::test]
+    async fn first_list_call_reported_after_plan() {
+        let pool = pool(1);
+        pool.workers.push_for_test(replying_worker_sequence(
+            &[
+                EvalResponse::PlanOk {
+                    shards: vec![python_set(), python_set()],
+                    errors: vec![],
+                },
+                listed(&["a"], vec![]),
+                listed(&["b"], vec![]),
+            ],
+            "plan-then-two-lists",
+        ));
+
+        let discovery = pool
+            .list_shards(
+                &placeholder_repo_eval_target(),
+                vec![],
+                None,
+                &RefuseDependencies("the test"),
+                &|_| {},
+            )
+            .await
+            .expect("list");
+
+        let first_lists: Vec<bool> = discovery
+            .calls
+            .iter()
+            .map(|call| call.first_list_call)
+            .collect();
+        assert_eq!(first_lists, vec![true, false]);
     }
 
     fn listed(attrs: &[&str], deferred: Vec<DiscoveryShard>) -> EvalResponse {

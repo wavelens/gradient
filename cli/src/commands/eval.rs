@@ -25,7 +25,8 @@ pub struct EvalArgs {
     #[arg(required = true, value_name = "PATTERN")]
     patterns: Vec<String>,
 
-    /// Evaluation subprocesses in the pool, defaulting to the host's core count, capped at 16.
+    /// Maximum number of evaluation subprocesses in the pool. Defaults to the host's core count,
+    /// capped at 16.
     #[arg(long, value_name = "N")]
     workers: Option<NonZeroUsize>,
 

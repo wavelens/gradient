@@ -23,13 +23,13 @@ discovery split into shard batches calls=118 pool=32
 closure walk complete walked=879 elapsed_secs=1407
 ```
 
-`calls` is the number of attribute batches. `pool` is the number of subprocesses. The split targets about 4 batches per subprocess. Example: 32 subprocesses and 500 attributes give roughly 125 batches of 4.
+`calls` is the number of attribute batches. `pool` is the maximum number of subprocesses. The split targets about 4 batches per subprocess. Example: 32 subprocesses and 500 attributes give roughly 125 batches of 4.
 
 **Job Board -> Evals** can show peak memory per evaluation. This value is the largest evaluation subprocess seen during the run. Step 3 uses it as input.
 
 ## 2. Pick the Pool Size
 
-`eval.forkWorkers` controls how many subprocesses run in parallel. Set it to `null` to use the core count, capped at 16. Two limits constrain the value.
+`eval.forkWorkers` is the maximum number of parallel subprocesses. Evaluations start with 4 subprocesses. Set it to `null` to use the core count, capped at 16. Two limits constrain the value.
 
 - Cores: keep the pool at or below the core count. Each subprocess evaluates on a single thread, with a few extra garbage collector threads.
 - Memory: keep `forkWorkers * maxRss` below the host's RAM minus memory reserved for builds.

@@ -225,6 +225,7 @@ mod tests {
             entry_point: entry_point.into(),
             pattern: entry_point.into(),
             first_call: false,
+            first_list_call: false,
             stats: Some(delta),
             eval_ms: 0,
             attrs: vec![],

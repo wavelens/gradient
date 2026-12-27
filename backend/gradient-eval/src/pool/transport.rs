@@ -226,6 +226,7 @@ pub struct EvalWorker {
     /// request's answer.
     in_flight: bool,
     served: bool,
+    pub(super) answered_list: bool,
     pub(super) request_timeout: Option<Duration>,
     pub(super) has_failed_import_or_fetch: bool,
     pub(super) started_at: Instant,
@@ -369,6 +370,7 @@ impl EvalWorker {
             stdout,
             in_flight: false,
             served: false,
+            answered_list: false,
             request_timeout: None,
             has_failed_import_or_fetch: false,
             started_at: Instant::now(),
@@ -629,6 +631,7 @@ impl EvalWorker {
         dependencies: &dyn EvalDependencies,
     ) -> Result<Listing> {
         self.served = true;
+        self.answered_list = true;
         self.call(
             EvalRequest::List {
                 eval_target,

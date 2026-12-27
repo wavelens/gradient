@@ -420,7 +420,7 @@ The Nix settings of the current user apply. Gradient does not add restrictions o
 
 | Flag | Default | Behavior |
 |---|---|---|
-| `--workers <N>` | core count, capped at 16 | Evaluation subprocesses in the pool |
+| `--workers <N>` | core count, capped at 16 | Maximum number of evaluation subprocesses in the pool |
 | `--max-rss <MiB>` | `2048` | Ceiling on the resident memory of an idle subprocess between calls |
 | `--max-memory <MiB>` | unset | Ceiling on the resident memory of the whole pool |
 

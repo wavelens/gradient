@@ -272,8 +272,9 @@ pub struct EvalArgs {
     #[arg(default_value = "1")]
     pub max_concurrent: NonZeroU32,
 
-    /// Evaluation subprocesses in the pool, equal to the evaluation concurrency. `null` sizes
-    /// the pool to the host's core count, capped at 16.
+    /// Maximum number of evaluation subprocesses in the pool. Evaluation can start with 4
+    /// subprocesses and add more for long-running work. The default `null` is the number of host
+    /// cores, capped at 16.
     pub fork_workers: Option<NonZeroUsize>,
 
     /// Resident memory in bytes for an idle evaluation subprocess. Subprocesses above the limit

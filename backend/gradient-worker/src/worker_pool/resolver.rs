@@ -352,6 +352,7 @@ mod tests {
             entry_point: "packages.x86_64-linux.a".into(),
             pattern: "packages.x86_64-linux.a".into(),
             first_call: false,
+            first_list_call: false,
             stats: Some(StatsDelta {
                 nr_thunks: thunks,
                 ..Default::default()

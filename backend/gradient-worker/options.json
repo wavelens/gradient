@@ -362,7 +362,7 @@
     "flag": "eval-fork-workers",
     "env": "GRADIENT_WORKER_EVAL_FORK_WORKERS",
     "type": "Option<NonZeroUsize>",
-    "description": "Evaluation subprocesses in the pool, equal to the evaluation concurrency. `null` sizes\nthe pool to the host's core count, capped at 16.",
+    "description": "Maximum number of evaluation subprocesses in the pool. Evaluation can start with 4\nsubprocesses and add more for long-running work. The default `null` is the number of host\ncores, capped at 16.",
     "default": null,
     "values": []
   },
