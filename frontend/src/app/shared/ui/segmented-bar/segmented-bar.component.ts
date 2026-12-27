@@ -7,7 +7,7 @@
 import { ChangeDetectionStrategy, Component, computed, input, signal } from '@angular/core';
 import { BuildStatusCounts } from '@core/models';
 import { injectOnScreen } from '@gradient/ui/ui';
-import { plural } from '@shared/text';
+import { buildingCountText } from '@shared/evaluation';
 
 export type SegmentTone = 'completed' | 'failed' | 'blocked' | 'aborted' | 'building' | 'queued';
 export interface BarSegment { tone: SegmentTone; pct: number; }
@@ -26,11 +26,10 @@ function countSegments(counts: BuildStatusCounts, buildingDependencies: number):
   if (total === 0) {
     return counts.substituted > 0 ? [{ tone: 'completed', pct: 100, label: `${counts.substituted} substituted` }] : [];
   }
-  const dependencies = Math.min(c.building, Math.max(0, buildingDependencies));
   return ORDER.map(tone => ({
     tone,
     pct: (c[tone] / total) * 100,
-    label: tone === 'building' && dependencies > 0 ? `${c.building} building (${plural(dependencies, 'dependency', 'dependencies')})` : `${c[tone]} ${tone}`,
+    label: tone === 'building' ? buildingCountText(c.building, buildingDependencies) : `${c[tone]} ${tone}`,
   }));
 }
 
@@ -56,7 +55,6 @@ function countSegments(counts: BuildStatusCounts, buildingDependencies: number):
 })
 export class SegmentedBarComponent {
   counts = input<BuildStatusCounts>();
-  /** How many of the building builds in `counts` are dependencies rather than packages; named in the building tooltip. */
   buildingDependencies = input<number>(0);
   segments = input<BarSegment[]>();
 
