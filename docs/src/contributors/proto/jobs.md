@@ -221,12 +221,12 @@ A cluster member with the role `split-evaluation-primary` or `split-evaluation-c
 - **Unbuildable Evaluation:** An evaluation with no worker for its systems also finish `Aborted`.
 - Workers stop the daemon build at once and answer with `JobFailed { Aborted }`.
 - Assignments of an unconfirmed abort close as abandoned after 5 min.
-- **Reclaim Grace:** A disconnected worker keeps its open assignments for `proto.assignmentReclaimGraceSecs` (600 s). A grace can't outlast the remaining `maxLifetime` of a worker that disconnected from a running server.
+- **Reclaim Grace:** A disconnected worker keeps its open assignments for `proto.assignmentReclaimGraceSecs` (600 s). A grace can't outlast the remaining `maxLifetime` of a worker that disconnected from a running server. The grace of a [worker of a proxy](federation.md#lost-connections-and-removal) is at most 2 minutes.
     - Workers list their running jobs in `RunningJobs` after the reconnect. The server reattaches each listed assignment, and the job continues.
     - The `unreclaimed-job-sweep` pass checks every 10 s on every server instance. A job can outlast the grace by up to 10 s.
     - Open assignments left by a server restart get the full grace.
     - Server instances set a job hold on the closed worker connection immediately. Reports sent before the disconnect can still wait for application. Server instances renew that hold every third of the configured reclaim grace. Server instances use a 10 s renewal interval and a 30 s hold when the configured reclaim grace is `0`. An expired `maxLifetime` cannot shorten this hold.
-    - Nodes of multi-node exec jobs wait like single jobs. Other cluster members, server-dialed sessions and a grace of `0` skip the reclaim wait.
+    - Nodes of a multi-node exec job wait like single jobs. Other cluster members, server-dialed sessions without a proxy and a grace of `0` skip the reclaim wait.
     - A worker back after the grace receive `AbortJob` for its listed jobs. That loss can increase the lost-worker streak by one at most.
 - **Lost Worker:** A job without a reclaim within the grace has a lost worker. A job missing from `RunningJobs` has one at once. Open assignments close as abandoned.
     - Each build in `Building` return to `Queued`. Its running attempt close as `Aborted` with the reason `WorkerLost`.

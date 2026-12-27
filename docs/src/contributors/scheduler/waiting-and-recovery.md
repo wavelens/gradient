@@ -45,6 +45,7 @@ The waiting pass `refresh_waiting_state` (`gradient-scheduler/src/waiting_state.
 | `approval`, `no_cache` | Trigger conditions | Webhook and cache hooks (`gradient-ci/src/unpark.rs`) | Never touched by the waiting pass |
 | `cache_storage_full` | `Queued` with every writable project cache full, before the job enters the queue | To `Queued` by cache maintenance (`unpark_storage_full_all`) once one cache has room | Eval dispatch pass (`gradient-scheduler/src/full_caches.rs`) |
 
+- **VM Kinds:** The [VM kinds](../proto/federation.md#vm-kinds) of connected proxies count as workers here. Evaluations with a matching VM kind can stay out of `Waiting` before a VM connection.
 - **Pre-build parks** can skip each shared build the evaluation already batched. A stall mid-walk can still park.
 - **Blocking builds** name the shared builds kept by `blocks_evaluation`, in a status that can still be wanted. The pass can leave out a shared build that nothing wants.
 - **Counters first:** `phase_from_counters` can decide without reading a shared build. `named = 0` can hand the evaluation to the pre-build rules. `active = 0` can let `check_evaluation_done` finalize the evaluation. `building > 0` can keep the `Building` status.
@@ -82,6 +83,7 @@ Returned jobs go back to the pending jobs. The server can score such a job again
 | Enqueue | `SchedulerMsg::Enqueue` can add the job to pending jobs and signal workers with live idle slots. Cached follow-ups that reuse `eval:{id}` take the same path |
 | Reject | `SchedulerMsg::Rejected` can return a job to the pending jobs. `JobTracker::record_rejection` can keep a build or evaluation away from the worker that rejected it for 30 minutes, while another capable worker has not rejected it. Reject can also signal workers with free capacity and a live idle slot |
 | Disconnect | Jobs of a worker gone without reclaim, or not reclaimed within its grace, return to pending jobs and signal workers with free capacity and a live idle slot. Jobs whose worker reported their end before it left stay active until the server applied that report. |
+| Removal by a proxy | Jobs of a [worker that its proxy removed](../proto/federation.md#lost-connections-and-removal) return to pending jobs at once. The removal does not count as a lost worker |
 | Lost claim | `SchedulerMsg::ReturnUnclaimedAssignment` drops the job from the tracker without a signal. The worker keeps its idle slot while it has free capacity. After 3 lost claims in one request, `SchedulerMsg::ReOffer` wakes workers with live idle slots |
 | Failed claim | `SchedulerMsg::ReturnUnclaimedAssignment` returns the job to pending jobs without a signal. The worker keeps its idle slot while it has free capacity. The next 5 s `ReOffer` wakes workers again, so a failing database cannot bounce the job between idle workers |
 | Timer pass | The 5 s timer pass of the build dispatch sends `SchedulerMsg::ReOffer` to wake workers with live idle slots while a job is pending |

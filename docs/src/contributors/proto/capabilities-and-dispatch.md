@@ -78,6 +78,7 @@ A worker can publish a store summary. This summary is a Bloom filter over store 
 - A 1-second timer (`ASSIGN_PENDING_WORK_INTERVAL`) can fill every worker with free slots. This timer can also pick up jobs whose veto lifted without an event.
 - One fill can select at most 8 jobs per worker (`MAX_JOBS_PER_WORKER_PER_FILL`). A worker that hit this cap can get another fill right away.
 - Fills also compute the number of pending jobs per kind that the worker can take. The server can send that number as ``JobDemand { kind, ready }`` only at a zero crossing or at a change of at least a quarter.
+- Sessions with `federate` never receive jobs. The server can send [work totals](federation.md#work-totals) to a proxy instead.
 - Workers on protocol 67 to 74 request work one job at a time with `RequestJob` instead of `JobLimit`. They don't receive `JobDemand`, early assignments, or bundled input closures.
 - Workers send one `RequestJob` per kind with free slots to a server at protocol 74 or lower.
 - The server can scan pending jobs of that kind in dispatch order on each fill. Priority jobs come first, then the oldest `ready_at`, then the job ID. Jobs that the worker can't run or access never appear in that scan.

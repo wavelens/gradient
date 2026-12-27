@@ -86,6 +86,7 @@ A side that refuses the handshake can reply with these codes.
 - Registrations and team workers with `url` carry the address that the server can dial. The server can't authenticate incoming connections with those worker IDs and tokens. The server can consider only registrations and team workers without `url` for an incoming handshake and a reauthentication challenge.
 - A reauth that discovers a new registration ends the session. The next connection can carry the new project's token.
 - Projects granting a team's workers join the running session. All of them share the team worker's single token for the team ID.
+- The server can also open one connection per worker of a proxy, see [Federation](federation.md#sign-in-of-an-added-worker).
 - A registration cannot reuse the worker ID of a team worker. Each Gradient.CI worker ID can belong to exactly one registration or team worker.
 - The server can hold the last failure of each worker ID in memory as that worker's offline reason.
 - The server can hold a failure from before the token check only for a registered worker ID.
@@ -109,7 +110,7 @@ Capability flags mark feature support. They do not stand in for protocol version
 
 ## Authorization
 
-A **peer** is anything registering a worker, such as a project, a cache or a proxy. Both sides consent. Peers register the worker ID and workers hold the peer's token.
+A **peer** is a project or a team that registered a worker. Both sides consent. Peers register the worker ID and workers hold the peer's token.
 
 1. A peer registered the worker ID. The server generated a token for that pair.
 2. The peers file (`services.gradient.worker.peersFile`) is a list of `peer_id:token` lines.
@@ -119,8 +120,9 @@ A **peer** is anything registering a worker, such as a project, a cache or a pro
 | Peer | Granted Access |
 |---|---|
 | Project | Jobs from the project's tasks |
-| Cache | Serving and pulling from the cache |
-| Proxy | Membership in the proxy's worker pool |
+| Team | Jobs from every project that granted the team's workers |
+
+A worker of a proxy has no registration. The worker can sign in with a single-use token for `*`, see [Federation](federation.md#sign-in-of-an-added-worker). Workers of a proxy that the server dialed get no such token.
 
 - The remaining peers keep the session open after some failed tokens.
 - A failure of every token can reject the session.
@@ -156,14 +158,14 @@ Running builds and evaluations survive a lost connection and a server restart. Q
 | Worker | Sends the queued reports first. Replays each buffered log next to the job loop, from the offset already sent |
 | Worker | The worker can send its store summary and then one `JobLimit` for each kind |
 | Server | Assignments outside cluster attempts stay open after a server stop. Their builds remain `Building`. The [dead-instance pass](../scheduler/waiting-and-recovery.md#recovery-after-a-server-stop) of another server instance can close the worker connections of the stopped instance |
-| Server | Keeps the open assignments of a disconnected worker for `proto.assignmentReclaimGraceSecs` (600 s). The grace of a worker lost by a running server ends with its remaining `maxLifetime` at the latest |
+| Server | Keeps the open assignments of a disconnected worker for `proto.assignmentReclaimGraceSecs` (600 s). The grace of a worker lost by a running server ends with its remaining `maxLifetime` at the latest. The grace of an added worker is at most 2 minutes, see [Federation](federation.md#lost-connections-and-removal). |
 | Server | Reattaches every listed assignment that is still open and belongs to this worker. Sends `AbortJob` for every other listed one |
 | Server | Re-queues at once every open assignment of the worker absent from `RunningJobs`, as a [lost worker](jobs.md#abort-and-lost-workers) |
 | Server | Drops every report whose `assignment_id` does not match the live dispatch of that job in the scheduler core |
 
 - Aborted jobs and cluster members other than multi-node exec nodes stay out of `RunningJobs`. Those cluster members abort at the end of the session.
 - `RunningJobs` can also list a job with its final `JobCompleted` or `JobFailed` still in the queue.
-- Jobs of a server-dialed session end with the session. Such sessions never reclaim jobs.
+- Jobs of a server-dialed session end with the session. Only workers that a proxy added can reclaim jobs after such a session.
 - Workers empty `job-logs/` at process start. No job can outlive a worker process restart.
 - Log bytes in flight at the moment the connection dropped can be missing from the build log.
 

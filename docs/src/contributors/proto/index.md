@@ -39,7 +39,7 @@ flowchart LR
 
 -   :material-server-network: **[Federation](federation.md)**
 
-    `gradient-proxy`: a pool of workers joined to a server as one worker.
+    Workers that a proxy added, with sign-in tokens, VM kinds and work totals.
 
 </div>
 

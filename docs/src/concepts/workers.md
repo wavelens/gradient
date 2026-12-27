@@ -85,6 +85,22 @@ Manage team workers in the **Workers** section of the team page.
 
 A worker ID can point to a team worker or to a set of project registrations. Never to both at once.
 
+## Workers of a Proxy
+
+A proxy can start VMs and add one worker per VM to the server. The proxy itself doesn't process jobs. Registration of a proxy must allow the proxy to add workers.
+
+| Setting | Default | Effect |
+|---|---|---|
+| **Can add workers**, `can_manage_workers`, `--can-manage-workers` | Off. On for connections to Gradient.CI. | Permission of the proxy to add workers |
+| **Maximum added workers**, `max_added_workers`, `--max-added-workers` | 50 | Limit for the workers of the proxy, 0 to 1000 |
+
+- Workers that a proxy added have the projects and capabilities of that proxy. The `via` field in the REST API worker list can hold the name of that proxy.
+- Only the proxy can rename or delete those workers. Users can drain or undrain a single added worker.
+- Proxy drains also cover all workers of that proxy.
+- Project admins can drain added workers only for a proxy with no other project and no team.
+- Admins can turn `can_manage_workers` off. The sessions of all added workers then end, and their jobs return to the queue.
+- Added workers never participate in cluster jobs or split evaluation.
+
 ## Exec Secrets
 
 Exec workers decrypt their own sops files. [Exec jobs](../exec/secrets.md) fetch the values by name. The server can't see them.
@@ -121,3 +137,4 @@ A worker can stop at any time. That includes a worker with disposable VMs. Jobs 
 - [Add a Remote Worker](../guides/remote-worker.md): hook up extra build machines
 - [Set Up Clusters](../guides/clusters.md): zones and endpoints for cluster jobs
 - [Evaluations and Builds](evaluations-and-builds.md): the work a worker performs
+- [Federation](../contributors/proto/federation.md): the protocol for workers of a proxy

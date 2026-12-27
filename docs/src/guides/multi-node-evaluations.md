@@ -9,7 +9,7 @@ Up to four workers share one evaluation of a large flake. New commits wait less.
 
 **Requirements:**
 
-- At least two workers that carry the `eval` capability. Setup steps live in [Add a Remote Worker](remote-worker.md). Shared workers (`worker.capabilities.federate`) never take part
+- At least two workers that carry the `eval` capability. Setup steps live in [Add a Remote Worker](remote-worker.md). [Workers of a proxy](../concepts/workers.md#workers-of-a-proxy) never take part
 - Enough free RAM on every worker to hold the largest attribute set of the task
 - A completed evaluation of the task. Cost estimates come from it
 
