@@ -340,8 +340,10 @@ mod tests {
             ..Default::default()
         };
         let full = InstanceContext {
-            downloads_in_flight: 16,
-            download_slots: 16,
+            storage_backlog: crate::score::StorageBacklog {
+                download_secs: 500.0,
+                ..Default::default()
+            },
             ..Default::default()
         };
 
@@ -790,28 +792,60 @@ mod tests {
     }
 
     #[test]
-    fn a_held_transfer_drops_below_the_floor_until_its_wait_releases_it() {
-        let policy = policy_for(gradient_types::ScoringPolicy::Simple);
+    fn due_uploads_delay_a_large_build_unless_it_is_on_the_critical_path_or_waited_long() {
+        let policy = policy_for(gradient_types::ScoringPolicy::ResourceAware);
         let archs = vec!["x86_64-linux".to_string()];
-        let feats: Vec<String> = vec![];
-        let w = worker_ctx(&archs, &feats);
-        let j = scored_job("x86_64-linux");
-        let waited = |secs| JobContext {
-            job: &j,
-            missing_count: 0,
-            missing_nar_size: 4 << 30,
-            queued_at: now() - chrono::Duration::seconds(secs),
-            ready_at: now() - chrono::Duration::seconds(secs),
+        let w = worker_ctx(&archs, &[]);
+        let estimate = |output_nar_bytes| crate::estimate::BuildEstimate {
+            output_nar_bytes: Some(output_nar_bytes),
             ..Default::default()
         };
-        let full = InstanceContext {
-            downloads_in_flight: 16,
-            download_slots: 16,
-            ..Default::default()
+        let (large, small) = (estimate(500_000_000), estimate(1_000));
+        let score = |estimate, chain, waited_secs, due_upload_secs: u64| {
+            let build = ScoredJob::new_build(
+                "j",
+                ProjectId::now_v7(),
+                ScoredBuild {
+                    architecture: "x86_64-linux",
+                    estimate,
+                    chain,
+                    ..Default::default()
+                },
+            );
+            let job = JobContext {
+                job: &build,
+                ready_at: now() - chrono::Duration::seconds(waited_secs),
+                ..Default::default()
+            };
+            let instance = storage_with_uploads_due_now(due_upload_secs);
+            let breakdown = policy.score_detailed(&job, &w, &instance).0;
+            assert!(breakdown.vetoes.is_empty());
+            breakdown.total
         };
+        let (critical, other) = (ChainRank::of(900.0, 900.0, 900.0), ChainRank::default());
 
-        assert!(policy.score(&waited(0), &w, &full) < crate::score::weights::ASSIGN_FLOOR);
-        assert!(policy.score(&waited(36_000), &w, &full) >= crate::score::weights::ASSIGN_FLOOR);
+        let small_build = score(&small, other, 0, 500);
+        assert!(score(&large, critical, 0, 500) > small_build);
+        assert!(small_build > score(&large, other, 0, 500));
+        assert!(score(&large, other, 0, 500) >= crate::score::weights::ASSIGN_FLOOR);
+        assert!(score(&large, other, 0, 100_000) < crate::score::weights::ASSIGN_FLOOR);
+        assert!(score(&large, other, 36_000, 100_000) >= crate::score::weights::ASSIGN_FLOOR);
+    }
+
+    fn storage_with_uploads_due_now(secs: u64) -> InstanceContext {
+        InstanceContext {
+            concurrent_upload_window_secs: 120,
+            storage_upload_rate_mbps: Some(8.0),
+            compression_ratio: Some(1.0),
+            storage_backlog: crate::score::StorageBacklog {
+                expected_uploads: vec![crate::score::ExpectedUpload {
+                    starts_in_secs: 0.0,
+                    compressed_bytes: secs * 1_000_000,
+                }],
+                ..Default::default()
+            },
+            ..Default::default()
+        }
     }
 
     #[test]

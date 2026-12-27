@@ -21,9 +21,7 @@ pub struct InstanceCounts {
     pub total_workers: u32,
     pub idle_workers: u32,
     pub cpu_core_score_mean: Option<f64>,
-    pub download_slots: u32,
-    pub upload_slots: u32,
-    pub storage_backlog_limit_secs: u64,
+    pub concurrent_upload_window_secs: u64,
 }
 
 /// A window with no data must stay distinguishable from a measured zero.
@@ -582,9 +580,7 @@ pub async fn compute_instance_context(
         input_download_costs_by_bytes: fits.worker_transfer_timing.value.download.clone(),
         output_upload_costs: fits.worker_transfer_timing.value.upload.clone(),
         substitute_transfer_costs_by_bytes: fits.worker_transfer_timing.value.substitute.clone(),
-        download_slots: counts.download_slots,
-        upload_slots: counts.upload_slots,
-        storage_backlog_limit_secs: counts.storage_backlog_limit_secs,
+        concurrent_upload_window_secs: counts.concurrent_upload_window_secs,
         contention_per_worker: fits.parallel_slowdown.value.clone(),
         ..Default::default()
     }

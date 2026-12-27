@@ -48,6 +48,11 @@ The sections for each release cover only the work that admins do after an upgrad
 - Exec jobs and imports count workers from all server instances. These jobs used to count only workers of the instance that ran the check.
 - Draining can affect every server instance on the database. The database can keep the flag across restarts. Draining can remain on until superusers choose **Disable Draining**.
 
+### Transfer Costs in the Build Score
+
+- The option `scheduler.storageBacklogSecs` no longer sets a limit on due transfers. Builds with large transfers lose 1 point per second of due transfers instead of waiting. Several large transfers can run at the same time. The value is now the time around the expected upload of a build in which other uploads count. See [Storage Backlog](scheduler-policies.md#storage-backlog).
+- Full transfer slots no longer lower the score of a build. The server can still limit the uploads at the same time with `upload.concurrency` and `upload.bytesBudget`.
+
 ### Worker Settings Check
 
 - NixOS and nix-darwin builds now check worker settings with `gradient-worker --validate`. Invalid settings fail the system build. Use the `services.gradient.worker.validate` option to turn off this check.

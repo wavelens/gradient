@@ -39,7 +39,7 @@ flowchart LR
 | `JobContext` | `ScoredJob` (kind, architecture, `prefer_local_build`, `is_fixed_output`, `pname`, closure size, history), `missing_count`, `missing_nar_size`, `missing_download_size`, `outputs_present`, `substitute_outputs`, `dependency_count`, `queued_at`, `ready_at`, `project_work_share`, `prioritized`, `build_request`, `ifd`, `rescore_count`, `now` | `JobTracker::score_candidates` in `gradient-scheduler/src/jobs.rs` |
 | `WorkerContext` | `architectures`, `system_features`, `fetches_flakes`, `metrics`, `rejected_job_ids` | `worker_context_of` from the worker's `WorkerCaps`, `rejected_job_ids` from `JobTracker::rejected_job_ids` |
 | `WorkerMetricsView` | `cpu_count`, `cpu_core_score`, `ram_total_mb`, `ram_free_mb`, `cpu_usage_pct`, `disk_speed_mbps`, `upload_speed_mbps`, `download_speed_mbps`, `running_builds`, `ram_reserved_mb`, `ram_reserved_unused_mb`, `ram_reserved_for_waiting_build_mb`, `waiting_build_resources_free_seconds`, `waiting_build_reserved_millicores` | `WorkerCapabilities` (static), the 10 s `WorkerMetrics` heartbeat, the build stages, the assigned jobs and the waiting build (live) |
-| `InstanceContext` | 13 `Windowed` averages, `active_builds`, `pending_builds`, `total_workers`, `idle_workers`, `cpu_core_score_mean`, `compression_ratio`, `storage_download_rate_mbps`, `storage_upload_rate_mbps`, `input_download_costs_by_bytes`, `output_upload_costs`, `substitute_transfer_costs_by_bytes`, `download_slots`, `upload_slots`, `downloads_in_flight`, `uploads_in_flight`, `storage_backlog_limit_secs`, `storage_backlog` | `instance_metrics_pass`, see below. The two in-flight counts and `storage_backlog` come from the build stages at assignment time |
+| `InstanceContext` | 13 `Windowed` averages, `active_builds`, `pending_builds`, `total_workers`, `idle_workers`, `cpu_core_score_mean`, `compression_ratio`, `storage_download_rate_mbps`, `storage_upload_rate_mbps`, `input_download_costs_by_bytes`, `output_upload_costs`, `substitute_transfer_costs_by_bytes`, `downloads_in_flight`, `uploads_in_flight`, `concurrent_upload_window_secs`, `storage_backlog` | `instance_metrics_pass`, see below. The two in-flight counts and `storage_backlog` come from the build stages at assignment time |
 
 - `missing_count`, `missing_nar_size`, `missing_download_size` and `outputs_present` are per worker. The server can compare the inputs and outputs of each job against the store summary for that worker (see [Store Summary](../proto/capabilities-and-dispatch.md#store-summary)). The server can count every input as missing and every output as absent for a worker with no summary.
 - `collect_missing_paths` can walk from the direct inputs over all references. The search stops at each path in the worker's store, because a stored path always has its references beside it. Three totals come from that walk: paths, NAR bytes and compressed bytes.
@@ -85,7 +85,7 @@ flowchart LR
     - `short_builds_deadline` can stay fixed while only short builds block the waiting build. New builds can't use the reserved resources after this deadline. The short builds then finish and free their RAM and cores.
     - A short build can still run 600 seconds after its expected end. The scheduler can then clear `short_job_ids` and set a new deadline. New short builds can start again and the worker doesn't stay idle. The limit is 2 new deadlines of this kind per wait (`SHORT_BUILD_OVERRUN_ACCEPT_LIMIT_PER_WAIT`). This limit can keep repeated overruns from delaying the waiting build forever.
     - The reported free RAM can be too low even without blocking jobs. The report can be old. Programs outside jobs can use the RAM. `unblocked_check_time` is the time of the first check after `short_builds_deadline` at which running jobs do not block waiting builds. The scheduler can set a new deadline 30 seconds after that time (`FREE_RAM_REPORT_SETTLE_TIME`). Checks do not run while all cores or build slots of a worker are in use. The deadline alone cannot show when the last job ended.
-    - Assignment of the build to any worker can end the wait. A lost or draining worker can end the wait too. A veto by `RecentRejectionRule` can end the wait at once. A refusal by `TransferLimitRule` can end the wait only from 600 seconds after `unblocked_check_time`.
+    - Assignment of the build to any worker can end the wait. A lost or draining worker can end the wait too. A veto by `RecentRejectionRule` can end the wait immediately. A total below `ASSIGN_FLOOR` can end the wait only when the worker has enough free RAM and cores.
 
 ## Build Stages
 
@@ -99,25 +99,28 @@ A build job passes through `Prefetch`, `Build` and `Upload`. On each entry into 
 
 A released job drops out of these counts together with its slot.
 
-`SchedulerCore::storage_backlog` in `actor.rs` can fill `InstanceContext::storage_backlog` before each assignment round. `TransferLimitRule::veto` can read the result.
+`SchedulerCore::storage_backlog` in `actor.rs` can fill `InstanceContext::storage_backlog` before each assignment round. `TransferLimitRule::score` can read the result.
 
 | Field | Meaning |
 |---|---|
-| `storage_backlog_limit_secs` | `scheduler.storageBacklogSecs`, copied by the instance metrics pass. `0` switches the backlog off |
+| `concurrent_upload_window_secs` | `scheduler.storageBacklogSecs`, copied by the instance metrics pass. `0` switches the backlog off |
 | `storage_backlog.download_secs` | Missing NAR bytes over 1 MiB of build jobs with no stage or in `Prefetch`, over `storage_download_rate_mbps`. Substitutions and jobs with `outputs_present` stay out |
-| `storage_backlog.expected_uploads` | `ExpectedUpload { starts_in_secs, nar_bytes }` per build job with an output over 1 MiB, sorted by `starts_in_secs`. Not serialized |
-| `storage_backlog.upload_secs` | Uploads of `expected_uploads` with `starts_in_secs <= limit`, over `storage_upload_rate_mbps`. Only for the decision record and the metric |
+| `storage_backlog.expected_uploads` | `ExpectedUpload { starts_in_secs, compressed_bytes }` per build job with an expected upload over 1 MiB, sorted by `starts_in_secs`. Not serialized |
+| `storage_backlog.upload_secs` | Uploads of `expected_uploads` with `starts_in_secs <= window`, over `storage_upload_rate_mbps`. Only for the decision record and the metric |
 
 - `upload_expected_at` is the assignment time plus `download_secs + path_secs + build_secs` of the winning `TimeEstimate`. Jobs taken over after a reconnect have no value and enter the list only in `Upload`.
-- `starts_in_secs` is `0` in `Upload`, `0` for `upload_expected_at` up to `limit` seconds in the past and `upload_expected_at - now` otherwise. Older values drop out.
-- Bytes are stored bytes, NAR bytes times `compression_ratio`. A direction without a learned rate can give 0 seconds only.
-- `t_u` is `secs_until_upload` of the candidate. `upload_bytes_starting_near(t_u, limit)` can sum the uploads with `|starts_in_secs - t_u| <= limit`.
-- The veto can apply to a build job with a download or an output over 1 MiB (or an unknown output).
-- Veto condition: `download_secs > 0 && download_secs + own_download > limit`, or `upload(t_u) > 0 && upload(t_u) + own_upload > limit`, all in seconds.
-- `own_download` and `own_upload` are 0 once `waited >= WAITED_LIMITS_UNTIL_OWN_TRANSFER_IS_IGNORED * limit`, with `waited = now - ready_at`. Such a build can start as soon as the transfers due fit the limit and long waiting builds start at the storage rate.
-- `prioritized`, `build_request` and `ifd` jobs get no exception.
-- The slot hold is still a penalty in `TransferLimitRule::score`. The decision record can tell both apart. A backlog hold can put `TransferLimitRule` into `vetoes`. A slot hold can give the rule `-4000` points.
-- A stage change out of `Prefetch` can request the signal to idle workers while the limit is above 0. Released jobs do the same.
+- `starts_in_secs` = `0` for jobs in `Upload` and for jobs with an `upload_expected_at` at most `window` seconds in the past. All later jobs have `upload_expected_at - now`. Jobs with an earlier `upload_expected_at` don't count.
+- `expected_upload_bytes` = `output_nar_bytes * compressed_per_output_byte`. `compression_ratio` can replace missing `compressed_per_output_byte`.
+    - `BUILD_SAMPLES_SINCE` can read the ratio of each earlier build from `cached_path.file_size`. The estimate can retain the median of builds for the same package.
+    - `uncached_output_compression_ratio` in `loops/build.rs` can set the ratio of substitutions from `derivation_output.file_size`. Outputs that are already stored count as 0 bytes.
+- Directions without a learned rate get only 0 seconds.
+- `t_u` is the `secs_until_upload` of the candidate. `upload_bytes_starting_near(t_u, window)` can sum the uploads with `|starts_in_secs - t_u| <= window`.
+- Build job score = `-min(due_downloads + due_uploads, MAX_TRANSFER_PENALTY)` at 1 point per second.
+    - `due_downloads` = `storage_backlog.download_secs` for a missing input size over 1 MiB, else 0. Substitutions get 0. Jobs with `outputs_present` get 0 too.
+    - `due_uploads` = `upload_bytes_starting_near(t_u, window)` seconds for the job's own uploads over 1 MiB or with an unknown size, otherwise 0.
+- No veto is part of this rule. Jobs with `prioritized`, `build_request` or `ifd` get the same cost.
+- Upload acceptance on the server can limit storage bandwidth with `upload.concurrency` and `upload.bytesBudget`. Reservations keep build RAM until the end of the upload.
+- `builds_held_by_transfer_limit` can count builds with no veto and a total below `ASSIGN_FLOOR` that reach the floor without this rule.
 - Limit: running transfers stay in the sum with their full size until the end.
 - Limit: builds without an output size estimate add 0 to the due uploads.
 
@@ -237,7 +240,7 @@ Every `metrics.instanceIntervalSecs` (30 s), `instance_metrics_pass` can run and
 
 - The scheduler can sort the scored candidate list by the value of `total`. Ties resolve to the smaller job ID. Find the cap of the candidate list with [Assignment](../proto/capabilities-and-dispatch.md#assignment).
 - The scheduler will assign the first candidate passing `wins` as its check. A passing candidate is unvetoed, with `total >= ASSIGN_FLOOR` (0.0). A vetoed higher candidate will stay pending. The worker will idle this round without a passing candidate.
-- Vetoes can keep a job pending regardless of total score. A large bonus cannot override a veto. `ResourceSaturationRule`, `CoreSaturationRule`, `TransferLimitRule` and `RecentRejectionRule` can cast vetoes.
+- Vetoes can keep a job pending regardless of total score. A large bonus cannot override a veto. `ResourceSaturationRule`, `CoreSaturationRule` and `RecentRejectionRule` can cast vetoes.
 - The scheduler can score each eligible candidate build for the requesting worker, from best to worst, against every other worker with an active idle build slot and free build capacity (`HigherScoringWorker`, `SchedulerCore::other_idle_build_worker_ids`). Idle workers (`ScoringPolicy::vetoes_all_builds`) that reach capacity leave this list. Other workers at capacity count only as busy workers. A higher score from a different worker can let the requesting worker skip that candidate. Each other worker can take at most one skipped build per free build slot. The first candidate with no better worker is the winner. The requesting worker can keep that candidate on a tie. Builds reserved for the requesting worker during a wait for free RAM never receive a skip.
 - Busy workers can count as better workers (`HigherScoringWorker.time_until_free`). Other workers with a build that can finish within 30 seconds (`MAX_BUSY_WORKER_WAIT_SECONDS`) also count. This includes idle workers with free build slots but no free cores. Each busy worker can have at most one skipped build for one freed slot. The score of a busy worker must exceed the score of the requesting worker by more than `ESTIMATED_TIME_POINTS_PER_SEC` points per second of waiting. Waiting time can't exceed the download seconds and path seconds that a busy worker can save. Builds with 600 seconds or more of build time on the longest chain (`NO_WAIT_DOWNSTREAM_BUILD_SECONDS`) never wait. Chain steps never wait for a busy worker. Builds that are ready for 30 seconds or more also don't wait for a busy worker. The scheduler can compute the score from the load after the end of the next build for each busy worker. The scheduler can subtract that build from the builds already assigned and remove the CPU millicores and reserved RAM of that build. The veto on that load can still apply. Builds with a predicted end time in the past don't count as the next build to finish. Workers without a build with a future predicted end time don't become busy candidates.
 - Every decision, rejected candidates included, will go into a 200-entry ring for the [Job Board](../../ui/job-board.md#job-inspection).

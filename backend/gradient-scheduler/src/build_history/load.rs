@@ -22,8 +22,16 @@ SELECT m.id, m.created_at, m.derivation, m.architecture, coalesce(m.pname, '') A
        coalesce(m.input_pnames, '{}') AS input_pnames, m.build_cores, m.peak_ram_mb,
        m.build_time_ms, m.cpu_time_ms, m.concurrent_builds, m.cpu_core_score, m.oom_killed,
        m.worker_registration, m.team_worker, m.project,
-       m.required_features, m.prefer_local_build, m.output_count, m.output_nar_bytes, m.cpu_ram_phases
+       m.required_features, m.prefer_local_build, m.output_count, m.output_nar_bytes,
+       stored.output_compressed_nar_bytes, m.cpu_ram_phases
 FROM derivation_metric m
+LEFT JOIN LATERAL (
+    SELECT sum(path.file_size)::bigint AS output_compressed_nar_bytes
+    FROM derivation_output o
+    CROSS JOIN LATERAL (SELECT max(c.file_size) AS file_size FROM cached_path c WHERE c.hash = o.hash) path
+    WHERE o.derivation = m.derivation
+    HAVING count(path.file_size) = m.output_count
+) stored ON true
 WHERE coalesce(m.completed_at, m.created_at) >= $1 AND m.output_count > 0
 ORDER BY m.created_at
 "#,
@@ -49,6 +57,7 @@ struct SampleRow {
     team_worker: Option<TeamWorkerId>,
     project: Option<ProjectId>,
     output_nar_bytes: Option<i64>,
+    output_compressed_nar_bytes: Option<i64>,
     output_count: i32,
     prefer_local_build: bool,
     required_features: Vec<String>,
@@ -97,6 +106,9 @@ impl SampleRow {
                 reported_build_ms: positive(self.build_time_ms).map(|ms| ms as f64),
                 cpu_time_ms: positive(self.cpu_time_ms),
                 output_nar_bytes: positive(self.output_nar_bytes),
+                compressed_per_output_byte: positive(self.output_compressed_nar_bytes)
+                    .zip(positive(self.output_nar_bytes))
+                    .map(|(compressed, nar)| compressed as f64 / nar as f64),
                 lower_bound: self.oom_killed || self.build_time_ms.is_none(),
                 created_at: self.created_at,
                 traits: DerivationTraits {
@@ -211,7 +223,7 @@ mod tests {
             .expect("the feature link is written");
         }
         for (derivation, name, hash, own_nar_size, stored_nar_size) in [
-            (local, "out", "hash-out", Some(10), None),
+            (local, "out", "hash-out", Some(10), Some(10)),
             (local, "dev", "hash-dev", None, Some(25)),
             (plain, "out", "hash-plain", None, None),
         ] {
@@ -234,6 +246,7 @@ mod tests {
                     hash: hash.into(),
                     package: name.into(),
                     nar_size: stored_nar_size,
+                    file_size: Some(stored_nar_size / 5),
                     created_at: test_date(),
                     ..Default::default()
                 },
@@ -376,7 +389,14 @@ mod tests {
         assert_eq!(loaded, read_through_the_derivation);
         let summary: Vec<_> = loaded
             .iter()
-            .map(|s| (s.derivation, s.traits.clone(), s.output_nar_bytes))
+            .map(|s| {
+                (
+                    s.derivation,
+                    s.traits.clone(),
+                    s.output_nar_bytes,
+                    s.compressed_per_output_byte,
+                )
+            })
             .collect();
         assert_eq!(
             summary,
@@ -389,6 +409,7 @@ mod tests {
                         outputs: 2,
                     },
                     Some(35),
+                    Some(0.2),
                 ),
                 (
                     plain,
@@ -396,17 +417,25 @@ mod tests {
                         outputs: 1,
                         ..DerivationTraits::default()
                     },
+                    None,
                     None
                 ),
             ]
         );
 
+        let loaded_after_deletion: Vec<Sample> = loaded
+            .into_iter()
+            .map(|sample| Sample {
+                compressed_per_output_byte: None,
+                ..sample
+            })
+            .collect();
         derivation::Entity::delete_by_id(local)
             .exec(&conn)
             .await
             .expect("garbage collection deletes the derivation");
         let after_deletion = samples_by_derivation(BUILD_SAMPLES_SINCE.bind([since.into()])).await;
-        assert_eq!(after_deletion, loaded);
+        assert_eq!(after_deletion, loaded_after_deletion);
 
         gradient_db::rows::insert::<derivation_metric::Entity, _>(
             &conn,
@@ -423,7 +452,7 @@ mod tests {
         .expect("a row of an older server without copied derivation values is written");
         assert_eq!(
             samples_by_derivation(BUILD_SAMPLES_SINCE.bind([since.into()])).await,
-            loaded
+            loaded_after_deletion
         );
         db.finish().await;
     }
@@ -434,7 +463,7 @@ SELECT m.id, m.created_at, m.derivation, m.architecture, coalesce(m.pname, '') A
        coalesce(m.input_pnames, '{}') AS input_pnames, m.build_cores, m.peak_ram_mb,
        m.build_time_ms, m.cpu_time_ms, m.concurrent_builds, m.cpu_core_score, m.oom_killed,
        m.worker_registration, m.team_worker, m.project,
-       outputs.output_nar_bytes, outputs.output_count, d.prefer_local_build,
+       outputs.output_nar_bytes, outputs.output_compressed_nar_bytes, outputs.output_count, d.prefer_local_build,
        coalesce((SELECT array_agg(s.name ORDER BY s.name COLLATE "C")
                  FROM derivation_feature f JOIN system_requirement s ON s.id = f.feature
                  WHERE f.derivation = m.derivation AND s.kind = 'feature'),
@@ -446,6 +475,8 @@ CROSS JOIN LATERAL (
     SELECT sum(coalesce(o.nar_size,
                         (SELECT max(c.nar_size) FROM cached_path c WHERE c.hash = o.hash)))::bigint
                AS output_nar_bytes,
+           sum((SELECT max(c.file_size) FROM cached_path c WHERE c.hash = o.hash))::bigint
+               AS output_compressed_nar_bytes,
            count(*)::int AS output_count
     FROM derivation_output o WHERE o.derivation = m.derivation
 ) outputs

@@ -131,6 +131,7 @@ impl BuildHistory {
                 reported_build_ms: None,
                 cpu_time_ms: None,
                 output_nar_bytes: None,
+                compressed_per_output_byte: None,
                 lower_bound: true,
                 created_at: gradient_types::now(),
                 traits: key.traits,

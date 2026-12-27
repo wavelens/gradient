@@ -42,7 +42,7 @@ use crate::proxy_running_totals::{
     sum_running_job_totals_by_worker,
 };
 use crate::proxy_work_totals::{ProxyWorkTotals, ProxyWorkTotalsLastCalculationAndSend};
-use crate::storage_backlog::{AssignedJobTransfers, BuildTransfer, TransferLoadSnapshot};
+use crate::storage_backlog::{AssignedJobTransfers, BuildTransfer};
 use crate::uncommitted_job_assignments::{UncommittedJobAssignment, UncommittedJobAssignments};
 use gradient_pool::session_port::{SessionPort, SessionSignal};
 use gradient_pool::worker_pool::{WorkerConnection, WorkerSlotFreeSoon};
@@ -867,7 +867,6 @@ pub struct SchedulerCore {
     latest_instance_snapshot: Arc<InstanceContext>,
     fill_pending: bool,
     next_fill_workers: NextFillWorkers,
-    transfer_limited_workers: BTreeSet<String>,
     self_actor_ref: Option<ActorRef<SchedulerMsg>>,
     transfers: AssignedJobTransfers,
     minute_stats: &'static MinuteStats,
@@ -927,18 +926,12 @@ impl SchedulerCore {
                 continue;
             }
             if !self.has_free_slot_for_any_job(&worker) {
-                self.transfer_limited_workers.remove(&worker);
                 continue;
             }
             let instance = Arc::clone(&self.latest_instance_snapshot);
             let picked = self.assign_pending_jobs(&worker, &instance);
             timer.lap("picks");
             let reached_fill_limit = picked.len() == MAX_JOBS_PER_WORKER_PER_FILL;
-            if !reached_fill_limit && self.worker_can_take_more_builds(&worker) {
-                self.transfer_limited_workers.insert(worker.clone());
-            } else {
-                self.transfer_limited_workers.remove(&worker);
-            }
             if self.send_assignments(&worker, picked) && reached_fill_limit {
                 self.request_one_worker_fill(&worker);
                 fill_limit_hit = true;
@@ -1116,28 +1109,6 @@ impl SchedulerCore {
         }
     }
 
-    fn worker_can_take_more_builds(&self, worker: &str) -> bool {
-        self.tracker
-            .count_eligible_queued_jobs(worker, &JobKind::Build)
-            > 0
-            && self.can_take_job(worker, &JobKind::Build, &self.latest_instance_snapshot)
-    }
-
-    fn fill_after_transfer_load_drop(&mut self, before: TransferLoadSnapshot) {
-        if !before.any_value_decreased(self.transfers.transfer_load()) {
-            return;
-        }
-        for worker in std::mem::take(&mut self.transfer_limited_workers) {
-            self.request_one_worker_fill(&worker);
-        }
-    }
-
-    fn remove_worker_transfers(&mut self, worker: &str) {
-        let before = self.transfers.transfer_load();
-        self.transfers.remove_worker_transfers(worker);
-        self.fill_after_transfer_load_drop(before);
-    }
-
     fn has_free_slot_for_any_job(&self, worker: &str) -> bool {
         [JobKind::Build, JobKind::Flake, JobKind::Exec]
             .iter()
@@ -1166,11 +1137,9 @@ impl SchedulerCore {
     }
 
     fn enter_stage(&mut self, worker: &str, job_id: &str, stage: BuildStage) {
-        let before = self.transfers.transfer_load();
         if self.pool.enter_stage(worker, job_id, stage) {
             self.transfers.set_job_stage(worker, job_id, stage);
         }
-        self.fill_after_transfer_load_drop(before);
         self.request_one_worker_fill(worker);
     }
 
@@ -1180,9 +1149,7 @@ impl SchedulerCore {
     }
 
     fn release_job_without_fill(&mut self, worker: &str, job_id: &str) -> bool {
-        let before = self.transfers.transfer_load();
         self.transfers.remove_job(worker, job_id);
-        self.fill_after_transfer_load_drop(before);
         self.pool.release_job(worker, job_id)
     }
 
@@ -2124,8 +2091,7 @@ impl SchedulerCore {
         for input in disconnected_worker_build_ids {
             self.abort_waiting_assignments_for_input(input);
         }
-        self.transfer_limited_workers.remove(worker);
-        self.remove_worker_transfers(worker);
+        self.transfers.remove_worker_transfers(worker);
         let orphaned = self.pool.unregister(worker);
         self.assignment_senders.remove(worker);
         self.last_sent_ready_counts_by_worker.remove(worker);
@@ -2199,13 +2165,13 @@ impl SchedulerCore {
         instance.downloads_in_flight = self.transfers.downloads;
         instance.uploads_in_flight = self.transfers.uploads;
         let mut backlog = std::mem::take(&mut instance.storage_backlog);
-        if instance.storage_backlog_limit_secs == 0 {
+        if instance.concurrent_upload_window_secs == 0 {
             return;
         }
         self.transfers.fill_backlog(
             &mut backlog,
             Instant::now(),
-            Duration::from_secs(instance.storage_backlog_limit_secs),
+            Duration::from_secs(instance.concurrent_upload_window_secs),
             instance,
         );
         instance.storage_backlog = backlog;
@@ -2216,7 +2182,9 @@ impl SchedulerCore {
         Some(BuildTransfer {
             substitute: job.substitute,
             missing_nar_size: self.tracker.active_job_missing_nar_size(job_id),
-            output_nar_bytes: job.estimate.output_nar_bytes,
+            expected_upload_bytes: self
+                .latest_instance_snapshot
+                .expected_upload_bytes(&job.estimate),
             upload_expected_at: self.tracker.active_job_upload_expected_at(job_id),
         })
     }
@@ -2610,7 +2578,6 @@ impl Actor for CoreActor {
             latest_instance_snapshot: Arc::default(),
             fill_pending: false,
             next_fill_workers: NextFillWorkers::default(),
-            transfer_limited_workers: BTreeSet::new(),
             self_actor_ref: Some(myself.clone()),
             transfers: AssignedJobTransfers::default(),
             minute_stats: args.minute_stats,
@@ -2673,7 +2640,7 @@ impl CoreActor {
                 core.assignment_senders
                     .insert(reg.worker.clone(), reg.assignment_sender);
                 core.request_one_worker_fill(&reg.worker);
-                core.remove_worker_transfers(&reg.worker);
+                core.transfers.remove_worker_transfers(&reg.worker);
                 let last_seen = core.pool.register(
                     reg.worker.clone(),
                     reg.capabilities,
@@ -4162,7 +4129,6 @@ mod tests {
             latest_instance_snapshot: Arc::default(),
             fill_pending: false,
             next_fill_workers: NextFillWorkers::default(),
-            transfer_limited_workers: BTreeSet::new(),
             self_actor_ref: None,
             transfers: AssignedJobTransfers::default(),
             minute_stats: Box::leak(Box::new(MinuteStats::default())),
@@ -4230,14 +4196,14 @@ mod tests {
 
     const MB: u64 = 1_000_000;
 
-    fn storage_of(mb_per_sec: f64, limit_secs: u64) -> InstanceContext {
+    fn storage_of(mb_per_sec: f64, window_secs: u64) -> InstanceContext {
         let rate = Some(mb_per_sec * 8.0);
         InstanceContext {
             wait_secs: gradient_pool::score::Windowed {
                 w1h: Some(1.0),
                 ..Default::default()
             },
-            storage_backlog_limit_secs: limit_secs,
+            concurrent_upload_window_secs: window_secs,
             compression_ratio: Some(1.0),
             storage_upload_rate_mbps: rate,
             storage_download_rate_mbps: rate,
@@ -4263,93 +4229,52 @@ mod tests {
         std::iter::from_fn(|| assigned_build_with(core, "w1", instance)).collect()
     }
 
+    fn builds_held_by_transfer_limit(core: &SchedulerCore) -> usize {
+        core.tracker
+            .latest_storage_backlog()
+            .builds_held_by_transfer_limit
+    }
+
     #[test]
-    fn held_builds_stay_held_although_their_wait_bonus_is_full() {
+    fn builds_with_large_outputs_start_together() {
         let mut core = core_with_a_128_gb_worker();
         let instance = storage_of(1.0, 120);
         for _ in 0..20 {
             pending_upload(&mut core, 50 * MB, None, 600);
         }
 
-        assert_eq!(assign_all(&mut core, &instance).len(), 2);
-        assert_eq!(
-            core.tracker
-                .latest_storage_backlog()
-                .builds_held_by_transfer_limit,
-            18
-        );
+        assert_eq!(assign_all(&mut core, &instance).len(), 20);
+        assert_eq!(builds_held_by_transfer_limit(&core), 0);
     }
 
     #[test]
-    fn long_builds_start_only_as_many_as_fit_around_their_upload() {
+    fn a_build_waits_while_uploads_of_over_an_hour_are_due_and_starts_after_its_wait() {
         let mut core = core_with_a_128_gb_worker();
-        let instance = storage_of(100.0, 120);
-        for _ in 0..200 {
-            pending_upload(&mut core, 500 * MB, Some(600_000), 600);
-        }
+        let instance = storage_of(1.0, 120);
+        pending_upload(&mut core, 5_000 * MB, None, 0);
+        assert_eq!(assign_all(&mut core, &instance).len(), 1);
 
-        let started = assign_all(&mut core, &instance);
-        assert_eq!(
-            started.len(),
-            24,
-            "5 s of upload each fit 24 times into 120 s"
-        );
-
-        core.enter_stage("w1", &started[0], BuildStage::Upload);
-        assert_eq!(
-            assign_all(&mut core, &instance).len(),
-            1,
-            "an upload that starts now leaves the window around a later upload"
-        );
-    }
-
-    #[test]
-    fn an_overdue_upload_stops_counting_after_the_limit() {
-        let mut core = core_with_a_128_gb_worker();
-        let instance = storage_of(1.0, 1);
         pending_upload(&mut core, 50 * MB, None, 0);
+        assert!(assign_all(&mut core, &instance).is_empty());
+        assert_eq!(builds_held_by_transfer_limit(&core), 1);
+
+        pending_upload(&mut core, 50 * MB, None, 600);
+        assert_eq!(assign_all(&mut core, &instance).len(), 1);
+    }
+
+    #[test]
+    fn an_overdue_upload_stops_counting_after_the_window() {
+        let mut core = core_with_a_128_gb_worker();
+        let mut instance = storage_of(1.0, 1);
         pending_upload(&mut core, 50 * MB, None, 0);
         assert_eq!(assign_all(&mut core, &instance).len(), 1);
+        core.refresh_instance_context(&mut instance);
+        assert_eq!(instance.storage_backlog.expected_uploads.len(), 1);
 
         std::thread::sleep(Duration::from_millis(1_100));
+        core.refresh_instance_context(&mut instance);
 
-        assert_eq!(assign_all(&mut core, &instance).len(), 1);
-    }
-
-    fn pending_large_download(core: &mut SchedulerCore) -> String {
-        pending_build(core, 1_000, |job| {
-            job.shared_direct_input_store_paths_with_probe_words_and_nar_sizes =
-                [crate::missing_download_paths::StorePathNode::without_references(None, 5 << 20)]
-                    .into();
-        })
-    }
-
-    #[test]
-    fn a_worker_held_by_the_download_limit_gets_its_build_when_a_download_ends() {
-        let mut core = core_with_a_128_gb_worker();
-        register_build_and_eval_worker(&mut core, "w2");
-        set_all_job_limits(&mut core, "w2");
-        core.pool
-            .update_metrics("w2", 0.0, 118_000, None, None, None);
-        core.pool.set_job_limit("w1", &JobKind::Build, 1);
-        core.latest_instance_snapshot = Arc::new(InstanceContext {
-            download_slots: 1,
-            ..Default::default()
-        });
-        let mut on_a = assignment_channel(&mut core, "w1");
-        let mut on_b = assignment_channel(&mut core, "w2");
-        let downloading = pending_large_download(&mut core);
-        fill(&mut core);
-        assert_eq!(received(&mut on_a), vec![downloading.clone()]);
-        core.enter_stage("w1", &downloading, BuildStage::Prefetch);
-        let waiting = pending_large_download(&mut core);
-        fill(&mut core);
-        assert!(received(&mut on_b).is_empty(), "the download limit holds B");
-
-        core.enter_stage("w1", &downloading, BuildStage::Build);
-        core.fill_requested_workers();
-
-        assert_eq!(received(&mut on_b), vec![waiting]);
+        assert!(instance.storage_backlog.expected_uploads.is_empty());
     }
 
     #[test]
@@ -5525,10 +5450,10 @@ mod tests {
                         None => (now.duration_since(at) <= limit).then_some(0.0),
                     })
             };
-            if let (Some(starts_in_secs), Some(nar_bytes)) =
+            if let (Some(starts_in_secs), Some(compressed_bytes)) =
                 (starts_in_secs, large(job.estimate.output_nar_bytes))
             {
-                uploads.push((starts_in_secs, nar_bytes));
+                uploads.push((starts_in_secs, compressed_bytes));
             }
         }
         uploads.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
@@ -5546,7 +5471,7 @@ mod tests {
         let mut uploads: Vec<(f64, u64)> = backlog
             .expected_uploads
             .iter()
-            .map(|upload| (upload.starts_in_secs, upload.nar_bytes))
+            .map(|upload| (upload.starts_in_secs, upload.compressed_bytes))
             .collect();
         uploads.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
         (backlog.download_secs, uploads)
@@ -5830,7 +5755,7 @@ mod tests {
         let mut core = core_with_a_128_gb_worker();
         core.pool.unregister("w1");
         core.latest_instance_snapshot = Arc::new(InstanceContext {
-            storage_backlog_limit_secs: 120,
+            concurrent_upload_window_secs: 120,
             ..InstanceContext::default()
         });
         let workers: Vec<_> = (0..16)
@@ -5915,7 +5840,7 @@ mod tests {
         let mut core = core_with_a_128_gb_worker();
         core.pool.unregister("w1");
         core.latest_instance_snapshot = Arc::new(InstanceContext {
-            storage_backlog_limit_secs: 120,
+            concurrent_upload_window_secs: 120,
             ..InstanceContext::default()
         });
         for index in 0..16 {

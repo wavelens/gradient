@@ -50,12 +50,11 @@ pub struct SchedulerArgs {
     #[arg(default_value = "3600")]
     pub input_fetch_timeout_secs: NonZeroU64,
 
-    /// Seconds of storage transfer work that may be due before the scheduler holds back a build
-    /// with a transfer over 1 MiB. Downloads count from now. Uploads count within this many seconds
-    /// of the build's own expected upload. Times use the learned rate of the server's storage. A
-    /// build without an output size estimate adds nothing to the due uploads. A running transfer
-    /// counts with its full size until it ends. A build that waited ten times this value no
-    /// longer counts its own transfer and starts once the due work fits. 0 turns the hold off.
+    /// The window in seconds around a build's expected upload time where other builds' uploads count
+    /// as simultaneous. These uploads and all due downloads need storage time. The scheduler can
+    /// subtract 1 point from the build score for each second of that storage time. Only builds with a
+    /// transfer larger than 1 MiB get a penalty. Uploads that don't start within this many seconds of
+    /// the expected time no longer count. Use 0 to disable the score penalty.
     #[arg(default_value = "120")]
     pub storage_backlog_secs: u64,
 }

@@ -71,6 +71,7 @@ pub struct BuildEstimate {
     pub avg_cores: Option<f64>,
     pub output_nar_bytes: Option<u64>,
     pub output_nar_bytes_known: bool,
+    pub compressed_per_output_byte: Option<f64>,
     pub own_samples: u32,
     pub ram_floor: Vec<(u32, u64)>,
     pub max_cores: Option<u32>,
@@ -89,6 +90,7 @@ pub static NO_ESTIMATE: BuildEstimate = BuildEstimate {
     avg_cores: None,
     output_nar_bytes: None,
     output_nar_bytes_known: false,
+    compressed_per_output_byte: None,
     own_samples: 0,
     ram_floor: Vec::new(),
     max_cores: None,
@@ -130,10 +132,19 @@ impl BuildEstimate {
     }
 
     pub fn learn(&mut self, fresh: BuildEstimate) {
-        let output_nar_bytes = if self.output_nar_bytes_known {
-            self.output_nar_bytes
+        let (output_nar_bytes, compressed_per_output_byte) = if self.output_nar_bytes_known {
+            (
+                self.output_nar_bytes,
+                self.compressed_per_output_byte
+                    .or(fresh.compressed_per_output_byte),
+            )
         } else {
-            fresh.output_nar_bytes.or(self.output_nar_bytes)
+            (
+                fresh.output_nar_bytes.or(self.output_nar_bytes),
+                fresh
+                    .compressed_per_output_byte
+                    .or(self.compressed_per_output_byte),
+            )
         };
         let output_nar_bytes_known = self.output_nar_bytes_known || fresh.output_nar_bytes_known;
         let mut ram_floor = fresh.ram_floor.clone();
@@ -145,6 +156,7 @@ impl BuildEstimate {
         *self = BuildEstimate {
             output_nar_bytes,
             output_nar_bytes_known,
+            compressed_per_output_byte,
             ram_floor,
             ..fresh
         };
@@ -186,6 +198,28 @@ mod tests {
 
         learned.learn(BuildEstimate::default());
         assert_eq!(learned.output_nar_bytes, Some(5_000));
+    }
+
+    #[test]
+    fn a_learned_compression_ratio_only_fills_in_beside_a_known_output_size() {
+        let build = |output_nar_bytes_known, compressed_per_output_byte| BuildEstimate {
+            output_nar_bytes: Some(1_000),
+            output_nar_bytes_known,
+            compressed_per_output_byte,
+            ..BuildEstimate::default()
+        };
+
+        for (known, old, fresh, expected) in [
+            (true, Some(0.1), Some(0.5), Some(0.1)),
+            (true, None, Some(0.5), Some(0.5)),
+            (false, Some(0.1), Some(0.5), Some(0.5)),
+            (false, Some(0.1), None, Some(0.1)),
+        ] {
+            let mut estimate = build(known, old);
+            estimate.learn(build(false, fresh));
+
+            assert_eq!(estimate.compressed_per_output_byte, expected);
+        }
     }
 
     #[test]

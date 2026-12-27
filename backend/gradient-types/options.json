@@ -1132,7 +1132,7 @@
     "flag": "scheduler-storage-backlog-secs",
     "env": "GRADIENT_SCHEDULER_STORAGE_BACKLOG_SECS",
     "type": "u64",
-    "description": "Seconds of storage transfer work that may be due before the scheduler holds back a build\nwith a transfer over 1 MiB. Downloads count from now. Uploads count within this many seconds\nof the build's own expected upload. Times use the learned rate of the server's storage. A\nbuild without an output size estimate adds nothing to the due uploads. A running transfer\ncounts with its full size until it ends. A build that waited ten times this value no\nlonger counts its own transfer and starts once the due work fits. 0 turns the hold off.",
+    "description": "The window in seconds around a build's expected upload time where other builds' uploads count\nas simultaneous. These uploads and all due downloads need storage time. The scheduler can\nsubtract 1 point from the build score for each second of that storage time. Only builds with a\ntransfer larger than 1 MiB get a penalty. Uploads that don't start within this many seconds of\nthe expected time no longer count. Use 0 to disable the score penalty.",
     "default": "120",
     "values": []
   },

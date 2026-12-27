@@ -61,6 +61,7 @@ pub struct Sample {
     pub reported_build_ms: Option<f64>,
     pub cpu_time_ms: Option<u64>,
     pub output_nar_bytes: Option<u64>,
+    pub compressed_per_output_byte: Option<f64>,
     pub lower_bound: bool,
     pub created_at: NaiveDateTime,
     pub traits: DerivationTraits,
@@ -200,6 +201,11 @@ impl Model {
             output_nar_bytes: curve(Target::OutputNar)
                 .map(|curve| at_reference_cores(curve).round() as u64),
             output_nar_bytes_known: false,
+            compressed_per_output_byte: median(
+                own.iter()
+                    .filter_map(|(_, sample)| sample.compressed_per_output_byte)
+                    .collect(),
+            ),
             own_samples: u32::try_from(own.iter().filter(|(_, s)| !s.lower_bound).count())
                 .unwrap_or(u32::MAX),
             ram_floor: own
@@ -383,6 +389,7 @@ mod tests {
             reported_build_ms: Some(ms),
             cpu_time_ms: None,
             output_nar_bytes: Some(1_000_000),
+            compressed_per_output_byte: None,
             lower_bound: false,
             created_at: now(),
             traits: DerivationTraits::default(),
@@ -467,6 +474,27 @@ mod tests {
         assert!(source_ram > 50_000, "source build {source_ram}");
         assert!(wheel_ram < 10_000, "wheel build {wheel_ram}");
     }
+
+    #[test]
+    fn the_compression_ratio_is_the_median_of_the_own_builds() {
+        let mut samples: Vec<Sample> = [Some(0.1), Some(0.2), Some(0.9), None]
+            .into_iter()
+            .map(|compressed_per_output_byte| Sample {
+                compressed_per_output_byte,
+                ..sample("lib", &["cmake"], 16, 1_000, 10_000.0)
+            })
+            .collect();
+        samples.push(sample("other", &["cmake"], 16, 1_000, 10_000.0));
+        let model = Model::fit(&samples);
+        let ratio = |key: &GroupKey| {
+            let estimate = model.estimate(key, &own(&samples, key));
+            estimate.compressed_per_output_byte
+        };
+
+        assert_eq!(ratio(&key("lib", &["cmake"])), Some(0.2));
+        assert_eq!(ratio(&key("other", &["cmake"])), None);
+    }
+
     #[test]
     fn an_out_of_memory_kill_is_no_similar_build() {
         let mut samples = python_packages();

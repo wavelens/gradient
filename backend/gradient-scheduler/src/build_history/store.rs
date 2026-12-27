@@ -240,6 +240,7 @@ mod tests {
                 reported_build_ms: (!oom).then_some(1.0),
                 cpu_time_ms: None,
                 output_nar_bytes: None,
+                compressed_per_output_byte: None,
                 lower_bound: oom,
                 created_at: gradient_types::now(),
                 traits: Default::default(),

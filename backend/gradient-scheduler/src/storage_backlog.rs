@@ -15,7 +15,7 @@ use gradient_wire::types::BuildStage;
 pub(crate) struct BuildTransfer {
     pub(crate) substitute: bool,
     pub(crate) missing_nar_size: Option<u64>,
-    pub(crate) output_nar_bytes: Option<u64>,
+    pub(crate) expected_upload_bytes: Option<u64>,
     pub(crate) upload_expected_at: Option<Instant>,
 }
 
@@ -27,23 +27,6 @@ struct AssignedJobTransfer {
 
 type ExpectedUploadKey = (Option<Instant>, String, String);
 
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct TransferLoadSnapshot {
-    downloads: u32,
-    uploads: u32,
-    download_bytes: u64,
-    expected_uploads: usize,
-}
-
-impl TransferLoadSnapshot {
-    pub(crate) fn any_value_decreased(self, after: Self) -> bool {
-        after.downloads < self.downloads
-            || after.uploads < self.uploads
-            || after.download_bytes < self.download_bytes
-            || after.expected_uploads < self.expected_uploads
-    }
-}
-
 #[derive(Debug, Default)]
 pub(crate) struct AssignedJobTransfers {
     by_worker: HashMap<String, HashMap<String, AssignedJobTransfer>>,
@@ -54,15 +37,6 @@ pub(crate) struct AssignedJobTransfers {
 }
 
 impl AssignedJobTransfers {
-    pub(crate) fn transfer_load(&self) -> TransferLoadSnapshot {
-        TransferLoadSnapshot {
-            downloads: self.downloads,
-            uploads: self.uploads,
-            download_bytes: self.download_bytes,
-            expected_uploads: self.expected_uploads.len(),
-        }
-    }
-
     pub(crate) fn set_job_transfer_data(
         &mut self,
         worker: &str,
@@ -124,29 +98,27 @@ impl AssignedJobTransfers {
         &self,
         backlog: &mut StorageBacklog,
         now: Instant,
-        limit: Duration,
+        window: Duration,
         instance: &InstanceContext,
     ) {
         backlog.download_secs = instance.download_storage_secs(self.download_bytes);
         backlog.expected_uploads.clear();
         backlog
             .expected_uploads
-            .extend(
-                self.expected_uploads
-                    .iter()
-                    .filter_map(|((starts_at, _, _), nar_bytes)| {
-                        let starts_in_secs = match starts_at {
-                            None => 0.0,
-                            Some(at) => seconds_until(*at, now, limit)?,
-                        };
-                        Some(ExpectedUpload {
-                            starts_in_secs,
-                            nar_bytes: *nar_bytes,
-                        })
-                    }),
-            );
+            .extend(self.expected_uploads.iter().filter_map(
+                |((starts_at, _, _), compressed_bytes)| {
+                    let starts_in_secs = match starts_at {
+                        None => 0.0,
+                        Some(at) => seconds_until(*at, now, window)?,
+                    };
+                    Some(ExpectedUpload {
+                        starts_in_secs,
+                        compressed_bytes: *compressed_bytes,
+                    })
+                },
+            ));
         backlog.upload_secs = instance
-            .upload_storage_secs(backlog.upload_bytes_starting_near(0.0, limit.as_secs_f64()));
+            .upload_storage_secs(backlog.upload_bytes_starting_near(0.0, window.as_secs_f64()));
     }
 
     fn entry(&self, worker: &str, job_id: &str) -> Option<AssignedJobTransfer> {
@@ -192,12 +164,12 @@ impl AssignedJobTransfers {
                 None => return,
             }
         };
-        let Some(nar_bytes) = large_bytes(build.output_nar_bytes) else {
+        let Some(compressed_bytes) = large_bytes(build.expected_upload_bytes) else {
             return;
         };
         let key = (starts_at, worker.to_owned(), job_id.to_owned());
         if add {
-            self.expected_uploads.insert(key, nar_bytes);
+            self.expected_uploads.insert(key, compressed_bytes);
         } else {
             self.expected_uploads.remove(&key);
         }
@@ -217,9 +189,9 @@ fn large_bytes(bytes: Option<u64>) -> Option<u64> {
     bytes.filter(|b| *b > SMALL_TRANSFER_BYTES)
 }
 
-fn seconds_until(at: Instant, now: Instant, limit: Duration) -> Option<f64> {
+fn seconds_until(at: Instant, now: Instant, window: Duration) -> Option<f64> {
     match at.checked_duration_since(now) {
         Some(ahead) => Some(ahead.as_secs_f64()),
-        None => (now.duration_since(at) <= limit).then_some(0.0),
+        None => (now.duration_since(at) <= window).then_some(0.0),
     }
 }

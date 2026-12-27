@@ -42,8 +42,8 @@ use crate::proxy_queue_totals::{
 use crate::worker_queued_job_counts::WorkerVisibleQueueCounts;
 use gradient_pool::score::rules::estimated_time::TimeEstimate;
 use gradient_pool::score::weights::{
-    ESTIMATED_TIME_POINTS_PER_SEC, MAX_BUSY_WORKER_WAIT_SECONDS, NO_WAIT_DOWNSTREAM_BUILD_SECONDS,
-    REFERENCE_CORES, WAITING_BUILD_DELAY_LIMIT_SECS,
+    ASSIGN_FLOOR, ESTIMATED_TIME_POINTS_PER_SEC, MAX_BUSY_WORKER_WAIT_SECONDS,
+    NO_WAIT_DOWNSTREAM_BUILD_SECONDS, REFERENCE_CORES, WAITING_BUILD_DELAY_LIMIT_SECS,
 };
 use gradient_pool::score::{
     BuildEstimate, ChainRank, CoreChoice, InstanceContext, JobContext, RamFit, RamNeed,
@@ -694,11 +694,10 @@ impl ScoredCandidate {
     }
 
     fn can_start_later(&self) -> bool {
-        let transfer_limit = gradient_pool::score::rules::TransferLimitRule::NAME;
         self.rule_score_breakdown
             .vetoes
             .iter()
-            .all(|veto| is_resource_saturation_veto(veto) || veto == transfer_limit)
+            .all(|veto| is_resource_saturation_veto(veto))
             && self.choice.as_ref().is_none_or(|choice| {
                 matches!(choice.fit, RamFit::Fits | RamFit::FitsOnceRamIsReleased)
             })
@@ -824,7 +823,7 @@ fn is_resource_saturation_veto(veto: &str) -> bool {
 }
 
 fn wins(sc: &ScoredCandidate) -> bool {
-    !sc.vetoed && sc.total >= gradient_pool::score::weights::ASSIGN_FLOOR
+    !sc.vetoed && sc.total >= ASSIGN_FLOOR
 }
 
 fn wait_score(time_until_free: Option<Duration>) -> f64 {
@@ -1900,13 +1899,11 @@ impl JobTracker {
             scored
                 .iter()
                 .filter(|(_, sc)| {
-                    let breakdown = &sc.rule_score_breakdown;
                     let rule = gradient_pool::score::rules::TransferLimitRule::NAME;
-                    breakdown.vetoes.iter().any(|veto| veto == rule)
-                        || breakdown
-                            .rules
-                            .get(rule)
-                            .is_some_and(|points| *points < 0.0)
+                    let points = sc.rule_score_breakdown.rules.get(rule);
+                    !sc.vetoed
+                        && sc.total < ASSIGN_FLOOR
+                        && sc.total - points.copied().unwrap_or(0.0) >= ASSIGN_FLOOR
                 })
                 .count()
         });
@@ -2154,9 +2151,7 @@ impl JobTracker {
                     .is_some_and(|sc| sc.refused_by_ram_or_cpu())
             };
             updated.refresh_short_build_reservation(caps, blocked, block_by_other_jobs, now);
-            let keeps_waiting =
-                blocked || wins(sc) || !updated.unblocked_for(SHORT_BUILD_TIME_LIMIT, now);
-            keeps_waiting.then_some(updated)
+            (blocked || wins(sc)).then_some(updated)
         });
         match updated {
             Some(updated) => self.waiting_builds.insert(worker_id.to_owned(), updated),
@@ -5988,7 +5983,7 @@ mod tests {
         running: Vec<SimulatedBuild>,
         running_build_phases: Vec<gradient_pool::estimate::BuildResourceTimeline>,
         elapsed_secs: f64,
-        large_build_refused_at: fn(f64) -> bool,
+        other_uploads_at: fn(f64) -> bool,
         worker_context: serde_json::Value,
     }
 
@@ -6035,7 +6030,7 @@ mod tests {
                 last_free_mb: None,
                 running_build_phases: Vec::new(),
                 elapsed_secs: 0.0,
-                large_build_refused_at: |_| false,
+                other_uploads_at: |_| false,
                 worker_context: serde_json::Value::Null,
                 running: running
                     .iter()
@@ -6117,15 +6112,15 @@ mod tests {
             let policy =
                 gradient_pool::score::policy_for(gradient_types::ScoringPolicy::ResourceAware);
             let mut instance = gradient_pool::score::InstanceContext::default();
-            if (self.large_build_refused_at)(self.elapsed_secs) {
-                instance.storage_backlog_limit_secs = 300;
+            if (self.other_uploads_at)(self.elapsed_secs) {
+                instance.concurrent_upload_window_secs = 300;
                 instance.storage_upload_rate_mbps = Some(8.0);
                 instance.compression_ratio = Some(1.0);
                 instance.storage_backlog.expected_uploads = [900.0, 1_200.0, 1_500.0]
                     .map(
                         |starts_in_secs| gradient_pool::score::context::ExpectedUpload {
                             starts_in_secs,
-                            nar_bytes: 1_000_000_000,
+                            compressed_bytes: 1_000_000_000,
                         },
                     )
                     .into();
@@ -6193,6 +6188,9 @@ mod tests {
                 }
             }
             self.running.retain(|build| build.end_after_secs > 0.0);
+            self.tracker.rerank_pending_builds(|build| {
+                build.ready_at -= Duration::from_secs_f64(secs);
+            });
             for waiting in self.tracker.waiting_builds.values_mut() {
                 let elapsed = Duration::from_secs_f64(secs);
                 waiting.short_builds_deadline -= elapsed;
@@ -6561,31 +6559,51 @@ mod tests {
     }
 
     #[test]
-    fn large_build_starts_despite_transfer_limit_every_second_round() {
-        let mut worker = SimulatedWorker::new(64_000, &[(45_000, Some(600.0), 600.0)]);
-        worker.large_build_refused_at = |secs| secs % 20.0 >= 10.0;
-        worker.tracker.add_pending(
-            "large".into(),
-            build_predicted_ready_for_hour(55_000, Some(900)),
-        );
+    fn large_build_starts_with_free_ram_although_other_uploads_are_due() {
+        for (name, other_uploads_at) in [
+            (
+                "uploads every second round",
+                (|secs| secs % 20.0 >= 10.0) as fn(f64) -> bool,
+            ),
+            ("uploads for hours", |_| true),
+        ] {
+            let mut worker = SimulatedWorker::new(64_000, &[(45_000, Some(600.0), 600.0)]);
+            worker.other_uploads_at = other_uploads_at;
+            worker.tracker.add_pending(
+                "large".into(),
+                build_predicted_ready_for_hour(55_000, Some(900)),
+            );
 
-        let run = worker.run_small_builds_until_large(20_000, None);
+            let run = worker.run_small_builds_until_large(20_000, None);
 
-        run.assert_large_start_and_gap_limit("refused every second round", 600..=1_260, 70);
+            run.assert_large_start_and_gap_limit(name, 600..=660, 70);
+        }
     }
 
     #[test]
-    fn storage_transfer_limit_blocks_large_build() {
-        let mut worker = SimulatedWorker::new(64_000, &[(45_000, Some(600.0), 600.0)]);
-        worker.large_build_refused_at = |secs| (600.0..14_400.0).contains(&secs);
-        worker.tracker.add_pending(
-            "large".into(),
-            build_predicted_ready_for_hour(55_000, Some(900)),
-        );
+    fn large_build_on_an_empty_worker_starts_once_its_wait_outweighs_other_uploads() {
+        let ready_now = |ram_mb, build_secs| {
+            let mut job = build_predicted_ready_for_hour(ram_mb, Some(build_secs));
+            if let PendingJob::Compute(build) = &mut job {
+                build.ready_at = gradient_types::now();
+            }
+            with_cores(job, 7.0)
+        };
+        for (other_uploads_at, expected_start) in [
+            ((|_| false) as fn(f64) -> bool, 510..=510),
+            (|_| true, 2_550..=2_550),
+        ] {
+            let mut worker = SimulatedWorker::new(64_000, &[]);
+            worker.cpu_cores = 8;
+            worker.other_uploads_at = other_uploads_at;
+            worker
+                .tracker
+                .add_pending("large".into(), ready_now(55_000, 900));
 
-        let run = worker.run_small_builds_until_large(20_000, None);
+            let run = worker.run_small_builds_each_step(20_000, 510, |_| ready_now(5_000, 500));
 
-        run.assert_large_start_and_gap_limit("refused for hours", 14_400..=14_520, 660);
+            run.assert_large_start_and_gap_limit("empty worker", expected_start, 510);
+        }
     }
 
     #[test]
@@ -6644,24 +6662,6 @@ mod tests {
                 1_020,
             );
         }
-    }
-
-    #[test]
-    fn ram_remains_reserved_for_large_build_during_transfer_limit() {
-        let mut worker = SimulatedWorker::new(64_000, &[(45_000, None, 3_000.0)]);
-        worker.cpu_cores = 8;
-        worker.running[0].cpu_millicores = 7_000;
-        worker.large_build_refused_at = |secs| (3_000.0..3_300.0).contains(&secs);
-        worker.tracker.add_pending(
-            "large".into(),
-            with_cores(build_predicted_ready_for_hour(55_000, Some(900)), 7.0),
-        );
-
-        let run = worker.run_small_builds_each_step(20_000, 10, |_| {
-            with_cores(build_predicted_ready_for_hour(5_000, Some(5_000)), 1.0)
-        });
-
-        assert_eq!(run.large_started_after, 3_300);
     }
 
     fn worker_with_waiting_large_build_and_slow_small_builds(

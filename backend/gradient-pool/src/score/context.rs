@@ -45,19 +45,35 @@ impl InstanceContext {
     }
 
     pub fn download_storage_secs(&self, nar_bytes: u64) -> f64 {
-        self.storage_secs(nar_bytes, self.storage_download_rate_mbps)
+        storage_secs(
+            nar_bytes as f64 * self.stored_per_nar_byte(),
+            self.storage_download_rate_mbps,
+        )
     }
 
-    pub fn upload_storage_secs(&self, nar_bytes: u64) -> f64 {
-        self.storage_secs(nar_bytes, self.storage_upload_rate_mbps)
+    pub fn upload_storage_secs(&self, compressed_bytes: u64) -> f64 {
+        storage_secs(compressed_bytes as f64, self.storage_upload_rate_mbps)
     }
 
-    fn storage_secs(&self, nar_bytes: u64, rate_mbps: Option<f64>) -> f64 {
-        const STORED_BYTES_PER_MEGABIT: f64 = 125_000.0;
-        rate_mbps.filter(|mbps| *mbps > 0.0).map_or(0.0, |mbps| {
-            nar_bytes as f64 * self.stored_per_nar_byte() / (mbps * STORED_BYTES_PER_MEGABIT)
-        })
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "rounded and positive"
+    )]
+    pub fn expected_upload_bytes(&self, estimate: &BuildEstimate) -> Option<u64> {
+        let compressed_per_output_byte = estimate
+            .compressed_per_output_byte
+            .unwrap_or_else(|| self.stored_per_nar_byte());
+        let output_nar_bytes = estimate.output_nar_bytes? as f64;
+        Some((output_nar_bytes * compressed_per_output_byte).round() as u64)
     }
+}
+
+fn storage_secs(stored_bytes: f64, rate_mbps: Option<f64>) -> f64 {
+    const STORED_BYTES_PER_MEGABIT: f64 = 125_000.0;
+    rate_mbps
+        .filter(|mbps| *mbps > 0.0)
+        .map_or(0.0, |mbps| stored_bytes / (mbps * STORED_BYTES_PER_MEGABIT))
 }
 
 impl Windowed {
@@ -92,7 +108,7 @@ pub struct WorkerTransferCosts {
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct ExpectedUpload {
     pub starts_in_secs: f64,
-    pub nar_bytes: u64,
+    pub compressed_bytes: u64,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -104,15 +120,15 @@ pub struct StorageBacklog {
 }
 
 impl StorageBacklog {
-    pub fn upload_bytes_starting_near(&self, starts_in_secs: f64, limit_secs: f64) -> u64 {
+    pub fn upload_bytes_starting_near(&self, starts_in_secs: f64, window_secs: f64) -> u64 {
         let uploads = &self.expected_uploads;
-        let first = uploads.partition_point(|u| u.starts_in_secs < starts_in_secs - limit_secs);
-        let end = uploads.partition_point(|u| u.starts_in_secs <= starts_in_secs + limit_secs);
+        let first = uploads.partition_point(|u| u.starts_in_secs < starts_in_secs - window_secs);
+        let end = uploads.partition_point(|u| u.starts_in_secs <= starts_in_secs + window_secs);
         uploads
             .get(first..end)
             .unwrap_or_default()
             .iter()
-            .map(|u| u.nar_bytes)
+            .map(|u| u.compressed_bytes)
             .fold(0, u64::saturating_add)
     }
 }
@@ -139,9 +155,7 @@ pub struct InstanceContext {
     pub cpu_core_score_mean: Option<f64>,
     pub downloads_in_flight: u32,
     pub uploads_in_flight: u32,
-    pub download_slots: u32,
-    pub upload_slots: u32,
-    pub storage_backlog_limit_secs: u64,
+    pub concurrent_upload_window_secs: u64,
     pub storage_backlog: StorageBacklog,
     pub compression_ratio: Option<f64>,
     pub storage_download_rate_mbps: Option<f64>,

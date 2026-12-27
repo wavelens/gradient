@@ -453,6 +453,7 @@ struct BuildAssignMaps {
     self_outputs: HashMap<DerivationId, Vec<DerivationOutput>>,
     missing_output_keys: HashMap<DerivationId, HashMap<String, Option<String>>>,
     output_nar_sizes: HashMap<DerivationId, Option<u64>>,
+    substitution_upload_bytes_per_output_byte: HashMap<DerivationId, f64>,
     closure_sizes: HashMap<DerivationId, Option<i64>>,
     computed_sizes: HashMap<DerivationId, i64>,
     estimates: HashMap<(DerivationId, ProjectId), (GroupKey, BuildEstimate)>,
@@ -642,17 +643,37 @@ impl BuildAssignMaps {
                 .await
         })
         .await?;
-        let substituted: HashSet<DerivationId> = shared_builds
+        let unneeded_outputs_by_substitution: HashMap<DerivationId, &Vec<String>> = shared_builds
             .iter()
             .filter(|b| b.cache_available)
-            .map(|b| b.derivation)
+            .map(|b| (b.derivation, &b.unneeded_outputs))
             .collect();
         let substituted_outputs: Vec<&MDerivationOutput> = output_rows
             .iter()
-            .filter(|o| substituted.contains(&o.derivation))
+            .filter(|o| unneeded_outputs_by_substitution.contains_key(&o.derivation))
             .collect();
         let missing_output_keys =
             verifying_keys_of_missing_outputs(db, &substituted_outputs).await?;
+        let mut rows_by_substitution: HashMap<DerivationId, Vec<&MDerivationOutput>> =
+            HashMap::new();
+        for output in &substituted_outputs {
+            rows_by_substitution
+                .entry(output.derivation)
+                .or_default()
+                .push(output);
+        }
+        let substitution_upload_bytes_per_output_byte = rows_by_substitution
+            .iter()
+            .filter_map(|(derivation, outputs)| {
+                let ratio = uncached_output_compression_ratio(outputs, |output| {
+                    missing_output_keys
+                        .get(derivation)
+                        .is_some_and(|missing| missing.contains_key(&output.name))
+                        && !unneeded_outputs_by_substitution[derivation].contains(&output.name)
+                })?;
+                Some((*derivation, ratio))
+            })
+            .collect();
         for o in output_rows {
             let path = o.store_path().map(|p| p.full()).unwrap_or_default();
             let size = output_nar_sizes.entry(o.derivation).or_insert(Some(0));
@@ -719,6 +740,7 @@ impl BuildAssignMaps {
             self_outputs,
             missing_output_keys,
             output_nar_sizes,
+            substitution_upload_bytes_per_output_byte,
             closure_sizes,
             computed_sizes,
             estimates,
@@ -786,6 +808,12 @@ impl BuildAssignMaps {
         if let Some(Some(size)) = self.output_nar_sizes.get(&derivation) {
             estimate.output_nar_bytes = Some(*size);
             estimate.output_nar_bytes_known = true;
+        }
+        if let Some(ratio) = self
+            .substitution_upload_bytes_per_output_byte
+            .get(&derivation)
+        {
+            estimate.compressed_per_output_byte = Some(*ratio);
         }
         estimate
     }
@@ -988,6 +1016,23 @@ impl BuildAssignMaps {
 enum AssignOutcome {
     Assign(String, Box<PendingComputeJob>),
     Skip(&'static str),
+}
+
+fn uncached_output_compression_ratio(
+    outputs: &[&MDerivationOutput],
+    is_uploaded: impl Fn(&MDerivationOutput) -> bool,
+) -> Option<f64> {
+    let size = |bytes: Option<i64>| bytes.filter(|bytes| *bytes > 0).map(|bytes| bytes as f64);
+    let mut output_bytes = 0.0;
+    let mut upload_bytes = 0.0;
+    for output in outputs {
+        let nar_size = size(output.nar_size)?;
+        output_bytes += nar_size;
+        if is_uploaded(output) {
+            upload_bytes += size(output.file_size).filter(|compressed| *compressed < nar_size)?;
+        }
+    }
+    (output_bytes > 0.0).then_some(upload_bytes / output_bytes)
 }
 
 async fn verifying_keys_of_missing_outputs(
@@ -1919,5 +1964,37 @@ mod batch_closure_size_tests {
             walk.visited_node_count < single_walk_visits,
             "expected overlapping closures in the test DAG"
         );
+    }
+}
+
+#[cfg(test)]
+mod compression_ratio_tests {
+    use super::*;
+
+    fn output(name: &str, nar_size: Option<i64>, file_size: Option<i64>) -> MDerivationOutput {
+        MDerivationOutput {
+            name: name.into(),
+            file_size,
+            ..gradient_fixtures::rows::derivation_output(DerivationId::now_v7(), name, nar_size)
+        }
+    }
+
+    #[test]
+    fn only_compressed_sizes_of_uploaded_outputs_count_into_the_ratio() {
+        let ratio = |outputs: &[MDerivationOutput]| {
+            let outputs: Vec<&MDerivationOutput> = outputs.iter().collect();
+            uncached_output_compression_ratio(&outputs, |output| output.name != "stored")
+        };
+        let out = output("out", Some(600), Some(200));
+
+        assert_eq!(
+            ratio(&[out.clone(), output("stored", Some(200), None)]),
+            Some(0.25)
+        );
+        assert_eq!(ratio(&[output("stored", Some(200), None)]), Some(0.0));
+        assert_eq!(ratio(&[out.clone(), output("dev", Some(200), None)]), None);
+        assert_eq!(ratio(&[output("uncompressed", Some(200), Some(200))]), None);
+        assert_eq!(ratio(&[out, output("dev", None, Some(10))]), None);
+        assert_eq!(ratio(&[]), None);
     }
 }
