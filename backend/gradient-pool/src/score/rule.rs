@@ -119,6 +119,7 @@ impl<'a> JobContext<'a> {
 pub struct CandidateEstimate {
     pub time: TimeEstimate,
     pub core_choice: Option<CoreChoice>,
+    pub ignores_reservation: bool,
     pub capacity_check: OnceCell<Option<CapacityCheck>>,
 }
 
@@ -128,25 +129,17 @@ impl CandidateEstimate {
         worker: &WorkerContext<'_>,
         instance: &InstanceContext,
     ) -> Self {
-        let estimate = Self::estimate_with_available_ram(job, worker, instance);
-        let waits_for_ram = estimate
-            .core_choice
-            .as_ref()
-            .is_some_and(|choice| choice.fit == RamFit::FitsOnceRamIsReleased);
-        worker
-            .metrics
-            .filter(|_| waits_for_ram)
-            .and_then(|metrics| Self::estimate_with_reused_ram(job, worker, instance, metrics))
-            .unwrap_or(estimate)
+        Self::estimate_with_reused_ram_and_cores(job, worker, instance)
+            .unwrap_or_else(|| Self::estimate_with_available_ram(job, worker, instance))
     }
 
-    fn estimate_with_reused_ram(
+    fn estimate_with_reused_ram_and_cores(
         job: &JobContext<'_>,
         worker: &WorkerContext<'_>,
         instance: &InstanceContext,
-        metrics: WorkerMetricsView,
     ) -> Option<Self> {
-        let free_seconds = metrics.waiting_build_ram_free_seconds?;
+        let metrics = worker.metrics?;
+        let free_seconds = metrics.waiting_build_resources_free_seconds?;
         let worker = WorkerContext {
             metrics: Some(WorkerMetricsView {
                 ram_reserved_for_waiting_build_mb: 0,
@@ -154,7 +147,10 @@ impl CandidateEstimate {
             }),
             ..*worker
         };
-        let estimate = Self::estimate_with_available_ram(job, &worker, instance);
+        let estimate = Self {
+            ignores_reservation: true,
+            ..Self::estimate_with_available_ram(job, &worker, instance)
+        };
         let choice = estimate.core_choice.as_ref()?;
         job.build_estimate().build_ms(choice.cores)?;
         let ends_in_time = estimate.time.known_total_secs()? <= free_seconds;
@@ -175,6 +171,7 @@ impl CandidateEstimate {
                 core_choice.as_ref(),
             ),
             core_choice,
+            ignores_reservation: false,
             capacity_check: OnceCell::new(),
         }
     }

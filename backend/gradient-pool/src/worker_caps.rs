@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+use std::collections::HashSet;
 use std::time::Instant;
 
 use gradient_types::ids::ProjectId;
@@ -14,6 +15,7 @@ use gradient_wire::types::{
 };
 
 use crate::exec_fit::ExecFit;
+use crate::score::WorkerMetricsView;
 
 pub fn build_needs_network(kind: BuildSpecKind, is_fixed_output: bool) -> bool {
     kind != BuildSpecKind::Build || is_fixed_output
@@ -85,9 +87,10 @@ impl DeviceCount {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ExpectedRamReturn {
+pub struct ExpectedJobRelease {
     pub job_id: String,
     pub ram_mb: u64,
+    pub cpu_millicores: u32,
     pub expected_end: Option<Instant>,
 }
 
@@ -96,7 +99,7 @@ pub struct WorkerCaps {
     pub architectures: Vec<String>,
     pub system_features: Vec<String>,
     pub capabilities: gradient_wire::types::GradientCapabilities,
-    pub metrics: Option<crate::score::WorkerMetricsView>,
+    pub metrics: Option<WorkerMetricsView>,
     pub zone: Option<String>,
     pub endpoint: Option<String>,
     pub exec: Option<ExecInventory>,
@@ -105,10 +108,45 @@ pub struct WorkerCaps {
     pub proxy_worker_id: Option<String>,
     pub manages_workers: bool,
     pub running_build_phases: Vec<crate::estimate::BuildResourceTimeline>,
-    pub job_ram_releases: Vec<ExpectedRamReturn>,
+    pub job_end_resources: Vec<ExpectedJobRelease>,
 }
 
 impl WorkerCaps {
+    pub fn without_running_jobs(&self, job_ids: &HashSet<String>) -> Self {
+        let (removed, job_end_resources): (Vec<_>, Vec<_>) = self
+            .job_end_resources
+            .iter()
+            .cloned()
+            .partition(|release| job_ids.contains(&release.job_id));
+        let metrics = self.metrics.map(|metrics| {
+            removed
+                .iter()
+                .fold(metrics, |metrics, release| WorkerMetricsView {
+                    ram_free_mb: metrics.ram_free_mb.map(|free| free + release.ram_mb),
+                    ram_reserved_mb: metrics.ram_reserved_mb.saturating_sub(release.ram_mb),
+                    running_build_millicores: metrics
+                        .running_build_millicores
+                        .saturating_sub(release.cpu_millicores),
+                    assigned_build_job_count: metrics
+                        .assigned_build_job_count
+                        .saturating_sub(u32::from(release.cpu_millicores > 0)),
+                    ..metrics
+                })
+        });
+        let running_build_phases = self
+            .running_build_phases
+            .iter()
+            .filter(|timeline| !job_ids.contains(&timeline.job_key))
+            .cloned()
+            .collect();
+        Self {
+            metrics,
+            running_build_phases,
+            job_end_resources,
+            ..self.clone()
+        }
+    }
+
     pub fn takes_jobs_of(&self, kind: &JobKind) -> bool {
         !self.manages_workers
             && match kind {
@@ -189,6 +227,54 @@ mod tests {
             },
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn without_running_jobs_removes_job_resources() {
+        let release = |job_id: &str, ram_mb, cpu_millicores| ExpectedJobRelease {
+            job_id: job_id.into(),
+            ram_mb,
+            cpu_millicores,
+            expected_end: None,
+        };
+        let timeline = |job_key: &str| crate::estimate::BuildResourceTimeline {
+            job_key: job_key.into(),
+            elapsed_ms: 0,
+            remaining_ms: None,
+            usage_phases: Vec::new(),
+            flat_cpu_millicores: 1_000,
+            flat_ram_mb: 1_000,
+            observed_peak_ram_mb: 0,
+            observed_current_ram_mb: None,
+            observed_cpu_millicores: None,
+        };
+        let caps = WorkerCaps {
+            metrics: Some(WorkerMetricsView {
+                ram_total_mb: 64_000,
+                ram_free_mb: Some(50_000),
+                ram_reserved_mb: 14_000,
+                running_build_millicores: 5_000,
+                assigned_build_job_count: 2,
+                ..Default::default()
+            }),
+            running_build_phases: vec![timeline("short"), timeline("long")],
+            job_end_resources: vec![
+                release("short", 4_000, 2_000),
+                release("long", 9_000, 3_000),
+                release("evaluation", 1_000, 0),
+            ],
+            ..x86_worker(true)
+        };
+
+        let without = caps.without_running_jobs(&["short", "evaluation"].map(String::from).into());
+
+        let metrics = without.metrics.unwrap();
+        assert_eq!(metrics.ram_available_mb(), Some(55_000));
+        assert_eq!(metrics.ram_reserved_mb, 9_000);
+        assert_eq!(metrics.running_build_millicores, 3_000);
+        assert_eq!(metrics.assigned_build_job_count, 1);
+        assert_eq!(without.running_build_phases, [timeline("long")]);
+        assert_eq!(without.job_end_resources, [release("long", 9_000, 3_000)]);
     }
 
     #[test]

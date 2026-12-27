@@ -109,7 +109,7 @@ impl ScoreRule for ResourceSaturationRule {
     }
 
     fn description(&self) -> &'static str {
-        "Strong penalties apply to an actual build on a worker with saturated CPU or RAM. Each build can keep the maximum core count where predicted peak RAM can fit in total RAM of workers available to the project. Each step down can cut core count by a third, down to 1. Available RAM on a worker is free RAM minus RAM reserved for assigned jobs and pending builds that wait for that worker. A build can wait while that available RAM can't fit the predicted peak. Only workers with no reservations they can release start a build with fewer cores. A build with priority can wait for the RAM of builds that run on a single worker. A build that waited 60 seconds can do the same. A smaller build can start on that worker if its expected finish is before the waiting build can start. This permission can end 10 minutes after the first expected start time of the waiting build. The smaller build can always use RAM that the waiting build doesn't need. A build that no instance measured yet can count as the average peak RAM of builds for that instance. Substitute-only builtin fetches get a more lenient CPU threshold. Each build too large for any worker available to the project can get a cap equal to total RAM of the largest such worker. Such a build can wait for that worker and run there. Smaller workers don't take part. An idle worker with the highest total RAM among the available workers can start a build when no core steps fit in free RAM. This is a last resort. That build can use the smallest core step, normally 1 core, with no penalty."
+        "Strong penalties apply to an actual build on a worker with saturated CPU or RAM. Each build can keep the maximum core count where predicted peak RAM can fit in total RAM of workers available to the project. Each step down can cut core count by a third, down to 1. Available RAM on a worker is free RAM minus RAM reserved for assigned jobs and pending builds that wait for that worker. A build can wait while that available RAM can't fit the predicted peak. Only workers with no reservations they can release start a build with fewer cores. A build with priority can wait for the RAM of builds that run on a single worker. A build that waited 60 seconds can do the same. A smaller build can start on that worker if its expected finish is before the waiting build can start. The end time of a running job can be unknown. Builds of at most 10 minutes can still start then, until only such short builds keep the waiting build from starting. A smaller build can always use RAM that the waiting build doesn't need. A build that no instance measured yet can count as the average peak RAM of builds for that instance. Substitute-only builtin fetches get a more lenient CPU threshold. Each build too large for any worker available to the project can get a cap equal to total RAM of the largest such worker. Such a build can wait for that worker and run there. Smaller workers don't take part. An idle worker with the highest total RAM among the available workers can start a build when no core steps fit in free RAM. This is a last resort. That build can use the smallest core step, normally 1 core, with no penalty."
     }
 }
 
@@ -407,7 +407,7 @@ mod tests {
     #[test]
     fn candidate_can_use_waiting_build_ram_if_done_before_needed() {
         let rule = ResourceSaturationRule::default();
-        let held_until = |build_ms, ram_mb, waiting_build_ram_free_seconds| {
+        let held_until = |build_ms, ram_mb, waiting_build_resources_free_seconds| {
             let job = job_with_estimate(BuildEstimate::fixed(Some(ram_mb), build_ms, 4));
             held(
                 &rule,
@@ -417,7 +417,7 @@ mod tests {
                     ram_free_mb: Some(50_000),
                     ram_reserved_mb: 78_000,
                     ram_reserved_for_waiting_build_mb: 40_000,
-                    waiting_build_ram_free_seconds,
+                    waiting_build_resources_free_seconds,
                     ..Default::default()
                 }),
             )

@@ -49,7 +49,7 @@ use gradient_pool::score::{
     BuildEstimate, ChainRank, CoreChoice, InstanceContext, JobContext, RamFit, RamNeed,
     ScoreBreakdown, ScoredBuild, ScoredJob, ScoringPolicy, WorkerContext, WorkerMetricsView,
 };
-use gradient_pool::{ExpectedRamReturn, ProjectAccess, WorkerCaps, WorkerJob};
+use gradient_pool::{ProjectAccess, WorkerCaps, WorkerJob};
 
 #[derive(Debug, Clone)]
 pub struct PendingEvalJob {
@@ -686,6 +686,24 @@ impl ScoredCandidate {
                 .is_none_or(|choice| choice.fit != RamFit::WaitsForLargerWorker)
     }
 
+    fn refused_by_ram_or_cpu(&self) -> bool {
+        self.rule_score_breakdown
+            .vetoes
+            .iter()
+            .any(|veto| is_resource_saturation_veto(veto))
+    }
+
+    fn can_start_later(&self) -> bool {
+        let transfer_limit = gradient_pool::score::rules::TransferLimitRule::NAME;
+        self.rule_score_breakdown
+            .vetoes
+            .iter()
+            .all(|veto| is_resource_saturation_veto(veto) || veto == transfer_limit)
+            && self.choice.as_ref().is_none_or(|choice| {
+                matches!(choice.fit, RamFit::Fits | RamFit::FitsOnceRamIsReleased)
+            })
+    }
+
     fn refused_by_low_memory(&self) -> bool {
         self.blocked_by_running_builds()
             && self
@@ -841,76 +859,143 @@ fn missing_input_fetch_secs(sc: &ScoredCandidate) -> f64 {
         .map_or(0.0, |estimate| estimate.download_secs + estimate.path_secs)
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct RamCpuAmounts {
+    ram_mb: u64,
+    cpu_millicores: u64,
+}
+
+const SHORT_BUILD_TIME_LIMIT: Duration = Duration::from_secs(WAITING_BUILD_DELAY_LIMIT_SECS);
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct WaitingBuild {
     job_id: String,
-    ram_mb: u64,
-    peak_cpu_mc: u32,
-    small_build_start_cutoff: Instant,
+    total_needed: RamCpuAmounts,
+    short_job_ids: HashSet<String>,
+    short_builds_deadline: Instant,
 }
 
 impl WaitingBuild {
-    fn ram_shortfall_mb(&self, caps: &WorkerCaps) -> u64 {
-        let available = caps.metrics.and_then(|metrics| metrics.ram_available_mb());
-        self.ram_mb.saturating_sub(available.unwrap_or(0))
+    fn remaining_need(&self, caps: &WorkerCaps) -> RamCpuAmounts {
+        let metrics = caps.metrics.unwrap_or_default();
+        let free_millicores = (u64::from(metrics.cpu_count) * 1_000)
+            .saturating_sub(u64::from(metrics.running_build_millicores));
+        RamCpuAmounts {
+            ram_mb: self
+                .total_needed
+                .ram_mb
+                .saturating_sub(metrics.ram_available_mb().unwrap_or(0)),
+            cpu_millicores: self
+                .total_needed
+                .cpu_millicores
+                .saturating_sub(free_millicores),
+        }
     }
 
-    fn enough_ram_freed_at(&self, caps: &WorkerCaps, now: Instant) -> Option<(Instant, u64)> {
-        let shortfall_mb = self.ram_shortfall_mb(caps);
-        let mut releases: Vec<(Instant, u64)> = caps
-            .job_ram_releases
+    fn enough_resources_freed_at(
+        &self,
+        caps: &WorkerCaps,
+        now: Instant,
+        unknown_end: Option<Instant>,
+    ) -> Option<(Instant, RamCpuAmounts)> {
+        let missing = self.remaining_need(caps);
+        if missing == RamCpuAmounts::default() {
+            return None;
+        }
+        let mut releases: Vec<(Instant, u64, u64)> = caps
+            .job_end_resources
             .iter()
-            .filter_map(|release| Some((release.expected_end?, release.ram_mb)))
-            .filter(|(end, _)| shortfall_mb > 0 && *end > now)
+            .filter_map(|release| {
+                let end = release.expected_end.filter(|end| *end > now);
+                Some((
+                    end.or(unknown_end)?,
+                    release.ram_mb,
+                    u64::from(release.cpu_millicores),
+                ))
+            })
             .collect();
         releases.sort_unstable();
         releases
             .into_iter()
-            .scan(0, |released_mb, (end, ram_mb)| {
-                *released_mb += ram_mb;
-                Some((end, *released_mb))
+            .scan(
+                RamCpuAmounts::default(),
+                |released, (end, ram_mb, cpu_millicores)| {
+                    released.ram_mb += ram_mb;
+                    released.cpu_millicores += cpu_millicores;
+                    Some((end, *released))
+                },
+            )
+            .find(|(_, released)| {
+                released.ram_mb >= missing.ram_mb
+                    && released.cpu_millicores >= missing.cpu_millicores
             })
-            .find(|(_, released_mb)| *released_mb >= shortfall_mb)
     }
 
-    /// Jobs that run past their expected end time can't delay the waiting build indefinitely. Other
-    /// builds get only the RAM that the waiting build doesn't need, starting at
-    /// `small_build_start_cutoff`, whatever order the running jobs end in.
+    /// Two times limit the window in which other builds can use the reserved RAM and cores. Only
+    /// running jobs with an expected future end contribute to `known_start`, while all other
+    /// running jobs count as finished now under `earliest_start`. That time is the start time of
+    /// the waiting build when both times match. Builds that finish before `short_builds_deadline`
+    /// can still start when both times differ, so workers don't stay idle even with unknown end
+    /// times.
     fn record_reserved_usage(
         &self,
         metrics: &mut WorkerMetricsView,
         caps: &WorkerCaps,
         now: Instant,
     ) {
-        let shortfall_mb = self.ram_shortfall_mb(caps);
-        let cutoff = self.small_build_start_cutoff;
-        let before_cutoff = now < cutoff;
-        let (free_at, released_mb) = self
-            .enough_ram_freed_at(caps, now)
-            .filter(|_| before_cutoff)
-            .unwrap_or_else(|| {
-                let releases = &caps.job_ram_releases;
-                (cutoff, released_ram_lower_bound(shortfall_mb, releases))
-            });
-        metrics.ram_reserved_for_waiting_build_mb = self.ram_mb.saturating_sub(released_mb);
-        metrics.waiting_build_ram_free_seconds =
-            before_cutoff.then(|| free_at.saturating_duration_since(now).as_secs_f64());
-        if !before_cutoff && shortfall_mb == 0 {
-            metrics.waiting_build_reserved_millicores = self.peak_cpu_mc;
-        }
+        let known_start = self.enough_resources_freed_at(caps, now, None);
+        let earliest_start = self
+            .enough_resources_freed_at(caps, now, Some(now))
+            .map_or(now, |(start, _)| start);
+        let latest_short_build_end = earliest_start.max(self.short_builds_deadline);
+        let resources_needed_at = known_start.map_or(latest_short_build_end, |(start, _)| {
+            start.min(latest_short_build_end)
+        });
+        let released = known_start
+            .filter(|(start, _)| *start == earliest_start)
+            .map_or_else(
+                || {
+                    let missing = self.remaining_need(caps);
+                    let releases = &caps.job_end_resources;
+                    RamCpuAmounts {
+                        ram_mb: minimum_released_for_shortfall(
+                            missing.ram_mb,
+                            releases.iter().map(|release| release.ram_mb),
+                        ),
+                        cpu_millicores: minimum_released_for_shortfall(
+                            missing.cpu_millicores,
+                            releases
+                                .iter()
+                                .map(|release| u64::from(release.cpu_millicores)),
+                        ),
+                    }
+                },
+                |(_, released)| released,
+            );
+        metrics.ram_reserved_for_waiting_build_mb =
+            self.total_needed.ram_mb.saturating_sub(released.ram_mb);
+        metrics.waiting_build_reserved_millicores = u32::try_from(
+            self.total_needed
+                .cpu_millicores
+                .saturating_sub(released.cpu_millicores),
+        )
+        .unwrap_or(u32::MAX);
+        metrics.waiting_build_resources_free_seconds = Some(
+            resources_needed_at
+                .saturating_duration_since(now)
+                .as_secs_f64(),
+        );
     }
 }
 
-fn released_ram_lower_bound(shortfall_mb: u64, releases: &[ExpectedRamReturn]) -> u64 {
-    let (too_small, sufficient): (Vec<u64>, Vec<u64>) = releases
-        .iter()
-        .map(|release| release.ram_mb)
-        .partition(|ram_mb| *ram_mb < shortfall_mb);
+fn minimum_released_for_shortfall(shortfall: u64, releases: impl Iterator<Item = u64>) -> u64 {
+    let (too_small, sufficient): (Vec<u64>, Vec<u64>) =
+        releases.partition(|released| *released < shortfall);
     sufficient
         .into_iter()
         .min()
-        .filter(|_| too_small.iter().sum::<u64>() < shortfall_mb)
-        .unwrap_or(shortfall_mb)
+        .filter(|_| too_small.iter().sum::<u64>() < shortfall)
+        .unwrap_or(shortfall)
 }
 
 fn reserves_ram_while_held(job: &PendingJob, now: chrono::NaiveDateTime) -> bool {
@@ -1915,6 +2000,19 @@ impl JobTracker {
         if let Some(active) = self.active.get_mut(job_id) {
             active.upload_expected_at = upload_expected_at;
         }
+        let is_short = sc
+            .rule_score_breakdown
+            .estimate
+            .as_ref()
+            .and_then(TimeEstimate::known_total_secs)
+            .is_some_and(|secs| secs <= SHORT_BUILD_TIME_LIMIT.as_secs_f64());
+        if let Some(waiting) = self
+            .waiting_builds
+            .get_mut(&ranked.worker_id)
+            .filter(|_| is_short)
+        {
+            waiting.short_job_ids.insert(job_id.to_owned());
+        }
         Some(assignment)
     }
 
@@ -1958,39 +2056,52 @@ impl JobTracker {
         instance: &gradient_pool::score::InstanceContext,
         alone: &WorkerContext<'_>,
     ) -> Option<(String, ScoredCandidate)> {
-        let job_id = self.waiting_builds.get(worker_id)?.job_id.clone();
-        let rescored = self
-            .pending
-            .get(&job_id)
-            .filter(|job| visible_to(job, authorized, caps))
-            .map(|job| {
-                let score = score_worker_job_by_missing_inputs(local_store, job);
-                let now = gradient_types::now();
+        let waiting = self.waiting_builds.get(worker_id)?;
+        let job_id = waiting.job_id.clone();
+        let score_on = |worker_ctx: &WorkerContext<'_>| {
+            let job = self.pending.get(&job_id)?;
+            visible_to(job, authorized, caps).then(|| {
                 self.score_job(
                     &job_id,
                     job,
-                    &score,
+                    &score_worker_job_by_missing_inputs(local_store, job),
                     shares,
                     policy,
                     instance,
-                    alone,
+                    worker_ctx,
                     &[],
-                    now,
+                    gradient_types::now(),
                 )
             })
-            .filter(|sc| sc.blocked_by_running_builds() || wins(sc));
-        let plan = rescored
-            .as_ref()
-            .zip(caps)
-            .and_then(|(sc, caps)| self.plan_waiting_jobs(&job_id, sc, caps, instance));
-        match (plan, self.waiting_builds.get_mut(worker_id)) {
-            (Some(plan), Some(waiting)) => {
-                *waiting = WaitingBuild {
-                    small_build_start_cutoff: plan
-                        .small_build_start_cutoff
-                        .min(waiting.small_build_start_cutoff),
-                    ..plan
-                };
+        };
+        let rescored = score_on(alone).filter(ScoredCandidate::can_start_later);
+        let updated = rescored.as_ref().zip(caps).and_then(|(sc, caps)| {
+            let updated = self.plan_waiting_jobs(&job_id, sc, caps, instance)?;
+            let blocked = sc.refused_by_ram_or_cpu();
+            let blocked_without_short_builds = blocked
+                && (waiting.short_job_ids.is_empty()
+                    || score_on(&WorkerContext {
+                        rejected_job_ids: alone.rejected_job_ids,
+                        ..worker_context_of(
+                            Some(worker_id),
+                            Some(&caps.without_running_jobs(&waiting.short_job_ids)),
+                        )
+                    })
+                    .is_some_and(|sc| sc.refused_by_ram_or_cpu()));
+            let short_builds_deadline = if blocked_without_short_builds {
+                updated.short_builds_deadline
+            } else {
+                waiting.short_builds_deadline
+            };
+            let keeps_waiting = blocked
+                || wins(sc)
+                || Instant::now() < short_builds_deadline + SHORT_BUILD_TIME_LIMIT;
+            keeps_waiting.then_some((updated.total_needed, short_builds_deadline))
+        });
+        match (updated, self.waiting_builds.get_mut(worker_id)) {
+            (Some((total_needed, short_builds_deadline)), Some(waiting)) => {
+                waiting.total_needed = total_needed;
+                waiting.short_builds_deadline = short_builds_deadline;
             }
             _ => {
                 self.waiting_builds.remove(worker_id);
@@ -2051,20 +2162,19 @@ impl JobTracker {
         instance: &gradient_pool::score::InstanceContext,
     ) -> Option<WaitingBuild> {
         let job = self.pending.get(job_id)?;
-        let now = Instant::now();
-        let mut waiting = WaitingBuild {
+        let metrics = caps.metrics.unwrap_or_default();
+        let peak_millicores = job.expected_peak_millicores(instance, &metrics);
+        Some(WaitingBuild {
             job_id: job_id.to_owned(),
-            ram_mb: job
-                .ram_need_with(sc.choice.as_ref(), false)
-                .reserved_mb(instance.unmeasured_build_ram_mb()),
-            peak_cpu_mc: job.expected_peak_millicores(instance, &caps.metrics.unwrap_or_default()),
-            small_build_start_cutoff: now,
-        };
-        if let Some((free_at, _)) = waiting.enough_ram_freed_at(caps, now) {
-            waiting.small_build_start_cutoff = free_at;
-        }
-        waiting.small_build_start_cutoff += Duration::from_secs(WAITING_BUILD_DELAY_LIMIT_SECS);
-        Some(waiting)
+            total_needed: RamCpuAmounts {
+                ram_mb: job
+                    .ram_need_with(sc.choice.as_ref(), false)
+                    .reserved_mb(instance.unmeasured_build_ram_mb()),
+                cpu_millicores: u64::from(peak_millicores.min(metrics.cpu_count * 1_000)),
+            },
+            short_job_ids: HashSet::new(),
+            short_builds_deadline: Instant::now() + SHORT_BUILD_TIME_LIMIT,
+        })
     }
 
     pub fn forget_waiting_build(&mut self, worker_id: &str) {
@@ -5811,6 +5921,16 @@ mod tests {
         ram_total_mb: u64,
         run_time_factor: f64,
         running: Vec<SimulatedBuild>,
+        running_build_phases: Vec<gradient_pool::estimate::BuildResourceTimeline>,
+        elapsed_secs: f64,
+        large_build_refused_at: fn(f64) -> bool,
+        worker_context: serde_json::Value,
+    }
+
+    struct SimulatedRun {
+        large_started_after: u32,
+        small_builds: usize,
+        longest_start_gap_seconds: u32,
     }
 
     impl SimulatedWorker {
@@ -5820,6 +5940,10 @@ mod tests {
                 cpu_cores: 0,
                 ram_total_mb,
                 run_time_factor: 1.0,
+                running_build_phases: Vec::new(),
+                elapsed_secs: 0.0,
+                large_build_refused_at: |_| false,
+                worker_context: serde_json::Value::Null,
                 running: running
                     .iter()
                     .enumerate()
@@ -5850,12 +5974,14 @@ mod tests {
                 metrics.assigned_build_job_count = u32::try_from(self.running.len()).unwrap();
             }
             WorkerCaps {
-                job_ram_releases: self
+                running_build_phases: self.running_build_phases.clone(),
+                job_end_resources: self
                     .running
                     .iter()
-                    .map(|build| gradient_pool::ExpectedRamReturn {
+                    .map(|build| gradient_pool::ExpectedJobRelease {
                         job_id: build.job_id.clone(),
                         ram_mb: build.ram_mb,
+                        cpu_millicores: build.cpu_millicores,
                         expected_end: build.seconds_until_end.map(|secs| {
                             if secs < 0.0 {
                                 now - Duration::from_secs_f64(-secs)
@@ -5876,7 +6002,20 @@ mod tests {
         fn start_available_builds(&mut self) -> Vec<String> {
             let policy =
                 gradient_pool::score::policy_for(gradient_types::ScoringPolicy::ResourceAware);
-            let instance = gradient_pool::score::InstanceContext::default();
+            let mut instance = gradient_pool::score::InstanceContext::default();
+            if (self.large_build_refused_at)(self.elapsed_secs) {
+                instance.storage_backlog_limit_secs = 300;
+                instance.storage_upload_rate_mbps = Some(8.0);
+                instance.compression_ratio = Some(1.0);
+                instance.storage_backlog.expected_uploads = [900.0, 1_200.0, 1_500.0]
+                    .map(
+                        |starts_in_secs| gradient_pool::score::context::ExpectedUpload {
+                            starts_in_secs,
+                            nar_bytes: 1_000_000_000,
+                        },
+                    )
+                    .into();
+            }
             let caps = self.worker_caps_from_running();
             let mut ranked = self.tracker.rank_jobs_of_kind(
                 "w1",
@@ -5890,6 +6029,7 @@ mod tests {
                 &[],
                 MAX_SCORED_JOBS_PER_REQUEST,
             );
+            self.worker_context = ranked.worker_context.clone();
             let mut started = Vec::new();
             while let Some(assignment) = {
                 let caps = self.worker_caps_from_running();
@@ -5924,13 +6064,14 @@ mod tests {
         }
 
         fn advance_simulated_time(&mut self, secs: f64) {
+            self.elapsed_secs += secs;
             for build in &mut self.running {
                 build.seconds_until_end = build.seconds_until_end.map(|left| left - secs);
                 build.end_after_secs -= secs;
             }
             self.running.retain(|build| build.end_after_secs > 0.0);
             for waiting in self.tracker.waiting_builds.values_mut() {
-                waiting.small_build_start_cutoff -= Duration::from_secs_f64(secs);
+                waiting.short_builds_deadline -= Duration::from_secs_f64(secs);
             }
         }
 
@@ -5938,23 +6079,35 @@ mod tests {
             &mut self,
             limit_secs: u32,
             small_build_cores: Option<f64>,
-        ) -> (u32, usize) {
+        ) -> SimulatedRun {
             let mut small_builds = 0;
-            for step in 0..=limit_secs / 10 {
+            let (mut last_start, mut longest_start_gap_seconds) = (0, 0);
+            for large_started_after in (0..=limit_secs).step_by(10) {
                 let small_build = match small_build_cores {
                     Some(cores) => with_cores(build_predicted_ready_for_hour(500, Some(60)), cores),
                     None => build_predicted_ready_for_hour(5_000, Some(60)),
                 };
                 self.tracker
-                    .add_pending(format!("small:{step:04}"), small_build);
+                    .add_pending(format!("small:{large_started_after:05}"), small_build);
                 let started = self.start_available_builds();
+                longest_start_gap_seconds =
+                    longest_start_gap_seconds.max(large_started_after - last_start);
+                if !started.is_empty() {
+                    last_start = large_started_after;
+                }
                 if started.iter().any(|id| id == "large") {
-                    return (step * 10, small_builds);
+                    return SimulatedRun {
+                        large_started_after,
+                        small_builds,
+                        longest_start_gap_seconds,
+                    };
                 }
                 small_builds += started.len();
                 self.advance_simulated_time(10.0);
             }
-            panic!("the large build did not start within {limit_secs} s");
+            panic!(
+                "the large build did not start within {limit_secs} s, longest time without a start: {longest_start_gap_seconds} s"
+            );
         }
     }
 
@@ -6038,7 +6191,11 @@ mod tests {
             build_predicted_ready_for_hour(40_000, Some(900)),
         );
 
-        let (large_started_after, small_builds) = worker.run_small_builds_until_large(1_000, None);
+        let SimulatedRun {
+            large_started_after,
+            small_builds,
+            ..
+        } = worker.run_small_builds_until_large(1_000, None);
 
         assert_eq!(large_started_after, 600);
         assert!(small_builds > 20, "{small_builds}");
@@ -6056,7 +6213,11 @@ mod tests {
             build_predicted_ready_for_hour(40_000, Some(900)),
         );
 
-        let (large_started_after, small_builds) = worker.run_small_builds_until_large(5_000, None);
+        let SimulatedRun {
+            large_started_after,
+            small_builds,
+            ..
+        } = worker.run_small_builds_until_large(5_000, None);
 
         assert!(large_started_after <= 1_440, "{large_started_after}");
         assert!(small_builds > 2, "{small_builds}");
@@ -6117,7 +6278,11 @@ mod tests {
             build_predicted_ready_for_hour(45_000, Some(900)),
         );
 
-        let (large_started_after, small_builds) = worker.run_small_builds_until_large(15_000, None);
+        let SimulatedRun {
+            large_started_after,
+            small_builds,
+            ..
+        } = worker.run_small_builds_until_large(15_000, None);
 
         assert_eq!(large_started_after, 600);
         assert!(small_builds > 15, "{small_builds}");
@@ -6130,7 +6295,7 @@ mod tests {
             64_000,
             &[
                 (45_000, Some(600.0), 600.0),
-                (1_000, seconds_until_end, 3_000.0),
+                (1_000, seconds_until_end, 14_400.0),
             ],
         );
         worker.cpu_cores = 8;
@@ -6155,20 +6320,163 @@ mod tests {
 
             assert_eq!(worker.start_available_builds(), ["small"]);
             assert_eq!(worker.tracker.waiting_builds["w1"].job_id, "large");
+            assert_eq!(
+                worker.worker_context["waiting_build_reserved_millicores"],
+                7_000
+            );
+        }
+    }
+
+    fn worker_with_128_cores(running_cores: u32, large_build_cores: f64) -> SimulatedWorker {
+        let mut worker = SimulatedWorker::new(
+            256_000,
+            &[(180_000, Some(600.0), 600.0), (4_000, None, 14_400.0)],
+        );
+        worker.cpu_cores = 128;
+        worker.running[1].cpu_millicores = running_cores * 1_000;
+        worker.tracker.add_pending(
+            "large".into(),
+            with_cores(
+                build_predicted_ready_for_hour(200_000, Some(900)),
+                large_build_cores,
+            ),
+        );
+        worker
+    }
+
+    #[test]
+    fn large_build_starts_after_long_job() {
+        for (name, mut worker) in [
+            ("8 cores", worker_with_large_build_waiting_for_cores(None)),
+            (
+                "8 cores, passed end",
+                worker_with_large_build_waiting_for_cores(Some(590.0)),
+            ),
+            (
+                "8 cores, known end",
+                worker_with_large_build_waiting_for_cores(Some(14_400.0)),
+            ),
+            ("29 + 100 of 128 cores", worker_with_128_cores(29, 100.0)),
+            ("40 + 100 of 128 cores", worker_with_128_cores(40, 100.0)),
+            ("113 + 16 of 128 cores", worker_with_128_cores(113, 16.0)),
+        ] {
+            let run = worker.run_small_builds_until_large(20_000, Some(1.0));
+
+            println!(
+                "{name}: longest time without a start {} s, large build after {} s, {} small builds",
+                run.longest_start_gap_seconds, run.large_started_after, run.small_builds
+            );
+            assert!(
+                (14_400..=14_460).contains(&run.large_started_after),
+                "{name}: {}",
+                run.large_started_after
+            );
+            assert!(
+                run.longest_start_gap_seconds <= 70,
+                "{name}: {}",
+                run.longest_start_gap_seconds
+            );
         }
     }
 
     #[test]
-    fn late_small_builds_leave_cores_for_large_build() {
-        for seconds_until_end in [None, Some(590.0)] {
-            let mut worker = worker_with_large_build_waiting_for_cores(seconds_until_end);
+    fn long_build_starts_only_on_cores_spare_for_waiting_build() {
+        for elapsed_secs in [0.0, 600.0, 1_300.0, 7_200.0] {
+            let mut worker = worker_with_128_cores(40, 100.0);
+            assert!(worker.start_available_builds().is_empty());
+            worker.advance_simulated_time(elapsed_secs);
+            for (job_id, cores) in [("fits-beside", 28.0), ("too-wide", 29.0)] {
+                worker.tracker.add_pending(
+                    job_id.into(),
+                    with_cores(build_predicted_ready_for_hour(500, Some(36_000)), cores),
+                );
+            }
 
-            let (large_started_after, small_builds) =
-                worker.run_small_builds_until_large(10_000, Some(1.0));
-
-            assert_eq!(large_started_after, 3_000);
-            assert!(small_builds > 100, "{small_builds}");
+            assert_eq!(worker.start_available_builds(), ["fits-beside"]);
         }
+    }
+
+    #[test]
+    fn large_build_waits_for_many_core_phase_while_small_build_starts() {
+        let mut worker = worker_with_large_build_waiting_for_cores(None);
+        worker.tracker.remove_pending_job("large");
+        worker.tracker.add_pending(
+            "large".into(),
+            with_cores(build_predicted_ready_for_hour(50_000, Some(900)), 6.0),
+        );
+        worker.running_build_phases = vec![gradient_pool::estimate::BuildResourceTimeline {
+            job_key: "running:1".into(),
+            elapsed_ms: 0,
+            remaining_ms: Some(14_400_000),
+            usage_phases: [(300_000, 1_000), (14_100_000, 5_000)]
+                .map(
+                    |(duration_ms, avg_millicores)| gradient_wire::types::ResourceUsageSegment {
+                        duration_ms,
+                        avg_millicores,
+                        peak_ram_mb: 1_000,
+                    },
+                )
+                .into(),
+            flat_cpu_millicores: 1_000,
+            flat_ram_mb: 1_000,
+            observed_peak_ram_mb: 1_000,
+            observed_current_ram_mb: None,
+            observed_cpu_millicores: None,
+        }];
+        assert!(worker.start_available_builds().is_empty());
+
+        for step in 0..3 {
+            worker.advance_simulated_time(700.0);
+            let small = format!("small:{step}");
+            worker.tracker.add_pending(
+                small.clone(),
+                with_cores(build_predicted_ready_for_hour(500, Some(60)), 1.0),
+            );
+
+            assert_eq!(worker.start_available_builds(), [small]);
+            assert_eq!(worker.tracker.waiting_builds["w1"].job_id, "large");
+        }
+    }
+
+    #[test]
+    fn large_build_starts_despite_transfer_limit_every_second_round() {
+        let mut worker = SimulatedWorker::new(64_000, &[(45_000, Some(600.0), 600.0)]);
+        worker.large_build_refused_at = |secs| secs % 20.0 >= 10.0;
+        worker.tracker.add_pending(
+            "large".into(),
+            build_predicted_ready_for_hour(55_000, Some(900)),
+        );
+
+        let run = worker.run_small_builds_until_large(20_000, None);
+
+        assert!(
+            run.large_started_after <= 1_260,
+            "{}",
+            run.large_started_after
+        );
+    }
+
+    #[test]
+    fn storage_transfer_limit_blocks_large_build() {
+        let mut worker = SimulatedWorker::new(64_000, &[(45_000, Some(600.0), 600.0)]);
+        worker.large_build_refused_at = |secs| (600.0..14_400.0).contains(&secs);
+        worker.tracker.add_pending(
+            "large".into(),
+            build_predicted_ready_for_hour(55_000, Some(900)),
+        );
+
+        let run = worker.run_small_builds_until_large(20_000, None);
+
+        assert!(
+            (14_400..=14_520).contains(&run.large_started_after),
+            "{}",
+            run.large_started_after
+        );
+        assert!(
+            run.longest_start_gap_seconds <= 660,
+            "{}",
+            run.longest_start_gap_seconds
+        );
     }
 
     #[test]
@@ -6186,11 +6494,18 @@ mod tests {
                 build_predicted_ready_for_hour(45_000, Some(900)),
             );
 
-            let (large_started_after, small_builds) =
-                worker.run_small_builds_until_large(15_000, None);
+            let run = worker.run_small_builds_until_large(15_000, None);
 
-            assert_eq!(large_started_after, 3_000);
-            assert!((40..60).contains(&small_builds), "{small_builds}");
+            assert!(
+                (3_000..=3_060).contains(&run.large_started_after),
+                "{}",
+                run.large_started_after
+            );
+            assert!(
+                run.longest_start_gap_seconds <= 70,
+                "{}",
+                run.longest_start_gap_seconds
+            );
         }
     }
 

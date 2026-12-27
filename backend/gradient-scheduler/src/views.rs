@@ -30,6 +30,7 @@ pub struct WorkerContextView {
     pub ram_reserved_mb: u64,
     pub ram_reserved_unused_mb: Option<u64>,
     pub ram_reserved_for_waiting_build_mb: u64,
+    pub waiting_build_reserved_millicores: u32,
 }
 
 impl WorkerContextView {
@@ -51,6 +52,7 @@ impl WorkerContextView {
             ram_reserved_mb: m.ram_reserved_mb,
             ram_reserved_unused_mb: m.ram_reserved_unused_mb,
             ram_reserved_for_waiting_build_mb: m.ram_reserved_for_waiting_build_mb,
+            waiting_build_reserved_millicores: m.waiting_build_reserved_millicores,
         }
     }
 }

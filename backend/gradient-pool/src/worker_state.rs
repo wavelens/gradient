@@ -67,6 +67,14 @@ pub struct AssignedJob {
 }
 
 impl AssignedJob {
+    pub fn live_cpu_millicores(&self) -> u32 {
+        if stage_reserves_cpu_cores(self) {
+            self.reserved_cpu_millicores
+        } else {
+            0
+        }
+    }
+
     pub fn live_ram_mb(&self) -> u64 {
         if !self.usage_phases.is_empty() {
             self.observed_current_ram_mb.unwrap_or(self.observed_ram_mb)

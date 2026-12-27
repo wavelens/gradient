@@ -25,7 +25,7 @@ pub use self::input_request::InputRequest;
 pub use self::job_policy::{AllowedJobs, EveryJobAllowed, WorkerJob, WorkerJobPolicy};
 pub use self::project_access::ProjectAccess;
 pub use self::worker_caps::{
-    DeviceCount, ExpectedRamReturn, WorkerCaps, build_needs_network, capability_flags_allow_job,
+    DeviceCount, ExpectedJobRelease, WorkerCaps, build_needs_network, capability_flags_allow_job,
 };
 pub use self::worker_pool::{ExecOffer, WorkerInfo, WorkerPool, WorkerSlot};
 pub use self::worker_state::{WorkerProfile, WorkerShared};

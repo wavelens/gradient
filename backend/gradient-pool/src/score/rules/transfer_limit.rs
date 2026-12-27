@@ -235,6 +235,7 @@ mod tests {
 
     fn vetoed_after(job: &JobContext<'_>, instance: &InstanceContext, build_secs: f64) -> bool {
         let estimate = CandidateEstimate {
+            ignores_reservation: false,
             time: TimeEstimate {
                 build_secs,
                 ..Default::default()

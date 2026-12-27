@@ -50,6 +50,7 @@ export interface WorkerContextView {
   ram_reserved_mb?: number;
   ram_reserved_unused_mb?: number | null;
   ram_reserved_for_waiting_build_mb?: number;
+  waiting_build_reserved_millicores?: number;
   cpu_usage_pct: number | null;
   disk_speed_mbps: number | null;
   upload_speed_mbps: number | null;

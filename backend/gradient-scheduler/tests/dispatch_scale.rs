@@ -15,7 +15,7 @@ use gradient_pool::estimate::LogCurve;
 use gradient_pool::score::{
     BuildEstimate, ChainRank, InstanceContext, ScoringPolicy, WorkerMetricsView, policy_for,
 };
-use gradient_pool::{ExpectedRamReturn, ProjectAccess, WorkerCaps};
+use gradient_pool::{ExpectedJobRelease, ProjectAccess, WorkerCaps};
 use gradient_scheduler::jobs::{
     Assignment, HigherScoringWorker, JobTracker, MAX_SCORED_JOBS_PER_REQUEST, PendingComputeJob,
     PendingJob, SCORED_JOBS_PER_FREE_SLOT, build_job_key,
@@ -543,7 +543,7 @@ fn build_worker_caps_with_metrics(architecture: &str) -> WorkerCaps {
             ram_reserved_mb: 16_000,
             ram_reserved_unused_mb: None,
             ram_reserved_for_waiting_build_mb: 0,
-            waiting_build_ram_free_seconds: None,
+            waiting_build_resources_free_seconds: None,
             waiting_build_reserved_millicores: 0,
         }),
         ..build_worker_caps_for_arch(architecture)
@@ -602,9 +602,10 @@ fn measure_one_request_per_worker(
         .map(|i| templates[i % templates.len()].clone())
         .collect();
     if scenario.workers_wait_for_ram {
-        caps.job_ram_releases = vec![ExpectedRamReturn {
+        caps.job_end_resources = vec![ExpectedJobRelease {
             job_id: "running".into(),
             ram_mb: 4_000,
+            cpu_millicores: 0,
             expected_end: Some(Instant::now() + Duration::from_secs(3_600)),
         }];
         tracker.rerank_pending_builds(|build| {

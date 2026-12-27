@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use gradient_wire::types::{BuildStage, JobKind};
 
-use crate::ExpectedRamReturn;
+use crate::ExpectedJobRelease;
 use crate::worker_state::{AssignedJob, stage_reserves_cpu_cores};
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -41,8 +41,8 @@ impl AssignedJobTotals {
             u64::from(job.runs_build && reserves_cpu),
             add,
         );
-        let reserved_millicores = if job.kind == JobKind::Build && reserves_cpu {
-            u64::from(job.reserved_cpu_millicores)
+        let reserved_millicores = if job.kind == JobKind::Build {
+            u64::from(job.live_cpu_millicores())
         } else {
             0
         };
@@ -196,15 +196,16 @@ impl JobsWithTotals {
         self.totals.ram_reserved_unused_mb
     }
 
-    pub fn reserved_ram_releases(&self) -> Vec<ExpectedRamReturn> {
+    pub fn released_ram_and_cores(&self) -> Vec<ExpectedJobRelease> {
         self.jobs
             .iter()
-            .map(|(job_id, job)| ExpectedRamReturn {
+            .map(|(job_id, job)| ExpectedJobRelease {
                 job_id: job_id.clone(),
                 ram_mb: job.reserved_ram_mb.max(job.live_ram_mb()),
+                cpu_millicores: job.live_cpu_millicores(),
                 expected_end: job.expected_end,
             })
-            .filter(|release| release.ram_mb > 0)
+            .filter(|release| release.ram_mb > 0 || release.cpu_millicores > 0)
             .collect()
     }
 
@@ -303,20 +304,22 @@ mod tests {
         jobs.update_job("observed", |job| job.observed_ram_mb = 900);
         jobs.insert("without-ram".to_owned(), build(0, now));
 
-        let mut releases = jobs.reserved_ram_releases();
+        let mut releases = jobs.released_ram_and_cores();
         releases.sort_by_key(|release| release.ram_mb);
 
         assert_eq!(
             releases,
             [
-                ExpectedRamReturn {
+                ExpectedJobRelease {
                     job_id: "reserved".into(),
                     ram_mb: 300,
+                    cpu_millicores: reserved.live_cpu_millicores(),
                     expected_end: reserved.expected_end,
                 },
-                ExpectedRamReturn {
+                ExpectedJobRelease {
                     job_id: "observed".into(),
                     ram_mb: 900,
+                    cpu_millicores: observed.live_cpu_millicores(),
                     expected_end: observed.expected_end,
                 },
             ]

@@ -358,6 +358,7 @@ interface RuleRow {
                 <tr><td class="label">RAM reserved</td><td class="mono">{{ formatMebibytes(s.worker_context.ram_reserved_mb) }}</td></tr>
                 <tr><td class="label">RAM reserved, unused</td><td class="mono">{{ formatMebibytes(s.worker_context.ram_reserved_unused_mb) }}</td></tr>
                 <tr><td class="label">RAM kept for held build</td><td class="mono">{{ formatMebibytes(s.worker_context.ram_reserved_for_waiting_build_mb) }}</td></tr>
+                <tr><td class="label">Cores kept for held build</td><td class="mono">{{ s.worker_context.waiting_build_reserved_millicores != null ? (s.worker_context.waiting_build_reserved_millicores / 1000 | number: '1.0-1') : '-' }}</td></tr>
                 <tr><td class="label">Disk speed</td><td class="mono">{{ s.worker_context.disk_speed_mbps != null ? (s.worker_context.disk_speed_mbps | number) + ' MB/s' : '-' }}</td></tr>
                 <tr><td class="label">Upload speed</td><td class="mono">{{ s.worker_context.upload_speed_mbps != null ? (s.worker_context.upload_speed_mbps | number) + ' Mbps' : '-' }}</td></tr>
                 <tr><td class="label">Download speed</td><td class="mono">{{ s.worker_context.download_speed_mbps != null ? (s.worker_context.download_speed_mbps | number) + ' Mbps' : '-' }}</td></tr>
