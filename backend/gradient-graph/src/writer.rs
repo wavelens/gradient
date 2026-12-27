@@ -87,7 +87,8 @@ const RETRY_DELAYS: [Duration; 4] = [
 ];
 const FAILED_BATCH_REPORT_BUDGET: Duration = Duration::from_secs(120);
 const FAILED_BATCH_SINGLE_REPORT_BUDGET: Duration = Duration::from_secs(30);
-pub const RECORD_TRANSACTION_TIME_TARGET: Duration = Duration::from_millis(200);
+/// Half the minimum wait limit for other writers' locks, 2 seconds in `GraphWriterTransactionLimits::for_maintenance_unit`. Longer waits on a record transaction's rows make their statements fail.
+pub const RECORD_TRANSACTION_TIME_TARGET: Duration = Duration::from_secs(1);
 pub const RECORD_ROW_COUNT_RANGE: std::ops::RangeInclusive<usize> = 100..=5000;
 pub const INITIAL_ROW_BUDGET: usize = 250;
 const MAX_MAINTENANCE_WAIT: Duration = Duration::from_secs(10);

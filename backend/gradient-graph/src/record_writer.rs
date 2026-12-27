@@ -464,14 +464,13 @@ fn record_group_row_budget(row_budget: usize) -> usize {
 }
 
 fn next_row_budget(current: usize, rows: usize, elapsed: Duration) -> usize {
-    let next = if elapsed > RECORD_TRANSACTION_TIME_TARGET * 2 {
-        current / 2
-    } else if rows >= current && elapsed < RECORD_TRANSACTION_TIME_TARGET / 2 {
-        current + current / 4
-    } else {
-        current
-    };
-    next.clamp(
+    if rows < current && elapsed <= RECORD_TRANSACTION_TIME_TARGET {
+        return current;
+    }
+    let rows_in_time_target =
+        rows as u128 * RECORD_TRANSACTION_TIME_TARGET.as_micros() / elapsed.as_micros().max(1);
+    let next = usize::try_from(rows_in_time_target).unwrap_or(usize::MAX);
+    next.clamp(current / 2, current * 2).clamp(
         *RECORD_ROW_COUNT_RANGE.start(),
         *RECORD_ROW_COUNT_RANGE.end(),
     )
@@ -969,10 +968,14 @@ mod tests {
     fn next_record_row_budget_follows_the_record_transaction_time() {
         let ms = Duration::from_millis;
         let cases = [
-            ((500, 500, ms(50)), 625),
-            ((500, 500, ms(450)), 250),
-            ((500, 120, ms(50)), 500),
-            ((100, 100, Duration::from_secs(2)), 100),
+            ((500, 500, ms(1000)), 500),
+            ((500, 500, ms(800)), 625),
+            ((500, 500, ms(1250)), 400),
+            ((500, 500, ms(50)), 1000),
+            ((500, 500, ms(9000)), 250),
+            ((500, 120, ms(300)), 500),
+            ((500, 120, ms(1500)), 250),
+            ((100, 100, ms(2000)), 100),
             ((5000, 5000, ms(10)), 5000),
         ];
 
