@@ -42,6 +42,11 @@ pub trait DrvReader: Send + Sync {
 
 #[async_trait]
 pub trait JobReporter: Send + Sync {
+    fn start_phase(&self, phase: crate::types::JobPhase) -> Box<dyn Send> {
+        let _ = phase;
+        Box::new(())
+    }
+
     async fn query_cache(&self, paths: Vec<String>, mode: QueryMode) -> Result<Vec<CachedPath>>;
 
     async fn query_upstream(&self, path: String) -> Result<Option<CachedPath>>;

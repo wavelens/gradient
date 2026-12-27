@@ -22,7 +22,7 @@ use gradient_util::sync::Mutex;
 use gradient_wire::messages::{BumpedInputWire, FlakeJob, FlakeSource};
 use gradient_wire::traits::{EvalProgressSink, InputProgressSink, JobReporter, WorkerStore};
 use gradient_wire::types::{
-    EvalProgress, InputFetch, InputFetchState, NixChannelInput, NixChannelInputPinned,
+    EvalProgress, InputFetch, InputFetchState, JobPhase, NixChannelInput, NixChannelInputPinned,
     NixChannelPin,
 };
 use tracing::{debug, info, warn};
@@ -156,6 +156,7 @@ async fn clone_job_repository_and_update_inputs_with_git_credentials(
             );
             let commit = commit.to_owned();
 
+            let download = updater.start_phase(JobPhase::CommitDownload);
             let git_credentials_for_clone = git_credentials.clone();
             let commit_for_clone = commit.clone();
             let fetched = gradient_sources::run_cancellable_git_operation(move || {
@@ -168,6 +169,7 @@ async fn clone_job_repository_and_update_inputs_with_git_credentials(
             })
             .await
             .context("fetch task panicked")??;
+            drop(download);
             let repository_path = fetched.repository().path().to_string_lossy().into_owned();
             let submodule_commits_by_path = fetched.submodule_commits_by_path().clone();
             let flake_root = flake_root(Path::new(&commit), job.flake_dir.as_deref())?;
@@ -210,7 +212,8 @@ async fn clone_job_repository_and_update_inputs_with_git_credentials(
                 }
             };
 
-            let add_source = |added| {
+            let add_source = async |reporter: &dyn JobReporter, added| {
+                let _phase = reporter.start_phase(JobPhase::WriteSourcePath);
                 super::source::add_git_tree(
                     store,
                     &repository_path,
@@ -218,15 +221,16 @@ async fn clone_job_repository_and_update_inputs_with_git_credentials(
                     submodule_commits_by_path.clone(),
                     added,
                 )
+                .await
             };
-            let mut source_path = add_source(added).await?;
+            let mut source_path = add_source(&*updater, added).await?;
             if let Some(update) = update {
                 let nested =
                     resolve_nested_lock(&update, job, &source_path, resolver, &*updater).await;
                 let candidate = match nested {
                     Ok(None) => update.bytes,
                     Ok(Some((nested_lock, added))) => {
-                        source_path = add_source(added).await?;
+                        source_path = add_source(&*updater, added).await?;
                         let bytes = nested_lock.raw_lock_file_bytes().to_vec();
                         lock = Some(nested_lock);
                         bytes
@@ -310,6 +314,7 @@ async fn clone_job_repository_and_update_inputs_with_git_credentials(
     };
     let sink = updater.eval_progress_sink();
     let fetched = {
+        let _phase = updater.start_phase(JobPhase::LoadFlakeInputs);
         let source = InputSource::new(&*updater);
         fetch_inputs(inputs, store, &source, &*sink).await?
     };
@@ -1290,6 +1295,32 @@ mod tests {
             assert!(result.is_err(), "{url}");
             assert_eq!(reporter.len(), 0, "{url}");
         }
+    }
+
+    #[tokio::test]
+    async fn fetch_reports_download_source_and_inputs_as_separate_phases() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo_dir = tmp.path().join("repo");
+        let sha = committed_repo(&repo_dir, &[("flake.nix", "{}")]);
+        let mut reporter = RecordingJobReporter::new();
+
+        fetch_job_from_local_test_repository(
+            &repository_job(&repo_dir, sha),
+            &mut reporter,
+            &JobCredentials::default(),
+            &FakeWorkerStore::new(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            reporter.started_phases(),
+            [
+                JobPhase::CommitDownload,
+                JobPhase::WriteSourcePath,
+                JobPhase::LoadFlakeInputs,
+            ]
+        );
     }
 
     #[tokio::test]

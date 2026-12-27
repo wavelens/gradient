@@ -825,6 +825,10 @@ impl JobUpdater {
 
 #[async_trait]
 impl JobReporter for JobUpdater {
+    fn start_phase(&self, phase: JobPhase) -> Box<dyn Send> {
+        Box::new(self.phase(phase))
+    }
+
     fn eval_progress_sink(&self) -> Arc<dyn EvalProgressSink> {
         Arc::new(EvalProgressSender {
             writer: self.writer.clone(),

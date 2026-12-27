@@ -13,7 +13,7 @@ use gradient_wire::messages::{
 };
 use gradient_wire::traits::{EvalProgressSink, InputProgressSink, JobReporter};
 use gradient_wire::types::{
-    EvalProgress, ImportOutcome, InputOutcome, NixChannelInputPinned, Realisation,
+    EvalProgress, ImportOutcome, InputOutcome, JobPhase, NixChannelInputPinned, Realisation,
 };
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -79,6 +79,7 @@ pub enum ReportedEvent {
 #[derive(Debug, Default)]
 pub struct RecordingJobReporter {
     events: Arc<Mutex<Vec<ReportedEvent>>>,
+    started_phases: Mutex<Vec<JobPhase>>,
     pub cached_paths: Vec<String>,
     pub known_drv_paths: Vec<String>,
     pub known_query_delay: Option<Duration>,
@@ -145,6 +146,10 @@ impl RecordingJobReporter {
     pub fn with_input_progress(mut self, bytes_done: u64, bytes_total: Option<u64>) -> Self {
         self.input_progress.push((bytes_done, bytes_total));
         self
+    }
+
+    pub fn started_phases(&self) -> Vec<JobPhase> {
+        self.started_phases.lock().clone()
     }
 
     pub fn input_requests(&self) -> Vec<String> {
@@ -233,6 +238,11 @@ impl EvalProgressSink for RecordingProgress {
 
 #[async_trait]
 impl JobReporter for RecordingJobReporter {
+    fn start_phase(&self, phase: JobPhase) -> Box<dyn Send> {
+        self.started_phases.lock().push(phase);
+        Box::new(())
+    }
+
     fn eval_progress_sink(&self) -> Arc<dyn EvalProgressSink> {
         Arc::new(RecordingProgress(Arc::clone(&self.events)))
     }

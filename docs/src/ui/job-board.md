@@ -94,6 +94,9 @@ Jobs without recorded phases got a flat reservation for the whole build, labelle
     | Phase | Meaning |
     |---|---|
     | `fetch` | Cloning the flake source and fetching its missing flake inputs |
+    | `commit_download` | Downloading the commit and its submodules from the Git server, nested under `fetch` |
+    | `write_source_path` | Writing the source of the commit into the local Nix store of the worker, nested under `fetch` |
+    | `load_flake_inputs` | Loading the locked flake inputs missing in the local Nix store, nested under `fetch` |
     | `push_inputs` | Uploading the flake source and its inputs to the cache |
     | `eval_flake` | Evaluating the flake outputs |
     | `eval_derivations` | Resolving the outputs to derivations |

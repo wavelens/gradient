@@ -27,6 +27,13 @@ PHASES = {
     13: "cache_query_wait",
     14: "substitute_fetch",
     15: "download",
+    16: "nar_fetch",
+    17: "nar_import",
+    18: "upload_wait",
+    19: "last_input_commit_wait",
+    20: "commit_download",
+    21: "write_source_path",
+    22: "load_flake_inputs",
 }
 
 JOB_KINDS = {0: "eval", 1: "build"}

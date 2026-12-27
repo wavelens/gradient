@@ -29,6 +29,24 @@ fn every_phase_round_trips_through_its_own_code() {
 }
 
 #[test]
+fn an_older_server_receives_the_parts_of_a_source_fetch_as_phases_it_knows() {
+    for (phase, known) in [
+        (JobPhase::CommitDownload, JobPhase::NarFetch),
+        (JobPhase::WriteSourcePath, JobPhase::NarImport),
+        (JobPhase::LoadFlakeInputs, JobPhase::Prefetch),
+    ] {
+        let received = |version| {
+            let encoded = gradient_wire::codec::to_bytes(&phase, version).unwrap();
+            gradient_wire::codec::from_bytes::<JobPhase>(encoded, version).unwrap()
+        };
+
+        assert_eq!(received(80), phase);
+        assert_eq!(received(79), known);
+        assert_eq!(received(*gradient_wire::PROTO_VERSIONS.start()), known);
+    }
+}
+
+#[test]
 fn every_phase_encodes_for_every_supported_peer() {
     for version in gradient_wire::PROTO_VERSIONS {
         for phase in JobPhase::ALL {
