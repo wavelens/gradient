@@ -22,6 +22,7 @@
         explanationText="exec can start exec jobs on this worker. These jobs are flake apps that boot in a new virtual machine after each evaluation. Leave this off unless the worker settings enable exec jobs." />
       <gr-allowed-capabilities editable [(value)]="form.allowed" />
     </gr-form-field>
+    <app-worker-add-permission-fields idPrefix="register-worker" [(value)]="form.settings" />
   </div>
   <div grDialogFooter>
     <button grButton label="Cancel" severity="secondary" [disabled]="registering()" (click)="registerDialog.close()"></button>

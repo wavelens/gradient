@@ -72,6 +72,8 @@ describe('RegisterWorkerDialogComponent', () => {
       enable_exec: false,
       enable_eval: true,
       enable_build: true,
+      can_manage_workers: false,
+      max_added_workers: 50,
     });
     expect(registered).toHaveBeenCalledWith(registration);
     expect(fixture.componentInstance.visible()).toBe(false);
@@ -85,6 +87,42 @@ describe('RegisterWorkerDialogComponent', () => {
     button("I've saved the token")!.click();
     fixture.detectChanges();
     expect(document.body.textContent).not.toContain('one-time-token');
+  });
+
+  it('asks for the maximum only while the worker can add workers and sends both', async () => {
+    const { fixture, workers } = setup({ project: 'demo' });
+    const max = () => document.querySelector<HTMLInputElement>('#register-worker-max-added-workers');
+    await typeDisplayName(fixture, 'Builder');
+    expect(max()).toBeNull();
+
+    document.querySelector<HTMLInputElement>('#register-worker-can-manage-workers')!.click();
+    await fixture.whenStable();
+    fixture.detectChanges();
+    max()!.value = '7';
+    max()!.dispatchEvent(new Event('input'));
+    button('Register')!.click();
+
+    expect(workers.registerWorker).toHaveBeenCalledWith(
+      'demo',
+      expect.objectContaining({ can_manage_workers: true, max_added_workers: 7 }),
+    );
+  });
+
+  it('sends nothing while the maximum is outside 0 to 1000', async () => {
+    const { fixture, workers } = setup({ project: 'demo' });
+    await typeDisplayName(fixture, 'Builder');
+    document.querySelector<HTMLInputElement>('#register-worker-can-manage-workers')!.click();
+    await fixture.whenStable();
+    fixture.detectChanges();
+    const max = document.querySelector<HTMLInputElement>('#register-worker-max-added-workers')!;
+    max.value = '1001';
+    max.dispatchEvent(new Event('input'));
+    fixture.detectChanges();
+    button('Register')!.click();
+    fixture.detectChanges();
+
+    expect(workers.registerWorker).not.toHaveBeenCalled();
+    expect(document.querySelector('.gr-dialog')?.textContent).toContain('Enter a number from 0 to 1000.');
   });
 
   it('registers a team worker on the team endpoint', async () => {

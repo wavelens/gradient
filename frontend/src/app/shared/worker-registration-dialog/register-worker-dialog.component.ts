@@ -17,22 +17,31 @@ import {
   MessageBannerComponent,
   SubmitDirective,
 } from '@gradient/ui/ui';
-import { ALL_ALLOWED, type AllowedCapabilities, type RegisterWorkerRequest, type WorkerRegistrationResponse } from '@core/models';
+import {
+  ALL_ALLOWED,
+  type AllowedCapabilities,
+  getMaxValueError,
+  NEW_REGISTRATION_DEFAULTS,
+  type RegisterWorkerRequest,
+  type WorkerRegistrationResponse,
+  type WorkerRegistrationSettings,
+} from '@core/models';
 import { apiErrorMessage } from '@core/services/api.service';
 import { TeamsService } from '@core/services/teams.service';
 import { WorkersService } from '@core/services/workers.service';
 import { dialogFormChangesSinceOpen, injectRevealFirstInvalid } from '@shared/forms';
 import { checkWorkerUrlWithWebSocketOrHttpScheme } from '@shared/forms/build-worker-url-field-check';
 import { links } from '@shared/routing';
-import { AllowedCapabilitiesComponent, LabelHelpComponent } from '@shared/ui';
+import { AllowedCapabilitiesComponent, LabelHelpComponent, WorkerAddPermissionFieldsComponent } from '@shared/ui';
 
 interface RegisterWorkerForm {
   display_name: string;
   url: string;
   allowed: AllowedCapabilities;
+  settings: WorkerRegistrationSettings;
 }
 
-const emptyForm = (): RegisterWorkerForm => ({ display_name: '', url: '', allowed: ALL_ALLOWED });
+const emptyForm = (): RegisterWorkerForm => ({ display_name: '', url: '', allowed: ALL_ALLOWED, settings: NEW_REGISTRATION_DEFAULTS });
 
 @Component({
   selector: 'app-register-worker-dialog',
@@ -49,6 +58,7 @@ const emptyForm = (): RegisterWorkerForm => ({ display_name: '', url: '', allowe
     MessageBannerComponent,
     RouterLink,
     SubmitDirective,
+    WorkerAddPermissionFieldsComponent,
   ],
   templateUrl: './register-worker-dialog.component.html',
   changeDetection: ChangeDetectionStrategy.Eager,
@@ -100,7 +110,7 @@ export class RegisterWorkerDialogComponent {
   protected register(): void {
     if (this.registering()) return;
     this.submitAttempted.set(true);
-    if (this.displayNameError() || this.urlError()) {
+    if (this.displayNameError() || this.urlError() || getMaxValueError(this.form.settings)) {
       this.revealFirstInvalid(() => this.registerFields()?.nativeElement);
       return;
     }
@@ -108,6 +118,7 @@ export class RegisterWorkerDialogComponent {
       display_name: this.form.display_name.trim(),
       url: this.form.url.trim() || undefined,
       ...this.form.allowed,
+      ...this.form.settings,
     };
     this.registering.set(true);
     this.error.set(null);

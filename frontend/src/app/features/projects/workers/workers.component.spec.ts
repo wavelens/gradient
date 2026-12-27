@@ -47,6 +47,8 @@ const workerUnmanaged: ProjectWorkerEntry = {
   enable_exec: false,
   enable_eval: true,
   enable_build: true,
+  can_manage_workers: false,
+  max_added_workers: 50,
 };
 
 const workerOfTeam: ProjectWorkerEntry = {
@@ -63,6 +65,8 @@ const workerOfTeam: ProjectWorkerEntry = {
   enable_exec: false,
   enable_eval: true,
   enable_build: true,
+  can_manage_workers: false,
+  max_added_workers: 50,
 };
 
 function setup(opts: {
@@ -414,6 +418,8 @@ const gciRegistration: ProjectWorkerEntry = {
   enable_exec: false,
   enable_eval: true,
   enable_build: true,
+  can_manage_workers: false,
+  max_added_workers: 50,
 };
 
 const gciTeam: ProjectWorkerEntry = { ...gciRegistration, worker_id: 'g2', team: 'platform', team_display_name: 'Platform Team', last_error: undefined };
@@ -479,6 +485,25 @@ describe('WorkersComponent - Gradient.CI Servers entry', () => {
     buttonsLabelled(dialog, 'Save')[0].click();
 
     expect(workers.patchWorker).toHaveBeenCalledWith('demo', 'g1', { enable_secrets: true });
+  });
+
+  it('saves the switch and maximum of a project connection from its Edit dialog', async () => {
+    const fixture = setup({ access: writable, workers: [gciRegistration], caches });
+    await settled(fixture);
+    const workers = TestBed.inject(WorkersService) as unknown as { patchWorker: ReturnType<typeof vi.fn> };
+
+    itemOf(menuOf(fixture, gciRegistration), 'Edit')!.command!();
+    await settled(fixture);
+    const dialog = document.querySelector('.gr-dialog')!;
+    expect(dialog.querySelector('#worker-edit-max-added-workers')).toBeNull();
+    dialog.querySelector<HTMLInputElement>('#worker-edit-can-manage-workers')!.click();
+    await settled(fixture);
+    const max = dialog.querySelector<HTMLInputElement>('#worker-edit-max-added-workers')!;
+    max.value = '3';
+    max.dispatchEvent(new Event('input'));
+    buttonsLabelled(dialog, 'Save')[0].click();
+
+    expect(workers.patchWorker).toHaveBeenCalledWith('demo', 'g1', { can_manage_workers: true, max_added_workers: 3 });
   });
 
   it('links to the Gradient.CI site only while connected', async () => {

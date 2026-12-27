@@ -34,6 +34,8 @@ const connection: TeamWorkerEntry = {
   enable_exec: false,
   enable_eval: true,
   enable_build: true,
+  can_manage_workers: true,
+  max_added_workers: 50,
   connected: true,
   requested_by_admin: false,
 };
@@ -125,6 +127,32 @@ describe('TeamWorkersComponent', () => {
     button(dialog, 'Save')!.click();
 
     expect(updateWorker).toHaveBeenCalledWith('platform', 'g1', { enable_secrets: true });
+  });
+
+  it('saves a changed maximum and switch of a Gradient.CI connection from its Edit dialog', async () => {
+    const { fixture, updateWorker } = setup();
+    findMenuItemByLabelInAllTeamWorkerMenus(fixture, 'Edit')!.command!();
+    fixture.detectChanges();
+    await fixture.whenStable();
+    fixture.detectChanges();
+    const dialog = document.querySelector('.gr-dialog')!;
+    const max = dialog.querySelector<HTMLInputElement>('#team-worker-edit-max-added-workers')!;
+    max.value = '3';
+    max.dispatchEvent(new Event('input'));
+    button(dialog, 'Save')!.click();
+    expect(updateWorker).toHaveBeenLastCalledWith('platform', 'g1', { max_added_workers: 3 });
+    fixture.detectChanges();
+
+    findMenuItemByLabelInAllTeamWorkerMenus(fixture, 'Edit')!.command!();
+    fixture.detectChanges();
+    await fixture.whenStable();
+    fixture.detectChanges();
+    const reopened = document.querySelector('.gr-dialog')!;
+    reopened.querySelector<HTMLInputElement>('#team-worker-edit-can-manage-workers')!.click();
+    fixture.detectChanges();
+    expect(reopened.querySelector('#team-worker-edit-max-added-workers')).toBeNull();
+    button(reopened, 'Save')!.click();
+    expect(updateWorker).toHaveBeenLastCalledWith('platform', 'g1', { can_manage_workers: false });
   });
 
   it('registers a team worker through the shared dialog and reloads the list', async () => {

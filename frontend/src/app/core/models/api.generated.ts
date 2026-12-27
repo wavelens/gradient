@@ -2581,6 +2581,8 @@ export interface PatchWorkerRequest {
   enable_exec?: boolean | null;
   enable_eval?: boolean | null;
   enable_build?: boolean | null;
+  can_manage_workers?: boolean | null;
+  max_added_workers?: number | null;
   draining?: boolean | null;
 }
 
@@ -2823,6 +2825,8 @@ export type ProjectWorkerEntry = WorkerConnection & {
   enable_exec: boolean;
   enable_eval: boolean;
   enable_build: boolean;
+  can_manage_workers: boolean;
+  max_added_workers: number;
   team?: string | null;
   team_display_name?: string | null;
   gradient_ci: boolean;
@@ -2919,6 +2923,8 @@ export interface RegisterWorkerRequest {
   enable_exec?: boolean;
   enable_eval?: boolean;
   enable_build?: boolean;
+  can_manage_workers?: boolean;
+  max_added_workers?: number;
 }
 
 export interface RemoveMemberRequest {
@@ -3625,6 +3631,8 @@ export type TeamWorkerEntry = WorkerConnection & {
   enable_exec: boolean;
   enable_eval: boolean;
   enable_build: boolean;
+  can_manage_workers: boolean;
+  max_added_workers: number;
   live?: WorkerLiveInfo | null;
   requested_by_admin: boolean;
 };

@@ -131,6 +131,7 @@
         explanationText="Changes take effect on the worker's next reconnect (a re-auth is triggered automatically)." />
       <gr-allowed-capabilities editable [(value)]="editAllowed" />
     </gr-form-field>
+    <app-worker-add-permission-fields idPrefix="worker-edit" [(value)]="editSettings" />
   }
   <div grDialogFooter>
     <button grButton label="Cancel" severity="secondary" (click)="cancelRename()" [disabled]="renaming()"></button>
