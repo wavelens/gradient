@@ -25,7 +25,8 @@
 , python3
 , sqlite
 , stdenv
-  # Linux builds may ask for the worker alone (a host that runs no server).
+  # Build without the server, daemon, guest agent and exec jobs (commands that run inside a virtual
+  # machine). The server, daemon and guest agent need Linux, so macOS builds always use this setting.
 , workerOnly ? stdenv.hostPlatform.isDarwin
 , virtiofsd
 , xz
@@ -35,8 +36,6 @@
 let
   testStore = import ../scripts/store.nix { inherit pkgs; };
 
-  # macOS builds contain only the worker and no exec feature. Exec jobs run in Linux VMs. The
-  # server, daemon and guest agent need Linux.
   workerOnlyCargoArgs = "--locked -p gradient-worker --no-default-features";
 
   unfilteredRoot = ../../backend;
