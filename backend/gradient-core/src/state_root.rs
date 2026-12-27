@@ -21,7 +21,7 @@ use gradient_db::caches::binary_cache_lookup::BinaryCacheLookup;
 use gradient_db::metrics::cache_traffic::CacheTraffic;
 use gradient_db::metrics::observations::ObservedCountsCache;
 use gradient_db::metrics::series::LatestCacheTrafficSeries;
-use gradient_db::task_board::BuildStatusCountsCache;
+use gradient_db::task_board::{BuildStatusCountsCache, BuildingDependencyCountCache};
 use gradient_db::{CacheDb, DbContext, DbMemory, Wakeups, WebDb, WorkerDb};
 use gradient_entity::ids::{CacheId, ProjectId, ServerInstanceId};
 use gradient_entity::{MappingError, StorePathMapper};
@@ -55,6 +55,7 @@ pub struct InstanceMemory {
     pub eval_progress: Arc<Latest<EvaluationId, EvaluationProgress>>,
     pub eval_member_thunks: Arc<EvalMemberThunks>,
     pub build_status_counts: Arc<BuildStatusCountsCache>,
+    pub building_dependency_counts: Arc<BuildingDependencyCountCache>,
     pub cache_traffic_series: Arc<LatestCacheTrafficSeries>,
     pub observed_counts: Arc<ObservedCountsCache>,
     pub flake_nix_presence: Arc<FlakeNixAnswerCache>,
@@ -140,6 +141,10 @@ pub fn cache_query_tasks(max_connections: NonZeroU32) -> Arc<Semaphore> {
 }
 
 pub fn build_status_counts() -> Arc<BuildStatusCountsCache> {
+    Arc::new(Latest::new(Duration::from_secs(600)))
+}
+
+pub fn building_dependency_counts() -> Arc<BuildingDependencyCountCache> {
     Arc::new(Latest::new(Duration::from_secs(600)))
 }
 

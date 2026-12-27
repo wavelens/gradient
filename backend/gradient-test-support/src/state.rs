@@ -192,6 +192,7 @@ impl TestState {
                 eval_progress: gradient_core::eval_progress(),
                 eval_member_thunks: gradient_core::eval_member_thunks(),
                 build_status_counts: gradient_core::build_status_counts(),
+                building_dependency_counts: gradient_core::building_dependency_counts(),
                 cache_traffic_series: gradient_core::cache_traffic_series(),
                 observed_counts: Default::default(),
                 flake_nix_presence: gradient_core::flake_nix_presence(),

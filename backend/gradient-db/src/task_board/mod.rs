@@ -20,6 +20,7 @@ use uuid::Uuid;
 
 pub type BuildStatusCounts = HashMap<BuildStatus, i64>;
 pub type BuildStatusCountsCache = Latest<EvaluationId, (i64, BuildStatusCounts)>;
+pub type BuildingDependencyCountCache = Latest<EvaluationId, (i64, i64)>;
 
 #[derive(Debug, FromQueryResult)]
 struct EvalStatusCountRow {
@@ -70,8 +71,6 @@ struct EvalCountRow {
 }
 
 crate::sql! {
-    /// The builds of an unfinished evaluation building right now that are not one of its entry
-    /// points: the dependencies compiling under the packages.
     BUILDING_DEPENDENCY_COUNTS_BY_EVALUATION = "SELECT bj.evaluation AS evaluation, COUNT(*) AS cnt \
          FROM build_job bj JOIN derivation_build db ON db.id = bj.derivation_build \
          WHERE bj.evaluation = ANY($1) AND bj.status_at_evaluation_end IS NULL AND db.status = 2 \
@@ -82,9 +81,7 @@ crate::sql! {
         tier = Bulk;
 }
 
-/// Building builds of these evaluations that are not entry points, per evaluation. Evaluations
-/// with none are left out.
-pub async fn building_dependency_counts<C: ConnectionTrait>(
+async fn uncached_building_dependency_counts<C: ConnectionTrait>(
     db: &C,
     eval_ids: &[EvaluationId],
 ) -> Result<HashMap<EvaluationId, i64>, DbErr> {
@@ -105,13 +102,13 @@ pub async fn building_dependency_counts<C: ConnectionTrait>(
         .collect())
 }
 
-/// Every status move and every new build job is bumping `graph_version`, so counts stay valid
-/// until the evaluation's version moves.
-pub async fn cached_build_status_counts<C: ConnectionTrait>(
-    db: &C,
-    cache: &BuildStatusCountsCache,
+/// Both status changes and new build jobs advance `graph_version`. The counts stay valid while the
+/// evaluation version is unchanged.
+async fn cached_counts_with_version_check<T: Clone + Default>(
+    cache: &Latest<EvaluationId, (i64, T)>,
     evaluations_with_graph_version: &[(EvaluationId, i64)],
-) -> Result<HashMap<EvaluationId, BuildStatusCounts>, DbErr> {
+    count: impl AsyncFnOnce(&[EvaluationId]) -> Result<HashMap<EvaluationId, T>, DbErr>,
+) -> Result<HashMap<EvaluationId, T>, DbErr> {
     let now = Instant::now();
     let mut out = HashMap::with_capacity(evaluations_with_graph_version.len());
     let mut stale = Vec::new();
@@ -125,7 +122,7 @@ pub async fn cached_build_status_counts<C: ConnectionTrait>(
     }
 
     let stale_ids: Vec<EvaluationId> = stale.iter().map(|(id, _)| *id).collect();
-    let mut counted = build_status_counts_by_evaluation(db, &stale_ids).await?;
+    let mut counted = count(&stale_ids).await?;
     for (id, graph_version) in stale {
         let counts = counted.remove(&id).unwrap_or_default();
         cache.set(id, (graph_version, counts.clone()), now);
@@ -133,6 +130,28 @@ pub async fn cached_build_status_counts<C: ConnectionTrait>(
     }
 
     Ok(out)
+}
+
+pub async fn cached_build_status_counts<C: ConnectionTrait>(
+    db: &C,
+    cache: &BuildStatusCountsCache,
+    evaluations_with_graph_version: &[(EvaluationId, i64)],
+) -> Result<HashMap<EvaluationId, BuildStatusCounts>, DbErr> {
+    cached_counts_with_version_check(cache, evaluations_with_graph_version, async |stale| {
+        build_status_counts_by_evaluation(db, stale).await
+    })
+    .await
+}
+
+pub async fn cached_building_dependency_counts<C: ConnectionTrait>(
+    db: &C,
+    cache: &BuildingDependencyCountCache,
+    evaluations_with_graph_version: &[(EvaluationId, i64)],
+) -> Result<HashMap<EvaluationId, i64>, DbErr> {
+    cached_counts_with_version_check(cache, evaluations_with_graph_version, async |stale| {
+        uncached_building_dependency_counts(db, stale).await
+    })
+    .await
 }
 
 #[derive(Debug, FromQueryResult)]
@@ -364,6 +383,50 @@ mod tests {
         );
         assert_eq!(moved[&id].get(&BuildStatus::Completed), Some(&3));
         assert_eq!(db.into_transaction_log().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn building_dependencies_exclude_entry_points_and_builds_not_running_now() {
+        use gradient_fixtures::shape::shape;
+
+        let (evaluation, idle) = (EvaluationId::now_v7(), EvaluationId::now_v7());
+        let drv = |letter: &str| format!("{}-{letter}.drv", letter.repeat(32));
+        let db = shape()
+            .evaluation(evaluation)
+            .derivation(&drv("a"))
+            .build_status(BuildStatus::Building)
+            .job()
+            .entry_point("package")
+            .derivation(&drv("b"))
+            .build_status(BuildStatus::Building)
+            .job()
+            .derivation(&drv("c"))
+            .build_status(BuildStatus::Building)
+            .job()
+            .derivation(&drv("d"))
+            .build_status(BuildStatus::Queued)
+            .job()
+            .derivation(&drv("f"))
+            .build_status(BuildStatus::Building)
+            .job()
+            .job_option(|job| job.status_at_evaluation_end = Some(BuildStatus::Building))
+            .evaluation(idle)
+            .derivation(&drv("d"))
+            .job()
+            .into_database()
+            .await;
+        let cache = BuildingDependencyCountCache::new(Duration::from_secs(600));
+
+        let counts = cached_building_dependency_counts(
+            &db.connection(),
+            &cache,
+            &[(evaluation, 1), (idle, 1)],
+        )
+        .await
+        .unwrap();
+        db.finish().await;
+
+        assert_eq!(counts, HashMap::from([(evaluation, 2), (idle, 0)]));
     }
 
     #[tokio::test]

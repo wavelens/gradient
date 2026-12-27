@@ -437,8 +437,6 @@ pub struct EvaluationSummary {
     pub pr_number: Option<u64>,
     pub total_builds: i64,
     pub builds: BuildStatusCounts,
-    /// How many of the building builds are not an entry point: the dependencies compiling
-    /// under the packages. The task page names them in the bar while no package builds yet.
     #[serde(default)]
     pub building_dependencies: i64,
     pub errors: i64,
