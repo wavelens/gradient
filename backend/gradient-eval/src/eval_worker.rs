@@ -541,6 +541,7 @@ fn is_ignored_line(line: &str) -> bool {
 mod tests {
     use super::*;
     use crate::ipc::{decode_response, encode_request, write_frame};
+    use crate::nix_eval::tests::nix_output;
     use std::io::Cursor;
 
     fn queued(requests: &[EvalRequest]) -> Cursor<Vec<u8>> {
@@ -673,16 +674,10 @@ mod tests {
             format!("{{ outputs = _: {{ checks.{member} = {{ }}; }}; }}"),
         )
         .unwrap();
-        let stored = std::process::Command::new("nix")
-            .args(["--extra-experimental-features", "nix-command"])
-            .args(["store", "add-path", "--name", "source"])
-            .arg(&directory)
-            .output()
-            .unwrap();
+        let flake = nix_output(&["store", "add-path", "--name", "source"], &directory);
         std::fs::remove_dir_all(&directory).unwrap();
-        let flake = String::from_utf8(stored.stdout).unwrap();
         let eval_target = FlakeEvalTarget {
-            repository: format!("path:{}", flake.trim()),
+            repository: format!("path:{flake}"),
             ..crate::ipc::placeholder_repo_eval_target()
         };
         let evaluator = NixEvaluator::new(EvalMode::PureEvalOn, None, None, None).unwrap();
@@ -708,6 +703,9 @@ mod tests {
         );
         let file = cache_home.join(format!("nix/eval-cache-v6/{fingerprint}.sqlite"));
         let content = std::fs::read(&file).unwrap();
+        drop(walkers);
+        drop(evaluator);
+        std::fs::remove_file(&file).unwrap();
         assert!(
             content
                 .windows(member.len())

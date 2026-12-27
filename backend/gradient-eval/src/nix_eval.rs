@@ -308,7 +308,7 @@ impl Drop for NixFetchEnvironmentVariablesGuard {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn refuse_absolute_path_nodes(
@@ -363,7 +363,7 @@ mod tests {
         );
     }
 
-    fn nix_output(args: &[&str], path: &std::path::Path) -> String {
+    pub(crate) fn nix_output(args: &[&str], path: &std::path::Path) -> String {
         let output = std::process::Command::new("nix")
             .args(["--extra-experimental-features", "nix-command"])
             .args(args)
