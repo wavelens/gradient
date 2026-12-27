@@ -94,7 +94,7 @@ impl WorkerVisibleQueueCounts {
     }
 }
 
-fn same_job_eligibility(a: &WorkerCaps, b: &WorkerCaps) -> bool {
+pub(crate) fn same_job_eligibility(a: &WorkerCaps, b: &WorkerCaps) -> bool {
     a.architectures == b.architectures
         && a.system_features == b.system_features
         && a.capabilities == b.capabilities

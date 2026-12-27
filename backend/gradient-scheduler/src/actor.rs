@@ -18,11 +18,17 @@ use gradient_types::ids::{
     ClusterAttemptId, DerivationBuildId, DerivationId, DispatchedJobId, EvaluationId, ProjectId,
 };
 use gradient_util::telemetry::{MinuteStats, metric};
-use gradient_wire::types::{BuildMetrics, BuildStage, GradientCapabilities, JobKind, VmKind};
+use gradient_wire::types::{
+    BuildMetrics, BuildStage, GradientCapabilities, JobKind, JobTotals, VmKind,
+};
 use gradient_wire::worker_store_path_bloom_filter::WorkerStorePathBloomFilter;
 use ractor::{Actor, ActorProcessingErr, ActorRef, RpcReplyPort};
 use tracing::{info, warn};
 
+use crate::draining::Draining;
+use crate::fleet_state::WorkerLoadAndJobs;
+use crate::input_fetch_vm_needs::proxy_startable_fetches;
+use crate::input_waits::InputWaits;
 use crate::jobs::{
     AssignDecision, Assignment, AssignmentMessage, AssignmentRecord, AwaitingReclaim,
     BoardActiveJob, CandidateDetail, DispatchAction, HeldReclaim, HigherScoringWorker,
@@ -31,6 +37,12 @@ use crate::jobs::{
     score_worker_job_by_missing_inputs, visible_to, worker_capability_flags_allow_job,
 };
 use crate::missing_download_paths::collect_missing_paths;
+use crate::proxy_queue_totals::{ProxyWithVmKinds, expected_fetch_work, expected_work};
+use crate::proxy_running_totals::{
+    RunningJob, assignment_created_at, running_jobs_with_expected_work,
+    sum_running_job_totals_by_worker,
+};
+use crate::proxy_work_totals::{ProxyWorkTotals, ProxyWorkTotalsLastCalculationAndSend};
 use crate::storage_backlog::{AssignedJobTransfers, BuildTransfer, TransferLoadSnapshot};
 use crate::uncommitted_job_assignments::{UncommittedJobAssignment, UncommittedJobAssignments};
 use gradient_pool::session_port::{SessionPort, SessionSignal};
@@ -41,11 +53,11 @@ pub const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 pub const MAX_JOBS_PER_WORKER_PER_FILL: usize = 8;
 const ASSIGN_PENDING_WORK_INTERVAL: Duration = Duration::from_secs(1);
 
-fn should_send_demand(last_sent: u32, ready: u32) -> bool {
+pub(crate) fn should_send_demand(last_sent: u64, ready: u64) -> bool {
     last_sent != ready
         && (last_sent == 0
             || ready == 0
-            || u64::from(ready.abs_diff(last_sent)) * 4 >= u64::from(last_sent))
+            || ready.abs_diff(last_sent).saturating_mul(4) >= last_sent)
 }
 
 fn group_rows_by_build_without_uploads(
@@ -510,6 +522,11 @@ pub enum SchedulerMsg {
         stale: Box<dyn Fn(&PendingComputeJob) -> bool + Send>,
         reply: RpcReplyPort<usize>,
     },
+    RemoveMatchingPendingJobs {
+        kind: JobKind,
+        matches: Box<dyn Fn(&PendingJob) -> bool + Send>,
+        reply: RpcReplyPort<usize>,
+    },
     RetainSbomOutputsJobsForActiveEvaluations {
         active: HashSet<EvaluationId>,
         reply: RpcReplyPort<HashSet<EvaluationId>>,
@@ -568,6 +585,12 @@ pub enum SchedulerMsg {
     },
     BoardActiveJobs {
         reply: RpcReplyPort<Vec<BoardActiveJob>>,
+    },
+    GetRunningJobsPerWorker {
+        reply: RpcReplyPort<HashMap<String, Vec<RunningJob>>>,
+    },
+    SetOtherInstanceStates {
+        states: Vec<WorkerLoadAndJobs>,
     },
     AssignDuringUpload {
         reporting_worker: String,
@@ -740,6 +763,7 @@ impl SchedulerMsg {
             Self::Untracked { .. } => "Untracked",
             Self::BuildsWithPendingInput { .. } => "BuildsWithPendingInput",
             Self::PrunePendingBuilds { .. } => "PrunePendingBuilds",
+            Self::RemoveMatchingPendingJobs { .. } => "RemoveMatchingPendingJobs",
             Self::RetainSbomOutputsJobsForActiveEvaluations { .. } => {
                 "RetainSbomOutputsJobsForActiveEvaluations"
             }
@@ -756,6 +780,8 @@ impl SchedulerMsg {
             Self::Counts { .. } => "Counts",
             Self::PendingSnapshot { .. } => "PendingSnapshot",
             Self::BoardActiveJobs { .. } => "BoardActiveJobs",
+            Self::GetRunningJobsPerWorker { .. } => "GetRunningJobsPerWorker",
+            Self::SetOtherInstanceStates { .. } => "SetOtherInstanceStates",
             Self::AssignDuringUpload { .. } => "AssignDuringUpload",
             Self::CancelInputAssignments { .. } => "CancelInputAssignments",
             Self::AbortWaitingAssignment { .. } => "AbortWaitingAssignment",
@@ -831,6 +857,8 @@ pub struct CoreArgs {
     pub policy: Arc<dyn ScoringPolicy>,
     pub job_policy: Arc<dyn gradient_pool::WorkerJobPolicy>,
     pub minute_stats: &'static MinuteStats,
+    pub input_waits: InputWaits,
+    pub server_draining: Draining,
 }
 
 pub struct SchedulerCore {
@@ -847,7 +875,11 @@ pub struct SchedulerCore {
     minute_stats: &'static MinuteStats,
     assignment_senders: HashMap<String, tokio::sync::mpsc::UnboundedSender<AssignmentMessage>>,
     last_sent_ready_counts_by_worker: HashMap<String, HashMap<JobKind, u32>>,
+    last_sent_work_totals_by_proxy: HashMap<String, ProxyWorkTotalsLastCalculationAndSend>,
+    other_instance_states: Vec<WorkerLoadAndJobs>,
+    input_waits: InputWaits,
     uncommitted_assignments: UncommittedJobAssignments,
+    server_draining: Draining,
 }
 
 impl SchedulerCore {
@@ -918,6 +950,108 @@ impl SchedulerCore {
         fill_limit_hit
     }
 
+    async fn sync_proxy_workloads(&mut self, now: Instant) {
+        if self.fill_pending {
+            return;
+        }
+        if self.last_sent_work_totals_by_proxy.is_empty() {
+            self.tracker.replace_worker_vm_kinds(Vec::new());
+            self.set_remote_worker_states(Vec::new());
+            return;
+        }
+        let proxies: Vec<String> = self
+            .last_sent_work_totals_by_proxy
+            .iter()
+            .filter(|(_, last)| last.can_recalculate(now))
+            .map(|(proxy, _)| proxy.clone())
+            .collect();
+        if proxies.is_empty() {
+            return;
+        }
+        self.tracker
+            .replace_worker_vm_kinds(self.all_proxies_with_vm_kinds());
+        self.update_input_fetch_vm_needs();
+        let server_draining = self.server_draining.is_draining().await;
+        for proxy in proxies {
+            let queued = if server_draining {
+                Vec::new()
+            } else {
+                self.tracker.proxy_queued_work_by_architecture(&proxy)
+            };
+            let totals = ProxyWorkTotals {
+                queued,
+                running: self.proxy_remaining_work_by_worker(&proxy),
+            };
+            let to_send = self
+                .last_sent_work_totals_by_proxy
+                .get_mut(&proxy)
+                .and_then(|last| last.update_sent_totals(totals, now));
+            if let Some(ProxyWorkTotals { queued, running }) = to_send {
+                self.pool
+                    .signal(&proxy, SessionSignal::WorkTotals { queued, running });
+            }
+        }
+    }
+
+    fn update_input_fetch_vm_needs(&mut self) {
+        let unassigned = self.input_waits.unassigned();
+        let startable = if unassigned.is_empty() {
+            Vec::new()
+        } else {
+            proxy_startable_fetches(&unassigned, self.pool.all_workers(), self.pool.job_policy())
+        };
+        self.tracker.replace_input_fetches(startable);
+    }
+
+    fn set_remote_worker_states(&mut self, states: Vec<WorkerLoadAndJobs>) {
+        self.tracker.set_other_server_job_ids(
+            states
+                .iter()
+                .flat_map(|state| &state.running_jobs)
+                .map(|job| job.job_id.clone())
+                .collect(),
+        );
+        self.other_instance_states = states;
+    }
+
+    fn other_instance_worker_states_not_local(&self) -> impl Iterator<Item = &WorkerLoadAndJobs> {
+        self.other_instance_states
+            .iter()
+            .filter(|state| !self.pool.is_connected(&state.worker.id))
+    }
+
+    fn all_proxies_with_vm_kinds(&self) -> Vec<ProxyWithVmKinds> {
+        let on_other_instances = self
+            .other_instance_worker_states_not_local()
+            .filter(|state| state.worker.manages_workers)
+            .map(|state| state.worker.clone());
+        let mut proxies: Vec<ProxyWithVmKinds> = self
+            .pool
+            .connected_proxy_sessions()
+            .chain(on_other_instances)
+            .map(|session| ProxyWithVmKinds::new(&session, self.pool.job_policy()))
+            .collect();
+        proxies.sort_unstable_by(|a, b| a.proxy_worker_id.cmp(&b.proxy_worker_id));
+        proxies.dedup_by(|a, b| a.proxy_worker_id == b.proxy_worker_id);
+        proxies
+    }
+
+    fn proxy_remaining_work_by_worker(&self, proxy: &str) -> Vec<(String, JobTotals)> {
+        let on_this_instance = self
+            .pool
+            .connected_workers()
+            .filter(|(_, worker)| worker.proxy_worker_id.as_deref() == Some(proxy))
+            .map(|(id, worker)| (id.to_owned(), running_jobs_with_expected_work(worker)));
+        let on_other_instances = self
+            .other_instance_worker_states_not_local()
+            .filter(|state| state.worker.proxy_worker_id.as_deref() == Some(proxy))
+            .map(|state| (state.worker.id.clone(), state.running_jobs.clone()));
+        sum_running_job_totals_by_worker(
+            on_this_instance.chain(on_other_instances),
+            gradient_types::now(),
+        )
+    }
+
     fn rebuild_worker_list(&mut self) {
         self.tracker.replace_connected_workers(
             self.collect_connected_non_draining_worker_access_and_capabilities(),
@@ -953,7 +1087,7 @@ impl SchedulerCore {
                 .or_default()
                 .entry(kind.clone())
                 .or_default();
-            if should_send_demand(*last_sent, ready) {
+            if should_send_demand((*last_sent).into(), ready.into()) {
                 *last_sent = ready;
                 self.pool
                     .signal(&worker, SessionSignal::SendJobDemand { kind, ready });
@@ -1407,6 +1541,7 @@ impl SchedulerCore {
         if matches!(job, PendingJob::Compute(_)) && !job.is_derivation_build(outputs_present) {
             self.pool
                 .assign_non_build_job(worker, job_id, reserved_ram_mb, expected_end);
+            self.store_job_expected_work(worker, job_id, job, outputs_present);
             return;
         }
         let reserved_cpu_millicores = self.expected_millicores_on(worker, job);
@@ -1418,11 +1553,25 @@ impl SchedulerCore {
             reserved_cpu_millicores,
             expected_end,
         );
+        self.store_job_expected_work(worker, job_id, job, outputs_present);
         let usage_phases = job.usage_phases();
         if !usage_phases.is_empty() {
             self.pool
                 .set_job_predicted_resource_usage(worker, job_id, usage_phases);
         }
+    }
+
+    fn store_job_expected_work(
+        &mut self,
+        worker: &str,
+        job_id: &str,
+        job: &PendingJob,
+        outputs_present: bool,
+    ) {
+        let expected_work =
+            expected_work(job, &self.latest_instance_snapshot, outputs_present).rounded_up();
+        self.pool
+            .set_job_expected_work(worker, job_id, expected_work);
     }
 
     fn would_exceed_throughput_limit(
@@ -1461,6 +1610,8 @@ impl SchedulerCore {
         let mut instance = instance.clone();
         self.refresh_instance_context(&mut instance);
         self.latest_instance_snapshot = Arc::new(instance);
+        self.tracker
+            .set_server_averages_24h(Arc::clone(&self.latest_instance_snapshot));
         self.recompute_running_build_cpu(|_| true);
     }
 
@@ -1555,6 +1706,12 @@ impl SchedulerCore {
                 &job_id,
                 reserved_ram_mb,
                 reserved_cpu_millicores,
+            );
+            self.store_job_expected_work(
+                &worker,
+                &job_id,
+                &assignment.pending,
+                assignment.outputs_present,
             );
             self.uncommitted_assignments
                 .insert(UncommittedJobAssignment {
@@ -1799,6 +1956,7 @@ impl SchedulerCore {
         ) {
             return Err(INSUFFICIENT_CAPACITY_REASON);
         }
+        self.store_job_expected_work(worker, &waiting.job_id, job, score.outputs_present);
         let usage_phases = job.usage_phases();
         if !usage_phases.is_empty() {
             self.pool
@@ -2030,6 +2188,7 @@ impl SchedulerCore {
         let orphaned = self.pool.unregister(worker);
         self.assignment_senders.remove(worker);
         self.last_sent_ready_counts_by_worker.remove(worker);
+        self.last_sent_work_totals_by_proxy.remove(worker);
         self.release_cluster_reservation_if(|_, held| held.seats_worker(worker));
         self.tracker.raise_predicted_ram(&observed_peak_ram_mb);
         let hold = if reclaims_jobs { grace } else { Duration::ZERO };
@@ -2063,6 +2222,7 @@ impl SchedulerCore {
     fn restore(&mut self, worker: &str, reattached: Vec<Reattached>) -> RevokedJobs {
         for reattached in reattached {
             let job_id = reattached.job_id.clone();
+            let assigned_at = assignment_created_at(reattached.assignment_id);
             let job = reattached.job.clone();
             let ram_need = job.ram_need_with(None, false);
             let held = match &job {
@@ -2071,6 +2231,9 @@ impl SchedulerCore {
             };
             if self.tracker.restore_active(worker, reattached) {
                 self.occupy(worker, &job_id, &job, ram_need, false, None);
+                if let Some(assigned_at) = assigned_at {
+                    self.pool.set_job_assigned_at(worker, &job_id, assigned_at);
+                }
                 if let Some((devices, guest)) = held {
                     self.pool.hold_exec(worker, &job_id, devices, guest);
                 }
@@ -2519,7 +2682,11 @@ impl Actor for CoreActor {
             minute_stats: args.minute_stats,
             assignment_senders: HashMap::new(),
             last_sent_ready_counts_by_worker: HashMap::new(),
+            last_sent_work_totals_by_proxy: HashMap::new(),
+            other_instance_states: Vec::new(),
+            input_waits: args.input_waits,
             uncommitted_assignments: UncommittedJobAssignments::default(),
+            server_draining: args.server_draining,
         })
     }
 
@@ -2583,6 +2750,13 @@ impl CoreActor {
                 core.pool.set_reclaims_jobs(&reg.worker, reg.reclaims_jobs);
                 core.pool
                     .set_worker_protocol_version(&reg.worker, reg.protocol_version);
+                core.last_sent_work_totals_by_proxy.remove(&reg.worker);
+                if reg.manages_workers {
+                    core.last_sent_work_totals_by_proxy.insert(
+                        reg.worker.clone(),
+                        ProxyWorkTotalsLastCalculationAndSend::new_waiting_for_worker_states(),
+                    );
+                }
                 core.pool.set_worker_session_facts(
                     &reg.worker,
                     reg.proxy_worker_id,
@@ -2948,6 +3122,11 @@ impl CoreActor {
                 if claimed {
                     let key = crate::input_waits::input_fetch_key(&fetch_id);
                     core.pool.assign_input_fetch_job(&worker, &key);
+                    core.pool.set_job_expected_work(
+                        &worker,
+                        &key,
+                        expected_fetch_work().rounded_up(),
+                    );
                     core.pool.signal(&worker, signal);
                 }
                 let _ = reply.send(claimed);
@@ -3268,6 +3447,13 @@ impl CoreActor {
             SchedulerMsg::PrunePendingBuilds { stale, reply } => {
                 let _ = reply.send(core.tracker.prune_pending_builds(stale));
             }
+            SchedulerMsg::RemoveMatchingPendingJobs {
+                kind,
+                matches,
+                reply,
+            } => {
+                let _ = reply.send(core.tracker.remove_matching_pending_jobs(&kind, matches));
+            }
             SchedulerMsg::RetainSbomOutputsJobsForActiveEvaluations { active, reply } => {
                 let _ = reply.send(
                     core.tracker
@@ -3322,6 +3508,20 @@ impl CoreActor {
             }
             SchedulerMsg::BoardActiveJobs { reply } => {
                 let _ = reply.send(core.tracker.board_active_jobs());
+            }
+            SchedulerMsg::GetRunningJobsPerWorker { reply } => {
+                let running_jobs = core
+                    .pool
+                    .connected_workers()
+                    .map(|(id, worker)| (id.to_owned(), running_jobs_with_expected_work(worker)))
+                    .collect();
+                let _ = reply.send(running_jobs);
+            }
+            SchedulerMsg::SetOtherInstanceStates { states } => {
+                core.set_remote_worker_states(states);
+                for last in core.last_sent_work_totals_by_proxy.values_mut() {
+                    last.clear_wait_for_worker_states();
+                }
             }
             SchedulerMsg::AssignDuringUpload {
                 reporting_worker,
@@ -3441,6 +3641,7 @@ impl CoreActor {
             SchedulerMsg::ReOffer | SchedulerMsg::AssignPendingWork => core.request_worker_fill(),
             SchedulerMsg::AssignPendingJobs => {
                 core.fill_requested_workers();
+                core.sync_proxy_workloads(Instant::now()).await;
             }
             SchedulerMsg::UpdateInstanceContext(instance) => {
                 core.set_instance_snapshot_recompute_cpu(&instance);
@@ -4147,7 +4348,11 @@ mod tests {
             minute_stats: Box::leak(Box::new(MinuteStats::default())),
             assignment_senders: HashMap::new(),
             last_sent_ready_counts_by_worker: HashMap::new(),
+            last_sent_work_totals_by_proxy: HashMap::new(),
+            other_instance_states: Vec::new(),
+            input_waits: InputWaits::default(),
             uncommitted_assignments: UncommittedJobAssignments::default(),
+            server_draining: Draining::default(),
         };
         let caps = GradientCapabilities {
             build: true,
@@ -5308,6 +5513,39 @@ mod tests {
         assert_eq!(free, Some(4));
     }
 
+    #[test]
+    fn a_reattached_job_keeps_the_time_of_its_assignment() {
+        let mut core = core_with_a_128_gb_worker();
+        let job = crate::test_jobs::build_job(
+            EvaluationId::now_v7(),
+            ProjectId::now_v7(),
+            DerivationBuildId::now_v7(),
+        );
+        let assigned_at = chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+        let assignment_id = DispatchedJobId::new(uuid::Uuid::new_v7(uuid::Timestamp::from_unix(
+            uuid::NoContext,
+            1_700_000_000,
+            0,
+        )));
+
+        core.restore(
+            "w1",
+            vec![Reattached::single(
+                "build:a".into(),
+                assignment_id,
+                PendingJob::Compute(job),
+            )],
+        );
+
+        let running: Vec<RunningJob> = core
+            .pool
+            .connected_workers()
+            .flat_map(|(_, worker)| running_jobs_with_expected_work(worker))
+            .collect();
+        assert_eq!(running.len(), 1);
+        assert_eq!(running[0].assigned_at, assigned_at.naive_utc());
+    }
+
     #[tokio::test]
     async fn handling_a_message_records_its_time_under_the_variant_name() {
         let stats = MinuteStats::default();
@@ -5331,6 +5569,8 @@ mod tests {
                 ),
                 job_policy: Arc::new(gradient_pool::EveryJobAllowed),
                 minute_stats: stats,
+                input_waits: InputWaits::default(),
+                server_draining: Draining::default(),
             },
         )
         .await

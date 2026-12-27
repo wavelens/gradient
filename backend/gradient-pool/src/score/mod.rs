@@ -22,4 +22,4 @@ pub use context::{
 };
 pub use policy::{RulePolicy, ScoringPolicy, policy_for, rule_catalog};
 pub use rule::{CandidateEstimate, JobContext, ScoreRule, WorkerContext};
-pub use rules::estimated_time::contention_factor;
+pub use rules::estimated_time::{BYTES_PER_MB, contention_factor};

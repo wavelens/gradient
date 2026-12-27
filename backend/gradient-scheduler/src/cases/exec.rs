@@ -1506,6 +1506,22 @@ async fn dispatched_continuation(case: &SchedulerCase) -> Assignment {
 }
 
 #[tokio::test]
+async fn a_continuation_taken_by_another_instance_leaves_the_queue() {
+    let case = with_queued_continuation(EvaluationId::now_v7()).await;
+    let second = case.second_instance().await;
+    case.assign_queued_evals().await;
+    let taken = dispatched_continuation(&second).await;
+    assert!(case.pending(taken.job_id()).await);
+
+    case.assign_queued_evals().await;
+
+    assert!(!case.pending(taken.job_id()).await);
+    second.signals(W1);
+    second.finish().await;
+    case.finish().await;
+}
+
+#[tokio::test]
 async fn a_queued_continuation_is_dispatched_as_an_eval_job_of_its_evaluation() {
     let e1 = EvaluationId::now_v7();
     let case = with_queued_continuation(e1).await;

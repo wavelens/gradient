@@ -661,6 +661,15 @@ impl Actor for SessionActor {
                     myself.stop(Some("write failed".into()));
                 }
             }
+            SessionMsg::Signal(SessionSignal::WorkTotals { queued, running }) => {
+                if st.writer.version() < gradient_wire::JOB_PROXY_WORKERS_TOTALS_SINCE {
+                    return Ok(());
+                }
+                let msg = ServerMessage::QueuedAndRunningWork { queued, running };
+                if send_server_msg(&st.writer, &msg).await.is_err() {
+                    myself.stop(Some("write failed".into()));
+                }
+            }
             SessionMsg::Signal(SessionSignal::DrainCancelled) => {
                 info!(peer_id = %st.peer_id, "sending DrainCancelled to worker");
                 if send_server_msg(&st.writer, &ServerMessage::DrainCancelled)

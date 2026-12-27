@@ -65,6 +65,7 @@ use tokio::sync::mpsc::UnboundedReceiver;
 use crate::Scheduler;
 use crate::actor::SchedulerMsg;
 use crate::jobs::{AssignmentMessage, PendingJob};
+use crate::proxy_work_totals::ProxyWorkTotals;
 use crate::test_jobs;
 use invariants::{Observed, Rows};
 
@@ -108,6 +109,7 @@ struct Session {
     last_seen: Arc<AtomicI64>,
     jobs: HashMap<String, SessionJob>,
     sent_ready_jobs: HashMap<JobKind, u32>,
+    work_totals: Vec<ProxyWorkTotals>,
     withdrawn_waiting_job_reasons: Vec<(String, String)>,
     received_inputs_committed_messages: Vec<InputsCommitted>,
     should_drop_inputs_committed: bool,
@@ -323,6 +325,11 @@ impl SchedulerCase {
                 SessionSignal::SendJobDemand { kind, ready } => {
                     session.sent_ready_jobs.insert(kind, ready);
                 }
+                SessionSignal::WorkTotals { queued, running } => {
+                    session
+                        .work_totals
+                        .push(ProxyWorkTotals { queued, running });
+                }
                 other => signals.push(other),
             }
         }
@@ -335,6 +342,32 @@ impl SchedulerCase {
             .get(worker)
             .and_then(|session| session.sent_ready_jobs.get(&kind).copied())
             .unwrap_or_default()
+    }
+
+    pub async fn wait_for_work_totals(
+        &self,
+        proxy: &str,
+        expected: impl Fn(&ProxyWorkTotals) -> bool,
+    ) -> Vec<ProxyWorkTotals> {
+        let received = || {
+            self.signals(proxy);
+            lock(&self.sessions)
+                .get(proxy)
+                .map(|session| session.work_totals.clone())
+                .unwrap_or_default()
+        };
+        let arrived = tokio::time::timeout(SETTLE_TIMEOUT, async {
+            while !received().last().is_some_and(&expected) {
+                tokio::time::sleep(SETTLE_POLL).await;
+            }
+        })
+        .await;
+        assert!(
+            arrived.is_ok(),
+            "{proxy} received no matching work totals within {SETTLE_TIMEOUT:?}: {:?}",
+            received()
+        );
+        received()
     }
 
     pub async fn last_abort_job(&self, worker: &str) -> Option<String> {

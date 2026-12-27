@@ -6,7 +6,7 @@
 
 use gradient_types::ids::ProjectId;
 use gradient_wire::types::{
-    ClusterAddress, ClusterPeer, ImportOutcome, InputOutcome, JobKind, WarmGuests,
+    ClusterAddress, ClusterPeer, ImportOutcome, InputOutcome, JobKind, JobTotals, WarmGuests,
 };
 
 use crate::guest_channels::GuestChannelSignal;
@@ -83,6 +83,10 @@ pub enum SessionSignal {
     SendJobDemand {
         kind: JobKind,
         ready: u32,
+    },
+    WorkTotals {
+        queued: Vec<(String, JobTotals)>,
+        running: Vec<(String, JobTotals)>,
     },
 }
 

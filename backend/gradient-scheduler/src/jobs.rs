@@ -22,19 +22,23 @@ use gradient_types::ids::{
 use gradient_wire::JOB_COMPUTE_SINCE;
 use gradient_wire::types::{
     BuildJob, BuildSpecKind, ComputeJob, FlakeJob, FlakeSource, FlakeStep, GradientCapabilities,
-    Job, JobKind,
+    Job, JobKind, JobTotals,
 };
 use gradient_wire::worker_store_path_bloom_filter::WorkerStorePathBloomFilter;
 
 use crate::cluster::{ClusterBook, PendingCluster, ScoreLookup};
 use crate::count::clamp_to_u32;
 pub use crate::exec_job::{ExecAssignment, ExecPeer, PendingExecJob, exec_job_key};
+use crate::input_fetch_vm_needs::UnassignedFetchWithProxyWorkers;
 use crate::missing_download_paths::{
     PendingDownload, StorePathNode,
     build_pending_job_shared_inputs_from_stored_path_and_cache_info_pairs_with_optional_project_store_path_mapping,
     missing_dependency_totals, store_holds,
 };
 use crate::pending_jobs::PendingJobs;
+use crate::proxy_queue_totals::{
+    ProxyQueueTotals, ProxyWithVmKinds, average_became_available, same_job_eligibility_for_proxies,
+};
 use crate::worker_queued_job_counts::WorkerVisibleQueueCounts;
 use gradient_pool::score::rules::{
     chain_step_skips_throughput_limit, worker_can_take_chain_step_past_limit,
@@ -44,8 +48,8 @@ use gradient_pool::score::weights::{
     NO_WAIT_DOWNSTREAM_BUILD_SECONDS, REFERENCE_CORES,
 };
 use gradient_pool::score::{
-    BuildEstimate, ChainRank, CoreChoice, JobContext, RamFit, RamNeed, ScoreBreakdown, ScoredBuild,
-    ScoredJob, ScoringPolicy, WorkerContext,
+    BuildEstimate, ChainRank, CoreChoice, InstanceContext, JobContext, RamFit, RamNeed,
+    ScoreBreakdown, ScoredBuild, ScoredJob, ScoringPolicy, WorkerContext,
 };
 use gradient_pool::{ProjectAccess, WorkerCaps, WorkerJob};
 
@@ -1362,6 +1366,10 @@ pub struct JobTracker {
     latest_storage_backlog: StorageBacklogSnapshot,
     rejected_job_times_by_worker: HashMap<String, HashMap<String, Instant>>,
     worker_eligible_job_counts: WorkerVisibleQueueCounts,
+    proxy_queue_totals: ProxyQueueTotals,
+    proxies: Vec<ProxyWithVmKinds>,
+    other_server_job_ids: HashSet<String>,
+    server_averages_24h: Arc<InstanceContext>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -1400,6 +1408,64 @@ impl JobTracker {
             .collect();
         indexes.sort_unstable_by_key(|&index| std::cmp::Reverse(total_ram_mb(index)));
         self.worker_indexes_by_total_ram_desc = indexes;
+    }
+
+    pub(crate) fn replace_worker_vm_kinds(&mut self, mut proxies: Vec<ProxyWithVmKinds>) {
+        proxies.retain(|proxy| !proxy.vm_kinds.is_empty());
+        if same_job_eligibility_for_proxies(&self.proxies, &proxies) {
+            return;
+        }
+        self.proxies = proxies;
+        self.recompute_proxy_queue_totals();
+    }
+
+    fn recompute_proxy_queue_totals(&mut self) {
+        self.proxy_queue_totals = ProxyQueueTotals::default();
+        for (job_id, job) in self.pending.iter() {
+            if !self.other_server_job_ids.contains(job_id) {
+                self.proxy_queue_totals
+                    .add(job_id, job, &self.proxies, &self.server_averages_24h);
+            }
+        }
+    }
+
+    pub(crate) fn set_other_server_job_ids(&mut self, job_ids: HashSet<String>) {
+        let previous = std::mem::replace(&mut self.other_server_job_ids, job_ids);
+        let changed: Vec<String> = previous
+            .symmetric_difference(&self.other_server_job_ids)
+            .cloned()
+            .collect();
+        for job_id in changed {
+            self.update_proxy_queued_totals(&job_id);
+        }
+    }
+
+    pub(crate) fn set_server_averages_24h(&mut self, averages: Arc<InstanceContext>) {
+        let previous = std::mem::replace(&mut self.server_averages_24h, averages);
+        if average_became_available(&previous, &self.server_averages_24h) {
+            self.recompute_proxy_queue_totals();
+        }
+    }
+
+    pub(crate) fn replace_input_fetches(&mut self, fetches: Vec<UnassignedFetchWithProxyWorkers>) {
+        self.proxy_queue_totals.replace_input_fetches(fetches);
+    }
+
+    pub(crate) fn proxy_queued_work_by_architecture(
+        &self,
+        proxy_worker_id: &str,
+    ) -> Vec<(String, JobTotals)> {
+        self.proxy_queue_totals.totals_of(proxy_worker_id)
+    }
+
+    fn update_proxy_queued_totals(&mut self, job_id: &str) {
+        match self.pending.get(job_id) {
+            Some(job) if !self.other_server_job_ids.contains(job_id) => {
+                self.proxy_queue_totals
+                    .add(job_id, job, &self.proxies, &self.server_averages_24h);
+            }
+            Some(_) | None => self.proxy_queue_totals.remove(job_id),
+        }
     }
 
     pub fn schedulable_workers(&self) -> &[(String, ProjectAccess, WorkerCaps)] {
@@ -1477,11 +1543,13 @@ impl JobTracker {
             self.pending_build_job_by_derivation
                 .insert(build.derivation, job_id.clone());
         }
-        self.pending.insert(job_id, job);
+        self.pending.insert(job_id.clone(), job);
+        self.update_proxy_queued_totals(&job_id);
     }
 
     fn remove_pending_job(&mut self, job_id: &str) -> Option<PendingJob> {
         let job = self.pending.remove(job_id)?;
+        self.proxy_queue_totals.remove(job_id);
         if let Some((_, build)) = job.derivation_build_job() {
             self.pending_build_job_by_derivation
                 .remove(&build.derivation);
@@ -2820,6 +2888,7 @@ impl JobTracker {
                         build.estimate.learn(estimate);
                     }
                 });
+            self.update_proxy_queued_totals(&job_id);
         }
     }
 
@@ -3245,6 +3314,23 @@ impl JobTracker {
         }
 
         pruned.len() + members.len()
+    }
+
+    pub fn remove_matching_pending_jobs(
+        &mut self,
+        kind: &JobKind,
+        matches: impl Fn(&PendingJob) -> bool,
+    ) -> usize {
+        let matching: Vec<String> = self
+            .pending
+            .iter_pending_jobs_for_kind_in_dispatch_order(kind)
+            .filter(|(_, job)| matches(job))
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in &matching {
+            self.remove_pending_job(id);
+        }
+        matching.len()
     }
 
     pub fn retain_sbom_outputs_jobs_for_active_evaluations(

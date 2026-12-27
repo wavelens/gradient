@@ -27,6 +27,7 @@ use gradient_pool::ProjectAccess;
 use gradient_pool::session_port::SessionSignal;
 use gradient_types::exec::ExecInventory;
 use gradient_types::waiting_reason::{EvalCapability, WaitingReason};
+use gradient_util::supervision::Pass;
 use gradient_wire::Rejection;
 use gradient_wire::types::{
     BuildFailureKind, DiscoveredDerivation, EvalMessageLevel, EvalStatsReport, FinishedShard,
@@ -39,8 +40,9 @@ use super::inputs::SSH_REQUEST;
 use super::{
     A, A_OUT, B, B_OUT, C, C_OUT, CaseShapes, D, D_OUT, N, N_OUT, SchedulerCase, Totals, ago,
     attr_of, drv, drv_path, eval_key, failure, is_recent, output_nar, w_all, w_build, w_eval,
-    w_exec, w_network_build, w_network_eval, with_attr, with_output,
+    w_exec, w_network_build, w_network_eval, with_attr, with_output, x86_64_linux_vm_kind,
 };
+use crate::fleet_state::WorkerConnectionStateWrite;
 use crate::jobs::{Assignment, RevokedJobs};
 use crate::reclaim::Reclaimed;
 
@@ -49,6 +51,7 @@ const W2: &str = "w2";
 const W3: &str = "w3";
 const W9: &str = "w9";
 const PROXY: &str = "proxy";
+const OTHER_PROXY: &str = "other-proxy";
 const FLAKE_SOURCE: &str = "/nix/store/00000000000000000000000000000000-source";
 
 const DEACTIVATED: &str = "project deactivated worker";
@@ -4034,6 +4037,293 @@ async fn fleet_views_count_the_workers_and_running_jobs_of_both_instances() {
     assert_eq!((workers, active), (2, 1));
 
     second.finish().await;
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn jobs_taken_by_a_free_worker_are_never_reported() {
+    let case = SchedulerCase::start(shape().one(EvaluationId::now_v7(), A, A_OUT)).await;
+    case.connect_proxy_with_vm_kinds(PROXY, vec![x86_64_linux_vm_kind()])
+        .await;
+    case.connect_added_worker(W1, PROXY, w_all()).await;
+    case.scheduler.update_job_limit(W1, JobKind::Build, 1).await;
+    case.admit_startable_moves().await;
+
+    let reports = case
+        .wait_for_work_totals(PROXY, |totals| {
+            matches!(totals.running.as_slice(), [(worker, running)] if worker == W1 && running.jobs == 1)
+        })
+        .await;
+
+    assert!(
+        reports.iter().all(|totals| totals.queued.is_empty()),
+        "{reports:?}"
+    );
+    assert_eq!(case.claim_waiting_assignments(W1).await.len(), 1);
+    drain_signals(&case, &[W1, PROXY]);
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn the_report_is_sent_when_the_queue_becomes_empty() {
+    let evaluation = EvaluationId::now_v7();
+    let case = SchedulerCase::start(shape().one(evaluation, A, A_OUT)).await;
+    case.connect_proxy_with_vm_kinds(PROXY, vec![x86_64_linux_vm_kind()])
+        .await;
+    case.admit_startable_moves().await;
+    case.wait_for_work_totals(PROXY, |totals| {
+        matches!(totals.queued.as_slice(), [(system, queued)] if system == "x86_64-linux" && queued.jobs == 1)
+    })
+    .await;
+
+    case.abort_evaluation(evaluation).await;
+
+    case.wait_for_work_totals(PROXY, |totals| totals.queued.is_empty())
+        .await;
+    drain_signals(&case, &[PROXY]);
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn running_work_on_another_instance_is_reported() {
+    let case = SchedulerCase::start(shape().one(EvaluationId::now_v7(), A, A_OUT)).await;
+    let second = case.second_instance().await;
+    case.connect_proxy_with_vm_kinds(PROXY, vec![x86_64_linux_vm_kind()])
+        .await;
+    second.connect_added_worker(W1, PROXY, w_all()).await;
+    case.admit_startable_moves().await;
+    case.wait_for_work_totals(PROXY, |totals| !totals.queued.is_empty())
+        .await;
+    second.resync_startable_set().await;
+    second
+        .request_job(W1, JobKind::Build)
+        .await
+        .expect("W1 gets build:A");
+
+    second
+        .scheduler
+        .publish_changed_worker_states()
+        .await
+        .expect("the second instance writes its worker state");
+    case.scheduler
+        .sync_other_instance_workers()
+        .await
+        .expect("the first instance reads the state of W1");
+
+    case.wait_for_work_totals(PROXY, |totals| {
+        totals.queued.is_empty()
+            && matches!(totals.running.as_slice(), [(worker, running)] if worker == W1 && running.jobs == 1)
+    })
+    .await;
+    drain_signals(&second, &[W1]);
+    drain_signals(&case, &[PROXY]);
+    second.finish().await;
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn work_of_another_instance_is_reported_when_the_own_worker_states_cannot_be_written() {
+    let case = SchedulerCase::start(shape().one(EvaluationId::now_v7(), A, A_OUT)).await;
+    let second = case.second_instance().await;
+    case.connect_proxy_with_vm_kinds(PROXY, vec![x86_64_linux_vm_kind()])
+        .await;
+    second.connect_added_worker(W1, PROXY, w_all()).await;
+    case.admit_startable_moves().await;
+    second.resync_startable_set().await;
+    second
+        .request_job(W1, JobKind::Build)
+        .await
+        .expect("W1 gets build:A");
+    second
+        .scheduler
+        .publish_changed_worker_states()
+        .await
+        .expect("the second instance writes its worker state");
+
+    case.db
+        .execute(
+            "ALTER TABLE worker_connection ADD CONSTRAINT refuse_worker_states \
+             CHECK (live_state IS NULL) NOT VALID",
+        )
+        .await;
+    let pass = WorkerConnectionStateWrite {
+        scheduler: case.scheduler.clone(),
+    };
+    assert!(pass.run().await.is_err(), "the write is refused");
+    case.db
+        .execute("ALTER TABLE worker_connection DROP CONSTRAINT refuse_worker_states")
+        .await;
+
+    case.wait_for_work_totals(PROXY, |totals| {
+        matches!(totals.running.as_slice(), [(worker, running)] if worker == W1 && running.jobs == 1)
+    })
+    .await;
+    drain_signals(&second, &[W1]);
+    drain_signals(&case, &[PROXY]);
+    second.finish().await;
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn the_first_report_of_a_session_includes_the_other_instances() {
+    let (e1, e2) = (EvaluationId::now_v7(), EvaluationId::now_v7());
+    let case = SchedulerCase::start(shape().one(e1, A, A_OUT).one(e2, B, B_OUT)).await;
+    let second = case.second_instance().await;
+    second
+        .connect_proxy_with_vm_kinds(OTHER_PROXY, vec![x86_64_linux_vm_kind()])
+        .await;
+    let projects = [case.db.project_of(e1).await, case.db.project_of(e2).await];
+    second.authorize(OTHER_PROXY, &projects).await;
+    second
+        .connect_added_worker(W1, PROXY, w_all().slots(1))
+        .await;
+    case.admit_startable_moves().await;
+    second.resync_startable_set().await;
+    second
+        .request_job(W1, JobKind::Build)
+        .await
+        .expect("W1 gets one of the builds");
+    second
+        .scheduler
+        .publish_changed_worker_states()
+        .await
+        .expect("the second instance writes its worker states");
+
+    case.connect_proxy_with_vm_kinds(PROXY, vec![x86_64_linux_vm_kind()])
+        .await;
+    let reports = case
+        .wait_for_work_totals(PROXY, |totals| !totals.queued.is_empty())
+        .await;
+
+    for totals in &reports {
+        assert!(
+            matches!(totals.running.as_slice(), [(worker, running)] if worker == W1 && running.jobs == 1),
+            "{reports:?}"
+        );
+        assert!(
+            totals
+                .queued
+                .iter()
+                .all(|(_, queued)| queued.millicores == 500),
+            "both proxies share the waiting build: {reports:?}"
+        );
+    }
+    drain_signals(&second, &[W1, OTHER_PROXY]);
+    drain_signals(&case, &[PROXY]);
+    second.finish().await;
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn an_evaluation_finished_by_another_instance_is_no_longer_reported() {
+    let e1 = EvaluationId::now_v7();
+    let case = SchedulerCase::start(shape().evalq(e1)).await;
+    let second = case.second_instance().await;
+    case.connect_proxy_with_vm_kinds(PROXY, vec![x86_64_linux_vm_kind()])
+        .await;
+    case.assign_queued_evals().await;
+    case.wait_for_work_totals(PROXY, |totals| {
+        matches!(totals.queued.as_slice(), [(system, queued)] if system == "builtin" && queued.jobs == 1)
+    })
+    .await;
+
+    let key = eval_key(e1);
+    let assignment = second.evalrun(W1, e1).await;
+    second
+        .advance_evaluation(W1, &key, EvaluationStatus::EvaluatingDerivation)
+        .await;
+    second.report_eval_result(W1, &key, Vec::new()).await;
+    second.complete(W1, &key, assignment, Vec::new(), 0).await;
+    case.assign_queued_evals().await;
+
+    assert!(!case.pending(&key).await);
+    case.wait_for_work_totals(PROXY, |totals| totals.queued.is_empty())
+        .await;
+    drain_signals(&second, &[W1]);
+    drain_signals(&case, &[PROXY]);
+    second.finish().await;
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn an_exec_job_taken_by_another_instance_leaves_the_queue() {
+    let case = with_queued_job(EvaluationId::now_v7(), spec()).await;
+    let second = case.second_instance().await;
+    second.connect(W1, w_exec(inventory())).await;
+    case.assign_exec_jobs().await;
+    second.assign_exec_jobs().await;
+    let taken = second
+        .request_job(W1, JobKind::Exec)
+        .await
+        .expect("W1 gets the exec job");
+    assert!(case.pending(taken.job_id()).await);
+
+    case.assign_exec_jobs().await;
+
+    assert!(!case.pending(taken.job_id()).await);
+    drain_signals(&second, &[W1]);
+    second.finish().await;
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn a_drained_proxy_gets_no_queued_work_until_the_drain_is_removed() {
+    let case = SchedulerCase::start(shape().one(EvaluationId::now_v7(), A, A_OUT)).await;
+    case.connect_proxy_with_vm_kinds(PROXY, vec![x86_64_linux_vm_kind()])
+        .await;
+    case.admit_startable_moves().await;
+    case.wait_for_work_totals(PROXY, |totals| !totals.queued.is_empty())
+        .await;
+
+    case.scheduler
+        .mark_worker_draining_by_admin(PROXY)
+        .await
+        .expect("the drain is stored");
+    case.wait_for_work_totals(PROXY, |totals| totals.queued.is_empty())
+        .await;
+
+    case.scheduler
+        .cancel_worker_admin_drain(PROXY)
+        .await
+        .expect("the drain is removed");
+    case.wait_for_work_totals(PROXY, |totals| !totals.queued.is_empty())
+        .await;
+    drain_signals(&case, &[PROXY]);
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn a_draining_server_reports_running_but_no_queued_work_to_a_proxy() {
+    let case = SchedulerCase::start(shape().one(EvaluationId::now_v7(), A, A_OUT).one(
+        EvaluationId::now_v7(),
+        B,
+        B_OUT,
+    ))
+    .await;
+    case.connect_proxy_with_vm_kinds(PROXY, vec![x86_64_linux_vm_kind()])
+        .await;
+    case.connect_added_worker(W1, PROXY, w_all()).await;
+    case.admit_startable_moves().await;
+    case.request_job(W1, JobKind::Build)
+        .await
+        .expect("W1 gets a build");
+    case.wait_for_work_totals(PROXY, |totals| {
+        !totals.running.is_empty() && !totals.queued.is_empty()
+    })
+    .await;
+
+    case.drain_server(true).await;
+    case.wait_for_work_totals(PROXY, |totals| {
+        !totals.running.is_empty() && totals.queued.is_empty()
+    })
+    .await;
+
+    case.drain_server(false).await;
+    case.wait_for_work_totals(PROXY, |totals| {
+        !totals.running.is_empty() && !totals.queued.is_empty()
+    })
+    .await;
+    drain_signals(&case, &[W1, PROXY]);
     case.finish().await;
 }
 

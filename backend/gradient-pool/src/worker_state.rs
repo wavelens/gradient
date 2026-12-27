@@ -12,9 +12,10 @@ use std::time::{Duration, Instant};
 
 pub const OLD_WORKER_REQUEST_JOB_TIMEOUT: Duration = Duration::from_secs(25);
 
+use chrono::NaiveDateTime;
 use gradient_wire::types::{
     BuildStage, DeviceClass, DeviceRequest, ExecInventory, GradientCapabilities, GuestCapacity,
-    GuestSize, JobKind, ResourceUsageSegment, VmKind, WorkerDiskSpace,
+    GuestSize, JobKind, JobTotals, ResourceUsageSegment, VmKind, WorkerDiskSpace,
 };
 use gradient_wire::worker_store_path_bloom_filter::WorkerStorePathBloomFilter;
 
@@ -62,6 +63,8 @@ pub struct AssignedJob {
     pub guest: GuestSize,
     pub allowed_over_limit: bool,
     pub waiting_for_input: bool,
+    pub assigned_at: NaiveDateTime,
+    pub expected_work: JobTotals,
 }
 
 impl AssignedJob {

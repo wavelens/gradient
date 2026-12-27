@@ -687,7 +687,7 @@ fn read_store_path_from_worker_input_response(response: &str) -> Option<String> 
         .map(str::to_owned)
 }
 
-fn can_ever_fetch(worker: &WorkerInfo, fetch: &UnassignedFetch) -> bool {
+pub(crate) fn can_ever_fetch(worker: &WorkerInfo, fetch: &UnassignedFetch) -> bool {
     !worker.draining
         && !worker.manages_workers
         && !fetch.excluded.contains(&worker.id)
@@ -704,7 +704,7 @@ fn can_ever_fetch(worker: &WorkerInfo, fetch: &UnassignedFetch) -> bool {
         .can_fetch_input(fetch.needs_secrets)
 }
 
-fn fetch_workers(
+pub(crate) fn fetch_workers(
     workers: &[WorkerInfo],
     load: &HashMap<String, usize>,
     fetch: &UnassignedFetch,

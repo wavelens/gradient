@@ -323,6 +323,7 @@ impl Scheduler {
         reports: WorkerReports,
     ) -> Result<Registered> {
         let worker_id = registration.worker.clone();
+        let manages_workers = registration.manages_workers;
         let mut registered = self
             .call(|reply| SchedulerMsg::Register(registration, reply))
             .await?
@@ -343,6 +344,9 @@ impl Scheduler {
         }
         if !reports.vm_kinds.is_empty() {
             self.set_vm_kinds(worker_id, reports.vm_kinds).await?;
+        }
+        if manages_workers && let Err(e) = self.sync_other_instance_workers().await {
+            warn!(error = %e, %worker_id, "Failed to load workers from other server instances. The proxy doesn't receive the report on queued and running work until the next attempt, at most 5 seconds later.");
         }
 
         Ok(registered)

@@ -19,6 +19,7 @@ use super::{
     A, A_OUT, CaseShapes, Profile, SchedulerCase, eval_key, output_nar, w_all, w_network_eval,
     w_network_secrets, x86_64_linux_vm_kind,
 };
+use crate::input_fetch_vm_needs::proxy_startable_fetches;
 use crate::test_jobs::{RESTRICTED_WORKER, TrustedSubstitutionsOnly};
 
 const W1: &str = "w1";
@@ -814,6 +815,130 @@ async fn a_worker_added_by_a_restricted_proxy_gets_no_input_fetch() {
     case.job_limit(W3, JobKind::Build, 1).await;
     case.build_kick_pass().await;
     assert_eq!(single_fetch(&case, &[W1, W2, W3]).worker, W3, "after 2");
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn an_open_input_fetch_is_reported_to_the_proxy_until_a_worker_takes_it() {
+    let e1 = EvaluationId::now_v7();
+    let case = SchedulerCase::start(shape().evalq(e1)).await;
+    evaluating(&case, W1, e1).await;
+    case.connect_proxy_with_vm_kinds(PROXY, vec![x86_64_linux_vm_kind()])
+        .await;
+
+    case.input_request(W1, &eval_key(e1), "r1", SSH_REQUEST)
+        .await;
+    case.wait_for_work_totals(PROXY, |totals| {
+        matches!(totals.queued.as_slice(), [(system, queued)]
+            if system == gradient_types::BUILTIN_ARCH
+                && (queued.jobs, queued.millicores, queued.core_seconds) == (1, 1_000, 60))
+    })
+    .await;
+
+    case.connect_added_worker(W2, PROXY, w_fetch()).await;
+    case.job_limit(W2, JobKind::Build, 1).await;
+    case.build_kick_pass().await;
+    assert_eq!(single_fetch(&case, &[W1, W2]).worker, W2, "after 2");
+    case.wait_for_work_totals(PROXY, |totals| totals.queued.is_empty())
+        .await;
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn a_running_input_fetch_is_reported_as_work_of_its_vm_until_it_ends() {
+    let e1 = EvaluationId::now_v7();
+    let case = SchedulerCase::start(shape().evalq(e1)).await;
+    evaluating(&case, W1, e1).await;
+    case.connect_proxy_with_vm_kinds(PROXY, vec![x86_64_linux_vm_kind()])
+        .await;
+    case.connect_added_worker(W2, PROXY, w_fetch()).await;
+    case.job_limit(W2, JobKind::Build, 1).await;
+
+    let failed = InputOutcome::Failed {
+        message: "404".into(),
+    };
+    for (request_id, answer) in [("r1", Some(fetched())), ("r2", Some(failed)), ("r3", None)] {
+        case.input_request(W1, &eval_key(e1), request_id, SSH_REQUEST)
+            .await;
+        let fetch = single_fetch(&case, &[W2]);
+        case.wait_for_work_totals(PROXY, |totals| {
+            matches!(totals.running.as_slice(), [(worker, running)]
+                if worker == W2
+                    && (running.jobs, running.millicores, running.core_seconds) == (1, 1_000, 60))
+        })
+        .await;
+
+        match answer {
+            Some(outcome) => case.input_fetched(W2, &fetch.fetch_id, outcome).await,
+            None => {
+                case.run_input_fetch_expiry_after(Duration::from_secs(3600))
+                    .await;
+                assert_eq!(aborted_jobs(&case, W2), [fetch.fetch_id]);
+            }
+        }
+        case.wait_for_work_totals(PROXY, |totals| totals.running.is_empty())
+            .await;
+        case.signals(W1);
+    }
+    case.finish().await;
+}
+
+async fn proxy_worker_ids_for_startable_fetches(case: &SchedulerCase) -> Vec<String> {
+    let scheduler = &case.scheduler;
+    proxy_startable_fetches(
+        &scheduler.input_waits.unassigned(),
+        scheduler.board_workers().await.expect("the workers"),
+        &scheduler.job_policy,
+    )
+    .into_iter()
+    .flat_map(|fetch| fetch.proxy_worker_ids)
+    .collect()
+}
+
+#[tokio::test]
+async fn an_input_that_failed_on_a_vm_starts_no_further_vm() {
+    let e1 = EvaluationId::now_v7();
+    let case = SchedulerCase::start(shape().evalq(e1)).await;
+    evaluating(&case, W1, e1).await;
+    case.connect_proxy_with_vm_kinds(PROXY, vec![x86_64_linux_vm_kind()])
+        .await;
+    case.input_request(W1, &eval_key(e1), "r1", SSH_REQUEST)
+        .await;
+    assert_eq!(
+        proxy_worker_ids_for_startable_fetches(&case).await,
+        [PROXY],
+        "after 1"
+    );
+
+    case.connect_added_worker(W2, PROXY, w_fetch()).await;
+    case.job_limit(W2, JobKind::Build, 1).await;
+    case.build_kick_pass().await;
+    let fetch = single_fetch(&case, &[W1, W2]);
+    case.input_fetched(W2, &fetch.fetch_id, unplaced()).await;
+    case.disconnect(W2).await;
+    assert_eq!(
+        case.signals(W2),
+        [SessionSignal::Close {
+            reason: "unregistered by the scheduler".to_owned()
+        }],
+        "after 2: the session of the failed VM ends"
+    );
+    assert_eq!(case.input_waits(), 1, "after 2: the request still waits");
+    assert!(
+        proxy_worker_ids_for_startable_fetches(&case)
+            .await
+            .is_empty(),
+        "after 2: the failed VM is gone and no other VM is needed"
+    );
+
+    case.connect_added_worker(W3, PROXY, w_fetch()).await;
+    case.job_limit(W3, JobKind::Build, 1).await;
+    case.build_kick_pass().await;
+    assert_eq!(
+        single_fetch(&case, &[W1, W2, W3]).worker,
+        W3,
+        "after 3: a VM started for other work can still try"
+    );
     case.finish().await;
 }
 

@@ -47,7 +47,8 @@ use crate::missing_download_paths::{
 use gradient_db::exec_jobs::continuations::{self, ContinuationRow};
 use gradient_entity::store_path_mapping::StorePathMapper;
 use gradient_wire::types::{
-    FlakeJob, FlakeStep, NixChannelInput, NixChannelPin, NixEvaluationFetchUrlAccess, RequiredPath,
+    FlakeJob, FlakeStep, JobKind, NixChannelInput, NixChannelPin, NixEvaluationFetchUrlAccess,
+    RequiredPath,
 };
 
 pub(crate) struct EvalDispatch {
@@ -92,6 +93,13 @@ async fn assign_queued_evaluations(scheduler: &Scheduler) -> anyhow::Result<()> 
         .filter(Expr::exists(open_eval_dispatch()).not())
         .all(&scheduler.db.worker_db)
         .await?;
+    let queued: HashSet<EvaluationId> = evals.iter().map(|e| e.id).collect();
+    scheduler
+        .remove_matching_pending_jobs(JobKind::Flake, move |job| {
+            matches!(job, PendingJob::Eval(eval)
+                if eval.continuation.is_none() && !queued.contains(&eval.evaluation_id))
+        })
+        .await;
     let evals = park_on_full_caches(scheduler, evals).await?;
     if evals.is_empty() {
         return Ok(());
@@ -185,6 +193,13 @@ async fn assign_queued_evaluations(scheduler: &Scheduler) -> anyhow::Result<()> 
 
 pub(crate) async fn assign_continuations(scheduler: &Scheduler) -> anyhow::Result<()> {
     let queued = continuations::queued_untracked(&scheduler.db.worker_db).await?;
+    let queued_jobs: HashSet<ExecJobId> = queued.iter().map(|c| c.job).collect();
+    scheduler
+        .remove_matching_pending_jobs(JobKind::Flake, move |job| {
+            matches!(job, PendingJob::Eval(eval)
+                if eval.continuation.is_some_and(|job| !queued_jobs.contains(&job)))
+        })
+        .await;
     if queued.is_empty() {
         return Ok(());
     }

@@ -266,6 +266,8 @@ mod tests {
             guest: GuestSize::default(),
             allowed_over_limit: index.is_multiple_of(2),
             waiting_for_input: index.is_multiple_of(6),
+            assigned_at: gradient_types::now(),
+            expected_work: Default::default(),
         }
     }
 

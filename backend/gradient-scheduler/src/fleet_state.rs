@@ -20,15 +20,19 @@ use serde::{Deserialize, Serialize};
 use tracing::warn;
 
 use crate::Scheduler;
+use crate::actor::SchedulerMsg;
 use crate::jobs::BoardActiveJob;
+use crate::proxy_running_totals::RunningJob;
 use crate::vm_kinds_to_workers::runnable_workers;
 
 const WRITE_PERIOD: Duration = Duration::from_secs(5);
 
 #[derive(Serialize, Deserialize)]
-pub(crate) struct WorkerLoadAndJobs {
-    worker: WorkerInfo,
+pub struct WorkerLoadAndJobs {
+    pub(crate) worker: WorkerInfo,
     active_jobs: Vec<BoardActiveJob>,
+    #[serde(default)]
+    pub(crate) running_jobs: Vec<RunningJob>,
 }
 
 pub(crate) struct WorkerConnectionStateWrite {
@@ -45,10 +49,14 @@ impl Pass for WorkerConnectionStateWrite {
     }
 
     async fn run(&self) -> Result<(), PassError> {
-        self.scheduler
-            .publish_changed_worker_states()
-            .await
-            .map_err(Into::into)
+        let (published, synced) = tokio::join!(
+            self.scheduler.publish_changed_worker_states(),
+            self.scheduler.sync_other_instance_workers(),
+        );
+        if let (Err(_), Err(e)) = (&published, &synced) {
+            warn!(error = %e, "Failed to sync the workers of the other server instances. Publishing the worker states of this instance also failed.");
+        }
+        published.and(synced).map_err(Into::into)
     }
 }
 
@@ -62,10 +70,16 @@ impl Scheduler {
                 .or_default()
                 .push(job);
         }
+        let mut running_jobs_by_worker = self
+            .call(|reply| SchedulerMsg::GetRunningJobsPerWorker { reply })
+            .await?;
         for worker in workers {
             let worker_id = worker.id.clone();
             let state = WorkerLoadAndJobs {
                 active_jobs: jobs_by_worker.remove(&worker_id).unwrap_or_default(),
+                running_jobs: running_jobs_by_worker
+                    .remove(&worker_id)
+                    .unwrap_or_default(),
                 worker,
             };
             write_live_state_to_worker_row(
@@ -77,6 +91,21 @@ impl Scheduler {
             .await?;
         }
         Ok(())
+    }
+
+    pub(crate) async fn sync_other_instance_workers(&self) -> anyhow::Result<()> {
+        let local = self.board_workers().await?;
+        if !local.iter().any(|worker| worker.manages_workers) {
+            return Ok(());
+        }
+        let states = self
+            .load_other_instance_worker_states(&local)
+            .await?
+            .into_iter()
+            .map(|(_, state)| state)
+            .collect();
+        self.cast(SchedulerMsg::SetOtherInstanceStates { states })
+            .await
     }
 
     async fn load_other_instance_worker_states(
