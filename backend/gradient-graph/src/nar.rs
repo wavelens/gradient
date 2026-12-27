@@ -169,10 +169,12 @@ pub(crate) async fn commit_batch(
     .await?;
     let upserted = upsert_cached_paths(db, commits, &paths, existing_object_keys).await?;
     queue_cached_paths_for_store_import(db, ctx.config.nar_store_kind, &upserted).await?;
-    let references: Vec<Vec<String>> = upserted
+    let (created_hashes, created_references): (Vec<String>, Vec<Vec<String>>) = hashes
         .iter()
-        .map(Upserted::committed_store_path_references)
-        .collect();
+        .zip(&upserted)
+        .filter(|(_, u)| u.created)
+        .map(|(h, u)| (h.clone(), u.committed_store_path_references()))
+        .unzip();
     let fresh: Vec<String> = hashes
         .iter()
         .zip(&upserted)
@@ -190,7 +192,7 @@ pub(crate) async fn commit_batch(
         &union(&recounted, &freshly_present),
     )
     .await?;
-    let touched = commit_runtime_dependencies(txn, &references, &hashes).await?;
+    let touched = commit_runtime_dependencies(txn, &created_references, &created_hashes).await?;
     let seeded = gradient_db::graph::runtime_can_start::seed_runtime_deps(
         &seed_lock,
         &freshly_present,
@@ -198,7 +200,7 @@ pub(crate) async fn commit_batch(
     )
     .await?;
     gradient_db::status::emit_transition_effects(ctx, &seeded.build_status_transitions).await?;
-    update_referrer_need(ctx, txn, &references, &hashes).await?;
+    update_referrer_need(ctx, txn, &created_references, &created_hashes).await?;
     let owners = gradient_db::graph::reachability::derivations_with_hashes(txn, &fresh).await?;
     advance_shared_builds(ctx, txn, &seeded.complete, &owners).await?;
     if !seeded.incomplete.is_empty() {
