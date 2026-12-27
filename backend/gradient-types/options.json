@@ -588,19 +588,6 @@
   },
   {
     "group": "proto",
-    "field": "federate",
-    "flag": "proto-federate",
-    "env": "GRADIENT_PROTO_FEDERATE",
-    "type": "bool",
-    "description": "Whether to enable federation with other Gradient servers over `/proto`.",
-    "default": "false",
-    "values": [
-      "true",
-      "false"
-    ]
-  },
-  {
-    "group": "proto",
     "field": "allow_worker_urls_on_private_networks",
     "flag": "proto-allow-worker-urls-on-private-networks",
     "env": "GRADIENT_PROTO_ALLOW_WORKER_URLS_ON_PRIVATE_NETWORKS",

@@ -1444,6 +1444,18 @@
         '';
       };
 
+      can_manage_workers = mkOption {
+        type = types.bool;
+        default = false;
+        description = "Whether proxies that sign in with this registration can add workers with the same access rights.";
+      };
+
+      max_added_workers = mkOption {
+        type = types.ints.between 0 1000;
+        default = 50;
+        description = "Highest number of workers the proxy can add. Used only with `can_manage_workers`.";
+      };
+
       enabled = mkOption {
         type = types.bool;
         default = true;

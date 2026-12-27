@@ -37,6 +37,7 @@ use crate::helpers::{OptionExt, ok_json};
 use crate::password_hashing_and_wrong_sign_in_attempts::compute_argon2_hash_for_new_password_on_blocking_pool_with_limited_semaphore_permit;
 use crate::refusal::SharedRefusal;
 use crate::scope::{Member, ProjectScope, Requires, can};
+use gradient_api_types::MAX_ADDED_WORKERS_RANGE;
 pub use gradient_api_types::{
     PatchWorkerRequest, ProjectWorkerEntry, RegisterWorkerRequest, WorkerConnection,
     WorkerConnectionEntry, WorkerLiveInfo, WorkerMetricsResponse, WorkerSamplePoint,
@@ -61,6 +62,8 @@ fn project_worker_entry_from_team_worker_row_connection_state_and_live_status(
         enable_exec: worker.enable_exec,
         enable_eval: worker.enable_eval,
         enable_build: worker.enable_build,
+        can_manage_workers: worker.can_manage_workers,
+        max_added_workers: worker.max_added_workers,
         team: Some(team.name),
         team_display_name: Some(team.display_name),
         gradient_ci: worker.gradient_ci,
@@ -86,6 +89,8 @@ fn build_project_worker_entry_from_registration_row_connection_state_and_live_wo
         enable_exec: registration.enable_exec,
         enable_eval: registration.enable_eval,
         enable_build: registration.enable_build,
+        can_manage_workers: registration.can_manage_workers,
+        max_added_workers: registration.max_added_workers,
         team: None,
         team_display_name: None,
         gradient_ci: registration.gradient_ci,
@@ -112,9 +117,35 @@ pub(crate) fn patch_changes_capabilities(body: &PatchWorkerRequest) -> bool {
         body.enable_exec,
         body.enable_eval,
         body.enable_build,
+        body.can_manage_workers,
     ]
     .iter()
     .any(Option::is_some)
+        || body.max_added_workers.is_some()
+}
+
+pub(crate) fn patch_changes_worker_fields(body: &PatchWorkerRequest) -> serde_json::Value {
+    changed_fields([
+        ("active", body.active.is_some()),
+        ("display_name", body.display_name.is_some()),
+        ("enable_network", body.enable_network.is_some()),
+        ("enable_secrets", body.enable_secrets.is_some()),
+        ("enable_exec", body.enable_exec.is_some()),
+        ("enable_eval", body.enable_eval.is_some()),
+        ("enable_build", body.enable_build.is_some()),
+        ("can_manage_workers", body.can_manage_workers.is_some()),
+        ("max_added_workers", body.max_added_workers.is_some()),
+        ("draining", body.draining.is_some()),
+    ])
+}
+
+pub(crate) fn check_max_added_workers(max_added_workers: Option<i32>) -> WebResult<()> {
+    match max_added_workers {
+        Some(max) if !MAX_ADDED_WORKERS_RANGE.contains(&max) => {
+            Err(SharedRefusal::MaxAddedWorkersOutOfRange.into())
+        }
+        _ => Ok(()),
+    }
 }
 
 pub(crate) fn patch_edits_managed_fields(body: &PatchWorkerRequest) -> bool {
@@ -173,6 +204,7 @@ pub async fn post_project_worker(
     Extension(scheduler): Extension<Arc<Scheduler>>,
     JsonBody(body): JsonBody<RegisterWorkerRequest>,
 ) -> WebResult<Json<BaseResponse<WorkerRegistrationResponse>>> {
+    check_max_added_workers(Some(body.max_added_workers))?;
     if body.enable_secrets {
         require_permission(
             &state.web_db,
@@ -234,8 +266,8 @@ pub async fn post_project_worker(
             enable_exec: body.enable_exec,
             enable_eval: body.enable_eval,
             enable_build: body.enable_build,
-            can_manage_workers: false,
-            max_added_workers: gradient_entity::proxy_added_workers::DEFAULT_MAX_ADDED_WORKERS,
+            can_manage_workers: body.can_manage_workers,
+            max_added_workers: body.max_added_workers,
             created_by: Some(user.id),
             created_at: gradient_types::now(),
             ..Default::default()
@@ -510,6 +542,7 @@ pub async fn patch_project_worker(
     .await?
     .or_not_found(Resource::WorkerRegistration)?;
 
+    check_max_added_workers(body.max_added_workers)?;
     if reg.managed && patch_edits_managed_fields(&body) {
         return Err(SharedRefusal::WorkerManagedByState.into());
     }
@@ -524,15 +557,7 @@ pub async fn patch_project_worker(
         .await?;
     }
 
-    let fields = changed_fields([
-        ("active", body.active.is_some()),
-        ("display_name", body.display_name.is_some()),
-        ("enable_network", body.enable_network.is_some()),
-        ("enable_secrets", body.enable_secrets.is_some()),
-        ("enable_exec", body.enable_exec.is_some()),
-        ("enable_eval", body.enable_eval.is_some()),
-        ("enable_build", body.enable_build.is_some()),
-    ]);
+    let fields = patch_changes_worker_fields(&body);
     let mut active_model: AWorkerRegistration = reg.into();
 
     if let Some(active) = body.active {
@@ -556,6 +581,12 @@ pub async fn patch_project_worker(
     }
     if let Some(v) = body.enable_build {
         active_model.enable_build = Set(v);
+    }
+    if let Some(v) = body.can_manage_workers {
+        active_model.can_manage_workers = Set(v);
+    }
+    if let Some(v) = body.max_added_workers {
+        active_model.max_added_workers = Set(v);
     }
     gradient_db::rows::update::<EWorkerRegistration, _>(&db.web_db, active_model).await?;
 
@@ -726,6 +757,8 @@ mod tests {
             enable_exec: true,
             enable_eval: true,
             enable_build: true,
+            can_manage_workers: false,
+            max_added_workers: 50,
             team: None,
             team_display_name: None,
             gradient_ci: false,
@@ -767,6 +800,8 @@ mod tests {
             enable_exec: None,
             enable_eval: None,
             enable_build: None,
+            can_manage_workers: None,
+            max_added_workers: None,
             draining: None,
         }
     }
@@ -806,6 +841,14 @@ mod tests {
             },
             PatchWorkerRequest {
                 enable_build: Some(false),
+                ..empty_patch()
+            },
+            PatchWorkerRequest {
+                can_manage_workers: Some(true),
+                ..empty_patch()
+            },
+            PatchWorkerRequest {
+                max_added_workers: Some(3),
                 ..empty_patch()
             },
         ] {

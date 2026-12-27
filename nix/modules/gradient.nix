@@ -692,9 +692,6 @@ in {
       assertion = cfg.storage.backend == "nix-store" -> !cfg.trust.isolateProjects;
       message = "`trust.isolateProjects` cannot work with `storage.backend = \"nix-store\"`, because all projects share the Nix store of the server host. Use the `file` or `s3` backend.";
     } {
-      assertion = cfg.proto.federate -> cfg.proto.discoverable;
-      message = "proto.federate requires proto.discoverable to be enabled";
-    } {
       assertion = !(cfg.reverseProxy.nginx.enable && cfg.reverseProxy.caddy.enable);
       message = "You can only use one reverse proxy at a time";
     } {

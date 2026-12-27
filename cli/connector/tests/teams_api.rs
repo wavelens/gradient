@@ -363,6 +363,8 @@ async fn register_team_worker_returns_team_and_token() {
                 enable_exec: false,
                 enable_eval: true,
                 enable_build: true,
+                can_manage_workers: false,
+                max_added_workers: 50,
             },
         )
         .await

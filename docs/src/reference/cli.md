@@ -297,7 +297,7 @@ gradient account switch work
 
 | Command | Options | Description |
 |---|---|---|
-| `gradient worker register --display-name <DISPLAY_NAME>` | `--url <URL>`, `--enable-network <BOOL>`, `--enable-secrets <BOOL>`, `--enable-exec <BOOL>`, `--enable-eval <BOOL>`, `--enable-build <BOOL>` | Register a worker in the chosen project. Generate a worker ID and a token on the server, then print a NixOS configuration and a peers line. |
+| `gradient worker register --display-name <DISPLAY_NAME>` | `--url <URL>`, `--enable-network <BOOL>`, `--enable-secrets <BOOL>`, `--enable-exec <BOOL>`, `--enable-eval <BOOL>`, `--enable-build <BOOL>`, `--can-manage-workers [<BOOL>]`, `--max-added-workers <N>` | Register a worker in the chosen project. Generate a worker ID and a token on the server, then print a NixOS configuration and a peers line. |
 | `gradient worker list` | - | Show every worker in the selected project |
 | `gradient worker delete <WORKER_ID>` | `--yes` | Remove a worker from the selected project |
 | `gradient worker metrics <WORKER_ID>` | - | Print worker load samples, connections and dispatched jobs |
@@ -367,8 +367,8 @@ These commands act on the whole instance. They need a superuser account. The ses
 | `gradient team grant-requests reject <TEAM> <REQUEST_ID>` | - | Reject a grant request |
 | `gradient team projects-and-caches <TEAM>` | - | Show the projects and caches that grant the team access |
 | `gradient team worker list <TEAM>` | - | Show the workers of a team |
-| `gradient team worker register <TEAM>` | `--display-name <DISPLAY_NAME>`, `--url <URL>`, `--enable-network <BOOL>`, `--enable-secrets <BOOL>`, `--enable-exec <BOOL>`, `--enable-eval <BOOL>`, `--enable-build <BOOL>` | Add a worker that builds for every project granting the team its workers |
-| `gradient team worker edit <TEAM> <WORKER_ID>` | `--display-name <DISPLAY_NAME>`, `--active <BOOL>`, `--draining <BOOL>`, `--enable-network <BOOL>`, `--enable-secrets <BOOL>`, `--enable-exec <BOOL>`, `--enable-eval <BOOL>`, `--enable-build <BOOL>` | Edit a team worker. Disabling it can abort running jobs. Use `--draining true` to let running jobs complete and to stop new job submission. |
+| `gradient team worker register <TEAM>` | `--display-name <DISPLAY_NAME>`, `--url <URL>`, `--enable-network <BOOL>`, `--enable-secrets <BOOL>`, `--enable-exec <BOOL>`, `--enable-eval <BOOL>`, `--enable-build <BOOL>`, `--can-manage-workers [<BOOL>]`, `--max-added-workers <N>` | Add a worker that builds for every project granting the team its workers |
+| `gradient team worker edit <TEAM> <WORKER_ID>` | `--display-name <DISPLAY_NAME>`, `--active <BOOL>`, `--draining <BOOL>`, `--enable-network <BOOL>`, `--enable-secrets <BOOL>`, `--enable-exec <BOOL>`, `--enable-eval <BOOL>`, `--enable-build <BOOL>`, `--can-manage-workers [<BOOL>]`, `--max-added-workers <N>` | Edit a team worker. Disabling it can abort running jobs. Use `--draining true` to let running jobs complete and to stop new job submission. |
 | `gradient team worker delete <TEAM> <WORKER_ID>` | `--yes` | Remove a team worker |
 | `gradient team worker missing-worker-capabilities <TEAM>` | `--projects <PROJECTS>` | Show what waiting evaluations need that no connected worker offers |
 | `gradient team webhook <VERB> <TEAM>` | see [Webhooks](#webhooks) | Manage team webhooks. See [Webhooks](#webhooks). |

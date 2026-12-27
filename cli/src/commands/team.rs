@@ -14,9 +14,9 @@ use crate::input::{CommandLineFormField, client_from_config, confirm_change, han
 use crate::output::{ExitKind, Output};
 use clap::{Args, Subcommand};
 use connector::api::{
-    AddTeamMemberRequest, MakeTeamRequest, PatchTeamRequest, PatchWorkerRequest,
-    RegisterWorkerRequest, RemoveTeamMemberRequest, RevokeInvitationRequest, TeamDisplayName,
-    TeamMemberRequest, TeamName, TeamRole,
+    AddTeamMemberRequest, DEFAULT_MAX_ADDED_WORKERS, MakeTeamRequest, PatchTeamRequest,
+    PatchWorkerRequest, RegisterWorkerRequest, RemoveTeamMemberRequest, RevokeInvitationRequest,
+    TeamDisplayName, TeamMemberRequest, TeamName, TeamRole,
 };
 use connector::webhooks::WebhookResource;
 
@@ -217,6 +217,12 @@ pub struct WorkerCapabilityToggles {
     /// Allow or deny workers to build derivations.
     #[arg(long)]
     enable_build: Option<bool>,
+    /// Allow or deny proxies that sign in with this worker registration to add workers.
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    can_manage_workers: Option<bool>,
+    /// Highest number of workers the proxy can add (0 to 1000).
+    #[arg(long, value_name = "N")]
+    max_added_workers: Option<i32>,
 }
 
 impl WorkerCapabilityToggles {
@@ -233,6 +239,8 @@ impl WorkerCapabilityToggles {
             enable_exec: self.enable_exec.unwrap_or_default(),
             enable_eval: self.enable_eval.unwrap_or(true),
             enable_build: self.enable_build.unwrap_or(true),
+            can_manage_workers: self.can_manage_workers.unwrap_or_default(),
+            max_added_workers: self.max_added_workers.unwrap_or(DEFAULT_MAX_ADDED_WORKERS),
         }
     }
 }
@@ -676,6 +684,8 @@ async fn handle_workers(cmd: TeamWorkerSubcommand, client: &connector::Client, o
                 enable_exec: capabilities.enable_exec,
                 enable_eval: capabilities.enable_eval,
                 enable_build: capabilities.enable_build,
+                can_manage_workers: capabilities.can_manage_workers,
+                max_added_workers: capabilities.max_added_workers,
             };
             if body == PatchWorkerRequest::default() {
                 out.err(ExitKind::Usage, "Specify at least one setting to change.");

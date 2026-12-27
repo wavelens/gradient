@@ -9,7 +9,8 @@ use crate::audit::Audit;
 use crate::endpoints::admin::workers::start_or_cancel_worker_admin_drain;
 use crate::endpoints::projects::workers::{
     PatchWorkerRequest, RegisterWorkerRequest, WorkerConnection, WorkerLiveInfo,
-    encrypt_for_dialing, live_workers, patch_edits_managed_fields, worker_connection,
+    check_max_added_workers, encrypt_for_dialing, live_workers, patch_changes_worker_fields,
+    patch_edits_managed_fields, worker_connection,
 };
 use crate::endpoints::worker_setup::WorkerRegistrationResponse;
 use crate::endpoints::worker_setup::make_new_worker_registration_response_with_nixos_config;
@@ -53,6 +54,8 @@ fn team_worker_entry_from_worker_row_connection_state_live_info_and_admin_reques
         enable_exec: worker.enable_exec,
         enable_eval: worker.enable_eval,
         enable_build: worker.enable_build,
+        can_manage_workers: worker.can_manage_workers,
+        max_added_workers: worker.max_added_workers,
         connection,
         live,
         requested_by_admin,
@@ -145,6 +148,7 @@ pub async fn post_team_worker(
     Extension(scheduler): Extension<Arc<Scheduler>>,
     JsonBody(body): JsonBody<RegisterWorkerRequest>,
 ) -> WebResult<Json<BaseResponse<WorkerRegistrationResponse>>> {
+    check_max_added_workers(Some(body.max_added_workers))?;
     let token = crate::endpoints::worker_tokens::issue();
     let registration = make_new_worker_registration_response_with_nixos_config(
         &state.config.server.serve_url,
@@ -176,8 +180,8 @@ pub async fn post_team_worker(
             url: body.url,
             display_name: body.display_name.trim().to_string(),
             gradient_ci: false,
-            can_manage_workers: false,
-            max_added_workers: gradient_entity::proxy_added_workers::DEFAULT_MAX_ADDED_WORKERS,
+            can_manage_workers: body.can_manage_workers,
+            max_added_workers: body.max_added_workers,
             enable_network: body.enable_network,
             enable_secrets: body.enable_secrets,
             enable_exec: body.enable_exec,
@@ -230,8 +234,10 @@ pub async fn patch_team_worker(
     JsonBody(body): JsonBody<PatchWorkerRequest>,
 ) -> WebResult<Json<BaseResponse<String>>> {
     let worker_id: String = params.param("worker_id")?;
+    let fields = patch_changes_worker_fields(&body);
 
     let worker = find_team_worker(&db.web_db, team.id, &worker_id).await?;
+    check_max_added_workers(body.max_added_workers)?;
     if worker.managed && patch_edits_managed_fields(&body) {
         return Err(SharedRefusal::WorkerManagedByState.into());
     }
@@ -258,6 +264,12 @@ pub async fn patch_team_worker(
     if let Some(value) = body.enable_build {
         active.enable_build = Set(value);
     }
+    if let Some(value) = body.can_manage_workers {
+        active.can_manage_workers = Set(value);
+    }
+    if let Some(value) = body.max_added_workers {
+        active.max_added_workers = Set(value);
+    }
     gradient_db::teams::workers::update(&db.web_db, active).await?;
 
     reauth_team_workers(&scheduler, std::slice::from_ref(&worker_id)).await;
@@ -269,7 +281,11 @@ pub async fn patch_team_worker(
         .write(
             Action::TeamWorkerUpdate,
             EventOwner::team(team.id),
-            serde_json::json!({ "team_id": team.id.to_string(), "worker_id": worker_id }),
+            serde_json::json!({
+                "team_id": team.id.to_string(),
+                "worker_id": worker_id,
+                "fields": fields["fields"],
+            }),
         )
         .await;
 

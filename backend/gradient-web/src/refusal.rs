@@ -90,6 +90,8 @@ pub enum SharedRefusal {
     LastAdmin(Resource),
     #[error("worker is managed by server state")]
     WorkerManagedByState,
+    #[error("Keep max_added_workers between 0 and 1000")]
+    MaxAddedWorkersOutOfRange,
     #[error(
         "This name belonged to another project or cache. Only its former members and superusers can use the name within 90 days after the rename or deletion."
     )]
@@ -167,6 +169,7 @@ impl Refusal for SharedRefusal {
             | Self::NotAMember(_)
             | Self::NoPendingInvitation
             | Self::EmptyField(_)
+            | Self::MaxAddedWorkersOutOfRange
             | Self::InvalidAllowedIp { .. }
             | Self::UploadTooSlow
             | Self::UploadIncomplete
