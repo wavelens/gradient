@@ -131,7 +131,7 @@ impl EvalWorkerPool {
                         &self.spawn,
                         Arc::clone(&self.live),
                         Arc::clone(&self.thunks),
-                        self.pending_evaluator_folder()?,
+                        self.pending_evaluator_folder(),
                     )
                     .await
                     .context(EvalWorkerCrash("spawn fresh eval worker".into()))?;
@@ -150,19 +150,16 @@ impl EvalWorkerPool {
         })
     }
 
-    pub(super) fn pending_evaluator_folder(&self) -> Result<Option<Arc<PendingDerivationFolder>>> {
-        let Some(current) = &self.new_evaluator_folder else {
-            return Ok(None);
-        };
-        let mut current = lock(current);
+    pub(super) fn pending_evaluator_folder(&self) -> Option<Arc<PendingDerivationFolder>> {
+        let mut current = lock(self.new_evaluator_folder.as_ref()?);
         if let Some(folder) = current.upgrade().filter(|folder| !folder.is_too_old()) {
-            return Ok(Some(folder));
+            return Some(folder);
         }
         let folder = Arc::new(PendingDerivationFolder::create_locked(
             &new_folder_directories(),
         )?);
         *current = Arc::downgrade(&folder);
-        Ok(Some(folder))
+        Some(folder)
     }
 
     async fn wait_for_start(&self) -> EvaluatorInUseGuard {
@@ -422,6 +419,7 @@ pub(super) mod tests {
         reason = "tests stand in for peers by hand"
     )]
 
+    use super::super::derivation_folder::tests::wait_until_folder_gone;
     use super::*;
     use crate::ipc::placeholder_repo_eval_target;
     use std::time::Duration;
@@ -477,20 +475,14 @@ pub(super) mod tests {
     #[tokio::test]
     async fn processes_started_within_ten_minutes_share_folder() {
         let pool = pool(2, MemoryGuard::None);
-        let first = pool.pending_evaluator_folder().unwrap().unwrap();
-        let second = pool.pending_evaluator_folder().unwrap().unwrap();
+        let first = pool.pending_evaluator_folder().unwrap();
+        let second = pool.pending_evaluator_folder().unwrap();
         assert!(Arc::ptr_eq(&first, &second));
 
         let path = first.path().to_owned();
         drop((first, second));
-        assert!(!path.exists());
-        assert!(
-            pool.pending_evaluator_folder()
-                .unwrap()
-                .unwrap()
-                .path()
-                .exists()
-        );
+        wait_until_folder_gone(&path).await;
+        assert!(pool.pending_evaluator_folder().unwrap().path().exists());
     }
 
     #[tokio::test]
@@ -502,7 +494,7 @@ pub(super) mod tests {
         old.derivation_folder = Some(Arc::clone(&expired));
         pool.push_for_test(old);
 
-        let next = pool.pending_evaluator_folder().unwrap().unwrap();
+        let next = pool.pending_evaluator_folder().unwrap();
         assert!(!Arc::ptr_eq(&next, &expired));
         let mut new = fake_worker();
         new.derivation_folder = Some(next);

@@ -119,6 +119,7 @@ fn main() -> Result<()> {
     // The crypto provider, before the first TLS handshake, for rustls 0.23 (#232).
     gradient_util::http::init_crypto_provider();
     gradient_sources::initialize_libgit2_once();
+    gradient_eval::pool::remove_unused_folders();
 
     let rt = tokio::runtime::Runtime::new()?;
     rt.block_on(async move {

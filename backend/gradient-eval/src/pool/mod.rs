@@ -32,7 +32,7 @@ use self::transport::{EvalErrorResponse, Listing, SpawnConfig};
 use self::workers::{EvalWorkerPool, PooledEvalWorker};
 
 pub use self::dependencies::{EvalDependencies, RefuseDependencies};
-pub use self::derivation_folder::PendingDerivationFolder;
+pub use self::derivation_folder::{PendingDerivationFolder, remove_unused_folders};
 pub use self::download::{DownloadSink, forward_nix_log};
 pub use self::driver::run_eval_driver;
 pub use self::fan_out::{CallStats, Discovery, FoundItems};
@@ -67,9 +67,6 @@ pub struct EvalPool {
 
 impl EvalPool {
     pub fn new(config: EvalPoolConfig) -> Arc<Self> {
-        if config.drv_in_ram {
-            derivation_folder::remove_unused_folders();
-        }
         let thunks = Arc::new(LiveThunks::default());
         let workers = Arc::new(EvalWorkerPool::new(
             config.workers,
@@ -508,9 +505,7 @@ mod tests {
 
     #[tokio::test]
     async fn no_folder_when_drv_in_ram_false() {
-        let folder = pool(1).workers.pending_evaluator_folder().unwrap();
-
-        assert!(folder.is_none());
+        assert!(pool(1).workers.pending_evaluator_folder().is_none());
     }
 
     fn listed(attrs: &[&str], deferred: Vec<DiscoveryShard>) -> EvalResponse {

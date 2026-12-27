@@ -308,7 +308,7 @@ impl EvalWorker {
             .stdin
             .write_all(&first_message)
             .await
-            .context("tell the eval worker how to fetch inputs")?;
+            .context("send the setup data to the eval worker")?;
         worker.wait_for_nix_setup().await?;
         worker.request_timeout = config.request_timeout;
 
@@ -829,6 +829,7 @@ mod tests {
     use tokio::io::AsyncBufReadExt as _;
 
     use super::super::derivation_folder::new_folder_directories;
+    use super::super::derivation_folder::tests::wait_until_folder_gone;
     use super::*;
     use crate::ipc::{decode_request, encode_response, placeholder_repo_eval_target};
 
@@ -888,7 +889,7 @@ mod tests {
         assert!(path.exists());
 
         drop(evaluation);
-        assert!(!path.exists());
+        wait_until_folder_gone(&path).await;
     }
 
     fn worker_running(script: &str) -> EvalWorker {

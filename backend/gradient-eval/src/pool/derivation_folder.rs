@@ -10,39 +10,46 @@ use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context as _, Result};
-use tempfile::TempDir;
 use tracing::warn;
 
 const MAX_FOLDER_AGE: Duration = Duration::from_secs(10 * 60);
 
 const DERIVATION_FOLDER_PREFIX: &str = "gradient-derivations-";
 
-/// RAM folder for `.drv` files of evaluator processes. All items that must exist while these files
-/// exist belong in this struct. Other workers use the file lock to see that this folder is in use.
-/// Fields drop in declaration order. Folder deletion and lock release occur in that order.
+/// An in-RAM folder for `.drv` files of the evaluation process. Other workers recognize the folder
+/// as in use through a file lock. Deleting many files can take a long time. The deletion can run on
+/// a thread for blocking work.
 #[derive(Debug)]
 pub struct PendingDerivationFolder {
-    temp_dir: TempDir,
-    _lock_file: File,
+    locked_folder: Option<LockedFolder>,
     pub(super) created_at: Instant,
 }
 
+#[derive(Debug)]
+struct LockedFolder {
+    path: PathBuf,
+    _lock_file: File,
+}
+
 impl PendingDerivationFolder {
-    pub(super) fn create_locked([ram, temporary]: &[PathBuf; 2]) -> Result<Self> {
-        Self::create_locked_folder(ram).or_else(|error| {
-            warn!(
-                folder = %ram.display(),
-                %error,
-                "Cannot create a folder for derivation files in RAM. Evaluators use the temporary folder instead."
-            );
-            Self::create_locked_folder(temporary).with_context(|| {
-                format!(
-                    "create a folder for derivation files in {}",
-                    temporary.display()
-                )
+    pub fn create_locked([ram, temporary]: &[PathBuf; 2]) -> Option<Self> {
+        Self::create_locked_folder(ram)
+            .or_else(|error| {
+                warn!(
+                    folder = %ram.display(),
+                    %error,
+                    "Cannot create a folder for derivation files in RAM. Evaluators use the temporary folder instead."
+                );
+                Self::create_locked_folder(temporary)
             })
-        })
+            .inspect_err(|error| {
+                warn!(
+                    folder = %temporary.display(),
+                    %error,
+                    "Cannot create a folder for derivation files. The evaluator can write them to the Nix store instead."
+                );
+            })
+            .ok()
     }
 
     fn create_locked_folder(parent: &Path) -> std::io::Result<Self> {
@@ -56,8 +63,10 @@ impl PendingDerivationFolder {
             match try_lock_folder(temp_dir.path()) {
                 Ok(Some(lock_file)) if temp_dir.path().exists() => {
                     return Ok(Self {
-                        temp_dir,
-                        _lock_file: lock_file,
+                        locked_folder: Some(LockedFolder {
+                            path: temp_dir.keep(),
+                            _lock_file: lock_file,
+                        }),
                         created_at: Instant::now(),
                     });
                 }
@@ -69,7 +78,11 @@ impl PendingDerivationFolder {
     }
 
     pub fn path(&self) -> &Path {
-        self.temp_dir.path()
+        &self
+            .locked_folder
+            .as_ref()
+            .expect("the folder is taken only by Drop")
+            .path
     }
 
     pub(super) fn is_too_old(&self) -> bool {
@@ -77,11 +90,26 @@ impl PendingDerivationFolder {
     }
 }
 
+impl Drop for PendingDerivationFolder {
+    fn drop(&mut self) {
+        let locked_folder = self.locked_folder.take();
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn_blocking(move || drop(locked_folder));
+        }
+    }
+}
+
+impl Drop for LockedFolder {
+    fn drop(&mut self) {
+        remove_folder_retry(&self.path);
+    }
+}
+
 pub(super) fn new_folder_directories() -> [PathBuf; 2] {
     [PathBuf::from("/dev/shm"), std::env::temp_dir()]
 }
 
-pub(super) fn remove_unused_folders() {
+pub fn remove_unused_folders() {
     new_folder_directories()
         .iter()
         .for_each(|parent| delete_killed_worker_dirs(parent));
@@ -99,16 +127,22 @@ fn delete_killed_worker_dirs(parent: &Path) {
                 .starts_with(DERIVATION_FOLDER_PREFIX.as_bytes())
         });
     for folder in folders.map(|entry| entry.path()) {
-        if let Ok(Some(_lock_file)) = try_lock_folder(&folder)
-            && let Err(error) = std::fs::remove_dir_all(&folder)
-            && error.kind() != ErrorKind::NotFound
-        {
-            warn!(
-                folder = %folder.display(),
-                %error,
-                "Cannot delete the derivation files that a killed worker left behind."
-            );
+        if let Ok(Some(_lock_file)) = try_lock_folder(&folder) {
+            remove_folder_retry(&folder);
         }
+    }
+}
+
+fn remove_folder_retry(folder: &Path) {
+    let removed = std::fs::remove_dir_all(folder).or_else(|_| std::fs::remove_dir_all(folder));
+    if let Err(error) = removed
+        && error.kind() != ErrorKind::NotFound
+    {
+        warn!(
+            folder = %folder.display(),
+            %error,
+            "Cannot delete a folder with derivation files. The worker can retry on its next start."
+        );
     }
 }
 
@@ -125,9 +159,87 @@ fn try_lock_folder(folder: &Path) -> std::io::Result<Option<File>> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use std::sync::Arc;
+    use std::sync::mpsc;
+    use tokio::runtime::{Builder, Runtime};
+
+    pub(in crate::pool) async fn wait_until_folder_gone(folder: &Path) {
+        for _ in 0..500 {
+            if !folder.exists() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("{} still exists", folder.display());
+    }
+
+    fn busy_blocking_runtime() -> (Runtime, mpsc::Sender<()>) {
+        let runtime = Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        let (release, released) = mpsc::channel::<()>();
+        runtime.spawn_blocking(move || released.recv());
+        (runtime, release)
+    }
+
+    fn one_file_derivation_folder(parent: &Path) -> (PendingDerivationFolder, PathBuf) {
+        let parents = [parent.to_owned(), parent.to_owned()];
+        let folder = PendingDerivationFolder::create_locked(&parents).unwrap();
+        let path = folder.path().to_owned();
+        std::fs::write(path.join("a.drv"), "Derive()").unwrap();
+        (folder, path)
+    }
+
+    #[test]
+    fn drop_deletes_on_blocking_thread() {
+        let parent = tempfile::tempdir().unwrap();
+        let (folder, path) = one_file_derivation_folder(parent.path());
+        let (runtime, release) = busy_blocking_runtime();
+
+        runtime.block_on(async move { drop(folder) });
+        assert!(path.exists());
+        delete_killed_worker_dirs(parent.path());
+        assert!(path.exists(), "the folder is locked until its deletion");
+
+        release.send(()).unwrap();
+        drop(runtime);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn folder_deleted_after_runtime_shutdown() {
+        let parent = tempfile::tempdir().unwrap();
+        let (queued, queued_path) = one_file_derivation_folder(parent.path());
+        let (late, late_path) = one_file_derivation_folder(parent.path());
+        let (runtime, release) = busy_blocking_runtime();
+        let handle = runtime.handle().clone();
+
+        runtime.block_on(async move { drop(queued) });
+        runtime.shutdown_background();
+        let _runtime = handle.enter();
+        drop(late);
+        assert!(!late_path.exists());
+
+        release.send(()).unwrap();
+        Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap()
+            .block_on(wait_until_folder_gone(&queued_path));
+    }
+
+    #[test]
+    fn test_no_folder_without_error_when_parents_missing() {
+        let parent = tempfile::tempdir().unwrap();
+        let missing = parent.path().join("missing");
+
+        let folder = PendingDerivationFolder::create_locked(&[missing.clone(), missing]);
+
+        assert!(folder.is_none());
+    }
 
     fn mode_of(folder: &Path) -> u32 {
         folder.metadata().unwrap().permissions().mode() & 0o777
@@ -157,13 +269,8 @@ mod tests {
         let missing = parent.path().join("missing");
 
         let folder =
-            PendingDerivationFolder::create_locked(&[missing.clone(), parent.path().to_owned()])
-                .unwrap();
+            PendingDerivationFolder::create_locked(&[missing, parent.path().to_owned()]).unwrap();
         assert_eq!(folder.path().parent(), Some(parent.path()));
-
-        let error = PendingDerivationFolder::create_locked(&[missing.clone(), missing.clone()])
-            .unwrap_err();
-        assert!(error.to_string().contains(missing.to_str().unwrap()));
     }
 
     #[test]
