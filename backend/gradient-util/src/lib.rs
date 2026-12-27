@@ -32,3 +32,4 @@ pub mod telemetry;
 pub mod trace_file;
 pub mod upload_progress;
 pub mod upstream_cache_credential;
+pub mod urgent_keyed_channel;

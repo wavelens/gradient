@@ -422,6 +422,10 @@ impl JobRegistry {
             .collect()
     }
 
+    fn log(&self, job_id: &str) -> Option<JobLog> {
+        self.running.get(job_id).map(|job| job.log.clone())
+    }
+
     fn logs(&self) -> Vec<JobLog> {
         self.running.values().map(|j| j.log.clone()).collect()
     }
@@ -700,18 +704,35 @@ impl WorkerJobs {
             .context("the session ended while it started")?;
         let logs = self.registry.lock().logs();
         for log in logs {
-            let writer = self.writer.clone();
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "ends with the replay; a lost session ends it early"
-            )]
-            tokio::spawn(async move {
-                if let Err(e) = log.replay(&writer).await {
-                    debug!(error = %e, "job log replay cut short; the next session resumes it");
-                }
-            });
+            self.spawn_waiting_log_upload(log);
         }
         Ok(session)
+    }
+
+    pub(crate) fn set_job_log_paused(&self, job_id: &str, hold_logs_back: bool) {
+        let Some(log) = self.registry.lock().log(job_id) else {
+            debug!(%job_id, "the server paused or continued the log of no running job");
+            return;
+        };
+        if hold_logs_back {
+            log.hold_log();
+        } else {
+            self.spawn_waiting_log_upload(log);
+        }
+    }
+
+    fn spawn_waiting_log_upload(&self, log: JobLog) {
+        log.release_hold();
+        let writer = self.writer.clone();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "ends with the replay; a lost session ends it early"
+        )]
+        tokio::spawn(async move {
+            if let Err(e) = log.replay(&writer).await {
+                debug!(error = %e, "job log replay cut short; the next session resumes it");
+            }
+        });
     }
 
     pub(crate) fn end_session(&self) {
@@ -737,6 +758,7 @@ mod tests {
     use super::*;
     use crate::executor::failure::JobAborted;
     use crate::worker::slots::JobSlotCounts;
+    use std::time::Duration;
 
     fn registry() -> (JobRegistry, mpsc::UnboundedReceiver<JobDone>) {
         let (done_tx, done_rx) = mpsc::unbounded_channel();
@@ -1143,6 +1165,33 @@ mod tests {
                 kind: JobKind::Build,
             }],
             "the report may have died in the socket"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_paused_job_log_stays_on_disk_until_the_server_continues_it() {
+        let (jobs, _base) = worker_jobs();
+        let registered = jobs.register_waiting("build:1", "as1");
+        let mut session = gradient_worker_client::testing::mock_session().await;
+        jobs.start_session(session.writer.clone()).await.unwrap();
+
+        jobs.set_job_log_paused("build:1", true);
+        jobs.set_job_log_paused("build:of-an-ended-job", true);
+        registered.log.send(&jobs.writer, b"line".to_vec()).await;
+        registered.log.flush(&jobs.writer).await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), session.server.recv())
+                .await
+                .is_err()
+        );
+
+        jobs.set_job_log_paused("build:1", false);
+        assert_eq!(
+            session.server.recv().await.unwrap(),
+            ClientMessage::LogChunk {
+                job_id: "build:1".into(),
+                data: b"line".to_vec().into(),
+            }
         );
     }
 

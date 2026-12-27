@@ -77,6 +77,8 @@ pub const JOB_COMPUTE_SINCE: u16 = 78;
 
 pub const JOB_PROXY_WORKERS_TOTALS_SINCE: u16 = 79;
 
+pub const PAUSE_JOB_LOG_SINCE: u16 = 80;
+
 pub const MAX_PROTO_BATCH_BYTES: usize = 4 * 1024 * 1024;
 
 pub const MAX_NAR_SIZE_IN_MULTI_NAR: u64 = 1024 * 1024;

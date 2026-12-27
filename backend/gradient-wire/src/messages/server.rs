@@ -297,6 +297,12 @@ pub enum ServerMessage {
         queued: Vec<(String, JobTotals)>,
         running: Vec<(String, JobTotals)>,
     },
+
+    #[proto(80)]
+    SetJobLogPaused {
+        job_id: String,
+        hold_logs_back: bool,
+    },
 }
 
 impl ServerMessage {
@@ -318,7 +324,8 @@ impl ServerMessage {
             | ServerMessage::EvalShardReply { job_id, .. }
             | ServerMessage::OpenGuestChannel { job_id, .. }
             | ServerMessage::ExecKeepVmRunning { job_id, .. }
-            | ServerMessage::StopJobAtPhaseEnd { job_id } => Some(job_id),
+            | ServerMessage::StopJobAtPhaseEnd { job_id }
+            | ServerMessage::SetJobLogPaused { job_id, .. } => Some(job_id),
             _ => None,
         }
     }
@@ -362,6 +369,7 @@ impl ServerMessage {
             ServerMessage::GuestChannelResize { .. } => "GuestChannelResize",
             ServerMessage::ExecKeepVmRunning { .. } => "ExecKeepVmRunning",
             ServerMessage::StopJobAtPhaseEnd { .. } => "StopJobAtPhaseEnd",
+            ServerMessage::SetJobLogPaused { .. } => "SetJobLogPaused",
             ServerMessage::GuestChannelTotalOutputBytesRead { .. } => {
                 "GuestChannelTotalOutputBytesRead"
             }

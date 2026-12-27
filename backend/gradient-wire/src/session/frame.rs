@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+use std::collections::HashMap;
 use std::marker::PhantomData;
 use std::sync::Arc;
 use std::time::Duration;
@@ -13,7 +14,7 @@ use bytes::Bytes;
 use futures::stream::SplitStream;
 use futures::{Sink, SinkExt, StreamExt};
 use tokio::net::TcpStream;
-use tokio::sync::mpsc;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::Message as TungsteniteMessage;
 use tokio_tungstenite::tungstenite::protocol::CloseFrame as TungsteniteCloseFrame;
@@ -22,7 +23,9 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 use tracing::{debug, trace, warn};
 
 use gradient_util::shutdown::Shutdown;
+use gradient_util::sync::Mutex;
 use gradient_util::telemetry::{GAUGES, STATS, fill_permille, metric};
+use gradient_util::urgent_keyed_channel::{self, KeyedUrgentSender, urgent_keyed_channel};
 
 use crate::codec::agreement::{agree, version_frame};
 use crate::codec::{self, Proto};
@@ -76,6 +79,14 @@ pub trait WireMessage: Proto + std::fmt::Debug + Send + 'static {
     fn carries_secret(&self) -> bool;
 
     fn is_bulk(&self) -> bool;
+
+    fn is_job_result(&self) -> bool {
+        false
+    }
+
+    fn job_id(&self, _job_ids_by_upload: &mut HashMap<u64, String>) -> Option<String> {
+        None
+    }
 }
 
 pub struct Redacted<'a, M>(pub &'a M);
@@ -126,6 +137,8 @@ fn encode<M: WireMessage>(msg: &M, version: u16) -> Result<Bytes, SendError> {
 pub struct EncodedFrame<M> {
     bytes: Bytes,
     bulk: bool,
+    is_job_result: bool,
+    job_id: Option<String>,
     _direction: PhantomData<M>,
 }
 
@@ -166,13 +179,20 @@ impl WireMessage for ClientMessage {
     }
 
     fn is_bulk(&self) -> bool {
+        self.is_job_result()
+            || matches!(
+                self,
+                ClientMessage::UploadChunk { .. }
+                    | ClientMessage::UploadOutputs { .. }
+                    | ClientMessage::NarRequestResume { .. }
+                    | ClientMessage::LogChunk { .. }
+            )
+    }
+
+    fn is_job_result(&self) -> bool {
         matches!(
             self,
-            ClientMessage::UploadChunk { .. }
-                | ClientMessage::UploadOutputs { .. }
-                | ClientMessage::NarRequestResume { .. }
-                | ClientMessage::LogChunk { .. }
-                | ClientMessage::JobCompleted { .. }
+            ClientMessage::JobCompleted { .. }
                 | ClientMessage::JobFailed { .. }
                 | ClientMessage::JobUpdate {
                     update: crate::types::JobUpdateKind::EvalResult { .. },
@@ -184,6 +204,23 @@ impl WireMessage for ClientMessage {
                 }
                 | ClientMessage::ImportRequest { .. }
         )
+    }
+
+    fn job_id(&self, job_ids_by_upload: &mut HashMap<u64, String>) -> Option<String> {
+        match self {
+            ClientMessage::UploadRequest {
+                job_id, request_id, ..
+            } => {
+                job_ids_by_upload.insert(*request_id, job_id.clone());
+                Some(job_id.clone())
+            }
+            ClientMessage::UploadChunk { request_id, .. } => {
+                job_ids_by_upload.get(request_id).cloned()
+            }
+            ClientMessage::UploadFinished { request_id, .. }
+            | ClientMessage::UploadCancel { request_id } => job_ids_by_upload.remove(request_id),
+            _ => ClientMessage::job_id(self).map(str::to_owned),
+        }
     }
 }
 
@@ -489,10 +526,10 @@ impl ProtoSocket {
             .version()
             .expect("the handshake agreed a protocol version before the split");
 
-        let (tx, bulk_rx) = mpsc::channel::<Bytes>(WRITER_QUEUE_DEPTH);
+        let (bulk_tx, bulk_rx) = BulkLaneSender::new();
         let (control_tx, control_rx) = mpsc::channel::<Bytes>(CONTROL_QUEUE_DEPTH);
         let writer = MsgWriter {
-            tx,
+            bulk_tx: Some(bulk_tx),
             control_tx,
             send_chunk_timeout,
             version,
@@ -612,8 +649,64 @@ pub trait MsgObserver<M>: Send + Sync {
     fn observe(&self, msg: &M, len: usize);
 }
 
+struct BulkFrame {
+    bytes: Bytes,
+    _slot: OwnedSemaphorePermit,
+}
+
+type BulkReceiver = urgent_keyed_channel::Receiver<Option<String>, BulkFrame>;
+
+#[derive(Clone)]
+pub(crate) struct BulkLaneSender {
+    frames: KeyedUrgentSender<Option<String>, BulkFrame>,
+    data_slots: Arc<Semaphore>,
+    job_result_slots: Arc<Semaphore>,
+    job_ids_by_upload: Arc<Mutex<HashMap<u64, String>>>,
+}
+
+impl BulkLaneSender {
+    fn new() -> (Self, BulkReceiver) {
+        let (frames, bulk_rx) = urgent_keyed_channel();
+        let bulk_tx = Self {
+            frames,
+            data_slots: Arc::new(Semaphore::new(WRITER_QUEUE_DEPTH)),
+            job_result_slots: Arc::new(Semaphore::new(WRITER_QUEUE_DEPTH)),
+            job_ids_by_upload: Arc::default(),
+        };
+        (bulk_tx, bulk_rx)
+    }
+
+    async fn send(
+        &self,
+        job_id: Option<String>,
+        is_job_result: bool,
+        bytes: Bytes,
+    ) -> Result<(), SendError> {
+        let slots = if is_job_result {
+            &self.job_result_slots
+        } else {
+            &self.data_slots
+        };
+        let slot = Arc::clone(slots)
+            .acquire_owned()
+            .await
+            .map_err(|_| SendError::Closed)?;
+        let frame = BulkFrame { bytes, _slot: slot };
+        let queued = if is_job_result {
+            self.frames.send_before_other_keys(job_id, frame)
+        } else {
+            self.frames.send(job_id, frame)
+        };
+        queued.map_err(|_| SendError::Closed)?;
+        GAUGES
+            .bulk_lane_peak
+            .observe(fill_permille(slots.available_permits(), WRITER_QUEUE_DEPTH));
+        Ok(())
+    }
+}
+
 pub struct MsgWriter<M> {
-    pub(crate) tx: mpsc::Sender<Bytes>,
+    pub(crate) bulk_tx: Option<BulkLaneSender>,
     pub(crate) control_tx: mpsc::Sender<Bytes>,
     pub(crate) send_chunk_timeout: Duration,
     pub(crate) version: u16,
@@ -627,7 +720,7 @@ pub type ClientWriter = MsgWriter<ClientMessage>;
 impl<M> Clone for MsgWriter<M> {
     fn clone(&self) -> Self {
         Self {
-            tx: self.tx.clone(),
+            bulk_tx: self.bulk_tx.clone(),
             control_tx: self.control_tx.clone(),
             send_chunk_timeout: self.send_chunk_timeout,
             version: self.version,
@@ -653,10 +746,10 @@ impl<M> MsgWriter<M> {
 
     #[cfg(any(test, feature = "testing"))]
     pub fn spy(send_chunk_timeout: Duration) -> (Self, mpsc::Receiver<Bytes>) {
-        let (tx, rx) = mpsc::channel(64);
+        let (control_tx, rx) = mpsc::channel(64);
         let writer = Self {
-            control_tx: tx.clone(),
-            tx,
+            bulk_tx: None,
+            control_tx,
             send_chunk_timeout,
             version: *PROTO_VERSIONS.end(),
             observer: None,
@@ -674,9 +767,15 @@ impl<M: WireMessage> MsgWriter<M> {
             observer.observe(msg, bytes.len());
         }
 
+        let job_id = self
+            .bulk_tx
+            .as_ref()
+            .and_then(|bulk_tx| msg.job_id(&mut bulk_tx.job_ids_by_upload.lock()));
         Ok(EncodedFrame {
             bytes,
             bulk: msg.is_bulk(),
+            is_job_result: msg.is_job_result(),
+            job_id,
             _direction: PhantomData,
         })
     }
@@ -686,23 +785,31 @@ impl<M: WireMessage> MsgWriter<M> {
     }
 
     pub async fn send_encoded(&self, frame: EncodedFrame<M>) -> Result<(), SendError> {
-        let EncodedFrame { bytes, bulk, .. } = frame;
-        let lane = if bulk { &self.tx } else { &self.control_tx };
-        let lane_name = if bulk { "bulk" } else { "control" };
-
-        match tokio::time::timeout(self.send_chunk_timeout, lane.send(bytes)).await {
-            Ok(Ok(())) => {
-                let peak = if bulk {
-                    &GAUGES.bulk_lane_peak
-                } else {
-                    &GAUGES.control_lane_peak
-                };
-                peak.observe(fill_permille(lane.capacity(), lane.max_capacity()));
-
-                Ok(())
+        let EncodedFrame {
+            bytes,
+            bulk,
+            is_job_result,
+            job_id,
+            ..
+        } = frame;
+        let queue = async {
+            if let Some(bulk_tx) = &self.bulk_tx
+                && bulk
+            {
+                return bulk_tx.send(job_id, is_job_result, bytes).await;
             }
-            Ok(Err(_)) => Err(SendError::Closed),
+            let lane = &self.control_tx;
+            lane.send(bytes).await.map_err(|_| SendError::Closed)?;
+            GAUGES
+                .control_lane_peak
+                .observe(fill_permille(lane.capacity(), lane.max_capacity()));
+            Ok(())
+        };
+
+        match tokio::time::timeout(self.send_chunk_timeout, queue).await {
+            Ok(queued) => queued,
             Err(_) => {
+                let lane_name = if bulk { "bulk" } else { "control" };
                 STATS.record(metric::PROTO_SEND_STALLS, lane_name, 1.0);
                 warn!(
                     timeout_secs = self.send_chunk_timeout.as_secs(),
@@ -718,13 +825,13 @@ impl<M: WireMessage> MsgWriter<M> {
 
 pub(crate) struct WriterLanes {
     control: mpsc::Receiver<Bytes>,
-    bulk: mpsc::Receiver<Bytes>,
+    bulk: BulkReceiver,
     control_open: bool,
     bulk_open: bool,
 }
 
 impl WriterLanes {
-    pub(crate) fn new(control: mpsc::Receiver<Bytes>, bulk: mpsc::Receiver<Bytes>) -> Self {
+    fn new(control: mpsc::Receiver<Bytes>, bulk: BulkReceiver) -> Self {
         Self {
             control,
             bulk,
@@ -752,7 +859,7 @@ impl WriterLanes {
             let (lane, woke) = tokio::select! {
                 biased;
                 m = self.control.recv(), if self.control_open => (Lane::Control, m),
-                m = self.bulk.recv(), if self.bulk_open => (Lane::Bulk, m),
+                m = self.bulk.recv(), if self.bulk_open => (Lane::Bulk, m.map(|frame| frame.bytes)),
             };
             match woke {
                 Some(bytes) => {
@@ -769,14 +876,14 @@ impl WriterLanes {
         if !self.is_open(lane) {
             return;
         }
-        let rx = match lane {
-            Lane::Control => &mut self.control,
-            Lane::Bulk => &mut self.bulk,
-        };
         let mut bytes: usize = batch.iter().map(Bytes::len).sum();
         let mut disconnected = false;
         while !batch_full(lane, batch.len(), bytes) {
-            match rx.try_recv() {
+            let next = match lane {
+                Lane::Control => self.control.try_recv(),
+                Lane::Bulk => self.bulk.try_recv().map(|frame| frame.bytes),
+            };
+            match next {
                 Ok(msg) => {
                     bytes += msg.len();
                     batch.push(msg);
@@ -920,11 +1027,11 @@ mod tests {
 
     #[tokio::test]
     async fn a_bulk_batch_stops_at_the_byte_cap() {
-        let (bulk_tx, bulk_rx) = mpsc::channel::<Bytes>(WRITER_QUEUE_DEPTH);
+        let (bulk_tx, bulk_rx) = BulkLaneSender::new();
         let (prio_tx, prio_rx) = mpsc::channel::<Bytes>(WRITER_QUEUE_DEPTH);
         let mut lanes = WriterLanes::new(prio_rx, bulk_rx);
         for _ in 0..8 {
-            bulk_tx.send(bulk(100 * 1024)).await.unwrap();
+            bulk_tx.send(None, false, bulk(100 * 1024)).await.unwrap();
         }
         prio_tx.send(Bytes::from_static(&[0xff])).await.unwrap();
 
@@ -952,11 +1059,17 @@ mod tests {
 
     #[tokio::test]
     async fn an_oversized_bulk_message_is_admitted_alone() {
-        let (bulk_tx, bulk_rx) = mpsc::channel::<Bytes>(WRITER_QUEUE_DEPTH);
+        let (bulk_tx, bulk_rx) = BulkLaneSender::new();
         let (_prio_tx, prio_rx) = mpsc::channel::<Bytes>(WRITER_QUEUE_DEPTH);
         let mut lanes = WriterLanes::new(prio_rx, bulk_rx);
-        bulk_tx.send(bulk(BULK_CHUNK_SIZE)).await.unwrap();
-        bulk_tx.send(bulk(BULK_CHUNK_SIZE)).await.unwrap();
+        bulk_tx
+            .send(None, false, bulk(BULK_CHUNK_SIZE))
+            .await
+            .unwrap();
+        bulk_tx
+            .send(None, false, bulk(BULK_CHUNK_SIZE))
+            .await
+            .unwrap();
 
         let mut batch = Vec::new();
         assert!(lanes.next_batch(&mut batch).await);
@@ -966,7 +1079,7 @@ mod tests {
     #[tokio::test]
     async fn a_control_batch_stops_at_the_byte_cap() {
         let (control_tx, control_rx) = mpsc::channel::<Bytes>(CONTROL_QUEUE_DEPTH);
-        let (_bulk_tx, bulk_rx) = mpsc::channel::<Bytes>(WRITER_QUEUE_DEPTH);
+        let (_bulk_tx, bulk_rx) = BulkLaneSender::new();
         let mut lanes = WriterLanes::new(control_rx, bulk_rx);
         for _ in 0..3 {
             control_tx
@@ -1147,12 +1260,15 @@ mod tests {
 
     #[tokio::test]
     async fn a_cache_reply_overtakes_nar_chunks_already_queued() {
-        let (bulk_tx, bulk_rx) = mpsc::channel::<Bytes>(WRITER_QUEUE_DEPTH);
+        let (bulk_tx, bulk_rx) = BulkLaneSender::new();
         let (prio_tx, prio_rx) = mpsc::channel::<Bytes>(WRITER_QUEUE_DEPTH);
         let mut lanes = WriterLanes::new(prio_rx, bulk_rx);
 
         for i in 0..8u8 {
-            bulk_tx.send(Bytes::from(vec![i])).await.unwrap();
+            bulk_tx
+                .send(None, false, Bytes::from(vec![i]))
+                .await
+                .unwrap();
         }
         prio_tx.send(Bytes::from_static(&[0xff])).await.unwrap();
 
@@ -1177,12 +1293,18 @@ mod tests {
 
     #[tokio::test]
     async fn bulk_still_drains_and_the_writer_stops_when_both_lanes_close() {
-        let (bulk_tx, bulk_rx) = mpsc::channel::<Bytes>(WRITER_QUEUE_DEPTH);
+        let (bulk_tx, bulk_rx) = BulkLaneSender::new();
         let (prio_tx, prio_rx) = mpsc::channel::<Bytes>(WRITER_QUEUE_DEPTH);
         let mut lanes = WriterLanes::new(prio_rx, bulk_rx);
 
-        bulk_tx.send(Bytes::from_static(&[1])).await.unwrap();
-        bulk_tx.send(Bytes::from_static(&[2])).await.unwrap();
+        bulk_tx
+            .send(None, false, Bytes::from_static(&[1]))
+            .await
+            .unwrap();
+        bulk_tx
+            .send(None, false, Bytes::from_static(&[2]))
+            .await
+            .unwrap();
         drop(bulk_tx);
         drop(prio_tx);
 
@@ -1202,7 +1324,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_writer_that_never_sent_anything_stops_cleanly() {
-        let (bulk_tx, bulk_rx) = mpsc::channel::<Bytes>(WRITER_QUEUE_DEPTH);
+        let (bulk_tx, bulk_rx) = BulkLaneSender::new();
         let (prio_tx, prio_rx) = mpsc::channel::<Bytes>(WRITER_QUEUE_DEPTH);
         let mut lanes = WriterLanes::new(prio_rx, bulk_rx);
         drop(bulk_tx);
@@ -1267,7 +1389,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn test_writer_task_ends_after_deadline_and_drops_queues_when_sink_never_accepts_frame() {
         let (control_tx, control_rx) = mpsc::channel::<Bytes>(CONTROL_QUEUE_DEPTH);
-        let (bulk_tx, bulk_rx) = mpsc::channel::<Bytes>(WRITER_QUEUE_DEPTH);
+        let (bulk_tx, bulk_rx) = BulkLaneSender::new();
         let never_accepts = Box::pin(futures::sink::unfold((), |(), _: Bytes| {
             std::future::pending::<Result<(), std::convert::Infallible>>()
         }));
@@ -1280,7 +1402,10 @@ mod tests {
             Some(accept_timeout),
         ));
         control_tx.send(Bytes::from_static(&[1])).await.unwrap();
-        bulk_tx.send(bulk(BULK_CHUNK_SIZE)).await.unwrap();
+        bulk_tx
+            .send(None, false, bulk(BULK_CHUNK_SIZE))
+            .await
+            .unwrap();
 
         assert!(
             tokio::time::timeout(accept_timeout * 2, writer_task.join_next())
@@ -1289,7 +1414,8 @@ mod tests {
             "Each writer task can exit at the deadline when no frames reach the peer."
         );
         assert!(
-            control_tx.is_closed() && bulk_tx.is_closed(),
+            control_tx.is_closed()
+                && bulk_tx.send(None, false, bulk(1)).await == Err(SendError::Closed),
             "The writer task ended and dropped both queues. The session can then detect that the writer has exited."
         );
     }
@@ -1297,7 +1423,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn slow_sink_within_deadline_receives_every_frame_including_2_mib_frame() {
         let (control_tx, control_rx) = mpsc::channel::<Bytes>(CONTROL_QUEUE_DEPTH);
-        let (bulk_tx, bulk_rx) = mpsc::channel::<Bytes>(WRITER_QUEUE_DEPTH);
+        let (bulk_tx, bulk_rx) = BulkLaneSender::new();
         let accept_timeout = Duration::from_secs(30);
         let received = Arc::new(std::sync::Mutex::new(Vec::new()));
         let slow_sink = Box::pin(futures::sink::unfold(
@@ -1311,7 +1437,10 @@ mod tests {
         ));
         control_tx.send(bulk(4 * BULK_CHUNK_SIZE)).await.unwrap();
         for _ in 0..3 {
-            bulk_tx.send(bulk(BULK_CHUNK_SIZE)).await.unwrap();
+            bulk_tx
+                .send(None, false, bulk(BULK_CHUNK_SIZE))
+                .await
+                .unwrap();
         }
         drop((control_tx, bulk_tx));
 
@@ -1347,15 +1476,15 @@ mod writer_tests {
     use tokio::sync::{Semaphore, mpsc};
     use tokio::task::JoinSet;
 
-    fn unwired_writer(
-        capacity: usize,
+    fn unwired_writer<M>(
+        control_capacity: usize,
         timeout: Duration,
-    ) -> (ProtoWriter, mpsc::Receiver<Bytes>, mpsc::Receiver<Bytes>) {
-        let (tx, bulk_rx) = mpsc::channel::<Bytes>(capacity);
-        let (control_tx, control_rx) = mpsc::channel::<Bytes>(capacity);
+    ) -> (MsgWriter<M>, mpsc::Receiver<Bytes>, BulkReceiver) {
+        let (bulk_tx, bulk_rx) = BulkLaneSender::new();
+        let (control_tx, control_rx) = mpsc::channel::<Bytes>(control_capacity);
         (
-            ProtoWriter {
-                tx,
+            MsgWriter {
+                bulk_tx: Some(bulk_tx),
                 control_tx,
                 send_chunk_timeout: timeout,
                 version: *PROTO_VERSIONS.end(),
@@ -1388,8 +1517,8 @@ mod writer_tests {
 
     #[tokio::test]
     async fn a_queued_bulk_message_raises_the_lane_peak() {
-        let (writer, _rx) = MsgWriter::<ServerMessage>::spy(Duration::from_secs(1));
-        for _ in 0..32 {
+        let (writer, _control_rx, _bulk_rx) = unwired_writer(1, Duration::from_secs(1));
+        for _ in 0..WRITER_QUEUE_DEPTH / 2 {
             writer.send_msg(&bulk_message()).await.expect("send");
         }
 
@@ -1436,6 +1565,140 @@ mod writer_tests {
         assert!(control_rx.try_recv().is_ok());
     }
 
+    fn job_completed(job_id: &str) -> ClientMessage {
+        ClientMessage::JobCompleted {
+            job_id: job_id.into(),
+            assignment_id: "a".into(),
+            spans: Vec::new(),
+            elapsed_ms: 0,
+            sent_result_count: None,
+        }
+    }
+
+    fn eval_result(job_id: &str) -> ClientMessage {
+        ClientMessage::JobUpdate {
+            job_id: job_id.into(),
+            assignment_id: "a".into(),
+            update: crate::types::JobUpdateKind::EvalResult {
+                derivations: Vec::new(),
+                warnings: Vec::new(),
+                errors: Vec::new(),
+            },
+        }
+    }
+
+    fn log_line(job_id: &str, line: &'static str) -> ClientMessage {
+        ClientMessage::LogChunk {
+            job_id: job_id.into(),
+            data: Bytes::from_static(line.as_bytes()),
+        }
+    }
+
+    fn upload_request(job_id: &str, request_id: u64) -> ClientMessage {
+        ClientMessage::UploadRequest {
+            job_id: job_id.into(),
+            request_id,
+            object: crate::types::UploadObject::Nar {
+                store_path: "/nix/store/aaa-foo".into(),
+            },
+            size: 1,
+        }
+    }
+
+    fn upload_chunk(request_id: u64, offset: u64) -> ClientMessage {
+        ClientMessage::UploadChunk {
+            request_id,
+            data: Bytes::from_static(&[1]),
+            offset,
+            is_final: false,
+        }
+    }
+
+    async fn written_order(sent: &[ClientMessage]) -> Vec<ClientMessage> {
+        let (writer, control_rx, bulk_rx) =
+            unwired_writer(WRITER_QUEUE_DEPTH, Duration::from_secs(5));
+        for msg in sent {
+            writer.send_msg(msg).await.expect("the queue has room");
+        }
+        drop(writer);
+
+        let mut lanes = WriterLanes::new(control_rx, bulk_rx);
+        let (mut written, mut batch) = (Vec::new(), Vec::new());
+        while lanes.next_batch(&mut batch).await {
+            written.extend(batch.drain(..).map(|bytes| {
+                codec::from_bytes::<ClientMessage>(bytes, *PROTO_VERSIONS.end()).expect("decodes")
+            }));
+        }
+        written
+    }
+
+    #[tokio::test]
+    async fn job_results_overtake_logs_and_uploads_of_another_job() {
+        let sent = [
+            upload_request("noisy", 1),
+            log_line("noisy", "one"),
+            upload_chunk(1, 0),
+            log_line("noisy", "two"),
+            eval_result("eval"),
+            job_completed("fast"),
+        ];
+
+        assert_eq!(
+            written_order(&sent).await,
+            [
+                upload_request("noisy", 1),
+                eval_result("eval"),
+                job_completed("fast"),
+                log_line("noisy", "one"),
+                upload_chunk(1, 0),
+                log_line("noisy", "two"),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_completed_job_stays_behind_its_own_logs_and_uploads() {
+        let sent = [
+            upload_request("noisy", 1),
+            upload_request("own", 2),
+            log_line("noisy", "one"),
+            log_line("own", "first"),
+            upload_chunk(1, 0),
+            upload_chunk(2, 0),
+            log_line("own", "last"),
+            job_completed("own"),
+            log_line("noisy", "two"),
+        ];
+
+        assert_eq!(
+            written_order(&sent).await[2..],
+            [
+                log_line("own", "first"),
+                upload_chunk(2, 0),
+                log_line("own", "last"),
+                job_completed("own"),
+                log_line("noisy", "one"),
+                upload_chunk(1, 0),
+                log_line("noisy", "two"),
+            ]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_queue_full_of_logs_accepts_the_completion_of_another_job() {
+        let (writer, _control_rx, _bulk_rx) =
+            unwired_writer(WRITER_QUEUE_DEPTH, Duration::from_secs(5));
+        for _ in 0..WRITER_QUEUE_DEPTH {
+            writer.send_msg(&log_line("noisy", "x")).await.unwrap();
+        }
+
+        assert_eq!(
+            writer.send_msg(&log_line("noisy", "x")).await,
+            Err(SendError::Stalled)
+        );
+        assert_eq!(writer.send_msg(&job_completed("fast")).await, Ok(()));
+    }
+
     #[tokio::test]
     async fn send_msg_succeeds_when_queue_has_room() {
         let (writer, mut control_rx, _bulk_rx) = unwired_writer(2, Duration::from_secs(5));
@@ -1468,15 +1731,20 @@ mod writer_tests {
     #[tokio::test]
     async fn an_attached_value_does_not_change_the_sent_bytes() {
         let (writer, mut control_rx, mut bulk_rx) = unwired_writer(2, Duration::from_secs(5));
-        for (msg, rx) in [
-            (control_message_at_least_bytes(8), &mut control_rx),
-            (bulk_message(), &mut bulk_rx),
-        ] {
+        for msg in [control_message_at_least_bytes(8), bulk_message()] {
             writer.send_msg(&msg).await.unwrap();
             let frame = writer.encode(&msg).unwrap();
             writer.send_encoded(frame.attach([1u8; 4])).await.unwrap();
-            assert_eq!(rx.try_recv().unwrap(), rx.try_recv().unwrap());
         }
+
+        assert_eq!(
+            control_rx.try_recv().unwrap(),
+            control_rx.try_recv().unwrap()
+        );
+        assert_eq!(
+            bulk_rx.try_recv().unwrap().bytes,
+            bulk_rx.try_recv().unwrap().bytes
+        );
     }
 
     #[tokio::test(start_paused = true)]

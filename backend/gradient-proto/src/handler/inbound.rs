@@ -733,7 +733,7 @@ impl<'a> InboundContext<'a> {
             } => {
                 let report = ReportedTimeline::received(spans, elapsed_ms);
                 self.forget_uploads(&job_id, uploads).await;
-                let logs_flushed = self.logs.finished(self.log_target(&job_id)).await;
+                let logs_flushed = self.logs.finished(self.log_target(&job_id));
                 let assignment_id = match self.owned(&job_id, &assignment_id).await {
                     Ok(Some(assignment_id)) => assignment_id,
                     Ok(None) => return true,
@@ -798,7 +798,7 @@ impl<'a> InboundContext<'a> {
             } => {
                 let report = ReportedTimeline::received(spans, elapsed_ms);
                 self.forget_uploads(&job_id, uploads).await;
-                let logs_flushed = self.logs.finished(self.log_target(&job_id)).await;
+                let logs_flushed = self.logs.finished(self.log_target(&job_id));
                 let assignment_id = match self.owned(&job_id, &assignment_id).await {
                     Ok(Some(assignment_id)) => assignment_id,
                     Ok(None) => return true,
@@ -1322,11 +1322,14 @@ impl<'a> InboundContext<'a> {
     }
 
     async fn on_job_update(&self, job_id: String, update: JobUpdateKind) {
-        let starts_build = matches!(update, JobUpdateKind::Building { .. });
+        let started_build_log = match update {
+            JobUpdateKind::Building { .. } => self.log_target(&job_id),
+            _ => None,
+        };
         let event = JobEvent::Update { job_id, update };
-        if starts_build {
+        if let Some(target) = started_build_log {
             let applied = self.job_events.push_awaited(event).await;
-            self.logs.after(applied).await;
+            self.logs.after(target, applied);
         } else {
             self.job_events.push(event).await;
         }
@@ -1765,7 +1768,7 @@ impl<'a> InboundContext<'a> {
             debug!(peer_id = %self.peer_id, %job_id, "log chunk dropped: no build or exec job this session runs");
             return;
         };
-        self.logs.append(target, data.to_vec()).await;
+        self.logs.append(target, job_id, data.to_vec()).await;
     }
 
     fn on_build_progress(&self, job_id: &str, build_id: &str, progress: BuildProgress) {
@@ -4008,7 +4011,11 @@ mod running_jobs_tests {
         assert!(ctx.handle(chunk, uploads).await);
 
         assert_eq!(session.active.build(&key), Some(shared_build));
-        let _ = session.logs.finished(None).await.await;
+        session
+            .logs
+            .finished(Some(LogTarget::Build(shared_build)))
+            .await
+            .unwrap();
         assert_eq!(
             *written.lock(),
             vec![(LogTarget::Build(shared_build), b"line".to_vec())]
@@ -4231,6 +4238,134 @@ mod exec_report_tests {
             elapsed_ms: 1,
             sent_result_count: None,
         }
+    }
+
+    #[derive(Clone)]
+    struct FlushedCompletions(Reports);
+
+    impl ApplyJobEvent for FlushedCompletions {
+        async fn apply(&self, event: JobEvent) {
+            if let JobEvent::Completed {
+                job_id,
+                logs_flushed,
+                ..
+            } = event
+            {
+                let _ = logs_flushed.await;
+                self.0.lock().push(job_id);
+            }
+        }
+    }
+
+    fn worker_metrics() -> ClientMessage {
+        ClientMessage::WorkerMetrics {
+            cpu_usage_pct: 1.0,
+            ram_free_mb: 1,
+            disk_speed_mbps: None,
+            upload_speed_mbps: None,
+            download_speed_mbps: None,
+            build_peak_ram_mb: None,
+            lifetime_left_secs: None,
+            exec: None,
+            running_build_cpu_ram_samples: None,
+            disk_space: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_full_log_lane_keeps_the_session_handling_control_messages_and_loses_no_line() {
+        const LINES: usize = 3000;
+        const IN_TIME: Duration = Duration::from_secs(20);
+        let state = test_state(empty_db());
+        let (mut session, _sent, _admitted) = TestSession::new(&state).await;
+        let [noisy, fast] = [(); 2].map(|()| {
+            let pending = pending_exec(ExecJobAttemptId::now_v7());
+            Reattached::single(pending.job_key(), DispatchedJobId::now_v7(), pending)
+        });
+        move_dispatch_to_session(&session.scheduler, &fast).await;
+        for node in [&noisy, &fast] {
+            session.active.insert(
+                node.job_id.clone(),
+                ActiveJob {
+                    assignment_id: node.assignment_id,
+                    pending: node.job.clone(),
+                    cluster: None,
+                    input_closure_set: Default::default(),
+                    drv_probe_words: Vec::new(),
+                    cache_full_refusal: false,
+                },
+            );
+        }
+        let written = Arc::new(gradient_util::sync::Mutex::new(Vec::new()));
+        let storage_slots = Arc::new(Semaphore::new(0));
+        session.logs = LogLane::spawn(&state.shutdown, {
+            let (written, storage_slots) = (Arc::clone(&written), Arc::clone(&storage_slots));
+            move |target, data| {
+                let (written, storage_slots) = (Arc::clone(&written), Arc::clone(&storage_slots));
+                async move {
+                    storage_slots.acquire().await.unwrap().forget();
+                    written
+                        .lock()
+                        .push((target, String::from_utf8(data).unwrap()));
+                }
+            }
+        });
+        let reports = Reports::default();
+        session.job_events = JobEvents::spawn(
+            &state.shutdown,
+            "w1",
+            FlushedCompletions(Arc::clone(&reports)),
+        );
+        let targets = [&noisy, &fast]
+            .map(|node| LogTarget::ExecAttempt(session.active.exec_attempt(&node.job_id).unwrap()));
+        let line = |node: &Reattached, text: String| ClientMessage::LogChunk {
+            job_id: node.job_id.clone(),
+            data: text.into_bytes().into(),
+        };
+
+        let (mut ctx, uploads) = session.split();
+        tokio::time::timeout(IN_TIME, async {
+            for i in 0..LINES {
+                assert!(ctx.handle(line(&noisy, i.to_string()), uploads).await);
+            }
+            assert!(ctx.handle(worker_metrics(), uploads).await);
+            assert!(ctx.handle(line(&fast, "last".into()), uploads).await);
+            assert!(ctx.handle(completed(&fast), uploads).await);
+        })
+        .await
+        .expect("a full log lane stops no message of the session");
+
+        storage_slots.add_permits(2);
+        tokio::time::timeout(IN_TIME, async {
+            while reports.lock().is_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("a completion waits only for the log of its own job");
+        assert_eq!(*reports.lock(), vec![fast.job_id.clone()]);
+
+        storage_slots.add_permits(LINES);
+        tokio::time::timeout(IN_TIME, async {
+            while written.lock().len() <= LINES {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("every line is written");
+        let written = written.lock().clone();
+        let lines_of = |target| {
+            written
+                .iter()
+                .filter(|(of, _)| *of == target)
+                .map(|(_, text)| text.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            lines_of(targets[0]),
+            (0..LINES).map(|i| i.to_string()).collect::<Vec<_>>()
+        );
+        assert_eq!(lines_of(targets[1]), vec!["last".to_owned()]);
     }
 
     #[tokio::test]

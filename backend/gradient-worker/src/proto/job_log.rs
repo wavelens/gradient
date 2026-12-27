@@ -8,7 +8,7 @@ use std::future::Future;
 use std::io::SeekFrom;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -52,6 +52,7 @@ struct Inner {
     cap: u64,
     state: Mutex<State>,
     drained: watch::Sender<bool>,
+    hold_requested: AtomicBool,
 }
 
 #[derive(Default)]
@@ -127,6 +128,7 @@ impl JobLog {
                 cap,
                 state: Mutex::new(state),
                 drained: watch::Sender::new(drained),
+                hold_requested: AtomicBool::new(false),
             }),
         }
     }
@@ -182,6 +184,18 @@ impl JobLog {
         self.send_batch(writer, &mut state).await;
     }
 
+    pub fn hold_log(&self) {
+        self.inner.hold_requested.store(true, Ordering::SeqCst);
+    }
+
+    pub fn release_hold(&self) {
+        self.inner.hold_requested.store(false, Ordering::SeqCst);
+    }
+
+    fn is_held(&self) -> bool {
+        self.inner.hold_requested.load(Ordering::SeqCst)
+    }
+
     async fn add_to_batch(&self, writer: &impl LogChunkSender, data: &[u8], counted: bool) {
         let mut state = self.inner.state.lock().await;
         let opens_batch = state.batch.is_empty();
@@ -222,7 +236,7 @@ impl JobLog {
 
     async fn deliver(&self, writer: &impl LogChunkSender, state: &mut State, data: Bytes) {
         if !state.buffering {
-            if writer.send_now(self.chunk(data.clone())).await.is_ok() {
+            if !self.is_held() && writer.send_now(self.chunk(data.clone())).await.is_ok() {
                 return;
             }
             state.buffering = true;
@@ -261,6 +275,9 @@ impl JobLog {
                 };
                 self.inner.drained.send_replace(true);
                 continue;
+            }
+            if self.is_held() {
+                return Ok(());
             }
             let len = REPLAY_CHUNK_BYTES.min(state.file_len - state.offset);
             match self.read_at(state.offset, len).await {
@@ -349,7 +366,7 @@ impl JobLog {
         };
         let dropped = carried + unsent_log_bytes(state) - cap;
         let marker = format!(
-            "\n[gradient] {dropped} bytes of log dropped while the server was unreachable\n"
+            "\n[gradient] {dropped} bytes of log dropped while the server accepted no log\n"
         );
 
         let rewritten = self.inner.log.with_extension("log.tmp");
@@ -550,6 +567,34 @@ mod tests {
         assert_eq!(attached.received(), b"ab");
         assert!(!dir.path().join("build_x.log").exists());
         assert!(!dir.path().join("build_x.offset").exists());
+    }
+
+    #[tokio::test]
+    async fn a_held_log_waits_on_disk_and_goes_out_in_order_once_released() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = JobLog::open(dir.path(), "build:x", JOB_LOG_BUFFER_CAP);
+        let attached = Recorder::attached();
+        log.send(&attached, b"a".to_vec()).await;
+        log.flush(&attached).await;
+
+        log.hold_log();
+        log.send(&attached, b"b".to_vec()).await;
+        log.flush(&attached).await;
+        log.replay(&attached).await.unwrap();
+        assert_eq!(attached.received(), b"a");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), log.drained())
+                .await
+                .is_err(),
+            "the job end waits for the held lines of its own log"
+        );
+
+        log.release_hold();
+        log.send(&attached, b"c".to_vec()).await;
+        log.flush(&attached).await;
+        log.replay(&attached).await.unwrap();
+        log.drained().await;
+        assert_eq!(attached.received(), b"abc");
     }
 
     #[cfg(feature = "exec")]

@@ -151,7 +151,7 @@ Running builds and evaluations survive a lost connection and a server restart. Q
 | Side | Behavior |
 |---|---|
 | Worker | Keeps its running jobs. Reconnects with backoff that starts at 1 s, doubles each try, and caps at 60 s |
-| Worker | Appends `LogChunk` payloads to `/var/lib/gradient-worker/job-logs/` while detached. At most 1 GiB of unsent log per job. Older bytes give way to one `bytes of log dropped` marker line |
+| Worker | Appends `LogChunk` payloads to `/var/lib/gradient-worker/job-logs/` while detached or paused by `SetJobLogPaused`. At most 1 GiB of unsent log per job. Older bytes give way to one `bytes of log dropped` marker line |
 | Worker | Queues every other job report in memory. Only the newest `BuildProgress` or `EvalProgress` of a job stays in the queue |
 | Worker | Queues again every `JobCompleted` and `JobFailed` sent during the lost session. A dead socket can swallow them unnoticed. An `AbortJob` or a new assignment of the job drops the copy |
 | Worker | Performs a full handshake, then sends `RunningJobs` with the assignment of each running job, an empty list included |
@@ -232,5 +232,8 @@ A read-only session for one cache is available through the `/cache/{cache}/proto
 - The code in `session/frame.rs` can split each socket into a typed reader and a writer. The writer can hold a control lane and a bulk lane.
 - Control frames go first. A bulk batch can hold no more than 256 KiB.
 - A full bulk queue can never block control replies.
+- Job results (`JobCompleted`, `JobFailed`, `EvalResult`, `ImportRequest`) go ahead of the logs and uploads of other jobs in the bulk lane. They stay behind the earlier logs and uploads of their own job.
+- Job results have their own slots in the bulk lane. A lane full of logs can still accept them.
+- Slow log storage can not hold back other messages. The server can pause the log of a job at 512 KiB of waiting lines and continue it at 256 KiB. Workers below protocol 80 know no pause. The server can stop reading their session at 64 MiB of waiting logs until storage has caught up.
 - Chunk payloads (`NarPush`, `UploadChunk`, `EvalCacheChunk`, `LogChunk`) arrive at the handler as slices of the frame, without a copy.
 - The `client::dial` function can disable Nagle's algorithm on every socket. Small control frames go out without waiting for a delayed ACK.

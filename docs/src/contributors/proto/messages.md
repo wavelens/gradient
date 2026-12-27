@@ -5,7 +5,7 @@ SPDX-License-Identifier: AGPL-3.0-only
 
 # Messages
 
-The message definitions live in `backend/gradient-wire/src/messages` and cover everything sent over `/proto`. All identifiers such as `job_id`, `assignment_id` and peer IDs travel as strings. **Bulk** messages carry payload chunks and use the bulk lane. Every other message uses the control lane.
+The message definitions live in `backend/gradient-wire/src/messages` and cover everything sent over `/proto`. All identifiers such as `job_id`, `assignment_id` and peer IDs travel as strings. **Bulk** messages carry payload chunks or job results and use the bulk lane. Every other message uses the control lane.
 
 ## Server -> Worker
 
@@ -51,6 +51,7 @@ The message definitions live in `backend/gradient-wire/src/messages` and cover e
 | `GuestChannelTotalOutputBytesRead` | Total output bytes a client has read from a guest channel. The guest can send up to `max_unread_output_bytes` beyond that (since 60). | `channel_id`, `total` |
 | `WorkerDecision` | Server response for each worker the proxy listed, either accepted or refused with a reason (since 79). Accepted workers can obtain a requested single-use sign-in token, except in sessions that the server opened to the proxy. | `answers` |
 | `QueuedAndRunningWork` | Totals of the queued work per architecture and of the running work per worker ID, sent to a proxy (since 79) | `queued`, `running` |
+| `SetJobLogPaused` | Pause or resume the log of one job (since 80). The worker can store paused log lines on disk and send them in order after the end of the pause. | `job_id`, `hold_logs_back` |
 
 ## Worker -> Server
 
@@ -68,9 +69,9 @@ The message definitions live in `backend/gradient-wire/src/messages` and cover e
 | `JobLimit` | Set how many jobs of this kind the worker can receive concurrently (since 75). | `kind`, `limit` |
 | `AssignJobResponse` | Accepts or declines an `AssignJob` | `job_id`, `accepted`, `reason`, `job_limit_exceeded` (since 75) |
 | `ClusterSignal` | Sends a control message to a single member (`to` set) or to all other members (`to` unset) of a started attempt | `attempt`, `to`, `payload` |
-| `JobUpdate` | Report the progress of a job. `EvalResult` can ride the bulk lane and process derivations in batches up to `worker.eval.chunkBytes` (default 512 KiB). All other variants go on the control lane. | `job_id`, `assignment_id`, `update` |
-| `JobCompleted` | Marks a job done and carries the phase timeline | `job_id`, `assignment_id`, `spans`, `sent_result_count` (number of `EvalResult` updates of an evaluation, `None` for older workers and other jobs) |
-| `JobFailed` | Marks a job failed and carries the metrics of the failed build | `job_id`, `assignment_id`, `error`, `kind`, `missing_paths`, `spans`, `metrics` |
+| `JobUpdate` | Report job progress. `EvalResult` can use the bulk lane at the same point as `JobCompleted`, with batches up to `worker.eval.chunkBytes` (default 512 KiB). All other variants use the control lane. | `job_id`, `assignment_id`, `update` |
+| `JobCompleted` (bulk) | Mark the job complete. Carry the phase timeline. Use the bulk lane after logs and uploads of this job and before logs and uploads of all other jobs. | `job_id`, `assignment_id`, `spans`, `sent_result_count` (number of `EvalResult` updates of an evaluation, `None` for older workers and other jobs) |
+| `JobFailed` (bulk) | Mark a job failed and carry the metrics of the failed build. Same place in the bulk lane as `JobCompleted` | `job_id`, `assignment_id`, `error`, `kind`, `missing_paths`, `spans`, `metrics` |
 | `BuildProgress` | Reports bytes and paths for a build's prefetch, download or upload | `job_id`, `assignment_id`, `build_id`, `phase`, `bytes_done`, `bytes_total`, `paths_done`, `paths_total` |
 | `EvalProgress` | Reports flake input downloads or live thunks of an eval job, at most once per second | `job_id`, `assignment_id`, `progress` |
 | `Draining` | Tells the server the worker will stop. No further job assignments | - |
@@ -87,7 +88,7 @@ The message definitions live in `backend/gradient-wire/src/messages` and cover e
 | `UploadFinished` | Marks an upload done and carries NAR metadata | `request_id`, `metadata` |
 | `UploadCancel` | Cancels an upload in progress | `request_id` |
 | `UploadOutputs` (bulk) | Upload compressed output NARs in one message. Each NAR: 1 MiB limit. Whole message: 4 MiB limit (since 75). | `job_id`, `request_id`, `nars` |
-| `ImportRequest` (bulk) | Tell the server to build the listed derivations now for the evaluation. Uses the bulk lane, a FIFO send queue. Reaches the server only after the earlier `EvalResult` batch that reported the same derivations. Sent again with the same `request_id` after 5 minutes without a reply | `job_id`, `request_id`, `drv_paths` |
+| `ImportRequest` (bulk) | Tell the server to build the listed derivations now for the evaluation. Uses the bulk lane. Reaches the server only after the earlier `EvalResult` batch that reported the same derivations. Sent again with the same `request_id` after 5 minutes without a reply | `job_id`, `request_id`, `drv_paths` |
 | `InputRequest` | Asks for an input missing from the store and the cache, because the evaluation needs the input | `job_id`, `request_id`, `request` |
 | `InputFetchProgress` | Reports download bytes of a `FetchInput` | `fetch_id`, `bytes_done`, `bytes_total` |
 | `InputFetched` | Reply to `FetchInput` after the push: the fetch answer or the download error. `Unplaced` answers return the fetch to the server for another worker | `fetch_id`, `outcome` |

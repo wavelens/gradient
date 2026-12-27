@@ -322,7 +322,7 @@ impl Actor for SessionActor {
             job_events.unapplied_report_count_receiver(),
         );
 
-        let logs = LogLane::to_storage(&handles.db);
+        let logs = LogLane::to_storage(&handles.db, &writer);
         let proxy_session_lists = registration.connection.manages_workers.then(|| {
             ProxySessionLists::new(
                 handles.db.worker_db.clone(),

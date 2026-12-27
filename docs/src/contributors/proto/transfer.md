@@ -91,6 +91,7 @@ Before any build work starts, workers fetch all inputs that the local store does
 - Workers stream build output over the bulk lane as `LogChunk { job_id, data }` messages with no acknowledgement.
 - The server can append every chunk to the open attempt of the job's build.
 - Chunks for evaluations or finished attempts get dropped by the server.
+- The server can pause one job's log with `SetJobLogPaused` while storage cannot keep up. The worker can write that paused log to disk, up to 1 GiB per job. That log can go out later, in order. The worker can report a job as complete only once the full log has left the disk.
 - Workers cap each build's log at `worker.log.burstBytesPerMin` (32 MiB) and `worker.log.sustainedBytesPerHour` (512 MiB).
 - The worker can pause forwarding and add a pause note past either limit. The worker can resume after both limits have headroom again and add a note with the number of skipped lines.
 - A build already in the store can forward its stored Nix log with `worker.log.fetchFromStore` (on by default).
