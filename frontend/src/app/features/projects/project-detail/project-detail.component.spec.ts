@@ -251,12 +251,17 @@ describe('ProjectDetailComponent connect repository', () => {
     expect(root.querySelector('[data-testid="add-repository-more-options"]')?.getAttribute('href')).toBe('/project/acme/connect?repository=');
   });
 
-  it('offers no Connect repository once a task builds a repository', async () => {
+  it.each<{ viewer: string; access: Partial<ProjectResponse>; hrefs: string[] }>([
+    { viewer: 'an admin', access: { role: 'Admin', permissions: EVERY_PERMISSION }, hrefs: ['/project/acme/connect'] },
+    { viewer: 'a view-only member', access: { role: 'View', permissions: ['viewProject'] }, hrefs: [] },
+    { viewer: 'an admin of a managed project', access: { role: 'Admin', permissions: EVERY_PERMISSION, managed: true }, hrefs: [] },
+  ])('shows $viewer the Create task links $hrefs once the project has tasks', async ({ access, hrefs }) => {
     const task = { id: 'web', name: 'web', display_name: 'Web', description: '', active: true, recent_evaluations: [] };
-    const { root, fixture } = render(true, () => of({ items: [task], total: 1, page: 1 }));
+    const { root, fixture } = render(true, () => of({ items: [task], total: 1, page: 1 }), access);
     await fixture.whenStable();
     fixture.detectChanges();
-    expect(root.textContent).not.toContain('Connect repository');
+    const createTaskLinks = Array.from(root.querySelectorAll('[slot="actions"] a')).filter((a) => a.textContent?.includes('Create task'));
+    expect(createTaskLinks.map((a) => a.getAttribute('href'))).toEqual(hrefs);
     expect(root.querySelector('app-add-repository')).toBeNull();
   });
 
