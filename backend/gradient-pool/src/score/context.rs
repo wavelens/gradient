@@ -5,11 +5,12 @@
  */
 
 use std::collections::HashMap;
+use std::num::NonZeroUsize;
 
 use gradient_wire::types::{BuildSpecKind, ComputeStep, ResourceUsageSegment};
 
 use crate::estimate::BuildEstimate;
-use crate::score::weights::{CHAIN_FULL_POINTS_SECONDS, CHAIN_STEP_SHARE};
+use crate::score::weights::{CHAIN_FULL_POINTS_SECONDS, CHAIN_STEP_SHARE, UPLOAD_TIME_MARGIN_SECS};
 use crate::worker_caps::WorkerNeeds;
 
 /// `None` is marking a window without samples. A measured zero is honored instead of being replaced
@@ -51,8 +52,12 @@ impl InstanceContext {
         )
     }
 
-    pub fn upload_storage_secs(&self, compressed_bytes: u64) -> f64 {
-        storage_secs(compressed_bytes as f64, self.storage_upload_rate_mbps)
+    pub fn upload_storage_secs<'a>(
+        &self,
+        uploads: impl IntoIterator<Item = &'a ExpectedUpload>,
+    ) -> f64 {
+        let compressed_bytes = uploads.into_iter().map(|u| u.compressed_bytes as f64).sum();
+        storage_secs(compressed_bytes, self.storage_upload_rate_mbps)
     }
 
     #[expect(
@@ -109,27 +114,26 @@ pub struct WorkerTransferCosts {
 pub struct ExpectedUpload {
     pub starts_in_secs: f64,
     pub compressed_bytes: u64,
+    pub is_chain_step: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct StorageBacklog {
     pub download_secs: f64,
     pub upload_secs: f64,
+    pub expected_downloads: u32,
     #[serde(skip)]
     pub expected_uploads: Vec<ExpectedUpload>,
 }
 
 impl StorageBacklog {
-    pub fn upload_bytes_starting_near(&self, starts_in_secs: f64, window_secs: f64) -> u64 {
+    pub fn uploads_starting_near(&self, starts_in_secs: f64) -> &[ExpectedUpload] {
         let uploads = &self.expected_uploads;
-        let first = uploads.partition_point(|u| u.starts_in_secs < starts_in_secs - window_secs);
-        let end = uploads.partition_point(|u| u.starts_in_secs <= starts_in_secs + window_secs);
-        uploads
-            .get(first..end)
-            .unwrap_or_default()
-            .iter()
-            .map(|u| u.compressed_bytes)
-            .fold(0, u64::saturating_add)
+        let first = uploads
+            .partition_point(|u| u.starts_in_secs < starts_in_secs - UPLOAD_TIME_MARGIN_SECS);
+        let end = uploads
+            .partition_point(|u| u.starts_in_secs <= starts_in_secs + UPLOAD_TIME_MARGIN_SECS);
+        uploads.get(first..end).unwrap_or_default()
     }
 }
 
@@ -153,9 +157,8 @@ pub struct InstanceContext {
     pub total_workers: u32,
     pub idle_workers: u32,
     pub cpu_core_score_mean: Option<f64>,
-    pub downloads_in_flight: u32,
-    pub uploads_in_flight: u32,
-    pub concurrent_upload_window_secs: u64,
+    pub upload_concurrency: Option<NonZeroUsize>,
+    pub max_concurrent_nar_downloads: Option<NonZeroUsize>,
     pub storage_backlog: StorageBacklog,
     pub compression_ratio: Option<f64>,
     pub storage_download_rate_mbps: Option<f64>,

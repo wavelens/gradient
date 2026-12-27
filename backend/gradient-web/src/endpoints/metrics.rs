@@ -147,7 +147,7 @@ pub(crate) fn render(obs: &Observations) -> String {
 
     let held = IntGauge::new(
         "gradient_builds_held_by_transfer_limit",
-        "Builds not started in the latest build assignment because due transfers lowered their score below 0.",
+        "Builds not started in the latest build assignment solely because of other large transfers.",
     )
     .expect("metric");
 

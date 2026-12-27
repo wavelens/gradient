@@ -30,7 +30,6 @@ fn four_builds() -> Shape {
 
 fn storage_of_one_mb_per_sec() -> InstanceContext {
     InstanceContext {
-        concurrent_upload_window_secs: 120,
         compression_ratio: Some(1.0),
         storage_upload_rate_mbps: Some(8.0),
         storage_download_rate_mbps: Some(8.0),

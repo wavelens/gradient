@@ -201,6 +201,7 @@ pub struct WorkerContext<'a> {
     pub worker_id: Option<&'a str>,
     pub exec: Option<&'a gradient_wire::types::ExecInventory>,
     pub rejected_job_ids: Option<&'a std::collections::HashSet<String>>,
+    pub waiting_build_id: Option<&'a str>,
     pub running_build_phases: &'a [BuildResourceTimeline],
 }
 

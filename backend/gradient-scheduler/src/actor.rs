@@ -2162,18 +2162,9 @@ impl SchedulerCore {
     }
 
     fn refresh_instance_context(&self, instance: &mut InstanceContext) {
-        instance.downloads_in_flight = self.transfers.downloads;
-        instance.uploads_in_flight = self.transfers.uploads;
         let mut backlog = std::mem::take(&mut instance.storage_backlog);
-        if instance.concurrent_upload_window_secs == 0 {
-            return;
-        }
-        self.transfers.fill_backlog(
-            &mut backlog,
-            Instant::now(),
-            Duration::from_secs(instance.concurrent_upload_window_secs),
-            instance,
-        );
+        self.transfers
+            .fill_backlog(&mut backlog, Instant::now(), instance);
         instance.storage_backlog = backlog;
     }
 
@@ -2181,6 +2172,7 @@ impl SchedulerCore {
         let job = self.tracker.active_build_job(job_id)?;
         Some(BuildTransfer {
             substitute: job.substitute,
+            is_chain_step: job.chain.is_chain_step,
             missing_nar_size: self.tracker.active_job_missing_nar_size(job_id),
             expected_upload_bytes: self
                 .latest_instance_snapshot
@@ -3568,6 +3560,7 @@ mod tests {
     use super::*;
     use crate::cases::count_of;
     use crate::test_jobs::{build_job, port};
+    use std::num::NonZeroUsize;
 
     #[test]
     fn only_a_known_build_duration_gives_an_expected_end() {
@@ -4196,14 +4189,15 @@ mod tests {
 
     const MB: u64 = 1_000_000;
 
-    fn storage_of(mb_per_sec: f64, window_secs: u64) -> InstanceContext {
+    fn storage_of(mb_per_sec: f64) -> InstanceContext {
         let rate = Some(mb_per_sec * 8.0);
         InstanceContext {
             wait_secs: gradient_pool::score::Windowed {
                 w1h: Some(1.0),
                 ..Default::default()
             },
-            concurrent_upload_window_secs: window_secs,
+            upload_concurrency: NonZeroUsize::new(8),
+            max_concurrent_nar_downloads: NonZeroUsize::new(64),
             compression_ratio: Some(1.0),
             storage_upload_rate_mbps: rate,
             storage_download_rate_mbps: rate,
@@ -4235,22 +4229,91 @@ mod tests {
             .builds_held_by_transfer_limit
     }
 
+    fn finish_build(core: &mut SchedulerCore, job_id: &str) {
+        core.release_job("w1", job_id);
+        core.tracker.remove_active(job_id);
+    }
+
     #[test]
-    fn builds_with_large_outputs_start_together() {
+    fn large_uploads_leave_job_slots_to_builds_on_the_critical_path() {
         let mut core = core_with_a_128_gb_worker();
-        let instance = storage_of(1.0, 120);
-        for _ in 0..20 {
-            pending_upload(&mut core, 50 * MB, None, 600);
+        let instance = storage_of(1.0);
+        for _ in 0..100 {
+            pending_upload(&mut core, 50 * MB, None, 0);
         }
 
-        assert_eq!(assign_all(&mut core, &instance).len(), 20);
+        let started = assign_all(&mut core, &instance);
+        assert_eq!(started.len(), 4);
+        assert_eq!(builds_held_by_transfer_limit(&core), 96);
+
+        let critical: HashSet<String> = (0..12)
+            .map(|_| {
+                pending_build(&mut core, 1_000, |job| {
+                    job.estimate.output_nar_bytes = Some(5 * MB);
+                    job.chain = gradient_pool::score::ChainRank::of(900.0, 900.0, 900.0);
+                })
+            })
+            .collect();
+        let started_critical: HashSet<String> =
+            assign_all(&mut core, &instance).into_iter().collect();
+        assert_eq!(started_critical, critical);
+
+        finish_build(&mut core, &started[0]);
+        assert_eq!(assign_all(&mut core, &instance).len(), 1);
+    }
+
+    #[test]
+    fn many_uploads_that_storage_takes_in_two_minutes_start_together() {
+        let mut core = core_with_a_128_gb_worker();
+        for _ in 0..30 {
+            pending_upload(&mut core, 2 * MB, None, 0);
+        }
+
+        assert_eq!(assign_all(&mut core, &storage_of(1.0)).len(), 30);
         assert_eq!(builds_held_by_transfer_limit(&core), 0);
+    }
+
+    #[test]
+    fn a_held_upload_starts_after_a_wait_without_a_finished_upload() {
+        let mut core = core_with_a_128_gb_worker();
+        let instance = storage_of(1.0);
+        for _ in 0..4 {
+            pending_upload(&mut core, 50 * MB, None, 0);
+        }
+        assert_eq!(assign_all(&mut core, &instance).len(), 4);
+
+        pending_upload(&mut core, 50 * MB, None, 590);
+        assert!(assign_all(&mut core, &instance).is_empty());
+        pending_upload(&mut core, 50 * MB, None, 600);
+        assert_eq!(assign_all(&mut core, &instance).len(), 1);
+    }
+
+    #[test]
+    fn large_downloads_start_up_to_the_download_limit_of_the_server() {
+        let mut core = core_with_a_128_gb_worker();
+        let instance = InstanceContext {
+            max_concurrent_nar_downloads: NonZeroUsize::new(3),
+            ..storage_of(1_000.0)
+        };
+        for _ in 0..10 {
+            pending_build(&mut core, 1_000, |job| {
+                job.shared_direct_input_store_paths_with_probe_words_and_nar_sizes =
+                    uncached_100_mb_input_paths(1);
+            });
+        }
+
+        let started = assign_all(&mut core, &instance);
+        assert_eq!(started.len(), 3);
+        assert_eq!(builds_held_by_transfer_limit(&core), 7);
+
+        core.enter_stage("w1", &started[0], BuildStage::Build);
+        assert_eq!(assign_all(&mut core, &instance).len(), 1);
     }
 
     #[test]
     fn a_build_waits_while_uploads_of_over_an_hour_are_due_and_starts_after_its_wait() {
         let mut core = core_with_a_128_gb_worker();
-        let instance = storage_of(1.0, 120);
+        let instance = storage_of(1.0);
         pending_upload(&mut core, 5_000 * MB, None, 0);
         assert_eq!(assign_all(&mut core, &instance).len(), 1);
 
@@ -4265,16 +4328,18 @@ mod tests {
     #[test]
     fn an_overdue_upload_stops_counting_after_the_window() {
         let mut core = core_with_a_128_gb_worker();
-        let mut instance = storage_of(1.0, 1);
+        let instance = storage_of(1.0);
         pending_upload(&mut core, 50 * MB, None, 0);
         assert_eq!(assign_all(&mut core, &instance).len(), 1);
-        core.refresh_instance_context(&mut instance);
-        assert_eq!(instance.storage_backlog.expected_uploads.len(), 1);
+        let expected_uploads_in = |secs| {
+            let mut backlog = gradient_pool::score::StorageBacklog::default();
+            let at = Instant::now() + Duration::from_secs(secs);
+            core.transfers.fill_backlog(&mut backlog, at, &instance);
+            backlog.expected_uploads.len()
+        };
 
-        std::thread::sleep(Duration::from_millis(1_100));
-        core.refresh_instance_context(&mut instance);
-
-        assert!(instance.storage_backlog.expected_uploads.is_empty());
+        assert_eq!(expected_uploads_in(60), 1);
+        assert_eq!(expected_uploads_in(180), 0);
     }
 
     #[test]
@@ -5415,30 +5480,23 @@ mod tests {
         Release(usize, usize),
     }
 
-    fn count_inflight_transfers_by_scan(core: &SchedulerCore) -> [u32; 2] {
-        [
-            core.pool.fleet_jobs_in(BuildStage::Prefetch),
-            core.pool.fleet_jobs_in(BuildStage::Upload),
-        ]
-    }
-
     fn storage_backlog_by_scan(
         core: &SchedulerCore,
         now: Instant,
-        limit: Duration,
-    ) -> (u64, Vec<(f64, u64)>) {
+    ) -> (u64, u32, Vec<(f64, u64, bool)>) {
         let large = |bytes: Option<u64>| {
             bytes.filter(|b| *b > gradient_pool::score::weights::SMALL_TRANSFER_BYTES)
         };
-        let mut download_bytes = 0;
+        let (mut download_bytes, mut expected_downloads) = (0, 0);
         let mut uploads = Vec::new();
         for (job_id, stage) in core.pool.fleet_job_stages() {
             let Some(job) = core.tracker.active_build_job(job_id) else {
                 continue;
             };
             if matches!(stage, None | Some(BuildStage::Prefetch)) && !job.substitute {
-                download_bytes +=
-                    large(core.tracker.active_job_missing_nar_size(job_id)).unwrap_or(0);
+                let missing = large(core.tracker.active_job_missing_nar_size(job_id));
+                download_bytes += missing.unwrap_or(0);
+                expected_downloads += u32::from(missing.is_some() && !job.chain.is_chain_step);
             }
             let starts_in_secs = if stage == Some(BuildStage::Upload) {
                 Some(0.0)
@@ -5447,34 +5505,33 @@ mod tests {
                     .active_job_upload_expected_at(job_id)
                     .and_then(|at| match at.checked_duration_since(now) {
                         Some(ahead) => Some(ahead.as_secs_f64()),
-                        None => (now.duration_since(at) <= limit).then_some(0.0),
+                        None => (now.duration_since(at) <= Duration::from_mins(2)).then_some(0.0),
                     })
             };
             if let (Some(starts_in_secs), Some(compressed_bytes)) =
                 (starts_in_secs, large(job.estimate.output_nar_bytes))
             {
-                uploads.push((starts_in_secs, compressed_bytes));
+                uploads.push((starts_in_secs, compressed_bytes, job.chain.is_chain_step));
             }
         }
-        uploads.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
-        (download_bytes, uploads)
+        uploads.sort_by(|a, b| a.0.total_cmp(&b.0).then((a.1, a.2).cmp(&(b.1, b.2))));
+        (download_bytes, expected_downloads, uploads)
     }
 
     fn storage_backlog_counted(
         core: &SchedulerCore,
         now: Instant,
-        limit: Duration,
-    ) -> (f64, Vec<(f64, u64)>) {
+    ) -> (f64, u32, Vec<(f64, u64, bool)>) {
         let mut backlog = gradient_pool::score::StorageBacklog::default();
         core.transfers
-            .fill_backlog(&mut backlog, now, limit, &InstanceContext::default());
-        let mut uploads: Vec<(f64, u64)> = backlog
+            .fill_backlog(&mut backlog, now, &InstanceContext::default());
+        let mut uploads: Vec<(f64, u64, bool)> = backlog
             .expected_uploads
             .iter()
-            .map(|upload| (upload.starts_in_secs, upload.compressed_bytes))
+            .map(|u| (u.starts_in_secs, u.compressed_bytes, u.is_chain_step))
             .collect();
-        uploads.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
-        (backlog.download_secs, uploads)
+        uploads.sort_by(|a, b| a.0.total_cmp(&b.0).then((a.1, a.2).cmp(&(b.1, b.2))));
+        (backlog.download_secs, backlog.expected_downloads, uploads)
     }
 
     #[test]
@@ -5526,6 +5583,7 @@ mod tests {
                             job.estimate.output_nar_bytes = [None, Some(100), Some(5 << 20)]
                                 [usize::try_from(index % 3).unwrap()];
                             job.substitute = index % 4 == 1;
+                            job.chain.is_chain_step = index % 5 == 0;
                         })
                     })
                     .collect();
@@ -5544,18 +5602,14 @@ mod tests {
                             core.release_job(workers[w], &job_ids[j]);
                         }
                     }
-                    let counted = &core.transfers;
-                    prop_assert_eq!(
-                        [counted.downloads, counted.uploads],
-                        count_inflight_transfers_by_scan(&core)
-                    );
                     let now = Instant::now();
-                    let limit = Duration::from_secs(120);
-                    let (download_bytes, uploads) = storage_backlog_by_scan(&core, now, limit);
+                    let (download_bytes, expected_downloads, uploads) =
+                        storage_backlog_by_scan(&core, now);
                     prop_assert_eq!(
-                        storage_backlog_counted(&core, now, limit),
+                        storage_backlog_counted(&core, now),
                         (
                             InstanceContext::default().download_storage_secs(download_bytes),
+                            expected_downloads,
                             uploads
                         )
                     );
@@ -5754,10 +5808,6 @@ mod tests {
     ) {
         let mut core = core_with_a_128_gb_worker();
         core.pool.unregister("w1");
-        core.latest_instance_snapshot = Arc::new(InstanceContext {
-            concurrent_upload_window_secs: 120,
-            ..InstanceContext::default()
-        });
         let workers: Vec<_> = (0..16)
             .map(|index| {
                 let worker = format!("w{index:02}");
@@ -5839,10 +5889,6 @@ mod tests {
     fn make_test_fleet(base_time: chrono::NaiveDateTime) -> SchedulerCore {
         let mut core = core_with_a_128_gb_worker();
         core.pool.unregister("w1");
-        core.latest_instance_snapshot = Arc::new(InstanceContext {
-            concurrent_upload_window_secs: 120,
-            ..InstanceContext::default()
-        });
         for index in 0..16 {
             let worker = format!("w{index:02}");
             core.pool.register(

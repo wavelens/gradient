@@ -834,13 +834,13 @@ mod tests {
 
     fn storage_with_uploads_due_now(secs: u64) -> InstanceContext {
         InstanceContext {
-            concurrent_upload_window_secs: 120,
             storage_upload_rate_mbps: Some(8.0),
             compression_ratio: Some(1.0),
             storage_backlog: crate::score::StorageBacklog {
                 expected_uploads: vec![crate::score::ExpectedUpload {
                     starts_in_secs: 0.0,
                     compressed_bytes: secs * 1_000_000,
+                    is_chain_step: false,
                 }],
                 ..Default::default()
             },

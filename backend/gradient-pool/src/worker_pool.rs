@@ -1058,13 +1058,6 @@ impl WorkerPool {
             .is_some()
     }
 
-    pub fn fleet_jobs_in(&self, stage: BuildStage) -> u32 {
-        self.workers
-            .values()
-            .map(|slot| slot.shared().jobs_in(stage))
-            .sum()
-    }
-
     pub fn fleet_job_ids_in(&self, stage: BuildStage) -> impl Iterator<Item = &str> {
         self.workers.values().flat_map(move |slot| {
             slot.shared()
@@ -1953,12 +1946,12 @@ mod tests {
 
         assert_eq!(pool.metrics_for("w1").unwrap().running_builds, 1);
         assert_eq!(pool.metrics_for("w2").unwrap().running_builds, 0);
-        assert_eq!(pool.fleet_jobs_in(BuildStage::Prefetch), 2);
+        assert_eq!(pool.fleet_job_ids_in(BuildStage::Prefetch).count(), 2);
 
         pool.enter_stage("w1", "b", BuildStage::Build);
         pool.release_job("w1", "a");
         assert_eq!(pool.metrics_for("w1").unwrap().running_builds, 1);
-        assert_eq!(pool.fleet_jobs_in(BuildStage::Prefetch), 1);
+        assert_eq!(pool.fleet_job_ids_in(BuildStage::Prefetch).count(), 1);
     }
 
     #[test]

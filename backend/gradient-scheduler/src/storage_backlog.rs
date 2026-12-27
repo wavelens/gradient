@@ -5,15 +5,16 @@
  */
 
 use std::collections::{BTreeMap, HashMap};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
-use gradient_pool::score::weights::SMALL_TRANSFER_BYTES;
+use gradient_pool::score::weights::{SMALL_TRANSFER_BYTES, UPLOAD_TIME_MARGIN_SECS};
 use gradient_pool::score::{ExpectedUpload, InstanceContext, StorageBacklog};
 use gradient_wire::types::BuildStage;
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct BuildTransfer {
     pub(crate) substitute: bool,
+    pub(crate) is_chain_step: bool,
     pub(crate) missing_nar_size: Option<u64>,
     pub(crate) expected_upload_bytes: Option<u64>,
     pub(crate) upload_expected_at: Option<Instant>,
@@ -27,13 +28,18 @@ struct AssignedJobTransfer {
 
 type ExpectedUploadKey = (Option<Instant>, String, String);
 
+#[derive(Clone, Copy, Debug)]
+struct ExpectedUploadEntry {
+    compressed_bytes: u64,
+    is_chain_step: bool,
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct AssignedJobTransfers {
     by_worker: HashMap<String, HashMap<String, AssignedJobTransfer>>,
-    pub(crate) downloads: u32,
-    pub(crate) uploads: u32,
     download_bytes: u64,
-    expected_uploads: BTreeMap<ExpectedUploadKey, u64>,
+    expected_downloads: u32,
+    expected_uploads: BTreeMap<ExpectedUploadKey, ExpectedUploadEntry>,
 }
 
 impl AssignedJobTransfers {
@@ -98,27 +104,29 @@ impl AssignedJobTransfers {
         &self,
         backlog: &mut StorageBacklog,
         now: Instant,
-        window: Duration,
         instance: &InstanceContext,
     ) {
         backlog.download_secs = instance.download_storage_secs(self.download_bytes);
+        backlog.expected_downloads = self.expected_downloads;
         backlog.expected_uploads.clear();
         backlog
             .expected_uploads
-            .extend(self.expected_uploads.iter().filter_map(
-                |((starts_at, _, _), compressed_bytes)| {
-                    let starts_in_secs = match starts_at {
-                        None => 0.0,
-                        Some(at) => seconds_until(*at, now, window)?,
-                    };
-                    Some(ExpectedUpload {
-                        starts_in_secs,
-                        compressed_bytes: *compressed_bytes,
-                    })
-                },
-            ));
-        backlog.upload_secs = instance
-            .upload_storage_secs(backlog.upload_bytes_starting_near(0.0, window.as_secs_f64()));
+            .extend(
+                self.expected_uploads
+                    .iter()
+                    .filter_map(|((starts_at, _, _), upload)| {
+                        let starts_in_secs = match starts_at {
+                            None => 0.0,
+                            Some(at) => seconds_until(*at, now)?,
+                        };
+                        Some(ExpectedUpload {
+                            starts_in_secs,
+                            compressed_bytes: upload.compressed_bytes,
+                            is_chain_step: upload.is_chain_step,
+                        })
+                    }),
+            );
+        backlog.upload_secs = instance.upload_storage_secs(backlog.uploads_starting_near(0.0));
     }
 
     fn entry(&self, worker: &str, job_id: &str) -> Option<AssignedJobTransfer> {
@@ -135,25 +143,24 @@ impl AssignedJobTransfers {
     }
 
     fn apply(&mut self, worker: &str, job_id: &str, entry: &AssignedJobTransfer, add: bool) {
-        match entry.stage {
-            Some(BuildStage::Prefetch) => step(&mut self.downloads, add),
-            Some(BuildStage::Upload) => step(&mut self.uploads, add),
-            Some(BuildStage::Build) | None => {}
-        }
         let Some(build) = entry.build else {
             return;
         };
         let downloading = matches!(entry.stage, None | Some(BuildStage::Prefetch));
-        if downloading && !build.substitute {
-            let bytes = large_bytes(build.missing_nar_size).unwrap_or(0);
+        if let Some(bytes) =
+            large_bytes(build.missing_nar_size).filter(|_| downloading && !build.substitute)
+        {
+            let downloads = u32::from(!build.is_chain_step);
             if add {
                 self.download_bytes = self.download_bytes.saturating_add(bytes);
+                self.expected_downloads = self.expected_downloads.saturating_add(downloads);
             } else {
                 debug_assert!(
-                    self.download_bytes >= bytes,
-                    "download bytes drifted below zero"
+                    self.download_bytes >= bytes && self.expected_downloads >= downloads,
+                    "due downloads drifted below zero"
                 );
                 self.download_bytes = self.download_bytes.saturating_sub(bytes);
+                self.expected_downloads = self.expected_downloads.saturating_sub(downloads);
             }
         }
         let starts_at = if entry.stage == Some(BuildStage::Upload) {
@@ -169,29 +176,26 @@ impl AssignedJobTransfers {
         };
         let key = (starts_at, worker.to_owned(), job_id.to_owned());
         if add {
-            self.expected_uploads.insert(key, compressed_bytes);
+            self.expected_uploads.insert(
+                key,
+                ExpectedUploadEntry {
+                    compressed_bytes,
+                    is_chain_step: build.is_chain_step,
+                },
+            );
         } else {
             self.expected_uploads.remove(&key);
         }
     }
 }
 
-fn step(value: &mut u32, add: bool) {
-    *value = if add {
-        value.saturating_add(1)
-    } else {
-        debug_assert!(*value > 0, "transfer count drifted below zero");
-        value.saturating_sub(1)
-    };
-}
-
 fn large_bytes(bytes: Option<u64>) -> Option<u64> {
     bytes.filter(|b| *b > SMALL_TRANSFER_BYTES)
 }
 
-fn seconds_until(at: Instant, now: Instant, window: Duration) -> Option<f64> {
+fn seconds_until(at: Instant, now: Instant) -> Option<f64> {
     match at.checked_duration_since(now) {
         Some(ahead) => Some(ahead.as_secs_f64()),
-        None => (now.duration_since(at) <= window).then_some(0.0),
+        None => (now.duration_since(at).as_secs_f64() <= UPLOAD_TIME_MARGIN_SECS).then_some(0.0),
     }
 }

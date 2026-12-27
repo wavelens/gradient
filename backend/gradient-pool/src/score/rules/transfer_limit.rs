@@ -4,41 +4,49 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-use crate::score::context::InstanceContext;
+use crate::score::context::{ExpectedUpload, InstanceContext};
 use crate::score::rule::{CandidateEstimate, JobContext, ScoreRule, WorkerContext};
 use crate::score::rules::estimated_time::TimeEstimate;
 use crate::score::weights::{
-    ESTIMATED_TIME_POINTS_PER_SEC, MAX_TRANSFER_PENALTY, SMALL_TRANSFER_BYTES, is_large_transfer,
+    ESTIMATED_TIME_POINTS_PER_SEC, HELD_BUILD_EXTRA_TRANSFER_WAIT_SECS, MAX_TRANSFER_PENALTY,
+    SMALL_TRANSFER_BYTES, UPLOAD_TIME_MARGIN_SECS, is_large_transfer,
 };
 
 pub fn secs_until_upload(time: &TimeEstimate) -> f64 {
     time.download_secs + time.path_secs + time.build_secs
 }
 
-fn used_storage_seconds(
+fn can_hold_back_job(job: &JobContext<'_>, worker: &WorkerContext<'_>) -> bool {
+    job.job
+        .build()
+        .is_some_and(|build| !build.chain.is_chain_step)
+        && worker.waiting_build_id != Some(job.job.job_id)
+}
+
+fn missing_inputs_exceed_size_limit(job: &JobContext<'_>) -> bool {
+    !job.only_copies_outputs() && job.missing_nar_size > SMALL_TRANSFER_BYTES
+}
+
+fn nearby_other_uploads<'a>(
     job: &JobContext<'_>,
-    instance: &InstanceContext,
-    secs_until_upload: f64,
-) -> f64 {
-    if job.job.build().is_none() {
-        return 0.0;
-    }
-    let backlog = &instance.storage_backlog;
-    let downloads_inputs = !job.outputs_present && job.substitute_outputs.is_none();
-    let download_secs = if downloads_inputs && job.missing_nar_size > SMALL_TRANSFER_BYTES {
-        backlog.download_secs
-    } else {
-        0.0
-    };
-    let upload_bytes = instance.expected_upload_bytes(job.job.estimate());
-    let upload_secs = if is_large_transfer(upload_bytes) {
-        let window_secs = instance.concurrent_upload_window_secs as f64;
+    instance: &'a InstanceContext,
+    estimate: &CandidateEstimate,
+) -> &'a [ExpectedUpload] {
+    if is_large_transfer(instance.expected_upload_bytes(job.job.estimate())) {
         instance
-            .upload_storage_secs(backlog.upload_bytes_starting_near(secs_until_upload, window_secs))
+            .storage_backlog
+            .uploads_starting_near(secs_until_upload(&estimate.time))
     } else {
-        0.0
-    };
-    download_secs + upload_secs
+        &[]
+    }
+}
+
+fn seconds_since_ready(job: &JobContext<'_>) -> u32 {
+    u32::try_from((job.now - job.ready_at).num_seconds().max(0)).unwrap_or(u32::MAX)
+}
+
+fn max_due_transfers(base_limit: usize, job: &JobContext<'_>) -> usize {
+    base_limit + (seconds_since_ready(job) / HELD_BUILD_EXTRA_TRANSFER_WAIT_SECS) as usize
 }
 
 #[derive(Debug)]
@@ -82,16 +90,51 @@ impl ScoreRule for TransferLimitRule {
     fn score_with_estimate(
         &self,
         job: &JobContext<'_>,
-        _worker: &WorkerContext<'_>,
+        worker: &WorkerContext<'_>,
         instance: &InstanceContext,
         estimate: &CandidateEstimate,
     ) -> f64 {
-        let used_secs = used_storage_seconds(job, instance, secs_until_upload(&estimate.time));
-        0.0 - (self.points_per_sec * used_secs).min(self.max_score_deduction)
+        if !can_hold_back_job(job, worker) {
+            return 0.0;
+        }
+        let download_secs = if missing_inputs_exceed_size_limit(job) {
+            instance.storage_backlog.download_secs
+        } else {
+            0.0
+        };
+        let used_secs = download_secs
+            + instance.upload_storage_secs(nearby_other_uploads(job, instance, estimate));
+        let deduction = (self.points_per_sec * used_secs).min(self.max_score_deduction);
+        0.0 - (deduction - self.points_per_sec * f64::from(seconds_since_ready(job))).max(0.0)
+    }
+
+    fn veto(
+        &self,
+        job: &JobContext<'_>,
+        worker: &WorkerContext<'_>,
+        instance: &InstanceContext,
+        estimate: &CandidateEstimate,
+    ) -> bool {
+        if !can_hold_back_job(job, worker) {
+            return false;
+        }
+        let too_many_downloads = missing_inputs_exceed_size_limit(job)
+            && instance.max_concurrent_nar_downloads.is_some_and(|limit| {
+                instance.storage_backlog.expected_downloads as usize
+                    >= max_due_transfers(limit.get(), job)
+            });
+        let uploads = nearby_other_uploads(job, instance, estimate)
+            .iter()
+            .filter(|upload| !upload.is_chain_step);
+        let too_many_uploads = instance.upload_concurrency.is_some_and(|limit| {
+            uploads.clone().count() >= max_due_transfers(limit.get().div_ceil(2), job)
+        }) && instance.upload_storage_secs(uploads)
+            > UPLOAD_TIME_MARGIN_SECS;
+        too_many_downloads || too_many_uploads
     }
 
     fn description(&self) -> &'static str {
-        "Lower the score of builds with a large download or upload by 1 point per second of storage time that transfers of other builds need, up to 4000 points."
+        "Hold a build with a large download or upload while too many other large transfers are due at the same time. Lower its score by 1 point per second of storage time that those transfers need, up to 4000 points. The cost can decrease by 1 point per second of waiting. Builds on the critical path are exempt."
     }
 }
 
@@ -99,8 +142,11 @@ impl ScoreRule for TransferLimitRule {
 mod tests {
     use super::*;
     use crate::estimate::BuildEstimate;
-    use crate::score::context::{ExpectedUpload, ScoredBuild, ScoredJob, StorageBacklog};
+    use crate::score::context::{
+        ChainRank, ExpectedUpload, ScoredBuild, ScoredJob, StorageBacklog,
+    };
     use gradient_types::ids::ProjectId;
+    use std::num::NonZeroUsize;
 
     const MB: u64 = 1_000_000;
 
@@ -133,7 +179,6 @@ mod tests {
 
     fn backlog(due_download_secs: f64, uploads: &[(f64, u64)]) -> InstanceContext {
         InstanceContext {
-            concurrent_upload_window_secs: 120,
             storage_backlog: StorageBacklog {
                 download_secs: due_download_secs,
                 expected_uploads: uploads
@@ -141,10 +186,13 @@ mod tests {
                     .map(|&(starts_in_secs, compressed_bytes)| ExpectedUpload {
                         starts_in_secs,
                         compressed_bytes,
+                        is_chain_step: false,
                     })
                     .collect(),
                 ..Default::default()
             },
+            upload_concurrency: NonZeroUsize::new(8),
+            max_concurrent_nar_downloads: NonZeroUsize::new(64),
             compression_ratio: Some(0.5),
             storage_download_rate_mbps: Some(8.0),
             storage_upload_rate_mbps: Some(8.0),
@@ -152,8 +200,8 @@ mod tests {
         }
     }
 
-    fn points(job: &JobContext<'_>, instance: &InstanceContext, build_secs: f64) -> f64 {
-        let estimate = CandidateEstimate {
+    fn estimate_of(build_secs: f64) -> CandidateEstimate {
+        CandidateEstimate {
             ignores_reservation: false,
             time: TimeEstimate {
                 build_secs,
@@ -161,13 +209,164 @@ mod tests {
             },
             core_choice: None,
             capacity_check: std::cell::OnceCell::new(),
-        };
+        }
+    }
+
+    fn points(job: &JobContext<'_>, instance: &InstanceContext, build_secs: f64) -> f64 {
         TransferLimitRule::default().score_with_estimate(
             job,
             &WorkerContext::default(),
             instance,
-            &estimate,
+            &estimate_of(build_secs),
         )
+    }
+
+    fn held(job: &JobContext<'_>, instance: &InstanceContext, build_secs: f64) -> bool {
+        held_on(job, &WorkerContext::default(), instance, build_secs)
+    }
+
+    fn held_on(
+        job: &JobContext<'_>,
+        worker: &WorkerContext<'_>,
+        instance: &InstanceContext,
+        build_secs: f64,
+    ) -> bool {
+        TransferLimitRule::default().veto(job, worker, instance, &estimate_of(build_secs))
+    }
+
+    fn chain_step_build() -> ScoredJob<'static> {
+        ScoredJob::new_build(
+            "j",
+            ProjectId::now_v7(),
+            ScoredBuild {
+                architecture: "x86_64-linux",
+                estimate: Box::leak(Box::new(BuildEstimate {
+                    output_nar_bytes: Some(500 * MB),
+                    ..BuildEstimate::default()
+                })),
+                chain: ChainRank::of(900.0, 900.0, 900.0),
+                ..Default::default()
+            },
+        )
+    }
+
+    #[test]
+    fn a_large_upload_waits_while_half_of_the_upload_slots_have_a_due_upload() {
+        let (large, small) = (build(Some(500 * MB)), build(Some(1_000)));
+        let three = backlog(0.0, &[(0.0, 100 * MB); 3]);
+        let four = backlog(0.0, &[(0.0, 100 * MB); 4]);
+
+        assert!(!held(&ctx(&large, 0), &three, 0.0));
+        assert!(held(&ctx(&large, 0), &four, 0.0));
+        assert!(!held(&ctx(&small, 0), &four, 0.0));
+        assert!(!held(&ctx(&large, 0), &four, 600.0));
+        let sixteen_upload_slots = InstanceContext {
+            upload_concurrency: NonZeroUsize::new(16),
+            ..four.clone()
+        };
+        assert!(!held(&ctx(&large, 0), &sixteen_upload_slots, 0.0));
+        let one_upload_slot = InstanceContext {
+            upload_concurrency: NonZeroUsize::new(1),
+            ..backlog(0.0, &[(0.0, 200 * MB)])
+        };
+        assert!(held(&ctx(&large, 0), &one_upload_slot, 0.0));
+    }
+
+    #[test]
+    fn uploads_that_storage_takes_within_two_minutes_hold_no_build() {
+        let job = build(Some(500 * MB));
+        assert!(!held(
+            &ctx(&job, 0),
+            &backlog(0.0, &[(0.0, 2 * MB); 60]),
+            0.0
+        ));
+        assert!(held(
+            &ctx(&job, 0),
+            &backlog(0.0, &[(0.0, 2 * MB); 61]),
+            0.0
+        ));
+    }
+
+    #[test]
+    fn a_build_on_the_critical_path_is_neither_held_nor_counted_nor_charged() {
+        let mut full = backlog(500.0, &[(0.0, 500 * MB); 8]);
+        full.storage_backlog.expected_downloads = 1_000;
+        let critical = chain_step_build();
+        let other = build(Some(500 * MB));
+
+        assert!(!held(&ctx(&critical, 500 * MB), &full, 0.0));
+        assert_eq!(points(&ctx(&critical, 500 * MB), &full, 0.0), 0.0);
+        assert!(held(&ctx(&other, 0), &full, 0.0));
+
+        full.storage_backlog.expected_uploads[..5]
+            .iter_mut()
+            .for_each(|upload| upload.is_chain_step = true);
+        assert!(!held(&ctx(&other, 0), &full, 0.0));
+    }
+
+    #[test]
+    fn a_build_with_reserved_ram_on_the_worker_is_neither_held_nor_charged() {
+        let job = build(Some(500 * MB));
+        let full = backlog(0.0, &[(0.0, 500 * MB); 8]);
+        let waits_for = |waiting_build_id| WorkerContext {
+            waiting_build_id: Some(waiting_build_id),
+            ..WorkerContext::default()
+        };
+
+        assert!(held_on(&ctx(&job, 0), &waits_for("other"), &full, 0.0));
+        assert!(!held_on(&ctx(&job, 0), &waits_for("j"), &full, 0.0));
+        let points = TransferLimitRule::default().score_with_estimate(
+            &ctx(&job, 0),
+            &waits_for("j"),
+            &full,
+            &estimate_of(0.0),
+        );
+        assert_eq!(points, 0.0);
+    }
+
+    #[test]
+    fn every_ten_minutes_of_waiting_allow_one_more_due_upload() {
+        let job = build(Some(500 * MB));
+        let six = backlog(0.0, &[(0.0, 100 * MB); 6]);
+        let waited = |secs| JobContext {
+            ready_at: gradient_types::now() - chrono::Duration::seconds(secs),
+            ..ctx(&job, 0)
+        };
+
+        assert!(held(&waited(1_790), &six, 0.0));
+        assert!(!held(&waited(1_800), &six, 0.0));
+    }
+
+    #[test]
+    fn a_large_download_waits_while_the_download_slots_of_the_server_are_taken() {
+        let job = build(Some(1_000));
+        let due = |expected_downloads| {
+            let mut storage = backlog(0.0, &[]);
+            storage.storage_backlog.expected_downloads = expected_downloads;
+            storage
+        };
+
+        assert!(!held(&ctx(&job, 500 * MB), &due(63), 0.0));
+        assert!(held(&ctx(&job, 500 * MB), &due(64), 0.0));
+        assert!(!held(&ctx(&job, 1_000), &due(64), 0.0));
+        let outputs_present = JobContext {
+            outputs_present: true,
+            ..ctx(&job, 500 * MB)
+        };
+        assert!(!held(&outputs_present, &due(64), 0.0));
+    }
+
+    #[test]
+    fn a_server_without_known_limits_holds_no_build() {
+        let job = build(Some(500 * MB));
+        let mut unknown = InstanceContext {
+            upload_concurrency: None,
+            max_concurrent_nar_downloads: None,
+            ..backlog(0.0, &[(0.0, 500 * MB); 8])
+        };
+        unknown.storage_backlog.expected_downloads = 1_000;
+
+        assert!(!held(&ctx(&job, 500 * MB), &unknown, 0.0));
     }
 
     #[test]
@@ -195,6 +394,25 @@ mod tests {
             points(&ctx(&job, 500 * MB), &storage, 0.0),
             -crate::score::weights::WAIT_TIME_CAP
         );
+    }
+
+    #[test]
+    fn every_second_of_waiting_takes_a_point_off_the_cost_until_nothing_is_left() {
+        let job = build(Some(500 * MB));
+        let endless = backlog(0.0, &[(0.0, 500_000 * MB)]);
+        let points_after = |secs| {
+            let now = gradient_types::now();
+            let waited = JobContext {
+                ready_at: now - chrono::Duration::seconds(secs),
+                now,
+                ..ctx(&job, 0)
+            };
+            points(&waited, &endless, 0.0)
+        };
+
+        assert_eq!(points_after(1_000), -3_000.0);
+        assert_eq!(points_after(4_000), 0.0);
+        assert_eq!(points_after(8_000), 0.0);
     }
 
     #[test]

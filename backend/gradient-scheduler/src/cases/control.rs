@@ -538,6 +538,7 @@ impl SchedulerCase {
 
     pub async fn instance_context(&self, now: NaiveDateTime) -> InstanceContext {
         let db = &self.scheduler.db.worker_db;
+        let config = &self.scheduler.db.config;
         let fits = Self::long_window_fits(db, now).await;
         crate::instance::compute_instance_context(
             db,
@@ -547,12 +548,8 @@ impl SchedulerCase {
                 total_workers: 0,
                 idle_workers: 0,
                 cpu_core_score_mean: None,
-                concurrent_upload_window_secs: self
-                    .scheduler
-                    .db
-                    .config
-                    .scheduler
-                    .storage_backlog_secs,
+                upload_concurrency: config.upload.concurrency,
+                max_concurrent_nar_downloads: config.nar.max_concurrent_downloads,
             },
             &fits,
             now,

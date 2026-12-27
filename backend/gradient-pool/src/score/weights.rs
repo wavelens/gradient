@@ -38,6 +38,9 @@ pub const INITIAL_UPLOAD_TIMINGS: TransferTimings = TransferTimings {
 };
 pub const SMALL_TRANSFER_BYTES: u64 = 1024 * 1024;
 
+pub const UPLOAD_TIME_MARGIN_SECS: f64 = 120.0;
+pub const HELD_BUILD_EXTRA_TRANSFER_WAIT_SECS: u32 = 600;
+
 pub fn is_large_transfer(bytes: Option<u64>) -> bool {
     bytes.is_none_or(|bytes| bytes > SMALL_TRANSFER_BYTES)
 }

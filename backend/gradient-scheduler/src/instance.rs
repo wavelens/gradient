@@ -5,6 +5,7 @@
  */
 
 use std::collections::HashMap;
+use std::num::NonZeroUsize;
 
 use gradient_pool::score::BuildEstimate;
 use gradient_pool::score::weights::SMALL_TRANSFER_BYTES;
@@ -21,7 +22,8 @@ pub struct InstanceCounts {
     pub total_workers: u32,
     pub idle_workers: u32,
     pub cpu_core_score_mean: Option<f64>,
-    pub concurrent_upload_window_secs: u64,
+    pub upload_concurrency: NonZeroUsize,
+    pub max_concurrent_nar_downloads: NonZeroUsize,
 }
 
 /// A window with no data must stay distinguishable from a measured zero.
@@ -580,7 +582,8 @@ pub async fn compute_instance_context(
         input_download_costs_by_bytes: fits.worker_transfer_timing.value.download.clone(),
         output_upload_costs: fits.worker_transfer_timing.value.upload.clone(),
         substitute_transfer_costs_by_bytes: fits.worker_transfer_timing.value.substitute.clone(),
-        concurrent_upload_window_secs: counts.concurrent_upload_window_secs,
+        upload_concurrency: Some(counts.upload_concurrency),
+        max_concurrent_nar_downloads: Some(counts.max_concurrent_nar_downloads),
         contention_per_worker: fits.parallel_slowdown.value.clone(),
         ..Default::default()
     }

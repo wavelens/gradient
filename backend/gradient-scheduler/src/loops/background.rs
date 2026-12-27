@@ -341,7 +341,8 @@ async fn instance_metrics_pass(
         total_workers: clamp_to_u32(c.workers),
         idle_workers: clamp_to_u32(c.idle_workers),
         cpu_core_score_mean: c.cpu_core_score_mean,
-        concurrent_upload_window_secs: scheduler.db.config.scheduler.storage_backlog_secs,
+        upload_concurrency: scheduler.db.config.upload.concurrency,
+        max_concurrent_nar_downloads: scheduler.db.config.nar.max_concurrent_downloads,
     };
     let now = gradient_types::now();
     let mut fits = cached_fits.lock().await;

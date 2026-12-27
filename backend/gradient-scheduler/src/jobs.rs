@@ -712,6 +712,15 @@ impl ScoredCandidate {
                 .any(|veto| veto == gradient_pool::score::rules::ResourceSaturationRule::NAME)
     }
 
+    fn refused_only_by_transfer_limit(&self) -> bool {
+        let rule = gradient_pool::score::rules::TransferLimitRule::NAME;
+        let breakdown = &self.rule_score_breakdown;
+        let points = breakdown.rules.get(rule).copied().unwrap_or(0.0);
+        !wins(self)
+            && breakdown.vetoes.iter().all(|veto| veto == rule)
+            && self.total - points >= ASSIGN_FLOOR
+    }
+
     fn build_job_context_view_json(&self, job: &PendingJob) -> serde_json::Value {
         serde_json::to_value(self.job_context_view(job)).unwrap_or(serde_json::Value::Null)
     }
@@ -1062,6 +1071,7 @@ fn worker_context_of<'a>(
             worker_id,
             exec: c.exec.as_ref(),
             rejected_job_ids: None,
+            waiting_build_id: None,
             running_build_phases: &c.running_build_phases,
         },
         None => WorkerContext {
@@ -1898,13 +1908,7 @@ impl JobTracker {
         let builds_held_by_transfer_limit = builds.then(|| {
             scored
                 .iter()
-                .filter(|(_, sc)| {
-                    let rule = gradient_pool::score::rules::TransferLimitRule::NAME;
-                    let points = sc.rule_score_breakdown.rules.get(rule);
-                    !sc.vetoed
-                        && sc.total < ASSIGN_FLOOR
-                        && sc.total - points.copied().unwrap_or(0.0) >= ASSIGN_FLOOR
-                })
+                .filter(|(_, sc)| sc.refused_only_by_transfer_limit())
                 .count()
         });
         let scored: Vec<(String, ScoredCandidate)> = scored
@@ -2103,6 +2107,10 @@ impl JobTracker {
         let job_id = waiting.job_id.clone();
         let score_on = |worker_ctx: &WorkerContext<'_>| {
             let job = self.pending.get(&job_id)?;
+            let worker_ctx = WorkerContext {
+                waiting_build_id: Some(&job_id),
+                ..*worker_ctx
+            };
             visible_to(job, authorized, caps).then(|| {
                 self.score_job(
                     &job_id,
@@ -2111,7 +2119,7 @@ impl JobTracker {
                     shares,
                     policy,
                     instance,
-                    worker_ctx,
+                    &worker_ctx,
                     &[],
                     gradient_types::now(),
                 )
@@ -6113,17 +6121,17 @@ mod tests {
                 gradient_pool::score::policy_for(gradient_types::ScoringPolicy::ResourceAware);
             let mut instance = gradient_pool::score::InstanceContext::default();
             if (self.other_uploads_at)(self.elapsed_secs) {
-                instance.concurrent_upload_window_secs = 300;
                 instance.storage_upload_rate_mbps = Some(8.0);
                 instance.compression_ratio = Some(1.0);
-                instance.storage_backlog.expected_uploads = [900.0, 1_200.0, 1_500.0]
-                    .map(
-                        |starts_in_secs| gradient_pool::score::context::ExpectedUpload {
-                            starts_in_secs,
-                            compressed_bytes: 1_000_000_000,
-                        },
-                    )
-                    .into();
+                instance.upload_concurrency = std::num::NonZeroUsize::new(8);
+                instance.storage_backlog.expected_uploads = vec![
+                    gradient_pool::score::context::ExpectedUpload {
+                        starts_in_secs: 900.0,
+                        compressed_bytes: 1_000_000_000,
+                        is_chain_step: false,
+                    };
+                    8
+                ];
             }
             let caps = self.worker_caps_from_running();
             let mut ranked = self.tracker.rank_jobs_of_kind(
@@ -6581,6 +6589,21 @@ mod tests {
     }
 
     #[test]
+    fn a_build_keeps_its_reserved_ram_while_too_many_uploads_are_due() {
+        let mut worker = SimulatedWorker::new(64_000, &[(45_000, Some(600.0), 600.0)]);
+        worker.other_uploads_at = |secs| secs >= 10.0;
+        let mut large = build_predicted_ready_for_hour(55_000, Some(900));
+        if let PendingJob::Compute(build) = &mut large {
+            build.ready_at = gradient_types::now() - chrono::Duration::minutes(2);
+        }
+        worker.tracker.add_pending("large".into(), large);
+
+        let run = worker.run_small_builds_until_large(20_000, None);
+
+        run.assert_large_start_and_gap_limit("uploads after the reservation", 600..=660, 70);
+    }
+
+    #[test]
     fn large_build_on_an_empty_worker_starts_once_its_wait_outweighs_other_uploads() {
         let ready_now = |ram_mb, build_secs| {
             let mut job = build_predicted_ready_for_hour(ram_mb, Some(build_secs));
@@ -6591,7 +6614,7 @@ mod tests {
         };
         for (other_uploads_at, expected_start) in [
             ((|_| false) as fn(f64) -> bool, 510..=510),
-            (|_| true, 2_550..=2_550),
+            (|_| true, 3_060..=3_060),
         ] {
             let mut worker = SimulatedWorker::new(64_000, &[]);
             worker.cpu_cores = 8;
