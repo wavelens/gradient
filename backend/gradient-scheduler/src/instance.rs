@@ -218,6 +218,7 @@ pub(crate) const TRANSFER_COST_WINDOW_DAYS: i64 = 7;
 #[derive(Debug, FromQueryResult)]
 struct SlowdownPerBuildFitRow {
     worker_id: String,
+    package_count: i64,
     fit_row_count: i64,
     build_count_range: f64,
     slope: f64,
@@ -247,7 +248,7 @@ gradient_db::sql! {
           JOIN slow_build_packages USING (worker_id, architecture, pname)
         ),
         worker_package_pair_slowdown AS (
-          SELECT worker_id,
+          SELECT worker_id, architecture, pname,
                  CASE WHEN fewer.build_ms * more.other_builds > more.build_ms * fewer.other_builds
                       THEN (more.build_ms - fewer.build_ms)
                            / (fewer.build_ms * more.other_builds - more.build_ms * fewer.other_builds)
@@ -256,15 +257,20 @@ gradient_db::sql! {
           JOIN fitted more USING (worker_id, architecture, pname)
           WHERE fewer.other_builds < more.other_builds
         ),
+        worker_package_median_slowdown AS (
+          SELECT worker_id, percentile_disc(0.5) WITHIN GROUP (ORDER BY slowdown) AS slowdown
+          FROM worker_package_pair_slowdown
+          GROUP BY worker_id, architecture, pname
+        ),
         worker_fit_rows_and_parallel_range AS (
           SELECT worker_id, SUM(row_count)::bigint AS fit_row_count,
                  MAX(other_builds) - MIN(other_builds) AS build_count_range
           FROM fitted
           GROUP BY worker_id
         )
-        SELECT worker_id, fit_row_count, build_count_range,
+        SELECT worker_id, COUNT(*) AS package_count, fit_row_count, build_count_range,
                percentile_disc(0.5) WITHIN GROUP (ORDER BY slowdown)::float8 AS slope
-        FROM worker_package_pair_slowdown
+        FROM worker_package_median_slowdown
         JOIN worker_fit_rows_and_parallel_range USING (worker_id)
         GROUP BY worker_id, fit_row_count, build_count_range
     "#,
@@ -273,15 +279,16 @@ gradient_db::sql! {
 
 const SLOWDOWN_HISTORY_WINDOW_HOURS: i64 = 24;
 const MIN_MEDIAN_BUILD_TIME_FOR_SLOWDOWN: std::time::Duration = std::time::Duration::from_secs(1);
+const MIN_PACKAGES_FOR_SLOWDOWN_SLOPE: i64 = 5;
 const MIN_ROWS_FOR_SLOWDOWN_SLOPE: i64 = 20;
 const MIN_CONCURRENT_BUILD_RANGE_FOR_SLOWDOWN_SLOPE: f64 = 4.0;
 const MAX_BUILD_CONTENTION_PER_BUILD: f64 = 0.5;
 
 fn trusted_slowdown_slope(row: &SlowdownPerBuildFitRow) -> Option<f64> {
-    (row.fit_row_count >= MIN_ROWS_FOR_SLOWDOWN_SLOPE
-        && row.build_count_range >= MIN_CONCURRENT_BUILD_RANGE_FOR_SLOWDOWN_SLOPE
-        && row.slope.is_finite())
-    .then(|| row.slope.clamp(0.0, MAX_BUILD_CONTENTION_PER_BUILD))
+    (row.package_count >= MIN_PACKAGES_FOR_SLOWDOWN_SLOPE
+        && row.fit_row_count >= MIN_ROWS_FOR_SLOWDOWN_SLOPE
+        && row.build_count_range >= MIN_CONCURRENT_BUILD_RANGE_FOR_SLOWDOWN_SLOPE)
+        .then(|| row.slope.clamp(0.0, MAX_BUILD_CONTENTION_PER_BUILD))
 }
 
 fn trusted_slowdown_by_worker(rows: Vec<SlowdownPerBuildFitRow>) -> HashMap<String, f64> {
@@ -929,6 +936,14 @@ mod tests {
         }
     }
 
+    const PACKAGE_ALONE_BUILD_MS: [(&str, i64); 5] = [
+        ("hello", 10_000),
+        ("curl", 60_000),
+        ("openssl", 300_000),
+        ("bash", 30_000),
+        ("zlib", 5_000),
+    ];
+
     fn runs_of(
         pname: &'static str,
         concurrent_builds: i32,
@@ -941,7 +956,7 @@ mod tests {
     async fn concurrent_build_slowdown_fit_learns_eight_percent_per_build() {
         let db = gradient_fixtures::database::TestDatabase::create().await;
         let conn = db.connection();
-        for (pname, alone_ms) in [("hello", 10_000), ("curl", 60_000), ("openssl", 300_000)] {
+        for (pname, alone_ms) in PACKAGE_ALONE_BUILD_MS {
             insert_build_metrics(&conn, runs_of(pname, 0, alone_ms)).await;
             insert_build_metrics(&conn, runs_of(pname, 10, alone_ms * 18 / 10)).await;
         }
@@ -961,17 +976,15 @@ mod tests {
         let conn = db.connection();
         for others in [0, 2, 5, 9, 14] {
             insert_build_metrics(&conn, runs_of("unit-file", others, 300)).await;
-            insert_build_metrics(&conn, runs_of("wrapper", others, 4_000)).await;
+            for (pname, alone_ms) in PACKAGE_ALONE_BUILD_MS {
+                insert_build_metrics(&conn, runs_of(pname, others, alone_ms)).await;
+            }
         }
-        insert_build_metrics(
-            &conn,
-            [
-                ("unit-file", 14, 3_000),
-                ("wrapper", 9, 40_000),
-                ("wrapper", 14, 40_000),
-            ],
-        )
-        .await;
+        insert_build_metrics(&conn, [("unit-file", 14, 3_000)]).await;
+        for (pname, alone_ms) in PACKAGE_ALONE_BUILD_MS {
+            let outliers = [9, 14].map(|others| (pname, others, alone_ms * 10));
+            insert_build_metrics(&conn, outliers).await;
+        }
 
         let learned = concurrent_build_slowdown_fit(&conn, gradient_types::now())
             .await
@@ -983,6 +996,86 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn one_package_builds_learn_no_slowdown() {
+        let db = gradient_fixtures::database::TestDatabase::create().await;
+        let conn = db.connection();
+        insert_build_metrics(&conn, [("wrapper", 0, 10_000); 10]).await;
+        insert_build_metrics(&conn, [("wrapper", 5, 100_000); 10]).await;
+
+        let learned = concurrent_build_slowdown_fit(&conn, gradient_types::now())
+            .await
+            .expect("the fit query runs");
+
+        assert!(learned.is_empty(), "{learned:?}");
+        db.finish().await;
+    }
+
+    #[tokio::test]
+    async fn learned_slowdown_needs_five_packages() {
+        let db = gradient_fixtures::database::TestDatabase::create().await;
+        let conn = db.connection();
+        for (worker_id, packages) in [
+            ("w1", &PACKAGE_ALONE_BUILD_MS[..4]),
+            ("w2", &PACKAGE_ALONE_BUILD_MS),
+        ] {
+            for &(pname, alone_ms) in packages {
+                let runs = [
+                    runs_of(pname, 0, alone_ms),
+                    runs_of(pname, 10, alone_ms * 18 / 10),
+                ];
+                insert_worker_build_metrics(&conn, worker_id, None, runs.concat()).await;
+            }
+        }
+
+        let learned = concurrent_build_slowdown_fit(&conn, gradient_types::now())
+            .await
+            .expect("the fit query runs");
+
+        assert!(!learned.contains_key("w1"), "{learned:?}");
+        assert!((0.075..=0.085).contains(&learned["w2"]), "{learned:?}");
+        db.finish().await;
+    }
+
+    #[tokio::test]
+    async fn learned_slowdown_ignores_outlier_package() {
+        let db = gradient_fixtures::database::TestDatabase::create().await;
+        let conn = db.connection();
+        for others in 0..10 {
+            let slowed_ms = 10_000 + 4_000 * i64::from(others);
+            insert_build_metrics(&conn, runs_of("wrapper", others, slowed_ms)).await;
+        }
+        for (pname, alone_ms) in PACKAGE_ALONE_BUILD_MS {
+            insert_build_metrics(&conn, runs_of(pname, 0, alone_ms)).await;
+            insert_build_metrics(&conn, runs_of(pname, 10, alone_ms)).await;
+        }
+
+        let learned = concurrent_build_slowdown_fit(&conn, gradient_types::now())
+            .await
+            .expect("the fit query runs");
+
+        let slope = learned["w1"];
+        assert!(slope < 0.01, "worker slope {slope}");
+        db.finish().await;
+    }
+
+    #[tokio::test]
+    async fn infinite_slowdown_caps_at_half() {
+        let db = gradient_fixtures::database::TestDatabase::create().await;
+        let conn = db.connection();
+        for (pname, alone_ms) in PACKAGE_ALONE_BUILD_MS {
+            insert_build_metrics(&conn, runs_of(pname, 2, alone_ms)).await;
+            insert_build_metrics(&conn, runs_of(pname, 8, alone_ms * 9 / 2)).await;
+        }
+
+        let learned = concurrent_build_slowdown_fit(&conn, gradient_types::now())
+            .await
+            .expect("the fit query runs");
+
+        assert_eq!(learned.get("w1"), Some(&0.5));
+        db.finish().await;
+    }
+
+    #[tokio::test]
     async fn slow_long_builds_learned_despite_short_builds() {
         let db = gradient_fixtures::database::TestDatabase::create().await;
         let conn = db.connection();
@@ -990,8 +1083,10 @@ mod tests {
             for pname in ["unit-file", "wrapper", "man-page", "symlinks"] {
                 insert_build_metrics(&conn, runs_of(pname, others, 300)).await;
             }
-            let slowed_ms = 60_000 * (100 + 8 * i64::from(others)) / 100;
-            insert_build_metrics(&conn, runs_of("openssl", others, slowed_ms)).await;
+            for (pname, alone_ms) in PACKAGE_ALONE_BUILD_MS {
+                let slowed_ms = alone_ms * (100 + 8 * i64::from(others)) / 100;
+                insert_build_metrics(&conn, runs_of(pname, others, slowed_ms)).await;
+            }
         }
 
         let learned = concurrent_build_slowdown_fit(&conn, gradient_types::now())
@@ -1008,7 +1103,7 @@ mod tests {
         let db = gradient_fixtures::database::TestDatabase::create().await;
         let conn = db.connection();
         for (worker_id, speed_factor) in [("w1", 1), ("w2", 2)] {
-            for (pname, alone_ms) in [("hello", 10_000), ("curl", 60_000), ("openssl", 300_000)] {
+            for (pname, alone_ms) in PACKAGE_ALONE_BUILD_MS {
                 let alone_ms = alone_ms * speed_factor;
                 let runs = [
                     runs_of(pname, 0, alone_ms),
@@ -1036,7 +1131,7 @@ mod tests {
     async fn build_time_on_one_worker_does_not_change_other_slowdown() {
         let db = gradient_fixtures::database::TestDatabase::create().await;
         let conn = db.connection();
-        for (pname, alone_ms) in [("hello", 10_000), ("curl", 60_000), ("openssl", 300_000)] {
+        for (pname, alone_ms) in PACKAGE_ALONE_BUILD_MS {
             for others in [0, 10] {
                 let slowed_ms = alone_ms * (100 + 8 * i64::from(others)) / 100;
                 insert_build_metrics(&conn, runs_of(pname, others, slowed_ms)).await;
@@ -1059,6 +1154,7 @@ mod tests {
         let fit = |fit_row_count, slope| {
             trusted_slowdown_slope(&SlowdownPerBuildFitRow {
                 worker_id: "w1".into(),
+                package_count: 5,
                 fit_row_count,
                 build_count_range: 10.0,
                 slope,
@@ -1069,7 +1165,7 @@ mod tests {
         assert_eq!(fit(20, 0.08), Some(0.08));
         assert_eq!(fit(20, 0.9), Some(0.5));
         assert_eq!(fit(20, -0.1), Some(0.0));
-        assert_eq!(fit(20, f64::INFINITY), None);
+        assert_eq!(fit(20, f64::INFINITY), Some(0.5));
     }
 
     #[test]
@@ -1077,6 +1173,7 @@ mod tests {
         let fit = |build_count_range| {
             trusted_slowdown_slope(&SlowdownPerBuildFitRow {
                 worker_id: "w1".into(),
+                package_count: 5,
                 fit_row_count: 20,
                 build_count_range,
                 slope: 0.08,
@@ -1091,7 +1188,7 @@ mod tests {
     async fn only_wide_parallel_build_range_gets_slowdown() {
         let db = gradient_fixtures::database::TestDatabase::create().await;
         let conn = db.connection();
-        for (pname, alone_ms) in [("hello", 10_000), ("curl", 60_000), ("openssl", 300_000)] {
+        for (pname, alone_ms) in PACKAGE_ALONE_BUILD_MS {
             insert_build_metrics(&conn, runs_of(pname, 0, alone_ms)).await;
             insert_build_metrics(&conn, runs_of(pname, 10, alone_ms * 18 / 10)).await;
             let close = [
@@ -1114,7 +1211,7 @@ mod tests {
     async fn concurrent_build_slowdown_fit_needs_two_concurrency_levels() {
         let db = gradient_fixtures::database::TestDatabase::create().await;
         let conn = db.connection();
-        for (pname, ms) in [("hello", 10_000), ("curl", 60_000), ("openssl", 300_000)] {
+        for (pname, ms) in PACKAGE_ALONE_BUILD_MS {
             insert_build_metrics(&conn, runs_of(pname, 5, ms)).await;
             insert_build_metrics(&conn, runs_of(pname, 5, ms * 2)).await;
         }
@@ -1131,7 +1228,7 @@ mod tests {
     async fn concurrent_build_slowdown_fit_ignores_builds_without_cpu_metrics() {
         let db = gradient_fixtures::database::TestDatabase::create().await;
         let conn = db.connection();
-        for (pname, alone_ms) in [("hello", 10_000), ("curl", 60_000), ("openssl", 300_000)] {
+        for (pname, alone_ms) in PACKAGE_ALONE_BUILD_MS {
             insert_build_metrics(&conn, runs_of(pname, 0, alone_ms)).await;
             insert_build_metrics(&conn, runs_of(pname, 10, alone_ms * 18 / 10)).await;
         }
