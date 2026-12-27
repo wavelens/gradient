@@ -126,12 +126,13 @@ export class DashboardTaskTableComponent implements OnInit {
     (this.data()?.tasks ?? []).map((t) => {
       const tally = t.latest && t.latest_evaluation_build_counts ? buildTally(t.latest_evaluation_build_counts, t.latest.status) : null;
       const pieces = tally?.overall ? getBuildCountTextPieces(tally) : [];
+      const [, ...notBuiltPieces] = pieces;
       return {
         ...t,
         history: t.history.slice(-this.history()),
         evaluationNoNumbersText: evaluationNoNumbersText(t),
         builtOfTotalText: tally?.overall ? `${tally.built} of ${tally.total}` : '',
-        mostImportantSettledCount: pieces.find((piece) => piece.tone !== 'built' && piece.tone !== 'building') ?? pieces.find((piece) => piece.tone === 'building') ?? null,
+        notBuiltCount: notBuiltPieces.find((piece) => piece.tone !== 'building') ?? notBuiltPieces[0] ?? null,
         buildCountLine: pieces.map((piece) => piece.text).join(' · '),
         taskNameEqualsProjectName: t.task_display_name === t.project_display_name,
       };
