@@ -75,7 +75,7 @@ crate::sql! {
          FROM build_job bj JOIN derivation_build db ON db.id = bj.derivation_build \
          WHERE bj.evaluation = ANY($1) AND bj.status_at_evaluation_end IS NULL AND db.status = 2 \
            AND NOT EXISTS (SELECT 1 FROM entry_point ep \
-                           WHERE ep.evaluation = bj.evaluation AND ep.derivation = bj.derivation) \
+                           WHERE ep.evaluation = bj.evaluation AND ep.derivation = db.derivation) \
          GROUP BY 1",
         params = [EvaluationIds(64)],
         tier = Bulk;
@@ -102,8 +102,8 @@ async fn uncached_building_dependency_counts<C: ConnectionTrait>(
         .collect())
 }
 
-/// Both status changes and new build jobs advance `graph_version`. The counts stay valid while the
-/// evaluation version is unchanged.
+/// Status changes, new build jobs and new entry points advance `graph_version`. The counts stay valid
+/// while the evaluation version is unchanged.
 async fn cached_counts_with_version_check<T: Clone + Default>(
     cache: &Latest<EvaluationId, (i64, T)>,
     evaluations_with_graph_version: &[(EvaluationId, i64)],
@@ -386,10 +386,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn building_dependencies_exclude_entry_points_and_builds_not_running_now() {
+    async fn building_dependencies_exclude_own_entry_points_and_builds_not_running_now() {
         use gradient_fixtures::shape::shape;
 
-        let (evaluation, idle) = (EvaluationId::now_v7(), EvaluationId::now_v7());
+        let (evaluation, other_evaluation) = (EvaluationId::now_v7(), EvaluationId::now_v7());
         let drv = |letter: &str| format!("{}-{letter}.drv", letter.repeat(32));
         let db = shape()
             .evaluation(evaluation)
@@ -410,8 +410,8 @@ mod tests {
             .build_status(BuildStatus::Building)
             .job()
             .job_option(|job| job.status_at_evaluation_end = Some(BuildStatus::Building))
-            .evaluation(idle)
-            .derivation(&drv("d"))
+            .evaluation(other_evaluation)
+            .derivation(&drv("a"))
             .job()
             .into_database()
             .await;
@@ -420,13 +420,16 @@ mod tests {
         let counts = cached_building_dependency_counts(
             &db.connection(),
             &cache,
-            &[(evaluation, 1), (idle, 1)],
+            &[(evaluation, 1), (other_evaluation, 1)],
         )
         .await
         .unwrap();
         db.finish().await;
 
-        assert_eq!(counts, HashMap::from([(evaluation, 2), (idle, 0)]));
+        assert_eq!(
+            counts,
+            HashMap::from([(evaluation, 2), (other_evaluation, 1)])
+        );
     }
 
     #[tokio::test]
