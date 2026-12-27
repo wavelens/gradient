@@ -32,6 +32,7 @@ use crate::count::clamp_to_u32;
 use crate::exec::exec_messages::ExecInbox;
 use crate::exec::exec_messages::{GuestChannelCommand, GuestChannelReadBytesByChannelId};
 use crate::executor::AbortSignal;
+#[cfg(feature = "exec")]
 use crate::executor::failure::run_job_catching_panic;
 use crate::executor::timeline::JobTimeline;
 use crate::exit_clock;
