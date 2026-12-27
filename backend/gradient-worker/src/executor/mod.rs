@@ -22,6 +22,7 @@ pub(crate) mod failure;
 pub mod fetch;
 pub(crate) mod hash;
 pub(crate) mod input_fetch;
+mod locked_input_downloader;
 pub mod log_limit;
 mod prefetch;
 mod progress_report;

@@ -49,7 +49,7 @@ use git_blocking_thread::run_limited_git_network;
 pub use git_blocking_thread::{check_caller_waiting, run_cancellable_git_operation};
 pub use git_credentials::{GitOperationCredentials, HttpsGitCredential};
 pub use git_repository_limits::RepositoryLimitExceeded;
-pub(crate) use git_repository_limits::UnpackedRepositoryTotals;
+pub(crate) use git_repository_limits::{MAX_DIRECTORY_DEPTH, UnpackedRepositoryTotals};
 pub use git_transport_registration::initialize_libgit2_once;
 pub use github_read_token::add_worker_read_credential;
 pub use guarded_git_network_connections::set_default_git_http_client;

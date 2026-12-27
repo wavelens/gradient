@@ -19,8 +19,10 @@ use gradient_wire::types::{ImportOutcome, InputOutcome, Realisation};
 
 use super::AbortSignal;
 use super::eval::{Root, walk_and_publish};
+use super::locked_input_downloader::LockedInputDownloader;
 use crate::traits::{DrvReader, JobReporter};
 use gradient_wire::messages::QueryMode;
+use tracing::debug;
 
 type ImportFuture<'a> = Shared<BoxFuture<'a, Result<Vec<Realisation>, String>>>;
 type ImportsInFlight<'a> = Mutex<HashMap<String, ImportFuture<'a>>>;
@@ -181,6 +183,7 @@ impl InputProgressSink for NoProgress {
 
 pub(super) struct InputSource<'a> {
     reporter: &'a dyn JobReporter,
+    downloader: Option<Arc<LockedInputDownloader<'a>>>,
     in_flight: Mutex<HashMap<String, InputFuture<'a>>>,
 }
 
@@ -188,7 +191,15 @@ impl<'a> InputSource<'a> {
     pub(super) fn new(reporter: &'a dyn JobReporter) -> Self {
         Self {
             reporter,
+            downloader: None,
             in_flight: Mutex::default(),
+        }
+    }
+
+    pub(super) fn with_downloader(self, downloader: Option<LockedInputDownloader<'a>>) -> Self {
+        Self {
+            downloader: downloader.map(Arc::new),
+            ..self
         }
     }
 
@@ -203,12 +214,14 @@ impl<'a> InputSource<'a> {
             .store_path()
             .filter(|_| cache_fully_answers_request(&request))
             .map(str::to_owned);
+        let archive_url = allowed.public_tar_archive_url();
         let fetch = self
             .in_flight
             .lock()
             .entry(request.clone())
             .or_insert_with(|| {
-                fetch_input(self.reporter, request, store_path, progress)
+                let direct = self.downloader.clone().zip(archive_url);
+                fetch_input(self.reporter, request, store_path, direct, progress)
                     .boxed()
                     .shared()
             })
@@ -234,16 +247,30 @@ async fn fetch_input(
     reporter: &dyn JobReporter,
     request: String,
     store_path: Option<String>,
+    direct: Option<(Arc<LockedInputDownloader<'_>>, String)>,
     progress: Arc<dyn InputProgressSink>,
 ) -> Result<String, String> {
-    if let Some(path) = store_path
-        && in_cache(reporter, &path).await
-        && reporter
-            .pull_paths(vec![path.clone()], Arc::clone(&progress))
-            .await
-            .is_ok()
-    {
-        return Ok(serde_json::json!({ "storePath": path }).to_string());
+    if let Some(path) = store_path {
+        let answer = serde_json::json!({ "storePath": path }).to_string();
+        if in_cache(reporter, &path).await
+            && reporter
+                .pull_paths(vec![path.clone()], Arc::clone(&progress))
+                .await
+                .is_ok()
+        {
+            return Ok(answer);
+        }
+        if let Some((downloader, url)) = direct {
+            match downloader
+                .download_and_add_to_store(&url, &path, &*progress)
+                .await
+            {
+                Ok(()) => return Ok(answer),
+                Err(error) => {
+                    debug!(%path, error = %format!("{error:#}"), "the server fetches the input");
+                }
+            }
+        }
     }
 
     let outcome = reporter
@@ -383,6 +410,7 @@ fn hash_and_name(drv_path: &str) -> (&str, &str) {
 mod tests {
     use super::*;
     use gradient_test_support::prelude::*;
+    use gradient_wire::traits::WorkerStore as _;
 
     const SOURCE_A: &str = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-source.drv";
     const SOURCE_B: &str = "/nix/store/cccccccccccccccccccccccccccccccc-source.drv";
@@ -674,5 +702,139 @@ mod tests {
         assert_eq!(first, Err("HTTP error 404".to_owned()));
         assert_eq!(second, first);
         assert_eq!(reporter.input_requests().len(), 1);
+    }
+
+    fn input_archive() -> Vec<u8> {
+        let mut archive = tar::Builder::new(Vec::new());
+        let mut header = tar::Header::new_gnu();
+        header.set_mode(0o644);
+        header.set_size(5);
+        archive
+            .append_data(&mut header, "repo-abc/README", &b"hello"[..])
+            .unwrap();
+        archive.into_inner().unwrap()
+    }
+
+    fn store_path_of_input_archive() -> String {
+        let nar = nix_nar_with_one_file("README", b"hello");
+        gradient_test_support::fakes::worker_store::fake_nar_path("source", &nar)
+    }
+
+    fn nix_nar_with_one_file(name: &str, contents: &[u8]) -> Vec<u8> {
+        let mut nar = Vec::new();
+        for token in [
+            &b"nix-archive-1"[..],
+            b"(",
+            b"type",
+            b"directory",
+            b"entry",
+            b"(",
+            b"name",
+            name.as_bytes(),
+            b"node",
+            b"(",
+            b"type",
+            b"regular",
+            b"contents",
+            contents,
+            b")",
+            b")",
+            b")",
+        ] {
+            gradient_sources::nar_writer::string(&mut nar, token).unwrap();
+        }
+        nar
+    }
+
+    async fn host_with(response: wiremock::ResponseTemplate) -> wiremock::MockServer {
+        let host = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::any())
+            .respond_with(response)
+            .mount(&host)
+            .await;
+        host
+    }
+
+    async fn fetch_locked_archive(
+        reporter: &RecordingJobReporter,
+        store: &FakeWorkerStore,
+        host: &wiremock::MockServer,
+        attributes: serde_json::Value,
+        store_path: &str,
+    ) -> Result<String, String> {
+        let loopback = gradient_util::http_validation::UserUrlDestinationAllowlist::parse(&[
+            "127.0.0.0/8".to_owned(),
+        ])
+        .unwrap();
+        let client = gradient_util::http::HttpClientForUserSuppliedUrls::new(loopback).unwrap();
+        let mut args = serde_json::json!({
+            "type": "tarball", "url": format!("{}/source.tar", host.uri()),
+        });
+        args.as_object_mut()
+            .unwrap()
+            .extend(attributes.as_object().unwrap().clone());
+        let request = serde_json::json!({
+            "builtin": "fetchTree", "args": args, "storePath": store_path,
+        });
+        InputSource::new(reporter)
+            .with_downloader(Some(LockedInputDownloader::new(store, &client)))
+            .fetch(request.to_string(), Arc::new(NoProgress))
+            .await
+    }
+
+    #[tokio::test]
+    async fn a_locked_archive_is_downloaded_without_a_request_to_the_server() {
+        let reporter = RecordingJobReporter::new();
+        let store = FakeWorkerStore::new();
+        let host =
+            host_with(wiremock::ResponseTemplate::new(200).set_body_bytes(input_archive())).await;
+        let path = store_path_of_input_archive();
+
+        let answer = fetch_locked_archive(
+            &reporter,
+            &store,
+            &host,
+            serde_json::json!({"lastModified": 1}),
+            &path,
+        )
+        .await;
+
+        assert_eq!(
+            answer,
+            Ok(serde_json::json!({ "storePath": path }).to_string())
+        );
+        assert!(store.has_path(&path).await.unwrap());
+        assert!(reporter.input_requests().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_archive_that_cannot_be_used_is_fetched_through_the_server() {
+        let archive = || wiremock::ResponseTemplate::new(200).set_body_bytes(input_archive());
+        for (response, attributes) in [
+            (
+                wiremock::ResponseTemplate::new(404),
+                serde_json::json!({"lastModified": 1}),
+            ),
+            (
+                wiremock::ResponseTemplate::new(200).set_body_string("<html>sign in</html>"),
+                serde_json::json!({"lastModified": 1}),
+            ),
+            (archive(), serde_json::json!({"lastModified": 1})),
+            (archive(), serde_json::json!({})),
+        ] {
+            let reporter = RecordingJobReporter::new().with_input_outcome(INPUT, fetched());
+            let host = host_with(response).await;
+
+            let answer =
+                fetch_locked_archive(&reporter, &FakeWorkerStore::new(), &host, attributes, INPUT)
+                    .await;
+
+            let InputOutcome::Fetched { response } = fetched() else {
+                unreachable!()
+            };
+            assert_eq!(answer, Ok(response));
+            assert_eq!(reporter.input_requests().len(), 1);
+            assert_eq!(pulled(&reporter), vec![vec![INPUT.to_owned()]]);
+        }
     }
 }

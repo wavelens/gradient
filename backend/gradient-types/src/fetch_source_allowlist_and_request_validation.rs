@@ -271,6 +271,42 @@ impl AllowedFetchRequest {
         }
     }
 
+    pub fn public_tar_archive_url(&self) -> Option<String> {
+        let FetchRequestArguments::Tree(attributes) = &self.arguments else {
+            return None;
+        };
+        let attribute = |name: &str| attributes.0.get(name).and_then(Value::as_str);
+        let input_type = attribute("type")?;
+        if input_type == "tarball" {
+            return attribute("url").map(str::to_owned);
+        }
+
+        let host = host_for_flake_input(&attributes.0)?;
+        let (owner, repo) = (attribute("owner")?, attribute("repo")?);
+        let rev = attribute("rev")?;
+        let archive = format!("{rev}.tar.gz");
+        let project = format!("{}/{repo}", owner.replace("%2F", "/"));
+        let segments = match input_type {
+            "github" if host == "github.com" => vec![owner, repo, "archive", &archive],
+            "sourcehut" => vec![owner, repo, "archive", &archive],
+            "gitlab" => vec![
+                "api",
+                "v4",
+                "projects",
+                &project,
+                "repository",
+                "archive.tar.gz",
+            ],
+            _ => return None,
+        };
+        let mut url = url::Url::parse(&format!("https://{host}")).ok()?;
+        url.path_segments_mut().ok()?.extend(segments);
+        if input_type == "gitlab" {
+            url.query_pairs_mut().append_pair("sha", rev);
+        }
+        Some(url.into())
+    }
+
     pub fn host_and_port(&self) -> Option<(String, u16)> {
         let Some(url) = self.url_to_fetch() else {
             return match &self.arguments {
@@ -670,6 +706,44 @@ mod tests {
         let mercurial = tree(json!({"type": "hg", "url": "hg+ssh://hg@hg.lan/r"}));
         let mercurial = AllowedFetchRequest::parse(&mercurial).unwrap();
         assert_eq!(mercurial.host_and_port(), Some(("hg.lan".to_owned(), 22)));
+    }
+
+    #[test]
+    fn only_inputs_with_a_public_archive_have_an_archive_url() {
+        for (args, url) in [
+            (
+                json!({"type": "github", "owner": "o", "repo": "r", "rev": "abc"}),
+                Some("https://github.com/o/r/archive/abc.tar.gz"),
+            ),
+            (
+                json!({"type": "github", "owner": "..", "repo": "a/b?c", "rev": "abc"}),
+                Some("https://github.com/a%2Fb%3Fc/archive/abc.tar.gz"),
+            ),
+            (
+                json!({"type": "gitlab", "owner": "o%2Fsub", "repo": "r", "rev": "abc", "host": "git.lan"}),
+                Some(
+                    "https://git.lan/api/v4/projects/o%2Fsub%2Fr/repository/archive.tar.gz?sha=abc",
+                ),
+            ),
+            (
+                json!({"type": "sourcehut", "owner": "~o", "repo": "r", "rev": "abc"}),
+                Some("https://git.sr.ht/~o/r/archive/abc.tar.gz"),
+            ),
+            (
+                json!({"type": "tarball", "url": "https://host/x.tar.xz"}),
+                Some("https://host/x.tar.xz"),
+            ),
+            (
+                json!({"type": "github", "owner": "o", "repo": "r", "rev": "abc", "host": "git.lan"}),
+                None,
+            ),
+            (json!({"type": "github", "owner": "o", "repo": "r"}), None),
+            (json!({"type": "git", "url": "https://host/r"}), None),
+            (json!({"type": "file", "url": "https://host/f"}), None),
+        ] {
+            let request = AllowedFetchRequest::parse(&tree(args)).unwrap();
+            assert_eq!(request.public_tar_archive_url().as_deref(), url);
+        }
     }
 
     #[test]

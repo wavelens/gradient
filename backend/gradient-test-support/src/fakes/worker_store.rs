@@ -77,5 +77,5 @@ pub(crate) fn fake_store_path_hashes(paths: &HashSet<String>) -> Vec<String> {
 /// is holding the NAR length and a byte sum.
 pub fn fake_nar_path(name: &str, nar: &[u8]) -> String {
     let sum: u64 = nar.iter().map(|b| u64::from(*b)).sum();
-    format!("/nix/store/{:016x}{:016x}-{name}", nar.len(), sum)
+    format!("/nix/store/{:016}{:016}-{name}", nar.len(), sum)
 }

@@ -4,34 +4,59 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-use crate::git::{UnpackedRepositoryTotals, check_caller_waiting, run_cancellable_git_operation};
+use crate::git::{
+    MAX_DIRECTORY_DEPTH, UnpackedRepositoryTotals, check_caller_waiting,
+    run_cancellable_git_operation,
+};
+use crate::nar_writer::{
+    DirectoryEntry, LocalDirectorySource, NarSerializableDirectory, string, write_file_contents,
+    write_nar_of_directory_with_added_files,
+};
 use anyhow::{Context, Result, bail, ensure};
 use base64::Engine as _;
-use futures::StreamExt as _;
 use gradient_wire::traits::InputProgressSink;
 use sha2::{Digest, Sha256};
 use std::cell::Cell;
-use std::io::{self, Read};
-use std::path::{Component, Path, PathBuf};
+use std::collections::BTreeMap;
+use std::fs::File;
+use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::os::unix::ffi::OsStrExt as _;
+use std::os::unix::fs::FileExt as _;
+use std::path::{Component, Path};
 use std::rc::Rc;
 use tokio::io::AsyncWriteExt as _;
+use tokio_util::io::SyncIoBridge;
 
 const GIB: u64 = 1024 * 1024 * 1024;
 const MAX_TARBALL_BYTES: u64 = 2 * GIB;
 const MAX_ENTRY_HEADER_BYTES: u64 = 1024 * 1024;
+const MAX_FILE_NAME_BYTES: usize = 255;
+const MAX_SYMLINK_TARGET_BYTES: usize = 4095;
+const MAX_XZ_DECODER_BYTES: u64 = 256 * 1024 * 1024;
+const BUFFER_BYTES: usize = 256 * 1024;
 
 pub async fn nar_hash_of_dir(path: &Path) -> Result<String> {
-    let mut stream = harmonia_file_nar::NarByteStream::new(path.to_path_buf());
-    let runtime = tokio::runtime::Handle::current();
+    let root = LocalDirectorySource(path.to_path_buf());
+    hash_nar_on_blocking_thread(move |nar| write_nar_of_directory_with_added_files(&root, &[], nar))
+        .await
+}
+
+pub async fn tarball_source_nar_hash(
+    response: reqwest::Response,
+    progress: &dyn InputProgressSink,
+) -> Result<String> {
+    let tarball = FlatTarball::from_compressed_response(response, progress).await?;
+    hash_nar_on_blocking_thread(move |nar| tarball.write_nar(nar)).await
+}
+
+async fn hash_nar_on_blocking_thread(
+    write_nar: impl FnOnce(&mut dyn Write) -> Result<()> + Send + 'static,
+) -> Result<String> {
     let digest = run_cancellable_git_operation(move || {
-        runtime.block_on(async {
-            let mut hasher = Sha256::new();
-            while let Some(chunk) = stream.next().await {
-                check_caller_waiting()?;
-                hasher.update(&chunk.context("read NAR byte stream")?);
-            }
-            anyhow::Ok(hasher.finalize())
-        })
+        let mut nar = BufWriter::with_capacity(BUFFER_BYTES, HashWriter(Sha256::new()));
+        write_nar(&mut nar)?;
+        nar.flush()?;
+        anyhow::Ok(nar.get_ref().0.clone().finalize())
     })
     .await
     .context("hash task panicked")??;
@@ -42,46 +67,285 @@ pub async fn nar_hash_of_dir(path: &Path) -> Result<String> {
     ))
 }
 
-pub async fn tarball_source_nar_hash(
-    response: reqwest::Response,
-    progress: &dyn InputProgressSink,
-) -> Result<String> {
-    let archive = download_to_temp_file(response, progress).await?;
+struct HashWriter(Sha256);
 
-    let tmp = tempfile::tempdir().context("create extraction temp dir")?;
-    let tmp = run_cancellable_git_operation(move || {
-        extract_targz_stripped(archive.as_file(), tmp.path()).map(|()| tmp)
-    })
-    .await
-    .context("extraction task panicked")??;
+impl Write for HashWriter {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        check_caller_waiting()?;
+        self.0.update(bytes);
+        Ok(bytes.len())
+    }
 
-    nar_hash_of_dir(tmp.path()).await
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
-async fn download_to_temp_file(
-    mut resp: reqwest::Response,
-    progress: &dyn InputProgressSink,
-) -> Result<tempfile::NamedTempFile> {
-    let archive = tempfile::NamedTempFile::new().context("Create a source tarball file")?;
-    let mut file =
-        tokio::fs::File::from_std(archive.reopen().context("Create a source tarball file")?);
-    let total = resp.content_length();
-    let mut done = 0;
-    while let Some(chunk) = resp.chunk().await.context("read source tarball body")? {
-        done += chunk.len() as u64;
-        ensure!(
-            done <= MAX_TARBALL_BYTES,
-            "The source archive is larger than {} GiB.",
-            MAX_TARBALL_BYTES / GIB
-        );
-        file.write_all(&chunk)
-            .await
-            .context("Write the source tarball.")?;
-        progress.transfer(done, total);
-    }
-    file.flush().await.context("Write the source tarball.")?;
+#[derive(Debug)]
+pub struct FlatTarball {
+    contents: File,
+    root: BTreeMap<Vec<u8>, TreeEntry>,
+}
 
-    Ok(archive)
+#[derive(Debug)]
+enum TreeEntry {
+    Directory(BTreeMap<Vec<u8>, TreeEntry>),
+    File {
+        start: u64,
+        size: u64,
+        executable: bool,
+    },
+    Symlink(Vec<u8>),
+}
+
+impl FlatTarball {
+    pub async fn from_compressed_response(
+        mut response: reqwest::Response,
+        progress: &dyn InputProgressSink,
+    ) -> Result<Self> {
+        let (mut pipe, archive) = tokio::io::duplex(BUFFER_BYTES);
+        let unpack = run_cancellable_git_operation(move || {
+            Self::unpack(open_compressed_reader(SyncIoBridge::new(archive))?)
+        });
+        let download = async move {
+            let total = response.content_length();
+            let mut done = 0;
+            while let Some(chunk) = response.chunk().await.context("read source tarball body")? {
+                done += chunk.len() as u64;
+                ensure!(
+                    done <= MAX_TARBALL_BYTES,
+                    "The source archive is larger than {} GiB.",
+                    MAX_TARBALL_BYTES / GIB
+                );
+                if pipe.write_all(&chunk).await.is_err() {
+                    break;
+                }
+                progress.transfer(done, total);
+            }
+            Ok(())
+        };
+        let (tarball, downloaded) = tokio::join!(unpack, download);
+        downloaded?;
+        tarball.context("extraction task panicked")?
+    }
+
+    fn unpack(archive: impl Read) -> Result<Self> {
+        let allowed_bytes = Rc::new(Cell::new(MAX_ENTRY_HEADER_BYTES));
+        let mut archive = tar::Archive::new(LimitedEntryReader {
+            archive,
+            allowed_bytes: Rc::clone(&allowed_bytes),
+        });
+        let mut contents = BufWriter::with_capacity(
+            BUFFER_BYTES,
+            tempfile::tempfile().context("create a file for the source tarball")?,
+        );
+        let mut root = BTreeMap::new();
+        let mut totals = UnpackedRepositoryTotals::default();
+        let mut start = 0;
+
+        for entry in archive.entries().context("read tar entries")? {
+            let mut entry = entry.context("read tar entry")?;
+            let size = entry.size();
+            totals.add_file(size)?;
+            allowed_bytes.set(size + MAX_ENTRY_HEADER_BYTES);
+            let path = entry.path().context("entry path")?.into_owned();
+            let names = split_entry_names(&path)?;
+            if names.is_empty() {
+                totals.add_entry()?;
+                continue;
+            }
+
+            let kind = entry.header().entry_type();
+            let added = if kind.is_dir() {
+                TreeEntry::Directory(BTreeMap::new())
+            } else if kind.is_symlink() {
+                let target = entry
+                    .link_name_bytes()
+                    .with_context(|| format!("symlink {} without a target", path.display()))?;
+                ensure!(
+                    target.len() <= MAX_SYMLINK_TARGET_BYTES && !target.contains(&0),
+                    "tar entry {} has an invalid symlink target",
+                    path.display()
+                );
+                TreeEntry::Symlink(target.into_owned())
+            } else if kind.is_file() {
+                let copied = io::copy(&mut entry, &mut contents)
+                    .with_context(|| format!("unpack {}", path.display()))?;
+                ensure!(
+                    copied == size,
+                    "premature end of tar entry {}",
+                    path.display()
+                );
+                let file = TreeEntry::File {
+                    start,
+                    size,
+                    executable: entry.header().mode()? & 0o100 != 0,
+                };
+                start += size;
+                file
+            } else {
+                bail!(
+                    "tar entry {} is not a regular file, directory or symlink",
+                    path.display()
+                );
+            };
+            insert_tree_entry(&mut root, &names, added, &mut totals)
+                .with_context(|| format!("unpack {}", path.display()))?;
+        }
+
+        let contents = contents
+            .into_inner()
+            .context("write the source tarball contents")?;
+        Ok(Self { contents, root })
+    }
+
+    pub fn write_nar(&self, nar: &mut dyn Write) -> Result<()> {
+        let root = DirectoryView {
+            contents: &self.contents,
+            entries: &self.root,
+        };
+        write_nar_of_directory_with_added_files(&root, &[], nar)
+    }
+}
+
+fn open_compressed_reader<'a>(mut archive: impl Read + 'a) -> Result<Box<dyn Read + 'a>> {
+    const GZIP: [u8; 2] = [0x1f, 0x8b];
+    const XZ: [u8; 2] = [0xfd, b'7'];
+
+    let mut magic = [0; 2];
+    archive
+        .read_exact(&mut magic)
+        .context("read the start of the source tarball")?;
+    let archive = BufReader::with_capacity(BUFFER_BYTES, io::Cursor::new(magic).chain(archive));
+    Ok(match magic {
+        GZIP => Box::new(flate2::bufread::GzDecoder::new(archive)),
+        XZ => {
+            let decoder = xz2::stream::Stream::new_stream_decoder(MAX_XZ_DECODER_BYTES, 0)
+                .context("start the xz decoder")?;
+            Box::new(xz2::bufread::XzDecoder::new_stream(archive, decoder))
+        }
+        _ => Box::new(archive),
+    })
+}
+
+fn split_entry_names(path: &Path) -> Result<Vec<&[u8]>> {
+    let names = path
+        .components()
+        .skip(1)
+        .map(|component| match component {
+            Component::Normal(name)
+                if name.len() <= MAX_FILE_NAME_BYTES && !name.as_bytes().contains(&0) =>
+            {
+                Ok(name.as_bytes())
+            }
+            _ => bail!("tar entry {} outside the source directory", path.display()),
+        })
+        .collect::<Result<Vec<_>>>()?;
+    ensure!(
+        names.len() <= MAX_DIRECTORY_DEPTH,
+        "tar entry {} nests deeper than {MAX_DIRECTORY_DEPTH} levels",
+        path.display()
+    );
+    Ok(names)
+}
+
+fn insert_tree_entry(
+    directory: &mut BTreeMap<Vec<u8>, TreeEntry>,
+    names: &[&[u8]],
+    added: TreeEntry,
+    totals: &mut UnpackedRepositoryTotals,
+) -> Result<()> {
+    let [ancestors @ .., name] = names else {
+        return Ok(());
+    };
+    let mut directory = directory;
+    for ancestor in ancestors {
+        if !directory.contains_key(*ancestor) {
+            totals.add_entry()?;
+            directory.insert(ancestor.to_vec(), TreeEntry::Directory(BTreeMap::new()));
+        }
+        directory = match directory.get_mut(*ancestor) {
+            Some(TreeEntry::Directory(below)) => below,
+            _ => bail!("tar entry below a file or symlink"),
+        };
+    }
+    totals.add_entry()?;
+    match (directory.get(*name), &added) {
+        (Some(TreeEntry::Directory(_)), TreeEntry::Directory(_)) => {}
+        (Some(TreeEntry::Directory(_)), _) | (Some(_), TreeEntry::Directory(_)) => {
+            bail!("tar entry is both a directory and a file")
+        }
+        _ => {
+            directory.insert(name.to_vec(), added);
+        }
+    }
+    Ok(())
+}
+
+struct DirectoryView<'a> {
+    contents: &'a File,
+    entries: &'a BTreeMap<Vec<u8>, TreeEntry>,
+}
+
+impl<'a> NarSerializableDirectory for DirectoryView<'a> {
+    type File = &'a TreeEntry;
+
+    fn entries(&self) -> Result<Vec<(Vec<u8>, DirectoryEntry<Self>)>> {
+        Ok(self
+            .entries
+            .iter()
+            .map(|(name, entry)| {
+                let node = match entry {
+                    TreeEntry::Directory(entries) => DirectoryEntry::Directory(DirectoryView {
+                        contents: self.contents,
+                        entries,
+                    }),
+                    TreeEntry::File {
+                        executable: true, ..
+                    } => DirectoryEntry::File {
+                        file: entry,
+                        mode: 0o100755,
+                    },
+                    TreeEntry::File { .. } => DirectoryEntry::File {
+                        file: entry,
+                        mode: 0o100644,
+                    },
+                    TreeEntry::Symlink(_) => DirectoryEntry::File {
+                        file: entry,
+                        mode: 0o120000,
+                    },
+                };
+                (name.clone(), node)
+            })
+            .collect())
+    }
+
+    fn write_file_contents(&self, file: &&'a TreeEntry, nar: &mut dyn Write) -> Result<()> {
+        match file {
+            TreeEntry::File { start, size, .. } => {
+                let contents = FilePartReader {
+                    file: self.contents,
+                    position: *start,
+                };
+                write_file_contents(contents, *size, nar)
+            }
+            TreeEntry::Symlink(target) => string(nar, target),
+            TreeEntry::Directory(_) => bail!("a directory has no contents"),
+        }
+    }
+}
+
+struct FilePartReader<'a> {
+    file: &'a File,
+    position: u64,
+}
+
+impl Read for FilePartReader<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let read = self.file.read_at(buffer, self.position)?;
+        self.position += read as u64;
+        Ok(read)
+    }
 }
 
 struct LimitedEntryReader<R> {
@@ -104,75 +368,6 @@ impl<R: Read> Read for LimitedEntryReader<R> {
             .set(self.allowed_bytes.get() - read as u64);
         Ok(read)
     }
-}
-
-fn extract_targz_stripped(archive: impl Read, dest: &Path) -> Result<()> {
-    let allowed_bytes = Rc::new(Cell::new(MAX_ENTRY_HEADER_BYTES));
-    let mut archive = tar::Archive::new(LimitedEntryReader {
-        archive: flate2::read::GzDecoder::new(std::io::BufReader::new(archive)),
-        allowed_bytes: Rc::clone(&allowed_bytes),
-    });
-    archive.set_preserve_permissions(false);
-    archive.set_preserve_mtime(false);
-    let mut totals = UnpackedRepositoryTotals::default();
-
-    for entry in archive.entries().context("read tar entries")? {
-        let mut entry = entry.context("read tar entry")?;
-        totals.add_entry()?;
-        totals.add_file(entry.size())?;
-        allowed_bytes.set(entry.size() + MAX_ENTRY_HEADER_BYTES);
-        let path = entry.path().context("entry path")?.into_owned();
-
-        let mut comps = path.components();
-        comps.next();
-        let stripped: PathBuf = comps.as_path().to_path_buf();
-        if stripped.as_os_str().is_empty() {
-            continue;
-        }
-        if !stripped
-            .components()
-            .all(|component| matches!(component, Component::Normal(_)))
-        {
-            bail!("tar entry {} outside the source directory", path.display());
-        }
-        let kind = entry.header().entry_type();
-        if !(kind.is_file() || kind.is_dir() || kind.is_symlink()) {
-            bail!(
-                "tar entry {} is not a regular file, directory or symlink",
-                path.display()
-            );
-        }
-        check_existing_ancestor_directories_are_not_symlinks(dest, &stripped)?;
-
-        let out = dest.join(&stripped);
-        if let Some(parent) = out.parent() {
-            std::fs::create_dir_all(parent)
-                .with_context(|| format!("mkdir {}", parent.display()))?;
-        }
-
-        entry
-            .unpack(&out)
-            .with_context(|| format!("unpack {}", out.display()))?;
-    }
-
-    Ok(())
-}
-
-fn check_existing_ancestor_directories_are_not_symlinks(dest: &Path, entry: &Path) -> Result<()> {
-    let mut ancestor = dest.to_path_buf();
-    for component in entry.parent().into_iter().flat_map(Path::components) {
-        ancestor.push(component);
-        match std::fs::symlink_metadata(&ancestor) {
-            Ok(metadata) if metadata.file_type().is_symlink() => bail!(
-                "tar entry {} went through symlink {}",
-                entry.display(),
-                ancestor.display()
-            ),
-            Ok(_) => {}
-            Err(_) => break,
-        }
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -219,8 +414,7 @@ mod tests {
             gz.finish().unwrap()
         };
         let extract = |archive: Vec<u8>| {
-            let dest = tempfile::tempdir().unwrap();
-            let error = extract_targz_stripped(archive.as_slice(), dest.path()).unwrap_err();
+            let error = unpack(&archive).unwrap_err();
             format!("{error:#}")
         };
 
@@ -235,41 +429,99 @@ mod tests {
         assert!(long_name.contains("longer than allowed"), "{long_name}");
     }
 
-    fn extract(entries: &[(&[u8], tar::EntryType, &[u8])]) -> (tempfile::TempDir, Result<()>) {
-        let outer = tempfile::tempdir().unwrap();
-        let dest = outer.path().join("source");
-        std::fs::create_dir(&dest).unwrap();
-        let outcome = extract_targz_stripped(&targz(entries)[..], &dest);
-        (outer, outcome)
+    fn unpack(archive: &[u8]) -> Result<FlatTarball> {
+        FlatTarball::unpack(open_compressed_reader(archive)?)
+    }
+
+    fn nar_of(tarball: &FlatTarball) -> Vec<u8> {
+        let mut nar = Vec::new();
+        tarball.write_nar(&mut nar).unwrap();
+        nar
     }
 
     #[test]
-    fn a_regular_tarball_with_a_symlink_is_extracted_without_its_top_directory() {
-        let (outer, outcome) = extract(&[
-            (b"repo-abc/README", tar::EntryType::Regular, b"hello"),
-            (b"repo-abc/link", tar::EntryType::Symlink, b"README"),
-        ]);
-        outcome.unwrap();
-        let dest = outer.path().join("source");
-        assert_eq!(std::fs::read(dest.join("README")).unwrap(), b"hello");
-        assert!(dest.join("link").symlink_metadata().unwrap().is_symlink());
+    fn a_tarball_has_the_nar_of_its_unpacked_files_in_every_compression() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let source = tempfile::tempdir().unwrap();
+        let root = source.path();
+        std::fs::create_dir_all(root.join("foo/deep")).unwrap();
+        std::fs::create_dir(root.join("empty")).unwrap();
+        for (name, contents) in [
+            ("foo/deep/file", &b"x"[..]),
+            ("foo.nix", b"{ }"),
+            ("foo-bar", &[7; 100_000]),
+            ("nothing", b""),
+            ("run", b"#!"),
+        ] {
+            std::fs::write(root.join(name), contents).unwrap();
+        }
+        std::fs::set_permissions(root.join("run"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let long_name = "n".repeat(200);
+        std::fs::write(root.join(&long_name), "long").unwrap();
+        std::os::unix::fs::symlink(format!("../{long_name}"), root.join("link")).unwrap();
+
+        let mut archive = tar::Builder::new(Vec::new());
+        archive.follow_symlinks(false);
+        archive.append_dir_all("repo-abc", root).unwrap();
+        let archive = archive.into_inner().unwrap();
+        let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        gzip.write_all(&archive).unwrap();
+        let mut xz = xz2::write::XzEncoder::new(Vec::new(), 1);
+        xz.write_all(&archive).unwrap();
+
+        let mut expected = Vec::new();
+        write_nar_of_directory_with_added_files(
+            &LocalDirectorySource(root.to_path_buf()),
+            &[],
+            &mut expected,
+        )
+        .unwrap();
+        for compressed in [archive, gzip.finish().unwrap(), xz.finish().unwrap()] {
+            assert!(nar_of(&unpack(&compressed).unwrap()) == expected);
+        }
     }
 
     #[test]
-    fn an_entry_with_a_parent_component_is_rejected() {
-        let (outer, outcome) = extract(&[(b"repo-abc/../escaped", tar::EntryType::Regular, b"x")]);
-        assert!(outcome.is_err());
-        assert!(!outer.path().join("escaped").exists());
+    fn a_cut_off_archive_is_rejected() {
+        let whole = targz(&[(b"repo-abc/file", tar::EntryType::Regular, &[9; 5000])]);
+        for length in [0, 1, whole.len() / 2] {
+            assert!(unpack(&whole[..length]).is_err(), "{length}");
+        }
     }
 
     #[test]
-    fn an_entry_written_through_a_symlinked_directory_is_rejected() {
-        let (outer, outcome) = extract(&[
-            (b"repo-abc/out", tar::EntryType::Symlink, b".."),
-            (b"repo-abc/out/escaped", tar::EntryType::Regular, b"x"),
-        ]);
-        assert!(outcome.is_err());
-        assert!(!outer.path().join("escaped").exists());
+    fn an_entry_outside_the_source_or_below_a_file_or_symlink_is_rejected() {
+        let regular = tar::EntryType::Regular;
+        for entries in [
+            &[(&b"repo-abc/../escaped"[..], regular, &b"x"[..])][..],
+            &[
+                (b"repo-abc/out", tar::EntryType::Symlink, b".."),
+                (b"repo-abc/out/escaped", regular, b"x"),
+            ],
+            &[
+                (b"repo-abc/out", regular, b"x"),
+                (b"repo-abc/out/below", regular, b"x"),
+            ],
+            &[
+                (b"repo-abc/out/below", regular, b"x"),
+                (b"repo-abc/out", regular, b"x"),
+            ],
+        ] {
+            assert!(unpack(&targz(entries)).is_err(), "{entries:?}");
+        }
+    }
+
+    #[test]
+    fn a_path_with_too_many_directories_is_rejected() {
+        let mut archive = tar::Builder::new(Vec::new());
+        let mut header = tar::Header::new_gnu();
+        header.set_mode(0o644);
+        header.set_size(0);
+        let path = "d/".repeat(MAX_DIRECTORY_DEPTH + 2) + "file";
+        archive.append_data(&mut header, path, io::empty()).unwrap();
+
+        assert!(unpack(&archive.into_inner().unwrap()).is_err());
     }
 
     #[test]
@@ -280,8 +532,8 @@ mod tests {
             tar::EntryType::Char,
             tar::EntryType::Fifo,
         ] {
-            let (_outer, outcome) = extract(&[(b"repo-abc/link", kind, b"")]);
-            assert!(outcome.is_err(), "{kind:?}");
+            let archive = targz(&[(b"repo-abc/link", kind, b"")]);
+            assert!(unpack(&archive).is_err(), "{kind:?}");
         }
     }
 }

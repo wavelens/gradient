@@ -49,7 +49,8 @@ pub struct InputFetchJob {
 }
 
 const CHANNEL_HEAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
-const MAX_INPUT_DOWNLOAD_TIME: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+pub(super) const MAX_INPUT_DOWNLOAD_TIME: std::time::Duration =
+    std::time::Duration::from_secs(60 * 60);
 const MAX_INPUT_BYTES: u64 = 64 << 30;
 const FLAKE_LOCK_QUERY_PARAM_NAMES: &[&str] = &["narHash", "rev", "revCount", "lastModified"];
 const NIX_FETCH_SSH_PRIVATE_KEY_FILE_NAME: &str = "key";

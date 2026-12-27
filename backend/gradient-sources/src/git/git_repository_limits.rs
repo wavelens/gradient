@@ -16,7 +16,7 @@ const GIB: u64 = 1024 * 1024 * 1024;
 const MAX_UNPACKED_ENTRIES: u64 = 2_000_000;
 const MAX_UNPACKED_BYTES: u64 = 16 * GIB;
 const MAX_UNPACKED_FILE_BYTES: u64 = 2 * GIB;
-const MAX_DIRECTORY_DEPTH: usize = 256;
+pub(crate) const MAX_DIRECTORY_DEPTH: usize = 256;
 const MAX_SUBMODULES: usize = 1000;
 const MAX_SUBMODULE_DEPTH: usize = 32;
 

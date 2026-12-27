@@ -3085,7 +3085,6 @@ dependencies = [
  "gradient-util",
  "gradient-wildcard",
  "gradient-wire",
- "harmonia-file-nar",
  "harmonia-store-path",
  "harmonia-store-remote",
  "harmonia-utils-hash",
@@ -3108,6 +3107,7 @@ dependencies = [
  "tracing-subscriber",
  "url",
  "wiremock",
+ "xz2",
 ]
 
 [[package]]
@@ -3535,6 +3535,7 @@ dependencies = [
  "sha1 0.11.0",
  "sha2 0.11.1",
  "sysinfo",
+ "tar",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",

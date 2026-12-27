@@ -12,6 +12,7 @@ pub mod evaluator;
 pub mod flake_lock;
 pub mod git;
 pub mod legacy_flake;
+pub mod nar_writer;
 pub mod secret;
 pub mod server_key_columns;
 pub mod ssh_key;

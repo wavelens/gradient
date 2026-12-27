@@ -38,8 +38,9 @@ Flake jobs fetch and evaluate a flake. The server can pick the steps at queue ti
 2. Run the flake update generator for a job with `input_update`.
 3. Serialise the tree at the pinned commit as a NAR, without a nix process. Add the NAR to the store as `<narHash>-source`, the path of `nix flake prefetch` for the same tree.
 4. Leave out inputs with an override. Overrides apply at evaluation. Override names without a matching input end up as `EvalMessage` warnings.
-5. Pull missing locked inputs from the Gradient cache. Fetch the rest with `builtins.fetchTree` in an eval worker.
-    - Inputs of the same second-level domain (such as `github.com`) download in sequence. Different domains download in parallel.
+5. Fetch missing locked inputs from the Gradient cache. Download the remaining archives directly from the host, at most 8 at a time. Send the other inputs to the server via `InputRequest`. See [Missing Inputs](#evaluate).
+    - The added store path has to match the path of `flake.lock`. Otherwise, the server receives `InputRequest`.
+    - The server needs to record that input path. Unapproved pull requests always evaluate with `InputRequest`.
     - Failed inputs drop out with a warning.
 6. Report `FetchResult { flake_source }`.
 7. Upload the source and the inputs with a `Push` cache query. Upload and evaluation steps of the same job run side by side.

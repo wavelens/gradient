@@ -34,7 +34,6 @@ chrono      = { workspace = true }
 flate2      = { workspace = true }
 futures     = { workspace = true }
 git2        = { workspace = true }
-harmonia-file-nar     = { workspace = true }
 harmonia-store-path   = { workspace = true }
 harmonia-store-remote = { workspace = true }
 harmonia-utils-hash   = { workspace = true }
@@ -49,9 +48,10 @@ tar         = { workspace = true }
 tempfile    = { workspace = true }
 thiserror   = { workspace = true }
 tokio       = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "sync", "process", "fs", "io-util", "time"] }
-tokio-util  = { workspace = true }
+tokio-util  = { workspace = true, features = ["io-util"] }
 tracing     = { workspace = true }
 url         = { workspace = true }
+xz2         = { workspace = true }
 
 crypter         = { workspace = true }
 ed25519-compact = { workspace = true }

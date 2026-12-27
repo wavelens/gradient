@@ -32,10 +32,11 @@ use super::capped_regular_file_below_trusted_root_reader::{
 };
 use super::dependencies::{InputSource, NoProgress};
 use super::failure::BuildError;
+use super::locked_input_downloader::LockedInputDownloader;
 use super::progress_report::ChangeReporter;
-use super::source::AddedFile;
 use crate::proto::credentials::JobCredentials;
 use gradient_sources::legacy_flake::ExistingNixFiles;
+use gradient_sources::nar_writer::AddedFile;
 
 pub struct FetchOutcome {
     pub source_path: String,
@@ -315,7 +316,10 @@ async fn clone_job_repository_and_update_inputs_with_git_credentials(
     let sink = updater.eval_progress_sink();
     let fetched = {
         let _phase = updater.start_phase(JobPhase::LoadFlakeInputs);
-        let source = InputSource::new(&*updater);
+        let source = InputSource::new(&*updater).with_downloader(
+            (!job.hide_other_evaluations)
+                .then(|| LockedInputDownloader::new(store, git_credentials.http_client())),
+        );
         fetch_inputs(inputs, store, &source, &*sink).await?
     };
     send_fetch_warnings(updater, &fetched.warnings).await?;
