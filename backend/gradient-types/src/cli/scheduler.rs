@@ -49,12 +49,4 @@ pub struct SchedulerArgs {
     /// no connected workers remain.
     #[arg(default_value = "3600")]
     pub input_fetch_timeout_secs: NonZeroU64,
-
-    /// The window in seconds around a build's expected upload time where other builds' uploads count
-    /// as simultaneous. These uploads and all due downloads need storage time. The scheduler can
-    /// subtract 1 point from the build score for each second of that storage time. Only builds with a
-    /// transfer larger than 1 MiB get a penalty. Uploads that don't start within this many seconds of
-    /// the expected time no longer count. Use 0 to disable the score penalty.
-    #[arg(default_value = "120")]
-    pub storage_backlog_secs: u64,
 }

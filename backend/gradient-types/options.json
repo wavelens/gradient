@@ -1127,16 +1127,6 @@
     "values": []
   },
   {
-    "group": "scheduler",
-    "field": "storage_backlog_secs",
-    "flag": "scheduler-storage-backlog-secs",
-    "env": "GRADIENT_SCHEDULER_STORAGE_BACKLOG_SECS",
-    "type": "u64",
-    "description": "The window in seconds around a build's expected upload time where other builds' uploads count\nas simultaneous. These uploads and all due downloads need storage time. The scheduler can\nsubtract 1 point from the build score for each second of that storage time. Only builds with a\ntransfer larger than 1 MiB get a penalty. Uploads that don't start within this many seconds of\nthe expected time no longer count. Use 0 to disable the score penalty.",
-    "default": "120",
-    "values": []
-  },
-  {
     "group": "metrics",
     "field": "token_file",
     "flag": "metrics-token-file",
