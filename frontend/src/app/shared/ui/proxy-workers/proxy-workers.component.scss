@@ -1,0 +1,22 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Wavelens GmbH <info@wavelens.io>
+ *
+ * SPDX-License-Identifier: AGPL-3.0-only
+ */
+
+@use '@gradient/ui/styles/variables' as *;
+
+:host {
+  display: block;
+  grid-column: 1 / -1;
+  min-width: 0;
+  margin-top: $spacing-sm;
+  padding-top: $spacing-sm;
+  border-top: 1px solid var(--gr-border-subtle);
+}
+
+app-worker-card-list {
+  margin-left: $spacing-lg;
+
+  @media (max-width: $breakpoint-sm) { margin-left: $spacing-md; }
+}

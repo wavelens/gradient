@@ -31,24 +31,38 @@
         </gr-row>
       </gr-row-list>
     }
-    @if (gradientCi().worker || otherWorkers().length > 0) {
+    @if (workerGroups().length > 0) {
       <app-worker-card-list>
-        @if (gradientCi().worker; as w) {
-          <app-worker-card data-testid="gradient-ci-entry" [worker]="w" [showWorkerLastConnectionErrorReason]="access().canEdit">
-            <ng-container slot="source" *ngTemplateOutlet="workerSource; context: { $implicit: w }" />
+        @for (group of workerGroups(); track group.worker.worker_id) {
+          @let worker = group.worker;
+          @let isGradientCi = worker === gradientCi().worker;
+          @let canDrainAddedWorkers = access().canEdit && !worker.team;
+          <app-worker-card [attr.data-testid]="isGradientCi ? 'gradient-ci-entry' : null" [worker]="worker" [addedWorkers]="group.added"
+            [showWorkerLastConnectionErrorReason]="access().canEdit">
+            <span slot="source" data-testid="worker-source">
+              @if (worker.team) {
+                Via <gr-entity-name [displayName]="worker.team_display_name ?? worker.team" [name]="worker.team" /> (Workers)
+              } @else {
+                Project worker
+              }
+            </span>
             <ng-container slot="actions">
-              <a grButton [label]="gradientCiHost" icon="open_in_new" severity="secondary" size="small" class="worker-action-btn"
-                [href]="config.gradientCiUrl" target="_blank" rel="noopener"></a>
-              <ng-container *ngTemplateOutlet="workerMenu; context: { $implicit: w }" />
+              @if (isGradientCi) {
+                <a grButton [label]="gradientCiHost" icon="open_in_new" severity="secondary" size="small" class="worker-action-btn"
+                  [href]="config.gradientCiUrl" target="_blank" rel="noopener"></a>
+              }
+              @if (!worker.via) {
+                <gr-menu-button [items]="workerMenus().get(worker.worker_id) ?? []" label="Worker actions" />
+              } @else if (canDrainAddedWorkers) {
+                <app-worker-drain-button [worker]="worker" [loading]="stoppingDrainId() === worker.worker_id"
+                  (drain)="confirmAndStartWorkerDrain(worker)" (undrain)="cancelAdminRequestedWorkerDrain(worker)" />
+              }
             </ng-container>
-          </app-worker-card>
-        }
-        @for (worker of otherWorkers(); track worker.worker_id) {
-          <app-worker-card [worker]="worker" [showWorkerLastConnectionErrorReason]="access().canEdit">
-            <ng-container slot="source" *ngTemplateOutlet="workerSource; context: { $implicit: worker }" />
-            <ng-container slot="actions">
-              <ng-container *ngTemplateOutlet="workerMenu; context: { $implicit: worker }" />
-            </ng-container>
+            @if (worker.can_manage_workers || group.added.length > 0) {
+              <app-proxy-workers [proxyName]="worker.display_name" [workers]="group.added" [canDrain]="canDrainAddedWorkers"
+                [busyWorkerId]="stoppingDrainId()" [showWorkerLastConnectionErrorReason]="access().canEdit"
+                (drain)="confirmAndStartWorkerDrain($event)" (undrain)="cancelAdminRequestedWorkerDrain($event)" />
+            }
           </app-worker-card>
         }
       </app-worker-card-list>
@@ -58,20 +72,6 @@
       </gr-empty-state>
     }
   }
-
-  <ng-template #workerSource let-worker>
-    <span data-testid="worker-source">
-      @if (worker.team) {
-        Via <gr-entity-name [displayName]="worker.team_display_name ?? worker.team" [name]="worker.team" /> (Workers)
-      } @else {
-        Project worker
-      }
-    </span>
-  </ng-template>
-
-  <ng-template #workerMenu let-worker>
-    <gr-menu-button [items]="workerMenus().get(worker.worker_id) ?? []" label="Worker actions" />
-  </ng-template>
 
   @if (!loadError()) {
     <app-team-grants kind="project" grants="workers" [name]="projectName" [canEdit]="access().canEdit && !access().managed"

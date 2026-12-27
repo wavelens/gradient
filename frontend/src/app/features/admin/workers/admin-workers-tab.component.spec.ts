@@ -27,6 +27,9 @@ const OFFLINE: AdminWorkerListEntry = {
   ...IDLE, worker_id: 'w4', display_name: null, connected: false, team: null, live: null,
   registrations: [{ project: PROJECT, display_name: 'web worker', active: true, managed: false }],
 };
+const ADDED: AdminWorkerListEntry = {
+  ...IDLE, worker_id: 'a1', display_name: 'VM 1', live: { ...LIVE, assigned_job_count: 2, max_concurrent_builds: 8 }, via: { worker_id: 'w1', display_name: 'Builder' },
+};
 
 let confirm: ReturnType<typeof vi.fn>;
 let setWorkerDraining: ReturnType<typeof vi.fn>;
@@ -251,6 +254,52 @@ describe('AdminWorkersTabComponent', () => {
     fixture.detectChanges();
     expect(unavailable(bulkButton(fixture, 'Drain All'))).toBe(true);
     expect(unavailable(bulkButton(fixture, 'Undrain All'))).toBe(true);
+  });
+
+  it('groups added workers below their proxy and drains one by its own ID', () => {
+    const fixture = setup([ADDED, IDLE, { ...IDLE, worker_id: 'w5', display_name: 'Other' }]);
+    const groups = Array.from((fixture.nativeElement as HTMLElement).querySelectorAll('tbody'));
+    expect(groups.map((group) => group.rows.length)).toEqual([2, 1]);
+    expect(groups[0].rows[0].cells[0].getAttribute('scope')).toBe('rowgroup');
+    expect(groups[0].rows[0].textContent).toContain('proxy \u00b7 1 worker');
+    expect(groups[0].rows[0].textContent).toContain('2 / 8');
+    expect(groups[0].rows[1].cells[0].textContent).toContain('via Builder');
+    expect(groups[1].textContent).not.toContain('proxy');
+
+    button(groups[0].rows[1], 'Drain')!.click();
+    expect(confirm).toHaveBeenCalledWith(expect.objectContaining({ target: 'VM 1' }));
+    expect(setWorkerDraining).toHaveBeenCalledWith('a1', true);
+  });
+
+  it('says 0 workers for a connected proxy that added none', () => {
+    const proxy = { ...IDLE, live: { ...LIVE, capabilities: { ...LIVE.capabilities, federate: true } } };
+    const fixture = setup([proxy, { ...IDLE, worker_id: 'w5', display_name: 'Other' }]);
+    const [first, second] = Array.from((fixture.nativeElement as HTMLElement).querySelectorAll('tbody'));
+    expect(first.textContent).toContain('proxy \u00b7 0 workers');
+    expect(second.textContent).not.toContain('proxy');
+  });
+
+  it('shows an added worker on its own when its proxy is not in the list', () => {
+    const fixture = setup([ADDED]);
+    const only = fixture.nativeElement.querySelector('tbody tr') as HTMLTableRowElement;
+    expect(only.cells[0].textContent).toContain('via Builder');
+    expect(button(only, 'Drain')).toBeDefined();
+  });
+
+  it('loads the list again after a proxy drain, since it drains the added workers too', () => {
+    const fixture = setup([IDLE, ADDED]);
+    const list = vi.spyOn(TestBed.inject(AdminService), 'listWorkers');
+    list.mockReturnValue(of([{ ...IDLE, requested_by_admin: true }, { ...ADDED, live: { ...ADDED.live!, draining: true } }]));
+    const rows = () => (fixture.nativeElement as HTMLElement).querySelectorAll<HTMLTableRowElement>('tbody tr');
+    button(rows()[0], 'Drain')!.click();
+    fixture.detectChanges();
+    expect(list).toHaveBeenCalledTimes(1);
+    expect(rows()[1].textContent).toContain('Draining');
+    expect(rows()[1].querySelector('button')).toBeNull();
+
+    const badge = Array.from(rows()[1].querySelectorAll('gr-badge')).find((b) => b.textContent?.includes('Draining'))!;
+    badge.dispatchEvent(new Event('mouseenter'));
+    expect(Array.from(document.querySelectorAll('.gr-tooltip-overlay')).at(-1)?.textContent).toContain('The proxy "Builder" or the worker itself');
   });
 
   it('points to the team and project pages when no worker is registered', () => {

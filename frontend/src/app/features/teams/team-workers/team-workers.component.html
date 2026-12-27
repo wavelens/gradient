@@ -22,7 +22,7 @@
     <gr-load-state
       [loading]="loading()"
       [error]="loadError()"
-      [empty]="shownWorkers().length === 0"
+      [empty]="shownGroups().length === 0"
       loadingMessage="Loading workers..."
       errorTitle="Failed to load workers"
       emptyIcon="construction"
@@ -30,19 +30,29 @@
       (retry)="load()"
     >
       <app-worker-card-list>
-        @for (worker of shownWorkers(); track worker.worker_id) {
-          <app-worker-card [worker]="worker" showWorkerLastConnectionErrorReason>
-            @if (worker.managed) {
+        @for (group of shownGroups(); track group.worker.worker_id) {
+          @let worker = group.worker;
+          <app-worker-card [worker]="worker" [addedWorkers]="group.added" showWorkerLastConnectionErrorReason>
+            @if (worker.managed && !worker.via) {
               <app-server-configuration-managed-lock-button slot="name" />
             }
             <span slot="source">Team worker</span>
             <ng-container slot="actions">
-              @if (worker.gradient_ci) {
+              @if (worker.gradient_ci && !worker.via) {
                 <a grButton [label]="gradientCiHost" icon="open_in_new" severity="secondary" size="small"
                   [href]="config.gradientCiUrl" target="_blank" rel="noopener"></a>
               }
-              <gr-menu-button [items]="workerMenus().get(worker.worker_id) ?? []" label="Worker actions" />
+              @if (!worker.via) {
+                <gr-menu-button [items]="workerMenus().get(worker.worker_id) ?? []" label="Worker actions" />
+              } @else if (isAdmin()) {
+                <app-worker-drain-button [worker]="worker" [loading]="busy() === worker.worker_id"
+                  (drain)="confirmAndStartWorkerDrain(worker)" (undrain)="cancelAdminRequestedWorkerDrain(worker)" />
+              }
             </ng-container>
+            @if (worker.can_manage_workers || group.added.length > 0) {
+              <app-proxy-workers [proxyName]="worker.display_name" [workers]="group.added" [canDrain]="isAdmin()" [busyWorkerId]="busy()"
+                showWorkerLastConnectionErrorReason (drain)="confirmAndStartWorkerDrain($event)" (undrain)="cancelAdminRequestedWorkerDrain($event)" />
+            }
           </app-worker-card>
         }
       </app-worker-card-list>

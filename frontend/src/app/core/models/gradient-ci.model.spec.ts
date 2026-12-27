@@ -5,7 +5,7 @@
  */
 
 import { describe, expect, it } from 'vitest';
-import { connectWaitState, gradientCiConnectUrl, gradientCiEntry, listedWorkers } from './gradient-ci.model';
+import { connectWaitState, gradientCiConnectUrl, gradientCiEntry } from './gradient-ci.model';
 import type { ProjectWorkerEntry } from './api.generated';
 
 function worker(overrides: Partial<ProjectWorkerEntry>): ProjectWorkerEntry {
@@ -23,6 +23,7 @@ function worker(overrides: Partial<ProjectWorkerEntry>): ProjectWorkerEntry {
     enable_build: true,
     can_manage_workers: false,
     max_added_workers: 50,
+    requested_by_admin: false,
     ...overrides,
   };
 }
@@ -40,21 +41,18 @@ describe('gradientCiEntry', () => {
     expect(gradientCiEntry(true, [ofTeam])).toEqual({ state: 'connected', worker: ofTeam });
   });
 
+  it('takes the connection itself, never a worker that it added', () => {
+    const added = worker({ worker_id: 'a1', gradient_ci: true, via: { worker_id: 'g1', display_name: 'Gradient.CI Servers' } });
+    expect(gradientCiEntry(true, [added, registration]).worker).toBe(registration);
+    expect(gradientCiEntry(true, [added]).state).toBe('connect');
+  });
+
   it('hides the offer when the option is off', () => {
     expect(gradientCiEntry(false, []).state).toBe('hidden');
   });
 
   it('keeps a connection listed when the option is off', () => {
     expect(gradientCiEntry(false, [registration])).toEqual({ state: 'connected', worker: registration });
-  });
-});
-
-describe('listedWorkers', () => {
-  it('lists every worker but the one shown in the Gradient.CI entry', () => {
-    const registration = worker({ worker_id: 'g1', gradient_ci: true });
-    const own = worker({ worker_id: 'w1' });
-    const workers = [registration, own];
-    expect(listedWorkers(workers, gradientCiEntry(true, workers))).toEqual([own]);
   });
 });
 

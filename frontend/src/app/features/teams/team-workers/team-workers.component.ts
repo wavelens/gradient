@@ -17,8 +17,11 @@ import {
   changedCapabilities,
   changedSettings,
   getMaxValueError,
+  getWorkersAddedByProxy,
   gradientCiHost,
+  groupWorkersByProxy,
   NEW_REGISTRATION_DEFAULTS,
+  ProxyWorkerGroup,
   TeamResponse,
   TeamWorkerEntry,
   WorkerConnection,
@@ -28,10 +31,13 @@ import {
 import {
   AllowedCapabilitiesComponent,
   confirmAndDrainWorker,
+  confirmDisableAddWorkersAndSave,
   GradientCiConnectComponent,
+  ProxyWorkersComponent,
   WorkerCardComponent,
   WorkerAddPermissionFieldsComponent,
   WorkerCardGridComponent,
+  WorkerDrainButtonComponent,
 } from '@shared/ui';
 import { ConfirmService } from '@shared/confirm';
 import { ServerConfigurationManagedLockButtonComponent, canManageTeam } from '@shared/access';
@@ -48,6 +54,9 @@ import {
   MenuItem,
   SettingsSectionComponent,
 } from '@gradient/ui/ui';
+
+const groupHasConnectedWorker = ({ worker, added }: ProxyWorkerGroup<TeamWorkerEntry>) =>
+  worker.connected || added.some((w) => w.connected);
 
 @Component({
   selector: 'app-team-workers',
@@ -67,6 +76,8 @@ import {
     SettingsSectionComponent,
     WorkerCardComponent,
     WorkerCardGridComponent,
+    WorkerDrainButtonComponent,
+    ProxyWorkersComponent,
     WorkerAddPermissionFieldsComponent,
   ],
   templateUrl: './team-workers.component.html',
@@ -94,12 +105,14 @@ export class TeamWorkersComponent implements OnInit {
   editSettings: WorkerRegistrationSettings = NEW_REGISTRATION_DEFAULTS;
 
   isAdmin = computed(() => canManageTeam(this.team(), this.authService.user()));
-  offlineCount = computed(() => this.workers().filter((worker) => !worker.connected).length);
-  shownWorkers = computed(() => (this.showOffline() ? this.workers() : this.workers().filter((worker) => worker.connected)));
+  private groups = computed(() => groupWorkersByProxy(this.workers()));
+  offlineCount = computed(() =>
+    this.groups().filter((group) => !groupHasConnectedWorker(group)).reduce((count, { added }) => count + 1 + added.length, 0));
+  shownGroups = computed(() => (this.showOffline() ? this.groups() : this.groups().filter(groupHasConnectedWorker)));
   canConnectGradientCi = computed(
     () => this.isAdmin() && this.config.gradientCiEnabled && !this.workers().some((w) => w.gradient_ci),
   );
-  workerMenus = computed(() => new Map(this.shownWorkers().map((w) => [w.worker_id, this.menuFor(w)])));
+  workerMenus = computed(() => new Map(this.workers().filter((w) => !w.via).map((w) => [w.worker_id, this.menuFor(w)])));
 
   private menuFor(worker: TeamWorkerEntry): MenuItem[] {
     if (!this.isAdmin()) return [];
@@ -150,6 +163,10 @@ export class TeamWorkersComponent implements OnInit {
   load(): void {
     this.loading.set(true);
     this.loadError.set(null);
+    this.refreshWorkers();
+  }
+
+  private refreshWorkers(): void {
     this.teams.workers(this.teamName).subscribe({
       next: (workers) => {
         this.workers.set(workers);
@@ -203,7 +220,7 @@ export class TeamWorkersComponent implements OnInit {
       this.teams.updateWorker(this.teamName, worker.worker_id, { draining: true }),
     ).subscribe(() => {
       this.notify.success('Drain started');
-      this.load();
+      this.refreshWorkers();
     });
   }
 
@@ -213,7 +230,7 @@ export class TeamWorkersComponent implements OnInit {
       next: () => {
         this.busy.set(null);
         this.notify.success('Drain stopped');
-        this.load();
+        this.refreshWorkers();
       },
       error: (err: unknown) => {
         this.busy.set(null);
@@ -242,20 +259,30 @@ export class TeamWorkersComponent implements OnInit {
       this.editing.set(null);
       return;
     }
-    this.busy.set('edit');
+    const save = () => this.teams.updateWorker(this.teamName, worker.worker_id, patch);
+    const added = getWorkersAddedByProxy(this.workers(), worker.worker_id);
     this.editError.set(null);
-    this.teams.updateWorker(this.teamName, worker.worker_id, patch).subscribe({
+    if (patch.can_manage_workers === false && added.length > 0) {
+      confirmDisableAddWorkersAndSave(this.confirm, worker.display_name, added.length, save).subscribe(() => this.afterWorkerSaved());
+      return;
+    }
+    this.busy.set('edit');
+    save().subscribe({
       next: () => {
         this.busy.set(null);
-        this.editing.set(null);
-        this.notify.success('Worker saved');
-        this.load();
+        this.afterWorkerSaved();
       },
       error: (err: unknown) => {
         this.busy.set(null);
         this.editError.set(apiErrorMessage(err, 'Failed to change the worker.'));
       },
     });
+  }
+
+  private afterWorkerSaved(): void {
+    this.editing.set(null);
+    this.notify.success('Worker saved');
+    this.load();
   }
 
   remove(worker: TeamWorkerEntry): void {

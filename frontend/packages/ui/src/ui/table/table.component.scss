@@ -61,7 +61,7 @@ table {
     white-space: nowrap;
   }
 
-  tbody tr:last-child > * {
+  tbody:last-of-type tr:last-child > * {
     border-bottom: 0;
   }
 

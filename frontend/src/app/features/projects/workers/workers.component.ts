@@ -21,10 +21,11 @@ import {
   changedCapabilities,
   changedSettings,
   getMaxValueError,
+  getWorkersAddedByProxy,
   gradientCiEntry,
   gradientCiHost,
   gradientCiKeysUrl,
-  listedWorkers,
+  groupWorkersByProxy,
   NEW_REGISTRATION_DEFAULTS,
   ProjectWorkerEntry,
   WorkerConnection,
@@ -51,12 +52,16 @@ import { NotifyService } from '@core/services/notify.service';
 import { apiErrorMessage } from '@core/services/api.service';
 import {
   AllowedCapabilitiesComponent,
+  confirmAndDrainWorker,
+  confirmDisableAddWorkersAndSave,
   EntityNameComponent,
   GradientCiConnectComponent,
   LabelHelpComponent,
+  ProxyWorkersComponent,
   WorkerCardComponent,
   WorkerAddPermissionFieldsComponent,
   WorkerCardGridComponent,
+  WorkerDrainButtonComponent,
   entityKindToIconName,
 } from '@shared/ui';
 import { WritableDirective, SettingsAccessStateBadgeComponent, requestIfProjectMember } from '@shared/access';
@@ -94,6 +99,8 @@ import { ProjectSettingsNavigationComponent } from '../project-settings-navigati
     EntityNameComponent,
     WorkerCardComponent,
     WorkerCardGridComponent,
+    WorkerDrainButtonComponent,
+    ProxyWorkersComponent,
     WorkerAddPermissionFieldsComponent,
     GradientCiConnectComponent,
     RegisterWorkerDialogComponent,
@@ -131,6 +138,7 @@ export class WorkersComponent implements OnInit {
   deletingId = signal<string | null>(null);
   togglingId = signal<string | null>(null);
   testingId = signal<string | null>(null);
+  stoppingDrainId = signal<string | null>(null);
   showRegisterDialog = signal(false);
   showToggleWarningDialog = signal(false);
   showRenameDialog = signal(false);
@@ -147,8 +155,12 @@ export class WorkersComponent implements OnInit {
   editSettings: WorkerRegistrationSettings = NEW_REGISTRATION_DEFAULTS;
 
   gradientCi = computed(() => gradientCiEntry(this.config.gradientCiEnabled, this.workers()));
-  otherWorkers = computed(() => listedWorkers(this.workers(), this.gradientCi()));
-  workerMenus = computed(() => new Map(this.workers().map((w) => [w.worker_id, this.menuFor(w)])));
+  workerGroups = computed(() => {
+    const groups = groupWorkersByProxy(this.workers());
+    const isGradientCi = (group: (typeof groups)[number]) => group.worker === this.gradientCi().worker;
+    return [...groups.filter(isGradientCi), ...groups.filter((group) => !isGradientCi(group))];
+  });
+  workerMenus = computed(() => new Map(this.workers().filter((w) => !w.via).map((w) => [w.worker_id, this.menuFor(w)])));
 
   private menuFor(worker: ProjectWorkerEntry): MenuItem[] {
     const actions = this.workerChangeOrTestMenuItems(worker);
@@ -234,6 +246,10 @@ export class WorkersComponent implements OnInit {
   loadWorkers(): void {
     this.loading.set(true);
     this.loadError.set(null);
+    this.refreshWorkers();
+  }
+
+  private refreshWorkers(): void {
     this.fetchWorkers().subscribe({
       next: (workers) => {
         this.workers.set(workers);
@@ -248,6 +264,29 @@ export class WorkersComponent implements OnInit {
 
   get renameNameError(): string | null {
     return this.renamingWorker()?.gradient_ci || this.newName.trim() ? null : 'Enter a worker name.';
+  }
+
+  confirmAndStartWorkerDrain(worker: ProjectWorkerEntry): void {
+    confirmAndDrainWorker(this.confirm, worker.display_name, () =>
+      this.workersService.patchWorker(this.projectName, worker.worker_id, { draining: true }),
+    ).subscribe(() => {
+      this.notify.success('Drain started');
+      this.refreshWorkers();
+    });
+  }
+
+  cancelAdminRequestedWorkerDrain(worker: ProjectWorkerEntry): void {
+    this.stoppingDrainId.set(worker.worker_id);
+    this.workersService
+      .patchWorker(this.projectName, worker.worker_id, { draining: false })
+      .pipe(finalize(() => this.stoppingDrainId.set(null)))
+      .subscribe({
+        next: () => {
+          this.notify.success('Drain stopped');
+          this.refreshWorkers();
+        },
+        error: (error: unknown) => this.notify.failure('Failed to stop drain', error),
+      });
   }
 
   deleteWorker(worker: ProjectWorkerEntry): void {
@@ -334,21 +373,30 @@ export class WorkersComponent implements OnInit {
       this.cancelRename();
       return;
     }
-    this.renaming.set(true);
+    const save = () => this.workersService.patchWorker(this.projectName, worker.worker_id, body);
+    const added = getWorkersAddedByProxy(this.workers(), worker.worker_id);
     this.renameError.set(null);
-    this.workersService.patchWorker(this.projectName, worker.worker_id, body).subscribe({
+    if (body.can_manage_workers === false && added.length > 0) {
+      confirmDisableAddWorkersAndSave(this.confirm, worker.display_name, added.length, save).subscribe(() => this.afterWorkerSaved());
+      return;
+    }
+    this.renaming.set(true);
+    save().subscribe({
       next: () => {
         this.renaming.set(false);
-        this.showRenameDialog.set(false);
-        this.renamingWorker.set(null);
-        this.notify.success('Worker updated');
-        this.loadWorkers();
+        this.afterWorkerSaved();
       },
       error: (error: unknown) => {
         this.renameError.set(apiErrorMessage(error, 'Worker update failed.'));
         this.renaming.set(false);
       },
     });
+  }
+
+  private afterWorkerSaved(): void {
+    this.cancelRename();
+    this.notify.success('Worker updated');
+    this.loadWorkers();
   }
 
   cancelRename(): void {

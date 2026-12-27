@@ -9,7 +9,7 @@ import { provideRouter } from '@angular/router';
 import { provideHttpClient } from '@angular/common/http';
 import { provideHttpClientTesting } from '@angular/common/http/testing';
 import { EMPTY, Subject, of, throwError } from 'rxjs';
-import { ConfirmRequest, ConfirmService } from '@shared/confirm';
+import { ConfirmDialogComponent, ConfirmRequest, ConfirmService } from '@shared/confirm';
 import { ActivatedRoute } from '@angular/router';
 import { WorkersComponent } from './workers.component';
 import { WorkersService } from '@core/services/workers.service';
@@ -49,6 +49,7 @@ const workerUnmanaged: ProjectWorkerEntry = {
   enable_build: true,
   can_manage_workers: false,
   max_added_workers: 50,
+  requested_by_admin: false,
 };
 
 const workerOfTeam: ProjectWorkerEntry = {
@@ -67,6 +68,7 @@ const workerOfTeam: ProjectWorkerEntry = {
   enable_build: true,
   can_manage_workers: false,
   max_added_workers: 50,
+  requested_by_admin: false,
 };
 
 function setup(opts: {
@@ -79,6 +81,7 @@ function setup(opts: {
   permissions?: Permission[];
   role?: string | null;
   grants?: TeamGrantEntry[];
+  showConfirmDialogs?: boolean;
 }) {
   const workersService = {
     getWorkers: vi.fn(() => of(opts.workers)),
@@ -120,7 +123,7 @@ function setup(opts: {
           }),
       },
       { provide: NotifyService, useValue: notify },
-      { provide: ConfirmService, useValue: { confirm } },
+      ...(opts.showConfirmDialogs ? [] : [{ provide: ConfirmService, useValue: { confirm } }]),
       {
         provide: ConfigService,
         useValue: { gradientCiEnabled: opts.gradientCi ?? true, gradientCiUrl: 'https://servers.gradient.ci', createTeam: 'everyone', canCreate: () => true },
@@ -420,6 +423,7 @@ const gciRegistration: ProjectWorkerEntry = {
   enable_build: true,
   can_manage_workers: false,
   max_added_workers: 50,
+  requested_by_admin: false,
 };
 
 const gciTeam: ProjectWorkerEntry = { ...gciRegistration, worker_id: 'g2', team: 'platform', team_display_name: 'Platform Team', last_error: undefined };
@@ -752,5 +756,140 @@ describe('WorkersComponent - register and edit validation', () => {
     await settled(fixture);
     expect(errors(document.querySelector('.gr-dialog')!)).toEqual(['Enter a worker name.']);
     expect(workers.patchWorker).not.toHaveBeenCalled();
+  });
+});
+
+describe('WorkersComponent - workers added by a proxy', () => {
+  const live = {
+    capabilities: {}, architectures: [], system_features: [], max_concurrent_builds: 4, assigned_job_count: 1, draining: false,
+  } as unknown as NonNullable<ProjectWorkerEntry['live']>;
+  const proxy: ProjectWorkerEntry = { ...workerUnmanaged, worker_id: 'p1', display_name: 'Proxy', connected: true, can_manage_workers: true };
+  const addedBy = (from: ProjectWorkerEntry, worker_id: string, overrides: Partial<ProjectWorkerEntry> = {}): ProjectWorkerEntry => ({
+    ...from, worker_id, display_name: `VM ${worker_id}`, can_manage_workers: false, live, via: { worker_id: from.worker_id, display_name: from.display_name }, ...overrides,
+  });
+  const cards = (fixture: ComponentFixture<WorkersComponent>) =>
+    Array.from((fixture.nativeElement as HTMLElement).querySelectorAll<HTMLElement>('app-worker-card-list:not(.is-nested) > app-worker-card'));
+  const names = (root: Element) =>
+    Array.from(root.querySelectorAll('.is-nested > app-worker-card .worker-name-cell')).map((name) => name.textContent?.trim());
+  const patchWorker = () => (TestBed.inject(WorkersService) as unknown as { patchWorker: ReturnType<typeof vi.fn> }).patchWorker;
+  const drainButton = (root: Element) => root.querySelector<HTMLButtonElement>('app-worker-drain-button button');
+
+  async function show(workers: ProjectWorkerEntry[], opts: { access?: AccessState; showConfirmDialogs?: boolean } = {}) {
+    const fixture = setup({ access: writable, caches, workers, ...opts });
+    await settled(fixture);
+    return fixture;
+  }
+
+  async function switchOffAddingWorkers(fixture: ComponentFixture<WorkersComponent>) {
+    fixture.componentInstance.openRenameDialog(proxy);
+    await settled(fixture);
+    const edit = document.querySelector('.gr-dialog')!;
+    edit.querySelector<HTMLInputElement>('#worker-edit-can-manage-workers')!.click();
+    await settled(fixture);
+    buttonsLabelled(edit, 'Save')[0].click();
+    await settled(fixture);
+  }
+
+  it('shows them inside the card of their proxy, with Drain as their only action', async () => {
+    const fixture = await show([proxy, addedBy(proxy, 'a1'), workerUnmanaged]);
+    expect(cards(fixture)).toHaveLength(2);
+    expect(cards(fixture)[0].textContent).toContain('proxy \u00b7 1 worker');
+    expect(names(cards(fixture)[0])).toEqual(['VM a1']);
+    const added = cards(fixture)[0].querySelector('.is-nested > app-worker-card')!;
+    expect(Array.from(added.querySelectorAll('button')).map((b) => b.getAttribute('aria-label'))).toEqual(['Drain VM a1']);
+    expect(fixture.componentInstance.workerMenus().has('a1')).toBe(false);
+  });
+
+  it('shows a worker on its own when its proxy is not in the list, still without a menu', async () => {
+    const fixture = await show([addedBy(proxy, 'a1')]);
+    expect(cards(fixture)[0].querySelector('.worker-source')?.textContent).toContain('via Proxy');
+    expect(cards(fixture)[0].querySelector('[aria-label="Worker actions"]')).toBeNull();
+    expect(drainButton(cards(fixture)[0])).not.toBeNull();
+  });
+
+  it('says 0 workers on a proxy without any and nothing on a plain worker', async () => {
+    const fixture = await show([proxy, workerUnmanaged]);
+    expect(cards(fixture)[0].textContent).toContain('proxy \u00b7 0 workers');
+    expect(cards(fixture)[1].textContent).not.toContain('proxy');
+  });
+
+  it('keeps the workers of the Gradient.CI connection inside its entry', async () => {
+    const connection = { ...gciRegistration, connected: true };
+    const fixture = await show([workerUnmanaged, connection, addedBy(connection, 'a1')]);
+    expect(names(entry(fixture)!)).toEqual(['VM a1']);
+    expect(cards(fixture)[0]).toBe(entry(fixture));
+  });
+
+  it('drains and undrains by the ID of the added worker', async () => {
+    const fixture = await show([proxy, addedBy(proxy, 'a1')]);
+    drainButton(fixture.nativeElement)!.click();
+    expect(confirm).toHaveBeenCalledWith(expect.objectContaining({ title: 'Worker Drain', target: 'VM a1' }));
+    expect(patchWorker()).toHaveBeenCalledWith('demo', 'a1', { draining: true });
+    expect(notify.success).toHaveBeenCalledWith('Drain started');
+
+    TestBed.resetTestingModule();
+    const draining = await show([proxy, addedBy(proxy, 'a1', { requested_by_admin: true, live: { ...live, draining: true } })]);
+    drainButton(draining.nativeElement)!.click();
+    expect(confirm).not.toHaveBeenCalled();
+    expect(patchWorker()).toHaveBeenCalledWith('demo', 'a1', { draining: false });
+    expect(notify.success).toHaveBeenCalledWith('Drain stopped');
+  });
+
+  it('offers no drain to viewers or below the proxy of a team, which the server refuses here', async () => {
+    const viewer = await show([proxy, addedBy(proxy, 'a1')], { access: { managed: false, canEdit: false, canTrigger: false } });
+    expect(drainButton(viewer.nativeElement)).toBeNull();
+
+    TestBed.resetTestingModule();
+    const teamProxy = { ...proxy, team: 'platform', team_display_name: 'Platform Team' };
+    const ofTeam = await show([teamProxy, addedBy(teamProxy, 'a1')]);
+    expect(names(cards(ofTeam)[0])).toEqual(['VM a1']);
+    expect(drainButton(ofTeam.nativeElement)).toBeNull();
+  });
+
+  it('shows why the server refused a drain inside the confirmation and why it refused to stop one', async () => {
+    const refusal = new ApiError('Drain the worker in the Team area or the Admin area.', 409);
+    const fixture = await show([proxy, addedBy(proxy, 'a1')], { showConfirmDialogs: true });
+    const dialogs = TestBed.createComponent(ConfirmDialogComponent);
+    patchWorker().mockReturnValue(throwError(() => refusal));
+    drainButton(fixture.nativeElement)!.click();
+    dialogs.detectChanges();
+    buttonsLabelled(document.querySelector('.gr-dialog')!, 'Drain')[0].click();
+    dialogs.detectChanges();
+    expect(document.querySelector('.gr-dialog')?.textContent).toContain(refusal.message);
+
+    TestBed.resetTestingModule();
+    const draining = await show([proxy, addedBy(proxy, 'a1', { requested_by_admin: true })]);
+    patchWorker().mockReturnValue(throwError(() => refusal));
+    drainButton(draining.nativeElement)!.click();
+    expect(notify.failure).toHaveBeenCalledWith('Failed to stop drain', refusal);
+    expect(draining.componentInstance.stoppingDrainId()).toBeNull();
+  });
+
+  it('asks before the switch disconnects the workers and returns to the edit dialog on Cancel', async () => {
+    const fixture = await show([proxy, addedBy(proxy, 'a1'), addedBy(proxy, 'a2')], { showConfirmDialogs: true });
+    const dialogs = TestBed.createComponent(ConfirmDialogComponent);
+    await switchOffAddingWorkers(fixture);
+    dialogs.detectChanges();
+    const confirmation = Array.from(document.querySelectorAll('.gr-dialog')).at(-1)!;
+    expect(confirmation.textContent).toContain('All workers of this proxy (2) disconnect at once');
+    buttonsLabelled(confirmation, 'Cancel')[0].click();
+    dialogs.detectChanges();
+    await settled(fixture);
+    expect(patchWorker()).not.toHaveBeenCalled();
+    expect(fixture.componentInstance.showRenameDialog()).toBe(true);
+
+    buttonsLabelled(document.querySelector('.gr-dialog')!, 'Save')[0].click();
+    dialogs.detectChanges();
+    buttonsLabelled(Array.from(document.querySelectorAll('.gr-dialog')).at(-1)!, 'Save and Disconnect')[0].click();
+    await settled(fixture);
+    expect(patchWorker()).toHaveBeenCalledWith('demo', 'p1', { can_manage_workers: false });
+    expect(fixture.componentInstance.showRenameDialog()).toBe(false);
+  });
+
+  it('saves the switch without a question while the proxy has no workers', async () => {
+    const fixture = await show([proxy]);
+    await switchOffAddingWorkers(fixture);
+    expect(confirm).not.toHaveBeenCalled();
+    expect(patchWorker()).toHaveBeenCalledWith('demo', 'p1', { can_manage_workers: false });
   });
 });

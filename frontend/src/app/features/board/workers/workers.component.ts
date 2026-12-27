@@ -16,8 +16,10 @@ import { formatMebibytes, formatPercent } from '@shared/text';
 import { metricPointsTo24HourChartSeries } from '../hourly-metric-points-to-24-hour-slots';
 import { oneOf, queryParamSignal } from '@shared/routing';
 import { BadgeComponent, LoadStateComponent, TabSwitchComponent, TableComponent } from '@gradient/ui/ui';
-import { MetricChartComponent, SegmentedBarComponent, ratioSegments } from '@shared/ui';
-import { BoardWorker, BoardFleetPoint, DeviceClass, WorkerLoad, WorkerLoadAverage } from '@core/models';
+import { MetricChartComponent, ProxyGroupTableBodyComponent, SegmentedBarComponent, ratioSegments } from '@shared/ui';
+import {
+  BoardWorker, BoardFleetPoint, DeviceClass, WorkerListEntry, WorkerLoad, WorkerLoadAverage, groupWorkersByProxy, runningJobsText,
+} from '@core/models';
 import { links } from '@shared/routing';
 
 type LoadRange = 'now' | '24h' | '7d' | '30d';
@@ -26,12 +28,26 @@ const LOAD_RANGE_HOURS: Record<Exclude<LoadRange, 'now'>, number> = { '24h': 24,
 
 const busyPercent = (busy: number, capacity: number) => Math.round((busy / capacity) * 1000) / 10;
 
+function boardWorkerToWorkerEntry(w: BoardWorker): BoardWorker & WorkerListEntry {
+  return {
+    ...w,
+    worker_id: w.id ?? '-',
+    display_name: w.name,
+    live: {
+      draining: w.draining,
+      assigned_job_count: w.assigned_jobs,
+      max_concurrent_builds: w.max_concurrent_builds,
+      disk_almost_full: w.disk_almost_full,
+    },
+  };
+}
+
 @Component({
   selector: 'app-board-workers',
   standalone: true,
   imports: [
     CommonModule, FormsModule, RouterModule, MetricChartComponent, TableComponent, LoadStateComponent, BadgeComponent,
-    SegmentedBarComponent, TabSwitchComponent,
+    SegmentedBarComponent, TabSwitchComponent, ProxyGroupTableBodyComponent,
   ],
   template: `
     <gr-load-state [loading]="first.loading()" [error]="first.error()" [empty]="!first.received()"
@@ -40,41 +56,42 @@ const busyPercent = (busy: number, capacity: number) => Math.round((busy / capac
         <thead>
           <tr><th>Worker</th><th class="job-board-table-cell-hidden-on-phone">Projects</th><th>State</th><th>Jobs</th><th class="job-board-table-cell-hidden-on-phone">CPU load</th><th class="job-board-table-cell-hidden-on-phone">Free RAM</th><th class="job-board-table-cell-hidden-on-phone">Arch</th>@if (anyWorkerHasExecLabelsOrDevices()) {<th class="job-board-table-cell-hidden-on-phone">Exec</th>}</tr>
         </thead>
-        <tbody>
-          @for (w of workers() ?? []; track $index) {
-            <tr>
-              <td class="mono">{{ w.name ?? w.id ?? '-' }}</td>
-              <td class="projects job-board-table-cell-hidden-on-phone">
-                @for (p of w.projects; track p.id; let last = $last) {
-                  <a [routerLink]="links.project(p.name)">{{ p.display_name || p.name }}</a>@if (!last) {, }
-                } @empty { - }
-              </td>
-              <td>{{ w.draining ? 'draining' : w.disk_almost_full ? 'disk full' : 'active' }}</td>
-              <td>{{ w.assigned_jobs }}/{{ w.max_concurrent_builds }}</td>
-              <td class="job-board-table-cell-hidden-on-phone">{{ w.cpu_usage_pct != null ? percent(w.cpu_usage_pct) : '-' }}</td>
-              <td class="job-board-table-cell-hidden-on-phone">{{ megabytes(w.ram_free_mb) }}</td>
-              <td class="mono job-board-table-cell-hidden-on-phone">{{ w.architectures.join(', ') || '-' }}</td>
-              @if (anyWorkerHasExecLabelsOrDevices()) {
-              <td class="exec job-board-table-cell-hidden-on-phone">
-                @if (w.exec; as exec) {
-                  <span class="labels">
-                    @for (label of getExecLabelsWithoutWorkerId(w); track label) { <gr-badge>{{ label }}</gr-badge> }
-                  </span>
-                  @for (d of exec.devices; track d.name) {
-                    <span class="device">
-                      @if (d.total) { <gr-segmented-bar [segments]="heldSegments(d)" /> }
-                      <span class="mono">{{ d.name }} {{ d.free }}/{{ d.total }} free</span>
-                    </span>
-                  }
-                } @else { - }
-              </td>
-              }
-            </tr>
-          } @empty {
+        @for (group of groups(); track $index) {
+          <tbody app-proxy-group-table-body [group]="group" [cells]="workerCells" monospaceNames></tbody>
+        } @empty {
+          <tbody>
             <tr><td [attr.colspan]="anyWorkerHasExecLabelsOrDevices() ? 8 : 7" class="muted">{{ workers() === null ? failed : 'No connected workers.' }}</td></tr>
-          }
-        </tbody>
+          </tbody>
+        }
       </gr-table>
+
+      <ng-template #workerCells let-w let-added="added">
+        <td class="projects job-board-table-cell-hidden-on-phone">
+          @for (p of w.projects; track p.id; let last = $last) {
+            <a [routerLink]="links.project(p.name)">{{ p.display_name || p.name }}</a>@if (!last) {, }
+          } @empty { - }
+        </td>
+        <td>{{ w.draining ? 'draining' : w.disk_almost_full ? 'disk full' : 'active' }}</td>
+        <td class="jobs">{{ runningJobsText(w, added) }}</td>
+        <td class="job-board-table-cell-hidden-on-phone">{{ w.cpu_usage_pct != null ? percent(w.cpu_usage_pct) : '-' }}</td>
+        <td class="job-board-table-cell-hidden-on-phone">{{ megabytes(w.ram_free_mb) }}</td>
+        <td class="mono job-board-table-cell-hidden-on-phone">{{ w.architectures.join(', ') || '-' }}</td>
+        @if (anyWorkerHasExecLabelsOrDevices()) {
+        <td class="exec job-board-table-cell-hidden-on-phone">
+          @if (w.exec; as exec) {
+            <span class="labels">
+              @for (label of getExecLabelsWithoutWorkerId(w); track label) { <gr-badge>{{ label }}</gr-badge> }
+            </span>
+            @for (d of exec.devices; track d.name) {
+              <span class="device">
+                @if (d.total) { <gr-segmented-bar [segments]="heldSegments(d)" /> }
+                <span class="mono">{{ d.name }} {{ d.free }}/{{ d.total }} free</span>
+              </span>
+            }
+          } @else { - }
+        </td>
+        }
+      </ng-template>
 
       <gr-metric-chart
         title="Fleet over time (connected vs draining)"
@@ -142,6 +159,8 @@ export class BoardWorkersComponent implements OnInit {
   protected first = firstLoad();
   protected readonly failed = requestFailedText;
   workers = signal<BoardWorker[] | null>(null);
+  groups = computed(() => groupWorkersByProxy((this.workers() ?? []).map(boardWorkerToWorkerEntry)));
+  protected readonly runningJobsText = runningJobsText;
   fleet = signal<BoardFleetPoint[] | null>(null);
   load = signal<WorkerLoad | null>(null);
   averageLoad = signal<WorkerLoadAverage | null>(null);

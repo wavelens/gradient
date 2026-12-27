@@ -11,7 +11,13 @@
 </div>
 
 <div class="worker-source">
-  <span class="worker-source-text-no-shrink"><ng-content select="[slot=source]"></ng-content></span>
+  <span class="worker-source-text-no-shrink">
+    @if (w.via; as proxy) {
+      via {{ proxy.display_name }}
+    } @else {
+      <ng-content select="[slot=source]"></ng-content>
+    }
+  </span>
   @if (w.live?.architectures?.length) {
     @let workerArchitecturesCommaSeparated = w.live!.architectures.join(', ');
     <span class="worker-archs" [title]="workerArchitecturesCommaSeparated">{{ workerArchitecturesCommaSeparated }}</span>
@@ -40,8 +46,8 @@
 }
 
 <div class="worker-card-job-count-cell">
-  <span class="job-count">{{ workerLoadText() }}</span>
-  <span class="worker-card__load-job-count-label" [title]="jobCountStatusTitle()">{{ jobCountStatusText() }}</span>
+  <span class="job-count">{{ activeWorkerJobsText() ?? '–' }}</span>
+  <span class="worker-card__load-job-count-label" [class.sr-only]="nested() && activeWorkerJobsText()" [title]="jobCountStatusTitle()">{{ jobCountStatusText() }}</span>
 </div>
 
 <div class="worker-card__status-pills-and-allowed-capabilities-row">
@@ -53,11 +59,15 @@
     } @else {
       <gr-badge severity="neutral" showStatusDot>Offline</gr-badge>
     }
-    <app-worker-drain-badge [draining]="!!w.live?.draining" [requestedByAdmin]="!!w.requested_by_admin" />
+    <app-worker-drain-badge [draining]="!!w.live?.draining" [requestedByAdmin]="w.requested_by_admin" [proxyName]="w.via?.display_name" />
   </div>
-  <gr-allowed-capabilities class="allowed-capabilities-chips-cell" [value]="w" [workerReportedCapabilities]="w.live?.capabilities" />
+  @if (!nested()) {
+    <gr-allowed-capabilities class="allowed-capabilities-chips-cell" [value]="w" [workerReportedCapabilities]="w.live?.capabilities" />
+  }
 </div>
 
 <div class="worker-card-action-buttons-cell phone-icon-buttons">
   <ng-content select="[slot=actions]"></ng-content>
 </div>
+
+<ng-content select="app-proxy-workers"></ng-content>

@@ -177,7 +177,31 @@
   gap: $spacing-sm;
 }
 
-:host(.is-offline) :is(.worker-name-cell, .job-count) { color: var(--gr-text-muted); }
+:host(.is-nested) {
+  grid-template-rows: none;
+  grid-template-areas:
+    'name status load actions'
+    'source status load actions';
+  row-gap: 0;
+  padding: $spacing-sm 0;
+  border: 0;
+  border-radius: 0;
+
+  .worker-name-cell { font-size: $font-size-sm; }
+  .job-count { font-size: $font-size-md; }
+}
+
+:host(.is-nested:not(:last-child)) { border-bottom: 1px solid var(--gr-border-subtle); }
+
+:host(.is-nested.has-error) {
+  grid-template-areas:
+    'name status load actions'
+    'source status load actions'
+    'error error error error';
+}
+
+:host(.is-offline) > .worker-name-cell,
+:host(.is-offline) > .worker-card-job-count-cell > .job-count { color: var(--gr-text-muted); }
 
 @media (max-width: $breakpoint-sm) {
   :host {
@@ -198,6 +222,23 @@
       'error error'
       'status load'
       'capabilities capabilities';
+  }
+
+  :host(.is-nested) {
+    grid-template-columns: minmax(0, 1fr) auto auto;
+    grid-template-areas:
+      'name load actions'
+      'source source actions'
+      'status status actions';
+    row-gap: $spacing-xs;
+  }
+
+  :host(.is-nested.has-error) {
+    grid-template-areas:
+      'name load actions'
+      'source source actions'
+      'error error actions'
+      'status status actions';
   }
 
   .worker-card__status-pills-and-allowed-capabilities-row { display: contents; }

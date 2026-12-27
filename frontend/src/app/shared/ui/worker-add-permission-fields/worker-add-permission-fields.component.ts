@@ -6,8 +6,26 @@
 
 import { ChangeDetectionStrategy, Component, input, model } from '@angular/core';
 import { FormsModule } from '@angular/forms';
+import { Observable } from 'rxjs';
 import { getMaxValueError, NEW_REGISTRATION_DEFAULTS, WorkerRegistrationSettings } from '@core/models';
 import { CheckboxComponent, FormFieldComponent, InputDirective } from '@gradient/ui/ui';
+import { ConfirmService } from '@shared/confirm';
+
+export function confirmDisableAddWorkersAndSave<T>(
+  confirm: ConfirmService,
+  proxy: string,
+  addedWorkerCount: number,
+  save: () => Observable<T>,
+): Observable<T> {
+  return confirm.confirm({
+    title: 'Disconnect Added Workers',
+    target: proxy,
+    consequence: `All workers of this proxy (${addedWorkerCount}) disconnect at once, and their jobs return to the queue. The proxy can't add workers until you allow it again.`,
+    confirmLabel: 'Save and Disconnect',
+    failure: 'Failed to save the worker.',
+    action: save,
+  });
+}
 
 @Component({
   selector: 'app-worker-add-permission-fields',

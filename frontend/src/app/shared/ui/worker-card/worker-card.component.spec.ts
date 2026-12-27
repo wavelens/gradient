@@ -22,6 +22,7 @@ const offline: WorkerCardWorkerInput = {
   enable_build: true,
   can_manage_workers: false,
   max_added_workers: 50,
+  requested_by_admin: false,
 };
 
 const live = {
@@ -113,6 +114,19 @@ describe('WorkerCardComponent', () => {
     const { root, loadLabel } = render({ ...offline, connected: true, live: null });
     expect(loadLabel()).toBe('No jobs for this project');
     expect(root.querySelector('.worker-card__load-job-count-label')?.getAttribute('title')).toContain('project token');
+  });
+
+  it('shows the sum of the added workers as the jobs of a proxy', () => {
+    const fixture = TestBed.createComponent(WorkerCardComponent);
+    fixture.componentRef.setInput('worker', { ...offline, connected: true, live: { ...live, assigned_job_count: 0, max_concurrent_builds: 0 } });
+    fixture.componentRef.setInput('addedWorkers', [{ worker_id: 'a1', live }, { worker_id: 'a2', live }]);
+    fixture.detectChanges();
+    expect((fixture.nativeElement as HTMLElement).querySelector('.job-count')?.textContent?.trim()).toBe('6 / 64');
+  });
+
+  it('names the proxy of an added worker in place of its source', () => {
+    const { root } = render({ ...offline, via: { worker_id: 'p1', display_name: 'Proxy' } });
+    expect(root.querySelector('.worker-source')?.textContent?.trim()).toBe('via Proxy');
   });
 
   it('adds the Draining badge next to the connection status', () => {

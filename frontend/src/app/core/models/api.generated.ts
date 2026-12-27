@@ -140,6 +140,7 @@ export type AdminWorkerListEntry = WorkerConnection & {
   projects: BoardProject[];
   live?: WorkerInfo | null;
   requested_by_admin: boolean;
+  via?: ProxyWorker | null;
 };
 
 export type ApiId = string;
@@ -380,6 +381,7 @@ export interface BoardWorker {
   base_dir_free_mb?: number | null;
   disk_almost_full: boolean;
   exec?: ExecOffer | null;
+  via?: ProxyWorker | null;
 }
 
 export interface BuildAttemptResponse {
@@ -2831,6 +2833,8 @@ export type ProjectWorkerEntry = WorkerConnection & {
   team_display_name?: string | null;
   gradient_ci: boolean;
   live?: WorkerLiveInfo | null;
+  requested_by_admin: boolean;
+  via?: ProxyWorker | null;
 };
 
 export interface ProtocolProbe {
@@ -2838,6 +2842,11 @@ export interface ProtocolProbe {
   status?: number | null;
   latency_ms: number;
   error?: string | null;
+}
+
+export interface ProxyWorker {
+  worker_id: string;
+  display_name: string;
 }
 
 export interface PublicProjectSummary {
@@ -3635,6 +3644,7 @@ export type TeamWorkerEntry = WorkerConnection & {
   max_added_workers: number;
   live?: WorkerLiveInfo | null;
   requested_by_admin: boolean;
+  via?: ProxyWorker | null;
 };
 
 export type Tier = "starred_active" | "active" | "starred" | "team" | "member";
