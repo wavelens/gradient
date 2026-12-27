@@ -364,7 +364,10 @@ impl<'ev> WalkerCache<'ev> {
         eval_target: &FlakeEvalTarget,
         f: impl FnOnce(&FlakeWalker<'ev>) -> anyhow::Result<T>,
     ) -> anyhow::Result<T> {
-        f(self.open(ev, eval_target)?)
+        let walker = self.open(ev, eval_target)?;
+        let result = f(walker);
+        walker.flush_eval_cache();
+        result
     }
 }
 
@@ -656,6 +659,61 @@ mod tests {
         assert!(
             pipe.read_frame().is_err(),
             "a broken pipe ends the request loop"
+        );
+    }
+
+    #[test]
+    fn listed_attributes_are_in_cache_file() {
+        let directory =
+            std::env::temp_dir().join(format!("gradient-eval-cache-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let member = format!("member-{}", std::process::id());
+        std::fs::write(
+            directory.join("flake.nix"),
+            format!("{{ outputs = _: {{ checks.{member} = {{ }}; }}; }}"),
+        )
+        .unwrap();
+        let stored = std::process::Command::new("nix")
+            .args(["--extra-experimental-features", "nix-command"])
+            .args(["store", "add-path", "--name", "source"])
+            .arg(&directory)
+            .output()
+            .unwrap();
+        std::fs::remove_dir_all(&directory).unwrap();
+        let flake = String::from_utf8(stored.stdout).unwrap();
+        let eval_target = FlakeEvalTarget {
+            repository: format!("path:{}", flake.trim()),
+            ..crate::ipc::placeholder_repo_eval_target()
+        };
+        let evaluator = NixEvaluator::new(EvalMode::PureEvalOn, None, None, None).unwrap();
+        let fingerprint = evaluator
+            .fingerprint(&eval_target.repository, &[])
+            .unwrap()
+            .expect("a flake in the store has a fingerprint");
+        let mut walkers = WalkerCache { entry: None };
+
+        walkers
+            .with(&evaluator, &eval_target, |walker| {
+                walker.discover(&["checks.*".to_owned()], None)
+            })
+            .unwrap();
+
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "These variables also let Nix find the cache directory."
+        )]
+        let cache_home = std::env::var_os("XDG_CACHE_HOME").map_or_else(
+            || std::path::Path::new(&std::env::var_os("HOME").unwrap()).join(".cache"),
+            Into::into,
+        );
+        let file = cache_home.join(format!("nix/eval-cache-v6/{fingerprint}.sqlite"));
+        let content = std::fs::read(&file).unwrap();
+        assert!(
+            content
+                .windows(member.len())
+                .any(|bytes| bytes == member.as_bytes()),
+            "{} has no row for {member}",
+            file.display()
         );
     }
 

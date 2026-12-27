@@ -1,0 +1,844 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Dennis Wuitz <dennis.wuitz@wavelens.io>
+Date: Sun, 27 Dec 2026 10:53:47 +0100
+Subject: [PATCH] libexpr: write evaluation cache rows in batches
+
+Each attribute was its own transaction, so evaluators that shared the
+cache file waited for each other's write lock on every attribute. Rows
+are now collected in memory and written to SQLite in one immediate
+transaction, at 1000 rows, in `EvalCache::checkpoint()` and in the
+destructor. Reads check the collected rows first. Rows get a temporary
+id until they have a row id. Killed processes lose only the rows that
+were not written yet.
+
+Missing rows stay out of the member list. A Missing row can arrive after
+another evaluator saved a complete attribute set. Integers larger than
+32 bits keep all their bits in the cache now.
+---
+ src/libexpr-tests/eval-cache.cc            | 265 +++++++++++++++-
+ src/libexpr/eval-cache.cc                  | 340 ++++++++++-----------
+ src/libexpr/include/nix/expr/eval-cache.hh |  10 +-
+ src/libflake-c/nix_api_eval_cache.h        |  13 +-
+ 4 files changed, 425 insertions(+), 203 deletions(-)
+
+diff --git a/src/libexpr-tests/eval-cache.cc b/src/libexpr-tests/eval-cache.cc
+index 7b8489f..abbed61 100644
+--- a/src/libexpr-tests/eval-cache.cc
++++ b/src/libexpr-tests/eval-cache.cc
+@@ -4,12 +4,16 @@
+ #include "nix/expr/eval-cache.hh"
+ #include "nix/expr/tests/libexpr.hh"
+ #include "nix/store/globals.hh"
++#include "nix/store/sqlite.hh"
+ #include "nix/store/store-open.hh"
+ #include "nix/store/tests/forwarding-store.hh"
+ #include "nix/util/callback.hh"
+ #include "nix/util/environment-variables.hh"
+ #include "nix/util/file-system.hh"
+ #include "nix/util/finally.hh"
++#include "nix/util/users.hh"
++
++#include <thread>
+ 
+ namespace nix {
+ 
+@@ -62,6 +66,7 @@ class EvalCacheTest : public LibExprTest
+ {
+ protected:
+     ref<CountingStore> counting;
++    unsigned rootLoads = 0;
+ 
+     EvalCacheTest()
+         : EvalCacheTest(make_ref<CountingStore>(openStore("dummy://?read-only=false")))
+@@ -83,7 +88,25 @@ protected:
+ 
+     ref<EvalCache> makeCache(const Hash & fingerprint, Value & vRoot)
+     {
+-        return make_ref<EvalCache>(std::cref(fingerprint), state, [&vRoot]() { return &vRoot; });
++        return make_ref<EvalCache>(std::cref(fingerprint), state, [&]() {
++            rootLoads++;
++            return &vRoot;
++        });
++    }
++
++    SQLite openCacheFile(const Hash & fingerprint)
++    {
++        auto name = fingerprint.to_string(HashFormat::Base16, false) + ".sqlite";
++        return SQLite(getCacheDir() / "eval-cache-v6" / name, {.useWAL = settings.useSQLiteWAL});
++    }
++
++    int64_t countRows(const Hash & fingerprint)
++    {
++        auto db = openCacheFile(fingerprint);
++        SQLiteStmt count(db, "select count(*) from Attributes");
++        auto use(count.use());
++        use.next();
++        return use.getInt(0);
+     }
+ };
+ 
+@@ -235,26 +258,20 @@ TEST_F(EvalCacheTest, concurrentCachesOfOneFlakeAllWrite)
+ {
+     auto fp = hashString(HashAlgorithm::SHA256, "eval-cache-test-5");
+     Value vRoot = eval(R"({ a = "1"; b = "2"; c = "3"; })");
+-    unsigned rootLoads = 0;
+-    auto makeCountingCache = [&]() {
+-        return make_ref<EvalCache>(std::cref(fp), state, [&]() {
+-            rootLoads++;
+-            return &vRoot;
+-        });
+-    };
+ 
+-    makeCountingCache()->getRoot()->getAttr("a")->getString();
++    makeCache(fp, vRoot)->getRoot()->getAttr("a")->getString();
+ 
+-    auto second = makeCountingCache();
++    auto second = makeCache(fp, vRoot);
+     {
+-        auto first = makeCountingCache();
++        auto first = makeCache(fp, vRoot);
+         EXPECT_EQ(second->getRoot()->getAttr("a")->getString(), "1");
+         EXPECT_EQ(first->getRoot()->getAttr("b")->getString(), "2");
+     }
+     EXPECT_EQ(second->getRoot()->getAttr("c")->getString(), "3");
++    second->checkpoint();
+ 
+     rootLoads = 0;
+-    auto third = makeCountingCache();
++    auto third = makeCache(fp, vRoot);
+     EXPECT_EQ(third->getRoot()->getAttr("b")->getString(), "2");
+     EXPECT_EQ(third->getRoot()->getAttr("c")->getString(), "3");
+     EXPECT_EQ(rootLoads, 0) << "every evaluator's writes reached the shared cache file";
+@@ -271,4 +288,228 @@ TEST_F(EvalCacheTest, failedAttributeIsEvaluatedAgain)
+     EXPECT_EQ(makeCache(fp, vFixed)->getRoot()->getAttr("x")->getString(), "ok");
+ }
+ 
++TEST_F(EvalCacheTest, laterCursorReadsPendingWithoutEvaluating)
++{
++    auto fp = hashString(HashAlgorithm::SHA256, "eval-cache-test-8");
++    Value vRoot = eval(R"({ a = "1"; nested = { b = "2"; c = "3"; }; })");
++    auto cache = makeCache(fp, vRoot);
++    cache->getRoot()->getAttr("a")->getString();
++    cache->getRoot()->getAttr("nested")->getAttr("b")->getString();
++    cache->getRoot()->getAttr("nested")->getAttrs();
++    EXPECT_EQ(cache->getRoot()->maybeGetAttr("gone"), nullptr);
++    ASSERT_EQ(countRows(fp), 0);
++
++    vRoot = eval(R"({ a = "changed"; nested = { b = "changed"; }; gone = "changed"; })");
++    EXPECT_EQ(cache->getRoot()->getAttr("a")->getString(), "1");
++    EXPECT_EQ(cache->getRoot()->getAttr("nested")->getAttr("b")->getString(), "2");
++    EXPECT_EQ(cache->getRoot()->getAttr("nested")->getAttrs().size(), 2);
++    EXPECT_EQ(cache->getRoot()->maybeGetAttr("gone"), nullptr);
++}
++
++TEST_F(EvalCacheTest, secondCacheSeesRowsAfterCheckpoint)
++{
++    auto fp = hashString(HashAlgorithm::SHA256, "eval-cache-test-9");
++    Value vRoot = eval(R"({ a = "1"; })");
++    auto first = makeCache(fp, vRoot);
++    auto second = makeCache(fp, vRoot);
++    first->getRoot()->getAttr("a")->getString();
++    EXPECT_EQ(countRows(fp), 0) << "a single write does not reach the file";
++
++    first->checkpoint();
++    EXPECT_EQ(countRows(fp), 2);
++    rootLoads = 0;
++    EXPECT_EQ(second->getRoot()->getAttr("a")->getString(), "1");
++    EXPECT_EQ(rootLoads, 0);
++}
++
++TEST_F(EvalCacheTest, secondCacheSeesRowsAfterFirstDestroy)
++{
++    auto fp = hashString(HashAlgorithm::SHA256, "eval-cache-test-10");
++    Value vRoot = eval(R"({ a = "1"; })");
++    auto second = makeCache(fp, vRoot);
++    {
++        auto first = makeCache(fp, vRoot);
++        first->getRoot()->getAttr("a")->getString();
++        EXPECT_EQ(countRows(fp), 0);
++    }
++    rootLoads = 0;
++    EXPECT_EQ(second->getRoot()->getAttr("a")->getString(), "1");
++    EXPECT_EQ(rootLoads, 0);
++}
++
++TEST_F(EvalCacheTest, secondCacheSeesUncheckpointedRowsAtPendingLimit)
++{
++    auto fp = hashString(HashAlgorithm::SHA256, "eval-cache-test-11");
++    Value vRoot = eval(R"(
++      builtins.listToAttrs (builtins.genList (n: { name = "a${toString n}"; value = toString n; }) 1200)
++    )");
++    auto first = makeCache(fp, vRoot);
++    auto root = first->getRoot();
++    for (int n = 0; n < 1200; n++)
++        root->getAttr("a" + std::to_string(n))->getString();
++    EXPECT_EQ(countRows(fp), 1000);
++
++    auto second = makeCache(fp, vRoot);
++    rootLoads = 0;
++    EXPECT_EQ(second->getRoot()->getAttr("a0")->getString(), "0");
++    EXPECT_EQ(rootLoads, 0);
++
++    first->checkpoint();
++    EXPECT_EQ(countRows(fp), 1201);
++    EXPECT_EQ(second->getRoot()->getAttr("a1199")->getString(), "1199");
++    EXPECT_EQ(rootLoads, 0);
++}
++
++TEST_F(EvalCacheTest, pendingRowIdsAsParentsAfterWrite)
++{
++    auto fp = hashString(HashAlgorithm::SHA256, "eval-cache-test-12");
++    Value vRoot = eval(R"({ nested = { a = "1"; b = "2"; inner = { c = "3"; }; }; })");
++    auto first = makeCache(fp, vRoot);
++    auto nested = first->getRoot()->getAttr("nested");
++    auto inner = nested->getAttr("inner");
++    first->checkpoint();
++    EXPECT_EQ(nested->getAttr("a")->getString(), "1");
++    first->checkpoint();
++    EXPECT_EQ(nested->getAttr("b")->getString(), "2");
++    EXPECT_EQ(inner->getAttr("c")->getString(), "3");
++    first->checkpoint();
++
++    rootLoads = 0;
++    auto second = makeCache(fp, vRoot)->getRoot()->getAttr("nested");
++    EXPECT_EQ(second->getAttr("a")->getString(), "1");
++    EXPECT_EQ(second->getAttr("b")->getString(), "2");
++    EXPECT_EQ(second->getAttr("inner")->getAttr("c")->getString(), "3");
++    EXPECT_EQ(rootLoads, 0);
++    EXPECT_EQ(countRows(fp), 6) << "no row is written twice";
++}
++
++TEST_F(EvalCacheTest, concurrentCacheWritesToNestedAttributeSetKeepAllMembers)
++{
++    auto fp = hashString(HashAlgorithm::SHA256, "eval-cache-test-13");
++    Value vRoot = eval(R"({ outer.nested = { a = "1"; b = "2"; c = "3"; d = "4"; e = "5"; }; })");
++    auto first = makeCache(fp, vRoot);
++    auto second = makeCache(fp, vRoot);
++    auto nestedOfFirst = first->getRoot()->getAttr("outer")->getAttr("nested");
++    auto nestedOfSecond = second->getRoot()->getAttr("outer")->getAttr("nested");
++    nestedOfFirst->getAttr("a")->getString();
++    nestedOfSecond->getAttr("b")->getString();
++    nestedOfFirst->getAttr("b")->getString();
++    nestedOfSecond->getAttr("c")->getString();
++    second->checkpoint();
++    first->checkpoint();
++    nestedOfFirst->getAttr("d")->getString();
++    nestedOfSecond->getAttrs();
++    nestedOfSecond->getAttr("e")->getString();
++    first->checkpoint();
++    second->checkpoint();
++
++    rootLoads = 0;
++    auto nested = makeCache(fp, vRoot)->getRoot()->getAttr("outer")->getAttr("nested");
++    EXPECT_EQ(nested->getAttr("a")->getString(), "1");
++    EXPECT_EQ(nested->getAttr("b")->getString(), "2");
++    EXPECT_EQ(nested->getAttr("c")->getString(), "3");
++    EXPECT_EQ(nested->getAttr("d")->getString(), "4");
++    EXPECT_EQ(nested->getAttr("e")->getString(), "5");
++    EXPECT_EQ(nested->getAttrs().size(), 5);
++    EXPECT_EQ(rootLoads, 0);
++    EXPECT_EQ(countRows(fp), 8);
++}
++
++TEST_F(EvalCacheTest, cacheListingSkipsMissingMember)
++{
++    auto fp = hashString(HashAlgorithm::SHA256, "eval-cache-test-14");
++    Value vRoot = eval(R"({ a = "1"; })");
++    auto first = makeCache(fp, vRoot);
++    auto second = makeCache(fp, vRoot);
++    auto rootOfFirst = first->getRoot();
++    rootOfFirst->getAttr("a");
++    second->getRoot()->getAttrs();
++    second->checkpoint();
++    EXPECT_EQ(rootOfFirst->maybeGetAttr("gone"), nullptr);
++    first->checkpoint();
++    EXPECT_EQ(countRows(fp), 2) << "a complete attribute set has no row for a missing member";
++
++    auto root = makeCache(fp, vRoot)->getRoot();
++    EXPECT_EQ(root->getAttrs().size(), 1);
++    EXPECT_EQ(root->maybeGetAttr("gone"), nullptr);
++}
++
++TEST_F(EvalCacheTest, sqliteWriteErrorDropsCacheAndKeepsValues)
++{
++    auto fp = hashString(HashAlgorithm::SHA256, "eval-cache-test-15");
++    Value vRoot = eval(R"({ nested = { a = "1"; b = "2"; }; })");
++    auto cache = makeCache(fp, vRoot);
++    auto nested = cache->getRoot()->getAttr("nested");
++    nested->getAttr("a")->getString();
++
++    auto db = openCacheFile(fp);
++    db.exec(
++        "create trigger fail before insert on Attributes when new.name = 'a' begin select raise(abort, 'full'); end");
++    cache->checkpoint();
++    db.exec("drop trigger fail");
++
++    EXPECT_EQ(nested->getAttr("a")->getString(), "1");
++    EXPECT_EQ(nested->getAttr("b")->getString(), "2");
++    EXPECT_EQ(nested->getAttrs().size(), 2);
++    EXPECT_EQ(cache->getRoot()->getAttr("nested")->getAttr("b")->getString(), "2");
++    cache->checkpoint();
++    EXPECT_EQ(countRows(fp), 0) << "the failed write leaves no partial rows and nothing is written after it";
++}
++
++TEST_F(EvalCacheTest, pendingRowWriteWaitsForOtherSqliteWriteLock)
++{
++    auto fp = hashString(HashAlgorithm::SHA256, "eval-cache-test-16");
++    Value vRoot = eval(R"({ a = "1"; })");
++    auto cache = makeCache(fp, vRoot);
++    cache->getRoot()->getAttr("a")->getString();
++
++    auto db = openCacheFile(fp);
++    db.exec("begin immediate");
++    std::atomic_bool released{false};
++    std::thread otherWriter([&]() {
++        std::this_thread::sleep_for(std::chrono::milliseconds(300));
++        released = true;
++        db.exec("commit");
++    });
++    cache->checkpoint();
++    EXPECT_TRUE(released);
++    otherWriter.join();
++    EXPECT_EQ(countRows(fp), 2);
++}
++
++TEST_F(EvalCacheTest, valueTypesMatchBetweenMemoryAndSqlite)
++{
++    auto fp = hashString(HashAlgorithm::SHA256, "eval-cache-test-17");
++    Value vRoot = eval(std::string("let ctx = ") + std::string(ctxExpr) + R"(; in {
++      context = ctx.x;
++      path = /some/path;
++      yes = true;
++      no = false;
++      big = 1099511627776;
++      list = [ "x" "y z" ];
++      function = x: x;
++    })");
++    auto check = [&](EvalCache & cache) {
++        auto root = cache.getRoot();
++        auto context = root->getAttr("context")->getStringWithContext();
++        EXPECT_EQ(context.first, "foo");
++        EXPECT_EQ(context.second.size(), 3);
++        EXPECT_EQ(root->getAttr("path")->getString(), "/some/path");
++        EXPECT_TRUE(root->getAttr("yes")->getBool());
++        EXPECT_FALSE(root->getAttr("no")->getBool());
++        EXPECT_EQ(root->getAttr("big")->getInt().value, 1099511627776);
++        EXPECT_EQ(root->getAttr("list")->getListOfStrings(), (std::vector<std::string>{"x", "y z"}));
++        EXPECT_THROW(root->getAttr("function")->getString(), TypeError);
++    };
++
++    auto first = makeCache(fp, vRoot);
++    check(*first);
++    vRoot = eval("{ }");
++    check(*first);
++    first->checkpoint();
++    rootLoads = 0;
++    check(*makeCache(fp, vRoot));
++    EXPECT_EQ(rootLoads, 0);
++}
++
+ } // namespace nix
+diff --git a/src/libexpr/eval-cache.cc b/src/libexpr/eval-cache.cc
+index ad951d2..9d7cff6 100644
+--- a/src/libexpr/eval-cache.cc
++++ b/src/libexpr/eval-cache.cc
+@@ -30,16 +30,35 @@ struct AttrDb
+ 
+     const StoreDirConfig & cfg;
+ 
++    static constexpr AttrId temporaryIdBitMask = AttrId{1} << 63;
++    static constexpr size_t rowsPerWrite = 1000;
++
++    struct PendingAttributeRow
++    {
++        AttrKey key;
++        AttrValue value;
++    };
++
+     struct State
+     {
+         SQLite db;
+         SQLiteStmt insertAttribute;
+-        SQLiteStmt insertAttributeWithContext;
+         SQLiteStmt queryAttribute;
+         SQLiteStmt queryAttributes;
+         SQLiteStmt upsertAttribute;
+         SQLiteStmt insertAttributeIfNotExists;
+         SQLiteStmt deleteMissingChildren;
++        SQLiteStmt insertMissingUnlessComplete;
++
++        std::vector<PendingAttributeRow> unwrittenRows;
++        std::map<AttrKey, size_t> unwrittenRowIndexByAttrKey;
++        std::vector<AttrId> rowIdsByTempNumber;
++
++        AttrId replaceTempIdWithRowId(AttrId id) const
++        {
++            auto number = id & ~temporaryIdBitMask;
++            return id & temporaryIdBitMask && number < rowIdsByTempNumber.size() ? rowIdsByTempNumber[number] : id;
++        }
+     };
+ 
+     std::unique_ptr<Sync<State>> _state;
+@@ -63,9 +82,6 @@ struct AttrDb
+         state->db.exec(schema);
+ 
+         state->insertAttribute.create(
+-            state->db, "insert or replace into Attributes(parent, name, type, value) values (?, ?, ?, ?)");
+-
+-        state->insertAttributeWithContext.create(
+             state->db, "insert or replace into Attributes(parent, name, type, value, context) values (?, ?, ?, ?, ?)");
+ 
+         state->queryAttribute.create(
+@@ -83,194 +99,153 @@ struct AttrDb
+             state->db, "insert or ignore into Attributes(parent, name, type, value) values (?, ?, ?, ?)");
+ 
+         state->deleteMissingChildren.create(state->db, "delete from Attributes where parent = ? and type = 3");
++
++        state->insertMissingUnlessComplete.create(
++            state->db,
++            "insert or replace into Attributes(parent, name, type) select ?1, ?2, 3 "
++            "where not exists (select 1 from Attributes where rowid = ?1 and type = 1)");
+     }
+ 
+-    /* Each write is a transaction of its own, taken with the write lock up
+-       front. Evaluators of the same flake share the cache file and a
+-       transaction kept open across their reads pins a snapshot: in WAL mode
+-       a write from a stale snapshot fails at once, without the busy handler
+-       and this cache then gave up for the rest of the process. An immediate
+-       transaction instead waits for the other writer. */
+-    template<typename F>
+-    AttrId doSQLite(const F & fun)
++    ~AttrDb()
+     {
+-        if (failed)
+-            return 0;
+         try {
+             auto state(_state->lock());
+-            state->db.exec("begin immediate;");
+-            try {
+-                auto rowId = fun(*state);
+-                state->db.exec("commit;");
+-                return rowId;
+-            } catch (...) {
+-                try {
+-                    state->db.exec("rollback;");
+-                } catch (...) {
+-                    ignoreExceptionExceptInterrupt();
+-                }
+-                throw;
+-            }
+-        } catch (SQLiteError &) {
+-            ignoreExceptionExceptInterrupt();
+-            failed = true;
+-            return 0;
++            flushRows(*state);
++        } catch (...) {
++            ignoreExceptionInDestructor();
+         }
+     }
+ 
+-    AttrId setAttrs(AttrKey key, const std::vector<Symbol> & attrs)
++    AttrId setAttr(AttrKey key, AttrValue value)
+     {
+-        return doSQLite([&](State & state) {
+-            // Seal the attribute names: we now know the complete set.
+-            auto upsertAttribute(state.upsertAttribute.use()
+-                                     .apply(key.first)
+-                                     .apply(symbols[key.second])
+-                                     .apply(AttrType::FullAttrs)
+-                                     .apply(0, false));
+-            upsertAttribute.next();
+-            auto rowId = (AttrId) upsertAttribute.getInt(0);
+-            assert(rowId);
+-            state.deleteMissingChildren.use().apply(rowId).exec();
+-
+-            // Insert children as placeholders, but don't replace existing entries
+-            for (auto & attr : attrs)
+-                state.insertAttributeIfNotExists.use()
+-                    .apply(rowId)
+-                    .apply(symbols[attr])
+-                    .apply(AttrType::Placeholder)
+-                    .apply(0, false)
+-                    .exec();
+-
+-            return rowId;
+-        });
++        if (failed)
++            return 0;
++        auto state(_state->lock());
++        key.first = state->replaceTempIdWithRowId(key.first);
++        auto [entry, isNew] = state->unwrittenRowIndexByAttrKey.try_emplace(key, state->unwrittenRows.size());
++        auto id = temporaryIdBitMask | (state->rowIdsByTempNumber.size() + entry->second);
++        if (isNew)
++            state->unwrittenRows.push_back({key, std::move(value)});
++        else if (!std::holds_alternative<placeholder_t>(value))
++            state->unwrittenRows[entry->second].value = std::move(value);
++        if (state->unwrittenRows.size() >= rowsPerWrite)
++            flushRows(*state);
++        return id;
+     }
+ 
+-    AttrId setString(AttrKey key, std::string_view s, const Value::StringWithContext::Context * context = nullptr)
++    /* Evaluators of the same flake share the cache file. Each evaluator can
++       hold the write lock only for one batch of rows. An immediate transaction
++       can wait for other writers. A transaction for multiple reads can instead
++       fail at its first write after a write by another evaluator. */
++    void flushRows(State & state)
+     {
+-        return doSQLite([&](State & state) {
+-            if (context) {
+-                std::string ctx;
+-                bool first = true;
+-                for (auto * elem : *context) {
+-                    if (!first)
+-                        ctx.push_back(' ');
+-                    ctx.append(elem->view());
+-                    first = false;
++        if (state.unwrittenRows.empty())
++            return;
++        try {
++            std::vector<AttrId> rowIds;
++            retrySQLite<void>([&]() {
++                rowIds.clear();
++                SQLiteTxn txn(state.db, SQLiteTransactionStartMode::Immediate);
++                for (auto & [key, value] : state.unwrittenRows) {
++                    auto parent = key.first & temporaryIdBitMask
++                                      ? rowIds[(key.first & ~temporaryIdBitMask) - state.rowIdsByTempNumber.size()]
++                                      : key.first;
++                    rowIds.push_back(insertRow(state, parent, symbols[key.second], value));
+                 }
+-                state.insertAttributeWithContext.use()
+-                    .apply(key.first)
+-                    .apply(symbols[key.second])
+-                    .apply(AttrType::String)
+-                    .apply(s)
+-                    .apply(ctx)
+-                    .exec();
+-            } else {
+-                state.insertAttribute.use()
+-                    .apply(key.first)
+-                    .apply(symbols[key.second])
+-                    .apply(AttrType::String)
+-                    .apply(s)
+-                    .exec();
+-            }
+-
+-            return state.db.getLastInsertedRowId();
+-        });
+-    }
+-
+-    AttrId setBool(AttrKey key, bool b)
+-    {
+-        return doSQLite([&](State & state) {
+-            state.insertAttribute.use()
+-                .apply(key.first)
+-                .apply(symbols[key.second])
+-                .apply(AttrType::Bool)
+-                .apply(b ? 1 : 0)
+-                .exec();
+-
+-            return state.db.getLastInsertedRowId();
+-        });
+-    }
+-
+-    AttrId setInt(AttrKey key, int n)
+-    {
+-        return doSQLite([&](State & state) {
+-            state.insertAttribute.use()
+-                .apply(key.first)
+-                .apply(symbols[key.second])
+-                .apply(AttrType::Int)
+-                .apply(n)
+-                .exec();
+-
+-            return state.db.getLastInsertedRowId();
+-        });
+-    }
+-
+-    AttrId setListOfStrings(AttrKey key, const std::vector<std::string> & l)
+-    {
+-        return doSQLite([&](State & state) {
+-            state.insertAttribute.use()
+-                .apply(key.first)
+-                .apply(symbols[key.second])
+-                .apply(AttrType::ListOfStrings)
+-                .apply(dropEmptyInitThenConcatStringsSep("\t", l))
+-                .exec();
+-
+-            return state.db.getLastInsertedRowId();
+-        });
+-    }
+-
+-    AttrId setPlaceholder(AttrKey key)
+-    {
+-        return doSQLite([&](State & state) {
+-            /* Another evaluator may have inserted the row and cached members
+-               beneath it since this cursor looked it up. Those members hang off
+-               the row id, so the row is kept rather than replaced. */
+-            state.insertAttributeIfNotExists.use()
+-                .apply(key.first)
+-                .apply(symbols[key.second])
+-                .apply(AttrType::Placeholder)
+-                .apply(0, false)
+-                .exec();
+-
+-            auto queryAttribute(state.queryAttribute.use().apply(key.first).apply(symbols[key.second]));
+-            if (!queryAttribute.next())
+-                throw Error("placeholder for '%s' vanished from the evaluation cache", symbols[key.second]);
+-            return (AttrId) queryAttribute.getInt(0);
+-        });
+-    }
+-
+-    AttrId setMissing(AttrKey key)
+-    {
+-        return doSQLite([&](State & state) {
+-            state.insertAttribute.use()
+-                .apply(key.first)
+-                .apply(symbols[key.second])
+-                .apply(AttrType::Missing)
+-                .apply(0, false)
+-                .exec();
+-
+-            return state.db.getLastInsertedRowId();
+-        });
++                txn.commit();
++            });
++            state.rowIdsByTempNumber.insert(state.rowIdsByTempNumber.end(), rowIds.begin(), rowIds.end());
++        } catch (SQLiteError &) {
++            ignoreExceptionExceptInterrupt();
++            failed = true;
++        }
++        state.unwrittenRows.clear();
++        state.unwrittenRowIndexByAttrKey.clear();
+     }
+ 
+-    AttrId setMisc(AttrKey key)
++    AttrId insertRow(State & state, AttrId parent, std::string_view name, const AttrValue & value)
+     {
+-        return doSQLite([&](State & state) {
++        auto replaceRow =
++            [&](AttrType type, const auto & column, bool notNull = true, std::string_view context = {}) -> AttrId {
+             state.insertAttribute.use()
+-                .apply(key.first)
+-                .apply(symbols[key.second])
+-                .apply(AttrType::Misc)
+-                .apply(0, false)
++                .apply(parent)
++                .apply(name)
++                .apply(type)
++                .apply(column, notNull)
++                .apply(context, !context.empty())
+                 .exec();
+-
+             return state.db.getLastInsertedRowId();
+-        });
++        };
++
++        return std::visit(
++            overloaded{
++                [&](const std::vector<Symbol> & attrs) -> AttrId {
++                    // Seal the attribute names: we now know the complete set.
++                    auto upsertAttribute(state.upsertAttribute.use()
++                                             .apply(parent)
++                                             .apply(name)
++                                             .apply(AttrType::FullAttrs)
++                                             .apply(0, false));
++                    upsertAttribute.next();
++                    auto rowId = (AttrId) upsertAttribute.getInt(0);
++                    assert(rowId);
++                    state.deleteMissingChildren.use().apply(rowId).exec();
++
++                    // Insert children as placeholders, but don't replace existing entries
++                    for (auto & attr : attrs)
++                        state.insertAttributeIfNotExists.use()
++                            .apply(rowId)
++                            .apply(symbols[attr])
++                            .apply(AttrType::Placeholder)
++                            .apply(0, false)
++                            .exec();
++                    return rowId;
++                },
++                [&](const string_t & s) {
++                    auto context = concatMapStringsSep(" ", s.second, [](auto & elem) { return elem.to_string(); });
++                    return replaceRow(AttrType::String, s.first, true, context);
++                },
++                [&](const placeholder_t &) -> AttrId {
++                    /* Another evaluator can insert that row and cache its
++                       members below it. Those members reference the row ID, so
++                       the row is kept and not replaced. */
++                    state.insertAttributeIfNotExists.use()
++                        .apply(parent)
++                        .apply(name)
++                        .apply(AttrType::Placeholder)
++                        .apply(0, false)
++                        .exec();
++                    auto queryAttribute(state.queryAttribute.use().apply(parent).apply(name));
++                    if (!queryAttribute.next())
++                        throw Error("placeholder for '%s' vanished from the evaluation cache", name);
++                    return queryAttribute.getInt(0);
++                },
++                [&](const missing_t &) -> AttrId {
++                    state.insertMissingUnlessComplete.use().apply(parent).apply(name).exec();
++                    return 0;
++                },
++                [&](const misc_t &) { return replaceRow(AttrType::Misc, 0, false); },
++                [&](bool b) { return replaceRow(AttrType::Bool, b ? 1 : 0); },
++                [&](const int_t & n) { return replaceRow(AttrType::Int, n.x.value); },
++                [&](const std::vector<std::string> & l) {
++                    return replaceRow(AttrType::ListOfStrings, dropEmptyInitThenConcatStringsSep("\t", l));
++                },
++            },
++            value);
+     }
+ 
+     std::optional<std::pair<AttrId, AttrValue>> getAttr(AttrKey key)
+     {
+         auto state(_state->lock());
+ 
++        key.first = state->replaceTempIdWithRowId(key.first);
++        if (auto entry = state->unwrittenRowIndexByAttrKey.find(key); entry != state->unwrittenRowIndexByAttrKey.end())
++            return {
++                {temporaryIdBitMask | (state->rowIdsByTempNumber.size() + entry->second),
++                 state->unwrittenRows[entry->second].value}};
++        if (key.first & temporaryIdBitMask)
++            return {};
++
+         auto queryAttribute(state->queryAttribute.use().apply(key.first).apply(symbols[key.second]));
+         if (!queryAttribute.next())
+             return {};
+@@ -351,6 +326,7 @@ void EvalCache::checkpoint()
+     if (!db || db->failed)
+         return;
+     auto state(db->_state->lock());
++    db->flushRows(*state);
+     try {
+         state->db.exec("pragma wal_checkpoint(passive);");
+     } catch (...) {
+@@ -437,23 +413,21 @@ Value & AttrCursor::forceValue()
+     root->state.forceValue(v, noPos);
+ 
+     if (root->db && (!cachedValue || std::get_if<placeholder_t>(&cachedValue->second))) {
++        auto cache = [&](AttrValue value) { cachedValue = {root->db->setAttr(getKey(), value), std::move(value)}; };
+         if (v.type() == nString) {
+             NixStringContext context;
+             copyContext(v, context);
+-            cachedValue = {
+-                root->db->setString(getKey(), v.string_view(), v.context()),
+-                string_t{v.string_view(), std::move(context)}};
+-        } else if (v.type() == nPath) {
+-            auto path = v.path().path;
+-            cachedValue = {root->db->setString(getKey(), path.abs()), string_t{path.abs(), {}}};
+-        } else if (v.type() == nBool)
+-            cachedValue = {root->db->setBool(getKey(), v.boolean()), v.boolean()};
++            cache(string_t{v.string_view(), std::move(context)});
++        } else if (v.type() == nPath)
++            cache(string_t{v.path().path.abs(), {}});
++        else if (v.type() == nBool)
++            cache(v.boolean());
+         else if (v.type() == nInt)
+-            cachedValue = {root->db->setInt(getKey(), v.integer().value), int_t{v.integer()}};
++            cache(int_t{v.integer()});
+         else if (v.type() == nAttrs)
+             ; // FIXME: do something?
+         else
+-            cachedValue = {root->db->setMisc(getKey()), misc_t()};
++            cache(misc_t());
+     }
+ 
+     return v;
+@@ -508,8 +482,8 @@ std::shared_ptr<AttrCursor> AttrCursor::maybeGetAttr(Symbol name)
+     if (!attr) {
+         if (root->db) {
+             if (!cachedValue)
+-                cachedValue = {root->db->setPlaceholder(getKey()), placeholder_t()};
+-            root->db->setMissing({cachedValue->first, name});
++                cachedValue = {root->db->setAttr(getKey(), placeholder_t()), placeholder_t()};
++            root->db->setAttr({cachedValue->first, name}, missing_t());
+         }
+         return nullptr;
+     }
+@@ -517,8 +491,8 @@ std::shared_ptr<AttrCursor> AttrCursor::maybeGetAttr(Symbol name)
+     std::optional<std::pair<AttrId, AttrValue>> cachedValue2;
+     if (root->db) {
+         if (!cachedValue)
+-            cachedValue = {root->db->setPlaceholder(getKey()), placeholder_t()};
+-        cachedValue2 = {root->db->setPlaceholder({cachedValue->first, name}), placeholder_t()};
++            cachedValue = {root->db->setAttr(getKey(), placeholder_t()), placeholder_t()};
++        cachedValue2 = {root->db->setAttr({cachedValue->first, name}, placeholder_t()), placeholder_t()};
+     }
+ 
+     return make_ref<AttrCursor>(
+@@ -730,7 +704,7 @@ std::vector<std::string> AttrCursor::getListOfStrings()
+             std::string(root->state.forceStringNoCtx(*elem, noPos, "while evaluating an attribute for caching")));
+ 
+     if (root->db)
+-        cachedValue = {root->db->setListOfStrings(getKey(), res), res};
++        cachedValue = {root->db->setAttr(getKey(), res), res};
+ 
+     return res;
+ }
+@@ -762,7 +736,7 @@ std::vector<Symbol> AttrCursor::getAttrs()
+     });
+ 
+     if (root->db)
+-        cachedValue = {root->db->setAttrs(getKey(), attrs), attrs};
++        cachedValue = {root->db->setAttr(getKey(), attrs), attrs};
+ 
+     return attrs;
+ }
+diff --git a/src/libexpr/include/nix/expr/eval-cache.hh b/src/libexpr/include/nix/expr/eval-cache.hh
+index 37084f1..d5fa98e 100644
+--- a/src/libexpr/include/nix/expr/eval-cache.hh
++++ b/src/libexpr/include/nix/expr/eval-cache.hh
+@@ -33,10 +33,12 @@ public:
+     ref<AttrCursor> getRoot();
+ 
+     /**
+-     * Fold the WAL into the main `.sqlite` file with a PASSIVE checkpoint, so
+-     * a reader of the database file alone (without its `-wal` sidecar) sees
+-     * the writes so far. Does not block on concurrent connections. No-op
+-     * without a cache.
++     * Write rows collected in memory to the cache file so other evaluators can
++     * see them. Another writer must finish first. Merge the WAL into the main
++     * `.sqlite` file with a PASSIVE checkpoint. Readers that open the database
++     * file alone, without the `-wal` sidecar, then see the writes so far.
++     * Concurrent connections continue during the checkpoint. Do nothing without
++     * a cache.
+      */
+     void checkpoint();
+ };
+diff --git a/src/libflake-c/nix_api_eval_cache.h b/src/libflake-c/nix_api_eval_cache.h
+index 0c56b6c..d751afd 100644
+--- a/src/libflake-c/nix_api_eval_cache.h
++++ b/src/libflake-c/nix_api_eval_cache.h
+@@ -45,7 +45,10 @@ typedef struct nix_attr_cursor nix_attr_cursor;
+ nix_eval_cache * nix_eval_cache_open(nix_c_context * context, EvalState * state, nix_locked_flake * locked_flake);
+ 
+ /**
+- * @brief Release the resources associated with a nix_eval_cache. Does not fail.
++ * @brief Free a cache handle. This call never fails.
++ *
++ * The last release can write pending rows, so free the cache and its cursors
++ * before freeing EvalState.
+  */
+ void nix_eval_cache_free(nix_eval_cache * cache);
+ 
+@@ -58,10 +61,12 @@ void nix_eval_cache_free(nix_eval_cache * cache);
+ nix_attr_cursor * nix_eval_cache_get_root(nix_c_context * context, nix_eval_cache * cache);
+ 
+ /**
+- * @brief Fold the cache's WAL into the main `.sqlite` file (PASSIVE checkpoint).
++ * @brief Write the rows collected in memory to the cache and fold its WAL into the main `.sqlite` file (PASSIVE
++ * checkpoint).
+  *
+- * Makes the writes so far visible to a reader of the database file alone
+- * (without its `-wal` sidecar). Does not block on concurrent connections.
++ * Make prior writes visible to other evaluators and to readers that read only
++ * the database file without the `-wal` sidecar files. Wait for another writer
++ * on the cache, but don't wait for readers.
+  * @param[out] context Optional, stores error information
+  * @param[in] cache The evaluation cache
+  * @return NIX_OK on success.
+-- 
+2.56.1
+

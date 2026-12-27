@@ -165,6 +165,7 @@ flowchart LR
 
 - **Bad Segments:** the worker can skip a segment without a valid decode and leave the segment unapplied. The next pull can offer that segment again.
 - **Busy File:** a lock longer than the busy timeout (30 s) can end the apply early. Evaluations then go on with the local rows only.
+- **Killed Subprocess:** Killed subprocesses lose only the rows that they haven't written yet. The next evaluation can recompute those rows.
 - **Replaced Parents:** the export can skip a row whose parent Nix replaced in the meantime. Nix can write the row again under the new parent.
 - **Split Evaluations:** each member can pull new segments before a shard and upload its rows after the shard. The 30 s export timer is for standalone evaluations only.
 
@@ -183,7 +184,7 @@ flowchart LR
 | Parallelism | Long-lived worker pool. One evaluation can be sharded across it | Short-lived children forked from a warm parent |
 | Warmth across evaluations | A persistent eval cache keyed by flake fingerprint | None. Copy-on-write warmth lasts for a single evaluation |
 | Across machines | A local `<fp>.sqlite` per worker. New rows reach the server as segments every 30 s and at the end. Pulls fetch only the segments not applied yet | None |
-| Concurrent writers | Shards write to one shared file, each write in its own immediate transaction. Segment apply and export take an immediate transaction too, with up to 30 s of wait for a busy file | Not applicable |
+| Concurrent writers | Shards write to one shared file. Evaluator processes collect rows in memory. They write them as a batch in one immediate transaction every 1000 rows and at the end of each `Plan` or `List` request. Segment application and export also use immediate transactions and wait up to 30 seconds when the file is busy. | Not applicable |
 | Memory | The pool can size itself. A flake with many systems can degrade to a single shard and still complete | Manual `--workers` and `--max-memory-size` |
 | Pipeline | Discovery writes rows, and build assignment can start mid-evaluation. The closure walk will skip derivations already known to the server | A JSON job stream for consumers such as Hydra |
 | Failure isolation | A bad attribute turn into an error while the evaluation continue. A crashed batch come back attribute by attribute, down to the one that sank the subprocess | Per-job errors across the fork boundary |

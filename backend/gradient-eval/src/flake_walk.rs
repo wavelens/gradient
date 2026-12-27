@@ -99,6 +99,12 @@ impl<'a> FlakeWalker<'a> {
         Ok(urls.split_whitespace().map(str::to_owned).collect())
     }
 
+    pub(crate) fn flush_eval_cache(&self) {
+        if let Err(e) = self.cache.checkpoint() {
+            tracing::warn!(error = %e, "Failed to write the evaluation cache");
+        }
+    }
+
     fn root(&self) -> Result<CursorNode<'_>> {
         Ok(CursorNode {
             cursor: self.cache.root()?,
