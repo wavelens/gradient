@@ -22929,6 +22929,12 @@ components:
             format: int64
           builds:
             $ref: '#/components/schemas/BuildStatusCounts'
+          building_dependencies:
+            type: integer
+            format: int64
+            description: |-
+              How many of the building builds are not an entry point: the dependencies compiling
+              under the packages. The task page names them in the bar while no package builds yet.
           errors:
             type: integer
             format: int64
