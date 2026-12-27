@@ -131,7 +131,7 @@ export class DashboardTaskTableComponent implements OnInit {
         history: t.history.slice(-this.history()),
         evaluationNoNumbersText: evaluationNoNumbersText(t),
         builtOfTotalText: tally?.overall ? `${tally.built} of ${tally.total}` : '',
-        mostImportantSettledCount: pieces[1] ?? null,
+        mostImportantSettledCount: pieces.find((piece) => piece.tone !== 'built' && piece.tone !== 'building') ?? pieces.find((piece) => piece.tone === 'building') ?? null,
         buildCountLine: pieces.map((piece) => piece.text).join(' · '),
         taskNameEqualsProjectName: t.task_display_name === t.project_display_name,
       };

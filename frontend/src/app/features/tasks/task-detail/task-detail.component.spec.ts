@@ -859,6 +859,20 @@ describe('TaskDetailComponent - in-progress state (#452)', () => {
     expect((fixture.nativeElement as HTMLElement).querySelector('[data-testid="failed-builds-link"]')?.getAttribute('href')).toBe('/project/acme/log/e1');
   });
 
+  it('names the building dependencies in the header count line and keeps their sliver of the bar visible', () => {
+    const { fixture } = setup({ managed: false, canEdit: true, canTrigger: true },
+      { primaryStatus: 'Building', primary: { builds: { ...zeroCounts(), completed: 547, building: 27, queued: 25000 }, building_dependencies: 26 } });
+    const root = fixture.nativeElement as HTMLElement;
+    const counter = root.querySelector('.bar-line > span')?.textContent?.replace(/\s+/g, ' ').trim();
+    expect(counter).toBe('547 of 25574 built · 27 building (26 dependencies)');
+    expect(root.querySelector('.bar-line > span .tally-building')?.textContent).toBe('27 building (26 dependencies)');
+    const building = root.querySelector('.eval-bar .seg-building') as HTMLElement;
+    expect(building.style.minWidth).toBe('6px');
+    building.dispatchEvent(new MouseEvent('mouseenter'));
+    fixture.detectChanges();
+    expect(root.querySelector('.eval-bar .tipbox')?.textContent?.trim()).toBe('27 building (26 dependencies)');
+  });
+
   it('shows the time left and a filled bar from the expected duration of a running evaluation', () => {
     vi.useFakeTimers({ now: new Date('2026-01-01T00:04:00Z'), toFake: ['Date'] });
     try {

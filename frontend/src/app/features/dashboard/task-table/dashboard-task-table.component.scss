@@ -81,6 +81,10 @@ $linked-list-row-chevron-icon-width: 20px;
   color: var(--gr-status-danger);
 }
 
+.tally-building {
+  color: var(--gr-status-info-text);
+}
+
 .tally-blocked,
 .tally-aborted {
   color: var(--gr-text-muted);

@@ -215,9 +215,9 @@
               @if (sel.only_evaluate) {
                 <span class="eval-only"><gr-icon name="info" size="sm" /> Evaluation only - other tasks do the build</span>
               } @else {
-                @let tally = buildTally(sel.builds, sel.status);
+                @let tally = buildTally(sel.builds, sel.status, sel.building_dependencies ?? 0);
                 @if (tally.overall > 0) {
-                  <gr-segmented-bar class="eval-bar" [counts]="tally.counts" />
+                  <gr-segmented-bar class="eval-bar" [counts]="tally.counts" [buildingDependencies]="tally.buildingDependencies ?? 0" />
                   <span [title]="buildCountTitle(tally)">@for (piece of getBuildCountTextPieces(tally); track piece.tone) {@if (!$first) { · }@if (piece.tone === 'failed') {<a class="tally-failed commit-link" data-testid="failed-builds-link" [routerLink]="links.evaluationLog(projectName, sel.id)">{{ piece.text }}</a>} @else {<span class="tally-{{ piece.tone }}">{{ piece.text }}</span>}}</span>
                 }
               }
