@@ -1,0 +1,645 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Dennis Wuitz <dennis.wuitz@wavelens.io>
+Date: Sun, 27 Dec 2026 09:47:33 +0100
+Subject: [PATCH] libexpr: let the evaluator write derivations to a directory
+
+Evaluations spend most of their time writing derivations to the store.
+One daemon transaction per write. Some programs read derivation files
+themselves and don't need them in the store. The derivation-directory
+setting can direct the evaluator to write those files to a directory.
+Evaluations send derivations and their inputs to the store at the point
+where those items need to be there.
+---
+ src/libcmd/installable-flake.cc               |   1 +
+ src/libcmd/installable-value.cc               |   3 +-
+ src/libexpr-tests/derivation-directory.cc     | 188 ++++++++++++++++++
+ src/libexpr-tests/eval-cache.cc               |  45 +++++
+ src/libexpr-tests/meson.build                 |   1 +
+ src/libexpr/eval-cache.cc                     |  32 +--
+ src/libexpr/eval.cc                           |   1 +
+ src/libexpr/get-drvs.cc                       |   1 +
+ src/libexpr/include/nix/expr/eval-settings.hh |  13 ++
+ src/libexpr/include/nix/expr/eval.hh          |  29 +++
+ src/libexpr/paths.cc                          |  63 ++++++
+ src/libexpr/primops.cc                        |  14 +-
+ src/libexpr/primops/context.cc                |   3 +
+ 13 files changed, 373 insertions(+), 21 deletions(-)
+ create mode 100644 src/libexpr-tests/derivation-directory.cc
+
+diff --git a/src/libcmd/installable-flake.cc b/src/libcmd/installable-flake.cc
+index ac8e3b4..6d17ff1 100644
+--- a/src/libcmd/installable-flake.cc
++++ b/src/libcmd/installable-flake.cc
+@@ -91,6 +91,7 @@ DerivedPathsWithInfo InstallableFlake::toDerivedPaths()
+     }
+ 
+     auto drvPath = attr->forceDerivation();
++    state->copyDerivationToStore(drvPath);
+ 
+     std::optional<NixInt::Inner> priority;
+ 
+diff --git a/src/libcmd/installable-value.cc b/src/libcmd/installable-value.cc
+index e596a3c..3a75ab8 100644
+--- a/src/libcmd/installable-value.cc
++++ b/src/libcmd/installable-value.cc
+@@ -55,8 +55,7 @@ InstallableValue::trySinglePathToDerivedPaths(Value & v, const PosIdx pos, std::
+ 
+     else if (v.type() == nString) {
+         auto path = state->coerceToSingleDerivedPath(pos, v, errorCtx);
+-        if (auto o = std::get_if<SingleDerivedPath::Opaque>(&path.raw()))
+-            state->ensureLazyPathCopied(o->path);
++        state->ensureLazyPathCopied(path.getBaseStorePath());
+         return {{
+             .path = DerivedPath::fromSingle(path),
+             .info = make_ref<ExtraPathInfo>(),
+diff --git a/src/libexpr-tests/derivation-directory.cc b/src/libexpr-tests/derivation-directory.cc
+new file mode 100644
+index 0000000..ff69f29
+--- /dev/null
++++ b/src/libexpr-tests/derivation-directory.cc
+@@ -0,0 +1,188 @@
++#include <gtest/gtest.h>
++
++#include "nix/expr/get-drvs.hh"
++#include "nix/expr/tests/libexpr.hh"
++#include "nix/store/derivations.hh"
++#include "nix/store/globals.hh"
++#include "nix/store/store-open.hh"
++#include "nix/util/file-system.hh"
++
++namespace nix {
++
++static const std::string kTestDerivationCode = R"(
++  let
++    makeDerivationWithDefaults = attrs: derivation ({ system = "x86_64-linux"; builder = "/bin/sh"; } // attrs);
++    input = makeDerivationWithDefaults { name = "input"; };
++    dependent = makeDerivationWithDefaults { name = "dependent"; args = [ "${input}" ]; };
++  in
++)";
++
++class DerivationDirectoryTest : public LibExprTest
++{
++protected:
++    AutoDelete tempDir;
++    bool saved_read_only_mode_ = settings.readOnlyMode;
++
++    DerivationDirectoryTest()
++        : DerivationDirectoryTest(createTempDir())
++    {
++    }
++
++    DerivationDirectoryTest(const std::filesystem::path & path)
++        : LibExprTest(
++              openStore("local?root=" + (path / "store").string()),
++              [](bool & readOnlyMode) {
++                  EvalSettings settings{readOnlyMode};
++                  settings.nixPath = {};
++                  return settings;
++              })
++        , tempDir(path)
++    {
++        readOnlyMode = false;
++        settings.readOnlyMode = false;
++        createDir(path / "derivations");
++        evalSettings.derivationDirectory = (path / "derivations").string();
++    }
++
++    ~DerivationDirectoryTest() override
++    {
++        settings.readOnlyMode = saved_read_only_mode_;
++    }
++
++    Value evalInTestScope(const std::string & expr)
++    {
++        return eval(kTestDerivationCode + expr);
++    }
++
++    StorePath evalDrvStorePath(const std::string & expr)
++    {
++        return state.store->parseStorePath(evalInTestScope(expr).string_view());
++    }
++
++    StringSet GetDrvFileNames()
++    {
++        StringSet res;
++        for (auto & entry : std::filesystem::directory_iterator{evalSettings.derivationDirectory.get()})
++            res.insert(entry.path().filename().string());
++        return res;
++    }
++
++    bool isValidStorePath(const StorePath & path)
++    {
++        return state.store->isValidPath(path);
++    }
++};
++
++TEST_F(DerivationDirectoryTest, derivationsAreWrittenOnlyToTheDirectory)
++{
++    auto dependent_path = evalDrvStorePath("dependent.drvPath");
++    auto inputPath = evalDrvStorePath("input.drvPath");
++
++    EXPECT_EQ(
++        GetDrvFileNames(), (StringSet{std::string{inputPath.to_string()}, std::string{dependent_path.to_string()}}));
++    EXPECT_FALSE(isValidStorePath(inputPath));
++    EXPECT_FALSE(isValidStorePath(dependent_path));
++    EXPECT_FALSE(state.rootedValidPaths->contains(dependent_path));
++
++    std::filesystem::path oldDerivationDirectory = evalSettings.derivationDirectory.get();
++    evalSettings.derivationDirectory = "";
++    EXPECT_EQ(evalDrvStorePath("dependent.drvPath"), dependent_path);
++
++    for (auto & path : {inputPath, dependent_path})
++        EXPECT_EQ(
++            readFile(oldDerivationDirectory / path.to_string()),
++            state.store->requireStoreObjectAccessor(path)->readFile(CanonPath::root));
++}
++
++TEST_F(DerivationDirectoryTest, derivationInTheStoreIsAlsoWrittenToTheDirectory)
++{
++    std::string oldDerivationDirectory = evalSettings.derivationDirectory;
++    evalSettings.derivationDirectory = "";
++    auto inputPath = evalDrvStorePath("input.drvPath");
++
++    evalSettings.derivationDirectory = oldDerivationDirectory;
++    evalInTestScope("input.drvPath");
++    EXPECT_EQ(GetDrvFileNames(), StringSet{std::string{inputPath.to_string()}});
++}
++
++TEST_F(DerivationDirectoryTest, importCopiesTheClosureBeforeTheBuild)
++{
++    auto dependent_path = evalDrvStorePath("dependent.drvPath");
++    auto inputPath = evalDrvStorePath("input.drvPath");
++
++    StorePathSet derivationClosure;
++    evalSettings.realiseHook = [&](const std::vector<DerivedPath::Built> & drvs) {
++        state.store->computeFSClosure(drvs.at(0).drvPath->getBaseStorePath(), derivationClosure);
++        throw Error("the test does not build");
++    };
++
++    EXPECT_THROW(evalInTestScope("import dependent"), Error);
++    EXPECT_EQ(derivationClosure, (StorePathSet{inputPath, dependent_path}));
++}
++
++TEST_F(DerivationDirectoryTest, derivedPathCopiesToTheStore)
++{
++    auto value = evalInTestScope("dependent.outPath");
++    auto path = state.coerceToSingleDerivedPath(noPos, value, "").getBaseStorePath();
++    EXPECT_TRUE(isValidStorePath(path));
++}
++
++TEST_F(DerivationDirectoryTest, packageDerivationPathIsValidInTheStore)
++{
++    auto value = evalInTestScope("dependent");
++    EXPECT_TRUE(isValidStorePath(getDerivation(state, value, false)->requireDrvPath()));
++}
++
++TEST_F(DerivationDirectoryTest, missingDirectoryFallsBackToTheStore)
++{
++    evalSettings.derivationDirectory = (tempDir.path() / "missing").string();
++    EXPECT_TRUE(isValidStorePath(evalDrvStorePath("dependent.drvPath")));
++    EXPECT_TRUE(isValidStorePath(evalDrvStorePath("input.drvPath")));
++}
++
++TEST_F(DerivationDirectoryTest, readOnlyDirectoryFallsBackToTheStoreWithInputs)
++{
++    if (geteuid() == 0)
++        GTEST_SKIP() << "root can write to a read-only directory";
++
++    std::filesystem::path oldDerivationDirectory = evalSettings.derivationDirectory.get();
++    auto inputPath = evalDrvStorePath("input.drvPath");
++    EXPECT_FALSE(isValidStorePath(inputPath));
++
++    chmod(oldDerivationDirectory, 0555);
++    auto dependent_path = evalDrvStorePath("dependent.drvPath");
++    chmod(oldDerivationDirectory, 0755);
++
++    EXPECT_EQ(GetDrvFileNames(), StringSet{std::string{inputPath.to_string()}});
++    EXPECT_TRUE(isValidStorePath(inputPath));
++    EXPECT_TRUE(isValidStorePath(dependent_path));
++}
++
++class DerivationPathCopyTest : public DerivationDirectoryTest, public ::testing::WithParamInterface<std::string>
++{};
++
++TEST_P(DerivationPathCopyTest, usedDerivationIsCopiedToTheStore)
++{
++    auto derivation_directory_result = std::string{evalInTestScope(GetParam()).string_view()};
++    EXPECT_TRUE(isValidStorePath(evalDrvStorePath("dependent.drvPath")));
++    EXPECT_TRUE(isValidStorePath(evalDrvStorePath("input.drvPath")));
++
++    evalSettings.derivationDirectory = "";
++    EXPECT_EQ(evalInTestScope(GetParam()).string_view(), derivation_directory_result);
++}
++
++INSTANTIATE_TEST_SUITE_P(
++    Expressions,
++    DerivationPathCopyTest,
++    ::testing::Values(
++        "(import dependent.drvPath).drvPath",
++        "(import (builtins.unsafeDiscardStringContext dependent.drvPath)).drvPath",
++        "builtins.readFile dependent.drvPath",
++        "builtins.readFile (builtins.unsafeDiscardStringContext dependent.drvPath)",
++        "builtins.storePath dependent.drvPath",
++        "builtins.toFile \"file\" (builtins.unsafeDiscardOutputDependency dependent.drvPath)",
++        "(makeDerivationWithDefaults { name = \"user\"; args = [ dependent.drvPath ]; }).drvPath",
++        "(makeDerivationWithDefaults { name = \"user\"; args = [ (builtins.unsafeDiscardOutputDependency dependent.drvPath) ]; }).drvPath",
++        "builtins.appendContext \"text\" { ${builtins.unsafeDiscardStringContext dependent.drvPath}.path = true; }"));
++
++} // namespace nix
+diff --git a/src/libexpr-tests/eval-cache.cc b/src/libexpr-tests/eval-cache.cc
+index c671e4f..fce7d6d 100644
+--- a/src/libexpr-tests/eval-cache.cc
++++ b/src/libexpr-tests/eval-cache.cc
+@@ -186,6 +186,51 @@ TEST_F(EvalCacheTest, writeDerivationSeedsRootedPathMemo)
+     EXPECT_EQ(counting->validityChecks.size() + counting->validityBatches.size(), 0);
+ }
+ 
++TEST_F(EvalCacheTest, derivationInDirectoryNeedsNoStoreCall)
++{
++    bool oldReadOnly = settings.readOnlyMode;
++    settings.readOnlyMode = false;
++    Finally restore([&]() { settings.readOnlyMode = oldReadOnly; });
++
++    AutoDelete tempDir{createTempDir()};
++    evalSettings.derivationDirectory = tempDir.path().string();
++
++    auto fp = hashString(HashAlgorithm::SHA256, "eval-cache-test-7");
++    auto evaluate_root_again = [&]() {
++        return eval(R"(
++          let d = builtins.derivationStrict { name = "t"; system = "x86_64-linux"; builder = "/bin/sh"; };
++          in { drvPath = d.drvPath; }
++        )");
++    };
++
++    Value vRoot = evaluate_root_again();
++    auto drvPath = makeCache(fp, vRoot)->getRoot()->forceDerivation();
++    makeCache(fp, vRoot)->getRoot()->getAttr("drvPath")->getStringWithContext();
++
++    counting->invalidPaths.insert(drvPath);
++    counting->reset();
++    vRoot = evaluate_root_again();
++    auto fully_cached_root = makeCache(fp, vRoot)->getRoot();
++    EXPECT_EQ(fully_cached_root->forceDerivation(), drvPath);
++    EXPECT_EQ(fully_cached_root->getAttr("drvPath")->getStringWithContext().second.size(), 1);
++    EXPECT_EQ(counting->tempRoots.size(), 0);
++    EXPECT_EQ(counting->validityChecks.size() + counting->validityBatches.size(), 0);
++
++    auto outside_store_drv_path = tempDir.path() / drvPath.to_string();
++
++    std::filesystem::remove(outside_store_drv_path);
++    vRoot = evaluate_root_again();
++    EXPECT_EQ(makeCache(fp, vRoot)->getRoot()->forceDerivation(), drvPath);
++    EXPECT_TRUE(pathExists(outside_store_drv_path)) << "forceDerivation writes a missing file again";
++
++    std::filesystem::remove(outside_store_drv_path);
++    vRoot = evaluate_root_again();
++    makeCache(fp, vRoot)->getRoot()->getAttr("drvPath")->getStringWithContext();
++    EXPECT_TRUE(pathExists(outside_store_drv_path)) << "getStringWithContext writes a missing file again";
++
++    EXPECT_FALSE(state.rootedValidPaths->contains(drvPath)) << "the path is not valid in the store";
++}
++
+ TEST_F(EvalCacheTest, concurrentCachesOfOneFlakeAllWrite)
+ {
+     auto fp = hashString(HashAlgorithm::SHA256, "eval-cache-test-5");
+diff --git a/src/libexpr-tests/meson.build b/src/libexpr-tests/meson.build
+index 289f608..aedb462 100644
+--- a/src/libexpr-tests/meson.build
++++ b/src/libexpr-tests/meson.build
+@@ -53,6 +53,7 @@ config_priv_h = configure_file(
+ subdir('nix-meson-build-support/common')
+ 
+ sources = files(
++  'derivation-directory.cc',
+   'derived-path.cc',
+   'error_traces.cc',
+   'eval-cache.cc',
+diff --git a/src/libexpr/eval-cache.cc b/src/libexpr/eval-cache.cc
+index a0c6948..ad951d2 100644
+--- a/src/libexpr/eval-cache.cc
++++ b/src/libexpr/eval-cache.cc
+@@ -603,7 +603,7 @@ string_t AttrCursor::getStringWithContext()
+                             [&](const NixStringContextElem::Opaque & o) -> const StorePath & { return o.path; },
+                         },
+                         c.raw);
+-                    if (!root->state.rootedValidPaths->contains(path))
++                    if (!root->state.rootedValidPaths->contains(path) && !root->state.hasDrvFileOutsideStore(path))
+                         toCheck.insert(path);
+                 }
+                 if (!toCheck.empty()) {
+@@ -778,17 +778,25 @@ StorePath AttrCursor::forceDerivation()
+     auto aDrvPath = getAttr(root->state.s.drvPath);
+     auto drvPath = root->state.store->parseStorePath(aDrvPath->getString());
+     drvPath.requireDerivation();
+-    if (!settings.readOnlyMode && !root->state.rootedValidPaths->contains(drvPath)) {
+-        root->state.store->addTempRoot(drvPath);
+-        if (!root->state.store->isValidPath(drvPath)) {
+-            /* The eval cache contains 'drvPath', but the actual path has
+-               been garbage-collected. So force it to be regenerated. */
+-            aDrvPath->forceValue();
+-            if (!root->state.store->isValidPath(drvPath))
+-                throw Error(
+-                    "don't know how to recreate store derivation '%s'!", root->state.store->printStorePath(drvPath));
+-        }
+-        root->state.rootedValidPaths->insert(drvPath);
++
++    auto derivationFileExists = [&]() {
++        auto & state = root->state;
++        if (state.rootedValidPaths->contains(drvPath) || state.hasDrvFileOutsideStore(drvPath))
++            return true;
++        state.store->addTempRoot(drvPath);
++        if (!state.store->isValidPath(drvPath))
++            return false;
++        state.rootedValidPaths->insert(drvPath);
++        return true;
++    };
++
++    if (!settings.readOnlyMode && !derivationFileExists()) {
++        /* The eval cache contains 'drvPath', but the actual path has
++           been garbage-collected. So force it to be regenerated. */
++        aDrvPath->forceValue();
++        if (!derivationFileExists())
++            throw Error(
++                "don't know how to recreate store derivation '%s'!", root->state.store->printStorePath(drvPath));
+     }
+     return drvPath;
+ }
+diff --git a/src/libexpr/eval.cc b/src/libexpr/eval.cc
+index 42cf065..3e7757e 100644
+--- a/src/libexpr/eval.cc
++++ b/src/libexpr/eval.cc
+@@ -1044,6 +1044,7 @@ std::string EvalState::mkSingleDerivedPathStringRaw(const SingleDerivedPath & p)
+                 auto optStaticOutputPath = std::visit(
+                     overloaded{
+                         [&](const SingleDerivedPath::Opaque & o) {
++                            copyDerivationToStore(o.path);
+                             auto drv = store->readDerivation(o.path);
+                             auto i = drv.outputs.find(b.output);
+                             if (i == drv.outputs.end())
+diff --git a/src/libexpr/get-drvs.cc b/src/libexpr/get-drvs.cc
+index 6416713..166f4f9 100644
+--- a/src/libexpr/get-drvs.cc
++++ b/src/libexpr/get-drvs.cc
+@@ -76,6 +76,7 @@ std::optional<StorePath> PackageInfo::queryDrvPath() const
+                 e.addTrace(state->positions[i->pos], "while evaluating the 'drvPath' attribute of a derivation");
+                 throw;
+             }
++            state->copyDerivationToStore(found);
+             drvPath = {std::move(found)};
+         } else
+             drvPath = {std::nullopt};
+diff --git a/src/libexpr/include/nix/expr/eval-settings.hh b/src/libexpr/include/nix/expr/eval-settings.hh
+index 15a2dc6..05ef0d7 100644
+--- a/src/libexpr/include/nix/expr/eval-settings.hh
++++ b/src/libexpr/include/nix/expr/eval-settings.hh
+@@ -496,6 +496,19 @@ public:
+           The default value is chosen to balance performance and memory usage. On 32 bit systems
+           where memory is scarce, the default is a large value to reduce the amount of allocations.
+     )"};
++
++    Setting<std::string> derivationDirectory{
++        this,
++        "",
++        "derivation-directory",
++        R"(
++          Directory for the store derivations (`.drv` files) that the evaluator creates.
++          A non-empty value makes the evaluator write each `.drv` file here, under the base name of its store path, and skip the Nix store.
++          Evaluations that need those files (for example, import from derivation) copy the `.drv` files and all their input derivations to the store.
++
++          The evaluator shows a warning and writes to the store instead when it can't write to the directory.
++          The evaluator doesn't create the directory and doesn't delete files from it.
++        )"};
+ };
+ 
+ /**
+diff --git a/src/libexpr/include/nix/expr/eval.hh b/src/libexpr/include/nix/expr/eval.hh
+index 01df677..ed0ea71 100644
+--- a/src/libexpr/include/nix/expr/eval.hh
++++ b/src/libexpr/include/nix/expr/eval.hh
+@@ -27,8 +27,10 @@
+ 
+ #include <nlohmann/json_fwd.hpp>
+ 
++#include <filesystem>
+ #include <map>
+ #include <optional>
++#include <set>
+ #include <functional>
+ #include <span>
+ 
+@@ -52,6 +54,14 @@ struct EvalSettings;
+ class EvalState;
+ class StorePath;
+ struct SingleDerivedPath;
++
++namespace derivation {
++template<typename Inputs, typename Out>
++struct Derivation;
++struct Output;
++} // namespace derivation
++
++using Derivation = derivation::Derivation<std::set<SingleDerivedPath>, derivation::Output>;
+ enum RepairFlag : bool;
+ struct MemorySourceAccessor;
+ struct MountedSourceAccessor;
+@@ -531,6 +541,10 @@ public:
+ 
+ private:
+ 
++    std::filesystem::path drvFileInDirectory(const StorePath & path);
++
++    StorePath writeDerivationToStore(const Derivation & drv);
++
+     /**
+      * Derivations whose realisation threw during this evaluation, with the
+      * exception, replayed by `realiseContext()` instead of building again.
+@@ -858,6 +872,21 @@ public:
+      */
+     void ensureLazyPathsCopied(const NixStringContext & context);
+ 
++    /**
++     * Write the store derivation to the directory from setting `derivation-directory`. If the setting is empty, or the
++     * write fails, write to the store.
++     */
++    StorePath writeDerivation(const Derivation & drv);
++
++    bool hasDrvFileOutsideStore(const StorePath & path);
++
++    /**
++     * Copy a `.drv` file and all its input derivations from the directory of the setting `derivation-directory` to the
++     * store. Call this before a store operation that needs the path to be valid. Does nothing for a path without a file
++     * in the directory, or for a path that is already in the store.
++     */
++    void copyDerivationToStore(const StorePath & path);
++
+     /**
+      * String coercion.
+      *
+diff --git a/src/libexpr/paths.cc b/src/libexpr/paths.cc
+index 4ceab2b..0281358 100644
+--- a/src/libexpr/paths.cc
++++ b/src/libexpr/paths.cc
+@@ -1,7 +1,9 @@
+ #include "nix/store/store-api.hh"
++#include "nix/store/derivation/aterm.hh"
+ #include "nix/expr/eval.hh"
+ #include "nix/util/mounted-source-accessor.hh"
+ #include "nix/fetchers/fetch-to-store.hh"
++#include "nix/util/file-system.hh"
+ 
+ namespace nix {
+ 
+@@ -27,6 +29,8 @@ void EvalState::ensureLazyPathCopied(const StorePath & path)
+     if (settings.isReadOnly())
+         return;
+ 
++    copyDerivationToStore(path);
++
+     auto mount = storeFS->getMount(CanonPath(store->printStorePath(path)));
+     if (!mount)
+         return;
+@@ -60,6 +64,65 @@ void EvalState::ensureLazyPathsCopied(const NixStringContext & context)
+             ensureLazyPathCopied(o->path);
+ }
+ 
++std::filesystem::path EvalState::drvFileInDirectory(const StorePath & path)
++{
++    return std::filesystem::path{settings.derivationDirectory.get()} / path.to_string();
++}
++
++bool EvalState::hasDrvFileOutsideStore(const StorePath & path)
++{
++    std::error_code ec;
++    return !settings.derivationDirectory.get().empty() && path.isDerivation()
++           && std::filesystem::exists(drvFileInDirectory(path), ec);
++}
++
++StorePath EvalState::writeDerivationToStore(const Derivation & drv)
++{
++    for (auto & input : drv.inputs)
++        copyDerivationToStore(input.getBaseStorePath());
++    auto path = store->writeDerivation(drv, repair);
++    rootedValidPaths->insert(path);
++    return path;
++}
++
++StorePath EvalState::writeDerivation(const Derivation & drv)
++{
++    if (settings.derivationDirectory.get().empty())
++        return writeDerivationToStore(drv);
++
++    auto path = computeStorePath(*store, drv);
++    if (hasDrvFileOutsideStore(path))
++        return path;
++
++    try {
++        auto [fd, temporaryDrvPath] = createTempFile(settings.derivationDirectory.get(), path.to_string());
++        AutoDelete deleteTempFileOnFailure{temporaryDrvPath, /*recursive=*/false};
++        writeFile(fd.get(), derivation::unparse(drv, *store), FsSync::No, &temporaryDrvPath);
++        fd.close();
++        renameFile(temporaryDrvPath, drvFileInDirectory(path));
++        deleteTempFileOnFailure.cancel();
++        return path;
++    } catch (SystemError & e) {
++        static std::atomic_bool warnedNotWritable = false;
++        warnOnce(
++            warnedNotWritable,
++            "Cannot write to derivation directory '%s'. Writing to the store instead: %s",
++            settings.derivationDirectory.get(),
++            e.info().msg);
++    }
++
++    return writeDerivationToStore(drv);
++}
++
++void EvalState::copyDerivationToStore(const StorePath & path)
++{
++    if (settings.isReadOnly() || rootedValidPaths->contains(path) || !hasDrvFileOutsideStore(path))
++        return;
++
++    writeDerivationToStore(
++        derivation::parse(*store, readFile(drvFileInDirectory(path)), Derivation::nameFromPath(path)));
++}
++
+ StorePath
+ EvalState::mountInput(fetchers::Input & input, const fetchers::Input & originalInput, ref<SourceAccessor> accessor)
+ {
+diff --git a/src/libexpr/primops.cc b/src/libexpr/primops.cc
+index dd7b34b..95828e3 100644
+--- a/src/libexpr/primops.cc
++++ b/src/libexpr/primops.cc
+@@ -80,6 +80,7 @@ StringMap EvalState::realiseContext(const NixStringContext & context, StorePathS
+ 
+     for (auto & c : context) {
+         auto ensureValid = [&](const StorePath & p) {
++            copyDerivationToStore(p);
+             if (!store->isValidPath(p))
+                 error<InvalidPathError>(p).debugThrow();
+         };
+@@ -200,6 +201,9 @@ SourcePath EvalState::realisePath(
+                 ensureLazyPathsCopied(context);
+             path = {path.accessor, CanonPath(rewriteStrings(path.path.abs(), rewrites))};
+         }
++        if (path.accessor == rootFS && nix::isDerivation(path.path.abs()))
++            if (auto storePath = store->maybeParseStorePath(path.path.abs()))
++                copyDerivationToStore(*storePath);
+         return resolveSymlinks ? path.resolveSymlinks(*resolveSymlinks) : path;
+     } catch (Error & e) {
+         e.addTrace(nullptr, "while realising the context of path '%s'", path);
+@@ -1810,6 +1814,7 @@ static void derivationStrictInternal(EvalState & state, std::string_view drvName
+                    available when the builder runs. */
+                 [&](const NixStringContextElem::DrvDeep & d) {
+                     /* !!! This doesn't work if readOnlyMode is set. */
++                    state.copyDerivationToStore(d.drvPath);
+                     StorePathSet refs;
+                     state.store->computeFSClosure(d.drvPath, refs);
+                     for (auto & j : refs) {
+@@ -1933,15 +1938,9 @@ static void derivationStrictInternal(EvalState & state, std::string_view drvName
+        Unless we are in read-only mode, that is, in which case we do not
+        write anything. Users commonly do this to speed up evaluation in
+        contexts where they don't actually want to build anything. */
+-    auto drvPath =
+-        settings.readOnlyMode ? computeStorePath(*state.store, drv) : state.store->writeDerivation(drv, state.repair);
++    auto drvPath = settings.readOnlyMode ? computeStorePath(*state.store, drv) : state.writeDerivation(drv);
+     auto drvPathS = state.store->printStorePath(drvPath);
+ 
+-    /* writeDerivation just rooted and registered the path, so validity
+-       checks against it (e.g. AttrCursor::forceDerivation) can be elided. */
+-    if (!settings.readOnlyMode)
+-        state.rootedValidPaths->insert(drvPath);
+-
+     printMsg(lvlChatty, "instantiated '%1%' -> '%2%'", drvName, drvPathS);
+ 
+     /* Optimisation, but required in read-only mode! because in that
+@@ -2054,6 +2053,7 @@ static void prim_storePath(EvalState & state, CallSite callSite, Value * const *
+     if (!state.store->isInStore(sourcePath.path.abs()))
+         state.error<EvalError>("path '%1%' is not in the Nix store", sourcePath).atPos(noPos).debugThrow();
+     auto storePath = state.store->toStorePath(sourcePath.path.abs()).first;
++    state.copyDerivationToStore(storePath);
+     if (!state.storeFS->getMount(CanonPath(state.store->printStorePath(storePath))) && !settings.readOnlyMode)
+         state.store->getBuilder()->ensurePath(storePath);
+     context.insert(NixStringContextElem::Opaque{.path = storePath});
+diff --git a/src/libexpr/primops/context.cc b/src/libexpr/primops/context.cc
+index 6fb25ac..fa15cb0 100644
+--- a/src/libexpr/primops/context.cc
++++ b/src/libexpr/primops/context.cc
+@@ -198,6 +198,8 @@ static void prim_getContext(EvalState & state, CallSite callSite, Value * const
+                 [&](NixStringContextElem::Built && b) {
+                     // FIXME should eventually show string context as is, no
+                     // resolving here.
++                    if (std::holds_alternative<SingleDerivedPath::Built>(b.drvPath->raw()))
++                        state.copyDerivationToStore(b.drvPath->getBaseStorePath());
+                     auto drvPath = resolveDerivedPath(*state.store, *b.drvPath);
+                     contextInfos[std::move(drvPath)].outputs.emplace_back(std::move(b.output));
+                 },
+@@ -272,6 +274,7 @@ static void prim_appendContext(EvalState & state, CallSite callSite, Value * con
+         if (!state.store->isStorePath(name))
+             state.error<EvalError>("context key '%s' is not a store path", name).atPos(i.pos).debugThrow();
+         auto namePath = state.store->parseStorePath(name);
++        state.copyDerivationToStore(namePath);
+         if (!settings.readOnlyMode)
+             state.store->getBuilder()->ensurePath(namePath);
+         state.forceAttrs(*i.value, i.pos, "while evaluating the value of a string context");
+-- 
+2.56.1
+
