@@ -70,6 +70,7 @@ The `cluster-dispatch` pass can run every 5 s. It can also run whenever `Request
 
 - A worker can seat a member when three conditions hold. It must have an idle slot of the member's kind, match the member's `pin`, and be able to run the job (capabilities, project access).
 - Bipartite matching: each member sits on its own worker, one worker per member.
+- Workers that a [proxy](../proto/federation.md) added never receive a member of a cluster job.
 - Under `same_zone`, all members sit in one zone. Workers without a zone form a zone of their own.
 - Use [store summaries](../proto/capabilities-and-dispatch.md#store-summary) to choose the zone where the sum of missing NAR sizes is smallest. Consider only zones that can hold all members.
 - Once the pass seats a worker for one cluster, it cannot offer that worker to the next cluster.
@@ -147,7 +148,7 @@ flowchart LR
 |---|---|
 | Task without `multi_node_evaluation` | No split |
 | No learned costs for the task | No split. The first evaluation of a task stays on one worker |
-| Seats | Distinct idle eval workers, at most `MAX_SPLIT_MEMBERS` (4). Workers with the `federate` capability never count |
+| Seats | Distinct idle eval workers, at most `MAX_SPLIT_MEMBERS` (4). Workers with the `federate` capability and workers that a proxy added are excluded |
 | Member count | The cost planner can pick the count with the shortest predicted wall clock. Fewer than 2 members: no split |
 | One transaction | No open eval dispatch of the evaluation, then the `cluster_job` row, the members and the `eval_split` row |
 | Placement | A worker can seat a member only with free memory of at least `min_free_ram_mb`, the largest `max_peak_rss_mb` of the task. `federate` workers never seat a member |
