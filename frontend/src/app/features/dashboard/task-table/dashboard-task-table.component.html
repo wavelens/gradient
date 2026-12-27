@@ -52,7 +52,7 @@
                   }
                   <span class="latest-evaluation-relative-time">&nbsp;· {{ l.created_at | relativeTime }}</span>
                   @if (t.evaluationNoNumbersText === null && t.builtOfTotalText) {
-                    <span class="passed-on-phone" [title]="t.buildCountLine">{{ t.builtOfTotalText }}@if (t.mostImportantSettledCount; as settled) {&nbsp;<span class="tally-{{ settled.tone }}">{{ settled.text }}</span>}</span>
+                    <span class="passed-on-phone" [title]="t.buildCountLine">{{ t.builtOfTotalText }}@if (t.notBuiltCount; as count) {&nbsp;<span class="tally-{{ count.tone }}">{{ count.text }}</span>}</span>
                   }
                 } @else if (t.active) {
                   No evaluations yet
@@ -69,8 +69,8 @@
                   <span class="value" [title]="t.buildCountLine">
                     <b>{{ t.builtOfTotalText }}</b>
                     <small class="sr-only">builds built</small>
-                    @if (t.mostImportantSettledCount; as settled) {
-                      <small class="tally-{{ settled.tone }}">{{ settled.text }}</small>
+                    @if (t.notBuiltCount; as count) {
+                      <small class="tally-{{ count.tone }}">{{ count.text }}</small>
                     }
                   </span>
                   <span class="value">

@@ -244,6 +244,18 @@ describe('DashboardTaskTableComponent', () => {
     expect(root.querySelector('.meta .passed-on-phone .tally-blocked')?.textContent).toBe('224 blocked');
   });
 
+  it.each([
+    ['the building builds while nothing failed', { completed: 41, building: 3 }, '3 building'],
+    ['the failed builds ahead of the building builds', { completed: 41, building: 3, failed: 4 }, '4 failed'],
+  ])('names %s next to the built count', async (_, latestCounts, expected) => {
+    const running = row('hosts');
+    running.latest = { ...running.latest!, status: 'Building' };
+    running.latest_evaluation_build_counts = builds(latestCounts);
+    const { f, root } = render(null, () => of({ ...PAGE, tasks: [running] }));
+    await settle(f);
+    expect(root.querySelector('gr-row .value small[class^="tally-"]')?.textContent).toBe(expected);
+  });
+
   it('stretches one link over the row that opens the task', () => {
     const row = render(null, () => of(PAGE)).root.querySelector('gr-row')!;
     const links = row.querySelectorAll<HTMLAnchorElement>('a.row-link');
