@@ -61,7 +61,6 @@ pub struct AssignedJob {
     pub observed_cpu_millicores: Option<u32>,
     pub devices: Vec<DeviceRequest>,
     pub guest: GuestSize,
-    pub allowed_over_limit: bool,
     pub waiting_for_input: bool,
     pub assigned_at: NaiveDateTime,
     pub expected_work: JobTotals,
@@ -182,10 +181,6 @@ impl WorkerShared {
             0 => pct,
             _ => (pct * now as f32 / at_report as f32).min(100.0),
         })
-    }
-
-    pub fn assigned_over_limit_jobs(&self) -> u32 {
-        self.assigned_jobs.over_limit()
     }
 
     pub fn next_build_to_finish(&self, now: Instant) -> Option<(Duration, &AssignedJob)> {

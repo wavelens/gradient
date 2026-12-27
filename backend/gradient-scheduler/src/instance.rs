@@ -4,10 +4,10 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::HashMap;
 
+use gradient_pool::score::BuildEstimate;
 use gradient_pool::score::weights::SMALL_TRANSFER_BYTES;
-use gradient_pool::score::{BuildEstimate, BuildTimeEffect, RelativeBuildTimeCurve};
 use gradient_types::ids::TaskId;
 use gradient_wire::types::{FlakeStep, JobPhase};
 use sea_orm::{ConnectionTrait, DbErr, FromQueryResult};
@@ -219,329 +219,89 @@ pub(crate) const TRANSFER_COST_WINDOW_DAYS: i64 = 7;
 struct SlowdownPerBuildFitRow {
     worker_id: String,
     fit_row_count: i64,
-    build_count_range: Option<f64>,
-    intercept: Option<f64>,
-    slope: Option<f64>,
+    build_count_range: f64,
+    slope: f64,
 }
 
 gradient_db::sql! {
     CONCURRENT_BUILD_SLOWDOWN_FIT = r#"
-        WITH measured AS (
-          SELECT worker_id, architecture, pname, concurrent_builds,
-                 build_time_ms::float8
-                   * CASE WHEN cpu_core_score > 0 THEN cpu_core_score::float8 ELSE $2::float8 END
-                   AS build_ms,
-                 MIN(concurrent_builds) OVER same_pname AS lowest_concurrency,
-                 MAX(concurrent_builds) OVER same_pname AS highest_concurrency
+        WITH build_medians_by_concurrency AS (
+          SELECT worker_id, architecture, pname, concurrent_builds::float8 AS other_builds,
+                 COUNT(*) AS row_count,
+                 percentile_cont(0.5) WITHIN GROUP (ORDER BY build_time_ms)::float8 AS build_ms
           FROM derivation_metric
           WHERE created_at >= $1 AND pname IS NOT NULL AND NOT oom_killed
             AND build_time_ms > 0 AND concurrent_builds >= 0 AND cpu_time_ms IS NOT NULL
-          WINDOW same_pname AS (PARTITION BY architecture, pname)
+          GROUP BY worker_id, architecture, pname, concurrent_builds
         ),
-        relative AS (
-          SELECT worker_id, concurrent_builds::float8 AS concurrency,
-                 build_ms / AVG(build_ms) FILTER (WHERE concurrent_builds = lowest_concurrency)
-                   OVER (PARTITION BY architecture, pname) AS relative_build_time
-          FROM measured
-          WHERE lowest_concurrency < highest_concurrency
+        slow_build_packages AS (
+          SELECT worker_id, architecture, pname
+          FROM build_medians_by_concurrency
+          GROUP BY worker_id, architecture, pname
+          HAVING COUNT(*) > 1
+             AND percentile_cont(0.5) WITHIN GROUP (ORDER BY build_ms) >= $2::float8
+        ),
+        fitted AS (
+          SELECT medians.*
+          FROM build_medians_by_concurrency medians
+          JOIN slow_build_packages USING (worker_id, architecture, pname)
+        ),
+        worker_package_pair_slowdown AS (
+          SELECT worker_id,
+                 CASE WHEN fewer.build_ms * more.other_builds > more.build_ms * fewer.other_builds
+                      THEN (more.build_ms - fewer.build_ms)
+                           / (fewer.build_ms * more.other_builds - more.build_ms * fewer.other_builds)
+                      ELSE 'Infinity' END AS slowdown
+          FROM fitted fewer
+          JOIN fitted more USING (worker_id, architecture, pname)
+          WHERE fewer.other_builds < more.other_builds
+        ),
+        worker_fit_rows_and_parallel_range AS (
+          SELECT worker_id, SUM(row_count)::bigint AS fit_row_count,
+                 MAX(other_builds) - MIN(other_builds) AS build_count_range
+          FROM fitted
+          GROUP BY worker_id
         )
-        SELECT worker_id,
-               COUNT(*)::bigint AS fit_row_count,
-               (MAX(concurrency) - MIN(concurrency))::float8 AS build_count_range,
-               regr_intercept(relative_build_time, concurrency)::float8 AS intercept,
-               (regr_slope(relative_build_time, concurrency)
-                 / NULLIF(regr_intercept(relative_build_time, concurrency), 0))::float8 AS slope
-        FROM relative
-        GROUP BY worker_id
+        SELECT worker_id, fit_row_count, build_count_range,
+               percentile_disc(0.5) WITHIN GROUP (ORDER BY slowdown)::float8 AS slope
+        FROM worker_package_pair_slowdown
+        JOIN worker_fit_rows_and_parallel_range USING (worker_id)
+        GROUP BY worker_id, fit_row_count, build_count_range
     "#,
-        params = [Now, Int(4000)];
+        params = [Now, Int(1000)];
 }
 
 const SLOWDOWN_HISTORY_WINDOW_HOURS: i64 = 24;
+const MIN_MEDIAN_BUILD_TIME_FOR_SLOWDOWN: std::time::Duration = std::time::Duration::from_secs(1);
 const MIN_ROWS_FOR_SLOWDOWN_SLOPE: i64 = 20;
 const MIN_CONCURRENT_BUILD_RANGE_FOR_SLOWDOWN_SLOPE: f64 = 4.0;
 const MAX_BUILD_CONTENTION_PER_BUILD: f64 = 0.5;
 
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct LearnedBuildSlopes {
-    pub contention_per_worker: HashMap<String, f64>,
-    pub measured_relative_build_time_per_worker: HashMap<String, RelativeBuildTimeCurve>,
-}
-
 fn trusted_slowdown_slope(row: &SlowdownPerBuildFitRow) -> Option<f64> {
-    if row.fit_row_count < MIN_ROWS_FOR_SLOWDOWN_SLOPE
-        || row
-            .build_count_range
-            .is_none_or(|range| range < MIN_CONCURRENT_BUILD_RANGE_FOR_SLOWDOWN_SLOPE)
-        || row.intercept.is_none_or(|intercept| intercept <= 0.0)
-    {
-        return None;
-    }
-    let slope = row.slope.filter(|s| s.is_finite())?;
-    Some(slope.clamp(0.0, MAX_BUILD_CONTENTION_PER_BUILD))
+    (row.fit_row_count >= MIN_ROWS_FOR_SLOWDOWN_SLOPE
+        && row.build_count_range >= MIN_CONCURRENT_BUILD_RANGE_FOR_SLOWDOWN_SLOPE
+        && row.slope.is_finite())
+    .then(|| row.slope.clamp(0.0, MAX_BUILD_CONTENTION_PER_BUILD))
 }
 
-fn learned_build_slopes(rows: Vec<SlowdownPerBuildFitRow>) -> LearnedBuildSlopes {
-    LearnedBuildSlopes {
-        contention_per_worker: rows
-            .into_iter()
-            .filter_map(|row| trusted_slowdown_slope(&row).map(|slope| (row.worker_id, slope)))
-            .collect(),
-        ..Default::default()
-    }
-}
-
-#[derive(Debug, FromQueryResult)]
-struct BuildTimeByRunningBuildsRow {
-    worker_id: String,
-    architecture: String,
-    pname: String,
-    concurrent_builds: i32,
-    row_count: i64,
-    mean_log_build_ms: f64,
-}
-
-impl BuildTimeByRunningBuildsRow {
-    fn package(&self) -> (&str, &str) {
-        (&self.architecture, &self.pname)
-    }
-
-    fn concurrent_build_count(&self) -> u32 {
-        u32::try_from(self.concurrent_builds).unwrap_or_default()
-    }
-}
-
-gradient_db::sql! {
-    CONCURRENT_BUILD_MEAN_LOG_TIME = r#"
-        WITH measured AS (
-          SELECT worker_id, architecture, pname, concurrent_builds,
-                 build_time_ms::float8
-                   * CASE WHEN cpu_core_score > 0 THEN cpu_core_score::float8 ELSE $2::float8 END
-                   AS build_ms
-          FROM derivation_metric
-          WHERE created_at >= $1 AND pname IS NOT NULL AND NOT oom_killed
-            AND build_time_ms > 0 AND concurrent_builds >= 0 AND cpu_time_ms IS NOT NULL
-        )
-        SELECT worker_id, architecture, pname, concurrent_builds,
-               COUNT(*)::bigint AS row_count,
-               AVG(LN(build_ms))::float8 AS mean_log_build_ms
-        FROM measured
-        GROUP BY worker_id, architecture, pname, concurrent_builds
-    "#,
-        params = [Now, Int(4000)];
-}
-
-const MIN_ROWS_PER_PARALLEL_BUILD_COUNT: i64 = 10;
-fn fit_build_time_by_running_builds(
-    cells: &[BuildTimeByRunningBuildsRow],
-) -> BTreeMap<u32, BuildTimeEffect> {
-    let cells = keep_lowest_count_component(drop_sparse_cells(cells));
-    estimate_count_effects(&cells)
-}
-
-fn drop_sparse_cells(cells: &[BuildTimeByRunningBuildsRow]) -> Vec<&BuildTimeByRunningBuildsRow> {
-    let mut remaining_cells: Vec<&BuildTimeByRunningBuildsRow> = cells.iter().collect();
-    loop {
-        let before = remaining_cells.len();
-        let mut distinct_parallel_counts_by_package: HashMap<(&str, &str), usize> = HashMap::new();
-        for &cell in &remaining_cells {
-            *distinct_parallel_counts_by_package
-                .entry(cell.package())
-                .or_default() += 1;
-        }
-        remaining_cells.retain(|c| distinct_parallel_counts_by_package[&c.package()] >= 2);
-
-        let mut rows_by_other_build_count: HashMap<u32, i64> = HashMap::new();
-        for &cell in &remaining_cells {
-            *rows_by_other_build_count
-                .entry(cell.concurrent_build_count())
-                .or_default() += cell.row_count;
-        }
-        remaining_cells.retain(|c| {
-            rows_by_other_build_count[&c.concurrent_build_count()]
-                >= MIN_ROWS_PER_PARALLEL_BUILD_COUNT
-        });
-
-        if remaining_cells.len() == before {
-            return remaining_cells;
-        }
-    }
-}
-
-fn keep_lowest_count_component(
-    cells: Vec<&BuildTimeByRunningBuildsRow>,
-) -> Vec<&BuildTimeByRunningBuildsRow> {
-    let Some(lowest) = cells.iter().map(|c| c.concurrent_build_count()).min() else {
-        return cells;
-    };
-    let mut reached_build_counts = HashSet::from([lowest]);
-    let mut reached_packages = HashSet::new();
-    loop {
-        let before = reached_build_counts.len() + reached_packages.len();
-        for &cell in &cells {
-            let count = cell.concurrent_build_count();
-            if reached_build_counts.contains(&count) || reached_packages.contains(&cell.package()) {
-                reached_build_counts.insert(count);
-                reached_packages.insert(cell.package());
-            }
-        }
-        if reached_build_counts.len() + reached_packages.len() == before {
-            break;
-        }
-    }
-    cells
-        .into_iter()
-        .filter(|c| reached_build_counts.contains(&c.concurrent_build_count()))
+fn trusted_slowdown_by_worker(rows: Vec<SlowdownPerBuildFitRow>) -> HashMap<String, f64> {
+    rows.into_iter()
+        .filter_map(|row| trusted_slowdown_slope(&row).map(|slope| (row.worker_id, slope)))
         .collect()
-}
-
-fn estimate_count_effects(
-    cells: &[&BuildTimeByRunningBuildsRow],
-) -> BTreeMap<u32, BuildTimeEffect> {
-    let counts: BTreeSet<u32> = cells.iter().map(|c| c.concurrent_build_count()).collect();
-    let counts: Vec<u32> = counts.into_iter().collect();
-    let Some((&lowest, unknown_other_counts)) = counts.split_first() else {
-        return BTreeMap::new();
-    };
-    let other_build_count_to_index: HashMap<u32, usize> = unknown_other_counts
-        .iter()
-        .enumerate()
-        .map(|(index, &count)| (count, index))
-        .collect();
-    let mut cells_by_package: HashMap<(&str, &str), Vec<&BuildTimeByRunningBuildsRow>> =
-        HashMap::new();
-    for &cell in cells {
-        cells_by_package
-            .entry(cell.package())
-            .or_default()
-            .push(cell);
-    }
-
-    let unknowns = unknown_other_counts.len();
-    let mut weighted_count_laplacian = vec![vec![0.0; unknowns]; unknowns];
-    let mut right_hand_side = vec![0.0; unknowns];
-    for package_cells in cells_by_package.values() {
-        let package_row_count: f64 = package_cells.iter().map(|c| c.row_count as f64).sum();
-        let weighted_mean_log_build_time = package_cells
-            .iter()
-            .map(|c| c.row_count as f64 * c.mean_log_build_ms)
-            .sum::<f64>()
-            / package_row_count;
-        for &cell in package_cells {
-            let Some(&row) = other_build_count_to_index.get(&cell.concurrent_build_count()) else {
-                continue;
-            };
-            let weight = cell.row_count as f64;
-            right_hand_side[row] +=
-                weight * (cell.mean_log_build_ms - weighted_mean_log_build_time);
-            weighted_count_laplacian[row][row] += weight;
-            for &other in package_cells {
-                if let Some(&column) =
-                    other_build_count_to_index.get(&other.concurrent_build_count())
-                {
-                    weighted_count_laplacian[row][column] -=
-                        weight * other.row_count as f64 / package_row_count;
-                }
-            }
-        }
-    }
-
-    let Some(effects) = solve_linear_system(weighted_count_laplacian, right_hand_side) else {
-        return BTreeMap::new();
-    };
-    let mut rows_by_count: HashMap<u32, u64> = HashMap::new();
-    for cell in cells {
-        *rows_by_count
-            .entry(cell.concurrent_build_count())
-            .or_default() += u64::try_from(cell.row_count).unwrap_or_default();
-    }
-    std::iter::once((lowest, 0.0))
-        .chain(unknown_other_counts.iter().copied().zip(effects))
-        .map(|(count, parallel_count_log_effect)| {
-            let effect = BuildTimeEffect {
-                parallel_count_log_effect,
-                metric_row_count: rows_by_count[&count],
-            };
-            (count, effect)
-        })
-        .collect()
-}
-
-fn solve_linear_system(mut matrix: Vec<Vec<f64>>, mut rhs: Vec<f64>) -> Option<Vec<f64>> {
-    let size = rhs.len();
-    for column in 0..size {
-        let largest_abs_row_index = (column..size)
-            .max_by(|&a, &b| matrix[a][column].abs().total_cmp(&matrix[b][column].abs()))?;
-        if matrix[largest_abs_row_index][column].abs() < 1e-12 {
-            return None;
-        }
-        matrix.swap(column, largest_abs_row_index);
-        rhs.swap(column, largest_abs_row_index);
-        let pivot_row = matrix[column].clone();
-        for row in column + 1..size {
-            let factor = matrix[row][column] / pivot_row[column];
-            for (target, source) in matrix[row][column..].iter_mut().zip(&pivot_row[column..]) {
-                *target -= factor * source;
-            }
-            rhs[row] -= factor * rhs[column];
-        }
-    }
-    let mut solution = vec![0.0; size];
-    for row in (0..size).rev() {
-        let known: f64 = (row + 1..size).map(|k| matrix[row][k] * solution[k]).sum();
-        solution[row] = (rhs[row] - known) / matrix[row][row];
-    }
-    Some(solution)
-}
-
-fn build_relative_build_time_curves(
-    mut learned: LearnedBuildSlopes,
-    rows: Vec<BuildTimeByRunningBuildsRow>,
-) -> LearnedBuildSlopes {
-    let mut rows_by_worker: HashMap<String, Vec<BuildTimeByRunningBuildsRow>> = HashMap::new();
-    for row in rows {
-        rows_by_worker
-            .entry(row.worker_id.clone())
-            .or_default()
-            .push(row);
-    }
-    for (worker_id, cells) in rows_by_worker {
-        let slope = learned
-            .contention_per_worker
-            .get(&worker_id)
-            .copied()
-            .unwrap_or(gradient_pool::score::weights::BUILD_CONTENTION_PER_BUILD);
-        if let Some(curve) =
-            RelativeBuildTimeCurve::new(&fit_build_time_by_running_builds(&cells), slope)
-        {
-            learned
-                .measured_relative_build_time_per_worker
-                .insert(worker_id, curve);
-        }
-    }
-    learned
 }
 
 async fn concurrent_build_slowdown_fit(
     db: &impl ConnectionTrait,
     now: chrono::NaiveDateTime,
-) -> Result<LearnedBuildSlopes, DbErr> {
+) -> Result<HashMap<String, f64>, DbErr> {
     let since = now - chrono::Duration::hours(SLOWDOWN_HISTORY_WINDOW_HOURS);
-    let reference_core_score = gradient_pool::score::weights::REFERENCE_CORE_SCORE;
+    let min_median_build_ms = MIN_MEDIAN_BUILD_TIME_FOR_SLOWDOWN.as_secs_f64() * 1000.0;
     let rows = SlowdownPerBuildFitRow::find_by_statement(
-        CONCURRENT_BUILD_SLOWDOWN_FIT.bind([since.into(), reference_core_score.into()]),
+        CONCURRENT_BUILD_SLOWDOWN_FIT.bind([since.into(), min_median_build_ms.into()]),
     )
     .all(db)
     .await?;
-    let cells = BuildTimeByRunningBuildsRow::find_by_statement(
-        CONCURRENT_BUILD_MEAN_LOG_TIME.bind([since.into(), reference_core_score.into()]),
-    )
-    .all(db)
-    .await?;
-    Ok(build_relative_build_time_curves(
-        learned_build_slopes(rows),
-        cells,
-    ))
+    Ok(trusted_slowdown_by_worker(rows))
 }
 
 async fn stored_to_nar_ratio(
@@ -632,7 +392,7 @@ pub struct LongWindowFits {
     pub storage_download_rate_mbps: CachedQuery<Option<f64>>,
     pub storage_upload_rate_mbps: CachedQuery<Option<f64>>,
     pub compression_ratio: CachedQuery<Option<f64>>,
-    pub parallel_slowdown: CachedQuery<LearnedBuildSlopes>,
+    pub parallel_slowdown: CachedQuery<HashMap<String, f64>>,
     eval_ram: CachedQuery<Vec<EvalHistoryRow>>,
     eval_durations: CachedQuery<Vec<EvalDurationRow>>,
 }
@@ -818,12 +578,7 @@ pub async fn compute_instance_context(
         download_slots: counts.download_slots,
         upload_slots: counts.upload_slots,
         storage_backlog_limit_secs: counts.storage_backlog_limit_secs,
-        contention_per_worker: fits.parallel_slowdown.value.contention_per_worker.clone(),
-        measured_relative_build_time_per_worker: fits
-            .parallel_slowdown
-            .value
-            .measured_relative_build_time_per_worker
-            .clone(),
+        contention_per_worker: fits.parallel_slowdown.value.clone(),
         ..Default::default()
     }
 }
@@ -1195,8 +950,56 @@ mod tests {
             .await
             .expect("the fit query runs");
 
-        let worker = learned.contention_per_worker["w1"];
+        let worker = learned["w1"];
         assert!((0.075..=0.085).contains(&worker), "worker slope {worker}");
+        db.finish().await;
+    }
+
+    #[tokio::test]
+    async fn fast_builds_same_package_outliers_learn_no_slowdown() {
+        let db = gradient_fixtures::database::TestDatabase::create().await;
+        let conn = db.connection();
+        for others in [0, 2, 5, 9, 14] {
+            insert_build_metrics(&conn, runs_of("unit-file", others, 300)).await;
+            insert_build_metrics(&conn, runs_of("wrapper", others, 4_000)).await;
+        }
+        insert_build_metrics(
+            &conn,
+            [
+                ("unit-file", 14, 3_000),
+                ("wrapper", 9, 40_000),
+                ("wrapper", 14, 40_000),
+            ],
+        )
+        .await;
+
+        let learned = concurrent_build_slowdown_fit(&conn, gradient_types::now())
+            .await
+            .expect("the fit query runs");
+
+        let slope = learned["w1"];
+        assert!(slope < 0.01, "worker slope {slope}");
+        db.finish().await;
+    }
+
+    #[tokio::test]
+    async fn slow_long_builds_learned_despite_short_builds() {
+        let db = gradient_fixtures::database::TestDatabase::create().await;
+        let conn = db.connection();
+        for others in [0, 2, 5, 9, 14] {
+            for pname in ["unit-file", "wrapper", "man-page", "symlinks"] {
+                insert_build_metrics(&conn, runs_of(pname, others, 300)).await;
+            }
+            let slowed_ms = 60_000 * (100 + 8 * i64::from(others)) / 100;
+            insert_build_metrics(&conn, runs_of("openssl", others, slowed_ms)).await;
+        }
+
+        let learned = concurrent_build_slowdown_fit(&conn, gradient_types::now())
+            .await
+            .expect("the fit query runs");
+
+        let slope = learned["w1"];
+        assert!((0.075..=0.085).contains(&slope), "worker slope {slope}");
         db.finish().await;
     }
 
@@ -1220,7 +1023,7 @@ mod tests {
             .expect("the fit query runs");
 
         for worker_id in ["w1", "w2"] {
-            let slope = learned.contention_per_worker[worker_id];
+            let slope = learned[worker_id];
             assert!(
                 (0.075..=0.085).contains(&slope),
                 "{worker_id} slope {slope}"
@@ -1230,31 +1033,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn concurrent_build_slowdown_fit_moves_build_times_to_the_reference_core_score() {
+    async fn build_time_on_one_worker_does_not_change_other_slowdown() {
         let db = gradient_fixtures::database::TestDatabase::create().await;
         let conn = db.connection();
-        for (pname, alone_ms, slow_worker_builds) in [
-            ("hello", 10_000, 10),
-            ("curl", 60_000, 10),
-            ("openssl", 300_000, 10),
-            ("zlib", 5_000, 0),
-            ("bash", 40_000, 0),
-            ("perl", 200_000, 0),
-        ] {
-            for (worker_id, core_score, concurrent_builds) in [
-                ("slow", 2_000, slow_worker_builds),
-                ("fast", 4_000, 10 - slow_worker_builds),
-            ] {
-                let build_ms = alone_ms * 4_000 / i64::from(core_score)
-                    * (100 + 8 * i64::from(concurrent_builds))
-                    / 100;
-                insert_worker_build_metrics(
-                    &conn,
-                    worker_id,
-                    Some(core_score),
-                    runs_of(pname, concurrent_builds, build_ms),
-                )
-                .await;
+        for (pname, alone_ms) in [("hello", 10_000), ("curl", 60_000), ("openssl", 300_000)] {
+            for others in [0, 10] {
+                let slowed_ms = alone_ms * (100 + 8 * i64::from(others)) / 100;
+                insert_build_metrics(&conn, runs_of(pname, others, slowed_ms)).await;
+                let steady = runs_of(pname, others, alone_ms * 3);
+                insert_worker_build_metrics(&conn, "w2", None, steady).await;
             }
         }
 
@@ -1262,25 +1049,19 @@ mod tests {
             .await
             .expect("the fit query runs");
 
-        for worker_id in ["slow", "fast"] {
-            let slope = learned.contention_per_worker[worker_id];
-            assert!(
-                (0.075..=0.085).contains(&slope),
-                "{worker_id} slope {slope}"
-            );
-        }
+        assert!((0.075..=0.085).contains(&learned["w1"]), "{learned:?}");
+        assert!(learned["w2"].abs() < 1e-9, "{learned:?}");
         db.finish().await;
     }
 
     #[test]
-    fn a_trusted_slowdown_slope_needs_twenty_rows_and_stays_between_zero_and_a_half() {
+    fn slowdown_needs_twenty_builds_and_half_limit() {
         let fit = |fit_row_count, slope| {
             trusted_slowdown_slope(&SlowdownPerBuildFitRow {
                 worker_id: "w1".into(),
                 fit_row_count,
-                build_count_range: Some(10.0),
-                intercept: Some(1.0),
-                slope: Some(slope),
+                build_count_range: 10.0,
+                slope,
             })
         };
 
@@ -1288,25 +1069,22 @@ mod tests {
         assert_eq!(fit(20, 0.08), Some(0.08));
         assert_eq!(fit(20, 0.9), Some(0.5));
         assert_eq!(fit(20, -0.1), Some(0.0));
-        assert_eq!(fit(20, f64::NAN), None);
+        assert_eq!(fit(20, f64::INFINITY), None);
     }
 
     #[test]
-    fn a_trusted_slowdown_slope_needs_a_concurrency_range_of_four_and_a_positive_intercept() {
-        let fit = |build_count_range, intercept| {
+    fn trusted_slowdown_needs_four_build_width() {
+        let fit = |build_count_range| {
             trusted_slowdown_slope(&SlowdownPerBuildFitRow {
                 worker_id: "w1".into(),
                 fit_row_count: 20,
-                build_count_range: Some(build_count_range),
-                intercept: Some(intercept),
-                slope: Some(0.08),
+                build_count_range,
+                slope: 0.08,
             })
         };
 
-        assert_eq!(fit(3.0, 1.0), None);
-        assert_eq!(fit(4.0, 1.0), Some(0.08));
-        assert_eq!(fit(4.0, 0.0), None);
-        assert_eq!(fit(4.0, -0.2), None);
+        assert_eq!(fit(3.0), None);
+        assert_eq!(fit(4.0), Some(0.08));
     }
 
     #[tokio::test]
@@ -1327,8 +1105,8 @@ mod tests {
             .await
             .expect("the fit query runs");
 
-        assert!(learned.contention_per_worker.contains_key("w1"));
-        assert!(!learned.contention_per_worker.contains_key("w2"));
+        assert!(learned.contains_key("w1"));
+        assert!(!learned.contains_key("w2"));
         db.finish().await;
     }
 
@@ -1345,7 +1123,7 @@ mod tests {
             .await
             .expect("the fit query runs");
 
-        assert!(learned.contention_per_worker.is_empty());
+        assert!(learned.is_empty());
         db.finish().await;
     }
 
@@ -1365,180 +1143,7 @@ mod tests {
             .await
             .expect("the fit query runs");
 
-        assert!(learned.contention_per_worker.is_empty());
-        db.finish().await;
-    }
-
-    fn cell(pname: &str, count: i32, rows: i64, build_ms: f64) -> BuildTimeByRunningBuildsRow {
-        BuildTimeByRunningBuildsRow {
-            worker_id: "w1".into(),
-            architecture: "x86_64-linux".into(),
-            pname: pname.into(),
-            concurrent_builds: count,
-            row_count: rows,
-            mean_log_build_ms: build_ms.ln(),
-        }
-    }
-
-    #[test]
-    fn the_fit_removes_package_size_without_anchoring_each_package() {
-        let effects = fit_build_time_by_running_builds(&[
-            cell("hello", 0, 10, 10_000.0),
-            cell("hello", 4, 10, 14_000.0),
-            cell("openssl", 4, 10, 420_000.0),
-            cell("openssl", 8, 10, 540_000.0),
-        ]);
-
-        let relative = |count| {
-            (effects[&count].parallel_count_log_effect - effects[&0].parallel_count_log_effect)
-                .exp()
-        };
-        assert!((relative(4) - 1.4).abs() < 1e-3, "r(4) = {}", relative(4));
-        assert!((relative(8) - 1.8).abs() < 1e-3, "r(8) = {}", relative(8));
-    }
-
-    #[test]
-    fn a_count_with_fewer_than_ten_rows_is_not_measured() {
-        let effects = fit_build_time_by_running_builds(&[
-            cell("hello", 0, 10, 10_000.0),
-            cell("hello", 4, 9, 14_000.0),
-            cell("curl", 0, 10, 60_000.0),
-            cell("curl", 2, 10, 69_600.0),
-        ]);
-
-        assert!(effects.contains_key(&0));
-        assert!(!effects.contains_key(&4));
-    }
-
-    fn slowed(alone_ms: f64, others: u32) -> f64 {
-        alone_ms * (1.0 + 0.08 * f64::from(others))
-    }
-
-    fn slowed_cell(
-        pname: &str,
-        others: u32,
-        rows: i64,
-        alone_ms: f64,
-    ) -> BuildTimeByRunningBuildsRow {
-        cell(pname, others as i32, rows, slowed(alone_ms, others))
-    }
-
-    fn relative(effects: &BTreeMap<u32, BuildTimeEffect>, count: u32, base: u32) -> f64 {
-        (effects[&count].parallel_count_log_effect - effects[&base].parallel_count_log_effect).exp()
-    }
-
-    #[test]
-    fn the_fit_is_exact_along_a_chain_of_twelve_counts() {
-        let names: Vec<String> = (0..11).map(|p| format!("package-{p}")).collect();
-        let cells: Vec<_> = (0..11_u32)
-            .flat_map(|p| {
-                let alone_ms = 1_000.0 * f64::from(p + 1);
-                let name = names[p as usize].as_str();
-                [
-                    slowed_cell(name, p, 10, alone_ms),
-                    slowed_cell(name, p + 1, 10, alone_ms),
-                ]
-            })
-            .collect();
-
-        let effects = fit_build_time_by_running_builds(&cells);
-
-        for others in 0..=11 {
-            let expected = 1.0 + 0.08 * f64::from(others);
-            let actual = relative(&effects, others, 0);
-            assert!((actual - expected).abs() < 1e-6, "r({others}) = {actual}");
-        }
-    }
-
-    #[test]
-    fn the_fit_leaves_out_a_count_holding_only_one_off_packages() {
-        let effects = fit_build_time_by_running_builds(&[
-            slowed_cell("zlib", 0, 20, 5_000.0),
-            slowed_cell("bash", 0, 20, 8_000.0),
-            slowed_cell("hello", 2, 10, 10_000.0),
-            slowed_cell("hello", 4, 10, 10_000.0),
-            slowed_cell("curl", 4, 10, 60_000.0),
-            slowed_cell("curl", 6, 10, 60_000.0),
-        ]);
-
-        assert!(!effects.contains_key(&0));
-        for others in [4, 6] {
-            let expected = slowed(1.0, others) / slowed(1.0, 2);
-            let actual = relative(&effects, others, 2);
-            assert!(
-                (actual - expected).abs() < 1e-9,
-                "r({others}) / r(2) = {actual}"
-            );
-        }
-    }
-
-    #[test]
-    fn the_fit_keeps_only_the_counts_connected_to_the_lowest() {
-        let effects = fit_build_time_by_running_builds(&[
-            slowed_cell("hello", 0, 10, 10_000.0),
-            slowed_cell("hello", 2, 10, 10_000.0),
-            slowed_cell("curl", 6, 10, 60_000.0),
-            slowed_cell("curl", 8, 10, 60_000.0),
-        ]);
-
-        assert_eq!(effects.keys().copied().collect::<Vec<_>>(), [0, 2]);
-    }
-
-    #[test]
-    fn the_fit_does_not_count_rows_of_a_package_seen_at_one_count() {
-        let effects = fit_build_time_by_running_builds(&[
-            slowed_cell("hello", 0, 10, 10_000.0),
-            slowed_cell("hello", 4, 9, 10_000.0),
-            slowed_cell("zlib", 4, 5, 5_000.0),
-            slowed_cell("curl", 0, 10, 60_000.0),
-            slowed_cell("curl", 2, 10, 60_000.0),
-        ]);
-
-        assert!(!effects.contains_key(&4));
-    }
-
-    async fn insert_build_time_metric_rows(conn: &impl ConnectionTrait) {
-        for (pname, alone_ms) in [("hello", 10_000), ("curl", 60_000)] {
-            for others in [0, 2, 4, 6] {
-                let build_ms = alone_ms * (100 + 8 * i64::from(others)) / 100;
-                insert_build_metrics(conn, [(pname, others, build_ms); 10]).await;
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn measured_relative_build_time_follows_the_parallel_slowdown() {
-        let db = gradient_fixtures::database::TestDatabase::create().await;
-        let conn = db.connection();
-        insert_build_time_metric_rows(&conn).await;
-
-        let learned = concurrent_build_slowdown_fit(&conn, gradient_types::now())
-            .await
-            .expect("the fit queries run");
-
-        let curve = &learned.measured_relative_build_time_per_worker["w1"];
-        for others in [0, 2, 4, 6] {
-            let expected = 1.0 + 0.08 * f64::from(others);
-            let actual = curve.relative_build_time(others);
-            assert!((actual - expected).abs() < 0.02, "r({others}) = {actual}");
-        }
-        db.finish().await;
-    }
-
-    #[tokio::test]
-    async fn measured_relative_build_time_ignores_builds_without_cpu_metrics() {
-        let db = gradient_fixtures::database::TestDatabase::create().await;
-        let conn = db.connection();
-        insert_build_time_metric_rows(&conn).await;
-        conn.execute_unprepared("UPDATE derivation_metric SET cpu_time_ms = NULL")
-            .await
-            .expect("the cpu metrics are cleared");
-
-        let learned = concurrent_build_slowdown_fit(&conn, gradient_types::now())
-            .await
-            .expect("the fit queries run");
-
-        assert!(learned.measured_relative_build_time_per_worker.is_empty());
+        assert!(learned.is_empty());
         db.finish().await;
     }
 

@@ -40,12 +40,9 @@ use crate::proxy_queue_totals::{
     ProxyQueueTotals, ProxyWithVmKinds, average_became_available, same_job_eligibility_for_proxies,
 };
 use crate::worker_queued_job_counts::WorkerVisibleQueueCounts;
-use gradient_pool::score::rules::{
-    chain_step_skips_throughput_limit, worker_can_take_chain_step_past_limit,
-};
 use gradient_pool::score::weights::{
-    CHAIN_STEP_SHARE, ESTIMATED_TIME_POINTS_PER_SEC, MAX_BUSY_WORKER_WAIT_SECONDS,
-    NO_WAIT_DOWNSTREAM_BUILD_SECONDS, REFERENCE_CORES,
+    ESTIMATED_TIME_POINTS_PER_SEC, MAX_BUSY_WORKER_WAIT_SECONDS, NO_WAIT_DOWNSTREAM_BUILD_SECONDS,
+    REFERENCE_CORES,
 };
 use gradient_pool::score::{
     BuildEstimate, ChainRank, CoreChoice, InstanceContext, JobContext, RamFit, RamNeed,
@@ -101,15 +98,6 @@ impl PendingEvalJob {
 fn outputs_present(local_store: Option<&WorkerStorePathBloomFilter>, job: &PendingJob) -> bool {
     let outputs = job.output_path_bloom_filter_probe_words_after_store_path_mapping();
     !outputs.is_empty() && outputs.iter().all(|words| store_holds(local_store, *words))
-}
-
-fn worker_has_all_inputs(
-    local_store: Option<&WorkerStorePathBloomFilter>,
-    job: &PendingJob,
-) -> bool {
-    job.direct_inputs()
-        .iter()
-        .all(|input| store_holds(local_store, input.store_path_bloom_filter_probe_words))
 }
 
 fn build_scored_job<'a>(job_id: &'a str, build: &'a PendingComputeJob) -> ScoredJob<'a> {
@@ -520,10 +508,6 @@ impl PendingJob {
     pub fn is_derivation_build(&self, outputs_present: bool) -> bool {
         matches!(self, PendingJob::Compute(j)
             if gradient_pool::score::is_derivation_build(&j.job.steps, j.job.build.kind, outputs_present))
-    }
-
-    pub fn is_chain_step(&self) -> bool {
-        matches!(self, PendingJob::Compute(j) if j.chain.is_chain_step)
     }
 
     pub fn substitute_outputs(&self) -> Option<u32> {
@@ -2166,37 +2150,6 @@ impl JobTracker {
             .any(|(_, job)| !job.is_derivation_build(outputs_present(local_store, job)))
     }
 
-    pub fn has_ready_build(
-        &self,
-        authorized: &ProjectAccess,
-        caps: Option<&WorkerCaps>,
-        local_store: Option<&WorkerStorePathBloomFilter>,
-        worker_ctx: &WorkerContext<'_>,
-        instance: &gradient_pool::score::InstanceContext,
-    ) -> bool {
-        self.pending
-            .iter_pending_jobs_for_kind_in_chain_priority_order(&JobKind::Build)
-            .map_while(|(job_id, job)| match job {
-                PendingJob::Compute(build) if build.chain.priority >= CHAIN_STEP_SHARE => {
-                    Some((job_id, job, build))
-                }
-                _ => None,
-            })
-            .any(|(job_id, job, build)| {
-                build.chain.is_chain_step
-                    && visible_to(job, authorized, caps)
-                    && worker_has_all_inputs(local_store, job)
-                    && chain_step_skips_throughput_limit(
-                        &JobContext {
-                            job: &build_scored_job(job_id, build),
-                            ..JobContext::default()
-                        },
-                        worker_ctx,
-                        instance,
-                    )
-            })
-    }
-
     #[allow(
         clippy::too_many_arguments,
         reason = "arg-heavy; refactor tracked in #503"
@@ -2222,14 +2175,10 @@ impl JobTracker {
         let mut scored = Vec::with_capacity(window);
         let mut scored_regular_jobs = 0;
         let mut scored_job_count = 0;
-        let chain_steps_past_limit =
-            veto_all_builds && worker_can_take_chain_step_past_limit(worker_ctx, instance);
         let eligible = self
             .pending_jobs_with_chain_priority_flag(worker_id, kind, authorized, caps)
             .filter(|(_, job, _)| {
-                !veto_all_builds
-                    || !job.is_derivation_build(outputs_present(local_store, job))
-                    || (chain_steps_past_limit && job.is_chain_step())
+                !veto_all_builds || !job.is_derivation_build(outputs_present(local_store, job))
             });
         for (id, job, from_priority_prefix) in eligible {
             if !from_priority_prefix && window == 0 {
@@ -6890,8 +6839,8 @@ mod tests {
         let (job, holds_inputs) = build_with_twenty_seconds_of_inputs(|build| {
             build.critical_path_seconds = 20.0;
             build.chain = ChainRank::of(20.0, 20.0, 200.0);
+            assert!(build.chain.is_chain_step);
         });
-        assert!(job.is_chain_step());
         tracker.add_pending("build:a".into(), job);
 
         let busy = [busy_worker("w2", Some(&holds_inputs), 5)];
@@ -6929,48 +6878,6 @@ mod tests {
         assert_eq!(
             take_build(&mut tracker, "w1", None, &busy, &InstanceContext::default()),
             None
-        );
-    }
-
-    #[test]
-    fn a_chain_step_is_left_to_the_saturated_worker_holding_its_inputs() {
-        let (chain_step, holds_inputs) = build_with_twenty_seconds_of_inputs(|build| {
-            build.chain = ChainRank {
-                priority: 1.0,
-                is_chain_step: true,
-            };
-            build.estimate = BuildEstimate::fixed(None, Some(10_000), 3);
-        });
-        let instance = InstanceContext {
-            contention_per_worker: [("w2".to_owned(), 0.08)].into(),
-            ..InstanceContext::default()
-        };
-        let saturated = |chain_step_builds_over_limit| {
-            let caps = WorkerCaps {
-                metrics: Some(gradient_pool::score::WorkerMetricsView {
-                    cpu_count: 16,
-                    ram_total_mb: 128_000,
-                    assigned_build_job_count: 10,
-                    chain_step_builds_over_limit,
-                    ..Default::default()
-                }),
-                ..build_caps(&["x86_64-linux"], &[])
-            };
-            [HigherScoringWorker {
-                caps: Some(caps),
-                ..higher_scoring_worker("w2", Some(&holds_inputs), 1)
-            }]
-        };
-        let mut tracker = JobTracker::new();
-        tracker.add_pending("build:chain".into(), chain_step);
-
-        assert_eq!(
-            take_build(&mut tracker, "w1", None, &saturated(0), &instance),
-            None
-        );
-        assert_eq!(
-            take_build(&mut tracker, "w1", None, &saturated(1), &instance).as_deref(),
-            Some("build:chain")
         );
     }
 

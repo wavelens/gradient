@@ -13,8 +13,7 @@ use std::time::{Duration, Instant};
 
 use gradient_pool::estimate::LogCurve;
 use gradient_pool::score::{
-    BuildEstimate, ChainRank, InstanceContext, ScoringPolicy, WorkerContext, WorkerMetricsView,
-    policy_for,
+    BuildEstimate, ChainRank, InstanceContext, ScoringPolicy, WorkerMetricsView, policy_for,
 };
 use gradient_pool::{ProjectAccess, WorkerCaps};
 use gradient_scheduler::jobs::{
@@ -497,62 +496,6 @@ fn run_worker_rounds_within_budget(rank_builds: fn(&mut JobTracker)) {
     );
 }
 
-#[test]
-fn ready_chain_step_check_at_scale() {
-    let _serial = TEST_ALLOCATION_LOCK
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
-    let pool = build_deterministic_store_path_probe_word_pair_pool();
-    let mut tracker = create_job_tracker_with_50000_pending_builds(&pool);
-    assign_random_chain_priority(&mut tracker);
-    let templates = build_worker_store_path_bloom_filters(&pool);
-    let caps = build_worker_caps_for_arch("x86_64-linux");
-    let worker_ctx = WorkerContext {
-        metrics: Some(WorkerMetricsView {
-            cpu_count: 32,
-            assigned_build_job_count: 10,
-            ..WorkerMetricsView::default()
-        }),
-        worker_id: Some("w1"),
-        ..WorkerContext::default()
-    };
-    let instance = InstanceContext {
-        contention_per_worker: [("w1".to_owned(), 0.08)].into(),
-        ..InstanceContext::default()
-    };
-
-    let allocations_before = ALLOCATED_BYTE_COUNTING_ALLOCATOR
-        .allocation_count
-        .load(Ordering::Relaxed);
-    let started = Instant::now();
-    let ready = (0..WORKER_COUNT)
-        .filter(|worker| {
-            tracker.has_ready_build(
-                &ProjectAccess::AllProjects,
-                Some(&caps),
-                Some(&templates[worker % templates.len()]),
-                &worker_ctx,
-                &instance,
-            )
-        })
-        .count();
-    let elapsed = started.elapsed();
-    let allocations = ALLOCATED_BYTE_COUNTING_ALLOCATOR
-        .allocation_count
-        .load(Ordering::Relaxed)
-        - allocations_before;
-
-    assert_eq!(ready, 0);
-    assert_eq!(
-        allocations, 0,
-        "The ready check allocated {allocations} times"
-    );
-    assert!(
-        elapsed < Duration::from_secs(10),
-        "{WORKER_COUNT} ready checks took {elapsed:?}"
-    );
-}
-
 const DISPATCH_PASS_PENDING_BUILD_COUNTS: [usize; 4] = [100, 1_000, 10_000, 50_000];
 const DISPATCH_PASS_WORKER_COUNTS: [usize; 3] = [1, 8, 32];
 const DISPATCH_PASS_REPETITIONS: usize = 7;
@@ -600,7 +543,6 @@ fn build_worker_caps_with_metrics(architecture: &str) -> WorkerCaps {
             ram_reserved_mb: 16_000,
             ram_reserved_unused_mb: None,
             ram_reserved_for_waiting_build_mb: 0,
-            chain_step_builds_over_limit: 0,
         }),
         ..build_worker_caps_for_arch(architecture)
     }

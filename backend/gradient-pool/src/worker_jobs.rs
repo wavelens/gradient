@@ -23,7 +23,6 @@ struct AssignedJobTotals {
     prefetching: u64,
     building: u64,
     uploading: u64,
-    over_limit: u64,
     waiting_for_input: u64,
 }
 
@@ -66,7 +65,6 @@ impl AssignedJobTotals {
             };
             step(stage_count, 1, add);
         }
-        step(&mut self.over_limit, u64::from(job.allowed_over_limit), add);
         step(
             &mut self.waiting_for_input,
             u64::from(job.waiting_for_input),
@@ -205,10 +203,6 @@ impl JobsWithTotals {
         })
     }
 
-    pub fn over_limit(&self) -> u32 {
-        clamp_u32(self.totals.over_limit)
-    }
-
     pub fn waiting_for_input(&self) -> usize {
         usize::try_from(self.totals.waiting_for_input).unwrap_or(usize::MAX)
     }
@@ -264,7 +258,6 @@ mod tests {
             observed_cpu_millicores: None,
             devices: Vec::new(),
             guest: GuestSize::default(),
-            allowed_over_limit: index.is_multiple_of(2),
             waiting_for_input: index.is_multiple_of(6),
             assigned_at: gradient_types::now(),
             expected_work: Default::default(),
