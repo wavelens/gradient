@@ -189,6 +189,15 @@ craneLib.buildPackage (commonArgs // rec {
       doInstallCargoArtifacts = false;
     });
 
+    test-proxy = craneLib.mkCargoDerivation (commonArgs // {
+      inherit cargoArtifacts;
+      pnameSuffix = "-test-proxy";
+      buildPhaseCargoCommand = "cargoWithProfile build --locked -p gradient-wire --example proxy_add_workers";
+      installPhaseCommand = "install -Dm755 target/release/examples/proxy_add_workers -t $out/bin";
+      doInstallCargoArtifacts = false;
+      meta.mainProgram = "proxy_add_workers";
+    });
+
     tests = moldCraneLib.cargoNextest (commonArgs // {
       inherit version;
       cargoArtifacts = testArtifacts;
