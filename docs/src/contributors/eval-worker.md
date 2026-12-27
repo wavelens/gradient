@@ -89,6 +89,18 @@ Workers answer from the first source holding the input.
 - `gradient eval` and the `--eval-driver` mode use fetch byte `0`.
 - The Nix channels for the project use the same hook. The fetch step can request the tarball for each channel with `fetchTree` and type `tarball`. The worker for the tarball download can follow the `Link: <...>; rel="immutable"` header and lock that URL instead of the channel URL.
 
+## Derivation Files
+
+The evaluation subprocesses of workers write `.drv` files to a folder in RAM. Only builds and uploads by store path need `.drv` files in the Nix store.
+
+- **Place:** `/dev/shm/gradient-derivations-<random>`. The folder can go to a temporary directory if no writable `/dev/shm` is available. The files and all their inputs go to the Nix store instead during a write failure, for example when `/dev/shm` is full.
+- **Reads:** The worker can look in the folders of the current evaluation first, then in `/nix/store`. One evaluation can have files in both places.
+- **Upload:** most `.drv` files travel inside the evaluation results and never enter the store. An upload by store path needs the file in the store. The worker can write the file and all its inputs there first, with the inputs before the file. Such uploads happen for servers before `JOB_LIMITS_SINCE` and for files above `worker.eval.chunkBytes`.
+- **Import From Derivation:** Patched Nix can copy the imported `.drv` file and its inputs to the store before the build request.
+- **Garbage Collection:** The worker can create garbage collector roots for every store path listed in the folder's `.drv` file. The roots exist before the subprocess can exit successfully. The roots last as long as the folder. A killed subprocess can leave a short window without roots. The garbage collector can remove source files during that window. Evaluation can then fail with a retryable error.
+- **Lifetime:** All subprocesses of the pool share one folder. New subprocesses get a new folder after 10 minutes, or after an evaluation with a retryable failure. Once no subprocesses or evaluations need that folder anymore, the worker can delete it.
+- **Killed Worker:** a file lock can mark every folder in use. The kernel can release the lock after the death of the worker. The next worker start on the same host can delete all folders without a lock.
+
 ## Parent Side
 
 The pool code sits in `gradient-eval/src/pool/`. Both `gradient eval` and the worker drive it.
@@ -97,6 +109,7 @@ The pool code sits in `gradient-eval/src/pool/`. Both `gradient eval` and the wo
 |---|---|
 | `transport.rs` | Subprocess handle, frame wire, typed requests. Setting `oom_score_adj` |
 | `workers.rs` | Checkout and return with test-on-borrow |
+| `derivation_folder.rs` | The folder in RAM for `.drv` files, its file lock and the removal of unused folders |
 | `memory.rs` | The memory guard, its victim choice and its reaper |
 | `fan_out.rs` | Shard batching and crash isolation |
 | `mod.rs` | The `EvalPool` facade: plan, list, fingerprint |
