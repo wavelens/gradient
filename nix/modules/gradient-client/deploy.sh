@@ -95,14 +95,18 @@ deploy_microvm() {
     || die "MicroVM runner $runner has no executable bin/microvm-run" "$no_retry_exit_status"
 
   if runner_is_current "$name"; then
-    ln -sfnT "$(readlink -f "${vm_dir}/current")" "${vm_dir}/old" \
-      && ln -sfnT "${vm_dir}/old" "${gcroot_dir}/old-${name}" \
-      || die "cannot preserve the previous runner of MicroVM $name"
+    if ln -sfnT "$(readlink -f "${vm_dir}/current")" "${vm_dir}/old"; then
+      ln -sfnT "${vm_dir}/old" "${gcroot_dir}/old-${name}"
+    else
+      die "cannot preserve the previous runner of MicroVM $name"
+    fi
   fi
 
-  ln -sfnT "${vm_dir}/current" "${gcroot_dir}/${name}" \
-    && mv -Tf "${vm_dir}/.next" "${vm_dir}/current" \
-    || die "cannot activate MicroVM runner $runner"
+  if ln -sfnT "${vm_dir}/current" "${gcroot_dir}/${name}"; then
+    mv -Tf "${vm_dir}/.next" "${vm_dir}/current"
+  else
+    die "cannot activate MicroVM runner $runner"
+  fi
 
   systemctl reset-failed "microvm@${name}.service" 2> /dev/null
   systemctl restart "microvm@${name}.service" \
