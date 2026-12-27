@@ -5,18 +5,21 @@
  */
 
 use crate::fetch_in_chunks;
+use crate::metrics::worker_samples::project_worker_ids_sql;
+use crate::worker_connection::newest_connection_subquery;
 use gradient_types::*;
 use sea_orm::sea_query::Query;
 use sea_orm::{
     ColumnTrait, ConnectionTrait, DbErr, EntityTrait, FromQueryResult, QueryFilter, QueryOrder,
-    QuerySelect, Select,
+    QuerySelect, Select, Value,
 };
+use std::collections::HashMap;
 use uuid::Uuid;
 
 #[derive(FromQueryResult)]
-pub struct WorkerName {
-    pub worker_id: String,
-    pub display_name: String,
+struct WorkerName {
+    worker_id: String,
+    display_name: String,
 }
 
 fn registration_names_query(
@@ -64,7 +67,31 @@ fn team_worker_names_query(
     }
 }
 
-pub async fn of_registrations<C: ConnectionTrait>(
+pub async fn load_visible_worker_names<C: ConnectionTrait>(
+    db: &C,
+    workers: &[String],
+    visible_projects: Option<&[Uuid]>,
+) -> Result<HashMap<String, String>, DbErr> {
+    let registrations = of_registrations(db, workers, visible_projects).await?;
+    let team_workers = of_team_workers(db, workers, visible_projects).await?;
+    let mut names = HashMap::new();
+    for row in registrations.into_iter().chain(team_workers) {
+        names.entry(row.worker_id).or_insert(row.display_name);
+    }
+
+    let unnamed: Vec<String> = workers
+        .iter()
+        .filter(|worker| !names.contains_key(*worker))
+        .cloned()
+        .collect();
+    for row in proxy_worker_names(db, &unnamed, visible_projects).await? {
+        names.insert(row.worker_id, row.display_name);
+    }
+
+    Ok(names)
+}
+
+async fn of_registrations<C: ConnectionTrait>(
     db: &C,
     workers: &[String],
     visible_projects: Option<&[Uuid]>,
@@ -77,7 +104,7 @@ pub async fn of_registrations<C: ConnectionTrait>(
     .await
 }
 
-pub async fn of_team_workers<C: ConnectionTrait>(
+async fn of_team_workers<C: ConnectionTrait>(
     db: &C,
     workers: &[String],
     visible_projects: Option<&[Uuid]>,
@@ -90,14 +117,49 @@ pub async fn of_team_workers<C: ConnectionTrait>(
     .await
 }
 
+fn proxy_worker_names_sql() -> String {
+    format!(
+        "SELECT asked.worker_id, newest_connection.display_name \
+         FROM unnest($1::text[]) AS asked(worker_id) \
+         CROSS JOIN LATERAL {newest} newest_connection \
+         WHERE newest_connection.display_name <> '' \
+           AND newest_connection.proxy_worker_id IS NOT NULL \
+           AND ($2::uuid[] IS NULL OR newest_connection.proxy_worker_id IN ({registered}))",
+        newest = newest_connection_subquery("asked.worker_id"),
+        registered = project_worker_ids_sql("SELECT unnest($2::uuid[])"),
+    )
+}
+
+crate::sql_fn! {
+    PROXY_WORKER_NAMES = proxy_worker_names_sql,
+        params = [Texts("worker", 8), ProjectIds(8)];
+}
+
+async fn proxy_worker_names<C: ConnectionTrait>(
+    db: &C,
+    workers: &[String],
+    visible_projects: Option<&[Uuid]>,
+) -> Result<Vec<WorkerName>, DbErr> {
+    let visible: Value = visible_projects.map(<[Uuid]>::to_vec).into();
+    fetch_in_chunks(workers, |chunk| {
+        WorkerName::find_by_statement(PROXY_WORKER_NAMES.bind([chunk.into(), visible.clone()]))
+            .all(db)
+    })
+    .await
+}
+
 pub(crate) fn worker_name_sql(worker_col: &str, project_filter: Option<&str>) -> String {
-    let (registration_scope, team_scope) = project_filter
+    let (registration_scope, team_scope, proxy_scope) = project_filter
         .map(|list| {
             (
                 format!(" AND wr.peer_id IN ({list})"),
                 format!(
                     " AND tw.team IN (SELECT tp.team FROM team_project tp \
                      WHERE tp.includes_workers AND tp.project IN ({list}))"
+                ),
+                format!(
+                    " AND added.proxy_worker_id IN ({})",
+                    project_worker_ids_sql(list)
                 ),
             )
         })
@@ -111,9 +173,13 @@ pub(crate) fn worker_name_sql(worker_col: &str, project_filter: Option<&str>) ->
              UNION ALL \
              SELECT tw.display_name, tw.active, tw.created_at FROM team_worker tw \
              WHERE tw.worker_id = {worker_col}{team_scope} \
+             UNION ALL \
+             SELECT added.display_name, false, added.connected_at FROM {newest} added \
+             WHERE added.proxy_worker_id IS NOT NULL{proxy_scope} \
            ) n WHERE n.display_name <> '' \
            ORDER BY n.active DESC, n.created_at DESC LIMIT 1 \
-         ) wn ON true"
+         ) wn ON true",
+        newest = newest_connection_subquery(worker_col),
     )
 }
 

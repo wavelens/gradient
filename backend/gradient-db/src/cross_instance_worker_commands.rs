@@ -19,8 +19,8 @@ use gradient_entity::worker_connection::{
 };
 use sea_orm::sea_query::{Condition, Expr, OnConflict, Value};
 use sea_orm::{
-    ColumnTrait, ConnectionTrait, DbErr, EntityTrait, ExprTrait, IntoActiveModel, QueryFilter,
-    QuerySelect,
+    ColumnTrait, ConnectionTrait, DatabaseTransaction, DbErr, EntityTrait, ExprTrait,
+    IntoActiveModel, QueryFilter, QuerySelect,
 };
 
 use crate::scheduling::assignment_record::{job_is_live_sql, lock_open_jobs_in_id_order};
@@ -241,7 +241,11 @@ pub async fn request_access_recheck<C: ConnectionTrait>(
             CWorkerConnection::RecheckAccessAt,
             Expr::value(gradient_types::now()),
         )
-        .filter(CWorkerConnection::WorkerId.eq(worker_id))
+        .filter(
+            Condition::any()
+                .add(CWorkerConnection::WorkerId.eq(worker_id))
+                .add(CWorkerConnection::ProxyWorkerId.eq(worker_id)),
+        )
         .filter(CWorkerConnection::DisconnectedAt.is_null())
         .filter(CWorkerConnection::ServerInstance.ne(server_instance))
         .exec(db)
@@ -313,6 +317,21 @@ pub async fn delete_drained_worker<C: ConnectionTrait>(
         .await?
         .rows_affected
         > 0)
+}
+
+pub(crate) async fn delete_drained_workers(
+    transaction: &DatabaseTransaction,
+    worker_ids: &[String],
+) -> Result<(), DbErr> {
+    if worker_ids.is_empty() {
+        return Ok(());
+    }
+
+    EDrainedWorker::delete_many()
+        .filter(CDrainedWorker::WorkerId.is_in(worker_ids))
+        .exec(transaction)
+        .await?;
+    Ok(())
 }
 
 pub async fn load_drained_worker_ids<C: ConnectionTrait>(db: &C) -> Result<HashSet<String>, DbErr> {

@@ -32,6 +32,8 @@ pub struct Model {
     pub enable_build: bool,
     pub display_name: String,
     pub gradient_ci: bool,
+    pub can_manage_workers: bool,
+    pub max_added_workers: i32,
     pub created_by: Option<UserId>,
     pub created_at: NaiveDateTime,
 }

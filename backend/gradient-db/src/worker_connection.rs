@@ -114,6 +114,31 @@ pub async fn has_open_connection<C: ConnectionTrait>(
         > 0)
 }
 
+pub(crate) fn newest_connection_subquery(worker: &str) -> String {
+    format!(
+        "(SELECT newest.proxy_worker_id, newest.display_name, newest.connected_at, newest.disconnected_at \
+          FROM worker_connection newest WHERE newest.worker_id = {worker} \
+          ORDER BY newest.connected_at DESC LIMIT 1)"
+    )
+}
+
+pub(crate) async fn connected_worker_ids_for_proxies<C: ConnectionTrait>(
+    db: &C,
+    proxies: &[String],
+) -> Result<Vec<String>, DbErr> {
+    if proxies.is_empty() {
+        return Ok(Vec::new());
+    }
+    EWorkerConnection::find()
+        .select_only()
+        .column(CWorkerConnection::WorkerId)
+        .filter(CWorkerConnection::ProxyWorkerId.is_in(proxies))
+        .filter(CWorkerConnection::DisconnectedAt.is_null())
+        .into_tuple()
+        .all(db)
+        .await
+}
+
 pub async fn is_connection_closed<C: ConnectionTrait>(
     db: &C,
     connection: WorkerConnectionId,

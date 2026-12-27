@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+use gradient_db::proxy_added_workers::WorkerRegistrationError;
 use gradient_db::{DbContext, WebDb};
 use std::sync::Arc;
 
@@ -11,6 +12,7 @@ use crate::extractors::JsonBody;
 use axum::extract::State;
 use axum::{Extension, Json};
 use gradient_core::ServerState;
+use gradient_entity::proxy_added_workers::DEFAULT_MAX_ADDED_WORKERS;
 use gradient_entity::{team_worker, worker_registration};
 use gradient_types::ids::{TeamId, TeamWorkerId, UserId, WorkerRegistrationId};
 use gradient_types::{BaseResponse, MProject, MTeam, MTeamWorker, MUser};
@@ -300,10 +302,12 @@ async fn insert_registration(
     )
     .await
     .map_err(|e| {
-        WebError::from_unique_violation(
-            e,
-            GradientCiConnectionRefusal::AlreadyConnected(Resource::Project),
-        )
+        worker_write_http_error(e, |e| {
+            WebError::from_unique_violation(
+                e,
+                GradientCiConnectionRefusal::AlreadyConnected(Resource::Project),
+            )
+        })
     })?;
     if let Err(e) = gradient_ci::unpark_no_workers_for_project(db, project.id).await {
         tracing::warn!(
@@ -314,6 +318,18 @@ async fn insert_registration(
     }
 
     Ok(())
+}
+
+fn worker_write_http_error(
+    err: WorkerRegistrationError,
+    database_conflict: impl FnOnce(DbErr) -> WebError,
+) -> WebError {
+    match err {
+        WorkerRegistrationError::WorkerIdAlreadyUsed => {
+            GradientCiConnectionRefusal::WorkerAlreadyRegistered.into()
+        }
+        WorkerRegistrationError::Database(err) => database_conflict(err),
+    }
 }
 
 fn team_worker_conflict(err: DbErr) -> WebError {
@@ -339,7 +355,7 @@ async fn insert_team_worker(
         team_worker_row(team.id, token.worker_id.clone(), url, stored, user.id),
     )
     .await
-    .map_err(team_worker_conflict)?;
+    .map_err(|e| worker_write_http_error(e, team_worker_conflict))?;
 
     let projects = gradient_db::teams::workers::projects_granted_with_workers(db, team.id).await?;
     for project in projects {
@@ -378,6 +394,8 @@ fn registration_row(
         enable_build: true,
         display_name: DISPLAY_NAME.into(),
         gradient_ci: true,
+        can_manage_workers: true,
+        max_added_workers: DEFAULT_MAX_ADDED_WORKERS,
         created_by: Some(user.id),
         created_at: gradient_types::now(),
     }
@@ -399,6 +417,8 @@ fn team_worker_row(
         url: Some(url),
         display_name: DISPLAY_NAME.into(),
         gradient_ci: true,
+        can_manage_workers: true,
+        max_added_workers: DEFAULT_MAX_ADDED_WORKERS,
         enable_network: true,
         enable_secrets: false,
         enable_exec: false,
@@ -480,6 +500,7 @@ mod tests {
         );
 
         assert!(row.gradient_ci && row.active && row.enable_eval && row.enable_build);
+        assert!(row.can_manage_workers);
         assert!(row.enable_network && !row.enable_secrets && !row.managed);
         assert_eq!(row.token_encrypted.as_deref(), Some("encrypted"));
         assert_eq!(row.url.as_deref(), Some("wss://servers.gradient.ci/proto"));

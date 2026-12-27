@@ -176,6 +176,8 @@ pub async fn post_team_worker(
             url: body.url,
             display_name: body.display_name.trim().to_string(),
             gradient_ci: false,
+            can_manage_workers: false,
+            max_added_workers: gradient_entity::proxy_added_workers::DEFAULT_MAX_ADDED_WORKERS,
             enable_network: body.enable_network,
             enable_secrets: body.enable_secrets,
             enable_exec: body.enable_exec,

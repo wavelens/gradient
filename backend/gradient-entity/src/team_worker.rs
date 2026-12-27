@@ -24,6 +24,8 @@ pub struct Model {
     pub url: Option<String>,
     pub display_name: String,
     pub gradient_ci: bool,
+    pub can_manage_workers: bool,
+    pub max_added_workers: i32,
     pub enable_network: bool,
     pub enable_secrets: bool,
     pub enable_exec: bool,

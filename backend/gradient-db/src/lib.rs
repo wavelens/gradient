@@ -71,6 +71,7 @@ pub mod project_nix_channels;
 pub mod project_secrets;
 pub mod project_ssh_host_keys;
 pub mod projects;
+pub mod proxy_added_workers;
 pub mod pull_request_summaries;
 pub mod reserved_names;
 pub mod roles;

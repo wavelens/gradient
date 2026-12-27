@@ -344,15 +344,10 @@ async fn get_ci_worker_display_name_by_worker_id<C: ConnectionTrait>(
     worker_id: &str,
 ) -> Result<String, DbErr> {
     let workers = [worker_id.to_owned()];
-    let registered = crate::worker_names::of_registrations(db, &workers, None).await?;
-    let named = match registered.into_iter().next() {
-        Some(name) => Some(name),
-        None => crate::worker_names::of_team_workers(db, &workers, None)
-            .await?
-            .into_iter()
-            .next(),
-    };
-    Ok(named.map_or_else(|| worker_id.to_owned(), |n| n.display_name))
+    let mut names = crate::worker_names::load_visible_worker_names(db, &workers, None).await?;
+    Ok(names
+        .remove(worker_id)
+        .unwrap_or_else(|| worker_id.to_owned()))
 }
 
 fn read_uuid_from_scope_json_key(scope: &serde_json::Value, key: &str) -> Option<Uuid> {

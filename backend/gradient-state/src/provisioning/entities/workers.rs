@@ -129,6 +129,9 @@ impl<'a> StateApplicator<'a> {
                         url: url.clone(),
                         display_name: state_worker.display_name.clone(),
                         gradient_ci: false,
+                        can_manage_workers: false,
+                        max_added_workers:
+                            gradient_entity::proxy_added_workers::DEFAULT_MAX_ADDED_WORKERS,
                         active: state_worker.enabled,
                         enable_network: state_worker.enable_network,
                         enable_secrets: state_worker.enable_secrets,
@@ -230,6 +233,8 @@ async fn apply_team_worker<C: ConnectionTrait>(
         url: worker.url.clone(),
         display_name: worker.display_name.clone(),
         gradient_ci: false,
+        can_manage_workers: false,
+        max_added_workers: gradient_entity::proxy_added_workers::DEFAULT_MAX_ADDED_WORKERS,
         enable_network: worker.enable_network,
         enable_secrets: worker.enable_secrets,
         enable_exec: worker.enable_exec,

@@ -7,17 +7,13 @@
 use gradient_entity::dispatched_job::DispatchedJobKind;
 use sea_orm::{ConnectionTrait, DbErr};
 
-use super::worker_samples::workers_serving;
+use super::worker_samples::{window_start_sql, workers_serving};
 
 pub struct LoadHours {
     pub dimension: String,
     pub key: String,
     pub hours: f64,
     pub workers: i64,
-}
-
-fn since(window_hours: i64) -> String {
-    format!("((now() AT TIME ZONE 'UTC') - interval '{window_hours} hours')")
 }
 
 fn busy_hours_sql(window_hours: i64, project_filter: Option<&str>) -> String {
@@ -39,7 +35,7 @@ fn busy_hours_sql(window_hours: i64, project_filter: Option<&str>) -> String {
          ) v(dimension, key) \
          WHERE v.key IS NOT NULL AND j.hours > 0 \
          GROUP BY v.dimension, v.key",
-        since = since(window_hours),
+        since = window_start_sql(window_hours),
         scope = project_filter
             .map(|list| format!(" AND project IN ({list})"))
             .unwrap_or_default(),
@@ -52,6 +48,7 @@ fn busy_hours_sql(window_hours: i64, project_filter: Option<&str>) -> String {
 
 /// Hours are counted from the window start, so the first and the last hour of the window are whole.
 fn capacity_hours_sql(window_hours: i64, project_filter: Option<&str>) -> String {
+    let since = window_start_sql(window_hours);
     format!(
         "SELECT v.dimension, v.key, sum(h.slots)::float8 AS hours, count(DISTINCT h.worker_id) AS workers \
          FROM ( \
@@ -73,8 +70,9 @@ fn capacity_hours_sql(window_hours: i64, project_filter: Option<&str>) -> String
            UNION ALL SELECT 'architecture', jsonb_array_elements_text(h.architectures) \
          ) v(dimension, key) \
          GROUP BY v.dimension, v.key",
-        since = since(window_hours),
-        scope = project_filter.map(workers_serving).unwrap_or_default(),
+        scope = project_filter
+            .map(|list| workers_serving(list, &since))
+            .unwrap_or_default(),
     )
 }
 
@@ -230,14 +228,59 @@ mod tests {
         db.finish().await;
     }
 
-    #[test]
-    fn load_hours_are_scoped_to_the_projects() {
-        let busy = super::busy_hours_sql(24, Some("'p'"));
-        assert!(busy.contains("AND project IN ('p')"), "{busy}");
-        let capacity = super::capacity_hours_sql(24, Some("'p'"));
-        assert!(
-            capacity.contains("worker_registration WHERE peer_id IN ('p')"),
-            "{capacity}"
-        );
+    #[tokio::test]
+    async fn load_hours_are_scoped_to_the_projects() {
+        use gradient_entity::ids::EvaluationId;
+
+        let (mine, other) = (EvaluationId::now_v7(), EvaluationId::now_v7());
+        let at = chrono::Utc::now().naive_utc() - chrono::Duration::hours(2);
+        let mut seed = gradient_fixtures::shape::shape();
+        for (evaluation, worker, architecture) in [
+            (mine, "mine", "x86_64-linux"),
+            (other, "other", "aarch64-linux"),
+        ] {
+            seed = seed
+                .evaluation(evaluation)
+                .worker_registration(worker)
+                .eval_assignment()
+                .by_worker(worker)
+                .dispatched_at(at)
+                .assignment_option(|job| {
+                    job.job_context = serde_json::json!({ "architecture": architecture });
+                });
+        }
+        let db = seed.into_database().await;
+        let conn = db.connection();
+        worker_sample::Entity::insert_many(
+            [
+                sample("mine", 1, &["x86_64-linux"]),
+                sample("other", 1, &["aarch64-linux"]),
+            ]
+            .map(IntoActiveModel::into_active_model),
+        )
+        .exec_without_returning(&conn)
+        .await
+        .expect("the samples are written");
+        let project = format!("'{}'", db.project_of(mine).await);
+
+        for (scope, expected) in [
+            (Some(project.as_str()), vec!["x86_64-linux"]),
+            (None, vec!["aarch64-linux", "x86_64-linux"]),
+        ] {
+            let busy = super::busy_hours(&conn, 24, scope).await.expect("busy");
+            let capacity = super::capacity_hours(&conn, 24, scope)
+                .await
+                .expect("capacity");
+            for load in [busy, capacity] {
+                let mut architectures: Vec<String> = load
+                    .into_iter()
+                    .filter(|row| row.dimension == "architecture")
+                    .map(|row| row.key)
+                    .collect();
+                architectures.sort_unstable();
+                assert_eq!(architectures, expected);
+            }
+        }
+        db.finish().await;
     }
 }

@@ -232,3 +232,4 @@ vendor-registry: Queued, waiting on inputs_recorded, blocking_deps = 1
 - Reports older than schema 20 lack the `derivation_metric` table, `worker_elapsed_ms` and estimates.
 - Reports older than schema 21 lack `build_cores` and `input_pnames` in `derivation_metric`.
 - Reports older than schema 26 lack `signatures_in_other_caches` in `cached_path` and can hold data of other projects.
+- Reports older than schema 27 lack `can_manage_workers` and `max_added_workers` in `worker_registration` and `team_worker` and lack `proxy_worker_id` and `display_name` in `worker_connection`.

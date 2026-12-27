@@ -195,17 +195,10 @@ impl WorkerNames {
             .into_iter()
             .collect();
         let visible = scope.project_ids();
-        let registrations =
-            gradient_db::worker_names::of_registrations(db, &workers, visible.as_deref()).await?;
-        let team_workers =
-            gradient_db::worker_names::of_team_workers(db, &workers, visible.as_deref()).await?;
 
-        let mut names = HashMap::new();
-        for row in registrations.into_iter().chain(team_workers) {
-            names.entry(row.worker_id).or_insert(row.display_name);
-        }
-
-        Ok(Self(names))
+        gradient_db::worker_names::load_visible_worker_names(db, &workers, visible.as_deref())
+            .await
+            .map(Self)
     }
 
     pub fn name(&self, worker: &str) -> Option<String> {
@@ -537,7 +530,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_worker_takes_the_name_of_its_first_ranked_registration_then_its_team_worker() {
+    async fn a_worker_takes_the_name_of_its_first_ranked_registration_then_its_team_worker_then_its_proxy()
+     {
         let db = mock_db()
             .append_query_results([vec![
                 row([
@@ -553,19 +547,24 @@ mod tests {
                 ("worker_id", "w2".into()),
                 ("display_name", "team builder".into()),
             ])]])
+            .append_query_results([vec![row([
+                ("worker_id", "w3".into()),
+                ("display_name", "proxy builder".into()),
+            ])]])
             .into_connection();
 
         let names = WorkerNames::load(
             &db,
             &MetricsScope::All,
-            ["w1".to_string(), "w2".to_string(), "w3".to_string()],
+            ["w1", "w2", "w3", "w4"].map(str::to_string),
         )
         .await
         .unwrap();
 
         assert_eq!(names.name("w1").as_deref(), Some("builder"));
         assert_eq!(names.name("w2").as_deref(), Some("team builder"));
-        assert_eq!(names.name("w3"), None);
+        assert_eq!(names.name("w3").as_deref(), Some("proxy builder"));
+        assert_eq!(names.name("w4"), None);
     }
 
     #[tokio::test]

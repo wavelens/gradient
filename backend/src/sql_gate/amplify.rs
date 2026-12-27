@@ -328,7 +328,7 @@ pub fn clone_sql(table: &str, columns: &[String], rewrite: &[(&str, Rewrite)]) -
     )
 }
 
-async fn execute(db: &DatabaseConnection, sql: &str, copies: i32) -> Result<()> {
+pub async fn execute(db: &DatabaseConnection, sql: &str, copies: i32) -> Result<()> {
     db.execute_raw(Statement::from_sql_and_values(
         DatabaseBackend::Postgres,
         sql,

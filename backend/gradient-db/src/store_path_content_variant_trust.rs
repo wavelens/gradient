@@ -5,10 +5,12 @@
  */
 
 use crate::advisory_locks::SUBSCRIPTION_SIGNATURE_BACKFILL_ADVISORY_LOCK_CLASS;
+use crate::worker_connection::newest_connection_subquery;
 use gradient_entity::evaluation::EvaluationStatus;
 use gradient_entity::project_cache::CacheSubscriptionMode;
 use gradient_entity::store_path_content_producer::StoredContentVariantProducerKind;
 use gradient_types::*;
+use sea_orm::sea_query::Expr;
 use sea_orm::{
     ActiveEnum, ColumnTrait, ConnectionTrait, DbErr, EntityTrait, FromQueryResult, JoinType,
     QueryFilter, QuerySelect, RelationTrait, Statement, Value,
@@ -1531,13 +1533,23 @@ pub struct ProvenWorkerCredentialIds {
     pub team_worker: Option<TeamWorkerId>,
 }
 
+fn worker_id_matches_registration(table: &str, worker_id: &str) -> Expr {
+    Expr::cust_with_values(
+        format!(
+            "\"{table}\".\"worker_id\" = COALESCE((SELECT proxy_worker_id FROM {} newest_connection), $1)",
+            newest_connection_subquery("$1"),
+        ),
+        [worker_id],
+    )
+}
+
 pub async fn find_worker_credentials_for_project_job<C: ConnectionTrait>(
     db: &C,
     worker_id: &str,
     project: ProjectId,
 ) -> Result<ProvenWorkerCredentialIds, DbErr> {
     let team_worker = ETeamWorker::find()
-        .filter(CTeamWorker::WorkerId.eq(worker_id))
+        .filter(worker_id_matches_registration("team_worker", worker_id))
         .filter(CTeamWorker::Active.eq(true))
         .one(db)
         .await?;
@@ -1545,7 +1557,10 @@ pub async fn find_worker_credentials_for_project_job<C: ConnectionTrait>(
         .select_only()
         .column(CWorkerRegistration::Id)
         .column(CWorkerRegistration::Active)
-        .filter(CWorkerRegistration::WorkerId.eq(worker_id))
+        .filter(worker_id_matches_registration(
+            "worker_registration",
+            worker_id,
+        ))
         .filter(CWorkerRegistration::PeerId.eq(project))
         .into_tuple()
         .all(db)

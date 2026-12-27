@@ -7,7 +7,7 @@
 use axum::http::StatusCode;
 use gradient_entity::ids::*;
 use gradient_entity::team_user::TeamRole;
-use gradient_entity::{project_user, team, team_project, team_worker};
+use gradient_entity::{project_user, proxy_added_workers, team, team_project, team_worker};
 use gradient_fixtures::ids::{project_id, team_id, user_id};
 use gradient_fixtures::mock::exec_ok;
 use gradient_fixtures::rows::{admin_role, project, team, team_member};
@@ -47,6 +47,7 @@ async fn an_admin_of_a_state_managed_team_registers_a_worker_and_sees_its_token_
     let db = db
         .append_query_results([vec![managed_team]])
         .append_query_results([vec![team_member(TeamRole::Admin)]])
+        .append_query_results([Vec::<proxy_added_workers::Model>::new()])
         .append_query_results([vec![team_worker_row()]])
         .append_query_results([Vec::<team_project::Model>::new()])
         .append_exec_results([exec_ok()]);

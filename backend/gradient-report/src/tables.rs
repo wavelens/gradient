@@ -787,10 +787,10 @@ pub fn instance_tables() -> &'static [TableSpec] {
     const SPECS: &[TableSpec] = &[
         spec!(
             "worker_registration",
-            "CREATE TABLE worker_registration (id TEXT, peer_id TEXT, worker_id TEXT, created_at TEXT, managed INTEGER, url TEXT, active INTEGER, display_name TEXT, created_by TEXT, enable_network INTEGER, enable_secrets INTEGER, enable_exec INTEGER, enable_eval INTEGER, enable_build INTEGER)",
-            "SELECT id::text, peer_id::text, worker_id::text, created_at::text, managed::int::text, url::text, active::int::text, display_name::text, created_by::text, enable_network::int::text, enable_secrets::int::text, enable_exec::int::text, enable_eval::int::text, enable_build::int::text FROM worker_registration WHERE peer_id = $1",
+            "CREATE TABLE worker_registration (id TEXT, peer_id TEXT, worker_id TEXT, created_at TEXT, managed INTEGER, url TEXT, active INTEGER, display_name TEXT, created_by TEXT, enable_network INTEGER, enable_secrets INTEGER, enable_exec INTEGER, enable_eval INTEGER, enable_build INTEGER, can_manage_workers INTEGER, max_added_workers INTEGER)",
+            "SELECT id::text, peer_id::text, worker_id::text, created_at::text, managed::int::text, url::text, active::int::text, display_name::text, created_by::text, enable_network::int::text, enable_secrets::int::text, enable_exec::int::text, enable_eval::int::text, enable_build::int::text, can_manage_workers::int::text, max_added_workers::text FROM worker_registration WHERE peer_id = $1",
             "the project's own workers",
-            (superuser = "SELECT id::text, peer_id::text, worker_id::text, created_at::text, managed::int::text, url::text, active::int::text, display_name::text, created_by::text, enable_network::int::text, enable_secrets::int::text, enable_exec::int::text, enable_eval::int::text, enable_build::int::text FROM worker_registration WHERE $1::uuid IS NOT NULL" => "the whole instance"),
+            (superuser = "SELECT id::text, peer_id::text, worker_id::text, created_at::text, managed::int::text, url::text, active::int::text, display_name::text, created_by::text, enable_network::int::text, enable_secrets::int::text, enable_exec::int::text, enable_eval::int::text, enable_build::int::text, can_manage_workers::int::text, max_added_workers::text FROM worker_registration WHERE $1::uuid IS NOT NULL" => "the whole instance"),
             Project,
             [
                 "id" => Plain,
@@ -807,12 +807,14 @@ pub fn instance_tables() -> &'static [TableSpec] {
                 "enable_exec" => Plain,
                 "enable_eval" => Plain,
                 "enable_build" => Plain,
+                "can_manage_workers" => Plain,
+                "max_added_workers" => Plain,
             ]
         ),
         spec!(
             "worker_connection",
-            "CREATE TABLE worker_connection (id TEXT, worker_id TEXT, connected_at TEXT, disconnected_at TEXT, capabilities TEXT, reason INTEGER)",
-            "WITH w AS (SELECT created_at AS started, COALESCE(finished_at, (now() AT TIME ZONE 'UTC')) AS ended FROM evaluation WHERE id = $1) SELECT c.id::text, c.worker_id::text, c.connected_at::text, c.disconnected_at::text, c.capabilities::text, c.reason::text FROM worker_connection c, w WHERE c.worker_id IN (SELECT worker_id FROM dispatched_job WHERE evaluation_id = $1) AND c.connected_at <= w.ended AND (c.disconnected_at IS NULL OR c.disconnected_at >= w.started)",
+            "CREATE TABLE worker_connection (id TEXT, worker_id TEXT, connected_at TEXT, disconnected_at TEXT, capabilities TEXT, reason INTEGER, proxy_worker_id TEXT, display_name TEXT)",
+            "WITH w AS (SELECT created_at AS started, COALESCE(finished_at, (now() AT TIME ZONE 'UTC')) AS ended FROM evaluation WHERE id = $1) SELECT c.id::text, c.worker_id::text, c.connected_at::text, c.disconnected_at::text, c.capabilities::text, c.reason::text, c.proxy_worker_id::text, c.display_name::text FROM worker_connection c, w WHERE c.worker_id IN (SELECT worker_id FROM dispatched_job WHERE evaluation_id = $1) AND c.connected_at <= w.ended AND (c.disconnected_at IS NULL OR c.disconnected_at >= w.started)",
             "the workers that ran this evaluation, while it ran",
             Evaluation,
             [
@@ -822,6 +824,8 @@ pub fn instance_tables() -> &'static [TableSpec] {
                 "disconnected_at" => Plain,
                 "capabilities" => Json,
                 "reason" => Plain,
+                "proxy_worker_id" => Identity("worker"),
+                "display_name" => Identity("worker"),
             ]
         ),
         spec!(
@@ -915,10 +919,10 @@ pub fn instance_tables() -> &'static [TableSpec] {
         ),
         spec!(
             "team_worker",
-            "CREATE TABLE team_worker (id TEXT, team TEXT, worker_id TEXT, display_name TEXT, url TEXT, active INTEGER, gradient_ci INTEGER, enable_network INTEGER, enable_secrets INTEGER, enable_exec INTEGER, enable_eval INTEGER, enable_build INTEGER, created_by TEXT, created_at TEXT)",
-            "SELECT id::text, team::text, worker_id::text, display_name::text, url::text, active::int::text, gradient_ci::int::text, enable_network::int::text, enable_secrets::int::text, enable_exec::int::text, enable_eval::int::text, enable_build::int::text, created_by::text, created_at::text FROM team_worker WHERE team IN (SELECT team FROM team_project WHERE project = $1 AND includes_workers)",
+            "CREATE TABLE team_worker (id TEXT, team TEXT, worker_id TEXT, display_name TEXT, url TEXT, active INTEGER, gradient_ci INTEGER, enable_network INTEGER, enable_secrets INTEGER, enable_exec INTEGER, enable_eval INTEGER, enable_build INTEGER, can_manage_workers INTEGER, max_added_workers INTEGER, created_by TEXT, created_at TEXT)",
+            "SELECT id::text, team::text, worker_id::text, display_name::text, url::text, active::int::text, gradient_ci::int::text, enable_network::int::text, enable_secrets::int::text, enable_exec::int::text, enable_eval::int::text, enable_build::int::text, can_manage_workers::int::text, max_added_workers::text, created_by::text, created_at::text FROM team_worker WHERE team IN (SELECT team FROM team_project WHERE project = $1 AND includes_workers)",
             "the workers that teams share with this project",
-            (superuser = "SELECT id::text, team::text, worker_id::text, display_name::text, url::text, active::int::text, gradient_ci::int::text, enable_network::int::text, enable_secrets::int::text, enable_exec::int::text, enable_eval::int::text, enable_build::int::text, created_by::text, created_at::text FROM team_worker WHERE $1::uuid IS NOT NULL" => "the whole instance"),
+            (superuser = "SELECT id::text, team::text, worker_id::text, display_name::text, url::text, active::int::text, gradient_ci::int::text, enable_network::int::text, enable_secrets::int::text, enable_exec::int::text, enable_eval::int::text, enable_build::int::text, can_manage_workers::int::text, max_added_workers::text, created_by::text, created_at::text FROM team_worker WHERE $1::uuid IS NOT NULL" => "the whole instance"),
             Project,
             [
                 "id" => Plain,
@@ -933,6 +937,8 @@ pub fn instance_tables() -> &'static [TableSpec] {
                 "enable_exec" => Plain,
                 "enable_eval" => Plain,
                 "enable_build" => Plain,
+                "can_manage_workers" => Plain,
+                "max_added_workers" => Plain,
                 "created_by" => Identity("user"),
                 "created_at" => Plain,
             ]

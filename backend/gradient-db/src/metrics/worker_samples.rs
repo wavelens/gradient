@@ -32,26 +32,44 @@ impl From<QueryResult> for WorkerNet {
 
 /// Worker telemetry is carrying no project. It is attributed to every project the worker is
 /// registered in, or that grants the worker's team its workers.
-pub(crate) fn workers_serving(project_list: &str) -> String {
+pub(crate) fn workers_serving(project_list: &str, window_start: &str) -> String {
     format!(
-        " AND worker_id IN (\
-         SELECT worker_id FROM worker_registration WHERE peer_id IN ({project_list}) \
+        " AND worker_id IN ({registered} \
+         UNION SELECT newest.worker_id FROM ( \
+           SELECT DISTINCT ON (worker_id) worker_id, proxy_worker_id FROM worker_connection \
+           WHERE disconnected_at IS NULL OR disconnected_at >= {window_start} \
+           ORDER BY worker_id, connected_at DESC \
+         ) newest WHERE newest.proxy_worker_id = ANY (ARRAY({registered})))",
+        registered = project_worker_ids_sql(project_list),
+    )
+}
+
+pub(crate) fn window_start_sql(window_hours: i64) -> String {
+    format!("((now() AT TIME ZONE 'UTC') - interval '{window_hours} hours')")
+}
+
+pub(crate) fn project_worker_ids_sql(project_list: &str) -> String {
+    format!(
+        "SELECT wr.worker_id FROM worker_registration wr WHERE wr.peer_id IN ({project_list}) \
          UNION SELECT tw.worker_id FROM team_worker tw \
          JOIN team_project tp ON tp.team = tw.team \
-         WHERE tp.includes_workers AND tp.project IN ({project_list}))"
+         WHERE tp.includes_workers AND tp.project IN ({project_list})"
     )
 }
 
 fn board_network_sql(project_filter: Option<&str>) -> String {
+    let window_start = window_start_sql(1);
     format!(
         "SELECT s.*, wn.display_name AS worker_name FROM ( \
            SELECT DISTINCT ON (worker_id) worker_id, upload_speed_mbps, download_speed_mbps, disk_speed_mbps \
            FROM worker_sample \
-           WHERE at >= (now() AT TIME ZONE 'UTC') - interval '1 hour'{scope} \
+           WHERE at >= {window_start}{scope} \
            ORDER BY worker_id, at DESC \
          ) s {worker_name} \
          ORDER BY s.worker_id",
-        scope = project_filter.map(workers_serving).unwrap_or_default(),
+        scope = project_filter
+            .map(|list| workers_serving(list, &window_start))
+            .unwrap_or_default(),
         worker_name = worker_name_sql("s.worker_id", project_filter),
     )
 }
@@ -73,6 +91,7 @@ pub async fn latest_speeds<C: ConnectionTrait>(
 }
 
 fn board_fleet_sql(window_hours: i64, project_filter: Option<&str>) -> String {
+    let window_start = window_start_sql(window_hours);
     let mut sql = format!(
         "SELECT date_trunc('hour', at) AS bucket, \
                 count(DISTINCT worker_id) AS connected, \
@@ -81,12 +100,12 @@ fn board_fleet_sql(window_hours: i64, project_filter: Option<&str>) -> String {
                 count(DISTINCT worker_id) FILTER (WHERE (capabilities->>'network')::boolean) AS nw, \
                 count(DISTINCT worker_id) FILTER (WHERE (capabilities->>'build')::boolean) AS bd \
          FROM worker_sample \
-         WHERE at >= (now() AT TIME ZONE 'UTC') - interval '{window_hours} hours'",
+         WHERE at >= {window_start}",
         draining = i16::from(gradient_entity::worker_sample::WorkerSampleState::Draining),
     );
 
     if let Some(list) = project_filter {
-        sql.push_str(&workers_serving(list));
+        sql.push_str(&workers_serving(list, &window_start));
     }
 
     sql.push_str(" GROUP BY bucket ORDER BY bucket");
