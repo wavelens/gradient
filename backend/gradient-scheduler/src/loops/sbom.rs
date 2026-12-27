@@ -47,12 +47,12 @@ pub(crate) async fn assign_sbom_outputs_jobs(scheduler: &Scheduler) -> anyhow::R
         return Ok(());
     }
     let active = active_evaluation_ids(&scheduler.db.worker_db).await?;
-    if active.is_empty() {
-        return Ok(());
-    }
     let tracked = scheduler
         .retain_sbom_outputs_jobs_for_active_evaluations(active.iter().copied().collect())
         .await?;
+    if active.is_empty() {
+        return Ok(());
+    }
     let untracked: Vec<EvaluationId> = active
         .into_iter()
         .filter(|evaluation| !tracked.contains(evaluation))

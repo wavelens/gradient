@@ -13,7 +13,7 @@ use crate::score::context::{
 use crate::score::rule::{CandidateEstimate, JobContext, ScoreRule, WorkerContext};
 use crate::score::weights;
 
-const BYTES_PER_MB: f64 = 1_000_000.0;
+pub const BYTES_PER_MB: f64 = 1_000_000.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

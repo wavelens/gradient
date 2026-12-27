@@ -20,6 +20,7 @@ pub mod exec_job;
 pub mod exec_secrets;
 pub mod fleet_state;
 pub mod import_waits;
+mod input_fetch_vm_needs;
 pub mod input_waits;
 pub mod instance;
 pub mod jobs;
@@ -29,6 +30,9 @@ pub mod missing_download_paths;
 mod pending_jobs;
 mod pre_warm;
 pub mod probe;
+mod proxy_queue_totals;
+mod proxy_running_totals;
+mod proxy_work_totals;
 pub mod reclaim;
 pub mod views;
 pub mod waiting_state;
@@ -202,6 +206,8 @@ impl Scheduler {
             policy: Arc::clone(&self.scoring.policy),
             job_policy: Arc::clone(&self.job_policy),
             minute_stats: self.minute_stats,
+            input_waits: self.input_waits.clone(),
+            server_draining: self.draining.clone(),
         };
         let (actor, _) = match parent {
             Some(parent) => Actor::spawn_linked(None, CoreActor, args, parent).await?,
@@ -590,6 +596,28 @@ impl Scheduler {
         self.call(|reply| SchedulerMsg::PrunePendingBuilds { stale, reply })
             .await
             .unwrap_or_default()
+    }
+
+    pub(crate) async fn remove_matching_pending_jobs(
+        &self,
+        kind: gradient_wire::types::JobKind,
+        matches: impl Fn(&jobs::PendingJob) -> bool + Send + 'static,
+    ) {
+        let matches = Box::new(matches);
+        let removed = self
+            .call(|reply| SchedulerMsg::RemoveMatchingPendingJobs {
+                kind,
+                matches,
+                reply,
+            })
+            .await
+            .unwrap_or_default();
+        if removed > 0 {
+            tracing::debug!(
+                removed,
+                "dropped pending jobs the database no longer queues"
+            );
+        }
     }
 
     pub(crate) async fn retain_sbom_outputs_jobs_for_active_evaluations(

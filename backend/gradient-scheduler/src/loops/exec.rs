@@ -18,7 +18,7 @@ use gradient_types::exec::{ExecDefaults, ExecSpec};
 use gradient_types::ids::DerivationId;
 use gradient_types::{ExecJobId, ProjectId};
 use gradient_util::supervision::{Pass, PassError};
-use gradient_wire::types::RequiredPath;
+use gradient_wire::types::{JobKind, RequiredPath};
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
 use tracing::{debug, error, warn};
 
@@ -59,6 +59,14 @@ pub(crate) async fn assign_exec_jobs(scheduler: &Scheduler) -> anyhow::Result<()
         .transition(Transition::SettleExecJobs)
         .await?;
     let rows = dispatch::queued_untracked(&scheduler.db.worker_db).await?;
+    let queued: HashSet<ExecJobId> = rows.iter().map(|row| row.job.id).collect();
+    scheduler.unplaceable_exec_jobs.retain(&queued);
+    scheduler
+        .remove_matching_pending_jobs(
+            JobKind::Exec,
+            move |job| matches!(job, PendingJob::Exec(exec) if !queued.contains(&exec.exec_job)),
+        )
+        .await;
     let keys: Vec<String> = rows.iter().map(|row| exec_job_key(row.job.id)).collect();
     let untracked: HashSet<String> = scheduler.untracked(keys).await.into_iter().collect();
     let workers_by_instance = scheduler.workers_by_instance().await?;
@@ -77,8 +85,6 @@ pub(crate) async fn assign_exec_jobs(scheduler: &Scheduler) -> anyhow::Result<()
     let closures = ProgramClosures::load(&scheduler.db.worker_db, new_rows.iter().copied()).await?;
     let new_ids: Vec<ExecJobId> = new_rows.iter().map(|row| row.job.id).collect();
     let membership = Membership::load(&scheduler.db.worker_db, &[], &[], &new_ids).await?;
-    let queued: HashSet<ExecJobId> = rows.iter().map(|row| row.job.id).collect();
-    scheduler.unplaceable_exec_jobs.retain(&queued);
     let now = gradient_types::now();
 
     for row in rows {

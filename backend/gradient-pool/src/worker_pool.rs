@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use gradient_wire::types::{
     BuildMetrics, BuildStage, BuildUsageSample, DeviceRequest, ExecInventory, GradientCapabilities,
-    GuestSize, JobKind, ResourceUsageSegment, VmKind, WorkerDiskSpace,
+    GuestSize, JobKind, JobTotals, ResourceUsageSegment, VmKind, WorkerDiskSpace,
 };
 use gradient_wire::worker_store_path_bloom_filter::WorkerStorePathBloomFilter;
 
@@ -514,6 +514,32 @@ impl WorkerPool {
         }
     }
 
+    pub fn set_job_assigned_at(
+        &mut self,
+        worker_id: &str,
+        job_id: &str,
+        assigned_at: chrono::NaiveDateTime,
+    ) {
+        if let Some(slot) = self.workers.get_mut(worker_id) {
+            slot.shared_mut()
+                .assigned_jobs
+                .update_job(job_id, |job| job.assigned_at = assigned_at);
+        }
+    }
+
+    pub fn set_job_expected_work(
+        &mut self,
+        worker_id: &str,
+        job_id: &str,
+        expected_work: JobTotals,
+    ) {
+        if let Some(slot) = self.workers.get_mut(worker_id) {
+            slot.shared_mut()
+                .assigned_jobs
+                .update_job(job_id, |job| job.expected_work = expected_work);
+        }
+    }
+
     /// `None` is a worker without access to the build cgroups. Builds missing from the list have
     /// not started, and count as using nothing.
     pub fn observe_build_ram(&mut self, id: &str, peak_ram_mb: Option<Vec<(String, u64)>>) {
@@ -797,6 +823,8 @@ impl WorkerPool {
                 guest: GuestSize::default(),
                 allowed_over_limit: false,
                 waiting_for_input: false,
+                assigned_at: gradient_types::now(),
+                expected_work: JobTotals::default(),
             },
             true,
         );
@@ -829,6 +857,8 @@ impl WorkerPool {
                 guest: GuestSize::default(),
                 allowed_over_limit: false,
                 waiting_for_input: true,
+                assigned_at: gradient_types::now(),
+                expected_work: JobTotals::default(),
             },
             true,
         );
@@ -857,6 +887,7 @@ impl WorkerPool {
                         return false;
                     }
                     job.waiting_for_input = false;
+                    job.assigned_at = gradient_types::now();
                     job.reserved_ram_mb = reserved_ram_mb;
                     job.initial_reserved_ram_mb = reserved_ram_mb;
                     job.reserved_cpu_millicores = reserved_cpu_millicores;
@@ -895,6 +926,8 @@ impl WorkerPool {
                 guest: GuestSize::default(),
                 allowed_over_limit: false,
                 waiting_for_input: false,
+                assigned_at: gradient_types::now(),
+                expected_work: JobTotals::default(),
             },
             true,
         );
@@ -921,6 +954,8 @@ impl WorkerPool {
                 guest: GuestSize::default(),
                 allowed_over_limit: false,
                 waiting_for_input: false,
+                assigned_at: gradient_types::now(),
+                expected_work: JobTotals::default(),
             },
             false,
         );
@@ -987,6 +1022,8 @@ impl WorkerPool {
                     guest: GuestSize::default(),
                     allowed_over_limit: false,
                     waiting_for_input: false,
+                    assigned_at: gradient_types::now(),
+                    expected_work: JobTotals::default(),
                 },
             );
         }
@@ -1152,6 +1189,23 @@ impl WorkerPool {
                 admin_stop_requested: slot.shared().admin_stop_requested,
             })
             .collect()
+    }
+
+    pub fn connected_workers(&self) -> impl Iterator<Item = (&str, &WorkerShared)> {
+        self.workers
+            .iter()
+            .map(|(id, slot)| (id.as_str(), slot.shared()))
+    }
+
+    pub fn connected_proxy_sessions(&self) -> impl Iterator<Item = WorkerInfo> {
+        self.workers
+            .iter()
+            .filter(|(_, slot)| slot.shared().manages_workers)
+            .map(|(id, slot)| self.info_for(id, slot))
+    }
+
+    pub fn job_policy(&self) -> &Arc<dyn WorkerJobPolicy> {
+        &self.job_policy
     }
 
     pub fn connected_added_worker_ids(&self) -> impl Iterator<Item = &str> {

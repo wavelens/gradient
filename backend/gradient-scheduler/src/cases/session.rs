@@ -349,6 +349,7 @@ impl SchedulerCase {
                 last_seen: Default::default(),
                 jobs: HashMap::new(),
                 sent_ready_jobs: HashMap::new(),
+                work_totals: Vec::new(),
                 withdrawn_waiting_job_reasons: Vec::new(),
                 received_inputs_committed_messages: Vec::new(),
                 should_drop_inputs_committed: false,
