@@ -37,6 +37,7 @@ use std::sync::Arc;
 #[cfg(feature = "exec")]
 use anyhow::Context;
 use anyhow::Result;
+use gradient_sources::RepositoryCache;
 use gradient_util::sync::Mutex;
 #[cfg(feature = "exec")]
 use gradient_vm::wanted_warm_guests;
@@ -368,7 +369,7 @@ async fn realised_output(name: &str, store_path: &str) -> BuildOutput {
 pub struct JobExecutor {
     pub(crate) store: Arc<LocalNixStore>,
     pub(crate) evaluator: Arc<WorkerEvaluator>,
-    repository_cache: Arc<gradient_sources::RepositoryCache>,
+    repository_cache: Arc<RepositoryCache>,
     pub(crate) gcroots: GcRootKeeper,
     pub(crate) binpath_ssh: String,
     pub(crate) log_limits: crate::executor::log_limit::LogRateLimits,
@@ -387,6 +388,7 @@ impl JobExecutor {
     pub fn new(
         store: LocalNixStore,
         evaluator: WorkerEvaluator,
+        repository_cache: RepositoryCache,
         gcroots: GcRootKeeper,
         binpath_ssh: String,
         log_limits: crate::executor::log_limit::LogRateLimits,
@@ -396,7 +398,7 @@ impl JobExecutor {
         Self {
             store: Arc::new(store),
             evaluator: Arc::new(evaluator),
-            repository_cache: Arc::default(),
+            repository_cache: Arc::new(repository_cache),
             gcroots,
             binpath_ssh,
             log_limits,

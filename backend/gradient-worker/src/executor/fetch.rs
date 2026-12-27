@@ -11,7 +11,7 @@ use std::sync::Arc;
 use anyhow::{Context, Result};
 use gradient_sources::flake_lock::FlakeLock;
 use gradient_sources::{
-    DerivationResolver, FlakeEvalTarget, GitOperationCredentials, RepositoryCache,
+    DerivationResolver, FetchCache, FlakeEvalTarget, GitOperationCredentials, RepositoryCache,
     SshGitPrivateKeyKnownHostsAndObservations, SubmoduleFetch,
 };
 use gradient_types::RepositoryUrl;
@@ -144,6 +144,12 @@ pub(crate) async fn send_ssh_host_key_observations_or_log_warning(
     }
 }
 
+fn job_repo_project(job: &FlakeJob) -> Option<String> {
+    (!job.hide_other_evaluations)
+        .then(|| job.project_id.clone())
+        .flatten()
+}
+
 async fn clone_job_repository_and_update_inputs_with_git_credentials(
     job: &FlakeJob,
     source: ValidatedFlakeSource<'_>,
@@ -172,7 +178,11 @@ async fn clone_job_repository_and_update_inputs_with_git_credentials(
             let download = updater.start_phase(JobPhase::CommitDownload);
             let git_credentials_for_clone = git_credentials.clone();
             let commit_for_clone = commit.clone();
-            let cache = Arc::clone(repository_cache);
+            let fetch_cache = Arc::new(FetchCache::new(
+                Arc::clone(repository_cache),
+                job_repo_project(job),
+            ));
+            let cache = Arc::clone(&fetch_cache);
             let fetched = gradient_sources::run_cancellable_git_operation(move || {
                 cache.fetch_commit(
                     &url,
@@ -236,7 +246,7 @@ async fn clone_job_repository_and_update_inputs_with_git_credentials(
                     added,
                 )
                 .await
-                .inspect_err(|_| repository_cache.clear_kept())
+                .inspect_err(|_| fetch_cache.remove_used_kept())
             };
             let mut source_path = add_source(&*updater, added).await?;
             if let Some(update) = update {
@@ -1141,6 +1151,28 @@ mod tests {
         }
     }
 
+    fn empty_cache_in_temp_dir() -> (tempfile::TempDir, Arc<RepositoryCache>) {
+        let directory = tempfile::tempdir().unwrap();
+        let cache = RepositoryCache::create_fresh(directory.path().join("repositories")).unwrap();
+        (directory, Arc::new(cache))
+    }
+
+    #[test]
+    fn job_repo_project_uses_job_project_unless_hidden_or_missing() {
+        let job = |project_id: Option<&str>, hide_other_evaluations| FlakeJob {
+            project_id: project_id.map(str::to_owned),
+            hide_other_evaluations,
+            ..make_flake_job()
+        };
+
+        assert_eq!(
+            job_repo_project(&job(Some("a"), false)).as_deref(),
+            Some("a")
+        );
+        assert_eq!(job_repo_project(&job(Some("a"), true)), None);
+        assert_eq!(job_repo_project(&job(None, false)), None);
+    }
+
     #[tokio::test]
     async fn fetch_reports_fetching_and_succeeds() {
         let job = make_flake_job();
@@ -1153,7 +1185,7 @@ mod tests {
             &credentials,
             &FakeWorkerStore::new(),
             &FakeDerivationResolver::new(),
-            &Arc::default(),
+            &empty_cache_in_temp_dir().1,
         )
         .await;
 
@@ -1190,7 +1222,7 @@ mod tests {
             &credentials,
             &FakeWorkerStore::new(),
             &FakeDerivationResolver::new(),
-            &Arc::default(),
+            &empty_cache_in_temp_dir().1,
         )
         .await;
         let msg = format!("{:?}", result.err());
@@ -1277,7 +1309,7 @@ mod tests {
             credentials,
             store,
             &FakeDerivationResolver::new(),
-            &Arc::default(),
+            &empty_cache_in_temp_dir().1,
         )
         .await
     }
@@ -1313,7 +1345,7 @@ mod tests {
                 &JobCredentials::default(),
                 &store,
                 &FakeDerivationResolver::new(),
-                &Arc::default(),
+                &empty_cache_in_temp_dir().1,
             )
             .await;
             assert!(result.is_err(), "{url}");

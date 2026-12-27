@@ -31,11 +31,13 @@ Flake jobs fetch and evaluate a flake. The server can pick the steps at queue ti
 | `input_overrides` | Flake input overrides of the task |
 | `input_update` | Set for a [flake update](../../guides/flake-updates.md) |
 | `nix_channels` | Channels for projects that enable Nix channels from protocol 71 on. Each entry can hold a name, a URL and an optional pin from an evaluation for a retry to repeat. `None` for all other projects. Only workers from protocol 71 on get these jobs |
+| `project_id` | Project of the evaluation from protocol 80 on. Workers keep pack files of Git repositories per project, see [Fetch](#fetch). `None` from older servers |
 
 ### Fetch
 
 1. Fetch the pinned commit with depth 1. HTTP servers with version 2 of the Git protocol send no list of all branches and tags. Skip the fetch for a `Cached` source.
-    - Workers keep pack files of recent `http` and `https` repositories in a temporary directory, up to 2 GiB. Repositories download only the changed files for the next commit. Jobs still query the Git server for a commit with their own credentials. Worker restarts delete the kept files.
+    - Workers keep pack files of recent `http` and `https` repositories in `<baseDir>/repositories`, up to 2 GiB. The next commit of the same project and URL downloads only the changed files. Jobs still query the Git server for a commit with their own credentials. Worker restarts delete the kept files.
+    - Kept files belong to one project. Jobs without `project_id` and evaluations of unapproved pull requests don't use kept files and don't add any. Failed jobs delete only the kept files that the job used.
 2. Run the flake update generator for a job with `input_update`.
 3. Serialise the tree at the pinned commit as a NAR, without a nix process. Add the NAR to the store as `<narHash>-source`, the path of `nix flake prefetch` for the same tree.
 4. Leave out inputs with an override. Overrides apply at evaluation. Override names without a matching input end up as `EvalMessage` warnings.

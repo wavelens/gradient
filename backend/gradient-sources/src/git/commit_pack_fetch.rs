@@ -31,7 +31,7 @@ pub(super) enum CommitObjectsToSend {
 pub(super) struct FetchRequest<'a> {
     pub(super) commit: Oid,
     pub(super) objects: CommitObjectsToSend,
-    pub(super) cache: Option<&'a FetchCache<'a>>,
+    pub(super) cache: Option<&'a FetchCache>,
 }
 
 pub(super) fn fetch_commit_v2(

@@ -83,6 +83,10 @@ impl WorkerConfig {
         self.base_dir.join("nar-partial")
     }
 
+    pub fn repositories_dir(&self) -> std::path::PathBuf {
+        self.base_dir.join("repositories")
+    }
+
     pub fn job_log_dir(&self) -> std::path::PathBuf {
         self.base_dir.join("job-logs")
     }

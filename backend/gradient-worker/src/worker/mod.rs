@@ -18,6 +18,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
+use gradient_sources::RepositoryCache;
 use gradient_wire::messages::{ClientMessage, RunningAssignment};
 use gradient_wire::traits::WorkerStore;
 use tracing::{info, warn};
@@ -252,9 +253,18 @@ pub(crate) async fn build_executor(config: &WorkerConfig) -> Result<JobExecutor>
     if let Err(e) = gcroots.purge_all().await {
         tracing::warn!(error = %e, "gcroot purge failed at startup; continuing");
     }
+    let repositories_dir = config.repositories_dir();
+    let repository_cache =
+        RepositoryCache::create_fresh(repositories_dir.clone()).with_context(|| {
+            format!(
+                "Cannot empty the directory for Git repositories {}.",
+                repositories_dir.display()
+            )
+        })?;
     let executor = JobExecutor::new(
         store,
         evaluator,
+        repository_cache,
         gcroots,
         config.ssh_bin.clone(),
         crate::executor::log_limit::LogRateLimits {
@@ -432,6 +442,7 @@ pub(crate) fn test_executor_with_store(
             false,
             None,
         ),
+        RepositoryCache::create_fresh(gcroots.join("repositories")).expect("repository cache"),
         crate::nix::gcroots::GcRootKeeper::new(
             gcroots.to_str().expect("utf-8 path"),
             Arc::new(store),

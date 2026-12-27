@@ -172,7 +172,7 @@ pub(super) fn fetch_submodules_into_repository(
     repository: &Repository,
     tree: &Tree<'_>,
     superproject: &RepositoryUrl,
-    cache: Option<&FetchCache<'_>>,
+    cache: Option<&FetchCache>,
     totals: &mut UnpackedRepositoryTotals,
     submodule_commits_by_path: &mut BTreeMap<PathBuf, Oid>,
 ) -> Result<()> {
@@ -226,7 +226,7 @@ pub(super) fn fetch_submodules_into_repository(
 fn fetch_submodule_objects(
     directory: &Path,
     submodule: &SubmoduleEntry,
-    cache: Option<&FetchCache<'_>>,
+    cache: Option<&FetchCache>,
 ) -> Result<PathBuf> {
     let directory = directory.join(submodule.commit.to_string());
     let repository = Repository::init_bare(&directory).context("init the bare repository")?;

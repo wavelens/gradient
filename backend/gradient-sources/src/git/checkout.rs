@@ -14,7 +14,7 @@ use super::git_network_limits::{
     build_fetch_options_with_time_and_size_limits_and_optional_shallow,
 };
 use super::git_repository_limits::{RepositoryLimitExceeded, UnpackedRepositoryTotals};
-use super::repository_cache::{FetchCache, RepositoryCache};
+use super::repository_cache::FetchCache;
 use super::submodules::{fetch_submodules_into_repository, list_submodules_in_tree};
 use anyhow::{Context, Result};
 use git2::{Commit, Direction, ObjectType, Oid, Remote, Repository, Tree};
@@ -160,11 +160,14 @@ pub fn fetch_commit_into_new_bare_temporary_repository(
     run_blocking_libgit2_operation_with_git_credentials(
         credentials,
         BlockingGitFetchOperationLimits::ordinary_fetch_operation_limits(),
-        || fetch_commit_with_submodules_once(url, commit, submodules, None),
+        || {
+            let parent = tempfile::env::temp_dir();
+            fetch_commit_with_submodules_once(url, commit, submodules, &parent, None)
+        },
     )
 }
 
-impl RepositoryCache {
+impl FetchCache {
     pub fn fetch_commit(
         &self,
         url: &RepositoryUrl,
@@ -176,18 +179,20 @@ impl RepositoryCache {
             credentials,
             BlockingGitFetchOperationLimits::ordinary_fetch_operation_limits(),
             || {
-                let cache = FetchCache::new(self);
-                match fetch_commit_with_submodules_once(url, commit, submodules, Some(&cache)) {
+                let fetch = |cache| {
+                    let parent = self.root_directory();
+                    fetch_commit_with_submodules_once(url, commit, submodules, parent, cache)
+                };
+                match fetch(Some(self)) {
                     Err(error)
-                        if cache.kept_repo_packs_linked()
+                        if self.kept_repo_packs_linked()
                             && !error.is::<RepositoryLimitExceeded>()
                             && blocking_git_fetch_limit_exceeded_reason_before_connect()
                                 .is_none() =>
                     {
                         CURRENT_THREAD_GIT_TRANSPORT_ERROR.take();
-                        let fetched =
-                            fetch_commit_with_submodules_once(url, commit, submodules, None)?;
-                        self.clear_kept();
+                        let fetched = fetch(None)?;
+                        self.remove_used_kept();
                         Ok(fetched)
                     }
                     result => result,
@@ -201,11 +206,12 @@ fn fetch_commit_with_submodules_once(
     url: &RepositoryUrl,
     commit: &str,
     submodules: SubmoduleFetch,
-    cache: Option<&FetchCache<'_>>,
+    parent: &Path,
+    cache: Option<&FetchCache>,
 ) -> Result<FetchedCommitInTemporaryBareRepository> {
     let directory = tempfile::Builder::new()
         .prefix("gradient-fetch-bare-")
-        .tempdir()
+        .tempdir_in(parent)
         .context("create the bare repository directory")?;
     let oid = parse_commit(commit)?;
     let repository = Repository::init_bare(directory.path()).context("init the bare repository")?;
@@ -249,7 +255,7 @@ pub(super) fn fetch_commit_by_object_id_from_url_into_repository<'repo>(
     repo: &'repo Repository,
     url: &str,
     oid: Oid,
-    cache: Option<&FetchCache<'_>>,
+    cache: Option<&FetchCache>,
 ) -> Result<Commit<'repo>> {
     let shown_url = redact_credentials(url);
     let request = FetchRequest {
