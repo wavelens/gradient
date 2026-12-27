@@ -1436,9 +1436,14 @@ mod tests {
     use crate::executor::eval_derivation_report_batches::{
         DEFAULT_MAX_BATCH_BYTES, EVAL_RESULT_BATCH_MAX_AGE, discovered_derivation_encoded_size,
     };
+    use crate::executor::failure::wire_failure;
+    use crate::nix::worker_gc_roots::tests::{make_locked_derivation_folder, write_drv_file};
+    use crate::traits::tests::reader_without_nix_daemon;
+    use gradient_eval::pool::PendingDerivationFolder;
     use gradient_test_support::fakes::derivation_resolver::FakeDerivationResolver;
     use gradient_test_support::prelude::*;
-    use gradient_wire::types::{ImportOutcome, Realisation};
+    use gradient_util::store_path::strip_store_prefix;
+    use gradient_wire::types::{BuildFailureKind, ImportOutcome, Realisation};
     use std::path::PathBuf;
 
     fn fixture_dir() -> PathBuf {
@@ -2588,6 +2593,66 @@ mod tests {
         }
 
         async fn release_evaluators(&self) {}
+    }
+
+    async fn eval_fake_flake(drv_reader: &FsDrvReader, drv_path: &str) -> Result<EvalOutcome> {
+        evaluate_derivations_with(
+            &ResolvesExec(Resolved {
+                drv_path: drv_path.to_owned(),
+                licenses: vec![],
+                exec: None,
+            }),
+            drv_reader,
+            &make_flake_job("https://example.com/repo"),
+            None,
+            &mut RecordingJobReporter::new(),
+            &mut never_abort(),
+        )
+        .await
+        .inspect_err(|error| drv_reader.exclude_folders_if_retryable(error))
+    }
+
+    #[tokio::test]
+    async fn missing_input_drv_closes_folder_fails_retryably_and_retry_with_new_folder_succeeds() {
+        let parent = tempfile::tempdir().unwrap();
+        let write_drvs = |folder: &PendingDerivationFolder| {
+            let input = write_drv_file(folder.path(), "input", &[], &[]);
+            let target = write_drv_file(folder.path(), "target", &[&input], &[]);
+            (input, target)
+        };
+        let old = Arc::new(make_locked_derivation_folder(parent.path()));
+        let (input, target) = write_drvs(&old);
+        std::fs::remove_file(old.path().join(strip_store_prefix(&input))).unwrap();
+        let reader = reader_without_nix_daemon("");
+        reader.add_search_folder(&old);
+
+        let error = eval_fake_flake(&reader, &target).await.unwrap_err();
+
+        assert_eq!(wire_failure(&error).0, BuildFailureKind::Transient);
+        assert!(format!("{error:#}").contains(&input), "{error:#}");
+        assert!(old.needs_replacement());
+
+        let new = Arc::new(make_locked_derivation_folder(parent.path()));
+        write_drvs(&new);
+        let retry = reader_without_nix_daemon("");
+        retry.add_search_folder(&new);
+        eval_fake_flake(&retry, &target).await.unwrap();
+        assert!(!new.needs_replacement());
+    }
+
+    #[tokio::test]
+    async fn unparseable_drv_file_fails_evaluation_and_keeps_folder_open() {
+        let parent = tempfile::tempdir().unwrap();
+        let folder = Arc::new(make_locked_derivation_folder(parent.path()));
+        let target = write_drv_file(folder.path(), "target", &[], &[]);
+        std::fs::write(folder.path().join(strip_store_prefix(&target)), "Derive(").unwrap();
+        let reader = reader_without_nix_daemon("");
+        reader.add_search_folder(&folder);
+
+        let error = eval_fake_flake(&reader, &target).await.unwrap_err();
+
+        assert_eq!(wire_failure(&error).0, BuildFailureKind::Permanent);
+        assert!(!folder.needs_replacement());
     }
 
     #[tokio::test]

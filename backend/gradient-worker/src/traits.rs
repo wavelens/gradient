@@ -7,6 +7,7 @@
 pub use gradient_wire::traits::{DrvReader, JobReporter};
 
 use std::collections::HashSet;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -103,7 +104,16 @@ impl DrvReader for FsDrvReader {
         let file = self
             .find_drv_in_search_folders(store_path)
             .unwrap_or_else(|| nix_store_path(store_path).into());
-        Ok(tokio::fs::read(file).await?)
+        tokio::fs::read(file).await.map_err(|error| {
+            if error.kind() != ErrorKind::NotFound {
+                return error.into();
+            }
+            let drv = nix_store_path(store_path);
+            BuildError::transient(anyhow::Error::from(error).context(format!(
+                "The derivation file {drv} does not exist, neither in memory nor in the Nix store"
+            )))
+            .into()
+        })
     }
 
     async fn keep_derivation_file(&self, store_path: &str) {
