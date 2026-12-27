@@ -20,12 +20,13 @@ use tracing::{debug, trace, warn};
 
 use crate::ipc::{
     AttrError, DiscoveryShard, EVAL_IPC_VERSION, EvalRequest, EvalResponse, FlakeEvalTarget,
-    MAX_FRAME_BYTES, ResolvedItem, decode_response, encode_request,
+    MAX_FRAME_BYTES, ResolvedItem, decode_response, encode_request, write_frame,
 };
 use crate::stats::StatsDelta;
 
 use super::EvalPoolConfig;
 use super::dependencies::{EvalDependencies, RefuseDependencies};
+use super::derivation_folder::PendingDerivationFolder;
 use super::download::{DownloadSink, DownloadSlot, forward_nix_log};
 use super::live_thunks::LiveThunks;
 use super::lock;
@@ -211,6 +212,7 @@ pub struct EvalWorker {
     downloads: DownloadSlot,
     last_stderr_lines: Arc<Mutex<VecDeque<String>>>,
     stderr_forward_task: JoinHandle<()>,
+    pub(super) derivation_folder: Option<Arc<PendingDerivationFolder>>,
 }
 
 pub(super) struct PidGuard {
@@ -248,13 +250,14 @@ impl EvalWorker {
             remove_worker_credentials: true,
             request_timeout: None,
         };
-        Self::spawn(&spawn, Arc::default(), Arc::default()).await
+        Self::spawn(&spawn, Arc::default(), Arc::default(), None).await
     }
 
     pub(super) async fn spawn(
         config: &SpawnConfig,
         live: Arc<Mutex<HashSet<u32>>>,
         thunks: Arc<LiveThunks>,
+        derivation_folder: Option<Arc<PendingDerivationFolder>>,
     ) -> Result<Self> {
         let exe = std::env::current_exe().context("locate current executable")?;
         trace!(exe = %exe.display(), "spawning eval worker subprocess");
@@ -290,13 +293,20 @@ impl EvalWorker {
             }
         }
 
+        worker.derivation_folder = derivation_folder;
         worker.expect_handshake().await?;
+        let mut first_message = vec![
+            u8::from(config.fetch_through_parent),
+            u8::from(config.eval_mode == EvalMode::FetchUnlockedTarball),
+        ];
+        let folder_path = worker
+            .derivation_folder
+            .as_ref()
+            .map_or_else(Default::default, |folder| folder.path().as_os_str());
+        write_frame(&mut first_message, folder_path.as_encoded_bytes())?;
         worker
             .stdin
-            .write_all(&[
-                u8::from(config.fetch_through_parent),
-                u8::from(config.eval_mode == EvalMode::FetchUnlockedTarball),
-            ])
+            .write_all(&first_message)
             .await
             .context("tell the eval worker how to fetch inputs")?;
         worker.wait_for_nix_setup().await?;
@@ -363,6 +373,7 @@ impl EvalWorker {
             downloads,
             last_stderr_lines,
             stderr_forward_task,
+            derivation_folder: None,
         })
     }
 
@@ -419,6 +430,12 @@ impl EvalWorker {
 
     pub(super) fn is_fresh(&self) -> bool {
         !self.served
+    }
+
+    pub(super) fn folder_is_too_old(&self) -> bool {
+        self.derivation_folder
+            .as_ref()
+            .is_some_and(|folder| folder.is_too_old())
     }
 
     async fn send(&mut self, req: &EvalRequest) -> Result<()> {
@@ -542,6 +559,9 @@ impl EvalWorker {
         dependencies: &dyn EvalDependencies,
         extract: impl FnOnce(EvalResponse) -> std::result::Result<T, Box<EvalResponse>>,
     ) -> Result<T> {
+        if let Some(folder) = &self.derivation_folder {
+            dependencies.share_folder(folder);
+        }
         let exchanged = async {
             self.send(&req).await?;
             self.recv(dependencies).await
@@ -808,6 +828,7 @@ impl std::fmt::Debug for EvalWorker {
 mod tests {
     use tokio::io::AsyncBufReadExt as _;
 
+    use super::super::derivation_folder::new_folder_directories;
     use super::*;
     use crate::ipc::{decode_request, encode_response, placeholder_repo_eval_target};
 
@@ -829,6 +850,45 @@ mod tests {
         async fn fetch_input(&self, _request: String) -> Result<String, String> {
             unreachable!()
         }
+
+        fn share_folder(&self, _folder: &Arc<PendingDerivationFolder>) {}
+    }
+
+    #[derive(Default)]
+    struct SharedFolderList(Mutex<Vec<Arc<PendingDerivationFolder>>>);
+
+    #[async_trait::async_trait]
+    impl EvalDependencies for SharedFolderList {
+        async fn build_imports(&self, _derived_paths: Vec<String>) -> Result<(), String> {
+            unreachable!()
+        }
+
+        async fn fetch_input(&self, _request: String) -> Result<String, String> {
+            unreachable!()
+        }
+
+        fn share_folder(&self, folder: &Arc<PendingDerivationFolder>) {
+            lock(&self.0).push(Arc::clone(folder));
+        }
+    }
+
+    #[tokio::test]
+    async fn eval_keeps_folder_after_process_ends() {
+        let folder = PendingDerivationFolder::create_locked(&new_folder_directories()).unwrap();
+        let path = folder.path().to_owned();
+        let mut worker = worker_running("head -c 1 >/dev/null; kill -9 $$");
+        worker.derivation_folder = Some(Arc::new(folder));
+        let evaluation = SharedFolderList::default();
+
+        worker
+            .plan(placeholder_repo_eval_target(), vec![], &evaluation)
+            .await
+            .expect_err("the evaluator is gone");
+        drop(worker);
+        assert!(path.exists());
+
+        drop(evaluation);
+        assert!(!path.exists());
     }
 
     fn worker_running(script: &str) -> EvalWorker {
@@ -939,6 +999,8 @@ mod tests {
             lock(&self.inputs).push(request);
             Ok(r#"{"storePath":"/nix/store/aaaa-source"}"#.into())
         }
+
+        fn share_folder(&self, _folder: &Arc<PendingDerivationFolder>) {}
     }
 
     fn asking_worker(

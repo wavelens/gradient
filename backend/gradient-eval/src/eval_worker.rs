@@ -100,15 +100,21 @@ pub fn run_eval_worker(
     stdout.write_all(&[EVAL_IPC_VERSION])?;
     stdout.flush()?;
     let mut setup = [0u8; 2];
-    std::io::stdin().read_exact(&mut setup)?;
+    let mut stdin = std::io::stdin();
+    stdin.read_exact(&mut setup)?;
     let fetch_through_parent = setup[0] == 1;
     let eval_mode = match setup[1] {
         1 => EvalMode::FetchUnlockedTarball,
         _ => EvalMode::PureEvalOn,
     };
+    let derivation_directory = read_frame(&mut stdin)?
+        .map(String::from_utf8)
+        .transpose()
+        .map_err(std::io::Error::other)?
+        .filter(|directory| !directory.is_empty());
 
     let pipe = Arc::new(ParentPipe::new(
-        std::io::stdin(),
+        stdin,
         Frames::new(stdout, nix_bindings::EvalStats::default()),
     ));
     let fetch_hook = fetch_through_parent.then(|| fetch_through(Arc::clone(&pipe)));
@@ -117,6 +123,7 @@ pub fn run_eval_worker(
         Some(realise_through(Arc::clone(&pipe))),
         fetch_hook,
         nix_computed_flake_lock_check,
+        derivation_directory.as_deref(),
     ) {
         Ok(evaluator) => evaluator,
         Err(e) => {
@@ -680,7 +687,7 @@ mod tests {
             repository: format!("path:{flake}"),
             ..crate::ipc::placeholder_repo_eval_target()
         };
-        let evaluator = NixEvaluator::new(EvalMode::PureEvalOn, None, None, None).unwrap();
+        let evaluator = NixEvaluator::new(EvalMode::PureEvalOn, None, None, None, None).unwrap();
         let fingerprint = evaluator
             .fingerprint(&eval_target.repository, &[])
             .unwrap()

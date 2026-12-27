@@ -68,6 +68,7 @@ mod tests {
             None,
             None,
             Some(super::check_flake_lock_with_allowlist),
+            None,
         )
         .unwrap();
 

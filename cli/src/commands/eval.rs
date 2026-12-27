@@ -111,6 +111,7 @@ async fn evaluate(
         fetch_through_parent: false,
         request_timeout: None,
         daemon_socket_path: None,
+        drv_in_ram: false,
     });
 
     let out = Output::new(false);

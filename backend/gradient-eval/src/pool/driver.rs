@@ -41,6 +41,7 @@ pub async fn run_eval_driver(
         },
         live,
         Arc::default(),
+        None,
     )
     .await
     .context("spawn eval worker for driver")?;

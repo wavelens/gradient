@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tracing::{debug, trace, warn};
 
+use super::derivation_folder::{PendingDerivationFolder, new_folder_directories};
 use super::live_thunks::LiveThunks;
 use super::lock;
 use super::memory::{MemoryGuard, REAP_COOLDOWN, REAPER_INTERVAL, pressured, rss_of_pid, victim};
@@ -43,6 +44,7 @@ pub(super) struct EvalWorkerPool {
     under_pressure: Arc<AtomicBool>,
     in_use: Arc<AtomicUsize>,
     thunks: Arc<LiveThunks>,
+    new_evaluator_folder: Option<Mutex<Weak<PendingDerivationFolder>>>,
 }
 
 impl EvalWorkerPool {
@@ -52,6 +54,7 @@ impl EvalWorkerPool {
         guard: MemoryGuard,
         spawn: SpawnConfig,
         thunks: Arc<LiveThunks>,
+        drv_in_ram: bool,
     ) -> Self {
         let max = workers.max(1);
         Self {
@@ -66,6 +69,7 @@ impl EvalWorkerPool {
             under_pressure: Arc::new(AtomicBool::new(false)),
             in_use: Arc::new(AtomicUsize::new(0)),
             thunks,
+            new_evaluator_folder: drv_in_ram.then(Mutex::default),
         }
     }
 
@@ -127,6 +131,7 @@ impl EvalWorkerPool {
                         &self.spawn,
                         Arc::clone(&self.live),
                         Arc::clone(&self.thunks),
+                        self.pending_evaluator_folder()?,
                     )
                     .await
                     .context(EvalWorkerCrash("spawn fresh eval worker".into()))?;
@@ -143,6 +148,21 @@ impl EvalWorkerPool {
             _in_use: in_use,
             _permit: permit,
         })
+    }
+
+    pub(super) fn pending_evaluator_folder(&self) -> Result<Option<Arc<PendingDerivationFolder>>> {
+        let Some(current) = &self.new_evaluator_folder else {
+            return Ok(None);
+        };
+        let mut current = lock(current);
+        if let Some(folder) = current.upgrade().filter(|folder| !folder.is_too_old()) {
+            return Ok(Some(folder));
+        }
+        let folder = Arc::new(PendingDerivationFolder::create_locked(
+            &new_folder_directories(),
+        )?);
+        *current = Arc::downgrade(&folder);
+        Ok(Some(folder))
     }
 
     async fn wait_for_start(&self) -> EvaluatorInUseGuard {
@@ -285,6 +305,7 @@ impl Drop for PooledEvalWorker {
         let ends = self.shutting_down.load(Ordering::SeqCst)
             || worker.has_failed_import_or_fetch
             || worker.started_at.elapsed() >= MAX_WORKER_AGE
+            || worker.folder_is_too_old()
             || worker.rss_bytes() > self.max_rss;
         match dispose(ends, healthy) {
             Disposition::GracefulShutdown => {
@@ -441,7 +462,57 @@ pub(super) mod tests {
                 request_timeout: None,
             },
             Arc::default(),
+            true,
         )
+    }
+
+    fn expired_folder() -> Arc<PendingDerivationFolder> {
+        let mut folder = PendingDerivationFolder::create_locked(&new_folder_directories()).unwrap();
+        folder.created_at = Instant::now()
+            .checked_sub(Duration::from_secs(10 * 60))
+            .unwrap();
+        Arc::new(folder)
+    }
+
+    #[tokio::test]
+    async fn processes_started_within_ten_minutes_share_folder() {
+        let pool = pool(2, MemoryGuard::None);
+        let first = pool.pending_evaluator_folder().unwrap().unwrap();
+        let second = pool.pending_evaluator_folder().unwrap().unwrap();
+        assert!(Arc::ptr_eq(&first, &second));
+
+        let path = first.path().to_owned();
+        drop((first, second));
+        assert!(!path.exists());
+        assert!(
+            pool.pending_evaluator_folder()
+                .unwrap()
+                .unwrap()
+                .path()
+                .exists()
+        );
+    }
+
+    #[tokio::test]
+    async fn expired_folder_worker_not_reused() {
+        let pool = pool(1, MemoryGuard::None);
+        let expired = expired_folder();
+        *lock(pool.new_evaluator_folder.as_ref().unwrap()) = Arc::downgrade(&expired);
+        let mut old = fake_worker();
+        old.derivation_folder = Some(Arc::clone(&expired));
+        pool.push_for_test(old);
+
+        let next = pool.pending_evaluator_folder().unwrap().unwrap();
+        assert!(!Arc::ptr_eq(&next, &expired));
+        let mut new = fake_worker();
+        new.derivation_folder = Some(next);
+
+        drop(pool.acquire().await.expect("acquire"));
+        assert_eq!(pool.idle_count(), 0);
+
+        pool.push_for_test(new);
+        drop(pool.acquire().await.expect("acquire"));
+        assert_eq!(pool.idle_count(), 1);
     }
 
     #[test]

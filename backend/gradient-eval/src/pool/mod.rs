@@ -5,6 +5,7 @@
  */
 
 pub mod dependencies;
+mod derivation_folder;
 pub mod download;
 mod driver;
 pub mod fan_out;
@@ -31,6 +32,7 @@ use self::transport::{EvalErrorResponse, Listing, SpawnConfig};
 use self::workers::{EvalWorkerPool, PooledEvalWorker};
 
 pub use self::dependencies::{EvalDependencies, RefuseDependencies};
+pub use self::derivation_folder::PendingDerivationFolder;
 pub use self::download::{DownloadSink, forward_nix_log};
 pub use self::driver::run_eval_driver;
 pub use self::fan_out::{CallStats, Discovery, FoundItems};
@@ -54,6 +56,7 @@ pub struct EvalPoolConfig {
     pub fetch_through_parent: bool,
     pub request_timeout: Option<Duration>,
     pub daemon_socket_path: Option<String>,
+    pub drv_in_ram: bool,
 }
 
 #[derive(Debug)]
@@ -64,6 +67,9 @@ pub struct EvalPool {
 
 impl EvalPool {
     pub fn new(config: EvalPoolConfig) -> Arc<Self> {
+        if config.drv_in_ram {
+            derivation_folder::remove_unused_folders();
+        }
         let thunks = Arc::new(LiveThunks::default());
         let workers = Arc::new(EvalWorkerPool::new(
             config.workers,
@@ -80,6 +86,7 @@ impl EvalPool {
                 request_timeout: config.request_timeout,
             },
             thunks,
+            config.drv_in_ram,
         ));
         if tokio::runtime::Handle::try_current().is_ok() {
             let guard = config.memory;
@@ -495,7 +502,15 @@ mod tests {
             fetch_through_parent: false,
             request_timeout: None,
             daemon_socket_path: None,
+            drv_in_ram: false,
         })
+    }
+
+    #[tokio::test]
+    async fn no_folder_when_drv_in_ram_false() {
+        let folder = pool(1).workers.pending_evaluator_folder().unwrap();
+
+        assert!(folder.is_none());
     }
 
     fn listed(attrs: &[&str], deferred: Vec<DiscoveryShard>) -> EvalResponse {

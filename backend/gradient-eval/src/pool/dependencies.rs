@@ -4,13 +4,19 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+use std::sync::Arc;
+
 use async_trait::async_trait;
+
+use super::derivation_folder::PendingDerivationFolder;
 
 #[async_trait]
 pub trait EvalDependencies: Send + Sync {
     async fn build_imports(&self, derived_paths: Vec<String>) -> Result<(), String>;
 
     async fn fetch_input(&self, request: String) -> Result<String, String>;
+
+    fn share_folder(&self, folder: &Arc<PendingDerivationFolder>);
 }
 
 pub struct RefuseDependencies(pub &'static str);
@@ -30,6 +36,8 @@ impl EvalDependencies for RefuseDependencies {
             self.0
         ))
     }
+
+    fn share_folder(&self, _folder: &Arc<PendingDerivationFolder>) {}
 }
 
 #[cfg(test)]

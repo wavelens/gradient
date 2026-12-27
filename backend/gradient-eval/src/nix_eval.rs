@@ -115,6 +115,7 @@ impl NixEvaluator {
         realise_hook: Option<RealiseHook>,
         fetch_hook: Option<FetchHook>,
         nix_computed_flake_lock_check: Option<FlakeLockCheckFn>,
+        derivation_directory: Option<&str>,
     ) -> Result<Self> {
         ensure_store_writable();
         let ctx = Arc::new(Context::new().context("nix context init")?);
@@ -136,6 +137,9 @@ impl NixEvaluator {
                     EvalMode::FetchUnlockedTarball => "false",
                 },
             )?;
+        if let Some(directory) = derivation_directory {
+            builder = builder.set_setting("derivation-directory", directory)?;
+        }
         if let Some(hook) = realise_hook {
             builder = builder.set_realise_hook(hook)?;
         }
@@ -330,7 +334,7 @@ pub(crate) mod tests {
     #[test]
     fn flake_ref_to_string_renders_locked_git_scp_like_and_remote_mercurial_urls_with_scheme_from_allowed_remote_scheme_list_for_restrict_eval_allowed_uris()
      {
-        let ev = NixEvaluator::new(EvalMode::PureEvalOn, None, None, None).unwrap();
+        let ev = NixEvaluator::new(EvalMode::PureEvalOn, None, None, None, None).unwrap();
         let exported = serde_json::json!({
             "lockFile": { "nodes": {
                 "root": { "inputs": { "scp": "scp", "hgs": "hgs", "hgssh": "hgssh" } },
@@ -375,6 +379,51 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn writes_drv_to_directory_not_store() {
+        let flake = tempfile::tempdir().unwrap();
+        std::fs::write(
+            flake.path().join("flake.nix"),
+            format!(
+                r#"{{
+                  outputs = _: let
+                    drv = name: derivation {{ inherit name; system = "x86_64-linux"; builder = "/bin/sh"; seed = "{}"; }};
+                  in {{
+                    packages.own = drv "own";
+                    apps.own = {{ type = "app"; program = builtins.replaceStrings [ builtins.storeDir ] [ "/nix/store" ] "${{drv "program"}}/bin/x"; meta.gradient.cpus = 1; }};
+                  }};
+                }}"#,
+                flake.path().display()
+            ),
+        )
+        .unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let evaluator = NixEvaluator::new(
+            EvalMode::PureEvalOn,
+            None,
+            None,
+            None,
+            directory.path().to_str(),
+        )
+        .unwrap();
+        let store = evaluator
+            .state
+            .eval_from_string("builtins.storeDir", "/")
+            .unwrap()
+            .as_string()
+            .unwrap();
+        let walker = evaluator
+            .walker(&format!("path:{}", flake.path().display()), &[])
+            .unwrap();
+
+        for attr in ["packages.own", "apps.own"] {
+            let drv_path = walker.resolve(attr, None).unwrap().drv_path;
+            let is_in_store = std::path::Path::new(&store).join(&drv_path).exists();
+            let is_in_directory = directory.path().join(&drv_path).exists();
+            assert_eq!((is_in_store, is_in_directory), (false, true), "{drv_path}");
+        }
+    }
+
+    #[test]
     fn evaluator_with_fetch_hook_refuses_host_files_before_nix_hashes_them() {
         let dir = std::env::temp_dir().join(format!("gradient-eval-host-{}", std::process::id()));
         let flake = dir.join("flake");
@@ -397,7 +446,8 @@ pub(crate) mod tests {
         let stored_flake = nix_output(&["store", "add-path", "--name", "source"], &flake);
         std::fs::remove_dir_all(&flake).unwrap();
         let hook: FetchHook = Box::new(|_| Err("The fetch hook received a request.".to_owned()));
-        let evaluator = NixEvaluator::new(EvalMode::PureEvalOn, None, Some(hook), None).unwrap();
+        let evaluator =
+            NixEvaluator::new(EvalMode::PureEvalOn, None, Some(hook), None, None).unwrap();
 
         let root = evaluator
             .walker(&format!("path:{stored_flake}"), &[])
@@ -455,7 +505,7 @@ pub(crate) mod tests {
             ),
         )
         .unwrap();
-        let evaluator = NixEvaluator::new(EvalMode::PureEvalOn, None, None, None).unwrap();
+        let evaluator = NixEvaluator::new(EvalMode::PureEvalOn, None, None, None, None).unwrap();
 
         let walker = evaluator
             .walker(&format!("path:{}?dir=nix", flake.display()), &[])
@@ -498,12 +548,13 @@ pub(crate) mod tests {
             .unwrap();
         };
         let flake_ref = format!("path:{}", flake.display());
-        let unchecked = NixEvaluator::new(EvalMode::PureEvalOn, None, None, None).unwrap();
+        let unchecked = NixEvaluator::new(EvalMode::PureEvalOn, None, None, None, None).unwrap();
         let checked = NixEvaluator::new(
             EvalMode::PureEvalOn,
             None,
             None,
             Some(refuse_absolute_path_nodes),
+            None,
         )
         .unwrap();
 
@@ -615,7 +666,8 @@ pub(crate) mod tests {
             attrs["lastModified"] = 1.into();
             Ok(serde_json::json!({ "storePath": path, "attrs": attrs }).to_string())
         });
-        let evaluator = NixEvaluator::new(EvalMode::PureEvalOn, None, Some(hook), None).unwrap();
+        let evaluator =
+            NixEvaluator::new(EvalMode::PureEvalOn, None, Some(hook), None, None).unwrap();
 
         let computed =
             evaluator.compute_flake_lock(&format!("path:{flake}"), &[], &["updated".to_owned()]);
@@ -630,7 +682,7 @@ pub(crate) mod tests {
 
     #[test]
     fn an_exec_app_setting_with_a_store_path_is_refused_by_name() {
-        let evaluator = NixEvaluator::new(EvalMode::PureEvalOn, None, None, None).unwrap();
+        let evaluator = NixEvaluator::new(EvalMode::PureEvalOn, None, None, None, None).unwrap();
         let read_app = |config: &str| {
             let app = format!(
                 r#"({}) {{ program = "/bin/check"; meta.gradient = {{ cpus = 2; env.CONFIG = {config}; }}; }}"#,
@@ -667,7 +719,7 @@ pub(crate) mod tests {
             r#"{ inputs.s = { url = "path:./sub"; flake = false; }; outputs = { s, ... }: { }; }"#,
         )
         .unwrap();
-        let evaluator = NixEvaluator::new(EvalMode::PureEvalOn, None, None, None).unwrap();
+        let evaluator = NixEvaluator::new(EvalMode::PureEvalOn, None, None, None, None).unwrap();
 
         let lock = evaluator
             .lock_flake_with_overrides_and_run_flake_lock_allowlist_check(

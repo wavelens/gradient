@@ -8,7 +8,9 @@ use anyhow::{Context, Result};
 use async_trait::async_trait;
 use gradient_derivation::{Derivation, parse_drv};
 use gradient_eval::ipc::{DiscoveryShard, ResolvedItem};
-use gradient_eval::pool::{CallStats, EvalPool, EvalPoolConfig, LiveThunks, MemoryGuard};
+use gradient_eval::pool::{
+    CallStats, EvalPool, EvalPoolConfig, LiveThunks, MemoryGuard, PendingDerivationFolder,
+};
 use gradient_sources::{
     AttrError, DerivationResolver, EvalDependencies, FlakeDiscovery, FlakeEvalTarget,
     FoundDerivations, Resolved, ResolvedDerivation, ShardSpec,
@@ -44,6 +46,8 @@ impl gradient_eval::pool::EvalDependencies for SourceDependencies<'_> {
     async fn fetch_input(&self, request: String) -> Result<String, String> {
         self.0.fetch_input(request).await
     }
+
+    fn share_folder(&self, _folder: &Arc<PendingDerivationFolder>) {}
 }
 
 fn eval_target_to_flake_eval_target(
@@ -147,6 +151,7 @@ impl WorkerPoolResolver {
             fetch_through_parent: true,
             request_timeout,
             daemon_socket_path: None,
+            drv_in_ram: false,
         };
         Self::from_config(config)
     }
