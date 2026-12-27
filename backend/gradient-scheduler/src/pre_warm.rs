@@ -58,7 +58,7 @@ pub(crate) fn pre_warm_counts(
     let mut exec_workers: Vec<(&WorkerInfo, WorkerCaps)> = workers
         .iter()
         .map(|worker| (worker, caps_of(worker)))
-        .filter(|(_, caps)| caps.exec.is_some())
+        .filter(|(_, caps)| caps.exec.is_some() && !caps.manages_workers)
         .collect();
     exec_workers.sort_by(|(a, _), (b, _)| a.id.cmp(&b.id));
 

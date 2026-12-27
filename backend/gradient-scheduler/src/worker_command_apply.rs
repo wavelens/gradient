@@ -15,14 +15,15 @@ use gradient_db::cross_instance_worker_commands::{
     list_open_access_recheck_requests, load_drained_worker_ids,
 };
 use gradient_db::notifications::{NotifyChannel, notify_channel};
+use gradient_db::proxy_added_workers;
 use gradient_db::scheduling::assignment_record::exec_job_of_key;
-use gradient_pool::session_port::SessionSignal;
 use gradient_util::supervision::{Pass, PassError};
 use tokio::sync::Notify;
 use tracing::{info, warn};
 
 use crate::Scheduler;
 use crate::actor::SchedulerMsg;
+use crate::drained_workers::contains_worker_or_proxy;
 
 const APPLY_PERIOD: Duration = Duration::from_secs(5);
 
@@ -64,6 +65,8 @@ impl Scheduler {
             self.apply_stop_after_phase_requests().await,
             self.apply_keep_vm_running_requests().await,
             self.apply_access_recheck_requests().await,
+            self.remove_inactive_proxy_workers().await,
+            self.requeue_jobs_for_removed_workers().await,
             self.sync_worker_drain_state().await,
         ];
         results.into_iter().collect()
@@ -156,18 +159,102 @@ impl Scheduler {
         outcome
     }
 
+    async fn remove_inactive_proxy_workers(&self) -> anyhow::Result<()> {
+        let removed = proxy_added_workers::remove_inactive_proxy_workers(
+            &self.db.worker_db,
+            gradient_types::now(),
+        )
+        .await?;
+        self.remove_worker_missing_from_proxy(removed).await
+    }
+
+    pub(crate) async fn remove_worker_missing_from_proxy(
+        &self,
+        workers: Vec<String>,
+    ) -> anyhow::Result<()> {
+        let mut outcome = Ok(true);
+        for worker in workers {
+            outcome = outcome.and(self.remove_worker_if_not_proxy_added(&worker).await);
+        }
+        outcome.map(drop)
+    }
+
+    pub async fn remove_worker_if_not_proxy_added(&self, worker: &str) -> anyhow::Result<bool> {
+        if self.is_proxy_added_worker(worker).await? {
+            return Ok(false);
+        }
+        self.remove_worker(worker).await?;
+        Ok(true)
+    }
+
+    async fn is_proxy_added_worker(&self, worker_id: &str) -> anyhow::Result<bool> {
+        let added =
+            proxy_added_workers::find_added_worker_by_id(&self.db.worker_db, worker_id).await?;
+        Ok(added.is_some())
+    }
+
+    async fn requeue_jobs_for_removed_workers(&self) -> anyhow::Result<()> {
+        let workers: Vec<String> = self
+            .call(|reply| SchedulerMsg::GetWorkersToCheck { reply })
+            .await?
+            .into_iter()
+            .collect();
+        let removed =
+            proxy_added_workers::find_removed_proxy_workers(&self.db.worker_db, &workers).await?;
+        let mut outcome = Ok(());
+        for worker in removed {
+            outcome = outcome.and(
+                self.requeue_local_worker_jobs_unless_proxy_added(&worker)
+                    .await,
+            );
+        }
+        outcome
+    }
+
+    async fn requeue_local_worker_jobs_unless_proxy_added(
+        &self,
+        worker: &str,
+    ) -> anyhow::Result<()> {
+        if self.is_proxy_added_worker(worker).await? {
+            return Ok(());
+        }
+        self.cast(SchedulerMsg::Reauth {
+            worker: worker.to_owned(),
+        })
+        .await?;
+        self.remove_local_worker_and_requeue(worker).await
+    }
+
     pub(crate) async fn sync_worker_drain_state(&self) -> anyhow::Result<()> {
         let _refresh = self.drained_workers.refresh_lock.lock().await;
         let wanted = load_drained_worker_ids(&self.db.worker_db).await?;
-        let previous = self.drained_workers.replace_all(wanted.clone());
-        for worker in wanted.difference(&previous) {
-            if let Some(port) = self.worker_port(worker).await {
-                self.mark_worker_draining(worker).await;
-                port.signal(SessionSignal::Draining);
+        self.drained_workers.replace_all(wanted.clone());
+        let connected = self
+            .call(|reply| SchedulerMsg::GetConnectedWorkers { reply })
+            .await?;
+        let mut no_longer_drained = Vec::new();
+        for worker in connected {
+            let drained = contains_worker_or_proxy(
+                &wanted,
+                &worker.worker_id,
+                worker.proxy_worker_id.as_deref(),
+            );
+            match (worker.admin_stop_requested, drained) {
+                (false, true) => {
+                    self.mark_connected_worker_draining_by_admin(&worker.worker_id)
+                        .await;
+                }
+                (true, false) => no_longer_drained.push(worker.worker_id),
+                _ => {}
             }
         }
-        for worker in previous.difference(&wanted) {
-            self.clear_worker_draining(worker).await;
+        let removed =
+            proxy_added_workers::find_removed_proxy_workers(&self.db.worker_db, &no_longer_drained)
+                .await?;
+        for worker in no_longer_drained {
+            if !removed.contains(&worker) {
+                self.clear_worker_draining(&worker).await;
+            }
         }
         Ok(())
     }

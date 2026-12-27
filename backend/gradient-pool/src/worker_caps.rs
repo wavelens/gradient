@@ -93,16 +93,19 @@ pub struct WorkerCaps {
     pub exec: Option<ExecInventory>,
     pub allowed_jobs: crate::AllowedJobs,
     pub protocol_version: u16,
+    pub proxy_worker_id: Option<String>,
+    pub manages_workers: bool,
     pub running_build_phases: Vec<crate::estimate::BuildResourceTimeline>,
 }
 
 impl WorkerCaps {
     pub fn takes_jobs_of(&self, kind: &JobKind) -> bool {
-        match kind {
-            JobKind::Flake => self.capabilities.eval || self.capabilities.network,
-            JobKind::Build => self.capabilities.build,
-            JobKind::Exec => self.capabilities.exec,
-        }
+        !self.manages_workers
+            && match kind {
+                JobKind::Flake => self.capabilities.eval || self.capabilities.network,
+                JobKind::Build => self.capabilities.build,
+                JobKind::Exec => self.capabilities.exec,
+            }
     }
 
     pub(crate) fn runs_architecture(&self, architecture: &str) -> bool {

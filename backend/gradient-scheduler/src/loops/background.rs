@@ -398,7 +398,7 @@ impl Pass for WorkerSample {
 
 pub(crate) async fn worker_sample_pass(scheduler: &Scheduler) -> anyhow::Result<()> {
     let workers = scheduler.board_workers().await?;
-    for info in &workers {
+    for info in workers.iter().filter(|worker| !worker.manages_workers) {
         crate::worker_lifecycle::record_worker_sample(&scheduler.db.worker_db, info).await;
     }
     let (workers, pending, active) = scheduler.metrics_snapshot().await?;

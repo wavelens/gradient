@@ -963,6 +963,7 @@ fn the_closure_statement_binds_no_derivation_the_worker_already_holds() {
                 ConnectionFacts {
                     reclaims_jobs: false,
                     protocol_version: *gradient_wire::PROTO_VERSIONS.end(),
+                    ..Default::default()
                 },
                 assignment_tx,
             )

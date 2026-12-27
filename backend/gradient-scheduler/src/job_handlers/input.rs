@@ -12,7 +12,7 @@ use gradient_db::projects::load_project_allowed_hosts_and_repos;
 use gradient_db::unapproved_fork_store_paths::insert_missing_evaluation_paths;
 use gradient_entity::evaluation::EvaluationStatus;
 use gradient_pool::session_port::SessionSignal;
-use gradient_pool::{InputRequest, WorkerCaps, WorkerInfo, WorkerJob};
+use gradient_pool::{AllowedJobs, InputRequest, WorkerCaps, WorkerInfo, WorkerJob};
 use gradient_sources::SourceError;
 use gradient_types::flake_url::repository_url_is_allowed;
 use gradient_types::https_git_url_host::https_host_from_repository_url;
@@ -30,6 +30,7 @@ use crate::input_waits::{
     UnassignedFetch,
 };
 use crate::jobs::PendingJob;
+use crate::vm_kinds_to_workers::runnable_workers;
 use crate::waiting_state::announce_worker_gap;
 
 impl Scheduler {
@@ -237,7 +238,11 @@ impl Scheduler {
     ) {
         self.release_input_fetch(worker_id, fetch_id).await;
         if let InputOutcome::Unplaced { message } = &outcome {
-            if self.input_waits.unplace(worker_id, fetch_id).is_some() {
+            if self
+                .input_waits
+                .unplace(worker_id, fetch_id, None)
+                .is_some()
+            {
                 debug!(%worker_id, %fetch_id, %message, "input fetch unplaced; trying another worker");
                 self.dispatch_input_fetches().await;
             }
@@ -420,10 +425,12 @@ impl Scheduler {
                 Duration::from_secs(seconds),
                 now,
             );
-        for (request, waiters) in expired {
-            let message =
-                format!("No worker accepted the fetch of input {request} within {seconds} seconds");
-            self.answer_inputs(waiters, InputOutcome::Failed { message })
+        for wait in expired {
+            let request = wait.request;
+            let message = wait.last_failure_message.unwrap_or_else(|| {
+                format!("No worker accepted the fetch of input {request} within {seconds} seconds")
+            });
+            self.answer_inputs(wait.waiters, InputOutcome::Failed { message })
                 .await;
         }
     }
@@ -465,7 +472,10 @@ impl Scheduler {
         fetch_id: &str,
         message: String,
     ) {
-        let Some(fetch_key) = self.input_waits.unplace(worker_id, fetch_id) else {
+        let Some(fetch_key) = self
+            .input_waits
+            .unplace(worker_id, fetch_id, Some(message.clone()))
+        else {
             return;
         };
         let workers = match self.board_workers().await {
@@ -480,7 +490,11 @@ impl Scheduler {
             .unassigned()
             .into_iter()
             .find(|fetch| fetch.fetch_key == fetch_key)
-            .is_some_and(|fetch| !workers.iter().any(|w| can_ever_fetch(w, &fetch)));
+            .is_some_and(|fetch| {
+                !runnable_workers(&workers)
+                    .iter()
+                    .any(|w| can_ever_fetch(w, &fetch))
+            });
         if !nobody_left {
             self.dispatch_input_fetches().await;
             return;
@@ -512,8 +526,9 @@ impl Scheduler {
                 .await
             {
                 debug!(fetch_key = %fetch.fetch_key, "no connected worker can fetch the input yet");
-                if !workers.iter().any(|w| can_ever_fetch(w, &fetch)) {
-                    self.announce_missing_fetch_worker(&fetch, workers.len())
+                let runnable = runnable_workers(&workers);
+                if !runnable.iter().any(|w| can_ever_fetch(w, &fetch)) {
+                    self.announce_missing_fetch_worker(&fetch, runnable.len())
                         .await;
                 }
             }
@@ -526,10 +541,15 @@ impl Scheduler {
         workers: &mut [WorkerInfo],
         load: &mut HashMap<String, usize>,
     ) -> bool {
-        for worker in fetch_workers(workers, load, fetch)
-            .into_iter()
-            .filter(|w| self.job_policy.allows(w, WorkerJob::InputFetch))
-        {
+        let mut allowed = fetch_workers(workers, load, fetch);
+        allowed.retain(|id| {
+            workers.iter().any(|w| {
+                w.id == *id
+                    && AllowedJobs::of(id, w.proxy_worker_id.as_deref(), &self.job_policy)
+                        .contains(WorkerJob::InputFetch)
+            })
+        });
+        for worker in allowed {
             let fetch_id = uuid::Uuid::now_v7().to_string();
             let signal = SessionSignal::FetchInput {
                 fetch_id: fetch_id.clone(),
@@ -552,9 +572,11 @@ impl Scheduler {
                 continue;
             }
 
+            let info = workers.iter_mut().find(|w| w.id == worker);
             let assigned = AssignedFetch {
                 fetch_id: fetch_id.clone(),
                 worker: worker.clone(),
+                proxy_worker_id: info.as_ref().and_then(|w| w.proxy_worker_id.clone()),
                 input_fetch_handed_to_worker_at: Instant::now(),
                 bytes_reported: false,
             };
@@ -563,7 +585,7 @@ impl Scheduler {
                 return false;
             }
             *load.entry(worker.clone()).or_default() += 1;
-            if let Some(info) = workers.iter_mut().find(|w| w.id == worker) {
+            if let Some(info) = info {
                 info.assigned_build_count += 1;
             }
             return true;
@@ -667,6 +689,7 @@ fn read_store_path_from_worker_input_response(response: &str) -> Option<String> 
 
 fn can_ever_fetch(worker: &WorkerInfo, fetch: &UnassignedFetch) -> bool {
     !worker.draining
+        && !worker.manages_workers
         && !fetch.excluded.contains(&worker.id)
         && worker.project_access.contains(&fetch.project)
         && (!fetch.needs_pure_eval_off

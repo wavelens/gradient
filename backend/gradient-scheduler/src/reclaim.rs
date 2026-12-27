@@ -214,7 +214,8 @@ impl Scheduler {
         Vec<JobWaitingForNodes>,
         Vec<(DispatchedJobId, Option<String>)>,
     ) {
-        let deadline = self.held_jobs_wait_deadline();
+        let deadline =
+            self.held_jobs_wait_deadline(self.workers.reports(worker_id).reconnect_timeout);
         let mut waiting = HashSet::new();
         let mut keys = Vec::new();
         let mut unknown = Vec::new();

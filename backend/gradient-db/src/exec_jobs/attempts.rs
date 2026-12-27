@@ -16,6 +16,7 @@ use sea_orm::{
 };
 use std::sync::LazyLock;
 
+use crate::scheduling::assignment_record::abandoned_by_proxy_sql;
 use crate::sql::StatusWrite;
 use crate::sql::status::{exec, exec_in};
 
@@ -63,9 +64,12 @@ static LOSSES_IN_A_ROW_SQL: LazyLock<String> = LazyLock::new(|| {
               THEN min(a.message) END AS shared_loss_failure_text \
          FROM exec_job_attempt a \
          WHERE a.exec_job = $1 AND a.end_reason = {lost} \
+         AND NOT EXISTS (SELECT 1 FROM dispatched_job d \
+              WHERE d.id = a.assignment_id AND {removed}) \
          AND a.number > (SELECT j.attempts_before_run FROM exec_job j WHERE j.id = $1) \
          AND a.number > COALESCE((SELECT max(b.number) FROM exec_job_attempt b \
-              WHERE b.exec_job = $1 AND b.end_reason <> {lost}), 0)"
+              WHERE b.exec_job = $1 AND b.end_reason <> {lost}), 0)",
+        removed = abandoned_by_proxy_sql("d"),
     )
 });
 

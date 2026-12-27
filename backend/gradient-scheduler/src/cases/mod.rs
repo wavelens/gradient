@@ -104,6 +104,7 @@ struct Session {
     inbox: UnboundedReceiver<SessionSignal>,
     caps: GradientCapabilities,
     project_access: ProjectAccess,
+    connection_facts: crate::ConnectionFacts,
     last_seen: Arc<AtomicI64>,
     jobs: HashMap<String, SessionJob>,
     sent_ready_jobs: HashMap<JobKind, u32>,

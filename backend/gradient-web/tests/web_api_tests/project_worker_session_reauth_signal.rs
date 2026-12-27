@@ -64,6 +64,7 @@ async fn register_test_project_allowed_worker_and_return_session_signal_receiver
             gradient_scheduler::ConnectionFacts {
                 reclaims_jobs: false,
                 protocol_version: *gradient_wire::PROTO_VERSIONS.end(),
+                ..Default::default()
             },
             tokio::sync::mpsc::unbounded_channel().0,
         )

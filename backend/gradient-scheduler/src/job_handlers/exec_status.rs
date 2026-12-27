@@ -10,7 +10,7 @@ use gradient_db::exec_jobs::run_again::RunRefusal;
 use gradient_db::exec_jobs::{attempts, exec_job_metrics};
 use gradient_db::scheduling::assignment_record::exec_job_of_key;
 use gradient_entity::exec_job_attempt::AttemptEndReason;
-use gradient_graph::{Graph, Transition};
+use gradient_graph::{Graph, OrphanCause, Transition};
 use gradient_types::ids::{ExecJobAttemptId, ExecJobId};
 use gradient_types::{EExecJob, MExecJob};
 use gradient_wire::types::{BuildFailureKind, ExecMetrics};
@@ -22,6 +22,7 @@ use crate::actor::SchedulerMsg;
 use crate::jobs::{PendingExecJob, exec_job_key};
 
 const WORKER_LOST: &str = "the worker running the job was lost";
+const PROXY_REMOVED_WORKER: &str = "the proxy removed the worker running the job";
 const WORKER_REJECTED: &str = "the worker rejected the job";
 
 pub(crate) fn attempt_end_reason(kind: BuildFailureKind, custom_image: bool) -> AttemptEndReason {
@@ -59,7 +60,12 @@ pub(crate) async fn end_attempt(
     Ok(())
 }
 
-pub(crate) async fn lose_open_attempt(db: &DbContext, graph: &Graph, exec_job: ExecJobId) {
+pub(crate) async fn lose_open_attempt(
+    db: &DbContext,
+    graph: &Graph,
+    exec_job: ExecJobId,
+    cause: OrphanCause,
+) {
     let open = match attempts::open_of_job(&db.worker_db, exec_job).await {
         Ok(open) => open,
         Err(e) => {
@@ -70,11 +76,15 @@ pub(crate) async fn lose_open_attempt(db: &DbContext, graph: &Graph, exec_job: E
     let Some(open) = open else {
         return;
     };
+    let message = match cause {
+        OrphanCause::ProxyRemovedWorker => PROXY_REMOVED_WORKER,
+        _ => WORKER_LOST,
+    };
     let ended = graph
         .transition(Transition::ExecAttemptEnded {
             attempt: open.id,
             reason: AttemptEndReason::Lost,
-            message: Some(WORKER_LOST.to_owned()),
+            message: Some(message.to_owned()),
         })
         .await;
     if let Err(e) = ended {

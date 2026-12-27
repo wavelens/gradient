@@ -1462,6 +1462,9 @@ pub(crate) mod tests {
             download_speed_mbps: None,
             zone: None,
             exec: None,
+            proxy_worker_id: None,
+            manages_workers: false,
+            vm_kinds: Vec::new(),
         }
     }
 
@@ -1520,6 +1523,41 @@ pub(crate) mod tests {
         let (own, other) = (ProjectId::now_v7(), ProjectId::now_v7());
         let w = capable_worker(&["aarch64-darwin"], &[], Some(HashSet::from([other])));
         assert!(project_worker_caps(&[w], Some(own)).is_empty());
+    }
+
+    #[test]
+    fn each_vm_kind_counts_as_one_worker_with_the_project_access_of_its_proxy() {
+        let own = ProjectId::now_v7();
+        let vm_kind = gradient_wire::types::VmKind {
+            architectures: vec!["aarch64-linux".into()],
+            system_features: vec!["kvm".into()],
+            capabilities: gradient_wire::types::GradientCapabilities {
+                build: true,
+                eval: true,
+                ..Default::default()
+            },
+            cores: 4,
+            ram_mb: 8192,
+            slots: 2,
+            exec: None,
+        };
+        let mut proxy = WorkerInfo {
+            manages_workers: true,
+            vm_kinds: vec![vm_kind.clone(), vm_kind],
+            ..worker(true, Some(HashSet::from([own])))
+        };
+        let count = |proxy: &WorkerInfo, project| {
+            let workers = crate::vm_kinds_to_workers::runnable_workers(std::slice::from_ref(proxy));
+            (
+                ProjectWorkerCounts::of(&workers, Some(project)),
+                project_worker_caps(&workers, Some(project)).len(),
+            )
+        };
+
+        assert_eq!(count(&proxy, own), (counts(2, 0, 2), 2));
+        assert_eq!(count(&proxy, ProjectId::now_v7()), (counts(0, 0, 0), 0));
+        proxy.draining = true;
+        assert_eq!(count(&proxy, own), (counts(0, 0, 0), 0));
     }
 
     #[test]

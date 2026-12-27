@@ -21,7 +21,7 @@ use gradient_entity::ids::{
     ServerInstanceId, WorkerConnectionId,
 };
 use gradient_entity::worker_connection::{
-    Column as CWorkerConnection, Entity as EWorkerConnection,
+    Column as CWorkerConnection, ConnectionCloseReason, Entity as EWorkerConnection,
 };
 use gradient_types::{
     CDerivationBuild, CDerivationOutput, CEvaluation, CExecJob, CExecJobContinuation,
@@ -409,11 +409,22 @@ pub async fn eval_attempts<C: ConnectionTrait>(
     })
 }
 
+pub(crate) fn abandoned_by_proxy_sql(dispatched_job: &str) -> String {
+    format!(
+        "({dispatched_job}.outcome IS NOT DISTINCT FROM {abandoned} \
+          AND EXISTS (SELECT 1 FROM worker_connection wc \
+            WHERE wc.id = {dispatched_job}.worker_connection AND wc.reason = {removed}))",
+        abandoned = i16::from(DispatchedJobOutcome::Abandoned),
+        removed = i16::from(ConnectionCloseReason::ProxyRemovedWorker),
+    )
+}
+
 fn count_eval_attempts_sql() -> String {
     format!(
-        "SELECT count(*) AS all_attempts, \
+        "SELECT count(*) FILTER (WHERE NOT {removed}) AS all_attempts, \
            count(*) FILTER (WHERE outcome IS DISTINCT FROM {abandoned}) AS without_lost_workers \
          FROM dispatched_job WHERE job_id = $1 AND outcome IS DISTINCT FROM {completed}",
+        removed = abandoned_by_proxy_sql("dispatched_job"),
         abandoned = i16::from(DispatchedJobOutcome::Abandoned),
         completed = i16::from(DispatchedJobOutcome::Completed),
     )
@@ -422,6 +433,26 @@ fn count_eval_attempts_sql() -> String {
 crate::sql_fn! {
     COUNT_EVAL_ATTEMPTS = count_eval_attempts_sql,
         params = [Text("eval:0")];
+
+    SELECT_JOBS_REMOVED_BY_PROXY = || format!(
+        "SELECT job_id FROM (SELECT DISTINCT ON (job_id) job_id, outcome, worker_connection \
+           FROM dispatched_job WHERE job_id = ANY($1::text[]) \
+           ORDER BY job_id, dispatched_at DESC) last_assignment \
+         WHERE {}",
+        abandoned_by_proxy_sql("last_assignment"),
+    ),
+        params = [Texts("build:0", 50)];
+}
+
+pub async fn select_jobs_ended_by_proxy_worker_removal<C: ConnectionTrait>(
+    db: &C,
+    job_keys: &[String],
+) -> Result<HashSet<String>, DbErr> {
+    db.query_all_raw(SELECT_JOBS_REMOVED_BY_PROXY.bind([job_keys.to_vec().into()]))
+        .await?
+        .into_iter()
+        .map(|row| row.try_get("", "job_id"))
+        .collect()
 }
 
 const LOST_DISPATCH_CLOSE_CHUNK: u64 = 1_000;
@@ -564,6 +595,17 @@ where
     C: TransactionTrait<Transaction = DatabaseTransaction>,
 {
     let txn = db.begin().await?;
+    let closed = lock_and_abandon_open_dispatched_jobs(&txn, scope, limit).await?;
+    txn.commit().await?;
+
+    Ok(abandoned_job_ids(closed))
+}
+
+async fn lock_and_abandon_open_dispatched_jobs(
+    txn: &DatabaseTransaction,
+    scope: Expr,
+    limit: Option<u64>,
+) -> Result<Vec<MDispatchedJob>, DbErr> {
     let locked: Vec<DispatchedJobId> = EDispatchedJob::find()
         .select_only()
         .column(CDispatchedJob::Id)
@@ -573,16 +615,15 @@ where
         .limit(limit)
         .lock(LockType::NoKeyUpdate)
         .into_tuple()
-        .all(&txn)
+        .all(txn)
         .await?;
-    let keys = if locked.is_empty() {
-        Vec::new()
-    } else {
-        abandon_open_returning_keys(&txn, id_is_any(&locked).and(scope)).await?
-    };
-    txn.commit().await?;
+    if locked.is_empty() {
+        return Ok(Vec::new());
+    }
 
-    Ok(keys)
+    abandon_open_update(id_is_any(&locked).and(scope))
+        .exec_with_returning(txn)
+        .await
 }
 
 pub async fn abandon_unreported_jobs<C>(
@@ -604,6 +645,34 @@ where
                 r#""dispatched_job"."worker_connection" IS DISTINCT FROM $1"#,
                 [Value::from(connection.into_inner())],
             )),
+        None,
+    )
+    .await
+}
+
+pub async fn abandon_worker_jobs_except_reported<C>(
+    db: &C,
+    worker_id: &str,
+    own: ServerInstanceId,
+    reported: &[DispatchedJobId],
+) -> Result<Vec<String>, DbErr>
+where
+    C: TransactionTrait<Transaction = DatabaseTransaction>,
+{
+    let on_another_running_instance = Expr::cust_with_values(
+        r#"EXISTS (SELECT 1 FROM worker_connection wc WHERE wc.id = "dispatched_job"."worker_connection" AND wc.server_instance <> $1 AND wc.reason IS DISTINCT FROM $2)"#,
+        [
+            Value::from(own.into_inner()),
+            Value::from(i16::from(ConnectionCloseReason::ServerEnded)),
+        ],
+    );
+    abandon_open_locked(
+        db,
+        CDispatchedJob::WorkerId
+            .eq(worker_id)
+            .and(CDispatchedJob::ClusterAttempt.is_null())
+            .and(id_is_any(reported).not())
+            .and(on_another_running_instance.not()),
         None,
     )
     .await
@@ -736,7 +805,11 @@ pub(crate) async fn abandon_open_returning_keys<C: ConnectionTrait>(
 ) -> Result<Vec<String>, DbErr> {
     let closed = abandon_open_update(scope).exec_with_returning(db).await?;
 
-    Ok(closed.into_iter().filter_map(|row| row.job_id).collect())
+    Ok(abandoned_job_ids(closed))
+}
+
+fn abandoned_job_ids(rows: Vec<MDispatchedJob>) -> Vec<String> {
+    rows.into_iter().filter_map(|row| row.job_id).collect()
 }
 
 pub async fn dispatched_job_metric_phases<C: ConnectionTrait>(
@@ -1577,6 +1650,115 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn jobs_of_a_removed_worker_close_except_reported_ones_and_those_of_a_running_instance() {
+        let ids: Vec<DispatchedJobId> = (0..7).map(|_| DispatchedJobId::now_v7()).collect();
+        let [
+            removed,
+            lost,
+            moved,
+            on_other,
+            on_ended,
+            reported,
+            other_worker,
+        ] = ids[..]
+        else {
+            unreachable!()
+        };
+        let mut seed = shape();
+        for id in ids.iter().copied() {
+            let worker = if id == other_worker { "w2" } else { "w1" };
+            seed = seed
+                .evaluation(EvaluationId::now_v7())
+                .eval_assignment()
+                .assignment_option(move |a| {
+                    a.id = id;
+                    a.worker_id = worker.into();
+                    a.job_id = Some(format!("k-{id}"));
+                });
+        }
+        let db = seed.into_database().await;
+        let conn = db.connection();
+        let (own, other) = (ServerInstanceId::now_v7(), ServerInstanceId::now_v7());
+        for (row, instance, reason) in [
+            (removed, own, ConnectionCloseReason::ProxyRemovedWorker),
+            (lost, own, ConnectionCloseReason::Disconnected),
+            (moved, own, ConnectionCloseReason::Moved),
+            (on_other, other, ConnectionCloseReason::Disconnected),
+            (on_ended, other, ConnectionCloseReason::ServerEnded),
+            (reported, own, ConnectionCloseReason::ProxyRemovedWorker),
+            (other_worker, own, ConnectionCloseReason::ProxyRemovedWorker),
+        ] {
+            let sent = connection(&conn, "w1", Some(gradient_types::now()), None).await;
+            db.execute(&format!(
+                "UPDATE worker_connection SET server_instance = '{}', reason = {} WHERE id = '{}'",
+                instance.into_inner(),
+                i16::from(reason),
+                sent.into_inner()
+            ))
+            .await;
+            stamp(&db, row, sent).await;
+        }
+
+        let mut closed = abandon_worker_jobs_except_reported(&conn, "w1", own, &[reported])
+            .await
+            .expect("the close runs");
+
+        let ended_by_removal = select_jobs_ended_by_proxy_worker_removal(&conn, &closed)
+            .await
+            .expect("the lookup runs");
+        db.finish().await;
+        closed.sort();
+        let mut expected = [removed, lost, moved, on_ended].map(|id| format!("k-{id}"));
+        expected.sort();
+        assert_eq!(closed, expected);
+        assert_eq!(
+            ended_by_removal,
+            HashSet::from([format!("k-{removed}")]),
+            "a connection that ended before the removal keeps its reason"
+        );
+    }
+
+    #[tokio::test]
+    async fn only_the_last_assignment_decides_whether_a_removal_ended_a_job() {
+        let evaluation = EvaluationId::now_v7();
+        let key = format!("{EVAL_KEY_PREFIX}{evaluation}");
+        let now = gradient_types::now();
+        let (first, last) = (DispatchedJobId::now_v7(), DispatchedJobId::now_v7());
+        let mut seed = shape().evaluation(evaluation);
+        for (id, minutes_ago) in [(first, 2), (last, 1)] {
+            let job_id = key.clone();
+            seed = seed
+                .eval_assignment()
+                .assignment_option(move |a| {
+                    a.id = id;
+                    a.job_id = Some(job_id);
+                    a.dispatched_at = now - chrono::Duration::minutes(minutes_ago);
+                })
+                .closed(DispatchedJobOutcome::Abandoned, now);
+        }
+        let db = seed.into_database().await;
+        let conn = db.connection();
+        for (row, reason) in [
+            (first, ConnectionCloseReason::ProxyRemovedWorker),
+            (last, ConnectionCloseReason::Disconnected),
+        ] {
+            let sent = connection(&conn, "w1", Some(now), None).await;
+            db.execute(&format!(
+                "UPDATE worker_connection SET reason = {} WHERE id = '{}'",
+                i16::from(reason),
+                sent.into_inner()
+            ))
+            .await;
+            stamp(&db, row, sent).await;
+        }
+
+        let ended_by_removal = select_jobs_ended_by_proxy_worker_removal(&conn, &[key]).await;
+
+        db.finish().await;
+        assert_eq!(ended_by_removal.expect("the lookup runs"), HashSet::new());
+    }
+
+    #[tokio::test]
     async fn claim_on_a_closed_connection_loses() {
         let now = gradient_types::now();
         let evaluation = EvaluationId::now_v7();
@@ -1697,6 +1879,59 @@ mod tests {
         let db = seed.into_database().await;
 
         let counts = eval_attempts(&db.connection(), &key).await;
+
+        db.finish().await;
+        assert_eq!(
+            counts.expect("the count runs"),
+            EvaluationAttemptCounts {
+                all: 2,
+                without_lost_workers: 1,
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn attempts_ended_by_the_removal_of_the_worker_through_its_proxy_do_not_count() {
+        let evaluation = EvaluationId::now_v7();
+        let key = format!("{EVAL_KEY_PREFIX}{evaluation}");
+        let now = gradient_types::now();
+        let ids: Vec<DispatchedJobId> = (0..3).map(|_| DispatchedJobId::now_v7()).collect();
+        let [removed, lost, failed] = ids[..] else {
+            unreachable!()
+        };
+        let mut seed = shape().evaluation(evaluation);
+        for (id, outcome) in [
+            (removed, DispatchedJobOutcome::Abandoned),
+            (lost, DispatchedJobOutcome::Abandoned),
+            (failed, DispatchedJobOutcome::Failed),
+        ] {
+            let job_id = key.clone();
+            seed = seed
+                .eval_assignment()
+                .assignment_option(move |a| {
+                    a.id = id;
+                    a.job_id = Some(job_id);
+                })
+                .closed(outcome, now);
+        }
+        let db = seed.into_database().await;
+        let conn = db.connection();
+        for (row, reason) in [
+            (removed, ConnectionCloseReason::ProxyRemovedWorker),
+            (lost, ConnectionCloseReason::Disconnected),
+            (failed, ConnectionCloseReason::ProxyRemovedWorker),
+        ] {
+            let sent = connection(&conn, "w1", Some(now), None).await;
+            db.execute(&format!(
+                "UPDATE worker_connection SET reason = {} WHERE id = '{}'",
+                i16::from(reason),
+                sent.into_inner()
+            ))
+            .await;
+            stamp(&db, row, sent).await;
+        }
+
+        let counts = eval_attempts(&conn, &key).await;
 
         db.finish().await;
         assert_eq!(

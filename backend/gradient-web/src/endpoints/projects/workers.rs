@@ -668,6 +668,9 @@ mod tests {
             download_speed_mbps: None,
             zone: None,
             exec: None,
+            proxy_worker_id: None,
+            manages_workers: false,
+            vm_kinds: Vec::new(),
         }
     }
 

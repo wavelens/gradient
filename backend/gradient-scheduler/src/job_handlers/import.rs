@@ -216,7 +216,7 @@ impl Scheduler {
             return Ok(Vec::new());
         }
 
-        let workers = self.all_connected_workers().await?;
+        let workers = self.all_job_workers().await?;
         let tasks = EvalTasks::load(&self.db.worker_db, evaluations).await?;
         let checker = BuildabilityChecker::load(&self.db.worker_db, &pending).await?;
         let mut reasons_by_project: HashMap<Option<ProjectId>, HashMap<DerivationBuildId, String>> =

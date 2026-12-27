@@ -9,10 +9,11 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use gradient_pool::ProjectAccess;
 use gradient_util::sync::Mutex;
-use gradient_wire::types::{GradientCapabilities, JobKind};
+use gradient_wire::types::{GradientCapabilities, JobKind, VmKind};
 
 use crate::actor::{WorkerCapabilities, WorkerMetrics};
 
@@ -28,6 +29,8 @@ pub(crate) struct WorkerReports {
     pub metrics: Option<WorkerMetrics>,
     pub authorization: Option<WorkerProjectAccessAndCapabilities>,
     pub parallel_job_limits: HashMap<JobKind, u32>,
+    pub reconnect_timeout: Option<Duration>,
+    pub vm_kinds: Vec<VmKind>,
 }
 
 #[derive(Debug, Default, Clone)]

@@ -2124,9 +2124,26 @@ async fn open_rows(case: &SchedulerCase, keys: &[String]) -> Vec<(String, String
 
 #[tokio::test]
 async fn c31_a_restricted_worker_takes_only_substitutions_its_job_policy_allows() {
+    let case = start_with_trusted_and_other_substitution().await;
+    case.connect(RESTRICTED_WORKER, w_network_build()).await;
+    assert_takes_only_trusted_substitution(&case, RESTRICTED_WORKER).await;
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn a_worker_added_by_a_restricted_proxy_takes_only_substitutions_the_policy_allows() {
+    let case = start_with_trusted_and_other_substitution().await;
+    case.connect_proxy_session(RESTRICTED_WORKER).await;
+    case.connect_added_worker(W1, RESTRICTED_WORKER, w_network_build())
+        .await;
+    assert_takes_only_trusted_substitution(&case, W1).await;
+    case.finish().await;
+}
+
+async fn start_with_trusted_and_other_substitution() -> SchedulerCase {
     let e1 = EvaluationId::now_v7();
     let (trusted, other) = (CacheUpstreamId::now_v7(), CacheUpstreamId::now_v7());
-    let case = SchedulerCase::start_with_job_policy(
+    SchedulerCase::start_with_job_policy(
         shape()
             .passthrough(e1)
             .verified_by(other)
@@ -2158,12 +2175,14 @@ async fn c31_a_restricted_worker_takes_only_substitutions_its_job_policy_allows(
             ),
         Arc::new(TrustedSubstitutionsOnly),
     )
-    .await;
+    .await
+}
+
+async fn assert_takes_only_trusted_substitution(case: &SchedulerCase, restricted: &str) {
     let (a, b) = (case.key(A).await, case.key(B).await);
-    case.connect(RESTRICTED_WORKER, w_network_build()).await;
 
     case.admit_startable_moves().await;
-    let taken = case.request_job(RESTRICTED_WORKER, JobKind::Build).await;
+    let taken = case.request_job(restricted, JobKind::Build).await;
     assert_eq!(
         taken.map(|j| j.job_id().to_owned()),
         Some(b),
@@ -2171,7 +2190,7 @@ async fn c31_a_restricted_worker_takes_only_substitutions_its_job_policy_allows(
     );
     case.check("step 1").await;
 
-    case.idle(RESTRICTED_WORKER, JobKind::Build).await;
+    case.idle(restricted, JobKind::Build).await;
     assert!(case.pending(&a).await, "after 2: pending(build:A)");
     case.check("step 2").await;
 
@@ -2183,7 +2202,6 @@ async fn c31_a_restricted_worker_takes_only_substitutions_its_job_policy_allows(
         "after 3: result.job_id"
     );
     case.check("step 3").await;
-    case.finish().await;
 }
 
 #[tokio::test]

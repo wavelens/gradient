@@ -755,6 +755,7 @@ mod tests {
                 gradient_scheduler::ConnectionFacts {
                     reclaims_jobs: false,
                     protocol_version: *gradient_wire::PROTO_VERSIONS.end(),
+                    ..Default::default()
                 },
                 tokio::sync::mpsc::unbounded_channel().0,
             )

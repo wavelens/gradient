@@ -14,7 +14,7 @@ pub const OLD_WORKER_REQUEST_JOB_TIMEOUT: Duration = Duration::from_secs(25);
 
 use gradient_wire::types::{
     BuildStage, DeviceClass, DeviceRequest, ExecInventory, GradientCapabilities, GuestCapacity,
-    GuestSize, JobKind, ResourceUsageSegment, WorkerDiskSpace,
+    GuestSize, JobKind, ResourceUsageSegment, VmKind, WorkerDiskSpace,
 };
 use gradient_wire::worker_store_path_bloom_filter::WorkerStorePathBloomFilter;
 
@@ -146,6 +146,10 @@ pub struct WorkerShared {
     pub observes_build_ram: bool,
     pub reclaims_jobs: bool,
     pub protocol_version: u16,
+    pub proxy_worker_id: Option<String>,
+    pub manages_workers: bool,
+    pub vm_kinds: Vec<VmKind>,
+    pub admin_stop_requested: bool,
     pub project_access: ProjectAccess,
     pub local_store_bloom_filter: Option<WorkerStorePathBloomFilter>,
     pub sent_drv_bloom_filter: Option<ResettingDrvBloomFilter>,
@@ -341,6 +345,10 @@ impl TypedWorker<Active> {
                 observes_build_ram: false,
                 reclaims_jobs: false,
                 protocol_version: 0,
+                proxy_worker_id: None,
+                manages_workers: false,
+                vm_kinds: Vec::new(),
+                admin_stop_requested: false,
                 project_access,
                 local_store_bloom_filter: None,
                 sent_drv_bloom_filter: None,
@@ -358,6 +366,9 @@ impl TypedWorker<Active> {
     }
 
     pub fn remaining_capacity_at(&self, kind: &JobKind, now: Instant) -> u32 {
+        if self.manages_workers {
+            return 0;
+        }
         if let Some(&limit) = self.job_kind_limits.get(kind) {
             return match kind {
                 JobKind::Build => limit

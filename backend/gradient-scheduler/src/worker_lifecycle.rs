@@ -14,6 +14,7 @@ use sea_orm::{EntityTrait, IntoActiveModel};
 use tracing::{debug, info, warn};
 
 use gradient_types::ids::ProjectId;
+use gradient_wire::Rejection;
 use gradient_wire::types::{BuildStage, GradientCapabilities, JobKind};
 use gradient_wire::worker_store_path_bloom_filter::WorkerStorePathBloomFilter;
 
@@ -26,8 +27,10 @@ use crate::worker_memory::{WorkerProjectAccessAndCapabilities, WorkerReports};
 use gradient_db::cross_instance_worker_commands::{
     delete_drained_worker, insert_drained_worker_if_absent, request_access_recheck,
 };
+use gradient_db::proxy_added_workers::find_added_worker_by_id;
 use gradient_db::scheduling::assignment_record::{
-    abandon_jobs_on_closed_connections, abandon_unreported_jobs, assignment_rows,
+    abandon_jobs_on_closed_connections, abandon_unreported_jobs,
+    abandon_worker_jobs_except_reported, assignment_rows,
 };
 use gradient_db::worker_connection::{
     close_connection_and_hold_jobs, has_open_connection, is_connection_closed,
@@ -35,13 +38,17 @@ use gradient_db::worker_connection::{
 };
 use gradient_entity::ids::{DispatchedJobId, WorkerConnectionId};
 use gradient_entity::worker_connection::ConnectionCloseReason;
+use gradient_graph::OrphanCause;
 use gradient_pool::ProjectAccess;
 use gradient_pool::session_port::{SessionPort, SessionSignal};
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Default)]
 pub struct ConnectionFacts {
     pub reclaims_jobs: bool,
     pub protocol_version: u16,
+    pub worker_reconnect_timeout: Option<Duration>,
+    pub proxy_worker_id: Option<String>,
+    pub manages_workers: bool,
 }
 
 const WORKER_CONNECTION_CLOSE_RETRY_FIRST_DELAY: Duration = Duration::from_secs(1);
@@ -137,7 +144,6 @@ impl Scheduler {
             ProjectAccess::AllProjects => Vec::new(),
             ProjectAccess::OnlyListedProjects(projects) => projects.iter().copied().collect(),
         };
-        let port = Arc::clone(&session);
         let registration = Registration {
             worker: worker_id.to_owned(),
             capabilities,
@@ -146,8 +152,11 @@ impl Scheduler {
             active: Vec::new(),
             reclaims_jobs,
             protocol_version: connection.protocol_version,
-            held_jobs_wait_deadline: self.held_jobs_wait_deadline(),
+            held_jobs_wait_deadline: self
+                .held_jobs_wait_deadline(connection.worker_reconnect_timeout),
             is_new_worker_connection: true,
+            proxy_worker_id: connection.proxy_worker_id.clone(),
+            manages_workers: connection.manages_workers,
             assignment_sender,
         };
         let mut registered = self
@@ -156,23 +165,32 @@ impl Scheduler {
                 WorkerReports::default(),
             )
             .await?;
-        let connection = match self.insert_worker_connection(worker_id, caps_json).await {
-            Ok(connection) => connection,
+        let connection_id = match self
+            .insert_worker_connection(worker_id, caps_json, &connection)
+            .await
+        {
+            Ok(connection_id) => connection_id,
             Err(e) => {
                 self.unregister_worker(worker_id).await;
                 return Err(e);
             }
         };
         self.workers.forget(worker_id);
+        self.workers.update(worker_id, |r| {
+            r.reconnect_timeout = connection.worker_reconnect_timeout;
+        });
         self.pre_warm.forget(worker_id);
-        if self.drained_workers.contains(worker_id) {
-            self.mark_worker_draining(worker_id).await;
-            port.signal(SessionSignal::Draining);
+        if self
+            .drained_workers
+            .contains_worker_or_proxy(worker_id, connection.proxy_worker_id.as_deref())
+        {
+            self.mark_connected_worker_draining_by_admin(worker_id)
+                .await;
         }
         self.requeue_held(std::mem::take(&mut registered.unreclaimed))
             .await;
         if !reclaims_jobs {
-            self.requeue_unreported_dispatches(worker_id, &[], connection)
+            self.requeue_unreported_dispatches(worker_id, &[], connection_id)
                 .await;
         }
         self.db.events.publish(worker::Connected {
@@ -223,7 +241,7 @@ impl Scheduler {
             &self.graph,
             &keys,
             &Default::default(),
-            gradient_graph::OrphanCause::WorkerLost,
+            OrphanCause::WorkerLost,
         )
         .await;
         self.build_kick.kick();
@@ -260,8 +278,11 @@ impl Scheduler {
             active,
             reclaims_jobs: connection.reclaims_jobs,
             protocol_version: connection.protocol_version,
-            held_jobs_wait_deadline: self.held_jobs_wait_deadline(),
+            held_jobs_wait_deadline: self
+                .held_jobs_wait_deadline(connection.worker_reconnect_timeout),
             is_new_worker_connection: false,
+            proxy_worker_id: connection.proxy_worker_id,
+            manages_workers: connection.manages_workers,
             assignment_sender,
         };
         self.send_worker_registration_and_apply_last_reported_state(registration, reports)
@@ -286,8 +307,14 @@ impl Scheduler {
             .collect())
     }
 
-    pub(crate) fn held_jobs_wait_deadline(&self) -> Instant {
-        Instant::now() + Duration::from_secs(self.db.config.proto.assignment_reclaim_grace_secs)
+    pub(crate) fn held_jobs_wait_deadline(&self, reconnect_timeout: Option<Duration>) -> Instant {
+        Instant::now() + self.reconnect_grace(reconnect_timeout)
+    }
+
+    fn reconnect_grace(&self, reconnect_timeout: Option<Duration>) -> Duration {
+        reconnect_timeout.unwrap_or(Duration::from_secs(
+            self.db.config.proto.assignment_reclaim_grace_secs,
+        ))
     }
 
     async fn send_worker_registration_and_apply_last_reported_state(
@@ -314,6 +341,9 @@ impl Scheduler {
         for (kind, limit) in reports.parallel_job_limits {
             self.update_job_limit(worker_id, kind, limit).await;
         }
+        if !reports.vm_kinds.is_empty() {
+            self.set_vm_kinds(worker_id, reports.vm_kinds).await?;
+        }
 
         Ok(registered)
     }
@@ -322,16 +352,29 @@ impl Scheduler {
         &self,
         worker_id: &str,
         capabilities: serde_json::Value,
+        facts: &ConnectionFacts,
     ) -> Result<WorkerConnectionId> {
+        let display_name = match &facts.proxy_worker_id {
+            Some(proxy) => {
+                let added = find_added_worker_by_id(&self.db.worker_db, worker_id)
+                    .await?
+                    .filter(|added| added.proxy_worker_id == *proxy)
+                    .ok_or(Rejection::WorkerDeactivated)?;
+                Some(added.display_name)
+            }
+            None => None,
+        };
         let row = gradient_entity::worker_connection::Model {
             id: WorkerConnectionId::now_v7(),
             worker_id: worker_id.to_owned(),
             connected_at: gradient_types::now(),
             capabilities,
             server_instance: Some(self.db.server_instance_id),
+            proxy_worker_id: facts.proxy_worker_id.clone(),
+            display_name,
             ..Default::default()
         };
-        let grace = Duration::from_secs(self.db.config.proto.assignment_reclaim_grace_secs);
+        let grace = self.reconnect_grace(facts.worker_reconnect_timeout);
         let connection = replace_worker_connection(&self.db.worker_db, row, jobs_held_until(grace))
             .await
             .context("Record the connection of the worker on this server instance.")?;
@@ -346,9 +389,21 @@ impl Scheduler {
         worker_id: &str,
         unapplied_reports: tokio::sync::watch::Receiver<usize>,
     ) {
-        self.worker_unapplied_report_watches
-            .lock()
-            .insert(worker_id.to_owned(), unapplied_reports);
+        let mut watches = self.worker_unapplied_report_watches.lock();
+        watches.retain(|_, watch| watch.has_changed().is_ok());
+        watches.insert(worker_id.to_owned(), unapplied_reports);
+    }
+
+    fn take_unapplied_report_count_receiver_if_zero(
+        &self,
+        worker_id: &str,
+    ) -> Option<tokio::sync::watch::Receiver<usize>> {
+        let mut watches = self.worker_unapplied_report_watches.lock();
+        let watch = watches.get(worker_id)?.clone();
+        if *watch.borrow() == 0 {
+            watches.remove(worker_id);
+        }
+        Some(watch)
     }
 
     async fn hold_worker_jobs_on_disconnect(
@@ -356,18 +411,14 @@ impl Scheduler {
         worker_id: &str,
         connection: Option<WorkerConnectionId>,
         grace: Duration,
+        reason: ConnectionCloseReason,
     ) {
         let Some(connection) = connection else {
             return;
         };
         let held_until = jobs_held_until(grace);
-        if let Err(e) = close_connection_and_hold_jobs(
-            &self.db.worker_db,
-            connection,
-            held_until,
-            ConnectionCloseReason::Disconnected,
-        )
-        .await
+        if let Err(e) =
+            close_connection_and_hold_jobs(&self.db.worker_db, connection, held_until, reason).await
         {
             warn!(error = %e, %worker_id, "Failed to close the worker connection. Retrying in the background.");
             self.db.shutdown.spawn(retry_close_connection(
@@ -375,6 +426,7 @@ impl Scheduler {
                 worker_id.to_owned(),
                 connection,
                 held_until,
+                reason,
             ));
         }
     }
@@ -422,7 +474,7 @@ impl Scheduler {
             &self.graph,
             &requeued,
             &Default::default(),
-            gradient_graph::OrphanCause::AccessRevoked,
+            OrphanCause::AccessRevoked,
         )
         .await;
         self.build_kick.kick();
@@ -564,18 +616,84 @@ impl Scheduler {
     }
 
     pub async fn unregister_worker(&self, worker_id: &str) {
+        self.unregister_and_reassign_input_fetches(
+            worker_id,
+            self.reclaim_grace_of(worker_id),
+            ConnectionCloseReason::Disconnected,
+        )
+        .await;
+        self.requeue_unreclaimed(Instant::now()).await;
+    }
+
+    pub(crate) async fn remove_worker(&self, worker_id: &str) -> Result<()> {
+        self.request_reauth(worker_id).await;
+        self.remove_local_worker_and_requeue(worker_id).await?;
+        delete_drained_worker(&self.db.worker_db, worker_id).await?;
+        self.apply_admin_drain_change().await;
+        Ok(())
+    }
+
+    pub(crate) async fn remove_local_worker_and_requeue(&self, worker_id: &str) -> Result<()> {
+        if self.is_worker_connected(worker_id).await {
+            self.unregister_and_reassign_input_fetches(
+                worker_id,
+                Duration::ZERO,
+                ConnectionCloseReason::ProxyRemovedWorker,
+            )
+            .await;
+        }
+        let worker = worker_id.to_owned();
+        let held = self
+            .call(|reply| SchedulerMsg::TakeUnlisted {
+                worker: worker.clone(),
+                listed: HashSet::new(),
+                reply,
+            })
+            .await?;
+        let held = self.split_held_jobs(held).await;
+        match self.close_worker_jobs_except_reported(worker).await {
+            Ok(closed) => {
+                self.requeue_closed_held(held, closed).await;
+                Ok(())
+            }
+            Err(e) => {
+                self.put_back_in_reclaim_hold(held).await;
+                Err(e)
+            }
+        }
+    }
+
+    async fn close_worker_jobs_except_reported(&self, worker: String) -> Result<HashSet<String>> {
+        let reported = self
+            .call(|reply| SchedulerMsg::ActiveDispatchIdsForEndedWorker {
+                worker: worker.clone(),
+                reply,
+            })
+            .await?;
+        let closed = abandon_worker_jobs_except_reported(
+            &self.db.worker_db,
+            &worker,
+            self.db.server_instance_id,
+            &reported,
+        )
+        .await?;
+        Ok(closed.into_iter().collect())
+    }
+
+    async fn unregister_and_reassign_input_fetches(
+        &self,
+        worker_id: &str,
+        grace: Duration,
+        close_reason: ConnectionCloseReason,
+    ) {
         self.guest_channels.close_worker(worker_id);
-        let grace = self.reclaim_grace_of(worker_id);
+        let reconnect_timeout = self.workers.reports(worker_id).reconnect_timeout;
         let connection = self.worker_connection_ids.lock().remove(worker_id);
-        let unapplied_reports = self
-            .worker_unapplied_report_watches
-            .lock()
-            .remove(worker_id);
+        let unapplied_reports = self.take_unapplied_report_count_receiver_if_zero(worker_id);
         self.workers.forget(worker_id);
         self.pre_warm.forget(worker_id);
-        let disconnect_job_hold_duration = unapplied_reports_hold_duration(Duration::from_secs(
-            self.db.config.proto.assignment_reclaim_grace_secs,
-        ));
+        let disconnect_job_hold_duration =
+            unapplied_reports_hold_duration(self.reconnect_grace(reconnect_timeout));
         let initial_job_hold_duration = if unapplied_reports
             .as_ref()
             .is_some_and(|watch| *watch.borrow() > 0)
@@ -584,8 +702,13 @@ impl Scheduler {
         } else {
             grace
         };
-        self.hold_worker_jobs_on_disconnect(worker_id, connection, initial_job_hold_duration)
-            .await;
+        self.hold_worker_jobs_on_disconnect(
+            worker_id,
+            connection,
+            initial_job_hold_duration,
+            close_reason,
+        )
+        .await;
         if let (Some(connection), Some(unapplied_reports)) = (connection, unapplied_reports) {
             self.db.shutdown.spawn(extend_jobs_held_until(
                 self.db.clone(),
@@ -612,7 +735,6 @@ impl Scheduler {
                 )
                 .await;
                 self.requeue_held_unsent(worker_id, &held).await;
-                self.requeue_unreclaimed(Instant::now()).await;
             }
             Err(e) => {
                 warn!(error = %e, %worker_id, "The scheduler core did not respond to the unregister call. Worker jobs don't return to the queue at this point. A recovery sweep can pick them up later.");
@@ -640,7 +762,7 @@ impl Scheduler {
                     &self.graph,
                     &closed,
                     &gone.observed_peak_ram_mb,
-                    gradient_graph::OrphanCause::WorkerLost,
+                    OrphanCause::WorkerLost,
                 )
                 .await
             }
@@ -652,13 +774,12 @@ impl Scheduler {
     }
 
     fn reclaim_grace_of(&self, worker_id: &str) -> Duration {
-        let configured = Duration::from_secs(self.db.config.proto.assignment_reclaim_grace_secs);
-        let exits_at = self
-            .workers
-            .reports(worker_id)
-            .metrics
-            .and_then(|m| m.exits_at);
-        reclaim_grace(configured, exits_at, Instant::now())
+        let reports = self.workers.reports(worker_id);
+        reclaim_grace(
+            self.reconnect_grace(reports.reconnect_timeout),
+            reports.metrics.and_then(|m| m.exits_at),
+            Instant::now(),
+        )
     }
 
     async fn requeue_held_unsent(&self, worker_id: &str, held: &[DispatchedJobId]) {
@@ -696,7 +817,10 @@ impl Scheduler {
         self.retry_take_overs_abort_expired_nodes(now).await;
     }
 
-    pub(crate) async fn requeue_held(&self, held: Vec<(String, AwaitingReclaim)>) {
+    async fn split_held_jobs(
+        &self,
+        held: Vec<(String, AwaitingReclaim)>,
+    ) -> Vec<(String, AwaitingReclaim)> {
         let (members, held): (Vec<_>, Vec<_>) = held
             .into_iter()
             .partition(|(_, held)| held.cluster_attempt_id.is_some());
@@ -712,6 +836,11 @@ impl Scheduler {
             })
             .collect();
         self.report_lost_members(members).await;
+        held
+    }
+
+    pub(crate) async fn requeue_held(&self, held: Vec<(String, AwaitingReclaim)>) {
+        let held = self.split_held_jobs(held).await;
         if held.is_empty() {
             return;
         }
@@ -728,7 +857,19 @@ impl Scheduler {
                 return self.put_back_in_reclaim_hold(held).await;
             }
         };
-        let held_count = held.len();
+        info!(
+            jobs = closed.len(),
+            owned_elsewhere = held.len() - closed.len(),
+            "re-queuing jobs no worker reclaimed"
+        );
+        self.requeue_closed_held(held, closed).await;
+    }
+
+    async fn requeue_closed_held(
+        &self,
+        held: Vec<(String, AwaitingReclaim)>,
+        closed: HashSet<String>,
+    ) {
         let unreclaimed: Vec<_> = held
             .into_iter()
             .filter(|(key, _)| closed.contains(key))
@@ -737,21 +878,16 @@ impl Scheduler {
             .iter()
             .filter_map(|(key, held)| Some((key.clone(), held.observed_peak_ram_mb?)))
             .collect();
-        let keys: Vec<String> = unreclaimed.iter().map(|(key, _)| key.clone()).collect();
         let _ = self
             .call(|reply| SchedulerMsg::ReturnUnreclaimed { unreclaimed, reply })
             .await;
-        info!(
-            jobs = keys.len(),
-            owned_elsewhere = held_count - keys.len(),
-            "re-queuing jobs no worker reclaimed"
-        );
+        let keys: Vec<String> = closed.into_iter().collect();
         build::requeue_closed_keys(
             &self.db,
             &self.graph,
             &keys,
             &observed_peak_ram_mb,
-            gradient_graph::OrphanCause::WorkerLost,
+            OrphanCause::WorkerLost,
         )
         .await;
         self.build_kick.kick();
@@ -779,7 +915,7 @@ impl Scheduler {
         #[cfg(test)]
         self.waiting_state_refresh_count
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let workers = self.all_connected_workers().await?;
+        let workers = self.all_job_workers().await?;
         let draining = self
             .draining
             .reload_from_postgres(&self.waiting_refresh_database_pool.worker_db)
@@ -806,8 +942,28 @@ impl Scheduler {
     pub async fn mark_worker_draining(&self, worker_id: &str) {
         let worker = worker_id.to_owned();
         let _ = self
-            .call(|reply| SchedulerMsg::MarkDraining { worker, reply })
+            .call(|reply| SchedulerMsg::MarkDraining {
+                worker,
+                admin_stop_requested: false,
+                reply,
+            })
             .await;
+        info!(%worker_id, "worker marked draining");
+    }
+
+    pub(crate) async fn mark_connected_worker_draining_by_admin(&self, worker_id: &str) {
+        let Some(port) = self.worker_port(worker_id).await else {
+            return;
+        };
+        let worker = worker_id.to_owned();
+        let _ = self
+            .call(|reply| SchedulerMsg::MarkDraining {
+                worker,
+                admin_stop_requested: true,
+                reply,
+            })
+            .await;
+        port.signal(SessionSignal::Draining);
         info!(%worker_id, "worker marked draining");
     }
 
@@ -851,6 +1007,7 @@ async fn retry_close_connection(
     worker_id: String,
     connection: WorkerConnectionId,
     held_until: chrono::NaiveDateTime,
+    reason: ConnectionCloseReason,
 ) {
     let mut delay = WORKER_CONNECTION_CLOSE_RETRY_FIRST_DELAY;
     loop {
@@ -858,14 +1015,7 @@ async fn retry_close_connection(
             () = db.shutdown.cancelled() => return,
             () = tokio::time::sleep(delay) => {}
         }
-        match close_connection_and_hold_jobs(
-            &db.worker_db,
-            connection,
-            held_until,
-            ConnectionCloseReason::Disconnected,
-        )
-        .await
-        {
+        match close_connection_and_hold_jobs(&db.worker_db, connection, held_until, reason).await {
             Ok(_) => {
                 info!(%worker_id, "Closed the worker connection after a retry.");
                 return;

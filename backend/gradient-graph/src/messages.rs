@@ -475,4 +475,5 @@ pub enum OrphanCause {
     ClusterAttemptEnded,
     AccessRevoked,
     AssignmentNotAccepted,
+    ProxyRemovedWorker,
 }

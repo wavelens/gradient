@@ -19,7 +19,23 @@ impl DrainedWorkerSet {
         self.workers.lock().contains(worker_id)
     }
 
-    pub(crate) fn replace_all(&self, workers: HashSet<String>) -> HashSet<String> {
-        std::mem::replace(&mut *self.workers.lock(), workers)
+    pub(crate) fn contains_worker_or_proxy(
+        &self,
+        worker_id: &str,
+        proxy_worker_id: Option<&str>,
+    ) -> bool {
+        contains_worker_or_proxy(&self.workers.lock(), worker_id, proxy_worker_id)
     }
+
+    pub(crate) fn replace_all(&self, workers: HashSet<String>) {
+        *self.workers.lock() = workers;
+    }
+}
+
+pub(crate) fn contains_worker_or_proxy(
+    drained: &HashSet<String>,
+    worker_id: &str,
+    proxy_worker_id: Option<&str>,
+) -> bool {
+    drained.contains(worker_id) || proxy_worker_id.is_some_and(|proxy| drained.contains(proxy))
 }
