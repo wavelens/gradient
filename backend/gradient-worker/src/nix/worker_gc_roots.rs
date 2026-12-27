@@ -31,7 +31,7 @@ pub(crate) struct WorkerGcRoots {
 #[derive(Debug, Default)]
 struct GcRootState {
     rooted_drvs: HashSet<OsString>,
-    store_path_handles: HashMap<String, GcRootHandle>,
+    store_path_handles: HashMap<String, Option<GcRootHandle>>,
 }
 
 impl WorkerGcRoots {
@@ -48,29 +48,48 @@ impl FolderGcRootHolder for WorkerGcRoots {
     async fn create_gc_roots_for_new_derivations(&self, folder: &Path) {
         let mut state = self.state.lock().await;
         let mut rooted_drvs = std::mem::take(&mut state.rooted_drvs);
-        let folder = folder.to_owned();
+        let scanned_folder = folder.to_owned();
         let collected = tokio::task::spawn_blocking(move || {
-            let paths = collect_outside_store_paths(&folder, &mut rooted_drvs);
+            let paths = collect_outside_store_paths(&scanned_folder, &mut rooted_drvs);
             (rooted_drvs, paths)
         });
         let Ok((rooted_drvs, paths)) = collected.await else {
             return;
         };
+        state.rooted_drvs = rooted_drvs;
+        for path in paths {
+            state.store_path_handles.entry(path).or_default();
+        }
 
-        let new_paths: Vec<String> = paths
-            .into_iter()
-            .filter(|path| !state.store_path_handles.contains_key(path))
+        let paths_without_root: Vec<String> = state
+            .store_path_handles
+            .iter()
+            .filter(|(_, handle)| handle.is_none())
+            .map(|(path, _)| path.clone())
             .collect();
-        let mut handles = stream::iter(new_paths)
+        let mut roots = stream::iter(paths_without_root)
             .map(|path| async move {
-                let handle = self.gcroots.add(&path).await;
-                (path, handle)
+                let root = self.gcroots.try_add(&path).await;
+                (path, root)
             })
             .buffer_unordered(MAX_PARALLEL_GC_ROOTS);
-        while let Some((path, handle)) = handles.next().await {
-            state.store_path_handles.insert(path, handle);
+        let mut errors = Vec::new();
+        while let Some((path, root)) = roots.next().await {
+            match root {
+                Ok(handle) => {
+                    state.store_path_handles.insert(path, Some(handle));
+                }
+                Err(error) => errors.push(error),
+            }
         }
-        state.rooted_drvs = rooted_drvs;
+        if let Some(error) = errors.first() {
+            warn!(
+                folder = %folder.display(),
+                paths = errors.len(),
+                error = %format!("{error:#}"),
+                "The worker fails to create GC roots for some store paths. The worker can retry after the next evaluator for this folder has exited."
+            );
+        }
     }
 }
 
@@ -178,6 +197,27 @@ pub(crate) mod tests {
             .collect();
         paths.sort_unstable();
         paths
+    }
+
+    #[tokio::test]
+    async fn failed_root_is_created_on_next_call_for_same_folder() {
+        let (_socket, store, _) = store_recording_imports().await;
+        let parent = tempfile::tempdir().unwrap();
+        let gcroots_dir = parent.path().join("gcroots");
+        let gcroots = GcRootKeeper::new(gcroots_dir.to_str().unwrap(), Arc::new(store));
+        let folder = make_locked_derivation_folder(parent.path());
+        folder.set_gc_roots_source(Arc::new(WorkerGcRoots::new(gcroots)));
+        write_drv_file(folder.path(), "target", &[], &[SOURCE]);
+
+        folder.create_gc_roots().await;
+        std::fs::create_dir(&gcroots_dir).unwrap();
+        folder.create_gc_roots().await;
+        folder.create_gc_roots().await;
+
+        assert_eq!(
+            sorted_gc_root_symlink_targets(&gcroots_dir),
+            [PathBuf::from(SOURCE)]
+        );
     }
 
     #[tokio::test]

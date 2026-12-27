@@ -87,26 +87,31 @@ impl GcRootKeeper {
     }
 
     pub async fn add(&self, store_path: &str) -> GcRootHandle {
+        self.try_add(store_path).await.unwrap_or_else(|error| {
+            warn!(
+                path = %store_path,
+                error = %format!("{error:#}"),
+                "Cannot create a garbage collector root. The garbage collector can delete this store path while workers use it."
+            );
+            GcRootHandle::inert()
+        })
+    }
+
+    pub async fn try_add(&self, store_path: &str) -> Result<GcRootHandle> {
         let Some(symlink) = self.new_gc_root_symlink_path(store_path) else {
-            return GcRootHandle::inert();
+            return Ok(GcRootHandle::inert());
         };
 
-        if let Err(e) = fs::symlink(store_path, &symlink).await {
-            warn!(path = %store_path, error = %e, "gcroot: symlink create failed; build proceeds unpinned");
-            return GcRootHandle::inert();
+        fs::symlink(store_path, &symlink)
+            .await
+            .with_context(|| format!("cannot create the symlink {}", symlink.display()))?;
+        let handle = GcRootHandle {
+            symlink: Some(symlink.clone()),
+        };
+        if !symlink.starts_with(Path::new(GC_ROOTS_DIR)) {
+            self.inner.store.add_indirect_root(&symlink).await?;
         }
-
-        if !symlink.starts_with(Path::new(GC_ROOTS_DIR))
-            && let Err(e) = self.inner.store.add_indirect_root(&symlink).await
-        {
-            warn!(path = %store_path, error = %e, "gcroot: add_indirect_root failed; removing symlink");
-            let _ = fs::remove_file(&symlink).await;
-            return GcRootHandle::inert();
-        }
-
-        GcRootHandle {
-            symlink: Some(symlink),
-        }
+        Ok(handle)
     }
 }
 
