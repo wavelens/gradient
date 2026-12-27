@@ -272,13 +272,20 @@ impl FromRef<Arc<ServerState>> for WebSocketCredentialRecheckDependencies {
 pub fn create_router(state: Arc<ServerState>) -> Result<Router, InitError> {
     let scheduler = Arc::new(Scheduler::new(Arc::clone(&state)));
     scheduler.start();
-    create_router_with_scheduler(state, scheduler, gradient_proto::SessionsHandle::new())
+    let proto_limiter = Arc::new(ProtoLimiter::new(state.config.proto.max_connections.get()));
+    create_router_with_scheduler(
+        state,
+        scheduler,
+        gradient_proto::SessionsHandle::new(),
+        proto_limiter,
+    )
 }
 
 pub fn create_router_with_scheduler(
     state: Arc<ServerState>,
     scheduler: Arc<Scheduler>,
     sessions: Arc<gradient_proto::SessionsHandle>,
+    proto_limiter: Arc<ProtoLimiter>,
 ) -> Result<Router, InitError> {
     let build_invalid_serve_url_startup_error = || {
         InitError::NetworkConfig(format!(
@@ -502,8 +509,6 @@ pub fn create_router_with_scheduler(
         api = api
             .merge(public_listing_api.route_layer(GovernorLayer::new(Arc::clone(&caller_limit))));
     }
-
-    let proto_limiter = Arc::new(ProtoLimiter::new(state.config.proto.max_connections.get()));
 
     let (cache_upload_api, _) = routes::cache_upload_api(&limits).split_for_parts();
     let cache_upload_api = cache_upload_api
@@ -737,6 +742,7 @@ async fn start_background_services(
     state: &Arc<ServerState>,
     scheduler: &Arc<Scheduler>,
     sessions: &Arc<gradient_proto::SessionsHandle>,
+    proto_limiter: &Arc<ProtoLimiter>,
 ) -> std::io::Result<()> {
     scheduler.start();
     gradient_db::instance_event_batches::start_event_replication(&state.db());
@@ -788,6 +794,7 @@ async fn start_background_services(
             state,
             Arc::clone(scheduler),
             Arc::clone(sessions),
+            Arc::clone(proto_limiter),
         ),
     ];
     services.extend(
@@ -817,10 +824,12 @@ pub async fn serve_web(
     server_instance: Arc<LockedServerInstance>,
 ) -> std::io::Result<()> {
     let sessions = gradient_proto::SessionsHandle::new();
+    let proto_limiter = Arc::new(ProtoLimiter::new(state.config.proto.max_connections.get()));
     let app = create_router_with_scheduler(
         Arc::clone(&state),
         Arc::clone(&scheduler),
         Arc::clone(&sessions),
+        Arc::clone(&proto_limiter),
     )
     .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
 
@@ -842,7 +851,7 @@ pub async fn serve_web(
         &state.memory.github_app_page_url,
         &state.shutdown,
     );
-    start_background_services(&state, &scheduler, &sessions).await?;
+    start_background_services(&state, &scheduler, &sessions, &proto_limiter).await?;
 
     let listener = tuned_listener(listener);
     sd_notify::notify(&[sd_notify::NotifyState::Ready])?;

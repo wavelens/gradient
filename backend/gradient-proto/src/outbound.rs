@@ -4,15 +4,17 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use gradient_core::ServerState;
 use gradient_db::WorkerDb;
-use gradient_entity::{team_worker, worker_registration};
+use gradient_db::proxy_added_workers::StoredHandshakeProof;
+use gradient_entity::{proxy_added_workers, team_worker, worker_registration};
 use gradient_types::ids::ProjectId;
-use gradient_types::{ETeamWorker, EWorkerRegistration, SecretString};
+use gradient_types::{EProxyAddedWorkers, ETeamWorker, EWorkerRegistration, SecretString};
 use gradient_util::error_cause_chain_formatting::error_chain;
 use gradient_util::http_base_url::{
     remove_user_name_and_password_from_urls_in_error_text,
@@ -20,12 +22,13 @@ use gradient_util::http_base_url::{
 };
 use gradient_util::http_validation::check_worker_url_and_resolve_allowed_socket_addresses;
 use gradient_util::supervision::{ChildSpec, Pass, PassError};
-use gradient_wire::Rejection;
 use gradient_wire::session::handshake::DialerCredentials;
+use gradient_wire::{ProtoLimiter, Rejection};
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify};
 use tracing::{debug, error, warn};
 
+use crate::handler::session_authorization::HandshakeProof;
 use crate::handler::{SessionHandles, SessionOrigin, SessionsHandle, handle_socket};
 use gradient_scheduler::Scheduler;
 use gradient_scheduler::connection_failures::ConnectionDirection;
@@ -33,14 +36,19 @@ use gradient_scheduler::connection_failures::ConnectionDirection;
 const DIAL_TIMEOUT: Duration = Duration::from_secs(10);
 const UNDECRYPTABLE: &str =
     "stored connection token cannot be decrypted with the current crypt key";
+const NO_FREE_CONNECTION: &str =
+    "The server has no free connection for this worker. Raise `proto.maxConnections`.";
 
-type Connecting = Arc<Mutex<HashSet<String>>>;
+type DialNumbersByWorker = Arc<Mutex<HashMap<String, u64>>>;
 
 pub(crate) struct DialTarget {
     pub url: String,
     pub credentials: DialerCredentials,
     pub token_projects: Vec<String>,
     pub team_worker: bool,
+    pub can_manage_workers: bool,
+    pub handshake_proof: Option<HandshakeProof>,
+    pub proxy_requested: bool,
 }
 
 pub(crate) enum Dialable {
@@ -59,6 +67,7 @@ struct DialRow {
     token_encrypted: Option<String>,
     idle_reason: Option<Rejection>,
     team_worker: bool,
+    can_manage_workers: bool,
 }
 
 impl From<worker_registration::Model> for DialRow {
@@ -72,6 +81,7 @@ impl From<worker_registration::Model> for DialRow {
             token_encrypted: reg.token_encrypted,
             idle_reason: None,
             team_worker: false,
+            can_manage_workers: reg.can_manage_workers,
         }
     }
 }
@@ -99,6 +109,7 @@ impl DialRow {
             projects,
             token_encrypted: worker.token_encrypted,
             team_worker: true,
+            can_manage_workers: worker.can_manage_workers,
         }
     }
 }
@@ -135,7 +146,9 @@ struct OutboundConnect {
     handles: SessionHandles,
     scheduler: Arc<Scheduler>,
     sessions: Arc<SessionsHandle>,
-    connecting: Connecting,
+    limiter: Arc<ProtoLimiter>,
+    connecting: DialNumbersByWorker,
+    last_dial_number: AtomicU64,
 }
 
 impl Pass for OutboundConnect {
@@ -146,6 +159,10 @@ impl Pass for OutboundConnect {
         Duration::from_secs(15)
     }
 
+    fn wake(&self) -> Option<Arc<Notify>> {
+        Some(self.scheduler.requested_worker_dials.worker_dial_notify())
+    }
+
     async fn run(&self) -> Result<(), PassError> {
         self.connect_to_registered_workers().await;
         Ok(())
@@ -154,10 +171,13 @@ impl Pass for OutboundConnect {
 
 impl OutboundConnect {
     async fn connect_to_registered_workers(&self) {
-        let rows = match dial_rows(&self.handles.db.worker_db, None).await {
+        let db = &self.handles.db.worker_db;
+        let requested = self.scheduler.requested_worker_dials.take_ids_to_dial();
+        let rows = match dial_rows(db, None).await {
             Ok(rows) => rows,
             Err(e) => {
                 warn!(error = %e, "failed to query workers for outbound connections");
+                self.put_worker_ids_back(requested);
                 return;
             }
         };
@@ -165,50 +185,187 @@ impl OutboundConnect {
         let crypt_file = &self.handles.db.config.secrets.crypt_file;
         let decrypt =
             |encrypted: &str| gradient_sources::decrypt_secret(crypt_file, encrypted).ok();
+        let mut targets = Vec::new();
         for planned in plan_dials(rows, decrypt) {
             match planned {
-                PlannedDial::Dial(target) => self.start_dial(target).await,
+                PlannedDial::Dial(target) => targets.push(target),
                 PlannedDial::Skip { worker_id, reason } => {
                     record_skip(&self.scheduler, &worker_id, reason).await;
                 }
             }
         }
+        match plan_worker_dials(db, &targets, &requested).await {
+            Ok(added) => targets.extend(added),
+            Err(e) => {
+                warn!(error = %e, "failed to query added workers for outbound connections");
+                self.put_worker_ids_back(requested);
+            }
+        }
+        for target in targets {
+            self.start_dial(target).await;
+        }
+    }
+
+    fn put_worker_ids_back(&self, requested: HashSet<String>) {
+        for worker_id in requested {
+            self.scheduler
+                .requested_worker_dials
+                .put_worker_id_back(worker_id);
+        }
+    }
+
+    async fn try_start_worker_dial(&self, target: &DialTarget) -> Option<u64> {
+        let worker_id = &target.credentials.worker_id;
+        let connected = self
+            .scheduler
+            .is_worker_connected_anywhere(worker_id)
+            .await
+            .unwrap_or(true);
+        let mut dial_numbers = self.connecting.lock().await;
+        if connected && !target.proxy_requested {
+            return None;
+        }
+        if !connected && dial_numbers.contains_key(worker_id) {
+            if target.proxy_requested {
+                self.scheduler
+                    .requested_worker_dials
+                    .put_worker_id_back(worker_id.clone());
+            }
+            return None;
+        }
+        let number = self.last_dial_number.fetch_add(1, Ordering::Relaxed);
+        dial_numbers.insert(worker_id.clone(), number);
+        Some(number)
     }
 
     async fn start_dial(&self, target: DialTarget) {
-        let worker_id = target.credentials.worker_id.clone();
-        if self
-            .scheduler
-            .is_worker_connected_anywhere(&worker_id)
-            .await
-            .unwrap_or(true)
-            || !self.connecting.lock().await.insert(worker_id.clone())
-        {
+        let Some(number) = self.try_start_worker_dial(&target).await else {
             return;
-        }
-
+        };
         let handles = self.handles.clone();
         let scheduler = Arc::clone(&self.scheduler);
         let sessions = Arc::clone(&self.sessions);
+        let limiter = Arc::clone(&self.limiter);
         let connecting = Arc::clone(&self.connecting);
         let shutdown = handles.db.shutdown.clone();
         shutdown.spawn(async move {
-            dial(&handles, &scheduler, &sessions, target).await;
-            connecting.lock().await.remove(&worker_id);
+            let worker_id = target.credentials.worker_id.clone();
+            let requested = target.proxy_requested;
+            let permit = target
+                .handshake_proof
+                .is_some()
+                .then(|| limiter.try_acquire());
+            let attached = if matches!(permit, Some(None)) {
+                scheduler.connection_failures.record(
+                    &worker_id,
+                    ConnectionDirection::Outbound,
+                    false,
+                    NO_FREE_CONNECTION,
+                );
+                false
+            } else {
+                dial(&handles, &scheduler, &sessions, target).await
+            };
+            remove_dial_and_requeue_worker(
+                &connecting,
+                &scheduler,
+                worker_id,
+                number,
+                requested && !attached,
+            )
+            .await;
         });
     }
+}
+
+async fn remove_dial_and_requeue_worker(
+    connecting: &DialNumbersByWorker,
+    scheduler: &Scheduler,
+    worker_id: String,
+    number: u64,
+    requeue: bool,
+) {
+    let mut dial_numbers = connecting.lock().await;
+    if dial_numbers.get(&worker_id) == Some(&number) {
+        dial_numbers.remove(&worker_id);
+    }
+    if requeue {
+        scheduler
+            .requested_worker_dials
+            .put_worker_id_back(worker_id);
+    }
+}
+
+async fn plan_worker_dials(
+    db: &WorkerDb,
+    proxies: &[DialTarget],
+    requested: &HashSet<String>,
+) -> Result<Vec<DialTarget>, sea_orm::DbErr> {
+    let proxies: HashMap<&str, &DialTarget> = proxies
+        .iter()
+        .filter(|proxy| proxy.can_manage_workers)
+        .map(|proxy| (proxy.credentials.worker_id.as_str(), proxy))
+        .collect();
+    if proxies.is_empty() {
+        return Ok(Vec::new());
+    }
+    let added = EProxyAddedWorkers::find()
+        .filter(proxy_added_workers::Column::ProxyWorkerId.is_in(proxies.keys().copied()))
+        .order_by_asc(proxy_added_workers::Column::WorkerId)
+        .all(db)
+        .await?;
+
+    let mut targets = Vec::new();
+    for worker in added {
+        let Some(proxy) = proxies.get(worker.proxy_worker_id.as_str()) else {
+            continue;
+        };
+        let proxy_proof: StoredHandshakeProof = match serde_json::from_value(worker.proxy_proof) {
+            Ok(proof) => proof,
+            Err(error) => {
+                warn!(worker_id = %worker.worker_id, proxy_worker_id = %worker.proxy_worker_id, %error, "Failed to read the stored sign-in proof of the proxy for this worker. The server does not connect to the worker.");
+                continue;
+            }
+        };
+        if proxy_proof
+            .dialed
+            .as_ref()
+            .is_none_or(|dialed| dialed.url != proxy.url)
+        {
+            continue;
+        }
+        targets.push(DialTarget {
+            url: proxy.url.clone(),
+            proxy_requested: requested.contains(&worker.worker_id),
+            credentials: DialerCredentials {
+                worker_id: worker.worker_id,
+                tokens: proxy.credentials.tokens.clone(),
+            },
+            token_projects: proxy.token_projects.clone(),
+            team_worker: proxy.team_worker,
+            can_manage_workers: false,
+            handshake_proof: Some(HandshakeProof::ProxyAddedWorker {
+                proxy_worker_id: worker.proxy_worker_id,
+                proxy_proof,
+            }),
+        });
+    }
+    Ok(targets)
 }
 
 pub fn outbound_websocket_worker_loop_child_spec(
     state: &ServerState,
     scheduler: Arc<Scheduler>,
     sessions: Arc<SessionsHandle>,
+    limiter: Arc<ProtoLimiter>,
 ) -> ChildSpec {
     ChildSpec::pass(OutboundConnect {
         handles: SessionHandles::from_state(state),
         scheduler,
         sessions,
+        limiter,
         connecting: Arc::default(),
+        last_dial_number: AtomicU64::default(),
     })
 }
 
@@ -343,6 +500,7 @@ fn plan_worker(group: WorkerDial, decrypt: &impl Fn(&str) -> Option<SecretString
         );
     }
 
+    let can_manage_workers = group.rows_with_token().all(|r| r.can_manage_workers);
     PlannedDial::Dial(DialTarget {
         credentials: DialerCredentials {
             worker_id: group.worker_id,
@@ -351,6 +509,9 @@ fn plan_worker(group: WorkerDial, decrypt: &impl Fn(&str) -> Option<SecretString
         url: group.url,
         token_projects,
         team_worker,
+        can_manage_workers,
+        handshake_proof: None,
+        proxy_requested: false,
     })
 }
 
@@ -359,7 +520,7 @@ async fn dial(
     scheduler: &Arc<Scheduler>,
     sessions: &Arc<SessionsHandle>,
     target: DialTarget,
-) {
+) -> bool {
     let worker_id = target.credentials.worker_id.clone();
     let url = target.url.clone();
     let worker_connection_url_without_user_name_password_and_query =
@@ -389,15 +550,17 @@ async fn dial(
                 url = worker_connection_url_without_user_name_password_and_query.as_deref(),
                 "outbound connection established"
             );
-            handle_socket(
+            let attached = handle_socket(
                 socket,
                 handles.clone(),
                 Arc::clone(scheduler),
                 Arc::clone(sessions),
-                SessionOrigin::ServerDialed(target),
+                SessionOrigin::ServerDialed(Box::new(target)),
+                None,
             )
             .await;
             debug!(%worker_id, "outbound connection closed");
+            attached
         }
         Ok(Err(e)) => {
             log_error_that_outbound_worker_connection_failed_with_redacted_url_and_error(
@@ -411,6 +574,7 @@ async fn dial(
                 false,
                 format!("dial failed: {}", error_chain(e.as_ref())),
             );
+            false
         }
         Err(_) => {
             error!(
@@ -424,6 +588,7 @@ async fn dial(
                 false,
                 "dial timed out after 10 s",
             );
+            false
         }
     }
 }
@@ -444,7 +609,229 @@ fn log_error_that_outbound_worker_connection_failed_with_redacted_url_and_error(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gradient_types::ids::TeamId;
+    use gradient_db::proxy_added_workers::StoredDialedProxy;
+    use gradient_db::rows::insert;
+    use gradient_entity::project_cache::CacheSubscriptionMode;
+    use gradient_fixtures::database::TestDatabase;
+    use gradient_fixtures::rows;
+    use gradient_types::ids::{ProjectCacheId, TeamId};
+    use gradient_types::{ECache, EProject, EProjectCache, EUser};
+    use gradient_wire::messages::{ClientMessage, GradientCapabilities, ServerMessage};
+    use gradient_wire::session::frame::{ProtoSocket, recv_server_msg, send_client_msg};
+    use tokio::net::TcpListener;
+    use tokio_tungstenite::MaybeTlsStream;
+
+    const PROXY: &str = "00000000-0000-4000-8000-000000000000";
+    const WORKER_ONE: &str = "00000000-0000-4000-8000-000000000001";
+    const WORKER_TWO: &str = "00000000-0000-4000-8000-000000000002";
+
+    struct ConnectTestSetup {
+        db: TestDatabase,
+        connect: OutboundConnect,
+        listener: TcpListener,
+        _secret: tempfile::NamedTempFile,
+    }
+
+    impl ConnectTestSetup {
+        async fn create_connect_setup() -> Self {
+            let db = TestDatabase::create().await;
+            let conn = db.connection();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("ws://{}/proto", listener.local_addr().unwrap());
+            let (secret, crypt_file) = gradient_graph::testing::secret_file();
+            let project = rows::project().id;
+            let proxy = worker_registration::Model {
+                peer_id: project,
+                worker_id: PROXY.into(),
+                url: Some(url.clone()),
+                token_encrypted: Some(gradient_sources::encrypt_secret(&crypt_file, "t1").unwrap()),
+                created_by: None,
+                can_manage_workers: true,
+                max_added_workers: 50,
+                ..rows::worker_registration(true, true)
+            };
+            let link = rows::project_cache_link(
+                ProjectCacheId::now_v7(),
+                project,
+                rows::cache().id,
+                CacheSubscriptionMode::ReadWrite,
+            );
+            insert::<EUser, _>(&conn, rows::user()).await.unwrap();
+            insert::<EProject, _>(&conn, rows::project()).await.unwrap();
+            insert::<ECache, _>(&conn, rows::cache()).await.unwrap();
+            insert::<EProjectCache, _>(&conn, link).await.unwrap();
+            insert::<EWorkerRegistration, _>(&conn, proxy)
+                .await
+                .unwrap();
+            let proof = StoredHandshakeProof {
+                proven_peer_token_hashes: Vec::new(),
+                dialed: Some(StoredDialedProxy {
+                    url,
+                    token_projects: vec![project.to_string()],
+                    team_worker: false,
+                }),
+            };
+            for worker_id in [WORKER_ONE, WORKER_TWO] {
+                let added = proxy_added_workers::Model {
+                    worker_id: worker_id.into(),
+                    proxy_worker_id: PROXY.into(),
+                    display_name: "VM".into(),
+                    sign_in_token_hash: None,
+                    proxy_proof: serde_json::to_value(&proof).unwrap(),
+                    added_at: gradient_types::now(),
+                };
+                insert::<EProxyAddedWorkers, _>(&conn, added).await.unwrap();
+            }
+
+            let state = gradient_test_support::state::TestState::new()
+                .worker_db(conn.clone())
+                .visitor_db(conn)
+                .cli(move |cli| cli.secrets.crypt_file = crypt_file)
+                .config(|config| config.proto.allow_worker_urls_on_private_networks = true)
+                .build();
+            let scheduler = Arc::new(Scheduler::new(Arc::clone(&state)));
+            scheduler.spawn_core(None).await.unwrap();
+            let sessions = SessionsHandle::new();
+            state
+                .shutdown
+                .supervise_now(sessions.child_spec(Arc::clone(&scheduler)))
+                .await
+                .unwrap();
+            Self {
+                db,
+                connect: OutboundConnect {
+                    handles: SessionHandles::from_state(&state),
+                    scheduler,
+                    sessions,
+                    limiter: Arc::new(ProtoLimiter::new(8)),
+                    connecting: Arc::default(),
+                    last_dial_number: AtomicU64::default(),
+                },
+                listener,
+                _secret: secret,
+            }
+        }
+
+        async fn connect_workers_and_accept(&self, count: usize) -> HashMap<String, ProtoSocket> {
+            self.connect.connect_to_registered_workers().await;
+            let mut sockets = HashMap::new();
+            for _ in 0..count {
+                let (worker_id, token, socket) =
+                    tokio::time::timeout(DIAL_TIMEOUT, answer_server_sign_in(&self.listener))
+                        .await
+                        .expect("the server connects within the time limit");
+                assert_eq!(token.expose(), "t1");
+                assert!(sockets.insert(worker_id, socket).is_none());
+            }
+            tokio::time::timeout(DIAL_TIMEOUT, async {
+                for worker_id in sockets.keys() {
+                    while !self.connect.scheduler.is_worker_connected(worker_id).await {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                }
+            })
+            .await
+            .expect("the sessions start within the time limit");
+            sockets
+        }
+    }
+
+    async fn answer_server_sign_in(listener: &TcpListener) -> (String, SecretString, ProtoSocket) {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let websocket = tokio_tungstenite::accept_async(MaybeTlsStream::Plain(tcp))
+            .await
+            .unwrap();
+        let mut socket = ProtoSocket::tungstenite(websocket);
+        let Ok(ServerMessage::Authenticate {
+            worker_id,
+            mut tokens,
+        }) = recv_server_msg(&mut socket).await
+        else {
+            panic!("the server signs in first on a connection that it opened");
+        };
+        let hello = ClientMessage::InitConnection {
+            capabilities: GradientCapabilities {
+                federate: worker_id == PROXY,
+                build: true,
+                ..Default::default()
+            },
+            id: worker_id.clone(),
+        };
+        send_client_msg(&mut socket, &hello).await.unwrap();
+        let answer = recv_server_msg(&mut socket).await.unwrap();
+        assert!(
+            matches!(answer, ServerMessage::InitAck { .. }),
+            "{worker_id}: {answer:?}"
+        );
+        let (_, token) = tokens.remove(0);
+        (worker_id, token, socket)
+    }
+
+    #[tokio::test]
+    async fn the_server_dials_each_listed_worker_of_a_dialed_proxy() {
+        let setup = ConnectTestSetup::create_connect_setup().await;
+        let connect = &setup.connect;
+
+        let mut sockets = setup.connect_workers_and_accept(3).await;
+        assert_eq!(
+            sockets.keys().map(String::as_str).collect::<HashSet<_>>(),
+            HashSet::from([PROXY, WORKER_ONE, WORKER_TWO])
+        );
+        assert_eq!(connect.limiter.in_use(), 2);
+
+        setup.connect_workers_and_accept(0).await;
+        assert_eq!(connect.last_dial_number.load(Ordering::Relaxed), 3);
+
+        connect
+            .scheduler
+            .requested_worker_dials
+            .add_workers([WORKER_ONE.to_owned()]);
+        let returned = setup.connect_workers_and_accept(1).await;
+        assert_eq!(connect.last_dial_number.load(Ordering::Relaxed), 4);
+        assert!(returned.contains_key(WORKER_ONE));
+        let mut replaced = sockets.remove(WORKER_ONE).unwrap();
+        tokio::time::timeout(DIAL_TIMEOUT, async {
+            while replaced.recv_server_msg().await.is_some() {}
+        })
+        .await
+        .expect("the new session replaces the old one");
+        setup.db.finish().await;
+    }
+
+    #[tokio::test]
+    async fn the_server_dials_only_the_proxy_when_the_switch_is_off() {
+        let setup = ConnectTestSetup::create_connect_setup().await;
+        setup
+            .db
+            .execute("UPDATE worker_registration SET can_manage_workers = false")
+            .await;
+
+        let sockets = setup.connect_workers_and_accept(1).await;
+        let dials = setup.connect.last_dial_number.load(Ordering::Relaxed);
+        setup.db.finish().await;
+
+        assert!(sockets.contains_key(PROXY));
+        assert_eq!(dials, 1);
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_proof_stops_only_the_dial_of_its_own_worker() {
+        let setup = ConnectTestSetup::create_connect_setup().await;
+        setup
+            .db
+            .execute(&format!(
+                "UPDATE proxy_added_workers SET proxy_proof = '{{}}'::jsonb \
+                 WHERE worker_id = '{WORKER_ONE}'"
+            ))
+            .await;
+
+        let sockets = setup.connect_workers_and_accept(2).await;
+        let dials = setup.connect.last_dial_number.load(Ordering::Relaxed);
+        setup.db.finish().await;
+
+        assert!(sockets.contains_key(PROXY) && sockets.contains_key(WORKER_TWO));
+        assert_eq!(dials, 2);
+    }
 
     fn registration(worker_id: &str, peer: &str, url: &str, token: Option<&str>) -> DialRow {
         DialRow {
@@ -455,6 +842,7 @@ mod tests {
             token_encrypted: token.map(|t| format!("enc:{t}")),
             idle_reason: None,
             team_worker: false,
+            can_manage_workers: false,
         }
     }
 

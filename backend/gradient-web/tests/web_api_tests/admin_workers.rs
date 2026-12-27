@@ -123,6 +123,7 @@ async fn admin_area(superuser: bool) -> AdminArea {
         state,
         scheduler,
         gradient_proto::SessionsHandle::new(),
+        Arc::new(gradient_wire::ProtoLimiter::new(256)),
     )
     .expect("router builds");
     AdminArea {

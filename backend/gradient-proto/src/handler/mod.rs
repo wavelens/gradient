@@ -21,12 +21,13 @@ mod job_events;
 mod log_lane;
 mod nar;
 mod nar_serve;
+mod proxy_session;
 mod refusal;
 #[cfg(test)]
 mod sbom_outputs_job_session;
 mod session;
 mod session_actor;
-mod session_authorization;
+pub(crate) mod session_authorization;
 mod sessions;
 mod socket;
 mod store_paths;
@@ -108,13 +109,13 @@ async fn ws_upgrade(
             let _ = shutdown
                 .spawn(async move {
                     let _permit = permit;
-                    let _ip_slot = ip_slot;
                     session::handle_socket(
                         socket::ProtoSocket::axum(sock),
                         handles,
                         scheduler,
                         sessions,
                         session::SessionOrigin::WorkerDialed,
+                        ip_slot.map(|Extension(slot)| slot),
                     )
                     .await;
                 })

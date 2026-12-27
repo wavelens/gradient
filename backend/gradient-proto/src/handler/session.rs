@@ -9,18 +9,22 @@ use std::sync::Arc;
 use std::sync::OnceLock;
 
 use gradient_db::WorkerDb;
+use gradient_db::proxy_added_workers::consume_worker_sign_in_token;
 use gradient_types::RuntimeConfig;
 use gradient_types::ids::ProjectId;
+use sea_orm::DbErr;
+use tokio::sync::OwnedSemaphorePermit;
 use tokio::task::JoinHandle;
 use tracing::{debug, info, instrument, warn};
 
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use async_trait::async_trait;
 
 use gradient_scheduler::Scheduler;
 use gradient_scheduler::connection_failures::ConnectionDirection;
 use gradient_types::SecretString;
 use gradient_wire::Rejection;
+use gradient_wire::auth::ANY_PEER_ID;
 use gradient_wire::messages::GradientCapabilities;
 use gradient_wire::session::handshake as handshake_fsm;
 use gradient_wire::session::handshake::{HandshakeResult, Rejected};
@@ -40,7 +44,7 @@ use crate::outbound::DialTarget;
 
 pub(crate) enum SessionOrigin {
     WorkerDialed,
-    ServerDialed(DialTarget),
+    ServerDialed(Box<DialTarget>),
 }
 
 pub(super) struct Opening;
@@ -120,7 +124,7 @@ impl ProtoSession<Opening> {
         let authority = ServerAuthority {
             db: self.handles.db.worker_db.clone(),
             config: Arc::clone(&self.handles.db.config),
-            proven_peer_token_hashes: OnceLock::new(),
+            proof: OnceLock::new(),
             user_url_destination_allowlist: self
                 .user_supplied_url_private_destination_allowlist_entries(),
         };
@@ -128,12 +132,17 @@ impl ProtoSession<Opening> {
         if let Err(error) = &outcome
             && let Some(rejected) = error.downcast_ref::<Rejected>()
         {
-            let before_auth = !authority.proved_any_token();
+            let before_auth = authority.proof.get().is_none();
             let failures = &self.scheduler.connection_failures;
             record_inbound(&self.handles.visitor_db, failures, rejected, before_auth).await;
         }
 
-        Ok((outcome?, authority.into_proof()))
+        let result = outcome?;
+        let proof = authority
+            .proof
+            .into_inner()
+            .context("the handshake ended without a proof")?;
+        Ok((result, proof))
     }
 
     async fn dial_worker(
@@ -143,7 +152,7 @@ impl ProtoSession<Opening> {
         let authority = DialedWorkerAuthority {
             db: self.handles.db.worker_db.clone(),
             config: Arc::clone(&self.handles.db.config),
-            session: target.session(),
+            proof: target.proof(),
             user_url_destination_allowlist: self
                 .user_supplied_url_private_destination_allowlist_entries(),
         };
@@ -157,31 +166,36 @@ impl ProtoSession<Opening> {
             );
         }
 
-        Ok((outcome?, HandshakeProof::ServerDialed(authority.session)))
+        Ok((outcome?, authority.proof))
     }
 }
 
 struct ServerAuthority {
     db: WorkerDb,
     config: Arc<RuntimeConfig>,
-    proven_peer_token_hashes: OnceLock<Vec<(String, String)>>,
+    proof: OnceLock<HandshakeProof>,
     user_url_destination_allowlist: Vec<String>,
 }
 
 impl ServerAuthority {
-    fn proved_any_token(&self) -> bool {
-        self.proven_peer_token_hashes
-            .get()
-            .is_some_and(|proven| !proven.is_empty())
-    }
-
-    fn into_proof(self) -> HandshakeProof {
-        HandshakeProof::WorkerDialed {
-            proven_peer_token_hashes: self
-                .proven_peer_token_hashes
-                .into_inner()
-                .unwrap_or_default(),
-        }
+    async fn consume_proxy_added_worker_sign_in_token(
+        &self,
+        claimed: &str,
+        tokens: &[(String, SecretString)],
+    ) -> Result<Option<HandshakeProof>> {
+        let Some((_, token)) = tokens.iter().find(|(peer, _)| peer == ANY_PEER_ID) else {
+            return Ok(None);
+        };
+        let _permit = WORKER_CHALLENGE_LOOKUP_SEMAPHORE.acquire().await?;
+        let Some(added) = consume_worker_sign_in_token(&self.db, claimed, token.expose()).await?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(HandshakeProof::ProxyAddedWorker {
+            proxy_worker_id: added.proxy_worker_id,
+            proxy_proof: serde_json::from_value(added.proxy_proof)
+                .map_err(|e| DbErr::Json(e.to_string()))?,
+        }))
     }
 }
 
@@ -208,17 +222,20 @@ impl PeerAuthority for ServerAuthority {
         advertised: GradientCapabilities,
     ) -> Result<AuthOutcome> {
         let checked = check_worker_tokens(&registered_peers, tokens).await?;
-        if checked.proven_peer_token_hashes.is_empty() {
-            return Ok(AuthOutcome::Reject(Rejection::UnknownWorkerOrWrongToken));
-        }
-        let proof = HandshakeProof::WorkerDialed {
-            proven_peer_token_hashes: checked.proven_peer_token_hashes.clone(),
+        let proof = if checked.proven_peer_token_hashes.is_empty() {
+            self.consume_proxy_added_worker_sign_in_token(claimed, tokens)
+                .await?
+        } else {
+            Some(HandshakeProof::WorkerDialed {
+                proven_peer_token_hashes: checked.proven_peer_token_hashes,
+            })
         };
-        let _ = self
-            .proven_peer_token_hashes
-            .set(checked.proven_peer_token_hashes);
+        let Some(proof) = proof else {
+            return Ok(AuthOutcome::Reject(Rejection::UnknownWorkerOrWrongToken));
+        };
+        let proof = self.proof.get_or_init(|| proof);
 
-        derive_session_authorization(&self.db, &self.config, claimed, &proof, advertised)
+        derive_session_authorization(&self.db, &self.config, claimed, proof, advertised)
             .await?
             .including_failed_peers(checked.failed_peers)
             .into_handshake_outcome(self.user_url_destination_allowlist.clone())
@@ -286,13 +303,14 @@ pub(crate) async fn handle_socket(
     scheduler: Arc<Scheduler>,
     sessions: Arc<SessionsHandle>,
     origin: SessionOrigin,
-) {
+    ip_slot: Option<Arc<OwnedSemaphorePermit>>,
+) -> bool {
     let dialed_by_server = matches!(origin, SessionOrigin::ServerDialed(_));
     debug!(dialed_by_server, "WebSocket connection opened");
     let session = ProtoSession::new(socket, handles, Arc::clone(&scheduler));
     let session = match tokio::time::timeout(HANDSHAKE_TIMEOUT, session.handshake(&origin)).await {
         Ok(Some(s)) => s,
-        Ok(None) => return,
+        Ok(None) => return false,
         Err(_) => {
             warn!(
                 timeout_secs = HANDSHAKE_TIMEOUT.as_secs(),
@@ -309,12 +327,15 @@ pub(crate) async fn handle_socket(
                     ),
                 );
             }
-            return;
+            return false;
         }
     };
-    if let Some(join) = session.attach(&sessions).await {
-        let _ = join.await;
-    }
+    let _ip_slot = ip_slot.filter(|_| session.session_state.proof.proxy_worker_id().is_none());
+    let Some(join) = session.attach(&sessions).await else {
+        return false;
+    };
+    let _ = join.await;
+    true
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -382,7 +403,7 @@ mod authority_tests {
         ServerAuthority {
             db: state.worker_db.clone(),
             config: Arc::clone(&state.config),
-            proven_peer_token_hashes: OnceLock::new(),
+            proof: OnceLock::new(),
             user_url_destination_allowlist: vec![],
         }
     }
@@ -411,7 +432,7 @@ mod authority_tests {
             .unwrap();
 
         assert_eq!(outcome, AuthOutcome::Reject(Rejection::NoCacheSubscribed));
-        assert!(authority.proved_any_token());
+        assert!(authority.proof.get().is_some());
         db.finish().await;
     }
 
@@ -439,9 +460,9 @@ mod authority_tests {
             .await
             .unwrap();
 
-        let HandshakeProof::WorkerDialed {
+        let Some(HandshakeProof::WorkerDialed {
             proven_peer_token_hashes,
-        } = authority.into_proof()
+        }) = authority.proof.into_inner()
         else {
             panic!("a worker-dialed handshake records a worker-dialed proof");
         };
@@ -468,7 +489,7 @@ mod authority_tests {
                 AuthOutcome::Reject(Rejection::UnknownWorkerOrWrongToken)
             );
         }
-        assert!(!authority.proved_any_token());
+        assert!(authority.proof.get().is_none());
     }
 
     use gradient_entity::project_cache::CacheSubscriptionMode;
@@ -740,6 +761,9 @@ mod authority_tests {
             },
             token_projects: vec![rows::project().id.to_string()],
             team_worker: false,
+            can_manage_workers: false,
+            handshake_proof: None,
+            proxy_requested: false,
         };
         let mut dialling = ProtoSession::new(
             socket,

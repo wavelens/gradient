@@ -10,6 +10,7 @@ use super::super::{lookup_id, read_credential};
 use crate::config::*;
 use anyhow::Result;
 use gradient_ci::actions::encrypt_secret_with_file;
+use gradient_db::proxy_added_workers::find_added_worker_by_id;
 use gradient_entity::*;
 use gradient_types::*;
 use sea_orm::{
@@ -27,6 +28,11 @@ impl<'a> StateApplicator<'a> {
         let project_map = self.project_lookup().await?;
 
         for state_worker in config.workers.values() {
+            let worker_id = &state_worker.worker_id;
+            if find_added_worker_by_id(self.db, worker_id).await?.is_some() {
+                return Err(format!("The state file has worker ID `{worker_id}`, but a proxy already added a worker with that ID. Choose another worker ID.").into());
+            }
+
             let (token, _) = read_credential(
                 self.credentials_dir,
                 "worker",

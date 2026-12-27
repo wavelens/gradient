@@ -48,12 +48,15 @@ async fn is_registered(db: &WebDb, worker_id: &str) -> bool {
         || gradient_db::teams::workers::is_team_worker(db, worker_id)
             .await
             .unwrap_or(false)
+        || gradient_db::proxy_added_workers::find_added_worker_by_id(db, worker_id)
+            .await
+            .is_ok_and(|added| added.is_some())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gradient_entity::{team_worker, worker_registration};
+    use gradient_entity::{proxy_added_workers, team_worker, worker_registration};
     use gradient_fixtures::mock::mock_db;
     use sea_orm::MockDatabase;
 
@@ -77,6 +80,7 @@ mod tests {
         let db = mock_db()
             .append_query_results([Vec::<worker_registration::Model>::new()])
             .append_query_results([Vec::<team_worker::Model>::new()])
+            .append_query_results([Vec::<proxy_added_workers::Model>::new()])
             .into_connection();
         let state = gradient_test_support::prelude::test_state(db);
         let failures = ConnectionFailures::default();

@@ -99,6 +99,47 @@ async fn test_delete_state_off_removed_workers_become_inactive_and_unmanaged() {
     test_db.finish().await;
 }
 
+#[tokio::test]
+async fn a_state_worker_with_the_id_of_an_added_worker_is_refused() {
+    let test_db = TestDatabase::create().await;
+    let db = test_db.connection();
+    rows::admin_role()
+        .into_active_model()
+        .insert(&db)
+        .await
+        .unwrap();
+    let state = TemporaryCredentialsDirectoryAndCryptSecretWithStateApply::new();
+    state.write_project_private_key("acme");
+    for worker in ["builder", "shared"] {
+        state.write("worker", worker, "token", "worker-token");
+    }
+
+    for worker_id in ["builder", "shared"] {
+        test_db.execute("DELETE FROM proxy_added_workers").await;
+        let added = MProxyAddedWorkers {
+            worker_id: worker_id.into(),
+            proxy_worker_id: "proxy".into(),
+            display_name: "VM".into(),
+            sign_in_token_hash: None,
+            proxy_proof: json!({}),
+            added_at: now(),
+        };
+        added.into_active_model().insert(&db).await.unwrap();
+        let declared = state_json_with_workers(json!({
+            worker_id: project_worker_and_team_worker()[worker_id]
+        }));
+
+        let error = state.apply(&db, &declared, false).await.unwrap_err();
+        assert!(
+            error.to_string().contains(&format!("`{worker_id}`")),
+            "{error}"
+        );
+    }
+
+    assert!(load_managed_and_active_flags(&test_db).await.is_empty());
+    test_db.finish().await;
+}
+
 fn state_json_with_local_worker(worker_id: &str, projects: Value) -> String {
     json!({
         "users": {
