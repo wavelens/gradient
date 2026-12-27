@@ -232,8 +232,9 @@ A read-only session for one cache is available through the `/cache/{cache}/proto
 - The code in `session/frame.rs` can split each socket into a typed reader and a writer. The writer can hold a control lane and a bulk lane.
 - Control frames go first. A bulk batch can hold no more than 256 KiB.
 - A full bulk queue can never block control replies.
-- Job results (`JobCompleted`, `JobFailed`, `EvalResult`, `ImportRequest`) go ahead of the logs and uploads of other jobs in the bulk lane. They stay behind the earlier logs and uploads of their own job.
+- Job results (`JobCompleted`, `JobFailed`, `EvalResult`, `ImportRequest`) go ahead of other jobs' logs and uploads in the bulk lane. Three such frames in a row trigger a switch to the next oldest waiting frame. Large evaluation results don't block logs or uploads from other jobs. A job's results stay behind that job's own earlier logs and uploads.
 - Job results have their own slots in the bulk lane. A lane full of logs can still accept them.
-- Slow log storage can not hold back other messages. The server can pause the log of a job at 512 KiB of waiting lines and continue it at 256 KiB. Workers below protocol 80 know no pause. The server can stop reading their session at 64 MiB of waiting logs until storage has caught up.
+- Slow log storage doesn't block other messages. The server can write logs for different jobs at the same time, and termination of a job waits only for that job's own logs. Finished jobs get their own write slots.
+- The server can pause the log of a job at 512 KiB of waiting lines and continue it at 256 KiB. At 32 MiB of waiting logs per session, the server also pauses the jobs with the most waiting lines. Workers below protocol 80 know no pause. The server can stop reading their session at 64 MiB of waiting logs until storage has caught up.
 - Chunk payloads (`NarPush`, `UploadChunk`, `EvalCacheChunk`, `LogChunk`) arrive at the handler as slices of the frame, without a copy.
 - The `client::dial` function can disable Nagle's algorithm on every socket. Small control frames go out without waiting for a delayed ACK.

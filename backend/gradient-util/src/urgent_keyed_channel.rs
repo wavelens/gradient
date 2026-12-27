@@ -9,6 +9,8 @@ use std::collections::VecDeque;
 use tokio::sync::mpsc::error::{SendError, TryRecvError};
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 
+const URGENT_ITEMS_BEFORE_OLDEST: usize = 3;
+
 struct Queued<K, T> {
     key: K,
     item: T,
@@ -43,6 +45,7 @@ pub struct Receiver<K, T> {
     incoming: UnboundedReceiver<Queued<K, T>>,
     waiting: VecDeque<Queued<K, T>>,
     urgent_waiting: usize,
+    taken_ahead_count: usize,
 }
 
 impl<K: PartialEq, T> Receiver<K, T> {
@@ -74,28 +77,33 @@ impl<K: PartialEq, T> Receiver<K, T> {
     }
 
     fn take_next(&mut self) -> Option<T> {
-        let position = match self.urgent_waiting {
-            0 => 0,
-            _ => {
+        let position =
+            if self.urgent_waiting == 0 || self.taken_ahead_count == URGENT_ITEMS_BEFORE_OLDEST {
+                0
+            } else {
                 let urgent = self.waiting.iter().find(|queued| queued.urgent)?;
                 self.waiting
                     .iter()
                     .position(|queued| queued.key == urgent.key)?
-            }
-        };
+            };
         let next = self.waiting.remove(position)?;
         self.urgent_waiting -= usize::from(next.urgent);
+        self.taken_ahead_count = match position {
+            0 => 0,
+            _ => self.taken_ahead_count + usize::from(next.urgent),
+        };
         Some(next.item)
     }
 }
 
-/// The channel is unbounded. The sender can choose how many items to add. Urgent items arrive before items of all other keys. Items with the same key always arrive in the order they were sent.
+/// The channel is unbounded. The sender can choose how many items to add. Urgent items arrive ahead of items for all other keys. The oldest waiting item is next after three urgent items in a row. Items with the same key always arrive in the order they were sent.
 pub fn urgent_keyed_channel<K, T>() -> (KeyedUrgentSender<K, T>, Receiver<K, T>) {
     let (tx, incoming) = mpsc::unbounded_channel();
     let receiver = Receiver {
         incoming,
         waiting: VecDeque::new(),
         urgent_waiting: 0,
+        taken_ahead_count: 0,
     };
     (KeyedUrgentSender(tx), receiver)
 }
@@ -130,6 +138,23 @@ mod tests {
         tx.send_before_other_keys("c", 7).unwrap();
 
         assert_eq!(received(&mut rx), [2, 4, 5, 7, 1, 3, 6]);
+    }
+
+    #[test]
+    fn urgent_items_that_never_run_out_leave_a_share_for_the_oldest_items() {
+        let (tx, mut rx) = urgent_keyed_channel();
+        for (key, item) in [("a", 1), ("b", 2), ("a", 3)] {
+            tx.send(key, item).unwrap();
+        }
+
+        let received: Vec<u32> = (0..12)
+            .map(|_| {
+                tx.send_before_other_keys("urgent", 0).unwrap();
+                rx.try_recv().unwrap()
+            })
+            .collect();
+
+        assert_eq!(received, [0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 3]);
     }
 
     #[tokio::test]

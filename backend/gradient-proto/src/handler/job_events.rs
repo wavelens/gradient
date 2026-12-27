@@ -11,6 +11,8 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use futures::FutureExt as _;
+use futures::future::BoxFuture;
 use gradient_graph::writer::RECORD_ROW_COUNT_RANGE;
 use gradient_scheduler::{ReportedTimeline, Scheduler};
 use gradient_types::ids::{DispatchedJobId, EvaluationId};
@@ -30,6 +32,7 @@ use gradient_wire::types::BuildStage;
 use super::inbound::ActiveJobs;
 
 const JOB_EVENT_QUEUE: usize = 64;
+const FINAL_JOB_REPORT_QUEUE: usize = 1024;
 const SLOW_JOB_EVENT: Duration = Duration::from_secs(5);
 const REPORT_LANE_WAIT_MS: &str = "proto.report_lane_wait_ms";
 
@@ -46,7 +49,6 @@ pub(super) enum JobEvent {
         job_id: String,
         assignment_id: DispatchedJobId,
         report: ReportedTimeline,
-        logs_flushed: oneshot::Receiver<()>,
     },
     Failed {
         job_id: String,
@@ -54,7 +56,6 @@ pub(super) enum JobEvent {
         kind: BuildFailureKind,
         missing_paths: Vec<String>,
         metrics: Option<BuildMetrics>,
-        logs_flushed: oneshot::Receiver<()>,
     },
     ImportRequest {
         job_id: String,
@@ -183,6 +184,7 @@ struct QueuedJobReport {
     unapplied_report_guards: Vec<UnappliedReportGuard>,
     capacity_permits: Vec<OwnedSemaphorePermit>,
     combined_report_count: u32,
+    wait_for_log_and_permit: Option<BoxFuture<'static, Option<OwnedSemaphorePermit>>>,
 }
 
 /// Finish messages wait in the lane behind the eval results that the worker sent before them. Shards become Done only at the commit of that eval result. Takes of that job count the shard as held until then.
@@ -226,6 +228,8 @@ pub(super) struct JobEvents {
     tx: Option<mpsc::Sender<QueuedJobReport>>,
     drained: Option<JoinHandle<()>>,
     report_limit: Arc<Semaphore>,
+    final_report_limit: Arc<Semaphore>,
+    report_apply_limit: Arc<Semaphore>,
     queued_finishes: QueuedFinishedShardReportRegistry,
     unapplied_report_count_tx: watch::Sender<usize>,
 }
@@ -242,6 +246,8 @@ impl JobEvents {
             tx: Some(tx),
             drained: Some(drained),
             report_limit: Arc::new(Semaphore::new(JOB_EVENT_QUEUE)),
+            final_report_limit: Arc::new(Semaphore::new(FINAL_JOB_REPORT_QUEUE)),
+            report_apply_limit: Arc::new(Semaphore::new(JOB_EVENT_QUEUE)),
             queued_finishes: QueuedFinishedShardReportRegistry::default(),
             unapplied_report_count_tx: watch::Sender::new(0),
         }
@@ -257,7 +263,15 @@ impl JobEvents {
     }
 
     pub(super) async fn push(&self, event: JobEvent) {
-        self.send(event, None).await;
+        self.send(event, None, None).await;
+    }
+
+    pub(super) async fn push_final_report(
+        &self,
+        event: JobEvent,
+        logs_flushed: oneshot::Receiver<()>,
+    ) {
+        self.send(event, None, Some(logs_flushed)).await;
     }
 
     pub(super) async fn queue_finished_shard_report_as_unapplied(
@@ -300,17 +314,26 @@ impl JobEvents {
 
     pub(super) async fn push_awaited(&self, event: JobEvent) -> oneshot::Receiver<()> {
         let (applied, done) = oneshot::channel();
-        self.send(event, Some(applied)).await;
+        self.send(event, Some(applied), None).await;
         done
     }
 
-    async fn send(&self, event: JobEvent, applied: Option<oneshot::Sender<()>>) {
+    async fn send(
+        &self,
+        event: JobEvent,
+        applied: Option<oneshot::Sender<()>>,
+        logs_flushed: Option<oneshot::Receiver<()>>,
+    ) {
         let Some(tx) = &self.tx else {
             error!(
                 job_id = event.job_id(),
                 "job event lane finished; report dropped"
             );
             return;
+        };
+        let limit = match logs_flushed {
+            Some(_) => &self.final_report_limit,
+            None => &self.report_limit,
         };
         let permit = tokio::select! {
             biased;
@@ -321,7 +344,7 @@ impl JobEvents {
                 );
                 return;
             }
-            acquired = Arc::clone(&self.report_limit).acquire_owned() => match acquired {
+            acquired = Arc::clone(limit).acquire_owned() => match acquired {
                 Ok(permit) => permit,
                 Err(_) => {
                     error!(
@@ -340,6 +363,14 @@ impl JobEvents {
             unapplied_report_guards: vec![guard],
             capacity_permits: vec![permit],
             combined_report_count: 1,
+            wait_for_log_and_permit: logs_flushed.map(|logs_flushed| {
+                let report_apply_limit = Arc::clone(&self.report_apply_limit);
+                async move {
+                    let _ = logs_flushed.await;
+                    report_apply_limit.acquire_owned().await.ok()
+                }
+                .boxed()
+            }),
         };
         if let Err(lost) = tx.send(report).await {
             error!(
@@ -423,6 +454,7 @@ fn push_report(queues: &mut HashMap<String, VecDeque<QueuedJobReport>>, incoming
                 unapplied_report_guards: incoming.unapplied_report_guards,
                 capacity_permits: incoming.capacity_permits,
                 combined_report_count: incoming.combined_report_count,
+                wait_for_log_and_permit: incoming.wait_for_log_and_permit,
             }),
         },
         None => Some(incoming),
@@ -485,10 +517,14 @@ fn spawn_report_apply(
         combined_report_count = report.combined_report_count,
         queue_wait_us,
     );
-    let started = Instant::now();
     tasks
         .spawn(
             async move {
+                let _apply_permit = match report.wait_for_log_and_permit {
+                    Some(permit) => permit.await,
+                    None => None,
+                };
+                let started = Instant::now();
                 handler.apply(report.job_event).await;
                 drop(report.unapplied_report_guards);
                 for applied in report.applied_senders {
@@ -562,20 +598,14 @@ impl ApplyJobEvent for SchedulerJobEvents {
                 job_id,
                 assignment_id,
                 report,
-                logs_flushed,
-            } => {
-                let _ = logs_flushed.await;
-                self.completed(job_id, assignment_id, report).await
-            }
+            } => self.completed(job_id, assignment_id, report).await,
             JobEvent::Failed {
                 job_id,
                 error,
                 kind,
                 missing_paths,
                 metrics,
-                logs_flushed,
             } => {
-                let _ = logs_flushed.await;
                 self.failed(job_id, error, kind, missing_paths, metrics)
                     .await
             }
@@ -1032,6 +1062,7 @@ mod tests {
                 unapplied_report_guards: vec![guard],
                 capacity_permits: vec![permit],
                 combined_report_count: 1,
+                wait_for_log_and_permit: None,
             })
             .await
             .unwrap();
@@ -1447,13 +1478,7 @@ mod tests {
     impl ApplyJobEvent for FlushGatedRecording {
         async fn apply(&self, event: JobEvent) {
             let label = format!("{} {}", event.kind(), event.job_id());
-            match event {
-                JobEvent::Completed { logs_flushed, .. }
-                | JobEvent::Failed { logs_flushed, .. } => {
-                    let _ = logs_flushed.await;
-                }
-                _ => tokio::task::yield_now().await,
-            }
+            tokio::task::yield_now().await;
             self.applied_event_labels.lock().push(label);
             self.label_recorded.notify_waiters();
         }
@@ -1486,12 +1511,11 @@ mod tests {
         (lane, recording)
     }
 
-    fn completed(job_id: &str, logs_flushed: oneshot::Receiver<()>) -> JobEvent {
+    fn completed(job_id: &str) -> JobEvent {
         JobEvent::Completed {
             job_id: job_id.to_owned(),
             assignment_id: DispatchedJobId::now_v7(),
             report: ReportedTimeline::received(Vec::new(), 0),
-            logs_flushed,
         }
     }
 
@@ -1500,7 +1524,7 @@ mod tests {
         let (mut lane, recording) = spawn_lane_with_recorder();
         let (flush_a_tx, flush_a_rx) = oneshot::channel();
 
-        lane.push(completed("job-a", flush_a_rx)).await;
+        lane.push_final_report(completed("job-a"), flush_a_rx).await;
         lane.push(update("job-b")).await;
         recording.wait_for(1).await;
         assert_eq!(recording.applied(), vec!["update job-b"]);
@@ -1533,7 +1557,7 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(1), apply_started.notified())
             .await
             .expect("build_output starts applying");
-        lane.push(completed("job-a", flush_a_rx)).await;
+        lane.push_final_report(completed("job-a"), flush_a_rx).await;
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert!(
             applied_rx.try_recv().is_err(),
@@ -1624,8 +1648,8 @@ mod tests {
         lane.push(stage_job_event("job-b", BuildStage::Build)).await;
         lane.push(build_output_event("job-a")).await;
         lane.push(build_output_event("job-b")).await;
-        lane.push(completed("job-a", flush_a_rx)).await;
-        lane.push(completed("job-b", flush_b_rx)).await;
+        lane.push_final_report(completed("job-a"), flush_a_rx).await;
+        lane.push_final_report(completed("job-b"), flush_b_rx).await;
 
         let mut before_gate = Vec::new();
         for _ in 0..4 {

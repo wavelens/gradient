@@ -773,17 +773,15 @@ impl<'a> InboundContext<'a> {
                         kind,
                         missing_paths: Vec::new(),
                         metrics: None,
-                        logs_flushed,
                     }
                 } else {
                     JobEvent::Completed {
                         job_id,
                         assignment_id,
                         report,
-                        logs_flushed,
                     }
                 };
-                self.job_events.push(event).await;
+                self.job_events.push_final_report(event, logs_flushed).await;
                 true
             }
             ClientMessage::JobFailed {
@@ -821,16 +819,14 @@ impl<'a> InboundContext<'a> {
                         failed_job_outcome(kind),
                         report,
                     );
-                    self.job_events
-                        .push(JobEvent::Failed {
-                            job_id,
-                            error,
-                            kind,
-                            missing_paths,
-                            metrics,
-                            logs_flushed,
-                        })
-                        .await;
+                    let event = JobEvent::Failed {
+                        job_id,
+                        error,
+                        kind,
+                        missing_paths,
+                        metrics,
+                    };
+                    self.job_events.push_final_report(event, logs_flushed).await;
                 }
                 true
             }
@@ -4207,7 +4203,7 @@ mod exec_report_tests {
         active.2.lock()[&node.job_id].attempt
     }
 
-    async fn move_dispatch_to_session(scheduler: &Scheduler, node: &Reattached) {
+    async fn move_dispatch_to_session(scheduler: &Scheduler, nodes: &[Reattached]) {
         let (port, _signals) = tokio::sync::mpsc::unbounded_channel();
         scheduler
             .reattach_worker(
@@ -4216,9 +4212,11 @@ mod exec_report_tests {
                     exec: true,
                     ..Default::default()
                 },
-                ProjectAccess::OnlyListedProjects(HashSet::from([node.job.project_id()])),
+                ProjectAccess::OnlyListedProjects(
+                    nodes.iter().map(|node| node.job.project_id()).collect(),
+                ),
                 Arc::new(port),
-                vec![node.clone()],
+                nodes.to_vec(),
                 gradient_scheduler::ConnectionFacts {
                     reclaims_jobs: true,
                     protocol_version: *gradient_wire::PROTO_VERSIONS.end(),
@@ -4245,16 +4243,42 @@ mod exec_report_tests {
 
     impl ApplyJobEvent for FlushedCompletions {
         async fn apply(&self, event: JobEvent) {
-            if let JobEvent::Completed {
-                job_id,
-                logs_flushed,
-                ..
-            } = event
-            {
-                let _ = logs_flushed.await;
+            if let JobEvent::Completed { job_id, .. } = event {
                 self.0.lock().push(job_id);
             }
         }
+    }
+
+    async fn session_with_running_exec_jobs(
+        state: &Arc<gradient_core::ServerState>,
+        count: usize,
+    ) -> (
+        TestSession,
+        Vec<Reattached>,
+        tokio::sync::mpsc::Receiver<bytes::Bytes>,
+    ) {
+        let (session, sent, _admitted) = TestSession::new(state).await;
+        let jobs: Vec<Reattached> = (0..count)
+            .map(|_| {
+                let pending = pending_exec(ExecJobAttemptId::now_v7());
+                Reattached::single(pending.job_key(), DispatchedJobId::now_v7(), pending)
+            })
+            .collect();
+        move_dispatch_to_session(&session.scheduler, &jobs).await;
+        for job in &jobs {
+            session.active.insert(
+                job.job_id.clone(),
+                ActiveJob {
+                    assignment_id: job.assignment_id,
+                    pending: job.job.clone(),
+                    cluster: None,
+                    input_closure_set: Default::default(),
+                    drv_probe_words: Vec::new(),
+                    cache_full_refusal: false,
+                },
+            );
+        }
+        (session, jobs, sent)
     }
 
     fn worker_metrics() -> ClientMessage {
@@ -4277,25 +4301,8 @@ mod exec_report_tests {
         const LINES: usize = 3000;
         const IN_TIME: Duration = Duration::from_secs(20);
         let state = test_state(empty_db());
-        let (mut session, _sent, _admitted) = TestSession::new(&state).await;
-        let [noisy, fast] = [(); 2].map(|()| {
-            let pending = pending_exec(ExecJobAttemptId::now_v7());
-            Reattached::single(pending.job_key(), DispatchedJobId::now_v7(), pending)
-        });
-        move_dispatch_to_session(&session.scheduler, &fast).await;
-        for node in [&noisy, &fast] {
-            session.active.insert(
-                node.job_id.clone(),
-                ActiveJob {
-                    assignment_id: node.assignment_id,
-                    pending: node.job.clone(),
-                    cluster: None,
-                    input_closure_set: Default::default(),
-                    drv_probe_words: Vec::new(),
-                    cache_full_refusal: false,
-                },
-            );
-        }
+        let (mut session, jobs, _sent) = session_with_running_exec_jobs(&state, 2).await;
+        let [noisy, fast] = jobs.try_into().unwrap();
         let written = Arc::new(gradient_util::sync::Mutex::new(Vec::new()));
         let storage_slots = Arc::new(Semaphore::new(0));
         session.logs = LogLane::spawn(&state.shutdown, {
@@ -4369,6 +4376,67 @@ mod exec_report_tests {
     }
 
     #[tokio::test]
+    async fn a_hanging_log_write_stops_neither_the_session_nor_the_end_of_a_hundred_other_jobs() {
+        const ENDED_JOBS: usize = 100;
+        const IN_TIME: Duration = Duration::from_secs(20);
+        let state = test_state(empty_db());
+        let (mut session, jobs, _sent) =
+            session_with_running_exec_jobs(&state, ENDED_JOBS + 1).await;
+        let hanging = LogTarget::ExecAttempt(
+            session
+                .active
+                .exec_attempt(&jobs[ENDED_JOBS].job_id)
+                .unwrap(),
+        );
+        let storage_slots = Arc::new(Semaphore::new(0));
+        session.logs = LogLane::spawn(&state.shutdown, {
+            let storage_slots = Arc::clone(&storage_slots);
+            move |target, _| {
+                let storage_slots = Arc::clone(&storage_slots);
+                async move {
+                    if target == hanging {
+                        std::future::pending::<()>().await;
+                    }
+                    storage_slots.acquire().await.unwrap().forget();
+                }
+            }
+        });
+        let reports = Reports::default();
+        session.job_events = JobEvents::spawn(
+            &state.shutdown,
+            "w1",
+            FlushedCompletions(Arc::clone(&reports)),
+        );
+
+        let (mut ctx, uploads) = session.split();
+        tokio::time::timeout(IN_TIME, async {
+            for job in jobs.iter().rev() {
+                let line = ClientMessage::LogChunk {
+                    job_id: job.job_id.clone(),
+                    data: bytes::Bytes::from_static(b"line"),
+                };
+                assert!(ctx.handle(line, uploads).await);
+            }
+            for job in &jobs[..ENDED_JOBS] {
+                assert!(ctx.handle(completed(job), uploads).await);
+            }
+            assert!(ctx.handle(worker_metrics(), uploads).await);
+        })
+        .await
+        .expect("job ends that wait for their log stop no message of the session");
+        assert!(reports.lock().is_empty());
+
+        storage_slots.add_permits(ENDED_JOBS);
+        tokio::time::timeout(IN_TIME, async {
+            while reports.lock().len() < ENDED_JOBS {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("every other job ends while one log write hangs");
+    }
+
+    #[tokio::test]
     async fn reports_of_a_node_waiting_for_its_take_over_are_replayed_once_taken_over() {
         let state = test_state(empty_db());
         let (mut session, node, reports, _sent) =
@@ -4383,7 +4451,7 @@ mod exec_report_tests {
             ctx.handle_frame_with_size(completed(&node), 0, uploads)
                 .await
         );
-        move_dispatch_to_session(ctx.scheduler, &node).await;
+        move_dispatch_to_session(ctx.scheduler, std::slice::from_ref(&node)).await;
         assert!(
             ctx.attach_taken_over_cluster(&node.job_id, Some(node.clone()), uploads)
                 .await
@@ -4411,7 +4479,7 @@ mod exec_report_tests {
             ctx.handle_frame_with_size(completed(&node), 0, uploads)
                 .await
         );
-        move_dispatch_to_session(ctx.scheduler, &node).await;
+        move_dispatch_to_session(ctx.scheduler, std::slice::from_ref(&node)).await;
         assert!(
             ctx.attach_taken_over_cluster(&node.job_id, None, uploads)
                 .await
@@ -4609,7 +4677,7 @@ mod exec_report_tests {
             sent.try_recv().is_err(),
             "the request waits for the take-over"
         );
-        move_dispatch_to_session(ctx.scheduler, &node).await;
+        move_dispatch_to_session(ctx.scheduler, std::slice::from_ref(&node)).await;
         assert!(
             ctx.attach_taken_over_cluster(&node.job_id, Some(node.clone()), uploads)
                 .await
@@ -4683,7 +4751,7 @@ mod exec_report_tests {
             .await
         );
         assert!(sent.try_recv().is_err(), "the scheduler sends the abort");
-        move_dispatch_to_session(ctx.scheduler, &node).await;
+        move_dispatch_to_session(ctx.scheduler, std::slice::from_ref(&node)).await;
         assert!(
             ctx.attach_taken_over_cluster(&node.job_id, Some(node.clone()), uploads)
                 .await

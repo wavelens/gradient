@@ -219,6 +219,11 @@ impl WireMessage for ClientMessage {
             }
             ClientMessage::UploadFinished { request_id, .. }
             | ClientMessage::UploadCancel { request_id } => job_ids_by_upload.remove(request_id),
+            ClientMessage::JobCompleted { job_id, .. }
+            | ClientMessage::JobFailed { job_id, .. } => {
+                job_ids_by_upload.retain(|_, upload_job_id| upload_job_id != job_id);
+                Some(job_id.clone())
+            }
             _ => ClientMessage::job_id(self).map(str::to_owned),
         }
     }
@@ -1697,6 +1702,45 @@ mod writer_tests {
             Err(SendError::Stalled)
         );
         assert_eq!(writer.send_msg(&job_completed("fast")).await, Ok(()));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn logs_get_through_while_an_evaluation_always_has_a_result_waiting() {
+        let (writer, _control_rx, mut bulk_rx) =
+            unwired_writer(WRITER_QUEUE_DEPTH, Duration::from_secs(5));
+        for _ in 0..WRITER_QUEUE_DEPTH {
+            writer.send_msg(&log_line("build", "x")).await.unwrap();
+        }
+        writer.send_msg(&eval_result("eval")).await.unwrap();
+        let evaluation = async {
+            for _ in 0..2 * WRITER_QUEUE_DEPTH {
+                writer.send_msg(&eval_result("eval")).await.unwrap();
+                drop(bulk_rx.try_recv().unwrap());
+                tokio::task::yield_now().await;
+            }
+        };
+
+        let last = log_line("build", "last");
+        let (log_sent, ()) = tokio::join!(writer.send_msg(&last), evaluation);
+        assert_eq!(log_sent, Ok(()));
+    }
+
+    #[tokio::test]
+    async fn the_final_report_of_a_job_ends_the_tracking_of_its_uploads() {
+        let (writer, _control_rx, _bulk_rx) =
+            unwired_writer(WRITER_QUEUE_DEPTH, Duration::from_secs(5));
+        for (job_id, request_id) in [("done", 1), ("running", 2), ("done", 3)] {
+            let request = upload_request(job_id, request_id);
+            writer.send_msg(&request).await.unwrap();
+        }
+
+        writer.send_msg(&job_completed("done")).await.unwrap();
+
+        let bulk_tx = writer.bulk_tx.as_ref().unwrap();
+        assert_eq!(
+            *bulk_tx.job_ids_by_upload.lock(),
+            HashMap::from([(2, "running".to_owned())])
+        );
     }
 
     #[tokio::test]
