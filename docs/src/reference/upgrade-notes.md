@@ -375,6 +375,7 @@ ORDER BY cache.name, stored.package;
 - The same answer has a new `exec` field. The field can count queued exec jobs that no connected worker can take.
 - `GET /board/jobs/counts` is new. The detail of a pending job has a new `pending_job` field.
 - `local_priority: null` can clear the local priority of a cache.
+- Worker lists have a new `via` field with the worker ID and display name of the proxy that added the worker. Added workers accept only changes of `draining` and answer `409` for all other changes.
 - The admin API no longer accepts a GitHub Enterprise `host` for new GitHub Apps. Apps can only be created on github.com.
 - Cache subscriptions have a new `public` field. Caches have a new `public_caches_using_login` field.
 - Sign-ins with an unconfirmed email address now get the code `email_not_verified`.

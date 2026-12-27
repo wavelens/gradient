@@ -47,9 +47,20 @@ fn worker_entry() -> Value {
         "enable_exec": false,
         "enable_eval": true,
         "enable_build": true,
+        "can_manage_workers": true,
+        "max_added_workers": 7,
         "connected": false,
-        "requested_by_admin": false
+        "requested_by_admin": false,
+        "via": { "worker_id": "[uuid126]", "display_name": "proxy" }
     })
+}
+
+fn worker_entry_of_an_older_server() -> Value {
+    let mut entry = worker_entry();
+    for field in ["can_manage_workers", "max_added_workers", "via"] {
+        entry.as_object_mut().unwrap().remove(field);
+    }
+    entry
 }
 
 #[tokio::test]
@@ -336,6 +347,23 @@ async fn list_team_workers_decodes_entries() {
     let (_s, client) = serve("GET", "teams/ops/workers", json!([worker_entry()])).await;
     let workers = client.teams().list_team_workers("ops").await.unwrap();
     assert_eq!(workers[0].display_name, "builder");
+    assert!(workers[0].can_manage_workers);
+    assert_eq!(workers[0].max_added_workers, 7);
+    assert_eq!(workers[0].via.as_ref().unwrap().display_name, "proxy");
+}
+
+#[tokio::test]
+async fn list_team_workers_decodes_entries_of_an_older_server() {
+    let (_s, client) = serve(
+        "GET",
+        "teams/ops/workers",
+        json!([worker_entry_of_an_older_server()]),
+    )
+    .await;
+    let workers = client.teams().list_team_workers("ops").await.unwrap();
+    assert!(!workers[0].can_manage_workers);
+    assert_eq!(workers[0].max_added_workers, 0);
+    assert!(workers[0].via.is_none());
 }
 
 #[tokio::test]

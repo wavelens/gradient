@@ -116,6 +116,7 @@ pub fn mock_database_returning_task_row_for_lock(task: &MTask) -> MockDatabase {
 
 pub fn with_eval_worker(db: MockDatabase) -> MockDatabase {
     db.append_query_results([vec![worker_registration(true, true)]])
+        .append_query_results([Vec::<gradient_entity::team_project::Model>::new()])
 }
 
 #[derive(Debug)]

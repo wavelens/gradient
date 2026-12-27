@@ -27,7 +27,8 @@ use crate::error::{WebError, WebResult};
 use crate::helpers::ok_json;
 use crate::resource::Resource;
 pub use gradient_api_types::{
-    AdminWorkerListEntry, UpdateWorkerRequest, WorkerOwningTeam, WorkerProjectRegistration,
+    AdminWorkerListEntry, ProxyWorker, UpdateWorkerRequest, WorkerOwningTeam,
+    WorkerProjectRegistration,
 };
 
 #[derive(Deserialize, utoipa::ToSchema)]
@@ -38,6 +39,7 @@ pub struct UpdateAllWorkersRequest {
 struct WorkerRows {
     team_workers: Vec<(MTeamWorker, MTeam)>,
     registrations: Vec<MWorkerRegistration>,
+    added_workers: Vec<MProxyAddedWorkers>,
     team_projects: HashMap<TeamId, Vec<ProjectId>>,
     projects: HashMap<Uuid, BoardProject>,
 }
@@ -53,6 +55,7 @@ fn build_admin_worker_list_entries_by_worker_id(
         .iter()
         .map(|(worker, _)| worker.worker_id.as_str())
         .chain(rows.registrations.iter().map(|row| row.worker_id.as_str()))
+        .chain(rows.added_workers.iter().map(|row| row.worker_id.as_str()))
         .chain(live.keys().map(String::as_str))
         .collect();
     let mut entries: BTreeMap<String, AdminWorkerListEntry> = worker_ids
@@ -71,6 +74,7 @@ fn build_admin_worker_list_entries_by_worker_id(
                 ),
                 live: live.get(worker_id).map(Into::into),
                 requested_by_admin: scheduler.drained_workers.contains(worker_id),
+                via: None,
             };
             (worker_id.to_owned(), entry)
         })
@@ -112,7 +116,49 @@ fn build_admin_worker_list_entries_by_worker_id(
             managed: registration.managed,
         });
     }
+
+    let mut worker_proxy_and_name_by_id: HashMap<String, (String, Option<String>)> = live
+        .into_values()
+        .filter_map(|worker| Some((worker.id, (worker.proxy_worker_id?, None))))
+        .collect();
+    for row in rows.added_workers {
+        worker_proxy_and_name_by_id
+            .insert(row.worker_id, (row.proxy_worker_id, Some(row.display_name)));
+    }
+    for (worker_id, (proxy_worker_id, display_name)) in worker_proxy_and_name_by_id {
+        fill_worker_from_proxy(&mut entries, &worker_id, proxy_worker_id, display_name);
+    }
     entries.into_values().collect()
+}
+
+fn fill_worker_from_proxy(
+    entries: &mut BTreeMap<String, AdminWorkerListEntry>,
+    worker_id: &str,
+    proxy_worker_id: String,
+    display_name: Option<String>,
+) {
+    let (team, registrations, projects, proxy_name) = entries
+        .get(&proxy_worker_id)
+        .map(|proxy| {
+            (
+                proxy.team.clone(),
+                proxy.registrations.clone(),
+                proxy.projects.clone(),
+                proxy.display_name.clone(),
+            )
+        })
+        .unwrap_or_default();
+    let Some(entry) = entries.get_mut(worker_id) else {
+        return;
+    };
+    entry.display_name = display_name;
+    entry.team = team;
+    entry.registrations = registrations;
+    entry.projects = projects;
+    entry.via = Some(ProxyWorker {
+        display_name: proxy_name.unwrap_or_else(|| proxy_worker_id.clone()),
+        worker_id: proxy_worker_id,
+    });
 }
 
 async fn load_full_admin_worker_list(
@@ -121,6 +167,7 @@ async fn load_full_admin_worker_list(
 ) -> WebResult<Vec<AdminWorkerListEntry>> {
     let team_workers = gradient_db::teams::workers::load_all_workers_with_team(db).await?;
     let registrations = gradient_db::worker_registrations::all_worker_registrations(db).await?;
+    let added_workers = gradient_db::proxy_added_workers::load_all_added_workers(db).await?;
     let team_projects =
         gradient_db::teams::workers::team_id_to_projects_granted_with_workers(db).await?;
     let project_ids: Vec<Uuid> = team_projects
@@ -147,6 +194,7 @@ async fn load_full_admin_worker_list(
         WorkerRows {
             team_workers,
             registrations,
+            added_workers,
             team_projects,
             projects,
         },
@@ -186,7 +234,7 @@ async fn find_admin_worker(
     operation_id = "listWorkers",
     tag = "admin",
     summary = "List workers",
-    description = "List all workers in the instance. Team workers, project registrations and workers that connect without registration all appear here. Entries include the owning team and the project registration. Entries also list the projects that belong to the worker, the connection status and live information for connected workers. Admin drains keep `requested_by_admin` true while active. A reconnect or server restart doesn't clear the drain. Only an admin can clear the drain. Requests need `superuser`.",
+    description = "List all workers in the instance. Team workers, project registrations and workers that connect without registration all appear here. Entries include the owning team and the project registration. Entries also list the projects that belong to the worker, the connection status and live information for connected workers. Workers added by a proxy have `via` set to the proxy and take team, registrations and projects from it. Admin drains keep `requested_by_admin` true while active. A reconnect or server restart doesn't clear the drain. Only an admin can clear the drain. Requests need `superuser`.",
     responses((status = OK, description = "Worker List", body = Vec<AdminWorkerListEntry>), WebError)
 )]
 pub async fn get_workers(
@@ -204,7 +252,7 @@ pub async fn get_workers(
     operation_id = "setAllWorkersDraining",
     tag = "admin",
     summary = "Drain all workers or undrain them",
-    description = "Start an admin drain on all workers of `listWorkers` that don't have an admin drain yet (`draining: true`). Include offline workers. These workers drain on connect. Cancel all admin drains (`draining: false`). Workers that drain by themselves continue to drain. Repeated calls leave state unchanged. Treat an empty list as success. Return the full list as `listWorkers`. Require `superuser`.",
+    description = "Start an admin drain on all workers of `listWorkers` that don't have an admin drain yet (`draining: true`). Include offline workers. These workers drain on connect. Proxy drains apply to the workers that the proxy added. Those workers don't get their own admin drain. Cancel all admin drains (`draining: false`). Workers that drain by themselves continue to drain. Repeated calls leave state unchanged. Treat an empty list as success. Return the full list as `listWorkers`. Require `superuser`.",
     request_body = UpdateAllWorkersRequest,
     responses((status = OK, description = "Worker List", body = Vec<AdminWorkerListEntry>), WebError)
 )]
@@ -218,6 +266,7 @@ pub async fn set_all_workers_draining(
     for worker in workers
         .iter()
         .filter(|worker| worker.requested_by_admin != body.draining)
+        .filter(|worker| !(body.draining && worker.via.is_some()))
     {
         start_or_cancel_worker_admin_drain(&scheduler, &worker.worker_id, body.draining).await?;
     }

@@ -22,6 +22,10 @@ pub(crate) enum ProjectRefusal {
     TeamWorkerManagedOnTeamPage,
     #[error("A project can't drain a worker. Drain it in the team or admin area.")]
     ProjectWorkerPageCannotDrainWorkerOnSharedMachine,
+    #[error(
+        "The proxy \"{proxy}\" of this worker is a team worker or can serve other projects too. Drain the worker in the Team area or the Admin area."
+    )]
+    ProjectCannotDrainWorkerOnSharedProxy { proxy: String },
     #[error("{reason}")]
     InvalidSecretName { reason: String },
     #[error("secret value is empty")]
@@ -84,6 +88,7 @@ impl Refusal for ProjectRefusal {
             Self::GitServerSshHostKeyReadFailed { .. } => RefusalStatus::BadGateway,
             Self::TeamWorkerManagedOnTeamPage
             | Self::ProjectWorkerPageCannotDrainWorkerOnSharedMachine
+            | Self::ProjectCannotDrainWorkerOnSharedProxy { .. }
             | Self::DeclaredInServerStateConfiguration
             | Self::ManagedSecret { .. }
             | Self::UnusableSopsKey { .. }

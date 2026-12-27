@@ -11,7 +11,7 @@ use crate::endpoints::tasks::error_message_if_caller_can_edit_task;
 use crate::error::{WebError, WebResult};
 use crate::helpers::ok_json;
 use crate::scope::{Member, ProjectScope};
-use axum::Json;
+use axum::{Extension, Json};
 pub use gradient_api_types::{
     GitAccessReadiness, ProjectReadinessResponse, ProjectReadinessWorkers,
     ProjectSubscriptionReadinessCache, ProjectTaskReadinessEntry, TaskRepositoryFetchStatus,
@@ -19,12 +19,42 @@ pub use gradient_api_types::{
 };
 use gradient_db::WebDb;
 use gradient_db::lookup::by_ids;
+use gradient_db::projects::workers::list_eval_capable_worker_ids;
+use gradient_pool::WorkerInfo;
+use gradient_scheduler::Scheduler;
 use gradient_types::permissions::Permission;
 use gradient_types::*;
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+fn worker_can_evaluate(worker_id: &str, connected: &[WorkerInfo]) -> bool {
+    let is_proxy = connected
+        .iter()
+        .any(|worker| worker.id == worker_id && worker.manages_workers);
+    !is_proxy
+        || connected.iter().any(|worker| {
+            !worker.draining
+                && ((worker.id == worker_id
+                    && worker.vm_kinds.iter().any(|kind| kind.capabilities.eval))
+                    || (worker.proxy_worker_id.as_deref() == Some(worker_id)
+                        && worker.capabilities.eval))
+        })
+}
+
+async fn has_evaluating_worker(
+    db: &WebDb,
+    project: ProjectId,
+    connected: &[WorkerInfo],
+) -> WebResult<bool> {
+    Ok(list_eval_capable_worker_ids(db, project)
+        .await?
+        .iter()
+        .any(|worker_id| worker_can_evaluate(worker_id, connected)))
+}
 
 async fn worker_readiness(
     db: &WebDb,
+    scheduler: &Scheduler,
     project: ProjectId,
     caller: &MUser,
     manages_workers: bool,
@@ -60,11 +90,8 @@ async fn worker_readiness(
         })
     };
 
-    let registered = gradient_db::worker_registrations::of_project(db, project)
-        .await?
-        .iter()
-        .filter(|r| r.active)
-        .count();
+    let registrations = gradient_db::worker_registrations::of_project(db, project).await?;
+    let connected = scheduler.all_connected_workers().await.unwrap_or_default();
     let granted = |with_workers: bool| -> Vec<TeamReadinessEntry> {
         grants
             .iter()
@@ -80,11 +107,8 @@ async fn worker_readiness(
         .collect();
 
     Ok(ProjectReadinessWorkers {
-        ready: gradient_db::projects::workers::project_has_eval_capable_worker_registration(
-            db, project,
-        )
-        .await?,
-        registered,
+        ready: has_evaluating_worker(db, project, &connected).await?,
+        registered: registrations.iter().filter(|r| r.active).count(),
         teams: granted(true),
         teams_granted_without_workers: granted(false),
         teams_you_can_grant,
@@ -120,7 +144,7 @@ async fn repository_readiness(
     operation_id = "getProjectReadiness",
     tag = "projects",
     summary = "Project Readiness",
-    description = "Show what this project needs before an evaluation run. These items include workers that can run evaluations, a cache subscription with write access, and repository access for each task. Only callers with `manageWorkers` can view the list of teams that the caller can grant with workers. Only callers with `editTask` can view repository errors.",
+    description = "Show what this project needs before an evaluation run. These items include workers that can run evaluations, a cache subscription with write access, and repository access for each task. Connected proxies only count, when their VM kind or the added workers can run the evaluation. Only callers with `manageWorkers` can view the list of teams that the caller can grant with workers. Only callers with `editTask` can view repository errors.",
     params(ProjectPath),
     responses((status = OK, description = "OK", body = ProjectReadinessResponse), WebError)
 )]
@@ -132,6 +156,7 @@ pub async fn get_project_readiness(
         db,
         ..
     }: ProjectScope<Member>,
+    Extension(scheduler): Extension<Arc<Scheduler>>,
 ) -> WebResult<Json<BaseResponse<ProjectReadinessResponse>>> {
     let allowed = |permission| {
         let api_key = api_key.as_ref();
@@ -147,7 +172,8 @@ pub async fn get_project_readiness(
     let manages_workers = allowed(Permission::ManageWorkers).await?;
     let edits_tasks = allowed(Permission::EditTask).await?;
 
-    let workers = worker_readiness(&db.web_db, project.id, &user, manages_workers).await?;
+    let workers =
+        worker_readiness(&db.web_db, &scheduler, project.id, &user, manages_workers).await?;
     let cache = ProjectSubscriptionReadinessCache {
         ready: gradient_db::projects::caches::project_has_writable_cache(&db.web_db, project.id)
             .await?,

@@ -12,6 +12,10 @@ use crate::endpoints::projects::workers::{
     check_max_added_workers, encrypt_for_dialing, live_workers, patch_changes_worker_fields,
     patch_edits_managed_fields, worker_connection,
 };
+use crate::endpoints::proxy_workers::{
+    find_added_worker_in_team, insert_workers_after_proxies,
+    reject_non_draining_added_worker_change,
+};
 use crate::endpoints::worker_setup::WorkerRegistrationResponse;
 use crate::endpoints::worker_setup::make_new_worker_registration_response_with_nixos_config;
 use crate::error::{WebError, WebResult};
@@ -23,7 +27,7 @@ use crate::resource::Resource;
 use crate::scope::{Admin, Member, TeamScope};
 use axum::extract::State;
 use axum::{Extension, Json};
-pub use gradient_api_types::TeamWorkerEntry;
+pub use gradient_api_types::{ProxyWorker, TeamWorkerEntry};
 use gradient_core::ServerState;
 use gradient_db::WebDb;
 use gradient_pool::WorkerInfo;
@@ -59,6 +63,39 @@ fn team_worker_entry_from_worker_row_connection_state_live_info_and_admin_reques
         connection,
         live,
         requested_by_admin,
+        via: None,
+    }
+}
+
+fn worker_entry_from_proxy_row(
+    proxy: &TeamWorkerEntry,
+    worker: MProxyAddedWorkers,
+    connection: WorkerConnection,
+    live: Option<WorkerLiveInfo>,
+    requested_by_admin: bool,
+) -> TeamWorkerEntry {
+    TeamWorkerEntry {
+        worker_id: worker.worker_id,
+        display_name: worker.display_name,
+        registered_at: worker.added_at,
+        active: proxy.active,
+        managed: proxy.managed,
+        url: None,
+        gradient_ci: proxy.gradient_ci,
+        enable_network: proxy.enable_network,
+        enable_secrets: proxy.enable_secrets,
+        enable_exec: proxy.enable_exec,
+        enable_eval: proxy.enable_eval,
+        enable_build: proxy.enable_build,
+        can_manage_workers: false,
+        max_added_workers: 0,
+        connection,
+        live,
+        requested_by_admin,
+        via: Some(ProxyWorker {
+            worker_id: proxy.worker_id.clone(),
+            display_name: proxy.display_name.clone(),
+        }),
     }
 }
 
@@ -81,10 +118,21 @@ async fn granted_projects(db: &WebDb, team: TeamId) -> WebResult<HashSet<Project
     )
 }
 
-async fn find_team_worker(db: &WebDb, team: TeamId, worker_id: &str) -> WebResult<MTeamWorker> {
-    gradient_db::teams::workers::worker_of_team(db, team, worker_id)
+async fn team_admin_set_worker_drain(
+    db: &WebDb,
+    scheduler: &Scheduler,
+    team: TeamId,
+    worker_id: &str,
+    body: &PatchWorkerRequest,
+) -> WebResult<()> {
+    let added = find_added_worker_in_team(db, team, worker_id)
         .await?
-        .or_not_found(Resource::TeamWorker)
+        .or_not_found(Resource::TeamWorker)?;
+    reject_non_draining_added_worker_change(&added.proxy_name, body)?;
+    match body.draining {
+        Some(draining) => start_or_cancel_worker_admin_drain(scheduler, worker_id, draining).await,
+        None => Ok(()),
+    }
 }
 
 #[utoipa::path(
@@ -93,7 +141,7 @@ async fn find_team_worker(db: &WebDb, team: TeamId, worker_id: &str) -> WebResul
     operation_id = "listTeamWorkers",
     tag = "teams",
     summary = "List team workers",
-    description = "A team worker serves every project that grants the team its workers. `last_error` is shown to team Admins.",
+    description = "A team worker serves every project that grants the team its workers. `last_error` is shown to team Admins. Entries of added workers follow the entry of their proxy, even while they wait to reconnect. Each has `via` with the worker ID and display name of the proxy and has the permissions of the proxy. Workers with their own drain make `requested_by_admin` true. Proxy drains only set `live.draining` on workers that proxies add.",
     params(TeamPath),
     responses((status = OK, description = "OK", body = Vec<TeamWorkerEntry>), WebError)
 )]
@@ -126,6 +174,18 @@ pub async fn get_team_workers(
             ),
         );
     }
+    let entries = insert_workers_after_proxies(
+        &db.web_db,
+        entries,
+        |entry| &entry.worker_id,
+        |proxy, worker| {
+            let connection = worker_connection(&live_workers, failures, &worker.worker_id);
+            let live = team_worker_live(&live_workers, &worker.worker_id);
+            let requested_by_admin = scheduler.drained_workers.contains(&worker.worker_id);
+            worker_entry_from_proxy_row(proxy, worker, connection, live, requested_by_admin)
+        },
+    )
+    .await?;
 
     Ok(ok_json(entries))
 }
@@ -220,7 +280,7 @@ pub async fn post_team_worker(
     operation_id = "patchTeamWorker",
     tag = "teams",
     summary = "Change team worker",
-    description = "Requests require admin permission for the team. Disabling a worker can abort jobs of that worker that run in granted projects. `draining` can start a drain or cancel a drain. The worker can accept no new jobs and can finish jobs in progress.",
+    description = "Requests require admin permission for the team. Disabling a worker can abort jobs of that worker that run in granted projects. `draining` can start a drain or cancel a drain. The worker can accept no new jobs and can finish jobs in progress. Workers added by a proxy accept only `draining` and return `409` for other fields.",
     params(TeamPath, ("worker_id" = String, Path)),
     request_body = PatchWorkerRequest,
     responses((status = OK, description = "OK", body = String, content_type = "application/json"), WebError)
@@ -236,7 +296,25 @@ pub async fn patch_team_worker(
     let worker_id: String = params.param("worker_id")?;
     let fields = patch_changes_worker_fields(&body);
 
-    let worker = find_team_worker(&db.web_db, team.id, &worker_id).await?;
+    let Some(worker) =
+        gradient_db::teams::workers::worker_of_team(&db.web_db, team.id, &worker_id).await?
+    else {
+        team_admin_set_worker_drain(&db.web_db, &scheduler, team.id, &worker_id, &body).await?;
+        if body.draining.is_some() {
+            audit
+                .write(
+                    Action::TeamWorkerUpdate,
+                    EventOwner::team(team.id),
+                    serde_json::json!({
+                        "team_id": team.id.to_string(),
+                        "worker_id": worker_id,
+                        "fields": fields["fields"],
+                    }),
+                )
+                .await;
+        }
+        return Ok(ok_json("ok".to_string()));
+    };
     check_max_added_workers(body.max_added_workers)?;
     if worker.managed && patch_edits_managed_fields(&body) {
         return Err(SharedRefusal::WorkerManagedByState.into());
@@ -298,7 +376,7 @@ pub async fn patch_team_worker(
     operation_id = "deleteTeamWorker",
     tag = "teams",
     summary = "Delete team worker",
-    description = "Needs Admin in the team.",
+    description = "Needs Admin in the team. A worker added by a proxy returns `409`. Remove it on the proxy.",
     params(TeamPath, ("worker_id" = String, Path)),
     responses((status = OK, description = "OK", body = String, content_type = "application/json"), WebError)
 )]
@@ -311,7 +389,17 @@ pub async fn delete_team_worker(
 ) -> WebResult<Json<BaseResponse<String>>> {
     let worker_id: String = params.param("worker_id")?;
 
-    let worker = find_team_worker(&db.web_db, team.id, &worker_id).await?;
+    let Some(worker) =
+        gradient_db::teams::workers::worker_of_team(&db.web_db, team.id, &worker_id).await?
+    else {
+        let added = find_added_worker_in_team(&db.web_db, team.id, &worker_id)
+            .await?
+            .or_not_found(Resource::TeamWorker)?;
+        return Err(SharedRefusal::WorkerManagedByProxy {
+            proxy: added.proxy_name,
+        }
+        .into());
+    };
     if worker.managed && worker.host_name.is_none() {
         return Err(SharedRefusal::WorkerManagedByState.into());
     }

@@ -28,6 +28,34 @@ async fn list_workers_returns_vec() {
 }
 
 #[tokio::test]
+async fn list_workers_decodes_entries_of_an_older_server() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/projects/my-project/workers"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(ok(serde_json::json!([{
+                "worker_id": "w1", "display_name": "builder",
+                "registered_at": "2026-11-01T00:00:00", "active": true,
+                "gradient_ci": false, "enable_network": true, "enable_secrets": true,
+                "enable_exec": false, "enable_eval": true, "enable_build": true,
+                "connected": false
+            }]))),
+        )
+        .mount(&server)
+        .await;
+
+    let client = Client::builder()
+        .base_url(server.uri())
+        .token("t")
+        .build()
+        .unwrap();
+    let workers = client.workers().list("my-project").await.unwrap();
+    assert!(!workers[0].can_manage_workers);
+    assert_eq!(workers[0].max_added_workers, 0);
+    assert!(!workers[0].requested_by_admin);
+}
+
+#[tokio::test]
 async fn create_worker_returns_response() {
     let server = MockServer::start().await;
     Mock::given(method("POST"))

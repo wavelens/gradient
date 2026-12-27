@@ -90,6 +90,10 @@ pub enum SharedRefusal {
     LastAdmin(Resource),
     #[error("worker is managed by server state")]
     WorkerManagedByState,
+    #[error(
+        "Proxy \"{proxy}\" registered this worker. The only change possible here is draining. Rename or delete the worker at the proxy instead."
+    )]
+    WorkerManagedByProxy { proxy: String },
     #[error("Keep max_added_workers between 0 and 1000")]
     MaxAddedWorkersOutOfRange,
     #[error(
@@ -176,6 +180,7 @@ impl Refusal for SharedRefusal {
             | Self::RepositoryStateFetchFailed { .. } => RefusalStatus::BadRequest,
             Self::LastAdmin(_)
             | Self::WorkerManagedByState
+            | Self::WorkerManagedByProxy { .. }
             | Self::NameReservedForFormerMembers => RefusalStatus::Conflict,
             Self::TooManyUploadChunks { .. } | Self::RequestBodyTooLarge => {
                 RefusalStatus::PayloadTooLarge
