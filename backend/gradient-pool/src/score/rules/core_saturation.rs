@@ -72,7 +72,8 @@ fn job_exceeds_cpu_capacity(
     instance: &InstanceContext,
 ) -> bool {
     let expected = expected_millicores(job.build_estimate(), instance, metrics.full_cores());
-    exceeds_cpu_capacity(metrics, expected)
+    let reserved = metrics.waiting_build_reserved_millicores;
+    exceeds_cpu_capacity(metrics, expected.saturating_add(reserved))
 }
 
 fn smallest_build_exceeds_cpu_capacity(metrics: &WorkerMetricsView) -> bool {
@@ -125,12 +126,17 @@ impl ScoreRule for CoreSaturationRule {
             estimate.capacity_check(job, worker, instance),
             worker.metrics.as_ref(),
         ) {
-            (Some(CapacityCheck::PhaseOverlap(overlap)), _) => {
+            (Some(CapacityCheck::PhaseOverlap(overlap)), Some(metrics)) => {
                 let peaks = overlap.peaks;
+                let reserved_cpu = u64::from(metrics.waiting_build_reserved_millicores);
+                let reserved_ram = match metrics.waiting_build_ram_free_seconds {
+                    Some(_) => 0,
+                    None => metrics.ram_reserved_for_waiting_build_mb,
+                };
                 let cpu_full = overlap.worker_cpu_millicores > 0
-                    && peaks.peak_cpu_millicores > overlap.worker_cpu_millicores;
-                let ram_full =
-                    overlap.worker_ram_mb > 0 && peaks.peak_ram_mb > overlap.worker_ram_mb;
+                    && peaks.peak_cpu_millicores + reserved_cpu > overlap.worker_cpu_millicores;
+                let ram_full = overlap.worker_ram_mb > 0
+                    && peaks.peak_ram_mb + reserved_ram > overlap.worker_ram_mb;
                 cpu_full || ram_full
             }
             (
@@ -164,17 +170,17 @@ impl ScoreRule for CoreSaturationRule {
     }
 
     fn description(&self) -> &'static str {
-        "Build jobs wait when a worker's CPU cores or RAM cannot fit a new build alongside the running builds. Workers always accept the first build."
+        "Build jobs wait when a worker's CPU cores or RAM cannot fit a new build alongside the running builds. Smaller builds also leave free the cores of a waiting build that already has enough RAM, from 10 minutes after its first expected start. Workers always accept the first build."
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::estimate::BuildEstimate;
+    use crate::estimate::{BuildEstimate, BuildResourceTimeline};
     use crate::score::context::{ScoredBuild, ScoredJob};
     use gradient_types::ids::ProjectId;
-    use gradient_wire::types::BuildSpecKind;
+    use gradient_wire::types::{BuildSpecKind, ResourceUsageSegment};
 
     fn build_job(avg_cores: Option<f64>) -> ScoredJob<'static> {
         build_job_with(avg_cores, ScoredBuild::default())
@@ -282,6 +288,48 @@ mod tests {
             worker_with_128_cores(20, 127_000),
             Some(0.5)
         ));
+    }
+
+    #[test]
+    fn reject_candidate_for_reserved_cores() {
+        let phases = [BuildResourceTimeline {
+            job_key: "running".into(),
+            elapsed_ms: 0,
+            remaining_ms: Some(600_000),
+            usage_phases: vec![ResourceUsageSegment {
+                duration_ms: 600_000,
+                avg_millicores: 8_000,
+                peak_ram_mb: 1_000,
+            }],
+            flat_cpu_millicores: 8_000,
+            flat_ram_mb: 1_000,
+            observed_peak_ram_mb: 1_000,
+            observed_current_ram_mb: None,
+            observed_cpu_millicores: None,
+        }];
+        let job = build_job(Some(2.0));
+        let ctx = JobContext {
+            job: &job,
+            ..Default::default()
+        };
+        for running_build_phases in [&phases[..], &[]] {
+            let refused = |waiting_build_reserved_millicores| {
+                let worker = WorkerContext {
+                    metrics: Some(WorkerMetricsView {
+                        waiting_build_reserved_millicores,
+                        ..worker_with(1, 8_000)
+                    }),
+                    running_build_phases,
+                    ..Default::default()
+                };
+                let instance = InstanceContext::default();
+                let estimate = CandidateEstimate::new(&ctx, &worker, &instance);
+                CoreSaturationRule.veto(&ctx, &worker, &instance, &estimate)
+            };
+            assert!(!refused(6_000));
+            assert!(refused(6_001));
+            assert!(refused(16_000));
+        }
     }
 
     fn vetoes_all(metrics: WorkerMetricsView, slowdown: Option<f64>) -> bool {

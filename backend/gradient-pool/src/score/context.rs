@@ -187,6 +187,7 @@ pub struct WorkerMetricsView {
     pub ram_reserved_unused_mb: Option<u64>,
     pub ram_reserved_for_waiting_build_mb: u64,
     pub waiting_build_ram_free_seconds: Option<f64>,
+    pub waiting_build_reserved_millicores: u32,
 }
 
 /// The RAM a job is expected to hold on its worker, reserved from the assignment to the release.

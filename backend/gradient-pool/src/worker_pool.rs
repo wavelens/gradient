@@ -628,6 +628,7 @@ impl WorkerPool {
                 ram_reserved_unused_mb: s.ram_reserved_unused_mb(),
                 ram_reserved_for_waiting_build_mb: 0,
                 waiting_build_ram_free_seconds: None,
+                waiting_build_reserved_millicores: 0,
             }
         })
     }

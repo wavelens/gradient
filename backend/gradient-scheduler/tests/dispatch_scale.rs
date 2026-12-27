@@ -15,7 +15,7 @@ use gradient_pool::estimate::LogCurve;
 use gradient_pool::score::{
     BuildEstimate, ChainRank, InstanceContext, ScoringPolicy, WorkerMetricsView, policy_for,
 };
-use gradient_pool::{ProjectAccess, WorkerCaps};
+use gradient_pool::{ExpectedRamReturn, ProjectAccess, WorkerCaps};
 use gradient_scheduler::jobs::{
     Assignment, HigherScoringWorker, JobTracker, MAX_SCORED_JOBS_PER_REQUEST, PendingComputeJob,
     PendingJob, SCORED_JOBS_PER_FREE_SLOT, build_job_key,
@@ -544,6 +544,7 @@ fn build_worker_caps_with_metrics(architecture: &str) -> WorkerCaps {
             ram_reserved_unused_mb: None,
             ram_reserved_for_waiting_build_mb: 0,
             waiting_build_ram_free_seconds: None,
+            waiting_build_reserved_millicores: 0,
         }),
         ..build_worker_caps_for_arch(architecture)
     }
@@ -555,6 +556,7 @@ struct DispatchPassScenario {
     job_architectures: &'static [&'static str],
     workers_send_bloom_filters: bool,
     inputs_have_references: bool,
+    workers_wait_for_ram: bool,
 }
 
 struct DispatchPassMeasurement {
@@ -575,19 +577,53 @@ fn measure_one_request_per_worker(
     } else {
         make_unreferenced_inputs(pool)
     };
+    let large_builds_left = Cell::new(match scenario.workers_wait_for_ram {
+        true => worker_count,
+        false => 0,
+    });
+    let large_build_ram_mb = 100_000;
     let mut tracker = create_job_tracker_with_pending_builds(
         &direct_inputs,
         pending_build_count,
         scenario.job_architectures,
-        build_estimate_with_history,
+        |random| match large_builds_left.get() {
+            0 => build_estimate_with_history(random),
+            left => {
+                large_builds_left.set(left - 1);
+                BuildEstimate::fixed(Some(large_build_ram_mb), Some(900_000), 1)
+            }
+        },
     );
     let policy = policy_for(scenario.scoring_policy);
     let instance = InstanceContext::default();
     let worker_ids: Vec<String> = (0..worker_count).map(|i| format!("worker-{i}")).collect();
-    let caps = build_worker_caps_with_metrics("x86_64-linux");
+    let mut caps = build_worker_caps_with_metrics("x86_64-linux");
     let filters: Vec<WorkerStorePathBloomFilter> = (0..worker_count)
         .map(|i| templates[i % templates.len()].clone())
         .collect();
+    if scenario.workers_wait_for_ram {
+        caps.job_ram_releases = vec![ExpectedRamReturn {
+            job_id: "running".into(),
+            ram_mb: 4_000,
+            expected_end: Some(Instant::now() + Duration::from_secs(3_600)),
+        }];
+        tracker.rerank_pending_builds(|build| {
+            if build.estimate.ram_mb(1) == Some(large_build_ram_mb) {
+                build.chain.priority = 1.0;
+            }
+        });
+        for (worker_id, filter) in worker_ids.iter().zip(&filters) {
+            rank_then_assign_next(
+                &mut tracker,
+                worker_id,
+                &caps,
+                Some(filter),
+                &*policy,
+                &instance,
+                &[],
+            );
+        }
+    }
     let mut assigned_job_ids = Vec::with_capacity(worker_count);
 
     let allocations_before = ALLOCATED_BYTE_COUNTING_ALLOCATOR
@@ -616,7 +652,15 @@ fn measure_one_request_per_worker(
             &instance,
             &higher_scoring_workers[index + 1..],
         );
-        assigned_job_ids.extend(assignment.map(|a| a.job_id().to_owned()));
+        let Some(assignment) = assignment else {
+            continue;
+        };
+        let record = &assignment.assignment_record;
+        assert_eq!(
+            record.worker_context["ram_reserved_for_waiting_build_mb"] == 96_000,
+            scenario.workers_wait_for_ram
+        );
+        assigned_job_ids.push(record.job_id.clone());
     }
     let elapsed = started.elapsed();
     let allocations = ALLOCATED_BYTE_COUNTING_ALLOCATOR
@@ -641,6 +685,7 @@ fn dispatch_pass_cost_by_pending_build_count_and_worker_count() {
             job_architectures: &["x86_64-linux"],
             workers_send_bloom_filters: true,
             inputs_have_references: false,
+            workers_wait_for_ram: false,
         },
         DispatchPassScenario {
             name: "resource-aware-without-bloom-filters",
@@ -648,6 +693,7 @@ fn dispatch_pass_cost_by_pending_build_count_and_worker_count() {
             job_architectures: &["x86_64-linux"],
             workers_send_bloom_filters: false,
             inputs_have_references: false,
+            workers_wait_for_ram: false,
         },
         DispatchPassScenario {
             name: "resource-aware-with-references",
@@ -655,6 +701,7 @@ fn dispatch_pass_cost_by_pending_build_count_and_worker_count() {
             job_architectures: &["x86_64-linux"],
             workers_send_bloom_filters: true,
             inputs_have_references: true,
+            workers_wait_for_ram: false,
         },
         DispatchPassScenario {
             name: "resource-aware-with-references-without-bloom-filters",
@@ -662,6 +709,7 @@ fn dispatch_pass_cost_by_pending_build_count_and_worker_count() {
             job_architectures: &["x86_64-linux"],
             workers_send_bloom_filters: false,
             inputs_have_references: true,
+            workers_wait_for_ram: false,
         },
         DispatchPassScenario {
             name: "simple",
@@ -669,6 +717,7 @@ fn dispatch_pass_cost_by_pending_build_count_and_worker_count() {
             job_architectures: &["x86_64-linux"],
             workers_send_bloom_filters: true,
             inputs_have_references: false,
+            workers_wait_for_ram: false,
         },
         DispatchPassScenario {
             name: "resource-aware-three-quarters-other-architecture",
@@ -681,6 +730,15 @@ fn dispatch_pass_cost_by_pending_build_count_and_worker_count() {
             ],
             workers_send_bloom_filters: true,
             inputs_have_references: false,
+            workers_wait_for_ram: false,
+        },
+        DispatchPassScenario {
+            name: "resource-aware-with-waiting-builds",
+            scoring_policy: gradient_types::ScoringPolicy::ResourceAware,
+            job_architectures: &["x86_64-linux"],
+            workers_send_bloom_filters: true,
+            inputs_have_references: false,
+            workers_wait_for_ram: true,
         },
     ];
     let pool = build_deterministic_store_path_probe_word_pair_pool();
@@ -744,6 +802,7 @@ fn a_fill_pass_costs_the_same_with_five_thousand_and_fifty_thousand_pending_buil
             job_architectures: &["x86_64-linux"],
             workers_send_bloom_filters: true,
             inputs_have_references,
+            workers_wait_for_ram: false,
         };
         let fastest_fill_pass = |pending_build_count| {
             (0..3)
@@ -771,6 +830,38 @@ fn a_fill_pass_costs_the_same_with_five_thousand_and_fifty_thousand_pending_buil
             scenario.name
         );
     }
+}
+
+#[test]
+fn waiting_large_build_per_worker_stays_within_dispatch_time_limit() {
+    let _serial = TEST_ALLOCATION_LOCK
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let pool = build_deterministic_store_path_probe_word_pair_pool();
+    let templates = build_worker_store_path_bloom_filters(&pool);
+    let [without_waiting, with_waiting] = [false, true].map(|workers_wait_for_ram| {
+        let scenario = DispatchPassScenario {
+            name: "resource-aware",
+            scoring_policy: gradient_types::ScoringPolicy::ResourceAware,
+            job_architectures: &["x86_64-linux"],
+            workers_send_bloom_filters: true,
+            inputs_have_references: false,
+            workers_wait_for_ram,
+        };
+        (0..5)
+            .map(|_| {
+                let pass = measure_one_request_per_worker(&scenario, 5_000, 16, &pool, &templates);
+                assert_eq!(pass.assigned_job_ids.len(), 16);
+                pass.elapsed
+            })
+            .min()
+            .unwrap()
+    });
+
+    assert!(
+        with_waiting.as_secs_f64() <= 4.0 * without_waiting.as_secs_f64(),
+        "16 build requests took {with_waiting:?} with a waiting large build on each worker and {without_waiting:?} without one"
+    );
 }
 
 #[test]

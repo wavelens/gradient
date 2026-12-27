@@ -63,7 +63,8 @@ The saturation check can use live worker load and the predicted peak memory. The
 - A build that demand more than the free memory get a veto and wait until the memory reserved by the assigned jobs on that worker become available.
 - A build that demand more than the worker's total memory, or that come up short on a worker with no reservations, take the penalty alone.
 - A build that waited 60 seconds, or a prioritized build, can wait for the memory of a running build on a single worker.
-- Other builds can start on that worker if they have an expected finish time before the waiting build's expected start time. Other builds can also use memory that the waiting build doesn't need. The waiting build can start once enough memory is available.
+- Other builds can start on that worker if they have an expected finish time before the waiting build's expected start time. This is possible until 10 minutes after the first expected start time.
+- Other builds can also use memory that the waiting build doesn't need. The waiting build can start once enough memory and CPU cores are available.
 
 ## Rules in `round-robin`
 
