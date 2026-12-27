@@ -1796,6 +1796,9 @@ async fn substitute_available(
         Found::HeldBeforeTheProbe => false,
     };
     let available = |o: &MDerivationOutput| hit(o) || o.external_url.is_some() || stored_here(o);
+    if matches!(found, Found::HeldBeforeTheProbe) && !outputs.iter().any(available) {
+        return Ok(Vec::new());
+    }
     let mut partial: Vec<DerivationId> = outputs
         .iter()
         .filter(|o| !available(o))
