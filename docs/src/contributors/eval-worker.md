@@ -144,6 +144,7 @@ Evaluation memory is guarded at three layers.
 - The next evaluation start fresh subprocesses.
 - `acquire` serialise evaluations under sustained pressure and always allow one to proceed.
 - `worker.system.minFreeRamMb` and `worker.eval.maxMemory` are alternatives. A worker with both set fail at startup.
+- The `worker.eval.maxMemory` total does not include the folder for `.drv` files. About 60 MiB per 10,000 files is small next to the evaluation heap. Killing the subprocess cannot free that folder. The free-RAM reaper can recognize the folder inside `MemAvailable`.
 - Evaluation subprocesses run with `oom_score_adj = 600` as the kernel's last resort.
 
 ## Time Limit and Retries
