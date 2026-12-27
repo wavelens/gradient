@@ -124,6 +124,21 @@ pub(super) async fn evaluations_to_summaries(
             .collect::<Vec<_>>(),
     )
     .await?;
+    // Only an unfinished evaluation with building builds can have dependencies building.
+    let building_dependencies = gradient_db::task_board::building_dependency_counts(
+        db,
+        &evaluations
+            .iter()
+            .filter(|evaluation| {
+                evaluation.status.is_active()
+                    && status_counts.get(&evaluation.id).is_some_and(|counts| {
+                        counts.get(&BuildStatus::Building).copied().unwrap_or(0) > 0
+                    })
+            })
+            .map(|evaluation| evaluation.id)
+            .collect::<Vec<_>>(),
+    )
+    .await?;
     let message_counts = gradient_db::task_board::evaluation_message_counts(db, &eval_ids).await?;
     let eval_jobs =
         gradient_db::scheduling::assignment_record::latest_eval_jobs(db, &eval_ids).await?;
@@ -225,6 +240,10 @@ pub(super) async fn evaluations_to_summaries(
             pr_number,
             total_builds: builds.total(),
             builds,
+            building_dependencies: building_dependencies
+                .get(&evaluation.id)
+                .copied()
+                .unwrap_or(0),
             errors,
             warnings,
             dispatched_job: eval_jobs.get(&evaluation.id).copied(),

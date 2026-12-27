@@ -1347,6 +1347,7 @@ export type EvaluationSummary = EvaluationAbortReplacementRetryPhaseStartsAndExp
   pr_number?: number | null;
   total_builds: number;
   builds: BuildStatusCounts;
+  building_dependencies?: number;
   errors: number;
   warnings: number;
   dispatched_job?: DispatchedJobId | null;

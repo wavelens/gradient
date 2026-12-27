@@ -219,6 +219,7 @@ mod summary_tests {
             pr_number: None,
             total_builds: 0,
             builds: BuildStatusCounts::default(),
+            building_dependencies: 0,
             errors: 0,
             warnings: 0,
             dispatched_job: None,

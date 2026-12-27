@@ -63,6 +63,48 @@ async fn build_status_counts_by_evaluation<C: ConnectionTrait>(
     Ok(out)
 }
 
+#[derive(Debug, FromQueryResult)]
+struct EvalCountRow {
+    evaluation: Uuid,
+    cnt: i64,
+}
+
+crate::sql! {
+    /// The builds of an unfinished evaluation building right now that are not one of its entry
+    /// points: the dependencies compiling under the packages.
+    BUILDING_DEPENDENCY_COUNTS_BY_EVALUATION = "SELECT bj.evaluation AS evaluation, COUNT(*) AS cnt \
+         FROM build_job bj JOIN derivation_build db ON db.id = bj.derivation_build \
+         WHERE bj.evaluation = ANY($1) AND bj.status_at_evaluation_end IS NULL AND db.status = 2 \
+           AND NOT EXISTS (SELECT 1 FROM entry_point ep \
+                           WHERE ep.evaluation = bj.evaluation AND ep.derivation = bj.derivation) \
+         GROUP BY 1",
+        params = [EvaluationIds(64)],
+        tier = Bulk;
+}
+
+/// Building builds of these evaluations that are not entry points, per evaluation. Evaluations
+/// with none are left out.
+pub async fn building_dependency_counts<C: ConnectionTrait>(
+    db: &C,
+    eval_ids: &[EvaluationId],
+) -> Result<HashMap<EvaluationId, i64>, DbErr> {
+    if eval_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let rows = fetch_in_chunks(eval_ids, |chunk| async move {
+        let ids: Vec<Uuid> = chunk.iter().map(|id| id.into_inner()).collect();
+        EvalCountRow::find_by_statement(BUILDING_DEPENDENCY_COUNTS_BY_EVALUATION.bind([ids.into()]))
+            .all(db)
+            .await
+    })
+    .await?;
+
+    Ok(rows
+        .into_iter()
+        .map(|r| (EvaluationId(r.evaluation), r.cnt))
+        .collect())
+}
+
 /// Every status move and every new build job is bumping `graph_version`, so counts stay valid
 /// until the evaluation's version moves.
 pub async fn cached_build_status_counts<C: ConnectionTrait>(
