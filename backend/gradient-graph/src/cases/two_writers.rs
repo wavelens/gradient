@@ -949,6 +949,35 @@ async fn w_two_writers_on_one_graph_end_like_one_writer() {
 }
 
 #[tokio::test]
+async fn w_a_recheck_of_an_unwanted_skipped_build_does_not_walk_below_it() {
+    let case = Case::start(
+        shape()
+            .derivation(D)
+            .inputs_recorded()
+            .probed()
+            .output(D_OUT)
+            .build_status(BuildStatus::Skipped)
+            .depends_on(X)
+            .derivation(X)
+            .inputs_recorded()
+            .probed()
+            .output(X_OUT)
+            .build_status(BuildStatus::Skipped),
+    )
+    .await;
+    case.override_sb(X, |build| build.wanted = true).await;
+    let skipped = vec![case.db.id_of(D).await];
+
+    let after_limit = recheck_skipped_builds(&case.ctx, None, skipped).await;
+
+    assert!(after_limit.is_empty(), "{after_limit:?}");
+    assert!(!case.sb(D).await.wanted, "sb(D) wanted");
+    assert!(case.sb(X).await.wanted, "sb(X) wanted");
+    case.override_sb(X, |build| build.wanted = false).await;
+    case.finish().await;
+}
+
+#[tokio::test]
 async fn w_a_build_skipped_beside_a_new_wanted_parent_is_wanted_again() {
     let e1 = EvaluationId::now_v7();
     let case = Case::start(shape().evaluation(e1)).await;

@@ -1058,9 +1058,12 @@ pub(crate) async fn recheck_skipped_builds(
         &db_without_skipped_builds,
         limits,
         move |scoped| async move {
-            let settled =
-                gradient_db::graph::can_start::update_and_settle_need(&scoped.worker_db, skipped)
-                    .await?;
+            let settled = gradient_db::graph::can_start::gain_and_update_and_settle_need(
+                &scoped.worker_db,
+                skipped,
+                &[],
+            )
+            .await?;
             gradient_db::status::emit_transition_effects(&scoped, &settled.changes).await?;
             Ok(())
         },
