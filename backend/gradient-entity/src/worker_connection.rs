@@ -34,6 +34,8 @@ pub enum ConnectionCloseReason {
     Moved = 1,
     #[sea_orm(num_value = 2)]
     ServerEnded = 2,
+    #[sea_orm(num_value = 3)]
+    ProxyRemovedWorker = 3,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, DeriveEntityModel, Deserialize, Serialize)]
@@ -50,6 +52,8 @@ pub struct Model {
     pub jobs_held_until: Option<NaiveDateTime>,
     pub recheck_access_at: Option<NaiveDateTime>,
     pub live_state: Option<Json>,
+    pub proxy_worker_id: Option<String>,
+    pub display_name: Option<String>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

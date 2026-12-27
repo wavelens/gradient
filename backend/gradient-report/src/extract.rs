@@ -78,6 +78,7 @@ gradient_db::sql! {
              UNION SELECT m.\"user\" FROM team_user m JOIN team_project g ON g.team = m.team AND g.includes_users WHERE g.project = $2) \
          UNION SELECT 'worker', unnest(ARRAY[w.worker_id, w.display_name]::text[]) FROM worker_registration w WHERE w.peer_id = $2 \
          UNION SELECT 'worker', unnest(ARRAY[w.worker_id, w.display_name]::text[]) FROM team_worker w WHERE w.worker_id IN (SELECT d.worker_id FROM dispatched_job d WHERE d.evaluation_id = $1) \
+         UNION SELECT 'worker', unnest(ARRAY[c.proxy_worker_id, c.display_name]::text[]) FROM worker_connection c WHERE c.worker_id IN (SELECT d.worker_id FROM dispatched_job d WHERE d.evaluation_id = $1) \
      ) n WHERE n.name <> '' ORDER BY n.kind, n.name",
         params = [EvaluationId, ProjectId],
         tier = Bulk;

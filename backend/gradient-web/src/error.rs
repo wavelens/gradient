@@ -13,6 +13,7 @@ use axum::extract::rejection::{JsonRejection, PathRejection, QueryRejection};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 pub use gradient_api_types::ErrorResponseBody;
+use gradient_db::proxy_added_workers::WorkerRegistrationError;
 use sea_orm::{DbErr, RuntimeErr, sqlx};
 use serde::Serialize;
 use std::fmt;
@@ -268,6 +269,17 @@ impl From<gradient_types::checked_uploader_stated_store_path_metadata::UploaderS
 impl From<gradient_types::input::InputError> for WebError {
     fn from(err: gradient_types::input::InputError) -> Self {
         Self::BadRequest(ErrorCode::INPUT_VALIDATION, err.to_string())
+    }
+}
+
+impl From<WorkerRegistrationError> for WebError {
+    fn from(err: WorkerRegistrationError) -> Self {
+        match err {
+            WorkerRegistrationError::WorkerIdAlreadyUsed => {
+                Self::Conflict(ErrorCode::CONFLICT, err.to_string())
+            }
+            WorkerRegistrationError::Database(err) => err.into(),
+        }
     }
 }
 

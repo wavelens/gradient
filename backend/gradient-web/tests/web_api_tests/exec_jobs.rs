@@ -150,7 +150,7 @@ fn append_exec_job_row_of_task_to_mock_database(
 
 fn without_worker_names(db: MockDatabase) -> MockDatabase {
     let empty = Vec::<BTreeMap<String, sea_orm::Value>>::new;
-    db.append_query_results([empty(), empty()])
+    db.append_query_results([empty(), empty(), empty()])
 }
 
 fn without_timeline_or_cluster(db: MockDatabase) -> MockDatabase {

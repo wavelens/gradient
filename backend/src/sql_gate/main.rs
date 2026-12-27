@@ -5,6 +5,7 @@
  */
 
 mod amplify;
+mod connection_rows;
 mod explain;
 mod report;
 mod sample;
@@ -92,6 +93,7 @@ async fn main() -> Result<()> {
 
     if !cli.no_amplify {
         amplify::run(&db, cli.scale).await?;
+        connection_rows::write_proxy_rows(&db, cli.scale).await?;
     }
 
     // Production's autovacuum is keeping the visibility map set. A freshly amplified database has

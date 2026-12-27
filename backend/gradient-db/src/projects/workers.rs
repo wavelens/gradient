@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+use crate::worker_connection::connected_worker_ids_for_proxies;
 use gradient_types::ids::ProjectId;
 use sea_orm::{ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter};
 
@@ -39,6 +40,17 @@ pub async fn registrations_of_project<C: ConnectionTrait>(
 }
 
 pub async fn worker_ids_for_project<C: ConnectionTrait>(
+    db: &C,
+    project: ProjectId,
+) -> Result<Vec<String>, sea_orm::DbErr> {
+    let mut workers = registered_and_shared_worker_ids(db, project).await?;
+    let added = connected_worker_ids_for_proxies(db, &workers).await?;
+    workers.extend(added);
+
+    Ok(workers)
+}
+
+pub async fn registered_and_shared_worker_ids<C: ConnectionTrait>(
     db: &C,
     project: ProjectId,
 ) -> Result<Vec<String>, sea_orm::DbErr> {
@@ -105,13 +117,21 @@ mod tests {
                 worker_id: "team-worker".into(),
                 ..Default::default()
             }]])
+            .append_query_results([vec![std::collections::BTreeMap::from([(
+                "worker_id",
+                sea_orm::Value::from("added-worker"),
+            )])]])
             .into_connection();
 
         let workers = worker_ids_for_project(&db, ProjectId::nil()).await.unwrap();
 
         assert_eq!(
             workers,
-            vec![registered.worker_id, "team-worker".to_string()]
+            vec![
+                registered.worker_id,
+                "team-worker".to_string(),
+                "added-worker".to_string()
+            ]
         );
     }
 }

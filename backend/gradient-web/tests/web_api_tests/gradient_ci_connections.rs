@@ -10,7 +10,9 @@ use gradient_types::consts::BASE_ROLE_VIEW_ID;
 use std::sync::Arc;
 
 use gradient_entity::team_user::TeamRole;
-use gradient_entity::{ids::*, project_user, role, team_user, team_worker, worker_registration};
+use gradient_entity::{
+    ids::*, project_user, proxy_added_workers, role, team_user, team_worker, worker_registration,
+};
 use gradient_fixtures::ids::user_id;
 use gradient_fixtures::rows::{project, project_member, team, view_role};
 use gradient_test_support::web::{make_test_server, make_token, signed_in, with_auth};
@@ -225,6 +227,7 @@ async fn a_concurrent_second_connection_is_a_conflict() {
         mock_database_with_signed_in_project_member_whose_role_grants_manage_workers(session_id)
             .append_query_results([Vec::<worker_registration::Model>::new()])
             .append_query_results([Vec::<team_worker::Model>::new()])
+            .append_query_results([Vec::<proxy_added_workers::Model>::new()])
             .append_query_errors([unique_violation()]);
     let server = TestState::new()
         .web_db(db.into_connection())

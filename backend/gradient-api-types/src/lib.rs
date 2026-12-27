@@ -129,6 +129,9 @@ where
     Ok(Some(<Option<T> as serde::Deserialize>::deserialize(de)?))
 }
 
+pub const DEFAULT_MAX_ADDED_WORKERS: i32 = 50;
+pub const MAX_ADDED_WORKERS_RANGE: std::ops::RangeInclusive<i32> = 0..=1000;
+
 pub(crate) fn default_true() -> bool {
     true
 }

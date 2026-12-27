@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+use crate::proxy_added_workers::{WorkerRegistrationError, reject_proxy_added_worker};
 use gradient_types::*;
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, Condition, ConnectionTrait, DbErr, EntityTrait, IntoActiveModel,
@@ -168,8 +169,9 @@ pub async fn workers_of<C: ConnectionTrait>(
 pub async fn register<C: ConnectionTrait>(
     db: &C,
     worker: MTeamWorker,
-) -> Result<MTeamWorker, DbErr> {
-    worker.into_active_model().insert(db).await
+) -> Result<MTeamWorker, WorkerRegistrationError> {
+    reject_proxy_added_worker(db, &worker.worker_id).await?;
+    Ok(worker.into_active_model().insert(db).await?)
 }
 
 pub async fn update<C: ConnectionTrait>(db: &C, worker: ATeamWorker) -> Result<MTeamWorker, DbErr> {

@@ -30,11 +30,14 @@ anyhow            = { workspace = true }
 async-trait       = { workspace = true }
 chrono            = { workspace = true }
 futures           = { workspace = true }
+hex               = { workspace = true }
 inventory         = { workspace = true }
+rand              = { workspace = true }
 sea-orm           = { workspace = true }
 sea-orm-migration = { workspace = true }
 serde             = { workspace = true }
 serde_json        = { workspace = true }
+sha2              = { workspace = true }
 sqlx              = { workspace = true }
 sqlx-core         = { workspace = true }
 thiserror         = { workspace = true }

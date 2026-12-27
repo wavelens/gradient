@@ -348,11 +348,12 @@ mod tests {
 
     #[tokio::test]
     async fn every_column_with_a_secret_name_is_listed_or_not_encrypted() {
-        const NOT_ENCRYPTED: [&str; 11] = [
+        const NOT_ENCRYPTED: [&str; 12] = [
             "cache_invitation.token",
             "cli_device_authorization.token",
             "exec_job_token.token_hash",
             "project_invitation.token",
+            "proxy_added_workers.sign_in_token_hash",
             "server_instance.secrets_fingerprint",
             "team_invitation.token",
             "team_worker.token_hash",

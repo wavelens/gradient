@@ -112,6 +112,7 @@ mod m20270407_000003_cluster_job_add_creator_server_instance;
 mod m20270408_000000_create_nar_extra_hash_and_nar_file_hash;
 mod m20270409_000000_rename_phase_build_series_to_compute;
 mod m20270410_000000_chunked_uploads_add_chunk_offsets_and_delete_uploads;
+mod m20270411_000000_create_proxy_added_workers;
 pub mod sql_on_one_connection;
 
 pub struct UpgradeFloor {
@@ -318,6 +319,7 @@ impl MigratorTrait for Migrator {
             Box::new(
                 m20270410_000000_chunked_uploads_add_chunk_offsets_and_delete_uploads::Migration,
             ),
+            Box::new(m20270411_000000_create_proxy_added_workers::Migration),
         ]
     }
 }

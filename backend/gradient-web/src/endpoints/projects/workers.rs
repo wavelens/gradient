@@ -218,7 +218,7 @@ pub async fn post_project_worker(
     )?;
     let display_name = body.display_name.trim().to_string();
 
-    gradient_db::rows::insert::<EWorkerRegistration, _>(
+    gradient_db::worker_registrations::insert(
         &state.web_db,
         MWorkerRegistration {
             id: WorkerRegistrationId::now_v7(),
@@ -234,6 +234,8 @@ pub async fn post_project_worker(
             enable_exec: body.enable_exec,
             enable_eval: body.enable_eval,
             enable_build: body.enable_build,
+            can_manage_workers: false,
+            max_added_workers: gradient_entity::proxy_added_workers::DEFAULT_MAX_ADDED_WORKERS,
             created_by: Some(user.id),
             created_at: gradient_types::now(),
             ..Default::default()
