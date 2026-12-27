@@ -81,16 +81,6 @@
   },
   {
     "group": "",
-    "field": "gcroots_dir",
-    "flag": "gcroots-dir",
-    "env": "GRADIENT_WORKER_GCROOTS_DIR",
-    "type": "String",
-    "description": "Directory for the indirect GC roots pinning each running build's inputs and outputs against\na concurrent {command}`nix-collect-garbage`. An empty string disables pinning.",
-    "default": "/nix/var/nix/gcroots/gradient",
-    "values": []
-  },
-  {
-    "group": "",
     "field": "discoverable",
     "flag": "discoverable",
     "env": "GRADIENT_WORKER_DISCOVERABLE",
@@ -342,7 +332,7 @@
     "flag": "nix-daemon-max-connections",
     "env": "GRADIENT_WORKER_NIX_DAEMON_MAX_CONNECTIONS",
     "type": "Option<NonZeroUsize>",
-    "description": "Maximum number of connections to the local Nix daemon. The value for an unset option is\n9 x {option}`services.gradient.worker.build.maxConcurrent` + 16 if\n{option}`services.gradient.worker.capabilities.build` is on and 16 otherwise. A build can\nkeep one connection open for the whole run and open up to 8 more for parallel NAR imports.\nShort path lookups use up to 32 connections at once. The idle connections in the pool set\nthe upper limit.",
+    "description": "Maximum number of connections to the local Nix daemon. The value for an unset option is\n48. Evaluations, output uploads and short path lookups share the pool; builds run on the\nNSH cluster and hold no daemon connection. The idle connections in the pool set the upper\nlimit.",
     "default": null,
     "values": []
   },
@@ -458,8 +448,8 @@
     "flag": "build-max-concurrent",
     "env": "GRADIENT_WORKER_BUILD_MAX_CONCURRENT",
     "type": "NonZeroU32",
-    "description": "Maximum simultaneous builds.",
-    "default": "32",
+    "description": "Maximum simultaneous build jobs the worker accepts from the server. Every accepted build\njob joins a whole-graph NSH build, so the worker itself runs no builder; the limit only\nbounds the number of build jobs the server assigns at once.",
+    "default": "512",
     "values": []
   },
   {
@@ -468,17 +458,7 @@
     "flag": "build-max-cores",
     "env": "GRADIENT_WORKER_BUILD_MAX_CORES",
     "type": "Option<NonZeroU32>",
-    "description": "CPU cores for a build, passed as `--cores`. `null` for every core.",
-    "default": null,
-    "values": []
-  },
-  {
-    "group": "build",
-    "field": "cgroup",
-    "flag": "build-cgroup",
-    "env": "GRADIENT_WORKER_BUILD_CGROUP",
-    "type": "Option<PathBuf>",
-    "description": "Cgroup directory of {file}`nix-daemon.service`, the parent of the build cgroups, read for\nthe peak memory of every running build and sent with the heartbeat. The larger of the\npredicted and the reported peak.\nThe build cgroups need {option}`services.gradient.worker.build.metrics` and Gradient's\nNix fork on the daemon. `null` reports nothing.",
+    "description": "CPU cores per build advertised to the server. `null` for every core. The NSH cluster\ndecides the cores of a build; the value only informs the scheduler.",
     "default": null,
     "values": []
   },
@@ -574,19 +554,6 @@
   },
   {
     "group": "log",
-    "field": "fetch_from_store",
-    "flag": "log-fetch-from-store",
-    "env": "GRADIENT_WORKER_LOG_FETCH_FROM_STORE",
-    "type": "bool",
-    "description": "Whether to forward saved build logs for derivations that already built locally and produce no new logs. Forwarded logs get a cutoff at burstBytesPerMin.",
-    "default": "true",
-    "values": [
-      "true",
-      "false"
-    ]
-  },
-  {
-    "group": "log",
     "field": "trace_dir",
     "flag": "log-trace-dir",
     "env": "GRADIENT_WORKER_LOG_TRACE_DIR",
@@ -594,6 +561,102 @@
     "description": "Directory receiving every closed stage span of the worker and its eval subprocesses as\nJSON lines, one file per process. `null` disables span tracing.",
     "default": null,
     "values": []
+  },
+  {
+    "group": "nsh",
+    "field": "store_uri",
+    "flag": "nsh-store-uri",
+    "env": "GRADIENT_WORKER_NSH_STORE_URI",
+    "type": "String",
+    "description": "Nix store URI of the NSH cluster that builds every derivation, passed as `--store` to the\nwhole-graph {command}`nix build` of each evaluation.",
+    "default": "nsh://",
+    "values": []
+  },
+  {
+    "group": "nsh",
+    "field": "nix_bin",
+    "flag": "nsh-nix-bin",
+    "env": "GRADIENT_WORKER_NSH_NIX_BIN",
+    "type": "String",
+    "description": "Path to the `nix` binary used for the whole-graph build, the aggregate derivation, the\ncopy-back of outputs and the scratch-store cleanup; resolved via `PATH` by default.",
+    "default": "nix",
+    "values": []
+  },
+  {
+    "group": "nsh",
+    "field": "ssh_user",
+    "flag": "nsh-ssh-user",
+    "env": "GRADIENT_WORKER_NSH_SSH_USER",
+    "type": "String",
+    "description": "User for the `ssh-ng://` copy-back of built outputs from the cluster node that built them.\nAn empty string uses the SSH default. SSH options come from `NIX_SSHOPTS` in the\nworker's environment.",
+    "default": "",
+    "values": []
+  },
+  {
+    "group": "nsh",
+    "field": "remote_building",
+    "flag": "nsh-remote-building",
+    "env": "GRADIENT_WORKER_NSH_REMOTE_BUILDING",
+    "type": "bool",
+    "description": "Whether to pass `--option remote-building true` so the cluster nodes build in place\nand the worker only copies back the outputs of the derivations it reports.",
+    "default": "true",
+    "values": [
+      "true",
+      "false"
+    ]
+  },
+  {
+    "group": "nsh",
+    "field": "node_max_jobs",
+    "flag": "nsh-node-max-jobs",
+    "env": "GRADIENT_WORKER_NSH_NODE_MAX_JOBS",
+    "type": "u32",
+    "description": "`--option node-max-jobs` of the whole-graph build. `0` leaves it to the node's CPU count.",
+    "default": "0",
+    "values": []
+  },
+  {
+    "group": "nsh",
+    "field": "extra_nix_args",
+    "flag": "nsh-extra-nix-args",
+    "env": "GRADIENT_WORKER_NSH_EXTRA_NIX_ARGS",
+    "type": "Vec<String>",
+    "description": "Extra arguments appended to every whole-graph {command}`nix build`, such as\n`--option`s of the NSH store.",
+    "default": null,
+    "values": []
+  },
+  {
+    "group": "nsh",
+    "field": "batch_window_secs",
+    "flag": "nsh-batch-window-secs",
+    "env": "GRADIENT_WORKER_NSH_BATCH_WINDOW_SECS",
+    "type": "u64",
+    "description": "Seconds the worker collects build jobs of derivations outside any evaluation it ran into\none ad-hoc whole-graph build before starting it.",
+    "default": "5",
+    "values": []
+  },
+  {
+    "group": "nsh",
+    "field": "copy_concurrency",
+    "flag": "nsh-copy-concurrency",
+    "env": "GRADIENT_WORKER_NSH_COPY_CONCURRENCY",
+    "type": "NonZeroU32",
+    "description": "Maximum simultaneous {command}`nix copy` runs fetching built outputs back from the cluster.",
+    "default": "8",
+    "values": []
+  },
+  {
+    "group": "nsh",
+    "field": "delete_after_upload",
+    "flag": "nsh-delete-after-upload",
+    "env": "GRADIENT_WORKER_NSH_DELETE_AFTER_UPLOAD",
+    "type": "bool",
+    "description": "Whether to delete the copied outputs from the worker's store after the upload to the\nGradient cache.",
+    "default": "true",
+    "values": [
+      "true",
+      "false"
+    ]
   },
   {
     "group": "exec",

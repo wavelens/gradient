@@ -16,7 +16,7 @@ name = "gradient-worker"
 path = "src/main.rs"
 
 [features]
-default = ["exec"]
+default = []
 exec    = ["dep:gradient-vm"]
 
 [lints]

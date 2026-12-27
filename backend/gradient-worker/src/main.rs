@@ -484,6 +484,7 @@ fn log_overrides(config: &WorkerConfig) -> Vec<(&'static str, Option<&str>)> {
     ];
     const BUILD_TARGETS: &[&str] = &[
         "gradient_worker::executor::build",
+        "gradient_worker::executor::graph",
         "gradient_worker::executor::compress",
     ];
     const PROTO_TARGETS: &[&str] = &[

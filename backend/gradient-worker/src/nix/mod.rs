@@ -10,8 +10,6 @@
 pub use gradient_eval::{eval_worker, wildcard_walk};
 
 pub(crate) mod evaluation_store_socket;
-pub mod gcroots;
-pub mod log;
 pub mod store;
 pub mod system_features;
 

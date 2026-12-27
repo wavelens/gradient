@@ -141,7 +141,7 @@ impl ExecRun<'_> {
         inbox: ExecInbox,
     ) -> Result<()> {
         let program = program_store_path(&self.job.program)?.to_owned();
-        let _program_root = self.realise_image(Path::new(&program)).await?;
+        self.realise_image(Path::new(&program)).await?;
         let (abort, latest_start) = (self.abort.clone(), self.latest_start);
         let started = self.start_agent_unit(units, attempt, credentials);
         let (mut agent, memory_events) =

@@ -68,11 +68,6 @@ pub struct WorkerConfig {
     #[arg(default_value = "ssh")]
     pub ssh_bin: String,
 
-    /// Directory for the indirect GC roots pinning each running build's inputs and outputs against
-    /// a concurrent {command}`nix-collect-garbage`. An empty string disables pinning.
-    #[arg(default_value = "/nix/var/nix/gcroots/gradient")]
-    pub gcroots_dir: String,
-
     /// Whether to enable incoming server connections on `/proto`.
     #[arg(default_value = "false")]
     pub discoverable: bool,
@@ -154,6 +149,8 @@ pub struct WorkerConfig {
     pub nar: NarArgs,
     #[command(flatten)]
     pub log: LogArgs,
+    #[command(flatten)]
+    pub nsh: NshArgs,
     #[cfg(feature = "exec")]
     #[command(flatten)]
     pub exec: ExecArgs,
@@ -170,7 +167,6 @@ impl Default for WorkerConfig {
             zone: None,
             endpoint: None,
             ssh_bin: "ssh".to_owned(),
-            gcroots_dir: "/nix/var/nix/gcroots/gradient".to_owned(),
             discoverable: false,
             listen_addr: "127.0.0.1".to_owned(),
             port: 3100,
@@ -192,6 +188,7 @@ impl Default for WorkerConfig {
             build: BuildArgs::default(),
             nar: NarArgs::default(),
             log: LogArgs::default(),
+            nsh: NshArgs::default(),
             #[cfg(feature = "exec")]
             exec: ExecArgs::default(),
         }
@@ -257,11 +254,9 @@ pub struct SystemArgs {
 #[derive(Args, Debug, Clone)]
 pub struct NixDaemonArgs {
     /// Maximum number of connections to the local Nix daemon. The value for an unset option is
-    /// 9 x {option}`services.gradient.worker.build.maxConcurrent` + 16 if
-    /// {option}`services.gradient.worker.capabilities.build` is on and 16 otherwise. A build can
-    /// keep one connection open for the whole run and open up to 8 more for parallel NAR imports.
-    /// Short path lookups use up to 32 connections at once. The idle connections in the pool set
-    /// the upper limit.
+    /// 48. Evaluations, output uploads and short path lookups share the pool; builds run on the
+    /// NSH cluster and hold no daemon connection. The idle connections in the pool set the upper
+    /// limit.
     pub max_connections: Option<NonZeroUsize>,
 }
 
@@ -325,19 +320,15 @@ pub struct EvalArgs {
 #[config_group("build", env = "worker_build")]
 #[derive(Args, Debug, Clone)]
 pub struct BuildArgs {
-    /// Maximum simultaneous builds.
-    #[arg(default_value = "32")]
+    /// Maximum simultaneous build jobs the worker accepts from the server. Every accepted build
+    /// job joins a whole-graph NSH build, so the worker itself runs no builder; the limit only
+    /// bounds the number of build jobs the server assigns at once.
+    #[arg(default_value = "512")]
     pub max_concurrent: NonZeroU32,
 
-    /// CPU cores for a build, passed as `--cores`. `null` for every core.
+    /// CPU cores per build advertised to the server. `null` for every core. The NSH cluster
+    /// decides the cores of a build; the value only informs the scheduler.
     pub max_cores: Option<NonZeroU32>,
-
-    /// Cgroup directory of {file}`nix-daemon.service`, the parent of the build cgroups, read for
-    /// the peak memory of every running build and sent with the heartbeat. The larger of the
-    /// predicted and the reported peak.
-    /// The build cgroups need {option}`services.gradient.worker.build.metrics` and Gradient's
-    /// Nix fork on the daemon. `null` reports nothing.
-    pub cgroup: Option<PathBuf>,
 }
 
 #[config_group("nar", env = "worker_nar")]
@@ -385,11 +376,55 @@ pub struct LogArgs {
     #[arg(default_value_t = 512 * 1024 * 1024)]
     pub sustained_bytes_per_hour: u64,
 
-    /// Whether to forward saved build logs for derivations that already built locally and produce no new logs. Forwarded logs get a cutoff at burstBytesPerMin.
-    #[arg(default_value = "true")]
-    pub fetch_from_store: bool,
-
     /// Directory receiving every closed stage span of the worker and its eval subprocesses as
     /// JSON lines, one file per process. `null` disables span tracing.
     pub trace_dir: Option<PathBuf>,
+}
+
+#[config_group("nsh", env = "worker_nsh")]
+#[derive(Args, Debug, Clone)]
+pub struct NshArgs {
+    /// Nix store URI of the NSH cluster that builds every derivation, passed as `--store` to the
+    /// whole-graph {command}`nix build` of each evaluation.
+    #[arg(default_value = "nsh://")]
+    pub store_uri: String,
+
+    /// Path to the `nix` binary used for the whole-graph build, the aggregate derivation, the
+    /// copy-back of outputs and the scratch-store cleanup; resolved via `PATH` by default.
+    #[arg(default_value = "nix")]
+    pub nix_bin: String,
+
+    /// User for the `ssh-ng://` copy-back of built outputs from the cluster node that built them.
+    /// An empty string uses the SSH default. SSH options come from `NIX_SSHOPTS` in the
+    /// worker's environment.
+    #[arg(default_value = "")]
+    pub ssh_user: String,
+
+    /// Whether to pass `--option remote-building true` so the cluster nodes build in place
+    /// and the worker only copies back the outputs of the derivations it reports.
+    #[arg(default_value = "true")]
+    pub remote_building: bool,
+
+    /// `--option node-max-jobs` of the whole-graph build. `0` leaves it to the node's CPU count.
+    #[arg(default_value_t = 0)]
+    pub node_max_jobs: u32,
+
+    /// Extra arguments appended to every whole-graph {command}`nix build`, such as
+    /// `--option`s of the NSH store.
+    #[arg(value_delimiter = ',')]
+    pub extra_nix_args: Vec<String>,
+
+    /// Seconds the worker collects build jobs of derivations outside any evaluation it ran into
+    /// one ad-hoc whole-graph build before starting it.
+    #[arg(default_value_t = 5)]
+    pub batch_window_secs: u64,
+
+    /// Maximum simultaneous {command}`nix copy` runs fetching built outputs back from the cluster.
+    #[arg(default_value = "8")]
+    pub copy_concurrency: NonZeroU32,
+
+    /// Whether to delete the copied outputs from the worker's store after the upload to the
+    /// Gradient cache.
+    #[arg(default_value = "true")]
+    pub delete_after_upload: bool,
 }

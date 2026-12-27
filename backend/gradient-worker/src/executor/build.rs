@@ -4,276 +4,66 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-use anyhow::{Context, Result};
+//! Output discovery of a derivation the NSH graph job built, and the failure text of one it
+//! could not build.
+
+use anyhow::{Context as _, Result};
 use gradient_derivation::parse_drv;
-use gradient_sources::{StoreDaemonError, get_hash_from_path};
 use gradient_util::hydra::parse_hydra_product_line;
-use gradient_util::store_path::{nix_store_path, strip_store_prefix};
-use gradient_wire::messages::{BuildOutput, BuildProduct, BuildSpec};
-use gradient_wire::types::BuildMetrics;
-use harmonia_protocol::daemon_wire::types2::{
-    BuildMode, BuildResult, BuildResultInner, KeyedBuildResult,
-};
-use harmonia_protocol::log::{ActivityType, Field, LogMessage, ResultType, Verbosity};
-use harmonia_protocol::types::ClientOptions;
-use harmonia_store_derivation::derived_path::{DerivedPath, OutputSpec, SingleDerivedPath};
-use harmonia_store_path::StorePath;
-use harmonia_store_remote::DaemonStore as _;
-use std::collections::BTreeMap;
-use std::num::NonZeroU32;
+use gradient_util::store_path::nix_store_path;
+use gradient_wire::messages::{BuildFailureKind, BuildProduct, BuildSpec};
 use std::path::Path;
-use std::pin::{Pin, pin};
-use std::sync::Arc;
-use tracing::{debug, info, warn};
+use tracing::warn;
 
-use crate::executor::watchdog::{Watchdog, Watched};
-use crate::nix::store::LocalNixStore;
-use crate::proto::job::JobUpdater;
-
-use super::build_metrics::{
-    BuildHost, RUNNING_BUILDS, ResourceUsage, build_cores_for, build_metrics,
-};
 use super::capped_regular_file_below_trusted_root_reader::{
     SizeCappedNoFollowReadError, open_regular_file_below_root_and_read_at_most_max_bytes,
 };
 pub use super::failure::BuildError;
-use super::failure::{classify_build_error, upload_to_cache_hint};
+use super::failure::upload_to_cache_hint;
 
-fn build_local_nix_daemon_client_options(build_cores: Option<NonZeroU32>) -> ClientOptions {
-    let mut opts = ClientOptions::default();
-    opts.verbose_build = Verbosity::Talkative;
-    opts.verbosity = Verbosity::Notice;
-    opts.use_substitutes = false;
-    opts.build_cores = build_cores.map_or(0, NonZeroU32::get);
-    opts.other_settings.insert("builders".into(), "".into());
-    opts
+pub(super) async fn read_drv(drv_path: &str) -> Result<gradient_derivation::Derivation> {
+    let bytes = tokio::fs::read(nix_store_path(drv_path))
+        .await
+        .with_context(|| format!("read {drv_path}"))?;
+    parse_drv(&bytes).with_context(|| format!("parse {drv_path}"))
 }
 
-pub(super) struct ParsedDerivation {
-    drv: gradient_derivation::Derivation,
-    request: [DerivedPath; 1],
-}
-
-impl ParsedDerivation {
-    pub(super) async fn load(drv_path: &str) -> Result<Self> {
-        let path = nix_store_path(drv_path);
-        debug!(drv = %path, "building derivation locally");
-
-        let drv_bytes = tokio::fs::read(&path)
-            .await
-            .with_context(|| format!("read .drv file: {}", path))?;
-
-        let drv = parse_drv(&drv_bytes).with_context(|| format!("parse .drv file: {}", path))?;
-
-        let drv_store_path = StorePath::from_base_path(strip_store_prefix(&path))
-            .map_err(|cause| StoreDaemonError::InvalidStorePath { path, cause })?;
-
-        Ok(Self {
-            drv,
-            request: [DerivedPath::Built {
-                drv_path: Arc::new(SingleDerivedPath::Opaque(drv_store_path)),
-                outputs: OutputSpec::All,
-            }],
-        })
-    }
-
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "arg-heavy; refactor tracked in #503"
-    )]
-    pub(super) async fn realize(
-        &self,
-        store: &LocalNixStore,
-        updater: &mut JobUpdater,
-        drv_path: &str,
-        max_silent_secs: Option<u64>,
-        abort: &mut super::AbortSignal,
-        log_limits: crate::executor::log_limit::LogRateLimits,
-        build_cores: Option<NonZeroU32>,
-    ) -> Result<BuildResult, BuildError> {
-        let mut guard = store.acquire().await.map_err(BuildError::transient)?;
-
-        debug!(
-            drv = %drv_path,
-            platform = %self.drv.system,
-            builder = %self.drv.builder,
-            outputs = ?self.drv.outputs.iter().map(|o| &o.name).collect::<Vec<_>>(),
-            input_drvs = self.drv.input_derivations.len(),
-            input_srcs = self.drv.input_sources.len(),
-            env_keys = ?self.drv.environment.keys().collect::<Vec<_>>(),
-            "asking nix-daemon to build derivation"
-        );
-
-        let opts = build_local_nix_daemon_client_options(build_cores);
-
-        guard
-            .execute(|client| async move { client.set_options(&opts).await })
-            .await
-            .map_err(|e| {
-                BuildError::transient(anyhow::anyhow!(
-                    "set_options failed for {}: {}",
-                    drv_path,
-                    e
-                ))
-            })?;
-
-        // The connection is marked broken on abort or timeout. The nix-daemon is killing the
-        // in-flight build only once its socket closes.
-        let silent = max_silent_secs.map(std::time::Duration::from_secs);
-        enum Drained {
-            Completed(Vec<KeyedBuildResult>),
-            Aborted,
-            Timeout(anyhow::Error),
-        }
-        let request = &self.request;
-        let updater_ref = &mut *updater;
-        let abort_ref = &mut *abort;
-        let drained = guard
-            .execute(|client| async move {
-                let logs = client.build_paths_with_results(request, BuildMode::Normal);
-                let mut logs = pin!(logs);
-                match drain_build_logs_with_timeout(
-                    logs.as_mut(),
-                    updater_ref,
-                    silent,
-                    abort_ref,
-                    log_limits,
-                )
-                .await
-                {
-                    Ok(DrainOutcome::Completed(stats)) => {
-                        log_stream_summary(&stats, drv_path);
-                        Ok(Drained::Completed(logs.await?))
-                    }
-                    Ok(DrainOutcome::Aborted) => Ok(Drained::Aborted),
-                    Err(e) => Ok(Drained::Timeout(e)),
-                }
-            })
-            .await
-            .map_err(|e| {
-                BuildError::transient(anyhow::anyhow!(
-                    "build_paths_with_results failed for {}: {}",
-                    drv_path,
-                    e
-                ))
-            })?;
-
-        match drained {
-            Drained::Completed(results) => single_result(results, drv_path),
-            Drained::Aborted => {
-                guard.mark_broken();
-                Err(BuildError::aborted(drv_path))
-            }
-            Drained::Timeout(e) => {
-                guard.mark_broken();
-                Err(BuildError::timeout(e))
-            }
-        }
-    }
-
-    pub(super) async fn outputs(
-        &self,
-        result: BuildResultInner,
-        oom_kills: Option<u64>,
-        updater: &mut JobUpdater,
-        drv_path: &str,
-        log_fetch_from_store: bool,
-        log_limits: crate::executor::log_limit::LogRateLimits,
-    ) -> Result<(Vec<BuildOutput>, bool), BuildError> {
-        match result {
-            BuildResultInner::Success(s) => {
-                info!(drv = %drv_path, "build succeeded");
-                let pairs = output_pairs_from_built_or_drv(&s.built_outputs, &self.drv);
-                if pairs.is_empty() {
-                    return Err(BuildError::permanent(anyhow::anyhow!(
-                        "build of {} reported success but produced no recordable outputs - \
-                         the daemon returned no built_outputs and the .drv carries no \
-                         input-addressed paths to recover (likely a content-addressed or \
-                         deferred-output derivation built against an old protocol)",
-                        drv_path
-                    )));
-                }
-                let substituted = s.built_outputs.is_empty();
-                if substituted {
-                    debug!(
-                        drv = %drv_path,
-                        recovered = pairs.len(),
-                        "daemon returned empty built_outputs (output already valid or legacy \
-                         protocol); recovering input-addressed/FOD paths from .drv"
-                    );
-                    if log_fetch_from_store {
-                        forward_store_build_log(updater, drv_path, log_limits).await;
-                    }
-                }
-                let mut outputs = Vec::with_capacity(pairs.len());
-                for (output_name, store_path_str) in pairs {
-                    let (hash, _package) = get_hash_from_path(store_path_str.clone())
-                        .with_context(|| format!("parse output path: {}", store_path_str))
-                        .map_err(BuildError::permanent)?;
-                    let products = load_products(&store_path_str).await;
-                    outputs.push(BuildOutput {
-                        name: output_name,
-                        store_path: store_path_str,
-                        hash,
-                        nar_size: None,
-                        nar_hash: None,
-                        products,
-                    });
-                }
-                Ok((outputs, substituted))
-            }
-
-            BuildResultInner::Failure(f) => {
-                let msg = String::from_utf8_lossy(&f.error_msg).to_string();
-                warn!(drv = %drv_path, error = %msg, "build failed");
-                let kind = classify_build_error(&msg, oom_kills);
-                let mut error = gradient_sources::strip_nix_log_tail(&msg);
-                if let Some(file) = self.drv.manual_file() {
-                    error = format!("{}\n\n{}", error.trim_end(), upload_to_cache_hint(&file));
-                }
-                Err(BuildError::new(kind, anyhow::anyhow!("{error}")))
-            }
-        }
-    }
-}
-
-fn single_result(
-    results: Vec<KeyedBuildResult>,
-    drv_path: &str,
-) -> Result<BuildResult, BuildError> {
-    results
-        .into_iter()
-        .next()
-        .map(|keyed| keyed.result)
-        .ok_or_else(|| {
-            BuildError::transient(anyhow::anyhow!(
-                "nix-daemon returned no build result for {drv_path}"
-            ))
-        })
-}
-
-/// The daemon's `built_outputs` is authoritative for CA and deferred outputs. An empty map is
-/// falling back to the `.drv` output paths, which is correct for input-addressed drvs and FODs.
-/// Old protocols and already-valid FOD outputs are both producing an empty map. Empty CA paths
-/// are skipped, and the caller is failing the build when no pairs survive.
-fn output_pairs_from_built_or_drv(
-    built_outputs: &BTreeMap<
-        harmonia_store_derivation::derived_path::OutputName,
-        harmonia_store_derivation::realisation::UnkeyedRealisation,
-    >,
+/// The outputs the server named, else the ones the derivation file names.
+pub(super) fn output_pairs_from_spec_or_drv(
+    spec: &BuildSpec,
     drv: &gradient_derivation::Derivation,
 ) -> Vec<(String, String)> {
-    if !built_outputs.is_empty() {
-        return built_outputs
-            .iter()
-            .map(|(name, real)| (name.to_string(), format!("/nix/store/{}", real.out_path)))
-            .collect();
+    let named: Vec<(String, String)> = spec
+        .outputs
+        .iter()
+        .filter(|o| !o.path.is_empty())
+        .map(|o| (o.name.clone(), o.path.clone()))
+        .collect();
+    if !named.is_empty() {
+        return named;
     }
     drv.outputs
         .iter()
         .filter(|o| !o.path.is_empty())
         .map(|o| (o.name.clone(), o.path.clone()))
         .collect()
+}
+
+/// The failure of a derivation on the cluster, with the Nix log tail stripped and the hint for a
+/// file to add by hand when the derivation is one.
+pub(super) async fn graph_failure(
+    drv_path: &str,
+    kind: BuildFailureKind,
+    message: &str,
+) -> BuildError {
+    warn!(drv = %drv_path, ?kind, error = %message, "build failed on the cluster");
+    let mut error = gradient_sources::strip_nix_log_tail(message);
+    if let Ok(drv) = read_drv(drv_path).await
+        && let Some(file) = drv.manual_file()
+    {
+        error = format!("{}\n\n{}", error.trim_end(), upload_to_cache_hint(&file));
+    }
+    BuildError::new(kind, anyhow::anyhow!("{error}"))
 }
 
 const MAX_HYDRA_BUILD_PRODUCTS_SIZE_BYTES: u64 = 1024 * 1024;
@@ -343,335 +133,9 @@ async fn is_build_product_path_inside_build_output_store_path(output: &str, path
     }
 }
 
-pub struct LocalBuildResult {
-    pub outputs: Vec<BuildOutput>,
-    pub metrics: BuildMetrics,
-    pub substituted: bool,
-}
-
-pub async fn build_derivation(
-    store: &LocalNixStore,
-    task: &BuildSpec,
-    updater: &mut JobUpdater,
-    abort: &mut super::AbortSignal,
-    log_limits: crate::executor::log_limit::LogRateLimits,
-    log_fetch_from_store: bool,
-    host: BuildHost,
-) -> Result<LocalBuildResult, BuildError> {
-    let parsed = ParsedDerivation::load(&task.drv_path)
-        .await
-        .map_err(BuildError::transient)?;
-
-    let cores = build_cores_for(
-        task.build_cores,
-        host.build_cores,
-        crate::metrics::host_static().cpu_count,
-    );
-    let running = RUNNING_BUILDS.start(&updater.job_id, &task.drv_path);
-    let realize = parsed.realize(
-        store,
-        updater,
-        &task.drv_path,
-        task.max_silent_secs,
-        abort,
-        log_limits,
-        NonZeroU32::new(cores),
-    );
-
-    let started = std::time::Instant::now();
-    let realized = match task.timeout_secs.map(std::time::Duration::from_secs) {
-        Some(d) => tokio::time::timeout(d, realize).await.unwrap_or_else(|_| {
-            Err(BuildError::timeout(anyhow::anyhow!(
-                "build exceeded wall-clock timeout of {}s",
-                d.as_secs()
-            )))
-        }),
-        None => realize.await,
-    };
-
-    let usage = realized
-        .as_ref()
-        .map(ResourceUsage::from)
-        .unwrap_or_default();
-    let metrics = build_metrics(
-        usage,
-        u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-        host,
-        cores,
-        &running,
-    );
-    drop(running);
-    let built = match realized {
-        Ok(result) => {
-            parsed
-                .outputs(
-                    result.inner,
-                    result.oom_kills,
-                    updater,
-                    &task.drv_path,
-                    log_fetch_from_store,
-                    log_limits,
-                )
-                .await
-        }
-        Err(e) => Err(e),
-    };
-
-    let (outputs, substituted) = built.map_err(|e| e.with_metrics(metrics.clone()))?;
-    Ok(LocalBuildResult {
-        outputs,
-        metrics,
-        substituted,
-    })
-}
-
-pub(super) async fn forward_store_build_log(
-    updater: &mut JobUpdater,
-    drv_path: &str,
-    log_limits: crate::executor::log_limit::LogRateLimits,
-) {
-    let max_bytes = log_limits.burst_bytes_per_min;
-    let drv = drv_path.to_owned();
-    let read = tokio::task::spawn_blocking(move || {
-        crate::nix::log::read_store_build_log(&crate::nix::log::nix_log_dir(), &drv, max_bytes)
-    })
-    .await;
-    let log = match read {
-        Ok(Ok(Some(log))) if !log.text.is_empty() => log,
-        Ok(Ok(_)) => {
-            debug!(drv = %drv_path, "no stored nix build log for already-built derivation");
-            return;
-        }
-        Ok(Err(e)) => {
-            debug!(drv = %drv_path, error = %e, "failed to read stored nix build log");
-            return;
-        }
-        Err(e) => {
-            debug!(drv = %drv_path, error = %e, "stored nix build log reader ended early");
-            return;
-        }
-    };
-    updater.send_log_chunk(log.text).await;
-    if log.truncated {
-        let note = format!(
-            "\x1b[0m[gradient: stored build log truncated at {max_bytes} bytes (rate limit for the log)]\n"
-        );
-        updater.send_log_chunk(note.into_bytes()).await;
-    }
-    debug!(drv = %drv_path, truncated = log.truncated, "forwarded stored nix build log for already-built derivation");
-}
-
-const LOG_PAUSED: &[u8] =
-    b"\x1b[0m[gradient: log paused, the build can write output faster than the rate limit for the log]\n";
-
-fn log_resumed(skipped_lines: u64) -> String {
-    format!(
-        "\x1b[0m[gradient: log resumed, the rate limit for the log dropped {skipped_lines} lines]\n"
-    )
-}
-
-#[derive(Default)]
-struct LogStreamStats {
-    total_msgs: u64,
-    forwarded_lines: u64,
-    forwarded_bytes: u64,
-}
-
-enum DrainOutcome {
-    Completed(LogStreamStats),
-    Aborted,
-}
-
-async fn drain_build_logs_with_timeout<S>(
-    mut logs: Pin<&mut S>,
-    updater: &mut JobUpdater,
-    silent: Option<std::time::Duration>,
-    abort: &mut super::AbortSignal,
-    log_limits: crate::executor::log_limit::LogRateLimits,
-) -> Result<DrainOutcome>
-where
-    S: futures::Stream<Item = LogMessage>,
-{
-    use crate::executor::log_limit::{Admission, LogRateLimiter};
-    let mut stats = LogStreamStats::default();
-    let mut limiter = LogRateLimiter::from(log_limits);
-    let started = std::time::Instant::now();
-    let mut watchdog = Watchdog::new(tokio::time::Instant::now(), None, silent);
-    loop {
-        let msg = match watchdog.next(&mut logs, abort).await {
-            Watched::Item(msg) => msg,
-            Watched::End => break,
-            Watched::Aborted => return Ok(DrainOutcome::Aborted),
-            Watched::Silent(silent) => anyhow::bail!(
-                "build produced no output for {}s (maxSilent exceeded)",
-                silent.as_secs()
-            ),
-            Watched::TotalExceeded(total) => {
-                anyhow::bail!("build exceeded wall-clock timeout of {}s", total.as_secs())
-            }
-        };
-        stats.total_msgs += 1;
-        if let Some(line) = log_message_to_text(&msg) {
-            watchdog.saw_output();
-            let len = line.len();
-            match limiter.admit(len as u64, started.elapsed().as_secs_f64()) {
-                Admission::Forward => {}
-                Admission::Skipped => continue,
-                Admission::Paused => {
-                    updater.send_log_chunk(LOG_PAUSED.to_vec()).await;
-                    warn!("build log rate limit exceeded; pausing the log");
-                    continue;
-                }
-                Admission::Resumed { skipped_lines } => {
-                    updater
-                        .send_log_chunk(log_resumed(skipped_lines).into_bytes())
-                        .await;
-                }
-            }
-            updater.send_log_chunk(line.into_bytes()).await;
-            stats.forwarded_lines += 1;
-            stats.forwarded_bytes += len as u64;
-        }
-    }
-    Ok(DrainOutcome::Completed(stats))
-}
-
-fn log_stream_summary(stats: &LogStreamStats, drv_path: &str) {
-    info!(
-        drv = %drv_path,
-        daemon_messages = stats.total_msgs,
-        forwarded_lines = stats.forwarded_lines,
-        forwarded_bytes = stats.forwarded_bytes,
-        "build log stream drained"
-    );
-
-    if stats.total_msgs == 0 {
-        warn!(drv = %drv_path, "daemon emitted zero LogMessages during build");
-    }
-}
-
-fn is_orchestration_activity(activity_type: ActivityType, text: &str) -> bool {
-    match activity_type {
-        ActivityType::Build | ActivityType::Builds => true,
-        ActivityType::Unknown => text.starts_with("querying info about missing paths"),
-        _ => false,
-    }
-}
-
-fn log_message_to_text(msg: &LogMessage) -> Option<String> {
-    match msg {
-        LogMessage::Message(m) => {
-            let s = String::from_utf8_lossy(&m.text);
-            if s.is_empty() {
-                return None;
-            }
-            Some(format!("{s}\n"))
-        }
-
-        LogMessage::StartActivity(a) => {
-            let s = String::from_utf8_lossy(&a.text);
-            if s.is_empty() || is_orchestration_activity(a.activity_type, &s) {
-                return None;
-            }
-            Some(format!("{s}\n"))
-        }
-
-        LogMessage::Result(r)
-            if matches!(
-                r.result_type,
-                ResultType::BuildLogLine | ResultType::PostBuildLogLine
-            ) =>
-        {
-            r.fields.iter().find_map(|f| match f {
-                Field::String(b) => {
-                    let s = String::from_utf8_lossy(b);
-                    if s.is_empty() {
-                        return None;
-                    }
-                    Some(format!("{s}\n"))
-                }
-                _ => None,
-            })
-        }
-        _ => None,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use harmonia_protocol::log::{Activity, ActivityResult, Message};
-
-    fn start_activity(activity_type: ActivityType, text: &'static str) -> LogMessage {
-        LogMessage::StartActivity(Activity {
-            fields: vec![],
-            id: 1,
-            level: Verbosity::Info,
-            parent: 0,
-            text: text.into(),
-            activity_type,
-        })
-    }
-
-    #[test]
-    fn daemon_options_for_build_set_builders_to_empty_string() {
-        let opts = build_local_nix_daemon_client_options(NonZeroU32::new(4));
-        assert_eq!(
-            opts.other_settings.get("builders"),
-            Some(&harmonia_protocol::types::DaemonString::new())
-        );
-        assert_eq!(opts.build_cores, 4);
-        assert!(!opts.use_substitutes);
-    }
-
-    #[test]
-    fn drops_build_announcement_activity() {
-        let msg = start_activity(ActivityType::Build, "building '/nix/store/xxxx-foo.drv'");
-        assert_eq!(log_message_to_text(&msg), None);
-    }
-
-    #[test]
-    fn drops_missing_paths_query_summary() {
-        let msg = start_activity(ActivityType::Unknown, "querying info about missing paths");
-        assert_eq!(log_message_to_text(&msg), None);
-    }
-
-    #[test]
-    fn keeps_copy_to_store_activity() {
-        let msg = start_activity(
-            ActivityType::Unknown,
-            "copying '/nix/store/xxxx' to the store",
-        );
-        assert_eq!(
-            log_message_to_text(&msg).as_deref(),
-            Some("copying '/nix/store/xxxx' to the store\n")
-        );
-    }
-
-    #[test]
-    fn keeps_builder_output_line() {
-        let msg = LogMessage::Result(ActivityResult {
-            fields: vec![Field::String("hello from builder".into())],
-            id: 1,
-            result_type: ResultType::BuildLogLine,
-        });
-        assert_eq!(
-            log_message_to_text(&msg).as_deref(),
-            Some("hello from builder\n")
-        );
-    }
-
-    #[test]
-    fn keeps_error_messages() {
-        let msg = LogMessage::Message(Message {
-            level: Verbosity::Error,
-            text: "error: build failed".into(),
-        });
-        assert_eq!(
-            log_message_to_text(&msg).as_deref(),
-            Some("error: build failed\n")
-        );
-    }
 
     fn drv_with_outputs(outputs: Vec<(&str, &str)>) -> gradient_derivation::Derivation {
         gradient_derivation::Derivation {
@@ -693,27 +157,31 @@ mod tests {
         }
     }
 
-    fn realisation(out_path: &str) -> harmonia_store_derivation::realisation::UnkeyedRealisation {
-        let base = out_path.strip_prefix("/nix/store/").unwrap_or(out_path);
-        harmonia_store_derivation::realisation::UnkeyedRealisation {
-            out_path: harmonia_store_path::StorePath::from_base_path(base).unwrap(),
-            signatures: std::collections::BTreeSet::new(),
+    fn spec_with_outputs(outputs: Vec<(&str, &str)>) -> BuildSpec {
+        BuildSpec {
+            outputs: outputs
+                .into_iter()
+                .map(|(name, path)| gradient_wire::messages::DerivationOutput {
+                    name: name.to_string(),
+                    path: path.to_string(),
+                })
+                .collect(),
+            ..BuildSpec::default()
         }
     }
 
     #[test]
-    fn output_pairs_use_built_outputs_when_daemon_returned_them() {
-        let mut built = BTreeMap::new();
-        built.insert(
-            "out".parse().unwrap(),
-            realisation("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-foo"),
-        );
+    fn output_pairs_use_the_outputs_the_server_named() {
+        let spec = spec_with_outputs(vec![(
+            "out",
+            "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-foo",
+        )]);
         let drv = drv_with_outputs(vec![(
             "out",
             "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-foo",
         )]);
 
-        let pairs = output_pairs_from_built_or_drv(&built, &drv);
+        let pairs = output_pairs_from_spec_or_drv(&spec, &drv);
         assert_eq!(
             pairs,
             vec![(
@@ -724,14 +192,14 @@ mod tests {
     }
 
     #[test]
-    fn output_pairs_recover_from_drv_when_built_outputs_empty() {
-        let built = BTreeMap::new();
+    fn output_pairs_recover_from_drv_when_the_server_named_none() {
+        let spec = spec_with_outputs(vec![]);
         let drv = drv_with_outputs(vec![
             ("out", "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-foo"),
             ("dev", "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-foo-dev"),
         ]);
 
-        let mut pairs = output_pairs_from_built_or_drv(&built, &drv);
+        let mut pairs = output_pairs_from_spec_or_drv(&spec, &drv);
         pairs.sort();
         assert_eq!(
             pairs,
@@ -749,14 +217,14 @@ mod tests {
     }
 
     #[test]
-    fn output_pairs_skip_drv_outputs_with_empty_path() {
-        let built = BTreeMap::new();
+    fn output_pairs_skip_outputs_with_empty_path() {
+        let spec = spec_with_outputs(vec![("ca-out", "")]);
         let drv = drv_with_outputs(vec![
             ("out", "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-foo"),
             ("ca-out", ""),
         ]);
 
-        let pairs = output_pairs_from_built_or_drv(&built, &drv);
+        let pairs = output_pairs_from_spec_or_drv(&spec, &drv);
         assert_eq!(
             pairs,
             vec![(
@@ -767,11 +235,11 @@ mod tests {
     }
 
     #[test]
-    fn output_pairs_returns_empty_for_pure_ca_drv_without_realisation() {
-        let built = BTreeMap::new();
+    fn output_pairs_returns_empty_for_pure_ca_drv() {
+        let spec = spec_with_outputs(vec![]);
         let drv = drv_with_outputs(vec![("out", ""), ("dev", "")]);
 
-        let pairs = output_pairs_from_built_or_drv(&built, &drv);
+        let pairs = output_pairs_from_spec_or_drv(&spec, &drv);
         assert!(pairs.is_empty());
     }
 

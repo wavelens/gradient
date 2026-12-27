@@ -7,7 +7,6 @@
 pub(crate) mod cluster;
 mod id;
 mod jobs;
-mod local_store_path_bloom_filter_sender;
 mod message_loop;
 mod slots;
 #[cfg(feature = "exec")]
@@ -19,7 +18,6 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use gradient_wire::messages::{ClientMessage, RunningAssignment};
-use gradient_wire::traits::WorkerStore;
 use tracing::{info, warn};
 
 use crate::config::WorkerConfig;
@@ -38,7 +36,6 @@ use tokio_util::sync::CancellationToken;
 
 pub(crate) use id::load_or_generate_id;
 use jobs::WorkerJobs;
-use local_store_path_bloom_filter_sender::build_local_store_bloom_filter_chunks;
 pub(crate) use slots::JobSlotCounts;
 use slots::SessionSlots;
 
@@ -71,15 +68,8 @@ impl Worker<Connected> {
     ) -> Result<Self> {
         let mut conn = ProtoConnection::from_accepted(ws)
             .with_max_protocol_version(config.max_protocol_version)?;
-        let http_client_for_git_urls_limited_to_allowed_destinations = perform_setup(
-            &mut conn,
-            &config,
-            Side::Inbound,
-            Vec::new(),
-            &executor,
-            &*executor.store,
-        )
-        .await?;
+        let http_client_for_git_urls_limited_to_allowed_destinations =
+            perform_setup(&mut conn, &config, Side::Inbound, Vec::new(), &executor).await?;
         let session_slots = slot_counts.register_session();
         Ok(Self {
             jobs: Arc::new(WorkerJobs::new(&config, session_slots.usage())),
@@ -132,7 +122,6 @@ impl Worker<Disconnected> {
             Side::Outbound,
             self.jobs.running_assignments(),
             &self.executor,
-            &*self.executor.store,
         )
         .await?;
         Ok(Connected {
@@ -245,27 +234,15 @@ pub(crate) async fn build_executor(config: &WorkerConfig) -> Result<JobExecutor>
         config.eval_cache_dir().into(),
         config.eval.max_eval_cache_mb.saturating_mul(1024 * 1024),
     );
-    let gcroots = crate::nix::gcroots::GcRootKeeper::new(
-        &config.gcroots_dir,
-        std::sync::Arc::new(store.clone()),
-    );
-    if let Err(e) = gcroots.purge_all().await {
-        tracing::warn!(error = %e, "gcroot purge failed at startup; continuing");
-    }
     let executor = JobExecutor::new(
         store,
         evaluator,
-        gcroots,
         config.ssh_bin.clone(),
         crate::executor::log_limit::LogRateLimits {
             burst_bytes_per_min: config.log.burst_bytes_per_min,
             sustained_bytes_per_hour: config.log.sustained_bytes_per_hour,
         },
-        config.log.fetch_from_store,
-        crate::executor::BuildHost {
-            build_cores: config.build_cores(),
-            cpu_core_score: config.cpu_core_score(),
-        },
+        crate::executor::graph::NshSettings::from(&config.nsh),
     );
     Ok(executor)
 }
@@ -327,7 +304,6 @@ async fn perform_setup(
     side: Side,
     running: Vec<RunningAssignment>,
     executor: &JobExecutor,
-    store: &(impl WorkerStore + ?Sized),
 ) -> Result<HttpClientForUserSuppliedUrls> {
     let peer_id = load_or_generate_id(&config.base_dir, config.id.as_deref())
         .context("load or generate persistent worker ID")?;
@@ -398,23 +374,16 @@ async fn perform_setup(
         })
         .await?;
     }
-    for chunk in build_local_store_bloom_filter_chunks(store)
-        .await
-        .into_iter()
-        .flatten()
-    {
-        conn.send(chunk.into()).await?;
-    }
     Ok(http_client_for_git_urls_limited_to_allowed_destinations)
 }
 
 #[cfg(test)]
-pub(crate) fn test_executor(gcroots: &std::path::Path) -> JobExecutor {
+pub(crate) fn test_executor() -> JobExecutor {
     let store =
         LocalNixStore::connect_at("/var/empty/gradient-nonexistent.sock", 1).expect("lazy connect");
     let config = WorkerConfig::default();
     JobExecutor::new(
-        store.clone(),
+        store,
         WorkerEvaluator::new(
             std::num::NonZeroUsize::MIN,
             0,
@@ -424,35 +393,22 @@ pub(crate) fn test_executor(gcroots: &std::path::Path) -> JobExecutor {
             false,
             None,
         ),
-        crate::nix::gcroots::GcRootKeeper::new(
-            gcroots.to_str().expect("utf-8 path"),
-            Arc::new(store),
-        ),
         "ssh".into(),
         crate::executor::log_limit::LogRateLimits {
             burst_bytes_per_min: 0,
             sustained_bytes_per_hour: 0,
         },
-        false,
-        crate::executor::BuildHost {
-            build_cores: None,
-            cpu_core_score: 0,
-        },
+        crate::executor::graph::NshSettings::from(&config.nsh),
     )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gradient_test_support::prelude::{FakeWorkerStore, MockProtoServer};
-    use gradient_util::nix_hash::nix32_encode;
+    use gradient_test_support::prelude::MockProtoServer;
     use gradient_wire::messages::{
         BuildFailureKind, BuildJob, GradientCapabilities, Job, JobKind, JobUpdateKind,
         ServerMessage,
-    };
-    use gradient_wire::worker_store_path_bloom_filter::{
-        BloomFilterBitArrayChunk, WorkerStorePathBloomFilterChunkCollector,
-        decode_store_path_hash_into_two_u64_words,
     };
     use jobs::Registered;
 
@@ -472,7 +428,7 @@ mod tests {
         Worker {
             jobs: Arc::new(WorkerJobs::new(&config, session_slots.usage())),
             session_slots,
-            executor: test_executor(base),
+            executor: test_executor(),
             config,
             conn_state: Disconnected,
             _marker: PhantomData,
@@ -495,71 +451,6 @@ mod tests {
             worker.connect(server.url())
         );
         (sc, worker.into_connected(conn.unwrap()))
-    }
-
-    #[tokio::test]
-    async fn test_worker_sends_final_bloom_filter_chunk_before_first_request_job_and_reassembled_filter_contains_all_fake_store_paths()
-     {
-        let base = tempfile::tempdir().unwrap();
-        let config = WorkerConfig {
-            base_dir: base.path().to_owned(),
-            ..WorkerConfig::default()
-        };
-        let hashes: Vec<String> = (0u8..50).map(|n| nix32_encode(&[n; 20])).collect();
-        let store = FakeWorkerStore::new().with_present_paths(
-            hashes
-                .iter()
-                .map(|hash| format!("/nix/store/{hash}-fake-output")),
-        );
-        let server = MockProtoServer::bind().await;
-        let (mut sc, conn) = tokio::join!(server.accept(), ProtoConnection::open(server.url()));
-        let mut conn = conn.unwrap();
-
-        let script = async {
-            sc.handshake(GradientCapabilities::default()).await.unwrap();
-            let mut collector = WorkerStorePathBloomFilterChunkCollector::default();
-            sc.recv_until(|msg| match msg {
-                ClientMessage::WorkerLocalStoreBloomFilterChunk {
-                    bit_count,
-                    probe_count,
-                    offset,
-                    bits,
-                    is_final,
-                } => collector
-                    .add_chunk_and_return_complete_filter_if_final_chunk(BloomFilterBitArrayChunk {
-                        bit_count,
-                        probe_count,
-                        offset,
-                        bits,
-                        is_final,
-                    })
-                    .unwrap(),
-                ClientMessage::RequestJob { kind } => {
-                    panic!("RequestJob {kind:?} before the final Bloom filter chunk")
-                }
-                _ => None,
-            })
-            .await
-            .unwrap()
-        };
-        let executor = test_executor(base.path());
-        let (setup, filter) = tokio::join!(
-            perform_setup(
-                &mut conn,
-                &config,
-                Side::Outbound,
-                Vec::new(),
-                &executor,
-                &store
-            ),
-            script
-        );
-        setup.unwrap();
-
-        for hash in &hashes {
-            let words = decode_store_path_hash_into_two_u64_words(hash).unwrap();
-            assert!(filter.probably_contains_probe_words(words), "{hash}");
-        }
     }
 
     #[tokio::test]

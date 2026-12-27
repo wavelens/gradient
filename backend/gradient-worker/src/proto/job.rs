@@ -68,7 +68,12 @@ pub struct JobUpdater {
     pub(crate) log: JobLog,
     pub(crate) eval_result_batch_byte_limit: usize,
     pub(crate) http_client_for_user_urls: HttpClientForUserSuppliedUrls,
+    /// Sees every derivation batch of an evaluation before the server does, so the graph manager
+    /// can group the build jobs of the evaluation.
+    pub(crate) eval_result_observer: Option<EvalResultObserver>,
 }
+
+pub(crate) type EvalResultObserver = Arc<dyn Fn(&str, &[DiscoveredDerivation]) + Send + Sync>;
 
 async fn passthrough_blob(
     uploads: &UploadClient,
@@ -286,6 +291,7 @@ impl JobUpdater {
             log,
             eval_result_batch_byte_limit: gradient_wire::constants::BULK_CHUNK_SIZE,
             http_client_for_user_urls: HttpClientForUserSuppliedUrls::shared_public_only().clone(),
+            eval_result_observer: None,
         }
     }
 
@@ -321,6 +327,7 @@ impl JobUpdater {
             log: self.log.clone(),
             eval_result_batch_byte_limit: self.eval_result_batch_byte_limit,
             http_client_for_user_urls: self.http_client_for_user_urls.clone(),
+            eval_result_observer: self.eval_result_observer.clone(),
         }
     }
 
@@ -934,6 +941,9 @@ impl JobReporter for JobUpdater {
         errors: Vec<String>,
     ) -> Result<()> {
         self.assignment_id.increment_eval_result_count();
+        if let Some(observer) = &self.eval_result_observer {
+            observer(&self.job_id, &derivations);
+        }
         self.send_update(JobUpdateKind::EvalResult {
             derivations,
             warnings,

@@ -175,7 +175,7 @@ mod tests {
             listener,
             incoming.clone(),
             config,
-            crate::worker::test_executor(base),
+            crate::worker::test_executor(),
             JobSlotCounts::new(1, 1, 0),
         ));
         (addr, incoming)

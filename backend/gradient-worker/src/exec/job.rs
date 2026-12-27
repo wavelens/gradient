@@ -56,7 +56,6 @@ use super::work_disk::{WorkDiskError, build_work_disk};
 use crate::executor::AbortSignal;
 use crate::executor::failure::{BuildError, JobAborted, run_job_catching_panic};
 use crate::executor::watchdog::{Watchdog, Watched};
-use crate::nix::gcroots::{GcRootHandle, GcRootKeeper};
 use crate::nix::store::LocalNixStore;
 use crate::proto::credentials::JobCredentials;
 use crate::proto::job::{JobUpdater, push_exec_output};
@@ -213,7 +212,6 @@ impl Stop {
 
 pub struct StoreAccess<'a> {
     pub store: &'a LocalNixStore,
-    pub gcroots: &'a GcRootKeeper,
 }
 
 #[expect(
@@ -267,7 +265,7 @@ pub async fn execute(
         Some(address) => Some(address),
         None => run.lease_address(vm)?,
     };
-    let (mut guest, budget, image_root) = run.take_guest(vm, source, &devices).await?;
+    let (mut guest, budget) = run.take_guest(vm, source, &devices).await?;
     let outcome = run_job_catching_panic(run.run_in_guest(
         &mut guest,
         &devices,
@@ -276,8 +274,7 @@ pub async fn execute(
         inbox,
     ))
     .await;
-    vm.pool
-        .retire(guest, (devices, image_root, address, budget));
+    vm.pool.retire(guest, (devices, address, budget));
     outcome
 }
 
@@ -867,22 +864,22 @@ impl ExecRun<'_> {
         vm: &VmHostResources,
         source: GuestSource,
         devices: &DeviceHold,
-    ) -> Result<(Guest, BudgetHold, Option<GcRootHandle>)> {
+    ) -> Result<(Guest, BudgetHold)> {
         let job_id = self.updater.job_id.clone();
         let size = self.job.requirement.guest;
         let has_nested_virtualization = devices
             .units()
             .iter()
             .any(|(_, unit)| *unit == DeviceUnit::Kvm);
-        let (booted, image_root) = match source {
+        let booted = match source {
             GuestSource::Warm => {
                 let warm = vm.pool.take(job_id, size, has_nested_virtualization);
                 let taken = async { Ok(warm.await) };
                 let warm = unless_aborted_or_timed_out(&self.abort, self.latest_start, taken);
-                (warm.await?, None)
+                warm.await?
             }
             GuestSource::Custom(image) => {
-                let root = self.realise_image(&image).await?;
+                self.realise_image(&image).await?;
                 let files = resolve_image_files(&image).await?;
                 ensure_image_files_in_closure(self.nix.store, &image, &files).await?;
                 let custom = vm
@@ -890,23 +887,22 @@ impl ExecRun<'_> {
                     .boot_custom(files, job_id, size, has_nested_virtualization);
                 let booted = async { Ok(custom.await) };
                 let custom = unless_aborted_or_timed_out(&self.abort, self.latest_start, booted);
-                (custom.await?, Some(root))
+                custom.await?
             }
         };
         let (guest, budget) = booted.map_err(guest_boot_failure)?;
-        Ok((guest, budget, image_root))
+        Ok((guest, budget))
     }
 
-    pub(super) async fn realise_image(&mut self, image: &Path) -> Result<GcRootHandle> {
+    pub(super) async fn realise_image(&mut self, image: &Path) -> Result<()> {
         let image = image.to_string_lossy();
-        let root = self.nix.gcroots.add(&image).await;
         let abort = self.abort.clone();
         let fetch = crate::proto::prefetch::ensure_path(self.nix.store, &image, self.updater);
         unless_aborted_or_timed_out(&abort, self.latest_start, async {
             fetch.await.map_err(|e| BuildError::transient(e).into())
         })
         .await?;
-        Ok(root)
+        Ok(())
     }
 
     async fn run_in_guest(

@@ -45,12 +45,6 @@ impl BuildError {
             metrics: None,
         }
     }
-    pub(super) fn with_metrics(self, metrics: BuildMetrics) -> Self {
-        Self {
-            metrics: Some(Box::new(metrics)),
-            ..self
-        }
-    }
     pub(crate) fn transient(e: impl Into<anyhow::Error>) -> Self {
         Self::new(BuildFailureKind::Transient, e.into())
     }
@@ -518,9 +512,11 @@ mod tests {
             oom_killed: true,
             ..Default::default()
         };
-        let e: anyhow::Error = BuildError::transient(anyhow::anyhow!("Killed"))
-            .with_metrics(metrics.clone())
-            .into();
+        let e: anyhow::Error = BuildError {
+            metrics: Some(Box::new(metrics.clone())),
+            ..BuildError::transient(anyhow::anyhow!("Killed"))
+        }
+        .into();
         assert_eq!(failure_metrics(&e), Some(metrics));
         assert_eq!(failure_metrics(&anyhow::anyhow!("eval failed")), None);
     }

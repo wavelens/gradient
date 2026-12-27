@@ -6,8 +6,6 @@
 
 pub mod abort;
 pub mod build;
-mod build_metrics;
-mod built_derivations_awaiting_output_upload;
 mod capped_regular_file_below_trusted_root_reader;
 pub mod compress;
 mod dependencies;
@@ -20,12 +18,14 @@ mod eval_derivation_report_batches;
 pub mod eval_split;
 pub(crate) mod failure;
 pub mod fetch;
+pub mod graph;
 pub(crate) mod input_fetch;
 pub mod log_limit;
 mod progress_report;
 mod source;
 mod substitute;
 pub mod timeline;
+#[cfg(feature = "exec")]
 pub mod watchdog;
 
 use std::sync::Arc;
@@ -55,7 +55,6 @@ use crate::exec::host::ExecHost;
 use crate::exec::reattach::ResumedJob;
 use crate::executor::timeline::PhaseGuard;
 use crate::nix::evaluation_store_socket::LimitedEvaluationDaemon;
-use crate::nix::gcroots::{GcRootHandle, GcRootKeeper};
 use crate::nix::store::LocalNixStore;
 use crate::proto::progress::{Progress, Tally};
 use crate::proto::{credentials::JobCredentials, job::JobUpdater};
@@ -66,14 +65,8 @@ use gradient_wire::traits::WorkerStore;
 use gradient_worker_client::nar;
 
 pub use abort::AbortSignal;
-pub use build_metrics::BuildHost;
-pub(crate) use build_metrics::{
-    peak_ram_of_running_builds, running_build_samples,
-    sample_running_build_unreclaimable_ram_maxima_from_nix_daemon_cgroup,
-    worker_has_any_running_build,
-};
-use built_derivations_awaiting_output_upload::UnreportedBuildMetricsByDerivationPath;
 pub use eval::WorkerEvaluator;
+use graph::{GraphManager, MemberEvent, NshSettings};
 
 async fn query_fetched_paths(
     updater: &JobUpdater,
@@ -246,8 +239,10 @@ async fn push_inputs(
     Ok(())
 }
 
+/// The server's claim on a build job arrives with `InputsCommitted`; the job reports nothing
+/// before that. The worker needs none of the committed paths: the NSH cluster builds from its
+/// own stores.
 pub(crate) struct EarlyBuildInputs {
-    pub(crate) uncommitted_input_paths: Vec<String>,
     pub(crate) committed: oneshot::Receiver<Vec<CachedPath>>,
 }
 
@@ -263,45 +258,15 @@ async fn wait_for_inputs_committed(
     }
 }
 
-async fn prefetch_inputs_before_and_after_commit(
-    store: &LocalNixStore,
-    build: &BuildSpec,
-    updater: &JobUpdater,
-    abort: &mut AbortSignal,
-    early_inputs: EarlyBuildInputs,
-) -> Result<()> {
-    {
-        let mut prefetch = updater.phase(JobPhase::Prefetch);
-        match crate::proto::prefetch::prefetch_committed_inputs(
-            store,
-            build,
-            updater,
-            &early_inputs.uncommitted_input_paths,
-        )
-        .await
-        {
-            Ok(fetched) => prefetch.record(fetched.paths, fetched.bytes),
-            Err(e) => {
-                tracing::debug!(build_id = %build.build_id, error = format!("{e:#}"), "prefetch before the inputs commit failed; the build prefetch retries it");
-            }
-        }
-    }
-    let committed = wait_for_inputs_committed(updater, early_inputs.committed, abort).await?;
-    if let Err(e) = crate::proto::prefetch::fetch_missing_paths(store, committed, updater).await {
-        tracing::debug!(build_id = %build.build_id, error = format!("{e:#}"), "fetch of the committed inputs failed; the build prefetch retries it");
-    }
-    Ok(())
-}
-
 async fn report_building_after_inputs(
-    store: &LocalNixStore,
     build: &BuildSpec,
     updater: &JobUpdater,
     abort: &mut AbortSignal,
     early_inputs: Option<EarlyBuildInputs>,
 ) -> Result<()> {
     if let Some(early_inputs) = early_inputs {
-        prefetch_inputs_before_and_after_commit(store, build, updater, abort, early_inputs).await?;
+        let committed = wait_for_inputs_committed(updater, early_inputs.committed, abort).await?;
+        tracing::debug!(build_id = %build.build_id, committed = committed.len(), "inputs committed; the cluster fetches them itself");
     }
     // The build must reach `Building` before anything that can fail. The server is only
     // accepting `Building -> Failed`. An earlier `JobFailed` would leave the build in
@@ -359,45 +324,47 @@ async fn realised_output(name: &str, store_path: &str) -> BuildOutput {
     }
 }
 
+const LOG_PAUSED: &[u8] =
+    b"\x1b[0m[gradient: log paused, the build can write output faster than the rate limit for the log]\n";
+
+fn log_resumed(skipped_lines: u64) -> String {
+    format!(
+        "\x1b[0m[gradient: log resumed, the rate limit for the log dropped {skipped_lines} lines]\n"
+    )
+}
+
+fn building_on_note(host: &str) -> String {
+    format!("\x1b[0m[gradient: building on '{host}']\n")
+}
+
 #[derive(Clone)]
 pub struct JobExecutor {
     pub(crate) store: Arc<LocalNixStore>,
     pub(crate) evaluator: Arc<WorkerEvaluator>,
-    pub(crate) gcroots: GcRootKeeper,
     pub(crate) binpath_ssh: String,
     pub(crate) log_limits: crate::executor::log_limit::LogRateLimits,
-    pub(crate) log_fetch_from_store: bool,
-    pub(crate) host: BuildHost,
+    pub(crate) graph: GraphManager,
     #[cfg(feature = "exec")]
     pub(crate) exec: Option<Arc<ExecHost>>,
-    locally_built_unuploaded_derivations: UnreportedBuildMetricsByDerivationPath,
 }
 
 impl JobExecutor {
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "arg-heavy; refactor tracked in #503"
-    )]
     pub fn new(
         store: LocalNixStore,
         evaluator: WorkerEvaluator,
-        gcroots: GcRootKeeper,
         binpath_ssh: String,
         log_limits: crate::executor::log_limit::LogRateLimits,
-        log_fetch_from_store: bool,
-        host: BuildHost,
+        nsh: NshSettings,
     ) -> Self {
+        let store = Arc::new(store);
         Self {
-            store: Arc::new(store),
+            graph: GraphManager::new(nsh, Arc::clone(&store)),
+            store,
             evaluator: Arc::new(evaluator),
-            gcroots,
             binpath_ssh,
             log_limits,
-            log_fetch_from_store,
-            host,
             #[cfg(feature = "exec")]
             exec: None,
-            locally_built_unuploaded_derivations: UnreportedBuildMetricsByDerivationPath::default(),
         }
     }
 
@@ -491,6 +458,7 @@ impl JobExecutor {
     }
 
     pub async fn shutdown(&self) {
+        self.graph.shutdown();
         self.evaluator.shutdown().await;
     }
 
@@ -503,6 +471,10 @@ impl JobExecutor {
         abort: AbortSignal,
         split: Option<eval_split::SplitMember>,
     ) -> Result<()> {
+        let graph = self.graph.clone();
+        updater.eval_result_observer = Some(Arc::new(move |evaluation, derivations| {
+            graph.record_discovered(evaluation, derivations);
+        }));
         if !job.hide_other_evaluations {
             return self
                 .run_evaluation_job(job, updater, credentials, abort, split)
@@ -559,7 +531,6 @@ impl JobExecutor {
                 fetched.resolved_channel_pins.clone(),
             )
             .await?;
-        let _gc_root_handles = self.protect_sources_from_gc(&fetched).await;
         let push = push_inputs(
             updater.concurrent(),
             Arc::clone(&self.store),
@@ -591,7 +562,7 @@ impl JobExecutor {
         let evaluator = self
             .evaluator
             .evaluator_for_single_evaluation_job_with_own_statistics();
-        let drv_reader = FsDrvReader::new(self.gcroots.clone());
+        let drv_reader = FsDrvReader::new();
         let context = eval_split::SplitContext {
             evaluator: &evaluator,
             store: &self.store,
@@ -616,7 +587,6 @@ impl JobExecutor {
             updater.report_evaluating_flake().await?;
         }
 
-        let _gc_root_handles = self.protect_sources_from_gc(&fetched).await;
         let push = push_inputs(
             updater.concurrent(),
             Arc::clone(&self.store),
@@ -624,14 +594,6 @@ impl JobExecutor {
         );
         let _g = updater.phase(JobPhase::EvalDerivations);
         eval_split::run_primary(context, &fetched.source_path, push, updater).await
-    }
-
-    async fn protect_sources_from_gc(&self, fetched: &fetch::FetchOutcome) -> Vec<GcRootHandle> {
-        let mut gc_root_handles = vec![self.gcroots.add(&fetched.source_path).await];
-        for path in &fetched.input_paths {
-            gc_root_handles.push(self.gcroots.add(path).await);
-        }
-        gc_root_handles
     }
 
     async fn evaluate_steps(
@@ -660,7 +622,7 @@ impl JobExecutor {
                         &self
                             .evaluator
                             .evaluator_for_single_evaluation_job_with_own_statistics(),
-                        &FsDrvReader::new(self.gcroots.clone()),
+                        &FsDrvReader::new(),
                         job,
                         local_flake_path,
                         updater,
@@ -698,56 +660,52 @@ impl JobExecutor {
 
     async fn collect_outputs<'a>(
         &'a self,
-        build: &BuildSpec,
+        job: &BuildJob,
         updater: &mut JobUpdater,
         abort: &mut AbortSignal,
-        gc_handles: &mut Vec<GcRootHandle>,
         early_inputs: Option<EarlyBuildInputs>,
     ) -> Result<Vec<compress::OutputNar<'a>>> {
+        let build = &job.build;
         abort.check()?;
-        report_building_after_inputs(&self.store, build, updater, abort, early_inputs).await?;
+        report_building_after_inputs(build, updater, abort, early_inputs).await?;
 
         let (realised, missing) =
             split_already_realised(self.store.as_ref(), named_outputs(build)).await;
         if fully_realised(&realised, &missing) {
-            return self
-                .adopt_realised(build, realised, updater, gc_handles)
-                .await;
+            return self.adopt_realised(build, realised, updater).await;
         }
         match build.kind {
-            BuildSpecKind::Substitute => {
-                self.substitute(build, realised, &missing, updater, gc_handles)
-                    .await
-            }
+            BuildSpecKind::Substitute => self.substitute(build, realised, &missing, updater).await,
             BuildSpecKind::Download => self.download(build, updater).await,
-            BuildSpecKind::Build => self.build_locally(build, updater, abort, gc_handles).await,
+            BuildSpecKind::Build => self.build_on_cluster(job, updater, abort).await,
         }
     }
 
+    /// Outputs the worker's store already holds: copied back by an earlier graph job of the
+    /// same derivation, or substituted by a job before this one.
     async fn adopt_realised<'a>(
         &'a self,
         build: &BuildSpec,
         realised: Vec<(String, String)>,
         updater: &mut JobUpdater,
-        gc_handles: &mut Vec<GcRootHandle>,
     ) -> Result<Vec<compress::OutputNar<'a>>> {
-        if self.log_fetch_from_store {
-            build::forward_store_build_log(updater, &build.drv_path, self.log_limits).await;
-        }
-        for (_, path) in &realised {
-            gc_handles.push(self.gcroots.add(path).await);
-        }
         let reported = realised_outputs(&realised).await;
-        let (metrics, substituted) = match build.kind {
-            BuildSpecKind::Build => self
-                .locally_built_unuploaded_derivations
-                .report_for_outputs_already_in_store(&build.drv_path),
-            BuildSpecKind::Substitute | BuildSpecKind::Download => (None, true),
+        let substituted = match build.kind {
+            BuildSpecKind::Build => self.graph.substituted(&build.drv_path),
+            BuildSpecKind::Substitute | BuildSpecKind::Download => true,
         };
         updater
-            .report_build_output(build.build_id.clone(), reported, metrics, substituted)
+            .report_build_output(build.build_id.clone(), reported, None, substituted)
             .await?;
-        Ok(realised
+        Ok(self.output_nars(build, realised))
+    }
+
+    fn output_nars<'a>(
+        &'a self,
+        build: &BuildSpec,
+        realised: Vec<(String, String)>,
+    ) -> Vec<compress::OutputNar<'a>> {
+        realised
             .into_iter()
             .map(|(_, store_path)| compress::OutputNar {
                 build_id: build.build_id.clone(),
@@ -756,7 +714,7 @@ impl JobExecutor {
                     meta: Some(&*self.store),
                 },
             })
-            .collect())
+            .collect()
     }
 
     async fn substitute<'a>(
@@ -765,12 +723,7 @@ impl JobExecutor {
         realised: Vec<(String, String)>,
         missing: &[(String, String)],
         updater: &mut JobUpdater,
-        gc_handles: &mut Vec<GcRootHandle>,
     ) -> Result<Vec<compress::OutputNar<'a>>> {
-        for (_, path) in &realised {
-            gc_handles.push(self.gcroots.add(path).await);
-        }
-
         let mut progress =
             updater.build_progress(build.build_id.clone(), BuildProgressPhase::Download);
         let fetched = substitute::fetch_outputs(
@@ -798,15 +751,7 @@ impl JobExecutor {
             .report_build_output(build.build_id.clone(), reported, None, true)
             .await?;
 
-        let local = realised
-            .into_iter()
-            .map(|(_, store_path)| compress::OutputNar {
-                build_id: build.build_id.clone(),
-                store_path,
-                source: nar::NarSource::Path {
-                    meta: Some(&*self.store),
-                },
-            });
+        let local = self.output_nars(build, realised);
         let streamed = fetched.into_iter().filter_map(|f| {
             f.nar.map(|raw| compress::OutputNar {
                 build_id: build.build_id.clone(),
@@ -820,7 +765,7 @@ impl JobExecutor {
                 },
             })
         });
-        Ok(local.chain(streamed).collect())
+        Ok(local.into_iter().chain(streamed).collect())
     }
 
     async fn download<'a>(
@@ -862,67 +807,119 @@ impl JobExecutor {
         }])
     }
 
-    async fn build_locally<'a>(
+    /// Joins the derivation's whole-graph build: the job is `Building` from here, reaches the
+    /// `Build` stage when the derivation starts on a node, forwards that node's log, and reports
+    /// the outputs once the graph manager copied them back.
+    async fn build_on_cluster<'a>(
         &'a self,
-        build: &BuildSpec,
+        job: &BuildJob,
         updater: &mut JobUpdater,
         abort: &mut AbortSignal,
-        gc_handles: &mut Vec<GcRootHandle>,
     ) -> Result<Vec<compress::OutputNar<'a>>> {
-        gc_handles.push(self.gcroots.add(&build.drv_path).await);
+        use crate::executor::log_limit::{Admission, LogRateLimiter};
 
-        updater.report_stage(BuildStage::Prefetch).await?;
-        {
-            let mut prefetch = updater.phase(JobPhase::Prefetch);
-            let fetched = crate::proto::prefetch::prefetch_inputs(&self.store, build, updater)
+        let build = &job.build;
+        let mut attachment = self.graph.attach(job);
+        let mut limiter = LogRateLimiter::from(self.log_limits);
+        let started = Instant::now();
+        let mut building: Option<PhaseGuard> = None;
+        loop {
+            let event = tokio::select! {
+                event = attachment.events.recv() => event,
+                () = abort.aborted() => {
+                    return Err(build::BuildError::aborted(&build.drv_path).into());
+                }
+            };
+            let Some(event) = event else {
+                return Err(build::BuildError::transient(anyhow::anyhow!(
+                    "the graph manager dropped '{}' before it finished",
+                    build.drv_path
+                ))
+                .into());
+            };
+            match event {
+                MemberEvent::Started { host } => {
+                    if building.is_none() {
+                        updater.report_stage(BuildStage::Build).await?;
+                        building = Some(updater.phase(JobPhase::Build));
+                        if let Some(host) = host {
+                            updater
+                                .send_log_chunk(building_on_note(&host).into_bytes())
+                                .await;
+                        }
+                    }
+                }
+                MemberEvent::Log(line) => {
+                    let bytes = line.len() as u64 + 1;
+                    match limiter.admit(bytes, started.elapsed().as_secs_f64()) {
+                        Admission::Forward => {}
+                        Admission::Skipped => continue,
+                        Admission::Paused => {
+                            updater.send_log_chunk(LOG_PAUSED.to_vec()).await;
+                            continue;
+                        }
+                        Admission::Resumed { skipped_lines } => {
+                            updater
+                                .send_log_chunk(log_resumed(skipped_lines).into_bytes())
+                                .await;
+                        }
+                    }
+                    let mut chunk = line.into_bytes();
+                    chunk.push(b'\n');
+                    updater.send_log_chunk(chunk).await;
+                }
+                MemberEvent::Realised { substituted } => {
+                    drop(building);
+                    return self.adopt_copied_outputs(build, substituted, updater).await;
+                }
+                MemberEvent::Failed { kind, message } => {
+                    drop(building);
+                    return Err(build::graph_failure(&build.drv_path, kind, &message)
+                        .await
+                        .into());
+                }
+            }
+        }
+    }
+
+    async fn adopt_copied_outputs<'a>(
+        &'a self,
+        build: &BuildSpec,
+        substituted: bool,
+        updater: &mut JobUpdater,
+    ) -> Result<Vec<compress::OutputNar<'a>>> {
+        let mut pairs = named_outputs(build);
+        if pairs.is_empty() {
+            let drv = build::read_drv(&build.drv_path)
                 .await
-                .map_err(|e| failure::classify_prefetch_error(&build.build_id, e))?;
-            prefetch.record(fetched.paths, fetched.bytes);
+                .map_err(build::BuildError::transient)?;
+            pairs = build::output_pairs_from_spec_or_drv(build, &drv);
         }
-
-        updater.report_stage(BuildStage::Build).await?;
-        let _build = updater.phase(JobPhase::Build);
-        let built = build::build_derivation(
-            &self.store,
-            build,
-            updater,
-            abort,
-            self.log_limits,
-            self.log_fetch_from_store,
-            self.host,
-        )
-        .await?;
-        for o in &built.outputs {
-            gc_handles.push(self.gcroots.add(&o.store_path).await);
-        }
-        if !built.substituted {
-            self.locally_built_unuploaded_derivations
-                .record_built_derivation(&build.drv_path, Some(built.metrics.clone()));
-        }
-        updater
-            .report_build_output(
-                build.build_id.clone(),
-                built.outputs.clone(),
-                Some(built.metrics),
-                built.substituted,
-            )
+        let paths: Vec<String> = pairs.iter().map(|(_, path)| path.clone()).collect();
+        let valid = self
+            .store
+            .query_valid_paths(&paths)
             .await
             .map_err(build::BuildError::transient)?;
-        if !built.substituted {
-            self.locally_built_unuploaded_derivations
-                .record_built_derivation(&build.drv_path, None);
+        let missing: Vec<&str> = paths
+            .iter()
+            .filter(|path| !valid.contains(*path))
+            .map(String::as_str)
+            .collect();
+        if pairs.is_empty() || !missing.is_empty() {
+            return Err(build::BuildError::transient(anyhow::anyhow!(
+                "the outputs of '{}' are not in the worker's store after the copy-back: {}",
+                build.drv_path,
+                missing.join(", ")
+            ))
+            .into());
         }
-        Ok(built
-            .outputs
-            .into_iter()
-            .map(|o| compress::OutputNar {
-                build_id: build.build_id.clone(),
-                store_path: o.store_path,
-                source: nar::NarSource::Path {
-                    meta: Some(&*self.store),
-                },
-            })
-            .collect())
+        let reported = realised_outputs(&pairs).await;
+        updater
+            .report_build_output(build.build_id.clone(), reported, None, substituted)
+            .await
+            .map_err(build::BuildError::transient)?;
+        Ok(self.output_nars(build, pairs))
     }
 
     #[instrument(skip_all)]
@@ -933,15 +930,8 @@ impl JobExecutor {
         mut abort: AbortSignal,
         early_inputs: Option<EarlyBuildInputs>,
     ) -> Result<()> {
-        let mut gc_handles: Vec<GcRootHandle> = Vec::new();
         let outputs = self
-            .collect_outputs(
-                &job.build,
-                updater,
-                &mut abort,
-                &mut gc_handles,
-                early_inputs,
-            )
+            .collect_outputs(&job, updater, &mut abort, early_inputs)
             .await?;
 
         {
@@ -952,10 +942,9 @@ impl JobExecutor {
                 .map_err(failure::classify_upload_failure)?;
             compress.record(0, packed.nar_size);
         }
-        self.locally_built_unuploaded_derivations
-            .remove_derivation_with_uploaded_outputs(&job.build.drv_path);
-
-        drop(gc_handles);
+        if job.build.kind == BuildSpecKind::Build {
+            self.graph.uploaded(&job.build.drv_path);
+        }
         Ok(())
     }
 
@@ -989,10 +978,7 @@ impl JobExecutor {
             .context("this worker runs no exec jobs")?;
         crate::exec::job::execute(
             host,
-            crate::exec::job::StoreAccess {
-                store: &self.store,
-                gcroots: &self.gcroots,
-            },
+            crate::exec::job::StoreAccess { store: &self.store },
             job,
             updater,
             credentials,
@@ -1141,73 +1127,40 @@ mod tests {
     }
 
     use crate::proto::prefetch::multi_nar_tests::{
-        B_OUT, C_OUT, FakeGradientServer, SMALL, drv_file, make_nar_with_cache_metadata,
-        start_fake_daemon_and_updater, store_path,
+        FakeGradientServer, start_fake_daemon_and_updater,
     };
     use gradient_wire::JOB_LIMITS_SINCE;
 
-    fn task_waiting_for(
-        path: &str,
-    ) -> (
-        BuildSpec,
-        EarlyBuildInputs,
-        oneshot::Sender<Vec<CachedPath>>,
-    ) {
-        let waited_for = drv_file("waited-for", path, &[], &[]);
-        let committed_dependency = drv_file("committed", C_OUT, &[], &[]);
-        let target = drv_file(
-            "target",
-            &store_path('9', "target"),
-            &[&waited_for.path, &committed_dependency.path],
-            &[],
-        );
+    #[tokio::test]
+    async fn a_waiting_job_reports_building_only_after_its_inputs_are_committed() {
+        let fixture = start_fake_daemon_and_updater(JOB_LIMITS_SINCE, vec![]).await;
         let task = BuildSpec {
             build_id: "build-1".to_owned(),
-            drv_path: target.path.clone(),
-            drv_bytes: Some(target.drv_bytes),
-            missing_input_paths: vec![make_nar_with_cache_metadata(C_OUT, SMALL).0],
-            missing_drv_files: vec![waited_for, committed_dependency],
             ..BuildSpec::default()
         };
-        let (sender, committed) = oneshot::channel();
-        let early = EarlyBuildInputs {
-            uncommitted_input_paths: vec![path.to_owned()],
-            committed,
-        };
-        (task, early, sender)
-    }
-
-    #[tokio::test]
-    async fn a_waiting_job_prefetches_its_other_inputs_and_builds_after_inputs_committed() {
-        let b = make_nar_with_cache_metadata(B_OUT, SMALL);
-        let c = make_nar_with_cache_metadata(C_OUT, SMALL);
-        let fixture = start_fake_daemon_and_updater(JOB_LIMITS_SINCE, vec![b.clone(), c]).await;
-        let (task, early, commit) = task_waiting_for(B_OUT);
+        let (commit, committed) = oneshot::channel();
         let mut abort = AbortSignal::never();
         let run = report_building_after_inputs(
-            &fixture.store,
             &task,
             &fixture.updater,
             &mut abort,
-            Some(early),
+            Some(EarlyBuildInputs { committed }),
         );
         tokio::pin!(run);
 
         tokio::select! {
-            () = fixture.server.expect_fetched(&[C_OUT]) => {}
-            result = &mut run => panic!("the build ran before its inputs were committed: {result:?}"),
+            () = tokio::time::sleep(std::time::Duration::from_millis(200)) => {}
+            result = &mut run => panic!("the job reported before its inputs were committed: {result:?}"),
         }
         assert!(!fixture.server.build_started());
 
-        commit.send(vec![b.0]).unwrap();
+        commit.send(vec![]).unwrap();
         run.await.unwrap();
 
         fixture
             .server
             .wait_for_message_condition(FakeGradientServer::build_started)
             .await;
-        assert!(fixture.store.has_path(B_OUT).await.unwrap());
-        assert_eq!(fixture.server.cache_query_paths(), Vec::<String>::new());
         assert!(recorded_phases(&fixture).contains(&JobPhase::LastInputCommitWait));
     }
 
@@ -1219,7 +1172,7 @@ mod tests {
             ..BuildSpec::default()
         };
         let mut abort = AbortSignal::never();
-        report_building_after_inputs(&fixture.store, &task, &fixture.updater, &mut abort, None)
+        report_building_after_inputs(&task, &fixture.updater, &mut abort, None)
             .await
             .unwrap();
 

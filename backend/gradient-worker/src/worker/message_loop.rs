@@ -42,13 +42,11 @@ use gradient_worker_client::correlation::{AssignmentHandle, CacheQueryError};
 
 use super::cluster::{ClusterChannels, ClusterHolds, ClusterStart, HeldJob};
 use super::jobs::{GuestCommandDelivery, Readoption, WorkerJobs, report_when_drained};
-use super::local_store_path_bloom_filter_sender::BloomFilterRebuildLastStartAndRunningTaskHandle;
 use super::slots::{JOB_KINDS_BY_INDEX, SessionSlots, job_kind_index};
 
 const STOP_BUDGET: Duration = Duration::from_secs(5);
 const GUEST_CHANNEL_QUEUE_FULL: &str = "the job does not read the channel input fast enough";
 const BUILD_JOB_TRANSFER_TIMEOUT_EXTRA: Duration = Duration::from_secs(60 * 60);
-const WORKER_UNRECLAIMABLE_RAM_SAMPLE_INTERVAL: Duration = Duration::from_secs(2);
 const MAX_FREE_DISK_SPACE_READ_WAIT: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,10 +66,6 @@ pub(super) async fn run_message_loop(
 
     let mut heartbeat = tokio::time::interval(std::time::Duration::from_secs(10));
     heartbeat.tick().await;
-    let mut build_ram_sample_interval =
-        tokio::time::interval(WORKER_UNRECLAIMABLE_RAM_SAMPLE_INTERVAL);
-    build_ram_sample_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let daemon_cgroup = state.config.build.cgroup.clone();
 
     let mut stop_deadline = None;
 
@@ -140,18 +134,6 @@ pub(super) async fn run_message_loop(
 
             () = state.session_slots.changed() => {}
 
-            _ = build_ram_sample_interval.tick(), if daemon_cgroup.is_some() => {
-                if let Some(daemon_cgroup) = daemon_cgroup.clone()
-                    && crate::executor::worker_has_any_running_build()
-                {
-                    drop(tokio::task::spawn_blocking(move || {
-                        crate::executor::sample_running_build_unreclaimable_ram_maxima_from_nix_daemon_cgroup(
-                            &daemon_cgroup,
-                        );
-                    }));
-                }
-            }
-
             inbound = reader.recv() => {
                 let Some(inbound) = inbound else {
                     info!("server closed connection");
@@ -210,7 +192,6 @@ pub(super) struct MessageLoopState {
     stopping: bool,
     refused: bool,
     exiting: bool,
-    hourly_store_bloom_filter_resend_scheduler: BloomFilterRebuildLastStartAndRunningTaskHandle,
 }
 
 impl MessageLoopState {
@@ -254,8 +235,6 @@ impl MessageLoopState {
             stopping: false,
             refused: false,
             exiting: false,
-            hourly_store_bloom_filter_resend_scheduler:
-                BloomFilterRebuildLastStartAndRunningTaskHandle::new(),
         }
     }
 
@@ -850,7 +829,6 @@ impl MessageLoopState {
         self.check_disk_space().await;
         send_live_metrics(
             &self.writer,
-            self.config.build.cgroup.clone(),
             self.config.exit_limits(),
             self.executor.exec_inventory(),
             self.disk_space,
@@ -858,8 +836,6 @@ impl MessageLoopState {
         let expired = self.holds.expired(std::time::Instant::now());
         self.report_released(expired, "cluster start timed out")
             .await?;
-        self.hourly_store_bloom_filter_resend_scheduler
-            .start_rebuild_and_send_if_due_and_not_running(&self.executor.store, &self.writer);
         self.clear_unanswered_requests();
         Ok(())
     }
@@ -1061,10 +1037,7 @@ impl MessageLoopState {
         );
         let early_inputs = registered
             .committed_inputs
-            .map(|committed| EarlyBuildInputs {
-                uncommitted_input_paths,
-                committed,
-            });
+            .map(|committed| EarlyBuildInputs { committed });
         let executor = self.executor.clone();
         let mut updater = self.jobs.updater(
             job_id.clone(),
@@ -1337,7 +1310,6 @@ impl MessageLoopState {
 
 fn send_live_metrics(
     writer: &ProtoWriter,
-    daemon_cgroup: Option<std::path::PathBuf>,
     limits: exit_clock::ExitLimits,
     exec: Option<gradient_wire::types::ExecInventory>,
     disk_space: Option<WorkerDiskSpace>,
@@ -1348,18 +1320,10 @@ fn send_live_metrics(
         reason = "one sample per heartbeat, never awaited"
     )]
     tokio::spawn(async move {
-        let sampled = tokio::task::spawn_blocking(move || {
-            (
-                crate::metrics::host_dynamic(),
-                crate::executor::peak_ram_of_running_builds(daemon_cgroup.as_deref()),
-                crate::executor::running_build_samples(daemon_cgroup.as_deref()),
-            )
-        });
-        let (m, build_peak_ram_mb, running_build_cpu_ram_samples) = match sampled.await {
-            Ok((Some(m), build_peak_ram_mb, running_build_cpu_ram_samples)) => {
-                (m, build_peak_ram_mb, running_build_cpu_ram_samples)
-            }
-            Ok((None, _, _)) => return,
+        let sampled = tokio::task::spawn_blocking(crate::metrics::host_dynamic);
+        let m = match sampled.await {
+            Ok(Some(m)) => m,
+            Ok(None) => return,
             Err(e) => {
                 debug!(error = %e, "host_dynamic sampling task failed");
                 return;
@@ -1372,12 +1336,12 @@ fn send_live_metrics(
                 disk_speed_mbps: gradient_worker_client::throughput::DISK.current(),
                 upload_speed_mbps: gradient_worker_client::throughput::UPLOAD.current(),
                 download_speed_mbps: gradient_worker_client::throughput::DOWNLOAD.current(),
-                build_peak_ram_mb,
+                build_peak_ram_mb: None,
                 lifetime_left_secs: exit_clock::clock()
                     .lifetime_left(&limits, Instant::now())
                     .map(|left| left.as_secs()),
                 exec: exec.map(Box::new),
-                running_build_cpu_ram_samples,
+                running_build_cpu_ram_samples: None,
                 disk_space,
             })
             .await
@@ -1570,7 +1534,7 @@ mod tests {
             }
         }
 
-        let (mut state, _server, _slots, _gcroots) =
+        let (mut state, _server, _slots, _base) =
             start_fake_protocol_server_connect_worker_and_make_message_loop_state(
                 &["127.0.0.0/8".to_owned()],
                 *PROTO_VERSIONS.end(),
@@ -1670,12 +1634,12 @@ mod tests {
             gradient_worker_client::connection::ProtoConnection::open(server.url())
         );
         let (writer, _reader, _flush) = conn.unwrap().split();
-        let gcroots = tempfile::tempdir().unwrap();
+        let base = tempfile::tempdir().unwrap();
         let config = WorkerConfig {
-            base_dir: gcroots.path().to_owned(),
+            base_dir: base.path().to_owned(),
             ..WorkerConfig::default()
         };
-        let executor = super::super::test_executor(gcroots.path());
+        let executor = super::super::test_executor();
         let slot_counts = JobSlotCounts::new(
             config.eval.max_concurrent.get(),
             config.build.max_concurrent.get(),
@@ -1692,7 +1656,7 @@ mod tests {
             executor,
             parse_allowlist_entries_and_build_http_client(user_url_destination_allowlist).unwrap(),
         );
-        (state, server_conn, slot_counts, gcroots)
+        (state, server_conn, slot_counts, base)
     }
 
     async fn read_messages_until_end_marker(
@@ -1760,7 +1724,7 @@ mod tests {
     #[tokio::test]
     async fn only_a_server_the_worker_connected_to_receives_its_tokens() {
         for (side, receives_tokens) in [(Side::Outbound, true), (Side::Inbound, false)] {
-            let (mut state, mut server, _slot_counts, _gcroots) =
+            let (mut state, mut server, _slot_counts, _base) =
                 start_fake_protocol_server_connect_worker_and_make_message_loop_state(
                     &[],
                     *PROTO_VERSIONS.end(),
@@ -1783,7 +1747,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_abort_job_ends_a_job_waiting_for_its_inputs_without_a_report() {
-        let (mut state, _server, _slot_counts, _gcroots) =
+        let (mut state, _server, _slot_counts, _base) =
             start_fake_protocol_server_connect_worker_and_make_message_loop_state(
                 &[],
                 *PROTO_VERSIONS.end(),
@@ -1823,7 +1787,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_job_failing_before_its_inputs_are_committed_gets_reported_after_the_commit() {
-        let (mut state, _server, _slot_counts, _gcroots) =
+        let (mut state, _server, _slot_counts, _base) =
             start_fake_protocol_server_connect_worker_and_make_message_loop_state(
                 &[],
                 *PROTO_VERSIONS.end(),
@@ -1864,7 +1828,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_abort_ends_the_wait_of_a_failed_job_for_its_inputs_commit() {
-        let (state, _server, _slot_counts, _gcroots) =
+        let (state, _server, _slot_counts, _base) =
             start_fake_protocol_server_connect_worker_and_make_message_loop_state(
                 &[],
                 *PROTO_VERSIONS.end(),
@@ -1889,7 +1853,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_hanging_disk_space_read_keeps_the_last_value_and_is_not_started_twice() {
-        let (mut state, _server, _slot_counts, _gcroots) =
+        let (mut state, _server, _slot_counts, _base) =
             start_fake_protocol_server_connect_worker_and_make_message_loop_state(
                 &[],
                 *PROTO_VERSIONS.end(),
@@ -1916,7 +1880,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_waiting_job_reassigned_after_a_reconnect_is_turned_away_until_its_old_task_stops() {
-        let (mut state, mut server, _slot_counts, _gcroots) =
+        let (mut state, mut server, _slot_counts, _base) =
             start_fake_protocol_server_connect_worker_and_make_message_loop_state(
                 &[],
                 *PROTO_VERSIONS.end(),
@@ -1968,7 +1932,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_input_fetch_runs_while_the_eval_pool_is_full() {
-        let (mut state, mut server, _slot_counts, _gcroots) =
+        let (mut state, mut server, _slot_counts, _base) =
             start_fake_protocol_server_connect_worker_and_make_message_loop_state(
                 &[],
                 *PROTO_VERSIONS.end(),
@@ -2021,7 +1985,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_worker_with_an_almost_full_disk_takes_no_jobs_until_space_is_free() {
-        let (mut state, mut server, _slot_counts, _gcroots) =
+        let (mut state, mut server, _slot_counts, _base) =
             start_fake_protocol_server_connect_worker_and_make_message_loop_state(
                 &[],
                 *PROTO_VERSIONS.end(),
@@ -2061,7 +2025,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_ended_input_fetch_requests_a_build_job_for_the_freed_slot() {
-        let (mut state, mut server, _slot_counts, _gcroots) =
+        let (mut state, mut server, _slot_counts, _base) =
             start_fake_protocol_server_connect_worker_and_make_message_loop_state(
                 &[],
                 JOB_LIMITS_SINCE - 1,
@@ -2113,7 +2077,7 @@ mod tests {
     #[tokio::test]
     async fn test_two_job_assignments_get_session_git_connection_allowlist() {
         let session_allowlist = vec!["10.0.0.0/8".to_owned(), "git.internal".to_owned()];
-        let (mut state, _server, _slot_counts, _gcroots) =
+        let (mut state, _server, _slot_counts, _base) =
             start_fake_protocol_server_connect_worker_and_make_message_loop_state(
                 &session_allowlist,
                 *PROTO_VERSIONS.end(),
@@ -2139,7 +2103,7 @@ mod tests {
 
     #[tokio::test]
     async fn two_job_assignments_do_not_share_ssh_key_or_git_credential() {
-        let (mut state, _server, _slot_counts, _gcroots) =
+        let (mut state, _server, _slot_counts, _base) =
             start_fake_protocol_server_connect_worker_and_make_message_loop_state(
                 &[],
                 *PROTO_VERSIONS.end(),
@@ -2176,7 +2140,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_running_input_fetch_occupies_a_build_slot() {
-        let (mut state, _server, _slot_counts, _gcroots) =
+        let (mut state, _server, _slot_counts, _base) =
             start_fake_protocol_server_connect_worker_and_make_message_loop_state(
                 &[],
                 *PROTO_VERSIONS.end(),
@@ -2218,7 +2182,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_new_session_sends_its_job_limits_once_and_no_job_request() {
-        let (mut state, mut server, _slot_counts, _gcroots) =
+        let (mut state, mut server, _slot_counts, _base) =
             start_fake_protocol_server_connect_worker_and_make_message_loop_state(
                 &[],
                 *PROTO_VERSIONS.end(),
@@ -2241,7 +2205,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_finished_job_does_not_resend_an_unchanged_limit() {
-        let (mut state, mut server, _slot_counts, _gcroots) =
+        let (mut state, mut server, _slot_counts, _base) =
             start_fake_protocol_server_connect_worker_and_make_message_loop_state(
                 &[],
                 *PROTO_VERSIONS.end(),
@@ -2274,7 +2238,7 @@ mod tests {
 
     #[tokio::test]
     async fn draining_sends_job_limit_zero_and_cancelling_resends_the_limits() {
-        let (mut state, mut server, _slot_counts, _gcroots) =
+        let (mut state, mut server, _slot_counts, _base) =
             start_fake_protocol_server_connect_worker_and_make_message_loop_state(
                 &[],
                 *PROTO_VERSIONS.end(),
@@ -2328,7 +2292,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_assignment_past_the_limit_is_rejected_and_a_job_limit_follows() {
-        let (mut state, mut server, slot_counts, _gcroots) =
+        let (mut state, mut server, slot_counts, _base) =
             start_fake_protocol_server_connect_worker_and_make_message_loop_state(
                 &[],
                 *PROTO_VERSIONS.end(),
@@ -2368,7 +2332,7 @@ mod tests {
 
     #[tokio::test]
     async fn job_demand_of_another_session_lowers_this_sessions_limit() {
-        let (mut state, mut server, slot_counts, _gcroots) =
+        let (mut state, mut server, slot_counts, _base) =
             start_fake_protocol_server_connect_worker_and_make_message_loop_state(
                 &[],
                 *PROTO_VERSIONS.end(),
@@ -2402,7 +2366,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_session_below_job_limits_since_requests_jobs_only_within_its_share() {
-        let (mut state, mut server, slot_counts, _gcroots) =
+        let (mut state, mut server, slot_counts, _base) =
             start_fake_protocol_server_connect_worker_and_make_message_loop_state(
                 &[],
                 JOB_LIMITS_SINCE - 1,
@@ -2436,7 +2400,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_draining_session_with_demand_does_not_lower_the_other_sessions_limit() {
-        let (mut state, _server, slot_counts, _gcroots) =
+        let (mut state, _server, slot_counts, _base) =
             start_fake_protocol_server_connect_worker_and_make_message_loop_state(
                 &[],
                 *PROTO_VERSIONS.end(),
@@ -2462,7 +2426,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_disconnected_session_whose_job_ends_frees_the_slot_for_the_other_session() {
-        let (state, _server, slot_counts, _gcroots) =
+        let (state, _server, slot_counts, _base) =
             start_fake_protocol_server_connect_worker_and_make_message_loop_state(
                 &[],
                 *PROTO_VERSIONS.end(),

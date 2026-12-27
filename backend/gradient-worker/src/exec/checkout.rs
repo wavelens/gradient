@@ -75,7 +75,6 @@ pub async fn checkout_work(
 ) -> Result<String, BuildError> {
     match source {
         WorkSource::StorePath { store_path, base } => {
-            let _root = nix.gcroots.add(store_path).await;
             ensure_path(nix.store, store_path, updater)
                 .await
                 .map_err(store_path_failure)?;

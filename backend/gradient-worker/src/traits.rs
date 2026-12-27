@@ -9,21 +9,15 @@ pub use gradient_wire::traits::{DrvReader, JobReporter};
 use anyhow::Result;
 use async_trait::async_trait;
 use gradient_util::store_path::nix_store_path;
-use gradient_util::sync::Mutex;
 
-use crate::nix::gcroots::{GcRootHandle, GcRootKeeper};
-
-pub struct FsDrvReader {
-    gcroots: GcRootKeeper,
-    gc_root_handles: Mutex<Vec<GcRootHandle>>,
-}
+/// Reads derivation files from the worker's store. The store is scratch without GC roots, so a
+/// derivation file needs no pinning.
+#[derive(Default)]
+pub struct FsDrvReader;
 
 impl FsDrvReader {
-    pub fn new(gcroots: GcRootKeeper) -> Self {
-        Self {
-            gcroots,
-            gc_root_handles: Mutex::default(),
-        }
+    pub fn new() -> Self {
+        Self
     }
 }
 
@@ -35,8 +29,5 @@ impl DrvReader for FsDrvReader {
         Ok(bytes)
     }
 
-    async fn keep_derivation_file(&self, store_path: &str) {
-        let handle = self.gcroots.add(&nix_store_path(store_path)).await;
-        self.gc_root_handles.lock().push(handle);
-    }
+    async fn keep_derivation_file(&self, _store_path: &str) {}
 }

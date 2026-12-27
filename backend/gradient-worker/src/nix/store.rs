@@ -354,24 +354,6 @@ impl LocalNixStore {
 
         Ok(())
     }
-
-    pub async fn add_indirect_root(&self, gcroot_symlink: &std::path::Path) -> Result<()> {
-        let bytes = bytes::Bytes::copy_from_slice(gcroot_symlink.as_os_str().as_encoded_bytes());
-
-        let mut guard = self.acquire().await?;
-        DaemonStallClock::start()
-            .run_with_stall_timeout(
-                guard.execute(|client| async move { client.add_indirect_root(&bytes).await }),
-            )
-            .await
-            .with_context(|| format!("add_indirect_root for {}", gcroot_symlink.display()))?
-            .map_err(|e| {
-                anyhow::anyhow!(
-                    "add_indirect_root failed for {}: {e}",
-                    gcroot_symlink.display()
-                )
-            })
-    }
 }
 
 const DAEMON_LOOKUPS: usize = 32;
