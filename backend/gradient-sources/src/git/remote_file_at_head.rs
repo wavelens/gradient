@@ -36,6 +36,7 @@ pub(super) fn read_remote_head_file_blocking(
             fetch_commit_into_temp_repo(
                 url.git_connection_url(),
                 &head_refspec(Some(&branch)),
+                None,
                 |repository, commit| {
                     Ok(FileAtHead {
                         branch: branch.clone(),

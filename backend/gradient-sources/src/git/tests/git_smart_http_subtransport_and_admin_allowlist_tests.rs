@@ -40,8 +40,9 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-enum TestGitHttpServerResponse {
+pub(super) enum TestGitHttpServerResponse {
     ServeRepository(PathBuf),
+    ServesVersionZero(PathBuf),
     Unauthorized,
     AnswersEveryRequestWithNotFound,
     RateLimitedUntilUnixSecond(u64),
@@ -53,32 +54,45 @@ enum TestGitHttpServerResponse {
     },
 }
 
-struct StartedGitHttpTestServer {
-    port: u16,
+pub(super) struct StartedGitHttpTestServer {
+    pub(super) port: u16,
     recorded_requests: Arc<Mutex<Vec<String>>>,
+    recorded_bodies: Arc<Mutex<Vec<String>>>,
 }
 
 impl StartedGitHttpTestServer {
-    fn recorded_http_request_heads(&self) -> Vec<String> {
+    pub(super) fn recorded_http_request_bodies(&self) -> Vec<String> {
+        self.recorded_bodies.lock().unwrap().clone()
+    }
+
+    pub(super) fn recorded_http_request_heads(&self) -> Vec<String> {
         self.recorded_requests.lock().unwrap().clone()
     }
 }
 
-fn start_git_http_test_server_with_header_recording(
+pub(super) fn start_git_http_test_server_with_header_recording(
     response: TestGitHttpServerResponse,
 ) -> StartedGitHttpTestServer {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let recorded_requests = Arc::new(Mutex::new(Vec::new()));
     let recorder = Arc::clone(&recorded_requests);
+    let recorded_bodies = Arc::new(Mutex::new(Vec::new()));
+    let body_recorder = Arc::clone(&recorded_bodies);
     std::thread::spawn(move || {
         for connection in listener.incoming().flatten() {
-            serve_one_http_request_and_record_head(connection, &response, &recorder);
+            serve_one_http_request_and_record_head(
+                connection,
+                &response,
+                &recorder,
+                &body_recorder,
+            );
         }
     });
     StartedGitHttpTestServer {
         port,
         recorded_requests,
+        recorded_bodies,
     }
 }
 
@@ -86,6 +100,7 @@ fn serve_one_http_request_and_record_head(
     mut connection: TcpStream,
     response: &TestGitHttpServerResponse,
     recorder: &Mutex<Vec<String>>,
+    body_recorder: &Mutex<Vec<String>>,
 ) {
     let mut reader = BufReader::new(connection.try_clone().unwrap());
     let mut head = String::new();
@@ -110,6 +125,10 @@ fn serve_one_http_request_and_record_head(
     let mut body = vec![0; content_length];
     reader.read_exact(&mut body).unwrap();
     recorder.lock().unwrap().push(head.clone());
+    body_recorder
+        .lock()
+        .unwrap()
+        .push(String::from_utf8_lossy(&body).into_owned());
 
     let target = head.split(' ').nth(1).unwrap_or_default().to_owned();
     let (status, extra_header, payload) = match response {
@@ -151,8 +170,20 @@ fn serve_one_http_request_and_record_head(
                 upload_pack_response.clone(),
             ),
         },
-        TestGitHttpServerResponse::ServeRepository(repository) => {
-            let (content_type, payload) = git_smart_http_response(repository, &target, &body);
+        TestGitHttpServerResponse::ServeRepository(repository)
+        | TestGitHttpServerResponse::ServesVersionZero(repository) => {
+            let protocol = match response {
+                TestGitHttpServerResponse::ServesVersionZero(_) => "version=0",
+                _ if head
+                    .to_ascii_lowercase()
+                    .contains("git-protocol: version=2") =>
+                {
+                    "version=2"
+                }
+                _ => "version=0",
+            };
+            let (content_type, payload) =
+                git_smart_http_response(repository, &target, &body, protocol);
             (
                 "200 OK",
                 format!("Content-Type: {content_type}\r\n"),
@@ -168,7 +199,12 @@ fn serve_one_http_request_and_record_head(
     let _ = connection.write_all(&payload);
 }
 
-fn git_smart_http_response(repository: &Path, target: &str, body: &[u8]) -> (String, Vec<u8>) {
+fn git_smart_http_response(
+    repository: &Path,
+    target: &str,
+    body: &[u8],
+    protocol: &str,
+) -> (String, Vec<u8>) {
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
     if let Some(service) = query.strip_prefix("service=") {
         let service_line = format!("# service={service}\n");
@@ -178,13 +214,14 @@ fn git_smart_http_response(repository: &Path, target: &str, body: &[u8]) -> (Str
             repository,
             &["--advertise-refs"],
             &[],
+            protocol,
         ));
         return (format!("application/x-{service}-advertisement"), payload);
     }
     let service = path.rsplit('/').next().unwrap_or_default();
     (
         format!("application/x-{service}-result"),
-        run_git_stateless_rpc_on_repository(service, repository, &[], body),
+        run_git_stateless_rpc_on_repository(service, repository, &[], body, protocol),
     )
 }
 
@@ -193,9 +230,11 @@ fn run_git_stateless_rpc_on_repository(
     repository: &Path,
     arguments: &[&str],
     input: &[u8],
+    protocol: &str,
 ) -> Vec<u8> {
     let program = service.strip_prefix("git-").unwrap();
     let mut child = Command::new("git")
+        .env("GIT_PROTOCOL", protocol)
         .arg(program)
         .arg("--stateless-rpc")
         .args(arguments)
@@ -208,7 +247,7 @@ fn run_git_stateless_rpc_on_repository(
     child.wait_with_output().unwrap().stdout
 }
 
-fn git_operation_credentials_with_admin_allowlist_from_entries(
+pub(super) fn git_operation_credentials_with_admin_allowlist_from_entries(
     entries: &[&str],
 ) -> GitOperationCredentials {
     let entries: Vec<String> = entries.iter().map(|entry| (*entry).to_owned()).collect();

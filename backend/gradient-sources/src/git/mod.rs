@@ -8,6 +8,7 @@ mod allowlisted_git_smart_http_subtransport;
 mod changed_paths;
 mod checkout;
 mod commit_info;
+mod commit_pack_fetch;
 mod context;
 mod git_blocking_thread;
 mod git_credentials;

@@ -216,6 +216,7 @@ async fn a_repository_is_listed_and_fetched_over_ssh_with_the_project_key() {
                     &ssh_url,
                     &GitOperationCredentials::from(Some(ssh.clone())),
                     &head_refspec(None),
+                    None,
                 ),
                 ls_remote_head(
                     &ssh_url,
@@ -303,7 +304,7 @@ async fn a_saved_host_key_is_accepted_silently() {
     let (head, fetched) = tokio::task::spawn_blocking(move || {
         (
             ls_remote_head(&ssh_url, &credentials, None),
-            fetch_commit(&ssh_url, &credentials, &head_refspec(None)),
+            fetch_commit(&ssh_url, &credentials, &head_refspec(None), None),
         )
     })
     .await

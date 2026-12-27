@@ -1,0 +1,222 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Wavelens GmbH <info@wavelens.io>
+ *
+ * SPDX-License-Identifier: AGPL-3.0-only
+ */
+
+use super::allowlisted_git_smart_http_subtransport::GitHttpSmartSubtransport;
+use super::git_credentials::CURRENT_THREAD_GIT_TRANSPORT_ERROR;
+use super::git_network_limits::{
+    GitNetworkStreamReadDeadlineAndByteLimitChecker, RefAdvertisementEnd,
+    add_fetch_received_bytes_to_operation_total,
+    blocking_git_fetch_limit_exceeded_reason_before_connect,
+};
+use git2::transport::Service;
+use git2::{Oid, Repository};
+use gradient_util::http_base_url::remove_user_name_and_password_from_urls_in_error_text;
+use std::io::{self, Read, Write};
+use tracing::debug;
+
+const MAX_PACKET_BYTES: usize = 65520;
+const MAX_CAPABILITY_PACKETS: usize = 256;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum CommitObjectsToSend {
+    CommitAndFiles,
+    CommitOnly,
+}
+
+pub(super) struct FetchRequest {
+    pub(super) commit: Oid,
+    pub(super) objects: CommitObjectsToSend,
+}
+
+pub(super) fn fetch_commit_v2(
+    repository: &Repository,
+    url: &str,
+    request: &FetchRequest,
+) -> Result<bool, git2::Error> {
+    if !url.starts_with("https://") && !url.starts_with("http://") {
+        return Ok(false);
+    }
+    let transport = GitHttpSmartSubtransport::new_with_thread_credentials(url);
+    let Some(supports_filter) = server_supports_v2_filter(&transport, url)? else {
+        return Ok(false);
+    };
+    let fetched = write_pack_from_fetch_answer(
+        repository,
+        &transport,
+        url,
+        &build_fetch_request_body(request, supports_filter),
+    )
+    .and_then(|()| repository.find_commit(request.commit).map(drop));
+    if let Err(error) = &fetched {
+        CURRENT_THREAD_GIT_TRANSPORT_ERROR.take();
+        debug!(
+            commit = %request.commit,
+            error = remove_user_name_and_password_from_urls_in_error_text(&error.to_string()),
+            "fetch with protocol version 2 refused"
+        );
+    }
+    Ok(fetched.is_ok())
+}
+
+fn server_supports_v2_filter(
+    transport: &GitHttpSmartSubtransport,
+    url: &str,
+) -> Result<Option<bool>, git2::Error> {
+    let stream = transport
+        .request_stream_for_service(url, Service::UploadPackLs)?
+        .request_protocol_version_2();
+    let mut packets =
+        ByteCountingPacketReader::new(stream, RefAdvertisementEnd::RefAdvertisementIsWholeStream);
+    let mut speaks_version_2 = false;
+    let mut supports_filter = false;
+    for _ in 0..MAX_CAPABILITY_PACKETS {
+        match packets.read_packet().map_err(to_git_error)? {
+            Packet::Data(b"# service=git-upload-pack\n") => {}
+            Packet::Data(b"version 2\n") => speaks_version_2 = true,
+            Packet::Data(_) if !speaks_version_2 => return Ok(None),
+            Packet::Data(line) => match line.trim_ascii_end().strip_prefix(b"object-format=") {
+                Some(format) if format != b"sha1" => return Ok(None),
+                Some(_) => {}
+                None => {
+                    supports_filter |=
+                        line.trim_ascii_end()
+                            .strip_prefix(b"fetch=")
+                            .is_some_and(|features| {
+                                features
+                                    .split(|byte| *byte == b' ')
+                                    .any(|name| name == b"filter")
+                            });
+                }
+            },
+            Packet::Flush if speaks_version_2 => return Ok(Some(supports_filter)),
+            Packet::Flush | Packet::SectionEnd => {}
+        }
+    }
+    Ok(None)
+}
+
+fn build_fetch_request_body(request: &FetchRequest, supports_filter: bool) -> Vec<u8> {
+    let mut body = Vec::new();
+    append_length_prefixed_line(&mut body, "command=fetch");
+    append_length_prefixed_line(&mut body, "object-format=sha1");
+    body.extend(b"0001");
+    append_length_prefixed_line(&mut body, "ofs-delta");
+    append_length_prefixed_line(&mut body, "deepen 1");
+    if supports_filter && request.objects == CommitObjectsToSend::CommitOnly {
+        append_length_prefixed_line(&mut body, "filter tree:0");
+    }
+    append_length_prefixed_line(&mut body, &format!("want {}", request.commit));
+    append_length_prefixed_line(&mut body, "done");
+    body.extend(b"0000");
+    body
+}
+
+fn append_length_prefixed_line(body: &mut Vec<u8>, line: &str) {
+    body.extend(format!("{:04x}{line}\n", line.len() + 5).into_bytes());
+}
+
+fn write_pack_from_fetch_answer(
+    repository: &Repository,
+    transport: &GitHttpSmartSubtransport,
+    url: &str,
+    request_body: &[u8],
+) -> Result<(), git2::Error> {
+    let mut stream = transport
+        .request_stream_for_service(url, Service::UploadPack)?
+        .request_protocol_version_2();
+    stream.write_all(request_body).map_err(to_git_error)?;
+    let mut packets =
+        ByteCountingPacketReader::new(stream, RefAdvertisementEnd::NoRefAdvertisementInStream);
+
+    let mut shallow_commits = String::new();
+    loop {
+        match packets.read_packet().map_err(to_git_error)? {
+            Packet::Data(b"packfile\n") => break,
+            Packet::Data(line) => {
+                let line = String::from_utf8_lossy(line);
+                if let Some(commit) = line.strip_prefix("shallow ") {
+                    shallow_commits.push_str(&format!("{}\n", commit.trim_end()));
+                } else if let Some(refusal) = line.strip_prefix("ERR ") {
+                    return Err(git2::Error::from_str(refusal.trim_end()));
+                }
+            }
+            Packet::SectionEnd => {}
+            Packet::Flush => return Err(git2::Error::from_str("The Git server sent no pack.")),
+        }
+    }
+    let objects = repository.odb()?;
+    let mut pack = objects.packwriter()?;
+    pack.progress(|_| blocking_git_fetch_limit_exceeded_reason_before_connect().is_none());
+    loop {
+        match packets.read_packet().map_err(to_git_error)? {
+            Packet::Data([1, contents @ ..]) => pack.write_all(contents).map_err(to_git_error)?,
+            Packet::Data([3, refusal @ ..]) => {
+                return Err(git2::Error::from_str(
+                    String::from_utf8_lossy(refusal).trim_end(),
+                ));
+            }
+            Packet::Data(_) => {}
+            Packet::Flush | Packet::SectionEnd => break,
+        }
+    }
+    pack.commit()?;
+    if !shallow_commits.is_empty() {
+        std::fs::write(repository.path().join("shallow"), shallow_commits).map_err(to_git_error)?;
+    }
+    Ok(())
+}
+
+fn to_git_error(error: io::Error) -> git2::Error {
+    git2::Error::from_str(&error.to_string())
+}
+
+enum Packet<'a> {
+    Data(&'a [u8]),
+    SectionEnd,
+    Flush,
+}
+
+struct ByteCountingPacketReader<S> {
+    stream: GitNetworkStreamReadDeadlineAndByteLimitChecker<S>,
+    packet: Vec<u8>,
+    received_bytes: usize,
+}
+
+impl<S: Read> ByteCountingPacketReader<S> {
+    fn new(stream: S, advertisement: RefAdvertisementEnd) -> Self {
+        Self {
+            stream: GitNetworkStreamReadDeadlineAndByteLimitChecker::new(stream, advertisement),
+            packet: vec![0; MAX_PACKET_BYTES],
+            received_bytes: 0,
+        }
+    }
+
+    fn read_packet(&mut self) -> io::Result<Packet<'_>> {
+        let mut length = [0; 4];
+        self.stream.read_exact(&mut length)?;
+        let length = std::str::from_utf8(&length)
+            .ok()
+            .and_then(|digits| usize::from_str_radix(digits, 16).ok())
+            .filter(|length| *length <= MAX_PACKET_BYTES)
+            .ok_or_else(|| io::Error::other("The Git server sent an invalid packet length."))?;
+        self.received_bytes += length.max(4);
+        match length {
+            0 | 2 => Ok(Packet::Flush),
+            1 | 3 => Ok(Packet::SectionEnd),
+            _ => {
+                let contents = &mut self.packet[..length - 4];
+                self.stream.read_exact(contents)?;
+                Ok(Packet::Data(contents))
+            }
+        }
+    }
+}
+
+impl<S> Drop for ByteCountingPacketReader<S> {
+    fn drop(&mut self) {
+        add_fetch_received_bytes_to_operation_total(self.received_bytes);
+    }
+}

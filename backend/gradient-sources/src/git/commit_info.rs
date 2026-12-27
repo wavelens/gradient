@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+use super::commit_pack_fetch::{CommitObjectsToSend, FetchRequest, fetch_commit_v2};
 use super::context::{TaskGitContext, save_observed_project_ssh_host_keys};
 use super::git_blocking_thread::run_limited_git_network;
 use super::git_credentials::{
@@ -30,11 +31,20 @@ pub(crate) fn fetch_commit(
     url: &RepositoryUrl,
     credentials: &GitOperationCredentials,
     refspec: &str,
+    known_commit: Option<&[u8]>,
 ) -> Result<HeadCommit, SourceError> {
+    let known_commit = known_commit.and_then(|commit| git2::Oid::from_bytes(commit).ok());
     run_blocking_libgit2_operation_with_git_credentials(
         credentials,
         BlockingGitFetchOperationLimits::server_operation_limits(),
-        || fetch_commit_into_temp_repo(url.git_connection_url(), refspec, read_head_commit),
+        || {
+            fetch_commit_into_temp_repo(
+                url.git_connection_url(),
+                refspec,
+                known_commit,
+                read_head_commit,
+            )
+        },
     )
 }
 
@@ -47,24 +57,28 @@ pub(super) fn git_error(error: git2::Error) -> SourceError {
 pub(super) fn fetch_commit_into_temp_repo<T>(
     url: &str,
     refspec: &str,
+    known_commit: Option<git2::Oid>,
     read: impl FnOnce(&git2::Repository, &git2::Commit<'_>) -> Result<T, SourceError>,
 ) -> Result<T, SourceError> {
     let temp_dir = tempfile::TempDir::new().map_err(|e| SourceError::FileRead {
         reason: e.to_string(),
     })?;
     let repo = git2::Repository::init_bare(temp_dir.path()).map_err(git_error)?;
-
-    let mut fo = build_fetch_options_with_time_and_size_limits_and_optional_shallow(url, true);
-
-    repo.remote_anonymous(url)
-        .map_err(git_error)?
-        .fetch(&[refspec], Some(&mut fo), None)
-        .map_err(git_error)?;
-
-    let commit = repo
-        .revparse_single("FETCH_HEAD")
-        .and_then(|o| o.peel_to_commit())
-        .map_err(git_error)?;
+    let commit =
+        match fetch_commit_message_and_author(&repo, url, known_commit).map_err(git_error)? {
+            Some(commit) => commit,
+            None => {
+                let mut fo =
+                    build_fetch_options_with_time_and_size_limits_and_optional_shallow(url, true);
+                repo.remote_anonymous(url)
+                    .map_err(git_error)?
+                    .fetch(&[refspec], Some(&mut fo), None)
+                    .map_err(git_error)?;
+                repo.revparse_single("FETCH_HEAD")
+                    .and_then(|o| o.peel_to_commit())
+                    .map_err(git_error)?
+            }
+        };
     read(&repo, &commit)
 }
 
@@ -80,6 +94,24 @@ fn read_head_commit(
     })
 }
 
+fn fetch_commit_message_and_author<'repo>(
+    repository: &'repo git2::Repository,
+    url: &str,
+    known_commit: Option<git2::Oid>,
+) -> Result<Option<git2::Commit<'repo>>, git2::Error> {
+    let Some(commit) = known_commit else {
+        return Ok(None);
+    };
+    let request = FetchRequest {
+        commit,
+        objects: CommitObjectsToSend::CommitOnly,
+    };
+    match fetch_commit_v2(repository, url, &request)? {
+        true => repository.find_commit(commit).map(Some),
+        false => Ok(None),
+    }
+}
+
 pub(crate) fn head_refspec(branch: Option<&str>) -> String {
     branch.map_or_else(|| "HEAD".to_owned(), |b| format!("refs/heads/{b}"))
 }
@@ -90,22 +122,27 @@ impl TaskGitContext<'_> {
         branch: Option<&str>,
     ) -> Result<(String, HeadCommit), SourceError> {
         let head = self.remote_head(branch).await?;
-        let commit = self.fetch_commit(head_refspec(branch)).await?;
+        let commit = self.fetch_commit(head_refspec(branch), head.commit).await?;
         Ok((head.branch, commit))
     }
 
     #[instrument(skip_all, fields(task_id = %self.task.id, task_name = %self.task.name, commit_hash = %vec_to_hex(commit_hash)))]
     pub(super) async fn commit_info(&self, commit_hash: &[u8]) -> Result<HeadCommit, SourceError> {
         debug!("Fetching commit info");
-        self.fetch_commit(vec_to_hex(commit_hash)).await
+        self.fetch_commit(vec_to_hex(commit_hash), commit_hash.to_vec())
+            .await
     }
 
-    async fn fetch_commit(&self, refspec: String) -> Result<HeadCommit, SourceError> {
+    async fn fetch_commit(
+        &self,
+        refspec: String,
+        known_commit: Vec<u8>,
+    ) -> Result<HeadCommit, SourceError> {
         let url = self.repository.clone();
         let credentials = self.credentials.clone();
 
         let fetched = run_limited_git_network(self.task.project, move || {
-            fetch_commit(&url, &credentials, &refspec)
+            fetch_commit(&url, &credentials, &refspec, Some(&known_commit))
         })
         .await;
         save_observed_project_ssh_host_keys(

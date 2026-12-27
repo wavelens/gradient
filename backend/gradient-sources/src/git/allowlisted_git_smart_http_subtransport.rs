@@ -32,13 +32,8 @@ const MAX_BUFFERED_REQUEST_BODY_BYTES: usize = 32 * 1024 * 1024;
 pub(super) fn create_smart_transport_for_http_or_https_remote(
     remote: &git2::Remote<'_>,
 ) -> Result<Transport, git2::Error> {
-    let subtransport = CURRENT_THREAD_GIT_CREDENTIALS.with_borrow(|credentials| {
-        let https_credentials = match remote.url() {
-            Ok(url) if credentials.allows_url(url) => credentials.https_git_credentials.clone(),
-            _ => Vec::new(),
-        };
-        GitHttpSmartSubtransport::new(credentials.http_client().clone(), https_credentials)
-    });
+    let subtransport =
+        GitHttpSmartSubtransport::new_with_thread_credentials(remote.url().unwrap_or_default());
     Transport::smart(remote, true, subtransport)
 }
 
@@ -68,6 +63,16 @@ impl GitHttpSmartSubtransport {
             https_credentials,
             base_url_after_redirect: Arc::new(Mutex::new(None)),
         }
+    }
+
+    pub(in crate::git) fn new_with_thread_credentials(url: &str) -> Self {
+        CURRENT_THREAD_GIT_CREDENTIALS.with_borrow(|credentials| {
+            let https_credentials = match credentials.allows_url(url) {
+                true => credentials.https_git_credentials.clone(),
+                false => Vec::new(),
+            };
+            Self::new(credentials.http_client().clone(), https_credentials)
+        })
     }
 
     pub(in crate::git) fn request_stream_for_service(
@@ -126,6 +131,7 @@ impl GitHttpSmartSubtransport {
             base_url_after_redirect: listing.then(|| Arc::clone(&self.base_url_after_redirect)),
             request_body: Vec::new(),
             request_body_byte_limit: MAX_BUFFERED_REQUEST_BODY_BYTES,
+            asks_for_protocol_version_2: false,
             response: None,
             unread_response_bytes: Bytes::new(),
         })
@@ -193,15 +199,23 @@ pub(in crate::git) struct GitSmartHttpRequestAndResponseStream {
     base_url_after_redirect: Option<Arc<Mutex<Option<Url>>>>,
     request_body: Vec<u8>,
     pub(in crate::git) request_body_byte_limit: usize,
+    asks_for_protocol_version_2: bool,
     response: Option<reqwest::Response>,
     unread_response_bytes: Bytes,
 }
 
 impl GitSmartHttpRequestAndResponseStream {
+    pub(in crate::git) fn request_protocol_version_2(self) -> Self {
+        Self {
+            asks_for_protocol_version_2: true,
+            ..self
+        }
+    }
+
     pub(in crate::git) fn request_builder(
         &self,
     ) -> Result<reqwest::RequestBuilder, DestinationUrlRejectedError> {
-        let request = self
+        let mut request = self
             .client
             .build_allowed_git_server_request(
                 self.method.clone(),
@@ -209,6 +223,9 @@ impl GitSmartHttpRequestAndResponseStream {
                 self.credential.as_ref().map(|(credential, _)| credential),
             )?
             .header(USER_AGENT, format!("git/2.0 ({})", user_agent()));
+        if self.asks_for_protocol_version_2 {
+            request = request.header("Git-Protocol", "version=2");
+        }
         Ok(match &self.request_content_type {
             Some(content_type) => request
                 .header(CONTENT_TYPE, content_type)

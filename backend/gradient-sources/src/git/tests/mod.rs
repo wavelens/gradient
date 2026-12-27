@@ -5,6 +5,7 @@
  */
 
 mod changed_paths;
+mod commit_pack_fetch;
 pub(crate) mod fixtures;
 mod git_listing_and_fetch_refuse_loopback_and_private_addresses_without_tcp_connections_tests;
 mod git_smart_http_subtransport_and_admin_allowlist_tests;
@@ -359,6 +360,7 @@ fn the_head_commit_is_the_tip_of_the_ref_asked_for() {
         &url,
         &GitOperationCredentials::default(),
         &head_refspec(None),
+        None,
     )
     .unwrap();
     assert_eq!(head.hash, main.as_bytes());
@@ -370,6 +372,7 @@ fn the_head_commit_is_the_tip_of_the_ref_asked_for() {
         &url,
         &GitOperationCredentials::default(),
         &head_refspec(Some("feature")),
+        None,
     )
     .unwrap();
     assert_eq!(branch.hash, feature.as_bytes());
@@ -419,6 +422,7 @@ fn a_pinned_commit_below_the_tip_is_fetched_by_its_hash() {
         &url,
         &GitOperationCredentials::default(),
         &pinned.to_string(),
+        Some(pinned.as_bytes()),
     )
     .unwrap();
     assert_eq!(commit.hash, pinned.as_bytes());

@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+use super::commit_pack_fetch::{CommitObjectsToSend, FetchRequest, fetch_commit_v2};
 use super::git_credentials::{
     GitOperationCredentials, run_blocking_libgit2_operation_with_git_credentials,
 };
@@ -209,10 +210,18 @@ pub(super) fn fetch_commit_by_object_id_from_url_into_repository<'repo>(
     oid: Oid,
 ) -> Result<Commit<'repo>> {
     let shown_url = redact_credentials(url);
-    Origin::new(repo, url)
-        .with_context(|| format!("invalid repository URL {shown_url}"))?
-        .fetch_commit(oid)
+    let request = FetchRequest {
+        commit: oid,
+        objects: CommitObjectsToSend::CommitAndFiles,
+    };
+    let fetched = fetch_commit_v2(repo, url, &request)
         .with_context(|| format!("fetch commit {oid} from {shown_url}"))?;
+    if !fetched {
+        Origin::new(repo, url)
+            .with_context(|| format!("invalid repository URL {shown_url}"))?
+            .fetch_commit(oid)
+            .with_context(|| format!("fetch commit {oid} from {shown_url}"))?;
+    }
     repo.find_commit(oid)
         .with_context(|| format!("commit {oid} not in the fetch from {shown_url}"))
 }
@@ -336,8 +345,9 @@ impl<'a> Origin<'a> {
 
     fn ref_pointing_at(&mut self, oid: Oid) -> Result<Option<String>, git2::Error> {
         return_error_if_git_operation_limits_exceeded()?;
-        let connection = self.remote.connect_auth(Direction::Fetch, None, None)?;
-        Ok(connection
+        self.remote.connect(Direction::Fetch)?;
+        Ok(self
+            .remote
             .list()?
             .iter()
             .find(|head| head.oid() == oid && !head.name().ends_with("^{}"))
