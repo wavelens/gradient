@@ -32,9 +32,9 @@ flowchart LR
     - Those children appear in `deferred` as a `*` shard.
     - The parent can queue those names in batches.
     - One heavy set then spread across the pool instead of keeping one subprocess busy while the rest sit idle.
-- **Number of subprocesses:** Evaluations start with 4 subprocesses. Fewer subprocesses start with less work or a low `worker.eval.forkWorkers`. Two cases increase the subprocess count.
-    - Waiting batches need more time than twice the duration of the first batch of a subprocess.
-    - 750 ms pass with no finished batch. Subprocesses then double in number.
+- **Number of subprocesses:** Evaluations start with 4 subprocesses, or with all idle subprocesses if more than 4 are idle. Less work or a low `worker.eval.forkWorkers` lead to fewer subprocesses. Two cases increase the number of subprocesses.
+    - The waiting attributes need more time per subprocess than twice the duration of the first batch of a subprocess. The first batch includes the load of the flake.
+    - Attribute evaluations run for 750 ms without a completed batch. The subprocess pool can then double in size. Loading the flake and waiting for free memory don't count.
     - Idle subprocesses always pick up waiting batches first. `worker.eval.forkWorkers` is the total limit.
 - **Warm walker:** The subprocess can keep one walker (a locked flake and an open evaluation cache) over consecutive requests for the same evaluation target (repository, input overrides, fetch URL access). A Plan / List sequence can then pay the cost to lock and open the cache once.
 

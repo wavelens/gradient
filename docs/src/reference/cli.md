@@ -424,4 +424,4 @@ The Nix settings of the current user apply. Gradient does not add restrictions o
 | `--max-rss <MiB>` | `2048` | Ceiling on the resident memory of an idle subprocess between calls |
 | `--max-memory <MiB>` | unset | Ceiling on the resident memory of the whole pool |
 
-The pool holds one subprocess per `--workers`. Its eval cache lives in the user's cache directory, kept separate from `nix eval`.
+The initial pool size is 4 subprocesses. More subprocesses join up to `--workers` while enough tasks wait in the queue. Its eval cache lives in the user's cache directory, kept separate from `nix eval`.
