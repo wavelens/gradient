@@ -197,8 +197,15 @@ async fn start_worker_server(state: &Arc<ServerState>) -> anyhow::Result<String>
         .supervise_now(sessions.child_spec(Arc::clone(&scheduler)))
         .await
         .map_err(anyhow::Error::msg)?;
-    let router = gradient_web::create_router_with_scheduler(Arc::clone(state), scheduler, sessions)
-        .context("the router builds")?;
+    let router = gradient_web::create_router_with_scheduler(
+        Arc::clone(state),
+        scheduler,
+        sessions,
+        Arc::new(gradient_wire::ProtoLimiter::new(
+            state.config.proto.max_connections.get(),
+        )),
+    )
+    .context("the router builds")?;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let address = listener.local_addr()?;
     let stopped = state.shutdown.token();

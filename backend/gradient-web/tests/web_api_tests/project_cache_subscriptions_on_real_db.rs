@@ -472,6 +472,7 @@ async fn start_graph_writer_scheduler_without_startup_recount_and_web_test_serve
             state,
             scheduler_without_startup_recount,
             gradient_proto::SessionsHandle::new(),
+            Arc::new(gradient_wire::ProtoLimiter::new(256)),
         )
         .expect("the router builds"),
     );

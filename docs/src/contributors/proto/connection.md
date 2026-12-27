@@ -103,7 +103,7 @@ Two sides of a connection negotiate capabilities during the handshake. A capabil
 | `exec` | Declared and stored, with no behavior attached yet |
 | `eval` | Running flake evaluations |
 | `build` | Running Nix builds |
-| `federate` | Reserved. Part of the handshake, with no behavior attached yet |
+| `federate` | Adding workers, needs `can_manage_workers`. Sessions with this capability run no jobs |
 
 Capability flags mark feature support. They do not stand in for protocol versions.
 

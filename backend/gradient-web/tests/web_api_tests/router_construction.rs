@@ -17,6 +17,7 @@ async fn building_router_starts_no_supervised_background_service() {
         Arc::clone(&state),
         scheduler,
         gradient_proto::SessionsHandle::new(),
+        Arc::new(gradient_wire::ProtoLimiter::new(256)),
     )
     .expect("router");
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;

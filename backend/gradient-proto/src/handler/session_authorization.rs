@@ -7,6 +7,9 @@
 use std::collections::HashSet;
 
 use gradient_db::WorkerDb;
+use gradient_db::proxy_added_workers::{
+    StoredDialedProxy, StoredHandshakeProof, find_added_worker_by_id,
+};
 use gradient_scheduler::connection_failures::ConnectionDirection;
 use gradient_types::RuntimeConfig;
 use gradient_types::ids::ProjectId;
@@ -23,22 +26,83 @@ use super::dialed::{DialedSession, rejection_of_dialed_worker};
 use super::session::{AuthDecision, decide_auth};
 use crate::outbound::{Dialable, dialable};
 
-/// What a session proved at the handshake: the registrations whose token hash it matched, or that
-/// the server dialed the worker.
 #[derive(Clone, Debug)]
 pub enum HandshakeProof {
     WorkerDialed {
         proven_peer_token_hashes: Vec<(String, String)>,
     },
     ServerDialed(DialedSession),
+    ProxyAddedWorker {
+        proxy_worker_id: String,
+        proxy_proof: StoredHandshakeProof,
+    },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UncoveredProjectAction {
+    Redial,
+    LeaveOut,
+}
+
+impl From<&HandshakeProof> for StoredHandshakeProof {
+    fn from(proof: &HandshakeProof) -> Self {
+        match proof {
+            HandshakeProof::WorkerDialed {
+                proven_peer_token_hashes,
+            } => Self {
+                proven_peer_token_hashes: proven_peer_token_hashes.clone(),
+                dialed: None,
+            },
+            HandshakeProof::ServerDialed(session) => Self {
+                proven_peer_token_hashes: Vec::new(),
+                dialed: Some(StoredDialedProxy {
+                    url: session.url.clone(),
+                    token_projects: session.token_projects.clone(),
+                    team_worker: session.team_worker,
+                }),
+            },
+            HandshakeProof::ProxyAddedWorker { proxy_proof, .. } => proxy_proof.clone(),
+        }
+    }
 }
 
 impl HandshakeProof {
     pub(crate) fn dialed_session(&self) -> Option<&DialedSession> {
         match self {
-            HandshakeProof::WorkerDialed { .. } => None,
+            HandshakeProof::WorkerDialed { .. } | HandshakeProof::ProxyAddedWorker { .. } => None,
             HandshakeProof::ServerDialed(session) => Some(session),
         }
+    }
+
+    pub(crate) fn proxy_worker_id(&self) -> Option<&str> {
+        match self {
+            HandshakeProof::ProxyAddedWorker {
+                proxy_worker_id, ..
+            } => Some(proxy_worker_id),
+            HandshakeProof::WorkerDialed { .. } | HandshakeProof::ServerDialed(_) => None,
+        }
+    }
+
+    pub(crate) fn reclaims_jobs(&self) -> bool {
+        self.dialed_session().is_none()
+    }
+}
+
+pub(super) fn connection_direction(proof: &StoredHandshakeProof) -> ConnectionDirection {
+    match proof.dialed {
+        Some(_) => ConnectionDirection::Outbound,
+        None => ConnectionDirection::Inbound,
+    }
+}
+
+pub(super) fn token_project_ids(proof: &StoredHandshakeProof) -> Vec<String> {
+    match &proof.dialed {
+        Some(dialed) => dialed.token_projects.clone(),
+        None => proof
+            .proven_peer_token_hashes
+            .iter()
+            .map(|(peer_id, _)| peer_id.clone())
+            .collect(),
     }
 }
 
@@ -102,21 +166,89 @@ pub(crate) async fn derive_session_authorization(
     proof: &HandshakeProof,
     advertised: GradientCapabilities,
 ) -> Result<SessionAuthorization, DbErr> {
-    let authorization = match proof {
-        HandshakeProof::WorkerDialed {
-            proven_peer_token_hashes,
-        } => {
+    if let Some(proxy_worker_id) = proof.proxy_worker_id() {
+        return derive_proxy_added_worker_authorization(
+            db,
+            config,
+            worker_id,
+            proxy_worker_id,
+            advertised,
+        )
+        .await;
+    }
+    derive_worker_projects_and_capabilities(
+        db,
+        config,
+        worker_id,
+        &proof.into(),
+        advertised,
+        UncoveredProjectAction::Redial,
+    )
+    .await
+}
+
+async fn derive_proxy_added_worker_authorization(
+    db: &WorkerDb,
+    config: &RuntimeConfig,
+    worker_id: &str,
+    proxy_worker_id: &str,
+    advertised: GradientCapabilities,
+) -> Result<SessionAuthorization, DbErr> {
+    let deactivated = SessionAuthorization::Rejected(Rejection::WorkerDeactivated);
+    let Some(added) = find_added_worker_by_id(db, worker_id)
+        .await?
+        .filter(|added| added.proxy_worker_id == proxy_worker_id)
+    else {
+        return Ok(deactivated);
+    };
+    let proxy_proof: StoredHandshakeProof =
+        serde_json::from_value(added.proxy_proof).map_err(|e| DbErr::Json(e.to_string()))?;
+    let permissions = aggregate_enabled_caps(
+        db,
+        proxy_worker_id,
+        connection_direction(&proxy_proof),
+        &token_project_ids(&proxy_proof),
+    )
+    .await?;
+    if !permissions.can_manage_workers {
+        return Ok(deactivated);
+    }
+
+    let without_federate = GradientCapabilities {
+        federate: false,
+        ..advertised
+    };
+    derive_worker_projects_and_capabilities(
+        db,
+        config,
+        proxy_worker_id,
+        &proxy_proof,
+        without_federate,
+        UncoveredProjectAction::LeaveOut,
+    )
+    .await
+}
+
+async fn derive_worker_projects_and_capabilities(
+    db: &WorkerDb,
+    config: &RuntimeConfig,
+    worker_id: &str,
+    proof: &StoredHandshakeProof,
+    advertised: GradientCapabilities,
+    uncovered: UncoveredProjectAction,
+) -> Result<SessionAuthorization, DbErr> {
+    let authorization = match &proof.dialed {
+        None => {
             derive_worker_dialed_session_authorization(
                 db,
-                config,
                 worker_id,
-                proven_peer_token_hashes,
+                &proof.proven_peer_token_hashes,
                 advertised,
             )
             .await
         }
-        HandshakeProof::ServerDialed(session) => {
-            derive_server_dialed_session_authorization(db, config, worker_id, session, advertised)
+        Some(dialed) => {
+            derive_server_dialed_session_authorization(db, worker_id, dialed, advertised, uncovered)
                 .await
         }
     }?;
@@ -166,7 +298,6 @@ async fn select_isolated_project(
 
 async fn derive_worker_dialed_session_authorization(
     db: &WorkerDb,
-    config: &RuntimeConfig,
     worker_id: &str,
     proven_peer_token_hashes: &[(String, String)],
     advertised: GradientCapabilities,
@@ -182,7 +313,7 @@ async fn derive_worker_dialed_session_authorization(
         .map(|(peer_id, _)| peer_id)
         .collect();
     let proven = !still_proven.is_empty();
-    let expanded = expand_team_authorized(&team, still_proven);
+    let expanded = expand_team_authorized(&team, still_proven.clone());
     let had_any = !expanded.is_empty();
     let (authorized, failed_peers) = filter_project_peers_without_cache(db, expanded).await?;
     let emptied_by_missing_cache = authorized.is_empty() && had_any && !failed_peers.is_empty();
@@ -193,25 +324,29 @@ async fn derive_worker_dialed_session_authorization(
         return Ok(SessionAuthorization::Rejected(rejection));
     }
 
-    let enabled = aggregate_enabled_caps(db, worker_id, ConnectionDirection::Inbound).await?;
+    let enabled =
+        aggregate_enabled_caps(db, worker_id, ConnectionDirection::Inbound, &still_proven).await?;
     Ok(SessionAuthorization::Authorized {
         projects: only_projects(&authorized),
         failed_peers,
-        capabilities: negotiate_capabilities(config, advertised, enabled),
+        capabilities: negotiate_capabilities(advertised, enabled),
     })
 }
 
 async fn derive_server_dialed_session_authorization(
     db: &WorkerDb,
-    config: &RuntimeConfig,
     worker_id: &str,
-    session: &DialedSession,
+    session: &StoredDialedProxy,
     advertised: GradientCapabilities,
+    uncovered: UncoveredProjectAction,
 ) -> Result<SessionAuthorization, DbErr> {
-    let current = match dialable(db, worker_id, &session.url).await? {
+    let mut current = match dialable(db, worker_id, &session.url).await? {
         Dialable::Projects { projects, .. } => projects,
         Dialable::Refused(rejection) => return Ok(SessionAuthorization::Rejected(rejection)),
     };
+    if !session.team_worker && uncovered == UncoveredProjectAction::LeaveOut {
+        current.retain(|project| session.token_projects.contains(project));
+    }
     if !session.team_worker
         && let Some(project) = current
             .iter()
@@ -227,11 +362,17 @@ async fn derive_server_dialed_session_authorization(
         return Ok(SessionAuthorization::Rejected(rejection));
     }
 
-    let enabled = aggregate_enabled_caps(db, worker_id, ConnectionDirection::Outbound).await?;
+    let enabled = aggregate_enabled_caps(
+        db,
+        worker_id,
+        ConnectionDirection::Outbound,
+        &session.token_projects,
+    )
+    .await?;
     Ok(SessionAuthorization::Authorized {
         projects: only_projects(&authorized),
         failed_peers,
-        capabilities: negotiate_capabilities(config, advertised, enabled),
+        capabilities: negotiate_capabilities(advertised, enabled),
     })
 }
 
@@ -244,7 +385,7 @@ mod tests {
     use super::*;
     use crate::handler::dialed::DialedWorkerAuthority;
     use gradient_entity::project_cache::CacheSubscriptionMode;
-    use gradient_entity::{team_project, team_worker, worker_registration};
+    use gradient_entity::{proxy_added_workers, team_project, team_worker, worker_registration};
     use gradient_fixtures::database::TestDatabase;
     use gradient_fixtures::rows;
     use gradient_types::ids::{ProjectCacheId, ProjectId, TeamProjectId, TeamWorkerId};
@@ -398,7 +539,7 @@ mod tests {
         GradientCapabilities {
             core: true,
             cache: true,
-            federate: true,
+            federate: false,
             eval: true,
             build: true,
             network: true,
@@ -459,7 +600,7 @@ mod tests {
         let authority = DialedWorkerAuthority {
             db: state.worker_db.clone(),
             config: std::sync::Arc::clone(&state.config),
-            session: dialed_session(&projects, false),
+            proof: HandshakeProof::ServerDialed(dialed_session(&projects, false)),
             user_url_destination_allowlist: vec![],
         };
         assert!(matches!(
@@ -726,6 +867,80 @@ mod tests {
             decision,
             SessionAuthorization::Rejected(Rejection::WorkerProjectConflict)
         );
+    }
+
+    const PROXY_ID: &str = "proxy-of-the-derive-tests";
+
+    async fn register_proxy_and_added_worker(
+        db: &TestDatabase,
+        projects: &[ProjectId],
+        proxy_proof: StoredHandshakeProof,
+    ) -> HandshakeProof {
+        for project in projects {
+            let proxy = worker_registration::Model {
+                worker_id: PROXY_ID.into(),
+                can_manage_workers: true,
+                max_added_workers: 50,
+                ..if proxy_proof.dialed.is_some() {
+                    dialed_registration(*project)
+                } else {
+                    registration(*project, TOKEN_HASH)
+                }
+            };
+            insert::<worker_registration::Entity>(db, proxy).await;
+        }
+        let added = proxy_added_workers::Model {
+            worker_id: WORKER_ID.into(),
+            proxy_worker_id: PROXY_ID.into(),
+            display_name: "VM 1".into(),
+            sign_in_token_hash: None,
+            proxy_proof: serde_json::to_value(&proxy_proof).unwrap(),
+            added_at: gradient_types::now(),
+        };
+        insert::<proxy_added_workers::Entity>(db, added).await;
+        HandshakeProof::ProxyAddedWorker {
+            proxy_worker_id: PROXY_ID.into(),
+            proxy_proof,
+        }
+    }
+
+    #[tokio::test]
+    async fn isolated_projects_give_added_workers_the_project_of_the_proxy() {
+        let (db, projects) = database_with_cached_projects(2).await;
+        let peers: Vec<String> = projects.iter().map(ToString::to_string).collect();
+        let proof = register_proxy_and_added_worker(
+            &db,
+            &projects,
+            StoredHandshakeProof {
+                proven_peer_token_hashes: proof_for(&peers),
+                dialed: None,
+            },
+        )
+        .await;
+        let state = gradient_test_support::state::TestState::new()
+            .worker_db(db.connection())
+            .config(|config| config.trust.isolate_projects = true)
+            .build();
+        let first = HandshakeProof::WorkerDialed {
+            proven_peer_token_hashes: proof_for(&peers[1..]),
+        };
+
+        let mut decisions = Vec::new();
+        for (worker_id, proof) in [(PROXY_ID, first), (WORKER_ID, proof)] {
+            let decision = derive_session_authorization(
+                &state.worker_db,
+                &state.config,
+                worker_id,
+                &proof,
+                every_capability(),
+            )
+            .await
+            .unwrap();
+            decisions.push(authorized_projects(decision));
+        }
+        db.finish().await;
+
+        assert_eq!(decisions, vec![HashSet::from([projects[1]]); 2]);
     }
 
     mod reauth {
@@ -1318,6 +1533,31 @@ mod tests {
             assert_eq!(
                 scheduler_projects_of(&scheduler, &projects).await,
                 HashSet::from(rest)
+            );
+            db.finish().await;
+        }
+
+        #[tokio::test]
+        async fn a_new_project_of_the_proxy_does_not_close_added_workers() {
+            let (db, projects) = database_with_cached_projects(2).await;
+            let proxy_session = HandshakeProof::ServerDialed(dialed_session(&projects[..1], false));
+            let proof =
+                register_proxy_and_added_worker(&db, &projects[..1], (&proxy_session).into()).await;
+            let (scheduler, session, _worker) =
+                open_session_with_proof(&db, projects[0], proof).await;
+
+            let new_project = worker_registration::Model {
+                worker_id: PROXY_ID.into(),
+                can_manage_workers: true,
+                max_added_workers: 50,
+                ..dialed_registration(projects[1])
+            };
+            insert::<worker_registration::Entity>(&db, new_project).await;
+
+            assert!(recheck_keeps_session(&session).await);
+            assert_eq!(
+                scheduler_projects_of(&scheduler, &projects).await,
+                HashSet::from([projects[0]])
             );
             db.finish().await;
         }

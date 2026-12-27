@@ -239,12 +239,12 @@ impl Actor for Sessions {
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
+    use std::time::Duration;
 
-    use gradient_entity::worker_connection;
-    use gradient_fixtures::mock::{exec_ok, mock_db};
+    use gradient_fixtures::database::TestDatabase;
     use gradient_test_support::prelude::*;
     use gradient_wire::types::GradientCapabilities;
-    use ractor::ActorStatus;
+    use ractor::{ActorCell, ActorStatus};
 
     use super::super::SessionHandles;
     use super::super::session_actor::tests::connected_pair;
@@ -252,13 +252,20 @@ mod tests {
     use super::super::socket::ProtoSocket;
     use super::*;
 
+    async fn wait_for_session_running(session: &ActorCell) {
+        tokio::time::timeout(CALL_TIMEOUT, async {
+            while session.get_status() < ActorStatus::Running {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the session starts");
+    }
+
     #[tokio::test]
     async fn stopping_the_sessions_of_a_worker_lets_it_attach_again() {
-        let db = mock_db()
-            .append_exec_results((0..8).map(|_| exec_ok()))
-            .append_query_results((0..2).map(|_| vec![worker_connection::Model::default()]))
-            .into_connection();
-        let state = test_state(db);
+        let db = TestDatabase::create().await;
+        let state = test_state(db.connection());
         let scheduler = Arc::new(Scheduler::new(Arc::clone(&state)));
         scheduler.spawn_core(None).await.unwrap();
         let args = SessionsArgs {
@@ -284,6 +291,7 @@ mod tests {
         let (old_socket, _old_client) = connected_pair().await;
         let (new_socket, _new_client) = connected_pair().await;
         let (old, _) = sessions.attach(session_of_w1(old_socket)).await.unwrap();
+        wait_for_session_running(&old).await;
 
         sessions.stop_worker_sessions("w2").await;
         assert_eq!(old.get_status(), ActorStatus::Running);
@@ -295,6 +303,8 @@ mod tests {
 
         let (new, _) = sessions.attach(session_of_w1(new_socket)).await.unwrap();
         assert!(scheduler.is_worker_connected("w1").await);
+        wait_for_session_running(&new).await;
         assert_eq!(new.get_status(), ActorStatus::Running);
+        db.finish().await;
     }
 }

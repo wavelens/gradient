@@ -25,19 +25,21 @@ pub struct DialedSession {
 }
 
 impl DialTarget {
-    pub(crate) fn session(&self) -> DialedSession {
-        DialedSession {
-            url: self.url.clone(),
-            token_projects: self.token_projects.clone(),
-            team_worker: self.team_worker,
-        }
+    pub(crate) fn proof(&self) -> HandshakeProof {
+        self.handshake_proof.clone().unwrap_or_else(|| {
+            HandshakeProof::ServerDialed(DialedSession {
+                url: self.url.clone(),
+                token_projects: self.token_projects.clone(),
+                team_worker: self.team_worker,
+            })
+        })
     }
 }
 
 pub(super) struct DialedWorkerAuthority {
     pub db: WorkerDb,
     pub config: Arc<RuntimeConfig>,
-    pub session: DialedSession,
+    pub proof: HandshakeProof,
     pub user_url_destination_allowlist: Vec<String>,
 }
 
@@ -48,8 +50,7 @@ impl DialerAuthority for DialedWorkerAuthority {
         worker_id: &str,
         advertised: GradientCapabilities,
     ) -> Result<AuthOutcome> {
-        let proof = HandshakeProof::ServerDialed(self.session.clone());
-        derive_session_authorization(&self.db, &self.config, worker_id, &proof, advertised)
+        derive_session_authorization(&self.db, &self.config, worker_id, &self.proof, advertised)
             .await?
             .into_handshake_outcome(self.user_url_destination_allowlist.clone())
     }

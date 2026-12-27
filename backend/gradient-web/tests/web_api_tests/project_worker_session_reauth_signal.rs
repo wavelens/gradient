@@ -159,6 +159,7 @@ async fn connected_workers() -> ConnectedProjectAndTeamWorkerSignalTestFixture {
         state,
         scheduler,
         gradient_proto::SessionsHandle::new(),
+        Arc::new(gradient_wire::ProtoLimiter::new(256)),
     )
     .expect("router builds");
     ConnectedProjectAndTeamWorkerSignalTestFixture {

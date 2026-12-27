@@ -37,6 +37,7 @@ use super::guest_channel::outbound_guest_channel;
 use super::inbound::{ActiveJobs, InboundContext, RpcContext};
 use super::job_events::{JobEvents, SchedulerJobEvents};
 use super::log_lane::LogLane;
+use super::proxy_session::{ProxySessionLists, remove_all_workers_of_proxy};
 use super::session_authorization::{
     HandshakeProof, SessionAuthorization, derive_session_authorization,
 };
@@ -56,6 +57,7 @@ const AUTHORIZATION_RECHECK_INTERVAL: Duration = Duration::from_secs(60);
 const WORKER_SESSION_UPLOAD_SWEEP_INTERVAL: Duration = Duration::from_secs(30);
 const FAILED_AUTHORIZATION_RECHECKS_BEFORE_CLOSE: u32 = 3;
 const REAUTH_MIN_INTERVAL_SECS: u64 = 5;
+const MAX_PROXY_WORKER_RECONNECT_TIMEOUT: Duration = Duration::from_secs(120);
 
 pub enum SessionMsg {
     Frame {
@@ -168,6 +170,8 @@ pub struct SessionState {
     last_accepted_reauth_at: Option<Instant>,
     last_auth_response_at: Option<Instant>,
     registration: CoreRegistration,
+    proxy_session_lists: Option<ProxySessionLists>,
+    must_delete_proxy_workers: bool,
     worker_connection_id: Option<WorkerConnectionId>,
     uploads: UploadSession,
     nar_serve_semaphore: Arc<Semaphore>,
@@ -215,10 +219,15 @@ impl Actor for SessionActor {
         .map_err(|e| ActorProcessingErr::from(format!("{e:#}")))?;
         let port: Arc<dyn SessionPort> = Arc::new(SessionRef(myself.clone()));
         let protocol_version = socket.version();
+        let reconnect_timeout =
+            Duration::from_secs(handles.db.config.proto.assignment_reclaim_grace_secs)
+                .min(MAX_PROXY_WORKER_RECONNECT_TIMEOUT);
         let connection = ConnectionFacts {
-            reclaims_jobs: proof.dialed_session().is_none() && protocol_version.is_some(),
+            reclaims_jobs: proof.reclaims_jobs() && protocol_version.is_some(),
             protocol_version: protocol_version.unwrap_or_default(),
-            ..Default::default()
+            worker_reconnect_timeout: proof.proxy_worker_id().map(|_| reconnect_timeout),
+            proxy_worker_id: proof.proxy_worker_id().map(str::to_owned),
+            manages_workers: capabilities.federate,
         };
         let (assignment_sender, picked) = tokio::sync::mpsc::unbounded_channel();
         let registered_core = scheduler.published_core_id();
@@ -235,8 +244,11 @@ impl Actor for SessionActor {
         {
             Ok(registered) => registered,
             Err(e) => {
-                warn!(%peer_id, error = %e, "registration failed; scheduler unavailable");
-                socket.send_reject(Rejection::SchedulerUnavailable).await;
+                warn!(%peer_id, error = %e, "The server rejected the registration of the worker's session.");
+                let rejection = e.downcast_ref::<Rejection>().copied();
+                socket
+                    .send_reject(rejection.unwrap_or(Rejection::SchedulerUnavailable))
+                    .await;
                 return Err(ActorProcessingErr::from(e.to_string()));
             }
         };
@@ -273,7 +285,7 @@ impl Actor for SessionActor {
             Arc::clone(&scheduler),
             writer.clone(),
             peer_id.clone(),
-            registration.proxy_id().map(str::to_owned),
+            proof.proxy_worker_id().map(str::to_owned),
             active.clone(),
             Some(myself.clone()),
         );
@@ -311,6 +323,18 @@ impl Actor for SessionActor {
         );
 
         let logs = LogLane::to_storage(&handles.db);
+        let proxy_session_lists = registration.connection.manages_workers.then(|| {
+            ProxySessionLists::new(
+                handles.db.worker_db.clone(),
+                Arc::clone(&scheduler),
+                writer.clone(),
+                peer_id.clone(),
+                worker_connection_id,
+            )
+        });
+
+        let must_delete_proxy_workers =
+            proxy_session_lists.is_none() && proof.proxy_worker_id().is_none();
 
         Ok(SessionState {
             peer_id,
@@ -323,6 +347,8 @@ impl Actor for SessionActor {
             last_accepted_reauth_at: None,
             last_auth_response_at: None,
             registration,
+            proxy_session_lists,
+            must_delete_proxy_workers,
             worker_connection_id,
             uploads,
             nar_serve_semaphore: Arc::new(Semaphore::new(max_serves)),
@@ -337,6 +363,15 @@ impl Actor for SessionActor {
             dispatch_session,
             dispatch_task,
         })
+    }
+
+    async fn post_start(
+        &self,
+        _myself: ActorRef<Self::Msg>,
+        st: &mut Self::State,
+    ) -> Result<(), ActorProcessingErr> {
+        remove_proxy_workers_if_needed(st).await;
+        Ok(())
     }
 
     async fn handle(
@@ -366,6 +401,21 @@ impl Actor for SessionActor {
                 let _ = reply.send(keep);
                 if !keep {
                     myself.stop(Some("authorization withdrawn".into()));
+                }
+            }
+            SessionMsg::Frame {
+                msg:
+                    msg @ (ClientMessage::SupportedVmKinds { .. } | ClientMessage::AddedWorkers { .. }),
+                reply,
+                ..
+            } if st.proxy_session_lists.is_some() => {
+                let keep = match &mut st.proxy_session_lists {
+                    Some(proxy) => proxy.handle_proxy_message(&st.proof, msg).await,
+                    None => false,
+                };
+                let _ = reply.send(keep);
+                if !keep {
+                    myself.stop(Some("list of the proxy not stored".into()));
                 }
             }
             SessionMsg::Frame {
@@ -924,7 +974,7 @@ async fn answer_reauth_request(st: &mut SessionState) -> bool {
     if !reauthorize(st).await {
         return false;
     }
-    if st.proof.dialed_session().is_some() {
+    if st.proof.dialed_session().is_some() || st.proof.proxy_worker_id().is_some() {
         return true;
     }
     let registered = match load_inbound_worker_challenge(&st.handles.db.worker_db, &st.peer_id)
@@ -947,6 +997,10 @@ async fn answer_reauth_request(st: &mut SessionState) -> bool {
 }
 
 async fn record_auth_response(st: &mut SessionState, tokens: Vec<(String, SecretString)>) -> bool {
+    if st.proof.proxy_worker_id().is_some() {
+        debug!(peer_id = %st.peer_id, "AuthResponse of a worker that a proxy added ignored");
+        return true;
+    }
     if st.proof.dialed_session().is_some() {
         warn!(peer_id = %st.peer_id, variant = "AuthResponse", "A message that only a worker-connected session can send reached a server-dialed session. Close the session.");
         send_error(
@@ -1004,6 +1058,11 @@ async fn apply_session_authorization(
             failed_peers,
             capabilities,
         }) => {
+            if capabilities.federate != st.registration.connection.manages_workers {
+                info!(peer_id = %st.peer_id, can_manage_workers = capabilities.federate, "The option for worker management on this worker changed. The server closed the session.");
+                clear_worker_assignments(st).await;
+                return false;
+            }
             st.scheduler
                 .replace_worker_authorization(
                     &st.peer_id,
@@ -1015,6 +1074,10 @@ async fn apply_session_authorization(
             let authorized_peers = projects.iter().map(ToString::to_string).collect();
             st.registration.authorized_peers = projects;
             st.registration.capabilities = capabilities;
+            if let Some(proxy) = &mut st.proxy_session_lists {
+                proxy.apply_verified_authorization(&st.proof).await;
+            }
+            remove_proxy_workers_if_needed(st).await;
             if rule == AuthUpdateRule::OnlyWhenProjectsChange && !projects_changed {
                 return true;
             }
@@ -1034,13 +1097,7 @@ async fn apply_session_authorization(
         }
         Ok(SessionAuthorization::Rejected(rejection)) => {
             info!(peer_id = %st.peer_id, code = rejection.code(), reason = %rejection, "worker is no longer authorized - disconnecting");
-            st.scheduler
-                .replace_worker_authorization(
-                    &st.peer_id,
-                    ProjectAccess::no_project_access(),
-                    GradientCapabilities::default(),
-                )
-                .await;
+            release_rejected_worker_jobs(st).await;
             let _ = send_server_msg(&st.writer, &ServerMessage::from(rejection)).await;
             false
         }
@@ -1049,6 +1106,49 @@ async fn apply_session_authorization(
             true
         }
     }
+}
+
+async fn remove_proxy_workers_if_needed(st: &mut SessionState) {
+    let Some(connection) = st
+        .worker_connection_id
+        .filter(|_| st.must_delete_proxy_workers)
+    else {
+        return;
+    };
+    let db = &st.handles.db.worker_db;
+    match remove_all_workers_of_proxy(db, &st.scheduler, &st.peer_id, connection, &st.proof).await {
+        Ok(()) => st.must_delete_proxy_workers = false,
+        Err(e) => {
+            warn!(peer_id = %st.peer_id, error = %e, "Failed to delete the workers that this worker added as a proxy. The server retries at the next access check.");
+        }
+    }
+}
+
+async fn release_rejected_worker_jobs(st: &SessionState) {
+    if matches!(st.proof, HandshakeProof::ProxyAddedWorker { .. }) {
+        match st
+            .scheduler
+            .remove_worker_if_not_proxy_added(&st.peer_id)
+            .await
+        {
+            Ok(true) => return,
+            Ok(false) => {}
+            Err(e) => {
+                warn!(peer_id = %st.peer_id, error = %e, "Failed to remove the worker, which its proxy no longer lists. Its access to projects ends and its jobs return to the queue.");
+            }
+        }
+    }
+    clear_worker_assignments(st).await;
+}
+
+async fn clear_worker_assignments(st: &SessionState) {
+    st.scheduler
+        .replace_worker_authorization(
+            &st.peer_id,
+            ProjectAccess::no_project_access(),
+            GradientCapabilities::default(),
+        )
+        .await;
 }
 
 fn split_uploads(st: &mut SessionState) -> (InboundContext<'_>, &mut UploadSession) {

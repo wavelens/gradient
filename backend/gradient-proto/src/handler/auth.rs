@@ -8,8 +8,8 @@ use anyhow::Context as _;
 use gradient_db::WorkerDb;
 use gradient_entity::{team_worker, worker_registration};
 use gradient_scheduler::connection_failures::ConnectionDirection;
+use gradient_types::SecretString;
 use gradient_types::ids::ProjectId;
-use gradient_types::{RuntimeConfig, SecretString};
 use sea_orm::sea_query::SimpleExpr;
 use sea_orm::{ColumnTrait, ConnectionTrait, DbErr, EntityTrait, QueryFilter};
 use std::collections::HashSet;
@@ -239,6 +239,8 @@ pub(super) struct EnabledCapsAggregate {
     pub enable_exec: bool,
     pub enable_eval: bool,
     pub enable_build: bool,
+    pub can_manage_workers: bool,
+    pub max_added_workers: u32,
 }
 
 #[cfg(test)]
@@ -250,6 +252,8 @@ impl EnabledCapsAggregate {
             enable_exec: true,
             enable_eval: true,
             enable_build: true,
+            can_manage_workers: true,
+            max_added_workers: 50,
         }
     }
 }
@@ -258,6 +262,7 @@ pub(super) async fn aggregate_enabled_caps(
     db: &WorkerDb,
     worker_id: &str,
     direction: ConnectionDirection,
+    token_project_ids: &[String],
 ) -> Result<EnabledCapsAggregate, DbErr> {
     use worker_registration::{Column, Entity};
 
@@ -284,27 +289,51 @@ pub(super) async fn aggregate_enabled_caps(
             enable_exec: worker.enable_exec,
             enable_eval: worker.enable_eval,
             enable_build: worker.enable_build,
+            can_manage_workers: worker.can_manage_workers,
+            max_added_workers: added_worker_count_limit(worker.max_added_workers),
         });
     }
 
+    let with_token: Vec<_> = rows
+        .iter()
+        .filter(|r| token_project_ids.contains(&r.peer_id.to_string()))
+        .collect();
     Ok(EnabledCapsAggregate {
         enable_network: rows.iter().all(|r| r.enable_network),
         enable_secrets: rows.iter().all(|r| r.enable_secrets),
         enable_exec: rows.iter().all(|r| r.enable_exec),
         enable_eval: rows.iter().all(|r| r.enable_eval),
         enable_build: rows.iter().all(|r| r.enable_build),
+        can_manage_workers: !with_token.is_empty()
+            && with_token.iter().all(|r| r.can_manage_workers),
+        max_added_workers: with_token
+            .iter()
+            .map(|r| added_worker_count_limit(r.max_added_workers))
+            .min()
+            .unwrap_or_default(),
     })
 }
 
+fn added_worker_count_limit(stored: i32) -> u32 {
+    u32::try_from(stored).unwrap_or_default()
+}
+
 pub(super) fn negotiate_capabilities(
-    config: &RuntimeConfig,
     client: GradientCapabilities,
     enabled: EnabledCapsAggregate,
 ) -> GradientCapabilities {
+    if client.federate && enabled.can_manage_workers {
+        return GradientCapabilities {
+            core: true,
+            cache: true,
+            federate: true,
+            ..GradientCapabilities::default()
+        };
+    }
     GradientCapabilities {
         core: true,
         cache: true,
-        federate: client.federate && config.proto.federate,
+        federate: false,
         eval: client.eval && enabled.enable_eval,
         build: client.build && enabled.enable_build,
         network: client.network && enabled.enable_network,
@@ -334,64 +363,46 @@ mod tests {
         }
     }
 
-    fn make_state(federate_proto: bool) -> Arc<ServerState> {
-        TestState::new()
-            .config(move |config| config.proto.federate = federate_proto)
-            .build()
+    #[test]
+    fn negotiate_capabilities_core_and_cache_always_true() {
+        for advertised in [all_caps(false), all_caps(true)] {
+            let result = negotiate_capabilities(advertised, EnabledCapsAggregate::all());
+            assert!(result.core && result.cache);
+        }
     }
 
     #[test]
-    fn negotiate_capabilities_core_always_true() {
-        let state = make_state(false);
-        let result =
-            negotiate_capabilities(&state.config, all_caps(false), EnabledCapsAggregate::all());
-        assert!(result.core);
-    }
+    fn federate_needs_the_switch_and_turns_every_work_capability_off() {
+        let switched_off = EnabledCapsAggregate {
+            can_manage_workers: false,
+            ..EnabledCapsAggregate::all()
+        };
+        let without_federate = GradientCapabilities {
+            federate: false,
+            ..all_caps(true)
+        };
 
-    #[test]
-    fn negotiate_capabilities_cache_always_true() {
-        let state = make_state(false);
-        assert!(
-            negotiate_capabilities(&state.config, all_caps(false), EnabledCapsAggregate::all())
-                .cache
+        assert_eq!(
+            negotiate_capabilities(all_caps(true), EnabledCapsAggregate::all()),
+            GradientCapabilities {
+                core: true,
+                cache: true,
+                federate: true,
+                ..GradientCapabilities::default()
+            }
         );
-        assert!(
-            negotiate_capabilities(&state.config, all_caps(true), EnabledCapsAggregate::all())
-                .cache
+        assert_eq!(
+            negotiate_capabilities(all_caps(true), switched_off),
+            without_federate
         );
-    }
-
-    #[test]
-    fn negotiate_capabilities_federate_requires_both() {
-        assert!(
-            !negotiate_capabilities(
-                &make_state(false).config,
-                all_caps(true),
-                EnabledCapsAggregate::all()
-            )
-            .federate
-        );
-        assert!(
-            !negotiate_capabilities(
-                &make_state(true).config,
-                all_caps(false),
-                EnabledCapsAggregate::all()
-            )
-            .federate
-        );
-        assert!(
-            negotiate_capabilities(
-                &make_state(true).config,
-                all_caps(true),
-                EnabledCapsAggregate::all()
-            )
-            .federate
+        assert_eq!(
+            negotiate_capabilities(without_federate.clone(), EnabledCapsAggregate::all()),
+            without_federate
         );
     }
 
     #[test]
     fn negotiate_capabilities_passthrough_fields() {
-        let state = make_state(false);
         let client = GradientCapabilities {
             core: false,
             cache: false,
@@ -402,33 +413,33 @@ mod tests {
             secrets: true,
             exec: true,
         };
-        let result = negotiate_capabilities(&state.config, client, EnabledCapsAggregate::all());
+        let result = negotiate_capabilities(client, EnabledCapsAggregate::all());
         assert!(result.eval && result.build);
         assert!(result.network && result.secrets && result.exec);
     }
 
     #[test]
     fn negotiate_capabilities_clamped_by_enabled_aggregate() {
-        let state = make_state(false);
         let client = all_caps(true);
         let enabled = EnabledCapsAggregate {
             enable_eval: true,
             enable_build: false,
+            can_manage_workers: false,
             ..EnabledCapsAggregate::all()
         };
-        let result = negotiate_capabilities(&state.config, client, enabled);
+        let result = negotiate_capabilities(client, enabled);
         assert!(result.eval);
         assert!(!result.build);
     }
 
     #[test]
     fn negotiation_keeps_network_secrets_and_exec_only_when_enabled() {
-        let state = make_state(false);
         let enabled = EnabledCapsAggregate {
             enable_secrets: false,
+            can_manage_workers: false,
             ..EnabledCapsAggregate::all()
         };
-        let result = negotiate_capabilities(&state.config, all_caps(true), enabled);
+        let result = negotiate_capabilities(all_caps(true), enabled);
         assert!(result.network && !result.secrets && result.exec);
     }
 
@@ -543,6 +554,7 @@ mod tests {
             &state_with_db(failing()).worker_db,
             "w1",
             ConnectionDirection::Inbound,
+            &[],
         )
         .await;
 
@@ -561,6 +573,7 @@ mod tests {
             &state_with_db(db).worker_db,
             "w1",
             ConnectionDirection::Inbound,
+            &[],
         )
         .await
         .expect("caps");
@@ -578,8 +591,11 @@ mod tests {
             peer_id: rows::project().id,
             url: Some("wss://servers.gradient.ci/proto".into()),
             created_by: None,
+            can_manage_workers: true,
+            max_added_workers: 50,
             ..rows::worker_registration(true, true)
         };
+        let proven = [rows::project().id.to_string()];
         gradient_db::rows::insert::<gradient_types::EUser, _>(&conn, rows::user())
             .await
             .expect("the owner is written");
@@ -595,6 +611,7 @@ mod tests {
             &state.worker_db,
             &registration.worker_id,
             ConnectionDirection::Outbound,
+            &proven,
         )
         .await
         .expect("caps");
@@ -602,6 +619,7 @@ mod tests {
             &state.worker_db,
             &registration.worker_id,
             ConnectionDirection::Inbound,
+            &proven,
         )
         .await
         .expect("caps");
@@ -609,6 +627,50 @@ mod tests {
         assert_eq!(dialed, EnabledCapsAggregate::all());
         assert_eq!(inbound, EnabledCapsAggregate::default());
         db.finish().await;
+    }
+
+    #[tokio::test]
+    async fn only_registrations_with_a_proven_token_decide_about_added_workers() {
+        let (first, second, unproven) = (
+            ProjectId::now_v7(),
+            ProjectId::now_v7(),
+            ProjectId::now_v7(),
+        );
+        let registration =
+            |project, can_manage_workers, max_added_workers| worker_registration::Model {
+                peer_id: project,
+                worker_id: "proxy".into(),
+                active: true,
+                can_manage_workers,
+                max_added_workers,
+                ..Default::default()
+            };
+        let rows = vec![
+            registration(first, true, 9),
+            registration(second, true, 4),
+            registration(unproven, false, 1),
+        ];
+        let db = mock_db()
+            .append_query_results([rows.clone(), rows])
+            .into_connection();
+        let state = state_with_db(db);
+        let load = async |proven: Vec<String>| {
+            aggregate_enabled_caps(
+                &state.worker_db,
+                "proxy",
+                ConnectionDirection::Inbound,
+                &proven,
+            )
+            .await
+            .expect("caps")
+        };
+
+        let both = load(vec![first.to_string(), second.to_string()]).await;
+        let with_unproven = load(vec![first.to_string(), unproven.to_string()]).await;
+
+        assert!(both.can_manage_workers);
+        assert_eq!(both.max_added_workers, 4);
+        assert!(!with_unproven.can_manage_workers);
     }
 
     #[tokio::test]

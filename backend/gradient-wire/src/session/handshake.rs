@@ -10,8 +10,8 @@ use gradient_secret::SecretString;
 use crate::auth::ANY_PEER_ID;
 use crate::error::HandshakeError;
 use crate::messages::{
-    ClientMessage, FailedPeer, GradientCapabilities, MIN_WORKER_PROTO_VERSION_ALL_TOKENS,
-    ServerMessage,
+    ClientMessage, FailedPeer, GradientCapabilities, JOB_PROXY_WORKERS_TOTALS_SINCE,
+    MIN_WORKER_PROTO_VERSION_ALL_TOKENS, ServerMessage,
 };
 use crate::rejection::Rejection;
 use crate::session::frame::{ProtoSocket, recv_server_msg, send_client_msg};
@@ -98,6 +98,16 @@ fn agreed_version(socket: &ProtoSocket) -> u16 {
     socket
         .version()
         .expect("a handshake message was exchanged, so the version is agreed")
+}
+
+fn disable_federate_for_old_version(
+    advertised: GradientCapabilities,
+    version: u16,
+) -> GradientCapabilities {
+    GradientCapabilities {
+        federate: advertised.federate && version >= JOB_PROXY_WORKERS_TOTALS_SINCE,
+        ..advertised
+    }
 }
 
 pub async fn as_peer<I, C>(
@@ -264,7 +274,10 @@ where
         return Err(reject_peer(socket, Rejection::ExpectedAuthResponse, claimed).await);
     };
     let tokens = tokens.clone();
-    let advertised = greeted.client_capabilities.clone();
+    let advertised = disable_federate_for_old_version(
+        greeted.client_capabilities.clone(),
+        agreed_version(socket),
+    );
     let (authorized_peers, failed_peers, negotiated, user_url_destination_allowlist) =
         match authority
             .authorize(&greeted.peer_id, challenge, &tokens, advertised.clone())
@@ -338,7 +351,8 @@ where
         })?;
 
     let greeted = greet_dialed_worker(socket, &credentials.worker_id).await?;
-    let advertised = greeted.client_capabilities;
+    let advertised =
+        disable_federate_for_old_version(greeted.client_capabilities, agreed_version(socket));
     let (authorized_peers, failed_peers, negotiated, user_url_destination_allowlist) =
         match authority
             .admit(&credentials.worker_id, advertised.clone())
