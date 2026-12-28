@@ -321,18 +321,18 @@ fn expected_build_work(
     build: &PendingComputeJob,
     averages: &InstanceContext,
 ) -> ScaledJobTotals {
-    let measured = build.estimate.measured_cores_in_use(REFERENCE_CORES);
-    let millicores = measured.map_or_else(
-        || match job.expected_millicores(averages, u32::MAX) {
+    let expected_build_ms = build.estimate.build_ms(REFERENCE_CORES);
+    let millicores = match build.estimate.cpu_time_ms.zip(expected_build_ms) {
+        Some((cpu_time_ms, build_ms)) => {
+            (cpu_time_ms / build_ms * f64::from(MILLICORES_PER_CORE)).round() as u32
+        }
+        None => match job.expected_millicores(averages, u32::MAX) {
             0 => MILLICORES_PER_CORE,
             known => known,
         },
-        |cores| (cores * f64::from(MILLICORES_PER_CORE)).round() as u32,
-    );
-    let duration_ms = build
-        .estimate
-        .build_ms(REFERENCE_CORES)
-        .or_else(|| averages.build_time_ms.w24h.filter(|ms| *ms > 0.0));
+    };
+    let duration_ms =
+        expected_build_ms.or_else(|| averages.build_time_ms.w24h.filter(|ms| *ms > 0.0));
     let ram_mb = build
         .estimate
         .ram_mb_within_measured_cores(REFERENCE_CORES)
@@ -492,9 +492,14 @@ mod tests {
     #[test]
     fn queued_core_seconds_match_the_measured_cpu_time() {
         for (cores, cpu_seconds, other_builds) in [
+            (1, 620, 0),
             (2, 620, 0),
             (2, 1_240, 0),
+            (2, 310, 3),
+            (4, 558, 4),
             (8, 310, 0),
+            (8, 310, 8),
+            (8, 558, 8),
             (128, 620, 0),
             (128, 22_940, 0),
             (128, 79_360, 0),

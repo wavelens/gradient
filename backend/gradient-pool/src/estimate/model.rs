@@ -120,6 +120,11 @@ impl Sample {
         Some(self.cpu_time_ms? as f64 / build_ms)
     }
 
+    fn cpu_time_at_reference_speed(&self) -> Option<f64> {
+        let cpu_time_ms = self.average_cores()? * self.build_ms?;
+        (!self.lower_bound && cpu_time_ms > 0.0).then_some(cpu_time_ms)
+    }
+
     fn censored(&self, target: Target) -> bool {
         target == Target::Ram && self.lower_bound
     }
@@ -304,6 +309,11 @@ impl Model {
             ram: curve(Target::Ram),
             build_time: curve(Target::BuildTime),
             avg_cores: curve(Target::AverageCores).map(at_reference_cores),
+            cpu_time_ms: median(
+                own.iter()
+                    .filter_map(|(_, sample)| sample.cpu_time_at_reference_speed())
+                    .collect(),
+            ),
             output_nar_bytes: curve(Target::OutputNar)
                 .map(|curve| at_reference_cores(curve).round() as u64),
             output_nar_bytes_known: false,

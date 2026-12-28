@@ -125,6 +125,7 @@ pub struct BuildEstimate {
     pub ram: Option<LogCurve>,
     pub build_time: Option<LogCurve>,
     pub avg_cores: Option<f64>,
+    pub cpu_time_ms: Option<f64>,
     pub output_nar_bytes: Option<u64>,
     pub output_nar_bytes_known: bool,
     pub compressed_per_output_byte: Option<f64>,
@@ -144,6 +145,7 @@ pub static NO_ESTIMATE: BuildEstimate = BuildEstimate {
     ram: None,
     build_time: None,
     avg_cores: None,
+    cpu_time_ms: None,
     output_nar_bytes: None,
     output_nar_bytes_known: false,
     compressed_per_output_byte: None,
@@ -195,15 +197,6 @@ impl BuildEstimate {
 
     pub fn build_ms(&self, cores: u32) -> Option<f64> {
         self.build_time.map(|curve| curve.median(cores))
-    }
-
-    pub fn measured_cores_in_use(&self, cores: u32) -> Option<f64> {
-        let build_time = self.build_time?;
-        let CoreEffect::ParallelShare(_) = build_time.core_effect else {
-            return None;
-        };
-        let speedup = build_time.median(1) / build_time.median(cores);
-        Some(self.avg_cores?.min(1.0) * speedup)
     }
 
     pub fn learn(&mut self, fresh: BuildEstimate) {
