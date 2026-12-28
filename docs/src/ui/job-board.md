@@ -104,8 +104,8 @@ Jobs without recorded phases got a flat reservation for the whole build, labelle
     | `known_derivations_wait` | Waiting for the server to name the `.drv` files already known to the server |
     | `drv_closure_push` | Pushing a batch of `.drv` closures |
     | `prefetch` | Bringing a build's inputs from the cache into the local store |
-    | `nar_fetch` | One round of input downloads, nested under `prefetch` |
-    | `nar_import` | Importing the downloaded inputs into the local store, nested under `prefetch` |
+    | `nar_fetch` | Time with at least one input download active, nested under `prefetch` |
+    | `nar_import` | Importing downloaded inputs into the local store, nested under `prefetch`. Can overlap with `nar_fetch` |
     | `substitute_fetch` | Fetching one output from an upstream cache |
     | `download` | One `builtin:fetchurl`, fetched by the worker without Nix |
     | `build` | One derivation build |

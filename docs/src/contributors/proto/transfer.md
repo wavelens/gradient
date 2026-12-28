@@ -66,14 +66,16 @@ Before any build work starts, workers fetch all inputs that the local store does
 3. Download paths with a presigned `url` directly: 8 downloads in parallel, 4 attempts each. The timeout applies to the time without a byte (30 s), not to total length.
 4. Fetch all other paths through `NarRequest`. The server answers each path with `NarStreamHeader` followed by `NarPush` frames of `nar.chunkBytes`, or with a `NarUnavailable` / `NarAbort` message.
 5. Recover a broken stream with `NarRequestResume { received_bytes, stream_token }`, based on the partial data in `<baseDir>/nar-partial`.
-6. Import the NARs into the Nix store in dependency order.
+6. Import a NAR into the Nix store as soon as its download is complete and all its references are in the store. Other downloads continue in the meantime.
 
-- Presigned downloads, `NarPush` streams, and verified NARs in `NarBatch` responses all stage the compressed NAR under `<baseDir>/nar-partial`.
+- Lookups, downloads and imports of one job overlap. One job can import up to 8 NARs at the same time.
+- The staged NARs for one job can take up 2 GiB on disk in total. NARs larger than the remaining space under this limit wait. A NAR larger than the entire limit can start when no other download or import for that job is active, and only then.
+- Presigned downloads, `NarPush` streams, and NARs in `NarBatch` responses all stage the compressed NAR under `<baseDir>/nar-partial`.
 - Jobs on the same worker share transfers for presigned paths and streamed paths. Later jobs read the same staged file. The NARs in a `NarBatch` response stay outside this sharing. Each job can request its own batch.
 - The staged file disappears with its last job, including failed or aborted jobs.
 - Jobs waiting on a failed transfer fail with it.
 - A NAR that does not pass the size and hash check leaves the shared transfers. The next job downloads it again.
-- Workers stream each NAR out of the staged file. The checks for size and hash receive the stream first. The Nix daemon can receive the stream next. `NarBatch` NARs from the response receive checks for size and hash in memory before staging.
+- Workers expand each NAR only once and check its size and hash on the way to the Nix daemon. Workers retain the final chunk until both match. The daemon can never register a NAR with wrong content.
 - Workers skip the import of a path that another job imported in the meantime.
 
 | Condition | Delivered As |
@@ -103,7 +105,7 @@ Before any build work starts, workers fetch all inputs that the local store does
 
 | Phase | Transfer | Bytes |
 |---|---|---|
-| `Prefetch` | Missing inputs pulled from the Gradient cache before the build | Compressed NAR files, totals growing with each closure round |
+| `Prefetch` | Missing inputs pulled from the Gradient cache before the build | Compressed NAR files, totals growing with each newly found reference |
 | `Download` | A substitute or `builtin:fetchurl` download | Compressed NAR file or the downloaded file |
 | `Upload` | Uncached outputs of the build, sent at the end of the job | NAR bytes read from the store |
 
