@@ -217,7 +217,7 @@ mod tests {
     #[tokio::test]
     async fn slow_upload_read_across_more_than_two_no_progress_windows_completes_with_exact_bytes_and_content_length()
      {
-        let body = repeating_byte_pattern(24 << 20);
+        let body = repeating_byte_pattern(96 << 20);
         let len = body.len();
         let expected = body.clone();
         let (report, received) = std::sync::mpsc::channel();
@@ -232,7 +232,7 @@ mod tests {
                 assert!(n > 0, "connection closed before the body ended");
                 identical &= buf[..n] == expected[total..total + n];
                 total += n;
-                let due = Duration::from_secs_f64(total as f64 / f64::from(8u32 << 20));
+                let due = Duration::from_secs_f64(total as f64 / f64::from(32u32 << 20));
                 std::thread::sleep(due.saturating_sub(started.elapsed()));
             }
             let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
