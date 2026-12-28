@@ -25,9 +25,7 @@ use gradient_types::NarStoreKind;
 use gradient_types::ids::{CacheId, ProjectId};
 use gradient_util::nix_hash::normalize_nar_hash;
 use gradient_util::telemetry::{GAUGES, STATS};
-use gradient_wire::constants::{
-    BULK_CHUNK_SIZE, MULTIPART_NAR_BYTES, PRESIGN_TTL, WRITE_STALL_TIMEOUT,
-};
+use gradient_wire::constants::{BULK_CHUNK_SIZE, PRESIGN_TTL, WRITE_STALL_TIMEOUT};
 use harmonia_store_path::StorePath;
 use harmonia_utils_hash::{Algorithm, Context as HashContext};
 pub use object_store::MultipartUpload;
@@ -66,6 +64,7 @@ const CONCURRENT_BATCH_WRITES: usize = 32;
 /// Batches with a small number of files flush each file individually. A filesystem-wide flush would
 /// also wait for unrelated writes.
 const SYNC_FILESYSTEM_FROM_FILE_COUNT: usize = 128;
+const MULTIPART_UPLOAD_THRESHOLD_BYTES: u64 = 16 * 1024 * 1024;
 const S3_HTTP2_STREAM_WINDOW_BYTES: u32 = 16 * 1024 * 1024;
 const S3_HTTP2_CONNECTION_WINDOW_BYTES: u32 = 1024 * 1024 * 1024;
 
@@ -1697,7 +1696,7 @@ impl NarStore {
         let missing = || anyhow::anyhow!("the S3 store could not presign an upload for {object:?}");
         match object {
             ObjectKey::Rest(_) => Ok(StorageTarget::Passthrough),
-            ObjectKey::Nar(hash) if size > MULTIPART_NAR_BYTES => self
+            ObjectKey::Nar(hash) if size > MULTIPART_UPLOAD_THRESHOLD_BYTES => self
                 .presigned_multipart(hash, size)
                 .await?
                 .ok_or_else(missing),
@@ -1953,7 +1952,7 @@ mod tests {
         .unwrap();
 
         let target = store
-            .upload_target(&ObjectKey::Nar("a".repeat(32)), MULTIPART_NAR_BYTES + 1)
+            .upload_target(&ObjectKey::Nar("a".repeat(32)), 17 * 1024 * 1024)
             .await
             .unwrap_or_else(|e| panic!("{e:#}"));
 
@@ -2085,11 +2084,11 @@ mod tests {
     async fn nar_upload_at_multipart_threshold_minimum_write_throughput_fits_inside_lease_and_presigned_url_expiry()
      {
         let transfer = std::time::Duration::from_secs(
-            MULTIPART_NAR_BYTES / MIN_WRITE_THROUGHPUT_BYTES_PER_SEC,
+            MULTIPART_UPLOAD_THRESHOLD_BYTES / MIN_WRITE_THROUGHPUT_BYTES_PER_SEC,
         );
         let (lease, expires) =
             request_nar_upload_target_for_single_presigned_put_and_return_lease_and_expiry_durations(
-                MULTIPART_NAR_BYTES,
+                MULTIPART_UPLOAD_THRESHOLD_BYTES,
             )
             .await;
         assert!(lease >= transfer, "{lease:?} < {transfer:?}");
@@ -2636,6 +2635,54 @@ mod tests {
             verified.object_storage_key_for_store_path_hash_and_compressed_file_sha256("ab12cd");
         assert_eq!(store.get(&key).await.unwrap().unwrap(), nar.compressed);
         assert!(store.get_object(&upload).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn a_cut_off_longer_or_swapped_client_upload_is_refused_and_removed() {
+        let (dir, store) = local_store();
+        let upload = Path::from("nar-uploads/ab12cd-1.nar.zst");
+        for nar in [
+            CompressedNar::of(b"small".to_vec()),
+            CompressedNar::with_compressed_size_above_one_part(),
+        ] {
+            let cut_off = nar.compressed[..nar.compressed.len() - 1].to_vec();
+            let longer = [&nar.compressed[..], b"0"].concat();
+            let mut same_size = nar.nar.clone();
+            same_size[0] ^= 1;
+            let swapped = CompressedNar::of(same_size).compressed;
+            for damaged in [cut_off, longer, swapped] {
+                for multipart in [false, true] {
+                    store
+                        .put_object(upload.clone(), damaged.clone())
+                        .await
+                        .unwrap();
+                    let claimed = nar.claimed();
+                    let stored = if multipart {
+                        let completed = ServerWrittenTemporaryNarKey(upload.clone());
+                        store
+                            .verify_temp_nar_and_move_to_final_storage_key(
+                                "ab12cd", &completed, &claimed,
+                            )
+                            .await
+                    } else {
+                        store
+                            .commit_client_upload_to_final_storage_key(
+                                "ab12cd",
+                                upload.as_ref(),
+                                &claimed,
+                            )
+                            .await
+                    };
+
+                    assert!(stored.unwrap_err().is_caused_by_uploader());
+                    assert_eq!(store.list_shard("ab").await.unwrap(), Vec::new());
+                    let left: Vec<_> = std::fs::read_dir(dir.path().join("nar-uploads"))
+                        .unwrap()
+                        .collect();
+                    assert!(left.is_empty(), "{left:?}");
+                }
+            }
+        }
     }
 
     #[tokio::test]

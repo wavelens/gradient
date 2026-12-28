@@ -17,8 +17,8 @@ use std::time::Duration;
 use crate::timed::OpGuard;
 
 const MIB: u64 = 1024 * 1024;
-const MIN_PART_BYTES: u64 = 64 * MIB;
-const MAX_PARTS: u64 = 10_000;
+const MIN_PART_BYTES: u64 = 8 * MIB;
+const MAX_PARTS: u64 = 1_000;
 const MAX_SIGV4_TTL: Duration = Duration::from_secs(7 * 24 * 3600);
 pub(crate) const MINIMUM_TEMPORARY_NAR_UPLOAD_OBJECT_AGE_BEFORE_GARBAGE_COLLECTION: Duration =
     Duration::from_secs(2 * MAX_SIGV4_TTL.as_secs());
@@ -178,7 +178,7 @@ mod tests {
         let l = layout(GIB);
         assert_eq!(l.part_size, MIN_PART_BYTES);
         assert!(l.part_size * l.part_count >= compressed_bound(GIB));
-        assert_eq!(l.part_count, 17);
+        assert_eq!(l.part_count, 130);
 
         let big = layout(2048 * GIB);
         assert!(big.part_count <= MAX_PARTS);
