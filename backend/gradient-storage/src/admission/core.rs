@@ -46,6 +46,7 @@ pub struct AdmissionCore {
     followers: HashMap<ObjectKey, Vec<Request>>,
     bytes_in_flight: u128,
     small_in_flight: usize,
+    large_in_flight: HashSet<(SessionId, u64)>,
 }
 
 impl AdmissionCore {
@@ -60,6 +61,7 @@ impl AdmissionCore {
             followers: HashMap::new(),
             bytes_in_flight: 0,
             small_in_flight: 0,
+            large_in_flight: HashSet::new(),
         }
     }
 
@@ -109,6 +111,11 @@ impl AdmissionCore {
         self.pump()
     }
 
+    pub fn release_transfer_slot(&mut self, session: SessionId, id: u64) -> Vec<Request> {
+        self.large_in_flight.remove(&(session, id));
+        self.pump()
+    }
+
     pub fn cancel(&mut self, session: SessionId, id: u64) -> Vec<Request> {
         if self.granted.contains_key(&(session, id)) {
             return self.release_budget(session, id);
@@ -147,6 +154,7 @@ impl AdmissionCore {
         };
 
         self.bytes_in_flight -= u128::from(request.size);
+        self.large_in_flight.remove(&(session, id));
         if request.priority {
             self.small_in_flight -= 1;
         }
@@ -186,6 +194,8 @@ impl AdmissionCore {
             self.bytes_in_flight += u128::from(head.size);
             if head.priority {
                 self.small_in_flight += 1;
+            } else {
+                self.large_in_flight.insert((head.session, head.id));
             }
             self.leaders.insert(head.object.clone());
             self.granted.insert((head.session, head.id), head.clone());
@@ -218,16 +228,21 @@ impl AdmissionCore {
     }
 
     fn fits(&self, request: &Request) -> bool {
-        let (in_flight, window) = if request.priority {
-            (self.small_in_flight, SMALL_UPLOADS_IN_FLIGHT)
+        let (granted, transferring, window) = if request.priority {
+            (
+                self.small_in_flight,
+                self.small_in_flight,
+                SMALL_UPLOADS_IN_FLIGHT,
+            )
         } else {
             (
                 self.granted.len() - self.small_in_flight,
+                self.large_in_flight.len(),
                 self.limits.concurrency,
             )
         };
-        in_flight == 0
-            || (in_flight < window
+        granted == 0
+            || (transferring < window
                 && self.bytes_in_flight + u128::from(request.size) <= u128::from(self.limits.bytes))
     }
 
@@ -514,6 +529,33 @@ mod tests {
         assert_eq!(c.in_flight(), 1);
         assert!(c.release(1, 1).is_empty());
         assert_eq!(granted(&c.release(2, 2)), vec![(2, 1)]);
+    }
+
+    #[test]
+    fn a_received_upload_frees_its_slot_once_and_keeps_its_bytes_and_its_object() {
+        let mut c = core(1, 10 * GIB);
+        c.enqueue(req(1, 1, "a", 6 * GIB));
+        c.enqueue(req(2, 1, "a", 1));
+        c.enqueue(req(2, 2, "b", 4 * GIB));
+        c.enqueue(req(2, 3, "c", 1));
+        assert_eq!(granted(&c.release_transfer_slot(1, 1)), vec![(2, 2)]);
+        assert!(c.release_transfer_slot(1, 1).is_empty());
+        assert_eq!(c.bytes_in_flight(), 10 * GIB);
+        assert!(
+            c.release_transfer_slot(2, 2).is_empty(),
+            "the bytes of both uploads are not stored yet"
+        );
+        assert_eq!(granted(&c.release(1, 1)), vec![(2, 1)]);
+        assert_eq!(granted(&c.release_transfer_slot(2, 1)), vec![(2, 3)]);
+    }
+
+    #[test]
+    fn an_oversized_upload_waits_for_received_bytes_to_be_stored() {
+        let mut c = core(4, 10 * GIB);
+        c.enqueue(req(1, 1, "a", 1));
+        c.enqueue(req(2, 1, "big", 20 * GIB));
+        assert!(c.release_transfer_slot(1, 1).is_empty());
+        assert_eq!(granted(&c.release(1, 1)), vec![(2, 1)]);
     }
 
     #[test]

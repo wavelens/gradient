@@ -85,11 +85,13 @@ impl CommittedUpload {
     }
 }
 
-/// The byte budget is returned once the object is stored. The path stays claimed until the graph
-/// recorded it, and a second upload of the path is waiting instead of overwriting the object.
+/// The server returned the transfer slot at the start, since all bytes arrived. The byte budget came
+/// back once the object was stored. The path stayed reserved until the Graph wrote the record. A
+/// second upload of that path waited instead of overwriting the object.
 #[tracing::instrument(name = "upload_commit", level = "debug", skip_all)]
 pub(super) async fn run(c: Commit) {
     let object = c.object.to_upload_object();
+    let verification_slot = c.permit.release_slot_acquire_verify_permit().await;
     let open = ensure_upload_attempt_open(&c.handles.db.worker_db, &object, c.dispatched_job).await;
     let placed = match open {
         Ok(()) => {
@@ -106,6 +108,7 @@ pub(super) async fn run(c: Commit) {
         }
         Err(outcome) => Err(outcome),
     };
+    drop(verification_slot);
     let outcome = match placed {
         Ok((stated, placement)) => {
             let mut permit = c.permit;
@@ -985,6 +988,66 @@ mod tests {
             panic!("granted")
         };
         (session, permit)
+    }
+
+    #[tokio::test]
+    async fn the_next_upload_transfers_while_a_received_one_waits_for_its_verification() {
+        let state = test_state(empty_db());
+        let admission = gradient_storage::admission::UploadAdmission::new(
+            gradient_storage::admission::Limits {
+                concurrency: 1,
+                bytes: u64::MAX,
+            },
+        );
+        let (session, mut rx) = admission.open_session("test");
+        for (id, hash) in ["a", "c", "d"].into_iter().enumerate() {
+            session.request(id as u64, ObjectKey::Nar(hash.repeat(32)), 3, false);
+        }
+        let first = rx.recv().await.unwrap().permit;
+        let verifying = first.release_slot_acquire_verify_permit().await;
+        let permit = rx.recv().await.unwrap().permit;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let partials = gradient_storage::PartialStore::new(dir.path()).unwrap();
+        let mut writer = partials.open_writer("peer/c", "c", 0, 0).await.unwrap();
+        let (compressed, mut metadata) =
+            build_upload_metadata_with_matching_nar_hash_and_size(b"abc");
+        if let UploadMetadata::Nar(nar_upload_metadata) = &mut metadata {
+            nar_upload_metadata.file_size += 96;
+        }
+        writer.append(0, &compressed).await.unwrap();
+        let mut commit = std::pin::pin!(run(Commit {
+            writer: ProtoWriter::spy(std::time::Duration::from_secs(5)).0,
+            scheduler: Arc::new(Scheduler::new(Arc::clone(&state))),
+            handles: SessionHandles::from_state(&state),
+            peer_id: "w1".into(),
+            request_id: 1,
+            project: ProjectId::nil(),
+            dispatched_job: None,
+            fork_evaluation_id: None,
+            active: ActiveJobs::default(),
+            job_id: "build:1".into(),
+            key: ObjectKey::Nar("c".repeat(32)),
+            segment_cache: None,
+            object: CommittedUpload::Nar {
+                store_path: format!("/nix/store/{}-p", "c".repeat(32)),
+                deriver_decision: Ok(test_build_job_output_deriver_decision()),
+            },
+            transfer: Transfer::Passthrough(Box::new(writer)),
+            metadata,
+            server_granted_upload_size_bytes: 3,
+            permit,
+            output_byte_reservation: None,
+        }));
+
+        tokio::select! {
+            () = &mut commit => panic!("the commit must wait for the running verification"),
+            next = rx.recv() => assert_eq!(next.unwrap().id, 2),
+        }
+        drop(verifying);
+        commit.await;
+        drop(first);
+        assert_eq!(admission.in_flight(), 0);
     }
 
     #[tokio::test]

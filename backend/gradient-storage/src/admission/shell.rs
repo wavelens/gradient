@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use gradient_util::sync::Mutex;
 use gradient_wire::messages::is_small_upload;
-use tokio::sync::mpsc;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 
 use super::core::{AdmissionCore, Limits, ObjectKey, Request, SessionId};
 
@@ -44,6 +44,7 @@ pub struct UploadAdmission {
     next_upload_id: AtomicU64,
     granted_total: AtomicU64,
     wait_micros_total: AtomicU64,
+    verification_slots: Arc<Semaphore>,
 }
 
 impl std::fmt::Debug for UploadAdmission {
@@ -66,6 +67,7 @@ impl UploadAdmission {
             next_upload_id: AtomicU64::new(1),
             granted_total: AtomicU64::new(0),
             wait_micros_total: AtomicU64::new(0),
+            verification_slots: Arc::new(Semaphore::new(limits.concurrency.max(1))),
         })
     }
 
@@ -176,6 +178,7 @@ impl UploadAdmission {
             session,
             id,
             object,
+            priority,
             ..
         } = grant;
         self.granted_total.fetch_add(1, Ordering::Relaxed);
@@ -187,6 +190,7 @@ impl UploadAdmission {
                 admission: Arc::clone(self),
                 session,
                 id,
+                priority,
             },
         };
         if let Some(QueuedUpload {
@@ -286,9 +290,22 @@ pub struct UploadPermit {
     admission: Arc<UploadAdmission>,
     session: SessionId,
     id: u64,
+    priority: bool,
 }
 
 impl UploadPermit {
+    pub async fn release_slot_acquire_verify_permit(&self) -> Option<OwnedSemaphorePermit> {
+        if self.priority {
+            return None;
+        }
+        self.admission
+            .apply(|core| core.release_transfer_slot(self.session, self.id));
+        Arc::clone(&self.admission.verification_slots)
+            .acquire_owned()
+            .await
+            .ok()
+    }
+
     pub fn release_budget(&mut self) {
         let (session, id) = (self.session, self.id);
         self.admission
@@ -342,6 +359,43 @@ mod tests {
         assert!(idle(&mut rx), "request 2 waits for the permit");
         drop(permit);
         assert!(matches!(next(&mut rx).await, Admitted { id: 2, .. }));
+    }
+
+    #[tokio::test]
+    async fn received_uploads_are_verified_one_after_another_while_the_next_one_transfers() {
+        let admission = admission(1);
+        let (session, mut rx) = admission.open_session("test");
+        for (id, hash) in ["a", "b", "c"].into_iter().enumerate() {
+            session.request(id as u64, nar(hash), 1, false);
+        }
+        let first = next(&mut rx).await.permit;
+        let verifying = first.release_slot_acquire_verify_permit().await;
+        assert!(verifying.is_some());
+
+        let second = next(&mut rx).await.permit;
+        let mut waiting = std::pin::pin!(second.release_slot_acquire_verify_permit());
+        assert!(futures::poll!(&mut waiting).is_pending());
+        assert!(matches!(next(&mut rx).await, Admitted { id: 2, .. }));
+
+        drop(verifying);
+        assert!(waiting.await.is_some());
+    }
+
+    #[tokio::test]
+    async fn a_small_upload_is_verified_beside_the_large_ones() {
+        let admission = admission(1);
+        let (session, mut rx) = admission.open_session("test");
+        session.request(1, nar("a"), 1, false);
+        session.request(2, nar("b"), 1, true);
+        let large = next(&mut rx).await.permit;
+        let small = next(&mut rx).await.permit;
+        let _verifying = large.release_slot_acquire_verify_permit().await;
+        let small_verification = small.release_slot_acquire_verify_permit();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), small_verification)
+                .await
+                .is_ok_and(|slot| slot.is_none())
+        );
     }
 
     #[tokio::test]
