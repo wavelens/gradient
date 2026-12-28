@@ -73,13 +73,16 @@ Flake jobs fetch and evaluate a flake. The server can pick the steps at queue ti
 - **Import From Derivation:** Workers send `ImportRequest { drv_paths }` during discovery and wait for `ImportResult`.
 - **Missing Inputs:** Workers send `InputRequest { request }` for an input in neither the store nor the cache, and wait for `InputResult`. The server can send the download as `FetchInput` to a worker with `network`. That worker can push the input under the `fetch_id` and answer with `InputFetched`.
 - **Walk:** Workers walk an entry point as soon as discovery returned it.
-- **Waves:** Waves hold up to 256 of the most recently found derivations. Leaf derivations then come early in the walk, and their builds can start mid-evaluation.
+- **Waves:** Waves hold up to 256 of the most recently found derivations. Leaf derivations then come early in the walk and their builds can start mid-evaluation.
+- **Known Entry Points:** Workers ask about entry points and dependencies in the same `QueryKnownDerivations` message. Workers report a known entry point as a short record (since version 80) that includes `already_stored`, attributes, `.drv` path, license, executable name. Workers don't read or send the `.drv` file.
+- **Second Check:** Servers check every short record again before the save: recorded, complete and visible to the project. Records that fail the check stay out of the graph, without an error for the evaluation.
+- **Missing Entry Points:** The worker can wait for all acknowledgements at the end of the walk and ask for the short records that the server stored. This query is `QueryKnownDerivations` with `entry_point_attributes`. The worker can report unsaved entry points in full after that.
 
 ```mermaid
 sequenceDiagram
     participant W as Worker
     participant S as Server
-    loop each wave with unvisited dependencies
+    loop each wave with new entry points or unvisited dependencies
         W->>S: QueryKnownDerivations { drv_paths }
         S->>W: KnownDerivations { known }
     end
@@ -88,6 +91,10 @@ sequenceDiagram
         W->>S: JobUpdate { EvalResult { derivations } }
     end
     W->>S: JobUpdate { EvalResult { derivations, warnings } }
+    opt short records sent
+        W->>S: QueryKnownDerivations { drv_paths, entry_point_attributes }
+        S->>W: KnownDerivations { known }
+    end
     W->>S: JobUpdate { EvalStats }
     W->>S: JobCompleted
 ```

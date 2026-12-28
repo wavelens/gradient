@@ -83,7 +83,7 @@ The message definitions live in `backend/gradient-wire/src/messages` and cover e
 | `NarBatchRequest` | Fetch the NAR for the given paths in a single reply (each at most 1 MiB, version 75 and later) | `job_id`, `paths` |
 | `EvalCachePull` | Requests the evaluation cache segments not applied yet | `job_id`, `fingerprint`, `applied` (since 38) |
 | `CacheQuery` | Performs a bulk cache lookup | `job_id`, `query_id`, `paths`, `mode`, `nar_sizes`, `external` |
-| `QueryKnownDerivations` | Asks which `.drv` files the server knows, to shorten the walk | `job_id`, `query_id`, `drv_paths` |
+| `QueryKnownDerivations` | Queries the `.drv` files the server knows to shorten the search. A query with `entry_point_attributes` (version 80 and later) queries the entry points of the evaluation the server saved | `job_id`, `query_id`, `drv_paths`, `entry_point_attributes` (since 80) |
 | `UploadRequest` | Requests an upload slot for a NAR (`UploadObject::Nar`) or an evaluation cache segment (`UploadObject::EvalCacheSegment`, since 38) | `job_id`, `request_id`, `object`, `size` |
 | `UploadChunk` (bulk) | Streams upload bytes through the server | `request_id`, `data`, `offset`, `is_final` |
 | `UploadFinished` | Marks an upload done and carries NAR metadata | `request_id`, `metadata` |
