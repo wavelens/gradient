@@ -96,9 +96,9 @@ fn remove_build_from_metrics(metrics: WorkerMetricsView, build: &AssignedJob) ->
         running_builds: metrics
             .running_builds
             .saturating_sub(u32::from(build.stage == Some(BuildStage::Build))),
-        assigned_build_job_count: metrics.assigned_build_job_count.saturating_sub(u32::from(
-            build.runs_build && stage_reserves_cpu_cores(build),
-        )),
+        assigned_build_job_count: metrics
+            .assigned_build_job_count
+            .saturating_sub(u32::from(stage_reserves_cpu_cores(build))),
         running_build_millicores: metrics
             .running_build_millicores
             .saturating_sub(freed_millicores),
@@ -782,6 +782,17 @@ impl WorkerPool {
                 metrics: remove_build_from_metrics(self.metrics_for(id)?, ending),
                 job_end_resources,
             })
+        })
+    }
+
+    pub fn predicted_slot_end_times(&self, worker_id: &str) -> Vec<Instant> {
+        self.workers.get(worker_id).map_or_else(Vec::new, |slot| {
+            slot.shared()
+                .assigned_jobs
+                .values()
+                .filter(|job| job.kind == JobKind::Build)
+                .filter_map(|job| job.expected_end)
+                .collect()
         })
     }
 
@@ -1849,6 +1860,24 @@ mod tests {
     }
 
     #[test]
+    fn copy_job_end_listed_not_next_build_end() {
+        let mut pool = WorkerPool::new();
+        pool.register("w1".into(), caps(), ProjectAccess::AllProjects, port().0);
+        let now = Instant::now();
+        let ends_at = Some(now + Duration::from_secs(10));
+        pool.assign_non_build_job("w1", "copy", 0, ends_at);
+        pool.assign_job("w1", "eval", JobKind::Flake, 0, 0, ends_at);
+
+        assert_eq!(pool.predicted_slot_end_times("w1"), Vec::from_iter(ends_at));
+        assert!(
+            pool.workers["w1"]
+                .shared()
+                .next_build_to_finish(now)
+                .is_none()
+        );
+    }
+
+    #[test]
     fn ram_for_slot_freed_soon_not_listed_again() {
         let mut pool = WorkerPool::new();
         pool.register("w1".into(), caps(), ProjectAccess::AllProjects, port().0);
@@ -2323,10 +2352,11 @@ mod tests {
             pool.metrics_for("w1").map(|m| m.assigned_build_job_count),
             Some(1)
         );
-        let freeing: Vec<_> = pool
-            .workers_freeing_slot_within(Duration::from_secs(30), now)
-            .collect();
-        assert_eq!(freeing[0].metrics.assigned_build_job_count, 1);
+        assert_eq!(
+            pool.workers_freeing_slot_within(Duration::from_secs(30), now)
+                .count(),
+            0
+        );
     }
 
     #[test]

@@ -669,6 +669,19 @@ impl ScoredCandidate {
             .map_or(0.0, |estimate| estimate.start_delay_secs)
     }
 
+    fn expected_slot_busy_seconds(&self, job: &PendingJob) -> Option<f64> {
+        let estimate = self.rule_score_breakdown.estimate.as_ref()?;
+        let outputs_present = self
+            .store_bloom_filter_missing_inputs_and_outputs_present
+            .outputs_present;
+        if matches!(job, PendingJob::Compute(_)) && !job.is_derivation_build(outputs_present) {
+            return Some(estimate.total())
+                .filter(|secs| *secs > 0.0)
+                .map(|secs| estimate.start_delay_secs + secs);
+        }
+        estimate.known_total_secs()
+    }
+
     fn score_breakdown_to_json(&self) -> serde_json::Value {
         serde_json::to_value(&self.rule_score_breakdown).unwrap_or(serde_json::Value::Null)
     }
@@ -1173,11 +1186,7 @@ fn assignment_record_for(
         substitute: matches!(job, PendingJob::Compute(b) if b.substitute),
         output_names,
         choice: sc.choice.clone(),
-        slot_busy_seconds: sc
-            .rule_score_breakdown
-            .estimate
-            .as_ref()
-            .and_then(TimeEstimate::known_total_secs),
+        slot_busy_seconds: sc.expected_slot_busy_seconds(job),
         exec: None,
     }
 }
@@ -4791,6 +4800,31 @@ mod tests {
         };
 
         assert_eq!(slot_busy(10.0), Some(20.0));
+        assert_eq!(slot_busy(0.0), None);
+    }
+
+    #[test]
+    fn predicts_end_from_transfer_time() {
+        let mut tracker = JobTracker::new();
+        let PendingJob::Compute(mut copy) = build_job(ProjectId::now_v7(), vec![]) else {
+            unreachable!("build_job builds a build");
+        };
+        copy.substitute = true;
+        copy.job.build.kind = BuildSpecKind::Substitute;
+        tracker.add_pending("build:copy".into(), PendingJob::Compute(copy));
+        let slot_busy = |download_secs| {
+            let breakdown = ScoreBreakdown {
+                estimate: Some(TimeEstimate {
+                    start_delay_secs: 50.0,
+                    download_secs,
+                    ..TimeEstimate::default()
+                }),
+                ..ScoreBreakdown::default()
+            };
+            record_with_breakdown(&tracker, "build:copy", breakdown).slot_busy_seconds
+        };
+
+        assert_eq!(slot_busy(3.0), Some(53.0));
         assert_eq!(slot_busy(0.0), None);
     }
 

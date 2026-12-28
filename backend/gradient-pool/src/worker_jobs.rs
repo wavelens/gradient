@@ -238,7 +238,10 @@ fn track(
     add: bool,
 ) {
     totals.apply(job, add);
-    let Some(end) = job.expected_end.filter(|_| job.kind == JobKind::Build) else {
+    let Some(end) = job
+        .expected_end
+        .filter(|_| job.runs_build && job.kind == JobKind::Build)
+    else {
         return;
     };
     let key = (end, job_id.to_owned());
@@ -288,7 +291,7 @@ mod tests {
 
     fn next_build_by_scan(jobs: &JobsWithTotals, now: Instant) -> Option<Duration> {
         jobs.values()
-            .filter(|job| job.kind == JobKind::Build)
+            .filter(|job| job.runs_build && job.kind == JobKind::Build)
             .filter_map(|job| job.expected_end?.checked_duration_since(now))
             .min()
     }
