@@ -139,7 +139,10 @@ async fn upload_bundle_then_per_path(
     abort: &super::AbortSignal,
 ) -> Result<UploadedNar> {
     abort.check()?;
+    let mut nar_compress = updater.phase(JobPhase::NarCompress);
     let (compressed, mut single) = split_outputs_for_compression(bundle).await;
+    nar_compress.record(clamp_to_u32(compressed.len()), 0);
+    drop(nar_compress);
     let sent = sum_uploaded_sizes(&compressed);
     let rest = upload_small_outputs_together(updater, compressed).await?;
     let kept = sum_uploaded_sizes(&rest);
@@ -581,7 +584,10 @@ mod tests {
                     tally: Default::default(),
                 })
                 .collect();
-            crate::executor::upload_all(&updater, sources, None).await
+            crate::executor::upload_all(&updater, sources, None)
+                .await
+                .unwrap();
+            updater.timeline.snapshot().spans
         });
 
         tokio::time::sleep(Duration::from_millis(300)).await;
@@ -590,7 +596,33 @@ mod tests {
             "an unacknowledged upload keeps the job open"
         );
         release_tx.send(()).unwrap();
-        task.await.unwrap().unwrap();
+        let spans = task.await.unwrap();
+        let push = spans
+            .iter()
+            .position(|span| span.phase == super::JobPhase::NarPush)
+            .unwrap();
+        let parts_of_the_push: Vec<_> = spans
+            .iter()
+            .filter(|span| span.parent == Some(u32::try_from(push).unwrap()))
+            .collect();
+        for part in [
+            super::JobPhase::NarCompress,
+            super::JobPhase::SendingNarBytes,
+            super::JobPhase::NarStoreWait,
+        ] {
+            let of_part = || parts_of_the_push.iter().filter(|span| span.phase == part);
+            assert_eq!(
+                of_part().map(|span| span.paths).sum::<u32>(),
+                3,
+                "{part:?} in {spans:?}"
+            );
+            let longest = of_part().map(|span| span.end_ms - span.start_ms).max();
+            assert_eq!(
+                longest >= Some(200),
+                part == super::JobPhase::NarStoreWait,
+                "{part:?} in {spans:?}"
+            );
+        }
         server_task.await.unwrap();
         pump.abort();
     }
@@ -1073,6 +1105,36 @@ mod tests {
         pump.abort();
     }
 
+    #[tokio::test]
+    async fn a_failed_upload_ends_its_open_parts_in_the_timeline() {
+        use crate::executor::{ActiveUploadParts, PushSpans};
+        use gradient_wire::types::JobPhase;
+
+        let session = gradient_worker_client::testing::mock_session().await;
+        let uploads = UploadClient::new(ReconnectingWriter::attached_to(session.writer.clone()), 8);
+        let updater = updater(
+            "job-open-parts",
+            session.writer.clone(),
+            Arc::default(),
+            uploads,
+        );
+        let spans = PushSpans::start(&updater);
+        spans.granted();
+        let mut unfinished = ActiveUploadParts::new(&spans);
+        unfinished.start(JobPhase::SendingNarBytes);
+        unfinished.start(JobPhase::SendingNarBytes);
+        drop(unfinished);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let recorded = updater.timeline.snapshot().spans;
+        let sending = recorded
+            .iter()
+            .find(|span| span.phase == JobPhase::SendingNarBytes)
+            .unwrap();
+        assert_eq!(sending.paths, 0);
+        assert!(sending.end_ms - sending.start_ms < 50, "{recorded:?}");
+    }
+
     async fn compressed_output(name: &str, nar_len: usize) -> CompressedOutput<'static> {
         let path = format!("/nix/store/{}-{name}", "s".repeat(32));
         let source = NarSource::Raw {
@@ -1362,6 +1424,11 @@ mod tests {
             .expect("bundled upload records a NarPush span");
         assert_eq!(nar_push.parent, Some(0));
         assert_eq!(nar_push.paths, 2);
+        let nar_compress = spans
+            .iter()
+            .find(|span| span.phase == super::JobPhase::NarCompress)
+            .expect("bundled upload records the compression");
+        assert_eq!((nar_compress.parent, nar_compress.paths), (Some(0), 2));
         assert!(nar_push.bytes > 0);
     }
 

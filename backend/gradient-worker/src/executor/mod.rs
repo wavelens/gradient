@@ -57,7 +57,7 @@ use crate::exec::exec_messages::ExecInbox;
 use crate::exec::host::ExecHost;
 #[cfg(feature = "exec")]
 use crate::exec::reattach::ResumedJob;
-use crate::executor::timeline::PhaseGuard;
+use crate::executor::timeline::{PhaseGuard, PhaseSpan};
 use crate::nix::evaluation_store_socket::LimitedEvaluationDaemon;
 use crate::nix::gcroots::{GcRootHandle, GcRootKeeper};
 use crate::nix::store::LocalNixStore;
@@ -139,14 +139,20 @@ async fn upload_one_nar(
         return Ok(nar::UploadedNar::default());
     }
     let mut counted = Progress::counting(upload.tally);
+    let mut parts = ActiveUploadParts::new(spans);
     let uploaded = nar::upload_nar(
         &updater.uploads,
         &updater.job_id,
         &cp.path,
         upload.source,
         &mut |event| match event {
-            nar::UploadEvent::Granted => spans.granted(),
+            nar::UploadEvent::Granted => {
+                spans.granted();
+                parts.end_all();
+            }
             nar::UploadEvent::Read(read) => counted.at(read),
+            nar::UploadEvent::PartStarted(part) => parts.start(part),
+            nar::UploadEvent::PartEnded(part) => parts.end(part),
         },
     )
     .await?;
@@ -159,7 +165,13 @@ async fn upload_one_nar(
 struct PushSpans<'a> {
     updater: &'a JobUpdater,
     waiting: Mutex<Option<PhaseGuard>>,
-    pushing: Mutex<Option<(PhaseGuard, ActiveTransfer<'static>)>>,
+    pushing: Mutex<Option<OpenUploadSpan>>,
+}
+
+struct OpenUploadSpan {
+    phase_spans: Vec<(JobPhase, PhaseSpan)>,
+    push: PhaseGuard,
+    transfer: ActiveTransfer<'static>,
 }
 
 impl<'a> PushSpans<'a> {
@@ -177,17 +189,74 @@ impl<'a> PushSpans<'a> {
         };
 
         drop(wait);
-        *self.pushing.lock() = Some((
-            self.updater.phase(JobPhase::NarPush),
-            UPLOAD.start_transfer(),
-        ));
+        let push = self.updater.phase(JobPhase::NarPush);
+        let phase_spans = [
+            JobPhase::NarCompress,
+            JobPhase::SendingNarBytes,
+            JobPhase::NarStoreWait,
+        ]
+        .map(|part| (part, PhaseSpan::new(&self.updater.timeline, part)))
+        .into();
+        *self.pushing.lock() = Some(OpenUploadSpan {
+            phase_spans,
+            push,
+            transfer: UPLOAD.start_transfer(),
+        });
+    }
+
+    fn change_part(&self, part: JobPhase, change: impl FnOnce(&mut PhaseSpan)) {
+        if let Some(open) = &mut *self.pushing.lock()
+            && let Some((_, span)) = open.phase_spans.iter_mut().find(|(p, _)| *p == part)
+        {
+            change(span);
+        }
     }
 
     fn finish(self, paths: usize, uploaded: nar::UploadedNar) {
-        if let Some((mut push, transfer)) = self.pushing.into_inner() {
-            transfer.finish(uploaded.file_size);
-            push.record(clamp_to_u32(paths), uploaded.file_size);
+        if let Some(mut open) = self.pushing.into_inner() {
+            open.transfer.finish(uploaded.file_size);
+            open.push.record(clamp_to_u32(paths), uploaded.file_size);
         }
+    }
+}
+
+struct ActiveUploadParts<'a> {
+    spans: &'a PushSpans<'a>,
+    active: Vec<JobPhase>,
+}
+
+impl<'a> ActiveUploadParts<'a> {
+    fn new(spans: &'a PushSpans<'a>) -> Self {
+        Self {
+            spans,
+            active: Vec::new(),
+        }
+    }
+
+    fn start(&mut self, part: JobPhase) {
+        if !self.active.contains(&part) {
+            self.active.push(part);
+            self.spans.change_part(part, PhaseSpan::begin_step);
+        }
+    }
+
+    fn end(&mut self, part: JobPhase) {
+        if let Some(index) = self.active.iter().position(|active| *active == part) {
+            self.active.swap_remove(index);
+            self.spans.change_part(part, |span| span.finish_step(1, 0));
+        }
+    }
+
+    fn end_all(&mut self) {
+        for part in std::mem::take(&mut self.active) {
+            self.spans.change_part(part, |span| span.finish_step(0, 0));
+        }
+    }
+}
+
+impl Drop for ActiveUploadParts<'_> {
+    fn drop(&mut self) {
+        self.end_all();
     }
 }
 

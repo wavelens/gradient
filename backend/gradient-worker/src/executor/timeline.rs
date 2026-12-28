@@ -140,6 +140,40 @@ impl Drop for PhaseGuard {
     }
 }
 
+pub(crate) struct PhaseSpan {
+    timeline: Arc<JobTimeline>,
+    phase: JobPhase,
+    pub(crate) running: usize,
+    span: Option<PhaseGuard>,
+}
+
+impl PhaseSpan {
+    pub(crate) fn new(timeline: &JobTimeline, phase: JobPhase) -> Self {
+        Self {
+            timeline: timeline.concurrent(),
+            phase,
+            running: 0,
+            span: None,
+        }
+    }
+
+    pub(crate) fn begin_step(&mut self) {
+        self.running += 1;
+        self.span
+            .get_or_insert_with(|| self.timeline.enter(self.phase));
+    }
+
+    pub(crate) fn finish_step(&mut self, paths: usize, bytes: u64) {
+        self.running -= 1;
+        if let Some(span) = &mut self.span {
+            span.record(clamp_to_u32(paths), bytes);
+        }
+        if self.running == 0 {
+            self.span = None;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

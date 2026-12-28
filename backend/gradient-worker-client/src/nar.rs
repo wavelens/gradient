@@ -20,7 +20,7 @@ use crate::connection::reconnecting::ReconnectingWriter;
 use crate::nar_multipart::{PartSink, PartUploader};
 use crate::upload::{Upload, UploadClient};
 use gradient_wire::types::{
-    CompletedMultipart, GrantTarget, NarUploadMetadata, UploadMetadata, UploadObject,
+    CompletedMultipart, GrantTarget, JobPhase, NarUploadMetadata, UploadMetadata, UploadObject,
 };
 
 pub fn sha256_nix32(data: &[u8]) -> String {
@@ -221,6 +221,8 @@ impl std::ops::AddAssign for UploadedNar {
 pub enum UploadEvent {
     Granted,
     Read(u64),
+    PartStarted(JobPhase),
+    PartEnded(JobPhase),
 }
 
 pub async fn upload_nar(
@@ -252,10 +254,10 @@ pub async fn upload_nar(
                     NarChunks::of_path(&store_path),
                     threads,
                     target,
-                    &mut |n| events(UploadEvent::Read(n)),
+                    events,
                 )
                 .await;
-                if let Some(uploaded) = settle(&mut upload, sent, &path_meta).await? {
+                if let Some(uploaded) = settle(&mut upload, sent, &path_meta, events).await? {
                     return Ok(uploaded);
                 }
             }
@@ -301,10 +303,10 @@ pub async fn upload_nar(
                     NarChunks::of_reader(std::sync::Arc::clone(&nar)),
                     threads,
                     target,
-                    &mut |n| events(UploadEvent::Read(n)),
+                    events,
                 )
                 .await;
-                if let Some(uploaded) = settle(&mut upload, sent, &path_meta).await? {
+                if let Some(uploaded) = settle(&mut upload, sent, &path_meta, events).await? {
                     return Ok(uploaded);
                 }
             }
@@ -321,9 +323,9 @@ async fn send_nar(
     nar: NarChunks,
     threads: u32,
     target: GrantTarget,
-    nar_read: &mut (dyn FnMut(u64) + Send),
+    events: &mut (dyn FnMut(UploadEvent) + Send),
 ) -> Result<(CompressedNarMeta, Option<CompletedMultipart>)> {
-    match target {
+    let sent = match target {
         GrantTarget::Passthrough { resume_offset } => {
             debug!(store_path, resume_offset, "passthrough NAR upload");
             let mut passthrough =
@@ -333,17 +335,18 @@ async fn send_nar(
                 threads,
                 uploads.chunk_bytes(),
                 &mut passthrough,
-                nar_read,
+                events,
             )
             .await?;
             passthrough.finish().await?;
-            Ok((meta, None))
+            (meta, None)
         }
         GrantTarget::Put { url } => {
             debug!(store_path, "presigned NAR upload");
-            let (compressed, meta) = pack_compress(nar, threads, nar_read).await?;
+            let (compressed, meta) = pack_compress(nar, threads, events).await?;
+            events(UploadEvent::PartStarted(JobPhase::SendingNarBytes));
             http_put(url.as_full_url_with_access_credential_query(), compressed).await?;
-            Ok((meta, None))
+            (meta, None)
         }
         GrantTarget::Multipart(grant) => {
             debug!(
@@ -353,27 +356,32 @@ async fn send_nar(
             );
             let mut uploader = PartUploader::new(&grant);
             let part_size = uploader.part_size();
-            let meta = pack_in_parts(nar, threads, part_size, &mut uploader, nar_read).await?;
-            Ok((meta, Some(uploader.finish().await?)))
+            let meta = pack_in_parts(nar, threads, part_size, &mut uploader, events).await?;
+            (meta, Some(uploader.finish().await?))
         }
         GrantTarget::Skip => bail!("a skipped upload has no transfer"),
-    }
+    };
+    events(UploadEvent::PartEnded(JobPhase::SendingNarBytes));
+    Ok(sent)
 }
 
 async fn settle(
     upload: &mut Upload<'_>,
     sent: Result<(CompressedNarMeta, Option<CompletedMultipart>)>,
     path: &PathMeta,
+    events: &mut (dyn FnMut(UploadEvent) + Send),
 ) -> Result<Option<UploadedNar>> {
     let uploaded = sent.as_ref().ok().map(|(meta, _)| UploadedNar {
         nar_size: meta.nar_size,
         file_size: meta.file_size,
     });
+    events(UploadEvent::PartStarted(JobPhase::NarStoreWait));
     let stored = upload
         .settle(sent.map(|(meta, multipart)| {
             UploadMetadata::Nar(Box::new(nar_metadata(meta, path, multipart)))
         }))
         .await?;
+    events(UploadEvent::PartEnded(JobPhase::NarStoreWait));
 
     Ok(uploaded.filter(|_| stored))
 }
@@ -509,8 +517,9 @@ async fn pack_in_parts(
     threads: u32,
     part_size: usize,
     sink: &mut impl PartSink,
-    nar_read: &mut (dyn FnMut(u64) + Send),
+    events: &mut (dyn FnMut(UploadEvent) + Send),
 ) -> Result<CompressedNarMeta> {
+    events(UploadEvent::PartStarted(JobPhase::NarCompress));
     let mut encoder = nar_encoder(Vec::with_capacity(part_size * 2), threads)?;
     let mut file_hasher = Sha256::new();
     let mut nar_hasher = Sha256::new();
@@ -528,12 +537,15 @@ async fn pack_in_parts(
             let part: Vec<u8> = buf.drain(..part_size).collect();
             file_hasher.update(&part);
             file_size += part.len() as u64;
+            events(UploadEvent::PartStarted(JobPhase::SendingNarBytes));
             sink.send_part(part).await?;
         }
-        nar_read(nar_size);
+        events(UploadEvent::Read(nar_size));
     }
 
     let remaining = encoder.finish().context("finish zstd encoder")?;
+    events(UploadEvent::PartEnded(JobPhase::NarCompress));
+    events(UploadEvent::PartStarted(JobPhase::SendingNarBytes));
     for part in remaining.chunks(part_size) {
         file_hasher.update(part);
         file_size += part.len() as u64;
@@ -551,8 +563,9 @@ async fn pack_in_parts(
 async fn pack_compress(
     mut nar: NarChunks,
     threads: u32,
-    nar_read: &mut (dyn FnMut(u64) + Send),
+    events: &mut (dyn FnMut(UploadEvent) + Send),
 ) -> Result<(Vec<u8>, CompressedNarMeta)> {
+    events(UploadEvent::PartStarted(JobPhase::NarCompress));
     let mut encoder = nar_encoder(Vec::new(), threads)?;
     let mut nar_hasher = Sha256::new();
     let mut nar_size: u64 = 0;
@@ -562,7 +575,7 @@ async fn pack_compress(
         nar_hasher.update(&chunk);
         nar_size += chunk.len() as u64;
         encoder.write_all(&chunk).context("compress with zstd")?;
-        nar_read(nar_size);
+        events(UploadEvent::Read(nar_size));
     }
 
     let compressed = encoder.finish().context("finish zstd encoder")?;
@@ -572,6 +585,7 @@ async fn pack_compress(
         nar_hash: finalize_nix32(nar_hasher),
         nar_size,
     };
+    events(UploadEvent::PartEnded(JobPhase::NarCompress));
     Ok((compressed, meta))
 }
 
@@ -816,9 +830,10 @@ mod tests {
         assert_eq!(events.first(), Some(&UploadEvent::Granted));
         let read: Vec<u64> = events[1..]
             .iter()
-            .map(|e| match e {
-                UploadEvent::Read(n) => *n,
+            .filter_map(|e| match e {
+                UploadEvent::Read(n) => Some(*n),
                 UploadEvent::Granted => panic!("a second grant: {events:?}"),
+                UploadEvent::PartStarted(_) | UploadEvent::PartEnded(_) => None,
             })
             .collect();
         assert_eq!(read.last().copied(), Some(served.nar().nar_size));

@@ -29,11 +29,14 @@ fn every_phase_round_trips_through_its_own_code() {
 }
 
 #[test]
-fn an_older_server_receives_the_parts_of_a_source_fetch_as_phases_it_knows() {
+fn an_older_server_receives_the_parts_of_a_fetch_or_upload_as_phases_it_knows() {
     for (phase, known) in [
         (JobPhase::CommitDownload, JobPhase::NarFetch),
         (JobPhase::WriteSourcePath, JobPhase::NarImport),
         (JobPhase::LoadFlakeInputs, JobPhase::Prefetch),
+        (JobPhase::NarCompress, JobPhase::Compress),
+        (JobPhase::SendingNarBytes, JobPhase::NarPush),
+        (JobPhase::NarStoreWait, JobPhase::UploadWait),
     ] {
         let received = |version| {
             let encoded = gradient_wire::codec::to_bytes(&phase, version).unwrap();

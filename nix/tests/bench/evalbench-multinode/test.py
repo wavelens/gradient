@@ -27,6 +27,7 @@ JOB_PHASE_NUMBER_TO_NAME = {
     9: "substitute_passthrough", 10: "build", 11: "compress", 12: "nar_push", 13: "cache_query_wait",
     14: "substitute_fetch", 15: "download", 16: "nar_fetch", 17: "nar_import", 18: "upload_wait",
     19: "last_input_commit_wait", 20: "commit_download", 21: "write_source_path", 22: "load_flake_inputs",
+    23: "nar_compress", 24: "sending_nar_bytes", 25: "nar_store_wait",
 }
 PHASE_NUMBER_TO_PHASE_NAME_SQL_CASE = (
     "CASE p.phase " + " ".join(f"WHEN {n} THEN '{name}'" for n, name in JOB_PHASE_NUMBER_TO_NAME.items())

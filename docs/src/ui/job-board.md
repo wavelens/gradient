@@ -111,6 +111,9 @@ Jobs without recorded phases got a flat reservation for the whole build, labelle
     | `build` | One derivation build |
     | `compress` | Packing the job's outputs for upload |
     | `nar_push` | Uploading a batch of NARs, nested under `compress` for outputs |
+    | `nar_compress` | Time spent compressing at least one NAR for upload. Nested under `nar_push`. For small outputs sent together in one message, nested under `compress`. |
+    | `sending_nar_bytes` | The time for at least one NAR to travel to the server or S3 storage. Nested under `nar_push`. Can overlap with `nar_compress`. |
+    | `nar_store_wait` | Waiting until the server has checked and stored at least one sent NAR, nested under `nar_push`. Can overlap with `sending_nar_bytes` |
     | `cache_query_wait` | Waiting for a cache status reply |
     | `last_input_commit_wait` | Waiting for the last input of a dependent build to be committed on the server |
 

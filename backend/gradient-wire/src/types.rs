@@ -977,10 +977,16 @@ pub enum JobPhase {
     WriteSourcePath,
     #[proto(80, fallback = Prefetch)]
     LoadFlakeInputs,
+    #[proto(80, fallback = Compress)]
+    NarCompress,
+    #[proto(80, fallback = NarPush)]
+    SendingNarBytes,
+    #[proto(80, fallback = UploadWait)]
+    NarStoreWait,
 }
 
 impl JobPhase {
-    pub const ALL: [Self; 22] = [
+    pub const ALL: [Self; 25] = [
         Self::Fetch,
         Self::PushInputs,
         Self::EvalFlake,
@@ -1003,6 +1009,9 @@ impl JobPhase {
         Self::CommitDownload,
         Self::WriteSourcePath,
         Self::LoadFlakeInputs,
+        Self::NarCompress,
+        Self::SendingNarBytes,
+        Self::NarStoreWait,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -1029,6 +1038,9 @@ impl JobPhase {
             Self::CommitDownload => "commit_download",
             Self::WriteSourcePath => "write_source_path",
             Self::LoadFlakeInputs => "load_flake_inputs",
+            Self::NarCompress => "nar_compress",
+            Self::SendingNarBytes => "sending_nar_bytes",
+            Self::NarStoreWait => "nar_store_wait",
         }
     }
 
@@ -1059,6 +1071,9 @@ impl JobPhase {
             Self::CommitDownload => 20,
             Self::WriteSourcePath => 21,
             Self::LoadFlakeInputs => 22,
+            Self::NarCompress => 23,
+            Self::SendingNarBytes => 24,
+            Self::NarStoreWait => 25,
         }
     }
 
@@ -1086,6 +1101,9 @@ impl JobPhase {
             20 => Self::CommitDownload,
             21 => Self::WriteSourcePath,
             22 => Self::LoadFlakeInputs,
+            23 => Self::NarCompress,
+            24 => Self::SendingNarBytes,
+            25 => Self::NarStoreWait,
             _ => return None,
         })
     }

@@ -20,7 +20,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tracing::{debug, error, warn};
 
 use crate::count::clamp_to_u32;
-use crate::executor::timeline::{JobTimeline, PhaseGuard};
+use crate::executor::timeline::PhaseSpan;
 use crate::nix::store::LocalNixStore;
 use crate::proto::compression::drv_closure_seeds_from_compressed_nar;
 use crate::proto::job::JobUpdater;
@@ -128,40 +128,6 @@ enum StepResult {
     },
 }
 
-struct PhaseSpan {
-    timeline: Arc<JobTimeline>,
-    phase: JobPhase,
-    running: usize,
-    span: Option<PhaseGuard>,
-}
-
-impl PhaseSpan {
-    fn new(updater: &JobUpdater, phase: JobPhase) -> Self {
-        Self {
-            timeline: updater.timeline.concurrent(),
-            phase,
-            running: 0,
-            span: None,
-        }
-    }
-
-    fn begin_step(&mut self) {
-        self.running += 1;
-        self.span
-            .get_or_insert_with(|| self.timeline.enter(self.phase));
-    }
-
-    fn finish_step(&mut self, paths: usize, bytes: u64) {
-        self.running -= 1;
-        if let Some(span) = &mut self.span {
-            span.record(clamp_to_u32(paths), bytes);
-        }
-        if self.running == 0 {
-            self.span = None;
-        }
-    }
-}
-
 /// The lookup, download and import of one closure run in parallel. Import can't start until the
 /// archive download is complete and every reference of that path is in the local store. Only
 /// downloads that don't wait on an import for another path can start once the archives on disk
@@ -224,8 +190,8 @@ impl<'a> PrefetchRun<'a> {
             ],
             archive_byte_permits: Arc::new(Semaphore::new(DOWNLOADED_ARCHIVE_BYTES_LIMIT)),
             requested_paths: Vec::new(),
-            running_downloads: PhaseSpan::new(updater, JobPhase::NarFetch),
-            running_import_span: PhaseSpan::new(updater, JobPhase::NarImport),
+            running_downloads: PhaseSpan::new(&updater.timeline, JobPhase::NarFetch),
+            running_import_span: PhaseSpan::new(&updater.timeline, JobPhase::NarImport),
             running: FuturesUnordered::new(),
             prefetched: Prefetched::default(),
         }

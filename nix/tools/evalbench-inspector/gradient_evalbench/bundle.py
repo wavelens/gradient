@@ -34,6 +34,9 @@ PHASES = {
     20: "commit_download",
     21: "write_source_path",
     22: "load_flake_inputs",
+    23: "nar_compress",
+    24: "sending_nar_bytes",
+    25: "nar_store_wait",
 }
 
 JOB_KINDS = {0: "eval", 1: "build"}
