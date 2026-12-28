@@ -70,6 +70,13 @@ describe('job timeline', () => {
     expect(phaseLabel('nar_push')).toBe('NAR push');
     expect(phaseLabel('nar_fetch')).toBe('NAR fetch');
     expect(phaseLabel('nar_import')).toBe('NAR import');
+    expect(phaseLabel('last_input_commit_wait')).toBe('Last-input wait');
+    expect(phaseLabel('commit_download')).toBe('Commit download');
+    expect(phaseLabel('write_source_path')).toBe('Write source path');
+    expect(phaseLabel('load_flake_inputs')).toBe('Load flake inputs');
+    expect(phaseLabel('nar_compress')).toBe('NAR compress');
+    expect(phaseLabel('sending_nar_bytes')).toBe('NAR send');
+    expect(phaseLabel('nar_store_wait')).toBe('NAR-store wait');
     expect(phaseLabel('unknown_99')).toBe('unknown_99');
   });
 });

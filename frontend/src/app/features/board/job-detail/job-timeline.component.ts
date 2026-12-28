@@ -84,6 +84,13 @@ const PHASE_LABELS: Record<string, string> = {
   nar_push: 'NAR push',
   cache_query_wait: 'Cache-query wait',
   program: 'Program run',
+  last_input_commit_wait: 'Last-input wait',
+  commit_download: 'Commit download',
+  write_source_path: 'Write source path',
+  load_flake_inputs: 'Load flake inputs',
+  nar_compress: 'NAR compress',
+  sending_nar_bytes: 'NAR send',
+  nar_store_wait: 'NAR-store wait',
 };
 
 export function phaseLabel(phase: string): string {
