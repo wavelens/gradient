@@ -2342,10 +2342,10 @@ impl JobTracker {
     fn connected_workers_starting_sooner_than_asking_worker(
         &self,
         worker_id: &str,
-        wake_delay_secs: f64,
+        start_delay_secs: f64,
         instance: &gradient_pool::score::InstanceContext,
     ) -> Vec<&(String, ProjectAccess, WorkerCaps)> {
-        if wake_delay_secs <= 0.0 {
+        if start_delay_secs <= 0.0 {
             return Vec::new();
         }
         self.connected_non_draining_workers_with_project_access_and_capabilities
@@ -2353,7 +2353,7 @@ impl JobTracker {
             .filter(|(other, _, caps)| {
                 let durations = caps.metrics.and_then(|m| m.first_assignment_durations);
                 other != worker_id
-                    && instance.seconds_until_job_start(Some(other), durations) < wake_delay_secs
+                    && instance.seconds_until_job_start(Some(other), durations) < start_delay_secs
             })
             .collect()
     }
@@ -2373,10 +2373,10 @@ impl JobTracker {
             jobs_left_to_others,
             ..
         } = ranked;
-        let wake_delay_secs = scored.first().map_or(0.0, |(_, sc)| sc.start_delay_secs());
+        let start_delay_secs = scored.first().map_or(0.0, |(_, sc)| sc.start_delay_secs());
         let sooner_workers = self.connected_workers_starting_sooner_than_asking_worker(
             worker_id,
-            wake_delay_secs,
+            start_delay_secs,
             instance,
         );
         let mut passing = scored
@@ -2419,7 +2419,7 @@ impl JobTracker {
             };
             let ready_secs = (own.scored_at - job.ready_at()).as_seconds_f64();
             let sooner_worker = sooner_workers.iter().find(|other| {
-                ready_secs < wake_delay_secs
+                ready_secs < start_delay_secs
                     && matches!(job, PendingJob::Compute(_))
                     && self.worker_allowed_for_job(other, job_id, job, now)
             });
