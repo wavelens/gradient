@@ -849,6 +849,11 @@ fn job_score_minus_wait_until_free(sc: &ScoredCandidate, time_until_free: Option
     sc.total - wait_secs * ESTIMATED_TIME_POINTS_PER_SEC
 }
 
+fn can_be_left_to_another_worker(job: &PendingJob) -> bool {
+    matches!(job, PendingJob::Compute(build) if !build.chain.is_chain_step
+        && build.critical_path_seconds < NO_WAIT_DOWNSTREAM_BUILD_SECONDS)
+}
+
 fn can_wait_for_busy_worker(
     job: &PendingJob,
     own: &ScoredCandidate,
@@ -858,15 +863,11 @@ fn can_wait_for_busy_worker(
     let Some(wait) = time_until_free else {
         return true;
     };
-    let PendingJob::Compute(build) = job else {
-        return false;
-    };
-    let ready_for = (own.scored_at - build.ready_at)
+    let ready_for = (own.scored_at - job.ready_at())
         .to_std()
         .unwrap_or_default();
-    wait.as_secs_f64() <= missing_input_fetch_secs(own) - missing_input_fetch_secs(other)
-        && !build.chain.is_chain_step
-        && build.critical_path_seconds < NO_WAIT_DOWNSTREAM_BUILD_SECONDS
+    can_be_left_to_another_worker(job)
+        && wait.as_secs_f64() <= missing_input_fetch_secs(own) - missing_input_fetch_secs(other)
         && ready_for < Duration::from_secs(MAX_BUSY_WORKER_WAIT_SECONDS)
 }
 
@@ -2420,7 +2421,7 @@ impl JobTracker {
             let ready_secs = (own.scored_at - job.ready_at()).as_seconds_f64();
             let sooner_worker = sooner_workers.iter().find(|other| {
                 ready_secs < start_delay_secs
-                    && matches!(job, PendingJob::Compute(_))
+                    && can_be_left_to_another_worker(job)
                     && self.worker_allowed_for_job(other, job_id, job, now)
             });
             if let Some((other, ..)) = sooner_worker {
@@ -8259,6 +8260,28 @@ mod tests {
             |_| {},
         );
         assert_eq!(taken.as_deref(), Some("build:a"));
+    }
+
+    #[test]
+    fn urgent_builds_never_wait_for_a_full_worker() {
+        let taken = |adjust: fn(&mut PendingComputeJob)| {
+            take_adjusted_build(
+                "w2",
+                build_caps(&["x86_64-linux"], &[]),
+                &scoring_context_late_start_after_idle(),
+                adjust,
+            )
+        };
+
+        assert_eq!(taken(|build| build.critical_path_seconds = 599.0), None);
+        assert_eq!(
+            taken(|build| build.critical_path_seconds = 600.0).as_deref(),
+            Some("build:a")
+        );
+        assert_eq!(
+            taken(|build| build.chain.is_chain_step = true).as_deref(),
+            Some("build:a")
+        );
     }
 
     #[test]
