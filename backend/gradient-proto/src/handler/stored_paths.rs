@@ -50,7 +50,9 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 use super::SessionHandles;
 use super::session_actor::SessionArgs;
 use super::session_actor::tests::capped_protocol_pair;
-use super::session_authorization::HandshakeProof;
+use super::session_authorization::{
+    HandshakeProof, SessionAuthorization, derive_session_authorization,
+};
 use super::sessions::{Sessions, SessionsArgs, SessionsMsg};
 
 const A_OUT: &str = "amrz9b2yg4cd47yqcm9sjpwqlzqi15az";
@@ -455,26 +457,47 @@ pub(super) async fn start_worker_session_with_max_protocol_version(
     .await
     .unwrap();
     let (socket, client) = capped_protocol_pair(protocol_version).await;
-    let capabilities = GradientCapabilities {
+    let handles = SessionHandles::from_state(&state);
+    let advertised_capabilities = GradientCapabilities {
         eval: true,
         build: true,
         network: true,
         ..Default::default()
     };
+    let proof = HandshakeProof::WorkerDialed {
+        proven_peer_token_hashes: projects
+            .iter()
+            .map(|project| (project.to_string(), "token-w1".into()))
+            .collect(),
+    };
+    let (authorized_peers, capabilities) = match derive_session_authorization(
+        &handles.db.worker_db,
+        &handles.db.config,
+        "w1",
+        &proof,
+        advertised_capabilities.clone(),
+    )
+    .await
+    .unwrap()
+    {
+        SessionAuthorization::Authorized {
+            projects,
+            capabilities,
+            ..
+        } => (projects, capabilities),
+        authorization => panic!(
+            "The server needs to allow the test worker to connect, but the authorization check returned {authorization:?}"
+        ),
+    };
     let args = SessionArgs {
         peer_id: "w1".into(),
-        handles: SessionHandles::from_state(&state),
+        handles,
         scheduler: Arc::clone(&scheduler),
         socket,
-        advertised_capabilities: capabilities.clone(),
+        advertised_capabilities,
         capabilities,
-        authorized_peers: projects.iter().copied().collect(),
-        proof: HandshakeProof::WorkerDialed {
-            proven_peer_token_hashes: projects
-                .iter()
-                .map(|project| (project.to_string(), "token-w1".into()))
-                .collect(),
-        },
+        authorized_peers,
+        proof,
     };
     let CallResult::Success(Ok(_)) = sessions
         .call(|reply| SessionsMsg::Attach(Box::new(args), reply), None)

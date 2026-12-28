@@ -10,7 +10,7 @@ use gradient_fixtures::database::TestDatabase;
 use gradient_fixtures::shape::shape;
 use gradient_graph::testing;
 use gradient_scheduler::jobs::sbom_outputs_job_key;
-use gradient_types::ids::EvaluationId;
+use gradient_types::ids::{CacheId, EvaluationId};
 use gradient_wire::types::{
     FileHash, HashAlgorithm, HashValue, Job, JobKind, JobUpdateKind, OutputPathHashes, StepResult,
 };
@@ -52,6 +52,7 @@ async fn hashes_reported_before_job_completed_complete_the_sbom_evaluation() {
     let db = shape()
         .evaluation(source)
         .evaluation_status(EvaluationStatus::Completed)
+        .into_cache(CacheId::now_v7())
         .derivation(A)
         .output(A_OUT)
         .job()
