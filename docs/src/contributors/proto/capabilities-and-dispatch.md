@@ -76,6 +76,7 @@ A worker can publish a store summary. This summary is a Bloom filter over store 
 - Workers with connections to multiple servers split free slots between those sessions. Session shares follow the pending job count in that server's last ``JobDemand``.
 - New limits lead to a fill for that worker at the end of a message from the scheduler core. Other events also lead to a fill. Jobs enter or return to pending work. Free slots open from completed, rejected or reclaimed jobs and from released input fetches. Capability changes and finished cluster reservations also lead to a fill.
 - A 1-second timer (`ASSIGN_PENDING_WORK_INTERVAL`) can fill every worker with free slots. This timer can also pick up jobs whose veto lifted without an event.
+- The server can fill workers with builds in order of their id. Pending evaluations go to the workers with the fewest running evaluations first.
 - One fill can select at most 8 jobs per worker (`MAX_JOBS_PER_WORKER_PER_FILL`). A worker that hit this cap can get another fill right away.
 - Fills also compute the number of pending jobs per kind that the worker can take. The server can send that number as ``JobDemand { kind, ready }`` only at a zero crossing or at a change of at least a quarter.
 - Sessions with `federate` never receive jobs. The server can send [work totals](federation.md#work-totals) to a proxy instead.
@@ -103,5 +104,5 @@ A worker can publish a store summary. This summary is a Bloom filter over store 
 
 | Kind | Pool Entry |
 |---|---|
-| Evaluation | Every 5 s, each `Queued` evaluation without an open assignment joins the pool. The worker caps this with `GRADIENT_WORKER_EVAL_MAX_CONCURRENT` (1) |
+| Evaluation | Every 5 s, each `Queued` evaluation without an open assignment joins the pool. Workers cap this with `GRADIENT_WORKER_EVAL_MAX_CONCURRENT`. Sessions send `JobLimit` 1 without a configuration. A new check can raise that limit while RAM, CPU cores and the size of the subprocess pool allow another evaluation. The limit can return to the number of running evaluations after the start or end of an evaluation |
 | Build | Every build ready to start joins the pool. A kick (a build that can now start, a finished job) can add entries at once. Every kick, also after a capability change or a released input fetch, settles input and import waits. The 5 s timer pass can add entries too and refresh estimates and waiting reasons. A full resync can take place every 60 s. The resync reads each build again after it checks which builds the scheduler already tracks, so a build that finished during the scan does not queue again |

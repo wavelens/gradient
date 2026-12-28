@@ -32,7 +32,7 @@ Server-side decisions happen once per evaluation, before routing. Splits require
 | Condition | Rule |
 |---|---|
 | History | The task has a finished evaluation. The first evaluation stays on one worker |
-| Idle workers | At least 2 idle eval workers. At most 4 workers share one evaluation |
+| Idle workers | At least 2 eval workers without a running evaluation. At most 4 workers share one evaluation |
 | Gain | The predicted wall clock with the split stays at or below 90 % of one worker alone |
 | Free RAM | Every worker needs free RAM for the largest set peak of the task |
 | Placement | Too few free workers shrink the split. Below 2 workers, or after 30 s without placement, the evaluation runs on one worker |

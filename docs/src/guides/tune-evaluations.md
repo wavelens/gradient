@@ -62,11 +62,19 @@ Cold restarts on each batch are visible in the daemon log. The number of distinc
 
 `system.minFreeRamMb` define a memory floor for the host. The worker can kill the largest evaluation subprocess when free RAM is below this value. The worker can then re-evaluate that attribute. The worker can mark the attribute as failed only after several minutes of low memory. A value of `0` mean 10% of total RAM, clamped to a range of 128 MiB to 1 GiB. With up to 32 subprocesses that can grow past the cap at the same time, 1 GiB leave a thin margin.
 
+Memory limits of the worker's own service or container apply as well, for example `MemoryMax` of systemd. The lower value of host RAM and these limits counts as free RAM. File cache is available memory.
+
 ```nix
 services.gradient.worker.system.minFreeRamMb = 16384;
 ```
 
-`eval.maxConcurrent` control how many evaluations run per worker, with a default of 1. Concurrent evaluations share one memory pool, so a higher value can spread the same subprocesses across more evaluations.
+The `eval.maxConcurrent` setting is a per-worker limit on simultaneous evaluations. With the default `null`, an extra evaluation can run only when all of the conditions below hold.
+
+- `eval.forkWorkers` can give each evaluation at least 4 subprocesses, or 8 for two evaluations.
+- Free RAM above the reserve from `system.minFreeRamMb` covers `eval.forkWorkers` x `eval.maxRss` per evaluation. The configured `eval.maxMemory` has to cover the same amount as well.
+- At least 4 CPU cores are idle.
+
+A number is a fixed limit without these checks. Simultaneous evaluations share the subprocess pool and each of them can take longer than alone. Evaluations of unapproved fork pull requests use a separate pool of the same size.
 
 ## 5. Find a Serializing Attribute
 

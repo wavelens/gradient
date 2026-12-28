@@ -62,6 +62,13 @@ The sections for each release cover only the work that admins do after an upgrad
 - This release replaced `exec.noSwap` with `exec.useSwap`, off by default. Guests and the worker service no longer use swap. The kernel can kill guests and evaluations under memory pressure instead. Remove `exec.noSwap` from the configuration. Set `exec.useSwap = true` for the old behaviour. Workers without exec jobs keep swap available.
 - Guest network filters now also drop the reserved ranges `192.0.0.0/24`, `192.0.2.0/24`, `198.18.0.0/15`, `198.51.100.0/24`, `203.0.113.0/24` and the Azure platform address `168.63.129.16`. Use `exec.allow.blockedGlobalIPv4Networks` to block more public networks.
 
+### Simultaneous Evaluations
+
+- The default of `services.gradient.worker.eval.maxConcurrent` changed from `1` to `null`. A worker can accept more evaluations as long as enough RAM and CPU cores are free and the subprocess pool is large enough. Refer to [Guard the Host](../guides/tune-evaluations.md#4-guard-the-host).
+- Set `1` to keep one evaluation at a time. A numeric value can set a fixed limit and disable the checks of RAM and CPU cores.
+- Workers with a running evaluation no longer take on a share of another evaluation. Workers with a value above `1` fall under this rule too. Split evaluations need at least 2 evaluation workers with no running evaluation.
+- Memory limits of the worker's own service or container (cgroup v2 `memory.max`) apply to the memory guard. Automatic values for `system.minFreeRamMb` use this limit as total RAM with this limit below host RAM.
+
 ### Git Hashes
 
 - Gradient can now evaluate, build and cache derivations with `outputHashMode = "git"`. The modules for workers on NixOS and nix-darwin enable the experimental Nix feature `git-hashing` for this. Enable the feature by hand on workers without the module.
