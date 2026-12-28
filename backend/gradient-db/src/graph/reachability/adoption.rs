@@ -196,7 +196,7 @@ crate::sql_lazy! {
     ADOPT_EVAL_QUERY = || ADOPT_EVAL.as_str(),
         params = [EvaluationId],
         tier = Walk,
-        flags = [Walk];
+        flags = [Walk, WorkMem16Mb];
 }
 
 fn pending_orphans_sql(scope: &str) -> String {

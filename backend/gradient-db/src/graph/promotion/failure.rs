@@ -204,7 +204,7 @@ crate::sql_fn! {
     DEPENDENCY_FAILED_REPAIR = dependency_failed_repair_sql,
         params = [EvaluationId],
         tier = Walk,
-        flags = [Walk],
+        flags = [Walk, DefaultWorkMem],
         status_write = StatusWrite::build(BuildStatus::CASCADE_DEPENDENCY_FAILED);
 }
 

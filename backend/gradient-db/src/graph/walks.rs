@@ -21,14 +21,18 @@ use std::ops::Deref;
 
 pub const WALK_WORK_MEM: &str = "SET LOCAL work_mem = '64MB'";
 pub const DEFAULT_WORK_MEM: &str = "SET LOCAL work_mem = '4MB'";
+pub const WORK_MEM_16MB: &str = "SET LOCAL work_mem = '16MB'";
 
 /// `SET LOCAL` is the sole safe form, reverting with the transaction. Bare `SET`s outlive the
 /// walk on a pooled connection. Dedup tables of recursive `UNION`s take their size from the
 /// planner's estimate, capped by hash_mem, and cost a zero-fill and an unmap per execution.
-/// A walk seeded by a root array declares `DefaultWorkMem` to keep that cap small.
+/// Walks seeded by the root array declare `DefaultWorkMem` to keep that limit small. Walks that
+/// write temporary files to disk at that limit declare `WorkMem16Mb`.
 pub fn work_mem(statement: &Query) -> &'static str {
     if statement.flags.contains(&Flag::DefaultWorkMem) {
         DEFAULT_WORK_MEM
+    } else if statement.flags.contains(&Flag::WorkMem16Mb) {
+        WORK_MEM_16MB
     } else {
         WALK_WORK_MEM
     }
@@ -560,6 +564,66 @@ mod tests {
             .await
             .expect("the caller's transaction ends");
         drop(pool);
+        database.finish().await;
+    }
+
+    #[tokio::test]
+    async fn work_mem_is_cleared_after_commit_rollback_or_failure() {
+        use sea_orm::sqlx::postgres::PgPoolOptions;
+
+        async fn current_work_mem(db: &impl ConnectionTrait) -> String {
+            db.query_one_raw(SHOW_WORK_MEM.stmt())
+                .await
+                .expect("work_mem is shown")
+                .expect("one row")
+                .try_get("", "work_mem")
+                .expect("a text value")
+        }
+
+        let database = gradient_fixtures::database::TestDatabase::create().await;
+        let options = database
+            .connection()
+            .get_postgres_connection_pool()
+            .connect_options()
+            .as_ref()
+            .clone()
+            .options([("work_mem", "7MB")]);
+        let pool = PgPoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await
+            .expect("one pooled connection");
+        let db = sea_orm::SqlxPostgresConnector::from_sqlx_postgres_pool(pool);
+        let adopt = crate::sql::query::registry()
+            .find(|query| query.name == "ADOPT_EVAL_QUERY")
+            .expect("the statement is registered");
+        let limits = [
+            (&DEFAULT_PROBE, "4MB"),
+            (adopt, "16MB"),
+            (&RAISED_PROBE, "64MB"),
+        ];
+
+        for (statement, limit) in limits {
+            let committed = begin_walk(&db, statement).await.expect("the walk opens");
+            assert_eq!(current_work_mem(&*committed).await, limit);
+            committed.commit().await.expect("the walk commits");
+            assert_eq!(current_work_mem(&db).await, "7MB", "after a commit");
+
+            let rolled_back = begin_walk(&db, statement).await.expect("the walk opens");
+            assert_eq!(current_work_mem(&*rolled_back).await, limit);
+            drop(rolled_back);
+            assert_eq!(current_work_mem(&db).await, "7MB", "after a rollback");
+
+            let failed = begin_walk(&db, statement).await.expect("the walk opens");
+            failed
+                .execute_unprepared("SELECT 1 / 0")
+                .await
+                .expect_err("the statement fails");
+            drop(failed);
+            assert_eq!(current_work_mem(&db).await, "7MB", "after a failure");
+        }
+
+        db.close().await.expect("the pool closes");
         database.finish().await;
     }
 

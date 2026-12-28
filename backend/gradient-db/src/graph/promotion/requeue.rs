@@ -405,7 +405,7 @@ crate::sql_fn! {
         budget = crate::sql::Budget::walk().buffers(900_000)
             .because("the same whole-closure walk PROMOTE_CLOSURE_QUERY pays for, taken only \
                       while the closure holds a failed shared build"),
-        flags = [Walk],
+        flags = [Walk, DefaultWorkMem],
         status_write = StatusWrite::build(BuildStatus::REQUEUE);
 
     RESET_FAILED_IN_CLOSURE_SQL = reset_failed_in_closure_sql,

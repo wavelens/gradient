@@ -48,6 +48,7 @@ impl Tier {
 pub enum Flag {
     Walk,
     DefaultWorkMem,
+    WorkMem16Mb,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

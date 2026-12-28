@@ -64,7 +64,7 @@ crate::sql_lazy! {
         budget = crate::sql::Budget::walk().buffers(900_000)
             .because("the scope is an evaluation's whole dependency closure, and the \
                       walk that names it reads ~5 buffers per node it visits"),
-        flags = [Walk],
+        flags = [Walk, DefaultWorkMem],
         status_write = StatusWrite::build(BuildStatus::QUEUE);
 }
 

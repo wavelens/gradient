@@ -170,7 +170,7 @@ crate::sql_fn! {
             .because("the same whole-closure walk PROMOTE_CLOSURE_QUERY pays for, plus \
                       one output-and-path anti-join per unfinished shared build the closure \
                       names; partly substituted producers stay unfinished, observed 567_380"),
-        flags = [Walk],
+        flags = [Walk, WorkMem16Mb],
         status_write = StatusWrite::build(BuildStatus::COMPLETE_CACHED);
 }
 
