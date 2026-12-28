@@ -6,6 +6,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
+use std::num::NonZeroUsize;
 use std::path::Path;
 
 use anyhow::{Context as _, Result};
@@ -21,6 +22,7 @@ use super::gcroots::{GcRootHandle, GcRootKeeper};
 use super::store::referenced_store_paths;
 
 const MAX_PARALLEL_GC_ROOTS: usize = 16;
+const MAX_PARALLEL_DERIVATION_READERS: usize = 4;
 
 #[derive(Debug)]
 pub(crate) struct WorkerGcRoots {
@@ -50,7 +52,11 @@ impl FolderGcRootHolder for WorkerGcRoots {
         let mut rooted_drvs = std::mem::take(&mut state.rooted_drvs);
         let scanned_folder = folder.to_owned();
         let collected = tokio::task::spawn_blocking(move || {
-            let paths = collect_outside_store_paths(&scanned_folder, &mut rooted_drvs);
+            let paths = collect_outside_store_paths(
+                &scanned_folder,
+                &mut rooted_drvs,
+                collect_input_store_paths,
+            );
             (rooted_drvs, paths)
         });
         let Ok((rooted_drvs, paths)) = collected.await else {
@@ -96,6 +102,7 @@ impl FolderGcRootHolder for WorkerGcRoots {
 fn collect_outside_store_paths(
     folder: &Path,
     rooted_drvs: &mut HashSet<OsString>,
+    collect_input_paths: impl Fn(&Path) -> Result<Vec<String>> + Sync,
 ) -> HashSet<String> {
     let new_drvs: Vec<OsString> = std::fs::read_dir(folder)
         .into_iter()
@@ -106,17 +113,43 @@ fn collect_outside_store_paths(
         .filter(|name| !rooted_drvs.contains(name))
         .collect();
 
-    let mut outside = HashSet::new();
-    for name in new_drvs {
-        let file = folder.join(&name);
-        match collect_input_store_paths(&file) {
+    let readers = std::thread::available_parallelism()
+        .map_or(1, NonZeroUsize::get)
+        .min(MAX_PARALLEL_DERIVATION_READERS);
+    let drvs_per_reader = new_drvs.len().div_ceil(readers).max(1);
+    let mut inputs = HashSet::new();
+    std::thread::scope(|scope| {
+        let readers: Vec<_> = new_drvs
+            .chunks(drvs_per_reader)
+            .map(|drvs| {
+                scope.spawn(|| collect_derivation_inputs(folder, drvs, &collect_input_paths))
+            })
+            .collect();
+        for reader in readers {
+            let (read_drvs, paths) = reader
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+            rooted_drvs.extend(read_drvs);
+            inputs.extend(paths);
+        }
+    });
+    inputs.retain(|path| !folder.join(strip_store_prefix(path)).exists());
+    inputs
+}
+
+fn collect_derivation_inputs(
+    folder: &Path,
+    drvs: &[OsString],
+    collect_input_paths: &impl Fn(&Path) -> Result<Vec<String>>,
+) -> (Vec<OsString>, HashSet<String>) {
+    let mut read_drvs = Vec::with_capacity(drvs.len());
+    let mut inputs = HashSet::new();
+    for name in drvs {
+        let file = folder.join(name);
+        match collect_input_paths(&file) {
             Ok(references) => {
-                outside.extend(
-                    references
-                        .into_iter()
-                        .filter(|path| !folder.join(strip_store_prefix(path)).exists()),
-                );
-                rooted_drvs.insert(name);
+                inputs.extend(references);
+                read_drvs.push(name.clone());
             }
             Err(error) => {
                 warn!(
@@ -127,7 +160,7 @@ fn collect_outside_store_paths(
             }
         }
     }
-    outside
+    (read_drvs, inputs)
 }
 
 fn collect_input_store_paths(file: &Path) -> Result<Vec<String>> {
@@ -142,6 +175,7 @@ pub(crate) mod tests {
     use crate::nix::store::tests::store_recording_imports;
     use gradient_eval::pool::PendingDerivationFolder;
     use gradient_test_support::content_address_and_store_path::compute_derivation_store_path_and_text_content_address;
+    use rand::{RngExt as _, SeedableRng as _};
     use std::collections::BTreeSet;
     use std::path::PathBuf;
     use std::sync::Arc;
@@ -197,6 +231,117 @@ pub(crate) mod tests {
             .collect();
         paths.sort_unstable();
         paths
+    }
+
+    fn reference_check_roots(
+        folder: &Path,
+        rooted_drvs: &mut HashSet<OsString>,
+    ) -> HashSet<String> {
+        let mut outside = HashSet::new();
+        for entry in std::fs::read_dir(folder).unwrap() {
+            let name = entry.unwrap().file_name();
+            if Path::new(&name).extension().is_none_or(|ext| ext != "drv")
+                || rooted_drvs.contains(&name)
+            {
+                continue;
+            }
+            if let Ok(references) = collect_input_store_paths(&folder.join(&name)) {
+                outside.extend(
+                    references
+                        .into_iter()
+                        .filter(|path| !folder.join(strip_store_prefix(path)).exists()),
+                );
+                rooted_drvs.insert(name);
+            }
+        }
+        outside
+    }
+
+    #[test]
+    fn parallel_roots_match_sequential() {
+        for (seed, drvs_per_round) in [0, 1, 3, 40, 300].into_iter().enumerate() {
+            let mut rng = rand::rngs::StdRng::seed_from_u64(seed as u64);
+            let folder = tempfile::tempdir().unwrap();
+            let (mut rooted, mut expected_rooted) = (HashSet::new(), HashSet::new());
+            let mut known = vec![DRV_IN_STORE.to_owned()];
+            for round in 0..3 {
+                for number in 0..drvs_per_round {
+                    let mut pick = |kind: &str| match rng.random_range(0..4) {
+                        0 => format!(
+                            "/nix/store/n45zkr96a2m7w5y042sns6vj2wzbblif-{}-{kind}",
+                            rng.random_range(0..50)
+                        ),
+                        _ => known[rng.random_range(0..known.len())].clone(),
+                    };
+                    let drvs = BTreeSet::from([pick("a.drv"), pick("b.drv"), pick("c.drv")]);
+                    let sources = BTreeSet::from([pick("source"), SOURCE.to_owned()]);
+                    let path = write_drv_file(
+                        folder.path(),
+                        &format!("drv-{round}-{number}"),
+                        &drvs.iter().map(String::as_str).collect::<Vec<_>>(),
+                        &sources.iter().map(String::as_str).collect::<Vec<_>>(),
+                    );
+                    let file = folder.path().join(strip_store_prefix(&path));
+                    match rng.random_range(0..12) {
+                        0 => std::fs::remove_file(file).unwrap(),
+                        1 => std::fs::write(file, "Derive(").unwrap(),
+                        2 => {
+                            std::fs::remove_file(&file).unwrap();
+                            std::os::unix::fs::symlink("missing-target", file).unwrap();
+                        }
+                        3 => std::fs::write(file.with_extension("txt"), "").unwrap(),
+                        _ => {}
+                    }
+                    known.push(path);
+                }
+
+                assert_eq!(
+                    collect_outside_store_paths(
+                        folder.path(),
+                        &mut rooted,
+                        collect_input_store_paths
+                    ),
+                    reference_check_roots(folder.path(), &mut expected_rooted)
+                );
+                assert_eq!(rooted, expected_rooted);
+            }
+        }
+    }
+
+    #[test]
+    fn test_drv_read_once_and_threads_capped() {
+        let folder = tempfile::tempdir().unwrap();
+        for number in 0..64 {
+            std::fs::write(folder.path().join(format!("{number}.drv")), "").unwrap();
+        }
+        let reads = std::sync::Mutex::new(Vec::new());
+
+        collect_outside_store_paths(folder.path(), &mut HashSet::new(), |file| {
+            let read = (file.to_owned(), std::thread::current().id());
+            reads.lock().unwrap().push(read);
+            Ok(vec![SOURCE.to_owned()])
+        });
+
+        let (files, threads): (Vec<_>, HashSet<_>) =
+            reads.into_inner().unwrap().into_iter().unzip();
+        assert_eq!(files.len(), 64);
+        assert_eq!(files.into_iter().collect::<HashSet<_>>().len(), 64);
+        let cpus = std::thread::available_parallelism().unwrap().get();
+        assert_eq!(threads.len(), cpus.min(MAX_PARALLEL_DERIVATION_READERS));
+    }
+
+    #[test]
+    #[should_panic(expected = "reader failed")]
+    fn drv_reader_thread_panic_propagates() {
+        let folder = tempfile::tempdir().unwrap();
+        for number in 0..64 {
+            std::fs::write(folder.path().join(format!("{number}.drv")), "").unwrap();
+        }
+
+        collect_outside_store_paths(folder.path(), &mut HashSet::new(), |file| {
+            assert!(!file.ends_with("7.drv"), "reader failed");
+            Ok(Vec::new())
+        });
     }
 
     #[tokio::test]
