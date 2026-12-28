@@ -207,7 +207,7 @@ assert lib.any (a: !a.assertion && lib.hasInfix "storage.backend = \"s3\"" a.mes
     { services.gradient.s3.enable = true; }
   ];
 }).config.assertions;
-assert lib.any (lib.hasInfix "always 120 seconds") (evaluateGradientSystemAssertionMessages { scheduler.storageBacklogSecs = 300; });
+assert lib.any (lib.hasInfix "transfer limits don't depend on this option") (evaluateGradientSystemAssertionMessages { scheduler.storageBacklogSecs = 300; });
 assert !lib.any (lib.hasInfix "storageBacklogSecs") (evaluateGradientSystemAssertionMessages { });
 assert lib.any (lib.hasInfix "storage.backend = \"s3\"") (evaluateGradientSystemAssertionMessages { s3.bucket = "b"; });
 assert !lib.any (lib.hasInfix "s3.bucket") (evaluateGradientSystemAssertionMessages {

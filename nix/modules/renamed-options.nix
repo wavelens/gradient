@@ -27,7 +27,7 @@ in {
   imports = [
     (removed [ "s3" "enable" ] "Set services.gradient.storage.backend = \"s3\" to store NAR files in S3.")
     (removed [ "proto" "federate" ] "Set can_manage_workers = true on the worker registration of the proxy.")
-    (removed [ "scheduler" "storageBacklogSecs" ] "The value is always 120 seconds now. Builds with a large upload or download now wait while too many other large transfers are due. See the upgrade notes for 2.2.")
+    (removed [ "scheduler" "storageBacklogSecs" ] "Gradient's transfer limits don't depend on this option anymore. Builds with large uploads or downloads wait while too many other large transfers run. See the 2.2 upgrade notes.")
   ];
 
   config.assertions = lib.concatMap (def:
