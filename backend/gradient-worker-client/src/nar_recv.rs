@@ -220,7 +220,11 @@ impl DownloadSink {
 
     pub async fn finish(mut self) -> Result<NarPayload> {
         match self.0.take() {
-            Some(sink) => sink.finish().await,
+            Some(sink) => {
+                tokio::runtime::Handle::current()
+                    .spawn(sink.finish())
+                    .await?
+            }
             None => Ok(Vec::new().into()),
         }
     }
@@ -541,12 +545,16 @@ impl NarReceiver {
         else {
             return Ok(DownloadSink::memory());
         };
-        let writer = store.open_writer(&key, "", 0, 0).await?;
-        Ok(DownloadSink(Some(Sink::Disk {
-            writer: Box::new(writer),
-            store: store.clone(),
-            key,
-        })))
+        let store = store.clone();
+        let opening = async move {
+            let writer = store.open_writer(&key, "", 0, 0).await?;
+            Ok(DownloadSink(Some(Sink::Disk {
+                writer: Box::new(writer),
+                store,
+                key,
+            })))
+        };
+        self.stagers.spawn(opening).await?
     }
 
     pub async fn discard_partial(&self, job_id: &str, store_path: &str) {
@@ -916,6 +924,40 @@ mod tests {
         memory.append(b"nar").await.unwrap();
         let payload = memory.finish().await.unwrap();
         assert_eq!(payload.into_bytes().await.unwrap(), b"nar");
+    }
+
+    #[tokio::test]
+    async fn a_download_cancelled_while_it_opens_or_finishes_leaves_no_file() {
+        let dir = TempDir::new().unwrap();
+        let receiver = NarReceiver::with_partial_store(PartialStore::new(dir.path()).unwrap());
+        let path = format!("/nix/store/{}-hello", "a".repeat(32));
+        let left_files = || std::fs::read_dir(dir.path()).unwrap().count();
+
+        for polls in 1..=8 {
+            let mut opening = Box::pin(receiver.stage_download("job", &path));
+            for _ in 0..polls {
+                if futures::poll!(&mut opening).is_ready() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            drop(opening);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            assert_eq!(left_files(), 0, "opening was polled {polls} times");
+
+            let mut sink = receiver.stage_download("job", &path).await.unwrap();
+            sink.append(b"nar").await.unwrap();
+            let mut finishing = Box::pin(sink.finish());
+            for _ in 0..polls {
+                if futures::poll!(&mut finishing).is_ready() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            drop(finishing);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            assert_eq!(left_files(), 0, "finishing was polled {polls} times");
+        }
     }
 
     #[tokio::test]
