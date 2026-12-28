@@ -883,15 +883,23 @@ impl JobReporter for JobUpdater {
         self.assignment_id
             .wait_for_all_results_acknowledged(&self.writer)
             .await;
+        let session = self.writer.current_session();
         let (attributes, drv_paths) = entry_points.into_iter().unzip();
-        known_derivations_with_timeout(
+        let saved = known_derivations_with_timeout(
             &self.job_id,
             &self.writer,
             &self.known_derivation_waiters,
             drv_paths,
             attributes,
         )
-        .await
+        .await?;
+        let answered_in_session = session.is_some_and(|session| self.writer.is_current(session));
+        if !answered_in_session || !self.server_supports_short_entry_points() {
+            bail!(
+                "The server did not confirm the saved entry points over one connection with protocol version {SAVED_ENTRY_POINT_SHORT_FORM_SINCE} or later."
+            );
+        }
+        Ok(saved)
     }
 
     async fn report_fetching(&mut self) -> Result<()> {
@@ -1506,6 +1514,91 @@ pub(crate) mod tests {
         assert_eq!(saved.len(), CACHE_QUERY_MAX_PATHS - 1);
         assert!(!saved.contains(&"/nix/store/d-0.drv".to_owned()));
         server_task.await.unwrap();
+        pump.abort();
+    }
+
+    async fn answer_that_every_path_is_known(server: &mut gradient_wire::testing::MockServerConn) {
+        let msg = server.recv().await.unwrap();
+        let ClientMessage::QueryKnownDerivations {
+            query_id,
+            drv_paths,
+            ..
+        } = msg
+        else {
+            panic!("expected QueryKnownDerivations, got {msg:?}");
+        };
+        server
+            .send(gradient_wire::messages::ServerMessage::KnownDerivations {
+                query_id,
+                known: drv_paths,
+            })
+            .await
+            .unwrap();
+    }
+
+    async fn connect_to_older_server() -> (
+        gradient_wire::testing::MockServerConn,
+        gradient_worker_client::connection::ProtoConnection,
+    ) {
+        let server = MockProtoServer::bind().await;
+        let (server_side, conn) = tokio::join!(
+            server.accept_worker_websocket_with_max_protocol_version(
+                SAVED_ENTRY_POINT_SHORT_FORM_SINCE - 1
+            ),
+            gradient_worker_client::connection::ProtoConnection::open(server.url()),
+        );
+        (server_side, conn.unwrap())
+    }
+
+    #[tokio::test]
+    async fn an_older_server_does_not_confirm_saved_entry_points() {
+        let (mut server, conn) = connect_to_older_server().await;
+        let (updater, reader) = make_updater("job-older-server".to_owned(), conn);
+        let pump = pump_replies(
+            reader,
+            updater.cache_waiters.clone(),
+            updater.known_derivation_waiters.clone(),
+        );
+
+        let (saved, ()) = tokio::join!(
+            updater
+                .wait_and_query_known_derivations(vec![("attr".into(), "/nix/store/d.drv".into())]),
+            answer_that_every_path_is_known(&mut server)
+        );
+
+        assert!(saved.is_err(), "{saved:?}");
+        pump.abort();
+    }
+
+    #[tokio::test]
+    async fn a_reconnect_to_an_older_server_during_the_question_confirms_no_saved_entry_points() {
+        let newer = MockProtoServer::bind().await;
+        let (mut newer_server, conn) = tokio::join!(
+            newer.accept(),
+            gradient_worker_client::connection::ProtoConnection::open(newer.url()),
+        );
+        let (updater, _reader) = make_updater("job-reconnect".to_owned(), conn.unwrap());
+        let (mut older_server, older_conn) = connect_to_older_server().await;
+        let (older_writer, older_reader, _flush) = older_conn.split();
+        let pump = pump_replies(
+            older_reader,
+            updater.cache_waiters.clone(),
+            updater.known_derivation_waiters.clone(),
+        );
+        let reconnect = async {
+            newer_server.recv().await.unwrap();
+            updater.writer.detach();
+            updater.writer.attach(older_writer).await.unwrap();
+            answer_that_every_path_is_known(&mut older_server).await;
+        };
+
+        let (saved, ()) = tokio::join!(
+            updater
+                .wait_and_query_known_derivations(vec![("attr".into(), "/nix/store/d.drv".into())]),
+            reconnect
+        );
+
+        assert!(saved.is_err(), "{saved:?}");
         pump.abort();
     }
 

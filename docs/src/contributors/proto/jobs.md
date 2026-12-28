@@ -76,7 +76,7 @@ Flake jobs fetch and evaluate a flake. The server can pick the steps at queue ti
 - **Waves:** Waves hold up to 256 of the most recently found derivations. Leaf derivations then come early in the walk and their builds can start mid-evaluation.
 - **Known Entry Points:** Workers ask about entry points and dependencies in the same `QueryKnownDerivations` message. Workers report a known entry point as a short record (since version 80) that includes `already_stored`, attributes, `.drv` path, license, executable name. Workers don't read or send the `.drv` file.
 - **Second Check:** Servers check every short record again before the save: recorded, complete and visible to the project. Records that fail the check stay out of the graph, without an error for the evaluation.
-- **Missing Entry Points:** The worker can wait for all acknowledgements at the end of the walk and ask for the short records that the server stored. This query is `QueryKnownDerivations` with `entry_point_attributes`. The worker can report unsaved entry points in full after that.
+- **Missing Entry Points:** The worker can wait for all acknowledgements at the end of the walk and ask for the short records that the server stored. This query is `QueryKnownDerivations` with `entry_point_attributes`. The worker can report unsaved entry points in full after that. A reconnect during the query can lead to a full report of all of them.
 
 ```mermaid
 sequenceDiagram
