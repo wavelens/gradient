@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
@@ -50,9 +50,37 @@ enum DownloadTransport {
     PresignedUrl,
 }
 
+struct JobArchiveDiskLimit {
+    archive_bytes_budget: Arc<Semaphore>,
+    archive_bytes_semaphore: Arc<Semaphore>,
+}
+
+impl JobArchiveDiskLimit {
+    fn new(limit: usize) -> Self {
+        Self {
+            archive_bytes_budget: Arc::new(Semaphore::new(limit)),
+            archive_bytes_semaphore: Arc::new(Semaphore::new(limit / 2)),
+        }
+    }
+
+    fn try_acquire_archive_permits(
+        &self,
+        bytes: u64,
+        has_missing_reference: bool,
+    ) -> Option<Vec<OwnedSemaphorePermit>> {
+        let bytes = u32::try_from(bytes).ok()?;
+        let take = |permits: &Arc<Semaphore>| Arc::clone(permits).try_acquire_many_owned(bytes);
+        let mut permits = vec![take(&self.archive_bytes_budget).ok()?];
+        if has_missing_reference {
+            permits.push(take(&self.archive_bytes_semaphore).ok()?);
+        }
+        Some(permits)
+    }
+}
+
 struct QueuedDownload {
     entry: CachedPath,
-    disk_space_permit: Option<OwnedSemaphorePermit>,
+    disk_space_permits: Vec<OwnedSemaphorePermit>,
 }
 
 struct DownloadedArchive {
@@ -61,7 +89,7 @@ struct DownloadedArchive {
     bytes: u64,
     transport: DownloadTransport,
     named_input_paths: Vec<String>,
-    disk_space_permit: Option<OwnedSemaphorePermit>,
+    disk_space_permits: Vec<OwnedSemaphorePermit>,
 }
 
 impl QueuedDownload {
@@ -76,7 +104,7 @@ impl QueuedDownload {
             entry: self.entry,
             body,
             transport,
-            disk_space_permit: self.disk_space_permit,
+            disk_space_permits: self.disk_space_permits,
         }
     }
 }
@@ -85,7 +113,7 @@ struct TransportWaitingDownloads {
     transport: DownloadTransport,
     max_concurrent_downloads: usize,
     running: usize,
-    queue: VecDeque<QueuedDownload>,
+    queue: BTreeMap<(bool, u64), QueuedDownload>,
 }
 
 impl TransportWaitingDownloads {
@@ -94,7 +122,7 @@ impl TransportWaitingDownloads {
             transport,
             max_concurrent_downloads,
             running: 0,
-            queue: VecDeque::new(),
+            queue: BTreeMap::new(),
         }
     }
 }
@@ -107,6 +135,7 @@ enum ImportContentSource<'a> {
 struct UnimportedStorePath<'a> {
     missing_paths: HashSet<String>,
     source: Option<ImportContentSource<'a>>,
+    queue_position: Option<(DownloadTransport, u64)>,
 }
 
 enum StepResult {
@@ -129,9 +158,10 @@ enum StepResult {
 }
 
 /// The lookup, download and import of one closure run in parallel. Import can't start until the
-/// archive download is complete and every reference of that path is in the local store. Only
-/// downloads that don't wait on an import for another path can start once the archives on disk
-/// exceed the limit.
+/// archive download is complete and every reference of that path is in the local store. All
+/// archives that wait for references share at most half the disk limit. That share is a total, not
+/// a limit for each archive. Archives that arrive ready for import download first and use the
+/// other half. The run can always reserve room for the imports that other archives wait for.
 pub(super) struct PrefetchRun<'a> {
     store: &'a LocalNixStore,
     updater: &'a JobUpdater,
@@ -149,7 +179,8 @@ pub(super) struct PrefetchRun<'a> {
     missing_paths: Vec<String>,
     lookup_running: bool,
     waiting_downloads_by_transport: [TransportWaitingDownloads; 3],
-    archive_byte_permits: Arc<Semaphore>,
+    queued_download_count: u64,
+    archive_byte_permits: JobArchiveDiskLimit,
     running_downloads: PhaseSpan,
     running_import_span: PhaseSpan,
     running: FuturesUnordered<BoxFuture<'a, Result<StepResult>>>,
@@ -187,7 +218,8 @@ impl<'a> PrefetchRun<'a> {
                     MAX_CONCURRENT_DOWNLOADS,
                 ),
             ],
-            archive_byte_permits: Arc::new(Semaphore::new(DOWNLOADED_ARCHIVE_BYTES_LIMIT)),
+            queued_download_count: 0,
+            archive_byte_permits: JobArchiveDiskLimit::new(DOWNLOADED_ARCHIVE_BYTES_LIMIT),
             running_downloads: PhaseSpan::new(&updater.timeline, JobPhase::NarFetch),
             running_import_span: PhaseSpan::new(&updater.timeline, JobPhase::NarImport),
             running: FuturesUnordered::new(),
@@ -277,6 +309,7 @@ impl<'a> PrefetchRun<'a> {
                 UnimportedStorePath {
                     missing_paths,
                     source: Some(ImportContentSource::DrvText(text)),
+                    queue_position: None,
                 },
             );
             self.move_path_to_ready(path);
@@ -307,6 +340,7 @@ impl<'a> PrefetchRun<'a> {
                 UnimportedStorePath {
                     missing_paths,
                     source: None,
+                    queue_position: None,
                 },
             );
             let small = entry
@@ -358,22 +392,38 @@ impl<'a> PrefetchRun<'a> {
     }
 
     fn move_path_to_ready(&mut self, path: String) {
-        let ready = self
+        let Some(state) = self
             .unimported_store_paths
             .get(&path)
-            .is_some_and(|state| state.missing_paths.is_empty() && state.source.is_some());
-        if ready {
+            .filter(|state| state.missing_paths.is_empty())
+        else {
+            return;
+        };
+        if state.source.is_some() {
             self.import_ready_paths.push_back(path);
+        } else if let Some((transport, number)) = state.queue_position {
+            let queue = &mut self.waiting_downloads_by_transport[transport as usize].queue;
+            if let Some(download) = queue.remove(&(true, number)) {
+                queue.insert((false, number), download);
+            }
         }
     }
 
     fn enqueue_cache_entry(&mut self, entry: CachedPath, transport: DownloadTransport) {
+        let number = self.queued_download_count;
+        self.queued_download_count += 1;
+        let mut has_missing_reference = false;
+        if let Some(state) = self.unimported_store_paths.get_mut(&entry.path) {
+            state.queue_position = Some((transport, number));
+            has_missing_reference = !state.missing_paths.is_empty();
+        }
+        let download = QueuedDownload {
+            entry,
+            disk_space_permits: Vec::new(),
+        };
         self.waiting_downloads_by_transport[transport as usize]
             .queue
-            .push_back(QueuedDownload {
-                entry,
-                disk_space_permit: None,
-            });
+            .insert((has_missing_reference, number), download);
     }
 
     fn start_missing_lookup(&mut self) {
@@ -422,7 +472,7 @@ impl<'a> PrefetchRun<'a> {
     }
 
     fn take_fitting_download(&mut self) -> Option<(DownloadTransport, Vec<QueuedDownload>)> {
-        let permits = &self.archive_byte_permits;
+        let limit = &self.archive_byte_permits;
         self.waiting_downloads_by_transport
             .iter_mut()
             .filter(|waiting| waiting.running < waiting.max_concurrent_downloads)
@@ -430,22 +480,20 @@ impl<'a> PrefetchRun<'a> {
                 let mut downloads = Vec::new();
                 let mut message_bytes = 0;
                 loop {
-                    let free = permits.available_permits() as u64;
-                    let position = waiting
-                        .queue
-                        .iter()
-                        .position(|download| compressed_archive_size(&download.entry) <= free);
-                    let Some(position) = position else { break };
-                    let entry = &waiting.queue[position].entry;
-                    let bytes = compressed_archive_size(entry);
-                    message_bytes += bytes + entry.path.len() as u64;
+                    let fitting = waiting.queue.iter().find_map(|(&position, download)| {
+                        let bytes = compressed_archive_size(&download.entry);
+                        let permits = limit.try_acquire_archive_permits(bytes, position.0)?;
+                        Some((position, bytes + download.entry.path.len() as u64, permits))
+                    });
+                    let Some((position, bytes, permits)) = fitting else {
+                        break;
+                    };
+                    message_bytes += bytes;
                     if !downloads.is_empty() && message_bytes > MAX_PROTO_BATCH_BYTES as u64 {
                         break;
                     }
-                    let mut download = waiting.queue.remove(position)?;
-                    download.disk_space_permit = Arc::clone(permits)
-                        .try_acquire_many_owned(u32::try_from(bytes).ok()?)
-                        .ok();
+                    let mut download = waiting.queue.remove(&position)?;
+                    download.disk_space_permits = permits;
                     downloads.push(download);
                     if waiting.transport != DownloadTransport::MultiArchiveWebSocket {
                         break;
@@ -456,26 +504,12 @@ impl<'a> PrefetchRun<'a> {
     }
 
     fn take_download_over_limit(&mut self) -> Option<(DownloadTransport, QueuedDownload)> {
-        let unimported = &self.unimported_store_paths;
-        let importable = |download: &QueuedDownload| {
-            unimported
-                .get(&download.entry.path)
-                .is_none_or(|path| path.missing_paths.is_empty())
-        };
-        let queues = &mut self.waiting_downloads_by_transport;
-        let (transport, position) = queues
-            .iter()
-            .enumerate()
-            .find_map(|(index, waiting)| {
-                let position = waiting.queue.iter().position(importable)?;
-                Some((index, position))
-            })
-            .or_else(|| {
-                let index = queues.iter().position(|w| !w.queue.is_empty())?;
-                Some((index, 0))
-            })?;
-        let waiting = &mut queues[transport];
-        Some((waiting.transport, waiting.queue.remove(position)?))
+        let (transport, first) = self
+            .waiting_downloads_by_transport
+            .iter_mut()
+            .filter_map(|waiting| Some((waiting.transport, waiting.queue.first_entry()?)))
+            .min_by_key(|(_, first)| first.key().0)?;
+        Some((transport, first.remove()))
     }
 
     fn start_download(&mut self, transport: DownloadTransport, downloads: Vec<QueuedDownload>) {
@@ -802,7 +836,7 @@ async fn import_content(
                     == DownloadTransport::MultiArchiveWebSocket)
                     .then_some(archive.entry);
             }
-            drop(archive.disk_space_permit);
+            drop(archive.disk_space_permits);
             imported
         }
     }
@@ -1443,7 +1477,7 @@ mod tests {
     ) -> Result<Prefetched> {
         let mut run = PrefetchRun::new(&fixture.store, &fixture.updater, "build", "inputs");
         run.archive_byte_permits =
-            Arc::new(Semaphore::new(usize::try_from(archive_byte_limit).unwrap()));
+            JobArchiveDiskLimit::new(usize::try_from(archive_byte_limit).unwrap());
         let input = RunInput {
             cached_entries: entries,
             ..RunInput::default()
@@ -1464,12 +1498,90 @@ mod tests {
         server.hold_second_half_until_released(&leaf);
         let fixture = start(ONLY_SINGLE_NARS, Vec::new()).await;
 
-        let mut fetch = Box::pin(run_with_byte_limit(&fixture, entries, 3 * size));
+        let mut fetch = Box::pin(run_with_byte_limit(&fixture, entries, 4 * size));
         drive_until(&mut fetch, tokio::time::sleep(Duration::from_millis(300))).await;
         assert_eq!(server.store_requested_paths().len(), 3);
         server.release_archive(&leaf);
 
         assert_eq!(fetch.await.unwrap().paths, 5);
+    }
+
+    #[tokio::test]
+    async fn archives_download_in_parallel_when_dependents_listed_first() {
+        for (leaves_are_listed, leaves_at_once, tops_at_once) in [(true, 6, 0), (false, 3, 3)] {
+            let server = ArchiveServer::start().await;
+            let leaves = ["a", "b", "c", "d", "f", "g", "h", "i"].map(|name| store_path('1', name));
+            let tops = ["p", "q", "r", "s", "v", "w"].map(|name| store_path('2', name));
+            let references: Vec<&str> = leaves.iter().map(String::as_str).collect();
+            let mut entries: Vec<CachedPath> = tops
+                .iter()
+                .map(|path| archive(&server, path, &references))
+                .collect();
+            let size = entries[0].file_size.unwrap();
+            let leaf_entries = leaves.iter().map(|path| archive(&server, path, &[]));
+            let mut looked_up = Vec::new();
+            if leaves_are_listed {
+                entries.extend(leaf_entries);
+            } else {
+                looked_up.extend(leaf_entries.map(|entry| (entry, Vec::new())));
+            }
+            for leaf in &leaves {
+                server.hold_second_half_until_released(leaf);
+            }
+            let fixture = start(ONLY_SINGLE_NARS, looked_up).await;
+
+            let mut fetch = Box::pin(run_with_byte_limit(&fixture, entries, 6 * size));
+            drive_until(
+                &mut fetch,
+                wait_for_condition("six archives are on disk", || {
+                    fixture.list_downloaded_archive_files().len() >= 6
+                }),
+            )
+            .await;
+            drive_until(&mut fetch, tokio::time::sleep(Duration::from_millis(50))).await;
+            let requested = server.store_requested_paths();
+            let count = |paths: &[String]| paths.iter().filter(|p| requested.contains(p)).count();
+            assert_eq!(
+                (count(&leaves), count(&tops)),
+                (leaves_at_once, tops_at_once)
+            );
+            for leaf in &leaves {
+                server.release_archive(leaf);
+            }
+            assert_eq!(fetch.await.unwrap().paths, 14);
+        }
+    }
+
+    #[tokio::test]
+    async fn cycle_filling_disk_still_imports_other_paths() {
+        let server = ArchiveServer::start().await;
+        let cycle = ["a", "b", "c", "d"].map(|name| store_path('1', name));
+        let leaves = ["p", "q"].map(|name| store_path('2', name));
+        let unlisted = store_path('3', "unlisted");
+        let (unlisted_entry, unlisted_nar) = make_nar_with_cache_metadata(&unlisted, SMALL);
+        let mut entries: Vec<CachedPath> = cycle
+            .iter()
+            .zip(cycle.iter().cycle().skip(1))
+            .map(|(path, next)| archive(&server, path, &[next]))
+            .collect();
+        entries.push(archive(&server, &leaves[0], &[&unlisted]));
+        entries.push(archive(&server, &leaves[1], &[]));
+        let size = entries[0].file_size.unwrap();
+        for limit in [4 * size, size, 1] {
+            let fixture = start(
+                ONLY_SINGLE_NARS,
+                vec![(unlisted_entry.clone(), unlisted_nar.clone())],
+            )
+            .await;
+            let fetched = tokio::time::timeout(
+                Duration::from_secs(5),
+                run_with_byte_limit(&fixture, entries.clone(), limit),
+            )
+            .await
+            .expect("the run ends")
+            .unwrap();
+            assert_eq!(fetched.paths, 3, "limit {limit}");
+        }
     }
 
     #[tokio::test]
@@ -1502,7 +1614,7 @@ mod tests {
             .iter()
             .map(|(entry, _)| QueuedDownload {
                 entry: entry.clone(),
-                disk_space_permit: None,
+                disk_space_permits: Vec::new(),
             })
             .collect();
         let fixture = start(JOB_LIMITS_SINCE, nars.to_vec()).await;

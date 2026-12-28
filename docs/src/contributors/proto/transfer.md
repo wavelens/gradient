@@ -69,7 +69,7 @@ Before any build work starts, workers fetch all inputs that the local store does
 6. Import a NAR into the Nix store as soon as its download is complete and all its references are in the store. Other downloads continue in the meantime.
 
 - Lookups, downloads and imports of one job overlap. One job can import up to 8 NARs at the same time.
-- The staged NARs for one job can take up 2 GiB on disk in total. NARs larger than the remaining space under this limit wait. A NAR larger than the entire limit can start when no other download or import for that job is active, and only then.
+- The staged NARs for one job can take up 2 GiB on disk in total. NARs with a reference still missing from the store can use half of that. NARs that can be imported on arrival download first. NARs larger than the remaining space under this limit wait. A NAR larger than the entire limit can start when no other download or import for that job is active, and only then.
 - Presigned downloads, `NarPush` streams, and NARs in `NarBatch` responses all stage the compressed NAR under `<baseDir>/nar-partial`.
 - Jobs on the same worker share transfers for presigned paths and streamed paths. Later jobs read the same staged file. The NARs in a `NarBatch` response stay outside this sharing. Each job can request its own batch.
 - The staged file disappears with its last job, including failed or aborted jobs.
