@@ -97,6 +97,8 @@ describe('ClosureGraphComponent - view selection', () => {
 });
 
 describe('ClosureGraphComponent - diagram', () => {
+  beforeAll(() => import('d3-sankey'), 60_000);
+
   it('Draw the closure of one package at its own size and count it in singular form.', async () => {
     const { fixture } = setup('build', undefined, {
       ...emptyGraph, roots: ['ok'], total_size_bytes: 120, node_count: 1,
