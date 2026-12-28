@@ -1008,37 +1008,14 @@ mod tests {
         let permit = rx.recv().await.unwrap().permit;
 
         let dir = tempfile::TempDir::new().unwrap();
-        let partials = gradient_storage::PartialStore::new(dir.path()).unwrap();
-        let mut writer = partials.open_writer("peer/c", "c", 0, 0).await.unwrap();
-        let (compressed, mut metadata) =
-            build_upload_metadata_with_matching_nar_hash_and_size(b"abc");
-        if let UploadMetadata::Nar(nar_upload_metadata) = &mut metadata {
-            nar_upload_metadata.file_size += 96;
-        }
-        writer.append(0, &compressed).await.unwrap();
-        let mut commit = std::pin::pin!(run(Commit {
-            writer: ProtoWriter::spy(std::time::Duration::from_secs(5)).0,
-            scheduler: Arc::new(Scheduler::new(Arc::clone(&state))),
-            handles: SessionHandles::from_state(&state),
-            peer_id: "w1".into(),
-            request_id: 1,
-            project: ProjectId::nil(),
-            dispatched_job: None,
-            fork_evaluation_id: None,
-            active: ActiveJobs::default(),
-            job_id: "build:1".into(),
-            key: ObjectKey::Nar("c".repeat(32)),
-            segment_cache: None,
-            object: CommittedUpload::Nar {
-                store_path: format!("/nix/store/{}-p", "c".repeat(32)),
-                deriver_decision: Ok(test_build_job_output_deriver_decision()),
-            },
-            transfer: Transfer::Passthrough(Box::new(writer)),
-            metadata,
-            server_granted_upload_size_bytes: 3,
+        let sent = ProtoWriter::spy(std::time::Duration::from_secs(5)).0;
+        let mut commit = std::pin::pin!(run(build_commit_with_wrong_file_size(
+            &state,
+            dir.path(),
             permit,
-            output_byte_reservation: None,
-        }));
+            sent
+        )
+        .await));
 
         tokio::select! {
             () = &mut commit => panic!("the commit must wait for the running verification"),
@@ -1051,24 +1028,64 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_passed_through_nar_with_the_wrong_size_is_rejected_and_frees_its_permit() {
+    async fn the_commit_waits_for_its_check_and_keeps_the_byte_budget_until_it_ends() {
         let state = test_state(empty_db());
-        let (_session, permit) = granted_permit(&state).await;
-        let dir = tempfile::TempDir::new().unwrap();
-        let partials = gradient_storage::PartialStore::new(dir.path()).unwrap();
-        let mut writer = partials.open_writer("peer/c", "c", 0, 0).await.unwrap();
+        for commit_finishes in [true, false] {
+            let admission = gradient_storage::admission::UploadAdmission::new(
+                gradient_storage::admission::Limits {
+                    concurrency: 1,
+                    bytes: 10,
+                },
+            );
+            let (session, mut rx) = admission.open_session("test");
+            session.request(0, ObjectKey::Nar("a".repeat(32)), 4, false);
+            session.request(1, ObjectKey::Nar("c".repeat(32)), 3, false);
+            let first = rx.recv().await.unwrap().permit;
+            let verifying = first.release_slot_acquire_verify_permit().await;
+            let permit = rx.recv().await.unwrap().permit;
+            let dir = tempfile::TempDir::new().unwrap();
+            let sent = ProtoWriter::spy(std::time::Duration::from_secs(5)).0;
+            let mut commit = Box::pin(run(build_commit_with_wrong_file_size(
+                &state,
+                dir.path(),
+                permit,
+                sent,
+            )
+            .await));
+            assert!(futures::poll!(&mut commit).is_pending());
+
+            session.cancel(1);
+            assert_eq!(admission.bytes_in_flight(), 7, "after a late cancel");
+            drop(session);
+            assert_eq!(admission.bytes_in_flight(), 7, "after a disconnect");
+            if commit_finishes {
+                drop(verifying);
+                commit.await;
+            } else {
+                drop(commit);
+            }
+            assert_eq!(admission.bytes_in_flight(), 4);
+        }
+    }
+
+    async fn build_commit_with_wrong_file_size(
+        state: &Arc<ServerState>,
+        dir: &std::path::Path,
+        permit: UploadPermit,
+        writer: ProtoWriter,
+    ) -> Commit {
+        let partials = gradient_storage::PartialStore::new(dir).unwrap();
+        let mut partial = partials.open_writer("peer/c", "c", 0, 0).await.unwrap();
         let (compressed, mut metadata) =
             build_upload_metadata_with_matching_nar_hash_and_size(b"abc");
         if let UploadMetadata::Nar(nar_upload_metadata) = &mut metadata {
             nar_upload_metadata.file_size += 96;
         }
-        writer.append(0, &compressed).await.unwrap();
-        let (writer_out, mut sent) = ProtoWriter::spy(std::time::Duration::from_secs(5));
-
-        run(Commit {
-            writer: writer_out,
-            scheduler: Arc::new(Scheduler::new(Arc::clone(&state))),
-            handles: SessionHandles::from_state(&state),
+        partial.append(0, &compressed).await.unwrap();
+        Commit {
+            writer,
+            scheduler: Arc::new(Scheduler::new(Arc::clone(state))),
+            handles: SessionHandles::from_state(state),
             peer_id: "w1".into(),
             request_id: 1,
             project: ProjectId::nil(),
@@ -1082,13 +1099,22 @@ mod tests {
                 store_path: format!("/nix/store/{}-p", "c".repeat(32)),
                 deriver_decision: Ok(test_build_job_output_deriver_decision()),
             },
-            transfer: Transfer::Passthrough(Box::new(writer)),
+            transfer: Transfer::Passthrough(Box::new(partial)),
             metadata,
             server_granted_upload_size_bytes: 3,
             permit,
             output_byte_reservation: None,
-        })
-        .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_passed_through_nar_with_the_wrong_size_is_rejected_and_frees_its_permit() {
+        let state = test_state(empty_db());
+        let (_session, permit) = granted_permit(&state).await;
+        let dir = tempfile::TempDir::new().unwrap();
+        let (writer_out, mut sent) = ProtoWriter::spy(std::time::Duration::from_secs(5));
+
+        run(build_commit_with_wrong_file_size(&state, dir.path(), permit, writer_out).await).await;
 
         let msg = gradient_wire::codec::from_bytes::<ServerMessage>(
             sent.try_recv().unwrap(),

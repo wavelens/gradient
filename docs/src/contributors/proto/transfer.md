@@ -36,7 +36,7 @@ sequenceDiagram
     - Small uploads of at most 1 MiB of NAR (`SMALL_UPLOAD_BYTES`) get a window of their own, `SMALL_UPLOADS_IN_FLIGHT` (128).
     - Each `EvalResult` batch of an evaluation must wait for the push of its own `.drv` files, so a small upload cost two round trips.
     - Small uploads go ahead of larger ones within their session. Sessions with a waiting small upload get served first.
-    - Large worker uploads give their slot back as soon as all bytes arrived. The bytes stay counted until the object landed in storage. At most `upload.concurrency` received uploads can go through the check at once.
+    - Large worker uploads return their slot as soon as all bytes arrive. Their bytes stay counted until full storage of the object or until upload failure. Worker cancellations and disconnects don't give bytes back early. At most `upload.concurrency` received uploads can pass the check at the same time. The server can allow up to 4 times `upload.concurrency` large uploads, including uploads that wait for the check.
     - Requests for a path coalesce across workers, REST and SSH. Followers get `Skip` once the graph recorded the first upload.
     - After a failed first upload, followers take over the path.
 - **Worker Side:** `worker.nar.maxConcurrentUploads` (16) slots for large uploads and 128 for small ones.

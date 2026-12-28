@@ -8,6 +8,8 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 use gradient_wire::messages::SMALL_UPLOADS_IN_FLIGHT;
 
+const LARGE_UPLOADS_IN_FLIGHT_FACTOR: usize = 4;
+
 pub type SessionId = u64;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -117,9 +119,6 @@ impl AdmissionCore {
     }
 
     pub fn cancel(&mut self, session: SessionId, id: u64) -> Vec<Request> {
-        if self.granted.contains_key(&(session, id)) {
-            return self.release_budget(session, id);
-        }
         if let Some(queue) = self.queues.get_mut(&session) {
             queue.retain(|r| r.id != id);
         }
@@ -135,15 +134,6 @@ impl AdmissionCore {
         self.ring.retain(|s| *s != session);
         for followers in self.followers.values_mut() {
             followers.retain(|r| r.session != session);
-        }
-        let held: Vec<u64> = self
-            .granted
-            .keys()
-            .filter(|(s, _)| *s == session)
-            .map(|(_, id)| *id)
-            .collect();
-        for id in held {
-            self.return_budget(session, id);
         }
         self.pump()
     }
@@ -243,6 +233,7 @@ impl AdmissionCore {
         };
         granted == 0
             || (transferring < window
+                && granted < window.saturating_mul(LARGE_UPLOADS_IN_FLIGHT_FACTOR)
                 && self.bytes_in_flight + u128::from(request.size) <= u128::from(self.limits.bytes))
     }
 
@@ -497,25 +488,44 @@ mod tests {
     }
 
     #[test]
-    fn cancelling_a_granted_request_frees_its_permit() {
+    fn cancelling_a_granted_request_keeps_budget_slot_and_object_until_permit_dropped() {
         let mut c = core(1, 10 * GIB);
         c.enqueue(req(1, 1, "a", 1));
-        c.enqueue(req(2, 1, "b", 1));
-        assert_eq!(granted(&c.cancel(1, 1)), vec![(2, 1)]);
+        c.enqueue(req(2, 1, "a", 1));
+        c.enqueue(req(2, 2, "b", 1));
+        assert!(c.cancel(1, 1).is_empty());
+        assert_eq!((c.in_flight(), c.bytes_in_flight()), (1, 1));
+        assert_eq!(granted(&c.release(1, 1)), vec![(2, 1)]);
+        assert_eq!(granted(&c.release(2, 1)), vec![(2, 2)]);
     }
 
     #[test]
-    fn removing_a_session_returns_its_budget_and_its_permits_keep_their_objects() {
+    fn large_uploads_waiting_for_check_are_limited_to_four() {
+        let mut c = core(1, 10 * GIB);
+        for id in 0..4 {
+            assert_eq!(
+                granted(&c.enqueue(req(1, id, &id.to_string(), 1))),
+                vec![(1, id)]
+            );
+            assert!(c.release_transfer_slot(1, id).is_empty());
+        }
+        assert!(c.enqueue(req(1, 4, "4", 1)).is_empty());
+        assert_eq!(granted(&c.enqueue(small_req(2, 1, "small"))), vec![(2, 1)]);
+        assert_eq!(granted(&c.release_budget(1, 2)), vec![(1, 4)]);
+    }
+
+    #[test]
+    fn removing_session_drops_queued_requests_and_keeps_granted_uploads_until_released() {
         let mut c = core(2, 10 * GIB);
         c.enqueue(req(1, 1, "a", 1));
         c.enqueue(req(1, 2, "b", 1));
         c.enqueue(req(1, 3, "c", 1));
         c.enqueue(req(2, 1, "d", 1));
         c.enqueue(req(2, 2, "a", 1));
-        let decisions = c.remove_session(1);
-        assert_eq!(granted(&decisions), vec![(2, 1)]);
+        assert!(c.remove_session(1).is_empty());
         assert_eq!(c.queued(1), 0);
-        assert_eq!(c.in_flight(), 1);
+        assert_eq!((c.in_flight(), c.bytes_in_flight()), (2, 2));
+        assert_eq!(granted(&c.release(1, 2)), vec![(2, 1)]);
         assert_eq!(granted(&c.release(1, 1)), vec![(2, 2)]);
     }
 
@@ -555,16 +565,6 @@ mod tests {
         c.enqueue(req(1, 1, "a", 1));
         c.enqueue(req(2, 1, "big", 20 * GIB));
         assert!(c.release_transfer_slot(1, 1).is_empty());
-        assert_eq!(granted(&c.release(1, 1)), vec![(2, 1)]);
-    }
-
-    #[test]
-    fn a_cancelled_leader_keeps_its_object_until_its_permit_settles() {
-        let mut c = core(16, 10 * GIB);
-        c.enqueue(req(1, 1, "a", 1));
-        c.enqueue(req(2, 1, "a", 1));
-        assert!(c.cancel(1, 1).is_empty());
-        assert_eq!(c.in_flight(), 0);
         assert_eq!(granted(&c.release(1, 1)), vec![(2, 1)]);
     }
 }

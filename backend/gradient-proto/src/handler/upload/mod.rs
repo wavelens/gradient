@@ -1394,6 +1394,8 @@ mod tests {
             metrics: None,
         };
         ctx.handle(failed, uploads).await;
+        ctx.admit_upload_and_wait(admitted.recv().await.unwrap(), uploads)
+            .await;
 
         assert_eq!(state.memory.upload_admission.in_flight(), 0);
         assert!(uploads.table.is_empty());
@@ -1420,6 +1422,8 @@ mod tests {
             job_limit_exceeded: false,
         };
         ctx.handle(refused, uploads).await;
+        ctx.admit_upload_and_wait(admitted.recv().await.unwrap(), uploads)
+            .await;
 
         assert_eq!(state.memory.upload_admission.in_flight(), 0);
         assert!(uploads.table.is_empty());

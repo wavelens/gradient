@@ -412,7 +412,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_dropped_session_returns_its_permits_and_grants_the_next_worker() {
+    async fn dropped_session_releases_permit_for_next_worker() {
         let admission = admission(1);
         let (first, mut first_rx) = admission.open_session("test");
         let (second, mut second_rx) = admission.open_session("test");
@@ -420,21 +420,40 @@ mod tests {
         second.request(1, nar("b"), 1, false);
         let Admitted { permit, .. } = next(&mut first_rx).await;
         drop(first);
-        let Admitted {
-            id: 1,
-            permit: held,
-            ..
-        } = next(&mut second_rx).await
-        else {
-            panic!("the second worker is granted");
-        };
+        assert!(idle(&mut second_rx), "the permit still holds the slot");
         drop(permit);
-        assert_eq!(
-            admission.in_flight(),
-            1,
-            "a stale permit of a gone session frees nothing twice"
-        );
-        drop(held);
+        let _held = next(&mut second_rx).await;
+        assert_eq!(admission.in_flight(), 1);
+    }
+
+    #[tokio::test]
+    async fn waiting_uploads_keep_byte_budget_across_reconnects_until_permits_drop() {
+        let admission = UploadAdmission::new(Limits {
+            concurrency: 10,
+            bytes: 10,
+        });
+        let _verifying = admission.verification_slots.acquire_many(10).await;
+        let mut waiting = Vec::new();
+        for worker_session in 0..5 {
+            let (session, mut rx) = admission.open_session("test");
+            for id in 0..10 {
+                let object = nar(&format!("{worker_session}-{id}"));
+                session.request(id, object, 1, id % 2 == 0);
+            }
+            while let Ok(Admitted { permit, .. }) = rx.try_recv() {
+                let mut received = Box::pin(async move {
+                    let _slot = permit.release_slot_acquire_verify_permit().await;
+                    std::future::pending::<()>().await;
+                });
+                assert!(futures::poll!(&mut received).is_pending());
+                waiting.push(received);
+            }
+            drop(session);
+        }
+
+        assert_eq!((waiting.len(), admission.bytes_in_flight()), (10, 10));
+        drop(waiting);
+        assert_eq!((admission.in_flight(), admission.bytes_in_flight()), (0, 0));
     }
 
     #[tokio::test]
