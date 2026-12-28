@@ -87,7 +87,8 @@
         "test": {
           "builder": "@angular/build:unit-test",
           "options": {
-            "include": ["**/*.spec.ts", "../packages/ui/src/**/*.spec.ts"]
+            "include": ["**/*.spec.ts", "../packages/ui/src/**/*.spec.ts"],
+            "runnerConfig": true
           }
         }
       }
