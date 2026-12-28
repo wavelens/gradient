@@ -647,7 +647,7 @@ where
 {
     let mut evaluations = Vec::new();
     loop {
-        let adopted = crate::graph::reachability::adopt_below_named(db, gained).await?;
+        let adopted = crate::graph::reachability::adopt_unnamed_below(db, gained).await?;
         if adopted.pairs.is_empty() {
             break;
         }

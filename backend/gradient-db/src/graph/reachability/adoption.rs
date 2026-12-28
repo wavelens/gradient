@@ -101,26 +101,31 @@ static ADOPT_LIVE: LazyLock<String> = LazyLock::new(|| {
 static ADOPT_EVAL: LazyLock<String> =
     LazyLock::new(|| adopt_below_seed_sql(&named_open("bj.evaluation = $1"), None));
 
-fn below_named_parents(parent_build_is_wanted: bool) -> String {
+fn open_parent_needs_build_sql(parent_build_is_wanted: bool) -> String {
     format!(
-        "SELECT parent.evaluation, db.derivation, ({builder}) \
+        "SELECT naming.evaluation, db.derivation, ({builder}) \
          FROM unnest($1::uuid[]) AS g(derivation) \
          JOIN derivation_build db ON db.derivation = g.derivation \
          JOIN derivation w ON w.id = db.derivation \
-         CROSS JOIN LATERAL (SELECT e.derivation AS parent FROM derivation_dependency e \
-                             WHERE e.dependency = db.derivation \
-                             UNION SELECT rr.derivation FROM ({referencing}) rr) e \
-         CROSS JOIN LATERAL (SELECT pj.evaluation FROM derivation_build p \
-                             JOIN derivation pw ON pw.id = p.derivation \
-                             JOIN build_job pj ON pj.derivation = p.derivation \
-                             JOIN evaluation ev ON ev.id = pj.evaluation \
-                             WHERE p.derivation = e.parent{wanted} AND {parent_open} \
-                               AND ((({parent_builder}) AND EXISTS (SELECT 1 FROM derivation_dependency b \
-                                      WHERE (b.derivation, b.dependency) = (p.derivation, db.derivation))) \
-                                    OR EXISTS (SELECT 1 FROM ({runtime_needed}) rt \
-                                               WHERE rt.dependency = db.derivation)) \
-                               AND ev.status IN ({live}) OFFSET 0) parent \
+         CROSS JOIN LATERAL (SELECT ARRAY(SELECT ev.id \
+             FROM unnest(ARRAY(SELECT id FROM evaluation WHERE status IN ({live}))) ev(id) \
+             WHERE NOT {named}) AS evaluations OFFSET 0) unnamed_by \
+         CROSS JOIN LATERAL (SELECT ARRAY(SELECT e.parent \
+             FROM (SELECT dd.derivation AS parent, true AS is_build_input FROM derivation_dependency dd \
+                   WHERE dd.dependency = db.derivation \
+                   UNION ALL SELECT rr.derivation, false FROM ({referencing}) rr) e \
+             CROSS JOIN LATERAL (SELECT 1 FROM derivation_build p \
+                 JOIN derivation pw ON pw.id = p.derivation \
+                 WHERE p.derivation = e.parent{wanted} AND {parent_open} \
+                   AND ((e.is_build_input AND {parent_builder}) \
+                        OR EXISTS (SELECT 1 FROM ({runtime_needed}) rt \
+                                   WHERE rt.dependency = db.derivation OFFSET 0)) OFFSET 0) needing \
+             WHERE cardinality(unnamed_by.evaluations) > 0) AS parents OFFSET 0) needed_by \
+         CROSS JOIN LATERAL (SELECT ev.id AS evaluation FROM unnest(unnamed_by.evaluations) ev(id) \
+             WHERE EXISTS (SELECT 1 FROM build_job pj WHERE pj.evaluation = ev.id \
+                             AND pj.derivation = ANY(needed_by.parents) OFFSET 0)) naming \
          WHERE {open}",
+        named = evaluation_names_derivation("ev.id", "db.derivation"),
         referencing = select_referencing_derivations("db.derivation"),
         runtime_needed = select_runtime_needed_derivations("p.derivation"),
         builder = builder_predicate("db", "w"),
@@ -136,11 +141,8 @@ fn below_named_parents(parent_build_is_wanted: bool) -> String {
     )
 }
 
-static ADOPT_BELOW_NAMED: LazyLock<String> =
-    LazyLock::new(|| adopt_sql(&below_named_parents(true)));
-
 static INSERT_BUILD_JOBS_BELOW_LIVE_NAMED_PARENTS_IGNORING_WANTED_SQL: LazyLock<String> =
-    LazyLock::new(|| adopt_sql(&below_named_parents(false)));
+    LazyLock::new(|| adopt_sql(&open_parent_needs_build_sql(false)));
 
 static ADOPT_UNNAMED_BELOW: LazyLock<String> = LazyLock::new(|| {
     let named_roots = named_open(&format!(
@@ -148,21 +150,8 @@ static ADOPT_UNNAMED_BELOW: LazyLock<String> = LazyLock::new(|| {
          WHERE ev.id = bj.evaluation AND ev.status IN ({live}))",
         live = crate::sql::status::eval_in(&EvaluationStatus::ACTIVE),
     ));
-    let unnamed_below_named_parents = format!(
-        "SELECT b.evaluation, b.derivation, b.builder \
-         FROM ({below}) b(evaluation, derivation, builder) WHERE NOT {named}",
-        below = below_named_parents(true),
-        named = evaluation_names_derivation("b.evaluation", "b.derivation"),
-    );
-    adopt_below_seed_sql(&named_roots, Some(&unnamed_below_named_parents))
+    adopt_below_seed_sql(&named_roots, Some(&open_parent_needs_build_sql(true)))
 });
-
-crate::sql_lazy! {
-    ADOPT_BELOW_NAMED_QUERY = || ADOPT_BELOW_NAMED.as_str(),
-        params = [DerivationIds(64)],
-        tier = Walk,
-        flags = [Walk];
-}
 
 crate::sql_lazy! {
     INSERT_BUILD_JOBS_BELOW_LIVE_NAMED_PARENTS_IGNORING_WANTED_QUERY =
@@ -316,20 +305,6 @@ where
     .await
 }
 
-pub async fn adopt_below_named<C>(db: &C, derivations: &[DerivationId]) -> Result<Adopted, DbErr>
-where
-    C: ConnectionTrait
-        + TransactionTrait<Transaction = DatabaseTransaction>
-        + crate::HasOpenTransaction,
-{
-    if derivations.is_empty() {
-        return Ok(Adopted::default());
-    }
-
-    let ids: Vec<uuid::Uuid> = derivations.iter().map(|d| d.into_inner()).collect();
-    adopt(db, &ADOPT_BELOW_NAMED_QUERY, [ids.into()]).await
-}
-
 pub async fn adopt_unnamed_below_for_live_evaluations<C>(
     db: &C,
     derivations: &[DerivationId],
@@ -394,6 +369,7 @@ where
 mod tests {
     use super::*;
     use gradient_entity::build::BuildStatus;
+    use sea_orm::EntityTrait as _;
 
     fn path(key: &str) -> String {
         format!("/nix/store/{}-adopt.drv", key.repeat(32))
@@ -609,7 +585,7 @@ mod tests {
             db.id_of(&path(root_below_wanted)).await,
         ];
 
-        let below_wanted_parents = adopt_below_named(&connection, &below_both).await.unwrap();
+        let below_wanted_parents = adopt_unnamed_below(&connection, &below_both).await.unwrap();
         let ignoring_wanted = adopt_unnamed_below_for_live_evaluations(&connection, &below_both)
             .await
             .unwrap();
@@ -637,6 +613,99 @@ mod tests {
             results,
             (expected_wanted, expected_ignoring, expected_roots)
         );
+    }
+
+    fn table_rows_read(node: &serde_json::Value, table: &str) -> f64 {
+        let number = |key: &str| node[key].as_f64().unwrap_or_default();
+        let own = if node["Relation Name"] == table {
+            number("Actual Loops")
+                * (number("Actual Rows")
+                    + number("Rows Removed by Filter")
+                    + number("Rows Removed by Index Recheck"))
+        } else {
+            0.0
+        };
+        let below = node["Plans"].as_array().into_iter().flatten();
+
+        own + below
+            .map(|child| table_rows_read(child, table))
+            .sum::<f64>()
+    }
+
+    #[tokio::test]
+    async fn parent_search_reads_each_dependency_a_few_times_when_many_builds_share_one_dependency()
+    {
+        const DERIVATION_COUNT: usize = 400;
+        let (root, evaluation) = ("1", EvaluationId::now_v7());
+        let db = gradient_fixtures::shape::shape()
+            .evaluation(evaluation)
+            .evaluation_status(EvaluationStatus::Building)
+            .derivation(&path(root))
+            .inputs_recorded()
+            .probed()
+            .job()
+            .into_database()
+            .await;
+        db.execute(&format!(
+            "UPDATE derivation_build SET wanted = true; \
+             CREATE TABLE numbered AS \
+             SELECT g AS number, uuidv7() AS id FROM generate_series(1, {DERIVATION_COUNT}) g; \
+             INSERT INTO derivation SELECT (jsonb_populate_record(d, jsonb_build_object( \
+                 'id', n.id, 'hash', lpad(n.number::text, 32, '0')))).* \
+             FROM derivation d, numbered n WHERE d.hash = '{root_hash}'; \
+             INSERT INTO derivation_build SELECT (jsonb_populate_record(b, jsonb_build_object( \
+                 'id', uuidv7(), 'derivation', n.id))).* \
+             FROM derivation_build b JOIN derivation d ON d.id = b.derivation, numbered n \
+             WHERE d.hash = '{root_hash}'; \
+             INSERT INTO build_job SELECT (jsonb_populate_record(j, jsonb_build_object( \
+                 'id', uuidv7(), 'derivation', b.derivation, 'derivation_build', b.id))).* \
+             FROM build_job j, derivation_build b JOIN numbered n ON n.id = b.derivation; \
+             INSERT INTO derivation_dependency (derivation, dependency) \
+             SELECT parent.id, child.id FROM numbered parent \
+             JOIN numbered child ON child.number = parent.number + 1 \
+               OR (child.number = {DERIVATION_COUNT} AND parent.number < child.number); \
+             ANALYZE derivation, derivation_build, derivation_dependency, build_job, evaluation",
+            root_hash = root.repeat(32),
+        ))
+        .await;
+        let connection = db.connection();
+        let ids: Vec<uuid::Uuid> = EDerivation::find()
+            .all(&connection)
+            .await
+            .unwrap()
+            .iter()
+            .map(|d| d.id.into_inner())
+            .collect();
+        let dependency_count = db
+            .rows::<gradient_entity::derivation_dependency::Entity>()
+            .await
+            .len();
+
+        for query in [
+            &ADOPT_UNNAMED_BELOW_QUERY,
+            &INSERT_BUILD_JOBS_BELOW_LIVE_NAMED_PARENTS_IGNORING_WANTED_QUERY,
+        ] {
+            let walk = crate::graph::walks::begin_walk(&connection, query)
+                .await
+                .unwrap();
+            let explain = format!("EXPLAIN (ANALYZE, FORMAT JSON) {}", query.text());
+            let plan: serde_json::Value = walk
+                .query_one_raw(query.bind_built(explain, [ids.clone().into()]))
+                .await
+                .unwrap()
+                .unwrap()
+                .try_get("", "QUERY PLAN")
+                .unwrap();
+            walk.commit().await.unwrap();
+
+            let read = table_rows_read(&plan[0]["Plan"], "derivation_dependency");
+            assert!(
+                read <= (4 * dependency_count) as f64,
+                "{} read {read} dependency rows of {dependency_count}: {plan}",
+                query.name
+            );
+        }
+        db.finish().await;
     }
 
     #[tokio::test]
