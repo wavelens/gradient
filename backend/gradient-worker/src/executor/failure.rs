@@ -247,19 +247,21 @@ pub(super) fn classify_substitute_failure(build_id: &str, e: anyhow::Error) -> B
     if e.chain()
         .any(|c| c.is::<SubstituteNotOnUpstream>() || c.is::<DestinationUrlRejectedError>())
     {
-        tracing::warn!(%build_id, error = %e, "substitute: output on no upstream; SubstituteUnavailable");
+        tracing::warn!(%build_id, error = format!("{e:#}"), "substitute: output on no upstream; SubstituteUnavailable");
         BuildError::substitute_unavailable(e)
     } else if e.chain().any(|c| c.is::<UpstreamNarInfoMissingNarHash>()) {
-        tracing::warn!(%build_id, error = %e, "substitute: upstream response has no NAR hash -> SubstituteUnavailable");
+        tracing::warn!(%build_id, error = format!("{e:#}"), "substitute: upstream response has no NAR hash -> SubstituteUnavailable");
         BuildError::substitute_unavailable(e)
     } else if let Some(mi) = e.chain().find_map(|c| c.downcast_ref::<MissingInputs>()) {
-        tracing::warn!(%build_id, error = %e, "substitute: advertised NAR object missing; InputsUnavailable");
+        tracing::warn!(%build_id, error = format!("{e:#}"), "substitute: advertised NAR object missing; InputsUnavailable");
         BuildError::inputs_unavailable(mi.0.clone(), e)
-    } else if let Some(NarSizeOrHashMismatch(expected)) = e.chain().find_map(|c| c.downcast_ref()) {
-        tracing::warn!(%build_id, error = %e, "substitute: NAR does not match its nar_hash or nar_size (InputsUnavailable)");
+    } else if let Some(NarSizeOrHashMismatch { expected, .. }) =
+        e.chain().find_map(|c| c.downcast_ref())
+    {
+        tracing::warn!(%build_id, error = format!("{e:#}"), "substitute: NAR does not match its nar_hash or nar_size (InputsUnavailable)");
         BuildError::inputs_unavailable(vec![expected.store_path.clone()], e)
     } else {
-        tracing::warn!(%build_id, error = %e, "substitute failed transiently; retrying without escalating");
+        tracing::warn!(%build_id, error = format!("{e:#}"), "substitute failed transiently; retrying without escalating");
         BuildError::transient(e)
     }
 }
@@ -670,11 +672,15 @@ mod tests {
         use gradient_worker_client::nar_send_compressed::ExpectedUploadedNar;
         let store_path = "/nix/store/a-b".to_owned();
         let in_prefetch = anyhow::Error::new(CorruptCachedNar(store_path.clone()));
-        let in_substitute = anyhow::Error::new(NarSizeOrHashMismatch(ExpectedUploadedNar {
-            store_path,
-            nar_hash: String::new(),
-            nar_size: 0,
-        }));
+        let in_substitute = anyhow::Error::new(NarSizeOrHashMismatch {
+            expected: ExpectedUploadedNar {
+                store_path,
+                nar_hash: String::new(),
+                nar_size: 0,
+            },
+            measured_size: 1,
+            measured_hash: None,
+        });
 
         for be in [
             classify_prefetch_error("b1", in_prefetch.context("verify NAR")),

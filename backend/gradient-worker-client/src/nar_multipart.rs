@@ -7,6 +7,7 @@
 use anyhow::{Context, Result};
 use bytes::Bytes;
 use gradient_wire::types::{CompletedMultipart, PresignedMultipart, UrlWithSecretQuery};
+use tokio::sync::watch;
 use tokio::task::JoinSet;
 
 const MAX_INFLIGHT_PARTS: usize = 4;
@@ -16,6 +17,7 @@ pub struct PartUploader<'a> {
     grant: &'a PresignedMultipart,
     part_size: usize,
     inflight: JoinSet<Result<(usize, String)>>,
+    part_task_sender: watch::Sender<()>,
     etags: Vec<Option<String>>,
     pending_compressed_bytes: Vec<u8>,
 }
@@ -28,6 +30,7 @@ impl<'a> PartUploader<'a> {
                 .unwrap_or(usize::MAX)
                 .max(1),
             inflight: JoinSet::new(),
+            part_task_sender: watch::Sender::new(()),
             etags: Vec::with_capacity(grant.part_urls.len()),
             pending_compressed_bytes: Vec::new(),
         }
@@ -44,6 +47,10 @@ impl<'a> PartUploader<'a> {
         }
         self.pending_compressed_bytes.extend_from_slice(bytes);
         Ok(())
+    }
+
+    pub(crate) fn part_task_sender(&self) -> &watch::Sender<()> {
+        &self.part_task_sender
     }
 
     pub async fn finish(mut self) -> Result<CompletedMultipart> {
@@ -87,8 +94,11 @@ impl<'a> PartUploader<'a> {
         }
         self.etags.push(None);
         let (url, body) = (url.clone(), Bytes::from(part));
-        self.inflight
-            .spawn(async move { put_part(url, body).await.map(|etag| (index, etag)) });
+        let part_task = self.part_task_sender.subscribe();
+        self.inflight.spawn(async move {
+            let _part_task = part_task;
+            put_part(url, body).await.map(|etag| (index, etag))
+        });
         Ok(())
     }
 }
@@ -154,6 +164,26 @@ mod tests {
                 ("/part3".to_owned(), b"cc".to_vec()),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn part_tasks_hold_their_receiver_until_the_part_is_stored() {
+        let server = MockServer::start().await;
+        let delay = std::time::Duration::from_secs(1);
+        let stored = ResponseTemplate::new(200).insert_header("ETag", "\"part1\"");
+        Mock::given(method("PUT"))
+            .respond_with(stored.set_delay(delay))
+            .mount(&server)
+            .await;
+        let grant = grant(&server.uri(), 1);
+        let mut uploader = PartUploader::new(&grant);
+        uploader.part_task_sender().closed().await;
+
+        let started = std::time::Instant::now();
+        uploader.send_bytes(b"aaaa").await.unwrap();
+        uploader.part_task_sender().closed().await;
+        assert!(started.elapsed() >= delay);
+        assert_eq!(uploader.finish().await.unwrap().etags, vec!["\"part1\""]);
     }
 
     #[tokio::test]

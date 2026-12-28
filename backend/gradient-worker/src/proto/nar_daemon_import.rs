@@ -262,6 +262,14 @@ impl NarReader for StreamingNarReader {
         )
     }
 
+    fn start_count(&self) -> u64 {
+        self.running_download.start_count()
+    }
+
+    fn reader_blocked(&self) -> Option<tokio::sync::watch::Receiver<bool>> {
+        Some(self.running_download.reader_blocked())
+    }
+
     async fn wait_until_upload_can_start(&self) -> Result<()> {
         let nar_size = self.upstream.nar_size.unwrap_or_default();
         if nar_size < MULTI_THREAD_MIN_UNCOMPRESSED_BYTES {

@@ -72,6 +72,14 @@ fn trim_for_resume(
 pub trait NarReader: Send + Sync {
     fn open(&self) -> Result<Box<dyn std::io::Read + Send + '_>>;
 
+    fn start_count(&self) -> u64 {
+        0
+    }
+
+    fn reader_blocked(&self) -> Option<tokio::sync::watch::Receiver<bool>> {
+        None
+    }
+
     async fn wait_until_upload_can_start(&self) -> Result<()> {
         Ok(())
     }
@@ -144,6 +152,7 @@ pub enum UploadEvent {
     Read(u64),
     PartStarted(JobPhase),
     PartEnded(JobPhase),
+    WaitForDownload(bool),
 }
 
 pub async fn upload_nar(
@@ -154,7 +163,10 @@ pub async fn upload_nar(
     events: &mut (dyn FnMut(UploadEvent) + Send),
 ) -> Result<UploadedNar> {
     if let NarSource::Stream { nar, .. } = &source {
+        events(UploadEvent::WaitForDownload(true));
         nar.wait_until_upload_can_start().await?;
+        events(UploadEvent::WaitForDownload(false));
+        let start_count = nar.start_count();
         let uploaded = upload_nar_once(uploads, job_id, store_path, &source, events).await;
         let Err(e) = uploaded else {
             return uploaded;
@@ -162,24 +174,28 @@ pub async fn upload_nar(
         if !e.is::<NarSourceError>() {
             return Err(e);
         }
+        events(UploadEvent::WaitForDownload(true));
         nar.wait_for_download().await?;
-        if !is_upload_timeout(&e) {
+        events(UploadEvent::WaitForDownload(false));
+        if !can_repeat_upload_from_file(&e, nar.start_count() != start_count) {
             return Err(e);
         }
         warn!(
             store_path,
-            "The download is too slow for the upload in progress. The upload can start again once the download is complete."
+            error = format!("{e:#}"),
+            "The download took too long or restarted from its first byte during the upload. The upload can now restart from the complete file."
         );
     }
     upload_nar_once(uploads, job_id, store_path, &source, events).await
 }
 
-fn is_upload_timeout(error: &anyhow::Error) -> bool {
-    error.chain().any(|cause| {
-        cause
-            .downcast_ref::<std::io::Error>()
-            .is_some_and(|e| e.kind() == std::io::ErrorKind::TimedOut)
-    })
+fn can_repeat_upload_from_file(error: &anyhow::Error, download_started_again: bool) -> bool {
+    download_started_again
+        || error.chain().any(|cause| {
+            cause
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|e| e.kind() == std::io::ErrorKind::TimedOut)
+        })
 }
 
 async fn upload_nar_once(
@@ -236,7 +252,7 @@ async fn send_nar(
             debug!(store_path, resume_offset, "passthrough NAR upload");
             let mut passthrough =
                 PassthroughStream::new(request_id, uploads.writer(), resume_offset);
-            while let Some(chunk) = next_chunk_with_progress(&mut compression, events).await {
+            while let Some(chunk) = next_chunk_with_progress(&mut compression, None, events).await {
                 events(UploadEvent::PartStarted(JobPhase::SendingNarBytes));
                 passthrough.send_bytes(chunk).await?;
             }
@@ -247,7 +263,7 @@ async fn send_nar(
         GrantTarget::Put { url } => {
             debug!(store_path, "presigned NAR upload");
             let mut compressed = Vec::new();
-            while let Some(chunk) = next_chunk_with_progress(&mut compression, events).await {
+            while let Some(chunk) = next_chunk_with_progress(&mut compression, None, events).await {
                 compressed.extend_from_slice(&chunk);
             }
             let meta = compression.finish().await?;
@@ -262,7 +278,13 @@ async fn send_nar(
                 "presigned multipart NAR upload"
             );
             let mut uploader = PartUploader::new(&grant);
-            while let Some(chunk) = next_chunk_with_progress(&mut compression, events).await {
+            while let Some(chunk) = next_chunk_with_progress(
+                &mut compression,
+                Some(uploader.part_task_sender()),
+                events,
+            )
+            .await
+            {
                 events(UploadEvent::PartStarted(JobPhase::SendingNarBytes));
                 uploader.send_bytes(&chunk).await?;
             }
@@ -277,9 +299,14 @@ async fn send_nar(
 
 async fn next_chunk_with_progress(
     compression: &mut NarCompression,
+    part_task_sender: Option<&tokio::sync::watch::Sender<()>>,
     events: &mut (dyn FnMut(UploadEvent) + Send),
 ) -> Option<Bytes> {
-    let chunk = compression.next().await;
+    let chunk = compression
+        .next_with_reader_state(part_task_sender, &mut |blocked| {
+            events(UploadEvent::WaitForDownload(blocked))
+        })
+        .await;
     events(UploadEvent::Read(compression.uncompressed_bytes_read()));
     if compression.is_finished() || chunk.is_none() {
         events(UploadEvent::PartEnded(JobPhase::NarCompress));
@@ -330,9 +357,6 @@ pub async fn read_compress_nar(
     store_path: &str,
     source: &NarSource<'_>,
 ) -> Result<gradient_wire::types::UploadedNar> {
-    if let NarSource::Stream { nar, .. } = source {
-        nar.wait_until_upload_can_start().await?;
-    }
     let store_path = nix_store_path(store_path);
     let (nar, path_meta) = split_nar_source(source, &store_path).await?;
     let mut compression = spawn_nar_packing(semaphores, BULK_CHUNK_SIZE, nar, path_meta.nar_size);
@@ -697,7 +721,9 @@ mod tests {
             .filter_map(|e| match e {
                 UploadEvent::Read(n) => Some(*n),
                 UploadEvent::Granted => panic!("a second grant: {events:?}"),
-                UploadEvent::PartStarted(_) | UploadEvent::PartEnded(_) => None,
+                UploadEvent::PartStarted(_)
+                | UploadEvent::PartEnded(_)
+                | UploadEvent::WaitForDownload(_) => None,
             })
             .collect();
         assert_eq!(read.last().copied(), Some(served.nar().nar_size));

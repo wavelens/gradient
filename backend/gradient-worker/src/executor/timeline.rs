@@ -5,11 +5,12 @@
  */
 
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::count::clamp_to_u32;
 use gradient_util::sync::Mutex;
 use gradient_wire::types::{JobPhase, JobPhaseSpan};
+use gradient_worker_client::throughput::AllWaitingTimer;
 
 /// A large eval is pushing one NAR per closure member. An uncapped timeline would put tens of
 /// thousands of spans into the terminal message and the database.
@@ -25,6 +26,33 @@ struct SharedSpans {
     spans: Mutex<Vec<JobPhaseSpan>>,
     open: Mutex<Vec<u32>>,
     dropped: Mutex<u64>,
+    uploads: Mutex<AllWaitingTimer>,
+}
+
+impl SharedSpans {
+    fn phase_elapsed_without_upload_wait_ms(&self, phase: JobPhase, now: Instant) -> u64 {
+        let mut elapsed = now.saturating_duration_since(self.start);
+        if is_upload_phase(phase) {
+            elapsed = elapsed.saturating_sub(self.uploads.lock().total_at(now));
+        }
+        clamp_to_ms(elapsed)
+    }
+}
+
+fn clamp_to_ms(duration: Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+}
+
+fn is_upload_phase(phase: JobPhase) -> bool {
+    matches!(
+        phase,
+        JobPhase::Compress
+            | JobPhase::UploadWait
+            | JobPhase::NarPush
+            | JobPhase::NarCompress
+            | JobPhase::SendingNarBytes
+            | JobPhase::NarStoreWait
+    )
 }
 
 impl JobTimeline {
@@ -35,6 +63,7 @@ impl JobTimeline {
                 spans: Mutex::new(Vec::new()),
                 open: Mutex::new(Vec::new()),
                 dropped: Mutex::new(0),
+                uploads: Mutex::default(),
             }),
             nesting: Mutex::new(Vec::new()),
         })
@@ -48,7 +77,9 @@ impl JobTimeline {
     }
 
     pub fn enter(self: &Arc<Self>, phase: JobPhase) -> PhaseGuard {
-        let start_ms = self.elapsed_ms();
+        let start_ms = self
+            .shared
+            .phase_elapsed_without_upload_wait_ms(phase, Instant::now());
         let parent = self.nesting.lock().last().copied();
         let index = {
             let mut spans = self.shared.spans.lock();
@@ -79,25 +110,41 @@ impl JobTimeline {
         }
     }
 
+    pub(crate) fn track_unfinished_upload(&self) -> PendingUpload {
+        self.shared.uploads.lock().start_transfer(Instant::now());
+        PendingUpload {
+            shared: Arc::clone(&self.shared),
+            waiting: false,
+        }
+    }
+
     pub fn dropped(&self) -> u64 {
         *self.shared.dropped.lock()
     }
 
     pub fn snapshot(&self) -> TimelineSnapshot {
-        let elapsed_ms = self.elapsed_ms();
-        let open = self.shared.open.lock().clone();
-        let mut spans = self.shared.spans.lock().clone();
+        let now = Instant::now();
+        let shared = &self.shared;
+        let elapsed_ms = clamp_to_ms(now.saturating_duration_since(shared.start));
+        let upload_wait_ms = clamp_to_ms(shared.uploads.lock().total_at(now));
+        let open = shared.open.lock().clone();
+        let mut spans = shared.spans.lock().clone();
         for index in open {
             if let Some(span) = spans.get_mut(index as usize) {
-                span.end_ms = elapsed_ms;
+                span.end_ms = shared.phase_elapsed_without_upload_wait_ms(span.phase, now);
+            }
+        }
+        // The recorded times for the upload phases don't include the time that all incomplete
+        // uploads waited for their download. That total time is added to the start and end of these
+        // phases, so their length and nesting stay correct.
+        for span in &mut spans {
+            if is_upload_phase(span.phase) {
+                span.start_ms += upload_wait_ms;
+                span.end_ms += upload_wait_ms;
             }
         }
 
         TimelineSnapshot { spans, elapsed_ms }
-    }
-
-    fn elapsed_ms(&self) -> u64 {
-        u64::try_from(self.shared.start.elapsed().as_millis()).unwrap_or(u64::MAX)
     }
 }
 
@@ -126,9 +173,9 @@ impl Drop for PhaseGuard {
             return;
         };
 
-        let end_ms = self.timeline.elapsed_ms();
-        if let Some(span) = self.timeline.shared.spans.lock().get_mut(index as usize) {
-            span.end_ms = end_ms;
+        let shared = &self.timeline.shared;
+        if let Some(span) = shared.spans.lock().get_mut(index as usize) {
+            span.end_ms = shared.phase_elapsed_without_upload_wait_ms(span.phase, Instant::now());
             span.paths = self.paths;
             span.bytes = self.bytes;
         }
@@ -137,6 +184,30 @@ impl Drop for PhaseGuard {
         // otherwise close each other's spans.
         self.timeline.shared.open.lock().retain(|i| *i != index);
         self.timeline.nesting.lock().retain(|i| *i != index);
+    }
+}
+
+pub(crate) struct PendingUpload {
+    shared: Arc<SharedSpans>,
+    waiting: bool,
+}
+
+impl PendingUpload {
+    pub(crate) fn set_waiting_for_download(&mut self, waiting: bool) {
+        let was_waiting = std::mem::replace(&mut self.waiting, waiting);
+        self.shared
+            .uploads
+            .lock()
+            .set_waiting_for_download(was_waiting, waiting, Instant::now());
+    }
+}
+
+impl Drop for PendingUpload {
+    fn drop(&mut self) {
+        self.shared
+            .uploads
+            .lock()
+            .finish_transfer(self.waiting, Instant::now());
     }
 }
 
@@ -232,6 +303,35 @@ mod tests {
 
         let snapshot = t.snapshot();
         assert_eq!(snapshot.spans[0].end_ms, snapshot.elapsed_ms);
+    }
+
+    #[test]
+    fn upload_phases_leave_out_the_time_in_which_every_upload_waits() {
+        let pause = Duration::from_millis(50);
+        let t = JobTimeline::new();
+        let fetch = t.concurrent().enter(JobPhase::SubstituteFetch);
+        let compress = t.enter(JobPhase::Compress);
+        let push = t.enter(JobPhase::NarPush);
+        let mut first = t.track_unfinished_upload();
+        let mut second = t.track_unfinished_upload();
+        first.set_waiting_for_download(true);
+        std::thread::sleep(pause);
+        second.set_waiting_for_download(true);
+        std::thread::sleep(pause * 4);
+        drop(first);
+        second.set_waiting_for_download(false);
+        std::thread::sleep(pause);
+        drop((second, push, compress, fetch));
+
+        let TimelineSnapshot { spans, elapsed_ms } = t.snapshot();
+        let duration = |i: usize| spans[i].end_ms - spans[i].start_ms;
+        assert!(duration(0) >= 300, "{spans:?}");
+        for upload in [1, 2] {
+            assert!(duration(upload) >= 98, "{spans:?}");
+            assert!(duration(0) - duration(upload) >= 198, "{spans:?}");
+        }
+        assert!(spans[1].start_ms <= spans[2].start_ms);
+        assert!(spans[2].end_ms <= spans[1].end_ms && spans[1].end_ms <= elapsed_ms);
     }
 
     #[test]

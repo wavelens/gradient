@@ -698,7 +698,7 @@
     "flag": "upload-lease-idle-secs",
     "env": "GRADIENT_UPLOAD_LEASE_IDLE_SECS",
     "type": "NonZeroU64",
-    "description": "Seconds granted worker uploads can go without data before they lose their permit and\ntheir workers receive a request to retry.",
+    "description": "Seconds granted worker uploads can go without data before they lose their permit and\ntheir workers receive a request to retry. Workers can pause an upload for up to 120 seconds\nwhile they wait for an upstream cache. Smaller values can interrupt such uploads.",
     "default": "300",
     "values": []
   },

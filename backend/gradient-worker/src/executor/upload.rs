@@ -211,7 +211,19 @@ async fn split_outputs_for_compression<'a>(
 ) -> (Vec<CompressedOutput<'a>>, Vec<NarUpload<'a>>) {
     let semaphores = updater.uploads.compression_semaphores();
     let compressions = uploads.into_iter().map(|(_, upload)| async move {
-        let nar_upload = read_compress_nar(semaphores, &upload.cached.path, &upload.source).await;
+        let mut pending = updater.timeline.track_unfinished_upload();
+        let downloaded = match &upload.source {
+            NarSource::Stream { nar, .. } => {
+                pending.set_waiting_for_download(true);
+                nar.wait_for_download().await
+            }
+            _ => Ok(()),
+        };
+        pending.set_waiting_for_download(false);
+        let nar_upload = match downloaded {
+            Ok(()) => read_compress_nar(semaphores, &upload.cached.path, &upload.source).await,
+            Err(e) => Err(e),
+        };
         (upload, nar_upload)
     });
     let mut compressed = Vec::new();

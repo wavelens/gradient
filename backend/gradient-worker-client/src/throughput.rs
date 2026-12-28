@@ -43,9 +43,60 @@ impl RecentAverageSpeed {
     }
 }
 
+/// The time that all unfinished uploads spend waiting for bytes of a download. This time doesn't
+/// count toward upload time.
+#[derive(Debug, Default)]
+pub struct AllWaitingTimer {
+    unfinished: usize,
+    waiting: usize,
+    all_waiting_since: Option<Instant>,
+    ended_waits: Duration,
+}
+
+impl AllWaitingTimer {
+    pub const fn new() -> Self {
+        Self {
+            unfinished: 0,
+            waiting: 0,
+            all_waiting_since: None,
+            ended_waits: Duration::ZERO,
+        }
+    }
+
+    pub fn start_transfer(&mut self, now: Instant) {
+        self.unfinished += 1;
+        self.update(now);
+    }
+
+    pub fn finish_transfer(&mut self, was_waiting: bool, now: Instant) {
+        self.unfinished -= 1;
+        self.waiting -= usize::from(was_waiting);
+        self.update(now);
+    }
+
+    pub fn set_waiting_for_download(&mut self, was_waiting: bool, waiting: bool, now: Instant) {
+        self.waiting = self.waiting + usize::from(waiting) - usize::from(was_waiting);
+        self.update(now);
+    }
+
+    pub fn total_at(&self, now: Instant) -> Duration {
+        self.ended_waits
+            + self
+                .all_waiting_since
+                .map_or(Duration::ZERO, |since| now.saturating_duration_since(since))
+    }
+
+    fn update(&mut self, now: Instant) {
+        self.ended_waits = self.total_at(now);
+        self.all_waiting_since =
+            (self.unfinished > 0 && self.unfinished == self.waiting).then_some(now);
+    }
+}
+
 #[derive(Debug)]
 struct SpeedState {
-    active_transfers: usize,
+    transfers: AllWaitingTimer,
+    waited_until_counted: Duration,
     counted_until: Option<Instant>,
     uncounted_bytes: u64,
     average: RecentAverageSpeed,
@@ -61,7 +112,8 @@ impl HostSpeed {
     pub const fn new() -> Self {
         Self {
             state: Mutex::new(SpeedState {
-                active_transfers: 0,
+                transfers: AllWaitingTimer::new(),
+                waited_until_counted: Duration::ZERO,
                 counted_until: None,
                 uncounted_bytes: 0,
                 average: RecentAverageSpeed::new(),
@@ -75,12 +127,16 @@ impl HostSpeed {
 
     fn start_transfer_at(&self, now: Instant) -> ActiveTransfer<'_> {
         let mut state = self.state.lock();
-        if state.active_transfers == 0 {
+        if state.transfers.unfinished == 0 {
             state.counted_until = Some(now);
+            state.waited_until_counted = state.transfers.total_at(now);
             state.uncounted_bytes = 0;
         }
-        state.active_transfers += 1;
-        ActiveTransfer { speed: self }
+        state.transfers.start_transfer(now);
+        ActiveTransfer {
+            speed: self,
+            waiting: false,
+        }
     }
 
     fn add_bytes_at(&self, bytes: u64, now: Instant) {
@@ -92,9 +148,10 @@ impl HostSpeed {
 
         if let Some(counted_until) = state.counted_until.replace(now) {
             let bytes = std::mem::take(&mut state.uncounted_bytes);
-            state
-                .average
-                .add(bytes, now.saturating_duration_since(counted_until));
+            let waited = state.transfers.total_at(now);
+            let new_waits = waited - std::mem::replace(&mut state.waited_until_counted, waited);
+            let elapsed = now.saturating_duration_since(counted_until);
+            state.average.add(bytes, elapsed.saturating_sub(new_waits));
         }
     }
 
@@ -118,9 +175,23 @@ impl Default for HostSpeed {
 #[derive(Debug)]
 pub struct ActiveTransfer<'a> {
     speed: &'a HostSpeed,
+    waiting: bool,
 }
 
 impl ActiveTransfer<'_> {
+    pub fn set_waiting_for_download(&mut self, waiting: bool) {
+        self.set_waiting_for_download_at(waiting, Instant::now());
+    }
+
+    fn set_waiting_for_download_at(&mut self, waiting: bool, now: Instant) {
+        let was_waiting = std::mem::replace(&mut self.waiting, waiting);
+        self.speed
+            .state
+            .lock()
+            .transfers
+            .set_waiting_for_download(was_waiting, waiting, now);
+    }
+
     pub fn finish(self, transferred_bytes: u64) {
         self.speed.add_bytes_at(transferred_bytes, Instant::now());
     }
@@ -128,7 +199,11 @@ impl ActiveTransfer<'_> {
 
 impl Drop for ActiveTransfer<'_> {
     fn drop(&mut self) {
-        self.speed.state.lock().active_transfers -= 1;
+        self.speed
+            .state
+            .lock()
+            .transfers
+            .finish_transfer(self.waiting, Instant::now());
     }
 }
 
@@ -172,6 +247,21 @@ mod tests {
             drop(transfer);
         }
         assert_eq!(speed.megabits_per_sec(), Some(80.0));
+    }
+
+    #[test]
+    fn only_time_in_which_every_transfer_waits_is_left_out() {
+        let speed = HostSpeed::new();
+        let start = Instant::now();
+        let mut first = speed.start_transfer_at(start);
+        let mut second = speed.start_transfer_at(start);
+        first.set_waiting_for_download_at(true, after(start, 1));
+        second.set_waiting_for_download_at(true, after(start, 2));
+        first.set_waiting_for_download_at(false, after(start, 100));
+        second.set_waiting_for_download_at(false, after(start, 101));
+        speed.add_bytes_at(40 * MEGABYTE, after(start, 102));
+        assert_eq!(speed.megabits_per_sec(), Some(80.0));
+        drop((first, second));
     }
 
     #[test]

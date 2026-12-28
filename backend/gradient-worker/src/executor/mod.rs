@@ -60,7 +60,7 @@ use crate::exec::exec_messages::ExecInbox;
 use crate::exec::host::ExecHost;
 #[cfg(feature = "exec")]
 use crate::exec::reattach::ResumedJob;
-use crate::executor::timeline::{PhaseGuard, PhaseSpan};
+use crate::executor::timeline::{PendingUpload, PhaseGuard, PhaseSpan};
 use crate::nix::evaluation_store_socket::LimitedEvaluationDaemon;
 use crate::nix::gcroots::{GcRootHandle, GcRootKeeper};
 use crate::nix::store::LocalNixStore;
@@ -143,6 +143,10 @@ async fn upload_one_nar(
     }
     let mut counted = Progress::counting(upload.tally);
     let mut parts = ActiveUploadParts::new(spans);
+    let mut timing = UploadTiming {
+        pending: updater.timeline.track_unfinished_upload(),
+        transfer: None,
+    };
     let uploaded = nar::upload_nar(
         &updater.uploads,
         &updater.job_id,
@@ -151,16 +155,37 @@ async fn upload_one_nar(
         &mut |event| match event {
             nar::UploadEvent::Granted => {
                 spans.granted();
+                timing
+                    .transfer
+                    .get_or_insert_with(|| UPLOAD.start_transfer());
                 parts.end_all();
             }
             nar::UploadEvent::Read(read) => counted.at(read),
             nar::UploadEvent::PartStarted(part) => parts.start(part),
             nar::UploadEvent::PartEnded(part) => parts.end(part),
+            nar::UploadEvent::WaitForDownload(waiting) => timing.set_waiting_for_download(waiting),
         },
     )
     .await?;
+    if let Some(transfer) = timing.transfer {
+        transfer.finish(uploaded.file_size);
+    }
     counted.transfer_done();
     Ok(uploaded)
+}
+
+struct UploadTiming {
+    pending: PendingUpload,
+    transfer: Option<ActiveTransfer<'static>>,
+}
+
+impl UploadTiming {
+    fn set_waiting_for_download(&mut self, waiting: bool) {
+        self.pending.set_waiting_for_download(waiting);
+        if let Some(transfer) = &mut self.transfer {
+            transfer.set_waiting_for_download(waiting);
+        }
+    }
 }
 
 /// The batch is getting one span pair because the uploads overlap. Per-path spans would chart as
@@ -174,7 +199,6 @@ struct PushSpans<'a> {
 struct OpenUploadSpan {
     phase_spans: Vec<(JobPhase, PhaseSpan)>,
     push: PhaseGuard,
-    transfer: ActiveTransfer<'static>,
 }
 
 impl<'a> PushSpans<'a> {
@@ -200,11 +224,7 @@ impl<'a> PushSpans<'a> {
         ]
         .map(|part| (part, PhaseSpan::new(&self.updater.timeline, part)))
         .into();
-        *self.pushing.lock() = Some(OpenUploadSpan {
-            phase_spans,
-            push,
-            transfer: UPLOAD.start_transfer(),
-        });
+        *self.pushing.lock() = Some(OpenUploadSpan { phase_spans, push });
     }
 
     fn change_part(&self, part: JobPhase, change: impl FnOnce(&mut PhaseSpan)) {
@@ -217,7 +237,6 @@ impl<'a> PushSpans<'a> {
 
     fn finish(self, paths: usize, uploaded: nar::UploadedNar) {
         if let Some(mut open) = self.pushing.into_inner() {
-            open.transfer.finish(uploaded.file_size);
             open.push.record(clamp_to_u32(paths), uploaded.file_size);
         }
     }

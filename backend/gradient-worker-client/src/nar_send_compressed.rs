@@ -14,7 +14,7 @@ use futures::StreamExt as _;
 use gradient_util::nix_hash::normalize_nar_hash;
 use sha2::{Digest as _, Sha256};
 use tokio::runtime::Handle;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
 use tokio::task::JoinSet;
 
 use crate::nar::{CompressedNarMeta, NarReader, finalize_nix32, nar_encoder};
@@ -59,7 +59,11 @@ pub struct ExpectedUploadedNar {
 }
 
 #[derive(Debug)]
-pub struct NarSizeOrHashMismatch(pub ExpectedUploadedNar);
+pub struct NarSizeOrHashMismatch {
+    pub expected: ExpectedUploadedNar,
+    pub measured_size: u64,
+    pub measured_hash: Option<String>,
+}
 
 impl std::fmt::Display for NarSizeOrHashMismatch {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -67,11 +71,18 @@ impl std::fmt::Display for NarSizeOrHashMismatch {
             store_path,
             nar_hash,
             nar_size,
-        } = &self.0;
-        write!(
-            f,
-            "The narinfo reports hash {nar_hash} and size {nar_size} bytes, but the NAR for {store_path} doesn't have that hash and size"
-        )
+        } = &self.expected;
+        let measured_size = self.measured_size;
+        match &self.measured_hash {
+            Some(measured_hash) => write!(
+                f,
+                "The narinfo reports hash {nar_hash} and size {nar_size} bytes, but the NAR for {store_path} has hash {measured_hash} and size {measured_size} bytes"
+            ),
+            None => write!(
+                f,
+                "The narinfo reports a size of {nar_size} bytes, but the NAR for {store_path} is larger"
+            ),
+        }
     }
 }
 
@@ -104,7 +115,12 @@ impl UncompressedNarSource {
         if matches {
             return Ok(());
         }
-        Err(NarSizeOrHashMismatch(expected.clone()).into())
+        Err(NarSizeOrHashMismatch {
+            expected: expected.clone(),
+            measured_size: nar_size,
+            measured_hash: nar_hash.map(str::to_owned),
+        }
+        .into())
     }
 
     fn read_whole_blocking(&self, mut take: impl FnMut(&[u8]) -> Result<()>) -> Result<()> {
@@ -136,6 +152,7 @@ impl UncompressedNarSource {
 
 pub(crate) struct NarCompression {
     chunks: mpsc::Receiver<Bytes>,
+    reader_blocked: Option<watch::Receiver<bool>>,
     uncompressed_bytes_read: Arc<AtomicU64>,
     packing: JoinSet<Result<CompressedNarMeta>>,
 }
@@ -143,6 +160,28 @@ pub(crate) struct NarCompression {
 impl NarCompression {
     pub(crate) async fn next(&mut self) -> Option<Bytes> {
         self.chunks.recv().await
+    }
+
+    pub(crate) async fn next_with_reader_state(
+        &mut self,
+        part_task_sender: Option<&watch::Sender<()>>,
+        report_blocked: &mut (dyn FnMut(bool) + Send),
+    ) -> Option<Bytes> {
+        let mut blocked = false;
+        let chunk = loop {
+            tokio::select! {
+                biased;
+                chunk = self.chunks.recv() => break chunk,
+                () = wait_for_reader_state(&mut self.reader_blocked, part_task_sender, !blocked) => {
+                    blocked = !blocked;
+                    report_blocked(blocked);
+                }
+            }
+        };
+        if blocked {
+            report_blocked(false);
+        }
+        chunk
     }
 
     pub(crate) fn uncompressed_bytes_read(&self) -> u64 {
@@ -163,6 +202,24 @@ impl NarCompression {
     }
 }
 
+async fn wait_for_reader_state(
+    reader_blocked: &mut Option<watch::Receiver<bool>>,
+    part_task_sender: Option<&watch::Sender<()>>,
+    wanted: bool,
+) {
+    while let Some(states) = reader_blocked
+        && states.wait_for(|blocked| *blocked == wanted).await.is_ok()
+    {
+        if wanted && let Some(sender) = part_task_sender {
+            sender.closed().await;
+        }
+        if *states.borrow() == wanted {
+            return;
+        }
+    }
+    std::future::pending().await
+}
+
 pub(crate) fn spawn_nar_packing(
     semaphores: &CompressionSemaphores,
     chunk_bytes: usize,
@@ -174,6 +231,10 @@ pub(crate) fn spawn_nar_packing(
     let uncompressed_bytes_read = Arc::new(AtomicU64::new(0));
     let bytes_read = Arc::clone(&uncompressed_bytes_read);
     let semaphores = semaphores.clone();
+    let reader_blocked = match &nar {
+        UncompressedNarSource::Path(_) => None,
+        UncompressedNarSource::Reader { nar, .. } => nar.reader_blocked(),
+    };
     let mut packing = JoinSet::new();
     packing.spawn(async move {
         let (threads, permit) = acquire_compression_threads(&semaphores, nar_size).await?;
@@ -187,6 +248,7 @@ pub(crate) fn spawn_nar_packing(
     });
     NarCompression {
         chunks,
+        reader_blocked,
         uncompressed_bytes_read,
         packing,
     }
@@ -379,6 +441,36 @@ mod tests {
         assert_eq!(meta.nar_hash, crate::nar::sha256_nix32(&raw));
         assert_eq!(meta.file_hash, crate::nar::sha256_nix32(&bytes));
         assert_eq!(zstd::decode_all(&bytes[..]).unwrap(), raw);
+    }
+
+    #[tokio::test]
+    async fn a_blocked_reader_is_reported_only_while_no_part_is_sent() {
+        let (chunk_sender, chunks) = mpsc::channel(1);
+        let blocked = watch::Sender::new(true);
+        let mut packing = NarCompression {
+            chunks,
+            reader_blocked: Some(blocked.subscribe()),
+            uncompressed_bytes_read: Arc::default(),
+            packing: JoinSet::new(),
+        };
+        let part_task_sender = watch::Sender::new(());
+        let part_task = part_task_sender.subscribe();
+        let (report_sender, reports) = std::sync::mpsc::channel();
+        let mut report = |blocked| report_sender.send(blocked).unwrap();
+        let mut next =
+            std::pin::pin!(packing.next_with_reader_state(Some(&part_task_sender), &mut report));
+        let short = Duration::from_millis(100);
+
+        assert!(tokio::time::timeout(short, &mut next).await.is_err());
+        assert!(reports.try_recv().is_err());
+
+        drop(part_task);
+        assert!(tokio::time::timeout(short, &mut next).await.is_err());
+        assert_eq!(reports.try_iter().collect::<Vec<_>>(), [true]);
+
+        chunk_sender.send(Bytes::from_static(b"a")).await.unwrap();
+        assert_eq!(next.await.unwrap(), "a");
+        assert_eq!(reports.try_iter().collect::<Vec<_>>(), [false]);
     }
 
     #[tokio::test]

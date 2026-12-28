@@ -4,9 +4,10 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-//! Read a NAR from the download file during an active download. The reader can wait for bytes
-//! that aren't saved yet. Download resumes let the reader continue from the reader's position in
-//! the new file. The bytes are unverified. Verify the NAR hash at the end on the reading side.
+//! Read a NAR from the file of a download that's still in progress. The reader can wait for bytes
+//! that are not yet written to disk. A download that restarts after the first read can produce a
+//! new file with different bytes than the ones already read. The reader then fails. Nothing checks
+//! the bytes while the download runs. The consumer has to verify the NAR hash at the end.
 
 use std::fs::File;
 use std::io::{self, Read};
@@ -52,6 +53,7 @@ impl std::error::Error for SharedDownloadError {
 struct DownloadState {
     file: Option<Arc<File>>,
     file_opened_at: Option<Instant>,
+    start_count: u64,
     stored_bytes: u64,
     result: Option<Result<NarPayload, SharedDownloadError>>,
 }
@@ -75,6 +77,7 @@ impl DownloadStateSender {
         self.0.send_modify(|state| {
             state.file = Some(Arc::new(file));
             state.file_opened_at = Some(Instant::now());
+            state.start_count += 1;
             state.stored_bytes = 0;
         });
     }
@@ -90,11 +93,18 @@ impl DownloadStateSender {
 }
 
 #[derive(Clone)]
-pub struct RunningDownload(watch::Receiver<DownloadState>);
+pub struct RunningDownload {
+    states: watch::Receiver<DownloadState>,
+    reader_blocked: watch::Sender<bool>,
+}
 
 pub fn create_download_pair() -> (DownloadStateSender, RunningDownload) {
     let (sender, receiver) = watch::channel(DownloadState::default());
-    (DownloadStateSender(sender), RunningDownload(receiver))
+    let download = RunningDownload {
+        states: receiver,
+        reader_blocked: watch::Sender::new(false),
+    };
+    (DownloadStateSender(sender), download)
 }
 
 impl RunningDownload {
@@ -108,7 +118,7 @@ impl RunningDownload {
     }
 
     async fn wait_until(&self, reached: impl Fn(&DownloadState) -> bool) -> Result<()> {
-        let mut states = self.0.clone();
+        let mut states = self.states.clone();
         let state = states
             .wait_for(|state| state.result.is_some() || reached(state))
             .await
@@ -119,9 +129,19 @@ impl RunningDownload {
         }
     }
 
+    pub fn start_count(&self) -> u64 {
+        self.states.borrow().start_count
+    }
+
+    pub fn reader_blocked(&self) -> watch::Receiver<bool> {
+        self.reader_blocked.subscribe()
+    }
+
     pub fn reader(&self) -> RunningDownloadReader {
         RunningDownloadReader {
-            states: self.0.clone(),
+            states: self.states.clone(),
+            reader_blocked: self.reader_blocked.clone(),
+            start_count: 0,
             offset: 0,
             remaining_wait: Duration::from_secs(MAX_UPLOAD_WAIT_SECS),
         }
@@ -130,24 +150,32 @@ impl RunningDownload {
 
 pub struct RunningDownloadReader {
     states: watch::Receiver<DownloadState>,
+    reader_blocked: watch::Sender<bool>,
+    start_count: u64,
     offset: u64,
     remaining_wait: Duration,
 }
 
 impl RunningDownloadReader {
     fn wait_for_new_bytes(&mut self) -> io::Result<DownloadState> {
-        let offset = self.offset;
-        let has_news =
-            |state: &DownloadState| state.result.is_some() || state.stored_bytes > offset;
-        if has_news(&self.states.borrow()) {
-            return Ok(self.states.borrow().clone());
+        let (offset, start_count) = (self.offset, self.start_count);
+        let has_news = |state: &DownloadState| {
+            state.result.is_some()
+                || state.stored_bytes > offset
+                || (offset > 0 && state.start_count != start_count)
+        };
+        let state = self.states.borrow().clone();
+        if has_news(&state) {
+            return Ok(state);
         }
+        self.reader_blocked.send_replace(true);
         let waiting_since = Instant::now();
         let waited = Handle::current().block_on(async {
             tokio::time::timeout(self.remaining_wait, self.states.wait_for(has_news))
                 .await
                 .map(|state| state.map(|state| state.clone()))
         });
+        self.reader_blocked.send_replace(false);
         self.remaining_wait = self.remaining_wait.saturating_sub(waiting_since.elapsed());
         waited
             .map_err(|_| {
@@ -168,8 +196,16 @@ impl Read for RunningDownloadReader {
             return Ok(0);
         }
         let state = self.wait_for_new_bytes()?;
+        if let Some(Err(e)) = &state.result {
+            return Err(io::Error::other(e.clone()));
+        }
+        if self.offset > 0 && state.start_count != self.start_count {
+            return Err(io::Error::other(
+                "the NAR download started again during the upload",
+            ));
+        }
+        self.start_count = state.start_count;
         let read = match (&state.result, &state.file) {
-            (Some(Err(e)), _) => return Err(io::Error::other(e.clone())),
             (Some(Ok(NarPayload::Bytes(bytes))), _) => {
                 let start = usize::try_from(self.offset).unwrap_or(usize::MAX);
                 bytes.get(start..).unwrap_or_default().read(buf)?
@@ -177,6 +213,9 @@ impl Read for RunningDownloadReader {
             (_, Some(file)) => file.read_at(buf, self.offset)?,
             (_, None) => return Err(io::ErrorKind::NotFound.into()),
         };
+        if read == 0 && state.result.is_none() {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
         self.offset += read as u64;
         Ok(read)
     }
@@ -250,7 +289,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_repeated_download_is_read_on_at_the_same_position() {
+    async fn a_repeated_download_ends_a_reader_that_has_read_the_first_file() {
         let dir = tempfile::tempdir().unwrap();
         let (sender, download) = create_download_pair();
         let receiver = receiver(&dir);
@@ -269,12 +308,36 @@ mod tests {
             .await
             .unwrap();
         whole.append(b"0123").await.unwrap();
-        let waiting = tokio::spawn(read_some(reader, 3));
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        assert!(!waiting.is_finished());
-        whole.append(b"456789").await.unwrap();
+        assert!(read_some(reader, 3).await.1.is_err());
 
-        assert_eq!(waiting.await.unwrap().1.unwrap(), b"789");
+        assert_eq!(download.start_count(), 2);
+        assert_eq!(read_some(download.reader(), 4).await.1.unwrap(), b"0123");
+    }
+
+    #[tokio::test]
+    async fn a_repeated_download_that_already_ended_is_no_end_of_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let (sender, download) = create_download_pair();
+        let receiver = receiver(&dir);
+        let mut broken = receiver.stage_download("job", STORE_PATH).await.unwrap();
+        broken
+            .announce_file_and_byte_counts(sender.clone())
+            .await
+            .unwrap();
+        broken.append(b"0123456").await.unwrap();
+        let (reader, _) = read_some(download.reader(), 7).await;
+        broken.remove_partial_file().await;
+
+        let mut whole = receiver.stage_download("job", STORE_PATH).await.unwrap();
+        whole
+            .announce_file_and_byte_counts(sender.clone())
+            .await
+            .unwrap();
+        whole.append(b"0123").await.unwrap();
+        sender.publish_final_result(Ok(whole.finish().await.unwrap()));
+
+        assert!(read_some(reader, 1).await.1.is_err());
+        assert_eq!(read_some(download.reader(), 9).await.1.unwrap(), b"0123");
     }
 
     #[tokio::test]

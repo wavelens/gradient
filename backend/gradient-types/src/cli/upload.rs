@@ -30,7 +30,8 @@ pub struct UploadArgs {
     pub bytes_budget: NonZeroU64,
 
     /// Seconds granted worker uploads can go without data before they lose their permit and
-    /// their workers receive a request to retry.
+    /// their workers receive a request to retry. Workers can pause an upload for up to 120 seconds
+    /// while they wait for an upstream cache. Smaller values can interrupt such uploads.
     #[arg(default_value = "300")]
     pub lease_idle_secs: NonZeroU64,
 
