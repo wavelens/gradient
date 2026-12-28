@@ -1184,9 +1184,6 @@ mod tests {
         let registered = jobs.register_waiting("eval:1", "as1");
         let session = gradient_worker_client::testing::mock_session().await;
         jobs.start_session(session.writer.clone()).await.unwrap();
-        registered
-            .assignment_id
-            .set_max_unacknowledged_eval_results(Some(gradient_wire::EVAL_RESULT_WINDOW));
         for _ in 0..gradient_wire::EVAL_RESULT_WINDOW {
             registered
                 .assignment_id

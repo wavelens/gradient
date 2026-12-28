@@ -1662,7 +1662,6 @@ mod tests {
             nix_channels: None,
             hide_other_evaluations: false,
             project_id: None,
-            max_unacknowledged_eval_results: None,
         }
     }
 

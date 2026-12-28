@@ -4218,7 +4218,6 @@ mod tests {
                 nix_channels: None,
                 hide_other_evaluations: false,
                 project_id: None,
-                max_unacknowledged_eval_results: None,
             },
             shared_direct_input_store_paths_with_probe_words_and_nar_sizes: Default::default(),
             queued_at: gradient_types::now(),
@@ -4265,7 +4264,6 @@ mod tests {
                 nix_channels: None,
                 hide_other_evaluations: false,
                 project_id: None,
-                max_unacknowledged_eval_results: None,
             },
             shared_direct_input_store_paths_with_probe_words_and_nar_sizes: Default::default(),
             queued_at: gradient_types::now(),
@@ -4773,7 +4771,6 @@ mod tests {
             nix_channels: None,
             hide_other_evaluations: false,
             project_id: None,
-            max_unacknowledged_eval_results: None,
         }
     }
 
@@ -7236,7 +7233,6 @@ mod tests {
             nix_channels: None,
             hide_other_evaluations: false,
             project_id: None,
-            max_unacknowledged_eval_results: None,
         };
         assert!(is_fetch_only(&fetch_only));
 

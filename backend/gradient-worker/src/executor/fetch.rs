@@ -1147,7 +1147,6 @@ mod tests {
             nix_channels: None,
             hide_other_evaluations: false,
             project_id: None,
-            max_unacknowledged_eval_results: None,
         }
     }
 
@@ -1212,7 +1211,6 @@ mod tests {
             nix_channels: None,
             hide_other_evaluations: false,
             project_id: None,
-            max_unacknowledged_eval_results: None,
         };
         let credentials = crate::proto::credentials::JobCredentials::default();
         let mut reporter = RecordingJobReporter::new();

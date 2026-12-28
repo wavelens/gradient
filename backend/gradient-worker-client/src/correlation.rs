@@ -11,13 +11,13 @@ use std::time::Duration;
 use anyhow::Result;
 use futures::{StreamExt as _, TryStreamExt as _};
 use gradient_util::sync::Mutex;
-use gradient_wire::EVAL_RESULT_ACKNOWLEDGED_SINCE;
 use gradient_wire::messages::{
     CACHE_QUERY_MAX_PATHS, CACHE_QUERY_TIMEOUT, CACHE_QUERY_WINDOW, CachedPath, ClientMessage,
     QueryMode,
 };
 use gradient_wire::traits::InputProgressSink;
 use gradient_wire::types::{ImportOutcome, InputOutcome};
+use gradient_wire::{EVAL_RESULT_ACKNOWLEDGED_SINCE, EVAL_RESULT_WINDOW};
 use tokio::sync::oneshot::error::RecvError;
 use tokio::sync::{oneshot, watch};
 
@@ -286,7 +286,6 @@ struct AssignmentProgress {
     sent_eval_results: u32,
     session: u64,
     unacknowledged_eval_results: u32,
-    max_unacknowledged_eval_results: Option<u32>,
 }
 
 impl AssignmentHandle {
@@ -308,32 +307,17 @@ impl AssignmentHandle {
         });
     }
 
-    pub fn set_max_unacknowledged_eval_results(&self, max: Option<u32>) {
-        self.0
-            .send_modify(|progress| progress.max_unacknowledged_eval_results = max);
-    }
-
     pub async fn wait_for_eval_result_slot(&self, writer: &ReconnectingWriter) {
         let mut acknowledged = self.0.subscribe();
         loop {
-            let acknowledging_session = writer.current_session().filter(|_| {
-                writer
-                    .current_protocol_version()
-                    .is_some_and(|version| version >= EVAL_RESULT_ACKNOWLEDGED_SINCE)
-            });
-            let Some(session) = acknowledging_session else {
-                self.0
-                    .send_modify(|progress| progress.sent_eval_results += 1);
-                return;
-            };
+            let (session, version) = writer.attached_with_protocol().await;
             let has_slot = self.0.send_if_modified(|progress| {
                 if progress.session != session {
                     progress.session = session;
                     progress.unacknowledged_eval_results = 0;
                 }
-                let has_slot = progress
-                    .max_unacknowledged_eval_results
-                    .is_none_or(|max| progress.unacknowledged_eval_results < max);
+                let has_slot = version < EVAL_RESULT_ACKNOWLEDGED_SINCE
+                    || progress.unacknowledged_eval_results < EVAL_RESULT_WINDOW;
                 if has_slot {
                     progress.unacknowledged_eval_results += 1;
                     progress.sent_eval_results += 1;
@@ -577,8 +561,6 @@ mod tests {
         assert_eq!(rx1.try_recv(), Err(TryRecvError::Closed));
     }
 
-    use gradient_wire::EVAL_RESULT_WINDOW;
-
     async fn fill_unacknowledged_results(
         assignment: &AssignmentHandle,
         writer: &ReconnectingWriter,
@@ -598,7 +580,6 @@ mod tests {
         let session = crate::testing::mock_session().await;
         let writer = ReconnectingWriter::attached_to(session.writer.clone());
         let assignment = AssignmentHandle::new("a1".into());
-        assignment.set_max_unacknowledged_eval_results(Some(EVAL_RESULT_WINDOW));
         fill_unacknowledged_results(&assignment, &writer).await;
 
         let mut next = std::pin::pin!(assignment.wait_for_eval_result_slot(&writer));
@@ -618,7 +599,6 @@ mod tests {
         let session = crate::testing::mock_session().await;
         let writer = ReconnectingWriter::attached_to(session.writer.clone());
         let assignment = AssignmentHandle::new("a1".into());
-        assignment.set_max_unacknowledged_eval_results(Some(EVAL_RESULT_WINDOW));
         fill_unacknowledged_results(&assignment, &writer).await;
         let mut next = std::pin::pin!(assignment.wait_for_eval_result_slot(&writer));
         assert!(futures::poll!(next.as_mut()).is_pending());
@@ -637,30 +617,66 @@ mod tests {
         assert!(futures::poll!(full.as_mut()).is_pending());
     }
 
-    #[tokio::test]
-    async fn worker_does_not_wait_for_acknowledgement_on_older_server() {
+    async fn mock_session_without_result_acks() -> (
+        gradient_wire::testing::MockServerConn,
+        crate::connection::ProtoWriter,
+    ) {
         let server = gradient_wire::testing::MockProtoServer::bind().await;
-        let (_server_side, conn) = tokio::join!(
+        let (server_side, conn) = tokio::join!(
             server.accept_worker_websocket_with_max_protocol_version(
                 EVAL_RESULT_ACKNOWLEDGED_SINCE - 1
             ),
             crate::connection::ProtoConnection::open(server.url()),
         );
         let (writer, _reader, _flush) = conn.unwrap().split();
-        let writer = ReconnectingWriter::attached_to(writer);
-        let assignment = AssignmentHandle::new("a1".into());
-        assignment.set_max_unacknowledged_eval_results(Some(EVAL_RESULT_WINDOW));
-
-        fill_unacknowledged_results(&assignment, &writer).await;
-        fill_unacknowledged_results(&assignment, &writer).await;
-
-        assert_eq!(assignment.sent_eval_result_count(), 2 * EVAL_RESULT_WINDOW);
+        (server_side, writer)
     }
 
     #[tokio::test]
-    async fn job_without_limit_never_waits_for_acknowledgements() {
+    async fn worker_continues_on_older_server_with_unacknowledged_results() {
         let session = crate::testing::mock_session().await;
         let writer = ReconnectingWriter::attached_to(session.writer.clone());
+        let assignment = AssignmentHandle::new("a1".into());
+        fill_unacknowledged_results(&assignment, &writer).await;
+        let mut next = std::pin::pin!(assignment.wait_for_eval_result_slot(&writer));
+        assert!(futures::poll!(next.as_mut()).is_pending());
+
+        writer.detach();
+        let (_server_side, older) = mock_session_without_result_acks().await;
+        writer.attach(older).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), next)
+            .await
+            .expect("the older server never acknowledges");
+
+        fill_unacknowledged_results(&assignment, &writer).await;
+        fill_unacknowledged_results(&assignment, &writer).await;
+    }
+
+    #[tokio::test]
+    async fn result_waits_for_reconnect_then_unacknowledged() {
+        let writer = ReconnectingWriter::new();
+        let assignment = AssignmentHandle::new("a1".into());
+        let mut first = std::pin::pin!(assignment.wait_for_eval_result_slot(&writer));
+        assert!(futures::poll!(first.as_mut()).is_pending());
+        assert_eq!(assignment.sent_eval_result_count(), 0);
+
+        let session = crate::testing::mock_session().await;
+        writer.attach(session.writer.clone()).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), first)
+            .await
+            .expect("the worker is connected again");
+        for _ in 1..EVAL_RESULT_WINDOW {
+            assignment.wait_for_eval_result_slot(&writer).await;
+        }
+
+        let mut full = std::pin::pin!(assignment.wait_for_eval_result_slot(&writer));
+        assert!(futures::poll!(full.as_mut()).is_pending());
+    }
+
+    #[tokio::test]
+    async fn worker_does_not_wait_for_acknowledgement_on_older_server() {
+        let (_server_side, writer) = mock_session_without_result_acks().await;
+        let writer = ReconnectingWriter::attached_to(writer);
         let assignment = AssignmentHandle::new("a1".into());
 
         fill_unacknowledged_results(&assignment, &writer).await;

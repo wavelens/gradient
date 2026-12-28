@@ -451,7 +451,6 @@ fn a_flake_job_carries_its_flake_directory() {
         nix_channels: None,
         hide_other_evaluations: false,
         project_id: None,
-        max_unacknowledged_eval_results: None,
     };
     assert_eq!(
         from_bytes::<FlakeJob>(to_bytes(&job, 48).unwrap(), 48).unwrap(),
@@ -483,7 +482,6 @@ fn flake_job_fetch_url_access_round_trips_and_v60_restricted_default() {
         nix_channels: None,
         hide_other_evaluations: false,
         project_id: None,
-        max_unacknowledged_eval_results: None,
     };
     assert_eq!(
         from_bytes::<FlakeJob>(to_bytes(&job, 61).unwrap(), 61).unwrap(),
@@ -520,7 +518,6 @@ fn a_flake_job_from_before_version_80_has_no_project_id() {
         nix_channels: None,
         hide_other_evaluations: false,
         project_id: Some("project".into()),
-        max_unacknowledged_eval_results: None,
     };
 
     assert_eq!(
@@ -577,7 +574,6 @@ fn a_flake_job_and_fetch_result_from_before_version_71_carry_no_nix_channels() {
         ]),
         hide_other_evaluations: false,
         project_id: None,
-        max_unacknowledged_eval_results: None,
     };
     assert_eq!(
         from_bytes::<FlakeJob>(to_bytes(&job, 71).unwrap(), 71).unwrap(),
@@ -1296,7 +1292,6 @@ fn assign_job_message_for_flake_with_git_ssh_key_and_host_keys() -> crate::messa
             nix_channels: None,
             hide_other_evaluations: false,
             project_id: None,
-            max_unacknowledged_eval_results: None,
         })),
         cluster: None,
         ssh_key: Some("-----BEGIN OPENSSH PRIVATE KEY-----".into()),
@@ -1304,36 +1299,6 @@ fn assign_job_message_for_flake_with_git_ssh_key_and_host_keys() -> crate::messa
         https_git_credentials: Vec::new(),
         uncommitted_input_paths: Vec::new(),
         git_credential_scope: None,
-    }
-}
-
-#[test]
-fn protocol_before_80_omits_unacknowledged_results_limit() {
-    use crate::codec::{from_bytes, to_bytes};
-    use crate::messages::ServerMessage;
-    use crate::types::Job;
-
-    let since = crate::EVAL_RESULT_ACKNOWLEDGED_SINCE;
-    let mut assign = assign_job_message_for_flake_with_git_ssh_key_and_host_keys();
-    if let ServerMessage::AssignJob {
-        job: Job::Flake(flake),
-        ..
-    } = &mut assign
-    {
-        flake.max_unacknowledged_eval_results = Some(crate::EVAL_RESULT_WINDOW);
-    }
-
-    for (version, received) in [
-        (since, assign.clone()),
-        (
-            since - 1,
-            assign_job_message_for_flake_with_git_ssh_key_and_host_keys(),
-        ),
-    ] {
-        assert_eq!(
-            from_bytes::<ServerMessage>(to_bytes(&assign, version).unwrap(), version).unwrap(),
-            received
-        );
     }
 }
 

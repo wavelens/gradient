@@ -208,12 +208,20 @@ impl ReconnectingWriter {
     }
 
     pub async fn attached(&self) -> u64 {
+        self.attached_with_protocol().await.0
+    }
+
+    pub async fn attached_with_protocol(&self) -> (u64, u16) {
         let mut rx = self.inner.session.subscribe();
-        let session = *rx
-            .wait_for(|s| s.version.is_some())
-            .await
-            .expect("the sender lives as long as the writer");
-        session.number
+        loop {
+            let session = *rx.borrow_and_update();
+            if let Some(version) = session.version {
+                return (session.number, version);
+            }
+            rx.changed()
+                .await
+                .expect("the sender lives as long as the writer");
+        }
     }
 
     pub async fn lost(&self, session: u64) {
