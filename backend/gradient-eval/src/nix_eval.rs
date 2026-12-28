@@ -424,6 +424,30 @@ pub(crate) mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn reopening_store_keeps_shm_lock() {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let root = tempfile::tempdir().unwrap();
+        let store_uri = format!("local?root={}", root.path().display());
+        let evaluator = NixEvaluator::new(EvalMode::PureEvalOn, None, None, None, None).unwrap();
+        let _first = Store::open(&evaluator.ctx, Some(&store_uri)).unwrap();
+        let _second = Store::open(&evaluator.ctx, Some(&store_uri)).unwrap();
+
+        let shm_file = root.path().join("nix/var/nix/db/db.sqlite-shm");
+        let inode = std::fs::metadata(shm_file).unwrap().ino();
+        let process_id = format!(" {} ", std::process::id());
+        let locks = std::fs::read_to_string("/proc/locks").unwrap();
+        assert!(
+            locks
+                .lines()
+                .any(|lock| lock.contains(&process_id)
+                    && lock.ends_with(&format!(":{inode} 128 128"))),
+            "SQLite connections hold a shared lock at byte 128 of the `-shm` file while open. Another process can truncate the file without that lock. SIGBUS is then fatal to the process."
+        );
+    }
+
     #[test]
     fn repeated_resolves_match_fresh_flake() {
         let flake = tempfile::tempdir().unwrap();
