@@ -645,6 +645,7 @@ fn measure_one_request_per_worker(
             local_store: scenario.workers_send_bloom_filters.then_some(filter),
             available_build_slots: 1,
             time_until_free: None,
+            running_job_end_times: Vec::new(),
         })
         .collect();
     let started = Instant::now();

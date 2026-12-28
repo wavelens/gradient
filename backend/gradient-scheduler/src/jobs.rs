@@ -4,7 +4,8 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -863,9 +864,55 @@ fn job_score_minus_wait_until_free(sc: &ScoredCandidate, time_until_free: Option
     sc.total - wait_secs * ESTIMATED_TIME_POINTS_PER_SEC
 }
 
-fn can_be_left_to_another_worker(job: &PendingJob) -> bool {
-    matches!(job, PendingJob::Compute(build) if !build.chain.is_chain_step
-        && build.critical_path_seconds < NO_WAIT_DOWNSTREAM_BUILD_SECONDS)
+fn remaining_build_time(expected_end: Instant, now: Instant) -> Duration {
+    expected_end
+        .checked_duration_since(now)
+        .unwrap_or_else(|| now.duration_since(expected_end))
+}
+
+fn worker_wait_durations(
+    other: &HigherScoringWorker<'_>,
+    instance: &InstanceContext,
+    most_builds: usize,
+    now: Instant,
+) -> BinaryHeap<Reverse<Duration>> {
+    let caps = other.caps.as_ref();
+    let durations = caps
+        .and_then(|caps| caps.metrics)
+        .and_then(|metrics| metrics.first_assignment_durations);
+    let start_delay = Duration::from_secs_f64(
+        instance.seconds_until_job_start(Some(&other.worker_id), durations),
+    );
+    let free_slots = match other.time_until_free {
+        Some(_) => 0,
+        None => (other.available_build_slots as usize).min(most_builds),
+    };
+    other
+        .running_job_end_times
+        .iter()
+        .map(|expected_end| remaining_build_time(*expected_end, now))
+        .chain(std::iter::repeat_n(start_delay, free_slots))
+        .map(Reverse)
+        .collect()
+}
+
+fn claim_slot_before_wake(
+    wait_durations: &mut [BinaryHeap<Reverse<Duration>>],
+    start_delay_secs: f64,
+    build_secs: Option<f64>,
+    allowed: impl Fn(usize) -> bool,
+) -> Option<usize> {
+    let (index, wait) = wait_durations
+        .iter()
+        .enumerate()
+        .filter_map(|(index, waits)| Some((index, waits.peek()?.0)))
+        .filter(|(index, wait)| wait.as_secs_f64() < start_delay_secs && allowed(*index))
+        .min_by_key(|(_, wait)| *wait)?;
+    wait_durations[index].pop();
+    if let Some(build_time) = build_secs.and_then(|secs| Duration::try_from_secs_f64(secs).ok()) {
+        wait_durations[index].push(Reverse(wait.saturating_add(build_time)));
+    }
+    Some(index)
 }
 
 fn can_wait_for_busy_worker(
@@ -880,7 +927,8 @@ fn can_wait_for_busy_worker(
     let ready_for = (own.scored_at - job.ready_at())
         .to_std()
         .unwrap_or_default();
-    can_be_left_to_another_worker(job)
+    matches!(job, PendingJob::Compute(build) if !build.chain.is_chain_step
+        && build.critical_path_seconds < NO_WAIT_DOWNSTREAM_BUILD_SECONDS)
         && wait.as_secs_f64() <= missing_input_fetch_secs(own) - missing_input_fetch_secs(other)
         && ready_for < Duration::from_secs(MAX_BUSY_WORKER_WAIT_SECONDS)
 }
@@ -1433,7 +1481,8 @@ pub fn max_pending_jobs_to_score(remaining_job_slots: usize) -> usize {
 /// An idle worker can skip a build when another worker can get a higher score, such as an idle
 /// worker with a free build slot or a busy worker with a slot that can become free within 30
 /// seconds and more of the build's inputs already in its local store. Builds go to the worker
-/// with the highest score, not to the worker that requested them first.
+/// with the highest score, not to the worker that requested them first. Workers with a start delay
+/// also see full workers here, with the predicted end times of their running jobs.
 pub struct HigherScoringWorker<'a> {
     pub worker_id: String,
     pub authorized: ProjectAccess,
@@ -1441,6 +1490,7 @@ pub struct HigherScoringWorker<'a> {
     pub local_store: Option<&'a WorkerStorePathBloomFilter>,
     pub available_build_slots: u32,
     pub time_until_free: Option<Duration>,
+    pub running_job_end_times: Vec<Instant>,
 }
 
 pub struct RankedCandidates {
@@ -1451,6 +1501,7 @@ pub struct RankedCandidates {
     rejected_job_ids: HashSet<String>,
     exec_peers: Vec<ExecPeer>,
     free_slots_by_worker: HashMap<String, u32>,
+    slot_free_after_by_worker: HashMap<String, BinaryHeap<Reverse<Duration>>>,
     jobs_left_to_others: HashSet<String>,
     pub(crate) worker_context: serde_json::Value,
     pub(crate) instance_context: serde_json::Value,
@@ -1965,6 +2016,7 @@ impl JobTracker {
             rejected_job_ids: HashSet::new(),
             exec_peers: exec_peers.to_vec(),
             free_slots_by_worker: HashMap::new(),
+            slot_free_after_by_worker: HashMap::new(),
             jobs_left_to_others: HashSet::new(),
             worker_context,
             instance_context: serde_json::to_value(instance.for_worker(worker_id))
@@ -2326,40 +2378,12 @@ impl JobTracker {
     ) -> bool {
         self.connected_non_draining_workers_with_project_access_and_capabilities
             .iter()
-            .any(|other| {
-                other.0 != worker_id && self.worker_allowed_for_job(other, job_id, job, now)
-            })
-    }
-
-    fn worker_allowed_for_job(
-        &self,
-        (worker_id, access, caps): &(String, ProjectAccess, WorkerCaps),
-        job_id: &str,
-        job: &PendingJob,
-        now: Instant,
-    ) -> bool {
-        visible_to(job, access, Some(caps))
-            && worker_has_memory_for_job(job, caps)
-            && !self.worker_rejected_job(worker_id, job_id, now)
-    }
-
-    fn connected_workers_starting_sooner_than_asking_worker(
-        &self,
-        worker_id: &str,
-        start_delay_secs: f64,
-        instance: &gradient_pool::score::InstanceContext,
-    ) -> Vec<&(String, ProjectAccess, WorkerCaps)> {
-        if start_delay_secs <= 0.0 {
-            return Vec::new();
-        }
-        self.connected_non_draining_workers_with_project_access_and_capabilities
-            .iter()
-            .filter(|(other, _, caps)| {
-                let durations = caps.metrics.and_then(|m| m.first_assignment_durations);
+            .any(|(other, access, caps)| {
                 other != worker_id
-                    && instance.seconds_until_job_start(Some(other), durations) < start_delay_secs
+                    && visible_to(job, access, Some(caps))
+                    && worker_has_memory_for_job(job, caps)
+                    && !self.worker_rejected_job(other, job_id, now)
             })
-            .collect()
     }
 
     fn first_build_no_better_idle_worker(
@@ -2374,19 +2398,15 @@ impl JobTracker {
             worker_id,
             scored,
             free_slots_by_worker,
+            slot_free_after_by_worker,
             jobs_left_to_others,
             ..
         } = ranked;
         let start_delay_secs = scored.first().map_or(0.0, |(_, sc)| sc.start_delay_secs());
-        let sooner_workers = self.connected_workers_starting_sooner_than_asking_worker(
-            worker_id,
-            start_delay_secs,
-            instance,
-        );
         let mut passing = scored
             .iter()
             .filter(|(id, sc)| wins(sc) && !jobs_left_to_others.contains(id));
-        if higher_scoring_workers.is_empty() && sooner_workers.is_empty() {
+        if higher_scoring_workers.is_empty() {
             return passing.next().map(|(id, _)| id.clone());
         }
         let now = Instant::now();
@@ -2414,6 +2434,19 @@ impl JobTracker {
                     .unwrap_or(other.available_build_slots)
             })
             .collect();
+        let mut listed = HashSet::new();
+        let mut wait_durations: Vec<BinaryHeap<Reverse<Duration>>> = higher_scoring_workers
+            .iter()
+            .filter(|_| start_delay_secs > 0.0)
+            .map(|other| {
+                if !listed.insert(&other.worker_id) {
+                    return BinaryHeap::new();
+                }
+                slot_free_after_by_worker
+                    .remove(&other.worker_id)
+                    .unwrap_or_else(|| worker_wait_durations(other, instance, scored.len(), now))
+            })
+            .collect();
         let mut skipped_jobs = Vec::new();
         let mut first_available_build_job_id = None;
 
@@ -2422,13 +2455,26 @@ impl JobTracker {
                 continue;
             };
             let ready_secs = (own.scored_at - job.ready_at()).as_seconds_f64();
-            let sooner_worker = sooner_workers.iter().find(|other| {
-                ready_secs < start_delay_secs
-                    && can_be_left_to_another_worker(job)
-                    && self.worker_allowed_for_job(other, job_id, job, now)
-            });
-            if let Some((other, ..)) = sooner_worker {
-                skipped_jobs.push((job_id, own, job.ready_at(), other.clone()));
+            if matches!(job, PendingJob::Compute(build) if ready_secs < start_delay_secs
+                && build.critical_path_seconds < NO_WAIT_DOWNSTREAM_BUILD_SECONDS)
+                && let Some(i) = claim_slot_before_wake(
+                    &mut wait_durations,
+                    start_delay_secs,
+                    own.expected_slot_busy_seconds(job)
+                        .map(|secs| secs - start_delay_secs),
+                    |i| {
+                        let other = &higher_scoring_workers[i];
+                        let caps = other.caps.as_ref();
+                        !rejected[i].contains(job_id)
+                            && visible_to(job, &other.authorized, caps)
+                            && caps.is_none_or(|caps| worker_has_memory_for_job(job, caps))
+                    },
+                )
+            {
+                let other = higher_scoring_workers[i].worker_id.clone();
+                free_slots[i] = free_slots[i].saturating_sub(1);
+                free_slots_by_worker.insert(other.clone(), free_slots[i]);
+                skipped_jobs.push((job_id, own, job.ready_at(), other));
                 continue;
             }
             let own_score = job_score_minus_wait_until_free(own, None);
@@ -2492,6 +2538,11 @@ impl JobTracker {
                 waits_secs = higher_scoring_workers[i].time_until_free.unwrap_or_default().as_secs_f64(),
                 "build left to a worker with a higher score"
             );
+        }
+        for (other, waits) in higher_scoring_workers.iter().zip(wait_durations) {
+            slot_free_after_by_worker
+                .entry(other.worker_id.clone())
+                .or_insert(waits);
         }
         for (job_id, own, ready_at, better_worker) in skipped_jobs {
             self.refusals.record_refusal(
@@ -8126,6 +8177,7 @@ mod tests {
             local_store,
             available_build_slots,
             time_until_free: None,
+            running_job_end_times: Vec::new(),
         }
     }
 
@@ -8244,89 +8296,121 @@ mod tests {
         }
     }
 
-    fn take_build_ready_for(
-        ready_secs: i64,
-        other_worker: &str,
-        other_caps: WorkerCaps,
-    ) -> Option<String> {
-        take_adjusted_build(
-            other_worker,
-            other_caps,
-            &scoring_context_late_start_after_idle(),
-            |build| {
-                build.ready_at = gradient_types::now() - chrono::Duration::seconds(ready_secs);
-            },
-        )
+    fn worker_without_free_slot(ends_in_secs: &[i64]) -> HigherScoringWorker<'static> {
+        let now = Instant::now();
+        HigherScoringWorker {
+            caps: Some(build_caps(&["x86_64-linux"], &[])),
+            running_job_end_times: ends_in_secs
+                .iter()
+                .map(|secs| {
+                    let distance = Duration::from_secs(secs.unsigned_abs());
+                    if *secs < 0 {
+                        now - distance
+                    } else {
+                        now + distance
+                    }
+                })
+                .collect(),
+            ..higher_scoring_worker("w2", None, 0)
+        }
     }
 
-    fn take_adjusted_build(
-        other_worker: &str,
-        other_caps: WorkerCaps,
-        instance: &InstanceContext,
+    fn sleeping_worker_takes_build(
+        other: HigherScoringWorker<'_>,
+        start_delay_secs: f64,
         adjust: impl FnOnce(&mut PendingComputeJob),
-    ) -> Option<String> {
+    ) -> bool {
         let mut tracker = JobTracker::new();
-        tracker.replace_connected_workers(vec![
-            ("w1".into(), ProjectAccess::AllProjects, idle_build_caps()),
-            (other_worker.into(), ProjectAccess::AllProjects, other_caps),
-        ]);
         tracker.add_pending("build:a".into(), build_with_inputs(&[], 0, adjust));
-        take_build_after_idle(&mut tracker, &[], instance)
+        let instance = scoring_context_with_start_delay(start_delay_secs);
+        take_build_after_idle(&mut tracker, &[other], &instance).is_some()
     }
 
     #[test]
     fn build_waits_for_a_full_worker_no_longer_than_the_start_delay() {
-        let full = || build_caps(&["x86_64-linux"], &[]);
+        let taken_after = |ready_secs| {
+            sleeping_worker_takes_build(worker_without_free_slot(&[10]), 50.0, |build| {
+                build.ready_at = gradient_types::now() - chrono::Duration::seconds(ready_secs);
+            })
+        };
 
-        assert_eq!(take_build_ready_for(0, "w2", full()), None);
-        assert_eq!(take_build_ready_for(45, "w2", full()), None);
-        assert_eq!(
-            take_build_ready_for(51, "w2", full()).as_deref(),
-            Some("build:a")
-        );
+        assert!(!taken_after(0));
+        assert!(!taken_after(45));
+        assert!(taken_after(51));
     }
 
     #[test]
-    fn awake_worker_does_not_leave_a_build_to_a_full_worker() {
-        let taken = take_adjusted_build(
-            "w2",
-            build_caps(&["x86_64-linux"], &[]),
-            &scoring_context_with_start_delay(0.4),
-            |_| {},
-        );
-        assert_eq!(taken.as_deref(), Some("build:a"));
+    fn sleeping_worker_defers_only_when_full_worker_frees_slot_first() {
+        let taken = |ends: &[i64], start_delay_secs| {
+            sleeping_worker_takes_build(worker_without_free_slot(ends), start_delay_secs, |_| {})
+        };
+
+        assert!(!taken(&[45], 50.0));
+        assert!(!taken(&[400, 45], 50.0));
+        assert!(taken(&[55], 50.0));
+        assert!(taken(&[], 50.0));
+        assert!(taken(&[0], 0.4));
     }
 
     #[test]
     fn urgent_builds_never_wait_for_a_full_worker() {
         let taken = |adjust: fn(&mut PendingComputeJob)| {
-            take_adjusted_build(
-                "w2",
-                build_caps(&["x86_64-linux"], &[]),
-                &scoring_context_late_start_after_idle(),
-                adjust,
-            )
+            sleeping_worker_takes_build(worker_without_free_slot(&[10]), 50.0, adjust)
         };
 
-        assert_eq!(taken(|build| build.critical_path_seconds = 599.0), None);
-        assert_eq!(
-            taken(|build| build.critical_path_seconds = 600.0).as_deref(),
-            Some("build:a")
-        );
-        assert_eq!(
-            taken(|build| build.chain.is_chain_step = true).as_deref(),
-            Some("build:a")
-        );
+        assert!(!taken(|build| build.critical_path_seconds = 599.0));
+        assert!(!taken(|build| build.chain.is_chain_step = true));
+        assert!(taken(|build| build.critical_path_seconds = 600.0));
+    }
+
+    #[test]
+    fn running_build_wait_uses_lateness() {
+        for (end_in_secs, taken) in [(-20, false), (-55, true)] {
+            let full = worker_without_free_slot(&[end_in_secs]);
+            assert_eq!(
+                sleeping_worker_takes_build(full, 50.0, |_| {}),
+                taken,
+                "{end_in_secs}"
+            );
+        }
+    }
+
+    #[test]
+    fn second_build_uses_sleeping_worker() {
+        for (build_ms, second_is_taken) in
+            [(None, true), (Some(100_000), true), (Some(1_000), false)]
+        {
+            let mut tracker = JobTracker::new();
+            for job_id in ["build:a", "build:b"] {
+                let build = build_with_inputs(&[], 0, |build| {
+                    build.estimate = BuildEstimate::fixed(None, build_ms, 3);
+                });
+                tracker.add_pending(job_id.into(), build);
+            }
+            let taken = take_build_after_idle(
+                &mut tracker,
+                &[worker_without_free_slot(&[30])],
+                &scoring_context_late_start_after_idle(),
+            );
+            assert_eq!(taken.is_some(), second_is_taken, "{build_ms:?}");
+        }
     }
 
     #[test]
     fn late_worker_takes_a_build_that_no_other_worker_can_start_sooner() {
-        let other_architecture = build_caps(&["aarch64-linux"], &[]);
+        let other_architecture = HigherScoringWorker {
+            caps: Some(build_caps(&["aarch64-linux"], &[])),
+            ..worker_without_free_slot(&[10])
+        };
+        let also_sleeping = HigherScoringWorker {
+            caps: Some(idle_build_caps()),
+            ..higher_scoring_worker("w3", None, 1)
+        };
 
-        for (other_worker, caps) in [("w2", other_architecture), ("w3", idle_build_caps())] {
-            assert_eq!(
-                take_build_ready_for(0, other_worker, caps).as_deref(),
-                Some("build:a"),
+        for other in [other_architecture, also_sleeping] {
+            let other_worker = other.worker_id.clone();
+            assert!(
+                sleeping_worker_takes_build(other, 50.0, |_| {}),
                 "{other_worker}"
             );
         }

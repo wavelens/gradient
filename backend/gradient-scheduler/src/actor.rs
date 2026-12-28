@@ -2286,36 +2286,43 @@ impl SchedulerCore {
     ) -> Vec<HigherScoringWorker<'static>> {
         let idle_ids = self.other_idle_build_worker_ids(worker, kind, instance);
         let busy = self.other_busy_build_workers_freeing_soon(worker, kind);
+        let mut full = self.other_build_worker_ids_starting_sooner(worker, kind, instance);
+        let sleeping = !full.is_empty();
+        full.retain(|other| {
+            !idle_ids.contains(other) && !busy.iter().any(|soon| soon.worker_id == *other)
+        });
         idle_ids
             .into_iter()
-            .map(|other| (other, None))
+            .map(|other| (self.free_build_slots(&other, instance), other, None))
             .chain(
                 busy.into_iter()
-                    .map(|soon| (soon.worker_id.clone(), Some(soon))),
+                    .map(|soon| (1, soon.worker_id.clone(), Some(soon))),
             )
-            .map(|(other, freeing)| {
+            .chain(full.into_iter().map(|other| (0, other, None)))
+            .map(|(available_build_slots, other, freeing)| {
                 let (authorized, caps) = self.auth_and_caps(&other);
-                match freeing {
-                    None => HigherScoringWorker {
-                        local_store: None,
-                        available_build_slots: self.free_build_slots(&other, instance),
-                        time_until_free: None,
-                        worker_id: other,
-                        authorized,
-                        caps,
-                    },
-                    Some(soon) => HigherScoringWorker {
-                        local_store: None,
-                        available_build_slots: 1,
-                        time_until_free: Some(soon.time_until_free),
-                        worker_id: other,
-                        authorized,
-                        caps: caps.map(|caps| WorkerCaps {
-                            metrics: Some(soon.metrics),
-                            job_end_resources: soon.job_end_resources,
-                            ..caps
-                        }),
-                    },
+                let running_job_end_times = if sleeping {
+                    self.pool.predicted_slot_end_times(&other)
+                } else {
+                    Vec::new()
+                };
+                let time_until_free = freeing.as_ref().map(|soon| soon.time_until_free);
+                let caps = match freeing {
+                    None => caps,
+                    Some(soon) => caps.map(|caps| WorkerCaps {
+                        metrics: Some(soon.metrics),
+                        job_end_resources: soon.job_end_resources,
+                        ..caps
+                    }),
+                };
+                HigherScoringWorker {
+                    local_store: None,
+                    available_build_slots,
+                    time_until_free,
+                    running_job_end_times,
+                    worker_id: other,
+                    authorized,
+                    caps,
                 }
             })
             .collect()
@@ -2345,6 +2352,37 @@ impl SchedulerCore {
                         .is_some_and(|r| r.holds(other, SlotKind::Build))
                     && !self.vetoes_all_builds(other, kind, instance)
             })
+            .collect()
+    }
+
+    fn other_build_worker_ids_starting_sooner(
+        &self,
+        worker: &str,
+        kind: &JobKind,
+        instance: &InstanceContext,
+    ) -> Vec<String> {
+        use crate::cluster::SlotKind;
+
+        let start_delay_secs = |id: &str| {
+            let metrics = self.pool.metrics_for(id);
+            let durations = metrics.and_then(|metrics| metrics.first_assignment_durations);
+            instance.seconds_until_job_start(Some(id), durations)
+        };
+        let own_delay_secs = start_delay_secs(worker);
+        if !matches!(kind, JobKind::Build) || own_delay_secs <= 0.0 {
+            return Vec::new();
+        }
+        self.pool
+            .non_draining_worker_ids()
+            .filter(|other| {
+                *other != worker
+                    && start_delay_secs(other) < own_delay_secs
+                    && !self
+                        .reservation
+                        .as_ref()
+                        .is_some_and(|r| r.holds(other, SlotKind::Build))
+            })
+            .map(str::to_owned)
             .collect()
     }
 
@@ -4789,6 +4827,52 @@ mod tests {
             }),
             "{refusals:?}"
         );
+    }
+
+    #[test]
+    fn others_include_build_ends_for_sleeping_worker_only() {
+        let mut core = core_with_a_sixteen_core_network_worker();
+        core.pool.set_job_limit("net", &JobKind::Build, 1);
+        let ends_at = Instant::now() + Duration::from_secs(40);
+        core.pool.assign_job(
+            "net",
+            "build:running",
+            JobKind::Build,
+            1_000,
+            1_000,
+            Some(ends_at),
+        );
+        pending_heavy_build(&mut core, 1_000);
+        let instance_with_start_delay = |start_delay_secs| InstanceContext {
+            starts_after_idle_by_worker: Arc::new(HashMap::from([(
+                "w1".to_owned(),
+                vec![
+                    gradient_pool::score::WorkerStartSample {
+                        idle_secs: 0.0,
+                        start_delay_secs,
+                    };
+                    3
+                ],
+            )])),
+            ..InstanceContext::default()
+        };
+        let build_ends = |instance: &InstanceContext| -> Vec<(u32, Instant)> {
+            core.list_higher_scoring_workers("w1", &JobKind::Build, instance)
+                .into_iter()
+                .flat_map(|other| {
+                    let slots = other.available_build_slots;
+                    let ends = other.running_job_end_times.into_iter();
+                    ends.map(move |end| (slots, end))
+                })
+                .collect()
+        };
+
+        assert_eq!(build_ends(&instance_with_start_delay(50.0)), [(0, ends_at)]);
+        assert!(build_ends(&instance_with_start_delay(0.0)).is_empty());
+        for (start_delay_secs, assigned) in [(50.0, 0), (30.0, 1)] {
+            let instance = instance_with_start_delay(start_delay_secs);
+            assert_eq!(core.assign_pending_jobs("w1", &instance).len(), assigned);
+        }
     }
 
     #[test]
