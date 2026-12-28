@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-use std::cell::LazyCell;
+use std::cell::{Cell, LazyCell};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -2529,13 +2529,14 @@ impl JobTracker {
             let can_be_left = matches!(job, PendingJob::Compute(build)
                 if ready_secs < start_delay_secs
                     && build.critical_path_seconds < NO_WAIT_DOWNSTREAM_BUILD_SECONDS);
+            let starts_at_once = Cell::new(false);
             let sooner = higher_scoring_workers
                 .iter()
                 .enumerate()
+                .take_while(|_| can_be_left && !starts_at_once.get())
                 .filter(|(i, other)| {
                     let caps = other.caps.as_ref();
-                    can_be_left
-                        && !rejected[*i].contains(job_id)
+                    !rejected[*i].contains(job_id)
                         && visible_to(job, &other.authorized, caps)
                         && caps.is_none_or(|caps| worker_has_memory_for_job(job, caps))
                 })
@@ -2575,6 +2576,7 @@ impl JobTracker {
                     )?;
                     Some((i, index, forecast.slots_by_free_after[index].free_after))
                 })
+                .inspect(|(_, _, free_after)| starts_at_once.set(free_after.is_zero()))
                 .min_by_key(|(_, _, free_after)| *free_after);
             if let Some((i, index, _)) = sooner {
                 let other = &higher_scoring_workers[i];
