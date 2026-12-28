@@ -800,7 +800,8 @@ async fn a07_an_unconfirmed_abort_is_reaped_after_the_grace() {
     case.finish().await;
 }
 
-async fn aborted_assignment_case() -> (SchedulerCase, EvaluationId, String, DispatchedJobId) {
+async fn aborted_assignment_build_queued() -> (SchedulerCase, EvaluationId, String, DispatchedJobId)
+{
     let (e1, e2) = (EvaluationId::now_v7(), EvaluationId::now_v7());
     let case = SchedulerCase::start(
         shape()
@@ -828,11 +829,72 @@ async fn aborted_assignment_case() -> (SchedulerCase, EvaluationId, String, Disp
     case.upstream_probed(&[&parent_path]).await;
     case.transition(Transition::EvalStreamCompleted { evaluation: e2 })
         .await;
+    case.build_kick_pass().await;
     assert_eq!(case.sb(B).await.status, BuildStatus::Queued);
+    assert!(case.request_job(W1, JobKind::Build).await.is_none());
+
+    (case, e2, parent_path, assignment)
+}
+
+async fn aborted_assignment_case() -> (SchedulerCase, EvaluationId, String, DispatchedJobId) {
+    let (case, e2, parent_path, assignment) = aborted_assignment_build_queued().await;
     assert_eq!(case.abort_build(e2, &parent_path).await, Ok(()));
     case.settled().await;
+    let b = case.key(B).await;
 
     (case, e2, b, assignment)
+}
+
+async fn assert_offered_again_once(case: &SchedulerCase, worker: &str) {
+    case.settled().await;
+    let build = case.sb(B).await;
+    assert_eq!(build.status, BuildStatus::Queued);
+
+    case.build_kick_pass().await;
+    case.request_job(worker, JobKind::Build).await.expect(
+        "the scheduler offers build:B again without waiting for the next full check of the queue",
+    );
+    case.ctx.memory.startable_set.enter([build.derivation]);
+    case.build_kick_pass().await;
+
+    assert!(case.request_job(worker, JobKind::Build).await.is_none());
+    let assignments = case.dispatched_jobs_of(B).await;
+    let open = assignments.iter().filter(|row| row.finished_at.is_none());
+    assert_eq!((assignments.len(), open.count()), (2, 1));
+}
+
+#[tokio::test]
+async fn old_abort_confirmation_requeues_needed_build() {
+    let (case, _, _, assignment) = aborted_assignment_build_queued().await;
+    let b = case.key(B).await;
+
+    case.fail(W1, &b, assignment, failure(BuildFailureKind::Aborted))
+        .await;
+
+    assert_offered_again_once(&case, W1).await;
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn unconfirmed_abort_expiry_requeues_build_for_other_evaluation() {
+    let (case, _, _, _) = aborted_assignment_build_queued().await;
+    let b = case.key(B).await;
+
+    assert_eq!(case.reap_overdue_aborts(Duration::ZERO).await, [b]);
+
+    assert_offered_again_once(&case, W1).await;
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn worker_disconnect_before_abort_confirmation_reoffers_build() {
+    let (case, _, _, _) = aborted_assignment_build_queued().await;
+
+    case.disconnect(W1).await;
+    case.connect(W2, w_all()).await;
+
+    assert_offered_again_once(&case, W2).await;
+    case.finish().await;
 }
 
 #[tokio::test]

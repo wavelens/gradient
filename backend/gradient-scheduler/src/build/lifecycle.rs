@@ -215,11 +215,6 @@ pub(crate) async fn requeue_cluster_members(db: &DbContext, graph: &Graph, jobs:
     {
         warn!(error = %e, "requeue of cluster member builds did not reach the graph writer");
     }
-    db.memory.startable_set.enter(
-        jobs.iter()
-            .filter_map(|job| job.derivation_build_job())
-            .map(|(_, build)| build.derivation),
-    );
 
     for job in jobs.iter().filter(|j| j.derivation_build().is_none()) {
         match by_id::<EEvaluation, _>(&db.worker_db, job.evaluation_id()).await {

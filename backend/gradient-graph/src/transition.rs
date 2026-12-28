@@ -1123,6 +1123,7 @@ async fn settle_queued_builds(ctx: &DbContext, derivations: &[DerivationId]) -> 
     let mut settled = unpromote_ungated(&ctx.worker_db, derivations).await?;
     settled
         .extend(gradient_db::graph::can_start::settle_created(&ctx.worker_db, derivations).await?);
+    ctx.memory.startable_set.enter(derivations.iter().copied());
     emit_transition_effects(ctx, &settled).await?;
     gradient_db::status::finalize_evals_for_derivations(ctx, derivations).await?;
     Ok(())

@@ -1390,6 +1390,36 @@ async fn a_claim_batch_is_one_writer_transaction_and_an_abort_before_it_wins() {
 }
 
 #[tokio::test]
+async fn requeue_only_needed_without_open_deps() {
+    let case = Case::start(three_queued_leaf_builds(EvaluationId::now_v7())).await;
+    case.override_sb(Q, |build| build.blocking_deps = 1).await;
+    case.override_sb(R, |build| build.wanted = false).await;
+    let mut shared_builds = Vec::new();
+    for path in [P, Q, R] {
+        shared_builds.push(case.sb(path).await.id);
+    }
+    case.ctx.memory.startable_set.take();
+
+    case.transition(Transition::OrphanedBuilds {
+        shared_builds,
+        cause: OrphanCause::WorkerLost,
+        observed_peak_ram_mb: Default::default(),
+    })
+    .await;
+
+    let moves = case.ctx.memory.startable_set.take();
+    assert_eq!(
+        moves.entered.into_iter().collect::<BTreeSet<_>>(),
+        case.ids(&[P]).await
+    );
+    assert_eq!(
+        moves.left.into_iter().collect::<BTreeSet<_>>(),
+        case.ids(&[Q, R]).await
+    );
+    case.finish_with_drift().await;
+}
+
+#[tokio::test]
 async fn t21_build_job_abort_of_a_failed_evaluation_aborts_its_builds_and_keeps_builds_another_evaluation_wants()
  {
     let (e1, e2) = (EvaluationId::now_v7(), EvaluationId::now_v7());
