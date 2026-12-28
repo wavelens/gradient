@@ -33,18 +33,21 @@ let
       separateDebugInfo = false;
     });
 
-  exampleWithCounterFiles = runCommand "nix-code-counters" {
-    nativeBuildInputs = [ (instrumentedNix.nix-cli.override { withMimalloc = false; }) ];
-    env = {
-      GC_DONT_GC = "1";
-      NIX_CONFIG = "restrict-eval = true";
-      NIX_PATH = "nixpkgs=${nixpkgs}:record-library-usage=${./record-library-usage.nix}";
-    };
-  } ''
+  exampleWithCounterFiles = runCommand "nix-code-counters"
+    {
+      nativeBuildInputs = [ (instrumentedNix.nix-cli.override { withMimalloc = false; }) ];
+      env = {
+        GC_DONT_GC = "1";
+        NIX_CONFIG = "restrict-eval = true";
+        NIX_PATH = "nixpkgs=${nixpkgs}:record-library-usage=${./record-library-usage.nix}";
+      };
+    } ''
     export HOME=$TMPDIR NIX_CONF_DIR=$TMPDIR NIX_STATE_DIR=$TMPDIR GCOV_PREFIX=$TMPDIR/gcov-counter-dir
     nix-instantiate --eval --raw --store "dummy://?read-only=false" "<record-library-usage>" \
       --argstr system ${stdenv.hostPlatform.system}
-    mv "$GCOV_PREFIX"/*/*/src $out
+    find "$GCOV_PREFIX" -name "*.gcda" | while read -r counter_file; do
+      install -Dm644 "$counter_file" "$out/''${counter_file##*/src/}"
+    done
   '';
 
   # GCC can optimize the libraries with the counts that were recorded during an example evaluation.
@@ -54,6 +57,7 @@ let
         preBuild = ''
           cp -r --no-preserve=mode "${exampleWithCounterFiles}/''${PWD##*/src/}/." .
         '' + previousBuildAttrs.preBuild or "";
-      }));
+      }
+    ));
 in
 (if canBuildWithProfile then profileOptimizedLibraries else patchedNixWithoutProfile).nix-everything
