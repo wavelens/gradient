@@ -1335,16 +1335,14 @@ impl SchedulerCore {
             if remaining_job_slots == 0 {
                 break;
             }
-            if matches!(kind, JobKind::Build) && self.pool.has_capacity(worker, &kind) {
-                let cpu_full = self.vetoes_all_builds(worker, &kind, &instance);
-                self.tracker.note_cpu_full(worker, cpu_full);
-            }
             let slot = crate::cluster::SlotKind::from(&kind);
             if self
                 .reservation
                 .as_ref()
                 .is_some_and(|r| r.holds(worker, slot))
-                || !self.can_take_job(worker, &kind, &instance)
+                || !self.pool.has_capacity(worker, &kind)
+                || (self.vetoes_all_builds(worker, &kind, &instance)
+                    && !self.record_full_cpu_refusals(worker))
             {
                 continue;
             }
@@ -1441,6 +1439,16 @@ impl SchedulerCore {
     fn has_non_build_job(&self, worker: &str) -> bool {
         let (authorized, caps) = self.auth_and_caps(worker);
         self.tracker.has_non_build_job(
+            worker,
+            &authorized,
+            caps.as_ref(),
+            self.pool.worker_local_store_bloom_filter(worker),
+        )
+    }
+
+    fn record_full_cpu_refusals(&mut self, worker: &str) -> bool {
+        let (authorized, caps) = self.auth_and_caps(worker);
+        self.tracker.record_full_cpu_refusals(
             worker,
             &authorized,
             caps.as_ref(),
@@ -4773,11 +4781,29 @@ mod tests {
             .expect("the wait has refusals");
         assert!(
             refusals.iter().any(|refusal| {
-                refusal["refusal_reasons"] == serde_json::json!(["CoreSaturationRule"])
-                    && refusal.get("score").is_none()
+                refusal["rule"] == "CoreSaturationRule" && refusal["last_worker_id"] == "w1"
             }),
             "{refusals:?}"
         );
+    }
+
+    #[test]
+    fn a_substitution_has_no_refusal_of_a_full_cpu() {
+        let mut core = core_with_a_sixteen_core_network_worker();
+        run_builds_reserving_cpu_with_pending_build(&mut core, "net", 16_000);
+        let shared_build = DerivationBuildId::now_v7();
+        let mut substitution =
+            crate::test_jobs::substitution_job(ProjectId::now_v7(), shared_build, Vec::new());
+        substitution.ready_at = gradient_types::now() - chrono::Duration::seconds(10);
+        core.tracker.add_pending(
+            crate::jobs::build_job_key(shared_build),
+            PendingJob::Compute(substitution),
+        );
+
+        let picked = core.assign_pending_jobs("net", &InstanceContext::default());
+
+        assert_eq!(picked.len(), 1);
+        assert_eq!(picked[0].assignment_record.prior_refusals, None);
     }
 
     #[test]

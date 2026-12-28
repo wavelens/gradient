@@ -5,41 +5,44 @@
  */
 
 use chrono::{NaiveDateTime, TimeDelta};
+use gradient_entity::dispatched_job::JobRefusal;
 use gradient_pool::score::ScoreBreakdown;
-use gradient_pool::score::rules::CoreSaturationRule;
 use std::collections::HashMap;
+use std::hash::{BuildHasher, RandomState};
 
-const MAX_REFUSALS_PER_JOB: usize = 16;
+const MAX_COUNTED_WORKERS_PER_REASON: usize = 64;
 const MIN_READY_TIME_FOR_REFUSALS: TimeDelta = TimeDelta::seconds(1);
 
-#[derive(Debug, Clone, PartialEq, serde::Serialize)]
-pub struct JobRefusal {
-    pub worker_id: String,
-    pub refusal_reasons: Vec<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub kept_for_worker_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub score: Option<f64>,
-    pub first_refused_at: NaiveDateTime,
-    pub last_refused_at: NaiveDateTime,
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum RefusalReason<'a> {
+    Rule(&'a str),
+    KeptForWorker(&'a str),
 }
 
-/// Workers with a full CPU receive no build scoring at all. Schedulers store those refusals once
-/// per worker and add them to the job at job start.
+impl RefusalReason<'_> {
+    fn describes(self, refusal: &JobRefusal) -> bool {
+        match self {
+            Self::Rule(rule) => refusal.rule.as_deref() == Some(rule),
+            Self::KeptForWorker(_) => refusal.kept_for_worker_id.is_some(),
+        }
+    }
+}
+
 #[derive(Debug)]
-struct CpuFullRefusalPeriod {
-    first_refused_at: NaiveDateTime,
-    last_refused_at: NaiveDateTime,
-    cpu_full: bool,
+struct CountedRefusal {
+    refusal: JobRefusal,
+    counted_worker_hashes: Vec<u64>,
 }
 
 #[derive(Debug, Default)]
 pub(crate) struct JobRefusals {
-    by_job: HashMap<String, Vec<JobRefusal>>,
-    cpu_full_by_worker: HashMap<String, CpuFullRefusalPeriod>,
+    by_job: HashMap<String, Vec<CountedRefusal>>,
+    worker_id_hasher: RandomState,
 }
 
-fn refusal_reasons(breakdown: &ScoreBreakdown) -> impl Iterator<Item = &str> {
+pub(crate) fn refusing_rules(
+    breakdown: &ScoreBreakdown,
+) -> impl Iterator<Item = RefusalReason<'_>> {
     let lowest_rule = breakdown
         .rules
         .iter()
@@ -51,99 +54,85 @@ fn refusal_reasons(breakdown: &ScoreBreakdown) -> impl Iterator<Item = &str> {
         .iter()
         .map(String::as_str)
         .chain(lowest_rule)
+        .map(RefusalReason::Rule)
+}
+
+impl CountedRefusal {
+    fn first(reason: RefusalReason<'_>, worker_id: &str, now: NaiveDateTime) -> Self {
+        let (rule, kept_for_worker_id) = match reason {
+            RefusalReason::Rule(rule) => (Some(rule.to_owned()), None),
+            RefusalReason::KeptForWorker(better) => (None, Some(better.to_owned())),
+        };
+        Self {
+            refusal: JobRefusal {
+                rule,
+                kept_for_worker_id,
+                last_worker_id: worker_id.to_owned(),
+                refusing_worker_count: 0,
+                first_refused_at: now,
+                last_refused_at: now,
+            },
+            counted_worker_hashes: Vec::new(),
+        }
+    }
+
+    fn repeat(
+        &mut self,
+        reason: RefusalReason<'_>,
+        worker_id: &str,
+        worker_id_hash: u64,
+        now: NaiveDateTime,
+    ) {
+        if let (RefusalReason::KeptForWorker(better), Some(last)) =
+            (reason, &mut self.refusal.kept_for_worker_id)
+        {
+            better.clone_into(last);
+        }
+        worker_id.clone_into(&mut self.refusal.last_worker_id);
+        self.refusal.last_refused_at = now;
+        if self.counted_worker_hashes.len() < MAX_COUNTED_WORKERS_PER_REASON
+            && !self.counted_worker_hashes.contains(&worker_id_hash)
+        {
+            self.counted_worker_hashes.push(worker_id_hash);
+            self.refusal.refusing_worker_count += 1;
+        }
+    }
 }
 
 impl JobRefusals {
-    pub(crate) fn record_refusal(
+    pub(crate) fn record_refusal<'a>(
         &mut self,
         job_id: &str,
         worker_id: &str,
-        breakdown: &ScoreBreakdown,
-        kept_for_worker_id: Option<&str>,
+        reasons: impl IntoIterator<Item = RefusalReason<'a>>,
         now: NaiveDateTime,
         ready_at: impl FnOnce() -> Option<NaiveDateTime>,
     ) {
-        let reasons = || refusal_reasons(breakdown).filter(|_| kept_for_worker_id.is_none());
-        if let Some(known) = self.by_job.get_mut(job_id).and_then(|refusals| {
-            refusals.iter_mut().find(|refusal| {
-                refusal.worker_id == worker_id
-                    && refusal.kept_for_worker_id.as_deref() == kept_for_worker_id
-                    && refusal.refusal_reasons.iter().eq(reasons())
-            })
-        }) {
-            known.last_refused_at = now;
-            known.score = Some(breakdown.total);
-            return;
-        }
-        if ready_at().is_none_or(|ready_at| now - ready_at < MIN_READY_TIME_FOR_REFUSALS) {
-            return;
-        }
-        let refusals = self.by_job.entry(job_id.to_owned()).or_default();
-        if refusals.len() == MAX_REFUSALS_PER_JOB
-            && let Some((oldest, _)) = refusals
+        let refusals = match self.by_job.get_mut(job_id) {
+            Some(refusals) => refusals,
+            None if ready_at().is_none_or(|at| now - at < MIN_READY_TIME_FOR_REFUSALS) => return,
+            None => self.by_job.entry(job_id.to_owned()).or_default(),
+        };
+        let worker_id_hash = self.worker_id_hasher.hash_one(worker_id);
+        for reason in reasons {
+            let known = refusals
                 .iter()
-                .enumerate()
-                .min_by_key(|(_, refusal)| refusal.last_refused_at)
-        {
-            refusals.remove(oldest);
-        }
-        refusals.push(JobRefusal {
-            worker_id: worker_id.to_owned(),
-            refusal_reasons: reasons().map(str::to_owned).collect(),
-            kept_for_worker_id: kept_for_worker_id.map(str::to_owned),
-            score: Some(breakdown.total),
-            first_refused_at: now,
-            last_refused_at: now,
-        });
-    }
-
-    pub(crate) fn note_cpu_full(&mut self, worker_id: &str, cpu_full: bool, now: NaiveDateTime) {
-        match self.cpu_full_by_worker.get_mut(worker_id) {
-            Some(period) if period.cpu_full => {
-                period.last_refused_at = now;
-                period.cpu_full = cpu_full;
-            }
-            _ if cpu_full => {
-                self.cpu_full_by_worker.insert(
-                    worker_id.to_owned(),
-                    CpuFullRefusalPeriod {
-                        first_refused_at: now,
-                        last_refused_at: now,
-                        cpu_full,
-                    },
-                );
-            }
-            _ => {}
+                .position(|known| reason.describes(&known.refusal))
+                .unwrap_or_else(|| {
+                    refusals.push(CountedRefusal::first(reason, worker_id, now));
+                    refusals.len() - 1
+                });
+            refusals[known].repeat(reason, worker_id, worker_id_hash, now);
         }
     }
 
-    pub(crate) fn take_job_refusals(
-        &mut self,
-        job_id: &str,
-        ready_at: NaiveDateTime,
-        now: NaiveDateTime,
-        can_build_job: impl Fn(&str) -> bool,
-    ) -> Vec<JobRefusal> {
-        let mut refusals = self.by_job.remove(job_id).unwrap_or_default();
-        if now - ready_at >= MIN_READY_TIME_FOR_REFUSALS {
-            refusals.extend(
-                self.cpu_full_by_worker
-                    .iter()
-                    .filter(|(worker_id, period)| {
-                        period.last_refused_at > ready_at && can_build_job(worker_id)
-                    })
-                    .map(|(worker_id, period)| JobRefusal {
-                        worker_id: worker_id.clone(),
-                        refusal_reasons: vec![CoreSaturationRule::NAME.to_owned()],
-                        kept_for_worker_id: None,
-                        score: None,
-                        first_refused_at: period.first_refused_at.max(ready_at),
-                        last_refused_at: period.last_refused_at,
-                    }),
-            );
-        }
-        refusals.sort_by_key(|refusal| refusal.first_refused_at);
-        refusals
+    pub(crate) fn take_job_refusals(&mut self, job_id: &str) -> Vec<JobRefusal> {
+        self.by_job
+            .remove(job_id)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|counted| counted.refusal)
+            .collect()
     }
 
     pub(crate) fn forget(&mut self, job_id: &str) {
@@ -167,16 +156,23 @@ mod tests {
     }
 
     fn refuse(refusals: &mut JobRefusals, worker_id: &str, breakdown: &ScoreBreakdown, secs: i64) {
-        refusals.record_refusal("job", worker_id, breakdown, None, at(secs), || Some(at(0)));
+        refusals.record_refusal(
+            "job",
+            worker_id,
+            refusing_rules(breakdown),
+            at(secs),
+            || Some(at(-10)),
+        );
     }
 
-    fn summary(refusals: &[JobRefusal]) -> Vec<(&str, &[String], i64, i64)> {
+    fn summary(refusals: &[JobRefusal]) -> Vec<(&str, &str, u32, i64, i64)> {
         refusals
             .iter()
             .map(|refusal| {
                 (
-                    refusal.worker_id.as_str(),
-                    refusal.refusal_reasons.as_slice(),
+                    refusal.rule.as_deref().unwrap_or_default(),
+                    refusal.last_worker_id.as_str(),
+                    refusal.refusing_worker_count,
                     refusal.first_refused_at.and_utc().timestamp(),
                     refusal.last_refused_at.and_utc().timestamp(),
                 )
@@ -185,28 +181,20 @@ mod tests {
     }
 
     #[test]
-    fn a_repeated_reason_only_moves_the_last_time() {
+    fn each_reason_has_one_entry_for_all_workers() {
         let mut refusals = JobRefusals::default();
         let (ram, cpu) = (vetoed_by(&["Ram"]), vetoed_by(&["Cpu"]));
         for (secs, breakdown) in [(2, &ram), (3, &ram), (4, &cpu), (5, &ram)] {
             refuse(&mut refusals, "w1", breakdown, secs);
         }
-        refuse(&mut refusals, "w2", &ram, 6);
+        refuse(&mut refusals, "w2", &vetoed_by(&["Ram", "Cpu"]), 6);
 
-        let taken = refusals.take_job_refusals("job", at(0), at(9), |_| true);
+        let taken = refusals.take_job_refusals("job");
         assert_eq!(
             summary(&taken),
-            [
-                ("w1", &["Ram".to_owned()][..], 2, 5),
-                ("w1", &["Cpu".to_owned()][..], 4, 4),
-                ("w2", &["Ram".to_owned()][..], 6, 6),
-            ]
+            [("Ram", "w2", 2, 2, 6), ("Cpu", "w2", 2, 4, 6)]
         );
-        assert!(
-            refusals
-                .take_job_refusals("job", at(0), at(9), |_| true)
-                .is_empty()
-        );
+        assert!(refusals.take_job_refusals("job").is_empty());
     }
 
     #[test]
@@ -219,60 +207,55 @@ mod tests {
         };
         refuse(&mut refusals, "w1", &below_zero, 2);
 
-        let taken = refusals.take_job_refusals("job", at(0), at(9), |_| true);
-        assert_eq!(taken[0].refusal_reasons, ["Transfer"]);
-        assert_eq!(taken[0].score, Some(-85.0));
+        let taken = refusals.take_job_refusals("job");
+        assert_eq!(summary(&taken), [("Transfer", "w1", 1, 2, 2)]);
     }
 
     #[test]
-    fn a_job_keeps_the_latest_sixteen_reasons() {
+    fn twenty_refusing_workers_keep_the_first_refusal_time() {
         let mut refusals = JobRefusals::default();
-        for worker in 0..20 {
+        let (ram, both) = (vetoed_by(&["Ram"]), vetoed_by(&["Ram", "Cpu"]));
+        for secs in 0..=600 {
+            for worker in 0..20 {
+                let breakdown = if (secs + worker) % 2 == 0 {
+                    &ram
+                } else {
+                    &both
+                };
+                refuse(&mut refusals, &format!("w{worker}"), breakdown, secs);
+            }
+        }
+
+        let taken = refusals.take_job_refusals("job");
+        assert_eq!(
+            summary(&taken),
+            [("Ram", "w19", 20, 0, 600), ("Cpu", "w19", 20, 0, 600)]
+        );
+    }
+
+    #[test]
+    fn worker_count_stops_at_the_limit() {
+        let mut refusals = JobRefusals::default();
+        for worker in 0..100 {
             refuse(
                 &mut refusals,
                 &format!("w{worker}"),
                 &vetoed_by(&["Ram"]),
-                2 + worker,
+                2,
             );
         }
 
-        let taken = refusals.take_job_refusals("job", at(0), at(30), |_| true);
-        assert_eq!(taken.len(), MAX_REFUSALS_PER_JOB);
-        assert_eq!(taken[0].worker_id, "w4");
+        let taken = refusals.take_job_refusals("job");
+        assert_eq!(summary(&taken), [("Ram", "w99", 64, 2, 2)]);
     }
 
     #[test]
     fn a_job_that_starts_at_once_has_no_refusals() {
         let mut refusals = JobRefusals::default();
-        refusals.record_refusal("job", "w1", &vetoed_by(&["Ram"]), None, at(0), || {
+        refusals.record_refusal("job", "w1", [RefusalReason::Rule("Ram")], at(0), || {
             Some(at(0))
         });
-        refusals.note_cpu_full("w1", true, at(0));
 
-        assert!(
-            refusals
-                .take_job_refusals("job", at(0), at(0), |_| true)
-                .is_empty()
-        );
-    }
-
-    #[test]
-    fn a_full_cpu_counts_for_the_jobs_that_waited_meanwhile() {
-        let mut refusals = JobRefusals::default();
-        for (secs, cpu_full) in [(2, true), (5, true), (8, false), (9, false)] {
-            refusals.note_cpu_full("w1", cpu_full, at(secs));
-        }
-        let mut taken_by = |ready_at: i64, can_build: bool| {
-            let taken = refusals.take_job_refusals("job", at(ready_at), at(20), |_| can_build);
-            summary(&taken)
-                .iter()
-                .map(|(_, _, first, last)| (*first, *last))
-                .collect::<Vec<_>>()
-        };
-
-        assert_eq!(taken_by(0, true), [(2, 8)]);
-        assert_eq!(taken_by(4, true), [(4, 8)]);
-        assert_eq!(taken_by(10, true), []);
-        assert_eq!(taken_by(0, false), []);
+        assert!(refusals.take_job_refusals("job").is_empty());
     }
 }

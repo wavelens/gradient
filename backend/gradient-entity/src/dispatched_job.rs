@@ -69,6 +69,18 @@ pub enum DispatchedJobOutcome {
     Abandoned = 2,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, utoipa::ToSchema)]
+pub struct JobRefusal {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rule: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kept_for_worker_id: Option<String>,
+    pub last_worker_id: String,
+    pub refusing_worker_count: u32,
+    pub first_refused_at: NaiveDateTime,
+    pub last_refused_at: NaiveDateTime,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, DeriveEntityModel, Deserialize, Serialize)]
 #[sea_orm(table_name = "dispatched_job")]
 pub struct Model {

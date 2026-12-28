@@ -30,7 +30,7 @@ use crate::cluster::{ClusterBook, PendingCluster, ScoreLookup};
 use crate::count::clamp_to_u32;
 pub use crate::exec_job::{ExecAssignment, ExecPeer, PendingExecJob, exec_job_key};
 use crate::input_fetch_vm_needs::UnassignedFetchWithProxyWorkers;
-use crate::job_refusals::JobRefusals;
+use crate::job_refusals::{JobRefusals, RefusalReason, refusing_rules};
 use crate::missing_download_paths::{
     PendingDownload, StorePathNode,
     build_pending_job_shared_inputs_from_stored_path_and_cache_info_pairs_with_optional_project_store_path_mapping,
@@ -41,6 +41,7 @@ use crate::proxy_queue_totals::{
     ProxyQueueTotals, ProxyWithVmKinds, average_became_available, same_job_eligibility_for_proxies,
 };
 use crate::worker_queued_job_counts::WorkerVisibleQueueCounts;
+use gradient_pool::score::rules::CoreSaturationRule;
 use gradient_pool::score::rules::estimated_time::TimeEstimate;
 use gradient_pool::score::weights::{
     ASSIGN_FLOOR, ESTIMATED_TIME_POINTS_PER_SEC, MAX_BUSY_WORKER_WAIT_SECONDS,
@@ -837,7 +838,7 @@ pub(crate) fn visible_to(
 
 fn is_resource_saturation_veto(veto: &str) -> bool {
     veto == gradient_pool::score::rules::ResourceSaturationRule::NAME
-        || veto == gradient_pool::score::rules::CoreSaturationRule::NAME
+        || veto == CoreSaturationRule::NAME
 }
 
 fn wins(sc: &ScoredCandidate) -> bool {
@@ -1920,8 +1921,7 @@ impl JobTracker {
             refusals.record_refusal(
                 id,
                 worker_id,
-                &sc.rule_score_breakdown,
-                None,
+                refusing_rules(&sc.rule_score_breakdown),
                 sc.scored_at,
                 || self.pending.get(id).map(PendingJob::ready_at),
             );
@@ -2044,8 +2044,7 @@ impl JobTracker {
             self.refusals.record_refusal(
                 &job_id,
                 &ranked.worker_id,
-                &recomputed_job_score.rule_score_breakdown,
-                None,
+                refusing_rules(&recomputed_job_score.rule_score_breakdown),
                 recomputed_job_score.scored_at,
                 || Some(job.ready_at()),
             );
@@ -2271,11 +2270,6 @@ impl JobTracker {
         })
     }
 
-    pub(crate) fn note_cpu_full(&mut self, worker_id: &str, cpu_full: bool) {
-        self.refusals
-            .note_cpu_full(worker_id, cpu_full, gradient_types::now());
-    }
-
     pub fn forget_waiting_build(&mut self, worker_id: &str) {
         self.waiting_builds.remove(worker_id);
     }
@@ -2494,8 +2488,7 @@ impl JobTracker {
             self.refusals.record_refusal(
                 job_id,
                 worker_id,
-                &own.rule_score_breakdown,
-                Some(&better_worker),
+                [RefusalReason::KeptForWorker(&better_worker)],
                 own.scored_at,
                 || Some(ready_at),
             );
@@ -2555,6 +2548,28 @@ impl JobTracker {
     ) -> bool {
         self.visible_pending_jobs(worker_id, &JobKind::Build, authorized, caps)
             .any(|(_, job)| !job.is_derivation_build(outputs_present(local_store, job)))
+    }
+
+    pub(crate) fn record_full_cpu_refusals(
+        &mut self,
+        worker_id: &str,
+        authorized: &ProjectAccess,
+        caps: Option<&WorkerCaps>,
+        local_store: Option<&WorkerStorePathBloomFilter>,
+    ) -> bool {
+        let now = gradient_types::now();
+        let mut refusals = std::mem::take(&mut self.refusals);
+        let mut has_other_job = false;
+        for (id, job) in self.visible_pending_jobs(worker_id, &JobKind::Build, authorized, caps) {
+            if job.is_derivation_build(outputs_present(local_store, job)) {
+                let reason = RefusalReason::Rule(CoreSaturationRule::NAME);
+                refusals.record_refusal(id, worker_id, [reason], now, || Some(job.ready_at()));
+            } else {
+                has_other_job = true;
+            }
+        }
+        self.refusals = refusals;
+        has_other_job
     }
 
     #[allow(
@@ -2847,19 +2862,7 @@ impl JobTracker {
         caps: Option<&WorkerCaps>,
         local_store: Option<&WorkerStorePathBloomFilter>,
     ) -> Option<Assignment> {
-        let waiting_job = self.pending.get(job_id)?;
-        let refusals = self.refusals.take_job_refusals(
-            job_id,
-            waiting_job.ready_at(),
-            gradient_types::now(),
-            |worker_id| {
-                self.connected_non_draining_workers_with_project_access_and_capabilities
-                    .iter()
-                    .any(|(id, access, caps)| {
-                        id == worker_id && visible_to(waiting_job, access, Some(caps))
-                    })
-            },
-        );
+        let refusals = self.refusals.take_job_refusals(job_id);
         record.prior_refusals = (!refusals.is_empty())
             .then(|| serde_json::to_value(refusals).ok())
             .flatten();
@@ -5485,11 +5488,9 @@ mod tests {
 
         let refusals = record.prior_refusals.expect("the refusal is recorded");
         assert_eq!(refusals.as_array().map(Vec::len), Some(1));
-        assert_eq!(refusals[0]["worker_id"], "w1");
-        assert_eq!(
-            refusals[0]["refusal_reasons"],
-            serde_json::json!(["PreferAndVeto"])
-        );
+        assert_eq!(refusals[0]["last_worker_id"], "w1");
+        assert_eq!(refusals[0]["refusing_worker_count"], 1);
+        assert_eq!(refusals[0]["rule"], "PreferAndVeto");
     }
 
     #[test]
@@ -5523,7 +5524,7 @@ mod tests {
             .expect("the refusal is recorded");
 
         assert_eq!(refusals[0]["kept_for_worker_id"], "w2");
-        assert_eq!(refusals[0]["refusal_reasons"], serde_json::json!([]));
+        assert_eq!(refusals[0].get("rule"), None);
     }
 
     #[test]
