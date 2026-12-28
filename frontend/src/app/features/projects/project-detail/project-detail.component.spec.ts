@@ -6,6 +6,7 @@
 
 import { EVERY_PERMISSION } from '@core/resolvers/access-route.testing';
 import type { CacheSubscriptionItem, ProjectReadinessResponse, ProjectResponse } from '@core/models';
+import { ProjectGitRepositoryService } from '@core/services/project-git-repository.service';
 import { ProjectsService } from '@core/services/projects.service';
 import { TeamsService } from '@core/services/teams.service';
 import { TestBed } from '@angular/core/testing';
@@ -55,6 +56,7 @@ function render(
       { provide: StarsService, useValue: { starred, set: () => of(true) } },
       { provide: ProjectsService, useValue: { getSubscribedCaches, getProjectReadiness, getProject: () => NEVER, listPublishedChannels: () => of([]) } },
       { provide: TeamsService, useValue: {} },
+      { provide: ProjectGitRepositoryService, useValue: { list: () => of([]) } },
     ],
   });
   const fixture = TestBed.createComponent(ProjectDetailComponent);

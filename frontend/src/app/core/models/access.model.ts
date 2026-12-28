@@ -10,6 +10,7 @@ export interface AccessState {
   managed: boolean;
   canEdit: boolean;
   canTrigger: boolean;
+  definedInRepo?: boolean;
 }
 
 export interface WithPermissions<P extends Permission | CachePermission> {

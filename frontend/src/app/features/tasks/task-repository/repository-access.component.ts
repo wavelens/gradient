@@ -57,6 +57,7 @@ export class RepositoryAccessComponent {
   state = input.required<TaskRepositoryResponse>();
   gitHost = input<string | null>(null);
   hasPrimaryAction = input(false);
+  definedInRepo = input(false);
   changed = output<void>();
 
   editing = signal(false);

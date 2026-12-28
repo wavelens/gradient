@@ -36,13 +36,14 @@ export function gitHostConnectionPickerLabel(connection: GitHostConnectionSummar
 export function gitHostConnectionPickerOptions(
   connections: GitHostConnectionSummary[],
   currentId: string | null = null,
+  labelWithoutSelection = 'No connection',
 ): { label: string; value: string }[] {
   const fitting = connections.filter((connection) => connection.repository_fit?.fits !== false);
   const manuallySelectableGitHostConnections = connections.filter(
     (connection) => connection.repository_fit?.fits === false && (connection.repository_fit.can_be_selected || connection.id === currentId),
   );
   return [
-    { label: 'No connection', value: '' },
+    { label: labelWithoutSelection, value: '' },
     ...fitting.map((connection) => ({ value: connection.id, label: gitHostConnectionPickerLabel(connection) })),
     ...manuallySelectableGitHostConnections.map((connection) => ({
       value: connection.id,

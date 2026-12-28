@@ -1,0 +1,60 @@
+<!--
+  SPDX-FileCopyrightText: 2026 Wavelens GmbH <info@wavelens.io>
+
+  SPDX-License-Identifier: AGPL-3.0-only
+-->
+
+<gr-page-layout width="settings" [breadcrumb]="breadcrumb()" title="Self-Managed Repositories">
+  <gr-label-explanation-button
+    slot="after-title"
+    iconButtonAriaLabel="About self-managed repositories"
+    explanationText="Self-managed repositories define their own tasks in a gradient.toml file."
+  />
+  <app-settings-access-state-badge slot="after-title" [access]="access()" kind="project" permission="editTask" showReadOnlyNote />
+  <app-project-settings-navigation slot="settings-navigation" [projectUrlName]="projectName" />
+  @if (canChangeList() && repositories().length) {
+    <button slot="actions" grButton label="Add repository" icon="add" (click)="addDialogOpen.set(true)"></button>
+  }
+
+  <gr-load-state
+    [loading]="loading()"
+    [error]="loadError()"
+    [empty]="repositories().length === 0"
+    loadingMessage="Loading repositories..."
+    errorTitle="Failed to load repositories"
+    emptyIcon="source"
+    emptyTitle="No repositories"
+    [emptyMessage]="emptyMessage()"
+    (retry)="loadRepositories()"
+  >
+    @if (canChangeList()) {
+      <button slot="empty-action" grButton label="Add repository" icon="add" (click)="addDialogOpen.set(true)"></button>
+    }
+    <a slot="empty-action" grButton label="Open guide" icon="menu_book" severity="secondary" [href]="guideUrl" target="_blank" rel="noopener noreferrer"></a>
+    <gr-row-list>
+      @for (row of rows(); track row.id) {
+        <gr-row icon="source" [link]="links.projectRepository(projectName, row.id)" [linkLabel]="'Open repository ' + row.path">
+          <span class="repository-path">{{ row.path }}</span>
+          @if (row.badge; as badge) {
+            <gr-badge [severity]="badge.severity" data-testid="sync-badge">{{ badge.label }}</gr-badge>
+          }
+          <span slot="meta">
+            {{ row.taskCount }} ·
+            @if (row.lastSync) {
+              {{ row.lastSyncFailed ? 'Last sync failed' : 'Last sync' }} {{ row.lastSync | relativeTime }}
+            } @else {
+              No sync yet
+            }
+          </span>
+        </gr-row>
+      }
+    </gr-row-list>
+  </gr-load-state>
+</gr-page-layout>
+
+<app-add-project-repository-dialog
+  [projectUrlName]="projectName"
+  [listedRepositories]="repositories()"
+  [(visible)]="addDialogOpen"
+  (repositoryAdded)="openAddedRepository($event)"
+/>

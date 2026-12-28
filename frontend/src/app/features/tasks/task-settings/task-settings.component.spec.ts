@@ -55,6 +55,7 @@ function taskFor(c: AccessCase) {
     branches: [null, 'main'],
     kind: 'build_only' as TaskKind,
     channel_branch: null as string | null,
+    source_repository: null as string | null,
   };
 }
 
@@ -569,5 +570,40 @@ describe('TaskSettingsComponent - old evaluations', () => {
     fixture.detectChanges();
     const field = (fixture.nativeElement as HTMLElement).querySelector('#task-keep')!.closest('gr-form-field')!;
     expect(field.querySelector('.hint')?.textContent).toContain('Instance limit: 50');
+  });
+});
+
+describe('TaskSettingsComponent - task defined in gradient.toml', () => {
+  const editor = { managed: false, canEdit: true };
+
+  async function definedInRepo(active = true) {
+    const fixture = setup(editor, undefined, undefined, false, false, { ...taskFor(editor), source_repository: 'r1', active });
+    await fixture.whenStable();
+    fixture.detectChanges();
+    return fixture.nativeElement as HTMLElement;
+  }
+
+  it('locks the values from the file and keeps the other settings editable', async () => {
+    const root = await definedInRepo();
+    expect(root.querySelector('[data-testid="defined-in-repository"]')).not.toBeNull();
+    expect(root.querySelectorAll('[aria-label="Set in gradient.toml"]').length).toBe(5);
+    for (const locked of ['#task-display', '#task-desc', '#task-only-evaluate']) {
+      expect(root.querySelector<HTMLInputElement>(locked)?.disabled, locked).toBe(true);
+    }
+    expect(root.querySelector<HTMLInputElement>('#task-keep')?.disabled).toBe(false);
+  });
+
+  it('offers no rename, transfer, deactivation or deletion while the file contains the task', async () => {
+    const root = await definedInRepo();
+    for (const action of ['rename', 'transfer ownership', 'deactivate', 'delete task']) {
+      const button = findByText(root, action) as HTMLButtonElement | null;
+      expect(button?.disabled ?? true, action).toBe(true);
+    }
+  });
+
+  it('offers the deletion but no activation after the file dropped the task', async () => {
+    const root = await definedInRepo(false);
+    expect(findByText(root, 'delete task')).not.toBeNull();
+    expect(findByText(root, 'activate')).toBeNull();
   });
 });

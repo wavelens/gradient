@@ -18,7 +18,7 @@
           <app-add-repository-host-button size="small" [connection]="missing.connection" [host]="missing.host"
             [primary]="isPrimary('add_allowed_repository_host')" (added)="changed.emit()" />
         }
-        @if (state().can_create_connection) {
+        @if (state().can_create_connection && !definedInRepo()) {
           <button grButton size="small" label="New connection" icon="add" [severity]="isPrimary('create_connection') ? 'primary' : 'secondary'"
             (click)="openCreateConnection()" data-testid="new-connection"></button>
         } @else if (!missingAllowedHost()) {
@@ -29,7 +29,7 @@
   } @else {
     <div class="connection-picker">
       <gr-select inputId="task-git-host-connection" ariaLabel="Connection" [options]="pickerOptions()" optionLabel="label" optionValue="value"
-        [ngModel]="selectedId()" (ngModelChange)="selectConnection($event)" [disabled]="!state().can_edit || savingSelection()" />
+        [ngModel]="selectedId()" (ngModelChange)="selectConnection($event)" [disabled]="!canSelectConnection() || savingSelection()" />
       @if (connectionLink(); as link) {
         <a grButton severity="secondary" icon="open_in_new" [attr.aria-label]="'Open ' + state().git_host_connection?.display_name"
           [routerLink]="link" data-testid="open-connection"></a>

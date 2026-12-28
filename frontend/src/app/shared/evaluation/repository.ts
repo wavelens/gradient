@@ -4,11 +4,15 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-const SCP_ADDRESS = /^[^@/\s]+@([^:/\s]+):(.+)$/;
+const SCP_ADDRESS = /^[^@/\s]+@(\[[^\]/\s]+\]|[^:/\s]+):(.+)$/;
+
+function trimRepositoryPath(path: string): string {
+  return path.replace(/^\/+/, '').replace(/\/+$/, '').replace(/\.git$/, '');
+}
 
 function schemeHostAndPath(repository: string): { scheme: 'http' | 'https'; host: string; path: string } | null {
   const scp = SCP_ADDRESS.exec(repository);
-  if (scp) return { scheme: 'https', host: scp[1], path: scp[2] };
+  if (scp) return { scheme: 'https', host: scp[1], path: trimRepositoryPath(scp[2]) };
 
   try {
     const url = new URL(repository.replace(/^git\+/, ''));
@@ -16,7 +20,7 @@ function schemeHostAndPath(repository: string): { scheme: 'http' | 'https'; host
     return {
       scheme: url.protocol === 'http:' ? 'http' : 'https',
       host: url.protocol === 'ssh:' ? url.hostname : url.host,
-      path: url.pathname,
+      path: trimRepositoryPath(url.pathname),
     };
   } catch {
     return null;
@@ -33,11 +37,13 @@ export function splitRepository(repository: string): { cloneUrl: string; flakeDi
 }
 
 export function repositoryWebUrl(repository: string): string | null {
-  const { cloneUrl } = splitRepository(repository);
-  const parts = schemeHostAndPath(cloneUrl);
-  if (!parts) return null;
-  const path = parts.path.replace(/^\/+/, '').replace(/\/+$/, '').replace(/\.git$/, '');
-  return `${parts.scheme}://${parts.host}/${path}`;
+  const parts = schemeHostAndPath(splitRepository(repository).cloneUrl);
+  const url = parts && `${parts.scheme}://${parts.host}/${parts.path}`;
+  return url && URL.canParse(url) ? url : null;
+}
+
+export function repositoryPath(repository: string): string {
+  return schemeHostAndPath(splitRepository(repository).cloneUrl)?.path ?? repository;
 }
 
 export function commitWebUrl(repository: string, commit: string | null | undefined): string | null {

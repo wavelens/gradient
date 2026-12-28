@@ -37,6 +37,7 @@ import { EMPTY, catchError, merge, tap } from 'rxjs';
 import { CurrentTimeSignal, formatDuration, relativeTime, serverTime } from '@shared/text';
 import { TaskCardComponent } from '../task-card/task-card.component';
 import { ProjectChannelTable } from '../project-channel-table/project-channel-table.component';
+import { SyncFailedBannerComponent } from '../project-repositories/sync-failed-banner.component';
 
 @Component({
   selector: 'app-project-detail',
@@ -58,6 +59,7 @@ import { ProjectChannelTable } from '../project-channel-table/project-channel-ta
     TaskCardComponent,
     ProjectChannelTable,
     AddRepositoryComponent,
+    SyncFailedBannerComponent,
   ],
   templateUrl: './project-detail.component.html',
   styleUrl: './project-detail.component.scss',
