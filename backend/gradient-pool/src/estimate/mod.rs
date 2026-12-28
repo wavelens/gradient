@@ -103,6 +103,14 @@ impl LogCurve {
         (self.log_at(cores) + RAM_UPPER_Z * spread).exp()
     }
 
+    fn upper_within_measured_cores(&self, cores: u32) -> f64 {
+        let cores = match self.core_effect {
+            CoreEffect::MeasuredRam { most_cores, .. } => cores.min(most_cores),
+            _ => cores,
+        };
+        (self.log_at(cores) + RAM_UPPER_Z * self.spread).exp()
+    }
+
     fn flat(value: f64) -> Self {
         Self {
             at_reference: value.max(1.0).ln(),
@@ -155,13 +163,23 @@ impl BuildEstimate {
         }
     }
 
+    pub fn ram_mb(&self, cores: u32) -> Option<u64> {
+        self.at_least_ram_floor(self.ram.map(|curve| curve.upper(cores)), cores)
+    }
+
+    pub fn ram_mb_within_measured_cores(&self, cores: u32) -> Option<u64> {
+        let predicted = self
+            .ram
+            .map(|curve| curve.upper_within_measured_cores(cores));
+        self.at_least_ram_floor(predicted, cores)
+    }
+
     #[expect(
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
         reason = "rounded and positive"
     )]
-    pub fn ram_mb(&self, cores: u32) -> Option<u64> {
-        let predicted = self.ram.map(|curve| curve.upper(cores));
+    fn at_least_ram_floor(&self, predicted: Option<f64>, cores: u32) -> Option<u64> {
         let floor = self
             .ram_floor
             .iter()

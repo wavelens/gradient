@@ -335,7 +335,7 @@ fn expected_build_work(
         .or_else(|| averages.build_time_ms.w24h.filter(|ms| *ms > 0.0));
     let ram_mb = build
         .estimate
-        .ram_mb(REFERENCE_CORES)
+        .ram_mb_within_measured_cores(REFERENCE_CORES)
         .unwrap_or_else(|| averages.unmeasured_build_ram_mb());
     ScaledJobTotals::one_job(millicores.into(), expected_duration_ms(duration_ms), ram_mb)
 }
@@ -458,7 +458,13 @@ mod tests {
         })
     }
 
-    fn build_measured_once(cores: u32, cpu_seconds: u32) -> PendingJob {
+    fn build_with_history(
+        builds: usize,
+        cores: u32,
+        peak_ram_mb: u64,
+        cpu_seconds: u32,
+        other_builds_on_worker: u32,
+    ) -> PendingJob {
         let build_ms = 620_000.0;
         let measured = gradient_pool::estimate::Sample {
             derivation: gradient_types::ids::DerivationId::now_v7(),
@@ -466,11 +472,11 @@ mod tests {
             pname: "lib".into(),
             input_pnames: vec!["cc".into()],
             cores: Some(cores),
-            peak_ram_mb: Some(100),
+            peak_ram_mb: Some(peak_ram_mb),
             build_ms: Some(build_ms),
             reported_build_ms: Some(build_ms),
             cpu_time_ms: Some(u64::from(cpu_seconds) * 1_000),
-            other_builds_on_worker: 0,
+            other_builds_on_worker,
             output_nar_bytes: None,
             compressed_per_output_byte: None,
             lower_bound: false,
@@ -479,28 +485,47 @@ mod tests {
             usage_phases: Vec::new(),
         };
         let model = gradient_pool::estimate::Model::fit(std::slice::from_ref(&measured));
-        build(|job| job.estimate = model.estimate(&measured.group(), &[(1.0, &measured)]))
+        let own = vec![(1.0, &measured); builds];
+        build(|job| job.estimate = model.estimate(&measured.group(), &own))
     }
 
     #[test]
     fn queued_core_seconds_match_the_measured_cpu_time() {
-        for (cores, cpu_seconds) in [
-            (2, 620),
-            (2, 1_240),
-            (8, 310),
-            (128, 620),
-            (128, 22_940),
-            (128, 79_360),
+        for (cores, cpu_seconds, other_builds) in [
+            (2, 620, 0),
+            (2, 1_240, 0),
+            (8, 310, 0),
+            (128, 620, 0),
+            (128, 22_940, 0),
+            (128, 79_360, 0),
         ] {
-            let job = build_measured_once(cores, cpu_seconds);
+            let job = build_with_history(1, cores, 100, cpu_seconds, other_builds);
 
             let queued = expected_work(&job, &InstanceContext::default(), false).rounded_up();
 
             assert!(
                 (queued.core_seconds as f64 / f64::from(cpu_seconds) - 1.0).abs() < 0.05,
-                "{} core seconds queued, {cpu_seconds} measured on {cores} cores",
+                "{} core seconds queued, {cpu_seconds} measured on {cores} cores beside {other_builds} builds",
                 queued.core_seconds
             );
+        }
+    }
+
+    #[test]
+    fn queued_ram_does_not_grow_beyond_the_measured_core_count() {
+        for (builds, highest_margin) in [(1, 1.5), (3, 1.1), (10, 1.1)] {
+            for peak_ram_mb in [100, 1_500, 5_000] {
+                let job = build_with_history(builds, 2, peak_ram_mb, 620, 0);
+
+                let queued = expected_work(&job, &InstanceContext::default(), false).rounded_up();
+
+                let margin = queued.ram_mb as f64 / peak_ram_mb as f64;
+                assert!(
+                    (1.0..highest_margin).contains(&margin),
+                    "{} MB queued after {builds} builds with {peak_ram_mb} MB",
+                    queued.ram_mb
+                );
+            }
         }
     }
 
