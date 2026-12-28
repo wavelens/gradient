@@ -1308,7 +1308,7 @@ fn assign_job_message_for_flake_with_git_ssh_key_and_host_keys() -> crate::messa
 }
 
 #[test]
-fn protocol_before_81_omits_unacknowledged_results_limit() {
+fn protocol_before_80_omits_unacknowledged_results_limit() {
     use crate::codec::{from_bytes, to_bytes};
     use crate::messages::ServerMessage;
     use crate::types::Job;

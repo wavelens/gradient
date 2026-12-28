@@ -304,7 +304,7 @@ pub enum ServerMessage {
         hold_logs_back: bool,
     },
 
-    #[proto(81)]
+    #[proto(80)]
     EvalResultAcknowledged {
         job_id: String,
     },
