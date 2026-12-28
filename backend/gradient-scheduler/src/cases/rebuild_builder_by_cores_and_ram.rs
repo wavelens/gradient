@@ -10,27 +10,29 @@ use gradient_wire::types::JobKind;
 
 use super::{A, A_OUT, CaseShapes, D, D_OUT, SchedulerCase, w_build};
 
-struct FirstBuildMeasurements {
+struct EarlierBuildMeasurements {
+    builds_on_two_cores: usize,
     peak_ram_mb: i64,
     cpu_time_ms: i64,
     inputs_mb: i64,
     other_builds: i32,
-    peak_ram_mb_on_eight_cores: Option<i64>,
+    peak_ram_mb_on_eight_cores: Vec<i64>,
 }
 
-impl Default for FirstBuildMeasurements {
+impl Default for EarlierBuildMeasurements {
     fn default() -> Self {
         Self {
+            builds_on_two_cores: 1,
             peak_ram_mb: 100,
             cpu_time_ms: 124_000,
             inputs_mb: 0,
             other_builds: 0,
-            peak_ram_mb_on_eight_cores: None,
+            peak_ram_mb_on_eight_cores: Vec::new(),
         }
     }
 }
 
-async fn seed_build_history_and_queue(first_build: FirstBuildMeasurements) -> &'static str {
+async fn seed_build_history_and_queue(earlier: EarlierBuildMeasurements) -> &'static str {
     let mut seed = shape()
         .one(EvaluationId::now_v7(), A, A_OUT)
         .pname("compiler")
@@ -38,20 +40,22 @@ async fn seed_build_history_and_queue(first_build: FirstBuildMeasurements) -> &'
         .derivation(D)
         .pname("stdenv")
         .worker_registration("2-cores-12-gib")
-        .worker_registration("8-cores-3-gib")
-        .derivation_metric_reported_by_worker("2-cores-12-gib", |m| {
+        .worker_registration("8-cores-3-gib");
+    for _ in 0..earlier.builds_on_two_cores {
+        seed = seed.derivation_metric_reported_by_worker("2-cores-12-gib", |m| {
             m.pname = Some("compiler".into());
             m.input_pnames = Some(vec!["stdenv".into()]);
             m.output_count = 1;
             m.build_cores = Some(2);
-            m.concurrent_builds = Some(first_build.other_builds);
+            m.concurrent_builds = Some(earlier.other_builds);
             m.cpu_core_score = Some(4_000);
             m.build_time_ms = Some(62_000);
-            m.cpu_time_ms = Some(first_build.cpu_time_ms);
-            m.peak_ram_mb = Some(first_build.peak_ram_mb);
+            m.cpu_time_ms = Some(earlier.cpu_time_ms);
+            m.peak_ram_mb = Some(earlier.peak_ram_mb);
             m.created_at = gradient_types::now();
         });
-    if let Some(peak_ram_mb) = first_build.peak_ram_mb_on_eight_cores {
+    }
+    for peak_ram_mb in earlier.peak_ram_mb_on_eight_cores {
         seed = seed.derivation_metric_reported_by_worker("8-cores-3-gib", |m| {
             m.pname = Some("compiler".into());
             m.input_pnames = Some(vec!["stdenv".into()]);
@@ -59,14 +63,14 @@ async fn seed_build_history_and_queue(first_build: FirstBuildMeasurements) -> &'
             m.build_cores = Some(8);
             m.concurrent_builds = Some(0);
             m.cpu_core_score = Some(4_000);
-            m.build_time_ms = Some(first_build.cpu_time_ms / 8);
-            m.cpu_time_ms = Some(first_build.cpu_time_ms);
+            m.build_time_ms = Some(earlier.cpu_time_ms / 8);
+            m.cpu_time_ms = Some(earlier.cpu_time_ms);
             m.peak_ram_mb = Some(peak_ram_mb);
             m.created_at = gradient_types::now();
         });
     }
     let case = SchedulerCase::start(seed).await;
-    let bytes = first_build.inputs_mb * 1_000_000;
+    let bytes = earlier.inputs_mb * 1_000_000;
     case.db
         .execute(&format!(
             "UPDATE cached_path SET nar_size = {bytes}, file_size = {bytes}"
@@ -104,7 +108,7 @@ async fn seed_build_history_and_queue(first_build: FirstBuildMeasurements) -> &'
 
 #[tokio::test]
 async fn a_new_version_of_a_build_that_kept_all_cores_busy_goes_to_the_builder_with_more_cores() {
-    let builder = seed_build_history_and_queue(FirstBuildMeasurements {
+    let builder = seed_build_history_and_queue(EarlierBuildMeasurements {
         inputs_mb: 2_500,
         ..Default::default()
     })
@@ -115,7 +119,7 @@ async fn a_new_version_of_a_build_that_kept_all_cores_busy_goes_to_the_builder_w
 
 #[tokio::test]
 async fn a_new_version_of_a_build_that_used_one_core_stays_on_the_builder_with_its_inputs() {
-    let builder = seed_build_history_and_queue(FirstBuildMeasurements {
+    let builder = seed_build_history_and_queue(EarlierBuildMeasurements {
         cpu_time_ms: 62_000,
         inputs_mb: 500,
         ..Default::default()
@@ -128,7 +132,7 @@ async fn a_new_version_of_a_build_that_used_one_core_stays_on_the_builder_with_i
 #[tokio::test]
 async fn a_new_version_of_a_build_that_got_one_core_beside_others_goes_to_the_builder_with_more_cores()
  {
-    let builder = seed_build_history_and_queue(FirstBuildMeasurements {
+    let builder = seed_build_history_and_queue(EarlierBuildMeasurements {
         cpu_time_ms: 62_000,
         inputs_mb: 500,
         other_builds: 1,
@@ -141,7 +145,7 @@ async fn a_new_version_of_a_build_that_got_one_core_beside_others_goes_to_the_bu
 
 #[tokio::test]
 async fn a_new_version_that_needs_more_ram_than_the_builder_with_more_cores_never_goes_there() {
-    let builder = seed_build_history_and_queue(FirstBuildMeasurements {
+    let builder = seed_build_history_and_queue(EarlierBuildMeasurements {
         peak_ram_mb: 5_000,
         ..Default::default()
     })
@@ -152,20 +156,39 @@ async fn a_new_version_that_needs_more_ram_than_the_builder_with_more_cores_neve
 
 #[tokio::test]
 async fn a_new_version_that_can_exceed_the_ram_of_the_builder_with_more_cores_never_goes_there() {
-    let builder = seed_build_history_and_queue(FirstBuildMeasurements {
-        peak_ram_mb: 1_500,
-        ..Default::default()
-    })
-    .await;
+    for builds_on_two_cores in [1, 3, 10] {
+        let builder = seed_build_history_and_queue(EarlierBuildMeasurements {
+            builds_on_two_cores,
+            peak_ram_mb: 1_500,
+            ..Default::default()
+        })
+        .await;
 
-    assert_eq!(builder, "2-cores-12-gib");
+        assert_eq!(builder, "2-cores-12-gib", "{builds_on_two_cores} builds");
+    }
+}
+
+#[tokio::test]
+async fn a_new_version_close_to_the_ram_of_the_builder_with_more_cores_goes_there_after_three_builds()
+ {
+    for (builds_on_eight_cores, expected) in [(1, "2-cores-12-gib"), (3, "8-cores-3-gib")] {
+        let builder = seed_build_history_and_queue(EarlierBuildMeasurements {
+            builds_on_two_cores: 3,
+            peak_ram_mb: 2_100,
+            peak_ram_mb_on_eight_cores: vec![2_100; builds_on_eight_cores],
+            ..Default::default()
+        })
+        .await;
+
+        assert_eq!(builder, expected, "{builds_on_eight_cores} builds");
+    }
 }
 
 #[tokio::test]
 async fn a_new_version_whose_ram_fitted_the_builder_with_more_cores_before_goes_there() {
-    let builder = seed_build_history_and_queue(FirstBuildMeasurements {
+    let builder = seed_build_history_and_queue(EarlierBuildMeasurements {
         peak_ram_mb: 1_500,
-        peak_ram_mb_on_eight_cores: Some(1_500),
+        peak_ram_mb_on_eight_cores: vec![1_500],
         ..Default::default()
     })
     .await;
@@ -175,9 +198,9 @@ async fn a_new_version_whose_ram_fitted_the_builder_with_more_cores_before_goes_
 
 #[tokio::test]
 async fn a_new_version_whose_ram_grew_on_the_builder_with_more_cores_never_goes_there_again() {
-    let builder = seed_build_history_and_queue(FirstBuildMeasurements {
+    let builder = seed_build_history_and_queue(EarlierBuildMeasurements {
         peak_ram_mb: 1_000,
-        peak_ram_mb_on_eight_cores: Some(2_600),
+        peak_ram_mb_on_eight_cores: vec![2_600],
         ..Default::default()
     })
     .await;
