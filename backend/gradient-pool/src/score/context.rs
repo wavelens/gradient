@@ -6,11 +6,15 @@
 
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
+use std::sync::Arc;
+use std::time::Duration;
 
 use gradient_wire::types::{BuildSpecKind, ComputeStep, ResourceUsageSegment};
 
 use crate::estimate::BuildEstimate;
-use crate::score::weights::{CHAIN_FULL_POINTS_SECONDS, CHAIN_STEP_SHARE, UPLOAD_TIME_MARGIN_SECS};
+use crate::score::weights::{
+    CHAIN_FULL_POINTS_SECONDS, CHAIN_STEP_SHARE, MEDIAN_DELAY_START_COUNT, UPLOAD_TIME_MARGIN_SECS,
+};
 use crate::worker_caps::WorkerNeeds;
 
 /// `None` is marking a window without samples. A measured zero is honored instead of being replaced
@@ -37,6 +41,21 @@ impl InstanceContext {
         worker_id
             .and_then(|id| self.contention_per_worker.get(id).copied())
             .unwrap_or(crate::score::weights::BUILD_CONTENTION_PER_BUILD)
+    }
+
+    pub fn seconds_until_job_start(
+        &self,
+        worker_id: Option<&str>,
+        durations: Option<FirstAssignmentDurations>,
+    ) -> f64 {
+        let samples = worker_id.and_then(|id| self.starts_after_idle_by_worker.get(id));
+        let Some((durations, samples)) = durations.zip(samples) else {
+            return 0.0;
+        };
+        let idle_secs = durations.idle_before_first.as_secs_f64();
+        similar_idle_median_start_delay(samples, idle_secs).map_or(0.0, |delay_secs| {
+            (delay_secs - durations.first_assignment_age.as_secs_f64()).max(0.0)
+        })
     }
 
     pub fn stored_per_nar_byte(&self) -> f64 {
@@ -181,6 +200,50 @@ pub struct InstanceContext {
     pub output_upload_costs: WorkerTransferCosts,
     pub substitute_transfer_costs_by_bytes: WorkerTransferCosts,
     pub contention_per_worker: HashMap<String, f64>,
+    #[serde(skip)]
+    pub starts_after_idle_by_worker: Arc<HashMap<String, Vec<WorkerStartSample>>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WorkerStartSample {
+    pub idle_secs: f64,
+    pub start_delay_secs: f64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FirstAssignmentDurations {
+    pub idle_before_first: Duration,
+    pub first_assignment_age: Duration,
+}
+
+fn similar_idle_median_start_delay(
+    samples_by_idle_time: &[WorkerStartSample],
+    idle_secs: f64,
+) -> Option<f64> {
+    if samples_by_idle_time.len() < MEDIAN_DELAY_START_COUNT {
+        return None;
+    }
+    let idle_ratio =
+        |sample: &WorkerStartSample| (sample.idle_secs.max(1.0) / idle_secs.max(1.0)).ln().abs();
+    let mut first = samples_by_idle_time.partition_point(|sample| sample.idle_secs < idle_secs);
+    let mut end = first;
+    while end - first < MEDIAN_DELAY_START_COUNT {
+        let before = first.checked_sub(1).map(|i| &samples_by_idle_time[i]);
+        let after = samples_by_idle_time.get(end);
+        let nearer_before = match (before, after) {
+            (Some(before), Some(after)) => idle_ratio(before) <= idle_ratio(after),
+            (before, _) => before.is_some(),
+        };
+        if nearer_before {
+            first -= 1;
+        } else {
+            end += 1;
+        }
+    }
+    let mut delays: [f64; MEDIAN_DELAY_START_COUNT] =
+        std::array::from_fn(|i| samples_by_idle_time[first + i].start_delay_secs);
+    delays.sort_unstable_by(f64::total_cmp);
+    Some(delays[MEDIAN_DELAY_START_COUNT / 2])
 }
 
 impl InstanceContext {
@@ -219,6 +282,7 @@ pub struct WorkerMetricsView {
     pub ram_reserved_for_waiting_build_mb: u64,
     pub waiting_build_resources_free_seconds: Option<f64>,
     pub waiting_build_reserved_millicores: u32,
+    pub first_assignment_durations: Option<FirstAssignmentDurations>,
 }
 
 /// The RAM a job is expected to hold on its worker, reserved from the assignment to the release.
@@ -468,6 +532,66 @@ impl<'a> ScoredJob<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn scoring_context_from_idle_start_pairs(samples: &[(f64, f64)]) -> InstanceContext {
+        let samples = samples
+            .iter()
+            .map(|&(idle_secs, start_delay_secs)| WorkerStartSample {
+                idle_secs,
+                start_delay_secs,
+            })
+            .collect();
+        InstanceContext {
+            starts_after_idle_by_worker: Arc::new(HashMap::from([("w1".into(), samples)])),
+            ..Default::default()
+        }
+    }
+
+    fn some_first_assignment_durations(
+        idle_secs: u64,
+        age_secs: u64,
+    ) -> Option<FirstAssignmentDurations> {
+        Some(FirstAssignmentDurations {
+            idle_before_first: Duration::from_secs(idle_secs),
+            first_assignment_age: Duration::from_secs(age_secs),
+        })
+    }
+
+    #[test]
+    fn worker_starts_late_only_after_similar_idle_time() {
+        let instance = scoring_context_from_idle_start_pairs(&[
+            (31.0, 0.1),
+            (40.0, 0.2),
+            (54.0, 0.1),
+            (201.0, 52.0),
+            (900.0, 55.0),
+            (3600.0, 50.0),
+        ]);
+
+        let start = |durations| instance.seconds_until_job_start(Some("w1"), durations);
+        assert_eq!(start(some_first_assignment_durations(45, 0)), 0.1);
+        assert_eq!(start(some_first_assignment_durations(1800, 0)), 52.0);
+        assert_eq!(start(some_first_assignment_durations(1800, 20)), 32.0);
+        assert_eq!(start(some_first_assignment_durations(1800, 60)), 0.0);
+        assert_eq!(start(None), 0.0);
+        assert_eq!(
+            instance.seconds_until_job_start(Some("w2"), some_first_assignment_durations(1800, 0)),
+            0.0
+        );
+    }
+
+    #[test]
+    fn single_late_start_predicts_no_delay() {
+        for samples in [
+            &[(600.0, 0.1), (700.0, 58.0), (800.0, 0.2)][..],
+            &[(700.0, 58.0)],
+        ] {
+            let instance = scoring_context_from_idle_start_pairs(samples);
+            let delay = instance
+                .seconds_until_job_start(Some("w1"), some_first_assignment_durations(700, 0));
+            assert!(delay < 1.0, "{delay} s after {samples:?}");
+        }
+    }
 
     #[test]
     fn windowed_or_falls_back_only_when_absent() {

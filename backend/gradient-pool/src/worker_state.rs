@@ -25,6 +25,7 @@ use crate::worker_caps::{effective_free, effective_free_amount};
 
 use crate::project_access::ProjectAccess;
 use crate::resetting_drv_bloom_filter::ResettingDrvBloomFilter;
+use crate::score::FirstAssignmentDurations;
 use crate::session_port::SessionPort;
 use crate::worker_jobs::JobsWithTotals;
 
@@ -131,7 +132,31 @@ pub struct WorkerProfile {
     pub exec: Option<ExecInventory>,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct IdleWorkerState {
+    pub idle_since: Instant,
+    pub first_job_at: Option<Instant>,
+}
+
+impl IdleWorkerState {
+    fn idle_from_now() -> Self {
+        Self {
+            idle_since: Instant::now(),
+            first_job_at: None,
+        }
+    }
+
+    fn first_assignment_durations(&self, now: Instant) -> FirstAssignmentDurations {
+        let first_job_at = self.first_job_at.unwrap_or(now);
+        FirstAssignmentDurations {
+            idle_before_first: first_job_at.saturating_duration_since(self.idle_since),
+            first_assignment_age: now.saturating_duration_since(first_job_at),
+        }
+    }
+}
+
 pub struct WorkerShared {
+    pub idle_state: Option<IdleWorkerState>,
     pub capabilities: GradientCapabilities,
     pub architectures: Vec<String>,
     pub system_features: Vec<String>,
@@ -170,6 +195,28 @@ pub struct WorkerShared {
 }
 
 impl WorkerShared {
+    pub fn first_assignment_durations(&self, now: Instant) -> Option<FirstAssignmentDurations> {
+        self.idle_state
+            .map(|idle| idle.first_assignment_durations(now))
+    }
+
+    pub(crate) fn assign_job(&mut self, job_id: String, job: AssignedJob) {
+        if let Some(idle) = &mut self.idle_state {
+            idle.first_job_at.get_or_insert_with(Instant::now);
+        }
+        self.assigned_jobs.insert(job_id, job);
+    }
+
+    pub(crate) fn unassign_job(&mut self, job_id: &str) {
+        self.assigned_jobs.remove(job_id);
+        if self.assigned_jobs.is_empty() {
+            let idle = self
+                .idle_state
+                .get_or_insert_with(IdleWorkerState::idle_from_now);
+            idle.first_job_at = None;
+        }
+    }
+
     pub fn build_jobs(&self) -> u32 {
         self.count_jobs_of_kind(&JobKind::Build)
     }
@@ -327,6 +374,7 @@ impl TypedWorker<Active> {
     ) -> Self {
         Self {
             shared: WorkerShared {
+                idle_state: Some(IdleWorkerState::idle_from_now()),
                 capabilities,
                 architectures: vec![],
                 system_features: vec![],

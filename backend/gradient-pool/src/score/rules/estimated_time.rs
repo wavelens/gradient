@@ -28,6 +28,8 @@ pub enum Fallback {
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct TimeEstimate {
+    #[serde(default)]
+    pub start_delay_secs: f64,
     pub download_secs: f64,
     pub path_secs: f64,
     pub build_secs: f64,
@@ -47,7 +49,7 @@ impl TimeEstimate {
     }
 
     pub fn known_total_secs(&self) -> Option<f64> {
-        (self.build_secs > 0.0).then(|| self.total())
+        (self.build_secs > 0.0).then(|| self.start_delay_secs + self.total())
     }
 }
 
@@ -305,6 +307,10 @@ pub fn estimate(
     fallbacks.sort_unstable();
     fallbacks.dedup();
     estimate.fallbacks = fallbacks;
+    estimate.start_delay_secs = instance.seconds_until_job_start(
+        worker.worker_id,
+        metrics.and_then(|m| m.first_assignment_durations),
+    );
     estimate
 }
 

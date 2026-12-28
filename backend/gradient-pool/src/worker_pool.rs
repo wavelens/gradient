@@ -108,6 +108,7 @@ fn remove_build_from_metrics(metrics: WorkerMetricsView, build: &AssignedJob) ->
         ram_reserved_unused_mb: metrics
             .ram_reserved_unused_mb
             .map(|unused| unused.saturating_sub(build.reserved_ram_mb.saturating_sub(live_ram))),
+        first_assignment_durations: None,
         ..metrics
     }
 }
@@ -625,6 +626,7 @@ impl WorkerPool {
                 ram_reserved_for_waiting_build_mb: 0,
                 waiting_build_resources_free_seconds: None,
                 waiting_build_reserved_millicores: 0,
+                first_assignment_durations: s.first_assignment_durations(Instant::now()),
             }
         })
     }
@@ -975,7 +977,7 @@ impl WorkerPool {
                 .remove(job_id)
                 .map(|held| (held.devices, held.guest))
                 .unwrap_or_default();
-            jobs.insert(
+            shared.assign_job(
                 job_id.to_owned(),
                 AssignedJob {
                     devices,
@@ -998,9 +1000,8 @@ impl WorkerPool {
         };
         let shared = slot.shared_mut();
         shared.job_kind_requested_at.remove(&JobKind::Exec);
-        let jobs = &mut shared.assigned_jobs;
-        if !jobs.contains_key(job_id) {
-            jobs.insert(
+        if !shared.assigned_jobs.contains_key(job_id) {
+            shared.assign_job(
                 job_id.to_owned(),
                 AssignedJob {
                     kind: JobKind::Exec,
@@ -1023,7 +1024,7 @@ impl WorkerPool {
                 },
             );
         }
-        jobs.update_job(job_id, |held| {
+        shared.assigned_jobs.update_job(job_id, |held| {
             held.devices = devices;
             held.guest = guest;
         });
@@ -1044,8 +1045,15 @@ impl WorkerPool {
         }
     }
 
+    pub fn mark_worker_working(&mut self, worker_id: &str) {
+        if let Some(slot) = self.workers.get_mut(worker_id) {
+            slot.shared_mut().idle_state = None;
+        }
+    }
+
     pub fn enter_stage(&mut self, worker_id: &str, job_id: &str, stage: BuildStage) -> bool {
-        self.workers
+        let entered = self
+            .workers
             .get_mut(worker_id)
             .and_then(|slot| {
                 slot.shared_mut().assigned_jobs.update_job(job_id, |job| {
@@ -1055,7 +1063,11 @@ impl WorkerPool {
                     }
                 })
             })
-            .is_some()
+            .is_some();
+        if entered {
+            self.mark_worker_working(worker_id);
+        }
+        entered
     }
 
     pub fn fleet_job_ids_in(&self, stage: BuildStage) -> impl Iterator<Item = &str> {
@@ -1081,7 +1093,7 @@ impl WorkerPool {
         match self.workers.get_mut(worker_id) {
             Some(slot) => {
                 let shared = slot.shared_mut();
-                shared.assigned_jobs.remove(job_id);
+                shared.unassign_job(job_id);
                 shared.assigned_jobs.is_empty()
             }
             None => false,
@@ -1300,6 +1312,53 @@ mod tests {
             network,
             ..GradientCapabilities::default()
         }
+    }
+
+    #[test]
+    fn working_worker_has_no_first_assignment_durations() {
+        let mut pool = WorkerPool::new();
+        pool.register("w1".into(), caps(), ProjectAccess::AllProjects, port().0);
+        let durations = |pool: &WorkerPool| {
+            pool.metrics_for("w1")
+                .expect("w1 is registered")
+                .first_assignment_durations
+        };
+        let idle = Duration::from_millis(30);
+        std::thread::sleep(idle);
+
+        pool.assign_input_fetch_job("w1", "a");
+        assert!(durations(&pool).is_some_and(|first| first.idle_before_first >= idle));
+        pool.assign_input_fetch_job("w1", "b");
+        pool.release_job("w1", "a");
+        assert!(durations(&pool).is_some_and(|first| first.idle_before_first >= idle));
+
+        pool.enter_stage("w1", "b", BuildStage::Build);
+        assert_eq!(durations(&pool), None);
+        pool.assign_input_fetch_job("w1", "c");
+        pool.release_job("w1", "b");
+        assert_eq!(durations(&pool), None);
+
+        pool.release_job("w1", "c");
+        assert!(durations(&pool).is_some_and(|first| first.idle_before_first < idle));
+    }
+
+    #[test]
+    fn returned_job_keeps_the_idle_time() {
+        let mut pool = WorkerPool::new();
+        pool.register("w1".into(), caps(), ProjectAccess::AllProjects, port().0);
+        let idle = Duration::from_millis(30);
+        std::thread::sleep(idle);
+
+        pool.assign_input_fetch_job("w1", "a");
+        std::thread::sleep(idle);
+        pool.release_job("w1", "a");
+
+        let first = pool
+            .metrics_for("w1")
+            .and_then(|metrics| metrics.first_assignment_durations)
+            .expect("w1 has not started a job");
+        assert!(first.idle_before_first >= idle * 2);
+        assert_eq!(first.first_assignment_age, Duration::ZERO);
     }
 
     #[test]

@@ -6,9 +6,10 @@
 
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
+use std::sync::Arc;
 
-use gradient_pool::score::BuildEstimate;
 use gradient_pool::score::weights::SMALL_TRANSFER_BYTES;
+use gradient_pool::score::{BuildEstimate, WorkerStartSample};
 use gradient_types::ids::TaskId;
 use gradient_wire::types::{FlakeStep, JobPhase};
 use sea_orm::{ConnectionTrait, DbErr, FromQueryResult};
@@ -311,6 +312,63 @@ async fn concurrent_build_slowdown_fit(
     Ok(trusted_slowdown_by_worker(rows))
 }
 
+gradient_db::sql! {
+    JOB_START_AFTER_IDLE_QUERY = r#"
+        WITH job AS (
+          SELECT d.worker_id, d.dispatched_at, d.finished_at, d.worker_elapsed_ms,
+                 GREATEST(
+                   MAX(COALESCE(d.finished_at, 'infinity')) OVER (
+                     PARTITION BY d.worker_id ORDER BY d.dispatched_at, d.id
+                     ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
+                   ),
+                   c.connected_at
+                 ) AS idle_since
+          FROM dispatched_job d
+          LEFT JOIN worker_connection c ON c.id = d.worker_connection
+          WHERE d.dispatched_at >= $1
+        )
+        SELECT worker_id,
+               EXTRACT(EPOCH FROM dispatched_at - idle_since)::float8 AS idle_secs,
+               GREATEST(
+                 EXTRACT(EPOCH FROM finished_at - dispatched_at) - worker_elapsed_ms / 1000.0, 0
+               )::float8 AS start_delay_secs
+        FROM job
+        WHERE idle_since < dispatched_at
+          AND finished_at IS NOT NULL AND worker_elapsed_ms IS NOT NULL
+        ORDER BY worker_id, idle_secs
+    "#,
+        params = [Now];
+}
+
+#[derive(Debug, FromQueryResult)]
+struct WorkerIdleStartDelayRow {
+    worker_id: String,
+    idle_secs: f64,
+    start_delay_secs: f64,
+}
+
+async fn query_worker_starts(
+    db: &impl ConnectionTrait,
+    now: chrono::NaiveDateTime,
+) -> Result<HashMap<String, Vec<WorkerStartSample>>, DbErr> {
+    let since = now - chrono::Duration::days(TRANSFER_COST_WINDOW_DAYS);
+    let rows =
+        WorkerIdleStartDelayRow::find_by_statement(JOB_START_AFTER_IDLE_QUERY.bind([since.into()]))
+            .all(db)
+            .await?;
+    let mut starts: HashMap<String, Vec<WorkerStartSample>> = HashMap::new();
+    for row in rows {
+        starts
+            .entry(row.worker_id)
+            .or_default()
+            .push(WorkerStartSample {
+                idle_secs: row.idle_secs,
+                start_delay_secs: row.start_delay_secs,
+            });
+    }
+    Ok(starts)
+}
+
 async fn stored_to_nar_ratio(
     db: &impl ConnectionTrait,
     since: chrono::NaiveDateTime,
@@ -400,6 +458,7 @@ pub struct LongWindowFits {
     pub storage_upload_rate_mbps: CachedQuery<Option<f64>>,
     pub compression_ratio: CachedQuery<Option<f64>>,
     pub parallel_slowdown: CachedQuery<HashMap<String, f64>>,
+    pub worker_start_samples: CachedQuery<Arc<HashMap<String, Vec<WorkerStartSample>>>>,
     eval_ram: CachedQuery<Vec<EvalHistoryRow>>,
     eval_durations: CachedQuery<Vec<EvalDurationRow>>,
 }
@@ -416,6 +475,8 @@ impl LongWindowFits {
             .await;
         self.refresh_stale_parallel_slowdown(db, now, reuse_period)
             .await;
+        self.refresh_stale_worker_start_samples(db, now, reuse_period)
+            .await;
         self.refresh_stale_eval_history(db, now, reuse_period).await;
     }
 
@@ -429,6 +490,19 @@ impl LongWindowFits {
             let fit = concurrent_build_slowdown_fit(db, now).await;
             self.parallel_slowdown
                 .store_or_keep(now, fit, "parallel build slowdown fit");
+        }
+    }
+
+    pub async fn refresh_stale_worker_start_samples(
+        &mut self,
+        db: &impl ConnectionTrait,
+        now: chrono::NaiveDateTime,
+        reuse_period: std::time::Duration,
+    ) {
+        if self.worker_start_samples.is_stale(now, reuse_period) {
+            let starts = query_worker_starts(db, now).await.map(Arc::new);
+            self.worker_start_samples
+                .store_or_keep(now, starts, "worker starts after idle time");
         }
     }
 
@@ -585,6 +659,7 @@ pub async fn compute_instance_context(
         upload_concurrency: Some(counts.upload_concurrency),
         max_concurrent_nar_downloads: Some(counts.max_concurrent_nar_downloads),
         contention_per_worker: fits.parallel_slowdown.value.clone(),
+        starts_after_idle_by_worker: Arc::clone(&fits.worker_start_samples.value),
         ..Default::default()
     }
 }
@@ -949,6 +1024,59 @@ mod tests {
         build_time_ms: i64,
     ) -> [(&'static str, i32, i64); 4] {
         [(pname, concurrent_builds, build_time_ms); 4]
+    }
+
+    async fn insert_finished_job(
+        db: &gradient_fixtures::database::TestDatabase,
+        start: chrono::NaiveDateTime,
+        [assigned_secs, end_secs, elapsed_secs]: [i64; 3],
+    ) {
+        use gradient_entity::dispatched_job;
+
+        let connection = db.ensure_open_worker_connection_id("w1").await;
+        let row = dispatched_job::Model {
+            id: gradient_types::ids::DispatchedJobId::now_v7(),
+            worker_id: "w1".into(),
+            worker_connection: Some(connection),
+            dispatched_at: start + chrono::Duration::seconds(assigned_secs),
+            finished_at: Some(start + chrono::Duration::seconds(end_secs)),
+            worker_elapsed_ms: Some(elapsed_secs * 1000),
+            ..Default::default()
+        };
+        gradient_db::rows::insert::<dispatched_job::Entity, _>(&db.connection(), row)
+            .await
+            .expect("the job is written");
+    }
+
+    #[tokio::test]
+    async fn worker_starts_hold_the_first_job_after_each_idle_time() {
+        let db = gradient_fixtures::database::TestDatabase::create().await;
+        let start = gradient_types::now() - chrono::Duration::hours(1);
+        insert_finished_job(&db, start, [-900, -890, 10]).await;
+        db.execute(
+            "UPDATE worker_connection SET connected_at = connected_at - interval '65 minutes'",
+        )
+        .await;
+        for times in [
+            [0, 100, 49],
+            [1, 60, 8],
+            [90, 110, 20],
+            [130, 140, 10],
+            [140, 150, 9],
+        ] {
+            insert_finished_job(&db, start, times).await;
+        }
+
+        let starts = query_worker_starts(&db.connection(), gradient_types::now())
+            .await
+            .expect("the query runs");
+
+        let rounded: Vec<_> = starts["w1"]
+            .iter()
+            .map(|start| [start.idle_secs, start.start_delay_secs].map(f64::round))
+            .collect();
+        assert_eq!(rounded, [[20.0, 0.0], [300.0, 51.0]]);
+        db.finish().await;
     }
 
     #[tokio::test]

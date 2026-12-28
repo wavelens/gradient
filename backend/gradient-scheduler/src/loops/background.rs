@@ -354,6 +354,12 @@ async fn instance_metrics_pass(
         LONG_WINDOW_FITS_REUSE_PERIOD,
     )
     .await;
+    fits.refresh_stale_worker_start_samples(
+        &scheduler.db.worker_db,
+        now,
+        LONG_WINDOW_FITS_REUSE_PERIOD,
+    )
+    .await;
     let ctx =
         crate::instance::compute_instance_context(&scheduler.db.worker_db, counts, &fits, now)
             .await;

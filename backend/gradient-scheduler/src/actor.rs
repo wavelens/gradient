@@ -1164,6 +1164,7 @@ impl SchedulerCore {
             return;
         }
         self.tracker.set_end_reported(job_id);
+        self.pool.mark_worker_working(worker);
         self.release_job(worker, job_id);
         let finished_build = self
             .tracker
