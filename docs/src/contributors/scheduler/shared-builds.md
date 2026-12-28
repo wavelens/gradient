@@ -75,7 +75,7 @@ All other messages of the graph writer first write queued build work. Three type
 
 `Graph::known_derivations` bypass the message path. The call read straight from the pool to find which `drv_hashes` hold a recorded subtree (`inputs_recorded` and `unrecorded_input_closure_count = 0`). The next wave of a walk can then start before the writer record the previous batch. A recorded subtree only ever gain its record. A read that skip a queued write skip less, never wrongly.
 
-Entry points from a short record get their derivation from the database with a `FOR KEY SHARE` row lock. Garbage collection can't delete these rows before the commit. All later steps of the batch treat them like fully reported derivations.
+Entry points from a short record fetch the derivation from the database with a row lock on `FOR SHARE`. Two things don't happen to these rows before the commit. Garbage collection can't delete them. A transaction can't mark them incomplete during removal of `.drv` files. All later steps of the batch treat them like fully reported derivations.
 
 ## Multiple Server Instances
 

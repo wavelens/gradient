@@ -4283,8 +4283,10 @@ mod assignment_response_tests {
             .evaluation(evaluation)
             .evaluation_status(EvaluationStatus::EvaluatingDerivation)
             .derivation(&saved)
+            .inputs_recorded()
             .entry_point("saved")
             .derivation(&unsaved)
+            .inputs_recorded()
             .into_database()
             .await;
         let graph = gradient_graph::Graph::new();

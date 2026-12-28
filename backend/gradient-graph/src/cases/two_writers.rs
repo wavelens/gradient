@@ -342,7 +342,7 @@ async fn count_sessions_waiting_on_lock(case: &Case) -> i64 {
     .await
 }
 
-async fn until_sessions_wait_on_lock(case: &Case, expected: i64) -> i64 {
+pub(super) async fn until_sessions_wait_on_lock(case: &Case, expected: i64) -> i64 {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         let waiting = count_sessions_waiting_on_lock(case).await;

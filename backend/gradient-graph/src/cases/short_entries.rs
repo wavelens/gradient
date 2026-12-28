@@ -5,20 +5,25 @@
  */
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::{Arc, Mutex};
 
+use gradient_db::graph::walk_completeness::clear_inputs_recorded;
 use gradient_entity::build::BuildStatus::{Building, Completed, FailedPermanent};
 use gradient_entity::evaluation::EvaluationStatus;
 use gradient_entity::ids::{DerivationId, EvaluationId};
 use gradient_fixtures::shape::{Shape, shape};
 use gradient_types::exec::{ExecSpec, exec_image_attr};
 use gradient_wire::types::{BuildFailureKind, DerivationOutput, DiscoveredDerivation, License};
+use sea_orm::TransactionTrait;
 use serde_json::Value;
 
+use super::two_writers::until_sessions_wait_on_lock;
 use super::{
     A, A_OUT, B, B_OUT, C, C_OUT, Case, D, D_OUT, F, F_OUT, G, G_OUT, H, I, I_OUT, M, M_OUT, drv,
     nar, with_attr, with_output,
 };
 use crate::test_ctx::{Batch, BatchReport};
+use crate::writer::{DEFAULT_GRAPH_WRITER_MESSAGE_TRANSACTION_LIMITS, transact};
 
 fn already_stored(record: &DiscoveredDerivation) -> DiscoveredDerivation {
     DiscoveredDerivation {
@@ -451,42 +456,121 @@ async fn a_path_counts_as_saved_only_with_every_attribute_asked_in_that_evaluati
 }
 
 #[tokio::test]
+async fn a_known_entry_point_waits_for_an_open_retirement_and_is_left_out() {
+    let (earlier, later) = (EvaluationId::now_v7(), EvaluationId::now_v7());
+    let case = case_with_two_roots(earlier, later).await;
+    let retired: Vec<DerivationId> = case.ids(&[C]).await.into_iter().collect();
+    let retirement = case.ctx.worker_db.begin().await.unwrap();
+    clear_inputs_recorded(&retirement, &retired).await.unwrap();
+
+    let known = vec![already_stored(&stored_root())];
+    let save = report(&case, later, Vec::new(), known);
+    let retire = async {
+        let waiting = until_sessions_wait_on_lock(&case, 1).await;
+        retirement.commit().await.unwrap();
+        waiting
+    };
+    let (_, waiting) = tokio::join!(save, retire);
+
+    assert!(!case.derivation(C).await.inputs_recorded);
+    assert!(case.entry_points(later).await.is_empty());
+    assert_eq!(waiting, 1);
+    case.finish_with_drift().await;
+}
+
+#[tokio::test]
+async fn a_derivation_that_became_incomplete_after_the_save_does_not_count_as_saved() {
+    let (earlier, later) = (EvaluationId::now_v7(), EvaluationId::now_v7());
+    let case = case_with_two_roots(earlier, later).await;
+    let saved = async || {
+        let asked = [("pkg.building", A), ("pkg.stored", C)]
+            .map(|(attr, path)| (attr.to_owned(), format!("/nix/store/{path}")));
+        let mut saved = case
+            .graph
+            .paths_with_all_saved_attributes(later, asked.into())
+            .await
+            .unwrap();
+        saved.sort_unstable();
+        saved
+    };
+    let known = [building_root(), stored_root()]
+        .iter()
+        .map(already_stored)
+        .collect();
+    report(&case, later, Vec::new(), known).await;
+    let [building, stored] = [A, C].map(|path| format!("/nix/store/{path}"));
+    let mut both = vec![building, stored.clone()];
+    both.sort_unstable();
+    assert_eq!(saved().await, both);
+
+    let input: Vec<DerivationId> = case.ids(&[B]).await.into_iter().collect();
+    let retirement = case.ctx.worker_db.begin().await.unwrap();
+    clear_inputs_recorded(&retirement, &input).await.unwrap();
+    retirement.commit().await.unwrap();
+    assert_eq!(saved().await, [stored], "an input of pkg.building is gone");
+
+    let full = vec![building_root(), with_output(drv(B, &[]), B_OUT)];
+    report(&case, later, full, Vec::new()).await;
+    assert_eq!(saved().await, both);
+    case.finish().await;
+}
+
+fn root_without_inputs(number: usize) -> DiscoveredDerivation {
+    with_attr(
+        with_output(
+            drv(&format!("{number:032}-root{number}.drv"), &[]),
+            &format!("w{number:031}"),
+        ),
+        &format!("pkg.root{number}"),
+    )
+}
+
+async fn save_report_sql(known: usize) -> Vec<String> {
+    let (earlier, later) = (EvaluationId::now_v7(), EvaluationId::now_v7());
+    let case = Case::start(two_evaluations(earlier, later)).await;
+    let roots: Vec<_> = (0..known).map(root_without_inputs).collect();
+    let entry_points = roots.iter().map(already_stored).collect();
+    case.walk(case.tasked(earlier, roots).await).await;
+    let batch = &Batch {
+        entry_points,
+        ..case.tasked(later, Vec::new()).await
+    };
+
+    let statements = Arc::new(Mutex::new(Vec::new()));
+    let mut recorded = case.db.connection();
+    let log = Arc::clone(&statements);
+    recorded.set_metric_callback(move |info| {
+        log.lock().unwrap().push(info.statement.sql.clone());
+    });
+    let ctx = gradient_db::DbContext {
+        worker_db: gradient_db::WorkerDb::new(recorded),
+        ..case.ctx.clone()
+    };
+    transact(
+        &ctx,
+        DEFAULT_GRAPH_WRITER_MESSAGE_TRANSACTION_LIMITS,
+        move |scoped| async move { Case::walk_in(&scoped, batch).await },
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(case.entry_points(later).await.len(), known);
+    case.finish_with_drift().await;
+    std::mem::take(&mut *statements.lock().unwrap())
+}
+
+#[tokio::test]
 async fn many_known_entry_points_are_saved_with_as_many_statements_as_one() {
-    let count_statements = "
-        CREATE TABLE statement_on (source text);
-        CREATE FUNCTION note_statement() RETURNS trigger LANGUAGE plpgsql AS $$
-        BEGIN
-            INSERT INTO statement_on VALUES (TG_TABLE_NAME);
-            RETURN NULL;
-        END $$;
-        CREATE TRIGGER count_derivation AFTER INSERT ON derivation
-            FOR EACH STATEMENT EXECUTE FUNCTION note_statement();
-        CREATE TRIGGER count_output AFTER INSERT ON derivation_output
-            FOR EACH STATEMENT EXECUTE FUNCTION note_statement();
-        CREATE TRIGGER count_dependency AFTER INSERT ON derivation_dependency
-            FOR EACH STATEMENT EXECUTE FUNCTION note_statement();
-        CREATE TRIGGER count_job AFTER INSERT ON build_job
-            FOR EACH STATEMENT EXECUTE FUNCTION note_statement();
-        CREATE TRIGGER count_entry_point AFTER INSERT ON entry_point
-            FOR EACH STATEMENT EXECUTE FUNCTION note_statement();
-    ";
-    for known in [1, 6] {
-        let (earlier, later) = (EvaluationId::now_v7(), EvaluationId::now_v7());
-        let case = case_with_recorded_roots(earlier, later).await;
-        case.sql(count_statements).await;
+    let one = save_report_sql(1).await;
+    let many = save_report_sql(500).await;
 
-        let entry_points = roots().iter().take(known).map(already_stored).collect();
-        report(&case, later, Vec::new(), entry_points).await;
-
-        let mut statements = case.db.texts("SELECT source FROM statement_on").await;
-        statements.sort_unstable();
-        assert_eq!(
-            statements,
-            ["build_job", "build_job", "entry_point"],
-            "{known} known: the jobs of the batch, then those below them"
-        );
-        case.finish_with_drift().await;
-    }
+    assert_eq!(many.len(), one.len(), "statements of 500 and of 1");
+    assert_eq!(many, one);
+    let loads = many
+        .iter()
+        .filter(|sql| sql.contains("FROM derivation d") && sql.contains(" SHARE OF d"))
+        .count();
+    assert_eq!(loads, 1);
 }
 
 #[tokio::test]

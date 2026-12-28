@@ -29,7 +29,7 @@ WHERE d.hash = ANY($1::text[])
   AND d.unrecorded_input_closure_count = 0
   AND d.serialized_derivation_hash_for_dependent_output_paths IS NOT NULL
 ORDER BY d.id
-FOR KEY SHARE OF d
+FOR SHARE OF d
 "#,
         params = [DerivationHashes(64)];
 
@@ -39,7 +39,7 @@ FROM unnest($2::text[], $3::text[], $4::text[], $5::text[]) AS asked(attr, drv_p
 LEFT JOIN derivation d ON d.hash = asked.hash AND d.name = asked.name
 LEFT JOIN entry_point ep ON ep.evaluation = $1 AND ep.eval = asked.attr AND ep.derivation = d.id
 GROUP BY asked.drv_path
-HAVING bool_and(ep.id IS NOT NULL)
+HAVING bool_and(ep.id IS NOT NULL AND d.inputs_recorded AND d.unrecorded_input_closure_count = 0)
 "#,
         params = [
             EvaluationId, Texts("packages.x86_64-linux.hello", 64), Texts("hello.drv", 64),
