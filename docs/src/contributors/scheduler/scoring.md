@@ -179,7 +179,7 @@ flowchart LR
 - **Own build time:** Amdahl's law can replace the exponent for packages with own builds. The build time is proportional to `1 - p + p / cores`.
     - The parallel share `p` of an own build is `(1 - 1 / used) / (1 - 1 / given)`, limited to 0 to 1. Used cores are the CPU time divided by the build time.
     - The estimate is the mean of the own builds, weighted by input overlap and age.
-    - Only workers with [`build.metrics`](../../reference/configuration.md#workerbuild) can measure the CPU time. Own builds without a CPU time or on one core can keep the exponent.
+    - Only workers with [`build.metrics`](../../reference/configuration.md#workerbuild) can measure the CPU time. Packages can keep the exponent if no own build on two or more cores has a CPU time. Own builds without a CPU time can use the share of the others.
     - Low CPU use can come from other builds on the same worker. The parallel share then has a range from all given cores to an even share per build. The estimate is the value of the general exponent within that range.
 - **Own RAM:** The measured values count at the core counts of the own builds. RAM can grow at least with the general exponent above the largest measured core count. RAM can stay the same below the smallest measured core count.
 - **Usage phases:** CPU and RAM use of the newest own build over time. The check for overlapping peaks can scale these phases to the predicted build time on the chosen cores and to the reserved RAM.
@@ -187,7 +187,7 @@ flowchart LR
 - **Targets:** peak RAM, build time at `REFERENCE_CORE_SCORE` without concurrent builds, output NAR size and average CPU cores, all in log space. The output size comes from the row alone, as written at the completion of its job.
 - **Refresh:** `BuildHistoryRefit` can fit the regression again every 300 s on each instance.
 - **Blend:** the estimate is `(W * own + 0.1 * predicted) / (W + 0.1)`. `own` is the mean of the own samples at 16 cores after age weights and clipping. `W` is their summed overlap. `predicted` is the value of the regression. Never-measured derivations get the predicted value alone.
-- **RAM reserve:** `BuildEstimate::ram_mb(cores)` can give the 90th percentile at that core count. Core counts at or above an own out-of-memory kill keep at least 1.1 times its killed peak.
+- **RAM reserve:** `BuildEstimate::ram_mb(cores)` can give the 90th percentile at that core count. The margin can follow the measured spread up to the largest core count with three own builds. The spread is at least 0.3 on more cores. Core counts at or above an own out-of-memory kill keep at least 1.1 times its killed peak.
 - **No samples:** instances without rows give no estimate. Their builds count as `RamNeed::Unmeasured`.
 
 ### Core Choice
