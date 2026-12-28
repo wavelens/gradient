@@ -4,12 +4,19 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+use gradient_db::rows::insert;
+use gradient_entity::dispatched_job::{self, DispatchedJobKind};
+use gradient_entity::session;
 use gradient_fixtures::mock::mock_db;
-use gradient_fixtures::rows::{live_session, superuser, user};
+use gradient_fixtures::rows::{live_session, project_member, superuser, user, view_role};
+use gradient_fixtures::shape::shape;
+use gradient_fixtures::test_date;
 use gradient_test_support::web::{make_test_server, make_token};
-use gradient_types::SessionId;
+use gradient_types::consts::BASE_ROLE_VIEW_ID;
+use gradient_types::ids::{DispatchedJobId, EvaluationId};
+use gradient_types::{EProject, EProjectUser, ERole, SessionId};
 use sea_orm::MockDatabase;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 fn with_user(
     db: MockDatabase,
@@ -168,4 +175,76 @@ async fn a_pending_page_after_assignment_names_the_latest_assignment() {
             "project_name": "acme",
         })
     );
+}
+
+#[tokio::test]
+async fn job_details_reasoning_visible_only_to_superusers() {
+    let evaluation_id = EvaluationId::now_v7();
+    let db = shape().evaluation(evaluation_id).into_database().await;
+    let connection = db.connection();
+    let job_id = DispatchedJobId::now_v7();
+    let candidates = json!([{
+        "rule": "CoreSaturationRule",
+        "last_worker_id": "worker of another project",
+        "refusing_worker_count": 1,
+        "first_refused_at": test_date(),
+        "last_refused_at": test_date(),
+    }]);
+    let job = dispatched_job::Model {
+        id: job_id,
+        kind: DispatchedJobKind::Eval,
+        evaluation_id,
+        project: db.rows::<EProject>().await[0].id,
+        worker_id: "worker".into(),
+        job_id: Some(format!("eval:{evaluation_id}")),
+        queued_at: test_date(),
+        dispatched_at: test_date(),
+        created_at: test_date(),
+        score_breakdown: json!({}),
+        worker_context: json!({}),
+        job_context: json!({}),
+        candidates: Some(candidates.clone()),
+        ..Default::default()
+    };
+    let member = gradient_types::MProjectUser {
+        project: job.project,
+        ..project_member(BASE_ROLE_VIEW_ID)
+    };
+    let session_id = SessionId::now_v7();
+    let written = async {
+        insert::<dispatched_job::Entity, _>(&connection, job).await?;
+        insert::<ERole, _>(&connection, view_role()).await?;
+        insert::<EProjectUser, _>(&connection, member).await?;
+        insert::<session::Entity, _>(&connection, live_session(session_id)).await
+    };
+    written.await.expect("the rows are written");
+    let server = make_test_server(connection);
+
+    for is_superuser in [false, true] {
+        db.execute(&format!("UPDATE \"user\" SET superuser = {is_superuser}"))
+            .await;
+        let res = server
+            .get(&format!("/api/v1/board/jobs/{job_id}"))
+            .add_header(
+                "authorization",
+                format!("Bearer {}", make_token(session_id)),
+            )
+            .await;
+
+        res.assert_status_ok();
+        let body: Value = res.json();
+        let job = &body["message"];
+        assert_eq!(job["id"], json!(job_id));
+        let reasoning = &job["assigned_scheduler_reasoning"];
+        assert_eq!(reasoning.is_null(), !is_superuser, "{reasoning}");
+        assert_eq!(
+            job.to_string().contains("worker of another project"),
+            is_superuser
+        );
+        if is_superuser {
+            assert_eq!(reasoning["candidates"], candidates);
+        }
+    }
+    drop(server);
+    db.finish().await;
 }
