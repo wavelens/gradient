@@ -207,3 +207,16 @@ async fn a_new_version_whose_ram_grew_on_the_builder_with_more_cores_never_goes_
 
     assert_eq!(builder, "2-cores-12-gib");
 }
+
+#[tokio::test]
+async fn new_version_never_goes_to_more_cores_builder() {
+    let builder = seed_build_history_and_queue(EarlierBuildMeasurements {
+        builds_on_two_cores: 3,
+        peak_ram_mb: 5_000,
+        peak_ram_mb_on_eight_cores: vec![2_000],
+        ..Default::default()
+    })
+    .await;
+
+    assert_eq!(builder, "2-cores-12-gib");
+}

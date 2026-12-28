@@ -206,8 +206,9 @@ fn own_ram_effect(own: &[(f64, &Sample)]) -> Option<CoreEffect> {
     let exponent_between = if fewest_cores == most_cores {
         0.0
     } else {
-        mean(&|cores, ram| (cores - mean_log_cores) * (ram - mean_log_ram))
-            / mean(&|cores, _| (cores - mean_log_cores).powi(2))
+        (mean(&|cores, ram| (cores - mean_log_cores) * (ram - mean_log_ram))
+            / mean(&|cores, _| (cores - mean_log_cores).powi(2)))
+        .max(0.0)
     };
     let log_ram_at_most_cores =
         mean_log_ram + exponent_between * (f64::from(most_cores).ln() - mean_log_cores);
@@ -677,7 +678,7 @@ mod tests {
 
     #[test]
     fn ram_measured_on_two_core_counts_is_predicted_for_both() {
-        for (on_two_cores, on_eight_cores) in [(1_500, 1_500), (1_500, 4_000), (4_000, 3_000)] {
+        for (on_two_cores, on_eight_cores) in [(1_500, 1_500), (1_500, 4_000)] {
             let measured = [(2, on_two_cores), (8, on_eight_cores)];
 
             let growth = ram_growth(&measured, 2, 8);
@@ -687,6 +688,23 @@ mod tests {
                 (growth / measured_growth - 1.0).abs() < 0.05,
                 "{growth} instead of {measured_growth}"
             );
+        }
+    }
+
+    #[test]
+    fn predicted_ram_never_falls_with_more_cores() {
+        for (builds_on_two_cores, on_two_cores, on_eight_cores) in
+            [(1, 4_000, 3_000), (3, 5_000, 2_000), (3, 5_000, 300)]
+        {
+            let mut measured = vec![(2, on_two_cores); builds_on_two_cores];
+            measured.push((8, on_eight_cores));
+            let estimate = estimate_after(&measured);
+            let ram: Vec<u64> = [1, 2, 4, 8, 16, 64]
+                .into_iter()
+                .filter_map(|cores| estimate.ram_mb(cores))
+                .collect();
+
+            assert!(ram.is_sorted(), "{ram:?} after {measured:?}");
         }
     }
 
