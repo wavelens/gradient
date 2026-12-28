@@ -160,22 +160,18 @@ pub async fn request_across_sessions<T>(
         if writer.send_now(request.clone()).await.is_err() {
             continue;
         }
+        let timeout_future = async {
+            match timeout {
+                Some(limit) => tokio::time::sleep(limit).await,
+                None => std::future::pending().await,
+            }
+        };
         tokio::select! {
-            answered = answer_within(&mut *answer, timeout) => return answered,
+            biased;
+            answered = &mut *answer => return Ok(answered),
             () = writer.lost(session) => {}
+            () = timeout_future => return Err(Unresponsive.into()),
         }
-    }
-}
-
-async fn answer_within<T>(
-    answer: &mut oneshot::Receiver<T>,
-    timeout: Option<Duration>,
-) -> Result<Result<T, RecvError>> {
-    match timeout {
-        Some(limit) => tokio::time::timeout(limit, answer)
-            .await
-            .map_err(|_| anyhow::Error::new(Unresponsive)),
-        None => Ok(answer.await),
     }
 }
 
@@ -844,6 +840,47 @@ mod tests {
 
         assert!(deliver_cache_reply(&waiters, &query_id, Ok(vec![])));
         assert_eq!(query.await.unwrap().unwrap(), Ok(vec![]));
+    }
+
+    #[tokio::test]
+    async fn query_asked_again_after_loss_and_pause_past_timeout() {
+        for _ in 0..16 {
+            let mut lost = crate::testing::mock_session().await;
+            let mut next = crate::testing::mock_session().await;
+            let writer = ReconnectingWriter::attached_to(lost.writer.clone());
+            let request = ClientMessage::QueryKnownDerivations {
+                job_id: "eval:1".into(),
+                query_id: "q1".into(),
+                drv_paths: vec![],
+            };
+            let (reply, mut answer) = oneshot::channel();
+            let mut query = std::pin::pin!(request_across_sessions(
+                &writer,
+                request.clone(),
+                &mut answer,
+                Some(CACHE_QUERY_TIMEOUT),
+            ));
+            tokio::select! {
+                biased;
+                _ = &mut query => panic!("nobody answered"),
+                asked = lost.server.recv() => assert_eq!(asked.unwrap(), request),
+            }
+            assert!(futures::poll!(query.as_mut()).is_pending());
+
+            writer.detach();
+            tokio::time::pause();
+            tokio::time::advance(2 * CACHE_QUERY_TIMEOUT).await;
+            tokio::time::resume();
+            writer.attach(next.writer.clone()).await.unwrap();
+
+            tokio::select! {
+                biased;
+                ended = &mut query => panic!("the query ended with {ended:?}"),
+                asked = next.server.recv() => assert_eq!(asked.unwrap(), request),
+            }
+            reply.send("known").unwrap();
+            assert_eq!(query.await.unwrap(), Ok("known"));
+        }
     }
 
     #[tokio::test]
