@@ -214,6 +214,7 @@ vendor-registry: Queued, waiting on inputs_recorded, blocking_deps = 1
 | `upload` | `Compress`, with `NarPush` and `UploadWait` inside |
 | `eval`, `total` | `dispatched_job.worker_elapsed_ms` |
 
+- The `SubstituteFetch` and `Compress` phases of a job can overlap. The upload of a large output can begin during the download of that output. `Compress` and the phases inside it leave out the time in which all uploads of the job wait for a download.
 - Ratios above `x1.00` mark jobs slower than their estimate.
 - The `zero` column counts jobs with an estimate of 0 that still took time.
 - The `fallbacks` lines name the inputs the estimate had to guess. Their ratios stand against the jobs without the guess.

@@ -111,7 +111,7 @@ When a build reports `InputsUnavailable`, the error names the missing paths. `re
 | Producer without a `build_job` (orphan) | Also `clear_inputs_recorded_of_parents`: the parents keep their cached outputs, the next evaluation walks them again and names the orphan |
 | No producer (`.drv` or source) | A purge can only happen after the object is truly gone. A failed derivation can lose the recorded inputs. A later evaluation can walk those inputs again and push the sources. |
 
-- **Corrupt NAR:** Always check every fetched input against its `nar_size` and `nar_hash` (`verify_nar`, `gradient-worker/src/proto/nar_daemon_import.rs`). A mismatch is a `CorruptCachedNar`, classified `InputsUnavailable` in prefetch and Substitute alike. The same self-heal can rebuild the producer with consistent metadata.
+- **Corrupt NAR:** Always check every fetched input against its `nar_size` and `nar_hash` (`verify_nar`, `gradient-worker/src/proto/nar_daemon_import.rs`). A mismatch is a `CorruptCachedNar` in prefetch and a `NarSizeOrHashMismatch` in Substitute jobs, both classified `InputsUnavailable`. The same self-heal can rebuild the producer with consistent metadata.
 - **Requeue:** `requeue_failed_shared_builds` can thaw demoted producers in a terminal failure all at once.
 - **Circuit breaker:** Without the self-heal, the build failed after `build.inputsUnavailableMaxLoops` (`GRADIENT_BUILD_INPUTS_UNAVAILABLE_MAX_LOOPS`, default 3) prior `InputsUnavailable` attempts (`inputs_unavailable_attempt_count`).
 - **Failure text:** All failures store the worker's error, capped, on `build_attempt.failure_message`.

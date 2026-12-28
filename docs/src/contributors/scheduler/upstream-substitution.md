@@ -142,9 +142,16 @@ The `(name, store_path)` pairs have to travel inside the `BuildSpec`. The worker
 
 1. Skip outputs the Gradient cache already stored.
 2. Identify each remaining output by `CacheQuery { external: true }`. One path per query. The server can respond from a [stored narinfo answer](#stored-narinfo-answers) that is less than one hour old. The server can query the `Http` upstream cache first, then all `GradientProto` upstream caches in parallel, for every other output. Answers of both kinds need a valid signature from the configured public key.
-3. Download with the redirect-following client. A body length other than the declared `file_size` can still pass, but only, if the decompressed bytes match `nar_hash`. Every other body means a missing output.
+3. Download through a client with redirect support. A body length other than the declared `file_size` can only pass when the decompressed bytes match `nar_size` and `nar_hash`. Any other body counts as a missing output.
 4. Detect compression from the magic bytes, with the URL extension as fallback.
-5. Check the NAR against `nar_hash`, then push the bytes like any other output.
+5. Compress and upload the NAR during the download. NARs under 8 MiB wait for the download to finish. Larger NARs wait until at most 60 seconds of download time remain.
+6. Compare the entire NAR with `nar_size` and `nar_hash` at the end of the download. Only a matching NAR can complete its upload. Mismatches cancel the unfinished upload.
+
+- **Order:** Outputs of a single job download one after another. Uploads take no upload slot before they start.
+- **Slow download:** An active upload can wait up to 120 seconds for new download bytes. After that, workers cancel the upload. They start a new upload once the download is complete.
+- **Repeated download:** A download can start again from the first byte after a lost connection. Workers then cancel the active upload. They start a new upload once the download is complete.
+- **Upload time:** Recorded upload times leave out the time in which all uploads of a job wait for a download.
+- **Failed download:** Failed downloads end the job and cancel all open uploads for that job.
 
 The job fetches nothing below the outputs. The referenced paths are shared builds in their own right, and the server marked them as needed. Build jobs keep `use_substitutes = false` in the daemon.
 
@@ -152,9 +159,9 @@ The job fetches nothing below the outputs. The referenced paths are shared build
 
 | Worker error | Kind | Server |
 |---|---|---|
-| No upstream held the output | `SubstituteUnavailable` | Requeue to `Queued` with no penalty |
-| Upstream NAR missing, wrong size, or not matching `nar_hash` (`CorruptCachedNar`) | `InputsUnavailable` | Run a self-heal repair pass, then retry |
-| Everything else, including hash mismatch | `Transient` | Retry |
+| No upstream cache held the output, or the narinfo has no `nar_hash` or `nar_size` | `SubstituteUnavailable` | Requeue to `Queued` with no penalty |
+| Upstream NAR missing, or not matching `nar_size` or `nar_hash` (`NarSizeOrHashMismatch`) | `InputsUnavailable` | Run a self-heal repair pass, then retry |
+| Everything else | `Transient` | Retry |
 
 ### Escalation to a Build
 
