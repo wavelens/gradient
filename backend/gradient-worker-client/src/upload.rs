@@ -18,6 +18,9 @@ use tokio::sync::oneshot::error::RecvError;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
 
 use crate::connection::reconnecting::{ReconnectingWriter, SessionLost};
+use crate::nar_send_compressed::{
+    CompressionSemaphores, NarCompression, UncompressedNarSource, spawn_nar_packing,
+};
 
 pub const MAX_UPLOAD_ATTEMPTS: u32 = 3;
 
@@ -47,6 +50,7 @@ pub struct UploadClient {
     large: Arc<Semaphore>,
     per_job: usize,
     chunk_bytes: usize,
+    compression_semaphores: CompressionSemaphores,
 }
 
 impl UploadClient {
@@ -58,6 +62,7 @@ impl UploadClient {
             large: Arc::new(Semaphore::new(max_outstanding.max(1))),
             per_job: (max_outstanding / 2).max(1),
             chunk_bytes: BULK_CHUNK_SIZE,
+            compression_semaphores: CompressionSemaphores::default(),
         }
     }
 
@@ -72,6 +77,23 @@ impl UploadClient {
 
     pub fn chunk_bytes(&self) -> usize {
         self.chunk_bytes
+    }
+
+    pub fn compression_semaphores(&self) -> &CompressionSemaphores {
+        &self.compression_semaphores
+    }
+
+    pub(crate) fn spawn_nar_packing(
+        &self,
+        nar: UncompressedNarSource,
+        nar_size: u64,
+    ) -> NarCompression {
+        spawn_nar_packing(
+            &self.compression_semaphores,
+            self.chunk_bytes,
+            nar,
+            Some(nar_size),
+        )
     }
 
     pub fn deliver(&self, msg: ServerMessage) {
@@ -923,7 +945,11 @@ mod tests {
                 deriver: None,
                 ca: None,
             };
-            nars.push(crate::nar::read_compress_nar(path, &source).await.unwrap());
+            nars.push(
+                crate::nar::read_compress_nar(client.compression_semaphores(), path, &source)
+                    .await
+                    .unwrap(),
+            );
         }
         let upload = tokio::spawn({
             let client = client.clone();

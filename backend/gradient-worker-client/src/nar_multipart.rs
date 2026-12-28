@@ -9,32 +9,48 @@ use bytes::Bytes;
 use gradient_wire::types::{CompletedMultipart, PresignedMultipart, UrlWithSecretQuery};
 use tokio::task::JoinSet;
 
-const MAX_INFLIGHT_PARTS: usize = 2;
-
-pub(crate) trait PartSink {
-    async fn send_part(&mut self, part: Vec<u8>) -> Result<()>;
-}
+const MAX_INFLIGHT_PARTS: usize = 4;
+const MAX_INFLIGHT_PART_BYTES: usize = 128 * 1024 * 1024;
 
 pub struct PartUploader<'a> {
     grant: &'a PresignedMultipart,
+    part_size: usize,
     inflight: JoinSet<Result<(usize, String)>>,
     etags: Vec<Option<String>>,
+    pending_compressed_bytes: Vec<u8>,
 }
 
 impl<'a> PartUploader<'a> {
     pub fn new(grant: &'a PresignedMultipart) -> Self {
         Self {
             grant,
+            part_size: usize::try_from(grant.part_size)
+                .unwrap_or(usize::MAX)
+                .max(1),
             inflight: JoinSet::new(),
             etags: Vec::with_capacity(grant.part_urls.len()),
+            pending_compressed_bytes: Vec::new(),
         }
     }
 
-    pub fn part_size(&self) -> usize {
-        usize::try_from(self.grant.part_size).unwrap_or(usize::MAX)
+    pub async fn send_bytes(&mut self, mut bytes: &[u8]) -> Result<()> {
+        while self.pending_compressed_bytes.len() + bytes.len() >= self.part_size {
+            let (end_of_part, rest) =
+                bytes.split_at(self.part_size - self.pending_compressed_bytes.len());
+            self.pending_compressed_bytes.extend_from_slice(end_of_part);
+            let part = std::mem::take(&mut self.pending_compressed_bytes);
+            self.send_part(part).await?;
+            bytes = rest;
+        }
+        self.pending_compressed_bytes.extend_from_slice(bytes);
+        Ok(())
     }
 
     pub async fn finish(mut self) -> Result<CompletedMultipart> {
+        let last_part = std::mem::take(&mut self.pending_compressed_bytes);
+        if !last_part.is_empty() {
+            self.send_part(last_part).await?;
+        }
         while !self.inflight.is_empty() {
             self.settle_one().await?;
         }
@@ -55,9 +71,7 @@ impl<'a> PartUploader<'a> {
         }
         Ok(())
     }
-}
 
-impl PartSink for PartUploader<'_> {
     async fn send_part(&mut self, part: Vec<u8>) -> Result<()> {
         let index = self.etags.len();
         let url = self.grant.part_urls.get(index).with_context(|| {
@@ -66,7 +80,9 @@ impl PartSink for PartUploader<'_> {
                 self.grant.part_urls.len()
             )
         })?;
-        while self.inflight.len() >= MAX_INFLIGHT_PARTS {
+        while self.inflight.len()
+            >= (MAX_INFLIGHT_PART_BYTES / self.part_size).clamp(1, MAX_INFLIGHT_PARTS)
+        {
             self.settle_one().await?;
         }
         self.etags.push(None);
@@ -116,8 +132,8 @@ mod tests {
         }
         let grant = grant(&server.uri(), 3);
         let mut uploader = PartUploader::new(&grant);
-        for part in [b"aaaa".to_vec(), b"bbbb".to_vec(), b"cc".to_vec()] {
-            uploader.send_part(part).await.unwrap();
+        for bytes in [&b"aaaabb"[..], b"b", b"bcc"] {
+            uploader.send_bytes(bytes).await.unwrap();
         }
         let receipt = uploader.finish().await.unwrap();
         assert_eq!(receipt.upload_id, "up-1");
@@ -152,7 +168,7 @@ mod tests {
         etag_for(&server, "part1").await;
         let grant = grant(&server.uri(), 1);
         let mut uploader = PartUploader::new(&grant);
-        uploader.send_part(b"aaaa".to_vec()).await.unwrap();
+        uploader.send_bytes(b"aaaa").await.unwrap();
         assert_eq!(uploader.finish().await.unwrap().etags, vec!["\"part1\""]);
     }
 
@@ -166,7 +182,7 @@ mod tests {
             .await;
         let grant = grant(&server.uri(), 1);
         let mut uploader = PartUploader::new(&grant);
-        uploader.send_part(b"aaaa".to_vec()).await.unwrap();
+        uploader.send_bytes(b"aaaa").await.unwrap();
         let err = uploader.finish().await.unwrap_err();
         assert!(format!("{err:#}").contains("403"), "{err:#}");
     }
@@ -175,7 +191,7 @@ mod tests {
     async fn more_parts_than_granted_is_an_error() {
         let grant = grant("http://127.0.0.1:1", 0);
         let mut uploader = PartUploader::new(&grant);
-        let err = uploader.send_part(b"aaaa".to_vec()).await.unwrap_err();
+        let err = uploader.send_bytes(b"aaaa").await.unwrap_err();
         assert!(err.to_string().contains("outgrew"), "{err}");
     }
 }

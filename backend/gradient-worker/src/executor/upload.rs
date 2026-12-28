@@ -140,7 +140,7 @@ async fn upload_bundle_then_per_path(
 ) -> Result<UploadedNar> {
     abort.check()?;
     let mut nar_compress = updater.phase(JobPhase::NarCompress);
-    let (compressed, mut single) = split_outputs_for_compression(bundle).await;
+    let (compressed, mut single) = split_outputs_for_compression(updater, bundle).await;
     nar_compress.record(clamp_to_u32(compressed.len()), 0);
     drop(nar_compress);
     let sent = sum_uploaded_sizes(&compressed);
@@ -180,13 +180,19 @@ fn split_small_uploads<'a>(
     (small, single)
 }
 
-async fn split_outputs_for_compression(
-    uploads: Vec<(u64, NarUpload<'_>)>,
-) -> (Vec<CompressedOutput<'_>>, Vec<NarUpload<'_>>) {
+async fn split_outputs_for_compression<'a>(
+    updater: &JobUpdater,
+    uploads: Vec<(u64, NarUpload<'a>)>,
+) -> (Vec<CompressedOutput<'a>>, Vec<NarUpload<'a>>) {
+    let semaphores = updater.uploads.compression_semaphores();
+    let compressions = uploads.into_iter().map(|(_, upload)| async move {
+        let nar_upload = read_compress_nar(semaphores, &upload.cached.path, &upload.source).await;
+        (upload, nar_upload)
+    });
     let mut compressed = Vec::new();
     let mut uncompressed = Vec::new();
-    for (_, upload) in uploads {
-        match read_compress_nar(&upload.cached.path, &upload.source).await {
+    for (upload, nar_upload) in futures::future::join_all(compressions).await {
+        match nar_upload {
             Ok(nar_upload) => compressed.push(CompressedOutput {
                 fallback_upload: upload,
                 nar_upload,
@@ -430,6 +436,7 @@ mod tests {
 
     use std::collections::HashMap;
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
     use gradient_test_support::prelude::MockProtoServer;
@@ -448,8 +455,9 @@ mod tests {
     use gradient_worker_client::correlation::{
         AssignmentHandle, CacheWaiters, deliver_cache_reply,
     };
-    use gradient_worker_client::nar::{NarSource, read_compress_nar};
+    use gradient_worker_client::nar::{NarReader, NarSource, read_compress_nar};
     use gradient_worker_client::nar_recv::NarReceiver;
+    use gradient_worker_client::nar_send_compressed::CompressionSemaphores;
     use gradient_worker_client::upload::UploadClient;
 
     use super::{CompressedOutput, OutputNar, push_outputs, upload_small_outputs_together};
@@ -1135,6 +1143,60 @@ mod tests {
         assert!(sending.end_ms - sending.start_ms < 50, "{recorded:?}");
     }
 
+    struct TwoOpenNarReader {
+        opened_reader_count: Arc<AtomicUsize>,
+    }
+
+    impl NarReader for TwoOpenNarReader {
+        fn open(&self) -> anyhow::Result<Box<dyn std::io::Read + Send + '_>> {
+            self.opened_reader_count.fetch_add(1, Ordering::SeqCst);
+            for _ in 0..1000 {
+                if self.opened_reader_count.load(Ordering::SeqCst) == 2 {
+                    return Ok(Box::new(&b"nar"[..]));
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            anyhow::bail!("no second NAR was opened")
+        }
+    }
+
+    #[tokio::test]
+    async fn the_outputs_of_a_bundle_are_compressed_at_the_same_time() {
+        if std::thread::available_parallelism().map_or(1, |cores| cores.get()) < 3 {
+            return;
+        }
+        let session = gradient_worker_client::testing::mock_session().await;
+        let uploads = UploadClient::new(ReconnectingWriter::attached_to(session.writer.clone()), 8);
+        let updater = updater(
+            "job-parallel-compression",
+            session.writer.clone(),
+            Arc::default(),
+            uploads,
+        );
+        let opened_reader_count = Arc::new(AtomicUsize::new(0));
+        let outputs = ["a", "b"].map(|name| {
+            let upload = crate::executor::NarUpload {
+                cached: uncached(&format!("/nix/store/{}-{name}", name.repeat(32))),
+                source: NarSource::Stream {
+                    nar: Arc::new(TwoOpenNarReader {
+                        opened_reader_count: opened_reader_count.clone(),
+                    }),
+                    nar_size: 3,
+                    references: vec![],
+                    deriver: None,
+                    ca: None,
+                },
+                tally: Default::default(),
+            };
+            (3, upload)
+        });
+
+        let (compressed, single) =
+            super::split_outputs_for_compression(&updater, outputs.into()).await;
+
+        assert_eq!((compressed.len(), single.len()), (2, 0));
+    }
+
     async fn compressed_output(name: &str, nar_len: usize) -> CompressedOutput<'static> {
         let path = format!("/nix/store/{}-{name}", "s".repeat(32));
         let source = NarSource::Raw {
@@ -1143,7 +1205,9 @@ mod tests {
             deriver: None,
             ca: None,
         };
-        let nar_upload = read_compress_nar(&path, &source).await.unwrap();
+        let nar_upload = read_compress_nar(&CompressionSemaphores::default(), &path, &source)
+            .await
+            .unwrap();
         CompressedOutput {
             fallback_upload: crate::executor::NarUpload {
                 cached: uncached(&path),
@@ -1436,7 +1500,6 @@ mod tests {
     async fn an_output_path_is_looked_up_once_for_its_total_and_its_upload() {
         use super::ResolvedMeta;
         use gradient_worker_client::nar::{PathMeta, PathMetaSource};
-        use std::sync::atomic::{AtomicUsize, Ordering};
 
         struct Counted(AtomicUsize);
 

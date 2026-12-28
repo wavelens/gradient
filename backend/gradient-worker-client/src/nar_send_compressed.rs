@@ -1,0 +1,363 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Wavelens GmbH <info@wavelens.io>
+ *
+ * SPDX-License-Identifier: AGPL-3.0-only
+ */
+
+use std::io::{Read as _, Write};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use anyhow::{Context, Result};
+use bytes::Bytes;
+use futures::StreamExt as _;
+use sha2::{Digest as _, Sha256};
+use tokio::runtime::Handle;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
+use tokio::task::JoinSet;
+
+use crate::nar::{CompressedNarMeta, NarReader, finalize_nix32, nar_encoder};
+
+const MAX_WAITING_COMPRESSED_CHUNKS: usize = 32;
+const MT_MIN_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_THREADS_PER_NAR: u32 = 4;
+const RAW_CHUNK_BYTES: usize = 1 << 20;
+
+#[derive(Clone)]
+pub struct CompressionSemaphores {
+    small_nar_compress_slots: Arc<Semaphore>,
+    zstd_thread_limit: Arc<Semaphore>,
+}
+
+impl Default for CompressionSemaphores {
+    fn default() -> Self {
+        let half_of_cores =
+            std::thread::available_parallelism().map_or(1, |cores| cores.get().div_ceil(2));
+        Self {
+            small_nar_compress_slots: Arc::new(Semaphore::new(half_of_cores)),
+            zstd_thread_limit: Arc::new(Semaphore::new(half_of_cores)),
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(crate) enum UncompressedNarSource {
+    Path(String),
+    Reader(Arc<dyn NarReader>),
+}
+
+impl UncompressedNarSource {
+    fn read_whole_blocking(&self, mut take: impl FnMut(&[u8]) -> Result<()>) -> Result<()> {
+        match self {
+            Self::Path(store_path) => {
+                let runtime = Handle::current();
+                let mut nar = harmonia_file_nar::NarByteStream::new(store_path.into());
+                while let Some(chunk) = runtime.block_on(nar.next()) {
+                    take(&chunk.context("NAR stream error")?)?;
+                }
+            }
+            Self::Reader(nar) => {
+                let mut reader = nar.open()?;
+                let mut chunk = Vec::with_capacity(RAW_CHUNK_BYTES);
+                while (&mut reader)
+                    .take(RAW_CHUNK_BYTES as u64)
+                    .read_to_end(&mut chunk)
+                    .context("read raw NAR")?
+                    > 0
+                {
+                    take(&chunk)?;
+                    chunk.clear();
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(crate) struct NarCompression {
+    chunks: mpsc::Receiver<Bytes>,
+    uncompressed_bytes_read: Arc<AtomicU64>,
+    packing: JoinSet<Result<CompressedNarMeta>>,
+}
+
+impl NarCompression {
+    pub(crate) async fn next(&mut self) -> Option<Bytes> {
+        self.chunks.recv().await
+    }
+
+    pub(crate) fn uncompressed_bytes_read(&self) -> u64 {
+        self.uncompressed_bytes_read.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn is_finished(&self) -> bool {
+        self.chunks.is_closed()
+    }
+
+    pub(crate) async fn finish(mut self) -> Result<CompressedNarMeta> {
+        self.packing
+            .join_next()
+            .await
+            .context("the NAR compression ended early")?
+            .context("the NAR compression ended early")?
+    }
+}
+
+pub(crate) fn spawn_nar_packing(
+    semaphores: &CompressionSemaphores,
+    chunk_bytes: usize,
+    nar: UncompressedNarSource,
+    nar_size: Option<u64>,
+) -> NarCompression {
+    let (sender, chunks) = mpsc::channel(MAX_WAITING_COMPRESSED_CHUNKS);
+    let uncompressed_bytes_read = Arc::new(AtomicU64::new(0));
+    let bytes_read = Arc::clone(&uncompressed_bytes_read);
+    let semaphores = semaphores.clone();
+    let mut packing = JoinSet::new();
+    packing.spawn(async move {
+        let (threads, permit) = acquire_compression_threads(&semaphores, nar_size).await?;
+        let compressed = CompressedChunkSender::new(sender, chunk_bytes);
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            hash_and_compress_nar(&nar, threads, compressed, &bytes_read)
+        })
+        .await
+        .context("the NAR compression ended early")?
+    });
+    NarCompression {
+        chunks,
+        uncompressed_bytes_read,
+        packing,
+    }
+}
+
+async fn acquire_compression_threads(
+    semaphores: &CompressionSemaphores,
+    nar_size: Option<u64>,
+) -> Result<(u32, Option<OwnedSemaphorePermit>)> {
+    if nar_size.is_some_and(|size| size < MT_MIN_BYTES) {
+        let slot = Arc::clone(&semaphores.small_nar_compress_slots)
+            .acquire_owned()
+            .await?;
+        return Ok((0, Some(slot)));
+    }
+    Ok((1..=MAX_THREADS_PER_NAR)
+        .rev()
+        .find_map(|threads| {
+            let permits = Arc::clone(&semaphores.zstd_thread_limit)
+                .try_acquire_many_owned(threads)
+                .ok()?;
+            Some((threads, Some(permits)))
+        })
+        .unwrap_or((1, None)))
+}
+
+fn hash_and_compress_nar(
+    nar: &UncompressedNarSource,
+    threads: u32,
+    compressed: CompressedChunkSender,
+    bytes_read: &AtomicU64,
+) -> Result<CompressedNarMeta> {
+    let mut encoder = nar_encoder(compressed, threads)?;
+    let mut nar_hasher = Sha256::new();
+    let mut nar_size = 0u64;
+    nar.read_whole_blocking(|chunk| {
+        nar_hasher.update(chunk);
+        encoder.write_all(chunk).context("compress with zstd")?;
+        nar_size += chunk.len() as u64;
+        bytes_read.store(nar_size, Ordering::Relaxed);
+        Ok(())
+    })?;
+    let mut compressed = encoder.finish().context("finish zstd encoder")?;
+    compressed.write_chunk()?;
+
+    Ok(CompressedNarMeta {
+        file_hash: finalize_nix32(compressed.hasher),
+        file_size: compressed.size,
+        nar_hash: finalize_nix32(nar_hasher),
+        nar_size,
+    })
+}
+
+struct CompressedChunkSender {
+    sender: mpsc::Sender<Bytes>,
+    chunk_bytes: usize,
+    pending_compressed_bytes: Vec<u8>,
+    hasher: Sha256,
+    size: u64,
+}
+
+impl CompressedChunkSender {
+    fn new(sender: mpsc::Sender<Bytes>, chunk_bytes: usize) -> Self {
+        Self {
+            sender,
+            chunk_bytes: chunk_bytes.max(1),
+            pending_compressed_bytes: Vec::new(),
+            hasher: Sha256::new(),
+            size: 0,
+        }
+    }
+
+    fn write_chunk(&mut self) -> std::io::Result<()> {
+        if self.pending_compressed_bytes.is_empty() {
+            return Ok(());
+        }
+        let chunk = Bytes::from(std::mem::take(&mut self.pending_compressed_bytes));
+        self.hasher.update(&chunk);
+        self.size += chunk.len() as u64;
+        self.sender
+            .blocking_send(chunk)
+            .map_err(|_| std::io::ErrorKind::BrokenPipe.into())
+    }
+}
+
+impl Write for CompressedChunkSender {
+    fn write(&mut self, compressed: &[u8]) -> std::io::Result<usize> {
+        let taken = compressed
+            .len()
+            .min(self.chunk_bytes - self.pending_compressed_bytes.len());
+        self.pending_compressed_bytes
+            .extend_from_slice(&compressed[..taken]);
+        if self.pending_compressed_bytes.len() == self.chunk_bytes {
+            self.write_chunk()?;
+        }
+        Ok(taken)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn noise(len: usize) -> Vec<u8> {
+        let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+        (0..len)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state.to_le_bytes()[0]
+            })
+            .collect()
+    }
+
+    fn semaphores(small: usize, threads: usize) -> CompressionSemaphores {
+        CompressionSemaphores {
+            small_nar_compress_slots: Arc::new(Semaphore::new(small)),
+            zstd_thread_limit: Arc::new(Semaphore::new(threads)),
+        }
+    }
+
+    fn pack(semaphores: &CompressionSemaphores, chunk_bytes: usize, raw: &[u8]) -> NarCompression {
+        spawn_nar_packing(
+            semaphores,
+            chunk_bytes,
+            UncompressedNarSource::Reader(Arc::new(raw.to_vec())),
+            Some(raw.len() as u64),
+        )
+    }
+
+    async fn compressed(mut packing: NarCompression) -> (Vec<u8>, CompressedNarMeta) {
+        let mut bytes = Vec::new();
+        while let Some(chunk) = packing.next().await {
+            bytes.extend_from_slice(&chunk);
+        }
+        (bytes, packing.finish().await.unwrap())
+    }
+
+    async fn until_the_channel_is_full(packing: &NarCompression) {
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while packing.chunks.len() < MAX_WAITING_COMPRESSED_CHUNKS {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("compression fills the channel");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    #[tokio::test]
+    async fn an_unsent_nar_keeps_only_a_fixed_number_of_chunks_in_memory() {
+        const CHUNK: usize = 16 * 1024;
+        let raw = noise(7 * 1024 * 1024);
+        let packing = pack(&semaphores(1, 1), CHUNK, &raw);
+
+        until_the_channel_is_full(&packing).await;
+
+        let read = packing.uncompressed_bytes_read();
+        let limit = (MAX_WAITING_COMPRESSED_CHUNKS * CHUNK + 2 * RAW_CHUNK_BYTES) as u64;
+        assert!(read <= limit, "{read} bytes read, limit {limit}");
+        let (bytes, meta) = compressed(packing).await;
+        assert_eq!(meta.nar_size, raw.len() as u64);
+        assert_eq!(meta.file_size, bytes.len() as u64);
+        assert_eq!(meta.nar_hash, crate::nar::sha256_nix32(&raw));
+        assert_eq!(meta.file_hash, crate::nar::sha256_nix32(&bytes));
+        assert_eq!(zstd::decode_all(&bytes[..]).unwrap(), raw);
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_upload_ends_its_compression_and_frees_the_slot() {
+        let semaphores = semaphores(1, 1);
+        let raw = noise(7 * 1024 * 1024);
+        let running = pack(&semaphores, 1024, &raw);
+        until_the_channel_is_full(&running).await;
+        let waiting = pack(&semaphores, 1024, &raw);
+        assert_eq!(semaphores.small_nar_compress_slots.available_permits(), 0);
+
+        drop(waiting);
+        drop(running);
+
+        let slot = tokio::time::timeout(
+            Duration::from_secs(10),
+            semaphores.small_nar_compress_slots.acquire(),
+        )
+        .await;
+        assert!(slot.is_ok(), "the slot comes back");
+    }
+
+    #[tokio::test]
+    async fn small_nars_wait_for_a_slot_and_large_ones_take_the_threads_that_are_free() {
+        let semaphores = semaphores(1, 5);
+        let large = Some(MT_MIN_BYTES);
+        let small = Some(MT_MIN_BYTES - 1);
+
+        let first = acquire_compression_threads(&semaphores, large)
+            .await
+            .unwrap();
+        let second = acquire_compression_threads(&semaphores, large)
+            .await
+            .unwrap();
+        let third = acquire_compression_threads(&semaphores, None)
+            .await
+            .unwrap();
+        assert_eq!((first.0, second.0, third.0), (4, 1, 1));
+        assert!(third.1.is_none());
+
+        let slot = acquire_compression_threads(&semaphores, small)
+            .await
+            .unwrap();
+        assert_eq!(slot.0, 0);
+        let waits = tokio::time::timeout(
+            Duration::from_millis(50),
+            acquire_compression_threads(&semaphores, small),
+        )
+        .await;
+        assert!(waits.is_err(), "the only slot is taken");
+    }
+
+    #[tokio::test]
+    async fn a_resumed_upload_finds_the_same_bytes_with_fewer_threads() {
+        let raw: Vec<u8> = noise(256 * 1024).repeat(48);
+        let many = compressed(pack(&semaphores(1, 4), 512 * 1024, &raw))
+            .await
+            .0;
+        let one = compressed(pack(&semaphores(1, 0), 512 * 1024, &raw))
+            .await
+            .0;
+        assert!(many == one, "{} and {} bytes", many.len(), one.len());
+    }
+}

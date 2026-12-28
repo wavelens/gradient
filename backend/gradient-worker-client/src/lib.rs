@@ -11,6 +11,7 @@ pub mod http;
 pub mod nar;
 pub mod nar_multipart;
 pub mod nar_recv;
+pub mod nar_send_compressed;
 pub mod object_put;
 pub mod reconnect;
 pub mod shared_download;

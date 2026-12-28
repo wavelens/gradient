@@ -4,8 +4,6 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-use std::io::{Read as _, Write as _};
-
 use anyhow::{Context, Result, bail};
 use bytes::Bytes;
 use futures::StreamExt;
@@ -17,8 +15,12 @@ use tracing::debug;
 use gradient_util::store_path::nix_store_path;
 
 use crate::connection::reconnecting::ReconnectingWriter;
-use crate::nar_multipart::{PartSink, PartUploader};
+use crate::nar_multipart::PartUploader;
+use crate::nar_send_compressed::{
+    CompressionSemaphores, NarCompression, UncompressedNarSource, spawn_nar_packing,
+};
 use crate::upload::{Upload, UploadClient};
+use gradient_wire::constants::BULK_CHUNK_SIZE;
 use gradient_wire::types::{
     CompletedMultipart, GrantTarget, JobPhase, NarUploadMetadata, UploadMetadata, UploadObject,
 };
@@ -31,23 +33,8 @@ pub fn sha256_digest_nix32(digest: &[u8]) -> String {
     format!("sha256:{}", nix32_encode(digest))
 }
 
-fn finalize_nix32(hasher: Sha256) -> String {
+pub(crate) fn finalize_nix32(hasher: Sha256) -> String {
     sha256_digest_nix32(&hasher.finalize())
-}
-
-fn max_compression_threads() -> u32 {
-    std::thread::available_parallelism()
-        .map_or(1, |n| u32::try_from(n.get()).unwrap_or(u32::MAX))
-        .min(4)
-}
-
-const MT_MIN_BYTES: u64 = 8 * 1024 * 1024;
-
-fn compression_threads(size_hint: Option<u64>) -> u32 {
-    match size_hint {
-        Some(size) if size < MT_MIN_BYTES => 1,
-        _ => max_compression_threads(),
-    }
 }
 
 pub fn nar_encoder<W: std::io::Write>(
@@ -56,7 +43,7 @@ pub fn nar_encoder<W: std::io::Write>(
 ) -> Result<zstd::stream::Encoder<'static, W>> {
     let mut encoder =
         zstd::stream::Encoder::new(sink, NAR_ZSTD_LEVEL).context("create zstd encoder")?;
-    if threads > 1 {
+    if threads > 0 {
         encoder
             .multithread(threads)
             .context("enable multithreaded zstd")?;
@@ -77,15 +64,6 @@ fn trim_for_resume(
     } else {
         let skip = usize::try_from(resume_from - produced).unwrap_or(part_len);
         Some((resume_from, skip..part_len))
-    }
-}
-
-fn part_to_send(part: Vec<u8>, produced: u64, resume_from: u64) -> Option<(u64, Vec<u8>)> {
-    let (offset, range) = trim_for_resume(part.len(), produced, resume_from)?;
-    if range.start == 0 && range.end == part.len() {
-        Some((offset, part))
-    } else {
-        Some((offset, part[range].to_vec()))
     }
 }
 
@@ -124,74 +102,6 @@ impl NarSource<'_> {
             NarSource::Path { .. } => None,
             NarSource::Raw { nar, .. } => Some(nar.len() as u64),
             NarSource::Stream { nar_size, .. } => Some(*nar_size),
-        }
-    }
-}
-
-const RAW_CHUNK_BYTES: usize = 1 << 20;
-
-enum NarChunks {
-    Path(Box<harmonia_file_nar::NarByteStream>),
-    Reader {
-        chunks: tokio::sync::mpsc::Receiver<Result<Vec<u8>>>,
-        reading: Option<tokio::task::JoinHandle<()>>,
-    },
-}
-
-impl NarChunks {
-    fn of_path(store_path: &str) -> Self {
-        Self::Path(Box::new(harmonia_file_nar::NarByteStream::new(
-            store_path.to_owned().into(),
-        )))
-    }
-
-    fn of_reader(nar: std::sync::Arc<dyn NarReader>) -> Self {
-        let (tx, chunks) = tokio::sync::mpsc::channel(2);
-        let reading = tokio::task::spawn_blocking(move || {
-            let mut reader = match nar.open() {
-                Ok(reader) => reader,
-                Err(e) => {
-                    let _ = tx.blocking_send(Err(e));
-                    return;
-                }
-            };
-            loop {
-                let mut chunk = Vec::with_capacity(RAW_CHUNK_BYTES);
-                let read = (&mut reader)
-                    .take(RAW_CHUNK_BYTES as u64)
-                    .read_to_end(&mut chunk)
-                    .context("read raw NAR");
-                let last = !matches!(read, Ok(n) if n > 0);
-                let sent = match read {
-                    Ok(0) => return,
-                    Ok(_) => tx.blocking_send(Ok(chunk)),
-                    Err(e) => tx.blocking_send(Err(e)),
-                };
-                if last || sent.is_err() {
-                    return;
-                }
-            }
-        });
-        Self::Reader {
-            chunks,
-            reading: Some(reading),
-        }
-    }
-
-    async fn next(&mut self) -> Option<Result<Bytes>> {
-        match self {
-            Self::Path(nar) => nar
-                .next()
-                .await
-                .map(|chunk| chunk.context("NAR stream error")),
-            Self::Reader { chunks, reading } => match chunks.recv().await {
-                Some(chunk) => Some(chunk.map(Bytes::from)),
-                None => reading
-                    .take()?
-                    .await
-                    .err()
-                    .map(|e| Err(anyhow::anyhow!("reading the NAR ended early: {e}"))),
-            },
         }
     }
 }
@@ -236,114 +146,64 @@ pub async fn upload_nar(
     let object = UploadObject::Nar {
         store_path: store_path.clone(),
     };
-    match source {
-        NarSource::Path { meta } => {
-            let path_meta = resolve_path_meta(meta, &store_path).await?;
-            let nar_size = match path_meta.nar_size {
-                Some(size) => size,
-                None => measure_nar(&store_path).await?,
-            };
-            let threads = compression_threads(Some(nar_size));
-            let mut upload = uploads.start(job_id, object, nar_size).await?;
-            while let Some((request_id, target)) = upload.next_grant().await? {
-                events(UploadEvent::Granted);
-                let sent = send_nar(
-                    uploads,
-                    request_id,
-                    &store_path,
-                    NarChunks::of_path(&store_path),
-                    threads,
-                    target,
-                    events,
-                )
-                .await;
-                if let Some(uploaded) = settle(&mut upload, sent, &path_meta, events).await? {
-                    return Ok(uploaded);
-                }
-            }
-
-            Ok(UploadedNar::default())
-        }
-        NarSource::Raw {
-            nar,
-            references,
-            deriver,
-            ca,
-        } => {
-            let source = NarSource::Stream {
-                nar_size: nar.len() as u64,
-                nar: std::sync::Arc::new(nar),
-                references,
-                deriver,
-                ca,
-            };
-            Box::pin(upload_nar(uploads, job_id, &store_path, source, events)).await
-        }
-        NarSource::Stream {
-            nar,
-            nar_size,
-            references,
-            deriver,
-            ca,
-        } => {
-            let path_meta = PathMeta {
-                nar_size: Some(nar_size),
-                references,
-                deriver,
-                ca,
-            };
-            let threads = compression_threads(Some(nar_size));
-            let mut upload = uploads.start(job_id, object, nar_size).await?;
-            while let Some((request_id, target)) = upload.next_grant().await? {
-                events(UploadEvent::Granted);
-                let sent = send_nar(
-                    uploads,
-                    request_id,
-                    &store_path,
-                    NarChunks::of_reader(std::sync::Arc::clone(&nar)),
-                    threads,
-                    target,
-                    events,
-                )
-                .await;
-                if let Some(uploaded) = settle(&mut upload, sent, &path_meta, events).await? {
-                    return Ok(uploaded);
-                }
-            }
-
-            Ok(UploadedNar::default())
+    let (nar, path_meta) = split_nar_source(&source, &store_path).await?;
+    let nar_size = match path_meta.nar_size {
+        Some(size) => size,
+        None => measure_nar(&store_path).await?,
+    };
+    let mut upload = uploads.start(job_id, object, nar_size).await?;
+    let mut before_grant = Some(uploads.spawn_nar_packing(nar.clone(), nar_size));
+    while let Some((request_id, target)) = upload.next_grant().await? {
+        events(UploadEvent::Granted);
+        let compression = before_grant
+            .take()
+            .unwrap_or_else(|| uploads.spawn_nar_packing(nar.clone(), nar_size));
+        let sent = send_nar(
+            uploads,
+            request_id,
+            &store_path,
+            compression,
+            target,
+            events,
+        )
+        .await;
+        if let Some(uploaded) = settle(&mut upload, sent, &path_meta, events).await? {
+            return Ok(uploaded);
         }
     }
+
+    Ok(UploadedNar::default())
 }
 
 async fn send_nar(
     uploads: &UploadClient,
     request_id: u64,
     store_path: &str,
-    nar: NarChunks,
-    threads: u32,
+    mut compression: NarCompression,
     target: GrantTarget,
     events: &mut (dyn FnMut(UploadEvent) + Send),
 ) -> Result<(CompressedNarMeta, Option<CompletedMultipart>)> {
+    events(UploadEvent::PartStarted(JobPhase::NarCompress));
     let sent = match target {
         GrantTarget::Passthrough { resume_offset } => {
             debug!(store_path, resume_offset, "passthrough NAR upload");
             let mut passthrough =
                 PassthroughStream::new(request_id, uploads.writer(), resume_offset);
-            let meta = pack_in_parts(
-                nar,
-                threads,
-                uploads.chunk_bytes(),
-                &mut passthrough,
-                events,
-            )
-            .await?;
+            while let Some(chunk) = next_chunk_with_progress(&mut compression, events).await {
+                events(UploadEvent::PartStarted(JobPhase::SendingNarBytes));
+                passthrough.send_bytes(chunk).await?;
+            }
+            let meta = compression.finish().await?;
             passthrough.finish().await?;
             (meta, None)
         }
         GrantTarget::Put { url } => {
             debug!(store_path, "presigned NAR upload");
-            let (compressed, meta) = pack_compress(nar, threads, events).await?;
+            let mut compressed = Vec::new();
+            while let Some(chunk) = next_chunk_with_progress(&mut compression, events).await {
+                compressed.extend_from_slice(&chunk);
+            }
+            let meta = compression.finish().await?;
             events(UploadEvent::PartStarted(JobPhase::SendingNarBytes));
             http_put(url.as_full_url_with_access_credential_query(), compressed).await?;
             (meta, None)
@@ -355,14 +215,29 @@ async fn send_nar(
                 "presigned multipart NAR upload"
             );
             let mut uploader = PartUploader::new(&grant);
-            let part_size = uploader.part_size();
-            let meta = pack_in_parts(nar, threads, part_size, &mut uploader, events).await?;
+            while let Some(chunk) = next_chunk_with_progress(&mut compression, events).await {
+                events(UploadEvent::PartStarted(JobPhase::SendingNarBytes));
+                uploader.send_bytes(&chunk).await?;
+            }
+            let meta = compression.finish().await?;
             (meta, Some(uploader.finish().await?))
         }
         GrantTarget::Skip => bail!("a skipped upload has no transfer"),
     };
     events(UploadEvent::PartEnded(JobPhase::SendingNarBytes));
     Ok(sent)
+}
+
+async fn next_chunk_with_progress(
+    compression: &mut NarCompression,
+    events: &mut (dyn FnMut(UploadEvent) + Send),
+) -> Option<Bytes> {
+    let chunk = compression.next().await;
+    events(UploadEvent::Read(compression.uncompressed_bytes_read()));
+    if compression.is_finished() || chunk.is_none() {
+        events(UploadEvent::PartEnded(JobPhase::NarCompress));
+    }
+    chunk
 }
 
 async fn settle(
@@ -404,29 +279,47 @@ fn nar_metadata(
 }
 
 pub async fn read_compress_nar(
+    semaphores: &CompressionSemaphores,
     store_path: &str,
     source: &NarSource<'_>,
 ) -> Result<gradient_wire::types::UploadedNar> {
     let store_path = nix_store_path(store_path);
-    let (chunks, path_meta) = match source {
-        NarSource::Path { meta } => (
-            NarChunks::of_path(&store_path),
-            resolve_path_meta(*meta, &store_path).await?,
-        ),
+    let (nar, path_meta) = split_nar_source(source, &store_path).await?;
+    let mut compression = spawn_nar_packing(semaphores, BULK_CHUNK_SIZE, nar, path_meta.nar_size);
+    let mut compressed = Vec::new();
+    while let Some(chunk) = compression.next().await {
+        compressed.extend_from_slice(&chunk);
+    }
+    let meta = compression.finish().await?;
+    Ok(gradient_wire::types::UploadedNar {
+        store_path,
+        data: Bytes::from(compressed),
+        metadata: nar_metadata(meta, &path_meta, None),
+    })
+}
+
+async fn split_nar_source(
+    source: &NarSource<'_>,
+    store_path: &str,
+) -> Result<(UncompressedNarSource, PathMeta)> {
+    let (nar, nar_size, references, deriver, ca) = match source {
+        NarSource::Path { meta } => {
+            let path_meta = resolve_path_meta(*meta, store_path).await?;
+            return Ok((
+                UncompressedNarSource::Path(store_path.to_owned()),
+                path_meta,
+            ));
+        }
         NarSource::Raw {
             nar,
             references,
             deriver,
             ca,
-        } => (
-            NarChunks::of_reader(std::sync::Arc::new(nar.clone())),
-            PathMeta {
-                nar_size: Some(nar.len() as u64),
-                references: references.clone(),
-                deriver: deriver.clone(),
-                ca: ca.clone(),
-            },
-        ),
+        } => {
+            let nar_size = nar.len() as u64;
+            let nar: std::sync::Arc<dyn NarReader> = std::sync::Arc::new(nar.clone());
+            (nar, nar_size, references, deriver, ca)
+        }
         NarSource::Stream {
             nar,
             nar_size,
@@ -434,22 +327,20 @@ pub async fn read_compress_nar(
             deriver,
             ca,
         } => (
-            NarChunks::of_reader(std::sync::Arc::clone(nar)),
-            PathMeta {
-                nar_size: Some(*nar_size),
-                references: references.clone(),
-                deriver: deriver.clone(),
-                ca: ca.clone(),
-            },
+            std::sync::Arc::clone(nar),
+            *nar_size,
+            references,
+            deriver,
+            ca,
         ),
     };
-    let threads = compression_threads(path_meta.nar_size);
-    let (compressed, meta) = pack_compress(chunks, threads, &mut |_| {}).await?;
-    Ok(gradient_wire::types::UploadedNar {
-        store_path,
-        data: Bytes::from(compressed),
-        metadata: nar_metadata(meta, &path_meta, None),
-    })
+    let path_meta = PathMeta {
+        nar_size: Some(nar_size),
+        references: references.clone(),
+        deriver: deriver.clone(),
+        ca: ca.clone(),
+    };
+    Ok((UncompressedNarSource::Reader(nar), path_meta))
 }
 
 async fn measure_nar(store_path: &str) -> Result<u64> {
@@ -478,6 +369,22 @@ impl<'a> PassthroughStream<'a> {
         }
     }
 
+    async fn send_bytes(&mut self, chunk: Bytes) -> Result<()> {
+        if let Some((offset, range)) = trim_for_resume(chunk.len(), self.produced, self.resume_from)
+        {
+            self.writer
+                .send_now(ClientMessage::UploadChunk {
+                    request_id: self.request_id,
+                    data: chunk.slice(range),
+                    offset,
+                    is_final: false,
+                })
+                .await?;
+        }
+        self.produced += chunk.len() as u64;
+        Ok(())
+    }
+
     async fn finish(self) -> Result<()> {
         self.writer
             .send_now(ClientMessage::UploadChunk {
@@ -489,104 +396,6 @@ impl<'a> PassthroughStream<'a> {
             .await?;
         Ok(())
     }
-}
-
-impl PartSink for PassthroughStream<'_> {
-    async fn send_part(&mut self, part: Vec<u8>) -> Result<()> {
-        let part_len = part.len() as u64;
-        if let Some((offset, data)) = part_to_send(part, self.produced, self.resume_from) {
-            self.writer
-                .send_now(ClientMessage::UploadChunk {
-                    request_id: self.request_id,
-                    data: Bytes::from(data),
-                    offset,
-                    is_final: false,
-                })
-                .await?;
-        }
-        self.produced += part_len;
-        Ok(())
-    }
-}
-
-/// A multithreaded encoder is holding whole jobs back until `finish`, and that tail can grow to
-/// tens of MiB. One passthrough frame over `MAX_PROTO_MESSAGE_SIZE` would close the session and
-/// fail the job.
-async fn pack_in_parts(
-    mut nar: NarChunks,
-    threads: u32,
-    part_size: usize,
-    sink: &mut impl PartSink,
-    events: &mut (dyn FnMut(UploadEvent) + Send),
-) -> Result<CompressedNarMeta> {
-    events(UploadEvent::PartStarted(JobPhase::NarCompress));
-    let mut encoder = nar_encoder(Vec::with_capacity(part_size * 2), threads)?;
-    let mut file_hasher = Sha256::new();
-    let mut nar_hasher = Sha256::new();
-    let mut nar_size: u64 = 0;
-    let mut file_size: u64 = 0;
-
-    while let Some(chunk) = nar.next().await {
-        let chunk = chunk?;
-        nar_hasher.update(&chunk);
-        nar_size += chunk.len() as u64;
-        encoder.write_all(&chunk).context("compress with zstd")?;
-
-        let buf = encoder.get_mut();
-        while buf.len() >= part_size {
-            let part: Vec<u8> = buf.drain(..part_size).collect();
-            file_hasher.update(&part);
-            file_size += part.len() as u64;
-            events(UploadEvent::PartStarted(JobPhase::SendingNarBytes));
-            sink.send_part(part).await?;
-        }
-        events(UploadEvent::Read(nar_size));
-    }
-
-    let remaining = encoder.finish().context("finish zstd encoder")?;
-    events(UploadEvent::PartEnded(JobPhase::NarCompress));
-    events(UploadEvent::PartStarted(JobPhase::SendingNarBytes));
-    for part in remaining.chunks(part_size) {
-        file_hasher.update(part);
-        file_size += part.len() as u64;
-        sink.send_part(part.to_vec()).await?;
-    }
-
-    Ok(CompressedNarMeta {
-        file_hash: finalize_nix32(file_hasher),
-        file_size,
-        nar_hash: finalize_nix32(nar_hasher),
-        nar_size,
-    })
-}
-
-async fn pack_compress(
-    mut nar: NarChunks,
-    threads: u32,
-    events: &mut (dyn FnMut(UploadEvent) + Send),
-) -> Result<(Vec<u8>, CompressedNarMeta)> {
-    events(UploadEvent::PartStarted(JobPhase::NarCompress));
-    let mut encoder = nar_encoder(Vec::new(), threads)?;
-    let mut nar_hasher = Sha256::new();
-    let mut nar_size: u64 = 0;
-
-    while let Some(chunk) = nar.next().await {
-        let chunk = chunk?;
-        nar_hasher.update(&chunk);
-        nar_size += chunk.len() as u64;
-        encoder.write_all(&chunk).context("compress with zstd")?;
-        events(UploadEvent::Read(nar_size));
-    }
-
-    let compressed = encoder.finish().context("finish zstd encoder")?;
-    let meta = CompressedNarMeta {
-        file_hash: sha256_nix32(&compressed),
-        file_size: compressed.len() as u64,
-        nar_hash: finalize_nix32(nar_hasher),
-        nar_size,
-    };
-    events(UploadEvent::PartEnded(JobPhase::NarCompress));
-    Ok((compressed, meta))
 }
 
 async fn http_put(url: &str, body: Vec<u8>) -> Result<()> {
@@ -632,15 +441,14 @@ mod tests {
     )]
 
     use super::*;
+    use std::io::Write as _;
+    use std::sync::Arc;
 
     fn compress_nar(raw_nar: &[u8]) -> Result<(Vec<u8>, CompressedNarMeta)> {
         let nar_size = raw_nar.len() as u64;
         let nar_hash = sha256_nix32(raw_nar);
 
-        let mut encoder = nar_encoder(
-            Vec::with_capacity(raw_nar.len() / 2),
-            compression_threads(Some(nar_size)),
-        )?;
+        let mut encoder = nar_encoder(Vec::with_capacity(raw_nar.len() / 2), 0)?;
         encoder.write_all(raw_nar).context("compress with zstd")?;
         let compressed = encoder.finish().context("finish zstd encoder")?;
 
@@ -652,7 +460,6 @@ mod tests {
         };
         Ok((compressed, meta))
     }
-    use gradient_wire::session::frame::BULK_CHUNK_SIZE;
     use gradient_wire::testing::MockProtoServer;
     use gradient_wire::testing::ServedUpload;
     use std::time::Duration;
@@ -951,34 +758,6 @@ mod tests {
         assert_eq!(super::trim_for_resume(100, 0, 0), Some((0, 0..100)));
     }
 
-    #[test]
-    fn small_nars_compress_single_threaded() {
-        assert_eq!(super::compression_threads(Some(1024)), 1);
-        assert_eq!(
-            super::compression_threads(Some(super::MT_MIN_BYTES)),
-            super::max_compression_threads()
-        );
-        assert_eq!(
-            super::compression_threads(None),
-            super::max_compression_threads()
-        );
-    }
-
-    #[test]
-    fn part_to_send_moves_an_untrimmed_part() {
-        let part = vec![7u8; 100];
-        let src = part.as_ptr();
-        let (offset, sent) = super::part_to_send(part, 200, 150).expect("part is past the resume");
-        assert_eq!(offset, 200);
-        assert_eq!(sent.as_ptr(), src, "an untrimmed part must not be copied");
-
-        let (offset, sent) =
-            super::part_to_send(vec![7u8; 100], 100, 150).expect("part straddles the resume");
-        assert_eq!((offset, sent.len()), (150, 50));
-
-        assert!(super::part_to_send(vec![7u8; 100], 0, 150).is_none());
-    }
-
     async fn one_shot_http_server() -> (String, tokio::task::JoinHandle<Vec<u8>>) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;
@@ -1156,6 +935,61 @@ mod tests {
         );
         assert_eq!(served.nar().nar_hash, sha256_nix32(&raw));
         assert_eq!(served.size, raw.len() as u64);
+    }
+
+    #[tokio::test]
+    async fn the_compressed_bytes_wait_for_the_grant() {
+        struct SignalsItsEnd(Vec<u8>, Arc<tokio::sync::Notify>);
+        struct EndOfNar<'a>(&'a [u8], &'a tokio::sync::Notify);
+
+        impl NarReader for SignalsItsEnd {
+            fn open(&self) -> Result<Box<dyn std::io::Read + Send + '_>> {
+                Ok(Box::new(EndOfNar(&self.0, &self.1)))
+            }
+        }
+        impl std::io::Read for EndOfNar<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let read = self.0.read(buf)?;
+                if read == 0 {
+                    self.1.notify_one();
+                }
+                Ok(read)
+            }
+        }
+
+        let raw = noise(3 * 1024 * 1024);
+        let nar_read = Arc::new(tokio::sync::Notify::new());
+        let server = MockProtoServer::bind().await;
+        let url = server.url().to_owned();
+        let script = tokio::spawn({
+            let nar_read = Arc::clone(&nar_read);
+            async move {
+                let mut sc = server.accept().await;
+                tokio::time::timeout(Duration::from_secs(20), nar_read.notified())
+                    .await
+                    .expect("the NAR is compressed before the grant");
+                sc.serve_upload(GrantTarget::Passthrough { resume_offset: 0 })
+                    .await
+                    .unwrap()
+            }
+        });
+        let (uploads, pump) = client(&url).await;
+        let source = NarSource::Stream {
+            nar_size: raw.len() as u64,
+            nar: Arc::new(SignalsItsEnd(raw.clone(), nar_read)),
+            references: vec![],
+            deriver: None,
+            ca: None,
+        };
+
+        let uploaded = upload_nar(&uploads, "job", &store_path("early"), source, &mut |_| {})
+            .await
+            .unwrap();
+        pump.abort();
+        let served = script.await.unwrap();
+
+        assert_eq!(uploaded.nar_size, raw.len() as u64);
+        assert_eq!(zstd::decode_all(&served.passed_through()[..]).unwrap(), raw);
     }
 
     #[tokio::test]

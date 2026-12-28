@@ -18,6 +18,7 @@ use gradient_wire::types::{
     BuildOutput, BuildSpec, BuildStage, JobKind, JobUpdateKind, QueryMode, UploadedNar,
 };
 use gradient_worker_client::nar::{NarSource, read_compress_nar};
+use gradient_worker_client::nar_send_compressed::CompressionSemaphores;
 use gradient_worker_client::testing::{Assignment, ProtoPeer};
 use serde::Serialize;
 use tokio::sync::{mpsc, oneshot, watch};
@@ -680,6 +681,7 @@ async fn compress_outputs_for_upload(
     build: &BuildSpec,
     nar_for_output: NarForOutput,
 ) -> anyhow::Result<Vec<UploadedNar>> {
+    let semaphores = CompressionSemaphores::default();
     let mut compressed = Vec::with_capacity(build.outputs.len());
     for output in &build.outputs {
         let path = &output.path;
@@ -691,7 +693,7 @@ async fn compress_outputs_for_upload(
             deriver: Some(build.drv_path.clone()),
             ca: None,
         };
-        compressed.push(read_compress_nar(path, &source).await?);
+        compressed.push(read_compress_nar(&semaphores, path, &source).await?);
     }
     Ok(compressed)
 }
