@@ -161,6 +161,7 @@ const MAX_INDIVIDUAL_ATTRIBUTE_ERRORS: usize = 1000;
 const MAX_WARNINGS: usize = 200;
 const DRV_READ_CONCURRENCY: usize = 256;
 const KNOWN_QUERIES_IN_FLIGHT: usize = 8;
+const ROOT_QUERIES_IN_FLIGHT: usize = KNOWN_QUERIES_IN_FLIGHT / 2;
 
 use crate::proto::job::JobUpdater;
 use crate::traits::{DrvReader, FsDrvReader, JobReporter};
@@ -712,6 +713,7 @@ async fn sleep_until_batch_send_time(send_time: Option<tokio::time::Instant>) {
 struct ClosureWalker<'a> {
     imports: Imports<'a>,
     known_queries: FuturesUnordered<BoxFuture<'a, KnownAnswer>>,
+    waiting_root_queries: usize,
     unqueried_roots: VecDeque<Root>,
     reported_roots: Vec<Root>,
     derivation_records_waiting_for_inputs: DerivationRecordsWaitingForInputs,
@@ -736,6 +738,7 @@ impl<'a> ClosureWalker<'a> {
             concurrent_paths: Vec::new(),
             imports,
             known_queries: FuturesUnordered::new(),
+            waiting_root_queries: 0,
             unqueried_roots: VecDeque::new(),
             reported_roots: Vec::new(),
             derivation_records_waiting_for_inputs:
@@ -982,7 +985,9 @@ impl<'a> ClosureWalker<'a> {
     }
 
     fn ask_next_wave(&mut self) {
-        while !self.unqueried_roots.is_empty() && self.known_queries.len() < KNOWN_QUERIES_IN_FLIGHT
+        while !self.unqueried_roots.is_empty()
+            && self.waiting_root_queries < ROOT_QUERIES_IN_FLIGHT
+            && self.known_queries.len() < KNOWN_QUERIES_IN_FLIGHT
         {
             let count = self.unqueried_roots.len().min(DRV_READ_CONCURRENCY);
             let roots = self
@@ -990,6 +995,7 @@ impl<'a> ClosureWalker<'a> {
                 .drain(..count)
                 .map(|root| Queued::Root(Box::new(root)))
                 .collect();
+            self.waiting_root_queries += 1;
             self.ask_known(roots);
         }
     }
@@ -1028,6 +1034,9 @@ impl<'a> ClosureWalker<'a> {
     }
 
     fn enqueue_unknown(&mut self, (asked, known): KnownAnswer) {
+        if matches!(asked.first(), Some(Queued::Root(_))) {
+            self.waiting_root_queries -= 1;
+        }
         if !known.is_empty() {
             debug!(pruned = known.len(), "closure walk: pruning known subtrees");
         }

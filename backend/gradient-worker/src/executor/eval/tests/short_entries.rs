@@ -191,6 +191,66 @@ async fn a_root_is_reported_while_the_answer_about_an_earlier_one_is_missing() {
     assert_eq!(rest, [short("slow", &slow)]);
 }
 
+struct FirstReadTimeReader {
+    drvs: FakeDrvReader,
+    start: tokio::time::Instant,
+    first_reads: Mutex<HashMap<String, Duration>>,
+}
+
+#[async_trait::async_trait]
+impl DrvReader for FirstReadTimeReader {
+    async fn read_drv(&self, store_path: &str) -> Result<Vec<u8>> {
+        self.first_reads
+            .lock()
+            .unwrap()
+            .entry(store_path.to_owned())
+            .or_insert_with(|| self.start.elapsed());
+        self.drvs.read_drv(store_path).await
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_walk_goes_on_while_thousands_of_roots_wait_for_answers() {
+    let slow_questions = 1 + 2 * KNOWN_QUERIES_IN_FLIGHT;
+    let roots: Vec<String> = (1..=slow_questions * DRV_READ_CONCURRENCY)
+        .map(numbered_drv)
+        .collect();
+    let new = &roots[0];
+    let input = numbered_drv(roots.len() + 1);
+    let mut reporter = RecordingJobReporter::new().with_known_drv_paths(roots[1..].to_vec());
+    reporter.question_delay_by_path = roots
+        .iter()
+        .step_by(DRV_READ_CONCURRENCY)
+        .map(|first_of_question| (first_of_question.clone(), Duration::from_secs(60)))
+        .collect();
+    reporter
+        .question_delay_by_path
+        .insert(new.clone(), Duration::from_secs(1));
+    let reader = FirstReadTimeReader {
+        drvs: FakeDrvReader::new()
+            .with_drv(new, drv_needing(std::slice::from_ref(&input)))
+            .with_drv(&input, drv_needing(&[])),
+        start: tokio::time::Instant::now(),
+        first_reads: Mutex::default(),
+    };
+    let attributes = roots
+        .iter()
+        .map(|path| resolved_entry_point(path, path))
+        .collect();
+
+    let records = walk_attributes(&reporter, &reader, attributes).await;
+
+    assert_eq!(records.len(), roots.len() + 1);
+    let first_reads = reader.first_reads.lock().unwrap();
+    for path in [new, &input] {
+        assert!(
+            first_reads[path] < Duration::from_secs(2),
+            "{path} is read after {:?}",
+            first_reads[path]
+        );
+    }
+}
+
 #[tokio::test]
 async fn a_new_root_can_need_a_known_root() {
     let [known, new] = [1, 2].map(numbered_drv);
