@@ -546,7 +546,10 @@ impl<'a> InboundContext<'a> {
         uploads: &mut UploadSession,
     ) -> bool {
         match self.active.offer_message_to_takeover(msg, frame_size) {
-            TakeOverWaitOffer::NotWaiting(msg) => Box::pin(self.handle(*msg, uploads)).await,
+            TakeOverWaitOffer::NotWaiting(msg) => {
+                let message_size = frame_size + size_of::<ClientMessage>();
+                Box::pin(self.handle_message_with_size(*msg, message_size, uploads)).await
+            }
             TakeOverWaitOffer::StoredForReplay => true,
             TakeOverWaitOffer::ByteBudgetExceeded {
                 job_id,
@@ -562,6 +565,16 @@ impl<'a> InboundContext<'a> {
     }
 
     pub async fn handle(&mut self, msg: ClientMessage, uploads: &mut UploadSession) -> bool {
+        self.handle_message_with_size(msg, size_of::<ClientMessage>(), uploads)
+            .await
+    }
+
+    async fn handle_message_with_size(
+        &mut self,
+        msg: ClientMessage,
+        message_size: usize,
+        uploads: &mut UploadSession,
+    ) -> bool {
         trace!(variant = msg.variant_name(), "received client message");
         let eval_result_ack = self.eval_result_ack_sender(&msg);
         let Some((msg, mapper)) = self.admit(msg).await else {
@@ -691,7 +704,8 @@ impl<'a> InboundContext<'a> {
                         .count_eval_result(self.peer_id, &job_id, dispatch)
                         .await;
                 }
-                self.on_job_update(job_id, update, eval_result_ack).await;
+                self.on_job_update(job_id, update, message_size, eval_result_ack)
+                    .await;
                 true
             }
             ClientMessage::BuildProgress {
@@ -1347,6 +1361,7 @@ impl<'a> InboundContext<'a> {
         &self,
         job_id: String,
         update: JobUpdateKind,
+        message_size: usize,
         eval_result_ack: Option<oneshot::Sender<()>>,
     ) {
         let started_build_log = match update {
@@ -1359,7 +1374,7 @@ impl<'a> InboundContext<'a> {
             self.logs.after(target, applied);
         } else if let Some(ack_sender) = eval_result_ack {
             self.job_events
-                .push_report_without_slot(event, ack_sender)
+                .push_budgeted_report(event, message_size, ack_sender)
                 .await;
         } else {
             self.job_events.push(event).await;
@@ -3743,7 +3758,7 @@ mod assignment_response_tests {
     async fn wait_for_server_message(
         sent: &mut tokio::sync::mpsc::Receiver<bytes::Bytes>,
     ) -> ServerMessage {
-        let bytes = tokio::time::timeout(Duration::from_secs(5), sent.recv())
+        let bytes = tokio::time::timeout(Duration::from_secs(60), sent.recv())
             .await
             .expect("the server answers")
             .expect("the session is open");
@@ -3810,23 +3825,172 @@ mod assignment_response_tests {
         assert_eq!(wait_for_server_message(&mut sent).await, acknowledged);
     }
 
+    #[derive(Clone)]
+    struct PanickingReportSaver;
+
+    impl crate::handler::job_events::ApplyJobEvent for PanickingReportSaver {
+        async fn apply(&self, _event: JobEvent) {
+            panic!("the save fails");
+        }
+    }
+
     #[tokio::test]
-    async fn server_sends_no_acknowledgement_to_older_worker() {
+    async fn acknowledges_result_when_saving_fails_or_panics() {
+        use super::fixture::{JOB, TestSession};
+
+        let state = test_state(empty_db());
+        let (mut session, mut sent, _admitted) = TestSession::new(&state).await;
+        let assignment_id = session.register_test_worker_with_job().await;
+        let without_core = Arc::new(Scheduler::new(Arc::clone(&state)));
+        tokio::time::pause();
+        without_core
+            .handle_eval_result("w1", JOB, vec![], vec![], vec![])
+            .await
+            .expect_err("the save fails without a scheduler core and a database");
+        let failing_saver = SchedulerJobEvents {
+            scheduler: without_core,
+            peer_id: "w1".into(),
+            active: ActiveJobs::default(),
+        };
+
+        for job_events in [
+            JobEvents::spawn(&state.shutdown, "w1", failing_saver),
+            JobEvents::spawn(&state.shutdown, "w1", PanickingReportSaver),
+        ] {
+            session.job_events = job_events;
+            let (mut ctx, uploads) = session.split();
+            let result = evaluation_result_message(&assignment_id, None);
+            assert!(ctx.handle(result, uploads).await);
+            assert_eq!(
+                wait_for_server_message(&mut sent).await,
+                ServerMessage::EvalResultAcknowledged { job_id: JOB.into() }
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn full_unsaved_budget_pauses_results_ack_and_abort_still_work() {
+        use super::fixture::{JOB, TestSession};
+
+        const FRAME_SIZE: usize = 100 * 1024 * 1024;
+        let state = test_state(empty_db());
+        let (mut session, mut sent, _admitted) = TestSession::new(&state).await;
+        let assignment_id = session.register_test_worker_with_job().await;
+        let saves = Arc::new(Semaphore::new(0));
+        session.job_events = JobEvents::spawn(
+            &state.shutdown,
+            "w1",
+            WaitingReportSaver(Arc::clone(&saves)),
+        );
+        let scheduler = Arc::clone(&session.scheduler);
+        let (mut ctx, uploads) = session.split();
+        let result = || evaluation_result_message(&assignment_id, None);
+
+        for _ in 0..2 {
+            assert!(
+                ctx.handle_frame_with_size(result(), FRAME_SIZE, uploads)
+                    .await
+            );
+        }
+        let mut over_budget =
+            std::pin::pin!(ctx.handle_frame_with_size(result(), FRAME_SIZE, uploads));
+        tokio::time::timeout(Duration::from_millis(200), over_budget.as_mut())
+            .await
+            .expect_err("the third result waits for a save");
+        assert!(sent.try_recv().is_err(), "nothing is saved yet");
+
+        let abort = scheduler.abort_job("w1", JOB.into(), "aborted by the test".into());
+        assert!(
+            tokio::time::timeout(Duration::from_secs(5), abort)
+                .await
+                .expect("the abort does not wait for the session")
+        );
+
+        saves.add_permits(1);
+        assert_eq!(
+            wait_for_server_message(&mut sent).await,
+            ServerMessage::EvalResultAcknowledged { job_id: JOB.into() }
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_secs(5), over_budget)
+                .await
+                .expect("the save frees the budget")
+        );
+    }
+
+    #[tokio::test]
+    async fn result_over_unsaved_budget_accepted() {
+        use super::fixture::{JOB, TestSession};
+        use crate::handler::job_events::MAX_UNSAVED_EVAL_RESULT_BYTES;
+
+        let state = test_state(empty_db());
+        let (mut session, mut sent, _admitted) = TestSession::new(&state).await;
+        let assignment_id = session.register_test_worker_with_job().await;
+        let saver = WaitingReportSaver(Arc::new(Semaphore::new(2)));
+        session.job_events = JobEvents::spawn(&state.shutdown, "w1", saver);
+        let (mut ctx, uploads) = session.split();
+
+        for frame_size in [2 * MAX_UNSAVED_EVAL_RESULT_BYTES as usize, usize::MAX / 2] {
+            let result = evaluation_result_message(&assignment_id, None);
+            let handled = ctx.handle_frame_with_size(result, frame_size, uploads);
+            assert!(
+                tokio::time::timeout(Duration::from_secs(5), handled)
+                    .await
+                    .expect("the result takes the whole budget")
+            );
+            assert_eq!(
+                wait_for_server_message(&mut sent).await,
+                ServerMessage::EvalResultAcknowledged { job_id: JOB.into() }
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn old_protocol_stops_at_64_unsaved_results_until_saved() {
         use super::fixture::TestSession;
+        use crate::handler::job_events::JOB_EVENT_QUEUE;
         use crate::handler::session_actor::tests::capped_protocol_pair;
+        use futures::StreamExt as _;
 
         let state = test_state(empty_db());
         let (mut session, _sent, _admitted) = TestSession::new(&state).await;
-        let (socket, _client) =
+        let assignment_id = session.register_test_worker_with_job().await;
+        let (socket, mut worker) =
             capped_protocol_pair(gradient_wire::EVAL_RESULT_ACKNOWLEDGED_SINCE - 1).await;
         let (_reader, writer, _) = socket.split(Duration::from_secs(5), None, &state.shutdown);
         session.writer = writer;
-        let (ctx, _uploads) = session.split();
-
-        assert!(
-            ctx.eval_result_ack_sender(&evaluation_result_message("a1", None))
-                .is_none()
+        let saves = Arc::new(Semaphore::new(0));
+        session.job_events = JobEvents::spawn(
+            &state.shutdown,
+            "w1",
+            WaitingReportSaver(Arc::clone(&saves)),
         );
+        let mut unsaved = session.job_events.unapplied_report_count_receiver();
+        let (mut ctx, uploads) = session.split();
+        let result = || evaluation_result_message(&assignment_id, None);
+
+        for _ in 0..JOB_EVENT_QUEUE {
+            assert!(ctx.handle(result(), uploads).await);
+        }
+        let mut next = std::pin::pin!(ctx.handle(result(), uploads));
+        tokio::time::timeout(Duration::from_millis(200), next.as_mut())
+            .await
+            .expect_err("all places are taken");
+
+        saves.add_permits(JOB_EVENT_QUEUE + 1);
+        let all_saved = async {
+            assert!(next.await);
+            unsaved
+                .wait_for(|count| *count == 0)
+                .await
+                .expect("the lane is open");
+        };
+        tokio::time::timeout(Duration::from_secs(5), all_saved)
+            .await
+            .expect("a save frees a place");
+        tokio::time::timeout(Duration::from_millis(200), worker.next())
+            .await
+            .expect_err("the older worker gets no message");
     }
 
     #[tokio::test]

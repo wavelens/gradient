@@ -30,8 +30,9 @@ use gradient_wire::types::BuildStage;
 
 use super::inbound::ActiveJobs;
 
-const JOB_EVENT_QUEUE: usize = 64;
+pub(super) const JOB_EVENT_QUEUE: usize = 64;
 const FINAL_JOB_REPORT_QUEUE: usize = 1024;
+pub(super) const MAX_UNSAVED_EVAL_RESULT_BYTES: u32 = 256 * 1024 * 1024;
 const MAX_CONCURRENT_REPORT_CHECKS: usize = 4;
 const SLOW_JOB_EVENT: Duration = Duration::from_secs(5);
 const REPORT_LANE_WAIT_MS: &str = "proto.report_lane_wait_ms";
@@ -264,6 +265,7 @@ pub(super) struct JobEvents {
     tx: Option<mpsc::Sender<QueuedJobReport>>,
     drained: Option<JoinHandle<()>>,
     report_limit: Arc<Semaphore>,
+    result_bytes_limit: Arc<Semaphore>,
     final_report_limit: Arc<Semaphore>,
     report_apply_limit: Arc<Semaphore>,
     queued_finishes: QueuedFinishedShardReportRegistry,
@@ -282,6 +284,7 @@ impl JobEvents {
             tx: Some(tx),
             drained: Some(drained),
             report_limit: Arc::new(Semaphore::new(JOB_EVENT_QUEUE)),
+            result_bytes_limit: Arc::new(Semaphore::new(MAX_UNSAVED_EVAL_RESULT_BYTES as usize)),
             final_report_limit: Arc::new(Semaphore::new(FINAL_JOB_REPORT_QUEUE)),
             report_apply_limit: Arc::new(Semaphore::new(JOB_EVENT_QUEUE)),
             queued_finishes: QueuedFinishedShardReportRegistry::default(),
@@ -299,15 +302,20 @@ impl JobEvents {
     }
 
     pub(super) async fn push(&self, event: JobEvent) {
-        self.send(event, Some(&self.report_limit), None, None).await;
+        self.send(event, &self.report_limit, 1, None, None).await;
     }
 
-    pub(super) async fn push_report_without_slot(
+    pub(super) async fn push_budgeted_report(
         &self,
         event: JobEvent,
+        size: usize,
         applied: oneshot::Sender<()>,
     ) {
-        self.send(event, None, Some(applied), None).await;
+        let bytes = u32::try_from(size).map_or(MAX_UNSAVED_EVAL_RESULT_BYTES, |size| {
+            size.min(MAX_UNSAVED_EVAL_RESULT_BYTES)
+        });
+        self.send(event, &self.result_bytes_limit, bytes, Some(applied), None)
+            .await;
     }
 
     pub(super) async fn push_final_report(
@@ -315,13 +323,8 @@ impl JobEvents {
         event: JobEvent,
         logs_flushed: oneshot::Receiver<()>,
     ) {
-        self.send(
-            event,
-            Some(&self.final_report_limit),
-            None,
-            Some(logs_flushed),
-        )
-        .await;
+        self.send(event, &self.final_report_limit, 1, None, Some(logs_flushed))
+            .await;
     }
 
     pub(super) async fn queue_finished_shard_report_as_unapplied(
@@ -364,7 +367,7 @@ impl JobEvents {
 
     pub(super) async fn push_awaited(&self, event: JobEvent) -> oneshot::Receiver<()> {
         let (applied, done) = oneshot::channel();
-        self.send(event, Some(&self.report_limit), Some(applied), None)
+        self.send(event, &self.report_limit, 1, Some(applied), None)
             .await;
         done
     }
@@ -372,7 +375,8 @@ impl JobEvents {
     async fn send(
         &self,
         event: JobEvent,
-        slots: Option<&Arc<Semaphore>>,
+        capacity: &Arc<Semaphore>,
+        permits: u32,
         applied: Option<oneshot::Sender<()>>,
         logs_flushed: Option<oneshot::Receiver<()>>,
     ) {
@@ -383,18 +387,12 @@ impl JobEvents {
             );
             return;
         };
-        let acquire_slot = async {
-            match slots {
-                Some(slots) => Arc::clone(slots).acquire_owned().await.map(Some),
-                None => Ok(None),
-            }
-        };
-        let slot = tokio::select! {
+        let permit = tokio::select! {
             biased;
             () = tx.closed() => None,
-            acquired = acquire_slot => acquired.ok(),
+            acquired = Arc::clone(capacity).acquire_many_owned(permits) => acquired.ok(),
         };
-        let Some(slot) = slot else {
+        let Some(permit) = permit else {
             error!(
                 job_id = event.job_id(),
                 "job event lane closed; report dropped"
@@ -407,7 +405,7 @@ impl JobEvents {
             job_event: event,
             applied_senders: applied.into_iter().collect(),
             unapplied_report_guards: vec![guard],
-            capacity_permits: slot.into_iter().collect(),
+            capacity_permits: vec![permit],
             combined_report_count: 1,
             wait_for_log_and_permit: logs_flushed.map(|logs_flushed| {
                 let report_apply_limit = Arc::clone(&self.report_apply_limit);
