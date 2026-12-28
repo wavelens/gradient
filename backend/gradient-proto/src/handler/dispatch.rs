@@ -427,17 +427,22 @@ mod tests {
     use std::time::Duration;
 
     use bytes::Bytes;
-    use gradient_entity::derivation_build::BuildStatus;
+    use gradient_entity::derivation_build::{BuildStatus, Entity as EDerivationBuild};
     use gradient_entity::dispatched_job::{DispatchedJobOutcome, Entity as EDispatchedJob};
     use gradient_entity::evaluation::EvaluationStatus;
     use gradient_entity::{
         EXAMPLE_ORIGINAL_HASH, EXAMPLE_STORED_HASH, RotatedHashMapping, UnresolvableProjectMapping,
     };
     use gradient_fixtures::shape::shape;
+    use gradient_graph::Graph;
+    use gradient_pool::ProjectAccess;
+    use gradient_scheduler::ConnectionFacts;
+    use gradient_scheduler::jobs::Reattached;
     use gradient_test_support::state::TestState;
     use gradient_types::ids::{
         CacheId, DerivationBuildId, DerivationId, DispatchedJobId, EvaluationId, ProjectId,
     };
+    use gradient_wire::PROTO_VERSIONS;
     use gradient_wire::types::{BuildJob, BuildSpec};
 
     use super::super::inbound::fixture::{decode, job_assignment, pending_build};
@@ -578,36 +583,68 @@ mod tests {
             .open_assignment()
             .into_database()
             .await;
+        db.execute(
+            "CREATE FUNCTION refuse_timeline_assignment_update() RETURNS trigger \
+                 LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$; \
+             CREATE TRIGGER refuse_timeline_assignment_update \
+                 BEFORE UPDATE OF worker_elapsed_ms ON dispatched_job \
+                 FOR EACH ROW EXECUTE FUNCTION refuse_timeline_assignment_update();",
+        )
+        .await;
         let row = db.rows::<EDispatchedJob>().await.remove(0);
+        let build = db.rows::<EDerivationBuild>().await.remove(0);
+        let graph = Graph::new();
         let state = TestState::new()
             .worker_db(db.connection())
             .web_db(db.connection())
             .cache_db(db.connection())
+            .graph(Arc::clone(&graph))
             .store_path_mapping(Arc::new(UnresolvableProjectMapping));
         let (session, _sent) = make_dispatch_session(state, ActiveJobs::default()).await;
+        graph
+            .spawn(session.handles.db.clone(), None, None)
+            .await
+            .expect("graph writer");
         session
             .scheduler
             .spawn_core(None)
             .await
             .expect("core actor");
-        let mut job =
-            early_assignment_job(ProjectId::now_v7(), DerivationBuildId::now_v7(), vec![]);
+        let mut job = early_assignment_job(row.project, build.id, vec![]);
         job.assignment_record.assignment_id = row.id;
+        let (port, _signals) = mpsc::unbounded_channel();
+        session
+            .scheduler
+            .reattach_worker(
+                &session.peer_id,
+                GradientCapabilities {
+                    build: true,
+                    ..Default::default()
+                },
+                ProjectAccess::AllProjects,
+                Arc::new(port),
+                vec![Reattached::single(
+                    job.job_id().to_owned(),
+                    row.id,
+                    job.pending.clone(),
+                )],
+                ConnectionFacts {
+                    reclaims_jobs: true,
+                    protocol_version: *PROTO_VERSIONS.end(),
+                    ..Default::default()
+                },
+                mpsc::unbounded_channel().0,
+            )
+            .await
+            .expect("the worker registers");
 
         assert!(send_inputs_committed(&session, job).await);
 
-        let closed = tokio::time::timeout(Duration::from_secs(10), async {
-            loop {
-                let row = db.rows::<EDispatchedJob>().await.remove(0);
-                if row.finished_at.is_some() {
-                    return row.outcome;
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("the row of the unsent job closes");
-        assert_eq!(closed, Some(DispatchedJobOutcome::Failed));
+        let row = db.rows::<EDispatchedJob>().await.remove(0);
+        assert!(row.finished_at.is_some());
+        assert_eq!(row.outcome, Some(DispatchedJobOutcome::Failed));
+        let build = db.rows::<EDerivationBuild>().await.remove(0);
+        assert_eq!(build.status, BuildStatus::FailedTransient);
         db.finish().await;
     }
 
