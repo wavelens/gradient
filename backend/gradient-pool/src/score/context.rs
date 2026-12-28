@@ -26,6 +26,15 @@ pub struct Windowed {
     pub w24h: Option<f64>,
 }
 
+pub fn slowdown_per_extra_build(
+    contention_per_worker: &HashMap<String, f64>,
+    worker_id: Option<&str>,
+) -> f64 {
+    worker_id
+        .and_then(|id| contention_per_worker.get(id).copied())
+        .unwrap_or(crate::score::weights::BUILD_CONTENTION_PER_BUILD)
+}
+
 impl InstanceContext {
     /// A build without history is expected to peak like the mean build of the instance.
     #[expect(
@@ -38,9 +47,7 @@ impl InstanceContext {
     }
 
     pub fn slowdown_per_extra_build(&self, worker_id: Option<&str>) -> f64 {
-        worker_id
-            .and_then(|id| self.contention_per_worker.get(id).copied())
-            .unwrap_or(crate::score::weights::BUILD_CONTENTION_PER_BUILD)
+        slowdown_per_extra_build(&self.contention_per_worker, worker_id)
     }
 
     pub fn seconds_until_job_start(

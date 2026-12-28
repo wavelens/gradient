@@ -57,12 +57,17 @@ impl BuildHistory {
             - chrono::Duration::days(i64::from(build_history_window_days(self.retention_days)))
     }
 
-    pub async fn refresh(&self, db: &impl ConnectionTrait) -> Result<(), DbErr> {
+    pub async fn refresh(
+        &self,
+        db: &impl ConnectionTrait,
+        slowdown_per_worker: &HashMap<String, f64>,
+    ) -> Result<(), DbErr> {
         let newest = self.store().newest;
         let oldest = self.oldest_sample_creation_time();
         let loaded = load::load_since(db, newest, oldest).await?;
         let worker_credentials = {
             let mut store = self.store();
+            store.set_worker_slowdowns(slowdown_per_worker);
             store.add(loaded);
             store.worker_credentials_of_samples.clone()
         };
@@ -120,6 +125,9 @@ impl BuildHistory {
             worker_registration_id: Some(trusted_out_of_memory_worker_registration_id),
             reporting_team_worker_id: None,
             project: None,
+            worker_id: "w1".into(),
+            other_builds_on_worker: 0,
+            build_ms_with_slowdown: None,
             sample: gradient_pool::estimate::Sample {
                 derivation,
                 architecture: key.architecture,
@@ -217,6 +225,58 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn history_and_estimate_use_the_same_slowdown_of_a_worker() {
+        use gradient_entity::derivation_metric;
+        use gradient_entity::ids::DerivationMetricId;
+        use gradient_pool::score::{InstanceContext, contention_factor};
+
+        let db = gradient_fixtures::database::TestDatabase::create().await;
+        let conn = db.connection();
+        let row = derivation_metric::Model {
+            id: DerivationMetricId::now_v7(),
+            derivation: DerivationId::now_v7(),
+            architecture: "x86_64-linux".into(),
+            pname: Some("hello".into()),
+            worker_id: "w1".into(),
+            build_time_ms: Some(60_000),
+            concurrent_builds: Some(10),
+            output_count: 1,
+            created_at: gradient_types::now(),
+            ..Default::default()
+        };
+        gradient_db::rows::insert::<derivation_metric::Entity, _>(&conn, row)
+            .await
+            .expect("the metric row is written");
+        let history = BuildHistory::new_with_retention_days(30);
+
+        for learned in [None, Some(0.0), Some(0.2)] {
+            let instance = InstanceContext {
+                contention_per_worker: learned
+                    .map(|slowdown| ("w1".to_owned(), slowdown))
+                    .into_iter()
+                    .collect(),
+                ..Default::default()
+            };
+            history
+                .refresh(&conn, &instance.contention_per_worker)
+                .await
+                .expect("the refresh runs");
+            history.refit().await;
+
+            let build_ms_alone = history.store().samples()[0]
+                .build_ms
+                .expect("the build time is known");
+            let expected_beside_ten = build_ms_alone
+                * contention_factor(10, instance.slowdown_per_extra_build(Some("w1")));
+            assert!(
+                (expected_beside_ten - 60_000.0).abs() < 1.0,
+                "{expected_beside_ten} ms with a slowdown of {learned:?}"
+            );
+        }
+        db.finish().await;
+    }
+
+    #[tokio::test]
     async fn an_upload_that_ends_long_after_the_build_report_replaces_the_sample_at_the_next_refresh()
      {
         use gradient_entity::derivation_metric;
@@ -254,7 +314,10 @@ mod tests {
             values.sort_by_key(|(created_at, _)| *created_at);
             values
         };
-        history.refresh(&conn).await.expect("the first refresh");
+        history
+            .refresh(&conn, &HashMap::new())
+            .await
+            .expect("the first refresh");
         assert_eq!(
             values_known_after_upload(),
             vec![(slow_upload.created_at, None), (now, None)]
@@ -267,7 +330,10 @@ mod tests {
         ))
         .await
         .expect("the slow upload completes");
-        history.refresh(&conn).await.expect("the next refresh");
+        history
+            .refresh(&conn, &HashMap::new())
+            .await
+            .expect("the next refresh");
 
         assert_eq!(
             values_known_after_upload(),

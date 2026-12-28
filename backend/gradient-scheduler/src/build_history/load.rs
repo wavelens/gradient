@@ -6,8 +6,7 @@
 
 use chrono::NaiveDateTime;
 use gradient_pool::estimate::{DerivationTraits, Sample};
-use gradient_pool::score::contention_factor;
-use gradient_pool::score::weights::{BUILD_CONTENTION_PER_BUILD, REFERENCE_CORE_SCORE};
+use gradient_pool::score::weights::REFERENCE_CORE_SCORE;
 use gradient_types::ids::{DerivationId, ProjectId, TeamWorkerId, WorkerRegistrationId};
 use gradient_wire::types::ResourceUsageSegment;
 use sea_orm::{ConnectionTrait, DbErr, FromQueryResult};
@@ -21,7 +20,7 @@ gradient_db::sql! {
 SELECT m.id, m.created_at, m.derivation, m.architecture, coalesce(m.pname, '') AS pname,
        coalesce(m.input_pnames, '{}') AS input_pnames, m.build_cores, m.peak_ram_mb,
        m.build_time_ms, m.cpu_time_ms, m.concurrent_builds, m.cpu_core_score, m.oom_killed,
-       m.worker_registration, m.team_worker, m.project,
+       m.worker_id, m.worker_registration, m.team_worker, m.project,
        m.required_features, m.prefer_local_build, m.output_count, m.output_nar_bytes,
        stored.output_compressed_nar_bytes, m.cpu_ram_phases
 FROM derivation_metric m
@@ -53,6 +52,7 @@ struct SampleRow {
     concurrent_builds: Option<i32>,
     cpu_core_score: Option<i32>,
     oom_killed: bool,
+    worker_id: String,
     worker_registration: Option<WorkerRegistrationId>,
     team_worker: Option<TeamWorkerId>,
     project: Option<ProjectId>,
@@ -93,6 +93,14 @@ impl SampleRow {
             worker_registration_id: self.worker_registration,
             reporting_team_worker_id: self.team_worker,
             project: self.project,
+            worker_id: self.worker_id,
+            other_builds_on_worker: self
+                .concurrent_builds
+                .and_then(|count| u32::try_from(count).ok())
+                .unwrap_or(0),
+            build_ms_with_slowdown: self
+                .build_time_ms
+                .map(|ms| convert_to_reference_speed(ms, self.cpu_core_score)),
             sample: Sample {
                 derivation: DerivationId::new(self.derivation),
                 architecture: self.architecture,
@@ -100,9 +108,7 @@ impl SampleRow {
                 input_pnames: self.input_pnames,
                 cores: self.build_cores.and_then(|c| u32::try_from(c).ok()),
                 peak_ram_mb: positive(self.peak_ram_mb),
-                build_ms: self.build_time_ms.map(|build_time_ms| {
-                    normalized_build_ms(build_time_ms, self.concurrent_builds, self.cpu_core_score)
-                }),
+                build_ms: None,
                 reported_build_ms: positive(self.build_time_ms).map(|ms| ms as f64),
                 cpu_time_ms: positive(self.cpu_time_ms),
                 output_nar_bytes: positive(self.output_nar_bytes),
@@ -125,17 +131,11 @@ impl SampleRow {
     }
 }
 
-fn normalized_build_ms(
-    build_time_ms: i64,
-    concurrent: Option<i32>,
-    core_score: Option<i32>,
-) -> f64 {
-    let others = concurrent.and_then(|c| u32::try_from(c).ok()).unwrap_or(0);
-    let uncontended = build_time_ms as f64 / contention_factor(others, BUILD_CONTENTION_PER_BUILD);
+fn convert_to_reference_speed(build_time_ms: i64, core_score: Option<i32>) -> f64 {
     let built_on = core_score
         .filter(|s| *s > 0)
         .map_or(REFERENCE_CORE_SCORE, f64::from);
-    uncontended * built_on / REFERENCE_CORE_SCORE
+    build_time_ms as f64 * built_on / REFERENCE_CORE_SCORE
 }
 
 #[cfg(test)]
@@ -155,14 +155,14 @@ mod tests {
     }
 
     #[test]
-    fn a_build_time_is_moved_to_the_reference_core_score_without_the_builds_beside_it() {
-        let alone_on_reference = normalized_build_ms(100_000, Some(0), Some(4_000));
-        let on_a_core_twice_as_fast = normalized_build_ms(100_000, None, Some(8_000));
-        let beside_five = normalized_build_ms(120_000, Some(5), None);
-
-        assert_eq!(alone_on_reference, 100_000.0);
-        assert_eq!(on_a_core_twice_as_fast, 200_000.0);
-        assert!((beside_five - 100_000.0).abs() < 1e-6);
+    fn a_build_time_is_moved_to_the_reference_core_score() {
+        for (core_score, expected_ms) in [
+            (Some(4_000), 100_000.0),
+            (Some(8_000), 200_000.0),
+            (None, 100_000.0),
+        ] {
+            assert_eq!(convert_to_reference_speed(100_000, core_score), expected_ms);
+        }
     }
 
     #[tokio::test]
@@ -462,7 +462,7 @@ mod tests {
 SELECT m.id, m.created_at, m.derivation, m.architecture, coalesce(m.pname, '') AS pname,
        coalesce(m.input_pnames, '{}') AS input_pnames, m.build_cores, m.peak_ram_mb,
        m.build_time_ms, m.cpu_time_ms, m.concurrent_builds, m.cpu_core_score, m.oom_killed,
-       m.worker_registration, m.team_worker, m.project,
+       m.worker_id, m.worker_registration, m.team_worker, m.project,
        outputs.output_nar_bytes, outputs.output_compressed_nar_bytes, outputs.output_count, d.prefer_local_build,
        coalesce((SELECT array_agg(s.name ORDER BY s.name COLLATE "C")
                  FROM derivation_feature f JOIN system_requirement s ON s.id = f.feature

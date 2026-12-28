@@ -18,7 +18,7 @@ pub use context::{
     ChainRank, DerivationRef, EvalContext, ExpectedUpload, FirstAssignmentDurations,
     InstanceContext, JobKindContext, RamFit, RamNeed, ScoredBuild, ScoredJob, StorageBacklog,
     TransferTimings, Windowed, WorkerMetricsView, WorkerStartSample, WorkerTransferCosts,
-    is_derivation_build,
+    is_derivation_build, slowdown_per_extra_build,
 };
 pub use policy::{RulePolicy, ScoringPolicy, policy_for, rule_catalog};
 pub use rule::{CandidateEstimate, JobContext, ScoreRule, WorkerContext};

@@ -10,6 +10,7 @@ use chrono::NaiveDateTime;
 use gradient_db::metrics::projects_trusting_worker_credentials::WorkerCredentialKey;
 use gradient_pool::estimate::{GroupKey, Sample, fewer_cores, input_overlap};
 use gradient_pool::score::weights::{MIN_INPUT_OVERLAP, OWN_SAMPLE_WINDOW};
+use gradient_pool::score::{contention_factor, slowdown_per_extra_build};
 use gradient_types::ids::{DerivationId, ProjectId, TeamWorkerId, WorkerRegistrationId};
 use uuid::Uuid;
 
@@ -19,7 +20,19 @@ pub(crate) struct LoadedSample {
     pub worker_registration_id: Option<WorkerRegistrationId>,
     pub reporting_team_worker_id: Option<TeamWorkerId>,
     pub project: Option<ProjectId>,
+    pub worker_id: String,
+    pub other_builds_on_worker: u32,
+    pub build_ms_with_slowdown: Option<f64>,
     pub sample: Sample,
+}
+
+impl LoadedSample {
+    fn set_build_ms(&mut self, slowdown_per_worker: &HashMap<String, f64>) {
+        let slowdown = slowdown_per_extra_build(slowdown_per_worker, Some(&self.worker_id));
+        self.sample.build_ms = self
+            .build_ms_with_slowdown
+            .map(|ms| ms / contention_factor(self.other_builds_on_worker, slowdown));
+    }
 }
 
 #[derive(Default)]
@@ -58,6 +71,7 @@ impl Changes {
 
 #[derive(Default)]
 pub(crate) struct SampleStore {
+    slowdown_per_worker: HashMap<String, f64>,
     row_positions_by_id: HashMap<Uuid, usize>,
     rows: Vec<LoadedSample>,
     by_pname: HashMap<(String, String), Vec<usize>>,
@@ -70,8 +84,20 @@ pub(crate) struct SampleStore {
 }
 
 impl SampleStore {
+    pub fn set_worker_slowdowns(&mut self, slowdown_per_worker: &HashMap<String, f64>) {
+        if self.slowdown_per_worker == *slowdown_per_worker {
+            return;
+        }
+        self.slowdown_per_worker = slowdown_per_worker.clone();
+        for row in &mut self.rows {
+            row.set_build_ms(slowdown_per_worker);
+        }
+        self.samples_changed_since_last_fit = true;
+    }
+
     pub fn add(&mut self, loaded: Vec<LoadedSample>) {
-        for row in loaded {
+        for mut row in loaded {
+            row.set_build_ms(&self.slowdown_per_worker);
             if let Some(&position) = self.row_positions_by_id.get(&row.id) {
                 self.replace_changed_sample(position, row.sample);
                 continue;
@@ -179,6 +205,7 @@ impl SampleStore {
             .filter(|r| r.sample.created_at >= oldest)
             .collect();
         *self = Self {
+            slowdown_per_worker: std::mem::take(&mut self.slowdown_per_worker),
             trusted_projects_by_worker_credential: std::mem::take(
                 &mut self.trusted_projects_by_worker_credential,
             ),
@@ -229,6 +256,9 @@ mod tests {
             worker_registration_id: Some(trusted_worker_registration_id()),
             reporting_team_worker_id: None,
             project: None,
+            worker_id: "w1".into(),
+            other_builds_on_worker: 0,
+            build_ms_with_slowdown: (!oom).then_some(1.0),
             sample: Sample {
                 derivation,
                 architecture: "x86_64-linux".into(),
@@ -302,7 +332,7 @@ mod tests {
         let mut store = empty_sample_store_trusting_fixed_test_worker_for_fixture_project();
         let derivation = DerivationId::now_v7();
         let mut lost = row(Uuid::now_v7(), derivation, 64, false);
-        lost.sample.build_ms = None;
+        lost.build_ms_with_slowdown = None;
         lost.sample.lower_bound = true;
         store.add(vec![lost]);
 
@@ -489,7 +519,10 @@ mod tests {
         .expect("the metric row is written");
 
         let history = super::super::BuildHistory::default();
-        history.refresh(&conn).await.expect("the history is loaded");
+        history
+            .refresh(&conn, &HashMap::new())
+            .await
+            .expect("the history is loaded");
 
         {
             let store = history.store();
@@ -579,7 +612,10 @@ mod tests {
         };
         let estimate_of_next_build = async || {
             let history = super::super::BuildHistory::new_with_retention_days(90);
-            history.refresh(&conn).await.expect("the history is loaded");
+            history
+                .refresh(&conn, &HashMap::new())
+                .await
+                .expect("the history is loaded");
             history.estimate(&key, DerivationId::now_v7(), project_id())
         };
 

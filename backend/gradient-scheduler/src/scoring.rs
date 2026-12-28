@@ -37,6 +37,9 @@ impl Scoring {
         &self,
         db: &impl sea_orm::ConnectionTrait,
     ) -> Result<(), sea_orm::DbErr> {
-        self.build_history.refresh(db).await
+        let instance = self.instance.load_full();
+        self.build_history
+            .refresh(db, &instance.contention_per_worker)
+            .await
     }
 }
