@@ -709,6 +709,25 @@ mod tests {
     }
 
     #[test]
+    fn ram_scales_with_cores() {
+        for (on_two_cores, on_eight_cores) in [(100, 2_100), (100, 5_000)] {
+            let measured = [
+                (8, on_eight_cores),
+                (8, on_eight_cores),
+                (8, on_eight_cores),
+                (2, on_two_cores),
+            ];
+            let estimate = estimate_after(&measured);
+            let ram_mb = |cores| estimate.ram_mb(cores).unwrap() as f64;
+
+            assert!(ram_mb(2) >= on_eight_cores as f64 / 4.0, "{estimate:?}");
+            assert!((ram_mb(8) / ram_mb(2) - 4.0).abs() < 0.1, "{estimate:?}");
+            assert!((ram_mb(8) / ram_mb(4) - 2.0).abs() < 0.1, "{estimate:?}");
+            assert!((ram_mb(1) - ram_mb(2)).abs() < 1.0, "{estimate:?}");
+        }
+    }
+
+    #[test]
     fn ram_between_two_measured_core_counts_lies_between_both_values() {
         let measured = [(2, 1_500), (8, 4_000)];
 

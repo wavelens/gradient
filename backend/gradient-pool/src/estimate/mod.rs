@@ -85,7 +85,19 @@ pub struct LogCurve {
 
 impl LogCurve {
     fn log_at(&self, cores: u32) -> f64 {
-        self.at_reference + self.core_effect.log_change_from_reference(cores)
+        let fitted = |cores| self.at_reference + self.core_effect.log_change_from_reference(cores);
+        match self.core_effect {
+            CoreEffect::MeasuredRam {
+                fewest_cores,
+                most_cores,
+                ..
+            } if cores < most_cores => {
+                let cores = cores.max(fewest_cores);
+                let log_core_ratio = (f64::from(most_cores) / f64::from(cores)).ln();
+                fitted(cores).max(fitted(most_cores) - log_core_ratio)
+            }
+            _ => fitted(cores),
+        }
     }
 
     pub fn median(&self, cores: u32) -> f64 {
