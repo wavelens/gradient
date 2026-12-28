@@ -34,6 +34,8 @@ const LONG_ATTRIBUTE_EVALUATION: Duration = Duration::from_millis(1500);
 
 const SHORTEST_EVALUATOR_START: Duration = Duration::from_millis(750);
 
+const ASSUMED_ATTRIBUTE_EVALUATION_DURATION: Duration = Duration::from_millis(5);
+
 const EVALUATOR_COUNT_RECOMPUTE_INTERVAL: Duration = Duration::from_millis(50);
 
 const WAIT_DURATION_FACTOR: u128 = 2;
@@ -261,13 +263,10 @@ impl EvaluationCallDurations {
     }
 
     fn waiting_evaluator_count(&self, waiting_attributes: usize) -> usize {
-        if self.warm_list_durations_per_attribute.len()
-            < MIN_LOADED_FLAKE_FINISHED_CALLS_FOR_ESTIMATE
-        {
-            return 0;
-        }
-        let per_attribute =
-            middle_duration(&self.warm_list_durations_per_attribute).unwrap_or_default();
+        let measured = &self.warm_list_durations_per_attribute;
+        let per_attribute = middle_duration(measured)
+            .filter(|_| measured.len() >= MIN_LOADED_FLAKE_FINISHED_CALLS_FOR_ESTIMATE)
+            .unwrap_or(ASSUMED_ATTRIBUTE_EVALUATION_DURATION);
         let start = middle_duration(&self.startup_durations).unwrap_or_else(|| {
             let running = self.startup_begins.values().map(Instant::elapsed);
             running.fold(SHORTEST_EVALUATOR_START, Duration::max)
@@ -858,6 +857,18 @@ mod tests {
             seconds_and_most_evaluators_for_imports(16, short).await,
             [1, 4]
         );
+    }
+
+    #[test]
+    fn unmeasured_attributes_count_with_an_assumed_duration() {
+        let count = |mut calls: EvaluationCallDurations, waiting| {
+            calls.choose_evaluator_count(waiting);
+            calls.required_evaluator_count
+        };
+        assert_eq!(count(measured(&[], &[]), 1_200), 4, "6 s of assumed work");
+        assert_eq!(count(measured(&[], &[]), 6_000), 20, "30 s of assumed work");
+        assert_eq!(count(measured(&[3_000], &[]), 6_000), 5, "a slow start");
+        assert_eq!(count(measured(&[], &[1; 2]), 6_000), 4, "6 s were measured");
     }
 
     #[tokio::test(start_paused = true)]
