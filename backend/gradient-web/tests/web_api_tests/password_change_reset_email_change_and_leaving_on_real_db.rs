@@ -115,15 +115,27 @@ impl Setup {
             .status_code()
     }
 
-    async fn request_reset(&self, loginname: &str) -> Value {
+    async fn request_reset(&self, loginname: &str, new_emails: usize) -> Value {
+        let expected_emails = self.mails.sent().len() + new_emails;
         let res = self
             .server
             .post("/api/v1/auth/password-reset/request")
             .json(&json!({ "loginname": loginname }))
             .await;
         res.assert_status_ok();
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        self.wait_for_emails(expected_emails).await;
         res.json()
+    }
+
+    async fn wait_for_emails(&self, expected: usize) {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while self.mails.sent().len() < expected {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("The expected emails did not arrive within 60 seconds.");
     }
 
     async fn reset(&self, token: &str) -> StatusCode {
@@ -229,8 +241,8 @@ async fn a_password_change_is_refused_for_declared_accounts_and_accounts_without
 async fn a_mailed_reset_token_sets_a_new_password_once_and_ends_all_sessions() {
     let setup = setup(true, account_with_password()).await;
 
-    setup.request_reset(&alice().email).await;
-    setup.request_reset(&alice().username).await;
+    setup.request_reset(&alice().email, 1).await;
+    setup.request_reset(&alice().username, 0).await;
     let tokens = setup.reset_tokens();
     let [token] = tokens.as_slice() else {
         panic!("one email per five minutes: {tokens:?}");
@@ -251,7 +263,7 @@ async fn password_change_and_reset_cancel_an_unconfirmed_email_change() {
         let setup = setup(true, account_with_password()).await;
         setup.request_email_change().await;
         if reset {
-            setup.request_reset(&alice().username).await;
+            setup.request_reset(&alice().username, 1).await;
             assert_eq!(setup.reset(&setup.reset_tokens()[0]).await, StatusCode::OK);
         } else {
             setup.change_password(PASSWORD).await.assert_status_ok();
@@ -269,7 +281,7 @@ async fn password_change_and_reset_cancel_an_unconfirmed_email_change() {
 #[tokio::test]
 async fn password_reset_cookie_marks_browser_as_prior_sign_in() {
     let setup = setup(false, account_with_password()).await;
-    setup.request_reset(&alice().username).await;
+    setup.request_reset(&alice().username, 1).await;
     let answer = setup
         .server
         .post("/api/v1/auth/password-reset")
@@ -305,8 +317,8 @@ async fn password_reset_cookie_marks_browser_as_prior_sign_in() {
 #[tokio::test]
 async fn an_expired_reset_token_is_refused() {
     let setup = setup(false, account_with_password()).await;
-    let answer = setup.request_reset(&alice().username).await;
-    assert_eq!(setup.request_reset("nobody").await, answer);
+    let answer = setup.request_reset(&alice().username, 1).await;
+    assert_eq!(setup.request_reset("nobody", 0).await, answer);
     setup
         .db
         .execute(
@@ -344,7 +356,7 @@ async fn accounts_that_cannot_use_a_reset_get_no_mail() {
         },
     ] {
         let setup = setup(true, account).await;
-        setup.request_reset(&alice().username).await;
+        setup.request_reset(&alice().username, 0).await;
         assert!(setup.mails.sent().is_empty());
         setup.finish().await;
     }
@@ -423,7 +435,7 @@ async fn a_new_verification_email_is_answered_alike_for_every_username() {
             body["message"],
             "If the account is still pending verification, a new verification email can arrive shortly."
         );
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        s.wait_for_emails(expected_mails).await;
         assert_eq!(s.mails.sent().len(), expected_mails, "{name} {verified}");
         s.finish().await;
     }
