@@ -19,7 +19,7 @@ use tokio_util::task::TaskTracker;
 use tracing::{debug, warn};
 
 const STAGE_QUEUE_DEPTH: usize = 8;
-const MAX_OPEN_REQUESTS: usize = 32;
+pub const MAX_OPEN_REQUESTS: usize = 32;
 
 type Key = (String, String);
 

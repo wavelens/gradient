@@ -8,31 +8,23 @@ use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use futures::stream::{FuturesUnordered, StreamExt as _};
 use gradient_derivation::parse_drv;
 use gradient_util::store_path::nix_store_path;
-use gradient_wire::messages::{BuildSpec, CachedPath, CompressedNar, QueryMode, Realisation};
-use gradient_wire::types::{BuildProgressPhase, JobPhase, UrlWithSecretQuery};
-use gradient_wire::{
-    CachedPathInfo, MAX_NAR_SIZE_IN_MULTI_NAR, MAX_PROTO_BATCH_BYTES, chunk_by_encoded_size,
-};
-use tracing::{debug, error, warn};
+use gradient_wire::CachedPathInfo;
+use gradient_wire::messages::{BuildSpec, CachedPath, QueryMode, Realisation};
+use gradient_wire::types::BuildProgressPhase;
+use tracing::{debug, warn};
 
-use crate::count::clamp_to_u32;
 use crate::nix::store::{LocalNixStore, referenced_store_paths};
-use crate::proto::compression::drv_closure_seeds_from_compressed_nar;
+use crate::proto::import_missing_paths::{PrefetchRun, RunInput};
 use crate::proto::job::JobUpdater;
-use crate::proto::nar_daemon_import::{holds_claimed_nar, import_received_nar};
+use crate::proto::nar_daemon_import::holds_claimed_nar;
 use crate::proto::progress::{BodyTooLargeError, Progress, ProgressSink, Tally, stage_body};
 use gradient_util::http::HttpClientForUserSuppliedUrls;
 use gradient_util::http_base_url::presigned_url_without_signature_credential_user_info_and_fragment_for_error_and_log_messages_or_placeholder;
 use gradient_util::http_validation::DestinationUrlRejectedError;
-use gradient_worker_client::compression::resolve_compression;
 use gradient_worker_client::http::download_binary_cache_file;
 use gradient_worker_client::nar_recv::{DownloadSink, NarPayload, NarReceiver};
-use gradient_worker_client::shared_download::SharedDownloads;
-
-const PREFETCH_CONCURRENCY: usize = 8;
 
 const PRESIGNED_DOWNLOAD_MAX_ATTEMPTS: u32 = 4;
 
@@ -160,14 +152,13 @@ impl<'a> From<&'a JobUpdater> for Staging<'a> {
 }
 
 impl<'a> Staging<'a> {
-    async fn open(&self, store_path: &str) -> Result<DownloadSink> {
+    pub(super) async fn open(&self, store_path: &str) -> Result<DownloadSink> {
         self.nars.stage_download(self.job_id, store_path).await
     }
 }
 
 type PresignedFetch = (String, Option<(Vec<u8>, CachedPath)>);
 type StagedFetch = (String, Option<(NarPayload, CachedPath)>);
-type SharedFetch = (CachedPath, Option<NarPayload>);
 
 pub(crate) fn download_size<'a>(entries: impl Iterator<Item = &'a CachedPath>) -> Option<u64> {
     entries.map(|c| c.file_size).sum()
@@ -493,171 +484,6 @@ impl<'a> InputPrefetcher<'a> {
             .collect())
     }
 
-    async fn query_and_split(
-        &mut self,
-        missing: Vec<String>,
-    ) -> Result<(Vec<CachedPath>, Vec<CachedPath>)> {
-        let cached_entries = self
-            .updater
-            .query_cache(missing.clone(), QueryMode::Pull)
-            .await
-            .with_context(|| {
-                format!(
-                    "CacheQuery Pull for {} missing inputs of {}",
-                    missing.len(),
-                    self.drv_path
-                )
-            })?;
-
-        let Classified {
-            by_url,
-            by_request,
-            uncached,
-        } = classify_cached_entries(&missing, cached_entries);
-
-        if !uncached.is_empty() {
-            error!(
-                build_id = %self.build_id,
-                drv = %self.drv_path,
-                missing = uncached.len(),
-                sample = ?uncached.iter().take(5).collect::<Vec<_>>(),
-                "prefetch: our cache cannot serve required inputs"
-            );
-            return Err(anyhow::Error::new(MissingInputs(uncached)));
-        }
-
-        Ok((by_url, by_request))
-    }
-
-    async fn fetch_by_request(
-        &self,
-        by_request: Vec<CachedPath>,
-        tally: &Tally,
-    ) -> Result<Vec<(String, NarPayload, CachedPath)>> {
-        if by_request.is_empty() {
-            return Ok(vec![]);
-        }
-
-        let paths: Vec<String> = by_request.iter().map(|c| c.path.clone()).collect();
-        let nars_by_path = self.updater.request_nars(paths, tally).await?;
-
-        let mut meta_by_path: HashMap<String, CachedPath> = by_request
-            .into_iter()
-            .map(|c| (c.path.clone(), c))
-            .collect();
-
-        Ok(nars_by_path
-            .into_iter()
-            .filter_map(|(path, nar)| meta_by_path.remove(&path).map(|meta| (path, nar, meta)))
-            .collect())
-    }
-
-    async fn import_all(
-        &self,
-        results: Vec<(String, NarPayload, CachedPath)>,
-        mut referenced_paths_by_drv: HashMap<String, Vec<String>>,
-        missing_drv_files: Vec<(String, Vec<String>)>,
-    ) -> Result<Vec<String>> {
-        let store = self.store;
-        let downloads = self.updater.nar_recv.shared_downloads();
-
-        let mut references: HashMap<String, Vec<String>> = HashMap::new();
-        let mut payload: HashMap<String, ImportOrigin> = HashMap::new();
-        for (path, nar, meta) in results {
-            let mut refs = meta.references.clone().unwrap_or_default();
-            refs.extend(referenced_paths_by_drv.remove(&path).unwrap_or_default());
-            references.insert(path.clone(), refs);
-            payload.insert(path, ImportOrigin::Nar(nar, Box::new(meta)));
-        }
-        for (path, refs) in
-            prune_unimportable_inline_drvs(missing_drv_files, &self.valid_paths, &payload)
-        {
-            references.entry(path.clone()).or_insert(refs);
-            let drv_bytes = self.drv_files[&path];
-            payload
-                .entry(path)
-                .or_insert(ImportOrigin::InlineDrv(drv_bytes));
-        }
-        if payload.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        let mut pending_deps: HashMap<String, HashSet<String>> = HashMap::new();
-        let mut wanted_by: HashMap<String, Vec<String>> = HashMap::new();
-
-        for (path, refs) in references {
-            let restricted: HashSet<String> = refs
-                .into_iter()
-                .filter(|r| *r != path && payload.contains_key(r))
-                .collect();
-            for r in &restricted {
-                wanted_by.entry(r.clone()).or_default().push(path.clone());
-            }
-            pending_deps.insert(path.clone(), restricted);
-        }
-
-        let mut ready: Vec<String> = pending_deps
-            .iter()
-            .filter(|(_, deps)| deps.is_empty())
-            .map(|(p, _)| p.clone())
-            .collect();
-
-        let mut imports: FuturesUnordered<_> = FuturesUnordered::new();
-        let mut imported = Vec::new();
-
-        loop {
-            while !ready.is_empty() && imports.len() < PREFETCH_CONCURRENCY {
-                let path = ready.pop().expect("ready is non-empty");
-                let origin = payload
-                    .remove(&path)
-                    .expect("payload present for ready path");
-                pending_deps.remove(&path);
-                imports.push(async move {
-                    let result = match origin {
-                        ImportOrigin::Nar(nar, meta) => {
-                            import_missing_nar(store, downloads, &path, nar, &meta).await
-                        }
-                        ImportOrigin::InlineDrv(drv_bytes) => {
-                            store.write_derivation(&path, drv_bytes).await
-                        }
-                    }
-                    .with_context(|| format!("import {} into local store", path));
-                    (path, result)
-                });
-            }
-
-            let Some((path, result)) = imports.next().await else {
-                break;
-            };
-
-            if let Err(e) = result {
-                error!(path = %path, error = ?e, "dep NAR import failed; aborting prefetch");
-                return Err(e.context(format!("prefetch import failed for {}", path)));
-            }
-
-            if let Some(kids) = wanted_by.remove(&path) {
-                for k in kids {
-                    if let Some(deps) = pending_deps.get_mut(&k) {
-                        deps.remove(&path);
-                        if deps.is_empty() {
-                            ready.push(k);
-                        }
-                    }
-                }
-            }
-            imported.push(path);
-        }
-
-        if !pending_deps.is_empty() {
-            warn!(
-                remaining = pending_deps.len(),
-                "topo import left paths unimported (cycle in references?)"
-            );
-        }
-
-        Ok(imported)
-    }
-
     async fn run(
         &mut self,
         task: &BuildSpec,
@@ -716,364 +542,63 @@ impl<'a> InputPrefetcher<'a> {
         &mut self,
         cached_paths: Vec<CachedPath>,
         initial_missing: Vec<String>,
-        mut queried: HashSet<String>,
+        looked_up_paths: HashSet<String>,
         missing_drv_files: Vec<(String, Vec<String>)>,
         progress: &mut Progress<impl ProgressSink>,
     ) -> Result<Prefetched> {
-        const MAX_ITERATIONS: usize = 1024;
-
         debug!(
             build_id = %self.build_id,
             known = cached_paths.len(),
             missing = initial_missing.len(),
             "prefetching missing paths from server cache (closure-expanding)"
         );
-
-        let asked: Vec<String> = cached_paths.iter().map(|cp| cp.path.clone()).collect();
-        let Classified {
-            mut by_url,
-            mut by_request,
-            uncached,
-        } = classify_cached_entries(&asked, cached_paths);
-        let mut all_results: Vec<(String, NarPayload, CachedPath)> = Vec::new();
-        let mut fetched_bytes = 0u64;
-        let mut to_query: Vec<String> = initial_missing;
-        to_query.extend(uncached);
-        let mut iterations = 0usize;
-        let mut referenced_paths_by_drv: HashMap<String, Vec<String>> = HashMap::new();
-
-        while !to_query.is_empty() || !by_url.is_empty() || !by_request.is_empty() {
-            iterations += 1;
-            if iterations > MAX_ITERATIONS {
-                warn!(
-                    build_id = %self.build_id,
-                    pending = to_query.len(),
-                    "closure expansion exceeded MAX_ITERATIONS; proceeding with what we have"
-                );
-                break;
-            }
-
-            if !to_query.is_empty() {
-                let (url, request) = self.query_and_split(std::mem::take(&mut to_query)).await?;
-                by_url.extend(url);
-                by_request.extend(request);
-            }
-            progress.expect(
-                download_size(by_url.iter().chain(&by_request)),
-                clamp_to_u32(by_url.len() + by_request.len()),
-            );
-            let tally = progress.tally();
-            let batch = progress
-                .during(self.fetch_round(
-                    std::mem::take(&mut by_url),
-                    std::mem::take(&mut by_request),
-                    &tally,
-                ))
+        let input = RunInput {
+            cached_entries: cached_paths,
+            missing_local_paths: initial_missing,
+            drv_files: missing_drv_files
+                .into_iter()
+                .map(|(path, references)| {
+                    let text = self.drv_files[&path];
+                    (path, references, text)
+                })
+                .collect(),
+            looked_up_paths,
+        };
+        let (prefetched, present) =
+            PrefetchRun::new(self.store, self.updater, &self.build_id, &self.drv_path)
+                .run(input, progress)
                 .await?;
-            fetched_bytes += payload_bytes(&batch).await;
-
-            for (path, _, meta) in &batch {
-                tracing::trace!(
-                    path = %path,
-                    refs = ?meta.references.as_ref().map(|r| r.len()).unwrap_or(0),
-                    "closure walk: examining references"
-                );
-            }
-            let mut refs: HashSet<String> = batch
-                .iter()
-                .flat_map(|(_, _, meta)| meta.references.clone().unwrap_or_default())
-                .filter(|r| !queried.contains(r))
-                .collect();
-
-            // The `.drv` inputs are read from the parsed file, not `cached_path.references`.
-            // The eval worker is storing `NULL` references when its metadata query fails.
-            for (path, nar, meta) in &batch {
-                if !path.ends_with(".drv") {
-                    continue;
-                }
-                let bytes = match nar.read_bytes().await {
-                    Ok(bytes) => bytes,
-                    Err(e) => {
-                        warn!(drv = %path, error = %e, "could not read staged .drv for closure seeds");
-                        continue;
-                    }
-                };
-                let compression = resolve_compression(
-                    &bytes,
-                    meta.url
-                        .as_ref()
-                        .map(UrlWithSecretQuery::as_full_url_with_access_credential_query),
-                );
-                let seeds = drv_closure_seeds_from_compressed_nar(&bytes, compression, path).await;
-                for seed in &seeds {
-                    if !queried.contains(seed) {
-                        tracing::trace!(
-                            drv = %path,
-                            seed = %seed,
-                            "closure walk: discovered drv-content seed"
-                        );
-                        refs.insert(seed.clone());
-                    }
-                }
-                referenced_paths_by_drv.insert(path.clone(), seeds);
-            }
-
-            all_results.extend(batch);
-
-            let refs: Vec<String> = refs.into_iter().collect();
-            let present = self.store.query_valid_paths(&refs).await?;
-            queried.extend(refs.iter().cloned());
-            to_query = refs.into_iter().filter(|r| !present.contains(r)).collect();
-            self.valid_paths.extend(present);
-            tracing::trace!(
-                missing = to_query.len(),
-                "closure walk: refs missing locally"
-            );
-        }
-
-        let total_queried = all_results.len();
-        debug!(
-            build_id = %self.build_id,
-            iterations,
-            total_downloaded = total_queried,
-            "closure expansion complete"
-        );
-
-        let mut import = self.updater.phase(JobPhase::NarImport);
-        let imported = self
-            .import_all(all_results, referenced_paths_by_drv, missing_drv_files)
-            .await?;
-        let imported_count = clamp_to_u32(imported.len());
-        self.valid_paths.extend(imported);
-        import.record(imported_count, fetched_bytes);
-        debug!(build_id = %self.build_id, imported = imported_count, "prefetch complete");
-
-        Ok(Prefetched {
-            paths: imported_count,
-            bytes: fetched_bytes,
-        })
-    }
-
-    async fn fetch_round(
-        &mut self,
-        by_url: Vec<CachedPath>,
-        by_request: Vec<CachedPath>,
-        tally: &Tally,
-    ) -> Result<Vec<(String, NarPayload, CachedPath)>> {
-        let mut fetch = self.updater.phase(JobPhase::NarFetch);
-        let transfer = gradient_worker_client::throughput::DOWNLOAD.start_transfer();
-        let (mut batch, by_url, by_request) =
-            self.fetch_grouped_requests(by_url, by_request, tally).await;
-        let staging = Staging::from(self.updater);
-        let (requested, downloaded) = tokio::join!(
-            self.fetch_by_request(by_request, tally),
-            download_by_url(by_url, staging, tally),
-        );
-        batch.extend(requested?);
-        batch.extend(downloaded?);
-        let downloaded_bytes = payload_bytes(&batch).await;
-        transfer.finish(downloaded_bytes);
-        fetch.record(clamp_to_u32(batch.len()), downloaded_bytes);
-        Ok(batch)
-    }
-
-    async fn fetch_grouped_requests(
-        &self,
-        by_url: Vec<CachedPath>,
-        by_request: Vec<CachedPath>,
-        tally: &Tally,
-    ) -> (FetchedNars, Vec<CachedPath>, Vec<CachedPath>) {
-        if !self.updater.supports_multi_nar_requests() {
-            return (Vec::new(), by_url, by_request);
-        }
-        let (small_by_url, mut by_url) = split_cached_paths_for_multi_nar(by_url);
-        let (small_by_request, mut by_request) = split_cached_paths_for_multi_nar(by_request);
-        let small: Vec<CachedPath> = small_by_url.into_iter().chain(small_by_request).collect();
-        let groups = chunk_by_encoded_size(small.clone(), MAX_PROTO_BATCH_BYTES, |cp| {
-            let size = cp.file_size.or(cp.nar_size).unwrap_or(0);
-            usize::try_from(size).unwrap_or(usize::MAX) + cp.path.len()
-        });
-        let mut remaining: HashMap<String, CachedPath> =
-            small.into_iter().map(|cp| (cp.path.clone(), cp)).collect();
-
-        let staging = Staging::from(self.updater);
-        let mut received = Vec::new();
-        for group in groups {
-            let paths = group.into_iter().map(|cp| cp.path).collect();
-            let nars = self.updater.request_nar_batch(paths).await;
-            for (path, verified) in verify_prefetched_nars(nars, &remaining).await {
-                let staged = match verified {
-                    Ok(body) => stage_batch_nar(staging, &path, &body).await,
-                    failed => failed,
-                };
-                match staged {
-                    Ok(body) => {
-                        if let Some(cp) = remaining.remove(&path) {
-                            tally.count_transfer(body.byte_len().await);
-                            received.push((path, body, cp));
-                        }
-                    }
-                    Err(e) => warn!(
-                        %path,
-                        error = %e,
-                        "NAR from multi-NAR response unusable. Fetch that NAR on its own."
-                    ),
-                }
-            }
-        }
-
-        for cp in remaining.into_values() {
-            match cp.url {
-                Some(_) => by_url.push(cp),
-                None => by_request.push(cp),
-            }
-        }
-        (received, by_url, by_request)
+        self.valid_paths.extend(present);
+        Ok(prefetched)
     }
 }
 
-type FetchedNars = Vec<(String, NarPayload, CachedPath)>;
-
-enum ImportOrigin<'a> {
-    Nar(NarPayload, Box<CachedPath>),
-    InlineDrv(&'a [u8]),
-}
-
-fn prune_unimportable_inline_drvs(
-    mut drvs: Vec<(String, Vec<String>)>,
-    valid: &HashSet<String>,
-    downloaded: &HashMap<String, ImportOrigin<'_>>,
-) -> Vec<(String, Vec<String>)> {
-    loop {
-        let inline: HashSet<String> = drvs.iter().map(|(path, _)| path.clone()).collect();
-        let before = drvs.len();
-        drvs.retain(|(path, refs)| {
-            refs.iter().all(|r| {
-                r == path || valid.contains(r) || downloaded.contains_key(r) || inline.contains(r)
-            })
-        });
-        if drvs.len() == before {
-            return drvs;
-        }
-    }
-}
-
-fn split_cached_paths_for_multi_nar(
-    entries: Vec<CachedPath>,
-) -> (Vec<CachedPath>, Vec<CachedPath>) {
-    entries.into_iter().partition(|cp| {
-        cp.nar_size
-            .is_some_and(|size| size <= MAX_NAR_SIZE_IN_MULTI_NAR)
-    })
-}
-
-async fn verify_prefetched_nars(
-    nars: Vec<CompressedNar>,
-    expected: &HashMap<String, CachedPath>,
-) -> Vec<(String, Result<NarPayload>)> {
-    let checks = nars.into_iter().filter_map(|nar| {
-        let cp = expected.get(&nar.store_path)?;
-        Some(async move {
-            let body = NarPayload::from(nar.data.to_vec());
-            let verified = if holds_claimed_nar(&body, cp).await {
-                Ok(body)
-            } else {
-                Err(anyhow::Error::new(CorruptCachedNar(nar.store_path.clone())))
-            };
-            (nar.store_path, verified)
-        })
-    });
-    futures::future::join_all(checks).await
-}
-
-async fn stage_batch_nar(
+pub(super) async fn download_shared_archive(
     staging: Staging<'_>,
-    path: &str,
-    body: &NarPayload,
-) -> Result<NarPayload> {
-    let mut sink = staging.open(path).await?;
-    sink.append(&body.read_bytes().await?).await?;
-    sink.finish().await
-}
-
-async fn download_by_url(
-    by_url: Vec<CachedPath>,
-    staging: Staging<'_>,
+    entry: &CachedPath,
     tally: &Tally,
-) -> Result<Vec<(String, NarPayload, CachedPath)>> {
-    if by_url.is_empty() {
-        return Ok(vec![]);
+) -> Result<Option<NarPayload>> {
+    let mut counted = Progress::counting(tally.clone());
+    let mut downloaded = false;
+    let download = async {
+        downloaded = true;
+        let (_, fetched) = stage_one_presigned(entry.clone(), staging, &mut counted).await?;
+        Ok(fetched.map(|(body, _)| body))
+    };
+    let Some(body) = staging
+        .nars
+        .shared_downloads()
+        .fetch(&entry.path, || download)
+        .await?
+    else {
+        return Ok(None);
+    };
+
+    if !downloaded {
+        counted.at(body.byte_len().await);
     }
-
-    let outcomes: Vec<Result<SharedFetch>> = futures::stream::iter(by_url.into_iter().map(|cp| {
-        let mut counted = Progress::counting(tally.clone());
-        async move {
-            let mut downloaded = false;
-            let download = async {
-                downloaded = true;
-                let (_, fetched) = stage_one_presigned(cp.clone(), staging, &mut counted).await?;
-                Ok(fetched.map(|(body, _)| body))
-            };
-            let fetched = staging
-                .nars
-                .shared_downloads()
-                .fetch(&cp.path, || download)
-                .await?;
-            let Some(body) = fetched else {
-                return Ok((cp, None));
-            };
-
-            if !downloaded {
-                counted.at(body.byte_len().await);
-            }
-            counted.transfer_done();
-            Ok((cp, Some(body)))
-        }
-    }))
-    .buffer_unordered(PREFETCH_CONCURRENCY)
-    .collect()
-    .await;
-
-    let mut results = Vec::new();
-    let mut missing = Vec::new();
-    for outcome in outcomes {
-        let (cp, fetched) = outcome.context("download the presigned NAR")?;
-        match fetched {
-            Some(body) => results.push((cp.path.clone(), body, cp)),
-            None => missing.push(cp.path),
-        }
-    }
-
-    if !missing.is_empty() {
-        return Err(anyhow::Error::new(MissingInputs(missing)));
-    }
-
-    Ok(results)
-}
-
-async fn import_missing_nar(
-    store: &LocalNixStore,
-    downloads: &SharedDownloads,
-    path: &str,
-    nar: NarPayload,
-    meta: &CachedPath,
-) -> Result<()> {
-    import_received_nar(store, path, nar, meta)
-        .await
-        .inspect_err(|e| {
-            if e.downcast_ref::<CorruptCachedNar>().is_some() {
-                downloads.evict(path);
-            }
-        })
-}
-
-async fn payload_bytes(batch: &[(String, NarPayload, CachedPath)]) -> u64 {
-    let mut bytes = 0;
-    for (_, nar, _) in batch {
-        bytes += nar.byte_len().await;
-    }
-
-    bytes
+    counted.transfer_done();
+    Ok(Some(body))
 }
 
 pub async fn prefetch_inputs(
@@ -1187,13 +712,13 @@ async fn read_local_drv(drv_path: &str) -> Result<gradient_derivation::Derivatio
 }
 
 #[derive(Debug, Default)]
-struct Classified {
-    by_url: Vec<CachedPath>,
-    by_request: Vec<CachedPath>,
-    uncached: Vec<String>,
+pub(super) struct Classified {
+    pub(super) by_url: Vec<CachedPath>,
+    pub(super) by_request: Vec<CachedPath>,
+    pub(super) uncached: Vec<String>,
 }
 
-fn classify_cached_entries(asked: &[String], entries: Vec<CachedPath>) -> Classified {
+pub(super) fn classify_cached_entries(asked: &[String], entries: Vec<CachedPath>) -> Classified {
     let mut out = Classified::default();
     for cp in entries {
         match cp.as_info() {
@@ -1566,12 +1091,16 @@ mod tests {
             job_id: "job",
             http_client_for_user_urls: HttpClientForUserSuppliedUrls::shared_public_only(),
         };
-        let fetched = download_by_url(entries, staging, &progress.tally())
-            .await
-            .unwrap();
+        let tally = progress.tally();
+        let fetched = futures::future::join_all(
+            entries
+                .iter()
+                .map(|entry| download_shared_archive(staging, entry, &tally)),
+        )
+        .await;
         progress.finish().await;
 
-        assert_eq!(fetched.len(), 2);
+        assert!(fetched.iter().all(|body| matches!(body, Ok(Some(_)))));
         assert_eq!(sent.0, vec![transferred(500, Some(500), 2, Some(2))]);
     }
 
@@ -1620,13 +1149,14 @@ pub(crate) mod multi_nar_tests {
     use gradient_worker_client::correlation::deliver_cache_reply;
     use gradient_worker_client::nar::sha256_nix32;
     use harmonia_protocol::daemon::{
-        DaemonResult, DaemonStore, FutureResultExt as _, HandshakeDaemonStore, ResultLog,
-        ResultLogExt as _, TrustLevel,
+        DaemonError, DaemonResult, DaemonStore, FutureResultExt as _, HandshakeDaemonStore,
+        ResultLog, ResultLogExt as _, TrustLevel,
     };
-    use harmonia_protocol::valid_path_info::ValidPathInfo;
+    use harmonia_protocol::valid_path_info::{NarHash, ValidPathInfo};
     use harmonia_store_path::{StoreDir, StorePath, StorePathSet};
     use std::pin::Pin;
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     const A_OUT: &str = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-a";
     pub(crate) const B_OUT: &str = "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-b";
@@ -1636,10 +1166,12 @@ pub(crate) mod multi_nar_tests {
     const BIG: usize = 2 * 1024 * 1024;
 
     #[derive(Default)]
-    struct FakeDaemon {
+    pub(crate) struct FakeDaemon {
         valid: Mutex<HashSet<String>>,
         ops: Mutex<Vec<&'static str>>,
-        invalid_reference_adds: Mutex<Vec<(String, String)>>,
+        pub(crate) invalid_reference_adds: Mutex<Vec<(String, String)>>,
+        served_import_count: AtomicUsize,
+        max_concurrent_imports: AtomicUsize,
     }
 
     impl FakeDaemon {
@@ -1649,6 +1181,10 @@ pub(crate) mod multi_nar_tests {
 
         fn count(&self, op: &str) -> usize {
             self.ops.lock().iter().filter(|seen| **seen == op).count()
+        }
+
+        pub(crate) fn max_concurrent_imports(&self) -> usize {
+            self.max_concurrent_imports.load(Ordering::Relaxed)
         }
     }
 
@@ -1723,8 +1259,20 @@ pub(crate) mod multi_nar_tests {
             }
             let daemon = Arc::clone(&self.0);
             async move {
+                let running = daemon.served_import_count.fetch_add(1, Ordering::Relaxed) + 1;
+                daemon
+                    .max_concurrent_imports
+                    .fetch_max(running, Ordering::Relaxed);
                 let mut nar = Vec::new();
-                let _ = tokio::io::AsyncReadExt::read_to_end(&mut source, &mut nar).await;
+                let read = tokio::io::AsyncReadExt::read_to_end(&mut source, &mut nar).await;
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                daemon.served_import_count.fetch_sub(1, Ordering::Relaxed);
+                read?;
+                if nar.len() as u64 != info.info.nar_size
+                    || NarHash::digest(&nar) != info.info.nar_hash
+                {
+                    return Err(DaemonError::custom("hash mismatch importing path"));
+                }
                 daemon.valid.lock().insert(info.path.to_string());
                 Ok(())
             }
@@ -1737,6 +1285,8 @@ pub(crate) mod multi_nar_tests {
     pub(crate) struct FakeGradientServer {
         nars: HashMap<String, (CachedPath, Vec<u8>)>,
         corrupted: Mutex<HashSet<String>>,
+        pub(crate) paths_without_batch_answer: Mutex<HashSet<String>>,
+        pub(crate) paths_with_truncated_archive: Mutex<HashSet<String>>,
         received: Mutex<Vec<ClientMessage>>,
     }
 
@@ -1871,6 +1421,13 @@ pub(crate) mod multi_nar_tests {
                         .filter_map(|path| self.nars.get(path).map(|(cp, _)| cp.clone()))
                         .collect(),
                 }],
+                ClientMessage::NarBatchRequest { paths, .. }
+                    if paths
+                        .iter()
+                        .any(|path| self.paths_without_batch_answer.lock().contains(path)) =>
+                {
+                    Vec::new()
+                }
                 ClientMessage::NarBatchRequest { job_id, paths } => {
                     let corrupted = self.corrupted.lock();
                     let nars = paths
@@ -1897,12 +1454,18 @@ pub(crate) mod multi_nar_tests {
                     .iter()
                     .filter_map(|path| {
                         let (_, data) = self.nars.get(path)?;
+                        let truncated = self.paths_with_truncated_archive.lock().contains(path);
+                        let sent = if truncated {
+                            data.len() / 2
+                        } else {
+                            data.len()
+                        };
                         Some(ServerMessage::NarPush {
                             job_id: job_id.clone(),
                             store_path: path.clone(),
-                            data: Bytes::from(data.clone()),
+                            data: Bytes::from(data[..sent].to_vec()),
                             offset: 0,
-                            is_final: true,
+                            is_final: !truncated,
                         })
                     })
                     .collect(),
@@ -1955,11 +1518,11 @@ pub(crate) mod multi_nar_tests {
     }
 
     pub(crate) struct PrefetchTestFixture {
-        _dir: tempfile::TempDir,
+        dir: tempfile::TempDir,
         pub(crate) store: LocalNixStore,
         pub(crate) updater: JobUpdater,
         pub(crate) server: Arc<FakeGradientServer>,
-        daemon: Arc<FakeDaemon>,
+        pub(crate) daemon: Arc<FakeDaemon>,
     }
 
     impl PrefetchTestFixture {
@@ -1968,6 +1531,20 @@ pub(crate) mod multi_nar_tests {
                 .valid
                 .lock()
                 .insert(gradient_util::store_path::strip_store_prefix(path).to_owned());
+        }
+
+        pub(crate) fn fake_daemon_holds_store_path_as_valid(&self, path: &str) -> bool {
+            self.daemon
+                .valid
+                .lock()
+                .contains(gradient_util::store_path::strip_store_prefix(path))
+        }
+
+        pub(crate) fn list_downloaded_archive_files(&self) -> Vec<String> {
+            std::fs::read_dir(self.dir.path().join("nar-partial"))
+                .unwrap()
+                .map(|file| file.unwrap().file_name().to_string_lossy().into_owned())
+                .collect()
         }
     }
 
@@ -2013,7 +1590,7 @@ pub(crate) mod multi_nar_tests {
         );
         forward_worker_messages(reader, &updater);
         PrefetchTestFixture {
-            _dir: dir,
+            dir,
             store,
             updater,
             server: fake,
@@ -2212,7 +1789,7 @@ pub(crate) mod multi_nar_tests {
             make_nar_with_cache_metadata(BIG_OUT, BIG),
         ];
         let PrefetchTestFixture {
-            _dir,
+            dir: _dir,
             store,
             updater,
             server,
@@ -2248,7 +1825,7 @@ pub(crate) mod multi_nar_tests {
             make_nar_with_cache_metadata(BIG_OUT, BIG),
         ];
         let PrefetchTestFixture {
-            _dir,
+            dir: _dir,
             store,
             updater,
             ..
@@ -2271,64 +1848,11 @@ pub(crate) mod multi_nar_tests {
     }
 
     #[tokio::test]
-    async fn verified_bundled_nars_wait_for_the_import_as_staged_files() {
-        let entries = vec![
-            make_nar_with_cache_metadata(A_OUT, SMALL),
-            make_nar_with_cache_metadata(B_OUT, SMALL),
-        ];
-        let wanted: Vec<CachedPath> = entries.iter().map(|(cp, _)| cp.clone()).collect();
-        let PrefetchTestFixture {
-            _dir,
-            store,
-            updater,
-            server,
-            ..
-        } = start_fake_daemon_and_updater(JOB_LIMITS_SINCE, entries).await;
-        let prefetcher = InputPrefetcher::for_path(&store, "bundle".to_owned(), &updater);
-        let tally = Progress::silent().tally();
-
-        let (fetched, by_url, by_request) = prefetcher
-            .fetch_grouped_requests(Vec::new(), wanted, &tally)
-            .await;
-
-        assert_eq!(server.count("NarBatchRequest"), 1);
-        assert!(by_url.is_empty() && by_request.is_empty());
-        assert_eq!(fetched.len(), 2);
-        for (path, body, _) in &fetched {
-            assert!(
-                matches!(body, NarPayload::File(_)),
-                "{path} is held as {body:?}"
-            );
-        }
-    }
-
-    #[tokio::test]
     async fn a_corrupt_nar_fails_only_its_path() {
         let (b, b_data) = make_nar_with_cache_metadata(B_OUT, SMALL);
         let (c, c_data) = make_nar_with_cache_metadata(C_OUT, SMALL);
-        let expected: HashMap<String, CachedPath> = [b.clone(), c.clone()]
-            .map(|cp| (cp.path.clone(), cp))
-            .into();
-        let bundle = vec![
-            CompressedNar {
-                store_path: B_OUT.to_owned(),
-                data: Bytes::from(zstd::encode_all(&b"tampered"[..], 0).unwrap()),
-            },
-            CompressedNar {
-                store_path: C_OUT.to_owned(),
-                data: Bytes::from(c_data.clone()),
-            },
-        ];
-        let verified: HashMap<String, Result<NarPayload>> =
-            verify_prefetched_nars(bundle, &expected)
-                .await
-                .into_iter()
-                .collect();
-        assert!(verified[B_OUT].is_err());
-        assert!(verified[C_OUT].is_ok());
-
         let PrefetchTestFixture {
-            _dir,
+            dir: _dir,
             store,
             updater,
             server,
@@ -2357,7 +1881,7 @@ pub(crate) mod multi_nar_tests {
             make_nar_with_cache_metadata(B_OUT, SMALL),
         ];
         let PrefetchTestFixture {
-            _dir,
+            dir: _dir,
             store,
             updater,
             server,

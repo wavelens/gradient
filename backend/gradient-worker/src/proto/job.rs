@@ -591,7 +591,11 @@ impl JobUpdater {
         }
     }
 
-    async fn shared_nar(&self, store_path: &str, tally: &Tally) -> Result<Option<NarPayload>> {
+    pub(crate) async fn shared_nar(
+        &self,
+        store_path: &str,
+        tally: &Tally,
+    ) -> Result<Option<NarPayload>> {
         let mut requested = false;
         let request = async {
             requested = true;

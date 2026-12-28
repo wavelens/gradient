@@ -8,6 +8,7 @@ pub(crate) mod compression;
 pub mod credentials;
 pub mod eval_cache_recv;
 pub mod eval_shard_replies;
+mod import_missing_paths;
 pub mod job;
 pub mod job_log;
 pub(crate) mod nar_daemon_import;
