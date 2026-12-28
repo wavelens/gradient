@@ -28,8 +28,8 @@ use crate::writer::{
     CommitOutcomeUnknown, GraphMsg, GraphWriterTransactionLimits, INITIAL_ROW_BUDGET,
     NAR_COMMIT_BUDGET, RECORD_ROW_COUNT_RANGE, RECORD_TRANSACTION_TIME_TARGET, Reply,
     apply_transition, apply_upstream_cache_hits, ask_probe, commit_queued_nar_uploads,
-    derivation_save_failure_user_message, graph_transaction_timed_out, maintenance_wait_overdue,
-    queue_builds_for_stored_inputs, recheck_skipped_builds, record_cached_nar_added,
+    compute_builds_needed_again, derivation_save_failure_user_message, graph_transaction_timed_out,
+    maintenance_wait_overdue, queue_builds_for_stored_inputs, record_cached_nar_added,
     record_graph_health, run_transaction_with_savepoint_retry, store_path_hash, transact,
 };
 use crate::{nar, record};
@@ -94,7 +94,7 @@ pub(crate) enum RecordWriteJob {
     CachedNarAdded(CachedNarAddedToStore, Reply<Option<String>>),
     UpstreamCacheOutputs(HashMap<String, UpstreamHit>, Reply<()>),
     EvaluationTransition(Transition, Reply<TransitionReport>),
-    RecheckWantedFromSkipped(Vec<DerivationId>),
+    RecheckNeed(Vec<DerivationId>),
 }
 
 pub(crate) enum RecordWriterMsg {
@@ -114,9 +114,7 @@ pub(crate) fn job_store_path_hashes(job: &RecordWriteJob) -> Vec<String> {
             store_path_hash(&added.store_path).into_iter().collect()
         }
         RecordWriteJob::UpstreamCacheOutputs(hits, _) => hits.keys().cloned().collect(),
-        RecordWriteJob::EvaluationTransition(..) | RecordWriteJob::RecheckWantedFromSkipped(..) => {
-            Vec::new()
-        }
+        RecordWriteJob::EvaluationTransition(..) | RecordWriteJob::RecheckNeed(..) => Vec::new(),
     }
 }
 
@@ -222,7 +220,7 @@ fn handle_record_writer_message(
                 write_next_turn(st).await;
             }
         }
-        send_skipped_builds_to_graph_writer(st)?;
+        send_no_longer_needed_builds_to_graph(st)?;
         if st.has_records_to_write() {
             if !st.write_next_queued {
                 if st.committed_parts_report.is_none() && st.pending_work.maintenance_overdue() {
@@ -299,11 +297,11 @@ fn skip_queued_batches(st: &mut RecordWriterState, evaluation: EvaluationId) {
     }
 }
 
-fn send_skipped_builds_to_graph_writer(st: &RecordWriterState) -> Result<(), ActorProcessingErr> {
-    let skipped = st.ctx.memory.skipped_builds.take_committed();
-    if !skipped.is_empty() {
+fn send_no_longer_needed_builds_to_graph(st: &RecordWriterState) -> Result<(), ActorProcessingErr> {
+    let unneeded = st.ctx.memory.builds_to_recheck.take_committed();
+    if !unneeded.is_empty() {
         st.graph_writer
-            .send_message(GraphMsg::RecheckWantedFromSkipped(skipped))?;
+            .send_message(GraphMsg::RecheckNeed(unneeded))?;
     }
     Ok(())
 }
@@ -380,16 +378,14 @@ async fn write_next_queue_item(st: &mut RecordWriterState) {
             let _ = reply.send(apply_transition(&st.ctx, st.health.as_deref(), transition).await);
             st.mark_unit_finished(&hashes, 1);
         }
-        RecordWriteJob::RecheckWantedFromSkipped(skipped) => {
-            let skipped_builds_after_limit =
-                recheck_skipped_builds(&st.ctx, st.health.as_deref(), skipped).await;
-            if skipped_builds_after_limit.is_empty() {
+        RecordWriteJob::RecheckNeed(unneeded) => {
+            let builds_after_limit =
+                compute_builds_needed_again(&st.ctx, st.health.as_deref(), unneeded).await;
+            if builds_after_limit.is_empty() {
                 st.mark_unit_finished(&hashes, 1);
             } else {
                 st.queue
-                    .push_front(RecordWriteJob::RecheckWantedFromSkipped(
-                        skipped_builds_after_limit,
-                    ));
+                    .push_front(RecordWriteJob::RecheckNeed(builds_after_limit));
             }
         }
     }

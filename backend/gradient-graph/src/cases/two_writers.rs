@@ -4,11 +4,14 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use futures::future::join_all;
+use gradient_db::graph::consistency::{
+    BuildGraphConsistencyCheckStep, ConsistencyCheckRepairScopeChunkProgress,
+};
 use gradient_entity::build::BuildStatus;
 use gradient_entity::evaluation::EvaluationStatus;
 use gradient_entity::ids::{DerivationId, EvaluationId};
@@ -26,17 +29,17 @@ use super::writer::{
 };
 use super::{
     A, A_OUT, A1, A1_OUT, A2, A2_OUT, B, B_OUT, Case, D, D_OUT, P, P_OUT, X, X_OUT, chain, drv,
-    drv_nar, nar, reported_output, with_attr, with_output, with_references,
+    drv_nar, nar, narinfo, reported_output, with_attr, with_output, with_references,
 };
 use crate::messages::{
-    BuildClaimResult, BuildCompleted, GcRequest, NarCommit, OrphanCause, RecordReport,
+    BuildClaimResult, BuildCompleted, Demotion, GcRequest, NarCommit, OrphanCause, RecordReport,
     RequeueScope, Transition,
 };
 use crate::test_ctx::Batch;
 use crate::writer::{
     CLAIM_TRANSACTION_KIND, GraphMsg, GraphWriterTransactionLimits, MAINTENANCE_WAIT_OVERRIDE,
-    MAX_SKIPPED_BUILDS_PER_RECHECK, RECORD_ROW_BUDGET_OVERRIDE, WAIT_AFTER_LAST_STATEMENT,
-    recheck_skipped_builds, transact,
+    MAX_BUILDS_PER_RECHECK, RECORD_ROW_BUDGET_OVERRIDE, WAIT_AFTER_LAST_STATEMENT,
+    compute_builds_needed_again, transact,
 };
 
 const REPLY_WAIT: Duration = Duration::from_secs(2);
@@ -607,27 +610,26 @@ async fn w_an_evaluation_abort_skips_the_queued_batches_of_its_evaluation_and_ru
 }
 
 #[tokio::test]
-async fn w_a_recheck_keeps_the_skips_that_earlier_transactions_committed() {
+async fn w_a_recheck_keeps_the_builds_that_earlier_transactions_committed() {
     let case = Case::start(shape()).await;
-    let (graph_writer, record_writer) =
-        gradient_db::context::TransactionSkippedBuilds::new_skipped_build_pair();
+    let (graph_writer, record_writer) = gradient_db::context::UnneededBuilds::new_writer_pair();
     let mut ctx = case.ctx.clone();
-    ctx.memory.skipped_builds = graph_writer;
+    ctx.memory.builds_to_recheck = graph_writer;
     let earlier = DerivationId::now_v7();
     let record_writer_transaction = record_writer.start_transaction();
-    let transaction = ctx.memory.skipped_builds.start_transaction();
-    let staged = ctx.memory.skipped_builds.staged();
-    staged.add([earlier]);
-    staged.publish(&transaction);
+    let transaction = ctx.memory.builds_to_recheck.start_transaction();
+    ctx.memory
+        .builds_to_recheck
+        .publish(&transaction, [earlier]);
     drop((transaction, record_writer_transaction));
-    let rechecked: Vec<DerivationId> = (0..=MAX_SKIPPED_BUILDS_PER_RECHECK)
+    let rechecked: Vec<DerivationId> = (0..=MAX_BUILDS_PER_RECHECK)
         .map(|_| DerivationId::now_v7())
         .collect();
 
-    let after_limit = recheck_skipped_builds(&ctx, None, rechecked.clone()).await;
+    let after_limit = compute_builds_needed_again(&ctx, None, rechecked.clone()).await;
 
-    assert_eq!(after_limit, rechecked[MAX_SKIPPED_BUILDS_PER_RECHECK..]);
-    assert_eq!(ctx.memory.skipped_builds.take_committed(), [earlier]);
+    assert_eq!(after_limit, rechecked[MAX_BUILDS_PER_RECHECK..]);
+    assert_eq!(ctx.memory.builds_to_recheck.take_committed(), [earlier]);
     case.finish().await;
 }
 
@@ -968,7 +970,7 @@ async fn w_a_recheck_of_an_unwanted_skipped_build_does_not_walk_below_it() {
     case.override_sb(X, |build| build.wanted = true).await;
     let skipped = vec![case.db.id_of(D).await];
 
-    let after_limit = recheck_skipped_builds(&case.ctx, None, skipped).await;
+    let after_limit = compute_builds_needed_again(&case.ctx, None, skipped).await;
 
     assert!(after_limit.is_empty(), "{after_limit:?}");
     assert!(!case.sb(D).await.wanted, "sb(D) wanted");
@@ -1069,5 +1071,364 @@ async fn a_claim_commits_while_the_graph_writer_holds_an_open_transaction() {
     assert_eq!(claimed, [BuildClaimResult::Claimed]);
     assert_eq!(case.status(B).await, BuildStatus::Building, "sb(B)");
     assert!(case.sb(A).await.ready_at.is_some(), "sb(A).ready_at set");
+    case.finish().await;
+}
+
+async fn permanent_failure_of(case: &Case, path: &str) -> Transition {
+    Transition::BuildFailed {
+        shared_build: case.sb(path).await.id,
+        error: format!("the build of {path} failed"),
+        log_banner: String::new(),
+        kind: BuildFailureKind::Permanent,
+        missing_paths: Vec::new(),
+        dispatch_that_reported_failure: None,
+    }
+}
+
+async fn until_both_writers_are_idle(case: &Case) {
+    let collected = ask(case, |reply| {
+        GraphMsg::Gc(
+            GcRequest::OrphanObjects {
+                object_storage_keys: Vec::new(),
+            },
+            reply,
+        )
+    });
+    answer(collected, "the garbage collection").await;
+}
+
+async fn build_below_a_skipped_build_is_wanted_by_a_new_parent(b_runs: bool) {
+    let (e1, e2) = (EvaluationId::now_v7(), EvaluationId::now_v7());
+    let case = Case::start(shape().evaluation(e1).evaluation(e2)).await;
+    let first = case
+        .tasked(
+            e1,
+            vec![
+                with_attr(with_output(drv(A1, &[D, X]), A1_OUT), "pkg.a1"),
+                with_output(drv(D, &[B]), D_OUT),
+                with_output(drv(B, &[]), B_OUT),
+                with_output(drv(X, &[]), X_OUT),
+            ],
+        )
+        .await;
+    case.walk(first).await;
+    case.upstream_probed(&[A1, D, B, X]).await;
+    case.override_sb(X, |build| build.status = BuildStatus::Building)
+        .await;
+    if b_runs {
+        case.override_sb(B, |build| build.status = BuildStatus::Building)
+            .await;
+    }
+    let second = case
+        .tasked(
+            e2,
+            vec![with_attr(with_output(drv(A2, &[B]), A2_OUT), "pkg.a2")],
+        )
+        .await;
+    let failure_of_x = permanent_failure_of(&case, X).await;
+    let release = pause_before_commit("record");
+
+    let recorded = ask(&case, |reply| GraphMsg::Record(second, reply));
+    until_paused().await;
+    let failed = ask(&case, |reply| GraphMsg::Transition(failure_of_x, reply));
+    answer_while_paused(failed, "the failure of X").await;
+    assert!(!case.sb(B).await.wanted, "sb(B) wanted before the release");
+    release.notify_one();
+    answer(recorded, "the batch").await;
+    until_both_writers_are_idle(&case).await;
+    let wanted_after_recheck = case.sb(B).await.wanted;
+    if b_runs {
+        case.build_failed(B, BuildFailureKind::Transient, &[]).await;
+        case.advance_clock(B).await;
+        case.requeue().await;
+    }
+
+    let b = case.sb(B).await;
+    assert_eq!(
+        (wanted_after_recheck, b.wanted, b.status),
+        (true, true, BuildStatus::Created),
+        "sb(B) wanted after the recheck, wanted and status after the retry"
+    );
+    let report = case.finish_with_drift().await;
+    assert_eq!(report.total() - report.eval_counter_drift, 0, "{report:?}");
+}
+
+#[tokio::test]
+async fn w_a_running_build_below_a_skipped_build_is_wanted_by_a_new_parent() {
+    build_below_a_skipped_build_is_wanted_by_a_new_parent(true).await;
+}
+
+#[tokio::test]
+async fn w_a_waiting_build_below_a_skipped_build_is_wanted_by_a_new_parent() {
+    build_below_a_skipped_build_is_wanted_by_a_new_parent(false).await;
+}
+
+fn a_above_running_b(evaluation: EvaluationId) -> Shape {
+    shape()
+        .evaluation(evaluation)
+        .derivation(A)
+        .inputs_recorded()
+        .entry_point("pkg.a")
+        .job()
+        .probed()
+        .drv_cached()
+        .output(A_OUT)
+        .depends_on(B)
+        .derivation(B)
+        .inputs_recorded()
+        .job()
+        .probed()
+        .drv_cached()
+        .output(B_OUT)
+        .build_status(BuildStatus::Building)
+}
+
+#[tokio::test]
+async fn w_a_running_build_of_an_aborted_evaluation_is_wanted_by_a_retried_parent() {
+    let (e1, e2) = (EvaluationId::now_v7(), EvaluationId::now_v7());
+    let case = Case::start(
+        a_above_running_b(e1)
+            .evaluation(e2)
+            .derivation(B)
+            .job()
+            .derivation(P)
+            .inputs_recorded()
+            .entry_point("pkg.p")
+            .job()
+            .probed()
+            .drv_cached()
+            .output(P_OUT)
+            .depends_on(B)
+            .build_status(BuildStatus::FailedPermanent),
+    )
+    .await;
+    case.set_evaluation_status(e1, EvaluationStatus::Aborted)
+        .await;
+    let probed = case.ids(&[P]).await.into_iter().collect();
+    let retry_of_p = Transition::RetryBuild {
+        evaluation: e2,
+        shared_build: case.sb(P).await.id,
+    };
+    let release = pause_before_commit("transition");
+
+    let aborted = ask(&case, |reply| GraphMsg::Transition(abort_of(e1), reply));
+    until_paused().await;
+    let retried = ask(&case, |reply| GraphMsg::Transition(retry_of_p, reply));
+    answer_while_paused(retried, "the retry of P").await;
+    case.run_in_transaction_with_limits(
+        GraphWriterTransactionLimits::for_message_kind("commit_nar"),
+        |scoped| {
+            let probed: &Vec<DerivationId> = &probed;
+            async move { crate::record::mark_probed(&scoped, probed).await }
+        },
+    )
+    .await
+    .expect("the probe answer of P commits");
+    release.notify_one();
+    answer(aborted, "the abort").await;
+    until_both_writers_are_idle(&case).await;
+
+    let b = case.sb(B).await;
+    assert_eq!(
+        (b.status, b.wanted),
+        (BuildStatus::Building, true),
+        "sb(B) status, wanted"
+    );
+    case.finish().await;
+}
+
+async fn builds_for_the_other_writer<T, F, Fut>(case: &Case, work: F) -> Vec<DerivationId>
+where
+    F: Fn(gradient_db::DbContext) -> Fut,
+    Fut: Future<Output = anyhow::Result<T>>,
+{
+    let (graph_writer, record_writer) = gradient_db::context::UnneededBuilds::new_writer_pair();
+    let mut ctx = case.ctx.clone();
+    ctx.memory.builds_to_recheck = graph_writer;
+    let _record_writer_transaction = record_writer.start_transaction();
+    transact(
+        &ctx,
+        GraphWriterTransactionLimits::for_message_kind("transition"),
+        work,
+    )
+    .await
+    .expect("the transaction commits");
+    ctx.memory.builds_to_recheck.take_committed()
+}
+
+async fn assert_running_b_is_for_the_other_writer(case: &Case, handed_over: &[DerivationId]) {
+    let b = case.sb(B).await;
+    assert_eq!(
+        (b.status, b.wanted),
+        (BuildStatus::Building, false),
+        "sb(B) status, wanted"
+    );
+    assert!(handed_over.contains(&b.derivation), "{handed_over:?}");
+}
+
+#[tokio::test]
+async fn an_abort_hands_a_running_build_without_need_to_the_other_writer() {
+    let (e1, e2) = (EvaluationId::now_v7(), EvaluationId::now_v7());
+    let case = Case::start(a_above_running_b(e1).evaluation(e2).derivation(B).job()).await;
+    case.set_evaluation_status(e1, EvaluationStatus::Aborted)
+        .await;
+
+    let handed_over = builds_for_the_other_writer(&case, |scoped| async move {
+        crate::transition::apply(&scoped, abort_of(e1)).await
+    })
+    .await;
+
+    assert_running_b_is_for_the_other_writer(&case, &handed_over).await;
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn an_aborted_parent_build_hands_a_running_dependency_to_the_other_writer() {
+    let e1 = EvaluationId::now_v7();
+    let case = Case::start(a_above_running_b(e1)).await;
+    let shared_build = case.sb(A).await.id;
+
+    let handed_over = builds_for_the_other_writer(&case, |scoped| async move {
+        crate::transition::apply(
+            &scoped,
+            Transition::AbortBuild {
+                evaluation: e1,
+                shared_build,
+            },
+        )
+        .await
+    })
+    .await;
+
+    assert_running_b_is_for_the_other_writer(&case, &handed_over).await;
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn evaluation_gc_hands_a_running_build_without_need_to_the_other_writer() {
+    let e1 = EvaluationId::now_v7();
+    let case = Case::start(a_above_running_b(e1).evaluation_status(EvaluationStatus::Failed)).await;
+
+    let handed_over = builds_for_the_other_writer(&case, |scoped| async move {
+        crate::gc::apply(&scoped, GcRequest::Evaluations { ids: vec![e1] }).await
+    })
+    .await;
+
+    assert_running_b_is_for_the_other_writer(&case, &handed_over).await;
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn a_demotion_hands_a_running_dependency_to_the_other_writer() {
+    let e1 = EvaluationId::now_v7();
+    let case = Case::start(a_above_running_b(e1).cached_output(A)).await;
+    case.report_missing_nar_of_every_content_variant(&A[..32])
+        .await;
+    assert!(case.sb(B).await.wanted, "sb(B) wanted before the demotion");
+    let content_variant = case.content_variant_ids(A_OUT).await[0];
+
+    let handed_over = builds_for_the_other_writer(&case, |scoped| async move {
+        crate::demote::apply(
+            &scoped,
+            Demotion::MissingNarOfContentVariant { content_variant },
+            false,
+        )
+        .await
+    })
+    .await;
+
+    assert_running_b_is_for_the_other_writer(&case, &handed_over).await;
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn an_upstream_hit_hands_a_running_dependency_to_the_other_writer() {
+    let e1 = EvaluationId::now_v7();
+    let case = Case::start(a_above_running_b(e1)).await;
+    let hits = HashMap::from([(A_OUT.to_owned(), narinfo(&[]))]);
+
+    let handed_over = builds_for_the_other_writer(&case, |scoped| {
+        let hits = &hits;
+        async move { crate::record::apply_upstream_hits(&scoped, hits).await }
+    })
+    .await;
+
+    assert_running_b_is_for_the_other_writer(&case, &handed_over).await;
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn a_recount_hands_a_running_build_without_need_to_the_other_writer() {
+    let e1 = EvaluationId::now_v7();
+    let case = Case::start(
+        shape()
+            .evaluation(e1)
+            .derivation(B)
+            .inputs_recorded()
+            .job()
+            .probed()
+            .drv_cached()
+            .output(B_OUT)
+            .build_status(BuildStatus::Building),
+    )
+    .await;
+    case.override_sb(B, |build| build.wanted = true).await;
+
+    let handed_over = builds_for_the_other_writer(&case, |scoped| async move {
+        crate::transition::apply(
+            &scoped,
+            Transition::RunConsistencyCheckStep {
+                step: BuildGraphConsistencyCheckStep::RecountWanted,
+                progress: ConsistencyCheckRepairScopeChunkProgress::default(),
+            },
+        )
+        .await
+    })
+    .await;
+
+    assert_running_b_is_for_the_other_writer(&case, &handed_over).await;
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn the_other_writer_gets_only_the_builds_that_lost_need() {
+    let e1 = EvaluationId::now_v7();
+    let case = Case::start(shape().evaluation(e1)).await;
+    let shared: Vec<String> = (0..50).map(|index| layer_path(0, index)).collect();
+    let mut inputs_of_a1: Vec<&str> = shared.iter().map(String::as_str).collect();
+    let mut derivations: Vec<DiscoveredDerivation> =
+        (0..50).map(|index| layer_derivation(0, index)).collect();
+    derivations.push(with_attr(
+        with_output(drv(A2, &inputs_of_a1), A2_OUT),
+        "pkg.a2",
+    ));
+    inputs_of_a1.extend([B, X]);
+    derivations.push(with_attr(
+        with_output(drv(A1, &inputs_of_a1), A1_OUT),
+        "pkg.a1",
+    ));
+    derivations.push(with_output(drv(B, &[]), B_OUT));
+    derivations.push(with_output(drv(X, &[]), X_OUT));
+    let walk = case.tasked(e1, derivations).await;
+    case.walk(walk).await;
+    case.upstream_probed(&[A1, A2]).await;
+    for path in [B, X] {
+        case.override_sb(path, |build| build.status = BuildStatus::Building)
+            .await;
+    }
+    let failure_of_x = permanent_failure_of(&case, X).await;
+
+    let handed_over = builds_for_the_other_writer(&case, |scoped| {
+        let failure_of_x = failure_of_x.clone();
+        async move { crate::transition::apply(&scoped, failure_of_x).await }
+    })
+    .await;
+
+    assert_running_b_is_for_the_other_writer(&case, &handed_over).await;
+    assert_eq!(
+        handed_over,
+        Vec::from_iter(BTreeSet::from_iter(case.ids(&[A1, B]).await)),
+        "only the failed parent and its running dependency lost need"
+    );
     case.finish().await;
 }

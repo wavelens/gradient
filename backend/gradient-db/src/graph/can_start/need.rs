@@ -21,8 +21,27 @@ use gradient_entity::build::BuildStatus;
 use gradient_entity::evaluation::EvaluationStatus;
 use gradient_types::DerivationId;
 use sea_orm::{ConnectionTrait, DatabaseTransaction, DbErr, QueryResult, TransactionTrait};
-use std::collections::HashSet;
+use std::cell::RefCell;
+use std::collections::{BTreeSet, HashSet};
 use std::sync::LazyLock;
+
+tokio::task_local! {
+    static LOST_NEED_DERIVATIONS: RefCell<BTreeSet<DerivationId>>;
+}
+
+pub fn run_and_track_lost_need<F: Future>(
+    work: F,
+) -> impl Future<Output = (F::Output, BTreeSet<DerivationId>)> {
+    let work = Box::pin(work);
+    LOST_NEED_DERIVATIONS.scope(RefCell::default(), async {
+        let output = work.await;
+        (output, LOST_NEED_DERIVATIONS.with(RefCell::take))
+    })
+}
+
+fn add_lost_need_ids(derivations: impl IntoIterator<Item = DerivationId>) {
+    let _ = LOST_NEED_DERIVATIONS.try_with(|lost| lost.borrow_mut().extend(derivations));
+}
 
 const IN_CANDIDATES: &str = "db.derivation = ANY($1::uuid[]) AND ";
 
@@ -92,10 +111,13 @@ async fn skip_unwanted<C: ConnectionTrait>(
         return Ok(Vec::new());
     }
 
-    Ok(returned_transitions(
+    let skipped = returned_transitions(
         db.query_all_raw(SKIP_UNWANTED.bind([ids(candidates)]))
             .await?,
-    ))
+    );
+    add_lost_need_ids(skipped.iter().map(|change| change.derivation));
+
+    Ok(skipped)
 }
 
 async fn thaw_wanted<C: ConnectionTrait>(
@@ -114,9 +136,9 @@ async fn thaw_wanted<C: ConnectionTrait>(
 
 pub async fn settle_skipped<C: ConnectionTrait>(db: &C) -> Result<Vec<TransitionChange>, DbErr> {
     let mut changes = returned_transitions(db.query_all_raw(THAW_WANTED_ALL.stmt()).await?);
-    changes.extend(returned_transitions(
-        db.query_all_raw(SKIP_UNWANTED_ALL.stmt()).await?,
-    ));
+    let skipped = returned_transitions(db.query_all_raw(SKIP_UNWANTED_ALL.stmt()).await?);
+    add_lost_need_ids(skipped.iter().map(|change| change.derivation));
+    changes.extend(skipped);
 
     Ok(changes)
 }
@@ -187,6 +209,7 @@ where
     let walk = crate::graph::walks::begin_walk(db, &RECOUNT_WANTED).await?;
     let rows = walk.query_all_raw(RECOUNT_WANTED.stmt()).await?;
     walk.commit().await?;
+    add_lost_need_ids(partition_need_rows(&rows).lost);
 
     Ok(rows.len() as u64)
 }
@@ -482,10 +505,10 @@ where
         .partition(|root| root.root_build_is_open || root.has_open_dependency);
     let walked: Vec<DerivationId> = walked.iter().map(|root| root.derivation).collect();
     let unwalked: Vec<DerivationId> = unwalked.iter().map(|root| root.derivation).collect();
-    let rows = walk_need_and_mark_wanted(&txn, walk, &walked, &unwalked).await?;
+    let moved = walk_need_and_mark_wanted(&txn, walk, &walked, &unwalked).await?;
     txn.commit().await?;
 
-    Ok(partition_need_rows(&rows))
+    Ok(moved)
 }
 
 fn partition_need_rows(rows: &[QueryResult]) -> NeedMoved {
@@ -513,7 +536,7 @@ async fn walk_need_and_mark_wanted(
     walk: &crate::sql::Query,
     walked: &[DerivationId],
     unwalked: &[DerivationId],
-) -> Result<Vec<QueryResult>, DbErr> {
+) -> Result<NeedMoved, DbErr> {
     let region = if walked.is_empty() {
         Vec::new()
     } else {
@@ -521,7 +544,17 @@ async fn walk_need_and_mark_wanted(
             .await?;
         txn.query_all_raw(walk.bind([ids(walked)])).await?
     };
-    write_need(txn, &region, unwalked).await
+    let moved = partition_need_rows(&write_need(txn, &region, unwalked).await?);
+    let unwalked: HashSet<&DerivationId> = unwalked.iter().collect();
+    add_lost_need_ids(
+        moved
+            .lost
+            .iter()
+            .filter(|derivation| !unwalked.contains(derivation))
+            .copied(),
+    );
+
+    Ok(moved)
 }
 
 pub(crate) async fn settle_need<C>(
@@ -714,9 +747,7 @@ pub async fn settle_need_with_open_dependency(
     if with_open_dependency.is_empty() {
         return Ok(SettledNeed::default());
     }
-    let moved = partition_need_rows(
-        &walk_need_and_mark_wanted(txn, &UPDATE_NEED, &with_open_dependency, &[]).await?,
-    );
+    let moved = walk_need_and_mark_wanted(txn, &UPDATE_NEED, &with_open_dependency, &[]).await?;
     let changes = settle_need(txn, &moved).await?;
 
     Ok(SettledNeed { moved, changes })

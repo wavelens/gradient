@@ -96,7 +96,7 @@ pub const NAR_COMMIT_BUDGET: usize = 128;
 pub const NAR_FLUSH_TIME: Duration = Duration::from_millis(100);
 pub const CLAIM_TRANSACTION_KIND: &str = "claim_transaction_overhead";
 pub(crate) const MAX_REPAIR_STEP_RETRIES: u32 = 3;
-pub(crate) const MAX_SKIPPED_BUILDS_PER_RECHECK: usize = 500;
+pub(crate) const MAX_BUILDS_PER_RECHECK: usize = 500;
 const GRAPH_WRITER_DATABASE_POOL_CONNECTION_COUNT: u32 = 4;
 const BUILD_DISPATCH_WRITER_DATABASE_POOL_CONNECTION_COUNT: u32 = 2;
 pub const HEALTH_NAME: &str = "graph";
@@ -243,7 +243,7 @@ pub enum GraphMsg {
     RunNextMaintenanceUnit,
     RecordWriterIdle,
     RecordWriterPausedForMaintenance,
-    RecheckWantedFromSkipped(Vec<DerivationId>),
+    RecheckNeed(Vec<DerivationId>),
     UnblockMoreParents,
 }
 
@@ -267,7 +267,7 @@ impl GraphMsg {
             Self::RunNextMaintenanceUnit => "run_next_maintenance_unit",
             Self::RecordWriterIdle => "record_writer_idle",
             Self::RecordWriterPausedForMaintenance => "record_writer_paused_for_maintenance",
-            Self::RecheckWantedFromSkipped(..) => "recheck_wanted_from_skipped",
+            Self::RecheckNeed(..) => "recheck_need",
             Self::UnblockMoreParents => "unblock_parents",
         }
     }
@@ -363,12 +363,12 @@ impl Actor for GraphWriter {
                 GRAPH_WRITER_DATABASE_POOL_CONNECTION_COUNT,
                 &[],
             );
-        let (graph_writer_skips, record_writer_skips) =
-            gradient_db::context::TransactionSkippedBuilds::new_skipped_build_pair();
-        build_dispatch_writer_ctx.memory.skipped_builds = graph_writer_skips.clone();
-        ctx.memory.skipped_builds = graph_writer_skips;
+        let (graph_writer_builds, record_writer_builds) =
+            gradient_db::context::UnneededBuilds::new_writer_pair();
+        build_dispatch_writer_ctx.memory.builds_to_recheck = graph_writer_builds.clone();
+        ctx.memory.builds_to_recheck = graph_writer_builds;
         let mut record_writer_ctx = ctx.clone();
-        record_writer_ctx.memory.skipped_builds = record_writer_skips;
+        record_writer_ctx.memory.builds_to_recheck = record_writer_builds;
         let pending_work = PendingWork::default();
         let unblock_more_parents_message_is_queued = Arc::new(AtomicBool::new(false));
         send_unblock_more_parents_if_not_queued(&myself, &unblock_more_parents_message_is_queued)?;
@@ -594,13 +594,11 @@ fn handle_graph_message(
                 st.record(&result.as_ref().map(|_| ()).map_err(|e| anyhow!("{e}")));
                 let _ = reply.send(result);
             }
-            GraphMsg::RecheckWantedFromSkipped(derivations) => {
-                let skipped_builds_after_limit =
-                    recheck_skipped_builds(&st.ctx, st.health.as_deref(), derivations).await;
-                if !skipped_builds_after_limit.is_empty() {
-                    myself.send_message(GraphMsg::RecheckWantedFromSkipped(
-                        skipped_builds_after_limit,
-                    ))?;
+            GraphMsg::RecheckNeed(derivations) => {
+                let builds_after_limit =
+                    compute_builds_needed_again(&st.ctx, st.health.as_deref(), derivations).await;
+                if !builds_after_limit.is_empty() {
+                    myself.send_message(GraphMsg::RecheckNeed(builds_after_limit))?;
                 }
             }
             GraphMsg::UnblockMoreParents => {
@@ -619,7 +617,7 @@ fn handle_graph_message(
                 }
             }
         }
-        queue_skipped_builds_for_recheck(st)?;
+        move_lost_builds_to_recheck(st)?;
 
         Ok(())
     }
@@ -987,12 +985,12 @@ pub(crate) async fn apply_upstream_cache_hits(
     ask_probe(ctx, result)
 }
 
-fn queue_skipped_builds_for_recheck(st: &GraphState) -> Result<(), ActorProcessingErr> {
-    let skipped = st.ctx.memory.skipped_builds.take_committed();
-    if skipped.is_empty() {
+fn move_lost_builds_to_recheck(st: &GraphState) -> Result<(), ActorProcessingErr> {
+    let unneeded = st.ctx.memory.builds_to_recheck.take_committed();
+    if unneeded.is_empty() {
         return Ok(());
     }
-    send_pending_work(st, RecordWriteJob::RecheckWantedFromSkipped(skipped))
+    send_pending_work(st, RecordWriteJob::RecheckNeed(unneeded))
 }
 
 fn send_unblock_more_parents_if_not_queued(
@@ -1043,42 +1041,34 @@ async fn unblock_blocked_parents(st: &GraphState) -> anyhow::Result<bool> {
     result.map(|()| true)
 }
 
-pub(crate) async fn recheck_skipped_builds(
+pub(crate) async fn compute_builds_needed_again(
     ctx: &DbContext,
     health: Option<&SupervisorHealth>,
-    mut skipped: Vec<DerivationId>,
+    mut unneeded: Vec<DerivationId>,
 ) -> Vec<DerivationId> {
-    let skipped_builds_after_limit =
-        skipped.split_off(skipped.len().min(MAX_SKIPPED_BUILDS_PER_RECHECK));
-    let mut db_without_skipped_builds = ctx.clone();
-    db_without_skipped_builds.memory.skipped_builds =
-        ctx.memory.skipped_builds.copy_with_empty_skips();
+    let builds_after_limit = unneeded.split_off(unneeded.len().min(MAX_BUILDS_PER_RECHECK));
     let limits = GraphWriterTransactionLimits::for_message_kind("need_recheck");
-    let skipped = &skipped;
-    let result = transact(
-        &db_without_skipped_builds,
-        limits,
-        move |scoped| async move {
-            let settled = gradient_db::graph::can_start::gain_and_update_and_settle_need(
-                &scoped.worker_db,
-                skipped,
-                &[],
-            )
-            .await?;
-            gradient_db::status::emit_transition_effects(&scoped, &settled.changes).await?;
-            Ok(())
-        },
-    )
+    let unneeded = &unneeded;
+    let result = transact(ctx, limits, move |scoped| async move {
+        let settled = gradient_db::graph::can_start::gain_and_update_and_settle_need(
+            &scoped.worker_db,
+            unneeded,
+            &[],
+        )
+        .await?;
+        gradient_db::status::emit_transition_effects(&scoped, &settled.changes).await?;
+        Ok(())
+    })
     .await;
     record_graph_health(health, &result);
     if let Err(e) = result {
         warn!(
-            skipped = skipped.len(),
+            builds = unneeded.len(),
             error = format!("{e:#}"),
-            "The transaction failed to recheck whether the scheduler can use a skipped build again. A skipped build for a new parent can stay skipped until the next consistency check."
+            "The transaction that checks again if builds are needed failed. A build that is needed by a new parent can stay without need until the next consistency check."
         );
     }
-    skipped_builds_after_limit
+    builds_after_limit
 }
 
 pub(crate) async fn record_cached_nar_added(
@@ -2270,7 +2260,7 @@ where
     Fut: Future<Output = anyhow::Result<T>>,
 {
     let budget = limits.transaction_wall_clock_time_limit;
-    let transaction_guard = ctx.memory.skipped_builds.start_transaction();
+    let transaction_guard = ctx.memory.builds_to_recheck.start_transaction();
     let tx = Arc::new(ctx.worker_db.begin().await.context("begin")?);
     tx.execute_unprepared(
         &build_graph_writer_transaction_settings_sql(limits),
@@ -2285,10 +2275,12 @@ where
     let probe_requests = scoped.memory.probe_requests.clone();
     let dependency_output_signing_requests =
         scoped.memory.dependency_output_publish_requests.clone();
-    let skipped_builds = scoped.memory.skipped_builds.clone();
     let parents_still_blocked = scoped.memory.parents_still_blocked.clone();
     let changed_graph_evaluations = scoped.memory.changed_graph_evaluations.clone();
-    let outcome = tokio::time::timeout(budget, work(scoped)).await;
+    let (outcome, unneeded) = gradient_db::graph::can_start::run_and_track_lost_need(
+        tokio::time::timeout(budget, work(scoped)),
+    )
+    .await;
     let tx =
         Arc::try_unwrap(tx).map_err(|_| anyhow!("a transaction handle escaped its message"))?;
     match outcome {
@@ -2332,7 +2324,9 @@ where
             derivation_dependencies.publish();
             probe_requests.publish();
             dependency_output_signing_requests.publish(&ctx.wake.run_signature_sweep_now);
-            skipped_builds.publish(&transaction_guard);
+            ctx.memory
+                .builds_to_recheck
+                .publish(&transaction_guard, unneeded);
             parents_still_blocked.publish();
             Ok(value)
         }

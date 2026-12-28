@@ -61,12 +61,6 @@ pub async fn emit_transition_effects(
     let mut round = changes.to_vec();
     while !round.is_empty() {
         ctx.memory.startable_set.record(&round);
-        ctx.memory.skipped_builds.add(
-            round
-                .iter()
-                .filter(|c| c.to == BuildStatus::Skipped && c.from != c.to)
-                .map(|c| c.derivation),
-        );
         announce(ctx, &round).await?;
         let Moved {
             regated,

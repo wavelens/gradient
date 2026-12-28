@@ -2013,7 +2013,7 @@ async fn w_another_message_runs_between_two_steps() {
                 .await;
             until_paused().await;
             case.writer
-                .send_message(GraphMsg::RecheckWantedFromSkipped(vec![d]))
+                .send_message(GraphMsg::RecheckNeed(vec![d]))
                 .expect("the graph writer takes the message");
             release.notify_one();
             wait_for_unblocked_parents(&case).await;

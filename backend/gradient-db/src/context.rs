@@ -141,15 +141,14 @@ impl Drop for WriterTransactionGuard {
 }
 
 #[derive(Clone, Debug, Default)]
-pub struct TransactionSkippedBuilds {
-    staged: Option<Arc<Mutex<Vec<DerivationId>>>>,
+pub struct UnneededBuilds {
     committed: Arc<Mutex<Vec<DerivationId>>>,
     writer_transaction_counts: Arc<WriterTransactionCount>,
     other_writer_transactions: Option<Arc<WriterTransactionCount>>,
 }
 
-impl TransactionSkippedBuilds {
-    pub fn new_skipped_build_pair() -> (Self, Self) {
+impl UnneededBuilds {
+    pub fn new_writer_pair() -> (Self, Self) {
         let (first, second) = (
             Arc::<WriterTransactionCount>::default(),
             Arc::<WriterTransactionCount>::default(),
@@ -168,13 +167,6 @@ impl TransactionSkippedBuilds {
         )
     }
 
-    pub fn copy_with_empty_skips(&self) -> Self {
-        Self {
-            committed: Arc::default(),
-            ..self.clone()
-        }
-    }
-
     pub fn start_transaction(&self) -> WriterTransactionGuard {
         self.writer_transaction_counts
             .active_transaction_count
@@ -188,42 +180,13 @@ impl TransactionSkippedBuilds {
         }
     }
 
-    pub fn add(&self, derivations: impl IntoIterator<Item = DerivationId>) {
-        if let Some(staged) = &self.staged {
-            lock(staged).extend(derivations);
-        }
-    }
-
-    pub fn staged(&self) -> Self {
-        Self {
-            staged: Some(self.staged.clone().unwrap_or_default()),
-            ..self.clone()
-        }
-    }
-
-    pub fn unstaged(&self) -> Self {
-        Self {
-            staged: None,
-            ..self.clone()
-        }
-    }
-
-    fn staged_count(&self) -> usize {
-        self.staged.as_ref().map_or(0, |staged| lock(staged).len())
-    }
-
-    fn truncate_staged(&self, count: usize) {
-        if let Some(staged) = &self.staged {
-            lock(staged).truncate(count);
-        }
-    }
-
-    pub fn publish(&self, transaction: &WriterTransactionGuard) {
-        if let Some(staged) = &self.staged {
-            let skipped = std::mem::take(&mut *lock(staged));
-            if transaction.other_writer_overlapped() {
-                lock(&self.committed).extend(skipped);
-            }
+    pub fn publish(
+        &self,
+        transaction: &WriterTransactionGuard,
+        derivations: impl IntoIterator<Item = DerivationId>,
+    ) {
+        if transaction.other_writer_overlapped() {
+            lock(&self.committed).extend(derivations);
         }
     }
 
@@ -646,7 +609,7 @@ pub struct DbMemory {
     pub build_log_write_states: crate::status::build_log_upload::AttemptLogWriteStates,
     pub store_path_hashes_awaiting_unsigned_signature_placeholder:
         AlreadyStoredPushCacheQueryStorePathHashesByProject,
-    pub skipped_builds: TransactionSkippedBuilds,
+    pub builds_to_recheck: UnneededBuilds,
     pub parents_still_blocked: TransactionBlockedParents,
     pub changed_graph_evaluations: StagedEvaluations,
     pub commit_order_lock: Arc<tokio::sync::Mutex<()>>,
@@ -659,7 +622,6 @@ impl DbMemory {
             derivation_dependencies: self.derivation_dependencies.staged(),
             probe_requests: self.probe_requests.staged(),
             dependency_output_publish_requests: self.dependency_output_publish_requests.staged(),
-            skipped_builds: self.skipped_builds.staged(),
             parents_still_blocked: self.parents_still_blocked.staged(),
             changed_graph_evaluations: self.changed_graph_evaluations.staged(),
             ..self.clone()
@@ -672,7 +634,6 @@ impl DbMemory {
             derivation_dependencies: self.derivation_dependencies.unstaged(),
             probe_requests: self.probe_requests.unstaged(),
             dependency_output_publish_requests: self.dependency_output_publish_requests.unstaged(),
-            skipped_builds: self.skipped_builds.unstaged(),
             parents_still_blocked: self.parents_still_blocked.unstaged(),
             changed_graph_evaluations: self.changed_graph_evaluations.unstaged(),
             ..self.clone()
@@ -687,7 +648,6 @@ impl DbMemory {
             dependency_output_signing_request: self
                 .dependency_output_publish_requests
                 .clone_staged_signing_request(),
-            skipped_build_count: self.skipped_builds.staged_count(),
             parents_still_blocked: self.parents_still_blocked.staged_flag(),
             changed_graph_evaluations: self.changed_graph_evaluations.copy(),
         }
@@ -702,8 +662,6 @@ impl DbMemory {
             .truncate_staged_changes(copy.dependency_change_count);
         self.dependency_output_publish_requests
             .restore_signing_request(copy.dependency_output_signing_request);
-        self.skipped_builds
-            .truncate_staged(copy.skipped_build_count);
         self.parents_still_blocked
             .restore_staged_flag(copy.parents_still_blocked);
         self.changed_graph_evaluations
@@ -717,7 +675,6 @@ pub struct SavepointStagedMemory {
     probe_derivation_count: usize,
     dependency_change_count: usize,
     dependency_output_signing_request: DependencyOutputSigningRequest,
-    skipped_build_count: usize,
     parents_still_blocked: bool,
     changed_graph_evaluations: std::collections::BTreeSet<EvaluationId>,
 }
@@ -922,44 +879,35 @@ mod tests {
         assert!(!started(), "a clone waits for the interval");
     }
 
-    fn publish_skipped_build(
-        writer: &TransactionSkippedBuilds,
-        transaction: &WriterTransactionGuard,
-    ) {
-        let staged = writer.staged();
-        staged.add([DerivationId::now_v7()]);
-        staged.publish(transaction);
-    }
-
     #[test]
-    fn a_skip_is_handed_over_only_when_a_transaction_of_the_other_writer_overlapped() {
-        let (graph, record) = TransactionSkippedBuilds::new_skipped_build_pair();
+    fn a_lost_need_is_handed_over_only_when_a_transaction_of_the_other_writer_overlapped() {
+        let (graph, record) = UnneededBuilds::new_writer_pair();
 
         let alone = graph.start_transaction();
-        publish_skipped_build(&graph, &alone);
+        graph.publish(&alone, [DerivationId::now_v7()]);
         drop(alone);
         let earlier = record.start_transaction();
         drop(earlier);
         let after_other_finished = graph.start_transaction();
-        publish_skipped_build(&graph, &after_other_finished);
+        graph.publish(&after_other_finished, [DerivationId::now_v7()]);
         drop(after_other_finished);
         assert!(graph.take_committed().is_empty());
 
         let other_open = record.start_transaction();
         let while_other_open = graph.start_transaction();
-        publish_skipped_build(&graph, &while_other_open);
+        graph.publish(&while_other_open, [DerivationId::now_v7()]);
         drop(while_other_open);
         assert_eq!(graph.take_committed().len(), 1);
 
         let other_finishes_during = graph.start_transaction();
         drop(other_open);
-        publish_skipped_build(&graph, &other_finishes_during);
+        graph.publish(&other_finishes_during, [DerivationId::now_v7()]);
         drop(other_finishes_during);
         assert_eq!(graph.take_committed().len(), 1);
 
-        let unpaired = TransactionSkippedBuilds::default();
+        let unpaired = UnneededBuilds::default();
         let transaction = unpaired.start_transaction();
-        publish_skipped_build(&unpaired, &transaction);
+        unpaired.publish(&transaction, [DerivationId::now_v7()]);
         assert!(unpaired.take_committed().is_empty());
     }
 
