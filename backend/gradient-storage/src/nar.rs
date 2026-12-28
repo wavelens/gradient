@@ -63,6 +63,9 @@ pub const MAX_IN_MEMORY_COMPRESSED_NAR_BYTES: u64 = 8 * 1024 * 1024;
 const UPLOAD_PART_SIZE: usize = 8 * 1024 * 1024;
 const CONCURRENT_PART_UPLOADS: usize = 4;
 const CONCURRENT_BATCH_WRITES: usize = 32;
+/// Batches with a small number of files flush each file individually. A filesystem-wide flush would
+/// also wait for unrelated writes.
+const SYNC_FILESYSTEM_FROM_FILE_COUNT: usize = 128;
 const S3_HTTP2_STREAM_WINDOW_BYTES: u32 = 16 * 1024 * 1024;
 const S3_HTTP2_CONNECTION_WINDOW_BYTES: u32 = 1024 * 1024 * 1024;
 
@@ -120,7 +123,7 @@ fn create_local_store(base_path: &std::path::Path) -> Result<Arc<dyn ObjectStore
 
 #[cfg(test)]
 thread_local! {
-    static DIRECTORY_SYNC_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static TEST_FLUSH_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 async fn sync_directory_of(file: &std::path::Path) -> Result<()> {
@@ -128,7 +131,7 @@ async fn sync_directory_of(file: &std::path::Path) -> Result<()> {
         return Ok(());
     };
     #[cfg(test)]
-    DIRECTORY_SYNC_COUNT.with(|count| count.set(count.get() + 1));
+    TEST_FLUSH_COUNT.with(|count| count.set(count.get() + 1));
     let directory = tokio::fs::File::open(parent)
         .await
         .context("Sync the object directory")?;
@@ -136,6 +139,68 @@ async fn sync_directory_of(file: &std::path::Path) -> Result<()> {
         .sync_all()
         .await
         .context("Sync the object directory")
+}
+
+async fn sync_filesystem_of(directory: Arc<std::fs::File>) -> Result<()> {
+    #[cfg(test)]
+    TEST_FLUSH_COUNT.with(|count| count.set(count.get() + 1));
+    tokio::task::spawn_blocking(move || -> nix::Result<()> {
+        #[cfg(target_os = "linux")]
+        nix::unistd::syncfs(&*directory)?;
+        #[cfg(not(target_os = "linux"))]
+        {
+            drop(directory);
+            nix::unistd::sync();
+        }
+        Ok(())
+    })
+    .await
+    .context("Sync the storage filesystem")?
+    .context("Sync the storage filesystem")
+}
+
+fn unique_partial_path(temporary_upload_dir: &std::path::Path, dest: &std::path::Path) -> PathBuf {
+    let mut name = dest.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(".{}.partial", uuid::Uuid::now_v7()));
+    temporary_upload_dir.join(name)
+}
+
+async fn write_temp_files_sync_and_rename(
+    temporary_upload_dir: &std::path::Path,
+    files: &[(PathBuf, Bytes)],
+) -> Result<()> {
+    let temporaries: Vec<PathBuf> = files
+        .iter()
+        .map(|(dest, _)| unique_partial_path(temporary_upload_dir, dest))
+        .collect();
+    let written = async {
+        let directory = tokio::fs::File::open(temporary_upload_dir).await?;
+        let directory = Arc::new(directory.into_std().await);
+        for ((dest, data), temporary) in files.iter().zip(&temporaries) {
+            if let Some(parent) = dest.parent() {
+                tokio::fs::create_dir_all(parent)
+                    .await
+                    .with_context(|| format!("create the directory for {}", dest.display()))?;
+            }
+            tokio::fs::write(temporary, data)
+                .await
+                .with_context(|| format!("write {}", temporary.display()))?;
+        }
+        sync_filesystem_of(Arc::clone(&directory)).await?;
+        for ((dest, _), temporary) in files.iter().zip(&temporaries) {
+            tokio::fs::rename(temporary, dest)
+                .await
+                .with_context(|| format!("rename the temporary file to {}", dest.display()))?;
+        }
+        sync_filesystem_of(directory).await
+    }
+    .await;
+    if written.is_err() {
+        for temporary in &temporaries {
+            let _ = tokio::fs::remove_file(temporary).await;
+        }
+    }
+    written.context("write the object files")
 }
 
 async fn write_temp_file_sync_and_rename(
@@ -150,12 +215,12 @@ async fn write_temp_file_sync_and_rename(
             .await
             .context("create the object directory")?;
     }
-    let mut name = dest.file_name().unwrap_or_default().to_os_string();
-    name.push(format!(".{}.partial", uuid::Uuid::now_v7()));
-    let temporary = temporary_upload_dir.join(name);
+    let temporary = unique_partial_path(temporary_upload_dir, dest);
     let written = async {
         let mut file = tokio::fs::File::create(&temporary).await?;
         file.write_all(data).await?;
+        #[cfg(test)]
+        TEST_FLUSH_COUNT.with(|count| count.set(count.get() + 1));
         file.sync_data().await?;
         tokio::fs::rename(&temporary, dest).await
     }
@@ -843,16 +908,27 @@ impl NarStore {
         tokio::fs::create_dir_all(&temporary_upload_dir)
             .await
             .context("create the temporary upload directory")?;
+        if destinations.len() >= SYNC_FILESYSTEM_FROM_FILE_COUNT {
+            return write_temp_files_sync_and_rename(&temporary_upload_dir, &destinations).await;
+        }
+        let mut one_entry_per_directory = std::collections::BTreeMap::new();
+        for (dest, _) in &destinations {
+            for entry in dest.ancestors() {
+                let Some(directory) = entry.parent() else {
+                    break;
+                };
+                one_entry_per_directory.insert(directory, entry);
+                if tokio::fs::try_exists(directory).await? {
+                    break;
+                }
+            }
+        }
         futures::future::try_join_all(destinations.iter().map(|(dest, data)| {
             write_temp_file_sync_and_rename(&temporary_upload_dir, dest, data)
         }))
         .await?;
-        let one_file_per_directory: std::collections::BTreeMap<_, _> = destinations
-            .iter()
-            .filter_map(|(dest, _)| Some((dest.parent()?, dest)))
-            .collect();
-        for dest in one_file_per_directory.into_values() {
-            sync_directory_of(dest).await?;
+        for entry in one_entry_per_directory.into_values() {
+            sync_directory_of(entry).await?;
         }
         Ok(())
     }
@@ -1657,12 +1733,15 @@ mod tests {
     use crate::eval_cache_segment::{eval_cache_segment_key, parse_new_layout_cache_segment_key};
     use tempfile::TempDir;
 
-    fn directory_syncs() -> usize {
-        DIRECTORY_SYNC_COUNT.with(std::cell::Cell::get)
+    fn files_in(directory: &std::path::Path) -> Vec<std::ffi::OsString> {
+        std::fs::read_dir(directory)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect()
     }
 
     #[tokio::test]
-    async fn a_batch_of_objects_is_written_with_one_directory_sync() {
+    async fn a_small_batch_is_written_with_one_flush_per_file_and_directory() {
         let dir = TempDir::new().unwrap();
         let store = NarStore::local(dir.path()).unwrap();
         let (key_a, key_b) = (
@@ -1670,7 +1749,8 @@ mod tests {
             format!("0a{}", "c".repeat(30)),
         );
         let (a, b) = (Bytes::from_static(b"nar a"), Bytes::from_static(b"nar b"));
-        let before = directory_syncs();
+        std::fs::create_dir_all(dir.path().join("nars/0a")).unwrap();
+        let before = TEST_FLUSH_COUNT.get();
 
         store
             .write_batch_and_sync(vec![(key_a.clone(), a.clone()), (key_b.clone(), b.clone())])
@@ -1679,18 +1759,77 @@ mod tests {
 
         assert_eq!(store.get(&key_a).await.unwrap(), Some(a.to_vec()));
         assert_eq!(store.get(&key_b).await.unwrap(), Some(b.to_vec()));
-        assert_eq!(directory_syncs() - before, 1);
-        let files_in = |subdirectory: &str| -> Vec<std::ffi::OsString> {
-            std::fs::read_dir(dir.path().join(subdirectory))
-                .unwrap()
-                .map(|entry| entry.unwrap().file_name())
-                .collect()
-        };
-        assert_eq!(files_in("nars/0a").len(), 2, "{:?}", files_in("nars/0a"));
-        assert_eq!(
-            files_in(TEMPORARY_NAR_UPLOADS),
-            Vec::<std::ffi::OsString>::new()
-        );
+        assert_eq!(TEST_FLUSH_COUNT.get() - before, 3);
+        assert_eq!(files_in(&dir.path().join("nars/0a")).len(), 2);
+        assert!(files_in(&dir.path().join(TEMPORARY_NAR_UPLOADS)).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_small_batch_flushes_the_parents_of_new_directories() {
+        let dir = TempDir::new().unwrap();
+        let store = NarStore::local(dir.path()).unwrap();
+        std::fs::create_dir(dir.path().join("nars")).unwrap();
+        let before = TEST_FLUSH_COUNT.get();
+
+        store
+            .write_batch_and_sync(vec![("0a".repeat(16), Bytes::from_static(b"nar"))])
+            .await
+            .unwrap();
+
+        assert_eq!(TEST_FLUSH_COUNT.get() - before, 3);
+    }
+
+    #[tokio::test]
+    async fn a_large_batch_is_written_with_two_flushes() {
+        let dir = TempDir::new().unwrap();
+        let store = NarStore::local(dir.path()).unwrap();
+        let objects: Vec<(String, Bytes)> = (0..300)
+            .map(|n| {
+                (
+                    format!("{n:032}").chars().rev().collect(),
+                    Bytes::from(format!("nar {n}")),
+                )
+            })
+            .collect();
+        let before = TEST_FLUSH_COUNT.get();
+
+        store.write_batch_and_sync(objects.clone()).await.unwrap();
+
+        assert_eq!(TEST_FLUSH_COUNT.get() - before, 2);
+        for (key, data) in objects {
+            assert_eq!(store.get(&key).await.unwrap(), Some(data.to_vec()), "{key}");
+        }
+        assert!(files_in(&dir.path().join(TEMPORARY_NAR_UPLOADS)).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_large_batch_that_fails_to_write_or_rename_leaves_no_temporary_files() {
+        let objects: Vec<(String, Bytes)> = (0..300)
+            .map(|n| {
+                (
+                    format!("{n:032}").chars().rev().collect(),
+                    Bytes::from_static(b"nar"),
+                )
+            })
+            .collect();
+        let last_key = &objects[299].0;
+        let blocked_rename = format!("nars/99/{}.nar.zst/entry", &last_key[2..]);
+
+        for blocking_file in ["nars/99", &blocked_rename] {
+            let dir = TempDir::new().unwrap();
+            let store = NarStore::local(dir.path()).unwrap();
+            let blocking_file = dir.path().join(blocking_file);
+            std::fs::create_dir_all(blocking_file.parent().unwrap()).unwrap();
+            std::fs::write(&blocking_file, b"").unwrap();
+
+            let error = store
+                .write_batch_and_sync(objects.clone())
+                .await
+                .unwrap_err();
+
+            assert!(format!("{error:#}").contains("nars/99/"), "{error:#}");
+            assert!(files_in(&dir.path().join(TEMPORARY_NAR_UPLOADS)).is_empty());
+        }
     }
 
     #[tokio::test]

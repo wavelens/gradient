@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use anyhow::{Context as _, Result};
-use futures::StreamExt as _;
+use futures::{StreamExt as _, TryStreamExt as _};
 use gradient_db::lookup::by_id;
 use gradient_db::status::{EvaluationFailure, update_evaluation_status_with_error};
 use gradient_db::store_path_content_variant_trust::find_worker_credentials_for_project_job;
@@ -43,7 +43,7 @@ use crate::Scheduler;
 use crate::actor::SchedulerMsg;
 use crate::jobs::{PendingEvalJob, PendingJob};
 
-const MAX_CONCURRENT_INLINE_DRV_STORES: usize = 16;
+const MAX_CONCURRENT_DERIVATION_FILES: usize = 16;
 
 enum InlineCommitSource {
     Existing(CachedPathId),
@@ -121,22 +121,6 @@ fn verify_and_compress_drv_bytes(
 
 fn not_uploaded_or_mismatching(path: &str) -> String {
     format!("derivation file {path} was not uploaded or does not match its path")
-}
-
-#[derive(Debug, thiserror::Error)]
-#[error("the server can't write derivation file {drv_path} to storage")]
-struct DerivationFileStorageWriteError {
-    drv_path: String,
-    #[source]
-    source: anyhow::Error,
-}
-
-fn inline_derivation_error_message(drv_path: &str, error: &anyhow::Error) -> String {
-    if error.is::<DerivationFileStorageWriteError>() {
-        format!("{error}. The server log records the cause. Run the evaluation again.")
-    } else {
-        not_uploaded_or_mismatching(drv_path)
-    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -556,15 +540,14 @@ impl Scheduler {
                         "The server can't look up the stored derivation files in the database. The server log records the cause. Run the evaluation again.".to_owned()
                     })?,
             );
-            let verified_inline_drv_nar_commits = futures::stream::iter(inline_drv_derivations)
+            let verified_inline_drvs = futures::stream::iter(inline_drv_derivations)
                 .map(|mut reported| {
                     let mapper = mapper.clone();
                     let verified_cached_paths_by_store_path_hash =
                         Arc::clone(&verified_cached_paths_by_store_path_hash);
                     async move {
                         let drv_bytes = reported.drv_bytes.take().unwrap_or_default();
-                        match self
-                            .verify_derivation_and_store_nar(
+                        match Self::verify_derivation_file_for_write(
                                 mapper,
                                 evaluation_worker,
                                 verified_cached_paths_by_store_path_hash,
@@ -573,7 +556,7 @@ impl Scheduler {
                             )
                             .await
                         {
-                            Ok((record, commit)) => Ok((
+                            Ok((record, commit, unstored_nar)) => Ok((
                                 EvaluationBatchDerivation {
                                     store_path_verified_derivation_record: record,
                                     attr: reported.attr,
@@ -583,20 +566,33 @@ impl Scheduler {
                                     closure_checked_hash_modulo: None,
                                 },
                                 commit,
+                                unstored_nar,
                             )),
                             Err(error) => {
-                                warn!(%project, drv_path = %reported.drv_path, error = format!("{error:#}"), "Failed to verify or store the derivation file sent inside the evaluation result");
-                                Err(inline_derivation_error_message(&reported.drv_path, &error))
+                                warn!(%project, drv_path = %reported.drv_path, error = format!("{error:#}"), "Failed to verify the derivation file sent inside the evaluation result");
+                                Err(not_uploaded_or_mismatching(&reported.drv_path))
                             }
                         }
                     }
                 })
-                .buffered(MAX_CONCURRENT_INLINE_DRV_STORES)
-                .collect::<Vec<_>>()
+                .buffered(MAX_CONCURRENT_DERIVATION_FILES)
+                .try_collect::<Vec<_>>()
+                .await?;
+            let mut unstored_nars = Vec::new();
+            for (derivation, commit, unstored_nar) in verified_inline_drvs {
+                verified.push(derivation);
+                commits.push(commit);
+                unstored_nars.extend(unstored_nar.map(|(key, nar)| (key, nar.into())));
+            }
+            self.db
+                .storage
+                .nar_storage
+                .write_batch_and_sync(unstored_nars)
                 .await
-                .into_iter()
-                .collect::<Result<Vec<_>, _>>()?;
-            (verified, commits) = verified_inline_drv_nar_commits.into_iter().unzip();
+                .map_err(|error| {
+                    warn!(%project, error = format!("{error:#}"), "Failed to store the derivation files sent inside the evaluation result");
+                    "The server can't write the derivation files of the evaluation to storage. The server log records the cause. Run the evaluation again.".to_owned()
+                })?;
         }
         if !uploaded_drv_derivations.is_empty() {
             verified.extend(
@@ -652,14 +648,17 @@ impl Scheduler {
         })
     }
 
-    async fn verify_derivation_and_store_nar(
-        &self,
+    async fn verify_derivation_file_for_write(
         mapper: StorePathMapper,
         evaluation_worker: &StoredContentProducer,
         verified_cached_paths_by_store_path_hash: Arc<HashMap<String, Vec<MCachedPath>>>,
         drv_path: String,
         drv_bytes: Vec<u8>,
-    ) -> Result<(StorePathVerifiedDerivationRecord, NarCommit)> {
+    ) -> Result<(
+        StorePathVerifiedDerivationRecord,
+        NarCommit,
+        Option<(String, Vec<u8>)>,
+    )> {
         let (record, stored, mapped_stored_reference_basenames, ca, source) =
             tokio::task::spawn_blocking(move || {
                 verify_and_compress_drv_bytes(
@@ -673,27 +672,19 @@ impl Scheduler {
             .context(
                 "A background task failed before it returned a result. The failure happened during verification and compression of a derivation file that came inline.",
             )??;
-        let content = match source {
-            InlineCommitSource::Existing(cached_path_id) => {
-                NarCommitContent::ExistingServerVerifiedCachedPathId(cached_path_id)
-            }
+        let (content, unstored_nar) = match source {
+            InlineCommitSource::Existing(cached_path_id) => (
+                NarCommitContent::ExistingServerVerifiedCachedPathId(cached_path_id),
+                None,
+            ),
             InlineCommitSource::Compressed { compressed, hashes } => {
                 let key = hashes.object_storage_key_for_store_path_hash_and_compressed_file_sha256(
                     stored.hash(),
                 );
-                let nar_storage = &self.db.storage.nar_storage;
-                async {
-                    if !nar_storage.exists(&key).await? {
-                        nar_storage.put(&key, compressed).await?;
-                    }
-                    anyhow::Ok(())
-                }
-                .await
-                .map_err(|source| DerivationFileStorageWriteError {
-                    drv_path: stored.full(),
-                    source,
-                })?;
-                NarCommitContent::ServerComputedNarAndCompressedFileHashesAndSizes(hashes)
+                (
+                    NarCommitContent::ServerComputedNarAndCompressedFileHashesAndSizes(hashes),
+                    Some((key, compressed)),
+                )
             }
         };
         let commit = NarCommit {
@@ -704,7 +695,7 @@ impl Scheduler {
             ca: Some(ca),
             producer: evaluation_worker.clone(),
         };
-        Ok((record, commit))
+        Ok((record, commit, unstored_nar))
     }
 
     async fn load_cached_paths_by_hash(
@@ -1035,25 +1026,6 @@ fn worker_pin_matches_job_channel(
 mod tests {
     use super::*;
     use gradient_wire::types::NixChannelPin;
-
-    #[test]
-    fn only_a_storage_write_failure_asks_to_run_the_evaluation_again() {
-        let drv_path = "/nix/store/00000000000000000000000000000000-hello.drv";
-        let write_failure = anyhow::Error::from(DerivationFileStorageWriteError {
-            drv_path: drv_path.to_owned(),
-            source: anyhow::anyhow!("http2 error: connection error received"),
-        });
-        let mismatch = anyhow::anyhow!("the hash does not match the store path");
-
-        assert!(
-            inline_derivation_error_message(drv_path, &write_failure)
-                .ends_with("Run the evaluation again.")
-        );
-        assert_eq!(
-            inline_derivation_error_message(drv_path, &mismatch),
-            not_uploaded_or_mismatching(drv_path)
-        );
-    }
 
     #[test]
     fn worker_pin_requires_matching_job_channel() {

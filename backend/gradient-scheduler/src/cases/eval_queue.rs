@@ -3328,6 +3328,53 @@ async fn inline_drv_bytes_that_do_not_hash_to_the_path_fail_the_batch() {
 }
 
 #[tokio::test]
+async fn a_storage_write_failure_asks_to_run_the_evaluation_again() {
+    let e1 = EvaluationId::now_v7();
+    let case = SchedulerCase::start(shape().evalq(e1).worker_registration(W1)).await;
+    let key = evaluating_derivations_on(&case, W1, e1).await;
+    let file = drv_file(A, A_OUT);
+    let storage = case.ctx.storage.nar_storage.local_base().unwrap();
+    std::fs::write(storage.join("nars"), b"").unwrap();
+
+    let error = case
+        .eval_result(&key, vec![with_inline_bytes(&file, &file.text)])
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("can't write the derivation files"),
+        "{error}"
+    );
+    assert!(error.ends_with("Run the evaluation again."), "{error}");
+
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn a_batch_with_one_mismatching_inline_drv_stores_no_drv_file() {
+    let e1 = EvaluationId::now_v7();
+    let case = SchedulerCase::start(shape().evalq(e1).worker_registration(W1)).await;
+    let key = evaluating_derivations_on(&case, W1, e1).await;
+    let (valid, mismatching) = (drv_file(A, A_OUT), drv_file(B, B_OUT));
+    let batch = vec![
+        with_inline_bytes(&valid, &valid.text),
+        with_inline_bytes(&mismatching, &valid.text),
+    ];
+
+    case.eval_result(&key, batch).await.unwrap_err();
+    let stored_nars = case
+        .ctx
+        .storage
+        .nar_storage
+        .local_base()
+        .expect("tests store NARs on the local disk")
+        .join("nars");
+    assert!(!stored_nars.exists(), "{stored_nars:?}");
+
+    case.finish().await;
+}
+
+#[tokio::test]
 async fn isolated_project_may_not_name_an_unreported_input_derivation_of_another_project() {
     for (isolate_projects, reports_input) in [(false, false), (true, false), (true, true)] {
         let (e1, e2) = (EvaluationId::now_v7(), EvaluationId::now_v7());
