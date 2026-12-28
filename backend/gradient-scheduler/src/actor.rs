@@ -911,12 +911,15 @@ impl SchedulerCore {
         }
         let requested = std::mem::take(&mut self.next_fill_workers);
         let mut timer = FillPartTimer::start(self.minute_stats);
-        let mut non_draining_workers: Vec<String> = self
+        let mut workers: Vec<String> = self
             .pool
             .non_draining_worker_ids()
+            .filter(|worker| {
+                requested.includes(worker) && self.assignment_senders.contains_key(*worker)
+            })
             .map(str::to_owned)
             .collect();
-        non_draining_workers.sort_unstable();
+        workers.sort_unstable();
         self.rebuild_worker_list();
         timer.lap("worker list");
         self.update_worker_job_demand();
@@ -924,25 +927,40 @@ impl SchedulerCore {
         if !self.tracker.has_pending() {
             return false;
         }
+        let build_limit_hit =
+            self.send_pending_jobs(&workers, &[JobKind::Build, JobKind::Exec], &mut timer);
+        let workers = self.workers_sorted_by_evaluations(workers);
+        let evaluation_limit_hit = self.send_pending_jobs(&workers, &[JobKind::Flake], &mut timer);
+        build_limit_hit || evaluation_limit_hit
+    }
+
+    fn send_pending_jobs(
+        &mut self,
+        workers: &[String],
+        kinds: &[JobKind],
+        timer: &mut FillPartTimer,
+    ) -> bool {
         let mut fill_limit_hit = false;
-        for worker in non_draining_workers {
-            if !requested.includes(&worker) || !self.assignment_senders.contains_key(&worker) {
-                continue;
-            }
-            if !self.has_free_slot_for_any_job(&worker) {
+        for worker in workers {
+            if !self.has_free_slot_for_any_kind(worker, kinds) {
                 continue;
             }
             let instance = Arc::clone(&self.latest_instance_snapshot);
-            let picked = self.assign_pending_jobs(&worker, &instance);
+            let picked = self.assign_pending_jobs_for_kinds(worker, kinds, &instance);
             timer.lap("picks");
             let reached_fill_limit = picked.len() == MAX_JOBS_PER_WORKER_PER_FILL;
-            if self.send_assignments(&worker, picked) && reached_fill_limit {
-                self.request_one_worker_fill(&worker);
+            if self.send_assignments(worker, picked) && reached_fill_limit {
+                self.request_one_worker_fill(worker);
                 fill_limit_hit = true;
             }
             timer.lap("send");
         }
         fill_limit_hit
+    }
+
+    fn workers_sorted_by_evaluations(&self, mut workers: Vec<String>) -> Vec<String> {
+        workers.sort_by_key(|worker| self.pool.assigned_job_count(worker, &JobKind::Flake));
+        workers
     }
 
     async fn sync_proxy_workloads(&mut self, now: Instant) {
@@ -1113,8 +1131,8 @@ impl SchedulerCore {
         }
     }
 
-    fn has_free_slot_for_any_job(&self, worker: &str) -> bool {
-        [JobKind::Build, JobKind::Flake, JobKind::Exec]
+    fn has_free_slot_for_any_kind(&self, worker: &str, kinds: &[JobKind]) -> bool {
+        kinds
             .iter()
             .any(|kind| self.pool.remaining_capacity(worker, kind) > 0)
     }
@@ -1324,43 +1342,48 @@ impl SchedulerCore {
         )
     }
 
-    fn assign_pending_jobs(&mut self, worker: &str, instance: &InstanceContext) -> Vec<Assignment> {
+    fn assign_pending_jobs_for_kinds(
+        &mut self,
+        worker: &str,
+        kinds: &[JobKind],
+        instance: &InstanceContext,
+    ) -> Vec<Assignment> {
         let policy = Arc::clone(&self.policy);
         let mut instance = instance.clone();
         self.refresh_instance_context(&mut instance);
         self.latest_instance_snapshot = Arc::new(instance.clone());
         let mut picked = Vec::new();
-        for kind in [JobKind::Build, JobKind::Flake, JobKind::Exec] {
+        for kind in kinds {
             let remaining_job_slots = MAX_JOBS_PER_WORKER_PER_FILL.saturating_sub(picked.len());
             if remaining_job_slots == 0 {
                 break;
             }
-            let slot = crate::cluster::SlotKind::from(&kind);
+            let slot = crate::cluster::SlotKind::from(kind);
             if self
                 .reservation
                 .as_ref()
                 .is_some_and(|r| r.holds(worker, slot))
-                || !self.pool.has_capacity(worker, &kind)
-                || (self.vetoes_all_builds(worker, &kind, &instance)
+                || !self.pool.has_capacity(worker, kind)
+                || (self.vetoes_all_builds(worker, kind, &instance)
                     && !self.record_full_cpu_refusals(worker))
             {
                 continue;
             }
-            let max_jobs_to_assign = usize::try_from(self.pool.remaining_capacity(worker, &kind))
+            let max_jobs_to_assign = usize::try_from(self.pool.remaining_capacity(worker, kind))
                 .unwrap_or(usize::MAX)
                 .min(remaining_job_slots);
             let (authorized, caps) = self.auth_and_caps(worker);
-            let exec_peers = self.warm_exec_peers(worker, &kind);
+            let exec_peers = self.warm_exec_peers(worker, kind);
             let higher_scoring_workers = attach_local_store_filters(
                 &self.pool,
-                self.list_higher_scoring_workers(worker, &kind, &instance),
+                self.list_higher_scoring_workers(worker, kind, &instance),
             );
             let mut ranked = self.tracker.rank_jobs_of_kind(
                 worker,
                 &authorized,
                 caps.as_ref(),
                 self.pool.worker_local_store_bloom_filter(worker),
-                &kind,
+                kind,
                 &*policy,
                 &instance,
                 &exec_peers,
@@ -1369,15 +1392,15 @@ impl SchedulerCore {
             );
             let first_pick_of_kind = picked.len();
             while picked.len() < MAX_JOBS_PER_WORKER_PER_FILL
-                && self.pool.remaining_capacity(worker, &kind) > 0
+                && self.pool.remaining_capacity(worker, kind) > 0
             {
-                if matches!(kind, JobKind::Build) && !self.can_take_job(worker, &kind, &instance) {
+                if matches!(kind, JobKind::Build) && !self.can_take_job(worker, kind, &instance) {
                     break;
                 }
                 let caps = self.pool.worker_caps(worker);
                 let higher_scoring_workers = attach_local_store_filters(
                     &self.pool,
-                    self.list_higher_scoring_workers(worker, &kind, &instance),
+                    self.list_higher_scoring_workers(worker, kind, &instance),
                 );
                 let Some(assignment) = self.tracker.assign_next_passing_candidate(
                     &mut ranked,
@@ -1396,7 +1419,7 @@ impl SchedulerCore {
             let winners: Vec<&Assignment> = picked[first_pick_of_kind..].iter().collect();
             self.tracker.record_fill_pass_candidates(
                 worker,
-                &kind,
+                kind,
                 &winners,
                 &ranked.scored,
                 &ranked.worker_context,
@@ -2595,6 +2618,10 @@ impl SchedulerCore {
             .max(1);
         let mut slots: Vec<_> = connected
             .iter()
+            .filter(|slot| {
+                slot.kind != crate::cluster::SlotKind::Eval
+                    || self.worker_has_no_evaluation(&slot.worker)
+            })
             .flat_map(|slot| {
                 let free = self.worker_job_capacity(&slot.worker, &slot.kind.job_kind(), &instance);
                 let copies = usize::try_from(free)
@@ -2618,6 +2645,10 @@ impl SchedulerCore {
             connected,
             reservation: self.reservation.clone(),
         }
+    }
+
+    fn worker_has_no_evaluation(&self, worker: &str) -> bool {
+        self.pool.assigned_job_count(worker, &JobKind::Flake) == 0
     }
 
     fn connected_slots(&self) -> Vec<crate::cluster::Slot> {
@@ -3954,6 +3985,22 @@ mod tests {
     }
 
     #[test]
+    fn a_worker_with_a_running_evaluation_offers_no_place_in_a_split_evaluation() {
+        use crate::cluster::SlotKind;
+        let mut core = core_with_a_128_gb_worker();
+        core.pool.mark_draining("w1");
+        register_build_and_eval_worker(&mut core, "w2");
+        core.pool.set_job_limit("w2", &JobKind::Flake, 2);
+        core.pool
+            .assign_job("w2", "eval:running", JobKind::Flake, 0, 0, None);
+
+        let slots = cluster_slots(&core);
+
+        assert!(slots.iter().all(|(_, kind)| *kind != SlotKind::Eval));
+        assert_eq!(core.pool.remaining_capacity("w2", &JobKind::Flake), 1);
+    }
+
+    #[test]
     fn a_huge_job_limit_lists_a_worker_at_most_once_per_waiting_cluster_member() {
         use crate::cluster::SlotKind;
         let mut core = core_with_a_128_gb_worker();
@@ -4251,6 +4298,17 @@ mod tests {
         core.tracker
             .add_pending(job_id.clone(), PendingJob::Compute(job));
         job_id
+    }
+
+    impl SchedulerCore {
+        fn assign_pending_jobs(
+            &mut self,
+            worker: &str,
+            instance: &InstanceContext,
+        ) -> Vec<Assignment> {
+            let kinds = [JobKind::Build, JobKind::Exec, JobKind::Flake];
+            self.assign_pending_jobs_for_kinds(worker, &kinds, instance)
+        }
     }
 
     fn core_with_a_128_gb_worker() -> SchedulerCore {
@@ -4783,6 +4841,54 @@ mod tests {
         fill(&mut core);
 
         assert_eq!(received(&mut assignments).len(), 2);
+    }
+
+    #[test]
+    fn a_waiting_evaluation_goes_to_the_worker_with_the_fewest_running_evaluations() {
+        let mut core = core_with_a_128_gb_worker();
+        core.pool.mark_draining("w1");
+        let mut assignments = Vec::new();
+        for worker in ["w2", "w3"] {
+            register_build_and_eval_worker(&mut core, worker);
+            core.pool.set_job_limit(worker, &JobKind::Flake, 2);
+            assignments.push(assignment_channel(&mut core, worker));
+        }
+        core.pool
+            .assign_job("w2", "eval:running", JobKind::Flake, 0, 0, None);
+        let evaluation = PendingJob::Eval(crate::test_jobs::eval_job(ProjectId::now_v7()));
+        core.tracker.add_pending(evaluation.job_key(), evaluation);
+
+        fill(&mut core);
+
+        let taken: Vec<usize> = assignments
+            .iter_mut()
+            .map(|receiver| received(receiver).len())
+            .collect();
+        assert_eq!(taken, [0, 1]);
+    }
+
+    #[test]
+    fn builds_keep_the_worker_id_order_beside_running_evaluations() {
+        let mut core = core_with_a_128_gb_worker();
+        core.pool.mark_draining("w1");
+        let mut assignments = Vec::new();
+        for worker in ["w2", "w3"] {
+            register_build_and_eval_worker(&mut core, worker);
+            core.pool.set_job_limit(worker, &JobKind::Build, 4);
+            core.pool.set_job_limit(worker, &JobKind::Flake, 2);
+            assignments.push(assignment_channel(&mut core, worker));
+        }
+        core.pool
+            .assign_job("w2", "eval:running", JobKind::Flake, 0, 0, None);
+        let evaluation = PendingJob::Eval(crate::test_jobs::eval_job(ProjectId::now_v7()));
+        let evaluation_id = evaluation.job_key();
+        core.tracker.add_pending(evaluation_id.clone(), evaluation);
+        let build_id = pending_heavy_build(&mut core, 1_000);
+
+        fill(&mut core);
+
+        let taken: Vec<Vec<String>> = assignments.iter_mut().map(received).collect();
+        assert_eq!(taken, [vec![build_id], vec![evaluation_id]]);
     }
 
     #[test]
