@@ -4,14 +4,14 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use bytes::Bytes;
 use gradient_db::store_path_content_variant_trust::find_worker_credentials_for_project_job;
 use gradient_scheduler::Scheduler;
 use gradient_storage::{
-    ServerComputedNarAndCompressedFileHashesAndSizes,
+    NarStore, ServerComputedNarAndCompressedFileHashesAndSizes,
     verify_zstd_nar_stream_sha256_and_sizes_against_claims,
 };
 use gradient_types::StorePathMapper;
@@ -64,7 +64,8 @@ impl UploadTask {
                 }
             }
         }
-        let stored = self.store_missing_nars(checked, &mut rejected).await;
+        let storage = &self.handles.db.storage.nar_storage;
+        let stored = store_bundle_nars(storage, checked, &mut rejected).await;
         rejected.extend(self.index_bundle_nars(job_id, stored).await);
         rejected
     }
@@ -158,42 +159,29 @@ impl UploadTask {
             verified,
         })
     }
+}
 
-    async fn store_missing_nars(
-        &self,
-        nars: Vec<CheckedNar>,
-        rejected: &mut Vec<(String, String)>,
-    ) -> Vec<CheckedNar> {
-        let storage = &self.handles.db.storage.nar_storage;
-        let mut missing_keys = HashSet::new();
-        let mut missing = Vec::new();
-        for nar in &nars {
-            if !matches!(storage.exists(&nar.key).await, Ok(true))
-                && missing_keys.insert(nar.key.clone())
-            {
-                missing.push((nar.key.clone(), nar.data.clone()));
-            }
-        }
-        if missing.is_empty() {
-            return nars;
-        }
-        if let Err(e) = storage.write_batch_and_sync(missing.clone()).await {
-            let reason = format!("writing the bundled outputs to storage failed: {e:#}");
-            let (failed, stored): (Vec<_>, Vec<_>) = nars
-                .into_iter()
-                .partition(|nar| missing_keys.contains(&nar.key));
-            rejected.extend(
-                failed
-                    .into_iter()
-                    .map(|nar| (nar.store_path, reason.clone())),
-            );
-            return stored;
-        }
-        for (key, data) in missing {
-            storage.hot().insert(&key, data);
-        }
-        nars
+async fn store_bundle_nars(
+    storage: &NarStore,
+    nars: Vec<CheckedNar>,
+    rejected: &mut Vec<(String, String)>,
+) -> Vec<CheckedNar> {
+    let objects: HashMap<String, Bytes> = nars
+        .iter()
+        .map(|nar| (nar.key.clone(), nar.data.clone()))
+        .collect();
+    if let Err(e) = storage
+        .write_batch_and_sync(objects.into_iter().collect())
+        .await
+    {
+        let reason = format!("writing the bundled outputs to storage failed: {e:#}");
+        rejected.extend(nars.into_iter().map(|nar| (nar.store_path, reason.clone())));
+        return Vec::new();
     }
+    for nar in &nars {
+        storage.hot().insert(&nar.key, nar.data.clone());
+    }
+    nars
 }
 
 pub(super) fn select_nars_by_size(
@@ -236,7 +224,10 @@ pub(in crate::handler) fn reject_outputs_with_reason(
 
 #[cfg(test)]
 mod tests {
+    use super::super::super::store_paths::check_nar_upload_metadata;
     use super::*;
+    use gradient_types::IdentityMapping;
+    use gradient_types::ids::CacheId;
     use gradient_wire::types::NarUploadMetadata;
 
     fn nar_of(store_path: &str, bytes: usize) -> UploadedNar {
@@ -254,6 +245,78 @@ mod tests {
                 multipart: None,
             },
         }
+    }
+
+    async fn checked_nar_of_letter(name: &str) -> CheckedNar {
+        let store_path = format!("/nix/store/{}-{name}", name.repeat(32));
+        let data = zstd::encode_all(name.as_bytes(), 1).unwrap();
+        let metadata = NarUploadMetadata {
+            file_hash: gradient_storage::file_hash_sri(&data),
+            nar_size: name.len() as u64,
+            nar_hash: gradient_storage::file_hash_sri(name.as_bytes()),
+            ..nar_of(&store_path, data.len()).metadata
+        };
+        let verified = verify_zstd_nar_stream_sha256_and_sizes_against_claims(
+            &data[..],
+            &borrow_client_claimed_nar_upload_fields(&store_path, &metadata),
+        )
+        .await
+        .unwrap();
+        let mapper = StorePathMapper::for_cache(Arc::new(IdentityMapping), CacheId::nil());
+        let sent = UploadMetadata::Nar(Box::new(metadata));
+        CheckedNar {
+            key: verified.object_storage_key_for_store_path_hash_and_compressed_file_sha256(
+                &name.repeat(32),
+            ),
+            store_path,
+            data: Bytes::from(data),
+            stated: check_nar_upload_metadata(&sent, &mapper).unwrap().unwrap(),
+            verified,
+        }
+    }
+
+    async fn upload_nars_to_fake_s3_with_status(put_status: u16) -> (Vec<String>, usize, usize) {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("PUT"))
+            .respond_with(ResponseTemplate::new(put_status).insert_header("ETag", "\"1\""))
+            .mount(&server)
+            .await;
+        let storage = NarStore::s3(
+            "bucket",
+            "us-east-1",
+            Some(&server.uri()),
+            Some("key"),
+            Some("secret"),
+            "",
+            false,
+            gradient_storage::S3Timeouts::default(),
+        )
+        .unwrap();
+        let mut rejected = Vec::new();
+        let nars = vec![
+            checked_nar_of_letter("a").await,
+            checked_nar_of_letter("b").await,
+        ];
+        let stored = store_bundle_nars(&storage, nars, &mut rejected).await;
+        let requests = server.received_requests().await.unwrap();
+        let methods = requests.iter().map(|r| r.method.to_string()).collect();
+        (methods, stored.len(), rejected.len())
+    }
+
+    #[tokio::test]
+    async fn a_bundled_nar_needs_one_request_to_s3() {
+        let (requests, stored, rejected) = upload_nars_to_fake_s3_with_status(200).await;
+        assert_eq!(requests, ["PUT", "PUT"]);
+        assert_eq!((stored, rejected), (2, 0));
+    }
+
+    #[tokio::test]
+    async fn a_bundle_the_storage_refuses_is_rejected() {
+        let (_, stored, rejected) = upload_nars_to_fake_s3_with_status(403).await;
+        assert_eq!((stored, rejected), (0, 2));
     }
 
     fn paths(rejected: &[(String, String)]) -> Vec<&str> {
