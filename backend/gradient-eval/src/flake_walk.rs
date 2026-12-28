@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+use std::cell::RefCell;
 use std::sync::Arc;
 
 use anyhow::{Context as _, Result, anyhow};
@@ -55,6 +56,7 @@ pub(crate) const LOCKED_INPUT_REVISION_URLS_NIX_EXPRESSION: &str = r#"exported: 
   builtins.toJSON (map (name: [ name (revisionUrl name) ]) (builtins.fromJSON inputNames))"#;
 
 pub struct FlakeWalker<'a> {
+    last_path_parents: RefCell<OpenedSetPath<CursorNode<'a>>>,
     cache: EvalCache,
     locked: LockedFlake,
     settings: &'a FlakeSettings,
@@ -70,8 +72,13 @@ impl<'a> FlakeWalker<'a> {
         locked: LockedFlake,
     ) -> Result<Self> {
         let cache = EvalCache::open(ctx, state, &locked)?;
+        let root = CursorNode {
+            cursor: cache.root()?,
+            state,
+        };
 
         Ok(FlakeWalker {
+            last_path_parents: RefCell::new(OpenedSetPath::new(root)),
             cache,
             locked,
             settings,
@@ -162,12 +169,10 @@ impl<'a> FlakeWalker<'a> {
     #[tracing::instrument(level = "debug", skip_all, fields(attr = attr_path))]
     pub fn resolve(&self, attr_path: &str, run_overrides: Option<&str>) -> Result<Resolved> {
         let (_, segs) = wildcard_walk::parse_pattern(attr_path);
-        let mut cursor = self.cache.root()?;
-        for seg in &segs {
-            cursor = cursor
-                .maybe_get_attr(seg)?
-                .ok_or_else(|| anyhow!("attribute '{seg}' not found in '{attr_path}'"))?;
-        }
+        let CursorNode { cursor, .. } = self
+            .last_path_parents
+            .borrow_mut()
+            .open_attribute_at_path(&segs, attr_path)?;
 
         let licenses = licenses_of(&cursor, self.state);
         let app = exec_app::app_kind(&cursor)?;
@@ -255,6 +260,46 @@ pub(crate) fn reject_flake_lock_with_disallowed_input(
     })
 }
 
+struct OpenedSetPath<N> {
+    root: N,
+    attributes_below_root: Vec<(String, N)>,
+}
+
+impl<N: WalkNode> OpenedSetPath<N> {
+    fn new(root: N) -> Self {
+        Self {
+            root,
+            attributes_below_root: Vec::new(),
+        }
+    }
+
+    fn open_attribute_at_path(&mut self, segments: &[String], attr_path: &str) -> Result<N> {
+        let (name, parents) = segments
+            .split_last()
+            .ok_or_else(|| anyhow!("attribute '' not found in '{attr_path}'"))?;
+        let shared = self
+            .attributes_below_root
+            .iter()
+            .zip(parents)
+            .take_while(|((opened, _), parent)| opened == *parent)
+            .count();
+        self.attributes_below_root.truncate(shared);
+        for parent in &parents[shared..] {
+            let set = self.open_deepest_member(parent, attr_path)?;
+            self.attributes_below_root.push((parent.clone(), set));
+        }
+        self.open_deepest_member(name, attr_path)
+    }
+
+    fn open_deepest_member(&self, name: &str, attr_path: &str) -> Result<N> {
+        self.attributes_below_root
+            .last()
+            .map_or(&self.root, |(_, set)| set)
+            .child(name)?
+            .ok_or_else(|| anyhow!("attribute '{name}' not found in '{attr_path}'"))
+    }
+}
+
 struct CursorNode<'a> {
     cursor: AttrCursor,
     state: &'a EvalState,
@@ -296,5 +341,117 @@ impl WalkNode for CursorNode<'_> {
         }
 
         Ok(self.has_attr("type")? || self.has_attr("_type")?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    #[derive(Clone)]
+    struct RecordingAttrSet<'a> {
+        path: String,
+        opened: &'a RefCell<Vec<String>>,
+    }
+
+    impl WalkNode for RecordingAttrSet<'_> {
+        fn child(&self, name: &str) -> Result<Option<Self>> {
+            let path = format!("{}/{name}", self.path);
+            self.opened.borrow_mut().push(path.clone());
+            match name {
+                "throws" => Err(anyhow!("evaluation of {path} failed")),
+                "missing" => Ok(None),
+                _ => Ok(Some(Self {
+                    path,
+                    opened: self.opened,
+                })),
+            }
+        }
+
+        fn child_names(&self) -> Result<Vec<String>> {
+            unreachable!()
+        }
+
+        fn is_derivation(&self) -> Result<bool> {
+            unreachable!()
+        }
+
+        fn is_app(&self) -> Result<bool> {
+            unreachable!()
+        }
+
+        fn is_opaque(&self) -> Result<bool> {
+            unreachable!()
+        }
+    }
+
+    fn open(
+        parents: &mut OpenedSetPath<RecordingAttrSet<'_>>,
+        attr_path: &str,
+    ) -> std::result::Result<String, String> {
+        let (_, segments) = wildcard_walk::parse_pattern(attr_path);
+        parents
+            .open_attribute_at_path(&segments, attr_path)
+            .map(|set| set.path)
+            .map_err(|error| format!("{error:#}"))
+    }
+
+    #[test]
+    fn same_set_opens_parent_once() {
+        let opened = RefCell::default();
+        let mut parents = OpenedSetPath::new(RecordingAttrSet {
+            path: String::new(),
+            opened: &opened,
+        });
+
+        for attr_path in ["a.b.x", "a.b.y", "a.b.missing", "a.\"b.c\".x", "a.b.throws"] {
+            let _ = open(&mut parents, attr_path);
+        }
+
+        assert_eq!(
+            opened.take(),
+            [
+                "/a",
+                "/a/b",
+                "/a/b/x",
+                "/a/b/y",
+                "/a/b/missing",
+                "/a/b.c",
+                "/a/b.c/x",
+                "/a/b",
+                "/a/b/throws"
+            ]
+        );
+    }
+
+    proptest! {
+        #[test]
+        fn sequential_lookup_matches_fresh_open(
+            attr_paths in proptest::collection::vec(
+                proptest::collection::vec(
+                    prop_oneof![
+                        4 => Just("a"),
+                        4 => Just("b"),
+                        2 => Just("\"a.b\""),
+                        1 => Just("throws"),
+                        1 => Just("missing"),
+                        1 => Just(""),
+                    ],
+                    1..5,
+                ),
+                0..12,
+            )
+        ) {
+            let opened = RefCell::default();
+            let root = RecordingAttrSet { path: String::new(), opened: &opened };
+            let mut parents = OpenedSetPath::new(root.clone());
+            for attr_path in attr_paths.iter().map(|segments| segments.join(".")) {
+                prop_assert_eq!(
+                    open(&mut parents, &attr_path),
+                    open(&mut OpenedSetPath::new(root.clone()), &attr_path)
+                );
+            }
+        }
     }
 }

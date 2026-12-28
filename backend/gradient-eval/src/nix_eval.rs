@@ -424,6 +424,83 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn repeated_resolves_match_fresh_flake() {
+        let flake = tempfile::tempdir().unwrap();
+        let input = tempfile::tempdir().unwrap();
+        std::fs::write(input.path().join("name"), "override").unwrap();
+        std::fs::write(
+            flake.path().join("flake.nix"),
+            format!(
+                r#"{{
+                  inputs.name = {{ url = "path:./."; flake = false; }};
+                  outputs = {{ name, ... }}: let
+                    drv = suffix: derivation {{
+                      name = builtins.readFile "${{name}}/name" + suffix;
+                      system = "x86_64-linux"; builder = "/bin/sh"; seed = "{}";
+                    }};
+                    set = {{ a = drv "a"; b = drv "b"; "c.d" = drv "c.d"; throws = throw "broken member"; text = "text"; }};
+                  in {{
+                    packages = {{ inherit set; again = set; "with.dot" = set; throws = throw "broken set"; }};
+                  }};
+                }}"#,
+                flake.path().display()
+            ),
+        )
+        .unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let evaluator = NixEvaluator::new(
+            EvalMode::PureEvalOn,
+            None,
+            None,
+            None,
+            directory.path().to_str(),
+        )
+        .unwrap();
+        let open = || {
+            let overrides = [(
+                "name".to_owned(),
+                format!("path:{}", input.path().display()),
+            )];
+            evaluator
+                .walker(&format!("path:{}", flake.path().display()), &overrides)
+                .unwrap()
+        };
+        let resolve = |walker: &crate::flake_walk::FlakeWalker<'_>, attr: &str| {
+            walker
+                .resolve(attr, None)
+                .map(|resolved| resolved.drv_path)
+                .map_err(|error| format!("{error:#}"))
+        };
+        let attrs = [
+            "packages.set.a",
+            "packages.set.missing",
+            "packages.set.b",
+            "packages.set.throws",
+            "packages.set.\"c.d\"",
+            "packages.set.throws",
+            "packages.set.text.a",
+            "packages.set",
+            "packages.\"with.dot\".a",
+            "packages.throws.a",
+            "packages.throws.b",
+            "packages.again.a",
+            "missing.set.a",
+            "packages",
+            "packages.set.a",
+        ];
+
+        let walker = open();
+        let in_a_row = attrs.map(|attr| resolve(&walker, attr));
+        drop(walker);
+        let fresh = attrs.map(|attr| resolve(&open(), attr));
+
+        assert_eq!(in_a_row, fresh);
+        let resolved = in_a_row.iter().filter(|result| result.is_ok()).count();
+        assert_eq!(resolved, 6, "{in_a_row:#?}");
+        assert!(in_a_row[0].as_ref().unwrap().ends_with("-overridea.drv"));
+    }
+
+    #[test]
     fn evaluator_with_fetch_hook_refuses_host_files_before_nix_hashes_them() {
         let dir = std::env::temp_dir().join(format!("gradient-eval-host-{}", std::process::id()));
         let flake = dir.join("flake");
