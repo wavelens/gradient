@@ -334,6 +334,23 @@ impl AssignmentHandle {
         }
     }
 
+    pub async fn wait_for_all_results_acknowledged(&self, writer: &ReconnectingWriter) {
+        let mut acknowledged = self.0.subscribe();
+        while let Some(session) = writer.current_session() {
+            let waits_for_answer = {
+                let progress = acknowledged.borrow_and_update();
+                progress.session == session && progress.unacknowledged_eval_results > 0
+            };
+            if !waits_for_answer {
+                return;
+            }
+            tokio::select! {
+                _ = acknowledged.changed() => {}
+                () = writer.lost(session) => {}
+            }
+        }
+    }
+
     pub fn acknowledge_result(&self) {
         self.0.send_modify(|progress| {
             progress.unacknowledged_eval_results =
@@ -351,17 +368,40 @@ pub async fn known_derivations_with_timeout(
     writer: &ReconnectingWriter,
     waiters: &KnownDerivationWaiters,
     drv_paths: Vec<String>,
+    entry_point_attributes: Vec<String>,
 ) -> Result<Vec<String>> {
     let chunks = drv_paths
         .chunks(CACHE_QUERY_MAX_PATHS)
-        .map(<[String]>::to_vec);
-    let answers: Vec<Vec<String>> = futures::stream::iter(chunks)
-        .map(|chunk| known_derivations_chunk(job_id, writer, waiters, chunk))
+        .enumerate()
+        .map(|(i, paths)| {
+            let attributes = entry_point_attributes
+                .iter()
+                .skip(i * CACHE_QUERY_MAX_PATHS)
+                .take(paths.len())
+                .cloned()
+                .collect::<Vec<_>>();
+            (paths.to_vec(), attributes)
+        })
+        .collect::<Vec<_>>();
+    let unknown: Vec<Vec<String>> = futures::stream::iter(chunks)
+        .map(|(paths, attributes)| async move {
+            let known: HashSet<String> =
+                known_derivations_chunk(job_id, writer, waiters, paths.clone(), attributes)
+                    .await?
+                    .into_iter()
+                    .collect();
+            let unknown = paths.into_iter().filter(|path| !known.contains(path));
+            anyhow::Ok(unknown.collect())
+        })
         .buffered(CACHE_QUERY_WINDOW)
         .try_collect()
         .await?;
+    let unknown: HashSet<String> = unknown.into_iter().flatten().collect();
 
-    Ok(answers.into_iter().flatten().collect())
+    Ok(drv_paths
+        .into_iter()
+        .filter(|path| !unknown.contains(path))
+        .collect())
 }
 
 async fn known_derivations_chunk(
@@ -369,6 +409,7 @@ async fn known_derivations_chunk(
     writer: &ReconnectingWriter,
     waiters: &KnownDerivationWaiters,
     drv_paths: Vec<String>,
+    entry_point_attributes: Vec<String>,
 ) -> Result<Vec<String>> {
     let path_count = drv_paths.len();
     let query_id = uuid::Uuid::now_v7().to_string();
@@ -377,6 +418,7 @@ async fn known_derivations_chunk(
         job_id: job_id.to_owned(),
         query_id: query_id.clone(),
         drv_paths,
+        entry_point_attributes,
     };
     match request_across_sessions(writer, request, &mut rx, Some(CACHE_QUERY_TIMEOUT)).await {
         Ok(Ok(known)) => Ok(known),
@@ -592,6 +634,32 @@ mod tests {
             .expect("the acknowledgement frees one place");
         let mut another = std::pin::pin!(assignment.wait_for_eval_result_slot(&writer));
         assert!(futures::poll!(another.as_mut()).is_pending());
+    }
+
+    #[tokio::test]
+    async fn waiting_for_all_results_ends_with_the_last_acknowledgement_or_the_session() {
+        let session = crate::testing::mock_session().await;
+        let writer = ReconnectingWriter::attached_to(session.writer.clone());
+        let assignment = AssignmentHandle::new("a1".into());
+        assignment.wait_for_all_results_acknowledged(&writer).await;
+
+        assignment.wait_for_eval_result_slot(&writer).await;
+        assignment.wait_for_eval_result_slot(&writer).await;
+        assignment.acknowledge_result();
+        let mut all = std::pin::pin!(assignment.wait_for_all_results_acknowledged(&writer));
+        assert!(futures::poll!(all.as_mut()).is_pending());
+        assignment.acknowledge_result();
+        tokio::time::timeout(Duration::from_secs(5), all)
+            .await
+            .expect("the last result is acknowledged");
+
+        assignment.wait_for_eval_result_slot(&writer).await;
+        let mut lost = std::pin::pin!(assignment.wait_for_all_results_acknowledged(&writer));
+        assert!(futures::poll!(lost.as_mut()).is_pending());
+        writer.detach();
+        tokio::time::timeout(Duration::from_secs(5), lost)
+            .await
+            .expect("a lost session acknowledges nothing any more");
     }
 
     #[tokio::test]
@@ -868,6 +936,7 @@ mod tests {
                 job_id: "eval:1".into(),
                 query_id: "q1".into(),
                 drv_paths: vec![],
+                entry_point_attributes: Vec::new(),
             };
             let (reply, mut answer) = oneshot::channel();
             let mut query = std::pin::pin!(request_across_sessions(

@@ -465,6 +465,7 @@ async fn add_batches(
                 evaluation,
                 task: Some(task),
                 derivations: batch.to_vec(),
+                entry_points: Vec::new(),
                 warnings: vec![],
                 errors: vec![],
                 continuation: None,

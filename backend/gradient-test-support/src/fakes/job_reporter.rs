@@ -34,6 +34,9 @@ pub enum ReportedEvent {
         warnings: Vec<String>,
         errors: Vec<String>,
     },
+    EntryPointCheckRequested {
+        entry_points: Vec<(String, String)>,
+    },
     PathsPushed {
         paths: Vec<(String, Option<u64>)>,
     },
@@ -92,6 +95,10 @@ pub struct RecordingJobReporter {
     pub push_drv_files: bool,
     pub eval_result_batch_byte_limit: Option<usize>,
     pub eval_report_semaphore: Option<Arc<tokio::sync::Semaphore>>,
+    pub server_is_old: bool,
+    pub unsaved_attributes: Vec<String>,
+    pub question_delay_by_path: std::collections::HashMap<String, Duration>,
+    asked_paths_by_derivation_query: Mutex<Vec<Vec<String>>>,
 }
 
 impl RecordingJobReporter {
@@ -122,6 +129,20 @@ impl RecordingJobReporter {
     pub fn with_known_query_delay(mut self, delay: Duration) -> Self {
         self.known_query_delay = Some(delay);
         self
+    }
+
+    pub fn with_old_server_version(mut self) -> Self {
+        self.server_is_old = true;
+        self
+    }
+
+    pub fn with_unsaved_short_entry_point_attributes(mut self, attributes: Vec<String>) -> Self {
+        self.unsaved_attributes = attributes;
+        self
+    }
+
+    pub fn asked_paths_by_derivation_query(&self) -> Vec<Vec<String>> {
+        self.asked_paths_by_derivation_query.lock().clone()
     }
 
     pub fn peak_known_queries_in_flight(&self) -> usize {
@@ -263,11 +284,42 @@ impl JobReporter for RecordingJobReporter {
         }))
     }
 
+    fn server_supports_short_entry_points(&self) -> bool {
+        !self.server_is_old
+    }
+
+    async fn wait_and_query_known_derivations(
+        &self,
+        entry_points: Vec<(String, String)>,
+    ) -> Result<Vec<String>> {
+        self.record(ReportedEvent::EntryPointCheckRequested {
+            entry_points: entry_points.clone(),
+        });
+        let unsaved: std::collections::HashSet<&str> = entry_points
+            .iter()
+            .filter(|(attr, _)| self.unsaved_attributes.contains(attr))
+            .map(|(_, drv_path)| drv_path.as_str())
+            .collect();
+        Ok(entry_points
+            .iter()
+            .map(|(_, drv_path)| drv_path)
+            .filter(|drv_path| !unsaved.contains(drv_path.as_str()))
+            .cloned()
+            .collect())
+    }
+
     async fn query_known_derivations(&self, drv_paths: Vec<String>) -> Result<Vec<String>> {
+        self.asked_paths_by_derivation_query
+            .lock()
+            .push(drv_paths.clone());
         let in_flight = self.known_queries_in_flight.fetch_add(1, Ordering::SeqCst) + 1;
         self.peak_known_queries_in_flight
             .fetch_max(in_flight, Ordering::SeqCst);
-        if let Some(delay) = self.known_query_delay {
+        let own_delay = drv_paths
+            .iter()
+            .filter_map(|path| self.question_delay_by_path.get(path).copied())
+            .max();
+        if let Some(delay) = own_delay.or(self.known_query_delay) {
             tokio::time::sleep(delay).await;
         }
         self.known_queries_in_flight.fetch_sub(1, Ordering::SeqCst);

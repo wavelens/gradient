@@ -64,10 +64,17 @@ pub struct RecordBatch {
     pub evaluation: EvaluationId,
     pub task: Option<TaskId>,
     pub derivations: Vec<EvaluationBatchDerivation>,
+    pub entry_points: Vec<DiscoveredDerivation>,
     pub warnings: Vec<String>,
     pub errors: Vec<String>,
     pub continuation: Option<ExecJobId>,
     pub inline_drv_nar_commits: Vec<NarCommit>,
+}
+
+impl RecordBatch {
+    pub(crate) fn row_count(&self) -> usize {
+        self.derivations.len() + self.entry_points.len()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -1,0 +1,534 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Wavelens GmbH <info@wavelens.io>
+ *
+ * SPDX-License-Identifier: AGPL-3.0-only
+ */
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+use gradient_entity::build::BuildStatus::{Building, Completed, FailedPermanent};
+use gradient_entity::evaluation::EvaluationStatus;
+use gradient_entity::ids::{DerivationId, EvaluationId};
+use gradient_fixtures::shape::{Shape, shape};
+use gradient_types::exec::{ExecSpec, exec_image_attr};
+use gradient_wire::types::{BuildFailureKind, DerivationOutput, DiscoveredDerivation, License};
+use serde_json::Value;
+
+use super::{
+    A, A_OUT, B, B_OUT, C, C_OUT, Case, D, D_OUT, F, F_OUT, G, G_OUT, H, I, I_OUT, M, M_OUT, drv,
+    nar, with_attr, with_output,
+};
+use crate::test_ctx::{Batch, BatchReport};
+
+fn already_stored(record: &DiscoveredDerivation) -> DiscoveredDerivation {
+    DiscoveredDerivation {
+        attr: record.attr.clone(),
+        drv_path: record.drv_path.clone(),
+        licenses: record.licenses.clone(),
+        exec: record.exec.clone(),
+        already_stored: true,
+        ..Default::default()
+    }
+}
+
+async fn report(
+    case: &Case,
+    evaluation: EvaluationId,
+    full: Vec<DiscoveredDerivation>,
+    entry_points: Vec<DiscoveredDerivation>,
+) -> BatchReport {
+    let batch = Batch {
+        entry_points,
+        ..case.tasked(evaluation, full).await
+    };
+    case.walk(batch).await
+}
+
+fn building_root() -> DiscoveredDerivation {
+    with_attr(with_output(drv(A, &[B]), A_OUT), "pkg.building")
+}
+
+fn stored_root() -> DiscoveredDerivation {
+    DiscoveredDerivation {
+        licenses: vec![
+            License::Spdx { id: "MIT".into() },
+            License::Name { name: "own".into() },
+        ],
+        ..with_attr(with_output(drv(C, &[]), C_OUT), "pkg.stored")
+    }
+}
+
+fn failed_root() -> DiscoveredDerivation {
+    with_attr(with_output(drv(D, &[F]), D_OUT), "pkg.failed")
+}
+
+fn root_missing_upstream() -> DiscoveredDerivation {
+    with_attr(with_output(drv(G, &[]), G_OUT), "pkg.missing-upstream")
+}
+
+fn root_with_output_path_known_after_build() -> DiscoveredDerivation {
+    let mut root = with_attr(drv(H, &[A]), "pkg.path-after-build");
+    root.outputs.push(DerivationOutput {
+        name: "out".into(),
+        path: String::new(),
+    });
+    root
+}
+
+fn root_with_import() -> DiscoveredDerivation {
+    with_attr(with_output(drv(I, &[A, C]), I_OUT), "pkg.shares-inputs")
+}
+
+fn new_root() -> DiscoveredDerivation {
+    with_attr(with_output(drv(M, &[A, C]), M_OUT), "pkg.new")
+}
+
+fn roots() -> Vec<DiscoveredDerivation> {
+    vec![
+        building_root(),
+        stored_root(),
+        failed_root(),
+        root_missing_upstream(),
+        root_with_output_path_known_after_build(),
+        root_with_import(),
+    ]
+}
+
+fn inputs() -> Vec<DiscoveredDerivation> {
+    vec![
+        with_output(drv(B, &[]), B_OUT),
+        with_output(drv(F, &[]), F_OUT),
+    ]
+}
+
+fn two_evaluations(earlier: EvaluationId, later: EvaluationId) -> Shape {
+    shape()
+        .evaluation(earlier)
+        .with_http_upstream()
+        .evaluation(later)
+        .same_task_as(earlier)
+        .branch("later")
+}
+
+async fn case_with_recorded_roots(earlier: EvaluationId, later: EvaluationId) -> Case {
+    let case = Case::start(two_evaluations(earlier, later)).await;
+    let everything = roots().into_iter().chain(inputs()).collect();
+    case.walk(case.tasked(earlier, everything).await).await;
+    case.upstream_probed(&[A, B, C, D, F, G, H, I]).await;
+    case.commit_nar(nar(C_OUT, "c")).await;
+    case.mark_building_and_complete(C).await;
+    case.override_sb(B, |build| build.status = Building).await;
+    case.build_failed(F, BuildFailureKind::Permanent, &[]).await;
+    case.sql(&format!(
+        "UPDATE evaluation SET created_at = now() + interval '1 hour' WHERE id = '{later}'"
+    ))
+    .await;
+    case.probe_requests();
+    case
+}
+
+fn without_ids_and_times(value: &mut Value, labels: &HashMap<String, String>) {
+    match value {
+        Value::Object(columns) => {
+            for (name, column) in columns.iter_mut() {
+                if (name == "at" || name.ends_with("_at") || (name == "id" && column.is_number()))
+                    && !column.is_null()
+                {
+                    *column = Value::from("set");
+                } else {
+                    without_ids_and_times(column, labels);
+                }
+            }
+        }
+        Value::Array(items) => items
+            .iter_mut()
+            .for_each(|item| without_ids_and_times(item, labels)),
+        Value::String(text) if uuid::Uuid::parse_str(text).is_ok() => {
+            *text = labels
+                .get(text)
+                .cloned()
+                .unwrap_or_else(|| "another id".into());
+        }
+        _ => {}
+    }
+}
+
+async fn every_row(case: &Case, evaluations: [EvaluationId; 2]) -> BTreeMap<String, Vec<String>> {
+    let mut labels: HashMap<String, String> = case
+        .db
+        .texts("SELECT id::text || ' ' || hash FROM derivation")
+        .await
+        .iter()
+        .filter_map(|row| row.split_once(' '))
+        .map(|(id, hash)| (id.to_owned(), format!("derivation {hash}")))
+        .collect();
+    let [earlier, later] = evaluations.map(|id| id.to_string());
+    labels.insert(earlier, "earlier evaluation".into());
+    labels.insert(later, "later evaluation".into());
+
+    let tables = case
+        .db
+        .texts(
+            "SELECT table_name::text FROM information_schema.tables \
+             WHERE table_schema = current_schema() AND table_type = 'BASE TABLE'",
+        )
+        .await;
+    let mut rows = BTreeMap::new();
+    for table in tables {
+        let mut content: Vec<String> = case
+            .db
+            .texts(&format!("SELECT to_jsonb(t)::text FROM \"{table}\" t"))
+            .await
+            .iter()
+            .map(|row| {
+                let mut row = serde_json::from_str(row).expect("a row is JSON");
+                without_ids_and_times(&mut row, &labels);
+                row.to_string()
+            })
+            .collect();
+        content.sort_unstable();
+        rows.insert(table, content);
+    }
+    for own_name in [
+        "project",
+        "task",
+        "user",
+        "cache",
+        "cache_upstream",
+        "worker_registration",
+    ] {
+        rows.remove(own_name);
+    }
+    rows
+}
+
+async fn hashes_of(case: &Case, ids: impl IntoIterator<Item = DerivationId>) -> BTreeSet<String> {
+    let mut hashes = BTreeSet::new();
+    for id in ids {
+        let found = case
+            .db
+            .texts(&format!("SELECT hash FROM derivation WHERE id = '{id}'"))
+            .await;
+        hashes.extend(found);
+    }
+    hashes
+}
+
+struct Saved {
+    rows: BTreeMap<String, Vec<String>>,
+    walked: usize,
+    entry_points: BTreeSet<String>,
+    to_probe: BTreeSet<String>,
+    probe_requests: BTreeSet<String>,
+    derivations_in_memory: usize,
+}
+
+async fn save_roots(short: bool) -> Saved {
+    let (earlier, later) = (EvaluationId::now_v7(), EvaluationId::now_v7());
+    let case = case_with_recorded_roots(earlier, later).await;
+    let written = if short {
+        let known = roots().iter().map(already_stored).collect();
+        report(&case, later, vec![new_root()], known).await
+    } else {
+        let all = roots().into_iter().chain([new_root()]).collect();
+        report(&case, later, all, Vec::new()).await
+    };
+    let probe_requests = case.probe_requests();
+    let saved = Saved {
+        rows: every_row(&case, [earlier, later]).await,
+        walked: written.walked,
+        entry_points: hashes_of(&case, written.entry_points).await,
+        to_probe: hashes_of(&case, written.to_probe).await,
+        probe_requests: hashes_of(&case, probe_requests).await,
+        derivations_in_memory: case.ctx.memory.derivation_dependencies.len(),
+    };
+    case.zero_drift("the later evaluation").await;
+    case.finish().await;
+    saved
+}
+
+#[tokio::test]
+async fn known_entry_points_leave_the_same_rows_as_their_full_records() {
+    let full = save_roots(false).await;
+    let short = save_roots(true).await;
+
+    let differing: Vec<_> = full
+        .rows
+        .iter()
+        .filter(|(table, rows)| short.rows.get(*table) != Some(rows))
+        .map(|(table, rows)| (table, rows, short.rows.get(table)))
+        .collect();
+    assert!(differing.is_empty(), "{differing:#?}");
+    assert_eq!(short.rows.len(), full.rows.len());
+    assert_eq!(full.rows["entry_point"].len(), 6 + 7);
+    assert_eq!(short.walked, full.walked);
+    assert_eq!(short.entry_points, full.entry_points);
+    assert_eq!(short.entry_points.len(), 7);
+    assert_eq!(short.to_probe, full.to_probe);
+    assert!(!short.to_probe.is_empty(), "the later evaluation probes");
+    assert_eq!(short.probe_requests, full.probe_requests);
+    assert_eq!(short.derivations_in_memory, full.derivations_in_memory);
+}
+
+#[tokio::test]
+async fn the_recorded_roots_of_the_comparison_failed_are_being_built_and_are_stored() {
+    let (earlier, later) = (EvaluationId::now_v7(), EvaluationId::now_v7());
+    let case = case_with_recorded_roots(earlier, later).await;
+
+    assert_eq!(case.sb(C).await.status, Completed);
+    assert_eq!(case.sb(F).await.status, FailedPermanent);
+    assert_eq!(case.sb(B).await.status, Building);
+    assert!(case.sb(G).await.probed);
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn only_known_entry_points_in_a_batch_are_saved_with_builds_licenses_and_need() {
+    let (earlier, later) = (EvaluationId::now_v7(), EvaluationId::now_v7());
+    let case = case_with_recorded_roots(earlier, later).await;
+
+    let known = roots().iter().map(already_stored).collect();
+    let written = report(&case, later, Vec::new(), known).await;
+
+    assert_eq!((written.walked, written.entry_points.len()), (0, 6));
+    let stored = case.entry_point(later, "pkg.stored").await.unwrap();
+    let before = case.entry_point(earlier, "pkg.stored").await.unwrap();
+    assert_eq!(stored.licenses, before.licenses);
+    assert_eq!(stored.licenses.0.len(), 2);
+    for path in [A, B, C, D, F, G, H, I] {
+        assert!(case.job(later, path).await.is_some(), "build job of {path}");
+    }
+    case.zero_drift("the later evaluation").await;
+    case.finish().await;
+}
+
+async fn case_with_two_roots(earlier: EvaluationId, later: EvaluationId) -> Case {
+    let case = Case::start(two_evaluations(earlier, later)).await;
+    let derivations = vec![
+        building_root(),
+        with_output(drv(B, &[]), B_OUT),
+        stored_root(),
+    ];
+    case.walk(case.tasked(earlier, derivations).await).await;
+    case
+}
+
+async fn entry_point_names(case: &Case, evaluation: EvaluationId) -> Vec<String> {
+    let mut names: Vec<String> = case
+        .entry_points(evaluation)
+        .await
+        .into_iter()
+        .map(|point| point.eval)
+        .collect();
+    names.sort_unstable();
+    names
+}
+
+#[tokio::test]
+async fn an_entry_point_whose_derivation_is_gone_or_incomplete_is_left_out_without_a_failure() {
+    let losses = [
+        ("deleted", None),
+        (
+            "an input unrecorded",
+            Some("UPDATE derivation SET unrecorded_input_closure_count = 1"),
+        ),
+        (
+            "file retired",
+            Some("UPDATE derivation SET inputs_recorded = false"),
+        ),
+        (
+            "without a verified hash",
+            Some(
+                "UPDATE derivation SET serialized_derivation_hash_for_dependent_output_paths = NULL",
+            ),
+        ),
+    ];
+    for (loss, statement) in losses {
+        let (earlier, later) = (EvaluationId::now_v7(), EvaluationId::now_v7());
+        let case = case_with_two_roots(earlier, later).await;
+        let lost = match statement {
+            Some(statement) => {
+                case.sql(&format!(
+                    "{statement} WHERE hash = split_part('{C}', '-', 1)"
+                ))
+                .await;
+                stored_root()
+            }
+            None => with_attr(drv(D, &[]), "pkg.stored"),
+        };
+
+        let written = report(
+            &case,
+            later,
+            Vec::new(),
+            vec![already_stored(&lost), already_stored(&building_root())],
+        )
+        .await;
+
+        assert_eq!(written.entry_points.len(), 1, "{loss}");
+        assert_eq!(
+            entry_point_names(&case, later).await,
+            ["pkg.building"],
+            "{loss}"
+        );
+        assert!(case.job(later, C).await.is_none(), "{loss}");
+        assert_ne!(
+            case.evaluation_status(later).await,
+            EvaluationStatus::Failed,
+            "{loss}"
+        );
+        case.finish_with_drift().await;
+    }
+}
+
+#[tokio::test]
+async fn a_known_entry_point_with_another_name_in_its_path_is_left_out() {
+    let (earlier, later) = (EvaluationId::now_v7(), EvaluationId::now_v7());
+    let case = case_with_two_roots(earlier, later).await;
+    let (hash, _) = C.split_once('-').unwrap();
+    let mut renamed = already_stored(&stored_root());
+    renamed.drv_path = format!("{hash}-another.drv");
+
+    report(&case, later, Vec::new(), vec![renamed]).await;
+
+    assert!(case.entry_points(later).await.is_empty());
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn a_full_record_after_a_lost_entry_point_saves_it_once() {
+    let (earlier, later) = (EvaluationId::now_v7(), EvaluationId::now_v7());
+    let case = case_with_two_roots(earlier, later).await;
+    case.sql("DELETE FROM entry_point").await;
+    case.collect_evaluations(&[earlier]).await;
+
+    let short = vec![already_stored(&building_root())];
+    report(&case, later, Vec::new(), short).await;
+    for _ in 0..2 {
+        report(&case, later, vec![building_root()], Vec::new()).await;
+    }
+
+    assert_eq!(entry_point_names(&case, later).await, ["pkg.building"]);
+    case.finish_with_drift().await;
+}
+
+#[tokio::test]
+async fn a_path_counts_as_saved_only_with_every_attribute_asked_in_that_evaluation() {
+    let (earlier, later) = (EvaluationId::now_v7(), EvaluationId::now_v7());
+    let case = case_with_two_roots(earlier, later).await;
+    let asked = |pairs: &[(&str, &str)]| -> Vec<(String, String)> {
+        pairs
+            .iter()
+            .map(|(attr, path)| ((*attr).to_owned(), format!("/nix/store/{path}")))
+            .collect()
+    };
+    let saved = async |evaluation, pairs: &[(&str, &str)]| {
+        case.graph
+            .paths_with_all_saved_attributes(evaluation, asked(pairs))
+            .await
+            .unwrap()
+    };
+
+    assert_eq!(
+        saved(earlier, &[("pkg.building", A), ("pkg.stored", A)]).await,
+        Vec::<String>::new(),
+        "one attribute belongs to another derivation"
+    );
+    assert_eq!(
+        saved(
+            earlier,
+            &[("pkg.building", A), ("pkg.stored", C), ("pkg.failed", D)]
+        )
+        .await
+        .into_iter()
+        .collect::<BTreeSet<_>>(),
+        [A, C].map(|path| format!("/nix/store/{path}")).into()
+    );
+    assert!(saved(later, &[("pkg.building", A)]).await.is_empty());
+    assert!(saved(earlier, &[("pkg.building", "x")]).await.is_empty());
+    assert!(saved(earlier, &[]).await.is_empty());
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn many_known_entry_points_are_saved_with_as_many_statements_as_one() {
+    let count_statements = "
+        CREATE TABLE statement_on (source text);
+        CREATE FUNCTION note_statement() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN
+            INSERT INTO statement_on VALUES (TG_TABLE_NAME);
+            RETURN NULL;
+        END $$;
+        CREATE TRIGGER count_derivation AFTER INSERT ON derivation
+            FOR EACH STATEMENT EXECUTE FUNCTION note_statement();
+        CREATE TRIGGER count_output AFTER INSERT ON derivation_output
+            FOR EACH STATEMENT EXECUTE FUNCTION note_statement();
+        CREATE TRIGGER count_dependency AFTER INSERT ON derivation_dependency
+            FOR EACH STATEMENT EXECUTE FUNCTION note_statement();
+        CREATE TRIGGER count_job AFTER INSERT ON build_job
+            FOR EACH STATEMENT EXECUTE FUNCTION note_statement();
+        CREATE TRIGGER count_entry_point AFTER INSERT ON entry_point
+            FOR EACH STATEMENT EXECUTE FUNCTION note_statement();
+    ";
+    for known in [1, 6] {
+        let (earlier, later) = (EvaluationId::now_v7(), EvaluationId::now_v7());
+        let case = case_with_recorded_roots(earlier, later).await;
+        case.sql(count_statements).await;
+
+        let entry_points = roots().iter().take(known).map(already_stored).collect();
+        report(&case, later, Vec::new(), entry_points).await;
+
+        let mut statements = case.db.texts("SELECT source FROM statement_on").await;
+        statements.sort_unstable();
+        assert_eq!(
+            statements,
+            ["build_job", "build_job", "entry_point"],
+            "{known} known: the jobs of the batch, then those below them"
+        );
+        case.finish_with_drift().await;
+    }
+}
+
+#[tokio::test]
+async fn a_known_program_that_may_not_run_is_refused_like_its_full_record() {
+    let program = DiscoveredDerivation {
+        exec: Some(ExecSpec {
+            program: format!("/nix/store/{A_OUT}-a/bin/a"),
+            ..Default::default()
+        }),
+        ..building_root()
+    };
+    let image = with_attr(
+        with_output(drv(C, &[]), C_OUT),
+        &exec_image_attr("pkg.building"),
+    );
+    for allowed in [false, true] {
+        let mut outcomes = Vec::new();
+        for short in [false, true] {
+            let (earlier, later) = (EvaluationId::now_v7(), EvaluationId::now_v7());
+            let case = case_with_two_roots(earlier, later).await;
+            case.sql(&format!("UPDATE task SET exec_enabled = {allowed}"))
+                .await;
+            let both = vec![program.clone(), image.clone()];
+            let written = if short {
+                let known = both.iter().map(already_stored).collect();
+                report(&case, later, Vec::new(), known).await
+            } else {
+                report(&case, later, both, Vec::new()).await
+            };
+            let points: Vec<_> = case
+                .entry_points(later)
+                .await
+                .into_iter()
+                .map(|point| (point.eval, point.exec.map(|exec| exec.to_string())))
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            outcomes.push((points, case.errors(later).await, written.exec_entry_points));
+            case.finish_with_drift().await;
+        }
+        assert_eq!(outcomes[0], outcomes[1], "allowed: {allowed}");
+        assert_eq!(outcomes[1].0.len(), if allowed { 2 } else { 0 });
+        assert_eq!(outcomes[1].1.len(), usize::from(!allowed));
+    }
+}

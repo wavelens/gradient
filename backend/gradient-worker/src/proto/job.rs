@@ -19,8 +19,8 @@ use gradient_util::http_base_url::presigned_url_without_signature_credential_use
 use gradient_wire::messages::{
     BuildMetrics, BuildOutput, CachedPath, ClientMessage, CompressedNar, DiscoveredDerivation,
     EvalCachePullOutcome, EvalMessageLevel, EvalStatsReport, GitSshHostKeyObservation,
-    JOB_LIMITS_SINCE, JobPhase, JobUpdateKind, QueryMode, StepResult, TRANSFER_TIMEOUT,
-    WorkerReportAssignment,
+    JOB_LIMITS_SINCE, JobPhase, JobUpdateKind, QueryMode, SAVED_ENTRY_POINT_SHORT_FORM_SINCE,
+    StepResult, TRANSFER_TIMEOUT, WorkerReportAssignment,
 };
 use gradient_worker_client::correlation::{
     AssignmentHandle, CacheWaiters, ImportWaiters, InputWaiters, KnownDerivationWaiters,
@@ -862,6 +862,34 @@ impl JobReporter for JobUpdater {
             &self.writer,
             &self.known_derivation_waiters,
             drv_paths,
+            Vec::new(),
+        )
+        .await
+    }
+
+    fn server_supports_short_entry_points(&self) -> bool {
+        self.writer
+            .current_protocol_version()
+            .is_some_and(|version| version >= SAVED_ENTRY_POINT_SHORT_FORM_SINCE)
+    }
+
+    #[tracing::instrument(level = "debug", skip_all, fields(job_id = %self.job_id, entry_points = entry_points.len()))]
+    async fn wait_and_query_known_derivations(
+        &self,
+        entry_points: Vec<(String, String)>,
+    ) -> Result<Vec<String>> {
+        let mut guard = self.phase(JobPhase::KnownDerivationsWait);
+        guard.record(clamp_to_u32(entry_points.len()), 0);
+        self.assignment_id
+            .wait_for_all_results_acknowledged(&self.writer)
+            .await;
+        let (attributes, drv_paths) = entry_points.into_iter().unzip();
+        known_derivations_with_timeout(
+            &self.job_id,
+            &self.writer,
+            &self.known_derivation_waiters,
+            drv_paths,
+            attributes,
         )
         .await
     }
@@ -1428,6 +1456,56 @@ pub(crate) mod tests {
             CACHE_QUERY_WINDOW,
             "the window must fill"
         );
+        pump.abort();
+    }
+
+    #[tokio::test]
+    async fn a_path_split_over_two_questions_is_saved_only_if_both_answers_say_so() {
+        use gradient_wire::messages::ServerMessage;
+        let (conn, server_task, job_id) = server_then_client!("job-saved-entries", |sc| {
+            for _ in 0..2 {
+                let msg = sc.recv().await.unwrap();
+                let ClientMessage::QueryKnownDerivations {
+                    query_id,
+                    mut drv_paths,
+                    entry_point_attributes,
+                    ..
+                } = msg
+                else {
+                    panic!("expected QueryKnownDerivations, got {msg:?}");
+                };
+                assert_eq!(entry_point_attributes.len(), drv_paths.len());
+                if entry_point_attributes == ["unsaved"] {
+                    drv_paths.clear();
+                }
+                sc.send(ServerMessage::KnownDerivations {
+                    query_id,
+                    known: drv_paths,
+                })
+                .await
+                .unwrap();
+            }
+        });
+
+        let (updater, reader) = make_updater(job_id, conn);
+        assert!(updater.server_supports_short_entry_points());
+        let pump = pump_replies(
+            reader,
+            updater.cache_waiters.clone(),
+            updater.known_derivation_waiters.clone(),
+        );
+        let mut entry_points: Vec<(String, String)> = (0..CACHE_QUERY_MAX_PATHS)
+            .map(|i| (format!("saved-{i}"), format!("/nix/store/d-{i}.drv")))
+            .collect();
+        entry_points.push(("unsaved".into(), "/nix/store/d-0.drv".into()));
+        let saved = updater
+            .wait_and_query_known_derivations(entry_points)
+            .await
+            .unwrap();
+
+        assert_eq!(saved.len(), CACHE_QUERY_MAX_PATHS - 1);
+        assert!(!saved.contains(&"/nix/store/d-0.drv".to_owned()));
+        server_task.await.unwrap();
         pump.abort();
     }
 

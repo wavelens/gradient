@@ -767,6 +767,8 @@ pub struct DiscoveredDerivation {
     pub dependency_outputs: Vec<Vec<String>>,
     #[proto(75, default)]
     pub drv_bytes: Option<Vec<u8>>,
+    #[proto(80, default)]
+    pub already_stored: bool,
 }
 
 #[derive(Proto, SerdeSerialize, SerdeDeserialize, Debug, Clone, PartialEq, Eq)]

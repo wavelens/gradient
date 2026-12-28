@@ -261,6 +261,23 @@ impl Graph {
         Ok(known::prunable(&ctx.worker_db, drv_hashes).await?)
     }
 
+    #[tracing::instrument(level = "debug", skip_all, fields(%evaluation, paths = asked.len()))]
+    pub async fn paths_with_all_saved_attributes(
+        &self,
+        evaluation: gradient_types::EvaluationId,
+        asked: Vec<(String, String)>,
+    ) -> anyhow::Result<Vec<String>> {
+        #[cfg(feature = "stub")]
+        if self.stub {
+            return Ok(asked.into_iter().map(|(_, drv_path)| drv_path).collect());
+        }
+        let ctx = self
+            .ctx
+            .get()
+            .ok_or_else(|| anyhow::anyhow!("graph writer never started"))?;
+        Ok(known::get_paths_with_all_saved_attributes(&ctx.worker_db, evaluation, asked).await?)
+    }
+
     pub async fn upstream_hits(
         &self,
         hits: std::collections::HashMap<String, UpstreamHit>,

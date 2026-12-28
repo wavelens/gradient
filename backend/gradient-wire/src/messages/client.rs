@@ -180,6 +180,8 @@ pub enum ClientMessage {
         job_id: String,
         query_id: String,
         drv_paths: Vec<String>,
+        #[proto(80, default)]
+        entry_point_attributes: Vec<String>,
     },
 
     UploadRequest {

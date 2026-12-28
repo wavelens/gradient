@@ -48,6 +48,14 @@ pub trait JobReporter: Send + Sync {
     async fn query_upstream(&self, path: String) -> Result<Option<CachedPath>>;
 
     async fn query_known_derivations(&self, drv_paths: Vec<String>) -> Result<Vec<String>>;
+
+    fn server_supports_short_entry_points(&self) -> bool;
+
+    async fn wait_and_query_known_derivations(
+        &self,
+        entry_points: Vec<(String, String)>,
+    ) -> Result<Vec<String>>;
+
     async fn report_fetching(&mut self) -> Result<()>;
     async fn report_fetch_result(
         &mut self,

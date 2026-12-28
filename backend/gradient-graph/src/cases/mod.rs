@@ -19,6 +19,7 @@ mod realisation;
 mod retire;
 mod scenarios;
 mod sharing;
+mod short_entries;
 mod signing;
 mod substitution;
 mod transitions;

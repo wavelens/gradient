@@ -51,6 +51,7 @@ pub fn discovered_derivation(
         exec: None,
         dependency_outputs,
         drv_bytes: None,
+        already_stored: false,
     }
 }
 

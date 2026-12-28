@@ -3205,7 +3205,7 @@ async fn eval_result_of_a_job_held_for_reclaim_is_applied() {
     case.finish().await;
 }
 
-async fn evaluating_derivations_on(
+pub(super) async fn evaluating_derivations_on(
     case: &SchedulerCase,
     worker: &str,
     evaluation: EvaluationId,

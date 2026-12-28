@@ -745,7 +745,7 @@ impl ApplyJobEvent for SchedulerJobEvents {
                     },
             } if derivations
                 .iter()
-                .all(|derivation| derivation.drv_bytes.is_some()) =>
+                .all(|derivation| derivation.drv_bytes.is_some() || derivation.already_stored) =>
             {
                 let merged_derivation_count = derivations.len();
                 let (this, limit) = (self.clone(), Arc::clone(report_check_limit));
@@ -998,6 +998,7 @@ impl SchedulerJobEvents {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gradient_wire::types::DiscoveredDerivation;
     use tokio::sync::{Notify, mpsc::UnboundedSender};
 
     #[derive(Clone)]
@@ -1405,6 +1406,46 @@ mod tests {
         gate.notify_one();
         assert_eq!(applied_rx.recv().await, Some((5, 2)));
         events.finish().await;
+    }
+
+    #[tokio::test]
+    async fn a_result_with_already_stored_entry_points_is_checked_while_it_waits() {
+        let state = gradient_test_support::state::test_state(gradient_fixtures::mock::empty_db());
+        let scheduler = Arc::new(Scheduler::new(Arc::clone(&state)));
+        scheduler.spawn_core(None).await.unwrap();
+        let handler = SchedulerJobEvents {
+            scheduler,
+            peer_id: "w1".into(),
+            active: ActiveJobs::default(),
+        };
+        let short = DiscoveredDerivation {
+            already_stored: true,
+            ..Default::default()
+        };
+        let inline = DiscoveredDerivation {
+            drv_bytes: Some(Vec::new()),
+            ..Default::default()
+        };
+        let uploaded = DiscoveredDerivation::default();
+
+        for (derivations, checked) in [
+            (vec![short.clone(), inline.clone()], true),
+            (vec![short, inline, uploaded], false),
+        ] {
+            let event = JobEvent::Update {
+                job_id: "j".into(),
+                update: JobUpdateKind::EvalResult {
+                    derivations,
+                    warnings: vec![],
+                    errors: vec![],
+                },
+            };
+            let queued = handler.apply_queued_independent(event, &Arc::new(Semaphore::new(1)));
+            assert_eq!(
+                matches!(queued, JobEvent::ResultWithDerivationCheck { .. }),
+                checked
+            );
+        }
     }
 
     #[derive(Clone)]

@@ -445,7 +445,7 @@ async fn write_record_group(
         &mut st.committed_parts_report,
         budget,
     );
-    let rows = group.batch.derivations.len();
+    let rows = group.batch.row_count();
     let started = Instant::now();
     write_record_batch_group_in_own_transaction(st, group).await;
     st.row_budget = next_row_budget(st.row_budget, rows, started.elapsed());
@@ -570,7 +570,7 @@ fn take_record_group_within_budget(
     committed_parts_report: &mut Option<RecordReport>,
     budget: usize,
 ) -> RecordGroup {
-    if first.derivations.len() > budget {
+    if first.row_count() > budget {
         let part = take_first_derivations(&mut first, budget);
         queue.push_front(RecordWriteJob::EvaluationBatch(first, reply));
         return RecordGroup {
@@ -596,13 +596,14 @@ fn take_record_group_within_budget(
             index += 1;
             continue;
         }
-        if group.batch.derivations.len() + queued.derivations.len() > budget {
+        if group.batch.row_count() + queued.row_count() > budget {
             break;
         }
         let Some(RecordWriteJob::EvaluationBatch(joined, reply)) = queue.remove(index) else {
             break;
         };
         group.batch.derivations.extend(joined.derivations);
+        group.batch.entry_points.extend(joined.entry_points);
         group.batch.warnings.extend(joined.warnings);
         group.batch.errors.extend(joined.errors);
         group
@@ -616,8 +617,12 @@ fn take_record_group_within_budget(
 }
 
 fn take_first_derivations(batch: &mut RecordBatch, rows: usize) -> RecordBatch {
-    let rest = batch.derivations.split_off(rows);
+    let rest = batch
+        .derivations
+        .split_off(rows.min(batch.derivations.len()));
     let derivations = std::mem::replace(&mut batch.derivations, rest);
+    let rest = batch.entry_points.split_off(rows - derivations.len());
+    let entry_points = std::mem::replace(&mut batch.entry_points, rest);
     let taken_hashes: HashSet<String> = derivations
         .iter()
         .filter_map(|derivation| {
@@ -638,6 +643,7 @@ fn take_first_derivations(batch: &mut RecordBatch, rows: usize) -> RecordBatch {
         evaluation: batch.evaluation,
         task: batch.task,
         derivations,
+        entry_points,
         warnings: Vec::new(),
         errors: Vec::new(),
         continuation: batch.continuation,
@@ -697,6 +703,7 @@ mod tests {
             task,
             continuation,
             inline_drv_nar_commits: Vec::new(),
+            entry_points: Vec::new(),
             derivations: paths
                 .iter()
                 .map(|path| {
@@ -822,6 +829,49 @@ mod tests {
         assert_eq!(second.batch.evaluation, e2);
         assert_eq!(paths(&second.batch), vec!["c"]);
         assert_eq!(second.replies.len(), 1);
+    }
+
+    #[test]
+    fn known_entry_points_count_for_the_budget_and_follow_their_batch() {
+        let evaluation = gradient_types::EvaluationId::now_v7();
+        let with_entry_points = |full: &[&str], known: &[&str]| RecordBatch {
+            entry_points: known
+                .iter()
+                .map(|path| gradient_wire::types::DiscoveredDerivation {
+                    drv_path: (*path).to_owned(),
+                    ..Default::default()
+                })
+                .collect(),
+            ..batch(evaluation, None, None, full)
+        };
+        let batches = vec![
+            with_entry_points(&["a"], &["b", "c", "d"]),
+            with_entry_points(&[], &["e"]),
+            with_entry_points(&["f"], &["g"]),
+        ];
+
+        let groups = record_groups(batches, 3);
+
+        let grouped: Vec<_> = groups
+            .iter()
+            .map(|group| {
+                let known: Vec<_> = group
+                    .batch
+                    .entry_points
+                    .iter()
+                    .map(|d| d.drv_path.as_str())
+                    .collect();
+                (paths(&group.batch), known, group.replies.len())
+            })
+            .collect();
+        assert_eq!(
+            grouped,
+            vec![
+                (vec!["a"], vec!["b", "c"], 0),
+                (vec![], vec!["d", "e"], 2),
+                (vec!["f"], vec!["g"], 1),
+            ]
+        );
     }
 
     #[test]

@@ -2257,13 +2257,24 @@ impl RpcContext {
                 job_id,
                 query_id,
                 drv_paths,
+                entry_point_attributes,
             } => {
-                let drv_paths = filter_stored_paths_equal_to_client_paths(
-                    &derivation_store_paths_from_worker_before_mapping,
-                    drv_paths,
-                );
-                self.on_query_known_derivations(job_id, query_id, drv_paths, work_deadline)
-                    .await
+                if entry_point_attributes.is_empty() {
+                    let drv_paths = filter_stored_paths_equal_to_client_paths(
+                        &derivation_store_paths_from_worker_before_mapping,
+                        drv_paths,
+                    );
+                    self.on_query_known_derivations(job_id, query_id, drv_paths, work_deadline)
+                        .await
+                } else {
+                    let asked = if entry_point_attributes.len() == drv_paths.len() {
+                        entry_point_attributes.into_iter().zip(drv_paths).collect()
+                    } else {
+                        Vec::new()
+                    };
+                    self.on_query_evaluation_entry_points(job_id, query_id, asked, work_deadline)
+                        .await
+                }
             }
             _ => return,
         };
@@ -2381,6 +2392,35 @@ impl RpcContext {
             }
         };
         trace!(peer_id = %self.peer_id, %job_id, %query_id, known = known.len(), "KnownDerivations");
+        ServerMessage::KnownDerivations { query_id, known }
+    }
+
+    async fn on_query_evaluation_entry_points(
+        &self,
+        job_id: String,
+        query_id: String,
+        asked: Vec<(String, String)>,
+        work_deadline: tokio::time::Instant,
+    ) -> ServerMessage {
+        let lookup = async {
+            let job = self
+                .scheduler
+                .active_or_held_job(&job_id)
+                .await
+                .ok_or_else(|| anyhow::anyhow!("the job is not active"))?;
+            self.handles
+                .graph
+                .paths_with_all_saved_attributes(job.evaluation_id(), asked)
+                .await
+        };
+        let known = tokio::time::timeout_at(work_deadline, lookup)
+            .await
+            .map_err(anyhow::Error::from)
+            .flatten()
+            .unwrap_or_else(|error| {
+                warn!(peer_id = %self.peer_id, %job_id, %query_id, error = %error, "Failed to look up the saved entry points of the evaluation. The worker reports them again in full.");
+                Vec::new()
+            });
         ServerMessage::KnownDerivations { query_id, known }
     }
 
@@ -4229,6 +4269,81 @@ mod assignment_response_tests {
         };
         let cached: Vec<String> = cached.into_iter().map(|hit| hit.path).collect();
         assert_eq!(cached, vec![asked]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_path_is_answered_as_saved_entry_point_only_with_all_its_attributes() {
+        use super::fixture::{JOB, TestSession, decode, pending_eval};
+        use gradient_entity::evaluation::EvaluationStatus;
+
+        let [saved, unsaved] =
+            ["1", "2"].map(|digit| format!("/nix/store/{}-a.drv", digit.repeat(32)));
+        let evaluation = EvaluationId::now_v7();
+        let db = gradient_fixtures::shape::shape()
+            .evaluation(evaluation)
+            .evaluation_status(EvaluationStatus::EvaluatingDerivation)
+            .derivation(&saved)
+            .entry_point("saved")
+            .derivation(&unsaved)
+            .into_database()
+            .await;
+        let graph = gradient_graph::Graph::new();
+        let state = TestState::new()
+            .worker_db(db.connection())
+            .web_db(db.connection())
+            .cache_db(db.connection())
+            .graph(Arc::clone(&graph))
+            .build();
+        let (mut session, mut sent, _admitted) = TestSession::new(&state).await;
+        graph
+            .spawn(session.handles.db.clone(), None, None)
+            .await
+            .expect("graph writer");
+        let PendingJob::Eval(mut job) = pending_eval() else {
+            panic!("an evaluation job")
+        };
+        job.evaluation_id = evaluation;
+        session.active = ActiveJobs::from(HashMap::from([(
+            JOB.to_owned(),
+            ActiveJob {
+                assignment_id: DispatchedJobId::now_v7(),
+                pending: PendingJob::Eval(job),
+                cluster: None,
+                input_closure_set: Default::default(),
+                drv_probe_words: Vec::new(),
+                cache_full_refusal: false,
+            },
+        )]));
+        session.register_test_worker_with_job().await;
+        let (ctx, _uploads) = session.split();
+        let rpc = ctx.rpc();
+        let mut ask = async |drv_paths: &[&String], attributes: &[&str]| {
+            rpc.serve(ClientMessage::QueryKnownDerivations {
+                job_id: JOB.into(),
+                query_id: "q1".into(),
+                drv_paths: drv_paths.iter().map(ToString::to_string).collect(),
+                entry_point_attributes: attributes.iter().map(ToString::to_string).collect(),
+            });
+            let reply = tokio::time::timeout(Duration::from_secs(5), sent.recv())
+                .await
+                .expect("answered")
+                .expect("reply sent");
+            match decode(reply) {
+                ServerMessage::KnownDerivations { known, .. } => known,
+                other => panic!("unexpected {other:?}"),
+            }
+        };
+
+        assert_eq!(
+            ask(&[&saved, &unsaved], &["saved", "unsaved"]).await,
+            std::slice::from_ref(&saved)
+        );
+        assert!(ask(&[&saved, &saved], &["saved", "other"]).await.is_empty());
+        assert!(
+            ask(&[&saved, &saved], &["saved"]).await.is_empty(),
+            "an attribute is missing"
+        );
+        db.finish().await;
     }
 
     #[test]

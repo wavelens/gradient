@@ -23,10 +23,11 @@ use gradient_entity::evaluation::EvaluationStatus;
 use gradient_entity::evaluation_message::MessageLevel;
 use gradient_types::exec::{TaskExecSwitch, exec_image_attr, exec_refusal};
 use gradient_types::*;
-use gradient_wire::types::{DiscoveredDerivation, License, attr_eval_source};
+use gradient_wire::types::{DerivationOutput, DiscoveredDerivation, License, attr_eval_source};
 use sea_orm::{ActiveEnum, ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, Value};
 use tracing::{debug, error, warn};
 
+use crate::known::{CompleteDerivation, drv_hash_name, load_complete_derivations};
 use crate::messages::{EvaluationBatchDerivation, RecordBatch, RecordReport, UpstreamHit};
 
 gradient_db::sql! {
@@ -641,6 +642,60 @@ impl BatchWriter<'_> {
             .collect();
 
         Ok(Resolved { by_path, by_hash })
+    }
+
+    #[tracing::instrument(level = "debug", skip_all, fields(entry_points = entry_points.len()))]
+    async fn resolve_entry_points(
+        &self,
+        entry_points: &[DiscoveredDerivation],
+        ids: &mut HashMap<String, DerivationId>,
+    ) -> Result<Vec<DiscoveredDerivation>> {
+        let hashes: HashSet<String> = entry_points
+            .iter()
+            .filter_map(|d| drv_hash_name(&d.drv_path).map(|(hash, _)| hash))
+            .collect();
+        if hashes.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let complete: HashMap<(String, String), CompleteDerivation> =
+            load_complete_derivations(self.db(), hashes.into_iter().collect())
+                .await
+                .context("load the derivations of known entry points")?
+                .into_iter()
+                .map(|d| ((d.hash.clone(), d.name.clone()), d))
+                .collect();
+        let mut resolved = Vec::with_capacity(entry_points.len());
+        for entry_point in entry_points {
+            let Some(found) =
+                drv_hash_name(&entry_point.drv_path).and_then(|name| complete.get(&name))
+            else {
+                debug!(evaluation = %self.evaluation_id, drv = %entry_point.drv_path, "known entry point is not completely recorded any more");
+                continue;
+            };
+            ids.insert(entry_point.drv_path.clone(), DerivationId::new(found.id));
+            ids.extend(
+                found
+                    .dependencies
+                    .iter()
+                    .cloned()
+                    .zip(found.dependency_ids.iter().copied().map(DerivationId::new)),
+            );
+            resolved.push(DiscoveredDerivation {
+                outputs: found
+                    .outputs
+                    .iter()
+                    .map(|path| DerivationOutput {
+                        name: String::new(),
+                        path: path.clone(),
+                    })
+                    .collect(),
+                dependencies: found.dependencies.clone(),
+                ..entry_point.clone()
+            });
+        }
+
+        Ok(resolved)
     }
 
     /// Re-asserting the full declared set on every walk is the only repair for a lost edge.
@@ -1476,8 +1531,8 @@ pub(crate) async fn apply_batch(ctx: &DbContext, batch: &RecordBatch) -> Result<
         task: batch.task,
         ..Default::default()
     };
-    if !batch.derivations.is_empty() {
-        let derivations: Vec<DiscoveredDerivation> = batch
+    if batch.row_count() > 0 {
+        let mut derivations: Vec<DiscoveredDerivation> = batch
             .derivations
             .iter()
             .map(EvaluationBatchDerivation::to_discovered_derivation)
@@ -1490,9 +1545,16 @@ pub(crate) async fn apply_batch(ctx: &DbContext, batch: &RecordBatch) -> Result<
             .await?;
         writer.mark_imported(&derivations).await?;
         writer.insert_stubs(&derivations).await?;
-        let resolved = writer.resolve_ids(&derivations).await?;
+        let mut resolved = writer.resolve_ids(&derivations).await?;
+        let grew = writer
+            .insert_records(&derivations, &resolved.by_path)
+            .await?;
+        derivations.extend(
+            writer
+                .resolve_entry_points(&batch.entry_points, &mut resolved.by_path)
+                .await?,
+        );
         let ids = &resolved.by_path;
-        let grew = writer.insert_records(&derivations, ids).await?;
         writer.add_to_dependency_graph(&derivations, ids);
         writer
             .record_walk_completeness(&resolved, &newly_walked, &grew)
@@ -2045,12 +2107,6 @@ pub(crate) async fn fail_evaluation(ctx: &DbContext, evaluation: EvaluationId, m
     {
         error!(error = %e, %evaluation, "failed to fail the evaluation");
     }
-}
-
-fn drv_hash_name(drv_path: &str) -> Option<(String, String)> {
-    let sp = StorePath::parse_stored(drv_path).ok()?;
-    let name = sp.name().strip_suffix(".drv")?;
-    Some((sp.hash().to_owned(), name.to_owned()))
 }
 
 fn output_hash_name(path: &str) -> Option<(String, String)> {

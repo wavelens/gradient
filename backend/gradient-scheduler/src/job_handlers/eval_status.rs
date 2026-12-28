@@ -14,7 +14,7 @@ use gradient_db::status::{EvaluationFailure, update_evaluation_status_with_error
 use gradient_db::store_path_content_variant_trust::find_worker_credentials_for_project_job;
 use gradient_db::upload_reference_check::project_allowed_hashes;
 use gradient_entity::cached_path::join_sorted_deduplicated_references_with_spaces;
-use gradient_entity::evaluation::EvaluationStatus;
+use gradient_entity::evaluation::{EvaluationStatus, WalkMode};
 use gradient_storage::{
     ServerComputedNarAndCompressedFileHashesAndSizes, UploadedStorePathAndContentAddress,
     compress_nar_and_compute_hashes_and_sizes, file_hash_sri,
@@ -47,12 +47,14 @@ const MAX_CONCURRENT_DERIVATION_FILES: usize = 16;
 
 pub struct CheckedEvaluationReport {
     check_result: Result<(Vec<EvaluationBatchDerivation>, Vec<NarCommit>), String>,
+    entry_points: Vec<DiscoveredDerivation>,
     warnings: Vec<String>,
     errors: Vec<String>,
 }
 
 impl CheckedEvaluationReport {
     pub fn merge_later(&mut self, later: Self) {
+        self.entry_points.extend(later.entry_points);
         self.warnings.extend(later.warnings);
         self.errors.extend(later.errors);
         match (&mut self.check_result, later.check_result) {
@@ -421,6 +423,20 @@ impl Scheduler {
         else {
             return Ok(None);
         };
+        let (entry_points, derivations): (Vec<_>, Vec<_>) = derivations
+            .into_iter()
+            .partition(|derivation| derivation.already_stored);
+        let entry_points = entry_points
+            .into_iter()
+            .map(|reported| DiscoveredDerivation {
+                attr: reported.attr,
+                drv_path: reported.drv_path,
+                licenses: reported.licenses,
+                exec: reported.exec,
+                already_stored: true,
+                ..Default::default()
+            })
+            .collect();
         let check_result = match self.db.project_mapper(job.project_id).await {
             Ok(mapper) => self
                 .verify_and_store_evaluation_batch_derivations(
@@ -436,6 +452,7 @@ impl Scheduler {
         };
         Ok(Some(CheckedEvaluationReport {
             check_result,
+            entry_points,
             warnings,
             errors,
         }))
@@ -453,6 +470,7 @@ impl Scheduler {
         };
         let CheckedEvaluationReport {
             check_result,
+            entry_points,
             warnings,
             errors,
         } = checked;
@@ -549,6 +567,10 @@ impl Scheduler {
             });
         }
 
+        let entry_points = self
+            .retain_allowed_entry_points(&job, &mapper, entry_points)
+            .await;
+
         let report = match self
             .graph
             .record(RecordBatch {
@@ -559,6 +581,7 @@ impl Scheduler {
                 errors,
                 continuation: job.continuation,
                 inline_drv_nar_commits,
+                entry_points,
             })
             .await
         {
@@ -582,6 +605,46 @@ impl Scheduler {
         }
 
         Ok(())
+    }
+
+    async fn retain_allowed_entry_points(
+        &self,
+        job: &PendingEvalJob,
+        mapper: &StorePathMapper,
+        entry_points: Vec<DiscoveredDerivation>,
+    ) -> Vec<DiscoveredDerivation> {
+        if entry_points.is_empty() || job.walk_mode != WalkMode::Pruned {
+            return Vec::new();
+        }
+        let mut hash_and_entry_point: Vec<(String, DiscoveredDerivation)> = entry_points
+            .into_iter()
+            .filter_map(|entry_point| {
+                let path = StorePath::parse_stored(&entry_point.drv_path).ok()?;
+                let same_path_for_client = mapper.outbound(&path).full() == path.full();
+                same_path_for_client.then(|| (path.hash().to_owned(), entry_point))
+            })
+            .collect();
+        if self.db.config.trust.isolate_projects {
+            let hashes: HashSet<String> = hash_and_entry_point
+                .iter()
+                .map(|(hash, _)| hash.clone())
+                .collect();
+            let allowed = project_allowed_hashes(
+                &self.db.worker_db,
+                job.project_id,
+                hashes.into_iter().collect(),
+            )
+            .await
+            .unwrap_or_else(|error| {
+                warn!(project = %job.project_id, error = %error, "Failed to check which known entry points the project stored. The server left them out and the worker reports them again in full.");
+                HashSet::new()
+            });
+            hash_and_entry_point.retain(|(hash, _)| allowed.contains(hash));
+        }
+        hash_and_entry_point
+            .into_iter()
+            .map(|(_, entry_point)| entry_point)
+            .collect()
     }
 
     async fn verify_and_store_evaluation_batch_derivations(

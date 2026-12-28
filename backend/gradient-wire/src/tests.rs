@@ -1613,6 +1613,44 @@ fn drv_bytes_is_dropped_for_a_peer_before_job_limits() {
 }
 
 #[test]
+fn short_entry_point_fields_are_dropped_for_a_peer_before_version_80() {
+    use crate::codec::{from_bytes, to_bytes};
+    use crate::messages::ClientMessage;
+    use crate::messages::SAVED_ENTRY_POINT_SHORT_FORM_SINCE;
+    use crate::types::DiscoveredDerivation;
+
+    let derivation = DiscoveredDerivation {
+        attr: "packages.x86_64-linux.hello".into(),
+        drv_path: "/nix/store/a.drv".into(),
+        already_stored: true,
+        ..Default::default()
+    };
+    let question = ClientMessage::QueryKnownDerivations {
+        job_id: "eval:e".into(),
+        query_id: "q".into(),
+        drv_paths: vec![derivation.drv_path.clone()],
+        entry_point_attributes: vec![derivation.attr.clone()],
+    };
+    let received_at = |version| {
+        let already_stored =
+            from_bytes::<DiscoveredDerivation>(to_bytes(&derivation, version).unwrap(), version)
+                .unwrap()
+                .already_stored;
+        match from_bytes::<ClientMessage>(to_bytes(&question, version).unwrap(), version).unwrap() {
+            ClientMessage::QueryKnownDerivations {
+                entry_point_attributes,
+                ..
+            } => (already_stored, entry_point_attributes),
+            other => panic!("unexpected {other:?}"),
+        }
+    };
+
+    assert_eq!(SAVED_ENTRY_POINT_SHORT_FORM_SINCE, 80);
+    assert_eq!(received_at(79), (false, vec![]));
+    assert_eq!(received_at(80), (true, vec![derivation.attr.clone()]));
+}
+
+#[test]
 fn proto_versions_end_at_job_limits_since() {
     use crate::{JOB_LIMITS_SINCE, PROTO_VERSIONS};
 

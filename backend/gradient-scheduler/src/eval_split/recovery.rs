@@ -70,6 +70,7 @@ impl Scheduler {
             evaluation,
             task,
             derivations: Vec::new(),
+            entry_points: Vec::new(),
             warnings: Vec::new(),
             errors: failed.iter().map(shard_error).collect(),
             continuation: None,

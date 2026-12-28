@@ -633,6 +633,7 @@ pub(super) async fn walk_and_publish(
 struct FoundAttrs {
     attrs: usize,
     roots: Vec<Root>,
+    reported_roots: Vec<Root>,
     failed: Vec<AttrError>,
 }
 
@@ -699,7 +700,7 @@ impl FoundAttrs {
     }
 }
 
-type KnownAnswer = (Vec<String>, HashSet<String>);
+type KnownAnswer = (Vec<Queued>, HashSet<String>);
 
 async fn sleep_until_batch_send_time(send_time: Option<tokio::time::Instant>) {
     match send_time {
@@ -710,7 +711,9 @@ async fn sleep_until_batch_send_time(send_time: Option<tokio::time::Instant>) {
 
 struct ClosureWalker<'a> {
     imports: Imports<'a>,
-    known_queries: FuturesOrdered<BoxFuture<'a, KnownAnswer>>,
+    known_queries: FuturesUnordered<BoxFuture<'a, KnownAnswer>>,
+    unqueried_roots: VecDeque<Root>,
+    reported_roots: Vec<Root>,
     derivation_records_waiting_for_inputs: DerivationRecordsWaitingForInputs,
     visited: HashSet<String>,
     rooted: HashSet<String>,
@@ -732,7 +735,9 @@ impl<'a> ClosureWalker<'a> {
             chunk_bytes,
             concurrent_paths: Vec::new(),
             imports,
-            known_queries: FuturesOrdered::new(),
+            known_queries: FuturesUnordered::new(),
+            unqueried_roots: VecDeque::new(),
+            reported_roots: Vec::new(),
             derivation_records_waiting_for_inputs:
                 DerivationRecordsWaitingForInputs::with_eval_result_byte_limit(chunk_bytes),
             visited: HashSet::new(),
@@ -745,26 +750,45 @@ impl<'a> ClosureWalker<'a> {
         }
     }
 
-    fn add_root(&mut self, root: Root) {
+    fn register_root(&mut self, root: &Root) {
         self.rooted.insert(root.drv_path.clone());
         self.visited.insert(root.drv_path.clone());
+    }
+
+    fn add_root(&mut self, root: Root) {
+        self.register_root(&root);
         self.pending.push_front(Queued::Root(Box::new(root)));
     }
 
-    async fn next_attr_while_sending_aged_batches(
+    fn queue_root_check(&mut self, root: Root) {
+        self.register_root(&root);
+        self.unqueried_roots.push_back(root);
+    }
+
+    async fn wait_for_next_attribute(
         &mut self,
         attrs: &mut mpsc::UnboundedReceiver<ResolvedDerivation>,
     ) -> Result<Option<ResolvedDerivation>> {
         loop {
+            if let Ok(attr) = attrs.try_recv() {
+                return Ok(Some(attr));
+            }
+            self.ask_next_wave();
+            if !self.pending.is_empty() {
+                return Ok(None);
+            }
             let send_time = self
                 .derivation_records_waiting_for_inputs
                 .send_time_of_batch_being_filled();
             tokio::select! {
                 attr = attrs.recv() => return Ok(attr),
-                () = sleep_until_batch_send_time(send_time) => {
-                    self.send_pending_paths_and_report_batches_to_publisher().await?;
+                Some(answer) = self.known_queries.next(), if !self.known_queries.is_empty() => {
+                    self.enqueue_unknown(answer);
                 }
+                () = sleep_until_batch_send_time(send_time) => {}
             }
+            self.send_pending_paths_and_report_batches_to_publisher()
+                .await?;
         }
     }
 
@@ -775,19 +799,18 @@ impl<'a> ClosureWalker<'a> {
     ) -> Result<(FoundAttrs, Vec<DiscoveredDerivation>)> {
         let mut found = FoundAttrs::default();
         loop {
-            let next = if self.has_work_left() {
-                attrs.try_recv().ok()
-            } else {
-                self.next_attr_while_sending_aged_batches(attrs).await?
-            };
-            match next {
+            match self.wait_for_next_attribute(attrs).await? {
                 Some(attr) => {
                     for root in found.take(attr) {
                         self.imports
                             .drv_reader
                             .keep_derivation_file(&root.drv_path)
                             .await;
-                        self.add_root(root);
+                        if self.imports.reporter.server_supports_short_entry_points() {
+                            self.queue_root_check(root);
+                        } else {
+                            self.add_root(root);
+                        }
                     }
                 }
                 None if !self.has_work_left() => break,
@@ -799,11 +822,14 @@ impl<'a> ClosureWalker<'a> {
         let rest = self
             .finish_walk_upload_remaining_paths_send_all_remaining_report_batches_except_last_and_return_last()
             .await?;
+        found.reported_roots = self.reported_roots;
         Ok((found, rest))
     }
 
     fn has_work_left(&self) -> bool {
-        !self.pending.is_empty() || !self.known_queries.is_empty()
+        !self.pending.is_empty()
+            || !self.known_queries.is_empty()
+            || !self.unqueried_roots.is_empty()
     }
 
     async fn advance_walk(&mut self, abort: &super::AbortSignal) -> Result<()> {
@@ -913,7 +939,7 @@ impl<'a> ClosureWalker<'a> {
         let parsed_drvs = self.parse_while_asking(&wave).await?;
         let produced = produced_drvs(&self.imports, &parsed_drvs).await?;
         let new_deps = self.unvisited_inputs(&parsed_drvs, &produced);
-        self.ask_known(new_deps);
+        self.ask_known(new_deps.into_iter().map(Queued::Dependency).collect());
         self.record_wave(wave, parsed_drvs, produced).await?;
         self.send_pending_paths_and_report_batches_to_publisher()
             .await
@@ -955,14 +981,28 @@ impl<'a> ClosureWalker<'a> {
         new_deps
     }
 
-    fn ask_known(&mut self, deps: Vec<String>) {
+    fn ask_next_wave(&mut self) {
+        while !self.unqueried_roots.is_empty() && self.known_queries.len() < KNOWN_QUERIES_IN_FLIGHT
+        {
+            let count = self.unqueried_roots.len().min(DRV_READ_CONCURRENCY);
+            let roots = self
+                .unqueried_roots
+                .drain(..count)
+                .map(|root| Queued::Root(Box::new(root)))
+                .collect();
+            self.ask_known(roots);
+        }
+    }
+
+    fn ask_known(&mut self, asked: Vec<Queued>) {
+        if asked.is_empty() {
+            return;
+        }
         let reporter = self.imports.reporter;
-        self.known_queries.push_back(Box::pin(async move {
-            if deps.is_empty() {
-                return (deps, HashSet::new());
-            }
+        self.known_queries.push(Box::pin(async move {
+            let paths = asked.iter().map(|q| q.drv_path().to_owned()).collect();
             let known: HashSet<String> = reporter
-                .query_known_derivations(deps.clone())
+                .query_known_derivations(paths)
                 .await
                 .unwrap_or_else(|e| {
                     warn!(error = %e, "query_known_derivations failed; treating all as unknown");
@@ -970,20 +1010,37 @@ impl<'a> ClosureWalker<'a> {
                 })
                 .into_iter()
                 .collect();
-            (deps, known)
+            (asked, known)
         }));
+    }
+
+    fn send_already_stored_record(&mut self, root: Root) {
+        self.derivation_records_waiting_for_inputs
+            .add_derivation_record_or_hold_until_inputs_reported(DiscoveredDerivation {
+                attr: root.attr.clone(),
+                drv_path: root.drv_path.clone(),
+                licenses: root.licenses.clone(),
+                exec: root.exec.clone(),
+                already_stored: true,
+                ..Default::default()
+            });
+        self.reported_roots.push(root);
     }
 
     fn enqueue_unknown(&mut self, (asked, known): KnownAnswer) {
         if !known.is_empty() {
             debug!(pruned = known.len(), "closure walk: pruning known subtrees");
         }
-        self.pending.extend(
-            asked
-                .into_iter()
-                .filter(|dep| !known.contains(dep))
-                .map(Queued::Dependency),
-        );
+        for queued in asked {
+            match queued {
+                Queued::Root(root) if known.contains(&root.drv_path) => {
+                    self.send_already_stored_record(*root);
+                }
+                Queued::Root(_) => self.pending.push_front(queued),
+                Queued::Dependency(ref path) if known.contains(path) => {}
+                Queued::Dependency(_) => self.pending.push_back(queued),
+            }
+        }
         self.derivation_records_waiting_for_inputs
             .mark_derivation_paths_as_stored(known);
     }
@@ -1191,7 +1248,50 @@ pub async fn evaluate_derivations_with(
 
     let failed = listed.errors.iter().chain(&streamed.found.failed);
     check_own_corrupt_cache_error(resolver, job, local_flake_path, failed).await?;
-    finish_evaluation(updater, listed, streamed.found, streamed.rest).await
+    let mut found = streamed.found;
+    let reported_roots = std::mem::take(&mut found.reported_roots);
+    let outcome = finish_evaluation(updater, listed, found, streamed.rest).await?;
+    report_missing_short_entries(&*updater, drv_reader, reported_roots, abort).await?;
+    Ok(outcome)
+}
+
+async fn report_missing_short_entries(
+    reporter: &dyn JobReporter,
+    drv_reader: &dyn DrvReader,
+    reported_roots: Vec<Root>,
+    abort: &super::AbortSignal,
+) -> Result<()> {
+    if reported_roots.is_empty() {
+        return Ok(());
+    }
+    let mut abort = abort.clone();
+    let asked = reported_roots
+        .iter()
+        .map(|root| (root.attr.clone(), root.drv_path.clone()))
+        .collect();
+    let saved: HashSet<String> = unless_aborted(&mut abort, async {
+        Ok(reporter.wait_and_query_known_derivations(asked).await)
+    })
+    .await?
+    .unwrap_or_else(|error| {
+        warn!(error = %error, "The server did not say which short entry points it saved. The worker reports all of them in full.");
+        Vec::new()
+    })
+    .into_iter()
+    .collect();
+    let missing: Vec<Root> = reported_roots
+        .into_iter()
+        .filter(|root| !saved.contains(&root.drv_path))
+        .collect();
+    if missing.is_empty() {
+        return Ok(());
+    }
+    info!(
+        count = missing.len(),
+        "The server did not save some entry points from their short report. The worker reports them in full."
+    );
+    let imports = Imports::new(reporter, drv_reader, abort.clone());
+    walk_and_publish(&imports, missing, &mut abort).await
 }
 
 async fn check_own_corrupt_cache_error(
@@ -1279,6 +1379,8 @@ pub(super) async fn evaluate_shard_with(
     failed.extend(streamed.found.failed);
     check_own_corrupt_cache_error(resolver, job, local_flake_path, &failed).await?;
     report_rest(updater, failed, warnings, streamed.rest).await?;
+    let reported_roots = streamed.found.reported_roots;
+    report_missing_short_entries(&*updater, drv_reader, reported_roots, abort).await?;
 
     Ok(ShardOutcome {
         deferred,
@@ -1433,6 +1535,8 @@ async fn report_rest(
 
 #[cfg(test)]
 mod tests {
+    mod short_entries;
+
     use super::*;
     use crate::executor::eval_derivation_report_batches::{
         DEFAULT_MAX_BATCH_BYTES, EVAL_RESULT_BATCH_MAX_AGE, discovered_derivation_encoded_size,
