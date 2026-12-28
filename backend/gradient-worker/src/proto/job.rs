@@ -49,7 +49,7 @@ use gradient_wire::types::{
 #[cfg(feature = "exec")]
 use gradient_wire::types::{EXEC_METRICS_SINCE, ExecMetrics};
 use gradient_worker_client::connection::reconnecting::ReconnectingWriter;
-use gradient_worker_client::nar_recv::{NarPayload, NarReceiver, NarUnavailable};
+use gradient_worker_client::nar_recv::{NarPayload, NarReceiver, NarUnavailable, PendingNar};
 use gradient_worker_client::upload::UploadClient;
 
 pub struct JobUpdater {
@@ -607,9 +607,6 @@ impl JobUpdater {
         };
 
         if !requested {
-            self.nar_recv
-                .discard_partial(&self.job_id, store_path)
-                .await;
             tally.count_transfer(body.byte_len().await);
         }
         Ok(Some(body))
@@ -617,36 +614,34 @@ impl JobUpdater {
 
     async fn request_nar(&self, store_path: &str, tally: Tally) -> Result<Option<NarPayload>> {
         let _permit = self.nar_recv.acquire_permit().await?;
+        let mut pending = self.nar_recv.begin_download(&self.job_id, store_path);
         loop {
             let session = self.writer.attached().await;
-            let pending = self.nar_recv.register(&self.job_id, store_path);
-            if self
-                .writer
-                .send_now(self.nar_request(store_path).await)
-                .await
-                .is_ok()
-            {
+            let delivery = async {
+                self.nar_recv.register(&mut pending, session).await;
+                let request = self.nar_request(&pending).await;
+                self.writer.send_now(request).await.ok()?;
+                pending.mark_request_sent();
                 let received = pending.received();
-                let delivery = count_delivery(
-                    tally.clone(),
-                    received,
-                    self.nar_recv.await_pending(pending),
-                );
-                tokio::select! {
-                    delivered = delivery => return match delivered {
-                        Ok(body) => Ok(Some(body)),
-                        Err(e) if e.is::<NarUnavailable>() => Ok(None),
-                        Err(e) => Err(e),
-                    },
-                    () = self.writer.lost(session) => {}
-                }
+                let delivered = self.nar_recv.await_pending(&mut pending);
+                Some(count_delivery(tally.clone(), received, delivered).await)
+            };
+            let delivered = tokio::select! {
+                delivered = delivery => delivered,
+                () = self.writer.lost(session) => None,
+            };
+            match delivered {
+                Some(Ok(body)) => return Ok(Some(body)),
+                Some(Err(e)) if e.is::<NarUnavailable>() => return Ok(None),
+                Some(Err(e)) => return Err(e),
+                None => pending.interrupt().await,
             }
-            self.nar_recv.interrupt(&self.job_id, store_path).await;
         }
     }
 
-    async fn nar_request(&self, store_path: &str) -> ClientMessage {
-        match self.nar_recv.resumable(&self.job_id, store_path).await {
+    async fn nar_request(&self, pending: &PendingNar) -> ClientMessage {
+        let store_path = pending.store_path();
+        match pending.resumable().await {
             (received_bytes, Some(stream_token)) if received_bytes > 0 => {
                 ClientMessage::NarRequestResume {
                     job_id: self.job_id.clone(),

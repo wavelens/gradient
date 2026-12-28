@@ -150,7 +150,6 @@ pub(super) struct PrefetchRun<'a> {
     lookup_running: bool,
     waiting_downloads_by_transport: [TransportWaitingDownloads; 3],
     archive_byte_permits: Arc<Semaphore>,
-    requested_paths: Vec<String>,
     running_downloads: PhaseSpan,
     running_import_span: PhaseSpan,
     running: FuturesUnordered<BoxFuture<'a, Result<StepResult>>>,
@@ -189,7 +188,6 @@ impl<'a> PrefetchRun<'a> {
                 ),
             ],
             archive_byte_permits: Arc::new(Semaphore::new(DOWNLOADED_ARCHIVE_BYTES_LIMIT)),
-            requested_paths: Vec::new(),
             running_downloads: PhaseSpan::new(&updater.timeline, JobPhase::NarFetch),
             running_import_span: PhaseSpan::new(&updater.timeline, JobPhase::NarImport),
             running: FuturesUnordered::new(),
@@ -204,10 +202,7 @@ impl<'a> PrefetchRun<'a> {
     ) -> Result<(Prefetched, HashSet<String>)> {
         self.tally = progress.tally();
         self.apply_input(input, progress);
-        if let Err(e) = self.run_import_steps(progress).await {
-            self.abort_failed_run().await;
-            return Err(e);
-        }
+        self.run_import_steps(progress).await?;
 
         if !self.unimported_store_paths.is_empty() {
             warn!(
@@ -247,15 +242,6 @@ impl<'a> PrefetchRun<'a> {
             return Err(anyhow::Error::new(MissingInputs(missing_paths)));
         }
         Ok(())
-    }
-
-    async fn abort_failed_run(mut self) {
-        self.running.clear();
-        let (nar_recv, job_id) = (&self.updater.nar_recv, &self.updater.job_id);
-        for path in &self.requested_paths {
-            nar_recv.interrupt(job_id, path).await;
-            nar_recv.discard_partial(job_id, path).await;
-        }
     }
 
     fn apply_input(&mut self, input: RunInput<'a>, progress: &mut Progress<impl ProgressSink>) {
@@ -495,10 +481,6 @@ impl<'a> PrefetchRun<'a> {
     fn start_download(&mut self, transport: DownloadTransport, downloads: Vec<QueuedDownload>) {
         self.waiting_downloads_by_transport[transport as usize].running += 1;
         self.running_downloads.begin_step();
-        if transport == DownloadTransport::WebSocket {
-            self.requested_paths
-                .extend(downloads.iter().map(|download| download.entry.path.clone()));
-        }
         let (updater, tally) = (self.updater, self.tally.clone());
         self.running.push(Box::pin(async move {
             let transfer = DOWNLOAD.start_transfer();
@@ -844,6 +826,7 @@ mod tests {
 
     use gradient_util::sync::Mutex;
     use gradient_wire::JOB_LIMITS_SINCE;
+    use gradient_wire::messages::ServerMessage;
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     use tokio::net::{TcpListener, TcpStream};
     use tokio::sync::watch;
@@ -1169,10 +1152,127 @@ mod tests {
         let failed = fetch.await.unwrap_err();
 
         assert!(format!("{failed:#}").contains("403"), "{failed:#}");
-        assert_eq!(
-            fixture.list_downloaded_archive_files(),
-            Vec::<String>::new()
-        );
+        wait_for_condition("no downloaded file is left over", || {
+            fixture.list_downloaded_archive_files().is_empty()
+        })
+        .await;
+    }
+
+    async fn send_archive_chunk(
+        fixture: &PrefetchTestFixture,
+        (entry, nar): &(CachedPath, Vec<u8>),
+        part: std::ops::Range<usize>,
+    ) {
+        let push = ServerMessage::NarPush {
+            job_id: fixture.updater.job_id.clone(),
+            store_path: entry.path.clone(),
+            data: nar[part.clone()].to_vec().into(),
+            offset: part.start as u64,
+            is_final: part.end == nar.len(),
+        };
+        assert!(fixture.updater.nar_recv.absorb(push).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_failed_fetch_does_not_stop_another_fetch_of_the_same_path() {
+        let server = ArchiveServer::start().await;
+        let (shared, refused) = (store_path('1', "shared"), store_path('2', "refused"));
+        let shared_nar = make_nar_with_cache_metadata(&shared, SMALL);
+        let (refused_entry, _) = make_nar_with_cache_metadata(&refused, SMALL);
+        let refused_entry = server.serve_archive(403, refused_entry, b"denied".to_vec());
+        let fixture = start(ONLY_SINGLE_NARS, vec![shared_nar.clone()]).await;
+        fixture
+            .server
+            .paths_with_truncated_archive
+            .lock()
+            .insert(shared.clone());
+
+        let mut finishing = Box::pin(fetch_missing_paths(
+            &fixture.store,
+            vec![shared_nar.0.clone()],
+            &fixture.updater,
+        ));
+        drive_until(
+            &mut finishing,
+            wait_for_condition("half of the shared archive is on disk", || {
+                !fixture.list_downloaded_archive_files().is_empty()
+            }),
+        )
+        .await;
+        let failed = drive_until(
+            &mut finishing,
+            fetch_missing_paths(
+                &fixture.store,
+                vec![shared_nar.0.clone(), refused_entry],
+                &fixture.updater,
+            ),
+        )
+        .await
+        .unwrap_err();
+        assert!(format!("{failed:#}").contains("403"), "{failed:#}");
+
+        let half = shared_nar.1.len() / 2;
+        send_archive_chunk(&fixture, &shared_nar, half..shared_nar.1.len()).await;
+        assert_eq!(finishing.await.unwrap().paths, 1);
+        assert!(fixture.fake_daemon_holds_store_path_as_valid(&shared));
+    }
+
+    #[tokio::test]
+    async fn a_waiting_fetch_requests_its_own_path_after_another_fetch_fails_or_drops() {
+        for fails in [true, false] {
+            let server = ArchiveServer::start().await;
+            let (shared, refused) = (store_path('1', "shared"), store_path('2', "refused"));
+            let shared_nar = make_nar_with_cache_metadata(&shared, SMALL);
+            let (refused_entry, _) = make_nar_with_cache_metadata(&refused, SMALL);
+            let refused_entry = server.serve_archive(403, refused_entry, b"denied".to_vec());
+            server.hold_second_half_until_released(&refused);
+            let fixture = start(ONLY_SINGLE_NARS, vec![shared_nar.clone()]).await;
+            let truncated = &fixture.server.paths_with_truncated_archive;
+            truncated.lock().insert(shared.clone());
+
+            let mut stopped = Box::pin(fetch_missing_paths(
+                &fixture.store,
+                vec![shared_nar.0.clone(), refused_entry],
+                &fixture.updater,
+            ));
+            drive_until(
+                &mut stopped,
+                wait_for_condition("half of the shared archive is on disk", || {
+                    !fixture.list_downloaded_archive_files().is_empty()
+                }),
+            )
+            .await;
+            let mut waiting = Box::pin(fetch_missing_paths(
+                &fixture.store,
+                vec![shared_nar.0.clone()],
+                &fixture.updater,
+            ));
+            let waits_for_the_other_fetch = tokio::time::sleep(Duration::from_millis(50));
+            drive_until(&mut waiting, waits_for_the_other_fetch).await;
+
+            let (half, len) = (shared_nar.1.len() / 2, shared_nar.1.len());
+            send_archive_chunk(&fixture, &shared_nar, half..len - 2).await;
+            if fails {
+                server.release_archive(&refused);
+                let failed = drive_until(&mut waiting, &mut stopped).await.unwrap_err();
+                assert!(format!("{failed:#}").contains("403"), "{failed:#}");
+            }
+            drop(stopped);
+            let old_transfer_still_runs = tokio::time::sleep(Duration::from_millis(50));
+            drive_until(&mut waiting, old_transfer_still_runs).await;
+
+            truncated.lock().clear();
+            send_archive_chunk(&fixture, &shared_nar, len - 2..len).await;
+            let fetched = tokio::time::timeout(Duration::from_secs(5), waiting)
+                .await
+                .expect("the waiting fetch ends");
+            assert_eq!(fetched.unwrap().paths, 1);
+            assert!(fixture.fake_daemon_holds_store_path_as_valid(&shared));
+            wait_for_condition("no downloaded file is left over", || {
+                fixture.list_downloaded_archive_files().is_empty()
+            })
+            .await;
+        }
     }
 
     #[tokio::test]

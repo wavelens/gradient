@@ -7,6 +7,7 @@
 use gradient_util::sync::Mutex;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 
 use anyhow::Result;
@@ -14,12 +15,13 @@ use bytes::Bytes;
 use gradient_storage::{PartialStore, PartialWriter};
 use gradient_wire::messages::{CompressedNar, ServerMessage, TRANSFER_TIMEOUT};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
-use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 use tracing::{debug, warn};
 
 const STAGE_QUEUE_DEPTH: usize = 8;
 pub const MAX_OPEN_REQUESTS: usize = 32;
+
+static NEXT_TRANSFER_NUMBER: AtomicU64 = AtomicU64::new(0);
 
 type Key = (String, String);
 
@@ -270,12 +272,38 @@ impl std::fmt::Display for NarUnavailable {
 
 impl std::error::Error for NarUnavailable {}
 
+type Waiter = oneshot::Sender<Result<NarPayload, TransferFailure>>;
+
+struct RequestedNar {
+    number: u64,
+    session: u64,
+    request_sent: bool,
+    last_chunk_sent: bool,
+    waiter: Option<Waiter>,
+    stream: Option<mpsc::Sender<NarChunk>>,
+    staging: TaskTracker,
+    progress: watch::Sender<u64>,
+}
+
 #[derive(Default)]
 struct Inner {
-    streams: HashMap<Key, mpsc::Sender<NarChunk>>,
-    waiters: HashMap<Key, Waiter>,
-    staging: HashMap<Key, CancellationToken>,
+    sending_transfers: HashMap<Key, RequestedNar>,
     batch_reply_senders: HashMap<String, oneshot::Sender<Vec<CompressedNar>>>,
+}
+
+impl Inner {
+    fn detach_requester(&mut self, key: &Key, number: u64) -> Option<Waiter> {
+        let transfer = self
+            .sending_transfers
+            .get_mut(key)
+            .filter(|transfer| transfer.number == number)?;
+        transfer.stream = None;
+        let waiter = transfer.waiter.take();
+        if transfer.last_chunk_sent || !transfer.request_sent {
+            self.sending_transfers.remove(key);
+        }
+        waiter
+    }
 }
 
 pub type PendingNarBatch = oneshot::Receiver<Vec<CompressedNar>>;
@@ -303,25 +331,63 @@ impl Default for NarReceiver {
     }
 }
 
-struct Waiter {
-    tx: oneshot::Sender<Result<NarPayload, TransferFailure>>,
-    progress: watch::Sender<u64>,
-}
-
+/// The client can't tell the server to stop the transfer. Dropped handles discard the rest of the
+/// NAR. New requests for the same job and path wait for the server to send everything, so those
+/// chunks don't mix with old ones.
 pub struct PendingNar {
-    job_id: String,
-    store_path: String,
+    stager: Stager,
+    key: Key,
+    number: u64,
+    disk_key: Option<String>,
+    staging: TaskTracker,
     rx: oneshot::Receiver<Result<NarPayload, TransferFailure>>,
     progress: watch::Receiver<u64>,
 }
 
 impl PendingNar {
     pub fn store_path(&self) -> &str {
-        &self.store_path
+        &self.key.1
     }
 
     pub fn received(&self) -> watch::Receiver<u64> {
         self.progress.clone()
+    }
+
+    pub fn mark_request_sent(&self) {
+        if let Some(inner) = self.stager.inner.upgrade()
+            && let Some(transfer) = inner.lock().sending_transfers.get_mut(&self.key)
+        {
+            transfer.request_sent = true;
+        }
+    }
+
+    pub async fn resumable(&self) -> (u64, Option<String>) {
+        match (&self.stager.partial, &self.disk_key) {
+            (Some(store), Some(key)) => (store.staged_len(key).await, store.token(key).await),
+            _ => (0, None),
+        }
+    }
+
+    pub async fn interrupt(&self) {
+        drop(self.stager.detach_requester(&self.key, self.number));
+        self.staging.wait().await;
+    }
+}
+
+impl Drop for PendingNar {
+    fn drop(&mut self) {
+        drop(self.stager.detach_requester(&self.key, self.number));
+        if let (Some(store), Some(disk_key)) = (self.stager.partial.clone(), self.disk_key.take())
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+        {
+            let staging = self.staging.clone();
+            runtime.spawn(async move {
+                staging.wait().await;
+                if let Err(e) = store.discard(&disk_key).await {
+                    warn!(%disk_key, error = %e, "could not discard a failed NAR partial");
+                }
+            });
+        }
     }
 }
 
@@ -334,10 +400,8 @@ fn store_hash(store_path: &str) -> Option<&str> {
     (hash.len() == 32 && hash.bytes().all(|b| b.is_ascii_alphanumeric())).then_some(hash)
 }
 
-/// The key is namespaced by `job_id` because two jobs can transfer the same store path at once.
-/// Interleaved appends to a shared partial would fail "non-contiguous" and corrupt the staged NAR.
-fn partial_key(job_id: &str, store_path: &str) -> Option<String> {
-    store_hash(store_path).map(|hash| format!("{job_id}/{hash}"))
+fn partial_key(job_id: &str, store_path: &str, number: u64) -> Option<String> {
+    store_hash(store_path).map(|hash| format!("{job_id}/{hash}.{number}"))
 }
 
 #[derive(Clone, Copy)]
@@ -348,10 +412,11 @@ enum Resume {
 
 struct StreamSpec {
     key: Key,
+    number: u64,
     disk_key: Option<String>,
     token: String,
     expected: Option<u64>,
-    progress: Option<watch::Sender<u64>>,
+    progress: watch::Sender<u64>,
 }
 
 /// The link back is weak on purpose. A full clone would keep its own sender alive, and a lost
@@ -362,24 +427,15 @@ struct Stager {
 }
 
 impl Stager {
-    async fn deliver(&self, key: &Key, result: Result<NarPayload, TransferFailure>) {
-        match self.inner.upgrade() {
-            None => {}
-            Some(inner) => {
-                let mut g = inner.lock();
-                g.streams.remove(key);
-                g.staging.remove(key);
-                match g.waiters.remove(key) {
-                    Some(waiter) => {
-                        if waiter.tx.send(result).is_err() {
-                            debug!(job_id = %key.0, store_path = %key.1, "NAR waiter went away before delivery");
-                        }
-                    }
-                    None => {
-                        warn!(job_id = %key.0, store_path = %key.1, "NAR delivery with no waiter - discarding");
-                    }
-                }
-            }
+    fn detach_requester(&self, key: &Key, number: u64) -> Option<Waiter> {
+        let inner = self.inner.upgrade()?;
+        inner.lock().detach_requester(key, number)
+    }
+
+    async fn deliver(&self, spec: &StreamSpec, result: Result<NarPayload, TransferFailure>) {
+        let waiter = self.detach_requester(&spec.key, spec.number);
+        if waiter.is_none_or(|waiter| waiter.send(result).is_err()) {
+            debug!(job_id = %spec.key.0, store_path = %spec.key.1, "NAR waiter went away before delivery");
         }
     }
 
@@ -389,7 +445,7 @@ impl Stager {
         {
             warn!(job_id = %spec.key.0, store_path = %spec.key.1, error = %e, "could not discard a failed NAR partial");
         }
-        self.deliver(&spec.key, Err(TransferFailure::Transient(reason)))
+        self.deliver(spec, Err(TransferFailure::Transient(reason)))
             .await;
     }
 
@@ -449,9 +505,7 @@ async fn stage_pull(
                     .await;
                 return;
             }
-            if let Some(progress) = &spec.progress {
-                progress.send_replace(sink.len());
-            }
+            spec.progress.send_replace(sink.len());
         }
 
         if !is_final {
@@ -474,7 +528,7 @@ async fn stage_pull(
         }
 
         match sink.finish().await {
-            Ok(payload) => stager.deliver(key, Ok(payload)).await,
+            Ok(payload) => stager.deliver(&spec, Ok(payload)).await,
             Err(e) => {
                 stager
                     .abandon(&spec, format!("staging {} failed: {e}", key.1))
@@ -516,20 +570,17 @@ impl NarReceiver {
         }
     }
 
+    fn new_stager(&self) -> Stager {
+        Stager {
+            inner: Arc::downgrade(&self.inner),
+            partial: self.partial.clone(),
+        }
+    }
+
     pub fn free_disk_bytes(&self) -> Option<u64> {
         gradient_storage::disk_space_of_dir(self.partial.as_ref()?.root())
             .ok()
             .map(|space| space.free_bytes)
-    }
-
-    pub async fn resumable(&self, job_id: &str, store_path: &str) -> (u64, Option<String>) {
-        let Some(store) = self.partial.as_ref() else {
-            return (0, None);
-        };
-        let Some(key) = partial_key(job_id, store_path) else {
-            return (0, None);
-        };
-        (store.staged_len(&key).await, store.token(&key).await)
     }
 
     pub async fn acquire_permit(&self) -> Result<OwnedSemaphorePermit> {
@@ -541,8 +592,9 @@ impl NarReceiver {
     }
 
     pub async fn stage_download(&self, job_id: &str, store_path: &str) -> Result<DownloadSink> {
-        let (Some(store), Some(key)) = (self.partial.as_ref(), partial_key(job_id, store_path))
-        else {
+        let number = NEXT_TRANSFER_NUMBER.fetch_add(1, Ordering::Relaxed);
+        let key = partial_key(job_id, store_path, number);
+        let (Some(store), Some(key)) = (self.partial.as_ref(), key) else {
             return Ok(DownloadSink::memory());
         };
         let store = store.clone();
@@ -557,44 +609,71 @@ impl NarReceiver {
         self.stagers.spawn(opening).await?
     }
 
-    pub async fn discard_partial(&self, job_id: &str, store_path: &str) {
-        if let (Some(store), Some(key)) = (self.partial.as_ref(), partial_key(job_id, store_path))
-            && let Err(e) = store.discard(&key).await
-        {
-            warn!(%job_id, %store_path, error = %e, "could not discard an unused NAR partial");
-        }
-    }
-
-    pub fn register(&self, job_id: &str, store_path: &str) -> PendingNar {
-        let key = (job_id.to_owned(), store_path.to_owned());
-        let (tx, rx) = oneshot::channel();
-        let (progress, progress_rx) = watch::channel(0);
-        self.inner
-            .lock()
-            .waiters
-            .insert(key, Waiter { tx, progress });
+    pub fn begin_download(&self, job_id: &str, store_path: &str) -> PendingNar {
+        let number = NEXT_TRANSFER_NUMBER.fetch_add(1, Ordering::Relaxed);
+        let staging = TaskTracker::new();
+        staging.close();
         PendingNar {
-            job_id: job_id.to_owned(),
-            store_path: store_path.to_owned(),
-            rx,
-            progress: progress_rx,
+            stager: self.new_stager(),
+            key: (job_id.to_owned(), store_path.to_owned()),
+            number,
+            disk_key: partial_key(job_id, store_path, number),
+            staging,
+            rx: oneshot::channel().1,
+            progress: watch::channel(0).1,
         }
     }
 
-    pub async fn await_pending(&self, pending: PendingNar) -> Result<NarPayload> {
-        let PendingNar {
-            job_id,
-            store_path,
-            rx,
-            progress,
-        } = pending;
-        let key = (job_id.clone(), store_path.clone());
+    pub async fn register(&self, pending: &mut PendingNar, session: u64) {
+        loop {
+            let (number, mut progress) = {
+                let mut g = self.inner.lock();
+                g.sending_transfers
+                    .retain(|_, transfer| transfer.session == session || transfer.waiter.is_some());
+                match g.sending_transfers.get(&pending.key) {
+                    Some(earlier) if earlier.session == session => {
+                        (earlier.number, earlier.progress.subscribe())
+                    }
+                    _ => {
+                        let (waiter, rx) = oneshot::channel();
+                        let (progress, progress_rx) = watch::channel(0);
+                        let requested = RequestedNar {
+                            number: pending.number,
+                            session,
+                            request_sent: false,
+                            last_chunk_sent: false,
+                            waiter: Some(waiter),
+                            stream: None,
+                            staging: pending.staging.clone(),
+                            progress,
+                        };
+                        g.sending_transfers.insert(pending.key.clone(), requested);
+                        pending.rx = rx;
+                        pending.progress = progress_rx;
+                        return;
+                    }
+                }
+            };
+            let next_part = tokio::time::timeout(TRANSFER_TIMEOUT, progress.changed());
+            if next_part.await.is_err() {
+                let mut g = self.inner.lock();
+                g.sending_transfers
+                    .retain(|_, transfer| transfer.number != number);
+            }
+        }
+    }
+
+    pub async fn await_pending(&self, pending: &mut PendingNar) -> Result<NarPayload> {
         let outcome = tokio::select! {
-            delivered = rx => Ok(delivered),
-            () = stalled(progress, self.nar_part_sent_tx.subscribe()) => Err(()),
+            delivered = &mut pending.rx => Ok(delivered),
+            () = stalled(pending.progress.clone(), self.nar_part_sent_tx.subscribe()) => Err(()),
         };
+        let (job_id, store_path) = pending.key.clone();
         match outcome {
-            Ok(Ok(Ok(payload))) => Ok(payload),
+            Ok(Ok(Ok(payload))) => {
+                pending.disk_key = None;
+                Ok(payload)
+            }
             Ok(Ok(Err(TransferFailure::Unavailable(reason)))) => {
                 Err(anyhow::Error::new(NarUnavailable { store_path, reason }))
             }
@@ -608,48 +687,22 @@ impl NarReceiver {
                 job_id,
                 store_path
             )),
-            Err(_) => {
-                let mut g = self.inner.lock();
-                g.streams.remove(&key);
-                g.waiters.remove(&key);
-                g.staging.remove(&key);
-                Err(anyhow::anyhow!(
-                    "NarRequest for {} made no progress for {}s waiting for NarPush \
-                     (job_id={})",
-                    store_path,
-                    TRANSFER_TIMEOUT.as_secs(),
-                    job_id,
-                ))
-            }
+            Err(_) => Err(anyhow::anyhow!(
+                "NarRequest for {} made no progress for {}s waiting for NarPush \
+                 (job_id={})",
+                store_path,
+                TRANSFER_TIMEOUT.as_secs(),
+                job_id,
+            )),
         }
     }
 
-    #[cfg(test)]
-    pub async fn wait_for(&self, job_id: &str, store_path: &str) -> Result<NarPayload> {
-        let pending = self.register(job_id, store_path);
-        self.await_pending(pending).await
-    }
-
     pub fn note_header(&self, job_id: &str, store_path: &str, total_bytes: u64, token: &str) {
-        self.open_stream(self.spec(job_id, store_path, token, Some(total_bytes)));
-    }
-
-    fn spec(
-        &self,
-        job_id: &str,
-        store_path: &str,
-        token: &str,
-        expected: Option<u64>,
-    ) -> StreamSpec {
-        StreamSpec {
-            key: (job_id.to_owned(), store_path.to_owned()),
-            disk_key: self
-                .partial
-                .as_ref()
-                .and_then(|_| partial_key(job_id, store_path)),
-            token: token.to_owned(),
-            expected,
-            progress: None,
+        let key = (job_id.to_owned(), store_path.to_owned());
+        if let Some(transfer) = self.inner.lock().sending_transfers.get_mut(&key)
+            && transfer.waiter.is_some()
+        {
+            self.open_stream(key, transfer, token, Some(total_bytes));
         }
     }
 
@@ -657,20 +710,22 @@ impl NarReceiver {
         self.nar_part_sent_tx.send_replace(());
         let key = (job_id.to_owned(), store_path.to_owned());
         let tx = {
-            let g = self.inner.lock();
-            match g.streams.get(&key).cloned() {
-                Some(tx) => Some(tx),
-                None => {
-                    let requested = g.waiters.contains_key(&key);
-                    drop(g);
-                    requested.then(|| self.open_stream(self.spec(job_id, store_path, "", None)))
-                }
+            let mut g = self.inner.lock();
+            let Some(transfer) = g.sending_transfers.get_mut(&key) else {
+                warn!(%job_id, %store_path, "NarPush for a path nothing requested - discarding");
+                return;
+            };
+            transfer.last_chunk_sent |= chunk.is_final;
+            if transfer.waiter.is_none() {
+                transfer.progress.send_modify(|_| {});
+                let number = transfer.number;
+                g.detach_requester(&key, number);
+                return;
             }
-        };
-
-        let Some(tx) = tx else {
-            warn!(%job_id, %store_path, "NarPush for a path nothing requested - discarding");
-            return;
+            match &transfer.stream {
+                Some(tx) => tx.clone(),
+                None => self.open_stream(key, transfer, "", None),
+            }
         };
 
         if tx.send(chunk).await.is_err() {
@@ -678,36 +733,35 @@ impl NarReceiver {
         }
     }
 
-    fn open_stream(&self, mut spec: StreamSpec) -> mpsc::Sender<NarChunk> {
+    fn open_stream(
+        &self,
+        key: Key,
+        transfer: &mut RequestedNar,
+        token: &str,
+        expected: Option<u64>,
+    ) -> mpsc::Sender<NarChunk> {
         let (tx, rx) = mpsc::channel(STAGE_QUEUE_DEPTH);
-        let staging = CancellationToken::new();
-        {
-            let mut g = self.inner.lock();
-            spec.progress = g.waiters.get(&spec.key).map(|w| w.progress.clone());
-            g.streams.insert(spec.key.clone(), tx.clone());
-            g.staging.insert(spec.key.clone(), staging.clone());
-        }
-
-        let stager = Stager {
-            inner: Arc::downgrade(&self.inner),
-            partial: self.partial.clone(),
+        transfer.request_sent = true;
+        transfer.stream = Some(tx.clone());
+        let spec = StreamSpec {
+            number: transfer.number,
+            disk_key: partial_key(&key.0, &key.1, transfer.number),
+            key,
+            token: token.to_owned(),
+            expected,
+            progress: transfer.progress.clone(),
         };
-        self.stagers.spawn(async move {
-            let _staged = staging.drop_guard();
+        let stager = self.new_stager();
+        let staging = transfer.staging.track_future(async move {
             match stager.open_sink(&spec, Resume::Staged).await {
                 Ok(sink) => stage_pull(stager, spec, sink, rx).await,
                 Err(e) => {
-                    stager
-                        .deliver(
-                            &spec.key,
-                            Err(TransferFailure::Transient(format!(
-                                "could not stage NAR: {e}"
-                            ))),
-                        )
-                        .await;
+                    let failure = TransferFailure::Transient(format!("could not stage NAR: {e}"));
+                    stager.deliver(&spec, Err(failure)).await;
                 }
             }
         });
+        self.stagers.spawn(staging);
         tx
     }
 
@@ -716,12 +770,10 @@ impl NarReceiver {
         let reason = match &failure {
             TransferFailure::Unavailable(r) | TransferFailure::Transient(r) => r.clone(),
         };
-        let mut g = self.inner.lock();
-        g.streams.remove(&key);
-        g.staging.remove(&key);
-        match g.waiters.remove(&key) {
+        let transfer = self.inner.lock().sending_transfers.remove(&key);
+        match transfer.and_then(|transfer| transfer.waiter) {
             Some(waiter) => {
-                if waiter.tx.send(Err(failure)).is_err() {
+                if waiter.send(Err(failure)).is_err() {
                     debug!(%job_id, %store_path, "NAR failure waiter went away before delivery");
                 }
             }
@@ -733,9 +785,14 @@ impl NarReceiver {
 
     pub fn forget_job(&self, job_id: &str) {
         let mut g = self.inner.lock();
-        g.streams.retain(|(j, _), _| j != job_id);
-        g.waiters.retain(|(j, _), _| j != job_id);
-        g.staging.retain(|(j, _), _| j != job_id);
+        for (_, transfer) in g
+            .sending_transfers
+            .iter_mut()
+            .filter(|(key, _)| key.0 == job_id)
+        {
+            transfer.stream = None;
+            transfer.waiter = None;
+        }
         g.batch_reply_senders.remove(job_id);
     }
 
@@ -750,19 +807,6 @@ impl NarReceiver {
         let (tx, rx) = oneshot::channel();
         g.batch_reply_senders.insert(job_id.to_owned(), tx);
         Some(rx)
-    }
-
-    pub async fn interrupt(&self, job_id: &str, store_path: &str) {
-        let key = (job_id.to_owned(), store_path.to_owned());
-        let staging = {
-            let mut g = self.inner.lock();
-            g.streams.remove(&key);
-            g.waiters.remove(&key);
-            g.staging.remove(&key)
-        };
-        if let Some(staging) = staging {
-            staging.cancelled().await;
-        }
     }
 
     pub async fn absorb(&self, msg: ServerMessage) -> Option<ServerMessage> {
@@ -835,6 +879,7 @@ mod tests {
     use tempfile::TempDir;
 
     const BACKGROUND_DISK_WORK_TIMEOUT: Duration = Duration::from_secs(60);
+    const TEST_WEBSOCKET_SESSION_ID: u64 = 1;
 
     fn chunk(offset: u64, data: &[u8], is_final: bool) -> NarChunk {
         NarChunk {
@@ -855,9 +900,19 @@ mod tests {
         }
     }
 
-    async fn settle(r: &NarReceiver) {
-        r.stagers.close();
-        r.stagers.wait().await;
+    async fn begin_registered_download(
+        r: &NarReceiver,
+        job_id: &str,
+        store_path: &str,
+    ) -> PendingNar {
+        let mut pending = r.begin_download(job_id, store_path);
+        r.register(&mut pending, TEST_WEBSOCKET_SESSION_ID).await;
+        pending
+    }
+
+    async fn wait_for(r: &NarReceiver, job_id: &str, store_path: &str) -> Result<NarPayload> {
+        let mut pending = begin_registered_download(r, job_id, store_path).await;
+        r.await_pending(&mut pending).await
     }
 
     async fn file_bytes(payload: NarPayload) -> Vec<u8> {
@@ -912,7 +967,7 @@ mod tests {
         failed.append(b"half").await.unwrap();
         drop(failed);
         eventually(
-            async || receiver.resumable("job", &path).await == (0, None),
+            async || std::fs::read_dir(dir.path()).unwrap().count() == 0,
             "an unfinished download leaves no partial",
         )
         .await;
@@ -961,6 +1016,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_stopped_download_does_not_remove_a_newer_download_file() {
+        let dir = TempDir::new().unwrap();
+        let receiver = NarReceiver::with_partial_store(PartialStore::new(dir.path()).unwrap());
+        let path = format!("/nix/store/{}-hello", "a".repeat(32));
+
+        let mut stopped = receiver.stage_download("job", &path).await.unwrap();
+        stopped.append(b"half").await.unwrap();
+        let mut newer = receiver.stage_download("job", &path).await.unwrap();
+        newer.append(b"compressed ").await.unwrap();
+        stopped.remove_partial_file().await;
+        newer.append(b"nar").await.unwrap();
+
+        assert_eq!(
+            file_bytes(newer.finish().await.unwrap()).await,
+            b"compressed nar"
+        );
+    }
+
+    #[tokio::test]
+    async fn late_chunks_do_not_reach_newer_transfer_of_same_path() {
+        let r = NarReceiver::new();
+        let stopped = begin_registered_download(&r, "j", "/nix/store/x").await;
+        r.accept_chunk("j", "/nix/store/x", chunk(0, b"abc", false))
+            .await;
+        drop(stopped);
+
+        let mut newer = r.begin_download("j", "/nix/store/x");
+        let mut registering = Box::pin(r.register(&mut newer, TEST_WEBSOCKET_SESSION_ID));
+        assert!(futures::poll!(&mut registering).is_pending());
+        final_chunk_at(&r, "j", "/nix/store/x", 3, b"old").await;
+        registering.await;
+        final_chunk(&r, "j", "/nix/store/x", b"abcnew").await;
+        assert_eq!(bytes(r.await_pending(&mut newer).await.unwrap()), b"abcnew");
+    }
+
+    #[tokio::test]
     async fn a_payload_measures_its_transferred_bytes() {
         let dir = TempDir::new().unwrap();
         let staged = dir.path().join("nar");
@@ -974,7 +1065,7 @@ mod tests {
     async fn multi_chunk_assembled_in_order() {
         let r = NarReceiver::new();
         let r2 = r.clone();
-        let task = tokio::spawn(async move { r2.wait_for("j", "/nix/store/x").await });
+        let task = tokio::spawn(async move { wait_for(&r2, "j", "/nix/store/x").await });
         tokio::task::yield_now().await;
         r.accept_chunk("j", "/nix/store/x", chunk(0, b"abc", false))
             .await;
@@ -989,7 +1080,7 @@ mod tests {
     async fn a_transfer_that_keeps_progressing_outlives_the_transfer_timeout() {
         let r = NarReceiver::new();
         let r2 = r.clone();
-        let task = tokio::spawn(async move { r2.wait_for("j", "/nix/store/big").await });
+        let task = tokio::spawn(async move { wait_for(&r2, "j", "/nix/store/big").await });
         tokio::task::yield_now().await;
 
         for i in 0..3u64 {
@@ -1006,7 +1097,7 @@ mod tests {
     async fn a_transfer_without_progress_times_out() {
         let r = NarReceiver::new();
         let r2 = r.clone();
-        let task = tokio::spawn(async move { r2.wait_for("j", "/nix/store/stuck").await });
+        let task = tokio::spawn(async move { wait_for(&r2, "j", "/nix/store/stuck").await });
         tokio::task::yield_now().await;
         r.accept_chunk("j", "/nix/store/stuck", chunk(0, b"x", false))
             .await;
@@ -1021,8 +1112,9 @@ mod tests {
     async fn a_queued_request_waits_while_the_server_sends_other_nars() {
         let r = NarReceiver::new();
         let (waiting, busy) = (r.clone(), r.clone());
-        let queued = tokio::spawn(async move { waiting.wait_for("j", "/nix/store/queued").await });
-        let _busy = tokio::spawn(async move { busy.wait_for("j", "/nix/store/busy").await });
+        let queued =
+            tokio::spawn(async move { wait_for(&waiting, "j", "/nix/store/queued").await });
+        let _busy = tokio::spawn(async move { wait_for(&busy, "j", "/nix/store/busy").await });
         tokio::task::yield_now().await;
 
         for offset in 0..4 {
@@ -1055,15 +1147,16 @@ mod tests {
     #[tokio::test]
     async fn a_chunk_at_the_wrong_offset_fails_the_transfer_in_memory() {
         let r = NarReceiver::new();
-        let pending = r.register("j", "/nix/store/x");
+        let mut pending = begin_registered_download(&r, "j", "/nix/store/x").await;
         r.accept_chunk("j", "/nix/store/x", chunk(0, b"abc", false))
             .await;
         final_chunk_at(&r, "j", "/nix/store/x", 6, b"ghi").await;
 
-        let error = tokio::time::timeout(BACKGROUND_DISK_WORK_TIMEOUT, r.await_pending(pending))
-            .await
-            .expect("the transfer ends")
-            .unwrap_err();
+        let error =
+            tokio::time::timeout(BACKGROUND_DISK_WORK_TIMEOUT, r.await_pending(&mut pending))
+                .await
+                .expect("the transfer ends")
+                .unwrap_err();
         assert!(
             error
                 .to_string()
@@ -1075,34 +1168,25 @@ mod tests {
     #[tokio::test]
     async fn disk_mode_delivers_the_staged_file() {
         let dir = TempDir::new().unwrap();
-        let store = PartialStore::new(dir.path()).unwrap();
-        let store_for_key = store.clone();
-        let r = NarReceiver::with_partial_store(store);
+        let r = NarReceiver::with_partial_store(PartialStore::new(dir.path()).unwrap());
         let path = format!("/nix/store/{}-x", "a".repeat(32));
         let r2 = r.clone();
         let p = path.clone();
-        let task = tokio::spawn(async move { r2.wait_for("j", &p).await });
+        let task = tokio::spawn(async move { wait_for(&r2, "j", &p).await });
         tokio::task::yield_now().await;
         r.note_header("j", &path, 6, "len-6");
         r.accept_chunk("j", &path, chunk(0, b"abc", false)).await;
         r.accept_chunk("j", &path, chunk(3, b"def", true)).await;
 
         let payload = task.await.unwrap().unwrap();
-        let NarPayload::File(delivered) = &payload else {
-            panic!("disk mode yields a file");
-        };
-        assert_ne!(
-            delivered.path(),
-            store_for_key.path(&format!("j/{}", "a".repeat(32)))
-        );
-        assert_eq!(r.resumable("j", &path).await.0, 0);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
         assert_eq!(file_bytes(payload).await, b"abcdef");
     }
 
     #[tokio::test]
     async fn a_pending_nar_reports_the_bytes_staged_so_far() {
         let r = NarReceiver::new();
-        let pending = r.register("j", "/nix/store/x");
+        let mut pending = begin_registered_download(&r, "j", "/nix/store/x").await;
         let received = pending.received();
         let staged = |want: u64| {
             let mut received = received.clone();
@@ -1126,7 +1210,7 @@ mod tests {
         r.accept_chunk("j", "/nix/store/x", chunk(2, b"cd", true))
             .await;
 
-        assert_eq!(bytes(r.await_pending(pending).await.unwrap()), b"abcd");
+        assert_eq!(bytes(r.await_pending(&mut pending).await.unwrap()), b"abcd");
         assert_eq!(*received.borrow(), 4);
     }
 
@@ -1134,9 +1218,12 @@ mod tests {
     async fn final_with_no_waiter_is_discarded() {
         let r = NarReceiver::new();
         final_chunk(&r, "j", "/nix/store/x", b"orphan").await;
-        assert!(r.inner.lock().streams.is_empty(), "no waiter, no stream");
+        assert!(
+            r.inner.lock().sending_transfers.is_empty(),
+            "no waiter, no stream"
+        );
         let r2 = r.clone();
-        let task = tokio::spawn(async move { r2.wait_for("j", "/nix/store/x").await });
+        let task = tokio::spawn(async move { wait_for(&r2, "j", "/nix/store/x").await });
         tokio::task::yield_now().await;
         final_chunk(&r, "j", "/nix/store/x", b"second").await;
         assert_eq!(bytes(task.await.unwrap().unwrap()), b"second");
@@ -1146,7 +1233,7 @@ mod tests {
     async fn forget_job_cancels_waiters() {
         let r = NarReceiver::new();
         let r2 = r.clone();
-        let task = tokio::spawn(async move { r2.wait_for("doomed", "/nix/store/x").await });
+        let task = tokio::spawn(async move { wait_for(&r2, "doomed", "/nix/store/x").await });
         tokio::task::yield_now().await;
         r.forget_job("doomed");
         assert!(
@@ -1160,7 +1247,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let r = NarReceiver::with_partial_store(PartialStore::new(dir.path()).unwrap());
         let path = format!("/nix/store/{}-pkg", "c".repeat(32));
-        let pending = r.register("j", &path);
+        let mut pending = begin_registered_download(&r, "j", &path).await;
 
         r.note_header("j", &path, 20, "t");
         r.absorb(ServerMessage::NarPush {
@@ -1171,11 +1258,11 @@ mod tests {
             is_final: false,
         })
         .await;
-        r.interrupt("j", &path).await;
+        pending.interrupt().await;
 
-        assert_eq!(r.resumable("j", &path).await, (10, Some("t".into())));
+        assert_eq!(pending.resumable().await, (10, Some("t".into())));
         assert!(
-            r.await_pending(pending).await.is_err(),
+            r.await_pending(&mut pending).await.is_err(),
             "the interrupted waiter is released"
         );
     }
@@ -1184,7 +1271,7 @@ mod tests {
     async fn fail_resolves_waiter_with_reason() {
         let r = NarReceiver::new();
         let r2 = r.clone();
-        let task = tokio::spawn(async move { r2.wait_for("j", "/nix/store/x").await });
+        let task = tokio::spawn(async move { wait_for(&r2, "j", "/nix/store/x").await });
         tokio::task::yield_now().await;
         r.fail(
             "j",
@@ -1198,8 +1285,8 @@ mod tests {
     #[tokio::test]
     async fn an_unavailable_nar_is_typed_apart_from_an_aborted_transfer() {
         let r = NarReceiver::new();
-        let gone = r.register("j", "/nix/store/gone");
-        let dropped = r.register("j", "/nix/store/dropped");
+        let mut gone = begin_registered_download(&r, "j", "/nix/store/gone").await;
+        let mut dropped = begin_registered_download(&r, "j", "/nix/store/dropped").await;
 
         r.fail(
             "j",
@@ -1212,13 +1299,13 @@ mod tests {
             TransferFailure::Transient("NarAbort".into()),
         );
 
-        let gone = r.await_pending(gone).await.unwrap_err();
+        let gone = r.await_pending(&mut gone).await.unwrap_err();
         assert_eq!(
             gone.downcast_ref::<NarUnavailable>().map(|u| &u.store_path),
             Some(&"/nix/store/gone".to_owned()),
         );
         assert!(
-            r.await_pending(dropped)
+            r.await_pending(&mut dropped)
                 .await
                 .unwrap_err()
                 .downcast_ref::<NarUnavailable>()
@@ -1230,8 +1317,8 @@ mod tests {
     #[tokio::test]
     async fn register_synchronously_installs_waiter_before_response() {
         let r = NarReceiver::new();
-        let p1 = r.register("job", "/nix/store/a");
-        let p2 = r.register("job", "/nix/store/b");
+        let mut p1 = begin_registered_download(&r, "job", "/nix/store/a").await;
+        let mut p2 = begin_registered_download(&r, "job", "/nix/store/b").await;
 
         r.fail(
             "job",
@@ -1240,37 +1327,73 @@ mod tests {
         );
         final_chunk(&r, "job", "/nix/store/b", b"hello").await;
 
-        let r1 = r.await_pending(p1).await;
+        let r1 = r.await_pending(&mut p1).await;
         assert!(r1.unwrap_err().to_string().contains("missing"));
-        assert_eq!(bytes(r.await_pending(p2).await.unwrap()), b"hello");
+        assert_eq!(bytes(r.await_pending(&mut p2).await.unwrap()), b"hello");
     }
 
     #[tokio::test]
     async fn partial_store_resumes_across_reconnect() {
         let dir = TempDir::new().unwrap();
-        let store = PartialStore::new(dir.path()).unwrap();
-        let hash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-        let path = format!("/nix/store/{hash}-pkg");
+        let r = NarReceiver::with_partial_store(PartialStore::new(dir.path()).unwrap());
+        let path = format!("/nix/store/{}-pkg", "a".repeat(32));
+        let mut pending = begin_registered_download(&r, "j", &path).await;
 
-        let r1 = NarReceiver::with_partial_store(store.clone());
-        r1.note_header("j", &path, 9, "len-9");
-        r1.accept_chunk("j", &path, chunk(0, b"abc", false)).await;
-        r1.accept_chunk("j", &path, chunk(3, b"def", false)).await;
-        r1.fail("j", &path, TransferFailure::Transient("NarAbort".into()));
-        settle(&r1).await;
+        r.note_header("j", &path, 9, "len-9");
+        r.accept_chunk("j", &path, chunk(0, b"abc", false)).await;
+        r.accept_chunk("j", &path, chunk(3, b"def", false)).await;
+        pending.interrupt().await;
+        assert_eq!(pending.resumable().await, (6, Some("len-9".into())));
 
-        let (staged, token) = r1.resumable("j", &path).await;
-        assert_eq!(staged, 6);
-        assert_eq!(token.as_deref(), Some("len-9"));
+        r.register(&mut pending, TEST_WEBSOCKET_SESSION_ID + 1)
+            .await;
+        r.note_header("j", &path, 9, "len-9");
+        r.accept_chunk("j", &path, chunk(6, b"ghi", true)).await;
+        let payload = r.await_pending(&mut pending).await.unwrap();
+        assert_eq!(file_bytes(payload).await, b"abcdefghi");
+    }
 
-        let r2 = NarReceiver::with_partial_store(store);
-        let r2c = r2.clone();
-        let pathc = path.clone();
-        let task = tokio::spawn(async move { r2c.wait_for("j", &pathc).await });
-        tokio::task::yield_now().await;
-        r2.note_header("j", &path, 9, "len-9");
-        r2.accept_chunk("j", &path, chunk(6, b"ghi", true)).await;
-        assert_eq!(file_bytes(task.await.unwrap().unwrap()).await, b"abcdefghi");
+    #[tokio::test]
+    async fn a_new_transfer_waits_only_while_the_earlier_one_can_send_chunks() {
+        let r = NarReceiver::new();
+        let session = TEST_WEBSOCKET_SESSION_ID;
+        for (sent, next_session, waits) in [
+            (false, session, false),
+            (true, session, true),
+            (true, session + 1, false),
+        ] {
+            let earlier = begin_registered_download(&r, "j", "/nix/store/x").await;
+            if sent {
+                earlier.mark_request_sent();
+            }
+            drop(earlier);
+
+            let mut newer = r.begin_download("j", "/nix/store/x");
+            let mut registering = Box::pin(r.register(&mut newer, next_session));
+            assert_eq!(futures::poll!(&mut registering).is_pending(), waits);
+            if waits {
+                r.fail(
+                    "j",
+                    "/nix/store/x",
+                    TransferFailure::Transient("NarAbort".into()),
+                );
+                registering.await;
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_new_transfer_times_out_waiting_for_stopped_transfer() {
+        let r = NarReceiver::new();
+        let earlier = begin_registered_download(&r, "j", "/nix/store/x").await;
+        earlier.mark_request_sent();
+        drop(earlier);
+
+        let begun = tokio::time::Instant::now();
+        let mut newer = begin_registered_download(&r, "j", "/nix/store/x").await;
+        assert_eq!(begun.elapsed(), TRANSFER_TIMEOUT);
+        final_chunk(&r, "j", "/nix/store/x", b"nar").await;
+        assert_eq!(bytes(r.await_pending(&mut newer).await.unwrap()), b"nar");
     }
 
     #[tokio::test]
@@ -1281,10 +1404,10 @@ mod tests {
         let path = format!("/nix/store/{hash}-pkg");
 
         let r = NarReceiver::with_partial_store(store);
+        let mut p1 = begin_registered_download(&r, "j1", &path).await;
+        let mut p2 = begin_registered_download(&r, "j2", &path).await;
         r.note_header("j1", &path, 6, "t1");
         r.note_header("j2", &path, 6, "t2");
-        let p1 = r.register("j1", &path);
-        let p2 = r.register("j2", &path);
 
         r.accept_chunk("j1", &path, chunk(0, b"aaa", false)).await;
         r.accept_chunk("j2", &path, chunk(0, b"bbb", false)).await;
@@ -1292,11 +1415,11 @@ mod tests {
         r.accept_chunk("j2", &path, chunk(3, b"BBB", true)).await;
 
         assert_eq!(
-            file_bytes(r.await_pending(p1).await.unwrap()).await,
+            file_bytes(r.await_pending(&mut p1).await.unwrap()).await,
             b"aaaAAA"
         );
         assert_eq!(
-            file_bytes(r.await_pending(p2).await.unwrap()).await,
+            file_bytes(r.await_pending(&mut p2).await.unwrap()).await,
             b"bbbBBB"
         );
     }
@@ -1307,19 +1430,19 @@ mod tests {
         let store = PartialStore::new(dir.path()).unwrap();
         let hash = "cccccccccccccccccccccccccccccccc";
         let path = format!("/nix/store/{hash}-pkg");
+        let r = NarReceiver::with_partial_store(store.clone());
+        let mut pending = begin_registered_download(&r, "j", &path).await;
+        let disk_key = pending.disk_key.clone().unwrap();
         store
-            .append(&format!("j/{hash}"), "len-4", 0, b"stale!")
+            .append(&disk_key, "len-4", 0, b"stale!")
             .await
             .unwrap();
-
-        let r = NarReceiver::with_partial_store(store);
-        let pending = r.register("j", &path);
         r.note_header("j", &path, 4, "len-4");
         r.accept_chunk("j", &path, chunk(0, b"abcd", false)).await;
         r.accept_chunk("j", &path, chunk(4, b"", true)).await;
 
         assert_eq!(
-            file_bytes(r.await_pending(pending).await.unwrap()).await,
+            file_bytes(r.await_pending(&mut pending).await.unwrap()).await,
             b"abcd"
         );
     }
@@ -1333,7 +1456,7 @@ mod tests {
 
         let r = NarReceiver::with_partial_store(store.clone());
         let stagers = r.stagers.clone();
-        let _pending = r.register("j", &path);
+        let pending = begin_registered_download(&r, "j", &path).await;
         r.note_header("j", &path, 9, "len-9");
         r.accept_chunk("j", &path, chunk(0, b"abc", false)).await;
 
@@ -1343,7 +1466,7 @@ mod tests {
             .await
             .expect("a stager must end when the last receiver is dropped");
 
-        assert_eq!(store.staged_len(&format!("j/{hash}")).await, 3);
+        assert_eq!(pending.resumable().await.0, 3);
     }
 
     #[tokio::test]
@@ -1356,14 +1479,14 @@ mod tests {
         let r = NarReceiver::with_partial_store(store.clone());
         r.accept_chunk("gone", &path, chunk(0, b"abc", false)).await;
 
-        assert!(r.inner.lock().streams.is_empty());
-        assert_eq!(store.staged_len(&format!("gone/{hash}")).await, 0);
+        assert!(r.inner.lock().sending_transfers.is_empty());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 
     #[tokio::test]
     async fn absorb_feeds_a_pull_stream_into_its_waiter() {
         let r = NarReceiver::new();
-        let pending = r.register("j", "/nix/store/p");
+        let mut pending = begin_registered_download(&r, "j", "/nix/store/p").await;
         let header = ServerMessage::NarStreamHeader {
             job_id: "j".into(),
             store_path: "/nix/store/p".into(),
@@ -1383,14 +1506,14 @@ mod tests {
             assert!(r.absorb(push).await.is_none());
         }
 
-        assert_eq!(bytes(r.await_pending(pending).await.unwrap()), b"abc");
+        assert_eq!(bytes(r.await_pending(&mut pending).await.unwrap()), b"abc");
     }
 
     #[tokio::test]
     async fn absorb_types_an_unavailable_nar_and_an_abort_apart() {
         let r = NarReceiver::new();
-        let gone = r.register("j", "/nix/store/gone");
-        let dropped = r.register("j", "/nix/store/dropped");
+        let mut gone = begin_registered_download(&r, "j", "/nix/store/gone").await;
+        let mut dropped = begin_registered_download(&r, "j", "/nix/store/dropped").await;
         let unavailable = ServerMessage::NarUnavailable {
             job_id: "j".into(),
             store_path: "/nix/store/gone".into(),
@@ -1404,9 +1527,9 @@ mod tests {
         assert!(r.absorb(unavailable).await.is_none());
         assert!(r.absorb(abort).await.is_none());
 
-        let gone = r.await_pending(gone).await.unwrap_err();
+        let gone = r.await_pending(&mut gone).await.unwrap_err();
         assert!(gone.downcast_ref::<NarUnavailable>().is_some());
-        let dropped = r.await_pending(dropped).await.unwrap_err();
+        let dropped = r.await_pending(&mut dropped).await.unwrap_err();
         assert!(dropped.downcast_ref::<NarUnavailable>().is_none());
     }
 

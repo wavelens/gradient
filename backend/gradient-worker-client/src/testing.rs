@@ -260,13 +260,16 @@ impl ProtoPeer {
     }
 
     pub async fn pull_nar(&self, job_id: &str, store_path: &str) -> Result<Vec<u8>> {
-        let pending = self.nar_recv.register(job_id, store_path);
+        let mut pending = self.nar_recv.begin_download(job_id, store_path);
+        self.nar_recv.register(&mut pending, 0).await;
         self.send(ClientMessage::NarRequest {
             job_id: job_id.into(),
             paths: vec![store_path.into()],
         })
         .await?;
-        let payload = tokio::time::timeout(SCRIPT_TIMEOUT, self.nar_recv.await_pending(pending))
+        pending.mark_request_sent();
+        let delivered = self.nar_recv.await_pending(&mut pending);
+        let payload = tokio::time::timeout(SCRIPT_TIMEOUT, delivered)
             .await
             .context("the authority never served the NAR")??;
         Ok(payload.read_bytes().await?.into_owned())
