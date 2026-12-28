@@ -433,6 +433,15 @@ mod tests {
     }
 
     #[test]
+    fn the_evaluation_limit_is_only_set_by_the_admin() {
+        let unset = parse(&[]).expect("defaults");
+        let one = parse(&["--eval-max-concurrent", "1"]).expect("an explicit limit");
+
+        assert_eq!(unset.eval.max_concurrent, None);
+        assert_eq!(one.eval.max_concurrent, NonZeroU32::new(1));
+    }
+
+    #[test]
     fn daemon_connection_pool_size_is_16_when_builds_disabled_and_unconfigured() {
         let mut config = parse(&["--build-max-concurrent", "32"]).expect("defaults");
         config.capabilities.build = false;

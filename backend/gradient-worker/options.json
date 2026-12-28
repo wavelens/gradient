@@ -351,9 +351,9 @@
     "field": "max_concurrent",
     "flag": "eval-max-concurrent",
     "env": "GRADIENT_WORKER_EVAL_MAX_CONCURRENT",
-    "type": "NonZeroU32",
-    "description": "Maximum simultaneous evaluations.",
-    "default": "1",
+    "type": "Option<NonZeroU32>",
+    "description": "Maximum number of concurrent evaluations. Default settings (`null`) let workers only accept a second evaluation when enough RAM, CPU cores and free evaluation subprocesses are available. Explicit numbers give a fixed limit and two evaluations never run at the same time with `1`.",
+    "default": null,
     "values": []
   },
   {

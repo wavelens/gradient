@@ -5,6 +5,7 @@
  */
 
 pub(crate) mod cluster;
+mod eval_limit;
 mod id;
 mod jobs;
 mod local_store_path_bloom_filter_sender;
@@ -37,6 +38,7 @@ use gradient_worker_client::connection::handshake::{perform_dialed_handshake, pe
 use gradient_worker_client::reconnect::RunOutcome;
 use tokio_util::sync::CancellationToken;
 
+pub(crate) use eval_limit::{extra_eval_memory_check, update_eval_limit_from_host_usage};
 pub(crate) use id::load_or_generate_id;
 use jobs::WorkerJobs;
 use local_store_path_bloom_filter_sender::build_local_store_bloom_filter_chunks;

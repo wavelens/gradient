@@ -268,9 +268,8 @@ pub struct NixDaemonArgs {
 #[config_group("eval", env = "worker_eval")]
 #[derive(Args, Debug, Clone)]
 pub struct EvalArgs {
-    /// Maximum simultaneous evaluations.
-    #[arg(default_value = "1")]
-    pub max_concurrent: NonZeroU32,
+    /// Maximum number of concurrent evaluations. Default settings (`null`) let workers only accept a second evaluation when enough RAM, CPU cores and free evaluation subprocesses are available. Explicit numbers give a fixed limit and two evaluations never run at the same time with `1`.
+    pub max_concurrent: Option<NonZeroU32>,
 
     /// Maximum number of evaluation subprocesses in the pool. Evaluation can start with 4
     /// subprocesses and add more for long-running work. The default `null` is the number of host

@@ -7,7 +7,7 @@
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use gradient_util::sync::Mutex;
 use gradient_wire::messages::JobKind;
@@ -25,21 +25,72 @@ struct SessionSlotEntry {
     kinds: [SessionJobSlotDemand; 3],
 }
 
+pub(crate) type HasMemoryForOneMore = Arc<dyn Fn(u32) -> bool + Send + Sync>;
+
 pub(crate) struct JobSlotCounts {
-    max_jobs_per_kind: [u32; 3],
+    max_jobs_per_kind: [AtomicU32; 3],
     sessions: Mutex<BTreeMap<u64, SessionSlotEntry>>,
     next_session_id: AtomicU64,
     counts_changed_sender: watch::Sender<()>,
+    check_ram_for_extra_eval: Option<HasMemoryForOneMore>,
 }
 
 impl JobSlotCounts {
     pub(crate) fn new(max_flake: u32, max_build: u32, max_exec: u32) -> Arc<Self> {
+        Self::with_ram_check([max_flake, max_build, max_exec], None)
+    }
+
+    pub(crate) fn new_without_evaluation_limit(
+        max_build: u32,
+        max_exec: u32,
+        check_ram_for_extra_eval: HasMemoryForOneMore,
+    ) -> Arc<Self> {
+        Self::with_ram_check([1, max_build, max_exec], Some(check_ram_for_extra_eval))
+    }
+
+    fn with_ram_check(
+        max_jobs_per_kind: [u32; 3],
+        check_ram_for_extra_eval: Option<HasMemoryForOneMore>,
+    ) -> Arc<Self> {
         Arc::new(Self {
-            max_jobs_per_kind: [max_flake, max_build, max_exec],
+            max_jobs_per_kind: max_jobs_per_kind.map(AtomicU32::new),
             sessions: Mutex::default(),
             next_session_id: AtomicU64::new(0),
             counts_changed_sender: watch::Sender::new(()),
+            check_ram_for_extra_eval,
         })
+    }
+
+    pub(crate) fn set_max_from_running(&self, max_for_running: impl FnOnce(u32) -> u32) {
+        let sessions = self.sessions.lock();
+        let max = max_for_running(sum_used_for_kind(&sessions, EVALUATION_INDEX));
+        let changed = self.max_jobs_per_kind[EVALUATION_INDEX].swap(max, Ordering::Relaxed) != max;
+        drop(sessions);
+        if changed {
+            self.counts_changed_sender.send_replace(());
+        }
+    }
+
+    fn refresh_evaluation_max(&self, sessions: &BTreeMap<u64, SessionSlotEntry>) -> bool {
+        if self.check_ram_for_extra_eval.is_none() {
+            return false;
+        }
+        let max = sum_used_for_kind(sessions, EVALUATION_INDEX).max(1);
+        self.max_jobs_per_kind[EVALUATION_INDEX].swap(max, Ordering::Relaxed) != max
+    }
+
+    fn has_memory_beside_running(
+        &self,
+        sessions: &BTreeMap<u64, SessionSlotEntry>,
+        index: usize,
+    ) -> bool {
+        let running = sum_used_for_kind(sessions, index);
+        index != EVALUATION_INDEX
+            || running == 0
+            || self
+                .check_ram_for_extra_eval
+                .as_ref()
+                .is_none_or(|has_memory| has_memory(running))
     }
 
     pub(crate) fn register_session(self: &Arc<Self>) -> SessionSlots {
@@ -80,6 +131,9 @@ impl SessionSlotUsage {
         let before = *entry;
         let result = change(entry);
         let changed = *entry != before;
+        if entry.kinds[EVALUATION_INDEX].used != before.kinds[EVALUATION_INDEX].used {
+            self.shared_counts.refresh_evaluation_max(&sessions);
+        }
         drop(sessions);
         if changed {
             self.shared_counts.counts_changed_sender.send_replace(());
@@ -147,12 +201,18 @@ impl SessionSlots {
             }
         };
         set_used(&mut sessions, occupied);
-        let limit = job_limit(shared_counts, &sessions, *session_id, index, own_demand);
-        let reserved = occupied < limit;
+        let mut limit = job_limit(shared_counts, &sessions, *session_id, index, own_demand);
+        let mut reserved = occupied < limit;
+        if reserved && !shared_counts.has_memory_beside_running(&sessions, index) {
+            reserved = false;
+            limit = occupied;
+        }
         if reserved {
             set_used(&mut sessions, occupied + 1);
         }
-        let changed = sessions.get(session_id) != Some(&before);
+        let max_changed =
+            index == EVALUATION_INDEX && shared_counts.refresh_evaluation_max(&sessions);
+        let changed = max_changed || sessions.get(session_id) != Some(&before);
         drop(sessions);
         if changed {
             shared_counts.counts_changed_sender.send_replace(());
@@ -204,10 +264,10 @@ impl SessionSlots {
 impl Drop for SessionSlots {
     fn drop(&mut self) {
         let shared_counts = &self.slot_usage.shared_counts;
-        shared_counts
-            .sessions
-            .lock()
-            .remove(&self.slot_usage.session_id);
+        let mut sessions = shared_counts.sessions.lock();
+        sessions.remove(&self.slot_usage.session_id);
+        shared_counts.refresh_evaluation_max(&sessions);
+        drop(sessions);
         shared_counts.counts_changed_sender.send_replace(());
     }
 }
@@ -216,6 +276,13 @@ fn drop_demand(entry: &mut SessionSlotEntry) {
     for counts in &mut entry.kinds {
         counts.demand = 0;
     }
+}
+
+fn sum_used_for_kind(sessions: &BTreeMap<u64, SessionSlotEntry>, index: usize) -> u32 {
+    sessions
+        .values()
+        .map(|entry| entry.kinds[index].used)
+        .fold(0, u32::saturating_add)
 }
 
 fn job_limit(
@@ -229,17 +296,14 @@ fn job_limit(
         return 0;
     };
     let own_used = own.kinds[index].used;
-    let used_by_all = sessions
-        .values()
-        .map(|entry| entry.kinds[index].used)
-        .fold(0, u32::saturating_add);
-    let free = shared_counts.max_jobs_per_kind[index].saturating_sub(used_by_all);
+    let max_jobs = shared_counts.max_jobs_per_kind[index].load(Ordering::Relaxed);
+    let free = max_jobs.saturating_sub(sum_used_for_kind(sessions, index));
     let connected: Vec<(u64, u32)> = sessions
         .iter()
         .filter(|(_, entry)| entry.connected)
         .map(|(id, entry)| {
             let demand = entry.kinds[index].demand;
-            (*id, demand.min(shared_counts.max_jobs_per_kind[index]))
+            (*id, demand.min(max_jobs))
         })
         .collect();
     let Some(own_position) = connected.iter().position(|(id, _)| *id == session_id) else {
@@ -257,9 +321,11 @@ fn job_limit(
 
 pub(crate) const JOB_KINDS_BY_INDEX: [JobKind; 3] = [JobKind::Flake, JobKind::Build, JobKind::Exec];
 
+const EVALUATION_INDEX: usize = 0;
+
 pub(crate) fn job_kind_index(kind: &JobKind) -> usize {
     match kind {
-        JobKind::Flake => 0,
+        JobKind::Flake => EVALUATION_INDEX,
         JobKind::Build => 1,
         JobKind::Exec => 2,
     }
@@ -301,13 +367,86 @@ pub(crate) fn split_free_slots_by_demand(free: u32, demand_by_session: &[u32]) -
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gradient_wire::messages::JobKind::Build;
+    use gradient_wire::messages::JobKind::{Build, Flake};
+    use std::sync::atomic::AtomicBool;
     use std::time::Duration;
 
     fn connected_session(counts: &Arc<JobSlotCounts>) -> SessionSlots {
         let session = counts.register_session();
         session.mark_connected();
         session
+    }
+
+    fn counts_on_a_host_with_free_memory() -> (Arc<JobSlotCounts>, Arc<AtomicBool>) {
+        let memory_free = Arc::new(AtomicBool::new(true));
+        let check = Arc::clone(&memory_free);
+        let counts = JobSlotCounts::new_without_evaluation_limit(
+            8,
+            0,
+            Arc::new(move |_| check.load(Ordering::Relaxed)),
+        );
+        (counts, memory_free)
+    }
+
+    #[test]
+    fn an_evaluation_after_an_ended_one_waits_for_a_fresh_memory_check() {
+        let (counts, memory_free) = counts_on_a_host_with_free_memory();
+        let session = connected_session(&counts);
+        assert_eq!(session.try_reserve_job_slot(&Flake, 0, None), Ok(()));
+        assert_eq!(session.try_reserve_job_slot(&Flake, 1, None), Err(1));
+        counts.set_max_from_running(|running| running + 1);
+        assert_eq!(session.try_reserve_job_slot(&Flake, 1, None), Ok(()));
+        assert_eq!(session.job_limit_for_kind(&Flake), 2);
+
+        memory_free.store(false, Ordering::Relaxed);
+        session.set_used_job_count(&Flake, 1);
+
+        assert_eq!(session.job_limit_for_kind(&Flake), 1);
+        assert_eq!(session.try_reserve_job_slot(&Flake, 1, None), Err(1));
+    }
+
+    #[test]
+    fn memory_that_filled_up_after_the_permission_declines_the_evaluation() {
+        let (counts, memory_free) = counts_on_a_host_with_free_memory();
+        let session = connected_session(&counts);
+        session.set_used_job_count(&Flake, 1);
+        counts.set_max_from_running(|running| running + 1);
+        assert_eq!(session.job_limit_for_kind(&Flake), 2);
+
+        memory_free.store(false, Ordering::Relaxed);
+
+        assert_eq!(session.try_reserve_job_slot(&Flake, 1, None), Err(1));
+        assert_eq!(session.job_limit_for_kind(&Flake), 1);
+        assert_eq!(session.used_slot_count(&Flake), 1);
+    }
+
+    #[test]
+    fn a_session_that_ends_takes_the_evaluation_permission_with_it() {
+        let (counts, _) = counts_on_a_host_with_free_memory();
+        let ended = connected_session(&counts);
+        let session = connected_session(&counts);
+        ended.set_used_job_count(&Flake, 1);
+        session.set_used_job_count(&Flake, 1);
+        assert_eq!(session.job_limit_for_kind(&Flake), 1);
+        counts.set_max_from_running(|running| running + 1);
+
+        drop(ended);
+
+        assert_eq!(session.job_limit_for_kind(&Flake), 1);
+    }
+
+    #[test]
+    fn a_fixed_evaluation_number_ignores_started_and_ended_evaluations() {
+        let counts = JobSlotCounts::new(2, 8, 0);
+        let session = connected_session(&counts);
+        assert_eq!(session.try_reserve_job_slot(&Flake, 0, None), Ok(()));
+        assert_eq!(session.try_reserve_job_slot(&Flake, 1, None), Ok(()));
+        assert_eq!(session.try_reserve_job_slot(&Flake, 2, None), Err(2));
+
+        session.set_used_job_count(&Flake, 1);
+
+        assert_eq!(session.job_limit_for_kind(&Flake), 2);
+        assert_eq!(session.try_reserve_job_slot(&Flake, 1, None), Ok(()));
     }
 
     #[test]
@@ -407,6 +546,40 @@ mod tests {
 
         old.set_request_job_unanswered(&Build, false);
         assert_eq!(new.job_limit_for_kind(&Build), 8);
+    }
+
+    #[test]
+    fn running_jobs_are_counted_over_all_sessions() {
+        let counts = JobSlotCounts::new(4, 8, 0);
+        let outbound = connected_session(&counts);
+        let dialled = connected_session(&counts);
+        outbound.set_used_job_count(&Flake, 2);
+        dialled.set_used_job_count(&Flake, 1);
+        dialled.set_used_job_count(&Build, 5);
+        outbound.mark_disconnected();
+
+        let mut running = 0;
+        counts.set_max_from_running(|count| {
+            running = count;
+            count
+        });
+        assert_eq!(running, 3);
+    }
+
+    #[tokio::test]
+    async fn only_a_changed_evaluation_maximum_wakes_the_sessions() {
+        let (counts, _) = counts_on_a_host_with_free_memory();
+        let mut session = connected_session(&counts);
+        session.set_used_job_count(&Flake, 1);
+        session.changed().await;
+
+        counts.set_max_from_running(|running| running);
+        assert!(!session.change_receiver.has_changed().unwrap());
+        counts.set_max_from_running(|running| running + 1);
+
+        assert!(session.change_receiver.has_changed().unwrap());
+        assert_eq!(session.job_limit_for_kind(&Flake), 2);
+        assert_eq!(session.job_limit_for_kind(&Build), 8);
     }
 
     #[tokio::test]

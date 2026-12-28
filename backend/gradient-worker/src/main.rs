@@ -195,11 +195,24 @@ fn main() -> Result<()> {
             });
         }
 
-        let job_slot_counts = JobSlotCounts::new(
-            config.eval.max_concurrent.get(),
-            config.build.max_concurrent.get(),
-            executor.max_exec_jobs(),
-        );
+        let max_build = config.build.max_concurrent.get();
+        let max_exec = executor.max_exec_jobs();
+        let job_slot_counts = if let Some(max) = config.eval.max_concurrent {
+            JobSlotCounts::new(max.get(), max_build, max_exec)
+        } else {
+            let pool = executor.evaluator.resolver().config().clone();
+            let has_memory = worker::extra_eval_memory_check(pool.clone());
+            let slot_counts = JobSlotCounts::new_without_evaluation_limit(
+                max_build,
+                max_exec,
+                has_memory.clone(),
+            );
+            #[expect(clippy::disallowed_methods, reason = "returns once the worker stops")]
+            tokio::spawn(stop.clone().run_until_cancelled_owned(
+                worker::update_eval_limit_from_host_usage(slot_counts.clone(), pool, has_memory),
+            ));
+            slot_counts
+        };
 
         if let Some(listener) = listener {
             if config.accepted_server_tokens_file.is_none() {

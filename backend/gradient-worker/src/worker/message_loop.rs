@@ -1701,7 +1701,7 @@ mod tests {
         };
         let executor = super::super::test_executor(gcroots.path());
         let slot_counts = JobSlotCounts::new(
-            config.eval.max_concurrent.get(),
+            1,
             config.build.max_concurrent.get(),
             executor.max_exec_jobs(),
         );
@@ -1758,7 +1758,7 @@ mod tests {
         vec![
             ClientMessage::JobLimit {
                 kind: JobKind::Flake,
-                limit: state.config.eval.max_concurrent.get(),
+                limit: 1,
             },
             ClientMessage::JobLimit {
                 kind: JobKind::Build,
@@ -2006,10 +2006,7 @@ mod tests {
             None,
             false,
         );
-        assert_eq!(
-            state.occupied(JobKind::Flake),
-            state.config.eval.max_concurrent.get()
-        );
+        assert_eq!(state.occupied(JobKind::Flake), 1);
 
         state
             .route(ServerMessage::FetchInput {
@@ -2304,7 +2301,6 @@ mod tests {
                 *PROTO_VERSIONS.end(),
             )
             .await;
-        let max_eval = state.config.eval.max_concurrent.get();
         let max_build = state.config.build.max_concurrent.get();
         assert_eq!(
             state.executor.max_exec_jobs(),
@@ -2340,13 +2336,36 @@ mod tests {
             vec![
                 ClientMessage::JobLimit {
                     kind: JobKind::Flake,
-                    limit: max_eval
+                    limit: 1
                 },
                 ClientMessage::JobLimit {
                     kind: JobKind::Build,
                     limit: max_build
                 },
             ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_changed_evaluation_limit_is_sent_to_the_server() {
+        let (mut state, mut server, slot_counts, _gcroots) =
+            start_fake_protocol_server_connect_worker_and_make_message_loop_state(
+                &[],
+                *PROTO_VERSIONS.end(),
+            )
+            .await;
+        state.send_changed_job_limits().await.unwrap();
+        read_messages_until_end_marker(&state, &mut server).await;
+
+        slot_counts.set_max_from_running(|_| 2);
+        state.send_changed_job_limits().await.unwrap();
+
+        assert_eq!(
+            read_messages_until_end_marker(&state, &mut server).await,
+            vec![ClientMessage::JobLimit {
+                kind: JobKind::Flake,
+                limit: 2
+            }]
         );
     }
 
