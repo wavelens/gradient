@@ -401,7 +401,18 @@ pub(crate) async fn settle_evaluation_after_repair(
 
     gradient_db::exec_jobs::create::for_evaluation(&ctx.worker_db, evaluation_id, &ctx.config.exec)
         .await?;
-    gradient_db::status::check_evaluation_done(ctx, evaluation_id).await?;
+    recount_and_check_done(ctx, evaluation_id).await
+}
+
+/// The transaction for the build job and the transaction for the status change can interleave.
+/// The graph writer can run the recount only after both transactions commit, so the counts are
+/// exact.
+pub(crate) async fn recount_and_check_done(
+    ctx: &DbContext,
+    evaluation: EvaluationId,
+) -> Result<()> {
+    gradient_db::evaluations::counters::recount_evaluations(&ctx.worker_db, &[evaluation]).await?;
+    gradient_db::status::check_evaluation_done(ctx, evaluation).await?;
     Ok(())
 }
 

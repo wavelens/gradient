@@ -1149,8 +1149,8 @@ async fn build_below_a_skipped_build_is_wanted_by_a_new_parent(b_runs: bool) {
         (true, true, BuildStatus::Created),
         "sb(B) wanted after the recheck, wanted and status after the retry"
     );
-    let report = case.finish_with_drift().await;
-    assert_eq!(report.total() - report.eval_counter_drift, 0, "{report:?}");
+    case.stream_completed(e2).await;
+    case.finish().await;
 }
 
 #[tokio::test]
@@ -1161,6 +1161,54 @@ async fn w_a_running_build_below_a_skipped_build_is_wanted_by_a_new_parent() {
 #[tokio::test]
 async fn w_a_waiting_build_below_a_skipped_build_is_wanted_by_a_new_parent() {
     build_below_a_skipped_build_is_wanted_by_a_new_parent(false).await;
+}
+
+#[tokio::test]
+async fn a_build_failing_during_open_parent_transaction_makes_evaluation_failed_with_exact_counters()
+ {
+    let (e1, e2) = (EvaluationId::now_v7(), EvaluationId::now_v7());
+    let case = Case::start(shape().evaluation(e1).evaluation(e2)).await;
+    let first = case
+        .tasked(
+            e1,
+            vec![
+                with_attr(with_output(drv(A1, &[B]), A1_OUT), "pkg.a1"),
+                with_output(drv(B, &[]), B_OUT),
+            ],
+        )
+        .await;
+    case.walk(first).await;
+    case.upstream_probed(&[A1, B]).await;
+    case.override_sb(B, |build| build.status = BuildStatus::Building)
+        .await;
+    let second = case
+        .tasked(
+            e2,
+            vec![with_attr(with_output(drv(A2, &[B]), A2_OUT), "pkg.a2")],
+        )
+        .await;
+    let failure_of_b = permanent_failure_of(&case, B).await;
+    let release = pause_before_commit("record");
+
+    let recorded = ask(&case, |reply| GraphMsg::Record(second, reply));
+    until_paused().await;
+    let mut failed = ask(&case, |reply| GraphMsg::Transition(failure_of_b, reply));
+    assert!(still_open(&mut failed).await, "the failure of B is open");
+    release.notify_one();
+    answer(recorded, "the batch").await;
+    answer(failed, "the failure of B").await;
+    case.stream_completed(e2).await;
+
+    case.upstream_probed(&[A2, B]).await;
+    case.override_sb(B, |build| build.status = BuildStatus::Building)
+        .await;
+    case.build_failed(B, BuildFailureKind::Permanent, &[]).await;
+    assert_eq!(
+        (case.counters(e2).await, case.evaluation_status(e2).await),
+        ([2, 0, 2, 0, 0], EvaluationStatus::Failed),
+        "counters(E2) and evaluation(E2).status"
+    );
+    case.finish().await;
 }
 
 fn a_above_running_b(evaluation: EvaluationId) -> Shape {

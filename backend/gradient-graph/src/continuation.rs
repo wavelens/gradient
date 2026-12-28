@@ -10,7 +10,7 @@ use gradient_db::exec_jobs::{continuations, create};
 use gradient_db::scheduling::assignment_record::{
     CONTINUE_KEY_PREFIX, EvaluationAttemptCounts, eval_attempts,
 };
-use gradient_db::status::{EvaluationFailure, check_evaluation_done, insert_worker_message};
+use gradient_db::status::{EvaluationFailure, insert_worker_message};
 use gradient_entity::evaluation_message::MessageLevel;
 use gradient_entity::exec_job_continuation::ContinuationStatus;
 use gradient_types::ids::{EvaluationId, ExecJobId};
@@ -19,6 +19,7 @@ use tracing::info;
 
 use crate::messages::ContinuationOutcome;
 use crate::policy;
+use crate::transition::recount_and_check_done;
 
 const CONTINUE_MESSAGE_PREFIX: &str = "continue.json: ";
 
@@ -64,7 +65,7 @@ async fn done(ctx: &DbContext, exec_job: ExecJobId) -> Result<()> {
     };
 
     create::for_evaluation(&ctx.worker_db, evaluation, &ctx.config.exec).await?;
-    check_evaluation_done(ctx, evaluation).await?;
+    recount_and_check_done(ctx, evaluation).await?;
     Ok(())
 }
 
@@ -89,7 +90,7 @@ async fn failed(ctx: &DbContext, exec_job: ExecJobId, error: &str) -> Result<()>
         "nix-eval".to_owned(),
     )
     .await?;
-    check_evaluation_done(ctx, evaluation).await?;
+    recount_and_check_done(ctx, evaluation).await?;
     Ok(())
 }
 

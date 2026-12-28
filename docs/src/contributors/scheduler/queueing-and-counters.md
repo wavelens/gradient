@@ -157,6 +157,7 @@ The `evaluation` table holds five counter columns. They cover the shared builds 
 - **Fold:** `fold_shared_build_deltas` can run at the start of every waiting-state pass. One fold is a single `DELETE ... RETURNING` under advisory lock `640`. An instance that sees the lock taken can skip the fold. Rows held by another transaction (`SKIP LOCKED`) get skipped as well, and their deltas wait for the next pass. The fold never blocks on an evaluation row, so it cannot deadlock with the graph writer.
 - **Read:** `eval_counters` should return the folded columns plus the unfolded deltas.
 - **Counters answer only "not yet":** a naming and a transition in flight together can miss each other. Confirm a zero with `reachability::eval_blocked`. `recount_evaluations` can recount a contradicted value under the fold lock. The recount, like the fold, will skip an evaluation held by another transaction. The next contradicting read will recount that evaluation.
+- The graph writer can recompute the counters at the end of the derivation stream. All build jobs are committed by then. Later status changes reach the counters through triggers.
 - The consistency check can recount every in-flight evaluation. `eval_counter_drift` reports only the evaluations where folded columns plus pending deltas disagree with the recount.
 
 ## Naming and Adoption
