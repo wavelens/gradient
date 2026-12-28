@@ -10,16 +10,17 @@
     <button slot="actions"
         *appWritable="access()"
         grButton
-        label="New Trigger"
+        [label]="createPostTriggerLabel()"
         icon="add"
         (click)="startCreate()"
       ></button>
   }
   <app-settings-access-state-badge slot="after-title" [access]="access()" kind="task" permission="manageTriggers" showReadOnlyNote />
+  <app-task-repository-banner page="triggers" [projectUrlName]="projectName" [task]="taskAccessData()?.task" [access]="access()" />
   @if (activePollingTriggerThatChecksMoreOftenThanHourlyAfterPushTriggerHasFired(); as polling) {
     <gr-message-banner type="info" data-testid="polling-fallback">
       Push triggers start an evaluation for each push. An hourly poll can catch pushes that the Git host missed and pushes sent during downtime.
-      <button *appWritable="access()" grButton label="Poll every hour" icon="schedule" severity="secondary" size="small"
+      <button *appWritable="fileTriggerAccess()" grButton label="Poll every hour" icon="schedule" severity="secondary" size="small"
         [disabled]="rowBusy()" (click)="setPollingTriggerToHourly(polling)"></button>
     </gr-message-banner>
   }
@@ -36,7 +37,7 @@
     <button slot="empty-action"
       *appWritable="access()"
       grButton
-      label="New Trigger"
+      [label]="createPostTriggerLabel()"
       icon="add"
       (click)="startCreate()"
     ></button>
@@ -92,7 +93,7 @@
               ></button>
               @if (!trigger.is_default) {
                 <button
-                  *appWritable="access()"
+                  *appWritable="fileTriggerAccess()"
                   grButton
                   label="Make Default"
                   icon="star"
@@ -116,10 +117,10 @@
                   (click)="replaceTriggerSecretAndOpenNewSecretDialog(trigger)"
                 ></button>
               }
-              <app-item-settings-button [access]="access()" size="small" [disabled]="rowBusy()" (editOrViewClick)="startEdit(trigger)" />
+              <app-item-settings-button [access]="trigger.type === 'post_request' ? access() : fileTriggerAccess()" size="small" [disabled]="rowBusy()" (editOrViewClick)="startEdit(trigger)" />
               @if (!trigger.is_default) {
                 <button
-                  *appWritable="access()"
+                  *appWritable="trigger.type === 'post_request' ? access() : fileTriggerAccess()"
                   grButton
                   label="Delete"
                   icon="delete"
@@ -138,7 +139,7 @@
       }
     </div>
   </gr-load-state>
-  @if (missingTriggerConfigSuggestions().length && access().canEdit && !access().managed) {
+  @if (missingTriggerConfigSuggestions().length && fileTriggerAccess().canEdit && !fileTriggerAccess().managed) {
     <gr-settings-section title="Recommended Triggers">
       <div class="triggers-list" data-testid="trigger-suggestions">
         @for (suggestion of missingTriggerConfigSuggestions(); track suggestion.type) {
@@ -162,7 +163,7 @@
 <!-- Create Dialog -->
 <gr-dialog
   #createDialog
-  header="New Trigger"
+  [header]="createPostTriggerLabel()"
   [(visible)]="showCreateDialog"
   [error]="error()"
   [busy]="saving()"

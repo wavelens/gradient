@@ -16,7 +16,7 @@ import { TasksService } from '@core/services/tasks.service';
 import { BreadcrumbsService } from '@core/services/breadcrumbs.service';
 import { CanComponentDeactivate } from '@core/guards/unsaved-changes.guard';
 import { repositoryHost } from '@shared/git';
-import { SettingsAccessStateBadgeComponent, requestIfProjectMember } from '@shared/access';
+import { SettingsAccessStateBadgeComponent, TaskRepositoryBannerComponent, requestIfProjectMember } from '@shared/access';
 import { injectTaskAccessData } from '@core/resolvers/inject-access';
 import { getFirstTaskRepositoryStatusCheckStepWithSuggestedFixKey } from '@shared/git-host-connections/task-repository-status-check-summary.component';
 import { TaskSettingsNavigationComponent } from '../task-settings-navigation/task-settings-navigation.component';
@@ -37,6 +37,7 @@ import { RepositoryCommitStatusComponent } from './repository-commit-status.comp
     RepositoryIncomingEventsComponent,
     RepositoryCommitStatusComponent,
     SettingsAccessStateBadgeComponent,
+    TaskRepositoryBannerComponent,
   ],
   template: `
     <gr-page-layout width="settings" [breadcrumb]="breadcrumb()" title="Repository">
@@ -45,9 +46,12 @@ import { RepositoryCommitStatusComponent } from './repository-commit-status.comp
         <app-settings-access-state-badge slot="after-title" [access]="taskAccess()?.access" kind="task" showReadOnlyNote />
       }
       @if (state(); as repo) {
-        <app-repository-access [project]="projectName" [task]="taskName" [state]="repo" [gitHost]="gitHost()"
+        @if (taskAccess(); as data) {
+          <app-task-repository-banner page="repository" [projectUrlName]="projectName" [task]="data.task" [access]="data.access" />
+        }
+        <app-repository-access [project]="projectName" [task]="taskName" [state]="repo" [gitHost]="gitHost()" [definedInRepo]="definedInRepo()"
           [hasPrimaryAction]="stepWithPrimaryAction() === 'repository'" (changed)="load()" />
-        <app-repository-git-host-connection [project]="projectName" [task]="taskName" [state]="repo"
+        <app-repository-git-host-connection [project]="projectName" [task]="taskName" [state]="repo" [definedInRepo]="definedInRepo()"
           [hasPrimaryAction]="stepWithPrimaryAction() === 'connection'" (saved)="state.set($event)" (changed)="load()" />
         <app-repository-incoming-events [project]="projectName" [task]="taskName" [state]="repo"
           [hasPrimaryAction]="stepWithPrimaryAction() === 'incoming_events'" (changed)="load()" />
@@ -68,6 +72,7 @@ export class TaskRepositoryComponent implements OnInit, CanComponentDeactivate {
   private gitHostConnections = inject(GitHostConnectionsApi);
   private destroyRef = inject(DestroyRef);
   protected taskAccess = injectTaskAccessData();
+  protected definedInRepo = computed(() => !!this.taskAccess()?.task.source_repository);
 
   private access = viewChild(RepositoryAccessComponent);
   private loadRequest?: Subscription;

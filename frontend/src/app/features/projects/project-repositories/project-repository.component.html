@@ -1,0 +1,162 @@
+<!--
+  SPDX-FileCopyrightText: 2026 Wavelens GmbH <info@wavelens.io>
+
+  SPDX-License-Identifier: AGPL-3.0-only
+-->
+
+<gr-page-layout width="settings" [breadcrumb]="breadcrumb()" [title]="path()">
+  @if (!outsideStateFile()) {
+    <app-settings-access-state-badge slot="after-title" [access]="access()" kind="project" permission="editTask" showReadOnlyNote />
+  }
+  <app-project-settings-navigation slot="settings-navigation" [projectUrlName]="projectName" />
+  @if (repository() && access().canEdit && !outsideStateFile()) {
+    <button slot="actions" grButton label="Sync" icon="sync" [loading]="syncing()" (click)="sync()"></button>
+  }
+
+  <gr-load-state
+    [loading]="loading() && !repository()"
+    [error]="loadError()"
+    [empty]="!repository()"
+    loadingMessage="Loading repository..."
+    errorTitle="Failed to load the repository"
+    emptyIcon="source"
+    emptyTitle="Repository not found"
+    emptyMessage="This project doesn't contain the repository."
+    (retry)="loadRepository()"
+  >
+    @if (repository(); as entry) {
+      @if (outsideStateFile()) {
+        <gr-message-banner type="warning" heading="Not in the state file" data-testid="outside-state-file">
+          @if (access().canEdit) {
+            Gradient can't sync this repository. Add it to the state file or remove it here.
+            <a [href]="stateFileGuideUrl" target="_blank" rel="noopener noreferrer">Repositories in the state file</a>
+          } @else {
+            Gradient can't sync this repository. An admin can add it to the state file.
+          }
+        </gr-message-banner>
+      } @else if (entry.last_sync_failed) {
+        <gr-message-banner type="error" heading="Last sync failed" data-testid="sync-error">
+          <span class="sync-error-text">
+            @for (part of syncErrorParts(); track $index) {
+              @if (part.code) {
+                <code>{{ part.text }}</code>
+              } @else {
+                <span>{{ part.text }}</span>
+              }
+            } @empty {
+              Members with the role Write or Admin can see the reason.
+            }
+          </span>
+          @if (entry.last_sync_error) {
+            <div>Start a sync after the fix.</div>
+          }
+          @if (entry.last_failed_commit_hash; as commit) {
+            @if (failedCommitUrl(); as url) {
+              <a [href]="url" target="_blank" rel="noopener noreferrer">Commit {{ commitLabel(commit) }}</a>
+            } @else {
+              Commit {{ commitLabel(commit) }}
+            }
+            ·
+          }
+          @if (entry.last_sync_error) {
+            <a [href]="fieldsUrl" target="_blank" rel="noopener noreferrer">Fields of gradient.toml</a>
+          } @else {
+            <a [routerLink]="membersPageLink">Members</a>
+          }
+        </gr-message-banner>
+      }
+
+      <gr-settings-section>
+        <gr-row icon="source">
+          @if (webUrl(); as url) {
+            <a class="text-link repository-url" [href]="url" target="_blank" rel="noopener noreferrer">{{ entry.repository }}</a>
+          } @else {
+            <span class="repository-url">{{ entry.repository }}</span>
+          }
+          <span slot="meta">
+            @if (entry.gradient_sync_finished_at) {
+              {{ entry.last_sync_failed ? 'Last sync failed' : 'Last sync' }} {{ entry.gradient_sync_finished_at | relativeTime }}
+            } @else {
+              No sync yet
+            }
+            @if (entry.last_applied_commit_hash; as commit) {
+              · {{ entry.last_sync_failed ? 'Tasks still from commit' : 'Tasks from commit' }}
+              @if (commitUrl(); as url) {
+                <a class="text-link" [href]="url" target="_blank" rel="noopener noreferrer">{{ commitLabel(commit) }}</a>
+              } @else {
+                {{ commitLabel(commit) }}
+              }
+            }
+          </span>
+        </gr-row>
+        @if (!outsideStateFile()) {
+          <gr-divider />
+          <gr-row icon="hub">
+            @if (entry.git_host_connection) {
+              <a class="text-link" [routerLink]="connectionsPageLink">{{ entry.git_host_connection_display_name }}</a>
+            } @else {
+              No Git host connection
+            }
+            @if (!entry.sync_on_push) {
+              <gr-badge severity="warning" data-testid="push-badge">No sync on push</gr-badge>
+            }
+            <gr-label-explanation-button data-testid="push-sync" iconButtonAriaLabel="About the Git host connection" [explanationText]="describePushSync(entry)" />
+            @if (canChangeRepository()) {
+              <button
+                slot="actions"
+                grButton
+                size="small"
+                severity="secondary"
+                [label]="entry.git_host_connection ? 'Change connection' : 'Select connection'"
+                (click)="repositoryToConnect.set(entry)"
+              ></button>
+            }
+          </gr-row>
+        }
+      </gr-settings-section>
+
+      <gr-settings-section
+        title="Tasks"
+        [description]="outsideStateFile() ? '' : 'Syncs create and update the tasks from the gradient.toml file on the default branch.'"
+        [card]="!entry.tasks.length"
+      >
+        @if (entry.tasks.length) {
+          <gr-row-list>
+            @for (task of entry.tasks; track task.name) {
+              <gr-row [link]="links.task(projectName, task.name)" [linkLabel]="'Open task ' + task.name">
+                {{ task.name }}
+                @if (!task.active) {
+                  <gr-badge severity="neutral" showStatusDot>Inactive</gr-badge>
+                }
+                @if (task.display_name !== task.name) {
+                  <span slot="meta">{{ task.display_name }}</span>
+                }
+              </gr-row>
+            }
+          </gr-row-list>
+        } @else {
+          <span class="text-secondary">No tasks</span>
+        }
+      </gr-settings-section>
+
+      @if (canRemove()) {
+        <gr-settings-section title="Danger Zone" danger>
+          <gr-row>
+            Remove repository
+            <gr-label-explanation-button
+              iconButtonAriaLabel="About the removal"
+              explanationText="Pushes start no sync after the removal. The tasks stay in the project by default."
+            />
+            <button slot="actions" grButton label="Remove repository" icon="delete" severity="danger" (click)="startRemove(entry)"></button>
+          </gr-row>
+        </gr-settings-section>
+      }
+    }
+  </gr-load-state>
+</gr-page-layout>
+
+<app-change-repository-git-host-dialog
+  [projectUrlName]="projectName"
+  [(repository)]="repositoryToConnect"
+  (repositorySaved)="showSavedConnection($event)"
+/>

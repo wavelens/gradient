@@ -62,5 +62,6 @@ export const MANAGED_ITEM_DISABLED_REASON = 'This item is managed by the server 
 
 export function accessDisabledReason(state: AccessState): string {
   if (state.managed) return MANAGED_ITEM_DISABLED_REASON;
+  if (state.definedInRepo) return 'The gradient.toml file in the repository is the source of this value. Change it there.';
   return 'You have read-only access';
 }

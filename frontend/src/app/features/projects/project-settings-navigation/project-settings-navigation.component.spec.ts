@@ -60,6 +60,7 @@ describe('ProjectSettingsNavigationComponent', () => {
     expect(await linkLabels({ permissions: ['viewProject', 'manageProjectSettings', 'manageWebhooks'], role: 'Admin' })).toEqual([
       ['General', '/project/acme/settings'],
       ['Members', '/project/acme/members'],
+      ['Repositories', '/project/acme/repositories'],
       ['Workers', '/project/acme/workers'],
       ['Cache subscriptions', '/project/acme/caches'],
       ['Git host connections', '/project/acme/git-host-connections'],
@@ -70,7 +71,7 @@ describe('ProjectSettingsNavigationComponent', () => {
 
   it('leaves out secrets and event notifications for a member who can only view', async () => {
     expect((await linkLabels({ permissions: ['viewProject'], role: 'View' })).map(([label]) => label))
-      .toEqual(['General', 'Members', 'Workers', 'Cache subscriptions', 'Git host connections']);
+      .toEqual(['General', 'Members', 'Repositories', 'Workers', 'Cache subscriptions', 'Git host connections']);
   });
 
   it.each([
@@ -90,6 +91,7 @@ describe('ProjectSettingsNavigationComponent', () => {
     expect(await linkLabels({ permissions: ['viewProject', 'manageProjectSettings', 'manageWebhooks'], role: 'Admin', enableNixChannels: true })).toEqual([
       ['General', '/project/acme/settings'],
       ['Members', '/project/acme/members'],
+      ['Repositories', '/project/acme/repositories'],
       ['Workers', '/project/acme/workers'],
       ['Cache subscriptions', '/project/acme/caches'],
       ['Git host connections', '/project/acme/git-host-connections'],
@@ -101,7 +103,7 @@ describe('ProjectSettingsNavigationComponent', () => {
 
   it('links Nix channels to a member who can only view while the project has them turned on', async () => {
     expect((await linkLabels({ permissions: ['viewProject'], role: 'View', enableNixChannels: true })).map(([label]) => label))
-      .toEqual(['General', 'Members', 'Workers', 'Cache subscriptions', 'Git host connections', 'Nix channels']);
+      .toEqual(['General', 'Members', 'Repositories', 'Workers', 'Cache subscriptions', 'Git host connections', 'Nix channels']);
   });
 
   it('follows the saved setting passed in by the General page over the resolved project', async () => {

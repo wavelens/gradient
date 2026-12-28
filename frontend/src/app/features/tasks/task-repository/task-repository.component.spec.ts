@@ -8,7 +8,7 @@ import { TestBed } from '@angular/core/testing';
 import { By } from '@angular/platform-browser';
 import { ActivatedRoute, convertToParamMap, provideRouter } from '@angular/router';
 import { Observable, Subject, of, throwError } from 'rxjs';
-import { TaskRepositoryResponse } from '@core/models';
+import { TaskDetailsResponse, TaskRepositoryResponse } from '@core/models';
 import { taskRepositoryStatusRepositoryReadableWithoutGitHostConnection } from './task-repository-status-check-test-fixtures.testing';
 import { TasksService } from '@core/services/tasks.service';
 import { ApiError } from '@core/services/api.service';
@@ -33,8 +33,8 @@ const state: TaskRepositoryResponse = {
   can_manage_integrations: true,
 };
 
-function render(getRepository: () => unknown, member = true, canEdit = member, tasks: object = {}, query: Record<string, string> = {}, gitHostConnections: object = {}) {
-  const data = taskAccessData({ managed: false, canEdit, canTrigger: canEdit });
+function render(getRepository: () => unknown, member = true, canEdit = member, tasks: object = {}, query: Record<string, string> = {}, gitHostConnections: object = {}, task: Partial<TaskDetailsResponse> = {}) {
+  const data = taskAccessData({ managed: false, canEdit, canTrigger: canEdit }, task);
   if (!member) data.taskAccess.task.permissions = [];
   TestBed.configureTestingModule({
     imports: [TaskRepositoryComponent],
@@ -145,5 +145,18 @@ describe('TaskRepositoryComponent', () => {
     const connection = fixture.debugElement.query(By.directive(RepositoryGitHostConnectionComponent)).componentInstance as RepositoryGitHostConnectionComponent;
     connection.changed.emit();
     expect(getRepository).toHaveBeenCalledTimes(3);
+  });
+});
+
+describe('TaskRepositoryComponent - task defined in gradient.toml', () => {
+  it('locks the repository URL and the connection', async () => {
+    const definedInRepo = { source_repository: 'r1', repository: state.repository };
+    const fixture = render(() => of({ ...state, can_create_connection: true }), true, true, {}, {}, {}, definedInRepo);
+    await fixture.whenStable();
+    fixture.detectChanges();
+    const root = fixture.nativeElement as HTMLElement;
+    expect(root.querySelector('[data-testid="defined-in-repository"]')).not.toBeNull();
+    expect(root.querySelector('[data-testid="edit-repository-url"]')).toBeNull();
+    expect(root.querySelector('[data-testid="new-connection"]')).toBeNull();
   });
 });

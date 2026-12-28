@@ -30,6 +30,7 @@
     </gr-message-banner>
   }
   @if (isViewerProjectMember(project)) {
+    <app-sync-failed-banner [projectUrlName]="projectName" />
     <gr-project-readiness-card showOnlyProblemItems [project]="projectName" [projectPermissions]="project.permissions" [projectSettingsAreManagedByServer]="project.managed" />
   }
   <gr-load-state

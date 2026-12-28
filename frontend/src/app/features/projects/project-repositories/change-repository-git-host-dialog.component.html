@@ -1,0 +1,36 @@
+<!--
+  SPDX-FileCopyrightText: 2026 Wavelens GmbH <info@wavelens.io>
+
+  SPDX-License-Identifier: AGPL-3.0-only
+-->
+
+<gr-dialog
+  [header]="repository()?.git_host_connection ? 'Change connection' : 'Select connection'"
+  [visible]="repository() !== null"
+  (visibleChange)="!$event && repository.set(null)"
+  [error]="error()"
+  [busy]="saving()"
+  width="520px"
+>
+  <p class="repository-url">{{ repository()?.repository }}</p>
+  <gr-form-field label="Git host connection" for="project-repository-connection" hint="Pushes on this connection start a sync.">
+    <gr-select
+      inputId="project-repository-connection"
+      [options]="connectionOptions() ?? []"
+      [placeholder]="error() ? '' : 'Loading connections...'"
+      [disabled]="connectionOptions() === null"
+      [ngModel]="connectionOptions() ? selectedConnectionId() : null"
+      (ngModelChange)="selectedConnectionId.set($event ?? '')"
+    />
+    <span slot="hint">
+      @if (suggestedConnectionId() && suggestedConnectionId() === selectedConnectionId()) {
+        Suggested connection for this repository. Save to use it.
+      }
+      <a [routerLink]="connectionsPageLink()">Manage Git host connections</a>
+    </span>
+  </gr-form-field>
+  <div grDialogFooter>
+    <button grButton label="Cancel" severity="secondary" (click)="repository.set(null)" [disabled]="saving()"></button>
+    <button grButton label="Save" icon="check" (click)="save()" [loading]="saving()" [disabled]="!canSaveConnection()"></button>
+  </div>
+</gr-dialog>

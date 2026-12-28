@@ -31,7 +31,7 @@ import {
   TooltipDirective,
 } from '@gradient/ui/ui';
 import { LabelHelpComponent } from '@shared/ui';
-import { WritableDirective, ItemSettingsButtonComponent, SettingsAccessStateBadgeComponent, AccessService, isViewerProjectMember, requestIfProjectMember } from '@shared/access';
+import { WritableDirective, ItemSettingsButtonComponent, SettingsAccessStateBadgeComponent, AccessService, isViewerProjectMember, requestIfProjectMember, TaskRepositoryBannerComponent, disableFileTaskEditing } from '@shared/access';
 import { injectTaskAccess, injectTaskAccessData, injectTaskAccessTo } from '@core/resolvers/inject-access';
 import {
   TriggerType,
@@ -149,6 +149,7 @@ function describeFireOutcome(outcome: FireOutcome): { text: string; evaluationId
     MessageBannerComponent,
     SettingsSectionComponent,
     TaskRepositoryStatusCheckSummaryComponent,
+    TaskRepositoryBannerComponent,
   ],
   templateUrl: './task-triggers.component.html',
   changeDetection: ChangeDetectionStrategy.Eager,
@@ -167,9 +168,12 @@ export class TaskTriggersComponent implements OnInit {
   private clock = inject(CurrentTimeSignal);
 
   private taskAccess = injectTaskAccess();
-  private taskAccessData = injectTaskAccessData();
+  protected taskAccessData = injectTaskAccessData();
   viewerIsProjectMember = computed(() => isViewerProjectMember(this.taskAccessData()?.task));
   access = injectTaskAccessTo('manageTriggers');
+  private definedInRepo = computed(() => !!this.taskAccessData()?.task.source_repository);
+  fileTriggerAccess = computed(() => disableFileTaskEditing(this.access(), this.definedInRepo()));
+  createPostTriggerLabel = computed(() => (this.definedInRepo() ? 'New POST Request Trigger' : 'New Trigger'));
 
   rowBusy = computed(
     () => this.firingId() !== null || this.makingDefaultId() !== null || this.triggerIdWithSecretBeingReplaced() !== null,
@@ -231,6 +235,7 @@ export class TaskTriggersComponent implements OnInit {
   ];
 
   get typeOptions(): Option<TriggerType>[] {
+    if (this.definedInRepo()) return this.triggerTypeOptions.filter((option) => option.value === 'post_request');
     return this.nixChannelsEnabled() || this.form.type === 'nix_channel_polling' ? this.nixChannelTypeOptions : this.triggerTypeOptions;
   }
 
@@ -321,7 +326,7 @@ export class TaskTriggersComponent implements OnInit {
     else this.saveCreate();
   }
 
-  startCreate(type: TriggerType = DEFAULT_FORM.type): void {
+  startCreate(type: TriggerType = this.definedInRepo() ? 'post_request' : DEFAULT_FORM.type): void {
     this.form = { ...DEFAULT_FORM };
     this.selectType(type);
     this.triggerFormChanges.mark();

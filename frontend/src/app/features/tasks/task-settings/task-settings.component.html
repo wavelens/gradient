@@ -10,22 +10,35 @@
 <gr-load-state [loading]="loading()" [error]="loadError()" [empty]="!task()" loadingMessage="Loading task settings..."
                errorTitle="Failed to load task settings" (retry)="loadTask()">
 @if (task(); as proj) {
+  <app-task-repository-banner page="general" [projectUrlName]="projectName" [task]="proj" [access]="access()" />
   <gr-settings-section>
-    <gr-form-field label="Name" for="task-name" [hint]="access().canEdit ? 'The name is part of the URL. Rename the name in the Danger Zone.' : 'The name is part of the URL.'">
+    <gr-form-field label="Name" for="task-name" [hint]="fileSettingsAccess().canEdit ? 'The name is part of the URL. Rename the name in the Danger Zone.' : 'The name is part of the URL.'">
+      @if (fileSettingsAccess().definedInRepo) {
+        <gr-icon slot="label" name="lock" size="sm" label="Set in gradient.toml" />
+      }
       <input grInput id="task-name" [value]="proj.name" disabled />
     </gr-form-field>
 
     <gr-form-field label="Display Name" for="task-display" required [invalid]="!!displayNameError" [error]="displayNameError ?? ''">
-      <input grInput id="task-display" [maxlength]="maxDisplayNameCharacterCount" [(ngModel)]="formData.display_name" [appManagedDisable]="access()" (keyup.enter)="saveSettings()" />
+      @if (fileSettingsAccess().definedInRepo) {
+        <gr-icon slot="label" name="lock" size="sm" label="Set in gradient.toml" />
+      }
+      <input grInput id="task-display" [maxlength]="maxDisplayNameCharacterCount" [(ngModel)]="formData.display_name" [appManagedDisable]="fileSettingsAccess()" (keyup.enter)="saveSettings()" />
     </gr-form-field>
 
     <gr-form-field label="Description" for="task-desc">
-      <textarea grInput id="task-desc" [(ngModel)]="formData.description" rows="3" [appManagedDisable]="access()"></textarea>
+      @if (fileSettingsAccess().definedInRepo) {
+        <gr-icon slot="label" name="lock" size="sm" label="Set in gradient.toml" />
+      }
+      <textarea grInput id="task-desc" [(ngModel)]="formData.description" rows="3" [appManagedDisable]="fileSettingsAccess()"></textarea>
     </gr-form-field>
 
     <gr-form-field label="Flake outputs to build" for="task-wildcard" required [invalid]="!!wildcardError" [error]="wildcardError ?? ''">
+      @if (fileSettingsAccess().definedInRepo) {
+        <gr-icon slot="label" name="lock" size="sm" label="Set in gradient.toml" />
+      }
       <gr-label-help slot="label" doc="reference/wildcards/" title="Pattern for selecting which outputs to evaluate" />
-      <app-wildcard-pattern-editor inputId="task-wildcard" [(ngModel)]="formData.wildcard" [appManagedDisable]="access()" (patternInputEnter)="saveSettings()" />
+      <app-wildcard-pattern-editor inputId="task-wildcard" [(ngModel)]="formData.wildcard" [appManagedDisable]="fileSettingsAccess()" (patternInputEnter)="saveSettings()" />
     </gr-form-field>
 
     @if (showsTaskKindChoice()) {
@@ -51,6 +64,9 @@
     </gr-form-field>
 
     <gr-form-field label="Trigger Concurrency" for="task-concurrency">
+      @if (fileSettingsAccess().definedInRepo) {
+        <gr-icon slot="label" name="lock" size="sm" label="Set in gradient.toml" />
+      }
       <gr-label-help slot="label" doc="concepts/projects-and-tasks/#concurrency" title="Determines how this task handles a new trigger event when an evaluation is already running." />
       <gr-select
         inputId="task-concurrency"
@@ -59,7 +75,7 @@
         optionLabel="label"
         optionValue="value"
         optionDisabled="disabled"
-        [appManagedDisable]="access()"
+        [appManagedDisable]="fileSettingsAccess()"
       />
     </gr-form-field>
 
@@ -98,8 +114,8 @@
         inputId="task-only-evaluate"
         [(ngModel)]="formData.only_evaluate"
         [binary]="true"
-        [appManagedDisable]="access()"
-        label="Only Evaluate"
+        [appManagedDisable]="fileSettingsAccess()"
+        [label]="fileSettingsAccess().definedInRepo ? 'Only Evaluate (set in gradient.toml)' : 'Only Evaluate'"
       />
     </gr-form-field>
 
@@ -183,7 +199,7 @@
       <span slot="meta">{{ proj.active ? 'Triggers start an evaluation.' : "Triggers don't start an evaluation. The Run button can still start an evaluation." }}</span>
       <button
         slot="actions"
-        *appWritable="access()"
+        *appWritable="fileSettingsAccess()"
         grButton
         [label]="proj.active ? 'Deactivate' : 'Activate'"
         [icon]="proj.active ? 'pause' : 'play_arrow'"
@@ -213,13 +229,13 @@
         noun="task"
         [currentUrlName]="taskName"
         [entityUuidToKeepOnRename]="proj.id"
-        [access]="access()"
+        [access]="fileSettingsAccess()"
         [names]="taskNameAvailability"
         [sendRenameRequestToServer]="renameTask"
         [settingsFormHasUnsavedChanges]="unsaved.changed()"
         (urlNameRenameAccepted)="afterRenameRememberDisplayNameForBreadcrumbsAndNavigateToNewSettingsUrl($event)"
       />
-      @if (accessService.isWritable(access())) {
+      @if (accessService.isWritable(fileSettingsAccess())) {
         <gr-row>
           Transfer Ownership
           <span slot="meta">Transfer this task to another project.</span>
@@ -232,6 +248,8 @@
               (click)="openTransferOwnershipDialogAndLoadTargetProjects()"
           ></button>
         </gr-row>
+      }
+      @if (accessService.isWritable(access())) {
         <gr-row>
           Delete old evaluations
           <span slot="meta">Delete completed evaluations that were created before a specified date. Running evaluations and the latest completed evaluation stay.</span>
@@ -249,18 +267,20 @@
             ></button>
           </div>
         </gr-row>
-        <gr-row>
-          Delete task
-          <span slot="meta">Delete this task completely along with all its evaluations, triggers, actions, and overrides of flake inputs.</span>
-          <button
-              slot="actions"
-              grButton
-              label="Delete task"
-              icon="delete"
-              severity="danger"
-              (click)="deleteTask()"
-          ></button>
-        </gr-row>
+        @if (!proj.source_repository || !proj.active) {
+          <gr-row>
+            Delete task
+            <span slot="meta">Delete this task completely along with all its evaluations, triggers, actions, and overrides of flake inputs.</span>
+            <button
+                slot="actions"
+                grButton
+                label="Delete task"
+                icon="delete"
+                severity="danger"
+                (click)="deleteTask()"
+            ></button>
+          </gr-row>
+        }
       }
     </gr-settings-section>
   }

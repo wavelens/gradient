@@ -50,7 +50,7 @@
         <button grButton severity="secondary" label="Install deploy key" icon="key" (click)="installDeployKey()" [loading]="installingKey()"
           [disabled]="installingKey()" data-testid="install-deploy-key"></button>
       }
-      @if (!editing()) {
+      @if (!editing() && !definedInRepo()) {
         <button grButton label="Edit URL" icon="edit" [severity]="editIsPrimary() ? 'primary' : 'secondary'" (click)="startEdit()"
           data-testid="edit-repository-url"></button>
       }

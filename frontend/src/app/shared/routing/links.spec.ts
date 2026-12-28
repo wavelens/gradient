@@ -41,8 +41,9 @@ const every: UrlTree[] = [
   links.projects(),
   links.createProject(),
   links.project('p'),
-  ...(['settings', 'members', 'workers', 'git-host-connections', 'secrets', 'keys', 'nix-channels', 'webhooks', 'notices', 'caches'] as const)
+  ...(['settings', 'members', 'repositories', 'workers', 'git-host-connections', 'secrets', 'keys', 'nix-channels', 'webhooks', 'notices', 'caches'] as const)
     .map((page) => links.projectPage('p', page)),
+  links.projectRepository('p', 'r'),
   links.workerMetrics('p', 'w'),
   links.connectRepositoryPath('p', 42),
   links.connectRepositoryTaskCreate('p', 'https://github.com/acme/app'),

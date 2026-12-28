@@ -512,6 +512,21 @@ export const routes: Routes = [
       },
 
       {
+        path: 'project/:project/repositories',
+        title: 'Self-Managed Repositories',
+        resolve: { projectAccess: projectAccessResolver },
+        loadComponent: () =>
+          import('./features/projects/project-repositories/project-repositories.component').then((m) => m.ProjectRepositoriesComponent),
+      },
+      {
+        path: 'project/:project/repositories/:repositoryId',
+        title: 'Project Repository',
+        resolve: { projectAccess: projectAccessResolver },
+        loadComponent: () =>
+          import('./features/projects/project-repositories/project-repository.component').then((m) => m.ProjectRepositoryComponent),
+      },
+
+      {
         path: 'project/:project/nix-channels',
         title: 'Nix channels',
         resolve: { projectAccess: projectAccessResolver },

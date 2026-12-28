@@ -7,7 +7,7 @@
 import { ActivatedRouteSnapshot, DefaultUrlSerializer, PRIMARY_OUTLET, Params, UrlSegment, UrlSegmentGroup, UrlTree } from '@angular/router';
 import type { GitHostConnectionOwner, TriggerType } from '@core/models';
 
-export type ProjectPage = 'settings' | 'members' | 'connect' | 'workers' | 'git-host-connections' | 'secrets' | 'keys' | 'nix-channels' | 'webhooks' | 'notices' | 'caches';
+export type ProjectPage = 'settings' | 'members' | 'connect' | 'repositories' | 'workers' | 'git-host-connections' | 'secrets' | 'keys' | 'nix-channels' | 'webhooks' | 'notices' | 'caches';
 export type TaskPage = 'settings' | 'repository' | 'triggers' | 'actions' | 'flake-inputs' | 'metrics';
 export type CachePage = 'settings' | 'members' | 'upstream-caches' | 'api-keys' | 'nars' | 'subscriptions' | 'webhooks' | 'notices';
 export type TeamPage = 'settings' | 'members' | 'webhooks' | 'git-host-connections';
@@ -86,6 +86,7 @@ export const links = {
     return tree;
   },
   subscribeToCache: (project: string, cache: string) => url(['project', project, 'caches'], { subscribe: cache }),
+  projectRepository: (project: string, repositoryId: string) => url(['project', project, 'repositories', repositoryId]),
   workerMetrics: (project: string, worker: string) => url(['project', project, 'workers', worker, 'metrics']),
 
   task: (project: string, task: string, evaluation?: string | null) =>

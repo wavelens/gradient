@@ -21,6 +21,7 @@ import {
   CheckboxComponent,
   DialogComponent,
   FormFieldComponent,
+  IconComponent,
   InputDirective,
   LoadStateComponent,
   MessageBannerComponent,
@@ -32,7 +33,7 @@ import {
   SubmitDirective,
 } from '@gradient/ui/ui';
 import { EntityNameComponent, LabelHelpComponent, entityToPickerOption, formatEntityLabel } from '@shared/ui';
-import { AccessService, WritableDirective, ManagedDisableDirective, SettingsAccessStateBadgeComponent } from '@shared/access';
+import { AccessService, WritableDirective, ManagedDisableDirective, SettingsAccessStateBadgeComponent, TaskRepositoryBannerComponent, disableFileTaskEditing } from '@shared/access';
 import { NameFieldsComponent, RenameUrlNameComponent, fieldChecks, injectRevealFirstInvalid, maxDisplayNameCharacterCount, nameAvailability, splitLines, unsavedChanges } from '@shared/forms';
 import { WildcardPatternEditorComponent, wildcardError } from '@shared/wildcard';
 import { RESERVED_TASK_NAMES } from '../connect-repository/connect-repository.component';
@@ -82,6 +83,7 @@ interface TaskForm {
     ManagedDisableDirective,
     PageLayoutComponent,
     FormFieldComponent,
+    IconComponent,
     LabelHelpComponent,
     SettingsSectionComponent,
     MessageBannerComponent,
@@ -90,6 +92,7 @@ interface TaskForm {
     SubmitDirective,
     NameFieldsComponent,
     RenameUrlNameComponent,
+    TaskRepositoryBannerComponent,
   ],
   templateUrl: './task-settings.component.html',
   changeDetection: ChangeDetectionStrategy.Eager,
@@ -112,6 +115,7 @@ export class TaskSettingsComponent implements OnInit, CanComponentDeactivate {
   private saveArea = viewChild<ElementRef<HTMLElement>>('saveArea');
 
   access = injectTaskAccess();
+  fileSettingsAccess = computed(() => disableFileTaskEditing(this.access(), !!this.task()?.source_repository));
   private project = injectProject();
   protected readonly taskKindOptions = taskKindOptions;
 

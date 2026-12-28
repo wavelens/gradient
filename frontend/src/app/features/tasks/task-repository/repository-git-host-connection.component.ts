@@ -52,6 +52,7 @@ export class RepositoryGitHostConnectionComponent {
   task = input.required<string>();
   state = input.required<TaskRepositoryResponse>();
   hasPrimaryAction = input(false);
+  definedInRepo = input(false);
   saved = output<TaskRepositoryResponse>();
   changed = output<void>();
 
@@ -61,7 +62,7 @@ export class RepositoryGitHostConnectionComponent {
   step = computed(() => this.state().chain.connection);
   owner = computed<GitHostConnectionOwner>(() => ({ type: 'project', name: this.project() }));
   onlyFittingConnection = computed(() => {
-    if (this.step().action?.type !== 'select_connection') return null;
+    if (this.step().action?.type !== 'select_connection' || !this.canSelectConnection()) return null;
     const fitting = this.state().available_connections.filter((connection) => connection.repository_fit?.fits !== false);
     return fitting.length === 1 ? fitting[0] : null;
   });
@@ -71,6 +72,7 @@ export class RepositoryGitHostConnectionComponent {
     const connection = this.state().available_connections.find((available) => available.id === action.connection);
     return connection ? { connection, host: action.host } : null;
   });
+  canSelectConnection = computed(() => this.state().can_edit && !this.definedInRepo());
   pickerOptions = computed(() => gitHostConnectionPickerOptions(this.state().available_connections, this.state().git_host_connection?.id));
   projectConnectionNames = computed(() =>
     this.state().available_connections.filter((connection) => connection.owner.type === 'project').map((connection) => connection.name),
@@ -87,7 +89,7 @@ export class RepositoryGitHostConnectionComponent {
 
   selectConnection(id: string | null): void {
     const value = id ?? '';
-    if (!this.state().can_edit || this.savingSelection() || value === (this.state().git_host_connection?.id ?? '')) return;
+    if (!this.canSelectConnection() || this.savingSelection() || value === (this.state().git_host_connection?.id ?? '')) return;
     this.selectedId.set(value);
     this.savingSelection.set(true);
     this.tasks.updateTaskRepositoryConnection(this.project(), this.task(), { git_host_connection: value || null }).subscribe({

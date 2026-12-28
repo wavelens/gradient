@@ -656,3 +656,28 @@ describe('TaskTriggersComponent - push triggers next to polling', () => {
     expect(text).toContain('Next commit check in 4m');
   });
 });
+
+describe('TaskTriggersComponent - task defined in gradient.toml', () => {
+  const editor = { managed: false, canEdit: true, canTrigger: true };
+  const definedInRepo = { source_repository: 'r1', repository: 'https://github.com/acme/web' };
+
+  it('locks the triggers from the file and offers no recommended triggers', () => {
+    const root = setup(editor, [trigger], undefined, {}, definedInRepo).nativeElement as HTMLElement;
+    expect(root.querySelector('[data-testid="defined-in-repository"]')).not.toBeNull();
+    for (const action of ['delete', 'make default']) {
+      expect(findByText(root, action), action).toBeNull();
+    }
+    expect(root.querySelector('[data-testid="trigger-suggestions"]')).toBeNull();
+    expect(findByText(root, 'poll now')).not.toBeNull();
+  });
+
+  it('keeps POST request triggers editable, the only type that the file refuses', () => {
+    const postRequest = { ...trigger, id: 't2', type: 'post_request' as const, config: { type: 'post_request', branch: null } };
+    const fixture = setup(editor, [postRequest], undefined, {}, definedInRepo);
+    expect(findByText(fixture.nativeElement, 'delete')).not.toBeNull();
+    expect(findByText(fixture.nativeElement, 'new post request trigger')).not.toBeNull();
+    fixture.componentInstance.startCreate();
+    expect(fixture.componentInstance.form.type).toBe('post_request');
+    expect(fixture.componentInstance.typeOptions.map((option) => option.value)).toEqual(['post_request']);
+  });
+});

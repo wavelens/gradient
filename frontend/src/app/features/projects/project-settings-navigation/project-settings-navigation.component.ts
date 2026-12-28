@@ -39,6 +39,7 @@ export class ProjectSettingsNavigationComponent {
     return [
       general,
       ...members,
+      { label: 'Repositories', icon: 'source', link: links.projectPage(name, 'repositories') },
       { label: 'Workers', icon: 'construction', link: links.projectPage(name, 'workers') },
       { label: 'Cache subscriptions', icon: 'database', link: links.projectPage(name, 'caches') },
       { label: 'Git host connections', icon: 'hub', link: links.projectPage(name, 'git-host-connections') },

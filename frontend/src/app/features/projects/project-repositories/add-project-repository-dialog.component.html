@@ -1,0 +1,71 @@
+<!--
+  SPDX-FileCopyrightText: 2026 Wavelens GmbH <info@wavelens.io>
+
+  SPDX-License-Identifier: AGPL-3.0-only
+-->
+
+<gr-dialog header="Add repository" [(visible)]="visible" [error]="error()" [busy]="adding()" width="520px">
+  <form id="add-project-repository-form" (ngSubmit)="add()">
+    <gr-form-field
+      label="Repository URL"
+      hint="Private repositories need a connection to a GitHub App or the Git credentials of the project."
+      for="project-repository-url"
+      required
+      [invalid]="urlError() !== null"
+      [error]="urlError() ?? ''"
+    >
+      <input
+        grInput
+        id="project-repository-url"
+        name="repository-url"
+        autocomplete="off"
+        placeholder="https://github.com/acme/web"
+        [ngModel]="url()"
+        (ngModelChange)="changeUrl($event)"
+        (blur)="checkUrl()"
+      />
+    </gr-form-field>
+    <gr-form-field
+      label="Git host connection"
+      hint="Pushes on this connection start a sync. Automatic can select the connection for the Git host of the repository."
+      for="project-repository-add-connection"
+      [invalid]="connectionsError() !== null"
+      [error]="connectionsError() ?? ''"
+    >
+      <gr-select
+        inputId="project-repository-add-connection"
+        name="git-host-connection"
+        [options]="connectionOptions()"
+        [ngModel]="selectedConnectionId()"
+        (ngModelChange)="manuallyPickedConnection.set($event ?? '')"
+      />
+      <span slot="hint">
+        @if (noConnectionFits()) {
+          No matching connection for this repository.
+        }
+        <a [routerLink]="connectionsPageLink()">Manage Git host connections</a>
+      </span>
+    </gr-form-field>
+  </form>
+  <gr-form-field label="Minimal gradient.toml on the default branch">
+    <gr-label-help
+      slot="label"
+      doc="guides/tasks-in-gradient-toml/#fields"
+      title="Fields of gradient.toml"
+      explanationText="Place this file in the top-level folder of the default branch. The task name is the repository name and the table name, such as web-main."
+    />
+    <gr-copy-field inline [value]="exampleFile" />
+  </gr-form-field>
+  <div grDialogFooter>
+    <button grButton type="button" label="Cancel" severity="secondary" (click)="visible.set(false)" [disabled]="adding()"></button>
+    <button
+      grButton
+      type="submit"
+      form="add-project-repository-form"
+      label="Add and sync"
+      icon="check"
+      [loading]="adding()"
+      [disabled]="adding() || !url().trim() || urlError() !== null"
+    ></button>
+  </div>
+</gr-dialog>

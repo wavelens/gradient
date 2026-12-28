@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-import { commitWebUrl, repositoryWebUrl, splitRepository } from './repository';
+import { commitWebUrl, repositoryPath, repositoryWebUrl, splitRepository } from './repository';
 
 describe('splitRepository', () => {
   it('splits the dir query off as the flake directory', () => {
@@ -51,6 +51,26 @@ describe('repositoryWebUrl', () => {
   it('returns null for a local path or file URL', () => {
     expect(repositoryWebUrl('/srv/git/repo')).toBeNull();
     expect(repositoryWebUrl('file:///srv/git/repo')).toBeNull();
+  });
+});
+
+describe('repositoryPath', () => {
+  it.each([
+    ['https://github.com/acme/web.git', 'acme/web'],
+    ['git+ssh://git@git.example.org:2222/team/repo?dir=nix', 'team/repo'],
+    ['git@github.com:acme/web.git', 'acme/web'],
+    ['git@[2001:db8::5]:org/web.git', 'org/web'],
+    ['git@<host>:org/web.git', 'org/web'],
+    ['git@ho%st:org/web.git', 'org/web'],
+    ['/srv/git/repo', '/srv/git/repo'],
+  ])('shortens %s', (repository, path) => {
+    expect(repositoryPath(repository)).toBe(path);
+  });
+
+  it('links an IPv6 host and no invalid host', () => {
+    expect(repositoryWebUrl('git@[2001:db8::5]:org/web.git')).toBe('https://[2001:db8::5]/org/web');
+    expect(repositoryWebUrl('git@<host>:org/web.git')).toBeNull();
+    expect(commitWebUrl('git@ho%st:org/web.git', 'abc')).toBeNull();
   });
 });
 
