@@ -2258,24 +2258,31 @@ impl SchedulerCore {
         self.pool
             .non_draining_worker_ids()
             .filter_map(|id| {
-                let caps = self.pool.capabilities_without_timelines(id)?;
-                let authorized = self
-                    .pool
-                    .project_access_for_worker_id(id)
-                    .cloned()
-                    .unwrap_or_else(ProjectAccess::no_project_access);
-                Some((id.to_owned(), authorized, caps))
+                let (authorized, caps) = self.access_and_caps_without_timelines(id);
+                Some((id.to_owned(), authorized, caps?))
             })
             .collect()
     }
 
+    fn access_and_caps_without_timelines(
+        &self,
+        worker: &str,
+    ) -> (ProjectAccess, Option<WorkerCaps>) {
+        (
+            self.project_access(worker),
+            self.pool.capabilities_without_timelines(worker),
+        )
+    }
+
     fn auth_and_caps(&self, worker: &str) -> (ProjectAccess, Option<WorkerCaps>) {
-        let authorized = self
-            .pool
+        (self.project_access(worker), self.pool.worker_caps(worker))
+    }
+
+    fn project_access(&self, worker: &str) -> ProjectAccess {
+        self.pool
             .project_access_for_worker_id(worker)
             .cloned()
-            .unwrap_or_else(ProjectAccess::no_project_access);
-        (authorized, self.pool.worker_caps(worker))
+            .unwrap_or_else(ProjectAccess::no_project_access)
     }
 
     fn list_higher_scoring_workers(
@@ -2300,7 +2307,11 @@ impl SchedulerCore {
             )
             .chain(full.into_iter().map(|other| (0, other, None)))
             .map(|(available_build_slots, other, freeing)| {
-                let (authorized, caps) = self.auth_and_caps(&other);
+                let (authorized, caps) = if available_build_slots == 0 {
+                    self.access_and_caps_without_timelines(&other)
+                } else {
+                    self.auth_and_caps(&other)
+                };
                 let expected_slot_releases = if sleeping {
                     self.pool.expected_slot_releases(&other)
                 } else {
@@ -4873,6 +4884,29 @@ mod tests {
                 "{used_ram_mb} MB, end {ends_in_secs:?}"
             );
         }
+    }
+
+    #[test]
+    fn listed_full_slot_workers_have_no_build_usage_timeline_copies() {
+        let mut core = core_with_a_sixteen_core_network_worker();
+        core.pool.assign_job(
+            "net",
+            "build:running",
+            JobKind::Build,
+            1_000,
+            1_000,
+            Some(Instant::now() + Duration::from_secs(40)),
+        );
+        let listed_timelines = |core: &SchedulerCore| {
+            let instance = instance_with_start_delay(50.0);
+            let others = core.list_higher_scoring_workers("w1", &JobKind::Build, &instance);
+            let caps = others[0].caps.as_ref().expect("the worker is connected");
+            (others.len(), caps.running_build_phases.len())
+        };
+
+        assert_eq!(listed_timelines(&core), (1, 1));
+        core.pool.set_job_limit("net", &JobKind::Build, 1);
+        assert_eq!(listed_timelines(&core), (1, 0));
     }
 
     #[test]
