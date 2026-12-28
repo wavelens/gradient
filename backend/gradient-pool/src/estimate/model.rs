@@ -15,7 +15,8 @@ use super::{BuildEstimate, CoreEffect, LogCurve};
 use crate::score::weights::{
     BIG_BUILD_CORE_EXPONENT, CORE_EFFECT_GROWTH_BUILD_TIME_RANGE_MS, CORE_EFFECT_RAM_RANGE_MB,
     FEW_SAMPLES_SPREAD, LONG_BUILD_CORE_EXPONENT, MIN_SPREAD, OWN_SAMPLE_CLIP_LOG_DISTANCE,
-    OWN_SAMPLE_DECAY_DAYS, OWN_SAMPLE_PRIOR_WEIGHT, REFERENCE_CORES,
+    OWN_SAMPLE_DECAY_DAYS, OWN_SAMPLE_PRIOR_WEIGHT, OWN_SAMPLES_FOR_MEASURED_SPREAD,
+    REFERENCE_CORES,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -206,9 +207,23 @@ fn own_ram_effect(own: &[(f64, &Sample)]) -> Option<CoreEffect> {
     let log_ram_at_most_cores =
         mean_log_ram + exponent_between * (f64::from(most_cores).ln() - mean_log_cores);
     let general_exponent = Target::Ram.core_exponent(log_ram_at_most_cores);
+    let builds_from = |least_cores: u32| {
+        measured
+            .iter()
+            .filter(|(_, cores, _)| *cores >= least_cores)
+            .map(|(overlap, ..)| overlap)
+            .sum::<f64>()
+    };
+    let most_cores_of_three_builds = measured
+        .iter()
+        .map(|(_, cores, _)| *cores)
+        .filter(|cores| builds_from(*cores) >= OWN_SAMPLES_FOR_MEASURED_SPREAD)
+        .max()
+        .unwrap_or_default();
     Some(CoreEffect::MeasuredRam {
         fewest_cores,
         most_cores,
+        most_cores_of_three_builds,
         exponent_between,
         exponent_above: exponent_between.clamp(general_exponent, 1.0),
     })
@@ -321,7 +336,7 @@ fn blend(model: LogCurve, own: &[(f64, &Sample)], target: Target) -> LogCurve {
         return model;
     };
     let overlap: f64 = measured.iter().map(|m| m.overlap).sum();
-    let spread = if overlap >= 3.0 {
+    let spread = if overlap >= OWN_SAMPLES_FOR_MEASURED_SPREAD {
         let variance = measured
             .iter()
             .map(|m| m.weight * (m.value - own_mean).powi(2))
@@ -596,13 +611,17 @@ mod tests {
         assert!(estimate.ram_mb(43).unwrap() < estimate.ram_mb(64).unwrap());
     }
 
-    fn ram_growth(measured: &[(u32, u64)], from: u32, to: u32) -> f64 {
+    fn estimate_after(measured: &[(u32, u64)]) -> BuildEstimate {
         let mut samples = torch_and_torch_bin();
         for (cores, ram_mb) in measured {
             samples.push(sample("lib", &["cc"], *cores, *ram_mb, 20_000.0));
         }
         let lib = key("lib", &["cc"]);
-        let estimate = Model::fit(&samples).estimate(&lib, &own(&samples, &lib));
+        Model::fit(&samples).estimate(&lib, &own(&samples, &lib))
+    }
+
+    fn ram_growth(measured: &[(u32, u64)], from: u32, to: u32) -> f64 {
+        let estimate = estimate_after(measured);
         estimate.ram_mb(to).unwrap() as f64 / estimate.ram_mb(from).unwrap() as f64
     }
 
@@ -614,6 +633,29 @@ mod tests {
             assert!(growth > 1.4, "{growth} after {builds} builds");
         }
         assert!(ram_growth(&[(16, 4_000); 3], 16, 64) > 1.9);
+    }
+
+    #[test]
+    fn the_ram_margin_is_only_small_up_to_the_core_count_of_three_builds() {
+        let margin = |measured: &[(u32, u64)], cores: u32| {
+            estimate_after(measured).ram_mb(cores).unwrap() as f64 / 1_000.0
+        };
+        let (two_cores, eight_cores) = ((2, 1_000), (8, 1_000));
+
+        for builds in [3, 10] {
+            let mut measured = vec![two_cores; builds];
+            assert!(margin(&measured, 2) < 1.1);
+            assert!(margin(&measured, 8) > 1.4);
+
+            measured.push(eight_cores);
+            assert!(margin(&measured, 2) < 1.1);
+            assert!(margin(&measured, 4) > 1.4);
+            assert!(margin(&measured, 8) > 1.4);
+
+            measured.extend([eight_cores; 2]);
+            assert!(margin(&measured, 8) < 1.1);
+            assert!(margin(&measured, 16) > 1.4);
+        }
     }
 
     #[test]

@@ -84,6 +84,7 @@ pub const OWN_SAMPLE_WINDOW: usize = 20;
 pub const OWN_SAMPLE_DECAY_DAYS: f64 = 14.0;
 pub const OWN_SAMPLE_CLIP_LOG_DISTANCE: f64 = 0.7;
 pub const FEW_SAMPLES_SPREAD: f64 = 0.3;
+pub const OWN_SAMPLES_FOR_MEASURED_SPREAD: f64 = 3.0;
 pub const MIN_SPREAD: f64 = 0.05;
 pub const BIG_BUILD_CORE_EXPONENT: f64 = 0.5;
 pub const CORE_EFFECT_RAM_RANGE_MB: (f64, f64) = (500.0, 4_000.0);

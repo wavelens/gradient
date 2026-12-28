@@ -19,7 +19,7 @@ pub use phase_capacity::{
     observed_ram_reservation, phase_overlap_check, scale_usage_phases,
 };
 
-use crate::score::weights::{RAM_FLOOR_MARGIN, RAM_UPPER_Z, REFERENCE_CORES};
+use crate::score::weights::{FEW_SAMPLES_SPREAD, RAM_FLOOR_MARGIN, RAM_UPPER_Z, REFERENCE_CORES};
 use gradient_wire::types::ResourceUsageSegment;
 use serde::Serialize;
 
@@ -39,6 +39,7 @@ pub enum CoreEffect {
     MeasuredRam {
         fewest_cores: u32,
         most_cores: u32,
+        most_cores_of_three_builds: u32,
         exponent_between: f64,
         exponent_above: f64,
     },
@@ -61,6 +62,7 @@ impl CoreEffect {
                 most_cores,
                 exponent_between,
                 exponent_above,
+                ..
             } => {
                 let measured_cores = f64::from(cores.clamp(fewest_cores, most_cores));
                 let cores_above = f64::from(cores.max(most_cores)) / f64::from(most_cores);
@@ -91,7 +93,14 @@ impl LogCurve {
     }
 
     pub fn upper(&self, cores: u32) -> f64 {
-        (self.log_at(cores) + RAM_UPPER_Z * self.spread).exp()
+        let spread = match self.core_effect {
+            CoreEffect::MeasuredRam {
+                most_cores_of_three_builds,
+                ..
+            } if cores > most_cores_of_three_builds => self.spread.max(FEW_SAMPLES_SPREAD),
+            _ => self.spread,
+        };
+        (self.log_at(cores) + RAM_UPPER_Z * spread).exp()
     }
 
     fn flat(value: f64) -> Self {
