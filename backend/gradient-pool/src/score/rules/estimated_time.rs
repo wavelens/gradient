@@ -6,7 +6,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::estimate::{BuildEstimate, CoreChoice};
+use crate::estimate::{BuildEstimate, CoreChoice, MILLISECONDS_PER_SECOND};
 use crate::score::context::{
     InstanceContext, TransferTimings, WorkerMetricsView, WorkerTransferCosts,
 };
@@ -151,6 +151,26 @@ fn run_secs(
     reference_ms / 1000.0
         * core_ratio(built_on, runs_on)
         * contention_factor(running, instance.slowdown_per_extra_build(worker_id))
+}
+
+pub fn expected_build_ms(
+    estimate: &BuildEstimate,
+    cores: u32,
+    worker: Option<&WorkerMetricsView>,
+    worker_id: &str,
+    instance: &InstanceContext,
+) -> f64 {
+    let ignored_fallbacks = &mut Vec::new();
+    let build_secs = run_secs(
+        estimate,
+        cores,
+        worker,
+        Some(worker_id),
+        instance,
+        None,
+        ignored_fallbacks,
+    );
+    build_secs * MILLISECONDS_PER_SECOND
 }
 
 fn eval_estimate(
@@ -550,8 +570,8 @@ mod tests {
     fn a_build_too_large_at_full_cores_is_scored_at_the_cores_it_gets() {
         let mut heavy = BuildEstimate::fixed(Some(2_000), Some(600_000), 5);
         if let (Some(ram), Some(time)) = (heavy.ram.as_mut(), heavy.build_time.as_mut()) {
-            ram.per_log_core = 1.0;
-            time.per_log_core = -1.0;
+            ram.core_effect = crate::estimate::CoreEffect::Exponent(1.0);
+            time.core_effect = crate::estimate::CoreEffect::Exponent(-1.0);
         }
         let job = build_job(heavy);
         let w = worker(WorkerMetricsView {

@@ -689,7 +689,7 @@ mod tests {
 
     #[test]
     fn score_detailed_reuses_the_core_choice_each_rule_would_compute() {
-        use crate::estimate::LogCurve;
+        use crate::estimate::{CoreEffect, LogCurve};
         use crate::score::context::WorkerMetricsView;
         let policy = policy_for(gradient_types::ScoringPolicy::ResourceAware);
         let archs = vec!["x86_64-linux".to_string()];
@@ -697,7 +697,7 @@ mod tests {
         let estimate = BuildEstimate {
             ram: Some(LogCurve {
                 at_reference: 24_000f64.ln(),
-                per_log_core: 0.3,
+                core_effect: CoreEffect::Exponent(0.3),
                 spread: 0.25,
             }),
             build_time: BuildEstimate::fixed(None, Some(600_000), 0).build_time,

@@ -16,7 +16,7 @@ pub use model::{DerivationTraits, GroupKey, Model, Sample, input_overlap, median
 pub use phase_capacity::{
     BuildResourceTimeline, CapacityCheck, CapacityStep, FlatCoreCheckReason, OverlapPeaks,
     PhaseOverlapCheck, RunningBuildUsage, WorkerCapacity, candidate_peak_cpu_ram_builds,
-    observed_ram_reservation, phase_overlap_check,
+    observed_ram_reservation, phase_overlap_check, scale_usage_phases,
 };
 
 use crate::score::weights::{RAM_FLOOR_MARGIN, RAM_UPPER_Z, REFERENCE_CORES};
@@ -31,20 +31,59 @@ pub fn estimated_build_seconds(estimate: &BuildEstimate) -> f64 {
         .map_or(1.0, |ms| ms / MILLISECONDS_PER_SECOND)
 }
 
-pub fn log_cores(cores: u32) -> f64 {
-    (f64::from(cores.max(1)) / f64::from(REFERENCE_CORES)).ln()
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CoreEffect {
+    Exponent(f64),
+    ParallelShare(f64),
+    MeasuredRam {
+        fewest_cores: u32,
+        most_cores: u32,
+        exponent_between: f64,
+        exponent_above: f64,
+    },
+}
+
+impl Default for CoreEffect {
+    fn default() -> Self {
+        Self::Exponent(0.0)
+    }
+}
+
+impl CoreEffect {
+    fn log_change_from_one_core(self, cores: u32) -> f64 {
+        let cores = cores.max(1);
+        match self {
+            Self::Exponent(exponent) => exponent * f64::from(cores).ln(),
+            Self::ParallelShare(share) => (1.0 - share + share / f64::from(cores)).ln(),
+            Self::MeasuredRam {
+                fewest_cores,
+                most_cores,
+                exponent_between,
+                exponent_above,
+            } => {
+                let measured_cores = f64::from(cores.clamp(fewest_cores, most_cores));
+                let cores_above = f64::from(cores.max(most_cores)) / f64::from(most_cores);
+                exponent_between * measured_cores.ln() + exponent_above * cores_above.ln()
+            }
+        }
+    }
+
+    fn log_change_from_reference(self, cores: u32) -> f64 {
+        self.log_change_from_one_core(cores) - self.log_change_from_one_core(REFERENCE_CORES)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
 pub struct LogCurve {
     pub at_reference: f64,
-    pub per_log_core: f64,
+    pub core_effect: CoreEffect,
     pub spread: f64,
 }
 
 impl LogCurve {
     fn log_at(&self, cores: u32) -> f64 {
-        self.at_reference + self.per_log_core * log_cores(cores)
+        self.at_reference + self.core_effect.log_change_from_reference(cores)
     }
 
     pub fn median(&self, cores: u32) -> f64 {
@@ -58,7 +97,7 @@ impl LogCurve {
     fn flat(value: f64) -> Self {
         Self {
             at_reference: value.max(1.0).ln(),
-            per_log_core: 0.0,
+            core_effect: CoreEffect::default(),
             spread: 0.0,
         }
     }
@@ -129,6 +168,15 @@ impl BuildEstimate {
 
     pub fn build_ms(&self, cores: u32) -> Option<f64> {
         self.build_time.map(|curve| curve.median(cores))
+    }
+
+    pub fn measured_cores_in_use(&self, cores: u32) -> Option<f64> {
+        let build_time = self.build_time?;
+        let CoreEffect::ParallelShare(_) = build_time.core_effect else {
+            return None;
+        };
+        let speedup = build_time.median(1) / build_time.median(cores);
+        Some(self.avg_cores?.min(1.0) * speedup)
     }
 
     pub fn learn(&mut self, fresh: BuildEstimate) {

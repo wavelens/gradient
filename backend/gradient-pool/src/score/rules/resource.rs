@@ -524,7 +524,7 @@ mod tests {
         let rule = ResourceSaturationRule::default();
         let mut estimate = BuildEstimate::fixed(Some(8_000), Some(60_000), 5);
         if let Some(ram) = estimate.ram.as_mut() {
-            ram.per_log_core = 1.0;
+            ram.core_effect = crate::estimate::CoreEffect::Exponent(1.0);
         }
         let job = job_with_estimate(estimate);
         let worker = worker_with(WorkerMetricsView {

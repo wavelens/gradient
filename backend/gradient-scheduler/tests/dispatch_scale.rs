@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use gradient_pool::estimate::LogCurve;
+use gradient_pool::estimate::{CoreEffect, LogCurve};
 use gradient_pool::score::{
     BuildEstimate, ChainRank, InstanceContext, ScoringPolicy, WorkerMetricsView, policy_for,
 };
@@ -510,12 +510,12 @@ fn build_estimate_with_history(random: u64) -> BuildEstimate {
     BuildEstimate {
         ram: Some(LogCurve {
             at_reference: ram_mb.ln(),
-            per_log_core: 0.2,
+            core_effect: CoreEffect::Exponent(0.2),
             spread: 0.3,
         }),
         build_time: Some(LogCurve {
             at_reference: (build_secs * 1000.0).ln(),
-            per_log_core: -0.6,
+            core_effect: CoreEffect::Exponent(-0.6),
             spread: 0.4,
         }),
         output_nar_bytes: Some((random >> 32) % (512 << 20)),

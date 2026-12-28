@@ -11,7 +11,7 @@ use gradient_types::ids::DerivationId;
 use gradient_wire::types::ResourceUsageSegment;
 
 use super::log_measure_prediction::{MeasuredPackage, MeasurementEstimate, PropertyColumns};
-use super::{BuildEstimate, LogCurve, log_cores};
+use super::{BuildEstimate, CoreEffect, LogCurve};
 use crate::score::weights::{
     BIG_BUILD_CORE_EXPONENT, CORE_EFFECT_GROWTH_BUILD_TIME_RANGE_MS, CORE_EFFECT_RAM_RANGE_MB,
     FEW_SAMPLES_SPREAD, LONG_BUILD_CORE_EXPONENT, MIN_SPREAD, OWN_SAMPLE_CLIP_LOG_DISTANCE,
@@ -123,50 +123,102 @@ impl Sample {
         target == Target::Ram && self.lower_bound
     }
 
-    fn core_exponent(&self) -> Option<f64> {
-        let general = Target::BuildTime.core_exponent(self.value(Target::BuildTime)?);
+    fn parallel_share(&self) -> Option<f64> {
+        let general_exponent = Target::BuildTime.core_exponent(self.value(Target::BuildTime)?);
         let cores = self.cores.filter(|cores| *cores > 1).map(f64::from)?;
         let used_cores = self.average_cores()?;
         let even_share = cores / (f64::from(self.other_builds_on_worker) + 1.0);
-        let exponent_with = |available: f64| {
-            if available > 1.0 {
-                -(used_cores.ln() / available.ln()).clamp(0.0, 1.0)
-            } else {
-                -1.0
-            }
-        };
-        Some(general.clamp(exponent_with(even_share), exponent_with(cores)))
+        let typical_use = cores.powf(-general_exponent);
+        Some(parallel_share_of(typical_use, cores).clamp(
+            parallel_share_of(used_cores, cores),
+            parallel_share_of(used_cores, even_share),
+        ))
     }
 
-    fn at_reference(&self, target: Target, core_exponent: impl Fn(f64) -> f64) -> Option<f64> {
+    fn at_reference(&self, target: Target, own_effect: Option<CoreEffect>) -> Option<f64> {
         let value = self.value(target)?;
-        let cores = self.cores.map_or(0.0, log_cores);
-        Some(value - core_exponent(value) * cores)
+        let effect =
+            own_effect.unwrap_or_else(|| CoreEffect::Exponent(target.core_exponent(value)));
+        Some(value - effect.log_change_from_reference(self.cores_or_reference()))
+    }
+
+    fn cores_or_reference(&self) -> u32 {
+        self.cores.unwrap_or(REFERENCE_CORES)
+    }
+
+    fn weight_by_age(&self, overlap: f64, newest: NaiveDateTime) -> f64 {
+        let age_days = (newest - self.created_at).num_seconds() as f64 / 86_400.0;
+        overlap * (-age_days / OWN_SAMPLE_DECAY_DAYS).exp()
     }
 }
 
-#[derive(Default)]
-struct OwnCoreExponentTotals {
-    weight: f64,
-    weighted_sum: f64,
+fn parallel_share_of(used_cores: f64, available_cores: f64) -> f64 {
+    if available_cores <= 1.0 {
+        return 1.0;
+    }
+    ((1.0 - 1.0 / used_cores) / (1.0 - 1.0 / available_cores)).clamp(0.0, 1.0)
 }
 
-impl OwnCoreExponentTotals {
-    fn new(own: &[(f64, &Sample)], target: Target) -> Self {
-        if target != Target::BuildTime {
-            return Self::default();
-        }
-        own.iter()
-            .filter_map(|(overlap, sample)| Some((overlap, sample.core_exponent()?)))
-            .fold(Self::default(), |totals, (overlap, exponent)| Self {
-                weight: totals.weight + overlap,
-                weighted_sum: totals.weighted_sum + overlap * exponent,
-            })
-    }
+fn own_parallel_share(own: &[(f64, &Sample)]) -> Option<f64> {
+    let newest = own.iter().map(|(_, sample)| sample.created_at).max()?;
+    let (weight, weighted_sum) = own
+        .iter()
+        .filter_map(|(overlap, sample)| {
+            Some((
+                sample.weight_by_age(*overlap, newest),
+                sample.parallel_share()?,
+            ))
+        })
+        .fold((0.0, 0.0), |(total, sum), (weight, share)| {
+            (total + weight, sum + weight * share)
+        });
+    (weight > 0.0).then(|| weighted_sum / weight)
+}
 
-    fn own_core_exponent(&self, target: Target, log_value: f64) -> f64 {
-        (self.weighted_sum + OWN_SAMPLE_PRIOR_WEIGHT * target.core_exponent(log_value))
-            / (self.weight + OWN_SAMPLE_PRIOR_WEIGHT)
+fn own_ram_effect(own: &[(f64, &Sample)]) -> Option<CoreEffect> {
+    let measured: Vec<(f64, u32, f64)> = own
+        .iter()
+        .filter(|(_, sample)| !sample.censored(Target::Ram))
+        .filter_map(|(overlap, sample)| {
+            let log_ram = sample.value(Target::Ram)?;
+            Some((*overlap, sample.cores_or_reference().max(1), log_ram))
+        })
+        .collect();
+    let fewest_cores = measured.iter().map(|(_, cores, _)| *cores).min()?;
+    let most_cores = measured.iter().map(|(_, cores, _)| *cores).max()?;
+    let total: f64 = measured.iter().map(|(weight, ..)| weight).sum();
+    if total <= 0.0 {
+        return None;
+    }
+    let mean = |value: &dyn Fn(f64, f64) -> f64| {
+        let weighted = |(weight, cores, log_ram): &(f64, u32, f64)| {
+            weight * value(f64::from(*cores).ln(), *log_ram)
+        };
+        measured.iter().map(weighted).sum::<f64>() / total
+    };
+    let (mean_log_cores, mean_log_ram) = (mean(&|cores, _| cores), mean(&|_, ram| ram));
+    let exponent_between = if fewest_cores == most_cores {
+        0.0
+    } else {
+        mean(&|cores, ram| (cores - mean_log_cores) * (ram - mean_log_ram))
+            / mean(&|cores, _| (cores - mean_log_cores).powi(2))
+    };
+    let log_ram_at_most_cores =
+        mean_log_ram + exponent_between * (f64::from(most_cores).ln() - mean_log_cores);
+    let general_exponent = Target::Ram.core_exponent(log_ram_at_most_cores);
+    Some(CoreEffect::MeasuredRam {
+        fewest_cores,
+        most_cores,
+        exponent_between,
+        exponent_above: exponent_between.clamp(general_exponent, 1.0),
+    })
+}
+
+fn own_core_effect(own: &[(f64, &Sample)], target: Target) -> Option<CoreEffect> {
+    match target {
+        Target::Ram => own_ram_effect(own),
+        Target::BuildTime => own_parallel_share(own).map(CoreEffect::ParallelShare),
+        Target::OutputNar | Target::AverageCores => None,
     }
 }
 
@@ -184,8 +236,7 @@ impl Model {
         for sample in samples.iter().filter(|sample| !sample.lower_bound) {
             let values = newest.entry(sample.group()).or_default();
             for target in Target::ALL {
-                let Some(value) = sample.at_reference(target, |value| target.core_exponent(value))
-                else {
+                let Some(value) = sample.at_reference(target, None) else {
                     continue;
                 };
                 let known = values.entry(target).or_insert((sample.created_at, value));
@@ -228,17 +279,15 @@ impl Model {
             let at_reference = measurement.log_value(&row);
             let never_built = LogCurve {
                 at_reference,
-                per_log_core: target.core_exponent(at_reference),
+                core_effect: CoreEffect::Exponent(target.core_exponent(at_reference)),
                 spread: measurement.spread(at_reference),
             };
             Some(blend(never_built, own, target))
         };
-        let ram = curve(Target::Ram);
-        let build_time = curve(Target::BuildTime);
         let at_reference_cores = |curve: LogCurve| curve.median(REFERENCE_CORES);
         BuildEstimate {
-            ram,
-            build_time,
+            ram: curve(Target::Ram),
+            build_time: curve(Target::BuildTime),
             avg_cores: curve(Target::AverageCores).map(at_reference_cores),
             output_nar_bytes: curve(Target::OutputNar)
                 .map(|curve| at_reference_cores(curve).round() as u64),
@@ -256,67 +305,18 @@ impl Model {
                 .filter_map(|(_, s)| Some((s.cores?, s.peak_ram_mb?)))
                 .collect(),
             max_cores: None,
-            usage_phases: scale_recent_phase_profile(
-                own,
-                build_time.map(at_reference_cores),
-                ram.map(|curve| curve.upper(REFERENCE_CORES)),
-            ),
+            usage_phases: own
+                .iter()
+                .filter(|(_, sample)| !sample.lower_bound && sample.usage_phases.len() >= 2)
+                .max_by_key(|(_, sample)| sample.created_at)
+                .map_or_else(Vec::new, |(_, newest)| newest.usage_phases.clone()),
         }
     }
 }
 
-#[expect(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    reason = "clamped positive scaled durations and RAM values"
-)]
-fn scale_recent_phase_profile(
-    own: &[(f64, &Sample)],
-    predicted_build_ms: Option<f64>,
-    predicted_ram_mb: Option<f64>,
-) -> Vec<ResourceUsageSegment> {
-    let Some((_, latest)) = own
-        .iter()
-        .filter(|(_, sample)| !sample.lower_bound && sample.usage_phases.len() >= 2)
-        .max_by_key(|(_, sample)| sample.created_at)
-    else {
-        return Vec::new();
-    };
-    let raw_total_ms: u64 = latest
-        .usage_phases
-        .iter()
-        .map(|segment| segment.duration_ms)
-        .sum();
-    let raw_peak_ram: u64 = latest
-        .usage_phases
-        .iter()
-        .map(|segment| segment.peak_ram_mb)
-        .max()
-        .unwrap_or(0);
-    let time_scale = match predicted_build_ms {
-        Some(ms) if ms > 0.0 && raw_total_ms > 0 => (ms / raw_total_ms as f64).clamp(0.25, 4.0),
-        _ => 1.0,
-    };
-    let ram_scale = match predicted_ram_mb {
-        Some(mb) if mb > 0.0 && raw_peak_ram > 0 => (mb / raw_peak_ram as f64).clamp(0.5, 4.0),
-        _ => 1.0,
-    };
-    latest
-        .usage_phases
-        .iter()
-        .map(|segment| ResourceUsageSegment {
-            duration_ms: ((segment.duration_ms as f64 * time_scale).round() as u64).max(1),
-            avg_millicores: segment.avg_millicores,
-            peak_ram_mb: (segment.peak_ram_mb as f64 * ram_scale).round() as u64,
-        })
-        .collect()
-}
-
-/// RAM of own builds counts at the cores the builds ran with, and the core term fades as own
-/// builds add up.
 fn blend(model: LogCurve, own: &[(f64, &Sample)], target: Target) -> LogCurve {
-    let exponents = OwnCoreExponentTotals::new(own, target);
-    let measured = weighted_own_values(own, target, &exponents);
+    let own_effect = own_core_effect(own, target);
+    let measured = weighted_own_values(own, target, own_effect);
     let Some((own_mean, total)) = weighted_mean(&measured) else {
         return model;
     };
@@ -332,17 +332,18 @@ fn blend(model: LogCurve, own: &[(f64, &Sample)], target: Target) -> LogCurve {
         FEW_SAMPLES_SPREAD
     };
     let model_share = OWN_SAMPLE_PRIOR_WEIGHT / (total + OWN_SAMPLE_PRIOR_WEIGHT);
-    let own_log_cores = measured.iter().map(|m| m.weight * m.log_cores).sum::<f64>() / total;
-    let own_exponent = exponents.own_core_exponent(target, model.at_reference);
-    let predicted = model.at_reference
-        + (target.core_exponent(model.at_reference) - own_exponent) * own_log_cores;
-    let at_reference = own_mean + model_share * (predicted - own_mean);
+    let model_at_reference = own_effect.map_or(model.at_reference, |effect| {
+        measured
+            .iter()
+            .map(|m| m.weight * (model.log_at(m.cores) - effect.log_change_from_reference(m.cores)))
+            .sum::<f64>()
+            / total
+    });
+    let at_reference = own_mean + model_share * (model_at_reference - own_mean);
     LogCurve {
         at_reference,
-        per_log_core: match target {
-            Target::Ram => model_share * model.per_log_core,
-            _ => exponents.own_core_exponent(target, at_reference),
-        },
+        core_effect: own_effect
+            .unwrap_or_else(|| CoreEffect::Exponent(target.core_exponent(at_reference))),
         spread,
     }
 }
@@ -358,7 +359,7 @@ struct OwnValue {
     overlap: f64,
     weight: f64,
     value: f64,
-    log_cores: f64,
+    cores: u32,
 }
 
 fn weighted_mean(measured: &[OwnValue]) -> Option<(f64, f64)> {
@@ -374,19 +375,13 @@ fn weighted_mean(measured: &[OwnValue]) -> Option<(f64, f64)> {
 fn weighted_own_values(
     own: &[(f64, &Sample)],
     target: Target,
-    exponents: &OwnCoreExponentTotals,
+    own_effect: Option<CoreEffect>,
 ) -> Vec<OwnValue> {
     let decay_and_clip = target != Target::Ram;
     let usable: Vec<(f64, &Sample, f64)> = own
         .iter()
         .filter(|(_, s)| !s.censored(target))
-        .filter_map(|(overlap, s)| {
-            let value = match target {
-                Target::Ram => s.value(target)?,
-                _ => s.at_reference(target, |value| exponents.own_core_exponent(target, value))?,
-            };
-            Some((*overlap, *s, value))
-        })
+        .filter_map(|(overlap, s)| Some((*overlap, *s, s.at_reference(target, own_effect)?)))
         .collect();
     let Some(newest) = usable.iter().map(|(_, s, _)| s.created_at).max() else {
         return Vec::new();
@@ -394,9 +389,8 @@ fn weighted_own_values(
     let mut measured: Vec<OwnValue> = usable
         .into_iter()
         .map(|(overlap, s, value)| {
-            let age_days = (newest - s.created_at).num_seconds() as f64 / 86_400.0;
             let weight = if decay_and_clip {
-                overlap * (-age_days / OWN_SAMPLE_DECAY_DAYS).exp()
+                s.weight_by_age(overlap, newest)
             } else {
                 overlap
             };
@@ -404,7 +398,7 @@ fn weighted_own_values(
                 overlap,
                 weight,
                 value,
-                log_cores: s.cores.map_or(0.0, log_cores),
+                cores: s.cores_or_reference(),
             }
         })
         .collect();
@@ -602,21 +596,54 @@ mod tests {
         assert!(estimate.ram_mb(43).unwrap() < estimate.ram_mb(64).unwrap());
     }
 
-    #[test]
-    fn own_builds_count_at_the_cores_they_ran_with() {
+    fn ram_growth(measured: &[(u32, u64)], from: u32, to: u32) -> f64 {
         let mut samples = torch_and_torch_bin();
-        for _ in 0..3 {
-            samples.push(sample("flat", &["cc"], 16, 4_000, 20_000.0));
+        for (cores, ram_mb) in measured {
+            samples.push(sample("lib", &["cc"], *cores, *ram_mb, 20_000.0));
         }
-        let model = Model::fit(&samples);
-        let flat = key("flat", &["cc"]);
-        let estimate = model.estimate(&flat, &own(&samples, &flat));
+        let lib = key("lib", &["cc"]);
+        let estimate = Model::fit(&samples).estimate(&lib, &own(&samples, &lib));
+        estimate.ram_mb(to).unwrap() as f64 / estimate.ram_mb(from).unwrap() as f64
+    }
 
-        let (at_16, at_64) = (estimate.ram_mb(16).unwrap(), estimate.ram_mb(64).unwrap());
-        assert!(
-            at_64 * 10 < at_16 * 12,
-            "{at_16} at 16 cores, {at_64} at 64"
-        );
+    #[test]
+    fn a_build_with_much_ram_needs_more_on_more_cores_than_measured() {
+        for builds in [1, 3, 10] {
+            let growth = ram_growth(&vec![(2, 1_500); builds], 2, 8);
+
+            assert!(growth > 1.4, "{growth} after {builds} builds");
+        }
+        assert!(ram_growth(&[(16, 4_000); 3], 16, 64) > 1.9);
+    }
+
+    #[test]
+    fn a_build_with_little_ram_needs_the_same_on_more_cores_than_measured() {
+        let growth = ram_growth(&[(2, 100)], 2, 8);
+
+        assert!((growth - 1.0).abs() < 0.02, "{growth}");
+    }
+
+    #[test]
+    fn ram_measured_on_two_core_counts_is_predicted_for_both() {
+        for (on_two_cores, on_eight_cores) in [(1_500, 1_500), (1_500, 4_000), (4_000, 3_000)] {
+            let measured = [(2, on_two_cores), (8, on_eight_cores)];
+
+            let growth = ram_growth(&measured, 2, 8);
+
+            let measured_growth = on_eight_cores as f64 / on_two_cores as f64;
+            assert!(
+                (growth / measured_growth - 1.0).abs() < 0.05,
+                "{growth} instead of {measured_growth}"
+            );
+        }
+    }
+
+    #[test]
+    fn ram_between_two_measured_core_counts_lies_between_both_values() {
+        let measured = [(2, 1_500), (8, 4_000)];
+
+        assert!(ram_growth(&measured, 2, 4) > 1.2);
+        assert!(ram_growth(&measured, 4, 8) > 1.2);
     }
 
     #[test]
@@ -686,7 +713,7 @@ mod tests {
     fn a_build_that_kept_all_its_cores_busy_is_predicted_to_scale_with_cores() {
         let speedup = predicted_speedup_from_two_to_eight_cores(Some(124_000));
 
-        assert!(speedup > 3.0 && speedup <= 4.0, "{speedup}");
+        assert!((speedup - 4.0).abs() < 0.2, "{speedup}");
     }
 
     #[test]
@@ -704,7 +731,7 @@ mod tests {
     }
 
     #[test]
-    fn a_build_that_used_few_cores_beside_other_builds_keeps_the_general_effect_of_cores() {
+    fn a_build_that_used_few_cores_beside_other_builds_is_predicted_to_gain_some_time() {
         let beside_others = Sample {
             other_builds_on_worker: 3,
             ..built_on_two_cores(Some(62_000))
@@ -712,7 +739,12 @@ mod tests {
 
         let speedup = predicted_speedup(&beside_others, 2, 8);
 
-        assert!((1.2..1.5).contains(&speedup), "{speedup}");
+        let sequential = predicted_speedup_from_two_to_eight_cores(Some(62_000));
+        let parallel = predicted_speedup_from_two_to_eight_cores(Some(124_000));
+        assert!(
+            sequential * 1.1 < speedup && speedup * 1.1 < parallel,
+            "{speedup}"
+        );
     }
 
     #[test]
@@ -724,7 +756,7 @@ mod tests {
 
         let speedup = predicted_speedup(&beside_others, 2, 8);
 
-        assert!(speedup > 3.0 && speedup <= 4.0, "{speedup}");
+        assert!((speedup - 4.0).abs() < 0.2, "{speedup}");
     }
 
     #[test]
@@ -762,7 +794,7 @@ mod tests {
 
         let speedup = predicted_speedup(&part_used, 1, 64);
 
-        assert!(speedup > 7.0 && speedup <= 8.0, "{speedup}");
+        assert!((speedup - 8.0).abs() < 0.4, "{speedup}");
     }
 
     #[test]
@@ -780,7 +812,7 @@ mod tests {
         let parallel = predicted_speedup(&on_fast_cores, 2, 8);
 
         assert!((1.0..1.1).contains(&sequential), "{sequential}");
-        assert!(parallel > 3.0 && parallel <= 4.0, "{parallel}");
+        assert!((parallel - 4.0).abs() < 0.2, "{parallel}");
     }
 
     #[test]
@@ -830,15 +862,80 @@ mod tests {
             estimate.build_ms(2).unwrap() / estimate.build_ms(8).unwrap()
         };
 
-        assert!(speedup(1.0, 0.3) > 2.5, "{}", speedup(1.0, 0.3));
-        assert!(speedup(0.3, 1.0) < 1.5, "{}", speedup(0.3, 1.0));
+        assert!(speedup(1.0, 0.3) > 1.1 * speedup(1.0, 1.0));
+        assert!(speedup(1.0, 1.0) > 1.1 * speedup(0.3, 1.0));
+    }
+
+    const TEN_PERCENT_SEQUENTIAL_CPU_TIME_MS: f64 = 1_000_000.0;
+
+    fn ten_percent_sequential_build_ms(cores: u32) -> f64 {
+        TEN_PERCENT_SEQUENTIAL_CPU_TIME_MS * (0.1 + 0.9 / f64::from(cores))
+    }
+
+    fn ten_percent_sequential_build(cores: u32) -> Sample {
+        Sample {
+            cpu_time_ms: Some(1_000_000),
+            ..sample(
+                "lib",
+                &["cc"],
+                cores,
+                100,
+                ten_percent_sequential_build_ms(cores),
+            )
+        }
+    }
+
+    #[test]
+    fn a_partly_parallel_build_gets_the_same_prediction_on_every_measured_core_count() {
+        let (on_two, on_eight, on_64) = (
+            ten_percent_sequential_build(2),
+            ten_percent_sequential_build(8),
+            ten_percent_sequential_build(64),
+        );
+        for own in [
+            &[(1.0, &on_two)][..],
+            &[(1.0, &on_eight)],
+            &[(1.0, &on_64)],
+            &[(1.0, &on_two), (1.0, &on_eight)],
+            &[(1.0, &on_two), (0.5, &on_eight), (0.8, &on_64)],
+        ] {
+            let samples: Vec<Sample> = own.iter().map(|(_, built)| (*built).clone()).collect();
+            let estimate = Model::fit(&samples).estimate(&on_two.group(), own);
+            for cores in [1, 2, 4, 8, 16, 64, 128] {
+                let predicted = estimate.build_ms(cores).unwrap();
+                let expected = ten_percent_sequential_build_ms(cores);
+                assert!(
+                    (predicted / expected - 1.0).abs() < 0.1,
+                    "{predicted} instead of {expected} ms on {cores} cores"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_fresh_own_build_decides_more_about_the_effect_of_cores_than_an_old_one() {
+        let speedup = |parallel_age_days, sequential_age_days| {
+            let aged = |cpu_time_ms, days| Sample {
+                created_at: now() - chrono::Duration::days(days),
+                ..built_on_two_cores(Some(cpu_time_ms))
+            };
+            let builds = [
+                aged(124_000, parallel_age_days),
+                aged(62_000, sequential_age_days),
+            ];
+            let own = [(1.0, &builds[0]), (1.0, &builds[1])];
+            let estimate = Model::fit(&builds).estimate(&builds[0].group(), &own);
+            estimate.build_ms(2).unwrap() / estimate.build_ms(8).unwrap()
+        };
+
+        assert!(speedup(0, 28) > 1.5 * speedup(28, 0));
     }
 
     fn prior(at_reference: f64) -> LogCurve {
         LogCurve {
             at_reference,
-            per_log_core: 0.0,
             spread: FEW_SAMPLES_SPREAD,
+            ..LogCurve::default()
         }
     }
 

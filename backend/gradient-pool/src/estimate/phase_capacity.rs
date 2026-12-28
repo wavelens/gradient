@@ -34,6 +34,29 @@ pub struct OverlapPeaks {
     pub effective_parallel_builds: f64,
 }
 
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "positive scaled durations and RAM values"
+)]
+pub fn scale_usage_phases(phases: &mut [ResourceUsageSegment], build_ms: f64, peak_ram_mb: u64) {
+    let measured_ms: u64 = phases.iter().map(|phase| phase.duration_ms).sum();
+    let measured_ram_mb = phases.iter().map(|phase| phase.peak_ram_mb).max();
+    let scale = |wanted: f64, measured: u64| {
+        if wanted > 0.0 && measured > 0 {
+            wanted / measured as f64
+        } else {
+            1.0
+        }
+    };
+    let time_scale = scale(build_ms, measured_ms);
+    let ram_scale = scale(peak_ram_mb as f64, measured_ram_mb.unwrap_or(0));
+    for phase in phases {
+        phase.duration_ms = ((phase.duration_ms as f64 * time_scale).round() as u64).max(1);
+        phase.peak_ram_mb = (phase.peak_ram_mb as f64 * ram_scale).round() as u64;
+    }
+}
+
 #[derive(Clone, Copy)]
 struct PhaseSpan {
     start_ms: u64,
