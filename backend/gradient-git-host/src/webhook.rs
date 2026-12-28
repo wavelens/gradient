@@ -6,6 +6,7 @@
 
 use gradient_types::RepositoryUrl;
 use gradient_types::input::redact_credentials;
+use gradient_types::triggers::github_action_name;
 use serde::Deserialize;
 use tracing::warn;
 
@@ -527,25 +528,6 @@ fn decode_sha_hex(s: &str, git_host: &str, context: &str) -> Option<Vec<u8>> {
     }
 }
 
-fn normalise_gitea_pr_action(action: String) -> String {
-    match action.as_str() {
-        "synchronized" => "synchronize".to_owned(),
-        _ => action,
-    }
-}
-
-fn normalise_gitlab_mr_action(action: &str) -> String {
-    match action {
-        "open" => "opened",
-        "update" => "synchronize",
-        "reopen" => "reopened",
-        "merge" => "merged",
-        "close" => "closed",
-        other => other,
-    }
-    .to_string()
-}
-
 fn gitea_repo_urls(repo: &GiteaRepository) -> Vec<String> {
     let mut urls = vec![repo.clone_url.clone()];
     if let Some(ssh) = &repo.ssh_url {
@@ -754,7 +736,7 @@ impl ParsedPullRequestEvent {
         Some(Self {
             commit_hash,
             repository_urls,
-            action: normalise_gitea_pr_action(payload.action),
+            action: github_action_name(&payload.action),
             base_branch: payload.pull_request.base.and_then(|base| base.git_ref),
             pr_number: payload.pull_request.number,
             pr_author,
@@ -782,7 +764,7 @@ impl ParsedPullRequestEvent {
             "gitlab",
             "object_attributes.last_commit.id",
         )?;
-        let action = normalise_gitlab_mr_action(&payload.object_attributes.action);
+        let action = github_action_name(&payload.object_attributes.action);
         let is_fork = match (
             payload.object_attributes.source_project_id,
             payload.object_attributes.target_project_id,
@@ -1487,22 +1469,14 @@ mod tests {
     }
 
     #[test]
-    fn normalise_gitlab_mr_action_maps_all_variants() {
-        assert_eq!(normalise_gitlab_mr_action("open"), "opened");
-        assert_eq!(normalise_gitlab_mr_action("update"), "synchronize");
-        assert_eq!(normalise_gitlab_mr_action("reopen"), "reopened");
-        assert_eq!(normalise_gitlab_mr_action("merge"), "merged");
-        assert_eq!(normalise_gitlab_mr_action("close"), "closed");
-        assert_eq!(normalise_gitlab_mr_action("unknown"), "unknown");
-    }
-
-    #[test]
-    fn a_gitea_push_to_a_pull_request_matches_the_default_actions() {
-        assert_eq!(
-            normalise_gitea_pr_action("synchronized".to_owned()),
-            "synchronize"
-        );
-        assert_eq!(normalise_gitea_pr_action("opened".to_owned()), "opened");
+    fn test_pull_request_action_name_mapping() {
+        assert_eq!(github_action_name("open"), "opened");
+        assert_eq!(github_action_name("update"), "synchronize");
+        assert_eq!(github_action_name("synchronized"), "synchronize");
+        assert_eq!(github_action_name("reopen"), "reopened");
+        assert_eq!(github_action_name("merge"), "merged");
+        assert_eq!(github_action_name("close"), "closed");
+        assert_eq!(github_action_name("unknown"), "unknown");
     }
 
     #[test]

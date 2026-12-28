@@ -94,7 +94,10 @@ pub enum TriggerConfig {
     ReporterPullRequest {
         #[serde(default)]
         branches: Vec<String>,
-        #[serde(default = "default_pr_actions")]
+        #[serde(
+            default = "default_pr_actions",
+            deserialize_with = "deserialize_action_names"
+        )]
         actions: Vec<String>,
         #[serde(default = "default_require_approval")]
         require_approval: bool,
@@ -400,6 +403,28 @@ impl TriggerConfig {
 
 pub fn default_pr_actions() -> Vec<String> {
     vec!["opened".into(), "synchronize".into(), "reopened".into()]
+}
+
+pub fn github_action_name(action: &str) -> String {
+    match action {
+        "open" => "opened",
+        "synchronized" | "update" => "synchronize",
+        "reopen" => "reopened",
+        "merge" => "merged",
+        "close" => "closed",
+        other => other,
+    }
+    .to_owned()
+}
+
+fn deserialize_action_names<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<String>, D::Error> {
+    let actions = Vec::<String>::deserialize(deserializer)?;
+    Ok(actions
+        .iter()
+        .map(|action| github_action_name(action))
+        .collect())
 }
 
 pub fn default_require_approval() -> bool {

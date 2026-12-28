@@ -1173,13 +1173,17 @@ async fn git_host_webhook_pr_action_mismatch_skipped() {
     assert_eq!(skipped[0]["reason"], "pull_request_action_not_in_trigger");
 }
 
-async fn send_gitea_pull_request_webhook_and_return_json_response(branches: Vec<&str>) -> Value {
+async fn send_gitea_pull_request_webhook_and_return_json_response(
+    action: &str,
+    trigger_actions: Vec<&str>,
+    branches: Vec<&str>,
+) -> Value {
     let plaintext_secret = "test-secret-plaintext";
     let crypt_path = temp_secret_file("this-is-a-32-byte-crypt-key!!!!");
     let ciphertext = encrypt_webhook_secret(&crypt_path, plaintext_secret).expect("encrypt");
 
     let pr_body = serde_json::json!({
-        "action": "opened",
+        "action": action,
         "number": 7,
         "pull_request": {
             "head": {
@@ -1204,7 +1208,7 @@ async fn send_gitea_pull_request_webhook_and_return_json_response(branches: Vec<
             test_project_gitea_connection_row_for_webhook_events_with_encrypted_secret(&ciphertext),
         ]])
         .append_query_results([vec![trigger_row(reporter_pr_trigger_with_branches(
-            vec!["opened"],
+            trigger_actions,
             branches,
         ))]])
         .append_mocked_rows_for_repository_grant_check(
@@ -1232,12 +1236,39 @@ async fn send_gitea_pull_request_webhook_and_return_json_response(branches: Vec<
 
 #[tokio::test]
 async fn git_host_webhook_pr_target_branch_matched_source_branch_skipped() {
-    let target = send_gitea_pull_request_webhook_and_return_json_response(vec!["main"]).await;
+    let target = send_gitea_pull_request_webhook_and_return_json_response(
+        "opened",
+        vec!["opened"],
+        vec!["main"],
+    )
+    .await;
     assert_eq!(target["message"]["queued"].as_array().unwrap().len(), 1);
 
-    let source = send_gitea_pull_request_webhook_and_return_json_response(vec!["feature-x"]).await;
+    let source = send_gitea_pull_request_webhook_and_return_json_response(
+        "opened",
+        vec!["opened"],
+        vec!["feature-x"],
+    )
+    .await;
     assert!(source["message"]["queued"].as_array().unwrap().is_empty());
     assert_eq!(source["message"]["skipped"][0]["reason"], "filter");
+}
+
+#[tokio::test]
+async fn git_host_webhook_force_push_synchronized_starts_evaluation() {
+    for listed_action in ["synchronize", "synchronized"] {
+        let response = send_gitea_pull_request_webhook_and_return_json_response(
+            "synchronized",
+            vec!["opened", listed_action],
+            vec!["main"],
+        )
+        .await;
+        assert_eq!(
+            response["message"]["queued"].as_array().unwrap().len(),
+            1,
+            "{listed_action}: {response}"
+        );
+    }
 }
 
 #[tokio::test]
