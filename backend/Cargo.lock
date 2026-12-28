@@ -3078,7 +3078,6 @@ dependencies = [
  "futures",
  "git2",
  "gradient-db",
- "gradient-derivation",
  "gradient-fixtures",
  "gradient-git-host",
  "gradient-types",

@@ -19,7 +19,6 @@ workspace = true
 
 [dependencies]
 gradient-types = { workspace = true }
-gradient-derivation = { workspace = true }
 gradient-db    = { workspace = true }
 gradient-git-host = { workspace = true }
 gradient-util  = { workspace = true }
