@@ -218,7 +218,7 @@ export interface AssignedJobSchedulerReasoning {
   worker_context: unknown;
   job_context: unknown;
   instance_context: unknown;
-  candidates?: unknown;
+  candidates?: JobRefusal[] | null;
   running_build_packages: { [key: string]: string };
 }
 
@@ -1992,6 +1992,15 @@ export interface JobPhaseView {
   end_ms: number;
   paths: number;
   bytes: number;
+}
+
+export interface JobRefusal {
+  rule?: string | null;
+  kept_for_worker_id?: string | null;
+  last_worker_id: string;
+  refusing_worker_count: number;
+  first_refused_at: string;
+  last_refused_at: string;
 }
 
 export interface KeyOrWorkerWithAccessToProjectOrCache {

@@ -844,6 +844,7 @@ pub struct AssignedJobSchedulerReasoning {
     pub worker_context: serde_json::Value,
     pub job_context: serde_json::Value,
     pub instance_context: serde_json::Value,
+    #[schema(value_type = Option<Vec<gradient_entity::dispatched_job::JobRefusal>>)]
     pub candidates: Option<serde_json::Value>,
     pub running_build_packages: HashMap<Uuid, String>,
 }
@@ -875,7 +876,7 @@ async fn load_running_build_package_names<C: ConnectionTrait>(
     operation_id = "getBoardJob",
     tag = "board",
     summary = "Assigned job detail",
-    description = "Assignment records describe a single job and its timeline. The `phases` of an exec job can also store the reported phases as spans. Only superusers can read `assigned_scheduler_reasoning` (score, per-rule breakdown, worker, job, instance context). Entries in `candidates` describe each worker that didn't take the job while it waited. Those entries give the rejecting rule, the score and the first and last timestamp. Entries in `kept_for_worker_id` give the name of the better-suited worker that the scheduler kept the job for. The value is null for other users. ``can_open_worker_metrics_page`` is true when the caller is a member of the job's project or a superuser. Only they can open the statistics page for a worker. `can_view_project` is true when the caller can open the project page for that job (the project is public or the caller can view that project). Superusers can view the jobs and project pages of every project. `retried_by`: the next assignment after this one on the same job (if any). `evaluation.status`: the current status of the whole evaluation. `outcome`: the result of this job. `cpu_ram_phases`: CPU and RAM usage that workers measure for the build of this job. The segments follow build order, one per phase. The list is empty when no measurements exist. `running_build_packages` can map each dispatched job ID to the package name of a build that ran on the worker when the scheduler scored this job.",
+    description = "Assignment records describe a single job and its timeline. The `phases` of an exec job can also store the reported phases as spans. Only superusers can read `assigned_scheduler_reasoning` (score, per-rule breakdown, worker, job, instance context). The value is null for other users. `candidates` entries show the reasons why a worker refused a waiting job. One entry per reason. The reason is either the rejecting `rule` or `kept_for_worker_id`, the better-suited worker that the scheduler kept the job for. Each entry also shows the first and last refusal, the last worker and the count of distinct workers (up to 64). No entries exist for a wait under one second or for a wait on a free slot. ``can_open_worker_metrics_page`` is true when the caller is a member of the job's project or a superuser. Only they can open the statistics page for a worker. `can_view_project` is true when the caller can open the project page for that job (the project is public or the caller can view that project). Superusers can view the jobs and project pages of every project. `retried_by`: the next assignment after this one on the same job (if any). `evaluation.status`: the current status of the whole evaluation. `outcome`: the result of this job. `cpu_ram_phases`: CPU and RAM usage that workers measure for the build of this job. The segments follow build order, one per phase. The list is empty when no measurements exist. `running_build_packages` can map each dispatched job ID to the package name of a build that ran on the worker when the scheduler scored this job.",
     params(("id" = Uuid, Path)),
     responses((status = OK, description = "Job detail", body = DispatchedJobDetail), WebError)
 )]
@@ -1005,9 +1006,6 @@ pub async fn get_dispatched_job(
 
     let mapper = state.project_mapper(j.project).await?;
     mapper.rewrite_stored_drv_paths_in_json_to_outbound(&mut j.job_context);
-    if let Some(candidates) = &mut j.candidates {
-        mapper.rewrite_stored_drv_paths_in_json_to_outbound(candidates);
-    }
 
     let (project, worker_name) =
         job_names(&state.web_db, &members, j.project, &j.worker_id).await?;

@@ -2556,7 +2556,7 @@ paths:
       tags:
       - board
       summary: Assigned job detail
-      description: 'Assignment records describe a single job and its timeline. The `phases` of an exec job can also store the reported phases as spans. Only superusers can read `assigned_scheduler_reasoning` (score, per-rule breakdown, worker, job, instance context). Entries in `candidates` describe each worker that didn''t take the job while it waited. Those entries give the rejecting rule, the score and the first and last timestamp. Entries in `kept_for_worker_id` give the name of the better-suited worker that the scheduler kept the job for. The value is null for other users. ``can_open_worker_metrics_page`` is true when the caller is a member of the job''s project or a superuser. Only they can open the statistics page for a worker. `can_view_project` is true when the caller can open the project page for that job (the project is public or the caller can view that project). Superusers can view the jobs and project pages of every project. `retried_by`: the next assignment after this one on the same job (if any). `evaluation.status`: the current status of the whole evaluation. `outcome`: the result of this job. `cpu_ram_phases`: CPU and RAM usage that workers measure for the build of this job. The segments follow build order, one per phase. The list is empty when no measurements exist. `running_build_packages` can map each dispatched job ID to the package name of a build that ran on the worker when the scheduler scored this job.'
+      description: 'Assignment records describe a single job and its timeline. The `phases` of an exec job can also store the reported phases as spans. Only superusers can read `assigned_scheduler_reasoning` (score, per-rule breakdown, worker, job, instance context). The value is null for other users. `candidates` entries show the reasons why a worker refused a waiting job. One entry per reason. The reason is either the rejecting `rule` or `kept_for_worker_id`, the better-suited worker that the scheduler kept the job for. Each entry also shows the first and last refusal, the last worker and the count of distinct workers (up to 64). No entries exist for a wait under one second or for a wait on a free slot. ``can_open_worker_metrics_page`` is true when the caller is a member of the job''s project or a superuser. Only they can open the statistics page for a worker. `can_view_project` is true when the caller can open the project page for that job (the project is public or the caller can view that project). Superusers can view the jobs and project pages of every project. `retried_by`: the next assignment after this one on the same job (if any). `evaluation.status`: the current status of the whole evaluation. `outcome`: the result of this job. `cpu_ram_phases`: CPU and RAM usage that workers measure for the build of this job. The segments follow build order, one per phase. The list is empty when no measurements exist. `running_build_packages` can map each dispatched job ID to the package name of a build that ran on the worker when the scheduler scored this job.'
       operationId: getBoardJob
       parameters:
       - name: id
@@ -19895,7 +19895,12 @@ components:
         worker_context: {}
         job_context: {}
         instance_context: {}
-        candidates: {}
+        candidates:
+          type:
+          - array
+          - 'null'
+          items:
+            $ref: '#/components/schemas/JobRefusal'
         running_build_packages:
           type: object
           additionalProperties:
@@ -25215,6 +25220,34 @@ components:
         bytes:
           type: integer
           format: int64
+    JobRefusal:
+      type: object
+      required:
+      - last_worker_id
+      - refusing_worker_count
+      - first_refused_at
+      - last_refused_at
+      properties:
+        rule:
+          type:
+          - string
+          - 'null'
+        kept_for_worker_id:
+          type:
+          - string
+          - 'null'
+        last_worker_id:
+          type: string
+        refusing_worker_count:
+          type: integer
+          format: int32
+          minimum: 0
+        first_refused_at:
+          type: string
+          format: date-time-local
+        last_refused_at:
+          type: string
+          format: date-time-local
     KeyOrWorkerWithAccessToProjectOrCache:
       type: object
       required:
