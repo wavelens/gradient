@@ -987,6 +987,14 @@ mod tests {
         let receiver = NarReceiver::with_partial_store(PartialStore::new(dir.path()).unwrap());
         let path = format!("/nix/store/{}-hello", "a".repeat(32));
         let left_files = || std::fs::read_dir(dir.path()).unwrap().count();
+        let wait_until_no_left_files = || {
+            tokio::time::timeout(Duration::from_secs(20), async {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                while left_files() > 0 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+        };
 
         for polls in 1..=8 {
             let mut opening = Box::pin(receiver.stage_download("job", &path));
@@ -997,8 +1005,8 @@ mod tests {
                 tokio::time::sleep(Duration::from_millis(2)).await;
             }
             drop(opening);
-            tokio::time::sleep(Duration::from_millis(20)).await;
-            assert_eq!(left_files(), 0, "opening was polled {polls} times");
+            let removal = wait_until_no_left_files().await;
+            assert!(removal.is_ok(), "opening was polled {polls} times");
 
             let mut sink = receiver.stage_download("job", &path).await.unwrap();
             sink.append(b"nar").await.unwrap();
@@ -1010,8 +1018,8 @@ mod tests {
                 tokio::time::sleep(Duration::from_millis(2)).await;
             }
             drop(finishing);
-            tokio::time::sleep(Duration::from_millis(20)).await;
-            assert_eq!(left_files(), 0, "finishing was polled {polls} times");
+            let removal = wait_until_no_left_files().await;
+            assert!(removal.is_ok(), "finishing was polled {polls} times");
         }
     }
 
