@@ -23,6 +23,7 @@ pub mod import_waits;
 mod input_fetch_vm_needs;
 pub mod input_waits;
 pub mod instance;
+mod job_refusals;
 pub mod jobs;
 pub mod log_substitution;
 pub mod loops;

@@ -1331,6 +1331,10 @@ impl SchedulerCore {
             if remaining_job_slots == 0 {
                 break;
             }
+            if matches!(kind, JobKind::Build) && self.pool.has_capacity(worker, &kind) {
+                let cpu_full = self.vetoes_all_builds(worker, &kind, &instance);
+                self.tracker.note_cpu_full(worker, cpu_full);
+            }
             let slot = crate::cluster::SlotKind::from(&kind);
             if self
                 .reservation
@@ -4669,6 +4673,42 @@ mod tests {
             .filter(|id| core.tracker.pending_job(id).is_some())
             .count();
         assert_eq!(still_pending, 4);
+    }
+
+    #[test]
+    fn a_build_that_waited_for_a_full_cpu_records_it() {
+        let mut core = core_with_a_128_gb_worker();
+        core.update_capabilities("w1", sixteen_core_profile());
+        let ready_at = gradient_types::now() - chrono::Duration::seconds(10);
+        for _ in 0..3 {
+            pending_build(&mut core, 1_000, |job| {
+                job.estimate.avg_cores = Some(8.0);
+                job.ready_at = ready_at;
+            });
+        }
+        core.rebuild_worker_list();
+        let instance = InstanceContext::default();
+        let running = core.assign_pending_jobs("w1", &instance);
+        assert_eq!(running.len(), 2, "a third build exceeds the 16 cores");
+        assert!(core.assign_pending_jobs("w1", &instance).is_empty());
+
+        core.release_job("w1", running[0].job_id());
+        core.tracker.remove_active(running[0].job_id());
+        let last = core.assign_pending_jobs("w1", &instance);
+
+        let refusals = last[0]
+            .assignment_record
+            .prior_refusals
+            .as_ref()
+            .and_then(serde_json::Value::as_array)
+            .expect("the wait has refusals");
+        assert!(
+            refusals.iter().any(|refusal| {
+                refusal["refusal_reasons"] == serde_json::json!(["CoreSaturationRule"])
+                    && refusal.get("score").is_none()
+            }),
+            "{refusals:?}"
+        );
     }
 
     #[test]

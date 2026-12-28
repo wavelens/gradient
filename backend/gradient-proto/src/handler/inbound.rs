@@ -2936,6 +2936,7 @@ pub(in crate::handler) mod fixture {
                 choice: None,
                 slot_busy_seconds: None,
                 exec: None,
+                prior_refusals: None,
             },
             pending,
             input_closure_rows: Vec::new(),

@@ -22,17 +22,17 @@ crate::sql! {
     CLAIM_BUILD_BATCH_DISPATCH_ROWS = r#"
 INSERT INTO dispatched_job
     (id, kind, evaluation_id, project, task, worker_id, worker_connection, job_id, score, queued_at, ready_at,
-     dispatched_at, score_breakdown, worker_context, job_context, instance_context, created_at,
+     dispatched_at, score_breakdown, worker_context, job_context, instance_context, candidates, created_at,
      missing_nar_size, missing_count, dependency_count)
 SELECT p.id, p.kind, p.evaluation_id, p.project, p.task, p.worker_id, p.worker_connection, p.job_id, p.score,
        p.queued_at, p.ready_at, $2, coalesce(p.score_breakdown, 'null'::jsonb),
        coalesce(p.worker_context, 'null'::jsonb), coalesce(p.job_context, 'null'::jsonb),
-       p.instance_context -> 0, $2, p.missing_nar_size, p.missing_count, p.dependency_count
+       p.instance_context -> 0, p.candidates, $2, p.missing_nar_size, p.missing_count, p.dependency_count
 FROM jsonb_to_recordset($1::jsonb) AS p(
     id uuid, derivation_build uuid, kind smallint, evaluation_id uuid, project uuid, task uuid,
     worker_id text, worker_connection uuid, job_id text, score double precision, queued_at timestamp,
     ready_at timestamp, score_breakdown jsonb, worker_context jsonb, job_context jsonb,
-    instance_context jsonb, missing_nar_size bigint, missing_count integer, dependency_count integer,
+    instance_context jsonb, candidates jsonb, missing_nar_size bigint, missing_count integer, dependency_count integer,
     substitute boolean, output_names text[])
 JOIN derivation_build db ON db.id = p.derivation_build
 WHERE db.status = 1
@@ -275,6 +275,7 @@ fn claims_to_json(claims: &[WorkerBuildClaim<'_>]) -> String {
                 // The SQL can unwrap instance_context from a one-element array, so a JSON null and
                 // a missing value remain distinct. jsonb_to_recordset can convert both to SQL NULL.
                 "instance_context": row.instance_context.as_ref().map(|context| [context]),
+                "candidates": row.candidates,
                 "missing_nar_size": row.missing_nar_size,
                 "missing_count": row.missing_count,
                 "dependency_count": row.dependency_count,
@@ -903,6 +904,42 @@ mod tests {
             .await,
             1
         );
+        db.finish().await;
+    }
+
+    #[tokio::test]
+    async fn a_claim_stores_the_refusals_before_the_assignment() {
+        let evaluation = EvaluationId::now_v7();
+        let (refused, at_once) = (path(1), path(2));
+        let db = shape()
+            .evaluation(evaluation)
+            .derivation(&refused)
+            .build_status(BuildStatus::Queued)
+            .derivation(&at_once)
+            .build_status(BuildStatus::Queued)
+            .into_database()
+            .await;
+        let connection = db.ensure_open_worker_connection_id("w1").await;
+        let mut with_refusals = claim_for(&db, evaluation, &refused, None).await;
+        with_refusals.dispatch_row.candidates = Some(serde_json::json!([{"worker_id": "w2"}]));
+        let without_refusals = claim_for(&db, evaluation, &at_once, None).await;
+
+        let results = claim(
+            &db.connection(),
+            connection,
+            &[with_refusals, without_refusals],
+        )
+        .await;
+
+        let conn = db.connection();
+        assert_eq!(results, [BuildClaimResult::Claimed; 2]);
+        for condition in [
+            "candidates -> 0 ->> 'worker_id' = 'w2'",
+            "candidates IS NULL",
+        ] {
+            let sql = format!("SELECT count(*) FROM dispatched_job WHERE {condition}");
+            assert_eq!(count(&conn, &sql).await, 1, "{condition}");
+        }
         db.finish().await;
     }
 

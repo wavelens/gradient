@@ -30,6 +30,7 @@ use crate::cluster::{ClusterBook, PendingCluster, ScoreLookup};
 use crate::count::clamp_to_u32;
 pub use crate::exec_job::{ExecAssignment, ExecPeer, PendingExecJob, exec_job_key};
 use crate::input_fetch_vm_needs::UnassignedFetchWithProxyWorkers;
+use crate::job_refusals::JobRefusals;
 use crate::missing_download_paths::{
     PendingDownload, StorePathNode,
     build_pending_job_shared_inputs_from_stored_path_and_cache_info_pairs_with_optional_project_store_path_mapping,
@@ -617,6 +618,7 @@ pub struct AssignmentRecord {
     pub worker_context: serde_json::Value,
     pub job_context: serde_json::Value,
     pub instance_context: serde_json::Value,
+    pub prior_refusals: Option<serde_json::Value>,
     pub substitute: bool,
     pub output_names: Vec<String>,
     pub choice: Option<CoreChoice>,
@@ -1166,6 +1168,7 @@ fn assignment_record_for(
         worker_context,
         job_context: sc.build_job_context_view_json(job),
         instance_context,
+        prior_refusals: None,
         substitute: matches!(job, PendingJob::Compute(b) if b.substitute),
         output_names,
         choice: sc.choice.clone(),
@@ -1599,6 +1602,7 @@ pub struct JobTracker {
     worker_indexes_by_total_ram_desc: Vec<usize>,
     latest_storage_backlog: StorageBacklogSnapshot,
     rejected_job_times_by_worker: HashMap<String, HashMap<String, Instant>>,
+    refusals: JobRefusals,
     worker_eligible_job_counts: WorkerVisibleQueueCounts,
     proxy_queue_totals: ProxyQueueTotals,
     proxies: Vec<ProxyWithVmKinds>,
@@ -1782,6 +1786,7 @@ impl JobTracker {
     }
 
     fn remove_pending_job(&mut self, job_id: &str) -> Option<PendingJob> {
+        self.refusals.forget(job_id);
         let job = self.pending.remove(job_id)?;
         self.proxy_queue_totals.remove(job_id);
         if let Some((_, build)) = job.derivation_build_job() {
@@ -1889,6 +1894,7 @@ impl JobTracker {
             .filter(|(_, sc)| wins(sc))
             .map(|(id, _)| id.clone());
         let worker_ctx = self.beside_waiting_build(worker_id, alone, caps);
+        let mut refusals = std::mem::take(&mut self.refusals);
         let mut scored = self.score_candidates(
             worker_id,
             local_store,
@@ -1910,6 +1916,16 @@ impl JobTracker {
                 None => scored.push((id, alone)),
             }
         }
+        for (id, sc) in scored.iter().filter(|(_, sc)| !wins(sc)) {
+            refusals.record_refusal(
+                id,
+                worker_id,
+                &sc.rule_score_breakdown,
+                None,
+                sc.scored_at,
+                || self.pending.get(id).map(PendingJob::ready_at),
+            );
+        }
         sort_scored_candidates_by_total_score_then_job_id(&mut scored);
         let next_waiting_build = caps
             .filter(|_| builds)
@@ -1926,6 +1942,7 @@ impl JobTracker {
             .filter(|(index, (_, sc))| *index < CANDIDATES_PER_DECISION || wins(sc))
             .map(|(_, (id, sc))| (id.to_owned(), sc))
             .collect();
+        self.refusals = refusals;
         let worker_context = serde_json::to_value(crate::views::WorkerContextView::new(
             &worker_ctx,
             caps.map(|c| c.capabilities.clone()).unwrap_or_default(),
@@ -2024,6 +2041,14 @@ impl JobTracker {
                     local_store,
                 );
             }
+            self.refusals.record_refusal(
+                &job_id,
+                &ranked.worker_id,
+                &recomputed_job_score.rule_score_breakdown,
+                None,
+                recomputed_job_score.scored_at,
+                || Some(job.ready_at()),
+            );
         }
     }
 
@@ -2246,6 +2271,11 @@ impl JobTracker {
         })
     }
 
+    pub(crate) fn note_cpu_full(&mut self, worker_id: &str, cpu_full: bool) {
+        self.refusals
+            .note_cpu_full(worker_id, cpu_full, gradient_types::now());
+    }
+
     pub fn forget_waiting_build(&mut self, worker_id: &str) {
         self.waiting_builds.remove(worker_id);
     }
@@ -2302,7 +2332,7 @@ impl JobTracker {
     }
 
     fn first_build_no_better_idle_worker(
-        &self,
+        &mut self,
         ranked: &mut RankedCandidates,
         higher_scoring_workers: &[HigherScoringWorker<'_>],
         shares: &ProjectWorkShare,
@@ -2347,7 +2377,7 @@ impl JobTracker {
                     .unwrap_or(other.available_build_slots)
             })
             .collect();
-        let mut skipped_job_ids = Vec::new();
+        let mut skipped_jobs = Vec::new();
         let mut first_available_build_job_id = None;
 
         for (job_id, own) in passing {
@@ -2404,7 +2434,7 @@ impl JobTracker {
             };
             free_slots[i] -= 1;
             free_slots_by_worker.insert(higher_scoring_workers[i].worker_id.clone(), free_slots[i]);
-            skipped_job_ids.push(job_id.clone());
+            skipped_jobs.push((job_id, own, job.ready_at(), i));
             tracing::debug!(
                 worker = %worker_id,
                 job = %job_id,
@@ -2415,7 +2445,17 @@ impl JobTracker {
                 "build left to a worker with a higher score"
             );
         }
-        jobs_left_to_others.extend(skipped_job_ids);
+        for (job_id, own, ready_at, better_worker) in skipped_jobs {
+            self.refusals.record_refusal(
+                job_id,
+                worker_id,
+                &own.rule_score_breakdown,
+                Some(&higher_scoring_workers[better_worker].worker_id),
+                own.scored_at,
+                || Some(ready_at),
+            );
+            jobs_left_to_others.insert(job_id.clone());
+        }
         first_available_build_job_id
     }
 
@@ -2762,6 +2802,22 @@ impl JobTracker {
         caps: Option<&WorkerCaps>,
         local_store: Option<&WorkerStorePathBloomFilter>,
     ) -> Option<Assignment> {
+        let waiting_job = self.pending.get(job_id)?;
+        let refusals = self.refusals.take_job_refusals(
+            job_id,
+            waiting_job.ready_at(),
+            gradient_types::now(),
+            |worker_id| {
+                self.connected_non_draining_workers_with_project_access_and_capabilities
+                    .iter()
+                    .any(|(id, access, caps)| {
+                        id == worker_id && visible_to(waiting_job, access, Some(caps))
+                    })
+            },
+        );
+        record.prior_refusals = (!refusals.is_empty())
+            .then(|| serde_json::to_value(refusals).ok())
+            .flatten();
         let mut job = self.remove_pending_job(job_id)?;
         let Some(wire_job) = job.assigned_job(caps, &mut record, None) else {
             self.insert_pending_job(job_id.to_owned(), job);
@@ -5349,6 +5405,80 @@ mod tests {
         );
         assert_eq!(decisions[0].candidates.len(), CANDIDATES_PER_DECISION);
         assert!(decisions.iter().all(|d| d.winner.is_some()));
+    }
+
+    #[test]
+    fn an_assignment_holds_the_refusals_of_the_wait() {
+        let mut tracker = JobTracker::new();
+        let PendingJob::Compute(mut job) = build_job(ProjectId::now_v7(), vec![]) else {
+            unreachable!("a build job");
+        };
+        job.ready_at = gradient_types::now() - chrono::Duration::seconds(10);
+        tracker.add_pending("vetoed".into(), PendingJob::Compute(job));
+        let vetoing =
+            gradient_pool::score::RulePolicy::new("test", vec![Box::new(PreferAndVeto)], false);
+        let accepting = gradient_pool::score::RulePolicy::new("test", vec![], false);
+        let mut take = |worker_id: &str, policy, others: &[HigherScoringWorker<'_>]| {
+            tracker.take_best_of_kind(
+                worker_id,
+                &ProjectAccess::AllProjects,
+                None,
+                None,
+                &JobKind::Build,
+                policy,
+                &InstanceContext::default(),
+                &[],
+                others,
+            )
+        };
+
+        assert!(take("w1", &vetoing, &[]).is_none());
+        assert!(take("w1", &vetoing, &[]).is_none());
+        let record = take("w2", &accepting, &[])
+            .expect("w2 takes the build")
+            .assignment_record;
+
+        let refusals = record.prior_refusals.expect("the refusal is recorded");
+        assert_eq!(refusals.as_array().map(Vec::len), Some(1));
+        assert_eq!(refusals[0]["worker_id"], "w1");
+        assert_eq!(
+            refusals[0]["refusal_reasons"],
+            serde_json::json!(["PreferAndVeto"])
+        );
+    }
+
+    #[test]
+    fn an_assignment_names_the_worker_the_build_was_kept_for() {
+        let mut tracker = JobTracker::new();
+        let PendingJob::Compute(mut job) = build_job(ProjectId::now_v7(), vec![]) else {
+            unreachable!("a build job");
+        };
+        job.ready_at = gradient_types::now() - chrono::Duration::seconds(10);
+        tracker.add_pending("build:a".into(), PendingJob::Compute(job));
+        let late = scoring_context_late_start_after_idle();
+
+        let better = [higher_scoring_worker("w2", None, 1)];
+        assert_eq!(take_build_after_idle(&mut tracker, &better, &late), None);
+        let policy = gradient_pool::score::policy_for(gradient_types::ScoringPolicy::ResourceAware);
+        let refusals = tracker
+            .take_best_of_kind(
+                "w2",
+                &ProjectAccess::AllProjects,
+                None,
+                None,
+                &JobKind::Build,
+                &*policy,
+                &late,
+                &[],
+                &[],
+            )
+            .expect("w2 takes the build")
+            .assignment_record
+            .prior_refusals
+            .expect("the refusal is recorded");
+
+        assert_eq!(refusals[0]["kept_for_worker_id"], "w2");
+        assert_eq!(refusals[0]["refusal_reasons"], serde_json::json!([]));
     }
 
     #[test]
