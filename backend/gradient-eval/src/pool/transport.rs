@@ -193,6 +193,15 @@ impl std::fmt::Display for EvalWorkerCrash {
 impl std::error::Error for EvalWorkerCrash {}
 
 #[derive(Debug)]
+pub(super) struct MemoryGuardKillError;
+
+impl std::fmt::Display for MemoryGuardKillError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the memory guard of the worker stopped the evaluator")
+    }
+}
+
+#[derive(Debug)]
 pub struct EvalTimeout(Duration);
 
 impl std::fmt::Display for EvalTimeout {
@@ -224,7 +233,7 @@ pub(super) struct EvalWorkerState {
 }
 
 pub struct EvalWorker {
-    pid_guard: PidGuard,
+    pub(super) pid_guard: PidGuard,
     child: Child,
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
@@ -629,8 +638,7 @@ impl EvalWorker {
         .await;
         let resp = exchanged.map_err(|error| {
             if error.is::<EvalWorkerCrash>() && self.was_killed_by_memory_guard() {
-                EvalWorkerCrash("the memory guard of the worker stopped the evaluator".into())
-                    .into()
+                error.context(MemoryGuardKillError)
             } else {
                 error
             }

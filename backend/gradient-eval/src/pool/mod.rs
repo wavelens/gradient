@@ -29,7 +29,7 @@ use self::fan_out::{
     RunningListCall, count_pattern_matches, crashed_listing, discovery_calls, entry_point_of,
     member_attr, pooled_fan_out,
 };
-use self::transport::{EvalErrorResponse, Listing, SpawnConfig};
+use self::transport::{EvalErrorResponse, Listing, MemoryGuardKillError, SpawnConfig};
 use self::workers::{EvalWorkerPool, PooledEvalWorker};
 
 pub use self::dependencies::{EvalDependencies, RefuseDependencies};
@@ -74,7 +74,6 @@ impl EvalPool {
         let workers = Arc::new(EvalWorkerPool::new(
             config.workers,
             config.max_rss,
-            config.memory,
             SpawnConfig {
                 cache_dir: config.cache_dir.clone(),
                 trace_dir: config.trace_dir,
@@ -393,7 +392,9 @@ impl EvalPool {
                     );
                 }
                 Err(crash) => {
-                    attempt += 1;
+                    let others_use_memory =
+                        crash.is::<MemoryGuardKillError>() && self.workers.in_use_count() > 0;
+                    attempt += u32::from(!others_use_memory);
                     if let Some(listing) = crashed_listing(&call, attempt, &crash) {
                         return Ok((listing, None));
                     }
@@ -449,6 +450,11 @@ impl EvalPool {
         match listed {
             Ok(mut listing) => {
                 let rss = worker.rss_bytes();
+                let pid = worker.spawned_pid();
+                let peak = memory::reset_peak_rss_of_pid(pid).unwrap_or(rss);
+                if !listing.items.is_empty() {
+                    self.workers.remember_evaluator_process(pid, peak);
+                }
                 let stats = listing.stats.take();
                 if let Some(delta) = stats {
                     self.workers

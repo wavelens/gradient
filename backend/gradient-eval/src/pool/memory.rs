@@ -5,6 +5,7 @@
  */
 
 use std::time::Duration;
+use tracing::debug;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MemoryGuard {
@@ -92,6 +93,28 @@ pub(super) fn pressured(guard: &MemoryGuard, candidates: &[(u32, u64)], availabl
     }
 }
 
+pub(super) fn count_evaluators_that_fit(
+    guard: &MemoryGuard,
+    evaluators: &[(u32, u64)],
+    available: u64,
+    typical_size: u64,
+) -> usize {
+    let used: u64 = evaluators.iter().map(|&(_, rss)| rss).sum();
+    let largest = evaluators.iter().map(|&(_, rss)| rss).max();
+    let typical_size = typical_size.max(1);
+    let for_evaluators = match guard {
+        MemoryGuard::None => return usize::MAX,
+        MemoryGuard::MinFreeRam(min_free_bytes) => {
+            (available + used).saturating_sub(*min_free_bytes)
+        }
+        MemoryGuard::MaxTotal(max_total_bytes) => *max_total_bytes,
+    };
+    let for_others = for_evaluators.saturating_sub(typical_size.max(largest.unwrap_or_default()));
+    usize::try_from(for_others / typical_size)
+        .unwrap_or(usize::MAX)
+        .saturating_add(1)
+}
+
 #[cfg(target_os = "linux")]
 pub(super) fn rss_of_pid(pid: u32) -> Option<u64> {
     let statm = std::fs::read_to_string(format!("/proc/{pid}/statm")).ok()?;
@@ -104,6 +127,26 @@ pub(super) fn rss_of_pid(pid: u32) -> Option<u64> {
 
 #[cfg(not(target_os = "linux"))]
 pub(super) fn rss_of_pid(_pid: u32) -> Option<u64> {
+    None
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn reset_peak_rss_of_pid(pid: u32) -> Option<u64> {
+    const RESET_PEAK_RSS: &str = "5";
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    std::fs::write(format!("/proc/{pid}/clear_refs"), RESET_PEAK_RSS)
+        .inspect_err(|error| debug!(pid, %error, "Can't reset the peak memory of an evaluator."))
+        .ok()?;
+    status
+        .lines()
+        .find_map(|line| line.strip_prefix("VmHWM:"))
+        .and_then(|peak| peak.split_whitespace().next())
+        .and_then(|kib| kib.parse::<u64>().ok())
+        .map(|kib| kib * 1024)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(super) fn reset_peak_rss_of_pid(_pid: u32) -> Option<u64> {
     None
 }
 
@@ -211,6 +254,58 @@ mod tests {
     #[test]
     fn no_guard_reaps_nothing() {
         assert_eq!(victim(&MemoryGuard::None, &[(1, 8 * GIB)], MIB), None);
+    }
+
+    #[test]
+    fn the_largest_evaluator_counts_with_its_own_size_and_others_with_the_typical_one() {
+        let running = [(1, 100 * MIB), (2, 300 * MIB)];
+        let count =
+            |guard, available, size| count_evaluators_that_fit(&guard, &running, available, size);
+        assert_eq!(count(MemoryGuard::None, 0, GIB), usize::MAX);
+        assert_eq!(count(MemoryGuard::MaxTotal(4 * GIB), 0, 2 * GIB), 2);
+        assert_eq!(count(MemoryGuard::MaxTotal(4 * GIB), 0, 600 * MIB), 6);
+        assert_eq!(count(MemoryGuard::MaxTotal(GIB), 64 * GIB, 2 * GIB), 1);
+
+        let one_large = [(1, 6 * GIB), (2, 300 * MIB)];
+        let limit = MemoryGuard::MaxTotal(8 * GIB);
+        assert_eq!(count_evaluators_that_fit(&limit, &one_large, 0, GIB / 2), 5);
+        assert_eq!(
+            count_evaluators_that_fit(&limit, &[(1, 9 * GIB)], 0, GIB / 2),
+            1
+        );
+
+        let min_free = MemoryGuard::MinFreeRam(GIB);
+        assert_eq!(count(min_free, 1624 * MIB, 500 * MIB), 2);
+        assert_eq!(count(min_free, 0, 500 * MIB), 1);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_peak_counts_memory_given_back_and_starts_again_after_each_read() {
+        use std::io::{BufRead, BufReader};
+        use std::process::{Command, Stdio};
+
+        let mut child = Command::new("sh")
+            .arg("-c")
+            .arg("x=$(head -c 64000000 /dev/zero | tr '\\0' a); x=; echo; read -r _")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut ready = String::new();
+        BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut ready)
+            .unwrap();
+
+        let now = rss_of_pid(child.id()).unwrap();
+        let first = reset_peak_rss_of_pid(child.id()).unwrap();
+        let second = reset_peak_rss_of_pid(child.id()).unwrap();
+        child.kill().unwrap();
+        child.wait().unwrap();
+
+        assert!(now < 48 * MIB, "{now}");
+        assert!(first > 60 * MIB, "{first}");
+        assert!(second < 48 * MIB, "{second}");
     }
 
     #[test]
