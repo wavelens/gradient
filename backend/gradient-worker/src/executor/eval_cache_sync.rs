@@ -6,6 +6,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::rc::Rc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -35,17 +36,10 @@ create trigger gradient_record_updated_attribute after update on Attributes
         where not exists (select 1 from gradient_changed_attribute where attribute = new.rowid); end;
 ";
 
-// Each changed row walks up its parents; a chain that stops before the root `(0, '')` is an orphan.
 const CHANGED_ROWS: &str = "
-with recursive chain (attribute, parent, name, type, value, context, depth) as (
-    select a.rowid, a.parent, a.name, a.type, a.value, a.context, 0
-    from gradient_changed_attribute c join Attributes a on a.rowid = c.attribute
-    union all
-    select chain.attribute, p.parent, p.name, null, null, null, chain.depth + 1
-    from chain join Attributes p on p.rowid = chain.parent
-    where chain.parent != 0 and chain.depth < 1024
-)
-select attribute, parent, name, type, value, context from chain order by attribute, depth
+select a.rowid, a.parent, a.name, a.type, a.value, a.context
+from gradient_changed_attribute c join Attributes a on a.rowid = c.attribute
+order by a.rowid
 ";
 
 pub struct EvalCacheFile {
@@ -74,14 +68,16 @@ pub fn open(path: &Path) -> Result<EvalCacheFile> {
     Ok(EvalCacheFile { conn })
 }
 
-struct Link {
+struct ChangedAttributeRow {
     attribute: i64,
     parent: i64,
     name: String,
-    kind: Option<i64>,
+    kind: i64,
     value: Option<String>,
     context: Option<String>,
 }
+
+type RowPathMap = HashMap<i64, Option<Rc<Vec<String>>>>;
 
 impl EvalCacheFile {
     pub fn export_changes(&mut self) -> Result<Vec<(i64, Vec<u8>)>> {
@@ -171,10 +167,10 @@ impl EvalCacheFile {
 }
 
 fn changed_rows(tx: &Transaction<'_>) -> Result<Vec<EvalCacheRow>> {
-    let mut statement = tx.prepare(CHANGED_ROWS)?;
-    let links = statement
+    let changed = tx
+        .prepare(CHANGED_ROWS)?
         .query_map([], |row| {
-            Ok(Link {
+            Ok(ChangedAttributeRow {
                 attribute: row.get(0)?,
                 parent: row.get(1)?,
                 name: row.get::<_, Option<String>>(2)?.unwrap_or_default(),
@@ -183,22 +179,84 @@ fn changed_rows(tx: &Transaction<'_>) -> Result<Vec<EvalCacheRow>> {
                 context: row.get(5)?,
             })
         })?
-        .collect::<rusqlite::Result<Vec<Link>>>()?;
+        .collect::<rusqlite::Result<Vec<ChangedAttributeRow>>>()?;
 
-    let mut rows = Vec::new();
-    for chain in links.chunk_by(|a, b| a.attribute == b.attribute) {
-        let Some(mut row) = row_of_chain(chain) else {
+    let mut built_row_paths = RowPathMap::new();
+    let mut rows = Vec::with_capacity(changed.len());
+    for row in changed {
+        let Some(parent_path) = attribute_path_by_row(tx, &mut built_row_paths, row.parent)? else {
+            continue;
+        };
+        let Ok(kind) = u8::try_from(row.kind) else {
             continue;
         };
 
-        if row.kind == ATTR_FULL_ATTRS {
-            row.value = Some(child_listing(present_children(tx, chain[0].attribute)?));
-        }
-
-        rows.push(row);
+        let value = if kind == ATTR_FULL_ATTRS {
+            Some(child_listing(present_children(tx, row.attribute)?))
+        } else {
+            row.value
+        };
+        rows.push(EvalCacheRow {
+            path: child_path(&parent_path, row.parent, row.name),
+            kind,
+            value,
+            context: row.context,
+        });
     }
 
     Ok(rows)
+}
+
+fn child_path(parent_path: &[String], parent: i64, name: String) -> Vec<String> {
+    if parent == 0 {
+        return Vec::new();
+    }
+
+    let mut path = Vec::with_capacity(parent_path.len() + 1);
+    path.extend_from_slice(parent_path);
+    path.push(name);
+    path
+}
+
+/// A row whose parents do not lead to the root `(0, '')` is an orphan and has no path.
+fn attribute_path_by_row(
+    tx: &Transaction<'_>,
+    built_row_paths: &mut RowPathMap,
+    attribute: i64,
+) -> Result<Option<Rc<Vec<String>>>> {
+    let mut rows_without_path = Vec::new();
+    let mut current = attribute;
+    let mut path = loop {
+        if current == 0 {
+            break Some(Rc::default());
+        }
+        if let Some(path) = built_row_paths.get(&current) {
+            break path.clone();
+        }
+
+        built_row_paths.insert(current, None);
+        let found = tx
+            .prepare_cached("select parent, name from Attributes where rowid = ?1")?
+            .query_row([current], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                ))
+            })
+            .optional()?;
+        let Some((parent, name)) = found else {
+            break None;
+        };
+        rows_without_path.push((current, parent, name));
+        current = parent;
+    };
+
+    while let Some((row, parent, name)) = rows_without_path.pop() {
+        path = path.map(|parent_path| Rc::new(child_path(&parent_path, parent, name)));
+        built_row_paths.insert(row, path.clone());
+    }
+
+    Ok(path)
 }
 
 fn present_children(tx: &Transaction<'_>, attribute: i64) -> Result<Vec<String>> {
@@ -209,25 +267,6 @@ fn present_children(tx: &Transaction<'_>, attribute: i64) -> Result<Vec<String>>
         })?
         .collect::<rusqlite::Result<Vec<String>>>()?;
     Ok(names)
-}
-
-fn row_of_chain(chain: &[Link]) -> Option<EvalCacheRow> {
-    let (root, below_root) = chain.split_last()?;
-    if root.parent != 0 {
-        return None;
-    }
-
-    let changed = chain.first()?;
-    Some(EvalCacheRow {
-        path: below_root
-            .iter()
-            .rev()
-            .map(|link| link.name.clone())
-            .collect(),
-        kind: u8::try_from(changed.kind?).ok()?,
-        value: changed.value.clone(),
-        context: changed.context.clone(),
-    })
 }
 
 fn apply_row(
@@ -681,5 +720,180 @@ mod tests {
                 vec!["a"]
             );
         }
+    }
+
+    const REFERENCE_ANCESTOR_QUERY: &str = "
+with recursive chain (attribute, parent, name, type, value, context, depth) as (
+    select a.rowid, a.parent, a.name, a.type, a.value, a.context, 0
+    from gradient_changed_attribute c join Attributes a on a.rowid = c.attribute
+    union all
+    select chain.attribute, p.parent, p.name, null, null, null, chain.depth + 1
+    from chain join Attributes p on p.rowid = chain.parent
+    where chain.parent != 0 and chain.depth < 1024
+)
+select attribute, parent, name, type, value, context from chain order by attribute, depth
+";
+
+    fn query_changed_rows_by_path(conn: &mut Connection) -> Vec<EvalCacheRow> {
+        type AncestorStep = (i64, i64, String, Option<u8>, Option<String>, Option<String>);
+
+        let tx = conn.transaction().unwrap();
+        let steps: Vec<AncestorStep> = tx
+            .prepare(REFERENCE_ANCESTOR_QUERY)
+            .unwrap()
+            .query_map([], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                ))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+
+        let mut rows: Vec<EvalCacheRow> = steps
+            .chunk_by(|a, b| a.0 == b.0)
+            .filter(|chain| chain.last().unwrap().1 == 0)
+            .map(|chain| {
+                let (attribute, _, _, kind, value, context) = chain[0].clone();
+                let kind = kind.unwrap();
+                EvalCacheRow {
+                    path: chain[..chain.len() - 1]
+                        .iter()
+                        .rev()
+                        .map(|step| step.2.clone())
+                        .collect(),
+                    kind,
+                    value: if kind == ATTR_FULL_ATTRS {
+                        Some(child_listing(present_children(&tx, attribute).unwrap()))
+                    } else {
+                        value
+                    },
+                    context,
+                }
+            })
+            .collect();
+        rows.sort_by(|a, b| a.path.cmp(&b.path));
+        rows
+    }
+
+    fn nix_write_cache_rows(conn: &Connection) {
+        let root = nix_seal(conn, 0, "", &["packages", "lib", "old"]);
+        let packages = nix_seal(conn, root, "packages", &["x86_64-linux"]);
+        let system = nix_seal(conn, packages, "x86_64-linux", &["hello", "a.b"]);
+        let hello = nix_seal(conn, system, "hello", &["name"]);
+        nix_insert(conn, hello, "name", ATTR_STRING, Some("hello-1"));
+        nix_insert(conn, hello, "name", ATTR_STRING, Some("hello-2"));
+        nix_insert(conn, hello, "type", ATTR_MISSING, None);
+        nix_insert(conn, system, "a.b", ATTR_STRING, Some("dotted"));
+        conn.execute(
+            "update Attributes set context = 'ctx' where value = 'dotted'",
+            [],
+        )
+        .unwrap();
+
+        let old = nix_seal(conn, root, "old", &["below"]);
+        let below = nix_seal(conn, old, "below", &["deeper"]);
+        nix_insert(conn, below, "deeper", ATTR_STRING, Some("orphan"));
+        nix_insert(conn, root, "old", ATTR_STRING, Some("replaced"));
+        let lib = nix_seal(conn, root, "lib", &["below"]);
+        nix_insert(conn, lib, "below", ATTR_STRING, Some("orphan"));
+        conn.execute("delete from Attributes where rowid = ?1", [lib])
+            .unwrap();
+    }
+
+    #[test]
+    fn export_matches_recursive_query() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = cache_path(&dir);
+        let mut file = open(&path).unwrap();
+        let mut nix = nix(&path);
+        nix_write_cache_rows(&nix);
+
+        let expected = query_changed_rows_by_path(&mut nix);
+        let exported = exported_rows(&mut file);
+
+        assert_eq!(exported, expected);
+        let paths: Vec<String> = exported.iter().map(|row| row.path.join("/")).collect();
+        assert_eq!(
+            paths,
+            [
+                "",
+                "old",
+                "packages",
+                "packages/x86_64-linux",
+                "packages/x86_64-linux/a.b",
+                "packages/x86_64-linux/hello",
+                "packages/x86_64-linux/hello/name",
+                "packages/x86_64-linux/hello/type",
+            ]
+        );
+
+        let root = root_rowid(&nix);
+        nix_seal(&nix, root, "packages", &["x86_64-linux", "aarch64-linux"]);
+        let expected = query_changed_rows_by_path(&mut nix);
+
+        assert_eq!(expected.len(), 2);
+        assert_eq!(exported_rows(&mut file), expected);
+    }
+
+    #[test]
+    fn cross_apply_segments_same_cache() {
+        let content = |conn: &Connection| {
+            conn.prepare(
+                "select rowid, parent, name, type, value, context from Attributes order by rowid",
+            )
+            .unwrap()
+            .query_map([], |row| {
+                (0..6)
+                    .map(|column| row.get(column))
+                    .collect::<rusqlite::Result<Vec<rusqlite::types::Value>>>()
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
+        };
+        let dirs = [(); 4].map(|()| tempfile::tempdir().unwrap());
+        let [old_path, new_path, from_old_path, from_new_path] = dirs.each_ref().map(cache_path);
+        let old_file = open(&old_path).unwrap();
+        let mut new_file = open(&new_path).unwrap();
+        let (mut old_nix, new_nix) = (nix(&old_path), nix(&new_path));
+        nix_write_cache_rows(&old_nix);
+        nix_write_cache_rows(&new_nix);
+
+        let encoded =
+            gradient_storage::eval_cache_segment::encode(&query_changed_rows_by_path(&mut old_nix))
+                .unwrap();
+        let (format, archive) = encoded.split_first().unwrap();
+        let archive = zstd::decode_all(archive).unwrap();
+        let mut old_segment = vec![*format];
+        old_segment.extend(
+            zstd::bulk::compress(&archive, gradient_wire::constants::NAR_ZSTD_LEVEL).unwrap(),
+        );
+        let old_rows = decode(&old_segment).unwrap();
+        let new_rows = exported_rows(&mut new_file);
+        drop(old_file);
+
+        assert_eq!(old_rows, new_rows);
+        let mut from_old = open(&from_old_path).unwrap();
+        let mut from_new = open(&from_new_path).unwrap();
+        from_old.apply("k", &old_rows).unwrap();
+        from_new.apply("k", &new_rows).unwrap();
+        new_file.apply("k", &old_rows).unwrap();
+        open(&old_path).unwrap().apply("k", &new_rows).unwrap();
+
+        assert_eq!(content(&nix(&from_old_path)), content(&nix(&from_new_path)));
+        assert_eq!(content(&old_nix), content(&new_nix));
+        assert_eq!(
+            lookup(
+                &nix(&from_old_path),
+                &["packages", "x86_64-linux", "hello", "name"]
+            ),
+            Some((ATTR_STRING, Some("hello-2".to_owned())))
+        );
     }
 }
