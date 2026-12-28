@@ -2173,6 +2173,7 @@ impl SchedulerCore {
         Some(BuildTransfer {
             substitute: job.substitute,
             is_chain_step: job.chain.is_chain_step,
+            prioritized: job.prioritized,
             missing_nar_size: self.tracker.active_job_missing_nar_size(job_id),
             expected_upload_bytes: self
                 .latest_instance_snapshot
@@ -4263,6 +4264,29 @@ mod tests {
     }
 
     #[test]
+    fn priority_build_starts_while_normal_large_uploads_fill_limit() {
+        let mut core = core_with_a_128_gb_worker();
+        let instance = storage_of(45.0);
+        for _ in 0..10 {
+            pending_upload(&mut core, 250 * MB, None, 0);
+        }
+        assert_eq!(assign_all(&mut core, &instance).len(), 4);
+
+        let prioritized: HashSet<String> = (0..6)
+            .map(|_| {
+                pending_build(&mut core, 1_000, |job| {
+                    job.estimate.output_nar_bytes = Some(250 * MB);
+                    job.prioritized = true;
+                })
+            })
+            .collect();
+        let started = assign_all(&mut core, &instance);
+        assert_eq!(started.len(), 4);
+        assert!(started.iter().all(|job_id| prioritized.contains(job_id)));
+        assert_eq!(builds_held_by_transfer_limit(&core), 8);
+    }
+
+    #[test]
     fn thirty_small_uploads_stored_within_twenty_seconds_start_together() {
         let mut core = core_with_a_128_gb_worker();
         for _ in 0..30 {
@@ -5480,14 +5504,25 @@ mod tests {
         Release(usize, usize),
     }
 
+    fn sort_expected_uploads(uploads: &mut [gradient_pool::score::ExpectedUpload]) {
+        uploads.sort_by(|a, b| {
+            let key = |u: &gradient_pool::score::ExpectedUpload| {
+                (u.compressed_bytes, u.is_chain_step, u.prioritized)
+            };
+            a.starts_in_secs
+                .total_cmp(&b.starts_in_secs)
+                .then_with(|| key(a).cmp(&key(b)))
+        });
+    }
+
     fn storage_backlog_by_scan(
         core: &SchedulerCore,
         now: Instant,
-    ) -> (u64, u32, Vec<(f64, u64, bool)>) {
+    ) -> (u64, [u32; 2], Vec<gradient_pool::score::ExpectedUpload>) {
         let large = |bytes: Option<u64>| {
             bytes.filter(|b| *b > gradient_pool::score::weights::SMALL_TRANSFER_BYTES)
         };
-        let (mut download_bytes, mut expected_downloads) = (0, 0);
+        let (mut download_bytes, mut expected_downloads) = (0, [0; 2]);
         let mut uploads = Vec::new();
         for (job_id, stage) in core.pool.fleet_job_stages() {
             let Some(job) = core.tracker.active_build_job(job_id) else {
@@ -5496,7 +5531,9 @@ mod tests {
             if matches!(stage, None | Some(BuildStage::Prefetch)) && !job.substitute {
                 let missing = large(core.tracker.active_job_missing_nar_size(job_id));
                 download_bytes += missing.unwrap_or(0);
-                expected_downloads += u32::from(missing.is_some() && !job.chain.is_chain_step);
+                let counted = missing.is_some() && !job.chain.is_chain_step;
+                expected_downloads[0] += u32::from(counted);
+                expected_downloads[1] += u32::from(counted && job.prioritized);
             }
             let starts_in_secs = if stage == Some(BuildStage::Upload) {
                 Some(0.0)
@@ -5511,27 +5548,28 @@ mod tests {
             if let (Some(starts_in_secs), Some(compressed_bytes)) =
                 (starts_in_secs, large(job.estimate.output_nar_bytes))
             {
-                uploads.push((starts_in_secs, compressed_bytes, job.chain.is_chain_step));
+                uploads.push(gradient_pool::score::ExpectedUpload {
+                    starts_in_secs,
+                    compressed_bytes,
+                    is_chain_step: job.chain.is_chain_step,
+                    prioritized: job.prioritized,
+                });
             }
         }
-        uploads.sort_by(|a, b| a.0.total_cmp(&b.0).then((a.1, a.2).cmp(&(b.1, b.2))));
+        sort_expected_uploads(&mut uploads);
         (download_bytes, expected_downloads, uploads)
     }
 
     fn storage_backlog_counted(
         core: &SchedulerCore,
         now: Instant,
-    ) -> (f64, u32, Vec<(f64, u64, bool)>) {
+    ) -> (f64, [u32; 2], Vec<gradient_pool::score::ExpectedUpload>) {
         let mut backlog = gradient_pool::score::StorageBacklog::default();
         core.transfers
             .fill_backlog(&mut backlog, now, &InstanceContext::default());
-        let mut uploads: Vec<(f64, u64, bool)> = backlog
-            .expected_uploads
-            .iter()
-            .map(|u| (u.starts_in_secs, u.compressed_bytes, u.is_chain_step))
-            .collect();
-        uploads.sort_by(|a, b| a.0.total_cmp(&b.0).then((a.1, a.2).cmp(&(b.1, b.2))));
-        (backlog.download_secs, backlog.expected_downloads, uploads)
+        sort_expected_uploads(&mut backlog.expected_uploads);
+        let downloads = [backlog.expected_downloads, backlog.prioritized_downloads];
+        (backlog.download_secs, downloads, backlog.expected_uploads)
     }
 
     #[test]
@@ -5584,6 +5622,7 @@ mod tests {
                                 [usize::try_from(index % 3).unwrap()];
                             job.substitute = index % 4 == 1;
                             job.chain.is_chain_step = index % 5 == 0;
+                            job.prioritized = index % 3 == 1;
                         })
                     })
                     .collect();

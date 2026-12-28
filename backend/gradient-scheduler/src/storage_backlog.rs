@@ -15,6 +15,7 @@ use gradient_wire::types::BuildStage;
 pub(crate) struct BuildTransfer {
     pub(crate) substitute: bool,
     pub(crate) is_chain_step: bool,
+    pub(crate) prioritized: bool,
     pub(crate) missing_nar_size: Option<u64>,
     pub(crate) expected_upload_bytes: Option<u64>,
     pub(crate) upload_expected_at: Option<Instant>,
@@ -32,6 +33,7 @@ type ExpectedUploadKey = (Option<Instant>, String, String);
 struct ExpectedUploadEntry {
     compressed_bytes: u64,
     is_chain_step: bool,
+    prioritized: bool,
 }
 
 #[derive(Debug, Default)]
@@ -39,6 +41,7 @@ pub(crate) struct AssignedJobTransfers {
     by_worker: HashMap<String, HashMap<String, AssignedJobTransfer>>,
     download_bytes: u64,
     expected_downloads: u32,
+    prioritized_downloads: u32,
     expected_uploads: BTreeMap<ExpectedUploadKey, ExpectedUploadEntry>,
 }
 
@@ -108,6 +111,7 @@ impl AssignedJobTransfers {
     ) {
         backlog.download_secs = instance.download_storage_secs(self.download_bytes);
         backlog.expected_downloads = self.expected_downloads;
+        backlog.prioritized_downloads = self.prioritized_downloads;
         backlog.expected_uploads.clear();
         backlog
             .expected_uploads
@@ -123,6 +127,7 @@ impl AssignedJobTransfers {
                             starts_in_secs,
                             compressed_bytes: upload.compressed_bytes,
                             is_chain_step: upload.is_chain_step,
+                            prioritized: upload.prioritized,
                         })
                     }),
             );
@@ -151,16 +156,21 @@ impl AssignedJobTransfers {
             large_bytes(build.missing_nar_size).filter(|_| downloading && !build.substitute)
         {
             let downloads = u32::from(!build.is_chain_step);
+            let prioritized = u32::from(!build.is_chain_step && build.prioritized);
             if add {
                 self.download_bytes = self.download_bytes.saturating_add(bytes);
                 self.expected_downloads = self.expected_downloads.saturating_add(downloads);
+                self.prioritized_downloads = self.prioritized_downloads.saturating_add(prioritized);
             } else {
                 debug_assert!(
-                    self.download_bytes >= bytes && self.expected_downloads >= downloads,
+                    self.download_bytes >= bytes
+                        && self.expected_downloads >= downloads
+                        && self.prioritized_downloads >= prioritized,
                     "due downloads drifted below zero"
                 );
                 self.download_bytes = self.download_bytes.saturating_sub(bytes);
                 self.expected_downloads = self.expected_downloads.saturating_sub(downloads);
+                self.prioritized_downloads = self.prioritized_downloads.saturating_sub(prioritized);
             }
         }
         let starts_at = if entry.stage == Some(BuildStage::Upload) {
@@ -181,6 +191,7 @@ impl AssignedJobTransfers {
                 ExpectedUploadEntry {
                     compressed_bytes,
                     is_chain_step: build.is_chain_step,
+                    prioritized: build.prioritized,
                 },
             );
         } else {

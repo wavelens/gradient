@@ -120,12 +120,16 @@ impl ScoreRule for TransferLimitRule {
         }
         let too_many_downloads = missing_inputs_exceed_size_limit(job)
             && instance.max_concurrent_nar_downloads.is_some_and(|limit| {
-                instance.storage_backlog.expected_downloads as usize
-                    >= max_due_transfers(limit.get(), job)
+                let expected_downloads = if job.prioritized {
+                    instance.storage_backlog.prioritized_downloads
+                } else {
+                    instance.storage_backlog.expected_downloads
+                };
+                expected_downloads as usize >= max_due_transfers(limit.get(), job)
             });
         let uploads = nearby_other_uploads(job, instance, estimate)
             .iter()
-            .filter(|upload| !upload.is_chain_step);
+            .filter(|upload| !upload.is_chain_step && (upload.prioritized || !job.prioritized));
         let too_many_uploads = instance.upload_concurrency.is_some_and(|limit| {
             uploads.clone().count() >= max_due_transfers(limit.get().div_ceil(2), job)
         }) && instance.upload_storage_secs(uploads)
@@ -187,6 +191,7 @@ mod tests {
                         starts_in_secs,
                         compressed_bytes,
                         is_chain_step: false,
+                        prioritized: false,
                     })
                     .collect(),
                 ..Default::default()
@@ -302,6 +307,30 @@ mod tests {
             .iter_mut()
             .for_each(|upload| upload.is_chain_step = true);
         assert!(!held(&ctx(&other, 0), &full, 0.0));
+    }
+
+    #[test]
+    fn a_prioritized_build_is_only_held_by_other_prioritized_large_transfers() {
+        let job = build(Some(500 * MB));
+        let of_user = JobContext {
+            prioritized: true,
+            ..ctx(&job, 500 * MB)
+        };
+        let mut uploads = backlog(0.0, &[(0.0, 500 * MB); 8]);
+        assert!(held(&ctx(&job, 0), &uploads, 0.0));
+        assert!(!held(&of_user, &uploads, 0.0));
+        uploads.storage_backlog.expected_uploads[..4]
+            .iter_mut()
+            .for_each(|upload| upload.prioritized = true);
+        assert!(held(&of_user, &uploads, 0.0));
+
+        let mut downloads = backlog(0.0, &[]);
+        downloads.storage_backlog.expected_downloads = 64;
+        downloads.storage_backlog.prioritized_downloads = 63;
+        assert!(held(&ctx(&job, 500 * MB), &downloads, 0.0));
+        assert!(!held(&of_user, &downloads, 0.0));
+        downloads.storage_backlog.prioritized_downloads = 64;
+        assert!(held(&of_user, &downloads, 0.0));
     }
 
     #[test]

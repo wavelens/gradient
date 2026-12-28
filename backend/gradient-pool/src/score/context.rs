@@ -115,6 +115,7 @@ pub struct ExpectedUpload {
     pub starts_in_secs: f64,
     pub compressed_bytes: u64,
     pub is_chain_step: bool,
+    pub prioritized: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -122,6 +123,7 @@ pub struct StorageBacklog {
     pub download_secs: f64,
     pub upload_secs: f64,
     pub expected_downloads: u32,
+    pub prioritized_downloads: u32,
     #[serde(skip)]
     pub expected_uploads: Vec<ExpectedUpload>,
 }

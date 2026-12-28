@@ -841,6 +841,7 @@ mod tests {
                     starts_in_secs: 0.0,
                     compressed_bytes: secs * 1_000_000,
                     is_chain_step: false,
+                    prioritized: false,
                 }],
                 ..Default::default()
             },

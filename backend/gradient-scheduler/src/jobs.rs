@@ -6129,6 +6129,7 @@ mod tests {
                         starts_in_secs: 900.0,
                         compressed_bytes: 1_000_000_000,
                         is_chain_step: false,
+                        prioritized: false,
                     };
                     8
                 ];
