@@ -8,7 +8,8 @@ use crate::commands::NoOwnerArguments;
 use crate::commands::api_key_commands::{ApiKeySubcommands, run_api_key_subcommand};
 use crate::commands::completion;
 use crate::commands::git_host_connection::{
-    GitHostConnectionSubcommands, run_git_host_connection_subcommand,
+    GitHostConnectionSubcommands, resolve_git_host_connection_available_to_project,
+    run_git_host_connection_subcommand,
 };
 use crate::commands::mcp_command_run_decisions::{
     McpToolCommandPermission::McpToolMayRunCommand, NOT_AVAILABLE_BECAUSE_COMMAND_USES_LOCAL_FILES,
@@ -26,12 +27,12 @@ use crate::output::{ExitKind, Output};
 use clap::Subcommand;
 use clap_complete::engine::ArgValueCompleter;
 use connector::api::{
-    AddMemberRequest, AddNixChannelRequest, CacheSubscriptionMode, CreateProjectSshKeyRequest,
-    GrantProjectRequest, MakeProjectRequest, PatchProjectGrantRequest,
-    PatchProjectNixChannelRequest, PatchProjectRequest, ProjectDisplayName, ProjectName,
-    PutProjectSecretRequest, RemoveMemberRequest, RevokeInvitationRequest,
-    SUBSCRIPTION_REQUESTED_TEXT, SubscribeCacheRequest, SubscriptionStatus,
-    TaskRepositoryFetchStatus, TeamRole,
+    AddMemberRequest, AddNixChannelRequest, AddRepositoryRequest, CacheSubscriptionMode,
+    CreateProjectSshKeyRequest, GrantProjectRequest, MakeProjectRequest, PatchProjectGrantRequest,
+    PatchProjectNixChannelRequest, PatchProjectRepositoryGitHostRequest, PatchProjectRequest,
+    ProjectDisplayName, ProjectName, ProjectTaskRepositorySummary, PutProjectSecretRequest,
+    RemoveMemberRequest, RevokeInvitationRequest, SUBSCRIPTION_REQUESTED_TEXT,
+    SubscribeCacheRequest, SubscriptionStatus, TaskRepositoryFetchStatus, TeamRole,
 };
 use connector::api_keys::ProjectOrCacheOwner;
 use connector::git_host_connections::GitHostConnectionSetOwner;
@@ -129,6 +130,11 @@ pub enum Commands {
     Channel {
         #[command(subcommand)]
         cmd: ProjectChannelCommands,
+    },
+    /// Manage the Git repositories that define tasks of the selected project in gradient.toml
+    TaskRepository {
+        #[command(subcommand)]
+        cmd: ProjectTaskRepoCommands,
     },
     /// Print the SOPS recipient to encrypt the sops files in the repository
     #[command(add = McpToolMayRunCommand)]
@@ -313,6 +319,50 @@ pub enum ProjectChannelCommands {
         /// Channel name, used in lookup paths like <nixpkgs>
         #[arg(add = ArgValueCompleter::new(completion::project_channel_names))]
         name: String,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum ProjectTaskRepoCommands {
+    /// List the repositories, their tasks and the result of the last sync
+    #[command(add = McpToolMayRunCommand)]
+    List,
+    /// Add a repository and create the tasks defined by its gradient.toml
+    #[command(add = McpToolMayRunCommand)]
+    Add {
+        /// URL of the Git repository, without user name or password
+        repository: String,
+        /// Name or UUID of the Git host connection for all tasks in the repository. A push can start a sync only when events from the Git host reach the connection. The server can pick that connection when this flag is absent and exactly one connection can match the repository.
+        #[arg(long)]
+        git_host_connection: Option<String>,
+    },
+    /// Change the repository connection to the Git host and sync tasks
+    #[command(add = McpToolMayRunCommand)]
+    #[command(group(clap::ArgGroup::new("change").required(true).args(["git_host_connection", "no_git_host_connection"])))]
+    Update {
+        /// Repository name, URL or UUID
+        #[arg(add = ArgValueCompleter::new(completion::project_task_repo_urls))]
+        repository: String,
+        /// Name or UUID for a new connection to a Git host
+        #[arg(long)]
+        git_host_connection: Option<String>,
+        /// Remove the connection from the repository and its tasks. Pushes no longer start a sync.
+        #[arg(long)]
+        no_git_host_connection: bool,
+    },
+    /// Read gradient.toml from the default branch and update the tasks
+    #[command(add = McpToolMayRunCommand)]
+    Sync {
+        /// Repository name, URL or UUID
+        #[arg(add = ArgValueCompleter::new(completion::project_task_repo_urls))]
+        repository: String,
+    },
+    /// Remove a repository from the project. Its tasks stay and become editable.
+    #[command(add = McpToolMayRunCommand)]
+    Remove {
+        /// Repository name, URL or UUID
+        #[arg(add = ArgValueCompleter::new(completion::project_task_repo_urls))]
+        repository: String,
     },
 }
 
@@ -953,6 +1003,12 @@ pub async fn handle(cmd: Commands, out: Output) {
             }
         }
 
+        Commands::TaskRepository { cmd } => {
+            let project = selected_project(out);
+            let client = client_from_config(out);
+            run_task_repo_subcommand(&client, &project, cmd, out).await;
+        }
+
         Commands::ShowSopsRecipient => {
             let project = selected_project(out);
             let client = client_from_config(out);
@@ -1271,6 +1327,168 @@ pub fn decide_project_onboarding(projects: &[String], current: Option<&str>) -> 
         [one] => ProjectOnboarding::AutoSelect(one.clone()),
         _ => ProjectOnboarding::Choose(projects.to_vec()),
     }
+}
+
+fn print_repository_line(out: Output, entry: &ProjectTaskRepositorySummary) {
+    let names: Vec<&str> = entry
+        .tasks
+        .iter()
+        .filter(|task| task.active)
+        .map(|task| task.name.as_str())
+        .collect();
+    out.human(format!("{}: {}", entry.repository, names.join(", ")));
+    match (&entry.last_sync_error, &entry.last_applied_commit_hash) {
+        (Some(error), _) => out.human(format!("  The last sync failed: {error}")),
+        _ if entry.last_sync_failed => {
+            out.human("  The last sync failed. Members who can edit tasks can see the reason.");
+        }
+        (None, Some(commit)) => {
+            out.human(format!("  Tasks match gradient.toml at commit {commit}."));
+        }
+        (None, None) => out.human(
+            "  The first sync is still to come. Push to the default branch or run `gradient project task-repository sync`.",
+        ),
+    }
+    if let Some(commit) = &entry.last_failed_commit_hash {
+        out.human(format!("  The commit of the failed sync is {commit}."));
+    }
+    if !entry.sync_on_push {
+        out.human(
+            "  A push doesn't start a sync. There are no connections that receive events from this repository.",
+        );
+    }
+}
+
+async fn find_repository_by_arg(
+    client: &Client,
+    project: &str,
+    argument: &str,
+    out: Output,
+) -> ProjectTaskRepositorySummary {
+    client
+        .projects()
+        .list_project_task_repositories(project)
+        .await
+        .unwrap_or_else(|e| out.fail(e))
+        .into_iter()
+        .find(|entry| {
+            let url = entry.repository.trim_end_matches('/');
+            let url = url.strip_suffix(".git").unwrap_or(url);
+            entry.id.to_string() == argument
+                || entry.repository == argument
+                || url == argument
+                || url
+                    .rsplit(['/', ':'])
+                    .next()
+                    .is_some_and(|name| name.eq_ignore_ascii_case(argument))
+        })
+        .unwrap_or_else(|| {
+            out.err(
+                ExitKind::Usage,
+                format!(
+                    "This project has no repository named {argument}. Check the name with `gradient project task-repository list`."
+                ),
+            )
+        })
+}
+
+async fn run_task_repo_subcommand(
+    client: &Client,
+    project: &str,
+    cmd: ProjectTaskRepoCommands,
+    out: Output,
+) {
+    let projects = client.projects();
+    let connection_id = async |reference: Option<String>| match reference {
+        Some(reference) => Some(
+            resolve_git_host_connection_available_to_project(client, project, &reference, out)
+                .await,
+        ),
+        None => None,
+    };
+    let saved = match cmd {
+        ProjectTaskRepoCommands::List => {
+            let entries = projects
+                .list_project_task_repositories(project)
+                .await
+                .unwrap_or_else(|e| out.fail(e));
+            out.ok(&entries);
+            if entries.is_empty() {
+                out.human("The project has no repositories with task definitions.");
+            }
+            for entry in &entries {
+                print_repository_line(out, entry);
+            }
+            return;
+        }
+        ProjectTaskRepoCommands::Sync { repository } => {
+            let entry = find_repository_by_arg(client, project, &repository, out).await;
+            let outcome = projects
+                .sync_tasks(project, &entry.id.to_string())
+                .await
+                .unwrap_or_else(|e| out.fail(e));
+            out.ok(&outcome);
+            for (change, names) in [
+                ("Created", &outcome.created_tasks),
+                ("Updated", &outcome.updated_tasks),
+                ("Deactivated", &outcome.deactivated_tasks),
+            ] {
+                if !names.is_empty() {
+                    out.human(format!("{change}: {}", names.join(", ")));
+                }
+            }
+            out.human(format!(
+                "Tasks match gradient.toml at commit {}.",
+                outcome.commit_hash
+            ));
+            return;
+        }
+        ProjectTaskRepoCommands::Remove { repository } => {
+            let entry = find_repository_by_arg(client, project, &repository, out).await;
+            projects
+                .delete_project_git_repo(project, &entry.id.to_string())
+                .await
+                .unwrap_or_else(|e| out.fail(e));
+            out.ok(&serde_json::json!({"deleted": true, "repository": entry.repository}));
+            out.human("Removed the repository. Its tasks stay in the project.");
+            return;
+        }
+        ProjectTaskRepoCommands::Add {
+            repository,
+            git_host_connection,
+        } => {
+            let git_host_connection = connection_id(git_host_connection).await;
+            projects
+                .add_project_git_repository(
+                    project,
+                    AddRepositoryRequest {
+                        repository,
+                        git_host_connection,
+                    },
+                )
+                .await
+        }
+        ProjectTaskRepoCommands::Update {
+            repository,
+            git_host_connection,
+            no_git_host_connection: _,
+        } => {
+            let entry = find_repository_by_arg(client, project, &repository, out).await;
+            let git_host_connection = connection_id(git_host_connection).await;
+            projects
+                .set_git_repo_host_connection(
+                    project,
+                    &entry.id.to_string(),
+                    PatchProjectRepositoryGitHostRequest {
+                        git_host_connection,
+                    },
+                )
+                .await
+        }
+    };
+    let entry = saved.unwrap_or_else(|e| out.fail(e));
+    out.ok(&entry);
+    print_repository_line(out, &entry);
 }
 
 #[cfg(test)]

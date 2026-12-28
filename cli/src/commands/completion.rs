@@ -84,6 +84,22 @@ pub fn project_channel_names(current: &OsStr) -> Vec<CompletionCandidate> {
     })
 }
 
+pub fn project_task_repo_urls(current: &OsStr) -> Vec<CompletionCandidate> {
+    run(current, |client, prefix| async move {
+        let Some(project) = selected_project() else {
+            return Vec::new();
+        };
+        match client
+            .projects()
+            .list_project_task_repositories(&project)
+            .await
+        {
+            Ok(entries) => matching(entries.into_iter().map(|e| e.repository), &prefix),
+            Err(_) => Vec::new(),
+        }
+    })
+}
+
 async fn project_names(client: &Client, prefix: &str) -> Vec<String> {
     match client.projects().list().await {
         Ok(res) => matching(res.items.into_iter().map(|i| i.name), prefix),
