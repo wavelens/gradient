@@ -203,7 +203,6 @@ mod tests {
     use std::collections::HashSet;
     use std::path::Path;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::time::Instant;
 
     fn cache_row(path: &[&str]) -> EvalCacheRow {
         EvalCacheRow {
@@ -333,10 +332,14 @@ mod tests {
 
     #[test]
     fn a_locked_cache_stops_applying_at_the_first_busy_segment() {
+        static BUSY_HANDLER_CALLS: AtomicUsize = AtomicUsize::new(0);
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("fp.sqlite");
         let mut file = eval_cache_sync::open(&path).unwrap();
-        file.set_busy_timeout(Duration::from_secs(1));
+        file.set_busy_handler(|_| {
+            BUSY_HANDLER_CALLS.fetch_add(1, Ordering::SeqCst);
+            false
+        });
         let mut writer = nix(&path);
         let lock = writer
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
@@ -345,11 +348,10 @@ mod tests {
             ("first", encode(&[cache_row(&["a"])]).unwrap()),
             ("second", encode(&[cache_row(&["b"])]).unwrap()),
         ];
-        let started = Instant::now();
 
         apply_pulled(&mut file, pulled(segments)).unwrap();
 
-        assert!(started.elapsed() < Duration::from_millis(2500));
+        assert_eq!(BUSY_HANDLER_CALLS.load(Ordering::SeqCst), 1);
         drop(lock);
         assert!(file.applied_keys().unwrap().is_empty());
     }

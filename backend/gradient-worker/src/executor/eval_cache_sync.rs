@@ -137,8 +137,8 @@ impl EvalCacheFile {
     }
 
     #[cfg(test)]
-    pub(crate) fn set_busy_timeout(&self, timeout: Duration) {
-        self.conn.busy_timeout(timeout).unwrap();
+    pub(crate) fn set_busy_handler(&mut self, handler: fn(i32) -> bool) {
+        self.conn.busy_handler(Some(handler)).unwrap();
     }
 
     pub fn applied_keys(&self) -> Result<HashSet<String>> {
