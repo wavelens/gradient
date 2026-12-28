@@ -136,4 +136,4 @@ Before any build work starts, workers fetch all inputs that the local store does
 - Uploads of `Put` (NAR up to 16 MiB) or signed downloads load the whole compressed NAR into memory at once.
 - Passthrough and multipart uploads from a store path pass data through a packer in chunks, so the whole NAR never has to fit in memory.
 - Workers compress NARs on their own threads and start before the grant. At most 32 chunks of `worker.nar.chunkBytes` per NAR wait in memory.
-- Half of the CPU cores can compress NARs below 8 MiB, one thread per NAR. The same number of zstd threads is available for larger NARs, up to 4 per NAR. Larger NARs without a free thread get one extra thread and never wait.
+- Half of the CPU cores can compress NARs below 8 MiB, one thread per NAR. Larger NARs share as many zstd threads as there are CPU cores, 2 to 4 per NAR. Larger NARs without free threads get 2 extra threads and never wait.

@@ -20,6 +20,7 @@ use crate::nar::{CompressedNarMeta, NarReader, finalize_nix32, nar_encoder};
 
 const MAX_WAITING_COMPRESSED_CHUNKS: usize = 32;
 const MT_MIN_BYTES: u64 = 8 * 1024 * 1024;
+const MIN_THREADS_PER_NAR: u32 = 2;
 const MAX_THREADS_PER_NAR: u32 = 4;
 const RAW_CHUNK_BYTES: usize = 1 << 20;
 
@@ -31,11 +32,10 @@ pub struct CompressionSemaphores {
 
 impl Default for CompressionSemaphores {
     fn default() -> Self {
-        let half_of_cores =
-            std::thread::available_parallelism().map_or(1, |cores| cores.get().div_ceil(2));
+        let available_cores = std::thread::available_parallelism().map_or(1, usize::from);
         Self {
-            small_nar_compress_slots: Arc::new(Semaphore::new(half_of_cores)),
-            zstd_thread_limit: Arc::new(Semaphore::new(half_of_cores)),
+            small_nar_compress_slots: Arc::new(Semaphore::new(available_cores.div_ceil(2))),
+            zstd_thread_limit: Arc::new(Semaphore::new(available_cores)),
         }
     }
 }
@@ -140,7 +140,7 @@ async fn acquire_compression_threads(
             .await?;
         return Ok((0, Some(slot)));
     }
-    Ok((1..=MAX_THREADS_PER_NAR)
+    Ok((MIN_THREADS_PER_NAR..=MAX_THREADS_PER_NAR)
         .rev()
         .find_map(|threads| {
             let permits = Arc::clone(&semaphores.zstd_thread_limit)
@@ -148,7 +148,7 @@ async fn acquire_compression_threads(
                 .ok()?;
             Some((threads, Some(permits)))
         })
-        .unwrap_or((1, None)))
+        .unwrap_or((MIN_THREADS_PER_NAR, None)))
 }
 
 fn hash_and_compress_nar(
@@ -321,7 +321,7 @@ mod tests {
 
     #[tokio::test]
     async fn small_nars_wait_for_a_slot_and_large_ones_take_the_threads_that_are_free() {
-        let semaphores = semaphores(1, 5);
+        let semaphores = semaphores(1, 6);
         let large = Some(MT_MIN_BYTES);
         let small = Some(MT_MIN_BYTES - 1);
 
@@ -334,7 +334,7 @@ mod tests {
         let third = acquire_compression_threads(&semaphores, None)
             .await
             .unwrap();
-        assert_eq!((first.0, second.0, third.0), (4, 1, 1));
+        assert_eq!((first.0, second.0, third.0), (4, 2, 2));
         assert!(third.1.is_none());
 
         let slot = acquire_compression_threads(&semaphores, small)
