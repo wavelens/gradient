@@ -2180,7 +2180,11 @@ impl SchedulerCore {
             let job_id = reattached.job_id.clone();
             let assigned_at = assignment_created_at(reattached.assignment_id);
             let job = reattached.job.clone();
-            let ram_need = job.ram_need_with(None, false);
+            let cores = match &job {
+                PendingJob::Compute(build) => build.job.build.build_cores,
+                PendingJob::Eval(_) | PendingJob::Exec(_) => None,
+            };
+            let ram_need = job.ram_need_at(cores.unwrap_or(REFERENCE_CORES), false);
             let held = match &job {
                 PendingJob::Exec(exec) => Some((exec.spec.devices.clone(), exec.spec.guest)),
                 PendingJob::Eval(_) | PendingJob::Compute(_) => None,
@@ -5436,6 +5440,47 @@ mod tests {
         core.update_capabilities("w1", sixteen_cores());
 
         assert_eq!(running_build_millicores(&core), Some(3_000));
+    }
+
+    #[test]
+    fn worker_reconnect_keeps_ram_reservation() {
+        let mut core = core_with_a_128_gb_worker();
+        let two_cores = || gradient_pool::WorkerProfile {
+            architectures: vec!["x86_64-linux".into()],
+            max_concurrent_builds: 32,
+            cpu_count: 2,
+            ram_total_mb: 128_000,
+            ..Default::default()
+        };
+        core.pool.update_capabilities("w1", two_cores());
+        core.pool.set_reclaims_jobs("w1", true);
+        pending_build(&mut core, 8_000, |job| {
+            job.estimate.ram = Some(gradient_pool::estimate::LogCurve {
+                at_reference: 8_000f64.ln(),
+                core_effect: gradient_pool::estimate::CoreEffect::Exponent(1.0),
+                ..Default::default()
+            });
+        });
+        let reserved_ram_mb =
+            |core: &SchedulerCore| core.pool.metrics_for("w1").map(|m| m.ram_reserved_mb);
+        let assignment = fill_one_build_slot(&mut core, "w1", &InstanceContext::default())
+            .expect("the build is assigned");
+        assert_eq!(reserved_ram_mb(&core), Some(1_000));
+
+        core.unregister("w1", Duration::from_secs(60), &HashSet::new());
+        core.pool.register(
+            "w1".into(),
+            build_capabilities(),
+            ProjectAccess::AllProjects,
+            port().0,
+        );
+        let taken = core
+            .tracker
+            .take_reclaimable("w1", &[assignment.assignment_id()]);
+        core.restore("w1", taken.reattached);
+        core.update_capabilities("w1", two_cores());
+
+        assert_eq!(reserved_ram_mb(&core), Some(1_000));
     }
 
     #[test]
