@@ -864,8 +864,7 @@ fn can_wait_for_busy_worker(
     let ready_for = (own.scored_at - build.ready_at)
         .to_std()
         .unwrap_or_default();
-    let own_secs = own.start_delay_secs() + missing_input_fetch_secs(own);
-    wait.as_secs_f64() <= own_secs - missing_input_fetch_secs(other)
+    wait.as_secs_f64() <= missing_input_fetch_secs(own) - missing_input_fetch_secs(other)
         && !build.chain.is_chain_step
         && build.critical_path_seconds < NO_WAIT_DOWNSTREAM_BUILD_SECONDS
         && ready_for < Duration::from_secs(MAX_BUSY_WORKER_WAIT_SECONDS)
@@ -2323,12 +2322,40 @@ impl JobTracker {
     ) -> bool {
         self.connected_non_draining_workers_with_project_access_and_capabilities
             .iter()
-            .any(|(other, access, caps)| {
-                other != worker_id
-                    && visible_to(job, access, Some(caps))
-                    && worker_has_memory_for_job(job, caps)
-                    && !self.worker_rejected_job(other, job_id, now)
+            .any(|other| {
+                other.0 != worker_id && self.worker_allowed_for_job(other, job_id, job, now)
             })
+    }
+
+    fn worker_allowed_for_job(
+        &self,
+        (worker_id, access, caps): &(String, ProjectAccess, WorkerCaps),
+        job_id: &str,
+        job: &PendingJob,
+        now: Instant,
+    ) -> bool {
+        visible_to(job, access, Some(caps))
+            && worker_has_memory_for_job(job, caps)
+            && !self.worker_rejected_job(worker_id, job_id, now)
+    }
+
+    fn connected_workers_starting_sooner_than_asking_worker(
+        &self,
+        worker_id: &str,
+        wake_delay_secs: f64,
+        instance: &gradient_pool::score::InstanceContext,
+    ) -> Vec<&(String, ProjectAccess, WorkerCaps)> {
+        if wake_delay_secs <= 0.0 {
+            return Vec::new();
+        }
+        self.connected_non_draining_workers_with_project_access_and_capabilities
+            .iter()
+            .filter(|(other, _, caps)| {
+                let durations = caps.metrics.and_then(|m| m.first_assignment_durations);
+                other != worker_id
+                    && instance.seconds_until_job_start(Some(other), durations) < wake_delay_secs
+            })
+            .collect()
     }
 
     fn first_build_no_better_idle_worker(
@@ -2346,10 +2373,16 @@ impl JobTracker {
             jobs_left_to_others,
             ..
         } = ranked;
+        let wake_delay_secs = scored.first().map_or(0.0, |(_, sc)| sc.start_delay_secs());
+        let sooner_workers = self.connected_workers_starting_sooner_than_asking_worker(
+            worker_id,
+            wake_delay_secs,
+            instance,
+        );
         let mut passing = scored
             .iter()
             .filter(|(id, sc)| wins(sc) && !jobs_left_to_others.contains(id));
-        if higher_scoring_workers.is_empty() {
+        if higher_scoring_workers.is_empty() && sooner_workers.is_empty() {
             return passing.next().map(|(id, _)| id.clone());
         }
         let now = Instant::now();
@@ -2384,6 +2417,16 @@ impl JobTracker {
             let Some(job) = self.pending.get(job_id) else {
                 continue;
             };
+            let ready_secs = (own.scored_at - job.ready_at()).as_seconds_f64();
+            let sooner_worker = sooner_workers.iter().find(|other| {
+                ready_secs < wake_delay_secs
+                    && matches!(job, PendingJob::Compute(_))
+                    && self.worker_allowed_for_job(other, job_id, job, now)
+            });
+            if let Some((other, ..)) = sooner_worker {
+                skipped_jobs.push((job_id, own, job.ready_at(), other.clone()));
+                continue;
+            }
             let own_score = job_score_minus_wait_until_free(own, None);
             let better = higher_scoring_workers
                 .iter()
@@ -2434,7 +2477,8 @@ impl JobTracker {
             };
             free_slots[i] -= 1;
             free_slots_by_worker.insert(higher_scoring_workers[i].worker_id.clone(), free_slots[i]);
-            skipped_jobs.push((job_id, own, job.ready_at(), i));
+            let better_worker = higher_scoring_workers[i].worker_id.clone();
+            skipped_jobs.push((job_id, own, job.ready_at(), better_worker));
             tracing::debug!(
                 worker = %worker_id,
                 job = %job_id,
@@ -2450,7 +2494,7 @@ impl JobTracker {
                 job_id,
                 worker_id,
                 &own.rule_score_breakdown,
-                Some(&higher_scoring_workers[better_worker].worker_id),
+                Some(&better_worker),
                 own.scored_at,
                 || Some(ready_at),
             );
@@ -8082,17 +8126,16 @@ mod tests {
             })
             .to_vec();
         InstanceContext {
-            starts_after_idle_by_worker: Arc::new(HashMap::from([("w1".into(), samples)])),
+            starts_after_idle_by_worker: Arc::new(HashMap::from([
+                ("w1".into(), samples.clone()),
+                ("w3".into(), samples),
+            ])),
             ..Default::default()
         }
     }
 
-    fn take_build_after_idle(
-        tracker: &mut JobTracker,
-        higher_scoring_workers: &[HigherScoringWorker<'_>],
-        instance: &InstanceContext,
-    ) -> Option<String> {
-        let caps = WorkerCaps {
+    fn idle_build_caps() -> WorkerCaps {
+        WorkerCaps {
             metrics: Some(gradient_pool::score::WorkerMetricsView {
                 first_assignment_durations: Some(gradient_pool::score::FirstAssignmentDurations {
                     idle_before_first: Duration::from_secs(3600),
@@ -8101,13 +8144,20 @@ mod tests {
                 ..Default::default()
             }),
             ..build_caps(&["x86_64-linux"], &[])
-        };
+        }
+    }
+
+    fn take_build_after_idle(
+        tracker: &mut JobTracker,
+        higher_scoring_workers: &[HigherScoringWorker<'_>],
+        instance: &InstanceContext,
+    ) -> Option<String> {
         let policy = gradient_pool::score::policy_for(gradient_types::ScoringPolicy::ResourceAware);
         tracker
             .take_best_of_kind(
                 "w1",
                 &ProjectAccess::AllProjects,
-                Some(&caps),
+                Some(&idle_build_caps()),
                 None,
                 &JobKind::Build,
                 &*policy,
@@ -8154,19 +8204,47 @@ mod tests {
         }
     }
 
-    #[test]
-    fn build_waits_for_a_busy_worker_shorter_than_the_start_delay() {
+    fn take_build_ready_for(
+        ready_secs: i64,
+        other_worker: &str,
+        other_caps: WorkerCaps,
+    ) -> Option<String> {
         let mut tracker = JobTracker::new();
-        tracker.add_pending("build:a".into(), build_job(ProjectId::now_v7(), vec![]));
+        tracker.replace_connected_workers(vec![
+            ("w1".into(), ProjectAccess::AllProjects, idle_build_caps()),
+            (other_worker.into(), ProjectAccess::AllProjects, other_caps),
+        ]);
+        let PendingJob::Compute(mut build) = build_job(ProjectId::now_v7(), vec![]) else {
+            unreachable!("build_job builds a build");
+        };
+        build.ready_at = gradient_types::now() - chrono::Duration::seconds(ready_secs);
+        tracker.add_pending("build:a".into(), PendingJob::Compute(build));
+        take_build_after_idle(&mut tracker, &[], &scoring_context_late_start_after_idle())
+    }
 
+    #[test]
+    fn build_waits_for_a_full_worker_no_longer_than_the_start_delay() {
+        let full = || build_caps(&["x86_64-linux"], &[]);
+
+        assert_eq!(take_build_ready_for(0, "w2", full()), None);
+        assert_eq!(take_build_ready_for(45, "w2", full()), None);
         assert_eq!(
-            take_build_after_idle(
-                &mut tracker,
-                &[busy_worker("w2", None, 5)],
-                &scoring_context_late_start_after_idle()
-            ),
-            None
+            take_build_ready_for(51, "w2", full()).as_deref(),
+            Some("build:a")
         );
+    }
+
+    #[test]
+    fn late_worker_takes_a_build_that_no_other_worker_can_start_sooner() {
+        let other_architecture = build_caps(&["aarch64-linux"], &[]);
+
+        for (other_worker, caps) in [("w2", other_architecture), ("w3", idle_build_caps())] {
+            assert_eq!(
+                take_build_ready_for(0, other_worker, caps).as_deref(),
+                Some("build:a"),
+                "{other_worker}"
+            );
+        }
     }
 
     fn build_with_inputs(
