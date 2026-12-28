@@ -402,6 +402,35 @@ pub fn open_closure_below_seed_cte_until(
     )
 }
 
+pub fn open_closure_below_seed_cte_all_seeds(
+    name: &str,
+    seed_select: &str,
+    stop_at: &str,
+) -> String {
+    let seed_name = format!("{name}_seed");
+    let first_step = format!(
+        "SELECT c.evaluation, dep.derivation, ({builder}) FROM listed_open_needs c \
+         JOIN derivation_build dep ON dep.derivation = c.derivation \
+         JOIN derivation w ON w.id = dep.derivation \
+         WHERE {open} AND NOT ({stop_at})",
+        builder = builder_predicate("dep", "w"),
+        open = open_predicate("dep"),
+    );
+    format!(
+        "WITH RECURSIVE {seed_name}(evaluation, derivation, builder) AS MATERIALIZED ({seed_select}), \
+         listed_open_needs(evaluation, derivation) AS MATERIALIZED (\
+           SELECT c.evaluation, e.dependency FROM {seed_name} c \
+           JOIN derivation_dependency e ON e.derivation = c.derivation WHERE c.builder \
+           UNION SELECT c.evaluation, rt.dependency FROM {seed_name} c \
+           JOIN derivation_build seed_build ON seed_build.derivation = c.derivation \
+                AND seed_build.missing_runtime_deps > 0 \
+           CROSS JOIN LATERAL ({runtime}) rt), \
+         {walk}",
+        runtime = select_runtime_needed_derivations("c.derivation"),
+        walk = open_closure_cte_body_until(name, &first_step, None, stop_at),
+    )
+}
+
 fn closure_cte_body(
     name: &str,
     seed_select: &str,

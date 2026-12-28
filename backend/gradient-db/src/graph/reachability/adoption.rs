@@ -7,7 +7,9 @@
 use crate::graph::{
     predicates::{builder_predicate, open_predicate},
     store_path_references::{select_referencing_derivations, select_runtime_needed_derivations},
-    walks::{open_closure_below_seed_cte_until, open_closure_cte},
+    walks::{
+        open_closure_below_seed_cte_all_seeds, open_closure_below_seed_cte_until, open_closure_cte,
+    },
 };
 
 use gradient_entity::evaluation::EvaluationStatus;
@@ -98,8 +100,17 @@ static ADOPT_LIVE: LazyLock<String> = LazyLock::new(|| {
     )
 });
 
-static ADOPT_EVAL: LazyLock<String> =
-    LazyLock::new(|| adopt_below_seed_sql(&named_open("bj.evaluation = $1"), None));
+static ADOPT_EVAL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "{cte} {insert}",
+        cte = open_closure_below_seed_cte_all_seeds(
+            "pending",
+            &named_open("bj.evaluation = $1"),
+            &evaluation_names_derivation("c.evaluation", "dep.derivation"),
+        ),
+        insert = adopt_insert(),
+    )
+});
 
 fn open_parent_needs_build_sql(parent_build_is_wanted: bool) -> String {
     format!(
@@ -196,6 +207,9 @@ crate::sql_lazy! {
     ADOPT_EVAL_QUERY = || ADOPT_EVAL.as_str(),
         params = [EvaluationId],
         tier = Walk,
+        budget = crate::sql::Budget::walk().seq_scan_allowed()
+            .because("a scan with a hash join can beat per-build index lookups because one \
+                      evaluation can cover most rows of derivation_build when few evaluations exist"),
         flags = [Walk, WorkMem16Mb];
 }
 
@@ -544,6 +558,112 @@ mod tests {
         assert_eq!(one_evaluation, expected_one);
         assert_eq!(live, expected_live);
         assert!(again.pairs.is_empty());
+    }
+
+    #[tokio::test]
+    async fn adopt_pending_closure_handles_damaged_states() {
+        let [first_job, second_job, shared, below_shared] = ["1", "2", "3", "4"];
+        let [unrecorded_job, below_unrecorded] = ["5", "6"];
+        let [substituted_job, only_built_with, missing_at_runtime] = ["7", "8", "9"];
+        let [complete_job, referenced_by_complete] = ["a", "b"];
+        let [failed_job, below_failed, other_job] = ["c", "d", "f"];
+        let (evaluation, other_evaluation) = (EvaluationId::now_v7(), EvaluationId::now_v7());
+        let db = gradient_fixtures::shape::shape()
+            .evaluation(evaluation)
+            .evaluation_status(EvaluationStatus::Building)
+            .derivation(&path(first_job))
+            .inputs_recorded()
+            .probed()
+            .job()
+            .depends_on(&path(shared))
+            .derivation(&path(second_job))
+            .inputs_recorded()
+            .probed()
+            .job()
+            .depends_on(&path(shared))
+            .depends_on(&path(first_job))
+            .derivation(&path(shared))
+            .inputs_recorded()
+            .probed()
+            .depends_on(&path(below_shared))
+            .derivation(&path(unrecorded_job))
+            .probed()
+            .job()
+            .depends_on(&path(below_unrecorded))
+            .derivation(&path(missing_at_runtime))
+            .output(&missing_at_runtime.repeat(32))
+            .derivation(&path(substituted_job))
+            .inputs_recorded()
+            .probed()
+            .output(&substituted_job.repeat(32))
+            .cache_available()
+            .job()
+            .depends_on(&path(only_built_with))
+            .runtime_depends_on(&path(missing_at_runtime))
+            .derivation(&path(referenced_by_complete))
+            .output(&referenced_by_complete.repeat(32))
+            .derivation(&path(complete_job))
+            .inputs_recorded()
+            .probed()
+            .output(&complete_job.repeat(32))
+            .cache_available()
+            .job()
+            .runtime_depends_on(&path(referenced_by_complete))
+            .derivation(&path(failed_job))
+            .inputs_recorded()
+            .probed()
+            .build_status(BuildStatus::FailedPermanent)
+            .job()
+            .depends_on(&path(below_failed))
+            .evaluation(other_evaluation)
+            .evaluation_status(EvaluationStatus::Building)
+            .derivation(&path(other_job))
+            .inputs_recorded()
+            .probed()
+            .job()
+            .depends_on(&path(shared))
+            .into_database()
+            .await;
+        db.execute(&format!(
+            "UPDATE derivation_build SET missing_runtime_deps = \
+                 CASE WHEN derivation = '{}' THEN 1 ELSE 0 END; \
+             INSERT INTO path_closure_completeness (hash, is_missing) VALUES ('{}', true) \
+             ON CONFLICT (hash) DO UPDATE SET is_missing = true",
+            db.id_of(&path(substituted_job)).await,
+            missing_at_runtime.repeat(32),
+        ))
+        .await;
+        let connection = db.connection();
+
+        let all_evaluations = connection.begin().await.unwrap();
+        let mut looked_up_per_build = adopt_pending_closures(&all_evaluations).await.unwrap();
+        all_evaluations.rollback().await.unwrap();
+        looked_up_per_build
+            .pairs
+            .retain(|(adopting, _)| *adopting == evaluation);
+        let joined = adopt_pending_closure(&connection, evaluation)
+            .await
+            .unwrap();
+        let again = adopt_pending_closure(&connection, evaluation)
+            .await
+            .unwrap();
+        let expected = sorted_pairs(
+            &db,
+            &[
+                (evaluation, shared),
+                (evaluation, below_shared),
+                (evaluation, missing_at_runtime),
+            ],
+        )
+        .await;
+        let jobs = db.jobs(evaluation).await.len();
+        let other_jobs = db.jobs(other_evaluation).await.len();
+        db.finish().await;
+
+        assert_eq!(sorted(joined), expected);
+        assert_eq!(sorted(looked_up_per_build), expected);
+        assert!(again.pairs.is_empty());
+        assert_eq!((jobs, other_jobs), (6 + 3, 1));
     }
 
     #[tokio::test]
