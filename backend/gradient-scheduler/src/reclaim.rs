@@ -410,12 +410,23 @@ fn without_repeats(listed: Vec<DispatchedJobId>) -> Vec<DispatchedJobId> {
     listed.into_iter().filter(|id| seen.insert(*id)).collect()
 }
 
+fn stored_core_count(job_context: &serde_json::Value) -> Option<u32> {
+    let estimate = job_context.get("estimate")?;
+    estimate.get("core_count_reason")?;
+    u32::try_from(estimate.get("cores")?.as_u64()?).ok()
+}
+
 fn settle_rows(rows: Vec<MDispatchedJob>, mut row_jobs: RowJobs) -> SettledRows {
     let mut settled = SettledRows::default();
     for row in rows {
         let key = row.job_id.clone().unwrap_or_default();
         match row_jobs.jobs.remove(&key) {
-            Some(job) => settled.restored.push(Reattached::single(key, row.id, job)),
+            Some(mut job) => {
+                if let PendingJob::Compute(build) = &mut job {
+                    build.job.build.build_cores = stored_core_count(&row.job_context);
+                }
+                settled.restored.push(Reattached::single(key, row.id, job));
+            }
             None if row_jobs.live.contains(&key) => settled.live.push(row),
             None => settled.finished.push(row),
         }
@@ -481,5 +492,43 @@ mod tests {
                 (missing, None),
             ]
         );
+    }
+
+    #[test]
+    fn running_build_keeps_core_count_after_restart() {
+        use gradient_pool::estimate::cores::CoreCountReason;
+
+        for (core_count_reason, expected) in
+            [(Some(CoreCountReason::FitsFreeRam), Some(48)), (None, None)]
+        {
+            let estimate = crate::views::EstimateView {
+                own_samples: 3,
+                cores: 48,
+                ram_mb: Some(900),
+                build_ms: None,
+                output_nar_bytes: None,
+                core_count_reason,
+                ram_need: None,
+            };
+            let mut stored = row("w1", true);
+            stored.job_context = serde_json::json!({ "estimate": estimate });
+            let key = stored.job_id.clone().expect("the row has a job");
+            let build = crate::test_jobs::build_job(
+                EvaluationId::now_v7(),
+                ProjectId::now_v7(),
+                DerivationBuildId::now_v7(),
+            );
+            let row_jobs = RowJobs {
+                jobs: HashMap::from([(key, PendingJob::Compute(build))]),
+                ..Default::default()
+            };
+
+            let settled = settle_rows(vec![stored], row_jobs);
+
+            let PendingJob::Compute(build) = &settled.restored[0].job else {
+                panic!("the row belongs to a build");
+            };
+            assert_eq!(build.job.build.build_cores, expected);
+        }
     }
 }
