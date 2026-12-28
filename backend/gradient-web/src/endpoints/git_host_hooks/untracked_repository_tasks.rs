@@ -804,6 +804,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn project_listed_repository_gets_no_default_task() {
+        let test_db = TestDatabase::create().await;
+        let db = test_db.connection();
+        let (project, connection) = insert_acme_auto_add_connection(&db, true).await;
+        gradient_db::project_git_repository::insert(
+            &db,
+            project.id,
+            "https://github.com/acme/infra.git",
+            Some(connection.id),
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+        let github = FixedFlakeFileAnswerRecorder::answering(true);
+
+        let outcome =
+            create_task_in_auto_add_project(&state_of(&db), &github, &connection, &infra_at(None))
+                .await
+                .unwrap();
+
+        assert!(
+            matches!(outcome, TaskCreationOutcome::AlreadyTracked),
+            "{outcome:?}"
+        );
+        assert!(github.asked().is_empty());
+        assert!(test_db.rows::<ETask>().await.is_empty());
+        test_db.finish().await;
+    }
+
+    #[tokio::test]
     async fn no_task_without_flake_nix_or_without_the_setting() {
         let test_db = TestDatabase::create().await;
         let db = test_db.connection();
