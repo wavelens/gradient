@@ -627,7 +627,14 @@ impl Step for Build {
             match build.kind {
                 BuildSpecKind::Substitute => {
                     executor
-                        .substitute(build, realised, &missing, job.updater, &mut job.gc_handles)
+                        .substitute(
+                            build,
+                            realised,
+                            &missing,
+                            job.updater,
+                            &mut job.gc_handles,
+                            &mut job.download_tasks,
+                        )
                         .await?
                 }
                 BuildSpecKind::Download => executor.download(build, job.updater).await?,

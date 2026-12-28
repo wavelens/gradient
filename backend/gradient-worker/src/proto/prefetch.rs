@@ -23,6 +23,7 @@ use crate::proto::progress::{BodyTooLargeError, Progress, ProgressSink, Tally, s
 use gradient_util::http::HttpClientForUserSuppliedUrls;
 use gradient_util::http_base_url::presigned_url_without_signature_credential_user_info_and_fragment_for_error_and_log_messages_or_placeholder;
 use gradient_util::http_validation::DestinationUrlRejectedError;
+use gradient_worker_client::download_reader::DownloadStateSender;
 use gradient_worker_client::http::download_binary_cache_file;
 use gradient_worker_client::nar_recv::{DownloadSink, NarPayload, NarReceiver};
 
@@ -103,7 +104,7 @@ impl std::fmt::Display for UpstreamNarInfoMissingNarHash {
         let path = &self.0;
         write!(
             f,
-            "substitute {path}: upstream answer has no NAR hash, so the worker cannot verify the archive before import"
+            "substitute {path}: upstream answer has no NAR hash or no NAR size, so the worker cannot verify the archive"
         )
     }
 }
@@ -139,6 +140,7 @@ pub(crate) struct Staging<'a> {
     nars: &'a NarReceiver,
     job_id: &'a str,
     http_client_for_user_urls: &'a HttpClientForUserSuppliedUrls,
+    download_state_sender: Option<&'a DownloadStateSender>,
 }
 
 impl<'a> From<&'a JobUpdater> for Staging<'a> {
@@ -147,13 +149,25 @@ impl<'a> From<&'a JobUpdater> for Staging<'a> {
             nars: &updater.nar_recv,
             job_id: &updater.job_id,
             http_client_for_user_urls: &updater.http_client_for_user_urls,
+            download_state_sender: None,
         }
     }
 }
 
 impl<'a> Staging<'a> {
+    pub(crate) fn report_to_sender(self, sender: &'a DownloadStateSender) -> Self {
+        Self {
+            download_state_sender: Some(sender),
+            ..self
+        }
+    }
+
     pub(super) async fn open(&self, store_path: &str) -> Result<DownloadSink> {
-        self.nars.stage_download(self.job_id, store_path).await
+        let mut sink = self.nars.stage_download(self.job_id, store_path).await?;
+        if let Some(sender) = self.download_state_sender {
+            sink.announce_file_and_byte_counts(sender.clone()).await?;
+        }
+        Ok(sink)
     }
 }
 
@@ -174,6 +188,7 @@ pub(crate) async fn download_one_presigned(
         nars: &in_memory,
         job_id: "",
         http_client_for_user_urls,
+        download_state_sender: None,
     };
     let (path, fetched) = stage_one_presigned(cp, staging, progress).await?;
     Ok((
@@ -1090,6 +1105,7 @@ mod tests {
             nars: &nars,
             job_id: "job",
             http_client_for_user_urls: HttpClientForUserSuppliedUrls::shared_public_only(),
+            download_state_sender: None,
         };
         let tally = progress.tally();
         let fetched = futures::future::join_all(

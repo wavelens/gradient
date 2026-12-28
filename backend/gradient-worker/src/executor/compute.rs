@@ -8,6 +8,7 @@ use anyhow::Result;
 use async_trait::async_trait;
 use gradient_wire::messages::{BuildProgressPhase, BuildSpec};
 use gradient_wire::types::{ComputeJob, ComputeStep};
+use tokio::task::JoinSet;
 use tracing::instrument;
 
 use crate::nix::gcroots::GcRootHandle;
@@ -33,6 +34,7 @@ pub(super) struct RunningComputeJob<'a> {
     pub(super) gc_handles: Vec<GcRootHandle>,
     pub(super) outputs: Vec<upload::OutputNar<'a>>,
     pub(super) output_store_paths: Option<Vec<String>>,
+    pub(super) download_tasks: JoinSet<()>,
     presence: Option<(NamedOutputs, NamedOutputs)>,
 }
 
@@ -121,6 +123,7 @@ impl JobExecutor {
             gc_handles: Vec::new(),
             outputs: Vec::new(),
             output_store_paths: None,
+            download_tasks: JoinSet::new(),
             presence: None,
         };
         for step in &steps {

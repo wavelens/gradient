@@ -26,8 +26,10 @@ use crate::proto::prefetch::CorruptCachedNar;
 use gradient_worker_client::compression::{
     SNIFF_BYTES, decoder, parse_nar_hash_to_bytes, resolve_compression,
 };
+use gradient_worker_client::download_reader::RunningDownload;
 use gradient_worker_client::nar::NarReader;
 use gradient_worker_client::nar_recv::NarPayload;
+use gradient_worker_client::nar_send_compressed::MULTI_THREAD_MIN_UNCOMPRESSED_BYTES;
 
 struct NarImporter<'a> {
     store: &'a LocalNixStore,
@@ -167,17 +169,11 @@ impl FetchedNar {
         Self { compressed, url }
     }
 
-    /// Compression is detected from the payload magic bytes, then the narinfo `URL:` field, then
-    /// zstd. A `NarRequest` over the WebSocket is only carrying zstd.
     fn decoder(&self) -> Result<Box<dyn std::io::Read + Send + '_>> {
-        let mut body = self.compressed.reader().context("open staged NAR")?;
-        let mut magic = Vec::with_capacity(SNIFF_BYTES);
-        body.by_ref()
-            .take(SNIFF_BYTES as u64)
-            .read_to_end(&mut magic)
-            .context("read staged NAR")?;
-        let kind = resolve_compression(&magic, self.url.as_deref());
-        decoder(std::io::Cursor::new(magic).chain(body), kind)
+        read_uncompressed_nar(
+            self.compressed.reader().context("open staged NAR")?,
+            self.url.as_deref(),
+        )
     }
 
     fn digest(&self) -> Result<NarDigest> {
@@ -230,9 +226,54 @@ impl FetchedNar {
     }
 }
 
+/// Compression is detected from the payload magic bytes, then the narinfo `URL:` field, then
+/// zstd. A `NarRequest` over the WebSocket is only carrying zstd.
+fn read_uncompressed_nar<'a>(
+    mut body: impl std::io::Read + Send + 'a,
+    url: Option<&str>,
+) -> Result<Box<dyn std::io::Read + Send + 'a>> {
+    let mut magic = Vec::with_capacity(SNIFF_BYTES);
+    body.by_ref()
+        .take(SNIFF_BYTES as u64)
+        .read_to_end(&mut magic)
+        .context("read staged NAR")?;
+    let kind = resolve_compression(&magic, url);
+    decoder(std::io::Cursor::new(magic).chain(body), kind)
+}
+
 impl NarReader for FetchedNar {
     fn open(&self) -> Result<Box<dyn std::io::Read + Send + '_>> {
         self.decoder()
+    }
+}
+
+pub(crate) struct StreamingNarReader {
+    pub(crate) running_download: RunningDownload,
+    pub(crate) upstream: CachedPath,
+}
+
+#[async_trait::async_trait]
+impl NarReader for StreamingNarReader {
+    fn open(&self) -> Result<Box<dyn std::io::Read + Send + '_>> {
+        let url = self.upstream.url.as_ref();
+        read_uncompressed_nar(
+            self.running_download.reader(),
+            url.map(|url| url.as_full_url_with_access_credential_query()),
+        )
+    }
+
+    async fn wait_until_upload_can_start(&self) -> Result<()> {
+        let nar_size = self.upstream.nar_size.unwrap_or_default();
+        if nar_size < MULTI_THREAD_MIN_UNCOMPRESSED_BYTES {
+            return self.wait_for_download().await;
+        }
+        self.running_download
+            .wait_until_at_most_one_minute_left(self.upstream.file_size.unwrap_or(nar_size))
+            .await
+    }
+
+    async fn wait_for_download(&self) -> Result<()> {
+        self.running_download.wait_for_download().await
     }
 }
 

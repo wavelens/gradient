@@ -10,14 +10,15 @@ use futures::StreamExt;
 use gradient_util::nix_hash::nix32_encode;
 use gradient_wire::messages::{ClientMessage, NAR_ZSTD_LEVEL};
 use sha2::{Digest, Sha256};
-use tracing::debug;
+use tracing::{debug, warn};
 
 use gradient_util::store_path::nix_store_path;
 
 use crate::connection::reconnecting::ReconnectingWriter;
 use crate::nar_multipart::PartUploader;
 use crate::nar_send_compressed::{
-    CompressionSemaphores, NarCompression, UncompressedNarSource, spawn_nar_packing,
+    CompressionSemaphores, ExpectedUploadedNar, NarCompression, NarSourceError,
+    UncompressedNarSource, spawn_nar_packing,
 };
 use crate::upload::{Upload, UploadClient};
 use gradient_wire::constants::BULK_CHUNK_SIZE;
@@ -67,8 +68,17 @@ fn trim_for_resume(
     }
 }
 
+#[async_trait::async_trait]
 pub trait NarReader: Send + Sync {
     fn open(&self) -> Result<Box<dyn std::io::Read + Send + '_>>;
+
+    async fn wait_until_upload_can_start(&self) -> Result<()> {
+        Ok(())
+    }
+
+    async fn wait_for_download(&self) -> Result<()> {
+        Ok(())
+    }
 }
 
 impl NarReader for Vec<u8> {
@@ -90,6 +100,7 @@ pub enum NarSource<'a> {
     Stream {
         nar: std::sync::Arc<dyn NarReader>,
         nar_size: u64,
+        nar_hash: String,
         references: Vec<String>,
         deriver: Option<String>,
         ca: Option<String>,
@@ -142,11 +153,47 @@ pub async fn upload_nar(
     source: NarSource<'_>,
     events: &mut (dyn FnMut(UploadEvent) + Send),
 ) -> Result<UploadedNar> {
+    if let NarSource::Stream { nar, .. } = &source {
+        nar.wait_until_upload_can_start().await?;
+        let uploaded = upload_nar_once(uploads, job_id, store_path, &source, events).await;
+        let Err(e) = uploaded else {
+            return uploaded;
+        };
+        if !e.is::<NarSourceError>() {
+            return Err(e);
+        }
+        nar.wait_for_download().await?;
+        if !is_upload_timeout(&e) {
+            return Err(e);
+        }
+        warn!(
+            store_path,
+            "The download is too slow for the upload in progress. The upload can start again once the download is complete."
+        );
+    }
+    upload_nar_once(uploads, job_id, store_path, &source, events).await
+}
+
+fn is_upload_timeout(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|e| e.kind() == std::io::ErrorKind::TimedOut)
+    })
+}
+
+async fn upload_nar_once(
+    uploads: &UploadClient,
+    job_id: &str,
+    store_path: &str,
+    source: &NarSource<'_>,
+    events: &mut (dyn FnMut(UploadEvent) + Send),
+) -> Result<UploadedNar> {
     let store_path = nix_store_path(store_path);
     let object = UploadObject::Nar {
         store_path: store_path.clone(),
     };
-    let (nar, path_meta) = split_nar_source(&source, &store_path).await?;
+    let (nar, path_meta) = split_nar_source(source, &store_path).await?;
     let nar_size = match path_meta.nar_size {
         Some(size) => size,
         None => measure_nar(&store_path).await?,
@@ -283,6 +330,9 @@ pub async fn read_compress_nar(
     store_path: &str,
     source: &NarSource<'_>,
 ) -> Result<gradient_wire::types::UploadedNar> {
+    if let NarSource::Stream { nar, .. } = source {
+        nar.wait_until_upload_can_start().await?;
+    }
     let store_path = nix_store_path(store_path);
     let (nar, path_meta) = split_nar_source(source, &store_path).await?;
     let mut compression = spawn_nar_packing(semaphores, BULK_CHUNK_SIZE, nar, path_meta.nar_size);
@@ -302,7 +352,7 @@ async fn split_nar_source(
     source: &NarSource<'_>,
     store_path: &str,
 ) -> Result<(UncompressedNarSource, PathMeta)> {
-    let (nar, nar_size, references, deriver, ca) = match source {
+    let (nar, expected, nar_size, references, deriver, ca) = match source {
         NarSource::Path { meta } => {
             let path_meta = resolve_path_meta(*meta, store_path).await?;
             return Ok((
@@ -318,16 +368,22 @@ async fn split_nar_source(
         } => {
             let nar_size = nar.len() as u64;
             let nar: std::sync::Arc<dyn NarReader> = std::sync::Arc::new(nar.clone());
-            (nar, nar_size, references, deriver, ca)
+            (nar, None, nar_size, references, deriver, ca)
         }
         NarSource::Stream {
             nar,
             nar_size,
+            nar_hash,
             references,
             deriver,
             ca,
         } => (
             std::sync::Arc::clone(nar),
+            Some(ExpectedUploadedNar {
+                store_path: store_path.to_owned(),
+                nar_hash: nar_hash.clone(),
+                nar_size: *nar_size,
+            }),
             *nar_size,
             references,
             deriver,
@@ -340,7 +396,7 @@ async fn split_nar_source(
         deriver: deriver.clone(),
         ca: ca.clone(),
     };
-    Ok((UncompressedNarSource::Reader(nar), path_meta))
+    Ok((UncompressedNarSource::Reader { nar, expected }, path_meta))
 }
 
 async fn measure_nar(store_path: &str) -> Result<u64> {
@@ -443,6 +499,7 @@ mod tests {
     use super::*;
     use std::io::Write as _;
     use std::sync::Arc;
+    use std::sync::atomic::Ordering;
 
     fn compress_nar(raw_nar: &[u8]) -> Result<(Vec<u8>, CompressedNarMeta)> {
         let nar_size = raw_nar.len() as u64;
@@ -976,6 +1033,7 @@ mod tests {
         let (uploads, pump) = client(&url).await;
         let source = NarSource::Stream {
             nar_size: raw.len() as u64,
+            nar_hash: sha256_nix32(&raw),
             nar: Arc::new(SignalsItsEnd(raw.clone(), nar_read)),
             references: vec![],
             deriver: None,
@@ -990,6 +1048,131 @@ mod tests {
 
         assert_eq!(uploaded.nar_size, raw.len() as u64);
         assert_eq!(zstd::decode_all(&served.passed_through()[..]).unwrap(), raw);
+    }
+
+    struct TimeoutOnceNarSource {
+        nar: Vec<u8>,
+        opened: std::sync::atomic::AtomicU32,
+        waited_for_download: std::sync::atomic::AtomicU32,
+    }
+
+    #[async_trait::async_trait]
+    impl NarReader for TimeoutOnceNarSource {
+        fn open(&self) -> Result<Box<dyn std::io::Read + Send + '_>> {
+            struct TimedOut;
+            impl std::io::Read for TimedOut {
+                fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                    Err(std::io::ErrorKind::TimedOut.into())
+                }
+            }
+            if self.opened.fetch_add(1, Ordering::SeqCst) == 0 {
+                let stored = &self.nar[..self.nar.len() / 2];
+                return Ok(Box::new(std::io::Read::chain(stored, TimedOut)));
+            }
+            Ok(Box::new(self.nar.as_slice()))
+        }
+
+        async fn wait_for_download(&self) -> Result<()> {
+            self.waited_for_download.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn an_upload_that_waits_too_long_is_cancelled_and_repeated_after_the_download() {
+        let nar = Arc::new(TimeoutOnceNarSource {
+            nar: noise(3 * 1024 * 1024),
+            opened: Default::default(),
+            waited_for_download: Default::default(),
+        });
+        let server = MockProtoServer::bind().await;
+        let url = server.url().to_owned();
+        let script = tokio::spawn(async move {
+            let mut sc = server.accept().await;
+            let first = sc
+                .recv_until(|msg| match msg {
+                    ClientMessage::UploadRequest { request_id, .. } => Some(request_id),
+                    _ => None,
+                })
+                .await
+                .unwrap();
+            sc.send(gradient_wire::messages::ServerMessage::UploadGrant {
+                request_id: first,
+                target: GrantTarget::Passthrough { resume_offset: 0 },
+            })
+            .await
+            .unwrap();
+            let cancelled = sc
+                .recv_until(|msg| match msg {
+                    ClientMessage::UploadCancel { request_id } => Some(request_id),
+                    ClientMessage::UploadFinished { .. } => panic!("half a NAR is finished"),
+                    _ => None,
+                })
+                .await
+                .unwrap();
+            assert_eq!(cancelled, first);
+            sc.serve_upload(GrantTarget::Passthrough { resume_offset: 0 })
+                .await
+                .unwrap()
+        });
+        let (uploads, pump) = client(&url).await;
+        let source = NarSource::Stream {
+            nar: nar.clone(),
+            nar_size: nar.nar.len() as u64,
+            nar_hash: sha256_nix32(&nar.nar),
+            references: vec![],
+            deriver: None,
+            ca: None,
+        };
+
+        upload_nar(&uploads, "job", &store_path("slow"), source, &mut |_| {})
+            .await
+            .unwrap();
+        pump.abort();
+
+        let served = script.await.unwrap();
+        assert!(zstd::decode_all(&served.passed_through()[..]).unwrap() == nar.nar);
+        assert_eq!(nar.waited_for_download.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_nar_that_differs_from_its_narinfo_is_not_compressed_to_its_end() {
+        let raw = noise(3 * 1024 * 1024);
+        let size = raw.len() as u64;
+        let hash = sha256_nix32(&raw);
+        let hex_hash = format!("sha256:{}", hex(&Sha256::digest(&raw)));
+        for (nar_hash, nar_size, valid) in [
+            (hash.clone(), size, true),
+            (hex_hash, size, true),
+            (sha256_nix32(b"other"), size, false),
+            (hash.clone(), size - 1, false),
+            (hash, size + 1, false),
+        ] {
+            let source = NarSource::Stream {
+                nar: Arc::new(raw.clone()),
+                nar_size,
+                nar_hash,
+                references: vec![],
+                deriver: None,
+                ca: None,
+            };
+            let packed = read_compress_nar(&CompressionSemaphores::default(), "p", &source).await;
+            match packed {
+                Ok(nar) => assert!(valid, "{:?}", nar.metadata),
+                Err(e) => {
+                    assert!(!valid, "{e:#}");
+                    assert!(e.is::<NarSourceError>());
+                    assert!(
+                        e.chain()
+                            .any(|c| c.is::<crate::nar_send_compressed::NarSizeOrHashMismatch>())
+                    );
+                }
+            }
+        }
+    }
+
+    fn hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|byte| format!("{byte:02x}")).collect()
     }
 
     #[tokio::test]

@@ -4,26 +4,32 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-//! Each output's NAR is moving straight from an upstream cache into ours.
-//! Nothing is entering the local store and nothing below an output is fetched.
-//! The server is wanting the producers of what the NAR references.
+//! The NARs of the outputs go straight from an upstream cache into ours. Uploads of large NARs
+//! start while their download is still in progress. The hash and size from the narinfo cover the
+//! whole NAR before an upload can complete. Nothing can enter the local store and no fetch can
+//! reach anything below an output.
 
 use std::collections::HashSet;
 
 use std::sync::Arc;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use gradient_util::nix_hash::normalize_nar_hash;
 use gradient_wire::messages::{CachedPath, JobPhase};
+use tokio::task::JoinSet;
+use tracing::Instrument as _;
 
 use crate::count::clamp_to_u32;
 use crate::proto::job::JobUpdater;
-use crate::proto::nar_daemon_import::{FetchedNar, digest_of};
+use crate::proto::nar_daemon_import::StreamingNarReader;
 use crate::proto::prefetch::{
-    CorruptCachedNar, MissingInputs, Staging, SubstituteNotOnUpstream,
-    UpstreamNarInfoMissingNarHash, download_size, stage_one_presigned,
+    MissingInputs, Staging, SubstituteNotOnUpstream, UpstreamNarInfoMissingNarHash, download_size,
+    stage_one_presigned,
 };
 use crate::proto::progress::{Progress, ProgressSink};
+use gradient_worker_client::download_reader::{
+    DownloadStateSender, RunningDownload, SharedDownloadError, create_download_pair,
+};
 use gradient_worker_client::nar::NarReader;
 use gradient_worker_client::nar_recv::NarPayload;
 
@@ -52,32 +58,33 @@ pub(crate) struct FetchedOutput {
     pub nar: Option<RawNar>,
 }
 
-pub(crate) trait UpstreamIo {
-    async fn have(&mut self, paths: Vec<String>) -> Result<HashSet<String>>;
-    async fn locate(&mut self, path: &str) -> Result<Option<CachedPath>>;
-    async fn download(
+pub(crate) trait UpstreamIo: Send {
+    fn have(&mut self, paths: Vec<String>) -> impl Future<Output = Result<HashSet<String>>> + Send;
+    fn locate(&mut self, path: &str) -> impl Future<Output = Result<Option<CachedPath>>> + Send;
+    fn download(
         &mut self,
         upstream: &CachedPath,
-        progress: &mut Progress<impl ProgressSink>,
-    ) -> Result<Option<NarPayload>>;
+        sender: &DownloadStateSender,
+        progress: &mut Progress<impl ProgressSink + Send>,
+    ) -> impl Future<Output = Result<Option<NarPayload>>> + Send;
 }
 
-pub(crate) async fn fetch_outputs(
-    io: &mut impl UpstreamIo,
+pub(crate) async fn substitute_outputs(
+    mut io: impl UpstreamIo + 'static,
     outputs: &[(String, String)],
-    progress: &mut Progress<impl ProgressSink>,
+    mut progress: Progress<impl ProgressSink + Send + 'static>,
+    download_tasks: &mut JoinSet<()>,
 ) -> Result<Vec<FetchedOutput>> {
-    let located = locate_missing(io, outputs).await?;
-    let upstream: Vec<&CachedPath> = located.iter().filter_map(|(_, _, u)| u.as_ref()).collect();
-    progress.set_total(
-        download_size(upstream.iter().copied()),
-        clamp_to_u32(upstream.len()),
-    );
-
-    let mut fetched = Vec::with_capacity(located.len());
-    for (name, store_path, upstream) in located {
+    let mut downloads = Vec::new();
+    let mut fetched = Vec::with_capacity(outputs.len());
+    for (name, store_path, upstream) in locate_missing(&mut io, outputs).await? {
         let nar = match upstream {
-            Some(upstream) => Some(fetch_one(io, &upstream, progress).await?),
+            Some(upstream) => {
+                let (sender, running_download) = create_download_pair();
+                let nar = RawNar::streaming(&upstream, running_download)?;
+                downloads.push((upstream, sender));
+                Some(nar)
+            }
             None => None,
         };
         fetched.push(FetchedOutput {
@@ -86,11 +93,39 @@ pub(crate) async fn fetch_outputs(
             nar,
         });
     }
-    if fetched.iter().any(|f| f.nar.is_some()) {
-        progress.finish().await;
-    }
+    progress.set_total(
+        download_size(downloads.iter().map(|(upstream, _)| upstream)),
+        clamp_to_u32(downloads.len()),
+    );
 
+    if let Some(first) = fetched.iter().find_map(|output| output.nar.as_ref()) {
+        download_tasks.spawn(download_output_nars(io, downloads, progress).in_current_span());
+        first.nar.wait_until_upload_can_start().await?;
+    }
     Ok(fetched)
+}
+
+async fn download_output_nars(
+    mut io: impl UpstreamIo,
+    downloads: Vec<(CachedPath, DownloadStateSender)>,
+    mut progress: Progress<impl ProgressSink + Send>,
+) {
+    let mut failure: Option<SharedDownloadError> = None;
+    let mut remaining = downloads.len();
+    for (upstream, sender) in downloads {
+        remaining -= 1;
+        let result = match &failure {
+            Some(failure) => Err(failure.clone()),
+            None => fetch_one(&mut io, &upstream, &sender, &mut progress)
+                .await
+                .map_err(SharedDownloadError::from),
+        };
+        if remaining == 0 && result.is_ok() {
+            progress.finish().await;
+        }
+        failure = result.as_ref().err().cloned();
+        sender.publish_final_result(result);
+    }
 }
 
 async fn locate_missing(
@@ -120,54 +155,47 @@ async fn locate_missing(
 async fn fetch_one(
     io: &mut impl UpstreamIo,
     upstream: &CachedPath,
-    progress: &mut Progress<impl ProgressSink>,
-) -> Result<RawNar> {
-    let path = &upstream.path;
-    let claimed_nar_hash = upstream
-        .nar_hash
-        .as_deref()
-        .ok_or_else(|| anyhow::Error::new(UpstreamNarInfoMissingNarHash(path.clone())))?;
+    sender: &DownloadStateSender,
+    progress: &mut Progress<impl ProgressSink + Send>,
+) -> Result<NarPayload> {
     let compressed = io
-        .download(upstream, progress)
+        .download(upstream, sender, progress)
         .await?
-        .ok_or_else(|| anyhow::Error::new(MissingInputs(vec![path.clone()])))?;
+        .ok_or_else(|| anyhow::Error::new(MissingInputs(vec![upstream.path.clone()])))?;
     progress.transfer_done();
-    let nar: Arc<dyn NarReader> = Arc::new(FetchedNar::new(
-        compressed,
-        upstream
-            .url
-            .as_ref()
-            .map(|url| url.as_full_url_with_access_credential_query().to_owned()),
-    ));
-    let digest = digest_of(Arc::clone(&nar))
-        .await
-        .with_context(|| format!("decompress the upstream NAR of {path}"))?;
-    let nar_hash = digest.nix32();
-    if normalize_nar_hash(claimed_nar_hash) != nar_hash {
-        return Err(anyhow::Error::new(CorruptCachedNar(path.clone())));
-    }
-
-    let references = upstream
-        .references
-        .clone()
-        .unwrap_or_default()
-        .into_iter()
-        .map(|r| r.trim_start_matches("/nix/store/").to_owned())
-        .collect();
-
-    Ok(RawNar {
-        nar,
-        nar_size: digest.size,
-        nar_hash,
-        references,
-        deriver: upstream.deriver.clone(),
-        ca: upstream.ca.clone(),
-    })
+    Ok(compressed)
 }
 
-pub(crate) struct JobUpdaterIo<'a>(pub &'a mut JobUpdater);
+impl RawNar {
+    fn streaming(upstream: &CachedPath, running_download: RunningDownload) -> Result<Self> {
+        let (Some(nar_hash), Some(nar_size)) = (upstream.nar_hash.as_deref(), upstream.nar_size)
+        else {
+            return Err(UpstreamNarInfoMissingNarHash(upstream.path.clone()).into());
+        };
+        let references = upstream
+            .references
+            .iter()
+            .flatten()
+            .map(|r| r.trim_start_matches("/nix/store/").to_owned())
+            .collect();
 
-impl UpstreamIo for JobUpdaterIo<'_> {
+        Ok(Self {
+            nar: Arc::new(StreamingNarReader {
+                running_download,
+                upstream: upstream.clone(),
+            }),
+            nar_size,
+            nar_hash: normalize_nar_hash(nar_hash),
+            references,
+            deriver: upstream.deriver.clone(),
+            ca: upstream.ca.clone(),
+        })
+    }
+}
+
+pub(crate) struct JobUpdaterIo(pub JobUpdater);
+
+impl UpstreamIo for JobUpdaterIo {
     async fn have(&mut self, paths: Vec<String>) -> Result<HashSet<String>> {
         let sizes = vec![None; paths.len()];
         Ok(self
@@ -187,12 +215,13 @@ impl UpstreamIo for JobUpdaterIo<'_> {
     async fn download(
         &mut self,
         upstream: &CachedPath,
-        progress: &mut Progress<impl ProgressSink>,
+        sender: &DownloadStateSender,
+        progress: &mut Progress<impl ProgressSink + Send>,
     ) -> Result<Option<NarPayload>> {
         let mut fetch = self.0.phase(JobPhase::SubstituteFetch);
         let transfer = gradient_worker_client::throughput::DOWNLOAD.start_transfer();
-        let (_, body) =
-            stage_one_presigned(upstream.clone(), Staging::from(&*self.0), progress).await?;
+        let staging = Staging::from(&self.0).report_to_sender(sender);
+        let (_, body) = stage_one_presigned(upstream.clone(), staging, progress).await?;
         let Some((nar, _)) = body else {
             return Ok(None);
         };
@@ -209,6 +238,7 @@ impl UpstreamIo for JobUpdaterIo<'_> {
 mod tests {
     use super::*;
     use crate::proto::progress::{Recorded, transferred};
+    use gradient_util::sync::Mutex;
     use gradient_worker_client::nar::sha256_nix32;
     use std::collections::BTreeMap;
 
@@ -216,7 +246,7 @@ mod tests {
         have: HashSet<String>,
         upstream: BTreeMap<String, CachedPath>,
         bodies: BTreeMap<String, Vec<u8>>,
-        downloads: Vec<String>,
+        downloads: Arc<Mutex<Vec<String>>>,
     }
 
     impl UpstreamIo for Fake {
@@ -234,9 +264,10 @@ mod tests {
         async fn download(
             &mut self,
             upstream: &CachedPath,
-            progress: &mut Progress<impl ProgressSink>,
+            _: &DownloadStateSender,
+            progress: &mut Progress<impl ProgressSink + Send>,
         ) -> Result<Option<NarPayload>> {
-            self.downloads.push(upstream.path.clone());
+            self.downloads.lock().push(upstream.path.clone());
             let body = self.bodies.get(&upstream.path).cloned();
             if let Some(body) = &body {
                 progress.at(body.len() as u64);
@@ -273,8 +304,19 @@ mod tests {
                 path.to_owned(),
                 zstd::encode_all(nar().as_slice(), 3).unwrap(),
             )]),
-            downloads: Vec::new(),
+            downloads: Arc::default(),
         }
+    }
+
+    async fn fetch_outputs_from_fake_cache(
+        io: Fake,
+        outputs: &[(String, String)],
+        progress: Progress<impl ProgressSink + Send + 'static>,
+    ) -> Result<Vec<FetchedOutput>> {
+        let mut download_tasks = JoinSet::new();
+        let fetched = substitute_outputs(io, outputs, progress, &mut download_tasks).await?;
+        download_tasks.join_all().await;
+        Ok(fetched)
     }
 
     const OUT: &str = "/nix/store/oooooooooooooooooooooooooooooooo-out";
@@ -284,16 +326,17 @@ mod tests {
         let mut io = fake(OUT, &sha256_nix32(&nar()), &[]);
         io.have.insert(OUT.to_owned());
 
-        let fetched = fetch_outputs(
-            &mut io,
+        let downloads = Arc::clone(&io.downloads);
+        let fetched = fetch_outputs_from_fake_cache(
+            io,
             &[("out".to_owned(), OUT.to_owned())],
-            &mut Progress::silent(),
+            Progress::silent(),
         )
         .await
         .unwrap();
 
         assert!(fetched[0].nar.is_none());
-        assert!(io.downloads.is_empty());
+        assert!(downloads.lock().is_empty());
     }
 
     #[tokio::test]
@@ -303,21 +346,21 @@ mod tests {
         io.have.insert(CACHED.to_owned());
         let body_len = io.bodies[OUT].len() as u64;
         io.upstream.get_mut(OUT).unwrap().file_size = Some(body_len);
-        let mut sent = Recorded::default();
+        let sent = Arc::new(Mutex::new(Recorded::default()));
 
-        fetch_outputs(
-            &mut io,
+        fetch_outputs_from_fake_cache(
+            io,
             &[
                 ("out".to_owned(), OUT.to_owned()),
                 ("dev".to_owned(), CACHED.to_owned()),
             ],
-            &mut Progress::new(&mut sent),
+            Progress::new(Arc::clone(&sent)),
         )
         .await
         .unwrap();
 
         assert_eq!(
-            sent.0,
+            sent.lock().0,
             vec![transferred(body_len, Some(body_len), 1, Some(1))]
         );
     }
@@ -341,10 +384,10 @@ mod tests {
         let mut io = fake(OUT, &sha256_nix32(&nar()), &[]);
         io.upstream.clear();
 
-        let err = fetch_outputs(
-            &mut io,
+        let err = fetch_outputs_from_fake_cache(
+            io,
             &[("out".to_owned(), OUT.to_owned())],
-            &mut Progress::silent(),
+            Progress::silent(),
         )
         .await
         .unwrap_err();
@@ -360,34 +403,15 @@ mod tests {
         let mut io = fake(OUT, &sha256_nix32(&nar()), &[]);
         io.bodies.clear();
 
-        let err = fetch_outputs(
-            &mut io,
+        let err = fetch_outputs_from_fake_cache(
+            io,
             &[("out".to_owned(), OUT.to_owned())],
-            &mut Progress::silent(),
+            Progress::silent(),
         )
         .await
         .unwrap_err();
 
-        assert!(err.downcast_ref::<MissingInputs>().is_some(), "{err}");
-    }
-
-    #[tokio::test]
-    async fn a_nar_that_does_not_hash_to_its_narinfo_is_corrupt() {
-        let mut io = fake(
-            OUT,
-            "sha256:0000000000000000000000000000000000000000000000000000",
-            &[],
-        );
-
-        let err = fetch_outputs(
-            &mut io,
-            &[("out".to_owned(), OUT.to_owned())],
-            &mut Progress::silent(),
-        )
-        .await
-        .unwrap_err();
-
-        assert!(err.downcast_ref::<CorruptCachedNar>().is_some(), "{err}");
+        assert!(err.chain().any(|e| e.is::<MissingInputs>()), "{err:#}");
     }
 
     #[tokio::test]
@@ -396,15 +420,16 @@ mod tests {
         let mut io = fake(OUT, &sha256_nix32(&nar()), &[]);
         io.upstream.get_mut(OUT).unwrap().nar_hash = None;
 
-        let err = fetch_outputs(
-            &mut io,
+        let downloads = Arc::clone(&io.downloads);
+        let err = fetch_outputs_from_fake_cache(
+            io,
             &[("out".to_owned(), OUT.to_owned())],
-            &mut Progress::silent(),
+            Progress::silent(),
         )
         .await
         .unwrap_err();
 
-        assert!(io.downloads.is_empty());
+        assert!(downloads.lock().is_empty());
         assert_eq!(
             crate::executor::failure::classify_substitute_failure("b", err).kind,
             gradient_wire::messages::BuildFailureKind::SubstituteUnavailable
@@ -414,16 +439,17 @@ mod tests {
     #[tokio::test]
     async fn references_travel_as_base_names_and_are_not_fetched() {
         let dep = "/nix/store/dddddddddddddddddddddddddddddddd-dep";
-        let mut io = fake(
+        let io = fake(
             OUT,
             &sha256_nix32(&nar()),
             &[dep, "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee-bare"],
         );
 
-        let fetched = fetch_outputs(
-            &mut io,
+        let downloads = Arc::clone(&io.downloads);
+        let fetched = fetch_outputs_from_fake_cache(
+            io,
             &[("out".to_owned(), OUT.to_owned())],
-            &mut Progress::silent(),
+            Progress::silent(),
         )
         .await
         .unwrap();
@@ -441,6 +467,6 @@ mod tests {
         assert_eq!(streamed, nar());
         assert_eq!(raw.nar_size, nar().len() as u64);
         assert_eq!(raw.nar_hash, sha256_nix32(&nar()));
-        assert_eq!(io.downloads, vec![OUT.to_owned()]);
+        assert_eq!(*downloads.lock(), vec![OUT.to_owned()]);
     }
 }

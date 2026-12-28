@@ -12,6 +12,8 @@ use gradient_derivation::FileToAddByHand;
 use gradient_eval::pool::EvalWorkerCrash;
 use gradient_wire::messages::{BuildFailureKind, BuildMetrics};
 use gradient_worker_client::connection::{Unresponsive, WriterUnavailable};
+use gradient_worker_client::download_reader::SharedDownloadError;
+use gradient_worker_client::nar_send_compressed::NarSizeOrHashMismatch;
 use gradient_worker_client::upload::CacheFullRefusal;
 use harmonia_store_content_address::ContentAddressMethod;
 
@@ -253,9 +255,9 @@ pub(super) fn classify_substitute_failure(build_id: &str, e: anyhow::Error) -> B
     } else if let Some(mi) = e.chain().find_map(|c| c.downcast_ref::<MissingInputs>()) {
         tracing::warn!(%build_id, error = %e, "substitute: advertised NAR object missing; InputsUnavailable");
         BuildError::inputs_unavailable(mi.0.clone(), e)
-    } else if let Some(corrupt) = e.chain().find_map(|c| c.downcast_ref::<CorruptCachedNar>()) {
-        tracing::warn!(%build_id, error = %e, "substitute: NAR does not match its nar_hash; InputsUnavailable");
-        BuildError::inputs_unavailable(vec![corrupt.0.clone()], e)
+    } else if let Some(NarSizeOrHashMismatch(expected)) = e.chain().find_map(|c| c.downcast_ref()) {
+        tracing::warn!(%build_id, error = %e, "substitute: NAR does not match its nar_hash or nar_size (InputsUnavailable)");
+        BuildError::inputs_unavailable(vec![expected.store_path.clone()], e)
     } else {
         tracing::warn!(%build_id, error = %e, "substitute failed transiently; retrying without escalating");
         BuildError::transient(e)
@@ -282,6 +284,16 @@ pub(super) fn classify_download_failure(build_id: &str, e: anyhow::Error) -> Bui
 
     tracing::warn!(%build_id, error = %e, "download failed transiently; retrying");
     BuildError::transient(e)
+}
+
+pub(super) fn classify_upload_build_failure(build_id: &str, e: anyhow::Error) -> BuildError {
+    if e.chain()
+        .any(|c| c.is::<SharedDownloadError>() || c.is::<NarSizeOrHashMismatch>())
+    {
+        classify_substitute_failure(build_id, e)
+    } else {
+        classify_upload_failure(e)
+    }
 }
 
 pub(super) fn classify_upload_failure(e: anyhow::Error) -> BuildError {
@@ -655,13 +667,18 @@ mod tests {
 
     #[test]
     fn a_corrupt_nar_is_inputs_unavailable_in_prefetch_and_substitute() {
-        use crate::proto::prefetch::CorruptCachedNar;
-        let corrupt =
-            || anyhow::Error::new(CorruptCachedNar("/nix/store/a-b".into())).context("verify NAR");
+        use gradient_worker_client::nar_send_compressed::ExpectedUploadedNar;
+        let store_path = "/nix/store/a-b".to_owned();
+        let in_prefetch = anyhow::Error::new(CorruptCachedNar(store_path.clone()));
+        let in_substitute = anyhow::Error::new(NarSizeOrHashMismatch(ExpectedUploadedNar {
+            store_path,
+            nar_hash: String::new(),
+            nar_size: 0,
+        }));
 
         for be in [
-            classify_prefetch_error("b1", corrupt()),
-            classify_substitute_failure("b1", corrupt()),
+            classify_prefetch_error("b1", in_prefetch.context("verify NAR")),
+            classify_upload_build_failure("b1", in_substitute.context("compress NAR")),
         ] {
             assert_eq!(be.kind, BuildFailureKind::InputsUnavailable);
             assert_eq!(be.missing_paths, vec!["/nix/store/a-b".to_owned()]);

@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use anyhow::{Context, Result};
 use bytes::Bytes;
 use futures::StreamExt as _;
+use gradient_util::nix_hash::normalize_nar_hash;
 use sha2::{Digest as _, Sha256};
 use tokio::runtime::Handle;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
@@ -19,7 +20,7 @@ use tokio::task::JoinSet;
 use crate::nar::{CompressedNarMeta, NarReader, finalize_nix32, nar_encoder};
 
 const MIN_CHUNK_CHANNEL_CAPACITY: usize = 32;
-const MT_MIN_BYTES: u64 = 8 * 1024 * 1024;
+pub const MULTI_THREAD_MIN_UNCOMPRESSED_BYTES: u64 = 8 * 1024 * 1024;
 const SMALL_NAR_COMPRESSED_MAX_BYTES: usize = 9 * 1024 * 1024;
 const MIN_THREADS_PER_NAR: u32 = 2;
 const MAX_THREADS_PER_NAR: u32 = 4;
@@ -44,10 +45,68 @@ impl Default for CompressionSemaphores {
 #[derive(Clone)]
 pub(crate) enum UncompressedNarSource {
     Path(String),
-    Reader(Arc<dyn NarReader>),
+    Reader {
+        nar: Arc<dyn NarReader>,
+        expected: Option<ExpectedUploadedNar>,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct ExpectedUploadedNar {
+    pub store_path: String,
+    pub nar_hash: String,
+    pub nar_size: u64,
+}
+
+#[derive(Debug)]
+pub struct NarSizeOrHashMismatch(pub ExpectedUploadedNar);
+
+impl std::fmt::Display for NarSizeOrHashMismatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let ExpectedUploadedNar {
+            store_path,
+            nar_hash,
+            nar_size,
+        } = &self.0;
+        write!(
+            f,
+            "The narinfo reports hash {nar_hash} and size {nar_size} bytes, but the NAR for {store_path} doesn't have that hash and size"
+        )
+    }
+}
+
+impl std::error::Error for NarSizeOrHashMismatch {}
+
+#[derive(Debug)]
+pub(crate) struct NarSourceError;
+
+impl std::fmt::Display for NarSourceError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Failed to read, verify, or compress the NAR for upload")
+    }
 }
 
 impl UncompressedNarSource {
+    fn check_announced_size_hash(&self, nar_size: u64, nar_hash: Option<&str>) -> Result<()> {
+        let Self::Reader {
+            expected: Some(expected),
+            ..
+        } = self
+        else {
+            return Ok(());
+        };
+        let matches = match nar_hash {
+            Some(nar_hash) => {
+                nar_size == expected.nar_size && nar_hash == normalize_nar_hash(&expected.nar_hash)
+            }
+            None => nar_size <= expected.nar_size,
+        };
+        if matches {
+            return Ok(());
+        }
+        Err(NarSizeOrHashMismatch(expected.clone()).into())
+    }
+
     fn read_whole_blocking(&self, mut take: impl FnMut(&[u8]) -> Result<()>) -> Result<()> {
         match self {
             Self::Path(store_path) => {
@@ -57,7 +116,7 @@ impl UncompressedNarSource {
                     take(&chunk.context("NAR stream error")?)?;
                 }
             }
-            Self::Reader(nar) => {
+            Self::Reader { nar, .. } => {
                 let mut reader = nar.open()?;
                 let mut chunk = Vec::with_capacity(RAW_CHUNK_BYTES);
                 while (&mut reader)
@@ -100,6 +159,7 @@ impl NarCompression {
             .await
             .context("the NAR compression ended early")?
             .context("the NAR compression ended early")?
+            .context(NarSourceError)
     }
 }
 
@@ -142,7 +202,7 @@ async fn acquire_compression_threads(
     semaphores: &CompressionSemaphores,
     nar_size: Option<u64>,
 ) -> Result<(u32, Option<OwnedSemaphorePermit>)> {
-    if nar_size.is_some_and(|size| size < MT_MIN_BYTES) {
+    if nar_size.is_some_and(|size| size < MULTI_THREAD_MIN_UNCOMPRESSED_BYTES) {
         let slot = Arc::clone(&semaphores.small_nar_compress_slots)
             .acquire_owned()
             .await?;
@@ -169,19 +229,22 @@ fn hash_and_compress_nar(
     let mut nar_hasher = Sha256::new();
     let mut nar_size = 0u64;
     nar.read_whole_blocking(|chunk| {
+        nar.check_announced_size_hash(nar_size + chunk.len() as u64, None)?;
         nar_hasher.update(chunk);
         encoder.write_all(chunk).context("compress with zstd")?;
         nar_size += chunk.len() as u64;
         bytes_read.store(nar_size, Ordering::Relaxed);
         Ok(())
     })?;
+    let nar_hash = finalize_nix32(nar_hasher);
+    nar.check_announced_size_hash(nar_size, Some(&nar_hash))?;
     let mut compressed = encoder.finish().context("finish zstd encoder")?;
     compressed.write_chunk()?;
 
     Ok(CompressedNarMeta {
         file_hash: finalize_nix32(compressed.hasher),
         file_size: compressed.size,
-        nar_hash: finalize_nix32(nar_hasher),
+        nar_hash,
         nar_size,
     })
 }
@@ -264,7 +327,10 @@ mod tests {
         spawn_nar_packing(
             semaphores,
             chunk_bytes,
-            UncompressedNarSource::Reader(Arc::new(raw.to_vec())),
+            UncompressedNarSource::Reader {
+                nar: Arc::new(raw.to_vec()),
+                expected: None,
+            },
             Some(raw.len() as u64),
         )
     }
@@ -295,7 +361,10 @@ mod tests {
         let packing = spawn_nar_packing(
             &semaphores(1, 1),
             CHUNK,
-            UncompressedNarSource::Reader(Arc::new(raw.clone())),
+            UncompressedNarSource::Reader {
+                nar: Arc::new(raw.clone()),
+                expected: None,
+            },
             Some(1),
         );
 
@@ -350,8 +419,8 @@ mod tests {
     #[tokio::test]
     async fn small_nars_wait_for_a_slot_and_large_ones_take_the_threads_that_are_free() {
         let semaphores = semaphores(1, 6);
-        let large = Some(MT_MIN_BYTES);
-        let small = Some(MT_MIN_BYTES - 1);
+        let large = Some(MULTI_THREAD_MIN_UNCOMPRESSED_BYTES);
+        let small = Some(MULTI_THREAD_MIN_UNCOMPRESSED_BYTES - 1);
 
         let first = acquire_compression_threads(&semaphores, large)
             .await

@@ -28,6 +28,8 @@ mod prefetch;
 mod progress_report;
 mod source;
 mod substitute;
+#[cfg(test)]
+mod substitute_job_tests;
 pub mod timeline;
 pub mod upload;
 pub mod watchdog;
@@ -47,6 +49,7 @@ use gradient_wire::messages::{
 use gradient_wire::types::{ExecInventory, ExecJob, WarmGuests};
 use gradient_worker_client::throughput::{ActiveTransfer, UPLOAD};
 use tokio::sync::oneshot;
+use tokio::task::JoinSet;
 use tracing::instrument;
 
 use gradient_wire::messages::JobPhase;
@@ -832,17 +835,17 @@ impl JobExecutor {
         missing: &[(String, String)],
         updater: &mut JobUpdater,
         gc_handles: &mut Vec<GcRootHandle>,
+        download_tasks: &mut JoinSet<()>,
     ) -> Result<Vec<upload::OutputNar<'a>>> {
         for (_, path) in &realised {
             gc_handles.push(self.gcroots.add(path).await);
         }
 
-        let mut progress =
-            updater.build_progress(build.build_id.clone(), BuildProgressPhase::Download);
-        let fetched = substitute::fetch_outputs(
-            &mut substitute::JobUpdaterIo(updater),
+        let fetched = substitute::substitute_outputs(
+            substitute::JobUpdaterIo(updater.concurrent()),
             missing,
-            &mut progress,
+            updater.build_progress(build.build_id.clone(), BuildProgressPhase::Download),
+            download_tasks,
         )
         .await
         .map_err(|e| failure::classify_substitute_failure(&build.build_id, e))?;
@@ -880,6 +883,7 @@ impl JobExecutor {
                 source: nar::NarSource::Stream {
                     nar: raw.nar,
                     nar_size: raw.nar_size,
+                    nar_hash: raw.nar_hash,
                     references: raw.references,
                     deriver: raw.deriver,
                     ca: raw.ca,
@@ -921,6 +925,7 @@ impl JobExecutor {
             source: nar::NarSource::Stream {
                 nar: raw.nar,
                 nar_size: raw.nar_size,
+                nar_hash: raw.nar_hash,
                 references: raw.references,
                 deriver: raw.deriver,
                 ca: raw.ca,

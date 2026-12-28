@@ -7,6 +7,7 @@
 pub mod compression;
 pub mod connection;
 pub mod correlation;
+pub mod download_reader;
 pub mod http;
 pub mod nar;
 pub mod nar_multipart;

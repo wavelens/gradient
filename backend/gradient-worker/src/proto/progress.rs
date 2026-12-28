@@ -31,7 +31,7 @@ pub(crate) struct Transferred {
 }
 
 pub(crate) trait ProgressSink {
-    async fn report(&mut self, transferred: Transferred);
+    fn report(&mut self, transferred: Transferred) -> impl Future<Output = ()> + Send;
 }
 
 impl ProgressSink for () {
@@ -348,6 +348,13 @@ pub(crate) struct Recorded(pub(crate) Vec<Transferred>);
 impl ProgressSink for &mut Recorded {
     async fn report(&mut self, transferred: Transferred) {
         self.0.push(transferred);
+    }
+}
+
+#[cfg(test)]
+impl ProgressSink for std::sync::Arc<gradient_util::sync::Mutex<Recorded>> {
+    async fn report(&mut self, transferred: Transferred) {
+        self.lock().0.push(transferred);
     }
 }
 

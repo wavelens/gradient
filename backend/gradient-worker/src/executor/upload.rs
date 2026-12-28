@@ -10,9 +10,11 @@
 //! The server is requesting a substitute's runtime references itself.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
 
 use anyhow::Result;
 use async_trait::async_trait;
+use futures::FutureExt as _;
 use gradient_util::store_path::nix_store_path;
 use gradient_wire::messages::{
     BuildProgressPhase, BuildStage, CachedPath, MAX_NAR_SIZE_IN_MULTI_NAR, MAX_PROTO_BATCH_BYTES,
@@ -51,7 +53,11 @@ pub async fn push_outputs(
         return Ok(UploadedNar::default());
     }
 
-    updater.report_stage(BuildStage::Upload).await?;
+    let mut downloads = std::pin::pin!(wait_for_nar_downloads(&outputs));
+    let downloaded = downloads.as_mut().now_or_never().transpose()?.is_some();
+    if downloaded {
+        updater.report_stage(BuildStage::Upload).await?;
+    }
     let (pending, resolved) = uncached_closure(updater, outputs).await?;
     let (mut progress, tallies) = upload_progress(updater, &pending, &resolved);
     let uploads = pending
@@ -62,15 +68,34 @@ pub async fn push_outputs(
             source: resolved.source(output.source),
         })
         .collect();
-    let uploaded = report_during(
-        &mut progress,
-        upload_job_outputs(updater, uploads, &resolved, abort),
-    )
-    .await;
+    let mut upload = std::pin::pin!(upload_job_outputs(updater, uploads, &resolved, abort));
+    if !downloaded {
+        tokio::select! {
+            biased;
+            uploaded = &mut upload => return uploaded,
+            ended = downloads => ended?,
+        }
+        updater.report_stage(BuildStage::Upload).await?;
+    }
+    let uploaded = report_during(&mut progress, upload).await;
     for build in &mut progress {
         build.finish().await;
     }
     uploaded
+}
+
+fn wait_for_nar_downloads(outputs: &[OutputNar<'_>]) -> impl Future<Output = Result<()>> + use<> {
+    let nars: Vec<_> = outputs
+        .iter()
+        .filter_map(|output| match &output.source {
+            NarSource::Stream { nar, .. } => Some(Arc::clone(nar)),
+            _ => None,
+        })
+        .collect();
+    async move {
+        futures::future::try_join_all(nars.iter().map(|nar| nar.wait_for_download())).await?;
+        Ok(())
+    }
 }
 
 pub(super) struct Upload;
@@ -83,7 +108,7 @@ impl Step for Upload {
         compress.record(clamp_to_u32(outputs.len()), 0);
         let packed = push_outputs(job.updater, outputs, &job.abort)
             .await
-            .map_err(super::failure::classify_upload_failure)?;
+            .map_err(|e| super::failure::classify_upload_build_failure(&job.build.build_id, e))?;
         compress.record(0, packed.nar_size);
         job.executor
             .locally_built_unuploaded_derivations
@@ -1182,6 +1207,7 @@ mod tests {
                         opened_reader_count: opened_reader_count.clone(),
                     }),
                     nar_size: 3,
+                    nar_hash: gradient_worker_client::nar::sha256_nix32(b"nar"),
                     references: vec![],
                     deriver: None,
                     ca: None,

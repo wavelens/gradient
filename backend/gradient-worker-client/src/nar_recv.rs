@@ -18,6 +18,8 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 use tokio_util::task::TaskTracker;
 use tracing::{debug, warn};
 
+use crate::download_reader::DownloadStateSender;
+
 const STAGE_QUEUE_DEPTH: usize = 8;
 pub const MAX_OPEN_REQUESTS: usize = 32;
 
@@ -197,15 +199,38 @@ impl Sink {
 
 /// A presigned download takes the same staging as a pushed NAR and ends as the same payload.
 /// An unfinished download has no resume, and its partial goes with the sink.
-pub struct DownloadSink(Option<Sink>);
+pub struct DownloadSink {
+    sink: Option<Sink>,
+    state: Option<DownloadStateSender>,
+}
+
+impl From<Sink> for DownloadSink {
+    fn from(sink: Sink) -> Self {
+        Self {
+            sink: Some(sink),
+            state: None,
+        }
+    }
+}
 
 impl DownloadSink {
     pub fn memory() -> Self {
-        Self(Some(Sink::Memory(Vec::new())))
+        Sink::Memory(Vec::new()).into()
+    }
+
+    pub async fn announce_file_and_byte_counts(
+        &mut self,
+        sender: DownloadStateSender,
+    ) -> Result<()> {
+        if let Some(Sink::Disk { store, key, .. }) = &self.sink {
+            sender.send_opened_file(store.open_read(key).await?.into_std().await);
+            self.state = Some(sender);
+        }
+        Ok(())
     }
 
     pub fn len(&self) -> u64 {
-        self.0.as_ref().map_or(0, Sink::len)
+        self.sink.as_ref().map_or(0, Sink::len)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -214,14 +239,17 @@ impl DownloadSink {
 
     pub async fn append(&mut self, data: &[u8]) -> Result<()> {
         let offset = self.len();
-        match self.0.as_mut() {
-            Some(sink) => sink.append(offset, data).await,
-            None => Ok(()),
+        if let Some(sink) = &mut self.sink {
+            sink.append(offset, data).await?;
         }
+        if let Some(state) = &self.state {
+            state.send_stored_bytes(self.len());
+        }
+        Ok(())
     }
 
     pub async fn finish(mut self) -> Result<NarPayload> {
-        match self.0.take() {
+        match self.sink.take() {
             Some(sink) => {
                 tokio::runtime::Handle::current()
                     .spawn(sink.finish())
@@ -232,7 +260,7 @@ impl DownloadSink {
     }
 
     pub async fn remove_partial_file(mut self) {
-        if let Some(sink) = self.0.take() {
+        if let Some(sink) = self.sink.take() {
             sink.discard().await;
         }
     }
@@ -240,7 +268,7 @@ impl DownloadSink {
 
 impl Drop for DownloadSink {
     fn drop(&mut self) {
-        if let Some(sink) = self.0.take()
+        if let Some(sink) = self.sink.take()
             && let Ok(runtime) = tokio::runtime::Handle::try_current()
         {
             runtime.spawn(sink.discard());
@@ -600,11 +628,12 @@ impl NarReceiver {
         let store = store.clone();
         let opening = async move {
             let writer = store.open_writer(&key, "", 0, 0).await?;
-            Ok(DownloadSink(Some(Sink::Disk {
+            Ok(Sink::Disk {
                 writer: Box::new(writer),
                 store,
                 key,
-            })))
+            }
+            .into())
         };
         self.stagers.spawn(opening).await?
     }
