@@ -83,7 +83,7 @@ sequenceDiagram
         W->>S: QueryKnownDerivations { drv_paths }
         S->>W: KnownDerivations { known }
     end
-    loop every 500 derivations, 1 MiB or 5 s of derivations with reported or known inputs
+    loop every 500 derivations, 512 KiB or 5 s of derivations with reported or known inputs
         W->>S: CacheQuery { Push } + uploads (.drv files, sources)
         W->>S: JobUpdate { EvalResult { derivations } }
     end
@@ -97,7 +97,7 @@ sequenceDiagram
 - Batches upload their `.drv` files and input sources before their `EvalResult` message. Builds can start during the walk.
 - Input `.drv` files travel with the batch walking the input.
 - Walk and batch uploads run side by side. Uploads of consecutive batches overlap.
-- Batch uploads come before the `EvalResult` message for each batch. Batches go out when they reach 500 derivations or 1 MiB during traversal. A derivation can only join a batch, if each input derivation is in that batch, in an earlier batch of the job, or in `known`.
+- Batch uploads come before the `EvalResult` message for each batch. Batches go out when they reach 500 derivations or 512 KiB (default of `worker.eval.chunkBytes`) during traversal. A derivation can only join a batch, if each input derivation is in that batch, in an earlier batch of the job, or in `known`.
 - Batches also go out 5 s after their first derivation (`EVAL_RESULT_BATCH_MAX_AGE`). Builds can then start while discovery of other attributes is still active.
 - Batches that close by age arrive at least 5 seconds after the previous batch. The stream of a slow derivation can then send at most one batch every 5 seconds. That job's report queue on the server can stay short.
 - The batch still open at the end of the walk travels with the last `EvalResult` and its warnings. That message follows the walk at once.
