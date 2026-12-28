@@ -176,10 +176,17 @@ flowchart LR
     - RAM: the exponent grows from 0 at 500 MB to 0.5 at 4000 MB (`CORE_EFFECT_RAM_RANGE_MB`).
     - Build time: the exponent falls from 0 at 5 seconds to -0.35 at 120 seconds (`CORE_EFFECT_GROWTH_BUILD_TIME_RANGE_MS`).
 - **Own builds:** the last 20 rows of the pname and architecture with at least 30 % input overlap, weighted by that overlap. torch and torch-bin share no inputs and stay apart. Only rows with a worker credential trusted by the project count. The trust lookup reads only the credentials of the loaded samples. Rows written before credentials were recorded take the project of the last job dispatched for their build to their worker and the active credential that new rows of that job would record, filled once by a migration.
+- **Own build time:** Amdahl's law can replace the exponent for packages with own builds. The build time is proportional to `1 - p + p / cores`.
+    - The parallel share `p` of an own build is `(1 - 1 / used) / (1 - 1 / given)`, limited to 0 to 1. Used cores are the CPU time divided by the build time.
+    - The estimate is the mean of the own builds, weighted by input overlap and age.
+    - Only workers with [`build.metrics`](../../reference/configuration.md#workerbuild) can measure the CPU time. Own builds without a CPU time or on one core can keep the exponent.
+    - Low CPU use can come from other builds on the same worker. The parallel share then has a range from all given cores to an even share per build. The estimate is the value of the general exponent within that range.
+- **Own RAM:** The measured values count at the core counts of the own builds. RAM can grow at least with the general exponent above the largest measured core count. RAM can stay the same below the smallest measured core count.
+- **Usage phases:** CPU and RAM use of the newest own build over time. The check for overlapping peaks can scale these phases to the predicted build time on the chosen cores and to the reserved RAM.
 - **Age and outliers:** for build time and output size, the weight of an own sample also falls with `exp(-age / 14 days)`, with age counted from the newest own sample. The weights are then scaled back to the summed overlap. Age can shift weight only among own samples. From 3 own samples on, each value is clipped to 0.7 around their median in log space.
 - **Targets:** peak RAM, build time at `REFERENCE_CORE_SCORE` without concurrent builds, output NAR size and average CPU cores, all in log space. The output size comes from the row alone, as written at the completion of its job.
 - **Refresh:** `BuildHistoryRefit` can fit the regression again every 300 s on each instance.
-- **Blend:** the estimate is `(W * own + 0.1 * predicted) / (W + 0.1)`. `W` is the summed overlap of the own samples and `own` their weighted mean after age weights and clipping. `predicted` is the value of the regression. Own samples keep the core count of their run. Never-measured derivations get the predicted value alone.
+- **Blend:** the estimate is `(W * own + 0.1 * predicted) / (W + 0.1)`. `own` is the mean of the own samples at 16 cores after age weights and clipping. `W` is their summed overlap. `predicted` is the value of the regression. Never-measured derivations get the predicted value alone.
 - **RAM reserve:** `BuildEstimate::ram_mb(cores)` can give the 90th percentile at that core count. Core counts at or above an own out-of-memory kill keep at least 1.1 times its killed peak.
 - **No samples:** instances without rows give no estimate. Their builds count as `RamNeed::Unmeasured`.
 
