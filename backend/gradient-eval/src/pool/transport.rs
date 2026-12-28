@@ -246,7 +246,7 @@ pub struct EvalWorker {
     pub(super) has_failed_import_or_fetch: bool,
     pub(super) started_at: Instant,
     pub(super) idle_since: Instant,
-    thunks: Arc<LiveThunks>,
+    pub(super) thunks: Arc<LiveThunks>,
     downloads: DownloadSlot,
     last_stderr_lines: Arc<Mutex<VecDeque<String>>>,
     stderr_forward_task: JoinHandle<()>,
@@ -288,13 +288,12 @@ impl EvalWorker {
             remove_worker_credentials: true,
             request_timeout: None,
         };
-        Self::spawn(&spawn, Arc::default(), Arc::default(), None).await
+        Self::spawn(&spawn, Arc::default(), None).await
     }
 
     pub(super) async fn spawn(
         config: &SpawnConfig,
         live: Arc<Mutex<HashSet<u32>>>,
-        thunks: Arc<LiveThunks>,
         derivation_folder: Option<Arc<PendingDerivationFolder>>,
     ) -> Result<Self> {
         let exe = std::env::current_exe().context("locate current executable")?;
@@ -305,9 +304,9 @@ impl EvalWorker {
         set_child_stack_and_thp(&mut command);
 
         let mut worker = if config.remove_worker_credentials {
-            Self::from_command_in_own_process_group(command, thunks)?
+            Self::from_command_in_own_process_group(command)?
         } else {
-            Self::from_command(command, thunks)?
+            Self::from_command(command)?
         };
 
         #[cfg(target_os = "linux")]
@@ -347,12 +346,9 @@ impl EvalWorker {
         Ok(worker)
     }
 
-    fn from_command_in_own_process_group(
-        mut command: Command,
-        thunks: Arc<LiveThunks>,
-    ) -> Result<Self> {
+    fn from_command_in_own_process_group(mut command: Command) -> Result<Self> {
         command.process_group(0);
-        let mut worker = Self::from_command(command, thunks)?;
+        let mut worker = Self::from_command(command)?;
         worker.pid_guard.process_group = worker
             .child
             .id()
@@ -361,7 +357,7 @@ impl EvalWorker {
         Ok(worker)
     }
 
-    pub(super) fn from_command(mut command: Command, thunks: Arc<LiveThunks>) -> Result<Self> {
+    pub(super) fn from_command(mut command: Command) -> Result<Self> {
         command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -395,7 +391,7 @@ impl EvalWorker {
                 pid,
                 process_group: None,
             },
-            thunks,
+            thunks: Arc::default(),
             downloads,
             last_stderr_lines,
             stderr_forward_task,
@@ -1034,7 +1030,7 @@ mod tests {
     fn worker_running(script: &str) -> EvalWorker {
         let mut cmd = Command::new("sh");
         cmd.arg("-c").arg(script);
-        EvalWorker::from_command(cmd, Arc::default()).expect("spawn sh")
+        EvalWorker::from_command(cmd).expect("spawn sh")
     }
 
     fn worker_printing(tag: &str, response: &EvalResponse) -> EvalWorker {
@@ -1046,8 +1042,7 @@ mod tests {
     async fn dropping_a_fetch_also_kills_the_programs_it_started() {
         let mut cmd = Command::new("sh");
         cmd.arg("-c").arg("sleep 600 & echo $!; wait");
-        let mut worker =
-            EvalWorker::from_command_in_own_process_group(cmd, Arc::default()).expect("spawn sh");
+        let mut worker = EvalWorker::from_command_in_own_process_group(cmd).expect("spawn sh");
         let mut line = String::new();
         worker.stdout.read_line(&mut line).await.expect("read pid");
         let program = std::path::PathBuf::from(format!("/proc/{}/stat", line.trim()));
@@ -1170,7 +1165,7 @@ mod tests {
             answer.display(),
             done.display()
         ));
-        let worker = EvalWorker::from_command(cmd, Arc::default()).expect("spawn sh");
+        let worker = EvalWorker::from_command(cmd).expect("spawn sh");
         (worker, answer)
     }
 
@@ -1300,7 +1295,7 @@ mod tests {
             "head -c {request_len} >/dev/null; cat '{}'; cat >/dev/null; echo \"fatal: could not read Username for 'https://x'\" >&2",
             failure.display()
         ));
-        let worker = EvalWorker::from_command(cmd, Arc::default()).expect("spawn sh");
+        let worker = EvalWorker::from_command(cmd).expect("spawn sh");
 
         let EvalRequest::FetchInput {
             request,

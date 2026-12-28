@@ -177,7 +177,7 @@ impl WorkerPoolResolver {
         drv_reader: Arc<FsDrvReader>,
     ) -> Self {
         Self {
-            pool: Arc::clone(&self.pool),
+            pool: self.pool.new_handle_with_own_thunk_count(),
             config: self.config.clone(),
             stats: Mutex::default(),
             drv_reader: Some(drv_reader),

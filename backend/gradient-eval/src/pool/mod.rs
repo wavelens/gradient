@@ -27,7 +27,7 @@ use crate::wildcard_walk::{parse_pattern, segments_to_pattern};
 
 use self::fan_out::{
     CallRetryState, DiscoveryCall, EvalDependencyWaits, EvaluationCallDurations,
-    INITIAL_EVALUATOR_COUNT, MAX_CRASH_ATTEMPTS, PausedDuration, RunningListCall, choose_next_call,
+    MAX_CRASH_ATTEMPTS, PausedDuration, RunningListCall, choose_next_call,
     count_attributes_at_first_wildcard, crashed_listing, discovery_calls, entry_point_of,
     pooled_fan_out,
 };
@@ -40,7 +40,7 @@ pub use self::derivation_folder::{
 };
 pub use self::download::{DownloadSink, forward_nix_log};
 pub use self::driver::run_eval_driver;
-pub use self::fan_out::{CallStats, Discovery, FoundItems};
+pub use self::fan_out::{CallStats, Discovery, FoundItems, INITIAL_EVALUATOR_COUNT};
 pub use self::live_thunks::LiveThunks;
 pub use self::memory::{MemoryGuard, memory_guard_bytes, min_free_ram_guard, total_memory_bytes};
 pub use self::transport::{EvalWorker, EvalWorkerCrash};
@@ -69,11 +69,11 @@ pub struct EvalPool {
     workers: Arc<EvalWorkerPool>,
     memory_guard: MemoryGuard,
     cache_dir: String,
+    thunks: Arc<LiveThunks>,
 }
 
 impl EvalPool {
     pub fn new(config: EvalPoolConfig) -> Arc<Self> {
-        let thunks = Arc::new(LiveThunks::default());
         let workers = Arc::new(EvalWorkerPool::new(
             config.workers,
             config.max_rss,
@@ -87,7 +87,6 @@ impl EvalPool {
                 remove_worker_credentials: false,
                 request_timeout: config.request_timeout,
             },
-            thunks,
             config.drv_in_ram,
         ));
         if tokio::runtime::Handle::try_current().is_ok() {
@@ -108,6 +107,16 @@ impl EvalPool {
             workers,
             memory_guard: config.memory,
             cache_dir: config.cache_dir,
+            thunks: Arc::default(),
+        })
+    }
+
+    pub fn new_handle_with_own_thunk_count(&self) -> Arc<Self> {
+        Arc::new(Self {
+            workers: Arc::clone(&self.workers),
+            memory_guard: self.memory_guard,
+            cache_dir: self.cache_dir.clone(),
+            thunks: Arc::default(),
         })
     }
 
@@ -120,7 +129,7 @@ impl EvalPool {
     }
 
     pub fn live_thunks(&self) -> Arc<LiveThunks> {
-        self.workers.live_thunks()
+        Arc::clone(&self.thunks)
     }
 
     pub async fn release(&self) {
@@ -227,7 +236,10 @@ impl EvalPool {
         let mut retry_state = CallRetryState::default();
         let mut paused_duration = PausedDuration::default();
         loop {
-            let mut worker = self.workers.acquire_with_retries(None).await?;
+            let mut worker = self
+                .workers
+                .acquire_with_retries(&self.thunks, None)
+                .await?;
             match worker
                 .plan(eval_target.clone(), wildcards.clone(), dependencies)
                 .await
@@ -435,7 +447,7 @@ impl EvalPool {
         loop {
             let worker = self
                 .workers
-                .acquire_with_retries(Some((inputs.eval_target, call.pattern())))
+                .acquire_with_retries(&self.thunks, Some((inputs.eval_target, call.pattern())))
                 .await?;
             let failure = match self.list_once(worker, inputs, call.clone()).await {
                 Ok((listing, stats)) => {
@@ -536,9 +548,7 @@ impl EvalPool {
                 }
                 let stats = listing.stats.take();
                 if let Some(delta) = stats {
-                    self.workers
-                        .live_thunks()
-                        .commit(worker.spawned_pid(), delta.nr_thunks);
+                    self.thunks.commit(worker.spawned_pid(), delta.nr_thunks);
                 }
                 let attrs = listing
                     .items
@@ -559,7 +569,7 @@ impl EvalPool {
                 ))
             }
             Err(e) => {
-                self.workers.live_thunks().forget(worker.spawned_pid());
+                self.thunks.forget(worker.spawned_pid());
                 worker.mark_dead();
                 Err(e)
             }
@@ -572,7 +582,10 @@ impl EvalPool {
         updated_inputs: Vec<String>,
         dependencies: &dyn EvalDependencies,
     ) -> Result<String> {
-        let mut worker = self.workers.acquire_with_retries(None).await?;
+        let mut worker = self
+            .workers
+            .acquire_with_retries(&self.thunks, None)
+            .await?;
         let computed = worker
             .compute_flake_lock(eval_target.clone(), updated_inputs, dependencies)
             .await;
@@ -583,7 +596,10 @@ impl EvalPool {
     }
 
     pub async fn fingerprint(&self, eval_target: &FlakeEvalTarget) -> Result<Option<String>> {
-        let mut worker = self.workers.acquire_with_retries(None).await?;
+        let mut worker = self
+            .workers
+            .acquire_with_retries(&self.thunks, None)
+            .await?;
         match worker.fingerprint(eval_target.clone()).await {
             Ok(v) => Ok(v),
             Err(e) => {
@@ -853,7 +869,7 @@ mod tests {
             .await
             .expect("list");
 
-            let worker = pool.workers.acquire_with_retries(None).await;
+            let worker = pool.workers.acquire_with_retries(&pool.thunks, None).await;
             let worker = worker.expect("acquire");
             assert!(worker.is_flake_loaded(&target));
             assert_eq!(worker.has_evaluated_attribute(&target), evaluated);
@@ -1103,6 +1119,49 @@ mod tests {
             charged,
             vec![("hydraJobs.a", 600, 60), ("hydraJobs.b", 300, 30)]
         );
+    }
+
+    #[tokio::test]
+    async fn every_pool_handle_counts_only_the_thunks_of_its_own_calls() {
+        let listed_with_ticks = |running, finished: Option<u64>| {
+            let delta = |nr_thunks| crate::stats::StatsDelta {
+                nr_thunks,
+                ..Default::default()
+            };
+            [
+                EvalResponse::Stats {
+                    delta: delta(running),
+                },
+                EvalResponse::ListOk {
+                    items: vec![],
+                    deferred: vec![],
+                    warnings: vec![],
+                    errors: vec![],
+                    stats: finished.map(delta),
+                },
+            ]
+        };
+        let first = pool(1);
+        let second = first.new_handle_with_own_thunk_count();
+        first.workers.push_for_test(replying_worker_sequence(
+            &[listed_with_ticks(2, Some(3)), listed_with_ticks(40, None)].concat(),
+            "own-thunk-count",
+        ));
+
+        for handle in [&first, &second] {
+            handle
+                .list_attrs(
+                    &placeholder_repo_eval_target(),
+                    vec!["hydraJobs.a".into()],
+                    &RefuseDependencies("the test"),
+                    &|_| {},
+                )
+                .await
+                .unwrap();
+        }
+
+        assert_eq!(first.live_thunks().total(), 3);
+        assert_eq!(second.live_thunks().total(), 40);
     }
 
     #[tokio::test]

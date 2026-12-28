@@ -55,18 +55,11 @@ pub(super) struct EvalWorkerPool {
     measured_evaluators: Mutex<Vec<EvaluatorProcessMemory>>,
     memory_wait_warning_logged: AtomicBool,
     in_use: Arc<AtomicUsize>,
-    thunks: Arc<LiveThunks>,
     new_evaluator_folder: Option<Mutex<Weak<PendingDerivationFolder>>>,
 }
 
 impl EvalWorkerPool {
-    pub(super) fn new(
-        workers: usize,
-        max_rss: u64,
-        spawn: SpawnConfig,
-        thunks: Arc<LiveThunks>,
-        drv_in_ram: bool,
-    ) -> Self {
+    pub(super) fn new(workers: usize, max_rss: u64, spawn: SpawnConfig, drv_in_ram: bool) -> Self {
         let max = workers.max(1);
         Self {
             idle: Arc::new(Mutex::new(Vec::new())),
@@ -80,17 +73,12 @@ impl EvalWorkerPool {
             measured_evaluators: Mutex::default(),
             memory_wait_warning_logged: AtomicBool::new(false),
             in_use: Arc::new(AtomicUsize::new(0)),
-            thunks,
             new_evaluator_folder: drv_in_ram.then(Mutex::default),
         }
     }
 
     pub(super) fn max(&self) -> usize {
         self.max
-    }
-
-    pub(super) fn live_thunks(&self) -> Arc<LiveThunks> {
-        Arc::clone(&self.thunks)
     }
 
     pub(super) fn live_pids(&self) -> Vec<u32> {
@@ -150,21 +138,26 @@ impl EvalWorkerPool {
 
     pub(super) async fn acquire_with_retries(
         &self,
+        thunks: &Arc<LiveThunks>,
         pattern: Option<(&FlakeEvalTarget, &str)>,
     ) -> Result<PooledEvalWorker> {
+        let mut acquired = self.acquire(pattern).await;
         for pause in START_RETRY_PAUSES {
-            match self.acquire(pattern).await {
+            match &acquired {
                 Err(error) if error.is::<EvalWorkerCrash>() => {
                     warn!(
                         error = %format!("{error:#}"),
                         "A new evaluator failed to start. Trying again after a pause."
                     );
                     tokio::time::sleep(pause).await;
+                    acquired = self.acquire(pattern).await;
                 }
-                acquired => return acquired,
+                Ok(_) | Err(_) => break,
             }
         }
-        self.acquire(pattern).await
+        let mut worker = acquired?;
+        worker.thunks = Arc::clone(thunks);
+        Ok(worker)
     }
 
     async fn acquire(&self, pattern: Option<(&FlakeEvalTarget, &str)>) -> Result<PooledEvalWorker> {
@@ -200,7 +193,6 @@ impl EvalWorkerPool {
                     break EvalWorker::spawn(
                         &self.spawn,
                         Arc::clone(&self.live),
-                        Arc::clone(&self.thunks),
                         self.pending_evaluator_folder(),
                     )
                     .await
@@ -555,7 +547,7 @@ pub(super) mod tests {
     use tokio::process::Command;
 
     fn fake_worker() -> EvalWorker {
-        EvalWorker::from_command(Command::new("cat"), Arc::default()).expect("spawn cat")
+        EvalWorker::from_command(Command::new("cat")).expect("spawn cat")
     }
 
     async fn dead_worker() -> EvalWorker {
@@ -568,7 +560,7 @@ pub(super) mod tests {
     pub(in crate::pool) fn crashing_worker() -> EvalWorker {
         let mut cmd = Command::new("sh");
         cmd.arg("-c").arg("head -c 1 >/dev/null; kill -9 $$");
-        EvalWorker::from_command(cmd, Arc::default()).expect("spawn sh")
+        EvalWorker::from_command(cmd).expect("spawn sh")
     }
 
     const MIB: u64 = 1024 * 1024;
@@ -588,7 +580,6 @@ pub(super) mod tests {
                 remove_worker_credentials: false,
                 request_timeout: None,
             },
-            Arc::default(),
             true,
         )
     }
@@ -707,7 +698,7 @@ pub(super) mod tests {
     pub(in crate::pool) fn silent_worker() -> EvalWorker {
         let mut cmd = Command::new("sh");
         cmd.arg("-c").arg("cat >/dev/null");
-        EvalWorker::from_command(cmd, Arc::default()).expect("spawn sh")
+        EvalWorker::from_command(cmd).expect("spawn sh")
     }
 
     pub(in crate::pool) fn replying_worker(resp: &EvalResponse, tag: &str) -> EvalWorker {
@@ -730,7 +721,7 @@ pub(super) mod tests {
         let mut cmd = Command::new("sh");
         cmd.arg("-c")
             .arg(format!("cat '{}'; cat >/dev/null", path.display()));
-        EvalWorker::from_command(cmd, Arc::default()).expect("spawn sh")
+        EvalWorker::from_command(cmd).expect("spawn sh")
     }
 
     fn response_file(resps: &[EvalResponse], tag: &str) -> PathBuf {
@@ -1267,7 +1258,7 @@ pub(super) mod tests {
             "x=$(head -c 64000000 /dev/zero | tr '\\0' a); x=; cat '{}'; cat >/dev/null",
             answer.display()
         ));
-        let worker = EvalWorker::from_command(cmd, Arc::default()).unwrap();
+        let worker = EvalWorker::from_command(cmd).unwrap();
         pool.workers.push_for_test(worker);
 
         pool.list_attrs(
@@ -1310,7 +1301,7 @@ pub(super) mod tests {
         let pool = Arc::new(pool(2));
         let mut ignores_shutdown = Command::new("sleep");
         ignores_shutdown.arg("30");
-        let mut idle = EvalWorker::from_command(ignores_shutdown, Arc::default()).unwrap();
+        let mut idle = EvalWorker::from_command(ignores_shutdown).unwrap();
         lock(&pool.live).insert(idle.spawned_pid());
         idle.pid_guard.live = Some(Arc::clone(&pool.live));
         pool.push_for_test(idle);
@@ -1472,6 +1463,7 @@ pub(super) mod tests {
             workers: Arc::new(pool(workers)),
             memory_guard,
             cache_dir: String::new(),
+            thunks: Arc::default(),
         })
     }
 
@@ -1577,7 +1569,7 @@ pub(super) mod tests {
                 waited.display(),
                 answer.display()
             ));
-            let mut worker = EvalWorker::from_command(cmd, Arc::default()).expect("spawn sh");
+            let mut worker = EvalWorker::from_command(cmd).expect("spawn sh");
             worker.pid_guard.live = Some(Arc::default());
             pool.workers.push_for_test(worker);
         }
@@ -1625,7 +1617,7 @@ pub(super) mod tests {
                     used.display(),
                     answer.display()
                 ));
-                let mut worker = EvalWorker::from_command(cmd, Arc::default()).expect("spawn sh");
+                let mut worker = EvalWorker::from_command(cmd).expect("spawn sh");
                 worker.pid_guard.live = Some(Arc::default());
                 pool.workers.push_for_test(worker);
             }
@@ -1650,7 +1642,7 @@ pub(super) mod tests {
             "head -c 4 >/dev/null; dd bs=65536 count=1 2>/dev/null | grep -aq small || kill -9 $$; cat '{}'; cat >/dev/null",
             small.display()
         ));
-        let mut worker = EvalWorker::from_command(cmd, Arc::default()).expect("spawn sh");
+        let mut worker = EvalWorker::from_command(cmd).expect("spawn sh");
         worker.pid_guard.live = Some(Arc::default());
         worker
     }
@@ -1714,7 +1706,7 @@ pub(super) mod tests {
             "sleep 1; cat '{}'; head -c {request_bytes} >/dev/null; head -c 1 >/dev/null; kill -9 $$",
             response_file(&[first_answer], "returned").display()
         ));
-        let mut killed_later = EvalWorker::from_command(cmd, Arc::default()).expect("spawn sh");
+        let mut killed_later = EvalWorker::from_command(cmd).expect("spawn sh");
         killed_later.pid_guard.live = Some(Arc::default());
         killed_later.record_loaded_patterns(&target, ["hydraJobs.*".to_owned()]);
         pool.workers.push_for_test(killed_later);
@@ -1772,7 +1764,7 @@ pub(super) mod tests {
         for _ in 0..4 {
             let mut cmd = Command::new("sh");
             cmd.arg("-c").arg(format!("cat >>'{}'", requests.display()));
-            let worker = EvalWorker::from_command(cmd, Arc::default()).expect("spawn sh");
+            let worker = EvalWorker::from_command(cmd).expect("spawn sh");
             pool.workers.push_for_test(worker);
         }
         let attributes = (0..40).map(|i| format!("hydraJobs.a{i}")).collect();

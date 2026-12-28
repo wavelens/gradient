@@ -38,7 +38,7 @@ const MEMORY_GUARD_RETRY_PAUSES: [Duration; 5] = [
 
 const MAX_BATCH: usize = 64;
 
-pub(super) const INITIAL_EVALUATOR_COUNT: usize = 4;
+pub const INITIAL_EVALUATOR_COUNT: usize = 4;
 
 const LONG_ATTRIBUTE_EVALUATION: Duration = Duration::from_millis(1500);
 

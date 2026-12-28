@@ -40,7 +40,6 @@ pub async fn run_eval_driver(
             request_timeout: None,
         },
         live,
-        Arc::default(),
         None,
     )
     .await
