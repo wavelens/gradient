@@ -6,7 +6,6 @@
 
 use anyhow::{Context, Result, bail};
 use gradient_types::ids::{CacheId, ProjectId};
-use gradient_wire::constants::NAR_ZSTD_LEVEL;
 use rkyv::rancor::Error as RkyvError;
 use rkyv::{Archive, Deserialize, Serialize};
 use std::collections::btree_map::Entry;
@@ -24,6 +23,8 @@ pub const ATTR_FAILED: u8 = 5;
 pub const SEGMENT_MAX_BYTES: usize = 8 * 1024 * 1024;
 
 const SEGMENT_FORMAT: u8 = 1;
+
+const SEGMENT_ZSTD_LEVEL: i32 = 3;
 
 const DECOMPRESSED_MAX_BYTES: usize = 16 * SEGMENT_MAX_BYTES;
 
@@ -130,7 +131,7 @@ fn archive(rows: &[EvalCacheRow]) -> Result<rkyv::util::AlignedVec> {
 
 fn compress(archive: &[u8]) -> Result<Vec<u8>> {
     let compressed =
-        zstd::bulk::compress(archive, NAR_ZSTD_LEVEL).context("compress eval cache segment")?;
+        zstd::bulk::compress(archive, SEGMENT_ZSTD_LEVEL).context("compress eval cache segment")?;
 
     let mut bytes = Vec::with_capacity(compressed.len() + 1);
     bytes.push(SEGMENT_FORMAT);
