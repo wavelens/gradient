@@ -677,6 +677,11 @@ impl MessageLoopState {
             } => {
                 self.jobs.set_job_log_paused(&job_id, hold_logs_back);
             }
+            ServerMessage::EvalResultAcknowledged { job_id } => {
+                if !self.jobs.registry.lock().acknowledge_result(&job_id) {
+                    debug!(%job_id, "the acknowledged eval result belongs to no running job");
+                }
+            }
             ServerMessage::StopJobAtPhaseEnd { job_id } => {
                 let registry = self.jobs.registry.lock();
                 if !registry.stop_at_phase_end(&job_id) {
@@ -1065,6 +1070,11 @@ impl MessageLoopState {
             cluster,
             !uncommitted_input_paths.is_empty(),
         );
+        if let Job::Flake(flake) = &job {
+            registered
+                .assignment_id
+                .set_max_unacknowledged_eval_results(flake.max_unacknowledged_eval_results);
+        }
         let early_inputs = registered
             .committed_inputs
             .map(|committed| EarlyBuildInputs {
@@ -1983,6 +1993,62 @@ mod tests {
             Vec::<String>::new()
         );
         assert!(!state.jobs.registry.lock().runs("build:b1"));
+    }
+
+    #[tokio::test]
+    async fn evaluation_job_waits_for_acknowledgements_at_limit() {
+        use gradient_wire::types::{FlakeJob, FlakeSource};
+
+        let (mut state, _server, _slot_counts, _gcroots) =
+            start_fake_protocol_server_connect_worker_and_make_message_loop_state(
+                &[],
+                *PROTO_VERSIONS.end(),
+            )
+            .await;
+        state
+            .jobs
+            .start_session(state.writer.clone())
+            .await
+            .unwrap();
+        state
+            .route(ServerMessage::AssignJob {
+                job_id: "eval:e1".to_owned(),
+                assignment_id: "dispatch-1".to_owned(),
+                job: Job::Flake(Box::new(FlakeJob {
+                    steps: vec![],
+                    source: FlakeSource::Cached {
+                        store_path: "/nix/store/qgzxagd5bql1iqx0w8qzljwdlb06sn6n-source".to_owned(),
+                        commit: None,
+                    },
+                    wildcards: vec![],
+                    timeout_secs: None,
+                    input_overrides: vec![],
+                    input_update: None,
+                    flake_dir: None,
+                    run_overrides: None,
+                    nix_evaluation_fetch_url_access: Default::default(),
+                    nix_channels: None,
+                    hide_other_evaluations: false,
+                    max_unacknowledged_eval_results: Some(1),
+                })),
+                cluster: None,
+                ssh_key: None,
+                ssh_host_keys: Vec::new(),
+                https_git_credentials: Vec::new(),
+                uncommitted_input_paths: Vec::new(),
+                git_credential_scope: None,
+            })
+            .await
+            .unwrap();
+        let assignment = state.jobs.registry.lock().running["eval:e1"]
+            .assignment_id
+            .clone();
+
+        assignment
+            .wait_for_eval_result_slot(&state.jobs.writer)
+            .await;
+        let mut next = std::pin::pin!(assignment.wait_for_eval_result_slot(&state.jobs.writer));
+        assert!(futures::poll!(next.as_mut()).is_pending());
     }
 
     #[tokio::test]

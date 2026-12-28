@@ -439,6 +439,7 @@ mod tests {
             nix_evaluation_fetch_url_access: Default::default(),
             nix_channels: None,
             hide_other_evaluations: false,
+            max_unacknowledged_eval_results: None,
         }))
     }
 

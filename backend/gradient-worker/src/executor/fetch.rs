@@ -1113,6 +1113,7 @@ mod tests {
             nix_evaluation_fetch_url_access: Default::default(),
             nix_channels: None,
             hide_other_evaluations: false,
+            max_unacknowledged_eval_results: None,
         }
     }
 
@@ -1153,6 +1154,7 @@ mod tests {
             nix_evaluation_fetch_url_access: Default::default(),
             nix_channels: None,
             hide_other_evaluations: false,
+            max_unacknowledged_eval_results: None,
         };
         let credentials = crate::proto::credentials::JobCredentials::default();
         let mut reporter = RecordingJobReporter::new();

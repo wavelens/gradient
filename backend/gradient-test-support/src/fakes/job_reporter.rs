@@ -90,6 +90,7 @@ pub struct RecordingJobReporter {
     pub input_progress: Vec<(u64, Option<u64>)>,
     pub push_drv_files: bool,
     pub eval_result_batch_byte_limit: Option<usize>,
+    pub eval_report_semaphore: Option<Arc<tokio::sync::Semaphore>>,
 }
 
 impl RecordingJobReporter {
@@ -334,6 +335,9 @@ impl JobReporter for RecordingJobReporter {
         warnings: Vec<String>,
         errors: Vec<String>,
     ) -> Result<()> {
+        if let Some(permits) = &self.eval_report_semaphore {
+            permits.acquire().await?.forget();
+        }
         self.record(ReportedEvent::EvalResult {
             derivations,
             warnings,

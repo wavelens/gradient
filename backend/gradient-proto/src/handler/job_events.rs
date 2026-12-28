@@ -299,7 +299,15 @@ impl JobEvents {
     }
 
     pub(super) async fn push(&self, event: JobEvent) {
-        self.send(event, None, None).await;
+        self.send(event, Some(&self.report_limit), None, None).await;
+    }
+
+    pub(super) async fn push_report_without_slot(
+        &self,
+        event: JobEvent,
+        applied: oneshot::Sender<()>,
+    ) {
+        self.send(event, None, Some(applied), None).await;
     }
 
     pub(super) async fn push_final_report(
@@ -307,7 +315,13 @@ impl JobEvents {
         event: JobEvent,
         logs_flushed: oneshot::Receiver<()>,
     ) {
-        self.send(event, None, Some(logs_flushed)).await;
+        self.send(
+            event,
+            Some(&self.final_report_limit),
+            None,
+            Some(logs_flushed),
+        )
+        .await;
     }
 
     pub(super) async fn queue_finished_shard_report_as_unapplied(
@@ -350,13 +364,15 @@ impl JobEvents {
 
     pub(super) async fn push_awaited(&self, event: JobEvent) -> oneshot::Receiver<()> {
         let (applied, done) = oneshot::channel();
-        self.send(event, Some(applied), None).await;
+        self.send(event, Some(&self.report_limit), Some(applied), None)
+            .await;
         done
     }
 
     async fn send(
         &self,
         event: JobEvent,
+        slots: Option<&Arc<Semaphore>>,
         applied: Option<oneshot::Sender<()>>,
         logs_flushed: Option<oneshot::Receiver<()>>,
     ) {
@@ -367,29 +383,23 @@ impl JobEvents {
             );
             return;
         };
-        let limit = match logs_flushed {
-            Some(_) => &self.final_report_limit,
-            None => &self.report_limit,
-        };
-        let permit = tokio::select! {
-            biased;
-            () = tx.closed() => {
-                error!(
-                    job_id = event.job_id(),
-                    "job event lane closed; report dropped"
-                );
-                return;
+        let acquire_slot = async {
+            match slots {
+                Some(slots) => Arc::clone(slots).acquire_owned().await.map(Some),
+                None => Ok(None),
             }
-            acquired = Arc::clone(limit).acquire_owned() => match acquired {
-                Ok(permit) => permit,
-                Err(_) => {
-                    error!(
-                        job_id = event.job_id(),
-                        "job event lane closed; report dropped"
-                    );
-                    return;
-                }
-            },
+        };
+        let slot = tokio::select! {
+            biased;
+            () = tx.closed() => None,
+            acquired = acquire_slot => acquired.ok(),
+        };
+        let Some(slot) = slot else {
+            error!(
+                job_id = event.job_id(),
+                "job event lane closed; report dropped"
+            );
+            return;
         };
         let guard = UnappliedReportGuard::new(&self.unapplied_report_count_tx);
         let report = QueuedJobReport {
@@ -397,7 +407,7 @@ impl JobEvents {
             job_event: event,
             applied_senders: applied.into_iter().collect(),
             unapplied_report_guards: vec![guard],
-            capacity_permits: vec![permit],
+            capacity_permits: slot.into_iter().collect(),
             combined_report_count: 1,
             wait_for_log_and_permit: logs_flushed.map(|logs_flushed| {
                 let report_apply_limit = Arc::clone(&self.report_apply_limit);

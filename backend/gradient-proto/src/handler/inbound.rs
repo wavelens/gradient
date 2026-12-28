@@ -16,7 +16,7 @@ use gradient_types::{
     BuildProgress, BuildProgressPhase, EvaluationProgress, StorePath, StorePathMapper,
 };
 use ractor::ActorRef;
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, oneshot};
 use tokio::task::JoinHandle;
 use tracing::{debug, info, trace, warn};
 
@@ -27,8 +27,8 @@ use gradient_scheduler::jobs::{Assignment, PendingJob, Reattached};
 use gradient_scheduler::reclaim::JobWaitingForNodes;
 use gradient_scheduler::{ReportedTimeline, Scheduler};
 use gradient_wire::messages::{
-    BuildFailureKind, CACHE_QUERY_BUDGET, ClientMessage, ClusterMembership, JobUpdateKind,
-    RunningAssignment, ServerMessage,
+    BuildFailureKind, CACHE_QUERY_BUDGET, ClientMessage, ClusterMembership,
+    EVAL_RESULT_ACKNOWLEDGED_SINCE, JobUpdateKind, RunningAssignment, ServerMessage,
 };
 use gradient_wire::types::{
     BuildProgressPhase as WireBuildProgressPhase, EvalProgress as WireEvalProgress,
@@ -563,6 +563,7 @@ impl<'a> InboundContext<'a> {
 
     pub async fn handle(&mut self, msg: ClientMessage, uploads: &mut UploadSession) -> bool {
         trace!(variant = msg.variant_name(), "received client message");
+        let eval_result_ack = self.eval_result_ack_sender(&msg);
         let Some((msg, mapper)) = self.admit(msg).await else {
             return true;
         };
@@ -690,7 +691,7 @@ impl<'a> InboundContext<'a> {
                         .count_eval_result(self.peer_id, &job_id, dispatch)
                         .await;
                 }
-                self.on_job_update(job_id, update).await;
+                self.on_job_update(job_id, update, eval_result_ack).await;
                 true
             }
             ClientMessage::BuildProgress {
@@ -1317,7 +1318,37 @@ impl<'a> InboundContext<'a> {
             .await;
     }
 
-    async fn on_job_update(&self, job_id: String, update: JobUpdateKind) {
+    /// Callers acknowledge the evaluation result by using or dropping the returned sender.
+    fn eval_result_ack_sender(&self, msg: &ClientMessage) -> Option<oneshot::Sender<()>> {
+        let ClientMessage::JobUpdate {
+            job_id,
+            update: JobUpdateKind::EvalResult { .. },
+            ..
+        } = msg
+        else {
+            return None;
+        };
+        if self.writer.version() < EVAL_RESULT_ACKNOWLEDGED_SINCE {
+            return None;
+        }
+        let acknowledged = ServerMessage::EvalResultAcknowledged {
+            job_id: job_id.clone(),
+        };
+        let writer = self.writer.clone();
+        let (ack_sender, saved_or_refused) = oneshot::channel();
+        self.handles.db.shutdown.spawn(async move {
+            let _ = saved_or_refused.await;
+            while writer.send_msg(&acknowledged).await == Err(SendError::Stalled) {}
+        });
+        Some(ack_sender)
+    }
+
+    async fn on_job_update(
+        &self,
+        job_id: String,
+        update: JobUpdateKind,
+        eval_result_ack: Option<oneshot::Sender<()>>,
+    ) {
         let started_build_log = match update {
             JobUpdateKind::Building { .. } => self.log_target(&job_id),
             _ => None,
@@ -1326,6 +1357,10 @@ impl<'a> InboundContext<'a> {
         if let Some(target) = started_build_log {
             let applied = self.job_events.push_awaited(event).await;
             self.logs.after(target, applied);
+        } else if let Some(ack_sender) = eval_result_ack {
+            self.job_events
+                .push_report_without_slot(event, ack_sender)
+                .await;
         } else {
             self.job_events.push(event).await;
         }
@@ -2793,6 +2828,7 @@ pub(in crate::handler) mod fixture {
                 nix_evaluation_fetch_url_access: Default::default(),
                 nix_channels: None,
                 hide_other_evaluations: false,
+                max_unacknowledged_eval_results: None,
             },
             shared_direct_input_store_paths_with_probe_words_and_nar_sizes: Default::default(),
             queued_at: gradient_types::now(),
@@ -2966,6 +3002,36 @@ pub(in crate::handler) mod fixture {
                 worker_store_path_bloom_filter_chunk_collector: Default::default(),
             };
             (session, sent, admitted)
+        }
+
+        pub(in crate::handler) async fn register_test_worker_with_job(&self) -> String {
+            use gradient_pool::ProjectAccess;
+            use std::collections::HashSet;
+
+            let running = self.active.pending();
+            let assignment_id = running[0].assignment_id.to_string();
+            let project = running[0].job.project_id();
+            let (port, _signals) = tokio::sync::mpsc::unbounded_channel();
+            self.scheduler
+                .reattach_worker(
+                    "w1",
+                    gradient_wire::types::GradientCapabilities {
+                        eval: true,
+                        ..Default::default()
+                    },
+                    ProjectAccess::OnlyListedProjects(HashSet::from([project])),
+                    Arc::new(port),
+                    running,
+                    gradient_scheduler::ConnectionFacts {
+                        reclaims_jobs: true,
+                        protocol_version: *gradient_wire::PROTO_VERSIONS.end(),
+                        ..Default::default()
+                    },
+                    tokio::sync::mpsc::unbounded_channel().0,
+                )
+                .await
+                .expect("the worker registers");
+            assignment_id
         }
 
         pub(in crate::handler) fn split(&mut self) -> (InboundContext<'_>, &mut UploadSession) {
@@ -3643,6 +3709,124 @@ mod assignment_response_tests {
             decode(sent.try_recv().expect("a refusal")),
             ServerMessage::Error { code: 400, .. }
         ));
+    }
+
+    fn evaluation_result_message(assignment_id: &str, drv_path: Option<&str>) -> ClientMessage {
+        let derivations = drv_path
+            .map(|drv_path| gradient_wire::types::DiscoveredDerivation {
+                attr: "a".into(),
+                drv_path: drv_path.into(),
+                ..Default::default()
+            })
+            .into_iter()
+            .collect();
+        ClientMessage::JobUpdate {
+            job_id: super::fixture::JOB.into(),
+            assignment_id: assignment_id.to_owned(),
+            update: JobUpdateKind::EvalResult {
+                derivations,
+                warnings: vec![],
+                errors: vec![],
+            },
+        }
+    }
+
+    #[derive(Clone)]
+    struct WaitingReportSaver(Arc<Semaphore>);
+
+    impl crate::handler::job_events::ApplyJobEvent for WaitingReportSaver {
+        async fn apply(&self, _event: JobEvent) {
+            self.0.acquire().await.expect("never closed").forget();
+        }
+    }
+
+    async fn wait_for_server_message(
+        sent: &mut tokio::sync::mpsc::Receiver<bytes::Bytes>,
+    ) -> ServerMessage {
+        let bytes = tokio::time::timeout(Duration::from_secs(5), sent.recv())
+            .await
+            .expect("the server answers")
+            .expect("the session is open");
+        super::fixture::decode(bytes)
+    }
+
+    #[tokio::test]
+    async fn store_results_while_save_blocked() {
+        use super::fixture::{JOB, TestSession};
+
+        let state = test_state(empty_db());
+        let (mut session, mut sent, _admitted) = TestSession::new(&state).await;
+        let assignment_id = session.register_test_worker_with_job().await;
+        let saves = Arc::new(Semaphore::new(0));
+        session.job_events = JobEvents::spawn(
+            &state.shutdown,
+            "w1",
+            WaitingReportSaver(Arc::clone(&saves)),
+        );
+        let (mut ctx, uploads) = session.split();
+
+        for received in 1..=gradient_wire::EVAL_RESULT_WINDOW {
+            let handled = ctx.handle(evaluation_result_message(&assignment_id, None), uploads);
+            assert!(
+                tokio::time::timeout(Duration::from_secs(5), handled)
+                    .await
+                    .unwrap_or_else(|_| panic!("result {received} waits for the save"))
+            );
+        }
+        assert!(sent.try_recv().is_err(), "nothing is saved yet");
+
+        saves.add_permits(Semaphore::MAX_PERMITS);
+        for _ in 0..gradient_wire::EVAL_RESULT_WINDOW {
+            assert_eq!(
+                wait_for_server_message(&mut sent).await,
+                ServerMessage::EvalResultAcknowledged { job_id: JOB.into() }
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn acknowledges_refused_and_stale_results() {
+        use super::fixture::{JOB, TestSession};
+
+        let state = test_state(empty_db());
+        let (mut session, mut sent, _admitted) = TestSession::new(&state).await;
+        let assignment_id = session.register_test_worker_with_job().await;
+        let never_saved = WaitingReportSaver(Arc::new(Semaphore::new(0)));
+        session.job_events = JobEvents::spawn(&state.shutdown, "w1", never_saved);
+        let (mut ctx, uploads) = session.split();
+        let acknowledged = ServerMessage::EvalResultAcknowledged { job_id: JOB.into() };
+
+        let of_old_assignment =
+            evaluation_result_message(&DispatchedJobId::now_v7().to_string(), None);
+        assert!(ctx.handle(of_old_assignment, uploads).await);
+        assert_eq!(wait_for_server_message(&mut sent).await, acknowledged);
+
+        let malformed = evaluation_result_message(&assignment_id, Some("abc-a.drv"));
+        assert!(ctx.handle(malformed, uploads).await);
+        assert!(matches!(
+            wait_for_server_message(&mut sent).await,
+            ServerMessage::Error { code: 400, .. }
+        ));
+        assert_eq!(wait_for_server_message(&mut sent).await, acknowledged);
+    }
+
+    #[tokio::test]
+    async fn server_sends_no_acknowledgement_to_older_worker() {
+        use super::fixture::TestSession;
+        use crate::handler::session_actor::tests::capped_protocol_pair;
+
+        let state = test_state(empty_db());
+        let (mut session, _sent, _admitted) = TestSession::new(&state).await;
+        let (socket, _client) =
+            capped_protocol_pair(gradient_wire::EVAL_RESULT_ACKNOWLEDGED_SINCE - 1).await;
+        let (_reader, writer, _) = socket.split(Duration::from_secs(5), None, &state.shutdown);
+        session.writer = writer;
+        let (ctx, _uploads) = session.split();
+
+        assert!(
+            ctx.eval_result_ack_sender(&evaluation_result_message("a1", None))
+                .is_none()
+        );
     }
 
     #[tokio::test]

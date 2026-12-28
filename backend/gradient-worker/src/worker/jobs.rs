@@ -66,7 +66,7 @@ pub(super) struct ActiveJob {
 }
 
 pub(super) struct JobRegistry {
-    running: HashMap<String, ActiveJob>,
+    pub(super) running: HashMap<String, ActiveJob>,
     channel_jobs: HashMap<u64, String>,
     done_tx: mpsc::UnboundedSender<JobDone>,
 }
@@ -212,6 +212,16 @@ impl JobRegistry {
                 true
             }
             _ => false,
+        }
+    }
+
+    pub(super) fn acknowledge_result(&self, job_id: &str) -> bool {
+        match self.running.get(job_id) {
+            Some(job) => {
+                job.assignment_id.acknowledge_result();
+                true
+            }
+            None => false,
         }
     }
 
@@ -1166,6 +1176,38 @@ mod tests {
             }],
             "the report may have died in the socket"
         );
+    }
+
+    #[tokio::test]
+    async fn ack_only_for_running_job() {
+        let (jobs, _base) = worker_jobs();
+        let registered = jobs.register_waiting("eval:1", "as1");
+        let session = gradient_worker_client::testing::mock_session().await;
+        jobs.start_session(session.writer.clone()).await.unwrap();
+        registered
+            .assignment_id
+            .set_max_unacknowledged_eval_results(Some(gradient_wire::EVAL_RESULT_WINDOW));
+        for _ in 0..gradient_wire::EVAL_RESULT_WINDOW {
+            registered
+                .assignment_id
+                .wait_for_eval_result_slot(&jobs.writer)
+                .await;
+        }
+        let mut next = std::pin::pin!(
+            registered
+                .assignment_id
+                .wait_for_eval_result_slot(&jobs.writer)
+        );
+
+        assert!(
+            !jobs
+                .registry
+                .lock()
+                .acknowledge_result("eval:of-an-ended-job")
+        );
+        assert!(futures::poll!(next.as_mut()).is_pending());
+        assert!(jobs.registry.lock().acknowledge_result("eval:1"));
+        assert!(futures::poll!(next.as_mut()).is_ready());
     }
 
     #[tokio::test]

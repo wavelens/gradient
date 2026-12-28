@@ -79,6 +79,8 @@ pub const JOB_PROXY_WORKERS_TOTALS_SINCE: u16 = 79;
 
 pub const PAUSE_JOB_LOG_SINCE: u16 = 80;
 
+pub const EVAL_RESULT_ACKNOWLEDGED_SINCE: u16 = 81;
+
 pub const MAX_PROTO_BATCH_BYTES: usize = 4 * 1024 * 1024;
 
 pub const MAX_NAR_SIZE_IN_MULTI_NAR: u64 = 1024 * 1024;
@@ -123,6 +125,9 @@ pub const CACHE_QUERY_TIMEOUT: std::time::Duration = std::time::Duration::from_s
 pub const CACHE_QUERY_MAX_PATHS: usize = 1_000;
 
 pub const CACHE_QUERY_WINDOW: usize = 4;
+
+/// The maximum number of evaluation results per job that a worker can send without an acknowledgement from the server.
+pub const EVAL_RESULT_WINDOW: u32 = 128;
 
 // The server must give up and reply `CacheError` while the worker is still listening. A slow query
 // would otherwise read as a silent miss.

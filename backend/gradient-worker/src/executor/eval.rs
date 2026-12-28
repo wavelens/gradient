@@ -20,7 +20,7 @@ use crate::nix::wildcard_walk;
 use crate::worker_pool::WorkerPoolResolver;
 use anyhow::{Context, Result};
 use futures::future::{BoxFuture, FutureExt as _};
-use futures::stream::{FuturesOrdered, FuturesUnordered, StreamExt as _, TryStreamExt as _};
+use futures::stream::{FuturesOrdered, FuturesUnordered, StreamExt as _};
 use gradient_derivation::parse_drv;
 use gradient_eval::pool::{EvalPoolConfig, MemoryGuard};
 use gradient_sources::{
@@ -496,12 +496,21 @@ async fn publish(reporter: &dyn JobReporter, mut flushes: mpsc::Receiver<Flush>)
     let mut pushed = HashSet::new();
     let mut pushes = FuturesOrdered::new();
     let mut concurrent_source_uploads = FuturesUnordered::new();
+    let mut uploaded_flushes = VecDeque::new();
+    let mut current_report = FuturesUnordered::new();
+    let mut walk_running = true;
     loop {
+        if current_report.is_empty()
+            && let Some(flush) = uploaded_flushes.pop_front()
+        {
+            current_report.push(report(reporter, flush));
+        }
         tokio::select! {
             biased;
             Some(uploaded) = concurrent_source_uploads.next(), if !concurrent_source_uploads.is_empty() => uploaded?,
-            Some(cached) = pushes.next(), if !pushes.is_empty() => report(reporter, cached?).await?,
-            flush = flushes.recv() => match flush {
+            Some(reported) = current_report.next(), if !current_report.is_empty() => reported?,
+            Some(uploaded) = pushes.next(), if !pushes.is_empty() => uploaded_flushes.push_back(uploaded?),
+            flush = flushes.recv(), if walk_running && uploaded_flushes.is_empty() => match flush {
                 Some(mut flush) => {
                     let fresh = fresh_paths(&mut pushed, std::mem::take(&mut flush.paths));
                     let concurrent =
@@ -515,19 +524,11 @@ async fn publish(reporter: &dyn JobReporter, mut flushes: mpsc::Receiver<Flush>)
                         Ok::<_, anyhow::Error>(flush)
                     });
                 }
-                None => break,
+                None => walk_running = false,
             },
+            else => return Ok(()),
         }
     }
-    let reports = async {
-        while let Some(cached) = pushes.next().await {
-            report(reporter, cached?).await?;
-        }
-        Ok(())
-    };
-    tokio::try_join!(reports, concurrent_source_uploads.try_collect::<()>())?;
-
-    Ok(())
 }
 
 fn fresh_paths(
@@ -1660,6 +1661,7 @@ mod tests {
             nix_evaluation_fetch_url_access: Default::default(),
             nix_channels: None,
             hide_other_evaluations: false,
+            max_unacknowledged_eval_results: None,
         }
     }
 
@@ -2084,6 +2086,56 @@ mod tests {
             ]
         );
         assert_eq!(p2, &[("b.drv".to_owned(), Some(120))]);
+    }
+
+    #[tokio::test]
+    async fn source_files_upload_while_report_waits_for_server() {
+        let held_reports = Arc::new(tokio::sync::Semaphore::new(0));
+        let mut reporter = RecordingJobReporter::new();
+        reporter.eval_report_semaphore = Some(Arc::clone(&held_reports));
+        let (flushes, published) = mpsc::channel(PUBLISH_BACKLOG);
+        for (drv, source) in [("a.drv", "a.sh"), ("b.drv", "b.sh")] {
+            flushes
+                .send(Flush {
+                    concurrent_paths: vec![(source.into(), None)],
+                    derivations: vec![DiscoveredDerivation {
+                        drv_path: drv.into(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+        }
+        drop(flushes);
+        let source_is_pushed = |source: &str| {
+            reporter.events().iter().any(|event| {
+                matches!(event, ReportedEvent::PathsPushed { paths } if paths == &[(source.to_owned(), None)])
+            })
+        };
+        let reported_drvs = || {
+            reporter
+                .events()
+                .into_iter()
+                .filter_map(|event| match event {
+                    ReportedEvent::EvalResult { derivations, .. } => {
+                        Some(derivations[0].drv_path.clone())
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+
+        let mut publishing = std::pin::pin!(publish(&reporter, published));
+        for _ in 0..100 {
+            assert!(futures::poll!(publishing.as_mut()).is_pending());
+        }
+        assert!(source_is_pushed("a.sh") && source_is_pushed("b.sh"));
+        assert!(reported_drvs().is_empty());
+
+        held_reports.add_permits(2);
+        publishing.await.unwrap();
+        assert_eq!(reported_drvs(), ["a.drv", "b.drv"]);
     }
 
     #[test]

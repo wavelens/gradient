@@ -52,6 +52,7 @@ The message definitions live in `backend/gradient-wire/src/messages` and cover e
 | `WorkerDecision` | Server response for each worker the proxy listed, either accepted or refused with a reason (since 79). Accepted workers can obtain a requested single-use sign-in token, except in sessions that the server opened to the proxy. | `answers` |
 | `QueuedAndRunningWork` | Totals of the queued work per architecture and of the running work per worker ID, sent to a proxy (since 79) | `queued`, `running` |
 | `SetJobLogPaused` | Pause or resume the log of one job (since 80). The worker can store paused log lines on disk and send them in order after the end of the pause. | `job_id`, `hold_logs_back` |
+| `EvalResultAcknowledged` | The server stored or refused one evaluation result of a job (since 81). A worker can have at most 128 results per job without this acknowledgement. | `job_id` |
 
 ## Worker -> Server
 

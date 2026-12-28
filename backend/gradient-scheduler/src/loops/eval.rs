@@ -46,6 +46,7 @@ use crate::missing_download_paths::{
 };
 use gradient_db::exec_jobs::continuations::{self, ContinuationRow};
 use gradient_entity::store_path_mapping::StorePathMapper;
+use gradient_wire::EVAL_RESULT_WINDOW;
 use gradient_wire::types::{
     FlakeJob, FlakeStep, JobKind, NixChannelInput, NixChannelPin, NixEvaluationFetchUrlAccess,
     RequiredPath,
@@ -842,6 +843,7 @@ pub(crate) fn flake_job_for_eval_source(
             nix_evaluation_fetch_url_access: Default::default(),
             nix_channels: None,
             hide_other_evaluations: false,
+            max_unacknowledged_eval_results: Some(EVAL_RESULT_WINDOW),
         };
         let required = vec![RequiredPath {
             path: repository.to_owned(),
@@ -877,6 +879,7 @@ pub(crate) fn flake_job_for_eval_source(
         nix_evaluation_fetch_url_access: Default::default(),
         nix_channels: None,
         hide_other_evaluations: false,
+        max_unacknowledged_eval_results: Some(EVAL_RESULT_WINDOW),
     };
 
     (job, Vec::new())
@@ -999,6 +1002,10 @@ mod eval_source_tests {
             None,
         );
         assert!(matches!(job.source, FlakeSource::Cached { .. }));
+        assert_eq!(
+            job.max_unacknowledged_eval_results,
+            Some(gradient_wire::EVAL_RESULT_WINDOW)
+        );
         assert_eq!(
             job.steps,
             vec![

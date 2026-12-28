@@ -938,7 +938,9 @@ impl JobReporter for JobUpdater {
         warnings: Vec<String>,
         errors: Vec<String>,
     ) -> Result<()> {
-        self.assignment_id.increment_eval_result_count();
+        self.assignment_id
+            .wait_for_eval_result_slot(&self.writer)
+            .await;
         self.send_update(JobUpdateKind::EvalResult {
             derivations,
             warnings,
