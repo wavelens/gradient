@@ -118,6 +118,7 @@ fn with_empty_export(db: MockDatabase) -> MockDatabase {
         .append_query_results([Vec::<gradient_entity::project_secret::Model>::new()])
         .append_query_results([Vec::<gradient_entity::project_git_https_credential::Model>::new()])
         .append_query_results([Vec::<gradient_entity::project_nix_channel::Model>::new()])
+        .append_query_results([Vec::<gradient_entity::project_git_repository::Model>::new()])
 }
 
 #[tokio::test]

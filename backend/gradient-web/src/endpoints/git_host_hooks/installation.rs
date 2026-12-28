@@ -9,12 +9,11 @@ use super::payloads::{
     GitHubInstallationPayload, GitHubInstallationRepositoriesPayload, GitHubRepository,
 };
 use crate::audit::Audit;
-use crate::endpoints::git_host_connections::delete_connection_and_enable_task_polling;
 use crate::endpoints::git_host_connections::github_repository_grant::{
     GitHubPushGrantInputs, RepositoryPushPermission,
     create_repository_grant_from_github_push_access, find_user_by_github_id,
 };
-use crate::endpoints::tasks::triggers::replace_default_triggers;
+use crate::endpoints::projects::gradient_task_sync::start_gradient_toml_syncs;
 use crate::error::WebResult;
 use crate::helpers::OptionExt;
 use crate::permissions::{Permission, mask_grants};
@@ -22,9 +21,16 @@ use crate::resource::Resource;
 use anyhow::Context;
 use gradient_ci::github_app_connection::GithubAppConnectionInput;
 use gradient_ci::parse_owner_repo;
-use gradient_db::WebDb;
+use gradient_db::default_task_triggers::replace_default_triggers;
 use gradient_db::git_host_connection_repository_grants::filter_task_ids_by_git_host_connection_repository_grants;
+use gradient_db::git_host_connections::{
+    delete_connection_and_enable_task_polling, set_installation_suspended,
+};
 use gradient_db::lookup::by_id;
+use gradient_db::project_git_repository::{
+    load_repositories_for_host_connection, set_github_app_has_no_access,
+};
+use gradient_db::{DbContext, WebDb};
 use gradient_git_host::github_app::UserPushAccess;
 use gradient_types::*;
 use sea_orm::{ConnectionTrait, DatabaseConnection, TransactionTrait};
@@ -91,6 +97,9 @@ pub(super) async fn handle_github_installation(
     .await
     .inspect_err(|e| warn!(error = %e, installation_id, "Failed to save the connection to the Git host for the installation of the GitHub App."))?;
     if connection.pending_approval {
+        if let Some(suspended) = suspension_of_action(&payload.action) {
+            set_installation_suspended(db.inner(), connection.id, suspended).await?;
+        }
         info!(installation_id, connection = %connection.id, "Saved the GitHub App installation. There's no Gradient user linked to the GitHub account that installed the App. Approval is pending.");
         return Ok(None);
     }
@@ -98,8 +107,16 @@ pub(super) async fn handle_github_installation(
     Ok(Some(connection))
 }
 
+fn suspension_of_action(action: &str) -> Option<bool> {
+    match action {
+        "suspend" => Some(true),
+        "unsuspend" => Some(false),
+        _ => None,
+    }
+}
+
 pub(super) async fn switch_task_triggers_for_coverage(
-    db: &WebDb,
+    db: &DbContext,
     connection: &MGitHostConnection,
     payload: &GitHubInstallationRepositoriesPayload,
 ) -> WebResult<()> {
@@ -117,16 +134,29 @@ pub(super) async fn switch_task_triggers_for_coverage(
             .map(|repository| repository.full_name.to_ascii_lowercase())
             .collect()
     });
-    let txn = db.begin().await?;
+    let is_affected = |repository: &str| {
+        names
+            .as_ref()
+            .is_none_or(|names| repo_identity(repository).is_some_and(|name| names.contains(&name)))
+    };
+    let txn = db.web_db.begin().await?;
+    let mut connection = connection.clone();
+    if let Some(suspended) = suspension_of_action(&payload.action) {
+        set_installation_suspended(&txn, connection.id, suspended).await?;
+        connection.installation_suspended = suspended;
+    }
+    let mut listed = load_repositories_for_host_connection(&txn, connection.id).await?;
+    listed.retain(|entry| is_affected(&entry.repository));
+    if repositories.is_some() {
+        let ids: Vec<ProjectGitRepositoryId> = listed.iter().map(|entry| entry.id).collect();
+        set_github_app_has_no_access(&txn, &ids, !receives_events).await?;
+    }
     let mut tasks: Vec<TaskId> =
         gradient_db::git_host_connections::list_unmanaged_tasks(&txn, connection.id)
             .await?
             .into_iter()
-            .filter(|task| {
-                names.as_ref().is_none_or(|names| {
-                    repo_identity(&task.repository).is_some_and(|name| names.contains(&name))
-                })
-            })
+            .filter(|task| !receives_events || task.source_repository.is_none())
+            .filter(|task| is_affected(&task.repository))
             .map(|task| task.id)
             .collect();
     if receives_events {
@@ -135,8 +165,11 @@ pub(super) async fn switch_task_triggers_for_coverage(
                 .await?;
         tasks.retain(|task| granted.contains(task));
     }
-    replace_default_triggers(&txn, receives_events.then_some(connection), &tasks).await?;
+    replace_default_triggers(&txn, receives_events.then_some(&connection), &tasks).await?;
     txn.commit().await?;
+    if receives_events {
+        start_gradient_toml_syncs(db, listed);
+    }
     Ok(())
 }
 
@@ -194,7 +227,11 @@ pub(super) async fn link_installed_repositories(
         let unlinked = tasks_tracking_repository(db, &format!("https://github.com/{full_name}"))
             .await?
             .into_iter()
-            .filter(|task| !task.managed && task.git_host_connection.is_none());
+            .filter(|task| {
+                !task.managed
+                    && task.source_repository.is_none()
+                    && task.git_host_connection.is_none()
+            });
         for task in unlinked {
             if !may_edit_task(db, &user, &task).await? {
                 continue;
@@ -226,7 +263,7 @@ pub(crate) fn repo_identity(url: &str) -> Option<String> {
     parse_owner_repo(url).map(|(owner, repo)| format!("{owner}/{repo}").to_ascii_lowercase())
 }
 
-pub(super) fn event_repo_matches_task(event_repo_urls: &[String], task_repository: &str) -> bool {
+pub(crate) fn event_repo_matches_task(event_repo_urls: &[String], task_repository: &str) -> bool {
     repo_identity(task_repository).is_some_and(|target| {
         event_repo_urls
             .iter()
@@ -325,7 +362,7 @@ mod tests {
     mod installed_repositories {
         use super::super::*;
         use crate::audit::RequestInfo;
-        use crate::endpoints::tasks::triggers::build_task_trigger_row_from_config_and_flags;
+        use gradient_db::default_task_triggers::build_task_trigger_row_from_config_and_flags;
         use gradient_entity::git_host_connection_repository_grant::Entity as EGrant;
         use gradient_fixtures::database::TestDatabase;
         use gradient_fixtures::ids::user_id;

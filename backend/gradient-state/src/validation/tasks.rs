@@ -324,14 +324,14 @@ fn validate_task_open_pr_no_git_host_connection(
     }
 }
 
-fn format_unknown_connection_name_error_message(name: &str, project: &str) -> String {
+pub(super) fn format_unknown_connection_name_error_message(name: &str, project: &str) -> String {
     format!(
         "Git host connection '{}' does not match any connection owned by project '{}', its owner team, or the instance.",
         name, project
     )
 }
 
-fn find_declared_git_host_connection_for_task<'a>(
+pub(super) fn find_declared_git_host_connection_for_task<'a>(
     lookup: &EntityLookup<'a>,
     project: &str,
     name: &str,

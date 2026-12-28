@@ -517,6 +517,11 @@ async fn suggestions_offer_push_and_pull_request_triggers_of_the_matching_webhoo
     let other = suggest("https://codeberg.org/acme/app.git").await;
     other.assert_status_ok();
     assert_eq!(other.json::<Value>()["message"], json!([]));
+
+    s.db.execute("UPDATE git_host_connection SET installation_suspended = true")
+        .await;
+    let suspended = suggest("git@gitea.example.com:acme/app.git").await;
+    assert_eq!(suspended.json::<Value>()["message"], json!([]));
     assert!(s.db.rows::<task_trigger::Entity>().await.is_empty());
     s.db.finish().await;
 }

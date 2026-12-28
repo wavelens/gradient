@@ -26,14 +26,14 @@ pub use self::error::StoreDaemonError;
 pub use self::evaluator::*;
 pub use self::git::{
     BranchCheckOutcome, BranchHead, ComparisonBaseCommit, FetchedCommitInTemporaryBareRepository,
-    GitOperationCredentials, HeadCommit, HttpsGitCredential, RepositoryLimitExceeded,
+    FileAtHead, GitOperationCredentials, HeadCommit, HttpsGitCredential, RepositoryLimitExceeded,
     SshGitPrivateKeyKnownHostsAndObservations, SubmoduleFetch, TaskUpdateCheck,
     check_caller_waiting, check_task_updates, checkout_commit, checkout_commit_into,
     commit_working_tree, fetch_commit_into_new_bare_temporary_repository, fetch_ssh_host_key,
     get_changed_file_path_pairs_between_commits, get_commit_info, head_commit,
-    initialize_libgit2_once, open_or_init_repo, recheck_task_write_access, remote_branch_head,
-    remote_tag_commit, resolve_remote_ref, run_cancellable_git_operation,
-    set_default_git_http_client,
+    initialize_libgit2_once, open_or_init_repo, read_remote_file_at_head,
+    recheck_task_write_access, remote_branch_head, remote_tag_commit, resolve_remote_ref,
+    run_cancellable_git_operation, set_default_git_http_client,
 };
 pub use self::secret::{decrypt_secret, encrypt_secret};
 pub use self::ssh_key::{decrypt_ssh_private_key, format_public_key, generate_ssh_key};
@@ -139,6 +139,12 @@ pub enum SourceError {
         host: String,
         rate_limit_reset_at: Option<DateTime<Utc>>,
     },
+    #[error(
+        "`{path}` in the repository is not a regular file. Replace the symbolic link, directory or submodule with a file."
+    )]
+    NotRegularFile { path: String },
+    #[error("`{path}` in the repository is larger than {max_bytes} bytes.")]
+    FileTooLarge { path: String, max_bytes: usize },
 }
 
 impl SourceError {
@@ -157,7 +163,9 @@ impl SourceError {
             | Self::UrlParsing
             | Self::GitServerAddressRefusedByAdminAllowlist { .. }
             | Self::RepositoryNotInProjectTasksOrAllowedHosts { .. }
-            | Self::HostRateLimitRefused { .. } => self.to_string(),
+            | Self::HostRateLimitRefused { .. }
+            | Self::NotRegularFile { .. }
+            | Self::FileTooLarge { .. } => self.to_string(),
             _ => "Gradient failed to check the repository. Details live in the server log."
                 .to_owned(),
         }

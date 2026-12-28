@@ -14,6 +14,7 @@ use super::installation::event_repo_matches_task;
 use super::response::{
     QueuedEvaluation, SkippedTask, TaskEvaluationNotStartedReason, WebhookTriggerOutcome,
 };
+use crate::endpoints::projects::gradient_task_sync::start_default_branch_syncs;
 use crate::error::WebResult;
 use anyhow::Context;
 use gradient_ci::CiContext;
@@ -71,6 +72,7 @@ pub(super) async fn trigger_push_for_connection(
     connection_id: GitHostConnectionId,
     push: &ParsedPushEvent,
 ) -> WebResult<WebhookTriggerOutcome> {
+    start_default_branch_syncs(&ci.db, connection_id, push).await?;
     let mut outcome = trigger_task_repository_push(ci, scheduler, connection_id, push).await?;
     outcome.merge(trigger_input_updates_for_push(ci, connection_id, push).await?);
     Ok(outcome)
@@ -913,7 +915,7 @@ fn pr_action_matches(actions: &[String], action: &str) -> bool {
     }
 }
 
-fn glob_matches(globs: &[String], name: &str) -> bool {
+pub(crate) fn glob_matches(globs: &[String], name: &str) -> bool {
     let covers = |glob: &str| gradient_types::wildcard::segment_covers(glob, name);
     if globs.iter().filter_map(|g| g.strip_prefix('!')).any(covers) {
         return false;

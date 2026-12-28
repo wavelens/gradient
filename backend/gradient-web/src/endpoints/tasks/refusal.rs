@@ -151,6 +151,33 @@ pub(crate) enum TaskRefusal {
     ProvisionUnsupported(String),
     #[error("git host did not accept the request: {reason}")]
     ProvisionRefused { reason: String },
+    #[error(
+        "The gradient.toml of `{repository}` is where `{setting}` for this task is defined. Change that file. Then push to the default branch or sync the repository in Self-Managed Repositories."
+    )]
+    DefinedInGradientToml {
+        repository: String,
+        setting: &'static str,
+    },
+    #[error(
+        "This task always uses `{repository}` because its gradient.toml contains the task definition. Add other repositories in Self-Managed Repositories."
+    )]
+    RepositoryChangeOnRepositoriesPageOnly { repository: String },
+    #[error(
+        "The gradient.toml of `{repository}` controls if this task is active. Add the task to the file or remove it there. Then push to the default branch or sync the repository in Self-Managed Repositories."
+    )]
+    RemovedTaskRequiresFile { repository: String },
+    #[error(
+        "The task definitions in gradient.toml still include this task. Remove it from the file and sync the repository, or remove the repository from the project. Then delete the task."
+    )]
+    TaskStillDefined,
+    #[error(
+        "The task can't move to another project. The source of the task's definition is the gradient.toml in the repository listed by this project."
+    )]
+    TaskCannotMove,
+    #[error(
+        "Task definitions for the project come from `{repository}`. Change the connection to the Git host for that repository in Self-Managed Repositories. All tasks from that gradient.toml use that connection."
+    )]
+    TaskHostOnlyAtRepository { repository: String },
 }
 
 impl Refusal for TaskRefusal {
@@ -188,6 +215,12 @@ impl Refusal for TaskRefusal {
             | Self::TaskAlreadyHasActiveFlakeLockUpdateAction
             | Self::TooManyEvaluationsInRow { .. }
             | Self::TooManyUnfinishedEvaluations { .. }
+            | Self::DefinedInGradientToml { .. }
+            | Self::RepositoryChangeOnRepositoriesPageOnly { .. }
+            | Self::RemovedTaskRequiresFile { .. }
+            | Self::TaskStillDefined
+            | Self::TaskCannotMove
+            | Self::TaskHostOnlyAtRepository { .. }
             | Self::TaskUsesGitHostConnectionTargetProjectCannotUse
             | Self::TaskCannotMoveProjectWhileRunningEvaluationsOrExecJobs => {
                 RefusalStatus::Conflict

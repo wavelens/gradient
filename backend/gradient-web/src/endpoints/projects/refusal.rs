@@ -66,6 +66,18 @@ pub(crate) enum ProjectRefusal {
         "A project needs a name and a display name. Send both, or send a repository URL to take them from."
     )]
     CreateProjectNameMissing,
+    #[error("The sync of gradient.toml failed: {reason}")]
+    GradientSyncFailed { reason: String },
+    #[error("Repository `{repository}` is in the state file. Change the entry there.")]
+    RepositorySetByStateFile { repository: String },
+    #[error("A project can list at most {0} repositories.")]
+    ListedRepositoryLimitReached(usize),
+    #[error("Repository `{repository}` is already in this project.")]
+    RepositoryAlreadyListed { repository: String },
+    #[error(
+        "The project already has `{repository}` registered with the same name `{name}`. Task names start with the repository name, so each repository needs a distinct name."
+    )]
+    DuplicateRepositoryName { repository: String, name: String },
 }
 
 impl Refusal for ProjectRefusal {
@@ -94,7 +106,12 @@ impl Refusal for ProjectRefusal {
             | Self::UnusableSopsKey { .. }
             | Self::NixChannelsDisabled
             | Self::NixChannelLimitReached { .. }
-            | Self::ChannelSetByStateFile { .. } => RefusalStatus::Conflict,
+            | Self::ChannelSetByStateFile { .. }
+            | Self::GradientSyncFailed { .. }
+            | Self::RepositorySetByStateFile { .. }
+            | Self::ListedRepositoryLimitReached(_)
+            | Self::RepositoryAlreadyListed { .. }
+            | Self::DuplicateRepositoryName { .. } => RefusalStatus::Conflict,
         }
     }
 }

@@ -12,7 +12,7 @@ use crate::error::{ErrorResponseBody, WebError};
 use crate::routes::{self, BodyLimits};
 use crate::scim::ScimErrorBody;
 use axum::extract::DefaultBodyLimit;
-use gradient_types::{ApiId, PullRequestApprovalId, SessionId, SshKeyId};
+use gradient_types::{ApiId, ProjectGitRepositoryId, PullRequestApprovalId, SessionId, SshKeyId};
 use std::collections::{BTreeMap, BTreeSet};
 use utoipa::openapi::path::{Operation, PathItem};
 use utoipa::openapi::response::{Response, ResponseBuilder};
@@ -152,6 +152,13 @@ pub struct ProjectSecretPath {
 pub struct NixChannelPath {
     pub project: String,
     pub name: String,
+}
+
+#[derive(IntoParams)]
+#[into_params(parameter_in = Path)]
+pub struct ProjectRepositoryPath {
+    pub project: String,
+    pub repository: ProjectGitRepositoryId,
 }
 
 #[derive(IntoParams)]

@@ -104,6 +104,7 @@ pub struct Model {
     pub oauth2_sign_in: bool,
     pub pending_approval: bool,
     pub installer_github_user_id: Option<i64>,
+    pub installation_suspended: bool,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

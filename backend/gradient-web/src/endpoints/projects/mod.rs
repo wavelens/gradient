@@ -5,10 +5,12 @@
  */
 
 pub mod api_keys;
+pub(crate) mod gradient_task_sync;
 pub mod management;
 pub mod nix_channels;
 pub(crate) mod project_creation;
 pub mod project_git_https_credentials;
+pub mod project_git_repositories;
 pub mod project_git_ssh_host_keys;
 pub mod project_ssh_keys;
 pub mod published_channels;
@@ -17,6 +19,7 @@ pub(crate) mod refusal;
 pub mod secrets;
 pub mod settings;
 pub mod ssh;
+pub(crate) mod task_parser;
 pub mod workers;
 
 pub use self::management::{

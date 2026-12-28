@@ -24,6 +24,8 @@ pub(crate) struct TaskRepositoryStatusCheckInput<'a> {
     pub(crate) fetch: Option<&'a RepositoryFetchStatus>,
     pub(crate) connection: Option<&'a GitHostConnectionSummary>,
     pub(crate) connection_has_access_token: bool,
+    pub(crate) installation_suspended: bool,
+    pub(crate) github_app_has_no_access: bool,
     pub(crate) total_task_count_for_connection: u64,
     pub(crate) available_connections: &'a [GitHostConnectionSummary],
     pub(crate) report_status: bool,
@@ -323,6 +325,20 @@ fn incoming_events_step(
     if !connection.receives_events {
         return off("Connection doesn't receive events");
     }
+    if input.installation_suspended {
+        return step(
+            TaskGitHostChainStepState::Failing,
+            "The suspended GitHub App can't send events for this account.",
+            None,
+        );
+    }
+    if input.github_app_has_no_access {
+        return step(
+            TaskGitHostChainStepState::Failing,
+            "The GitHub App can't access this repository. No events arrive. Add the repository to the installation of the GitHub App.",
+            None,
+        );
+    }
     let github_app = is_github_app_installation(connection);
     let refused_after_last_delivery = connection.last_refused_signature_at.filter(|refused| {
         connection
@@ -520,6 +536,8 @@ mod tests {
             fetch: None,
             connection,
             connection_has_access_token: true,
+            installation_suspended: false,
+            github_app_has_no_access: false,
             total_task_count_for_connection: 1,
             available_connections,
             report_status: true,
@@ -905,6 +923,27 @@ mod tests {
             chain.incoming_events.detail,
             "push event queued an evaluation"
         );
+    }
+
+    #[test]
+    fn a_blocked_github_app_fails_the_events_step_despite_an_earlier_delivery() {
+        let selected = connection(true);
+        let newest = delivery();
+        for (installation_suspended, github_app_has_no_access, reason) in [
+            (true, false, "suspended"),
+            (false, true, "can't access this repository"),
+        ] {
+            let chain = check_task_repository_readable_git_host_webhook_and_commit_status(
+                &TaskRepositoryStatusCheckInput {
+                    newest_delivery: Some(&newest),
+                    installation_suspended,
+                    github_app_has_no_access,
+                    ..input(GITEA_REPOSITORY, Some(&selected), &[])
+                },
+            );
+            assert_eq!(chain.incoming_events.state, Failing);
+            assert!(chain.incoming_events.detail.contains(reason));
+        }
     }
 
     fn failed_fetch(error: Option<&str>) -> RepositoryFetchStatus {

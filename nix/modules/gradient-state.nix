@@ -288,6 +288,19 @@
         '';
       };
 
+      task_repositories = mkOption {
+        type = types.listOf projectTaskRepoType;
+        default = [ ];
+        example = literalExpression ''
+          [
+            { repository = "https://github.com/acme/web"; git_host_connection = "github"; }
+          ]
+        '';
+        description = ''
+          Git repositories where task definitions for this project come from `gradient.toml`. Tasks change after a push to the default branch or after a manual sync. Task names start with the repository name. Repositories that were added in the Web UI stay in the project, but they can't update tasks. The first sync can start after the next push or a manual sync.
+        '';
+      };
+
       created_by = mkOption {
         type = types.str;
         description = "User name of the project's creator.";
@@ -1113,6 +1126,22 @@
       };
     };
   });
+
+  projectTaskRepoType = types.submodule {
+    options = {
+      repository = mkOption {
+        type = types.str;
+        example = "https://github.com/acme/web";
+        description = "URL of the Git repository, without user name or password.";
+      };
+
+      git_host_connection = mkOption {
+        type = types.nullOr types.str;
+        default = null;
+        description = "The name of the Git host connection for all tasks from this repository. A push event on the connection can start a sync. Only a manual sync can update tasks with `null`.";
+      };
+    };
+  };
 
   projectTeamType = types.submodule {
     options = {

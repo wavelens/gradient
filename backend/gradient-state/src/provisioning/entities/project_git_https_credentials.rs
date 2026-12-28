@@ -156,6 +156,7 @@ mod tests {
             enable_nix_channels: false,
             git_credential_hosts: None,
             nix_channels: None,
+            task_repositories: Vec::new(),
             created_by: "alice".into(),
             members: None,
             teams: vec![],

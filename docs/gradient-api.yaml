@@ -11476,6 +11476,193 @@ paths:
           $ref: '#/components/responses/Error'
       security:
       - bearerAuth: []
+  /api/v1/projects/{project}/task-repositories:
+    get:
+      tags:
+      - projects
+      summary: List project repositories
+      description: List the Git repositories that define the project's tasks in gradient.toml. Each entry includes the last applied commit, the result of the last sync and the tasks. Only members who can edit tasks can view the text of sync errors.
+      operationId: listProjectTaskRepositories
+      parameters:
+      - name: project
+        in: path
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: Repositories by URL
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - error
+                - message
+                properties:
+                  error:
+                    type: boolean
+                  message:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/ProjectTaskRepositorySummary'
+        default:
+          $ref: '#/components/responses/Error'
+      security:
+      - bearerAuth: []
+    post:
+      tags:
+      - projects
+      summary: Add a project repository
+      description: Add a Git repository to a project. Gradient can read gradient.toml from the top-level directory of the default branch and create its tasks. Task names start with the repository name. Callers need createTask, editTask and manageTriggers. Subsequent syncs after a push use the permissions of the caller account. A failed first sync doesn't cancel the addition. Find the reason in `last_sync_error`.
+      operationId: addProjectTaskRepository
+      parameters:
+      - name: project
+        in: path
+        required: true
+        schema:
+          type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AddRepositoryRequest'
+        required: true
+      responses:
+        '200':
+          description: Repository added
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - error
+                - message
+                properties:
+                  error:
+                    type: boolean
+                  message:
+                    $ref: '#/components/schemas/ProjectTaskRepositorySummary'
+        default:
+          $ref: '#/components/responses/Error'
+      security:
+      - bearerAuth: []
+  /api/v1/projects/{project}/task-repositories/{repository}:
+    delete:
+      tags:
+      - projects
+      summary: Remove a project repository
+      description: Remove a Git repository from the project. Its tasks and their evaluations remain in the project and members can edit the tasks again.
+      operationId: deleteProjectTaskRepository
+      parameters:
+      - name: project
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: repository
+        in: path
+        required: true
+        schema:
+          $ref: '#/components/schemas/ProjectGitRepositoryId'
+      responses:
+        '200':
+          description: Repository removed
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - error
+                - message
+                properties:
+                  error:
+                    type: boolean
+                  message:
+                    type: boolean
+        default:
+          $ref: '#/components/responses/Error'
+      security:
+      - bearerAuth: []
+    patch:
+      tags:
+      - projects
+      summary: Change the connection of a project repository
+      description: Change the Git host connection for a repository and sync its tasks. All tasks in gradient.toml use this connection. Send null to disconnect. A push can start a sync only if the connection can receive events.
+      operationId: updateProjectTaskRepositoryGitHostConnection
+      parameters:
+      - name: project
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: repository
+        in: path
+        required: true
+        schema:
+          $ref: '#/components/schemas/ProjectGitRepositoryId'
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PatchProjectRepositoryGitHostRequest'
+        required: true
+      responses:
+        '200':
+          description: Connection changed
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - error
+                - message
+                properties:
+                  error:
+                    type: boolean
+                  message:
+                    $ref: '#/components/schemas/ProjectTaskRepositorySummary'
+        default:
+          $ref: '#/components/responses/Error'
+      security:
+      - bearerAuth: []
+  /api/v1/projects/{project}/task-repositories/{repository}/sync:
+    post:
+      tags:
+      - projects
+      summary: Sync tasks with gradient.toml
+      description: Read gradient.toml from the default branch and update tasks. Tasks not present in the file become inactive and evaluations remain unchanged. File errors leave tasks unchanged and appear in the response. Callers need createTask, editTask and manageTriggers permissions. Later push events use the permissions of the caller after deletion or disablement of the account that added the repository, or after loss of these permissions.
+      operationId: syncProjectTaskRepository
+      parameters:
+      - name: project
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: repository
+        in: path
+        required: true
+        schema:
+          $ref: '#/components/schemas/ProjectGitRepositoryId'
+      responses:
+        '200':
+          description: Tasks match gradient.toml
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - error
+                - message
+                properties:
+                  error:
+                    type: boolean
+                  message:
+                    $ref: '#/components/schemas/SyncOutcome'
+        default:
+          $ref: '#/components/responses/Error'
+      security:
+      - bearerAuth: []
   /api/v1/projects/{project}/teams:
     get:
       tags:
@@ -19147,6 +19334,18 @@ components:
         url:
           type: string
       additionalProperties: false
+    AddRepositoryRequest:
+      type: object
+      required:
+      - repository
+      properties:
+        repository:
+          type: string
+        git_host_connection:
+          oneOf:
+          - $ref: '#/components/schemas/GitHostConnectionId'
+          - type: 'null'
+      additionalProperties: false
     AddTeamMemberRequest:
       type: object
       required:
@@ -26453,6 +26652,16 @@ components:
         url:
           type: string
       additionalProperties: false
+    PatchProjectRepositoryGitHostRequest:
+      type: object
+      required:
+      - git_host_connection
+      properties:
+        git_host_connection:
+          oneOf:
+          - $ref: '#/components/schemas/GitHostConnectionId'
+          - type: 'null'
+      additionalProperties: false
     PatchProjectRequest:
       type: object
       properties:
@@ -27066,6 +27275,9 @@ components:
     ProjectGitHttpsCredentialId:
       type: string
       format: uuid
+    ProjectGitRepositoryId:
+      type: string
+      format: uuid
     ProjectId:
       type: string
       format: uuid
@@ -27391,6 +27603,63 @@ components:
           type:
           - string
           - 'null'
+    ProjectTaskRepositorySummary:
+      type: object
+      required:
+      - id
+      - repository
+      - sync_on_push
+      - managed
+      - created_at
+      - last_sync_failed
+      - tasks
+      properties:
+        id:
+          $ref: '#/components/schemas/ProjectGitRepositoryId'
+        repository:
+          type: string
+        git_host_connection:
+          oneOf:
+          - $ref: '#/components/schemas/GitHostConnectionId'
+          - type: 'null'
+        git_host_connection_display_name:
+          type:
+          - string
+          - 'null'
+        sync_on_push:
+          type: boolean
+        managed:
+          type: boolean
+        created_by:
+          type:
+          - string
+          - 'null'
+        created_at:
+          type: string
+          format: date-time-local
+        last_applied_commit_hash:
+          type:
+          - string
+          - 'null'
+        gradient_sync_finished_at:
+          type:
+          - string
+          - 'null'
+          format: date-time-local
+        last_sync_failed:
+          type: boolean
+        last_sync_error:
+          type:
+          - string
+          - 'null'
+        last_failed_commit_hash:
+          type:
+          - string
+          - 'null'
+        tasks:
+          type: array
+          items:
+            $ref: '#/components/schemas/RepositoryTask'
     ProjectWorkerEntry:
       allOf:
       - $ref: '#/components/schemas/WorkerConnection'
@@ -27840,6 +28109,19 @@ components:
       - state_file
       - write_access
       - auto_add_project
+    RepositoryTask:
+      type: object
+      required:
+      - name
+      - display_name
+      - active
+      properties:
+        name:
+          type: string
+        display_name:
+          type: string
+        active:
+          type: boolean
     RequestKind:
       type: string
       enum:
@@ -28672,6 +28954,28 @@ components:
           type:
           - string
           - 'null'
+    SyncOutcome:
+      type: object
+      required:
+      - commit_hash
+      - created_tasks
+      - updated_tasks
+      - deactivated_tasks
+      properties:
+        commit_hash:
+          type: string
+        created_tasks:
+          type: array
+          items:
+            type: string
+        updated_tasks:
+          type: array
+          items:
+            type: string
+        deactivated_tasks:
+          type: array
+          items:
+            type: string
     TaskActionDeliveryId:
       type: string
       format: uuid
@@ -28794,6 +29098,7 @@ components:
       - can_trigger
       - permissions
       - managed
+      - source_repository
       - kind
       - channel_branch
       properties:
@@ -28853,6 +29158,10 @@ components:
             $ref: '#/components/schemas/Permission'
         managed:
           type: boolean
+        source_repository:
+          oneOf:
+          - $ref: '#/components/schemas/ProjectGitRepositoryId'
+          - type: 'null'
         kind:
           $ref: '#/components/schemas/TaskKind'
         channel_branch:
@@ -29186,6 +29495,7 @@ components:
       - force_evaluation
       - created_at
       - managed
+      - source_repository
       - keep_evaluations
       - concurrency
       - wait_for_workers
@@ -29242,6 +29552,10 @@ components:
           format: date-time-local
         managed:
           type: boolean
+        source_repository:
+          oneOf:
+          - $ref: '#/components/schemas/ProjectGitRepositoryId'
+          - type: 'null'
         keep_evaluations:
           type: integer
           format: int32

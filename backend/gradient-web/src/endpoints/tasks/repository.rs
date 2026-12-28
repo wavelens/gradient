@@ -5,6 +5,7 @@
  */
 
 use super::error_message_if_caller_can_edit_task;
+use super::refusal::TaskRefusal;
 use super::repository_status_check::{
     TaskRepositoryStatusCheckInput,
     check_task_repository_readable_git_host_webhook_and_commit_status,
@@ -24,7 +25,6 @@ use crate::endpoints::git_host_connections::{
 };
 use crate::endpoints::git_host_hooks::repo_identity;
 use crate::endpoints::tasks::repository_fetch_status_for_task_row_when_caller_can_edit_task;
-use crate::endpoints::tasks::triggers::replace_default_triggers;
 use crate::error::{WebError, WebResult};
 use crate::extractors::JsonBody;
 use crate::helpers::{OptionExt, ok_json};
@@ -39,6 +39,7 @@ use gradient_ci::task_commit_status_posting::{
 };
 use gradient_core::ServerState;
 use gradient_db::DbContext;
+use gradient_db::default_task_triggers::replace_default_triggers;
 use gradient_db::deliveries::pending::{can_send_again_row_ids, send_again};
 use gradient_db::git_host_connection_repository_grants::{
     GitHostConnectionRepositoryAccessProof, GitHostConnectionRepositoryGrantError,
@@ -232,6 +233,12 @@ async fn repository_response(
             ),
             None => (Vec::new(), false, 0),
         };
+    let github_app_has_no_access = match task.source_repository {
+        Some(entry) => gradient_db::project_git_repository::one(&db.web_db, project.id, entry)
+            .await?
+            .is_some_and(|entry| entry.github_app_has_no_access),
+        None => false,
+    };
     let status_posts =
         load_latest_commit_status_attempts(&db.web_db, task.id, can_edit_task && !task.managed)
             .await?;
@@ -252,6 +259,10 @@ async fn repository_response(
             fetch: fetch.as_ref(),
             connection: git_host_connection.as_ref(),
             connection_has_access_token,
+            installation_suspended: selected_row
+                .as_ref()
+                .is_some_and(|selected| selected.installation_suspended),
+            github_app_has_no_access,
             total_task_count_for_connection,
             available_connections: &available_connections,
             report_status: task.report_status,
@@ -313,6 +324,16 @@ pub async fn get_task_repository(
     Ok(ok_json(
         repository_response(&db, &project, &task, &user, api_key.as_ref()).await?,
     ))
+}
+
+fn refuse_setting_of_repo_task_git_host_connection(task: &MTask) -> WebResult<()> {
+    if task.source_repository.is_some() {
+        return Err(TaskRefusal::TaskHostOnlyAtRepository {
+            repository: task.repository.clone(),
+        }
+        .into());
+    }
+    Ok(())
 }
 
 pub(crate) async fn check_git_host_connection_fits_task(
@@ -540,6 +561,12 @@ pub async fn save_task_repository_connection_and_commit_status(
     audit: Audit,
     JsonBody(body): JsonBody<TaskRepositoryConnectionAndCommitStatusPatchRequest>,
 ) -> WebResult<Json<BaseResponse<TaskRepositoryResponse>>> {
+    if body
+        .git_host_connection
+        .is_some_and(|sent| sent != task.git_host_connection)
+    {
+        refuse_setting_of_repo_task_git_host_connection(&task)?;
+    }
     let connection = match body.git_host_connection {
         Some(Some(id)) => Some(
             ensure_repository_grant_and_check_connection(

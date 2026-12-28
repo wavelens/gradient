@@ -292,7 +292,7 @@ pub(crate) async fn delete(
     )
     .await?;
     tasks.retain(|task| !still_granted.contains(task));
-    crate::endpoints::tasks::triggers::replace_default_triggers(&txn, None, &tasks).await?;
+    gradient_db::default_task_triggers::replace_default_triggers(&txn, None, &tasks).await?;
     txn.commit().await?;
     write_audit(
         audit,

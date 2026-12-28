@@ -18,6 +18,7 @@ mod github_read_token;
 mod guarded_git_network_connections;
 mod recheck_write_grant_creator_push_access;
 mod remote;
+mod remote_file_at_head;
 mod ssh;
 mod submodules;
 mod update_check;
@@ -54,6 +55,7 @@ pub use github_read_token::add_worker_read_credential;
 pub use guarded_git_network_connections::set_default_git_http_client;
 pub use recheck_write_grant_creator_push_access::recheck_task_write_access;
 pub use remote::BranchHead;
+pub use remote_file_at_head::FileAtHead;
 
 pub fn is_valid_branch_name(name: &str) -> bool {
     git2::Reference::is_valid_name(&format!("refs/heads/{name}"))
@@ -136,6 +138,19 @@ pub async fn head_commit(
     TaskGitContext::new(ctx, task)
         .await?
         .head_commit(branch)
+        .await
+}
+
+#[instrument(skip_all, fields(project_id = %task.project, file_name))]
+pub async fn read_remote_file_at_head(
+    ctx: &DbContext,
+    task: &MTask,
+    file_name: &str,
+    max_bytes: usize,
+) -> Result<FileAtHead, SourceError> {
+    TaskGitContext::new(ctx, task)
+        .await?
+        .read_remote_file_at_head(file_name, max_bytes)
         .await
 }
 

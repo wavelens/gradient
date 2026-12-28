@@ -60,7 +60,8 @@ pub async fn upsert_github_app_installation_git_host_connection<C: ConnectionTra
         approved,
         creator,
     } = input;
-    let existing = git_host_connections::by_github_installation_id(txn, installation_id).await?;
+    let existing =
+        git_host_connections::lock_github_installation_for_update(txn, installation_id).await?;
     let newly_approved = approved
         && existing
             .as_ref()

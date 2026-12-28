@@ -120,7 +120,7 @@ services.gradient.state.caches.some-cache = {
 
 `services.gradient.state.delete` controls removal of users, roles, projects, tasks, caches, teams, workers and connections to Git hosts that no longer exist in the configuration. It's enabled by default. Disabling it leaves those entities in the database and editable in the UI. Users and workers become inactive and users lose their superuser rights. API keys removed from the configuration are always deleted.
 
-Only the objects listed here fall under this option. Entries inside a declared object (cache roles, triggers, actions, secrets) always follow the declaration, even with `delete = false` enabled.
+Only the objects listed here fall under this option. Entries inside a declared object (cache roles, triggers, actions, secrets, task repositories) always follow the declaration, even with `delete = false` enabled.
 
 Two kinds of entities remain even with the option on.
 

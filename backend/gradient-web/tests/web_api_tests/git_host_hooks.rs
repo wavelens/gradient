@@ -412,6 +412,7 @@ async fn git_host_webhook_no_matching_trigger() {
         .append_query_results([vec![
             test_project_gitea_connection_row_for_webhook_events_with_encrypted_secret(&ciphertext),
         ]])
+        .append_query_results([Vec::<gradient_entity::project_git_repository::Model>::new()])
         .append_query_results([Vec::<gradient_entity::task_trigger::Model>::new()])
         .append_query_results([Vec::<gradient_entity::task_trigger::Model>::new()])
         .into_connection();
@@ -451,6 +452,7 @@ async fn git_host_webhook_push_fires_trigger() {
         .append_query_results([vec![
             test_project_gitea_connection_row_for_webhook_events_with_encrypted_secret(&ciphertext),
         ]])
+        .append_query_results([Vec::<gradient_entity::project_git_repository::Model>::new()])
         .append_query_results([vec![trigger_row(reporter_push_trigger(vec![]))]])
         .append_mocked_rows_for_repository_grant_check(
             test_project_gitea_connection_row_for_webhook_events_with_encrypted_secret(&ciphertext),
@@ -827,6 +829,7 @@ async fn post_signed_gitea_push_to_legacy_address_with_git_host_path_for_connect
     let db = mock_db()
         .append_query_results([vec![project_row("test-project")]])
         .append_query_results([vec![connection]])
+        .append_query_results([Vec::<gradient_entity::project_git_repository::Model>::new()])
         .append_query_results([Vec::<gradient_entity::task_trigger::Model>::new()])
         .append_query_results([Vec::<gradient_entity::task_trigger::Model>::new()])
         .into_connection();
@@ -906,6 +909,7 @@ async fn git_host_webhook_branch_glob_no_match_skipped() {
         .append_query_results([vec![
             test_project_gitea_connection_row_for_webhook_events_with_encrypted_secret(&ciphertext),
         ]])
+        .append_query_results([Vec::<gradient_entity::project_git_repository::Model>::new()])
         .append_query_results([vec![trigger_row(reporter_push_trigger(vec!["release/*"]))]])
         .append_mocked_rows_for_repository_grant_check(
             test_project_gitea_connection_row_for_webhook_events_with_encrypted_secret(&ciphertext),
@@ -1247,6 +1251,7 @@ async fn git_host_webhook_push_does_not_fire_releases_only_trigger() {
         .append_query_results([vec![
             test_project_gitea_connection_row_for_webhook_events_with_encrypted_secret(&ciphertext),
         ]])
+        .append_query_results([Vec::<gradient_entity::project_git_repository::Model>::new()])
         .append_query_results([vec![trigger_row(reporter_push_releases_only_trigger())]])
         .append_mocked_rows_for_repository_grant_check(
             test_project_gitea_connection_row_for_webhook_events_with_encrypted_secret(&ciphertext),
@@ -1289,6 +1294,7 @@ async fn github_app_webhook_push_fires_trigger() {
         .append_query_results([vec![
             build_instance_wide_git_host_connection_row_for_github_app_installation(),
         ]])
+        .append_query_results([Vec::<gradient_entity::project_git_repository::Model>::new()])
         .append_query_results([vec![trigger_row(reporter_push_trigger(vec![]))]])
         .append_mocked_rows_for_repository_grant_check(
             build_instance_wide_git_host_connection_row_for_github_app_installation(),
@@ -1438,6 +1444,7 @@ async fn github_app_webhook_no_matching_repo_returns_zero() {
         .append_query_results([vec![
             build_instance_wide_git_host_connection_row_for_github_app_installation(),
         ]])
+        .append_query_results([Vec::<gradient_entity::project_git_repository::Model>::new()])
         .append_query_results([vec![trigger_row(reporter_push_trigger(vec![]))]])
         .append_mocked_rows_for_repository_grant_check(
             build_instance_wide_git_host_connection_row_for_github_app_installation(),

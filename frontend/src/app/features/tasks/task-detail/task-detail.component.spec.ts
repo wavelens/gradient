@@ -126,6 +126,7 @@ function taskFor(
     kind: 'build_only' as const,
     channel_branch: null,
     managed: access.managed,
+    source_repository: null,
   };
 }
 

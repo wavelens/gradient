@@ -13,7 +13,7 @@ use sea_orm::sea_query::Expr;
 use sea_orm::sea_query::extension::postgres::PgExpr;
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, Condition, ConnectionTrait, DbErr, EntityTrait, IntoActiveModel,
-    JoinType, QueryFilter, QueryOrder, QuerySelect, RelationTrait, Select,
+    Iterable, JoinType, ModelTrait, QueryFilter, QueryOrder, QuerySelect, RelationTrait, Select,
 };
 
 pub async fn by_name<C: ConnectionTrait>(
@@ -41,6 +41,24 @@ pub async fn insert<C: ConnectionTrait>(db: &C, task: MTask) -> Result<MTask, Db
 
 pub async fn update<C: ConnectionTrait>(db: &C, task: ATask) -> Result<MTask, DbErr> {
     task.update(db).await
+}
+
+pub async fn update_changed<C: ConnectionTrait>(
+    db: &C,
+    stored: &MTask,
+    wanted: &MTask,
+) -> Result<Option<MTask>, DbErr> {
+    let mut row: ATask = stored.clone().into();
+    for column in CTask::iter() {
+        let value = wanted.get(column);
+        if value != stored.get(column) {
+            row.set(column, value);
+        }
+    }
+    if !row.is_changed() {
+        return Ok(None);
+    }
+    row.update(db).await.map(Some)
 }
 
 pub async fn move_to_project<C: ConnectionTrait>(
@@ -143,6 +161,32 @@ mod tests {
     use super::*;
     use gradient_fixtures::database::TestDatabase;
     use gradient_fixtures::rows;
+
+    #[tokio::test]
+    async fn only_a_different_row_is_written() {
+        let db = TestDatabase::create().await;
+        let conn = db.connection();
+        crate::rows::insert::<EUser, _>(&conn, rows::user())
+            .await
+            .expect("the owner is written");
+        crate::rows::insert::<EProject, _>(&conn, rows::project())
+            .await
+            .expect("the project is written");
+        let task = crate::rows::insert::<ETask, _>(&conn, rows::task())
+            .await
+            .expect("the task is written");
+
+        assert_eq!(update_changed(&conn, &task, &task).await.unwrap(), None);
+        let wanted = MTask {
+            wildcard: "packages.*".to_owned(),
+            ..task.clone()
+        };
+        assert_eq!(
+            update_changed(&conn, &task, &wanted).await.unwrap(),
+            Some(wanted)
+        );
+        db.finish().await;
+    }
 
     #[tokio::test]
     async fn repository_lookup_ignores_letter_case() {

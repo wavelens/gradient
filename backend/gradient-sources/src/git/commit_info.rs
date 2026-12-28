@@ -34,14 +34,21 @@ pub(crate) fn fetch_commit(
     run_blocking_libgit2_operation_with_git_credentials(
         credentials,
         BlockingGitFetchOperationLimits::server_operation_limits(),
-        || fetch_commit_into_temp_repo(url.git_connection_url(), refspec),
+        || fetch_commit_into_temp_repo(url.git_connection_url(), refspec, read_head_commit),
     )
 }
 
-fn fetch_commit_into_temp_repo(url: &str, refspec: &str) -> Result<HeadCommit, SourceError> {
-    let git_error = |e: git2::Error| SourceError::GitCommandFailed {
-        stderr: e.message().to_string(),
-    };
+pub(super) fn git_error(error: git2::Error) -> SourceError {
+    SourceError::GitCommandFailed {
+        stderr: error.message().to_string(),
+    }
+}
+
+pub(super) fn fetch_commit_into_temp_repo<T>(
+    url: &str,
+    refspec: &str,
+    read: impl FnOnce(&git2::Repository, &git2::Commit<'_>) -> Result<T, SourceError>,
+) -> Result<T, SourceError> {
     let temp_dir = tempfile::TempDir::new().map_err(|e| SourceError::FileRead {
         reason: e.to_string(),
     })?;
@@ -58,7 +65,13 @@ fn fetch_commit_into_temp_repo(url: &str, refspec: &str) -> Result<HeadCommit, S
         .revparse_single("FETCH_HEAD")
         .and_then(|o| o.peel_to_commit())
         .map_err(git_error)?;
+    read(&repo, &commit)
+}
 
+fn read_head_commit(
+    _repository: &git2::Repository,
+    commit: &git2::Commit<'_>,
+) -> Result<HeadCommit, SourceError> {
     Ok(HeadCommit {
         hash: commit.id().as_bytes().to_vec(),
         message: commit.message().unwrap_or("").trim().to_string(),

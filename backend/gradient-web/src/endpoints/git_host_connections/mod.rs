@@ -24,6 +24,7 @@ pub(crate) use summaries::{
 
 use crate::access::{Caller, ProjectAccess, load_project};
 use crate::audit::Audit;
+use crate::endpoints::projects::gradient_task_sync::start_gradient_toml_syncs;
 use crate::error::{WebError, WebResult};
 use crate::helpers::OptionExt;
 use crate::ip_allowlist::normalize_allowed_ips;
@@ -41,6 +42,9 @@ use gradient_ci::actions::{encrypt_secret_with_file, new_webhook_secret};
 use gradient_ci::github_app_connection::GithubAppConnectionInput;
 use gradient_db::git_host_connections::{self as connections, GitHostConnectionOwnerByDatabaseId};
 use gradient_db::lookup::{by_id, lock_for_admin_change};
+use gradient_db::project_git_repository::{
+    load_repositories_for_host_connection, update_task_polling_for_connection,
+};
 use gradient_git_host::repository_fit::GitHostConnectionAddress;
 use gradient_types::events::EventOwner;
 use gradient_types::events::audit::Action;
@@ -203,6 +207,7 @@ pub(crate) async fn link_fitting_tasks_with_repository_grant(
         .into_iter()
         .filter(|task| {
             !task.managed
+                && task.source_repository.is_none()
                 && task.git_host_connection.is_none()
                 && repository_fits_connection_with_known_host(&task.repository, connection)
         })
@@ -233,7 +238,7 @@ pub(crate) async fn link_fitting_tasks_with_repository_grant(
     let updated =
         connections::link_tasks_to_connection(db, &ids, connection.id, connection.reports_status)
             .await?;
-    crate::endpoints::tasks::triggers::replace_default_triggers(db, Some(connection), &updated)
+    gradient_db::default_task_triggers::replace_default_triggers(db, Some(connection), &updated)
         .await?;
     Ok(linked
         .into_iter()
@@ -478,6 +483,7 @@ pub(crate) async fn create(
         account_login: None,
         installer_github_user_id: None,
         pending_approval: false,
+        installation_suspended: false,
         created_by: Some(user),
         created_at: gradient_types::now(),
         managed: false,
@@ -587,7 +593,16 @@ pub(crate) async fn patch(
     let updated = connections::write_all_columns_of_git_host_connection(&txn, next)
         .await
         .map_err(|e| WebError::from_db_err(e, Resource::GitHostConnectionName))?;
+    let mut newly_receiving = Vec::new();
+    if updated.receives_events != current.receives_events {
+        if updated.receives_events {
+            newly_receiving = load_repositories_for_host_connection(&txn, id).await?;
+        } else {
+            update_task_polling_for_connection(&txn, &updated).await?;
+        }
+    }
     txn.commit().await?;
+    start_gradient_toml_syncs(&ci.db, newly_receiving);
     write_audit(audit, Action::GitHostConnectionUpdate, &updated).await;
     let mut out = response(
         &ci.db.web_db,
@@ -735,20 +750,10 @@ pub(crate) async fn delete(
     let txn = db.begin().await?;
     let connection = load_of_owner(&txn, owner, id).await?;
     reject_managed(&connection)?;
-    delete_connection_and_enable_task_polling(&txn, connection.clone()).await?;
+    connections::delete_connection_and_enable_task_polling(&txn, connection.clone()).await?;
     txn.commit().await?;
     write_audit(audit, Action::GitHostConnectionDelete, &connection).await;
     Ok(())
-}
-
-pub(crate) async fn delete_connection_and_enable_task_polling(
-    txn: &impl sea_orm::ConnectionTrait,
-    connection: MGitHostConnection,
-) -> Result<(), sea_orm::DbErr> {
-    let tasks = connections::list_unmanaged_tasks(txn, connection.id).await?;
-    let ids: Vec<TaskId> = tasks.iter().map(|task| task.id).collect();
-    crate::endpoints::tasks::triggers::replace_default_triggers(txn, None, &ids).await?;
-    gradient_db::rows::delete::<EGitHostConnection, _>(txn, connection).await
 }
 
 async fn sign_in_account(

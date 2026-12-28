@@ -119,7 +119,7 @@ pub enum TriggerConfig {
     },
 }
 
-pub(crate) fn deserialize_strict_trigger_config<'de, T, D>(deserializer: D) -> Result<T, D::Error>
+pub fn deserialize_strict_trigger_config<'de, T, D>(deserializer: D) -> Result<T, D::Error>
 where
     T: serde::de::DeserializeOwned + Serialize,
     D: serde::Deserializer<'de>,

@@ -19,6 +19,7 @@ mod response;
 mod trigger_webhook;
 mod untracked_repository_tasks;
 
+pub(crate) use fanout::glob_matches;
 use response::evaluation_start_error;
 pub use response::{
     IncomingWebhookResponse, QueuedEvaluation, SkippedTask, TaskEvaluationNotStartedReason,
@@ -250,7 +251,7 @@ async fn handle_github_app_webhook(
                 && let Ok(payload) =
                     serde_json::from_slice::<GitHubInstallationRepositoriesPayload>(body)
             {
-                switch_task_triggers_for_coverage(&ci.db.web_db, &connection, &payload).await?;
+                switch_task_triggers_for_coverage(&ci.db, &connection, &payload).await?;
                 let installer = payload.sender_id();
                 let added = payload.repositories_added();
                 let audit = Audit::new(ci.db.clone(), RequestInfo::default());

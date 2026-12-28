@@ -317,6 +317,9 @@ pub struct TaskResponse {
     pub created_by: Option<UserId>,
     pub created_at: chrono::NaiveDateTime,
     pub managed: bool,
+    #[serde(default)]
+    #[schema(required = true)]
+    pub source_repository: Option<ProjectGitRepositoryId>,
     pub keep_evaluations: i32,
     pub concurrency: ConcurrencyPolicy,
     pub wait_for_workers: bool,
@@ -481,6 +484,9 @@ pub struct TaskDetailsResponse {
     pub can_trigger: bool,
     pub permissions: Vec<Permission>,
     pub managed: bool,
+    #[serde(default)]
+    #[schema(required = true)]
+    pub source_repository: Option<ProjectGitRepositoryId>,
     #[serde(default)]
     #[schema(required = true)]
     pub kind: TaskKind,

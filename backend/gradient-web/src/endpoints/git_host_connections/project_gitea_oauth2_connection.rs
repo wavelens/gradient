@@ -549,6 +549,7 @@ async fn create_connection_from_sign_in(
         github_installation_id: None,
         account_login: None,
         installer_github_user_id: None,
+        installation_suspended: false,
         pending_approval: false,
         created_by: Some(user),
         created_at: now,

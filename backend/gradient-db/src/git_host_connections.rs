@@ -89,6 +89,19 @@ pub async fn list_git_host_connections_available_to_project<C: ConnectionTrait>(
         .await
 }
 
+pub async fn with_ids<C: ConnectionTrait>(
+    db: &C,
+    ids: &[GitHostConnectionId],
+) -> Result<Vec<MGitHostConnection>, DbErr> {
+    crate::fetch_in_chunks(ids, |chunk| async move {
+        EGitHostConnection::find()
+            .filter(CGitHostConnection::Id.is_in(chunk))
+            .all(db)
+            .await
+    })
+    .await
+}
+
 pub async fn by_name<C: ConnectionTrait>(
     db: &C,
     owner: GitHostConnectionOwnerByDatabaseId,
@@ -134,6 +147,68 @@ pub async fn by_github_installation_id<C: ConnectionTrait>(
         .filter(CGitHostConnection::GithubInstallationId.eq(installation_id))
         .one(db)
         .await
+}
+
+pub async fn lock_github_installation_for_update<C: ConnectionTrait>(
+    db: &C,
+    installation_id: i64,
+) -> Result<Option<MGitHostConnection>, DbErr> {
+    EGitHostConnection::find()
+        .filter(CGitHostConnection::GithubInstallationId.eq(installation_id))
+        .lock_exclusive()
+        .one(db)
+        .await
+}
+
+pub fn can_receive_events(connection: &MGitHostConnection) -> bool {
+    connection.receives_events && !connection.installation_suspended && !connection.pending_approval
+}
+
+pub async fn delete_connection_and_enable_task_polling<C: ConnectionTrait>(
+    db: &C,
+    connection: MGitHostConnection,
+) -> Result<(), DbErr> {
+    let locked = EGitHostConnection::find_by_id(connection.id)
+        .lock_exclusive()
+        .one(db)
+        .await?;
+    if locked.is_none() {
+        return Ok(());
+    }
+    let tasks: Vec<TaskId> = list_unmanaged_tasks(db, connection.id)
+        .await?
+        .into_iter()
+        .map(|task| task.id)
+        .collect();
+    crate::default_task_triggers::replace_default_triggers(db, None, &tasks).await?;
+    crate::rows::delete::<EGitHostConnection, _>(db, connection).await
+}
+
+pub async fn load_connection_with_shared_lock<C: ConnectionTrait>(
+    db: &C,
+    connection: GitHostConnectionId,
+) -> Result<Option<MGitHostConnection>, DbErr> {
+    EGitHostConnection::find_by_id(connection)
+        .lock_shared()
+        .one(db)
+        .await
+}
+
+pub async fn set_installation_suspended<C: ConnectionTrait>(
+    db: &C,
+    connection: GitHostConnectionId,
+    suspended: bool,
+) -> Result<(), DbErr> {
+    EGitHostConnection::update_many()
+        .col_expr(
+            CGitHostConnection::InstallationSuspended,
+            Expr::value(suspended),
+        )
+        .filter(CGitHostConnection::Id.eq(connection))
+        .filter(CGitHostConnection::InstallationSuspended.ne(suspended))
+        .exec(db)
+        .await?;
+    Ok(())
 }
 
 const PENDING_INSTALLATION_LIST_LIMIT: u64 = 100;

@@ -234,6 +234,56 @@ pub struct PatchProjectNixChannelRequest {
     pub url: String,
 }
 
+#[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Eq, utoipa::ToSchema)]
+pub struct ProjectTaskRepositorySummary {
+    pub id: ProjectGitRepositoryId,
+    #[serde(serialize_with = "crate::repository_login_removal::serialize_repo_url_without_login")]
+    pub repository: String,
+    pub git_host_connection: Option<GitHostConnectionId>,
+    pub git_host_connection_display_name: Option<String>,
+    pub sync_on_push: bool,
+    pub managed: bool,
+    pub created_by: Option<String>,
+    pub created_at: chrono::NaiveDateTime,
+    pub last_applied_commit_hash: Option<String>,
+    pub gradient_sync_finished_at: Option<chrono::NaiveDateTime>,
+    pub last_sync_failed: bool,
+    pub last_sync_error: Option<String>,
+    pub last_failed_commit_hash: Option<String>,
+    pub tasks: Vec<RepositoryTask>,
+}
+
+#[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Eq, utoipa::ToSchema)]
+pub struct RepositoryTask {
+    pub name: String,
+    pub display_name: String,
+    pub active: bool,
+}
+
+#[derive(Deserialize, Serialize, Debug, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AddRepositoryRequest {
+    pub repository: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_host_connection: Option<GitHostConnectionId>,
+}
+
+#[derive(Deserialize, Serialize, Debug, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PatchProjectRepositoryGitHostRequest {
+    #[serde(deserialize_with = "Option::deserialize")]
+    #[schema(required = true)]
+    pub git_host_connection: Option<GitHostConnectionId>,
+}
+
+#[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Eq, utoipa::ToSchema)]
+pub struct SyncOutcome {
+    pub commit_hash: String,
+    pub created_tasks: Vec<String>,
+    pub updated_tasks: Vec<String>,
+    pub deactivated_tasks: Vec<String>,
+}
+
 #[derive(Deserialize, Serialize, Debug, utoipa::ToSchema)]
 pub struct SopsRecipientResponse {
     pub age: Option<String>,
