@@ -108,7 +108,7 @@ The cap of 3600 lie below the 4000 of `WaitTimeRule`, so a long-waiting job can 
 `TransferLimitRule` can hold back a build with an upload or download over 1 MiB. The rule can reject the build while too many large transfers of other builds are due. Otherwise the rule can lower the score of the build.
 
 - Due: a transfer of a build that already started, either in progress or expected.
-- The upload limit is half of [`upload.concurrency`](configuration.md#upload), with a minimum of 1. A build with a large upload waits while at least that many other large uploads are due within 20 seconds of the upload time of that build itself. This limit only applies when those uploads need more than 20 seconds of storage time. Waiting builds yield job slots to builds on the critical path and to builds with small uploads.
+- The upload limit is half of [`upload.concurrency`](configuration.md#upload), with a minimum of 1. A build with a large upload waits while at least that many other large uploads are due within 20 seconds of the upload time of that build itself. Uploads that started earlier count too while the storage still has to store them at that time. This limit only applies when those uploads need more than 20 seconds of storage time. Waiting builds yield job slots to builds on the critical path and to builds with small uploads.
 - Builds with a large download wait while too many large downloads are due. The limit is [`nar.maxConcurrentDownloads`](configuration.md#nar). Downloads made directly from S3 count too.
 - Both limits grow by one transfer per 10 minutes that the build has waited. Every held build can start at some point.
 - Count one point per second of storage time for these transfers against the build score, up to 4000 points. Builds with a negative score have to wait.
@@ -123,7 +123,7 @@ The cap of 3600 lie below the 4000 of `WaitTimeRule`, so a long-waiting job can 
 | Due transfer | Window | Builds |
 |---|---|---|
 | Download | From now on | Missing NAR bytes over 1 MiB of builds before or in prefetch. Substitutions download from upstream caches and stay out |
-| Upload | Up to 20 seconds before or after the expected upload of the waiting build | Expected upload over 1 MiB of builds in upload and of builds with an expected upload in the window |
+| Upload | Up to 20 seconds before or after the expected upload of the waiting build, plus earlier uploads that the storage has not finished by then | Expected upload over 1 MiB of builds in upload and of builds with an expected upload in the window |
 
 - Storage backlog: seconds required by server storage for all counted transfers in one direction. Learned rates cover all transfers together.
 - Builds with a download over 1 MiB lose points for counted downloads. Builds with an expected upload over 1 MiB lose points for counted uploads.

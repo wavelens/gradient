@@ -106,23 +106,24 @@ A released job drops out of this count together with its slot.
 | `storage_backlog.download_secs` | Missing NAR bytes over 1 MiB of build jobs with no stage or in `Prefetch`, over `storage_download_rate_mbps`. Substitutions and jobs with `outputs_present` stay out |
 | `storage_backlog.expected_downloads` | Build jobs that count in `storage_backlog.download_secs` and are not a chain step |
 | `storage_backlog.prioritized_downloads` | Prioritized build jobs in `storage_backlog.expected_downloads` |
-| `storage_backlog.expected_uploads` | One entry per build job expected to upload over 1 MiB, no serialization. Fields `starts_in_secs`, `compressed_bytes`, `is_chain_step`, `prioritized`. List in `starts_in_secs` order |
+| `storage_backlog.expected_uploads` | One entry per build job expected to upload over 1 MiB, no serialization. Fields `starts_in_secs`, `stored_in_secs`, `compressed_bytes`, `is_chain_step`, `prioritized`. List in `starts_in_secs` order |
 | `storage_backlog.upload_secs` | Uploads of `expected_uploads` with `starts_in_secs <= UPLOAD_TIME_MARGIN_SECS`, over `storage_upload_rate_mbps`. Only for the decision record and the metric |
 
 - `upload_expected_at` is the assignment time plus `download_secs + path_secs + build_secs` of the winning `TimeEstimate`. Jobs taken over after a reconnect have no value and enter the list only in `Upload`.
 - `starts_in_secs` = `0` for jobs in `Upload` and for jobs with an `upload_expected_at` at most `UPLOAD_TIME_MARGIN_SECS` in the past. All later jobs have `upload_expected_at - now`. Jobs with an earlier `upload_expected_at` don't count.
+- `stored_in_secs` is the predicted finish time. `compute_upload_end_times` can assume sequential uploads in `starts_in_secs` order at `storage_upload_rate_mbps`. This value and `starts_in_secs` agree with no learned rate.
 - `expected_upload_bytes` = `output_nar_bytes * compressed_per_output_byte`. `compression_ratio` can replace missing `compressed_per_output_byte`.
     - `BUILD_SAMPLES_SINCE` can read the ratio of each earlier build from `cached_path.file_size`. The estimate can retain the median of builds for the same package.
     - `uncached_output_compression_ratio` in `loops/build.rs` can set the ratio of substitutions from `derivation_output.file_size`. Outputs that are already stored count as 0 bytes.
 - Directions without a learned rate get only 0 seconds.
-- `t_u` is the `secs_until_upload` of the candidate. `uploads_starting_near(t_u)` can return the uploads with `|starts_in_secs - t_u| <= UPLOAD_TIME_MARGIN_SECS` (20 seconds).
+- `t_u` is the `secs_until_upload` of the candidate. `uploads_active_near(t_u)` can return the uploads with `|starts_in_secs - t_u| <= UPLOAD_TIME_MARGIN_SECS` (20 seconds) and the earlier uploads with `stored_in_secs > t_u`.
 - `TransferLimitRule::veto` can reject a build job in two cases. `waited` is the number of full `HELD_BUILD_EXTRA_TRANSFER_WAIT_SECS` periods (600 seconds) since `ready_at`.
-    - Uploads: the upload of the job itself is over 1 MiB or has an unknown size. The number of `uploads_starting_near(t_u)` entries that aren't chain steps is at least `upload_concurrency.div_ceil(2) + waited`. The storage needs more than `UPLOAD_TIME_MARGIN_SECS` for these entries.
+    - Uploads: the upload of the job itself is over 1 MiB or has an unknown size. The number of `uploads_active_near(t_u)` entries that aren't chain steps is at least `upload_concurrency.div_ceil(2) + waited`. The storage needs more than `UPLOAD_TIME_MARGIN_SECS` for these entries.
     - Download: the size of the missing input is over 1 MiB and `expected_downloads >= max_concurrent_nar_downloads + waited`. Workers can fetch large files directly from S3. These downloads don't use download slots of the server. Other rules don't limit them across builds.
     - Jobs with `prioritized` only wait for uploads and downloads of other jobs with `prioritized`. The counts use `ExpectedUpload::prioritized` and `prioritized_downloads` instead of all entries. Both hold the value of the flag at the time of assignment.
 - Build job score = `-max(min(due_downloads + due_uploads, MAX_TRANSFER_PENALTY) - seconds_since_ready, 0)` at 1 point per second.
     - `due_downloads` = `storage_backlog.download_secs` for a missing input size over 1 MiB, else 0. Substitutions get 0. Jobs with `outputs_present` get 0 too.
-    - `due_uploads` = `upload_storage_secs(uploads_starting_near(t_u))` for the job's own uploads over 1 MiB or with an unknown size, otherwise 0.
+    - `due_uploads` = `upload_storage_secs(uploads_active_near(t_u))` for the job's own uploads over 1 MiB or with an unknown size, otherwise 0.
 - This rule gives neither cost nor veto to the chain step (`ChainRank::is_chain_step`) and to jobs in `WorkerContext::waiting_build_id`. Those builds hold a RAM reservation on a worker. A veto ends that reservation.
 - Jobs with `prioritized`, `build_request` or `ifd` get the same cost. Jobs with `build_request` or `ifd` also get the same limits.
 - Upload acceptance on the server can limit storage bandwidth with `upload.concurrency` and `upload.bytesBudget`. Reservations keep build RAM until the end of the upload.
