@@ -13,7 +13,8 @@ use gradient_wire::types::{BuildSpecKind, ComputeStep, ResourceUsageSegment};
 
 use crate::estimate::BuildEstimate;
 use crate::score::weights::{
-    CHAIN_FULL_POINTS_SECONDS, CHAIN_STEP_SHARE, MEDIAN_DELAY_START_COUNT, UPLOAD_TIME_MARGIN_SECS,
+    CHAIN_FULL_POINTS_SECONDS, CHAIN_STEP_SHARE, MEDIAN_DELAY_START_COUNT,
+    MIN_COUNTED_START_DELAY_SECS, UPLOAD_TIME_MARGIN_SECS,
 };
 use crate::worker_caps::WorkerNeeds;
 
@@ -60,9 +61,11 @@ impl InstanceContext {
             return 0.0;
         };
         let idle_secs = durations.idle_before_first.as_secs_f64();
-        similar_idle_median_start_delay(samples, idle_secs).map_or(0.0, |delay_secs| {
-            (delay_secs - durations.first_assignment_age.as_secs_f64()).max(0.0)
-        })
+        similar_idle_median_start_delay(samples, idle_secs)
+            .filter(|delay_secs| *delay_secs >= MIN_COUNTED_START_DELAY_SECS)
+            .map_or(0.0, |delay_secs| {
+                (delay_secs - durations.first_assignment_age.as_secs_f64()).max(0.0)
+            })
     }
 
     pub fn stored_per_nar_byte(&self) -> f64 {
@@ -576,7 +579,7 @@ mod tests {
         ]);
 
         let start = |durations| instance.seconds_until_job_start(Some("w1"), durations);
-        assert_eq!(start(some_first_assignment_durations(45, 0)), 0.1);
+        assert_eq!(start(some_first_assignment_durations(45, 0)), 0.0);
         assert_eq!(start(some_first_assignment_durations(1800, 0)), 52.0);
         assert_eq!(start(some_first_assignment_durations(1800, 20)), 32.0);
         assert_eq!(start(some_first_assignment_durations(1800, 60)), 0.0);
@@ -585,6 +588,18 @@ mod tests {
             instance.seconds_until_job_start(Some("w2"), some_first_assignment_durations(1800, 0)),
             0.0
         );
+    }
+
+    #[test]
+    fn start_delays_below_five_seconds_count_as_none() {
+        for (delay_secs, counted_secs) in [(0.4, 0.0), (4.9, 0.0), (5.0, 5.0), (50.0, 50.0)] {
+            let instance = scoring_context_from_idle_start_pairs(&[(600.0, delay_secs); 3]);
+            assert_eq!(
+                instance
+                    .seconds_until_job_start(Some("w1"), some_first_assignment_durations(600, 0)),
+                counted_secs
+            );
+        }
     }
 
     #[test]

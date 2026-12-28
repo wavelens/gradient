@@ -8119,10 +8119,14 @@ mod tests {
     }
 
     fn scoring_context_late_start_after_idle() -> InstanceContext {
+        scoring_context_with_start_delay(50.0)
+    }
+
+    fn scoring_context_with_start_delay(start_delay_secs: f64) -> InstanceContext {
         let samples = [60.0, 600.0, 6000.0]
             .map(|idle_secs| gradient_pool::score::WorkerStartSample {
                 idle_secs,
-                start_delay_secs: 50.0,
+                start_delay_secs,
             })
             .to_vec();
         InstanceContext {
@@ -8209,17 +8213,29 @@ mod tests {
         other_worker: &str,
         other_caps: WorkerCaps,
     ) -> Option<String> {
+        take_adjusted_build(
+            other_worker,
+            other_caps,
+            &scoring_context_late_start_after_idle(),
+            |build| {
+                build.ready_at = gradient_types::now() - chrono::Duration::seconds(ready_secs);
+            },
+        )
+    }
+
+    fn take_adjusted_build(
+        other_worker: &str,
+        other_caps: WorkerCaps,
+        instance: &InstanceContext,
+        adjust: impl FnOnce(&mut PendingComputeJob),
+    ) -> Option<String> {
         let mut tracker = JobTracker::new();
         tracker.replace_connected_workers(vec![
             ("w1".into(), ProjectAccess::AllProjects, idle_build_caps()),
             (other_worker.into(), ProjectAccess::AllProjects, other_caps),
         ]);
-        let PendingJob::Compute(mut build) = build_job(ProjectId::now_v7(), vec![]) else {
-            unreachable!("build_job builds a build");
-        };
-        build.ready_at = gradient_types::now() - chrono::Duration::seconds(ready_secs);
-        tracker.add_pending("build:a".into(), PendingJob::Compute(build));
-        take_build_after_idle(&mut tracker, &[], &scoring_context_late_start_after_idle())
+        tracker.add_pending("build:a".into(), build_with_inputs(&[], 0, adjust));
+        take_build_after_idle(&mut tracker, &[], instance)
     }
 
     #[test]
@@ -8232,6 +8248,17 @@ mod tests {
             take_build_ready_for(51, "w2", full()).as_deref(),
             Some("build:a")
         );
+    }
+
+    #[test]
+    fn awake_worker_does_not_leave_a_build_to_a_full_worker() {
+        let taken = take_adjusted_build(
+            "w2",
+            build_caps(&["x86_64-linux"], &[]),
+            &scoring_context_with_start_delay(0.4),
+            |_| {},
+        );
+        assert_eq!(taken.as_deref(), Some("build:a"));
     }
 
     #[test]
