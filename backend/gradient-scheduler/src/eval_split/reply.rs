@@ -28,8 +28,9 @@ use tracing::{info, warn};
 
 use super::planner::{CostIndex, ListedSet, plan_shards};
 use super::split_params;
-use crate::Scheduler;
+use crate::cluster::Failure;
 use crate::jobs::parse_eval_job_key;
+use crate::{ReportedTimeline, Scheduler};
 
 pub const RETRY_AFTER_MS: u32 = 1000;
 
@@ -238,15 +239,19 @@ impl Scheduler {
 
     async fn fail_split_primary(&self, worker_id: &str, job_id: &str, error: &str) -> Result<()> {
         warn!(%job_id, %error, "failing the split primary so the attempt retries");
-        self.handle_job_failed(
-            worker_id,
-            job_id,
-            error,
-            BuildFailureKind::Transient,
-            &[],
-            None,
-        )
-        .await?;
+        if let Some((_, assignment)) = self
+            .get_job_and_assignment_id_for_reporting_worker(worker_id, job_id, "evaluation source")
+            .await?
+        {
+            let failure = Failure {
+                error: error.to_owned(),
+                kind: BuildFailureKind::Transient,
+                missing_paths: Vec::new(),
+            };
+            let report = ReportedTimeline::received(Vec::new(), 0);
+            self.handle_job_failed(worker_id, job_id, assignment, failure, None, report)
+                .await?;
+        }
         self.abort_job(worker_id, job_id.to_owned(), error.to_owned())
             .await;
 

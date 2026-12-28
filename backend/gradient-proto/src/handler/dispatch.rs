@@ -8,8 +8,9 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
 
-use gradient_scheduler::Scheduler;
+use gradient_scheduler::cluster::Failure;
 use gradient_scheduler::jobs::{Assignment, AssignmentMessage, DispatchAction};
+use gradient_scheduler::{ReportedTimeline, Scheduler};
 use gradient_types::ids::{DerivationBuildId, DispatchedJobId};
 use gradient_util::telemetry::{STATS, metric};
 use gradient_wire::messages::{BuildFailureKind, ClusterMembership, ServerMessage};
@@ -256,15 +257,16 @@ async fn send_assign_job_with_capabilities(
         )
         .await;
     }
+    let assignment_id = assignment.assignment_id();
     let Some(mapper) = project_mapper(&session.handles.db, assignment.project_id).await else {
-        fail_unmappable(session, &job_id).await;
+        fail_unmappable(session, &job_id, assignment_id).await;
         return Ok(true);
     };
     let is_exec = matches!(assignment.job, Job::Exec(_));
     session.active.insert(
         job_id.clone(),
         ActiveJob {
-            assignment_id: assignment.assignment_id(),
+            assignment_id,
             pending: assignment.pending.clone(),
             cluster: cluster.as_ref().and_then(|m| m.attempt.parse().ok()),
             input_closure_set: Default::default(),
@@ -272,7 +274,6 @@ async fn send_assign_job_with_capabilities(
             cache_full_refusal: false,
         },
     );
-    let assignment_id = assignment.assignment_id().to_string();
     let uncommitted_input_paths = assignment.uncommitted_input_paths().to_vec();
     let sent = send_job_with_credentials(
         &session.writer,
@@ -283,7 +284,7 @@ async fn send_assign_job_with_capabilities(
         |job, ssh_key, ssh_host_keys, https_git_credentials, git_credential_scope| {
             let assign = ServerMessage::AssignJob {
                 job_id: job_id.clone(),
-                assignment_id,
+                assignment_id: assignment_id.to_string(),
                 job,
                 cluster: cluster.map(Box::new),
                 ssh_key,
@@ -300,7 +301,12 @@ async fn send_assign_job_with_capabilities(
     match sent {
         Err(SendJobError::JobRefused(message)) if !is_exec => {
             session.active.remove(&job_id);
-            fail_unsent_job(session, &job_id, &message, BuildFailureKind::Permanent).await;
+            let failure = Failure {
+                error: message,
+                kind: BuildFailureKind::Permanent,
+                missing_paths: Vec::new(),
+            };
+            fail_unsent_job(session, &job_id, assignment_id, failure).await;
             Ok(true)
         }
         sent => sent,
@@ -312,6 +318,7 @@ async fn send_inputs_committed(session: &DispatchSession, assignment: Assignment
         return true;
     }
     let job_id = assignment.job_id().to_owned();
+    let assignment_id = assignment.assignment_id();
     let (
         DispatchAction::EarlyAssignmentInputsCommitted {
             committed_input_paths,
@@ -325,7 +332,7 @@ async fn send_inputs_committed(session: &DispatchSession, assignment: Assignment
         return true;
     };
     let Some(mapper) = project_mapper(&session.handles.db, assignment.project_id).await else {
-        fail_unmappable(session, &job_id).await;
+        fail_unmappable(session, &job_id, assignment_id).await;
         return abort_and_remove_job(session, job_id, UNMAPPABLE_STORE_PATHS.to_owned()).await;
     };
     let request = SharedBuildRequest {
@@ -382,25 +389,32 @@ async fn abort_running_job(
 
 const UNMAPPABLE_STORE_PATHS: &str = "the project's store paths cannot be mapped";
 
-async fn fail_unmappable(session: &DispatchSession, job_id: &str) {
-    fail_unsent_job(
-        session,
-        job_id,
-        UNMAPPABLE_STORE_PATHS,
-        BuildFailureKind::Transient,
-    )
-    .await;
+async fn fail_unmappable(session: &DispatchSession, job_id: &str, assignment_id: DispatchedJobId) {
+    let failure = Failure {
+        error: UNMAPPABLE_STORE_PATHS.to_owned(),
+        kind: BuildFailureKind::Transient,
+        missing_paths: Vec::new(),
+    };
+    fail_unsent_job(session, job_id, assignment_id, failure).await;
 }
 
 async fn fail_unsent_job(
     session: &DispatchSession,
     job_id: &str,
-    message: &str,
-    kind: BuildFailureKind,
+    assignment_id: DispatchedJobId,
+    failure: Failure,
 ) {
+    let report = ReportedTimeline::received(Vec::new(), 0);
     let failed = session
         .scheduler
-        .handle_job_failed(&session.peer_id, job_id, message, kind, &[], None)
+        .handle_job_failed(
+            &session.peer_id,
+            job_id,
+            assignment_id,
+            failure,
+            None,
+            report,
+        )
         .await;
     if let Err(e) = failed {
         warn!(peer_id = %session.peer_id, %job_id, error = %e, "releasing an unsent job failed");
@@ -414,6 +428,7 @@ mod tests {
 
     use bytes::Bytes;
     use gradient_entity::derivation_build::BuildStatus;
+    use gradient_entity::dispatched_job::{DispatchedJobOutcome, Entity as EDispatchedJob};
     use gradient_entity::evaluation::EvaluationStatus;
     use gradient_entity::{
         EXAMPLE_ORIGINAL_HASH, EXAMPLE_STORED_HASH, RotatedHashMapping, UnresolvableProjectMapping,
@@ -549,6 +564,51 @@ mod tests {
             decode(sent.recv().await.unwrap()),
             ServerMessage::AbortJob { job_id, .. } if job_id == "build:a"
         ));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn failed_build_job_closes_dispatched_row() {
+        let db = shape()
+            .evaluation(EvaluationId::now_v7())
+            .evaluation_status(EvaluationStatus::Building)
+            .derivation(&format!("/nix/store/{}-a.drv", "1".repeat(32)))
+            .entry_point("packages.x86_64-linux.a")
+            .job()
+            .build_status(BuildStatus::Building)
+            .open_assignment()
+            .into_database()
+            .await;
+        let row = db.rows::<EDispatchedJob>().await.remove(0);
+        let state = TestState::new()
+            .worker_db(db.connection())
+            .web_db(db.connection())
+            .cache_db(db.connection())
+            .store_path_mapping(Arc::new(UnresolvableProjectMapping));
+        let (session, _sent) = make_dispatch_session(state, ActiveJobs::default()).await;
+        session
+            .scheduler
+            .spawn_core(None)
+            .await
+            .expect("core actor");
+        let mut job =
+            early_assignment_job(ProjectId::now_v7(), DerivationBuildId::now_v7(), vec![]);
+        job.assignment_record.assignment_id = row.id;
+
+        assert!(send_inputs_committed(&session, job).await);
+
+        let closed = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let row = db.rows::<EDispatchedJob>().await.remove(0);
+                if row.finished_at.is_some() {
+                    return row.outcome;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the row of the unsent job closes");
+        assert_eq!(closed, Some(DispatchedJobOutcome::Failed));
+        db.finish().await;
     }
 
     #[tokio::test(flavor = "multi_thread")]

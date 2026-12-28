@@ -468,13 +468,11 @@ pub async fn finish_dispatched_job<C: ConnectionTrait>(
     db: &C,
     dispatched_job: DispatchedJobId,
     received_at: chrono::NaiveDateTime,
+    outcome: DispatchedJobOutcome,
 ) -> Result<u64, DbErr> {
     let finished = EDispatchedJob::update_many()
         .col_expr(CDispatchedJob::FinishedAt, Expr::value(received_at))
-        .col_expr(
-            CDispatchedJob::Outcome,
-            Expr::value(i16::from(DispatchedJobOutcome::Completed)),
-        )
+        .col_expr(CDispatchedJob::Outcome, Expr::value(i16::from(outcome)))
         .filter(CDispatchedJob::Id.eq(dispatched_job))
         .filter(CDispatchedJob::FinishedAt.is_null())
         .exec(db)

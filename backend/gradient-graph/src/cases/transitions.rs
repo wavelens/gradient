@@ -6,8 +6,10 @@
 
 use std::collections::BTreeSet;
 
+use chrono::DateTime;
 use gradient_entity::build::BuildStatus;
 use gradient_entity::build_attempt::{AttemptFailureReason, AttemptOutcome};
+use gradient_entity::dispatched_job::DispatchedJobOutcome;
 use gradient_entity::evaluation::EvaluationStatus;
 use gradient_entity::ids::{CacheId, EvaluationId};
 use gradient_fixtures::shape::{Shape, build_assignment, shape};
@@ -599,6 +601,8 @@ async fn t18_late_permanent_failure_report_from_old_dispatch_after_thaw_keeps_bu
         missing_paths: Vec::new(),
         dispatch_that_reported_failure: Some(FailedBuildDispatchReport {
             dispatched_job: dispatch_row_id_for_evaluation_before_abort,
+            received_at: gradient_types::now(),
+            outcome: DispatchedJobOutcome::Failed,
             substitute: false,
             build_context: serde_json::json!({}),
             metrics: None,
@@ -617,6 +621,54 @@ async fn t18_late_permanent_failure_report_from_old_dispatch_after_thaw_keeps_bu
         "Consumer A2 in E2 is still Created after step 4."
     );
     case.finish().await;
+}
+
+#[tokio::test]
+async fn failed_build_closes_dispatched_job() {
+    let e1 = EvaluationId::now_v7();
+    for (kind, outcome) in [
+        (BuildFailureKind::Permanent, DispatchedJobOutcome::Failed),
+        (BuildFailureKind::Canceled, DispatchedJobOutcome::Abandoned),
+    ] {
+        let case = Case::start(chain(e1).evaluation_status(EvaluationStatus::Building)).await;
+        let dispatched_job = case
+            .assigned(e1, B, false)
+            .await
+            .expect("the claim of B is accepted");
+        case.build_started(B).await;
+        let received_at = DateTime::from_timestamp(1_700_000_000, 0)
+            .unwrap()
+            .naive_utc();
+
+        case.transition(Transition::BuildFailed {
+            shared_build: case.sb(B).await.id,
+            error: "the builder exited with code 1".into(),
+            log_banner: String::new(),
+            kind,
+            missing_paths: Vec::new(),
+            dispatch_that_reported_failure: Some(FailedBuildDispatchReport {
+                dispatched_job,
+                received_at,
+                outcome,
+                substitute: false,
+                build_context: json!({}),
+                metrics: None,
+            }),
+        })
+        .await;
+
+        let rows = case
+            .db
+            .rows::<gradient_entity::dispatched_job::Entity>()
+            .await;
+        let closed: Vec<_> = rows
+            .iter()
+            .filter(|row| row.id == dispatched_job)
+            .map(|row| (row.finished_at, row.outcome))
+            .collect();
+        assert_eq!(closed, [(Some(received_at), Some(outcome))], "{kind:?}");
+        case.finish().await;
+    }
 }
 
 #[tokio::test]
@@ -927,6 +979,8 @@ async fn t12_worker_failure_report_after_build_regressed_from_queued_to_created_
         missing_paths: Vec::new(),
         dispatch_that_reported_failure: Some(FailedBuildDispatchReport {
             dispatched_job: dispatched_job_id,
+            received_at: gradient_types::now(),
+            outcome: DispatchedJobOutcome::Failed,
             substitute: false,
             build_context: serde_json::json!({}),
             metrics: None,
@@ -1184,6 +1238,8 @@ async fn two_projects_alternate_dispatch_of_one_shared_build_each_killed_out_of_
             missing_paths: Vec::new(),
             dispatch_that_reported_failure: Some(FailedBuildDispatchReport {
                 dispatched_job,
+                received_at: gradient_types::now(),
+                outcome: DispatchedJobOutcome::Failed,
                 substitute: false,
                 build_context: serde_json::json!({}),
                 metrics: Some(BuildMetrics {

@@ -140,7 +140,6 @@ pub enum UnclaimedReason {
 
 pub struct Released {
     pub job: Option<PendingJob>,
-    pub dispatched_job: Option<DispatchedJobId>,
     pub worker_idle: bool,
 }
 
@@ -3129,18 +3128,13 @@ impl CoreActor {
                 reply,
             } => {
                 let worker_idle = core.release_job(&worker, &job_id);
-                let dispatched_job = core.tracker.active_dispatch_id(&worker, &job_id);
                 let job = core
                     .tracker
                     .is_active_job_on_worker(&worker, &job_id)
                     .then(|| core.tracker.remove_active(&job_id))
                     .flatten()
                     .or_else(|| core.tracker.take_finished_job(&worker, &job_id));
-                let _ = reply.send(Released {
-                    job,
-                    dispatched_job,
-                    worker_idle,
-                });
+                let _ = reply.send(Released { job, worker_idle });
             }
             SchedulerMsg::JobFinished {
                 worker,

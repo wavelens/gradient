@@ -9,13 +9,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gradient_db::lookup::by_id;
+use gradient_db::scheduling::assignment_record::{abandon_open_assignments, shared_build_of_key};
 use gradient_db::status::{
     BuildRefusal, EvaluationAbortReasonWithUserIdAndReplacementId, EvaluationAborter,
     EvaluationWarning, abort_waiting_evaluation_if_unchanged, mark_evaluation_aborted,
 };
 use gradient_entity::evaluation::AbortReason;
 use gradient_entity::evaluation::EvaluationStatus;
-use gradient_graph::{GcRequest, Transition};
+use gradient_graph::{GcRequest, OrphanCause, Transition};
 use gradient_types::*;
 use tracing::{info, warn};
 
@@ -402,16 +403,18 @@ impl Scheduler {
             return;
         }
         let assignments: Vec<DispatchedJobId> = dropped.iter().map(|(_, id)| *id).collect();
-        if let Err(e) = gradient_db::scheduling::assignment_record::abandon_open_assignments(
-            &self.db.worker_db,
-            &assignments,
-        )
-        .await
-        {
-            warn!(error = %e, "failed to close the dispatch rows of dropped jobs");
-        }
+        let closed = abandon_open_assignments(&self.db.worker_db, &assignments)
+            .await
+            .unwrap_or_else(|e| {
+                warn!(error = %e, "failed to close the dispatch rows of dropped jobs");
+                Vec::new()
+            });
+        let mut closed_builds = Vec::new();
         for (job_id, _) in dropped {
             if self.cluster.book.attempt_of(job_id).await.is_none() {
+                if shared_build_of_key(job_id).is_some() && closed.contains(job_id) {
+                    closed_builds.push(job_id.clone());
+                }
                 continue;
             }
             let report = crate::cluster::MemberReport::Aborted { job: None };
@@ -419,6 +422,14 @@ impl Scheduler {
                 warn!(error = %e, %job_id, "settling a dropped cluster member failed");
             }
         }
+        crate::build::requeue_closed_keys(
+            &self.db,
+            &self.graph,
+            &closed_builds,
+            &Default::default(),
+            OrphanCause::AssignmentNotAccepted,
+        )
+        .await;
     }
 
     pub async fn abort_evaluation_jobs(

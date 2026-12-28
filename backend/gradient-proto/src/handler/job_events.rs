@@ -14,14 +14,13 @@ use std::time::{Duration, Instant};
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use gradient_graph::writer::RECORD_ROW_COUNT_RANGE;
+use gradient_scheduler::cluster::Failure;
 use gradient_scheduler::{CheckedEvaluationReport, ReportedTimeline, Scheduler};
 use gradient_types::ids::{DispatchedJobId, EvaluationId};
 use gradient_util::shutdown::Shutdown;
 use gradient_util::sync::Mutex;
 use gradient_util::telemetry::STATS;
-use gradient_wire::types::{
-    BuildFailureKind, BuildMetrics, ExecMetrics, FinishedShard, InputOutcome,
-};
+use gradient_wire::types::{BuildMetrics, ExecMetrics, FinishedShard, InputOutcome};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 use tokio::task::{JoinError, JoinHandle, JoinSet};
 use tracing::{Instrument as _, debug, debug_span, error, info, info_span, warn};
@@ -58,10 +57,10 @@ pub(super) enum JobEvent {
     },
     Failed {
         job_id: String,
-        error: String,
-        kind: BuildFailureKind,
-        missing_paths: Vec<String>,
+        assignment_id: DispatchedJobId,
+        failure: Failure,
         metrics: Option<BuildMetrics>,
+        report: ReportedTimeline,
     },
     ImportRequest {
         job_id: String,
@@ -654,12 +653,12 @@ impl ApplyJobEvent for SchedulerJobEvents {
             } => self.completed(job_id, assignment_id, report).await,
             JobEvent::Failed {
                 job_id,
-                error,
-                kind,
-                missing_paths,
+                assignment_id,
+                failure,
                 metrics,
+                report,
             } => {
-                self.failed(job_id, error, kind, missing_paths, metrics)
+                self.failed(job_id, assignment_id, failure, metrics, report)
                     .await
             }
             JobEvent::ImportRequest {
@@ -972,15 +971,15 @@ impl SchedulerJobEvents {
     async fn failed(
         &self,
         job_id: String,
-        error: String,
-        kind: BuildFailureKind,
-        missing_paths: Vec<String>,
+        assignment_id: DispatchedJobId,
+        failure: Failure,
         metrics: Option<BuildMetrics>,
+        report: ReportedTimeline,
     ) {
         let peer_id = self.peer_id.as_str();
         if let Err(e) = self
             .scheduler
-            .handle_job_failed(peer_id, &job_id, &error, kind, &missing_paths, metrics)
+            .handle_job_failed(peer_id, &job_id, assignment_id, failure, metrics, report)
             .await
         {
             error!(%peer_id, %job_id, error = %e, "handle_job_failed failed");

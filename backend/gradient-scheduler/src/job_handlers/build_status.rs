@@ -30,6 +30,7 @@ use gradient_graph::{
 use gradient_types::*;
 use gradient_wire::types::{BuildFailureKind, BuildMetrics, BuildOutput};
 
+use super::timeline::failed_job_outcome;
 use crate::actor::SchedulerMsg;
 use crate::cluster::{Failure, MemberReport};
 use crate::exec_secrets::SecretResolutionError;
@@ -278,7 +279,7 @@ impl Scheduler {
             missing_paths: Vec::new(),
         });
         let outcome = match &failure {
-            Some(failure) => crate::failed_job_outcome(failure.kind),
+            Some(failure) => failed_job_outcome(failure.kind),
             None => DispatchedJobOutcome::Completed,
         };
         self.enqueue_job_timeline(dispatched_job, outcome, report);
@@ -325,6 +326,7 @@ impl Scheduler {
                 &self.db.worker_db,
                 job_completion.dispatched_job,
                 job_completion.received_at,
+                DispatchedJobOutcome::Completed,
             )
             .await
         {
@@ -505,11 +507,14 @@ impl Scheduler {
         &self,
         worker_id: &str,
         job_id: &str,
-        error: &str,
-        kind: BuildFailureKind,
-        missing_paths: &[String],
+        dispatched_job: DispatchedJobId,
+        failure: Failure,
         metrics: Option<BuildMetrics>,
+        report: ReportedTimeline,
     ) -> Result<()> {
+        let received_at = report.received_at;
+        let outcome = failed_job_outcome(failure.kind);
+        self.enqueue_job_timeline(dispatched_job, outcome, report);
         let worker = worker_id.to_owned();
         let released = self
             .call(|reply| SchedulerMsg::Release {
@@ -518,12 +523,12 @@ impl Scheduler {
                 reply,
             })
             .await?;
-        let (Some(job), Some(dispatched_job)) = (released.job, released.dispatched_job) else {
+        let Some(job) = released.job else {
             warn!(%job_id, "job_failed for unknown job");
             return Ok(());
         };
         let out_of_memory = metrics.as_ref().is_some_and(|metrics| metrics.oom_killed);
-        if kind == BuildFailureKind::Transient && !out_of_memory {
+        if failure.kind == BuildFailureKind::Transient && !out_of_memory {
             self.cast(SchedulerMsg::RecordFailedWorker {
                 worker: worker_id.to_owned(),
                 job_id: job_id.to_owned(),
@@ -536,20 +541,16 @@ impl Scheduler {
             })
             .await?;
         }
-        if kind == BuildFailureKind::InputsUnavailable && !missing_paths.is_empty() {
+        if failure.kind == BuildFailureKind::InputsUnavailable && !failure.missing_paths.is_empty()
+        {
             let graph = Arc::clone(&self.graph);
-            let store_paths = missing_paths.to_vec();
+            let store_paths = failure.missing_paths.clone();
             self.db.shutdown.spawn(async move {
                 if let Err(e) = graph.check_and_repair_store_paths(&store_paths).await {
                     warn!(error = %e, "check of reported stored paths failed");
                 }
             });
         }
-        let failure = Failure {
-            error: error.to_owned(),
-            kind,
-            missing_paths: missing_paths.to_vec(),
-        };
         if self.cluster.book.attempt_of(job_id).await.is_some() {
             return Box::pin(self.on_cluster_member_closed(
                 job_id,
@@ -567,6 +568,8 @@ impl Scheduler {
             .await?;
         let dispatch_that_reported_failure = FailedBuildDispatchReport {
             dispatched_job,
+            received_at,
+            outcome,
             substitute: build.substitute,
             build_context: build.build_context(),
             metrics,

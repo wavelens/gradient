@@ -137,6 +137,7 @@ A `dispatched_job` row records that a job went out. `claim_assignment` writes th
 | Terminal report from the worker, matched on the assignment ID | `Completed` / `Failed` |
 | Worker `JobFailed` of kind `Aborted` (confirmed server abort) or `Canceled` (worker stopped), with `failed_job_outcome` | `Abandoned` |
 | Claim whose `Assigned` transition failed or exceeded its budget (`assignment.rs`) | `Abandoned` |
+| Failures before build jobs reach a worker (missing input paths, job rejection, assignment that cannot be sent) | `Failed`, or `Abandoned` after an abort |
 | Worker rejection of the assignment (`withdraw_assignment`) | `Abandoned` |
 | Reclaim grace over (`unreclaimed-job-sweep`), or the job missing from `RunningJobs` | `Abandoned` |
 | Session end without reclaim (cluster members other than multi-node exec nodes, server-dialed sessions, protocol below 42, grace `0`) | `Abandoned` |
@@ -146,6 +147,7 @@ A `dispatched_job` row records that a job went out. `claim_assignment` writes th
 | Worker connection closed past its hold without a reconnect (`closed-worker-job-requeuer`) | `Abandoned` |
 | Overdue abort reap (`unreclaimed-job-sweep`) | `Abandoned` |
 
+- The graph writer can close the row of a failed build inside the build state transaction. An open row can leave a queued build in the queue even when that build doesn't meet its start condition.
 - `Abandoned` and `Failed` differ. The build can have succeeded before the server lost contact. These rows stay out of the board's failure rates and of history-based scoring.
 
 ## Missing Inputs

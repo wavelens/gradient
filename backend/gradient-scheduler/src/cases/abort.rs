@@ -16,19 +16,19 @@ use gradient_entity::cache_upstream::CacheUpstreamKind;
 use gradient_entity::dispatched_job::DispatchedJobOutcome;
 use gradient_entity::evaluation::{AbortReason, EvaluationStatus};
 use gradient_entity::evaluation_message::MessageLevel;
-use gradient_entity::ids::{CacheId, CacheUpstreamId, EvaluationId};
+use gradient_entity::ids::{CacheId, CacheUpstreamId, DispatchedJobId, EvaluationId};
 use gradient_entity::project_cache::CacheSubscriptionMode;
 use gradient_entity::user;
 use gradient_fixtures::shape::shape;
-use gradient_graph::NarCommit;
+use gradient_graph::{NarCommit, Transition};
 use gradient_pool::session_port::SessionSignal;
 use gradient_types::waiting_reason::{UnmetRequirement, WaitingReason};
 use gradient_wire::types::{BuildFailureKind, BuildMetrics, BuildSpecKind, Job, JobKind};
 
 use super::{
     A, A_OUT, ARM, B, B_OUT, C, C_OUT, CaseShapes, D, D_OUT, N, N_OUT, SchedulerCase,
-    UpstreamServer, X86, ago, attr_of, build_output, eval_key, failure, is_recent, output_nar,
-    planned_targets, w_all,
+    UpstreamServer, X86, ago, attr_of, build_output, drv, eval_key, failure, is_recent, output_nar,
+    planned_targets, test_derivation_store_file_name, w_all, with_attr, with_output,
 };
 
 const W1: &str = "w1";
@@ -797,6 +797,76 @@ async fn a07_an_unconfirmed_abort_is_reaped_after_the_grace() {
     assert_eq!(case.signals(W1), vec![], "after 5: signals(W1)");
     case.check("step 5").await;
 
+    case.finish().await;
+}
+
+async fn aborted_assignment_case() -> (SchedulerCase, EvaluationId, String, DispatchedJobId) {
+    let (e1, e2) = (EvaluationId::now_v7(), EvaluationId::now_v7());
+    let case = SchedulerCase::start(
+        shape()
+            .one(e1, B, B_OUT)
+            .evaluation(e2)
+            .evaluation_status(EvaluationStatus::EvaluatingDerivation),
+    )
+    .await;
+    case.connect(W1, w_all()).await;
+    let b = case.key(B).await;
+    case.admit_startable_moves().await;
+    let assignment = case
+        .request_job(W1, JobKind::Build)
+        .await
+        .expect("W1 gets build:B")
+        .assignment_id();
+    case.report_building(W1, &b).await;
+    case.abort_evaluation(e1).await;
+    assert_eq!(case.sb(B).await.status, BuildStatus::Aborted);
+
+    let parent = with_attr(with_output(drv(A, &[B]), A_OUT), &attr_of(A));
+    let parent_path = test_derivation_store_file_name(&parent);
+    case.walk_evaluation_derivations_and_wait(e2, vec![parent])
+        .await;
+    case.upstream_probed(&[&parent_path]).await;
+    case.transition(Transition::EvalStreamCompleted { evaluation: e2 })
+        .await;
+    assert_eq!(case.sb(B).await.status, BuildStatus::Queued);
+    assert_eq!(case.abort_build(e2, &parent_path).await, Ok(()));
+    case.settled().await;
+
+    (case, e2, b, assignment)
+}
+
+#[tokio::test]
+async fn old_abort_confirmation_clears_requeued_build() {
+    let (case, e2, b, assignment) = aborted_assignment_case().await;
+
+    case.fail(W1, &b, assignment, failure(BuildFailureKind::Aborted))
+        .await;
+
+    assert_ne!(case.sb(B).await.status, BuildStatus::Queued);
+    assert_eq!(case.evaluation(e2).await.status, EvaluationStatus::Aborted);
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn worker_disconnect_before_abort_confirmation_clears_requeued_build() {
+    let (case, e2, _, _) = aborted_assignment_case().await;
+
+    case.disconnect(W1).await;
+    case.settled().await;
+
+    assert_ne!(case.sb(B).await.status, BuildStatus::Queued);
+    assert_eq!(case.evaluation(e2).await.status, EvaluationStatus::Aborted);
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn missing_abort_confirmation_drops_requeued_build() {
+    let (case, e2, b, _) = aborted_assignment_case().await;
+
+    assert_eq!(case.reap_overdue_aborts(Duration::ZERO).await, [b]);
+
+    assert_ne!(case.sb(B).await.status, BuildStatus::Queued);
+    assert_eq!(case.evaluation(e2).await.status, EvaluationStatus::Aborted);
     case.finish().await;
 }
 

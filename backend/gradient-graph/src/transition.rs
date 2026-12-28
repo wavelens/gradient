@@ -9,7 +9,9 @@ use std::collections::HashMap;
 use anyhow::{Context, Result};
 use gradient_db::attribute_build_learning::is_skippable_first_failure;
 use gradient_db::evaluations::failed_attributes::failed_attributes;
-use gradient_db::scheduling::assignment_record::{EVAL_KEY_PREFIX, eval_attempts};
+use gradient_db::scheduling::assignment_record::{
+    EVAL_KEY_PREFIX, eval_attempts, finish_dispatched_job,
+};
 use gradient_db::{
     DbContext,
     get_or_insert::{StoredRowWithInsertStatus, insert_row_or_return_stored_row_on_conflict},
@@ -810,6 +812,15 @@ async fn build_failed(
     missing_paths: &[String],
     dispatch_that_reported_failure: Option<FailedBuildDispatchReport>,
 ) -> Result<()> {
+    if let Some(report) = &dispatch_that_reported_failure {
+        finish_dispatched_job(
+            &ctx.worker_db,
+            report.dispatched_job,
+            report.received_at,
+            report.outcome,
+        )
+        .await?;
+    }
     let (failed_dispatch_build_start, metrics) = dispatch_that_reported_failure
         .map(|report| {
             let failed_dispatch_build_start = BuildStart {
@@ -876,7 +887,7 @@ async fn build_failed(
         && newest_attempt_dispatched_job_id(ctx, derivation_build).await == dispatched_job;
     if failure_report_is_for_closed_attempt {
         info!(%derivation_build, "failure report for a dispatch with an already closed attempt. build status: no change");
-        return Ok(());
+        return settle_queued_builds(ctx, &[shared_build.derivation]).await;
     }
     if let Some(attempt_id) = running_attempt
         && let Err(e) = gradient_db::status::logging::append_to_log_chunks(
@@ -990,14 +1001,8 @@ async fn build_failed(
             // A purged input is raising this shared build's `blocking_deps`.
             // The settle is what makes the `Queued` write legal.
             update_derivation_build_status(ctx, shared_build, BuildStatus::Queued).await?;
-            let mut settled = unpromote_ungated(&ctx.worker_db, &[derivation_id]).await?;
-            settled.extend(
-                gradient_db::graph::can_start::settle_created(&ctx.worker_db, &[derivation_id])
-                    .await?,
-            );
-            emit_transition_effects(ctx, &settled).await?;
             info!(%derivation_build, ?outcome, "re-queued for re-dispatch");
-            return check_referencing_evals_done(ctx, derivation_id).await;
+            return settle_queued_builds(ctx, &[derivation_id]).await;
         }
         FailureOutcome::Exhausted => {
             let misses = substitution.misses + 1;
@@ -1032,6 +1037,11 @@ async fn orphaned_builds(
         .all(&ctx.worker_db)
         .await?;
 
+    let mut requeued: Vec<DerivationId> = rows
+        .iter()
+        .filter(|r| r.status == BuildStatus::Queued)
+        .map(|r| r.derivation)
+        .collect();
     let building: Vec<_> = rows
         .into_iter()
         .filter(|r| r.status == BuildStatus::Building)
@@ -1083,7 +1093,6 @@ async fn orphaned_builds(
         }
     };
 
-    let mut requeued = Vec::new();
     for row in building {
         let lost = losses.get(&row.id).copied().unwrap_or(0);
         match policy::orphaned_build_outcome(lost, policy::MAX_WORKER_LOSSES) {
@@ -1096,12 +1105,15 @@ async fn orphaned_builds(
         }
     }
 
-    let mut settled = unpromote_ungated(&ctx.worker_db, &requeued).await?;
-    settled.extend(gradient_db::graph::can_start::settle_created(&ctx.worker_db, &requeued).await?);
+    settle_queued_builds(ctx, &requeued).await
+}
+
+async fn settle_queued_builds(ctx: &DbContext, derivations: &[DerivationId]) -> Result<()> {
+    let mut settled = unpromote_ungated(&ctx.worker_db, derivations).await?;
+    settled
+        .extend(gradient_db::graph::can_start::settle_created(&ctx.worker_db, derivations).await?);
     emit_transition_effects(ctx, &settled).await?;
-    for derivation in requeued {
-        check_referencing_evals_done(ctx, derivation).await?;
-    }
+    gradient_db::status::finalize_evals_for_derivations(ctx, derivations).await?;
     Ok(())
 }
 

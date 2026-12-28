@@ -22,9 +22,10 @@ use tracing::{debug, info, trace, warn};
 
 use gradient_pool::session_port::SessionSignal;
 use gradient_scheduler::actor::{WorkerCapabilities, WorkerMetrics};
+use gradient_scheduler::cluster::Failure;
 use gradient_scheduler::jobs::{Assignment, PendingJob, Reattached};
 use gradient_scheduler::reclaim::JobWaitingForNodes;
-use gradient_scheduler::{ReportedTimeline, Scheduler, failed_job_outcome};
+use gradient_scheduler::{ReportedTimeline, Scheduler};
 use gradient_wire::messages::{
     BuildFailureKind, CACHE_QUERY_BUDGET, ClientMessage, ClusterMembership, JobUpdateKind,
     RunningAssignment, ServerMessage,
@@ -761,18 +762,18 @@ impl<'a> InboundContext<'a> {
                         BuildFailureKind::Transient
                     };
                     warn!(peer_id = %self.peer_id, %job_id, ?kind, "evaluation results lost on the connection");
-                    self.scheduler.enqueue_job_timeline(
-                        assignment_id,
-                        failed_job_outcome(kind),
-                        report,
-                    );
                     JobEvent::Failed {
                         job_id,
-                        error: "The connection to the worker lost some of the evaluation results."
-                            .to_owned(),
-                        kind,
-                        missing_paths: Vec::new(),
+                        assignment_id,
+                        failure: Failure {
+                            error:
+                                "The connection to the worker lost some of the evaluation results."
+                                    .to_owned(),
+                            kind,
+                            missing_paths: Vec::new(),
+                        },
                         metrics: None,
+                        report,
                     }
                 } else {
                     JobEvent::Completed {
@@ -814,17 +815,16 @@ impl<'a> InboundContext<'a> {
                         .release_worker_slot(self.peer_id, &job_id, assignment_id, false)
                         .await;
                     warn!(peer_id = %self.peer_id, %job_id, %error, ?kind, phases = report.spans.len(), "job failed");
-                    self.scheduler.enqueue_job_timeline(
-                        assignment_id,
-                        failed_job_outcome(kind),
-                        report,
-                    );
                     let event = JobEvent::Failed {
                         job_id,
-                        error,
-                        kind,
-                        missing_paths,
+                        assignment_id,
+                        failure: Failure {
+                            error,
+                            kind,
+                            missing_paths,
+                        },
                         metrics,
+                        report,
                     };
                     self.job_events.push_final_report(event, logs_flushed).await;
                 }

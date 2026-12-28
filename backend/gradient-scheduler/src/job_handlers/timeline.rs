@@ -116,7 +116,7 @@ fn top_level_upload_ms(phases: &[MDispatchedJobPhase]) -> Option<i64> {
         .reduce(|a, b| a + b)
 }
 
-pub fn failed_job_outcome(kind: BuildFailureKind) -> DispatchedJobOutcome {
+pub(super) fn failed_job_outcome(kind: BuildFailureKind) -> DispatchedJobOutcome {
     match kind {
         BuildFailureKind::Canceled | BuildFailureKind::Aborted => DispatchedJobOutcome::Abandoned,
         _ => DispatchedJobOutcome::Failed,
@@ -140,7 +140,7 @@ impl Default for TimelineBatchWriter {
 }
 
 impl Scheduler {
-    pub fn enqueue_job_timeline(
+    pub(crate) fn enqueue_job_timeline(
         &self,
         assignment_id: DispatchedJobId,
         outcome: DispatchedJobOutcome,

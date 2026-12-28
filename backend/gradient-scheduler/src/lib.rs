@@ -82,7 +82,7 @@ use scoring::Scoring;
 
 pub use job_handlers::eval_status::CheckedEvaluationReport;
 pub use job_handlers::guest_channel::{GuestChannelOpened, GuestChannelRefusal};
-pub use job_handlers::timeline::{ReportedTimeline, failed_job_outcome};
+pub use job_handlers::timeline::ReportedTimeline;
 pub use jobs::{AssignDecision, BoardActiveJob, DecisionCandidate, PendingJobInfo};
 pub use worker_lifecycle::ConnectionFacts;
 

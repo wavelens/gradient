@@ -25,14 +25,14 @@ use gradient_types::*;
 use gradient_util::telemetry::{MinuteStats, metric};
 use gradient_wire::types::BuildFailureKind;
 
-use crate::Scheduler;
 use crate::actor::{
     ABORTED_BUILD_REASON, BUILD_ALREADY_TAKEN_REASON, DATABASE_ERROR_REASON, SchedulerMsg,
     UnclaimedReason,
 };
+use crate::cluster::Failure;
 use crate::jobs::{Assignment, AssignmentRecord, DispatchAction, PendingJob};
 use crate::missing_download_paths::stored_store_path_to_bloom_filter_probe_words;
-use crate::{ReportedTimeline, failed_job_outcome};
+use crate::{ReportedTimeline, Scheduler};
 
 #[derive(Default)]
 struct MissingInputRows {
@@ -651,18 +651,18 @@ impl Scheduler {
             self.owns_dispatch(worker_id, job_id, assignment_id).await,
             Ok(true)
         ) {
-            let kind = BuildFailureKind::Aborted;
+            let failure = Failure {
+                error: ABORTED_BUILD_REASON.to_owned(),
+                kind: BuildFailureKind::Aborted,
+                missing_paths: Vec::new(),
+            };
+            let report = ReportedTimeline::received(Vec::new(), 0);
             if let Err(e) = self
-                .handle_job_failed(worker_id, job_id, ABORTED_BUILD_REASON, kind, &[], None)
+                .handle_job_failed(worker_id, job_id, assignment_id, failure, None, report)
                 .await
             {
                 warn!(error = %e, %worker_id, %job_id, "Failed to end a job that was aborted before the server sent it to the worker.");
             }
-            self.enqueue_job_timeline(
-                assignment_id,
-                failed_job_outcome(kind),
-                ReportedTimeline::received(Vec::new(), 0),
-            );
             return;
         }
 

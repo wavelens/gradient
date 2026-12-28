@@ -552,8 +552,11 @@ async fn assert_evaluation_leaves_building_after_aborted_dependent_and_failed_bu
             let _ = case.abort_build(evaluation, A).await;
             failure_kind_reported_for_b_after_admin_aborted_a
         };
+        case.pause_timeline_writer().await;
         case.fail(held.worker, &held.key, held.assignment, failure(kind))
             .await;
+        case.resume_timeline_writer();
+        case.wait_for_timelines().await;
     }
     case.requeue_transient_retries().await;
     case.check("The worker reported failures for the remaining builds. The retry pass ran.")
