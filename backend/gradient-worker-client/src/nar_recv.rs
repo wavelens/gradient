@@ -174,7 +174,7 @@ impl Sink {
         match self {
             Sink::Memory(buf) => Ok(buf.into()),
             Sink::Disk { writer, store, key } => {
-                let staged = writer.finish().await?;
+                let staged = writer.finish_without_fsync().await?;
                 match store.detach(&key).await? {
                     Some(claim) => Ok(store.path(&claim).into()),
                     None => Ok(staged.path.into()),
@@ -481,7 +481,7 @@ async fn stage_pull(
     }
 
     if let Sink::Disk { writer, .. } = sink
-        && let Err(e) = writer.finish().await
+        && let Err(e) = writer.finish_without_fsync().await
     {
         warn!(job_id = %key.0, store_path = %key.1, error = %e, "flushing an interrupted NAR staging failed");
     }

@@ -79,6 +79,11 @@ impl PartialWriter {
             .sync_data()
             .await
             .context("Sync partial data to disk")?;
+        self.finish_without_fsync().await
+    }
+
+    pub async fn finish_without_fsync(mut self) -> Result<StagedFile> {
+        self.file.flush().await.context("flush partial")?;
         Ok(StagedFile {
             path: self.path,
             len: self.len,
