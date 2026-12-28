@@ -11,12 +11,12 @@ use crate::endpoints::git_host_connections::GitHostConnectionRefusal;
 use crate::endpoints::tasks::management::{
     create_task_with_triggers, write_task_creation_audit_log,
 };
-use crate::endpoints::tasks::triggers::DEFAULT_PULL_REQUEST_ACTIONS;
 use crate::error::WebResult;
 use anyhow::Context;
 use gradient_api_types::MakeTaskRequest;
 use gradient_core::FlakeNixAnswerCache;
 use gradient_db::DbContext;
+use gradient_db::default_task_triggers::DEFAULT_PULL_REQUEST_ACTIONS;
 use gradient_db::git_host_connection_repository_grants::{
     GitHostConnectionRepositoryGrantCheck, GitRepositoryOwnerAndName,
     NewGitHostConnectionRepositoryGrant,
@@ -26,6 +26,7 @@ use gradient_db::git_host_connection_repository_grants::{
 };
 use gradient_db::git_host_connections::list_connections_with_auto_add_project;
 use gradient_db::lookup::{by_id, lock_for_admin_change};
+use gradient_db::project_git_repository::load_repository_project_ids;
 use gradient_entity::git_host_connection_repository_grant::RepositoryGrantSource;
 use gradient_git_host::{InstallationRepository, InstallationTokenClient, ParsedPullRequestEvent};
 use gradient_types::input::vec_to_hex;
@@ -318,12 +319,14 @@ async fn has_allowed_repository_task(
     connection: &MGitHostConnection,
     url: &str,
 ) -> Result<bool, DbErr> {
-    let tasks: Vec<MTask> = tasks_tracking_repository(db, url)
+    let projects: Vec<ProjectId> = tasks_tracking_repository(db, url)
         .await?
         .into_iter()
         .filter(|task| repository_url_key(&task.repository) == repository_url_key(url))
+        .map(|task| task.project)
+        .chain(load_repository_project_ids(db, url).await?)
         .collect();
-    let Some((owner, name)) = parse_owner_repo(url).filter(|_| !tasks.is_empty()) else {
+    let Some((owner, name)) = parse_owner_repo(url).filter(|_| !projects.is_empty()) else {
         return Ok(false);
     };
     let repository = GitRepositoryOwnerAndName { owner, name };
@@ -335,9 +338,9 @@ async fn has_allowed_repository_task(
         .chain(connection.project)
         .chain(connection.auto_add_project_id)
         .collect();
-    Ok(tasks
+    Ok(projects
         .iter()
-        .any(|task| allowed_projects.contains(&task.project)))
+        .any(|project| allowed_projects.contains(project)))
 }
 
 pub(super) async fn create_task_in_auto_add_project(

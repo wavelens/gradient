@@ -8,8 +8,8 @@ use super::{
     StateApiKey, StateCache, StateCacheMemberEntry, StateCacheProject, StateCacheRoleEntry,
     StateCacheTeam, StateConfiguration, StateFlakeInputOverride, StateGitHostConnection,
     StateHostLoginEntry, StateNewProjectGrant, StateProject, StateProjectMemberEntry,
-    StateProjectTeam, StateRole, StateTask, StateTeam, StateTeamMember, StateTrigger,
-    StateUpstream, StateUser, StateWorker,
+    StateProjectTeam, StateRole, StateTask, StateTaskRepoEntry, StateTeam, StateTeamMember,
+    StateTrigger, StateUpstream, StateUser, StateWorker,
 };
 use crate::ExternalIdentity;
 use gradient_db::git_host_connections::GitHostConnectionOwnerByDatabaseId;
@@ -130,6 +130,11 @@ pub async fn export_state<C: ConnectionTrait>(db: &C) -> Result<ExportedState, D
         .all(db)
         .await?;
 
+    let task_repositories = gradient_entity::project_git_repository::Entity::find()
+        .order_by_asc(gradient_entity::project_git_repository::Column::Repository)
+        .all(db)
+        .await?;
+
     let username = id_name_map(users.iter().map(|u| (u.id, u.username.clone())));
     let project_name = id_name_map(projects.iter().map(|o| (o.id, o.name.clone())));
     let cache_name = id_name_map(caches.iter().map(|c| (c.id, c.name.clone())));
@@ -223,12 +228,22 @@ pub async fn export_state<C: ConnectionTrait>(db: &C) -> Result<ExportedState, D
             .map(|channel| (channel.name.clone(), channel.url.clone()))
             .collect();
         project.nix_channels = (!channels.is_empty()).then_some(channels);
+        project.task_repositories = task_repositories
+            .iter()
+            .filter(|entry| entry.project == o.id)
+            .map(|entry| StateTaskRepoEntry {
+                repository: entry.repository.clone(),
+                git_host_connection: entry
+                    .git_host_connection
+                    .and_then(|id| connection_name.get(&id).cloned()),
+            })
+            .collect();
         config.projects.insert(o.name.clone(), project);
     }
 
     let task_name: HashMap<TaskId, String> = tasks.iter().map(|t| (t.id, t.name.clone())).collect();
     for p in &tasks {
-        if p.managed && p.name == "build-request" {
+        if p.source_repository.is_some() || (p.managed && p.name == "build-request") {
             continue;
         }
         let task_triggers: Vec<StateTrigger> = triggers
@@ -668,6 +683,7 @@ fn export_project(
         allow_exec_in_build_requests: project.allow_exec_in_build_requests,
         enable_nix_channels: project.enable_nix_channels,
         nix_channels: None,
+        task_repositories: Vec::new(),
         created_by: project
             .created_by
             .map(|user| name_or_blank(username, user))

@@ -105,31 +105,11 @@ pub(crate) async fn resolve_project_names(
 }
 
 pub(crate) fn repository_names_from_url(repository: &RepositoryUrl) -> ProjectNames {
-    let last_segment = repository
-        .repository_path()
-        .trim_end_matches('/')
-        .rsplit(['/', ':'])
-        .next()
-        .unwrap_or_default();
-    let repository_name = last_segment.strip_suffix(".git").unwrap_or(last_segment);
+    let repository_name = repository.repository_name();
     let name = make_slug(repository_name, "project");
     let display_name = ProjectDisplayName::try_from(repository_name.to_owned())
         .map_or_else(|_| name.clone(), ProjectDisplayName::into_inner);
     ProjectNames { name, display_name }
-}
-
-fn make_slug(text: &str, fallback: &str) -> String {
-    let slug = text
-        .to_lowercase()
-        .split(|c: char| !c.is_ascii_alphanumeric())
-        .filter(|part| !part.is_empty())
-        .collect::<Vec<_>>()
-        .join("-");
-    let slug: String = slug.chars().take(MAX_SLUG_NAME_CHARACTER_COUNT).collect();
-    match slug.trim_end_matches('-') {
-        "" => fallback.to_owned(),
-        slug => slug.to_owned(),
-    }
 }
 
 fn name_for_attempt(base: &str, attempt: usize) -> String {

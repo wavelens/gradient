@@ -70,6 +70,9 @@ services.gradient.state = {
 | `private_key_file` | string | - | Path to the SSH private key used for Git access. |
 | `public` | bool | `false` | Set to `true` to make the project visible to all users. |
 | `secret_files` | attrs of string | `{ }` | Files with the project secrets of exec jobs, one entry per secret name. The stored values stay encrypted. Secrets that leave this list vanish on the next state apply. Secrets set through the API stay untouched. |
+| `task_repositories` | list of submodule | `[ ]` | Repositories whose `gradient.toml` can define tasks of the project. Pushes and manual syncs update these tasks. A state apply can remove entries that are missing from this list, but the tasks remain. Entries from the UI, CLI or API stay in the project but can't update tasks. See [Define Tasks in a Repository](../guides/tasks-in-gradient-toml.md). |
+| `task_repositories.*.git_host_connection` | null or string | `null` | Git host connection of the repository. Push events on this connection start a sync. `null` means no sync on push. |
+| `task_repositories.*.repository` | string | - | URL of the Git repository, without user name or password. |
 | `teams` | list of submodule | `[ ]` | Teams with access to the project. Team grants declared here and later removed from the list get cleaned up on the next state apply. Grants created through the API or by new-project settings remain untouched. |
 | `teams.*.role` | null or string | `null` | Role given to the team's users: one of the built-in `Admin`, `Write` or `View`, or a custom role of this project. Required when `users` is `true`. |
 | `teams.*.team` | string | - | Name of the team to grant on the project. |

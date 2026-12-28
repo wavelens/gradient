@@ -72,6 +72,8 @@ pub struct StateProject {
     pub enable_nix_channels: bool,
     #[serde(default)]
     pub nix_channels: Option<BTreeMap<String, String>>,
+    #[serde(default)]
+    pub task_repositories: Vec<StateTaskRepoEntry>,
     pub created_by: String,
     #[serde(default)]
     pub members: Option<Vec<StateProjectMemberEntry>>,
@@ -79,6 +81,13 @@ pub struct StateProject {
     pub teams: Vec<StateProjectTeam>,
     #[serde(default)]
     pub owner_team: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StateTaskRepoEntry {
+    pub repository: String,
+    #[serde(default)]
+    pub git_host_connection: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

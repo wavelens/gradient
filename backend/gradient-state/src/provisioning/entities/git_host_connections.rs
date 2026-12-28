@@ -11,6 +11,7 @@ use crate::config::*;
 use anyhow::Result;
 use gradient_ci::actions::encrypt_secret_with_file;
 use gradient_db::git_host_connections::{self, GitHostConnectionOwnerByDatabaseId};
+use gradient_db::project_git_repository::update_task_polling_for_connection;
 use gradient_types::git_host::{
     GitHostConnectionOwner, MIN_WEBHOOK_SECRET_LENGTH, stored_host_differs,
 };
@@ -185,6 +186,7 @@ impl<'a> StateApplicator<'a> {
                 let keeps_sign_in_credentials = state_connection.oauth2_sign_in
                     && existing.oauth2_sign_in
                     && !stored_host_differs(&existing, git_host, base_url.as_deref());
+                let received_events = existing.receives_events;
                 let mut active = existing.into_active_model();
                 active.project = Set(project);
                 active.owner_team = Set(owner_team);
@@ -211,7 +213,10 @@ impl<'a> StateApplicator<'a> {
                 active.created_by = Set(created_by_id);
                 active.managed = Set(true);
                 active.pending_approval = Set(false);
-                active.update(self.db).await?;
+                let updated = active.update(self.db).await?;
+                if received_events && !updated.receives_events {
+                    update_task_polling_for_connection(self.db, &updated).await?;
+                }
                 tracing::info!(%label, "Updated the managed connection to the Git host.");
             } else {
                 MGitHostConnection {
@@ -243,6 +248,7 @@ impl<'a> StateApplicator<'a> {
                     oauth2_sign_in: state_connection.oauth2_sign_in,
                     pending_approval: false,
                     installer_github_user_id: None,
+                    installation_suspended: false,
                 }
                 .into_active_model()
                 .insert(self.db)

@@ -173,6 +173,17 @@ pub(crate) fn auth_api(limits: &BodyLimits) -> OpenApiRouter<Arc<ServerState>> {
                     projects::nix_channels::update_project_nix_channel_url,
                     projects::nix_channels::delete_project_nix_channel
                 ))
+                .routes(routes!(
+                    projects::project_git_repositories::list_project_git_repositories,
+                    projects::project_git_repositories::add_project_git_repository
+                ))
+                .routes(routes!(
+                    projects::project_git_repositories::update_project_git_repository_git_host_connection,
+                    projects::project_git_repositories::remove_project_git_repository
+                ))
+                .routes(routes!(
+                    projects::project_git_repositories::apply_gradient_toml_to_tasks
+                ))
                 .routes(routes!(projects::settings::get_project_subscribe))
                 .routes(routes!(projects::settings::get_subscribable_caches))
                 .routes(routes!(projects::readiness::get_project_readiness))

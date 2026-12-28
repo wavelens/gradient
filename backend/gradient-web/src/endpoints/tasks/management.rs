@@ -6,12 +6,13 @@
 
 use super::TaskResponse;
 use super::refusal::TaskRefusal;
+use super::refuse_setting_of_repo_task;
 use super::repository::{
     check_git_host_connection_fits_task, choose_git_host_connection_for_new_task,
 };
 use super::triggers::{
-    build_task_trigger_row_from_config_and_flags, default_new_task_triggers,
-    refuse_if_too_many_triggers, validate_trigger_config_and_return_config_to_store,
+    default_new_task_triggers, refuse_if_too_many_triggers,
+    validate_trigger_config_and_return_config_to_store,
 };
 use crate::access::{
     Caller, ProjectAccess, caller_project_mask, check_secret_use_permission, load_project,
@@ -38,6 +39,7 @@ use crate::scope::{Member, ProjectScope, Readable, Requires, RequiresUnmanaged, 
 use axum::extract::State;
 use axum::{Extension, Json};
 use gradient_db::WebDb;
+use gradient_db::default_task_triggers::build_task_trigger_row_from_config_and_flags;
 use gradient_db::deliveries::trigger_fire::enqueue_default_trigger_fire_for_settings_change;
 use gradient_db::git_host_connection_repository_grants::load_task_project_and_grants_and_check_given_git_host_connection_for_task_repository_access;
 use gradient_types::events::EventOwner;
@@ -324,7 +326,7 @@ pub(crate) async fn create_task_with_triggers(
     refuse_if_too_many_triggers(trigger_configs.len())?;
 
     let now = gradient_types::now();
-    let task = gradient_db::tasks::insert(
+    insert_task_with_triggers(
         tx,
         MTask {
             id: TaskId::now_v7(),
@@ -353,12 +355,27 @@ pub(crate) async fn create_task_with_triggers(
             channel_branch,
             ..Default::default()
         },
+        &trigger_configs,
     )
     .await
-    .map_err(|e| WebError::from_db_err(e, Resource::TaskName))?;
-    for (position, config) in trigger_configs.iter().enumerate() {
-        let row =
-            build_task_trigger_row_from_config_and_flags(task.id, config, true, position == 0, now);
+}
+
+pub(crate) async fn insert_task_with_triggers(
+    tx: &DatabaseTransaction,
+    task: MTask,
+    triggers: &[TriggerConfig],
+) -> WebResult<MTask> {
+    let task = gradient_db::tasks::insert(tx, task)
+        .await
+        .map_err(|e| WebError::from_db_err(e, Resource::TaskName))?;
+    for (position, config) in triggers.iter().enumerate() {
+        let row = build_task_trigger_row_from_config_and_flags(
+            task.id,
+            config,
+            true,
+            position == 0,
+            task.created_at,
+        );
         gradient_db::triggers::insert(tx, row).await?;
     }
     Ok(task)
@@ -479,6 +496,9 @@ pub async fn patch_task(
     audit: Audit,
     JsonBody(body): JsonBody<PatchTaskRequest>,
 ) -> WebResult<Json<BaseResponse<String>>> {
+    if let Some(setting) = first_defined_setting_change(&task, &body) {
+        refuse_setting_of_repo_task(&task, setting)?;
+    }
     let owner = EventOwner::task(project.id, task.id);
     let kind = body.kind.unwrap_or(task.kind);
     let channel_branch = kind
@@ -634,6 +654,46 @@ pub async fn patch_task(
     Ok(ok_json("Task updated".to_string()))
 }
 
+fn first_defined_setting_change(task: &MTask, body: &PatchTaskRequest) -> Option<&'static str> {
+    let differs = |sent: Option<&str>, stored: &str| sent.is_some_and(|sent| sent.trim() != stored);
+    [
+        (
+            "name",
+            differs(body.name.as_ref().map(TaskName::as_str), &task.name),
+        ),
+        (
+            "display_name",
+            differs(body.display_name.as_deref(), &task.display_name),
+        ),
+        (
+            "description",
+            differs(body.description.as_deref(), &task.description),
+        ),
+        (
+            "repository",
+            body.repository
+                .as_deref()
+                .is_some_and(|url| !address_matches_ignoring_login(url, &task.repository)),
+        ),
+        (
+            "wildcard",
+            differs(body.wildcard.as_deref(), &task.wildcard),
+        ),
+        (
+            "concurrency",
+            body.concurrency
+                .is_some_and(|concurrency| concurrency != task.concurrency),
+        ),
+        (
+            "only_evaluate",
+            body.only_evaluate
+                .is_some_and(|only_evaluate| only_evaluate != task.only_evaluate),
+        ),
+    ]
+    .into_iter()
+    .find_map(|(setting, changed)| changed.then_some(setting))
+}
+
 struct TaskPatcher<'a> {
     state: &'a State<Arc<ServerState>>,
     atask: &'a mut ATask,
@@ -717,6 +777,9 @@ pub async fn delete_task(
     Extension(scheduler): Extension<Arc<Scheduler>>,
     audit: Audit,
 ) -> WebResult<Json<BaseResponse<String>>> {
+    if task.source_repository.is_some() && task.active {
+        return Err(TaskRefusal::TaskStillDefined.into());
+    }
     let task_id = task.id;
     let task_name = task.name.clone();
     let evaluations = gradient_db::evaluations::ids_of_tasks(&db.web_db, &[task_id]).await?;
@@ -775,6 +838,7 @@ async fn set_task_active_flag_and_write_audit_log(
     audit: &Audit,
     active: bool,
 ) -> WebResult<Json<BaseResponse<String>>> {
+    refuse_setting_of_repo_task(&task, "active")?;
     let owner = EventOwner::task(task.project, task.id);
     let mut atask: ATask = task.into();
     atask.active = Set(active);
@@ -924,6 +988,7 @@ pub async fn duplicate_task(
         last_fetch_ok_at: None,
         last_fetch_error: None,
         channel_branch,
+        source_repository: None,
         ..task
     };
     let triggers = gradient_db::triggers::of_task(&db.web_db, source_id).await?;
@@ -1017,6 +1082,9 @@ pub async fn post_task_transfer(
     audit: Audit,
     JsonBody(body): JsonBody<TransferOwnershipRequest>,
 ) -> WebResult<Json<BaseResponse<String>>> {
+    if task.source_repository.is_some() {
+        return Err(TaskRefusal::TaskCannotMove.into());
+    }
     let api_key_ref = api_key.as_ref();
 
     let new_project = load_project(

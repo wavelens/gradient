@@ -81,6 +81,7 @@ mod ip_allowlist;
 mod job_token;
 mod job_token_real_db;
 mod last_used_stamp;
+mod listed_repo_api_tests;
 mod live_stream_disconnect;
 mod login_providers;
 mod metrics;

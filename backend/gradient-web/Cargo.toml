@@ -68,6 +68,7 @@ tempfile      = { workspace = true }
 thiserror     = { workspace = true }
 tokio         = { workspace = true, features = ["process", "signal", "macros"] }
 tokio-util    = { workspace = true, features = ["io"] }
+toml          = { workspace = true }
 tonic         = { workspace = true }
 tracing       = { workspace = true }
 tracing-opentelemetry = { workspace = true }

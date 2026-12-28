@@ -81,7 +81,9 @@ pub(super) async fn apply_state_to_database(
     // Create connections to Git hosts before tasks. Tasks and `open_pr` actions look up a connection by name when they apply state (#332).
     app.apply_git_host_connections(&config.git_host_connections, &team_ids, &state_users)
         .await?;
-    app.apply_tasks(&config.tasks, &state_users).await?;
+    let repository_grants = app.write_project_git_repositories(&config.projects).await?;
+    app.apply_tasks(&config.tasks, &state_users, repository_grants)
+        .await?;
     let transitions = app
         .apply_caches(&config.caches, &team_ids, &state_users)
         .await?;

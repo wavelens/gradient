@@ -16,5 +16,6 @@ mod tasks;
 mod teams;
 mod users;
 mod workers;
+mod write_task_repos;
 
 pub(crate) use tasks::build_trigger_config;

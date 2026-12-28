@@ -85,6 +85,7 @@ pub mod project;
 pub mod project_access;
 pub mod project_cache;
 pub mod project_git_https_credential;
+pub mod project_git_repository;
 pub mod project_invitation;
 pub mod project_nix_channel;
 pub mod project_secret;

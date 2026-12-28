@@ -77,6 +77,11 @@ export interface AddNixChannelRequest {
   url: string;
 }
 
+export interface AddRepositoryRequest {
+  repository: string;
+  git_host_connection?: GitHostConnectionId | null;
+}
+
 export interface AddTeamMemberRequest {
   user: string;
   role: TeamRole;
@@ -2508,6 +2513,10 @@ export interface PatchProjectNixChannelRequest {
   url: string;
 }
 
+export interface PatchProjectRepositoryGitHostRequest {
+  git_host_connection: GitHostConnectionId | null;
+}
+
 export interface PatchProjectRequest {
   name?: IndexName | null;
   display_name?: string | null;
@@ -2698,6 +2707,8 @@ export interface ProductArtefact {
 
 export type ProjectGitHttpsCredentialId = string;
 
+export type ProjectGitRepositoryId = string;
+
 export type ProjectId = string;
 
 export interface ProjectNixChannelSummary {
@@ -2814,6 +2825,23 @@ export interface ProjectTaskReadinessEntry {
   display_name: string;
   status: TaskRepositoryFetchStatus;
   error?: string | null;
+}
+
+export interface ProjectTaskRepositorySummary {
+  id: ProjectGitRepositoryId;
+  repository: string;
+  git_host_connection?: GitHostConnectionId | null;
+  git_host_connection_display_name?: string | null;
+  sync_on_push: boolean;
+  managed: boolean;
+  created_by?: string | null;
+  created_at: string;
+  last_applied_commit_hash?: string | null;
+  gradient_sync_finished_at?: string | null;
+  last_sync_failed: boolean;
+  last_sync_error?: string | null;
+  last_failed_commit_hash?: string | null;
+  tasks: RepositoryTask[];
 }
 
 export type ProjectWorkerEntry = WorkerConnection & {
@@ -2982,6 +3010,12 @@ export interface RepositoryGrantResponse {
 }
 
 export type RepositoryGrantSource = "admin" | "upgrade" | "state_file" | "write_access" | "auto_add_project";
+
+export interface RepositoryTask {
+  name: string;
+  display_name: string;
+  active: boolean;
+}
 
 export type RequestKind = "project" | "cache";
 
@@ -3288,6 +3322,13 @@ export interface SupervisedLoop {
   last_error?: string | null;
 }
 
+export interface SyncOutcome {
+  commit_hash: string;
+  created_tasks: string[];
+  updated_tasks: string[];
+  deactivated_tasks: string[];
+}
+
 export type TaskActionDeliveryId = string;
 
 export type TaskActionId = string;
@@ -3348,6 +3389,7 @@ export interface TaskDetailsResponse {
   can_trigger: boolean;
   permissions: Permission[];
   managed: boolean;
+  source_repository: ProjectGitRepositoryId | null;
   kind: TaskKind;
   channel_branch: string | null;
 }
@@ -3463,6 +3505,7 @@ export interface TaskResponse {
   created_by?: UserId | null;
   created_at: string;
   managed: boolean;
+  source_repository: ProjectGitRepositoryId | null;
   keep_evaluations: number;
   concurrency: ConcurrencyPolicy;
   wait_for_workers: boolean;

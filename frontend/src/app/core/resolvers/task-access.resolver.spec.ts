@@ -51,6 +51,7 @@ describe('taskAccessResolver', () => {
     kind: 'build_only',
     channel_branch: null,
     managed: false,
+    source_repository: null,
   };
 
   beforeEach(() => {

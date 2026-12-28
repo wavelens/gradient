@@ -11,7 +11,7 @@ use gradient_util::http_base_url::upstream_cache_url_for_display_without_usernam
 
 use gradient_wire::types::CredentialScope;
 
-use crate::input::InputError;
+use crate::input::{InputError, MAX_SLUG_NAME_CHARACTER_COUNT};
 
 const ALLOWED_TASK_REPOSITORY_URL_SCHEMES: [&str; 4] = ["https", "http", "ssh", "git"];
 const GIT_REPOSITORY_FLAKE_URL_PREFIX: &str = "git+";
@@ -42,6 +42,16 @@ impl RepositoryUrl {
 
     pub fn repository_path(&self) -> &str {
         &self.repository_path
+    }
+
+    pub fn repository_name(&self) -> &str {
+        let last_segment = self
+            .repository_path
+            .trim_end_matches('/')
+            .rsplit(['/', ':'])
+            .next()
+            .unwrap_or_default();
+        last_segment.strip_suffix(".git").unwrap_or(last_segment)
     }
 
     pub fn git_connection_url_for_log_without_username_password_and_query(&self) -> String {
@@ -262,6 +272,24 @@ fn query_pairs(query: &str) -> impl Iterator<Item = (&str, &str)> {
         .split('&')
         .filter(|pair| !pair.is_empty())
         .map(|pair| pair.split_once('=').unwrap_or((pair, "")))
+}
+
+pub fn make_slug(text: &str, fallback: &str) -> String {
+    let slug = text
+        .to_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join("-");
+    let slug: String = slug.chars().take(MAX_SLUG_NAME_CHARACTER_COUNT).collect();
+    match slug.trim_end_matches('-') {
+        "" => fallback.to_owned(),
+        slug => slug.to_owned(),
+    }
+}
+
+pub fn task_name_prefix_from_url(repository: &RepositoryUrl) -> String {
+    format!("{}-", make_slug(repository.repository_name(), "project"))
 }
 
 pub fn repository_url_key(url: &str) -> Option<String> {

@@ -5,13 +5,18 @@
  */
 
 use super::helpers::{EntityLookup, ErrorCollector};
+use super::tasks::{
+    find_declared_git_host_connection_for_task, format_unknown_connection_name_error_message,
+};
 use crate::config::StateProject;
+use gradient_db::project_git_repository::MAX_REPOSITORIES_PER_PROJECT;
 use gradient_types::https_git_url_host::{
     normalize_bare_https_git_host, normalize_git_credential_hosts,
 };
-use gradient_types::input::check_index_name;
+use gradient_types::input::{check_index_name, check_url_has_no_login};
 use gradient_types::nix_channel::validate_nix_channel_name;
-use std::collections::{BTreeMap, HashSet};
+use gradient_types::{RepositoryUrl, task_name_prefix_from_url};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 pub(super) fn validate(lookup: &EntityLookup, errors: &mut ErrorCollector) {
     let config = lookup.config;
@@ -73,6 +78,7 @@ pub(super) fn validate(lookup: &EntityLookup, errors: &mut ErrorCollector) {
         validate_project_https_git_credentials(project, errors);
         validate_git_credential_hosts(project, errors);
         validate_project_nix_channel_names(project, errors);
+        validate_project_task_repos(lookup, project, errors);
     }
 }
 
@@ -83,6 +89,67 @@ fn validate_project_nix_channel_names(project: &StateProject, errors: &mut Error
                 format!("projects.{}.nix_channels.{name}", project.name),
                 error.to_string(),
             );
+        }
+    }
+}
+
+fn validate_project_task_repos(
+    lookup: &EntityLookup,
+    project: &StateProject,
+    errors: &mut ErrorCollector,
+) {
+    let repository_count = project.task_repositories.len();
+    if repository_count > MAX_REPOSITORIES_PER_PROJECT {
+        errors.push(
+            format!("projects.{}.task_repositories", project.name),
+            format!(
+                "Projects can have at most {MAX_REPOSITORIES_PER_PROJECT} repositories. This list has {repository_count}."
+            ),
+        );
+    }
+    let mut names_seen: HashMap<String, &str> = HashMap::new();
+    for (index, entry) in project.task_repositories.iter().enumerate() {
+        let field = format!("projects.{}.task_repositories.{index}", project.name);
+        let url = match check_url_has_no_login(&entry.repository)
+            .and_then(|()| entry.repository.parse::<RepositoryUrl>())
+        {
+            Ok(url) => url,
+            Err(error) => {
+                errors.push(format!("{field}.repository"), error.to_string());
+                continue;
+            }
+        };
+        if let Some(other) = names_seen.insert(task_name_prefix_from_url(&url), &entry.repository) {
+            errors.push(
+                format!("{field}.repository"),
+                format!(
+                    "Repository '{}' has the same name as '{}'. Task names start with the repository name, so each repository needs a distinct name.",
+                    entry.repository, other
+                ),
+            );
+        }
+        let Some(name) = entry.git_host_connection.as_deref() else {
+            continue;
+        };
+        match find_declared_git_host_connection_for_task(lookup, &project.name, name) {
+            None => errors.push(
+                format!("{field}.git_host_connection"),
+                format_unknown_connection_name_error_message(name, &project.name),
+            ),
+            Some(connection) => {
+                if let Some(Err(reason)) = connection
+                    .address()
+                    .map(|address| address.check_repository(&entry.repository))
+                {
+                    errors.push(
+                        format!("{field}.git_host_connection"),
+                        format!(
+                            "Repository does not match connection '{}': {}",
+                            connection.name, reason
+                        ),
+                    );
+                }
+            }
         }
     }
 }

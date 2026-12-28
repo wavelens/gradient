@@ -114,7 +114,7 @@ async fn apply(db: &DatabaseConnection, tasks: &HashMap<String, StateTask>) -> R
         .into_iter()
         .collect();
     let result = app
-        .apply_tasks(tasks, &state_users)
+        .apply_tasks(tasks, &state_users, HashSet::new())
         .await
         .map_err(|e| e.to_string());
     if result.is_ok() {

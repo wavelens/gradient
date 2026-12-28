@@ -8,7 +8,9 @@ use super::DynError;
 use super::{StateApplicator, StateFileManagedUserIdsByUsername};
 use crate::config::StateConfiguration;
 use gradient_db::build_request_task::is_build_request_task;
-use gradient_db::git_host_connections::GitHostConnectionOwnerByDatabaseId;
+use gradient_db::git_host_connections::{
+    GitHostConnectionOwnerByDatabaseId, delete_connection_and_enable_task_polling,
+};
 use gradient_db::rows::delete_row_if_unreferenced;
 use gradient_db::users::{
     delete_account_identity_links_and_clear_scim_external_id,
@@ -121,6 +123,8 @@ impl<'a> StateApplicator<'a> {
 
         self.unmark_removed_tasks(&task_keys, &project_name_by_id, delete_state)
             .await?;
+        self.delete_removed_repositories(config, &project_name_by_id)
+            .await?;
         let team_name_by_id: HashMap<TeamId, String> = team::Entity::find()
             .all(db)
             .await?
@@ -212,6 +216,20 @@ impl<'a> StateApplicator<'a> {
     }
 
     async fn make_retained_parent_children_editable(&self) -> Result<(), DynError> {
+        project_git_repository::Entity::update_many()
+            .col_expr(project_git_repository::Column::Managed, Expr::value(false))
+            .filter(project_git_repository::Column::Managed.eq(true))
+            .filter(
+                project_git_repository::Column::Project.in_subquery(
+                    Query::select()
+                        .column(project::Column::Id)
+                        .from(project::Entity)
+                        .and_where(project::Column::Managed.eq(false))
+                        .to_owned(),
+                ),
+            )
+            .exec(self.db)
+            .await?;
         team_project::Entity::update_many()
             .col_expr(
                 team_project::Column::GrantSource,
@@ -340,6 +358,38 @@ impl<'a> StateApplicator<'a> {
                 active.managed = Set(false);
                 active.update(self.db).await?;
                 tracing::info!(project = %project_name, task = %task_name, "Unmarked managed task");
+            }
+        }
+        Ok(())
+    }
+
+    async fn delete_removed_repositories(
+        &self,
+        config: &StateConfiguration,
+        project_name_by_id: &HashMap<ProjectId, String>,
+    ) -> Result<(), DynError> {
+        let declared: HashSet<(&str, Option<String>)> = config
+            .projects
+            .values()
+            .flat_map(|project| {
+                project
+                    .task_repositories
+                    .iter()
+                    .map(|entry| (project.name.as_str(), repository_url_key(&entry.repository)))
+            })
+            .collect();
+        for entry in project_git_repository::Entity::find()
+            .filter(project_git_repository::Column::Managed.eq(true))
+            .all(self.db)
+            .await?
+        {
+            let project = project_name_by_id
+                .get(&entry.project)
+                .map_or("", String::as_str);
+            if !declared.contains(&(project, repository_url_key(&entry.repository))) {
+                project_git_repository::Entity::delete_by_id(entry.id)
+                    .exec(self.db)
+                    .await?;
             }
         }
         Ok(())
@@ -479,9 +529,7 @@ impl<'a> StateApplicator<'a> {
             }
             let name = managed.name.clone();
             if delete_state {
-                EGitHostConnection::delete_by_id(managed.id)
-                    .exec(self.db)
-                    .await?;
+                delete_connection_and_enable_task_polling(self.db, managed).await?;
                 tracing::info!(%owner, %name, "Deleted the managed connection to the Git host.");
             } else {
                 let mut active: AGitHostConnection = managed.into();
@@ -669,10 +717,15 @@ mod managed_git_host_connection_reconciliation_tests {
             last_insert_id: 0,
             rows_affected: 1,
         };
-        let db = mock_db()
+        let mut db = mock_db()
             .append_query_results([listed.iter().chain(&removed).cloned().collect::<Vec<_>>()])
-            .append_exec_results(std::iter::repeat_n(deleted, removed.len()))
-            .into_connection();
+            .append_exec_results(std::iter::repeat_n(deleted, removed.len()));
+        for row in &removed {
+            db = db
+                .append_query_results([vec![row.clone()]])
+                .append_query_results([Vec::<MTask>::new()]);
+        }
+        let db = db.into_connection();
 
         reconcile(&db, &owners, true).await;
 

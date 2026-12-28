@@ -13,6 +13,7 @@ mod postgres_state_apply_account_identity_tests;
 mod postgres_state_apply_twice_keeps_ids_changes_names_tests;
 mod postgres_state_keeps_build_request_task_evaluations_tests;
 mod postgres_state_nix_channels_tests;
+mod postgres_state_task_repos_tests;
 mod project_member_list_apply_tests;
 mod referenced_user_role_removal_tests;
 mod unknown_state_file_fields_tests;

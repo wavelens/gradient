@@ -35,13 +35,13 @@ impl<'a> StateApplicator<'a> {
         &self,
         state_tasks: &HashMap<String, StateTask>,
         state_users: &StateFileManagedUserIdsByUsername,
+        mut implied_grants: HashSet<StateFileRepositoryGrant>,
     ) -> Result<(), DynError> {
         let project_map = self.project_lookup().await?;
         let mut applied = Vec::with_capacity(state_tasks.len());
         let mut connections_by_project: HashMap<ProjectId, HashMap<String, MGitHostConnection>> =
             HashMap::new();
         let mut projects: HashMap<ProjectId, MProject> = HashMap::new();
-        let mut implied_grants: HashSet<StateFileRepositoryGrant> = HashSet::new();
 
         for state_task in
             order_state_entries_with_declared_id_first(state_tasks.values(), |t| (&t.id, &t.name))
@@ -158,6 +158,7 @@ impl<'a> StateApplicator<'a> {
                 proj.kind = Set(state_task.kind);
                 proj.channel_branch = Set(channel_branch);
                 proj.managed = Set(true);
+                proj.source_repository = Set(None);
                 proj.update(self.db).await?;
                 tracing::info!(name = %state_task.name, "Updated managed task");
                 by_id::<task::Entity, _>(self.db, task_id)
@@ -2048,6 +2049,7 @@ mod declared_task_git_host_connection_application_tests {
         app.apply_tasks(
             &HashMap::from([(state_task.name.clone(), state_task)]),
             &state_users,
+            HashSet::new(),
         )
         .await
         .unwrap();

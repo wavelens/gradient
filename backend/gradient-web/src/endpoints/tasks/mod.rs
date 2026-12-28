@@ -34,6 +34,8 @@ pub use self::metrics::{EntryPointMetricsQuery, get_entry_point_metrics, get_tas
 use crate::endpoints::evals::task_run_history::HistoryBar;
 use crate::permissions::{Permission, PermissionMask, mask_grants, mask_to_vec};
 
+use crate::error::WebResult;
+use gradient_api_types::repository_login_removal::redact_credentials;
 pub use gradient_api_types::{
     BuildStatusCounts, DeletedResponse, EntryPointSummary, EvaluationSummary,
     EvaluationTriggerSummary, FailedAttributeSummary, PaginatedEntryPoints, QueueSummary,
@@ -93,6 +95,24 @@ pub fn repository_fetch_status_for_task_row_when_caller_can_edit_task(
     })
 }
 
+pub(crate) fn refuse_setting_of_repo_task(task: &MTask, setting: &'static str) -> WebResult<()> {
+    if task.source_repository.is_some() {
+        let repository = redact_credentials(&task.repository).to_string();
+        return Err(match setting {
+            "repository" => {
+                refusal::TaskRefusal::RepositoryChangeOnRepositoriesPageOnly { repository }
+            }
+            "active" => refusal::TaskRefusal::RemovedTaskRequiresFile { repository },
+            _ => refusal::TaskRefusal::DefinedInGradientToml {
+                repository,
+                setting,
+            },
+        }
+        .into());
+    }
+    Ok(())
+}
+
 /// Only members who can edit the task can view those errors. Git errors can contain internal hostnames.
 pub(crate) fn error_message_if_caller_can_edit_task(
     error: Option<String>,
@@ -134,6 +154,7 @@ pub fn build_task_response_from_task_row_latest_evaluation_recent_evaluation_bar
             .filter(|_| mask_grants(permissions, Permission::ViewProject)),
         created_at: task.created_at,
         managed: task.managed,
+        source_repository: task.source_repository,
         keep_evaluations: task.keep_evaluations,
         concurrency: task.concurrency,
         wait_for_workers: task.wait_for_workers,
@@ -192,6 +213,7 @@ pub fn build_task_details_response_from_task_row_queue_summary_last_evaluations_
         kind: task.kind,
         channel_branch: task.channel_branch,
         managed: task.managed,
+        source_repository: task.source_repository,
     }
 }
 

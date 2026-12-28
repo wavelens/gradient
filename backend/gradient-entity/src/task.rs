@@ -8,7 +8,9 @@ use chrono::NaiveDateTime;
 use sea_orm::entity::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use crate::ids::{EvaluationId, GitHostConnectionId, ProjectId, TaskId, UserId};
+use crate::ids::{
+    EvaluationId, GitHostConnectionId, ProjectGitRepositoryId, ProjectId, TaskId, UserId,
+};
 pub use gradient_api_types::{ConcurrencyPolicy, TaskKind};
 
 #[derive(Clone, Debug, Default, PartialEq, DeriveEntityModel, Deserialize, Serialize)]
@@ -49,6 +51,7 @@ pub struct Model {
     pub report_status: bool,
     pub kind: TaskKind,
     pub channel_branch: Option<String>,
+    pub source_repository: Option<ProjectGitRepositoryId>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
@@ -71,6 +74,13 @@ pub enum Relation {
         to = "super::evaluation::Column::Id"
     )]
     LastEvaluation,
+    #[sea_orm(
+        belongs_to = "super::project_git_repository::Entity",
+        from = "Column::SourceRepository",
+        to = "super::project_git_repository::Column::Id",
+        on_delete = "SetNull"
+    )]
+    SourceRepository,
 }
 
 impl ActiveModelBehavior for ActiveModel {}
