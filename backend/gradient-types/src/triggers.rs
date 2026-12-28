@@ -14,7 +14,7 @@ pub use gradient_api_types::MissingChannelBranchError;
 pub use gradient_api_types::{
     ChangedFilePathFilter, DEFAULT_NIX_CHANNEL_POLLING_INTERVAL_SECS,
     MAX_TRIGGER_PATH_FILTER_PATTERN_CHARACTER_COUNT, MAX_TRIGGER_PATH_FILTER_PATTERN_COUNT,
-    MIN_INTERVAL_SECONDS, TriggerConfig, TriggerConfigError,
+    MIN_INTERVAL_SECONDS, TriggerConfig, TriggerConfigError, github_action_name,
 };
 pub use gradient_entity::task::{ConcurrencyPolicy, TaskKind};
 pub use gradient_entity::task_trigger::TriggerType;
@@ -313,6 +313,19 @@ mod tests {
             panic!("expected ReporterPullRequest");
         };
         assert!(require_approval, "missing field must default to true");
+    }
+
+    #[test]
+    fn gitea_gitlab_sync_actions_read_as_github_synchronize() {
+        for action in ["synchronized", "update"] {
+            let row = serde_json::json!({ "actions": ["opened", action] });
+            let parsed = TriggerConfig::parse_row(TriggerType::ReporterPullRequest, &row).unwrap();
+            assert_eq!(
+                parsed.to_db_json()["actions"],
+                serde_json::json!(["opened", "synchronize"]),
+                "{action}"
+            );
+        }
     }
 
     #[test]
