@@ -108,14 +108,14 @@ The cap of 3600 lie below the 4000 of `WaitTimeRule`, so a long-waiting job can 
 `TransferLimitRule` can hold back a build with an upload or download over 1 MiB. The rule can reject the build while too many large transfers of other builds are due. Otherwise the rule can lower the score of the build.
 
 - Due: a transfer of a build that already started, either in progress or expected.
-- The upload limit is half of [`upload.concurrency`](configuration.md#upload), with a minimum of 1. A build with a large upload waits while at least that many other large uploads are due near the upload time of that build itself. This limit only applies when those uploads need more than 120 seconds of storage time. Other upload slots stay open for builds on the critical path and small uploads.
+- The upload limit is half of [`upload.concurrency`](configuration.md#upload), with a minimum of 1. A build with a large upload waits while at least that many other large uploads are due within 20 seconds of the upload time of that build itself. This limit only applies when those uploads need more than 20 seconds of storage time. Waiting builds yield job slots to builds on the critical path and to builds with small uploads.
 - Builds with a large download wait while too many large downloads are due. The limit is [`nar.maxConcurrentDownloads`](configuration.md#nar). Downloads made directly from S3 count too.
 - Both limits grow by one transfer per 10 minutes that the build has waited. Every held build can start at some point.
 - Count one point per second of storage time for these transfers against the build score, up to 4000 points. Builds with a negative score have to wait.
 - The cost can decrease by 1 point per second of waiting. With this rule, builds never wait forever.
 - Builds on the critical path get an exemption. These are the chain steps of `CriticalPathRule`. The rule doesn't hold them back, lower their score, or count transfers toward the limit.
 - A build with reserved RAM on a worker can start on that worker without these limits.
-- The same limits and costs apply to prioritized builds. Builds of build requests carry these limits and costs too.
+- Only large transfers of other prioritized builds can hold back a prioritized build. The costs stay the same as for other builds. Builds of build requests have the same limits and costs as other builds.
 - A build with local inputs and small outputs can keep all its points.
 
 ### Storage Backlog
@@ -123,7 +123,7 @@ The cap of 3600 lie below the 4000 of `WaitTimeRule`, so a long-waiting job can 
 | Due transfer | Window | Builds |
 |---|---|---|
 | Download | From now on | Missing NAR bytes over 1 MiB of builds before or in prefetch. Substitutions download from upstream caches and stay out |
-| Upload | Up to 120 seconds before or after the expected upload of the waiting build | Expected upload over 1 MiB of builds in upload and of builds with an expected upload in the window |
+| Upload | Up to 20 seconds before or after the expected upload of the waiting build | Expected upload over 1 MiB of builds in upload and of builds with an expected upload in the window |
 
 - Storage backlog: seconds required by server storage for all counted transfers in one direction. Learned rates cover all transfers together.
 - Builds with a download over 1 MiB lose points for counted downloads. Builds with an expected upload over 1 MiB lose points for counted uploads.
