@@ -27,6 +27,8 @@ Workers take the job with the highest total score. Only jobs with a total of at 
 
 The scheduler can assign the build to the idle worker with the highest score for that build. The scheduler does not assign the build to the worker that requested it first. A worker can skip that build when another idle worker is available with another free build slot and a higher score for that build.
 
+Sleeping machines can delay the start of their first job, for example by 50 seconds. The scheduler learned this start delay for each worker from the past 7 days. Workers with a start delay yield builds to another connected worker that can start sooner. Sleeping workers can take on that build after a wait equal to the start delay. Builds that no other worker can run go to a sleeping worker immediately. Workers that already run have no start delay.
+
 ## Rules in `simple` and `resource-aware`
 
 | Rule | Kind | Effect |
