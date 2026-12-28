@@ -311,15 +311,24 @@ pub(crate) fn expected_work(
     }
 }
 
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "rounded and positive"
+)]
 fn expected_build_work(
     job: &PendingJob,
     build: &PendingComputeJob,
     averages: &InstanceContext,
 ) -> ScaledJobTotals {
-    let millicores = match job.expected_millicores(averages, u32::MAX) {
-        0 => MILLICORES_PER_CORE,
-        known => known,
-    };
+    let measured = build.estimate.measured_cores_in_use(REFERENCE_CORES);
+    let millicores = measured.map_or_else(
+        || match job.expected_millicores(averages, u32::MAX) {
+            0 => MILLICORES_PER_CORE,
+            known => known,
+        },
+        |cores| (cores * f64::from(MILLICORES_PER_CORE)).round() as u32,
+    );
     let duration_ms = build
         .estimate
         .build_ms(REFERENCE_CORES)
@@ -447,6 +456,52 @@ mod tests {
                 ..BuildEstimate::fixed(Some(ram_mb), Some(build_ms), 1)
             }
         })
+    }
+
+    fn build_measured_once(cores: u32, cpu_seconds: u32) -> PendingJob {
+        let build_ms = 620_000.0;
+        let measured = gradient_pool::estimate::Sample {
+            derivation: gradient_types::ids::DerivationId::now_v7(),
+            architecture: "x86_64-linux".into(),
+            pname: "lib".into(),
+            input_pnames: vec!["cc".into()],
+            cores: Some(cores),
+            peak_ram_mb: Some(100),
+            build_ms: Some(build_ms),
+            reported_build_ms: Some(build_ms),
+            cpu_time_ms: Some(u64::from(cpu_seconds) * 1_000),
+            other_builds_on_worker: 0,
+            output_nar_bytes: None,
+            compressed_per_output_byte: None,
+            lower_bound: false,
+            created_at: gradient_types::now(),
+            traits: Default::default(),
+            usage_phases: Vec::new(),
+        };
+        let model = gradient_pool::estimate::Model::fit(std::slice::from_ref(&measured));
+        build(|job| job.estimate = model.estimate(&measured.group(), &[(1.0, &measured)]))
+    }
+
+    #[test]
+    fn queued_core_seconds_match_the_measured_cpu_time() {
+        for (cores, cpu_seconds) in [
+            (2, 620),
+            (2, 1_240),
+            (8, 310),
+            (128, 620),
+            (128, 22_940),
+            (128, 79_360),
+        ] {
+            let job = build_measured_once(cores, cpu_seconds);
+
+            let queued = expected_work(&job, &InstanceContext::default(), false).rounded_up();
+
+            assert!(
+                (queued.core_seconds as f64 / f64::from(cpu_seconds) - 1.0).abs() < 0.05,
+                "{} core seconds queued, {cpu_seconds} measured on {cores} cores",
+                queued.core_seconds
+            );
+        }
     }
 
     fn totals_of_one_proxy(job: &PendingJob) -> Vec<(String, JobTotals)> {
