@@ -785,14 +785,9 @@ impl WorkerPool {
         })
     }
 
-    pub fn predicted_slot_end_times(&self, worker_id: &str) -> Vec<Instant> {
+    pub fn expected_slot_releases(&self, worker_id: &str) -> Vec<crate::ExpectedJobRelease> {
         self.workers.get(worker_id).map_or_else(Vec::new, |slot| {
-            slot.shared()
-                .assigned_jobs
-                .values()
-                .filter(|job| job.kind == JobKind::Build)
-                .filter_map(|job| job.expected_end)
-                .collect()
+            slot.shared().assigned_jobs.expected_slot_releases()
         })
     }
 
@@ -1868,7 +1863,13 @@ mod tests {
         pool.assign_non_build_job("w1", "copy", 0, ends_at);
         pool.assign_job("w1", "eval", JobKind::Flake, 0, 0, ends_at);
 
-        assert_eq!(pool.predicted_slot_end_times("w1"), Vec::from_iter(ends_at));
+        let copy = crate::ExpectedJobRelease {
+            job_id: "copy".into(),
+            ram_mb: 0,
+            cpu_millicores: 0,
+            expected_end: ends_at,
+        };
+        assert_eq!(pool.expected_slot_releases("w1"), [copy]);
         assert!(
             pool.workers["w1"]
                 .shared()

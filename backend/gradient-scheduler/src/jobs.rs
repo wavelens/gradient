@@ -4,8 +4,8 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
+use std::cell::LazyCell;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -870,49 +870,105 @@ fn remaining_build_time(expected_end: Instant, now: Instant) -> Duration {
         .unwrap_or_else(|| now.duration_since(expected_end))
 }
 
-fn worker_wait_durations(
-    other: &HigherScoringWorker<'_>,
-    instance: &InstanceContext,
-    most_builds: usize,
-    now: Instant,
-) -> BinaryHeap<Reverse<Duration>> {
-    let caps = other.caps.as_ref();
-    let durations = caps
-        .and_then(|caps| caps.metrics)
-        .and_then(|metrics| metrics.first_assignment_durations);
-    let start_delay = Duration::from_secs_f64(
-        instance.seconds_until_job_start(Some(&other.worker_id), durations),
-    );
-    let free_slots = match other.time_until_free {
-        Some(_) => 0,
-        None => (other.available_build_slots as usize).min(most_builds),
-    };
-    other
-        .running_job_end_times
-        .iter()
-        .map(|expected_end| remaining_build_time(*expected_end, now))
-        .chain(std::iter::repeat_n(start_delay, free_slots))
-        .map(Reverse)
-        .collect()
+#[derive(Debug, Clone, Copy)]
+struct BuildSlot {
+    free_after: Duration,
+    ram_mb_released_by_job: Option<u64>,
 }
 
-fn claim_slot_before_wake(
-    wait_durations: &mut [BinaryHeap<Reverse<Duration>>],
-    start_delay_secs: f64,
-    build_secs: Option<f64>,
-    allowed: impl Fn(usize) -> bool,
-) -> Option<usize> {
-    let (index, wait) = wait_durations
-        .iter()
-        .enumerate()
-        .filter_map(|(index, waits)| Some((index, waits.peek()?.0)))
-        .filter(|(index, wait)| wait.as_secs_f64() < start_delay_secs && allowed(*index))
-        .min_by_key(|(_, wait)| *wait)?;
-    wait_durations[index].pop();
-    if let Some(build_time) = build_secs.and_then(|secs| Duration::try_from_secs_f64(secs).ok()) {
-        wait_durations[index].push(Reverse(wait.saturating_add(build_time)));
+impl BuildSlot {
+    fn is_free_now(self) -> bool {
+        self.ram_mb_released_by_job.is_none()
     }
-    Some(index)
+}
+
+#[derive(Debug, Clone)]
+struct OtherWorkerForecast {
+    slots_by_free_after: Vec<BuildSlot>,
+    available_ram_mb: Option<u64>,
+    claimed_ram_mb: u64,
+}
+
+impl OtherWorkerForecast {
+    fn new(
+        other: &HigherScoringWorker<'_>,
+        instance: &InstanceContext,
+        most_builds: usize,
+        now: Instant,
+    ) -> Self {
+        let durations = other
+            .caps
+            .as_ref()
+            .and_then(|caps| caps.metrics?.first_assignment_durations);
+        let start_delay = Duration::from_secs_f64(
+            instance.seconds_until_job_start(Some(&other.worker_id), durations),
+        );
+        let free_slots = match other.time_until_free {
+            Some(_) => 0,
+            None => (other.available_build_slots as usize).min(most_builds),
+        };
+        let free_now = BuildSlot {
+            free_after: start_delay,
+            ram_mb_released_by_job: None,
+        };
+        let mut slots_by_free_after: Vec<_> = std::iter::repeat_n(free_now, free_slots)
+            .chain(other.expected_slot_releases.iter().filter_map(|release| {
+                Some(BuildSlot {
+                    free_after: remaining_build_time(release.expected_end?, now),
+                    ram_mb_released_by_job: Some(release.ram_mb),
+                })
+            }))
+            .collect();
+        slots_by_free_after.sort_by_key(|slot| slot.free_after);
+        Self {
+            slots_by_free_after,
+            available_ram_mb: other.available_ram_mb_now,
+            claimed_ram_mb: 0,
+        }
+    }
+
+    fn first_start_index(
+        &self,
+        start_delay_secs: f64,
+        needed_ram_mb: u64,
+        starts_now: impl FnOnce() -> bool,
+    ) -> Option<usize> {
+        let starts_now = LazyCell::new(starts_now);
+        let mut available_ram_mb = self.available_ram_mb;
+        self.slots_by_free_after
+            .iter()
+            .take_while(|slot| slot.free_after.as_secs_f64() < start_delay_secs)
+            .position(|slot| {
+                let Some(released_mb) = slot.ram_mb_released_by_job else {
+                    return *starts_now;
+                };
+                available_ram_mb = available_ram_mb.map(|mb| mb + released_mb);
+                needed_ram_mb == 0
+                    || available_ram_mb.is_none_or(|mb| needed_ram_mb + self.claimed_ram_mb <= mb)
+            })
+    }
+
+    fn occupy_slot(&mut self, index: usize, ram_mb: u64, build_secs: Option<f64>) -> BuildSlot {
+        let slot = self.slots_by_free_after.remove(index);
+        let released_mb = slot.ram_mb_released_by_job.unwrap_or(0);
+        self.claimed_ram_mb += ram_mb.saturating_sub(released_mb);
+        self.available_ram_mb = self
+            .available_ram_mb
+            .map(|mb| mb + released_mb.saturating_sub(ram_mb));
+        if let Some(build_time) = build_secs.and_then(|secs| Duration::try_from_secs_f64(secs).ok())
+        {
+            let free_after = slot.free_after.saturating_add(build_time);
+            let next = self
+                .slots_by_free_after
+                .partition_point(|other| other.free_after <= free_after);
+            let taken = BuildSlot {
+                free_after,
+                ram_mb_released_by_job: Some(ram_mb),
+            };
+            self.slots_by_free_after.insert(next, taken);
+        }
+        slot
+    }
 }
 
 fn can_wait_for_busy_worker(
@@ -1490,7 +1546,8 @@ pub struct HigherScoringWorker<'a> {
     pub local_store: Option<&'a WorkerStorePathBloomFilter>,
     pub available_build_slots: u32,
     pub time_until_free: Option<Duration>,
-    pub running_job_end_times: Vec<Instant>,
+    pub expected_slot_releases: Vec<gradient_pool::ExpectedJobRelease>,
+    pub available_ram_mb_now: Option<u64>,
 }
 
 pub struct RankedCandidates {
@@ -1501,7 +1558,7 @@ pub struct RankedCandidates {
     rejected_job_ids: HashSet<String>,
     exec_peers: Vec<ExecPeer>,
     free_slots_by_worker: HashMap<String, u32>,
-    slot_free_after_by_worker: HashMap<String, BinaryHeap<Reverse<Duration>>>,
+    forecasts_by_worker: HashMap<String, OtherWorkerForecast>,
     jobs_left_to_others: HashSet<String>,
     pub(crate) worker_context: serde_json::Value,
     pub(crate) instance_context: serde_json::Value,
@@ -2016,7 +2073,7 @@ impl JobTracker {
             rejected_job_ids: HashSet::new(),
             exec_peers: exec_peers.to_vec(),
             free_slots_by_worker: HashMap::new(),
-            slot_free_after_by_worker: HashMap::new(),
+            forecasts_by_worker: HashMap::new(),
             jobs_left_to_others: HashSet::new(),
             worker_context,
             instance_context: serde_json::to_value(instance.for_worker(worker_id))
@@ -2280,6 +2337,15 @@ impl JobTracker {
         worker_ctx
     }
 
+    fn ram_mb_beside_waiting_build(&self, worker_id: &str, job_id: &str, needed_mb: u64) -> u64 {
+        let waiting_build_mb = self
+            .waiting_builds
+            .get(worker_id)
+            .filter(|waiting| waiting.job_id != job_id && needed_mb > 0)
+            .map_or(0, |waiting| waiting.total_needed.ram_mb);
+        needed_mb + waiting_build_mb
+    }
+
     fn select_ram_reservation_build(
         &self,
         worker_id: &str,
@@ -2398,7 +2464,7 @@ impl JobTracker {
             worker_id,
             scored,
             free_slots_by_worker,
-            slot_free_after_by_worker,
+            forecasts_by_worker,
             jobs_left_to_others,
             ..
         } = ranked;
@@ -2434,19 +2500,15 @@ impl JobTracker {
                     .unwrap_or(other.available_build_slots)
             })
             .collect();
-        let mut listed = HashSet::new();
-        let mut wait_durations: Vec<BinaryHeap<Reverse<Duration>>> = higher_scoring_workers
-            .iter()
-            .filter(|_| start_delay_secs > 0.0)
-            .map(|other| {
-                if !listed.insert(&other.worker_id) {
-                    return BinaryHeap::new();
-                }
-                slot_free_after_by_worker
-                    .remove(&other.worker_id)
-                    .unwrap_or_else(|| worker_wait_durations(other, instance, scored.len(), now))
-            })
-            .collect();
+        if start_delay_secs > 0.0 {
+            for other in higher_scoring_workers {
+                forecasts_by_worker
+                    .entry(other.worker_id.clone())
+                    .or_insert_with(|| {
+                        OtherWorkerForecast::new(other, instance, scored.len(), now)
+                    });
+            }
+        }
         let mut skipped_jobs = Vec::new();
         let mut first_available_build_job_id = None;
 
@@ -2455,26 +2517,77 @@ impl JobTracker {
                 continue;
             };
             let ready_secs = (own.scored_at - job.ready_at()).as_seconds_f64();
-            if matches!(job, PendingJob::Compute(build) if ready_secs < start_delay_secs
-                && build.critical_path_seconds < NO_WAIT_DOWNSTREAM_BUILD_SECONDS)
-                && let Some(i) = claim_slot_before_wake(
-                    &mut wait_durations,
-                    start_delay_secs,
-                    own.expected_slot_busy_seconds(job)
-                        .map(|secs| secs - start_delay_secs),
-                    |i| {
-                        let other = &higher_scoring_workers[i];
-                        let caps = other.caps.as_ref();
-                        !rejected[i].contains(job_id)
-                            && visible_to(job, &other.authorized, caps)
-                            && caps.is_none_or(|caps| worker_has_memory_for_job(job, caps))
-                    },
-                )
-            {
-                let other = higher_scoring_workers[i].worker_id.clone();
-                free_slots[i] = free_slots[i].saturating_sub(1);
-                free_slots_by_worker.insert(other.clone(), free_slots[i]);
-                skipped_jobs.push((job_id, own, job.ready_at(), other));
+            let needed_ram_mb = |other: &HigherScoringWorker<'_>| {
+                let metrics = other.caps.as_ref().and_then(|caps| caps.metrics);
+                job.ram_need_at(metrics.unwrap_or_default().full_cores(), false)
+                    .reserved_mb(instance.unmeasured_build_ram_mb())
+            };
+            let build_secs = |sc: &ScoredCandidate| {
+                sc.expected_slot_busy_seconds(job)
+                    .map(|secs| secs - sc.start_delay_secs())
+            };
+            let can_be_left = matches!(job, PendingJob::Compute(build)
+                if ready_secs < start_delay_secs
+                    && build.critical_path_seconds < NO_WAIT_DOWNSTREAM_BUILD_SECONDS);
+            let sooner = higher_scoring_workers
+                .iter()
+                .enumerate()
+                .filter(|(i, other)| {
+                    let caps = other.caps.as_ref();
+                    can_be_left
+                        && !rejected[*i].contains(job_id)
+                        && visible_to(job, &other.authorized, caps)
+                        && caps.is_none_or(|caps| worker_has_memory_for_job(job, caps))
+                })
+                .filter_map(|(i, other)| {
+                    let forecast = forecasts_by_worker.get(&other.worker_id)?;
+                    let starts_now = || {
+                        let metrics = contexts[i].metrics.map(|metrics| WorkerMetricsView {
+                            ram_reserved_for_waiting_build_mb: metrics
+                                .ram_reserved_for_waiting_build_mb
+                                + forecast.claimed_ram_mb,
+                            ..metrics
+                        });
+                        other.time_until_free.is_none()
+                            && wins(&self.score_job(
+                                job_id,
+                                job,
+                                &score_worker_job_by_missing_inputs(other.local_store, job),
+                                shares,
+                                policy,
+                                instance,
+                                &WorkerContext {
+                                    metrics,
+                                    ..contexts[i]
+                                },
+                                &[],
+                                own.scored_at,
+                            ))
+                    };
+                    let index = forecast.first_start_index(
+                        start_delay_secs,
+                        self.ram_mb_beside_waiting_build(
+                            &other.worker_id,
+                            job_id,
+                            needed_ram_mb(other),
+                        ),
+                        starts_now,
+                    )?;
+                    Some((i, index, forecast.slots_by_free_after[index].free_after))
+                })
+                .min_by_key(|(_, _, free_after)| *free_after);
+            if let Some((i, index, _)) = sooner {
+                let other = &higher_scoring_workers[i];
+                let slot = forecasts_by_worker
+                    .get_mut(&other.worker_id)
+                    .map(|forecast| {
+                        forecast.occupy_slot(index, needed_ram_mb(other), build_secs(own))
+                    });
+                if other.time_until_free.is_some() || slot.is_some_and(BuildSlot::is_free_now) {
+                    free_slots[i] = free_slots[i].saturating_sub(1);
+                    free_slots_by_worker.insert(other.worker_id.clone(), free_slots[i]);
+                }
+                skipped_jobs.push((job_id, own, job.ready_at(), other.worker_id.clone()));
                 continue;
             }
             let own_score = job_score_minus_wait_until_free(own, None);
@@ -2526,8 +2639,8 @@ impl JobTracker {
                 break;
             };
             free_slots[i] -= 1;
-            free_slots_by_worker.insert(higher_scoring_workers[i].worker_id.clone(), free_slots[i]);
             let better_worker = higher_scoring_workers[i].worker_id.clone();
+            free_slots_by_worker.insert(better_worker.clone(), free_slots[i]);
             skipped_jobs.push((job_id, own, job.ready_at(), better_worker));
             tracing::debug!(
                 worker = %worker_id,
@@ -2538,11 +2651,6 @@ impl JobTracker {
                 waits_secs = higher_scoring_workers[i].time_until_free.unwrap_or_default().as_secs_f64(),
                 "build left to a worker with a higher score"
             );
-        }
-        for (other, waits) in higher_scoring_workers.iter().zip(wait_durations) {
-            slot_free_after_by_worker
-                .entry(other.worker_id.clone())
-                .or_insert(waits);
         }
         for (job_id, own, ready_at, better_worker) in skipped_jobs {
             self.refusals.record_refusal(
@@ -8177,7 +8285,8 @@ mod tests {
             local_store,
             available_build_slots,
             time_until_free: None,
-            running_job_end_times: Vec::new(),
+            expected_slot_releases: Vec::new(),
+            available_ram_mb_now: None,
         }
     }
 
@@ -8300,14 +8409,19 @@ mod tests {
         let now = Instant::now();
         HigherScoringWorker {
             caps: Some(build_caps(&["x86_64-linux"], &[])),
-            running_job_end_times: ends_in_secs
+            expected_slot_releases: ends_in_secs
                 .iter()
                 .map(|secs| {
                     let distance = Duration::from_secs(secs.unsigned_abs());
-                    if *secs < 0 {
-                        now - distance
-                    } else {
-                        now + distance
+                    gradient_pool::ExpectedJobRelease {
+                        job_id: "build:running".into(),
+                        ram_mb: 0,
+                        cpu_millicores: 0,
+                        expected_end: Some(if *secs < 0 {
+                            now - distance
+                        } else {
+                            now + distance
+                        }),
                     }
                 })
                 .collect(),
@@ -8393,6 +8507,61 @@ mod tests {
                 &scoring_context_late_start_after_idle(),
             );
             assert_eq!(taken.is_some(), second_is_taken, "{build_ms:?}");
+        }
+    }
+
+    fn builds_taken_by_sleeping_worker(
+        other: &HigherScoringWorker<'_>,
+        builds: Vec<(&str, PendingJob)>,
+    ) -> Vec<String> {
+        let mut tracker = JobTracker::new();
+        for (job_id, build) in builds {
+            tracker.add_pending(job_id.into(), build);
+        }
+        let instance = scoring_context_late_start_after_idle();
+        std::iter::from_fn(|| {
+            take_build_after_idle(&mut tracker, std::slice::from_ref(other), &instance)
+        })
+        .collect()
+    }
+
+    #[test]
+    fn build_waits_for_full_worker_only_if_early_jobs_free_enough_ram() {
+        let builds = |rams_mb: &[u64]| {
+            ["build:a", "build:b"]
+                .into_iter()
+                .zip(rams_mb)
+                .map(|(job_id, ram_mb)| {
+                    let build = build_with_inputs(&[], 0, |build| {
+                        build.estimate = BuildEstimate::fixed(Some(*ram_mb), Some(100_000), 3);
+                    });
+                    (job_id, build)
+                })
+                .collect()
+        };
+        let full_worker = |releases: &[(i64, u64)]| {
+            let ends: Vec<i64> = releases.iter().map(|(secs, _)| *secs).collect();
+            let mut full = worker_without_free_slot(&ends);
+            for (release, (_, ram_mb)) in full.expected_slot_releases.iter_mut().zip(releases) {
+                release.ram_mb = *ram_mb;
+            }
+            full.available_ram_mb_now = Some(2_000);
+            full
+        };
+
+        for (releases, rams_mb, taken_count) in [
+            (&[(30, 18_000)][..], &[20_000][..], 0),
+            (&[(30, 17_000)], &[20_000], 1),
+            (&[(20, 9_000), (40, 9_000)], &[20_000], 0),
+            (&[(20, 9_000), (55, 9_000)], &[20_000], 1),
+            (&[(20, 9_000), (40, 9_000)], &[10_000, 10_000], 0),
+            (&[(20, 9_000), (40, 9_000)], &[10_000, 11_000], 1),
+        ] {
+            assert_eq!(
+                builds_taken_by_sleeping_worker(&full_worker(releases), builds(rams_mb)).len(),
+                taken_count,
+                "{releases:?} {rams_mb:?}"
+            );
         }
     }
 

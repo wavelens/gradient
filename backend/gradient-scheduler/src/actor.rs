@@ -2301,11 +2301,14 @@ impl SchedulerCore {
             .chain(full.into_iter().map(|other| (0, other, None)))
             .map(|(available_build_slots, other, freeing)| {
                 let (authorized, caps) = self.auth_and_caps(&other);
-                let running_job_end_times = if sleeping {
-                    self.pool.predicted_slot_end_times(&other)
+                let expected_slot_releases = if sleeping {
+                    self.pool.expected_slot_releases(&other)
                 } else {
                     Vec::new()
                 };
+                let available_ram_mb_now = caps
+                    .as_ref()
+                    .and_then(|caps| caps.metrics?.ram_available_mb());
                 let time_until_free = freeing.as_ref().map(|soon| soon.time_until_free);
                 let caps = match freeing {
                     None => caps,
@@ -2319,7 +2322,8 @@ impl SchedulerCore {
                     local_store: None,
                     available_build_slots,
                     time_until_free,
-                    running_job_end_times,
+                    expected_slot_releases,
+                    available_ram_mb_now,
                     worker_id: other,
                     authorized,
                     caps,
@@ -4829,6 +4833,48 @@ mod tests {
         );
     }
 
+    fn instance_with_start_delay(start_delay_secs: f64) -> InstanceContext {
+        let start = gradient_pool::score::WorkerStartSample {
+            idle_secs: 0.0,
+            start_delay_secs,
+        };
+        InstanceContext {
+            starts_after_idle_by_worker: Arc::new(HashMap::from([(
+                "w1".to_owned(),
+                vec![start; 3],
+            )])),
+            ..InstanceContext::default()
+        }
+    }
+
+    #[test]
+    fn sleeping_worker_takes_build_when_awake_worker_lacks_ram() {
+        for (used_ram_mb, ends_in_secs, taken) in [
+            (100_000, None, 0),
+            (126_000, None, 1),
+            (126_000, Some(40), 0),
+            (126_000, Some(60), 1),
+        ] {
+            let mut core = core_with_a_sixteen_core_network_worker();
+            let ends_at = ends_in_secs.map(|secs| Instant::now() + Duration::from_secs(secs));
+            core.pool.assign_job(
+                "net",
+                "build:running",
+                JobKind::Build,
+                used_ram_mb,
+                1_000,
+                ends_at,
+            );
+            pending_heavy_build(&mut core, 20_000);
+            assert_eq!(
+                core.assign_pending_jobs("w1", &instance_with_start_delay(50.0))
+                    .len(),
+                taken,
+                "{used_ram_mb} MB, end {ends_in_secs:?}"
+            );
+        }
+    }
+
     #[test]
     fn others_include_build_ends_for_sleeping_worker_only() {
         let mut core = core_with_a_sixteen_core_network_worker();
@@ -4843,26 +4889,13 @@ mod tests {
             Some(ends_at),
         );
         pending_heavy_build(&mut core, 1_000);
-        let instance_with_start_delay = |start_delay_secs| InstanceContext {
-            starts_after_idle_by_worker: Arc::new(HashMap::from([(
-                "w1".to_owned(),
-                vec![
-                    gradient_pool::score::WorkerStartSample {
-                        idle_secs: 0.0,
-                        start_delay_secs,
-                    };
-                    3
-                ],
-            )])),
-            ..InstanceContext::default()
-        };
         let build_ends = |instance: &InstanceContext| -> Vec<(u32, Instant)> {
             core.list_higher_scoring_workers("w1", &JobKind::Build, instance)
                 .into_iter()
                 .flat_map(|other| {
                     let slots = other.available_build_slots;
-                    let ends = other.running_job_end_times.into_iter();
-                    ends.map(move |end| (slots, end))
+                    let releases = other.expected_slot_releases.into_iter();
+                    releases.map(move |release| (slots, release.expected_end.unwrap()))
                 })
                 .collect()
         };

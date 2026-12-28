@@ -199,13 +199,16 @@ impl JobsWithTotals {
     pub fn released_ram_and_cores(&self) -> Vec<ExpectedJobRelease> {
         self.jobs
             .iter()
-            .map(|(job_id, job)| ExpectedJobRelease {
-                job_id: job_id.clone(),
-                ram_mb: job.reserved_ram_mb.max(job.live_ram_mb()),
-                cpu_millicores: job.live_cpu_millicores(),
-                expected_end: job.expected_end,
-            })
+            .map(expected_release)
             .filter(|release| release.ram_mb > 0 || release.cpu_millicores > 0)
+            .collect()
+    }
+
+    pub fn expected_slot_releases(&self) -> Vec<ExpectedJobRelease> {
+        self.jobs
+            .iter()
+            .filter(|(_, job)| job.kind == JobKind::Build && job.expected_end.is_some())
+            .map(expected_release)
             .collect()
     }
 
@@ -227,6 +230,15 @@ impl JobsWithTotals {
             .range((now, String::new())..)
             .next()?;
         Some((end.duration_since(now), job_id, self.jobs.get(job_id)?))
+    }
+}
+
+fn expected_release((job_id, job): (&String, &AssignedJob)) -> ExpectedJobRelease {
+    ExpectedJobRelease {
+        job_id: job_id.clone(),
+        ram_mb: job.reserved_ram_mb.max(job.live_ram_mb()),
+        cpu_millicores: job.live_cpu_millicores(),
+        expected_end: job.expected_end,
     }
 }
 
