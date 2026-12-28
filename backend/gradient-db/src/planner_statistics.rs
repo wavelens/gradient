@@ -6,7 +6,7 @@
 
 use sea_orm::{ConnectionTrait, DbErr};
 
-pub const REFRESHED_TABLE_NAMES: [&str; 11] = [
+pub const REFRESHED_TABLE_NAMES: [&str; 14] = [
     "derivation",
     "derivation_dependency",
     "derivation_output",
@@ -18,6 +18,9 @@ pub const REFRESHED_TABLE_NAMES: [&str; 11] = [
     "cached_path",
     "cached_path_signature",
     "store_path_content_producer",
+    "derivation_input_source",
+    "store_path_reference",
+    "path_closure_completeness",
 ];
 
 const MIN_CHANGED_ROWS_SINCE_ANALYZE: i64 = 1000;
@@ -28,7 +31,7 @@ crate::sql! {
         WHERE s.schemaname = current_schema() AND s.relname = ANY($1::text[]) \
           AND s.n_mod_since_analyze > greatest($2::bigint, c.reltuples) \
         ORDER BY s.relname",
-        params = [Texts("derivation", 11), Int(1000)],
+        params = [Texts("derivation", REFRESHED_TABLE_NAMES.len()), Int(1000)],
         tier = Hot;
 }
 
@@ -97,6 +100,38 @@ mod tests {
         assert_eq!(row_estimate, ["2000"]);
         let again = analyze_outdated_tables(&db.connection()).await.unwrap();
         assert_eq!(again, Vec::<String>::new());
+        db.finish().await;
+    }
+
+    #[tokio::test]
+    async fn reference_and_source_tables_that_grew_from_empty_are_analysed() {
+        let db = TestDatabase::create().await;
+        insert_derivations(&db, 1..=1).await;
+        db.execute(
+            "INSERT INTO store_path_reference (referrer, referenced) \
+             SELECT lpad(g::text, 32, '0'), lpad((g + 1)::text, 32, '0') \
+             FROM generate_series(1, 2000) g; \
+             INSERT INTO path_closure_completeness (hash) \
+             SELECT lpad(g::text, 32, '0') FROM generate_series(1, 2000) g \
+             ON CONFLICT DO NOTHING; \
+             INSERT INTO derivation_input_source (derivation, hash, store_path, created_at) \
+             SELECT d.id, lpad(g::text, 32, '0'), \
+                    '/nix/store/' || lpad(g::text, 32, '0') || '-source', now() \
+             FROM derivation d, generate_series(1, 2000) g; \
+             SELECT pg_stat_force_next_flush()",
+        )
+        .await;
+
+        let analysed = analyze_outdated_tables(&db.connection()).await.unwrap();
+
+        assert_eq!(
+            analysed,
+            [
+                "derivation_input_source",
+                "path_closure_completeness",
+                "store_path_reference"
+            ]
+        );
         db.finish().await;
     }
 
