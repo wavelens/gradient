@@ -59,7 +59,7 @@ Stored paths keep one `cached_path` row per stored content. Storage keys are uni
 !!! warning "Bucket Requirements"
     - No object versioning, object lock or replication. Object lock and replication force versioning.
     - Versioned buckets retain a copy of every deleted NAR. No S3 GC can reclaim those copies.
-    - Set an `AbortIncompleteMultipartUpload` lifecycle rule as a fallback (for example, 7 days). NARs larger than 256 MiB use multipart upload. Allowed multipart uploads each get a `multipart_upload` row until commit or abort. Deep GC can abort uploads in the `partials` pass once worker connections close and job holds end.
+    - Set an `AbortIncompleteMultipartUpload` lifecycle rule as a fallback (for example, 7 days). NARs larger than 16 MiB use multipart upload. Allowed multipart uploads each get a `multipart_upload` row until commit or abort. Deep GC can abort uploads in the `partials` pass once worker connections close and job holds end.
 
 ## Nix Store Backend
 

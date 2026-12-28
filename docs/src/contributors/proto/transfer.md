@@ -28,15 +28,15 @@ sequenceDiagram
 |---|---|---|
 | `Skip` | The path is already stored, or the project has no writable cache for an evaluation cache segment | Nothing |
 | `Passthrough { resume_offset }` | Local NAR storage | `UploadChunk` frames of `worker.nar.chunkBytes` into `<baseDir>/nar-partial`, resuming after a break |
-| `Put { url }` | S3, NAR up to 256 MiB | A single signed PUT to a temporary object under `nar-uploads/`. The URL and lease duration are 1 hour plus transfer time at 256 KiB/s. |
-| `Multipart` | S3, NAR over 256 MiB | Presigned parts of at least 64 MiB |
+| `Put { url }` | S3, NAR up to 16 MiB | A single signed PUT to a temporary object under `nar-uploads/`. The URL and lease duration are 1 hour plus transfer time at 256 KiB/s. |
+| `Multipart` | S3, NAR over 16 MiB | Presign parts of at least 8 MiB. A worker can compress and send up to 4 parts at the same time. |
 
 - **Admission** applies server-wide and treats all sessions fairly.
     - The limits are `upload.concurrency` (8) large uploads and `upload.bytesBudget` (8 GiB) at once.
     - Small uploads of at most 1 MiB of NAR (`SMALL_UPLOAD_BYTES`) get a window of their own, `SMALL_UPLOADS_IN_FLIGHT` (128).
     - Each `EvalResult` batch of an evaluation must wait for the push of its own `.drv` files, so a small upload cost two round trips.
     - Small uploads go ahead of larger ones within their session. Sessions with a waiting small upload get served first.
-    - Count and bytes of a permit come back after the object landed in storage, ahead of the graph record.
+    - Large worker uploads give their slot back as soon as all bytes arrived. The bytes stay counted until the object landed in storage. At most `upload.concurrency` received uploads can go through the check at once.
     - Requests for a path coalesce across workers, REST and SSH. Followers get `Skip` once the graph recorded the first upload.
     - After a failed first upload, followers take over the path.
 - **Worker Side:** `worker.nar.maxConcurrentUploads` (16) slots for large uploads and 128 for small ones.
@@ -133,5 +133,7 @@ Before any build work starts, workers fetch all inputs that the local store does
 
 ## Memory
 
-- Uploads of `Put` (NAR up to 256 MiB) or signed downloads load the whole compressed NAR into memory at once.
+- Uploads of `Put` (NAR up to 16 MiB) or signed downloads load the whole compressed NAR into memory at once.
 - Passthrough and multipart uploads from a store path pass data through a packer in chunks, so the whole NAR never has to fit in memory.
+- Workers compress NARs on their own threads and start before the grant. At most 32 chunks of `worker.nar.chunkBytes` per NAR wait in memory.
+- Half of the CPU cores can compress NARs below 8 MiB, one thread per NAR. The same number of zstd threads is available for larger NARs, up to 4 per NAR. Larger NARs without a free thread get one extra thread and never wait.
