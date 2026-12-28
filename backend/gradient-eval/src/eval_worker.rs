@@ -8,7 +8,7 @@ use std::collections::HashSet;
 use std::io::{Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tracing::{error, trace};
 
 use crate::flake_walk::{FlakeWalker, Resolved};
@@ -166,7 +166,7 @@ where
     Box::new(move |request| pipe.request_input(request))
 }
 
-const STATS_TICK: std::time::Duration = std::time::Duration::from_secs(1);
+const STATS_TICK: Duration = Duration::from_secs(1);
 
 fn tick_stats<W: Write>(
     frames: &Frames<W>,
@@ -247,17 +247,15 @@ fn answer_requests<R: Read, W: Write>(
                 // is evaluated in the same subprocess.
                 let (result, warnings) = capture_warnings_during(|| {
                     walkers.with(ev, &eval_target, |walker| {
-                        let (attrs, deferred, errors) =
-                            walker.discover_split(&wildcards, only.as_deref())?;
-                        let items = attrs
-                            .into_iter()
-                            .map(|attr| {
-                                measured(
-                                    || read_stats(ev, collect_stats),
-                                    || resolve_item(walker, attr, run_overrides.as_deref()),
-                                )
-                            })
-                            .collect();
+                        let mut items = Vec::new();
+                        let mut evaluate = |attr| {
+                            items.push(measured(
+                                || read_stats(ev, collect_stats),
+                                || resolve_item(walker, attr, run_overrides.as_deref()),
+                            ));
+                        };
+                        let (_, deferred, errors) =
+                            walker.discover_split(&wildcards, only.as_deref(), &mut evaluate)?;
                         Ok((items, deferred, errors))
                     })
                 });

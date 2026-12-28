@@ -138,11 +138,12 @@ impl<'a> FlakeWalker<'a> {
         &self,
         wildcards: &[String],
         only: Option<&[String]>,
+        evaluate: &mut dyn FnMut(String),
     ) -> Result<(Vec<String>, Vec<DiscoveryShard>, Vec<AttrError>)> {
         let root = self.root()?;
         let (includes, excludes) = wildcard_walk::parse_patterns(wildcards);
         let (attrs, deferred, errors) =
-            wildcard_walk::discover_split(&root, &includes, &excludes, only);
+            wildcard_walk::discover_split(&root, &includes, &excludes, only, evaluate);
 
         Ok((
             attrs,

@@ -47,6 +47,12 @@ pub struct DiscoveryShard {
     pub only: Option<Vec<String>>,
 }
 
+impl DiscoveryShard {
+    pub(crate) fn attribute_count(&self) -> usize {
+        self.only.as_ref().map_or(1, Vec::len)
+    }
+}
+
 impl From<crate::wildcard_walk::Shard> for DiscoveryShard {
     fn from(shard: crate::wildcard_walk::Shard) -> Self {
         Self {

@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -17,6 +17,7 @@ use crate::stats::{AttrCost, StatsDelta};
 use crate::wildcard_walk::{parse_pattern, segments_to_pattern};
 
 use super::lock;
+use super::memory::cpu_time_of_pid;
 use super::transport::{EvalTimeout, Listing};
 
 pub const MAX_CRASH_ATTEMPTS: u32 = 2;
@@ -44,6 +45,10 @@ pub(super) struct DiscoveryCall {
 }
 
 impl DiscoveryCall {
+    pub(super) fn pattern(&self) -> &str {
+        self.wildcards.first().map_or("", String::as_str)
+    }
+
     pub(super) fn attribute_count(&self) -> usize {
         self.only.as_ref().map_or(1, Vec::len)
     }
@@ -53,6 +58,7 @@ pub(super) fn discovery_calls(
     shards: Vec<DiscoveryShard>,
     excludes: &[String],
     workers: usize,
+    min_names_per_call: usize,
 ) -> Vec<DiscoveryCall> {
     let wildcards = |pattern: String| {
         let mut w = Vec::with_capacity(1 + excludes.len());
@@ -69,7 +75,7 @@ pub(super) fn discovery_calls(
                 only: None,
             }],
             Some(names) => names
-                .chunks(batch_size(names.len(), workers))
+                .chunks(batch_size(names.len(), workers).max(min_names_per_call))
                 .map(|chunk| DiscoveryCall {
                     wildcards: wildcards(shard.pattern.clone()),
                     only: Some(chunk.to_vec()),
@@ -105,20 +111,29 @@ fn segment_matches(pattern: &str, attr: &str) -> bool {
     }
 }
 
+fn matches_pattern_prefix(pattern_segments: &[String], attr_segments: &[String]) -> bool {
+    pattern_segments.len() <= attr_segments.len()
+        && pattern_segments
+            .iter()
+            .zip(attr_segments)
+            .all(|(pattern, attr)| segment_matches(pattern, attr))
+}
+
+pub(super) fn count_pattern_matches(items: &[ResolvedItem], pattern: &str) -> usize {
+    let pattern = parse_pattern(pattern).1;
+    items
+        .iter()
+        .filter(|item| matches_pattern_prefix(&pattern, &parse_pattern(&item.attr).1))
+        .count()
+}
+
 pub(super) fn entry_point_of(attr: &str, patterns: &[String]) -> String {
     let attr_segs = parse_pattern(attr).1;
-    let matches = |pat_segs: &[String]| {
-        pat_segs.len() <= attr_segs.len()
-            && pat_segs
-                .iter()
-                .zip(&attr_segs)
-                .all(|(p, a)| segment_matches(p, a))
-    };
 
     patterns
         .iter()
         .map(|p| (p, parse_pattern(p).1))
-        .filter(|(_, segs)| matches(segs))
+        .filter(|(_, segs)| matches_pattern_prefix(segs, &attr_segs))
         .max_by_key(|(_, segs)| (segs.len(), segs.iter().filter(|s| !s.contains('*')).count()))
         .map(|(p, _)| p.clone())
         .unwrap_or_else(|| segments_to_pattern(&attr_segs[..attr_segs.len().min(1)]))
@@ -173,6 +188,8 @@ pub(super) struct EvaluationCallDurations {
     active_list_calls: usize,
     attribute_eval_calls: usize,
     doubling_start: Instant,
+    startup_begins: HashMap<u32, Instant>,
+    startup_cpu_times: HashMap<u32, Duration>,
     call_durations: Vec<Duration>,
     warm_list_durations_per_attribute: Vec<Duration>,
 }
@@ -185,6 +202,8 @@ impl EvaluationCallDurations {
             active_list_calls: 0,
             attribute_eval_calls: 0,
             doubling_start: Instant::now(),
+            startup_begins: HashMap::new(),
+            startup_cpu_times: HashMap::new(),
             call_durations: Vec::new(),
             warm_list_durations_per_attribute: Vec::new(),
         }
@@ -194,15 +213,33 @@ impl EvaluationCallDurations {
         if waiting_attributes > 0
             && self.attribute_eval_calls > 0
             && 2 * self.active_list_calls > self.evaluator_count
-            && self.doubling_start.elapsed() >= DOUBLE_EVALUATORS_AFTER
+            && self.doubling_elapsed() >= DOUBLE_EVALUATORS_AFTER
         {
-            self.doubling_start = Instant::now();
+            self.restart_doubling();
             self.evaluator_count *= 2;
         }
         self.evaluator_count = self
             .waiting_evaluator_count(waiting_attributes)
             .max(self.evaluator_count);
         self.evaluator_count
+    }
+
+    fn restart_doubling(&mut self) {
+        self.doubling_start = Instant::now();
+        for (&pid, used) in &mut self.startup_cpu_times {
+            *used = cpu_time_of_pid(pid).unwrap_or(*used);
+        }
+    }
+
+    fn doubling_elapsed(&self) -> Duration {
+        if self.attribute_eval_calls > self.startup_cpu_times.len() {
+            return self.doubling_start.elapsed();
+        }
+        self.startup_cpu_times
+            .iter()
+            .filter_map(|(&pid, used)| Some(cpu_time_of_pid(pid)?.saturating_sub(*used)))
+            .max()
+            .unwrap_or_default()
     }
 
     pub(super) fn take_flake_load_pending(&mut self) -> bool {
@@ -217,7 +254,10 @@ impl EvaluationCallDurations {
         }
         let per_attribute =
             middle_duration(&self.warm_list_durations_per_attribute).unwrap_or_default();
-        let start = middle_duration(&self.call_durations).unwrap_or(DOUBLE_EVALUATORS_AFTER);
+        let start = middle_duration(&self.call_durations).unwrap_or_else(|| {
+            let running = self.startup_begins.values().map(Instant::elapsed);
+            running.fold(DOUBLE_EVALUATORS_AFTER, Duration::max)
+        });
         let waiting = per_attribute.as_nanos() * waiting_attributes as u128;
         let count = waiting.div_ceil(WAIT_DURATION_FACTOR * start.as_nanos().max(1));
         usize::try_from(count).unwrap_or(usize::MAX)
@@ -233,7 +273,8 @@ fn middle_duration(durations: &[Duration]) -> Option<Duration> {
 pub(super) struct RunningListCall<'a> {
     call_durations: &'a Mutex<EvaluationCallDurations>,
     flake_loaded: bool,
-    attributes: u32,
+    startup_pid: Option<u32>,
+    attributes: usize,
     started: Instant,
 }
 
@@ -241,33 +282,52 @@ impl<'a> RunningListCall<'a> {
     pub(super) fn start_list_call(
         call_durations: &'a Mutex<EvaluationCallDurations>,
         flake_loaded: bool,
+        startup_pid: Option<u32>,
         call: &DiscoveryCall,
     ) -> Self {
         let mut calls = lock(call_durations);
         calls.active_list_calls += 1;
         if flake_loaded {
             if calls.attribute_eval_calls == 0 {
-                calls.doubling_start = Instant::now();
+                calls.restart_doubling();
             }
             calls.attribute_eval_calls += 1;
+            if let Some(pid) = startup_pid
+                && let Some(used) = cpu_time_of_pid(pid)
+            {
+                calls.startup_cpu_times.insert(pid, used);
+            }
+        } else if let Some(pid) = startup_pid {
+            calls.startup_begins.entry(pid).or_insert_with(Instant::now);
         }
         Self {
             call_durations,
             flake_loaded,
-            attributes: u32::try_from(call.attribute_count()).unwrap_or(u32::MAX),
+            startup_pid,
+            attributes: call.attribute_count(),
             started: Instant::now(),
         }
     }
 
-    pub(super) fn finish_and_record_duration(self) {
+    pub(super) fn finish_and_record_duration(self, listing: &Listing) {
         let took = self.started.elapsed();
+        let returned: usize = listing
+            .deferred
+            .iter()
+            .map(DiscoveryShard::attribute_count)
+            .sum();
+        let finished = self.attributes.saturating_sub(returned);
         let mut calls = lock(self.call_durations);
-        if self.flake_loaded {
+        if let Some(pid) = self.startup_pid {
+            if !listing.items.is_empty()
+                && let Some(begin) = calls.startup_begins.remove(&pid)
+            {
+                calls.call_durations.push(begin.elapsed());
+            }
+        } else if finished > 0 {
             calls
                 .warm_list_durations_per_attribute
-                .push(took / self.attributes.max(1));
-        } else {
-            calls.call_durations.push(took);
+                .push(took / u32::try_from(finished).unwrap_or(u32::MAX));
         }
     }
 }
@@ -275,7 +335,10 @@ impl<'a> RunningListCall<'a> {
 impl Drop for RunningListCall<'_> {
     fn drop(&mut self) {
         let mut calls = lock(self.call_durations);
-        calls.doubling_start = Instant::now();
+        if let Some(pid) = self.startup_pid {
+            calls.startup_cpu_times.remove(&pid);
+        }
+        calls.restart_doubling();
         calls.active_list_calls -= 1;
         calls.attribute_eval_calls -= usize::from(self.flake_loaded);
     }
@@ -285,6 +348,7 @@ pub(super) async fn pooled_fan_out<T, Fut>(
     limit: usize,
     items: Vec<T>,
     evaluator_count: impl Fn(&VecDeque<T>) -> usize,
+    pick_next_call: impl Fn(&VecDeque<T>) -> usize,
     run: impl Fn(T) -> Fut,
 ) -> anyhow::Result<()>
 where
@@ -295,7 +359,7 @@ where
     loop {
         let count = evaluator_count(&queue).min(limit.max(1));
         while running.len() < count
-            && let Some(item) = queue.pop_front()
+            && let Some(item) = queue.remove(pick_next_call(&queue))
         {
             running.push(run(item));
         }
@@ -367,7 +431,7 @@ mod tests {
         ];
         let excludes = vec!["!hydraJobs.host3".to_string()];
 
-        let calls = discovery_calls(shards, &excludes, 1);
+        let calls = discovery_calls(shards, &excludes, 1, 1);
 
         let batched: Vec<&DiscoveryCall> = calls.iter().filter(|c| c.only.is_some()).collect();
         assert_eq!(batched.len(), 4, "10 names over 1 worker: batches of 3");
@@ -384,6 +448,24 @@ mod tests {
             ],
             only: None,
         }));
+    }
+
+    #[test]
+    fn calls_after_a_timeout_hold_at_least_the_names_evaluated_before_it() {
+        let items = ["checks.perl.a", "checks.perl.b", "checks.python.a"].map(empty_item_at_path);
+        let evaluated = count_pattern_matches(&items, "checks.perl.*");
+        assert_eq!(evaluated, 2);
+        assert_eq!(count_pattern_matches(&items, "checks.ruby.*"), 0);
+
+        let rest = DiscoveryShard {
+            pattern: "checks.perl.*".into(),
+            only: Some((0..5).map(|i| format!("p{i}")).collect()),
+        };
+        let names: Vec<usize> = discovery_calls(vec![rest], &[], 16, evaluated)
+            .iter()
+            .map(DiscoveryCall::attribute_count)
+            .collect();
+        assert_eq!(names, [2, 2, 1]);
     }
 
     #[test]
@@ -460,6 +542,7 @@ mod tests {
             3,
             (0..10).collect(),
             |_| 3,
+            |_| 0,
             |n| async move {
                 lock(seen_ref).push(n);
                 Ok(Vec::new())
@@ -475,6 +558,7 @@ mod tests {
             2,
             vec![1, 2, 3],
             |_| 2,
+            |_| 0,
             |n| async move {
                 anyhow::ensure!(n != 2, "boom on {n}");
                 Ok(Vec::new())
@@ -493,6 +577,7 @@ mod tests {
             2,
             vec![0, 1],
             |_| 2,
+            |_| 0,
             |n| async move {
                 if n == 0 {
                     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
@@ -514,8 +599,9 @@ mod tests {
             limit,
             vec![single_call(); items],
             |waiting| lock(calls).choose_evaluator_count(waiting.len()),
+            |_| 0,
             |call| async move {
-                let _running = RunningListCall::start_list_call(calls, true, &call);
+                let _running = RunningListCall::start_list_call(calls, true, None, &call);
                 std::future::pending().await
             },
         );
@@ -550,6 +636,179 @@ mod tests {
         }
     }
 
+    fn empty_item_at_path(attr: &str) -> ResolvedItem {
+        ResolvedItem {
+            attr: attr.into(),
+            drv_path: None,
+            licenses: vec![],
+            error: None,
+            cost: None,
+            exec: None,
+        }
+    }
+
+    fn shard_of(pattern: &str, names: usize) -> DiscoveryShard {
+        DiscoveryShard {
+            pattern: pattern.into(),
+            only: Some((0..names).map(|i| format!("n{i}")).collect()),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn durations_count_only_the_names_a_call_finished() {
+        let calls = Mutex::new(EvaluationCallDurations::new(0, false));
+        for (names, deferred) in [
+            (1, vec![shard_of("checks.a.*", 500)]),
+            (64, vec![shard_of("checks.a.*", 60)]),
+        ] {
+            let call = &discovery_calls(vec![shard_of("checks.*.*", names)], &[], 1, names)[0];
+            let running = RunningListCall::start_list_call(&calls, true, None, call);
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            let listing = Listing {
+                deferred,
+                ..Listing::default()
+            };
+            running.finish_and_record_duration(&listing);
+        }
+
+        assert_eq!(
+            lock(&calls).warm_list_durations_per_attribute,
+            [Duration::from_millis(100)]
+        );
+    }
+
+    #[test]
+    fn calls_before_the_first_evaluated_attribute_record_no_duration() {
+        let calls = Mutex::new(EvaluationCallDurations::new(0, false));
+        for deferred in [vec![], vec![shard_of("checks.a.*", 5)]] {
+            let listing = Listing {
+                deferred,
+                ..Listing::default()
+            };
+            RunningListCall::start_list_call(&calls, true, Some(0), &single_call())
+                .finish_and_record_duration(&listing);
+        }
+
+        let calls = lock(&calls);
+        assert!(calls.call_durations.is_empty());
+        assert!(calls.warm_list_durations_per_attribute.is_empty());
+    }
+
+    #[test]
+    fn a_first_attribute_after_the_flake_load_records_no_duration() {
+        let calls = Mutex::new(EvaluationCallDurations::new(0, false));
+        let listing = Listing {
+            items: vec![empty_item_at_path("packages.a")],
+            ..Listing::default()
+        };
+        for flake_loaded in [true, false] {
+            RunningListCall::start_list_call(&calls, flake_loaded, Some(0), &single_call())
+                .finish_and_record_duration(&listing);
+        }
+
+        let calls = lock(&calls);
+        assert_eq!(calls.call_durations.len(), 1);
+        assert!(calls.warm_list_durations_per_attribute.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn startup_lasts_from_the_flake_load_to_the_first_evaluated_attribute() {
+        let calls = Mutex::new(EvaluationCallDurations::new(0, false));
+        let only_names = Listing::default();
+        let first_attribute = Listing {
+            items: vec![empty_item_at_path("packages.a")],
+            ..Listing::default()
+        };
+        for (flake_loaded, listing) in [(false, only_names), (true, first_attribute)] {
+            let running =
+                RunningListCall::start_list_call(&calls, flake_loaded, Some(0), &single_call());
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            running.finish_and_record_duration(&listing);
+        }
+
+        assert_eq!(lock(&calls).call_durations, [Duration::from_secs(4)]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_long_running_startup_lowers_the_estimate() {
+        let calls = measured(&[], &[60; 3]);
+        assert_eq!(calls.waiting_evaluator_count(300), 12);
+        let calls = Mutex::new(calls);
+        let _starting = RunningListCall::start_list_call(&calls, false, Some(0), &single_call());
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert_eq!(lock(&calls).waiting_evaluator_count(300), 3);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_flake_load_starts_no_evaluator_for_short_calls() {
+        let calls = Mutex::new(EvaluationCallDurations::new(0, false));
+        let cold = RunningListCall::start_list_call(&calls, false, Some(0), &single_call());
+        for _ in 0..220 {
+            tokio::time::sleep(EVALUATOR_COUNT_RECOMPUTE_INTERVAL).await;
+            assert_eq!(lock(&calls).choose_evaluator_count(100), 4);
+        }
+        let first_attribute = Listing {
+            items: vec![empty_item_at_path("checks.a")],
+            ..Listing::default()
+        };
+        cold.finish_and_record_duration(&first_attribute);
+
+        for waiting in (0..100).rev() {
+            let warm = RunningListCall::start_list_call(&calls, true, None, &single_call());
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            warm.finish_and_record_duration(&Listing::default());
+            assert_eq!(lock(&calls).choose_evaluator_count(waiting), 4);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn starting_calls<'a>(
+        calls: &'a Mutex<EvaluationCallDurations>,
+        process: &tokio::process::Child,
+    ) -> [RunningListCall<'a>; 3] {
+        [true, false, false].map(|flake_loaded| {
+            let pid = process.id();
+            RunningListCall::start_list_call(calls, flake_loaded, pid, &single_call())
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(start_paused = true)]
+    async fn waiting_during_startup_starts_no_evaluator() {
+        let idle = tokio::process::Command::new("sleep")
+            .arg("600")
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let calls = Mutex::new(EvaluationCallDurations::new(0, false));
+        let _starting = starting_calls(&calls, &idle);
+        tokio::time::sleep(DOUBLE_EVALUATORS_AFTER * 10).await;
+        assert_eq!(lock(&calls).choose_evaluator_count(40), 4);
+
+        let _started = RunningListCall::start_list_call(&calls, true, None, &single_call());
+        assert_eq!(lock(&calls).choose_evaluator_count(40), 8);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn long_evaluation_during_startup_starts_evaluators() {
+        let busy = tokio::process::Command::new("sh")
+            .args(["-c", "while :; do :; done"])
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let calls = Mutex::new(EvaluationCallDurations::new(0, false));
+        let _starting = starting_calls(&calls, &busy);
+        assert_eq!(lock(&calls).choose_evaluator_count(40), 4);
+
+        let used = || busy.id().and_then(cpu_time_of_pid).unwrap();
+        let start = used();
+        while used() < start + DOUBLE_EVALUATORS_AFTER {
+            std::thread::sleep(EVALUATOR_COUNT_RECOMPUTE_INTERVAL);
+        }
+        assert_eq!(lock(&calls).choose_evaluator_count(40), 8);
+    }
+
     #[tokio::test(start_paused = true)]
     async fn initial_evaluator_count_depends_on_work_and_limit() {
         assert_eq!(count_running_calls(16, 60, 0).await, [4]);
@@ -567,7 +826,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn evaluator_count_waits_for_memory_before_second_doubling() {
         let calls = Mutex::new(EvaluationCallDurations::new(0, false));
-        let start = || RunningListCall::start_list_call(&calls, true, &single_call());
+        let start = || RunningListCall::start_list_call(&calls, true, None, &single_call());
         let _running = [start(), start(), start(), start()];
         tokio::time::sleep(DOUBLE_EVALUATORS_AFTER).await;
         assert_eq!(lock(&calls).choose_evaluator_count(40), 8);
@@ -610,7 +869,7 @@ mod tests {
             only: Some((0..64).map(|i| format!("ap{i}")).collect()),
         };
         let killed = crashed_listing(&batch, 1, &anyhow::anyhow!("killed")).expect("a split");
-        let split = discovery_calls(killed.deferred, &[], 16);
+        let split = discovery_calls(killed.deferred, &[], 16, 1);
         assert_eq!(split.len(), 64);
 
         let mut calls = measured(&[1_000], &[200; 3]);
@@ -640,13 +899,14 @@ mod tests {
             16,
             (0..40).collect(),
             |waiting| lock(calls).choose_evaluator_count(waiting.len()),
+            |_| 0,
             |n: u32| async move {
-                let running = RunningListCall::start_list_call(calls, true, &single_call());
+                let running = RunningListCall::start_list_call(calls, true, None, &single_call());
                 if n >= 39 {
                     most.store(lock(calls).active_list_calls, Ordering::Relaxed);
                 }
                 tokio::time::sleep(DOUBLE_EVALUATORS_AFTER * 5 / 2).await;
-                running.finish_and_record_duration();
+                running.finish_and_record_duration(&Listing::default());
                 Ok(Vec::new())
             },
         )

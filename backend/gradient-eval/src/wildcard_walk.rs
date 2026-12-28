@@ -4,9 +4,14 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+use std::collections::BTreeSet;
+use std::time::{Duration, Instant};
+
 use crate::ipc::AttrError;
 use anyhow::Result;
 use gradient_wildcard::matches_pattern_with_only_star_wildcard;
+
+const TIME_PER_ATTRIBUTE: Duration = Duration::from_millis(500);
 
 pub trait WalkNode: Sized {
     fn child_names(&self) -> Result<Vec<String>>;
@@ -68,7 +73,8 @@ pub struct Shard {
 /// The split-then-union invariant is holding by construction instead of by test.
 enum Sink<'a> {
     Derivations {
-        out: &'a mut Vec<String>,
+        out: &'a mut BTreeSet<String>,
+        evaluate: &'a mut dyn FnMut(String),
         deferred: Option<&'a mut Vec<Shard>>,
     },
     Shards(&'a mut Vec<Shard>),
@@ -77,7 +83,12 @@ enum Sink<'a> {
 impl Sink<'_> {
     fn emit_leaf(&mut self, path: Vec<String>) {
         match self {
-            Sink::Derivations { out, .. } => out.push(segments_to_pattern(&path)),
+            Sink::Derivations { out, evaluate, .. } => {
+                let attr = segments_to_pattern(&path);
+                if out.insert(attr.clone()) {
+                    evaluate(attr);
+                }
+            }
             Sink::Shards(out) => out.push(Shard {
                 segments: path,
                 only: None,
@@ -85,14 +96,75 @@ impl Sink<'_> {
         }
     }
 
-    fn restrict(
+    fn shards_mut(&mut self) -> Option<&mut Vec<Shard>> {
+        match self {
+            Sink::Derivations { deferred, .. } => deferred.as_deref_mut(),
+            Sink::Shards(shards) => Some(shards),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct WalkTimeLimit<'a> {
+    ends_at: Instant,
+    now: &'a dyn Fn() -> Instant,
+}
+
+struct WalkState<'a> {
+    sink: Sink<'a>,
+    diags: &'a mut Vec<AttrError>,
+    excludes: &'a [Vec<String>],
+    only: Option<&'a [String]>,
+    time_limit: Option<WalkTimeLimit<'a>>,
+}
+
+impl WalkState<'_> {
+    fn emit_leaf(&mut self, path: Vec<String>) {
+        self.sink.emit_leaf(path);
+        if let Some(limit) = &mut self.time_limit {
+            limit.ends_at += TIME_PER_ATTRIBUTE;
+        }
+    }
+
+    fn return_shard_if_timed_out(
+        &mut self,
+        path: &[String],
+        wildcard: &str,
+        rest: &[String],
+        names: &[String],
+        below_matched_wildcard: bool,
+    ) -> bool {
+        (!below_matched_wildcard || segments_keep_pattern_meaning(path))
+            && self
+                .time_limit
+                .is_some_and(|limit| (limit.now)() >= limit.ends_at)
+            && self.add_shard_to_output(path, wildcard, rest, names)
+    }
+
+    fn move_names_to_shard(
+        &mut self,
+        path: &[String],
+        wildcard: &str,
+        rest: &[String],
+        names: &[String],
+        below_matched_wildcard: bool,
+    ) -> bool {
+        let self_evaluate_limit = self.only.map_or(0, <[String]>::len);
+        let moves = matches!(self.sink, Sink::Shards(_))
+            || below_matched_wildcard
+                && names.len() > self_evaluate_limit
+                && segments_keep_pattern_meaning(path);
+        moves && self.add_shard_to_output(path, wildcard, rest, names)
+    }
+
+    fn add_shard_to_output(
         &mut self,
         path: &[String],
         wildcard: &str,
         rest: &[String],
         names: &[String],
     ) -> bool {
-        let Sink::Shards(out) = self else {
+        let Some(shards) = self.sink.shards_mut() else {
             return false;
         };
 
@@ -100,7 +172,7 @@ impl Sink<'_> {
             let mut segments = path.to_vec();
             segments.push(wildcard.to_owned());
             segments.extend_from_slice(rest);
-            out.push(Shard {
+            shards.push(Shard {
                 segments,
                 only: Some(names.to_vec()),
             });
@@ -109,35 +181,6 @@ impl Sink<'_> {
         true
     }
 
-    fn defer_children(&mut self, path: &[String], names: &[String]) -> bool {
-        let Sink::Derivations {
-            deferred: Some(deferred),
-            ..
-        } = self
-        else {
-            return false;
-        };
-
-        if !names.is_empty() {
-            let mut segments = path.to_vec();
-            segments.push("*".to_owned());
-            deferred.push(Shard {
-                segments,
-                only: Some(names.to_vec()),
-            });
-        }
-
-        true
-    }
-}
-
-struct WalkState<'a> {
-    sink: Sink<'a>,
-    diags: &'a mut Vec<AttrError>,
-    excludes: &'a [Vec<String>],
-}
-
-impl WalkState<'_> {
     fn is_path_excluded(&self, parent: &[String], name: &str) -> bool {
         self.excludes.iter().any(|exclude| {
             exclude
@@ -151,9 +194,10 @@ impl WalkState<'_> {
         node: &N,
         path: &[String],
         rest: &[String],
-        only: Option<&[String]>,
         glob: Option<&str>,
+        below_matched_wildcard: bool,
     ) -> Vec<String> {
+        let only = self.only.filter(|_| !below_matched_wildcard);
         let mut names = self.tolerate(node.child_names(), path);
         names.retain(|n| {
             glob.is_none_or(|glob| matches_pattern_with_only_star_wildcard(glob, n))
@@ -199,12 +243,12 @@ fn traverse<N: WalkNode>(
     node: &N,
     path: &[String],
     segs: &[String],
-    only: Option<&[String]>,
+    below_matched_wildcard: bool,
     state: &mut WalkState<'_>,
 ) {
     let Some((seg, rest)) = segs.split_first() else {
         if matches!(state.sink, Sink::Shards(_)) || state.tolerate(is_leaf(node), path) {
-            state.sink.emit_leaf(path.to_vec());
+            state.emit_leaf(path.to_vec());
         }
         return;
     };
@@ -218,22 +262,29 @@ fn traverse<N: WalkNode>(
             let mut p = path.to_vec();
             p.push(seg.clone());
             if let Some(child) = state.tolerate(node.child(seg), &p) {
-                traverse(&child, &p, rest, only, state);
+                traverse(&child, &p, rest, below_matched_wildcard, state);
             }
         }
-        Seg::Any => level(node, path, rest, only, Pattern { seg, glob: None }, state),
+        Seg::Any => level(
+            node,
+            path,
+            rest,
+            Pattern { seg, glob: None },
+            below_matched_wildcard,
+            state,
+        ),
         Seg::Glob(glob) => level(
             node,
             path,
             rest,
-            only,
             Pattern {
                 seg,
                 glob: Some(glob),
             },
+            below_matched_wildcard,
             state,
         ),
-        Seg::Deep => nested(node, path, seg, rest, only, state),
+        Seg::Deep => nested(node, path, seg, rest, below_matched_wildcard, state),
     }
 }
 
@@ -246,29 +297,40 @@ fn level<N: WalkNode>(
     node: &N,
     path: &[String],
     rest: &[String],
-    only: Option<&[String]>,
     pattern: Pattern<'_>,
+    below_matched_wildcard: bool,
     state: &mut WalkState<'_>,
 ) {
     let Pattern { seg, glob } = pattern;
-    let names = state.wildcard_children(node, path, rest, only, glob);
-    if state.sink.restrict(path, seg, rest, &names) {
+    let names = state.wildcard_children(node, path, rest, glob, below_matched_wildcard);
+    if state.move_names_to_shard(path, seg, rest, &names, below_matched_wildcard) {
         return;
     }
 
-    for name in names {
+    for (at, name) in names.iter().enumerate() {
+        if at > 0
+            && state.return_shard_if_timed_out(
+                path,
+                seg,
+                rest,
+                &names[at..],
+                below_matched_wildcard,
+            )
+        {
+            return;
+        }
         let mut p = path.to_vec();
         p.push(name.clone());
-        let Some(child) = state.tolerate(node.child(&name), &p) else {
+        let Some(child) = state.tolerate(node.child(name), &p) else {
             continue;
         };
 
         if rest.is_empty() {
             if state.tolerate(is_leaf(&child), &p) {
-                state.sink.emit_leaf(p);
+                state.emit_leaf(p);
             }
         } else {
-            traverse(&child, &p, rest, None, state);
+            traverse(&child, &p, rest, true, state);
         }
     }
 }
@@ -279,18 +341,29 @@ fn nested<N: WalkNode>(
     path: &[String],
     seg: &str,
     rest: &[String],
-    only: Option<&[String]>,
+    below_matched_wildcard: bool,
     state: &mut WalkState<'_>,
 ) {
-    let names = state.wildcard_children(node, path, rest, only, None);
-    if state.sink.restrict(path, seg, rest, &names) {
+    let names = state.wildcard_children(node, path, rest, None, below_matched_wildcard);
+    if state.move_names_to_shard(path, seg, rest, &names, below_matched_wildcard) {
         return;
     }
 
-    for name in names {
+    for (at, name) in names.iter().enumerate() {
+        if at > 0
+            && state.return_shard_if_timed_out(
+                path,
+                seg,
+                rest,
+                &names[at..],
+                below_matched_wildcard,
+            )
+        {
+            return;
+        }
         let mut p = path.to_vec();
         p.push(name.clone());
-        let Some(child) = state.tolerate(node.child(&name), &p) else {
+        let Some(child) = state.tolerate(node.child(name), &p) else {
             continue;
         };
 
@@ -299,30 +372,20 @@ fn nested<N: WalkNode>(
                 continue;
             };
             if leaf {
-                state.sink.emit_leaf(p);
+                state.emit_leaf(p);
             } else if state.tolerate(child.is_opaque(), &p) {
                 continue;
             } else {
-                let subs = state.wildcard_children(&child, &p, rest, None, None);
-                if state.sink.defer_children(&p, &subs) {
-                    continue;
-                }
-
-                for sub in subs {
-                    let mut q = p.clone();
-                    q.push(sub.clone());
-                    let Some(gc) = state.tolerate(child.child(&sub), &q) else {
-                        continue;
-                    };
-                    if state.tolerate(is_leaf(&gc), &q) {
-                        state.sink.emit_leaf(q);
-                    }
-                }
+                let members = Pattern {
+                    seg: "*",
+                    glob: None,
+                };
+                level(&child, &p, rest, members, true, state);
             }
         } else if is_opaque_set(&child, &p, state) {
             continue;
         } else {
-            traverse(&child, &p, rest, None, state);
+            traverse(&child, &p, rest, true, state);
         }
     }
 }
@@ -347,7 +410,7 @@ pub fn discover_within<N: WalkNode>(
     excludes: &[Vec<String>],
     only: Option<&[String]>,
 ) -> (Vec<String>, Vec<AttrError>) {
-    collect_derivations(root, includes, excludes, only, None)
+    collect_derivations(root, includes, excludes, only, None, None, &mut |_| {})
 }
 
 pub fn discover_split<N: WalkNode>(
@@ -355,9 +418,22 @@ pub fn discover_split<N: WalkNode>(
     includes: &[Vec<String>],
     excludes: &[Vec<String>],
     only: Option<&[String]>,
+    evaluate: &mut dyn FnMut(String),
 ) -> (Vec<String>, Vec<Shard>, Vec<AttrError>) {
     let mut deferred = Vec::new();
-    let (out, diags) = collect_derivations(root, includes, excludes, only, Some(&mut deferred));
+    let time_limit = only.map(|_| WalkTimeLimit {
+        ends_at: Instant::now() + TIME_PER_ATTRIBUTE,
+        now: &Instant::now,
+    });
+    let (out, diags) = collect_derivations(
+        root,
+        includes,
+        excludes,
+        only,
+        Some(&mut deferred),
+        time_limit,
+        evaluate,
+    );
 
     (out, deferred, diags)
 }
@@ -368,8 +444,10 @@ fn collect_derivations<N: WalkNode>(
     excludes: &[Vec<String>],
     only: Option<&[String]>,
     mut deferred: Option<&mut Vec<Shard>>,
+    time_limit: Option<WalkTimeLimit<'_>>,
+    evaluate: &mut dyn FnMut(String),
 ) -> (Vec<String>, Vec<AttrError>) {
-    let mut out = Vec::new();
+    let mut out = BTreeSet::new();
     let mut diags = Vec::new();
     for inc in includes {
         let segs = collapse_deep(inc);
@@ -377,24 +455,25 @@ fn collect_derivations<N: WalkNode>(
             root,
             &[],
             &segs,
-            only,
+            false,
             &mut WalkState {
                 sink: Sink::Derivations {
                     out: &mut out,
+                    evaluate,
                     deferred: deferred.as_deref_mut(),
                 },
                 diags: &mut diags,
                 excludes,
+                only,
+                time_limit,
             },
         );
     }
 
-    out.sort();
-    out.dedup();
     diags.sort();
     diags.dedup();
 
-    (out, diags)
+    (out.into_iter().collect(), diags)
 }
 
 pub fn parse_patterns(wildcards: &[String]) -> (Vec<Vec<String>>, Vec<Vec<String>>) {
@@ -425,11 +504,13 @@ pub fn plan_shards<N: WalkNode>(
             root,
             &[],
             &segs,
-            None,
+            false,
             &mut WalkState {
                 sink: Sink::Shards(&mut shards),
                 diags: &mut diags,
                 excludes,
+                only: None,
+                time_limit: None,
             },
         );
     }
@@ -437,6 +518,11 @@ pub fn plan_shards<N: WalkNode>(
     diags.dedup();
 
     (shards, diags)
+}
+
+fn segments_keep_pattern_meaning(path: &[String]) -> bool {
+    !path.first().is_some_and(|first| first.starts_with('!'))
+        && !path.iter().any(|segment| segment.contains(['*', '"']))
 }
 
 pub fn segments_to_pattern(segs: &[String]) -> String {
@@ -455,9 +541,11 @@ pub fn segments_to_pattern(segs: &[String]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
+    use proptest::sample::select;
     use std::collections::BTreeMap;
 
-    #[derive(Default)]
+    #[derive(Clone, Debug, Default)]
     struct StubNode {
         derivation: bool,
         app: bool,
@@ -518,8 +606,8 @@ mod tests {
         }
 
         fn force(&self) -> Result<()> {
+            self.forced.set(self.forced.get() + 1);
             if self.throws {
-                self.forced.set(self.forced.get() + 1);
                 anyhow::bail!("boom");
             }
             Ok(())
@@ -942,6 +1030,82 @@ mod tests {
         );
     }
 
+    fn calls_until_all_attributes_are_evaluated(
+        root: &StubNode,
+        pattern: &[&str],
+        names: &[&str],
+        time_per_evaluation: Duration,
+    ) -> Vec<Vec<String>> {
+        let clock = std::cell::Cell::new(Instant::now());
+        let mut queue = vec![restricted(pattern, names)];
+        let mut calls = Vec::new();
+        while let Some(shard) = queue.pop() {
+            let mut evaluated = Vec::new();
+            collect_derivations(
+                &root,
+                std::slice::from_ref(&shard.segments),
+                &[],
+                shard.only.as_deref(),
+                Some(&mut queue),
+                Some(WalkTimeLimit {
+                    ends_at: clock.get() + TIME_PER_ATTRIBUTE,
+                    now: &|| clock.get(),
+                }),
+                &mut |attr| {
+                    clock.set(clock.get() + time_per_evaluation);
+                    evaluated.push(attr);
+                },
+            );
+            calls.push(evaluated);
+        }
+        calls
+    }
+
+    #[test]
+    fn a_time_limit_makes_no_attribute_evaluated_twice() {
+        let root = StubNode::set(vec![("jobs", two_systems(&["a", "b", "c"]))]);
+        let calls = calls_until_all_attributes_are_evaluated(
+            &root,
+            &["jobs", "checks", "*", "*"],
+            &["sysA", "sysB"],
+            TIME_PER_ATTRIBUTE * 3,
+        );
+
+        assert_eq!(calls.iter().flatten().count(), 6);
+        assert!(calls.iter().all(|call| call.len() <= 1), "{calls:?}");
+        for system in root.children["jobs"].children["checks"].children.values() {
+            for attribute in system.children.values() {
+                assert_eq!(attribute.forced.get(), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn a_call_of_fast_attributes_evaluates_all_of_them() {
+        let calls = calls_until_all_attributes_are_evaluated(
+            &two_systems(&["a", "b"]),
+            &["checks", "*", "*"],
+            &["sysA", "sysB"],
+            TIME_PER_ATTRIBUTE * 2 / 5,
+        );
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].len(), 4);
+    }
+
+    #[test]
+    fn overlapping_patterns_evaluate_an_attribute_once() {
+        let mut evaluated = Vec::new();
+        let (attrs, _, _) = discover_split(
+            &&two_systems(&["a"]),
+            &[segs(&["checks", "*", "a"]), segs(&["checks", "sysA", "a"])],
+            &[],
+            None,
+            &mut |attr| evaluated.push(attr),
+        );
+        assert_eq!(attrs, ["checks.sysA.a", "checks.sysB.a"]);
+        assert_eq!(evaluated, attrs);
+    }
+
     fn shards(root: &StubNode, pattern: &[&str]) -> Vec<Shard> {
         plan_shards(&root, &[segs(pattern)], &[]).0
     }
@@ -960,31 +1124,109 @@ mod tests {
         }
     }
 
-    fn assert_split_equivalent(root: &StubNode, pattern: &[&str]) {
-        let original = discover(&root, &[segs(pattern)], &[]).0;
+    fn past_time_limit() -> WalkTimeLimit<'static> {
+        WalkTimeLimit {
+            ends_at: Instant::now() - Duration::from_secs(3600),
+            now: &Instant::now,
+        }
+    }
+
+    fn assert_split_equivalent(
+        root: &StubNode,
+        pattern: &[&str],
+        excludes: &[Vec<String>],
+        names_per_call: usize,
+        timed_out: bool,
+    ) {
+        let original = discover(&root, &[segs(pattern)], excludes);
 
         let mut union = Vec::new();
-        let mut queue = plan_shards(&root, &[segs(pattern)], &[]).0;
+        let (mut queue, mut errors) = plan_shards(&root, &[segs(pattern)], excludes);
         while let Some(shard) = queue.pop() {
+            assert_eq!(
+                parse_pattern(&segments_to_pattern(&shard.segments)),
+                (false, shard.segments.clone())
+            );
             let names = shard.only.clone().unwrap_or_default();
             let batches: Vec<Option<&[String]>> = match shard.only {
-                Some(_) => names.iter().map(std::slice::from_ref).map(Some).collect(),
+                Some(_) => names.chunks(names_per_call).map(Some).collect(),
                 None => vec![None],
             };
             for only in batches {
-                let (attrs, deferred, _) =
-                    discover_split(&root, std::slice::from_ref(&shard.segments), &[], only);
+                let (attrs, diags) = collect_derivations(
+                    &root,
+                    std::slice::from_ref(&shard.segments),
+                    excludes,
+                    only,
+                    Some(&mut queue),
+                    timed_out.then(past_time_limit),
+                    &mut |_| {},
+                );
+                errors.extend(diags);
                 union.extend(attrs);
-                queue.extend(deferred);
             }
         }
         union.sort();
         union.dedup();
+        errors.sort();
+        errors.dedup();
 
         assert_eq!(
-            union, original,
+            (union, errors),
+            original,
             "split of {pattern:?} must match one-pass discover"
         );
+    }
+
+    fn random_attrset_tree_strategy() -> impl Strategy<Value = StubNode> {
+        let leaf = prop_oneof![
+            Just(StubNode::drv()),
+            Just(StubNode::app()),
+            Just(StubNode::throwing()),
+        ];
+        leaf.prop_recursive(4, 60, 7, |child| {
+            let name = select(vec![
+                "a", "b", "ab", "x.y", "q\"r", "s*t", "!n", "", "c", "d",
+            ]);
+            let children = proptest::collection::vec((name, child), 0..8);
+            (children, 0..12).prop_map(|(children, kind)| match kind {
+                0 => StubNode::opaque(children),
+                1 => StubNode::config(children),
+                _ => StubNode::set(children),
+            })
+        })
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig {
+            failure_persistence: None,
+            cases: 2_000,
+            ..ProptestConfig::default()
+        })]
+
+        #[test]
+        fn split_discovery_of_random_sets_matches_one_pass_discovery(
+            root in random_attrset_tree_strategy(),
+            pattern in proptest::collection::vec(
+                select(vec!["*", "*", "*", "**", "a*", "*b", "a", "b", "x.y"]),
+                1..5,
+            ),
+            excludes in proptest::collection::vec(
+                proptest::collection::vec(select(vec!["a", "b", "ab", "x.y"]), 1..4),
+                0..3,
+            ),
+            names_per_call in 1..5_usize,
+            timed_out in any::<bool>(),
+        ) {
+            let excludes: Vec<Vec<String>> = excludes.iter().map(|e| segs(e)).collect();
+            assert_split_equivalent(
+                &root,
+                &pattern,
+                &excludes,
+                names_per_call,
+                timed_out,
+            );
+        }
     }
 
     #[test]
@@ -1026,9 +1268,9 @@ mod tests {
                 ("bad", StubNode::throwing()),
             ]),
         )]);
-        assert_split_equivalent(&root, &["jobs", "*"]);
-        assert_split_equivalent(&root, &["jobs", "**"]);
-        assert_split_equivalent(&root, &["**"]);
+        assert_split_equivalent(&root, &["jobs", "*"], &[], 1, false);
+        assert_split_equivalent(&root, &["jobs", "**"], &[], 1, false);
+        assert_split_equivalent(&root, &["**"], &[], 1, false);
     }
 
     #[test]
@@ -1039,6 +1281,7 @@ mod tests {
             &[segs(&["packages", "**"])],
             &[],
             Some(&segs(&["x86_64-linux"])),
+            &mut |_| {},
         );
         assert!(
             attrs.is_empty(),
@@ -1057,6 +1300,7 @@ mod tests {
             &[segs(&["packages", "x86_64-linux", "**"])],
             &[],
             None,
+            &mut |_| {},
         );
         assert_eq!(
             attrs,
@@ -1078,6 +1322,7 @@ mod tests {
             &[segs(&["packages", "x86_64-linux", "*"])],
             &[],
             None,
+            &mut |_| {},
         );
         assert_eq!(
             attrs,
@@ -1092,6 +1337,196 @@ mod tests {
         );
     }
 
+    fn two_systems(leaves: &[&str]) -> StubNode {
+        let system = || StubNode::set(leaves.iter().map(|leaf| (*leaf, StubNode::drv())).collect());
+        StubNode::set(vec![(
+            "checks",
+            StubNode::set(vec![("sysA", system()), ("sysB", system())]),
+        )])
+    }
+
+    #[test]
+    fn split_discovery_returns_a_nested_wildcard_set_larger_than_its_batch() {
+        let root = two_systems(&["a", "b", "c"]);
+        for (wildcard, inner) in [("*", "*"), ("*", "**"), ("**", "*"), ("sys*", "*")] {
+            let (attrs, deferred, _) = discover_split(
+                &&root,
+                &[segs(&["checks", wildcard, inner])],
+                &[],
+                Some(&segs(&["sysA"])),
+                &mut |_| {},
+            );
+
+            assert!(attrs.is_empty(), "{wildcard}.{inner}: {attrs:?}");
+            assert_eq!(
+                deferred,
+                vec![restricted(&["checks", "sysA", inner], &["a", "b", "c"])],
+                "{wildcard}.{inner}"
+            );
+        }
+    }
+
+    #[test]
+    fn split_discovery_evaluates_nested_sets_up_to_its_batch_size() {
+        let root = two_systems(&["a", "b"]);
+        for pattern in [["checks", "*", "*"], ["checks", "*", "**"]] {
+            let (attrs, deferred, _) = discover_split(
+                &&root,
+                &[segs(&pattern)],
+                &[],
+                Some(&segs(&["sysA", "sysB"])),
+                &mut |_| {},
+            );
+
+            assert_eq!(
+                attrs,
+                [
+                    "checks.sysA.a",
+                    "checks.sysA.b",
+                    "checks.sysB.a",
+                    "checks.sysB.b"
+                ]
+            );
+            assert!(deferred.is_empty(), "{pattern:?}: {deferred:?}");
+        }
+    }
+
+    #[test]
+    fn a_returned_set_keeps_the_rest_of_the_pattern_and_the_exclusions() {
+        let host = || StubNode::set(vec![("build", StubNode::drv())]);
+        let root = StubNode::set(vec![(
+            "sites",
+            StubNode::set(vec![(
+                "north.example",
+                StubNode::set(vec![(
+                    "hosts",
+                    StubNode::set(vec![("one", host()), ("two", host())]),
+                )]),
+            )]),
+        )]);
+
+        let (_, deferred, _) = discover_split(
+            &&root,
+            &[segs(&["sites", "*", "hosts", "*", "build"])],
+            &[],
+            Some(&segs(&["north.example"])),
+            &mut |_| {},
+        );
+        assert_eq!(
+            deferred,
+            vec![restricted(
+                &["sites", "north.example", "hosts", "*", "build"],
+                &["one", "two"]
+            )]
+        );
+
+        let (_, deferred, _) = discover_split(
+            &&two_systems(&["a", "b", "c"]),
+            &[segs(&["checks", "*", "*"])],
+            &[segs(&["checks", "sysA", "b"])],
+            Some(&segs(&["sysA"])),
+            &mut |_| {},
+        );
+        assert_eq!(
+            deferred,
+            vec![restricted(&["checks", "sysA", "*"], &["a", "c"])]
+        );
+    }
+
+    #[test]
+    fn a_walk_returns_the_names_left_at_its_timeout() {
+        let walk_until_timeout = |set: &str, wildcard: &str| {
+            let members = || StubNode::set(vec![("a", StubNode::drv()), ("b", StubNode::drv())]);
+            let sets = StubNode::set(vec![(set, members()), ("sysB", members())]);
+            let mut deferred = Vec::new();
+            let (attrs, _) = collect_derivations(
+                &&StubNode::set(vec![("checks", sets)]),
+                &[segs(&["checks", wildcard, "*"])],
+                &[],
+                Some(&segs(&[set, "sysB"])),
+                Some(&mut deferred),
+                Some(past_time_limit()),
+                &mut |_| {},
+            );
+            (attrs.len(), deferred)
+        };
+
+        for wildcard in ["*", "**"] {
+            let names_left = restricted(&["checks", wildcard, "*"], &["sysB"]);
+            assert_eq!(
+                walk_until_timeout("sysA", wildcard),
+                (
+                    1,
+                    vec![
+                        restricted(&["checks", "sysA", "*"], &["b"]),
+                        names_left.clone()
+                    ]
+                )
+            );
+            assert_eq!(
+                walk_until_timeout("no*pattern", wildcard),
+                (2, vec![names_left])
+            );
+        }
+    }
+
+    #[test]
+    fn a_set_whose_path_is_no_pattern_is_evaluated_in_its_call() {
+        for name in ["with*star", "with\"quote"] {
+            let root = StubNode::set(vec![(
+                "jobs",
+                StubNode::set(vec![(
+                    name,
+                    StubNode::set(vec![("a", StubNode::drv()), ("b", StubNode::drv())]),
+                )]),
+            )]);
+            for inner in ["*", "**"] {
+                let (attrs, deferred, _) = discover_split(
+                    &&root,
+                    &[segs(&["jobs", "*", inner])],
+                    &[],
+                    Some(&segs(&[name])),
+                    &mut |_| {},
+                );
+
+                assert_eq!(attrs.len(), 2, "{name} {inner}");
+                assert!(deferred.is_empty(), "{name} {inner}: {deferred:?}");
+            }
+        }
+        assert!(!segments_keep_pattern_meaning(&segs(&["!jobs", "a"])));
+        assert!(segments_keep_pattern_meaning(&segs(&["jobs", "!a.b"])));
+    }
+
+    #[test]
+    fn split_discovery_of_several_wildcards_matches_one_pass_discovery() {
+        let mut root = tree();
+        let checks = root.children.get_mut("checks").expect("checks");
+        checks.children.insert(
+            "aarch64-linux".into(),
+            StubNode::set(vec![
+                ("bad", StubNode::throwing()),
+                ("good", StubNode::drv()),
+                ("other", StubNode::drv()),
+            ]),
+        );
+        checks
+            .children
+            .insert("broken-system".into(), StubNode::throwing());
+
+        for pattern in [
+            &["checks", "*", "*"][..],
+            &["packages", "*", "**"],
+            &["packages", "**", "*"],
+            &["packages", "*-linux", "*"],
+            &["packages", "*", "nested", "*"],
+            &["*", "*", "*"],
+            &["*", "x86_64-linux", "*"],
+            &["*", "*", "**"],
+        ] {
+            assert_split_equivalent(&root, pattern, &[], 1, false);
+        }
+    }
+
     #[test]
     fn plan_non_trailing_wildcard_restricts_the_pattern_to_each_child_name() {
         let root = tree();
@@ -1103,7 +1538,7 @@ mod tests {
                     &["aarch64-linux", "x86_64-linux"]
                 )]
             );
-            assert_split_equivalent(&root, &["packages", wildcard, "hello"]);
+            assert_split_equivalent(&root, &["packages", wildcard, "hello"], &[], 1, false);
         }
     }
 
@@ -1117,7 +1552,7 @@ mod tests {
                 &["cowsay", "hello", "nested"]
             )]
         );
-        assert_split_equivalent(&root, &["packages", "x86_64-linux", "*"]);
+        assert_split_equivalent(&root, &["packages", "x86_64-linux", "*"], &[], 1, false);
     }
 
     #[test]
@@ -1148,14 +1583,14 @@ mod tests {
             shards(&root, &["packages", "*", "hello"]),
             vec![restricted(&["packages", "*", "hello"], &["sysA", "sysB"])]
         );
-        assert_split_equivalent(&root, &["packages", "*", "hello"]);
-        assert_split_equivalent(&root, &["packages", "**"]);
+        assert_split_equivalent(&root, &["packages", "*", "hello"], &[], 1, false);
+        assert_split_equivalent(&root, &["packages", "**"], &[], 1, false);
     }
 
     #[test]
     fn plan_top_level_wildcard_shards_by_category() {
         let root = tree();
-        assert_split_equivalent(&root, &["**"]);
+        assert_split_equivalent(&root, &["**"], &[], 1, false);
     }
 
     #[test]

@@ -107,6 +107,21 @@ pub(super) fn rss_of_pid(_pid: u32) -> Option<u64> {
     None
 }
 
+#[cfg(target_os = "linux")]
+pub(super) fn cpu_time_of_pid(pid: u32) -> Option<Duration> {
+    let schedstat = std::fs::read_to_string(format!("/proc/{pid}/schedstat")).ok()?;
+    schedstat
+        .split_whitespace()
+        .next()
+        .and_then(|nanos| nanos.parse().ok())
+        .map(Duration::from_nanos)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(super) fn cpu_time_of_pid(_pid: u32) -> Option<Duration> {
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

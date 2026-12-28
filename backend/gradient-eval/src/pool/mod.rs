@@ -26,7 +26,8 @@ use crate::nix_eval::EvalMode;
 
 use self::fan_out::{
     DiscoveryCall, EvaluationCallDurations, INITIAL_EVALUATOR_COUNT, MAX_CRASH_ATTEMPTS,
-    RunningListCall, crashed_listing, discovery_calls, entry_point_of, member_attr, pooled_fan_out,
+    RunningListCall, count_pattern_matches, crashed_listing, discovery_calls, entry_point_of,
+    member_attr, pooled_fan_out,
 };
 use self::transport::{EvalErrorResponse, Listing, SpawnConfig};
 use self::workers::{EvalWorkerPool, PooledEvalWorker};
@@ -157,7 +158,7 @@ impl EvalPool {
                 None,
                 dependencies,
                 &recording,
-                false,
+                usize::MAX,
             )
             .await?;
 
@@ -188,7 +189,7 @@ impl EvalPool {
             .plan(eval_target, wildcards.clone(), dependencies)
             .await?;
         let excludes = excludes_of(&wildcards);
-        let calls = discovery_calls(shards, &excludes, self.workers.max());
+        let calls = discovery_calls(shards, &excludes, self.workers.max(), 1);
         tracing::info!(
             calls = calls.len(),
             pool = self.workers.max(),
@@ -203,7 +204,7 @@ impl EvalPool {
                 run_overrides,
                 dependencies,
                 found,
-                false,
+                usize::MAX,
             )
             .await?;
         discovery.errors.extend(plan_errors);
@@ -221,7 +222,7 @@ impl EvalPool {
         let mut attempt = 0;
         loop {
             attempt += 1;
-            let mut worker = self.workers.acquire_with_retries().await?;
+            let mut worker = self.workers.acquire_with_retries(None).await?;
             match worker
                 .plan(eval_target.clone(), wildcards.clone(), dependencies)
                 .await
@@ -250,7 +251,12 @@ impl EvalPool {
         dependencies: &dyn EvalDependencies,
         found: FoundItems<'_>,
     ) -> Result<Discovery> {
-        let calls = discovery_calls(shards, &excludes_of(wildcards), self.workers.max());
+        let local_list_max_names = shards
+            .iter()
+            .map(|shard| shard.attribute_count().saturating_sub(1))
+            .max()
+            .unwrap_or_default();
+        let calls = discovery_calls(shards, &excludes_of(wildcards), self.workers.max(), 1);
         self.run_calls(
             eval_target,
             calls,
@@ -258,7 +264,7 @@ impl EvalPool {
             run_overrides,
             dependencies,
             found,
-            true,
+            local_list_max_names,
         )
         .await
     }
@@ -275,7 +281,7 @@ impl EvalPool {
         run_overrides: Option<&str>,
         dependencies: &dyn EvalDependencies,
         found: FoundItems<'_>,
-        return_deferred: bool,
+        local_list_max_names: usize,
     ) -> Result<Discovery> {
         let excludes = &excludes_of(wildcards);
         let patterns = &included_attribute_patterns(wildcards);
@@ -307,8 +313,28 @@ impl EvalPool {
                 self.workers.max(),
                 calls,
                 evaluator_count,
+                |waiting| {
+                    let loaded = self.workers.idle_loaded_pattern_attrs(eval_target);
+                    waiting
+                        .iter()
+                        .position(|call| call.only.is_some() && loaded.contains(call.pattern()))
+                        .unwrap_or_default()
+                },
                 |call| async move {
                     let (listing, call_stats) = self.list_shard(inputs, call).await?;
+                    let crashed = call_stats.is_none();
+                    let (local, returned): (Vec<_>, Vec<_>) =
+                        listing.deferred.into_iter().partition(|shard| {
+                            crashed || shard.attribute_count() <= local_list_max_names
+                        });
+                    lock(deferred).extend(returned);
+                    let next_calls = local
+                        .into_iter()
+                        .flat_map(|shard| {
+                            let min_names = count_pattern_matches(&listing.items, &shard.pattern);
+                            discovery_calls(vec![shard], excludes, self.workers.max(), min_names)
+                        })
+                        .collect();
                     let fresh: Vec<ResolvedItem> = {
                         let mut listed = lock(listed_attrs);
                         listing
@@ -320,20 +346,10 @@ impl EvalPool {
                     found(fresh);
                     lock(warnings).extend(listing.warnings);
                     lock(errors).extend(listing.errors);
-                    let crashed = call_stats.is_none();
                     if let Some(call_stats) = call_stats {
                         lock(calls_seen).push(call_stats);
                     }
-                    if return_deferred && !crashed {
-                        lock(deferred).extend(listing.deferred);
-                        return Ok(Vec::new());
-                    }
-
-                    Ok(discovery_calls(
-                        listing.deferred,
-                        excludes,
-                        self.workers.max(),
-                    ))
+                    Ok(next_calls)
                 },
             )
             .await?;
@@ -360,7 +376,10 @@ impl EvalPool {
     ) -> Result<(Listing, Option<CallStats>)> {
         let mut attempt = 0;
         loop {
-            let worker = self.workers.acquire_with_retries().await?;
+            let worker = self
+                .workers
+                .acquire_with_retries(Some((inputs.eval_target, call.pattern())))
+                .await?;
             match self.list_once(worker, inputs, call.clone()).await {
                 Ok((listing, stats)) => return Ok((listing, Some(stats))),
                 Err(flake_error) if flake_error.is::<EvalErrorResponse>() => {
@@ -392,7 +411,7 @@ impl EvalPool {
         inputs: &ListInputs<'_>,
         call: DiscoveryCall,
     ) -> Result<(Listing, CallStats)> {
-        let pattern = call.wildcards.first().cloned().unwrap_or_default();
+        let pattern = call.pattern().to_owned();
         let bucket = entry_point_of(&pattern, inputs.patterns);
         let first_call = worker.is_fresh();
         let load_flake_first = lock(&inputs.call_durations).take_flake_load_pending();
@@ -411,6 +430,7 @@ impl EvalPool {
             let running = RunningListCall::start_list_call(
                 &inputs.call_durations,
                 worker.is_flake_loaded(inputs.eval_target),
+                (!worker.has_evaluated_attribute(inputs.eval_target)).then(|| worker.spawned_pid()),
                 &call,
             );
             let listing = worker
@@ -422,7 +442,7 @@ impl EvalPool {
                     inputs.dependencies,
                 )
                 .await?;
-            running.finish_and_record_duration();
+            running.finish_and_record_duration(&listing);
             Ok(listing)
         }
         .await;
@@ -467,7 +487,7 @@ impl EvalPool {
         updated_inputs: Vec<String>,
         dependencies: &dyn EvalDependencies,
     ) -> Result<String> {
-        let mut worker = self.workers.acquire_with_retries().await?;
+        let mut worker = self.workers.acquire_with_retries(None).await?;
         let computed = worker
             .compute_flake_lock(eval_target.clone(), updated_inputs, dependencies)
             .await;
@@ -478,7 +498,7 @@ impl EvalPool {
     }
 
     pub async fn fingerprint(&self, eval_target: &FlakeEvalTarget) -> Result<Option<String>> {
-        let mut worker = self.workers.acquire_with_retries().await?;
+        let mut worker = self.workers.acquire_with_retries(None).await?;
         match worker.fingerprint(eval_target.clone()).await {
             Ok(v) => Ok(v),
             Err(e) => {
@@ -671,6 +691,161 @@ mod tests {
         assert_eq!(discovery.deferred, vec![python_set()]);
         assert_eq!(lock(&found).len(), 1);
         assert_eq!(discovery.calls.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn list_given_lists_sets_smaller_than_the_shard_itself() {
+        let pool = pool(1);
+        pool.workers.push_for_test(replying_worker_sequence(
+            &[
+                listed(&[], vec![python_set()]),
+                listed(&["legacyPackages.x86_64-linux.perlPackages.Moose"], vec![]),
+                listed(
+                    &["legacyPackages.x86_64-linux.python3Packages.numpy"],
+                    vec![],
+                ),
+            ],
+            "given-small-set",
+        ));
+        let given = DiscoveryShard {
+            pattern: "legacyPackages.*.*".into(),
+            only: Some(vec!["a".into(), "b".into()]),
+        };
+
+        let discovery = pool
+            .list_given(
+                &placeholder_repo_eval_target(),
+                vec![given],
+                &[],
+                None,
+                &RefuseDependencies("the test"),
+                &|_| {},
+            )
+            .await
+            .expect("list");
+
+        assert!(discovery.deferred.is_empty(), "{:?}", discovery.deferred);
+        assert_eq!(discovery.calls.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn the_first_evaluated_attribute_ends_the_startup_of_an_evaluator() {
+        let pool = pool(1);
+        pool.workers.push_for_test(replying_worker_sequence(
+            &[
+                listed(&[], vec![python_set()]),
+                listed(
+                    &["legacyPackages.x86_64-linux.python3Packages.numpy"],
+                    vec![],
+                ),
+            ],
+            "startup",
+        ));
+
+        let target = placeholder_repo_eval_target();
+        for evaluated in [false, true] {
+            pool.list_given(
+                &target,
+                vec![python_set()],
+                &[],
+                None,
+                &RefuseDependencies("the test"),
+                &|_| {},
+            )
+            .await
+            .expect("list");
+
+            let worker = pool.workers.acquire_with_retries(None).await;
+            let worker = worker.expect("acquire");
+            assert!(worker.is_flake_loaded(&target));
+            assert_eq!(worker.has_evaluated_attribute(&target), evaluated);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_evaluator_remembers_loaded_sets_but_no_single_attributes() {
+        let pool = pool(1);
+        let single = |attr: &str| DiscoveryShard {
+            pattern: attr.into(),
+            only: None,
+        };
+        pool.workers.push_for_test(replying_worker_sequence(
+            &[listed(
+                &["checks.a"],
+                vec![python_set(), single("checks.b")],
+            )],
+            "remembered-sets",
+        ));
+
+        let target = placeholder_repo_eval_target();
+        pool.list_given(
+            &target,
+            vec![single("checks.a")],
+            &[],
+            None,
+            &RefuseDependencies("the test"),
+            &|_| {},
+        )
+        .await
+        .expect("list");
+
+        assert_eq!(
+            pool.workers.idle_loaded_pattern_attrs(&target),
+            HashSet::from([python_set().pattern])
+        );
+    }
+
+    #[tokio::test]
+    async fn an_evaluator_finishes_its_loaded_set_before_the_next_one() {
+        let set = |name: &str, names: &[&str]| DiscoveryShard {
+            pattern: format!("checks.{name}.*"),
+            only: Some(names.iter().map(|name| (*name).into()).collect()),
+        };
+        let pool = pool(1);
+        pool.workers.push_for_test(replying_worker_sequence(
+            &[
+                EvalResponse::PlanOk {
+                    shards: vec![
+                        set("perl", &["a", "b", "c", "d", "e"]),
+                        set("python", &["a"]),
+                    ],
+                    errors: vec![],
+                },
+                listed(&["checks.perl.a"], vec![set("perl", &["b"])]),
+                listed(&["checks.perl.c"], vec![]),
+                listed(&["checks.perl.e"], vec![]),
+                listed(&["checks.perl.b"], vec![]),
+                listed(&["checks.python.a"], vec![]),
+            ],
+            "loaded-set-first",
+        ));
+
+        let discovery = pool
+            .list_shards(
+                &placeholder_repo_eval_target(),
+                vec!["checks.*.*".into()],
+                None,
+                &RefuseDependencies("the test"),
+                &|_| {},
+            )
+            .await
+            .expect("list");
+
+        let patterns: Vec<&str> = discovery
+            .calls
+            .iter()
+            .map(|call| call.pattern.as_str())
+            .collect();
+        assert_eq!(
+            patterns,
+            [
+                "checks.perl.*",
+                "checks.perl.*",
+                "checks.perl.*",
+                "checks.perl.*",
+                "checks.python.*"
+            ]
+        );
     }
 
     #[tokio::test]

@@ -217,6 +217,12 @@ pub(super) struct Listing {
     pub(super) stats: Option<StatsDelta>,
 }
 
+pub(super) struct EvalWorkerState {
+    pub(super) eval_target: FlakeEvalTarget,
+    pub(super) patterns: HashSet<String>,
+    pub(super) evaluated_attribute: bool,
+}
+
 pub struct EvalWorker {
     pid_guard: PidGuard,
     child: Child,
@@ -226,7 +232,7 @@ pub struct EvalWorker {
     /// request's answer.
     in_flight: bool,
     served: bool,
-    pub(super) loaded_flake: Option<FlakeEvalTarget>,
+    pub(super) state: Option<EvalWorkerState>,
     pub(super) request_timeout: Option<Duration>,
     pub(super) has_failed_import_or_fetch: bool,
     pub(super) started_at: Instant,
@@ -370,7 +376,7 @@ impl EvalWorker {
             stdout,
             in_flight: false,
             served: false,
-            loaded_flake: None,
+            state: None,
             request_timeout: None,
             has_failed_import_or_fetch: false,
             started_at: Instant::now(),
@@ -444,7 +450,42 @@ impl EvalWorker {
     }
 
     pub(super) fn is_flake_loaded(&self, eval_target: &FlakeEvalTarget) -> bool {
-        self.loaded_flake.as_ref() == Some(eval_target)
+        self.state_of(eval_target).is_some()
+    }
+
+    pub(super) fn has_evaluated_attribute(&self, eval_target: &FlakeEvalTarget) -> bool {
+        self.state_of(eval_target)
+            .is_some_and(|state| state.evaluated_attribute)
+    }
+
+    pub(super) fn loaded_wildcard_patterns(
+        &self,
+        eval_target: &FlakeEvalTarget,
+    ) -> Option<&HashSet<String>> {
+        self.state_of(eval_target).map(|state| &state.patterns)
+    }
+
+    fn state_of(&self, eval_target: &FlakeEvalTarget) -> Option<&EvalWorkerState> {
+        self.state
+            .as_ref()
+            .filter(|state| state.eval_target == *eval_target)
+    }
+
+    pub(super) fn record_loaded_patterns(
+        &mut self,
+        eval_target: &FlakeEvalTarget,
+        patterns: impl IntoIterator<Item = String>,
+    ) {
+        match &mut self.state {
+            Some(state) if state.eval_target == *eval_target => state.patterns.extend(patterns),
+            other => {
+                *other = Some(EvalWorkerState {
+                    eval_target: eval_target.clone(),
+                    patterns: patterns.into_iter().collect(),
+                    evaluated_attribute: false,
+                });
+            }
+        }
     }
 
     pub(super) fn needs_shutdown(&self, max_rss: u64) -> bool {
@@ -611,7 +652,7 @@ impl EvalWorker {
         dependencies: &dyn EvalDependencies,
     ) -> Result<(Vec<DiscoveryShard>, Vec<AttrError>)> {
         self.served = true;
-        self.loaded_flake = Some(eval_target.clone());
+        self.record_loaded_patterns(&eval_target, []);
         self.call(
             EvalRequest::Plan {
                 eval_target,
@@ -636,34 +677,46 @@ impl EvalWorker {
         dependencies: &dyn EvalDependencies,
     ) -> Result<Listing> {
         self.served = true;
-        self.loaded_flake = Some(eval_target.clone());
-        self.call(
-            EvalRequest::List {
-                eval_target,
-                wildcards,
-                only,
-                run_overrides,
-            },
-            "List",
-            dependencies,
-            |resp| match resp {
-                EvalResponse::ListOk {
-                    items,
-                    deferred,
-                    warnings,
-                    errors,
-                    stats,
-                } => Ok(Listing {
-                    items,
-                    deferred,
-                    warnings,
-                    errors,
-                    stats,
-                }),
-                other => Err(Box::new(other)),
-            },
-        )
-        .await
+        self.record_loaded_patterns(&eval_target, []);
+        let pattern = wildcards.first().filter(|_| only.is_some()).cloned();
+        let listing = self
+            .call(
+                EvalRequest::List {
+                    eval_target: eval_target.clone(),
+                    wildcards,
+                    only,
+                    run_overrides,
+                },
+                "List",
+                dependencies,
+                |resp| match resp {
+                    EvalResponse::ListOk {
+                        items,
+                        deferred,
+                        warnings,
+                        errors,
+                        stats,
+                    } => Ok(Listing {
+                        items,
+                        deferred,
+                        warnings,
+                        errors,
+                        stats,
+                    }),
+                    other => Err(Box::new(other)),
+                },
+            )
+            .await?;
+        let found = listing
+            .deferred
+            .iter()
+            .filter(|shard| shard.only.is_some())
+            .map(|shard| shard.pattern.clone());
+        self.record_loaded_patterns(&eval_target, pattern.into_iter().chain(found));
+        if let Some(state) = &mut self.state {
+            state.evaluated_attribute |= !listing.items.is_empty();
+        }
+        Ok(listing)
     }
 
     pub(super) async fn fingerprint(
