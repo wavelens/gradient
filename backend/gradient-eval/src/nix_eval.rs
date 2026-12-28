@@ -417,8 +417,9 @@ pub(crate) mod tests {
 
         for attr in ["packages.own", "apps.own"] {
             let drv_path = walker.resolve(attr, None).unwrap().drv_path;
-            let is_in_store = std::path::Path::new(&store).join(&drv_path).exists();
-            let is_in_directory = directory.path().join(&drv_path).exists();
+            let file_name = std::path::Path::new(&drv_path).file_name().unwrap();
+            let is_in_store = std::path::Path::new(&store).join(file_name).exists();
+            let is_in_directory = directory.path().join(file_name).exists();
             assert_eq!((is_in_store, is_in_directory), (false, true), "{drv_path}");
         }
     }
