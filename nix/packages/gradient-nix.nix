@@ -1,0 +1,59 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Wavelens GmbH <info@wavelens.io>
+ *
+ * SPDX-License-Identifier: AGPL-3.0-only
+ */
+
+{ lib
+, nixpkgs
+, nixVersions
+, runCommand
+, stdenv
+}:
+let
+  patchedNixWithoutProfile = (nixVersions.nixComponents_2_36.appendPatches (
+    # We would love someone getting this upstream!
+    map (patch: ../patches/nix + "/${patch}") (builtins.attrNames (builtins.readDir ../patches/nix))
+  )).overrideScope (_: _: { withAWS = false; });
+
+  canBuildWithProfile = stdenv.hostPlatform.isLinux
+    && stdenv.cc.isGNU
+    && !stdenv.hostPlatform.isStatic
+    && stdenv.buildPlatform.canExecute stdenv.hostPlatform;
+
+  addMesonOptionAndFlags = previousBuildAttrs: mesonOption: extraFlags: {
+    mesonFlags = previousBuildAttrs.mesonFlags or [ ] ++ [ mesonOption ];
+    env = previousBuildAttrs.env or { } // {
+      NIX_CFLAGS_COMPILE = toString [ (previousBuildAttrs.env.NIX_CFLAGS_COMPILE or "") extraFlags ];
+    };
+  };
+
+  instrumentedNix = patchedNixWithoutProfile.overrideAllMesonComponents (_: previousBuildAttrs:
+    addMesonOptionAndFlags previousBuildAttrs "-Db_pgo=generate" "-fprofile-reproducible=parallel-runs" // {
+      separateDebugInfo = false;
+    });
+
+  exampleWithCounterFiles = runCommand "nix-code-counters" {
+    nativeBuildInputs = [ (instrumentedNix.nix-cli.override { withMimalloc = false; }) ];
+    env = {
+      GC_DONT_GC = "1";
+      NIX_CONFIG = "restrict-eval = true";
+      NIX_PATH = "nixpkgs=${nixpkgs}:record-library-usage=${./record-library-usage.nix}";
+    };
+  } ''
+    export HOME=$TMPDIR NIX_CONF_DIR=$TMPDIR NIX_STATE_DIR=$TMPDIR GCOV_PREFIX=$TMPDIR/gcov-counter-dir
+    nix-instantiate --eval --raw --store "dummy://?read-only=false" "<record-library-usage>" \
+      --argstr system ${stdenv.hostPlatform.system}
+    mv "$GCOV_PREFIX"/*/*/src $out
+  '';
+
+  # GCC can optimize the libraries with the counts that were recorded during an example evaluation.
+  profileOptimizedLibraries = patchedNixWithoutProfile.overrideAllMesonComponents (_: previousBuildAttrs:
+    lib.optionalAttrs (patchedNixWithoutProfile.nix-everything.libs ? ${previousBuildAttrs.pname}) (
+      addMesonOptionAndFlags previousBuildAttrs "-Db_pgo=use" "-fprofile-partial-training -Werror=missing-profile" // {
+        preBuild = ''
+          cp -r --no-preserve=mode "${exampleWithCounterFiles}/''${PWD##*/src/}/." .
+        '' + previousBuildAttrs.preBuild or "";
+      }));
+in
+(if canBuildWithProfile then profileOptimizedLibraries else patchedNixWithoutProfile).nix-everything
