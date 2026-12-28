@@ -971,6 +971,36 @@ async fn two_server_instances_commit_different_contents_of_the_same_path_at_once
         crate::testing::write_commit_compressed_object_to_object_storage(&case.ctx, &commit).await;
         commits.push(commit);
     }
+    let (first, second, second_waited) =
+        commit_two_in_overlapping_transactions(&case, function, &commits).await;
+
+    assert!(
+        first.expect("the first commit").created,
+        "the first commit created its row"
+    );
+    assert!(
+        second.expect("the second commit").created,
+        "the second commit created its row"
+    );
+    assert!(second_waited, "the second instance passed the first");
+    assert_eq!(
+        case.closure_state(A).await.1,
+        0,
+        "after both: sb(A).missing_runtime_deps"
+    );
+    case.zero_drift("both commits").await;
+    case.finish().await;
+}
+
+async fn commit_two_in_overlapping_transactions(
+    case: &Case,
+    function: CommitFunction,
+    commits: &[NarCommit],
+) -> (
+    anyhow::Result<crate::messages::NarCommitted>,
+    anyhow::Result<crate::messages::NarCommitted>,
+    bool,
+) {
     let (first_committed, release_first) = (tokio::sync::Notify::new(), tokio::sync::Notify::new());
     let first = case.run_in_transaction_with_limits(
         crate::writer::DEFAULT_GRAPH_WRITER_MESSAGE_TRANSACTION_LIMITS,
@@ -1001,30 +1031,120 @@ async fn two_server_instances_commit_different_contents_of_the_same_path_at_once
         );
         while case.db.texts(&lock_waits).await.is_empty() {
             tokio::select! {
-                passed = &mut second => panic!("the second instance passed the first: {passed:?}"),
+                passed = &mut second => {
+                    release_first.notify_one();
+                    return (passed, false);
+                }
                 () = tokio::time::sleep(Duration::from_millis(25)) => {}
             }
         }
         release_first.notify_one();
-        second.await
+        (second.await, true)
     };
-    let (first, second) = tokio::join!(first, second);
+    let (first, (second, second_waited)) = tokio::join!(first, second);
 
-    assert!(
-        first.expect("the first commit").created,
-        "the first commit created its row"
-    );
-    assert!(
-        second.expect("the second commit").created,
-        "the second commit created its row"
-    );
-    assert_eq!(
-        case.closure_state(A).await.1,
-        0,
-        "after both: sb(A).missing_runtime_deps"
-    );
-    case.zero_drift("both commits").await;
-    case.finish().await;
+    (first, second, second_waited)
+}
+
+#[tokio::test]
+async fn two_server_instances_committing_the_same_content_of_a_drv_file_at_once_share_one_row() {
+    for function in [CommitFunction::Single, CommitFunction::Batch] {
+        let case = Case::start(shape()).await;
+        let mut commits = Vec::new();
+        for _ in 0..2 {
+            let commit = with_verified_content_from_nar_bytes(
+                NarCommit {
+                    references: vec![format!("{SOURCE}-source")],
+                    ..upload_commit(A_OUT, "package.drv")
+                },
+                b"derivation",
+            );
+            crate::testing::write_commit_compressed_object_to_object_storage(&case.ctx, &commit)
+                .await;
+            commits.push(commit);
+        }
+
+        let (first, second, second_waited) =
+            commit_two_in_overlapping_transactions(&case, function, &commits).await;
+
+        let first = first.expect("the first commit");
+        let second = second.expect("the second commit takes the row of the first");
+        assert!(second_waited, "the second instance passed the first");
+        assert_eq!((first.created, second.created), (true, false));
+        assert_eq!(second.cached_path, first.cached_path);
+        assert_eq!(second.nar_object_storage_key, first.nar_object_storage_key);
+        let rows = case
+            .db
+            .stored_contents_for_store_path_hash_oldest_first(A_OUT)
+            .await;
+        assert_eq!(rows.len(), 1, "cached_path rows of the drv file");
+        case.zero_drift("both commits").await;
+        case.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn two_server_instances_committing_one_nar_with_different_references_or_content_address_keep_both_rows()
+ {
+    let ca = "text:sha256:006vc8gixyrcynsx4lz1qxingl0mdja3l0xw1nl0j73isg37x944";
+    for function in [CommitFunction::Single, CommitFunction::Batch] {
+        for (references, content_address) in [
+            (vec![format!("{SOURCE}-source")], None),
+            (Vec::new(), Some(ca.to_owned())),
+        ] {
+            let case = Case::start(shape()).await;
+            let commits =
+                [(Vec::new(), None), (references, content_address)].map(|(references, ca)| {
+                    with_verified_content_from_nar_bytes(
+                        NarCommit {
+                            references,
+                            ca,
+                            ..upload_commit(A_OUT, "package.drv")
+                        },
+                        b"derivation",
+                    )
+                });
+            for commit in &commits {
+                crate::testing::write_commit_compressed_object_to_object_storage(&case.ctx, commit)
+                    .await;
+            }
+
+            let (first, second, _) =
+                commit_two_in_overlapping_transactions(&case, function, &commits).await;
+
+            let first = first.expect("the first commit");
+            let second = second.expect("the second commit");
+            assert_eq!((first.created, second.created), (true, true));
+            assert_ne!(second.cached_path, first.cached_path);
+            let rows = case
+                .db
+                .stored_contents_for_store_path_hash_oldest_first(A_OUT)
+                .await;
+            let stored: std::collections::BTreeSet<_> = rows
+                .iter()
+                .map(|row| {
+                    (
+                        row.id,
+                        row.references.clone().unwrap_or_default(),
+                        row.ca.clone(),
+                    )
+                })
+                .collect();
+            let expected = [(&first, &commits[0]), (&second, &commits[1])]
+                .into_iter()
+                .map(|(committed, commit)| {
+                    let content_address = commit.content_address().map(str::to_owned);
+                    (
+                        committed.cached_path,
+                        commit.references.join(" "),
+                        content_address,
+                    )
+                })
+                .collect();
+            assert_eq!(stored, expected);
+            case.finish().await;
+        }
+    }
 }
 
 #[tokio::test]

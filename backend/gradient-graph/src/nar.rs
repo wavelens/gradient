@@ -41,6 +41,7 @@ use gradient_storage::nix_store::NarObjectLocation;
 use std::slice::from_ref;
 
 const MAX_CONCURRENT_NAR_OBJECT_DELETES: usize = 16;
+const MAX_CACHED_PATH_INSERT_ATTEMPTS: usize = 3;
 
 /// The commit must run inside the graph writer's transaction only.
 /// A pooled handle would release the presence row lock with its statement and race the retires.
@@ -309,13 +310,10 @@ pub(crate) async fn apply_cached_nar_added_to_store(
     Ok((still_referenced == 0).then_some(old_key))
 }
 
-async fn upsert_cached_paths(
+async fn lock_cached_paths(
     db: &WorkerDb,
-    commits: &[NarCommit],
-    paths: &[StorePath],
-    existing_object_keys: &HashSet<String>,
-) -> anyhow::Result<Vec<Upserted>> {
-    let hashes: Vec<&str> = paths.iter().map(|sp| sp.hash()).collect();
+    hashes: Vec<&str>,
+) -> anyhow::Result<HashMap<String, Vec<MCachedPath>>> {
     let mut existing: HashMap<String, Vec<MCachedPath>> = HashMap::new();
     for row in ECachedPath::find()
         .filter(CCachedPath::Hash.is_in(hashes))
@@ -329,6 +327,27 @@ async fn upsert_cached_paths(
         existing.entry(row.hash.clone()).or_default().push(row);
     }
 
+    Ok(existing)
+}
+
+async fn upsert_cached_paths(
+    db: &WorkerDb,
+    commits: &[NarCommit],
+    paths: &[StorePath],
+    existing_object_keys: &HashSet<String>,
+) -> anyhow::Result<Vec<Upserted>> {
+    let mut existing = lock_cached_paths(db, paths.iter().map(|sp| sp.hash()).collect()).await?;
+    let mut upserted = commits
+        .iter()
+        .zip(paths)
+        .map(|(c, sp)| {
+            let variants = existing.remove(sp.hash()).unwrap_or_default();
+            plan_variant_write(sp.hash(), sp.name(), c, variants, existing_object_keys)
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    insert_planned_variants(db, commits, paths, existing_object_keys, &mut upserted).await?;
+    mark_commit_computed_paths(db, &upserted).await?;
+
     let projects: Vec<ProjectId> = commits
         .iter()
         .filter_map(|c| match &c.producer {
@@ -340,23 +359,65 @@ async fn upsert_cached_paths(
         .collect();
     let sign_output_caches = get_sign_output_cache_ids_for_projects(db, &projects).await?;
 
-    let mut upserted = Vec::with_capacity(commits.len());
-    let mut producers = Vec::new();
-    for (c, sp) in commits.iter().zip(paths) {
-        let variants = existing.remove(sp.hash()).unwrap_or_default();
-        let planned = plan_variant_write(sp.hash(), sp.name(), c, variants, existing_object_keys)?;
-        producers.extend(store_path_content_producer_rows_for_variant(
-            planned.row.id,
-            &c.producer,
-            &sign_output_caches,
-        ));
-        upserted.push(planned);
-    }
-    mark_commit_computed_paths(db, &upserted).await?;
-    insert_cached_paths(db, commits, &upserted).await?;
+    let producers: Vec<_> = commits
+        .iter()
+        .zip(&upserted)
+        .flat_map(|(c, u)| {
+            store_path_content_producer_rows_for_variant(u.row.id, &c.producer, &sign_output_caches)
+        })
+        .collect();
     insert_store_path_content_producers(db, &producers).await?;
 
     Ok(upserted)
+}
+
+/// Another server instance can insert the same content at the same time. That row can only replace the planned row, if `plan_variant_write` accepted that row as the same content that a server verified.
+async fn insert_planned_variants(
+    db: &WorkerDb,
+    commits: &[NarCommit],
+    paths: &[StorePath],
+    existing_object_keys: &HashSet<String>,
+    upserted: &mut [Upserted],
+) -> anyhow::Result<()> {
+    let mut not_inserted: Vec<usize> = (0..commits.len()).collect();
+    for _ in 0..MAX_CACHED_PATH_INSERT_ATTEMPTS {
+        not_inserted.retain(|&index| upserted[index].created);
+        let rows = not_inserted
+            .iter()
+            .map(|&index| cached_path_row_to_json(&upserted[index].row, &commits[index].producer))
+            .collect();
+        let inserted = insert_cached_paths(db, rows).await?;
+        not_inserted.retain(|&index| !inserted.contains(&upserted[index].row.id));
+        if not_inserted.is_empty() {
+            return Ok(());
+        }
+
+        let hashes = not_inserted
+            .iter()
+            .map(|&index| paths[index].hash())
+            .collect();
+        let mut existing = lock_cached_paths(db, hashes).await?;
+        for &index in &not_inserted {
+            let sp = &paths[index];
+            let variants = existing.remove(sp.hash()).unwrap_or_default();
+            upserted[index] = plan_variant_write(
+                sp.hash(),
+                sp.name(),
+                &commits[index],
+                variants,
+                existing_object_keys,
+            )?;
+        }
+    }
+    not_inserted.retain(|&index| upserted[index].created);
+    anyhow::ensure!(
+        not_inserted.is_empty(),
+        "Failed to save {} of {} NAR commits. Other transactions inserted and deleted the same content repeatedly. Upload the content again.",
+        not_inserted.len(),
+        commits.len(),
+    );
+
+    Ok(())
 }
 
 async fn commit_runtime_dependencies(
@@ -706,6 +767,10 @@ FROM jsonb_to_recordset($1::jsonb) AS r(
     uploading_project uuid, created_at timestamp)
 LEFT JOIN cache c ON c.id = r.upload_cache
 LEFT JOIN project p ON p.id = r.uploading_project
+ORDER BY r.hash
+ON CONFLICT (hash, nar_hash, md5(coalesce("references", '') || E'\n' || coalesce(ca, '')))
+    WHERE server_computed_hashes_and_sizes DO NOTHING
+RETURNING id
 "#,
         params = [Text(r#"[{"id": "00000000-0000-7000-8000-000000000001", "hash": "00000000000000000000000000000000", "nar_object_storage_key": "k", "package": "p", "file_hash": "sha256:f", "file_size": 1, "nar_size": 1, "nar_hash": "sha256:n", "references": "", "debug_info_indexed": false, "server_computed_hashes_and_sizes": true, "server_computed_store_path": false, "created_at": "2026-01-01T00:00:00"}]"#)],
         tier = Bulk;
@@ -744,55 +809,56 @@ async fn mark_commit_computed_paths(db: &WorkerDb, upserted: &[Upserted]) -> any
     Ok(())
 }
 
+fn cached_path_row_to_json(
+    row: &MCachedPath,
+    producer: &StoredContentProducer,
+) -> serde_json::Value {
+    let (uploaded_by_user, upload_cache, uploading_project) = match producer {
+        StoredContentProducer::Worker { .. } => (None, None, None),
+        StoredContentProducer::Upload { user, caches, .. } => (*user, caches.first(), None),
+        StoredContentProducer::ProjectUserContentUpload { user, project, .. } => {
+            (*user, None, Some(project))
+        }
+    };
+    serde_json::json!({
+        "id": row.id.into_inner(),
+        "hash": row.hash,
+        "nar_object_storage_key": row.nar_object_storage_key,
+        "package": row.package,
+        "file_hash": row.file_hash,
+        "file_size": row.file_size,
+        "nar_size": row.nar_size,
+        "nar_hash": row.nar_hash,
+        "ca": row.ca,
+        "references": row.references,
+        "deriver": row.deriver,
+        "debug_info_indexed": row.debug_info_indexed,
+        "server_computed_hashes_and_sizes": row.server_computed_hashes_and_sizes,
+        "server_computed_store_path": row.server_computed_store_path,
+        "uploaded_by_user": uploaded_by_user.map(|id| id.into_inner()),
+        "upload_cache": upload_cache.map(|id| id.into_inner()),
+        "uploading_project": uploading_project.map(|id| id.into_inner()),
+        "created_at": row.created_at,
+    })
+}
+
 async fn insert_cached_paths(
     db: &WorkerDb,
-    commits: &[NarCommit],
-    upserted: &[Upserted],
-) -> anyhow::Result<()> {
-    let rows: Vec<serde_json::Value> = upserted
-        .iter()
-        .zip(commits)
-        .filter(|(u, _)| u.created)
-        .map(|(u, commit)| {
-            let (uploaded_by_user, upload_cache, uploading_project) = match &commit.producer {
-                StoredContentProducer::Worker { .. } => (None, None, None),
-                StoredContentProducer::Upload { user, caches, .. } => (*user, caches.first(), None),
-                StoredContentProducer::ProjectUserContentUpload { user, project, .. } => {
-                    (*user, None, Some(project))
-                }
-            };
-            let row = &u.row;
-            serde_json::json!({
-                "id": row.id.into_inner(),
-                "hash": row.hash,
-                "nar_object_storage_key": row.nar_object_storage_key,
-                "package": row.package,
-                "file_hash": row.file_hash,
-                "file_size": row.file_size,
-                "nar_size": row.nar_size,
-                "nar_hash": row.nar_hash,
-                "ca": row.ca,
-                "references": row.references,
-                "deriver": row.deriver,
-                "debug_info_indexed": row.debug_info_indexed,
-                "server_computed_hashes_and_sizes": row.server_computed_hashes_and_sizes,
-                "server_computed_store_path": row.server_computed_store_path,
-                "uploaded_by_user": uploaded_by_user.map(|id| id.into_inner()),
-                "upload_cache": upload_cache.map(|id| id.into_inner()),
-                "uploading_project": uploading_project.map(|id| id.into_inner()),
-                "created_at": row.created_at,
-            })
-        })
-        .collect();
+    rows: Vec<serde_json::Value>,
+) -> anyhow::Result<HashSet<CachedPathId>> {
     if rows.is_empty() {
-        return Ok(());
+        return Ok(HashSet::new());
     }
-    db.execute_raw(
-        INSERT_CACHED_PATHS_FROM_JSON.bind([serde_json::Value::Array(rows).to_string().into()]),
-    )
-    .await?;
+    let inserted = db
+        .query_all_raw(
+            INSERT_CACHED_PATHS_FROM_JSON.bind([serde_json::Value::Array(rows).to_string().into()]),
+        )
+        .await?;
 
-    Ok(())
+    Ok(inserted
+        .iter()
+        .map(|row| row.try_get("", "id").map(CachedPathId::new))
+        .collect::<Result<_, _>>()?)
 }
 
 async fn insert_store_path_content_producers(
