@@ -60,6 +60,7 @@ pub struct Sample {
     pub build_ms: Option<f64>,
     pub reported_build_ms: Option<f64>,
     pub cpu_time_ms: Option<u64>,
+    pub other_builds_on_worker: u32,
     pub output_nar_bytes: Option<u64>,
     pub compressed_per_output_byte: Option<f64>,
     pub lower_bound: bool,
@@ -122,10 +123,50 @@ impl Sample {
         target == Target::Ram && self.lower_bound
     }
 
-    fn at_reference(&self, target: Target) -> Option<f64> {
+    fn core_exponent(&self) -> Option<f64> {
+        let general = Target::BuildTime.core_exponent(self.value(Target::BuildTime)?);
+        let cores = self.cores.filter(|cores| *cores > 1).map(f64::from)?;
+        let used_cores = self.average_cores()?;
+        let even_share = cores / (f64::from(self.other_builds_on_worker) + 1.0);
+        let exponent_with = |available: f64| {
+            if available > 1.0 {
+                -(used_cores.ln() / available.ln()).clamp(0.0, 1.0)
+            } else {
+                -1.0
+            }
+        };
+        Some(general.clamp(exponent_with(even_share), exponent_with(cores)))
+    }
+
+    fn at_reference(&self, target: Target, core_exponent: impl Fn(f64) -> f64) -> Option<f64> {
         let value = self.value(target)?;
         let cores = self.cores.map_or(0.0, log_cores);
-        Some(value - target.core_exponent(value) * cores)
+        Some(value - core_exponent(value) * cores)
+    }
+}
+
+#[derive(Default)]
+struct OwnCoreExponentTotals {
+    weight: f64,
+    weighted_sum: f64,
+}
+
+impl OwnCoreExponentTotals {
+    fn new(own: &[(f64, &Sample)], target: Target) -> Self {
+        if target != Target::BuildTime {
+            return Self::default();
+        }
+        own.iter()
+            .filter_map(|(overlap, sample)| Some((overlap, sample.core_exponent()?)))
+            .fold(Self::default(), |totals, (overlap, exponent)| Self {
+                weight: totals.weight + overlap,
+                weighted_sum: totals.weighted_sum + overlap * exponent,
+            })
+    }
+
+    fn own_core_exponent(&self, target: Target, log_value: f64) -> f64 {
+        (self.weighted_sum + OWN_SAMPLE_PRIOR_WEIGHT * target.core_exponent(log_value))
+            / (self.weight + OWN_SAMPLE_PRIOR_WEIGHT)
     }
 }
 
@@ -143,7 +184,8 @@ impl Model {
         for sample in samples.iter().filter(|sample| !sample.lower_bound) {
             let values = newest.entry(sample.group()).or_default();
             for target in Target::ALL {
-                let Some(value) = sample.at_reference(target) else {
+                let Some(value) = sample.at_reference(target, |value| target.core_exponent(value))
+                else {
                     continue;
                 };
                 let known = values.entry(target).or_insert((sample.created_at, value));
@@ -273,7 +315,8 @@ fn scale_recent_phase_profile(
 /// RAM of own builds counts at the cores the builds ran with, and the core term fades as own
 /// builds add up.
 fn blend(model: LogCurve, own: &[(f64, &Sample)], target: Target) -> LogCurve {
-    let measured = weighted_own_values(own, target);
+    let exponents = OwnCoreExponentTotals::new(own, target);
+    let measured = weighted_own_values(own, target, &exponents);
     let Some((own_mean, total)) = weighted_mean(&measured) else {
         return model;
     };
@@ -289,12 +332,16 @@ fn blend(model: LogCurve, own: &[(f64, &Sample)], target: Target) -> LogCurve {
         FEW_SAMPLES_SPREAD
     };
     let model_share = OWN_SAMPLE_PRIOR_WEIGHT / (total + OWN_SAMPLE_PRIOR_WEIGHT);
-    let at_reference = own_mean + model_share * (model.at_reference - own_mean);
+    let own_log_cores = measured.iter().map(|m| m.weight * m.log_cores).sum::<f64>() / total;
+    let own_exponent = exponents.own_core_exponent(target, model.at_reference);
+    let predicted = model.at_reference
+        + (target.core_exponent(model.at_reference) - own_exponent) * own_log_cores;
+    let at_reference = own_mean + model_share * (predicted - own_mean);
     LogCurve {
         at_reference,
         per_log_core: match target {
             Target::Ram => model_share * model.per_log_core,
-            _ => target.core_exponent(at_reference),
+            _ => exponents.own_core_exponent(target, at_reference),
         },
         spread,
     }
@@ -311,6 +358,7 @@ struct OwnValue {
     overlap: f64,
     weight: f64,
     value: f64,
+    log_cores: f64,
 }
 
 fn weighted_mean(measured: &[OwnValue]) -> Option<(f64, f64)> {
@@ -323,7 +371,11 @@ fn weighted_mean(measured: &[OwnValue]) -> Option<(f64, f64)> {
     })
 }
 
-fn weighted_own_values(own: &[(f64, &Sample)], target: Target) -> Vec<OwnValue> {
+fn weighted_own_values(
+    own: &[(f64, &Sample)],
+    target: Target,
+    exponents: &OwnCoreExponentTotals,
+) -> Vec<OwnValue> {
     let decay_and_clip = target != Target::Ram;
     let usable: Vec<(f64, &Sample, f64)> = own
         .iter()
@@ -331,7 +383,7 @@ fn weighted_own_values(own: &[(f64, &Sample)], target: Target) -> Vec<OwnValue> 
         .filter_map(|(overlap, s)| {
             let value = match target {
                 Target::Ram => s.value(target)?,
-                _ => s.at_reference(target)?,
+                _ => s.at_reference(target, |value| exponents.own_core_exponent(target, value))?,
             };
             Some((*overlap, *s, value))
         })
@@ -352,6 +404,7 @@ fn weighted_own_values(own: &[(f64, &Sample)], target: Target) -> Vec<OwnValue> 
                 overlap,
                 weight,
                 value,
+                log_cores: s.cores.map_or(0.0, log_cores),
             }
         })
         .collect();
@@ -388,6 +441,7 @@ mod tests {
             build_ms: Some(ms),
             reported_build_ms: Some(ms),
             cpu_time_ms: None,
+            other_builds_on_worker: 0,
             output_nar_bytes: Some(1_000_000),
             compressed_per_output_byte: None,
             lower_bound: false,
@@ -609,6 +663,175 @@ mod tests {
         let estimate = model.estimate(&key, &own(&builds, &key));
 
         assert!((estimate.avg_cores.unwrap() - 3.0).abs() < 1e-9);
+    }
+
+    fn predicted_speedup(built: &Sample, fewer: u32, more: u32) -> f64 {
+        let model = Model::fit(std::slice::from_ref(built));
+        let estimate = model.estimate(&built.group(), &[(1.0, built)]);
+        estimate.build_ms(fewer).unwrap() / estimate.build_ms(more).unwrap()
+    }
+
+    fn built_on_two_cores(cpu_time_ms: Option<u64>) -> Sample {
+        Sample {
+            cpu_time_ms,
+            ..sample("lib", &["cc"], 2, 100, 62_000.0)
+        }
+    }
+
+    fn predicted_speedup_from_two_to_eight_cores(cpu_time_ms: Option<u64>) -> f64 {
+        predicted_speedup(&built_on_two_cores(cpu_time_ms), 2, 8)
+    }
+
+    #[test]
+    fn a_build_that_kept_all_its_cores_busy_is_predicted_to_scale_with_cores() {
+        let speedup = predicted_speedup_from_two_to_eight_cores(Some(124_000));
+
+        assert!(speedup > 3.0 && speedup <= 4.0, "{speedup}");
+    }
+
+    #[test]
+    fn a_build_that_used_one_of_its_cores_is_not_predicted_to_scale_with_cores() {
+        let speedup = predicted_speedup_from_two_to_eight_cores(Some(62_000));
+
+        assert!((1.0..1.1).contains(&speedup), "{speedup}");
+    }
+
+    #[test]
+    fn a_build_without_measured_cpu_time_keeps_the_general_effect_of_cores() {
+        let speedup = predicted_speedup_from_two_to_eight_cores(None);
+
+        assert!((1.2..1.5).contains(&speedup), "{speedup}");
+    }
+
+    #[test]
+    fn a_build_that_used_few_cores_beside_other_builds_keeps_the_general_effect_of_cores() {
+        let beside_others = Sample {
+            other_builds_on_worker: 3,
+            ..built_on_two_cores(Some(62_000))
+        };
+
+        let speedup = predicted_speedup(&beside_others, 2, 8);
+
+        assert!((1.2..1.5).contains(&speedup), "{speedup}");
+    }
+
+    #[test]
+    fn a_build_that_kept_all_its_cores_busy_beside_other_builds_is_predicted_to_scale_with_cores() {
+        let beside_others = Sample {
+            other_builds_on_worker: 3,
+            ..built_on_two_cores(Some(124_000))
+        };
+
+        let speedup = predicted_speedup(&beside_others, 2, 8);
+
+        assert!(speedup > 3.0 && speedup <= 4.0, "{speedup}");
+    }
+
+    #[test]
+    fn a_build_that_used_less_than_an_even_share_beside_others_is_not_predicted_to_scale_with_cores()
+     {
+        let beside_others = Sample {
+            cpu_time_ms: Some(62_000),
+            other_builds_on_worker: 7,
+            ..sample("lib", &["cc"], 128, 100, 62_000.0)
+        };
+
+        let speedup = predicted_speedup(&beside_others, 2, 8);
+
+        assert!((1.0..1.1).contains(&speedup), "{speedup}");
+    }
+
+    #[test]
+    fn a_build_measured_on_one_core_keeps_the_general_effect_of_cores() {
+        let one_core = Sample {
+            cpu_time_ms: Some(62_000),
+            ..sample("lib", &["cc"], 1, 100, 62_000.0)
+        };
+
+        let speedup = predicted_speedup(&one_core, 2, 8);
+
+        assert!((1.2..1.5).contains(&speedup), "{speedup}");
+    }
+
+    #[test]
+    fn a_build_that_used_part_of_many_cores_takes_about_its_cpu_time_on_one_core() {
+        let part_used = Sample {
+            cpu_time_ms: Some(8 * 200_000),
+            ..sample("lib", &["cc"], 64, 100, 200_000.0)
+        };
+
+        let speedup = predicted_speedup(&part_used, 1, 64);
+
+        assert!(speedup > 7.0 && speedup <= 8.0, "{speedup}");
+    }
+
+    #[test]
+    fn the_effect_of_cores_does_not_depend_on_the_speed_of_the_cores() {
+        let on_slow_cores = Sample {
+            build_ms: Some(31_000.0),
+            ..built_on_two_cores(Some(62_000))
+        };
+        let on_fast_cores = Sample {
+            build_ms: Some(124_000.0),
+            ..built_on_two_cores(Some(124_000))
+        };
+
+        let sequential = predicted_speedup(&on_slow_cores, 2, 8);
+        let parallel = predicted_speedup(&on_fast_cores, 2, 8);
+
+        assert!((1.0..1.1).contains(&sequential), "{sequential}");
+        assert!(parallel > 3.0 && parallel <= 4.0, "{parallel}");
+    }
+
+    #[test]
+    fn a_build_is_predicted_to_take_its_measured_time_on_the_same_cores() {
+        for used_cores in [1, 16, 128] {
+            let built = Sample {
+                cpu_time_ms: Some(used_cores * 62_000),
+                ..sample("lib", &["cc"], 128, 100, 62_000.0)
+            };
+            let estimate =
+                Model::fit(std::slice::from_ref(&built)).estimate(&built.group(), &[(1.0, &built)]);
+
+            let build_ms = estimate.build_ms(128).unwrap();
+
+            assert!(
+                (build_ms / 62_000.0 - 1.0).abs() < 0.03,
+                "{build_ms} ms with {used_cores} used cores"
+            );
+        }
+    }
+
+    #[test]
+    fn a_very_short_build_gains_less_than_its_own_time_from_more_cores() {
+        let short = Sample {
+            cpu_time_ms: Some(400),
+            ..sample("lib", &["cc"], 2, 10, 200.0)
+        };
+        let model = Model::fit(std::slice::from_ref(&short));
+        let estimate = model.estimate(&short.group(), &[(1.0, &short)]);
+
+        let gain_ms = estimate.build_ms(2).unwrap() - estimate.build_ms(8).unwrap();
+
+        assert!((0.0..200.0).contains(&gain_ms), "{gain_ms}");
+    }
+
+    #[test]
+    fn a_version_with_more_common_inputs_decides_more_about_the_effect_of_cores() {
+        let parallel = built_on_two_cores(Some(124_000));
+        let sequential = built_on_two_cores(Some(62_000));
+        let model = Model::fit(&[parallel.clone(), sequential.clone()]);
+        let speedup = |parallel_overlap: f64, sequential_overlap: f64| {
+            let own = [
+                (parallel_overlap, &parallel),
+                (sequential_overlap, &sequential),
+            ];
+            let estimate = model.estimate(&parallel.group(), &own);
+            estimate.build_ms(2).unwrap() / estimate.build_ms(8).unwrap()
+        };
+
+        assert!(speedup(1.0, 0.3) > 2.5, "{}", speedup(1.0, 0.3));
+        assert!(speedup(0.3, 1.0) < 1.5, "{}", speedup(0.3, 1.0));
     }
 
     fn prior(at_reference: f64) -> LogCurve {

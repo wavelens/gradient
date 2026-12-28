@@ -21,6 +21,7 @@ mod invariants;
 mod outside;
 mod probe;
 mod readers;
+mod rebuild_builder_by_cores_and_ram;
 mod reports;
 mod sbom;
 mod scenarios;

@@ -21,7 +21,6 @@ pub(crate) struct LoadedSample {
     pub reporting_team_worker_id: Option<TeamWorkerId>,
     pub project: Option<ProjectId>,
     pub worker_id: String,
-    pub other_builds_on_worker: u32,
     pub build_ms_with_slowdown: Option<f64>,
     pub sample: Sample,
 }
@@ -31,7 +30,7 @@ impl LoadedSample {
         let slowdown = slowdown_per_extra_build(slowdown_per_worker, Some(&self.worker_id));
         self.sample.build_ms = self
             .build_ms_with_slowdown
-            .map(|ms| ms / contention_factor(self.other_builds_on_worker, slowdown));
+            .map(|ms| ms / contention_factor(self.sample.other_builds_on_worker, slowdown));
     }
 }
 
@@ -257,7 +256,6 @@ mod tests {
             reporting_team_worker_id: None,
             project: None,
             worker_id: "w1".into(),
-            other_builds_on_worker: 0,
             build_ms_with_slowdown: (!oom).then_some(1.0),
             sample: Sample {
                 derivation,
@@ -269,6 +267,7 @@ mod tests {
                 build_ms: (!oom).then_some(1.0),
                 reported_build_ms: (!oom).then_some(1.0),
                 cpu_time_ms: None,
+                other_builds_on_worker: 0,
                 output_nar_bytes: None,
                 compressed_per_output_byte: None,
                 lower_bound: oom,

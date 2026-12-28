@@ -94,10 +94,6 @@ impl SampleRow {
             reporting_team_worker_id: self.team_worker,
             project: self.project,
             worker_id: self.worker_id,
-            other_builds_on_worker: self
-                .concurrent_builds
-                .and_then(|count| u32::try_from(count).ok())
-                .unwrap_or(0),
             build_ms_with_slowdown: self
                 .build_time_ms
                 .map(|ms| convert_to_reference_speed(ms, self.cpu_core_score)),
@@ -111,6 +107,10 @@ impl SampleRow {
                 build_ms: None,
                 reported_build_ms: positive(self.build_time_ms).map(|ms| ms as f64),
                 cpu_time_ms: positive(self.cpu_time_ms),
+                other_builds_on_worker: self
+                    .concurrent_builds
+                    .and_then(|count| u32::try_from(count).ok())
+                    .unwrap_or(0),
                 output_nar_bytes: positive(self.output_nar_bytes),
                 compressed_per_output_byte: positive(self.output_compressed_nar_bytes)
                     .zip(positive(self.output_nar_bytes))

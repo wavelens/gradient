@@ -126,7 +126,6 @@ impl BuildHistory {
             reporting_team_worker_id: None,
             project: None,
             worker_id: "w1".into(),
-            other_builds_on_worker: 0,
             build_ms_with_slowdown: None,
             sample: gradient_pool::estimate::Sample {
                 derivation,
@@ -138,6 +137,7 @@ impl BuildHistory {
                 build_ms: None,
                 reported_build_ms: None,
                 cpu_time_ms: None,
+                other_builds_on_worker: 0,
                 output_nar_bytes: None,
                 compressed_per_output_byte: None,
                 lower_bound: true,
