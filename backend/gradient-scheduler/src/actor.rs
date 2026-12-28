@@ -11,14 +11,18 @@ use std::time::{Duration, Instant};
 
 use gradient_db::graph::can_start::ParentWithPendingInput;
 use gradient_db::scheduling::build_input_closure::ClosureQueryRow;
-use gradient_pool::score::weights::MAX_BUSY_WORKER_WAIT_SECONDS;
-use gradient_pool::score::{InstanceContext, ScoringPolicy, WorkerContext};
+use gradient_pool::estimate::{CoreChoice, scale_usage_phases};
+use gradient_pool::score::weights::{MAX_BUSY_WORKER_WAIT_SECONDS, REFERENCE_CORES};
+use gradient_pool::score::{
+    InstanceContext, ScoringPolicy, WorkerContext, WorkerMetricsView, expected_build_ms,
+};
 use gradient_types::ids::{
     ClusterAttemptId, DerivationBuildId, DerivationId, DispatchedJobId, EvaluationId, ProjectId,
 };
 use gradient_util::telemetry::{MinuteStats, metric};
 use gradient_wire::types::{
-    BuildMetrics, BuildStage, GradientCapabilities, JobKind, JobTotals, VmKind,
+    BuildMetrics, BuildStage, GradientCapabilities, JobKind, JobTotals, ResourceUsageSegment,
+    VmKind,
 };
 use gradient_wire::worker_store_path_bloom_filter::WorkerStorePathBloomFilter;
 use ractor::{Actor, ActorProcessingErr, ActorRef, RpcReplyPort};
@@ -1411,7 +1415,7 @@ impl SchedulerCore {
             &assignment.pending,
             assignment.ram_need,
             assignment.outputs_present,
-            estimated_end_instant(assignment.assignment_record.slot_busy_seconds),
+            Some(&assignment.assignment_record),
         );
         if let gradient_wire::types::Job::Exec(exec) = &assignment.job {
             self.pool.hold_exec(
@@ -1467,8 +1471,10 @@ impl SchedulerCore {
         job: &PendingJob,
         ram_need: gradient_pool::score::RamNeed,
         outputs_present: bool,
-        expected_end: Option<Instant>,
+        record: Option<&AssignmentRecord>,
     ) {
+        let expected_end =
+            record.and_then(|record| estimated_end_instant(record.slot_busy_seconds));
         let build = self.active_build_transfer(job_id);
         self.transfers.set_job_transfer_data(worker, job_id, build);
         let reserved_ram_mb =
@@ -1480,6 +1486,8 @@ impl SchedulerCore {
             return;
         }
         let reserved_cpu_millicores = self.expected_millicores_on(worker, job);
+        let choice = record.and_then(|record| record.choice.as_ref());
+        let usage_phases = self.expected_usage_phases(worker, job, choice, reserved_ram_mb);
         self.pool.assign_job(
             worker,
             job_id,
@@ -1489,11 +1497,38 @@ impl SchedulerCore {
             expected_end,
         );
         self.store_job_expected_work(worker, job_id, job, outputs_present);
-        let usage_phases = job.usage_phases();
         if !usage_phases.is_empty() {
             self.pool
                 .set_job_predicted_resource_usage(worker, job_id, usage_phases);
         }
+    }
+
+    fn expected_usage_phases(
+        &self,
+        worker: &str,
+        job: &PendingJob,
+        choice: Option<&CoreChoice>,
+        reserved_ram_mb: u64,
+    ) -> Vec<ResourceUsageSegment> {
+        let mut usage_phases = job.usage_phases();
+        if let PendingJob::Compute(build) = job
+            && !usage_phases.is_empty()
+        {
+            let metrics = self.pool.metrics_for(worker);
+            let cores = choice
+                .map(|choice| choice.cores)
+                .or_else(|| metrics.as_ref().map(WorkerMetricsView::full_cores))
+                .unwrap_or(REFERENCE_CORES);
+            let build_ms = expected_build_ms(
+                &build.estimate,
+                cores,
+                metrics.as_ref(),
+                worker,
+                &self.latest_instance_snapshot,
+            );
+            scale_usage_phases(&mut usage_phases, build_ms, reserved_ram_mb);
+        }
+        usage_phases
     }
 
     fn store_job_expected_work(
@@ -1860,6 +1895,8 @@ impl SchedulerCore {
         let ram_need = job.ram_need_with(record.choice.as_ref(), score.outputs_present);
         let (reserved_ram_mb, reserved_cpu_millicores) =
             self.reserved_ram_and_cpu(worker, job, &ram_need, score.outputs_present, &instance);
+        let usage_phases =
+            self.expected_usage_phases(worker, job, record.choice.as_ref(), reserved_ram_mb);
         if !self.pool.start_waiting_job(
             worker,
             &waiting.job_id,
@@ -1870,7 +1907,6 @@ impl SchedulerCore {
             return Err(INSUFFICIENT_CAPACITY_REASON);
         }
         self.store_job_expected_work(worker, &waiting.job_id, job, score.outputs_present);
-        let usage_phases = job.usage_phases();
         if !usage_phases.is_empty() {
             self.pool
                 .set_job_predicted_resource_usage(worker, &waiting.job_id, usage_phases);
@@ -2424,14 +2460,7 @@ impl SchedulerCore {
         for s in &seats {
             self.tracker.record_placement(&s.worker, &s.record, &s.job);
             let need = s.job.ram_need_with(s.record.choice.as_ref(), false);
-            self.occupy(
-                &s.worker,
-                &s.key,
-                &s.job,
-                need,
-                false,
-                estimated_end_instant(s.record.slot_busy_seconds),
-            );
+            self.occupy(&s.worker, &s.key, &s.job, need, false, Some(&s.record));
             if let gradient_wire::types::Job::Exec(exec) = &s.assigned {
                 self.pool.hold_exec(
                     &s.worker,
@@ -4097,6 +4126,46 @@ mod tests {
         );
         core.update_capabilities("net", sixteen_core_profile());
         assert_eq!(parallel_builds_and_millicores(&core, "net"), Some((0, 0)));
+    }
+
+    fn usage_phase_durations(core: &SchedulerCore, worker: &str) -> Vec<u64> {
+        core.pool
+            .running_build_phase_timelines(worker, Instant::now())
+            .iter()
+            .flat_map(|timeline| &timeline.usage_phases)
+            .map(|phase| phase.duration_ms)
+            .collect()
+    }
+
+    #[test]
+    fn the_usage_phases_of_a_running_build_fill_its_build_time_on_the_chosen_cores() {
+        let mut core = core_with_a_sixteen_core_network_worker();
+        let phase = ResourceUsageSegment {
+            duration_ms: 310_000,
+            avg_millicores: 2_000,
+            peak_ram_mb: 100,
+        };
+        let build = pending_build(&mut core, 1_000, |job| {
+            job.estimate = gradient_pool::score::BuildEstimate {
+                build_time: Some(gradient_pool::estimate::LogCurve {
+                    at_reference: 80_000f64.ln(),
+                    core_effect: gradient_pool::estimate::CoreEffect::Exponent(-1.0),
+                    ..Default::default()
+                }),
+                max_cores: Some(8),
+                usage_phases: vec![phase, phase],
+                ..job.estimate.clone()
+            };
+        });
+
+        assert_eq!(assigned_build(&mut core, "net"), Some(build.clone()));
+        assert_eq!(usage_phase_durations(&core, "net"), [80_000; 2]);
+
+        let job = core.tracker.active_job(&build).cloned().unwrap();
+        let ram_need = job.ram_need_with(None, false);
+        core.pool.release_job("net", &build);
+        core.occupy("net", &build, &job, ram_need, false, None);
+        assert_eq!(usage_phase_durations(&core, "net"), [40_000; 2]);
     }
 
     fn pending_heavy_build(core: &mut SchedulerCore, predicted_peak_ram_mb: u64) -> String {

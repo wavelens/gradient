@@ -8,7 +8,7 @@ use crate::estimate::MILLISECONDS_PER_SECOND;
 use crate::estimate::cores::{MIN_RESERVED_MILLICORES, expected_millicores};
 use crate::estimate::phase_capacity::{
     CapacityCheck, FlatCoreCheckReason, PhaseOverlapCheck, WorkerCapacity,
-    candidate_peak_cpu_ram_builds, phase_overlap_check,
+    candidate_peak_cpu_ram_builds, phase_overlap_check, scale_usage_phases,
 };
 use crate::score::context::{InstanceContext, WorkerMetricsView};
 use crate::score::rule::{CandidateEstimate, JobContext, ScoreRule, WorkerContext};
@@ -47,11 +47,13 @@ fn candidate_phase_overlap(
     let expected_ram = estimate.core_choice.as_ref().map_or(0, |choice| {
         choice.need.reserved_mb(instance.unmeasured_build_ram_mb())
     });
-    let duration_ms = ((estimate.time.build_secs * MILLISECONDS_PER_SECOND).round() as u64).max(1);
+    let build_ms = estimate.time.build_secs * MILLISECONDS_PER_SECOND;
+    let mut usage_phases = metrics.cap_phase_cpu_use(&build_estimate.usage_phases);
+    scale_usage_phases(&mut usage_phases, build_ms, expected_ram);
     Some(phase_overlap_check(
         worker.running_build_phases,
-        duration_ms,
-        &metrics.cap_phase_cpu_use(&build_estimate.usage_phases),
+        (build_ms.round() as u64).max(1),
+        &usage_phases,
         expected_cpu,
         expected_ram,
         WorkerCapacity {
@@ -508,6 +510,118 @@ mod tests {
             panic!("{:?}", long_ce.capacity_check);
         };
         assert!(recorded.peaks.peak_cpu_millicores > recorded.worker_cpu_millicores);
+    }
+
+    fn recorded_overlap_beside_a_phased_build(
+        built: &crate::estimate::Sample,
+        worker_cores: u32,
+    ) -> PhaseOverlapCheck {
+        let estimate = crate::estimate::Model::fit(std::slice::from_ref(built))
+            .estimate(&built.group(), &[(1.0, built)]);
+        let job = ScoredJob::new_build(
+            "test",
+            ProjectId::now_v7(),
+            ScoredBuild {
+                architecture: "x86_64-linux",
+                estimate: &estimate,
+                ..Default::default()
+            },
+        );
+        let ctx = JobContext {
+            job: &job,
+            ..Default::default()
+        };
+        let running = [BuildResourceTimeline {
+            job_key: "running".into(),
+            elapsed_ms: 0,
+            remaining_ms: Some(36_000_000),
+            usage_phases: vec![ResourceUsageSegment {
+                duration_ms: 36_000_000,
+                avg_millicores: 1_000,
+                peak_ram_mb: 100,
+            }],
+            flat_cpu_millicores: 1_000,
+            flat_ram_mb: 100,
+            observed_peak_ram_mb: 100,
+            observed_current_ram_mb: None,
+            observed_cpu_millicores: None,
+        }];
+        let worker = WorkerContext {
+            metrics: Some(WorkerMetricsView {
+                cpu_count: worker_cores,
+                ram_total_mb: 512_000,
+                assigned_build_job_count: 1,
+                running_build_millicores: 1_000,
+                ..Default::default()
+            }),
+            worker_id: Some("w1"),
+            running_build_phases: &running,
+            ..Default::default()
+        };
+        let instance = InstanceContext::default();
+        let candidate = CandidateEstimate::new(&ctx, &worker, &instance);
+        match candidate_capacity_check(&ctx, &worker, &instance, &candidate) {
+            Some(CapacityCheck::PhaseOverlap(overlap)) => overlap,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn built_with_two_equally_long_phases(cores: u32, used_cores: u32) -> crate::estimate::Sample {
+        let build_ms = 620_000;
+        let phase = |avg_millicores| ResourceUsageSegment {
+            duration_ms: build_ms / 2,
+            avg_millicores,
+            peak_ram_mb: 100,
+        };
+        crate::estimate::Sample {
+            derivation: gradient_types::ids::DerivationId::now_v7(),
+            architecture: "x86_64-linux".into(),
+            pname: "lib".into(),
+            input_pnames: vec!["cc".into()],
+            cores: Some(cores),
+            peak_ram_mb: Some(100),
+            build_ms: Some(build_ms as f64),
+            reported_build_ms: Some(build_ms as f64),
+            cpu_time_ms: Some(build_ms * u64::from(used_cores)),
+            other_builds_on_worker: 0,
+            output_nar_bytes: None,
+            compressed_per_output_byte: None,
+            lower_bound: false,
+            created_at: chrono::DateTime::UNIX_EPOCH.naive_utc(),
+            traits: Default::default(),
+            usage_phases: vec![phase(900), phase(300)],
+        }
+    }
+
+    #[test]
+    fn usage_phases_fill_the_predicted_build_time_on_every_core_count() {
+        for (measured_cores, used_cores, worker_cores) in [
+            (2, 1, 2),
+            (2, 2, 2),
+            (2, 2, 8),
+            (2, 2, 128),
+            (8, 6, 2),
+            (128, 1, 128),
+            (128, 37, 128),
+            (128, 128, 128),
+            (128, 128, 8),
+        ] {
+            let built = built_with_two_equally_long_phases(measured_cores, used_cores);
+
+            let overlap = recorded_overlap_beside_a_phased_build(&built, worker_cores);
+
+            let second_phase = overlap
+                .candidate_steps
+                .iter()
+                .find(|step| step.cpu_millicores == 300)
+                .map(|step| step.at_ms as f64);
+            let usage_ms_per_build_ms =
+                second_phase.map(|at_ms| 2.0 * at_ms / overlap.duration_ms as f64);
+            assert!(
+                usage_ms_per_build_ms.is_some_and(|ratio| (ratio - 1.0).abs() < 0.01),
+                "{usage_ms_per_build_ms:?} for {used_cores} of {measured_cores} cores on {worker_cores}"
+            );
+        }
     }
 
     #[test]
