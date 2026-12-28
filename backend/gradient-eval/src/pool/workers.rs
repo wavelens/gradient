@@ -1398,6 +1398,75 @@ pub(super) mod tests {
         worker
     }
 
+    struct ImportsBuiltTogether {
+        pool: Arc<EvalPool>,
+        waiting: tokio::sync::Barrier,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::pool::EvalDependencies for ImportsBuiltTogether {
+        async fn build_imports(&self, _derived_paths: Vec<String>) -> Result<(), String> {
+            self.pool.workers.push_for_test(worker_importing_a_build());
+            self.waiting.wait().await;
+            Ok(())
+        }
+
+        async fn fetch_input(&self, _request: String) -> Result<String, String> {
+            Err("no inputs".into())
+        }
+
+        fn share_folder(&self, _folder: &Arc<PendingDerivationFolder>) {}
+    }
+
+    fn worker_importing_a_build() -> EvalWorker {
+        static CREATED: AtomicUsize = AtomicUsize::new(0);
+        let answers = [
+            EvalResponse::NeedsBuild {
+                derived_paths: vec!["/nix/store/aaaa-a.drv^out".into()],
+            },
+            EvalResponse::ListOk {
+                items: vec![],
+                deferred: vec![],
+                warnings: vec![],
+                errors: vec![],
+                stats: None,
+            },
+        ];
+        let tag = CREATED.fetch_add(1, Ordering::Relaxed);
+        let mut worker = replying_worker_sequence(&answers, &format!("import-{tag}"));
+        worker.state = Some(started_state());
+        worker
+    }
+
+    #[tokio::test]
+    async fn attributes_that_wait_for_imports_are_evaluated_beside_each_other() {
+        let pool = eval_pool(16, MemoryGuard::None);
+        for _ in 0..4 {
+            pool.workers.push_for_test(worker_importing_a_build());
+        }
+        let dependencies = ImportsBuiltTogether {
+            pool: Arc::clone(&pool),
+            waiting: tokio::sync::Barrier::new(8),
+        };
+        let eval_target = placeholder_repo_eval_target();
+        let wildcards = ["checks.*".to_owned()];
+        let listed = pool.list_given(
+            &eval_target,
+            (0..8)
+                .map(|i| crate::ipc::DiscoveryShard {
+                    pattern: format!("checks.a{i}"),
+                    only: None,
+                })
+                .collect(),
+            &wildcards,
+            None,
+            &dependencies,
+            &|_| {},
+        );
+        let listed = tokio::time::timeout(Duration::from_secs(20), listed).await;
+        listed.expect("8 imports at the same time").expect("list");
+    }
+
     #[tokio::test]
     async fn memory_used_by_other_evaluators_fails_no_attribute() {
         for (others, failed) in [(1, 0), (0, 1)] {

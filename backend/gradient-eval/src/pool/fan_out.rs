@@ -6,10 +6,11 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::task::Poll;
 use std::time::Duration;
 
+use async_trait::async_trait;
 use futures::stream::{FuturesUnordered, StreamExt};
 use tokio::time::{Instant, timeout};
 
@@ -17,6 +18,8 @@ use crate::ipc::{AttrError, DiscoveryShard, ResolvedItem};
 use crate::stats::{AttrCost, StatsDelta};
 use crate::wildcard_walk::{parse_pattern, segments_to_pattern};
 
+use super::dependencies::EvalDependencies;
+use super::derivation_folder::PendingDerivationFolder;
 use super::lock;
 use super::memory::cpu_time_of_pid;
 use super::transport::{EvalTimeout, Listing};
@@ -205,6 +208,7 @@ pub(super) struct EvaluationCallDurations {
     flake_load_pending: bool,
     evaluating: HashMap<u32, CallCpuTime>,
     last_call_end: Instant,
+    import_build_wait_starts: HashMap<u32, Instant>,
     startup_begins: HashMap<u32, Instant>,
     startup_durations: Vec<Duration>,
     warm_list_durations_per_attribute: Vec<Duration>,
@@ -218,6 +222,7 @@ impl EvaluationCallDurations {
             flake_load_pending,
             evaluating: HashMap::new(),
             last_call_end: Instant::now(),
+            import_build_wait_starts: HashMap::new(),
             startup_begins: HashMap::new(),
             startup_durations: Vec::new(),
             warm_list_durations_per_attribute: Vec::new(),
@@ -230,16 +235,25 @@ impl EvaluationCallDurations {
             .values()
             .any(|call| call.elapsed() >= LONG_ATTRIBUTE_EVALUATION);
         let estimate = self.waiting_evaluator_count(waiting_attributes).max(1);
-        self.required_evaluator_count = if long_evaluation {
+        let required = if long_evaluation {
             usize::MAX
         } else {
             estimate
         };
-        if long_evaluation && self.last_call_end.elapsed() >= LONG_ATTRIBUTE_EVALUATION {
-            self.evaluator_count = usize::MAX;
-        }
-        self.evaluator_count = self.evaluator_count.max(estimate);
-        self.evaluator_count
+        let no_call_ends = self.last_call_end.elapsed() >= LONG_ATTRIBUTE_EVALUATION;
+        self.evaluator_count =
+            self.evaluator_count
+                .max(if no_call_ends { required } else { estimate });
+        let importing = self.count_import_waiting_processes();
+        self.required_evaluator_count = required.saturating_add(importing);
+        self.evaluator_count.saturating_add(importing)
+    }
+
+    fn count_import_waiting_processes(&self) -> usize {
+        self.import_build_wait_starts
+            .values()
+            .filter(|start| start.elapsed() >= SHORTEST_EVALUATOR_START)
+            .count()
     }
 
     pub(super) fn take_flake_load_pending(&mut self) -> bool {
@@ -358,10 +372,39 @@ impl Drop for RunningListCall<'_> {
     fn drop(&mut self) {
         let mut calls = lock(self.call_durations);
         calls.evaluating.remove(&self.pid);
+        calls.import_build_wait_starts.remove(&self.pid);
         calls.last_call_end = Instant::now();
         if !self.finished {
             calls.startup_begins.remove(&self.pid);
         }
+    }
+}
+
+pub(super) struct EvalDependencyWaits<'a> {
+    pub(super) dependencies: &'a dyn EvalDependencies,
+    pub(super) call_durations: &'a Mutex<EvaluationCallDurations>,
+    pub(super) pid: u32,
+}
+
+#[async_trait]
+impl EvalDependencies for EvalDependencyWaits<'_> {
+    async fn build_imports(&self, derived_paths: Vec<String>) -> Result<(), String> {
+        lock(self.call_durations)
+            .import_build_wait_starts
+            .insert(self.pid, Instant::now());
+        let built = self.dependencies.build_imports(derived_paths).await;
+        lock(self.call_durations)
+            .import_build_wait_starts
+            .remove(&self.pid);
+        built
+    }
+
+    async fn fetch_input(&self, request: String) -> Result<String, String> {
+        self.dependencies.fetch_input(request).await
+    }
+
+    fn share_folder(&self, folder: &Arc<PendingDerivationFolder>) {
+        self.dependencies.share_folder(folder);
     }
 }
 
@@ -733,6 +776,88 @@ mod tests {
         .await
         .expect("no errors");
         assert_eq!(most.load(Ordering::Relaxed), 4);
+    }
+
+    struct SlowImports(Duration);
+
+    #[async_trait]
+    impl EvalDependencies for SlowImports {
+        async fn build_imports(&self, _derived_paths: Vec<String>) -> Result<(), String> {
+            tokio::time::sleep(self.0).await;
+            Ok(())
+        }
+
+        async fn fetch_input(&self, _request: String) -> Result<String, String> {
+            Err("no inputs".into())
+        }
+
+        fn share_folder(&self, _folder: &Arc<PendingDerivationFolder>) {}
+    }
+
+    async fn seconds_and_most_evaluators_for_imports(
+        attributes: usize,
+        import: Duration,
+    ) -> [u64; 2] {
+        let evaluators: Vec<_> = (0..16)
+            .map(|_| {
+                tokio::process::Command::new("cat")
+                    .stdin(std::process::Stdio::piped())
+                    .stdout(std::process::Stdio::piped())
+                    .kill_on_drop(true)
+                    .spawn()
+                    .unwrap()
+            })
+            .collect();
+        let idle = &Mutex::new(
+            evaluators
+                .iter()
+                .map(|e| e.id().unwrap())
+                .collect::<Vec<_>>(),
+        );
+        let calls = &Mutex::new(EvaluationCallDurations::new(0, false));
+        let most = &AtomicUsize::new(0);
+        let begin = Instant::now();
+        pooled_fan_out(
+            16,
+            vec![single_call(); attributes],
+            |waiting| lock(calls).choose_evaluator_count(waiting.len()),
+            |_, _| Some(0),
+            |call| async move {
+                let pid = lock(idle).pop().unwrap();
+                most.fetch_max(16 - lock(idle).len(), Ordering::Relaxed);
+                let _running = RunningListCall::start_list_call(calls, pid, true, false, &call);
+                let dependencies = EvalDependencyWaits {
+                    dependencies: &SlowImports(import),
+                    call_durations: calls,
+                    pid,
+                };
+                dependencies.build_imports(Vec::new()).await.unwrap();
+                lock(idle).push(pid);
+                Ok(Vec::new())
+            },
+        )
+        .await
+        .expect("no errors");
+        let most = u64::try_from(most.load(Ordering::Relaxed)).unwrap();
+        [begin.elapsed().as_secs(), most]
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn evaluators_waiting_for_imports_hold_back_no_others() {
+        let minute = Duration::from_secs(60);
+        assert_eq!(
+            seconds_and_most_evaluators_for_imports(16, minute).await,
+            [62, 16]
+        );
+        assert_eq!(
+            seconds_and_most_evaluators_for_imports(32, minute).await,
+            [122, 16]
+        );
+        let short = SHORTEST_EVALUATOR_START / 2;
+        assert_eq!(
+            seconds_and_most_evaluators_for_imports(16, short).await,
+            [1, 4]
+        );
     }
 
     #[tokio::test(start_paused = true)]

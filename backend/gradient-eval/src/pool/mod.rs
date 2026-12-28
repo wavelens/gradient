@@ -26,9 +26,9 @@ use crate::nix_eval::EvalMode;
 use crate::wildcard_walk::{parse_pattern, segments_to_pattern};
 
 use self::fan_out::{
-    DiscoveryCall, EvaluationCallDurations, INITIAL_EVALUATOR_COUNT, MAX_CRASH_ATTEMPTS,
-    RunningListCall, choose_next_call, count_attributes_at_first_wildcard, crashed_listing,
-    discovery_calls, entry_point_of, pooled_fan_out,
+    DiscoveryCall, EvalDependencyWaits, EvaluationCallDurations, INITIAL_EVALUATOR_COUNT,
+    MAX_CRASH_ATTEMPTS, RunningListCall, choose_next_call, count_attributes_at_first_wildcard,
+    crashed_listing, discovery_calls, entry_point_of, pooled_fan_out,
 };
 use self::transport::{EvalErrorResponse, Listing, MemoryGuardKillError, SpawnConfig};
 use self::workers::{EvalWorkerPool, PooledEvalWorker};
@@ -443,13 +443,18 @@ impl EvalPool {
                 !worker.has_evaluated_attribute(inputs.eval_target),
                 &call,
             );
+            let dependencies = EvalDependencyWaits {
+                dependencies: inputs.dependencies,
+                call_durations: &inputs.call_durations,
+                pid: worker.spawned_pid(),
+            };
             let listing = worker
                 .list(
                     inputs.eval_target.clone(),
                     call.wildcards,
                     call.only,
                     inputs.run_overrides.map(str::to_owned),
-                    inputs.dependencies,
+                    &dependencies,
                 )
                 .await?;
             running.finish_and_record_duration(&listing);
