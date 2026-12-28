@@ -18,8 +18,9 @@ use tokio::task::JoinSet;
 
 use crate::nar::{CompressedNarMeta, NarReader, finalize_nix32, nar_encoder};
 
-const MAX_WAITING_COMPRESSED_CHUNKS: usize = 32;
+const MIN_CHUNK_CHANNEL_CAPACITY: usize = 32;
 const MT_MIN_BYTES: u64 = 8 * 1024 * 1024;
+const SMALL_NAR_COMPRESSED_MAX_BYTES: usize = 9 * 1024 * 1024;
 const MIN_THREADS_PER_NAR: u32 = 2;
 const MAX_THREADS_PER_NAR: u32 = 4;
 const RAW_CHUNK_BYTES: usize = 1 << 20;
@@ -108,7 +109,8 @@ pub(crate) fn spawn_nar_packing(
     nar: UncompressedNarSource,
     nar_size: Option<u64>,
 ) -> NarCompression {
-    let (sender, chunks) = mpsc::channel(MAX_WAITING_COMPRESSED_CHUNKS);
+    let chunk_bytes = chunk_bytes.max(1);
+    let (sender, chunks) = mpsc::channel(compressed_chunk_capacity(chunk_bytes));
     let uncompressed_bytes_read = Arc::new(AtomicU64::new(0));
     let bytes_read = Arc::clone(&uncompressed_bytes_read);
     let semaphores = semaphores.clone();
@@ -128,6 +130,12 @@ pub(crate) fn spawn_nar_packing(
         uncompressed_bytes_read,
         packing,
     }
+}
+
+fn compressed_chunk_capacity(chunk_bytes: usize) -> usize {
+    SMALL_NAR_COMPRESSED_MAX_BYTES
+        .div_ceil(chunk_bytes)
+        .max(MIN_CHUNK_CHANNEL_CAPACITY)
 }
 
 async fn acquire_compression_threads(
@@ -190,7 +198,7 @@ impl CompressedChunkSender {
     fn new(sender: mpsc::Sender<Bytes>, chunk_bytes: usize) -> Self {
         Self {
             sender,
-            chunk_bytes: chunk_bytes.max(1),
+            chunk_bytes,
             pending_compressed_bytes: Vec::new(),
             hasher: Sha256::new(),
             size: 0,
@@ -271,7 +279,7 @@ mod tests {
 
     async fn until_the_channel_is_full(packing: &NarCompression) {
         tokio::time::timeout(Duration::from_secs(20), async {
-            while packing.chunks.len() < MAX_WAITING_COMPRESSED_CHUNKS {
+            while packing.chunks.capacity() > 0 {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         })
@@ -283,13 +291,18 @@ mod tests {
     #[tokio::test]
     async fn an_unsent_nar_keeps_only_a_fixed_number_of_chunks_in_memory() {
         const CHUNK: usize = 16 * 1024;
-        let raw = noise(7 * 1024 * 1024);
-        let packing = pack(&semaphores(1, 1), CHUNK, &raw);
+        let raw = noise(16 * 1024 * 1024);
+        let packing = spawn_nar_packing(
+            &semaphores(1, 1),
+            CHUNK,
+            UncompressedNarSource::Reader(Arc::new(raw.clone())),
+            Some(1),
+        );
 
         until_the_channel_is_full(&packing).await;
 
         let read = packing.uncompressed_bytes_read();
-        let limit = (MAX_WAITING_COMPRESSED_CHUNKS * CHUNK + 2 * RAW_CHUNK_BYTES) as u64;
+        let limit = (compressed_chunk_capacity(CHUNK) * CHUNK + 2 * RAW_CHUNK_BYTES) as u64;
         assert!(read <= limit, "{read} bytes read, limit {limit}");
         let (bytes, meta) = compressed(packing).await;
         assert_eq!(meta.nar_size, raw.len() as u64);
@@ -301,22 +314,37 @@ mod tests {
 
     #[tokio::test]
     async fn a_cancelled_upload_ends_its_compression_and_frees_the_slot() {
-        let semaphores = semaphores(1, 1);
-        let raw = noise(7 * 1024 * 1024);
-        let running = pack(&semaphores, 1024, &raw);
+        let semaphores = semaphores(1, 2);
+        let slot = semaphores.small_nar_compress_slots.acquire().await.unwrap();
+        let waiting = pack(&semaphores, 1024, &noise(1024));
+        let running = pack(&semaphores, 1024, &noise(32 * 1024 * 1024));
         until_the_channel_is_full(&running).await;
-        let waiting = pack(&semaphores, 1024, &raw);
-        assert_eq!(semaphores.small_nar_compress_slots.available_permits(), 0);
+        assert_eq!(semaphores.zstd_thread_limit.available_permits(), 0);
 
         drop(waiting);
         drop(running);
+        drop(slot);
 
-        let slot = tokio::time::timeout(
-            Duration::from_secs(10),
-            semaphores.small_nar_compress_slots.acquire(),
-        )
-        .await;
-        assert!(slot.is_ok(), "the slot comes back");
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let _slot = semaphores.small_nar_compress_slots.acquire().await.unwrap();
+            let _threads = semaphores.zstd_thread_limit.acquire_many(2).await.unwrap();
+        })
+        .await
+        .expect("the slot and the threads come back");
+    }
+
+    #[tokio::test]
+    async fn every_chunk_size_lets_a_granted_nar_finish_compression_and_free_the_slot() {
+        let raw = noise((8 << 20) - 1);
+        for chunk_bytes in [4 << 10, 64 << 10, 255 << 10, 512 << 10, 4 << 20] {
+            let semaphores = semaphores(1, 1);
+            let _waits_for_its_grant = pack(&semaphores, chunk_bytes, &raw);
+            let granted = compressed(pack(&semaphores, chunk_bytes, &raw));
+            let (_, meta) = tokio::time::timeout(Duration::from_secs(20), granted)
+                .await
+                .unwrap_or_else(|_| panic!("stalled with chunks of {chunk_bytes} bytes"));
+            assert_eq!(meta.nar_size, raw.len() as u64);
+        }
     }
 
     #[tokio::test]
