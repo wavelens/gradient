@@ -80,6 +80,7 @@ nav:
       - Update Flake Inputs: guides/flake-updates.md
       - Build a Repository Without flake.nix: guides/nix-channels.md
       - Publish and Read Nix Channels: guides/publish-read-channels.md
+      - Define Tasks in a Repository: guides/tasks-in-gradient-toml.md
       - Set Up Single Sign-On: guides/sso.md
       - Manage Gradient with Nix: guides/manage-with-nix.md
       - Connect an AI Assistant: guides/mcp.md

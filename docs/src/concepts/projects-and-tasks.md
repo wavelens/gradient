@@ -27,6 +27,7 @@ flowchart LR
 - **Cache Subscriptions**: Build outputs of a project go to every subscribed cache.
 - **Git Host Connections**: Connections to GitHub, Gitea / Forgejo, or GitLab receive events and report commit status. A project can use its own connections freely. Connections of the owner team and the instance require [repository grant](#repository-grants).
 - **Nix Channels**: Projects with **Enable Nix channels** list channels such as `nixpkgs` to search `<nixpkgs>`. Repositories without `flake.nix` build through a generated flake. See [Build a Repository Without flake.nix](../guides/nix-channels.md).
+- **Repositories**: Each listed repository can define tasks in its `gradient.toml`. See [Define Tasks in a Repository](../guides/tasks-in-gradient-toml.md).
 
 ## Task
 
