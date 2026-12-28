@@ -153,6 +153,11 @@ gradient account switch work
 | `gradient project channel add <NAME> <URL>` | - | Add a Nix channel. The name works in lookup paths like `<nixpkgs>`. The project needs Nix channels turned on. |
 | `gradient project channel update <NAME> <URL>` | - | Change the URL of a Nix channel. |
 | `gradient project channel remove <NAME>` | - | Remove a Nix channel. Channels from the declarative state stay. |
+| `gradient project task-repository list` | - | List the repositories, their tasks and the result of the last sync. |
+| `gradient project task-repository add <REPOSITORY>` | `--git-host-connection <GIT_HOST_CONNECTION>` | Add a repository and create tasks from its `gradient.toml`. Without a flag, the server can select the only matching connection to the Git host. |
+| `gradient project task-repository update <REPOSITORY>` | `--git-host-connection <GIT_HOST_CONNECTION>`, `--no-git-host-connection` | Change the connection to the Git host for a repository and its tasks. |
+| `gradient project task-repository sync <REPOSITORY>` | - | Read `gradient.toml` from the default branch and update the tasks. |
+| `gradient project task-repository remove <REPOSITORY>` | - | Remove a repository from the project. Its tasks stay and become editable. |
 | `gradient project show-sops-recipient` | - | Print the SOPS recipient to encrypt the repository's sops files for |
 | `gradient project make-public` | `--yes` | Allow users to view selected projects without login. |
 | `gradient project make-project-private` | - | Restrict selected projects to their members |

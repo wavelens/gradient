@@ -2,13 +2,15 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use crate::api::{
-    AddMemberRequest, AddNixChannelRequest, CacheSubscriptionItem, CreateProjectResponse,
-    CreateProjectSshKeyRequest, GrantProjectRequest, MakeProjectRequest, MemberItem, Paginated,
-    PatchProjectGrantRequest, PatchProjectNixChannelRequest, PatchProjectRequest,
-    PendingInvitationItem, PersonWithAccessToProjectOrCache, ProjectNixChannelSummary,
-    ProjectReadinessResponse, ProjectResponse, ProjectSecretSummary, ProjectSshKey, ProjectSummary,
-    PutProjectSecretRequest, RemoveMemberRequest, RevokeInvitationRequest, SopsRecipientResponse,
-    SubscribeCacheRequest, TeamGrantEntry,
+    AddMemberRequest, AddNixChannelRequest, AddRepositoryRequest, CacheSubscriptionItem,
+    CreateProjectResponse, CreateProjectSshKeyRequest, GrantProjectRequest, MakeProjectRequest,
+    MemberItem, Paginated, PatchProjectGrantRequest, PatchProjectNixChannelRequest,
+    PatchProjectRepositoryGitHostRequest, PatchProjectRequest, PendingInvitationItem,
+    PersonWithAccessToProjectOrCache, ProjectNixChannelSummary, ProjectReadinessResponse,
+    ProjectResponse, ProjectSecretSummary, ProjectSshKey, ProjectSummary,
+    ProjectTaskRepositorySummary, PutProjectSecretRequest, RemoveMemberRequest,
+    RevokeInvitationRequest, SopsRecipientResponse, SubscribeCacheRequest, SyncOutcome,
+    TeamGrantEntry,
 };
 use crate::{Client, ConnectorError, http};
 use reqwest::Method;
@@ -274,6 +276,68 @@ impl ProjectsApi<'_> {
         let req = self
             .0
             .request(Method::DELETE, &["projects", project, "nix-channels", name])?;
+        http::decode(req.send().await?).await
+    }
+
+    pub async fn list_project_task_repositories(
+        &self,
+        project: &str,
+    ) -> Result<Vec<ProjectTaskRepositorySummary>, ConnectorError> {
+        let req = self
+            .0
+            .request(Method::GET, &["projects", project, "task-repositories"])?;
+        http::decode(req.send().await?).await
+    }
+
+    pub async fn add_project_git_repository(
+        &self,
+        project: &str,
+        body: AddRepositoryRequest,
+    ) -> Result<ProjectTaskRepositorySummary, ConnectorError> {
+        let req = self
+            .0
+            .request(Method::POST, &["projects", project, "task-repositories"])?
+            .json(&body);
+        http::decode(req.send().await?).await
+    }
+
+    pub async fn set_git_repo_host_connection(
+        &self,
+        project: &str,
+        repository: &str,
+        body: PatchProjectRepositoryGitHostRequest,
+    ) -> Result<ProjectTaskRepositorySummary, ConnectorError> {
+        let req = self
+            .0
+            .request(
+                Method::PATCH,
+                &["projects", project, "task-repositories", repository],
+            )?
+            .json(&body);
+        http::decode(req.send().await?).await
+    }
+
+    pub async fn delete_project_git_repo(
+        &self,
+        project: &str,
+        repository: &str,
+    ) -> Result<bool, ConnectorError> {
+        let req = self.0.request(
+            Method::DELETE,
+            &["projects", project, "task-repositories", repository],
+        )?;
+        http::decode(req.send().await?).await
+    }
+
+    pub async fn sync_tasks(
+        &self,
+        project: &str,
+        repository: &str,
+    ) -> Result<SyncOutcome, ConnectorError> {
+        let req = self.0.request(
+            Method::POST,
+            &["projects", project, "task-repositories", repository, "sync"],
+        )?;
         http::decode(req.send().await?).await
     }
 

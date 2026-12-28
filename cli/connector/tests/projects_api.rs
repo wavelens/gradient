@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use connector::Client;
+use connector::api::{AddRepositoryRequest, PatchProjectRepositoryGitHostRequest};
 use serde_json::json;
 use wiremock::matchers::{body_json, header, method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -187,4 +188,102 @@ async fn get_readiness_decodes_team_without_workers_and_pending_cache_subscripti
         "ops"
     );
     assert_eq!(readiness.cache.subscriptions[0].approvers, ["admin"]);
+}
+
+fn task_repository(connection: serde_json::Value) -> serde_json::Value {
+    json!({
+        "id": "00000000-0000-0000-0000-000000000003", "repository": "https://github.com/acme/web",
+        "git_host_connection": connection, "sync_on_push": true, "managed": false,
+        "created_by": "alice", "created_at": "2024-01-01T00:00:00",
+        "last_applied_commit_hash": null, "gradient_sync_finished_at": null,
+        "last_sync_failed": true, "last_sync_error": "No gradient.toml",
+        "last_failed_commit_hash": null,
+        "tasks": [{ "name": "web-main", "display_name": "Main", "active": true }]
+    })
+}
+
+#[tokio::test]
+async fn task_repository_add_sends_only_the_url_without_a_connection() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/v1/projects/p/task-repositories"))
+        .and(body_json(
+            json!({ "repository": "https://github.com/acme/web" }),
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(ok(task_repository(json!(null)))))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let client = Client::builder()
+        .base_url(server.uri())
+        .token("t")
+        .build()
+        .unwrap();
+    let added = client
+        .projects()
+        .add_project_git_repository(
+            "p",
+            AddRepositoryRequest {
+                repository: "https://github.com/acme/web".into(),
+                git_host_connection: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(added.last_sync_error.as_deref(), Some("No gradient.toml"));
+    assert_eq!(added.tasks[0].name, "web-main");
+}
+
+#[tokio::test]
+async fn task_repository_update_sends_null_to_remove_the_connection() {
+    let server = MockServer::start().await;
+    Mock::given(method("PATCH"))
+        .and(path("/api/v1/projects/p/task-repositories/web"))
+        .and(body_json(json!({ "git_host_connection": null })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(ok(task_repository(json!(null)))))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let client = Client::builder()
+        .base_url(server.uri())
+        .token("t")
+        .build()
+        .unwrap();
+    let updated = client
+        .projects()
+        .set_git_repo_host_connection(
+            "p",
+            "web",
+            PatchProjectRepositoryGitHostRequest {
+                git_host_connection: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(updated.git_host_connection, None);
+}
+
+#[tokio::test]
+async fn task_repository_sync_returns_the_changed_tasks() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/v1/projects/p/task-repositories/web/sync"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(ok(json!({
+            "commit_hash": "abc", "created_tasks": ["web-main"],
+            "updated_tasks": [], "deactivated_tasks": ["web-old"]
+        }))))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let client = Client::builder()
+        .base_url(server.uri())
+        .token("t")
+        .build()
+        .unwrap();
+    let outcome = client.projects().sync_tasks("p", "web").await.unwrap();
+    assert_eq!(outcome.created_tasks, ["web-main"]);
+    assert_eq!(outcome.deactivated_tasks, ["web-old"]);
 }
