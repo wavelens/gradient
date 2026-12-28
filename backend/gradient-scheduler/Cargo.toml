@@ -49,6 +49,7 @@ tracing    = { workspace = true }
 uuid       = { workspace = true }
 
 [dev-dependencies]
+axum = { workspace = true, features = ["http1", "tokio"] }
 git2 = { workspace = true }
 tempfile    = { workspace = true }
 gradient-fixtures = { workspace = true }
@@ -57,5 +58,5 @@ gradient-migration = { workspace = true }
 gradient-storage = { workspace = true, features = ["testing"] }
 gradient-test-support = { workspace = true }
 proptest    = { workspace = true }
-tokio       = { workspace = true, features = ["macros", "sync", "time", "rt-multi-thread", "test-util"] }
+tokio       = { workspace = true, features = ["macros", "net", "sync", "time", "rt-multi-thread", "test-util"] }
 wiremock    = { workspace = true }

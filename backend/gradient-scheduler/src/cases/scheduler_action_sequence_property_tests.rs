@@ -439,6 +439,7 @@ async fn run_liveness_check(
         }
         case.requeue_transient_retries().await;
         answer_upstream_probe_for_each_created_build_waiting_for_probe(case, keys.len()).await;
+        case.refresh_waiting_state().await;
         case.admit_startable_moves().await;
         if let Some(handed) = case.request_job(worker, JobKind::Build).await {
             let held = assignment_of(keys, worker, handed.job_id(), handed.assignment_id());
@@ -712,6 +713,45 @@ fn replay_saved_failing_six_derivation_action_list_ending_with_admin_abort_after
             WorkerAsksSchedulerForBuildJob { worker: 2 },
             WorkerAsksSchedulerForBuildJob { worker: 1 },
             WorkerAsksSchedulerForBuildJob { worker: 0 },
+        ],
+    };
+    if let Err(failure) = runtime.block_on(
+        run_generated_input_catch_panic_and_delete_test_database(input),
+    ) {
+        panic!("{failure}");
+    }
+}
+
+#[test]
+fn replay_shrunk_actions_with_admin_abort_retry_finish_waiting_evaluation() {
+    use GeneratedSchedulerAction::*;
+    use InitialDerivationState::*;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("The tokio runtime can start.");
+    let input = GeneratedDerivationDependencyAndActionTestInput {
+        derivation_dependency_indices: vec![vec![]; 3],
+        runtime_output_reference_derivation_dependency_indices: vec![vec![1], vec![2], vec![]],
+        generated_starting_states_by_derivation_index: vec![DerivationNotBuiltAndAlreadyProbed; 3],
+        actions_to_run: vec![
+            WorkerAtSlotConnectsWithOneOrTwoBuildSlots {
+                worker: 2,
+                slots: 1,
+            },
+            WorkerAsksSchedulerForBuildJob { worker: 2 },
+            AdminAbortsBuildOfOneDerivation { derivation: 2 },
+            UploadOutputAndReportBuildCompleted { assignment: 1 },
+            AdminAbortsBuildOfOneDerivation { derivation: 0 },
+            AdminAbortsBuildOfOneDerivation { derivation: 2 },
+            AdminRetriesDerivationBuild { derivation: 3 },
+            WorkerAsksSchedulerForBuildJob { worker: 1 },
+            RequeueTransientlyFailedBuilds,
+            WorkerAsksSchedulerForBuildJob { worker: 1 },
+            WorkerReportsBuildStarted { assignment: 3 },
+            RequeueTransientlyFailedBuilds,
+            WorkerReportsBuildStarted { assignment: 1 },
+            WorkerReportsBuildStarted { assignment: 7 },
         ],
     };
     if let Err(failure) = runtime.block_on(

@@ -1035,20 +1035,35 @@ async fn p19_a_deep_all_miss_chain_is_asked_about_every_level_in_one_pass() {
 #[tokio::test]
 async fn p20_a_hit_near_the_top_stops_lookups_below_it_beyond_the_window() {
     let e1 = EvaluationId::now_v7();
-    let u1 = UpstreamServer::start().await;
+    let mut u1 = UpstreamServer::start().await;
     let (chain, levels, outputs) = build_derivation_chain(e1, 3000);
     u1.hit(&outputs[0], "l0", &[]).await;
-    for output in &outputs[1..8] {
-        u1.late_miss(output).await;
-    }
+    let misses = u1.hold_misses().await;
     let case = SchedulerCase::start(chain.into_cache(CacheId::now_v7()).http_upstream(
         &u1,
         CacheSubscriptionMode::ReadWrite,
         true,
     ))
     .await;
+    let top_build = case.db.id_of(&levels[0]).await;
+    let requested = [levels[0].as_str()];
 
-    case.probe_pass_requesting(&[&levels[0]]).await;
+    let release_misses_after_the_hit = async {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !case.sb(&levels[0]).await.cache_available
+                || case.probe.is_unprobed(top_build).await
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("The probe pass records the hit while the misses stay pending.");
+        misses.close();
+    };
+    tokio::join!(
+        case.probe_pass_requesting(&requested),
+        release_misses_after_the_hit
+    );
     assert!(
         case.sb(&levels[0]).await.cache_available,
         "after 1: sb(L0).cache_available"

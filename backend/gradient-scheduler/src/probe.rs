@@ -875,6 +875,10 @@ async fn load_project_ids_for_evaluations(
 
 #[cfg(test)]
 impl UpstreamProbe {
+    pub(crate) async fn is_unprobed(&self, build: DerivationId) -> bool {
+        self.unprobed_build_ids.lock().await.contains(&build)
+    }
+
     pub(crate) async fn round(&self, shared_builds: Vec<DerivationId>) -> Result<()> {
         let roots = wanted_uncached(&self.db, &shared_builds).await?;
         self.probe_chunk(&roots).await.map(|_| ())

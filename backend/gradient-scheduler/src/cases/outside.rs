@@ -4,15 +4,21 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-use std::sync::Mutex;
+use std::future::IntoFuture;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use axum::Router;
+use axum::extract::State;
+use axum::http::{StatusCode, Uri};
 use gradient_entity::cache;
 use gradient_entity::ids::CacheUpstreamId;
 use gradient_test_support::git_daemon_and_fork_repository_fixtures::{
     GitDaemonProcessGuard, start_git_daemon_on_free_loopback_port_serving_base_directory,
 };
 use tempfile::{NamedTempFile, TempDir};
+use tokio::net::TcpListener;
+use tokio::sync::Semaphore;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -129,10 +135,26 @@ pub(crate) struct CacheRequestCounts {
 pub(crate) struct UpstreamServer {
     id: CacheUpstreamId,
     server: MockServer,
+    url: String,
     secret: NamedTempFile,
     signer: cache::Model,
     stranger: cache::Model,
     pub public_key: String,
+}
+
+async fn forward_and_wait_on_lookup_miss(
+    State((upstream, misses)): State<(String, Arc<Semaphore>)>,
+    uri: Uri,
+) -> Result<(StatusCode, String), StatusCode> {
+    let response = reqwest::get(format!("{upstream}{uri}"))
+        .await
+        .map_err(|_| StatusCode::BAD_GATEWAY)?;
+    let status = response.status();
+    let body = response.text().await.map_err(|_| StatusCode::BAD_GATEWAY)?;
+    if status == StatusCode::NOT_FOUND && uri.path().ends_with(".narinfo") {
+        let _ = misses.acquire().await;
+    }
+    Ok((status, body))
 }
 
 impl UpstreamServer {
@@ -143,9 +165,11 @@ impl UpstreamServer {
         let public_key =
             gradient_sources::format_cache_public_key(&path, signer.clone(), SIGNING_HOST.into())
                 .expect("the public key of the upstream");
+        let server = MockServer::start().await;
         Self {
             id: CacheUpstreamId::now_v7(),
-            server: MockServer::start().await,
+            url: server.uri(),
+            server,
             secret,
             signer,
             stranger,
@@ -158,7 +182,7 @@ impl UpstreamServer {
     }
 
     pub fn url(&self) -> String {
-        self.server.uri()
+        self.url.clone()
     }
 
     pub async fn hit(&self, hash: &str, package: &str, references: &[(&str, &str)]) {
@@ -192,12 +216,19 @@ impl UpstreamServer {
             .await;
     }
 
-    pub async fn late_miss(&self, hash: &str) {
-        self.answer(
-            hash,
-            ResponseTemplate::new(404).set_delay(Duration::from_millis(500)),
-        )
-        .await;
+    pub async fn hold_misses(&mut self) -> Arc<Semaphore> {
+        let misses = Arc::new(Semaphore::new(0));
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("The forwarder can bind a loopback port.");
+        let address = listener.local_addr().expect("the forwarder has an address");
+        let forwarder = Router::new()
+            .fallback(forward_and_wait_on_lookup_miss)
+            .with_state((self.server.uri(), Arc::clone(&misses)));
+        #[expect(clippy::disallowed_methods, reason = "ends with the test runtime")]
+        tokio::spawn(axum::serve(listener, forwarder).into_future());
+        self.url = format!("http://{address}");
+        misses
     }
 
     pub async fn serve_cache_info(&self, body: &str) {

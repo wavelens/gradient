@@ -981,16 +981,30 @@ mod tests {
     }
 
     #[test]
-    fn ten_thousand_step_chain_finishes_under_100_ms() {
-        let chain: Vec<DerivationId> = (0..10_000).map(|_| DerivationId::now_v7()).collect();
-        let own_secs = chain.iter().map(|d| (*d, 1.0)).collect();
-        let edges: Vec<_> = chain.windows(2).map(|w| (w[1], w[0])).collect();
+    fn longest_chain_time_is_linear() {
+        let fastest_run = |count: usize| {
+            let chain: Vec<DerivationId> = (0..count).map(|_| DerivationId::now_v7()).collect();
+            let own_secs = chain.iter().map(|d| (*d, 1.0)).collect();
+            let edges: Vec<_> = chain.windows(2).map(|w| (w[1], w[0])).collect();
+            (0..3)
+                .map(|_| {
+                    let started = std::time::Instant::now();
+                    let secs = critical_path_seconds(&own_secs, &edges);
+                    let elapsed = started.elapsed();
+                    assert_eq!(secs[&chain[0]], count as f64);
+                    assert_eq!(secs[&chain[count - 1]], 1.0);
+                    elapsed
+                })
+                .min()
+                .expect("3 chain runs")
+        };
 
-        let started = std::time::Instant::now();
-        let secs = critical_path_seconds(&own_secs, &edges);
+        let small = fastest_run(10_000);
+        let large = fastest_run(100_000);
 
-        assert!(started.elapsed() < std::time::Duration::from_millis(100));
-        assert_eq!(secs[&chain[0]], 10_000.0);
-        assert_eq!(secs[&chain[9_999]], 1.0);
+        assert!(
+            large.as_secs_f64() <= small.as_secs_f64() * 20.0,
+            "{small:?} vs {large:?}"
+        );
     }
 }
