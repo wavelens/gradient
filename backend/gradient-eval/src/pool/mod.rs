@@ -23,11 +23,12 @@ use tracing::warn;
 
 use crate::ipc::{AttrError, DiscoveryShard, FlakeEvalTarget, ResolvedItem};
 use crate::nix_eval::EvalMode;
+use crate::wildcard_walk::{parse_pattern, segments_to_pattern};
 
 use self::fan_out::{
     DiscoveryCall, EvaluationCallDurations, INITIAL_EVALUATOR_COUNT, MAX_CRASH_ATTEMPTS,
-    RunningListCall, count_pattern_matches, crashed_listing, discovery_calls, entry_point_of,
-    member_attr, pooled_fan_out,
+    RunningListCall, choose_next_call, count_attributes_at_first_wildcard, crashed_listing,
+    discovery_calls, entry_point_of, pooled_fan_out,
 };
 use self::transport::{EvalErrorResponse, Listing, MemoryGuardKillError, SpawnConfig};
 use self::workers::{EvalWorkerPool, PooledEvalWorker};
@@ -147,6 +148,7 @@ impl EvalPool {
             .map(|attr| DiscoveryCall {
                 wildcards: vec![attr],
                 only: None,
+                names_reused: false,
             })
             .collect();
         let mut discovery = self
@@ -312,12 +314,10 @@ impl EvalPool {
                 self.workers.max(),
                 calls,
                 evaluator_count,
-                |waiting| {
+                |waiting, running| {
                     let loaded = self.workers.idle_loaded_pattern_attrs(eval_target);
-                    waiting
-                        .iter()
-                        .position(|call| call.only.is_some() && loaded.contains(call.pattern()))
-                        .unwrap_or_default()
+                    let required = lock(&inputs.call_durations).required_evaluator_count;
+                    choose_next_call(waiting, &loaded, running < required)
                 },
                 |call| async move {
                     let (listing, call_stats) = self.list_shard(inputs, call).await?;
@@ -330,8 +330,13 @@ impl EvalPool {
                     let next_calls = local
                         .into_iter()
                         .flat_map(|shard| {
-                            let min_names = count_pattern_matches(&listing.items, &shard.pattern);
+                            let min_names =
+                                count_attributes_at_first_wildcard(&listing.items, &shard.pattern);
                             discovery_calls(vec![shard], excludes, self.workers.max(), min_names)
+                        })
+                        .map(|call| DiscoveryCall {
+                            names_reused: !crashed,
+                            ..call
                         })
                         .collect();
                     let fresh: Vec<ResolvedItem> = {
@@ -419,19 +424,23 @@ impl EvalPool {
         let started = Instant::now();
         let listed = async {
             if load_flake_first {
-                let siblings = member_attr(&pattern, "*");
+                let mut siblings = parse_pattern(&pattern).1;
+                if let Some(last) = siblings.last_mut() {
+                    *last = "*".to_string();
+                }
                 worker
                     .plan(
                         inputs.eval_target.clone(),
-                        vec![siblings],
+                        vec![segments_to_pattern(&siblings)],
                         inputs.dependencies,
                     )
                     .await?;
             }
             let running = RunningListCall::start_list_call(
                 &inputs.call_durations,
+                worker.spawned_pid(),
                 worker.is_flake_loaded(inputs.eval_target),
-                (!worker.has_evaluated_attribute(inputs.eval_target)).then(|| worker.spawned_pid()),
+                !worker.has_evaluated_attribute(inputs.eval_target),
                 &call,
             );
             let listing = worker
