@@ -8,6 +8,7 @@ use std::io::Read as _;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
+use bytes::{Bytes, BytesMut};
 use gradient_sources::StoreDaemonError;
 use gradient_wire::messages::CachedPath;
 use gradient_wire::nar_content_address::ContentAddressHasher;
@@ -15,7 +16,9 @@ use harmonia_protocol::valid_path_info::ValidPathInfo;
 use harmonia_store_content_address::{ContentAddress, ContentAddressMethodAlgorithm};
 use harmonia_store_path::StorePath;
 use sha2::{Digest as _, Sha256};
-use tracing::{debug, warn};
+use tokio::sync::mpsc;
+use tokio_util::io::StreamReader;
+use tracing::debug;
 
 use crate::nix::store::LocalNixStore;
 use crate::proto::compression::build_unkeyed_path_info;
@@ -67,18 +70,36 @@ impl<'a> NarImporter<'a> {
                 .as_ref()
                 .map(|url| url.as_full_url_with_access_credential_query().to_owned()),
         ));
-        self.verify_and_import(&nar).await?;
-        debug!(%self.store_path, bytes = compressed_len, "imported NAR into local store");
-        Ok(())
-    }
-
-    async fn verify_and_import(&self, nar: &Arc<FetchedNar>) -> Result<()> {
         let claimed_nar_hash = self.meta.nar_hash.as_deref().with_context(|| {
             format!(
                 "cache response for {} has no NAR hash, so there's no way to check the NAR before import",
                 self.store_path
             )
         })?;
+        let nar_size = match self.meta.nar_size {
+            Some(size) => size,
+            None => {
+                self.verify_archive_and_get_uncompressed_size(&nar, claimed_nar_hash)
+                    .await?
+            }
+        };
+        if let Err(failed) = self
+            .import_and_verify(&nar, nar_size, claimed_nar_hash)
+            .await
+        {
+            self.verify_archive_and_get_uncompressed_size(&nar, claimed_nar_hash)
+                .await?;
+            return Err(failed);
+        }
+        debug!(%self.store_path, bytes = compressed_len, "imported NAR into local store");
+        Ok(())
+    }
+
+    async fn verify_archive_and_get_uncompressed_size(
+        &self,
+        nar: &Arc<FetchedNar>,
+        claimed_nar_hash: &str,
+    ) -> Result<u64> {
         let store_path = self.store_path.to_owned();
         let digesting = Arc::clone(nar);
         let digest = tokio::task::spawn_blocking(move || {
@@ -102,34 +123,40 @@ impl<'a> NarImporter<'a> {
             self.meta.nar_size,
             claimed_nar_hash,
         )?;
-        let valid_info = self.build_path_info(self.meta, digest.size)?;
+        Ok(digest.size)
+    }
 
-        let (reader, writer) = tokio::io::duplex(PIPE_BYTES);
+    async fn import_and_verify(
+        &self,
+        nar: &Arc<FetchedNar>,
+        nar_size: u64,
+        claimed_nar_hash: &str,
+    ) -> Result<()> {
+        let valid_info = self.build_path_info(self.meta, nar_size)?;
+        let (chunk_sender, mut chunks) = mpsc::channel(DECOMPRESSED_CHUNK_QUEUE_CAPACITY);
         let source = Arc::clone(nar);
-        let decompressing = tokio::task::spawn_blocking(move || {
-            let mut bridge = tokio_util::io::SyncIoBridge::new(writer);
-            std::io::copy(&mut source.decoder()?, &mut bridge).context("stream verified NAR")?;
-            Ok::<_, anyhow::Error>(())
+        let store_path = self.store_path.to_owned();
+        let claimed_nar_hash = claimed_nar_hash.to_owned();
+        let hashing = tokio::task::spawn_blocking(move || {
+            source.decompress_and_hash_nar(&store_path, nar_size, &claimed_nar_hash, &chunk_sender)
         });
         let imported = self
             .store
-            .import_nar(&valid_info, tokio::io::BufReader::new(reader))
+            .import_nar(
+                &valid_info,
+                StreamReader::new(futures::stream::poll_fn(move |cx| chunks.poll_recv(cx))),
+            )
             .await;
-        let decompressed = decompressing.await.context("decompress task panicked")?;
-
-        if let (Err(_), Err(e)) = (&imported, &decompressed) {
-            warn!(%self.store_path, error = format!("{e:#}"), "NAR stream ended with the import");
-        }
-        imported.and(decompressed)
+        let hashed = hashing.await.context("decompress task panicked")?;
+        imported.and(hashed)
     }
 }
 
-const PIPE_BYTES: usize = 1 << 20;
 const READ_BYTES: usize = 1 << 16;
+const DECOMPRESSED_CHUNK_QUEUE_CAPACITY: usize = 16;
 
-/// A fetched NAR is decompressed once per reader from its compressed form: to verify it, then
-/// into the daemon or an upload. Decompressing it into memory held every NAR of every running job
-/// in RAM at once.
+/// Fetched NARs stay compressed. Each read decompresses them chunk by chunk. The decompressed NARs
+/// of all running jobs together don't fit in RAM.
 pub(crate) struct FetchedNar {
     compressed: NarPayload,
     url: Option<String>,
@@ -155,6 +182,51 @@ impl FetchedNar {
 
     fn digest(&self) -> Result<NarDigest> {
         NarDigest::of(self.decoder()?).context("read compressed NAR")
+    }
+
+    /// The importer can send the final chunk after the total size and hash of the NAR match and
+    /// not before. The Nix daemon therefore can never receive a complete NAR different from the
+    /// claimed one.
+    fn decompress_and_hash_nar(
+        &self,
+        store_path: &str,
+        nar_size: u64,
+        claimed_nar_hash: &str,
+        chunks: &mpsc::Sender<std::io::Result<Bytes>>,
+    ) -> Result<()> {
+        let mut hasher = Sha256::new();
+        let mut size = 0;
+        let mut unsent = Bytes::new();
+        let read = self.decoder().and_then(|mut nar| {
+            loop {
+                let mut chunk = BytesMut::zeroed(READ_BYTES);
+                let len = match nar.read(&mut chunk) {
+                    Ok(len) => len,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(e).context("read compressed NAR"),
+                };
+                size += len as u64;
+                if len == 0 || size > nar_size {
+                    break;
+                }
+                chunk.truncate(len);
+                hasher.update(&chunk);
+                let previous = std::mem::replace(&mut unsent, chunk.freeze());
+                if !previous.is_empty() {
+                    chunks.blocking_send(Ok(previous))?;
+                }
+            }
+            let digest = NarDigest {
+                size,
+                sha256: hasher.finalize().into(),
+            };
+            verify_nar(store_path, &digest, Some(nar_size), claimed_nar_hash)
+        });
+        chunks.blocking_send(match &read {
+            Ok(()) => Ok(unsent),
+            Err(e) => Err(std::io::Error::other(format!("{e:#}"))),
+        })?;
+        read
     }
 }
 
