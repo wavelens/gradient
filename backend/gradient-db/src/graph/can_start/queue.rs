@@ -211,4 +211,73 @@ mod tests {
             (BuildStatus::Queued, BuildStatus::Created)
         );
     }
+
+    #[tokio::test]
+    async fn promote_queues_only_ready_builds_of_evaluation() {
+        let path = |c: &str| format!("/nix/store/{}-queue.drv", c.repeat(32));
+        let [ready, waiting, ready_below, unnamed_below] = ["1", "2", "3", "4"];
+        let [substitutable, unprobed, other_ready] = ["5", "6", "7"];
+        let evaluation = EvaluationId::now_v7();
+        let startable = |shape: gradient_fixtures::shape::Shape, key: &str| {
+            shape
+                .derivation(&path(key))
+                .inputs_recorded()
+                .probed()
+                .drv_cached()
+        };
+        let shape = gradient_fixtures::shape::shape().evaluation(evaluation);
+        let shape = startable(shape, ready).job();
+        let shape = startable(shape, waiting)
+            .job()
+            .depends_on(&path(ready))
+            .depends_on(&path(ready_below))
+            .depends_on(&path(unnamed_below));
+        let shape = startable(shape, unnamed_below)
+            .derivation(&path(substitutable))
+            .output(&substitutable.repeat(32))
+            .cache_available()
+            .job()
+            .derivation(&path(unprobed))
+            .inputs_recorded()
+            .drv_cached()
+            .job()
+            .evaluation(EvaluationId::now_v7());
+        let shape = startable(shape, ready_below).job();
+        let db = startable(shape, other_ready).job().into_database().await;
+        db.execute(&format!(
+            "UPDATE derivation_build SET wanted = true, \
+                 blocking_deps = CASE WHEN derivation = '{}' THEN 3 ELSE 0 END",
+            db.id_of(&path(waiting)).await
+        ))
+        .await;
+
+        let changes = promote_closure(&db.connection(), evaluation).await.unwrap();
+        let mut statuses = Vec::new();
+        for key in [
+            ready,
+            waiting,
+            ready_below,
+            unnamed_below,
+            substitutable,
+            unprobed,
+            other_ready,
+        ] {
+            statuses.push(db.shared_build(&path(key)).await.status);
+        }
+        db.finish().await;
+
+        assert_eq!(changes.len(), 3);
+        assert_eq!(
+            statuses,
+            [
+                BuildStatus::Queued,
+                BuildStatus::Created,
+                BuildStatus::Queued,
+                BuildStatus::Created,
+                BuildStatus::Queued,
+                BuildStatus::Created,
+                BuildStatus::Created,
+            ]
+        );
+    }
 }

@@ -559,4 +559,92 @@ mod tests {
             ]
         );
     }
+
+    #[tokio::test]
+    async fn requeue_failed_evaluation_resets_dependency_failed_builds_keeps_above_aborted_and_other_evaluations()
+     {
+        let path = |c: &str| format!("/nix/store/{}-closure.drv", c.repeat(32));
+        let [failed, above_failed, unnamed_timed_out] = ["1", "2", "3"];
+        let [aborted, above_aborted, completed, other_failed] = ["4", "5", "6", "7"];
+        let evaluation = gradient_types::EvaluationId::now_v7();
+        let db = gradient_fixtures::shape::shape()
+            .evaluation(evaluation)
+            .derivation(&path(failed))
+            .inputs_recorded()
+            .job()
+            .build_status(BuildStatus::FailedPermanent)
+            .derivation(&path(above_failed))
+            .inputs_recorded()
+            .job()
+            .depends_on(&path(failed))
+            .depends_on(&path(unnamed_timed_out))
+            .build_status(BuildStatus::DependencyFailed)
+            .derivation(&path(unnamed_timed_out))
+            .inputs_recorded()
+            .build_status(BuildStatus::FailedTimeout)
+            .derivation(&path(aborted))
+            .inputs_recorded()
+            .job()
+            .build_status(BuildStatus::Aborted)
+            .derivation(&path(above_aborted))
+            .inputs_recorded()
+            .job()
+            .depends_on(&path(aborted))
+            .build_status(BuildStatus::DependencyFailed)
+            .derivation(&path(completed))
+            .inputs_recorded()
+            .job()
+            .build_status(BuildStatus::Completed)
+            .evaluation(gradient_types::EvaluationId::now_v7())
+            .derivation(&path(other_failed))
+            .inputs_recorded()
+            .job()
+            .build_status(BuildStatus::FailedPermanent)
+            .into_database()
+            .await;
+        db.execute(&format!(
+            "UPDATE build_job SET aborted = true WHERE derivation = '{}'; \
+             UPDATE task SET retry_failed_builds = false",
+            db.id_of(&path(aborted)).await
+        ))
+        .await;
+        let scope = RepairScope::Eval(evaluation);
+
+        let without_retry = requeue_failed_closure(&db.connection(), &scope, 3)
+            .await
+            .unwrap();
+        db.execute("UPDATE task SET retry_failed_builds = true")
+            .await;
+        let changes = requeue_failed_closure(&db.connection(), &scope, 3)
+            .await
+            .unwrap();
+        let mut statuses = Vec::new();
+        for key in [
+            failed,
+            above_failed,
+            unnamed_timed_out,
+            aborted,
+            above_aborted,
+            completed,
+            other_failed,
+        ] {
+            statuses.push(db.shared_build(&path(key)).await.status);
+        }
+        db.finish().await;
+
+        assert!(without_retry.is_empty());
+        assert_eq!(changes.len(), 3);
+        assert_eq!(
+            statuses,
+            [
+                BuildStatus::Created,
+                BuildStatus::Created,
+                BuildStatus::Created,
+                BuildStatus::Aborted,
+                BuildStatus::DependencyFailed,
+                BuildStatus::Completed,
+                BuildStatus::FailedPermanent,
+            ]
+        );
+    }
 }
