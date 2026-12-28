@@ -2641,6 +2641,13 @@ impl JobTracker {
             free_slots[i] -= 1;
             let better_worker = higher_scoring_workers[i].worker_id.clone();
             free_slots_by_worker.insert(better_worker.clone(), free_slots[i]);
+            if let Some(forecast) = forecasts_by_worker
+                .get_mut(&better_worker)
+                .filter(|forecast| !forecast.slots_by_free_after.is_empty())
+            {
+                let ram_mb = needed_ram_mb(&higher_scoring_workers[i]);
+                forecast.occupy_slot(0, ram_mb, build_secs(&sc));
+            }
             skipped_jobs.push((job_id, own, job.ready_at(), better_worker));
             tracing::debug!(
                 worker = %worker_id,
@@ -8523,6 +8530,38 @@ mod tests {
             take_build_after_idle(&mut tracker, std::slice::from_ref(other), &instance)
         })
         .collect()
+    }
+
+    #[test]
+    fn higher_score_build_takes_awake_slot_then_next_uses_sleeping_worker() {
+        let build = |critical_path_seconds, build_ms| {
+            build_with_inputs(&[], 0, |build| {
+                build.critical_path_seconds = critical_path_seconds;
+                build.estimate = BuildEstimate::fixed(None, Some(build_ms), 3);
+            })
+        };
+        let awake = HigherScoringWorker {
+            caps: Some(build_caps(&["x86_64-linux"], &[])),
+            ..higher_scoring_worker("w2", None, 1)
+        };
+
+        for (build_ms, taken) in [(100_000, vec!["build:b"]), (1_000, vec![])] {
+            assert_eq!(
+                builds_taken_by_sleeping_worker(
+                    &awake,
+                    vec![
+                        ("build:a", build(5_000.0, build_ms)),
+                        ("build:b", build(0.0, build_ms)),
+                    ],
+                ),
+                taken,
+                "{build_ms}"
+            );
+        }
+        assert!(
+            builds_taken_by_sleeping_worker(&awake, vec![("build:b", build(0.0, 100_000))])
+                .is_empty()
+        );
     }
 
     #[test]
