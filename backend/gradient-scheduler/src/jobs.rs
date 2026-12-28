@@ -6124,15 +6124,18 @@ mod tests {
                 instance.storage_upload_rate_mbps = Some(8.0);
                 instance.compression_ratio = Some(1.0);
                 instance.upload_concurrency = std::num::NonZeroUsize::new(8);
-                instance.storage_backlog.expected_uploads = vec![
+                let mut uploads = vec![
                     gradient_pool::score::context::ExpectedUpload {
                         starts_in_secs: 900.0,
+                        stored_in_secs: 900.0,
                         compressed_bytes: 1_000_000_000,
                         is_chain_step: false,
                         prioritized: false,
                     };
                     8
                 ];
+                instance.compute_upload_end_times(&mut uploads);
+                instance.storage_backlog.expected_uploads = uploads;
             }
             let caps = self.worker_caps_from_running();
             let mut ranked = self.tracker.rank_jobs_of_kind(

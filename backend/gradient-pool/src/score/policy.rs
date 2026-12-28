@@ -839,6 +839,7 @@ mod tests {
             storage_backlog: crate::score::StorageBacklog {
                 expected_uploads: vec![crate::score::ExpectedUpload {
                     starts_in_secs: 0.0,
+                    stored_in_secs: 0.0,
                     compressed_bytes: secs * 1_000_000,
                     is_chain_step: false,
                     prioritized: false,

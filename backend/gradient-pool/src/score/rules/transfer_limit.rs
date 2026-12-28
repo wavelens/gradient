@@ -35,7 +35,7 @@ fn nearby_other_uploads<'a>(
     if is_large_transfer(instance.expected_upload_bytes(job.job.estimate())) {
         instance
             .storage_backlog
-            .uploads_starting_near(secs_until_upload(&estimate.time))
+            .uploads_active_near(secs_until_upload(&estimate.time))
     } else {
         &[]
     }
@@ -182,13 +182,14 @@ mod tests {
     }
 
     fn backlog(due_download_secs: f64, uploads: &[(f64, u64)]) -> InstanceContext {
-        InstanceContext {
+        let mut instance = InstanceContext {
             storage_backlog: StorageBacklog {
                 download_secs: due_download_secs,
                 expected_uploads: uploads
                     .iter()
                     .map(|&(starts_in_secs, compressed_bytes)| ExpectedUpload {
                         starts_in_secs,
+                        stored_in_secs: starts_in_secs,
                         compressed_bytes,
                         is_chain_step: false,
                         prioritized: false,
@@ -202,7 +203,11 @@ mod tests {
             storage_download_rate_mbps: Some(8.0),
             storage_upload_rate_mbps: Some(8.0),
             ..Default::default()
-        }
+        };
+        let mut uploads = std::mem::take(&mut instance.storage_backlog.expected_uploads);
+        instance.compute_upload_end_times(&mut uploads);
+        instance.storage_backlog.expected_uploads = uploads;
+        instance
     }
 
     fn estimate_of(build_secs: f64) -> CandidateEstimate {
@@ -275,6 +280,24 @@ mod tests {
             ..backlog(0.0, &[(0.0, 200 * MB)])
         };
         assert!(held(&ctx(&large, 0), &one_upload_slot, 0.0));
+    }
+
+    #[test]
+    fn older_uploads_in_storage_hold_build() {
+        let job = build(Some(500 * MB));
+        let one_done_every_100_secs_from_160 = backlog(0.0, &[(60.0, 100 * MB); 8]);
+        let after = |build_secs| {
+            let uploads = &one_done_every_100_secs_from_160;
+            (
+                held(&ctx(&job, 0), uploads, build_secs),
+                points(&ctx(&job, 0), uploads, build_secs),
+            )
+        };
+
+        assert_eq!(after(30.0), (false, 0.0));
+        assert_eq!(after(450.0), (true, -500.0));
+        assert_eq!(after(560.0), (false, -300.0));
+        assert_eq!(after(860.0), (false, 0.0));
     }
 
     #[test]
@@ -447,14 +470,14 @@ mod tests {
     #[test]
     fn uploads_count_only_near_the_builds_own_upload() {
         let job = build(Some(50 * MB));
-        let later = backlog(0.0, &[(100.0, 100 * MB)]);
-        let now = backlog(0.0, &[(0.0, 100 * MB)]);
+        let later = backlog(0.0, &[(100.0, 10 * MB)]);
+        let now = backlog(0.0, &[(0.0, 10 * MB)]);
 
         assert_eq!(points(&ctx(&job, 0), &later, 79.0), 0.0);
-        assert_eq!(points(&ctx(&job, 0), &later, 80.0), -100.0);
-        assert_eq!(points(&ctx(&job, 0), &later, 120.0), -100.0);
+        assert_eq!(points(&ctx(&job, 0), &later, 80.0), -10.0);
+        assert_eq!(points(&ctx(&job, 0), &later, 120.0), -10.0);
         assert_eq!(points(&ctx(&job, 0), &later, 121.0), 0.0);
-        assert_eq!(points(&ctx(&job, 0), &now, 20.0), -100.0);
+        assert_eq!(points(&ctx(&job, 0), &now, 20.0), -10.0);
         assert_eq!(points(&ctx(&job, 0), &now, 21.0), 0.0);
     }
 

@@ -125,13 +125,15 @@ impl AssignedJobTransfers {
                         };
                         Some(ExpectedUpload {
                             starts_in_secs,
+                            stored_in_secs: starts_in_secs,
                             compressed_bytes: upload.compressed_bytes,
                             is_chain_step: upload.is_chain_step,
                             prioritized: upload.prioritized,
                         })
                     }),
             );
-        backlog.upload_secs = instance.upload_storage_secs(backlog.uploads_starting_near(0.0));
+        instance.compute_upload_end_times(&mut backlog.expected_uploads);
+        backlog.upload_secs = instance.upload_storage_secs(backlog.uploads_active_near(0.0));
     }
 
     fn entry(&self, worker: &str, job_id: &str) -> Option<AssignedJobTransfer> {

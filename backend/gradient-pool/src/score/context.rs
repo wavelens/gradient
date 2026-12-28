@@ -60,6 +60,15 @@ impl InstanceContext {
         storage_secs(compressed_bytes, self.storage_upload_rate_mbps)
     }
 
+    pub fn compute_upload_end_times(&self, uploads_by_start: &mut [ExpectedUpload]) {
+        let mut previous_end = 0.0_f64;
+        for upload in uploads_by_start {
+            previous_end =
+                previous_end.max(upload.starts_in_secs) + self.upload_storage_secs([&*upload]);
+            upload.stored_in_secs = previous_end;
+        }
+    }
+
     #[expect(
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
@@ -113,6 +122,7 @@ pub struct WorkerTransferCosts {
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct ExpectedUpload {
     pub starts_in_secs: f64,
+    pub stored_in_secs: f64,
     pub compressed_bytes: u64,
     pub is_chain_step: bool,
     pub prioritized: bool,
@@ -129,10 +139,12 @@ pub struct StorageBacklog {
 }
 
 impl StorageBacklog {
-    pub fn uploads_starting_near(&self, starts_in_secs: f64) -> &[ExpectedUpload] {
+    pub fn uploads_active_near(&self, starts_in_secs: f64) -> &[ExpectedUpload] {
         let uploads = &self.expected_uploads;
-        let first = uploads
-            .partition_point(|u| u.starts_in_secs < starts_in_secs - UPLOAD_TIME_MARGIN_SECS);
+        let first = uploads.partition_point(|u| {
+            u.starts_in_secs < starts_in_secs - UPLOAD_TIME_MARGIN_SECS
+                && u.stored_in_secs <= starts_in_secs
+        });
         let end = uploads
             .partition_point(|u| u.starts_in_secs <= starts_in_secs + UPLOAD_TIME_MARGIN_SECS);
         uploads.get(first..end).unwrap_or_default()

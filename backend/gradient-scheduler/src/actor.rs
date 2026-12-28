@@ -4264,6 +4264,20 @@ mod tests {
     }
 
     #[test]
+    fn slow_storage_queued_uploads_block_new_large_builds() {
+        let mut core = core_with_a_128_gb_worker();
+        let instance = storage_of(25.0);
+
+        let started = [60_000, 85_000, 106_000].map(|build_ms| {
+            for _ in 0..10 {
+                pending_upload(&mut core, 250 * MB, Some(build_ms), 0);
+            }
+            assign_all(&mut core, &instance).len()
+        });
+        assert_eq!(started, [4, 2, 2]);
+    }
+
+    #[test]
     fn priority_build_starts_while_normal_large_uploads_fill_limit() {
         let mut core = core_with_a_128_gb_worker();
         let instance = storage_of(45.0);
@@ -5550,6 +5564,7 @@ mod tests {
             {
                 uploads.push(gradient_pool::score::ExpectedUpload {
                     starts_in_secs,
+                    stored_in_secs: starts_in_secs,
                     compressed_bytes,
                     is_chain_step: job.chain.is_chain_step,
                     prioritized: job.prioritized,
