@@ -18,8 +18,10 @@ let
     modules = [{
       boot.loader.grub.enable = false;
       fileSystems."/" = { device = "/dev/sda1"; fsType = "ext4"; };
-      services.openssh.enable = true;
-      services.postgresql.enable = true;
+      services = {
+        openssh.enable = true;
+        postgresql.enable = true;
+      };
       system.stateVersion = "25.05";
     }];
   };
