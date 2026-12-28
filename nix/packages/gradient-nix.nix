@@ -50,6 +50,9 @@ let
     done
   '';
 
+  librariesWithDifferentPackageNames = lib.attrNames
+    (lib.filterAttrs (name: library: library.pname != name) patchedNixWithoutProfile.nix-everything.libs);
+
   # GCC can optimize the libraries with the counts that were recorded during an example evaluation.
   profileOptimizedLibraries = patchedNixWithoutProfile.overrideAllMesonComponents (_: previousBuildAttrs:
     lib.optionalAttrs (patchedNixWithoutProfile.nix-everything.libs ? ${previousBuildAttrs.pname}) (
@@ -60,4 +63,6 @@ let
       }
     ));
 in
-(if canBuildWithProfile then profileOptimizedLibraries else patchedNixWithoutProfile).nix-everything
+lib.throwIf (canBuildWithProfile && librariesWithDifferentPackageNames != [ ])
+  "These Nix libraries have package names that differ from the names in the library list, and they build without a recorded profile: ${toString librariesWithDifferentPackageNames}"
+  (if canBuildWithProfile then profileOptimizedLibraries else patchedNixWithoutProfile).nix-everything
