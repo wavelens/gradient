@@ -47,15 +47,14 @@ impl AssignedJobTotals {
             0
         };
         step(&mut self.cpu_reserved_millicores, reserved_millicores, add);
-        let live_ram = job.live_ram_mb();
         step(
             &mut self.ram_reserved_mb,
-            job.reserved_ram_mb.max(live_ram),
+            job.current_reserved_ram_mb(),
             add,
         );
         step(
             &mut self.ram_reserved_unused_mb,
-            job.reserved_ram_mb.saturating_sub(live_ram),
+            job.unused_reserved_ram_mb(),
             add,
         );
         if let Some(stage) = job.stage {
@@ -236,7 +235,7 @@ impl JobsWithTotals {
 fn expected_release((job_id, job): (&String, &AssignedJob)) -> ExpectedJobRelease {
     ExpectedJobRelease {
         job_id: job_id.clone(),
-        ram_mb: job.reserved_ram_mb.max(job.live_ram_mb()),
+        ram_mb: job.current_reserved_ram_mb(),
         cpu_millicores: job.live_cpu_millicores(),
         expected_end: job.expected_end,
     }

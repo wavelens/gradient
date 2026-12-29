@@ -29,6 +29,8 @@ use crate::score::FirstAssignmentDurations;
 use crate::session_port::SessionPort;
 use crate::worker_jobs::JobsWithTotals;
 
+const UPLOAD_RESERVED_RAM_MB: u64 = 150;
+
 mod private {
     pub trait Sealed {}
     impl Sealed for super::Active {}
@@ -77,11 +79,33 @@ impl AssignedJob {
         }
     }
 
+    fn is_uploading(&self) -> bool {
+        self.stage == Some(BuildStage::Upload)
+    }
+
     pub fn live_ram_mb(&self) -> u64 {
-        if !self.usage_phases.is_empty() {
+        if self.is_uploading() {
+            0
+        } else if !self.usage_phases.is_empty() {
             self.observed_current_ram_mb.unwrap_or(self.observed_ram_mb)
         } else {
             self.observed_ram_mb
+        }
+    }
+
+    pub fn current_reserved_ram_mb(&self) -> u64 {
+        if self.is_uploading() {
+            self.reserved_ram_mb.min(UPLOAD_RESERVED_RAM_MB)
+        } else {
+            self.reserved_ram_mb.max(self.live_ram_mb())
+        }
+    }
+
+    pub fn unused_reserved_ram_mb(&self) -> u64 {
+        if self.is_uploading() {
+            0
+        } else {
+            self.reserved_ram_mb.saturating_sub(self.live_ram_mb())
         }
     }
 
@@ -265,9 +289,12 @@ impl WorkerShared {
     pub fn assigned_jobs_live_ram_mb(&self) -> u64 {
         self.assigned_jobs
             .iter()
-            .map(|(_, job)| match self.observes_build_ram {
-                true => job.live_ram_mb(),
-                false => job.live_ram_mb().max(job.reserved_ram_mb),
+            .map(|(_, job)| {
+                if self.observes_build_ram || job.is_uploading() {
+                    job.live_ram_mb()
+                } else {
+                    job.current_reserved_ram_mb()
+                }
             })
             .sum()
     }

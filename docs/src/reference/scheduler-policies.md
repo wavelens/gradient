@@ -54,7 +54,7 @@ The saturation check can use live worker load and the predicted peak memory. The
 | `FairShareRule` | Penalty, disabled | Would slow projects holding a large share of running work |
 
 - To compute the free memory of a worker, take the measured value and subtract the memory reserved by jobs already assigned to that worker.
-- Every assigned job can reserve its predicted peak memory for the whole duration of the job.
+- Every assigned job can reserve its predicted peak memory until the build process ends. Builds that upload their outputs reserve at most 150 MB and no cores.
 - Builds keep the maximum number of cores that fit in the total memory of the workers that the project can use. Builds wait for free memory. A build can start with fewer cores only on workers that have no reservations to release. Each step can reduce the core count by one third, down to 1 core.
 - A smaller worker can take such builds with fewer cores. The core count must be at least the smallest core count of an earlier successful build of the package. Free memory must exceed measured memory by at least 47 percent.
 - Builds that ran out of memory wait for a worker that can give at least 10 percent more memory than the worker of the kill. They use all cores there. The build can run with one-third fewer cores and up to twice the memory if no such worker is available.

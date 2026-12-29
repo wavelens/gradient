@@ -85,14 +85,13 @@ fn remove_build_from_metrics(metrics: WorkerMetricsView, build: &AssignedJob) ->
     } else {
         f64::from(freed_millicores) / (f64::from(metrics.cpu_count) * 10.0)
     };
-    let live_ram = build.live_ram_mb();
     WorkerMetricsView {
         cpu_usage_pct: metrics
             .cpu_usage_pct
             .map(|pct| (f64::from(pct) - freed_cpu_pct).max(0.0) as f32),
         ram_free_mb: metrics
             .ram_free_mb
-            .map(|free| free.saturating_add(live_ram)),
+            .map(|free| free.saturating_add(build.live_ram_mb())),
         running_builds: metrics
             .running_builds
             .saturating_sub(u32::from(build.stage == Some(BuildStage::Build))),
@@ -104,10 +103,10 @@ fn remove_build_from_metrics(metrics: WorkerMetricsView, build: &AssignedJob) ->
             .saturating_sub(freed_millicores),
         ram_reserved_mb: metrics
             .ram_reserved_mb
-            .saturating_sub(build.reserved_ram_mb.max(live_ram)),
+            .saturating_sub(build.current_reserved_ram_mb()),
         ram_reserved_unused_mb: metrics
             .ram_reserved_unused_mb
-            .map(|unused| unused.saturating_sub(build.reserved_ram_mb.saturating_sub(live_ram))),
+            .map(|unused| unused.saturating_sub(build.unused_reserved_ram_mb())),
         first_assignment_durations: None,
         ..metrics
     }
@@ -2276,6 +2275,57 @@ mod tests {
 
         pool.enter_stage("w1", "fetching", BuildStage::Build);
         assert_eq!(reserved(&pool), Some((8_000, 2)));
+    }
+
+    #[test]
+    fn uploading_build_reserves_only_the_ram_of_its_upload() {
+        for (build_ram_mb, reserved_mb) in [(4_096, 150), (100, 100)] {
+            let mut pool = pool_with_sixteen_core_worker(32);
+            pool.assign_job("w1", "uploading", JobKind::Build, build_ram_mb, 2_000, None);
+            pool.enter_stage("w1", "uploading", BuildStage::Build);
+            pool.enter_stage("w1", "uploading", BuildStage::Upload);
+
+            let worker = pool.metrics_for("w1").unwrap();
+            assert_eq!(
+                (worker.running_build_millicores, worker.ram_reserved_mb),
+                (0, reserved_mb)
+            );
+            let without_build = pool.metrics_without_job("w1", "uploading").unwrap();
+            assert_eq!(without_build.ram_reserved_mb, 0);
+        }
+    }
+
+    #[test]
+    fn ram_of_a_build_that_uploads_is_counted_only_as_free_ram() {
+        for reports_build_ram in [true, false] {
+            let mut pool = pool_with_sixteen_core_worker(32);
+            let (usable_mb, build_mb) = (60_000, 32_000);
+            pool.update_capabilities(
+                "w1",
+                WorkerProfile {
+                    cpu_count: 16,
+                    ram_total_mb: 64_000,
+                    ..Default::default()
+                },
+            );
+            pool.assign_job("w1", "large", JobKind::Build, build_mb, 2_000, None);
+            pool.enter_stage("w1", "large", BuildStage::Build);
+            let samples = reports_build_ram.then(|| vec![("large".to_owned(), build_mb)]);
+            pool.observe_build_ram("w1", samples);
+            pool.update_metrics("w1", 0.0, usable_mb - build_mb, None, None, None);
+            let usable = |pool: &WorkerPool| pool.metrics_for("w1").unwrap().ram_without_jobs_mb;
+            assert_eq!(usable(&pool), Some(usable_mb));
+
+            pool.enter_stage("w1", "large", BuildStage::Upload);
+            pool.observe_build_ram("w1", reports_build_ram.then(Vec::new));
+            pool.update_metrics("w1", 0.0, usable_mb, None, None, None);
+
+            assert_eq!(usable(&pool), Some(usable_mb));
+            let without_build = pool.metrics_without_job("w1", "large").unwrap();
+            assert_eq!(without_build.ram_free_mb, Some(usable_mb));
+            let unused = pool.metrics_for("w1").unwrap().ram_reserved_unused_mb;
+            assert_eq!(unused, reports_build_ram.then_some(0));
+        }
     }
 
     #[test]
