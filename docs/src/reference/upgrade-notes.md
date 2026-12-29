@@ -113,6 +113,7 @@ The sections for each release cover only the work that admins do after an upgrad
 - **Run again after lost workers:** Only the current run can now count toward the limit of 10 consecutive worker losses. Attempts before **Run again** don't count.
 - **Continue file after Run again:** The continue file of a new run can now replace the file of an earlier run. Earlier versions ignored the new file.
 - **Memory for a waiting build:** Workers now keep memory free for a waiting build in more cases. Large builds can start sooner on busy workers. Small builds can use that memory when they look likely to finish before a large build starts.
+- **Memory of tiny builds:** Workers record peak memory below 1 MB as 1 MB. Previous versions discarded this value. The scheduler sometimes did not assign such builds to workers with little memory. Update workers to record the new value.
 
 ### Virtual Machines of Exec Jobs
 

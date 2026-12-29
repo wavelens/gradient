@@ -44,6 +44,7 @@ async fn m06_instance_windows_take_rows_at_the_boundary_and_wait_from_ready_at()
         .claim_window(9, 9_437_184_000, 9)
         .closed(DispatchedJobOutcome::Abandoned, before(480));
     for (age, peak) in [
+        (200, 1),
         (300, 100),
         (301, 300),
         (3600, 500),
@@ -65,7 +66,7 @@ async fn m06_instance_windows_take_rows_at_the_boundary_and_wait_from_ready_at()
     );
     assert_eq!(
         context.completed,
-        windowed(1.0, 3.0, 4.0),
+        windowed(2.0, 4.0, 5.0),
         "after 1: completed"
     );
     assert_eq!(

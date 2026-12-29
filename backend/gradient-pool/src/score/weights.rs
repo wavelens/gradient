@@ -79,6 +79,7 @@ pub const QOS_IFD: f64 = CRITICAL_PATH_SCORE_CAP + 1000.0;
 pub const REFERENCE_CORES: u32 = 16;
 pub const REFERENCE_CORE_SCORE: f64 = 4000.0;
 pub const RAM_UPPER_Z: f64 = 1.28;
+pub const MAX_EXCLUDED_PEAK_RAM_MB: u64 = 1;
 pub const OWN_SAMPLE_PRIOR_WEIGHT: f64 = 0.1;
 pub const MIN_INPUT_OVERLAP: f64 = 0.3;
 pub const OWN_SAMPLE_WINDOW: usize = 20;

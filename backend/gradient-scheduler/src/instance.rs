@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
-use gradient_pool::score::weights::SMALL_TRANSFER_BYTES;
+use gradient_pool::score::weights::{MAX_EXCLUDED_PEAK_RAM_MB, SMALL_TRANSFER_BYTES};
 use gradient_pool::score::{BuildEstimate, WorkerStartSample};
 use gradient_types::ids::TaskId;
 use gradient_wire::types::{FlakeStep, JobPhase};
@@ -86,9 +86,9 @@ struct AssignmentWindowRow {
 gradient_db::sql! {
     INSTANCE_METRIC_WINDOWS = r#"
         SELECT
-          (AVG(peak_ram_mb)    FILTER (WHERE created_at >= $1))::float8 AS peak_ram_5m,
-          (AVG(peak_ram_mb)    FILTER (WHERE created_at >= $2))::float8 AS peak_ram_1h,
-          (AVG(peak_ram_mb)    FILTER (WHERE created_at >= $3))::float8 AS peak_ram_24h,
+          (AVG(peak_ram_mb)    FILTER (WHERE created_at >= $1 AND peak_ram_mb > $4))::float8 AS peak_ram_5m,
+          (AVG(peak_ram_mb)    FILTER (WHERE created_at >= $2 AND peak_ram_mb > $4))::float8 AS peak_ram_1h,
+          (AVG(peak_ram_mb)    FILTER (WHERE created_at >= $3 AND peak_ram_mb > $4))::float8 AS peak_ram_24h,
           (AVG(cpu_time_ms)    FILTER (WHERE created_at >= $1))::float8 AS cpu_time_5m,
           (AVG(cpu_time_ms)    FILTER (WHERE created_at >= $2))::float8 AS cpu_time_1h,
           (AVG(cpu_time_ms)    FILTER (WHERE created_at >= $3))::float8 AS cpu_time_24h,
@@ -116,7 +116,7 @@ gradient_db::sql! {
         FROM derivation_metric
         WHERE created_at >= $3
     "#,
-        params = [Now, Now, Now];
+        params = [Now, Now, Now, Int(1)];
 }
 
 gradient_db::sql_fn! {
@@ -576,6 +576,7 @@ pub async fn compute_instance_context(
         c5m.into(),
         c1h.into(),
         c24h.into(),
+        MAX_EXCLUDED_PEAK_RAM_MB.into(),
     ]))
     .one(db)
     .await

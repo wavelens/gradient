@@ -14,9 +14,9 @@ use super::log_measure_prediction::{MeasuredPackage, MeasurementEstimate, Proper
 use super::{BuildEstimate, CoreEffect, LogCurve};
 use crate::score::weights::{
     BIG_BUILD_CORE_EXPONENT, CORE_EFFECT_GROWTH_BUILD_TIME_RANGE_MS, CORE_EFFECT_RAM_RANGE_MB,
-    FEW_SAMPLES_SPREAD, LONG_BUILD_CORE_EXPONENT, MIN_SPREAD, OWN_SAMPLE_CLIP_LOG_DISTANCE,
-    OWN_SAMPLE_DECAY_DAYS, OWN_SAMPLE_PRIOR_WEIGHT, OWN_SAMPLES_FOR_MEASURED_SPREAD,
-    REFERENCE_CORES,
+    FEW_SAMPLES_SPREAD, LONG_BUILD_CORE_EXPONENT, MAX_EXCLUDED_PEAK_RAM_MB, MIN_SPREAD,
+    OWN_SAMPLE_CLIP_LOG_DISTANCE, OWN_SAMPLE_DECAY_DAYS, OWN_SAMPLE_PRIOR_WEIGHT,
+    OWN_SAMPLES_FOR_MEASURED_SPREAD, REFERENCE_CORES,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -256,7 +256,11 @@ impl Model {
         let mut newest: HashMap<GroupKey, NewestValues> = HashMap::new();
         for sample in samples.iter().filter(|sample| !sample.lower_bound) {
             let values = newest.entry(sample.group()).or_default();
-            for target in Target::ALL {
+            let excluded = |target: &Target| {
+                let tiny = |mb| mb <= MAX_EXCLUDED_PEAK_RAM_MB;
+                *target == Target::Ram && sample.peak_ram_mb.is_some_and(tiny)
+            };
+            for target in Target::ALL.into_iter().filter(|target| !excluded(target)) {
                 let Some(value) = sample.at_reference(target, None) else {
                     continue;
                 };
@@ -572,6 +576,25 @@ mod tests {
 
         assert_eq!(ratio(&key("lib", &["cmake"])), Some(0.2));
         assert_eq!(ratio(&key("other", &["cmake"])), None);
+    }
+
+    #[test]
+    fn tiny_builds_do_not_lower_unbuilt_estimate() {
+        let mut samples = torch_and_torch_bin();
+        let never_built = key("other", &["cmake", "bash"]);
+        let predicted =
+            |samples: &[Sample]| Model::fit(samples).estimate(&never_built, &[]).ram_mb(16);
+        let before = predicted(&samples);
+        for number in 0..50 {
+            samples.push(sample(&format!("tiny-{number}"), &["bash"], 16, 1, 100.0));
+        }
+
+        assert_eq!(predicted(&samples), before);
+        let tiny = key("tiny-7", &["bash"]);
+        let ram_mb = Model::fit(&samples)
+            .estimate(&tiny, &own(&samples, &tiny))
+            .ram_mb(16);
+        assert!(ram_mb.is_some_and(|mb| mb < 10), "{ram_mb:?}");
     }
 
     #[test]
