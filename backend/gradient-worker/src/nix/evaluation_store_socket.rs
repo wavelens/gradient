@@ -23,7 +23,8 @@ use harmonia_store_derivation::derived_path::OutputName;
 use harmonia_store_derivation::realisation::{DrvOutput, Realisation, UnkeyedRealisation};
 use harmonia_store_path::{StoreDir, StorePath, StorePathSet};
 use harmonia_store_remote::DaemonClient;
-use tokio::io::AsyncBufRead;
+use tokio::io::{AsyncBufRead, Interest};
+use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::task::JoinSet;
 use tracing::warn;
@@ -113,21 +114,51 @@ async fn accept_connections(listener: UnixListener, daemon: PathBuf, own_paths: 
 }
 
 async fn answer_connection(stream: UnixStream, daemon: PathBuf, own_paths: OwnPaths) {
-    let daemon = match DaemonClient::builder().connect_unix(&daemon).await {
-        Ok(daemon) => daemon,
+    let (daemon, peer_close_socket) = match connect_to_nix_daemon(&daemon).await {
+        Ok(connected) => connected,
         Err(error) => {
             warn!(%error, "The restricted socket for the Nix daemon can't connect to the Nix daemon.");
             return;
         }
     };
     let (read, write) = tokio::io::split(stream);
-    let answered = harmonia_daemon::server::Builder::new()
-        .set_store_dir(StoreDir::default())
-        .serve_connection(read, write, RestrictedStoreConnection { daemon, own_paths })
-        .await;
-    if let Err(error) = answered {
-        tracing::debug!(%error, "a connection to the limited Nix daemon socket ended");
+    let server = harmonia_daemon::server::Builder::new().set_store_dir(StoreDir::default());
+    // Temporary garbage collection roots end with the daemon connection. Close the evaluator's
+    // connection then too, so Nix doesn't rely on lost roots.
+    tokio::select! {
+        biased;
+        answered = server.serve_connection(
+            read,
+            write,
+            RestrictedStoreConnection { daemon, own_paths },
+        ) => {
+            if let Err(error) = answered {
+                tracing::debug!(%error, "a connection to the limited Nix daemon socket ended");
+            }
+        }
+        closed = wait_for_peer_close(&peer_close_socket) => {
+            tracing::debug!(?closed, "the connection to the Nix daemon ended");
+        }
     }
+}
+
+async fn connect_to_nix_daemon(
+    daemon: &Path,
+) -> Result<(DaemonClient<OwnedReadHalf, OwnedWriteHalf>, UnixStream)> {
+    let stream = UnixStream::connect(daemon).await?.into_std()?;
+    let peer_close_socket = UnixStream::from_std(stream.try_clone()?)?;
+    let (read, write) = UnixStream::from_std(stream)?.into_split();
+    let client = DaemonClient::builder().connect(read, write).await?;
+    Ok((client, peer_close_socket))
+}
+
+async fn wait_for_peer_close(stream: &UnixStream) -> std::io::Result<()> {
+    while !stream.ready(Interest::READABLE).await?.is_read_closed() {
+        let _ = stream.try_io(Interest::READABLE, || {
+            Err::<(), _>(std::io::ErrorKind::WouldBlock.into())
+        });
+    }
+    Ok(())
 }
 
 struct RestrictedStoreConnection<D> {
@@ -330,7 +361,7 @@ mod tests {
     const FOREIGN: &str = "/nix/store/rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr-foreign";
 
     #[derive(Clone, Default)]
-    struct DaemonOfAllEvaluations(Arc<Mutex<HashSet<StorePath>>>);
+    struct DaemonOfAllEvaluations(Arc<Mutex<HashSet<StorePath>>>, Arc<Mutex<JoinSet<()>>>);
 
     impl HandshakeDaemonStore for DaemonOfAllEvaluations {
         type Store = Self;
@@ -416,8 +447,9 @@ mod tests {
         let handler = shared.clone();
         tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
+                let connections = Arc::clone(&handler.1);
                 let handler = handler.clone();
-                tokio::spawn(async move {
+                connections.lock().spawn(async move {
                     let (read, write) = tokio::io::split(stream);
                     let _ = harmonia_daemon::server::Builder::new()
                         .set_store_dir(StoreDir::default())
@@ -460,6 +492,35 @@ mod tests {
                 .unwrap(),
             HashSet::from([OWN.to_owned()])
         );
+    }
+
+    #[tokio::test]
+    async fn the_evaluator_connection_survives_a_failed_request_and_ends_with_the_daemon() {
+        let (_dir, shared, limited, _store) = limited_store_of_shared_daemon().await;
+        let connection = std::os::unix::net::UnixStream::connect(&limited.socket).unwrap();
+        connection.set_nonblocking(true).unwrap();
+        let mut observed = UnixStream::from_std(connection.try_clone().unwrap()).unwrap();
+        let (read, write) = UnixStream::from_std(connection).unwrap().into_split();
+        let mut evaluator = DaemonClient::builder().connect(read, write).await.unwrap();
+        let foreign = store_path(FOREIGN);
+
+        assert!(
+            evaluator
+                .query_derivation_output_map(&foreign)
+                .await
+                .is_err()
+        );
+        assert!(!evaluator.is_valid_path(&foreign).await.unwrap());
+
+        shared.1.lock().abort_all();
+
+        let ended = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            tokio::io::AsyncReadExt::read(&mut observed, &mut [0; 1]),
+        )
+        .await
+        .expect("the connection of the evaluator is still open");
+        assert_eq!(ended.unwrap(), 0);
     }
 
     #[tokio::test]
