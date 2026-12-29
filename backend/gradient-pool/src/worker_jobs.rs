@@ -288,6 +288,7 @@ mod tests {
             devices: Vec::new(),
             guest: GuestSize::default(),
             waiting_for_input: index.is_multiple_of(6),
+            split_member: false,
             assigned_at: gradient_types::now(),
             expected_work: Default::default(),
         }

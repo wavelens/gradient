@@ -1732,6 +1732,46 @@ async fn a_refused_result_of_any_split_member_fails_the_evaluation_after_a_faile
 }
 
 #[tokio::test]
+async fn a_split_member_gets_no_second_evaluation() {
+    let (c, e1, e2) = cluster_ids();
+    let given = split_of_three(c, e1)
+        .evalq(e2)
+        .evaluation_status(EvaluationStatus::Waiting);
+    let case = SchedulerCase::start(given).await;
+    let seated = two_workers_accept_member_jobs(&case).await;
+    let queue_e2 = format!(
+        "UPDATE evaluation SET status = {} WHERE id = '{e2}'",
+        EvaluationStatus::Queued as i32
+    );
+    case.db.execute(&queue_e2).await;
+    case.assign_queued_evals().await;
+    assert!(
+        case.pending(&eval_key(e2)).await,
+        "E2 waits as a single job"
+    );
+
+    for worker in [W1, W2] {
+        assert!(
+            case.job_limit(worker, JobKind::Flake, 2).await.is_empty(),
+            "{worker} is a split member"
+        );
+    }
+
+    for (worker, key, assignment) in &seated {
+        case.complete(worker, key, *assignment, Vec::new(), 0).await;
+    }
+    let after = case.job_limit(W1, JobKind::Flake, 2).await;
+    assert_eq!(
+        after.iter().map(|a| a.job_id()).collect::<Vec<_>>(),
+        vec![eval_key(e2)],
+        "E2 starts after the split evaluation"
+    );
+    case.signals(W1);
+    case.signals(W2);
+    case.finish().await;
+}
+
+#[tokio::test]
 async fn second_instance_reports_reconnected_dispatch_row_unknown() {
     let (c, e1, e2) = cluster_ids();
     let case = SchedulerCase::start(shape().cl2(c, e1, e2, A, A_OUT)).await;

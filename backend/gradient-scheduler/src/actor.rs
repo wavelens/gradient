@@ -1251,6 +1251,7 @@ impl SchedulerCore {
     fn worker_job_capacity(&self, worker: &str, kind: &JobKind, instance: &InstanceContext) -> u32 {
         match kind {
             JobKind::Build => self.free_build_slots(worker, instance),
+            JobKind::Flake if !self.worker_has_no_evaluation(worker) => 0,
             JobKind::Flake | JobKind::Exec => self.pool.remaining_capacity(worker, kind),
         }
     }
@@ -2212,8 +2213,12 @@ impl SchedulerCore {
                 PendingJob::Exec(exec) => Some((exec.spec.devices.clone(), exec.spec.guest)),
                 PendingJob::Eval(_) | PendingJob::Compute(_) => None,
             };
+            let split_member = reattached.cluster.is_some() && matches!(job, PendingJob::Eval(_));
             if self.tracker.restore_active(worker, reattached) {
                 self.occupy(worker, &job_id, &job, ram_need, false, None);
+                if split_member {
+                    self.pool.set_job_split_evaluation(worker, &job_id);
+                }
                 if let Some(assigned_at) = assigned_at {
                     self.pool.set_job_assigned_at(worker, &job_id, assigned_at);
                 }
@@ -2549,6 +2554,9 @@ impl SchedulerCore {
             self.tracker.record_placement(&s.worker, &s.record, &s.job);
             let need = s.job.ram_need_with(s.record.choice.as_ref(), false);
             self.occupy(&s.worker, &s.key, &s.job, need, false, Some(&s.record));
+            if matches!(s.job, PendingJob::Eval(_)) {
+                self.pool.set_job_split_evaluation(&s.worker, &s.key);
+            }
             if let gradient_wire::types::Job::Exec(exec) = &s.assigned {
                 self.pool.hold_exec(
                     &s.worker,
@@ -2618,10 +2626,6 @@ impl SchedulerCore {
             .max(1);
         let mut slots: Vec<_> = connected
             .iter()
-            .filter(|slot| {
-                slot.kind != crate::cluster::SlotKind::Eval
-                    || self.worker_has_no_evaluation(&slot.worker)
-            })
             .flat_map(|slot| {
                 let free = self.worker_job_capacity(&slot.worker, &slot.kind.job_kind(), &instance);
                 let copies = usize::try_from(free)
@@ -3998,6 +4002,60 @@ mod tests {
 
         assert!(slots.iter().all(|(_, kind)| *kind != SlotKind::Eval));
         assert_eq!(core.pool.remaining_capacity("w2", &JobKind::Flake), 1);
+    }
+
+    #[test]
+    fn a_split_evaluation_takes_no_worker_that_got_an_evaluation_after_the_planning() {
+        let mut core = core_with_a_128_gb_worker();
+        register_build_and_eval_worker(&mut core, "w1");
+        core.pool.set_job_limit("w1", &JobKind::Flake, 2);
+        let cluster = gradient_types::ids::ClusterJobId::now_v7();
+        core.tracker.add_member(
+            crate::cluster::book::book_tests::member_of(cluster, 1),
+            "eval:split".into(),
+            crate::jobs::test_eval_job(ProjectId::now_v7()),
+        );
+        let placement = crate::cluster::Placement {
+            cluster,
+            seats: vec![crate::cluster::Seat {
+                member: 0,
+                worker: "w1".into(),
+            }],
+        };
+        core.pool
+            .assign_job("w1", "eval:other", JobKind::Flake, 0, 0, None);
+        let take = |core: &mut SchedulerCore| {
+            core.take_placement(
+                &placement,
+                ClusterAttemptId::now_v7(),
+                &InstanceContext::default(),
+            )
+            .is_some()
+        };
+
+        assert!(!take(&mut core));
+        core.pool.release_job("w1", "eval:other");
+        assert!(take(&mut core));
+        assert_eq!(core.pool.remaining_capacity("w1", &JobKind::Flake), 0);
+    }
+
+    #[test]
+    fn a_reattached_split_member_keeps_other_evaluations_away() {
+        let places_after_reattach = |cluster| {
+            let mut core = core_with_a_128_gb_worker();
+            register_build_and_eval_worker(&mut core, "w1");
+            core.pool.set_job_limit("w1", &JobKind::Flake, 2);
+            let single = Reattached::single(
+                "eval:a".into(),
+                DispatchedJobId::now_v7(),
+                crate::jobs::test_eval_job(ProjectId::now_v7()),
+            );
+            core.restore("w1", vec![Reattached { cluster, ..single }]);
+            core.pool.remaining_capacity("w1", &JobKind::Flake)
+        };
+
+        assert_eq!(places_after_reattach(None), 1);
+        assert_eq!(places_after_reattach(Some(ClusterAttemptId::now_v7())), 0);
     }
 
     #[test]

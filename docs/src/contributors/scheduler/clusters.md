@@ -187,6 +187,7 @@ flowchart LR
 | Companion (`eval_index` 1..n-1) | `eval:<evaluation>:<index>` | `split-evaluation-companion` |
 
 - Member keys get one job each from the eval assignment pass.
+- A worker that evaluates one part of a split evaluation accepts no other evaluations until that part finishes.
 - Open eval `dispatched_job` rows keep an evaluation in the dispatched state.
 - Evaluation aborts cancel every possible member key.
 - Members attach a root for garbage collection to the source before download and keep it through the end of the evaluation.

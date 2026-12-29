@@ -525,6 +525,14 @@ impl WorkerPool {
         }
     }
 
+    pub fn set_job_split_evaluation(&mut self, worker_id: &str, job_id: &str) {
+        if let Some(slot) = self.workers.get_mut(worker_id) {
+            slot.shared_mut()
+                .assigned_jobs
+                .update_job(job_id, |job| job.split_member = true);
+        }
+    }
+
     pub fn set_job_expected_work(
         &mut self,
         worker_id: &str,
@@ -831,6 +839,7 @@ impl WorkerPool {
                 devices: Vec::new(),
                 guest: GuestSize::default(),
                 waiting_for_input: false,
+                split_member: false,
                 assigned_at: gradient_types::now(),
                 expected_work: JobTotals::default(),
             },
@@ -864,6 +873,7 @@ impl WorkerPool {
                 devices: Vec::new(),
                 guest: GuestSize::default(),
                 waiting_for_input: true,
+                split_member: false,
                 assigned_at: gradient_types::now(),
                 expected_work: JobTotals::default(),
             },
@@ -932,6 +942,7 @@ impl WorkerPool {
                 devices: Vec::new(),
                 guest: GuestSize::default(),
                 waiting_for_input: false,
+                split_member: false,
                 assigned_at: gradient_types::now(),
                 expected_work: JobTotals::default(),
             },
@@ -959,6 +970,7 @@ impl WorkerPool {
                 devices: Vec::new(),
                 guest: GuestSize::default(),
                 waiting_for_input: false,
+                split_member: false,
                 assigned_at: gradient_types::now(),
                 expected_work: JobTotals::default(),
             },
@@ -1025,6 +1037,7 @@ impl WorkerPool {
                     devices: Vec::new(),
                     guest: GuestSize::default(),
                     waiting_for_input: false,
+                    split_member: false,
                     assigned_at: gradient_types::now(),
                     expected_work: JobTotals::default(),
                 },

@@ -63,6 +63,7 @@ pub struct AssignedJob {
     pub devices: Vec<DeviceRequest>,
     pub guest: GuestSize,
     pub waiting_for_input: bool,
+    pub split_member: bool,
     pub assigned_at: NaiveDateTime,
     pub expected_work: JobTotals,
 }
@@ -223,6 +224,10 @@ impl WorkerShared {
 
     pub fn count_jobs_of_kind(&self, kind: &JobKind) -> u32 {
         self.assigned_jobs.count_of_kind(kind)
+    }
+
+    fn has_split_evaluation(&self) -> bool {
+        self.assigned_jobs.values().any(|job| job.split_member)
     }
 
     pub fn assigned_cpu_build_jobs(&self) -> u32 {
@@ -420,7 +425,7 @@ impl TypedWorker<Active> {
     }
 
     pub fn remaining_capacity_at(&self, kind: &JobKind, now: Instant) -> u32 {
-        if self.manages_workers {
+        if self.manages_workers || *kind == JobKind::Flake && self.has_split_evaluation() {
             return 0;
         }
         if let Some(&limit) = self.job_kind_limits.get(kind) {
