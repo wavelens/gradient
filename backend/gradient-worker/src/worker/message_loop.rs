@@ -615,12 +615,14 @@ impl MessageLoopState {
                 https_git_credentials,
                 needs_pure_eval_off,
                 hide_other_evaluations,
+                ssh_key_scope,
             } => {
                 self.on_fetch_input(InputFetchJob {
                     fetch_id,
                     project,
                     request,
                     ssh_key,
+                    ssh_key_scope,
                     ssh_host_keys,
                     https_git_credentials,
                     needs_pure_eval_off,
@@ -1607,6 +1609,7 @@ mod tests {
         state.downloader = Arc::new(Endless(started));
         state.on_fetch_input(InputFetchJob {
             hide_other_evaluations: false,
+            ssh_key_scope: None,
             fetch_id: "f1".into(),
             project: "p1".into(),
             request: r#"{"builtin":"fetchTarball","args":{"url":"http://127.0.0.1/a.tar.gz"}}"#
@@ -2023,6 +2026,7 @@ mod tests {
                 https_git_credentials: Vec::new(),
                 needs_pure_eval_off: false,
                 hide_other_evaluations: false,
+                ssh_key_scope: None,
             })
             .await
             .unwrap();
@@ -2114,6 +2118,7 @@ mod tests {
                 https_git_credentials: Vec::new(),
                 needs_pure_eval_off: false,
                 hide_other_evaluations: false,
+                ssh_key_scope: None,
             })
             .await
             .unwrap();
@@ -2225,6 +2230,7 @@ mod tests {
                 https_git_credentials: Vec::new(),
                 needs_pure_eval_off: false,
                 hide_other_evaluations: false,
+                ssh_key_scope: None,
             })
             .await
             .unwrap();

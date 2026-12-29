@@ -27,6 +27,7 @@ pub mod log_limit;
 mod prefetch;
 mod progress_report;
 mod source;
+mod ssh_client_config;
 mod substitute;
 #[cfg(test)]
 mod substitute_job_tests;

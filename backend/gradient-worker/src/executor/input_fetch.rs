@@ -13,10 +13,10 @@ use anyhow::{Context, Result};
 use async_trait::async_trait;
 use gradient_eval::nix_eval::EvalMode;
 use gradient_eval::pool::{DownloadSink, EvalPoolConfig, EvalWorker};
-use gradient_types::SecretString;
 use gradient_types::fetch_source_allowlist_and_request_validation::{
     ALLOWED_URI_SCHEMES_FOR_ALL_REMOTE_SOURCES, AllowedFetchRequest,
 };
+use gradient_types::{SecretString, repository_url_host_port_path};
 use gradient_util::http::HttpClientForUserSuppliedUrls;
 use gradient_util::http_validation::{DestinationUrlRejectedError, UserUrlDestinationAllowlist};
 use gradient_util::sync::Mutex;
@@ -25,13 +25,14 @@ use gradient_wire::messages::{
     WorkerReportAssignment,
 };
 use gradient_wire::traits::JobReporter;
-use gradient_wire::types::{HttpsGitCredential, InputOutcome};
+use gradient_wire::types::{CredentialScope, HttpsGitCredential, InputOutcome};
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::watch;
 use tokio::time::MissedTickBehavior;
 use tracing::{debug, info, warn};
 
+use super::ssh_client_config::ssh_config_text;
 use crate::nix::evaluation_store_socket::LimitedEvaluationDaemon;
 use crate::proto::job::JobUpdater;
 use gradient_worker_client::connection::ProtoWriter;
@@ -42,6 +43,7 @@ pub struct InputFetchJob {
     pub project: String,
     pub request: String,
     pub ssh_key: Option<SecretString>,
+    pub ssh_key_scope: Option<CredentialScope>,
     pub ssh_host_keys: Vec<GitServerSshHostKey>,
     pub https_git_credentials: Vec<HttpsGitCredential>,
     pub needs_pure_eval_off: bool,
@@ -56,6 +58,8 @@ const FLAKE_LOCK_QUERY_PARAM_NAMES: &[&str] = &["narHash", "rev", "revCount", "l
 const NIX_FETCH_SSH_PRIVATE_KEY_FILE_NAME: &str = "key";
 const FETCH_SSH_TEMPORARY_KNOWN_HOSTS_FILE_NAME: &str = "known_hosts";
 const NIX_FETCH_SSH_LOG_FILE_NAME: &str = "ssh.log";
+const NIX_FETCH_SSH_CONFIG_FILE_NAME: &str = "ssh_config";
+const NIX_FETCH_SSH_HOST_REFUSED_FILE_NAME: &str = "ssh_host_refused";
 const NIX_FETCH_GIT_CREDENTIAL_STORE_FILE_NAME: &str = "git-credentials";
 const NIX_FETCH_MERCURIAL_CONFIG_FILE_NAME: &str = "hgrc";
 const ALLOWED_GIT_PROTOCOLS: &str = "https:http:ssh:git";
@@ -232,6 +236,12 @@ pub(crate) enum InputFetchFailureReason {
     NetworkFailure,
     #[error("{0}")]
     PrivateAddressNotAllowed(String),
+    #[error(
+        "The project's SSH key does not allow the SSH address of an input or one of its submodules. Add the host to \"Hosts for Git Credentials\" in the project settings."
+    )]
+    SshKeyNotAllowed,
+    #[error("The input fetch needs OpenSSH version 10.0 or later on the worker.")]
+    OpenSshTooOld,
     #[error("The input is larger than {} GiB.", MAX_INPUT_BYTES >> 30)]
     SizeLimitExceeded,
     #[error("The download of the input took longer than {} minutes.", MAX_INPUT_DOWNLOAD_TIME.as_secs() / 60)]
@@ -363,7 +373,7 @@ async fn fetch_and_push(
     let FetchTempDirEnv {
         directory,
         environment,
-    } = fetch_credentials_environment(job, binpath_ssh).await?;
+    } = fetch_credentials_environment(job, request, binpath_ssh).await?;
     let canonical = request.get_canonical_fetch_request_json();
     let (fetch_request, eval_mode) =
         match job.needs_pure_eval_off && request.is_tarball_fetch_tree_without_nar_hash() {
@@ -413,7 +423,17 @@ async fn fetch_and_push(
             warn!(fetch_id = %job.fetch_id, %error, "Input fetch did not send host key observations");
         }
     }
-    let response = downloaded?;
+    let response = match downloaded {
+        Ok(response) => response,
+        Err(error) => {
+            return Err(
+                match read_ssh_download_stop_reason_from_temp_files(directory.path()).await {
+                    Some(reason) => error.context(reason),
+                    None => error,
+                },
+            );
+        }
+    };
 
     let store_path = checked_store_path(request, &response)?;
     report
@@ -502,16 +522,12 @@ fn checked_store_path(request: &AllowedFetchRequest, response: &str) -> Result<S
 
 async fn fetch_credentials_environment(
     job: &InputFetchJob,
+    request: &AllowedFetchRequest,
     binpath_ssh: &str,
 ) -> Result<FetchTempDirEnv> {
     let directory = tempfile::tempdir()
         .context("Create a temporary directory for SSH keys, host keys and git credentials")?;
-    let ssh_options = write_ssh_files_and_get_options(
-        directory.path(),
-        job.ssh_key.as_ref().map(SecretString::expose),
-        &job.ssh_host_keys,
-    )
-    .await?;
+    let ssh_options = write_ssh_files_and_get_options(directory.path(), job, request).await?;
     let ssh_command = format!("{binpath_ssh} {ssh_options}");
     let mercurial_config = directory.path().join(NIX_FETCH_MERCURIAL_CONFIG_FILE_NAME);
     tokio::fs::write(&mercurial_config, format!("[ui]\nssh = {ssh_command}\n"))
@@ -551,6 +567,7 @@ fn isolated_fetch_env(
         ("GIT_ALLOW_PROTOCOL", ALLOWED_GIT_PROTOCOLS.to_owned()),
         ("GIT_SSH_COMMAND", ssh_command),
         ("NIX_SSHOPTS", ssh_options),
+        ("SHELL", "/bin/sh".to_owned()),
         ("HGRCPATH", mercurial_config.to_string_lossy().into_owned()),
     ]
     .into_iter()
@@ -626,29 +643,44 @@ fn git_credential_store_environment_variables(store: &Path) -> Vec<(String, Stri
     .collect()
 }
 
-fn quote_for_posix_shell(value: &str) -> String {
+pub(super) fn quote_for_posix_shell(value: &str) -> String {
     format!("'{}'", value.replace('\'', r"'\''"))
 }
 
 async fn write_ssh_files_and_get_options(
     dir: &Path,
-    key: Option<&str>,
-    host_keys: &[GitServerSshHostKey],
+    job: &InputFetchJob,
+    request: &AllowedFetchRequest,
 ) -> Result<String> {
     let known_hosts = dir.join(FETCH_SSH_TEMPORARY_KNOWN_HOSTS_FILE_NAME);
     let log = dir.join(NIX_FETCH_SSH_LOG_FILE_NAME);
 
-    let identity = match key {
+    let config = match &job.ssh_key {
         Some(key) => {
-            let path = dir.join(NIX_FETCH_SSH_PRIVATE_KEY_FILE_NAME);
-            create_new_owner_only_file_with_secret(&path, key)
+            let private_key = dir.join(NIX_FETCH_SSH_PRIVATE_KEY_FILE_NAME);
+            create_new_owner_only_file_with_secret(&private_key, key.expose())
                 .await
                 .context("Write SSH key file")?;
-            format!("-i {}", path.display())
+            let mut scope = job.ssh_key_scope.clone().unwrap_or_default();
+            scope.repositories.extend(
+                request
+                    .url_to_fetch()
+                    .and_then(repository_url_host_port_path),
+            );
+            let refused_file = dir.join(NIX_FETCH_SSH_HOST_REFUSED_FILE_NAME);
+            let config = dir.join(NIX_FETCH_SSH_CONFIG_FILE_NAME);
+            tokio::fs::write(
+                &config,
+                ssh_config_text(&scope, &private_key, &refused_file),
+            )
+            .await
+            .context("Write the SSH config file")?;
+            format!("-F {}", config.display())
         }
-        None => "-o IdentityFile=none".to_owned(),
+        None => "-F /dev/null -o IdentityFile=none".to_owned(),
     };
-    let lines: String = host_keys
+    let lines: String = job
+        .ssh_host_keys
         .iter()
         .map(|key| format_known_hosts_line_for_saved_git_server_host_key(key) + "\n")
         .collect();
@@ -657,7 +689,7 @@ async fn write_ssh_files_and_get_options(
         .context("Write the known_hosts file")?;
 
     Ok(format!(
-        "-F /dev/null {identity} -o IdentitiesOnly=yes -o IdentityAgent=none -o BatchMode=yes -o UserKnownHostsFile={} -o GlobalKnownHostsFile=/dev/null -o StrictHostKeyChecking=accept-new -o HashKnownHosts=no -o FingerprintHash=sha256 -E {}",
+        "{config} -o IdentitiesOnly=yes -o IdentityAgent=none -o BatchMode=yes -o UserKnownHostsFile={} -o GlobalKnownHostsFile=/dev/null -o StrictHostKeyChecking=accept-new -o HashKnownHosts=no -o FingerprintHash=sha256 -E {}",
         known_hosts.display(),
         log.display()
     ))
@@ -680,6 +712,17 @@ fn parse_ssh_host_spec_to_lowercase_host_and_port(spec: &str) -> Option<(String,
         None => (first, 22),
     };
     (!host.is_empty()).then(|| (host.to_lowercase(), port))
+}
+
+async fn read_ssh_download_stop_reason_from_temp_files(
+    dir: &Path,
+) -> Option<InputFetchFailureReason> {
+    if dir.join(NIX_FETCH_SSH_HOST_REFUSED_FILE_NAME).exists() {
+        return Some(InputFetchFailureReason::SshKeyNotAllowed);
+    }
+    let log = tokio::fs::read_to_string(dir.join(NIX_FETCH_SSH_LOG_FILE_NAME)).await;
+    log.is_ok_and(|log| log.contains("Unsupported Match attribute"))
+        .then_some(InputFetchFailureReason::OpenSshTooOld)
 }
 
 async fn read_host_key_observations_from_temp_files_after_nix_input_fetch(
@@ -987,7 +1030,11 @@ mod tests {
                     .and_then(|command| value_after_option_in_ssh_command(command, option))
             };
             let read = |option| path(option).and_then(|p| std::fs::read_to_string(p).ok());
-            let (private_key, known_hosts) = (read("-i"), read("UserKnownHostsFile="));
+            let known_hosts = read("UserKnownHostsFile=");
+            let private_key = read("-F").and_then(|config| {
+                let (_, after) = config.split_once("IdentityFile \"")?;
+                std::fs::read_to_string(after.split_once('"')?.0).ok()
+            });
             let git_credential_store = variable("GIT_CONFIG_VALUE_1")
                 .and_then(|helper| helper.strip_prefix("store --file='"))
                 .and_then(|path| path.strip_suffix('\''))
@@ -1056,6 +1103,7 @@ mod tests {
             project: "p1".into(),
             request: REQUEST.into(),
             ssh_key: ssh_key.map(|key| SecretString::new(key.to_owned())),
+            ssh_key_scope: None,
             ssh_host_keys: vec![
                 GitServerSshHostKey {
                     host: "git.example.org".into(),
@@ -1335,7 +1383,7 @@ mod tests {
             ..
         } = &seen[0];
         let command = value_of_variable(environment, "GIT_SSH_COMMAND");
-        assert!(command.starts_with("/bin/ssh -F /dev/null "), "{command}");
+        assert!(command.starts_with("/bin/ssh -F /"), "{command}");
         for option in [
             "-o IdentitiesOnly=yes",
             "-o IdentityAgent=none",
@@ -1411,21 +1459,282 @@ mod tests {
         assert!(report.received_host_key_observations.lock().is_empty());
     }
 
+    struct RealGit {
+        commands: Vec<Vec<String>>,
+        directory: tempfile::TempDir,
+    }
+
+    impl RealGit {
+        fn new(commands: &[&[&str]]) -> Self {
+            Self {
+                commands: commands
+                    .iter()
+                    .map(|words| words.iter().map(|word| (*word).to_owned()).collect())
+                    .collect(),
+                directory: tempfile::tempdir().unwrap(),
+            }
+        }
+
+        fn with_submodule(url: &str) -> Self {
+            let gitlink = format!("160000,{},s", "1".repeat(40));
+            let git = Self::new(&[
+                &["init", "-q"],
+                &["add", ".gitmodules"],
+                &["update-index", "--add", "--cacheinfo", &gitlink],
+                &["submodule", "update", "--init"],
+            ]);
+            let gitmodules = format!("[submodule \"s\"]\n\tpath = s\n\turl = {url}\n");
+            std::fs::write(git.directory.path().join(".gitmodules"), gitmodules).unwrap();
+            git
+        }
+    }
+
+    #[async_trait]
+    impl InputDownloader for RealGit {
+        async fn download(
+            &self,
+            _: String,
+            _: EvalMode,
+            _: bool,
+            environment: Vec<(String, String)>,
+            _: Option<&str>,
+            _: Arc<dyn DownloadSink>,
+        ) -> Result<String> {
+            for command in &self.commands {
+                let output = tokio::process::Command::new("git")
+                    .args(command)
+                    .current_dir(self.directory.path())
+                    .envs(environment.iter().cloned())
+                    .output()
+                    .await?;
+                anyhow::ensure!(
+                    output.status.success(),
+                    "{}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+            Ok(FETCHED.to_owned())
+        }
+    }
+
+    fn job_with_ssh_key_for(url: &str) -> InputFetchJob {
+        InputFetchJob {
+            request: serde_json::json!({
+                "builtin": "fetchTree",
+                "args": {"type": "git", "url": url, "submodules": true},
+            })
+            .to_string(),
+            ssh_host_keys: Vec::new(),
+            ..job(Some("key"))
+        }
+    }
+
+    fn write_fake_ssh_script(directory: &Path, commands: &str) -> String {
+        use std::os::unix::fs::PermissionsExt;
+        let ssh = directory.join("ssh");
+        std::fs::write(&ssh, format!("#!/bin/sh\n{commands}\n")).unwrap();
+        std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ssh.display().to_string()
+    }
+
+    const ADDRESSES_WITH_A_HOST_IN_THE_PATH: [&str; 4] = [
+        "ssh://git@allowed.invalid/o%40%5Bevil.invalid%5D/r",
+        "git+ssh://git@allowed.invalid/o%40%5Bevil.invalid%5D/r",
+        "ssh://git@allowed.invalid/r?x=%40%5Bevil.invalid%5D/y",
+        "ssh://git@allowed.invalid/o@[evil.invalid]/r",
+    ];
+
+    #[tokio::test]
+    async fn git_gives_ssh_the_host_that_the_address_check_has_seen() {
+        let bin = tempfile::tempdir().unwrap();
+        let arguments = bin.path().join("arguments");
+        let script = format!("printf '%s\\n' \"$@\" > {}\nexit 1", arguments.display());
+        let ssh = write_fake_ssh_script(bin.path(), &script);
+
+        let (mut accepted, mut other_hosts) = (Vec::new(), Vec::new());
+        for address in [
+            "ssh://git@allowed.invalid/o/r",
+            "git+ssh://git@ALLOWED.invalid:2222/o/r@v1:x",
+            "ssh://git@[2001:4860:4860::8888]:23/o/r",
+            "ssh://allowed.invalid/~git/r",
+            "ssh://me%40corp.invalid@allowed.invalid:2222/o/r",
+            "git@allowed.invalid:o/r.git",
+            "git@allowed.invalid:o%40%5Bevil.invalid%5D/r",
+        ]
+        .into_iter()
+        .chain(ADDRESSES_WITH_A_HOST_IN_THE_PATH)
+        {
+            let job = job_with_ssh_key_for(address);
+            let Ok(request) = AllowedFetchRequest::parse(&job.request) else {
+                continue;
+            };
+            accepted.push(address);
+            let url = address.strip_prefix("git+").unwrap_or(address);
+            let git = RealGit::new(&[&["ls-remote", url]]);
+
+            fetch_input(job, &git, &RecordedReport::default(), &ssh).await;
+
+            let text = std::fs::read_to_string(&arguments).unwrap();
+            std::fs::remove_file(&arguments).unwrap();
+            let words: Vec<&str> = text.lines().collect();
+            let [.., destination, _] = words.as_slice() else {
+                panic!("{address}: {words:?}");
+            };
+            let host = destination.rsplit('@').next().unwrap();
+            let port = value_after_option_in_ssh_command(&text, "-p").unwrap_or("22");
+            let reached = Some((host.to_owned(), port.parse().unwrap()));
+            if reached != request.host_and_port() {
+                other_hosts.push((address, reached));
+            }
+        }
+        assert_eq!(other_hosts, []);
+        assert_eq!(accepted.len(), 7, "{accepted:?}");
+    }
+
+    #[tokio::test]
+    async fn ssh_compares_the_path_that_git_sends() {
+        let bin = tempfile::tempdir().unwrap();
+        let settings = bin.path().join("settings");
+        let script = format!("ssh -G \"$@\" > {}\nexit 1", settings.display());
+        let ssh = write_fake_ssh_script(bin.path(), &script);
+        let mut different = Vec::new();
+        for (input, submodule, expected) in [
+            ("/My%20Project/r", "/My%20Project/r", true),
+            ("/My%20Project/r", "/my%20project/R.git", true),
+            ("/My%20Project/r", "/My%20Project/r2", false),
+            ("/o/r%2B1", "/o/r%2B1", true),
+            ("/o/r%2B1", "/o/r+1", true),
+            ("/o/100%25", "/o/100%25", true),
+            ("//srv/r", "//srv/r", true),
+            ("//srv/r", "/srv/r", true),
+            ("//srv/r", "//srv/other", false),
+            ("/o/r.git", "/o/r", true),
+            ("/o/r.git.git", "/o/r.git.git", true),
+            ("/o/r.git.git", "/o/r.git", false),
+            ("/o/r.git.git", "/o/r", false),
+            ("/%7Eu/r", "/%7Eu/r", true),
+            ("/%7Eu/r", "/~u/r", true),
+            ("/%7Eu/r", "/~v/r", false),
+            ("/%7Eu/r", "//~u/r", false),
+            ("//%7Eu/r", "/~u/r", false),
+            ("/o/r", "/o/x/%2E%2E/r", false),
+            ("/o/r", "/%7E/o/r", false),
+            ("/o%2Fr", "/o/r", false),
+            ("/o%2Fr", "/o%2Fr", false),
+            ("/o/%2E%2E/r", "/r", false),
+            ("/o/%2E%2E/r", "/o/%2E%2E/r", false),
+            ("/o/%2A", "/o/secret", false),
+            ("/o/%3F", "/o/s", false),
+            ("/o/r%27", "/o/r%27", false),
+            ("/o/r%22%20exec%20%22true", "/o/secret", false),
+            ("/o/r%0AMatch%20all", "/o/secret", false),
+            ("/o/r%2Cgit-upload-pack%20%2A", "/o/secret", false),
+            ("/o/r%5C", "/o/secret", false),
+        ] {
+            let address = |path: &str| format!("ssh://git@allowed.invalid{path}");
+            let git = RealGit::new(&[&["ls-remote", &address(submodule)]]);
+            let job = job_with_ssh_key_for(&address(input));
+
+            fetch_input(job, &git, &RecordedReport::default(), &ssh).await;
+
+            let text = std::fs::read_to_string(&settings).unwrap();
+            std::fs::remove_file(&settings).unwrap();
+            assert!(text.contains("hostname allowed.invalid"), "{text}");
+            let is_refused = text.contains("\nproxycommand 2> ");
+            let offers_key = text.lines().any(|line| line.starts_with("identityfile /"));
+            assert_ne!(is_refused, offers_key, "{text}");
+            if offers_key != expected {
+                different.push((input, submodule));
+            }
+        }
+        assert_eq!(different, []);
+    }
+
+    #[tokio::test]
+    async fn an_openssh_without_the_command_check_fails_with_the_needed_version() {
+        let bin = tempfile::tempdir().unwrap();
+        let script = r#"while [ "$1" != -E ]; do shift; done
+echo 'Unsupported Match attribute command' >> "$2"
+exit 255"#;
+        let ssh = write_fake_ssh_script(bin.path(), script);
+        let input = "ssh://git@allowed.invalid/o/r";
+        let git = RealGit::new(&[&["ls-remote", input]]);
+        let job = job_with_ssh_key_for(input);
+
+        let outcome = fetch_input(job, &git, &RecordedReport::default(), &ssh).await;
+
+        let message = "The input fetch needs OpenSSH version 10.0 or later on the worker.".into();
+        assert_eq!(outcome, InputOutcome::Failed { message });
+    }
+
+    async fn count_connections() -> (u16, Arc<std::sync::atomic::AtomicUsize>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = count.clone();
+        #[expect(clippy::disallowed_methods, reason = "ends with the test runtime")]
+        tokio::spawn(async move {
+            while listener.accept().await.is_ok() {
+                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+        (port, count)
+    }
+
+    #[tokio::test]
+    async fn a_submodule_of_an_input_reaches_only_a_repository_that_the_project_allows() {
+        let (allowed, allowed_count) = count_connections().await;
+        let (other, other_count) = count_connections().await;
+        let count = |count: &std::sync::atomic::AtomicUsize| {
+            count.swap(0, std::sync::atomic::Ordering::SeqCst)
+        };
+        let input = format!("ssh://git@127.0.0.1:{allowed}/o/r");
+
+        for submodule in [
+            format!("ssh://git@localhost:{other}/o/r"),
+            format!("ssh://git@127.0.0.1:{other}/o/r"),
+            format!("ssh://git@127.0.0.1:{allowed}/o/secret"),
+        ] {
+            let git = RealGit::with_submodule(&submodule);
+            let job = job_with_ssh_key_for(&input);
+            let outcome = fetch_input(job, &git, &RecordedReport::default(), "ssh").await;
+            assert_eq!(
+                (count(&allowed_count), count(&other_count)),
+                (0, 0),
+                "{submodule}"
+            );
+            assert_eq!(
+                outcome,
+                InputOutcome::Failed {
+                    message: InputFetchFailureReason::SshKeyNotAllowed.to_string()
+                }
+            );
+        }
+
+        let git = RealGit::with_submodule(&input);
+        let job = job_with_ssh_key_for(&input);
+        fetch_input(job, &git, &RecordedReport::default(), "ssh").await;
+        assert!(count(&allowed_count) > 0);
+    }
+
     #[test]
     fn ssh_accepts_the_options_and_offers_no_key_of_the_host() {
         let directory = tempfile::tempdir().unwrap();
         let runtime = tokio::runtime::Runtime::new().unwrap();
+        let job = job(None);
+        let request = AllowedFetchRequest::parse(&job.request).unwrap();
         let options = runtime
-            .block_on(write_ssh_files_and_get_options(directory.path(), None, &[]))
+            .block_on(write_ssh_files_and_get_options(
+                directory.path(),
+                &job,
+                &request,
+            ))
             .unwrap();
-        let output = match std::process::Command::new("ssh")
+        let output = std::process::Command::new("ssh")
             .args(options.split_whitespace())
             .args(["-G", "git.example.org"])
             .output()
-        {
-            Ok(output) => output,
-            Err(_) => return eprintln!("skipped: no ssh binary in PATH"),
-        };
+            .expect("start ssh from PATH");
         let settings = String::from_utf8_lossy(&output.stdout);
 
         assert!(output.status.success(), "{output:?}");

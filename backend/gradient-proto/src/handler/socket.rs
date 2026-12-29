@@ -8,7 +8,9 @@ use std::collections::HashSet;
 
 use gradient_db::DbContext;
 use gradient_db::lookup::by_id;
-use gradient_db::projects::load_project_allowed_hosts_and_repos;
+use gradient_db::projects::{
+    load_project_allowed_hosts_and_repos, load_project_allowed_hosts_and_repos_as_stored,
+};
 use gradient_pool::InputRequest;
 use gradient_types::flake_url::repository_url_is_allowed;
 use gradient_types::ids::ProjectId;
@@ -280,6 +282,15 @@ pub(super) async fn send_input_fetch(
         None
     };
     let (ssh_key, ssh_host_keys) = credentials.unzip();
+    let ssh_key_scope = match &ssh_key {
+        Some(_) => load_project_allowed_hosts_and_repos_as_stored(&db.worker_db, fetch.project)
+            .await
+            .inspect_err(|error| {
+                warn!(project_id = %fetch.project, %error, "The server failed to read the hosts and repositories for the project's SSH key. The input fetch can use the key only for the repository of the input.");
+            })
+            .ok(),
+        None => None,
+    };
     let https_git_credentials =
         load_https_git_credentials_for_fetch_input(db, caps.as_ref(), &fetch, request.as_ref())
             .await;
@@ -292,6 +303,7 @@ pub(super) async fn send_input_fetch(
         https_git_credentials,
         needs_pure_eval_off: fetch.needs_pure_eval_off,
         hide_other_evaluations: fetch.hide_other_evaluations,
+        ssh_key_scope,
     };
     send_server_msg(writer, &outbound_message(msg, &mapper)).await
 }
@@ -770,6 +782,43 @@ mod tests {
         server_github_token: Option<&str>,
         then_secret_lookup: impl FnOnce(sea_orm::MockDatabase) -> sea_orm::MockDatabase,
     ) -> std::sync::Arc<gradient_core::ServerState> {
+        state_with_encrypted_project_row(server_github_token, |crypt_file, project| {
+            let https_credentials: Vec<MProjectGitHttpsCredential> =
+                stored_https_credential_password
+                    .map(|password| MProjectGitHttpsCredential {
+                        project: project.id,
+                        host: "github.com".into(),
+                        username: "x-access-token".into(),
+                        password: gradient_sources::encrypt_secret(crypt_file, password).unwrap(),
+                        ..Default::default()
+                    })
+                    .into_iter()
+                    .collect();
+            then_secret_lookup(
+                allowed_hosts_and_repositories(gradient_fixtures::mock::mock_db())
+                    .append_query_results([vec![project]])
+                    .append_query_results([Vec::<MProjectSshHostKey>::new()])
+                    .append_query_results([https_credentials]),
+            )
+        })
+    }
+
+    fn allowed_hosts_and_repositories(db: sea_orm::MockDatabase) -> sea_orm::MockDatabase {
+        db.append_query_results([vec![BTreeMap::from([(
+            "git_credential_hosts",
+            sea_orm::Value::from(vec!["github.com".to_owned()]),
+        )])]])
+        .append_query_results([vec![MTask {
+            repository: "https://example.com/Repo.git".into(),
+            ..gradient_fixtures::rows::task()
+        }]])
+        .append_query_results([Vec::<MTaskFlakeInputOverride>::new()])
+    }
+
+    fn state_with_encrypted_project_row(
+        server_github_token: Option<&str>,
+        worker_db: impl FnOnce(&str, MProject) -> sea_orm::MockDatabase,
+    ) -> std::sync::Arc<gradient_core::ServerState> {
         let crypt_file = tempfile::NamedTempFile::new().unwrap();
         std::fs::write(crypt_file.path(), b"test-secret-key-32-bytes-padding!").unwrap();
         let crypt_file = crypt_file.into_temp_path().keep().unwrap();
@@ -781,32 +830,7 @@ mod tests {
             public_key,
             ..gradient_fixtures::rows::project()
         };
-        let https_credentials: Vec<MProjectGitHttpsCredential> = stored_https_credential_password
-            .map(|password| MProjectGitHttpsCredential {
-                project: project.id,
-                host: "github.com".into(),
-                username: "x-access-token".into(),
-                password: gradient_sources::encrypt_secret(&crypt_file, password).unwrap(),
-                ..Default::default()
-            })
-            .into_iter()
-            .collect();
-        let worker_db = then_secret_lookup(
-            gradient_fixtures::mock::mock_db()
-                .append_query_results([vec![BTreeMap::from([(
-                    "git_credential_hosts",
-                    sea_orm::Value::from(vec!["github.com".to_owned()]),
-                )])]])
-                .append_query_results([vec![MTask {
-                    repository: "https://example.com/repo.git".into(),
-                    ..gradient_fixtures::rows::task()
-                }]])
-                .append_query_results([Vec::<MTaskFlakeInputOverride>::new()])
-                .append_query_results([vec![project]])
-                .append_query_results([Vec::<MProjectSshHostKey>::new()])
-                .append_query_results([https_credentials]),
-        )
-        .into_connection();
+        let worker_db = worker_db(&crypt_file, project).into_connection();
         let server_github_token_file = server_github_token.map(|token| {
             let file = tempfile::NamedTempFile::new().unwrap();
             std::fs::write(file.path(), format!("{token}\n")).unwrap();
@@ -1009,6 +1033,70 @@ mod tests {
                 repositories: vec!["example.com/repo".into()],
             })
         );
+    }
+
+    #[tokio::test]
+    async fn an_input_fetch_names_the_hosts_and_repositories_for_the_ssh_key() {
+        use super::super::inbound::fixture::{TestSession, decode};
+
+        let scope = CredentialScope {
+            hosts: vec!["github.com".into()],
+            repositories: vec!["example.com/Repo".into()],
+        };
+        for (database_works, expected) in [(true, Some(scope)), (false, None)] {
+            let project_db = super::super::SessionHandles::from_state(
+                &state_with_encrypted_project_row(None, |_, project| {
+                    let db = gradient_fixtures::mock::mock_db()
+                        .append_query_results([vec![project]])
+                        .append_query_results([Vec::<MProjectSshHostKey>::new()]);
+                    match database_works {
+                        true => allowed_hosts_and_repositories(db),
+                        false => db.append_query_errors([sea_orm::DbErr::Custom(
+                            "connection lost".into(),
+                        )]),
+                    }
+                }),
+            )
+            .db;
+            let state = gradient_test_support::state::test_state(
+                gradient_fixtures::mock::worker_registration_db(),
+            );
+            let (session, mut sent, _admitted) = TestSession::new(&state).await;
+            let _signals = register_worker_with_secrets(&session.scheduler).await;
+            let fetch = InputFetch {
+                fetch_id: "fetch-1".into(),
+                project: ProjectId::nil(),
+                request: serde_json::json!({
+                    "builtin": "fetchTree",
+                    "args": { "type": "git", "url": "ssh://git@github.com/acme/app" }
+                })
+                .to_string(),
+                needs_secrets: true,
+                needs_pure_eval_off: false,
+                hide_other_evaluations: false,
+            };
+
+            send_input_fetch(
+                &session.writer,
+                &project_db,
+                &session.scheduler,
+                "w1",
+                fetch,
+            )
+            .await
+            .unwrap();
+
+            let frame = sent.try_recv().map(decode);
+            let Ok(ServerMessage::FetchInput {
+                ssh_key: Some(_),
+                ssh_key_scope,
+                ..
+            }) = frame
+            else {
+                panic!("Expected one FetchInput frame with a key, but got {frame:?}.");
+            };
+            assert_eq!(ssh_key_scope, expected);
+        }
     }
 
     #[test]

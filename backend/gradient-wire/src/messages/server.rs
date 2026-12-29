@@ -195,6 +195,8 @@ pub enum ServerMessage {
         needs_pure_eval_off: bool,
         #[proto(78, default)]
         hide_other_evaluations: bool,
+        #[proto(80, default)]
+        ssh_key_scope: Option<CredentialScope>,
     },
 
     InputProgress {

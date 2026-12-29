@@ -4,6 +4,8 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+use percent_encoding::percent_decode_str;
+use std::borrow::Cow;
 use std::fmt;
 use std::str::FromStr;
 
@@ -260,6 +262,33 @@ pub fn task_name_prefix_from_url(repository: &RepositoryUrl) -> String {
 }
 
 pub fn repository_url_key(url: &str) -> Option<String> {
+    let (host, port, path) = split_repository_url(url)?;
+    let path = repository_path_without_edge_slashes_or_git_suffix(&path);
+    Some(format!("{host}{port}/{path}").to_ascii_lowercase())
+}
+
+pub fn repository_url_host_port_path(url: &str) -> Option<String> {
+    let (host, port, raw_path) = split_repository_url(url)?;
+    let decoded_path = match url.contains("://") {
+        true if raw_path.to_ascii_lowercase().contains("%2f") => return None,
+        true => percent_decode_str(&raw_path).decode_utf8().ok()?,
+        false => Cow::from(raw_path.strip_prefix('/').unwrap_or(&raw_path)),
+    };
+    if decoded_path.split('/').any(|segment| segment == "..") {
+        return None;
+    }
+    let path = repository_path_without_edge_slashes_or_git_suffix(&decoded_path);
+    let path = match decoded_path.starts_with('/') && path.starts_with('~') {
+        true => format!("/{path}"),
+        false => path.to_owned(),
+    };
+    Some(match host.contains(':') {
+        true => format!("[{host}]{port}/{path}"),
+        false => format!("{host}{port}/{path}"),
+    })
+}
+
+fn split_repository_url(url: &str) -> Option<(String, String, String)> {
     let address = AddressParts::parse_address(url).ok()?;
     let without_fragment = url.split('#').next().unwrap_or(url);
     let parsed: RepositoryUrl = split_query(without_fragment).0.parse().ok()?;
@@ -273,9 +302,20 @@ pub fn repository_url_key(url: &str) -> Option<String> {
         .filter(|port| *port != default_port)
         .map(|port| format!(":{port}"))
         .unwrap_or_default();
-    let path = parsed.repository_path.trim_matches('/');
-    let path = path.strip_suffix(".git").unwrap_or(path);
-    Some(format!("{}{port}/{path}", parsed.git_server_host_name).to_ascii_lowercase())
+    Some((parsed.git_server_host_name, port, parsed.repository_path))
+}
+
+fn repository_path_without_edge_slashes_or_git_suffix(path: &str) -> &str {
+    let path = path.trim_matches('/');
+    strip_git_suffix(path).unwrap_or(path)
+}
+
+pub fn strip_git_suffix(path: &str) -> Option<&str> {
+    path.rsplit_once('.')
+        .filter(|(name, suffix)| {
+            suffix.eq_ignore_ascii_case("git") && !name.is_empty() && !name.ends_with('/')
+        })
+        .map(|(name, _)| name)
 }
 
 pub fn repository_url_is_allowed(scope: &CredentialScope, url: &str) -> bool {
@@ -404,6 +444,55 @@ mod tests {
             Some("git.example:2222/r")
         );
         assert_eq!(repository_url_key("github:acme/app"), None);
+    }
+
+    #[test]
+    fn repository_url_host_port_path_keeps_upper_case_and_brackets() {
+        for (url, expected) in [
+            ("git@github.com:Acme/App.git", "github.com/Acme/App"),
+            ("https://git.example:443/Acme/App", "git.example/Acme/App"),
+            ("ssh://git@[2001:db8::1]:23/srv/R", "[2001:db8::1]:23/srv/R"),
+        ] {
+            assert_eq!(
+                repository_url_host_port_path(url).as_deref(),
+                Some(expected),
+                "{url}"
+            );
+        }
+    }
+
+    #[test]
+    fn repository_url_host_port_path_is_the_path_that_git_sends() {
+        for (url, expected) in [
+            ("ssh://git@a.example/My%20Project/r", Some("My Project/r")),
+            ("ssh://git@a.example/o/r%2B1%2egit", Some("o/r+1")),
+            ("ssh://git@a.example/o/100%25", Some("o/100%")),
+            ("ssh://git@a.example/o/r/.git", Some("o/r/.git")),
+            ("ssh://git@a.example/o/r/.git/", Some("o/r/.git")),
+            ("git@a.example:.git", Some(".git")),
+            ("git@a.example:o/R.GIT", Some("o/R")),
+            ("git@a.example:o/r.GIT.git", Some("o/r.GIT")),
+            ("git@a.example:o/rgit", Some("o/rgit")),
+            ("ssh://git@a.example//srv/r", Some("srv/r")),
+            ("ssh://git@a.example/%7Eu/r", Some("~u/r")),
+            ("ssh://git@a.example//%7Eu/r", Some("/~u/r")),
+            ("git@a.example:~u/r", Some("~u/r")),
+            ("git@a.example:/~u/r", Some("~u/r")),
+            ("git@a.example://~u/r", None),
+            ("git@a.example:o%20x/r%2Fs", Some("o%20x/r%2Fs")),
+            ("ssh://git@a.example/o%2Fr", None),
+            ("ssh://git@a.example/%2f~u/r", None),
+            ("ssh://git@a.example/o/../r", None),
+            ("ssh://git@a.example/o/%2E./r", None),
+            ("git@a.example:../r", None),
+            ("ssh://git@a.example/o/r%FF", None),
+        ] {
+            assert_eq!(
+                repository_url_host_port_path(url),
+                expected.map(|path| format!("a.example/{path}")),
+                "{url}"
+            );
+        }
     }
 
     #[test]

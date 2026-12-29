@@ -1229,6 +1229,7 @@ fn fetch_input_drops_ssh_host_keys_below_version_63() {
         https_git_credentials: Vec::new(),
         needs_pure_eval_off: false,
         hide_other_evaluations: false,
+        ssh_key_scope: None,
     };
     assert_eq!(
         from_bytes::<ServerMessage>(to_bytes(&msg, since).unwrap(), since).unwrap(),
@@ -1372,6 +1373,7 @@ fn fetch_input_https_git_credentials_carries_secret_round_trip_at_protocol_versi
         }],
         needs_pure_eval_off: false,
         hide_other_evaluations: false,
+        ssh_key_scope: None,
     };
     assert!(msg.carries_secret());
     assert_eq!(
@@ -1395,6 +1397,7 @@ fn fetch_input_needs_pure_eval_off_round_trips_at_version_71_and_is_dropped_belo
         https_git_credentials: Vec::new(),
         needs_pure_eval_off: true,
         hide_other_evaluations: false,
+        ssh_key_scope: None,
     };
     assert_eq!(
         from_bytes::<ServerMessage>(to_bytes(&msg, since).unwrap(), since).unwrap(),
@@ -1424,6 +1427,7 @@ fn fetch_input_hide_other_evaluations_round_trips_at_version_78_and_is_dropped_b
         https_git_credentials: Vec::new(),
         needs_pure_eval_off: false,
         hide_other_evaluations: true,
+        ssh_key_scope: None,
     };
     let received_at = |version: u16| {
         let ServerMessage::FetchInput {
@@ -1437,6 +1441,39 @@ fn fetch_input_hide_other_evaluations_round_trips_at_version_78_and_is_dropped_b
     };
     assert!(received_at(HIDE_OTHER_EVAL_STORE_PATHS_SINCE));
     assert!(!received_at(HIDE_OTHER_EVAL_STORE_PATHS_SINCE - 1));
+}
+
+#[test]
+fn fetch_input_ssh_key_scope_round_trips_at_version_80_and_is_dropped_below() {
+    use crate::codec::{from_bytes, to_bytes};
+    use crate::messages::ServerMessage;
+    use crate::types::CredentialScope;
+
+    let scope = CredentialScope {
+        hosts: vec!["git.example".into()],
+        repositories: vec!["other.example/Org/repo".into()],
+    };
+    let msg = ServerMessage::FetchInput {
+        fetch_id: "f1".into(),
+        project: "p".into(),
+        request: "{}".into(),
+        ssh_key: Some("key".into()),
+        ssh_host_keys: Vec::new(),
+        https_git_credentials: Vec::new(),
+        needs_pure_eval_off: false,
+        hide_other_evaluations: false,
+        ssh_key_scope: Some(scope.clone()),
+    };
+    let received_at = |version: u16| {
+        let ServerMessage::FetchInput { ssh_key_scope, .. } =
+            from_bytes(to_bytes(&msg, version).unwrap(), version).unwrap()
+        else {
+            panic!("decoded a different message");
+        };
+        ssh_key_scope
+    };
+    assert_eq!(received_at(80), Some(scope));
+    assert_eq!(received_at(79), None);
 }
 
 #[test]

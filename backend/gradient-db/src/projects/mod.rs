@@ -105,6 +105,21 @@ pub async fn load_project_allowed_hosts_and_repos<C: ConnectionTrait>(
     db: &C,
     project: ProjectId,
 ) -> Result<CredentialScope, DbErr> {
+    load_project_credential_scope(db, project, repository_url_key).await
+}
+
+pub async fn load_project_allowed_hosts_and_repos_as_stored<C: ConnectionTrait>(
+    db: &C,
+    project: ProjectId,
+) -> Result<CredentialScope, DbErr> {
+    load_project_credential_scope(db, project, repository_url_host_port_path).await
+}
+
+async fn load_project_credential_scope<C: ConnectionTrait>(
+    db: &C,
+    project: ProjectId,
+    repository_text: fn(&str) -> Option<String>,
+) -> Result<CredentialScope, DbErr> {
     let hosts = EProject::find_by_id(project)
         .select_only()
         .column(CProject::GitCredentialHosts)
@@ -129,7 +144,7 @@ pub async fn load_project_allowed_hosts_and_repos<C: ConnectionTrait>(
         .iter()
         .map(|task| task.repository.as_str())
         .chain(overrides.iter().filter_map(|row| row.url.as_deref()))
-        .filter_map(repository_url_key)
+        .filter_map(repository_text)
         .collect();
     repositories.sort();
     repositories.dedup();

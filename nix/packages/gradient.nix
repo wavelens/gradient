@@ -16,6 +16,7 @@
 , gradient-nix
 , libgit2
 , libssh2
+, openssh
 , openssl
 , pkg-config
 , pkgs
@@ -205,7 +206,7 @@ craneLib.buildPackage (commonArgs // rec {
       cargoNextestExtraArgs = "--no-fail-fast --retries 2";
       doInstallCargoArtifacts = false;
 
-      nativeCheckInputs = [ cacert e2fsprogs git gradient-nix postgresql_19 postgresqlTestHook python3 ]
+      nativeCheckInputs = [ cacert e2fsprogs git gradient-nix openssh postgresql_19 postgresqlTestHook python3 ]
         ++ lib.optional stdenv.hostPlatform.isLinux virtiofsd;
       postgresqlTestUserOptions = "LOGIN CREATEDB";
       postgresqlExtraSettings = ''
