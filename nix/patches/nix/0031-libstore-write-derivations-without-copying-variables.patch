@@ -1,0 +1,37 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Dennis Wuitz <dennis.wuitz@wavelens.io>
+Date: Tue, 29 Dec 2026 04:17:35 +0100
+Subject: [PATCH] libstore: write derivations without copying variables
+
+`unparse` used to copy the full map of environment variables of
+derivations with structured attributes, only to add `__json`. Sort
+string references instead.
+---
+ src/libstore/derivation/aterm.cc | 7 ++++---
+ 1 file changed, 4 insertions(+), 3 deletions(-)
+
+diff --git a/src/libstore/derivation/aterm.cc b/src/libstore/derivation/aterm.cc
+index 438baf4..dc87175 100644
+--- a/src/libstore/derivation/aterm.cc
++++ b/src/libstore/derivation/aterm.cc
+@@ -839,7 +839,7 @@ std::string unparse(const Derivation<Inputs, Out> & drv, const StoreDirConfig &
+ 
+     s += ',';
+ 
+-    auto unparseEnv = [&](const StringPairs & atermEnv) {
++    auto unparseEnv = [&](const auto & atermEnv) {
+         printMap(
+             s,
+             atermEnv,
+@@ -849,8 +849,9 @@ std::string unparse(const Derivation<Inputs, Out> & drv, const StoreDirConfig &
+ 
+     StructuredAttrs::checkKeyNotInUse(drv.env);
+     if (drv.structuredAttrs) {
+-        StringPairs scratch = drv.env;
+-        scratch.insert(drv.structuredAttrs->unparse());
++        auto structuredAttrs = drv.structuredAttrs->unparse();
++        std::map<std::string_view, std::string_view> scratch{drv.env.begin(), drv.env.end()};
++        scratch.insert(structuredAttrs);
+         unparseEnv(scratch);
+     } else {
+         unparseEnv(drv.env);
