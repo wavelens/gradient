@@ -10,6 +10,7 @@ use super::build_log_upload::BuildLogChunkWriter;
 use crate::DbContext;
 use crate::build_log_chunks::LogAttempt;
 use anyhow::{Context, Result};
+use gradient_api_types::repository_login_removal::redact_credentials_in_text;
 use gradient_entity::ids::BuildAttemptId;
 use gradient_types::*;
 use sea_orm::sea_query::Expr;
@@ -251,11 +252,11 @@ pub(super) async fn insert_evaluation_message<C: ConnectionTrait>(
 }
 
 fn storable_message_text(message: &str) -> String {
-    let mut text =
+    let without_url_logins =
         gradient_util::http_base_url::remove_user_name_and_password_from_urls_in_error_text(
             message,
-        )
-        .replace('\0', "");
+        );
+    let mut text = redact_credentials_in_text(&without_url_logins).replace('\0', "");
     if text.len() > MAX_EVALUATION_MESSAGE_BYTES {
         text.truncate(text.floor_char_boundary(MAX_EVALUATION_MESSAGE_BYTES));
         text.push_str(" [truncated]");
@@ -395,6 +396,45 @@ mod tests {
 
         assert!(text.starts_with("aé") && text.ends_with(" [truncated]"));
         assert!(text.len() <= MAX_EVALUATION_MESSAGE_BYTES + " [truncated]".len());
+    }
+
+    #[tokio::test]
+    async fn messages_of_the_server_and_of_older_workers_are_stored_without_logins() {
+        let evaluation = EvaluationId::now_v7();
+        let db = gradient_fixtures::shape::shape()
+            .evaluation(evaluation)
+            .into_database()
+            .await;
+        let connection = db.connection();
+        let refusal = |login: &str| {
+            format!(
+                "The server rejected the evaluation result from the worker: 'git+https://{login}h/r' \
+                 and '{login}h:r' name the same input"
+            )
+        };
+
+        insert_evaluation_message(
+            &connection,
+            evaluation,
+            MessageLevel::Error,
+            refusal("me:SEC/RET@"),
+            None,
+        )
+        .await
+        .unwrap();
+        let warning = (MessageLevel::Warning, refusal("me:SEC?RET@"));
+        insert_evaluation_messages(&connection, evaluation, &[warning], "nix-eval")
+            .await
+            .unwrap();
+
+        let stored: Vec<String> = db
+            .rows::<EEvaluationMessage>()
+            .await
+            .into_iter()
+            .map(|row| row.message)
+            .collect();
+        assert_eq!(stored, [refusal(""), refusal("")]);
+        db.finish().await;
     }
 
     #[tokio::test]
