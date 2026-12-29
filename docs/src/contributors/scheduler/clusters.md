@@ -147,9 +147,9 @@ flowchart LR
 | Rule | Effect |
 |---|---|
 | Task without `multi_node_evaluation` | No split |
-| No learned costs for the task | No split. The first evaluation of a task stays on one worker |
+| No learned costs for the task, or no measured time on one worker in the last 30 days | No split. Keep the first evaluation of a task on one worker. Do the same for the first evaluation after 30 days without a measurement on one worker. |
 | Seats | Distinct idle eval workers, at most `MAX_SPLIT_MEMBERS` (4). Workers with the `federate` capability and workers that a proxy added are excluded |
-| Member count | The cost planner can pick the count with the shortest predicted wall clock. Fewer than 2 members: no split |
+| Member count | The cost planner can compare predicted real time across all member counts. See [Split Forecast](#split-forecast). Member count below 2 -> no split. |
 | One transaction | No open eval dispatch of the evaluation, then the `cluster_job` row, the members and the `eval_split` row |
 | Placement | A worker can seat a member only with free memory of at least `min_free_ram_mb`, the largest `max_peak_rss_mb` of the task. `federate` workers never seat a member |
 | Too few free seats | `cluster-dispatch` can drop the companions with the highest `eval_index` down to the fillable seats. Below 2 fillable seats, the cluster gets deleted on the same pass |
@@ -157,6 +157,27 @@ flowchart LR
 
 - The in-memory set of decided evaluations can only save work. A restart can repeat a decision.
 - Split clusters never wait for an aging reservation.
+
+### Split Forecast
+
+`forecast_wall_ms` can predict the elapsed time for each member count in `backend/gradient-scheduler/src/eval_split/planner.rs` from the learned costs of tasks.
+
+| Members | Predicted Time |
+|---|---|
+| 1 | One worker: startup of every set + total work / 4 subprocesses |
+| 2 or more | Assign each shard to the first free member. Members pay for set startup once. Setup is 10 s. Shards add 250 ms each. Multiply the work of each shard by the repeat factor. |
+
+- Repeat factor: `1 + share * (members - 1)`. Shared work: the parts of the work that all members repeat because the attributes use the same Nix values. `0`: independent attributes. `1`: all members do all work.
+- Learned share: `(total member time / time on one worker - 1) / (members - 1)`, limited to 0 to 1. Total member time is the sum over members from the first taken shard to the last finished shard
+- Unknown share: `0.4`, until the first complete split evaluation of the task and after 30 days without one
+- A split can only proceed when the predicted time is at most 90% of the time with one worker. The winner is the smallest member count that is within 5% of the fastest one. Unclear data can leave the evaluation on a single worker.
+
+| Example | Decision |
+|---|---|
+| Independent packages | 24 independent packages, 50 s on one worker: about 41 s predicted for 3 members with the unknown share, 35 s with the learned share of 0.23. Split |
+| Common work | perl and python package sets of nixpkgs, 33.7 s on one worker, 47 s measured with 3 members: learned share of 1. One worker |
+
+[Cost Estimates](../eval-metrics.md#cost-estimates) can explain the measurements behind the forecast.
 
 ### Members
 
@@ -168,6 +189,7 @@ flowchart LR
 - Member keys get one job each from the eval assignment pass.
 - Open eval `dispatched_job` rows keep an evaluation in the dispatched state.
 - Evaluation aborts cancel every possible member key.
+- Members attach a root for garbage collection to the source before download and keep it through the end of the evaluation.
 
 ### Shard Queue
 
@@ -190,10 +212,17 @@ flowchart LR
 - The server can only answer `Finished`, when no shard is `Queued` or `Running`.
 - A member can have at most two running shards. A worker can request a second shard with the first shard still on the list. The second shard can keep other evaluation subprocesses busy while the slow attribute can finish the first. Servers older than protocol 55 receive one shard at a time.
 
-- All shard requests get an immediate response at any stage (no source yet, no plan yet, or shards to fetch). Previous evaluation results from the same worker never delay that response. Source reports and plan reports go into storage before the server can read the next message on that connection.
+- Requests from members without a running shard wait on the server for up to 20 seconds until work is available. Sources, plans, returned shards and last completed shards each trigger an immediate response. `Wait` is the response after 20 seconds.
+- Waiting requests check the database every second. Another server instance can change the queue.
+- All lookups and acquisitions first lock the assignment of the request. A request with a closed assignment can receive only `Wait`. It can never receive a shard. A retry with the same worker and job key can create a new assignment.
+- The server can hold at most one waiting request per job key. A new request can end the old request without a response.
+- Connection loss and server shutdown also end the wait with `Wait`.
+- Requests that contain shards in `held` get an immediate response. Members can use `Wait` to split running shards across free subprocesses.
+- Previous evaluation results from the same worker never delay the response to a shard request. Source reports and plan reports go into storage before the server can read the next message on that connection.
 - The `Done` marks for reported `finished` shards wait in the job event lane behind those evaluation results. `Done` shards always have a committed result.
-- The job take step can treat the shard as held before arrival of the `Done` mark. The server response is then `Wait`, not `Finished`, because the shard is still `Running`.
+- The job take step can treat the shard as held before arrival of the `Done` mark. The server can answer `Finished` only after that mark, because the shard is still `Running`.
 - Failed `Done` marks leave the shard as `Running`. Later job takes return the shard to the queue.
+- Panics during checks or saves of evaluation results by the server cause the evaluation to fail with an error message. The evaluation does not complete without the derivations of that result.
 
 ### Recovery
 

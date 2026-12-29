@@ -220,6 +220,7 @@ A cluster member with the role `split-evaluation-primary` or `split-evaluation-c
 | End | `Finished`: send `EvalStats`, then `JobCompleted` |
 
 - A `Wait` response can pause a member for `retry_after_ms` (1000 ms). A member with a running shard can poll again after the pause. That member can also poll sooner when the shard completes.
+- The server can answer a waiting companion as soon as the primary announced the source.
 - Only the primary can report `EvaluatingFlake` and `EvaluatingDerivations`.
 - A 30 s flush timer uploads new eval cache rows while shards are running, up to 4 segments at a time. One final upload follows the last shard.
 - Message shapes: [Split Evaluation Messages](messages.md#split-evaluation-messages).

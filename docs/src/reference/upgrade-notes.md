@@ -647,6 +647,13 @@ Changes that give code or people access to project secrets need the new project 
 - Gradient retries failed deliveries of outgoing webhooks and notifications for 24 hours. The delivery history has a **Send again** button.
 - Mail actions send only to verified addresses of active accounts, including through a team and to domains in `email.unregisteredRecipientDomains`. Other addresses get no mail after the upgrade. Instances without `email.requireVerification` behave the same way. New password accounts on those instances have unverified addresses. Add the domain to `email.unregisteredRecipientDomains` and list the address as a recipient. Existing accounts keep their verified status. Set the option together with the upgrade. One action can have at most 50 recipients.
 
+### Split Evaluations
+
+- Database migrations add the table `eval_task_cost` for the measured evaluation time of each task.
+- First evaluations after the upgrade go to one worker as measurements for later splits. Splits start with the next evaluation.
+- Measured values expire after 30 days. Tasks that always split get one evaluation on a single worker again after that.
+- Tasks without a successful evaluation on one worker never split.
+
 ## 2.1
 
 ### Storage Backlog Limit

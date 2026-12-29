@@ -11,7 +11,7 @@ Evaluations produce metrics, collected the same way build jobs collect resource 
 flowchart LR
     sub[eval subprocess] -->|stats delta per request| worker[Worker]
     worker -->|EvalStats| server[Server]
-    server --> tables[(evaluation_metric,<br/>evaluation_attr_cost,<br/>flake_output_node,<br/>eval_set_cost, eval_subtree_cost)]
+    server --> tables[(evaluation_metric,<br/>evaluation_attr_cost,<br/>flake_output_node,<br/>eval_set_cost, eval_subtree_cost,<br/>eval_task_cost)]
     tables --> board[Job Board: Evals]
     tables --> rule[EstimatedTimeRule: p95 RAM per task]
 ```
@@ -25,6 +25,7 @@ flowchart LR
 | `flake_output_node` | The walked flake-output tree: `path`, `parent`, `name`, `kind`, `is_derivation`, `drv_path` |
 | `eval_set_cost` | Per task and split attribute set: estimated startup cost (`startup_ms`), averaged peak RSS (`peak_rss_mb`), largest peak RSS (`max_peak_rss_mb`), sample count |
 | `eval_subtree_cost` | Per task and subtree (one child of a split set): estimated attribute count, wall clock per attribute, sample count |
+| `eval_task_cost` | Per task: the average elapsed time for one worker (`single_worker_mean_ms`), the member count and total member time of the latest split evaluation (`worker_count`, `total_member_shard_span_ms`) and one timestamp for each measurement |
 | `eval_cost_report` | Per evaluation and job: the staged `EvalStats` totals, sets and subtrees, deleted after the merge |
 
 - The Nix stats do not contain the phase columns.
@@ -40,7 +41,7 @@ flowchart LR
 
 ## Cost Estimates
 
-Two estimate tables predict the cost for each flake part. Paths persist across commits. Segment lists (`text[]`) hold those paths.
+Three estimate tables predict the cost for each flake part and task. Paths persist across commits. Segment lists (`text[]`) hold those paths.
 
 - Split sets hold the attribute path before the first wildcard of a listing call (`packages.*.*` -> `[packages]`).
 - The merged report of an evaluation updates the rows of the task once, with a moving average. The new sample and the stored value each weigh half.
@@ -50,6 +51,9 @@ Two estimate tables predict the cost for each flake part. Paths persist across c
 - Members of a split evaluation can report the same set. Merged sets keep the median startup sample and the largest peak RSS. Subtrees with one path add up.
 - `max_peak_rss_mb`: the largest sample, not an average. Members of a split evaluation need this much free RAM on each worker.
 - Rows without an update for 30 days disappear on the next report of the task.
+- A split evaluation never changes the time on one worker or the averages of known subtrees. New subtrees enter with their time divided by the growth of the total work. The largest peak RSS can still rise.
+- A split evaluation counts as a measurement only after success. At least 2 members must finish every shard at the first attempt. The total member time must be at least half of the time on one worker, because shorter times come from cached results.
+- Failed evaluations on one worker update the set and subtree costs, but not the time on one worker.
 - Tables take one statement per 1000 rows, never one per attribute.
 
 ## RAM Routing

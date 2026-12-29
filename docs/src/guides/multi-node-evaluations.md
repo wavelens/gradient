@@ -31,9 +31,10 @@ Server-side decisions happen once per evaluation, before routing. Splits require
 
 | Condition | Rule |
 |---|---|
-| History | The task has a finished evaluation. The first evaluation stays on one worker |
+| History | The task has a successful evaluation on one worker within the last 30 days. The first evaluation stays on one worker |
 | Idle workers | At least 2 eval workers without a running evaluation. At most 4 workers share one evaluation |
 | Gain | The predicted wall clock with the split stays at or below 90 % of one worker alone |
+| Repeated work | The packages share little common work. Every worker computes common Nix values again. The server can learn the repeated part from the first complete split and then keep such tasks on one worker |
 | Free RAM | Every worker needs free RAM for the largest set peak of the task |
 | Placement | Too few free workers shrink the split. Below 2 workers, or after 30 s without placement, the evaluation runs on one worker |
 

@@ -134,6 +134,7 @@ The message definitions live in `backend/gradient-wire/src/messages` and cover e
 
 - `EvalShardSpec` fields: a `pattern`, the attribute path `set` before the first wildcard, and the `children` batch.
 - `finished` fields: the shard id and the deferred sets found while listing the shard.
+- A worker without work can wait up to 20 s for the answer to `EvalShardRequest`. The answer arrives as soon as there is work.
 - See [Split Evaluations](../scheduler/clusters.md#split-evaluations) for the server side.
 
 ## Evaluation Messages
