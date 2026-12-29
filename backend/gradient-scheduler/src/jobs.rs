@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-use std::cell::{Cell, LazyCell};
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -931,16 +931,15 @@ impl OtherWorkerForecast {
         &self,
         start_delay_secs: f64,
         needed_ram_mb: u64,
-        starts_now: impl FnOnce() -> bool,
+        starts_now: bool,
     ) -> Option<usize> {
-        let starts_now = LazyCell::new(starts_now);
         let mut available_ram_mb = self.available_ram_mb;
         self.slots_by_free_after
             .iter()
             .take_while(|slot| slot.free_after.as_secs_f64() < start_delay_secs)
             .position(|slot| {
                 let Some(released_mb) = slot.ram_mb_released_by_job else {
-                    return *starts_now;
+                    return starts_now;
                 };
                 available_ram_mb = available_ram_mb.map(|mb| mb + released_mb);
                 needed_ram_mb == 0
@@ -2530,6 +2529,7 @@ impl JobTracker {
                 if ready_secs < start_delay_secs
                     && build.critical_path_seconds < NO_WAIT_DOWNSTREAM_BUILD_SECONDS);
             let starts_at_once = Cell::new(false);
+            let own_score = job_score_minus_wait_until_free(own, None);
             let sooner = higher_scoring_workers
                 .iter()
                 .enumerate()
@@ -2542,15 +2542,29 @@ impl JobTracker {
                 })
                 .filter_map(|(i, other)| {
                     let forecast = forecasts_by_worker.get(&other.worker_id)?;
-                    let starts_now = || {
-                        let metrics = contexts[i].metrics.map(|metrics| WorkerMetricsView {
-                            ram_reserved_for_waiting_build_mb: metrics
-                                .ram_reserved_for_waiting_build_mb
-                                + forecast.claimed_ram_mb,
-                            ..metrics
-                        });
-                        other.time_until_free.is_none()
-                            && wins(&self.score_job(
+                    let start_index = |starts_now| {
+                        forecast.first_start_index(
+                            start_delay_secs,
+                            self.ram_mb_beside_waiting_build(
+                                &other.worker_id,
+                                job_id,
+                                needed_ram_mb(other),
+                            ),
+                            starts_now,
+                        )
+                    };
+                    let index_if_it_starts_now = start_index(true)?;
+                    let score_now = other
+                        .time_until_free
+                        .is_none()
+                        .then(|| {
+                            let metrics = contexts[i].metrics.map(|metrics| WorkerMetricsView {
+                                ram_reserved_for_waiting_build_mb: metrics
+                                    .ram_reserved_for_waiting_build_mb
+                                    + forecast.claimed_ram_mb,
+                                ..metrics
+                            });
+                            self.score_job(
                                 job_id,
                                 job,
                                 &score_worker_job_by_missing_inputs(other.local_store, job),
@@ -2563,17 +2577,20 @@ impl JobTracker {
                                 },
                                 &[],
                                 own.scored_at,
-                            ))
+                            )
+                        })
+                        .filter(wins);
+                    if score_now
+                        .as_ref()
+                        .is_some_and(|sc| job_score_minus_wait_until_free(sc, None) < own_score)
+                    {
+                        return None;
+                    }
+                    let index = if score_now.is_some() {
+                        index_if_it_starts_now
+                    } else {
+                        start_index(false)?
                     };
-                    let index = forecast.first_start_index(
-                        start_delay_secs,
-                        self.ram_mb_beside_waiting_build(
-                            &other.worker_id,
-                            job_id,
-                            needed_ram_mb(other),
-                        ),
-                        starts_now,
-                    )?;
                     Some((i, index, forecast.slots_by_free_after[index].free_after))
                 })
                 .inspect(|(_, _, free_after)| starts_at_once.set(free_after.is_zero()))
@@ -2592,7 +2609,6 @@ impl JobTracker {
                 skipped_jobs.push((job_id, own, job.ready_at(), other.worker_id.clone()));
                 continue;
             }
-            let own_score = job_score_minus_wait_until_free(own, None);
             let better = higher_scoring_workers
                 .iter()
                 .zip(&contexts)
@@ -8389,6 +8405,91 @@ mod tests {
         assert_eq!(
             take_build(&mut tracker, "w1", None, &ready, &late).as_deref(),
             Some("build:a")
+        );
+    }
+
+    fn claim_build_by_idle_workers(
+        start_delay_and_missing_input_secs: &[(f64, usize)],
+        own_samples: u32,
+    ) -> Vec<String> {
+        const INPUTS_PER_DOWNLOAD_SECOND: usize = 5;
+        let hashes = store_path_hashes(100 * INPUTS_PER_DOWNLOAD_SECOND);
+        let workers: Vec<_> = start_delay_and_missing_input_secs
+            .iter()
+            .zip(1..)
+            .map(|((delay_secs, missing_secs), number)| {
+                let held = &hashes[missing_secs * INPUTS_PER_DOWNLOAD_SECOND..];
+                (
+                    format!("w{number}"),
+                    *delay_secs,
+                    WorkerStorePathBloomFilter::from_store_path_hash_parts(held),
+                )
+            })
+            .collect();
+        let instance = InstanceContext {
+            starts_after_idle_by_worker: Arc::new(
+                workers
+                    .iter()
+                    .flat_map(|(id, delay_secs, _)| {
+                        scoring_context_with_start_delay(*delay_secs)
+                            .starts_after_idle_by_worker
+                            .get("w1")
+                            .map(|samples| (id.clone(), samples.clone()))
+                    })
+                    .collect(),
+            ),
+            ..Default::default()
+        };
+        let policy = gradient_pool::score::policy_for(gradient_types::ScoringPolicy::ResourceAware);
+        workers
+            .iter()
+            .filter(|(id, _, store)| {
+                let others: Vec<_> = workers
+                    .iter()
+                    .filter(|(other, ..)| other != id)
+                    .map(|(other, _, store)| HigherScoringWorker {
+                        caps: Some(idle_build_caps()),
+                        ..higher_scoring_worker(other, Some(store), 1)
+                    })
+                    .collect();
+                let mut tracker = JobTracker::new();
+                let build = build_with_inputs(&hashes, 16_500_000, |build| {
+                    build.estimate = BuildEstimate::fixed(None, Some(10_000), own_samples);
+                });
+                tracker.add_pending("build:a".into(), build);
+                tracker
+                    .take_best_of_kind(
+                        id,
+                        &ProjectAccess::AllProjects,
+                        Some(&idle_build_caps()),
+                        Some(store),
+                        &JobKind::Build,
+                        &*policy,
+                        &instance,
+                        &[],
+                        &others,
+                    )
+                    .is_some()
+            })
+            .map(|(id, ..)| id.clone())
+            .collect()
+    }
+
+    #[test]
+    fn one_worker_takes_build_across_start_delays() {
+        let workers = [
+            &[(50.0, 0), (0.0, 100)][..],
+            &[(50.0, 0), (0.0, 20)],
+            &[(50.0, 0), (0.0, 0)],
+            &[(50.0, 0), (20.0, 50), (0.0, 100)],
+            &[(50.0, 50), (20.0, 0), (0.0, 100)],
+            &[(50.0, 40), (20.0, 30), (0.0, 10)],
+            &[(50.0, 0), (20.0, 0), (0.0, 0)],
+        ];
+
+        assert_eq!(
+            workers.map(|workers| claim_build_by_idle_workers(workers, 3)),
+            [["w1"], ["w2"], ["w2"], ["w1"], ["w2"], ["w3"], ["w3"]]
         );
     }
 
