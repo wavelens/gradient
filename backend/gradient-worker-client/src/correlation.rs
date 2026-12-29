@@ -277,6 +277,8 @@ pub async fn request_input(
         .map_err(|_| anyhow::anyhow!("input waiter dropped - the job ended"))
 }
 
+const EVAL_RESULT_ACK_WARNING_INTERVAL: Duration = Duration::from_secs(60);
+
 #[derive(Clone, Debug)]
 pub struct AssignmentHandle(Arc<watch::Sender<AssignmentProgress>>);
 
@@ -327,10 +329,8 @@ impl AssignmentHandle {
             if has_slot {
                 return;
             }
-            tokio::select! {
-                _ = acknowledged.changed() => {}
-                () = writer.lost(session) => {}
-            }
+            self.wait_for_result_acknowledgement(&mut acknowledged, writer, session)
+                .await;
         }
     }
 
@@ -344,9 +344,27 @@ impl AssignmentHandle {
             if !waits_for_answer {
                 return;
             }
+            self.wait_for_result_acknowledgement(&mut acknowledged, writer, session)
+                .await;
+        }
+    }
+
+    async fn wait_for_result_acknowledgement(
+        &self,
+        acknowledged: &mut watch::Receiver<AssignmentProgress>,
+        writer: &ReconnectingWriter,
+        session: u64,
+    ) {
+        let waiting_since = tokio::time::Instant::now();
+        loop {
             tokio::select! {
-                _ = acknowledged.changed() => {}
-                () = writer.lost(session) => {}
+                _ = acknowledged.changed() => return,
+                () = writer.lost(session) => return,
+                () = tokio::time::sleep(EVAL_RESULT_ACK_WARNING_INTERVAL) => tracing::warn!(
+                    unacknowledged_results = self.0.borrow().unacknowledged_eval_results,
+                    waited_seconds = waiting_since.elapsed().as_secs(),
+                    "The server hasn't acknowledged any evaluation results for a while, so evaluation results wait for an acknowledgement"
+                ),
             }
         }
     }
@@ -584,6 +602,8 @@ async fn cache_query_chunk(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use super::*;
 
     #[test]
@@ -660,6 +680,38 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(5), lost)
             .await
             .expect("a lost session acknowledges nothing any more");
+    }
+
+    #[tokio::test]
+    async fn worker_logs_warning_after_minute_without_acknowledgement() {
+        let session = crate::testing::mock_session().await;
+        let writer = ReconnectingWriter::attached_to(session.writer.clone());
+        let assignment = AssignmentHandle::new("a1".into());
+        fill_unacknowledged_results(&assignment, &writer).await;
+        let warnings = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&warnings);
+        let _subscriber = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::WARN)
+                .with_writer(move || {
+                    counted.fetch_add(1, Ordering::Relaxed);
+                    std::io::sink()
+                })
+                .finish(),
+        );
+        tokio::time::pause();
+
+        let mut next = std::pin::pin!(assignment.wait_for_eval_result_slot(&writer));
+        let waited = tokio::time::timeout(Duration::from_secs(61), next.as_mut()).await;
+        assert!(waited.is_err());
+        assert_eq!(warnings.load(Ordering::Relaxed), 1);
+
+        assignment.acknowledge_result();
+        next.await;
+        let all = assignment.wait_for_all_results_acknowledged(&writer);
+        let waited = tokio::time::timeout(Duration::from_secs(61), all).await;
+        assert!(waited.is_err());
+        assert_eq!(warnings.load(Ordering::Relaxed), 2);
     }
 
     #[tokio::test]

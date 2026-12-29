@@ -45,4 +45,5 @@ gradient-util = { workspace = true, features = ["test-functions"] }
 gradient-wire = { workspace = true, features = ["testing"] }
 tempfile      = { workspace = true }
 tokio         = { workspace = true, features = ["macros", "rt", "test-util"] }
+tracing-subscriber = { workspace = true }
 wiremock      = { workspace = true }
