@@ -18,7 +18,7 @@ flowchart LR
 
 ## Walks
 
-All shared walks live in `gradient-db/src/graph/walks.rs` in the backend. Each caller passes in a seed and a direction, and the module returns a `WITH RECURSIVE` prelude. Walks run under `begin_walk`, with `work_mem` set to `64MB` for the statement. A root-array seed, such as the need update, follows a different path. It declares `DefaultWorkMem` and sticks with the PostgreSQL default of `4MB`. That default caps the dedup tables of the recursive `UNION`s.
+All shared walks live in `gradient-db/src/graph/walks.rs` in the backend. Each caller passes in a seed and a direction, and the module returns a `WITH RECURSIVE` prelude. Walks run under `begin_walk`, with `work_mem` set to `64MB` for the statement. A root-array seed, such as the need update, follows a different path. It declares `DefaultWorkMem` and sticks with the PostgreSQL default of `4MB`. That default caps the dedup tables of the recursive `UNION`s. Three of the five repair steps after evaluation also declare `DefaultWorkMem`. Walks that write temporary files at `4MB` declare `WorkMem16Mb` for the `16MB` limit.
 
 | Walk | Generator | Fenced |
 |---|---|---|

@@ -401,10 +401,10 @@ in {
           example = "32MB";
           description = ''
             `work_mem` of the cluster set up by {option}`services.gradient.postgres.enable`. Every
-            sort or hash node in a query can claim this much. The scheduler's graph walks set a
-            higher per-statement limit, except walks seeded by a root array, which keep the
-            PostgreSQL default. Use `"32MB"` on a host sized for the three server pools; that is
-            too much for a small host. `null` keeps the PostgreSQL default.
+            sort or hash node in a query can claim this much. Graph walks of the scheduler don't use
+            this value. Each sets its own limit of 4, 16, or 64 MB. Use `"32MB"` on a host sized for
+            the three server pools; that is too much for a small host. `null` keeps the PostgreSQL
+            default.
           '';
         };
 

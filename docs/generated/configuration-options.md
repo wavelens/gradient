@@ -260,7 +260,7 @@ SPDX-License-Identifier: AGPL-3.0-only
 | `postgres.enable` | bool | `false` | - | Whether to enable a local PostgreSQL database for Gradient. |
 | `postgres.maintenanceWorkMem` | null or string | `null` | - | `maintenance_work_mem` of the cluster set up by `postgres.enable`, used for building indexes and by autovacuum. Each of `autovacuum_max_workers` can claim this much at once. Set it to `null` to keep the PostgreSQL default. |
 | `postgres.sharedBuffers` | null or string | `"512MB"` | - | `shared_buffers` of the cluster set up by `postgres.enable`. Size it to a quarter of the host's RAM. Gradient's working set is the build graph's indexes, and the stock 128 MB cannot keep them resident. This value is a single fixed allocation, unlike `work_mem` and `maintenance_work_mem`. The default is a quarter of the smallest supported host. Raise it on larger hosts. Set it to `null` to keep the PostgreSQL default. |
-| `postgres.workMem` | null or string | `null` | - | `work_mem` of the cluster set up by `postgres.enable`. Every sort or hash node in a query can claim this much. The scheduler's graph walks set a higher per-statement limit, except walks seeded by a root array, which keep the PostgreSQL default. Use `"32MB"` on a host sized for the three server pools; that is too much for a small host. `null` keeps the PostgreSQL default. |
+| `postgres.workMem` | null or string | `null` | - | `work_mem` of the cluster set up by `postgres.enable`. Every sort or hash node in a query can claim this much. Graph walks of the scheduler don't use this value. Each sets its own limit of 4, 16, or 64 MB. Use `"32MB"` on a host sized for the three server pools; that is too much for a small host. `null` keeps the PostgreSQL default. |
 
 ## `proto`
 

@@ -7,6 +7,8 @@
 //! Planner estimates put a recursive CTE at ten times its seed, two orders of magnitude over
 //! for these walks. Recursive terms therefore sit in `LATERAL` subqueries behind `OFFSET 0`
 //! fences, which leave a nested loop with a per-row index lookup as the sole legal plan.
+//! The first step of `open_closure_below_seed_cte_all_seeds` is the exception. It is not recursive
+//! and has no fence and PostgreSQL chooses its plan.
 //!
 //! Keep the set operator at `UNION`, the per-iteration dedup of the frontier. `UNION ALL` walks
 //! grow exponential in depth on these diamond-heavy graphs.
