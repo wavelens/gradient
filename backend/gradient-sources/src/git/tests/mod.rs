@@ -321,7 +321,7 @@ fn parse_git_protocol_url_rejects_non_numeric_port_https_url_no_path_and_line_br
         "git://server.example.com/repo\r\nx",
     ] {
         assert!(
-            matches!(parse_git_protocol_url(url), Err(SourceError::InvalidUrl)),
+            matches!(parse_git_protocol_url(url), Err(SourceError::InvalidUrl(_))),
             "{url:?}"
         );
     }

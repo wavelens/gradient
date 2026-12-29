@@ -32,7 +32,7 @@ impl<'a> TaskGitContext<'a> {
         let repository = task
             .repository
             .parse::<RepositoryUrl>()
-            .map_err(|_| SourceError::InvalidUrl)?;
+            .map_err(SourceError::InvalidUrl)?;
         let credentials = if repository_url_may_need_stored_credentials(&repository) {
             let project = EProject::find_by_id(task.project)
                 .one(&ctx.worker_db)

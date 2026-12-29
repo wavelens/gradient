@@ -20,7 +20,7 @@ pub use crate::fetch_source_allowlist_and_request_validation::{
 };
 use crate::repository_address::AddressParts;
 
-#[derive(Debug, Error, PartialEq)]
+#[derive(Debug, Clone, Error, PartialEq)]
 pub enum InputError {
     #[error(transparent)]
     InvalidName(#[from] IndexOrDisplayNameValidationError),

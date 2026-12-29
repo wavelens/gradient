@@ -10,6 +10,7 @@ use gradient_entity::task;
 use gradient_fixtures::mock::{empty_db, exec_ok, mock_db, statements};
 use gradient_sources::{SourceError, check_task_updates};
 use gradient_test_support::state::{TestState, test_state};
+use gradient_types::input::InputError;
 use std::net::TcpListener;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -132,21 +133,35 @@ fn test_git_task_update_for_127_0_0_1_and_localhost_with_empty_admin_allowlist_r
 }
 
 #[test]
-fn check_task_updates_refuses_stored_repository_url_with_disallowed_scheme() {
+fn check_task_updates_names_the_reason_for_a_refused_stored_repository_url() {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap();
     rt.block_on(async {
         let state = test_state(empty_db());
-        let task = task::Model {
-            repository: "path:/x".into(),
-            force_evaluation: true,
-            ..Default::default()
-        };
+        for (repository, reason) in [
+            ("path:/x", InputError::InvalidRepositoryUrl),
+            (
+                "git@git.example:o@other.example:r",
+                InputError::RepositoryUrlAmbiguous,
+            ),
+        ] {
+            let task = task::Model {
+                repository: repository.into(),
+                force_evaluation: true,
+                ..Default::default()
+            };
 
-        let result = check_task_updates(&state.db(), &task, None).await;
+            let error = check_task_updates(&state.db(), &task, None)
+                .await
+                .unwrap_err();
 
-        assert!(matches!(result, Err(SourceError::InvalidUrl)), "{result:?}");
+            assert!(
+                matches!(&error, SourceError::InvalidUrl(found) if *found == reason),
+                "{error:?}"
+            );
+            assert_eq!(error.short_reason_for_user(), reason.to_string());
+        }
     });
 }

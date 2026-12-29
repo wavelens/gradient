@@ -42,7 +42,7 @@ pub use self::ssh_key::{decrypt_ssh_private_key, format_public_key, generate_ssh
 pub use self::store::*;
 
 use chrono::{DateTime, Utc};
-use gradient_types::input::redact_credentials;
+use gradient_types::input::{InputError, redact_credentials};
 use gradient_util::outbound_http_status_error::OutboundHttpNonSuccessStatusError;
 use thiserror::Error;
 
@@ -73,8 +73,8 @@ pub enum SourceError {
     SshKeyGeneration,
     #[error("Git command failed: {0}")]
     GitCommand(String),
-    #[error("Invalid URL format")]
-    InvalidUrl,
+    #[error(transparent)]
+    InvalidUrl(InputError),
     #[error("Missing required hash in URL")]
     MissingHash,
     #[error("Invalid path format")]
@@ -161,7 +161,7 @@ impl SourceError {
             | Self::TagNotFound { .. }
             | Self::EmptyRemote
             | Self::HeadWithoutBranch
-            | Self::InvalidUrl
+            | Self::InvalidUrl(_)
             | Self::UrlParsing
             | Self::GitServerAddressRefusedByAdminAllowlist { .. }
             | Self::RepositoryNotInProjectTasksOrAllowedHosts { .. }

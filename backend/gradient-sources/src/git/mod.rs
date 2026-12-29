@@ -126,7 +126,7 @@ pub async fn get_changed_file_path_pairs_between_commits(
     let head_repository_url = head_repository
         .map(str::parse::<RepositoryUrl>)
         .transpose()
-        .map_err(|_| SourceError::InvalidUrl)?;
+        .map_err(SourceError::InvalidUrl)?;
     TaskGitContext::new(ctx, task)
         .await?
         .changed_paths(base, head.to_vec(), head_repository_url.as_ref())

@@ -162,7 +162,7 @@ async fn answers_400_with_repository_unreachable_and_no_path_when_repository_url
     assert_eq!(body["code"], "repository_unreachable");
     assert_eq!(
         body["message"],
-        "Gradient can't read the latest commit of the repository. Invalid URL format. Check the repository URL and branch. Verify the access key of the project (deploy key). Then retry."
+        "Gradient can't read the latest commit of the repository. Invalid repository URL; use ssh://git@host/path, git@host:path, https://host/path or git://host/path. Check the repository URL and branch. Verify the access key of the project (deploy key). Then retry."
     );
     assert!(!res.text().contains(missing_repository));
 }
