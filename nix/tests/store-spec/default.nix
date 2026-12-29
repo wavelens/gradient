@@ -94,6 +94,8 @@ let
     system = raw.system or "x86_64-linux";
     timing = recursiveUpdate defaultTiming (raw.timing or { });
     entryPoints = raw.entryPoints or (attrNames raw.derivations);
+    loopCount = raw.loopCount or 0;
+    commonLoopCount = raw.commonLoopCount or 0;
     derivations = mapAttrs
       (id: node:
         let merged = recursiveUpdate (defaultNode id) node;
@@ -136,9 +138,15 @@ let
           let
             spec = import ./store-spec.nix;
             built = import ./derivations.nix spec;
+            inherit (builtins) add foldl' genList seq;
+            loop = count: foldl' (total: _: foldl' add total (genList (i: i) 10000)) 0 (genList (i: i) (count / 10000));
+            commonLoop = loop spec.commonLoopCount;
+            entryPoint = id:
+              let drv = built.drvs.''${id};
+              in if spec.loopCount + spec.commonLoopCount == 0 then drv else drv // { drvPath = seq commonLoop (seq (loop (spec.loopCount + builtins.stringLength id)) drv.drvPath); };
           in
           {
-            packages.''${spec.system} = builtins.listToAttrs (map (e: { name = e; value = built.drvs.''${e}; }) spec.entryPoints);
+            packages.''${spec.system} = builtins.listToAttrs (map (e: { name = e; value = entryPoint e; }) spec.entryPoints);
           };
       }
       EOF

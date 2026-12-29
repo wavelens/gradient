@@ -15,6 +15,8 @@ let
     zone-pair = ./specs/zone-pair.nix;
     kill-pair = ./specs/kill-pair.nix;
     split-flake = ./specs/split-flake.nix;
+    slow-split-worker-loss = ./specs/slow-split-worker-loss.nix;
+    repeated-slow-work = ./specs/repeated-slow-work.nix;
   };
   specs = lib.attrValues specFiles;
 

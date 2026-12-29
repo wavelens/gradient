@@ -161,7 +161,7 @@ def entry_points_of(evaluation):
     return sql(f"SELECT eval FROM entry_point WHERE evaluation = '{evaluation}' ORDER BY eval")
 
 
-def predict_a_gain(task_name):
+def predict_a_gain(task_name, package_count=12):
     task = sql(f"SELECT id FROM task WHERE name = '{task_name}'")
     sql(
         f"DELETE FROM eval_set_cost WHERE task = '{task}';\n"
@@ -170,8 +170,21 @@ def predict_a_gain(task_name):
         f"VALUES (gen_random_uuid(), '{task}', ARRAY['packages', 'x86_64-linux'], 3000, 64, 1, now() AT TIME ZONE 'UTC');\n"
         "INSERT INTO eval_subtree_cost (id, task, path, attrs, ms_per_attr, samples, updated_at) "
         f"SELECT gen_random_uuid(), '{task}', ARRAY['packages', 'x86_64-linux', 'p' || i], 1, 100000, 1, "
-        "now() AT TIME ZONE 'UTC' FROM generate_series(0, 11) AS i;"
+        f"now() AT TIME ZONE 'UTC' FROM generate_series(0, {package_count - 1}) AS i;"
     )
+
+
+def task_evaluation_time_figures(task_name):
+    row = sql(
+        "SELECT c.single_worker_mean_ms, coalesce(c.worker_count, 0), coalesce(c.total_member_shard_span_ms, 0) "
+        f"FROM eval_task_cost c JOIN task t ON t.id = c.task WHERE t.name = '{task_name}'"
+    )
+    alone_ms, workers, split_ms = row.split("|")
+    return float(alone_ms), int(workers), float(split_ms)
+
+
+def count_worker_jobs(evaluation):
+    return int(sql(f"SELECT count(*) FROM dispatched_job WHERE evaluation_id = '{evaluation}' AND kind = 0"))
 
 
 banner("split evaluation")
@@ -183,10 +196,137 @@ predict_a_gain("split-flake")
 wait_workers_ready()
 split = evaluate("split-flake")
 wait_evaluation(split, "Completed", timeout=600)
-members = int(sql(f"SELECT count(*) FROM dispatched_job WHERE evaluation_id = '{split}' AND kind = 0"))
+members = count_worker_jobs(split)
 assert members >= 2, f"the split evaluation ran on {members} eval jobs"
 assert sql(f"SELECT count(*) FROM eval_split WHERE evaluation = '{split}'") == "1"
 assert sql(f"SELECT count(*) FROM eval_shard WHERE evaluation = '{split}'") != "0"
 assert sql(f"SELECT count(*) FROM eval_shard WHERE evaluation = '{split}' AND state IN (0, 1)") == "0"
 assert entry_points_of(split) == entry_points_of(standalone), (entry_points_of(split), entry_points_of(standalone))
+assert_clean()
+
+
+def package_entries_text(evaluation):
+    return sql(
+        "SELECT e.eval || ' ' || d.hash || ' ' || d.name FROM entry_point e JOIN derivation d ON d.id = e.derivation "
+        f"WHERE e.evaluation = '{evaluation}' ORDER BY 1"
+    )
+
+
+def publish_changed_file_and_evaluate(spec):
+    work, repo = f"/tmp/spec-{spec}", f"/var/lib/git/{repo_of(spec)}"
+    server.succeed(
+        f"echo {uuid.uuid4()} > {work}/revision && git -C {work} add -A"
+        f" && git -C {work} -c user.email=t@t -c user.name=t commit -qm revision"
+        f" && git -C {work} push -q {repo} HEAD"
+    )
+    return evaluate(spec)
+
+
+def shard_entries_text(evaluation):
+    return sql(
+        "SELECT seq, state, attempts, coalesce(cardinality(children), 0), coalesce(taken_job, ''), "
+        "round(extract(epoch FROM taken_at - created_at) * 1000), round(extract(epoch FROM finished_at - taken_at) * 1000) "
+        f"FROM eval_shard WHERE evaluation = '{evaluation}' ORDER BY seq"
+    )
+
+
+def evaluation_duration_seconds(evaluation):
+    return sql(
+        "SELECT round(extract(epoch FROM max(finished_at) - min(dispatched_at))::numeric, 1) FROM dispatched_job "
+        f"WHERE evaluation_id = '{evaluation}' AND kind = 0"
+    )
+
+
+def assert_split_eval_complete(evaluation, expected):
+    print(f"evaluated in {evaluation_duration_seconds(evaluation)} s, shards (seq, state, attempts, children, job, wait ms, run ms):")
+    print(shard_entries_text(evaluation))
+    unfinished = sql(f"SELECT count(*) FROM eval_shard WHERE evaluation = '{evaluation}' AND state NOT IN (2, 4)")
+    assert unfinished == "0", f"{unfinished} shards remain unevaluated"
+    members = int(sql(
+        f"SELECT count(DISTINCT taken_job) FROM eval_shard WHERE evaluation = '{evaluation}' AND state = 2"
+    ))
+    assert members >= 2, f"only {members} member evaluated shards"
+    assert package_entries_text(evaluation) == expected, package_entries_text(evaluation)
+    errors = sql(f"SELECT message FROM evaluation_message WHERE evaluation = '{evaluation}' AND level = 0")
+    assert errors == "", errors
+
+
+def test_kill_worker_during_split_evaluation(spec, expected, lost_member):
+    wait_workers_ready()
+    evaluation = publish_changed_file_and_evaluate(spec)
+    pattern = f"eval:{evaluation}" if lost_member == "primary" else f"eval:{evaluation}:%"
+    running = f"SELECT taken_job FROM eval_shard WHERE evaluation = '{evaluation}' AND state = 1 AND taken_job LIKE"
+    for _ in range(120):
+        job = sql(f"{running} '{pattern}' ORDER BY seq LIMIT 1")
+        if job:
+            break
+        server.sleep(1)
+    else:
+        raise Exception(f"the {lost_member} never evaluated a shard")
+    worker_id = sql(f"SELECT worker_id FROM dispatched_job WHERE job_id = '{job}' AND finished_at IS NULL")
+    victim = next(node for node in WORKER_NODES if WORKER_IDS[node.name] == worker_id)
+    victim.succeed("systemctl kill --signal=KILL gradient-worker && systemctl stop gradient-worker")
+    print(f"killed {victim.name}, the {lost_member}")
+    wait_evaluation(evaluation, "Completed", timeout=600)
+    assert_split_eval_complete(evaluation, expected)
+    retaken = sql(
+        f"SELECT count(*) FROM eval_shard WHERE evaluation = '{evaluation}' AND (state = 4 OR attempts > 0)"
+    )
+    assert retaken != "0", f"no other worker took over a shard of the lost {lost_member}"
+    since = victim.succeed("date +%s").strip()
+    victim.succeed("systemctl start gradient-worker")
+    victim.wait_until_succeeds(
+        f"journalctl -u gradient-worker --no-pager --since=@{since} | grep -q 'handshake successful'",
+        timeout=timedelta(seconds=180),
+    )
+
+
+banner("split evaluation with the results of one worker")
+slow = "slow-split-worker-loss"
+standalone = phase(slow)
+wait_evaluation(standalone, "Completed", timeout=600)
+assert sql(f"SELECT count(*) FROM eval_split WHERE evaluation = '{standalone}'") == "0"
+expected = package_entries_text(standalone)
+assert len(expected.splitlines()) == 24, expected
+print(f"one worker: {evaluation_duration_seconds(standalone)} s")
+wait_workers_ready()
+predict_a_gain(slow, 24)
+split = publish_changed_file_and_evaluate(slow)
+wait_evaluation(split, "Completed", timeout=600)
+assert_split_eval_complete(split, expected)
+figures = task_evaluation_time_figures(slow)
+print(f"independent packages (ms on one worker, workers, ms of all workers): {figures}")
+assert figures[1] >= 2 and figures[2] < figures[0] * 2, figures
+
+for lost_member in ["companion", "primary"]:
+    banner(f"{lost_member} lost during a split evaluation")
+    test_kill_worker_during_split_evaluation(slow, expected, lost_member)
+assert_clean()
+
+banner("packages with common work stay on one worker")
+common = "repeated-slow-work"
+first = phase(common)
+wait_evaluation(first, "Completed", timeout=600)
+expected = package_entries_text(first)
+second = publish_changed_file_and_evaluate(common)
+wait_evaluation(second, "Completed", timeout=600)
+assert [count_worker_jobs(first), count_worker_jobs(second)] == [1, 1]
+alone_ms, workers, _ = task_evaluation_time_figures(common)
+assert workers == 0, workers
+
+predict_a_gain(common)
+wait_workers_ready()
+forced = publish_changed_file_and_evaluate(common)
+wait_evaluation(forced, "Completed", timeout=600)
+assert_split_eval_complete(forced, expected)
+figures = task_evaluation_time_figures(common)
+print(f"common work (ms on one worker, workers, ms of all workers): {figures}")
+assert figures[0] == alone_ms, f"the split changed the time on one worker: {alone_ms} -> {figures[0]}"
+assert figures[1] >= 2 and figures[2] > alone_ms * 1.5, figures
+
+wait_workers_ready()
+after = publish_changed_file_and_evaluate(common)
+wait_evaluation(after, "Completed", timeout=600)
+assert count_worker_jobs(after) == 1, "a split that was measured as slower was repeated"
+assert package_entries_text(after) == expected
 assert_clean()
