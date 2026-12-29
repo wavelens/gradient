@@ -6,7 +6,7 @@
 
 use crate::graph::promotion::{returned_derivations, returned_transitions, transitions_from};
 use crate::graph::{
-    predicates::{gates_predicate, promotable_predicate},
+    predicates::{condition_as_case, gates_predicate, promotable_predicate},
     walks::eval_closure_cte,
 };
 use crate::sql::StatusWrite;
@@ -18,20 +18,23 @@ use gradient_types::{DerivationId, EvaluationId};
 use sea_orm::{ConnectionTrait, DatabaseTransaction, DbErr, TransactionTrait, Value};
 use std::sync::LazyLock;
 
-fn promote_sql(scope: &str) -> String {
+fn promote_sql(condition: &str) -> String {
     format!(
         "UPDATE derivation_build db \
          SET status = {queued}, queued_at = coalesce(db.queued_at, now() AT TIME ZONE 'UTC'), \
              updated_at = (now() AT TIME ZONE 'UTC') \
-         WHERE {scope}{promotable} \
+         WHERE {condition} \
          RETURNING db.derivation",
         queued = crate::sql::status::to(BuildStatus::QUEUE),
-        promotable = promotable_predicate("db"),
     )
 }
 
-static PROMOTE: LazyLock<String> =
-    LazyLock::new(|| promote_sql("db.derivation = ANY($1::uuid[]) AND "));
+static PROMOTE: LazyLock<String> = LazyLock::new(|| {
+    promote_sql(&format!(
+        "db.derivation = ANY($1::uuid[]) AND {}",
+        condition_as_case(&promotable_predicate("db"))
+    ))
+});
 
 crate::sql_lazy! {
     PROMOTE_QUERY = || PROMOTE.as_str(),
@@ -39,8 +42,12 @@ crate::sql_lazy! {
         status_write = StatusWrite::build(BuildStatus::QUEUE);
 }
 
-static PROMOTE_ANY: LazyLock<String> =
-    LazyLock::new(|| promote_sql("(db.blocking_deps = 0 OR db.cache_available) AND "));
+static PROMOTE_ANY: LazyLock<String> = LazyLock::new(|| {
+    promote_sql(&format!(
+        "(db.blocking_deps = 0 OR db.cache_available) AND {}",
+        promotable_predicate("db")
+    ))
+});
 
 crate::sql_lazy! {
     pub(super) PROMOTE_ANY_QUERY = || PROMOTE_ANY.as_str(),
@@ -53,7 +60,10 @@ static PROMOTE_CLOSURE: LazyLock<String> = LazyLock::new(|| {
     format!(
         "{cte} {promote}",
         cte = eval_closure_cte(),
-        promote = promote_sql("db.derivation IN (SELECT derivation FROM closure) AND "),
+        promote = promote_sql(&format!(
+            "db.derivation IN (SELECT derivation FROM closure) AND {}",
+            promotable_predicate("db")
+        )),
     )
 });
 

@@ -353,12 +353,12 @@ pub fn shared_build_complete_predicate(alias: &str) -> String {
 /// They are only independent while this predicate is ignoring the column the demote is writing.
 pub fn gates_predicate(alias: &str) -> String {
     format!(
-        r#"(EXISTS (SELECT 1 FROM build_job bj WHERE bj.derivation = {alias}.derivation)
-    AND {alias}.wanted
+        r#"({alias}.wanted
     AND (({alias}.cache_available
           AND EXISTS (SELECT 1 FROM derivation_output o WHERE o.derivation = {alias}.derivation))
-         OR ({inputs_recorded} AND {alias}.probed AND {alias}.blocking_deps = 0 AND {drv_present}
-             AND {inputs_cached} AND NOT {withdrawn})))"#,
+         OR ({alias}.probed AND {alias}.blocking_deps = 0 AND NOT {withdrawn}
+             AND {inputs_recorded} AND {drv_present} AND {inputs_cached}))
+    AND EXISTS (SELECT 1 FROM build_job bj WHERE bj.derivation = {alias}.derivation))"#,
         inputs_recorded = inputs_recorded_predicate(alias),
         drv_present = drv_present_predicate(alias),
         inputs_cached = inputs_cached_predicate(alias),
@@ -372,6 +372,11 @@ pub fn promotable_predicate(alias: &str) -> String {
         created = crate::sql::status::from(BuildStatus::QUEUE),
         gates = gates_predicate(alias),
     )
+}
+
+/// This condition can prevent PostgreSQL from choosing a partial index. Old table statistics can make PostgreSQL assume that such an index is empty, so PostgreSQL can scan the whole index instead of looking up the given IDs.
+pub(crate) fn condition_as_case(condition: &str) -> String {
+    format!("CASE WHEN {condition} THEN 1 END = 1")
 }
 
 pub(crate) fn not_aborted_build_jobs_with_unfinished_evaluation_sql_for_derivation_build(

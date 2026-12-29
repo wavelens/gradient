@@ -1392,10 +1392,17 @@ fn root_shape_with_dependency(root_shape: NeedUpdateRootShape) -> Shape {
 }
 
 async fn transaction_rows_read(txn: &sea_orm::DatabaseTransaction) -> i64 {
-    txn.query_one_raw(raw_sql_statement(
+    transaction_rows_read_from(txn, "%").await
+}
+
+async fn transaction_rows_read_from(
+    txn: &sea_orm::DatabaseTransaction,
+    table_pattern: &str,
+) -> i64 {
+    txn.query_one_raw(raw_sql_statement(&format!(
         "SELECT (sum(coalesce(idx_tup_fetch, 0) + coalesce(seq_tup_read, 0)))::bigint AS n \
-         FROM pg_stat_xact_user_tables",
-    ))
+         FROM pg_stat_xact_user_tables WHERE relname LIKE '{table_pattern}'"
+    )))
     .await
     .unwrap()
     .expect("one row")
@@ -1492,6 +1499,73 @@ async fn unprobed_dependents_cost_rows_only_in_walks_of_a_root_with_an_open_depe
         grows(read[2]),
         "a root with an open dependency still walks and reads every unprobed dependent: {:?}",
         read[2]
+    );
+}
+
+async fn rows_read_for_changed_builds(other_open_builds: usize) -> i64 {
+    const CHANGED_BUILD_COUNT: usize = 1000;
+    let (case, _) = Case::start_with_drift(root_shape_with_dependency(
+        NeedUpdateRootShape::OpenDependency,
+    ))
+    .await;
+    insert_many_unwanted_parent_derivations_with_unwanted_shared_build(
+        &case,
+        R,
+        CHANGED_BUILD_COUNT + other_open_builds,
+    )
+    .await;
+    let root = case.db.id_of(R).await;
+    case.sql(&format!(
+        "INSERT INTO build_job SELECT (jsonb_populate_record(j, jsonb_build_object( \
+             'id', uuidv7(), 'derivation', b.derivation, 'derivation_build', b.id))).* \
+         FROM derivation_dependency e JOIN derivation_build b ON b.derivation = e.derivation, \
+              build_job j \
+         WHERE j.derivation = '{root}' AND e.dependency = '{root}' ON CONFLICT DO NOTHING"
+    ))
+    .await;
+    case.sql("ANALYZE").await;
+    case.sql(&format!(
+        "UPDATE derivation_build SET status = {created}, wanted = true WHERE derivation IN \
+         (SELECT derivation FROM derivation_dependency WHERE dependency = '{root}')",
+        created = gradient_db::sql::status::build(BuildStatus::Created),
+    ))
+    .await;
+    let changed: Vec<DerivationId> = case
+        .db
+        .rows::<derivation_dependency::Entity>()
+        .await
+        .into_iter()
+        .filter(|edge| edge.dependency == root)
+        .map(|edge| edge.derivation)
+        .take(CHANGED_BUILD_COUNT)
+        .collect();
+    let txn = case
+        .db
+        .connection()
+        .begin()
+        .await
+        .expect("a transaction opens");
+    txn.execute_unprepared("SET LOCAL enable_seqscan = off; SET LOCAL random_page_cost = 1.1")
+        .await
+        .expect("planner settings change");
+    let before = transaction_rows_read_from(&txn, "derivation_build").await;
+    gradient_db::graph::reachability::adopt_unnamed_below(&txn, &changed)
+        .await
+        .expect("missing build jobs are inserted");
+    let rows_read = transaction_rows_read_from(&txn, "derivation_build").await - before;
+    txn.rollback().await.expect("Transaction rollback");
+    case.finish_with_drift().await;
+    rows_read
+}
+
+#[tokio::test]
+async fn other_open_builds_cost_no_rows_when_statistics_know_no_open_builds() {
+    let few = rows_read_for_changed_builds(10).await;
+    let many = rows_read_for_changed_builds(10_000).await;
+
+    assert!(
+        many as f64 <= 1.5 * few as f64,
+        "rows read from derivation_build: {few} beside 10 other open builds, {many} beside 10,000"
     );
 }
 

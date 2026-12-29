@@ -5,7 +5,7 @@
  */
 
 use crate::graph::{
-    predicates::{builder_predicate, open_predicate},
+    predicates::{builder_predicate, condition_as_case, open_predicate},
     store_path_references::{select_referencing_derivations, select_runtime_needed_derivations},
     walks::{
         open_closure_below_seed_cte_all_seeds, open_closure_below_seed_cte_until, open_closure_cte,
@@ -41,13 +41,16 @@ impl Adopted {
 }
 
 fn named_open(scope: &str) -> String {
+    named_builds_sql(&format!("{scope} AND {}", open_predicate("db")))
+}
+
+fn named_builds_sql(condition: &str) -> String {
     format!(
         "SELECT bj.evaluation, bj.derivation, ({builder}) FROM build_job bj \
          JOIN derivation_build db ON db.derivation = bj.derivation \
          JOIN derivation w ON w.id = db.derivation \
-         WHERE {scope} AND {open}",
+         WHERE {condition}",
         builder = builder_predicate("db", "w"),
-        open = open_predicate("db"),
     )
 }
 
@@ -157,9 +160,10 @@ static INSERT_BUILD_JOBS_BELOW_LIVE_NAMED_PARENTS_IGNORING_WANTED_SQL: LazyLock<
     LazyLock::new(|| adopt_sql(&open_parent_needs_build_sql(false)));
 
 fn active_open_build_jobs_sql() -> String {
-    named_open(&format!(
-        "bj.derivation = ANY($1::uuid[]) AND db.wanted \
+    named_builds_sql(&format!(
+        "db.derivation = ANY($1::uuid[]) AND {wanted_and_open} \
          AND bj.evaluation = ANY(ARRAY(SELECT ev.id FROM evaluation ev WHERE ev.status IN ({live})))",
+        wanted_and_open = condition_as_case(&format!("db.wanted AND {}", open_predicate("db"))),
         live = crate::sql::status::eval_in(&EvaluationStatus::ACTIVE),
     ))
 }
