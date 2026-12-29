@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+use crate::BuildRequestRefusedError;
 use crate::read_derivation_from_trusted_nar::StorePathVerifiedDerivationRecord;
 use futures::StreamExt as _;
 use gradient_types::*;
@@ -199,7 +200,10 @@ pub async fn read_transitive_input_derivations_checking_input_addressed_output_p
         let mut unreported_input_and_dependent_pairs = Vec::new();
         for (read, path, dependent) in read {
             let read = read?.ok_or_else(|| match &dependent {
-                None => anyhow::anyhow!("{path} is not in the project caches, copy it first"),
+                None => BuildRequestRefusedError(format!(
+                    "{path} is not in the project caches, copy it first"
+                ))
+                .into(),
                 Some(dependent) => source
                     .error_for_input_derivation_without_readable_drv_or_stored_verified_hash(
                         &path, dependent,
@@ -319,16 +323,18 @@ pub fn check_input_addressed_output_paths(
                 .any(|output| matches!(output, OriginalOutput::InputAddressed(_)));
             if input_addressed {
                 let drv_hash = hash_modulo(&store_dir, drv, lookup)?.ok_or_else(|| {
-                    anyhow::anyhow!(
+                    BuildRequestRefusedError(format!(
                         "Can't check the output path of {path}. The input derivation has no known output path."
-                    )
+                    ))
                 })?;
                 for (output, stated) in &drv.outputs {
                     if let OriginalOutput::InputAddressed(stated) = stated {
                         let computed = make_output_path(&store_dir, &drv.name, &drv_hash, output)?;
                         anyhow::ensure!(
                             *stated == computed,
-                            "{path} shows output {output} at {stated}, but its inputs give {computed}."
+                            BuildRequestRefusedError(format!(
+                                "{path} shows output {output} at {stated}, but its inputs give {computed}."
+                            ))
                         );
                     }
                 }

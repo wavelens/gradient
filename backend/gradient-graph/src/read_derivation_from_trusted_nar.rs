@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+use crate::BuildRequestRefusedError;
 use futures::StreamExt as _;
 use gradient_db::store_path_content_variant_reader_choice::trusted_content_variants_for_project_by_store_path_hash_best_ranked_first_up_to_count_per_hash;
 use gradient_derivation::{Derivation, discovered_derivation, parse_drv};
@@ -230,7 +231,7 @@ impl<'a> TrustedDerivationFiles<'a> {
         let stored = StorePath::parse_stored(drv_path)?;
         anyhow::ensure!(
             stored.is_derivation(),
-            "{drv_path} is not a derivation file"
+            BuildRequestRefusedError(format!("{drv_path} is not a derivation file"))
         );
         let variants = self
             .variants_by_hash
@@ -365,7 +366,7 @@ async fn read_and_verify_first_valid_trusted_variant<'v>(
     }
     match (storage_read_failure, refusal) {
         (Some(failure), _) => Err(failure.into()),
-        (None, Some(refusal)) => Err(refusal),
+        (None, Some(refusal)) => Err(BuildRequestRefusedError(format!("{refusal:#}")).into()),
         (None, None) => Ok(None),
     }
 }

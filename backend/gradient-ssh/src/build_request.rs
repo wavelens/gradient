@@ -22,7 +22,9 @@ use gradient_graph::derivation_closure_input_addressed_output_verification::{
 use gradient_graph::read_derivation_from_trusted_nar::{
     StorePathVerifiedDerivationRecord, load_verified_trusted_derivation_record,
 };
-use gradient_graph::{EvaluationBatchDerivation, RecordBatch, Transition};
+use gradient_graph::{
+    BuildRequestRefusedError, EvaluationBatchDerivation, RecordBatch, Transition,
+};
 use gradient_types::permissions::Permission;
 use gradient_types::*;
 use gradient_wire::types::DerivationOutput;
@@ -100,10 +102,10 @@ impl VerifiedProjectDrvSource<'_> {
             allowed.extend(self.allowed_store_paths(chunk).await?);
         }
         if let Some((drv, source)) = needed.iter().find(|(_, source)| !allowed.contains(source)) {
-            anyhow::bail!(
+            anyhow::bail!(BuildRequestRefusedError(format!(
                 "{drv} needs {source}, but project {project} did not store {source} and none of its caches contain it. Copy {source} first.",
                 project = self.session.project.name
-            );
+            )));
         }
         Ok(())
     }
@@ -151,10 +153,16 @@ impl DrvSource for VerifiedProjectDrvSource<'_> {
     }
 }
 
+pub async fn has_verified_drv(session: &Session, drv_path: &str) -> anyhow::Result<bool> {
+    let source = VerifiedProjectDrvSource { session };
+    Ok(source.read(drv_path).await?.is_some())
+}
+
 fn input_drv_not_in_project_cache_error(input: &str, dependent: &str) -> anyhow::Error {
-    anyhow::anyhow!(
+    BuildRequestRefusedError(format!(
         "{input} is an input derivation of {dependent}. {input} isn't in the project cache and the database row for {input} doesn't store a verified hash modulo. Copy {input} into the project cache first."
-    )
+    ))
+    .into()
 }
 
 pub fn drv_name(drv_path: &str) -> String {
@@ -181,7 +189,9 @@ pub async fn closure<S: DrvSource>(
                 .outputs
                 .iter()
                 .all(|o| !o.path.is_empty()),
-            "{path} is content-addressed, not supported over SSH"
+            BuildRequestRefusedError(format!(
+                "{path} is content-addressed, not supported over SSH"
+            ))
         );
     }
     Ok(found)
@@ -197,8 +207,10 @@ pub struct Started {
 pub async fn start(session: &Session, drv_paths: &[String]) -> anyhow::Result<Started> {
     anyhow::ensure!(
         session.may(Permission::TriggerEvaluation),
-        "building in {} needs TriggerEvaluation",
-        session.project.name
+        BuildRequestRefusedError(format!(
+            "building in {} needs TriggerEvaluation",
+            session.project.name
+        ))
     );
 
     let drv_paths = normalize_store_paths(drv_paths)?;
@@ -1043,6 +1055,28 @@ mod tests {
             1
         );
         assert!(e.to_string().contains("copy it first"), "{e}");
+        stored.db.finish().await;
+    }
+
+    #[tokio::test]
+    async fn other_project_drv_not_readable_with_isolated_projects() {
+        let stored =
+            TestDatabaseWithOneProjectBuiltContentVariantAndLocalNarStorage::with_project_isolation(
+                DEP_ATERM, true,
+            )
+            .await;
+
+        let mut readable = Vec::new();
+        for project in [stored.trusting, stored.other] {
+            let session = stored.open_ssh_session(project, true).await;
+            readable.push(
+                has_verified_drv(&session, DEP_PATH.trim())
+                    .await
+                    .expect("read"),
+            );
+        }
+
+        assert_eq!(readable, [true, false]);
         stored.db.finish().await;
     }
 

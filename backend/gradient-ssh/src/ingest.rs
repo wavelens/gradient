@@ -15,7 +15,7 @@ use gradient_db::upload_reference_check::{
 };
 use gradient_entity::cached_path::join_sorted_deduplicated_references_with_spaces;
 use gradient_entity::store_path_content_producer::CacheUploadChannel;
-use gradient_graph::{NarCommit, NarCommitContent};
+use gradient_graph::{BuildRequestRefusedError, NarCommit, NarCommitContent};
 use gradient_proto::import::{
     ImportInput, StoredContentProducer, find_verified_cached_path_by_store_hash, import_nar_reader,
 };
@@ -66,8 +66,10 @@ pub async fn stage(
 ) -> anyhow::Result<Pending> {
     anyhow::ensure!(
         session.may(Permission::TriggerEvaluation),
-        "copying into {} needs TriggerEvaluation",
-        session.project.name
+        BuildRequestRefusedError(format!(
+            "copying into {} needs TriggerEvaluation",
+            session.project.name
+        ))
     );
 
     if let Some(known) =
@@ -161,12 +163,12 @@ pub async fn commit(
         )
         .await?
     {
-        anyhow::bail!(
+        anyhow::bail!(BuildRequestRefusedError(format!(
             "{} refers to {reference}, but project {} can't read {reference}, or {reference} isn't stored. Copy {reference} first.",
             info.original,
             session.project.name,
             reference = info.claimed_store_path_references[position],
-        );
+        )));
     }
     let signed = match pending {
         Pending::Known(cached_path) => {

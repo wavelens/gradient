@@ -6,6 +6,7 @@
 
 use crate::session::Session;
 use crate::store_paths::StoredPathInfo;
+use gradient_graph::BuildRequestRefusedError;
 use gradient_graph::derivation_closure_input_addressed_output_verification::check_input_addressed_output_paths;
 use gradient_types::StorePathMapper;
 use gradient_util::nar::single_file_nar;
@@ -77,10 +78,11 @@ fn check_recomputable_output_paths(drv: &BasicDerivation) -> anyhow::Result<()> 
     )
     .map(|_| ())
     .map_err(|_| {
-        anyhow::anyhow!(
+        BuildRequestRefusedError(format!(
             "Gradient can't verify the output path of {} without its input derivations. Copy the .drv file to Gradient with its inputs and build the .drv path.",
             drv.name
-        )
+        ))
+        .into()
     })
 }
 
