@@ -14,6 +14,7 @@ use gradient_entity::{
 };
 use gradient_fixtures::shape::{Shape, shape};
 use sea_orm::{ActiveModelTrait, ConnectionTrait, EntityTrait, IntoActiveModel, TransactionTrait};
+use std::sync::Arc;
 
 use super::{
     A, A_OUT, A1, A1_OUT, A2, A2_OUT, B, B_OUT, BD, BD_OUT, C, C_OUT, Case, D, D_OUT, F, F_OUT, F1,
@@ -1502,18 +1503,14 @@ async fn unprobed_dependents_cost_rows_only_in_walks_of_a_root_with_an_open_depe
     );
 }
 
-async fn rows_read_for_changed_builds(other_open_builds: usize) -> i64 {
-    const CHANGED_BUILD_COUNT: usize = 1000;
+async fn case_with_open_builds_missing_from_statistics(
+    build_count: usize,
+) -> (Case, Vec<DerivationId>) {
     let (case, _) = Case::start_with_drift(root_shape_with_dependency(
         NeedUpdateRootShape::OpenDependency,
     ))
     .await;
-    insert_many_unwanted_parent_derivations_with_unwanted_shared_build(
-        &case,
-        R,
-        CHANGED_BUILD_COUNT + other_open_builds,
-    )
-    .await;
+    insert_many_unwanted_parent_derivations_with_unwanted_shared_build(&case, R, build_count).await;
     let root = case.db.id_of(R).await;
     case.sql(&format!(
         "INSERT INTO build_job SELECT (jsonb_populate_record(j, jsonb_build_object( \
@@ -1530,30 +1527,74 @@ async fn rows_read_for_changed_builds(other_open_builds: usize) -> i64 {
         created = gradient_db::sql::status::build(BuildStatus::Created),
     ))
     .await;
-    let changed: Vec<DerivationId> = case
+    let open_derivations = case
         .db
         .rows::<derivation_dependency::Entity>()
         .await
         .into_iter()
         .filter(|edge| edge.dependency == root)
         .map(|edge| edge.derivation)
-        .take(CHANGED_BUILD_COUNT)
         .collect();
+    (case, open_derivations)
+}
+
+const GRAPH_WRITER_PLANNER_SETTINGS: &str = "SET LOCAL enable_seqscan = off; SET LOCAL random_page_cost = 1.1; \
+     SET LOCAL plan_cache_mode = force_generic_plan";
+const DEFAULT_PLANNER_SETTINGS: &str = "SET LOCAL enable_seqscan = on";
+
+async fn begin_with_planner_settings(case: &Case, settings: &str) -> sea_orm::DatabaseTransaction {
     let txn = case
         .db
         .connection()
         .begin()
         .await
         .expect("a transaction opens");
-    txn.execute_unprepared("SET LOCAL enable_seqscan = off; SET LOCAL random_page_cost = 1.1")
+    txn.execute_unprepared(settings)
         .await
         .expect("planner settings change");
+    txn
+}
+
+async fn rows_read_for_changed_builds(other_open_builds: usize) -> i64 {
+    const CHANGED_BUILD_COUNT: usize = 1000;
+    let (case, open) =
+        case_with_open_builds_missing_from_statistics(CHANGED_BUILD_COUNT + other_open_builds)
+            .await;
+    let txn = begin_with_planner_settings(&case, GRAPH_WRITER_PLANNER_SETTINGS).await;
     let before = transaction_rows_read_from(&txn, "derivation_build").await;
-    gradient_db::graph::reachability::adopt_unnamed_below(&txn, &changed)
+    gradient_db::graph::reachability::adopt_unnamed_below(&txn, &open[..CHANGED_BUILD_COUNT])
         .await
         .expect("missing build jobs are inserted");
     let rows_read = transaction_rows_read_from(&txn, "derivation_build").await - before;
     txn.rollback().await.expect("Transaction rollback");
+    case.finish_with_drift().await;
+    rows_read
+}
+
+async fn rows_read_to_queue_builds_of_stored_source(open_builds: usize, settings: &str) -> i64 {
+    let (case, _) = case_with_open_builds_missing_from_statistics(open_builds).await;
+    case.sql(
+        "INSERT INTO derivation_input_source (derivation, hash, store_path, created_at) \
+         SELECT id, md5(id::text), md5(id::text) || '-source', now() FROM derivation",
+    )
+    .await;
+    let stored = case
+        .db
+        .texts(
+            "(SELECT hash FROM derivation_input_source LIMIT 10) \
+             UNION ALL SELECT md5(n::text) FROM generate_series(1, 1000) n",
+        )
+        .await;
+    let txn = Arc::new(begin_with_planner_settings(&case, settings).await);
+    let before = transaction_rows_read_from(&txn, "derivation_build").await;
+    gradient_db::graph::can_start::queue_builds_for_stored_sources(
+        &case.ctx.in_transaction(Arc::clone(&txn)),
+        &stored,
+    )
+    .await
+    .expect("the builds are looked up");
+    let rows_read = transaction_rows_read_from(&txn, "derivation_build").await - before;
+    drop(txn);
     case.finish_with_drift().await;
     rows_read
 }
@@ -1567,6 +1608,19 @@ async fn other_open_builds_cost_no_rows_when_statistics_know_no_open_builds() {
         many as f64 <= 1.5 * few as f64,
         "rows read from derivation_build: {few} beside 10 other open builds, {many} beside 10,000"
     );
+}
+
+#[tokio::test]
+async fn a_stored_source_reads_only_its_own_builds_when_statistics_know_no_open_builds() {
+    for settings in [GRAPH_WRITER_PLANNER_SETTINGS, DEFAULT_PLANNER_SETTINGS] {
+        let few = rows_read_to_queue_builds_of_stored_source(100, settings).await;
+        let many = rows_read_to_queue_builds_of_stored_source(1_000, settings).await;
+
+        assert!(
+            many as f64 <= 1.5 * few as f64,
+            "{settings}: rows read from derivation_build: {few} beside 100 open builds, {many} beside 1,000"
+        );
+    }
 }
 
 async fn rows_read_for_unwanted_root_chain(dependency_count: usize) -> i64 {

@@ -4,7 +4,9 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-use crate::graph::predicates::{builds_with_unneeded_output_predicate, fetchable_predicate};
+use crate::graph::predicates::{
+    builds_with_unneeded_output_predicate, condition_as_case, fetchable_predicate,
+};
 use crate::graph::promotion::{returned_derivations, returned_transitions};
 use crate::sql::StatusWrite;
 use crate::status::TransitionChange;
@@ -479,10 +481,15 @@ async fn find_unblock_dependency_ids_with_edge_limit<C: ConnectionTrait>(
 
 static QUEUE_BUILDS_FOR_STORED_SOURCES: LazyLock<String> = LazyLock::new(|| {
     format!(
-        "SELECT DISTINCT db.derivation FROM derivation_input_source s \
-         JOIN derivation_build db ON db.derivation = s.derivation \
-         WHERE s.hash = ANY($1::text[]) AND db.status = {created}",
-        created = crate::sql::status::from(BuildStatus::QUEUE),
+        "SELECT db.derivation FROM derivation_build db \
+         WHERE db.derivation = ANY(ARRAY( \
+                 SELECT s.derivation FROM derivation_input_source s \
+                 WHERE s.hash = ANY($1::text[]))) \
+           AND {created}",
+        created = condition_as_case(&format!(
+            "db.status = {}",
+            crate::sql::status::from(BuildStatus::QUEUE)
+        )),
     )
 });
 
