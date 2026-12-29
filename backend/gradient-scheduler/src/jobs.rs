@@ -43,7 +43,7 @@ use crate::proxy_queue_totals::{
 };
 use crate::worker_queued_job_counts::WorkerVisibleQueueCounts;
 use gradient_pool::score::rules::CoreSaturationRule;
-use gradient_pool::score::rules::estimated_time::TimeEstimate;
+use gradient_pool::score::rules::estimated_time::{Fallback, TimeEstimate};
 use gradient_pool::score::weights::{
     ASSIGN_FLOOR, ESTIMATED_TIME_POINTS_PER_SEC, MAX_BUSY_WORKER_WAIT_SECONDS,
     NO_WAIT_DOWNSTREAM_BUILD_SECONDS, REFERENCE_CORES, WAITING_BUILD_DELAY_LIMIT_SECS,
@@ -670,6 +670,14 @@ impl ScoredCandidate {
             .map_or(0.0, |estimate| estimate.start_delay_secs)
     }
 
+    fn comparison_start_delay_secs(&self) -> f64 {
+        self.rule_score_breakdown
+            .estimate
+            .as_ref()
+            .filter(|estimate| !estimate.fallbacks.contains(&Fallback::BuildHistory))
+            .map_or(0.0, |estimate| estimate.start_delay_secs)
+    }
+
     fn expected_slot_busy_seconds(&self, job: &PendingJob) -> Option<f64> {
         let estimate = self.rule_score_breakdown.estimate.as_ref()?;
         let outputs_present = self
@@ -860,7 +868,8 @@ fn wins(sc: &ScoredCandidate) -> bool {
 }
 
 fn job_score_minus_wait_until_free(sc: &ScoredCandidate, time_until_free: Option<Duration>) -> f64 {
-    let wait_secs = time_until_free.unwrap_or_default().as_secs_f64() + sc.start_delay_secs();
+    let wait_secs =
+        time_until_free.unwrap_or_default().as_secs_f64() + sc.comparison_start_delay_secs();
     sc.total - wait_secs * ESTIMATED_TIME_POINTS_PER_SEC
 }
 
@@ -8491,6 +8500,22 @@ mod tests {
             workers.map(|workers| claim_build_by_idle_workers(workers, 3)),
             [["w1"], ["w2"], ["w2"], ["w1"], ["w2"], ["w3"], ["w3"]]
         );
+    }
+
+    #[test]
+    fn sleep_delay_only_counts_for_earlier_builds() {
+        let awake_worker_needs_20_seconds_more = [(50.0, 0), (0.0, 20)];
+        let equal_workers = [(50.0, 0), (0.0, 0)];
+
+        assert_eq!(
+            claim_build_by_idle_workers(&awake_worker_needs_20_seconds_more, 1),
+            ["w2"]
+        );
+        assert_eq!(
+            claim_build_by_idle_workers(&awake_worker_needs_20_seconds_more, 0),
+            ["w1"]
+        );
+        assert_eq!(claim_build_by_idle_workers(&equal_workers, 0), ["w2"]);
     }
 
     #[test]
