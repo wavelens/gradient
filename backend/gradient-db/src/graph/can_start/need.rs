@@ -736,6 +736,46 @@ where
     Ok(SettledNeed { moved, changes })
 }
 
+pub async fn update_adopt_unchanged_and_settle_need<C>(
+    db: &C,
+    roots: &[DerivationId],
+) -> Result<SettledNeed, DbErr>
+where
+    C: ConnectionTrait
+        + TransactionTrait<Transaction = DatabaseTransaction>
+        + crate::HasOpenTransaction,
+{
+    let moved = update_need(db, roots).await?;
+    insert_missing_builds_below(db, roots, &moved).await?;
+    let changes = settle_need(db, &moved).await?;
+
+    Ok(SettledNeed { moved, changes })
+}
+
+async fn insert_missing_builds_below<C>(
+    db: &C,
+    builds: &[DerivationId],
+    moved: &NeedMoved,
+) -> Result<(), DbErr>
+where
+    C: ConnectionTrait
+        + TransactionTrait<Transaction = DatabaseTransaction>
+        + crate::HasOpenTransaction,
+{
+    let gained: HashSet<DerivationId> = moved.gained.iter().copied().collect();
+    let without_gain: Vec<DerivationId> = builds
+        .iter()
+        .filter(|d| !gained.contains(d))
+        .copied()
+        .collect();
+    for builds in without_gain.chunks(crate::IN_CHUNK_SIZE) {
+        let adopted = crate::graph::reachability::adopt_below_named_only(db, builds).await?;
+        crate::task_board::dep_counts::bump_graph_version(db, &adopted.evaluations()).await?;
+    }
+
+    Ok(())
+}
+
 pub async fn settle_need_with_open_dependency(
     txn: &DatabaseTransaction,
     roots: &[DerivationId],
@@ -754,6 +794,7 @@ pub async fn settle_need_with_open_dependency(
         return Ok(SettledNeed::default());
     }
     let moved = walk_need_and_mark_wanted(txn, &UPDATE_NEED, &with_open_dependency, &[]).await?;
+    insert_missing_builds_below(txn, &with_open_dependency, &moved).await?;
     let changes = settle_need(txn, &moved).await?;
 
     Ok(SettledNeed { moved, changes })
@@ -789,16 +830,7 @@ where
 {
     let updated = update_need(db, hits).await?;
     let moved = updated.add_gain_after(gain_need(db, misses).await?);
-    let gained: HashSet<DerivationId> = moved.gained.iter().copied().collect();
-    let misses_without_gain: Vec<DerivationId> = misses
-        .iter()
-        .filter(|d| !gained.contains(d))
-        .copied()
-        .collect();
-    for misses in misses_without_gain.chunks(crate::IN_CHUNK_SIZE) {
-        let adopted = crate::graph::reachability::adopt_below_named_only(db, misses).await?;
-        crate::task_board::dep_counts::bump_graph_version(db, &adopted.evaluations()).await?;
-    }
+    insert_missing_builds_below(db, &[misses, hits].concat(), &moved).await?;
     let changes = settle_need(db, &moved).await?;
 
     Ok(SettledNeed { moved, changes })
@@ -910,9 +942,12 @@ mod tests {
     async fn a_root_with_an_open_dependency_is_looked_up_once_before_its_walk() {
         let root = DerivationId::now_v7();
         let db = mock_db()
-            .append_exec_results([exec(1), exec(0)])
+            .append_exec_results([exec(1), exec(0), exec(0)])
             .append_query_results([vec![root_row(root, false, true)]])
-            .append_query_results([Vec::<BTreeMap<String, Value>>::new()])
+            .append_query_results([
+                Vec::<BTreeMap<String, Value>>::new(),
+                Vec::<BTreeMap<String, Value>>::new(),
+            ])
             .into_connection();
 
         let txn = db.begin().await.unwrap();
@@ -930,6 +965,7 @@ mod tests {
         let count = |needle: &str| statements.iter().filter(|sql| sql.contains(needle)).count();
         assert_eq!(count("has_open_dependency"), 1);
         assert_eq!(count("WITH RECURSIVE region"), 1);
+        assert_eq!(count("INSERT INTO build_job"), 1);
     }
 
     #[tokio::test]

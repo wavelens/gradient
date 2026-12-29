@@ -45,7 +45,8 @@ pub use need::{
     BudgetedNeedUpdate, NeedMoved, SettledNeed, gain_and_settle_need,
     gain_and_update_and_settle_need, recheck_forgotten_need, recount_wanted,
     run_and_track_lost_need, settle_created, settle_need_with_open_dependency, settle_skipped,
-    update_and_settle_need, update_and_settle_need_with_advisory_key_limit,
+    update_adopt_unchanged_and_settle_need, update_and_settle_need,
+    update_and_settle_need_with_advisory_key_limit,
 };
 pub(crate) use need::{settle_need, update_need, wanted_by_its_evaluation};
 pub use queue::{

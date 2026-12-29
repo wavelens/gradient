@@ -1814,9 +1814,10 @@ pub(crate) async fn apply_upstream_hits(
     let mut changes = Vec::new();
     let mut gained_need = Vec::new();
     for chunk in roots.chunks(gradient_db::IN_CHUNK_SIZE) {
-        let settled = gradient_db::graph::can_start::update_and_settle_need(db, chunk)
-            .await
-            .context("settle what an upstream hit needs built")?;
+        let settled =
+            gradient_db::graph::can_start::update_adopt_unchanged_and_settle_need(db, chunk)
+                .await
+                .context("settle what an upstream hit needs built")?;
         changes.extend(settled.changes);
         gained_need.extend_from_slice(&settled.moved.gained);
     }

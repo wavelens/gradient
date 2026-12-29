@@ -1263,9 +1263,12 @@ async fn exhaust_substitution(
             .await?,
     );
     changes.extend(
-        gradient_db::graph::can_start::update_and_settle_need(db, &[shared_build.derivation])
-            .await?
-            .changes,
+        gradient_db::graph::can_start::update_adopt_unchanged_and_settle_need(
+            db,
+            &[shared_build.derivation],
+        )
+        .await?
+        .changes,
     );
     changes.extend(
         gradient_db::graph::can_start::settle_created(db, &[shared_build.derivation]).await?,

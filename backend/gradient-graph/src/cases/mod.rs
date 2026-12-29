@@ -5,6 +5,7 @@
  */
 
 mod batch;
+mod build_changes;
 mod drv_file_and_input_source_retention;
 mod exec;
 mod failure;

@@ -596,12 +596,14 @@ mod tests {
             "live evaluations",
             "below named, ignoring wanted",
             "unnamed below",
+            "below named only",
         ] {
             let transaction = connection.begin().await.unwrap();
             let adopted = match statement {
                 "one evaluation" => adopt_pending_closure(&transaction, evaluations[0]).await,
                 "live evaluations" => adopt_pending_closures(&transaction).await,
                 "unnamed below" => adopt_unnamed_below(&transaction, &root_id).await,
+                "below named only" => adopt_below_named_only(&transaction, &root_id).await,
                 _ => adopt_unnamed_below_for_live_evaluations(&transaction, &below_root).await,
             };
             transaction.rollback().await.unwrap();
