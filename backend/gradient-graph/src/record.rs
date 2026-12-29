@@ -877,12 +877,9 @@ impl BatchWriter<'_> {
         stored: &HashSet<DerivationId>,
     ) -> Result<Vec<DerivationId>> {
         let now = gradient_types::now();
-        let all_ids: Vec<DerivationId> = ids
-            .values()
-            .copied()
-            .collect::<HashSet<_>>()
-            .into_iter()
-            .collect();
+        let mut all_ids: Vec<DerivationId> = ids.values().copied().collect();
+        all_ids.sort_unstable();
+        all_ids.dedup();
         if all_ids.is_empty() {
             return Ok(Vec::new());
         }

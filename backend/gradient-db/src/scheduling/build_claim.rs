@@ -69,6 +69,7 @@ INSERT INTO build_job (id, evaluation, derivation, derivation_build, created_at)
 SELECT v.id, v.evaluation, db.derivation, db.id, $4
 FROM unnest($1::uuid[], $2::uuid[], $3::uuid[]) AS v(id, evaluation, derivation_build)
 JOIN derivation_build db ON db.id = v.derivation_build
+ORDER BY v.evaluation, db.derivation
 ON CONFLICT (evaluation, derivation) DO NOTHING
 RETURNING derivation
 "#,
@@ -496,6 +497,33 @@ mod tests {
             );
         }
         rows
+    }
+
+    #[tokio::test]
+    async fn test_claim_inserts_job_rows_sorted_by_evaluation_and_derivation() {
+        let evaluations = [EvaluationId::now_v7(), EvaluationId::now_v7()];
+        let paths: Vec<String> = (0..8).map(path).collect();
+        let mut fixture = shape()
+            .evaluation(evaluations[1])
+            .evaluation(evaluations[0]);
+        for path in &paths {
+            fixture = fixture.derivation(path).build_status(BuildStatus::Queued);
+        }
+        let db = fixture.into_database().await;
+        let connection = db.ensure_open_worker_connection_id("w1").await;
+        let mut claims = Vec::new();
+        for (index, path) in paths.iter().enumerate().rev() {
+            claims.push(claim_for(&db, evaluations[index % 2], path, None).await);
+        }
+
+        claim(&db.connection(), connection, &claims).await;
+
+        let row = "SELECT concat_ws(' ', evaluation, derivation) FROM build_job ORDER BY";
+        let inserted = db.texts(&format!("{row} ctid")).await;
+        let sorted = db.texts(&format!("{row} evaluation, derivation")).await;
+        db.finish().await;
+        assert_eq!(inserted.len(), paths.len());
+        assert_eq!(inserted, sorted);
     }
 
     #[tokio::test]

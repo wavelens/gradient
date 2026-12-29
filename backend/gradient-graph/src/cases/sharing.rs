@@ -552,3 +552,24 @@ async fn late_cache_probe_creates_child_build_job() {
     case.zero_drift("step 1").await;
     case.finish().await;
 }
+
+#[tokio::test]
+async fn test_batch_insert_sorts_by_derivation_id() {
+    let evaluation = EvaluationId::now_v7();
+    let case = Case::start(shape().evaluation(evaluation)).await;
+    let paths: Vec<String> = (0..16)
+        .map(|index| format!("{index:0>32}-package-{index}.drv"))
+        .collect();
+
+    let batch = paths.iter().map(|path| drv(path, &[])).collect();
+    case.walk(case.tasked(evaluation, batch).await).await;
+
+    for table in ["derivation_build", "build_job"] {
+        let row = format!("SELECT derivation::text FROM {table} ORDER BY");
+        let inserted = case.db.texts(&format!("{row} id")).await;
+        let sorted = case.db.texts(&format!("{row} derivation")).await;
+        assert_eq!(inserted.len(), paths.len(), "{table}");
+        assert_eq!(inserted, sorted, "{table}");
+    }
+    case.finish().await;
+}
