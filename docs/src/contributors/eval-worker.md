@@ -24,18 +24,23 @@ flowchart LR
 - **Start:** subprocesses send `Ready` after the setup of the Nix evaluator, or the error of a failed setup. The parent can retry a failed start after 1 and 5 seconds.
 - **Responses:** each request pair with one response. `Stats` ticks and [build requests](#import-from-derivation) can arrive before that response. `List` responses carry the derivation path of every attribute found, resolved in the subprocess that forced the attribute.
 - **Shards:** `Plan` can split each include at its first wildcard.
-    - With more segments after the wildcard, each child receive a sub-pattern (`packages.**.hello` -> `packages.x86_64-linux.hello`).
-    - With the wildcard at the end, the pattern stay unchanged and the child names (`only`) get read without forcing any child.
+    - The pattern doesn't change. Child names (`only`) come from a read without any child evaluation.
     - The parent can list those names in batches of `names / (pool * 4)` (at most 64).
     - `List` can restrict the first wildcard to one batch.
-- **Deferred sets:** under a trailing `**`, `List` can skip the children of a nested set (all checks of a system).
-    - Those children appear in `deferred` as a `*` shard.
-    - The parent can queue those names in batches.
+- **Deferred sets:** `List` can return names to the parent instead of evaluating them. The rule is the same for `**` and for each wildcard after the first one (all checks of a system under `checks.*.*`).
+    - Sets with more names than the batch appear in `deferred` at once, as shards with the rest of the pattern (`checks.x86_64-linux.*`).
+    - Each batch can spend 500 ms per attribute on lookup and evaluation. The subprocess can evaluate an attribute right after lookup. Fast batches always complete. Names that remain after that time appear in `deferred`. A batch with at least one attribute must evaluate at least one attribute, even after the time limit. One heavy attribute can take longer.
+    - The parent can queue the returned names in new batches. The minimum size of a new batch is the number of names that the subprocess evaluated from that set in time.
+    - Subprocesses prefer batches of sets that they already loaded. Other subprocesses can take returned names in two cases. The waiting attributes need more subprocesses than are active, or one batch used 1.5 s of CPU time.
+    - Members of a split evaluation can evaluate returned sets with fewer names than their own shard. Larger sets go back to the server.
     - One heavy set then spread across the pool instead of keeping one subprocess busy while the rest sit idle.
 - **Number of subprocesses:** Evaluations start with 4 subprocesses, or with all idle subprocesses if more than 4 are idle. Less work or a low `worker.eval.forkWorkers` lead to fewer subprocesses. Two cases increase the number of subprocesses.
-    - The waiting attributes need more time per subprocess than twice the duration of the first batch of a subprocess. The first batch includes the load of the flake.
-    - Attribute evaluations run for 750 ms without a completed batch. The subprocess pool can then double in size. Loading the flake and waiting for free memory don't count.
-    - Idle subprocesses always pick up waiting batches first. `worker.eval.forkWorkers` is the total limit.
+    - The waiting attributes need more time per subprocess than twice the startup time of a subprocess. The startup time includes the load of the flake and the first evaluated attribute. The pool can assume 5 ms per attribute until two batches completed on subprocesses that already loaded the flake. Names in `deferred` don't count as evaluated.
+    - One batch used 1.5 seconds of CPU time. No batch completed in the last 1.5 seconds. All waiting batches can start after that. Flake loading, waiting for a build and waiting for free memory don't count.
+    - Subprocesses that wait at least 750 ms for an [import from derivation](#import-from-derivation) don't count. One more subprocess can start for each of them.
+    - `worker.eval.forkWorkers` is the total limit.
+    - The memory limit can reduce the number of subprocesses. The pool can count the largest subprocess at its own size and all other subprocesses at the typical size. The typical size is the size of the largest subprocess, but at most twice the size of the second-largest subprocess. The pool's estimates count, until 8 further batches complete, the maximum memory usage in a completed batch as the size of that subprocess, even if that subprocess exited or freed memory afterward. The pool's estimates use only the last completed batch of each subprocess. The pool's estimates count only the current size of running subprocesses after that and whenever no active or queued batches exist. The typical size before the first evaluated attribute is the larger of two values, `worker.eval.maxRss` and the size of the second-largest subprocess. The typical size can't exceed this value while only one subprocess has evaluated an attribute. At least one subprocess can always run.
+    - Idle subprocesses close first under low memory. The pool can then force-kill the largest subprocess and re-evaluate that batch. The first 5 forced kills of an attribute don't count as failed attempts if other subprocesses are active. Retries start without a pause. Another 5 forced kills don't count when monitoring of free memory on the host is active. These 5 retries wait 10, 20, 40, 80, 150 seconds. Other batches run during the pauses. New pauses don't start past 5 minutes of total pause time. Concurrent pauses count as one. Evaluation time doesn't count. Batch completions reset the total. Evaluation plans follow the same rules with a separate total.
 - **Warm walker:** The subprocess can keep one walker (a locked flake and an open evaluation cache) over consecutive requests for the same evaluation target (repository, input overrides, fetch URL access). A Plan / List sequence can then pay the cost to lock and open the cache once.
 
 ## Restricted Evaluation
@@ -135,14 +140,14 @@ Evaluation memory is guarded at three layers.
 
 | Layer | Option | Behavior |
 |---|---|---|
-| Recycling | `worker.eval.maxRss` (2 GiB) | Subprocesses above the limit restart **between** calls. Pool size: `worker.eval.forkWorkers`, independent of the limit |
-| Free-RAM reaper | `worker.system.minFreeRamMb` (`0` = 10% of RAM, clamped to 128 MiB - 1 GiB) | Sample `MemAvailable` every 500 ms. If free RAM drops below the margin, SIGKILL the largest evaluation subprocess, chosen so its resident memory covers the whole shortfall. Wait 5 s afterwards |
+| Recycling | `worker.eval.maxRss` (2 GiB) | Subprocesses above the limit restart **between** calls. The limit is also the expected size of a subprocess before its first evaluated attribute. |
+| Free-RAM reaper | `worker.system.minFreeRamMb` (`0` = 10% of RAM, clamped to 128 MiB - 1 GiB) | Sample `MemAvailable` every 500 ms. If free RAM drops below the margin, SIGKILL the largest evaluation subprocess, chosen so its resident memory covers the whole shortfall. Wait 5 s afterwards. SIGKILLs of the reaper only count as failed attempts after the retries described above. |
 | Pool ceiling | `worker.eval.maxMemory` (MiB) | Sample every subprocess every 500 ms. If the sum exceeds the ceiling, kill the largest subprocess. Wait 5 s afterwards |
 
 - The recycle check happen after a call. A single unit (a large aggregate, IFD chains, runaway recursion) can grow the Boehm heap past the cap within one call. The reaper guard against that peak.
 - No evaluation large enough to cover the shortfall means nothing is killed. The pressure then originate elsewhere.
 - A fixed 1 GiB floor on a 2 GiB host killed evaluations that were never the cause (#579).
-- A killed subprocess close its pipe. The parent retry the call once, then fail only that attribute.
+- Killed subprocesses close their pipes. The parent process can rerun the batch in a new subprocess. An attribute can fail after two failed attempts. Other attributes continue.
 - One bounded failure replace a host OOM that could kill the worker and strand the job. The server only register a clean disconnect.
 - Idle subprocesses shut down once discovery is over. Their heaps do not sit through the rest of the closure walk.
 - The next evaluation start fresh subprocesses.

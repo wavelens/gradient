@@ -60,7 +60,7 @@ Cold restarts on each batch are visible in the daemon log. The number of distinc
 
 ## 4. Guard the Host
 
-`system.minFreeRamMb` define a memory floor for the host. Free RAM below this value allow the worker to kill the largest evaluation subprocess and mark that evaluation as failed. A value of `0` mean 10% of total RAM, clamped to a range of 128 MiB to 1 GiB. With up to 32 subprocesses that can grow past the cap at the same time, 1 GiB leave a thin margin.
+`system.minFreeRamMb` define a memory floor for the host. The worker can kill the largest evaluation subprocess when free RAM is below this value. The worker can then re-evaluate that attribute. The worker can mark the attribute as failed only after several minutes of low memory. A value of `0` mean 10% of total RAM, clamped to a range of 128 MiB to 1 GiB. With up to 32 subprocesses that can grow past the cap at the same time, 1 GiB leave a thin margin.
 
 ```nix
 services.gradient.worker.system.minFreeRamMb = 16384;
