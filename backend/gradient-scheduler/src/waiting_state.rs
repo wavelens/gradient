@@ -1146,14 +1146,16 @@ gradient_db::sql_fn! {
         params = [EvaluationId];
 }
 
+/// Keep `IS TRUE`. Without it, PostgreSQL can read all builds of the evaluation again for each waiting build when table statistics are old.
 fn waiting_builds_missing_inputs_sql() -> String {
     use gradient_db::graph::predicates::{inputs_cached_predicate, inputs_recorded_predicate};
     format!(
         r#"
         SELECT db.derivation
-        FROM build_job bj
-        JOIN derivation_build db ON db.id = bj.derivation_build
-        WHERE bj.evaluation = $1
+        FROM derivation_build db
+        WHERE (db.id IN (
+              SELECT bj.derivation_build FROM build_job bj WHERE bj.evaluation = $1
+          )) IS TRUE
           AND db.status = {created}
           AND db.wanted
           AND {inputs_recorded}
@@ -2231,6 +2233,21 @@ pub(crate) mod tests {
 
         assert!(!blocked_while_available_upstream);
         assert!(blocked_while_unavailable);
+        assert!(read <= 20 * WAITING_BUILDS, "{read}");
+    }
+
+    #[tokio::test]
+    async fn search_for_missing_inputs_with_old_statistics_reads_rows_linearly_in_waiting_builds() {
+        let evaluation = EvaluationId::now_v7();
+        let db = database_with_waiting_builds_and_old_statistics(evaluation).await;
+        let txn = db.connection().begin().await.unwrap();
+        let statement =
+            WAITING_BUILDS_MISSING_INPUTS.bind([Value::Uuid(Some(evaluation.into_inner()))]);
+        let (rows, read) = rows_and_count_of_rows_read(&txn, statement).await;
+        txn.commit().await.unwrap();
+        db.finish().await;
+
+        assert_eq!(rows.len() as i64, WAITING_BUILDS);
         assert!(read <= 20 * WAITING_BUILDS, "{read}");
     }
 }
