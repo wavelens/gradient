@@ -6,12 +6,18 @@
 
 use std::collections::BTreeMap;
 
+use gradient_entity::cluster_job::ClusterJobStatus;
 use gradient_entity::eval_cost_report::{
     Column as CCostReport, Entity as ECostReport, Model as MCostReport,
+};
+use gradient_entity::eval_shard::EvalShardState;
+use gradient_entity::evaluation_attr_cost::{
+    Column as CEvaluationAttrCost, Entity as EEvaluationAttrCost,
 };
 use gradient_entity::evaluation_metric::{
     Column as CEvaluationMetric, Entity as EEvaluationMetric, Model as MEvaluationMetric,
 };
+use gradient_entity::flake_output_node::{Column as CFlakeOutputNode, Entity as EFlakeOutputNode};
 use gradient_entity::ids::{EvalCostReportId, EvaluationId, EvaluationMetricId, TaskId};
 use gradient_wire::types::{EvalSetCost, EvalStatsReport, EvalSubtreeCost};
 use sea_orm::sea_query::OnConflict;
@@ -21,25 +27,53 @@ use sea_orm::{
 };
 
 use crate::eval_costs::{record_eval_costs, record_last_five_times, save_split_costs};
+use crate::scheduling::assignment_record::EVAL_KEY_PREFIX;
 
-crate::sql! {
-    EVALUATION_ELAPSED_MS = "SELECT run.worker_count, \
-             extract(epoch FROM $2::timestamp - run.started_at)::float8 * 1000 AS elapsed_ms \
-         FROM (SELECT count(*)::smallint AS worker_count, min(c.created_at) AS started_at \
-               FROM cluster_member m JOIN cluster_job c ON c.id = m.cluster_job \
-               WHERE m.evaluation = $1 AND m.eval_index IS NOT NULL \
-               HAVING count(*) > 0 \
-               UNION ALL \
-               SELECT 1::smallint, max(d.dispatched_at) FROM dispatched_job d \
-               WHERE d.evaluation_id = $1 AND d.kind = 0) run \
-         WHERE run.started_at IS NOT NULL ORDER BY run.worker_count DESC LIMIT 1",
+crate::sql_fn! {
+    EVALUATION_ELAPSED_MS = || format!(
+        "SELECT run.worker_count, run.elapsed_ms, run.has_failed_shard FROM ( \
+             SELECT CASE c.status WHEN {failed_cluster} THEN 2 ELSE 0 END AS rank, \
+                 count(*)::smallint AS worker_count, \
+                 extract(epoch FROM $2::timestamp - c.created_at)::float8 * 1000 AS elapsed_ms, \
+                 EXISTS (SELECT 1 FROM eval_shard s \
+                         WHERE s.evaluation = $1 AND s.state = {failed_shard}) AS has_failed_shard \
+             FROM cluster_member m JOIN cluster_job c ON c.id = m.cluster_job \
+             WHERE m.evaluation = $1 AND m.eval_index IS NOT NULL GROUP BY c.id \
+             UNION ALL \
+             SELECT 1, 1::smallint, \
+                 sum(extract(epoch FROM coalesce(d.finished_at, $2::timestamp) \
+                     - d.dispatched_at))::float8 * 1000, false \
+             FROM dispatched_job d \
+             WHERE d.evaluation_id = $1 AND d.cluster_attempt IS NULL \
+                 AND d.job_id = '{EVAL_KEY_PREFIX}' || $1::text \
+             HAVING count(*) > 0) run \
+         ORDER BY run.rank LIMIT 1",
+        failed_cluster = i16::from(ClusterJobStatus::Failed),
+        failed_shard = i16::from(EvalShardState::Failed),
+    ),
         params = [EvaluationId, Now];
+
+    MAX_THUNKS_OF_NEWEST_OTHER_SAME_TASK_SAME_WORKER_EVALS = || format!(
+        "SELECT max(same.total_thunks) AS max_thunks FROM ( \
+             SELECT m.total_thunks \
+             FROM (SELECT id, created_at FROM evaluation WHERE task = $1 AND id <> $2 \
+                   ORDER BY created_at DESC LIMIT 50) e \
+                 JOIN evaluation_metric m ON m.evaluation = e.id \
+             WHERE greatest(1, (SELECT count(*) \
+                     FROM cluster_member s JOIN cluster_job c ON c.id = s.cluster_job \
+                     WHERE s.evaluation = e.id AND s.eval_index IS NOT NULL \
+                         AND c.status <> {failed_cluster})) = $3 \
+             ORDER BY e.created_at DESC LIMIT 10) same",
+        failed_cluster = i16::from(ClusterJobStatus::Failed),
+    ),
+        params = [TaskId, EvaluationId, Int(1)];
 }
 
 #[derive(Debug, FromQueryResult)]
 struct EvaluationRun {
     worker_count: i16,
     elapsed_ms: f64,
+    has_failed_shard: bool,
 }
 
 pub async fn stage_eval_report<C: ConnectionTrait>(
@@ -100,14 +134,17 @@ async fn save_report_costs<C: ConnectionTrait + TransactionTrait>(
     let run = evaluation_elapsed_ms(txn, evaluation).await?;
     match &run {
         Some(run) if run.worker_count > 1 => {
-            if evaluation_succeeded {
+            if evaluation_succeeded && !run.has_failed_shard {
                 let all_workers_ms = f64::from(run.worker_count) * run.elapsed_ms;
                 save_split_costs(txn, task, sets, subtrees, all_workers_ms).await?;
             }
         }
         _ => record_eval_costs(txn, task, sets, subtrees).await?,
     }
-    if evaluation_succeeded && let Some(run) = run {
+    if evaluation_succeeded
+        && let Some(run) = run.filter(|run| !run.has_failed_shard)
+        && !is_mostly_cached(txn, evaluation, task, run.worker_count, merged.total_thunks).await?
+    {
         record_last_five_times(txn, task, run.worker_count, run.elapsed_ms).await?;
     }
 
@@ -124,12 +161,49 @@ async fn evaluation_elapsed_ms<C: ConnectionTrait>(
         .await
 }
 
+async fn is_mostly_cached<C: ConnectionTrait>(
+    db: &C,
+    evaluation: EvaluationId,
+    task: TaskId,
+    worker_count: i16,
+    total_thunks: u64,
+) -> Result<bool, DbErr> {
+    let query = MAX_THUNKS_OF_NEWEST_OTHER_SAME_TASK_SAME_WORKER_EVALS.bind([
+        task.into(),
+        evaluation.into(),
+        i64::from(worker_count).into(),
+    ]);
+    let max_thunks: Option<i64> = match db.query_one_raw(query).await? {
+        Some(row) => row.try_get("", "max_thunks")?,
+        None => None,
+    };
+
+    Ok(max_thunks.is_some_and(|max| total_thunks * 2 < max.unsigned_abs()))
+}
+
 pub async fn drop_eval_reports<C: ConnectionTrait>(
     db: &C,
     evaluation: EvaluationId,
 ) -> Result<(), DbErr> {
     ECostReport::delete_many()
         .filter(CCostReport::Evaluation.eq(evaluation))
+        .exec(db)
+        .await?;
+
+    Ok(())
+}
+
+pub async fn drop_reported_eval_stats<C: ConnectionTrait>(
+    db: &C,
+    evaluation: EvaluationId,
+) -> Result<(), DbErr> {
+    drop_eval_reports(db, evaluation).await?;
+    EEvaluationAttrCost::delete_many()
+        .filter(CEvaluationAttrCost::Evaluation.eq(evaluation))
+        .exec(db)
+        .await?;
+    EFlakeOutputNode::delete_many()
+        .filter(CFlakeOutputNode::Evaluation.eq(evaluation))
         .exec(db)
         .await?;
 
@@ -271,7 +345,10 @@ async fn upsert_metric(
 mod tests {
     use super::*;
     use crate::eval_costs::{TaskEvalCosts, WorkerCountSample, load_eval_costs};
+    use crate::scheduling::cluster::finish_cluster_job;
     use gradient_entity::cluster_job::ClusterJobStatus;
+    use gradient_entity::eval_shard::EvalShardState;
+    use gradient_entity::evaluation::EvaluationStatus;
     use gradient_entity::ids::ClusterJobId;
     use gradient_fixtures::mock::{exec_ok, mock_db, raw_statements};
     use sea_orm::{DatabaseConnection, Statement};
@@ -450,6 +527,7 @@ mod tests {
         db: gradient_fixtures::database::TestDatabase,
         single: EvaluationId,
         split: EvaluationId,
+        cluster: ClusterJobId,
         task: TaskId,
     }
 
@@ -485,6 +563,7 @@ mod tests {
                 db,
                 single,
                 split,
+                cluster,
                 task,
             }
         }
@@ -609,6 +688,113 @@ mod tests {
 
         assert_eq!(after_split, alone);
         assert_eq!(seconds, [vec![40.0], vec![]]);
+    }
+
+    #[tokio::test]
+    async fn one_worker_after_a_failed_split_stores_only_its_own_time() {
+        let case = SplitEvaluationCase::start().await;
+        let conn = case.db.connection();
+        finish_cluster_job(&conn, case.cluster, ClusterJobStatus::Failed)
+            .await
+            .expect("finish");
+        case.db
+            .execute(
+                "UPDATE dispatched_job SET \
+                 dispatched_at = now() AT TIME ZONE 'UTC' - interval '40 s'",
+            )
+            .await;
+        case.fold(case.split, &[single_worker_report()], true).await;
+        let seconds = [case.seconds(1).await, case.seconds(3).await];
+        case.db.finish().await;
+
+        assert_eq!(seconds, [vec![40.0], vec![]]);
+    }
+
+    #[tokio::test]
+    async fn completed_splits_with_failed_shards_store_no_fast_time_or_costs() {
+        let case = SplitEvaluationCase::start().await;
+        case.evaluate_on_one_worker(40_000, true).await;
+        let alone = case.costs().await;
+        case.db
+            .execute(&format!(
+                "INSERT INTO eval_shard \
+                     (id, evaluation, seq, pattern, predicted_ms, state, attempts, created_at) \
+                 VALUES (gen_random_uuid(), '{}', 1, 'packages.*', 1, {}, 2, now())",
+                case.split,
+                i16::from(EvalShardState::Failed)
+            ))
+            .await;
+        case.evaluate_on_three_workers(30_000, true).await;
+        let after_split = case.costs().await;
+        case.db.finish().await;
+
+        assert_eq!(after_split, alone);
+    }
+
+    #[tokio::test]
+    async fn time_of_one_worker_includes_its_separate_source_download() {
+        let evaluation = EvaluationId::now_v7();
+        let ago = |seconds| gradient_types::now() - chrono::TimeDelta::seconds(seconds);
+        let db = gradient_fixtures::shape::shape()
+            .evaluation(evaluation)
+            .eval_assignment()
+            .dispatched_at(ago(60))
+            .assignment_option(|download| download.finished_at = Some(ago(40)))
+            .eval_assignment()
+            .dispatched_at(ago(30))
+            .into_database()
+            .await;
+        let run = evaluation_elapsed_ms(&db.connection(), evaluation).await;
+        db.finish().await;
+
+        let run = run.expect("the time reads").expect("the evaluation ran");
+        assert_eq!(whole_seconds(&[run.elapsed_ms]), [50.0]);
+    }
+
+    #[tokio::test]
+    async fn mostly_cached_evaluations_store_no_time() {
+        let evaluations = [(); 4].map(|()| EvaluationId::now_v7());
+        let shape =
+            evaluations
+                .iter()
+                .fold(gradient_fixtures::shape::shape(), |shape, evaluation| {
+                    let shape = shape
+                        .evaluation(*evaluation)
+                        .evaluation_status(EvaluationStatus::Completed);
+                    let shape = if *evaluation == evaluations[0] {
+                        shape
+                    } else {
+                        shape.same_task_as(evaluations[0])
+                    };
+                    shape.eval_assignment()
+                });
+        let db = shape.into_database().await;
+        let (conn, task) = (db.connection(), db.task_of(evaluations[0]).await);
+
+        let mut stored_times = Vec::new();
+        for (evaluation, thunks) in evaluations.into_iter().zip([1000, 400, 600, 2000]) {
+            let report = EvalStatsReport {
+                total_thunks: thunks,
+                ..single_worker_report()
+            };
+            stage_eval_report(&conn, evaluation, "eval:job", &report)
+                .await
+                .expect("stage");
+            fold_eval_reports(&conn, evaluation, Some(task), true)
+                .await
+                .expect("fold");
+            let costs = load_eval_costs(&conn, task).await.expect("costs");
+            stored_times.push(costs.last_times_by_worker_count[&1].recent_eval_ms.len());
+        }
+        let [_, small, ..] = evaluations;
+        let small_split = is_mostly_cached(&conn, small, task, 3, 400).await;
+        db.finish().await;
+
+        assert_eq!(stored_times, [1, 1, 2, 3]);
+        assert!(
+            !small_split.expect("the thunks read"),
+            "a split repeats work, only splits of the same size compare"
+        );
     }
 
     #[tokio::test]
