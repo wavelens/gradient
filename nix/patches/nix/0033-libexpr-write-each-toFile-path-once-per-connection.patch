@@ -1,0 +1,286 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Dennis Wuitz <dennis.wuitz@wavelens.io>
+Date: Tue, 29 Dec 2026 04:17:36 +0100
+Subject: [PATCH] libexpr: write each toFile path once per connection
+
+NixOS systems call `builtins.toFile` thousands of times with the same
+text and send the file to the daemon on every call. An open connection
+that already wrote that path can skip the transfer. The temporary root
+can only exist while the connection is open, so a dropped connection
+means the evaluator does the write again.
+---
+ src/libexpr-tests/primops.cc                  | 56 +++++++++++++++++++
+ src/libexpr/primops.cc                        | 35 ++++++------
+ .../nix/store/remote-store-connection.hh      |  3 +-
+ .../include/nix/store/remote-store.hh         |  2 +
+ src/libstore/include/nix/store/store-api.hh   |  9 +++
+ src/libstore/remote-store.cc                  |  8 ++-
+ tests/functional/meson.build                  |  1 +
+ tests/functional/to-file.sh                   | 54 ++++++++++++++++++
+ 8 files changed, 149 insertions(+), 19 deletions(-)
+ create mode 100755 tests/functional/to-file.sh
+
+diff --git a/src/libexpr-tests/primops.cc b/src/libexpr-tests/primops.cc
+index 6014d14..897cd13 100644
+--- a/src/libexpr-tests/primops.cc
++++ b/src/libexpr-tests/primops.cc
+@@ -6,6 +6,8 @@
+ 
+ #include "nix/util/tests/capture-logging.hh"
+ #include "nix/expr/tests/libexpr.hh"
++#include "nix/store/store-open.hh"
++#include "nix/store/tests/forwarding-store.hh"
+ 
+ namespace nix {
+ 
+@@ -981,4 +983,58 @@ TEST_F(PrimOpTest, genListOverflow)
+     }
+ }
+ 
++struct WriteRecordingStore : ForwardingStore
++{
++    std::vector<StorePath> writtenPaths;
++
++    using ForwardingStore::ForwardingStore;
++
++    StorePath addToStoreFromDump(
++        Source & dump,
++        std::string_view name,
++        FileSerialisationMethod dumpMethod,
++        ContentAddressMethod hashMethod,
++        HashAlgorithm hashAlgo,
++        const StorePathSet & references,
++        RepairFlag repair) override
++    {
++        return writtenPaths.emplace_back(
++            ForwardingStore::addToStoreFromDump(dump, name, dumpMethod, hashMethod, hashAlgo, references, repair));
++    }
++
++    bool wasPathWrittenByConnection(const StorePath & path) override
++    {
++        return std::ranges::find(writtenPaths, path) != writtenPaths.end();
++    }
++};
++
++class ToFileWriteCountTest : public LibExprTest
++{
++protected:
++    ref<WriteRecordingStore> writeRecordingStore;
++
++    ToFileWriteCountTest()
++        : ToFileWriteCountTest(make_ref<WriteRecordingStore>(openStore("dummy://?read-only=false")))
++    {
++    }
++
++    ToFileWriteCountTest(ref<WriteRecordingStore> store)
++        : LibExprTest(store, [](bool & readOnlyMode) { return EvalSettings{readOnlyMode}; })
++        , writeRecordingStore(store)
++    {
++        readOnlyMode = false;
++    }
++};
++
++TEST_F(ToFileWriteCountTest, equalFilesAreWrittenOnce)
++{
++    auto first = eval("builtins.toFile \"text\" \"content\"");
++    auto second = eval("builtins.toFile \"text\" \"content\"");
++    ASSERT_EQ(first.string_view(), second.string_view());
++    ASSERT_EQ(writeRecordingStore->writtenPaths.size(), 1u);
++
++    eval("builtins.toFile \"text\" \"other content\"");
++    ASSERT_EQ(writeRecordingStore->writtenPaths.size(), 2u);
++}
++
+ } /* namespace nix */
+diff --git a/src/libexpr/primops.cc b/src/libexpr/primops.cc
+index 5eb9064..4f1f7a6 100644
+--- a/src/libexpr/primops.cc
++++ b/src/libexpr/primops.cc
+@@ -2813,23 +2813,24 @@ static void prim_toFile(EvalState & state, CallSite callSite, Value * const * ar
+                 .debugThrow();
+     }
+ 
+-    auto storePath = settings.readOnlyMode ? state.store->makeFixedOutputPathFromCA(
+-                                                 name,
+-                                                 TextInfo{
+-                                                     .hash = hashString(HashAlgorithm::SHA256, contents),
+-                                                     .references = std::move(refs),
+-                                                 })
+-                                           : ({
+-                                                 StringSource s{contents};
+-                                                 state.store->addToStoreFromDump(
+-                                                     s,
+-                                                     name,
+-                                                     FileSerialisationMethod::Flat,
+-                                                     ContentAddressMethod::Raw::Text,
+-                                                     HashAlgorithm::SHA256,
+-                                                     refs,
+-                                                     state.repair);
+-                                             });
++    auto storePath = state.store->makeFixedOutputPathFromCA(
++        name,
++        TextInfo{
++            .hash = hashString(HashAlgorithm::SHA256, contents),
++            .references = refs,
++        });
++
++    if (!settings.readOnlyMode && (state.repair || !state.store->wasPathWrittenByConnection(storePath))) {
++        StringSource s{contents};
++        storePath = state.store->addToStoreFromDump(
++            s,
++            name,
++            FileSerialisationMethod::Flat,
++            ContentAddressMethod::Raw::Text,
++            HashAlgorithm::SHA256,
++            refs,
++            state.repair);
++    }
+ 
+     /* Note: we don't need to add `context' to the context of the
+        result, since `storePath' itself has references to the paths
+diff --git a/src/libstore/include/nix/store/remote-store-connection.hh b/src/libstore/include/nix/store/remote-store-connection.hh
+index d011a21..f031ce0 100644
+--- a/src/libstore/include/nix/store/remote-store-connection.hh
++++ b/src/libstore/include/nix/store/remote-store-connection.hh
+@@ -37,8 +37,9 @@ public:
+      * is not required.
+      * Skipping the wire call is an optional but worthwhile optimization that
+      * reduces communication overhead. LRU eviction would cost a round-trip.
++     * The value marks whether this connection also wrote that file. The path is then valid.
+      */
+-    LRUCache<StorePath, std::monostate> tempRootsPinned{65536};
++    LRUCache<StorePath, bool> tempRootsPinned{65536};
+ };
+ 
+ /**
+diff --git a/src/libstore/include/nix/store/remote-store.hh b/src/libstore/include/nix/store/remote-store.hh
+index b76a784..6c90de5 100644
+--- a/src/libstore/include/nix/store/remote-store.hh
++++ b/src/libstore/include/nix/store/remote-store.hh
+@@ -131,6 +131,8 @@ public:
+ 
+     void addTempRoot(const StorePath & path) override;
+ 
++    bool wasPathWrittenByConnection(const StorePath & path) override;
++
+     Roots findRoots(bool censor) override;
+ 
+     void collectGarbage(const GCOptions & options, GCResults & results) override;
+diff --git a/src/libstore/include/nix/store/store-api.hh b/src/libstore/include/nix/store/store-api.hh
+index f2b9232..67f5f5b 100644
+--- a/src/libstore/include/nix/store/store-api.hh
++++ b/src/libstore/include/nix/store/store-api.hh
+@@ -509,6 +509,15 @@ public:
+      */
+     virtual StorePathSet queryValidPaths(const StorePathSet & paths, SubstituteFlag maybeSubstitute = NoSubstitute);
+ 
++    /**
++     * Whether the write of this path went through a daemon connection that is still open. A temporary
++     * root can protect the path from garbage collection only in that case.
++     */
++    virtual bool wasPathWrittenByConnection(const StorePath & path)
++    {
++        return false;
++    }
++
+     /**
+      * Query the set of all valid paths. Note that for some store
+      * backends, the name part of store paths may be replaced by `x`
+diff --git a/src/libstore/remote-store.cc b/src/libstore/remote-store.cc
+index 8523714..fb108fa 100644
+--- a/src/libstore/remote-store.cc
++++ b/src/libstore/remote-store.cc
+@@ -362,7 +362,7 @@ ref<const ValidPathInfo> RemoteStore::addCAToStore(
+ 
+         auto res = make_ref<ValidPathInfo>(WorkerProto::Serialise<ValidPathInfo>::read(*this, *conn));
+         /* The remote has already temprooted the path for us. */
+-        conn->tempRootsPinned.upsert(res->path, {});
++        conn->tempRootsPinned.upsert(res->path, true);
+         return res;
+     } else {
+         if (repair)
+@@ -796,6 +796,12 @@ void RemoteStore::addTempRoot(const StorePath & path)
+     conn->tempRootsPinned.upsert(path, {});
+ }
+ 
++bool RemoteStore::wasPathWrittenByConnection(const StorePath & path)
++{
++    auto conn(getConnection());
++    return conn->tempRootsPinned.get(path).value_or(false) && !conn->from.hasData();
++}
++
+ Roots RemoteStore::findRoots(bool censor)
+ {
+     auto conn(getConnection());
+diff --git a/tests/functional/meson.build b/tests/functional/meson.build
+index b0f44ee..1839549 100644
+--- a/tests/functional/meson.build
++++ b/tests/functional/meson.build
+@@ -185,6 +185,7 @@ suites = [
+       'nix-daemon-stdio-trust.sh',
+       'test-infra.sh',
+       'timeout.sh',
++      'to-file.sh',
+       'toString-path.sh',
+       'user-envs-migration.sh',
+       'user-envs.sh',
+diff --git a/tests/functional/to-file.sh b/tests/functional/to-file.sh
+new file mode 100755
+index 0000000..70f7435
+--- /dev/null
++++ b/tests/functional/to-file.sh
+@@ -0,0 +1,54 @@
++#!/usr/bin/env bash
++
++source common.sh
++
++TODO_NixOS
++[[ -d /proc/self ]] || skipTest 'Find the daemon worker through `/proc`.'
++
++startDaemon
++
++nix eval --debug --expr '[ (builtins.toFile "once" "") (builtins.toFile "once" "") ]' 2> "$TEST_ROOT/debug"
++[[ $(grep -c "performing daemon worker op: 7$" "$TEST_ROOT/debug") = 1 ]]
++
++mkfifo "$TEST_ROOT/input"
++nix repl < "$TEST_ROOT/input" > "$TEST_ROOT/output" 2>&1 &
++replPid=$!
++exec 3> "$TEST_ROOT/input"
++
++evaluate() {
++    printf '%s\n' "$1" "\"finished $2\"" >&3
++    for _ in {1..300}; do
++        if grep -q "finished $2" "$TEST_ROOT/output"; then return; fi
++        sleep 0.1
++    done
++    fail "nix repl did not finish step $2"
++}
++
++writeFile='builtins.toFile "text" "content"'
++evaluate "$writeFile" 1
++path=$(grep -o "$NIX_STORE_DIR/[a-z0-9]*-text" "$TEST_ROOT/output" | head -1)
++
++nix-store --gc
++[[ -e $path ]]
++evaluate "$writeFile" 2
++[[ -e $path ]]
++
++for cmdline in /proc/[0-9]*/cmdline; do
++    if grep -qs "nix-daemon.worker-$replPid" "$cmdline"; then
++        worker=$(basename "$(dirname "$cmdline")")
++        kill -9 "$worker"
++        while [[ -e /proc/$worker/fd/0 ]]; do sleep 0.1; done
++    fi
++done
++[[ -n ${worker-} ]]
++nix-store --gc
++[[ ! -e $path ]]
++
++# The first use of the lost connection failed. The second opened a new connection.
++evaluate "$writeFile" 3
++evaluate "$writeFile" 4
++[[ $(< "$path") = content ]]
++
++exec 3>&-
++wait "$replPid"
++killDaemon
