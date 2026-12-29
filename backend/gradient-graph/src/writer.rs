@@ -1765,12 +1765,12 @@ pub(crate) async fn commit_queued_nar_uploads(
     let (commits, commit_replies): (Vec<NarCommit>, Vec<Reply<NarCommitted>>) =
         queued.into_iter().unzip();
     // Demotion, garbage collection, and the orphan pass of shard repair only run inside the graph writer, and only when the record writer is idle. Only the writer for the commit of a store path can remove the unused uploads of that store path. So the objects found here stay in place until the commit can write their key to a row.
-    let existing_object_keys =
+    let upload_key_existence =
         &nar::find_object_keys_in_storage_at_batch_start(ctx, &commits).await;
     let commits_ref = &commits;
     let limits = GraphWriterTransactionLimits::for_message_kind("commit_nar");
     let committed = run_transaction_with_savepoint_retry(ctx, limits, move |scoped| async move {
-        let committed = commit_nars(&scoped, commits_ref, existing_object_keys).await?;
+        let committed = commit_nars(&scoped, commits_ref, upload_key_existence).await?;
         let mut committed = committed;
         let substitute_logs = claim_landed_paths(&scoped, commits_ref, &mut committed).await?;
         Ok((committed, substitute_logs))
@@ -1838,13 +1838,13 @@ fn escalate_retryable<T>(outcome: anyhow::Result<T>) -> anyhow::Result<anyhow::R
 async fn commit_nars(
     scoped: &DbContext,
     commits: &[NarCommit],
-    existing_object_keys: &HashSet<String>,
+    upload_key_existence: &nar::UploadKeyExistence,
 ) -> anyhow::Result<Vec<anyhow::Result<NarCommitted>>> {
     if commits.is_empty() {
         return Ok(Vec::new());
     }
     match in_savepoint(scoped, "commit_nar", |inner| async move {
-        nar::commit_batch(&inner, commits, existing_object_keys).await
+        nar::commit_batch(&inner, commits, upload_key_existence).await
     })
     .await
     {
@@ -1862,7 +1862,7 @@ async fn commit_nars(
             break;
         }
         committed.push(escalate_retryable(
-            commit_one(scoped, commit, existing_object_keys).await,
+            commit_one(scoped, commit, upload_key_existence).await,
         )?);
     }
     Ok(committed)
@@ -2002,10 +2002,10 @@ pub(crate) async fn queue_builds_for_stored_inputs(
 async fn commit_one(
     scoped: &DbContext,
     commit: &NarCommit,
-    existing_object_keys: &HashSet<String>,
+    upload_key_existence: &nar::UploadKeyExistence,
 ) -> anyhow::Result<NarCommitted> {
     in_savepoint(scoped, "commit_one_nar", |inner| async move {
-        nar::commit(&inner, commit, existing_object_keys).await
+        nar::commit(&inner, commit, upload_key_existence).await
     })
     .await
 }

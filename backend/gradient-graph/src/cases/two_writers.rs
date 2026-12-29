@@ -294,7 +294,7 @@ async fn commit_nar_outside_writer(case: &Case, evaluation: EvaluationId) {
         with_references(nar(D_OUT, "d"), &[(D_OUT, "d")]),
     )
     .await;
-    let existing_object_keys = crate::nar::find_object_keys_in_storage_at_batch_start(
+    let upload_key_existence = crate::nar::find_object_keys_in_storage_at_batch_start(
         &case.ctx,
         std::slice::from_ref(&commit),
     )
@@ -307,8 +307,8 @@ async fn commit_nar_outside_writer(case: &Case, evaluation: EvaluationId) {
         &context_with_fresh_parents_blocked_notification,
         GraphWriterTransactionLimits::for_message_kind("commit_nar"),
         |scoped| {
-            let (commit, existing_object_keys) = (&commit, &existing_object_keys);
-            async move { crate::nar::commit(&scoped, commit, existing_object_keys).await }
+            let (commit, upload_key_existence) = (&commit, &upload_key_existence);
+            async move { crate::nar::commit(&scoped, commit, upload_key_existence).await }
         },
     )
     .await

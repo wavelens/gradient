@@ -488,14 +488,14 @@ async fn write_record_batch_group_in_own_transaction(
     group
         .inline_drv_nar_commits
         .dedup_by(|a, b| a.store_path == b.store_path);
-    let existing_object_keys =
+    let upload_key_existence =
         &nar::find_object_keys_in_storage_at_batch_start(&st.ctx, &group.inline_drv_nar_commits)
             .await;
     let group_ref = &group;
     let limits = GraphWriterTransactionLimits::for_message_kind("record");
     let write_group = || {
         run_transaction_with_savepoint_retry(&st.ctx, limits, move |scoped| async move {
-            record_one(&scoped, group_ref, existing_object_keys).await
+            record_one(&scoped, group_ref, upload_key_existence).await
         })
     };
     let outcome = match write_group().await {
@@ -669,12 +669,12 @@ fn merge_record_reports(earlier: Option<RecordReport>, later: RecordReport) -> R
 async fn record_one(
     scoped: &DbContext,
     batch: &RecordBatch,
-    existing_object_keys: &HashSet<String>,
+    upload_key_existence: &nar::UploadKeyExistence,
 ) -> anyhow::Result<(RecordReport, Vec<NarCommitted>)> {
     let committed = if batch.inline_drv_nar_commits.is_empty() {
         Vec::new()
     } else {
-        nar::commit_batch(scoped, &batch.inline_drv_nar_commits, existing_object_keys).await?
+        nar::commit_batch(scoped, &batch.inline_drv_nar_commits, upload_key_existence).await?
     };
     let report = record::apply_batch(scoped, batch).await?;
     let hashes: Vec<String> = batch

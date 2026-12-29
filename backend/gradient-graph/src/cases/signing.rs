@@ -3831,14 +3831,14 @@ async fn a_path_claim_inside_a_transaction_writes_its_signatures_without_a_savep
     let case = Case::start(chain(e1).into_cache(c1).keyed(Case::key())).await;
     let commit = commit_of_b(case.make_worker_producer_for_evaluation_project(e1).await);
     crate::testing::write_commit_compressed_object_to_object_storage(&case.ctx, &commit).await;
-    let existing_object_keys = crate::nar::find_object_keys_in_storage_at_batch_start(
+    let upload_key_existence = crate::nar::find_object_keys_in_storage_at_batch_start(
         &case.ctx,
         std::slice::from_ref(&commit),
     )
     .await;
     let commit_transaction = Arc::new(case.ctx.worker_db.begin().await.expect("begin"));
     let scoped = case.ctx.in_transaction(Arc::clone(&commit_transaction));
-    crate::nar::commit(&scoped, &commit, &existing_object_keys)
+    crate::nar::commit(&scoped, &commit, &upload_key_existence)
         .await
         .expect("the NAR is committed inside the open transaction");
     crate::claims::claim_committed_paths(&scoped, &[B_OUT.to_owned()])
@@ -3877,14 +3877,14 @@ async fn key_rotation_during_open_upload_commit_transaction_leaves_no_retired_ke
     let case = Case::start(chain(e1).into_cache(c1).keyed(Case::key())).await;
     let commit = commit_of_b(case.make_worker_producer_for_evaluation_project(e1).await);
     crate::testing::write_commit_compressed_object_to_object_storage(&case.ctx, &commit).await;
-    let existing_object_keys = crate::nar::find_object_keys_in_storage_at_batch_start(
+    let upload_key_existence = crate::nar::find_object_keys_in_storage_at_batch_start(
         &case.ctx,
         std::slice::from_ref(&commit),
     )
     .await;
     let commit_transaction = Arc::new(case.ctx.worker_db.begin().await.expect("begin"));
     let scoped = case.ctx.in_transaction(Arc::clone(&commit_transaction));
-    crate::nar::commit(&scoped, &commit, &existing_object_keys)
+    crate::nar::commit(&scoped, &commit, &upload_key_existence)
         .await
         .expect("the NAR is committed inside the open transaction");
     crate::claims::claim_committed_paths(&scoped, &[B_OUT.to_owned()])
@@ -4314,15 +4314,15 @@ async fn batch_commit_of_mixed_producers_and_a_path_held_by_other_content_signs_
         crate::testing::write_commit_compressed_object_to_object_storage(&batched.ctx, commit)
             .await;
     }
-    let existing_object_keys =
+    let upload_key_existence =
         crate::nar::find_object_keys_in_storage_at_batch_start(&batched.ctx, &commits).await;
-    let (commits, existing_object_keys) = (&commits, &existing_object_keys);
+    let (commits, upload_key_existence) = (&commits, &upload_key_existence);
     let signed_in_batch: Vec<Vec<CacheId>> = batched
         .run_in_transaction_with_limits(
             crate::writer::DEFAULT_GRAPH_WRITER_MESSAGE_TRANSACTION_LIMITS,
             move |scoped| async move {
                 let mut committed =
-                    crate::nar::commit_batch(&scoped, commits, existing_object_keys).await?;
+                    crate::nar::commit_batch(&scoped, commits, upload_key_existence).await?;
                 let hashes: Vec<String> = commits
                     .iter()
                     .map(|commit| commit.store_path[11..43].to_owned())

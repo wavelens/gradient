@@ -6,7 +6,9 @@
 
 use anyhow::Context as _;
 use futures::StreamExt as _;
+use futures::stream::FuturesUnordered;
 use gradient_db::cache_paths::delete_removed_path_rows;
+use gradient_db::caches::demotion::OBJECT_EXISTS_RESPONSE_TIMEOUT;
 use gradient_db::store_path_content_variant_trust::{
     AllowedCache, CACHED_PATH_SIGNATURE_CONFLICT_CLAUSE, CommittedContentVariantSigningCandidates,
     caches_allowed_to_sign_committed_store_path_content_variants,
@@ -30,7 +32,10 @@ use sea_orm::{
     PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, Set,
 };
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::pin::pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+use tokio::sync::Semaphore;
 use tracing::{debug, trace, warn};
 
 use crate::messages::{
@@ -41,6 +46,8 @@ use gradient_storage::nix_store::NarObjectLocation;
 use std::slice::from_ref;
 
 const MAX_CONCURRENT_NAR_OBJECT_DELETES: usize = 16;
+const MAX_CONCURRENT_NAR_OBJECT_EXISTS_CHECKS: usize = 64;
+const OBJECT_EXISTS_CHECK_SLOT_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_CACHED_PATH_INSERT_ATTEMPTS: usize = 3;
 
 /// The commit must run inside the graph writer's transaction only.
@@ -49,7 +56,7 @@ const MAX_CACHED_PATH_INSERT_ATTEMPTS: usize = 3;
 pub(crate) async fn commit(
     ctx: &DbContext,
     c: &NarCommit,
-    existing_object_keys: &HashSet<String>,
+    upload_key_existence: &UploadKeyExistence,
 ) -> anyhow::Result<NarCommitted> {
     let db = &ctx.worker_db;
     let sp = StorePath::parse_stored(&c.store_path)?;
@@ -67,7 +74,7 @@ pub(crate) async fn commit(
         &[c.computed_nar_size().unwrap_or(-1)],
     )
     .await?;
-    let upserted = upsert_cached_paths(db, from_ref(c), from_ref(&sp), existing_object_keys)
+    let upserted = upsert_cached_paths(db, from_ref(c), from_ref(&sp), upload_key_existence)
         .await?
         .swap_remove(0);
     queue_cached_paths_for_store_import(db, ctx.config.nar_store_kind, from_ref(&upserted)).await?;
@@ -134,7 +141,7 @@ pub(crate) async fn commit(
 pub(crate) async fn commit_batch(
     ctx: &DbContext,
     commits: &[NarCommit],
-    existing_object_keys: &HashSet<String>,
+    upload_key_existence: &UploadKeyExistence,
 ) -> anyhow::Result<Vec<NarCommitted>> {
     let db = &ctx.worker_db;
     let txn = db.as_transaction().context(
@@ -168,7 +175,7 @@ pub(crate) async fn commit_batch(
         txn, &hashes, &nar_sizes,
     )
     .await?;
-    let upserted = upsert_cached_paths(db, commits, &paths, existing_object_keys).await?;
+    let upserted = upsert_cached_paths(db, commits, &paths, upload_key_existence).await?;
     queue_cached_paths_for_store_import(db, ctx.config.nar_store_kind, &upserted).await?;
     let (created_hashes, created_references): (Vec<String>, Vec<Vec<String>>) = hashes
         .iter()
@@ -334,7 +341,7 @@ async fn upsert_cached_paths(
     db: &WorkerDb,
     commits: &[NarCommit],
     paths: &[StorePath],
-    existing_object_keys: &HashSet<String>,
+    upload_key_existence: &UploadKeyExistence,
 ) -> anyhow::Result<Vec<Upserted>> {
     let mut existing = lock_cached_paths(db, paths.iter().map(|sp| sp.hash()).collect()).await?;
     let mut upserted = commits
@@ -342,10 +349,10 @@ async fn upsert_cached_paths(
         .zip(paths)
         .map(|(c, sp)| {
             let variants = existing.remove(sp.hash()).unwrap_or_default();
-            plan_variant_write(sp.hash(), sp.name(), c, variants, existing_object_keys)
+            plan_variant_write(sp.hash(), sp.name(), c, variants, upload_key_existence)
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
-    insert_planned_variants(db, commits, paths, existing_object_keys, &mut upserted).await?;
+    insert_planned_variants(db, commits, paths, upload_key_existence, &mut upserted).await?;
     mark_commit_computed_paths(db, &upserted).await?;
 
     let projects: Vec<ProjectId> = commits
@@ -376,7 +383,7 @@ async fn insert_planned_variants(
     db: &WorkerDb,
     commits: &[NarCommit],
     paths: &[StorePath],
-    existing_object_keys: &HashSet<String>,
+    upload_key_existence: &UploadKeyExistence,
     upserted: &mut [Upserted],
 ) -> anyhow::Result<()> {
     let mut not_inserted: Vec<usize> = (0..commits.len()).collect();
@@ -405,7 +412,7 @@ async fn insert_planned_variants(
                 sp.name(),
                 &commits[index],
                 variants,
-                existing_object_keys,
+                upload_key_existence,
             )?;
         }
     }
@@ -535,41 +542,84 @@ pub(crate) fn after_commit(ctx: &DbContext, committed: &NarCommitted, store_path
 pub(crate) async fn find_object_keys_in_storage_at_batch_start(
     ctx: &DbContext,
     commits: &[NarCommit],
-) -> HashSet<String> {
-    let probes = commits.iter().filter_map(|commit| {
-        let NarCommitContent::ServerComputedNarAndCompressedFileHashesAndSizes(facts) =
-            &commit.content
-        else {
-            return None;
-        };
-        let sp = StorePath::parse_stored(&commit.store_path).ok()?;
-        let key =
-            facts.object_storage_key_for_store_path_hash_and_compressed_file_sha256(sp.hash());
-        Some(async move {
-            let found = tokio::time::timeout(
-                gradient_db::caches::demotion::OBJECT_EXISTS_RESPONSE_TIMEOUT,
-                ctx.storage.nar_storage.exists(&key),
-            )
-            .await
-            .map_err(anyhow::Error::from)
-            .and_then(|found| found);
-            (key, found)
+) -> UploadKeyExistence {
+    let keys = commits
+        .iter()
+        .filter_map(|commit| {
+            let NarCommitContent::ServerComputedNarAndCompressedFileHashesAndSizes(facts) =
+                &commit.content
+            else {
+                return None;
+            };
+            let sp = StorePath::parse_stored(&commit.store_path).ok()?;
+            Some(facts.object_storage_key_for_store_path_hash_and_compressed_file_sha256(sp.hash()))
         })
-    });
+        .collect();
+    let nar_storage = &ctx.storage.nar_storage;
+    find_existing_keys(keys, |key| async move {
+        let found = nar_storage.exists(&key).await;
+        (key, found)
+    })
+    .await
+}
 
-    let mut found = HashSet::new();
-    for (key, probe) in futures::future::join_all(probes).await {
-        match probe {
-            Ok(true) => {
-                found.insert(key);
+#[derive(Debug, Default)]
+pub(crate) struct UploadKeyExistence {
+    pub(crate) existing_keys: HashSet<String>,
+    pub(crate) unknown_existence_keys: HashSet<String>,
+}
+
+pub(crate) async fn find_existing_keys<F>(
+    keys: Vec<String>,
+    exists: impl Fn(String) -> F,
+) -> UploadKeyExistence
+where
+    F: Future<Output = (String, anyhow::Result<bool>)>,
+{
+    let slots = &Semaphore::new(MAX_CONCURRENT_NAR_OBJECT_EXISTS_CHECKS);
+    let mut checks: FuturesUnordered<_> = keys
+        .iter()
+        .map(|key| {
+            let check = exists(key.clone());
+            async move {
+                let slot = slots.acquire().await;
+                let mut check = pin!(check);
+                match tokio::time::timeout(OBJECT_EXISTS_CHECK_SLOT_TIMEOUT, &mut check).await {
+                    Ok(answer) => answer,
+                    Err(_) => {
+                        drop(slot);
+                        check.await
+                    }
+                }
             }
-            Ok(false) => {}
-            Err(e) => {
-                warn!(nar_object_storage_key = %key, error = %e, "failed to check that the uploaded object is present, so the commit cannot proceed.")
+        })
+        .collect();
+
+    let mut existing_keys = HashSet::new();
+    let mut unknown_existence_keys: HashSet<String> = keys.iter().cloned().collect();
+    let all_answers = async {
+        while let Some((key, answer)) = checks.next().await {
+            match answer {
+                Ok(exists) => {
+                    unknown_existence_keys.remove(&key);
+                    if exists {
+                        existing_keys.insert(key);
+                    }
+                }
+                Err(e) => {
+                    warn!(nar_object_storage_key = %key, error = %e, "failed to check that the uploaded object is present, so the commit cannot proceed.");
+                }
             }
         }
+    };
+    if let Err(e) = tokio::time::timeout(OBJECT_EXISTS_RESPONSE_TIMEOUT, all_answers).await {
+        warn!(error = %e, "failed to check that the uploaded objects are present, so their commits cannot proceed.");
     }
-    found
+
+    UploadKeyExistence {
+        existing_keys,
+        unknown_existence_keys,
+    }
 }
 
 pub(crate) async fn uploaded_object_key_if_unreferenced_and_same_content_kept(
@@ -656,7 +706,7 @@ fn plan_variant_write(
     package: &str,
     c: &NarCommit,
     variants: Vec<MCachedPath>,
-    existing_object_keys: &HashSet<String>,
+    upload_key_existence: &UploadKeyExistence,
 ) -> anyhow::Result<Upserted> {
     if let StoredContentProducer::Worker { credentials, .. } = &c.producer
         && credentials.worker_registrations.is_empty()
@@ -711,7 +761,12 @@ fn plan_variant_write(
                 })
                 .and_then(|index| variants.into_iter().nth(index));
             anyhow::ensure!(
-                matching.is_some() || existing_object_keys.contains(&key),
+                matching.is_some() || !upload_key_existence.unknown_existence_keys.contains(&key),
+                "Commit failed. The storage gave no answer about the presence of the uploaded object. Upload the content again. ({})",
+                c.store_path
+            );
+            anyhow::ensure!(
+                matching.is_some() || upload_key_existence.existing_keys.contains(&key),
                 "The commit failed. The uploaded object didn't exist in storage when the commit started. A deletion after the upload can explain the missing object. Upload the content again. ({})",
                 c.store_path
             );

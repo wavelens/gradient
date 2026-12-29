@@ -574,12 +574,12 @@ impl Case {
     }
 
     pub async fn commit_nar_outside_tx(&self, commit: NarCommit) -> anyhow::Result<NarCommitted> {
-        let existing_object_keys = crate::nar::find_object_keys_in_storage_at_batch_start(
+        let upload_key_existence = crate::nar::find_object_keys_in_storage_at_batch_start(
             &self.ctx,
             std::slice::from_ref(&commit),
         )
         .await;
-        crate::nar::commit(&self.ctx, &commit, &existing_object_keys).await
+        crate::nar::commit(&self.ctx, &commit, &upload_key_existence).await
     }
 
     pub async fn store_object(&self, hash: &str) {

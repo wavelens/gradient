@@ -2102,3 +2102,130 @@ async fn m_a_nar_commit_with_references_walks_no_need_when_its_producer_has_no_o
     case.zero_drift("the batch commit").await;
     case.finish().await;
 }
+
+#[tokio::test(start_paused = true)]
+async fn at_most_sixty_four_storage_checks_of_one_batch_run_at_the_same_time() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let (running, most_running) = (&AtomicUsize::new(0), &AtomicUsize::new(0));
+
+    let found = crate::nar::find_existing_keys(
+        (0..200).map(|index| index.to_string()).collect(),
+        |key| async move {
+            most_running.fetch_max(running.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            running.fetch_sub(1, Ordering::SeqCst);
+            let found = if key.ends_with('7') {
+                Err(anyhow::anyhow!("the storage is not reachable"))
+            } else {
+                Ok(!key.ends_with('3'))
+            };
+            (key, found)
+        },
+    )
+    .await;
+
+    assert_eq!(most_running.load(Ordering::SeqCst), 64);
+    let expected: std::collections::HashSet<String> = (0..200)
+        .map(|index| index.to_string())
+        .filter(|key| !key.ends_with(['3', '7']))
+        .collect();
+    assert_eq!(found.existing_keys, expected);
+    assert_eq!(found.unknown_existence_keys.len(), 20);
+    assert!(
+        found
+            .unknown_existence_keys
+            .iter()
+            .all(|key| key.ends_with('7'))
+    );
+}
+
+async fn check_storage_with_silent_keys(silent: usize, delay: Duration) {
+    let start = tokio::time::Instant::now();
+
+    let found = crate::nar::find_existing_keys(
+        (0..200).map(|index| index.to_string()).collect(),
+        |key| async move {
+            if key.parse::<usize>().expect("index") < silent {
+                std::future::pending::<()>().await;
+            }
+            tokio::time::sleep(delay).await;
+            (key, Ok(true))
+        },
+    )
+    .await;
+
+    let waited = start.elapsed();
+    let timeout = gradient_db::caches::demotion::OBJECT_EXISTS_RESPONSE_TIMEOUT;
+    assert!(
+        waited < timeout + Duration::from_secs(1),
+        "200 checks waited {waited:?}"
+    );
+    let (unknown, existing) = (0..200)
+        .map(|index| index.to_string())
+        .partition(|key| key.parse::<usize>().expect("index") < silent);
+    assert_eq!(found.unknown_existence_keys, unknown);
+    assert_eq!(found.existing_keys, existing);
+}
+
+#[tokio::test(start_paused = true)]
+async fn sixty_four_silent_storage_checks_do_not_hide_present_files() {
+    check_storage_with_silent_keys(64, Duration::ZERO).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn slow_storage_answers_do_not_extend_the_wait_of_the_batch() {
+    check_storage_with_silent_keys(63, Duration::from_secs(20)).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn storage_that_never_answers_leaves_every_file_unknown_after_one_timeout() {
+    check_storage_with_silent_keys(200, Duration::ZERO).await;
+}
+
+#[tokio::test]
+async fn commit_reports_unanswered_storage_check_apart_from_missing_file() {
+    let evaluation = EvaluationId::now_v7();
+    let case = Case::start(chain(evaluation)).await;
+    let producer = case
+        .make_worker_producer_for_evaluation_project(evaluation)
+        .await;
+    let commit = NarCommit {
+        producer,
+        ..commit_of(B_OUT, "b", &[(B_OUT, "b")])
+    };
+    let missing = crate::nar::find_object_keys_in_storage_at_batch_start(
+        &case.ctx,
+        std::slice::from_ref(&commit),
+    )
+    .await;
+    let NarCommitContent::ServerComputedNarAndCompressedFileHashesAndSizes(facts) = &commit.content
+    else {
+        panic!("the server computed the facts of the upload");
+    };
+    let unknown = crate::nar::UploadKeyExistence {
+        unknown_existence_keys: [
+            facts.object_storage_key_for_store_path_hash_and_compressed_file_sha256(B_OUT)
+        ]
+        .into(),
+        ..Default::default()
+    };
+
+    for (existence, expected) in [
+        (&missing, "didn't exist in storage"),
+        (&unknown, "The storage gave no answer"),
+    ] {
+        let transaction = std::sync::Arc::new(
+            case.ctx
+                .worker_db
+                .begin()
+                .await
+                .expect("a transaction opens"),
+        );
+        let scoped = case.ctx.in_transaction(std::sync::Arc::clone(&transaction));
+        let refused = crate::nar::commit(&scoped, &commit, existence)
+            .await
+            .expect_err("the file is not known to exist");
+        assert!(refused.to_string().contains(expected), "{refused:#}");
+    }
+    case.finish().await;
+}
