@@ -25,6 +25,18 @@ use sea_orm::{
 use crate::eval_costs::{record_eval_costs, record_worker_eval_time, save_split_costs};
 use crate::eval_shards::read_member_count_and_time;
 
+crate::sql! {
+    WORKER_EVAL_OVERLAP = "SELECT EXISTS ( \
+             SELECT 1 FROM dispatched_job own \
+             JOIN dispatched_job other ON other.worker_id = own.worker_id AND other.kind = 0 \
+               AND other.evaluation_id <> own.evaluation_id \
+               AND other.dispatched_at > own.dispatched_at - interval '1 day' \
+               AND other.dispatched_at < COALESCE(own.finished_at, now() AT TIME ZONE 'UTC') \
+               AND (other.finished_at IS NULL OR other.finished_at > own.dispatched_at) \
+             WHERE own.evaluation_id = $1 AND own.kind = 0) AS overlaps",
+        params = [EvaluationId];
+}
+
 pub async fn stage_eval_report<C: ConnectionTrait>(
     db: &C,
     evaluation: EvaluationId,
@@ -95,11 +107,20 @@ async fn save_report_costs<C: ConnectionTrait + TransactionTrait>(
     }
 
     record_eval_costs(txn, task, sets, subtrees).await?;
-    if evaluation_succeeded {
+    if evaluation_succeeded && !has_worker_eval_overlap(txn, evaluation).await? {
         record_worker_eval_time(txn, task, merged.total_eval_ms).await?;
     }
 
     Ok(())
+}
+
+async fn has_worker_eval_overlap<C: ConnectionTrait>(
+    db: &C,
+    evaluation: EvaluationId,
+) -> Result<bool, DbErr> {
+    WORKER_EVAL_OVERLAP
+        .scalar(db, [evaluation.into()], "overlaps")
+        .await
 }
 
 pub async fn drop_eval_reports<C: ConnectionTrait>(
@@ -256,7 +277,7 @@ mod tests {
     use gradient_entity::eval_shard::{Entity as EEvalShard, EvalShardState, Model as MEvalShard};
     use gradient_entity::ids::{ClusterJobId, EvalShardId};
     use gradient_fixtures::mock::{exec_ok, mock_db, raw_statements};
-    use sea_orm::{DatabaseConnection, Statement};
+    use sea_orm::{DatabaseConnection, Statement, Value};
 
     fn path(name: &str) -> Vec<String> {
         vec!["hydraJobs".into(), name.into()]
@@ -305,6 +326,7 @@ mod tests {
             .append_query_results([rows])
             .append_query_results([Vec::<gradient_entity::eval_task_cost::Model>::new()])
             .append_query_results([Vec::<gradient_entity::eval_split::Model>::new()])
+            .append_query_results([[BTreeMap::from([("overlaps", Value::from(false))])]])
             .append_exec_results((0..16).map(|_| exec_ok()))
             .into_connection()
     }
@@ -630,6 +652,50 @@ mod tests {
 
         assert_eq!(without_single_worker_time, TaskEvalCosts::default());
         assert!(after.iter().all(|costs| *costs == alone), "{after:?}");
+    }
+
+    #[tokio::test]
+    async fn the_time_of_one_worker_counts_only_without_another_evaluation_on_it() {
+        let start = gradient_types::now() - TimeDelta::minutes(10);
+        let minute = TimeDelta::minutes(1);
+        let time_beside = |worker: &'static str, from: i32, until: Option<i32>| async move {
+            let (single, other) = (EvaluationId::now_v7(), EvaluationId::now_v7());
+            let db = gradient_fixtures::shape::shape()
+                .evaluation(single)
+                .eval_assignment()
+                .by_worker("w1")
+                .dispatched_at(start)
+                .assignment_option(|job| job.finished_at = Some(start + minute * 5))
+                .evaluation(other)
+                .eval_assignment()
+                .by_worker(worker)
+                .dispatched_at(start + minute * from)
+                .assignment_option(|job| {
+                    job.finished_at = until.map(|until| start + minute * until);
+                })
+                .into_database()
+                .await;
+            let task = db.task_of(single).await;
+            let conn = db.connection();
+            stage_eval_report(&conn, single, "eval:job", &single_worker_report())
+                .await
+                .expect("stage");
+            fold_eval_reports(&conn, single, Some(task), true)
+                .await
+                .expect("fold");
+            let costs = load_eval_costs(&conn, task).await.expect("costs");
+            db.finish().await;
+            assert_eq!(costs.subtrees.len(), 1);
+            costs.single_worker_mean_ms
+        };
+        let alone = Some(TIME_OF_ONE_WORKER_MS as f64);
+
+        assert_eq!(time_beside("w1", -5, Some(0)).await, alone);
+        assert_eq!(time_beside("w1", 5, None).await, alone);
+        assert_eq!(time_beside("w2", 1, Some(2)).await, alone);
+        assert_eq!(time_beside("w1", 1, Some(2)).await, None);
+        assert_eq!(time_beside("w1", -5, Some(1)).await, None);
+        assert_eq!(time_beside("w1", 4, None).await, None);
     }
 
     #[tokio::test]

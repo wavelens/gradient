@@ -54,6 +54,7 @@ Three estimate tables predict the cost for each flake part and task. Paths persi
 - A split evaluation never changes the time on one worker or the averages of known subtrees. New subtrees enter with their time divided by the growth of the total work. The largest peak RSS can still rise.
 - A split evaluation counts as a measurement only after success. At least 2 members must finish every shard at the first attempt. The total member time must be at least half of the time on one worker, because shorter times come from cached results.
 - Failed evaluations on one worker update the set and subtree costs, but not the time on one worker.
+- Evaluations that ran beside another evaluation on the same worker update the set and subtree costs, but not the time on one worker.
 - Tables take one statement per 1000 rows, never one per attribute.
 
 ## RAM Routing
