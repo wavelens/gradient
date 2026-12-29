@@ -8,6 +8,7 @@ use anyhow::{Context, Result};
 use futures::stream::{FuturesUnordered, StreamExt};
 use nix::sys::signal::{Signal, kill};
 use nix::unistd::Pid;
+use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroUsize;
 use std::ops::{Deref, DerefMut};
@@ -331,12 +332,11 @@ fn pick_loaded_idle_evaluator_by_memory(
     idle.iter()
         .enumerate()
         .min_by_key(|(_, worker)| {
-            let loaded = pattern.is_some_and(|(eval_target, pattern)| {
-                worker
-                    .loaded_wildcard_patterns(eval_target)
-                    .is_some_and(|patterns| patterns.contains(pattern))
+            let loaded_patterns = pattern.and_then(|(eval_target, pattern)| {
+                let patterns = worker.loaded_wildcard_patterns(eval_target)?;
+                Some(patterns.contains(pattern))
             });
-            (!loaded, worker.rss_bytes())
+            (Reverse(loaded_patterns), worker.rss_bytes())
         })
         .map(|(at, _)| at)
 }
@@ -1087,6 +1087,36 @@ pub(super) mod tests {
         assert!(starts.len() > 90, "{starts:?}");
         assert!((35..=65).contains(&of_a), "{starts:?}");
         assert!((5..=12).contains(&changes), "{starts:?}");
+    }
+
+    #[tokio::test]
+    async fn a_call_takes_the_idle_evaluator_with_its_flake_loaded_even_if_another_uses_less_memory()
+     {
+        let pool = pool(2);
+        let target = placeholder_repo_eval_target();
+        let mut own = EvalWorker::from_command(Command::new("sort")).expect("spawn sort");
+        own.record_loaded_patterns(&target, ["a.*".to_owned()]);
+        let own_pid = own.spawned_pid();
+        let mut other = fake_worker();
+        other.record_loaded_patterns(
+            &FlakeEvalTarget {
+                repository: "other".into(),
+                ..target.clone()
+            },
+            ["a.*".to_owned()],
+        );
+        while own.rss_bytes() <= other.rss_bytes() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        pool.push_for_test(other);
+        pool.push_for_test(own);
+
+        let worker = pool
+            .acquire(&Arc::default(), Some((&target, "b.*")))
+            .await
+            .expect("acquire");
+
+        assert_eq!(worker.spawned_pid(), own_pid);
     }
 
     fn evaluators_allowed_by_memory_limit(
