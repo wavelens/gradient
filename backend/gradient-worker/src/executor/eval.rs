@@ -30,7 +30,7 @@ use gradient_sources::{
 use gradient_types::fetch_source_allowlist_and_request_validation::{
     ValidatedFlakeLock, check_flake_input_override_is_remote,
 };
-use gradient_util::error_cause_chain_formatting::truncate_error_text;
+use gradient_util::error_cause_chain_formatting::redact_and_truncate;
 use gradient_wire::messages::{
     DiscoveredDerivation, EvalAttrCost, EvalStatsReport, FlakeJob, FlakeOutputNode, FlakeSource,
 };
@@ -1531,7 +1531,7 @@ async fn report_rest(
     let hidden = warnings.len().saturating_sub(MAX_WARNINGS);
     warnings.truncate(MAX_WARNINGS);
     for warning in &mut warnings {
-        *warning = truncate_error_text(warning);
+        *warning = redact_and_truncate(warning);
     }
     if hidden > 0 {
         warnings.push(format!(
@@ -1557,6 +1557,7 @@ mod tests {
     use gradient_test_support::fakes::derivation_resolver::FakeDerivationResolver;
     use gradient_test_support::prelude::*;
     use gradient_util::store_path::strip_store_prefix;
+    use gradient_wire::messages::{ClientMessage, JobUpdateKind};
     use gradient_wire::types::{BuildFailureKind, ImportOutcome, Realisation};
     use std::path::PathBuf;
 
@@ -1731,6 +1732,54 @@ mod tests {
         };
         assert!(warnings.iter().map(String::len).sum::<usize>() < 2 << 20);
         assert!(warnings.last().unwrap().starts_with("3 more warnings"));
+    }
+
+    #[tokio::test]
+    async fn the_server_receives_evaluation_errors_and_warnings_without_logins() {
+        let server = MockProtoServer::bind().await;
+        let (mut connection, client) = tokio::join!(
+            server.accept(),
+            gradient_worker_client::connection::ProtoConnection::open(server.url()),
+        );
+        let (mut updater, _reader) =
+            crate::proto::job::tests::make_updater("job-a".to_owned(), client.unwrap());
+        let nix_text = |login: &str| {
+            format!(
+                "error:\n  … while fetching the input 'git+https://{login}h/r?ref=main'\n\n  \
+                 error: unable to download 'https://{login}h/r/info/refs': HTTP error 403"
+            )
+        };
+        let failed = AttrError {
+            attr: "packages.app".into(),
+            message: nix_text("me:SEC/RET@"),
+        };
+
+        report_rest(
+            &mut updater,
+            vec![failed],
+            vec![nix_text("me:SEC?RET@")],
+            vec![],
+        )
+        .await
+        .unwrap();
+
+        let error = connection.recv().await.unwrap();
+        let result = connection.recv().await.unwrap();
+        let ClientMessage::EvalMessage { message, .. } = error else {
+            panic!("expected the attribute error, got {error:?}");
+        };
+        assert_eq!(
+            message,
+            format!("failed to evaluate 'packages.app': {}", nix_text(""))
+        );
+        let ClientMessage::JobUpdate {
+            update: JobUpdateKind::EvalResult { warnings, .. },
+            ..
+        } = result
+        else {
+            panic!("expected the evaluation result, got {result:?}");
+        };
+        assert_eq!(warnings, [nix_text("")]);
     }
 
     #[tokio::test]

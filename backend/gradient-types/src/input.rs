@@ -5,7 +5,9 @@
  */
 
 use anyhow::Result as AnyhowResult;
-pub use gradient_api_types::repository_login_removal::redact_credentials;
+pub use gradient_api_types::repository_login_removal::{
+    redact_credentials, redact_credentials_in_text,
+};
 use std::net::{SocketAddr, ToSocketAddrs};
 use thiserror::Error;
 

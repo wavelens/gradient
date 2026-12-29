@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+use gradient_api_types::repository_login_removal::redact_credentials_in_text;
 use serde_json::{Map, Value, json};
 use tracing::field::{Field, Visit};
 use tracing::span::{Attributes, Id, Record};
@@ -51,12 +52,12 @@ impl Visit for Fields<'_> {
     }
 
     fn record_str(&mut self, field: &Field, value: &str) {
-        self.0.insert(field.name().to_owned(), value.into());
+        let shown = redact_credentials_in_text(value);
+        self.0.insert(field.name().to_owned(), shown.into());
     }
 
     fn record_debug(&mut self, field: &Field, value: &dyn Debug) {
-        self.0
-            .insert(field.name().to_owned(), format!("{value:?}").into());
+        self.record_str(field, &format!("{value:?}"));
     }
 }
 
@@ -183,6 +184,18 @@ mod tests {
             line["ts_us"].as_u64().unwrap() > 1_700_000_000_000_000,
             "{line}"
         );
+    }
+
+    #[test]
+    fn span_fields_show_no_logins() {
+        let dir = tempfile::tempdir().unwrap();
+        let lines = traced(dir.path(), || {
+            let url = "https://me:SEC/RET@h/r";
+            let _span = tracing::debug_span!("fetch", url, debug = ?Some(url)).entered();
+        });
+
+        assert_eq!(lines[0]["fields"]["url"], "https://h/r");
+        assert_eq!(lines[0]["fields"]["debug"], r#"Some("https://h/r")"#);
     }
 
     #[test]

@@ -12,7 +12,7 @@ use anyhow::{Context, Result, anyhow};
 use async_trait::async_trait;
 use gradient_types::RepositoryLocation;
 use gradient_types::secret::SecretString;
-use gradient_util::error_cause_chain_formatting::truncate_error_text;
+use gradient_util::error_cause_chain_formatting::redact_and_truncate;
 use gradient_vm::{
     AddressLease, BudgetHold, DeviceConfig, DeviceHold, DeviceUnit, GUEST_BOOT_TIMEOUT, Guest,
     GuestBootError, GuestStorePassthrough, GuestSupervisorHostConfigurationError, MountConfig,
@@ -776,7 +776,7 @@ async fn forward<R: ExecReport>(
         },
         AgentToWorker::SetupFailed { message } => {
             return Ok(Some(Followed::Ended(BuildError::permanent(anyhow!(
-                truncate_error_text(&message)
+                redact_and_truncate(&message)
             )))));
         }
         AgentToWorker::JobLost => {

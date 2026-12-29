@@ -13,7 +13,7 @@ use std::sync::Arc;
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use bytes::Bytes;
-use gradient_util::error_cause_chain_formatting::truncate_error_text;
+use gradient_util::error_cause_chain_formatting::redact_and_truncate;
 use gradient_util::http::HttpClientForUserSuppliedUrls;
 use gradient_util::http_base_url::presigned_url_without_signature_credential_user_info_and_fragment_for_error_and_log_messages_or_placeholder;
 use gradient_wire::messages::{
@@ -1088,7 +1088,7 @@ impl JobReporter for JobUpdater {
                 job_id: self.job_id.clone(),
                 level,
                 source: source.to_owned(),
-                message: truncate_error_text(message),
+                message: redact_and_truncate(message),
             })
             .await
     }

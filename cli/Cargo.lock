@@ -1244,6 +1244,7 @@ version = "2.1.1"
 dependencies = [
  "chrono",
  "cron",
+ "percent-encoding",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -1302,6 +1303,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "futures",
+ "gradient-api-types",
  "gradient-wildcard",
  "libc",
  "nix 0.31.3",

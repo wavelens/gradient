@@ -16,8 +16,9 @@ use gradient_eval::pool::{DownloadSink, EvalPoolConfig, EvalWorker};
 use gradient_types::fetch_source_allowlist_and_request_validation::{
     ALLOWED_URI_SCHEMES_FOR_ALL_REMOTE_SOURCES, AllowedFetchRequest,
 };
-use gradient_types::input::redact_credentials;
+use gradient_types::input::{redact_credentials, redact_credentials_in_text};
 use gradient_types::{SecretString, repository_url_host_port_path};
+use gradient_util::error_cause_chain_formatting::redact_and_truncate;
 use gradient_util::http::HttpClientForUserSuppliedUrls;
 use gradient_util::http_validation::{DestinationUrlRejectedError, UserUrlDestinationAllowlist};
 use gradient_util::sync::Mutex;
@@ -199,7 +200,7 @@ pub(crate) async fn fetch_input(
         Err(refusal) => {
             warn!(fetch_id = %job.fetch_id, error = %refusal, "Fetchable source allowlist denied the input fetch request.");
             return InputOutcome::Failed {
-                message: refusal.to_string(),
+                message: redact_and_truncate(&refusal.to_string()),
             };
         }
     };
@@ -215,7 +216,7 @@ pub(crate) async fn fetch_input(
     {
         Ok(response) => InputOutcome::Fetched { response },
         Err(e) => {
-            warn!(fetch_id = %job.fetch_id, error = %format!("{e:#}"), "Failed to fetch input");
+            warn!(fetch_id = %job.fetch_id, error = %redact_credentials_in_text(&format!("{e:#}")), "Failed to fetch input");
             InputOutcome::Failed {
                 message: classify_input_fetch_failure(&request, &e).to_string(),
             }
@@ -1311,6 +1312,56 @@ mod tests {
             0
         );
         assert!(report.pushed.lock().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_message_of_a_refused_fetch_hides_the_login() {
+        let job = InputFetchJob {
+            request: r#"{"builtin":"fetchTree","args":{"type":"github","owner":"o","repo":"r","host":"me:SEC/RET@h"}}"#.into(),
+            ..job(None)
+        };
+
+        let outcome = fetch_input(
+            job,
+            &FakeDownloader::default(),
+            &RecordedReport::default(),
+            "ssh",
+        )
+        .await;
+
+        assert_eq!(
+            outcome,
+            InputOutcome::Failed {
+                message: "Host `\"h\"` in the fetch input isn't a hostname".into()
+            }
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_log_entry_of_a_failed_fetch_hides_the_login() {
+        let log = tempfile::NamedTempFile::new().unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(Arc::new(log.reopen().unwrap()))
+            .with_ansi(false)
+            .finish();
+        // A second dispatcher can stop parallel tests from turning this log entry off for the whole
+        // process.
+        let _keep_log_dispatcher_alive =
+            tracing::Dispatch::new(tracing::subscriber::NoSubscriber::new());
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let (job, downloader) = failing_download(
+            REQUEST,
+            "error: unable to download 'https://me:PW@example.com/r?token=PW': HTTP error 500",
+        );
+
+        fetch_input(job, &downloader, &RecordedReport::default(), "ssh").await;
+
+        let text = std::fs::read_to_string(log.path()).unwrap();
+        assert!(
+            text.contains("unable to download 'https://example.com/r': HTTP error 500"),
+            "{text}"
+        );
+        assert!(!text.contains("PW"), "{text}");
     }
 
     #[tokio::test(start_paused = true)]

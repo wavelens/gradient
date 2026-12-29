@@ -4,6 +4,8 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+use gradient_api_types::repository_login_removal::redact_credentials_in_text;
+
 /// Join the error and its causes with `: `. Skip any cause whose text already appeared. Many wrappers, such as the IO errors of tungstenite, also print the source in their own message.
 pub fn error_chain(error: &(dyn std::error::Error + 'static)) -> String {
     let mut parts: Vec<String> = Vec::new();
@@ -16,10 +18,11 @@ pub fn error_chain(error: &(dyn std::error::Error + 'static)) -> String {
     parts.join(": ")
 }
 
-pub fn truncate_error_text(error: &str) -> String {
+pub fn redact_and_truncate(error: &str) -> String {
     const MAX_BYTES: usize = 8 * 1024;
+    let error = redact_credentials_in_text(error);
     match error.len() <= MAX_BYTES {
-        true => error.to_owned(),
+        true => error.into_owned(),
         false => format!(
             "{} [truncated]",
             &error[..error.floor_char_boundary(MAX_BYTES)]
@@ -53,10 +56,21 @@ mod tests {
 
     #[test]
     fn a_long_error_text_ends_at_a_character_boundary() {
-        assert_eq!(truncate_error_text("short"), "short");
+        assert_eq!(redact_and_truncate("short"), "short");
 
-        let truncated = truncate_error_text(&"ü".repeat(8 * 1024));
+        let truncated = redact_and_truncate(&"ü".repeat(8 * 1024));
         assert_eq!(truncated, format!("{} [truncated]", "ü".repeat(4 * 1024)));
+    }
+
+    #[test]
+    fn a_login_at_the_cut_of_a_long_error_text_is_hidden() {
+        let shown = "x".repeat(8 * 1024 - 20);
+        let error = format!("{shown} https://me:SEC/RET@h/r failed");
+
+        assert_eq!(
+            redact_and_truncate(&error),
+            format!("{shown} https://h/r failed")
+        );
     }
 
     #[test]

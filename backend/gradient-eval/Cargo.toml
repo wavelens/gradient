@@ -20,6 +20,7 @@ path = "src/lib.rs"
 doctest = false
 
 [dependencies]
+gradient-api-types = { path = "../gradient-api-types" }
 gradient-wildcard = { path = "../gradient-wildcard" }
 anyhow       = { version = "1.0", default-features = false, features = ["std"] }
 async-trait  = { version = "0.1", default-features = false }

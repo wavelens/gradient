@@ -26,6 +26,7 @@ serde      = { version = "1", default-features = false, features = ["std", "deri
 serde_json = { version = "1.0", default-features = false, features = ["std"] }
 utoipa     = { version = "6", default-features = false, features = ["macros", "chrono", "uuid", "preserve_order"] }
 uuid       = { version = "1.23", default-features = false, features = ["std", "v7", "serde"] }
+percent-encoding = { version = "2.3", default-features = false, features = ["std"] }
 cron       = { version = "0.17", default-features = false }
 thiserror  = { version = "2.0", default-features = false }
 

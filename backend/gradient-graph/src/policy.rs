@@ -214,7 +214,7 @@ pub fn retry_backoff_elapsed(
 }
 
 pub(crate) fn strip_url_credentials_and_truncate_failure_message(error: &str) -> String {
-    gradient_util::error_cause_chain_formatting::truncate_error_text(
+    gradient_util::error_cause_chain_formatting::redact_and_truncate(
         &gradient_util::http_base_url::remove_user_name_and_password_from_urls_in_error_text(error),
     )
 }

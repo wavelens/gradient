@@ -96,7 +96,7 @@ impl CallRetryState {
             return None;
         }
         let pause = *MEMORY_GUARD_RETRY_PAUSES.get(self.pauses_used)?;
-        if paused_duration.total_paused_time >= MEMORY_GUARD_RETRY_PAUSES.iter().sum() {
+        if paused_duration.total_paused_time >= MEMORY_GUARD_RETRY_PAUSES.iter().sum::<Duration>() {
             return None;
         }
         paused_duration.add_pause(pause);

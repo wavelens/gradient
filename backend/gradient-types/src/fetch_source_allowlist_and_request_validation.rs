@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-use gradient_api_types::repository_login_removal::redact_credentials;
+use gradient_api_types::repository_login_removal::remove_login_from_url;
 use std::collections::{BTreeMap, HashMap};
 
 use gradient_wire::content_addressed_store_path_from_name_address_references::path_for;
@@ -353,7 +353,7 @@ fn check_url_attribute_schemes_and_require_host_for_input_type(
     input_type: &str,
     url: &str,
 ) -> Result<(), InputError> {
-    let refused = || InputError::NotAllowedUrl(redact_credentials(url).into_owned());
+    let refused = || InputError::NotAllowedUrl(remove_login_from_url(url).into_owned());
     if url.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return Err(refused());
     }
@@ -431,7 +431,7 @@ pub fn check_flake_input_override_is_remote(
     } else {
         Err(InputError::FlakeRefNotRemote {
             input_name: input_name.to_owned(),
-            flake_ref: redact_credentials(flake_ref).into_owned(),
+            flake_ref: remove_login_from_url(flake_ref).into_owned(),
         })
     }
 }
@@ -750,6 +750,8 @@ mod tests {
         for (input_type, url, shown) in [
             ("tarball", "ftp://me:secret@h/x.tar.gz", "ftp://h/x.tar.gz"),
             ("git", "ssh://me:secret@h:port/r", "ssh://me@h:port/r"),
+            ("git", "https://me:sec/ret@h/a b", "https://h/a b"),
+            ("tarball", "ftp://me:p@w/secret@h/x", "ftp://h/x"),
             ("file", "ftp://h/x?access_token=secret", "ftp://h/x"),
         ] {
             let request = tree(serde_json::json!({ "type": input_type, "url": url }));

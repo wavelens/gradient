@@ -5,6 +5,7 @@
  */
 
 use anyhow::{Context, Result};
+use gradient_api_types::repository_login_removal::redact_credentials_in_text;
 use nix::sys::signal::{Signal, killpg};
 use nix::unistd::Pid;
 use std::collections::{HashSet, VecDeque};
@@ -887,12 +888,13 @@ fn forward_stderr(
         BufReader::new(stderr),
         downloads,
         move |text| {
+            let text = redact_credentials_in_text(text).into_owned();
             eprintln!("{text}");
             let mut lines = lock(&last_stderr_lines);
             if lines.len() == MAX_STDERR_LINES {
                 lines.pop_front();
             }
-            lines.push_back(text.to_owned());
+            lines.push_back(text);
         },
     ))
 }
@@ -1292,7 +1294,7 @@ mod tests {
         );
         let mut cmd = Command::new("sh");
         cmd.arg("-c").arg(format!(
-            "head -c {request_len} >/dev/null; cat '{}'; cat >/dev/null; echo \"fatal: could not read Username for 'https://x'\" >&2",
+            "head -c {request_len} >/dev/null; cat '{}'; cat >/dev/null; echo \"fatal: could not read Username for 'https://me:PW@x'\" >&2",
             failure.display()
         ));
         let worker = EvalWorker::from_command(cmd).expect("spawn sh");
@@ -1316,11 +1318,30 @@ mod tests {
             .expect_err("the subprocess answered with an error");
 
         let message = format!("{error:#}");
-        assert!(message.contains("could not read Username"), "{message}");
+        assert!(
+            message.contains("could not read Username for 'https://x'"),
+            "{message}"
+        );
         assert!(
             message.contains("Failed to fetch git repository"),
             "{message}"
         );
+    }
+
+    #[test]
+    fn the_printed_output_of_a_fetch_hides_the_login() {
+        let test = "pool::transport::tests::a_failed_fetch_carries_what_git_printed_to_stderr";
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test, "--nocapture"])
+            .output()
+            .unwrap();
+
+        let printed = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            printed.contains("fatal: could not read Username for 'https://x'"),
+            "{printed}"
+        );
+        assert!(!printed.contains("PW"), "{printed}");
     }
 
     struct NoDownloads;

@@ -35,7 +35,7 @@ use crate::executor::{AbortSignal, EarlyBuildInputs, JobExecutor};
 use crate::exit_clock;
 use crate::proto::credentials::{CredentialStore, JobCredentials};
 use crate::proto::job::JobUpdater;
-use gradient_util::error_cause_chain_formatting::truncate_error_text;
+use gradient_util::error_cause_chain_formatting::redact_and_truncate;
 use gradient_util::http::HttpClientForUserSuppliedUrls;
 use gradient_worker_client::connection::{ProtoReader, ProtoWriter};
 use gradient_worker_client::correlation::{AssignmentHandle, CacheQueryError};
@@ -815,7 +815,7 @@ impl MessageLoopState {
             _ => {
                 let error = format!("{e:#}");
                 error!(%job_id, %error, ?kind, phases = spans.len(), "job failed");
-                truncate_error_text(&error)
+                redact_and_truncate(&error)
             }
         };
         ClientMessage::JobFailed {
@@ -1890,6 +1890,37 @@ mod tests {
             state.jobs.writer.queued_final_reports(),
             vec!["dispatch-1".to_owned()]
         );
+    }
+
+    #[tokio::test]
+    async fn the_server_receives_the_error_of_a_failed_job_without_the_login() {
+        let (mut state, mut server, _slot_counts, _gcroots) =
+            start_fake_protocol_server_connect_worker_and_make_message_loop_state(
+                &[],
+                *PROTO_VERSIONS.end(),
+            )
+            .await;
+        let _failed = state.jobs.register(
+            "eval:e1".to_owned(),
+            JobKind::Flake,
+            "dispatch-1".to_owned(),
+            None,
+            false,
+        );
+        let writer = state.writer.clone();
+        state.jobs.writer.attach(writer).await.unwrap();
+        let cause = anyhow!("unable to download 'https://me:SEC/RET@h/r?token=SECRET': 403");
+
+        state
+            .on_job_done("eval:e1".to_owned(), Err(cause.context("lock inputs")))
+            .await
+            .unwrap();
+
+        let report = server.recv().await.unwrap();
+        let ClientMessage::JobFailed { error, .. } = report else {
+            panic!("expected the error of the job, got {report:?}");
+        };
+        assert_eq!(error, "lock inputs: unable to download 'https://h/r': 403");
     }
 
     #[tokio::test]

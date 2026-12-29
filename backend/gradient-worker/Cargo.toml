@@ -88,4 +88,5 @@ gradient-types        = { workspace = true, features = ["test-functions"] }
 gradient-util         = { workspace = true, features = ["test-functions"] }
 tokio                 = { workspace = true, features = ["test-util"] }
 tar                   = { workspace = true }
+tracing-subscriber    = { workspace = true }
 wiremock              = { workspace = true }

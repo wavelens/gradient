@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, VecDeque};
 
 use gradient_redact::{SecretRedactor, StreamRedactor};
-use gradient_util::error_cause_chain_formatting::truncate_error_text;
+use gradient_util::error_cause_chain_formatting::redact_and_truncate;
 use gradient_wire::guest::{
     GUEST_CHANNEL_OUTPUT_FLOW_CONTROL_AGENT_SINCE, GUEST_CHANNELS_AGENT_SINCE,
     GUEST_CONSOLE_RESIZE_SINCE, GUEST_JOB_SECRETS_SINCE, GuestSecret, WorkerToAgent,
@@ -180,7 +180,7 @@ impl GuestChannelMux {
         vec![MuxAction::ToServerClose {
             channel_id,
             exit_code,
-            message: message.as_deref().map(truncate_error_text),
+            message: message.as_deref().map(redact_and_truncate),
         }]
     }
 

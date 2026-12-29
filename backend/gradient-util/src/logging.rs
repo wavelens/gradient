@@ -5,12 +5,14 @@
  */
 
 use std::fs::File;
+use std::io::{self, Write};
 use std::os::fd::AsFd;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
+use gradient_api_types::repository_login_removal::redact_credentials_in_text;
 use tracing::Subscriber;
-use tracing_subscriber::fmt::writer::BoxMakeWriter;
+use tracing_subscriber::fmt::writer::{BoxMakeWriter, MakeWriter};
 use tracing_subscriber::registry::LookupSpan;
 use tracing_subscriber::{
     EnvFilter, Layer, Registry, fmt, layer::SubscriberExt, util::SubscriberInitExt,
@@ -90,8 +92,8 @@ pub fn init(setup: &LogSetup<'_>, extra_tracing_layer: Option<AdditionalTracingL
     )]
     let journal_stream = std::env::var("JOURNAL_STREAM").ok();
     let console_log_output_stream_factory = match setup.writer {
-        LogWriter::Stdout => BoxMakeWriter::new(std::io::stdout),
-        LogWriter::Stderr => BoxMakeWriter::new(std::io::stderr),
+        LogWriter::Stdout => BoxMakeWriter::new(LoginRedactingLogWriter(std::io::stdout)),
+        LogWriter::Stderr => BoxMakeWriter::new(LoginRedactingLogWriter(std::io::stderr)),
     };
     let console = fmt::layer()
         .with_target(true)
@@ -112,6 +114,29 @@ pub fn init(setup: &LogSetup<'_>, extra_tracing_layer: Option<AdditionalTracingL
     match setup.trace.as_ref().and_then(trace_layer) {
         Some(trace) => registry.with(trace).init(),
         None => registry.init(),
+    }
+}
+
+struct LoginRedactingLogWriter<W>(W);
+
+impl<'a, W: MakeWriter<'a>> MakeWriter<'a> for LoginRedactingLogWriter<W> {
+    type Writer = LoginRedactingLogWriter<W::Writer>;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        LoginRedactingLogWriter(self.0.make_writer())
+    }
+}
+
+impl<W: Write> Write for LoginRedactingLogWriter<W> {
+    fn write(&mut self, log_entry: &[u8]) -> io::Result<usize> {
+        let text = String::from_utf8_lossy(log_entry);
+        self.0
+            .write_all(redact_credentials_in_text(&text).as_bytes())?;
+        Ok(log_entry.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.flush()
     }
 }
 
@@ -211,6 +236,33 @@ mod tests {
             process: "server",
         };
         assert!(trace_layer::<tracing_subscriber::Registry>(&setup).is_none());
+    }
+
+    #[test]
+    fn log_entries_show_no_logins() {
+        for ansi in [false, true] {
+            let log = tempfile::NamedTempFile::new().unwrap();
+            let subscriber = tracing_subscriber::fmt()
+                .with_writer(LoginRedactingLogWriter(std::sync::Arc::new(
+                    log.reopen().unwrap(),
+                )))
+                .with_ansi(ansi)
+                .finish();
+            // A second dispatcher can stop parallel tests from turning these log entries off for
+            // the whole process.
+            let _keep_log_dispatcher_alive =
+                tracing::Dispatch::new(tracing::subscriber::NoSubscriber::new());
+            tracing::subscriber::with_default(subscriber, || {
+                let url = "https://me:SEC/RET@h/shown?token=SECRET";
+                let _span = tracing::error_span!("fetch", url).entered();
+                tracing::error!(url, %url, debug = ?Some(url), scp = "me:SEC/RET@h:r", "get {url}: 500");
+            });
+
+            let text = std::fs::read_to_string(log.path()).unwrap();
+            assert_eq!(text.matches("https://h/shown").count(), 5, "{text}");
+            assert!(text.contains(": 500"), "{text}");
+            assert!(!text.contains("SEC") && !text.contains("RET"), "{text}");
+        }
     }
 
     #[test]
