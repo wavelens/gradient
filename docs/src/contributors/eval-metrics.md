@@ -25,7 +25,7 @@ flowchart LR
 | `flake_output_node` | The walked flake-output tree: `path`, `parent`, `name`, `kind`, `is_derivation`, `drv_path` |
 | `eval_set_cost` | Per task and split attribute set: estimated startup cost (`startup_ms`), averaged peak RSS (`peak_rss_mb`), largest peak RSS (`max_peak_rss_mb`), sample count |
 | `eval_subtree_cost` | Per task and subtree (one child of a split set): estimated attribute count, wall clock per attribute, sample count |
-| `eval_task_cost` | Per task: the average elapsed time for one worker (`single_worker_mean_ms`), the member count and total member time of the latest split evaluation (`worker_count`, `total_member_shard_span_ms`) and one timestamp for each measurement |
+| `eval_task_cost` | Per task and worker count: latest 5 evaluation times (newest first, `recent_eval_ms`) plus split decision count since the last choice of this worker count (`evaluations_since_chosen`) |
 | `eval_cost_report` | Per evaluation and job: the staged `EvalStats` totals, sets and subtrees, deleted after the merge |
 
 - The Nix stats do not contain the phase columns.
@@ -50,11 +50,11 @@ Three estimate tables predict the cost for each flake part and task. Paths persi
 - Sets listed only by reused subprocesses keep their stored startup cost.
 - Members of a split evaluation can report the same set. Merged sets keep the median startup sample and the largest peak RSS. Subtrees with one path add up.
 - `max_peak_rss_mb`: the largest sample, not an average. Members of a split evaluation need this much free RAM on each worker.
-- Rows without an update for 30 days disappear on the next report of the task.
-- A split evaluation never changes the time on one worker or the averages of known subtrees. New subtrees enter with their time divided by the growth of the total work. The largest peak RSS can still rise.
-- A split evaluation counts as a measurement only after success. At least 2 members must finish every shard at the first attempt. The total member time must be at least half of the time on one worker, because shorter times come from cached results.
-- Failed evaluations on one worker update the set and subtree costs, but not the time on one worker.
-- Evaluations that ran beside another evaluation on the same worker update the set and subtree costs, but not the time on one worker.
+- Rows of `eval_set_cost` and `eval_subtree_cost` without an update for 30 days disappear on the next report of the task.
+- A split evaluation never changes the averages of known subtrees. New subtrees enter with their time divided by the growth of the total work. The largest peak RSS can still rise.
+- `eval_task_cost` can keep the last five evaluation times per worker count for successful evaluations. Timings on the server span from dispatch or split creation to report merge. See [Split Forecast](scheduler/clusters.md#split-forecast).
+- Failed evaluations on one worker update the set and subtree costs but store no time in `eval_task_cost`. Failed splits store the time until failure plus the time on one worker as slow time there.
+- Evaluations with less than half the thunks of a recent evaluation with the same worker count store no time. Most of their results came from the cache.
 - Tables take one statement per 1000 rows, never one per attribute.
 
 ## RAM Routing

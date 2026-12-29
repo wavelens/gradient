@@ -147,35 +147,44 @@ flowchart LR
 | Rule | Effect |
 |---|---|
 | Task without `multi_node_evaluation` | No split |
-| No learned costs for the task, or no measured time on one worker in the last 30 days | No split. Keep the first evaluation of a task on one worker. Do the same for the first evaluation after 30 days without a measurement on one worker. |
+| No learned costs for the task, or no measured time on one worker | No split. Keep the task's first evaluation on one worker. |
 | Seats | Distinct idle eval workers, at most `MAX_SPLIT_MEMBERS` (4). Workers with the `federate` capability and workers that a proxy added are excluded |
-| Member count | The cost planner can compare predicted real time across all member counts. See [Split Forecast](#split-forecast). Member count below 2 -> no split. |
+| Member count | The planner can compare the time on one worker with the time on all free workers. See [Split Forecast](#split-forecast). No split below 2 workers. |
 | One transaction | No open eval dispatch of the evaluation, then the `cluster_job` row, the members and the `eval_split` row |
 | Placement | A worker can seat a member only with free memory of at least `min_free_ram_mb`, the largest `max_peak_rss_mb` of the task. `federate` workers never seat a member |
 | Too few free seats | `cluster-dispatch` can drop the companions with the highest `eval_index` down to the fillable seats. Below 2 fillable seats, the cluster gets deleted on the same pass |
-| Unplaced | A cluster still `Queued` after `dissolve_after` (30 s) gets deleted by `cluster-dispatch`. The evaluation then runs on one worker |
+| Unplaced | Clusters that remain `Queued` after `dissolve_after` get removed by `cluster-dispatch`. Evaluations stay on one worker after that. The cap is the predicted gain, at least 5 seconds and at most 30 seconds. The wait time plus the time on one worker counts as a measured split time. Splits that no worker can accept count as slow. Later evaluations stay on one worker. |
 
 - The in-memory set of decided evaluations can only save work. A restart can repeat a decision.
 - Split clusters never wait for an aging reservation.
 
 ### Split Forecast
 
-`forecast_wall_ms` can predict the elapsed time for each member count in `backend/gradient-scheduler/src/eval_split/planner.rs` from the learned costs of tasks.
+`choose_worker_count` can compare two ways: one worker, or all free workers. The code is in `backend/gradient-scheduler/src/eval_split/planner.rs`. Both ways follow the same rules.
+
+- The time of a way is the lower median of the last 5 measured times. Single slow or fast measurements have little effect.
+- A split can use at most 90% of the single-worker time.
+- The server can measure the slower way again after 5 to 40 evaluations. A larger time difference means more evaluations in between. Ways with fewer than 2 measurements get a new one after 5 evaluations.
+- `eval_task_cost` can store the times for each worker count. New worker counts start from the times of the nearest measured split.
+- Both times come from the server clock and end at report merge. Single-worker times start at dispatch. Split times start at the creation of the cluster job. Worker waits, retries and lost members are part of the time.
+- Failed evaluations on one worker store no time. Aborted evaluations store no time.
+- A split with an error or with failed shards stores its elapsed time plus the median time on one worker. The same split is then not chosen again and again.
+- A split stores no time after a permanent error of its first job before `planned_at`.
+- Mostly cached evaluations store no time. They have less than half of the thunks of the largest recent evaluation with the same worker count.
+- Up to 10 evaluations per worker count store no time after a project became much smaller, and the old times stay until then.
+- The rows in the table below show predictions for tasks with no measured splits. The planner can multiply the single-worker time by the ratio of the two predicted times.
 
 | Members | Predicted Time |
 |---|---|
 | 1 | One worker: startup of every set + total work / 4 subprocesses |
 | 2 or more | Assign each shard to the first free member. Members pay for set startup once. Setup is 10 s. Shards add 250 ms each. Multiply the work of each shard by the repeat factor. |
 
-- Repeat factor: `1 + share * (members - 1)`. Shared work: the parts of the work that all members repeat because the attributes use the same Nix values. `0`: independent attributes. `1`: all members do all work.
-- Learned share: `(total member time / time on one worker - 1) / (members - 1)`, limited to 0 to 1. Total member time is the sum over members from the first taken shard to the last finished shard
-- Unknown share: `0.4`, until the first complete split evaluation of the task and after 30 days without one
-- A split can only proceed when the predicted time is at most 90% of the time with one worker. The winner is the smallest member count that is within 5% of the fastest one. Unclear data can leave the evaluation on a single worker.
+- Repeat factor: `1 + 0.4 * (members - 1)`. All members repeat common work, because their attributes use the same Nix values. The share of 0.4 is an assumption. Measured split times replace the forecast.
 
 | Example | Decision |
 |---|---|
-| Independent packages | 24 independent packages, 50 s on one worker: about 41 s predicted for 3 members with the unknown share, 35 s with the learned share of 0.23. Split |
-| Common work | perl and python package sets of nixpkgs, 33.7 s on one worker, 47 s measured with 3 members: learned share of 1. One worker |
+| Independent packages | 24 independent packages, 50 s on one worker: 41 s predicted for 3 members before the first split, 24.5 s measured. Split |
+| Common work | perl and python package sets of nixpkgs, 33.7 s on one worker, 47 s measured with 3 members. One worker |
 
 [Cost Estimates](../eval-metrics.md#cost-estimates) can explain the measurements behind the forecast.
 
@@ -204,7 +213,7 @@ flowchart LR
 | `Queued` (0) | Waiting for a member |
 | `Running` (1) | Taken by `taken_job` |
 | `Done` (2) | Listed |
-| `Failed` (3) | Lost twice, reported as an attribute error |
+| `Failed` (3) | Lost twice. The evaluation starts again on one worker |
 | `Split` (4) | Replaced by two halves |
 
 - A take is one `UPDATE` with `FOR UPDATE SKIP LOCKED`. Two members asking at once get different shards.
@@ -234,8 +243,11 @@ flowchart LR
 | Primary lost or failed after `planned_at` without a stored source | Retry of the attempt. Companions cannot evaluate without the source |
 | Member lost or failed after `planned_at` | Its running shards go back to the queue. No verdict. The others continue |
 | Returned shard with 2 or more children | `Split` into two queued halves |
-| Returned shard with 1 child or none | Queued again once (`MAX_SHARD_ATTEMPTS` = 2), then `Failed` with an attribute error |
+| Returned shard with 1 child or none | Queued again once (`MAX_SHARD_ATTEMPTS` = 2), then `Failed`. The evaluation starts again on one worker |
 | Every member lost after `planned_at` | Retry. The queue survives into the next attempt. Staged `EvalStats` of the failed attempt get deleted |
+| Lost `EvalResult` messages of any member | Retry without the old plan, because results of finished shards can be missing |
+| Split without retries left | The evaluation starts once more on one worker. The failed `cluster_job` row prevents another split and a second fallback |
+| Permanent error of the primary, for example in the Nix code | The evaluation fails at once, without a retry or a fallback. The same error in a companion alone leads to one evaluation on one worker |
 | Request with a member key whose running shard is absent from both `finished` and `held` | That shard returns to the queue first |
 
 ### Verdict

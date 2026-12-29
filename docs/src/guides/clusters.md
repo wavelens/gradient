@@ -54,13 +54,13 @@ services.gradient.scheduler.clusterPrepareTimeoutSecs = 60;
 
 - Members have `clusterPrepareTimeoutSecs` to accept the assignment. Missed deadlines end the attempt. Cluster jobs then wait again.
 - Cluster jobs reserve workers after a wait of `clusterReserveAfterSecs`. No new single jobs go to reserved workers.
-- Multi-node evaluations never reserve workers. Multi-node evaluations without free seats after 30 s run on one worker.
+- Multi-node evaluations don't reserve workers. Evaluations that find no free seat within 5 to 30 seconds stay on a single worker.
 
 ## Verify Deployment
 
 - The rows under **Job Board -> Live Jobs** show one job per member, one row per worker, and all of them point to a single evaluation.
 - Check the server log for `evaluation split into a cluster job` when a split starts.
-- Read `split cluster dissolved; its evaluation runs on one worker` in the log as a sign that no free seats appeared within 30 s.
+- Read `split cluster dissolved; its evaluation runs on one worker` in the log as a sign that no free seats appeared within 5 to 30 s.
 
 Waiting cluster jobs take no worker. Single jobs continue to run until the cluster can start.
 

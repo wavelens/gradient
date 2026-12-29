@@ -655,7 +655,7 @@ Changes that give code or people access to project secrets need the new project 
 
 - Database migrations add the table `eval_task_cost` for the measured evaluation time of each task.
 - First evaluations after the upgrade go to one worker as measurements for later splits. Splits start with the next evaluation.
-- Measured values expire after 30 days. Tasks that always split get one evaluation on a single worker again after that.
+- The decision to split can use the last 5 evaluation times on one worker and the last 5 evaluation times with a split. New measurements for the slower method arrive every 5 to 40 evaluations.
 - Tasks without a successful evaluation on one worker never split.
 
 ## 2.1

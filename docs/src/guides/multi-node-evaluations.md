@@ -31,12 +31,12 @@ Server-side decisions happen once per evaluation, before routing. Splits require
 
 | Condition | Rule |
 |---|---|
-| History | The task has a successful evaluation on one worker within the last 30 days. The first evaluation stays on one worker. An evaluation doesn't count if another evaluation ran on the same worker at the same time |
+| History | The task has a successful evaluation on one worker. The first evaluation stays on one worker |
 | Idle workers | At least 2 eval workers without a running evaluation. At most 4 workers share one evaluation |
-| Gain | The predicted wall clock with the split stays at or below 90 % of one worker alone |
-| Repeated work | The packages share little common work. Every worker computes common Nix values again. The server can learn the repeated part from the first complete split and then keep such tasks on one worker |
+| Gain | Split times remain at or below 90 % of the time on one worker. The server can predict the first split from previous costs. Later decisions use the last five measured times of each kind |
+| Repeated work | Packages share almost no common work. Workers recompute the common Nix values. Tasks with no measured gain stay on one worker. New measurements happen every 5 to 40 evaluations for the slower method |
 | Free RAM | Every worker needs free RAM for the largest set peak of the task |
-| Placement | Too few free workers shrink the split. Below 2 workers, or after 30 s without placement, the evaluation runs on one worker |
+| Placement | Too few free workers shrink a split. Evaluations with fewer than 2 free workers stay on one worker. The same rule covers a wait of 5 to 30 s without placement. The limit depends on the predicted gain |
 
 ## 3. Shape the Split Points
 
@@ -54,14 +54,14 @@ legacyPackages.x86_64-linux.**
 - **Job Board -> Live Jobs** can show one eval row per worker for the evaluation. One of those workers, the primary, fetched the flake. The others are companions.
 - The thunk counter of the evaluation shows the sum across all workers.
 - Lost workers give back only the running unit of work. The other workers continue.
-- The server log line `split cluster dissolved; its evaluation runs on one worker` means no free seats within 30 s.
+- The server log line `split cluster dissolved; its evaluation runs on one worker` means no free seats within the wait limit of 5 to 30 s.
 
 ## Beta Caveats
 
 - Split decisions happen once per evaluation and server start. A restart can split an evaluation again.
-- Split evaluations never wait for workers. Busy fleets run the evaluation on one worker.
+- Busy workers can delay the split by 5 to 30 seconds. The evaluation can then continue on one worker.
 - Nested sets found during listing carry no cost estimate.
-- An attempt with every worker lost retries up to 2 times.
+- Splits with worker loss, a timeout, or out-of-memory retry up to 2 times. After the last retry, the evaluation can restart on one worker once. Errors in Nix code fail the evaluation immediately.
 
 ## Next Steps
 
