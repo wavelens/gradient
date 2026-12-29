@@ -1,0 +1,65 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Dennis Wuitz <dennis.wuitz@wavelens.io>
+Date: Tue, 29 Dec 2026 04:17:36 +0100
+Subject: [PATCH] libfetchers: do not send filtered sources that exist
+
+Before this patch, `builtins.filterSource` and `builtins.path` with a
+filter sent the source to the daemon on every evaluation. Now these
+commands first compute the store path. They send the source only if
+that path is absent from the store. Missing source cases cause Nix to
+read the files twice and call the filter twice for each file.
+---
+ src/libfetchers/fetch-to-store.cc | 11 +++++++++++
+ tests/functional/filter-source.sh | 20 ++++++++++++++++++++
+ 2 files changed, 31 insertions(+)
+
+diff --git a/src/libfetchers/fetch-to-store.cc b/src/libfetchers/fetch-to-store.cc
+index c6a122f..8e76e70 100644
+--- a/src/libfetchers/fetch-to-store.cc
++++ b/src/libfetchers/fetch-to-store.cc
+@@ -121,6 +121,17 @@ std::pair<StorePath, Hash> fetchToStore2(
+ 
+     auto filter2 = filter ? *filter : defaultPathFilter;
+ 
++    /* Compute the store path locally and send the source only when the store doesn't have that path. Ask the daemon,
++       because the evaluator's own cache can go stale after garbage collection. */
++    if (filter && mode == FetchMode::Copy && !repair) {
++        auto [storePath, hash] = store.computeStorePath(name, path, method, HashAlgorithm::SHA256, {}, filter2);
++        store.addTempRoot(storePath);
++        if (!store.queryValidPaths({storePath}).empty()) {
++            act.result(resFetchToStore, store.printStorePath(storePath));
++            return {storePath, hash};
++        }
++    }
++
+     auto [storePath, hash] =
+         mode == FetchMode::DryRun
+             ? [&]() {
+diff --git a/tests/functional/filter-source.sh b/tests/functional/filter-source.sh
+index acfc551..0d1737d 100755
+--- a/tests/functional/filter-source.sh
++++ b/tests/functional/filter-source.sh
+@@ -19,3 +19,23 @@ checkFilter "$TEST_ROOT/filterout1"
+ 
+ nix-build ./path.nix -o "$TEST_ROOT/filterout2"
+ checkFilter "$TEST_ROOT/filterout2"
++
++filterSource() {
++    nix eval --impure --raw --expr "builtins.filterSource (path: type: builtins.trace \"filtering\" (baseNameOf path != \"b\")) $TEST_ROOT/filterin" 2> "$TEST_ROOT/filter-log"
++}
++
++unchanged=$(filterSource)
++[[ $(grep -c "trace: filtering" "$TEST_ROOT/filter-log") = 14 ]]
++[[ $(filterSource) = "$unchanged" ]]
++[[ $(grep -c "trace: filtering" "$TEST_ROOT/filter-log") = 7 ]]
++
++echo changed > "$TEST_ROOT/filterin/xyzzy"
++changed=$(filterSource)
++[[ $(< "$changed/xyzzy") = changed ]]
++[[ ! -s $unchanged/xyzzy ]]
++
++# Paths that exist on disk but aren't valid need another copy.
++nix-store --delete "$changed"
++mkdir "$changed"
++[[ $(filterSource) = "$changed" ]]
++[[ $(< "$changed/xyzzy") = changed ]]
