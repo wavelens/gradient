@@ -24,7 +24,7 @@ pub fn requeue_for(fate: Fate) -> Requeue {
     match fate {
         Fate::Retry => Requeue::WithinBudget,
         Fate::Restart => Requeue::OutsideBudget,
-        Fate::Complete | Fate::Fail | Fate::Abort => Requeue::No,
+        Fate::Complete | Fate::RequeueWhole | Fate::Fail | Fate::Abort => Requeue::No,
     }
 }
 
@@ -45,7 +45,9 @@ fn survivors_end(resolution: Resolution) -> (AttemptEndReason, &'static str) {
         Fate::Retry | Fate::Restart if resolution.requeued => {
             (AttemptEndReason::Aborted, NODE_FAILED)
         }
-        Fate::Retry | Fate::Restart | Fate::Fail => (AttemptEndReason::Failed, NODE_FAILED),
+        Fate::Retry | Fate::Restart | Fate::RequeueWhole | Fate::Fail => {
+            (AttemptEndReason::Failed, NODE_FAILED)
+        }
     }
 }
 

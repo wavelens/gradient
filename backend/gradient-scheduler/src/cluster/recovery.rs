@@ -4,20 +4,23 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+use std::sync::Arc;
+
 use anyhow::Result;
-use gradient_db::eval_reports::drop_eval_reports;
-use gradient_db::eval_shards::delete_eval_plan;
+use gradient_db::eval_reports::{drop_eval_reports, drop_reported_eval_stats};
+use gradient_db::eval_shards::{delete_eval_plan, load_twice_lost_shards};
 use gradient_db::status::BuildRefusal;
 use gradient_graph::Transition;
 use gradient_pool::session_port::SessionSignal;
-use gradient_types::ids::{ClusterAttemptId, DispatchedJobId};
+use gradient_types::ids::{ClusterAttemptId, ClusterJobId, DispatchedJobId, EvaluationId};
 use gradient_wire::types::BuildFailureKind;
-use sea_orm::DbErr;
+use sea_orm::{DbErr, TransactionTrait};
 use tracing::warn;
 
 use super::settlement::*;
 use crate::Scheduler;
 use crate::actor::{Released, SchedulerMsg};
+use crate::build::set_active_evaluation_waiting;
 use crate::jobs::{PendingJob, parse_eval_job_key};
 
 impl Scheduler {
@@ -74,56 +77,27 @@ impl Scheduler {
             return Ok(());
         };
         self.write_queued_job_timelines().await;
-        let split_plan_deleted = if fate == Fate::Retry {
-            match self
-                .delete_split_plan_after_dropped_first_result(attempt)
-                .await
-            {
-                Ok(deleted) => deleted,
-                Err(e) => {
-                    self.cluster.book.abort_resolving(attempt).await;
-                    return Err(e.into());
-                }
-            }
-        } else {
-            false
-        };
-        let resolved = gradient_db::scheduling::cluster::resolve_cluster_attempt(
-            &self.db.worker_db,
-            cluster,
-            attempt,
-            fate.into(),
-            super::requeue_for(fate),
-            fate.into(),
-        )
-        .await;
-        let requeued = match resolved {
-            Ok(requeued) => requeued,
+        let resolution = match self
+            .close_attempt_in_transaction(attempt, cluster, fate)
+            .await
+        {
+            Ok(resolution) => resolution,
             Err(e) => {
                 self.cluster.book.abort_resolving(attempt).await;
                 return Err(e.into());
             }
         };
-
-        if split_plan_deleted && let Some(primary) = self.cluster.book.primary_job_id(attempt).await
-        {
-            self.shards_taken_after_drop.clear_job_results(&primary);
-        }
-
-        let resolution = Resolution {
-            fate,
-            requeued,
-            split: self.cluster.book.split(attempt).await,
-        };
         let exec = self.cluster.book.is_exec(attempt).await;
-        let (reports, survivors) = self.cluster.book.drain(attempt, resolution).await;
+        let (mut reports, survivors) = self.cluster.book.drain(attempt, resolution).await;
         if exec {
             let survivors = self.abort_survivors(attempt, &survivors).await;
             self.apply_exec_cluster(resolution, reports, survivors)
                 .await;
             return Ok(());
         }
-        self.drop_reports_of_a_retry(resolution, &reports).await;
+        if resolution.split && resolution.fate == Fate::Fail {
+            reports.sort_by_key(|report| !report.is_permanent_failure());
+        }
         let completion = split_completion(resolution, &reports);
         let mut dispositions: Vec<Disposition> = reports
             .into_iter()
@@ -136,10 +110,106 @@ impl Scheduler {
                 MemberReport::Aborted { job: Some(job) },
             ));
         }
+        if resolution.fate == Fate::RequeueWhole {
+            self.cluster.book.take(attempt).await;
+        }
         self.apply(dispositions).await;
         self.build_kick.kick();
 
         Ok(())
+    }
+
+    async fn close_attempt_in_transaction(
+        &self,
+        attempt: ClusterAttemptId,
+        cluster: ClusterJobId,
+        fate: Fate,
+    ) -> Result<Resolution, DbErr> {
+        let fate = self.correct_split_fate(attempt, fate).await?;
+        let split_plan_deleted = fate == Fate::Retry
+            && self
+                .delete_split_plan_after_dropped_first_result(attempt)
+                .await?;
+        let split = self.cluster.book.split(attempt).await;
+        let reports = self.cluster.book.member_reports(attempt).await;
+
+        let txn = Arc::new(self.db.worker_db.begin().await?);
+        let requeued = gradient_db::scheduling::cluster::resolve_cluster_attempt(
+            txn.as_ref(),
+            cluster,
+            attempt,
+            fate.into(),
+            super::requeue_for(fate),
+            fate.into(),
+        )
+        .await?;
+        let fate = if split && fate == Fate::Retry && !requeued && !batch_save_failed(&reports) {
+            Fate::RequeueWhole
+        } else {
+            fate
+        };
+        if split && let Some(evaluation) = evaluation_of(&reports) {
+            match fate {
+                Fate::Retry => drop_eval_reports(txn.as_ref(), evaluation).await?,
+                Fate::RequeueWhole => {
+                    drop_reported_eval_stats(txn.as_ref(), evaluation).await?;
+                    let db = self.db.in_transaction(Arc::clone(&txn));
+                    set_active_evaluation_waiting(&db, evaluation).await?;
+                }
+                _ => {}
+            }
+        }
+        Arc::into_inner(txn)
+            .ok_or_else(|| DbErr::Custom("the transaction is still in use".into()))?
+            .commit()
+            .await?;
+
+        let requeue_whole = fate == Fate::RequeueWhole;
+        if (split_plan_deleted || requeue_whole)
+            && let Some(primary) = self.cluster.book.primary_job_id(attempt).await
+        {
+            self.shards_taken_after_drop.clear_job_results(&primary);
+        }
+
+        Ok(Resolution {
+            fate,
+            requeued: requeued || requeue_whole,
+            split,
+        })
+    }
+
+    async fn correct_split_fate(
+        &self,
+        attempt: ClusterAttemptId,
+        fate: Fate,
+    ) -> Result<Fate, DbErr> {
+        let Some(primary) = self.cluster.book.primary_job_id(attempt).await else {
+            return Ok(fate);
+        };
+        let reports = self.cluster.book.member_reports(attempt).await;
+        let first_job_failed_permanently = reports.iter().any(|report| {
+            report.is_permanent_failure()
+                && matches!(report.job(), Some(PendingJob::Eval(job)) if job.eval_index == 0)
+        });
+        match fate {
+            Fate::Retry if first_job_failed_permanently => return Ok(Fate::Fail),
+            Fate::Complete => {}
+            _ => return Ok(fate),
+        }
+
+        let Some((evaluation, _)) = parse_eval_job_key(&primary) else {
+            return Ok(fate);
+        };
+        let failed = load_twice_lost_shards(&self.db.worker_db, evaluation).await?;
+        if failed.is_empty() {
+            return Ok(fate);
+        }
+        if first_job_failed_permanently || batch_save_failed(&reports) {
+            self.record_failed_shards(&primary, &failed).await;
+            return Ok(fate);
+        }
+
+        Ok(Fate::RequeueWhole)
     }
 
     async fn delete_split_plan_after_dropped_first_result(
@@ -158,23 +228,6 @@ impl Scheduler {
         delete_eval_plan(&self.db.worker_db, evaluation).await?;
 
         Ok(true)
-    }
-
-    async fn drop_reports_of_a_retry(&self, resolution: Resolution, reports: &[MemberReport]) {
-        if !resolution.split || resolution.fate != Fate::Retry {
-            return;
-        }
-        let Some(evaluation) = reports
-            .iter()
-            .find_map(|report| report.job())
-            .map(PendingJob::evaluation_id)
-        else {
-            return;
-        };
-
-        if let Err(e) = drop_eval_reports(&self.db.worker_db, evaluation).await {
-            warn!(%evaluation, error = %e, "dropping the eval stats of a retried split attempt failed");
-        }
     }
 
     async fn abort_survivors(
@@ -312,6 +365,20 @@ impl Scheduler {
     }
 }
 
+fn evaluation_of(reports: &[MemberReport]) -> Option<EvaluationId> {
+    reports
+        .iter()
+        .find_map(MemberReport::job)
+        .map(PendingJob::evaluation_id)
+}
+
+fn batch_save_failed(reports: &[MemberReport]) -> bool {
+    reports
+        .iter()
+        .filter_map(MemberReport::job)
+        .any(|job| job.evaluation_id_with_batch_save_failure().is_some())
+}
+
 fn split_completion(resolution: Resolution, reports: &[MemberReport]) -> Option<Disposition> {
     if !resolution.split || resolution.fate != Fate::Complete {
         return None;
@@ -331,51 +398,4 @@ fn split_completion(resolution: Resolution, reports: &[MemberReport]) -> Option<
         .unwrap_or(completed);
 
     Some(Disposition::Complete(job.clone(), job_completion))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::test_jobs::eval_job;
-    use gradient_fixtures::mock::{exec_ok, mock_db, raw_statements};
-    use gradient_test_support::state::TestState;
-    use gradient_types::ids::ProjectId;
-
-    fn lost() -> MemberReport {
-        MemberReport::Lost {
-            job: PendingJob::Eval(eval_job(ProjectId::now_v7())),
-            assignment_id: DispatchedJobId::now_v7(),
-        }
-    }
-
-    async fn statements_after(fate: Fate, split: bool) -> Vec<sea_orm::Statement> {
-        let db = mock_db().append_exec_results([exec_ok()]).into_connection();
-        let scheduler = Scheduler::new(TestState::new().worker_db(db.clone()).build());
-        let resolution = Resolution {
-            fate,
-            requeued: true,
-            split,
-        };
-
-        scheduler
-            .drop_reports_of_a_retry(resolution, &[lost()])
-            .await;
-        raw_statements(db.into_transaction_log())
-    }
-
-    #[tokio::test]
-    async fn reports_of_a_failed_attempt_are_dropped_on_retry() {
-        let dropped = statements_after(Fate::Retry, true).await;
-
-        assert_eq!(dropped.len(), 1, "{dropped:?}");
-        assert!(
-            dropped[0]
-                .sql
-                .starts_with("DELETE FROM \"eval_cost_report\""),
-            "{}",
-            dropped[0].sql
-        );
-        assert!(statements_after(Fate::Complete, true).await.is_empty());
-        assert!(statements_after(Fate::Retry, false).await.is_empty());
-    }
 }

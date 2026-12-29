@@ -37,7 +37,7 @@ use crate::cluster::{Slot, SlotKind};
 
 pub const MAX_SPLIT_MEMBERS: usize = 4;
 pub const SPLIT_RETRY_BUDGET: i32 = 2;
-const SHORTEST_WORKER_WAIT_MS: f64 = 5_000.0;
+const MIN_SPLIT_WORKER_WAIT_MS: f64 = 5_000.0;
 const MAX_SPLIT_WORKER_WAIT_MS: f64 = 30_000.0;
 
 #[derive(Clone, Debug, Default)]
@@ -248,7 +248,9 @@ fn worker_wait_timeout(choice: &WorkerCountChoice) -> TimeDelta {
     let gain_ms =
         choice.single_worker_lower_median_ms.unwrap_or(0.0) - choice.split_eval_ms.unwrap_or(0.0);
 
-    TimeDelta::milliseconds(gain_ms.clamp(SHORTEST_WORKER_WAIT_MS, MAX_SPLIT_WORKER_WAIT_MS) as i64)
+    TimeDelta::milliseconds(
+        gain_ms.clamp(MIN_SPLIT_WORKER_WAIT_MS, MAX_SPLIT_WORKER_WAIT_MS) as i64,
+    )
 }
 
 fn cluster_row(creator: ServerInstanceId, wait: TimeDelta) -> MClusterJob {

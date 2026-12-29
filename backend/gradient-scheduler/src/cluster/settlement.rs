@@ -76,6 +76,10 @@ impl MemberReport {
         }
     }
 
+    pub fn is_permanent_failure(&self) -> bool {
+        matches!(self, Self::Failed { failure, .. } if failure.kind == BuildFailureKind::Permanent)
+    }
+
     pub fn outcome(&self) -> MemberOutcome {
         match self {
             Self::Completed { .. } => MemberOutcome::Succeeded,
@@ -94,6 +98,7 @@ pub enum Fate {
     Complete,
     Retry,
     Restart,
+    RequeueWhole,
     Fail,
     Abort,
 }
@@ -102,7 +107,9 @@ impl From<Fate> for ClusterJobStatus {
     fn from(fate: Fate) -> Self {
         match fate {
             Fate::Complete => ClusterJobStatus::Completed,
-            Fate::Retry | Fate::Restart | Fate::Fail => ClusterJobStatus::Failed,
+            Fate::Retry | Fate::Restart | Fate::RequeueWhole | Fate::Fail => {
+                ClusterJobStatus::Failed
+            }
             Fate::Abort => ClusterJobStatus::Aborted,
         }
     }
@@ -112,7 +119,9 @@ impl From<Fate> for ClusterAttemptOutcome {
     fn from(fate: Fate) -> Self {
         match fate {
             Fate::Complete => ClusterAttemptOutcome::Succeeded,
-            Fate::Retry | Fate::Restart | Fate::Fail => ClusterAttemptOutcome::Failed,
+            Fate::Retry | Fate::Restart | Fate::RequeueWhole | Fate::Fail => {
+                ClusterAttemptOutcome::Failed
+            }
             Fate::Abort => ClusterAttemptOutcome::Aborted,
         }
     }

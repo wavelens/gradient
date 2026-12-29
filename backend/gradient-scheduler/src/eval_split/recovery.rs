@@ -4,9 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-use gradient_db::eval_shards::{
-    FailedShard, MAX_SHARD_ATTEMPTS, RequeuedShards, requeue_shards_of,
-};
+use gradient_db::eval_shards::{FailedShard, MAX_SHARD_ATTEMPTS, requeue_shards_of};
 use gradient_graph::RecordBatch;
 use gradient_types::ids::EvaluationId;
 use tracing::{info, warn};
@@ -49,10 +47,9 @@ impl Scheduler {
 
     async fn return_lost_shards(&self, evaluation: EvaluationId, job_id: &str) {
         match requeue_shards_of(&self.db.worker_db, evaluation, job_id, &[]).await {
-            Ok(RequeuedShards { failed, .. }) => {
+            Ok(_) => {
                 self.waiting_requests_by_job.wake_for_evaluation(evaluation);
-                info!(%job_id, failed = failed.len(), "shards of a lost split member returned to the queue");
-                self.record_failed_shards(job_id, &failed).await;
+                info!(%job_id, "shards of a lost split member returned to the queue");
             }
             Err(e) => {
                 warn!(%job_id, error = %e, "returning the shards of a lost split member failed")

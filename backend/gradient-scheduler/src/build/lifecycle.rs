@@ -18,6 +18,7 @@ use gradient_entity::evaluation::EvaluationStatus;
 use gradient_graph::policy::MAX_JOB_ASSIGN_ATTEMPTS;
 use gradient_graph::{ContinuationOutcome, Graph, OrphanCause, Transition};
 use gradient_types::*;
+use sea_orm::DbErr;
 use tracing::{info, warn};
 
 use crate::jobs::PendingJob;
@@ -193,10 +194,35 @@ async fn requeue_keys_for_cause(
 
 pub(crate) async fn park_orphaned_eval(db: &DbContext, eval: MEvaluation) {
     let evaluation_id = eval.id;
-    let waiting = WaitingReason::eval_workers(EvalCapability::Eval, 0).to_json();
-    if let Err(e) = set_evaluation_waiting_without_open_dispatch(db, eval, waiting).await {
+    if let Err(e) = set_waiting_for_eval_worker(db, eval).await {
         warn!(error = %e, %evaluation_id, "failed to park the orphaned evaluation");
     }
+}
+
+pub(crate) async fn set_active_evaluation_waiting(
+    db: &DbContext,
+    evaluation: EvaluationId,
+) -> Result<(), DbErr> {
+    match by_id::<EEvaluation, _>(&db.worker_db, evaluation).await? {
+        Some(eval)
+            if matches!(
+                eval.status,
+                EvaluationStatus::Fetching
+                    | EvaluationStatus::EvaluatingFlake
+                    | EvaluationStatus::EvaluatingDerivation
+            ) =>
+        {
+            set_waiting_for_eval_worker(db, eval).await
+        }
+        _ => Ok(()),
+    }
+}
+
+async fn set_waiting_for_eval_worker(db: &DbContext, eval: MEvaluation) -> Result<(), DbErr> {
+    let waiting = WaitingReason::eval_workers(EvalCapability::Eval, 0).to_json();
+    set_evaluation_waiting_without_open_dispatch(db, eval, waiting).await?;
+
+    Ok(())
 }
 
 pub(crate) async fn requeue_cluster_members(db: &DbContext, graph: &Graph, jobs: &[PendingJob]) {
@@ -217,21 +243,8 @@ pub(crate) async fn requeue_cluster_members(db: &DbContext, graph: &Graph, jobs:
     }
 
     for job in jobs.iter().filter(|j| j.derivation_build().is_none()) {
-        match by_id::<EEvaluation, _>(&db.worker_db, job.evaluation_id()).await {
-            Ok(Some(eval))
-                if matches!(
-                    eval.status,
-                    EvaluationStatus::Fetching
-                        | EvaluationStatus::EvaluatingFlake
-                        | EvaluationStatus::EvaluatingDerivation
-                ) =>
-            {
-                park_orphaned_eval(db, eval).await
-            }
-            Ok(_) => {}
-            Err(e) => {
-                warn!(error = %e, evaluation_id = %job.evaluation_id(), "requeue cluster member eval: load failed")
-            }
+        if let Err(e) = set_active_evaluation_waiting(db, job.evaluation_id()).await {
+            warn!(error = %e, evaluation_id = %job.evaluation_id(), "requeue of a cluster member evaluation failed")
         }
     }
 }

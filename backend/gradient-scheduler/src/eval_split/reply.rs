@@ -226,11 +226,10 @@ impl Scheduler {
         is_current: impl Fn() -> bool,
     ) -> Result<Option<EvalShardOutcome>> {
         let held: Vec<EvalShardId> = held.iter().filter_map(|id| id.parse().ok()).collect();
-        let own = eval_shards::requeue_shards_of(&txn, evaluation, job_id, &held).await?;
-        let unassigned =
+        let own_returned = eval_shards::requeue_shards_of(&txn, evaluation, job_id, &held).await?;
+        let unassigned_returned =
             eval_shards::requeue_running_shards_whose_job_has_no_open_assignment(&txn, evaluation)
                 .await?;
-        let failed = [own.failed, unassigned.failed].concat();
 
         let outcome = match eval_shards::take_shard(&txn, evaluation, job_id).await? {
             Some(shard) => EvalShardOutcome::Shard(given_shard(&txn, shard).await?),
@@ -241,14 +240,13 @@ impl Scheduler {
             return Ok(None);
         }
         txn.commit().await?;
-        if own.any_requeued || unassigned.any_requeued || !failed.is_empty() {
+        if own_returned || unassigned_returned {
             self.waiting_requests_by_job.wake_for_evaluation(evaluation);
         }
         if let EvalShardOutcome::Shard(shard) = &outcome {
             self.shards_taken_after_drop
                 .record_taken_shard(job_id, &shard.id);
         }
-        self.record_failed_shards(job_id, &failed).await;
 
         Ok(Some(outcome))
     }

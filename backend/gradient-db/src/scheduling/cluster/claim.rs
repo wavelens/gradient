@@ -4,7 +4,10 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-use super::recovery::{Requeue, finish_cluster_job, requeue_cluster_job};
+use super::recovery::{
+    Requeue, finish_cluster_job, is_split_planned, record_unsuccessful_split_time,
+    requeue_cluster_job,
+};
 use crate::DbContext;
 use crate::scheduling::assignment_record::{ClaimGate, abandon_open, claim_statement};
 use crate::scheduling::build_claim::{
@@ -237,6 +240,9 @@ where
     let requeued = requeue_cluster_job(&txn, cluster, requeue).await?;
     if !requeued {
         finish_cluster_job(&txn, cluster, finished).await?;
+        if requeue != Requeue::No || is_split_planned(&txn, cluster).await? {
+            record_unsuccessful_split_time(&txn, cluster).await?;
+        }
     }
     txn.commit().await?;
 

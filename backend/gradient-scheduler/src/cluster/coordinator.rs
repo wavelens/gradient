@@ -311,6 +311,19 @@ impl Attempts {
             .map(|m| m.job_id.clone())
     }
 
+    pub fn member_reports(&self, attempt: ClusterAttemptId) -> Vec<MemberReport> {
+        self.attempts
+            .get(&attempt)
+            .map(|state| {
+                state
+                    .members
+                    .iter()
+                    .filter_map(|m| m.report.clone())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     pub fn pending_verdicts(&self) -> Vec<(ClusterAttemptId, Fate)> {
         self.attempts
             .iter()
@@ -410,6 +423,10 @@ impl AttemptBook {
 
     pub async fn primary_job_id(&self, attempt: ClusterAttemptId) -> Option<String> {
         self.0.lock().primary_job_id(attempt)
+    }
+
+    pub async fn member_reports(&self, attempt: ClusterAttemptId) -> Vec<MemberReport> {
+        self.0.lock().member_reports(attempt)
     }
 
     pub async fn split(&self, attempt: ClusterAttemptId) -> bool {

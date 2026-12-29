@@ -66,39 +66,44 @@ pub fn choose_worker_count(costs: &TaskEvalCosts, params: &SplitParams) -> Worke
         Some(sample) => sample.lower_median_time(),
         None => predict_divided_ms_from_package_costs(costs, params),
     };
-    let (Some(alone_ms), Some(all_ms)) = (single_worker_lower_median_ms, split_eval_ms) else {
-        return WorkerCountChoice {
-            members: 1,
-            single_worker_lower_median_ms,
-            split_eval_ms,
-            tries_slower_way: false,
-        };
+    let mut choice = WorkerCountChoice {
+        members: 1,
+        single_worker_lower_median_ms,
+        split_eval_ms,
+        tries_slower_way: false,
+    };
+    let (Some(single_worker_lower_median_ms), Some(split_eval_ms)) =
+        (single_worker_lower_median_ms, split_eval_ms)
+    else {
+        return choice;
     };
 
-    let split_is_faster = all_ms <= alone_ms * SPLIT_MIN_GAIN;
+    let split_is_faster = split_eval_ms <= single_worker_lower_median_ms * SPLIT_MIN_GAIN;
     let (slower_count, slower_sample, loss) = if split_is_faster {
         let sample = costs.last_times_by_worker_count.get(&1);
-        (1, sample, alone_ms / all_ms - 1.0)
+        (
+            1,
+            sample,
+            single_worker_lower_median_ms / split_eval_ms - 1.0,
+        )
     } else {
-        (worker_count, measured, all_ms / alone_ms - 1.0)
+        (
+            worker_count,
+            measured,
+            split_eval_ms / single_worker_lower_median_ms - 1.0,
+        )
     };
     let evaluations = costs
         .last_times_by_worker_count
         .get(&slower_count)
         .map_or(0, |sample| sample.evaluations_since_chosen);
     let times = slower_sample.map_or(0, |sample| sample.recent_eval_ms.len());
-    let tries_slower_way = f64::from(evaluations) >= slow_retry_evaluations(loss, times);
-
-    WorkerCountChoice {
-        members: if split_is_faster == tries_slower_way {
-            1
-        } else {
-            params.max_members
-        },
-        single_worker_lower_median_ms,
-        split_eval_ms,
-        tries_slower_way,
+    choice.tries_slower_way = f64::from(evaluations) >= slow_retry_evaluations(loss, times);
+    if split_is_faster != choice.tries_slower_way {
+        choice.members = params.max_members;
     }
+
+    choice
 }
 
 fn slow_retry_evaluations(loss: f64, measured_times: usize) -> f64 {
@@ -126,7 +131,7 @@ fn predict_divided_ms_from_package_costs(
 
     costs
         .single_worker_lower_median_ms()
-        .map(|alone_ms| alone_ms * growth)
+        .map(|single_worker_ms| single_worker_ms * growth)
         .filter(|ms| ms.is_finite())
 }
 

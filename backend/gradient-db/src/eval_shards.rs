@@ -52,12 +52,6 @@ pub struct FailedShard {
     pub children: Option<Vec<String>>,
 }
 
-#[derive(Debug, Default)]
-pub struct RequeuedShards {
-    pub any_requeued: bool,
-    pub failed: Vec<FailedShard>,
-}
-
 #[derive(FromQueryResult)]
 struct LastSeq {
     seq: Option<i32>,
@@ -183,11 +177,11 @@ pub async fn requeue_shards_of<C>(
     evaluation: EvaluationId,
     job: &str,
     held: &[EvalShardId],
-) -> Result<RequeuedShards, DbErr>
+) -> Result<bool, DbErr>
 where
     C: TransactionTrait<Transaction = DatabaseTransaction>,
 {
-    requeue_or_fail_running_shards_matching_and_collect_failed(
+    requeue_or_fail_running_shards_matching(
         db,
         evaluation,
         Condition::all()
@@ -200,7 +194,7 @@ where
 pub async fn requeue_running_shards_whose_job_has_no_open_assignment<C>(
     db: &C,
     evaluation: EvaluationId,
-) -> Result<RequeuedShards, DbErr>
+) -> Result<bool, DbErr>
 where
     C: TransactionTrait<Transaction = DatabaseTransaction>,
 {
@@ -214,7 +208,7 @@ where
         .and_where(Expr::col((EDispatchedJob, CDispatchedJob::FinishedAt)).is_null())
         .to_owned();
 
-    requeue_or_fail_running_shards_matching_and_collect_failed(
+    requeue_or_fail_running_shards_matching(
         db,
         evaluation,
         Condition::all().add(Expr::exists(open_assignment).not()),
@@ -243,11 +237,11 @@ where
     txn.commit().await
 }
 
-async fn requeue_or_fail_running_shards_matching_and_collect_failed<C>(
+async fn requeue_or_fail_running_shards_matching<C>(
     db: &C,
     evaluation: EvaluationId,
     matching: Condition,
-) -> Result<RequeuedShards, DbErr>
+) -> Result<bool, DbErr>
 where
     C: TransactionTrait<Transaction = DatabaseTransaction>,
 {
@@ -262,42 +256,49 @@ where
         .all(&txn)
         .await?;
 
-    let mut requeued = RequeuedShards::default();
+    let any_returned = !running.is_empty();
     for shard in running {
-        match return_shard(&txn, shard).await? {
-            Some(failed) => requeued.failed.push(failed),
-            None => requeued.any_requeued = true,
-        }
+        return_shard(&txn, shard).await?;
     }
     txn.commit().await?;
 
-    Ok(requeued)
+    Ok(any_returned)
 }
 
-async fn return_shard(
-    txn: &DatabaseTransaction,
-    shard: MEvalShard,
-) -> Result<Option<FailedShard>, DbErr> {
+pub async fn load_twice_lost_shards<C: ConnectionTrait>(
+    db: &C,
+    evaluation: EvaluationId,
+) -> Result<Vec<FailedShard>, DbErr> {
+    let failed = EEvalShard::find()
+        .filter(CEvalShard::Evaluation.eq(evaluation))
+        .filter(CEvalShard::State.eq(EvalShardState::Failed))
+        .order_by_asc(CEvalShard::Seq)
+        .all(db)
+        .await?;
+
+    Ok(failed
+        .into_iter()
+        .map(|shard| FailedShard {
+            evaluation: shard.evaluation,
+            pattern: shard.pattern,
+            children: shard.children,
+        })
+        .collect())
+}
+
+async fn return_shard(txn: &DatabaseTransaction, shard: MEvalShard) -> Result<(), DbErr> {
     let attempts = shard.attempts + 1;
     if let Some(children) = shard.children.as_deref().filter(|c| c.len() >= 2) {
         let halves = halves(&shard, children);
         close_shard(txn, shard.id, EvalShardState::Split, attempts).await?;
-        append(txn, shard.evaluation, &halves, None, attempts).await?;
-        return Ok(None);
+        return append(txn, shard.evaluation, &halves, None, attempts).await;
     }
 
     if attempts < MAX_SHARD_ATTEMPTS {
-        queue_again(txn, shard.id, attempts).await?;
-        return Ok(None);
+        return queue_again(txn, shard.id, attempts).await;
     }
 
-    close_shard(txn, shard.id, EvalShardState::Failed, attempts).await?;
-
-    Ok(Some(FailedShard {
-        evaluation: shard.evaluation,
-        pattern: shard.pattern,
-        children: shard.children,
-    }))
+    close_shard(txn, shard.id, EvalShardState::Failed, attempts).await
 }
 
 fn halves(shard: &MEvalShard, children: &[String]) -> [NewShard; 2] {
@@ -518,9 +519,10 @@ mod tests {
             .unwrap();
         let requeued_attempts = (by_seq(3).await.attempts, by_seq(3).await.state);
         let retaken = seq_of(take_shard(&conn, evaluation, "job-B").await.unwrap());
-        let after_last_attempt = requeue_shards_of(&conn, evaluation, "job-B", &[])
+        requeue_shards_of(&conn, evaluation, "job-B", &[])
             .await
             .unwrap();
+        let twice_lost = load_twice_lost_shards(&conn, evaluation).await.unwrap();
 
         let mut shards = db.rows::<EEvalShard>().await;
         shards.sort_by_key(|s| s.seq);
@@ -537,20 +539,16 @@ mod tests {
         assert!(!by_wrong_job && by_owner);
         assert_eq!(shards_after_wrong_job, 3);
         assert_eq!(late.reported_by_job.as_deref(), Some("job-A"));
-        assert!(
-            !held.any_requeued && held.failed.is_empty() && held_state == EvalShardState::Running
-        );
-        assert!(after_split.any_requeued && after_split.failed.is_empty());
-        assert!(after_single.any_requeued && after_single.failed.is_empty());
+        assert!(!held && held_state == EvalShardState::Running);
+        assert!(after_split && after_single);
         assert_eq!(
             retaken,
             Some(3),
             "the reporting job gets its own shard first"
         );
         assert_eq!(requeued_attempts, (1, EvalShardState::Queued));
-        assert!(!after_last_attempt.any_requeued);
         assert_eq!(
-            after_last_attempt.failed,
+            twice_lost,
             vec![FailedShard {
                 evaluation,
                 pattern: "packages.*".into(),
@@ -600,7 +598,7 @@ mod tests {
             .await
             .expect("requeue");
 
-        assert!(requeued.any_requeued && requeued.failed.is_empty());
+        assert!(requeued);
         let alive_row = db
             .find::<EEvalShard>(alive.id)
             .await

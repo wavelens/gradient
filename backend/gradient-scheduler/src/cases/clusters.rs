@@ -7,6 +7,7 @@
 use std::num::NonZeroU64;
 use std::time::Duration;
 
+use gradient_db::eval_shards::MAX_SHARD_ATTEMPTS;
 use gradient_db::server_instance::{ServerInstanceRow, register_server_instance};
 use gradient_entity::build::BuildStatus;
 use gradient_entity::build_attempt::{AttemptFailureReason, AttemptOutcome};
@@ -17,13 +18,14 @@ use gradient_entity::evaluation::EvaluationStatus;
 use gradient_entity::ids::{
     ClusterAttemptId, ClusterJobId, DispatchedJobId, EvaluationId, ServerInstanceId,
 };
-use gradient_entity::{cluster_job, cluster_member, eval_shard, eval_split};
+use gradient_entity::{cluster_job, cluster_member, eval_shard, eval_split, eval_task_cost};
 use gradient_fixtures::shape::shape;
 use gradient_pool::session_port::SessionSignal;
 use gradient_util::shutdown::Shutdown;
 use gradient_wire::types::{
-    BuildFailureKind, ClusterPeer, DiscoveredDerivation, EvalShardOutcome, EvalShardSpec,
-    FinishedShard, JobKind, SPLIT_COMPANION_ROLE, SPLIT_PRIMARY_ROLE,
+    BuildFailureKind, ClusterPeer, DiscoveredDerivation, EvalAttrCost, EvalShardOutcome,
+    EvalShardSpec, EvalStatsReport, EvalSubtreeCost, FinishedShard, FlakeOutputNode, JobKind,
+    SPLIT_COMPANION_ROLE, SPLIT_PRIMARY_ROLE,
 };
 use sea_orm::{ConnectionTrait, TransactionTrait};
 
@@ -31,6 +33,7 @@ use super::{
     A, A_OUT, B, B_OUT, CaseShapes, ClusterAssignment, D, D_OUT, SchedulerCase, ago, attr_of, drv,
     eval_key, failure, output_nar, w_all, w_eval, w_network_eval, with_attr, with_output,
 };
+use crate::jobs::Assignment;
 
 const W1: &str = "w1";
 const W2: &str = "w2";
@@ -1739,6 +1742,304 @@ async fn a_refused_result_of_any_split_member_fails_the_evaluation_after_a_faile
 }
 
 #[tokio::test]
+async fn split_without_retries_left_is_evaluated_once_more_on_one_worker() {
+    let (c, e1, _) = cluster_ids();
+    let case = SchedulerCase::start(split_of_three(c, e1)).await;
+    let primary = eval_key(e1);
+    store_only_task_one_worker_time(&case).await;
+    let mut seated = two_workers_accept_member_jobs(&case).await;
+    for _ in 0..2 {
+        seated = fail_primary_then_two_workers_accept_member_jobs(&case, &seated).await;
+        assert!(recent_eval_ms_for_worker_count(&case, 2).await.is_empty());
+    }
+    let companion = find_other_job(&seated, &primary);
+    let stats = eval_stats_report_with_one_entry_and_node();
+    case.report_eval_stats(companion.0, &companion.1, stats.clone())
+        .await;
+
+    let (worker, _, assignment) = seated.iter().find(|(_, key, _)| *key == primary).unwrap();
+    case.report_eval_result(worker, &primary, reported_derivations(&[A]))
+        .await;
+    let transient = failure(BuildFailureKind::Transient);
+    case.fail(worker, &primary, *assignment, transient).await;
+    assert_eq!(cluster_state(&case, c).await, (ClusterJobStatus::Failed, 3));
+    assert_eq!(case.evaluation(e1).await.status, EvaluationStatus::Queued);
+    let slow_times = recent_eval_ms_for_worker_count(&case, 2).await;
+    assert!(
+        matches!(slow_times[..], [ms] if ms >= 20_000.0),
+        "{slow_times:?}"
+    );
+    assert_eq!(case.count("SELECT count(*) FROM eval_cost_report").await, 0);
+    case.signals(W1);
+    case.signals(W2);
+    case.disconnect(W2).await;
+
+    let assignment = assign_one_normal_job_to_w1(&case).await;
+    assert_eq!(assignment.job_id(), primary);
+    case.advance_evaluation(W1, &primary, EvaluationStatus::EvaluatingDerivation)
+        .await;
+    case.report_eval_stats(W1, &primary, stats).await;
+    case.report_eval_result(W1, &primary, reported_derivations(&[A, B]))
+        .await;
+    case.complete(W1, &primary, assignment.assignment_id(), Vec::new(), 0)
+        .await;
+
+    assert_evaluation_building_without_error(&case, e1).await;
+    for (table, expected) in [
+        ("evaluation_attr_cost", 1),
+        ("flake_output_node", 1),
+        ("cluster_job", 1),
+        ("entry_point", 2),
+        ("derivation", 2),
+    ] {
+        let rows = case.count(&format!("SELECT count(*) FROM {table}")).await;
+        assert_eq!(rows, expected, "{table}");
+    }
+    assert_eq!(
+        recent_eval_ms_for_worker_count(&case, 2).await,
+        slow_times,
+        "the evaluation on one worker stores no time for two workers"
+    );
+    assert_eq!(recent_eval_ms_for_worker_count(&case, 1).await.len(), 2);
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn failed_split_starts_again_on_one_worker_with_all_database_writes_or_none() {
+    for (block_write, allow_write) in [
+        (
+            "ALTER TABLE flake_output_node RENAME TO hidden_flake_output_node",
+            "ALTER TABLE hidden_flake_output_node RENAME TO flake_output_node",
+        ),
+        (
+            "ALTER TABLE evaluation ADD CONSTRAINT status_locked \
+             CHECK (waiting_reason IS NULL) NOT VALID",
+            "ALTER TABLE evaluation DROP CONSTRAINT status_locked",
+        ),
+    ] {
+        let (c, e1, _) = cluster_ids();
+        let given = split_of_three(c, e1).cluster_option(c, |cluster| cluster.retry_budget = 0);
+        let case = SchedulerCase::start(given).await;
+        let primary = eval_key(e1);
+        let seated = two_workers_accept_member_jobs(&case).await;
+        let (worker, _, assignment) = seated.iter().find(|(_, key, _)| *key == primary).unwrap();
+        case.advance_evaluation(worker, &primary, EvaluationStatus::EvaluatingDerivation)
+            .await;
+        case.report_eval_stats(
+            worker,
+            &primary,
+            eval_stats_report_with_one_entry_and_node(),
+        )
+        .await;
+        let reported_rows = || async {
+            case.count(
+                "SELECT (SELECT count(*) FROM eval_cost_report) \
+                     + (SELECT count(*) FROM evaluation_attr_cost) \
+                     + (SELECT count(*) FROM flake_output_node)",
+            )
+            .await
+        };
+        assert_eq!(reported_rows().await, 3);
+
+        case.db.execute(block_write).await;
+        let transient = failure(BuildFailureKind::Transient);
+        case.fail(worker, &primary, *assignment, transient).await;
+        case.db.execute(allow_write).await;
+        assert_eq!(
+            cluster_state(&case, c).await,
+            (ClusterJobStatus::Running, 1),
+            "{block_write}"
+        );
+        assert_eq!(reported_rows().await, 3, "{block_write}");
+        assert_eq!(
+            case.evaluation(e1).await.status,
+            EvaluationStatus::EvaluatingDerivation
+        );
+
+        case.plan_clusters().await;
+        case.refresh_waiting_state().await;
+        assert_eq!(cluster_state(&case, c).await, (ClusterJobStatus::Failed, 1));
+        assert_eq!(reported_rows().await, 0, "{block_write}");
+        assert_eq!(case.evaluation(e1).await.status, EvaluationStatus::Queued);
+        case.signals(W1);
+        case.signals(W2);
+        case.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn failed_evaluation_on_one_worker_after_a_failed_split_starts_no_third_way() {
+    let (c, e1, _) = cluster_ids();
+    let given = split_of_three(c, e1).cluster_option(c, |cluster| cluster.retry_budget = 0);
+    let case = SchedulerCase::start(given).await;
+    let primary = eval_key(e1);
+    for worker in two_workers_accept_member_jobs(&case).await {
+        case.disconnect(worker.0).await;
+    }
+    assert_eq!(case.evaluation(e1).await.status, EvaluationStatus::Queued);
+    case.connect(W1, w_network_eval()).await;
+
+    let assignment = assign_one_normal_job_to_w1(&case).await;
+    let permanent = failure(BuildFailureKind::Permanent).error("attribute 'a' missing");
+    case.fail(W1, &primary, assignment.assignment_id(), permanent)
+        .await;
+
+    assert_eq!(case.evaluation(e1).await.status, EvaluationStatus::Failed);
+    case.assign_queued_evals().await;
+    assert!(!case.pending(&primary).await);
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn permanent_error_of_the_first_split_job_fails_the_evaluation_at_once() {
+    for planned in [false, true] {
+        let (c, e1, _) = cluster_ids();
+        let case = SchedulerCase::start(split_of_three(c, e1)).await;
+        let primary = eval_key(e1);
+        store_only_task_one_worker_time(&case).await;
+        let mut seated = two_workers_accept_member_jobs(&case).await;
+        if planned {
+            record_single_shard_eval(&case, &primary).await;
+            seated.sort_by_key(|(_, key, _)| *key == primary);
+        } else {
+            seated.retain(|(_, key, _)| *key == primary);
+        }
+
+        for (worker, key, assignment) in &seated {
+            let reported = if *key == primary {
+                failure(BuildFailureKind::Permanent).error("attribute 'a' missing")
+            } else {
+                failure(BuildFailureKind::Transient).error("out of memory")
+            };
+            case.fail(worker, key, *assignment, reported).await;
+        }
+
+        assert_eq!(cluster_state(&case, c).await, (ClusterJobStatus::Failed, 1));
+        assert_eq!(case.evaluation(e1).await.status, EvaluationStatus::Failed);
+        let messages = case.messages(e1).await;
+        assert!(
+            matches!(&messages[..], [only] if only.message.contains("attribute 'a' missing")),
+            "planned {planned}: {messages:?}"
+        );
+        case.assign_queued_evals().await;
+        assert!(!case.pending(&primary).await);
+        assert_eq!(
+            recent_eval_ms_for_worker_count(&case, 2).await.len(),
+            usize::from(planned)
+        );
+        case.signals(W1);
+        case.signals(W2);
+        case.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn aborted_split_evaluation_starts_nothing_and_stores_no_time() {
+    let (c, e1, _) = cluster_ids();
+    let given = split_of_three(c, e1).cluster_option(c, |cluster| cluster.retry_budget = 0);
+    let case = SchedulerCase::start(given).await;
+    store_only_task_one_worker_time(&case).await;
+    let seated = two_workers_accept_member_jobs(&case).await;
+
+    case.abort_evaluation(e1).await;
+    for (worker, key, assignment) in &seated {
+        let transient = failure(BuildFailureKind::Transient);
+        case.fail(worker, key, *assignment, transient).await;
+    }
+    case.assign_queued_evals().await;
+
+    assert_eq!(case.evaluation(e1).await.status, EvaluationStatus::Aborted);
+    assert!(!case.pending(&eval_key(e1)).await);
+    assert!(recent_eval_ms_for_worker_count(&case, 2).await.is_empty());
+    case.signals(W1);
+    case.signals(W2);
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn split_with_failed_shards_is_evaluated_once_more_on_one_worker() {
+    let (c, e1, _) = cluster_ids();
+    let case = SchedulerCase::start(split_of_three(c, e1)).await;
+    let primary = eval_key(e1);
+    store_only_task_one_worker_time(&case).await;
+    let seated = two_workers_accept_member_jobs(&case).await;
+    record_single_shard_eval(&case, &primary).await;
+    request_shard_until_failed(&case, find_other_job(&seated, &primary)).await;
+    assert!(case.messages(e1).await.is_empty());
+    for (worker, key, assignment) in &seated {
+        case.report_eval_stats(worker, key, eval_stats_report_with_one_entry_and_node())
+            .await;
+        case.complete(worker, key, *assignment, Vec::new(), 0).await;
+    }
+
+    assert_eq!(cluster_state(&case, c).await, (ClusterJobStatus::Failed, 1));
+    assert_eq!(case.evaluation(e1).await.status, EvaluationStatus::Queued);
+    assert_eq!(recent_eval_ms_for_worker_count(&case, 2).await.len(), 1);
+    for table in [
+        "eval_cost_report",
+        "evaluation_attr_cost",
+        "flake_output_node",
+    ] {
+        let rows = case.count(&format!("SELECT count(*) FROM {table}")).await;
+        assert_eq!(rows, 0, "{table}");
+    }
+    case.signals(W1);
+    case.signals(W2);
+    case.disconnect(W2).await;
+
+    let assignment = assign_one_normal_job_to_w1(&case).await;
+    case.advance_evaluation(W1, &primary, EvaluationStatus::EvaluatingDerivation)
+        .await;
+    case.report_eval_result(W1, &primary, reported_derivations(&[A]))
+        .await;
+    case.complete(W1, &primary, assignment.assignment_id(), Vec::new(), 0)
+        .await;
+    assert_evaluation_building_without_error(&case, e1).await;
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn split_with_failed_shards_keeps_its_result_after_a_permanent_or_refused_first_job() {
+    for refused in [false, true] {
+        let (c, e1, _) = cluster_ids();
+        let case = SchedulerCase::start(split_of_three(c, e1)).await;
+        let primary = eval_key(e1);
+        let seated = two_workers_accept_member_jobs(&case).await;
+        let companion = find_other_job(&seated, &primary);
+        let first = seated.iter().find(|(_, key, _)| *key == primary).unwrap();
+        record_single_shard_eval(&case, &primary).await;
+        request_shard_until_failed(&case, companion).await;
+        case.advance_evaluation(first.0, &primary, EvaluationStatus::EvaluatingDerivation)
+            .await;
+
+        if refused {
+            report_refused_without_status_write(&case, first).await;
+            case.complete(first.0, &primary, first.2, Vec::new(), 0)
+                .await;
+        } else {
+            let permanent = failure(BuildFailureKind::Permanent).error("attribute 'a' missing");
+            case.fail(first.0, &primary, first.2, permanent).await;
+        }
+        case.complete(companion.0, &companion.1, companion.2, Vec::new(), 0)
+            .await;
+
+        let (cluster, evaluation) = (cluster_state(&case, c).await, case.evaluation(e1).await);
+        assert_eq!(cluster, (ClusterJobStatus::Completed, 1));
+        assert_eq!(evaluation.status, EvaluationStatus::Failed);
+        let messages = case.messages(e1).await;
+        assert!(
+            messages
+                .iter()
+                .any(|m| m.message.contains("evaluation lost its worker")),
+            "refused {refused}: {messages:?}"
+        );
+        case.signals(W1);
+        case.signals(W2);
+        case.finish().await;
+    }
+}
+
+#[tokio::test]
 async fn a_split_member_gets_no_second_evaluation() {
     let (c, e1, e2) = cluster_ids();
     let given = split_of_three(c, e1)
@@ -2219,6 +2520,86 @@ async fn record_single_shard_eval(case: &SchedulerCase, primary: &str) {
         .record_eval_plan(primary, vec![shard])
         .await
         .expect("the plan is stored");
+}
+
+async fn request_shard_until_failed(case: &SchedulerCase, member: &AcceptedJob) {
+    for _ in 0..MAX_SHARD_ATTEMPTS {
+        let reply = send_shard_request_check_reply(case, member, true, &[]).await;
+        assert!(
+            matches!(reply, Some(EvalShardOutcome::Shard(_))),
+            "{reply:?}"
+        );
+    }
+    let reply = send_shard_request_check_reply(case, member, true, &[]).await;
+    assert_eq!(reply, Some(EvalShardOutcome::Finished));
+}
+
+async fn assign_one_normal_job_to_w1(case: &SchedulerCase) -> Assignment {
+    case.assign_queued_evals().await;
+    let mut assignments = case.job_limit(W1, JobKind::Flake, 1).await;
+    assert_eq!(assignments.len(), 1);
+    assignments.remove(0)
+}
+
+fn reported_derivations(paths: &[&str]) -> Vec<DiscoveredDerivation> {
+    paths
+        .iter()
+        .map(|path| with_attr(drv(path, &[]), &attr_of(path)))
+        .collect()
+}
+
+async fn assert_evaluation_building_without_error(case: &SchedulerCase, evaluation: EvaluationId) {
+    let messages = case.messages(evaluation).await;
+    assert!(
+        messages
+            .iter()
+            .all(|m| m.level != gradient_entity::evaluation_message::MessageLevel::Error),
+        "{messages:?}"
+    );
+    assert_eq!(
+        case.evaluation(evaluation).await.status,
+        EvaluationStatus::Building
+    );
+}
+
+async fn store_only_task_one_worker_time(case: &SchedulerCase) {
+    case.db
+        .execute(
+            "INSERT INTO eval_task_cost \
+                 (task, worker_count, recent_eval_ms, evaluations_since_chosen) \
+             SELECT id, 1, ARRAY[20000]::float8[], 0 FROM task",
+        )
+        .await;
+}
+
+async fn recent_eval_ms_for_worker_count(case: &SchedulerCase, worker_count: i16) -> Vec<f64> {
+    case.db
+        .rows::<eval_task_cost::Entity>()
+        .await
+        .into_iter()
+        .filter(|row| row.worker_count == worker_count)
+        .flat_map(|row| row.recent_eval_ms)
+        .collect()
+}
+
+fn eval_stats_report_with_one_entry_and_node() -> EvalStatsReport {
+    EvalStatsReport {
+        per_entry_point: vec![EvalAttrCost {
+            attr: "packages.a".into(),
+            ..Default::default()
+        }],
+        flake_nodes: vec![FlakeOutputNode {
+            path: "packages".into(),
+            name: "packages".into(),
+            ..Default::default()
+        }],
+        subtrees: vec![EvalSubtreeCost {
+            path: vec!["packages".into()],
+            attrs: 1,
+            eval_ms: 5,
+        }],
+        ..Default::default()
+    }
 }
 
 async fn has_split_plan_and_shard_count(case: &SchedulerCase) -> (bool, usize) {

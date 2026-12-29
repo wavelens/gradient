@@ -16,7 +16,9 @@ use gradient_entity::cluster_job::{
 };
 use gradient_entity::cluster_member::{Column as CClusterMember, Entity as EClusterMember};
 use gradient_entity::dispatched_job::{Column as CDispatchedJob, Entity as EDispatchedJob};
+use gradient_entity::eval_shard::EvalShardState;
 use gradient_entity::eval_split::{Column as CEvalSplit, Entity as EEvalSplit};
+use gradient_entity::evaluation::EvaluationStatus;
 use gradient_entity::exec_job::{Column as CExecJob, Entity as EExecJob};
 use gradient_entity::exec_job_attempt::{Column as CExecJobAttempt, Entity as EExecJobAttempt};
 use gradient_entity::ids::{
@@ -34,21 +36,32 @@ use sea_orm::{
 };
 use std::collections::{HashMap, HashSet};
 
-crate::sql! {
-    WAITING_SPLIT = "SELECT e.task, count(*)::smallint AS worker_count, \
-             extract(epoch FROM $2::timestamp - c.created_at)::float8 * 1000 AS waited_ms \
+crate::sql_fn! {
+    UNSUCCESSFUL_SPLIT_QUERY = || format!(
+        "SELECT e.task, count(*)::smallint AS worker_count, \
+             extract(epoch FROM $2::timestamp - c.created_at)::float8 * 1000 AS elapsed_ms \
          FROM cluster_job c JOIN cluster_member m ON m.cluster_job = c.id \
              JOIN evaluation e ON e.id = m.evaluation \
          WHERE c.id = $1 AND m.eval_index IS NOT NULL AND e.task IS NOT NULL \
+             AND e.status <> {aborted_evaluation} \
+             AND (c.status IN ({queued}, {failed}) \
+                 OR c.status = {completed} AND EXISTS (SELECT 1 FROM eval_shard s \
+                     WHERE s.evaluation = e.id AND s.state = {failed_shard})) \
          GROUP BY e.task, c.created_at",
+        aborted_evaluation = crate::sql::status::eval(EvaluationStatus::Aborted),
+        queued = i16::from(ClusterJobStatus::Queued),
+        failed = i16::from(ClusterJobStatus::Failed),
+        completed = i16::from(ClusterJobStatus::Completed),
+        failed_shard = i16::from(EvalShardState::Failed),
+    ),
         params = [NewUuid, Now];
 }
 
 #[derive(Debug, FromQueryResult)]
-struct WaitingSplitRow {
+struct IncompleteSplitRow {
     task: TaskId,
     worker_count: i16,
-    waited_ms: f64,
+    elapsed_ms: f64,
 }
 
 const SPLIT_PLACE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
@@ -177,7 +190,7 @@ where
     for cluster in due {
         let txn = db.begin().await?;
         if lock_cluster_job_row(&txn, cluster).await? {
-            record_one_worker_time(&txn, cluster).await?;
+            record_unsuccessful_split_time(&txn, cluster).await?;
             EClusterJob::delete_by_id(cluster).exec(&txn).await?;
             dissolved.push(cluster);
         }
@@ -187,25 +200,36 @@ where
     Ok(dissolved)
 }
 
-async fn record_one_worker_time(
+pub(super) async fn is_split_planned(
+    txn: &DatabaseTransaction,
+    cluster: ClusterJobId,
+) -> Result<bool, DbErr> {
+    let planned = EClusterJob::find_by_id(cluster)
+        .filter(Expr::exists(split_planned_at()))
+        .one(txn)
+        .await?;
+
+    Ok(planned.is_some())
+}
+
+pub(super) async fn record_unsuccessful_split_time(
     txn: &DatabaseTransaction,
     cluster: ClusterJobId,
 ) -> Result<(), DbErr> {
-    let Some(waiting) = WaitingSplitRow::find_by_statement(
-        WAITING_SPLIT.bind([cluster.into(), gradient_types::now().into()]),
-    )
-    .one(txn)
-    .await?
+    let query = UNSUCCESSFUL_SPLIT_QUERY.bind([cluster.into(), gradient_types::now().into()]);
+    let Some(split) = IncompleteSplitRow::find_by_statement(query)
+        .one(txn)
+        .await?
     else {
         return Ok(());
     };
-    let costs = load_eval_costs(txn, waiting.task).await?;
+    let costs = load_eval_costs(txn, split.task).await?;
     let Some(single_worker_ms) = costs.single_worker_lower_median_ms() else {
         return Ok(());
     };
-    let eval_ms = waiting.waited_ms + single_worker_ms;
+    let eval_ms = split.elapsed_ms + single_worker_ms;
 
-    record_last_five_times(txn, waiting.task, waiting.worker_count, eval_ms).await
+    record_last_five_times(txn, split.task, split.worker_count, eval_ms).await
 }
 
 pub async fn can_shrink_or_dissolve_split_cluster<C: ConnectionTrait>(

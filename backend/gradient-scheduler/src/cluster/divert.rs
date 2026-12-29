@@ -60,7 +60,8 @@ impl Membership {
             .filter(|(_, of)| of.member.evaluation == Some(evaluation))
             .map(|(key, of)| (member_index(of), key.clone(), self.route(key)))
             .collect();
-        if routes.is_empty() {
+        if routes.is_empty() || self.has_failed_split(evaluation) {
+            routes.clear();
             routes.push((0, eval_job_key(evaluation, 0), Route::Single));
         }
 
@@ -72,6 +73,14 @@ impl Membership {
         self.by_key
             .values()
             .any(|of| of.member.evaluation == Some(evaluation))
+    }
+
+    fn has_failed_split(&self, evaluation: EvaluationId) -> bool {
+        self.by_key.values().any(|of| {
+            of.member.evaluation == Some(evaluation)
+                && of.member.eval_index.is_some()
+                && of.cluster.status == ClusterJobStatus::Failed
+        })
     }
 
     pub(crate) fn route(&self, key: &str) -> Route {
