@@ -1020,6 +1020,9 @@ impl MessageLoopState {
         reason: String,
     ) -> Result<()> {
         self.last_sent_job_limits[job_kind_index(kind)] = None;
+        if self.speaks_job_limits() {
+            self.send_job_limit_for_changed_kinds().await?;
+        }
         self.writer
             .send(ClientMessage::AssignJobResponse {
                 job_id,
@@ -2370,18 +2373,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_assignment_past_the_limit_is_rejected_and_a_job_limit_follows() {
+    async fn job_limit_is_sent_before_declining_assignment() {
         let (mut state, mut server, slot_counts, _gcroots) =
             start_fake_protocol_server_connect_worker_and_make_message_loop_state(
                 &[],
                 *PROTO_VERSIONS.end(),
             )
             .await;
-        let other = slot_counts.register_session();
-        other.set_used_job_count(&JobKind::Build, state.config.build.max_concurrent.get());
         state.send_changed_job_limits().await.unwrap();
         read_messages_until_end_marker(&state, &mut server).await;
 
+        let other = slot_counts.register_session();
+        other.set_used_job_count(&JobKind::Build, state.config.build.max_concurrent.get());
         state
             .route(build_job_assignment_message("build:b1"))
             .await
@@ -2391,21 +2394,20 @@ mod tests {
         let sent = read_messages_until_end_marker(&state, &mut server).await;
         assert!(
             matches!(
-                &sent[0],
-                ClientMessage::AssignJobResponse {
-                    accepted: false,
-                    job_limit_exceeded: true,
-                    ..
-                }
+                &sent[..],
+                [
+                    ClientMessage::JobLimit {
+                        kind: JobKind::Build,
+                        limit: 0
+                    },
+                    ClientMessage::AssignJobResponse {
+                        accepted: false,
+                        job_limit_exceeded: true,
+                        ..
+                    }
+                ]
             ),
             "{sent:?}"
-        );
-        assert_eq!(
-            sent[1..],
-            [ClientMessage::JobLimit {
-                kind: JobKind::Build,
-                limit: 0
-            }]
         );
     }
 
