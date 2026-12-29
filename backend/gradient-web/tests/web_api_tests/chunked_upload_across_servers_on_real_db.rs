@@ -559,7 +559,7 @@ async fn a_finalize_request_that_fails_on_the_server_can_be_repeated() {
     finalize_nar_upload_on_server(&setup, 1, &nar, &compressed).await;
     assert_eq!(count_chunked_uploads(&setup).await, 0);
     assert_eq!(
-        count_chunk_files(&setup.nar_dir.path().join("upload-chunks")),
+        wait_for_chunk_files_removed(&setup.nar_dir.path().join("upload-chunks")).await,
         0
     );
     stop_servers_drop_database(setup).await;
