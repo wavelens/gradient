@@ -707,20 +707,20 @@ async fn fetch_nars_streams_zstd_frames_that_decompress_to_nar_then_empty_end_of
 async fn schedule_rpc_answers_cached_when_all_outputs_in_store_and_assigned_otherwise() {
     let (_server, channel) = start_nix_store_server_on_random_port_and_connect().await;
     let mut client = SchedulerClient::new(channel);
-    let want = |drv_path: &str, out_key: String| ClientMsg {
+    let want = |drv_path: &str, out_key: String, build_mode: u32| ClientMsg {
         msg: Some(client_msg::Msg::Want(Want {
             drv_path: drv_path.into(),
             out_keys: vec![out_key],
+            build_mode,
             ..Want::default()
         })),
     };
+    let known = format!("{}.narinfo", fake_store_known_store_path().hash());
     let batch = ClientMsgs {
         msgs: vec![
-            want(
-                "cached.drv",
-                format!("{}.narinfo", fake_store_known_store_path().hash()),
-            ),
-            want("missing.drv", "r0c60rjpjk8apx4c92k9453cj7wcaq0k".into()),
+            want("cached.drv", known.clone(), 0),
+            want("missing.drv", "r0c60rjpjk8apx4c92k9453cj7wcaq0k".into(), 0),
+            want("check.drv", known, 2),
         ],
     };
     let batches = futures::stream::iter([batch]).chain(futures::stream::pending());
@@ -741,8 +741,16 @@ async fn schedule_rpc_answers_cached_when_all_outputs_in_store_and_assigned_othe
             SchedMsg {
                 msg: Some(sched_msg::Msg::Assigned(Assigned {
                     drv_path: "missing.drv".into(),
-                    worker_addr: String::new(),
+                    worker_addr: "gradient".into(),
                     assign_id: 1,
+                    worker_system: String::new(),
+                })),
+            },
+            SchedMsg {
+                msg: Some(sched_msg::Msg::Assigned(Assigned {
+                    drv_path: "check.drv".into(),
+                    worker_addr: "gradient".into(),
+                    assign_id: 2,
                     worker_system: String::new(),
                 })),
             },

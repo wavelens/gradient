@@ -66,6 +66,8 @@ const UNCOMPRESSED_BUILD_LOG_BYTES_PER_GET_BUILD_LOG_CHUNK: usize = 256 * 1024;
 const MAX_DECODED_GRPC_MESSAGE_SIZE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_REQUEST_PATHS: usize = 50_000;
 const MAX_WAITING_DERIVATIONS: usize = 50_000;
+/// The client ignores assignments with an empty worker address and waits forever. Gradient does not read the address.
+const WORKER_ADDRESS: &str = "gradient";
 const API_KEY_PROJECT_ACCESS_RECHECK_NOT_CONFIRMED_PERMISSION_DENIED_MESSAGE: &str = "The server ended the call. The server could not confirm that this API key can still access the project (access changed, key revoked, or check failed). Start a new call.";
 
 pub struct AuthenticatedGrpcCallWithOpenCallSlotGuard<B, P> {
@@ -432,7 +434,7 @@ fn assigned_message(drv_path: String, assign_id: u64) -> SchedMsg {
     SchedMsg {
         msg: Some(sched_msg::Msg::Assigned(Assigned {
             drv_path,
-            worker_addr: String::new(),
+            worker_addr: WORKER_ADDRESS.to_owned(),
             assign_id,
             worker_system: String::new(),
         })),
@@ -464,9 +466,11 @@ async fn answer_cached_wants<S: StoreFeaturesBeyondDaemonProtocol>(
             .get(key.as_str())
             .is_some_and(|hash| present.contains(hash))
     };
-    let (cached, unbuilt): (Vec<&Want>, Vec<&Want>) = wants
-        .iter()
-        .partition(|want| !want.out_keys.is_empty() && want.out_keys.iter().all(is_present));
+    let (cached, unbuilt): (Vec<&Want>, Vec<&Want>) = wants.iter().partition(|want| {
+        want.build_mode == BuildMode::Normal as u32
+            && !want.out_keys.is_empty()
+            && want.out_keys.iter().all(is_present)
+    });
     let answers = cached
         .into_iter()
         .map(|want| SchedMsg {
