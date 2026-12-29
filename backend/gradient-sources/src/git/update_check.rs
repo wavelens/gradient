@@ -6,7 +6,8 @@
 
 use super::context::{TaskGitContext, save_observed_project_ssh_host_keys};
 use super::git_blocking_thread::run_limited_git_network;
-use super::remote::{AdvertisedRef, BranchHead, branch_head, list_remote_refs, tag_commit};
+use super::git_credentials::GitOperationCredentials;
+use super::remote::{BranchHead, fetch_branch_head, fetch_tag_commit};
 use crate::SourceError;
 use gradient_db::evaluations::branch::newest_on_branch;
 use gradient_types::input::vec_to_hex;
@@ -77,28 +78,32 @@ impl TaskGitContext<'_> {
         branch: Option<&str>,
     ) -> Result<BranchHead, SourceError> {
         let branch = branch.map(str::to_owned);
-        self.select_remote_ref(move |refs| branch_head(refs, branch.as_deref()))
-            .await
+        self.query_remote_and_save_host_keys(move |url, credentials| {
+            fetch_branch_head(url, credentials, branch.as_deref())
+        })
+        .await
     }
 
     pub(super) async fn remote_tag_commit(&self, tag: &str) -> Result<Vec<u8>, SourceError> {
         let tag = tag.to_owned();
-        self.select_remote_ref(move |refs| tag_commit(refs, &tag))
-            .await
+        self.query_remote_and_save_host_keys(move |url, credentials| {
+            fetch_tag_commit(url, credentials, &tag)
+        })
+        .await
     }
 
-    async fn select_remote_ref<T, F>(&self, select: F) -> Result<T, SourceError>
+    async fn query_remote_and_save_host_keys<T, F>(&self, ask: F) -> Result<T, SourceError>
     where
         T: Send + 'static,
-        F: FnOnce(&[AdvertisedRef]) -> Result<T, SourceError> + Send + 'static,
+        F: FnOnce(&RepositoryUrl, &GitOperationCredentials) -> Result<T, SourceError>
+            + Send
+            + 'static,
     {
         let url = self.repository.clone();
         let credentials = self.credentials.clone();
 
-        let selected = run_limited_git_network(self.task.project, move || {
-            select(&list_remote_refs(&url, &credentials)?)
-        })
-        .await;
+        let answer =
+            run_limited_git_network(self.task.project, move || ask(&url, &credentials)).await;
         save_observed_project_ssh_host_keys(
             &self.ctx.worker_db,
             self.task.project,
@@ -107,7 +112,7 @@ impl TaskGitContext<'_> {
                 .as_ref(),
         )
         .await;
-        selected
+        answer
     }
 
     async fn commit_hash(&self, evaluation: &MEvaluation) -> Result<Option<Vec<u8>>, SourceError> {

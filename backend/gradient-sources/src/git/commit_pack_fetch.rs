@@ -7,8 +7,10 @@
 use super::allowlisted_git_smart_http_subtransport::GitHttpSmartSubtransport;
 use super::git_credentials::CURRENT_THREAD_GIT_TRANSPORT_ERROR;
 use super::git_network_limits::{
-    GitNetworkStreamReadDeadlineAndByteLimitChecker, RefAdvertisementEnd,
-    blocking_git_fetch_limit_exceeded_reason_before_connect,
+    RefAdvertisementEnd, blocking_git_fetch_limit_exceeded_reason_before_connect,
+};
+use super::packet_line::{
+    Packet, PacketReader, VERSION_2_LINE, append_length_prefixed_line, parse_full_object_id,
 };
 use super::repository_cache::FetchCache;
 use git2::transport::Service;
@@ -17,8 +19,6 @@ use gradient_util::http_base_url::remove_user_name_and_password_from_urls_in_err
 use std::io::{self, Read, Write};
 use tracing::debug;
 
-const MAX_PACKET_BYTES: usize = 65520;
-const MAX_CAPABILITY_PACKETS: usize = 256;
 const MAX_PACKETS_BEFORE_PACK: usize = 64;
 const MAX_SHALLOW_LINES: usize = 8;
 
@@ -89,32 +89,29 @@ fn server_supports_v2_filter(
         .request_stream_for_service(url, Service::UploadPackLs)?
         .request_protocol_version_2();
     let mut packets = PacketReader::new(stream, RefAdvertisementEnd::RefAdvertisementIsWholeStream);
-    let mut speaks_version_2 = false;
-    let mut supports_filter = false;
-    for _ in 0..MAX_CAPABILITY_PACKETS {
-        match packets.read_packet().map_err(to_git_error)? {
-            Packet::Data(b"# service=git-upload-pack\n") => {}
-            Packet::Data(b"version 2\n") => speaks_version_2 = true,
-            Packet::Data(_) if !speaks_version_2 => return Ok(None),
-            Packet::Data(line) => match line.trim_ascii_end().strip_prefix(b"object-format=") {
-                Some(format) if format != b"sha1" => return Ok(None),
-                Some(_) => {}
-                None => {
-                    supports_filter |=
-                        line.trim_ascii_end()
-                            .strip_prefix(b"fetch=")
-                            .is_some_and(|features| {
-                                features
-                                    .split(|byte| *byte == b' ')
-                                    .any(|name| name == b"filter")
-                            });
-                }
-            },
-            Packet::Flush if speaks_version_2 => return Ok(Some(supports_filter)),
-            Packet::Flush | Packet::SectionEnd => {}
-        }
+    let first_line = packets.read_first_answer_line().map_err(to_git_error)?;
+    if first_line.as_deref() != Some(VERSION_2_LINE) {
+        return Ok(None);
     }
-    Ok(None)
+    let Some(capabilities) = packets
+        .read_v2_server_capabilities()
+        .map_err(to_git_error)?
+    else {
+        return Ok(None);
+    };
+    let values = |key: &'static [u8]| {
+        capabilities
+            .iter()
+            .filter_map(move |line| line.strip_prefix(key))
+    };
+    if values(b"object-format=").any(|format| format != b"sha1") {
+        return Ok(None);
+    }
+    Ok(Some(
+        values(b"fetch=")
+            .flat_map(|features| features.split(|byte| *byte == b' '))
+            .any(|feature| feature == b"filter"),
+    ))
 }
 
 fn build_fetch_request_body(
@@ -140,10 +137,6 @@ fn build_fetch_request_body(
     append_length_prefixed_line(&mut body, "done");
     body.extend(b"0000");
     body
-}
-
-fn append_length_prefixed_line(body: &mut Vec<u8>, line: &str) {
-    body.extend(format!("{:04x}{line}\n", line.len() + 5).into_bytes());
 }
 
 fn write_pack_from_fetch_answer(
@@ -217,51 +210,6 @@ fn read_shallow_commit_ids<S: Read>(
     ))
 }
 
-fn parse_full_object_id(digits: &[u8]) -> Option<Oid> {
-    (digits.len() == 40 && digits.iter().all(u8::is_ascii_hexdigit))
-        .then(|| Oid::from_str(std::str::from_utf8(digits).ok()?).ok())
-        .flatten()
-}
-
 fn to_git_error(error: io::Error) -> git2::Error {
     git2::Error::from_str(&error.to_string())
-}
-
-enum Packet<'a> {
-    Data(&'a [u8]),
-    SectionEnd,
-    Flush,
-}
-
-struct PacketReader<S> {
-    stream: GitNetworkStreamReadDeadlineAndByteLimitChecker<S>,
-    packet: Vec<u8>,
-}
-
-impl<S: Read> PacketReader<S> {
-    fn new(stream: S, advertisement: RefAdvertisementEnd) -> Self {
-        Self {
-            stream: GitNetworkStreamReadDeadlineAndByteLimitChecker::new(stream, advertisement),
-            packet: vec![0; MAX_PACKET_BYTES],
-        }
-    }
-
-    fn read_packet(&mut self) -> io::Result<Packet<'_>> {
-        let mut length = [0; 4];
-        self.stream.read_exact(&mut length)?;
-        let length = std::str::from_utf8(&length)
-            .ok()
-            .and_then(|digits| usize::from_str_radix(digits, 16).ok())
-            .filter(|length| *length <= MAX_PACKET_BYTES)
-            .ok_or_else(|| io::Error::other("The Git server sent an invalid packet length."))?;
-        match length {
-            0 | 2 => Ok(Packet::Flush),
-            1 | 3 => Ok(Packet::SectionEnd),
-            _ => {
-                let contents = &mut self.packet[..length - 4];
-                self.stream.read_exact(contents)?;
-                Ok(Packet::Data(contents))
-            }
-        }
-    }
 }

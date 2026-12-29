@@ -132,7 +132,7 @@ mod tests {
     use crate::git::git_credentials::{GitOperationCredentials, HttpsGitCredential};
     use crate::git::git_network_limits::BlockingGitFetchOperationLimits;
     use crate::git::guarded_git_network_connections::set_guarded_git_client_to_allow_loopback_for_tests;
-    use crate::git::remote::ls_remote_head;
+    use crate::git::remote::fetch_branch_head;
     use crate::git::ssh::SshGitPrivateKeyKnownHostsAndObservations;
     use crate::git::ssh::tests::ed25519_pem;
     use std::time::Duration;
@@ -251,7 +251,7 @@ mod tests {
             ));
             let (ended, operation_ended) = tokio::sync::oneshot::channel();
             let operation = run_cancellable_git_operation(move || {
-                let _ = ended.send(ls_remote_head(&url, &credentials, None).err());
+                let _ = ended.send(fetch_branch_head(&url, &credentials, None).err());
             });
 
             let stopped = tokio::time::timeout(Duration::from_millis(500), operation).await;

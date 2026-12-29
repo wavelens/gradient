@@ -17,6 +17,7 @@ mod git_repository_limits;
 mod git_transport_registration;
 mod github_read_token;
 mod guarded_git_network_connections;
+mod packet_line;
 mod recheck_write_grant_creator_push_access;
 mod remote;
 mod remote_file_at_head;
@@ -167,17 +168,11 @@ pub async fn resolve_remote_ref(
 ) -> Result<Vec<u8>, SourceError> {
     let credentials =
         load_project_git_credentials_for_repository_url(ctx, project, None, url, scope).await?;
-    list_remote_refs_find_branch_head_and_save_host_keys(
-        &ctx.worker_db,
-        project.id,
-        url,
-        credentials,
-        ref_,
-    )
-    .await
+    query_remote_ref_commit_and_save_host_keys(&ctx.worker_db, project.id, url, credentials, ref_)
+        .await
 }
 
-async fn list_remote_refs_find_branch_head_and_save_host_keys<C: ConnectionTrait>(
+async fn query_remote_ref_commit_and_save_host_keys<C: ConnectionTrait>(
     db: &C,
     project: ProjectId,
     url: &RepositoryUrl,
@@ -204,7 +199,7 @@ pub(crate) fn remote_ref_commit(
     ref_: Option<&str>,
     credentials: &GitOperationCredentials,
 ) -> Result<Vec<u8>, SourceError> {
-    remote::ref_commit(&remote::list_remote_refs(url, credentials)?, ref_)
+    remote::fetch_ref_commit(url, credentials, ref_)
 }
 
 #[cfg(test)]

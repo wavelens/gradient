@@ -69,16 +69,23 @@ impl client::Handler for ProjectSshHostKeyTrustOnFirstUse {
     }
 }
 
-pub(super) struct SshCommandStream {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in crate::git) enum ProtocolVersion {
+    Version0,
+    Version2,
+}
+
+pub(in crate::git) struct SshCommandStream {
     stream: ChannelStream<Msg>,
     _session: Handle<ProjectSshHostKeyTrustOnFirstUse>,
 }
 
 impl SshCommandStream {
-    pub fn open(
+    pub(super) fn open(
         target: &SshTarget,
         key: PrivateKey,
         command: String,
+        version: ProtocolVersion,
         credentials: &SshGitPrivateKeyKnownHostsAndObservations,
         http_client_with_outbound_address_allowlist: &HttpClientForUserSuppliedUrls,
     ) -> io::Result<Self> {
@@ -111,7 +118,14 @@ impl SshCommandStream {
         };
         let (session, stream) = wait_for_git_server(
             STALLED_SERVER_TIMEOUT,
-            run(allowlisted_tcp_stream, target, key, command, verifier),
+            run(
+                allowlisted_tcp_stream,
+                target,
+                key,
+                command,
+                version,
+                verifier,
+            ),
         )?
         .map_err(|error| match error {
             russh::Error::UnknownKey => io::Error::other(format!(
@@ -133,6 +147,7 @@ async fn run(
     target: &SshTarget,
     key: PrivateKey,
     command: String,
+    version: ProtocolVersion,
     verifier: ProjectSshHostKeyTrustOnFirstUse,
 ) -> Result<(Handle<ProjectSshHostKeyTrustOnFirstUse>, ChannelStream<Msg>), russh::Error> {
     let mut preferred = gradient_util::ssh::ALGORITHMS;
@@ -160,7 +175,18 @@ async fn run(
     }
 
     let channel = session.channel_open_session().await?;
-    channel.exec(true, command).await?;
+    let started = async {
+        if version == ProtocolVersion::Version2 {
+            channel.set_env(false, "GIT_PROTOCOL", "version=2").await?;
+        }
+        channel.exec(true, command).await
+    }
+    .await;
+    match started {
+        // Some SSH servers close the connection after GIT_PROTOCOL. The caller can read an empty answer and list all refs without version 2.
+        Err(russh::Error::SendError) if version == ProtocolVersion::Version2 => {}
+        started => started?,
+    }
     Ok((session, channel.into_stream()))
 }
 

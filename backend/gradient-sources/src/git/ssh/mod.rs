@@ -14,9 +14,10 @@ use super::git_network_limits::{
     GitNetworkStreamReadDeadlineAndByteLimitChecker, RefAdvertisementEnd,
 };
 use crate::SourceError;
+pub(super) use connection::ProtocolVersion;
 use connection::SshCommandStream;
 use git2::transport::{Service, SmartSubtransport, SmartSubtransportStream, Transport};
-use gradient_types::SecretString;
+use gradient_types::{RepositoryUrl, SecretString};
 use gradient_util::http::HttpClientForUserSuppliedUrls;
 use gradient_wire::messages::{GitServerSshHostKey, GitSshHostKeyObservation};
 use russh::keys::PublicKey;
@@ -26,6 +27,13 @@ use target::SshTarget;
 pub use connection::fetch_ssh_host_key;
 
 pub(super) const SCHEMES: [&str; 3] = ["ssh", "ssh+git", "git+ssh"];
+
+pub(super) fn is_ssh_address(url: &str) -> bool {
+    match url.split_once("://") {
+        Some((scheme, _)) => SCHEMES.contains(&scheme),
+        None => url.parse::<RepositoryUrl>().is_ok(),
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct SshGitPrivateKeyKnownHostsAndObservations {
@@ -80,9 +88,18 @@ impl SshGitPrivateKeyKnownHostsAndObservations {
 }
 
 pub(super) fn transport(remote: &git2::Remote<'_>) -> Result<Transport, git2::Error> {
-    let (credentials, http_client_with_outbound_address_allowlist) = CURRENT_THREAD_GIT_CREDENTIALS
-        .with_borrow(|credentials| {
-            let url = remote.url()?;
+    let subtransport = SshSubtransport::new_with_thread_credentials(remote.url()?)?;
+    Transport::smart(remote, false, subtransport)
+}
+
+pub(super) struct SshSubtransport {
+    credentials: Option<SshGitPrivateKeyKnownHostsAndObservations>,
+    http_client_with_outbound_address_allowlist: HttpClientForUserSuppliedUrls,
+}
+
+impl SshSubtransport {
+    pub(super) fn new_with_thread_credentials(url: &str) -> Result<Self, git2::Error> {
+        CURRENT_THREAD_GIT_CREDENTIALS.with_borrow(|credentials| {
             if credentials.ssh_git_private_key_and_known_hosts.is_some()
                 && !credentials.allows_url(url)
             {
@@ -93,24 +110,46 @@ pub(super) fn transport(remote: &git2::Remote<'_>) -> Result<Transport, git2::Er
                 CURRENT_THREAD_GIT_TRANSPORT_ERROR.set(Some(refusal));
                 return Err(git2::Error::from_str(&message));
             }
-            Ok((
-                credentials.ssh_git_private_key_and_known_hosts.clone(),
-                credentials.http_client().clone(),
-            ))
-        })?;
-    Transport::smart(
-        remote,
-        false,
-        SshSubtransport {
-            credentials,
-            http_client_with_outbound_address_allowlist,
-        },
-    )
-}
+            Ok(Self {
+                credentials: credentials.ssh_git_private_key_and_known_hosts.clone(),
+                http_client_with_outbound_address_allowlist: credentials.http_client().clone(),
+            })
+        })
+    }
 
-struct SshSubtransport {
-    credentials: Option<SshGitPrivateKeyKnownHostsAndObservations>,
-    http_client_with_outbound_address_allowlist: HttpClientForUserSuppliedUrls,
+    pub(super) fn start_upload_pack(
+        &self,
+        url: &str,
+        version: ProtocolVersion,
+    ) -> Result<SshCommandStream, git2::Error> {
+        self.start_git_program(url, "git-upload-pack", version)
+    }
+
+    fn start_git_program(
+        &self,
+        url: &str,
+        program: &str,
+        version: ProtocolVersion,
+    ) -> Result<SshCommandStream, git2::Error> {
+        let credentials = self
+            .credentials
+            .as_ref()
+            .ok_or_else(|| git2::Error::from_str("SSH remote needs a private key"))?;
+        let key = russh::keys::decode_secret_key(credentials.private_key.expose(), None)
+            .map_err(|e| git2::Error::from_str(&format!("invalid SSH private key: {e}")))?;
+        let target = SshTarget::parse(url).map_err(|e| git2::Error::from_str(&e.to_string()))?;
+        let command = target.command(program);
+
+        SshCommandStream::open(
+            &target,
+            key,
+            command,
+            version,
+            credentials,
+            &self.http_client_with_outbound_address_allowlist,
+        )
+        .map_err(|e| git2::Error::from_str(&format!("SSH to {}: {e}", target.host)))
+    }
 }
 
 impl SmartSubtransport for SshSubtransport {
@@ -127,29 +166,13 @@ impl SmartSubtransport for SshSubtransport {
             }
         };
 
-        let credentials = self
-            .credentials
-            .as_ref()
-            .ok_or_else(|| git2::Error::from_str("SSH remote needs a private key"))?;
-        let key = russh::keys::decode_secret_key(credentials.private_key.expose(), None)
-            .map_err(|e| git2::Error::from_str(&format!("invalid SSH private key: {e}")))?;
-        let target = SshTarget::parse(url).map_err(|e| git2::Error::from_str(&e.to_string()))?;
-        let command = target.command(program);
-
-        SshCommandStream::open(
-            &target,
-            key,
-            command,
-            credentials,
-            &self.http_client_with_outbound_address_allowlist,
-        )
-        .map(|stream| {
-            Box::new(GitNetworkStreamReadDeadlineAndByteLimitChecker::new(
+        let stream = self.start_git_program(url, program, ProtocolVersion::Version0)?;
+        Ok(Box::new(
+            GitNetworkStreamReadDeadlineAndByteLimitChecker::new(
                 stream,
                 RefAdvertisementEnd::AdvertisementEndsAtFirstFlushPacket,
-            )) as Box<dyn SmartSubtransportStream>
-        })
-        .map_err(|e| git2::Error::from_str(&format!("SSH to {}: {e}", target.host)))
+            ),
+        ))
     }
 
     fn close(&self) -> Result<(), git2::Error> {

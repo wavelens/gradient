@@ -35,6 +35,8 @@ The **Triggers** page of a task and the last step of **Connect repository** also
 - **Interval**: `interval_secs`, at least 10, default 300. Each round can include a random delay of up to 10% of the interval to spread load across many tasks.
 - **First Round**: Immediately after creation or enabling.
 - **Branch**: `branch`, or the remote default branch if that branch is absent.
+- **Requested Branches**: Gradient can ask the Git server for only the polled branch, through version 2 of the Git protocol over HTTPS or SSH. Lookups of the default branch request `HEAD` and all branches, without tags and pull requests.
+- **Older Git Servers**: Servers without version 2 of the Git protocol send the full list of branches, tags and pull requests. The found commit is the same. OpenSSH servers need `AcceptEnv GIT_PROTOCOL` in `sshd_config` for the short list.
 - **New Commit**: An evaluation can start only for a remote head that is different from the branch's latest evaluation.
 - **Skip Markers**: A head commit with a [skip marker](projects-and-tasks.md#skip-a-commit) starts no evaluation.
 - **Fallback**: A polling trigger next to an active push trigger can catch only missed webhooks. The **Pause polling** button on the **Triggers** page can pause a polling trigger.

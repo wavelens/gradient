@@ -9,6 +9,7 @@ mod commit_pack_fetch;
 pub(crate) mod fixtures;
 mod git_listing_and_fetch_refuse_loopback_and_private_addresses_without_tcp_connections_tests;
 mod git_smart_http_subtransport_and_admin_allowlist_tests;
+mod refs_with_prefixes;
 mod remote_file_at_head;
 mod repository_cache;
 mod submodules;
@@ -29,7 +30,7 @@ use super::git_network_limits::{
 };
 use super::guarded_git_network_connections::set_guarded_git_client_to_allow_loopback_for_tests;
 use super::remote::{
-    AdvertisedRef, branch_head, list_remote_refs, ls_remote_head, ref_commit, tag_commit,
+    AdvertisedRef, branch_head, fetch_branch_head, list_remote_refs, ref_commit, tag_commit,
 };
 use super::url::parse_git_protocol_url;
 use crate::SourceError;
@@ -389,7 +390,7 @@ fn the_default_branch_of_a_local_remote_follows_head() {
     repo.set_head("refs/heads/main").unwrap();
     let url = RepositoryUrl::local_test_repository(dir.path());
 
-    let head = ls_remote_head(&url, &GitOperationCredentials::default(), None).unwrap();
+    let head = fetch_branch_head(&url, &GitOperationCredentials::default(), None).unwrap();
     assert_eq!(head.branch, "refs/heads/main");
     assert_eq!(head.commit, main.as_bytes());
 }
@@ -783,7 +784,7 @@ async fn resolve_remote_ref_saves_the_key_of_an_unknown_host() {
         .into_connection();
     let ssh = SshGitPrivateKeyKnownHostsAndObservations::new(client_pem.into(), Vec::new());
 
-    let head = super::list_remote_refs_find_branch_head_and_save_host_keys(
+    let head = super::query_remote_ref_commit_and_save_host_keys(
         &db,
         gradient_types::ids::ProjectId::now_v7(),
         &url,

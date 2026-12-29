@@ -43,14 +43,22 @@ use std::sync::{Arc, Mutex};
 pub(super) enum TestGitHttpServerResponse {
     ServeRepository(PathBuf),
     ServesVersionZero(PathBuf),
+    ServesVersionOneForVersionTwo(PathBuf),
+    IgnoresRefPrefix(PathBuf),
     RequiresAuthorization(PathBuf),
     Unauthorized,
     AnswersEveryRequestWithNotFound,
     RateLimitedUntilUnixSecond(u64),
+    RateLimitsUploadPack(PathBuf),
     RedirectTo(String),
     ServeUploadPackAdvertisement(Vec<u8>),
     ServeRefAdvertisementAndUploadPackResponse {
         advertisement: Vec<u8>,
+        upload_pack_response: Vec<u8>,
+    },
+    ServesOnlyVersionZeroCorrectly {
+        repository: PathBuf,
+        version_2_advertisement: Vec<u8>,
         upload_pack_response: Vec<u8>,
     },
 }
@@ -140,6 +148,9 @@ fn serve_one_http_request_and_record_head(
         response => response,
     };
     let target = head.split(' ').nth(1).unwrap_or_default().to_owned();
+    let asks_for_version_2 = head
+        .to_ascii_lowercase()
+        .contains("git-protocol: version=2");
     let (status, extra_header, payload) = match response {
         TestGitHttpServerResponse::Unauthorized => (
             "401 Unauthorized",
@@ -152,6 +163,11 @@ fn serve_one_http_request_and_record_head(
         TestGitHttpServerResponse::RateLimitedUntilUnixSecond(reset) => (
             "403 Forbidden",
             format!("X-RateLimit-Remaining: 0\r\nX-RateLimit-Reset: {reset}\r\n"),
+            Vec::new(),
+        ),
+        TestGitHttpServerResponse::RateLimitsUploadPack(_) if !target.contains("/info/refs") => (
+            "429 Too Many Requests",
+            "Retry-After: 60\r\n".to_owned(),
             Vec::new(),
         ),
         TestGitHttpServerResponse::RedirectTo(location) => (
@@ -179,18 +195,41 @@ fn serve_one_http_request_and_record_head(
                 upload_pack_response.clone(),
             ),
         },
-        TestGitHttpServerResponse::ServeRepository(repository)
+        TestGitHttpServerResponse::ServesOnlyVersionZeroCorrectly {
+            version_2_advertisement,
+            upload_pack_response,
+            ..
+        } if asks_for_version_2 => {
+            let (kind, payload) = match target.contains("/info/refs") {
+                true => ("advertisement", version_2_advertisement),
+                false => ("result", upload_pack_response),
+            };
+            (
+                "200 OK",
+                format!("Content-Type: application/x-git-upload-pack-{kind}\r\n"),
+                payload.clone(),
+            )
+        }
+        TestGitHttpServerResponse::ServesOnlyVersionZeroCorrectly { repository, .. }
+        | TestGitHttpServerResponse::ServeRepository(repository)
         | TestGitHttpServerResponse::ServesVersionZero(repository)
+        | TestGitHttpServerResponse::ServesVersionOneForVersionTwo(repository)
+        | TestGitHttpServerResponse::IgnoresRefPrefix(repository)
+        | TestGitHttpServerResponse::RateLimitsUploadPack(repository)
         | TestGitHttpServerResponse::RequiresAuthorization(repository) => {
             let protocol = match response {
                 TestGitHttpServerResponse::ServesVersionZero(_) => "version=0",
-                _ if head
-                    .to_ascii_lowercase()
-                    .contains("git-protocol: version=2") =>
+                TestGitHttpServerResponse::ServesVersionOneForVersionTwo(_)
+                    if asks_for_version_2 =>
                 {
-                    "version=2"
+                    "version=1"
                 }
+                _ if asks_for_version_2 => "version=2",
                 _ => "version=0",
+            };
+            let body = match response {
+                TestGitHttpServerResponse::IgnoresRefPrefix(_) => strip_ref_prefix(&body),
+                _ => body,
             };
             let (content_type, payload) =
                 git_smart_http_response(repository, &target, &body, protocol);
@@ -207,6 +246,19 @@ fn serve_one_http_request_and_record_head(
         payload.len()
     );
     let _ = connection.write_all(&payload);
+}
+
+fn strip_ref_prefix(mut body: &[u8]) -> Vec<u8> {
+    let mut kept = Vec::new();
+    while let Some(length) = body.get(..4) {
+        let length = usize::from_str_radix(std::str::from_utf8(length).unwrap(), 16).unwrap();
+        let (packet, rest) = body.split_at(length.max(4));
+        if !packet[4..].starts_with(b"ref-prefix ") {
+            kept.extend(packet);
+        }
+        body = rest;
+    }
+    kept
 }
 
 fn git_smart_http_response(

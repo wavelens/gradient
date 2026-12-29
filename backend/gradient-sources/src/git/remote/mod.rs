@@ -4,6 +4,8 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+mod refs_with_prefixes;
+
 use super::git_credentials::{
     GitOperationCredentials, run_blocking_libgit2_operation_with_git_credentials,
 };
@@ -24,28 +26,77 @@ pub(in crate::git) struct AdvertisedRef {
     pub symref_target: Option<String>,
 }
 
-#[cfg(test)]
-pub(in crate::git) fn ls_remote_head(
+pub(in crate::git) fn fetch_branch_head(
     url: &RepositoryUrl,
     credentials: &GitOperationCredentials,
     branch: Option<&str>,
 ) -> Result<BranchHead, SourceError> {
-    branch_head(&list_remote_refs(url, credentials)?, branch)
+    let prefixes = match branch {
+        Some(name) => vec![branch_key::branch(name)],
+        None => default_branch_ref_prefixes(),
+    };
+    branch_head(&list_refs_by_prefixes(url, credentials, &prefixes)?, branch)
 }
 
+pub(in crate::git) fn fetch_tag_commit(
+    url: &RepositoryUrl,
+    credentials: &GitOperationCredentials,
+    tag: &str,
+) -> Result<Vec<u8>, SourceError> {
+    let prefixes = [branch_key::tag(tag)];
+    tag_commit(&list_refs_by_prefixes(url, credentials, &prefixes)?, tag)
+}
+
+pub(in crate::git) fn fetch_ref_commit(
+    url: &RepositoryUrl,
+    credentials: &GitOperationCredentials,
+    name: Option<&str>,
+) -> Result<Vec<u8>, SourceError> {
+    let prefixes = input_ref_prefixes(name);
+    ref_commit(&list_refs_by_prefixes(url, credentials, &prefixes)?, name)
+}
+
+#[cfg(test)]
 pub(in crate::git) fn list_remote_refs(
     url: &RepositoryUrl,
     credentials: &GitOperationCredentials,
+) -> Result<Vec<AdvertisedRef>, SourceError> {
+    list_refs_by_prefixes(url, credentials, &[])
+}
+
+fn list_refs_by_prefixes(
+    url: &RepositoryUrl,
+    credentials: &GitOperationCredentials,
+    prefixes: &[String],
 ) -> Result<Vec<AdvertisedRef>, SourceError> {
     let url = url.git_connection_url();
     run_blocking_libgit2_operation_with_git_credentials(
         credentials,
         BlockingGitFetchOperationLimits::server_operation_limits(),
-        || list_refs_libgit2(url),
+        || match refs_with_prefixes::request_refs_with_prefixes(url, prefixes)? {
+            Some(refs) => Ok(refs),
+            None => list_refs_libgit2(url),
+        },
     )
 }
 
-fn list_refs_libgit2(url: &str) -> Result<Vec<AdvertisedRef>, SourceError> {
+fn default_branch_ref_prefixes() -> Vec<String> {
+    vec!["HEAD".to_owned(), branch_key::branch("")]
+}
+
+fn input_ref_prefixes(name: Option<&str>) -> Vec<String> {
+    let Some(name) = name else {
+        return default_branch_ref_prefixes();
+    };
+    let name = name.strip_suffix("^{}").unwrap_or(name);
+    vec![
+        branch_key::branch(name),
+        branch_key::tag(name),
+        name.to_owned(),
+    ]
+}
+
+pub(in crate::git) fn list_refs_libgit2(url: &str) -> Result<Vec<AdvertisedRef>, SourceError> {
     let git_error = |e: git2::Error| SourceError::GitCommandFailed {
         stderr: e.message().to_string(),
     };

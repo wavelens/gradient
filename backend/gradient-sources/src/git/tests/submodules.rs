@@ -14,6 +14,12 @@ use tempfile::TempDir;
 use super::fixtures::run_git_command_in_repository_with_fixed_author_and_return_trimmed_stdout as git;
 use super::git_smart_http_subtransport_and_admin_allowlist_tests::git_operation_credentials_with_admin_allowlist_from_entries;
 use crate::git::checkout::{checkout_commit_into, fetch_commit_into_new_bare_temporary_repository};
+use crate::git::remote::fetch_branch_head;
+use crate::git::ssh::SshGitPrivateKeyKnownHostsAndObservations;
+use crate::git::ssh::tests::{
+    SshServerEnvironment, decode, ed25519_pem, generate_random_ssh_host_private_key,
+    serve_git_over_ssh_with_environment,
+};
 use crate::git::submodules::parse_gitmodules_text;
 use crate::git::{GitOperationCredentials, SubmoduleFetch};
 
@@ -100,6 +106,56 @@ fn nested_submodules_are_fetched_into_the_bare_repository() {
         ])
     );
     assert!(fetched.repository().find_commit(repositories.inner).is_ok());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_branch_looked_up_over_ssh_is_fetched_with_its_submodules() {
+    for environment in [
+        SshServerEnvironment::PassedToGit,
+        SshServerEnvironment::Ignored,
+    ] {
+        let client_pem = ed25519_pem();
+        let (port, _) = serve_git_over_ssh_with_environment(
+            decode(&client_pem).public_key().clone(),
+            vec![generate_random_ssh_host_private_key(
+                russh::keys::Algorithm::Ed25519,
+            )],
+            environment,
+        )
+        .await;
+        let ssh = SshGitPrivateKeyKnownHostsAndObservations::new(client_pem.into(), Vec::new());
+        tokio::task::spawn_blocking(move || {
+            let credentials = GitOperationCredentials::from(Some(ssh));
+            let repositories = repositories_with_nested_submodules("../lib");
+            let url: RepositoryUrl = format!(
+                "ssh://git@127.0.0.1:{port}{}",
+                repositories.root.path().join("super").display()
+            )
+            .parse()
+            .unwrap();
+
+            let head = fetch_branch_head(&url, &credentials, None).unwrap();
+            let fetched = fetch_commit_into_new_bare_temporary_repository(
+                &url,
+                &Oid::from_bytes(&head.commit).unwrap().to_string(),
+                SubmoduleFetch::Include,
+                &credentials,
+            )
+            .unwrap();
+
+            assert_eq!(head.commit, repositories.superproject.as_bytes());
+            assert_eq!(
+                fetched.submodule_commits_by_path(),
+                &BTreeMap::from([
+                    (PathBuf::from("vendor/lib"), repositories.lib),
+                    (PathBuf::from("vendor/lib/inner"), repositories.inner),
+                ]),
+                "{environment:?}"
+            );
+        })
+        .await
+        .unwrap();
+    }
 }
 
 #[test]

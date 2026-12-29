@@ -6,14 +6,14 @@
 
 #![allow(clippy::disallowed_methods, reason = "test SSH server")]
 
-use super::{SshGitPrivateKeyKnownHostsAndObservations, fetch_ssh_host_key};
+use super::{SshGitPrivateKeyKnownHostsAndObservations, fetch_ssh_host_key, is_ssh_address};
 use crate::SourceError;
 use crate::git::commit_info::{fetch_commit, head_refspec};
 use crate::git::git_credentials::GitOperationCredentials;
 use crate::git::guarded_git_network_connections::{
     clone_git_http_client_or_public_client, set_guarded_git_client_to_allow_loopback_for_tests,
 };
-use crate::git::remote::ls_remote_head;
+use crate::git::remote::fetch_branch_head;
 use crate::git::tests::fixtures::spawn_loopback_tcp_listener_counting_accepted_connections;
 use gradient_util::http::HttpClientForUserSuppliedUrls;
 use gradient_util::http_validation::{
@@ -32,6 +32,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
+use tokio::sync::mpsc;
 
 pub(crate) fn ed25519_pem() -> String {
     let pair = ed25519_compact::KeyPair::generate();
@@ -45,8 +46,20 @@ pub(crate) fn decode(pem: &str) -> PrivateKey {
     russh::keys::decode_secret_key(pem, None).unwrap()
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SshServerEnvironment {
+    PassedToGit,
+    OverriddenToVersionOne,
+    Ignored,
+    RejectedWithMessage,
+    ConnectionClosed,
+}
+
 struct GitServer {
     client_key: PublicKey,
+    environment: SshServerEnvironment,
+    git_protocol: String,
+    finished_commands: mpsc::UnboundedSender<(String, i32)>,
     channels: HashMap<ChannelId, Channel<Msg>>,
 }
 
@@ -58,7 +71,9 @@ impl russh::server::Handler for GitServer {
         user: &str,
         key: VerifiedPublicKey<'_>,
     ) -> Result<Auth, Self::Error> {
-        if user == "git" && key.public_key.key_data() == self.client_key.key_data() {
+        if ["git", "deploy"].contains(&user)
+            && key.public_key.key_data() == self.client_key.key_data()
+        {
             return Ok(Auth::Accept);
         }
 
@@ -76,6 +91,26 @@ impl russh::server::Handler for GitServer {
         Ok(())
     }
 
+    async fn env_request(
+        &mut self,
+        id: ChannelId,
+        name: &str,
+        value: &str,
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        assert_eq!(name, "GIT_PROTOCOL");
+        match self.environment {
+            SshServerEnvironment::PassedToGit => self.git_protocol = value.to_owned(),
+            SshServerEnvironment::OverriddenToVersionOne => {
+                self.git_protocol = "version=1".to_owned();
+            }
+            SshServerEnvironment::Ignored => {}
+            SshServerEnvironment::RejectedWithMessage => session.channel_failure(id)?,
+            SshServerEnvironment::ConnectionClosed => return Err(russh::Error::Disconnect),
+        }
+        Ok(())
+    }
+
     async fn exec_request(
         &mut self,
         id: ChannelId,
@@ -88,15 +123,28 @@ impl russh::server::Handler for GitServer {
 
         session.channel_success(id)?;
         let command = String::from_utf8_lossy(data).into_owned();
-        tokio::spawn(run_in_shell(channel, session.handle(), command));
+        tokio::spawn(run_in_shell(
+            channel,
+            session.handle(),
+            command,
+            self.git_protocol.clone(),
+            self.finished_commands.clone(),
+        ));
         Ok(())
     }
 }
 
-async fn run_in_shell(channel: Channel<Msg>, handle: Handle, command: String) {
+async fn run_in_shell(
+    channel: Channel<Msg>,
+    handle: Handle,
+    command: String,
+    git_protocol: String,
+    finished_commands: mpsc::UnboundedSender<(String, i32)>,
+) {
     let id = channel.id();
     let mut child = tokio::process::Command::new("sh")
         .args(["-c", &command])
+        .env("GIT_PROTOCOL", &git_protocol)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .kill_on_drop(true)
@@ -110,6 +158,7 @@ async fn run_in_shell(channel: Channel<Msg>, handle: Handle, command: String) {
     let _ = tokio::io::copy(&mut stdout, &mut to_client).await;
     let _ = to_client.flush().await;
     let code = child.wait().await.ok().and_then(|s| s.code()).unwrap_or(1);
+    let _ = finished_commands.send((git_protocol, code));
     input.abort();
     let _ = handle
         .exit_status_request(id, u32::try_from(code).unwrap_or(1))
@@ -119,6 +168,16 @@ async fn run_in_shell(channel: Channel<Msg>, handle: Handle, command: String) {
 }
 
 pub(crate) async fn serve_git_over_ssh(client_key: PublicKey, host_keys: Vec<PrivateKey>) -> u16 {
+    serve_git_over_ssh_with_environment(client_key, host_keys, SshServerEnvironment::PassedToGit)
+        .await
+        .0
+}
+
+pub(crate) async fn serve_git_over_ssh_with_environment(
+    client_key: PublicKey,
+    host_keys: Vec<PrivateKey>,
+    environment: SshServerEnvironment,
+) -> (u16, mpsc::UnboundedReceiver<(String, i32)>) {
     set_guarded_git_client_to_allow_loopback_for_tests();
     let config = Arc::new(russh::server::Config {
         methods: MethodSet::from(&[MethodKind::PublicKey][..]),
@@ -128,11 +187,15 @@ pub(crate) async fn serve_git_over_ssh(client_key: PublicKey, host_keys: Vec<Pri
     });
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
+    let (sender, finished_commands) = mpsc::unbounded_channel();
 
     tokio::spawn(async move {
         while let Ok((socket, _)) = listener.accept().await {
             let handler = GitServer {
                 client_key: client_key.clone(),
+                environment,
+                git_protocol: String::new(),
+                finished_commands: sender.clone(),
                 channels: HashMap::new(),
             };
             let config = config.clone();
@@ -144,7 +207,34 @@ pub(crate) async fn serve_git_over_ssh(client_key: PublicKey, host_keys: Vec<Pri
         }
     });
 
-    port
+    (port, finished_commands)
+}
+
+#[test]
+fn addresses_without_a_scheme_are_ssh_only_with_a_user_and_a_host() {
+    for address in [
+        "ssh://git.example.com/org/repo.git",
+        "ssh+git://git@git.example.com/org/repo.git",
+        "git+ssh://git@git.example.com/org/repo.git",
+        "git@git.example.com:org/repo.git",
+        "deploy@git.example.com:/srv/repo",
+        "git@[::1]:org/repo.git",
+    ] {
+        assert!(is_ssh_address(address), "{address}");
+    }
+    for address in [
+        "https://git@git.example.com/org/repo.git",
+        "git://git.example.com/org/repo.git",
+        "file:///srv/git@host:repo",
+        "/srv/git@host:repo",
+        "./git@host:repo",
+        "/srv/repo:main",
+        "/srv/repo",
+        "repo",
+        "",
+    ] {
+        assert!(!is_ssh_address(address), "{address}");
+    }
 }
 
 pub(crate) fn generate_random_ssh_host_private_key(algorithm: Algorithm) -> PrivateKey {
@@ -207,7 +297,7 @@ async fn a_repository_is_listed_and_fetched_over_ssh_with_the_project_key() {
         let ssh = ssh.clone();
         move || {
             (
-                ls_remote_head(
+                fetch_branch_head(
                     &ssh_url,
                     &GitOperationCredentials::from(Some(ssh.clone())),
                     None,
@@ -218,7 +308,7 @@ async fn a_repository_is_listed_and_fetched_over_ssh_with_the_project_key() {
                     &head_refspec(None),
                     None,
                 ),
-                ls_remote_head(
+                fetch_branch_head(
                     &ssh_url,
                     &GitOperationCredentials::from(Some(foreign.clone())),
                     None,
@@ -256,7 +346,7 @@ async fn an_unknown_host_is_accepted_and_reported_as_learned() {
     let head = tokio::task::spawn_blocking({
         let ssh = ssh.clone();
         move || {
-            ls_remote_head(
+            fetch_branch_head(
                 &ssh_url,
                 &GitOperationCredentials::from(Some(ssh.clone())),
                 None,
@@ -303,7 +393,7 @@ async fn a_saved_host_key_is_accepted_silently() {
 
     let (head, fetched) = tokio::task::spawn_blocking(move || {
         (
-            ls_remote_head(&ssh_url, &credentials, None),
+            fetch_branch_head(&ssh_url, &credentials, None),
             fetch_commit(&ssh_url, &credentials, &head_refspec(None), None),
         )
     })
@@ -340,7 +430,7 @@ async fn a_different_host_key_is_refused_and_reported_as_changed() {
     let head = tokio::task::spawn_blocking({
         let ssh = ssh.clone();
         move || {
-            ls_remote_head(
+            fetch_branch_head(
                 &ssh_url,
                 &GitOperationCredentials::from(Some(ssh.clone())),
                 None,
@@ -394,7 +484,7 @@ async fn a_saved_ecdsa_key_still_matches_when_the_host_also_offers_ed25519() {
     let head = tokio::task::spawn_blocking({
         let ssh = ssh.clone();
         move || {
-            ls_remote_head(
+            fetch_branch_head(
                 &ssh_url,
                 &GitOperationCredentials::from(Some(ssh.clone())),
                 None,
@@ -441,7 +531,7 @@ fn test_ssh_repository_listing_at_loopback_with_public_only_admin_allowlist_fail
     ))
     .with_guarded_http_client(HttpClientForUserSuppliedUrls::new(allowlist).unwrap());
 
-    let listed = ls_remote_head(&url, &credentials, None);
+    let listed = fetch_branch_head(&url, &credentials, None);
 
     match listed {
         Err(SourceError::GitServerAddressRefusedByAdminAllowlist { reason }) => {
