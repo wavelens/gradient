@@ -136,7 +136,7 @@ impl EvalPool {
     }
 
     pub async fn release(&self) {
-        self.workers.release_idle().await;
+        self.workers.release_idle_for_evaluation(&self.thunks).await;
     }
 
     pub async fn shutdown(&self) {
@@ -716,6 +716,34 @@ mod tests {
             .expect("plan");
 
         assert_eq!(shards, vec![python_set()]);
+    }
+
+    #[tokio::test]
+    async fn the_end_of_an_evaluation_keeps_the_idle_evaluators_of_the_other() {
+        let ended = pool(2);
+        let running = ended.new_handle_with_own_thunk_count();
+        let mut calls = Vec::new();
+        for evaluation in [&ended, &running] {
+            ended.workers.push_for_test(silent_worker());
+            let worker = ended
+                .workers
+                .acquire_with_retries(&evaluation.thunks, None)
+                .await
+                .expect("acquire");
+            calls.push(worker);
+        }
+        let kept_pid = calls[1].spawned_pid();
+        drop(calls);
+
+        ended.release().await;
+
+        assert_eq!(ended.workers.idle_count(), 1);
+        let next = running
+            .workers
+            .acquire_with_retries(&running.thunks, None)
+            .await
+            .expect("acquire");
+        assert_eq!(next.spawned_pid(), kept_pid);
     }
 
     #[tokio::test]

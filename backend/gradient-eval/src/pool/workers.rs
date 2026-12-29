@@ -265,12 +265,17 @@ impl EvalWorkerPool {
     }
 
     pub(super) async fn release_idle(&self) {
-        self.shutdown_idle_evaluators(Duration::ZERO).await;
+        self.shutdown_idle_evaluators(|_| true).await;
     }
 
-    async fn shutdown_idle_evaluators(&self, min_idle: Duration) {
+    pub(super) async fn release_idle_for_evaluation(&self, thunks: &Arc<LiveThunks>) {
+        self.shutdown_idle_evaluators(|worker| Arc::ptr_eq(&worker.thunks, thunks))
+            .await;
+    }
+
+    async fn shutdown_idle_evaluators(&self, ends: impl Fn(&EvalWorker) -> bool) {
         let drained: Vec<EvalWorker> = lock(&self.idle)
-            .extract_if(.., |worker| worker.idle_since.elapsed() >= min_idle)
+            .extract_if(.., |worker| ends(worker))
             .collect();
         if drained.is_empty() {
             return;
@@ -425,7 +430,8 @@ pub(super) async fn stop_idle_evaluators(pool: Weak<EvalWorkerPool>) {
         let Some(pool) = pool.upgrade() else {
             return;
         };
-        pool.shutdown_idle_evaluators(IDLE_WORKER_LIFETIME).await;
+        pool.shutdown_idle_evaluators(|worker| worker.idle_since.elapsed() >= IDLE_WORKER_LIFETIME)
+            .await;
     }
 }
 
@@ -824,7 +830,8 @@ pub(super) mod tests {
         pool.push_for_test(unused);
         pool.push_for_test(fake_worker());
 
-        pool.shutdown_idle_evaluators(IDLE_WORKER_LIFETIME).await;
+        pool.shutdown_idle_evaluators(|worker| worker.idle_since.elapsed() >= IDLE_WORKER_LIFETIME)
+            .await;
 
         assert_eq!(pool.idle_count(), 1);
     }
