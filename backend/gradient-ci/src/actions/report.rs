@@ -11,7 +11,9 @@ use crate::context::CiContext;
 use crate::reporting::CommitStatusCheckWithIds;
 use crate::{parse_owner_repo, reporting};
 use anyhow::{Context, Result};
-use gradient_db::evaluations::branch::has_newer_unaborted_evaluation;
+use gradient_db::evaluations::branch::{
+    has_newer_unaborted_evaluation, skipped_attributes_not_built_elsewhere,
+};
 use gradient_db::evaluations::failed_attributes::failed_attributes;
 use gradient_db::lookup::by_id;
 use gradient_git_host::reporter::{CiReport, CiStatus};
@@ -135,7 +137,7 @@ pub(crate) async fn build_ci_reports_from_commit_status_check_rows(
         CheckReportRow::Evaluation {
             status,
             description,
-        } => evaluation_reports(ctx, &target, &task, status, description).await?,
+        } => evaluation_reports(ctx, &target, &task, &commit, status, description).await?,
         CheckReportRow::EntryPoints {
             entry_point_names,
             status,
@@ -364,6 +366,7 @@ async fn evaluation_reports(
     ctx: &CiContext,
     target: &ReportTarget<'_>,
     task: &gradient_types::MTask,
+    commit: &MCommit,
     status: CiStatus,
     description: Option<String>,
 ) -> Result<Vec<CiReport>> {
@@ -402,5 +405,21 @@ async fn evaluation_reports(
                 .filter(|report| report.existing_check_id.is_none()),
         );
     }
+    let skipped =
+        skipped_attributes_not_built_elsewhere(&ctx.db.worker_db, evaluation, &commit.hash)
+            .await
+            .context("look for builds of the skipped attributes in other evaluations")?;
+    reports.extend(
+        skipped
+            .iter()
+            .map(|attr| {
+                target.report(
+                    reporting::build_check_context(&task.name, attr),
+                    CiStatus::Success,
+                    Some("Skipped: recent builds with changes to these files passed".to_owned()),
+                )
+            })
+            .filter(|report| report.existing_check_id.is_none()),
+    );
     Ok(reports)
 }

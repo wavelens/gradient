@@ -142,6 +142,8 @@ pub struct StateTask {
     #[serde(default)]
     pub extra_allowed_uri_prefixes: Vec<String>,
     #[serde(default)]
+    pub may_skip_attributes: Vec<String>,
+    #[serde(default)]
     pub flake_input_overrides: HashMap<String, StateFlakeInputOverride>,
     #[serde(default)]
     pub actions: Vec<StateAction>,

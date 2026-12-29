@@ -123,6 +123,7 @@ export class TaskDetailComponent implements OnInit, OnDestroy {
   entryPoints = signal<EntryPointSummary[]>([]);
   entryPointsTotal = signal(0);
   failedAttributes = signal<FailedAttributeSummary[]>([]);
+  private skippedAttributes = signal<string[]>([]);
   entryPointsLoading = signal(true);
   entryPointsError = signal<unknown>(null);
   moreEntryPointsError = signal<unknown>(null);
@@ -462,6 +463,7 @@ export class TaskDetailComponent implements OnInit, OnDestroy {
       this.entryPoints.set([]);
       this.entryPointsTotal.set(0);
       this.failedAttributes.set([]);
+      this.skippedAttributes.set([]);
       this.entryPointsEvalId = undefined;
       this.entryPointsSig = '';
     }
@@ -491,6 +493,9 @@ export class TaskDetailComponent implements OnInit, OnDestroy {
         if (!term) this.listSpansPages.set(page.total > TaskDetailComponent.ENTRY_POINTS_PAGE);
         if (JSON.stringify(page.failed_attributes) !== JSON.stringify(this.failedAttributes())) {
           this.failedAttributes.set(page.failed_attributes);
+        }
+        if (page.skipped_attributes.join() !== this.skippedAttributes().join()) {
+          this.skippedAttributes.set(page.skipped_attributes);
         }
         const next = this.spliceEntryPoints(
           page.entry_points,
@@ -830,7 +835,11 @@ export class TaskDetailComponent implements OnInit, OnDestroy {
     const term = this.searchTerm().toLowerCase();
     return this.failedAttributes().filter(f => f.eval.toLowerCase().includes(term));
   });
-  entryPointGroups = computed(() => groupEntryPoints(this.entryPoints(), this.matchingFailedAttributes()));
+  matchingSkippedAttributes = computed(() => {
+    const term = this.searchTerm().toLowerCase();
+    return this.skippedAttributes().filter((attribute) => attribute.toLowerCase().includes(term));
+  });
+  entryPointGroups = computed(() => groupEntryPoints(this.entryPoints(), this.matchingFailedAttributes(), this.matchingSkippedAttributes()));
 
   protected readonly evaluationPhase = evaluationPhase;
   protected readonly inputFetchPhase = inputFetchPhase;

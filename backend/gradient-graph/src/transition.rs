@@ -7,6 +7,7 @@
 use std::collections::HashMap;
 
 use anyhow::{Context, Result};
+use gradient_db::attribute_build_learning::is_skippable_first_failure;
 use gradient_db::evaluations::failed_attributes::failed_attributes;
 use gradient_db::scheduling::assignment_record::{EVAL_KEY_PREFIX, eval_attempts};
 use gradient_db::{
@@ -416,6 +417,7 @@ async fn record_unmatched_targets(ctx: &DbContext, eval: &MEvaluation) -> Result
             .into_tuple::<String>()
             .all(db)
             .await?;
+        found.extend_from_slice(&eval.skipped_attributes);
         let errors = failed_attributes(db, eval.id).await?;
         failed = errors.into_iter().map(|error| error.attr).collect();
     }
@@ -442,6 +444,9 @@ async fn record_unmatched_targets(ctx: &DbContext, eval: &MEvaluation) -> Result
 }
 
 async fn has_matched_attribute(ctx: &DbContext, eval: &MEvaluation) -> Result<bool> {
+    if !eval.skipped_attributes.is_empty() {
+        return Ok(true);
+    }
     let entry_point = EEntryPoint::find()
         .filter(CEntryPoint::Evaluation.eq(eval.id))
         .one(&ctx.worker_db)
@@ -925,8 +930,14 @@ async fn build_failed(
     let oom_outcome = out_of_memory
         .then(|| policy::out_of_memory_outcome(oom_cores, fewest_before))
         .flatten();
+    let is_first_skippable_failure = matches!(
+        kind,
+        BuildFailureKind::Permanent | BuildFailureKind::Timeout
+    ) && is_skippable_first_failure(&ctx.worker_db, &shared_build)
+        .await?;
     let outcome = match oom_outcome {
         Some(outcome) => outcome,
+        None if is_first_skippable_failure => FailureOutcome::Retry,
         None => match policy::decide_failure_outcome(kind, attempt, max_attempts, substitution) {
             FailureOutcome::Retry if inputs_circuit_open => FailureOutcome::Permanent,
             other => other,

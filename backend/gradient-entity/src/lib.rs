@@ -23,6 +23,8 @@ pub use store_path_mapping::{
 pub mod admin_task;
 pub mod api;
 pub mod api_key_project_cache_permission;
+pub mod attribute_build_learning;
+pub mod attribute_path_result;
 pub mod audit_log;
 pub mod build;
 pub mod build_attempt;

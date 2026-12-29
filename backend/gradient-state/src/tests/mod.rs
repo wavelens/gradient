@@ -246,6 +246,22 @@ fn state_validation_rejects_extra_allowed_url_prefix_with_whitespace() {
 }
 
 #[test]
+fn state_validation_accepts_an_empty_list_but_no_invalid_pattern_of_skippable_attributes() {
+    for (patterns, is_valid) in [
+        (Vec::new(), true),
+        (vec!["checks.*.vm-*".to_owned()], true),
+        (vec!["#".to_owned()], false),
+    ] {
+        let mut cfg = reporter_cfg("github", "{}");
+        cfg.tasks.get_mut("web").unwrap().may_skip_attributes = patterns;
+        let is_rejected = errors_of(&cfg)
+            .iter()
+            .any(|(field, _)| field == "tasks.web.may_skip_attributes");
+        assert_eq!(is_rejected, !is_valid);
+    }
+}
+
+#[test]
 fn state_validation_rejects_an_empty_or_invalid_wildcard_pattern() {
     for wildcard in [
         vec![],

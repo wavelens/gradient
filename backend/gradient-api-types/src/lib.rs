@@ -7,6 +7,7 @@
 pub mod actions;
 pub mod ad_hoc_build_request_api_types;
 pub mod admin;
+pub mod attribute_build_learning;
 pub mod builds;
 pub mod caches;
 pub mod dashboard_board_api_types;
@@ -40,6 +41,7 @@ pub mod workers;
 pub use actions::*;
 pub use ad_hoc_build_request_api_types::*;
 pub use admin::*;
+pub use attribute_build_learning::*;
 pub use builds::*;
 pub use caches::*;
 pub use dashboard_board_api_types::*;

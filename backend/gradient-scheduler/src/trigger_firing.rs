@@ -46,7 +46,8 @@ pub(crate) fn cron_due(cron_expr: &str, after: NaiveDateTime, now: NaiveDateTime
 use gradient_ci::trigger::{InputUpdateOutcome, maybe_trigger_input_update};
 use gradient_ci::{
     ApplyInput, ApplyOutcome, EvaluationCodeTrust, PathFilterBaseCommit,
-    PathFilterCommitComparison, apply_trigger, should_fire_trigger_for_path_filter,
+    PathFilterCommitComparison, PullRequestContext, apply_trigger,
+    should_fire_trigger_for_path_filter,
 };
 use gradient_db::deliveries::trigger_fire::{
     TriggerFire, enqueue_delayed_trigger_fire, enqueue_trigger_fires,
@@ -461,7 +462,7 @@ pub(crate) async fn apply_to_task(
             manual: false,
             honors_skip_marker: trigger_config_honors_skip_marker(cfg),
             code_trust: EvaluationCodeTrust::CodeWithProjectCredentials,
-            is_from_fork_pull_request: false,
+            pull_request: PullRequestContext::default(),
             repository_override: None,
             wildcard_override: None,
             source_comment: None,

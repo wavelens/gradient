@@ -180,6 +180,8 @@ A `<commit>` is a full 40-character commit hash. Gradient does not accept short 
 - **Not Filtered**: Time triggers, manual evaluation, `/gradient run` comments, tag pushes, releases, entries in the merge queue, updates to flake inputs and the first poll after a change to a task's evaluation settings ignore path filters.
 - **Skipped Webhooks**: The webhook response can list each skipped trigger with a reason `no_changed_file_matches_path_filter`.
 
+Pull request evaluations can also leave out single attributes, see [Skipped Attributes](evaluations-and-builds.md#skipped-attributes).
+
 !!! warning
     Skipped commits get no evaluation and no commit status. Rules that protect a branch and require the Gradient check block merges of pull requests whose head commit was skipped.
 

@@ -1607,3 +1607,49 @@ async fn check_after_worker_report_deletes_damaged_object_and_keeps_intact_objec
     assert!(case.find_cached_path(R_OUT).await.is_some());
     case.finish().await;
 }
+
+#[tokio::test]
+async fn an_attribute_that_pull_requests_can_skip_gets_one_more_attempt_after_a_test_failure() {
+    let e1 = EvaluationId::now_v7();
+    let case = Case::start(building(
+        chain_done(e1)
+            .evaluation_status(EvaluationStatus::Building)
+            .task_option(|task| task.may_skip_attributes = vec!["pkg.*".into()]),
+        A,
+    ))
+    .await;
+
+    case.build_failed(A, BuildFailureKind::Permanent, &[]).await;
+    case.close_assignment(A).await;
+    assert_eq!(
+        case.sb(A).await.status,
+        BuildStatus::FailedTransient,
+        "after 1: sb(A)"
+    );
+    assert_eq!(
+        case.evaluation(e1).await.status,
+        EvaluationStatus::Building,
+        "after 1: evaluation(E1)"
+    );
+    case.zero_drift("step 1").await;
+
+    case.advance_clock(A).await;
+    case.requeue().await;
+    case.assigned(e1, A, false)
+        .await
+        .expect("a worker claims A");
+    case.build_started(A).await;
+    case.build_failed(A, BuildFailureKind::Permanent, &[]).await;
+    assert_eq!(
+        case.sb(A).await.status,
+        BuildStatus::FailedPermanent,
+        "after 2: sb(A)"
+    );
+    assert_eq!(
+        case.evaluation(e1).await.status,
+        EvaluationStatus::Failed,
+        "after 2: evaluation(E1)"
+    );
+    case.zero_drift("step 2").await;
+    case.finish().await;
+}

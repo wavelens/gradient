@@ -73,6 +73,7 @@ include-operation-id = [
   "removeCacheMember",
   "removeTeamMember",
   "revokeTeamInvitation",
+  "setTaskAttributeRule",
   "updateCacheNotice",
   "updateCacheWebhook",
   "updateInstanceWebhook",

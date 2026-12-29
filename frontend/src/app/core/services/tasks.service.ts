@@ -13,6 +13,8 @@ import {
   CheckRepositoryRequest,
   CreatedEntityResponse,
   Paginated,
+  AttributeRulesResponse,
+  SetAttributeRuleRequest,
   TaskResponse,
   TaskDetailsResponse,
   PaginatedEntryPoints,
@@ -64,6 +66,14 @@ export class TasksService {
     data: PatchTaskRequest
   ): Observable<string> {
     return this.api.patch<string>(apiPath`tasks/${project}/${task}`, data);
+  }
+
+  getAttributeRules(project: string, task: string): Observable<AttributeRulesResponse[]> {
+    return this.api.get<AttributeRulesResponse[]>(apiPath`tasks/${project}/${task}/attribute-rules`);
+  }
+
+  setAttributeRule(project: string, task: string, data: SetAttributeRuleRequest): Observable<string> {
+    return this.api.put<string>(apiPath`tasks/${project}/${task}/attribute-rules`, data);
   }
 
   deleteTask(project: string, task: string): Observable<string> {

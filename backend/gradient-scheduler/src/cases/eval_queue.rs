@@ -3528,3 +3528,24 @@ async fn an_inline_drv_batch_is_recorded_when_project_store_paths_are_mapped() {
 
     case.finish().await;
 }
+
+#[tokio::test]
+async fn skipped_attributes_are_excluded_from_the_job_wildcards() {
+    let e1 = EvaluationId::now_v7();
+    let case = SchedulerCase::start(shape().evalq(e1).wildcard("checks.*.*").evaluation_option(
+        |evaluation| {
+            evaluation.skipped_attributes = vec!["checks.x86_64-linux.\"vm.api\"".into()];
+        },
+    ))
+    .await;
+    case.connect(W1, w_all()).await;
+
+    case.assign_queued_evals().await;
+
+    let job = flake_job(&case, &eval_key(e1)).await;
+    assert_eq!(
+        job.wildcards,
+        ["checks.*.*", "!checks.x86_64-linux.\"vm.api\""]
+    );
+    case.finish().await;
+}

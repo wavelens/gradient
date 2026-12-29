@@ -9,6 +9,7 @@
 use anyhow::{Context, Result, anyhow};
 use gradient_ci::CiContext;
 use gradient_ci::actions::{active_actions_for_task, execute_action, matching_actions};
+use gradient_ci::learned_results_update::apply_build_results;
 use gradient_ci::pull_request_summary::{new_pr_summary_delivery, sync_pull_request_summary};
 use gradient_ci::reactions::{react_to_source_comment_on_terminal, started_by_pr_comment};
 use gradient_ci::reporting::{CommitStatusCheckWithIds, check_context_kind_for_event};
@@ -17,12 +18,14 @@ use gradient_ci::task_commit_status_posting::{
     post_commit_status_reports_for_task_check_event_and_record_attempt,
     task_should_post_commit_statuses,
 };
+use gradient_db::attribute_build_learning::{AttributeSkipPatterns, repository_key_with_flake_dir};
 use gradient_db::deliveries::pending::{
     NewPendingDelivery, Outcome, PendingDelivery, PendingDeliveryKind, enqueue_many,
     enqueue_or_increment_revision, enqueue_or_increment_revision_many, mark_delivered,
 };
 use gradient_db::deliveries::trigger_fire::TriggerFire;
 use gradient_db::eval_cache::DecodedCompactionJob;
+use gradient_db::lookup::by_id;
 use gradient_db::pull_request_summaries;
 use gradient_entity::evaluation::EvaluationStatus;
 use gradient_types::events::{Envelope, Event, EventOwner, evaluation};
@@ -174,7 +177,17 @@ async fn consume(ctx: &EffectsCtx, row: &PendingDelivery) -> Result<()> {
         | PendingDeliveryKind::SourceCommentReactionDelivery => {
             deliver_pull_request(ctx, row).await
         }
+        PendingDeliveryKind::LearnedResultsUpdate => deliver_learned_results_update(ctx, row).await,
     }
+}
+
+async fn deliver_learned_results_update(ctx: &EffectsCtx, row: &PendingDelivery) -> Result<()> {
+    apply_build_results(
+        &ctx.ci(),
+        TaskId::new(uuid_field(row, "task")?),
+        EvaluationId::new(uuid_field(row, "evaluation")?),
+    )
+    .await
 }
 
 async fn deliver_channel_advance(ctx: &EffectsCtx, row: &PendingDelivery) -> Result<()> {
@@ -415,6 +428,7 @@ async fn enrich_events_plan_enqueue_and_run_reactions(
             .await?;
         if let Event::EvaluationReported(reported) = &envelope.event {
             deliveries.extend(plan_pr_deliveries(&ci, reported).await?);
+            deliveries.extend(plan_learned_results_update(&ci, reported).await?);
         }
         plan.push((*parent, deliveries));
     }
@@ -626,6 +640,45 @@ async fn plan_pr_deliveries(
         ));
     }
     Ok(deliveries)
+}
+
+async fn plan_learned_results_update(
+    ci: &CiContext,
+    reported: &evaluation::Reported,
+) -> Result<Option<(PendingDeliveryKind, NewPendingDelivery)>> {
+    let is_terminal = EvaluationStatus::try_from(i32::from(reported.status))
+        .is_ok_and(|status| status.is_terminal());
+    let (false, true, Some(project), Some(task)) = (
+        reported.created,
+        is_terminal,
+        reported.project,
+        reported.task,
+    ) else {
+        return Ok(None);
+    };
+    let db = &ci.db.worker_db;
+    let Some(repository_key) = by_id::<ETask, _>(db, task)
+        .await
+        .context("look up the task of an evaluation")?
+        .and_then(|task| repository_key_with_flake_dir(&task.repository))
+    else {
+        return Ok(None);
+    };
+    let patterns = AttributeSkipPatterns::load_for_repository(db, project, &repository_key)
+        .await
+        .context("load the attributes that pull requests can skip")?;
+    if patterns.is_empty() {
+        return Ok(None);
+    }
+    let evaluation = reported.evaluation_id;
+    Ok(Some((
+        PendingDeliveryKind::LearnedResultsUpdate,
+        NewPendingDelivery {
+            key: evaluation.to_string(),
+            payload: serde_json::json!({ "task": task, "evaluation": evaluation }),
+            event_owner_id: Some(project.into_inner()),
+        },
+    )))
 }
 
 async fn deliver_pull_request(ctx: &EffectsCtx, row: &PendingDelivery) -> Result<()> {
@@ -1045,6 +1098,128 @@ mod tests {
         assert!(running.is_empty());
 
         drop(state);
+        db.finish().await;
+    }
+
+    #[tokio::test]
+    async fn ended_target_branch_evaluations_count_the_changed_files_of_skippable_attributes() {
+        use gradient_entity::build::BuildStatus;
+        use gradient_test_support::git_daemon_and_fork_repository_fixtures::{
+            create_forked_repository_with_base_commit_and_fork_commit_and_return_fork_head_commit_hash,
+            start_git_daemon_on_free_loopback_port_serving_base_directory,
+        };
+        use gradient_types::input::hex_to_vec;
+
+        const DRV: &str = "/nix/store/h3gw4zy8gryn820kjys1na70a9d6gy6r-vm.drv";
+        let served = tempfile::tempdir().unwrap();
+        let head =
+            create_forked_repository_with_base_commit_and_fork_commit_and_return_fork_head_commit_hash(
+                served.path(),
+                "src/main.rs",
+                "docs/guide.md",
+            );
+        let parent = std::process::Command::new("git")
+            .current_dir(served.path().join("external/repo"))
+            .args(["rev-parse", "HEAD~1"])
+            .output()
+            .unwrap()
+            .stdout;
+        let parent = String::from_utf8(parent).unwrap().trim().to_owned();
+        let (_daemon, daemon_url) =
+            start_git_daemon_on_free_loopback_port_serving_base_directory(served.path());
+        let url = format!("{daemon_url}/external/repo");
+
+        let evaluations = [EvaluationId::now_v7(), EvaluationId::now_v7()];
+        let mut seeded = gradient_fixtures::shape::shape();
+        for (evaluation_id, (commit, minutes)) in evaluations.iter().zip([(&parent, 0), (&head, 1)])
+        {
+            seeded = seeded.evaluation(*evaluation_id);
+            if *evaluation_id != evaluations[0] {
+                seeded = seeded.same_task_as(evaluations[0]);
+            }
+            seeded = seeded
+                .evaluation_status(EvaluationStatus::Completed)
+                .task_option(|task| {
+                    task.may_skip_attributes = vec!["checks.*.*".into()];
+                    task.repository = url.clone();
+                })
+                .repository(&url)
+                .commit_hash(&hex_to_vec(commit).unwrap())
+                .branch(&branch_key::branch("main"))
+                .evaluation_option(|e| {
+                    e.created_at += std::time::Duration::from_secs(60 * minutes);
+                    e.pr_base_branch_name = Some("main".into());
+                })
+                .derivation(DRV)
+                .entry_point("checks.x86_64-linux.vm")
+                .entry_point("packages.x86_64-linux.app")
+                .job()
+                .build_status(BuildStatus::Completed);
+        }
+        let db = seeded.into_database().await;
+        let state = gradient_test_support::state::TestState::new()
+            .worker_db(db.connection())
+            .build();
+        let ctx = EffectsCtx::new(
+            state.ci(),
+            std::sync::Arc::new(gradient_scheduler::Scheduler::new(std::sync::Arc::clone(
+                &state,
+            ))),
+        );
+
+        for evaluation_id in [evaluations[0], evaluations[1], evaluations[1]] {
+            let reported = evaluation::Reported {
+                evaluation_id,
+                status: i16::try_from(i32::from(EvaluationStatus::Completed)).unwrap(),
+                task: Some(db.task_of(evaluation_id).await),
+                project: Some(db.project_of(evaluation_id).await),
+                ..Default::default()
+            };
+            let (kind, planned) = plan_learned_results_update(&state.ci(), &reported)
+                .await
+                .unwrap()
+                .expect("an ended evaluation of a skippable attribute updates the results");
+            let delivery = PendingDelivery {
+                kind,
+                ..row(planned.payload)
+            };
+            consume(&ctx, &delivery).await.unwrap();
+        }
+
+        let learned = db.rows::<EAttributeBuildLearning>().await;
+        assert_eq!(
+            learned
+                .iter()
+                .map(|l| (l.attribute.as_str(), l.latest_build_commit_hash.clone()))
+                .collect::<Vec<_>>(),
+            [("checks.x86_64-linux.vm", Some(hex_to_vec(&head).unwrap()))]
+        );
+        assert_eq!(
+            db.rows::<EAttributePathResult>()
+                .await
+                .into_iter()
+                .map(|row| (row.path, row.successful_changes_since_failure))
+                .collect::<Vec<_>>(),
+            [("docs".to_owned(), 1)]
+        );
+
+        db.execute("UPDATE task SET may_skip_attributes = '{}'")
+            .await;
+        let disabled = plan_learned_results_update(
+            &state.ci(),
+            &evaluation::Reported {
+                evaluation_id: evaluations[1],
+                status: i16::try_from(i32::from(EvaluationStatus::Completed)).unwrap(),
+                task: Some(db.task_of(evaluations[1]).await),
+                project: Some(db.project_of(evaluations[1]).await),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(disabled.is_none());
+
+        drop((ctx, state));
         db.finish().await;
     }
 

@@ -971,3 +971,68 @@ fn a_failed_delivery_does_not_move_the_last_fired_time() {
         );
     });
 }
+
+#[test]
+fn skipped_attributes_report_success_unless_the_same_commit_builds_them_elsewhere() {
+    use gradient_entity::evaluation::EvaluationStatus;
+    use gradient_fixtures::shape::shape;
+    use gradient_types::EvaluationId;
+
+    run(async {
+        let evaluation = EvaluationId::now_v7();
+        let pushed = EvaluationId::now_v7();
+        let aborted = EvaluationId::now_v7();
+        let commit = [7; 20];
+        let skipped = ["vm", "lint", "docs"].map(|name| format!("checks.x86_64-linux.{name}"));
+        let db = shape()
+            .evaluation(evaluation)
+            .evaluation_status(EvaluationStatus::Building)
+            .commit_hash(&commit)
+            .branch(&gradient_types::branch_key::pull_request(7))
+            .evaluation_option(|e| e.skipped_attributes = skipped.to_vec())
+            .task_option(|task| task.name = "pr".into())
+            .evaluation(pushed)
+            .same_task_as(evaluation)
+            .commit_hash(&commit)
+            .derivation("/nix/store/glvcf84qza4ivjdbykmrsqq5vrbrxrwi-lint.drv")
+            .job()
+            .entry_point(&skipped[1])
+            .evaluation(aborted)
+            .same_task_as(evaluation)
+            .evaluation_status(EvaluationStatus::Aborted)
+            .commit_hash(&commit)
+            .derivation("/nix/store/h3gw4zy8gryn820kjys1na70a9d6gy6r-vm.drv")
+            .job()
+            .entry_point(&skipped[0])
+            .into_database()
+            .await;
+        db.execute(&format!(
+            "INSERT INTO evaluation_message (id, evaluation, level, message, source, created_at) \
+             VALUES (gen_random_uuid(), '{pushed}', 0, 'error', 'nix-eval:{}', now())",
+            skipped[2]
+        ))
+        .await;
+        let ctx = make_ctx_with_database_connection(db.connection());
+
+        let reports = build_ci_reports_from_commit_status_check_rows(
+            &ctx,
+            &CommitStatusCheckWithIds::Evaluation { evaluation },
+        )
+        .await
+        .unwrap();
+
+        let build_checks: Vec<_> = reports
+            .iter()
+            .filter(|report| report.context.contains(": Build "))
+            .map(|report| (report.context.as_str(), report.status.clone()))
+            .collect();
+        assert_eq!(
+            build_checks,
+            [(
+                "gradient/pr: Build checks.x86_64-linux.vm",
+                CiStatus::Success
+            )]
+        );
+        db.finish().await;
+    });
+}

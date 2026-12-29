@@ -20,6 +20,13 @@ impl Wildcard {
         &self.patterns
     }
 
+    pub fn parse_optional_patterns(patterns: &[String]) -> Result<Vec<String>, InputError> {
+        if patterns.is_empty() {
+            return Ok(Vec::new());
+        }
+        Ok(patterns.join(",").trim().parse::<Self>()?.patterns)
+    }
+
     pub fn split(&self) -> SplitWildcard {
         let (excluded, included): (Vec<_>, Vec<_>) = self
             .patterns

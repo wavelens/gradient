@@ -90,6 +90,7 @@ All fields are optional. An unknown field is an error.
 | `triggers` | list of tables | Same triggers as a new task from the UI | Start conditions of an evaluation, see [Triggers](../concepts/triggers.md) |
 | `concurrency` | string | `"auto"` | Handling of a new evaluation while another one is in progress, see [Concurrency](../concepts/projects-and-tasks.md#concurrency) |
 | `only_evaluate` | bool | `false` | Evaluation without builds |
+| `may_skip_attributes` | list of strings | `[]` | Wildcard patterns of attributes a pull request can skip, see [Skipped Attributes](../concepts/evaluations-and-builds.md#skipped-attributes) |
 
 Each entry in `triggers` has a `type` and the options from [Trigger Types](../reference/state.md#trigger-types), without a separate `config` table.
 

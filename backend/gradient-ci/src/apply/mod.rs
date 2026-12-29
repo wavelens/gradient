@@ -9,8 +9,9 @@ mod concurrency;
 mod dedup;
 mod gates;
 mod skip_marker;
+mod skipped_attributes;
 
-use super::trigger::{TriggerError, trigger_evaluation};
+use super::trigger::{PullRequestContext, TriggerError, trigger_evaluation};
 use gradient_entity::evaluation::WalkMode;
 use gradient_types::events::EventBus;
 use gradient_types::*;
@@ -19,11 +20,13 @@ use sea_orm::{
     sea_query::LockType,
 };
 
+pub(crate) use changed_paths::changed_paths_with_timeout;
 pub use changed_paths::{
     PathFilterBaseCommit, PathFilterCommitComparison, changed_paths_match_trigger_path_filter,
     should_fire_trigger_for_path_filter,
 };
 pub use gates::park_storage_full;
+pub use skipped_attributes::skipped_attributes_for_pull_request;
 
 #[derive(Debug)]
 #[allow(
@@ -60,7 +63,7 @@ pub struct ApplyInput {
     pub manual: bool,
     pub honors_skip_marker: bool,
     pub code_trust: EvaluationCodeTrust,
-    pub is_from_fork_pull_request: bool,
+    pub pull_request: PullRequestContext,
     pub repository_override: Option<RepositoryUrl>,
     pub wildcard_override: Option<String>,
     pub source_comment: Option<serde_json::Value>,
@@ -153,7 +156,7 @@ async fn apply_trigger_in_transaction<C: ConnectionTrait>(
         input.walk_mode,
         true,
         &input.code_trust,
-        input.is_from_fork_pull_request,
+        input.pull_request,
     )
     .await
     {

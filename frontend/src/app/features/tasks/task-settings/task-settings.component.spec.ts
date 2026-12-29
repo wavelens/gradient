@@ -48,6 +48,7 @@ function taskFor(c: AccessCase) {
     only_evaluate: false,
     restrict_evaluation_fetches: false,
     extra_allowed_uri_prefixes: [],
+    may_skip_attributes: [],
     managed: c.managed,
     can_edit: c.canEdit,
     can_trigger: c.canTrigger ?? c.canEdit,
@@ -294,6 +295,14 @@ describe('TaskSettingsComponent - validation and unsaved edits', () => {
     const input = (fixture.nativeElement as HTMLElement).querySelector('#task-display') as HTMLInputElement;
     input.dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter' }));
     expect(updateTask).toHaveBeenCalledWith('acme', 'demo', { display_name: 'Renamed' });
+  });
+
+  it('sends the attributes pull requests may skip as one pattern per line', async () => {
+    const updateTask = vi.fn(() => of('ok'));
+    const fixture = setup(editor, undefined, updateTask);
+    await typeInto(fixture, '#task-may-skip-attributes', 'checks.x86_64-linux.*\n\nhydraJobs.vm');
+    fixture.componentInstance.saveSettings();
+    expect(updateTask).toHaveBeenCalledWith('acme', 'demo', { may_skip_attributes: ['checks.x86_64-linux.*', 'hydraJobs.vm'] });
   });
 
   it('sends additional allowed URL prefixes as one entry per line', async () => {
@@ -586,8 +595,8 @@ describe('TaskSettingsComponent - task defined in gradient.toml', () => {
   it('locks the values from the file and keeps the other settings editable', async () => {
     const root = await definedInRepo();
     expect(root.querySelector('[data-testid="defined-in-repository"]')).not.toBeNull();
-    expect(root.querySelectorAll('[aria-label="Set in gradient.toml"]').length).toBe(5);
-    for (const locked of ['#task-display', '#task-desc', '#task-only-evaluate']) {
+    expect(root.querySelectorAll('[aria-label="Set in gradient.toml"]').length).toBe(6);
+    for (const locked of ['#task-display', '#task-desc', '#task-only-evaluate', '#task-may-skip-attributes']) {
       expect(root.querySelector<HTMLInputElement>(locked)?.disabled, locked).toBe(true);
     }
     expect(root.querySelector<HTMLInputElement>('#task-keep')?.disabled).toBe(false);

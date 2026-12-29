@@ -83,6 +83,9 @@ pub enum Commands {
         /// Sign the build outputs of this task with the cache key: true or false. Turn off for tasks that build untrusted code, such as pull requests from forks. Default: true
         #[arg(long)]
         sign_outputs: Option<bool>,
+        /// Skip these attributes in pull request evaluation after enough successful builds with changes to the same files. Comma-separated wildcard patterns. Default: none
+        #[arg(long, value_delimiter = ',', value_name = "PATTERNS")]
+        may_skip_attributes: Option<Vec<String>>,
         /// Task kind: `build` for build only. `channel` for publishing commits of `--channel-branch` as a Nix channel. Default: build
         #[arg(long, value_enum)]
         kind: Option<TaskKindChoice>,
@@ -135,6 +138,9 @@ pub enum Commands {
         /// Sign the build outputs of this task with the cache key: true or false. Turn off for tasks that build untrusted code, such as pull requests from forks.
         #[arg(long)]
         sign_outputs: Option<bool>,
+        /// Skip these attributes in pull request evaluation after enough successful builds with changes to the same files. Comma-separated wildcard patterns replace the current list. Use an empty value to clear the list.
+        #[arg(long, value_delimiter = ',', value_name = "PATTERNS")]
+        may_skip_attributes: Option<Vec<String>>,
     },
     /// Delete the selected task
     #[command(add = McpToolMayRunCommand)]
@@ -608,6 +614,14 @@ pub fn trigger_config_from_cli(
     }
 }
 
+fn non_empty_patterns(patterns: Vec<String>) -> Vec<String> {
+    patterns
+        .into_iter()
+        .map(|pattern| pattern.trim().to_owned())
+        .filter(|pattern| !pattern.is_empty())
+        .collect()
+}
+
 pub async fn handle(cmd: Commands, out: Output) {
     match cmd {
         Commands::Select { task } => {
@@ -728,6 +742,7 @@ pub async fn handle(cmd: Commands, out: Output) {
             git_host_connection,
             report_status,
             sign_outputs,
+            may_skip_attributes,
             kind,
             channel_branch,
             task_create_trigger_flags,
@@ -792,6 +807,7 @@ pub async fn handle(cmd: Commands, out: Output) {
                         exec_enabled: None,
                         restrict_evaluation_fetches: None,
                         extra_allowed_uri_prefixes: None,
+                        may_skip_attributes: may_skip_attributes.map(non_empty_patterns),
                         triggers,
                         git_host_connection,
                         report_status,
@@ -854,6 +870,7 @@ pub async fn handle(cmd: Commands, out: Output) {
             kind,
             channel_branch,
             sign_outputs,
+            may_skip_attributes,
         } => {
             let (project, task) = selected_task(out);
 
@@ -877,7 +894,10 @@ pub async fn handle(cmd: Commands, out: Output) {
 
             let input = handle_input(
                 input_fields,
-                kind.is_some() || channel_branch.is_some() || sign_outputs.is_some(),
+                kind.is_some()
+                    || channel_branch.is_some()
+                    || sign_outputs.is_some()
+                    || may_skip_attributes.is_some(),
                 out,
             );
 
@@ -897,6 +917,7 @@ pub async fn handle(cmd: Commands, out: Output) {
                         kind: kind.map(TaskKind::from),
                         channel_branch,
                         sign_outputs,
+                        may_skip_attributes: may_skip_attributes.map(non_empty_patterns),
                         ..Default::default()
                     },
                 )

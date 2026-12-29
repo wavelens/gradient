@@ -41,6 +41,16 @@
       <app-wildcard-pattern-editor inputId="task-wildcard" [(ngModel)]="formData.wildcard" [appManagedDisable]="fileSettingsAccess()" (patternInputEnter)="saveSettings()" />
     </gr-form-field>
 
+    <gr-form-field label="Attributes Pull Requests May Skip" for="task-may-skip-attributes" [invalid]="!!maySkipAttributesError" [error]="maySkipAttributesError ?? ''">
+      @if (fileSettingsAccess().definedInRepo) {
+        <gr-icon slot="label" name="lock" size="sm" label="Set in gradient.toml" />
+      }
+      <gr-label-help slot="label" doc="concepts/evaluations-and-builds/#skipped-attributes" title="Attributes pull requests may skip"
+        explanationText="Pull requests can skip these attributes if the changed files rarely broke them in past builds. All attributes still build on every push. Limit the push trigger to the target branches of pull requests to save builds. Enter one pattern per line." />
+      <textarea grInput id="task-may-skip-attributes" rows="3" [(ngModel)]="formData.may_skip_attributes" [appManagedDisable]="fileSettingsAccess()"
+        placeholder="checks.x86_64-linux.*"></textarea>
+    </gr-form-field>
+
     @if (showsTaskKindChoice()) {
       <gr-form-field label="Kind" hint="Channel tasks publish the source of the latest fully successful evaluation of the channel branch as a Nix channel.">
         <gr-select-button ariaLabel="Task kind" [options]="taskKindOptions" optionLabel="label" optionValue="value" [allowEmpty]="false"

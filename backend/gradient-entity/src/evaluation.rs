@@ -250,6 +250,10 @@ pub struct Model {
     pub excluded_from_task_status: bool,
     pub prior_auto_start_count: i16,
     pub abort_pending: bool,
+    pub skipped_attributes: Vec<String>,
+    #[sea_orm(column_type = "Text", nullable)]
+    pub pr_base_branch_name: Option<String>,
+    pub original_created_at: Option<NaiveDateTime>,
 }
 
 impl Model {

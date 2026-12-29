@@ -130,6 +130,11 @@ fn validate_extra_allowed_uri_prefixes(prefixes: Vec<String>) -> WebResult<Vec<S
         .collect::<Result<Vec<_>, _>>()?)
 }
 
+fn validate_may_skip_attributes(patterns: &[String]) -> WebResult<Vec<String>> {
+    Ok(Wildcard::parse_optional_patterns(patterns)
+        .map_err(|e| TaskRefusal::InvalidWildcard(e.to_string()))?)
+}
+
 #[utoipa::path(
     get,
     path = "/projects/{project}/task-name-available",
@@ -300,6 +305,8 @@ pub(crate) async fn create_task_with_triggers(
         .map_err(TaskRefusal::from)?;
     let extra_allowed_uri_prefixes =
         validate_extra_allowed_uri_prefixes(body.extra_allowed_uri_prefixes.unwrap_or_default())?;
+    let may_skip_attributes =
+        validate_may_skip_attributes(&body.may_skip_attributes.unwrap_or_default())?;
     let (git_host_connection, report_status) = choose_git_host_connection_for_new_task(
         tx,
         &GitHubPushGrantInputs {
@@ -347,6 +354,7 @@ pub(crate) async fn create_task_with_triggers(
             exec_enabled: body.exec_enabled.unwrap_or(false),
             restrict_evaluation_fetches: body.restrict_evaluation_fetches.unwrap_or(false),
             extra_allowed_uri_prefixes,
+            may_skip_attributes,
             git_host_connection,
             report_status,
             kind,
@@ -533,6 +541,7 @@ pub async fn patch_task(
             "extra_allowed_uri_prefixes",
             body.extra_allowed_uri_prefixes.is_some(),
         ),
+        ("may_skip_attributes", body.may_skip_attributes.is_some()),
     ]);
     let repository_changed = body
         .repository
@@ -624,6 +633,9 @@ pub async fn patch_task(
         patcher.atask.extra_allowed_uri_prefixes =
             Set(validate_extra_allowed_uri_prefixes(prefixes)?);
     }
+    if let Some(patterns) = body.may_skip_attributes {
+        patcher.atask.may_skip_attributes = Set(validate_may_skip_attributes(&patterns)?);
+    }
     atask.kind = Set(kind);
     atask.channel_branch = Set(channel_branch);
 
@@ -686,6 +698,12 @@ fn first_defined_setting_change(task: &MTask, body: &PatchTaskRequest) -> Option
             "only_evaluate",
             body.only_evaluate
                 .is_some_and(|only_evaluate| only_evaluate != task.only_evaluate),
+        ),
+        (
+            "may_skip_attributes",
+            body.may_skip_attributes
+                .as_ref()
+                .is_some_and(|patterns| *patterns != task.may_skip_attributes),
         ),
     ]
     .into_iter()

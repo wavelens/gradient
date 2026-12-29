@@ -13,6 +13,7 @@ pub mod error;
 pub mod git_host_connection_token_refresh;
 pub mod github_app_connection;
 pub mod github_app_manifest;
+pub mod learned_results_update;
 pub mod manifest_state;
 pub mod pull_request_summary;
 pub mod pull_requests;
@@ -28,7 +29,7 @@ pub use self::abort::{AbortKind, abort_evaluation};
 pub use self::apply::{
     ApplyError, ApplyInput, ApplyOutcome, EvaluationCodeTrust, PathFilterBaseCommit,
     PathFilterCommitComparison, apply_trigger, lock_task_row_for_trigger_apply, park_storage_full,
-    should_fire_trigger_for_path_filter,
+    should_fire_trigger_for_path_filter, skipped_attributes_for_pull_request,
 };
 pub use self::context::CiContext;
 pub use self::error::ActionError;

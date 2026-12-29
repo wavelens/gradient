@@ -23,7 +23,7 @@ use gradient_ci::parse_owner_repo;
 use gradient_ci::task_commit_status_posting::git_host_client_for_task;
 use gradient_ci::{
     APPROVAL_ACTION_ID, ApplyError, ApplyInput, ApplyOutcome, EvaluationCodeTrust,
-    PathFilterBaseCommit, PathFilterCommitComparison, apply_trigger,
+    PathFilterBaseCommit, PathFilterCommitComparison, PullRequestContext, apply_trigger,
     lock_task_row_for_trigger_apply, should_fire_trigger_for_path_filter,
 };
 use gradient_db::evaluations::branch::active_on_branch;
@@ -199,7 +199,11 @@ pub(crate) async fn approve_approval_and_start_approved_commit_evaluation(
         manual: true,
         honors_skip_marker: false,
         code_trust: EvaluationCodeTrust::ForkPullRequestCodeApprovedForHeadCommit,
-        is_from_fork_pull_request: true,
+        pull_request: PullRequestContext {
+            is_from_fork: true,
+            base_branch_name: pending.pr_base_branch_name,
+            skipped_attributes: Vec::new(),
+        },
         repository_override: pending.head_repo_clone_url.and_then(|url| url.parse().ok()),
         wildcard_override,
         source_comment: Some(source_comment),

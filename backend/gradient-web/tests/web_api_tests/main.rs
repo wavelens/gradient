@@ -11,6 +11,7 @@ mod admin_storage;
 mod admin_workers;
 mod api_key_creation;
 mod api_key_scope;
+mod attribute_rules_on_real_db;
 mod auth_hardening;
 mod auth_middleware;
 mod board_decisions;

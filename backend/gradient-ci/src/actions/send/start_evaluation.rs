@@ -7,7 +7,7 @@
 use crate::ActionError;
 use crate::actions::ExecutorOk;
 use crate::context::CiContext;
-use crate::{EvaluationCodeTrust, trigger_evaluation};
+use crate::{EvaluationCodeTrust, PullRequestContext, trigger_evaluation};
 use anyhow::{Context, Result, anyhow, bail};
 use gradient_db::deliveries::pending::mark_delivered;
 use gradient_db::evaluations::automatic_evaluations::{
@@ -155,7 +155,7 @@ pub(crate) async fn queue_evaluation<C: ConnectionTrait>(
         WalkMode::default(),
         true,
         &EvaluationCodeTrust::CodeWithProjectCredentials,
-        false,
+        PullRequestContext::default(),
     )
     .await
     .map_err(|e| anyhow!("queue the evaluation: {e}"))?;

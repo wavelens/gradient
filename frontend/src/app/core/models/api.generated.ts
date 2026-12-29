@@ -237,6 +237,19 @@ export interface AttemptSummary {
   created_at: string;
 }
 
+export type AttributeBuildLearningId = string;
+
+export interface AttributeRulesResponse {
+  id: AttributeBuildLearningId;
+  attribute: string;
+  branch: string;
+  latest_is_failure: boolean;
+  gradient_last_counted_at?: string | null;
+  skippable_target_failures: number;
+  retry_passed_count: number;
+  paths: PathRule[];
+}
+
 export interface AuditLogEntry {
   id: string;
   event: string;
@@ -2120,6 +2133,7 @@ export interface MakeTaskRequest {
   exec_enabled?: boolean | null;
   restrict_evaluation_fetches?: boolean | null;
   extra_allowed_uri_prefixes?: string[] | null;
+  may_skip_attributes?: string[] | null;
   triggers?: TriggerConfig[] | null;
   git_host_connection?: GitHostConnectionId | null;
   report_status?: boolean | null;
@@ -2390,6 +2404,7 @@ export interface PaginatedEntryPoints {
   entry_points: EntryPointSummary[];
   total: number;
   failed_attributes: FailedAttributeSummary[];
+  skipped_attributes: string[];
 }
 
 export interface Paginated_AuditLogEntry {
@@ -2553,6 +2568,7 @@ export interface PatchTaskRequest {
   only_evaluate?: boolean | null;
   restrict_evaluation_fetches?: boolean | null;
   extra_allowed_uri_prefixes?: string[] | null;
+  may_skip_attributes?: string[] | null;
   kind?: TaskKind | null;
   channel_branch?: string | null;
 }
@@ -2596,6 +2612,19 @@ export interface PatchWorkerRequest {
   can_manage_workers?: boolean | null;
   max_added_workers?: number | null;
   draining?: boolean | null;
+}
+
+export type PathChangeRule = "decide_from_learned_results" | "always_build_attribute_on_path_change" | "ignore_path_changes";
+
+export interface PathRule {
+  path: string;
+  rule: PathChangeRule;
+  count_children_separately: boolean;
+  successful_changes_since_failure: number;
+  successful_builds_before_skip?: number | null;
+  skip_build_now: boolean;
+  path_build_break_count: number;
+  last_build_failure_time?: string | null;
 }
 
 export interface PendingForkCommit {
@@ -3206,6 +3235,12 @@ export interface SessionInfo {
   is_cli_device_sign_in_session: boolean;
 }
 
+export interface SetAttributeRuleRequest {
+  attribute_build_learning: AttributeBuildLearningId;
+  path: string;
+  rule: PathChangeRule;
+}
+
 export interface SetDrainingRequest {
   enabled: boolean;
 }
@@ -3516,6 +3551,7 @@ export interface TaskResponse {
   only_evaluate: boolean;
   restrict_evaluation_fetches: boolean;
   extra_allowed_uri_prefixes: string[];
+  may_skip_attributes: string[];
   repository_fetch?: RepositoryFetchStatus | null;
   branches: (string | null)[];
   next_polling_trigger_check_at?: string | null;

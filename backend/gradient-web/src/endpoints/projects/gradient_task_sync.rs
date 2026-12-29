@@ -489,6 +489,7 @@ fn fill_task_row(
         wildcard: definition.wildcard,
         concurrency: definition.concurrency,
         only_evaluate: definition.only_evaluate,
+        may_skip_attributes: definition.may_skip_attributes,
         git_host_connection: repository.git_host_connection,
         report_status,
         ..task

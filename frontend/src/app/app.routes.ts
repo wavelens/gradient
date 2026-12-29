@@ -210,6 +210,15 @@ export const routes: Routes = [
                 (m) => m.TaskFlakeInputsComponent,
               ),
           },
+          {
+            path: 'attribute-rules',
+            title: 'Task Skip Rules',
+            canActivate: [authGuard],
+            loadComponent: () =>
+              import('./features/tasks/task-attribute-rules/task-attribute-rules.component').then(
+                (m) => m.TaskAttributeRulesComponent,
+              ),
+          },
         ],
       },
 

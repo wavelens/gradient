@@ -49,7 +49,7 @@ const every: UrlTree[] = [
   links.connectRepositoryTaskCreate('p', 'https://github.com/acme/app'),
   links.subscribeToCache('p', 'c'),
   links.task('p', 't', 'e'),
-  ...(['settings', 'triggers', 'actions', 'flake-inputs', 'metrics'] as const).map((page) => links.taskPage('p', 't', page)),
+  ...(['settings', 'triggers', 'actions', 'flake-inputs', 'attribute-rules', 'metrics'] as const).map((page) => links.taskPage('p', 't', page)),
   links.taskTriggerCreate('p', 't', 'reporter_push'),
   links.entryPointMetrics('p', 't', 'packages.x86_64-linux.hello'),
   links.execJob('p', 't', 'j', { node: 1, terminal: true }),

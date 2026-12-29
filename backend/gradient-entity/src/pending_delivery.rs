@@ -52,6 +52,8 @@ pub enum PendingDeliveryKind {
     PullRequestSummaryDelivery = 11,
     #[sea_orm(num_value = 12)]
     SourceCommentReactionDelivery = 12,
+    #[sea_orm(num_value = 13)]
+    LearnedResultsUpdate = 13,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,7 +69,8 @@ impl PendingDeliveryKind {
             | Self::WebhookDelivery
             | Self::CommitStatusCheckDelivery
             | Self::PullRequestSummaryDelivery
-            | Self::SourceCommentReactionDelivery => DeliveryLocation::ExternalDelivery,
+            | Self::SourceCommentReactionDelivery
+            | Self::LearnedResultsUpdate => DeliveryLocation::ExternalDelivery,
             Self::LogFinalize
             | Self::Event
             | Self::TriggerFire

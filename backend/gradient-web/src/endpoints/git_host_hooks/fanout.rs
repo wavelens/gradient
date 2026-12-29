@@ -21,8 +21,8 @@ use gradient_ci::CiContext;
 use gradient_ci::trigger::TriggerError;
 use gradient_ci::{
     ApplyError, ApplyInput, ApplyOutcome, EvaluationCodeTrust, PathFilterBaseCommit,
-    PathFilterCommitComparison, apply_trigger, parse_owner_repo,
-    should_fire_trigger_for_path_filter,
+    PathFilterCommitComparison, PullRequestContext, apply_trigger, parse_owner_repo,
+    should_fire_trigger_for_path_filter, skipped_attributes_for_pull_request,
 };
 use gradient_db::lookup::by_id;
 use gradient_db::projects::can_start_project_work;
@@ -561,6 +561,21 @@ where
             continue;
         }
 
+        let skipped_attributes = match pr_base_branch_name.as_deref() {
+            Some(base_branch_name) if !manual && wildcard_override.is_none() => {
+                skipped_attributes_for_pull_request(
+                    &ci.db.web_db,
+                    &ci.db,
+                    &task,
+                    base_branch_name,
+                    &commit_hash,
+                    head_repository.as_deref(),
+                    path_filter_check_deadline.saturating_duration_since(Instant::now()),
+                )
+                .await
+            }
+            _ => Vec::new(),
+        };
         let input = ApplyInput {
             trigger_id: Some(trig.id),
             trigger_type,
@@ -571,8 +586,12 @@ where
             manual,
             honors_skip_marker,
             code_trust,
-            is_from_fork_pull_request: pr_require_approval.is_some()
-                && approval_ctx.as_ref().and_then(|ctx| ctx.is_fork) != Some(false),
+            pull_request: PullRequestContext {
+                is_from_fork: pr_require_approval.is_some()
+                    && approval_ctx.as_ref().and_then(|ctx| ctx.is_fork) != Some(false),
+                base_branch_name: pr_base_branch_name.clone(),
+                skipped_attributes,
+            },
             repository_override: repository_override.clone(),
             wildcard_override: wildcard_override.clone(),
             source_comment: source_comment.clone(),

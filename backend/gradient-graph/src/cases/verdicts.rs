@@ -1255,3 +1255,30 @@ async fn saved_build_request_restarts_only_the_requested_failed_builds() {
     );
     case.finish().await;
 }
+
+#[tokio::test]
+async fn an_evaluation_that_skips_every_matched_attribute_completes_without_messages() {
+    const SKIPPED: &str = "checks.x86_64-linux.vm";
+    let e1 = EvaluationId::now_v7();
+    let case = Case::start(
+        shape()
+            .evaluation(e1)
+            .evaluation_status(EvaluationStatus::EvaluatingFlake)
+            .evaluation_option(|e| {
+                e.wildcard = SKIPPED.to_owned();
+                e.skipped_attributes = vec![SKIPPED.to_owned()];
+                e.flake_generated = true;
+            }),
+    )
+    .await;
+
+    case.stream_completed(e1).await;
+
+    assert_eq!(
+        case.evaluation_status(e1).await,
+        EvaluationStatus::Completed
+    );
+    let messages = case.db.rows::<gradient_types::EEvaluationMessage>().await;
+    assert!(messages.is_empty(), "{messages:?}");
+    case.finish().await;
+}

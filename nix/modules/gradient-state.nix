@@ -490,6 +490,15 @@
         '';
       };
 
+      may_skip_attributes = mkOption {
+        type = types.listOf types.str;
+        default = [];
+        example = [ "checks.x86_64-linux.vm-*" ];
+        description = ''
+          Specify the attributes that pull request evaluation can skip as wildcard patterns. A pull request can skip an attribute after at least 30 successful builds on the target branch with changes to the same files. Failures raise that number up to 240. All attributes still get a build on the target branch. Set an empty list to disable this feature.
+        '';
+      };
+
       concurrency = mkOption {
         type = types.enum [ "auto" "hard_abort" "soft_abort" "skip" "all" ];
         default = "auto";

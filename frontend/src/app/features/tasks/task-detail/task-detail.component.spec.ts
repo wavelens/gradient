@@ -162,7 +162,7 @@ function resolvedTask(access: AccessState, overrides: SetupOverrides) {
 function makeTasksService(access: AccessState, overrides: SetupOverrides = {}): TasksService {
   return {
     getTask: overrides.getTask ?? (() => of(resolvedTask(access, overrides))),
-    getEntryPoints: overrides.getEntryPoints ?? (() => of({ entry_points: [], total: 0, failed_attributes: [] })),
+    getEntryPoints: overrides.getEntryPoints ?? (() => of({ entry_points: [], total: 0, failed_attributes: [], skipped_attributes: [] })),
     getEvaluations: overrides.getEvaluations ?? (() => of([])),
     getEvaluationsByIds: overrides.getEvaluationsByIds ?? (() => of([])),
     startEvaluation: overrides.startEvaluation ?? (() => of({ id: 'ok', name: 'acme/demo', url: '' })),
@@ -656,7 +656,7 @@ describe('TaskDetailComponent evaluation menu', () => {
       const { fixture, tasksService } = setup(trigger, { primaryStatus: 'Completed', extraEvals, startEvaluation });
       const evals = [evalSummary('e2', 'Queued'), ...fixture.componentInstance.evaluations()];
       vi.spyOn(tasksService, 'getTask').mockImplementation(() => of({ ...taskFor(trigger), last_evaluations: evals }));
-      const entryPoints = vi.spyOn(tasksService, 'getEntryPoints').mockReturnValue(of({ entry_points: [], total: 0, failed_attributes: [] }));
+      const entryPoints = vi.spyOn(tasksService, 'getEntryPoints').mockReturnValue(of({ entry_points: [], total: 0, failed_attributes: [], skipped_attributes: [] }));
       const navigate = vi.spyOn(TestBed.inject(Router), 'navigate').mockResolvedValue(true);
       const comp = fixture.componentInstance;
       comp.startEvaluation();
@@ -711,7 +711,7 @@ describe('TaskDetailComponent evaluation menu', () => {
       const { fixture, tasksService, evaluationsService } = setup(trigger, { primaryStatus: 'Failed', primary: failedBuilds });
       const task = new Subject<ReturnType<typeof taskFor>>();
       vi.spyOn(tasksService, 'getTask').mockReturnValue(task as never);
-      const entryPoints = vi.spyOn(tasksService, 'getEntryPoints').mockReturnValue(of({ entry_points: [], total: 0, failed_attributes: [] }));
+      const entryPoints = vi.spyOn(tasksService, 'getEntryPoints').mockReturnValue(of({ entry_points: [], total: 0, failed_attributes: [], skipped_attributes: [] }));
       vi.spyOn(evaluationsService, 'retryEvaluation').mockReturnValue(of('e3'));
       vi.spyOn(TestBed.inject(Router), 'navigate').mockResolvedValue(true);
       const comp = fixture.componentInstance;
@@ -901,7 +901,7 @@ describe('TaskDetailComponent - in-progress state (#452)', () => {
     const { fixture } = setup({ managed: false, canEdit: true, canTrigger: true }, {
       primaryStatus: 'Aborted',
       primary: { builds: { ...zeroCounts(), completed: 1, building: 1 }, finished_at: '2026-01-01T00:04:00' },
-      getEntryPoints: () => of({ entry_points: [{ ...epSummary('slow'), build_status: 'Building', build_started_at: '2026-01-01T00:01:00' }], total: 1, failed_attributes: [] }),
+      getEntryPoints: () => of({ entry_points: [{ ...epSummary('slow'), build_status: 'Building', build_started_at: '2026-01-01T00:01:00' }], total: 1, failed_attributes: [], skipped_attributes: [] }),
     });
     fixture.detectChanges();
     const root = fixture.nativeElement as HTMLElement;
@@ -976,7 +976,7 @@ describe('TaskDetailComponent - evaluation progress', () => {
   it('hides the evaluation progress once the evaluation has packages', () => {
     const { fixture, frames } = setup({ managed: false, canEdit: true, canTrigger: true }, {
       primaryStatus: 'EvaluatingDerivation',
-      getEntryPoints: () => of({ entry_points: [epSummary('hello')], total: 1, failed_attributes: [] }),
+      getEntryPoints: () => of({ entry_points: [epSummary('hello')], total: 1, failed_attributes: [], skipped_attributes: [] }),
     });
     frames.next({ event: 'evaluation.activity', at: '', content: { evaluation_id: 'e1', progress: { kind: 'evaluating', thunks: 7 } } });
     fixture.detectChanges();
@@ -1093,7 +1093,7 @@ describe('TaskDetailComponent - entry point load errors', () => {
   it('loads the packages again on Try Again', () => {
     const { fixture, tasksService } = setup(access, { primaryStatus: 'Completed', getEntryPoints: () => throwError(() => new Error('down')) });
     fixture.detectChanges();
-    vi.spyOn(tasksService, 'getEntryPoints').mockReturnValue(of({ entry_points: [epSummary('a')], total: 1, failed_attributes: [] }));
+    vi.spyOn(tasksService, 'getEntryPoints').mockReturnValue(of({ entry_points: [epSummary('a')], total: 1, failed_attributes: [], skipped_attributes: [] }));
     (fixture.nativeElement as HTMLElement).querySelector<HTMLButtonElement>('.gr-load-state__error button')!.click();
     fixture.detectChanges();
     expect(fixture.componentInstance.entryPoints().map(e => e.id)).toEqual(['a']);
@@ -1103,7 +1103,7 @@ describe('TaskDetailComponent - entry point load errors', () => {
   it('replaces the endless skeleton with Try Again when the next page fails', () => {
     const { fixture, tasksService } = setup(access, {
       primaryStatus: 'Completed',
-      getEntryPoints: () => of({ entry_points: [epSummary('a')], total: 2, failed_attributes: [] }),
+      getEntryPoints: () => of({ entry_points: [epSummary('a')], total: 2, failed_attributes: [], skipped_attributes: [] }),
     });
     vi.spyOn(tasksService, 'getEntryPoints').mockReturnValue(throwError(() => new Error('down')));
     fixture.componentInstance.loadMoreEntryPoints();
@@ -1121,7 +1121,7 @@ describe('TaskDetailComponent - evaluation selection', () => {
       { managed: false, canEdit: true, canTrigger: true },
       { extraEvals: [e2] },
     );
-    const spy = vi.spyOn(tasksService, 'getEntryPoints').mockReturnValue(of({ entry_points: [], total: 0, failed_attributes: [] }));
+    const spy = vi.spyOn(tasksService, 'getEntryPoints').mockReturnValue(of({ entry_points: [], total: 0, failed_attributes: [], skipped_attributes: [] }));
     const component = fixture.componentInstance;
     component.select(component.evaluations()[1]);
     expect(spy).toHaveBeenCalledWith(component.projectName, component.taskName, component.evaluations()[1].id, 25, 0, '');
@@ -1134,12 +1134,12 @@ describe('TaskDetailComponent - evaluation selection', () => {
     const second = epSummary('b');
     const { fixture, tasksService } = setup(
       { managed: false, canEdit: true, canTrigger: true },
-      { getEntryPoints: () => of({ entry_points: [first], total: 2, failed_attributes: [] }) },
+      { getEntryPoints: () => of({ entry_points: [first], total: 2, failed_attributes: [], skipped_attributes: [] }) },
     );
     const component = fixture.componentInstance;
     expect(component.entryPoints().map(e => e.id)).toEqual(['a']);
 
-    const spy = vi.spyOn(tasksService, 'getEntryPoints').mockReturnValue(of({ entry_points: [second], total: 2, failed_attributes: [] }));
+    const spy = vi.spyOn(tasksService, 'getEntryPoints').mockReturnValue(of({ entry_points: [second], total: 2, failed_attributes: [], skipped_attributes: [] }));
     component.loadMoreEntryPoints();
     const [, , , limit, offset] = spy.mock.calls.at(-1)!;
 
@@ -1153,10 +1153,10 @@ describe('TaskDetailComponent - evaluation selection', () => {
     const building = (id: string) => ({ ...epSummary(id), build_status: 'Building' as const });
     const { fixture, tasksService, frames } = setup(
       { managed: false, canEdit: true, canTrigger: true },
-      { getEntryPoints: () => of({ entry_points: [building('a')], total: 2, failed_attributes: [] }) },
+      { getEntryPoints: () => of({ entry_points: [building('a')], total: 2, failed_attributes: [], skipped_attributes: [] }) },
     );
     const component = fixture.componentInstance;
-    vi.spyOn(tasksService, 'getEntryPoints').mockReturnValue(of({ entry_points: [building('b')], total: 2, failed_attributes: [] }));
+    vi.spyOn(tasksService, 'getEntryPoints').mockReturnValue(of({ entry_points: [building('b')], total: 2, failed_attributes: [], skipped_attributes: [] }));
     component.loadMoreEntryPoints();
 
     frames.next({ event: 'build.status_changed', at: '', content: { build_id: 'b-b', evaluation_id: 'e1', status: 3 } });
@@ -1167,7 +1167,7 @@ describe('TaskDetailComponent - evaluation selection', () => {
     const failed = { ...epSummary('a'), build_status: 'FailedPermanent' as const };
     const { fixture, frames } = setup(
       { managed: false, canEdit: true, canTrigger: true },
-      { primaryStatus: 'Failed', getEntryPoints: () => of({ entry_points: [failed], total: 1, failed_attributes: [] }) },
+      { primaryStatus: 'Failed', getEntryPoints: () => of({ entry_points: [failed], total: 1, failed_attributes: [], skipped_attributes: [] }) },
     );
 
     frames.next({ event: 'build.status_changed', at: '', content: { build_id: 'b-a', evaluation_id: 'e1', status: 1 } });
@@ -1186,6 +1186,7 @@ describe('TaskDetailComponent - evaluation selection', () => {
           entry_points: [epSummary('a', 'packages."x86_64-linux".hello'), epSummary('b', 'checks."x86_64-linux".fmt')],
           total: 2,
           failed_attributes: [],
+          skipped_attributes: [],
         }),
       },
     );
@@ -1205,6 +1206,7 @@ describe('TaskDetailComponent - evaluation selection', () => {
           entry_points: [{ ...epSummary('a'), build_status: 'Building' }],
           total: 1,
           failed_attributes: [],
+          skipped_attributes: [],
         }),
       },
     );
@@ -1228,6 +1230,7 @@ describe('TaskDetailComponent - evaluation selection', () => {
           entry_points: [{ ...epSummary('a'), build_status: 'DependencyFailed', failed_dependency_name: 'stage0-posix-1.9.1-source' }],
           total: 1,
           failed_attributes: [],
+          skipped_attributes: [],
         }),
       },
     );
@@ -1243,7 +1246,7 @@ describe('TaskDetailComponent - evaluation selection', () => {
       { managed: false, canEdit: true, canTrigger: true },
       {
         primaryStatus: 'Building',
-        getEntryPoints: () => of({ entry_points: [{ ...epSummary('app', 'apps.x86_64-linux.app'), build_status: 'Completed' }], total: 1, failed_attributes: [] }),
+        getEntryPoints: () => of({ entry_points: [{ ...epSummary('app', 'apps.x86_64-linux.app'), build_status: 'Completed' }], total: 1, failed_attributes: [], skipped_attributes: [] }),
       },
     );
     const row = () => (fixture.nativeElement as HTMLElement).querySelector('.entry-row.pkg')?.getAttribute('data-phase');
@@ -1266,7 +1269,7 @@ describe('TaskDetailComponent - evaluation selection', () => {
       { managed: false, canEdit: true, canTrigger: true },
       {
         primaryStatus: 'Building',
-        getEntryPoints: () => of({ entry_points: [{ ...epSummary('app', 'apps.x86_64-linux.app'), build_status: 'Completed' }], total: 1, failed_attributes: [] }),
+        getEntryPoints: () => of({ entry_points: [{ ...epSummary('app', 'apps.x86_64-linux.app'), build_status: 'Completed' }], total: 1, failed_attributes: [], skipped_attributes: [] }),
       },
     );
     const row = (fixture.nativeElement as HTMLElement).querySelector('.entry-row.pkg')!;
@@ -1286,12 +1289,28 @@ describe('TaskDetailComponent - evaluation selection', () => {
           ],
           total: 2,
           failed_attributes: [],
+          skipped_attributes: [],
         }),
       },
     );
     const root = fixture.nativeElement as HTMLElement;
     const tags = Array.from(root.querySelectorAll('.pkg-name gr-badge')).map((e) => e.textContent?.trim());
     expect(tags).toEqual(['IFD']);
+  });
+
+  it('lists the attributes a pull request skipped, also with nothing else to build', () => {
+    const { fixture } = setup(
+      { managed: false, canEdit: true, canTrigger: true },
+      {
+        primaryStatus: 'Completed',
+        getEntryPoints: () => of({ entry_points: [], total: 0, failed_attributes: [], skipped_attributes: ['checks.x86_64-linux.vm'] }),
+      },
+    );
+    const root = fixture.nativeElement as HTMLElement;
+    const skipped = root.querySelector('.pkg[data-phase="aborted"]');
+    expect(skipped?.querySelector('.pkg-name')?.textContent?.trim()).toBe('vm');
+    expect(skipped?.querySelector('.pkg-skipped')?.textContent?.trim()).toBe('Skipped');
+    expect(root.textContent).not.toContain('No packages');
   });
 
   it('lists an attribute that failed to evaluate as a failed row of its set', () => {
@@ -1303,6 +1322,7 @@ describe('TaskDetailComponent - evaluation selection', () => {
           entry_points: [epSummary('a', 'nixosConfigurations.a.config.system.build.toplevel')],
           total: 1,
           failed_attributes: [{ eval: 'nixosConfigurations.b.config.system.build.toplevel', message: 'boom' }],
+          skipped_attributes: [],
         }),
       },
     );
@@ -1345,6 +1365,7 @@ describe('TaskDetailComponent - evaluation selection', () => {
           entry_points: [epSummary('a', host('a'))],
           total: 2,
           failed_attributes: [{ eval: host('z'), message: 'boom' }],
+          skipped_attributes: [],
         }),
       },
     );
@@ -1360,13 +1381,13 @@ describe('TaskDetailComponent - evaluation selection', () => {
   it('refreshes exactly one page however many rows are shown', () => {
     const { fixture, tasksService } = setup(
       { managed: false, canEdit: true, canTrigger: true },
-      { getEntryPoints: () => of({ entry_points: [epSummary('a')], total: 300, failed_attributes: [] }) },
+      { getEntryPoints: () => of({ entry_points: [epSummary('a')], total: 300, failed_attributes: [], skipped_attributes: [] }) },
     );
     const component = fixture.componentInstance;
     expect(component.entryPoints().length).toBe(1);
 
     const spy = vi.spyOn(tasksService, 'getEntryPoints')
-      .mockReturnValue(of({ entry_points: [epSummary('a'), epSummary('b')], total: 300, failed_attributes: [] }));
+      .mockReturnValue(of({ entry_points: [epSummary('a'), epSummary('b')], total: 300, failed_attributes: [], skipped_attributes: [] }));
     component.loadTaskData();
     const [, , , limit, offset] = spy.mock.calls.at(-1)!;
 
@@ -1382,11 +1403,11 @@ describe('TaskDetailComponent - evaluation selection', () => {
     const second = epSummary('b');
     const { fixture, tasksService } = setup(
       { managed: false, canEdit: true, canTrigger: true },
-      { getEntryPoints: () => of({ entry_points: [first], total: 2, failed_attributes: [] }) },
+      { getEntryPoints: () => of({ entry_points: [first], total: 2, failed_attributes: [], skipped_attributes: [] }) },
     );
     const component = fixture.componentInstance;
     vi.spyOn(tasksService, 'getEntryPoints')
-      .mockReturnValue(of({ entry_points: [first, second], total: 2, failed_attributes: [] }));
+      .mockReturnValue(of({ entry_points: [first, second], total: 2, failed_attributes: [], skipped_attributes: [] }));
     component.loadMoreEntryPoints();
 
     expect(component.entryPoints().map(e => e.id)).toEqual(['a', 'b']);
@@ -1395,13 +1416,14 @@ describe('TaskDetailComponent - evaluation selection', () => {
   it('reloads the shown range when a status change moved rows past the next page so no placeholder row stays behind', () => {
     const { fixture, tasksService } = setup(
       { managed: false, canEdit: true, canTrigger: true },
-      { getEntryPoints: () => of({ entry_points: [epSummary('a'), epSummary('b')], total: 3, failed_attributes: [] }) },
+      { getEntryPoints: () => of({ entry_points: [epSummary('a'), epSummary('b')], total: 3, failed_attributes: [], skipped_attributes: [] }) },
     );
     const component = fixture.componentInstance;
     const spy = vi.spyOn(tasksService, 'getEntryPoints').mockImplementation((_p, _t, _e, limit, offset) => of({
       entry_points: offset === 0 ? [epSummary('c'), epSummary('a'), epSummary('b')].slice(0, limit) : [epSummary('b')],
       total: 3,
       failed_attributes: [],
+      skipped_attributes: [],
     }));
     component.loadMoreEntryPoints();
     const [, , , limit, offset] = spy.mock.calls.at(-1)!;
@@ -1421,14 +1443,14 @@ describe('TaskDetailComponent - evaluation selection', () => {
     const paged = epSummary('b', 'packages."x86_64-linux".Zlib');
     const { fixture, tasksService } = setup(
       { managed: false, canEdit: true, canTrigger: true },
-      { getEntryPoints: () => of({ entry_points: [inPage], total: 2, failed_attributes: [] }) },
+      { getEntryPoints: () => of({ entry_points: [inPage], total: 2, failed_attributes: [], skipped_attributes: [] }) },
     );
     const component = fixture.componentInstance;
-    vi.spyOn(tasksService, 'getEntryPoints').mockReturnValue(of({ entry_points: [paged], total: 2, failed_attributes: [] }));
+    vi.spyOn(tasksService, 'getEntryPoints').mockReturnValue(of({ entry_points: [paged], total: 2, failed_attributes: [], skipped_attributes: [] }));
     component.loadMoreEntryPoints();
     expect(component.entryPoints().map(e => e.id)).toEqual(['a', 'b']);
 
-    vi.spyOn(tasksService, 'getEntryPoints').mockReturnValue(of({ entry_points: [inPage], total: 2, failed_attributes: [] }));
+    vi.spyOn(tasksService, 'getEntryPoints').mockReturnValue(of({ entry_points: [inPage], total: 2, failed_attributes: [], skipped_attributes: [] }));
     component.loadTaskData();
 
     expect(component.entryPoints().map(e => e.id)).toEqual(['a', 'b']);
@@ -1441,14 +1463,14 @@ describe('TaskDetailComponent - evaluation selection', () => {
     const second = epSummary('b');
     const { fixture, tasksService } = setup(
       { managed: false, canEdit: true, canTrigger: true },
-      { getEntryPoints: () => of({ entry_points: [first], total: 2, failed_attributes: [] }) },
+      { getEntryPoints: () => of({ entry_points: [first], total: 2, failed_attributes: [], skipped_attributes: [] }) },
     );
     const component = fixture.componentInstance;
-    vi.spyOn(tasksService, 'getEntryPoints').mockReturnValue(of({ entry_points: [second], total: 2, failed_attributes: [] }));
+    vi.spyOn(tasksService, 'getEntryPoints').mockReturnValue(of({ entry_points: [second], total: 2, failed_attributes: [], skipped_attributes: [] }));
     component.loadMoreEntryPoints();
     expect(component.entryPoints().map(e => e.id)).toEqual(['a', 'b']);
 
-    vi.spyOn(tasksService, 'getEntryPoints').mockReturnValue(of({ entry_points: [first], total: 2, failed_attributes: [] }));
+    vi.spyOn(tasksService, 'getEntryPoints').mockReturnValue(of({ entry_points: [first], total: 2, failed_attributes: [], skipped_attributes: [] }));
     component.loadTaskData();
 
     expect(component.entryPoints().map(e => e.id)).toEqual(['a', 'b']);
@@ -1899,7 +1921,7 @@ describe('TaskDetailComponent - #636 eval page', () => {
 
   it('offers the closure of a built entry point', () => {
     const { fixture } = setup(access, {
-      getEntryPoints: () => of({ entry_points: [epSummary('hello')], total: 1, failed_attributes: [] }),
+      getEntryPoints: () => of({ entry_points: [epSummary('hello')], total: 1, failed_attributes: [], skipped_attributes: [] }),
     });
     const comp = fixture.componentInstance;
     comp.openPkgContextMenu(new MouseEvent('contextmenu'), epSummary('hello'), 'e1', { openAt: () => {} });
@@ -1910,7 +1932,7 @@ describe('TaskDetailComponent - #636 eval page', () => {
 
   it('links each package with a real href, so a middle click opens a new tab', () => {
     const { fixture } = setup(access, {
-      getEntryPoints: () => of({ entry_points: [epSummary('hello')], total: 1, failed_attributes: [] }),
+      getEntryPoints: () => of({ entry_points: [epSummary('hello')], total: 1, failed_attributes: [], skipped_attributes: [] }),
     });
     fixture.detectChanges();
     const link = fixture.nativeElement.querySelector('.pkg a.entry-link') as HTMLAnchorElement;
@@ -1920,7 +1942,7 @@ describe('TaskDetailComponent - #636 eval page', () => {
   it('Link a package that was skipped after a dependency failure to its builds in the log without a build parameter', () => {
     const { fixture } = setup(access, {
       primaryStatus: 'Failed',
-      getEntryPoints: () => of({ entry_points: [{ ...epSummary('hello'), build_status: 'DependencyFailed' }], total: 1, failed_attributes: [] }),
+      getEntryPoints: () => of({ entry_points: [{ ...epSummary('hello'), build_status: 'DependencyFailed' }], total: 1, failed_attributes: [], skipped_attributes: [] }),
     });
     fixture.detectChanges();
     const link = fixture.nativeElement.querySelector('.pkg a.entry-link') as HTMLAnchorElement;
@@ -1931,7 +1953,7 @@ describe('TaskDetailComponent - #636 eval page', () => {
     const blocked = { ...epSummary('hello'), build_status: 'DependencyFailed' as const, failed_dependency_name: 'cb41cbfe717e2a9d0c1f4e3b5a6d7c8e9f0a1341.tar.gz', failed_dependency_build_job_id: 'b-source' };
     const { fixture } = setup(access, {
       primaryStatus: 'Failed',
-      getEntryPoints: () => of({ entry_points: [blocked], total: 1, failed_attributes: [] }),
+      getEntryPoints: () => of({ entry_points: [blocked], total: 1, failed_attributes: [], skipped_attributes: [] }),
     });
     fixture.detectChanges();
     const root = fixture.nativeElement as HTMLElement;
@@ -1954,10 +1976,10 @@ describe('TaskDetailComponent - #636 eval page', () => {
 
   it('loads the next page when the end of the list scrolls into view', () => {
     const { fixture, tasksService } = setup(access, {
-      getEntryPoints: () => of({ entry_points: [epSummary('a')], total: 2, failed_attributes: [] }),
+      getEntryPoints: () => of({ entry_points: [epSummary('a')], total: 2, failed_attributes: [], skipped_attributes: [] }),
     });
     fixture.detectChanges();
-    const spy = vi.spyOn(tasksService, 'getEntryPoints').mockReturnValue(of({ entry_points: [epSummary('b')], total: 2, failed_attributes: [] }));
+    const spy = vi.spyOn(tasksService, 'getEntryPoints').mockReturnValue(of({ entry_points: [epSummary('b')], total: 2, failed_attributes: [], skipped_attributes: [] }));
     const sentinel = fixture.debugElement.query(By.css('.pkg-more'));
     expect(sentinel.nativeElement.querySelectorAll('gr-skeleton').length).toBeGreaterThan(0);
     expect(sentinel.nativeElement.textContent.trim()).toBe('');
@@ -1969,7 +1991,7 @@ describe('TaskDetailComponent - #636 eval page', () => {
 
   it('opens the package menu on right-click', () => {
     const { fixture } = setup(access, {
-      getEntryPoints: () => of({ entry_points: [epSummary('hello')], total: 1, failed_attributes: [] }),
+      getEntryPoints: () => of({ entry_points: [epSummary('hello')], total: 1, failed_attributes: [], skipped_attributes: [] }),
     });
     fixture.detectChanges();
     const comp = fixture.componentInstance;
@@ -2005,7 +2027,7 @@ describe('TaskDetailComponent - status phases', () => {
 
   it('marks a package row and its icon with the build phase', () => {
     const skipped = { ...epSummary('a'), build_status: 'Skipped' as const };
-    const { fixture } = setup(access, { getEntryPoints: () => of({ entry_points: [skipped], total: 1, failed_attributes: [] }) });
+    const { fixture } = setup(access, { getEntryPoints: () => of({ entry_points: [skipped], total: 1, failed_attributes: [], skipped_attributes: [] }) });
     fixture.detectChanges();
     const pkg: HTMLElement = fixture.nativeElement.querySelector('.pkg');
     expect(pkg.dataset['phase']).toBe('aborted');
@@ -2229,7 +2251,7 @@ describe('TaskDetailComponent - eval query param', () => {
   });
 
   it('shows the packages of the evaluation in the header when ?eval= names one not in this task', () => {
-    const getEntryPoints = vi.fn(() => of({ entry_points: [epSummary('pkg')], total: 1, failed_attributes: [] }));
+    const getEntryPoints = vi.fn(() => of({ entry_points: [epSummary('pkg')], total: 1, failed_attributes: [], skipped_attributes: [] }));
     const { fixture } = setup(
       { managed: false, canEdit: true, canTrigger: true },
       { primaryStatus: 'Completed', getEntryPoints },
@@ -2246,7 +2268,7 @@ describe('TaskDetailComponent - eval query param', () => {
     const answer = new Subject<EvaluationSummary[]>();
     const getEvaluationsByIds = vi.fn(() => answer);
     const getEntryPoints = vi.fn((_project: string, _task: string, evaluation: string) =>
-      of({ entry_points: [epSummary(`pkg-of-${evaluation}`)], total: 1, failed_attributes: [] }));
+      of({ entry_points: [epSummary(`pkg-of-${evaluation}`)], total: 1, failed_attributes: [], skipped_attributes: [] }));
     const getEvaluations = vi.fn(() => of([evalSummary('e0', 'Completed'), evalSummary('older', 'Completed')]));
     const { fixture } = setup(
       { managed: false, canEdit: true, canTrigger: true },
@@ -2296,7 +2318,7 @@ describe('TaskDetailComponent - package search', () => {
   const access = { managed: false, canEdit: true, canTrigger: true };
   const failed = (name: string) => ({ eval: `packages."x86_64-linux".${name}`, message: 'boom' });
   const page = (names: string[], failures: string[] = []) =>
-    of({ entry_points: names.map((n) => epSummary(n)), total: names.length, failed_attributes: failures.map(failed) });
+    of({ entry_points: names.map((n) => epSummary(n)), total: names.length, failed_attributes: failures.map(failed), skipped_attributes: [] });
   const names = (root: HTMLElement) => Array.from(root.querySelectorAll('.pkg .pkg-name'), (n) => n.textContent?.trim());
 
   const searchField = (fixture: ComponentFixture<TaskDetailComponent>) =>
@@ -2332,7 +2354,7 @@ describe('TaskDetailComponent - package search', () => {
 
   it('shows the search without the shortcut for a list spanning more than a page', () => {
     const { fixture } = setup(access, {
-      getEntryPoints: () => of({ entry_points: [epSummary('hello')], total: 26, failed_attributes: [] }),
+      getEntryPoints: () => of({ entry_points: [epSummary('hello')], total: 26, failed_attributes: [], skipped_attributes: [] }),
     });
 
     expect(searchField(fixture)).not.toBeNull();
@@ -2341,7 +2363,7 @@ describe('TaskDetailComponent - package search', () => {
   it('keeps the same search field while the panel switches to another evaluation', () => {
     const { fixture, query } = setup(access, {
       extraEvals: [evalSummary('e2', 'Completed')],
-      getEntryPoints: () => of({ entry_points: [epSummary('hello')], total: 26, failed_attributes: [] }),
+      getEntryPoints: () => of({ entry_points: [epSummary('hello')], total: 26, failed_attributes: [], skipped_attributes: [] }),
     });
     const shown = searchField(fixture);
     const title = () => fixture.nativeElement.querySelector('.panel-title');
@@ -2399,7 +2421,7 @@ describe('TaskDetailComponent - package search', () => {
 
   it('clears and leaves the search field on Escape while the list spans pages and keeps the field shown', () => {
     const { fixture } = setup(access, {
-      getEntryPoints: () => of({ entry_points: [epSummary('hello')], total: 26, failed_attributes: [] }),
+      getEntryPoints: () => of({ entry_points: [epSummary('hello')], total: 26, failed_attributes: [], skipped_attributes: [] }),
     });
     const input = searchField(fixture)!;
     input.focus();

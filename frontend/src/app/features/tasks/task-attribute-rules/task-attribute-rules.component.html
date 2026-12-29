@@ -1,0 +1,106 @@
+<!--
+  SPDX-FileCopyrightText: 2026 Wavelens GmbH <info@wavelens.io>
+
+  SPDX-License-Identifier: AGPL-3.0-only
+-->
+
+<gr-page-layout width="settings" [breadcrumb]="breadcrumb()" title="Skip Rules">
+  <app-task-settings-navigation slot="settings-navigation" [projectUrlName]="projectName" [taskUrlName]="taskName" />
+  <gr-label-help slot="after-title" doc="concepts/evaluations-and-builds/#skipped-attributes" title="Skipped attributes in pull requests" />
+  <app-settings-access-state-badge slot="after-title" [access]="access()" kind="task" permission="editTask" showReadOnlyNote />
+  <gr-load-state
+    [loading]="loading()"
+    [error]="loadError()"
+    [empty]="attributes().length === 0"
+    loadingMessage="Loading skip rules..."
+    errorTitle="Failed to load skip rules"
+    emptyIcon="rule"
+    emptyTitle="No learned attributes"
+    emptyMessage="Attributes show up here after a build of the pull request and a later build of the target branch. There's a list of attributes that pull requests can skip on the General settings page."
+    (retry)="loadAttributes()"
+  >
+    <gr-row-list>
+      @for (attribute of attributes(); track attribute.id) {
+        @let open = openPathTableAttributeIds().has(attribute.id);
+        <div class="attribute-card">
+          <div class="attribute-header">
+            <button type="button" class="attribute-toggle" [attr.aria-expanded]="open" (click)="togglePathTable(attribute.id)">
+              <gr-icon name="expand_more" size="sm" class="attribute-chevron" [class.collapsed]="!open" />
+              <span class="mono attribute-name">{{ attribute.attribute }}</span>
+            </button>
+            <button *appWritable="access()" grButton label="New Path Rule" icon="add" severity="secondary" size="small"
+              (click)="openNewRuleDialog(attribute)"></button>
+          </div>
+          <div class="attribute-meta text-secondary">
+            @if (hasSeveralBranches()) {
+              <gr-badge>{{ attribute.branch }}</gr-badge>
+            }
+            @if (attribute.latest_is_failure) {
+              <gr-badge severity="danger">Failing</gr-badge>
+            }
+            @if (attribute.skippable_target_failures) {
+              <gr-badge severity="warning" grTooltip="Builds that failed on the target branch. A pull request with the same changed files could have skipped them.">{{ plural(attribute.skippable_target_failures, 'missed failure') }}</gr-badge>
+            }
+            @if (attribute.retry_passed_count) {
+              <gr-badge severity="warning" grTooltip="A build that failed on the first attempt and succeeded on the second.">{{ plural(attribute.retry_passed_count, 'flaky build') }}</gr-badge>
+            }
+            <span>{{ plural(attribute.paths.length, 'path') }}</span>
+            <span>Last build counted: {{ attribute.gradient_last_counted_at | relativeTime }}</span>
+          </div>
+          @if (open) {
+            <gr-table>
+              <thead>
+                <tr>
+                  <th>Path</th>
+                  <th>Successful Builds <gr-label-help title="Successful builds" explanationText="The number of successful builds since the last failure and the number needed before a pull request can skip that attribute." /></th>
+                  <th class="num">Failures</th>
+                  <th>Rule</th>
+                </tr>
+              </thead>
+              <tbody>
+                @for (path of shownPaths(attribute); track path.path) {
+                  <tr>
+                    <td class="mono path-name">{{ path.path }}</td>
+                    <td>
+                      {{ pathBuildProgressText(path) }}
+                      @if (path.skip_build_now) {
+                        <gr-badge severity="success">Can skip</gr-badge>
+                      }
+                    </td>
+                    <td class="num">{{ path.path_build_break_count }}</td>
+                    <td class="rule-cell">
+                      <gr-select [ariaLabel]="'Rule for ' + path.path" [options]="ruleOptions" [(ngModel)]="path.rule"
+                        [disabled]="saving() || !access().canEdit" (ngModelChange)="savePathRule(attribute, path.path, $event)" />
+                    </td>
+                  </tr>
+                }
+              </tbody>
+            </gr-table>
+            <gr-load-more [shown]="shownPaths(attribute).length" [total]="attribute.paths.length" (more)="showMorePaths(attribute)" />
+          }
+        </div>
+      }
+    </gr-row-list>
+  </gr-load-state>
+</gr-page-layout>
+
+<gr-dialog
+  header="New Path Rule"
+  [visible]="newRuleAttribute() !== null"
+  [error]="dialogError()"
+  [busy]="saving()"
+  width="520px"
+  (hide)="newRuleAttribute.set(null)"
+>
+  <gr-form-field label="Path" for="attribute-rule-path" required hint="Folder or file specified as a relative path from the repository root. Rules also apply to everything under a folder. Rules with a deeper path take precedence."
+    [invalid]="submitAttempted() && !!newPathError" [error]="newPathError ?? ''">
+    <input grInput id="attribute-rule-path" [(ngModel)]="newRule.path" placeholder="nixos/modules" (keyup.enter)="saveNewRule()" />
+  </gr-form-field>
+  <gr-form-field label="Rule" for="attribute-rule">
+    <gr-select inputId="attribute-rule" [(ngModel)]="newRule.rule" [options]="ruleOptions" />
+  </gr-form-field>
+  <div grDialogFooter>
+    <button grButton label="Cancel" severity="secondary" (click)="newRuleAttribute.set(null)" [disabled]="saving()"></button>
+    <button grButton label="Create" icon="check" (click)="saveNewRule()" [loading]="saving()" [disabled]="saving()"></button>
+  </div>
+</gr-dialog>

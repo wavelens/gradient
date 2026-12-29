@@ -24,7 +24,7 @@ use chrono::Utc;
 pub use gradient_api_types::{CreateTriggerRequest, FireOutcome, TriggerOut, UpdateTriggerRequest};
 use gradient_ci::actions::{encrypt_secret_with_file, new_webhook_secret};
 use gradient_ci::trigger::InputUpdateOutcome;
-use gradient_ci::{ApplyInput, ApplyOutcome, apply_trigger};
+use gradient_ci::{ApplyInput, ApplyOutcome, PullRequestContext, apply_trigger};
 use gradient_core::ServerState;
 use gradient_db::DbContext;
 use gradient_db::default_task_triggers::{
@@ -651,7 +651,7 @@ pub(super) async fn apply_now(
         manual: true,
         honors_skip_marker: false,
         code_trust: gradient_ci::EvaluationCodeTrust::CodeWithProjectCredentials,
-        is_from_fork_pull_request: false,
+        pull_request: PullRequestContext::default(),
         repository_override: None,
         wildcard_override: request.wildcard_override,
         source_comment: None,
