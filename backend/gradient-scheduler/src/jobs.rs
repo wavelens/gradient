@@ -49,8 +49,9 @@ use gradient_pool::score::weights::{
     NO_WAIT_DOWNSTREAM_BUILD_SECONDS, REFERENCE_CORES, WAITING_BUILD_DELAY_LIMIT_SECS,
 };
 use gradient_pool::score::{
-    BuildEstimate, ChainRank, CoreChoice, InstanceContext, JobContext, RamFit, RamNeed,
-    ScoreBreakdown, ScoredBuild, ScoredJob, ScoringPolicy, WorkerContext, WorkerMetricsView,
+    BuildEstimate, ChainRank, CoreChoice, CoreCountReason, InstanceContext, JobContext, RamFit,
+    RamNeed, ScoreBreakdown, ScoredBuild, ScoredJob, ScoringPolicy, WorkerContext,
+    WorkerMetricsView,
 };
 use gradient_pool::{ProjectAccess, WorkerCaps, WorkerJob};
 
@@ -871,6 +872,17 @@ fn job_score_minus_wait_until_free(sc: &ScoredCandidate, time_until_free: Option
     let wait_secs =
         time_until_free.unwrap_or_default().as_secs_f64() + sc.comparison_start_delay_secs();
     sc.total - wait_secs * ESTIMATED_TIME_POINTS_PER_SEC
+}
+
+fn worker_compare_value(sc: &ScoredCandidate, time_until_free: Option<Duration>) -> (f64, bool) {
+    let can_use_all_cores_with_free_ram = sc
+        .choice
+        .as_ref()
+        .is_none_or(|choice| choice.reason != CoreCountReason::FitsFreeRam);
+    (
+        job_score_minus_wait_until_free(sc, time_until_free),
+        can_use_all_cores_with_free_ram,
+    )
 }
 
 fn remaining_build_time(expected_end: Instant, now: Instant) -> Duration {
@@ -2538,7 +2550,7 @@ impl JobTracker {
                 if ready_secs < start_delay_secs
                     && build.critical_path_seconds < NO_WAIT_DOWNSTREAM_BUILD_SECONDS);
             let starts_at_once = Cell::new(false);
-            let own_score = job_score_minus_wait_until_free(own, None);
+            let own_score = worker_compare_value(own, None);
             let sooner = higher_scoring_workers
                 .iter()
                 .enumerate()
@@ -2591,7 +2603,7 @@ impl JobTracker {
                         .filter(wins);
                     if score_now
                         .as_ref()
-                        .is_some_and(|sc| job_score_minus_wait_until_free(sc, None) < own_score)
+                        .is_some_and(|sc| worker_compare_value(sc, None) < own_score)
                     {
                         return None;
                     }
@@ -2643,10 +2655,7 @@ impl JobTracker {
                 .map(|(i, sc)| {
                     (
                         i,
-                        job_score_minus_wait_until_free(
-                            &sc,
-                            higher_scoring_workers[i].time_until_free,
-                        ),
+                        worker_compare_value(&sc, higher_scoring_workers[i].time_until_free),
                         sc,
                     )
                 })
@@ -2660,7 +2669,7 @@ impl JobTracker {
                             higher_scoring_workers[*i].time_until_free,
                         )
                 })
-                .max_by(|(_, a, _), (_, b, _)| a.total_cmp(b));
+                .max_by(|(_, (a, _), _), (_, (b, _), _)| a.total_cmp(b));
             let Some((i, _, sc)) = better else {
                 first_available_build_job_id = Some(job_id.clone());
                 break;

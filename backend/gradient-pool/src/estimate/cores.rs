@@ -79,6 +79,10 @@ pub struct CoreChoice {
 /// that can fit after release of the RAM reserved for assigned jobs. Only a worker with no
 /// reservations can shrink the build to the largest step that can fit right now.
 ///
+/// Even a worker whose total RAM is too small for that step can take the build at a lower core
+/// count. The core count must be at least the minimum core count from previous successful builds of
+/// that package and predicted RAM must fit the current conditions.
+///
 /// Builds that match no step in the estimate get RAM proportional to core count. That RAM can pick
 /// the starting point. OOM kills lower the step from there. Upper limits for builds that stay too
 /// large even on all workers the project can use come from the total RAM of the largest worker.
@@ -86,6 +90,7 @@ pub struct CoreChoice {
 pub fn choose_cores(
     worker: &WorkerMetricsView,
     max_cores: Option<u32>,
+    need_with_safety_margin: impl Fn(u32) -> Option<RamNeed>,
     unmeasured_mb: u64,
     largest_usable_worker_ram_mb: Option<u64>,
     need_at: impl Fn(u32) -> RamNeed,
@@ -99,6 +104,7 @@ pub fn choose_cores(
         worker,
         full,
         &full_core_count_reason,
+        need_with_safety_margin,
         unmeasured_mb,
         largest_usable_worker_ram_mb,
         need_at,
@@ -137,20 +143,18 @@ fn choose_cores_for_ram(
     worker: &WorkerMetricsView,
     full: u32,
     full_core_count_reason: &CoreCountReason,
+    need_with_safety_margin: impl Fn(u32) -> Option<RamNeed>,
     unmeasured_mb: u64,
     largest_usable_worker_ram_mb: Option<u64>,
     need_at: impl Fn(u32) -> RamNeed,
 ) -> CoreChoice {
     let steps = core_steps(full);
     let smallest_step = *steps.last().expect("core_steps is never empty");
-    let core_choice_for_core_count = |cores: u32, reason: CoreCountReason| {
-        let need = need_at(cores);
-        CoreChoice {
-            cores,
-            need,
-            fit: worker.ram_fit(need.reserved_mb(unmeasured_mb)),
-            reason,
-        }
+    let choice_with_need = |cores: u32, need: RamNeed, reason: CoreCountReason| CoreChoice {
+        cores,
+        need,
+        fit: worker.ram_fit(need.reserved_mb(unmeasured_mb)),
+        reason,
     };
     let ceiling_mb = ram_ceiling_mb(worker, largest_usable_worker_ram_mb);
     let target = steps.iter().position(|&cores| {
@@ -162,24 +166,35 @@ fn choose_cores_for_ram(
         } else {
             CoreCountReason::PredictedRamTooHigh
         };
-        let choice = core_choice_for_core_count(steps[target], reason);
+        let choice = choice_with_need(steps[target], need_at(steps[target]), reason);
+        let highest_cores_fitting_free_ram = |need_at: &dyn Fn(u32) -> Option<RamNeed>| {
+            steps[target + 1..]
+                .iter()
+                .map_while(|&cores| Some((cores, need_at(cores)?)))
+                .map(|(cores, need)| choice_with_need(cores, need, CoreCountReason::FitsFreeRam))
+                .find(|c| c.fit == RamFit::Fits)
+        };
         if worker.ram_total_mb > 0 && choice.need.reserved_mb(unmeasured_mb) > worker.ram_total_mb {
-            return CoreChoice {
-                fit: RamFit::WaitsForLargerWorker,
-                reason: CoreCountReason::WaitsForLargerWorker,
-                ..choice
-            };
+            return highest_cores_fitting_free_ram(&need_with_safety_margin).unwrap_or(
+                CoreChoice {
+                    fit: RamFit::WaitsForLargerWorker,
+                    reason: CoreCountReason::WaitsForLargerWorker,
+                    ..choice
+                },
+            );
         }
         if choice.fit != RamFit::DoesNotFit {
             return choice;
         }
-        return steps[target + 1..]
-            .iter()
-            .map(|&cores| core_choice_for_core_count(cores, CoreCountReason::FitsFreeRam))
-            .find(|c| c.fit == RamFit::Fits)
-            .unwrap_or_else(|| {
-                core_choice_for_core_count(smallest_step, CoreCountReason::WaitsForFreeRam)
-            });
+        return highest_cores_fitting_free_ram(&|cores| Some(need_at(cores))).unwrap_or_else(
+            || {
+                choice_with_need(
+                    smallest_step,
+                    need_at(smallest_step),
+                    CoreCountReason::WaitsForFreeRam,
+                )
+            },
+        );
     }
     let estimated = largest_fitting(
         worker,
@@ -279,14 +294,21 @@ mod tests {
 
     #[test]
     fn the_largest_step_that_fits_now_is_chosen() {
-        let choice = choose_cores(&worker(128_000, 119_000, 0), None, 0, None, linear(2_000));
+        let choice = choose_cores(
+            &worker(128_000, 119_000, 0),
+            None,
+            |_| None,
+            0,
+            None,
+            linear(2_000),
+        );
         assert_eq!((choice.cores, choice.fit), (43, RamFit::Fits));
     }
 
     #[test]
     fn a_build_waits_for_ram_instead_of_shrinking_when_no_step_fits_now() {
         let busy = worker(128_000, 1_000, 100_000);
-        let choice = choose_cores(&busy, None, 0, None, linear(1_500));
+        let choice = choose_cores(&busy, None, |_| None, 0, None, linear(1_500));
         assert_eq!(
             (choice.cores, choice.fit),
             (64, RamFit::FitsOnceRamIsReleased)
@@ -297,7 +319,7 @@ mod tests {
     fn largest_step_that_fits_worker_total_ram_waits_for_reserved_ram_instead_of_starting_with_fewer_cores()
      {
         let busy = worker(128_000, 50_000, 70_000);
-        let choice = choose_cores(&busy, None, 0, None, linear(1_000));
+        let choice = choose_cores(&busy, None, |_| None, 0, None, linear(1_000));
         assert_eq!(
             (choice.cores, choice.fit),
             (64, RamFit::FitsOnceRamIsReleased)
@@ -325,6 +347,7 @@ mod tests {
             let choice = choose_cores(
                 &busy,
                 None,
+                |_| None,
                 0,
                 largest_usable_worker_ram_mb,
                 predicted_build_ram_from_four_core_ram_scaled_by_sqrt_core_count(20_400),
@@ -341,6 +364,7 @@ mod tests {
         let choice = choose_cores(
             &worker(32_000, 32_000, 0),
             None,
+            |_| None,
             0,
             Some(64_000),
             linear(800),
@@ -354,29 +378,53 @@ mod tests {
     #[test]
     fn test_worker_with_too_little_free_ram_and_no_released_reservations_shrinks_build_to_largest_fitting_core_step()
      {
-        let choice = choose_cores(&worker(128_000, 50_000, 0), None, 0, None, linear(1_000));
+        let choice = choose_cores(
+            &worker(128_000, 50_000, 0),
+            None,
+            |_| None,
+            0,
+            None,
+            linear(1_000),
+        );
         assert_eq!((choice.cores, choice.fit), (43, RamFit::Fits));
     }
 
     #[test]
     fn a_build_too_large_at_every_step_assumes_ram_proportional_to_cores() {
-        let choice = choose_cores(&worker(60_000, 60_000, 0), None, 0, None, |_| {
-            RamNeed::Predicted(100_000)
-        });
+        let choice = choose_cores(
+            &worker(60_000, 60_000, 0),
+            None,
+            |_| None,
+            0,
+            None,
+            |_| RamNeed::Predicted(100_000),
+        );
         assert_eq!((choice.cores, choice.fit), (29, RamFit::Fits));
         assert_eq!(choice.need, RamNeed::Predicted(45_313));
     }
 
     #[test]
     fn a_build_too_large_even_at_one_proportional_core_does_not_fit() {
-        let choice = choose_cores(&worker(1_000, 1_000, 0), None, 0, None, |_| {
-            RamNeed::Predicted(128_000)
-        });
+        let choice = choose_cores(
+            &worker(1_000, 1_000, 0),
+            None,
+            |_| None,
+            0,
+            None,
+            |_| RamNeed::Predicted(128_000),
+        );
         assert_eq!((choice.cores, choice.fit), (1, RamFit::DoesNotFit));
     }
     #[test]
     fn the_cap_after_an_out_of_memory_kill_bounds_the_steps() {
-        let choice = choose_cores(&worker(128_000, 128_000, 0), Some(29), 0, None, linear(10));
+        let choice = choose_cores(
+            &worker(128_000, 128_000, 0),
+            Some(29),
+            |_| None,
+            0,
+            None,
+            linear(10),
+        );
         assert_eq!(choice.cores, 29);
     }
 
@@ -386,7 +434,14 @@ mod tests {
                       max_cores,
                       largest_usable_worker_ram_mb,
                       need_at: &dyn Fn(u32) -> RamNeed| {
-            let choice = choose_cores(&worker, max_cores, 0, largest_usable_worker_ram_mb, need_at);
+            let choice = choose_cores(
+                &worker,
+                max_cores,
+                |_| None,
+                0,
+                largest_usable_worker_ram_mb,
+                need_at,
+            );
             (choice.cores, choice.fit, choice.reason)
         };
         let idle = || worker(128_000, 128_000, 0);
@@ -459,6 +514,7 @@ mod tests {
             let choice = choose_cores(
                 &eight_core_worker_with_too_little_free_ram_while_idle(),
                 None,
+                |_| None,
                 0,
                 largest_usable_worker_ram_mb,
                 above_the_free_ram_at_every_step,
@@ -477,6 +533,7 @@ mod tests {
             choose_cores(
                 &worker,
                 None,
+                |_| None,
                 0,
                 largest_usable_worker_ram_mb,
                 above_the_free_ram_at_every_step,
@@ -529,6 +586,7 @@ mod tests {
         let choice = choose_cores(
             &eight_core_worker_with_too_little_free_ram_while_idle(),
             None,
+            |_| None,
             0,
             None,
             |_| RamNeed::Predicted(80_000),
@@ -556,15 +614,20 @@ mod tests {
     #[test]
     fn a_worker_without_any_core_count_still_gets_one_core() {
         let unknown = WorkerMetricsView::default();
-        let choice = choose_cores(&unknown, None, 0, None, |_| RamNeed::Negligible);
+        let choice = choose_cores(&unknown, None, |_| None, 0, None, |_| RamNeed::Negligible);
         assert_eq!(choice.cores, 1);
     }
 
     #[test]
     fn test_build_ram_above_largest_worker_caps_ram_requirement_and_fits_at_reduced_core_count() {
-        let choice = choose_cores(&worker(1_000, 800, 0), None, 0, Some(1_000), |_| {
-            RamNeed::Predicted(128_000)
-        });
+        let choice = choose_cores(
+            &worker(1_000, 800, 0),
+            None,
+            |_| None,
+            0,
+            Some(1_000),
+            |_| RamNeed::Predicted(128_000),
+        );
         assert_eq!((choice.cores, choice.fit), (43, RamFit::Fits));
         assert_eq!(choice.need, RamNeed::Predicted(672));
     }
@@ -572,9 +635,14 @@ mod tests {
     #[test]
     fn test_build_too_large_for_all_core_counts_on_smaller_than_largest_usable_worker_gets_no_cap_and_does_not_fit()
      {
-        let choice = choose_cores(&worker(1_000, 1_000, 0), None, 0, Some(2_000), |_| {
-            RamNeed::Predicted(128_000)
-        });
+        let choice = choose_cores(
+            &worker(1_000, 1_000, 0),
+            None,
+            |_| None,
+            0,
+            Some(2_000),
+            |_| RamNeed::Predicted(128_000),
+        );
         assert_eq!(
             (choice.cores, choice.fit),
             (1, RamFit::WaitsForLargerWorker)
@@ -588,12 +656,83 @@ mod tests {
             choose_cores(
                 &worker(128_000, 119_000, 0),
                 None,
+                |_| None,
                 0,
                 Some(128_000),
                 linear(2_000)
             ),
-            choose_cores(&worker(128_000, 119_000, 0), None, 0, None, linear(2_000))
+            choose_cores(
+                &worker(128_000, 119_000, 0),
+                None,
+                |_| None,
+                0,
+                None,
+                linear(2_000)
+            )
         );
+    }
+
+    fn medium_build_measured_with_two_cores(cores: u32) -> RamNeed {
+        RamNeed::Predicted(match cores {
+            0..=2 => 2_280,
+            3 => 2_546,
+            4 => 2_754,
+            5..=6 => 3_076,
+            _ => 3_327,
+        })
+    }
+
+    fn eight_core_worker_with_2903_mb(free_mb: u64) -> WorkerMetricsView {
+        WorkerMetricsView {
+            cpu_count: 8,
+            ..worker(2_903, free_mb, 0)
+        }
+    }
+
+    #[test]
+    fn test_too_small_worker_uses_largest_core_count_that_fits_ram() {
+        for (free_mb, largest_mb, cores, reason) in [
+            (2_486, 11_960, 2, CoreCountReason::FitsFreeRam),
+            (2_800, 11_960, 4, CoreCountReason::FitsFreeRam),
+            (2_486, 2_903, 2, CoreCountReason::FitsFreeRam),
+        ] {
+            let choice = choose_cores(
+                &eight_core_worker_with_2903_mb(free_mb),
+                None,
+                |cores| (cores >= 2).then(|| medium_build_measured_with_two_cores(cores)),
+                0,
+                Some(largest_mb),
+                medium_build_measured_with_two_cores,
+            );
+            assert_eq!(
+                (choice.cores, choice.fit, choice.reason),
+                (cores, RamFit::Fits, reason),
+                "{free_mb} MB free, largest worker {largest_mb} MB"
+            );
+        }
+    }
+
+    #[test]
+    fn measured_build_waits_for_more_memory_worker() {
+        for (fewest_cores, free_mb) in [(Some(8), 2_903), (None, 2_903), (Some(2), 2_200)] {
+            let choice = choose_cores(
+                &eight_core_worker_with_2903_mb(free_mb),
+                None,
+                |cores| {
+                    fewest_cores
+                        .is_some_and(|fewest| cores >= fewest)
+                        .then(|| medium_build_measured_with_two_cores(cores))
+                },
+                0,
+                Some(11_960),
+                medium_build_measured_with_two_cores,
+            );
+            assert_eq!(
+                (choice.cores, choice.fit),
+                (8, RamFit::WaitsForLargerWorker),
+                "built with {fewest_cores:?} cores before, {free_mb} MB free"
+            );
+        }
     }
 
     fn fleet(cpu_time_ms: Option<f64>, build_time_ms: Option<f64>) -> InstanceContext {

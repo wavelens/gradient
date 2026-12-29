@@ -202,12 +202,13 @@ Target step: largest where predicted RAM can fit the larger of worker's `ram_tot
 |---|---|
 | Fits `ram_available_mb` now | The target step |
 | Fits once RAM is released | The target step and the build waits for the worker |
-| Above the worker's `ram_total_mb` | The target step and the build waits for the larger worker |
+| Above the worker's `ram_total_mb` | The build waits for a larger worker. Packages that succeeded in earlier builds can use the largest step that can fit now. The core count of that step is at least the smallest core count among those builds. |
 | Short on a worker without reservations | The largest smaller step that fits now, else 1 core |
 | No target step | RAM proportional to cores picks the step. Kills take the steps down from there |
 | Not even 1 proportional core fits | Largest usable worker takes the build with a RAM cap at total RAM. Smaller workers cannot fit the build |
 
 - `EstimatedTimeRule` can score the build time at the chosen cores.
+- Assign the build to the worker with RAM for all cores if scores tie.
 - The assignment can carry the chosen cores in `BuildSpec.build_cores`. The worker can build with the smaller of that value and its own `max_cores`.
 - `largest_usable_worker_ram_mb` is the total RAM of the largest connected worker that the project can use. Only workers that still accept new jobs and report RAM above 0 count. Only build jobs fetch that value.
 - The next attempt after an out-of-memory kill can get at most `next(c)` cores. Here `c` is the fewest cores among its kills.

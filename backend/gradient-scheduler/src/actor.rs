@@ -3695,6 +3695,7 @@ mod tests {
     use super::*;
     use crate::cases::count_of;
     use crate::test_jobs::{build_job, port};
+    use gradient_pool::estimate::{BuildEstimate, CoreEffect, LogCurve};
     use std::num::NonZeroUsize;
 
     #[test]
@@ -5047,6 +5048,197 @@ mod tests {
                 taken,
                 "{used_ram_mb} MB, end {ends_in_secs:?}"
             );
+        }
+    }
+
+    fn previous_build_estimate(cores: u32, peak_ram_mb: f64) -> BuildEstimate {
+        let growth = LogCurve {
+            at_reference: 0.0,
+            core_effect: CoreEffect::MeasuredRam {
+                fewest_cores: cores,
+                most_cores: cores,
+                most_cores_of_three_builds: 0,
+                exponent_between: 0.0,
+                exponent_above: 0.273,
+            },
+            spread: 0.3,
+        };
+        BuildEstimate {
+            ram: Some(LogCurve {
+                at_reference: (peak_ram_mb / growth.median(cores)).ln(),
+                ..growth
+            }),
+            build_time: Some(LogCurve {
+                at_reference: 20_000_f64.ln(),
+                core_effect: CoreEffect::ParallelShare(0.9),
+                spread: 0.0,
+            }),
+            own_samples: 1,
+            ..BuildEstimate::default()
+        }
+    }
+
+    fn core_with_idle_workers(workers: &[(&str, u32, u64, u64)]) -> SchedulerCore {
+        let mut core = core_with_a_128_gb_worker();
+        core.pool.unregister("w1");
+        for (id, cpu_count, ram_total_mb, ram_free_mb) in workers {
+            core.pool.register(
+                (*id).into(),
+                build_capabilities(),
+                ProjectAccess::AllProjects,
+                port().0,
+            );
+            core.update_capabilities(
+                id,
+                gradient_pool::WorkerProfile {
+                    cpu_count: *cpu_count,
+                    ram_total_mb: *ram_total_mb,
+                    ..sixteen_core_profile()
+                },
+            );
+            set_all_job_limits(&mut core, id);
+            core.pool
+                .update_metrics(id, 0.0, *ram_free_mb, None, None, None);
+            core.pool
+                .update_running_build_usage(id, Some(Vec::new()), Instant::now());
+        }
+        core.rebuild_worker_list();
+        core
+    }
+
+    fn take_builds_for_workers(
+        core: &mut SchedulerCore,
+        workers: &[&str],
+    ) -> Vec<(String, u32, u64)> {
+        let mut taken = Vec::new();
+        loop {
+            let before = taken.len();
+            for worker in workers {
+                let build = fill_one_build_slot(core, worker, &InstanceContext::default());
+                taken.extend(build.map(|build| {
+                    let choice = build
+                        .assignment_record
+                        .choice
+                        .expect("a build has a choice");
+                    (
+                        (*worker).to_owned(),
+                        choice.cores,
+                        build.ram_need.reserved_mb(0),
+                    )
+                }));
+            }
+            if taken.len() == before {
+                return taken;
+            }
+        }
+    }
+
+    const TWO_CORES_12_GB: (&str, u32, u64, u64) = ("builder2", 2, 11_960, 11_500);
+    const EIGHT_CORES_3_GB: (&str, u32, u64, u64) = ("builder3", 8, 2_903, 2_486);
+
+    #[test]
+    fn parallel_builds_use_8_core_worker() {
+        for (measured_cores, peak_ram_mb, expected) in [(2, 1_553.0, vec![2]), (8, 2_200.0, vec![])]
+        {
+            let mut core = core_with_idle_workers(&[TWO_CORES_12_GB, EIGHT_CORES_3_GB]);
+            for _ in 0..8 {
+                pending_build(&mut core, 0, |build| {
+                    build.estimate = previous_build_estimate(measured_cores, peak_ram_mb);
+                });
+            }
+
+            let taken = take_builds_for_workers(&mut core, &["builder2", "builder3"]);
+
+            let on_eight_cores: Vec<u32> = taken
+                .iter()
+                .filter(|(worker, ..)| worker == "builder3")
+                .map(|(_, cores, _)| *cores)
+                .collect();
+            assert_eq!(on_eight_cores, expected, "{taken:?}");
+        }
+    }
+
+    fn three_previous_builds_estimate(cores: u32, peak_ram_mb: f64) -> BuildEstimate {
+        let estimate = previous_build_estimate(cores, peak_ram_mb);
+        BuildEstimate {
+            ram: estimate.ram.map(|curve| LogCurve {
+                core_effect: CoreEffect::MeasuredRam {
+                    fewest_cores: cores,
+                    most_cores: cores,
+                    most_cores_of_three_builds: cores,
+                    exponent_between: 0.0,
+                    exponent_above: 0.273,
+                },
+                spread: 0.05,
+                ..curve
+            }),
+            own_samples: 3,
+            ..estimate
+        }
+    }
+
+    #[test]
+    fn worker_takes_build_with_fewer_cores_only_if_47_percent_more_ram_fits() {
+        for (peak_ram_mb, expected) in [(1_553.0, vec![(2, 2_280)]), (1_900.0, vec![])] {
+            let mut core = core_with_idle_workers(&[TWO_CORES_12_GB, EIGHT_CORES_3_GB]);
+            for _ in 0..12 {
+                pending_build(&mut core, 0, |build| {
+                    build.estimate = three_previous_builds_estimate(2, peak_ram_mb);
+                });
+            }
+
+            let taken = take_builds_for_workers(&mut core, &["builder2", "builder3"]);
+
+            let on_eight_cores: Vec<(u32, u64)> = taken
+                .iter()
+                .filter(|(worker, ..)| worker == "builder3")
+                .map(|(_, cores, ram_mb)| (*cores, *ram_mb))
+                .collect();
+            assert_eq!(on_eight_cores, expected, "{taken:?}");
+        }
+    }
+
+    #[test]
+    fn small_worker_memory_limit_and_larger_idle_worker_first() {
+        let larger = ("larger", 8, 11_960, 11_500);
+        for (order, parallel_share) in [
+            (["larger", "builder3"], 0.9),
+            (["builder3", "larger"], 0.9),
+            (["builder3", "larger"], 0.0),
+        ] {
+            let mut core = core_with_idle_workers(&[larger, EIGHT_CORES_3_GB]);
+            pending_build(&mut core, 0, |build| {
+                build.estimate = previous_build_estimate(2, 1_553.0);
+                build.estimate.build_time = build.estimate.build_time.map(|curve| LogCurve {
+                    core_effect: CoreEffect::ParallelShare(parallel_share),
+                    ..curve
+                });
+            });
+            let taken = take_builds_for_workers(&mut core, &order);
+            assert_eq!(taken.len(), 1);
+            assert_eq!(
+                (taken[0].0.as_str(), taken[0].1),
+                ("larger", 8),
+                "{order:?}, {parallel_share} of the build runs in parallel"
+            );
+        }
+
+        let mut core = core_with_idle_workers(&[larger, EIGHT_CORES_3_GB]);
+        for peak_ram_mb in [
+            600.0, 1_553.0, 700.0, 1_553.0, 500.0, 1_553.0, 900.0, 1_553.0,
+        ] {
+            pending_build(&mut core, 0, |build| {
+                build.estimate = previous_build_estimate(2, peak_ram_mb);
+            });
+        }
+        let taken = take_builds_for_workers(&mut core, &["larger", "builder3"]);
+        for (id, _, _, free_mb) in [larger, EIGHT_CORES_3_GB] {
+            let reserved_mb: u64 = taken
+                .iter()
+                .filter(|(worker, ..)| worker == id)
+                .map(|(.., ram_mb)| ram_mb)
+                .sum();
+            assert!(reserved_mb > 0 && reserved_mb <= free_mb, "{taken:?}");
         }
     }
 

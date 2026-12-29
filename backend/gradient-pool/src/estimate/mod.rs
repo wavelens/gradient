@@ -181,6 +181,22 @@ impl BuildEstimate {
         self.at_least_ram_floor(self.ram.map(|curve| curve.upper(cores)), cores)
     }
 
+    /// RAM reserved on a worker that is too small can keep the margin for packages with only one
+    /// recorded build. A new version can need more RAM than every recorded version.
+    pub fn ram_mb_with_safety_margin(&self, cores: u32) -> Option<u64> {
+        let curve = self.ram?;
+        let CoreEffect::MeasuredRam { fewest_cores, .. } = curve.core_effect else {
+            return None;
+        };
+        let with_margin = LogCurve {
+            spread: curve.spread.max(FEW_SAMPLES_SPREAD),
+            ..curve
+        };
+        (cores >= fewest_cores)
+            .then(|| self.at_least_ram_floor(Some(with_margin.upper(cores)), cores))
+            .flatten()
+    }
+
     pub fn ram_mb_within_measured_cores(&self, cores: u32) -> Option<u64> {
         let predicted = self
             .ram

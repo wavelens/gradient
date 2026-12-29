@@ -77,13 +77,28 @@ impl<'a> JobContext<'a> {
 
     pub fn core_choice(&self, worker: &WorkerMetricsView, unmeasured_mb: u64) -> CoreChoice {
         let Some(build) = self.job.build() else {
-            return choose_cores(worker, None, unmeasured_mb, None, |_| RamNeed::Negligible);
+            return choose_cores(
+                worker,
+                None,
+                |_| None,
+                unmeasured_mb,
+                None,
+                |_| RamNeed::Negligible,
+            );
         };
         let estimate = self.build_estimate();
         let substitution = self.only_copies_outputs();
         choose_cores(
             worker,
             estimate.max_cores,
+            |cores| {
+                let ram_mb = estimate.ram_mb_with_safety_margin(cores)?;
+                Some(RamNeed::of_build(
+                    Some(ram_mb),
+                    substitution,
+                    build.is_fetch(),
+                ))
+            },
             unmeasured_mb,
             self.largest_usable_worker_ram_mb,
             |cores| RamNeed::of_build(estimate.ram_mb(cores), substitution, build.is_fetch()),

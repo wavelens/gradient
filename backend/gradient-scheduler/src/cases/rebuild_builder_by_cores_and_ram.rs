@@ -33,6 +33,12 @@ impl Default for EarlierBuildMeasurements {
 }
 
 async fn seed_build_history_and_queue(earlier: EarlierBuildMeasurements) -> &'static str {
+    seed_build_history_and_queue_with_cores(earlier).await.0
+}
+
+async fn seed_build_history_and_queue_with_cores(
+    earlier: EarlierBuildMeasurements,
+) -> (&'static str, Option<u32>) {
     let mut seed = shape()
         .one(EvaluationId::now_v7(), A, A_OUT)
         .pname("compiler")
@@ -96,8 +102,9 @@ async fn seed_build_history_and_queue(earlier: EarlierBuildMeasurements) -> &'st
 
     let mut chosen = Vec::new();
     for (worker, ..) in builders {
-        if !case.claim_waiting_assignments(worker).await.is_empty() {
-            chosen.push(worker);
+        for taken in case.claim_waiting_assignments(worker).await {
+            let build = taken.job.build_spec();
+            chosen.push((worker, build.and_then(|build| build.build_cores)));
         }
     }
     case.finish().await;
@@ -155,16 +162,20 @@ async fn a_new_version_that_needs_more_ram_than_the_builder_with_more_cores_neve
 }
 
 #[tokio::test]
-async fn a_new_version_that_can_exceed_the_ram_of_the_builder_with_more_cores_never_goes_there() {
+async fn version_above_worker_ram_is_built_with_fewer_cores() {
     for builds_on_two_cores in [1, 3, 10] {
-        let builder = seed_build_history_and_queue(EarlierBuildMeasurements {
+        let builder = seed_build_history_and_queue_with_cores(EarlierBuildMeasurements {
             builds_on_two_cores,
             peak_ram_mb: 1_500,
             ..Default::default()
         })
         .await;
 
-        assert_eq!(builder, "2-cores-12-gib", "{builds_on_two_cores} builds");
+        assert_eq!(
+            builder,
+            ("8-cores-3-gib", Some(6)),
+            "{builds_on_two_cores} builds"
+        );
     }
 }
 
@@ -197,15 +208,15 @@ async fn a_new_version_whose_ram_fitted_the_builder_with_more_cores_before_goes_
 }
 
 #[tokio::test]
-async fn a_new_version_whose_ram_grew_on_the_builder_with_more_cores_never_goes_there_again() {
-    let builder = seed_build_history_and_queue(EarlierBuildMeasurements {
+async fn new_version_with_more_ram_built_on_fewer_cores() {
+    let builder = seed_build_history_and_queue_with_cores(EarlierBuildMeasurements {
         peak_ram_mb: 1_000,
         peak_ram_mb_on_eight_cores: vec![2_600],
         ..Default::default()
     })
     .await;
 
-    assert_eq!(builder, "2-cores-12-gib");
+    assert_eq!(builder, ("8-cores-3-gib", Some(4)));
 }
 
 #[tokio::test]
