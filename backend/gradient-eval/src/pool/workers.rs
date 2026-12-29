@@ -26,7 +26,7 @@ use super::memory::{
     MemoryGuard, REAP_COOLDOWN, REAPER_INTERVAL, count_evaluators_that_fit, pressured, rss_of_pid,
     victim,
 };
-use super::subprocess_admission::EvaluatorStartOrder;
+use super::subprocess_admission::{EvaluatorInUseGuard, EvaluatorStartOrder};
 use super::transport::{EvalWorker, EvalWorkerCrash, SpawnConfig};
 use crate::ipc::FlakeEvalTarget;
 
@@ -57,8 +57,7 @@ pub(super) struct EvalWorkerPool {
     allowed_by_memory: AtomicUsize,
     measured_evaluators: Mutex<Vec<EvaluatorProcessMemory>>,
     memory_wait_warning_logged: AtomicBool,
-    in_use: Arc<AtomicUsize>,
-    start_order: EvaluatorStartOrder,
+    start_order: Arc<EvaluatorStartOrder>,
     new_evaluator_folder: Option<Mutex<Weak<PendingDerivationFolder>>>,
 }
 
@@ -76,8 +75,7 @@ impl EvalWorkerPool {
             allowed_by_memory: AtomicUsize::new(usize::MAX),
             measured_evaluators: Mutex::default(),
             memory_wait_warning_logged: AtomicBool::new(false),
-            in_use: Arc::new(AtomicUsize::new(0)),
-            start_order: EvaluatorStartOrder::default(),
+            start_order: Arc::default(),
             new_evaluator_folder: drv_in_ram.then(Mutex::default),
         }
     }
@@ -138,7 +136,7 @@ impl EvalWorkerPool {
     }
 
     pub(super) fn in_use_count(&self) -> usize {
-        self.in_use.load(Ordering::SeqCst)
+        self.start_order.in_use_count()
     }
 
     pub(super) async fn acquire_with_retries(
@@ -239,11 +237,12 @@ impl EvalWorkerPool {
         let waiting = self.start_order.wait_for_start(thunks);
         loop {
             let allowed = self.allowed_by_memory.load(Ordering::Relaxed);
-            if !waiting.must_let_other_start()
-                && let Some(in_use) = EvaluatorInUseGuard::claim(&self.in_use, allowed)
-            {
-                waiting.mark_evaluator_started();
+            if let Some(in_use) = waiting.try_start_evaluator(allowed) {
                 return in_use;
+            }
+            if self.in_use_count() < allowed {
+                tokio::time::sleep(PRESSURE_BACKOFF).await;
+                continue;
             }
             if !lock(&self.measured_evaluators).is_empty()
                 && !self
@@ -364,25 +363,6 @@ pub(super) struct PooledEvalWorker {
     shutting_down: Arc<AtomicBool>,
     _in_use: EvaluatorInUseGuard,
     _permit: OwnedSemaphorePermit,
-}
-
-struct EvaluatorInUseGuard(Arc<AtomicUsize>);
-
-impl EvaluatorInUseGuard {
-    fn claim(in_use: &Arc<AtomicUsize>, allowed: usize) -> Option<Self> {
-        in_use
-            .try_update(Ordering::SeqCst, Ordering::SeqCst, |count| {
-                (count < allowed).then_some(count + 1)
-            })
-            .ok()
-            .map(|_| Self(Arc::clone(in_use)))
-    }
-}
-
-impl Drop for EvaluatorInUseGuard {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::SeqCst);
-    }
 }
 
 impl PooledEvalWorker {
@@ -1054,39 +1034,122 @@ pub(super) mod tests {
                 .await
                 .expect("a waiter goes on once no evaluator is in use")
                 .expect("waiter panicked");
-            assert_eq!(pool.in_use.load(Ordering::SeqCst), 1);
+            assert_eq!(pool.in_use_count(), 1);
             drop(in_use);
         }
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn evaluations_take_turns_with_one_evaluator_slot() {
-        let pool = pool(2);
-        pool.set_allowed_by_memory(1);
+    async fn run_two_evaluation_calls(allowed: usize, call_seconds: [u64; 2]) -> Vec<(u64, usize)> {
+        let pool = pool(16);
+        pool.set_allowed_by_memory(allowed);
+        let begin = tokio::time::Instant::now();
         let starts = Mutex::new(Vec::new());
-        let evaluation = |name: char| {
-            let (pool, starts) = (&pool, &starts);
+        let thunks: [Arc<LiveThunks>; 2] = Default::default();
+        let calls = (0..=allowed).flat_map(|_| [0, 1]).map(|evaluation| {
+            let (pool, starts, thunks) = (&pool, &starts, &thunks[evaluation]);
             async move {
-                let thunks = Arc::default();
                 loop {
-                    let _in_use = pool.wait_for_start(&thunks).await;
-                    lock(starts).push(name);
-                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    let _in_use = pool.wait_for_start(thunks).await;
+                    lock(starts).push((begin.elapsed().as_secs(), evaluation));
+                    tokio::time::sleep(Duration::from_secs(call_seconds[evaluation])).await;
                 }
             }
-        };
+        });
+        let _ =
+            tokio::time::timeout(Duration::from_secs(300), futures::future::join_all(calls)).await;
+        starts.into_inner().unwrap()
+    }
 
-        let both = async { tokio::join!(evaluation('a'), evaluation('b')) };
-        tokio::time::timeout(Duration::from_secs(100), both)
+    fn longest_without_evaluator_seconds(
+        starts: &[(u64, usize)],
+        evaluation: usize,
+        seconds: u64,
+    ) -> u64 {
+        let mut free_from = 0;
+        let mut longest = 0;
+        for (start, _) in starts.iter().filter(|start| start.1 == evaluation) {
+            longest = longest.max(start.saturating_sub(free_from));
+            free_from = free_from.max(start + seconds);
+        }
+        longest.max(300_u64.saturating_sub(free_from))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn both_evaluations_always_have_an_evaluator_with_two_or_three_slots() {
+        for allowed in [2, 3] {
+            for call_seconds in [[30, 2], [12, 2], [2, 2]] {
+                let starts = run_two_evaluation_calls(allowed, call_seconds).await;
+                for evaluation in [0, 1] {
+                    let seconds = call_seconds[evaluation];
+                    let gap = longest_without_evaluator_seconds(&starts, evaluation, seconds);
+                    assert!(gap <= 1, "{allowed} {call_seconds:?}: {gap} s, {starts:?}");
+                }
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn evaluations_take_turns_of_several_calls_with_one_slot() {
+        for call_seconds in [[30, 2], [12, 12], [1, 1]] {
+            let starts = run_two_evaluation_calls(1, call_seconds).await;
+            for evaluation in [0, 1] {
+                let longest_turn_of_other = 11 + 2 * call_seconds[1 - evaluation];
+                let gap = longest_without_evaluator_seconds(
+                    &starts,
+                    evaluation,
+                    call_seconds[evaluation],
+                );
+                assert!(gap <= longest_turn_of_other, "{gap} s, {starts:?}");
+            }
+            let turns: Vec<_> = starts.chunk_by(|a, b| a.1 == b.1).collect();
+            assert!(
+                turns[..turns.len() - 1].iter().all(|turn| turn.len() > 1),
+                "{starts:?}"
+            );
+            let busy: u64 = starts.iter().map(|start| call_seconds[start.1]).sum();
+            assert!(busy > 285, "{busy} s, {starts:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn waiting_calls_leave_the_other_evaluation_its_loaded_evaluator() {
+        let pool = Arc::new(pool(16));
+        let target = placeholder_repo_eval_target();
+        let (a, b): (Arc<LiveThunks>, Arc<LiveThunks>) = Default::default();
+        let mut loaded = fake_worker();
+        loaded.record_loaded_patterns(&target, ["b.*".to_owned()]);
+        let loaded_pid = loaded.spawned_pid();
+        pool.push_for_test(loaded);
+        let running_b = pool.acquire(&b, Some((&target, "b.*"))).await.unwrap();
+        pool.push_for_test(fake_worker());
+        let _running_a = pool.acquire(&a, None).await.unwrap();
+        pool.set_allowed_by_memory(2);
+
+        let mut waiting_a = Vec::new();
+        for _ in 0..8 {
+            let (pool, a) = (Arc::clone(&pool), Arc::clone(&a));
+            waiting_a.push(tokio::spawn(async move {
+                let _worker = pool.acquire(&a, None).await;
+                std::future::pending::<()>().await;
+            }));
+            tokio::time::sleep(Duration::from_millis(17)).await;
+        }
+        let next_b = tokio::spawn({
+            let (pool, target) = (Arc::clone(&pool), target.clone());
+            async move {
+                let worker = pool.acquire(&b, Some((&target, "b.*"))).await?;
+                anyhow::Ok(worker.spawned_pid())
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        drop(running_b);
+
+        let next_b = tokio::time::timeout(Duration::from_secs(5), next_b)
             .await
-            .expect_err("both evaluations go on");
-
-        let starts = starts.into_inner().unwrap();
-        let of_a = starts.iter().filter(|name| **name == 'a').count();
-        let changes = starts.windows(2).filter(|pair| pair[0] != pair[1]).count();
-        assert!(starts.len() > 90, "{starts:?}");
-        assert!((35..=65).contains(&of_a), "{starts:?}");
-        assert!((5..=12).contains(&changes), "{starts:?}");
+            .expect("the freed evaluator goes to its own evaluation")
+            .unwrap();
+        assert_eq!(next_b.expect("acquire"), loaded_pid);
+        waiting_a.iter().for_each(|call| call.abort());
     }
 
     #[tokio::test]
@@ -1594,7 +1657,10 @@ pub(super) mod tests {
             (1, MemoryGuard::MinFreeRam(1), 12),
         ] {
             let pool = eval_pool_without_killer(4, guard);
-            pool.workers.in_use.fetch_add(others, Ordering::SeqCst);
+            let mut running = Vec::new();
+            for _ in 0..others {
+                running.push(pool.workers.wait_for_start(&Arc::default()).await);
+            }
             for _ in 0..20 {
                 pool.workers
                     .push_for_test(worker_killed_by_memory_guard("hydraJobs.a"));
@@ -1625,7 +1691,10 @@ pub(super) mod tests {
             (1, MemoryGuard::MinFreeRam(1), 9, 0),
         ] {
             let pool = eval_pool_without_killer(4, guard);
-            pool.workers.in_use.fetch_add(others, Ordering::SeqCst);
+            let mut running = Vec::new();
+            for _ in 0..others {
+                running.push(pool.workers.wait_for_start(&Arc::default()).await);
+            }
             for _ in 0..kills {
                 pool.workers
                     .push_for_test(worker_killed_by_memory_guard("hydraJobs.a"));

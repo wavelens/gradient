@@ -12,7 +12,7 @@ use tokio::time::Instant;
 use super::live_thunks::LiveThunks;
 use super::lock;
 
-const MEMORY_WAIT_PRIORITY_AGE: Duration = Duration::from_secs(10);
+const SINGLE_EVALUATOR_HOLD_SECONDS: u64 = 10;
 
 #[derive(Debug, Default)]
 pub(super) struct EvaluatorStartOrder(Mutex<Vec<EvaluationEntry>>);
@@ -21,20 +21,33 @@ pub(super) struct EvaluatorStartOrder(Mutex<Vec<EvaluationEntry>>);
 struct EvaluationEntry {
     evaluation: Weak<LiveThunks>,
     waiting_calls: usize,
-    last_start: Instant,
+    active_evaluators: usize,
+    last_used_at: Instant,
+    first_call_end_time: Option<Instant>,
 }
 
 impl EvaluationEntry {
     fn is_for(&self, evaluation: &Arc<LiveThunks>) -> bool {
         std::ptr::eq(self.evaluation.as_ptr(), Arc::as_ptr(evaluation))
     }
+
+    fn is_turn_open(&self) -> bool {
+        self.first_call_end_time
+            .is_some_and(|end| end.elapsed() < Duration::from_secs(SINGLE_EVALUATOR_HOLD_SECONDS))
+    }
+
+    fn evaluator_start_key(&self) -> (usize, Option<(bool, Instant)>) {
+        let without_evaluator =
+            (self.active_evaluators == 0).then(|| (!self.is_turn_open(), self.last_used_at));
+        (self.active_evaluators, without_evaluator)
+    }
 }
 
 impl EvaluatorStartOrder {
-    pub(super) fn wait_for_start<'a>(
-        &'a self,
-        evaluation: &'a Arc<LiveThunks>,
-    ) -> WaitForStartGuard<'a> {
+    pub(super) fn wait_for_start(
+        self: &Arc<Self>,
+        evaluation: &Arc<LiveThunks>,
+    ) -> WaitForStartGuard {
         let mut entries = lock(&self.0);
         entries.retain(|entry| entry.evaluation.strong_count() > 0);
         match entries.iter_mut().find(|entry| entry.is_for(evaluation)) {
@@ -42,52 +55,89 @@ impl EvaluatorStartOrder {
             None => entries.push(EvaluationEntry {
                 evaluation: Arc::downgrade(evaluation),
                 waiting_calls: 1,
-                last_start: Instant::now(),
+                active_evaluators: 0,
+                last_used_at: Instant::now(),
+                first_call_end_time: None,
             }),
         }
         WaitForStartGuard {
-            order: self,
-            evaluation,
+            order: Arc::clone(self),
+            evaluation: Arc::clone(evaluation),
         }
     }
-}
 
-pub(super) struct WaitForStartGuard<'a> {
-    order: &'a EvaluatorStartOrder,
-    evaluation: &'a Arc<LiveThunks>,
-}
-
-impl WaitForStartGuard<'_> {
-    pub(super) fn must_let_other_start(&self) -> bool {
-        let entries = lock(&self.order.0);
-        entries
+    pub(super) fn in_use_count(&self) -> usize {
+        lock(&self.0)
             .iter()
-            .find(|entry| entry.is_for(self.evaluation))
-            .is_some_and(|own| {
-                entries.iter().any(|other| {
-                    other.waiting_calls > 0
-                        && other.last_start < own.last_start
-                        && other.last_start.elapsed() >= MEMORY_WAIT_PRIORITY_AGE
-                })
-            })
+            .map(|entry| entry.active_evaluators)
+            .sum()
     }
 
-    pub(super) fn mark_evaluator_started(&self) {
-        self.change_own_entry(|entry| entry.last_start = Instant::now());
-    }
-
-    fn change_own_entry(&self, change: impl FnOnce(&mut EvaluationEntry)) {
-        if let Some(entry) = lock(&self.order.0)
+    fn change_entry(
+        &self,
+        evaluation: &Arc<LiveThunks>,
+        change: impl FnOnce(&mut EvaluationEntry),
+    ) {
+        if let Some(entry) = lock(&self.0)
             .iter_mut()
-            .find(|entry| entry.is_for(self.evaluation))
+            .find(|entry| entry.is_for(evaluation))
         {
             change(entry);
         }
     }
 }
 
-impl Drop for WaitForStartGuard<'_> {
+pub(super) struct WaitForStartGuard {
+    order: Arc<EvaluatorStartOrder>,
+    evaluation: Arc<LiveThunks>,
+}
+
+impl WaitForStartGuard {
+    pub(super) fn try_start_evaluator(&self, allowed: usize) -> Option<EvaluatorInUseGuard> {
+        let mut entries = lock(&self.order.0);
+        let in_use: usize = entries.iter().map(|entry| entry.active_evaluators).sum();
+        let own = entries
+            .iter()
+            .position(|entry| entry.is_for(&self.evaluation))?;
+        let own_key = entries[own].evaluator_start_key();
+        let other_goes_first = entries
+            .iter()
+            .any(|other| other.waiting_calls > 0 && other.evaluator_start_key() < own_key);
+        if in_use >= allowed || other_goes_first {
+            return None;
+        }
+
+        let own = &mut entries[own];
+        if own.active_evaluators == 0 && !own.is_turn_open() {
+            own.first_call_end_time = None;
+        }
+        own.active_evaluators += 1;
+        Some(EvaluatorInUseGuard {
+            order: Arc::clone(&self.order),
+            evaluation: Arc::clone(&self.evaluation),
+        })
+    }
+}
+
+impl Drop for WaitForStartGuard {
     fn drop(&mut self) {
-        self.change_own_entry(|entry| entry.waiting_calls -= 1);
+        self.order
+            .change_entry(&self.evaluation, |entry| entry.waiting_calls -= 1);
+    }
+}
+
+pub(super) struct EvaluatorInUseGuard {
+    order: Arc<EvaluatorStartOrder>,
+    evaluation: Arc<LiveThunks>,
+}
+
+impl Drop for EvaluatorInUseGuard {
+    fn drop(&mut self) {
+        self.order.change_entry(&self.evaluation, |entry| {
+            let now = Instant::now();
+            entry.active_evaluators -= 1;
+            entry.last_used_at = now;
+            entry.first_call_end_time.get_or_insert(now);
+        });
     }
 }
