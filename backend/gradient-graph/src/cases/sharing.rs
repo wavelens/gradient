@@ -516,6 +516,23 @@ async fn assert_new_eval_has_four_build_jobs(case: &Case, newer: EvaluationId) {
 }
 
 #[tokio::test]
+async fn newer_evaluation_records_dependency_below_known_build() {
+    let (older, newer) = (EvaluationId::now_v7(), EvaluationId::now_v7());
+    let case = Case::start(evaluation_seed_graph(older, newer)).await;
+    assert!(case.sb(D).await.wanted, "before 1: sb(D).wanted");
+
+    let mut batch = walk_of_a(&[B]);
+    batch.push(with_output(drv(B, &[C]), B_OUT));
+    case.walk(case.tasked(newer, batch).await).await;
+    case.upstream_probed(&[A, B, C]).await;
+
+    assert!(case.sb(B).await.wanted, "after 1: sb(B).wanted");
+    assert_new_eval_has_four_build_jobs(&case, newer).await;
+    case.zero_drift("step 1").await;
+    case.finish().await;
+}
+
+#[tokio::test]
 async fn late_cache_probe_creates_child_build_job() {
     let (older, newer) = (EvaluationId::now_v7(), EvaluationId::now_v7());
     let case = Case::start(evaluation_seed_graph(older, newer)).await;

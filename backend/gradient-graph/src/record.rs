@@ -111,6 +111,7 @@ INSERT INTO build_job (id, evaluation, derivation, derivation_build, score, scor
 SELECT j.id, $4, j.derivation, j.derivation_build, 0, '{}', false, $5
 FROM unnest($1::uuid[], $2::uuid[], $3::uuid[]) AS j(id, derivation, derivation_build)
 ON CONFLICT (evaluation, derivation) DO NOTHING
+RETURNING derivation
 "#,
         params = [NewUuids(64), DerivationIds(64), SharedBuildIds(64), EvaluationId, Now];
 
@@ -874,7 +875,7 @@ impl BatchWriter<'_> {
         &self,
         ids: &HashMap<String, DerivationId>,
         stored: &HashSet<DerivationId>,
-    ) -> Result<()> {
+    ) -> Result<Vec<DerivationId>> {
         let now = gradient_types::now();
         let all_ids: Vec<DerivationId> = ids
             .values()
@@ -883,7 +884,7 @@ impl BatchWriter<'_> {
             .into_iter()
             .collect();
         if all_ids.is_empty() {
-            return Ok(());
+            return Ok(Vec::new());
         }
 
         let mut build_ids: Vec<uuid::Uuid> = Vec::with_capacity(all_ids.len());
@@ -939,16 +940,23 @@ impl BatchWriter<'_> {
             }
         }
 
+        let mut inserted_derivations = Vec::new();
         if !job_ids.is_empty() {
-            db.execute_raw(BUILD_JOB_INSERT.bind([
-                job_ids.into(),
-                job_derivations.into(),
-                job_shared_builds.into(),
-                self.evaluation_id.into_inner().into(),
-                Value::ChronoDateTime(Some(now)),
-            ]))
-            .await
-            .context("upsert build_job rows")?;
+            let rows = db
+                .query_all_raw(BUILD_JOB_INSERT.bind([
+                    job_ids.into(),
+                    job_derivations.into(),
+                    job_shared_builds.into(),
+                    self.evaluation_id.into_inner().into(),
+                    Value::ChronoDateTime(Some(now)),
+                ]))
+                .await
+                .context("upsert build_job rows")?;
+            for row in &rows {
+                inserted_derivations.push(DerivationId::new(
+                    row.try_get::<uuid::Uuid>("", "derivation")?,
+                ));
+            }
         }
 
         if !stored.is_empty() {
@@ -960,7 +968,7 @@ impl BatchWriter<'_> {
             gradient_db::status::emit_transition_effects(self.ctx, &changes).await?;
         }
 
-        Ok(())
+        Ok(inserted_derivations)
     }
 
     /// One lock is covering the union of both sets to avoid an ABBA cycle with a retire.
@@ -970,18 +978,10 @@ impl BatchWriter<'_> {
     async fn advance_can_start(
         &self,
         stored: &HashSet<DerivationId>,
-        resolved: &Resolved,
-        newly_walked: &HashSet<String>,
-        grew: &[DerivationId],
-        adopted: &[DerivationId],
+        mut to_seed: Vec<DerivationId>,
+        inserted_derivations: &[DerivationId],
         entry_points: &[DerivationId],
     ) -> Result<Vec<DerivationId>> {
-        let mut to_seed: Vec<DerivationId> = newly_walked
-            .iter()
-            .filter_map(|h| resolved.by_hash.get(h).copied())
-            .collect();
-        to_seed.extend_from_slice(grew);
-        to_seed.extend_from_slice(adopted);
         to_seed.sort_unstable();
         to_seed.dedup();
 
@@ -990,7 +990,9 @@ impl BatchWriter<'_> {
         locked.sort_unstable();
         locked.dedup();
         if locked.is_empty() {
-            return self.move_batch_need(&to_seed, entry_points).await;
+            return self
+                .move_batch_need(&to_seed, inserted_derivations, entry_points)
+                .await;
         }
 
         let txn = self.txn()?;
@@ -1019,7 +1021,8 @@ impl BatchWriter<'_> {
         );
         let net = gradient_db::status::collapse_transitions(changes);
         gradient_db::status::emit_transition_effects(self.ctx, &net).await?;
-        self.move_batch_need(&to_seed, entry_points).await
+        self.move_batch_need(&to_seed, inserted_derivations, entry_points)
+            .await
     }
 
     #[tracing::instrument(level = "debug", skip_all)]
@@ -1076,6 +1079,7 @@ impl BatchWriter<'_> {
     async fn move_batch_need(
         &self,
         builders: &[DerivationId],
+        inserted_derivations: &[DerivationId],
         entry_points: &[DerivationId],
     ) -> Result<Vec<DerivationId>> {
         let db = self.db();
@@ -1084,9 +1088,10 @@ impl BatchWriter<'_> {
         roots.sort_unstable();
         roots.dedup();
 
-        let settled = gradient_db::graph::can_start::gain_and_settle_need(db, &roots)
-            .await
-            .context("settle what this batch needs built")?;
+        let settled =
+            gradient_db::graph::can_start::gain_and_settle_need(db, &roots, inserted_derivations)
+                .await
+                .context("settle what this batch needs built")?;
         gradient_db::status::emit_transition_effects(self.ctx, &settled.changes).await?;
 
         Ok(settled.moved.gained)
@@ -1561,7 +1566,7 @@ pub(crate) async fn apply_batch(ctx: &DbContext, batch: &RecordBatch) -> Result<
             .await?;
         writer.persist_input_sources(&derivations, ids).await?;
         let stored = writer.stored_derivations(&derivations, ids).await?;
-        writer.resolve_shared_builds(ids, &stored).await?;
+        let inserted_derivations = writer.resolve_shared_builds(ids, &stored).await?;
         writer.add_system_features(&derivations, ids).await?;
         let adopted = writer.adopt_references(&resolved, &newly_walked).await?;
         ctx.request_signature_sweep_to_check_parent_build_derivations(
@@ -1572,20 +1577,20 @@ pub(crate) async fn apply_batch(ctx: &DbContext, batch: &RecordBatch) -> Result<
             None => (Vec::new(), 0),
         };
         let stale_miss_builds = writer.forget_earlier_misses(ids).await?;
-        let entered: Vec<DerivationId> = newly_walked
+        let mut to_seed: Vec<DerivationId> = newly_walked
             .iter()
             .filter_map(|h| resolved.by_hash.get(h).copied())
-            .chain(stale_miss_builds)
             .collect();
+        let entered: Vec<DerivationId> = to_seed.iter().copied().chain(stale_miss_builds).collect();
+        to_seed.extend_from_slice(&grew);
+        to_seed.extend_from_slice(&adopted);
         let marked = writer.mark_missed_without_cache(&entered).await?;
         let gained = apply_probed_builds(ctx, &marked, marked.clone()).await?;
         report.to_probe = writer
             .advance_can_start(
                 &stored,
-                &resolved,
-                &newly_walked,
-                &grew,
-                &adopted,
+                to_seed,
+                &inserted_derivations,
                 &report.entry_points,
             )
             .await?;

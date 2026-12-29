@@ -656,6 +656,7 @@ async fn settle_lost<C: ConnectionTrait>(
 pub(crate) async fn settle_batch_need<C>(
     db: &C,
     roots: &[DerivationId],
+    inserted_derivations: &[DerivationId],
     moved: &NeedMoved,
 ) -> Result<Vec<TransitionChange>, DbErr>
 where
@@ -665,6 +666,7 @@ where
 {
     let mut changes = thaw_wanted(db, &moved.gained).await?;
     let mut below = roots.to_vec();
+    below.extend_from_slice(inserted_derivations);
     below.extend_from_slice(&moved.gained);
     below.sort_unstable();
     below.dedup();
@@ -733,14 +735,18 @@ pub async fn settle_need_with_open_dependency(
     Ok(SettledNeed { moved, changes })
 }
 
-pub async fn gain_and_settle_need<C>(db: &C, roots: &[DerivationId]) -> Result<SettledNeed, DbErr>
+pub async fn gain_and_settle_need<C>(
+    db: &C,
+    roots: &[DerivationId],
+    inserted_derivations: &[DerivationId],
+) -> Result<SettledNeed, DbErr>
 where
     C: ConnectionTrait
         + TransactionTrait<Transaction = DatabaseTransaction>
         + crate::HasOpenTransaction,
 {
     let moved = gain_need(db, roots).await?;
-    let changes = settle_batch_need(db, roots, &moved).await?;
+    let changes = settle_batch_need(db, roots, inserted_derivations, &moved).await?;
 
     Ok(SettledNeed { moved, changes })
 }
@@ -962,6 +968,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_batch_move_names_below_its_roots_and_below_what_gained() {
+        let inserted = DerivationId::now_v7();
         let root = DerivationId::now_v7();
         let on = DerivationId::now_v7();
         let off = DerivationId::now_v7();
@@ -980,7 +987,9 @@ mod tests {
             .append_query_results([empty, vec![transition_row(off, 0, 10)]])
             .into_connection();
 
-        let settled = gain_and_settle_need(&db, &[root]).await.unwrap();
+        let settled = gain_and_settle_need(&db, &[root], &[inserted])
+            .await
+            .unwrap();
 
         assert_eq!(settled.moved.gained, vec![on]);
         assert_eq!(settled.moved.lost, vec![off]);
@@ -991,12 +1000,13 @@ mod tests {
             .find(|s| s.sql.contains("INSERT INTO build_job"))
             .expect("the batch names what it reaches")
             .clone();
-        let mut below: Vec<uuid::Uuid> = vec![root.into_inner(), on.into_inner()];
+        let mut below: Vec<uuid::Uuid> =
+            vec![root.into_inner(), inserted.into_inner(), on.into_inner()];
         below.sort_unstable();
         assert_eq!(
             adopt.values.map(|v| v.0),
             Some(vec![Value::from(below)]),
-            "the roots and the gained shared build seed the naming walk together"
+            "the roots, the builds the batch named and the gained shared build seed the naming walk together"
         );
     }
 
