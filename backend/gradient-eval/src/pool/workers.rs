@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tracing::{debug, trace, warn};
 
+use super::available_resources::AvailableMemoryReader;
 use super::derivation_folder::{PendingDerivationFolder, new_folder_directories};
 use super::live_thunks::LiveThunks;
 use super::lock;
@@ -440,14 +441,11 @@ pub(super) async fn stop_idle_evaluators(pool: Weak<EvalWorkerPool>) {
 
 /// A cooldown between reaps, keeping a host under pressure out of a restart storm.
 pub(super) async fn reap_loop(pool: Weak<EvalWorkerPool>, guard: MemoryGuard) {
-    use sysinfo::{MemoryRefreshKind, RefreshKind, System};
     if !guard.is_active() {
         return;
     }
-    let mut sys = match System::new_with_specifics(
-        RefreshKind::nothing().with_memory(MemoryRefreshKind::nothing().with_ram()),
-    ) {
-        Ok(sys) => sys,
+    let mut memory = match AvailableMemoryReader::new() {
+        Ok(memory) => memory,
         Err(error) => {
             warn!(%error, "Memory guard can't start because host memory reads fail.");
             return;
@@ -463,8 +461,7 @@ pub(super) async fn reap_loop(pool: Weak<EvalWorkerPool>, guard: MemoryGuard) {
             return;
         };
 
-        sys.refresh_memory();
-        let available = sys.available_memory();
+        let available = memory.read_available_bytes();
         let candidates: Vec<(u32, u64)> = pool
             .live_pids()
             .into_iter()

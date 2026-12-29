@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+mod available_resources;
 pub mod dependencies;
 mod derivation_folder;
 pub mod download;
@@ -34,6 +35,7 @@ use self::fan_out::{
 use self::transport::{EvalErrorResponse, Listing, MemoryGuardKillError, SpawnConfig};
 use self::workers::{EvalWorkerPool, PooledEvalWorker};
 
+pub use self::available_resources::{AvailableMemoryReader, own_cgroup_cpu_time_micros};
 pub use self::dependencies::{EvalDependencies, RefuseDependencies};
 pub use self::derivation_folder::{
     FolderGcRootHolder, PendingDerivationFolder, remove_unused_folders,

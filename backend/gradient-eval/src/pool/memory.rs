@@ -7,6 +7,8 @@
 use std::time::Duration;
 use tracing::debug;
 
+use super::available_resources::AvailableMemoryReader;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MemoryGuard {
     None,
@@ -40,11 +42,7 @@ pub fn min_free_ram_guard(min_free_ram_mb: u64) -> MemoryGuard {
 const TOTAL_RAM_FALLBACK_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 
 pub fn total_memory_bytes() -> u64 {
-    use sysinfo::{MemoryRefreshKind, RefreshKind, System};
-    let total = System::new_with_specifics(
-        RefreshKind::nothing().with_memory(MemoryRefreshKind::nothing().with_ram()),
-    )
-    .map_or(0, |sys| sys.total_memory());
+    let total = AvailableMemoryReader::new().map_or(0, |memory| memory.process_memory_limit());
     if total == 0 {
         TOTAL_RAM_FALLBACK_BYTES
     } else {
