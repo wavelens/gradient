@@ -1618,7 +1618,7 @@ async fn need_with_and_without_a_walk(shape: Shape, roots: &[&str], set_up: &str
         .begin()
         .await
         .expect("a transaction opens");
-    gradient_db::graph::can_start::gain_and_settle_need(&txn, &ids, &[])
+    gradient_db::graph::can_start::gain_and_settle_need(&txn, &ids, &[], &[])
         .await
         .expect("the need gain runs");
     let gained = wanted_rows(&txn).await;

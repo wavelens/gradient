@@ -7,8 +7,9 @@
 use gradient_types::DerivationId;
 use sea_orm::{ConnectionTrait, DatabaseTransaction, DbErr, RuntimeErr, Value};
 
-fn lock_shared_builds_sql(with_dependencies: bool) -> String {
-    let (with, filter) = crate::graph::shared_build_guard::advisory_filter("$1", with_dependencies);
+fn lock_shared_builds_sql(with_dependencies_of_param: Option<&str>) -> String {
+    let (with, filter) =
+        crate::graph::shared_build_guard::advisory_filter("$1", with_dependencies_of_param);
     format!(
         "WITH {with} SELECT 1 FROM derivation_build \
          WHERE derivation = ANY($1::uuid[]) AND {filter} \
@@ -17,11 +18,15 @@ fn lock_shared_builds_sql(with_dependencies: bool) -> String {
 }
 
 fn lock_flip_shared_builds_sql() -> String {
-    lock_shared_builds_sql(false)
+    lock_shared_builds_sql(None)
 }
 
 fn lock_seed_shared_builds_sql() -> String {
-    lock_shared_builds_sql(true)
+    lock_shared_builds_sql(Some("$1"))
+}
+
+fn lock_shared_builds_for_batch_sql() -> String {
+    lock_shared_builds_sql(Some("$2"))
 }
 
 fn try_lock_shared_builds_sql() -> String {
@@ -39,6 +44,9 @@ crate::sql_fn! {
 
     LOCK_SEED_SHARED_BUILDS = lock_seed_shared_builds_sql,
         params = [DerivationIds(64)];
+
+    LOCK_SHARED_BUILDS_FOR_BATCH = lock_shared_builds_for_batch_sql,
+        params = [DerivationIds(64), DerivationIds(64)];
 
     TRY_LOCK_SHARED_BUILDS = try_lock_shared_builds_sql,
         params = [DerivationIds(64)];
@@ -130,6 +138,26 @@ pub async fn lock_seed_shared_builds<'txn>(
     Ok(SeedLock(SharedBuildLock {
         txn,
         derivations: derivations.to_vec(),
+    }))
+}
+
+#[tracing::instrument(level = "debug", skip_all)]
+pub async fn lock_shared_builds_for_batch<'txn>(
+    txn: &'txn DatabaseTransaction,
+    seeded: &[DerivationId],
+    other_written: &[DerivationId],
+) -> Result<SeedLock<'txn>, DbErr> {
+    let mut written = [seeded, other_written].concat();
+    written.sort_unstable();
+    written.dedup();
+    if !written.is_empty() {
+        txn.execute_raw(LOCK_SHARED_BUILDS_FOR_BATCH.bind([ids(&written), ids(seeded)]))
+            .await?;
+    }
+
+    Ok(SeedLock(SharedBuildLock {
+        txn,
+        derivations: seeded.to_vec(),
     }))
 }
 

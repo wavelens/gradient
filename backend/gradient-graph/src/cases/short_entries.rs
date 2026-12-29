@@ -525,17 +525,7 @@ fn root_without_inputs(number: usize) -> DiscoveredDerivation {
     )
 }
 
-async fn save_report_sql(known: usize) -> Vec<String> {
-    let (earlier, later) = (EvaluationId::now_v7(), EvaluationId::now_v7());
-    let case = Case::start(two_evaluations(earlier, later)).await;
-    let roots: Vec<_> = (0..known).map(root_without_inputs).collect();
-    let entry_points = roots.iter().map(already_stored).collect();
-    case.walk(case.tasked(earlier, roots).await).await;
-    let batch = &Batch {
-        entry_points,
-        ..case.tasked(later, Vec::new()).await
-    };
-
+async fn sql_of_batch(case: &Case, batch: &Batch) -> Vec<String> {
     let statements = Arc::new(Mutex::new(Vec::new()));
     let mut recorded = case.db.connection();
     let log = Arc::clone(&statements);
@@ -553,10 +543,81 @@ async fn save_report_sql(known: usize) -> Vec<String> {
     )
     .await
     .unwrap();
+    std::mem::take(&mut *statements.lock().unwrap())
+}
+
+async fn save_report_sql(known: usize) -> Vec<String> {
+    let (earlier, later) = (EvaluationId::now_v7(), EvaluationId::now_v7());
+    let case = Case::start(two_evaluations(earlier, later)).await;
+    let roots: Vec<_> = (0..known).map(root_without_inputs).collect();
+    let entry_points = roots.iter().map(already_stored).collect();
+    case.walk(case.tasked(earlier, roots).await).await;
+    let batch = &Batch {
+        entry_points,
+        ..case.tasked(later, Vec::new()).await
+    };
+
+    let statements = sql_of_batch(&case, batch).await;
 
     assert_eq!(case.entry_points(later).await.len(), known);
     case.finish_with_drift().await;
-    std::mem::take(&mut *statements.lock().unwrap())
+    statements
+}
+
+#[tokio::test]
+async fn a_batch_without_upstream_caches_searches_needed_builds_once() {
+    let (earlier, later) = (EvaluationId::now_v7(), EvaluationId::now_v7());
+    let case = Case::start(
+        shape()
+            .evaluation(earlier)
+            .evaluation(later)
+            .same_task_as(earlier)
+            .branch("later"),
+    )
+    .await;
+    let root = with_attr(with_output(drv(A, &[B]), A_OUT), "pkg.a");
+    let known = vec![already_stored(&root)];
+    case.walk(
+        case.tasked(earlier, vec![root, with_output(drv(B, &[]), B_OUT)])
+            .await,
+    )
+    .await;
+    case.sql(&format!(
+        "UPDATE evaluation SET created_at = now() + interval '1 hour' WHERE id = '{later}'; \
+         UPDATE evaluation SET status = {} WHERE id = '{earlier}'",
+        gradient_db::sql::status::eval(EvaluationStatus::Aborted)
+    ))
+    .await;
+    let batch = Batch {
+        entry_points: known,
+        ..case.tasked(later, Vec::new()).await
+    };
+
+    let statements = sql_of_batch(&case, &batch).await;
+
+    assert_eq!(case.jobs(later).await.len(), 2);
+    let count = |parts: &[&str]| {
+        statements
+            .iter()
+            .filter(|sql| parts.iter().all(|part| sql.contains(part)))
+            .count()
+    };
+    assert_eq!(count(&["INSERT INTO build_job", "WITH RECURSIVE"]), 1);
+    assert_eq!(count(&["roots(derivation)", "bool_or(wanted)"]), 1);
+    let batch_probe_updates = statements.iter().filter(|sql| {
+        sql.contains("UPDATE derivation_build db SET")
+            && (sql.contains(" probed_at = ") || sql.contains(" probed_at) = "))
+            && !sql.contains("min(ev.created_at)")
+    });
+    assert_eq!(batch_probe_updates.count(), 1);
+    assert_eq!(
+        count(&[
+            "pg_advisory_xact_lock_shared(643",
+            "derivation_dependency e"
+        ]),
+        1
+    );
+    case.finish().await;
 }
 
 #[tokio::test]

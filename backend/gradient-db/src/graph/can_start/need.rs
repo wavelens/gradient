@@ -220,6 +220,30 @@ pub struct NeedMoved {
     pub lost: Vec<DerivationId>,
 }
 
+impl NeedMoved {
+    fn add_gain_after(self, gain: NeedMoved) -> NeedMoved {
+        let lost: HashSet<DerivationId> = self.lost.iter().copied().collect();
+        let lost_then_gained: HashSet<DerivationId> = gain
+            .gained
+            .iter()
+            .filter(|d| lost.contains(d))
+            .copied()
+            .collect();
+        let without_unchanged = |first: Vec<DerivationId>, second: Vec<DerivationId>| {
+            first
+                .into_iter()
+                .chain(second)
+                .filter(|d| !lost_then_gained.contains(d))
+                .collect()
+        };
+
+        NeedMoved {
+            gained: without_unchanged(self.gained, gain.gained),
+            lost: without_unchanged(self.lost, gain.lost),
+        }
+    }
+}
+
 static UPDATE_NEED_SQL: LazyLock<String> = LazyLock::new(need_sql);
 
 static GAIN_NEED_SQL: LazyLock<String> = LazyLock::new(gain_need_sql);
@@ -739,13 +763,15 @@ pub async fn gain_and_settle_need<C>(
     db: &C,
     roots: &[DerivationId],
     inserted_derivations: &[DerivationId],
+    newly_cache_available: &[DerivationId],
 ) -> Result<SettledNeed, DbErr>
 where
     C: ConnectionTrait
         + TransactionTrait<Transaction = DatabaseTransaction>
         + crate::HasOpenTransaction,
 {
-    let moved = gain_need(db, roots).await?;
+    let updated = update_need(db, newly_cache_available).await?;
+    let moved = updated.add_gain_after(gain_need(db, roots).await?);
     let changes = settle_batch_need(db, roots, inserted_derivations, &moved).await?;
 
     Ok(SettledNeed { moved, changes })
@@ -762,28 +788,7 @@ where
         + crate::HasOpenTransaction,
 {
     let updated = update_need(db, hits).await?;
-    let gained = gain_need(db, misses).await?;
-    let lost: HashSet<DerivationId> = updated.lost.iter().copied().collect();
-    let lost_then_gained: HashSet<DerivationId> = gained
-        .gained
-        .iter()
-        .filter(|d| lost.contains(d))
-        .copied()
-        .collect();
-    let moved = NeedMoved {
-        gained: updated
-            .gained
-            .into_iter()
-            .chain(gained.gained)
-            .filter(|d| !lost_then_gained.contains(d))
-            .collect(),
-        lost: updated
-            .lost
-            .into_iter()
-            .chain(gained.lost)
-            .filter(|d| !lost_then_gained.contains(d))
-            .collect(),
-    };
+    let moved = updated.add_gain_after(gain_need(db, misses).await?);
     let gained: HashSet<DerivationId> = moved.gained.iter().copied().collect();
     let misses_without_gain: Vec<DerivationId> = misses
         .iter()
@@ -987,7 +992,7 @@ mod tests {
             .append_query_results([empty, vec![transition_row(off, 0, 10)]])
             .into_connection();
 
-        let settled = gain_and_settle_need(&db, &[root], &[inserted])
+        let settled = gain_and_settle_need(&db, &[root], &[inserted], &[])
             .await
             .unwrap();
 

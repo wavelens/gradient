@@ -211,14 +211,17 @@ gradient_db::sql_fn! {
     FLIP_CACHE_AVAILABLE = flip_cache_available_sql,
         params = [DerivationIds(64), DerivationIds(64), Texts("dev", 64)];
 
-    FORGET_EARLIER_MISSES = forget_earlier_misses_sql,
+    EARLIER_CACHE_MISSES = earlier_cache_misses_sql,
         params = [DerivationIds(64), EvaluationId];
+
+    RENEW_OR_CLEAR_OLD_CACHE_MISSES = renew_or_clear_old_cache_misses_sql,
+        params = [DerivationIds(64), Bools(true, 64), EvaluationId],
+        tier = Hot,
+        budget = gradient_db::sql::Budget::hot().buffers(4_000)
+            .because("This statement can update at most 64 builds and their index entries. The statement read about 2,300 buffers on an instance that already contained an evaluation with 44,000 builds.");
 
     MARK_PROBED = mark_probed_sql,
         params = [DerivationIds(64)];
-
-    MARK_BUILDS_PROBED_WITHOUT_UPSTREAM_SQL = mark_builds_probed_without_upstream_sql,
-        params = [DerivationIds(64), EvaluationId];
 
     WAITING_INPUTS = waiting_inputs_sql,
         params = [DerivationIds(64)],
@@ -292,14 +295,61 @@ fn waiting_inputs_sql() -> String {
     )
 }
 
-fn forget_earlier_misses_sql() -> String {
+fn earlier_cache_miss_predicate(evaluation_param: &str) -> String {
     format!(
-        "UPDATE derivation_build db SET probed = db.wanted, probed_at = NULL, \
-         updated_at = (now() AT TIME ZONE 'UTC') \
-         WHERE db.derivation = ANY($1::uuid[]) AND {droppable} \
-           AND db.probed_at < (SELECT ev.created_at FROM evaluation ev WHERE ev.id = $2) \
-         RETURNING db.derivation",
+        "({droppable} AND db.probed_at < \
+          (SELECT ev.created_at FROM evaluation ev WHERE ev.id = {evaluation_param}))",
         droppable = gradient_db::graph::predicates::cache_miss_can_be_dropped("db"),
+    )
+}
+
+fn earlier_cache_misses_sql() -> String {
+    format!(
+        "SELECT db.derivation FROM derivation_build db \
+         WHERE db.derivation = ANY($1::uuid[]) AND {earlier_miss}",
+        earlier_miss = earlier_cache_miss_predicate("$2"),
+    )
+}
+
+fn renew_or_clear_old_cache_misses_sql() -> String {
+    format!(
+        "WITH without_upstream_cache AS MATERIALIZED ({builds_without_upstream_cache}), \
+         batch AS MATERIALIZED ( \
+           SELECT given.derivation, given.newly_recorded, \
+                  given.derivation IN (SELECT derivation FROM without_upstream_cache) \
+                    AS no_upstream_cache \
+           FROM unnest($1::uuid[], $2::bool[]) AS given(derivation, newly_recorded)) \
+         UPDATE derivation_build db SET \
+         probed = batch.no_upstream_cache OR db.wanted, \
+         probed_at = CASE WHEN batch.no_upstream_cache THEN now() AT TIME ZONE 'UTC' END, \
+         updated_at = (now() AT TIME ZONE 'UTC') \
+         FROM batch \
+         WHERE db.derivation = batch.derivation \
+           AND ({earlier_miss} \
+                OR (batch.newly_recorded AND (NOT db.probed OR {withdrawn}) \
+                    AND batch.no_upstream_cache)) \
+         RETURNING db.derivation, db.probed_at IS NOT NULL AS answered",
+        builds_without_upstream_cache = builds_without_upstream_cache_sql(),
+        earlier_miss = earlier_cache_miss_predicate("$3"),
+        withdrawn = gradient_db::graph::predicates::probe_answer_withdrawn("db"),
+    )
+}
+
+fn builds_without_upstream_cache_sql() -> String {
+    format!(
+        "SELECT db.derivation FROM derivation_build db \
+         WHERE db.derivation = ANY($1::uuid[]) \
+           AND EXISTS (SELECT 1 FROM derivation w WHERE w.id = db.derivation AND w.inputs_recorded) \
+           AND EXISTS (SELECT 1 FROM derivation_output o WHERE o.derivation = db.derivation) \
+           AND EXISTS (SELECT 1 FROM build_job own \
+                       WHERE own.derivation = db.derivation AND own.evaluation = $3 OFFSET 0) \
+           AND NOT EXISTS (SELECT 1 FROM build_job bj \
+                           JOIN evaluation ev ON ev.id = bj.evaluation \
+                           LEFT JOIN task t ON t.id = ev.task \
+                           WHERE bj.derivation = db.derivation \
+                             AND (t.id IS NULL OR {upstream}))",
+        upstream =
+            gradient_db::caches::upstream::sql_project_has_usable_upstream_cache("t.project"),
     )
 }
 
@@ -312,27 +362,6 @@ fn mark_probed_sql() -> String {
            AND EXISTS (SELECT 1 FROM derivation w WHERE w.id = db.derivation AND w.inputs_recorded) \
            AND EXISTS (SELECT 1 FROM derivation_output o WHERE o.derivation = db.derivation) \
          RETURNING db.derivation",
-        withdrawn = gradient_db::graph::predicates::probe_answer_withdrawn("db"),
-    )
-}
-
-fn mark_builds_probed_without_upstream_sql() -> String {
-    format!(
-        "UPDATE derivation_build db SET probed = true, probed_at = (now() AT TIME ZONE 'UTC'), \
-         updated_at = (now() AT TIME ZONE 'UTC') \
-         WHERE db.derivation = ANY($1::uuid[]) AND (NOT db.probed OR {withdrawn}) \
-           AND EXISTS (SELECT 1 FROM derivation w WHERE w.id = db.derivation AND w.inputs_recorded) \
-           AND EXISTS (SELECT 1 FROM derivation_output o WHERE o.derivation = db.derivation) \
-           AND EXISTS (SELECT 1 FROM build_job own \
-                       WHERE own.derivation = db.derivation AND own.evaluation = $2) \
-           AND NOT EXISTS (SELECT 1 FROM build_job bj \
-                           JOIN evaluation ev ON ev.id = bj.evaluation \
-                           LEFT JOIN task t ON t.id = ev.task \
-                           WHERE bj.derivation = db.derivation \
-                             AND (t.id IS NULL OR {upstream})) \
-         RETURNING db.derivation",
-        upstream =
-            gradient_db::caches::upstream::sql_project_has_usable_upstream_cache("t.project"),
         withdrawn = gradient_db::graph::predicates::probe_answer_withdrawn("db"),
     )
 }
@@ -351,6 +380,18 @@ fn flip_cache_available_sql() -> String {
         terminal_success = gradient_db::sql::status::build_in(&BuildStatus::TERMINAL_SUCCESS),
         present_before = gradient_db::graph::predicates::present_predicate("old"),
     )
+}
+
+#[derive(Default)]
+struct EarlierCacheMisses {
+    answered: Vec<DerivationId>,
+    cleared: Vec<DerivationId>,
+}
+
+fn sorted_unique_ids(mut derivations: Vec<DerivationId>) -> Vec<DerivationId> {
+    derivations.sort_unstable();
+    derivations.dedup();
+    derivations
 }
 
 struct Resolved {
@@ -968,33 +1009,20 @@ impl BatchWriter<'_> {
         Ok(inserted_derivations)
     }
 
-    /// One lock is covering the union of both sets to avoid an ABBA cycle with a retire.
     /// The un-promote is covering a row the stale-low ripple queued and the seed raised again.
-    /// Only the net transition committed, and only the net transition may fan out.
+    /// Only the net transition committed and only the net transition may fan out.
     #[tracing::instrument(level = "debug", skip_all)]
     async fn advance_can_start(
         &self,
-        stored: &HashSet<DerivationId>,
-        mut to_seed: Vec<DerivationId>,
-        inserted_derivations: &[DerivationId],
-        entry_points: &[DerivationId],
-    ) -> Result<Vec<DerivationId>> {
-        to_seed.sort_unstable();
-        to_seed.dedup();
-
-        let mut locked = to_seed.clone();
-        locked.extend(stored.iter().copied());
-        locked.sort_unstable();
-        locked.dedup();
-        if locked.is_empty() {
-            return self
-                .move_batch_need(&to_seed, inserted_derivations, entry_points)
-                .await;
+        seed_lock: &gradient_db::graph::can_start::SeedLock<'_>,
+        seeded: &[DerivationId],
+    ) -> Result<()> {
+        if seeded.is_empty() {
+            return Ok(());
         }
 
         let txn = self.txn()?;
-        let lock = gradient_db::graph::can_start::lock_seed_shared_builds(txn, &locked).await?;
-        let fetchable = gradient_db::graph::can_start::became_fetchable(&lock)
+        let fetchable = gradient_db::graph::can_start::became_fetchable(seed_lock)
             .await
             .context("advance fetchable shared builds")?;
         self.ctx
@@ -1003,23 +1031,21 @@ impl BatchWriter<'_> {
                 fetchable.parents_still_blocked,
             );
         let mut changes = fetchable.changes;
-        gradient_db::graph::can_start::seed_blocking_deps(&lock)
+        gradient_db::graph::can_start::seed_blocking_deps(seed_lock)
             .await
             .context("seed blocking_deps")?;
         changes.extend(
-            gradient_db::graph::can_start::promote(txn, &locked)
+            gradient_db::graph::can_start::promote(txn, seeded)
                 .await
                 .context("promote the batch's shared builds")?,
         );
         changes.extend(
-            gradient_db::graph::can_start::unpromote_ungated(txn, &locked)
+            gradient_db::graph::can_start::unpromote_ungated(txn, seeded)
                 .await
                 .context("settle the queue against the seeded counts")?,
         );
         let net = gradient_db::status::collapse_transitions(changes);
-        gradient_db::status::emit_transition_effects(self.ctx, &net).await?;
-        self.move_batch_need(&to_seed, inserted_derivations, entry_points)
-            .await
+        Ok(gradient_db::status::emit_transition_effects(self.ctx, &net).await?)
     }
 
     #[tracing::instrument(level = "debug", skip_all)]
@@ -1073,96 +1099,90 @@ impl BatchWriter<'_> {
     }
 
     #[tracing::instrument(level = "debug", skip_all)]
-    async fn move_batch_need(
+    async fn finish_batch(
         &self,
-        builders: &[DerivationId],
+        named: &[DerivationId],
+        need_roots: Vec<DerivationId>,
         inserted_derivations: &[DerivationId],
-        entry_points: &[DerivationId],
+        newly_cache_available: &[DerivationId],
     ) -> Result<Vec<DerivationId>> {
         let db = self.db();
-        let mut roots = builders.to_vec();
-        roots.extend_from_slice(entry_points);
-        roots.sort_unstable();
-        roots.dedup();
-
-        let settled =
-            gradient_db::graph::can_start::gain_and_settle_need(db, &roots, inserted_derivations)
+        let settled = gradient_db::graph::can_start::gain_and_settle_need(
+            db,
+            &sorted_unique_ids(need_roots),
+            inserted_derivations,
+            newly_cache_available,
+        )
+        .await
+        .context("settle what this batch needs built")?;
+        let mut changes = settled.changes;
+        let named = sorted_unique_ids([named, newly_cache_available].concat());
+        changes.extend(
+            gradient_db::graph::can_start::settle_created(db, &named)
                 .await
-                .context("settle what this batch needs built")?;
-        gradient_db::status::emit_transition_effects(self.ctx, &settled.changes).await?;
+                .context("settle the shared builds this batch left created")?,
+        );
+        gradient_db::status::emit_transition_effects(self.ctx, &changes).await?;
 
         Ok(settled.moved.gained)
+    }
+
+    async fn earlier_cache_misses(&self, named: &[DerivationId]) -> Result<Vec<DerivationId>> {
+        let mut earlier = Vec::new();
+        for chunk in named.chunks(gradient_db::IN_CHUNK_SIZE) {
+            let ids: Vec<uuid::Uuid> = chunk.iter().map(|d| d.into_inner()).collect();
+            let evaluation = Value::Uuid(Some(self.evaluation_id.into_inner()));
+            let rows = self
+                .db()
+                .query_all_raw(EARLIER_CACHE_MISSES.bind([ids.into(), evaluation]))
+                .await
+                .context("find cache misses older than the current evaluation")?;
+            for row in &rows {
+                earlier.push(DerivationId::new(row.try_get("", "derivation")?));
+            }
+        }
+
+        Ok(earlier)
     }
 
     /// A probe miss stays with the evaluation that asked. An upstream cache can gain the outputs
     /// before a later evaluation names the same shared build and a miss still answered would
     /// let the need of that evaluation descend below it before the probe asks again.
-    async fn forget_earlier_misses(
+    async fn renew_or_clear_old_cache_misses(
         &self,
-        ids: &HashMap<String, DerivationId>,
-    ) -> Result<Vec<DerivationId>> {
-        let named: Vec<DerivationId> = ids.values().copied().collect();
-        let mut missed = Vec::new();
-        let mut changes = Vec::new();
-        for chunk in named.chunks(gradient_db::IN_CHUNK_SIZE) {
+        unanswered: &[DerivationId],
+        newly_recorded: &[DerivationId],
+    ) -> Result<EarlierCacheMisses> {
+        let newly_recorded: HashSet<&DerivationId> = newly_recorded.iter().collect();
+        let mut misses = EarlierCacheMisses::default();
+        for chunk in unanswered.chunks(gradient_db::IN_CHUNK_SIZE) {
             let ids: Vec<uuid::Uuid> = chunk.iter().map(|d| d.into_inner()).collect();
-            let evaluation = sea_orm::Value::Uuid(Some(self.evaluation_id.into_inner()));
+            let new: Vec<bool> = chunk.iter().map(|d| newly_recorded.contains(d)).collect();
             let rows = self
                 .db()
-                .query_all_raw(FORGET_EARLIER_MISSES.bind([ids.into(), evaluation]))
+                .query_all_raw(RENEW_OR_CLEAR_OLD_CACHE_MISSES.bind([
+                    ids.into(),
+                    new.into(),
+                    Value::Uuid(Some(self.evaluation_id.into_inner())),
+                ]))
                 .await
-                .context("forget the misses an earlier evaluation's probe answered")?;
-            let stale: Vec<DerivationId> = rows
-                .iter()
-                .filter_map(|r| r.try_get::<uuid::Uuid>("", "derivation").ok())
-                .map(DerivationId::new)
-                .collect();
-            changes.extend(
-                gradient_db::graph::can_start::unpromote_ungated(self.db(), &stale)
-                    .await
-                    .context("hold back the shared builds whose miss the probe must confirm")?,
-            );
-            missed.extend(stale);
+                .context("respond to cache misses for the batch or clear them")?;
+            for row in &rows {
+                let derivation = DerivationId::new(row.try_get::<uuid::Uuid>("", "derivation")?);
+                if row.try_get("", "answered")? {
+                    misses.answered.push(derivation);
+                } else {
+                    misses.cleared.push(derivation);
+                }
+            }
         }
-        gradient_db::status::emit_transition_effects(self.ctx, &changes).await?;
 
-        Ok(missed)
-    }
-
-    async fn mark_missed_without_cache(
-        &self,
-        derivations: &[DerivationId],
-    ) -> Result<Vec<DerivationId>> {
-        let mut marked = Vec::new();
-        for chunk in derivations.chunks(gradient_db::IN_CHUNK_SIZE) {
-            let chunk: Vec<uuid::Uuid> = chunk.iter().map(|d| d.into_inner()).collect();
-            let evaluation = sea_orm::Value::Uuid(Some(self.evaluation_id.into_inner()));
-            let rows = self
-                .db()
-                .query_all_raw(
-                    MARK_BUILDS_PROBED_WITHOUT_UPSTREAM_SQL.bind([chunk.into(), evaluation]),
-                )
-                .await
-                .context("mark the shared builds without an upstream cache as missed")?;
-            marked.extend(
-                rows.iter()
-                    .filter_map(|r| r.try_get::<uuid::Uuid>("", "derivation").ok())
-                    .map(DerivationId::new),
-            );
-        }
-        Ok(marked)
-    }
-
-    async fn settle_created(&self, ids: &HashMap<String, DerivationId>) -> Result<()> {
-        let mut derivations: Vec<DerivationId> = ids.values().copied().collect();
-        derivations.sort_unstable();
-        derivations.dedup();
-        let changes = gradient_db::graph::can_start::settle_created(self.db(), &derivations)
+        let changes = gradient_db::graph::can_start::unpromote_ungated(self.db(), &misses.cleared)
             .await
-            .context("settle the shared builds this batch left created")?;
+            .context("hold back the shared builds whose miss the probe must confirm")?;
         gradient_db::status::emit_transition_effects(self.ctx, &changes).await?;
 
-        Ok(())
+        Ok(misses)
     }
 
     #[tracing::instrument(level = "debug", skip_all)]
@@ -1573,29 +1593,45 @@ pub(crate) async fn apply_batch(ctx: &DbContext, batch: &RecordBatch) -> Result<
             Some(task) => writer.process_entry_points(task, &derivations, ids).await?,
             None => (Vec::new(), 0),
         };
-        let stale_miss_builds = writer.forget_earlier_misses(ids).await?;
-        let mut to_seed: Vec<DerivationId> = newly_walked
+        let newly_recorded: Vec<DerivationId> = newly_walked
             .iter()
             .filter_map(|h| resolved.by_hash.get(h).copied())
             .collect();
-        let entered: Vec<DerivationId> = to_seed.iter().copied().chain(stale_miss_builds).collect();
-        to_seed.extend_from_slice(&grew);
-        to_seed.extend_from_slice(&adopted);
-        let marked = writer.mark_missed_without_cache(&entered).await?;
-        let gained = apply_probed_builds(ctx, &marked, marked.clone()).await?;
+        let need_roots = [&newly_recorded[..], &grew, &adopted].concat();
+        let seeded = sorted_unique_ids(need_roots.iter().chain(&stored).copied().collect());
+        let named = sorted_unique_ids(ids.values().copied().collect());
+        let unanswered = sorted_unique_ids(
+            [
+                writer.earlier_cache_misses(&named).await?,
+                newly_recorded.clone(),
+            ]
+            .concat(),
+        );
+        let seed_lock = gradient_db::graph::can_start::lock_shared_builds_for_batch(
+            writer.txn()?,
+            &seeded,
+            &unanswered,
+        )
+        .await?;
+        let misses = writer
+            .renew_or_clear_old_cache_misses(&unanswered, &newly_recorded)
+            .await?;
+        let newly_cache_available =
+            substitute_with_inputs(ctx, &misses.answered, Found::HeldBeforeTheProbe).await?;
+        writer.advance_can_start(&seed_lock, &seeded).await?;
+        let need_roots = [&need_roots[..], &report.entry_points, &misses.answered].concat();
         report.to_probe = writer
-            .advance_can_start(
-                &stored,
-                to_seed,
+            .finish_batch(
+                &named,
+                need_roots,
                 &inserted_derivations,
-                &report.entry_points,
+                &newly_cache_available,
             )
             .await?;
-        writer.settle_created(ids).await?;
-        report.to_probe.extend(entered);
-        report.to_probe.extend(gained);
-        let marked: HashSet<DerivationId> = marked.into_iter().collect();
-        report.to_probe.retain(|d| !marked.contains(d));
+        report.to_probe.extend(newly_recorded);
+        report.to_probe.extend(misses.cleared);
+        let answered: HashSet<DerivationId> = misses.answered.into_iter().collect();
+        report.to_probe.retain(|d| !answered.contains(d));
 
         let mut changed =
             gradient_db::task_board::dep_counts::evaluations_with_build_jobs(writer.db(), &grew)

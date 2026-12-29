@@ -13,16 +13,14 @@ use crate::advisory_locks::SHARED_BUILD_LOCK_NAMESPACE;
 
 pub(crate) fn advisory_filter(
     shared_builds_param: &str,
-    with_dependencies: bool,
+    with_dependencies_of_param: Option<&str>,
 ) -> (String, String) {
-    let dependencies = if with_dependencies {
+    let dependencies = with_dependencies_of_param.map_or_else(String::new, |param| {
         format!(
             " UNION ALL SELECT hashtext(e.dependency::text), false \
-             FROM derivation_dependency e WHERE e.derivation = ANY({shared_builds_param}::uuid[])"
+             FROM derivation_dependency e WHERE e.derivation = ANY({param}::uuid[])"
         )
-    } else {
-        String::new()
-    };
+    });
 
     key_pass(&format!(
         "SELECT hashtext(a::text) AS k, true AS own \
@@ -68,7 +66,7 @@ mod tests {
 
     #[test]
     fn the_lock_pass_is_sorted_materialised_and_grouped_by_key() {
-        let (with, pred) = advisory_filter("$1", true);
+        let (with, pred) = advisory_filter("$1", Some("$1"));
         assert!(
             with.starts_with("shared_build_keys AS MATERIALIZED ("),
             "{with}"
