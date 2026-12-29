@@ -73,6 +73,12 @@ impl EvaluatorStartOrder {
             .sum()
     }
 
+    pub(super) fn has_in_use_or_waiting(&self) -> bool {
+        lock(&self.0)
+            .iter()
+            .any(|entry| entry.active_evaluators + entry.waiting_calls > 0)
+    }
+
     fn change_entry(
         &self,
         evaluation: &Arc<LiveThunks>,
