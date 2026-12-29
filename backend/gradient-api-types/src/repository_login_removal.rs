@@ -25,20 +25,35 @@ const SECRET_QUERY_KEY_WORDS: [&str; 11] = [
 const SECRET_QUERY_KEY_SUFFIXES: [&str; 3] = ["token", "secret", "password"];
 const FLAKE_REF_TYPES_WITH_PATH_OR_REPO: [&str; 6] =
     ["github", "gitlab", "sourcehut", "path", "flake", "file"];
+const URL_SCHEMES_WITHOUT_DOUBLE_SLASH: [&str; 4] = ["http", "https", "ssh", "git"];
+const VISIBLE_QUERY_KEY_WORDS: [&str; 12] = [
+    "ref",
+    "rev",
+    "dir",
+    "submodules",
+    "shallow",
+    "allRefs",
+    "lfs",
+    "narHash",
+    "lastModified",
+    "revCount",
+    "host",
+    "tag",
+];
 
 /// A caller can save and compare the returned text. Valid addresses keep every part except the login. Addresses with an invalid port or host lose everything up to the last `@`. The function doesn't recognize a password like `80/x`, because `https://me:80/x@h/r` is a valid address for host `me`.
 pub fn redact_credentials(url: &str) -> Cow<'_, str> {
-    remove_login_and_secrets(url, false)
+    remove_login_and_filter_query(url, false, remove_secret_query_params)
 }
 
-/// This function is for addresses meant only for display. A password in the login can contain unencoded `@` or `/`, so the function hides everything up to the last `@`.
+/// This function is for display-only addresses. Passwords in the login can contain unencoded `@` or `/`, so this function can hide everything up to the last `@`. For the query, only parameters known to be harmless stay. Only fragments that can be a flake output name remain.
 pub fn remove_login_from_url(url: &str) -> Cow<'_, str> {
-    remove_login_and_secrets(url, true)
+    remove_login_and_filter_query(url, true, keep_harmless_query_and_flake_fragment)
 }
 
 pub fn redact_credentials_in_text(text: &str) -> Cow<'_, str> {
     let can_have_secret =
-        |text: &str| text.contains('@') || text.contains('?') && text.contains('=');
+        |text: &str| text.contains('@') || text.contains(':') && text.contains(['?', '#']);
     if !can_have_secret(text) {
         return Cow::Borrowed(text);
     }
@@ -65,8 +80,11 @@ fn remove_logins_from_line(line: &str, shown: &mut String) {
         Some((from + before.len(), separator + "://".len()))
     };
     let (mut position, mut next_at, mut word_end) = (0, 0, next_space(0));
+    let first_quote = line.find('"').unwrap_or(line.len());
+    let mut secret_cut_start = None;
     while position < line.len() {
         if position == word_end {
+            remove_address_query_from_output(secret_cut_start.take(), shown);
             let word_start = position + leading_separator_len(&line[position..]);
             shown.push_str(&line[position..word_start]);
             position = word_start;
@@ -82,8 +100,9 @@ fn remove_logins_from_line(line: &str, shown: &mut String) {
 
         let mut end = next_scheme(server_start, word_end).map_or(word_end, |(next, _)| next);
         let address = &line[server_start..end];
-        let end_of_json_string = find_json_string_end(address)
-            .filter(|&quote| !server_of(&address[..quote]).contains([':', '@']));
+        let end_of_json_string = find_json_string_end(address).filter(|&quote| {
+            first_quote < start && !server_of(&address[..quote]).contains([':', '@'])
+        });
         let ends_with_word = end == word_end;
         let after_last_at = address
             .trim_end_matches(|c| is_char_after_address(c) && (ends_with_word || c != ':'))
@@ -106,7 +125,21 @@ fn remove_logins_from_line(line: &str, shown: &mut String) {
             word_end = end;
         }
         push_address_without_login(&line[start..end], shown);
+        if end_of_json_string.is_some() {
+            remove_address_query_from_output(secret_cut_start.take(), shown);
+        } else if line[start..end].contains(['?', '#']) {
+            secret_cut_start
+                .get_or_insert_with(|| shown.trim_end_matches(is_char_after_address).len());
+        }
         position = end;
+    }
+    remove_address_query_from_output(secret_cut_start, shown);
+}
+
+fn remove_address_query_from_output(secret_cut_start: Option<usize>, shown: &mut String) {
+    if let Some(start) = secret_cut_start {
+        let length = shown[start..].trim_end_matches(is_char_after_address).len();
+        shown.replace_range(start..start + length, "");
     }
 }
 
@@ -156,13 +189,59 @@ fn split_before(text: &str, separator: char) -> (&str, &str) {
     text.split_at(text.find(separator).unwrap_or(text.len()))
 }
 
-fn remove_login_and_secrets(url: &str, hide_up_to_last_at: bool) -> Cow<'_, str> {
+fn remove_login_and_filter_query(
+    url: &str,
+    hide_up_to_last_at: bool,
+    filter_query: fn(&str) -> Cow<'_, str>,
+) -> Cow<'_, str> {
     match login_byte_range(url, hide_up_to_last_at) {
-        None => remove_secret_query_params(url),
+        None => filter_query(url),
         Some(login) => {
             let without_login = format!("{}{}", &url[..login.start], &url[login.end..]);
-            Cow::Owned(remove_secret_query_params(&without_login).into_owned())
+            Cow::Owned(filter_query(&without_login).into_owned())
         }
+    }
+}
+
+fn keep_harmless_query_and_flake_fragment(url: &str) -> Cow<'_, str> {
+    let is_scheme_char = |c: char| c.is_ascii_alphanumeric() || "+-.".contains(c);
+    let before_colon = split_before(url, ':').0;
+    let scheme = before_colon
+        .rsplit(|c| !is_scheme_char(c))
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let is_flake_ref =
+        scheme.contains('+') || FLAKE_REF_TYPES_WITH_PATH_OR_REPO.contains(&scheme.as_str());
+    let is_address = is_flake_ref
+        || url.contains("://")
+        || URL_SCHEMES_WITHOUT_DOUBLE_SLASH.contains(&scheme.as_str());
+    if !is_address {
+        return remove_secret_query_params(url);
+    }
+
+    let (address, fragment) = split_before(url, '#');
+    let (location, query) = split_before(address, '?');
+    let is_value_char = |c: char| c.is_ascii_alphanumeric() || "-._~/%+=@".contains(c);
+    let kept: Vec<&str> = query
+        .trim_start_matches('?')
+        .split(['&', ';'])
+        .filter(|pair| VISIBLE_QUERY_KEY_WORDS.contains(&split_before(pair, '=').0))
+        .filter_map(|pair| pair.split(|c| !is_value_char(c)).next())
+        .collect();
+    let separator = match kept.is_empty() && query != "?" {
+        true => "",
+        false => "?",
+    };
+    let is_output_name = |c: char| c.is_ascii_alphanumeric() || "#-._^*\"".contains(c);
+    let fragment = match is_flake_ref && fragment.chars().all(is_output_name) {
+        true => fragment,
+        false => "",
+    };
+    let shown = format!("{location}{separator}{}{fragment}", kept.join("&"));
+    match shown == url {
+        true => Cow::Borrowed(url),
+        false => Cow::Owned(shown),
     }
 }
 
@@ -346,7 +425,12 @@ mod tests {
                 r#"{"a":"https://h/r","b":"git@i:o/r","c":"me:PW@j:r"}"#,
                 r#"{"a":"https://h/r","b":"git@i:o/r","c":"j:r"}"#,
             ),
-            ("https://h/?u=https://me:PW@i/", "https://h/?u=https://i/"),
+            ("https://h/?u=https://me:PW@i/", "https://h/"),
+            (
+                r#"{"a":"https://h/r?code=PW","b":"https://h/r?k=PW://PW","c":"x@y"}"#,
+                r#"{"a":"https://h/r","b":"https://h/r","c":"x@y"}"#,
+            ),
+            ("get https://h/r?code=PW\",PW", "get https://h/r"),
             ("„https://me:PW@[::1]“", "„https://[::1]“"),
             (
                 "https://me:P/W@h/r and https://you:P?W@i:1/r",
@@ -413,6 +497,59 @@ mod tests {
     }
 
     #[test]
+    fn text_keeps_only_safe_url_parameters_and_flake_output_name() {
+        for (address, expected) in [
+            ("https://h/r?code=SEC", "https://h/r"),
+            ("https://h/r?k=SEC&t=SEC&hmac=SEC&ticket=SEC", "https://h/r"),
+            ("https://h/r?hdnea=exp=1~hmac=SEC", "https://h/r"),
+            ("https://h/r?SEC", "https://h/r"),
+            ("https://h/r?a=1;code=SEC", "https://h/r"),
+            ("https://h/r#access_token=SEC", "https://h/r"),
+            ("https://h/r#SEC", "https://h/r"),
+            ("https://h/r?token=ab#SEC", "https://h/r"),
+            ("https://host#SEC@h/r", "https://host"),
+            ("https://h/r?code=S'SEC", "https://h/r"),
+            ("https://h/r?code=SEC://SEC", "https://h/r"),
+            ("https://h/r?next=https://o/x?code=SEC", "https://h/r"),
+            (
+                "https://a/x?ref=1,https://me:80/SEC@h/r",
+                "https://a/x?ref=1",
+            ),
+            ("https://a/x?ref=1,me:SEC@h:r", "https://a/x?ref=1"),
+            ("https:/h/r?code=SEC", "https:/h/r"),
+            ("HTTPS:h/r?code=SEC", "HTTPS:h/r"),
+            ("git@h:o/r?token=SEC", "git@h:o/r"),
+            ("github:o/r?host=h&code=SEC", "github:o/r?host=h"),
+            ("github:o/r#code=SEC", "github:o/r"),
+            (
+                "git+https://h/r?ref=main&code=SEC&rev=ab&submodules=1&dir=x/y",
+                "git+https://h/r?ref=main&rev=ab&submodules=1&dir=x/y",
+            ),
+            (
+                "git+https://h/r?narHash=sha256-a%3D#packages.x86_64-linux.hello",
+                "git+https://h/r?narHash=sha256-a%3D#packages.x86_64-linux.hello",
+            ),
+        ] {
+            for form in [
+                "error: cannot fetch URL",
+                "error for url (URL)",
+                "PUT URL, retrying",
+                "URL: timed out",
+                "failed 'URL': 403",
+                "failed \"URL\"",
+                r#"{"url":"URL"}"#,
+                "input '\u{1b}[35;1mURL\u{1b}[0m' is bad",
+                "tried https://a/x,URL",
+            ] {
+                let text = form.replace("URL", address);
+                let shown = redact_credentials_in_text(&text);
+                assert!(!shown.contains("SEC"), "{text}: {shown}");
+                assert_eq!(shown, form.replace("URL", expected), "{text}");
+            }
+        }
+    }
+
+    #[test]
     fn a_text_without_a_login_stays_the_same() {
         for text in [
             "",
@@ -436,6 +573,10 @@ mod tests {
             "undefined reference to `std::foo@GLIBCXX_3.4'",
             "'npm:left-pad@1.3.0' and \"npm:string-width@^4.2.0\"",
             r#"url = "https://${host}:${port}/x"; email = "a@b.org";"#,
+            "uri=/api/v1/tasks?page=2&limit=10",
+            r#"{"m":"x: y","uri":"/api/v1/tasks?page=2"}"#,
+            "path:./x#default: what? foo::bar#1",
+            "github:o/r/v1?narHash=sha256-a%3D#packages.x86_64-linux.hello",
         ] {
             assert_eq!(redact_credentials_in_text(text), text);
         }
@@ -473,6 +614,7 @@ mod tests {
         redact_credentials_in_text(&text);
         redact_credentials_in_text(&"a:b@c,https://me:P/W@h/r ".repeat(20_000));
         redact_credentials_in_text(&("https://h/x,".repeat(20_000) + " x@y"));
+        redact_credentials_in_text(&"https://h/?x=1,".repeat(20_000));
         assert!(start.elapsed() < std::time::Duration::from_secs(5));
     }
 
@@ -508,7 +650,8 @@ mod tests {
             ("ssh://me:p/w@host/a", "ssh://me@host/a"),
         ] {
             assert_eq!(redact_credentials(url), expected, "{url}");
-            assert_eq!(remove_login_from_url(url), expected, "{url}");
+            let shown = expected.replace("?b=1", "").replace("#z", "");
+            assert_eq!(remove_login_from_url(url), shown, "{url}");
         }
     }
 
@@ -535,7 +678,7 @@ mod tests {
             "github:o/r?ref=a@b",
             "path:/x/@scope/y",
             "/nix/store/00000000000000000000000000000000-source",
-            "git+https://host/a?ref=main&publicKeys=x",
+            "git+https://host/a?ref=main&shallow=1",
             "https://host/a?",
             "",
         ] {
@@ -544,6 +687,8 @@ mod tests {
                 assert!(matches!(shown, Cow::Borrowed(_)));
             }
         }
+        let url = "git+https://host/a?publicKeys=x&page=2#a=b";
+        assert_eq!(redact_credentials(url), url);
     }
 
     #[test]
