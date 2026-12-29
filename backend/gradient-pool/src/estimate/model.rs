@@ -296,14 +296,15 @@ impl Model {
     pub fn estimate(&self, key: &GroupKey, own: &[(f64, &Sample)]) -> BuildEstimate {
         let row = self.columns.row(key);
         let curve = |target: Target| {
-            let measurement = self.measurements.get(&target)?;
-            let at_reference = measurement.log_value(&row);
-            let never_built = LogCurve {
-                at_reference,
-                core_effect: CoreEffect::Exponent(target.core_exponent(at_reference)),
-                spread: measurement.spread(at_reference),
-            };
-            Some(blend(never_built, own, target))
+            let never_built = self.measurements.get(&target).map(|measurement| {
+                let at_reference = measurement.log_value(&row);
+                LogCurve {
+                    at_reference,
+                    core_effect: CoreEffect::Exponent(target.core_exponent(at_reference)),
+                    spread: measurement.spread(at_reference),
+                }
+            });
+            blend(never_built, own, target)
         };
         let at_reference_cores = |curve: LogCurve| curve.median(REFERENCE_CORES);
         BuildEstimate {
@@ -340,7 +341,7 @@ impl Model {
     }
 }
 
-fn blend(model: LogCurve, own: &[(f64, &Sample)], target: Target) -> LogCurve {
+fn blend(model: Option<LogCurve>, own: &[(f64, &Sample)], target: Target) -> Option<LogCurve> {
     let own_effect = own_core_effect(own, target);
     let measured = weighted_own_values(own, target, own_effect);
     let Some((own_mean, total)) = weighted_mean(&measured) else {
@@ -358,20 +359,24 @@ fn blend(model: LogCurve, own: &[(f64, &Sample)], target: Target) -> LogCurve {
         FEW_SAMPLES_SPREAD
     };
     let model_share = OWN_SAMPLE_PRIOR_WEIGHT / (total + OWN_SAMPLE_PRIOR_WEIGHT);
-    let model_at_reference = own_effect.map_or(model.at_reference, |effect| {
-        measured
-            .iter()
-            .map(|m| m.weight * (model.log_at(m.cores) - effect.log_change_from_reference(m.cores)))
-            .sum::<f64>()
-            / total
+    let model_at_reference = model.map_or(own_mean, |model| {
+        own_effect.map_or(model.at_reference, |effect| {
+            measured
+                .iter()
+                .map(|m| {
+                    m.weight * (model.log_at(m.cores) - effect.log_change_from_reference(m.cores))
+                })
+                .sum::<f64>()
+                / total
+        })
     });
     let at_reference = own_mean + model_share * (model_at_reference - own_mean);
-    LogCurve {
+    Some(LogCurve {
         at_reference,
         core_effect: own_effect
             .unwrap_or_else(|| CoreEffect::Exponent(target.core_exponent(at_reference))),
         spread,
-    }
+    })
 }
 
 pub fn median(mut values: Vec<f64>) -> Option<f64> {
@@ -567,6 +572,27 @@ mod tests {
 
         assert_eq!(ratio(&key("lib", &["cmake"])), Some(0.2));
         assert_eq!(ratio(&key("other", &["cmake"])), None);
+    }
+
+    #[test]
+    fn recorded_builds_count_before_first_fit() {
+        let samples = [
+            sample("lib", &["cmake"], 16, 1_000, 10_000.0),
+            sample("lib", &["cmake"], 16, 1_000, 10_000.0),
+        ];
+        let lib = key("lib", &["cmake"]);
+        let not_fitted = Model::default();
+
+        let recorded = not_fitted.estimate(&lib, &own(&samples, &lib));
+        let measured = recorded
+            .ram
+            .zip(recorded.build_time)
+            .map(|(ram, time)| [ram.median(16), time.median(16)].map(f64::round));
+        assert_eq!(measured, Some([1_000.0, 10_000.0]));
+        assert_eq!(
+            not_fitted.estimate(&key("other", &["cmake"]), &[]),
+            BuildEstimate::default()
+        );
     }
 
     #[test]
@@ -1034,10 +1060,11 @@ mod tests {
         let midpoint = f64::midpoint(10_000f64.ln(), 1_000f64.ln());
 
         let curve = blend(
-            prior(midpoint),
+            Some(prior(midpoint)),
             &[(1.0, &old), (1.0, &fresh)],
             Target::BuildTime,
-        );
+        )
+        .unwrap();
 
         assert!(curve.at_reference > midpoint + 0.5, "{curve:?}");
     }
@@ -1048,7 +1075,7 @@ mod tests {
         let outlier = built_days_ago(1_000_000.0, 0);
         let own = [(1.0, &usual), (1.0, &usual), (1.0, &usual), (1.0, &outlier)];
 
-        let curve = blend(prior(10_000f64.ln()), &own, Target::BuildTime);
+        let curve = blend(Some(prior(10_000f64.ln())), &own, Target::BuildTime).unwrap();
 
         let clipped_mean = 10_000f64.ln() + OWN_SAMPLE_CLIP_LOG_DISTANCE / 4.0;
         let model_share = OWN_SAMPLE_PRIOR_WEIGHT / (4.0 + OWN_SAMPLE_PRIOR_WEIGHT);
@@ -1071,7 +1098,7 @@ mod tests {
                 .sum::<f64>()
                 / 2.3;
 
-            let curve = blend(prior(weighted_mean), &own, Target::BuildTime);
+            let curve = blend(Some(prior(weighted_mean)), &own, Target::BuildTime).unwrap();
 
             assert!(
                 (curve.at_reference - weighted_mean).abs() < 1e-9,
@@ -1090,7 +1117,7 @@ mod tests {
         for days in [0, 28] {
             let built = built_days_ago(10_000.0, days);
 
-            let curve = blend(prior(similar), &[(1.0, &built)], Target::BuildTime);
+            let curve = blend(Some(prior(similar)), &[(1.0, &built)], Target::BuildTime).unwrap();
 
             assert!(
                 (curve.at_reference - expected).abs() < 1e-9,
