@@ -216,10 +216,7 @@ impl WorkerPoolResolver {
     }
 
     fn observe(&self, calls: Vec<CallStats>) {
-        let mut stats = self.stats.lock();
-        for call in calls {
-            stats.observe(call);
-        }
+        self.stats.lock().observe(calls);
     }
 }
 

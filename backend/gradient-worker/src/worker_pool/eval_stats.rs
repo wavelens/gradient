@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use gradient_eval::pool::CallStats;
 pub use gradient_eval::stats::StatsDelta;
@@ -87,6 +87,10 @@ impl SetWalks {
     }
 
     fn startup_ms(&self) -> Option<u64> {
+        if self.fresh_ms.is_empty() && self.later_ms.is_empty() {
+            return Some(0);
+        }
+
         let fresh = median(&self.fresh_ms)?;
         Some(fresh.saturating_sub(median(&self.later_ms).unwrap_or(0)))
     }
@@ -110,11 +114,6 @@ fn split_set(pattern: &str) -> Vec<String> {
     segs
 }
 
-fn subtree_of(set: &[String], attr: &str) -> Option<Vec<String>> {
-    let segs = parse_pattern(attr).1;
-    (segs.len() > set.len() && segs.starts_with(set)).then(|| segs[..=set.len()].to_vec())
-}
-
 #[derive(Debug, Default)]
 pub(crate) struct EvalStatsAccumulator {
     totals: EvalStatsTotals,
@@ -124,7 +123,15 @@ pub(crate) struct EvalStatsAccumulator {
 }
 
 impl EvalStatsAccumulator {
-    pub fn observe(&mut self, call: CallStats) {
+    pub fn observe(&mut self, calls: Vec<CallStats>) {
+        let sets: HashSet<Vec<String>> =
+            calls.iter().map(|call| split_set(&call.pattern)).collect();
+        for call in calls {
+            self.add_call_stats(call, &sets);
+        }
+    }
+
+    fn add_call_stats(&mut self, call: CallStats, sets: &HashSet<Vec<String>>) {
         let Some(delta) = call.stats else {
             return;
         };
@@ -135,14 +142,17 @@ impl EvalStatsAccumulator {
         for (attr, attr_cost) in call.attrs {
             let cost = Cost::of(&attr_cost.stats, attr_cost.eval_ms);
             walk = walk.without(cost);
-            self.count_subtree(&set, &attr, cost.eval_ms);
+            self.add_attribute(&attr, cost.eval_ms, call.rss);
             self.charge(attr, cost);
         }
 
-        self.sets
-            .entry(set)
-            .or_default()
-            .add(call.first_call, walk.eval_ms, call.rss);
+        let nested = (0..set.len()).any(|len| sets.contains(&set[..len]));
+        if !nested {
+            self.sets
+                .entry(set)
+                .or_default()
+                .add(call.first_call, walk.eval_ms, call.rss);
+        }
         if walk != Cost::default() {
             self.charge(call.entry_point, walk);
         }
@@ -160,11 +170,14 @@ impl EvalStatsAccumulator {
         self.totals
     }
 
-    fn count_subtree(&mut self, set: &[String], attr: &str, eval_ms: u64) {
-        let Some(path) = subtree_of(set, attr) else {
+    fn add_attribute(&mut self, attr: &str, eval_ms: u64, rss_bytes: u64) {
+        let path = parse_pattern(attr).1;
+        let Some((_, set)) = path.split_last() else {
             return;
         };
 
+        let walks = self.sets.entry(set.to_vec()).or_default();
+        walks.peak_rss_bytes = walks.peak_rss_bytes.max(rss_bytes);
         let subtree = self
             .subtrees
             .entry(path.clone())
@@ -256,7 +269,7 @@ mod tests {
     #[test]
     fn startup_is_the_first_call_walk_minus_the_typical_later_walk() {
         let mut acc = EvalStatsAccumulator::default();
-        acc.observe(CallStats {
+        acc.observe(vec![CallStats {
             first_call: true,
             attrs: vec![
                 attr("legacyPackages.x86_64-linux.a", 100),
@@ -264,13 +277,13 @@ mod tests {
             ],
             rss: 3 * MIB,
             ..walk(5000)
-        });
-        acc.observe(walk(300));
-        acc.observe(CallStats {
+        }]);
+        acc.observe(vec![walk(300)]);
+        acc.observe(vec![CallStats {
             rss: 2 * MIB,
             ..walk(600)
-        });
-        acc.observe(walk(300));
+        }]);
+        acc.observe(vec![walk(300)]);
 
         assert_eq!(
             acc.finish().sets,
@@ -283,9 +296,9 @@ mod tests {
     }
 
     #[test]
-    fn subtrees_count_attributes_below_the_first_wildcard_child() {
+    fn every_attribute_has_its_time_under_its_own_path() {
         let mut acc = EvalStatsAccumulator::default();
-        acc.observe(CallStats {
+        acc.observe(vec![CallStats {
             eval_ms: 40,
             attrs: vec![
                 attr("packages.x86_64-linux.a", 10),
@@ -293,30 +306,79 @@ mod tests {
                 attr("packages.aarch64-linux.c", 5),
             ],
             ..call("packages.*.*", d(0, 0, 0), 0)
-        });
+        }]);
 
         assert_eq!(
             acc.finish().subtrees,
             vec![
-                EvalSubtreeCost {
-                    path: segs(&["packages", "aarch64-linux"]),
-                    attrs: 1,
-                    eval_ms: 5,
-                },
-                EvalSubtreeCost {
-                    path: segs(&["packages", "x86_64-linux"]),
-                    attrs: 2,
-                    eval_ms: 30,
-                },
+                subtree(&["packages", "aarch64-linux", "c"], 5),
+                subtree(&["packages", "x86_64-linux", "a"], 10),
+                subtree(&["packages", "x86_64-linux", "b"], 20),
             ]
         );
+    }
+
+    fn subtree(path: &[&str], eval_ms: u64) -> EvalSubtreeCost {
+        EvalSubtreeCost {
+            path: segs(path),
+            attrs: 1,
+            eval_ms,
+        }
+    }
+
+    #[test]
+    fn nested_set_has_the_same_costs_in_place_and_returned() {
+        let list_call = |pattern: &str, first_call, eval_ms, attrs| CallStats {
+            first_call,
+            eval_ms,
+            attrs,
+            ..call(pattern, d(0, 0, 0), 2 * MIB)
+        };
+        let hello = || attr("hydraJobs.hello", 100);
+        let moose = || attr("hydraJobs.perl.moose", 200);
+        let plack = || attr("hydraJobs.perl.plack", 300);
+        let in_place = vec![list_call(
+            "hydraJobs.**",
+            true,
+            1000,
+            vec![hello(), moose(), plack()],
+        )];
+        let returned = vec![
+            list_call("hydraJobs.**", true, 500, vec![hello()]),
+            list_call("hydraJobs.perl.**", false, 250, vec![moose()]),
+            list_call("hydraJobs.perl.**", true, 900, vec![plack()]),
+        ];
+
+        for calls in [in_place, returned] {
+            let mut acc = EvalStatsAccumulator::default();
+            acc.observe(calls);
+            let totals = acc.finish();
+
+            assert_eq!(
+                totals.subtrees,
+                vec![
+                    subtree(&["hydraJobs", "hello"], 100),
+                    subtree(&["hydraJobs", "perl", "moose"], 200),
+                    subtree(&["hydraJobs", "perl", "plack"], 300),
+                ]
+            );
+            let set = |path: &[&str], startup_ms| EvalSetCost {
+                path: segs(path),
+                startup_ms: Some(startup_ms),
+                peak_rss_mb: 2,
+            };
+            assert_eq!(
+                totals.sets,
+                vec![set(&["hydraJobs"], 400), set(&["hydraJobs", "perl"], 0)]
+            );
+        }
     }
 
     #[test]
     fn a_set_without_a_fresh_call_reports_no_startup() {
         let mut acc = EvalStatsAccumulator::default();
-        acc.observe(walk(300));
-        acc.observe(walk(400));
+        acc.observe(vec![walk(300)]);
+        acc.observe(vec![walk(400)]);
 
         let sets = acc.finish().sets;
         assert_eq!(sets.len(), 1);
@@ -336,8 +398,8 @@ mod tests {
     #[test]
     fn sums_totals_across_requests() {
         let mut acc = EvalStatsAccumulator::default();
-        acc.observe(call("packages.x86_64-linux.a", d(10, 2, 100), 500));
-        acc.observe(call("packages.x86_64-linux.a", d(5, 1, 50), 700));
+        acc.observe(vec![call("packages.x86_64-linux.a", d(10, 2, 100), 500)]);
+        acc.observe(vec![call("packages.x86_64-linux.a", d(5, 1, 50), 700)]);
         let r = acc.finish();
         assert_eq!(r.total_thunks, 15);
         assert_eq!(r.fn_calls, 3);
@@ -357,16 +419,16 @@ mod tests {
             )
         };
         let mut acc = EvalStatsAccumulator::default();
-        acc.observe(CallStats {
+        acc.observe(vec![CallStats {
             eval_ms: 50,
             attrs: vec![attr("hydraJobs.a", 60, 30), attr("hydraJobs.b", 30, 15)],
             ..call("hydraJobs.*", d(100, 0, 0), 0)
-        });
-        acc.observe(CallStats {
+        }]);
+        acc.observe(vec![CallStats {
             eval_ms: 20,
             attrs: vec![attr("hydraJobs.c", 40, 20)],
             ..call("hydraJobs.*", d(40, 0, 0), 0)
-        });
+        }]);
 
         let row = |attr: &str, thunks, eval_ms| {
             (
@@ -392,22 +454,22 @@ mod tests {
     #[test]
     fn heap_peak_is_max_gauge_not_sum() {
         let mut acc = EvalStatsAccumulator::default();
-        acc.observe(call(
+        acc.observe(vec![call(
             "a",
             StatsDelta {
                 gc_heap_size: 900,
                 ..d(0, 0, 0)
             },
             0,
-        ));
-        acc.observe(call(
+        )]);
+        acc.observe(vec![call(
             "a",
             StatsDelta {
                 gc_heap_size: 300,
                 ..d(0, 0, 0)
             },
             0,
-        ));
+        )]);
         assert_eq!(acc.finish().peak_heap_bytes, 900);
     }
 }
