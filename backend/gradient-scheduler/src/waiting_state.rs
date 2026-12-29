@@ -1241,17 +1241,20 @@ fn eval_blocked_on_unrecorded_inputs_sql() -> String {
 }
 
 async fn eval_blocking_shared_builds(
-    db: &WorkerDb,
+    db: &impl sea_orm::ConnectionTrait,
     evaluation_id: EvaluationId,
 ) -> Result<Vec<MDerivationBuild>> {
-    use sea_orm::sea_query::{Expr, Query};
+    use sea_orm::sea_query::{Expr, ExprTrait, Query};
     let named = Query::select()
         .column(CBuildJob::DerivationBuild)
         .from(EBuildJob::default())
         .and_where(CBuildJob::Evaluation.eq(evaluation_id))
         .to_owned();
     EDerivationBuild::find()
-        .filter(CDerivationBuild::Id.in_subquery(named))
+        .filter(ExprTrait::is(
+            CDerivationBuild::Id.in_subquery(named),
+            Expr::Constant(Value::Bool(Some(true))),
+        ))
         .filter(Expr::cust(
             gradient_db::graph::predicates::evaluation_unfinished_predicate("derivation_build"),
         ))
@@ -2248,6 +2251,21 @@ pub(crate) mod tests {
         db.finish().await;
 
         assert_eq!(rows.len() as i64, WAITING_BUILDS);
+        assert!(read <= 20 * WAITING_BUILDS, "{read}");
+    }
+
+    #[tokio::test]
+    async fn search_for_pending_builds_with_old_statistics_reads_rows_linearly_in_waiting_builds() {
+        let evaluation = EvaluationId::now_v7();
+        let db = database_with_waiting_builds_and_old_statistics(evaluation).await;
+        let txn = db.connection().begin().await.unwrap();
+        let before = count_of_rows_read(&txn).await;
+        let pending = eval_blocking_shared_builds(&txn, evaluation).await.unwrap();
+        let read = count_of_rows_read(&txn).await - before;
+        txn.commit().await.unwrap();
+        db.finish().await;
+
+        assert_eq!(pending.len() as i64, WAITING_BUILDS);
         assert!(read <= 20 * WAITING_BUILDS, "{read}");
     }
 }
