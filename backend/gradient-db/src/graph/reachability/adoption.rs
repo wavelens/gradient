@@ -66,6 +66,7 @@ fn adopt_insert() -> &'static str {
      (now() AT TIME ZONE 'UTC') \
      FROM pending p CROSS JOIN LATERAL (SELECT db.id FROM derivation_build db \
                                         WHERE db.derivation = p.derivation OFFSET 0) db \
+     ORDER BY p.evaluation, p.derivation \
      ON CONFLICT (evaluation, derivation) DO NOTHING \
      RETURNING evaluation, derivation"
 }
@@ -558,6 +559,72 @@ mod tests {
         assert_eq!(one_evaluation, expected_one);
         assert_eq!(live, expected_live);
         assert!(again.pairs.is_empty());
+    }
+
+    #[tokio::test]
+    async fn missing_build_job_inserts_order_by_evaluation_and_derivation() {
+        let root = "1";
+        let chain = ["2", "3", "4", "5", "6", "7", "8", "9"];
+        let evaluations = [EvaluationId::now_v7(), EvaluationId::now_v7()];
+        let mut shape = gradient_fixtures::shape::shape().evaluation(evaluations[1]);
+        let mut deeper = None;
+        for key in chain.into_iter().chain([root]) {
+            shape = shape.derivation(&path(key)).inputs_recorded().probed();
+            if let Some(deeper) = deeper.replace(key) {
+                shape = shape.depends_on(&path(deeper));
+            }
+        }
+        for evaluation in evaluations {
+            shape = shape
+                .evaluation(evaluation)
+                .evaluation_status(EvaluationStatus::Building)
+                .derivation(&path(root))
+                .job();
+        }
+        let db = shape.into_database().await;
+        db.execute(&format!(
+            "UPDATE derivation_build SET wanted = derivation = '{}'",
+            db.id_of(&path(root)).await
+        ))
+        .await;
+        let connection = db.connection();
+        let root_id = [db.id_of(&path(root)).await];
+        let below_root = [db.id_of(&path("9")).await];
+
+        let mut inserted = Vec::new();
+        for statement in [
+            "one evaluation",
+            "live evaluations",
+            "below named, ignoring wanted",
+            "unnamed below",
+        ] {
+            let transaction = connection.begin().await.unwrap();
+            let adopted = match statement {
+                "one evaluation" => adopt_pending_closure(&transaction, evaluations[0]).await,
+                "live evaluations" => adopt_pending_closures(&transaction).await,
+                "unnamed below" => adopt_unnamed_below(&transaction, &root_id).await,
+                _ => adopt_unnamed_below_for_live_evaluations(&transaction, &below_root).await,
+            };
+            transaction.rollback().await.unwrap();
+            inserted.push((statement, adopted.unwrap().pairs));
+        }
+        let expected = sorted_pairs(
+            &db,
+            &evaluations
+                .iter()
+                .flat_map(|evaluation| chain.map(|key| (*evaluation, key)))
+                .collect::<Vec<_>>(),
+        )
+        .await;
+        db.finish().await;
+
+        for (statement, pairs) in inserted {
+            let expected = match statement {
+                "one evaluation" => &expected[..chain.len()],
+                _ => &expected[..],
+            };
+            assert_eq!(pairs, expected, "{statement}");
+        }
     }
 
     #[tokio::test]
