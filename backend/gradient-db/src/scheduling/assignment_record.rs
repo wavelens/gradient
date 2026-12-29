@@ -730,6 +730,22 @@ pub async fn find_open_dispatched_job<C: ConnectionTrait>(
         .await
 }
 
+pub async fn lock_assignment_if_open(
+    txn: &DatabaseTransaction,
+    assignment: DispatchedJobId,
+) -> Result<bool, DbErr> {
+    let open = EDispatchedJob::find_by_id(assignment)
+        .select_only()
+        .column(CDispatchedJob::Id)
+        .filter(CDispatchedJob::FinishedAt.is_null())
+        .lock(LockType::Share)
+        .into_tuple::<DispatchedJobId>()
+        .one(txn)
+        .await?;
+
+    Ok(open.is_some())
+}
+
 pub async fn find_open_dispatched_jobs<C: ConnectionTrait>(
     db: &C,
     job_ids: &[String],

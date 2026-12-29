@@ -918,17 +918,18 @@ impl<'a> InboundContext<'a> {
                 finished,
                 held,
             } => {
-                match self.owns_split_member(&job_id).await {
-                    Ok(true) => {
+                let assignment = self.active.assignment_id(&job_id);
+                match (self.owns_split_member(&job_id).await, assignment) {
+                    (Ok(true), Some(assignment)) => {
                         self.queue_owned_split_member_finished_shard_hold_unapplied_finished_shards_and_spawn_answer_task(
-                            job_id, have_source, finished, held,
+                            job_id, assignment, have_source, finished, held,
                         )
                         .await;
                     }
-                    Ok(false) => {
+                    (Ok(_), _) => {
                         send_reply(self.writer, job_id, EvalShardOutcome::Finished).await;
                     }
-                    Err(_) => return false,
+                    (Err(_), _) => return false,
                 }
                 true
             }
@@ -1450,6 +1451,7 @@ impl<'a> InboundContext<'a> {
     async fn queue_owned_split_member_finished_shard_hold_unapplied_finished_shards_and_spawn_answer_task(
         &self,
         job_id: String,
+        assignment: DispatchedJobId,
         have_source: bool,
         finished: Option<FinishedShard>,
         held: Vec<String>,
@@ -1459,13 +1461,25 @@ impl<'a> InboundContext<'a> {
                 .queue_finished_shard_report_as_unapplied(job_id.clone(), finished)
                 .await;
         }
-        let held = self
+        let list_unsaved_finished_shards = self
             .job_events
-            .held_shard_ids_including_queued_job_finishes(&job_id, held);
+            .finished_shard_ids_with_unsaved_reports(&job_id);
         let (scheduler, writer) = (Arc::clone(self.scheduler), self.writer.clone());
+        let (worker_id, active) = (self.peer_id.to_owned(), self.active.clone());
         self.handles.db.shutdown.spawn(async move {
-            answer_split_member_eval_shard_request(&scheduler, &writer, job_id, have_source, held)
+            let outcome = scheduler
+                .reply_when_work_ready(
+                    &worker_id,
+                    &job_id,
+                    assignment,
+                    have_source,
+                    &held,
+                    list_unsaved_finished_shards,
+                )
                 .await;
+            if active.assignment_id(&job_id) == Some(assignment) {
+                answer_split_member_eval_shard_request(&scheduler, &writer, job_id, outcome).await;
+            }
         })
     }
 
@@ -5329,6 +5343,30 @@ mod eval_shard_request_tests {
         member: u16,
         have_source: bool,
     ) -> EvalShardOutcome {
+        reply_to_assignment(split, member, have_source, |same| same)
+            .await
+            .expect("reply sent")
+    }
+
+    async fn reply_to_assignment(
+        split: MEvalSplit,
+        member: u16,
+        have_source: bool,
+        assignment_at_reply: impl Fn(DispatchedJobId) -> DispatchedJobId,
+    ) -> Option<EvalShardOutcome> {
+        let assignment = DispatchedJobId::now_v7();
+        let active_job = |assignment_id| ActiveJob {
+            assignment_id,
+            pending: pending_eval(),
+            cluster: None,
+            input_closure_set: Default::default(),
+            drv_probe_words: Vec::new(),
+            cache_full_refusal: false,
+        };
+        let open_assignment = std::collections::BTreeMap::from([(
+            "id",
+            sea_orm::Value::Uuid(Some(assignment.into_inner())),
+        )]);
         let job_id = format!("eval:{}:{member}", split.evaluation);
         let evaluating = gradient_entity::evaluation::Model {
             id: split.evaluation,
@@ -5336,6 +5374,9 @@ mod eval_shard_request_tests {
             ..Default::default()
         };
         let db = mock_db()
+            .append_exec_results([gradient_fixtures::mock::exec_ok()])
+            .append_query_results([vec![gradient_entity::worker_connection::Model::default()]])
+            .append_query_results([vec![open_assignment]])
             .append_query_results([vec![split]])
             .append_query_results([vec![evaluating]])
             .into_connection();
@@ -5343,30 +5384,42 @@ mod eval_shard_request_tests {
         let (mut session, mut sent, _admitted) = TestSession::new(&state).await;
         let pending = pending_eval();
         let (port, _signals) = tokio::sync::mpsc::unbounded_channel();
+        let port: Arc<dyn gradient_pool::session_port::SessionPort> = Arc::new(port);
+        let evals = gradient_wire::types::GradientCapabilities {
+            eval: true,
+            ..Default::default()
+        };
+        let project = ProjectAccess::OnlyListedProjects(HashSet::from([pending.project_id()]));
+        let facts = || gradient_scheduler::ConnectionFacts {
+            reclaims_jobs: true,
+            protocol_version: *gradient_wire::PROTO_VERSIONS.end(),
+            ..Default::default()
+        };
         session
             .scheduler
-            .reattach_worker(
+            .register_worker(
                 "w1",
-                gradient_wire::types::GradientCapabilities {
-                    eval: true,
-                    ..Default::default()
-                },
-                ProjectAccess::OnlyListedProjects(HashSet::from([pending.project_id()])),
-                Arc::new(port),
-                vec![Reattached::single(
-                    job_id.clone(),
-                    DispatchedJobId::now_v7(),
-                    pending,
-                )],
-                gradient_scheduler::ConnectionFacts {
-                    reclaims_jobs: true,
-                    protocol_version: *gradient_wire::PROTO_VERSIONS.end(),
-                    ..Default::default()
-                },
+                evals.clone(),
+                project.clone(),
+                Arc::clone(&port),
+                facts(),
                 tokio::sync::mpsc::unbounded_channel().0,
             )
             .await
             .expect("the worker registers");
+        session
+            .scheduler
+            .reattach_worker(
+                "w1",
+                evals,
+                project,
+                port,
+                vec![Reattached::single(job_id.clone(), assignment, pending)],
+                facts(),
+                tokio::sync::mpsc::unbounded_channel().0,
+            )
+            .await
+            .expect("the worker gets its job back");
         session.job_events = JobEvents::spawn(&state.shutdown, "w1", NeverFinishingApplyJobEvent);
         session
             .job_events
@@ -5377,18 +5430,31 @@ mod eval_shard_request_tests {
             .await;
 
         let (ctx, _uploads) = session.split();
-        ctx.queue_owned_split_member_finished_shard_hold_unapplied_finished_shards_and_spawn_answer_task(
-            job_id, have_source, None, Vec::new(),
+        let answer = ctx.queue_owned_split_member_finished_shard_hold_unapplied_finished_shards_and_spawn_answer_task(
+            job_id.clone(), assignment, have_source, None, vec!["a shard".to_owned()],
         )
         .await;
-        let reply = tokio::time::timeout(Duration::from_secs(5), sent.recv())
+        ctx.active
+            .insert(job_id, active_job(assignment_at_reply(assignment)));
+        tokio::time::timeout(Duration::from_secs(5), answer)
             .await
             .expect("answered while the job event lane is blocked")
-            .expect("reply sent");
+            .expect("the answer task ends");
+        let reply = sent.try_recv().ok()?;
         let ServerMessage::EvalShardReply { outcome, .. } = decode(reply) else {
             panic!("expected an eval shard reply");
         };
-        outcome
+        Some(outcome)
+    }
+
+    #[tokio::test]
+    async fn reply_for_an_earlier_assignment_of_the_job_is_not_sent() {
+        let next_assignment = |_| DispatchedJobId::now_v7();
+
+        assert_eq!(
+            reply_to_assignment(split(true, false), 1, false, next_assignment).await,
+            None
+        );
     }
 
     #[tokio::test]

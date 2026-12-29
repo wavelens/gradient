@@ -5,17 +5,19 @@
  */
 
 use std::collections::{BTreeSet, HashMap};
+use std::time::Duration;
 
 use anyhow::Result;
 use gradient_db::eval_costs::TaskEvalCosts;
 use gradient_db::eval_shards::{self, NewShard};
+use gradient_db::scheduling::assignment_record::lock_assignment_if_open;
 use gradient_entity::cluster_member::{Column as CClusterMember, Entity as EClusterMember};
 use gradient_entity::eval_shard::Model as MEvalShard;
 use gradient_entity::eval_split::{
     Column as CEvalSplit, Entity as EEvalSplit, Model as MEvalSplit,
 };
 use gradient_entity::evaluation::Entity as EEvaluation;
-use gradient_types::ids::{EvalShardId, EvaluationId};
+use gradient_types::ids::{DispatchedJobId, EvalShardId, EvaluationId};
 use gradient_wire::types::{
     BuildFailureKind, EvalShard, EvalShardOutcome, EvalShardSpec, FinishedShard,
 };
@@ -24,7 +26,8 @@ use sea_orm::{
     ColumnTrait, ConnectionTrait, DatabaseTransaction, EntityTrait, PaginatorTrait, QueryFilter,
     TransactionTrait,
 };
-use tracing::{info, warn};
+use tokio::time::{Instant, sleep_until};
+use tracing::{Instrument as _, debug_span, info, warn};
 
 use super::planner::{CostIndex, ListedSet, plan_shards};
 use super::split_params;
@@ -33,6 +36,7 @@ use crate::jobs::parse_eval_job_key;
 use crate::{ReportedTimeline, Scheduler};
 
 pub const RETRY_AFTER_MS: u32 = 1000;
+const MAX_SHARD_WAIT: Duration = Duration::from_secs(20);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MemberView {
@@ -86,43 +90,94 @@ pub fn next_step(split: &SplitView, member: &MemberView) -> NextStep {
 }
 
 impl Scheduler {
-    pub async fn eval_shard_request(
+    pub async fn reply_when_work_ready(
         &self,
+        worker_id: &str,
         job_id: &str,
+        assignment: DispatchedJobId,
         have_source: bool,
         held: &[String],
-    ) -> Result<EvalShardOutcome> {
-        let Some((split, index)) = self.split_of(job_id).await? else {
+        list_unsaved_finished_shards: impl Fn() -> Vec<String>,
+    ) -> Result<Option<EvalShardOutcome>> {
+        let connection = self.current_worker_connection_id(worker_id);
+        let request = self.waiting_requests_by_job.insert(job_id);
+        let is_current = || {
+            !request.was_replaced()
+                && connection.is_some()
+                && self.current_worker_connection_id(worker_id) == connection
+        };
+        let wait_ends = Instant::now() + MAX_SHARD_WAIT;
+        loop {
+            let unfinished = [held.to_vec(), list_unsaved_finished_shards()].concat();
+            let outcome = self
+                .eval_shard_request(job_id, assignment, have_source, &unfinished, &is_current)
+                .instrument(debug_span!("shard_queue_poll", %job_id))
+                .await?;
+            let Some(outcome) = outcome else {
+                return Ok((!request.was_replaced()).then(wait));
+            };
+            let is_waiting = matches!(outcome, EvalShardOutcome::Wait { .. });
+            if !is_waiting || !held.is_empty() || Instant::now() >= wait_ends {
+                return Ok(Some(outcome));
+            }
+
+            let recheck = Instant::now() + self.waiting_requests_by_job.max_recheck_wait;
+            tokio::select! {
+                biased;
+                () = self.db.shutdown.cancelled() => return Ok(Some(outcome)),
+                () = request.wakeup.notified() => {}
+                () = sleep_until(recheck.min(wait_ends)) => {}
+            }
+        }
+    }
+
+    async fn eval_shard_request(
+        &self,
+        job_id: &str,
+        assignment: DispatchedJobId,
+        have_source: bool,
+        held: &[String],
+        is_current: impl Fn() -> bool,
+    ) -> Result<Option<EvalShardOutcome>> {
+        let txn = self.db.worker_db.begin().await?;
+        if !lock_assignment_if_open(&txn, assignment).await? || !is_current() {
+            return Ok(None);
+        }
+        let Some((split, index)) = split_of(&txn, job_id).await? else {
             info!(%job_id, "shard request from a job that is not a split evaluation member");
-            return Ok(EvalShardOutcome::Finished);
+            return Ok(Some(EvalShardOutcome::Finished));
         };
         let evaluation_is_active = EEvaluation::find_by_id(split.evaluation)
-            .one(&self.db.worker_db)
+            .one(&txn)
             .await?
             .is_some_and(|evaluation| evaluation.status.is_active());
         if !evaluation_is_active {
             info!(%job_id, evaluation = %split.evaluation, "shard request for an evaluation that has ended");
-            return Ok(EvalShardOutcome::Finished);
+            return Ok(Some(EvalShardOutcome::Finished));
         }
 
         let member = MemberView {
             have_source,
             is_primary: index == 0,
         };
-        let outcome = match next_step(&SplitView::from(&split), &member) {
-            NextStep::Wait => wait(),
-            NextStep::Source(store_path, fingerprint) => EvalShardOutcome::Source {
+        match next_step(&SplitView::from(&split), &member) {
+            NextStep::Wait => Ok(Some(wait())),
+            NextStep::Source(store_path, fingerprint) => Ok(Some(EvalShardOutcome::Source {
                 store_path,
                 fingerprint,
-            },
-            NextStep::Plan => EvalShardOutcome::Plan,
+            })),
+            NextStep::Plan => Ok(Some(EvalShardOutcome::Plan)),
             NextStep::Take => {
-                self.requeue_lost_shards_and_take_next_shard(job_id, held)
-                    .await?
+                self.requeue_lost_shards_and_take_next_shard(
+                    txn,
+                    split.evaluation,
+                    job_id,
+                    held,
+                    is_current,
+                )
+                .await
             }
-        };
-
-        Ok(outcome)
+        }
     }
 
     pub async fn mark_shard_done_and_insert_deferred_shards(
@@ -147,7 +202,7 @@ impl Scheduler {
         let deferred = if finished.deferred.is_empty() {
             Vec::new()
         } else {
-            let Some((split, _)) = self.split_of(job_id).await? else {
+            let Some((split, _)) = split_of(&self.db.worker_db, job_id).await? else {
                 return Ok(());
             };
             self.planned_shards(&split, finished.deferred).await?
@@ -155,39 +210,47 @@ impl Scheduler {
         let txn = self.db.worker_db.begin().await?;
         finish(&txn, job_id, &finished.id, deferred).await?;
         txn.commit().await?;
+        if let Some((evaluation, _)) = parse_eval_job_key(job_id) {
+            self.waiting_requests_by_job.wake_for_evaluation(evaluation);
+        }
 
         Ok(())
     }
 
     async fn requeue_lost_shards_and_take_next_shard(
         &self,
+        txn: DatabaseTransaction,
+        evaluation: EvaluationId,
         job_id: &str,
         held: &[String],
-    ) -> Result<EvalShardOutcome> {
-        let Some((evaluation, _)) = parse_eval_job_key(job_id) else {
-            return Ok(EvalShardOutcome::Finished);
-        };
+        is_current: impl Fn() -> bool,
+    ) -> Result<Option<EvalShardOutcome>> {
         let held: Vec<EvalShardId> = held.iter().filter_map(|id| id.parse().ok()).collect();
-        let txn = self.db.worker_db.begin().await?;
-        let mut stale = eval_shards::requeue_shards_of(&txn, evaluation, job_id, &held).await?;
-        stale.extend(
+        let own = eval_shards::requeue_shards_of(&txn, evaluation, job_id, &held).await?;
+        let unassigned =
             eval_shards::requeue_running_shards_whose_job_has_no_open_assignment(&txn, evaluation)
-                .await?,
-        );
+                .await?;
+        let failed = [own.failed, unassigned.failed].concat();
 
         let outcome = match eval_shards::take_shard(&txn, evaluation, job_id).await? {
             Some(shard) => EvalShardOutcome::Shard(given_shard(&txn, shard).await?),
             None if eval_shards::has_open_shards(&txn, evaluation).await? => wait(),
             None => EvalShardOutcome::Finished,
         };
+        if !is_current() {
+            return Ok(None);
+        }
         txn.commit().await?;
+        if own.any_requeued || unassigned.any_requeued || !failed.is_empty() {
+            self.waiting_requests_by_job.wake_for_evaluation(evaluation);
+        }
         if let EvalShardOutcome::Shard(shard) = &outcome {
             self.shards_taken_after_drop
                 .record_taken_shard(job_id, &shard.id);
         }
-        self.record_failed_shards(job_id, &stale).await;
+        self.record_failed_shards(job_id, &failed).await;
 
-        Ok(outcome)
+        Ok(Some(outcome))
     }
 
     pub async fn eval_source_ready(
@@ -213,7 +276,7 @@ impl Scheduler {
         store_path: String,
         fingerprint: String,
     ) -> Result<SourceRecord> {
-        let Some((split, 0)) = self.split_of(job_id).await? else {
+        let Some((split, 0)) = split_of(&self.db.worker_db, job_id).await? else {
             warn!(%job_id, "eval source report from a job that is not a split primary");
             return Ok(SourceRecord::Skipped);
         };
@@ -225,6 +288,8 @@ impl Scheduler {
             .exec(&self.db.worker_db)
             .await;
         let Err(e) = stored else {
+            self.waiting_requests_by_job
+                .wake_for_evaluation(split.evaluation);
             return Ok(SourceRecord::Stored);
         };
         if split.planned_at.is_some() {
@@ -259,7 +324,7 @@ impl Scheduler {
     }
 
     pub async fn record_eval_plan(&self, job_id: &str, specs: Vec<EvalShardSpec>) -> Result<()> {
-        let Some((split, 0)) = self.split_of(job_id).await? else {
+        let Some((split, 0)) = split_of(&self.db.worker_db, job_id).await? else {
             warn!(%job_id, "shard plan from a job that is not a split primary");
             return Ok(());
         };
@@ -275,6 +340,8 @@ impl Scheduler {
             eval_shards::insert_shards(&txn, split.evaluation, &shards, None).await?;
         }
         txn.commit().await?;
+        self.waiting_requests_by_job
+            .wake_for_evaluation(split.evaluation);
 
         Ok(())
     }
@@ -296,17 +363,18 @@ impl Scheduler {
 
         Ok(packed(&costs, usize::try_from(members).unwrap_or(1), specs))
     }
+}
 
-    pub(crate) async fn split_of(&self, job_id: &str) -> Result<Option<(MEvalSplit, u16)>> {
-        let Some((evaluation, index)) = parse_eval_job_key(job_id) else {
-            return Ok(None);
-        };
-        let split = EEvalSplit::find_by_id(evaluation)
-            .one(&self.db.worker_db)
-            .await?;
+pub(crate) async fn split_of<C: ConnectionTrait>(
+    db: &C,
+    job_id: &str,
+) -> Result<Option<(MEvalSplit, u16)>> {
+    let Some((evaluation, index)) = parse_eval_job_key(job_id) else {
+        return Ok(None);
+    };
+    let split = EEvalSplit::find_by_id(evaluation).one(db).await?;
 
-        Ok(split.map(|split| (split, index)))
-    }
+    Ok(split.map(|split| (split, index)))
 }
 
 async fn given_shard(txn: &DatabaseTransaction, shard: MEvalShard) -> Result<EvalShard> {
@@ -452,15 +520,23 @@ impl PlanInput {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gradient_entity::cluster_job::ClusterJobStatus;
     use gradient_entity::eval_shard::{EvalShardState, Model as MEvalShard};
+    use gradient_fixtures::database::TestDatabase;
     use gradient_fixtures::mock::mock_db;
+    use gradient_fixtures::shape::shape;
     use gradient_test_support::state::TestState;
-    use gradient_types::ids::ClusterJobId;
+    use gradient_types::ids::{ClusterJobId, WorkerConnectionId};
     use sea_orm::DatabaseConnection;
     use std::collections::BTreeMap;
 
     fn scheduler(db: DatabaseConnection) -> Scheduler {
         Scheduler::new(TestState::new().worker_db(db).build())
+    }
+
+    fn open_assignment() -> [Vec<BTreeMap<&'static str, sea_orm::Value>>; 1] {
+        let id = sea_orm::Value::Uuid(Some(DispatchedJobId::now_v7().into_inner()));
+        [vec![BTreeMap::from([("id", id)])]]
     }
 
     fn split(evaluation: EvaluationId, source: bool, planned: bool) -> MEvalSplit {
@@ -496,6 +572,7 @@ mod tests {
     async fn member_of_failed_evaluation_gets_finished_reply_instead_of_next_shard() {
         let evaluation = EvaluationId::now_v7();
         let db = mock_db()
+            .append_query_results(open_assignment())
             .append_query_results([vec![split(evaluation, true, true)]])
             .append_query_results([vec![evaluation_with_status(
                 evaluation,
@@ -504,11 +581,17 @@ mod tests {
             .into_connection();
 
         let outcome = scheduler(db)
-            .eval_shard_request(&format!("eval:{evaluation}:1"), true, &[])
+            .eval_shard_request(
+                &format!("eval:{evaluation}:1"),
+                DispatchedJobId::now_v7(),
+                true,
+                &[],
+                || true,
+            )
             .await
             .expect("reply");
 
-        assert_eq!(outcome, EvalShardOutcome::Finished);
+        assert_eq!(outcome, Some(EvalShardOutcome::Finished));
     }
 
     #[test]
@@ -578,93 +661,213 @@ mod tests {
     async fn a_companion_waits_until_the_plan_is_in() {
         let evaluation = EvaluationId::now_v7();
         let db = mock_db()
+            .append_query_results(open_assignment())
             .append_query_results([vec![split(evaluation, true, false)]])
             .append_query_results([vec![evaluating(evaluation)]])
             .into_connection();
         let scheduler = scheduler(db);
 
         let outcome = scheduler
-            .eval_shard_request(&format!("eval:{evaluation}:1"), true, &[])
+            .eval_shard_request(
+                &format!("eval:{evaluation}:1"),
+                DispatchedJobId::now_v7(),
+                true,
+                &[],
+                || true,
+            )
             .await
             .expect("reply");
 
         assert_eq!(
             outcome,
-            EvalShardOutcome::Wait {
+            Some(EvalShardOutcome::Wait {
                 retry_after_ms: RETRY_AFTER_MS
-            }
+            })
         );
+    }
+
+    struct SplitWithOneShard {
+        db: TestDatabase,
+        scheduler: Scheduler,
+        job: String,
+        assignment: DispatchedJobId,
+    }
+
+    impl SplitWithOneShard {
+        async fn new() -> Self {
+            let (evaluation, cluster) = (EvaluationId::now_v7(), ClusterJobId::now_v7());
+            let job = crate::jobs::eval_job_key(evaluation, 1);
+            let now = gradient_types::now();
+            let db = shape()
+                .evaluation(evaluation)
+                .eval_assignment()
+                .assignment_option(|a| a.job_id = Some(job.clone()))
+                .cluster(cluster, false, 2, ClusterJobStatus::Running, 1, now)
+                .eval_split_of(cluster)
+                .into_database()
+                .await;
+            db.execute("UPDATE evaluation SET status = 1").await;
+            db.execute(
+                "UPDATE eval_split SET source_store_path = '/nix/store/s', fingerprint = 'f', planned_at = now()",
+            )
+            .await;
+            let shard = NewShard {
+                pattern: "packages.*".into(),
+                ..Default::default()
+            };
+            eval_shards::insert_shards(&db.connection(), evaluation, &[shard], None)
+                .await
+                .expect("planned shard");
+            let assignment = db.rows::<gradient_entity::dispatched_job::Entity>().await[0].id;
+            let scheduler = scheduler(db.connection());
+            scheduler
+                .worker_connection_ids
+                .lock()
+                .insert("w1".into(), WorkerConnectionId::now_v7());
+
+            Self {
+                scheduler,
+                db,
+                job,
+                assignment,
+            }
+        }
+
+        async fn ask(
+            &self,
+            held: &[String],
+            is_current: impl Fn() -> bool,
+        ) -> Option<EvalShardOutcome> {
+            self.scheduler
+                .eval_shard_request(&self.job, self.assignment, true, held, is_current)
+                .await
+                .expect("reply")
+        }
+
+        async fn shard_states(&self) -> Vec<(EvalShardState, i16)> {
+            let rows = self.db.rows::<gradient_entity::eval_shard::Entity>().await;
+            rows.iter().map(|row| (row.state, row.attempts)).collect()
+        }
     }
 
     #[tokio::test]
     async fn a_queued_finish_keeps_the_unlisted_shard_running_until_applied() {
-        use gradient_entity::cluster_job::ClusterJobStatus;
-        use gradient_fixtures::shape::shape;
+        let split = SplitWithOneShard::new().await;
 
-        let (evaluation, cluster) = (EvaluationId::now_v7(), ClusterJobId::now_v7());
-        let job = crate::jobs::eval_job_key(evaluation, 1);
-        let db = shape()
-            .evaluation(evaluation)
-            .eval_assignment()
-            .assignment_option(|a| a.job_id = Some(job.clone()))
-            .cluster(
-                cluster,
-                false,
-                2,
-                ClusterJobStatus::Running,
-                1,
-                gradient_types::now(),
-            )
-            .eval_split_of(cluster)
-            .into_database()
-            .await;
-        let shard = NewShard {
-            pattern: "packages.*".into(),
-            ..Default::default()
-        };
-        eval_shards::insert_shards(&db.connection(), evaluation, &[shard], None)
-            .await
-            .expect("planned shard");
-        let scheduler = scheduler(db.connection());
-
-        let EvalShardOutcome::Shard(taken) = scheduler
-            .requeue_lost_shards_and_take_next_shard(&job, &[])
-            .await
-            .expect("take")
-        else {
+        let Some(EvalShardOutcome::Shard(taken)) = split.ask(&[], || true).await else {
             panic!("Scheduled shards receive assignments.");
         };
-        let queued_finish = [taken.id.clone()];
         assert_eq!(
-            scheduler
-                .requeue_lost_shards_and_take_next_shard(&job, &queued_finish)
-                .await
-                .expect("take"),
-            wait(),
+            split.ask(std::slice::from_ref(&taken.id), || true).await,
+            Some(wait()),
             "The job replies Wait until the reported finish is applied."
         );
-        let rows = db.rows::<gradient_entity::eval_shard::Entity>().await;
         assert_eq!(
-            rows.iter()
-                .map(|row| (row.state, row.attempts))
-                .collect::<Vec<_>>(),
+            split.shard_states().await,
             [(EvalShardState::Running, 0)],
             "Shards with a completion report in the queue never return to the queue."
         );
 
-        let txn = scheduler.db.worker_db.begin().await.expect("begin");
-        finish(&txn, &job, &taken.id, Vec::new())
+        let txn = split.db.connection().begin().await.expect("begin");
+        finish(&txn, &split.job, &taken.id, Vec::new())
             .await
             .expect("finish");
         txn.commit().await.expect("commit");
         assert_eq!(
-            scheduler
-                .requeue_lost_shards_and_take_next_shard(&job, &[])
-                .await
-                .expect("take"),
-            EvalShardOutcome::Finished
+            split.ask(&[], || true).await,
+            Some(EvalShardOutcome::Finished)
         );
-        db.finish().await;
+        split.db.finish().await;
+    }
+
+    #[tokio::test]
+    async fn a_request_with_a_closed_assignment_takes_no_shard() {
+        let split = SplitWithOneShard::new().await;
+        split
+            .db
+            .execute("UPDATE dispatched_job SET finished_at = now(), outcome = 0")
+            .await;
+
+        assert_eq!(split.ask(&[], || true).await, None);
+        assert_eq!(split.shard_states().await, [(EvalShardState::Queued, 0)]);
+        split.db.finish().await;
+    }
+
+    #[tokio::test]
+    async fn a_request_replaced_during_the_take_returns_its_shard() {
+        let split = SplitWithOneShard::new().await;
+        let checks = std::cell::Cell::new(0);
+        let current_only_before_the_take = || checks.replace(checks.get() + 1) == 0;
+
+        assert_eq!(split.ask(&[], current_only_before_the_take).await, None);
+        assert_eq!(split.shard_states().await, [(EvalShardState::Queued, 0)]);
+        split.db.finish().await;
+    }
+
+    #[tokio::test]
+    async fn a_request_without_a_worker_connection_takes_no_shard() {
+        let split = SplitWithOneShard::new().await;
+        split.scheduler.worker_connection_ids.lock().clear();
+
+        let reply = split
+            .scheduler
+            .reply_when_work_ready("w1", &split.job, split.assignment, true, &[], Vec::new)
+            .await
+            .expect("reply");
+
+        assert_eq!(reply, Some(wait()));
+        assert_eq!(split.shard_states().await, [(EvalShardState::Queued, 0)]);
+        split.db.finish().await;
+    }
+
+    #[tokio::test]
+    async fn a_shard_that_goes_back_into_the_queue_wakes_the_waiting_members() {
+        let split = SplitWithOneShard::new().await;
+        let (evaluation, _) = parse_eval_job_key(&split.job).expect("a job key");
+        split.ask(&[], || true).await;
+        let other_member = split
+            .scheduler
+            .waiting_requests_by_job
+            .insert(&crate::jobs::eval_job_key(evaluation, 2));
+
+        split.ask(&[], || true).await;
+
+        assert_eq!(split.shard_states().await, [(EvalShardState::Running, 1)]);
+        tokio::time::timeout(Duration::from_secs(1), other_member.wakeup.notified())
+            .await
+            .expect("the other member is awake");
+        split.db.finish().await;
+    }
+
+    #[tokio::test]
+    async fn a_server_shutdown_ends_the_wait_of_a_request() {
+        let mut split = SplitWithOneShard::new().await;
+        split
+            .db
+            .execute("UPDATE eval_split SET planned_at = NULL")
+            .await;
+        split.scheduler.waiting_requests_by_job.max_recheck_wait = Duration::from_secs(3600);
+
+        let request = split.scheduler.reply_when_work_ready(
+            "w1",
+            &split.job,
+            split.assignment,
+            true,
+            &[],
+            Vec::new,
+        );
+        let shutdown = async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            split.scheduler.db.shutdown.cancel();
+        };
+        let (reply, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(request, shutdown)
+        })
+        .await
+        .expect("the shutdown ends the wait");
+
+        assert_eq!(reply.expect("reply"), Some(wait()));
+        split.db.finish().await;
     }
 
     #[test]
@@ -744,6 +947,7 @@ mod tests {
         let evaluation = EvaluationId::now_v7();
         let job = format!("eval:{evaluation}:1");
         let db = mock_db()
+            .append_query_results(open_assignment())
             .append_query_results([vec![split(evaluation, true, true)]])
             .append_query_results([vec![evaluating(evaluation)]])
             .append_query_results([Vec::<MEvalShard>::new()])
@@ -756,10 +960,10 @@ mod tests {
         let scheduler = scheduler(db);
 
         let outcome = scheduler
-            .eval_shard_request(&job, true, &[])
+            .eval_shard_request(&job, DispatchedJobId::now_v7(), true, &[], || true)
             .await
             .expect("reply");
 
-        assert_eq!(outcome, EvalShardOutcome::Finished);
+        assert_eq!(outcome, Some(EvalShardOutcome::Finished));
     }
 }

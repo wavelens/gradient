@@ -4,13 +4,16 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-use gradient_db::eval_shards::{FailedShard, MAX_SHARD_ATTEMPTS, requeue_shards_of};
+use gradient_db::eval_shards::{
+    FailedShard, MAX_SHARD_ATTEMPTS, RequeuedShards, requeue_shards_of,
+};
 use gradient_graph::RecordBatch;
 use gradient_types::ids::EvaluationId;
 use tracing::{info, warn};
 
 use crate::Scheduler;
 use crate::cluster::{MemberOutcome, MemberReport};
+use crate::eval_split::reply::split_of;
 use crate::jobs::eval_job_key;
 
 impl Scheduler {
@@ -19,10 +22,12 @@ impl Scheduler {
             return false;
         }
 
-        let split = self.split_of(job_id).await.unwrap_or_else(|e| {
-            warn!(%job_id, error = %e, "split evaluation lookup failed");
-            None
-        });
+        let split = split_of(&self.db.worker_db, job_id)
+            .await
+            .unwrap_or_else(|e| {
+                warn!(%job_id, error = %e, "split evaluation lookup failed");
+                None
+            });
         let Some((split, index)) = split else {
             return false;
         };
@@ -44,7 +49,8 @@ impl Scheduler {
 
     async fn return_lost_shards(&self, evaluation: EvaluationId, job_id: &str) {
         match requeue_shards_of(&self.db.worker_db, evaluation, job_id, &[]).await {
-            Ok(failed) => {
+            Ok(RequeuedShards { failed, .. }) => {
+                self.waiting_requests_by_job.wake_for_evaluation(evaluation);
                 info!(%job_id, failed = failed.len(), "shards of a lost split member returned to the queue");
                 self.record_failed_shards(job_id, &failed).await;
             }

@@ -22,8 +22,8 @@ use gradient_fixtures::shape::shape;
 use gradient_pool::session_port::SessionSignal;
 use gradient_util::shutdown::Shutdown;
 use gradient_wire::types::{
-    BuildFailureKind, ClusterPeer, DiscoveredDerivation, EvalShardSpec, JobKind,
-    SPLIT_COMPANION_ROLE, SPLIT_PRIMARY_ROLE,
+    BuildFailureKind, ClusterPeer, DiscoveredDerivation, EvalShardOutcome, EvalShardSpec,
+    FinishedShard, JobKind, SPLIT_COMPANION_ROLE, SPLIT_PRIMARY_ROLE,
 };
 use sea_orm::{ConnectionTrait, TransactionTrait};
 
@@ -1753,6 +1753,322 @@ async fn second_instance_reports_reconnected_dispatch_row_unknown() {
     case.finish().await;
 }
 
+type AcceptedJob = (&'static str, String, DispatchedJobId);
+
+#[tokio::test]
+async fn waiting_split_member_is_answered_as_soon_as_there_is_work() {
+    let (c, e1, _) = cluster_ids();
+    let case = SchedulerCase::start(split_of_three(c, e1)).await;
+    let primary = eval_key(e1);
+    let seated = two_workers_accept_member_jobs(&case).await;
+    let companion = find_other_job(&seated, &primary);
+    let primary_job = seated
+        .iter()
+        .find(|(_, key, _)| *key == primary)
+        .expect("a worker holds the first job");
+
+    let source = send_request_change_check_reply(&case, companion, false, async {
+        case.scheduler
+            .record_eval_source(&primary, "/nix/store/source".into(), "fingerprint".into())
+            .await
+            .expect("the source is stored");
+    });
+    assert!(matches!(source.await, EvalShardOutcome::Source { .. }));
+
+    let held = ["a shard".to_owned()];
+    let busy = send_shard_request_check_reply(&case, companion, true, &held).await;
+    assert!(matches!(busy, Some(EvalShardOutcome::Wait { .. })));
+
+    let shard = send_request_change_check_reply(
+        &case,
+        companion,
+        true,
+        record_single_shard_eval(&case, &primary),
+    );
+    let EvalShardOutcome::Shard(shard) = shard.await else {
+        panic!("the companion gets the only shard");
+    };
+
+    let finished = send_request_change_check_reply(&case, primary_job, true, async {
+        let finished = FinishedShard {
+            id: shard.id,
+            deferred: Vec::new(),
+        };
+        case.scheduler
+            .mark_shard_done_and_insert_deferred_shards(companion.0, &companion.1, finished)
+            .await
+            .expect("the shard is done");
+    });
+    assert_eq!(finished.await, EvalShardOutcome::Finished);
+
+    case.signals(W1);
+    case.signals(W2);
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn waiting_request_of_a_disconnected_worker_takes_no_shard() {
+    let (c, e1, _) = cluster_ids();
+    let case = SchedulerCase::start(split_of_three(c, e1)).await;
+    let primary = eval_key(e1);
+    let seated = two_workers_accept_member_jobs(&case).await;
+    let companion = find_other_job(&seated, &primary);
+
+    let (reply, ()) = tokio::join!(
+        send_shard_request_check_reply(&case, companion, true, &[]),
+        async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            case.disconnect(companion.0).await;
+            record_single_shard_eval(&case, &primary).await;
+        }
+    );
+    assert!(
+        matches!(reply, Some(EvalShardOutcome::Wait { .. })),
+        "{reply:?}"
+    );
+    assert_eq!(taken_shard_attempts(&case).await, Vec::<i16>::new());
+
+    case.signals(W1);
+    case.signals(W2);
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn waiting_request_of_the_first_attempt_takes_no_shard_of_the_second_attempt() {
+    let (c, e1, _) = cluster_ids();
+    let case = SchedulerCase::start(split_of_three(c, e1)).await;
+    let primary = eval_key(e1);
+    let seated = two_workers_accept_member_jobs(&case).await;
+    let before = find_other_job(&seated, &primary);
+
+    let second_attempt = async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let seated = fail_primary_then_two_workers_accept_member_jobs(&case, &seated).await;
+        let after = find_other_job(&seated, &primary);
+        assert_eq!((before.0, &before.1), (after.0, &after.1));
+        assert_ne!(before.2, after.2);
+        tokio::join!(
+            send_shard_request_check_reply(&case, after, true, &[]),
+            async {
+                tokio::time::sleep(Duration::from_millis(1500)).await;
+                record_single_shard_eval(&case, &primary).await;
+            }
+        )
+        .0
+    };
+    let (old, new) = tokio::join!(
+        send_shard_request_check_reply(&case, before, true, &[]),
+        second_attempt
+    );
+
+    assert!(!matches!(old, Some(EvalShardOutcome::Shard(_))), "{old:?}");
+    assert!(matches!(new, Some(EvalShardOutcome::Shard(_))), "{new:?}");
+    assert_eq!(taken_shard_attempts(&case).await, [0]);
+    case.signals(W1);
+    case.signals(W2);
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn second_request_of_a_split_member_ends_its_waiting_first_request() {
+    let (c, e1, _) = cluster_ids();
+    let case = SchedulerCase::start(split_of_three(c, e1)).await;
+    let primary = eval_key(e1);
+    let seated = two_workers_accept_member_jobs(&case).await;
+    let companion = find_other_job(&seated, &primary);
+
+    let second_request = async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        send_shard_request_check_reply(&case, companion, true, &[]).await
+    };
+    let plan = async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        record_single_shard_eval(&case, &primary).await;
+    };
+    let (first, second, ()) = tokio::join!(
+        send_shard_request_check_reply(&case, companion, true, &[]),
+        second_request,
+        plan
+    );
+
+    assert_eq!(first, None);
+    assert!(
+        matches!(second, Some(EvalShardOutcome::Shard(_))),
+        "{second:?}"
+    );
+    assert_eq!(taken_shard_attempts(&case).await, [0]);
+    case.signals(W1);
+    case.signals(W2);
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn waiting_request_takes_no_shard_after_the_end_of_its_evaluation() {
+    for abort in [true, false] {
+        let (c, e1, _) = cluster_ids();
+        let case = SchedulerCase::start(split_of_three(c, e1)).await;
+        let primary = eval_key(e1);
+        let seated = two_workers_accept_member_jobs(&case).await;
+        let companion = find_other_job(&seated, &primary);
+
+        let end_evaluation = async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            if abort {
+                case.abort_evaluation(e1).await;
+            } else {
+                case.scheduler
+                    .mark_evaluation_failed_with_message(e1, "a test ends the evaluation")
+                    .await;
+            }
+            record_single_shard_eval(&case, &primary).await;
+        };
+        let (reply, ()) = tokio::join!(
+            send_shard_request_check_reply(&case, companion, true, &[]),
+            end_evaluation
+        );
+
+        assert!(
+            matches!(
+                reply,
+                Some(EvalShardOutcome::Finished | EvalShardOutcome::Wait { .. })
+            ),
+            "abort {abort}: {reply:?}"
+        );
+        assert_eq!(taken_shard_attempts(&case).await, Vec::<i16>::new());
+        case.signals(W1);
+        case.signals(W2);
+        case.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn waiting_request_takes_no_shard_after_a_server_restart() {
+    let (c, e1, _) = cluster_ids();
+    let case = SchedulerCase::start(split_of_three(c, e1)).await;
+    let primary = eval_key(e1);
+    let seated = two_workers_accept_member_jobs(&case).await;
+    let companion = find_other_job(&seated, &primary);
+
+    let restart = async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        case.restart_server().await;
+        record_single_shard_eval(&case, &primary).await;
+    };
+    let (reply, ()) = tokio::join!(
+        send_shard_request_check_reply(&case, companion, true, &[]),
+        restart
+    );
+
+    assert!(
+        matches!(reply, Some(EvalShardOutcome::Wait { .. })),
+        "{reply:?}"
+    );
+    assert_eq!(taken_shard_attempts(&case).await, Vec::<i16>::new());
+    case.signals(W1);
+    case.signals(W2);
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn waiting_request_gets_a_shard_of_a_plan_that_another_server_instance_stored() {
+    let (c, e1, _) = cluster_ids();
+    let case = SchedulerCase::start(split_of_three(c, e1)).await;
+    let second = case.second_instance().await;
+    let primary = eval_key(e1);
+    let seated = two_workers_accept_member_jobs(&case).await;
+    let companion = find_other_job(&seated, &primary);
+
+    let (reply, ()) = tokio::join!(
+        send_shard_request_check_reply(&case, companion, true, &[]),
+        async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            record_single_shard_eval(&second, &primary).await;
+        }
+    );
+
+    assert!(
+        matches!(reply, Some(EvalShardOutcome::Shard(_))),
+        "{reply:?}"
+    );
+    assert_eq!(taken_shard_attempts(&case).await, [0]);
+    case.signals(W1);
+    case.signals(W2);
+    second.finish().await;
+    case.finish().await;
+}
+
+async fn send_shard_request_check_reply(
+    case: &SchedulerCase,
+    (worker, job, assignment): &AcceptedJob,
+    have_source: bool,
+    held: &[String],
+) -> Option<EvalShardOutcome> {
+    case.scheduler
+        .reply_when_work_ready(worker, job, *assignment, have_source, held, Vec::new)
+        .await
+        .expect("a reply")
+}
+
+async fn send_request_change_check_reply(
+    case: &SchedulerCase,
+    member: &AcceptedJob,
+    have_source: bool,
+    change: impl Future<Output = ()>,
+) -> EvalShardOutcome {
+    let (worker, job, assignment) = member;
+    let mut scheduler = case.scheduler.as_ref().clone();
+    scheduler.waiting_requests_by_job.max_recheck_wait = Duration::from_secs(3600);
+    let request =
+        scheduler.reply_when_work_ready(worker, job, *assignment, have_source, &[], Vec::new);
+    let change = async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        change.await;
+    };
+    let answered = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(request, change).0
+    });
+    let reply = answered
+        .await
+        .expect("the change ends the wait without a look at the clock");
+
+    reply
+        .expect("a reply")
+        .expect("the request was not replaced")
+}
+
+fn find_other_job<'a>(seated: &'a [AcceptedJob], primary: &str) -> &'a AcceptedJob {
+    seated
+        .iter()
+        .find(|(_, key, _)| key != primary)
+        .expect("a worker holds a companion job")
+}
+
+async fn fail_primary_then_two_workers_accept_member_jobs(
+    case: &SchedulerCase,
+    seated: &[AcceptedJob],
+) -> Vec<AcceptedJob> {
+    let (worker, primary, assignment) = seated
+        .iter()
+        .find(|(_, key, _)| key.matches(':').count() == 1)
+        .expect("a worker holds the first job");
+    let transient = failure(BuildFailureKind::Transient);
+    case.fail(worker, primary, *assignment, transient).await;
+    case.signals(W1);
+    case.signals(W2);
+
+    accept_member_jobs(case).await
+}
+
+async fn taken_shard_attempts(case: &SchedulerCase) -> Vec<i16> {
+    case.db
+        .rows::<eval_shard::Entity>()
+        .await
+        .iter()
+        .filter(|shard| shard.taken_job.is_some() || shard.attempts > 0)
+        .map(|shard| shard.attempts)
+        .collect()
+}
+
 fn split_of_three(
     cluster: ClusterJobId,
     evaluation: EvaluationId,
@@ -1769,11 +2085,13 @@ fn split_of_three(
         })
 }
 
-async fn two_workers_accept_member_jobs(
-    case: &SchedulerCase,
-) -> Vec<(&'static str, String, DispatchedJobId)> {
+async fn two_workers_accept_member_jobs(case: &SchedulerCase) -> Vec<AcceptedJob> {
     case.connect(W1, w_network_eval()).await;
     case.connect(W2, w_eval()).await;
+    accept_member_jobs(case).await
+}
+
+async fn accept_member_jobs(case: &SchedulerCase) -> Vec<AcceptedJob> {
     case.assign_queued_evals().await;
     case.limit_above_used_returns_none(W1, JobKind::Flake).await;
     case.limit_above_used_returns_none(W2, JobKind::Flake).await;

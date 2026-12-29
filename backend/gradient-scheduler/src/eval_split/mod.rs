@@ -10,6 +10,7 @@ pub mod planner;
 pub mod recovery;
 pub mod reply;
 pub mod shrink;
+pub(crate) mod waiting_requests;
 
 pub use reply::{MemberView, NextStep, SplitView, next_step};
 

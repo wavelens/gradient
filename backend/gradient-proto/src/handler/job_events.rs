@@ -349,20 +349,20 @@ impl JobEvents {
         .await;
     }
 
-    pub(super) fn held_shard_ids_including_queued_job_finishes(
+    pub(super) fn finished_shard_ids_with_unsaved_reports(
         &self,
         job_id: &str,
-        mut held: Vec<String>,
-    ) -> Vec<String> {
-        held.extend(
-            self.queued_finishes
+    ) -> impl Fn() -> Vec<String> + Send + use<> {
+        let (queued_finishes, job_id) = (self.queued_finishes.clone(), job_id.to_owned());
+        move || {
+            queued_finishes
                 .0
                 .lock()
                 .iter()
-                .filter(|(queued_job_id, _)| queued_job_id == job_id)
-                .map(|(_, shard_id)| shard_id.clone()),
-        );
-        held
+                .filter(|(queued_job_id, _)| *queued_job_id == job_id)
+                .map(|(_, shard_id)| shard_id.clone())
+                .collect()
+        }
     }
 
     pub(super) async fn push_awaited(&self, event: JobEvent) -> oneshot::Receiver<()> {
@@ -1624,12 +1624,9 @@ mod tests {
             .queue_finished_shard_report_as_unapplied("j".into(), finished("x"))
             .await;
 
+        assert_eq!(events.finished_shard_ids_with_unsaved_reports("j")(), ["x"]);
         assert_eq!(
-            events.held_shard_ids_including_queued_job_finishes("j", vec!["y".into()]),
-            ["y", "x"]
-        );
-        assert_eq!(
-            events.held_shard_ids_including_queued_job_finishes("other", Vec::new()),
+            events.finished_shard_ids_with_unsaved_reports("other")(),
             Vec::<String>::new()
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -1640,11 +1637,7 @@ mod tests {
 
         assert_eq!(kinds.try_recv().unwrap(), "eval_result");
         assert_eq!(kinds.try_recv().unwrap(), "finished_shard_report");
-        assert!(
-            events
-                .held_shard_ids_including_queued_job_finishes("j", Vec::new())
-                .is_empty()
-        );
+        assert!(events.finished_shard_ids_with_unsaved_reports("j")().is_empty());
     }
 
     #[tokio::test]
@@ -1656,11 +1649,7 @@ mod tests {
             .queue_finished_shard_report_as_unapplied("j".into(), finished("x"))
             .await;
 
-        assert!(
-            events
-                .held_shard_ids_including_queued_job_finishes("j", Vec::new())
-                .is_empty()
-        );
+        assert!(events.finished_shard_ids_with_unsaved_reports("j")().is_empty());
     }
 
     #[tokio::test]

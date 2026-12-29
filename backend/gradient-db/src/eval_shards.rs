@@ -55,6 +55,12 @@ pub struct FailedShard {
     pub children: Option<Vec<String>>,
 }
 
+#[derive(Debug, Default)]
+pub struct RequeuedShards {
+    pub any_requeued: bool,
+    pub failed: Vec<FailedShard>,
+}
+
 type ShardRowTuple = (
     EvalShardState,
     i16,
@@ -235,7 +241,7 @@ pub async fn requeue_shards_of<C>(
     evaluation: EvaluationId,
     job: &str,
     held: &[EvalShardId],
-) -> Result<Vec<FailedShard>, DbErr>
+) -> Result<RequeuedShards, DbErr>
 where
     C: TransactionTrait<Transaction = DatabaseTransaction>,
 {
@@ -252,7 +258,7 @@ where
 pub async fn requeue_running_shards_whose_job_has_no_open_assignment<C>(
     db: &C,
     evaluation: EvaluationId,
-) -> Result<Vec<FailedShard>, DbErr>
+) -> Result<RequeuedShards, DbErr>
 where
     C: TransactionTrait<Transaction = DatabaseTransaction>,
 {
@@ -299,7 +305,7 @@ async fn requeue_or_fail_running_shards_matching_and_collect_failed<C>(
     db: &C,
     evaluation: EvaluationId,
     matching: Condition,
-) -> Result<Vec<FailedShard>, DbErr>
+) -> Result<RequeuedShards, DbErr>
 where
     C: TransactionTrait<Transaction = DatabaseTransaction>,
 {
@@ -314,13 +320,16 @@ where
         .all(&txn)
         .await?;
 
-    let mut failed = Vec::new();
+    let mut requeued = RequeuedShards::default();
     for shard in running {
-        failed.extend(return_shard(&txn, shard).await?);
+        match return_shard(&txn, shard).await? {
+            Some(failed) => requeued.failed.push(failed),
+            None => requeued.any_requeued = true,
+        }
     }
     txn.commit().await?;
 
-    Ok(failed)
+    Ok(requeued)
 }
 
 async fn return_shard(
@@ -559,15 +568,15 @@ mod tests {
             .await
             .unwrap();
         let held_state = by_seq(2).await.state;
-        let split_failures = requeue_shards_of(&conn, evaluation, "job-A", &[])
+        let after_split = requeue_shards_of(&conn, evaluation, "job-A", &[])
             .await
             .unwrap();
-        let single_failures = requeue_shards_of(&conn, evaluation, "job-B", &[])
+        let after_single = requeue_shards_of(&conn, evaluation, "job-B", &[])
             .await
             .unwrap();
         let requeued_attempts = (by_seq(3).await.attempts, by_seq(3).await.state);
         let retaken = seq_of(take_shard(&conn, evaluation, "job-B").await.unwrap());
-        let failed = requeue_shards_of(&conn, evaluation, "job-B", &[])
+        let after_last_attempt = requeue_shards_of(&conn, evaluation, "job-B", &[])
             .await
             .unwrap();
 
@@ -586,16 +595,20 @@ mod tests {
         assert!(!by_wrong_job && by_owner);
         assert_eq!(shards_after_wrong_job, 3);
         assert_eq!(late.reported_by_job.as_deref(), Some("job-A"));
-        assert!(held.is_empty() && held_state == EvalShardState::Running);
-        assert!(split_failures.is_empty() && single_failures.is_empty());
+        assert!(
+            !held.any_requeued && held.failed.is_empty() && held_state == EvalShardState::Running
+        );
+        assert!(after_split.any_requeued && after_split.failed.is_empty());
+        assert!(after_single.any_requeued && after_single.failed.is_empty());
         assert_eq!(
             retaken,
             Some(3),
             "the reporting job gets its own shard first"
         );
         assert_eq!(requeued_attempts, (1, EvalShardState::Queued));
+        assert!(!after_last_attempt.any_requeued);
         assert_eq!(
-            failed,
+            after_last_attempt.failed,
             vec![FailedShard {
                 evaluation,
                 pattern: "packages.*".into(),
@@ -641,11 +654,11 @@ mod tests {
         .await
         .expect("the shards insert");
 
-        let failed = requeue_running_shards_whose_job_has_no_open_assignment(&conn, evaluation)
+        let requeued = requeue_running_shards_whose_job_has_no_open_assignment(&conn, evaluation)
             .await
             .expect("requeue");
 
-        assert!(failed.is_empty());
+        assert!(requeued.any_requeued && requeued.failed.is_empty());
         let alive_row = db
             .find::<EEvalShard>(alive.id)
             .await
