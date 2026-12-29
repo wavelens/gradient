@@ -13,7 +13,7 @@ pub use gradient_api_types::{
 use gradient_db::lookup::by_ids;
 use gradient_entity::evaluation::EvaluationKind;
 use gradient_types::ids::*;
-use gradient_types::{EApi, ESshKey, EUser, MEntryPoint, MEvaluation, MEvaluationMessage};
+use gradient_types::{EApi, ESshKey, EUser, MEvaluation, MEvaluationMessage};
 use sea_orm::{ConnectionTrait, DbErr};
 use serde::Deserialize;
 use std::collections::HashMap;
@@ -117,17 +117,6 @@ pub fn new_evaluation_abort_replacement_retry_phase_starts_and_expected_duration
             building: evaluation.building_started_at,
         },
         expected_duration_ms: expected_duration_ms.filter(|_| evaluation.status.is_active()),
-    }
-}
-
-pub fn entry_point_brief_from_row_and_build_status(
-    entry_point: MEntryPoint,
-    build_status: gradient_entity::build::BuildStatus,
-) -> EntryPointBrief {
-    EntryPointBrief {
-        id: entry_point.id,
-        eval: entry_point.eval,
-        build_status,
     }
 }
 

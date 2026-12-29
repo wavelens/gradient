@@ -4,13 +4,14 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+use gradient_entity::build::BuildStatus;
 use gradient_entity::evaluation::EvaluationStatus;
 use gradient_types::*;
 use sea_orm::sea_query::extension::postgres::PgExpr;
 use sea_orm::sea_query::{Expr, Query};
 use sea_orm::{
-    ColumnTrait, ConnectionTrait, DbErr, EntityTrait, Order, PaginatorTrait, QueryFilter,
-    QueryOrder, QuerySelect, Select,
+    ColumnTrait, ConnectionTrait, DbErr, EntityTrait, FromQueryResult, Order, PaginatorTrait,
+    QueryFilter, QueryOrder, QuerySelect, Select,
 };
 use std::collections::HashMap;
 
@@ -163,9 +164,194 @@ pub async fn of_evaluation<C: ConnectionTrait>(
         .await
 }
 
+crate::sql! {
+    ENTRY_POINTS_OF_EVALUATION_WITH_DERIVATION_ID =
+        "SELECT id, eval, derivation FROM entry_point WHERE evaluation = $1",
+        params = [EvaluationId],
+        tier = Bulk;
+
+    // Wrapping the subquery in `IS TRUE` can stop PostgreSQL from turning it into a join. Planner statistics expect one row for a new evaluation. This can last until the next `ANALYZE`. A join can make PostgreSQL read all jobs of the evaluation again for each entry point.
+    ENTRY_POINTS_OF_EVALUATION_WITH_DERIVATION_ID_AND_BUILD_STATUS =
+        "SELECT bj.derivation, COALESCE(bj.status_at_evaluation_end, db.status) AS build_status \
+         FROM build_job bj JOIN derivation_build db ON db.id = bj.derivation_build \
+         WHERE bj.evaluation = $1 \
+           AND (bj.derivation IN (SELECT derivation FROM entry_point WHERE evaluation = $1)) IS TRUE",
+        params = [EvaluationId],
+        tier = Bulk,
+        budget = crate::sql::Budget::bulk().buffers(100_000)
+            .because("Status requests read all jobs for an evaluation and one build per entry point. One evaluation can contain over 20,000 entry points and 60,000 jobs.");
+}
+
+#[derive(FromQueryResult)]
+struct EntryPointDerivationRow {
+    id: EntryPointId,
+    eval: String,
+    derivation: DerivationId,
+}
+
+#[derive(FromQueryResult)]
+struct EvalEntryPointBuildStatusRow {
+    derivation: DerivationId,
+    build_status: BuildStatus,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct EntryPointBuildStatusRow {
+    pub id: EntryPointId,
+    pub eval: String,
+    pub build_status: Option<BuildStatus>,
+}
+
+pub async fn list_for_evaluation_with_build_status<C: ConnectionTrait>(
+    db: &C,
+    evaluation: EvaluationId,
+) -> Result<Vec<EntryPointBuildStatusRow>, DbErr> {
+    let mut entry_points = EntryPointDerivationRow::find_by_statement(
+        ENTRY_POINTS_OF_EVALUATION_WITH_DERIVATION_ID.bind([evaluation.into()]),
+    )
+    .all(db)
+    .await?;
+    if entry_points.is_empty() {
+        return Ok(Vec::new());
+    }
+    entry_points.sort_unstable_by_key(|entry_point| entry_point.id);
+
+    let build_statuses: HashMap<DerivationId, BuildStatus> =
+        EvalEntryPointBuildStatusRow::find_by_statement(
+            ENTRY_POINTS_OF_EVALUATION_WITH_DERIVATION_ID_AND_BUILD_STATUS
+                .bind([evaluation.into()]),
+        )
+        .all(db)
+        .await?
+        .into_iter()
+        .map(|row| (row.derivation, row.build_status))
+        .collect();
+    Ok(entry_points
+        .into_iter()
+        .map(|entry_point| EntryPointBuildStatusRow {
+            id: entry_point.id,
+            eval: entry_point.eval,
+            build_status: build_statuses.get(&entry_point.derivation).copied(),
+        })
+        .collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn entry_points_have_the_status_at_evaluation_end_before_the_current_build_status() {
+        use gradient_fixtures::shape::shape;
+
+        let (evaluation, other_evaluation) = (EvaluationId::now_v7(), EvaluationId::now_v7());
+        let drv = |letter: &str| format!("{}-{letter}.drv", letter.repeat(32));
+        let db = shape()
+            .evaluation(evaluation)
+            .derivation(&drv("a"))
+            .build_status(BuildStatus::Building)
+            .job()
+            .entry_point("pkg.running")
+            .derivation(&drv("b"))
+            .build_status(BuildStatus::Completed)
+            .job()
+            .entry_point("pkg.failed_then_repaired")
+            .derivation(&drv("c"))
+            .entry_point("pkg.without_job")
+            .evaluation(other_evaluation)
+            .derivation(&drv("d"))
+            .build_status(BuildStatus::Completed)
+            .job()
+            .entry_point("pkg.other")
+            .into_database()
+            .await;
+        let conn = db.connection();
+        conn.execute_unprepared(&format!(
+            "UPDATE build_job SET status_at_evaluation_end = {} WHERE derivation = \
+             (SELECT derivation FROM entry_point WHERE eval = 'pkg.failed_then_repaired')",
+            i32::from(BuildStatus::FailedPermanent)
+        ))
+        .await
+        .unwrap();
+
+        let mut rows: Vec<_> = list_for_evaluation_with_build_status(&conn, evaluation)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|row| (row.eval, row.build_status))
+            .collect();
+        rows.sort_by(|a, b| a.0.cmp(&b.0));
+        db.finish().await;
+
+        assert_eq!(
+            rows,
+            [
+                (
+                    "pkg.failed_then_repaired".to_owned(),
+                    Some(BuildStatus::FailedPermanent)
+                ),
+                ("pkg.running".to_owned(), Some(BuildStatus::Building)),
+                ("pkg.without_job".to_owned(), None),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_new_large_evaluation_without_planner_statistics_reads_rows_linearly_and_does_not_scan_all_jobs_per_entry_point()
+     {
+        use gradient_fixtures::shape::shape;
+        use sea_orm::TransactionTrait;
+
+        const JOBS: i64 = 2000;
+        const ENTRY_POINTS: usize = 500;
+        let (known, new) = (EvaluationId::now_v7(), EvaluationId::now_v7());
+        let mut shape = shape().evaluation(new).evaluation(known);
+        for number in 0..JOBS {
+            shape = shape
+                .derivation(&format!("{number:032}-package.drv"))
+                .build_status(BuildStatus::Queued)
+                .job();
+            if number < ENTRY_POINTS as i64 {
+                shape = shape.entry_point(&format!("pkg.{number}"));
+            }
+        }
+        let db = shape.into_database().await;
+        db.execute(&format!(
+            "ALTER TABLE build_job SET (autovacuum_enabled = false); \
+             ALTER TABLE entry_point SET (autovacuum_enabled = false); \
+             ANALYZE; \
+             INSERT INTO build_job \
+             SELECT (jsonb_populate_record(job, jsonb_build_object('id', uuidv7(), 'evaluation', '{new}'))).* \
+             FROM build_job job; \
+             INSERT INTO entry_point \
+             SELECT (jsonb_populate_record(ep, jsonb_build_object('id', uuidv7(), 'evaluation', '{new}'))).* \
+             FROM entry_point ep"
+        ))
+        .await;
+
+        let rows_read = "SELECT sum(coalesce(idx_tup_fetch, 0) + coalesce(seq_tup_read, 0))::bigint \
+                         FROM pg_stat_xact_user_tables";
+        let txn = db.connection().begin().await.unwrap();
+        let before = crate::test_ctx::count(&txn, rows_read).await;
+        let listed = list_for_evaluation_with_build_status(&txn, new)
+            .await
+            .unwrap();
+        let read = crate::test_ctx::count(&txn, rows_read).await - before;
+        txn.commit().await.unwrap();
+        db.finish().await;
+
+        assert_eq!(listed.len(), ENTRY_POINTS);
+        assert!(
+            listed
+                .iter()
+                .all(|row| row.build_status == Some(BuildStatus::Queued))
+        );
+        assert!(listed.is_sorted_by_key(|row| row.id));
+        assert!(
+            read <= 5 * JOBS,
+            "read {read} rows for {JOBS} jobs and {ENTRY_POINTS} entry points"
+        );
+    }
 
     #[tokio::test]
     async fn test_built_entry_points_page_and_count_with_search_ranking_and_paging() {

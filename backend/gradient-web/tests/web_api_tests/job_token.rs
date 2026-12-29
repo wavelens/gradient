@@ -155,9 +155,14 @@ async fn send_evaluation_request_with_job_token_for_parent_exec_job(
         "builds" => db
             .append_query_results([vec![evaluation_row]])
             .append_query_results([Vec::<BTreeMap<String, Value>>::new()]),
-        "" => (0..5).fold(db, |db, _| {
-            db.append_query_results([Vec::<BTreeMap<String, Value>>::new()])
-        }),
+        "" => {
+            let message_counts = BTreeMap::from([
+                ("error_count".to_owned(), Value::from(0_i64)),
+                ("warning_count".to_owned(), Value::from(0_i64)),
+                ("error_text".to_owned(), Value::String(None)),
+            ]);
+            db.append_query_results([vec![], vec![message_counts], vec![], vec![], vec![]])
+        }
         _ => db.append_query_results([Vec::<BTreeMap<String, Value>>::new()]),
     };
     let server = make_test_server(db.into_connection());

@@ -23,10 +23,10 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use super::types::{
-    BuildItem, BuildsQuery, EvaluationMessageResponse, EvaluationResponse, PaginatedBuilds,
+    BuildItem, BuildsQuery, EntryPointBrief, EvaluationMessageResponse, EvaluationResponse,
+    PaginatedBuilds,
 };
 use super::{EvalAccessContext, live_progress, live_progress_status};
-use crate::endpoints::evals::types::entry_point_brief_from_row_and_build_status;
 use crate::endpoints::evals::types::evaluation_message_response_from_message_row_and_entry_point_ids;
 use crate::endpoints::evals::types::{
     load_aborted_by_names, load_started_by_keys,
@@ -71,52 +71,25 @@ pub async fn get_evaluation(
         .map(|c| vec_to_hex(&c.hash))
         .unwrap_or_default();
 
-    let all_messages =
-        gradient_db::evaluations::messages::of_evaluation(&state.web_db, evaluation.id).await?;
-    let error_count = all_messages
-        .iter()
-        .filter(|m| m.level == gradient_entity::evaluation_message::MessageLevel::Error)
-        .count() as u64;
-    let warning_count = all_messages
-        .iter()
-        .filter(|m| m.level == gradient_entity::evaluation_message::MessageLevel::Warning)
-        .count() as u64;
-    let mut error_messages: Vec<&gradient_entity::evaluation_message::Model> = all_messages
-        .iter()
-        .filter(|m| m.level == gradient_entity::evaluation_message::MessageLevel::Error)
-        .collect();
-    error_messages.sort_by_key(|m| m.created_at);
-
-    let error = (!error_messages.is_empty()).then(|| {
-        error_messages
-            .iter()
-            .map(|m| m.message.as_str())
-            .collect::<Vec<_>>()
-            .join("\n")
-    });
-
-    let ep_rows = gradient_db::entry_points::of_evaluation(&state.web_db, evaluation.id).await?;
-    let entry_points = if ep_rows.is_empty() {
-        vec![]
-    } else {
-        let drv_ids: Vec<DerivationId> = ep_rows.iter().map(|ep| ep.derivation).collect();
-        let status_by_drv = gradient_db::build_jobs::evaluation_build_statuses(
-            &state.web_db,
-            evaluation.id,
-            &drv_ids,
-        )
-        .await?;
-        ep_rows
-            .into_iter()
-            .map(|ep| {
-                let build_status = status_by_drv
-                    .get(&ep.derivation)
-                    .copied()
-                    .unwrap_or(BuildStatus::Queued);
-                entry_point_brief_from_row_and_build_status(ep, build_status)
-            })
-            .collect()
-    };
+    let messages = gradient_db::evaluations::messages::evaluation_message_counts_and_error_text(
+        &state.web_db,
+        evaluation.id,
+    )
+    .await?;
+    let entry_points = gradient_db::entry_points::list_for_evaluation_with_build_status(
+        &state.web_db,
+        evaluation.id,
+    )
+    .await?
+    .into_iter()
+    .map(|entry_point| EntryPointBrief {
+        id: entry_point.id,
+        eval: entry_point.eval,
+        build_status: entry_point
+            .build_status
+            .map_or(BuildStatus::Queued, BuildStatus::for_api),
+    })
+    .collect();
 
     let waiting_reason = WaitingReason::from_status_and_json_if_waiting(
         evaluation.status,
@@ -214,9 +187,9 @@ pub async fn get_evaluation(
             started_at,
             finished_at: evaluation.finished_at,
             updated_at: evaluation.updated_at,
-            error_count,
-            warning_count,
-            error,
+            error_count: messages.error_count.cast_unsigned(),
+            warning_count: messages.warning_count.cast_unsigned(),
+            error: messages.error_text,
             entry_points,
             prioritized,
             trigger,
