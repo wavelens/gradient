@@ -44,8 +44,15 @@ impl Scheduler {
         Ok(())
     }
 
-    pub(crate) async fn fold_eval_stats(&self, evaluation: EvaluationId, task: Option<TaskId>) {
-        if let Err(e) = fold_eval_reports(&self.db.worker_db, evaluation, task).await {
+    pub(crate) async fn fold_eval_stats(
+        &self,
+        evaluation: EvaluationId,
+        task: Option<TaskId>,
+        evaluation_succeeded: bool,
+    ) {
+        if let Err(e) =
+            fold_eval_reports(&self.db.worker_db, evaluation, task, evaluation_succeeded).await
+        {
             warn!(%evaluation, error = %e, "failed to fold eval stats");
         }
     }

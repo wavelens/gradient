@@ -680,6 +680,7 @@ mod tests {
                     ms_per_attr: 1000.0,
                 })
                 .collect(),
+            ..Default::default()
         };
         let deferred = EvalShardSpec {
             set: vec!["hydraJobs".into(), "python".into()],

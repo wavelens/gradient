@@ -9,12 +9,15 @@ use gradient_entity::eval_set_cost::{Column as CSetCost, Entity as ESetCost, Mod
 use gradient_entity::eval_subtree_cost::{
     Column as CSubtreeCost, Entity as ESubtreeCost, Model as MSubtreeCost,
 };
+use gradient_entity::eval_task_cost::{
+    Column as CTaskCost, Entity as ETaskCost, Model as MTaskCost,
+};
 use gradient_entity::ids::{EvalSetCostId, EvalSubtreeCostId, TaskId};
 use gradient_wire::types::{EvalSetCost, EvalSubtreeCost};
 use sea_orm::sea_query::{Expr, OnConflict};
 use sea_orm::{
-    ColumnTrait, ConnectionTrait, DbErr, EntityTrait, IntoActiveModel, QueryFilter,
-    TransactionSession, TransactionTrait,
+    ActiveValue::Set, ColumnTrait, ConnectionTrait, DbErr, EntityTrait, IntoActiveModel,
+    QueryFilter, TransactionSession, TransactionTrait,
 };
 
 use crate::chunked::insert_in_chunks;
@@ -22,6 +25,8 @@ use crate::chunked::insert_in_chunks;
 pub const ESTIMATE_WEIGHT: f64 = 0.5;
 pub const STALE_AFTER: TimeDelta = TimeDelta::days(30);
 pub const ROWS_PER_STATEMENT: usize = 1000;
+pub const DEFAULT_REPEATED_WORK_SHARE: f64 = 0.4;
+const IGNORED_SPLIT_TIME_SHARE: f64 = 0.5;
 
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct SetCost {
@@ -38,10 +43,30 @@ pub struct SubtreeCost {
     pub ms_per_attr: f64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct SplitEvalTotals {
+    pub worker_count: i16,
+    pub total_member_shard_span_ms: f64,
+}
+
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct TaskEvalCosts {
     pub sets: Vec<SetCost>,
     pub subtrees: Vec<SubtreeCost>,
+    pub single_worker_mean_ms: Option<f64>,
+    pub last_split_eval: Option<SplitEvalTotals>,
+}
+
+impl TaskEvalCosts {
+    pub fn repeated_work_share(&self) -> f64 {
+        let (Some(alone_ms), Some(split)) = (self.single_worker_mean_ms, self.last_split_eval)
+        else {
+            return DEFAULT_REPEATED_WORK_SHARE;
+        };
+        let other_workers = f64::from(split.worker_count) - 1.0;
+
+        ((split.total_member_shard_span_ms / alone_ms - 1.0) / other_workers).clamp(0.0, 1.0)
+    }
 }
 
 pub async fn record_eval_costs<C: ConnectionTrait + TransactionTrait>(
@@ -60,6 +85,102 @@ pub async fn record_eval_costs<C: ConnectionTrait + TransactionTrait>(
     txn.commit().await
 }
 
+pub async fn record_worker_eval_time<C: ConnectionTrait>(
+    db: &C,
+    task: TaskId,
+    total_eval_ms: u64,
+) -> Result<(), DbErr> {
+    if total_eval_ms == 0 {
+        return Ok(());
+    }
+
+    let row = MTaskCost {
+        task,
+        single_worker_mean_ms: total_eval_ms as f64,
+        single_worker_measured_at: gradient_types::now(),
+        ..Default::default()
+    };
+    ETaskCost::insert(row.into_active_model())
+        .on_conflict(
+            OnConflict::column(CTaskCost::Task)
+                .value(
+                    CTaskCost::SingleWorkerMeanMs,
+                    moving_average("eval_task_cost", "single_worker_mean_ms"),
+                )
+                .update_column(CTaskCost::SingleWorkerMeasuredAt)
+                .to_owned(),
+        )
+        .exec_without_returning(db)
+        .await?;
+
+    Ok(())
+}
+
+pub async fn save_split_costs<C: ConnectionTrait>(
+    db: &C,
+    task: TaskId,
+    sets: &[EvalSetCost],
+    subtrees: &[EvalSubtreeCost],
+    totals: SplitEvalTotals,
+) -> Result<(), DbErr> {
+    let now = gradient_types::now();
+    delete_stale(db, task, now).await?;
+    let Some(known) = ETaskCost::find_by_id(task).one(db).await? else {
+        return Ok(());
+    };
+    let growth = totals.total_member_shard_span_ms / known.single_worker_mean_ms;
+    if growth < IGNORED_SPLIT_TIME_SHARE {
+        return Ok(());
+    }
+
+    let sets = sets.iter().map(|set| EvalSetCost {
+        startup_ms: None,
+        ..set.clone()
+    });
+    let sets = set_rows(task, &sets.collect::<Vec<_>>(), now);
+    insert_in_chunks(db, sets, ROWS_PER_STATEMENT, Some(max_memory_conflict())).await?;
+    let subtrees = subtree_rows(task, subtrees, now)
+        .into_iter()
+        .map(|mut row| {
+            row.ms_per_attr = Set(row.ms_per_attr.unwrap() / growth.max(1.0));
+            row
+        })
+        .collect();
+    let keep_known = OnConflict::columns([CSubtreeCost::Task, CSubtreeCost::Path])
+        .do_nothing()
+        .to_owned();
+    insert_in_chunks(db, subtrees, ROWS_PER_STATEMENT, Some(keep_known)).await?;
+
+    let before = read_recent_split_measurement(&known, now)
+        .filter(|old| old.worker_count == totals.worker_count);
+    let span_ms = before.map_or(totals.total_member_shard_span_ms, |old| {
+        old.total_member_shard_span_ms * (1.0 - ESTIMATE_WEIGHT)
+            + totals.total_member_shard_span_ms * ESTIMATE_WEIGHT
+    });
+    ETaskCost::update_many()
+        .set(gradient_entity::eval_task_cost::ActiveModel {
+            worker_count: Set(Some(totals.worker_count)),
+            total_member_shard_span_ms: Set(Some(span_ms)),
+            split_measured_at: Set(Some(now)),
+            ..Default::default()
+        })
+        .filter(CTaskCost::Task.eq(task))
+        .exec(db)
+        .await?;
+
+    Ok(())
+}
+
+fn read_recent_split_measurement(row: &MTaskCost, now: NaiveDateTime) -> Option<SplitEvalTotals> {
+    row.split_measured_at
+        .filter(|at| *at >= now - STALE_AFTER)?;
+
+    Some(SplitEvalTotals {
+        worker_count: row.worker_count?,
+        total_member_shard_span_ms: row.total_member_shard_span_ms?,
+    })
+}
+
 pub async fn load_eval_costs<C: ConnectionTrait>(
     db: &C,
     task: TaskId,
@@ -71,6 +192,11 @@ pub async fn load_eval_costs<C: ConnectionTrait>(
     let subtrees = ESubtreeCost::find()
         .filter(CSubtreeCost::Task.eq(task))
         .all(db)
+        .await?;
+    let now = gradient_types::now();
+    let task_cost = ETaskCost::find_by_id(task)
+        .filter(CTaskCost::SingleWorkerMeasuredAt.gte(now - STALE_AFTER))
+        .one(db)
         .await?;
 
     Ok(TaskEvalCosts {
@@ -91,6 +217,10 @@ pub async fn load_eval_costs<C: ConnectionTrait>(
                 ms_per_attr: row.ms_per_attr,
             })
             .collect(),
+        single_worker_mean_ms: task_cost.as_ref().map(|row| row.single_worker_mean_ms),
+        last_split_eval: task_cost
+            .as_ref()
+            .and_then(|row| read_recent_split_measurement(row, now)),
     })
 }
 
@@ -170,14 +300,19 @@ fn set_conflict() -> OnConflict {
             )),
         )
         .value(CSetCost::PeakRssMb, moving_average(table, "peak_rss_mb"))
-        .value(
-            CSetCost::MaxPeakRssMb,
-            Expr::cust(format!(
-                "greatest(\"{table}\".\"max_peak_rss_mb\", \"excluded\".\"max_peak_rss_mb\")"
-            )),
-        )
+        .value(CSetCost::MaxPeakRssMb, greatest_max_peak_rss_mb())
         .value(CSetCost::Samples, one_more_sample(table))
         .update_column(CSetCost::UpdatedAt)
+        .to_owned()
+}
+
+fn greatest_max_peak_rss_mb() -> Expr {
+    Expr::cust("greatest(\"eval_set_cost\".\"max_peak_rss_mb\", \"excluded\".\"max_peak_rss_mb\")")
+}
+
+fn max_memory_conflict() -> OnConflict {
+    OnConflict::columns([CSetCost::Task, CSetCost::Path])
+        .value(CSetCost::MaxPeakRssMb, greatest_max_peak_rss_mb())
         .to_owned()
 }
 
@@ -208,6 +343,11 @@ async fn delete_stale(
     ESubtreeCost::delete_many()
         .filter(CSubtreeCost::Task.eq(task))
         .filter(CSubtreeCost::UpdatedAt.lt(cutoff))
+        .exec(db)
+        .await?;
+    ETaskCost::delete_many()
+        .filter(CTaskCost::Task.eq(task))
+        .filter(CTaskCost::SingleWorkerMeasuredAt.lt(cutoff))
         .exec(db)
         .await?;
 

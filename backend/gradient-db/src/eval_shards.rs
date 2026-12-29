@@ -4,6 +4,8 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+use std::collections::HashMap;
+
 use chrono::NaiveDateTime;
 use gradient_entity::StorePath;
 use gradient_entity::derivation::Column as CDerivation;
@@ -23,6 +25,7 @@ use sea_orm::{
 };
 
 use crate::chunked::insert_in_chunks;
+use crate::eval_costs::SplitEvalTotals;
 
 pub const MAX_SHARD_ATTEMPTS: i16 = 2;
 const SHARDS_PER_STATEMENT: usize = 1000;
@@ -51,6 +54,14 @@ pub struct FailedShard {
     pub pattern: String,
     pub children: Option<Vec<String>>,
 }
+
+type ShardRowTuple = (
+    EvalShardState,
+    i16,
+    Option<String>,
+    Option<NaiveDateTime>,
+    Option<NaiveDateTime>,
+);
 
 #[derive(FromQueryResult)]
 struct LastSeq {
@@ -123,6 +134,53 @@ pub async fn has_open_shards<C: ConnectionTrait>(
         .await?;
 
     Ok(open.is_some())
+}
+
+pub async fn read_member_count_and_time<C: ConnectionTrait>(
+    db: &C,
+    evaluation: EvaluationId,
+) -> Result<Option<SplitEvalTotals>, DbErr> {
+    let shards: Vec<ShardRowTuple> = EEvalShard::find()
+        .select_only()
+        .columns([
+            CEvalShard::State,
+            CEvalShard::Attempts,
+            CEvalShard::TakenJob,
+            CEvalShard::TakenAt,
+            CEvalShard::FinishedAt,
+        ])
+        .filter(CEvalShard::Evaluation.eq(evaluation))
+        .into_tuple()
+        .all(db)
+        .await?;
+
+    Ok(count_workers_and_sum_time(shards))
+}
+
+fn count_workers_and_sum_time(shards: Vec<ShardRowTuple>) -> Option<SplitEvalTotals> {
+    let mut spans: HashMap<String, (NaiveDateTime, NaiveDateTime)> = HashMap::new();
+    for (state, attempts, job, taken_at, finished_at) in shards {
+        if state != EvalShardState::Done || attempts > 0 {
+            return None;
+        }
+
+        let (taken_at, finished_at) = (taken_at?, finished_at?);
+        let span = spans.entry(job?).or_insert((taken_at, finished_at));
+        *span = (Ord::min(span.0, taken_at), Ord::max(span.1, finished_at));
+    }
+
+    let total_ms: i64 = spans
+        .values()
+        .map(|(first, last)| (*last - *first).num_milliseconds())
+        .sum();
+    let worker_count = i16::try_from(spans.len())
+        .ok()
+        .filter(|count| *count >= 2)?;
+
+    Some(SplitEvalTotals {
+        worker_count,
+        total_member_shard_span_ms: total_ms as f64,
+    })
 }
 
 pub async fn shard_drv_paths<C: ConnectionTrait>(

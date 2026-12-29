@@ -268,10 +268,17 @@ fn member_rows(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gradient_db::eval_costs::{SetCost, SubtreeCost};
+    use gradient_db::eval_costs::{SetCost, SubtreeCost, load_eval_costs};
+    use gradient_db::eval_reports::{fold_eval_reports, stage_eval_report};
+    use gradient_entity::eval_shard::{
+        ActiveModel as AEvalShard, Entity as EEvalShard, EvalShardState, Model as MEvalShard,
+    };
     use gradient_fixtures::mock::{all_statements, mock_db};
     use gradient_pool::WorkerCaps;
-    use gradient_wire::types::GradientCapabilities;
+    use gradient_types::ids::EvalShardId;
+    use gradient_wire::types::{
+        EvalSetCost, EvalStatsReport, EvalSubtreeCost, GradientCapabilities,
+    };
     use std::collections::BTreeMap;
 
     fn slot(worker: &str, kind: SlotKind, federate: bool) -> Slot {
@@ -307,6 +314,8 @@ mod tests {
                     ms_per_attr: 1000.0,
                 })
                 .collect(),
+            single_worker_mean_ms: Some(103_000.0),
+            ..Default::default()
         }
     }
 
@@ -315,6 +324,132 @@ mod tests {
         assert_eq!(split_members(&TaskEvalCosts::default(), 4), 1);
         assert_eq!(split_members(&large_flake(), 1), 1);
         assert_eq!(split_members(&large_flake(), 4), 4);
+    }
+
+    struct EvaluationTimes {
+        child_ms: Vec<u64>,
+        one_worker_ms: u64,
+        three_workers_ms: i64,
+        repeated_by_members: u64,
+    }
+
+    impl EvaluationTimes {
+        fn report(&self, times_evaluated: u64, total_eval_ms: u64) -> EvalStatsReport {
+            let path = vec!["hydraJobs".to_owned()];
+            EvalStatsReport {
+                total_eval_ms,
+                sets: vec![EvalSetCost {
+                    path: path.clone(),
+                    startup_ms: Some(300 * times_evaluated),
+                    peak_rss_mb: 1024,
+                }],
+                subtrees: (0..)
+                    .zip(&self.child_ms)
+                    .map(|(index, ms): (usize, &u64)| EvalSubtreeCost {
+                        path: [path.clone(), vec![format!("p{index}")]].concat(),
+                        attrs: 1,
+                        eval_ms: ms * times_evaluated,
+                    })
+                    .collect(),
+                ..Default::default()
+            }
+        }
+
+        fn shards(&self, evaluation: EvaluationId) -> Vec<AEvalShard> {
+            let start = gradient_types::now();
+            (0..3)
+                .map(|member| {
+                    MEvalShard {
+                        id: EvalShardId::now_v7(),
+                        evaluation,
+                        seq: member,
+                        pattern: "hydraJobs.*".into(),
+                        state: EvalShardState::Done,
+                        taken_job: Some(format!("eval:{evaluation}:{member}")),
+                        created_at: start,
+                        taken_at: Some(start),
+                        finished_at: Some(
+                            start + chrono::TimeDelta::milliseconds(self.three_workers_ms),
+                        ),
+                        ..Default::default()
+                    }
+                    .into_active_model()
+                })
+                .collect()
+        }
+
+        async fn members_after_each_evaluation(&self) -> Vec<usize> {
+            let (alone, split, cluster) = (
+                EvaluationId::now_v7(),
+                EvaluationId::now_v7(),
+                ClusterJobId::now_v7(),
+            );
+            let db = gradient_fixtures::shape::shape()
+                .evaluation(alone)
+                .evaluation(split)
+                .cluster(
+                    cluster,
+                    false,
+                    2,
+                    ClusterJobStatus::Running,
+                    1,
+                    gradient_types::now(),
+                )
+                .eval_split_of(cluster)
+                .into_database()
+                .await;
+            let (conn, task) = (db.connection(), db.task_of(alone).await);
+            EEvalShard::insert_many(self.shards(split))
+                .exec_without_returning(&conn)
+                .await
+                .expect("the shards insert");
+
+            let on_one_worker = (alone, self.report(1, self.one_worker_ms));
+            let on_three_workers = (split, self.report(self.repeated_by_members, 1));
+            let mut members = Vec::new();
+            for (evaluation, report) in [
+                &on_one_worker,
+                &on_three_workers,
+                &on_three_workers,
+                &on_one_worker,
+                &on_three_workers,
+                &on_one_worker,
+                &on_one_worker,
+            ] {
+                stage_eval_report(&conn, *evaluation, "eval:job", report)
+                    .await
+                    .expect("stage");
+                fold_eval_reports(&conn, *evaluation, Some(task), true)
+                    .await
+                    .expect("fold");
+                let costs = load_eval_costs(&conn, task).await.expect("costs");
+                members.push(split_members(&costs, 3));
+            }
+            db.finish().await;
+
+            members
+        }
+    }
+
+    #[tokio::test]
+    async fn repeated_evaluations_of_unchanged_work_keep_the_same_member_count() {
+        let independent = EvaluationTimes {
+            child_ms: vec![8300; 24],
+            one_worker_ms: 50_100,
+            three_workers_ms: 24_500,
+            repeated_by_members: 1,
+        };
+        let shared = EvaluationTimes {
+            child_ms: std::iter::successors(Some(2000), |ms| Some(ms * 976 / 1000))
+                .take(300)
+                .collect(),
+            one_worker_ms: 33_700,
+            three_workers_ms: 43_300,
+            repeated_by_members: 2,
+        };
+
+        assert_eq!(independent.members_after_each_evaluation().await, [3; 7]);
+        assert_eq!(shared.members_after_each_evaluation().await, [1; 7]);
     }
 
     #[test]

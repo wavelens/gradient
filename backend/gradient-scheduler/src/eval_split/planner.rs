@@ -65,7 +65,8 @@ pub fn choose_members(costs: &TaskEvalCosts, params: &SplitParams) -> usize {
 }
 
 pub fn forecast_wall_ms(costs: &TaskEvalCosts, params: &SplitParams) -> Vec<f64> {
-    if costs.subtrees.is_empty() || params.max_members < 2 {
+    if costs.subtrees.is_empty() || costs.single_worker_mean_ms.is_none() || params.max_members < 2
+    {
         return Vec::new();
     }
 
@@ -114,7 +115,8 @@ pub fn predict_wall_ms(
     if members <= 1 {
         one_member_wall_ms(&startups, shards, params)
     } else {
-        simulate(&startups, shards, members, params)
+        let repeated_by_others = costs.repeated_work_share() * (members - 1) as f64;
+        simulate(&startups, shards, 1.0 + repeated_by_others, members, params)
     }
 }
 
@@ -281,6 +283,7 @@ fn one_member_wall_ms(
 fn simulate(
     startups: &HashMap<&[String], f64>,
     shards: &[PlannedShard],
+    work_repeat_factor: f64,
     members: usize,
     params: &SplitParams,
 ) -> f64 {
@@ -290,7 +293,8 @@ fn simulate(
     for shard in shards {
         let member = first_free(&free_at_ms);
         free_at_ms[member] += unpaid_startup_ms(startups, &mut paid[member], &shard.set);
-        free_at_ms[member] += shard.predicted_ms / subprocesses + params.round_trip_ms;
+        free_at_ms[member] +=
+            shard.predicted_ms * work_repeat_factor / subprocesses + params.round_trip_ms;
     }
 
     let last_ms = free_at_ms.iter().copied().fold(0.0, f64::max);
@@ -320,7 +324,7 @@ fn unpaid_startup_ms<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gradient_db::eval_costs::{SetCost, SubtreeCost};
+    use gradient_db::eval_costs::{SetCost, SplitEvalTotals, SubtreeCost};
 
     fn segs(path: &[&str]) -> Vec<String> {
         path.iter().map(|seg| seg.to_string()).collect()
@@ -362,7 +366,152 @@ mod tests {
                     subtree(&path, 1.0, ms)
                 })
                 .collect(),
+            single_worker_mean_ms: Some(startup_ms + children as f64 * ms / 4.0),
+            ..Default::default()
         }
+    }
+
+    fn skewed_children(
+        set_path: &[&str],
+        count: usize,
+        work_ms: f64,
+        largest_ms: f64,
+    ) -> Vec<SubtreeCost> {
+        let ratio = 1.0 - largest_ms / work_ms;
+        (0..count)
+            .map(|index| {
+                let child = format!("c{index}");
+                let path = [set_path, &[child.as_str()]].concat();
+                let position = i32::try_from(index).unwrap_or(i32::MAX);
+                subtree(&path, 1.0, largest_ms * ratio.powi(position))
+            })
+            .collect()
+    }
+
+    struct RecordedPackageSets {
+        startup_ms: [f64; 3],
+        perl_work_and_largest_ms: (f64, f64),
+        python_work_and_largest_ms: (f64, f64),
+        single_worker_ms: f64,
+    }
+
+    impl RecordedPackageSets {
+        fn costs(&self) -> TaskEvalCosts {
+            let (perl, python) = (&["hydraJobs", "perl"], &["hydraJobs", "python"]);
+            let (perl_ms, perl_largest_ms) = self.perl_work_and_largest_ms;
+            let (python_ms, python_largest_ms) = self.python_work_and_largest_ms;
+            TaskEvalCosts {
+                sets: vec![
+                    set(&["hydraJobs"], self.startup_ms[0]),
+                    set(perl, self.startup_ms[1]),
+                    set(python, self.startup_ms[2]),
+                ],
+                subtrees: [
+                    skewed_children(perl, 1964, perl_ms, perl_largest_ms),
+                    skewed_children(python, 11_706, python_ms, python_largest_ms),
+                ]
+                .concat(),
+                single_worker_mean_ms: Some(self.single_worker_ms),
+                last_split_eval: None,
+            }
+        }
+    }
+
+    const BEFORE_SPLIT: RecordedPackageSets = RecordedPackageSets {
+        startup_ms: [164.0, 484.0, 0.0],
+        perl_work_and_largest_ms: (15_741.0, 2008.0),
+        python_work_and_largest_ms: (68_864.0, 2210.0),
+        single_worker_ms: 33_690.0,
+    };
+    const RAISED_BY_EARLIER_SPLIT: RecordedPackageSets = RecordedPackageSets {
+        startup_ms: [82.0, 484.0, 718.0],
+        perl_work_and_largest_ms: (10_145.0, 1004.0),
+        python_work_and_largest_ms: (123_586.0, 1932.0),
+        single_worker_ms: 33_690.0,
+    };
+    const FASTER_WORKER: RecordedPackageSets = RecordedPackageSets {
+        startup_ms: [237.0, 354.0, 0.0],
+        perl_work_and_largest_ms: (17_871.0, 2263.0),
+        python_work_and_largest_ms: (56_218.0, 1318.0),
+        single_worker_ms: 26_500.0,
+    };
+    const FASTER_WORKER_LATER: RecordedPackageSets = RecordedPackageSets {
+        startup_ms: [195.0, 322.0, 0.0],
+        perl_work_and_largest_ms: (14_135.0, 1951.0),
+        python_work_and_largest_ms: (51_640.0, 1630.0),
+        single_worker_ms: 27_100.0,
+    };
+
+    fn split_eval_totals(worker_count: i16, wall_ms: f64) -> Option<SplitEvalTotals> {
+        Some(SplitEvalTotals {
+            worker_count,
+            total_member_shard_span_ms: f64::from(worker_count) * wall_ms,
+        })
+    }
+
+    fn independent_packages() -> TaskEvalCosts {
+        TaskEvalCosts {
+            single_worker_mean_ms: Some(50_100.0),
+            ..flat_flake(&["packages", "x86_64-linux"], 300.0, 24, 8300.0)
+        }
+    }
+
+    #[test]
+    fn recorded_perl_and_python_packages_stay_on_one_worker() {
+        for recorded in [
+            BEFORE_SPLIT,
+            RAISED_BY_EARLIER_SPLIT,
+            FASTER_WORKER,
+            FASTER_WORKER_LATER,
+        ] {
+            let costs = recorded.costs();
+            for seats in 2..=4 {
+                let forecast = forecast_wall_ms(&costs, &params(seats));
+                assert_eq!(choose_members(&costs, &params(seats)), 1, "{forecast:.0?}");
+            }
+        }
+    }
+
+    #[test]
+    fn recorded_independent_packages_split_before_and_after_the_first_split() {
+        let unknown = independent_packages();
+        assert_eq!(choose_members(&unknown, &params(3)), 3);
+
+        for wall_ms in [22_300.0, 24_500.0, 27_000.0] {
+            let learned = TaskEvalCosts {
+                last_split_eval: split_eval_totals(3, wall_ms),
+                ..unknown.clone()
+            };
+            let forecast = forecast_wall_ms(&learned, &params(3));
+            assert_eq!(choose_members(&learned, &params(3)), 3, "{forecast:.0?}");
+            assert!(forecast[2] > wall_ms, "{forecast:.0?} for {wall_ms}");
+        }
+    }
+
+    #[test]
+    fn slow_recorded_split_keeps_even_larger_packages_on_one_worker() {
+        let mut costs = BEFORE_SPLIT.costs();
+        for subtree in &mut costs.subtrees {
+            subtree.ms_per_attr *= 20.0;
+        }
+        costs.single_worker_mean_ms = Some(20.0 * BEFORE_SPLIT.single_worker_ms);
+        assert!(choose_members(&costs, &params(3)) > 1);
+
+        costs.last_split_eval = split_eval_totals(3, 20.0 * 43_300.0);
+        for seats in 2..=4 {
+            assert_eq!(choose_members(&costs, &params(seats)), 1);
+        }
+    }
+
+    #[test]
+    fn no_split_before_the_time_on_one_worker_is_known() {
+        let costs = TaskEvalCosts {
+            single_worker_mean_ms: None,
+            ..independent_packages()
+        };
+
+        assert_eq!(choose_members(&costs, &params(4)), 1);
+        assert!(forecast_wall_ms(&costs, &params(4)).is_empty());
     }
 
     #[test]
@@ -393,6 +542,7 @@ mod tests {
                 subtree(&["a", "x"], 5.0, 1000.0),
                 subtree(&["b", "y"], 50.0, 1000.0),
             ],
+            ..Default::default()
         };
         let listed = listed_from_history(&costs);
 
@@ -410,6 +560,7 @@ mod tests {
                 subtree(&["s", "b"], 2.0, 100.0),
                 subtree(&["s", "c"], 3.0, 300.0),
             ],
+            ..Default::default()
         };
         let listed = [ListedSet {
             path: segs(&["s"]),
@@ -433,6 +584,7 @@ mod tests {
                 subtree(&["lp", "x86", "python3Packages", "numpy"], 1.0, 1000.0),
                 subtree(&["lp", "x86", "python3Packages", "requests"], 2.0, 1000.0),
             ],
+            ..Default::default()
         };
 
         let listed = listed_from_history(&costs);

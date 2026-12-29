@@ -117,6 +117,7 @@ mod m20270412_000000_create_project_git_repository;
 mod m20270413_000000_create_attribute_build_learning;
 mod m20270414_000000_add_skip_path_rules_to_task;
 mod m20270415_000000_replace_skip_rules_with_path_wildcards;
+mod m20270416_000000_create_eval_task_cost;
 pub mod sql_on_one_connection;
 
 pub struct UpgradeFloor {
@@ -328,6 +329,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20270413_000000_create_attribute_build_learning::Migration),
             Box::new(m20270414_000000_add_skip_path_rules_to_task::Migration),
             Box::new(m20270415_000000_replace_skip_rules_with_path_wildcards::Migration),
+            Box::new(m20270416_000000_create_eval_task_cost::Migration),
         ]
     }
 }

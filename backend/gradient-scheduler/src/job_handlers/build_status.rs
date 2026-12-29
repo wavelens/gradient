@@ -372,7 +372,7 @@ impl Scheduler {
                     return self.queue_fetched_evaluation(j.evaluation_id).await;
                 }
 
-                self.fold_eval_stats(j.evaluation_id, j.task_id).await;
+                self.fold_eval_stats(j.evaluation_id, j.task_id, true).await;
                 let r = self.complete_eval_stream(j.evaluation_id).await;
                 if worker_idle {
                     self.build_kick.kick();
@@ -594,7 +594,8 @@ impl Scheduler {
                     .await
             }
             PendingJob::Eval(j) => {
-                self.fold_eval_stats(j.evaluation_id, j.task_id).await;
+                self.fold_eval_stats(j.evaluation_id, j.task_id, false)
+                    .await;
                 let error = if j.flake_fetch_needs_secrets
                     && !j.allows_project_credentials_and_privileged_actions
                 {
