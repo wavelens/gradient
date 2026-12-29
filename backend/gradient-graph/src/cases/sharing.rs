@@ -11,7 +11,7 @@ use gradient_entity::build_job;
 use gradient_entity::evaluation::EvaluationStatus;
 use gradient_entity::ids::EvaluationId;
 use gradient_fixtures::database::TestDependencyLink;
-use gradient_fixtures::shape::shape;
+use gradient_fixtures::shape::{Shape, shape};
 use gradient_wire::types::DiscoveredDerivation;
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
 
@@ -478,5 +478,60 @@ async fn x06_per_evaluation_adoption_names_open_shared_builds_b_and_d_when_walk_
         expected,
         "After 1: adopted == [(E1, B), (E1, D)]"
     );
+    case.finish().await;
+}
+
+fn evaluation_seed_graph(older: EvaluationId, newer: EvaluationId) -> Shape {
+    shape()
+        .evaluation(older)
+        .evaluation_status(EvaluationStatus::Building)
+        .with_http_upstream()
+        .derivation(C)
+        .inputs_recorded()
+        .entry_point("pkg.c")
+        .job()
+        .probed()
+        .drv_cached()
+        .output(C_OUT)
+        .depends_on(D)
+        .derivation(D)
+        .inputs_recorded()
+        .entry_point("pkg.d")
+        .job()
+        .probed()
+        .drv_cached()
+        .output(D_OUT)
+        .build_status(BuildStatus::Queued)
+        .evaluation(newer)
+        .with_http_upstream()
+}
+
+async fn assert_new_eval_has_four_build_jobs(case: &Case, newer: EvaluationId) {
+    for path in [A, B, C, D] {
+        assert!(
+            case.job(newer, path).await.is_some(),
+            "the newer evaluation names {path}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn late_cache_probe_creates_child_build_job() {
+    let (older, newer) = (EvaluationId::now_v7(), EvaluationId::now_v7());
+    let case = Case::start(evaluation_seed_graph(older, newer)).await;
+    case.sql(&format!(
+        "UPDATE derivation_build SET probed = false, probed_at = NULL WHERE derivation = '{}'",
+        case.db.id_of(C).await
+    ))
+    .await;
+
+    let mut batch = walk_of_a(&[B]);
+    batch.push(with_output(drv(B, &[C]), B_OUT));
+    case.walk(case.tasked(newer, batch).await).await;
+    case.upstream_probed(&[A, B]).await;
+    case.upstream_probed(&[C]).await;
+
+    assert_new_eval_has_four_build_jobs(&case, newer).await;
+    case.zero_drift("step 1").await;
     case.finish().await;
 }

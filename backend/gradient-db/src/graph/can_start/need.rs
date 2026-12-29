@@ -586,7 +586,8 @@ where
     let mut changes = Vec::new();
     for gained in moved.gained.chunks(crate::IN_CHUNK_SIZE) {
         changes.extend(thaw_wanted(db, gained).await?);
-        name_below_named(db, gained).await?;
+        let adopted = crate::graph::reachability::adopt_unnamed_below(db, gained).await?;
+        crate::task_board::dep_counts::bump_graph_version(db, &adopted.evaluations()).await?;
     }
     let mut forgotten = forget_misses_recorded_before_first_evaluation(db, &moved.gained).await?;
     let deferred_rewalk_derivations =
@@ -637,27 +638,6 @@ where
 {
     let forgotten = forget_misses_recorded_before_first_evaluation(db, gained).await?;
     update_need(db, &forgotten).await
-}
-
-async fn name_below_named<C>(db: &C, gained: &[DerivationId]) -> Result<(), DbErr>
-where
-    C: ConnectionTrait
-        + TransactionTrait<Transaction = DatabaseTransaction>
-        + crate::HasOpenTransaction,
-{
-    let mut evaluations = Vec::new();
-    loop {
-        let adopted = crate::graph::reachability::adopt_unnamed_below(db, gained).await?;
-        if adopted.pairs.is_empty() {
-            break;
-        }
-        evaluations.extend(adopted.evaluations());
-    }
-    evaluations.sort_unstable();
-    evaluations.dedup();
-    crate::task_board::dep_counts::bump_graph_version(db, &evaluations).await?;
-
-    Ok(())
 }
 
 async fn settle_lost<C: ConnectionTrait>(
@@ -798,6 +778,16 @@ where
             .filter(|d| !lost_then_gained.contains(d))
             .collect(),
     };
+    let gained: HashSet<DerivationId> = moved.gained.iter().copied().collect();
+    let misses_without_gain: Vec<DerivationId> = misses
+        .iter()
+        .filter(|d| !gained.contains(d))
+        .copied()
+        .collect();
+    for misses in misses_without_gain.chunks(crate::IN_CHUNK_SIZE) {
+        let adopted = crate::graph::reachability::adopt_below_named_only(db, misses).await?;
+        crate::task_board::dep_counts::bump_graph_version(db, &adopted.evaluations()).await?;
+    }
     let changes = settle_need(db, &moved).await?;
 
     Ok(SettledNeed { moved, changes })

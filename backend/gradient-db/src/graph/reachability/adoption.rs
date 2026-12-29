@@ -144,14 +144,24 @@ fn open_parent_needs_build_sql(parent_build_is_wanted: bool) -> String {
 static INSERT_BUILD_JOBS_BELOW_LIVE_NAMED_PARENTS_IGNORING_WANTED_SQL: LazyLock<String> =
     LazyLock::new(|| adopt_sql(&open_parent_needs_build_sql(false)));
 
-static ADOPT_UNNAMED_BELOW: LazyLock<String> = LazyLock::new(|| {
-    let named_roots = named_open(&format!(
-        "bj.derivation = ANY($1::uuid[]) AND EXISTS (SELECT 1 FROM evaluation ev \
+fn active_open_build_jobs_sql() -> String {
+    named_open(&format!(
+        "bj.derivation = ANY($1::uuid[]) AND db.wanted \
+         AND EXISTS (SELECT 1 FROM evaluation ev \
          WHERE ev.id = bj.evaluation AND ev.status IN ({live}))",
         live = crate::sql::status::eval_in(&EvaluationStatus::ACTIVE),
-    ));
-    adopt_below_seed_sql(&named_roots, Some(&open_parent_needs_build_sql(true)))
+    ))
+}
+
+static ADOPT_UNNAMED_BELOW: LazyLock<String> = LazyLock::new(|| {
+    adopt_below_seed_sql(
+        &active_open_build_jobs_sql(),
+        Some(&open_parent_needs_build_sql(true)),
+    )
 });
+
+static ADOPT_BELOW_NAMED_ONLY: LazyLock<String> =
+    LazyLock::new(|| adopt_below_seed_sql(&active_open_build_jobs_sql(), None));
 
 crate::sql_lazy! {
     INSERT_BUILD_JOBS_BELOW_LIVE_NAMED_PARENTS_IGNORING_WANTED_QUERY =
@@ -163,6 +173,13 @@ crate::sql_lazy! {
 
 crate::sql_lazy! {
     ADOPT_UNNAMED_BELOW_QUERY = || ADOPT_UNNAMED_BELOW.as_str(),
+        params = [DerivationIds(64)],
+        tier = Walk,
+        flags = [Walk];
+}
+
+crate::sql_lazy! {
+    ADOPT_BELOW_NAMED_ONLY_QUERY = || ADOPT_BELOW_NAMED_ONLY.as_str(),
         params = [DerivationIds(64)],
         tier = Walk,
         flags = [Walk];
@@ -339,6 +356,23 @@ where
 
     let ids: Vec<uuid::Uuid> = derivations.iter().map(|d| d.into_inner()).collect();
     adopt(db, &ADOPT_UNNAMED_BELOW_QUERY, [ids.into()]).await
+}
+
+pub async fn adopt_below_named_only<C>(
+    db: &C,
+    derivations: &[DerivationId],
+) -> Result<Adopted, DbErr>
+where
+    C: ConnectionTrait
+        + TransactionTrait<Transaction = DatabaseTransaction>
+        + crate::HasOpenTransaction,
+{
+    if derivations.is_empty() {
+        return Ok(Adopted::default());
+    }
+
+    let ids: Vec<uuid::Uuid> = derivations.iter().map(|d| d.into_inner()).collect();
+    adopt(db, &ADOPT_BELOW_NAMED_ONLY_QUERY, [ids.into()]).await
 }
 
 async fn adopt<C, V>(db: &C, query: &crate::sql::Query, values: V) -> Result<Adopted, DbErr>
@@ -585,6 +619,10 @@ mod tests {
             db.id_of(&path(root_below_wanted)).await,
         ];
 
+        let without_parent_search =
+            adopt_below_named_only(&connection, &[below_both[0], roots[1], roots[2]])
+                .await
+                .unwrap();
         let below_wanted_parents = adopt_unnamed_below(&connection, &below_both).await.unwrap();
         let ignoring_wanted = adopt_unnamed_below_for_live_evaluations(&connection, &below_both)
             .await
@@ -609,6 +647,7 @@ mod tests {
         );
         db.finish().await;
 
+        assert!(without_parent_search.pairs.is_empty());
         assert_eq!(
             results,
             (expected_wanted, expected_ignoring, expected_roots)
@@ -693,6 +732,7 @@ mod tests {
 
         for query in [
             &ADOPT_UNNAMED_BELOW_QUERY,
+            &ADOPT_BELOW_NAMED_ONLY_QUERY,
             &INSERT_BUILD_JOBS_BELOW_LIVE_NAMED_PARENTS_IGNORING_WANTED_QUERY,
         ] {
             let walk = crate::graph::walks::begin_walk(&connection, query)
