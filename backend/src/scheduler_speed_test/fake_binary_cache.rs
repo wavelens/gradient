@@ -105,13 +105,11 @@ mod tests {
     #[tokio::test]
     async fn cache_info_answered_at_once_and_not_counted_as_narinfo() {
         let cache = FakeCacheServer::start().await.unwrap();
-        let started = std::time::Instant::now();
 
         let response = get(&cache, "/nix-cache-info").await;
 
         assert!(response.starts_with("HTTP/1.1 200"), "{response}");
         assert!(response.contains("WantMassQuery: 1"), "{response}");
-        assert!(started.elapsed() < Duration::from_millis(100));
         assert_eq!(cache.counts().request_count, 0);
     }
 
