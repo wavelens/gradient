@@ -293,6 +293,56 @@ def test_kill_worker_during_split_evaluation(spec, expected, lost_member):
     )
 
 
+def restart_workers_until_connected(nodes):
+    since = {node.name: node.succeed("date +%s").strip() for node in nodes}
+    for node in nodes:
+        node.succeed("systemctl kill --signal=KILL gradient-worker; systemctl restart --no-block gradient-worker")
+    for node in nodes:
+        node.wait_until_succeeds(
+            f"journalctl -u gradient-worker --no-pager --since=@{since[node.name]} | grep -q 'handshake successful'",
+            timeout=timedelta(seconds=180),
+        )
+
+
+def test_kill_all_workers_until_no_retries(spec, expected):
+    wait_workers_ready()
+    evaluation = publish_changed_file_and_evaluate(spec)
+    for lost_attempts in range(3):
+        for _ in range(180):
+            attempt = sql(
+                "SELECT d.cluster_attempt FROM dispatched_job d JOIN eval_shard s ON s.taken_job = d.job_id "
+                f"WHERE d.evaluation_id = '{evaluation}' AND d.finished_at IS NULL AND s.evaluation = d.evaluation_id "
+                "AND s.state = 1 AND d.cluster_attempt IS NOT NULL LIMIT 1"
+            )
+            if attempt:
+                break
+            server.sleep(1)
+        else:
+            raise Exception(f"no split evaluation after {lost_attempts} lost attempts")
+        cluster = sql(f"SELECT cluster_job FROM cluster_attempt WHERE id = '{attempt}'")
+        sql(f"UPDATE cluster_job SET dissolve_after = dissolve_after + interval '1 hour' WHERE id = '{cluster}'")
+        workers = seats_of(attempt).values()
+        print(f"attempt {attempt}: all of {len(workers)} workers get lost")
+        restart_workers_until_connected([node for node in WORKER_NODES if WORKER_IDS[node.name] in workers])
+        for _ in range(180):
+            if sql(f"SELECT finished_at IS NOT NULL FROM cluster_attempt WHERE id = '{attempt}'") == "t":
+                break
+            server.sleep(1)
+        else:
+            raise Exception(f"attempt {attempt} stayed open after the loss of all workers")
+    wait_evaluation(evaluation, "Completed", timeout=600)
+    assert [cluster_status(cluster), len(attempts_of(cluster))] == ["3", 3], (cluster_status(cluster), attempts_of(cluster))
+    single_worker_jobs = sql(
+        "SELECT job_id, outcome FROM dispatched_job "
+        f"WHERE evaluation_id = '{evaluation}' AND kind = 0 AND cluster_attempt IS NULL"
+    )
+    print(f"jobs on one worker after the split: {single_worker_jobs}")
+    assert {row.split("|")[0] for row in single_worker_jobs.splitlines()} == {f"eval:{evaluation}"}, single_worker_jobs
+    assert package_entries_text(evaluation) == expected, package_entries_text(evaluation)
+    errors = sql(f"SELECT message FROM evaluation_message WHERE evaluation = '{evaluation}' AND level = 0")
+    assert errors == "", errors
+
+
 banner("split evaluation with the results of one worker")
 slow = "slow-split-worker-loss"
 standalone = phase(slow)
@@ -314,6 +364,16 @@ for lost_member in ["companion", "primary"]:
     banner(f"{lost_member} lost during a split evaluation")
     set_task_evaluation_times(slow, 60000, 3, 10000)
     test_kill_worker_during_split_evaluation(slow, expected, lost_member)
+
+banner("all workers lost until a split evaluation has no retries left")
+set_task_evaluation_times(slow, 60000, 3, 10000)
+test_kill_all_workers_until_no_retries(slow, expected)
+figures = task_evaluation_time_figures(slow)
+print(f"split without retries left (ms on one worker, workers, ms of the split): {figures}")
+assert figures[1] == 3 and figures[2] > 60000, figures
+after_failed_split = publish_changed_file_and_evaluate(slow)
+wait_evaluation(after_failed_split, "Completed", timeout=600)
+assert package_entries_text(after_failed_split) == expected
 assert_clean()
 
 banner("packages with common work stay on one worker")
