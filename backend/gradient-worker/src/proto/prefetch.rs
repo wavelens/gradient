@@ -1231,6 +1231,13 @@ pub(crate) mod multi_nar_tests {
             std::future::ready(Ok(self.0.valid.lock().contains(&path.to_string()))).empty_logs()
         }
 
+        fn add_indirect_root<'a>(
+            &'a mut self,
+            _path: &'a Bytes,
+        ) -> impl ResultLog<Output = DaemonResult<()>> + Send + 'a {
+            std::future::ready(Ok(())).empty_logs()
+        }
+
         fn query_valid_paths<'a>(
             &'a mut self,
             paths: &'a StorePathSet,

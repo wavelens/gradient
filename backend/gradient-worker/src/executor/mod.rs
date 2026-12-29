@@ -695,6 +695,7 @@ impl JobExecutor {
         let context = eval_split::SplitContext {
             evaluator: &evaluator,
             store: &self.store,
+            gcroots: &self.gcroots,
             drv_reader: &drv_reader,
             job,
             abort,

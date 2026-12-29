@@ -31,6 +31,7 @@ use super::eval::{
 };
 use super::eval_cache_sharing::{EVAL_CACHE_FLUSH_INTERVAL, EvalCacheSharing, share_eval_cache};
 use super::progress_report::report_thunks_during;
+use crate::nix::gcroots::{GcRootHandle, GcRootKeeper};
 use crate::nix::store::LocalNixStore;
 use crate::nix::wildcard_walk;
 use crate::proto::job::JobUpdater;
@@ -247,6 +248,7 @@ async fn wait(retry_after_ms: u32) {
 pub(super) struct SplitContext<'a> {
     pub(super) evaluator: &'a WorkerEvaluator,
     pub(super) store: &'a LocalNixStore,
+    pub(super) gcroots: &'a GcRootKeeper,
     pub(super) drv_reader: &'a FsDrvReader,
     pub(super) job: &'a FlakeJob,
     pub(super) abort: &'a AbortSignal,
@@ -295,7 +297,8 @@ pub(super) async fn run_companion(
     };
 
     let _phase = updater.phase(JobPhase::EvalDerivations);
-    crate::proto::prefetch::ensure_path(context.store, &source_path, updater).await?;
+    let _gc_root =
+        fetch_and_root_flake_source(context.store, context.gcroots, &source_path, updater).await?;
     let fingerprint = (!fingerprint.is_empty()).then_some(fingerprint);
     let mut work = PoolShardWork::open(context, Some(&source_path), fingerprint, updater).await;
     let sharing = work.sharing();
@@ -304,6 +307,18 @@ pub(super) async fn run_companion(
 
     work.report_stats(started).await;
     Ok(())
+}
+
+async fn fetch_and_root_flake_source(
+    store: &LocalNixStore,
+    gcroots: &GcRootKeeper,
+    source_path: &str,
+    updater: &mut JobUpdater,
+) -> Result<GcRootHandle> {
+    let gc_root = gcroots.add(source_path).await;
+    crate::proto::prefetch::ensure_path(store, source_path, updater).await?;
+
+    Ok(gc_root)
 }
 
 async fn flushing_beside<T>(
@@ -463,6 +478,11 @@ fn set_of(pattern: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::nix::worker_gc_roots::tests::sorted_gc_root_symlink_targets;
+    use crate::proto::prefetch::multi_nar_tests::{
+        SMALL, make_nar_with_cache_metadata, start_fake_daemon_and_updater, store_path,
+    };
+    use gradient_wire::JOB_LIMITS_SINCE;
     use gradient_wire::traits::EvalProgressSink;
     use gradient_wire::types::EvalProgress;
     use std::sync::Arc;
@@ -594,6 +614,34 @@ mod tests {
                     && finished.is_none()
                     && held.is_empty())
         );
+    }
+
+    #[tokio::test]
+    async fn the_source_of_a_companion_has_a_gc_root_until_its_handle_is_dropped() {
+        let source = store_path('5', "source");
+        let mut fixture = start_fake_daemon_and_updater(
+            JOB_LIMITS_SINCE,
+            vec![make_nar_with_cache_metadata(&source, SMALL)],
+        )
+        .await;
+        let dir = tempfile::tempdir().expect("a folder for the roots");
+        let gcroots = GcRootKeeper::new(
+            dir.path().to_str().expect("a printable path"),
+            Arc::new(fixture.store.clone()),
+        );
+
+        let gc_root =
+            fetch_and_root_flake_source(&fixture.store, &gcroots, &source, &mut fixture.updater)
+                .await
+                .expect("the source is fetched");
+
+        assert!(fixture.fake_daemon_holds_store_path_as_valid(&source));
+        assert_eq!(
+            sorted_gc_root_symlink_targets(dir.path()),
+            [PathBuf::from(&source)]
+        );
+        drop(gc_root);
+        assert!(sorted_gc_root_symlink_targets(dir.path()).is_empty());
     }
 
     #[tokio::test]
