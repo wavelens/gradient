@@ -2337,6 +2337,44 @@ async fn test_refresh_locked_counter_delta_timeout_assign_pass_dispatches() {
     case.finish().await;
 }
 
+#[tokio::test]
+async fn failed_waiting_refresh_logs_every_cause_without_logins() {
+    let e = EvaluationId::now_v7();
+    let case = SchedulerCase::start(shape().chain(e)).await;
+    case.db
+        .execute(&format!(
+            "INSERT INTO evaluation_shared_build_delta \
+             (evaluation, named, active, failed, queued, building) \
+             VALUES ('{e}', 0, 0, 0, 0, 0); \
+             CREATE FUNCTION refuse_fold() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+             RAISE EXCEPTION 'no fold for https://user:hidden@example.invalid/repo'; END $$; \
+             CREATE TRIGGER refuse_fold BEFORE DELETE ON evaluation_shared_build_delta \
+             FOR EACH ROW EXECUTE FUNCTION refuse_fold()"
+        ))
+        .await;
+    let events = crate::waiting_state::tests::TestLogEventRecorder::default();
+    let subscriber = tracing::subscriber::set_default(events.clone());
+
+    case.build_timer_pass(false).await;
+
+    drop(subscriber);
+    let logged = events.fields(
+        tracing::Level::ERROR,
+        "refresh_waiting_state in dispatch loop failed",
+    );
+    assert_eq!(logged.len(), 1, "{logged:?}");
+    assert!(
+        logged[0].contains("fold evaluation shared build deltas")
+            && logged[0].contains("no fold for https://"),
+        "{logged:?}"
+    );
+    assert!(!logged[0].contains("hidden"), "{logged:?}");
+    case.db
+        .execute("DROP TRIGGER refuse_fold ON evaluation_shared_build_delta")
+        .await;
+    case.finish().await;
+}
+
 gradient_db::sql! {
     READ_STATEMENT_AND_LOCK_TIMEOUT_SETTINGS_QUERY = "SELECT current_setting('statement_timeout') AS statement_timeout, \
                  current_setting('lock_timeout') AS lock_timeout",

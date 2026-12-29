@@ -24,6 +24,7 @@ use gradient_types::*;
 use sea_orm::{ColumnTrait, Condition, EntityTrait, QueryFilter, QuerySelect};
 
 use gradient_types::events::{Event, EventRx};
+use gradient_util::error_cause_chain_formatting::redact_and_truncate;
 use gradient_util::shutdown::Shutdown;
 use gradient_util::supervision::{ChildCtx, ChildSpec, run_pass};
 use gradient_util::telemetry::{MinuteStats, metric};
@@ -67,7 +68,10 @@ fn record_pass_duration(stats: &MinuteStats, part: &str, started: Instant) {
 
 pub(crate) async fn build_kick_pass(scheduler: &Scheduler) {
     if let Err(e) = admit_startable_moves(scheduler).await {
-        error!(error = %e, "startable-set admission error");
+        error!(
+            error = redact_and_truncate(&format!("{e:#}")),
+            "startable-set admission error"
+        );
     }
     settle_input_waits(scheduler).await;
     settle_import_waits(scheduler).await;
@@ -93,13 +97,19 @@ pub(crate) async fn build_timer_pass(scheduler: &Arc<Scheduler>, resync: bool) {
 
     if let Err(e) = measure_pass_part(stats, "timer.admit", admit_startable_moves(scheduler)).await
     {
-        error!(error = %e, "startable-set admission error");
+        error!(
+            error = redact_and_truncate(&format!("{e:#}")),
+            "startable-set admission error"
+        );
     }
     if resync
         && let Err(e) =
             measure_pass_part(stats, "timer.resync", resync_startable_set(scheduler)).await
     {
-        error!(error = %e, "startable-set resync error");
+        error!(
+            error = redact_and_truncate(&format!("{e:#}")),
+            "startable-set resync error"
+        );
     }
     if resync
         && let Err(e) = measure_pass_part(
@@ -109,7 +119,10 @@ pub(crate) async fn build_timer_pass(scheduler: &Arc<Scheduler>, resync: bool) {
         )
         .await
     {
-        error!(error = %e, "Failed to check the builds that wait for an input upload.");
+        error!(
+            error = redact_and_truncate(&format!("{e:#}")),
+            "Failed to check the builds that wait for an input upload."
+        );
     }
     refresh_evaluation_graph(scheduler);
     if scheduler.scoring.policy.uses_history() {
@@ -125,7 +138,10 @@ pub(crate) async fn build_timer_pass(scheduler: &Arc<Scheduler>, resync: bool) {
     )
     .await
     {
-        error!(error = %e, "refresh_waiting_state in dispatch loop failed");
+        error!(
+            error = redact_and_truncate(&format!("{e:#}")),
+            "refresh_waiting_state in dispatch loop failed"
+        );
     }
     measure_pass_part(stats, "timer.import_waits", settle_import_waits(scheduler)).await;
     if let Err(e) = measure_pass_part(
@@ -135,7 +151,10 @@ pub(crate) async fn build_timer_pass(scheduler: &Arc<Scheduler>, resync: bool) {
     )
     .await
     {
-        error!(error = %e, "recover_drv_stuck_evals in dispatch loop failed");
+        error!(
+            error = redact_and_truncate(&format!("{e:#}")),
+            "recover_drv_stuck_evals in dispatch loop failed"
+        );
     }
 
     let _ = scheduler.cast(SchedulerMsg::ReOffer).await;

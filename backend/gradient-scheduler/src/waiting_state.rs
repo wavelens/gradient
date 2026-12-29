@@ -1934,17 +1934,22 @@ pub(crate) mod tests {
 
     #[derive(Clone, Default)]
     pub(crate) struct TestLogEventRecorder(
-        std::sync::Arc<std::sync::Mutex<Vec<(tracing::Level, String)>>>,
+        std::sync::Arc<std::sync::Mutex<Vec<(tracing::Level, String, String)>>>,
     );
 
     impl TestLogEventRecorder {
         pub(crate) fn count(&self, level: tracing::Level, message: &str) -> usize {
+            self.fields(level, message).len()
+        }
+
+        pub(crate) fn fields(&self, level: tracing::Level, message: &str) -> Vec<String> {
             self.0
                 .lock()
                 .unwrap()
                 .iter()
-                .filter(|(l, m)| *l == level && m == message)
-                .count()
+                .filter(|(l, m, _)| *l == level && m == message)
+                .map(|(_, _, fields)| fields.clone())
+                .collect()
         }
     }
 
@@ -1962,24 +1967,30 @@ pub(crate) mod tests {
         fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
 
         fn event(&self, event: &tracing::Event<'_>) {
-            struct Message(String);
-            impl tracing::field::Visit for Message {
+            #[derive(Default)]
+            struct EventText {
+                message: String,
+                fields: String,
+            }
+            impl tracing::field::Visit for EventText {
                 fn record_debug(
                     &mut self,
                     field: &tracing::field::Field,
                     value: &dyn std::fmt::Debug,
                 ) {
                     if field.name() == "message" {
-                        self.0 = format!("{value:?}");
+                        self.message = format!("{value:?}");
+                    } else {
+                        self.fields += &format!("{}={value:?} ", field.name());
                     }
                 }
             }
-            let mut message = Message(String::new());
-            event.record(&mut message);
+            let mut text = EventText::default();
+            event.record(&mut text);
             self.0
                 .lock()
                 .unwrap()
-                .push((*event.metadata().level(), message.0));
+                .push((*event.metadata().level(), text.message, text.fields));
         }
 
         fn enter(&self, _: &tracing::span::Id) {}
