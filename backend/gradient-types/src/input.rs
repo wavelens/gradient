@@ -18,6 +18,7 @@ use crate::consts::*;
 pub use crate::fetch_source_allowlist_and_request_validation::{
     check_allowed_uri_prefix_has_remote_nix_scheme, check_flake_input_override_is_remote,
 };
+use crate::repository_address::AddressParts;
 
 #[derive(Debug, Error, PartialEq)]
 pub enum InputError {
@@ -43,6 +44,11 @@ pub enum InputError {
     LocalFileUrlNotAllowed,
     #[error("Invalid repository URL; use {forms}", forms = REPOSITORY_URL_FORMS)]
     InvalidRepositoryUrl,
+    #[error(
+        "This repository address has two host interpretations. Use exactly one `@` before the path. Write another `@` as `%40` in the username of a `ssh://` address. Do not include backslashes, square brackets around the name, or percent-encoded characters in the host. Do not include `@[` in the path. Use {forms}.",
+        forms = REPOSITORY_URL_FORMS
+    )]
+    RepositoryUrlAmbiguous,
     #[error(
         "`{scheme}://` expects a port number after the host, not `{port}`; drop `{scheme}://` for the `host:path` form or use {forms}",
         forms = REPOSITORY_URL_FORMS
@@ -214,18 +220,11 @@ pub fn vec_to_hex(v: &[u8]) -> String {
 }
 
 pub fn check_repository_url_is_ssh(url: &str) -> bool {
-    if url.starts_with("git+ssh://") || url.starts_with("ssh://") {
-        return true;
-    }
-
-    if let Some(at_pos) = url.find('@')
-        && let Some(colon_pos) = url[at_pos..].find(':')
-    {
-        let colon_abs_pos = at_pos + colon_pos;
-        return colon_abs_pos > at_pos && !url[..at_pos].contains("://");
-    }
-
-    false
+    AddressParts::parse_address(url).is_ok_and(|address| {
+        address
+            .scheme
+            .is_none_or(|scheme| matches!(scheme, "ssh" | "git+ssh"))
+    })
 }
 
 /// Startup callers must propagate the error to `init_state` for a clean exit. Per-request

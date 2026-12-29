@@ -4,14 +4,22 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+use crate::repository_address::AddressParts;
 use url::Url;
 
 pub fn https_host_from_repository_url(url: &str) -> Option<String> {
     let url = url.strip_prefix("git+").unwrap_or(url);
-    let host = parsed_https_url_host_and_port(url)?;
-    let written = read_https_url_host_and_port_as_written(url)?;
-    host_text_matches_normalized_host_ignoring_ascii_case_and_default_https_port(written, &host)
-        .then_some(host)
+    let written = AddressParts::parse_address(url).ok()?;
+    let parsed = Url::parse(url).ok()?;
+    let host = parsed.host_str()?;
+    let is_same_server = host
+        .trim_matches(['[', ']'])
+        .eq_ignore_ascii_case(written.host)
+        && parsed.port_or_known_default() == Some(written.port_or_default());
+    (parsed.scheme() == "https" && is_same_server).then(|| match parsed.port() {
+        Some(port) => format!("{host}:{port}"),
+        None => host.to_owned(),
+    })
 }
 
 pub fn normalize_bare_https_git_host(host: &str) -> Option<String> {
@@ -36,33 +44,6 @@ pub fn normalize_git_credential_hosts(hosts: &[String]) -> Result<Vec<String>, S
     normalized.sort();
     normalized.dedup();
     Ok(normalized)
-}
-
-fn parsed_https_url_host_and_port(url: &str) -> Option<String> {
-    let url = Url::parse(url).ok()?;
-    if url.scheme() != "https" {
-        return None;
-    }
-    let host = url.host_str()?;
-    Some(match url.port() {
-        Some(port) => format!("{host}:{port}"),
-        None => host.to_owned(),
-    })
-}
-
-fn read_https_url_host_and_port_as_written(url: &str) -> Option<&str> {
-    let (scheme, rest) = url.split_once("://")?;
-    if !scheme.eq_ignore_ascii_case("https") {
-        return None;
-    }
-    let authority = rest
-        .split_once('/')
-        .map_or(rest, |(authority, _)| authority);
-    Some(
-        authority
-            .rsplit_once('@')
-            .map_or(authority, |(_, host)| host),
-    )
 }
 
 fn host_text_matches_normalized_host_ignoring_ascii_case_and_default_https_port(

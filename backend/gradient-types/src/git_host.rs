@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+use crate::repository_address::AddressParts;
 pub use gradient_api_types::{AutoAddedTaskDefaults, GitHostConnectionOwner};
 pub use gradient_entity::git_host_connection::GitHostType;
 
@@ -84,21 +85,9 @@ impl GitHostConnectionCapabilities {
 
 pub fn url_host(url: &str) -> Option<String> {
     let s = url.trim();
-    let s = s.strip_prefix("git+").unwrap_or(s);
-
-    let authority = match ["https://", "http://", "ssh://", "git://"]
-        .iter()
-        .find_map(|scheme| s.strip_prefix(scheme))
-    {
-        Some(rest) => rest.split(['/', '?', '#']).next().unwrap_or(""),
-        None => s.split_once(':')?.0,
-    };
-    if authority.contains('/') {
-        return None;
-    }
-    let host_and_port = authority.rsplit('@').next().unwrap_or(authority);
-    let host = host_and_port.split(':').next().unwrap_or("");
-    (!host.is_empty()).then(|| host.to_ascii_lowercase())
+    AddressParts::parse_address(s)
+        .ok()
+        .map(|address| address.host.to_ascii_lowercase())
 }
 
 pub fn repository_host(repository: &str) -> Option<String> {

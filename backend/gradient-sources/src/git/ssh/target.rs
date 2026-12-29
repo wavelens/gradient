@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+use gradient_types::repository_address::AddressParts;
 use std::io;
 
 const DEFAULT_USER: &str = "git";
@@ -19,14 +20,26 @@ pub(super) struct SshTarget {
 
 impl SshTarget {
     pub fn parse(url: &str) -> io::Result<Self> {
-        let target = match url.split_once("://") {
-            Some((_, rest)) => Self::from_url(rest),
-            None => Self::from_scp(url),
-        };
-
-        target
-            .filter(|t| !t.host.is_empty() && !t.path.is_empty())
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "malformed SSH URL"))
+        let address = AddressParts::parse_address(url)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+        if address.path.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "malformed SSH URL",
+            ));
+        }
+        Ok(Self {
+            user: match address.scheme {
+                Some(_) => address.user.unwrap_or(DEFAULT_USER).replace("%40", "@"),
+                None => address.user.unwrap_or(DEFAULT_USER).to_owned(),
+            },
+            host: address.host.to_owned(),
+            port: address.port.unwrap_or(DEFAULT_PORT),
+            path: match address.scheme {
+                Some(_) => format!("/{}", address.path),
+                None => address.path.to_owned(),
+            },
+        })
     }
 
     pub fn command(&self, program: &str) -> String {
@@ -36,44 +49,6 @@ impl SshTarget {
             .replace('\'', r"'\''")
             .replace('!', r"'\!'");
         format!("{program} '{quoted}'")
-    }
-
-    fn from_url(rest: &str) -> Option<Self> {
-        let (authority, path) = rest.split_at(rest.find('/')?);
-        let (user, host_port) = split_user(authority);
-        let (host, port) = match host_port.rsplit_once(':') {
-            Some((host, port)) if !port.contains(']') => (host, port.parse().ok()?),
-            _ => (host_port, DEFAULT_PORT),
-        };
-        Some(Self::new(user, host, port, path))
-    }
-
-    fn from_scp(url: &str) -> Option<Self> {
-        let (user, rest) = split_user(url);
-        let (host, path) = match rest.strip_prefix('[') {
-            Some(bracketed) => bracketed.split_once("]:")?,
-            None => rest.split_once(':')?,
-        };
-        Some(Self::new(user, host, DEFAULT_PORT, path))
-    }
-
-    fn new(user: Option<&str>, host: &str, port: u16, path: &str) -> Self {
-        Self {
-            user: user.unwrap_or(DEFAULT_USER).to_owned(),
-            host: host
-                .trim_start_matches('[')
-                .trim_end_matches(']')
-                .to_owned(),
-            port,
-            path: path.to_owned(),
-        }
-    }
-}
-
-fn split_user(authority: &str) -> (Option<&str>, &str) {
-    match authority.rsplit_once('@') {
-        Some((user, host)) => (Some(user), host),
-        None => (None, authority),
     }
 }
 
@@ -107,11 +82,49 @@ mod tests {
     }
 
     #[test]
+    fn an_encoded_at_sign_in_the_user_is_decoded() {
+        assert_eq!(
+            SshTarget::parse("ssh://me%40corp.example@git.example:2222/r").unwrap(),
+            target("me@corp.example", "git.example", 2222, "/r")
+        );
+    }
+
+    #[test]
     fn scp_like_path_stays_relative() {
         assert_eq!(
             SshTarget::parse("git@github.com:org/repo.git").unwrap(),
             target("git", "github.com", 22, "org/repo.git")
         );
+    }
+
+    #[test]
+    fn the_connection_goes_to_the_host_that_the_check_of_allowed_hosts_sees() {
+        for url in [
+            "git@allowed.example:o/r",
+            "git@allowed.example:o@evil.example:r",
+            "git@allowed.example:o/r@v1.git",
+            "git@[::1]:o/r",
+            "ssh://git:pw@allowed.example:2222/o/r",
+            "ssh://git@evil.example@allowed.example/o/r",
+            "ssh://git@[::1]:2222/o/r",
+            "ssh://git@[::1]evil.example/o/r",
+            "ssh://git@[allowed.example]/o/r",
+            "ssh://git@allowed.example/o/r@evil.example:22/x",
+        ] {
+            let checked = url
+                .parse::<gradient_types::RepositoryUrl>()
+                .ok()
+                .map(|url| {
+                    (
+                        url.git_server_host_name().to_owned(),
+                        url.git_server_port().unwrap_or(DEFAULT_PORT),
+                    )
+                });
+            let connected = SshTarget::parse(url)
+                .ok()
+                .map(|target| (target.host, target.port));
+            assert_eq!(checked, connected, "{url}");
+        }
     }
 
     #[test]

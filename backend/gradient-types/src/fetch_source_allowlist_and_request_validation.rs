@@ -15,8 +15,8 @@ use harmonia_utils_hash::{Hash, Sha256};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::flake_url::{check_authority, split_host_port};
 use crate::input::InputError;
+use crate::repository_address::AddressParts;
 
 pub const ALLOWED_URI_SCHEMES_FOR_ALL_REMOTE_SOURCES: &[&str] = &[
     "github:",
@@ -316,19 +316,8 @@ impl AllowedFetchRequest {
                 FetchRequestArguments::Url(_) => None,
             };
         };
-        if is_scp_like_git_url(url) && !url.contains("://") {
-            let (user_and_host, _) = url.split_once(':')?;
-            let (_, host) = user_and_host.rsplit_once('@')?;
-            return Some((host.to_owned(), 22));
-        }
-        let (scheme, _) = url.split_once("://")?;
-        let transport = scheme.rsplit('+').next().unwrap_or(scheme);
-        let url = url::Url::parse(&url[scheme.len() - transport.len()..]).ok()?;
-        let port = url.port_or_known_default().unwrap_or(match transport {
-            "ssh" => 22,
-            _ => 9418,
-        });
-        Some((url.host_str()?.to_owned(), port))
+        let address = AddressParts::parse_address(url).ok()?;
+        Some((address.host.to_owned(), address.port_or_default()))
     }
 
     pub fn get_canonical_fetch_request_json(&self) -> String {
@@ -373,27 +362,18 @@ fn check_url_attribute_schemes_and_require_host_for_input_type(
         "hg" => (MERCURIAL_URL_SCHEMES, "hg+"),
         _ => (DOWNLOAD_URL_SCHEMES, ""),
     };
-    match url.split_once("://") {
-        Some((scheme, rest)) => {
-            let scheme = scheme.strip_prefix(scheme_prefix).unwrap_or(scheme);
-            if allowed.contains(&scheme) && has_valid_authority(scheme, rest) {
-                Ok(())
-            } else {
-                Err(refused())
-            }
-        }
-        None if input_type == "git" && is_scp_like_git_url(url) => Ok(()),
-        None => Err(refused()),
+    let address = AddressParts::parse_address(url).map_err(|error| match error {
+        InputError::RepositoryUrlAmbiguous => error,
+        _ => refused(),
+    })?;
+    let is_allowed_scheme = match address.scheme {
+        Some(scheme) => allowed.contains(&scheme.strip_prefix(scheme_prefix).unwrap_or(scheme)),
+        None => input_type == "git",
+    };
+    match is_allowed_scheme && address.host.is_ascii() {
+        true => Ok(()),
+        false => Err(refused()),
     }
-}
-
-fn has_valid_authority(scheme: &str, rest: &str) -> bool {
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
-    let host_port = authority
-        .rsplit_once('@')
-        .map_or(authority, |(_, host)| host);
-    check_authority(scheme, authority).is_ok()
-        && split_host_port(host_port).is_some_and(|(host, _)| is_valid_host_name(host))
 }
 
 fn is_valid_host_name(host: &str) -> bool {
@@ -402,20 +382,6 @@ fn is_valid_host_name(host: &str) -> bool {
         && host
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b':'))
-}
-
-fn is_scp_like_git_url(url: &str) -> bool {
-    let Some((user_host, path)) = url.split_once(':') else {
-        return false;
-    };
-    let Some((user, host)) = user_host.rsplit_once('@') else {
-        return false;
-    };
-    !user.is_empty()
-        && !user.starts_with('-')
-        && !user_host.contains('/')
-        && is_valid_host_name(host)
-        && !path.is_empty()
 }
 
 fn is_exactly_one_store_path_under_store_dir(store_dir: &str, path: &str) -> bool {
@@ -447,9 +413,17 @@ pub fn check_flake_input_override_is_remote(
         {
             rest.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '~')
         } else {
-            flake_ref.split_once("://").is_some_and(|(scheme, rest)| {
-                OVERRIDE_URL_SCHEMES.contains(&scheme) && has_valid_authority(scheme, rest)
-            })
+            match AddressParts::parse_address(flake_ref) {
+                Err(InputError::RepositoryUrlAmbiguous) => {
+                    return Err(InputError::RepositoryUrlAmbiguous);
+                }
+                parsed => parsed.is_ok_and(|address| {
+                    address.host.is_ascii()
+                        && address
+                            .scheme
+                            .is_some_and(|scheme| OVERRIDE_URL_SCHEMES.contains(&scheme))
+                }),
+            }
         };
 
     if accepted {
@@ -807,6 +781,27 @@ mod tests {
                 "{url}"
             );
         }
+    }
+
+    #[test]
+    fn a_git_input_whose_url_names_two_hosts_is_refused() {
+        let accepted: Vec<&str> = [
+            "git@allowed.example:o@[evil.example]:r",
+            "git@evil.example@allowed.example:r",
+            "ssh://evil.example%2F@allowed.example/r",
+            "ssh://git@allowed.example#@evil.example/r",
+            "git+ssh://git@allowed.example?@evil.example/r",
+            "git+ssh://[evil.example]x@allowed.example/r",
+            "https://evil.example\\@allowed.example/r",
+            "https://u@evil.example@allowed.example/r",
+        ]
+        .into_iter()
+        .filter(|url| {
+            let request = tree(serde_json::json!({ "type": "git", "url": url }));
+            AllowedFetchRequest::parse(&request).is_ok()
+        })
+        .collect();
+        assert_eq!(accepted, Vec::<&str>::new());
     }
 
     #[test]

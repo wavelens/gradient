@@ -12,6 +12,7 @@ use gradient_util::http_base_url::upstream_cache_url_for_display_without_usernam
 use gradient_wire::types::CredentialScope;
 
 use crate::input::{InputError, MAX_SLUG_NAME_CHARACTER_COUNT};
+use crate::repository_address::AddressParts;
 
 const ALLOWED_TASK_REPOSITORY_URL_SCHEMES: [&str; 4] = ["https", "http", "ssh", "git"];
 const GIT_REPOSITORY_FLAKE_URL_PREFIX: &str = "git+";
@@ -163,25 +164,20 @@ impl FromStr for RepositoryUrl {
         }
 
         let clone_url = RepositoryLocation::check(s)?.clone_url;
-        let (transport_url, address) = match clone_url.split_once("://") {
-            Some((scheme, rest)) => {
+        let address = AddressParts::parse_address(clone_url)?;
+        let transport_url = match address.scheme {
+            Some(scheme) => {
                 let transport_scheme = scheme
                     .strip_prefix(GIT_REPOSITORY_FLAKE_URL_PREFIX)
                     .unwrap_or(scheme);
                 if !ALLOWED_TASK_REPOSITORY_URL_SCHEMES.contains(&transport_scheme) {
                     return Err(InputError::InvalidRepositoryUrl);
                 }
-                (
-                    clone_url
-                        .strip_prefix(GIT_REPOSITORY_FLAKE_URL_PREFIX)
-                        .unwrap_or(clone_url),
-                    parse_repository_url_host_port_path(scheme, rest)?,
-                )
+                clone_url
+                    .strip_prefix(GIT_REPOSITORY_FLAKE_URL_PREFIX)
+                    .unwrap_or(clone_url)
             }
-            None => (
-                clone_url,
-                parse_ssh_host_port_path(clone_url).ok_or(InputError::InvalidRepositoryUrl)?,
-            ),
+            None => clone_url,
         };
 
         Ok(Self {
@@ -192,35 +188,6 @@ impl FromStr for RepositoryUrl {
             repository_path: address.path.to_owned(),
         })
     }
-}
-
-struct RepositoryHostPortPath<'a> {
-    host: &'a str,
-    port: Option<u16>,
-    path: &'a str,
-}
-
-fn parse_ssh_host_port_path(url: &str) -> Option<RepositoryHostPortPath<'_>> {
-    let (user, host_and_path) = url.split_once('@')?;
-    let (host, path) = match host_and_path.strip_prefix('[') {
-        Some(bracketed) => {
-            let (host, after) = bracketed.split_once(']')?;
-            (host, after.strip_prefix(':')?)
-        }
-        None => host_and_path.split_once(':')?,
-    };
-    let is_valid = !user.is_empty()
-        && !user.contains([':', '/'])
-        && !user.starts_with('-')
-        && !host.is_empty()
-        && !host.starts_with('-')
-        && !host.contains(['/', '@'])
-        && !path.is_empty();
-    is_valid.then_some(RepositoryHostPortPath {
-        host,
-        port: None,
-        path,
-    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -293,16 +260,16 @@ pub fn task_name_prefix_from_url(repository: &RepositoryUrl) -> String {
 }
 
 pub fn repository_url_key(url: &str) -> Option<String> {
+    let address = AddressParts::parse_address(url).ok()?;
     let without_fragment = url.split('#').next().unwrap_or(url);
     let parsed: RepositoryUrl = split_query(without_fragment).0.parse().ok()?;
-    let default_port = match parsed.git_connection_url.split_once("://") {
-        Some(("https", _)) => 443,
-        Some(("http", _)) => 80,
-        Some(("git", _)) => 9418,
-        _ => 22,
-    };
-    let port = parsed
-        .git_server_port
+    let default_port = AddressParts {
+        port: None,
+        ..address
+    }
+    .port_or_default();
+    let port = address
+        .port
         .filter(|port| *port != default_port)
         .map(|port| format!(":{port}"))
         .unwrap_or_default();
@@ -321,23 +288,21 @@ pub fn repository_url_is_allowed(scope: &CredentialScope, url: &str) -> bool {
             .is_some_and(|(host, _)| scope.hosts.iter().any(|allowed| allowed == host))
 }
 
+pub fn repository_path(url: &str) -> Option<&str> {
+    let clone_url = RepositoryLocation::of(url).clone_url;
+    match clone_url.contains("://") || clone_url.contains('@') {
+        true => AddressParts::parse_address(url)
+            .and_then(|_| AddressParts::parse_address(clone_url))
+            .ok()
+            .map(|address| address.path),
+        false => clone_url.split_once(':').map(|(_, path)| path),
+    }
+}
+
 pub fn parse_owner_repo(repository_url: &str) -> Option<(String, String)> {
-    let clone_url = RepositoryLocation::of(repository_url).clone_url;
-    let url = clone_url.strip_prefix("git+").unwrap_or(clone_url);
-
-    let path = if let Some(rest) = url
-        .strip_prefix("https://")
-        .or_else(|| url.strip_prefix("http://"))
-        .or_else(|| url.strip_prefix("git://"))
-        .or_else(|| url.strip_prefix("ssh://"))
-    {
-        rest.split_once('/')?.1
-    } else {
-        let colon_pos = url.find(':')?;
-        &url[colon_pos + 1..]
-    };
-
-    let path = path.trim_end_matches('/').trim_end_matches(".git");
+    let path = repository_path(repository_url)?
+        .trim_end_matches('/')
+        .trim_end_matches(".git");
     if !path.split('/').all(is_plain_name_segment) {
         return None;
     }
@@ -358,47 +323,6 @@ pub fn is_plain_name_segment(segment: &str) -> bool {
         && segment
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
-}
-
-pub(crate) fn check_authority(scheme: &str, rest: &str) -> Result<(), InputError> {
-    parse_repository_url_host_port_path(scheme, rest).map(|_| ())
-}
-
-fn parse_repository_url_host_port_path<'a>(
-    scheme: &str,
-    rest: &'a str,
-) -> Result<RepositoryHostPortPath<'a>, InputError> {
-    let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
-    let (user, host_port) = authority.rsplit_once('@').unwrap_or(("", authority));
-    let (host, port) = split_host_port(host_port).ok_or(InputError::InvalidRepositoryUrl)?;
-
-    if host.is_empty() || user.starts_with('-') || host.starts_with('-') {
-        return Err(InputError::InvalidRepositoryUrl);
-    }
-
-    let port = port
-        .map(|port| {
-            port.parse::<u16>()
-                .map_err(|_| InputError::RepositoryUrlPortInvalid {
-                    scheme: scheme.to_owned(),
-                    port: port.to_owned(),
-                })
-        })
-        .transpose()?;
-    Ok(RepositoryHostPortPath { host, port, path })
-}
-
-pub(crate) fn split_host_port(host_port: &str) -> Option<(&str, Option<&str>)> {
-    match host_port.strip_prefix('[') {
-        Some(bracketed) => {
-            let (host, after) = bracketed.split_once(']')?;
-            Some((host, after.strip_prefix(':')))
-        }
-        None => Some(match host_port.split_once(':') {
-            Some((host, port)) => (host, Some(port)),
-            None => (host_port, None),
-        }),
-    }
 }
 
 impl fmt::Display for RepositoryUrl {
@@ -441,6 +365,24 @@ mod tests {
     use super::*;
 
     const REV: &str = "11c2f8505c234697ccabbc96e5b8a76daf0f31d3";
+    const ADDRESSES_WITH_TWO_HOSTS: [&str; 16] = [
+        "git@allowed.example:o@evil.example:o/r",
+        "git@allowed.example:o@[evil.example]:o/r",
+        "git@evil.example@allowed.example:o/r",
+        "[evil.example]x@allowed.example:o/r",
+        "ssh://git@evil.example@allowed.example/o/r",
+        "ssh://git:22@evil.example@allowed.example/o/r",
+        "ssh://evil.example%2F@allowed.example/o/r",
+        "ssh://[evil.example]x@allowed.example/o/r",
+        "ssh://git@allowed.example#@evil.example/o/r",
+        "ssh://git@allowed.example?@evil.example/o/r",
+        "ssh://git@[::1]allowed.example/o/r",
+        "ssh://git@[allowed.example:23]/o/r",
+        "git://evil.example%2F@allowed.example/o/r",
+        "https://u@evil.example@allowed.example/o/r",
+        "https://evil.example%2F.allowed.example/o/r",
+        "https://evil.example\\@allowed.example/o/r",
+    ];
 
     #[test]
     fn repository_url_key_is_equal_for_each_spelling_of_one_repository() {
@@ -487,6 +429,25 @@ mod tests {
         ] {
             assert!(!repository_url_is_allowed(&scope, url), "{url}");
         }
+    }
+
+    #[test]
+    fn an_address_that_names_two_hosts_is_allowed_for_neither_of_them() {
+        let scope = CredentialScope {
+            hosts: vec!["allowed.example".into()],
+            repositories: Vec::new(),
+        };
+        let accepted: Vec<&str> = ADDRESSES_WITH_TWO_HOSTS
+            .into_iter()
+            .filter(|url| {
+                repository_url_is_allowed(&scope, url)
+                    || url.parse::<RepositoryUrl>().is_ok()
+                    || crate::git_host::repository_host(url).is_some()
+                    || parse_owner_repo(url).is_some()
+                    || crate::input::check_repository_url_is_ssh(url)
+            })
+            .collect();
+        assert_eq!(accepted, Vec::<&str>::new());
     }
 
     #[test]

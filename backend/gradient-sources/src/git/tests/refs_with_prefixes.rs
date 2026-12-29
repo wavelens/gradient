@@ -29,8 +29,10 @@ use crate::git::ssh::tests::{
 use futures::future::BoxFuture;
 use git2::{Oid, Repository};
 use gradient_types::RepositoryUrl;
+use gradient_types::flake_url::repository_url_is_allowed;
 use gradient_util::http::HttpClientForUserSuppliedUrls;
 use gradient_util::http_validation::UserUrlDestinationAllowlist;
+use gradient_wire::types::CredentialScope;
 use std::net::SocketAddr;
 use std::sync::atomic::Ordering;
 use tempfile::TempDir;
@@ -293,6 +295,34 @@ async fn an_ssh_address_without_a_scheme_is_asked_only_for_the_needed_refs() {
         assert_eq!(first, ("version=2".to_owned(), 0), "{user}");
         while finished_commands.try_recv().is_ok() {}
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_address_of_an_allowed_host_does_not_reach_a_second_host() {
+    let (port, accepted) = spawn_loopback_tcp_listener_counting_accepted_connections();
+    let allowlist = UserUrlDestinationAllowlist::parse(&["127.0.0.0/8".to_owned()])
+        .unwrap()
+        .with_dns_lookup_function(resolve_host_port_to_loopback);
+    let ssh = SshGitPrivateKeyKnownHostsAndObservations::new(ed25519_pem().into(), Vec::new());
+    let credentials = GitOperationCredentials::from(Some(ssh))
+        .with_guarded_http_client(HttpClientForUserSuppliedUrls::new(allowlist).unwrap());
+    let scope = CredentialScope {
+        hosts: vec!["allowed.example".to_owned()],
+        repositories: Vec::new(),
+    };
+    let address = format!("git@allowed.example:o@port-{port}.example:r");
+
+    if let Ok(url) = address.parse::<RepositoryUrl>()
+        && repository_url_is_allowed(&scope, url.git_connection_url())
+    {
+        let _ = tokio::task::spawn_blocking(move || {
+            fetch_branch_head(&url, &credentials, Some("main"))
+        })
+        .await
+        .unwrap();
+    }
+
+    assert_eq!(accepted.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test(flavor = "multi_thread")]

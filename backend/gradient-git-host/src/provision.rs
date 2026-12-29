@@ -108,12 +108,7 @@ impl ForgeAccess<'_> {
 
 /// The `owner/name` of the repository URL, or the full path of a nested GitLab group.
 pub fn repository_path(url: &str) -> Option<String> {
-    let url = url.trim();
-    let url = url.split('?').next().unwrap_or(url);
-    let path = match url.split_once("://") {
-        Some((_, rest)) => rest.split_once('/')?.1,
-        None => url.split_once(':')?.1,
-    };
+    let path = gradient_types::flake_url::repository_path(url.trim())?;
     let path = path.trim_matches('/').trim_end_matches(".git");
     let mut segments = path.split('/');
     let well_formed =
