@@ -1702,6 +1702,36 @@ async fn split_evaluation_keeps_its_plan_when_a_result_of_a_companion_job_is_dro
 }
 
 #[tokio::test]
+async fn a_refused_result_of_any_split_member_fails_the_evaluation_after_a_failed_status_write() {
+    for (refused, lost) in [(0, false), (1, false), (0, true), (1, true)] {
+        let (c, e1, _) = cluster_ids();
+        let case = SchedulerCase::start(split_of_three(c, e1)).await;
+        let seated = two_workers_accept_member_jobs(&case).await;
+        record_single_shard_eval(&case, &eval_key(e1)).await;
+        report_refused_without_status_write(&case, &seated[refused]).await;
+        assert_ne!(case.evaluation(e1).await.status, EvaluationStatus::Failed);
+
+        for (index, (worker, key, assignment)) in seated.iter().enumerate() {
+            if lost && index == refused {
+                let canceled = failure(BuildFailureKind::Canceled);
+                case.fail(worker, key, *assignment, canceled).await;
+            } else {
+                case.complete(worker, key, *assignment, Vec::new(), 0).await;
+            }
+        }
+
+        assert_eq!(
+            case.evaluation(e1).await.status,
+            EvaluationStatus::Failed,
+            "member {refused}, lost {lost}"
+        );
+        case.signals(W1);
+        case.signals(W2);
+        case.finish().await;
+    }
+}
+
+#[tokio::test]
 async fn second_instance_reports_reconnected_dispatch_row_unknown() {
     let (c, e1, e2) = cluster_ids();
     let case = SchedulerCase::start(shape().cl2(c, e1, e2, A, A_OUT)).await;
@@ -2057,6 +2087,20 @@ async fn fail_primary_then_two_workers_accept_member_jobs(
     case.signals(W2);
 
     accept_member_jobs(case).await
+}
+
+async fn report_refused_without_status_write(case: &SchedulerCase, (worker, job, _): &AcceptedJob) {
+    case.db
+        .execute(
+            "ALTER TABLE evaluation ADD CONSTRAINT refuse_failed CHECK (status <> 6) NOT VALID",
+        )
+        .await;
+    case.scheduler
+        .mark_evaluation_failed_for_refused_message(worker, job, "too large")
+        .await;
+    case.db
+        .execute("ALTER TABLE evaluation DROP CONSTRAINT refuse_failed")
+        .await;
 }
 
 async fn taken_shard_attempts(case: &SchedulerCase) -> Vec<i16> {

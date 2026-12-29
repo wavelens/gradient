@@ -8,6 +8,7 @@
 //! stalling reads, and the worker's other jobs timed out on unread `CacheQuery` replies.
 
 use std::collections::{HashMap, VecDeque};
+use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -36,6 +37,8 @@ pub(super) const MAX_UNSAVED_EVAL_RESULT_BYTES: u32 = 256 * 1024 * 1024;
 const MAX_CONCURRENT_REPORT_CHECKS: usize = 4;
 const SLOW_JOB_EVENT: Duration = Duration::from_secs(5);
 const REPORT_LANE_WAIT_MS: &str = "proto.report_lane_wait_ms";
+const EVAL_RESULT_KIND: &str = "eval_result";
+const EVALUATION_PANIC_MESSAGE: &str = "The server stopped with an internal error while it checked or saved this result. The server log has the cause. Run the evaluation again.";
 
 pub(super) enum JobEvent {
     Update {
@@ -114,13 +117,17 @@ impl JobEvent {
         }
     }
 
+    fn is_eval_result(&self) -> bool {
+        self.kind() == EVAL_RESULT_KIND
+    }
+
     fn kind(&self) -> &'static str {
         match self {
             JobEvent::Update {
                 update: JobUpdateKind::EvalResult { .. },
                 ..
             }
-            | JobEvent::ResultWithDerivationCheck { .. } => "eval_result",
+            | JobEvent::ResultWithDerivationCheck { .. } => EVAL_RESULT_KIND,
             JobEvent::Update {
                 update: JobUpdateKind::Building { .. },
                 ..
@@ -464,14 +471,14 @@ async fn drain(
                 if inbound_open {
                     drain_inbound_reports(&mut rx, &mut queues, &mut inbound_open, &queue_worker_report);
                 }
-                start_queued_report_applies(&mut queues, &mut applying, &mut tasks, &handler);
+                start_queued_report_applies(&mut queues, &mut applying, &mut tasks, &handler, &peer_id);
             }
             incoming = rx.recv(), if inbound_open => {
                 match incoming {
                     Some(report) => {
                         queue_worker_report(&mut queues, report);
                         drain_inbound_reports(&mut rx, &mut queues, &mut inbound_open, &queue_worker_report);
-                        start_queued_report_applies(&mut queues, &mut applying, &mut tasks, &handler);
+                        start_queued_report_applies(&mut queues, &mut applying, &mut tasks, &handler, &peer_id);
                     }
                     None => {
                         inbound_open = false;
@@ -537,6 +544,7 @@ fn start_queued_report_applies(
     applying: &mut HashMap<tokio::task::Id, String>,
     tasks: &mut JoinSet<Duration>,
     handler: &(impl ApplyJobEvent + Clone),
+    peer_id: &str,
 ) {
     queues.retain(|job_id, queue| {
         if applying.values().any(|applying_job| applying_job == job_id) {
@@ -545,7 +553,13 @@ fn start_queued_report_applies(
         let Some(report) = queue.pop_front() else {
             return false;
         };
-        let task = spawn_report_apply(tasks, handler.clone(), job_id.clone(), report);
+        let task = spawn_report_apply(
+            tasks,
+            handler.clone(),
+            peer_id.to_owned(),
+            job_id.clone(),
+            report,
+        );
         applying.insert(task, job_id.clone());
         !queue.is_empty()
     });
@@ -554,6 +568,7 @@ fn start_queued_report_applies(
 fn spawn_report_apply(
     tasks: &mut JoinSet<Duration>,
     handler: impl ApplyJobEvent,
+    peer_id: String,
     job_id: String,
     report: QueuedJobReport,
 ) -> tokio::task::Id {
@@ -576,7 +591,7 @@ fn spawn_report_apply(
                     None => None,
                 };
                 let started = Instant::now();
-                handler.apply(report.job_event).await;
+                apply_job_event_with_reject_on_panic(&handler, &peer_id, report.job_event).await;
                 drop(report.unapplied_report_guards);
                 for applied in report.applied_senders {
                     let _ = applied.send(());
@@ -587,6 +602,26 @@ fn spawn_report_apply(
             .instrument(span),
         )
         .id()
+}
+
+async fn apply_job_event_with_reject_on_panic(
+    handler: &impl ApplyJobEvent,
+    peer_id: &str,
+    event: JobEvent,
+) {
+    let (job_id, is_result) = (event.job_id().to_owned(), event.is_eval_result());
+    let Err(panic) = AssertUnwindSafe(handler.apply(event)).catch_unwind().await else {
+        return;
+    };
+    if !is_result {
+        std::panic::resume_unwind(panic);
+    }
+
+    error!(%peer_id, %job_id, "A panic occurred while checking or saving an evaluation result. The evaluation fails.");
+    let reason = EVALUATION_PANIC_MESSAGE.to_owned();
+    handler
+        .apply(JobEvent::ResultRejected { job_id, reason })
+        .await;
 }
 
 fn finish_apply_task(
@@ -781,7 +816,14 @@ impl SchedulerJobEvents {
     ) -> anyhow::Result<()> {
         let mut merged: Option<CheckedEvaluationReport> = None;
         for task in report_tasks {
-            let Some(checked) = task.await?? else {
+            let checked = match task.await {
+                Ok(checked) => checked?,
+                Err(stopped) if stopped.is_panic() => {
+                    std::panic::resume_unwind(stopped.into_panic())
+                }
+                Err(stopped) => return Err(stopped.into()),
+            };
+            let Some(checked) = checked else {
                 continue;
             };
             match &mut merged {
@@ -1650,6 +1692,72 @@ mod tests {
             .await;
 
         assert!(events.finished_shard_ids_with_unsaved_reports("j")().is_empty());
+    }
+
+    #[derive(Clone)]
+    struct SaverOfPanickingReports {
+        applied: UnboundedSender<&'static str>,
+        scheduler: Arc<Scheduler>,
+        shutdown: Shutdown,
+        panics_during_check: bool,
+    }
+
+    impl ApplyJobEvent for SaverOfPanickingReports {
+        async fn apply(&self, event: JobEvent) {
+            let _ = self.applied.send(event.kind());
+            let result_job = match event {
+                JobEvent::ResultWithDerivationCheck { job_id, .. } => job_id,
+                _ => return,
+            };
+            if !self.panics_during_check {
+                panic!("the save panics");
+            }
+            let checks = vec![
+                self.shutdown.spawn(async { Ok(None) }),
+                self.shutdown.spawn(async { panic!("the check panics") }),
+                self.shutdown.spawn(async { Ok(None) }),
+            ];
+            let _ = SchedulerJobEvents {
+                scheduler: Arc::clone(&self.scheduler),
+                peer_id: "w1".into(),
+                active: ActiveJobs::default(),
+            }
+            .merge_and_save_reports(&result_job, checks)
+            .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn panicking_check_or_save_rejects_the_result_before_the_job_completes() {
+        for panics_during_check in [true, false] {
+            let state =
+                gradient_test_support::state::test_state(gradient_fixtures::mock::empty_db());
+            let (applied, mut kinds) = mpsc::unbounded_channel();
+            let mut events = JobEvents::spawn(
+                &state.shutdown,
+                "w1",
+                SaverOfPanickingReports {
+                    applied,
+                    scheduler: Arc::new(Scheduler::new(Arc::clone(&state))),
+                    shutdown: state.shutdown.clone(),
+                    panics_during_check,
+                },
+            );
+
+            let applied = events
+                .push_awaited(JobEvent::ResultWithDerivationCheck {
+                    job_id: "j".into(),
+                    merged_derivation_count: 0,
+                    report_tasks: Vec::new(),
+                })
+                .await;
+            events.push(completed("j")).await;
+            events.finish().await;
+
+            applied.await.expect("the worker gets its acknowledgement");
+            let order: Vec<_> = std::iter::from_fn(|| kinds.try_recv().ok()).collect();
+            assert_eq!(order, ["eval_result", "result_rejected", "completed"]);
+        }
     }
 
     #[tokio::test]

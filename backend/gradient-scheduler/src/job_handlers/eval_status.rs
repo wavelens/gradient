@@ -936,22 +936,13 @@ impl Scheduler {
     ) {
         let report_batch_not_saved_failure_message =
             derivation_save_failure_user_message(graph_writer_error);
-        let job_id = job_id.to_owned();
-        let marked_on_running_job = match self
-            .call(|reply| SchedulerMsg::MarkEvaluationJobReportBatchLost {
+        let marked_on_running_job = self
+            .store_job_failure_message(
                 job_id,
                 evaluation_id,
-                message: report_batch_not_saved_failure_message.clone(),
-                reply,
-            })
-            .await
-        {
-            Ok(marked) => marked,
-            Err(error) => {
-                warn!(%evaluation_id, error = %error, "failed to record on the evaluation job that the scheduler did not save a report batch");
-                false
-            }
-        };
+                &report_batch_not_saved_failure_message,
+            )
+            .await;
         if !self
             .set_failed_with_graph_insert_error(
                 evaluation_id,
@@ -969,6 +960,26 @@ impl Scheduler {
         }
     }
 
+    async fn store_job_failure_message(
+        &self,
+        job_id: &str,
+        evaluation_id: EvaluationId,
+        message: &str,
+    ) -> bool {
+        let (job_id, message) = (job_id.to_owned(), message.to_owned());
+        self.call(|reply| SchedulerMsg::MarkEvaluationJobReportBatchLost {
+            job_id,
+            evaluation_id,
+            message,
+            reply,
+        })
+        .await
+        .unwrap_or_else(|error| {
+            warn!(%evaluation_id, error = %error, "failed to record on the evaluation job that the scheduler did not save a report batch");
+            false
+        })
+    }
+
     pub async fn mark_evaluation_failed_for_refused_message(
         &self,
         worker_id: &str,
@@ -984,6 +995,8 @@ impl Scheduler {
             .await
         {
             Ok(Some((PendingJob::Eval(job), _))) => {
+                self.store_job_failure_message(job_id, job.evaluation_id, message)
+                    .await;
                 self.mark_evaluation_failed_with_message(job.evaluation_id, message)
                     .await;
             }

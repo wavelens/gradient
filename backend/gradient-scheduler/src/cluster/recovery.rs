@@ -317,13 +317,20 @@ fn split_completion(resolution: Resolution, reports: &[MemberReport]) -> Option<
         return None;
     }
 
-    reports.iter().find_map(|report| match report {
+    let (completed, job_completion) = reports.iter().find_map(|report| match report {
         MemberReport::Completed {
             job,
             job_completion,
-        } => Some(Disposition::Complete(job.clone(), *job_completion)),
+        } => Some((job, *job_completion)),
         _ => None,
-    })
+    })?;
+    let job = reports
+        .iter()
+        .filter_map(MemberReport::job)
+        .find(|job| job.evaluation_id_with_batch_save_failure().is_some())
+        .unwrap_or(completed);
+
+    Some(Disposition::Complete(job.clone(), job_completion))
 }
 
 #[cfg(test)]

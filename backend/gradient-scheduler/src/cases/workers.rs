@@ -3543,6 +3543,34 @@ async fn a_refused_result_from_a_removed_worker_does_not_fail_the_evaluation() {
 }
 
 #[tokio::test]
+async fn a_refused_result_fails_the_evaluation_at_the_job_end_after_a_failed_status_write() {
+    let e1 = EvaluationId::now_v7();
+    let case = SchedulerCase::start(shape().evalq(e1).worker_registration(W1)).await;
+    let key = eval_key(e1);
+    let assignment = case.evalrun(W1, e1).await;
+    case.advance_evaluation(W1, &key, EvaluationStatus::EvaluatingDerivation)
+        .await;
+
+    case.db
+        .execute(
+            "ALTER TABLE evaluation ADD CONSTRAINT refuse_failed CHECK (status <> 6) NOT VALID",
+        )
+        .await;
+    case.scheduler
+        .mark_evaluation_failed_for_refused_message(W1, &key, "too large")
+        .await;
+    assert_ne!(case.evaluation(e1).await.status, EvaluationStatus::Failed);
+    case.db
+        .execute("ALTER TABLE evaluation DROP CONSTRAINT refuse_failed")
+        .await;
+    case.complete(W1, &key, assignment, Vec::new(), 0).await;
+
+    assert_eq!(case.evaluation(e1).await.status, EvaluationStatus::Failed);
+    case.signals(W1);
+    case.finish().await;
+}
+
+#[tokio::test]
 async fn evaluation_result_and_finished_shard_are_applied_while_core_restarts() {
     let e1 = EvaluationId::now_v7();
     let case = SchedulerCase::start(shape().evalq(e1).worker_registration(W1)).await;
