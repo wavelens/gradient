@@ -12,6 +12,7 @@ mod driver;
 pub mod fan_out;
 mod live_thunks;
 pub mod memory;
+mod subprocess_admission;
 mod transport;
 mod workers;
 

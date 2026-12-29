@@ -25,6 +25,7 @@ use super::memory::{
     MemoryGuard, REAP_COOLDOWN, REAPER_INTERVAL, count_evaluators_that_fit, pressured, rss_of_pid,
     victim,
 };
+use super::subprocess_admission::EvaluatorStartOrder;
 use super::transport::{EvalWorker, EvalWorkerCrash, SpawnConfig};
 use crate::ipc::FlakeEvalTarget;
 
@@ -56,6 +57,7 @@ pub(super) struct EvalWorkerPool {
     measured_evaluators: Mutex<Vec<EvaluatorProcessMemory>>,
     memory_wait_warning_logged: AtomicBool,
     in_use: Arc<AtomicUsize>,
+    start_order: EvaluatorStartOrder,
     new_evaluator_folder: Option<Mutex<Weak<PendingDerivationFolder>>>,
 }
 
@@ -74,6 +76,7 @@ impl EvalWorkerPool {
             measured_evaluators: Mutex::default(),
             memory_wait_warning_logged: AtomicBool::new(false),
             in_use: Arc::new(AtomicUsize::new(0)),
+            start_order: EvaluatorStartOrder::default(),
             new_evaluator_folder: drv_in_ram.then(Mutex::default),
         }
     }
@@ -142,7 +145,7 @@ impl EvalWorkerPool {
         thunks: &Arc<LiveThunks>,
         pattern: Option<(&FlakeEvalTarget, &str)>,
     ) -> Result<PooledEvalWorker> {
-        let mut acquired = self.acquire(pattern).await;
+        let mut acquired = self.acquire(thunks, pattern).await;
         for pause in START_RETRY_PAUSES {
             match &acquired {
                 Err(error) if error.is::<EvalWorkerCrash>() => {
@@ -151,24 +154,26 @@ impl EvalWorkerPool {
                         "A new evaluator failed to start. Trying again after a pause."
                     );
                     tokio::time::sleep(pause).await;
-                    acquired = self.acquire(pattern).await;
+                    acquired = self.acquire(thunks, pattern).await;
                 }
                 Ok(_) | Err(_) => break,
             }
         }
-        let mut worker = acquired?;
-        worker.thunks = Arc::clone(thunks);
-        Ok(worker)
+        acquired
     }
 
-    async fn acquire(&self, pattern: Option<(&FlakeEvalTarget, &str)>) -> Result<PooledEvalWorker> {
+    async fn acquire(
+        &self,
+        thunks: &Arc<LiveThunks>,
+        pattern: Option<(&FlakeEvalTarget, &str)>,
+    ) -> Result<PooledEvalWorker> {
         let permit = Arc::clone(&self.semaphore)
             .acquire_owned()
             .await
             .map_err(|_| anyhow::anyhow!("EvalWorkerPool semaphore closed"))?;
 
-        let in_use = self.wait_for_start().await;
-        let worker = loop {
+        let in_use = self.wait_for_start(thunks).await;
+        let mut worker = loop {
             let (evaluators_to_shutdown, candidate) = {
                 let mut idle = lock(&self.idle);
                 let evaluators_to_shutdown: Vec<EvalWorker> = idle
@@ -202,6 +207,7 @@ impl EvalWorkerPool {
             }
         };
 
+        worker.thunks = Arc::clone(thunks);
         Ok(PooledEvalWorker {
             worker: Some(worker),
             idle: Arc::clone(&self.idle),
@@ -228,10 +234,14 @@ impl EvalWorkerPool {
         Some(folder)
     }
 
-    async fn wait_for_start(&self) -> EvaluatorInUseGuard {
+    async fn wait_for_start(&self, thunks: &Arc<LiveThunks>) -> EvaluatorInUseGuard {
+        let waiting = self.start_order.wait_for_start(thunks);
         loop {
             let allowed = self.allowed_by_memory.load(Ordering::Relaxed);
-            if let Some(in_use) = EvaluatorInUseGuard::claim(&self.in_use, allowed) {
+            if !waiting.must_let_other_start()
+                && let Some(in_use) = EvaluatorInUseGuard::claim(&self.in_use, allowed)
+            {
+                waiting.mark_evaluator_started();
                 return in_use;
             }
             if !lock(&self.measured_evaluators).is_empty()
@@ -608,7 +618,7 @@ pub(super) mod tests {
         let expired = expired_folder();
         *lock(pool.new_evaluator_folder.as_ref().unwrap()) = Arc::downgrade(&expired);
         pool.push_for_test(fake_worker());
-        let mut old = pool.acquire(None).await.expect("acquire");
+        let mut old = pool.acquire(&Arc::default(), None).await.expect("acquire");
         old.derivation_folder = Some(EvaluatorDerivationFolder(Arc::clone(&expired)));
 
         let next = pool.pending_evaluator_folder().unwrap();
@@ -620,7 +630,7 @@ pub(super) mod tests {
         assert_eq!(pool.idle_count(), 0);
 
         pool.push_for_test(new);
-        drop(pool.acquire(None).await.expect("acquire"));
+        drop(pool.acquire(&Arc::default(), None).await.expect("acquire"));
         assert_eq!(pool.idle_count(), 1);
     }
 
@@ -639,7 +649,7 @@ pub(super) mod tests {
         let new = pool.pending_evaluator_folder().unwrap();
         push_evaluator(&new);
 
-        let retry = pool.acquire(None).await.expect("acquire");
+        let retry = pool.acquire(&Arc::default(), None).await.expect("acquire");
 
         let folder = &retry.derivation_folder.as_ref().unwrap().0;
         assert!(Arc::ptr_eq(folder, &new), "the retry got the closed folder");
@@ -664,13 +674,13 @@ pub(super) mod tests {
 
         pool.push_for_test(fake_worker());
         let dead_while_idle = evaluator(dead_worker().await);
-        drop(pool.acquire(None).await.expect("acquire"));
+        drop(pool.acquire(&Arc::default(), None).await.expect("acquire"));
         wait_until_folder_gone(&dead_while_idle).await;
         assert_eq!(gc_roots.try_recv(), Ok(dead_while_idle));
         pool.release_idle().await;
 
         let failed = evaluator(fake_worker());
-        let mut worker = pool.acquire(None).await.expect("acquire");
+        let mut worker = pool.acquire(&Arc::default(), None).await.expect("acquire");
         worker.mark_dead();
         drop(worker);
         wait_until_folder_gone(&failed).await;
@@ -758,7 +768,9 @@ pub(super) mod tests {
 
         for _ in 0..2 {
             for (at, pattern) in [(1, "b.*"), (0, "a.*")] {
-                let worker = pool.acquire(Some((&target, pattern))).await;
+                let worker = pool
+                    .acquire(&Arc::default(), Some((&target, pattern)))
+                    .await;
                 assert_eq!(worker.expect("acquire").spawned_pid(), loaded_pids[at]);
             }
         }
@@ -773,7 +785,7 @@ pub(super) mod tests {
         let pool = pool(1);
         pool.push_for_test(silent_worker());
 
-        let mut worker = pool.acquire(None).await.expect("acquire");
+        let mut worker = pool.acquire(&Arc::default(), None).await.expect("acquire");
         let call = worker.plan(
             placeholder_repo_eval_target(),
             vec![],
@@ -797,7 +809,7 @@ pub(super) mod tests {
         let pool = pool(1);
         pool.push_for_test(fake_worker());
 
-        let mut old = pool.acquire(None).await.expect("acquire");
+        let mut old = pool.acquire(&Arc::default(), None).await.expect("acquire");
         old.started_at = Instant::now().checked_sub(MAX_WORKER_AGE).unwrap();
         drop(old);
 
@@ -809,7 +821,7 @@ pub(super) mod tests {
         let pool = pool(1);
         pool.push_for_test(fake_worker());
 
-        let mut failed = pool.acquire(None).await.expect("acquire");
+        let mut failed = pool.acquire(&Arc::default(), None).await.expect("acquire");
         failed.has_failed_import_or_fetch = true;
         drop(failed);
 
@@ -840,7 +852,7 @@ pub(super) mod tests {
             "planok",
         ));
 
-        let mut worker = pool.acquire(None).await.expect("acquire");
+        let mut worker = pool.acquire(&Arc::default(), None).await.expect("acquire");
         let (shards, errors) = worker
             .plan(
                 placeholder_repo_eval_target(),
@@ -869,7 +881,10 @@ pub(super) mod tests {
         pool.push_for_test(live);
         pool.push_for_test(dead_worker().await);
 
-        let worker = pool.acquire(None).await.expect("acquire a live worker");
+        let worker = pool
+            .acquire(&Arc::default(), None)
+            .await
+            .expect("acquire a live worker");
         assert_eq!(
             worker.pid(),
             live_pid,
@@ -914,7 +929,10 @@ pub(super) mod tests {
         );
 
         pool.push_for_test(fake_worker());
-        let w = pool.acquire(None).await.expect("acquire after release");
+        let w = pool
+            .acquire(&Arc::default(), None)
+            .await
+            .expect("acquire after release");
         assert!(w.pid().is_some());
     }
 
@@ -947,7 +965,7 @@ pub(super) mod tests {
     async fn acquire_after_shutdown_errors() {
         let pool = pool(2);
         pool.shutdown().await;
-        match pool.acquire(None).await {
+        match pool.acquire(&Arc::default(), None).await {
             Ok(_) => panic!("acquire after shutdown must fail"),
             Err(e) => assert!(
                 e.to_string().contains("semaphore closed"),
@@ -961,7 +979,7 @@ pub(super) mod tests {
         let pool = Arc::new(pool(1));
         pool.push_for_test(fake_worker());
 
-        let pooled = pool.acquire(None).await.expect("acquire");
+        let pooled = pool.acquire(&Arc::default(), None).await.expect("acquire");
         assert_eq!(pool.idle_count(), 0);
 
         let pool2 = Arc::clone(&pool);
@@ -988,16 +1006,24 @@ pub(super) mod tests {
         let pool = pool(2);
         pool.push_for_test(fake_worker());
         pool.push_for_test(fake_worker());
-        let _held = pool.acquire(None).await.expect("first permit");
+        let _held = pool
+            .acquire(&Arc::default(), None)
+            .await
+            .expect("first permit");
         pool.remember_evaluator_process(0, GIB);
         pool.set_allowed_by_memory(1);
 
-        let blocked = tokio::time::timeout(Duration::from_millis(200), pool.acquire(None)).await;
+        let blocked = tokio::time::timeout(
+            Duration::from_millis(200),
+            pool.acquire(&Arc::default(), None),
+        )
+        .await;
         assert!(blocked.is_err(), "a checkout must wait for memory");
         assert!(pool.memory_wait_warning_logged.load(Ordering::Relaxed));
 
         pool.set_allowed_by_memory(usize::MAX);
-        let next = tokio::time::timeout(Duration::from_secs(1), pool.acquire(None)).await;
+        let next =
+            tokio::time::timeout(Duration::from_secs(1), pool.acquire(&Arc::default(), None)).await;
         assert!(next.is_ok(), "free memory lets the pool go on");
         assert!(!pool.memory_wait_warning_logged.load(Ordering::Relaxed));
     }
@@ -1007,13 +1033,15 @@ pub(super) mod tests {
         let pool = Arc::new(pool(3));
         let held = {
             pool.push_for_test(fake_worker());
-            pool.acquire(None).await.expect("first permit")
+            pool.acquire(&Arc::default(), None)
+                .await
+                .expect("first permit")
         };
         pool.set_allowed_by_memory(1);
         let waiters: Vec<_> = (0..2)
             .map(|_| {
                 let pool = Arc::clone(&pool);
-                tokio::spawn(async move { pool.wait_for_start().await })
+                tokio::spawn(async move { pool.wait_for_start(&Arc::default()).await })
             })
             .collect();
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -1029,6 +1057,36 @@ pub(super) mod tests {
             assert_eq!(pool.in_use.load(Ordering::SeqCst), 1);
             drop(in_use);
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn evaluations_take_turns_with_one_evaluator_slot() {
+        let pool = pool(2);
+        pool.set_allowed_by_memory(1);
+        let starts = Mutex::new(Vec::new());
+        let evaluation = |name: char| {
+            let (pool, starts) = (&pool, &starts);
+            async move {
+                let thunks = Arc::default();
+                loop {
+                    let _in_use = pool.wait_for_start(&thunks).await;
+                    lock(starts).push(name);
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+            }
+        };
+
+        let both = async { tokio::join!(evaluation('a'), evaluation('b')) };
+        tokio::time::timeout(Duration::from_secs(100), both)
+            .await
+            .expect_err("both evaluations go on");
+
+        let starts = starts.into_inner().unwrap();
+        let of_a = starts.iter().filter(|name| **name == 'a').count();
+        let changes = starts.windows(2).filter(|pair| pair[0] != pair[1]).count();
+        assert!(starts.len() > 90, "{starts:?}");
+        assert!((35..=65).contains(&of_a), "{starts:?}");
+        assert!((5..=12).contains(&changes), "{starts:?}");
     }
 
     fn evaluators_allowed_by_memory_limit(
@@ -1324,7 +1382,7 @@ pub(super) mod tests {
         lock(&pool.live).insert(pid);
         worker.pid_guard.live = Some(Arc::clone(&pool.live));
         pool.push_for_test(worker);
-        let _running = pool.acquire(None).await.unwrap();
+        let _running = pool.acquire(&Arc::default(), None).await.unwrap();
 
         let reaper = tokio::spawn(reap_loop(Arc::downgrade(&pool), MemoryGuard::MaxTotal(1)));
         let killed = tokio::time::timeout(Duration::from_secs(30), async {
@@ -1348,7 +1406,10 @@ pub(super) mod tests {
             pool.push_for_test(worker);
         };
         live_worker(silent_worker());
-        let running = pool.acquire(None).await.expect("a running evaluator");
+        let running = pool
+            .acquire(&Arc::default(), None)
+            .await
+            .expect("a running evaluator");
         live_worker(fake_worker());
         tokio::time::sleep(Duration::from_millis(100)).await;
         let sizes = pool.live_pids().into_iter().filter_map(rss_of_pid);
@@ -1366,13 +1427,20 @@ pub(super) mod tests {
     async fn no_warning_while_the_size_of_an_evaluator_is_unknown() {
         let pool = pool(2);
         pool.push_for_test(fake_worker());
-        let _held = pool.acquire(None).await.expect("first permit");
+        let _held = pool
+            .acquire(&Arc::default(), None)
+            .await
+            .expect("first permit");
         pool.set_allowed_by_memory(1);
         for known in [false, true] {
             if known {
                 pool.remember_evaluator_process(0, GIB);
             }
-            let blocked = tokio::time::timeout(Duration::from_millis(50), pool.acquire(None)).await;
+            let blocked = tokio::time::timeout(
+                Duration::from_millis(50),
+                pool.acquire(&Arc::default(), None),
+            )
+            .await;
             assert!(blocked.is_err());
             let logged = pool.memory_wait_warning_logged.load(Ordering::Relaxed);
             assert_eq!(logged, known);
