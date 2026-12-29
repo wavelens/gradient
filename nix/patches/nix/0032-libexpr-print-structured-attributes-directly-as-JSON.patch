@@ -1,0 +1,588 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Dennis Wuitz <dennis.wuitz@wavelens.io>
+Date: Tue, 29 Dec 2026 04:17:36 +0100
+Subject: [PATCH] libexpr: print structured attributes directly as JSON text
+
+The evaluator built a tree of JSON nodes for every value and
+dumped it to text. For derivations with `__structuredAttrs`
+this was 4 to 8 % of the evaluation time. Write the text
+directly. `derivationOptionsFromStructuredAttrs` parses only the
+attributes that it reads, through the same `get` calls as before. An
+option that is added in a later Nix therefore works without a change
+here.
+---
+ src/libexpr-tests/json.cc                     |  14 ++
+ src/libexpr/include/nix/expr/value-to-json.hh |  25 ++++
+ src/libexpr/primops.cc                        |  20 ++-
+ src/libexpr/value-to-json.cc                  | 131 ++++++++++++------
+ src/libstore-tests/derivation/resolution.cc   |  19 ++-
+ src/libstore/derivation/json.cc               |   4 +-
+ .../include/nix/store/parsed-derivations.hh   |  31 ++++-
+ src/libstore/parsed-derivations.cc            |  40 +++++-
+ src/nix/develop.cc                            |   4 +-
+ 9 files changed, 227 insertions(+), 61 deletions(-)
+
+diff --git a/src/libexpr-tests/json.cc b/src/libexpr-tests/json.cc
+index c945998..23da364 100644
+--- a/src/libexpr-tests/json.cc
++++ b/src/libexpr-tests/json.cc
+@@ -67,6 +67,20 @@ TEST_F(JSONValueTest, StringQuotes)
+     ASSERT_EQ(getJSONValue(v), "\"test\\\"\"");
+ }
+ 
++TEST_F(JSONValueTest, NestedValues)
++{
++    auto v = eval(R"({ b = [ 1 (-2) 1.5 true null [ ] { } ]; a."x\"y" = "ü\n\t"; })");
++    ASSERT_EQ(getJSONValue(v), R"({"a":{"x\"y":"ü\n\t"},"b":[1,-2,1.5,true,null,[],{}]})");
++}
++
++TEST_F(JSONValueTest, InvalidUtf8)
++{
++    auto v = eval("[ \"\xff\" ]");
++    ASSERT_THROW(getJSONValue(v), JSONSerializationError);
++    auto failsLater = eval("[ \"\xff\" (throw \"later\") ]");
++    ASSERT_THROW(getJSONValue(failsLater), ThrownError);
++}
++
+ // The dummy store doesn't support writing files. Fails with this exception message:
+ // C++ exception with description "error: operation 'addToStoreFromDump' is
+ // not supported by store 'dummy'" thrown in the test body.
+diff --git a/src/libexpr/include/nix/expr/value-to-json.hh b/src/libexpr/include/nix/expr/value-to-json.hh
+index b19c167..762c5d9 100644
+--- a/src/libexpr/include/nix/expr/value-to-json.hh
++++ b/src/libexpr/include/nix/expr/value-to-json.hh
+@@ -4,12 +4,37 @@
+ #include "nix/expr/nixexpr.hh"
+ #include "nix/expr/eval.hh"
+ 
++#include <exception>
+ #include <string>
+ #include <map>
+ #include <nlohmann/json_fwd.hpp>
+ 
+ namespace nix {
+ 
++struct JsonTextWriter
++{
++    std::string text;
++
++    /**
++     * The first error from a value that isn't valid JSON, for example a string with invalid UTF-8.
++     * ``finish`` can throw that error, so evaluation errors show up first.
++     */
++    std::exception_ptr writeException;
++
++    void appendJson(const nlohmann::json & value);
++    void appendJsonString(std::string_view s);
++    std::string finish();
++};
++
++void writeValueAsJSON(
++    EvalState & state,
++    bool strict,
++    Value & v,
++    const PosIdx pos,
++    JsonTextWriter & out,
++    NixStringContext & context,
++    bool copyToStore = true);
++
+ nlohmann::json printValueAsJSON(
+     EvalState & state, bool strict, Value & v, const PosIdx pos, NixStringContext & context, bool copyToStore = true);
+ 
+diff --git a/src/libexpr/primops.cc b/src/libexpr/primops.cc
+index 56703fb..5eb9064 100644
+--- a/src/libexpr/primops.cc
++++ b/src/libexpr/primops.cc
+@@ -1528,7 +1528,8 @@ static void derivationStrictInternal(EvalState & state, std::string_view drvName
+ 
+     /* Check whether attributes should be passed as a JSON file. */
+     using nlohmann::json;
+-    std::optional<StructuredAttrs> jsonObject;
++    std::optional<JsonTextWriter> jsonObject;
++    std::vector<size_t> attributeStartOffsets;
+     auto pos = v.determinePos(noPos);
+     auto attr = attrs->get(state.s.structuredAttrs);
+     if (attr
+@@ -1537,7 +1538,7 @@ static void derivationStrictInternal(EvalState & state, std::string_view drvName
+             pos,
+             "while evaluating the `__structuredAttrs` "
+             "attribute passed to builtins.derivationStrict"))
+-        jsonObject = StructuredAttrs{};
++        jsonObject = JsonTextWriter{.text = "{"};
+ 
+     /* Check whether null attributes should be ignored. */
+     bool ignoreNulls = false;
+@@ -1665,7 +1666,12 @@ static void derivationStrictInternal(EvalState & state, std::string_view drvName
+                     if (i->name == state.s.structuredAttrs)
+                         continue;
+ 
+-                    jsonObject->structuredAttrs.emplace(key, printValueAsJSON(state, true, *i->value, pos, context));
++                    if (!attributeStartOffsets.empty())
++                        jsonObject->text += ',';
++                    attributeStartOffsets.push_back(jsonObject->text.size());
++                    jsonObject->appendJsonString(key);
++                    jsonObject->text += ':';
++                    writeValueAsJSON(state, true, *i->value, pos, *jsonObject, context);
+ 
+                     switch (i->name.getId()) {
+                     case EvalState::s.builder.getId():
+@@ -1796,7 +1802,8 @@ static void derivationStrictInternal(EvalState & state, std::string_view drvName
+         /* The only other way `drv.structuredAttrs` can be set is when
+            `jsonObject` is not set. */
+         assert(!drv.structuredAttrs);
+-        drv.structuredAttrs = std::move(*jsonObject);
++        jsonObject->text += '}';
++        drv.structuredAttrs = StructuredAttrs{{std::move(jsonObject->text), std::move(attributeStartOffsets)}};
+     }
+ 
+     /* Everything in the context of the strings in the derivation
+@@ -1928,9 +1935,14 @@ static void derivationStrictInternal(EvalState & state, std::string_view drvName
+             drv.outputs.insert_or_assign(i, DerivationOutput::Deferred{});
+         }
+ 
++        if (jsonObject)
++            jsonObject->finish();
+         fillInOutputPaths(drv, *state.store);
+     }
+ 
++    if (jsonObject)
++        jsonObject->finish();
++
+     /* Write the resulting term into the Nix store directory.
+ 
+        Unless we are in read-only mode, that is, in which case we do not
+diff --git a/src/libexpr/value-to-json.cc b/src/libexpr/value-to-json.cc
+index 537e59a..842f3a8 100644
+--- a/src/libexpr/value-to-json.cc
++++ b/src/libexpr/value-to-json.cc
+@@ -3,15 +3,48 @@
+ #include "nix/store/store-api.hh"
+ #include "nix/util/signals.hh"
+ 
++#include <algorithm>
+ #include <cstdlib>
+ #include <nlohmann/json.hpp>
+ 
+ namespace nix {
+ using json = nlohmann::json;
+ 
+-// TODO: rename. It doesn't print.
+-json printValueAsJSON(
+-    EvalState & state, bool strict, Value & v, const PosIdx pos, NixStringContext & context, bool copyToStore)
++void JsonTextWriter::appendJson(const json & value)
++{
++    try {
++        text += value.dump();
++    } catch (json::exception &) {
++        if (!writeException)
++            writeException = std::current_exception();
++    }
++}
++
++void JsonTextWriter::appendJsonString(std::string_view s)
++{
++    if (std::ranges::all_of(s, [](unsigned char c) { return c >= 0x20 && c < 0x7f && c != '"' && c != '\\'; })) {
++        text += '"';
++        text += s;
++        text += '"';
++    } else
++        appendJson(s);
++}
++
++std::string JsonTextWriter::finish()
++{
++    if (writeException)
++        std::rethrow_exception(writeException);
++    return std::move(text);
++}
++
++void writeValueAsJSON(
++    EvalState & state,
++    bool strict,
++    Value & v,
++    const PosIdx pos,
++    JsonTextWriter & out,
++    NixStringContext & context,
++    bool copyToStore)
+ {
+     checkInterrupt();
+ 
+@@ -20,86 +53,88 @@ json printValueAsJSON(
+     if (strict)
+         state.forceValue(v, pos);
+ 
+-    json out;
+-
+     switch (v.type()) {
+ 
+     case nInt:
+-        out = v.integer().value;
++        out.appendJson(v.integer().value);
+         break;
+ 
+     case nBool:
+-        out = v.boolean();
++        out.appendJson(v.boolean());
+         break;
+ 
+     case nString:
+         copyContext(v, context);
+-        out = v.string_view();
++        out.appendJsonString(v.string_view());
+         break;
+ 
+     case nPath:
+         if (copyToStore)
+-            out = state.store->printStorePath(state.copyPathToStore(context, v.path()));
++            out.appendJsonString(state.store->printStorePath(state.copyPathToStore(context, v.path())));
+         else
+-            out = v.path().path.abs();
++            out.appendJsonString(v.path().path.abs());
+         break;
+ 
+     case nNull:
+-        // already initialized as null
++        out.appendJson(nullptr);
+         break;
+ 
+     case nAttrs: {
+-        out = state.peelToStringOutPath(
+-            pos, v, /*checkToStringReturn=*/true, [&](Value * peeled, bool cameThroughToString) -> json {
+-                if (peeled->type() != nAttrs) {
+-                    // Historical quirk preserved here for reproducibility:
+-                    // In some coercions, Nix would coerce paths to a raw string
+-                    // if they came from a __toString result.
+-                    auto copyToStore2 = copyToStore && !cameThroughToString;
+-                    return printValueAsJSON(state, strict, *peeled, pos, context, copyToStore2);
+-                }
+-                // Peelable attrs handled. Returned attrs are not peelable.
+-                // Quirk: builtins.toJSON { outPath.foo = true; } == "{\"foo\":true}"
+-                // All that remains is to return a JSON object.
+-                json obj = json::object();
+-                for (auto & a : peeled->attrs()->lexicographicOrder(state.symbols)) {
+-                    try {
+-                        obj.emplace(
+-                            state.symbols[a->name],
+-                            printValueAsJSON(state, strict, *a->value, a->pos, context, copyToStore));
+-                    } catch (Error & e) {
+-                        e.addTrace(
+-                            state.positions[a->pos],
+-                            HintFmt("while evaluating attribute '%1%'", state.symbols[a->name]));
+-                        throw;
+-                    }
++        state.peelToStringOutPath(pos, v, /*checkToStringReturn=*/true, [&](Value * peeled, bool cameThroughToString) {
++            if (peeled->type() != nAttrs) {
++                // Historical quirk preserved here for reproducibility:
++                // In some coercions, Nix would coerce paths to a raw string
++                // if they came from a __toString result.
++                auto copyToStore2 = copyToStore && !cameThroughToString;
++                return writeValueAsJSON(state, strict, *peeled, pos, out, context, copyToStore2);
++            }
++            // Peelable attrs handled. Returned attrs are not peelable.
++            // Quirk: builtins.toJSON { outPath.foo = true; } == "{\"foo\":true}"
++            // All that remains is to return a JSON object.
++            out.text += '{';
++            bool first = true;
++            for (auto & a : peeled->attrs()->lexicographicOrder(state.symbols)) {
++                try {
++                    if (!std::exchange(first, false))
++                        out.text += ',';
++                    out.appendJsonString(state.symbols[a->name]);
++                    out.text += ':';
++                    writeValueAsJSON(state, strict, *a->value, a->pos, out, context, copyToStore);
++                } catch (Error & e) {
++                    e.addTrace(
++                        state.positions[a->pos], HintFmt("while evaluating attribute '%1%'", state.symbols[a->name]));
++                    throw;
+                 }
+-                return obj;
+-            });
++            }
++            out.text += '}';
++        });
+         break;
+     }
+ 
+     case nList: {
+-        out = json::array();
++        out.text += '[';
+         int i = 0;
+         for (auto elem : v.listView()) {
+             try {
+-                out.push_back(printValueAsJSON(state, strict, *elem, pos, context, copyToStore));
++                if (i)
++                    out.text += ',';
++                writeValueAsJSON(state, strict, *elem, pos, out, context, copyToStore);
+             } catch (Error & e) {
+                 e.addTrace(state.positions[pos], HintFmt("while evaluating list element at index %1%", i));
+                 throw;
+             }
+             i++;
+         }
++        out.text += ']';
+         break;
+     }
+ 
+     case nExternal:
+-        return v.external()->printValueAsJSON(state, strict, context, copyToStore);
++        out.appendJson(v.external()->printValueAsJSON(state, strict, context, copyToStore));
+         break;
+ 
+     case nFloat:
+-        out = v.fpoint();
++        out.appendJson(v.fpoint());
+         break;
+ 
+     case nThunk:
+@@ -107,7 +142,15 @@ json printValueAsJSON(
+     case nFunction:
+         state.error<TypeError>("cannot convert %1% to JSON", showType(v)).atPos(v.determinePos(pos)).debugThrow();
+     }
+-    return out;
++}
++
++// TODO: rename. It doesn't print.
++json printValueAsJSON(
++    EvalState & state, bool strict, Value & v, const PosIdx pos, NixStringContext & context, bool copyToStore)
++{
++    JsonTextWriter out;
++    writeValueAsJSON(state, strict, v, pos, out, context, copyToStore);
++    return json::parse(out.finish());
+ }
+ 
+ void JSONSerializationError::anchor() {}
+@@ -122,7 +165,9 @@ void printValueAsJSON(
+     bool copyToStore)
+ {
+     try {
+-        str << printValueAsJSON(state, strict, v, pos, context, copyToStore);
++        JsonTextWriter out;
++        writeValueAsJSON(state, strict, v, pos, out, context, copyToStore);
++        str << out.finish();
+     } catch (nlohmann::json::exception & e) {
+         throw JSONSerializationError("JSON serialization error: %s", e.what());
+     }
+diff --git a/src/libstore-tests/derivation/resolution.cc b/src/libstore-tests/derivation/resolution.cc
+index cf21afc..f90e922 100644
+--- a/src/libstore-tests/derivation/resolution.cc
++++ b/src/libstore-tests/derivation/resolution.cc
+@@ -196,7 +196,7 @@ TEST_F(TryResolveTest, withInputs)
+                     {"DEP1_DEV", placeholder1Dev},
+                     {"DEP2", placeholder2Out},
+                 },
+-            .structuredAttrs = StructuredAttrs{{
++            .structuredAttrs = StructuredAttrs{nlohmann::json::object_t{
+                 {"dep1out", placeholder1Out},
+                 {"nested", nlohmann::json::object({{"dep2", "before " + placeholder2Out + " after"}})},
+             }},
+@@ -237,7 +237,7 @@ TEST_F(TryResolveTest, withInputs)
+                 {"DEP1_DEV", store->printStorePath(dep1DevPath)},
+                 {"DEP2", store->printStorePath(dep2OutPath)},
+             };
+-            expected.structuredAttrs = StructuredAttrs{{
++            expected.structuredAttrs = StructuredAttrs{nlohmann::json::object_t{
+                 {"dep1out", store->printStorePath(dep1OutPath)},
+                 {"nested",
+                  nlohmann::json::object({{"dep2", "before " + store->printStorePath(dep2OutPath) + " after"}})},
+@@ -246,6 +246,17 @@ TEST_F(TryResolveTest, withInputs)
+         }());
+ }
+ 
++TEST(LazyJsonObject, readsAttributesFromText)
++{
++    std::string text = R"({"a":{"b":1},"b":[2,","],"c\"":null})";
++    LazyJsonObject object{text, {1, 13, 25}};
++    EXPECT_EQ(*get(object, "b"), nlohmann::json::parse(R"([2,","])"));
++    EXPECT_EQ(*get(object, "c\""), nullptr);
++    EXPECT_EQ(get(object, "c"), nullptr);
++    EXPECT_EQ(object.toJsonText(), text);
++    EXPECT_EQ(nlohmann::json(object.parseAllAttributes()).dump(), text);
++}
++
+ TEST_F(TryResolveTest, resolutionFailure)
+ {
+     StorePath depDrvPath{"g1w7hy3qg1w7hy3qg1w7hy3qg1w7hy3q-dep.drv"};
+@@ -378,7 +389,7 @@ TEST_F(TryResolveTest, exportReferencesGraphPlaceholderSubpath_structuredAttrs)
+         },
+         .platform = "x86_64-linux",
+         .builder = "/bin/bash",
+-        .structuredAttrs = StructuredAttrs{{
++        .structuredAttrs = StructuredAttrs{nlohmann::json::object_t{
+             {
+                 "exportReferencesGraph",
+                 nlohmann::json::object({{"refs", nlohmann::json::array({placeholder + "/foo"})}}),
+@@ -388,7 +399,7 @@ TEST_F(TryResolveTest, exportReferencesGraphPlaceholderSubpath_structuredAttrs)
+     };
+     // env depends on structuredAttrs, so set it after construction
+     drv.env = {
+-        {std::string{StructuredAttrs::envVarName}, nlohmann::json(drv.structuredAttrs->structuredAttrs).dump()},
++        {std::string{StructuredAttrs::envVarName}, drv.structuredAttrs->structuredAttrs.toJsonText()},
+     };
+ 
+     exportRefGraphSubpathTest("export-ref-subpath-sa", drv, &*drv.structuredAttrs);
+diff --git a/src/libstore/derivation/json.cc b/src/libstore/derivation/json.cc
+index 04ca28c..f8fc0e9 100644
+--- a/src/libstore/derivation/json.cc
++++ b/src/libstore/derivation/json.cc
+@@ -167,7 +167,7 @@ void adl_serializer<nix::derivation::Derivation<Inputs>>::to_json(
+     res["env"] = d.env;
+ 
+     if (d.structuredAttrs)
+-        res["structuredAttrs"] = d.structuredAttrs->structuredAttrs;
++        res["structuredAttrs"] = d.structuredAttrs->structuredAttrs.parseAllAttributes();
+ }
+ 
+ template<typename Inputs>
+@@ -285,7 +285,7 @@ nix::derivation::Derivation<Inputs> adl_serializer<nix::derivation::Derivation<I
+             }(),
+         .structuredAttrs = [&]() -> std::optional<StructuredAttrs> {
+             if (auto structuredAttrs = get(json, "structuredAttrs"))
+-                return StructuredAttrs{*structuredAttrs};
++                return StructuredAttrs{structuredAttrs->get<json::object_t>()};
+             return std::nullopt;
+         }(),
+         .name = getString(valueAt(json, "name")),
+diff --git a/src/libstore/include/nix/store/parsed-derivations.hh b/src/libstore/include/nix/store/parsed-derivations.hh
+index fae80c3..eea171f 100644
+--- a/src/libstore/include/nix/store/parsed-derivations.hh
++++ b/src/libstore/include/nix/store/parsed-derivations.hh
+@@ -16,11 +16,40 @@ struct Options;
+ struct Output;
+ } // namespace derivation
+ 
++/**
++ * A JSON object that stays in text form. `get` can parse only the requested attribute, since the
++ * evaluator can read only a small subset of them.
++ */
++class LazyJsonObject
++{
++    std::string text;
++    std::vector<size_t> attributeStartOffsets;
++    mutable nlohmann::json::object_t parsedAttributes;
++
++public:
++    LazyJsonObject(nlohmann::json::object_t attributes = {})
++        : parsedAttributes(std::move(attributes))
++    {
++    }
++
++    LazyJsonObject(std::string text, std::vector<size_t> attributeStartOffsets)
++        : text(std::move(text))
++        , attributeStartOffsets(std::move(attributeStartOffsets))
++    {
++    }
++
++    friend const nlohmann::json * get(const LazyJsonObject & object, std::string_view name);
++
++    const nlohmann::json::object_t & parseAllAttributes() const;
++
++    std::string toJsonText() const;
++};
++
+ struct StructuredAttrs
+ {
+     static constexpr std::string_view envVarName{"__json"};
+ 
+-    nlohmann::json::object_t structuredAttrs;
++    LazyJsonObject structuredAttrs;
+ 
+     /**
+      * The encoding we parsed, kept verbatim because it was not the
+diff --git a/src/libstore/parsed-derivations.cc b/src/libstore/parsed-derivations.cc
+index 930313b..8233aef 100644
+--- a/src/libstore/parsed-derivations.cc
++++ b/src/libstore/parsed-derivations.cc
+@@ -5,15 +5,44 @@
+ 
+ #include <nlohmann/json.hpp>
+ #include <cassert>
++#include <ranges>
+ #include <regex>
+ 
+ namespace nix {
+ 
++const nlohmann::json * get(const LazyJsonObject & object, std::string_view name)
++{
++    if (auto * attribute = get(object.parsedAttributes, name))
++        return attribute;
++    auto prefix = nlohmann::json(name).dump() + ':';
++    auto end = object.text.size();
++    for (auto offset : std::views::reverse(object.attributeStartOffsets)) {
++        auto attribute = std::string_view{object.text}.substr(offset, end - 1 - offset);
++        if (attribute.starts_with(prefix))
++            return &object.parsedAttributes.emplace(name, nlohmann::json::parse(attribute.substr(prefix.size())))
++                        .first->second;
++        end = offset;
++    }
++    return nullptr;
++}
++
++const nlohmann::json::object_t & LazyJsonObject::parseAllAttributes() const
++{
++    if (parsedAttributes.size() < attributeStartOffsets.size())
++        parsedAttributes.merge(nlohmann::json::parse(text).get<nlohmann::json::object_t>());
++    return parsedAttributes;
++}
++
++std::string LazyJsonObject::toJsonText() const
++{
++    return text.empty() ? nlohmann::json(parsedAttributes).dump() : text;
++}
++
+ StructuredAttrs StructuredAttrs::parse(std::string_view encoded)
+ {
+     try {
+         return StructuredAttrs{
+-            .structuredAttrs = nlohmann::json::parse(encoded),
++            .structuredAttrs = nlohmann::json::parse(encoded).get<nlohmann::json::object_t>(),
+             /* Defensively assume it is not canonical */
+             .verbatim = std::string{encoded},
+         };
+@@ -29,11 +58,11 @@ bool StructuredAttrs::operator==(const StructuredAttrs & other) const
+         /* Parsing is deterministic, so the same encoding must have
+            yielded the same value. */
+         if (res)
+-            assert(structuredAttrs == other.structuredAttrs);
++            assert(structuredAttrs.parseAllAttributes() == other.structuredAttrs.parseAllAttributes());
+         return res;
+     }
+     if (!verbatim && !other.verbatim)
+-        return structuredAttrs == other.structuredAttrs;
++        return structuredAttrs.parseAllAttributes() == other.structuredAttrs.parseAllAttributes();
+     /* Exactly one side is canonical, so dump that one to compare. */
+     return verbatim ? *verbatim == other.unparse().second : unparse().second == *other.verbatim;
+ }
+@@ -54,8 +83,7 @@ std::pair<std::string_view, std::string> StructuredAttrs::unparse() const
+ {
+     if (verbatim)
+         return {envVarName, *verbatim};
+-    // TODO don't copy the JSON object just to dump it.
+-    return {envVarName, static_cast<nlohmann::json>(structuredAttrs).dump()};
++    return {envVarName, structuredAttrs.toJsonText()};
+ }
+ 
+ void StructuredAttrs::checkKeyNotInUse(const StringPairs & env)
+@@ -126,7 +154,7 @@ nlohmann::json::object_t StructuredAttrs::prepareStructuredAttrs(
+     const std::map<std::string, derivation::Output> & outputs) const
+ {
+     /* Copy to then modify */
+-    auto json = structuredAttrs;
++    auto json = structuredAttrs.parseAllAttributes();
+ 
+     /* Add an "outputs" object containing the output paths. */
+     nlohmann::json outputsJson;
+diff --git a/src/nix/develop.cc b/src/nix/develop.cc
+index eea018b..959d915 100644
+--- a/src/nix/develop.cc
++++ b/src/nix/develop.cc
+@@ -257,7 +257,9 @@ static StorePath getDerivationEnvironment(ref<Store> store, ref<Store> evalStore
+ 
+     /* Remove derivation checks. */
+     if (drv.structuredAttrs) {
+-        drv.structuredAttrs->structuredAttrs.erase("outputChecks");
++        auto attributes = drv.structuredAttrs->structuredAttrs.parseAllAttributes();
++        attributes.erase("outputChecks");
++        drv.structuredAttrs->structuredAttrs = std::move(attributes);
+         /* `unparse` writes `verbatim` when it is set, so keeping it
+            would also keep `outputChecks`. */
+         drv.structuredAttrs->verbatim.reset();
