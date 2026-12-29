@@ -520,6 +520,7 @@ Changes that give code or people access to project secrets need the new project 
 
 ### Limits for ssh-ng and gRPC
 
+- Gradient rejects builds over `ssh-ng://` and `grpc://` that include `--check`, `--rebuild` or `--repair`. Earlier versions ran them as normal builds and did no comparison or repair.
 - **Storage limits:** The **Max Storage** limits apply to all parallel uploads of a project together. The instance-wide limit also applies to projects without a writable cache.
 - **Silent uploads:** The server ends an upload over ssh-ng or gRPC after 5 minutes without data.
 - **Builds and requests over gRPC:** API keys can have up to 24 concurrent builds over gRPC. Further builds wait for a free slot. A request can specify up to 50000 store paths.

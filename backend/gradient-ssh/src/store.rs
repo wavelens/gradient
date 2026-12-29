@@ -466,27 +466,32 @@ impl DaemonStore for CacheStore {
     fn build_paths<'a>(
         &'a mut self,
         drvs: &'a [DerivedPath],
-        _mode: BuildMode,
+        mode: BuildMode,
     ) -> impl ResultLog<Output = DaemonResult<()>> + Send + 'a {
-        crate::daemon_build::build_paths(self.session.clone(), drvs.to_vec())
+        crate::daemon_build::build_paths(self.session.clone(), drvs.to_vec(), mode)
             .and_then(|_| ready(Ok(())))
     }
 
     fn build_paths_with_results<'a>(
         &'a mut self,
         drvs: &'a [DerivedPath],
-        _mode: BuildMode,
+        mode: BuildMode,
     ) -> impl ResultLog<Output = DaemonResult<Vec<KeyedBuildResult>>> + Send + 'a {
-        crate::daemon_build::build_paths(self.session.clone(), drvs.to_vec())
+        crate::daemon_build::build_paths(self.session.clone(), drvs.to_vec(), mode)
     }
 
     fn build_derivation<'a>(
         &'a mut self,
-        _drv_path: &'a StorePath,
+        drv_path: &'a StorePath,
         drv: &'a BasicDerivation,
-        _mode: BuildMode,
+        mode: BuildMode,
     ) -> impl ResultLog<Output = DaemonResult<BuildResult>> + Send + 'a {
-        crate::daemon_build::build_derivation(self.session.clone(), drv.clone())
+        crate::daemon_build::build_derivation(
+            self.session.clone(),
+            drv_path.clone(),
+            drv.clone(),
+            mode,
+        )
     }
 
     fn query_missing<'a>(
@@ -1050,6 +1055,55 @@ mod tests {
             .expect("read");
 
         assert_eq!(nar, nar_of(b"from the host store").await);
+    }
+
+    #[tokio::test]
+    async fn check_and_repair_build_requests_are_refused() {
+        let drv = harmonia_store_aterm::parse_derivation_aterm(
+            &StoreDir::default(),
+            include_bytes!("../testdata/input-addressed-dep.drv"),
+            "dep".parse().expect("name"),
+        )
+        .expect("aterm");
+        let drv = BasicDerivation {
+            name: drv.name,
+            outputs: drv.outputs,
+            inputs: StorePathSet::new(),
+            platform: drv.platform,
+            builder: drv.builder,
+            args: drv.args,
+            env: drv.env,
+            structured_attrs: drv.structured_attrs,
+        };
+        let paths = [DerivedPath::Opaque(hello())];
+
+        for mode in [BuildMode::Check, BuildMode::Repair] {
+            let session = session_over(mock_db().into_connection()).await;
+            let mut store = new_cache_store_for_session(session);
+            let mut messages = vec![
+                store
+                    .build_paths(&paths, mode)
+                    .await
+                    .expect_err("refused")
+                    .to_string(),
+                store
+                    .build_paths_with_results(&paths, mode)
+                    .await
+                    .expect_err("refused")
+                    .to_string(),
+            ];
+            let result = store
+                .build_derivation(&hello(), &drv, mode)
+                .await
+                .expect("build result");
+            let failure = result.failure().expect("failed build result");
+            messages.push(String::from_utf8_lossy(&failure.error_msg).into_owned());
+
+            assert!(
+                messages.iter().all(|m| m.contains("--repair")),
+                "{messages:?}"
+            );
+        }
     }
 
     #[tokio::test]

@@ -11,6 +11,10 @@
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
     flake-utils.url = "github:numtide/flake-utils";
     crane.url = "github:ipetkov/crane";
+    nix-grpc-store = {
+      url = "github:Mic92/nix-grpc-store";
+      flake = false;
+    };
   };
 
   outputs = { self, nixpkgs, flake-utils, crane, ... }@inputs: let

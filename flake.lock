@@ -33,6 +33,22 @@
         "type": "github"
       }
     },
+    "nix-grpc-store": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1798504998,
+        "narHash": "sha256-7LawEMO+5QNIxfcISp02nT2qsSOVb/naKp0NwuPyoR0=",
+        "owner": "Mic92",
+        "repo": "nix-grpc-store",
+        "rev": "bca85dcc51b42ec498ab45baed93c73c10bda69e",
+        "type": "github"
+      },
+      "original": {
+        "owner": "Mic92",
+        "repo": "nix-grpc-store",
+        "type": "github"
+      }
+    },
     "nixpkgs": {
       "locked": {
         "lastModified": 1796840808,
@@ -53,6 +69,7 @@
       "inputs": {
         "crane": "crane",
         "flake-utils": "flake-utils",
+        "nix-grpc-store": "nix-grpc-store",
         "nixpkgs": "nixpkgs"
       }
     },

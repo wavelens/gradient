@@ -63,6 +63,10 @@ pub use messages::*;
 pub use policy::retry_backoff_elapsed;
 use writer::{CALL_TIMEOUT, GraphArgs, GraphMsg, GraphWriter, HEALTH_NAME};
 
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct BuildRequestRefusedError(pub String);
+
 #[derive(Debug)]
 pub struct ConsistencyCheckErrors {
     pub report: ConsistencyReport,

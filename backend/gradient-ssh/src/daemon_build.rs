@@ -9,16 +9,18 @@ use crate::session::Session;
 use crate::store::err;
 use crate::store_paths::{original, stored};
 use gradient_db::cache_paths::served_hashes;
+use gradient_graph::BuildRequestRefusedError;
 use gradient_types::StorePathMapper;
 use harmonia_protocol::daemon::wire::types2::{
-    BuildResult, BuildResultFailure, BuildResultInner, BuildResultSuccess, KeyedBuildResult,
-    SuccessStatus,
+    BuildMode, BuildResult, BuildResultFailure, BuildResultInner, BuildResultSuccess,
+    FailureStatus, KeyedBuildResult, SuccessStatus,
 };
 use harmonia_protocol::daemon::{DaemonResult, FutureResultExt as _, ResultLog};
 use harmonia_protocol::log::LogMessage;
 use harmonia_store_derivation::derivation::BasicDerivation;
 use harmonia_store_derivation::derived_path::{DerivedPath, SingleDerivedPath};
 use harmonia_store_derivation::realisation::UnkeyedRealisation;
+use harmonia_store_path::StorePath;
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::sync::Arc;
@@ -54,8 +56,10 @@ where
 pub fn build_paths(
     session: Arc<Session>,
     paths: Vec<DerivedPath>,
+    mode: BuildMode,
 ) -> impl ResultLog<Output = DaemonResult<Vec<KeyedBuildResult>>> + Send + 'static {
     streamed(session, move |session, log| async move {
+        reject_non_normal_build_mode(mode).map_err(err)?;
         let mapper = session.mapper.clone();
         let derivations = requested_derivations(&session, &mapper, &paths).await?;
         let outcome = if derivations.is_empty() {
@@ -90,21 +94,52 @@ fn error_on_failed_build_results(
 
 pub fn build_derivation(
     session: Arc<Session>,
+    drv_path: StorePath,
     drv: BasicDerivation,
+    mode: BuildMode,
 ) -> impl ResultLog<Output = DaemonResult<BuildResult>> + Send + 'static {
     streamed(session, move |session, log| async move {
-        let drv_path = crate::basic_derivation::import(&session, &drv)
-            .await
-            .map_err(err)?;
-        let outcome = crate::build_request::run(&session, std::slice::from_ref(&drv_path), log)
-            .await
-            .map_err(err)?;
-        let result = outcome.results.iter().find(|(path, _)| *path == drv_path);
-        Ok(build_result(result_inner(
-            &session.mapper,
-            result.map(|(_, r)| r),
-        )))
+        let built: anyhow::Result<BuildResult> = async {
+            reject_non_normal_build_mode(mode)?;
+            let mut drv_path = stored(&session.mapper, &drv_path)?.full();
+            if !crate::build_request::has_verified_drv(&session, &drv_path).await? {
+                drv_path = crate::basic_derivation::import(&session, &drv).await?;
+            }
+            let outcome =
+                crate::build_request::run(&session, std::slice::from_ref(&drv_path), log).await?;
+            let result = outcome.results.iter().find(|(path, _)| *path == drv_path);
+            Ok(build_result(result_inner(
+                &session.mapper,
+                result.map(|(_, r)| r),
+            )))
+        }
+        .await;
+        built.or_else(permanent_refusal_to_failed_result)
     })
+}
+
+fn reject_non_normal_build_mode(mode: BuildMode) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        mode == BuildMode::Normal,
+        BuildRequestRefusedError(
+            "Gradient can't check or repair a build. Build again without `--check`, `--rebuild` and `--repair`."
+                .to_owned()
+        )
+    );
+    Ok(())
+}
+
+fn permanent_refusal_to_failed_result(error: anyhow::Error) -> DaemonResult<BuildResult> {
+    if error.downcast_ref::<BuildRequestRefusedError>().is_none() {
+        return Err(err(error));
+    }
+    Ok(build_result(BuildResultInner::Failure(
+        BuildResultFailure {
+            status: FailureStatus::InputRejected,
+            error_msg: format!("{error:#}").into_bytes(),
+            is_non_deterministic: false,
+        },
+    )))
 }
 
 async fn requested_derivations(
@@ -239,8 +274,6 @@ fn already_valid() -> BuildResultInner {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use harmonia_protocol::daemon::wire::types2::FailureStatus;
-    use harmonia_store_path::StorePath;
 
     fn keyed(inner: BuildResultInner) -> KeyedBuildResult {
         KeyedBuildResult {
@@ -257,6 +290,23 @@ mod tests {
             error_msg: message.as_bytes().to_vec(),
             is_non_deterministic: false,
         })
+    }
+
+    #[test]
+    fn permanent_refusal_fails_but_temporary_database_error_stays_error() {
+        let refused = permanent_refusal_to_failed_result(
+            anyhow::Error::new(BuildRequestRefusedError("no permission".to_owned()))
+                .context("build"),
+        )
+        .expect("build result");
+        let failure = refused.failure().expect("failed build result");
+        assert_eq!(failure.status, FailureStatus::InputRejected);
+        assert_eq!(failure.error_msg, b"build: no permission");
+
+        permanent_refusal_to_failed_result(
+            sea_orm::DbErr::Custom("connection lost".to_owned()).into(),
+        )
+        .expect_err("temporary error");
     }
 
     #[test]
