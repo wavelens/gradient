@@ -377,6 +377,8 @@ impl DerivationResolver for ListsGivenShards {
     }
 
     async fn release_evaluators(&self) {}
+
+    async fn release_all_idle_evaluators(&self) {}
 }
 
 #[tokio::test]

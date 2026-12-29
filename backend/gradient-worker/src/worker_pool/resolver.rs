@@ -334,6 +334,10 @@ impl DerivationResolver for WorkerPoolResolver {
     async fn release_evaluators(&self) {
         self.pool.release().await;
     }
+
+    async fn release_all_idle_evaluators(&self) {
+        self.pool.release_all_idle_evaluators().await;
+    }
 }
 
 #[cfg(test)]

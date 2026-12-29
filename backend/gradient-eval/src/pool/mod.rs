@@ -139,6 +139,10 @@ impl EvalPool {
         self.workers.release_idle_for_evaluation(&self.thunks).await;
     }
 
+    pub async fn release_all_idle_evaluators(&self) {
+        self.workers.release_idle().await;
+    }
+
     pub async fn shutdown(&self) {
         self.workers.shutdown().await;
     }
@@ -744,6 +748,24 @@ mod tests {
             .await
             .expect("acquire");
         assert_eq!(next.spawned_pid(), kept_pid);
+    }
+
+    #[tokio::test]
+    async fn a_damaged_cache_file_ends_idle_evaluators_of_all_evaluations() {
+        let failed = pool(2);
+        let other = failed.new_handle_with_own_thunk_count();
+        failed.workers.push_for_test(silent_worker());
+        let worker = other
+            .workers
+            .acquire_with_retries(&other.thunks, None)
+            .await
+            .expect("acquire");
+        drop(worker);
+        assert_eq!(failed.workers.idle_count(), 1);
+
+        failed.release_all_idle_evaluators().await;
+
+        assert_eq!(failed.workers.idle_count(), 0);
     }
 
     #[tokio::test]

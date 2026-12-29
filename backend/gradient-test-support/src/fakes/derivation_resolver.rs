@@ -19,6 +19,7 @@ pub struct FakeDerivationResolver {
     flake_errors: Mutex<HashMap<String, Vec<AttrError>>>,
     drv_paths: Mutex<HashMap<(String, String), String>>,
     releases: Mutex<usize>,
+    release_all_idle_evaluators_call_count: Mutex<usize>,
     fingerprint: Option<String>,
     flake_lock: Option<String>,
 }
@@ -70,6 +71,10 @@ impl FakeDerivationResolver {
 
     pub fn releases(&self) -> usize {
         *self.releases.lock().unwrap()
+    }
+
+    pub fn release_all_idle_evaluators_call_count(&self) -> usize {
+        *self.release_all_idle_evaluators_call_count.lock().unwrap()
     }
 }
 
@@ -138,5 +143,9 @@ impl DerivationResolver for FakeDerivationResolver {
 
     async fn release_evaluators(&self) {
         *self.releases.lock().unwrap() += 1;
+    }
+
+    async fn release_all_idle_evaluators(&self) {
+        *self.release_all_idle_evaluators_call_count.lock().unwrap() += 1;
     }
 }

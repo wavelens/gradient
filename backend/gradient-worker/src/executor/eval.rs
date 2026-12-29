@@ -141,7 +141,7 @@ pub(super) async fn drop_corrupt_cache(
 ) {
     warn!(fingerprint = %corrupt.fingerprint, "eval-cache corrupt; dropping local blob + recycling eval workers");
     delete_eval_cache_blob(&eval_cache_file(cache_dir, &corrupt.fingerprint)).await;
-    resolver.release_evaluators().await;
+    resolver.release_all_idle_evaluators().await;
 }
 
 async fn delete_eval_cache_blob(sqlite_path: &str) {
@@ -1686,7 +1686,7 @@ mod tests {
 
         assert!(!std::path::Path::new(&file).exists());
         assert!(!std::path::Path::new(&format!("{file}-wal")).exists());
-        assert_eq!(resolver.releases(), 1);
+        assert_eq!(resolver.release_all_idle_evaluators_call_count(), 1);
     }
 
     #[test]
@@ -2419,6 +2419,8 @@ mod tests {
         }
 
         async fn release_evaluators(&self) {}
+
+        async fn release_all_idle_evaluators(&self) {}
     }
 
     #[derive(Debug)]
@@ -2438,6 +2440,8 @@ mod tests {
         }
 
         async fn release_evaluators(&self) {}
+
+        async fn release_all_idle_evaluators(&self) {}
     }
 
     #[tokio::test]
@@ -2649,6 +2653,8 @@ mod tests {
         }
 
         async fn release_evaluators(&self) {}
+
+        async fn release_all_idle_evaluators(&self) {}
     }
 
     struct SignalsReads {
@@ -2758,6 +2764,8 @@ mod tests {
         }
 
         async fn release_evaluators(&self) {}
+
+        async fn release_all_idle_evaluators(&self) {}
     }
 
     async fn eval_fake_flake(drv_reader: &FsDrvReader, drv_path: &str) -> Result<EvalOutcome> {
@@ -3728,6 +3736,8 @@ mod tests {
         }
 
         async fn release_evaluators(&self) {}
+
+        async fn release_all_idle_evaluators(&self) {}
     }
 
     #[tokio::test(start_paused = true)]

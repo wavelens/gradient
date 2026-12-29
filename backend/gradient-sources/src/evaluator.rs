@@ -119,4 +119,6 @@ pub trait DerivationResolver: Send + Sync + std::fmt::Debug + 'static {
     }
 
     async fn release_evaluators(&self);
+
+    async fn release_all_idle_evaluators(&self);
 }
