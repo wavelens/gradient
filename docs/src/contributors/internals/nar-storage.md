@@ -43,6 +43,12 @@ ${baseDir}/nars/<2 chars>/<rest>.nar.zst
 - **Verify:** A client can send a verify request before the finalize request. The server can then read the NAR once, check both hashes and scan for references. The finalize request can use the saved results while the narinfo and chunks stay the same.
 - **Order:** A client can upload all referenced paths, then send the finalize request. The verify request doesn't wait. Closure NARs can upload in parallel.
 
+### Derivation Files
+
+- Evaluations save `.drv` files without a NAR object. The table `derivation_text` has the texts.
+- Workers can request a `.drv` file as a store path. `write_drv_on_request` can then write the NAR object from the verified text once.
+- Such requests are rare. Build jobs already contain the `.drv` text.
+
 ### Stored Contents per Path
 
 Stored paths keep one `cached_path` row per stored content. Storage keys are unique per row. Non-reproducible builds sometimes generate different bytes for one input-addressed path.

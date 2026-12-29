@@ -111,7 +111,7 @@ sequenceDiagram
 - Workers query and upload each path no more than once per evaluation, apart from the input upload of the fetch step.
 - The server can store each batch in the graph and move each startable build to `Queued` right away.
 - Consecutive `EvalResult` batches of a job, already waiting in the session queue, reach the graph writer together. Limits of the merge: 5000 derivations, and no other event in between.
-- The server can check waiting `EvalResult` batches ahead of their turn, at most 4 at a time. The check stores their `.drv` files and changes no evaluation, build or derivation row. Batches with separately uploaded `.drv` files keep the check in message order.
+- The server can check waiting `EvalResult` batches ahead of their turn, at most 4 at a time. The check can compare each `.drv` text with the hash in the store path. Rows stay unchanged. The batch transaction can store the texts later. Batches with separately uploaded `.drv` files keep the check in message order.
 - Workers can send at most 128 `EvalResult` updates per job with no `EvalResultAcknowledged` reply (since 80). Acknowledged updates no longer use server memory. The server can also acknowledge updates that failed to save, and updates from earlier assignments. Evaluation queries and uploads continue while the graph writer is busy.
 - Evaluations in `EvaluatingFlake` or `EvaluatingDerivation` turn `Building` on `JobCompleted`.
 - The server can compare `sent_result_count` of `JobCompleted` with the number of `EvalResult` updates it received. Evaluations with a lost result fail as `Transient` and start again.

@@ -46,7 +46,7 @@ All on `derivation_build`, moved by transitions and never derived by a per-row w
 | `wanted` | Required | Required |
 | `probed` (upstream probe answered) | Required | - |
 | `blocking_deps = 0` | Required | - |
-| Own `.drv` NAR in the cache (`drv_present_predicate`) | Required | - |
+| Own `.drv` text in the database or `.drv` NAR in the cache (`drv_present_predicate`) | Required | - |
 | A `derivation_output` row | - | Required |
 
 Passthroughs need no recorded inputs. No job can build their input closure. A known output row is enough for the substitute job. A stale twin without recorded inputs can therefore still queue as a passthrough.
@@ -57,7 +57,7 @@ Queue every touched shared build through `can_start::promote`. The call embeds t
 
 - An imported batch: run `seed_blocking_deps`, then `promote` over the batch and over whatever the needs-build update of the batch gained.
 - A dependency can become `fetchable`. `became_fetchable` can queue each build with that dependency once the counter of that build is zero. The first 250 parent edges are the scope of this change. The graph writer can process the rest in a later step (see [Counter Locking](shared-builds.md#counter-locking)).
-- A `.drv` NAR arrival: `gradient-graph/src/nar.rs` can queue the `.drv` owners.
+- A new `.drv` text or a `.drv` NAR arrival: `gradient-graph/src/record.rs` or `gradient-graph/src/nar.rs` can queue the `.drv` owners.
 - Any newly needed build, through `update_and_settle_need` (see [Skipped and Thaw](#skipped-and-thaw)).
 - Stream completion and the graph-stuck heal: `can_start::promote_closure` over the evaluation's closure (see the [repair pass](repair-pass.md)).
 

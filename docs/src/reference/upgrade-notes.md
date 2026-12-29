@@ -25,6 +25,16 @@ The sections for each release cover only the work that admins do after an upgrad
 - Hand-written SQL queries and dashboards that read the old column names need the new names.
 - The new report inspector can't open diagnostic reports from older releases.
 
+### Derivation Files in the Database
+
+- New `.drv` files now keep their text in a new database table, `derivation_text`. They no longer exist as NAR files in the NAR store.
+- The database is the only place with these texts. Include the database in every backup, see [Back Up and Restore](../guides/back-up-and-restore.md). A new evaluation can create lost texts again.
+- `.drv` files from older releases stay readable in the NAR store.
+- Do not start an older release on the migrated database. The backup from before the upgrade is the only way back.
+- Nix clients can send a `.drv` file over SSH again after an evaluation recorded the same file.
+- Evaluations fail when their worker is not active in the project or in the team at the time of the report. Evaluations also fail when a team worker has a registration in the project, even an inactive one. Correct the registration or start the evaluation again on a different worker.
+- The migration for these texts can stop after 5 seconds without a table lock. Restart the server in this case. Nothing else is necessary because the migration left no partial changes.
+
 ### Runtime Dependencies per Store Path
 
 - The database migration moved runtime dependencies into the new table `store_path_reference`, with one row per reference between two store paths.

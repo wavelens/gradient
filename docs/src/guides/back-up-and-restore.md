@@ -16,7 +16,7 @@ Three parts make up a full backup of a Gradient server. They are the database, t
 
 | Data | Location | Without a Backup |
 |---|---|---|
-| Database | PostgreSQL database `gradient` | Users, projects, caches and build history disappear. |
+| Database | PostgreSQL database `gradient` | Users, projects, caches, build history and the `.drv` files of recorded evaluations disappear. |
 | `cryptFile` | Path in `services.gradient.secrets.cryptFile` | Secrets in the database stay unreadable, including cache signing keys, SSH keys for projects, tokens for Git hosts and webhook secrets. |
 | `jwtFile` | Path in `services.gradient.secrets.jwtFile` | A new random key is enough. All users sign in again. |
 | NAR files | `/var/lib/gradient/nars` | Workers build the lost paths again. Paths from [`gradient cache upload`](upload-nars.md) disappear. |
