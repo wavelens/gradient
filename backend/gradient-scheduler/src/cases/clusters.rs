@@ -1868,6 +1868,97 @@ async fn failed_split_starts_again_on_one_worker_with_all_database_writes_or_non
 }
 
 #[tokio::test]
+async fn split_evaluation_with_lost_result_messages_is_planned_and_evaluated_again() {
+    for first_job_lost in [false, true] {
+        let (c, e1, _) = cluster_ids();
+        let case = SchedulerCase::start(split_of_three(c, e1)).await;
+        let primary = eval_key(e1);
+        let mut seated = two_workers_accept_member_jobs(&case).await;
+        record_single_shard_eval(&case, &primary).await;
+        seated.sort_by_key(|(_, key, _)| (*key == primary) == first_job_lost);
+        let (worker, lost, assignment) = seated.pop().expect("a worker holds the job");
+
+        for (worker, key, assignment) in &seated {
+            case.report_eval_stats(worker, key, eval_stats_report_with_one_entry_and_node())
+                .await;
+            case.complete(worker, key, *assignment, Vec::new(), 0).await;
+        }
+        assert_eq!(case.count("SELECT count(*) FROM eval_cost_report").await, 1);
+        case.scheduler
+            .record_results_lost_on_connection(worker, &lost);
+        let transient = failure(BuildFailureKind::Transient);
+        case.fail(worker, &lost, assignment, transient).await;
+
+        assert_eq!(
+            cluster_state(&case, c).await,
+            (ClusterJobStatus::Queued, 1),
+            "first job lost: {first_job_lost}"
+        );
+        assert_eq!(case.evaluation(e1).await.status, EvaluationStatus::Queued);
+        assert_eq!(has_split_plan_and_shard_count(&case).await, (false, 0));
+        assert_eq!(case.count("SELECT count(*) FROM eval_cost_report").await, 0);
+        case.signals(W1);
+        case.signals(W2);
+        case.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn split_evaluation_with_retry_write_rejected_by_database_is_planned_and_evaluated_again() {
+    for first_job_lost in [false, true] {
+        let (c, e1, _) = cluster_ids();
+        let case = SchedulerCase::start(split_of_three(c, e1)).await;
+        let primary = eval_key(e1);
+        let mut seated = two_workers_accept_member_jobs(&case).await;
+        record_single_shard_eval(&case, &primary).await;
+        let (first_worker, _, _) = seated.iter().find(|(_, key, _)| *key == primary).unwrap();
+        case.advance_evaluation(
+            first_worker,
+            &primary,
+            EvaluationStatus::EvaluatingDerivation,
+        )
+        .await;
+        seated.sort_by_key(|(_, key, _)| (*key == primary) == first_job_lost);
+        let (worker, lost, assignment) = seated.pop().expect("a worker holds the job");
+        for (worker, key, assignment) in &seated {
+            case.complete(worker, key, *assignment, Vec::new(), 0).await;
+        }
+        case.scheduler
+            .record_results_lost_on_connection(worker, &lost);
+
+        case.db
+            .execute(
+                "ALTER TABLE evaluation ADD CONSTRAINT status_locked \
+                 CHECK (waiting_reason IS NULL) NOT VALID",
+            )
+            .await;
+        let transient = failure(BuildFailureKind::Transient);
+        case.fail(worker, &lost, assignment, transient).await;
+        case.db
+            .execute("ALTER TABLE evaluation DROP CONSTRAINT status_locked")
+            .await;
+        assert_eq!(
+            cluster_state(&case, c).await,
+            (ClusterJobStatus::Running, 1),
+            "first job lost: {first_job_lost}"
+        );
+
+        case.plan_clusters().await;
+        case.refresh_waiting_state().await;
+        assert_eq!(
+            case.evaluation(e1).await.status,
+            EvaluationStatus::Queued,
+            "first job lost: {first_job_lost}"
+        );
+        assert_eq!(cluster_state(&case, c).await, (ClusterJobStatus::Queued, 1));
+        assert_eq!(has_split_plan_and_shard_count(&case).await, (false, 0));
+        case.signals(W1);
+        case.signals(W2);
+        case.finish().await;
+    }
+}
+
+#[tokio::test]
 async fn failed_evaluation_on_one_worker_after_a_failed_split_starts_no_third_way() {
     let (c, e1, _) = cluster_ids();
     let given = split_of_three(c, e1).cluster_option(c, |cluster| cluster.retry_budget = 0);

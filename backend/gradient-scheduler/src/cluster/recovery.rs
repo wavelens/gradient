@@ -151,12 +151,12 @@ impl Scheduler {
         if split && let Some(evaluation) = evaluation_of(&reports) {
             match fate {
                 Fate::Retry => drop_eval_reports(txn.as_ref(), evaluation).await?,
-                Fate::RequeueWhole => {
-                    drop_reported_eval_stats(txn.as_ref(), evaluation).await?;
-                    let db = self.db.in_transaction(Arc::clone(&txn));
-                    set_active_evaluation_waiting(&db, evaluation).await?;
-                }
+                Fate::RequeueWhole => drop_reported_eval_stats(txn.as_ref(), evaluation).await?,
                 _ => {}
+            }
+            if requeued || fate == Fate::RequeueWhole {
+                let db = self.db.in_transaction(Arc::clone(&txn));
+                set_active_evaluation_waiting(&db, evaluation).await?;
             }
         }
         Arc::into_inner(txn)
@@ -185,6 +185,12 @@ impl Scheduler {
     ) -> Result<Fate, DbErr> {
         let Some(primary) = self.cluster.book.primary_job_id(attempt).await else {
             return Ok(fate);
+        };
+        let results_lost = self.shards_taken_after_drop.has_dropped_for_job(&primary);
+        let fate = if fate == Fate::Complete && results_lost {
+            Fate::Retry
+        } else {
+            fate
         };
         let reports = self.cluster.book.member_reports(attempt).await;
         let first_job_failed_permanently = reports.iter().any(|report| {

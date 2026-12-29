@@ -766,17 +766,11 @@ impl<'a> InboundContext<'a> {
                 self.scheduler
                     .release_worker_slot(self.peer_id, &job_id, assignment_id, !results_lost)
                     .await;
-                let split_member = self
-                    .active
-                    .remove(&job_id)
-                    .is_some_and(|job| job.cluster.is_some());
+                self.active.remove(&job_id);
                 let event = if results_lost {
-                    let kind = if split_member {
-                        BuildFailureKind::Permanent
-                    } else {
-                        BuildFailureKind::Transient
-                    };
-                    warn!(peer_id = %self.peer_id, %job_id, ?kind, "evaluation results lost on the connection");
+                    warn!(peer_id = %self.peer_id, %job_id, "evaluation results lost on the connection");
+                    self.scheduler
+                        .record_results_lost_on_connection(self.peer_id, &job_id);
                     JobEvent::Failed {
                         job_id,
                         assignment_id,
@@ -784,7 +778,7 @@ impl<'a> InboundContext<'a> {
                             error:
                                 "The connection to the worker lost some of the evaluation results."
                                     .to_owned(),
-                            kind,
+                            kind: BuildFailureKind::Transient,
                             missing_paths: Vec::new(),
                         },
                         metrics: None,
@@ -4542,7 +4536,7 @@ mod running_jobs_tests {
 
 #[cfg(test)]
 mod exec_report_tests {
-    use super::fixture::{TestSession, decode, job_assignment, pending_exec};
+    use super::fixture::{TestSession, decode, job_assignment, pending_eval, pending_exec};
     use super::*;
     use crate::handler::job_events::{ApplyJobEvent, JobEvent};
     use gradient_fixtures::mock::empty_db;
@@ -4574,25 +4568,29 @@ mod exec_report_tests {
         }
     }
 
-    #[tokio::test]
-    async fn an_oversized_phase_is_dropped() {
-        let state = test_state(empty_db());
-        let (mut session, _sent, _admitted) = TestSession::new(&state).await;
-        let pending = pending_exec(ExecJobAttemptId::now_v7());
-        let key = pending.job_key();
-        let a1 = DispatchedJobId::now_v7();
+    async fn run_job_in_session(
+        session: &TestSession,
+        pending: PendingJob,
+        cluster: Option<ClusterAttemptId>,
+    ) -> DispatchedJobId {
+        let assignment_id = DispatchedJobId::now_v7();
         let (port, _signals) = tokio::sync::mpsc::unbounded_channel();
         session
             .scheduler
             .reattach_worker(
                 "w1",
                 gradient_wire::types::GradientCapabilities {
+                    eval: true,
                     exec: true,
                     ..Default::default()
                 },
                 ProjectAccess::OnlyListedProjects(HashSet::from([pending.project_id()])),
                 Arc::new(port),
-                vec![Reattached::single(key.clone(), a1, pending.clone())],
+                vec![Reattached::single(
+                    pending.job_key(),
+                    assignment_id,
+                    pending.clone(),
+                )],
                 gradient_scheduler::ConnectionFacts {
                     reclaims_jobs: true,
                     protocol_version: *gradient_wire::PROTO_VERSIONS.end(),
@@ -4603,16 +4601,67 @@ mod exec_report_tests {
             .await
             .expect("the worker registers");
         session.active.insert(
-            key.clone(),
+            pending.job_key(),
             ActiveJob {
-                assignment_id: a1,
+                assignment_id,
                 pending,
-                cluster: None,
+                cluster,
                 input_closure_set: Default::default(),
                 drv_probe_words: Vec::new(),
                 cache_full_refusal: false,
             },
         );
+
+        assignment_id
+    }
+
+    #[derive(Clone)]
+    struct FailureKinds(Arc<gradient_util::sync::Mutex<Vec<BuildFailureKind>>>);
+
+    impl ApplyJobEvent for FailureKinds {
+        async fn apply(&self, event: JobEvent) {
+            if let JobEvent::Failed { failure, .. } = event {
+                self.0.lock().push(failure.kind);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn split_evaluation_with_lost_result_messages_fails_as_transient() {
+        let state = test_state(empty_db());
+        let (mut session, _sent, _admitted) = TestSession::new(&state).await;
+        let PendingJob::Eval(mut eval) = pending_eval() else {
+            panic!("expected an evaluation job");
+        };
+        eval.received_result_count = Some(0);
+        let pending = PendingJob::Eval(eval);
+        let job_id = pending.job_key();
+        let assignment =
+            run_job_in_session(&session, pending, Some(ClusterAttemptId::now_v7())).await;
+        let kinds = FailureKinds(Default::default());
+        session.job_events = JobEvents::spawn(&state.shutdown, "w1", kinds.clone());
+
+        let (mut ctx, uploads) = session.split();
+        let completed = ClientMessage::JobCompleted {
+            job_id,
+            assignment_id: assignment.to_string(),
+            spans: Vec::new(),
+            elapsed_ms: 1,
+            sent_result_count: Some(1),
+        };
+        assert!(ctx.handle(completed, uploads).await);
+        session.job_events.finish().await;
+
+        assert_eq!(*kinds.0.lock(), vec![BuildFailureKind::Transient]);
+    }
+
+    #[tokio::test]
+    async fn an_oversized_phase_is_dropped() {
+        let state = test_state(empty_db());
+        let (mut session, _sent, _admitted) = TestSession::new(&state).await;
+        let pending = pending_exec(ExecJobAttemptId::now_v7());
+        let key = pending.job_key();
+        run_job_in_session(&session, pending, None).await;
         let recorded = Recorded::default();
         session.job_events = JobEvents::spawn(&state.shutdown, "w1", Phases(Arc::clone(&recorded)));
 
