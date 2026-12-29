@@ -108,13 +108,18 @@ impl Scheduler {
         if members < 2 {
             self.split_decisions
                 .record_final_split_decision(evaluation.id);
+            let message = if costs.single_worker_mean_ms.is_none() {
+                "evaluation kept on one worker: the time of this task on one worker is not known yet"
+            } else {
+                "evaluation kept on one worker: a split is not predicted to be faster"
+            };
             info!(
                 evaluation_id = %evaluation.id,
                 seats,
                 cost_sets = costs.sets.len(),
                 cost_subtrees = costs.subtrees.len(),
                 forecast_ms = %format!("{forecast:.0?}"),
-                "evaluation kept on one worker: a split is not predicted to be faster"
+                "{message}"
             );
             return Ok(None);
         }
