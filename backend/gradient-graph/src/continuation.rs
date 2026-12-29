@@ -14,6 +14,7 @@ use gradient_db::status::{EvaluationFailure, insert_worker_message};
 use gradient_entity::evaluation_message::MessageLevel;
 use gradient_entity::exec_job_continuation::ContinuationStatus;
 use gradient_types::ids::{EvaluationId, ExecJobId};
+use gradient_util::error_cause_chain_formatting::redact_and_truncate;
 use gradient_wire::types::BuildFailureKind;
 use tracing::info;
 
@@ -70,7 +71,7 @@ async fn done(ctx: &DbContext, exec_job: ExecJobId) -> Result<()> {
 }
 
 async fn failed(ctx: &DbContext, exec_job: ExecJobId, error: &str) -> Result<()> {
-    let error = &policy::strip_url_credentials_and_truncate_failure_message(error);
+    let error = &redact_and_truncate(error);
     let Some(evaluation) = end(
         ctx,
         exec_job,

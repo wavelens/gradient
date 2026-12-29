@@ -11,8 +11,8 @@ use anyhow::{Context, Result};
 use git2::ErrorClass;
 use gradient_sources::SubmoduleFetch;
 use gradient_types::input::redact_credentials;
+use gradient_types::input::redact_credentials_in_text;
 use gradient_types::{RepositoryLocation, RepositoryUrl};
-use gradient_util::http_base_url::remove_user_name_and_password_from_urls_in_error_text;
 use gradient_wire::types::JobContext;
 use tokio_util::sync::CancellationToken;
 
@@ -113,8 +113,8 @@ async fn checkout_uploaded_tree(
         )
         .await
         {
-            let error =
-                remove_user_name_and_password_from_urls_in_error_text(&format!("{error:#}"));
+            let error = format!("{error:#}");
+            let error = redact_credentials_in_text(&error);
             updater
                 .send_log_note(&format!(
                     "cannot clone commit {commit} from {shown_url}, so /work has the uploaded files without the history of that repository: {error}"

@@ -14,7 +14,7 @@ use crate::git::packet_line::{
 };
 use crate::git::ssh::{self, ProtocolVersion, SshSubtransport};
 use git2::transport::Service;
-use gradient_util::http_base_url::remove_user_name_and_password_from_urls_in_error_text;
+use gradient_types::input::redact_credentials_in_text;
 use std::io::{self, Read, Write};
 use tracing::debug;
 
@@ -102,7 +102,7 @@ fn read_refs_over_stream<S: Read + Write>(
             }
             CURRENT_THREAD_GIT_TRANSPORT_ERROR.take();
             debug!(
-                error = remove_user_name_and_password_from_urls_in_error_text(&error.to_string()),
+                error = %redact_credentials_in_text(&error.to_string()),
                 "ref listing with protocol version 2 failed"
             );
             io::ErrorKind::InvalidData.into()

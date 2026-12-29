@@ -15,7 +15,7 @@ use super::packet_line::{
 use super::repository_cache::FetchCache;
 use git2::transport::Service;
 use git2::{Oid, Repository};
-use gradient_util::http_base_url::remove_user_name_and_password_from_urls_in_error_text;
+use gradient_types::input::redact_credentials_in_text;
 use std::io::{self, Read, Write};
 use tracing::debug;
 
@@ -73,7 +73,7 @@ pub(super) fn fetch_commit_v2(
             CURRENT_THREAD_GIT_TRANSPORT_ERROR.take();
             debug!(
                 commit = %request.commit,
-                error = remove_user_name_and_password_from_urls_in_error_text(&error.to_string()),
+                error = %redact_credentials_in_text(&error.to_string()),
                 "fetch with protocol version 2 refused"
             );
             Ok(false)

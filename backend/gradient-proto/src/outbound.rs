@@ -14,12 +14,10 @@ use gradient_db::WorkerDb;
 use gradient_db::proxy_added_workers::StoredHandshakeProof;
 use gradient_entity::{proxy_added_workers, team_worker, worker_registration};
 use gradient_types::ids::ProjectId;
+use gradient_types::input::redact_credentials_in_text;
 use gradient_types::{EProxyAddedWorkers, ETeamWorker, EWorkerRegistration, SecretString};
 use gradient_util::error_cause_chain_formatting::error_chain;
-use gradient_util::http_base_url::{
-    remove_user_name_and_password_from_urls_in_error_text,
-    upstream_cache_url_for_display_without_username_password_query_and_fragment,
-};
+use gradient_util::http_base_url::upstream_cache_url_for_display_without_username_password_query_and_fragment;
 use gradient_util::http_validation::check_worker_url_and_resolve_allowed_socket_addresses;
 use gradient_util::supervision::{ChildSpec, Pass, PassError};
 use gradient_wire::session::handshake::DialerCredentials;
@@ -601,7 +599,7 @@ fn log_error_that_outbound_worker_connection_failed_with_redacted_url_and_error(
     error!(
         %worker_id,
         url = worker_connection_url_without_user_name_password_and_query,
-        error = remove_user_name_and_password_from_urls_in_error_text(&error.to_string()),
+        error = %redact_credentials_in_text(&error.to_string()),
         "outbound connection failed"
     );
 }

@@ -20,10 +20,8 @@ use anyhow::{Context, Result};
 use git2::{Commit, Direction, ObjectType, Oid, Remote, Repository, Tree};
 use gradient_types::RepositoryUrl;
 use gradient_types::input::redact_credentials;
-use gradient_util::http_base_url::{
-    remove_user_name_and_password_from_urls_in_error_text,
-    upstream_cache_url_for_display_without_username_password_query_and_fragment,
-};
+use gradient_types::input::redact_credentials_in_text;
+use gradient_util::http_base_url::upstream_cache_url_for_display_without_username_password_query_and_fragment;
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
 use tempfile::TempDir;
@@ -366,7 +364,7 @@ fn log_debug_fetch_by_commit_hash_refused_fetch_branches_instead_without_usernam
         upstream_cache_url_for_display_without_username_password_query_and_fragment(url)
             .map(|shown| shown.url);
     debug!(
-        error = remove_user_name_and_password_from_urls_in_error_text(&error.to_string()),
+        error = %redact_credentials_in_text(&error.to_string()),
         url = remote_url_without_user_password_and_query.as_deref(),
         "fetch by commit hash refused, fetching the branches"
     );

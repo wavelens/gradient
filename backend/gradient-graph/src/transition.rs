@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+use gradient_util::error_cause_chain_formatting::redact_and_truncate;
 use std::collections::HashMap;
 
 use anyhow::{Context, Result};
@@ -757,7 +758,7 @@ pub(crate) async fn fail_builds_with_missing_outputs(
         .await?;
     crate::build_output::recompute_runtime_closure_completeness(ctx, &producers, &[]).await?;
     for (derivation_build, paths) in missing {
-        let error = policy::strip_url_credentials_and_truncate_failure_message(&format!(
+        let error = redact_and_truncate(&format!(
             "The build reported completion. These required outputs have no stored copy: {}",
             paths.join(", ")
         ));
@@ -977,9 +978,7 @@ async fn build_failed(
             derivation_build,
             policy::attempt_outcome(kind),
             policy::attempt_reason_for(kind, outcome, out_of_memory),
-            Some(policy::strip_url_credentials_and_truncate_failure_message(
-                error,
-            )),
+            Some(redact_and_truncate(error)),
         )
         .await
     {

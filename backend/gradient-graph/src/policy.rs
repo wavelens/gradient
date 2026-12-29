@@ -5,6 +5,7 @@
  */
 
 use gradient_entity::build_attempt::{AttemptFailureReason, AttemptOutcome};
+use gradient_types::input::redact_credentials_in_text;
 use gradient_wire::types::{BuildFailureKind, BuildMetrics};
 
 /// A healthy evaluation is spending exactly one dispatch and each disconnect is costing another.
@@ -192,9 +193,7 @@ pub(crate) fn inputs_unavailable_circuit_open(prior_failures: i64, max_loops: u3
 pub(crate) fn failure_log_entry(message: &str) -> String {
     format!(
         "\nerror: build failed: {}\n",
-        gradient_util::http_base_url::remove_user_name_and_password_from_urls_in_error_text(
-            message.trim()
-        )
+        redact_credentials_in_text(message.trim())
     )
 }
 
@@ -213,12 +212,6 @@ pub fn retry_backoff_elapsed(
     (now - failed_at).num_seconds() >= window as i64
 }
 
-pub(crate) fn strip_url_credentials_and_truncate_failure_message(error: &str) -> String {
-    gradient_util::error_cause_chain_formatting::redact_and_truncate(
-        &gradient_util::http_base_url::remove_user_name_and_password_from_urls_in_error_text(error),
-    )
-}
-
 #[cfg(test)]
 mod tests {
     fn sub(cache_available: bool, misses: i64) -> Substitution {
@@ -233,7 +226,6 @@ mod tests {
         attempt_reason_for, decide_failure_outcome, failure_log_entry, history_sample,
         inputs_unavailable_circuit_open, out_of_memory, out_of_memory_outcome, retried_as,
         retry_backoff_elapsed, retry_failed_eval, spends_substitute_budget,
-        strip_url_credentials_and_truncate_failure_message,
     };
     use gradient_entity::build_attempt::{AttemptFailureReason, AttemptOutcome};
     use gradient_wire::types::{BuildFailureKind, BuildMetrics};
@@ -630,39 +622,6 @@ mod tests {
     }
 
     #[test]
-    fn strip_url_credentials_and_truncate_failure_message_removes_presigned_s3_query_and_truncates_long_text()
-     {
-        let stored = strip_url_credentials_and_truncate_failure_message(
-            "error sending request for url (https://s3.example.com/bucket/nars/a.nar.zst?X-Amz-Credential=AKIAEXAMPLE&X-Amz-Signature=secret-signature)",
-        );
-        assert_eq!(
-            stored,
-            "error sending request for url (https://s3.example.com/bucket/nars/a.nar.zst)"
-        );
-        let url_across_the_cut = format!(
-            "{} https://s3.example.com/k?X-Amz-Credential=AKIAEXAMPLE&X-Amz-Signature=secret-signature {}",
-            "x".repeat(8 * 1024 - 40),
-            "y".repeat(1024)
-        );
-        let stored = strip_url_credentials_and_truncate_failure_message(&url_across_the_cut);
-        assert!(stored.ends_with(" [truncated]"));
-        assert!(!stored.contains("X-Amz"), "{stored}");
-    }
-
-    #[test]
-    fn truncate_failure_message_bounds_long_input_on_char_boundary() {
-        assert_eq!(
-            strip_url_credentials_and_truncate_failure_message("short error"),
-            "short error"
-        );
-        let long = "é".repeat(8 * 1024);
-        let out = strip_url_credentials_and_truncate_failure_message(&long);
-        assert!(out.len() <= 8 * 1024 + " [truncated]".len());
-        assert!(out.ends_with(" [truncated]"));
-        assert!(std::str::from_utf8(out.as_bytes()).is_ok());
-    }
-
-    #[test]
     fn an_exhausted_substitute_requeues_instead_of_failing_the_derivation() {
         assert_eq!(
             decide_failure_outcome(BuildFailureKind::Transient, 2, 3, sub(true, 0)),
@@ -717,6 +676,14 @@ mod tests {
         assert_eq!(
             failure_log_entry(message),
             "\nerror: build failed: hash mismatch in fixed-output derivation 'x.drv':\n  specified: sha256-A\n     got:    sha256-B\n"
+        );
+    }
+
+    #[test]
+    fn failure_log_entry_has_no_login_in_address() {
+        assert_eq!(
+            failure_log_entry("cannot fetch https://me:SEC/RET@h/r and me:SEC/RET@h:r"),
+            "\nerror: build failed: cannot fetch https://h/r and h:r\n"
         );
     }
 

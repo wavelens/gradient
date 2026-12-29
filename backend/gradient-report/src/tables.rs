@@ -9,7 +9,7 @@
 //! column affinity is converting each value back on insert.
 
 use gradient_types::StorePathMapper;
-use gradient_util::http_base_url::remove_user_name_and_password_from_urls_in_error_text;
+use gradient_util::http_base_url::strip_url_credentials_query_and_fragment_from_text;
 
 use crate::json_values::rewrite_json_column;
 use crate::redact::Redactor;
@@ -92,7 +92,7 @@ impl ColumnValueChange {
                 redactor.store_path(&original(path))
             }),
             Self::FreeText => {
-                let text = remove_user_name_and_password_from_urls_in_error_text(&value);
+                let text = strip_url_credentials_query_and_fragment_from_text(&value);
                 redactor.register_tokens_from_text(&text);
                 text
             }

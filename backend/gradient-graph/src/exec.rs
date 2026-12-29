@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+use gradient_util::error_cause_chain_formatting::redact_and_truncate;
 use std::collections::{BTreeSet, HashMap};
 
 use anyhow::Result;
@@ -25,7 +26,7 @@ use sea_orm::EntityTrait;
 use tracing::info;
 
 use crate::messages::{ClusterNext, ExecNodeEnd};
-use crate::policy::{MAX_WORKER_LOSSES, strip_url_credentials_and_truncate_failure_message};
+use crate::policy::MAX_WORKER_LOSSES;
 
 const TOO_MANY_LOSSES: &str = "the exec job lost its worker too many times in a row";
 
@@ -183,9 +184,7 @@ pub(crate) async fn attempt_ended(
     reason: AttemptEndReason,
     message: Option<String>,
 ) -> Result<()> {
-    let message = message
-        .as_deref()
-        .map(strip_url_credentials_and_truncate_failure_message);
+    let message = message.as_deref().map(redact_and_truncate);
     let Some((job, closed)) = attempts::close(&ctx.worker_db, attempt, reason, message).await?
     else {
         info!(%attempt, ?reason, "report for a closed exec attempt; ignored");
@@ -255,10 +254,7 @@ pub(crate) async fn cluster_settled(
 async fn close_node_attempts(ctx: &DbContext, ends: Vec<ExecNodeEnd>) -> Result<Vec<ClosedNode>> {
     let mut closed = Vec::new();
     for end in ends {
-        let message = end
-            .message
-            .as_deref()
-            .map(strip_url_credentials_and_truncate_failure_message);
+        let message = end.message.as_deref().map(redact_and_truncate);
         if let Some((job, _)) =
             attempts::close(&ctx.worker_db, end.attempt, end.reason, message.clone()).await?
         {
@@ -445,7 +441,7 @@ pub(crate) async fn fail_before_start(
     exec_job: ExecJobId,
     message: &str,
 ) -> Result<()> {
-    let message = &strip_url_credentials_and_truncate_failure_message(message);
+    let message = &redact_and_truncate(message);
     let Some(job) = settle::fail_open(&ctx.worker_db, exec_job, message).await? else {
         info!(%exec_job, "failure for an exec job past dispatch; ignored");
         return Ok(());

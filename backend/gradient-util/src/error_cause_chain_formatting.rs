@@ -74,6 +74,18 @@ mod tests {
     }
 
     #[test]
+    fn presigned_s3_url_signature_removed_at_truncation_limit() {
+        let url = "https://s3.example.com/k?X-Amz-Credential=AKIAEXAMPLE&X-Amz-Signature=secret";
+        for start in [0, 8 * 1024 - 40] {
+            let text = format!("{} {url} {}", "x".repeat(start), "y".repeat(8 * 1024));
+            let shown = redact_and_truncate(&text);
+            assert!(shown.contains("https://s3.example.com/k "), "{shown}");
+            assert!(shown.ends_with(" [truncated]"), "{shown}");
+            assert!(!shown.contains("X-Amz"), "{shown}");
+        }
+    }
+
+    #[test]
     fn joins_each_cause_under_its_context() {
         let error = wrapped(
             "deep GC unit nars/ql",

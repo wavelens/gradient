@@ -7,7 +7,7 @@
 use gradient_core::{ServerExtensions, init_state};
 use gradient_types::Cli;
 use gradient_types::cli::{EffectiveConfigOption, LogArgs, MetricsArgs};
-use gradient_util::http_base_url::remove_user_name_and_password_from_urls_in_error_text;
+use gradient_util::http_base_url::strip_url_credentials_query_and_fragment_from_text;
 use gradient_util::logging::{LogSetup, LogWriter, NOISY_DEPS, TraceSetup};
 use gradient_web::otlp::{
     OtlpTracerProviderShutdownOnDrop, build_otlp_http_span_export_layer_and_guard,
@@ -68,7 +68,7 @@ fn crash_report_options() -> sentry::ClientOptions {
                 .iter_mut()
                 .chain(event.exception.iter_mut().filter_map(|e| e.value.as_mut()));
             for text in texts {
-                *text = remove_user_name_and_password_from_urls_in_error_text(text);
+                *text = strip_url_credentials_query_and_fragment_from_text(text);
             }
             Some(event)
         })

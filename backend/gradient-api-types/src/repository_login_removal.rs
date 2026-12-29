@@ -359,6 +359,11 @@ mod tests {
             ),
             ("https://me:a://b@h/r", "https://h/r"),
             (
+                "tried https://a/x,https://user:token@b/y",
+                "tried https://a/x,https://b/y",
+            ),
+            ("https://u:p@h:99999/x", "https://h:99999/x"),
+            (
                 "https://proxy/https://me:P/W@h/r",
                 "https://proxy/https://h/r",
             ),
@@ -418,6 +423,7 @@ mod tests {
             "'https://h/@scope/pkg?ref=a@b': HTTP error 404, ask x@y",
             "https://h:8080/left-pad@1.3.0",
             "https://[::1]:80/a@1.0",
+            "https://h/@scope/pkg",
             "ssh://git@h:22/~me@work/r",
             "file:///x/@y and git+file:/x/@y",
             "connect to https://h:8080: refused by x@y",
@@ -441,11 +447,32 @@ mod tests {
     }
 
     #[test]
+    fn presigned_address_query_credentials_removed_punctuation_kept() {
+        let url = "https://h/b/k?X-Amz-Credential=AKIAEXAMPLE%2F20260101&X-Amz-Signature=abc123";
+        for text in [
+            "error sending request for url (URL)",
+            "PUT URL, retrying",
+            "URL: timed out",
+            "failed \"URL\"",
+            "(URL)",
+            "url=URL;",
+            r#"{"url":"URL"}"#,
+            "«URL »",
+        ] {
+            assert_eq!(
+                redact_credentials_in_text(&text.replace("URL", url)),
+                text.replace("URL", "https://h/b/k")
+            );
+        }
+    }
+
+    #[test]
     fn a_long_line_with_many_addresses_takes_linear_time() {
         let text = "https://h:port/x\",\"https://h:port/x,".repeat(20_000) + " x@y";
         let start = std::time::Instant::now();
         redact_credentials_in_text(&text);
         redact_credentials_in_text(&"a:b@c,https://me:P/W@h/r ".repeat(20_000));
+        redact_credentials_in_text(&("https://h/x,".repeat(20_000) + " x@y"));
         assert!(start.elapsed() < std::time::Duration::from_secs(5));
     }
 

@@ -7,9 +7,9 @@
 use gradient_db::DbContext;
 use gradient_db::lookup::by_id;
 use gradient_sources::{ComparisonBaseCommit, get_changed_file_path_pairs_between_commits};
+use gradient_types::input::redact_credentials_in_text;
 use gradient_types::triggers::ChangedFilePathFilter;
 use gradient_types::*;
-use gradient_util::http_base_url::remove_user_name_and_password_from_urls_in_error_text;
 use gradient_wildcard::candidate_matches_wildcard_pattern;
 use sea_orm::ConnectionTrait;
 use std::time::Duration;
@@ -55,7 +55,8 @@ pub(crate) async fn changed_paths_with_timeout<C: ConnectionTrait>(
     match tokio::time::timeout(budget, changed).await {
         Ok(Ok(paths)) => paths,
         Ok(Err(error)) => {
-            let error = remove_user_name_and_password_from_urls_in_error_text(&error.to_string());
+            let error = error.to_string();
+            let error = redact_credentials_in_text(&error);
             warn!(%error, task_id = %task.id, "Failed to get the list of changed files.");
             None
         }

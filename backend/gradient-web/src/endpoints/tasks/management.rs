@@ -56,6 +56,7 @@ use gradient_db::status::EvaluationAborter;
 use gradient_scheduler::Scheduler;
 use gradient_sources::{SourceError, resolve_remote_ref};
 use gradient_types::consts::*;
+use gradient_types::input::redact_credentials_in_text;
 use gradient_types::input::{
     InputError, check_allowed_uri_prefix_has_remote_nix_scheme, check_url_has_no_login, vec_to_hex,
 };
@@ -63,7 +64,6 @@ use gradient_types::path_tracking::validate_path_rules;
 use gradient_types::triggers::{ConcurrencyPolicy, TriggerConfig};
 use gradient_types::wildcard::Wildcard;
 use gradient_types::*;
-use gradient_util::http_base_url::remove_user_name_and_password_from_urls_in_error_text;
 use sea_orm::ActiveValue::Set;
 use sea_orm::{DatabaseTransaction, TransactionTrait};
 use serde::Deserialize;
@@ -99,7 +99,7 @@ fn warn_repository_check_failed_without_username_and_password(
     repository: &RepositoryUrl,
 ) {
     tracing::warn!(
-        error = remove_user_name_and_password_from_urls_in_error_text(&error.to_string()),
+        error = %redact_credentials_in_text(&error.to_string()),
         repository = repository.git_connection_url_for_log_without_username_password_and_query(),
         "Repository check failed"
     );

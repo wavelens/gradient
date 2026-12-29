@@ -9,8 +9,9 @@ use std::collections::BTreeMap;
 
 use aho_corasick::AhoCorasick;
 use anyhow::{Context as _, Result};
+use gradient_types::input::redact_credentials_in_text;
 use gradient_util::http_base_url::{
-    remove_user_name_and_password_from_urls_in_error_text, remove_user_password_from_urls,
+    strip_url_credentials_query_and_fragment_from_text,
     upstream_cache_url_for_display_without_username_password_query_and_fragment,
 };
 use sha2::{Digest as _, Sha256};
@@ -144,7 +145,7 @@ impl Redactor {
     pub fn anonymize_unknown(&mut self, value: &str) -> String {
         let anonymize = self.opts.anonymize_identities || self.opts.anonymize_packages;
         if !anonymize || value.is_empty() {
-            return remove_user_password_from_urls(value);
+            return redact_credentials_in_text(value).into_owned();
         }
         self.replace(value, "value")
     }
@@ -169,7 +170,7 @@ impl Redactor {
             upstream_cache_url_for_display_without_username_password_query_and_fragment(value)
                 .map_or_else(
                     || {
-                        let text = remove_user_password_from_urls(value);
+                        let text = redact_credentials_in_text(value);
                         text.split(['?', '#']).next().unwrap_or_default().to_owned()
                     },
                     |shown| shown.url,
@@ -192,7 +193,7 @@ impl Redactor {
     }
 
     pub fn repository(&mut self, value: &str) -> String {
-        let shown = without_unknown_query_keys(&remove_user_password_from_urls(value));
+        let shown = without_unknown_query_keys(&redact_credentials_in_text(value));
         let token = self.identity(&shown, REPOSITORY);
         if self.opts.anonymize_identities
             && let Some((host, path)) = repo_identity_parts(&shown)
@@ -264,7 +265,7 @@ enum SpanReplacement {
 
 impl TokenReplacer {
     pub fn text(&self, text: &str) -> String {
-        let text = remove_user_name_and_password_from_urls_in_error_text(text);
+        let text = strip_url_credentials_query_and_fragment_from_text(text);
         if !self.anonymize_packages && !self.anonymize_identities {
             return text;
         }

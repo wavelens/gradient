@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+use gradient_api_types::repository_login_removal::redact_credentials_in_text;
 use std::fmt;
 use std::str::FromStr;
 
@@ -109,61 +110,23 @@ pub fn presigned_url_without_signature_credential_user_info_and_fragment_for_err
         .map_or_else(|| "unparseable URL".to_owned(), |shown| shown.url)
 }
 
-pub fn remove_user_name_and_password_from_urls_in_error_text(text: &str) -> String {
-    remove_user_password_from_urls(text)
-        .split_inclusive(char::is_whitespace)
-        .map(|word| {
-            let url = word[find_url_scheme_start_index(word)..]
-                .trim_matches(|c: char| c.is_whitespace() || "'\"<>()[]{},;:".contains(c));
-            match upstream_cache_url_for_display_without_username_password_query_and_fragment(url) {
-                Some(shown) if shown.had_removed_url_parts => word.replacen(url, &shown.url, 1),
-                _ => word.to_owned(),
-            }
-        })
-        .collect()
-}
-
-pub fn remove_user_password_from_urls(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
+pub fn strip_url_credentials_query_and_fragment_from_text(text: &str) -> String {
+    let text = redact_credentials_in_text(text);
+    let mut stripped = String::with_capacity(text.len());
+    let mut rest = text.as_ref();
     while let Some(separator) = rest.find("://") {
-        let (scheme, after) = rest.split_at(separator + "://".len());
-        out.push_str(scheme);
-        rest = &after[user_password_length(after)..];
+        let (scheme, after_scheme) = rest.split_at(separator + "://".len());
+        let word = after_scheme
+            .split(|c: char| c.is_whitespace() || "'\"<>".contains(c))
+            .next()
+            .unwrap_or_default();
+        let address = word.trim_end_matches([')', ']', '}', ',', ';', ':', '.']);
+        stripped.push_str(scheme);
+        stripped.push_str(address.split(['?', '#']).next().unwrap_or_default());
+        rest = &after_scheme[address.len()..];
     }
-    out.push_str(rest);
-    out
-}
-
-fn user_password_length(after_scheme: &str) -> usize {
-    let word = after_scheme
-        .split(|c: char| c.is_whitespace() || "'\"<>".contains(c))
-        .next()
-        .unwrap_or_default();
-    let word = word.split("://").next().unwrap_or_default();
-    let authority = word.split(['/', '?', '#']).next().unwrap_or_default();
-    if authority.starts_with('[') {
-        return 0;
-    }
-    if let Some(at) = authority.rfind('@') {
-        return at + 1;
-    }
-    match authority.split_once(':') {
-        Some((_, port)) if !port.bytes().all(|b| b.is_ascii_digit()) => {
-            word.find('@').map_or(0, |at| at + 1)
-        }
-        _ => 0,
-    }
-}
-
-fn find_url_scheme_start_index(word: &str) -> usize {
-    word.find("://").map_or(0, |separator| {
-        word[..separator]
-            .char_indices()
-            .rev()
-            .find(|&(_, c)| !(c.is_ascii_alphanumeric() || "+-.".contains(c)))
-            .map_or(0, |(index, c)| index + c.len_utf8())
-    })
+    stripped.push_str(rest);
+    stripped
 }
 
 pub fn urls_differ_in_scheme_host_or_port(first: &str, second: &str) -> bool {
@@ -223,71 +186,31 @@ mod tests {
     }
 
     #[test]
-    fn test_removes_user_and_password_from_url_in_error_text() {
-        let text =
-            "failed to fetch 'https://user:secret@host/path': unexpected http status code: 401";
-        assert_eq!(
-            remove_user_name_and_password_from_urls_in_error_text(text),
-            "failed to fetch 'https://host/path': unexpected http status code: 401"
-        );
-    }
-
-    #[test]
-    fn a_login_is_removed_from_urls_that_do_not_parse_or_follow_another_url() {
-        for (text, expected) in [
-            ("https://u:p@h:99999/x", "https://h:99999/x"),
-            (
-                "tried https://a/x,https://user:token@b/y",
-                "tried https://a/x,https://b/y",
-            ),
-            ("https://u:pa/ss@h/x", "https://h/x"),
-            (
-                "https://h:8080/left-pad@1.3.0",
-                "https://h:8080/left-pad@1.3.0",
-            ),
-            ("https://h/@scope/pkg", "https://h/@scope/pkg"),
-            ("https://[::1]:80/a@1.0", "https://[::1]:80/a@1.0"),
-            ("git@h:owner/repo", "git@h:owner/repo"),
+    fn outgoing_text_drops_login_query_fragment_keeps_punctuation() {
+        let url = "https://ci:PW@h:1/k?code=PW#PW";
+        for text in [
+            "error sending request for url (URL)",
+            "PUT URL, retrying",
+            "URL: timed out",
+            "failed \"URL\" and 'URL';",
+            r#"{"url":"URL"}"#,
+            "[URL], «URL »",
         ] {
-            assert_eq!(remove_user_password_from_urls(text), expected, "{text}");
             assert_eq!(
-                remove_user_name_and_password_from_urls_in_error_text(text),
-                expected,
-                "{text}"
+                strip_url_credentials_query_and_fragment_from_text(&text.replace("URL", url)),
+                text.replace("URL", "https://h:1/k")
             );
         }
-    }
-
-    #[test]
-    fn test_remove_presigned_query_from_wrapped_urls_keeps_surrounding_punctuation() {
-        let url = "https://host/bucket/key?X-Amz-Credential=AKIAEXAMPLE%2F20260101&X-Amz-Signature=abc123";
         for (text, expected) in [
-            (
-                format!("error sending request for url ({url})"),
-                "error sending request for url (https://host/bucket/key)",
-            ),
-            (
-                format!("PUT {url}, retrying"),
-                "PUT https://host/bucket/key, retrying",
-            ),
-            (
-                format!("{url}: timed out"),
-                "https://host/bucket/key: timed out",
-            ),
-            (
-                format!("failed \"{url}\""),
-                "failed \"https://host/bucket/key\"",
-            ),
-            (format!("('{url}')"), "('https://host/bucket/key')"),
-            (format!("url={url};"), "url=https://host/bucket/key;"),
-            (
-                format!("{{\"url\":\"{url}\"}}"),
-                "{\"url\":\"https://host/bucket/key\"}",
-            ),
-            (format!("«{url} »"), "«https://host/bucket/key »"),
+            ("https://a/x?b=1,https://me:PW@h/r?c", "https://a/x"),
+            ("https://a/x,https://me:PW@h/r?c", "https://a/x,https://h/r"),
+            ("https://[::1]:80/a@1.0?x", "https://[::1]:80/a@1.0"),
+            ("what? git@h:o/r#1", "what? git@h:o/r#1"),
         ] {
-            let scrubbed = remove_user_name_and_password_from_urls_in_error_text(&text);
-            assert_eq!(scrubbed, expected, "{text}");
+            assert_eq!(
+                strip_url_credentials_query_and_fragment_from_text(text),
+                expected
+            );
         }
     }
 

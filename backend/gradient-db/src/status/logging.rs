@@ -252,11 +252,7 @@ pub(super) async fn insert_evaluation_message<C: ConnectionTrait>(
 }
 
 fn storable_message_text(message: &str) -> String {
-    let without_url_logins =
-        gradient_util::http_base_url::remove_user_name_and_password_from_urls_in_error_text(
-            message,
-        );
-    let mut text = redact_credentials_in_text(&without_url_logins).replace('\0', "");
+    let mut text = redact_credentials_in_text(message).replace('\0', "");
     if text.len() > MAX_EVALUATION_MESSAGE_BYTES {
         text.truncate(text.floor_char_boundary(MAX_EVALUATION_MESSAGE_BYTES));
         text.push_str(" [truncated]");
