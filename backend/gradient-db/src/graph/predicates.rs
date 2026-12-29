@@ -375,7 +375,7 @@ pub fn promotable_predicate(alias: &str) -> String {
 }
 
 /// This condition can prevent PostgreSQL from choosing a partial index. Old table statistics can make PostgreSQL assume that such an index is empty, so PostgreSQL can scan the whole index instead of looking up the given IDs.
-pub(crate) fn condition_as_case(condition: &str) -> String {
+pub fn condition_as_case(condition: &str) -> String {
     format!("CASE WHEN {condition} THEN 1 END = 1")
 }
 

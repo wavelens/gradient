@@ -1190,46 +1190,51 @@ gradient_db::sql_fn! {
 }
 
 fn eval_blocked_on_unrecorded_inputs_sql() -> String {
-    use gradient_db::graph::predicates::{gates_predicate, open_predicate};
+    use gradient_db::graph::predicates::{
+        condition_as_case, gates_predicate, inputs_recorded_predicate, open_predicate,
+    };
     use gradient_db::scheduling::assignment_record::{
         eval_job_key_sql, no_open_assignment_predicate,
     };
     format!(
         r#"
-        SELECT {walk_finished} AND (
-            EXISTS (
-                SELECT 1
-                FROM build_job bj
-                JOIN derivation_build db ON db.derivation = bj.derivation AND {stuck}
-                JOIN derivation d ON d.id = db.derivation AND NOT d.inputs_recorded
-                WHERE bj.evaluation = $1
-            )
-            OR EXISTS (
-                SELECT 1
-                FROM build_job bj
-                JOIN derivation_build referrer
-                  ON referrer.derivation = bj.derivation
-                 AND {referrer_open}
-                 AND referrer.missing_runtime_deps > 0
-                CROSS JOIN LATERAL ({runtime_needed}) e
-                JOIN derivation_build db ON db.derivation = e.dependency AND {stuck}
-                JOIN derivation d ON d.id = db.derivation AND NOT d.inputs_recorded
-                WHERE bj.evaluation = $1
-            )
+        SELECT {walk_finished} AND EXISTS (
+            SELECT 1
+            FROM derivation_build db
+            WHERE db.status = {created}
+              AND db.wanted
+              AND {db_open}
+              AND NOT {inputs_recorded}
+              AND NOT {gates}
+              AND (
+                  EXISTS (
+                      SELECT 1 FROM build_job bj
+                      WHERE bj.evaluation = $1 AND bj.derivation = db.derivation
+                  )
+                  OR db.derivation IN (
+                      SELECT e.dependency
+                      FROM build_job bj
+                      JOIN derivation_build referrer
+                        ON referrer.derivation = bj.derivation AND {referrer_needs_references}
+                      CROSS JOIN LATERAL ({runtime_needed}) e
+                      WHERE bj.evaluation = $1
+                  )
+              )
         ) AS blocked
         "#,
         walk_finished = no_open_assignment_predicate(&eval_job_key_sql("$1::uuid")),
-        referrer_open = open_predicate("referrer"),
+        created = BuildStatus::Created as i32,
+        db_open = open_predicate("db"),
+        inputs_recorded = inputs_recorded_predicate("db"),
+        gates = gates_predicate("db"),
+        referrer_needs_references = condition_as_case(&format!(
+            "{} AND referrer.missing_runtime_deps > 0",
+            open_predicate("referrer")
+        )),
         runtime_needed =
             gradient_db::graph::store_path_references::select_runtime_needed_derivations(
                 "referrer.derivation"
             ),
-        stuck = format!(
-            "db.status = {created} AND db.wanted AND {db_open} AND NOT {gates}",
-            created = BuildStatus::Created as i32,
-            db_open = open_predicate("db"),
-            gates = gates_predicate("db"),
-        ),
     )
 }
 
@@ -2128,5 +2133,104 @@ pub(crate) mod tests {
             (2, 1),
             "after pass 4 spent: an INFO line again"
         );
+    }
+
+    const WAITING_BUILDS: i64 = 500;
+
+    async fn database_with_waiting_builds_and_old_statistics(
+        evaluation: EvaluationId,
+    ) -> gradient_fixtures::database::TestDatabase {
+        let mut shape = gradient_fixtures::shape::shape()
+            .evaluation(evaluation)
+            .evaluation(EvaluationId::now_v7());
+        for number in 0..3 * WAITING_BUILDS {
+            shape = shape
+                .derivation(&format!("{number:032}-package.drv"))
+                .inputs_recorded()
+                .build_status(BuildStatus::Completed)
+                .output(&format!("{number:032}"))
+                .job();
+        }
+        let db = shape.into_database().await;
+        db.execute(&format!(
+            "INSERT INTO store_path_reference (referrer, referenced) \
+             SELECT hash, lead(hash, 1, repeat('9', 32)) OVER (ORDER BY hash) \
+             FROM derivation_output; \
+             INSERT INTO derivation_input_source (derivation, hash, store_path, created_at) \
+             SELECT id, repeat('8', 32), 'source', now() FROM derivation; \
+             UPDATE derivation_build SET status = {created}, wanted = true, fetchable = false, \
+                 cache_available = false, blocking_deps = 1 \
+             WHERE derivation IN (SELECT id FROM derivation ORDER BY hash DESC LIMIT 3); \
+             ALTER TABLE derivation_build SET (autovacuum_enabled = false); \
+             ALTER TABLE build_job SET (autovacuum_enabled = false); \
+             ANALYZE; \
+             UPDATE build_job SET evaluation = '{evaluation}' \
+             WHERE derivation IN (SELECT id FROM derivation ORDER BY hash LIMIT {WAITING_BUILDS}); \
+             UPDATE derivation_build SET status = {created}, wanted = true, fetchable = false, \
+                 cache_available = false, blocking_deps = 1 \
+             WHERE derivation IN (SELECT id FROM derivation ORDER BY hash LIMIT {WAITING_BUILDS})",
+            created = BuildStatus::Created as i32,
+        ))
+        .await;
+        db
+    }
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the measurement reads Postgres statistics views that no entity covers"
+    )]
+    async fn count_of_rows_read(txn: &sea_orm::DatabaseTransaction) -> i64 {
+        txn.query_one_raw(sea_orm::Statement::from_string(
+            sea_orm::DbBackend::Postgres,
+            "SELECT sum(coalesce(idx_tup_fetch, 0) + coalesce(seq_tup_read, 0))::bigint AS n \
+             FROM pg_stat_xact_user_tables",
+        ))
+        .await
+        .unwrap()
+        .unwrap()
+        .try_get("", "n")
+        .unwrap()
+    }
+
+    async fn rows_and_count_of_rows_read(
+        txn: &sea_orm::DatabaseTransaction,
+        statement: sea_orm::Statement,
+    ) -> (Vec<sea_orm::QueryResult>, i64) {
+        let before = count_of_rows_read(txn).await;
+        let rows = txn.query_all_raw(statement).await.unwrap();
+        (rows, count_of_rows_read(txn).await - before)
+    }
+
+    #[tokio::test]
+    async fn check_for_unrecorded_inputs_with_old_statistics_reads_rows_linearly_in_waiting_builds()
+    {
+        let evaluation = EvaluationId::now_v7();
+        let db = database_with_waiting_builds_and_old_statistics(evaluation).await;
+        db.execute(
+            "UPDATE derivation SET inputs_recorded = false \
+             WHERE id IN (SELECT id FROM derivation ORDER BY hash LIMIT 200); \
+             UPDATE derivation_build SET fetchable = true \
+             WHERE derivation IN (SELECT id FROM derivation WHERE NOT inputs_recorded)",
+        )
+        .await;
+        let txn = db.connection().begin().await.unwrap();
+        let check = async || {
+            let statement = EVAL_BLOCKED_ON_UNRECORDED_INPUTS
+                .bind([Value::Uuid(Some(evaluation.into_inner()))]);
+            let (rows, read) = rows_and_count_of_rows_read(&txn, statement).await;
+            (rows[0].try_get::<bool>("", "blocked").unwrap(), read)
+        };
+
+        let (blocked_while_available_upstream, read) = check().await;
+        txn.execute_unprepared("UPDATE derivation_build SET fetchable = false")
+            .await
+            .unwrap();
+        let (blocked_while_unavailable, _) = check().await;
+        txn.commit().await.unwrap();
+        db.finish().await;
+
+        assert!(!blocked_while_available_upstream);
+        assert!(blocked_while_unavailable);
+        assert!(read <= 20 * WAITING_BUILDS, "{read}");
     }
 }
