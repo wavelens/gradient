@@ -66,4 +66,5 @@ gradient-wire = { workspace = true, features = ["testing"] }
 harmonia-file-nar = { workspace = true, features = ["test"] }
 hyper-util    = { workspace = true }
 tokio         = { workspace = true, features = ["macros", "rt", "test-util"] }
+tracing-subscriber = { workspace = true }
 wiremock      = { workspace = true }

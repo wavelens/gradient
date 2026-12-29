@@ -16,6 +16,7 @@ use crate::nar_reader::nar_reader_from_stream;
 use crate::nix_store::{
     GcRootSymlinkDirectory, HostNixStore, NarObjectLocation, NixDaemonStore, store_path_nar_reader,
 };
+use crate::slow_disk::warn_when_saving_is_slow;
 use crate::timed::{OpGuard, TimedStore, watch_stream};
 use anyhow::{Context, Result};
 use bytes::{Bytes, BytesMut};
@@ -868,6 +869,14 @@ impl NarStore {
     }
 
     async fn adopt_into(&self, object: Path, staged: &std::path::Path) -> Result<()> {
+        let moved = self.move_staged_file(object, staged);
+        match self.object_or_host.local_base() {
+            Some(_) => warn_when_saving_is_slow(moved).await,
+            None => moved.await,
+        }
+    }
+
+    async fn move_staged_file(&self, object: Path, staged: &std::path::Path) -> Result<()> {
         if let Some(base) = self.object_or_host.local_base() {
             let dest = base.join(object.as_ref());
             if let Some(parent) = dest.parent() {
@@ -903,6 +912,14 @@ impl NarStore {
             .into_iter()
             .map(|(key, data)| (base.join(self.object_path(&key).as_ref()), data))
             .collect();
+        warn_when_saving_is_slow(self.write_files_and_sync(base, destinations)).await
+    }
+
+    async fn write_files_and_sync(
+        &self,
+        base: &std::path::Path,
+        destinations: Vec<(PathBuf, Bytes)>,
+    ) -> Result<()> {
         let temporary_upload_dir = base.join(format!("{}{TEMPORARY_NAR_UPLOADS}", self.prefix));
         tokio::fs::create_dir_all(&temporary_upload_dir)
             .await

@@ -8,6 +8,7 @@ use std::io::SeekFrom;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
+use crate::slow_disk::warn_when_saving_is_slow;
 use anyhow::{Context, Result, bail};
 use bytes::{Bytes, BytesMut};
 use tokio::io::{AsyncSeekExt, AsyncWriteExt};
@@ -75,8 +76,7 @@ impl PartialWriter {
 
     pub async fn finish(mut self) -> Result<StagedFile> {
         self.file.flush().await.context("flush partial")?;
-        self.file
-            .sync_data()
+        warn_when_saving_is_slow(self.file.sync_data())
             .await
             .context("Sync partial data to disk")?;
         self.finish_without_fsync().await
