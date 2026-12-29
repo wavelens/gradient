@@ -388,19 +388,27 @@ pub fn open_closure_below_seed_cte_until(
     stop_at: &str,
 ) -> String {
     let seed_name = format!("{name}_seed");
-    let mut first_step = closure_step(
-        &seed_name,
-        None,
-        stop_at,
-        &builder_predicate("dep", "w"),
-        None,
+    let mut first_step = format!(
+        "SELECT c.evaluation, s.derivation, s.builder FROM listed_open_needs c, \
+         LATERAL (SELECT dep.derivation, ({builder}) AS builder FROM derivation_build dep \
+                  JOIN derivation w ON w.id = dep.derivation \
+                  WHERE dep.derivation = c.derivation AND {open} AND NOT ({stop_at}) OFFSET 0) s",
+        builder = builder_predicate("dep", "w"),
+        open = open_predicate("dep"),
     );
     if let Some(unnamed_start) = unnamed_start_select {
         first_step = format!("{first_step} UNION {unnamed_start}");
     }
     format!(
-        "WITH RECURSIVE {seed_name}(evaluation, derivation, builder) AS ({seed_select}), {}",
-        open_closure_cte_body_until(name, &first_step, None, stop_at)
+        "WITH RECURSIVE {seed_name}(evaluation, derivation, builder) AS MATERIALIZED ({seed_select}), \
+         listed_open_needs(evaluation, derivation) AS MATERIALIZED (\
+           SELECT DISTINCT c.evaluation, s.next FROM {seed_name} c, \
+           LATERAL (SELECT e.dependency AS next FROM derivation_dependency e \
+                    WHERE c.builder AND e.derivation = c.derivation \
+                    UNION ALL SELECT rt.dependency FROM ({runtime}) rt OFFSET 0) s), \
+         {walk}",
+        runtime = select_runtime_needed_derivations("c.derivation"),
+        walk = open_closure_cte_body_until(name, &first_step, None, stop_at),
     )
 }
 

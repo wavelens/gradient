@@ -159,8 +159,7 @@ static INSERT_BUILD_JOBS_BELOW_LIVE_NAMED_PARENTS_IGNORING_WANTED_SQL: LazyLock<
 fn active_open_build_jobs_sql() -> String {
     named_open(&format!(
         "bj.derivation = ANY($1::uuid[]) AND db.wanted \
-         AND EXISTS (SELECT 1 FROM evaluation ev \
-         WHERE ev.id = bj.evaluation AND ev.status IN ({live}))",
+         AND bj.evaluation = ANY(ARRAY(SELECT ev.id FROM evaluation ev WHERE ev.status IN ({live})))",
         live = crate::sql::status::eval_in(&EvaluationStatus::ACTIVE),
     ))
 }
@@ -947,6 +946,14 @@ mod tests {
                     read <= (6 * row_count) as f64,
                     "{} read {read} {table} rows, expected about {row_count}: {plan}",
                     query.name
+                );
+            }
+            if query.name == ADOPT_BELOW_NAMED_ONLY_QUERY.name {
+                let read = table_rows_read(&plan[0]["Plan"], "derivation_build");
+                assert!(
+                    read <= 2.5 * build_job_count as f64,
+                    "The query read {read} builds for {build_job_count} build jobs that share one \
+                     dependency in {plan}"
                 );
             }
         }
