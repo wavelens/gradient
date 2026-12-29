@@ -241,7 +241,7 @@ impl EvalPool {
         loop {
             let mut worker = self
                 .workers
-                .acquire_with_retries(&self.thunks, None)
+                .acquire_with_retries(&self.thunks, Some((eval_target, None)))
                 .await?;
             match worker
                 .plan(eval_target.clone(), wildcards.clone(), dependencies)
@@ -450,7 +450,10 @@ impl EvalPool {
         loop {
             let worker = self
                 .workers
-                .acquire_with_retries(&self.thunks, Some((inputs.eval_target, call.pattern())))
+                .acquire_with_retries(
+                    &self.thunks,
+                    Some((inputs.eval_target, Some(call.pattern()))),
+                )
                 .await?;
             let failure = match self.list_once(worker, inputs, call.clone()).await {
                 Ok((listing, stats)) => {
@@ -648,8 +651,8 @@ mod tests {
     use super::*;
     use crate::ipc::{EvalResponse, placeholder_repo_eval_target};
     use crate::pool::workers::tests::{
-        crashing_worker, eval_pool, replying_worker, replying_worker_sequence,
-        replying_worker_times, silent_worker,
+        crashing_worker, eval_pool, fake_worker, replying_worker, replying_worker_sequence,
+        replying_worker_times, silent_worker, sort_evaluator,
     };
 
     fn pool(workers: usize) -> Arc<EvalPool> {
@@ -686,6 +689,33 @@ mod tests {
             pattern: "legacyPackages.x86_64-linux.python3Packages.*".into(),
             only: Some(vec!["numpy".into()]),
         }
+    }
+
+    #[tokio::test]
+    async fn a_plan_takes_the_idle_evaluator_with_its_flake_loaded() {
+        let pool = pool(2);
+        let target = placeholder_repo_eval_target();
+        let planned = |shards| EvalResponse::PlanOk {
+            shards,
+            errors: vec![],
+        };
+        let mut own = sort_evaluator(&planned(vec![python_set()]), "plan-own-flake");
+        own.record_loaded_patterns(&target, []);
+        let other = fake_worker();
+        while own.rss_bytes() <= other.rss_bytes() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        pool.workers.push_for_test(other);
+        pool.workers.push_for_test(own);
+
+        let dependencies = RefuseDependencies("the test");
+        let plan = pool.plan(&target, vec![], &dependencies);
+        let (shards, _) = tokio::time::timeout(Duration::from_secs(5), plan)
+            .await
+            .expect("the evaluator with the flake answers")
+            .expect("plan");
+
+        assert_eq!(shards, vec![python_set()]);
     }
 
     #[tokio::test]

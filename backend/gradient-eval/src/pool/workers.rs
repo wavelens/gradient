@@ -142,7 +142,7 @@ impl EvalWorkerPool {
     pub(super) async fn acquire_with_retries(
         &self,
         thunks: &Arc<LiveThunks>,
-        pattern: Option<(&FlakeEvalTarget, &str)>,
+        pattern: Option<(&FlakeEvalTarget, Option<&str>)>,
     ) -> Result<PooledEvalWorker> {
         let mut acquired = self.acquire(thunks, pattern).await;
         for pause in START_RETRY_PAUSES {
@@ -164,7 +164,7 @@ impl EvalWorkerPool {
     async fn acquire(
         &self,
         thunks: &Arc<LiveThunks>,
-        pattern: Option<(&FlakeEvalTarget, &str)>,
+        pattern: Option<(&FlakeEvalTarget, Option<&str>)>,
     ) -> Result<PooledEvalWorker> {
         let permit = Arc::clone(&self.semaphore)
             .acquire_owned()
@@ -326,14 +326,14 @@ impl EvalWorkerPool {
 
 fn pick_loaded_idle_evaluator_by_memory(
     idle: &[EvalWorker],
-    pattern: Option<(&FlakeEvalTarget, &str)>,
+    pattern: Option<(&FlakeEvalTarget, Option<&str>)>,
 ) -> Option<usize> {
     idle.iter()
         .enumerate()
         .min_by_key(|(_, worker)| {
             let loaded_patterns = pattern.and_then(|(eval_target, pattern)| {
                 let patterns = worker.loaded_wildcard_patterns(eval_target)?;
-                Some(patterns.contains(pattern))
+                Some(pattern.is_some_and(|pattern| patterns.contains(pattern)))
             });
             (Reverse(loaded_patterns), worker.rss_bytes())
         })
@@ -533,7 +533,7 @@ pub(super) mod tests {
     use std::path::PathBuf;
     use tokio::process::Command;
 
-    fn fake_worker() -> EvalWorker {
+    pub(in crate::pool) fn fake_worker() -> EvalWorker {
         EvalWorker::from_command(Command::new("cat")).expect("spawn cat")
     }
 
@@ -692,6 +692,14 @@ pub(super) mod tests {
         replying_worker_times(resp, tag, 1)
     }
 
+    pub(in crate::pool) fn sort_evaluator(resp: &EvalResponse, tag: &str) -> EvalWorker {
+        let path = response_file(std::slice::from_ref(resp), tag);
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c")
+            .arg(format!("cat '{}'; exec sort", path.display()));
+        EvalWorker::from_command(cmd).expect("spawn sh")
+    }
+
     pub(in crate::pool) fn replying_worker_times(
         resp: &EvalResponse,
         tag: &str,
@@ -749,7 +757,7 @@ pub(super) mod tests {
         for _ in 0..2 {
             for (at, pattern) in [(1, "b.*"), (0, "a.*")] {
                 let worker = pool
-                    .acquire(&Arc::default(), Some((&target, pattern)))
+                    .acquire(&Arc::default(), Some((&target, Some(pattern))))
                     .await;
                 assert_eq!(worker.expect("acquire").spawned_pid(), loaded_pids[at]);
             }
@@ -1120,7 +1128,10 @@ pub(super) mod tests {
         loaded.record_loaded_patterns(&target, ["b.*".to_owned()]);
         let loaded_pid = loaded.spawned_pid();
         pool.push_for_test(loaded);
-        let running_b = pool.acquire(&b, Some((&target, "b.*"))).await.unwrap();
+        let running_b = pool
+            .acquire(&b, Some((&target, Some("b.*"))))
+            .await
+            .unwrap();
         pool.push_for_test(fake_worker());
         let _running_a = pool.acquire(&a, None).await.unwrap();
         pool.set_allowed_by_memory(2);
@@ -1137,7 +1148,7 @@ pub(super) mod tests {
         let next_b = tokio::spawn({
             let (pool, target) = (Arc::clone(&pool), target.clone());
             async move {
-                let worker = pool.acquire(&b, Some((&target, "b.*"))).await?;
+                let worker = pool.acquire(&b, Some((&target, Some("b.*")))).await?;
                 anyhow::Ok(worker.spawned_pid())
             }
         });
@@ -1175,7 +1186,7 @@ pub(super) mod tests {
         pool.push_for_test(own);
 
         let worker = pool
-            .acquire(&Arc::default(), Some((&target, "b.*")))
+            .acquire(&Arc::default(), Some((&target, Some("b.*"))))
             .await
             .expect("acquire");
 
