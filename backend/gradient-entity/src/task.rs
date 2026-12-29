@@ -43,6 +43,7 @@ pub struct Model {
     pub only_evaluate: bool,
     pub restrict_evaluation_fetches: bool,
     pub extra_allowed_uri_prefixes: Vec<String>,
+    pub may_skip_attributes: Vec<String>,
     pub last_fetch_at: Option<NaiveDateTime>,
     pub last_fetch_ok_at: Option<NaiveDateTime>,
     #[sea_orm(column_type = "Text", nullable)]

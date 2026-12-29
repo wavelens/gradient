@@ -313,6 +313,12 @@
                             (click)="openPkgMenu($event, ep, sel.id, pkgMenu)"
                             aria-label="Package actions"><gr-icon name="more_vert" /></button>
                   </div>
+                } @else if (row.kind === 'skipped') {
+                  <div class="entry-row pkg" data-phase="aborted" [style.animation-delay.ms]="($index % staggeredRows) * 18">
+                    <gr-status-icon class="phase-swatch" [phase]="'aborted'" size="sm" />
+                    <span class="pkg-name entry-name" [title]="row.attribute">{{ row.label }}</span>
+                    <span class="pkg-skipped">Skipped</span>
+                  </div>
                 } @else {
                   <div class="entry-row pkg" data-phase="failure" [style.animation-delay.ms]="($index % staggeredRows) * 18">
                     <a class="entry-link" [routerLink]="links.evaluationLog(projectName, sel.id, { messages: true })"
@@ -327,7 +333,7 @@
           } @empty {
             <div class="pkg-label"><h3>{{ selectedFetchRows().length && !searchTerm() ? 'Sources' : 'Packages' }}</h3></div>
           }
-          @if (entryPoints().length > 0 || matchingFailedAttributes().length > 0) {
+          @if (entryPoints().length > 0 || matchingFailedAttributes().length > 0 || matchingSkippedAttributes().length > 0) {
             @if (moreEntryPointsError(); as moreError) {
               <gr-load-state flat [error]="moreError" errorTitle="Failed to load builds" (retry)="loadMoreEntryPoints()" />
             } @else if (entryPoints().length < entryPointsTotal()) {

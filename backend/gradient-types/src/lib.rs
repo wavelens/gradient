@@ -25,6 +25,7 @@ pub mod ids;
 pub mod input;
 pub mod log_api;
 pub mod nix_channel;
+pub mod path_tracking;
 pub mod permissions;
 pub use gradient_api_types::Paginated;
 pub use gradient_secret as secret;

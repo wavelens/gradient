@@ -12,6 +12,7 @@ export type DocLink =
   | 'concepts/caches/#upstream-types'
   | 'concepts/caches/#pull-through'
   | 'concepts/caches/#sharing'
+  | 'concepts/evaluations-and-builds/#skipped-attributes'
   | 'concepts/projects-and-tasks/#project'
   | 'concepts/projects-and-tasks/#task'
   | 'concepts/projects-and-tasks/#concurrency'

@@ -64,6 +64,11 @@ pub(super) fn validate(lookup: &EntityLookup, errors: &mut ErrorCollector) {
             task.wildcard.join(",").parse::<Wildcard>().map(drop),
         );
 
+        errors.record_input_error_at_field(
+            format!("tasks.{}.may_skip_attributes", task.name),
+            Wildcard::parse_optional_patterns(&task.may_skip_attributes).map(drop),
+        );
+
         if task.keep_evaluations < 1 {
             errors.push(
                 format!("tasks.{}.keep_evaluations", task.name),

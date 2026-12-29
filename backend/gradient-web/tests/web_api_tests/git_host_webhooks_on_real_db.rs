@@ -11,6 +11,7 @@
 
 use axum_test::{TestResponse, TestServer};
 use gradient_ci::actions::encrypt_secret_with_file;
+use gradient_db::attribute_build_learning::{repository_key_with_flake_dir, save_target_learning};
 use gradient_entity::{
     commit, evaluation, git_host_connection, project_git_repository, task, task_trigger,
 };
@@ -26,7 +27,7 @@ use gradient_test_support::state::TestState;
 use gradient_test_support::web::bearer;
 use gradient_types::ids::*;
 use gradient_types::triggers::{ChangedFilePathFilter, TriggerConfig, TriggerType};
-use gradient_types::{GitHostType, branch_key};
+use gradient_types::{GitHostType, MAttributeBuildLearning, MAttributePathResult, branch_key};
 use hmac::{Hmac, KeyInit, Mac};
 use sea_orm::sea_query::Expr;
 use sea_orm::{ConnectionTrait, EntityTrait};
@@ -2613,4 +2614,151 @@ async fn an_installation_event_for_a_declared_installation_links_no_task_and_kee
     let task = db.find::<task::Entity>(task_id()).await.unwrap();
     assert_eq!(task.git_host_connection, None);
     db.finish().await;
+}
+
+#[tokio::test]
+async fn a_pull_request_skips_only_attributes_that_its_changed_files_often_left_working() {
+    let secret = "webhook-secret-plaintext";
+    let served = tempfile::tempdir().unwrap();
+    let head =
+        create_forked_repository_with_base_commit_and_fork_commit_and_return_fork_head_commit_hash(
+            served.path(),
+            "src/main.rs",
+            "docs/guide.md",
+        );
+    let (_daemon, daemon_url) =
+        start_git_daemon_on_free_loopback_port_serving_base_directory(served.path());
+    let url = format!("{daemon_url}/test-org/repo");
+    let s =
+        create_test_database_with_user_project_task_gitea_webhook_secret_push_trigger_and_http_server(
+            secret,
+            "http://127.0.0.1",
+            &url,
+            ChangedFilePathFilter::default(),
+            Some(project_id()),
+        )
+        .await;
+    let conn = s.db.connection();
+    let trigger = TriggerConfig::ReporterPullRequest {
+        branches: vec![],
+        actions: vec![],
+        require_approval: false,
+        path_filter: ChangedFilePathFilter::default(),
+    };
+    gradient_db::triggers::insert(
+        &conn,
+        task_trigger::Model {
+            id: TaskTriggerId::now_v7(),
+            task: task_id(),
+            trigger_type: trigger.trigger_type(),
+            config: trigger.to_db_json(),
+            active: true,
+            created_at: test_date(),
+            updated_at: test_date(),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    s.db.execute("UPDATE task SET wildcard = '*.*.*', may_skip_attributes = '{checks.*.*}'")
+        .await;
+    let now = gradient_types::now();
+    for (attribute, successes, counted_at) in [
+        ("checks.x86_64-linux.enough-builds", 30, now),
+        ("checks.x86_64-linux.failing", 30, now),
+        ("checks.x86_64-linux.too-few-builds", 29, now),
+        (
+            "checks.x86_64-linux.outdated",
+            30,
+            now - chrono::Duration::days(15),
+        ),
+        ("packages.x86_64-linux.not-listed", 30, now),
+    ] {
+        let learning = MAttributeBuildLearning {
+            id: AttributeBuildLearningId::now_v7(),
+            project: project_id(),
+            repository: repository_key_with_flake_dir(&url).unwrap(),
+            branch: branch_key::branch("main"),
+            attribute: attribute.into(),
+            created_at: test_date(),
+            gradient_last_counted_at: Some(counted_at),
+            latest_is_failure: attribute.ends_with("failing"),
+            ..Default::default()
+        };
+        let docs = MAttributePathResult {
+            attribute_build_learning: learning.id,
+            path: "docs".into(),
+            successful_changes_since_failure: successes,
+            ..Default::default()
+        };
+        assert!(
+            save_target_learning(&conn, &learning, false, |_| Some((
+                learning.clone(),
+                vec![docs]
+            )))
+            .await
+            .unwrap()
+        );
+    }
+    let body = json!({
+        "action": "opened",
+        "number": 7,
+        "pull_request": {
+            "number": 7,
+            "user": { "login": "contributor" },
+            "head": {
+                "sha": head,
+                "ref": "feature",
+                "repo": {
+                    "full_name": "external/repo",
+                    "clone_url": format!("{daemon_url}/external/repo"),
+                },
+            },
+            "base": { "sha": "0".repeat(40), "ref": "main" },
+        },
+        "repository": { "full_name": "test-org/repo", "clone_url": url },
+        "sender": { "login": "contributor" },
+    })
+    .to_string();
+
+    let res = post_signed_gitea_webhook_with_event_name(
+        &s.server,
+        &format!("/api/v1/hooks/{}", s.connection.id),
+        "pull_request",
+        secret,
+        body.as_bytes(),
+    )
+    .await;
+
+    res.assert_status_ok();
+    let evaluations = s.db.rows::<evaluation::Entity>().await;
+    assert_eq!(evaluations.len(), 1, "{}", res.text());
+    assert_eq!(
+        evaluations[0].skipped_attributes,
+        ["checks.x86_64-linux.enough-builds"]
+    );
+    assert_eq!(evaluations[0].pr_base_branch_name.as_deref(), Some("main"));
+    assert_eq!(evaluations[0].wildcard, "*.*.*");
+
+    s.db.execute("UPDATE task SET last_evaluation = NULL").await;
+    s.db.execute("DELETE FROM evaluation").await;
+    s.db.execute(&format!(
+        "INSERT INTO task_flake_input_override (id, task, input_name, url, created_at, updated_at) \
+         VALUES (gen_random_uuid(), '{}', 'nixpkgs', 'github:NixOS/nixpkgs/master', now(), now())",
+        task_id()
+    ))
+    .await;
+    post_signed_gitea_webhook_with_event_name(
+        &s.server,
+        &format!("/api/v1/hooks/{}", s.connection.id),
+        "pull_request",
+        secret,
+        body.as_bytes(),
+    )
+    .await
+    .assert_status_ok();
+    let evaluations = s.db.rows::<evaluation::Entity>().await;
+    assert_eq!(evaluations.len(), 1);
+    assert!(evaluations[0].skipped_attributes.is_empty());
+    s.db.finish().await;
 }

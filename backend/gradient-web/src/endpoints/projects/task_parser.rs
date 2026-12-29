@@ -40,6 +40,8 @@ struct TaskConfig {
     concurrency: ConcurrencyPolicy,
     #[serde(default)]
     only_evaluate: bool,
+    #[serde(default)]
+    may_skip_attributes: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -51,6 +53,7 @@ pub(crate) struct CheckedTaskDefinition {
     pub triggers: Option<Vec<TriggerConfig>>,
     pub concurrency: ConcurrencyPolicy,
     pub only_evaluate: bool,
+    pub may_skip_attributes: Vec<String>,
 }
 
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
@@ -158,6 +161,8 @@ fn check_task_table(
         .parse::<Wildcard>()
         .map_err(|e| invalid(e.to_string()))?
         .to_string();
+    let may_skip_attributes = Wildcard::parse_optional_patterns(&table.may_skip_attributes)
+        .map_err(|e| invalid(e.to_string()))?;
     let triggers = table
         .triggers
         .map(|tables| {
@@ -182,6 +187,7 @@ fn check_task_table(
         triggers,
         concurrency: table.concurrency,
         only_evaluate: table.only_evaluate,
+        may_skip_attributes,
     })
 }
 
@@ -236,6 +242,7 @@ mod tests {
             description = " Builds everything "
             wildcard = ["packages.x86_64-linux.*", "checks.x86_64-linux.*"]
             concurrency = "hard_abort"
+            may_skip_attributes = ["checks.x86_64-linux.vm-*"]
             [[tasks.main.triggers]]
             type = "reporter_push"
             branches = ["main"]
@@ -259,6 +266,8 @@ mod tests {
             "packages.x86_64-linux.*,checks.x86_64-linux.*"
         );
         assert_eq!(tasks[0].concurrency, ConcurrencyPolicy::HardAbort);
+        assert_eq!(tasks[0].may_skip_attributes, ["checks.x86_64-linux.vm-*"]);
+        assert!(tasks[1].may_skip_attributes.is_empty());
         let triggers = tasks[0].triggers.as_ref().unwrap();
         assert!(
             matches!(&triggers[0], TriggerConfig::ReporterPush { branches, .. } if branches == &["main"])

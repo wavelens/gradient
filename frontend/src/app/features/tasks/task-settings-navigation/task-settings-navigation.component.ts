@@ -35,6 +35,7 @@ export class TaskSettingsNavigationComponent {
       { label: 'Triggers', icon: 'schedule', link: links.taskPage(project, task, 'triggers') },
       { label: 'Actions', icon: 'bolt', link: links.taskPage(project, task, 'actions') },
       { label: 'Flake inputs', icon: 'share', link: links.taskPage(project, task, 'flake-inputs') },
+      { label: 'Skip Rules', icon: 'rule', link: links.taskPage(project, task, 'attribute-rules') },
       ...(canOpenProjectSettings(resolvedTask)
         ? [{ label: 'Project Settings', icon: 'apartment', link: links.projectPage(project, 'settings'), showSeparatorLineBeforeLink: true }]
         : []),

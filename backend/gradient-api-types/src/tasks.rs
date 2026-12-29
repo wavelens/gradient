@@ -200,6 +200,8 @@ pub struct MakeTaskRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extra_allowed_uri_prefixes: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub may_skip_attributes: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub triggers: Option<Vec<TriggerConfig>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub git_host_connection: Option<GitHostConnectionId>,
@@ -250,6 +252,8 @@ pub struct PatchTaskRequest {
     pub restrict_evaluation_fetches: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub extra_allowed_uri_prefixes: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub may_skip_attributes: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<TaskKind>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -330,6 +334,9 @@ pub struct TaskResponse {
     pub only_evaluate: bool,
     pub restrict_evaluation_fetches: bool,
     pub extra_allowed_uri_prefixes: Vec<String>,
+    #[serde(default)]
+    #[schema(required = true)]
+    pub may_skip_attributes: Vec<String>,
     pub repository_fetch: Option<RepositoryFetchStatus>,
     pub branches: Vec<Option<String>>,
     pub next_polling_trigger_check_at: Option<chrono::NaiveDateTime>,
@@ -387,6 +394,9 @@ pub struct PaginatedEntryPoints {
     pub entry_points: Vec<EntryPointSummary>,
     pub total: u64,
     pub failed_attributes: Vec<FailedAttributeSummary>,
+    #[serde(default)]
+    #[schema(required = true)]
+    pub skipped_attributes: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug, utoipa::ToSchema)]

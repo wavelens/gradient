@@ -8,6 +8,7 @@ pub mod access;
 pub mod actions;
 pub mod advisory_locks;
 pub mod api_keys;
+pub mod attribute_build_learning;
 pub mod audit_log;
 pub mod build_jobs;
 pub mod build_log_chunks;

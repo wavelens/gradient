@@ -15,7 +15,7 @@ use sea_orm::ConnectionTrait;
 use std::time::Duration;
 use tracing::warn;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum PathFilterBaseCommit {
     NewestEvaluationOnBranch(String),
     TargetBranchTip(String),
@@ -39,18 +39,29 @@ pub async fn should_fire_trigger_for_path_filter<C: ConnectionTrait>(
     if path_filter_has_no_include_or_exclude_patterns(filter) {
         return true;
     }
+    changed_paths_with_timeout(db, sources, task, comparison, budget)
+        .await
+        .is_none_or(|paths| changed_paths_match_trigger_path_filter(filter, &paths))
+}
+
+pub(crate) async fn changed_paths_with_timeout<C: ConnectionTrait>(
+    db: &C,
+    sources: &DbContext,
+    task: &MTask,
+    comparison: PathFilterCommitComparison<'_>,
+    budget: Duration,
+) -> Option<Vec<String>> {
     let changed = changed_paths_between_base_and_head(db, sources, task, comparison);
     match tokio::time::timeout(budget, changed).await {
-        Ok(Ok(Some(paths))) => changed_paths_match_trigger_path_filter(filter, &paths),
-        Ok(Ok(None)) => true,
+        Ok(Ok(paths)) => paths,
         Ok(Err(error)) => {
             let error = remove_user_name_and_password_from_urls_in_error_text(&error.to_string());
-            warn!(%error, task_id = %task.id, "Failed to get the changed file list for the trigger path filter. Trigger fires anyway.");
-            true
+            warn!(%error, task_id = %task.id, "Failed to get the list of changed files.");
+            None
         }
         Err(_) => {
-            warn!(task_id = %task.id, budget_secs = budget.as_secs(), "Listing changed files for path filter of trigger timed out. Run trigger anyway.");
-            true
+            warn!(task_id = %task.id, budget_secs = budget.as_secs(), "Listing the changed files took too long.");
+            None
         }
     }
 }

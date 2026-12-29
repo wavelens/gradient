@@ -5,7 +5,19 @@
  */
 
 use gradient_types::*;
-use sea_orm::{ConnectionTrait, DbErr, EntityTrait, IntoActiveModel};
+use sea_orm::{ColumnTrait, ConnectionTrait, DbErr, EntityTrait, IntoActiveModel, QueryFilter};
+
+pub async fn has_url_override<C: ConnectionTrait>(
+    db: &C,
+    evaluation: EvaluationId,
+) -> Result<bool, DbErr> {
+    Ok(EEvaluationFlakeInputOverride::find()
+        .filter(CEvaluationFlakeInputOverride::Evaluation.eq(evaluation))
+        .filter(CEvaluationFlakeInputOverride::Url.is_not_null())
+        .one(db)
+        .await?
+        .is_some())
+}
 
 pub async fn insert_many<C: ConnectionTrait>(
     db: &C,

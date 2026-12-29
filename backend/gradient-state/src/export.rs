@@ -727,6 +727,7 @@ fn export_task(
         only_evaluate: task.only_evaluate,
         restrict_evaluation_fetches: task.restrict_evaluation_fetches,
         extra_allowed_uri_prefixes: task.extra_allowed_uri_prefixes.clone(),
+        may_skip_attributes: task.may_skip_attributes.clone(),
         flake_input_overrides: HashMap::new(),
         actions: Vec::new(),
         git_host_connection: None,
@@ -1220,6 +1221,19 @@ mod tests {
             exported["wildcard"],
             serde_json::json!(["packages.**", "!packages.x86_64-linux.broken"])
         );
+    }
+
+    #[test]
+    fn may_skip_attributes_of_a_task_survive_an_export_round_trip() {
+        let task = gradient_entity::task::Model {
+            may_skip_attributes: vec!["checks.x86_64-linux.vm-*".into()],
+            ..Default::default()
+        };
+
+        let exported = export_task(&task, &HashMap::new(), &HashMap::new());
+        let reread: StateTask =
+            serde_json::from_value(serde_json::to_value(&exported).unwrap()).unwrap();
+        assert_eq!(reread.may_skip_attributes, task.may_skip_attributes);
     }
 
     #[test]

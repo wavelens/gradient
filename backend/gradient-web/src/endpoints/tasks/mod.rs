@@ -5,6 +5,7 @@
  */
 
 pub mod actions;
+pub mod attribute_rules;
 pub mod channel;
 pub mod deployable_output;
 pub mod evaluations;
@@ -165,6 +166,7 @@ pub fn build_task_response_from_task_row_latest_evaluation_recent_evaluation_bar
         only_evaluate: task.only_evaluate,
         restrict_evaluation_fetches: task.restrict_evaluation_fetches,
         extra_allowed_uri_prefixes: task.extra_allowed_uri_prefixes,
+        may_skip_attributes: task.may_skip_attributes,
         repository_fetch,
         branches,
         next_polling_trigger_check_at,

@@ -146,6 +146,13 @@ impl StartedBy {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PullRequestContext {
+    pub is_from_fork: bool,
+    pub base_branch_name: Option<String>,
+    pub skipped_attributes: Vec<String>,
+}
+
 #[allow(
     clippy::too_many_arguments,
     reason = "arg-heavy; refactor tracked in #503"
@@ -167,7 +174,7 @@ pub async fn trigger_evaluation<C: ConnectionTrait>(
     walk_mode: WalkMode,
     commit_was_branch_head: bool,
     code_trust: &EvaluationCodeTrust,
-    is_from_fork_pull_request: bool,
+    pull_request: PullRequestContext,
 ) -> Result<MEvaluation, TriggerError> {
     if !concurrent {
         ensure_no_active_evaluation(db, task.id, &branch).await?;
@@ -215,7 +222,10 @@ pub async fn trigger_evaluation<C: ConnectionTrait>(
         waiting_reason: waiting_reason.map(|reason| reason.to_json()),
         allows_project_credentials_and_privileged_actions: code_trust
             .allows_project_credentials_and_privileged_actions(),
-        is_from_fork_pull_request,
+        is_from_fork_pull_request: pull_request.is_from_fork,
+        pr_base_branch_name: pull_request.base_branch_name,
+        skipped_attributes: pull_request.skipped_attributes,
+        original_created_at: Some(now),
         previous,
         created_at: now,
         updated_at: now,

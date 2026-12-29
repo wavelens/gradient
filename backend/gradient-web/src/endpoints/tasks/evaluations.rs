@@ -517,7 +517,7 @@ async fn evaluate_commit(
         walk_mode,
         false,
         &gradient_ci::EvaluationCodeTrust::CodeWithProjectCredentials,
-        false,
+        gradient_ci::PullRequestContext::default(),
     )
     .await
     .map_err(|e| match e {
@@ -885,6 +885,7 @@ pub async fn get_task_entry_points(
         entry_points,
         total,
         failed_attributes,
+        skipped_attributes: evaluation.skipped_attributes,
     }))
 }
 

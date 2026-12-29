@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-use super::super::{ApplyInput, EvaluationCodeTrust};
+use super::super::{ApplyInput, EvaluationCodeTrust, PullRequestContext};
 use gradient_entity::evaluation::{EvaluationStatus, WalkMode};
 use gradient_fixtures::rows::worker_registration;
 use gradient_types::ids::{CacheId, ProjectCacheId, UserId};
@@ -73,7 +73,7 @@ pub fn input(trig: TaskTriggerId, ttype: TriggerType, hash: Vec<u8>, manual: boo
         manual,
         honors_skip_marker: false,
         code_trust: EvaluationCodeTrust::CodeWithProjectCredentials,
-        is_from_fork_pull_request: false,
+        pull_request: PullRequestContext::default(),
         repository_override: None,
         wildcard_override: None,
         source_comment: None,

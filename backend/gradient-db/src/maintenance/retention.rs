@@ -26,6 +26,7 @@ use crate::sql::Query;
 
 const RETENTION_INTERVAL_SECS: u64 = 3600;
 const PRUNE_BATCH: i64 = 5000;
+const LEARNED_ROWS_MAX_AGE_DAYS: u32 = 90;
 
 crate::sql! {
     PRUNE_PHASE_EVENT = "DELETE FROM phase_event WHERE id IN \
@@ -124,6 +125,15 @@ crate::sql! {
              AND NOT EXISTS (SELECT 1 FROM worker_registration w WHERE w.worker_id = r.scope->>'worker') \
              AND NOT EXISTS (SELECT 1 FROM team_worker w WHERE w.worker_id = r.scope->>'worker') \
              AND NOT EXISTS (SELECT 1 FROM worker_connection w WHERE w.worker_id = r.scope->>'worker'))) \
+         LIMIT $2)",
+        params = [Now, Int(PRUNE_BATCH)],
+        tier = Sweep;
+
+    PRUNE_ATTRIBUTE_BUILD_LEARNING = "DELETE FROM attribute_build_learning WHERE id IN \
+        (SELECT l.id FROM attribute_build_learning l \
+         WHERE COALESCE(l.gradient_last_counted_at, l.created_at) < $1 \
+           AND NOT EXISTS (SELECT 1 FROM attribute_path_result p \
+                           WHERE p.attribute_build_learning = l.id AND p.rule <> 0) \
          LIMIT $2)",
         params = [Now, Int(PRUNE_BATCH)],
         tier = Sweep;
@@ -236,6 +246,10 @@ async fn run_retention(ctx: &DbContext, now: NaiveDateTime) {
         (ctx.config.server.retention_days, HISTORIES),
         (minute_days, MINUTE_ROLLUPS),
         (metrics.retention_rollup_days, ROLLUPS),
+        (
+            LEARNED_ROWS_MAX_AGE_DAYS,
+            &[&PRUNE_ATTRIBUTE_BUILD_LEARNING],
+        ),
     ];
 
     if let Err(e) = clear_expired_cli_device_authorization_tokens(&ctx.worker_db, now).await {
@@ -414,6 +428,64 @@ mod tests {
             .await
             .expect("the metric rows are read");
         assert_eq!(remaining, kept.split_off(1));
+        db.finish().await;
+    }
+
+    #[tokio::test]
+    async fn retention_keeps_recent_learned_results_and_attributes_with_user_rules() {
+        use crate::attribute_build_learning::{save_target_learning, set_path_rule};
+        use gradient_types::{
+            AttributeBuildLearningId, EAttributeBuildLearning, EvaluationId,
+            MAttributeBuildLearning, PathChangeRule,
+        };
+
+        let evaluation = EvaluationId::now_v7();
+        let db = gradient_fixtures::shape::shape()
+            .evaluation(evaluation)
+            .into_database()
+            .await;
+        let conn = db.connection();
+        let project = db.project_of(evaluation).await;
+        let now = gradient_types::now();
+        let cutoff = now - chrono::Duration::days(90);
+        let old = cutoff - chrono::Duration::days(1);
+        for (attribute, counted_at) in [
+            ("old", Some(old)),
+            ("never-counted", None),
+            ("old-with-rule", Some(old)),
+            ("recent", Some(now)),
+        ] {
+            let learning = MAttributeBuildLearning {
+                id: AttributeBuildLearningId::now_v7(),
+                project,
+                attribute: attribute.into(),
+                created_at: old,
+                gradient_last_counted_at: counted_at,
+                ..Default::default()
+            };
+            let id = learning.id;
+            save_target_learning(&conn, &learning, false, |_| {
+                Some((learning.clone(), Vec::new()))
+            })
+            .await
+            .unwrap();
+            if attribute == "old-with-rule" {
+                set_path_rule(&conn, id, "docs", PathChangeRule::IgnorePathChanges)
+                    .await
+                    .unwrap();
+            }
+        }
+
+        prune_all(&conn, &[&PRUNE_ATTRIBUTE_BUILD_LEARNING], cutoff).await;
+
+        let mut kept: Vec<String> = db
+            .rows::<EAttributeBuildLearning>()
+            .await
+            .into_iter()
+            .map(|learning| learning.attribute)
+            .collect();
+        kept.sort();
+        assert_eq!(kept, ["old-with-rule", "recent"]);
         db.finish().await;
     }
 

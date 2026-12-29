@@ -13507,6 +13507,96 @@ paths:
           $ref: '#/components/responses/Error'
       security:
       - bearerAuth: []
+  /api/v1/tasks/{project}/{task}/attribute-rules:
+    get:
+      tags:
+      - tasks
+      summary: List attribute rules
+      description: List the attributes a pull request for this task can skip for each target branch, plus the file paths and build results Gradient learned.
+      operationId: listTaskAttributeRules
+      parameters:
+      - name: project
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: task
+        in: path
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: Attribute rules
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - error
+                - message
+                properties:
+                  error:
+                    type: boolean
+                  message:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/AttributeRulesResponse'
+        default:
+          $ref: '#/components/responses/Error'
+      security:
+      - bearerAuth: []
+    put:
+      tags:
+      - tasks
+      summary: Set an attribute rule
+      description: |-
+        Set a rule for one file or directory on a single attribute.
+
+        Pull requests that change files under the path always build that attribute when the rule is `always_build_attribute_on_path_change`.
+
+        Changes under the path don't count as a reason to build that attribute when the rule is `ignore_path_changes`.
+
+        Use `decide_from_learned_results` to delete the manual rule.
+
+        Rules for deeper paths take precedence. The rules apply to every task in projects that use the same repository.
+      operationId: setTaskAttributeRule
+      parameters:
+      - name: project
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: task
+        in: path
+        required: true
+        schema:
+          type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SetAttributeRuleRequest'
+        required: true
+      responses:
+        '200':
+          description: Rule saved
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - error
+                - message
+                properties:
+                  error:
+                    type: boolean
+                  message:
+                    type: string
+        default:
+          $ref: '#/components/responses/Error'
+      security:
+      - bearerAuth: []
   /api/v1/tasks/{project}/{task}/badge:
     get:
       tags:
@@ -19825,6 +19915,43 @@ components:
           - 'null'
         created_at:
           type: string
+    AttributeBuildLearningId:
+      type: string
+      format: uuid
+    AttributeRulesResponse:
+      type: object
+      required:
+      - id
+      - attribute
+      - branch
+      - latest_is_failure
+      - skippable_target_failures
+      - retry_passed_count
+      - paths
+      properties:
+        id:
+          $ref: '#/components/schemas/AttributeBuildLearningId'
+        attribute:
+          type: string
+        branch:
+          type: string
+        latest_is_failure:
+          type: boolean
+        gradient_last_counted_at:
+          type:
+          - string
+          - 'null'
+          format: date-time-local
+        skippable_target_failures:
+          type: integer
+          format: int32
+        retry_passed_count:
+          type: integer
+          format: int32
+        paths:
+          type: array
+          items:
+            $ref: '#/components/schemas/PathRule'
     AuditLogEntry:
       type: object
       required:
@@ -25480,6 +25607,12 @@ components:
           - 'null'
           items:
             type: string
+        may_skip_attributes:
+          type:
+          - array
+          - 'null'
+          items:
+            type: string
         triggers:
           type:
           - array
@@ -26246,6 +26379,7 @@ components:
       - entry_points
       - total
       - failed_attributes
+      - skipped_attributes
       properties:
         entry_points:
           type: array
@@ -26259,6 +26393,10 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/FailedAttributeSummary'
+        skipped_attributes:
+          type: array
+          items:
+            type: string
     Paginated_AuditLogEntry:
       type: object
       required:
@@ -26793,6 +26931,12 @@ components:
           - 'null'
           items:
             type: string
+        may_skip_attributes:
+          type:
+          - array
+          - 'null'
+          items:
+            type: string
         kind:
           oneOf:
           - $ref: '#/components/schemas/TaskKind'
@@ -26937,6 +27081,48 @@ components:
           - boolean
           - 'null'
       additionalProperties: false
+    PathChangeRule:
+      type: string
+      enum:
+      - decide_from_learned_results
+      - always_build_attribute_on_path_change
+      - ignore_path_changes
+    PathRule:
+      type: object
+      required:
+      - path
+      - rule
+      - count_children_separately
+      - successful_changes_since_failure
+      - skip_build_now
+      - path_build_break_count
+      properties:
+        path:
+          type: string
+        rule:
+          $ref: '#/components/schemas/PathChangeRule'
+        count_children_separately:
+          type: boolean
+        successful_changes_since_failure:
+          type: integer
+          format: int32
+        successful_builds_before_skip:
+          type:
+          - integer
+          - 'null'
+          format: int32
+          description: Number of successful builds before changes under this path stop triggering a build. Null if changes always trigger a build, as with `flake.nix` or `flake.lock`.
+        skip_build_now:
+          type: boolean
+          description: Whether a pull request that changes only this path can skip the build now.
+        path_build_break_count:
+          type: integer
+          format: int32
+        last_build_failure_time:
+          type:
+          - string
+          - 'null'
+          format: date-time-local
     PendingForkCommit:
       type: object
       required:
@@ -28661,6 +28847,20 @@ components:
         is_cli_device_sign_in_session:
           type: boolean
           description: True if `gradient login` created the session through approval in the browser. Such sessions end 30 days after sign-in and can't change account credentials.
+    SetAttributeRuleRequest:
+      type: object
+      required:
+      - attribute_build_learning
+      - path
+      - rule
+      properties:
+        attribute_build_learning:
+          $ref: '#/components/schemas/AttributeBuildLearningId'
+        path:
+          type: string
+        rule:
+          $ref: '#/components/schemas/PathChangeRule'
+      additionalProperties: false
     SetDrainingRequest:
       type: object
       required:
@@ -29510,6 +29710,7 @@ components:
       - only_evaluate
       - restrict_evaluation_fetches
       - extra_allowed_uri_prefixes
+      - may_skip_attributes
       - branches
       - can_edit
       - can_trigger
@@ -29580,6 +29781,10 @@ components:
         restrict_evaluation_fetches:
           type: boolean
         extra_allowed_uri_prefixes:
+          type: array
+          items:
+            type: string
+        may_skip_attributes:
           type: array
           items:
             type: string

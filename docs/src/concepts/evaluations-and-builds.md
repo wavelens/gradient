@@ -84,6 +84,29 @@ The server can only mark a build as Completed, when stored copies of every neede
 - New evaluations can requeue all the failed builds that they need. The task option **Rebuild failed builds in each new evaluation** (`retry_failed_builds`, on by default) can instead leave builds with a build error in the failed state until a retry. Timeouts and transient failures still run again in each new evaluation.
 - Within one evaluation, transient failures such as worker loss get up to `build.maxAttempts` attempts in total (admin setting, default 3). A timeout can end the build in that evaluation without more attempts.
 
+## Skipped Attributes
+
+Evaluations of pull requests can skip expensive attributes such as tests for NixOS VMs when changed files are unlikely to break them. Wildcard patterns for these attributes go in the task field **Attributes Pull Requests May Skip** (`may_skip_attributes`). The list is empty by default, and all evaluations build all attributes.
+
+- **Target Branch**: Evaluations on the target branch always build all attributes. Gradient can compare that result with the files that changed since the last counted build of the attribute.
+- **Start**: Gradient can learn only for the target branch of a pull request. The first build on the target branch after the first pull request is the start of learning. At first all files count as important. A folder or file can lose this status after 30 successful builds that modified files beneath it.
+- **Failures**: Failures double the required number of successful builds for a changed file, up to a maximum of 240.
+- **Pull Requests**: A pull request can skip an attribute only if all changed files have enough successful builds. Changed files without past results force a build. A missing list of changed files forces a build too. A failed last build on the target branch forces a build. So does a target branch with no build in the past 14 days. New commits on the target branch that aren't in the pull request count as changed files.
+- **Push Triggers**: Push triggers for all branches fully build every feature branch as well and the savings cancel out. Limit push triggers to the target branch.
+- **Flake Files**: Changes to `flake.nix` and `flake.lock` always trigger a build unless a rule can ignore that file.
+- **Replaced Flake Inputs**: Tasks that replace a flake input with another URL always build all attributes. Results of these tasks don't count for other tasks.
+- **Flaky Tests**: Failed tests get a second attempt before the failures count. Successes on the second attempt count as successes and appear in the statistics for that attribute. Failed dependencies of the attribute count at once.
+
+The **Skip Rules** page of the task shows the learned result of each folder and file. Members with permission to edit the task can replace a learned result with a fixed rule.
+
+| Rule | Effect |
+|---|---|
+| **Learned** | Gradient decides from past builds |
+| **Always Build** | A change below the path always builds the attribute |
+| **Ignore** | A change below the path never causes a build of the attribute |
+
+Commit statuses for skipped attributes report success and the description states the skip. Builds in another evaluation of the same commit take precedence over that status. Manual evaluation and `/gradient run` build all attributes.
+
 ## Flake Inputs
 
 Workers fetch the inputs of a flake without any login of their own host. Only the SSH key and the HTTPS credentials of the [project](projects-and-tasks.md) give access to a private input. A worker needs the `secrets` [capability](workers.md) to receive them.

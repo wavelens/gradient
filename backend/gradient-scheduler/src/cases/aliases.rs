@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-use gradient_ci::{ApplyInput, EvaluationCodeTrust};
+use gradient_ci::{ApplyInput, EvaluationCodeTrust, PullRequestContext};
 use gradient_db::WorkerDb;
 use gradient_entity::evaluation::WalkMode;
 use gradient_entity::ids::DispatchedJobId;
@@ -63,7 +63,7 @@ pub(super) fn trigger_input(
         manual: false,
         honors_skip_marker: true,
         code_trust,
-        is_from_fork_pull_request: false,
+        pull_request: PullRequestContext::default(),
         repository_override: None,
         wildcard_override: None,
         source_comment: None,

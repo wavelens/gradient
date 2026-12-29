@@ -32,13 +32,13 @@ const labels = (root: HTMLElement) => Array.from(root.querySelectorAll('.side-na
 describe('TaskSettingsNavigationComponent', () => {
   it('ends with a separated link to the project settings for a viewer who can change them', async () => {
     const root = await render(true);
-    expect(labels(root)).toEqual(['General', 'Repository', 'Triggers', 'Actions', 'Flake inputs', 'Project Settings']);
+    expect(labels(root)).toEqual(['General', 'Repository', 'Triggers', 'Actions', 'Flake inputs', 'Skip Rules', 'Project Settings']);
     expect(root.querySelector('hr + a')?.getAttribute('href')).toBe('/project/acme/settings');
   });
 
   it('leaves out the project settings link for a viewer who cannot change them', async () => {
     const root = await render(false);
-    expect(labels(root)).toEqual(['General', 'Repository', 'Triggers', 'Actions', 'Flake inputs']);
+    expect(labels(root)).toEqual(['General', 'Repository', 'Triggers', 'Actions', 'Flake inputs', 'Skip Rules']);
     expect(root.querySelector('hr')).toBeNull();
   });
 

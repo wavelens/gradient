@@ -8,7 +8,7 @@ import { ActivatedRouteSnapshot, DefaultUrlSerializer, PRIMARY_OUTLET, Params, U
 import type { GitHostConnectionOwner, TriggerType } from '@core/models';
 
 export type ProjectPage = 'settings' | 'members' | 'connect' | 'repositories' | 'workers' | 'git-host-connections' | 'secrets' | 'keys' | 'nix-channels' | 'webhooks' | 'notices' | 'caches';
-export type TaskPage = 'settings' | 'repository' | 'triggers' | 'actions' | 'flake-inputs' | 'metrics';
+export type TaskPage = 'settings' | 'repository' | 'triggers' | 'actions' | 'flake-inputs' | 'attribute-rules' | 'metrics';
 export type CachePage = 'settings' | 'members' | 'upstream-caches' | 'api-keys' | 'nars' | 'subscriptions' | 'webhooks' | 'notices';
 export type TeamPage = 'settings' | 'members' | 'webhooks' | 'git-host-connections';
 export type SettingsPage = 'profile' | 'keys' | 'ssh-keys' | 'sessions' | 'invites' | 'access';

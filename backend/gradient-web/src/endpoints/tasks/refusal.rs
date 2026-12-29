@@ -22,6 +22,12 @@ pub(crate) enum TaskRefusal {
     InvalidBranchName { branch: String },
     #[error("a task can have at most {maximum} triggers")]
     TooManyTriggers { maximum: usize },
+    #[error("This attribute already has {maximum} stored paths. Remove another rule first.")]
+    TooManyStoredPaths { maximum: usize },
+    #[error(
+        "The path needs to be a relative path inside the repository (for example, `nixos/modules`)."
+    )]
+    InvalidRulePath,
     #[error("trigger is inactive")]
     InactiveTrigger,
     #[error("the default trigger cannot be deleted, make another trigger the default first")]
@@ -188,6 +194,7 @@ impl Refusal for TaskRefusal {
             | Self::OverrideExists { .. }
             | Self::InvalidTriggerConfig(_)
             | Self::InvalidBranchName { .. }
+            | Self::InvalidRulePath
             | Self::InactiveTrigger
             | Self::TriggerSecretReplacementNeedsPostRequestTrigger
             | Self::InvalidRepositoryUrl(_)
@@ -212,6 +219,7 @@ impl Refusal for TaskRefusal {
             | Self::FailedMessageNotResendable
             | Self::DefaultTriggerDeletion
             | Self::TooManyTriggers { .. }
+            | Self::TooManyStoredPaths { .. }
             | Self::TaskAlreadyHasActiveFlakeLockUpdateAction
             | Self::TooManyEvaluationsInRow { .. }
             | Self::TooManyUnfinishedEvaluations { .. }

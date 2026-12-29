@@ -166,6 +166,7 @@ id_newtype!(ProjectSshHostKeyId);
 id_newtype!(ProjectGitHttpsCredentialId);
 id_newtype!(ProjectNixChannelId);
 id_newtype!(ProjectGitRepositoryId);
+id_newtype!(AttributeBuildLearningId);
 id_newtype!(ChannelUpdateId);
 id_newtype!(WorkerSampleId);
 id_newtype!(YearlyBuildResourceRecordId);

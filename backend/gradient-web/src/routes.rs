@@ -413,6 +413,10 @@ pub(crate) fn auth_api(limits: &BodyLimits) -> OpenApiRouter<Arc<ServerState>> {
                     yearly_instance_summary::get_current_year_recap,
                     yearly_instance_summary::put_mark_current_yearly_recap_opened
                 ))
+                .routes(routes!(
+                    tasks::attribute_rules::get_task_attribute_rules,
+                    tasks::attribute_rules::put_attribute_rule
+                ))
                 .routes(routes!(events::firehose_ws))
                 .routes(routes!(events::get_catalog))
                 .routes(routes!(notices::handlers::list_visible_server_notices))

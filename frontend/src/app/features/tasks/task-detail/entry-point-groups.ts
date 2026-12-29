@@ -8,7 +8,8 @@ import { EntryPointSummary, FailedAttributeSummary } from '@core/models';
 
 type Row =
   | { kind: 'build'; key: string; entry: EntryPointSummary }
-  | { kind: 'failed'; key: string; failure: FailedAttributeSummary };
+  | { kind: 'failed'; key: string; failure: FailedAttributeSummary }
+  | { kind: 'skipped'; key: string; attribute: string };
 
 export type EntryPointRow = Row & { label: string };
 
@@ -62,6 +63,7 @@ function sharedTailLength(paths: string[][]): number {
 export function groupEntryPoints(
   entryPoints: EntryPointSummary[],
   failed: FailedAttributeSummary[] = [],
+  skipped: string[] = [],
 ): EntryPointGroup[] {
   const sets = new Map<string, Member[]>();
   const add = (attr: string, architecture: string | undefined, row: Row) => {
@@ -72,6 +74,7 @@ export function groupEntryPoints(
   };
   for (const failure of failed) add(failure.eval, undefined, { kind: 'failed', key: `failed:${failure.eval}`, failure });
   for (const entry of entryPoints) add(entry.eval, entry.architecture, { kind: 'build', key: entry.id, entry });
+  for (const attribute of skipped) add(attribute, undefined, { kind: 'skipped', key: `skipped:${attribute}`, attribute });
 
   const ranked = [...sets].map(([set, members]) => {
     const rows = [...members].sort((a, b) => packageRowRank(a.row) - packageRowRank(b.row));
@@ -90,6 +93,7 @@ export function groupEntryPoints(
 
 function packageRowRank(row: Row): number {
   if (row.kind === 'failed') return 0;
+  if (row.kind === 'skipped') return 3;
   switch (row.entry.build_status) {
     case 'FailedPermanent':
     case 'FailedTimeout':

@@ -389,11 +389,16 @@ fn assemble_eval_job(
             .unwrap_or_default(),
     });
 
-    let wildcards = eval
+    let mut wildcards = eval
         .wildcard
         .parse::<Wildcard>()
         .map(|w| w.patterns().to_vec())
         .unwrap_or_else(|_| vec![eval.wildcard.clone()]);
+    wildcards.extend(
+        eval.skipped_attributes
+            .iter()
+            .map(|attr| format!("!{attr}")),
+    );
     let (mut flake_job, required_paths) = flake_job_for_eval_source(
         &eval.repository,
         commit_sha,

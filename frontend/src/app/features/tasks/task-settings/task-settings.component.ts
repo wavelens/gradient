@@ -35,7 +35,7 @@ import {
 import { EntityNameComponent, LabelHelpComponent, entityToPickerOption, formatEntityLabel } from '@shared/ui';
 import { AccessService, WritableDirective, ManagedDisableDirective, SettingsAccessStateBadgeComponent, TaskRepositoryBannerComponent, disableFileTaskEditing } from '@shared/access';
 import { NameFieldsComponent, RenameUrlNameComponent, fieldChecks, injectRevealFirstInvalid, maxDisplayNameCharacterCount, nameAvailability, splitLines, unsavedChanges } from '@shared/forms';
-import { WildcardPatternEditorComponent, wildcardError } from '@shared/wildcard';
+import { WildcardPatternEditorComponent, patternError, wildcardError } from '@shared/wildcard';
 import { RESERVED_TASK_NAMES } from '../connect-repository/connect-repository.component';
 import { CanComponentDeactivate } from '@core/guards/unsaved-changes.guard';
 import { TaskResponse, ConcurrencyPolicy, PatchTaskRequest, TaskKind } from '@core/models';
@@ -59,6 +59,7 @@ interface TaskForm {
   only_evaluate: boolean;
   restrict_evaluation_fetches: boolean;
   extra_allowed_uri_prefixes: string;
+  may_skip_attributes: string;
   kind: TaskKind;
   channel_branch: string;
 }
@@ -165,6 +166,7 @@ export class TaskSettingsComponent implements OnInit, CanComponentDeactivate {
     only_evaluate: false,
     restrict_evaluation_fetches: false,
     extra_allowed_uri_prefixes: '',
+    may_skip_attributes: '',
     kind: 'build_only',
     channel_branch: '',
   };
@@ -193,6 +195,10 @@ export class TaskSettingsComponent implements OnInit, CanComponentDeactivate {
       : null;
   }
 
+  get maySkipAttributesError(): string | null {
+    return splitLines(this.formData.may_skip_attributes).map(patternError).find((error) => error !== null) ?? null;
+  }
+
   get channelBranchError(): string | null {
     return this.formData.kind === 'build_and_publish_channel' && !this.formData.channel_branch.trim()
       ? 'Enter the branch for the channel.'
@@ -200,7 +206,7 @@ export class TaskSettingsComponent implements OnInit, CanComponentDeactivate {
   }
 
   get saveBlockedReason(): string | null {
-    return this.displayNameError || this.wildcardError || this.keepEvaluationsError || this.extraAllowedUriPrefixesError || this.channelBranchError
+    return this.displayNameError || this.wildcardError || this.keepEvaluationsError || this.extraAllowedUriPrefixesError || this.maySkipAttributesError || this.channelBranchError
       ? 'Fix the marked fields to save.'
       : null;
   }
@@ -260,6 +266,7 @@ export class TaskSettingsComponent implements OnInit, CanComponentDeactivate {
           only_evaluate: task.only_evaluate,
           restrict_evaluation_fetches: task.restrict_evaluation_fetches,
           extra_allowed_uri_prefixes: task.extra_allowed_uri_prefixes.join('\n'),
+          may_skip_attributes: task.may_skip_attributes.join('\n'),
           kind: task.kind,
           channel_branch: task.channel_branch ?? '',
         };
@@ -281,7 +288,7 @@ export class TaskSettingsComponent implements OnInit, CanComponentDeactivate {
       return;
     }
     const saved = this.savedForm;
-    const { extra_allowed_uri_prefixes, kind, channel_branch, ...fields } = this.formData;
+    const { extra_allowed_uri_prefixes, may_skip_attributes, kind, channel_branch, ...fields } = this.formData;
     const patch: PatchTaskRequest = Object.fromEntries(
       Object.entries(fields).filter(([key, value]) => saved[key as keyof TaskForm] !== value),
     );
@@ -291,6 +298,9 @@ export class TaskSettingsComponent implements OnInit, CanComponentDeactivate {
     }
     if (extra_allowed_uri_prefixes !== saved.extra_allowed_uri_prefixes) {
       patch.extra_allowed_uri_prefixes = splitLines(extra_allowed_uri_prefixes);
+    }
+    if (may_skip_attributes !== saved.may_skip_attributes) {
+      patch.may_skip_attributes = splitLines(may_skip_attributes);
     }
     this.saving.set(true);
     this.errorMessage.set(null);

@@ -63,7 +63,7 @@ async fn trigger_records_the_requested_walk_mode() {
         WalkMode::Full,
         true,
         &EvaluationCodeTrust::CodeWithProjectCredentials,
-        false,
+        PullRequestContext::default(),
     )
     .await
     .unwrap();
@@ -118,7 +118,7 @@ async fn trigger_evaluation_explicit_commit_sets_commit_was_branch_head_false() 
         WalkMode::Pruned,
         false,
         &EvaluationCodeTrust::CodeWithProjectCredentials,
-        false,
+        PullRequestContext::default(),
     )
     .await
     .unwrap();
@@ -177,7 +177,7 @@ async fn only_branch_head_run_sets_task_status() {
             WalkMode::Full,
             commit_was_branch_head,
             &EvaluationCodeTrust::CodeWithProjectCredentials,
-            false,
+            PullRequestContext::default(),
         )
         .await
         .unwrap();
@@ -257,7 +257,7 @@ async fn trigger_drops_dangling_last_evaluation_pointer() {
         WalkMode::Pruned,
         true,
         &EvaluationCodeTrust::CodeWithProjectCredentials,
-        false,
+        PullRequestContext::default(),
     )
     .await;
     assert!(result.is_ok(), "expected Ok, got: {:?}", result.err());
@@ -288,7 +288,7 @@ async fn trigger_already_in_progress() {
         WalkMode::Pruned,
         true,
         &EvaluationCodeTrust::CodeWithProjectCredentials,
-        false,
+        PullRequestContext::default(),
     )
     .await;
     assert!(matches!(result, Err(TriggerError::AlreadyInProgress)));
@@ -1247,6 +1247,63 @@ async fn drv_recovery_skips_aborted_report() {
     );
     assert!(deliveries.is_empty(), "{deliveries:?}");
     assert_eq!(aborted_phase_events, 0);
+}
+
+#[tokio::test]
+async fn retries_and_recoveries_keep_the_creation_time_of_the_original_evaluation() {
+    let seed = EvaluationId::now_v7();
+    let db = gradient_fixtures::shape::shape()
+        .evaluation(seed)
+        .evaluation_status(EvaluationStatus::Completed)
+        .into_database()
+        .await;
+    let conn = db.connection();
+    let task = db
+        .find::<gradient_entity::task::Entity>(db.task_of(seed).await)
+        .await
+        .expect("the task");
+    let first = trigger_evaluation(
+        &conn,
+        &task,
+        vec![1; 20],
+        None,
+        None,
+        None,
+        false,
+        branch_key::branch("main"),
+        None,
+        None,
+        None,
+        None,
+        WalkMode::Pruned,
+        true,
+        &EvaluationCodeTrust::CodeWithProjectCredentials,
+        PullRequestContext::default(),
+    )
+    .await
+    .expect("the evaluation is created");
+    let first_time = Some(first.created_at);
+    assert_eq!(first.original_created_at, first_time);
+
+    db.execute("UPDATE evaluation SET status = 6").await;
+    let recovery = trigger_drv_recovery(&conn, &task, &first)
+        .await
+        .expect("the recovery is created");
+    assert_eq!(recovery.original_created_at, first_time);
+
+    db.execute("UPDATE evaluation SET status = 6").await;
+    let retry = trigger_evaluation_retry(
+        &conn,
+        &task,
+        &recovery,
+        gradient_fixtures::rows::user().id,
+        EvaluationId::now_v7(),
+        &EXEC_LIMITS,
+    )
+    .await
+    .expect("the retry is created");
+    assert_eq!(retry.original_created_at, first_time);
+    db.finish().await;
 }
 
 #[tokio::test]

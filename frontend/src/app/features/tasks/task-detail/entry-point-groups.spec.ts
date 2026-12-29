@@ -90,6 +90,14 @@ describe('groupEntryPoints', () => {
     ]);
   });
 
+  it('lists skipped attributes after the built rows of their set', () => {
+    const groups = groupEntryPoints([ep('checks.x86_64-linux.fmt'), ep('checks.x86_64-linux.lint')], [], ['checks.x86_64-linux.vm']);
+
+    expect(groups.map((g) => [g.title, g.rows.map((r) => [r.label, r.kind])])).toEqual([
+      ['Checks', [['fmt', 'build'], ['lint', 'build'], ['vm', 'skipped']]],
+    ]);
+  });
+
   it('drops the system from a failed attribute as from its built siblings', () => {
     const groups = groupEntryPoints([ep('packages.x86_64-linux.ok')], [{ eval: 'packages.x86_64-linux.broken', message: 'boom' }]);
 
