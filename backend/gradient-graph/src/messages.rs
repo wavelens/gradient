@@ -194,6 +194,7 @@ pub struct FailedBuildDispatchReport {
     pub substitute: bool,
     pub build_context: serde_json::Value,
     pub metrics: Option<BuildMetrics>,
+    pub max_memory_mb: Option<u64>,
 }
 
 #[derive(Debug, Clone)]

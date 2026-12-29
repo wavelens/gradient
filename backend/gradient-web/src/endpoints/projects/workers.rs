@@ -829,6 +829,8 @@ mod tests {
             }),
             cpu_usage_pct: None,
             ram_free_mb: None,
+            ram_without_jobs_mb: None,
+            ram_without_jobs_mb_with_only_builds: None,
             disk_space: None,
             ram_total_mb: 0,
             disk_speed_mbps: None,

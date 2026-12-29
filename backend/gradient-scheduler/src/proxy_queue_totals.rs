@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use gradient_pool::estimate::MILLISECONDS_PER_SECOND;
 use gradient_pool::score::weights::REFERENCE_CORES;
-use gradient_pool::score::{BYTES_PER_MB, InstanceContext, Windowed};
+use gradient_pool::score::{BYTES_PER_MB, InstanceContext, Windowed, WorkerMetricsView};
 use gradient_pool::{AllowedJobs, ProjectAccess, WorkerCaps, WorkerInfo, WorkerJobPolicy};
 use gradient_types::BUILTIN_ARCH;
 use gradient_wire::types::JobTotals;
@@ -20,10 +20,11 @@ use crate::input_fetch_vm_needs::UnassignedFetchWithProxyWorkers;
 use crate::jobs::{PendingComputeJob, PendingJob, visible_to};
 use crate::loops::caps_of;
 use crate::vm_kinds_to_workers::runnable_workers;
-use crate::worker_queued_job_counts::same_job_eligibility;
+use crate::worker_queued_job_counts::{same_job_eligibility, total_ram_mb};
 
 pub(crate) const DEFAULT_JOB_DURATION_SECONDS: u64 = 60;
 const MILLICORES_PER_CORE: u32 = 1000;
+const MIN_VM_TOTAL_RAM_PERCENT_OF_SIZE: u64 = 75;
 const THOUSANDTHS: u128 = 1000;
 
 #[derive(Debug)]
@@ -40,6 +41,10 @@ impl ProxyWithVmKinds {
             .map(|kind| WorkerCaps {
                 allowed_jobs: AllowedJobs::of(&session.id, None, job_policy),
                 protocol_version: kind.protocol_version,
+                metrics: Some(WorkerMetricsView {
+                    ram_total_mb: kind.ram_total_mb,
+                    ..WorkerMetricsView::default()
+                }),
                 ..caps_of(kind)
             })
             .collect();
@@ -50,11 +55,61 @@ impl ProxyWithVmKinds {
         }
     }
 
+    pub fn record_reported_vm_memory<'a>(&mut self, workers: impl Iterator<Item = &'a WorkerCaps>) {
+        let reports: Vec<(u64, u64)> = workers
+            .filter(|caps| caps.proxy_worker_id.as_deref() == Some(&self.proxy_worker_id))
+            .filter_map(|caps| {
+                let metrics = caps.metrics?;
+                Some((
+                    metrics.ram_total_mb,
+                    metrics.ram_without_jobs_mb_with_only_builds?,
+                ))
+            })
+            .collect();
+        for metrics in self.vm_kinds.iter_mut().filter_map(|k| k.metrics.as_mut()) {
+            let largest_report = reports
+                .iter()
+                .filter(|(total_mb, _)| is_vm_of_size(*total_mb, metrics.ram_total_mb))
+                .map(|(_, usable_mb)| *usable_mb)
+                .max();
+            metrics.ram_without_jobs_mb = largest_report.or(metrics.ram_without_jobs_mb);
+        }
+    }
+
+    pub fn keep_reported_vm_memory(&mut self, previous: &[Self]) {
+        let Some(previous) = previous
+            .iter()
+            .find(|proxy| proxy.proxy_worker_id == self.proxy_worker_id)
+        else {
+            return;
+        };
+        for metrics in self.vm_kinds.iter_mut().filter_map(|k| k.metrics.as_mut()) {
+            metrics.ram_without_jobs_mb = previous
+                .vm_kinds
+                .iter()
+                .filter_map(|kind| kind.metrics)
+                .find(|known| known.ram_total_mb == metrics.ram_total_mb)
+                .and_then(|known| known.ram_without_jobs_mb);
+        }
+    }
+
+    pub fn vm_memory_offers<'a>(&'a self, job: &'a PendingJob) -> impl Iterator<Item = u64> + 'a {
+        self.vm_kinds
+            .iter()
+            .filter(|kind| visible_to(job, &self.project_access, Some(kind)))
+            .filter_map(|kind| kind.metrics?.single_build_memory_mb())
+    }
+
     fn can_run(&self, job: &PendingJob) -> bool {
         self.vm_kinds
             .iter()
             .any(|kind| visible_to(job, &self.project_access, Some(kind)))
     }
+}
+
+const fn is_vm_of_size(vm_total_ram_mb: u64, size_mb: u64) -> bool {
+    vm_total_ram_mb <= size_mb
+        && vm_total_ram_mb * 100 >= size_mb * MIN_VM_TOTAL_RAM_PERCENT_OF_SIZE
 }
 
 pub(crate) fn same_job_eligibility_for_proxies(
@@ -69,7 +124,7 @@ pub(crate) fn same_job_eligibility_for_proxies(
                 && a.vm_kinds
                     .iter()
                     .zip(&b.vm_kinds)
-                    .all(|(a, b)| same_job_eligibility(a, b))
+                    .all(|(a, b)| same_job_eligibility(a, b) && total_ram_mb(a) == total_ram_mb(b))
         })
 }
 
@@ -880,6 +935,73 @@ mod tests {
             vec![300],
             "a changed average applies only to jobs queued later"
         );
+    }
+
+    #[test]
+    fn reannounced_vm_kind_uses_new_memory_for_killed_build() {
+        let job = build(|_| {});
+        let mut tracker = JobTracker::new();
+        for (ram_mb, offer_mb) in [(8_192, 6_553), (16_384, 13_107)] {
+            let kind = VmKind {
+                ram_mb,
+                ..vm_kind()
+            };
+            tracker.replace_worker_vm_kinds(vec![proxy(
+                "p1",
+                ProjectAccess::AllProjects,
+                vec![kind],
+            )]);
+            assert_eq!(tracker.best_retry_memory_offer(&job), Some(offer_mb));
+        }
+    }
+
+    #[test]
+    fn vm_kind_offers_what_its_vms_reported_last() {
+        let offer = |tracker: &JobTracker| tracker.best_retry_memory_offer(&build(|_| {}));
+        let announce = |tracker: &mut JobTracker, ram_mb: u64, slots: u32| {
+            let kind = VmKind {
+                ram_mb,
+                slots,
+                ..vm_kind()
+            };
+            tracker.replace_worker_vm_kinds(vec![proxy(
+                "p1",
+                ProjectAccess::AllProjects,
+                vec![kind],
+            )]);
+        };
+        let vm = |proxy: &str, ram_total_mb, usable_mb| {
+            let caps = WorkerCaps {
+                proxy_worker_id: Some(proxy.into()),
+                metrics: Some(WorkerMetricsView {
+                    ram_total_mb,
+                    ram_without_jobs_mb_with_only_builds: usable_mb,
+                    ..WorkerMetricsView::default()
+                }),
+                ..WorkerCaps::default()
+            };
+            (format!("vm-of-{proxy}"), ProjectAccess::AllProjects, caps)
+        };
+        let mut tracker = JobTracker::new();
+        announce(&mut tracker, 1_536, 4);
+
+        for (connected, expected) in [
+            (vm("p1", 1_350, None), 1_228),
+            (vm("p2", 1_350, Some(1_000)), 1_228),
+            (vm("p1", 700, Some(600)), 1_228),
+            (vm("p1", 1_350, Some(1_100)), 1_100),
+            (vm("p1", 1_350, Some(1_045)), 1_045),
+        ] {
+            tracker.replace_connected_workers(vec![connected.clone()]);
+            tracker.replace_connected_workers(Vec::new());
+            tracker.expire_disconnected_workers();
+            assert_eq!(offer(&tracker), Some(expected), "{connected:?}");
+        }
+
+        announce(&mut tracker, 1_536, 8);
+        assert_eq!(offer(&tracker), Some(1_045), "same size, more slots");
+        announce(&mut tracker, 4_096, 8);
+        assert_eq!(offer(&tracker), Some(3_276), "another size");
     }
 
     #[test]

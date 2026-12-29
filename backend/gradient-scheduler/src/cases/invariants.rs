@@ -22,6 +22,7 @@ use gradient_entity::{
 };
 use gradient_fixtures::database::TestDatabase;
 use gradient_pool::WorkerInfo;
+use gradient_types::waiting_reason::WaitingReason;
 use sea_orm::Iterable;
 
 use crate::Scheduler;
@@ -227,7 +228,14 @@ impl Rows {
         let outside: Vec<_> = self
             .evaluations
             .iter()
-            .filter(|e| e.waiting_reason.is_some() && e.status != EvaluationStatus::Waiting)
+            .filter(|e| {
+                e.waiting_reason.is_some()
+                    && WaitingReason::from_status_and_json_if_waiting(
+                        e.status,
+                        e.waiting_reason.as_ref(),
+                    )
+                    .is_none()
+            })
             .map(|e| (e.id, e.status))
             .collect();
         assert!(

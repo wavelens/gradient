@@ -9,9 +9,7 @@ mod log_measure_prediction;
 pub mod model;
 pub mod phase_capacity;
 
-pub use cores::{
-    CoreChoice, CoreCountReason, choose_cores, core_steps, expected_millicores, fewer_cores,
-};
+pub use cores::{CoreChoice, CoreCountReason, choose_cores, core_steps, expected_millicores};
 pub use model::{DerivationTraits, GroupKey, Model, Sample, input_overlap, median};
 pub use phase_capacity::{
     BuildResourceTimeline, CapacityCheck, CapacityStep, FlatCoreCheckReason, OverlapPeaks,
@@ -20,6 +18,7 @@ pub use phase_capacity::{
 };
 
 use crate::score::weights::{FEW_SAMPLES_SPREAD, RAM_FLOOR_MARGIN, RAM_UPPER_Z, REFERENCE_CORES};
+use gradient_types::memory_kill_retries::AttemptKilledForMemory;
 use gradient_wire::types::ResourceUsageSegment;
 use serde::Serialize;
 
@@ -143,7 +142,7 @@ pub struct BuildEstimate {
     pub compressed_per_output_byte: Option<f64>,
     pub own_samples: u32,
     pub ram_floor: Vec<(u32, u64)>,
-    pub max_cores: Option<u32>,
+    pub attempts_killed_for_memory: Vec<AttemptKilledForMemory>,
     pub usage_phases: Vec<ResourceUsageSegment>,
 }
 
@@ -163,7 +162,7 @@ pub static NO_ESTIMATE: BuildEstimate = BuildEstimate {
     compressed_per_output_byte: None,
     own_samples: 0,
     ram_floor: Vec::new(),
-    max_cores: None,
+    attempts_killed_for_memory: Vec::new(),
     usage_phases: Vec::new(),
 };
 

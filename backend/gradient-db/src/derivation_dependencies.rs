@@ -4,9 +4,10 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+use gradient_types::memory_kill_retries::AttemptKilledForMemory;
 use gradient_types::*;
 use sea_orm::sea_query::Query;
-use sea_orm::{ColumnTrait, ConnectionTrait, DbErr, EntityTrait, QueryFilter};
+use sea_orm::{ColumnTrait, ConnectionTrait, DbErr, EntityTrait, FromQueryResult, QueryFilter};
 use std::collections::HashSet;
 
 pub async fn of_derivations<C: ConnectionTrait>(
@@ -159,43 +160,75 @@ pub async fn fill_build_metric_row_after_upload<C: ConnectionTrait>(
 }
 
 crate::sql! {
-    FEWEST_OUT_OF_MEMORY_CORES = r#"
-SELECT min(build_cores) AS cores
-FROM derivation_metric
-WHERE derivation = $1 AND project = $2 AND oom_killed AND build_cores IS NOT NULL
+    OOM_KILLED_ATTEMPTS_QUERY = r#"
+SELECT m.build_cores AS cores, m.peak_ram_mb,
+       (job.worker_context->>'ram_available_mb')::bigint AS ram_available_mb,
+       (job.worker_context->>'ram_without_jobs_mb')::bigint AS ram_without_jobs_mb,
+       (job.worker_context->>'ram_total_mb')::bigint AS ram_total_mb,
+       coalesce(m.dispatched_job = $3, false) AS current_dispatch
+FROM derivation_metric m
+LEFT JOIN dispatched_job job ON job.id = m.dispatched_job
+WHERE m.derivation = $1 AND m.project = $2 AND m.oom_killed AND m.build_cores > 0
 "#,
-        params = [DerivationId, ProjectId];
+        params = [DerivationId, ProjectId, NewUuid];
 }
 
-pub async fn fewest_out_of_memory_cores<C: ConnectionTrait>(
+#[derive(FromQueryResult)]
+struct OutOfMemoryKillRow {
+    cores: i32,
+    peak_ram_mb: Option<i64>,
+    ram_available_mb: Option<i64>,
+    ram_without_jobs_mb: Option<i64>,
+    ram_total_mb: Option<i64>,
+    current_dispatch: bool,
+}
+
+pub async fn out_of_memory_kills_with_current_dispatch_flag<C: ConnectionTrait>(
     db: &C,
     derivation: DerivationId,
     project: ProjectId,
-) -> Result<Option<u32>, DbErr> {
-    let row = db
-        .query_one_raw(FEWEST_OUT_OF_MEMORY_CORES.bind([
-            sea_orm::Value::Uuid(Some(derivation.into_inner())),
-            sea_orm::Value::Uuid(Some(project.into_inner())),
-        ]))
-        .await?;
-    Ok(row
-        .and_then(|r| r.try_get::<Option<i32>>("", "cores").ok().flatten())
-        .and_then(|c| u32::try_from(c).ok()))
+    current_dispatch: DispatchedJobId,
+) -> Result<Vec<(AttemptKilledForMemory, bool)>, DbErr> {
+    let rows = OutOfMemoryKillRow::find_by_statement(OOM_KILLED_ATTEMPTS_QUERY.bind([
+        sea_orm::Value::Uuid(Some(derivation.into_inner())),
+        sea_orm::Value::Uuid(Some(project.into_inner())),
+        sea_orm::Value::Uuid(Some(current_dispatch.into_inner())),
+    ]))
+    .all(db)
+    .await?;
+    let positive = |mb: Option<i64>| {
+        mb.and_then(|mb| u64::try_from(mb).ok())
+            .filter(|mb| *mb > 0)
+    };
+    Ok(rows
+        .into_iter()
+        .map(|row| {
+            let kill = AttemptKilledForMemory {
+                cores: row.cores.unsigned_abs(),
+                peak_ram_mb: positive(row.peak_ram_mb),
+                ram_available_mb: positive(row.ram_available_mb),
+                ram_without_jobs_mb: positive(row.ram_without_jobs_mb),
+                ram_total_mb: positive(row.ram_total_mb),
+            };
+            (kill, row.current_dispatch)
+        })
+        .collect())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use gradient_entity::ids::DerivationMetricId;
-    use gradient_entity::{derivation, derivation_metric, project, user, worker_registration};
+    use gradient_entity::{
+        derivation, derivation_metric, dispatched_job, project, user, worker_registration,
+    };
     use gradient_fixtures::database::TestDatabase;
     use gradient_fixtures::ids::{project_id, user_id};
     use gradient_fixtures::{rows, test_date};
     use gradient_types::ids::WorkerRegistrationId;
 
     #[tokio::test]
-    async fn test_out_of_memory_metric_without_worker_credentials_lowers_fewest_out_of_memory_cores_for_own_project_only()
-     {
+    async fn oom_kills_only_own_project_with_worker_ram_and_current_attempt_marked() {
         let db = TestDatabase::create().await;
         let conn = db.connection();
         crate::rows::insert::<user::Entity, _>(&conn, rows::user())
@@ -246,8 +279,25 @@ mod tests {
         .expect("the derivation is written");
         let write_out_of_memory_killed_metric_row =
             async |build_cores: i32,
+                   concurrent_builds: Option<i32>,
                    worker_registration: Option<WorkerRegistrationId>,
-                   project: Option<ProjectId>| {
+                   project: Option<ProjectId>,
+                   worker_context: serde_json::Value| {
+                let dispatched_job = DispatchedJobId::now_v7();
+                crate::rows::insert::<dispatched_job::Entity, _>(
+                    &conn,
+                    dispatched_job::Model {
+                        id: dispatched_job,
+                        project: project.unwrap_or_default(),
+                        worker_id: "worker".into(),
+                        score_breakdown: serde_json::json!({}),
+                        worker_context,
+                        job_context: serde_json::json!({}),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("the dispatch is written");
                 crate::rows::insert::<derivation_metric::Entity, _>(
                     &conn,
                     derivation_metric::Model {
@@ -256,6 +306,9 @@ mod tests {
                         architecture: "x86_64-linux".into(),
                         oom_killed: true,
                         build_cores: Some(build_cores),
+                        concurrent_builds,
+                        peak_ram_mb: Some(1_936),
+                        dispatched_job: Some(dispatched_job),
                         worker_id: "worker".into(),
                         worker_registration,
                         project,
@@ -265,36 +318,79 @@ mod tests {
                 )
                 .await
                 .expect("the metric row is written");
+                dispatched_job
             };
         write_out_of_memory_killed_metric_row(
             32,
+            Some(0),
             Some(main_project_worker_registration.id),
             Some(project_id()),
+            serde_json::json!({ "ram_total_mb": 3_000, "ram_available_mb": 2_581, "ram_without_jobs_mb": 2_600 }),
         )
         .await;
-        write_out_of_memory_killed_metric_row(16, None, Some(project_id())).await;
+        write_out_of_memory_killed_metric_row(
+            24,
+            Some(1),
+            Some(main_project_worker_registration.id),
+            Some(project_id()),
+            serde_json::json!({ "ram_total_mb": 3_000, "ram_available_mb": 1_581, "ram_without_jobs_mb": 2_600 }),
+        )
+        .await;
+        let current_dispatch = write_out_of_memory_killed_metric_row(
+            16,
+            None,
+            None,
+            Some(project_id()),
+            serde_json::Value::Null,
+        )
+        .await;
         write_out_of_memory_killed_metric_row(
             8,
+            None,
             Some(second_project_worker_registration.id),
             Some(unrelated_project_with_own_worker_registration.id),
+            serde_json::json!({ "ram_total_mb": 3_000 }),
         )
         .await;
-        write_out_of_memory_killed_metric_row(4, None, None).await;
-
-        assert_eq!(
-            fewest_out_of_memory_cores(&conn, derivation_id, project_id())
-                .await
-                .expect("the core count is read"),
-            Some(16),
-            "Project counts include every out-of-memory row that the server recorded for that project, with or without worker credentials. Rows from another project and old rows with no project don't count."
-        );
-        assert_eq!(
-            fewest_out_of_memory_cores(&conn, derivation_id, ProjectId::now_v7())
-                .await
-                .expect("the core count is read"),
+        write_out_of_memory_killed_metric_row(4, None, None, None, serde_json::json!({})).await;
+        write_out_of_memory_killed_metric_row(
+            0,
             None,
-            "Projects without an out-of-memory line of their own receive no count, even when other projects contain one."
-        );
+            None,
+            Some(project_id()),
+            serde_json::json!({}),
+        )
+        .await;
+
+        let kill = |cores, ram_available_mb, ram_total_mb| AttemptKilledForMemory {
+            cores,
+            peak_ram_mb: Some(1_936),
+            ram_available_mb,
+            ram_without_jobs_mb: ram_available_mb.map(|_| 2_600),
+            ram_total_mb,
+        };
+        for (project, expected) in [
+            (
+                project_id(),
+                vec![
+                    (kill(16, None, None), true),
+                    (kill(24, Some(1_581), Some(3_000)), false),
+                    (kill(32, Some(2_581), Some(3_000)), false),
+                ],
+            ),
+            (ProjectId::now_v7(), Vec::new()),
+        ] {
+            let mut kills = out_of_memory_kills_with_current_dispatch_flag(
+                &conn,
+                derivation_id,
+                project,
+                current_dispatch,
+            )
+            .await
+            .expect("the kills are read");
+            kills.sort_by_key(|(kill, _)| kill.cores);
+            assert_eq!(kills, expected);
+        }
         db.finish().await;
     }
 }

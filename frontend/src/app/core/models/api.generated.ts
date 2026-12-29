@@ -4003,6 +4003,10 @@ export type WaitingReason = {
 } | {
   waiting_exec_jobs: number;
   kind: "exec_jobs";
+} | {
+  builds_waiting_for_memory: number;
+  needed_free_memory_mb: number;
+  kind: "more_memory_workers";
 };
 
 export type WalkMode = "pruned" | "full";

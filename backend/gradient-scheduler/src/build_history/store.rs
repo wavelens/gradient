@@ -8,10 +8,11 @@ use std::collections::{HashMap, HashSet};
 
 use chrono::NaiveDateTime;
 use gradient_db::metrics::projects_trusting_worker_credentials::WorkerCredentialKey;
-use gradient_pool::estimate::{GroupKey, Sample, fewer_cores, input_overlap};
+use gradient_pool::estimate::{GroupKey, Sample, input_overlap};
 use gradient_pool::score::weights::{MIN_INPUT_OVERLAP, OWN_SAMPLE_WINDOW};
 use gradient_pool::score::{contention_factor, slowdown_per_extra_build};
 use gradient_types::ids::{DerivationId, ProjectId, TeamWorkerId, WorkerRegistrationId};
+use gradient_types::memory_kill_retries::AttemptKilledForMemory;
 use uuid::Uuid;
 
 pub(crate) struct LoadedSample {
@@ -21,6 +22,9 @@ pub(crate) struct LoadedSample {
     pub reporting_team_worker_id: Option<TeamWorkerId>,
     pub project: Option<ProjectId>,
     pub worker_id: String,
+    pub worker_ram_available_mb: Option<u64>,
+    pub worker_ram_without_jobs_mb: Option<u64>,
+    pub worker_ram_mb: Option<u64>,
     pub build_ms_with_slowdown: Option<f64>,
     pub sample: Sample,
 }
@@ -178,20 +182,30 @@ impl SampleStore {
         })
     }
 
-    pub fn max_cores(&self, derivation: DerivationId, project: ProjectId) -> Option<u32> {
-        let positions = self
-            .out_of_memory_sample_row_positions_by_derivation
-            .get(&derivation)?;
-        positions
-            .iter()
+    pub fn allowed_oom_kills(
+        &self,
+        derivation: DerivationId,
+        project: ProjectId,
+    ) -> Vec<AttemptKilledForMemory> {
+        self.out_of_memory_sample_row_positions_by_derivation
+            .get(&derivation)
+            .into_iter()
+            .flatten()
             .map(|&i| &self.rows[i])
             .filter(|row| {
                 row.project == Some(project)
                     || self.project_trusts_sample_worker_credentials(row, project)
             })
-            .filter_map(|row| row.sample.cores)
-            .min()
-            .map(fewer_cores)
+            .filter_map(|row| {
+                Some(AttemptKilledForMemory {
+                    cores: row.sample.cores.filter(|cores| *cores > 0)?,
+                    peak_ram_mb: row.sample.peak_ram_mb,
+                    ram_available_mb: row.worker_ram_available_mb,
+                    ram_without_jobs_mb: row.worker_ram_without_jobs_mb,
+                    ram_total_mb: row.worker_ram_mb,
+                })
+            })
+            .collect()
     }
 
     pub fn prune_before(&mut self, oldest: NaiveDateTime) {
@@ -256,6 +270,9 @@ mod tests {
             reporting_team_worker_id: None,
             project: None,
             worker_id: "w1".into(),
+            worker_ram_available_mb: None,
+            worker_ram_without_jobs_mb: None,
+            worker_ram_mb: Some(128_000),
             build_ms_with_slowdown: (!oom).then_some(1.0),
             sample: Sample {
                 derivation,
@@ -276,6 +293,15 @@ mod tests {
                 usage_phases: Vec::new(),
             },
         }
+    }
+
+    fn out_of_memory_attempt_core_counts(
+        store: &SampleStore,
+        derivation: DerivationId,
+        project: ProjectId,
+    ) -> Vec<u32> {
+        let kills = store.allowed_oom_kills(derivation, project);
+        kills.iter().map(|kill| kill.cores).collect()
     }
 
     #[test]
@@ -315,19 +341,25 @@ mod tests {
     }
 
     #[test]
-    fn the_core_cap_follows_the_fewest_cores_a_derivation_ran_out_of_memory_with() {
+    fn lists_all_out_of_memory_build_kills() {
         let mut store = empty_sample_store_trusting_fixed_test_worker_for_fixture_project();
         let derivation = DerivationId::now_v7();
         store.add(vec![
             row(Uuid::now_v7(), derivation, 64, true),
             row(Uuid::now_v7(), derivation, 43, true),
         ]);
-        assert_eq!(store.max_cores(derivation, project_id()), Some(29));
-        assert_eq!(store.max_cores(DerivationId::now_v7(), project_id()), None);
+        assert_eq!(
+            out_of_memory_attempt_core_counts(&store, derivation, project_id()),
+            [64, 43]
+        );
+        assert!(
+            out_of_memory_attempt_core_counts(&store, DerivationId::now_v7(), project_id())
+                .is_empty()
+        );
     }
 
     #[test]
-    fn a_row_without_a_build_time_that_was_not_killed_caps_nothing() {
+    fn missing_build_time_not_oom_without_kill() {
         let mut store = empty_sample_store_trusting_fixed_test_worker_for_fixture_project();
         let derivation = DerivationId::now_v7();
         let mut lost = row(Uuid::now_v7(), derivation, 64, false);
@@ -335,7 +367,7 @@ mod tests {
         lost.sample.lower_bound = true;
         store.add(vec![lost]);
 
-        assert_eq!(store.max_cores(derivation, project_id()), None);
+        assert!(out_of_memory_attempt_core_counts(&store, derivation, project_id()).is_empty());
     }
 
     #[test]
@@ -349,9 +381,17 @@ mod tests {
         store.add(vec![untrusted]);
 
         assert!(store.own(&key(&["cmake"]), project_id()).is_empty());
-        assert_eq!(store.max_cores(derivation, project_id()), Some(11));
-        assert_eq!(store.max_cores(derivation, ProjectId::now_v7()), None);
-        assert_eq!(store.max_cores(DerivationId::now_v7(), project_id()), None);
+        assert_eq!(
+            out_of_memory_attempt_core_counts(&store, derivation, project_id()),
+            [16]
+        );
+        assert!(
+            out_of_memory_attempt_core_counts(&store, derivation, ProjectId::now_v7()).is_empty()
+        );
+        assert!(
+            out_of_memory_attempt_core_counts(&store, DerivationId::now_v7(), project_id())
+                .is_empty()
+        );
     }
 
     fn with_inputs(inputs: &[&str]) -> LoadedSample {
@@ -452,10 +492,10 @@ mod tests {
         assert_eq!(
             (
                 own_build_sample_counts,
-                store.max_cores(derivation, project_id())
+                out_of_memory_attempt_core_counts(&store, derivation, project_id())
             ),
-            (vec![Some(64)], Some(43)),
-            "Only trusted workers supply the project with its own samples and core cap."
+            (vec![Some(64)], vec![64]),
+            "Only trusted workers supply the project with its own samples and kills."
         );
         assert_eq!(
             store.samples().len(),
@@ -547,6 +587,104 @@ mod tests {
                 "Projects that registered the reporting worker trust the sample after the refresh."
             );
         }
+        db.finish().await;
+    }
+
+    #[tokio::test]
+    async fn memory_kills_keep_worker_and_peak_ram() {
+        use gradient_entity::ids::{DerivationMetricId, DispatchedJobId};
+        use gradient_entity::{derivation_metric, dispatched_job, project, user};
+        use gradient_fixtures::rows;
+
+        let db = gradient_fixtures::database::TestDatabase::create().await;
+        let conn = db.connection();
+        gradient_db::rows::insert::<user::Entity, _>(&conn, rows::user())
+            .await
+            .expect("the owner is written");
+        gradient_db::rows::insert::<project::Entity, _>(&conn, rows::project())
+            .await
+            .expect("the project is written");
+        let derivation = DerivationId::now_v7();
+        gradient_db::rows::insert::<gradient_entity::derivation::Entity, _>(
+            &conn,
+            rows::derivation_named(derivation, "killed"),
+        )
+        .await
+        .expect("the derivation is written");
+        for (cores, worker_context, oom_killed) in [
+            (
+                8,
+                Some(
+                    serde_json::json!({ "ram_total_mb": 3_000, "ram_available_mb": 1_581, "ram_without_jobs_mb": 2_581 }),
+                ),
+                true,
+            ),
+            (6, Some(serde_json::Value::Null), true),
+            (5, None, true),
+            (4, Some(serde_json::json!({ "ram_total_mb": 3_000 })), false),
+        ] {
+            let job = DispatchedJobId::now_v7();
+            if let Some(worker_context) = &worker_context {
+                gradient_db::rows::insert::<dispatched_job::Entity, _>(
+                    &conn,
+                    dispatched_job::Model {
+                        id: job,
+                        worker_id: "w1".into(),
+                        score_breakdown: serde_json::json!({}),
+                        worker_context: worker_context.clone(),
+                        job_context: serde_json::json!({}),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("the dispatch is written");
+            }
+            gradient_db::rows::insert::<derivation_metric::Entity, _>(
+                &conn,
+                derivation_metric::Model {
+                    id: DerivationMetricId::now_v7(),
+                    derivation,
+                    architecture: "x86_64-linux".into(),
+                    peak_ram_mb: Some(1_936),
+                    build_cores: Some(cores),
+                    oom_killed,
+                    worker_id: "w1".into(),
+                    project: Some(project_id()),
+                    dispatched_job: Some(job),
+                    output_count: 1,
+                    created_at: gradient_types::now(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("the metric row is written");
+        }
+
+        let history = super::super::BuildHistory::default();
+        history
+            .refresh(&conn, &HashMap::new())
+            .await
+            .expect("the history is loaded");
+
+        let mut kills = history.store().allowed_oom_kills(derivation, project_id());
+        kills.sort_by_key(|kill| std::cmp::Reverse(kill.cores));
+        let expected = [
+            (8, Some(1_581), Some(3_000)),
+            (6, None, None),
+            (5, None, None),
+        ];
+        assert_eq!(
+            kills,
+            expected.map(
+                |(cores, ram_available_mb, ram_total_mb)| AttemptKilledForMemory {
+                    cores,
+                    peak_ram_mb: Some(1_936),
+                    ram_available_mb,
+                    ram_without_jobs_mb: ram_available_mb.map(|_| 2_581),
+                    ram_total_mb,
+                }
+            )
+        );
         db.finish().await;
     }
 

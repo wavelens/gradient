@@ -833,6 +833,9 @@ async fn build_failed(
         )
         .await?;
     }
+    let max_memory_mb = dispatch_that_reported_failure
+        .as_ref()
+        .and_then(|report| report.max_memory_mb);
     let (failed_dispatch_build_start, metrics) = dispatch_that_reported_failure
         .map(|report| {
             let failed_dispatch_build_start = BuildStart {
@@ -856,22 +859,15 @@ async fn build_failed(
     };
 
     let out_of_memory = policy::out_of_memory(kind, metrics.as_ref());
-    let oom_cores = metrics.as_ref().and_then(|m| m.build_cores);
+    let other_builds_on_worker = metrics
+        .as_ref()
+        .and_then(|m| m.concurrent_builds)
+        .is_some_and(|count| count > 0);
     let build_report_sender_worker =
         find_worker_project_and_credentials_for_dispatched_job(ctx, dispatched_job).await?;
-    let fewest_before = match (out_of_memory, &build_report_sender_worker) {
-        (true, Some(sender)) => {
-            gradient_db::derivation_dependencies::fewest_out_of_memory_cores(
-                &ctx.worker_db,
-                shared_build.derivation,
-                sender.project,
-            )
-            .await?
-        }
-        // Kills with no known project for the attempt don't get a free retry. They spend one build attempt.
-        (true, None) => oom_cores,
-        (false, _) => None,
-    };
+    let sender_project = build_report_sender_worker
+        .as_ref()
+        .map(|sender| sender.project);
     let kind = policy::retried_as(kind, out_of_memory);
     if let Some(metrics) = policy::history_sample(metrics, policy::BuildEnd::Failed) {
         write_derivation_metric_history_row_for_build_attempt(
@@ -883,6 +879,18 @@ async fn build_failed(
         )
         .await;
     }
+    let kills = match (sender_project, dispatched_job) {
+        (Some(project), Some(dispatched_job)) if out_of_memory => {
+            gradient_db::derivation_dependencies::out_of_memory_kills_with_current_dispatch_flag(
+                &ctx.worker_db,
+                shared_build.derivation,
+                project,
+                dispatched_job,
+            )
+            .await?
+        }
+        _ => Vec::new(),
+    };
 
     let mut running_attempt = running_attempt_id(ctx, derivation_build).await;
     if running_attempt.is_none()
@@ -901,17 +909,6 @@ async fn build_failed(
         info!(%derivation_build, "failure report for a dispatch with an already closed attempt. build status: no change");
         return settle_queued_builds(ctx, &[shared_build.derivation]).await;
     }
-    if let Some(attempt_id) = running_attempt
-        && let Err(e) = gradient_db::status::logging::append_to_log_chunks(
-            ctx,
-            attempt_id,
-            &policy::failure_log_entry(log_banner),
-        )
-        .await
-    {
-        warn!(%derivation_build, error = format!("{e:#}"), "failed to append worker error to build log");
-    }
-
     let derivation_id = shared_build.derivation;
     let attempt = shared_build.attempt;
     let max_attempts = ctx.config.build.max_attempts.get();
@@ -950,15 +947,27 @@ async fn build_failed(
         misses: substitute_misses(ctx, derivation_build, kind, shared_build.cache_available).await,
         threshold: i64::from(ctx.config.build.substitute_miss_escalation_threshold.get()),
     };
-    let oom_outcome = out_of_memory
-        .then(|| policy::out_of_memory_outcome(oom_cores, fewest_before))
-        .flatten();
+    let (current_kill, kills_before): (Vec<_>, Vec<_>) =
+        kills.into_iter().partition(|(_, current)| *current);
+    let kills_before: Vec<_> = kills_before.into_iter().map(|(kill, _)| kill).collect();
+    let kill_outcome = current_kill.first().and_then(|&(kill, _)| {
+        let outcome = policy::out_of_memory_outcome(
+            kill,
+            &kills_before,
+            other_builds_on_worker,
+            max_memory_mb,
+        )?;
+        let message = policy::out_of_memory_message(kill, &kills_before, max_memory_mb, outcome);
+        Some((outcome, message))
+    });
+    let (kill_outcome, kill_message) = kill_outcome.unzip();
+    let kill_message = kill_message.flatten();
     let is_first_skippable_failure = matches!(
         kind,
         BuildFailureKind::Permanent | BuildFailureKind::Timeout
     ) && is_skippable_first_failure(&ctx.worker_db, &shared_build)
         .await?;
-    let outcome = match oom_outcome {
+    let outcome = match kill_outcome {
         Some(outcome) => outcome,
         None if is_first_skippable_failure => FailureOutcome::Retry,
         None => match policy::decide_failure_outcome(kind, attempt, max_attempts, substitution) {
@@ -966,11 +975,22 @@ async fn build_failed(
             other => other,
         },
     };
-    let error = if oom_outcome == Some(FailureOutcome::Permanent) {
-        policy::OUT_OF_MEMORY_AT_ONE_CORE
-    } else {
-        error
-    };
+    let error = kill_message.as_deref().unwrap_or(error);
+    if let Some(attempt_id) = running_attempt {
+        let log_entry = match &kill_message {
+            Some(message) => format!("{log_banner}\n{message}"),
+            None => log_banner.to_owned(),
+        };
+        if let Err(e) = gradient_db::status::logging::append_to_log_chunks(
+            ctx,
+            attempt_id,
+            &policy::failure_log_entry(&log_entry),
+        )
+        .await
+        {
+            warn!(%derivation_build, error = format!("{e:#}"), "failed to append worker error to build log");
+        }
+    }
 
     if running_attempt.is_some()
         && let Err(e) = finish_latest_attempt(
@@ -986,9 +1006,9 @@ async fn build_failed(
     }
 
     match outcome {
-        FailureOutcome::RetryWithFewerCores => {
+        FailureOutcome::RetryWithFewerCores | FailureOutcome::RetryWithMoreMemory => {
             update_derivation_build_status(ctx, shared_build, BuildStatus::FailedTransient).await?;
-            info!(%derivation_build, cores = ?oom_cores, "out of memory; retried with fewer cores");
+            info!(%derivation_build, "{error}");
             return check_referencing_evals_done(ctx, derivation_id).await;
         }
         FailureOutcome::Retry => {

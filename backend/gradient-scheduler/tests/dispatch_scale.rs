@@ -533,6 +533,8 @@ fn build_worker_caps_with_metrics(architecture: &str) -> WorkerCaps {
             cpu_core_score: 1_500,
             ram_total_mb: 128_000,
             ram_free_mb: Some(96_000),
+            ram_without_jobs_mb: Some(112_000),
+            ram_without_jobs_mb_with_only_builds: Some(112_000),
             cpu_usage_pct: Some(40.0),
             disk_speed_mbps: Some(800.0),
             upload_speed_mbps: Some(100.0),

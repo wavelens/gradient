@@ -57,7 +57,7 @@ The saturation check can use live worker load and the predicted peak memory. The
 - Every assigned job can reserve its predicted peak memory for the whole duration of the job.
 - Builds keep the maximum number of cores that fit in the total memory of the workers that the project can use. Builds wait for free memory. A build can start with fewer cores only on workers that have no reservations to release. Each step can reduce the core count by one third, down to 1 core.
 - A smaller worker can take such builds with fewer cores. The core count must be at least the smallest core count of an earlier successful build of the package. Free memory must exceed measured memory by at least 47 percent.
-- After an out-of-memory kill, the next attempt can get a third fewer cores than the attempt killed.
+- Builds that ran out of memory wait for a worker that can give at least 10 percent more memory than the worker of the kill. They use all cores there. The build can run with one-third fewer cores and up to twice the memory if no such worker is available.
 - Workers with `worker.build.cgroup` sample memory for each running build every 2 seconds. They report the maximum every 10 seconds. Page cache that the kernel can free doesn't count. Workers reserve the reported peak instead for builds that go over the estimate.
 - On such a worker, reserved memory that no build has touched yet also count against the measured free memory.
 - If a build get lost together with its worker, the last reported peak remain in the history as a sample.

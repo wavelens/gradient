@@ -22,8 +22,12 @@ SELECT m.id, m.created_at, m.derivation, m.architecture, coalesce(m.pname, '') A
        m.build_time_ms, m.cpu_time_ms, m.concurrent_builds, m.cpu_core_score, m.oom_killed,
        m.worker_id, m.worker_registration, m.team_worker, m.project,
        m.required_features, m.prefer_local_build, m.output_count, m.output_nar_bytes,
-       stored.output_compressed_nar_bytes, m.cpu_ram_phases
+       stored.output_compressed_nar_bytes, m.cpu_ram_phases,
+       (job.worker_context->>'ram_available_mb')::bigint AS worker_ram_available_mb,
+       (job.worker_context->>'ram_without_jobs_mb')::bigint AS worker_ram_without_jobs_mb,
+       (job.worker_context->>'ram_total_mb')::bigint AS worker_ram_mb
 FROM derivation_metric m
+LEFT JOIN dispatched_job job ON job.id = m.dispatched_job AND m.oom_killed
 LEFT JOIN LATERAL (
     SELECT sum(path.file_size)::bigint AS output_compressed_nar_bytes
     FROM derivation_output o
@@ -62,6 +66,9 @@ struct SampleRow {
     prefer_local_build: bool,
     required_features: Vec<String>,
     cpu_ram_phases: Option<serde_json::Value>,
+    worker_ram_available_mb: Option<i64>,
+    worker_ram_without_jobs_mb: Option<i64>,
+    worker_ram_mb: Option<i64>,
 }
 
 pub(crate) async fn load_since(
@@ -94,6 +101,9 @@ impl SampleRow {
             reporting_team_worker_id: self.team_worker,
             project: self.project,
             worker_id: self.worker_id,
+            worker_ram_available_mb: positive(self.worker_ram_available_mb),
+            worker_ram_without_jobs_mb: positive(self.worker_ram_without_jobs_mb),
+            worker_ram_mb: positive(self.worker_ram_mb),
             build_ms_with_slowdown: self
                 .build_time_ms
                 .map(|ms| convert_to_reference_speed(ms, self.cpu_core_score)),

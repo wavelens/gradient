@@ -924,11 +924,15 @@ impl Scheduler {
             .draining
             .reload_from_postgres(&self.waiting_refresh_database_pool.worker_db)
             .await?;
+        let pending_memory_need_by_build = self
+            .call(|reply| SchedulerMsg::GetPendingBuildsByRequiredMemory { reply })
+            .await?;
         let unbuildables = WaitingRefresh {
             db: &self.waiting_refresh_database_pool,
             graph: &self.graph,
             memo: &self.scoring.assessments,
             progress: &self.waiting_refresh_state_between_passes,
+            pending_memory_need_by_build,
         }
         .run(&workers, draining)
         .await?;

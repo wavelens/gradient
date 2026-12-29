@@ -94,6 +94,10 @@ impl WorkerVisibleQueueCounts {
     }
 }
 
+pub(crate) fn total_ram_mb(caps: &WorkerCaps) -> Option<u64> {
+    caps.metrics.map(|metrics| metrics.ram_total_mb)
+}
+
 pub(crate) fn same_job_eligibility(a: &WorkerCaps, b: &WorkerCaps) -> bool {
     a.architectures == b.architectures
         && a.system_features == b.system_features

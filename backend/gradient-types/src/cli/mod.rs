@@ -65,7 +65,7 @@ pub use options::{
 };
 pub use outbound::OutboundConnectionArgs;
 pub use permissions::{CreatePermission, PermissionsArgs};
-pub use proto::ProtoArgs;
+pub use proto::{ASSIGNMENT_RECLAIM_GRACE, ProtoArgs};
 pub use pull_requests::PullRequestsArgs;
 pub use registration::RegistrationArgs;
 pub use s3::S3Args;

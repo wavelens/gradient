@@ -6,6 +6,7 @@
 
 use gradient_entity::build_attempt::{AttemptFailureReason, AttemptOutcome};
 use gradient_types::input::redact_credentials_in_text;
+use gradient_types::memory_kill_retries::{self, AttemptKilledForMemory, NextAttemptLimits};
 use gradient_wire::types::{BuildFailureKind, BuildMetrics};
 
 /// A healthy evaluation is spending exactly one dispatch and each disconnect is costing another.
@@ -21,9 +22,10 @@ pub(crate) struct Substitution {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum FailureOutcome {
+pub enum FailureOutcome {
     Retry,
     RetryWithFewerCores,
+    RetryWithMoreMemory,
     Permanent,
     Timeout,
     Requeue,
@@ -103,20 +105,66 @@ pub(crate) fn out_of_memory(kind: BuildFailureKind, metrics: Option<&BuildMetric
     ) && metrics.is_some_and(|m| m.oom_killed)
 }
 
-pub(crate) const OUT_OF_MEMORY_AT_ONE_CORE: &str = "ran out of memory with 1 core";
-
-/// A free retry needs fewer cores than every earlier kill. A worker ignoring the sent cores
-/// would otherwise retry at the same count without end.
-pub(crate) const fn out_of_memory_outcome(
-    cores: Option<u32>,
-    fewest_before: Option<u32>,
+/// Returns None if the kill must use up a normal attempt, because other builds may have taken the
+/// memory during the last possible attempt.
+pub fn out_of_memory_outcome(
+    kill: AttemptKilledForMemory,
+    kills_before: &[AttemptKilledForMemory],
+    other_builds_on_worker: bool,
+    max_memory_mb: Option<u64>,
 ) -> Option<FailureOutcome> {
-    match (cores, fewest_before) {
-        (Some(0 | 1), _) => Some(FailureOutcome::Permanent),
-        (Some(cores), Some(fewest)) if cores >= fewest => None,
-        (Some(_), _) => Some(FailureOutcome::RetryWithFewerCores),
-        (None, _) => None,
+    if next_attempt_limits(kill, kills_before, max_memory_mb)
+        .max_cores
+        .is_none()
+    {
+        return Some(FailureOutcome::RetryWithMoreMemory);
     }
+    if kill.cores > 1 {
+        return Some(FailureOutcome::RetryWithFewerCores);
+    }
+    if kill.is_best_possible_attempt(max_memory_mb.unwrap_or(0)) {
+        return (!other_builds_on_worker).then_some(FailureOutcome::Permanent);
+    }
+    let first_kill_at_one_core = kills_before.iter().all(|earlier| earlier.cores > 1);
+    first_kill_at_one_core.then_some(FailureOutcome::RetryWithMoreMemory)
+}
+
+fn next_attempt_limits(
+    kill: AttemptKilledForMemory,
+    kills_before: &[AttemptKilledForMemory],
+    max_memory_mb: Option<u64>,
+) -> NextAttemptLimits {
+    let kills = [kills_before, &[kill]].concat();
+    memory_kill_retries::next_attempt_limits(&kills, max_memory_mb.unwrap_or(0))
+}
+
+pub(crate) fn out_of_memory_message(
+    kill: AttemptKilledForMemory,
+    kills_before: &[AttemptKilledForMemory],
+    max_memory_mb: Option<u64>,
+    outcome: FailureOutcome,
+) -> Option<String> {
+    let next = match outcome {
+        FailureOutcome::RetryWithMoreMemory => format!(
+            "waiting for a worker with at least {} MB of free memory",
+            next_attempt_limits(kill, kills_before, max_memory_mb).min_build_memory_mb
+        ),
+        FailureOutcome::RetryWithFewerCores => {
+            "trying again with fewer cores because no available worker has more memory".to_owned()
+        }
+        FailureOutcome::Permanent => {
+            "no available worker can give the build more memory".to_owned()
+        }
+        _ => return None,
+    };
+    let peak = kill
+        .peak_ram_mb
+        .map_or_else(String::new, |mb| format!(" at {mb} MB"));
+    let cores = match kill.cores {
+        1 => "1 core".to_owned(),
+        cores => format!("{cores} cores"),
+    };
+    Some(format!("out of memory{peak} on {cores}, {next}"))
 }
 
 pub(crate) const fn retried_as(kind: BuildFailureKind, out_of_memory: bool) -> BuildFailureKind {
@@ -222,10 +270,10 @@ mod tests {
         }
     }
     use super::{
-        BuildEnd, FailureOutcome, Substitution, attempt_outcome, attempt_reason,
-        attempt_reason_for, decide_failure_outcome, failure_log_entry, history_sample,
-        inputs_unavailable_circuit_open, out_of_memory, out_of_memory_outcome, retried_as,
-        retry_backoff_elapsed, retry_failed_eval, spends_substitute_budget,
+        AttemptKilledForMemory, BuildEnd, FailureOutcome, Substitution, attempt_outcome,
+        attempt_reason, attempt_reason_for, decide_failure_outcome, failure_log_entry,
+        history_sample, inputs_unavailable_circuit_open, out_of_memory, out_of_memory_outcome,
+        retried_as, retry_backoff_elapsed, retry_failed_eval, spends_substitute_budget,
     };
     use gradient_entity::build_attempt::{AttemptFailureReason, AttemptOutcome};
     use gradient_wire::types::{BuildFailureKind, BuildMetrics};
@@ -359,34 +407,67 @@ mod tests {
     }
 
     #[test]
-    fn an_out_of_memory_kill_with_fewer_cores_than_before_retries_outside_the_budget() {
-        assert_eq!(
-            out_of_memory_outcome(Some(64), None),
-            Some(FailureOutcome::RetryWithFewerCores)
-        );
-        assert_eq!(
-            out_of_memory_outcome(Some(2), Some(3)),
-            Some(FailureOutcome::RetryWithFewerCores)
-        );
-    }
-
-    #[test]
-    fn an_out_of_memory_kill_at_one_core_is_final() {
-        assert_eq!(
-            out_of_memory_outcome(Some(1), Some(2)),
-            Some(FailureOutcome::Permanent)
-        );
-    }
-
-    #[test]
-    fn an_out_of_memory_kill_without_a_core_count_keeps_the_attempt_budget() {
-        assert_eq!(out_of_memory_outcome(None, Some(64)), None);
-    }
-
-    #[test]
-    fn a_kill_at_no_fewer_cores_than_before_keeps_the_attempt_budget() {
-        assert_eq!(out_of_memory_outcome(Some(64), Some(64)), None);
-        assert_eq!(out_of_memory_outcome(Some(64), Some(43)), None);
+    fn test_out_of_memory_outcome_table() {
+        use FailureOutcome::{Permanent, RetryWithFewerCores, RetryWithMoreMemory};
+        let kill = |(cores, available_mb, worker_mb): (u32, u64, u64)| AttemptKilledForMemory {
+            cores,
+            peak_ram_mb: (available_mb > 0).then_some(available_mb / 2),
+            ram_available_mb: (available_mb > 0).then_some(available_mb),
+            ram_without_jobs_mb: (worker_mb > 0).then_some(worker_mb),
+            ram_total_mb: None,
+        };
+        let none: &[(u32, u64, u64)] = &[];
+        let more = Some(RetryWithMoreMemory);
+        let fewer = Some(RetryWithFewerCores);
+        let last = Some(Permanent);
+        for (killed, before, other_builds, max_memory_mb, expected) in [
+            ((8, 3_000, 3_000), none, false, Some(12_000), more),
+            ((1, 3_000, 3_000), none, false, Some(12_000), more),
+            ((8, 3_000, 3_000), none, false, Some(3_200), fewer),
+            ((8, 1_000, 3_000), none, true, Some(3_000), fewer),
+            ((8, 3_000, 3_000), none, false, None, fewer),
+            ((1, 3_000, 3_000), none, false, Some(3_200), last),
+            ((1, 3_000, 3_000), none, false, None, last),
+            ((1, 3_000, 3_000), none, true, Some(3_000), None),
+            ((1, 1_000, 3_000), none, true, Some(3_000), more),
+            (
+                (1, 2_000, 3_000),
+                &[(1, 1_000, 3_000)],
+                true,
+                Some(3_000),
+                None,
+            ),
+            (
+                (1, 3_000, 3_000),
+                &[(1, 1_000, 3_000)],
+                false,
+                Some(3_000),
+                last,
+            ),
+            (
+                (2, 12_000, 12_000),
+                &[(1, 3_000, 3_000)],
+                false,
+                Some(12_000),
+                fewer,
+            ),
+            (
+                (1, 3_000, 3_000),
+                &[(2, 12_000, 12_000)],
+                false,
+                Some(12_000),
+                more,
+            ),
+            ((8, 0, 0), none, false, Some(12_000), fewer),
+            ((1, 0, 0), none, false, Some(12_000), last),
+        ] {
+            let kills_before: Vec<_> = before.iter().copied().map(kill).collect();
+            assert_eq!(
+                out_of_memory_outcome(kill(killed), &kills_before, other_builds, max_memory_mb),
+                expected,
+                "killed with (cores, available MB, worker MB) {killed:?} after {before:?}, other builds {other_builds}, best worker {max_memory_mb:?} MB"
+            );
+        }
     }
 
     #[test]

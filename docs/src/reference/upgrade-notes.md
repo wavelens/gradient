@@ -114,6 +114,7 @@ The sections for each release cover only the work that admins do after an upgrad
 - **Continue file after Run again:** The continue file of a new run can now replace the file of an earlier run. Earlier versions ignored the new file.
 - **Memory for a waiting build:** Workers now keep memory free for a waiting build in more cases. Large builds can start sooner on busy workers. Small builds can use that memory when they look likely to finish before a large build starts.
 - **Memory of tiny builds:** Workers record peak memory below 1 MB as 1 MB. Previous versions discarded this value. The scheduler sometimes did not assign such builds to workers with little memory. Update workers to record the new value.
+- **Retry after an out-of-memory kill:** Builds now wait for a larger worker after an out-of-memory kill and get all cores there. In 2.1 they only got fewer cores. Fewer cores are now for builds without a larger worker. These builds also get up to twice the memory. The message `ran out of memory with 1 core` changed to `out of memory at 1936 MB on 1 core, no available worker can give the build more memory`.
 
 ### Virtual Machines of Exec Jobs
 

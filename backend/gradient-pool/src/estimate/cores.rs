@@ -6,6 +6,7 @@
 
 use super::BuildEstimate;
 use crate::score::{InstanceContext, RamFit, RamNeed, WorkerMetricsView};
+use gradient_types::memory_kill_retries::fewer_cores;
 
 const MILLICORES_PER_CORE: f64 = 1000.0;
 pub(crate) const MIN_RESERVED_MILLICORES: u32 = 100;
@@ -38,10 +39,6 @@ fn fleet_average_cores(instance: &InstanceContext) -> Option<f64> {
     Some(instance.cpu_time_ms.w24h? / build_time_ms)
 }
 
-pub fn fewer_cores(cores: u32) -> u32 {
-    cores.saturating_sub(1).min((2 * cores).div_ceil(3)).max(1)
-}
-
 pub fn core_steps(full: u32) -> Vec<u32> {
     let mut steps = vec![full.max(1)];
     while let Some(&last) = steps.last().filter(|c| **c > 1) {
@@ -61,6 +58,7 @@ pub enum CoreCountReason {
     FitsFreeRam,
     WaitsForFreeRam,
     WaitsForLargerWorker,
+    WaitsForMoreMemory,
     RunsOnLargestRamWorker,
     CustomPolicy(String),
 }
@@ -90,7 +88,7 @@ pub struct CoreChoice {
 pub fn choose_cores(
     worker: &WorkerMetricsView,
     max_cores: Option<u32>,
-    need_with_safety_margin: impl Fn(u32) -> Option<RamNeed>,
+    need_at_with_margin: impl Fn(u32) -> Option<RamNeed>,
     unmeasured_mb: u64,
     largest_usable_worker_ram_mb: Option<u64>,
     need_at: impl Fn(u32) -> RamNeed,
@@ -104,7 +102,7 @@ pub fn choose_cores(
         worker,
         full,
         &full_core_count_reason,
-        need_with_safety_margin,
+        need_at_with_margin,
         unmeasured_mb,
         largest_usable_worker_ram_mb,
         need_at,
@@ -143,14 +141,14 @@ fn choose_cores_for_ram(
     worker: &WorkerMetricsView,
     full: u32,
     full_core_count_reason: &CoreCountReason,
-    need_with_safety_margin: impl Fn(u32) -> Option<RamNeed>,
+    need_at_with_margin: impl Fn(u32) -> Option<RamNeed>,
     unmeasured_mb: u64,
     largest_usable_worker_ram_mb: Option<u64>,
     need_at: impl Fn(u32) -> RamNeed,
 ) -> CoreChoice {
     let steps = core_steps(full);
     let smallest_step = *steps.last().expect("core_steps is never empty");
-    let choice_with_need = |cores: u32, need: RamNeed, reason: CoreCountReason| CoreChoice {
+    let make_core_choice = |cores: u32, need: RamNeed, reason: CoreCountReason| CoreChoice {
         cores,
         need,
         fit: worker.ram_fit(need.reserved_mb(unmeasured_mb)),
@@ -166,29 +164,27 @@ fn choose_cores_for_ram(
         } else {
             CoreCountReason::PredictedRamTooHigh
         };
-        let choice = choice_with_need(steps[target], need_at(steps[target]), reason);
+        let choice = make_core_choice(steps[target], need_at(steps[target]), reason);
         let highest_cores_fitting_free_ram = |need_at: &dyn Fn(u32) -> Option<RamNeed>| {
             steps[target + 1..]
                 .iter()
                 .map_while(|&cores| Some((cores, need_at(cores)?)))
-                .map(|(cores, need)| choice_with_need(cores, need, CoreCountReason::FitsFreeRam))
+                .map(|(cores, need)| make_core_choice(cores, need, CoreCountReason::FitsFreeRam))
                 .find(|c| c.fit == RamFit::Fits)
         };
         if worker.ram_total_mb > 0 && choice.need.reserved_mb(unmeasured_mb) > worker.ram_total_mb {
-            return highest_cores_fitting_free_ram(&need_with_safety_margin).unwrap_or(
-                CoreChoice {
-                    fit: RamFit::WaitsForLargerWorker,
-                    reason: CoreCountReason::WaitsForLargerWorker,
-                    ..choice
-                },
-            );
+            return highest_cores_fitting_free_ram(&need_at_with_margin).unwrap_or(CoreChoice {
+                fit: RamFit::WaitsForLargerWorker,
+                reason: CoreCountReason::WaitsForLargerWorker,
+                ..choice
+            });
         }
         if choice.fit != RamFit::DoesNotFit {
             return choice;
         }
         return highest_cores_fitting_free_ram(&|cores| Some(need_at(cores))).unwrap_or_else(
             || {
-                choice_with_need(
+                make_core_choice(
                     smallest_step,
                     need_at(smallest_step),
                     CoreCountReason::WaitsForFreeRam,

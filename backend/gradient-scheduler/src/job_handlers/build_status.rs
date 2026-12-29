@@ -573,6 +573,7 @@ impl Scheduler {
             substitute: build.substitute,
             build_context: build.build_context(),
             metrics,
+            max_memory_mb: released.max_memory_mb,
         };
         self.settle_failed(job, &failure, Some(dispatch_that_reported_failure))
             .await

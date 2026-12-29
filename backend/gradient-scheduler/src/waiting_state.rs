@@ -162,6 +162,7 @@ pub(crate) struct WaitingRefresh<'a> {
     pub(crate) graph: &'a Graph,
     pub(crate) memo: &'a Mutex<AssessmentMemo>,
     pub(crate) progress: &'a gradient_util::sync::Mutex<WaitingRefreshStateBetweenPasses>,
+    pub(crate) pending_memory_need_by_build: HashMap<DerivationBuildId, u64>,
 }
 
 impl WaitingRefresh<'_> {
@@ -252,6 +253,13 @@ impl WaitingRefresh<'_> {
             gradient_db::evaluations::counters::in_flight_counters(&self.db.worker_db, &ids)
                 .await
                 .context("read evaluation shared build counters")?;
+        let waiting_reasons_by_eval = memory_waiting_reasons_by_evaluation(
+            &self.db.worker_db,
+            &self.pending_memory_need_by_build,
+            &ids,
+        )
+        .await
+        .context("find builds waiting for more memory")?;
         let in_flight = ids.iter().copied().collect::<HashSet<_>>();
         let counted_as_building: Vec<EvaluationId> = ids
             .iter()
@@ -288,6 +296,7 @@ impl WaitingRefresh<'_> {
             project_ids_and_repository_hosts_with_https_git_credential,
             counters,
             eval_ids_with_building_builds,
+            waiting_reasons_by_eval,
             unfinished_eval_ids,
             fetched_eval_ids,
             now: gradient_types::now(),
@@ -451,6 +460,14 @@ impl WaitingRefresh<'_> {
                         )
                         .await?
                     {
+                        BuildPhase::Pending(a) if a.target == EvaluationStatus::Building => {
+                            let reason = pass
+                                .waiting_reasons_by_eval
+                                .get(&eval.id)
+                                .filter(|_| !has_building_build)
+                                .cloned();
+                            Some((a.target, a.reason.or(reason)))
+                        }
                         BuildPhase::Pending(a) => Some((a.target, a.reason)),
                         BuildPhase::Settled | BuildPhase::Unnamed => {
                             self.exec_jobs_wait(eval.id, reason.as_ref()).await?
@@ -561,7 +578,10 @@ impl WaitingRefresh<'_> {
                 .await
                 .context("count waiting exec jobs")?;
         let next = (waiting_exec_jobs > 0).then_some(WaitingReason::ExecJobs { waiting_exec_jobs });
-        let clears_stale = matches!(current, Some(WaitingReason::ExecJobs { .. }));
+        let clears_stale = matches!(
+            current,
+            Some(WaitingReason::ExecJobs { .. } | WaitingReason::MoreMemoryWorkers { .. })
+        );
         Ok((next.is_some() || clears_stale).then_some((EvaluationStatus::Building, next)))
     }
 }
@@ -618,11 +638,49 @@ struct WaitingRefreshPassSharedInputs<'a> {
     project_ids_and_repository_hosts_with_https_git_credential: HashSet<(ProjectId, String)>,
     counters: HashMap<EvaluationId, EvalCounters>,
     eval_ids_with_building_builds: HashSet<EvaluationId>,
+    waiting_reasons_by_eval: HashMap<EvaluationId, WaitingReason>,
     unfinished_eval_ids: HashSet<EvaluationId>,
     fetched_eval_ids: HashSet<EvaluationId>,
     now: chrono::NaiveDateTime,
     caps_by_project: HashMap<Option<ProjectId>, Vec<BuildWorkerCaps>>,
     has_writable_cache_by_project: HashMap<ProjectId, bool>,
+}
+
+async fn memory_waiting_reasons_by_evaluation(
+    db: &WorkerDb,
+    pending_memory_need_by_build: &HashMap<DerivationBuildId, u64>,
+    evaluations: &[EvaluationId],
+) -> Result<HashMap<EvaluationId, WaitingReason>, sea_orm::DbErr> {
+    let builds: Vec<DerivationBuildId> = pending_memory_need_by_build.keys().copied().collect();
+    let evaluations: HashSet<EvaluationId> = evaluations.iter().copied().collect();
+    let rows = gradient_db::fetch_in_chunks(&builds, |chunk| async move {
+        EBuildJob::find()
+            .select_only()
+            .columns([CBuildJob::Evaluation, CBuildJob::DerivationBuild])
+            .filter(CBuildJob::DerivationBuild.is_in(chunk))
+            .filter(CBuildJob::Aborted.eq(false))
+            .into_tuple::<(EvaluationId, DerivationBuildId)>()
+            .all(db)
+            .await
+    })
+    .await?;
+    let mut needs: HashMap<EvaluationId, (u32, u64)> = HashMap::new();
+    for (evaluation, build) in rows {
+        if evaluations.contains(&evaluation) {
+            let (builds, needed_mb) = needs.entry(evaluation).or_default();
+            *builds += 1;
+            *needed_mb = pending_memory_need_by_build[&build].max(*needed_mb);
+        }
+    }
+    let reason_of =
+        |(builds_waiting_for_memory, needed_free_memory_mb)| WaitingReason::MoreMemoryWorkers {
+            builds_waiting_for_memory,
+            needed_free_memory_mb,
+        };
+    Ok(needs
+        .into_iter()
+        .map(|(evaluation, need)| (evaluation, reason_of(need)))
+        .collect())
 }
 
 #[derive(Default)]
@@ -1521,6 +1579,8 @@ pub(crate) mod tests {
             ),
             cpu_usage_pct: None,
             ram_free_mb: None,
+            ram_without_jobs_mb: None,
+            ram_without_jobs_mb_with_only_builds: None,
             disk_space: None,
             ram_total_mb: 0,
             disk_speed_mbps: None,

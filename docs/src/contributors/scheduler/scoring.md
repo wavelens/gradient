@@ -211,7 +211,15 @@ Target step: largest where predicted RAM can fit the larger of worker's `ram_tot
 - Assign the build to the worker with RAM for all cores if scores tie.
 - The assignment can carry the chosen cores in `BuildSpec.build_cores`. The worker can build with the smaller of that value and its own `max_cores`.
 - `largest_usable_worker_ram_mb` is the total RAM of the largest connected worker that the project can use. Only workers that still accept new jobs and report RAM above 0 count. Only build jobs fetch that value.
-- The next attempt after an out-of-memory kill can get at most `next(c)` cores. Here `c` is the fewest cores among its kills.
+- Builds that ran out of memory before wait for a worker that can give at least 10 percent more memory than the workers of all kills. They can use all cores there. Busy workers, VMs that the proxy can start and workers that disconnected in the last 10 minutes are also available. Workers that an admin drains are not available.
+- The memory that a worker can offer is `ram_free_mb` plus the measured memory of the worker's own jobs. Workers that report no free memory count as 80 percent of `ram_total_mb`.
+- A VM size of a proxy counts with the memory that its VMs reported last while they ran no evaluation and no exec job. Sizes without such a report count as 80 percent of the size.
+- The memory of a kill is the higher of the measured peak and the memory that was available at build start. The size of the worker is its memory without other builds, or `ram_total_mb` for workers that reported no free memory yet.
+- Workers that rejected the build do not count for 30 minutes.
+- Larger workers connected to another server instance also count. The scheduler can't see rejections from those workers and the build can keep waiting for such a worker.
+- Every kill can take away one core step if no such worker is available. The next attempt needs 10 percent more memory than the largest kill, or almost all memory of the worker with the most memory.
+- The first retry can reserve twice the measured peak plus 10 percent. Later retries and retries without a measured peak can reserve twice the memory of the largest kill. Both stop at almost all memory of the worker.
+- Attempts with 1 core always need almost all memory of the worker with the most memory (`memory / 1.1`). The build can fail for good only after such an attempt. One worker size allows at most 6 kills from 8 cores, 8 kills from 16 cores and 12 kills from 64 cores.
 
 ## Instance Windows
 

@@ -55,6 +55,8 @@ fn worker_info_for_vm_kind(proxy: &WorkerInfo, kind: &VmKind) -> WorkerInfo {
         project_access: proxy.project_access.clone(),
         cpu_usage_pct: None,
         ram_free_mb: None,
+        ram_without_jobs_mb: None,
+        ram_without_jobs_mb_with_only_builds: None,
         disk_space: None,
         ram_total_mb: kind.ram_mb,
         disk_speed_mbps: None,

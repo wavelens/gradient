@@ -49,6 +49,10 @@ pub enum WaitingReason {
     ExecJobs {
         waiting_exec_jobs: u32,
     },
+    MoreMemoryWorkers {
+        builds_waiting_for_memory: u32,
+        needed_free_memory_mb: u64,
+    },
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
@@ -161,7 +165,9 @@ impl WaitingReason {
         use crate::EvaluationStatus::{Building, Waiting};
         let reason = value.and_then(Self::from_json)?;
         match (status, &reason) {
-            (Waiting, _) | (Building, Self::ExecJobs { .. }) => Some(reason),
+            (Waiting, _) | (Building, Self::ExecJobs { .. } | Self::MoreMemoryWorkers { .. }) => {
+                Some(reason)
+            }
             _ => None,
         }
     }

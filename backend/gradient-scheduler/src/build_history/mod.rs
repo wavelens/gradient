@@ -15,6 +15,7 @@ use arc_swap::ArcSwap;
 use gradient_db::metrics::projects_trusting_worker_credentials::load_project_ids_trusting_worker_credentials;
 use gradient_pool::estimate::{BuildEstimate, GroupKey, Model, Sample};
 use gradient_types::ids::{DerivationId, ProjectId};
+use gradient_types::memory_kill_retries::AttemptKilledForMemory;
 use sea_orm::{ConnectionTrait, DbErr};
 use tracing::warn;
 
@@ -107,8 +108,7 @@ impl BuildHistory {
     pub fn with_out_of_memory_kill(
         key: GroupKey,
         derivation: DerivationId,
-        cores: u32,
-        peak_ram_mb: u64,
+        kill: AttemptKilledForMemory,
     ) -> Self {
         let history = Self::default();
         let trusted_out_of_memory_worker_registration_id =
@@ -126,14 +126,17 @@ impl BuildHistory {
             reporting_team_worker_id: None,
             project: None,
             worker_id: "w1".into(),
+            worker_ram_available_mb: kill.ram_available_mb,
+            worker_ram_without_jobs_mb: kill.ram_without_jobs_mb,
+            worker_ram_mb: kill.ram_total_mb,
             build_ms_with_slowdown: None,
             sample: gradient_pool::estimate::Sample {
                 derivation,
                 architecture: key.architecture,
                 pname: key.pname,
                 input_pnames: key.input_pnames,
-                cores: Some(cores),
-                peak_ram_mb: Some(peak_ram_mb),
+                cores: Some(kill.cores),
+                peak_ram_mb: kill.peak_ram_mb,
                 build_ms: None,
                 reported_build_ms: None,
                 cpu_time_ms: None,
@@ -157,7 +160,7 @@ impl BuildHistory {
     ) -> BuildEstimate {
         let store = self.store();
         let mut estimate = self.model.load().estimate(key, &store.own(key, project));
-        estimate.max_cores = store.max_cores(derivation, project);
+        estimate.attempts_killed_for_memory = store.allowed_oom_kills(derivation, project);
         estimate
     }
 
@@ -170,12 +173,12 @@ impl BuildHistory {
         wanted: Vec<(K, GroupKey, DerivationId, ProjectId)>,
     ) -> Vec<(K, BuildEstimate)> {
         let mut own: HashMap<(GroupKey, ProjectId), Vec<(f64, Sample)>> = HashMap::new();
-        let wanted: Vec<(K, (GroupKey, ProjectId), Option<u32>)> = {
+        let wanted: Vec<(K, (GroupKey, ProjectId), Vec<AttemptKilledForMemory>)> = {
             let store = self.store();
             wanted
                 .into_iter()
                 .map(|(id, key, derivation, project)| {
-                    let max_cores = store.max_cores(derivation, project);
+                    let kills = store.allowed_oom_kills(derivation, project);
                     let scope = (key, project);
                     if !own.contains_key(&scope) {
                         let samples = store
@@ -186,7 +189,7 @@ impl BuildHistory {
                         own.insert(scope.clone(), samples);
                     }
 
-                    (id, scope, max_cores)
+                    (id, scope, kills)
                 })
                 .collect()
         };
@@ -202,9 +205,9 @@ impl BuildHistory {
 
         wanted
             .into_iter()
-            .map(|(id, scope, max_cores)| {
+            .map(|(id, scope, kills)| {
                 let estimate = BuildEstimate {
-                    max_cores,
+                    attempts_killed_for_memory: kills,
                     ..by_scope[&scope].clone()
                 };
                 (id, estimate)

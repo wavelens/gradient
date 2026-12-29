@@ -58,6 +58,17 @@ describe('getEstimateRowExplanations', () => {
     expect(why.cores).toContain('larger worker');
   });
 
+  it('says the build waits for more memory after an out-of-memory kill', () => {
+    const cores = (offered: Partial<WorkerContextView>) =>
+      getEstimateRowExplanations(
+        estimate({ core_count_reason: 'waits_for_more_memory', ram_need: { predicted: 30_720 } }),
+        { ...worker, ...offered },
+        instance,
+      ).cores;
+    expect(cores({ ram_without_jobs_mb: 20_480 })).toContain('at least 30.0 GiB. This worker can give at most 20.0 GiB.');
+    expect(cores({ ram_total_mb: 10_240 })).toContain('This worker can give at most 8.0 GiB.');
+  });
+
   it('says the idle worker with the most RAM runs the build as a last resort', () => {
     const why = getEstimateRowExplanations(estimate({ core_count_reason: 'runs_on_largest_ram_worker' }), worker, instance);
     expect(why.cores).toContain('with 1 core');

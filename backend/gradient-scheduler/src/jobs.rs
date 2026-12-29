@@ -16,9 +16,13 @@ use gradient_db::scheduling::build_input_closure::ClosureQueryRow;
 use gradient_entity::dispatched_job::DispatchedJobKind;
 use gradient_entity::evaluation::WalkMode;
 use gradient_entity::store_path_mapping::StorePathMapper;
+use gradient_types::cli::ASSIGNMENT_RECLAIM_GRACE;
 use gradient_types::ids::{
     ClusterAttemptId, ClusterJobId, ClusterMemberId, CommitId, DerivationBuildId, DerivationId,
     DispatchedJobId, EvaluationId, ExecJobId, ProjectId, TaskId,
+};
+use gradient_types::memory_kill_retries::{
+    AttemptKilledForMemory, NextAttemptLimits, next_attempt_limits,
 };
 use gradient_wire::JOB_COMPUTE_SINCE;
 use gradient_wire::types::{
@@ -41,7 +45,7 @@ use crate::pending_jobs::PendingJobs;
 use crate::proxy_queue_totals::{
     ProxyQueueTotals, ProxyWithVmKinds, average_became_available, same_job_eligibility_for_proxies,
 };
-use crate::worker_queued_job_counts::WorkerVisibleQueueCounts;
+use crate::worker_queued_job_counts::{WorkerVisibleQueueCounts, total_ram_mb};
 use gradient_pool::score::rules::CoreSaturationRule;
 use gradient_pool::score::rules::estimated_time::{Fallback, TimeEstimate};
 use gradient_pool::score::weights::{
@@ -476,6 +480,13 @@ impl PendingJob {
             || self.ram_need_at(REFERENCE_CORES, outputs_present),
             |c| c.need,
         )
+    }
+
+    pub fn attempts_killed_for_memory(&self) -> &[AttemptKilledForMemory] {
+        match self {
+            PendingJob::Compute(build) => &build.estimate.attempts_killed_for_memory,
+            PendingJob::Exec(_) | PendingJob::Eval(_) => &[],
+        }
     }
 
     pub fn ram_need_at(&self, cores: u32, outputs_present: bool) -> RamNeed {
@@ -1738,6 +1749,9 @@ pub struct JobTracker {
     connected_non_draining_workers_with_project_access_and_capabilities:
         Vec<(String, ProjectAccess, WorkerCaps)>,
     worker_indexes_by_total_ram_desc: Vec<usize>,
+    worker_indexes_by_build_ram_desc: Vec<usize>,
+    disconnected_workers_available_until: HashMap<String, (ProjectAccess, WorkerCaps, Instant)>,
+    other_server_workers: Vec<(String, ProjectAccess, WorkerCaps)>,
     latest_storage_backlog: StorageBacklogSnapshot,
     rejected_job_times_by_worker: HashMap<String, HashMap<String, Instant>>,
     refusals: JobRefusals,
@@ -1777,19 +1791,69 @@ impl JobTracker {
             &self.connected_non_draining_workers_with_project_access_and_capabilities,
             self.pending.values(),
         );
+        self.prune_and_record_disconnected_workers(previous);
+        for proxy in &mut self.proxies {
+            proxy.record_reported_vm_memory(
+                self.connected_non_draining_workers_with_project_access_and_capabilities
+                    .iter()
+                    .chain(&self.other_server_workers)
+                    .map(|(.., caps)| caps),
+            );
+        }
         let workers = &self.connected_non_draining_workers_with_project_access_and_capabilities;
-        let total_ram_mb = |index: usize| workers[index].2.metrics.map_or(0, |m| m.ram_total_mb);
-        let mut indexes: Vec<usize> = (0..workers.len())
-            .filter(|&index| total_ram_mb(index) > 0)
+        let indexes_desc = |ram_mb_of: &dyn Fn(&WorkerCaps) -> Option<u64>| {
+            let mut indexes: Vec<(u64, usize)> = workers
+                .iter()
+                .enumerate()
+                .filter_map(|(index, (.., caps))| Some((ram_mb_of(caps)?, index)))
+                .filter(|(ram_mb, _)| *ram_mb > 0)
+                .collect();
+            indexes.sort_unstable_by_key(|&(ram_mb, _)| std::cmp::Reverse(ram_mb));
+            indexes.into_iter().map(|(_, index)| index).collect()
+        };
+        self.worker_indexes_by_total_ram_desc = indexes_desc(&total_ram_mb);
+        self.worker_indexes_by_build_ram_desc = indexes_desc(&single_build_memory_mb);
+    }
+
+    fn prune_and_record_disconnected_workers(
+        &mut self,
+        previous: Vec<(String, ProjectAccess, WorkerCaps)>,
+    ) {
+        let now = Instant::now();
+        let connected: HashSet<&str> = self
+            .connected_non_draining_workers_with_project_access_and_capabilities
+            .iter()
+            .map(|(id, ..)| id.as_str())
             .collect();
-        indexes.sort_unstable_by_key(|&index| std::cmp::Reverse(total_ram_mb(index)));
-        self.worker_indexes_by_total_ram_desc = indexes;
+        self.disconnected_workers_available_until
+            .retain(|id, (.., until)| *until > now && !connected.contains(id.as_str()));
+        self.disconnected_workers_available_until.extend(
+            previous
+                .into_iter()
+                .filter(|(id, ..)| !connected.contains(id.as_str()))
+                .map(|(id, access, caps)| (id, (access, caps, now + ASSIGNMENT_RECLAIM_GRACE))),
+        );
+    }
+
+    pub(crate) fn forget_draining_workers(&mut self, is_draining: impl Fn(&str) -> bool) {
+        self.disconnected_workers_available_until
+            .retain(|id, _| !is_draining(id));
+    }
+
+    pub(crate) fn replace_other_server_workers(
+        &mut self,
+        workers: Vec<(String, ProjectAccess, WorkerCaps)>,
+    ) {
+        self.other_server_workers = workers;
     }
 
     pub(crate) fn replace_worker_vm_kinds(&mut self, mut proxies: Vec<ProxyWithVmKinds>) {
         proxies.retain(|proxy| !proxy.vm_kinds.is_empty());
         if same_job_eligibility_for_proxies(&self.proxies, &proxies) {
             return;
+        }
+        for proxy in &mut proxies {
+            proxy.keep_reported_vm_memory(&self.proxies);
         }
         self.proxies = proxies;
         self.recompute_proxy_queue_totals();
@@ -1871,7 +1935,89 @@ impl JobTracker {
             .iter()
             .map(|&index| &workers[index])
             .find(|(_, access, caps)| visible_to(job, access, Some(caps)))
-            .and_then(|(_, _, caps)| caps.metrics.map(|m| m.ram_total_mb))
+            .and_then(|(_, _, caps)| total_ram_mb(caps))
+    }
+
+    fn best_memory_offer(&self, job_id: &str, job: &PendingJob) -> Option<u64> {
+        let now = Instant::now();
+        let accepting_mb = self.best_memory_offer_filtered(job, |worker| {
+            !self.worker_rejected_job(worker, job_id, now)
+        });
+        let best_possible_attempt_killed = job
+            .attempts_killed_for_memory()
+            .iter()
+            .any(|kill| kill.is_best_possible_attempt(accepting_mb.unwrap_or(0)));
+        if best_possible_attempt_killed {
+            self.best_retry_memory_offer(job)
+        } else {
+            accepting_mb
+        }
+    }
+
+    pub(crate) fn best_retry_memory_offer(&self, job: &PendingJob) -> Option<u64> {
+        self.best_memory_offer_filtered(job, |_| true)
+    }
+
+    fn best_memory_offer_filtered(
+        &self,
+        job: &PendingJob,
+        includes_worker: impl Fn(&str) -> bool,
+    ) -> Option<u64> {
+        let now = Instant::now();
+        let workers = &self.connected_non_draining_workers_with_project_access_and_capabilities;
+        let usable = |id: &str, access: &ProjectAccess, caps: &WorkerCaps| {
+            includes_worker(id) && visible_to(job, access, Some(caps))
+        };
+        let connected = self
+            .worker_indexes_by_build_ram_desc
+            .iter()
+            .map(|&index| &workers[index])
+            .find(|(id, access, caps)| usable(id, access, caps));
+        let disconnected = self
+            .disconnected_workers_available_until
+            .iter()
+            .filter(|(id, (access, caps, until))| *until > now && usable(id, access, caps))
+            .map(|(_, (_, caps, _))| caps);
+        connected
+            .into_iter()
+            .chain(
+                self.other_server_workers
+                    .iter()
+                    .filter(|(id, access, caps)| usable(id, access, caps)),
+            )
+            .map(|(.., caps)| caps)
+            .chain(disconnected)
+            .filter_map(single_build_memory_mb)
+            .chain(
+                self.proxies
+                    .iter()
+                    .flat_map(|proxy| proxy.vm_memory_offers(job)),
+            )
+            .max()
+    }
+
+    pub(crate) fn pending_memory_need_by_build(&self) -> HashMap<DerivationBuildId, u64> {
+        self.pending
+            .iter()
+            .filter_map(|(job_id, job)| {
+                let (_, build) = job.derivation_build_job()?;
+                if job.attempts_killed_for_memory().is_empty() || build.substitute {
+                    return None;
+                }
+                let limits = self.next_attempt_limits(job_id, job);
+                limits
+                    .max_cores
+                    .is_none()
+                    .then_some((build.derivation_build?, limits.min_build_memory_mb))
+            })
+            .collect()
+    }
+
+    fn next_attempt_limits(&self, job_id: &str, job: &PendingJob) -> NextAttemptLimits {
+        next_attempt_limits(
+            job.attempts_killed_for_memory(),
+            self.best_memory_offer(job_id, job).unwrap_or(0),
+        )
     }
 
     #[cfg(test)]
@@ -1882,6 +2028,16 @@ impl JobTracker {
     #[cfg(test)]
     pub fn expire_all_rejection_holds(&mut self) {
         self.rejected_job_times_by_worker.clear();
+    }
+
+    #[cfg(test)]
+    pub fn disconnected_worker_count(&self) -> usize {
+        self.disconnected_workers_available_until.len()
+    }
+
+    #[cfg(test)]
+    pub fn expire_disconnected_workers(&mut self) {
+        self.disconnected_workers_available_until.clear();
     }
 
     #[cfg(test)]
@@ -2462,13 +2618,21 @@ impl JobTracker {
         job: &PendingJob,
         now: Instant,
     ) -> bool {
+        let limits = (!job.attempts_killed_for_memory().is_empty())
+            .then(|| self.next_attempt_limits(job_id, job));
+        let has_memory = |caps: &WorkerCaps| match (&limits, caps.metrics) {
+            (Some(limits), Some(metrics)) => limits
+                .reserve_memory_mb(metrics.single_build_memory_mb().unwrap_or(0))
+                .is_some(),
+            _ => worker_has_memory_for_job(job, caps),
+        };
         self.connected_non_draining_workers_with_project_access_and_capabilities
             .iter()
             .any(|(other, access, caps)| {
                 other != worker_id
                     && visible_to(job, access, Some(caps))
-                    && worker_has_memory_for_job(job, caps)
                     && !self.worker_rejected_job(other, job_id, now)
+                    && has_memory(caps)
             })
     }
 
@@ -2563,7 +2727,7 @@ impl JobTracker {
                 })
                 .filter_map(|(i, other)| {
                     let forecast = forecasts_by_worker.get(&other.worker_id)?;
-                    let start_index = |starts_now| {
+                    let build_start_index = |starts_now| {
                         forecast.first_start_index(
                             start_delay_secs,
                             self.ram_mb_beside_waiting_build(
@@ -2574,7 +2738,7 @@ impl JobTracker {
                             starts_now,
                         )
                     };
-                    let index_if_it_starts_now = start_index(true)?;
+                    let first_fit_step_without_delay = build_start_index(true)?;
                     let score_now = other
                         .time_until_free
                         .is_none()
@@ -2608,9 +2772,9 @@ impl JobTracker {
                         return None;
                     }
                     let index = if score_now.is_some() {
-                        index_if_it_starts_now
+                        first_fit_step_without_delay
                     } else {
-                        start_index(false)?
+                        build_start_index(false)?
                     };
                     Some((i, index, forecast.slots_by_free_after[index].free_after))
                 })
@@ -2867,9 +3031,13 @@ impl JobTracker {
         let project_work_share = shares.share(job.project_id());
         let ctx = JobContext {
             job: &scored_job,
-            largest_usable_worker_ram_mb: matches!(job, PendingJob::Compute(_))
-                .then(|| self.largest_visible_connected_worker_ram_mb_for_pending_job(job))
-                .flatten(),
+            largest_usable_worker_ram_mb: match job {
+                PendingJob::Compute(b) if b.estimate.attempts_killed_for_memory.is_empty() => {
+                    self.largest_visible_connected_worker_ram_mb_for_pending_job(job)
+                }
+                PendingJob::Compute(_) => self.best_memory_offer(id, job),
+                _ => None,
+            },
             ..build_scoring_job_context_for_pending_job(job, score, project_work_share, now)
         };
         let (mut breakdown, choice) = policy.score_detailed(&ctx, worker_ctx, instance);
@@ -4027,6 +4195,10 @@ impl JobTracker {
     }
 }
 
+fn single_build_memory_mb(caps: &WorkerCaps) -> Option<u64> {
+    caps.metrics?.single_build_memory_mb()
+}
+
 fn worker_has_memory_for_job(job: &PendingJob, caps: &WorkerCaps) -> bool {
     caps.metrics.as_ref().is_none_or(|metrics| {
         let need = job.ram_need_at(metrics.full_cores(), false).reserved_mb(0);
@@ -4712,11 +4884,12 @@ mod tests {
         tracker.learn_estimates(history.estimate_all(wanted));
     }
 
-    fn max_cores_of(tracker: &JobTracker, job_id: &str) -> Option<u32> {
+    fn out_of_memory_attempt_core_counts(tracker: &JobTracker, job_id: &str) -> Vec<u32> {
         let Some(PendingJob::Compute(build)) = tracker.pending_job(job_id) else {
             unreachable!()
         };
-        build.estimate.max_cores
+        let kills = &build.estimate.attempts_killed_for_memory;
+        kills.iter().map(|kill| kill.cores).collect()
     }
 
     #[test]
@@ -4757,14 +4930,18 @@ mod tests {
                 traits: Default::default(),
             },
             killed,
-            64,
-            100_000,
+            gradient_types::memory_kill_retries::AttemptKilledForMemory {
+                cores: 64,
+                peak_ram_mb: Some(100_000),
+                ram_total_mb: Some(128_000),
+                ..Default::default()
+            },
         );
 
         refresh_estimates(&mut tracker, &history);
 
-        assert_eq!(max_cores_of(&tracker, "torch"), Some(43));
-        assert_eq!(max_cores_of(&tracker, "torch-again"), None);
+        assert_eq!(out_of_memory_attempt_core_counts(&tracker, "torch"), [64]);
+        assert!(out_of_memory_attempt_core_counts(&tracker, "torch-again").is_empty());
     }
 
     #[tokio::test]
@@ -4780,8 +4957,12 @@ mod tests {
                 traits: Default::default(),
             },
             killed,
-            64,
-            100_000,
+            gradient_types::memory_kill_retries::AttemptKilledForMemory {
+                cores: 64,
+                peak_ram_mb: Some(100_000),
+                ram_total_mb: Some(128_000),
+                ..Default::default()
+            },
         );
 
         let wanted: Vec<String> = tracker

@@ -5,12 +5,13 @@
  */
 
 use gradient_entity::build::BuildStatus;
+use gradient_entity::evaluation::EvaluationStatus;
 use gradient_entity::ids::{EvaluationId, ProjectId};
 use gradient_fixtures::shape::shape;
 use gradient_pool::score::RamNeed;
 use gradient_wire::types::{BuildFailureKind, BuildMetrics, JobKind, JobPhase};
 
-use super::{A, A_OUT, B, B_OUT, CaseShapes, SchedulerCase, failure, span, w_build};
+use super::{A, A_OUT, B, B_OUT, CaseShapes, SchedulerCase, failure, output_nar, span, w_build};
 use crate::jobs::Assignment;
 
 const W1: &str = "w1";
@@ -19,7 +20,12 @@ const WORKER_ID_IN_OTHER_PROJECT: &str = "w-other-project";
 const TEAM_WORKER_ID_SHARED_WITH_PROJECTS: &str = "w-team";
 const LARGEST_WORKER_ID_WITH_16000_MB_RAM: &str = "w-largest";
 const TEAM_WORKER_ID_ALSO_REGISTERED_FOR_PROJECT: &str = "w-team-registered";
-const OUT_OF_MEMORY_AT_ONE_CORE: &str = "ran out of memory with 1 core";
+
+fn out_of_memory_text_at_one_core(peak_ram_mb: u64) -> String {
+    format!(
+        "out of memory at {peak_ram_mb} MB on 1 core, no available worker can give the build more memory"
+    )
+}
 
 async fn start(seed: gradient_fixtures::shape::Shape) -> SchedulerCase {
     SchedulerCase::start_with(seed, |c| c.build.retry_backoff_secs = 0).await
@@ -40,12 +46,25 @@ async fn offer_job_and_hand_out_without_building_update(
 }
 
 async fn kill(case: &SchedulerCase, worker: &str, taken: &Assignment, cores: Option<u32>) {
-    let metrics = BuildMetrics {
-        oom_killed: true,
-        peak_ram_mb: Some(100_000),
-        build_cores: cores,
-        ..Default::default()
-    };
+    report_build_killed_out_of_memory(
+        case,
+        worker,
+        taken,
+        BuildMetrics {
+            peak_ram_mb: Some(100_000),
+            build_cores: cores,
+            ..Default::default()
+        },
+    )
+    .await;
+}
+
+async fn report_build_killed_out_of_memory(
+    case: &SchedulerCase,
+    worker: &str,
+    taken: &Assignment,
+    metrics: BuildMetrics,
+) {
     case.fail(
         worker,
         taken.job_id(),
@@ -54,10 +73,29 @@ async fn kill(case: &SchedulerCase, worker: &str, taken: &Assignment, cores: Opt
             .error("oom")
             .spans(vec![span(JobPhase::Build, 0, 1)])
             .elapsed_ms(1)
-            .metrics(metrics),
+            .metrics(BuildMetrics {
+                oom_killed: true,
+                ..metrics
+            }),
     )
     .await;
     case.requeue_transient_retries().await;
+}
+
+async fn run_small_worker_build_expect_oom(case: &SchedulerCase, cores: u32) {
+    let taken = dispatch(case, W1).await.expect("W1 takes A");
+    assert_eq!(sent_cores(&taken), Some(cores), "cores sent to W1");
+    report_build_killed_out_of_memory(
+        case,
+        W1,
+        &taken,
+        BuildMetrics {
+            peak_ram_mb: Some(1_936),
+            build_cores: Some(cores),
+            ..Default::default()
+        },
+    )
+    .await;
 }
 
 fn sent_cores(taken: &Assignment) -> Option<u32> {
@@ -120,8 +158,8 @@ async fn e02_an_out_of_memory_kill_at_one_core_fails_the_build() {
         "after 2: sb(A).status"
     );
     assert_eq!(
-        last_failure_message(&case, A).await.as_deref(),
-        Some(OUT_OF_MEMORY_AT_ONE_CORE),
+        last_failure_message(&case, A).await,
+        Some(out_of_memory_text_at_one_core(8_000)),
         "after 2: failure message"
     );
     assert!(
@@ -163,8 +201,8 @@ async fn e03_a_build_killed_at_every_step_ends_after_twelve_dispatches() {
         "after 1: sb(A) status and attempt"
     );
     assert_eq!(
-        last_failure_message(&case, A).await.as_deref(),
-        Some(OUT_OF_MEMORY_AT_ONE_CORE),
+        last_failure_message(&case, A).await,
+        Some(out_of_memory_text_at_one_core(100_000)),
         "after 1: failure message"
     );
     assert_eq!(
@@ -629,8 +667,8 @@ async fn e17_build_predicted_larger_than_every_project_worker_is_dispatched_to_l
         "After 1: sb(A).status"
     );
     assert_eq!(
-        last_failure_message(&case, A).await.as_deref(),
-        Some(OUT_OF_MEMORY_AT_ONE_CORE),
+        last_failure_message(&case, A).await,
+        Some(out_of_memory_text_at_one_core(16_000)),
         "After 1: failure message"
     );
     case.check("step 1").await;
@@ -664,8 +702,8 @@ async fn run_out_of_memory_case_collect_dispatched_core_counts_and_assert_failed
         "After 1: sb(A).status"
     );
     assert_eq!(
-        last_failure_message(&case, A).await.as_deref(),
-        Some(OUT_OF_MEMORY_AT_ONE_CORE),
+        last_failure_message(&case, A).await,
+        Some(out_of_memory_text_at_one_core(64_000)),
         "After 1: failure message"
     );
     case.check("step 1").await;
@@ -733,8 +771,8 @@ async fn e20_zero_used_cores_with_oom_mark_spends_attempt_without_out_of_memory_
         "after 3: sb(A) status and attempt"
     );
     assert_ne!(
-        last_failure_message(&case, A).await.as_deref(),
-        Some(OUT_OF_MEMORY_AT_ONE_CORE),
+        last_failure_message(&case, A).await,
+        Some(out_of_memory_text_at_one_core(64_000)),
         "after 3: The reported 0 cores do not come from an out-of-memory kill at 1 core."
     );
     case.check("step 3").await;
@@ -872,6 +910,383 @@ async fn worker_with_overreported_cores_at_every_oom_kill_still_fails_permanentl
         "After 1: sb(A).status"
     );
     case.check("step 1").await;
+
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn killed_build_retries_on_worker_with_more_memory_and_all_cores() {
+    let case = start(shape().one(EvaluationId::now_v7(), A, A_OUT)).await;
+    case.connect(W1, w_build().cpus(8).ram_total_mb(3_000))
+        .await;
+    case.connect(W2, w_build().cpus(8).ram_total_mb(12_000))
+        .await;
+
+    run_small_worker_build_expect_oom(&case, 8).await;
+    assert_eq!(
+        last_failure_message(&case, A).await.as_deref(),
+        Some(
+            "out of memory at 1936 MB on 8 cores, waiting for a worker with at least 3300 MB of free memory"
+        ),
+        "after 1: failure message"
+    );
+
+    assert!(
+        dispatch(&case, W1).await.is_none(),
+        "after 2: W1 leaves A to the worker with more memory"
+    );
+    let retry = dispatch(&case, W2).await.expect("after 3: W2 takes A");
+    assert_eq!(sent_cores(&retry), Some(8), "after 3: cores sent");
+    assert_eq!(case.sb(A).await.attempt, 0, "after 3: attempt");
+    case.check("step 3").await;
+
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn retries_out_of_memory_build_on_more_memory_worker() {
+    let case = start(shape().one(EvaluationId::now_v7(), A, A_OUT)).await;
+    case.connect(W1, w_build().cpus(1).ram_total_mb(3_000))
+        .await;
+    case.connect(W2, w_build().cpus(2).ram_total_mb(12_000))
+        .await;
+
+    run_small_worker_build_expect_oom(&case, 1).await;
+    assert_ne!(
+        case.sb(A).await.status,
+        BuildStatus::FailedPermanent,
+        "after 1: a kill at 1 core is not final with a larger worker"
+    );
+
+    let mut sent = Vec::new();
+    while sent.len() < 10 {
+        assert!(dispatch(&case, W1).await.is_none(), "W1 is too small for A");
+        let Some(taken) = dispatch(&case, W2).await else {
+            break;
+        };
+        let cores = sent_cores(&taken);
+        sent.push(cores.unwrap_or(0));
+        kill(&case, W2, &taken, cores).await;
+    }
+    assert_eq!(sent, vec![2, 1], "after 2: cores sent to W2");
+    let shared = case.sb(A).await;
+    assert_eq!(
+        (shared.status, shared.attempt),
+        (BuildStatus::FailedPermanent, 0),
+        "after 2: sb(A) status and attempt"
+    );
+    case.check("step 2").await;
+
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn ignores_wrong_workers_and_retries_with_fewer_cores() {
+    let evaluation = EvaluationId::now_v7();
+    let other_evaluation = EvaluationId::now_v7();
+    let case = start(
+        shape()
+            .one(other_evaluation, B, B_OUT)
+            .one(evaluation, A, A_OUT),
+    )
+    .await;
+    let project = case.db.project_of(evaluation).await;
+    let other_project = case.db.project_of(other_evaluation).await;
+    case.connect_for_projects(W1, w_build().cpus(8).ram_total_mb(3_000), &[project])
+        .await;
+    case.connect_for_projects(
+        WORKER_ID_IN_OTHER_PROJECT,
+        w_build().cpus(8).ram_total_mb(64_000),
+        &[other_project],
+    )
+    .await;
+    case.connect(
+        W2,
+        w_build().cpus(8).ram_total_mb(64_000).arch(&[super::ARM]),
+    )
+    .await;
+
+    run_small_worker_build_expect_oom(&case, 8).await;
+    assert_eq!(
+        last_failure_message(&case, A).await.as_deref(),
+        Some(
+            "out of memory at 1936 MB on 8 cores, trying again with fewer cores because no available worker has more memory"
+        ),
+        "after 1: failure message"
+    );
+    let retry = dispatch(&case, W1).await.expect("after 2: W1 takes A");
+    assert_eq!(sent_cores(&retry), Some(6), "after 2: cores sent");
+    case.check("step 2").await;
+
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn killed_build_waits_for_larger_busy_worker() {
+    let evaluation = EvaluationId::now_v7();
+    let other_evaluation = EvaluationId::now_v7();
+    let case = start(
+        shape()
+            .one(other_evaluation, B, B_OUT)
+            .one(evaluation, A, A_OUT),
+    )
+    .await;
+    let project = case.db.project_of(evaluation).await;
+    case.connect(W2, w_build().cpus(8).ram_total_mb(12_000))
+        .await;
+    case.connect_for_projects(W1, w_build().cpus(8).ram_total_mb(3_000), &[project])
+        .await;
+    run_small_worker_build_expect_oom(&case, 8).await;
+    case.disconnect(W1).await;
+    let running = dispatch(&case, W2)
+        .await
+        .expect("after 1: W2 takes a build");
+    if running.job_id() != crate::jobs::build_job_key(case.sb(B).await.id) {
+        panic!("after 1: W2 runs B, not {}", running.job_id());
+    }
+    case.connect_for_projects(W1, w_build().cpus(8).ram_total_mb(3_000), &[project])
+        .await;
+
+    assert!(
+        dispatch(&case, W1).await.is_none(),
+        "after 2: A waits for the busy W2"
+    );
+    case.commit_nar(output_nar(B, B_OUT)).await;
+    case.complete(W2, running.job_id(), running.assignment_id(), Vec::new(), 5)
+        .await;
+    let retry = dispatch(&case, W2).await.expect("after 3: W2 takes A");
+    assert_eq!(sent_cores(&retry), Some(8), "after 3: cores sent");
+    case.check("step 3").await;
+
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn larger_vm_proxy_can_start_is_larger_worker() {
+    let case = start(shape().one(EvaluationId::now_v7(), A, A_OUT)).await;
+    case.connect(W1, w_build().cpus(1).ram_total_mb(3_000))
+        .await;
+    case.connect_proxy_with_vm_kinds("proxy", vec![super::x86_64_linux_vm_kind()])
+        .await;
+    case.wait_for_work_totals("proxy", |totals| totals.queued.is_empty())
+        .await;
+
+    run_small_worker_build_expect_oom(&case, 1).await;
+    assert_ne!(
+        case.sb(A).await.status,
+        BuildStatus::FailedPermanent,
+        "after 1: a VM of the proxy has more memory"
+    );
+    assert!(
+        dispatch(&case, W1).await.is_none(),
+        "after 2: A waits for the VM"
+    );
+    case.wait_for_work_totals("proxy", |totals| !totals.queued.is_empty())
+        .await;
+
+    case.connect_added_worker(W2, "proxy", w_build().cpus(4).ram_total_mb(8_192))
+        .await;
+    let retry = dispatch(&case, W2).await.expect("after 3: the VM takes A");
+    assert_eq!(sent_cores(&retry), Some(4), "after 3: cores sent");
+    case.check("step 3").await;
+
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn oom_kill_one_core_uses_normal_attempt_with_other_builds() {
+    let case = start(shape().one(EvaluationId::now_v7(), A, A_OUT)).await;
+    case.connect(W1, w_build().cpus(1).ram_total_mb(8_000))
+        .await;
+
+    for (concurrent_builds, failed_for_good, attempt) in
+        [(2, false, 1), (1, false, 2), (0, true, 2)]
+    {
+        let taken = dispatch(&case, W1).await.expect("W1 takes A");
+        report_build_killed_out_of_memory(
+            &case,
+            W1,
+            &taken,
+            BuildMetrics {
+                peak_ram_mb: Some(1_000),
+                build_cores: Some(1),
+                concurrent_builds: Some(concurrent_builds),
+                ..Default::default()
+            },
+        )
+        .await;
+        let shared = case.sb(A).await;
+        assert_eq!(
+            (
+                shared.status == BuildStatus::FailedPermanent,
+                shared.attempt
+            ),
+            (failed_for_good, attempt),
+            "{concurrent_builds} other builds ran beside A"
+        );
+    }
+    case.check("step 3").await;
+
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn killed_build_goes_back_to_smaller_worker_after_rejection_by_larger_worker() {
+    let case = start(shape().one(EvaluationId::now_v7(), A, A_OUT)).await;
+    case.connect(W1, w_build().cpus(8).ram_total_mb(3_000))
+        .await;
+    case.connect(W2, w_build().cpus(8).ram_total_mb(12_000))
+        .await;
+    run_small_worker_build_expect_oom(&case, 8).await;
+    assert!(
+        dispatch(&case, W1).await.is_none(),
+        "after 1: A waits for W2"
+    );
+
+    let rejected = offer_job_and_hand_out_without_building_update(&case, W2)
+        .await
+        .expect("after 2: W2 takes A");
+    case.reject(W2, rejected.job_id()).await;
+    case.wait_for_scheduler().await;
+
+    let retry = dispatch(&case, W1).await.expect("after 3: W1 takes A");
+    assert_eq!(sent_cores(&retry), Some(6), "after 3: cores sent");
+    case.check("step 3").await;
+
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn killed_build_waits_without_new_attempts_while_larger_worker_restarts() {
+    let case = start(shape().one(EvaluationId::now_v7(), A, A_OUT)).await;
+    case.connect(W1, w_build().cpus(1).ram_total_mb(3_000))
+        .await;
+    case.connect(W2, w_build().cpus(2).ram_total_mb(12_000))
+        .await;
+    case.disconnect(W2).await;
+
+    run_small_worker_build_expect_oom(&case, 1).await;
+    let shared = case.sb(A).await;
+    assert_eq!(
+        (
+            shared.status == BuildStatus::FailedPermanent,
+            shared.attempt
+        ),
+        (false, 0),
+        "after 1: the kill at 1 core uses no normal attempt"
+    );
+    assert!(
+        dispatch(&case, W1).await.is_none(),
+        "after 2: A waits for W2"
+    );
+
+    case.connect(W2, w_build().cpus(2).ram_total_mb(12_000))
+        .await;
+    let retry = dispatch(&case, W2).await.expect("after 3: W2 takes A");
+    assert_eq!(sent_cores(&retry), Some(2), "after 3: cores sent");
+    case.check("step 3").await;
+
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn killed_build_waits_for_larger_worker_of_another_server_instance() {
+    let evaluation = EvaluationId::now_v7();
+    let case = start(shape().one(evaluation, A, A_OUT)).await;
+    let second = case.second_instance().await;
+    case.connect(W1, w_build().cpus(1).ram_total_mb(3_000))
+        .await;
+    let project = case.db.project_of(evaluation).await;
+    second
+        .connect_for_projects(W2, w_build().cpus(2).ram_total_mb(12_000), &[project])
+        .await;
+    second
+        .scheduler
+        .publish_changed_worker_states()
+        .await
+        .expect("the second instance writes its worker state");
+    case.scheduler
+        .sync_other_instance_workers()
+        .await
+        .expect("the first instance reads the state of W2");
+
+    run_small_worker_build_expect_oom(&case, 1).await;
+    assert_ne!(
+        case.sb(A).await.status,
+        BuildStatus::FailedPermanent,
+        "after 1: W2 on the other instance has more memory"
+    );
+    assert!(
+        dispatch(&case, W1).await.is_none(),
+        "after 2: A waits for W2"
+    );
+    second.resync_startable_set().await;
+    let retry = dispatch(&second, W2).await.expect("after 3: W2 takes A");
+    assert_eq!(sent_cores(&retry), Some(2), "after 3: cores sent");
+
+    second.finish().await;
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn evaluation_shows_wait_for_worker_with_more_memory_until_build_starts() {
+    let evaluation = EvaluationId::now_v7();
+    let case = start(shape().one(evaluation, A, A_OUT)).await;
+    case.connect(W1, w_build().cpus(8).ram_total_mb(3_000))
+        .await;
+    case.connect(W2, w_build().cpus(8).ram_total_mb(12_000))
+        .await;
+    case.refresh_waiting_state().await;
+    let shown = async || {
+        let evaluation = case.evaluation(evaluation).await;
+        (evaluation.status, evaluation.waiting_reason)
+    };
+    assert_eq!(
+        shown().await,
+        (EvaluationStatus::Building, None),
+        "after 1: a build that never ran out of memory"
+    );
+
+    run_small_worker_build_expect_oom(&case, 8).await;
+    case.admit_startable_moves().await;
+    case.refresh_waiting_state().await;
+    assert_eq!(
+        shown().await,
+        (
+            EvaluationStatus::Building,
+            Some(serde_json::json!({
+                "kind": "more_memory_workers",
+                "builds_waiting_for_memory": 1,
+                "needed_free_memory_mb": 3_300,
+            }))
+        ),
+        "after 2: A waits for W2"
+    );
+    case.check("step 2").await;
+
+    let waits_for_memory = shown().await;
+    case.db
+        .execute(&format!(
+            "UPDATE evaluation SET building_shared_builds = building_shared_builds + 1 \
+             WHERE id = '{evaluation}'"
+        ))
+        .await;
+    case.refresh_waiting_state().await;
+    assert_eq!(
+        shown().await,
+        waits_for_memory,
+        "after 3: the counter names a running build that no worker has"
+    );
+    case.check("step 3").await;
+
+    dispatch(&case, W2).await.expect("after 4: W2 takes A");
+    case.refresh_waiting_state().await;
+    assert_eq!(
+        shown().await,
+        (EvaluationStatus::Building, None),
+        "after 4: A runs on W2"
+    );
+    case.check("step 4").await;
 
     case.finish().await;
 }

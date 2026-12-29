@@ -8,7 +8,7 @@ import type { UrlTree } from '@angular/router';
 import { Permission, UnmetRequirement, WaitingReason } from '@core/models';
 import { unmetParts } from '@features/exec-jobs/exec-job-status';
 import { links } from '@shared/routing';
-import { plural } from '@shared/text';
+import { formatMebibytes, plural } from '@shared/text';
 
 export interface WaitingAccess {
   projectPermissions: readonly Permission[];
@@ -50,6 +50,7 @@ const EVAL_WORKER_WAIT_TITLE: Record<Extract<WaitingReason, { kind: 'eval_worker
 const EXEC_WORKER_WAIT_TITLE = 'Waiting for exec worker';
 const MANUAL_START_WAIT_TITLE = 'Waiting for manual start';
 const EXEC_JOBS_WAIT_TITLE = 'Waiting for exec jobs';
+const MORE_MEMORY_WAIT_TITLE = 'Waiting for more memory';
 const freeDevicesWait = (workers: number) => `Waiting for free devices on ${plural(workers, 'worker')}`;
 
 // Short wait reason for a row that already shows labels and devices as badges.
@@ -66,6 +67,8 @@ export function waitingReasonText(reason: WaitingReason | null | undefined): str
       return MANUAL_START_WAIT_TITLE;
     case 'exec_jobs':
       return EXEC_JOBS_WAIT_TITLE;
+    case 'more_memory_workers':
+      return MORE_MEMORY_WAIT_TITLE;
     default:
       return null;
   }
@@ -206,6 +209,13 @@ export function explainWaiting(reason: WaitingReason | null | undefined, project
         requirements: [],
         action: null,
         hint: null,
+      };
+    case 'more_memory_workers':
+      return {
+        title: MORE_MEMORY_WAIT_TITLE,
+        detail: `${plural(reason.builds_waiting_for_memory, 'build')} ran out of memory. ${reason.builds_waiting_for_memory === 1 ? 'It needs' : 'They need'} a worker with at least ${formatMebibytes(reason.needed_free_memory_mb)} of free memory. The worker can be busy or not connected yet.`,
+        requirements: [],
+        ...forWorkerAdmin(workerAction(project), 'Ask a project admin to register a worker with more memory.'),
       };
   }
 }

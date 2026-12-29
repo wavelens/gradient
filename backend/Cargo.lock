@@ -2985,6 +2985,7 @@ dependencies = [
  "gradient-wire",
  "proptest",
  "ractor",
+ "rand 0.10.3",
  "reqwest",
  "sea-orm",
  "serde",

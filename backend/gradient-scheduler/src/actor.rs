@@ -39,6 +39,7 @@ use crate::jobs::{
     Reattached, RefusedAndRevokedReattachedJobs, RevokedJobs, WorkerJobScore,
     score_worker_job_by_missing_inputs, visible_to, worker_capability_flags_allow_job,
 };
+use crate::loops::caps_of;
 use crate::missing_download_paths::collect_missing_paths;
 use crate::proxy_queue_totals::{ProxyWithVmKinds, expected_fetch_work, expected_work};
 use crate::proxy_running_totals::{
@@ -145,6 +146,7 @@ pub enum UnclaimedReason {
 pub struct Released {
     pub job: Option<PendingJob>,
     pub worker_idle: bool,
+    pub max_memory_mb: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -665,6 +667,9 @@ pub enum SchedulerMsg {
         cluster: gradient_types::ids::ClusterJobId,
         reply: RpcReplyPort<Option<crate::cluster::PendingCluster>>,
     },
+    GetPendingBuildsByRequiredMemory {
+        reply: RpcReplyPort<HashMap<gradient_types::ids::DerivationBuildId, u64>>,
+    },
     RecentDecisions {
         reply: RpcReplyPort<Vec<AssignDecision>>,
     },
@@ -808,6 +813,7 @@ impl SchedulerMsg {
             Self::ExpireRejectionHolds { .. } => "ExpireRejectionHolds",
             #[cfg(test)]
             Self::WaitingCluster { .. } => "WaitingCluster",
+            Self::GetPendingBuildsByRequiredMemory { .. } => "GetPendingBuildsByRequiredMemory",
             Self::RecentDecisions { .. } => "RecentDecisions",
             Self::CandidateDetail { .. } => "CandidateDetail",
             Self::BumpRescore { .. } => "BumpRescore",
@@ -1069,6 +1075,8 @@ impl SchedulerCore {
         self.tracker.replace_connected_workers(
             self.collect_connected_non_draining_worker_access_and_capabilities(),
         );
+        self.tracker
+            .forget_draining_workers(|id| self.pool.is_connected(id));
     }
 
     fn worker_supports_v75(&self, worker: &str) -> bool {
@@ -2959,6 +2967,14 @@ impl CoreActor {
                 metrics,
                 reply,
             } => {
+                core.pool
+                    .observe_build_ram(&worker, metrics.build_peak_ram_mb);
+                let now = Instant::now();
+                core.pool.update_running_build_usage(
+                    &worker,
+                    metrics.running_build_cpu_ram_samples,
+                    now,
+                );
                 core.pool.update_metrics(
                     &worker,
                     metrics.cpu_usage_pct,
@@ -2968,14 +2984,6 @@ impl CoreActor {
                     metrics.download_speed_mbps,
                 );
                 core.pool.update_disk_space(&worker, metrics.disk_space);
-                core.pool
-                    .observe_build_ram(&worker, metrics.build_peak_ram_mb);
-                let now = Instant::now();
-                core.pool.update_running_build_usage(
-                    &worker,
-                    metrics.running_build_cpu_ram_samples,
-                    now,
-                );
                 if core
                     .pool
                     .running_build_phase_timelines(&worker, now)
@@ -3011,6 +3019,8 @@ impl CoreActor {
                 reply,
             } => {
                 core.pool.set_vm_kinds(&proxy_worker_id, kinds);
+                let proxies = core.all_proxies_with_vm_kinds();
+                core.tracker.replace_worker_vm_kinds(proxies);
                 let _ = reply.send(());
             }
             SchedulerMsg::GetConnectedWorkers { reply } => {
@@ -3228,7 +3238,15 @@ impl CoreActor {
                     .then(|| core.tracker.remove_active(&job_id))
                     .flatten()
                     .or_else(|| core.tracker.take_finished_job(&worker, &job_id));
-                let _ = reply.send(Released { job, worker_idle });
+                core.rebuild_worker_list();
+                let max_memory_mb = job
+                    .as_ref()
+                    .and_then(|job| core.tracker.best_retry_memory_offer(job));
+                let _ = reply.send(Released {
+                    job,
+                    worker_idle,
+                    max_memory_mb,
+                });
             }
             SchedulerMsg::JobFinished {
                 worker,
@@ -3541,6 +3559,26 @@ impl CoreActor {
                 let _ = reply.send(running_jobs);
             }
             SchedulerMsg::SetOtherInstanceStates { states } => {
+                core.tracker.replace_other_server_workers(
+                    states
+                        .iter()
+                        .map(|state| &state.worker)
+                        .filter(|worker| !worker.draining && !worker.manages_workers)
+                        .map(|worker| {
+                            let caps = WorkerCaps {
+                                metrics: Some(WorkerMetricsView {
+                                    ram_total_mb: worker.ram_total_mb,
+                                    ram_without_jobs_mb: worker.ram_without_jobs_mb,
+                                    ram_without_jobs_mb_with_only_builds: worker
+                                        .ram_without_jobs_mb_with_only_builds,
+                                    ..WorkerMetricsView::default()
+                                }),
+                                ..caps_of(worker)
+                            };
+                            (worker.id.clone(), worker.project_access.clone(), caps)
+                        })
+                        .collect(),
+                );
                 core.set_remote_worker_states(states);
                 for last in core.last_sent_work_totals_by_proxy.values_mut() {
                     last.clear_wait_for_worker_states();
@@ -3651,6 +3689,9 @@ impl CoreActor {
             SchedulerMsg::WaitingCluster { cluster, reply } => {
                 let _ = reply.send(core.tracker.waiting_cluster(cluster).cloned());
             }
+            SchedulerMsg::GetPendingBuildsByRequiredMemory { reply } => {
+                let _ = reply.send(core.tracker.pending_memory_need_by_build());
+            }
             SchedulerMsg::RecentDecisions { reply } => {
                 let _ = reply.send(core.tracker.recent_decisions());
             }
@@ -3695,7 +3736,12 @@ mod tests {
     use super::*;
     use crate::cases::count_of;
     use crate::test_jobs::{build_job, port};
-    use gradient_pool::estimate::{BuildEstimate, CoreEffect, LogCurve};
+    use gradient_graph::policy::{FailureOutcome, out_of_memory_outcome};
+    use gradient_pool::estimate::{
+        BuildEstimate, CoreCountReason, CoreEffect, LogCurve, core_steps,
+    };
+    use gradient_types::memory_kill_retries::{AttemptKilledForMemory, fewer_cores};
+    use rand::{RngExt, SeedableRng};
     use std::num::NonZeroUsize;
 
     #[test]
@@ -4323,7 +4369,13 @@ mod tests {
                     core_effect: gradient_pool::estimate::CoreEffect::Exponent(-1.0),
                     ..Default::default()
                 }),
-                max_cores: Some(8),
+                attempts_killed_for_memory: vec![AttemptKilledForMemory {
+                    cores: 12,
+                    peak_ram_mb: None,
+                    ram_available_mb: None,
+                    ram_without_jobs_mb: None,
+                    ram_total_mb: None,
+                }],
                 usage_phases: vec![phase, phase],
                 ..job.estimate.clone()
             };
@@ -5078,29 +5130,43 @@ mod tests {
         }
     }
 
+    fn register_worker_without_metrics(
+        core: &mut SchedulerCore,
+        (id, cpu_count, ram_total_mb): (&str, u32, u64),
+    ) {
+        core.pool.register(
+            id.into(),
+            build_capabilities(),
+            ProjectAccess::AllProjects,
+            port().0,
+        );
+        core.update_capabilities(
+            id,
+            gradient_pool::WorkerProfile {
+                cpu_count,
+                ram_total_mb,
+                ..sixteen_core_profile()
+            },
+        );
+        set_all_job_limits(core, id);
+        core.pool
+            .update_running_build_usage(id, Some(Vec::new()), Instant::now());
+    }
+
+    fn register_idle_worker(
+        core: &mut SchedulerCore,
+        (id, cpu_count, ram_total_mb, ram_free_mb): (&str, u32, u64, u64),
+    ) {
+        register_worker_without_metrics(core, (id, cpu_count, ram_total_mb));
+        core.pool
+            .update_metrics(id, 0.0, ram_free_mb, None, None, None);
+    }
+
     fn core_with_idle_workers(workers: &[(&str, u32, u64, u64)]) -> SchedulerCore {
         let mut core = core_with_a_128_gb_worker();
         core.pool.unregister("w1");
-        for (id, cpu_count, ram_total_mb, ram_free_mb) in workers {
-            core.pool.register(
-                (*id).into(),
-                build_capabilities(),
-                ProjectAccess::AllProjects,
-                port().0,
-            );
-            core.update_capabilities(
-                id,
-                gradient_pool::WorkerProfile {
-                    cpu_count: *cpu_count,
-                    ram_total_mb: *ram_total_mb,
-                    ..sixteen_core_profile()
-                },
-            );
-            set_all_job_limits(&mut core, id);
-            core.pool
-                .update_metrics(id, 0.0, *ram_free_mb, None, None, None);
-            core.pool
-                .update_running_build_usage(id, Some(Vec::new()), Instant::now());
+        for worker in workers {
+            register_idle_worker(&mut core, *worker);
         }
         core.rebuild_worker_list();
         core
@@ -5158,7 +5224,7 @@ mod tests {
         }
     }
 
-    fn three_previous_builds_estimate(cores: u32, peak_ram_mb: f64) -> BuildEstimate {
+    fn estimate_from_three_builds(cores: u32, peak_ram_mb: f64) -> BuildEstimate {
         let estimate = previous_build_estimate(cores, peak_ram_mb);
         BuildEstimate {
             ram: estimate.ram.map(|curve| LogCurve {
@@ -5183,7 +5249,7 @@ mod tests {
             let mut core = core_with_idle_workers(&[TWO_CORES_12_GB, EIGHT_CORES_3_GB]);
             for _ in 0..12 {
                 pending_build(&mut core, 0, |build| {
-                    build.estimate = three_previous_builds_estimate(2, peak_ram_mb);
+                    build.estimate = estimate_from_three_builds(2, peak_ram_mb);
                 });
             }
 
@@ -6835,5 +6901,782 @@ mod tests {
             ),
             0
         );
+    }
+
+    fn run_build_until_finished(
+        core: &mut SchedulerCore,
+        workers: &[(&str, u64)],
+        needed_mb: u64,
+    ) -> (Vec<(String, u32)>, bool) {
+        let mut kills = Vec::new();
+        let mut attempts = Vec::new();
+        loop {
+            let Some((worker, free_mb, taken)) = workers.iter().find_map(|(worker, free_mb)| {
+                let taken = fill_one_build_slot(core, worker, &InstanceContext::default())?;
+                Some((*worker, *free_mb, taken))
+            }) else {
+                return (attempts, false);
+            };
+            let choice = taken.assignment_record.choice.clone().expect("a build");
+            attempts.push((worker.to_owned(), choice.cores));
+            if needed_mb <= free_mb {
+                return (attempts, true);
+            }
+            core.pool.release_job(worker, taken.job_id());
+            let mut job = core
+                .tracker
+                .remove_active(taken.job_id())
+                .expect("the build ran");
+            let kill = AttemptKilledForMemory {
+                cores: choice.cores,
+                peak_ram_mb: Some(free_mb / 2),
+                ram_available_mb: Some(free_mb),
+                ram_without_jobs_mb: Some(free_mb),
+                ram_total_mb: taken.assignment_record.worker_context["ram_total_mb"].as_u64(),
+            };
+            core.rebuild_worker_list();
+            let max_memory_mb = core.tracker.best_retry_memory_offer(&job);
+            let outcome = out_of_memory_outcome(kill, &kills, false, max_memory_mb);
+            kills.push(kill);
+            if outcome == Some(FailureOutcome::Permanent) {
+                return (attempts, false);
+            }
+            if let PendingJob::Compute(pending) = &mut job {
+                pending.estimate.attempts_killed_for_memory = kills.clone();
+                pending.estimate.ram_floor.push((choice.cores, free_mb));
+            }
+            core.tracker.add_pending(taken.job_id().to_owned(), job);
+        }
+    }
+
+    #[test]
+    fn large_worker_with_little_free_ram_passes_killed_build_to_smaller_worker() {
+        for other_build_mb in [0, 4_000, 50_000] {
+            let mut core = core_with_idle_workers(&[
+                ("large", 16, 64_000, 8_000),
+                ("medium", 16, 32_000, 30_000),
+            ]);
+            if other_build_mb > 0 {
+                let mut other = build_job(
+                    EvaluationId::now_v7(),
+                    ProjectId::now_v7(),
+                    DerivationBuildId::now_v7(),
+                );
+                other.estimate = BuildEstimate::fixed(Some(other_build_mb), None, 1);
+                let other = PendingJob::Compute(other);
+                let ram_need = other.ram_need_with(None, false);
+                core.occupy("large", "other", &other, ram_need, false, None);
+                core.rebuild_worker_list();
+            }
+            pending_build(&mut core, 0, |build| {
+                build.estimate = previous_build_estimate(4, 1_000.0);
+            });
+
+            let (attempts, succeeded) = run_build_until_finished(
+                &mut core,
+                &[("large", 8_000), ("medium", 30_000)],
+                14_000,
+            );
+
+            assert!(
+                succeeded && attempts.len() <= 2,
+                "{other_build_mb} MB used by another build: {attempts:?}"
+            );
+        }
+    }
+
+    struct SingleWorkerScenario {
+        worker_cores: u32,
+        ram_total_mb: u64,
+        ram_without_jobs_mb: u64,
+        reported_peak_percent: u64,
+        other_builds_ram_mb: Vec<u64>,
+    }
+
+    impl SingleWorkerScenario {
+        fn other_builds_ram_mb(&self, attempt: usize) -> u64 {
+            self.other_builds_ram_mb[attempt % self.other_builds_ram_mb.len()]
+        }
+
+        fn worker_with_other_builds(&self, other_mb: u64) -> SchedulerCore {
+            let mut core = core_with_idle_workers(&[(
+                "only",
+                self.worker_cores,
+                self.ram_total_mb,
+                self.ram_without_jobs_mb,
+            )]);
+            if other_mb > 0 {
+                let other = "build:other".to_owned();
+                core.pool
+                    .assign_job("only", &other, JobKind::Build, other_mb, 100, None);
+                core.pool
+                    .observe_build_ram("only", Some(vec![(other, other_mb)]));
+                let free_mb = self.ram_without_jobs_mb - other_mb;
+                core.pool
+                    .update_metrics("only", 0.0, free_mb, None, None, None);
+                core.rebuild_worker_list();
+            }
+            core
+        }
+
+        fn run_build_until_finished(&self, needed_mb: impl Fn(u32) -> f64) -> (Vec<u32>, bool) {
+            let mut kills: Vec<AttemptKilledForMemory> = Vec::new();
+            let mut attempts_from_budget = 0;
+            for attempt in 0..200 {
+                let start = |other_mb| {
+                    let mut core = self.worker_with_other_builds(other_mb);
+                    pending_build(&mut core, 0, |build| {
+                        build.estimate = previous_build_estimate(self.worker_cores, 500.0);
+                        build.estimate.attempts_killed_for_memory = kills.clone();
+                        build.estimate.ram_floor = kills
+                            .iter()
+                            .filter_map(|kill| Some((kill.cores, kill.peak_ram_mb?)))
+                            .collect();
+                    });
+                    let taken =
+                        fill_one_build_slot(&mut core, "only", &InstanceContext::default())?;
+                    Some((core, taken, other_mb))
+                };
+                let (mut core, taken, other_mb) = start(self.other_builds_ram_mb(attempt))
+                    .or_else(|| start(0))
+                    .expect("a build alone on the worker starts");
+                let cores = taken
+                    .assignment_record
+                    .choice
+                    .clone()
+                    .expect("a build")
+                    .cores;
+                let available_mb = self.ram_without_jobs_mb - other_mb;
+                if needed_mb(cores) <= available_mb as f64 {
+                    return (kills.iter().map(|kill| kill.cores).collect(), true);
+                }
+                let kill = killed_attempt(&taken, available_mb * self.reported_peak_percent / 100);
+                core.pool.release_job("only", taken.job_id());
+                let job = core
+                    .tracker
+                    .remove_active(taken.job_id())
+                    .expect("the build ran");
+                core.rebuild_worker_list();
+                let max_memory_mb = core.tracker.best_retry_memory_offer(&job);
+                let outcome = out_of_memory_outcome(kill, &kills, other_mb > 0, max_memory_mb);
+                kills.push(kill);
+                attempts_from_budget += u32::from(outcome.is_none());
+                if outcome == Some(FailureOutcome::Permanent)
+                    || attempts_from_budget >= MAX_FAILED_ATTEMPTS
+                {
+                    return (kills.iter().map(|kill| kill.cores).collect(), false);
+                }
+            }
+            panic!("the build never ends, kills {kills:?}");
+        }
+
+        fn run_with_fewer_cores_after_each_kill(
+            &self,
+            needed_mb: impl Fn(u32) -> f64,
+        ) -> (usize, bool) {
+            let mut cores = self.worker_cores;
+            let mut attempts_from_budget = 0;
+            for attempt in 0.. {
+                let other_mb = self.other_builds_ram_mb(attempt);
+                if needed_mb(cores) <= (self.ram_without_jobs_mb - other_mb) as f64 {
+                    return (attempt, true);
+                }
+                if cores > 1 {
+                    cores = fewer_cores(cores);
+                    continue;
+                }
+                attempts_from_budget += 1;
+                if other_mb == 0 || attempts_from_budget >= MAX_FAILED_ATTEMPTS {
+                    return (attempt + 1, false);
+                }
+            }
+            unreachable!()
+        }
+    }
+
+    fn killed_attempt(taken: &Assignment, peak_ram_mb: u64) -> AttemptKilledForMemory {
+        let worker = &taken.assignment_record.worker_context;
+        let choice = taken.assignment_record.choice.as_ref().expect("a build");
+        AttemptKilledForMemory {
+            cores: choice.cores,
+            peak_ram_mb: Some(peak_ram_mb),
+            ram_available_mb: worker["ram_available_mb"].as_u64(),
+            ram_without_jobs_mb: worker["ram_without_jobs_mb"].as_u64(),
+            ram_total_mb: worker["ram_total_mb"].as_u64(),
+        }
+    }
+
+    #[test]
+    fn build_killed_beside_other_builds_succeeds_after_one_kill_with_low_reported_peak() {
+        let per_core =
+            |base_mb: u32, core_mb: u32| move |cores: u32| f64::from(base_mb + core_mb * cores);
+        let scenario = |reported_peak_percent, other_builds_ram_mb: &[u64]| SingleWorkerScenario {
+            worker_cores: 8,
+            ram_total_mb: 16_000,
+            ram_without_jobs_mb: 15_000,
+            reported_peak_percent,
+            other_builds_ram_mb: other_builds_ram_mb.to_vec(),
+        };
+        for percent in [50, 62, 80, 90, 95, 100] {
+            assert_eq!(
+                scenario(percent, &[4_000]).run_build_until_finished(per_core(2_000, 1_500)),
+                (vec![8], true),
+                "always beside another build, {percent} % reported"
+            );
+            assert_eq!(
+                scenario(percent, &[4_000]).run_build_until_finished(per_core(12_000, 0)),
+                (vec![8], true),
+                "12,000 MB with every core count, {percent} % reported"
+            );
+            assert_eq!(
+                scenario(percent, &[0]).run_build_until_finished(per_core(2_000, 2_500)),
+                (vec![8, 6], true),
+                "always alone, {percent} % reported"
+            );
+        }
+        for percent in [5, 20, 40] {
+            assert_eq!(
+                scenario(percent, &[4_000]).run_build_until_finished(per_core(12_000, 0)),
+                (vec![8, 6], true),
+                "12,000 MB with every core count, {percent} % reported"
+            );
+        }
+        assert_eq!(
+            scenario(62, &[4_000, 4_000, 4_000, 0])
+                .run_build_until_finished(per_core(2_000, 1_500)),
+            (vec![8], true)
+        );
+    }
+
+    fn connect_proxy_of_all_workers(core: &mut SchedulerCore, vm_sizes_mb: &[u64]) {
+        let vms: Vec<String> = core
+            .pool
+            .connected_workers()
+            .map(|(id, _)| id.to_owned())
+            .collect();
+        for vm in vms {
+            core.pool
+                .set_worker_session_facts(&vm, Some("proxy".into()), false);
+        }
+        core.pool.register(
+            "proxy".into(),
+            GradientCapabilities::default(),
+            ProjectAccess::AllProjects,
+            port().0,
+        );
+        core.pool.set_worker_session_facts("proxy", None, true);
+        let kind = |ram_mb| gradient_wire::types::VmKind {
+            architectures: vec!["x86_64-linux".into()],
+            capabilities: build_capabilities(),
+            cores: 8,
+            ram_mb,
+            slots: 32,
+            system_features: Vec::new(),
+            exec: None,
+        };
+        core.pool
+            .set_vm_kinds("proxy", vm_sizes_mb.iter().copied().map(kind).collect());
+        let proxies = core.all_proxies_with_vm_kinds();
+        core.tracker.replace_worker_vm_kinds(proxies);
+        core.rebuild_worker_list();
+    }
+
+    #[test]
+    fn killed_build_does_not_wait_for_another_vm_of_the_same_size() {
+        for (vm_size_mb, usable_mb) in [(1_024, 533), (1_536, 1_045), (1_792, 1_301), (3_072, 900)]
+        {
+            let total_mb = vm_size_mb * 88 / 100;
+            let mut core = core_with_idle_workers(&[("vm", 8, total_mb, usable_mb)]);
+            connect_proxy_of_all_workers(&mut core, &[vm_size_mb]);
+            pending_build(&mut core, 0, |_| {});
+
+            let (attempts, _) = run_build_until_finished(&mut core, &[("vm", usable_mb)], u64::MAX);
+
+            let cores: Vec<u32> = attempts.into_iter().map(|(_, cores)| cores).collect();
+            assert_eq!(cores, core_steps(8), "VM size {vm_size_mb} MB");
+        }
+    }
+
+    fn kills_on_worker(
+        cores: &[u32],
+        ram_total_mb: u64,
+        usable_mb: u64,
+    ) -> Vec<AttemptKilledForMemory> {
+        cores
+            .iter()
+            .map(|cores| AttemptKilledForMemory {
+                cores: *cores,
+                peak_ram_mb: Some(usable_mb / 2),
+                ram_available_mb: Some(usable_mb),
+                ram_without_jobs_mb: Some(usable_mb),
+                ram_total_mb: Some(ram_total_mb),
+            })
+            .collect()
+    }
+
+    fn check_killed_build_waits_for_vm_beside_other_job(
+        other_job: JobKind,
+        killed_on_vm: bool,
+        idle_before: bool,
+        vm_stops: bool,
+        killed_cores: &[u32],
+    ) {
+        let (vm_total_mb, vm_usable_mb, other_job_mb) = (30_100, 29_300, 20_000);
+        let case = format!(
+            "{other_job:?}, killed on VM {killed_on_vm}, idle before {idle_before}, VM stops {vm_stops}, {killed_cores:?}"
+        );
+        let mut core = core_with_idle_workers(&[]);
+        register_worker_without_metrics(&mut core, ("vm", 8, vm_total_mb));
+        connect_proxy_of_all_workers(&mut core, &[30_720]);
+        register_idle_worker(&mut core, ("own", 8, 12_000, 11_500));
+        let report = |core: &mut SchedulerCore, free_mb| {
+            core.pool
+                .update_metrics("vm", 0.0, free_mb, None, None, None);
+            core.rebuild_worker_list();
+        };
+        if idle_before {
+            report(&mut core, vm_usable_mb);
+        }
+        core.pool.assign_job("vm", "other", other_job, 0, 0, None);
+        report(&mut core, vm_usable_mb - other_job_mb);
+        if vm_stops {
+            core.pool.unregister("vm");
+            core.rebuild_worker_list();
+            core.tracker.expire_disconnected_workers();
+        }
+        let kills = if killed_on_vm {
+            core.pool.unregister("own");
+            core.rebuild_worker_list();
+            core.tracker.expire_disconnected_workers();
+            kills_on_worker(killed_cores, vm_total_mb, vm_usable_mb - other_job_mb)
+        } else {
+            kills_on_worker(killed_cores, 12_000, 11_500)
+        };
+        let id = pending_build(&mut core, 0, |build| {
+            build.estimate = previous_build_estimate(8, 100.0);
+            build.estimate.attempts_killed_for_memory = kills.clone();
+        });
+        let start = |core: &mut SchedulerCore| {
+            ["vm", "own"]
+                .into_iter()
+                .filter(|worker| core.pool.is_connected(worker))
+                .collect::<Vec<_>>()
+                .into_iter()
+                .find_map(|worker| {
+                    let taken = fill_one_build_slot(core, worker, &InstanceContext::default())?;
+                    Some((worker, taken.assignment_record.choice?.cores))
+                })
+        };
+
+        assert_eq!(start(&mut core), None, "{case}");
+        let offer_mb = core
+            .tracker
+            .best_retry_memory_offer(core.tracker.pending_job(&id).expect("it waits"));
+        let (last, before) = kills.split_last().expect("a kill");
+        assert_eq!(
+            out_of_memory_outcome(*last, before, false, offer_mb),
+            Some(FailureOutcome::RetryWithMoreMemory),
+            "{case}"
+        );
+
+        if vm_stops {
+            register_worker_without_metrics(&mut core, ("vm", 8, vm_total_mb));
+            core.pool
+                .set_worker_session_facts("vm", Some("proxy".into()), false);
+        } else {
+            core.pool.release_job("vm", "other");
+            core.rebuild_worker_list();
+            assert_eq!(start(&mut core), None, "no report since the end, {case}");
+        }
+        report(&mut core, vm_usable_mb);
+        assert_eq!(start(&mut core), Some(("vm", 8)), "{case}");
+    }
+
+    #[test]
+    fn killed_build_waits_for_vm_size_that_an_evaluation_or_exec_job_makes_look_small() {
+        for other_job in [JobKind::Flake, JobKind::Exec] {
+            for killed_cores in [vec![8], core_steps(8)] {
+                for (killed_on_vm, idle_before) in
+                    [(true, true), (true, false), (false, true), (false, false)]
+                {
+                    for vm_stops in [true, false] {
+                        check_killed_build_waits_for_vm_beside_other_job(
+                            other_job.clone(),
+                            killed_on_vm,
+                            idle_before,
+                            vm_stops,
+                            &killed_cores,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn killed_build_does_not_wait_for_the_memory_of_an_earlier_vm_of_the_same_size() {
+        let mut core = core_with_idle_workers(&[("earlier", 8, 30_100, 29_300)]);
+        connect_proxy_of_all_workers(&mut core, &[30_720]);
+        core.pool.unregister("earlier");
+        register_idle_worker(&mut core, ("later", 8, 30_100, 20_000));
+        core.pool
+            .set_worker_session_facts("later", Some("proxy".into()), false);
+        core.rebuild_worker_list();
+        core.tracker.expire_disconnected_workers();
+        pending_build(&mut core, 0, |_| {});
+
+        let (attempts, _) = run_build_until_finished(&mut core, &[("later", 20_000)], u64::MAX);
+
+        let cores: Vec<u32> = attempts.into_iter().map(|(_, cores)| cores).collect();
+        assert_eq!(cores, core_steps(8));
+    }
+
+    #[test]
+    fn killed_build_does_not_wait_for_a_larger_worker_that_drains() {
+        let mut core =
+            core_with_idle_workers(&[("small", 8, 3_000, 3_000), ("large", 8, 12_000, 12_000)]);
+        pending_build(&mut core, 0, |build| {
+            build.estimate.attempts_killed_for_memory = vec![AttemptKilledForMemory {
+                cores: 8,
+                ram_available_mb: Some(3_000),
+                ..Default::default()
+            }];
+        });
+        core.pool.mark_draining("large");
+        core.rebuild_worker_list();
+
+        let taken = fill_one_build_slot(&mut core, "small", &InstanceContext::default())
+            .expect("the small worker takes the build");
+        assert_eq!(taken.assignment_record.choice.expect("a build").cores, 6);
+
+        core.pool.unregister("large");
+        core.rebuild_worker_list();
+        assert_eq!(core.tracker.disconnected_worker_count(), 0);
+    }
+
+    #[test]
+    fn killed_build_runs_on_smaller_worker_once_larger_worker_stays_disconnected() {
+        let mut core =
+            core_with_idle_workers(&[("small", 8, 3_000, 3_000), ("large", 8, 12_000, 12_000)]);
+        pending_build(&mut core, 0, |build| {
+            build.estimate.attempts_killed_for_memory = vec![AttemptKilledForMemory {
+                cores: 8,
+                ram_available_mb: Some(3_000),
+                ..Default::default()
+            }];
+        });
+        core.pool.unregister("large");
+        core.rebuild_worker_list();
+        assert!(fill_one_build_slot(&mut core, "small", &InstanceContext::default()).is_none());
+
+        core.tracker.expire_disconnected_workers();
+        let taken = fill_one_build_slot(&mut core, "small", &InstanceContext::default())
+            .expect("the small worker takes the build");
+        assert_eq!(taken.assignment_record.choice.expect("a build").cores, 6);
+    }
+
+    #[test]
+    fn build_larger_than_only_worker_fails_after_one_kill_per_core_step() {
+        for (worker_cores, kills) in [(1, 1), (2, 2), (4, 4), (8, 6), (16, 8), (64, 12)] {
+            for (percent, other_builds_ram_mb) in
+                [(100, 0), (62, 0), (100, 4_000), (62, 4_000), (30, 12_000)]
+            {
+                let scenario = SingleWorkerScenario {
+                    worker_cores,
+                    ram_total_mb: 16_000,
+                    ram_without_jobs_mb: 15_000,
+                    reported_peak_percent: percent,
+                    other_builds_ram_mb: vec![other_builds_ram_mb],
+                };
+                let (killed_cores, succeeded) = scenario.run_build_until_finished(|_| 20_000.0);
+                let kills = kills + usize::from(worker_cores == 1 && other_builds_ram_mb > 0);
+                assert_eq!(
+                    (killed_cores.len(), succeeded),
+                    (kills, false),
+                    "{worker_cores} cores, {percent} % reported, {other_builds_ram_mb} MB used: {killed_cores:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn build_that_finished_with_fewer_cores_after_each_kill_finishes_without_more_kills() {
+        let mut finished = 0;
+        for seed in 0..2_000 {
+            let mut random = rand::rngs::StdRng::seed_from_u64(seed);
+            let ram_total_mb: u64 = random.random_range(3_000..=64_000);
+            let ram_without_jobs_mb = ram_total_mb * random.random_range(60..=100) / 100;
+            let scenario = SingleWorkerScenario {
+                worker_cores: [1, 2, 4, 6, 8, 16, 64][random.random_range(0..7)],
+                ram_total_mb,
+                ram_without_jobs_mb,
+                reported_peak_percent: [100, 90, 80, 62, 50, 30][random.random_range(0..6)],
+                other_builds_ram_mb: (0..random.random_range(1..=6))
+                    .map(|_| ram_without_jobs_mb * random.random_range(0..=9) / 10)
+                    .collect(),
+            };
+            let at_one_core_mb = ram_total_mb as f64 * random.random_range(0.05..1.1);
+            let exponent = random.random_range(0.0..0.9);
+            let needed_mb = |cores: u32| at_one_core_mb * f64::from(cores).powf(exponent);
+            let (kills_before, finished_before) =
+                scenario.run_with_fewer_cores_after_each_kill(needed_mb);
+            let (killed_cores, succeeded) = scenario.run_build_until_finished(needed_mb);
+            finished += usize::from(finished_before && kills_before > 0);
+            assert!(
+                (succeeded && killed_cores.len() <= kills_before) || !finished_before,
+                "seed {seed}: {kills_before} kills before, now {killed_cores:?}, succeeded {succeeded}"
+            );
+            assert!(
+                killed_cores.len() <= core_steps(scenario.worker_cores).len() + 1,
+                "seed {seed}: {killed_cores:?}"
+            );
+        }
+        assert!(finished > 300, "{finished} builds with kills finished");
+    }
+
+    const MAX_FAILED_ATTEMPTS: u32 = 3;
+
+    struct SimulatedBuild {
+        ram_mb_at_one_core: f64,
+        ram_growth_exponent: f64,
+        kills: Vec<AttemptKilledForMemory>,
+        attempts: usize,
+        attempts_from_budget: u32,
+        reported_peak_percent: u64,
+        succeeded: Option<bool>,
+    }
+
+    impl SimulatedBuild {
+        fn needed_ram_mb(&self, cores: u32) -> f64 {
+            self.ram_mb_at_one_core * f64::from(cores).powf(self.ram_growth_exponent)
+        }
+    }
+
+    fn max_kills_per_build(
+        workers: &[(String, u32, u64, u64)],
+        kills: &[AttemptKilledForMemory],
+        workers_reconnect: bool,
+    ) -> usize {
+        let mut sizes: Vec<u64> = workers.iter().map(|(.., free_mb)| *free_mb).collect();
+        sizes.sort_unstable();
+        let mut clearly_larger = vec![sizes[0]];
+        for size in sizes {
+            if size * 100 >= clearly_larger[clearly_larger.len() - 1] * 110 {
+                clearly_larger.push(size);
+            }
+        }
+        let most_cores = kills.iter().map(|kill| kill.cores).max().unwrap_or(1);
+        let last_attempts_beside_other_builds = kills
+            .iter()
+            .filter(|kill| kill.cores == 1 && kill.ram_available_mb < kill.ram_without_jobs_mb)
+            .count();
+        let core_step_count = core_steps(most_cores).len()
+            + last_attempts_beside_other_builds.min(MAX_FAILED_ATTEMPTS as usize - 1);
+        if workers_reconnect {
+            core_step_count + clearly_larger.len()
+        } else {
+            core_step_count.max(clearly_larger.len() + 1)
+        }
+    }
+
+    fn check_random_worker_memory_retries(seed: u64, workers_reconnect: bool) -> [usize; 3] {
+        let mut random = rand::rngs::StdRng::seed_from_u64(seed);
+        let workers: Vec<(String, u32, u64, u64)> = (0..random.random_range(1..=4))
+            .map(|n| {
+                let cores = [1, 2, 4, 8, 16][random.random_range(0..5)];
+                let total_mb =
+                    [2_900, 3_000, 3_250, 6_000, 12_000, 64_000][random.random_range(0..6)];
+                let free_mb = total_mb * random.random_range(5..=100) / 100;
+                (format!("worker-{n}"), cores, total_mb, free_mb)
+            })
+            .collect();
+        let specs: Vec<_> = workers
+            .iter()
+            .map(|(id, cores, total_mb, free_mb)| (id.as_str(), *cores, *total_mb, *free_mb))
+            .collect();
+        let mut core = core_with_idle_workers(&specs);
+        let are_vms = random.random_bool(0.5);
+        if are_vms {
+            let sizes: Vec<u64> = workers
+                .iter()
+                .map(|(_, _, total_mb, _)| total_mb * 100 / 88)
+                .collect();
+            connect_proxy_of_all_workers(&mut core, &sizes);
+        }
+        let mut builds: HashMap<String, SimulatedBuild> = (0..random.random_range(1..=6))
+            .map(|_| {
+                let ram_mb_at_one_core = 400.0 * 200.0_f64.powf(random.random_range(0.0..1.0));
+                let measured_mb = ram_mb_at_one_core * random.random_range(0.1..1.2);
+                let measured_cores = random.random_range(1..=8);
+                let id = pending_build(&mut core, 0, |build| {
+                    build.estimate = previous_build_estimate(measured_cores, measured_mb);
+                });
+                let build = SimulatedBuild {
+                    ram_mb_at_one_core,
+                    ram_growth_exponent: random.random_range(0.0..0.6),
+                    kills: Vec::new(),
+                    attempts: 0,
+                    attempts_from_budget: 0,
+                    reported_peak_percent: [100, 100, 80, 50][random.random_range(0..4)],
+                    succeeded: None,
+                };
+                (id, build)
+            })
+            .collect();
+
+        let mut connected: Vec<bool> = vec![true; workers.len()];
+        let mut running: Vec<(String, Assignment, u64)> = Vec::new();
+        for round in 0_u32.. {
+            assert!(round < 2_000, "seed {seed}: the builds never end");
+            let reconnecting = workers_reconnect && round < 40;
+            for (n, (id, cores, total_mb, free_mb)) in workers.iter().enumerate() {
+                let is_idle = running.iter().all(|(worker, ..)| worker != id);
+                let connect = !reconnecting || random.random_bool(0.6);
+                if connected[n] && is_idle && !connect {
+                    core.pool.unregister(id);
+                } else if !connected[n] && connect {
+                    register_idle_worker(&mut core, (id.as_str(), *cores, *total_mb, *free_mb));
+                    if are_vms {
+                        core.pool
+                            .set_worker_session_facts(id, Some("proxy".into()), false);
+                    }
+                } else {
+                    continue;
+                }
+                connected[n] = connect;
+                core.rebuild_worker_list();
+            }
+
+            for (n, (id, ..)) in workers.iter().enumerate() {
+                if !connected[n] {
+                    continue;
+                }
+                loop {
+                    let metrics = core.pool.metrics_for(id).expect("a connected worker");
+                    let available_mb = metrics.ram_available_mb();
+                    let Some(taken) =
+                        fill_one_build_slot(&mut core, id, &InstanceContext::default())
+                    else {
+                        break;
+                    };
+                    let choice = taken.assignment_record.choice.clone().expect("a build");
+                    assert!(
+                        choice.reason == CoreCountReason::RunsOnLargestRamWorker
+                            || Some(choice.need.reserved_mb(0)) <= available_mb,
+                        "seed {seed}: {choice:?} on {id} with {available_mb:?} MB available"
+                    );
+                    running.push((id.clone(), taken, available_mb.unwrap_or(0)));
+                }
+            }
+
+            if running.is_empty() {
+                let waiting = builds.values().filter(|b| b.succeeded.is_none()).count();
+                if waiting > 0 && reconnecting {
+                    continue;
+                }
+                let killed_waiting = builds
+                    .values()
+                    .filter(|b| b.succeeded.is_none() && !b.kills.is_empty())
+                    .count();
+                assert_eq!(
+                    killed_waiting, 0,
+                    "seed {seed}: killed builds wait for ever on {workers:?}"
+                );
+                break;
+            }
+            let (worker, taken, available_mb) =
+                running.swap_remove(random.random_range(0..running.len()));
+            let job_id = taken.job_id().to_owned();
+            core.pool.release_job(&worker, &job_id);
+            let mut job = core.tracker.remove_active(&job_id).expect("the build ran");
+            let build = builds.get_mut(&job_id).expect("a simulated build");
+            build.attempts += 1;
+            let kill = killed_attempt(&taken, available_mb * build.reported_peak_percent / 100);
+            if build.needed_ram_mb(kill.cores) <= available_mb as f64 {
+                build.succeeded = Some(true);
+                continue;
+            }
+            let other_builds = taken.assignment_record.worker_context["ram_reserved_mb"]
+                .as_u64()
+                .is_some_and(|mb| mb > 0);
+            core.rebuild_worker_list();
+            let max_memory_mb = core.tracker.best_retry_memory_offer(&job);
+            let outcome = out_of_memory_outcome(kill, &build.kills, other_builds, max_memory_mb);
+            build.kills.push(kill);
+            build.attempts_from_budget += u32::from(outcome.is_none());
+            if outcome == Some(FailureOutcome::Permanent)
+                || build.attempts_from_budget >= MAX_FAILED_ATTEMPTS
+            {
+                let better_worker = workers
+                    .iter()
+                    .find(|(.., free_mb)| free_mb * 100 >= available_mb * 111);
+                assert!(
+                    kill.cores == 1 && better_worker.is_none(),
+                    "seed {seed}: failed for good at {available_mb} MB although {better_worker:?} exists, kills {:?}",
+                    build.kills
+                );
+                build.succeeded = Some(false);
+                continue;
+            }
+            if let PendingJob::Compute(pending) = &mut job {
+                pending.estimate.attempts_killed_for_memory = build.kills.clone();
+                pending
+                    .estimate
+                    .ram_floor
+                    .push((kill.cores, kill.peak_ram_mb.unwrap_or(0)));
+            }
+            core.tracker.add_pending(job_id, job);
+        }
+
+        let largest_mb = workers.iter().map(|(.., free_mb)| *free_mb).max();
+        let free_mb_on_every_largest_worker = workers
+            .iter()
+            .filter(|(.., free_mb)| largest_mb.unwrap_or(0) * 100 < free_mb * 110)
+            .map(|(.., free_mb)| *free_mb as f64)
+            .fold(f64::INFINITY, f64::min);
+        for build in builds.values() {
+            let limit = max_kills_per_build(&workers, &build.kills, workers_reconnect);
+            assert!(
+                build.kills.len() <= limit,
+                "seed {seed}: {} kills, limit {limit}, workers {workers:?}, kills {:?}",
+                build.kills.len(),
+                build.kills
+            );
+            assert!(
+                build.succeeded != Some(false)
+                    || build.needed_ram_mb(1) > free_mb_on_every_largest_worker / 1.1,
+                "seed {seed}: a build that fits the largest worker failed, kills {:?}",
+                build.kills
+            );
+        }
+        [
+            builds.values().map(|build| build.kills.len()).sum(),
+            builds
+                .values()
+                .filter(|b| b.succeeded == Some(false))
+                .count(),
+            builds
+                .values()
+                .filter(|b| b.succeeded == Some(true) && !b.kills.is_empty())
+                .count(),
+        ]
+    }
+
+    #[test]
+    fn random_worker_churn_out_of_memory_kills_bound_attempts_and_free_memory() {
+        for workers_reconnect in [false, true] {
+            let mut sums = [0; 3];
+            for seed in 0..2_000 {
+                let counts = check_random_worker_memory_retries(seed, workers_reconnect);
+                for (sum, count) in sums.iter_mut().zip(counts) {
+                    *sum += count;
+                }
+            }
+            let [kills, failed_for_good, succeeded_after_kill] = sums;
+            assert!(
+                kills > 2_000 && failed_for_good > 200 && succeeded_after_kill > 600,
+                "{kills} kills, {failed_for_good} failed, {succeeded_after_kill} succeeded later"
+            );
+        }
     }
 }

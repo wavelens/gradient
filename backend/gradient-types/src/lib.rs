@@ -24,6 +24,7 @@ pub mod https_git_url_host;
 pub mod ids;
 pub mod input;
 pub mod log_api;
+pub mod memory_kill_retries;
 pub mod nix_channel;
 pub mod path_tracking;
 pub mod permissions;

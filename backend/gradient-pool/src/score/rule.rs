@@ -7,8 +7,11 @@
 use std::cell::OnceCell;
 use std::sync::LazyLock;
 
+use gradient_types::memory_kill_retries::{AttemptKilledForMemory, next_attempt_limits};
+
 use crate::estimate::{
-    BuildEstimate, BuildResourceTimeline, CapacityCheck, CoreChoice, NO_ESTIMATE, choose_cores,
+    BuildEstimate, BuildResourceTimeline, CapacityCheck, CoreChoice, CoreCountReason, NO_ESTIMATE,
+    choose_cores,
 };
 use crate::score::context::{InstanceContext, RamFit, RamNeed, ScoredJob, WorkerMetricsView};
 use crate::score::rules::estimated_time::TimeEstimate;
@@ -88,21 +91,65 @@ impl<'a> JobContext<'a> {
         };
         let estimate = self.build_estimate();
         let substitution = self.only_copies_outputs();
+        let ram_need = |ram_mb| RamNeed::of_build(ram_mb, substitution, build.is_fetch());
+        let kills = estimate.attempts_killed_for_memory.as_slice();
+        if !substitution && !kills.is_empty() {
+            return self.core_choice_after_memory_kills(
+                worker,
+                unmeasured_mb,
+                kills,
+                |cores, required_ram_mb| ram_need(estimate.ram_mb(cores).max(required_ram_mb)),
+            );
+        }
         choose_cores(
             worker,
-            estimate.max_cores,
+            None,
             |cores| {
-                let ram_mb = estimate.ram_mb_with_safety_margin(cores)?;
-                Some(RamNeed::of_build(
-                    Some(ram_mb),
-                    substitution,
-                    build.is_fetch(),
-                ))
+                let with_margin_mb = estimate.ram_mb_with_safety_margin(cores)?;
+                Some(ram_need(estimate.ram_mb(cores).max(Some(with_margin_mb))))
             },
             unmeasured_mb,
             self.largest_usable_worker_ram_mb,
-            |cores| RamNeed::of_build(estimate.ram_mb(cores), substitution, build.is_fetch()),
+            |cores| ram_need(estimate.ram_mb(cores)),
         )
+    }
+
+    fn core_choice_after_memory_kills(
+        &self,
+        worker: &WorkerMetricsView,
+        unmeasured_mb: u64,
+        kills: &[AttemptKilledForMemory],
+        need_at: impl Fn(u32, Option<u64>) -> RamNeed,
+    ) -> CoreChoice {
+        let worker_mb = worker.single_build_memory_mb().unwrap_or(0);
+        let best_mb = self
+            .largest_usable_worker_ram_mb
+            .unwrap_or(0)
+            .max(worker_mb);
+        let limits = next_attempt_limits(kills, best_mb);
+        let required_ram_mb = limits.reserve_memory_mb(worker_mb);
+        let worker = WorkerMetricsView {
+            ram_total_mb: worker_mb,
+            ..*worker
+        };
+        let mut choice = choose_cores(
+            &worker,
+            limits.max_cores,
+            |_| None,
+            unmeasured_mb,
+            Some(best_mb),
+            |cores| need_at(cores, required_ram_mb),
+        );
+        let needed_mb = required_ram_mb.unwrap_or(limits.min_build_memory_mb);
+        if choice.need.reserved_mb(unmeasured_mb) < needed_mb {
+            choice.need = RamNeed::Predicted(needed_mb);
+            choice.fit = worker.ram_fit(needed_mb);
+        }
+        if required_ram_mb.is_none() {
+            choice.fit = RamFit::WaitsForLargerWorker;
+            choice.reason = CoreCountReason::WaitsForMoreMemory;
+        }
+        choice
     }
 
     pub fn only_copies_outputs(&self) -> bool {
@@ -257,4 +304,80 @@ pub trait ScoreRule: Send + Sync + std::fmt::Debug {
         false
     }
     fn description(&self) -> &'static str;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::score::context::ScoredBuild;
+    use gradient_types::memory_kill_retries::AttemptKilledForMemory;
+
+    #[test]
+    fn build_killed_for_memory_gets_all_cores_on_worker_with_more_free_ram_and_waits_on_others() {
+        let estimate = BuildEstimate {
+            attempts_killed_for_memory: vec![AttemptKilledForMemory {
+                cores: 2,
+                peak_ram_mb: Some(1_600),
+                ram_available_mb: Some(2_500),
+                ram_without_jobs_mb: Some(2_500),
+                ram_total_mb: Some(3_000),
+            }],
+            ..BuildEstimate::fixed(Some(1_000), Some(1_000), 1)
+        };
+        let job = ScoredJob::new_build(
+            "test",
+            gradient_types::ids::ProjectId::nil(),
+            ScoredBuild {
+                architecture: "x86_64-linux",
+                estimate: &estimate,
+                ..Default::default()
+            },
+        );
+        let choice_on = |free_mb: u64, largest_mb: u64, outputs_present: bool| {
+            let worker = WorkerMetricsView {
+                cpu_count: 8,
+                ram_total_mb: 64_000,
+                ram_free_mb: Some(free_mb),
+                ram_without_jobs_mb: Some(free_mb),
+                ..Default::default()
+            };
+            let choice = JobContext {
+                job: &job,
+                outputs_present,
+                largest_usable_worker_ram_mb: Some(largest_mb),
+                ..JobContext::default()
+            }
+            .core_choice(&worker, 0);
+            (choice.cores, choice.need, choice.fit, choice.reason)
+        };
+
+        let predicted = RamNeed::Predicted;
+        assert_eq!(
+            [
+                choice_on(12_000, 12_000, false),
+                choice_on(2_500, 12_000, false),
+                choice_on(2_500, 2_600, false),
+            ],
+            [
+                (8, predicted(3_520), RamFit::Fits, CoreCountReason::AllCores),
+                (
+                    8,
+                    predicted(2_750),
+                    RamFit::WaitsForLargerWorker,
+                    CoreCountReason::WaitsForMoreMemory
+                ),
+                (
+                    1,
+                    predicted(2_273),
+                    RamFit::Fits,
+                    CoreCountReason::CappedForOutOfMemory
+                ),
+            ]
+        );
+        assert_eq!(
+            choice_on(2_500, 12_000, true).2,
+            RamFit::Fits,
+            "a build with present outputs only copies them and needs no larger worker"
+        );
+    }
 }

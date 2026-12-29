@@ -47,6 +47,7 @@ export interface WorkerContextView {
   cpu_core_score: number;
   ram_total_mb: number;
   ram_free_mb: number | null;
+  ram_without_jobs_mb?: number | null;
   ram_reserved_mb?: number;
   ram_reserved_unused_mb?: number | null;
   ram_reserved_for_waiting_build_mb?: number;
@@ -73,6 +74,7 @@ export type CoreCountReason =
   | 'fits_free_ram'
   | 'waits_for_free_ram'
   | 'waits_for_larger_worker'
+  | 'waits_for_more_memory'
   | 'runs_on_largest_ram_worker'
   | { custom_policy: string };
 

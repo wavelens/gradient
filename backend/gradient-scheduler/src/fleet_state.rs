@@ -95,9 +95,6 @@ impl Scheduler {
 
     pub(crate) async fn sync_other_instance_workers(&self) -> anyhow::Result<()> {
         let local = self.board_workers().await?;
-        if !local.iter().any(|worker| worker.manages_workers) {
-            return Ok(());
-        }
         let states = self
             .load_other_instance_worker_states(&local)
             .await?

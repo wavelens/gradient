@@ -11,6 +11,8 @@ use std::time::Duration;
 
 use gradient_wire::types::{BuildSpecKind, ComputeStep, ResourceUsageSegment};
 
+use gradient_types::memory_kill_retries::single_build_memory_mb;
+
 use crate::estimate::BuildEstimate;
 use crate::score::weights::{
     CHAIN_FULL_POINTS_SECONDS, CHAIN_STEP_SHARE, MEDIAN_DELAY_START_COUNT,
@@ -280,6 +282,8 @@ pub struct WorkerMetricsView {
     pub cpu_core_score: u32,
     pub ram_total_mb: u64,
     pub ram_free_mb: Option<u64>,
+    pub ram_without_jobs_mb: Option<u64>,
+    pub ram_without_jobs_mb_with_only_builds: Option<u64>,
     pub cpu_usage_pct: Option<f32>,
     pub disk_speed_mbps: Option<f32>,
     pub upload_speed_mbps: Option<f32>,
@@ -382,6 +386,10 @@ impl WorkerMetricsView {
             (free, unreserved) => free.or(unreserved),
         };
         available.map(|mb| mb.saturating_sub(self.ram_reserved_for_waiting_build_mb))
+    }
+
+    pub fn single_build_memory_mb(&self) -> Option<u64> {
+        single_build_memory_mb(self.ram_without_jobs_mb, Some(self.ram_total_mb))
     }
 
     pub fn will_release_ram(&self) -> bool {

@@ -39,6 +39,11 @@ function coresExplanation(estimate: JobEstimateView, worker: WorkerContextView):
       return `Even with ${cores}, predicted peak RAM is above the free RAM of this worker (${formatMebibytes(worker.ram_free_mb)}). The build can stay queued until enough RAM is free.`;
     case 'waits_for_larger_worker':
       return `The predicted peak RAM for ${cores} is higher than the total RAM of this worker (${formatMebibytes(worker.ram_total_mb)}). The build can wait for a larger worker that the project can use.`;
+    case 'waits_for_more_memory': {
+      const needed = formatMebibytes(typeof estimate.ram_need === 'object' ? estimate.ram_need.predicted : null);
+      const offered = formatMebibytes(worker.ram_without_jobs_mb ?? worker.ram_total_mb * 0.8);
+      return `An earlier build of this derivation ran out of memory. The next build needs a worker that can give it at least ${needed}. This worker can give at most ${offered}.`;
+    }
     case 'runs_on_largest_ram_worker':
       return `Predicted peak RAM is above the free RAM of every worker, even with ${cores}. This worker is idle. The total RAM of this worker is the highest (${formatMebibytes(worker.ram_total_mb)}). The build can run here with ${cores} as a last resort.`;
   }

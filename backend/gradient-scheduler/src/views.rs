@@ -22,6 +22,8 @@ pub struct WorkerContextView {
     pub cpu_core_score: u32,
     pub ram_total_mb: u64,
     pub ram_free_mb: Option<u64>,
+    pub ram_available_mb: Option<u64>,
+    pub ram_without_jobs_mb: Option<u64>,
     pub cpu_usage_pct: Option<f32>,
     pub disk_speed_mbps: Option<f32>,
     pub upload_speed_mbps: Option<f32>,
@@ -36,6 +38,11 @@ pub struct WorkerContextView {
 impl WorkerContextView {
     pub fn new(w: &WorkerContext<'_>, capabilities: GradientCapabilities) -> Self {
         let m = w.metrics.unwrap_or_default();
+        let ram_available_mb = if m.is_idle() {
+            m.ram_without_jobs_mb
+        } else {
+            m.ram_free_mb.and_then(|_| m.ram_available_mb())
+        };
         Self {
             architectures: w.architectures.to_vec(),
             system_features: w.system_features.to_vec(),
@@ -44,6 +51,8 @@ impl WorkerContextView {
             cpu_core_score: m.cpu_core_score,
             ram_total_mb: m.ram_total_mb,
             ram_free_mb: m.ram_free_mb,
+            ram_available_mb,
+            ram_without_jobs_mb: m.ram_without_jobs_mb,
             cpu_usage_pct: m.cpu_usage_pct,
             disk_speed_mbps: m.disk_speed_mbps,
             upload_speed_mbps: m.upload_speed_mbps,

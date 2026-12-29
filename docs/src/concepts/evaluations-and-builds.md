@@ -69,6 +69,16 @@ Builds belong to a derivation, not to an evaluation. Every evaluation that needs
 
 The server can only mark a build as Completed, when stored copies of every needed output are on the server. Builds without stored copies go back to the queue and fail after the last try.
 
+### Out of Memory
+
+The kernel can kill builds on workers with no free memory. Gradient can then retry those builds.
+
+- Builds that run out of memory wait for a larger worker. That worker can give at least 10 percent more memory than the worker of the kill. Each such build can use all cores on that worker.
+- This wait also includes busy workers, virtual machines that the proxy can start and workers connected to other server instances. Workers that disconnected in the last 10 minutes are included too.
+- Builds run again with a third fewer cores and up to twice the memory if no larger worker is available.
+- The last attempt has 1 core and almost all memory of the largest worker. The build can fail after that attempt ran out of memory.
+- The evaluation page can show "Waiting for more memory" during the wait. The log of a build can show the memory, the cores and the next step of each attempt.
+
 ## Abort and Retry
 
 - **Abort** on a running build can stop that build in the current evaluation. Dependent builds then fail. The evaluation can finish with status Aborted. A later evaluation can run that build again.

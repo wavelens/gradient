@@ -54,7 +54,9 @@ impl ResourceSaturationRule {
             && m.ram_free_mb.is_some_and(|f| {
                 (f as f64 / m.ram_total_mb as f64) <= self.ram_saturated_free_frac
             });
-        if cpu_saturated || ram_saturated {
+        let prior_memory_kill_fits_ram = ram_fit == Some(RamFit::Fits)
+            && !job.build_estimate().attempts_killed_for_memory.is_empty();
+        if cpu_saturated || (ram_saturated && !prior_memory_kill_fits_ram) {
             s -= self.penalty;
         }
 
@@ -109,7 +111,7 @@ impl ScoreRule for ResourceSaturationRule {
     }
 
     fn description(&self) -> &'static str {
-        "Strong penalties apply to an actual build on a worker with saturated CPU or RAM. Each build can keep the maximum core count where predicted peak RAM can fit in total RAM of workers available to the project. Each step down can cut core count by a third, down to 1. Smaller workers can take such a build only with at least as many cores as an earlier successful build of the package. The predicted peak must fit too. Available RAM on a worker is free RAM minus RAM reserved for assigned jobs and pending builds that wait for that worker. A build can wait while that available RAM can't fit the predicted peak. Only workers with no reservations they can release start a build with fewer cores. A build with priority can wait for the RAM of builds that run on a single worker. A build that waited 60 seconds can do the same. A smaller build can start on that worker if its expected finish is before the waiting build can start. The end time of a running job can be unknown. Builds of at most 10 minutes can still start then, until only such short builds keep the waiting build from starting. A smaller build can always use RAM that the waiting build doesn't need. A build that no instance measured yet can count as the average peak RAM of builds for that instance. Substitute-only builtin fetches get a more lenient CPU threshold. Each build too large for any worker available to the project can get a cap equal to total RAM of the largest such worker. Such a build can wait for that worker and run there. Smaller workers don't take part. An idle worker with the highest total RAM among the available workers can start a build when no core steps fit in free RAM. This is a last resort. That build can use the smallest core step, normally 1 core, with no penalty."
+        "Strong penalties apply to an actual build on a worker with saturated CPU or RAM. Each build can keep the maximum core count where predicted peak RAM can fit in total RAM of workers available to the project. Each step down can cut core count by a third, down to 1. Smaller workers can take such a build only with at least as many cores as an earlier successful build of the package. The available RAM on that worker has to be at least 47 percent higher than the RAM that a previous build measured. The kernel can kill builds due to out of memory. Those builds wait for an available worker that can offer at least 10 percent more RAM than the worker of the kill. Any worker with enough RAM can accept that build with one third fewer cores when no such worker is available. Free RAM can be low. Such builds take no penalty from low free RAM, provided that each build can fit in the free RAM. Available RAM on a worker is free RAM minus RAM reserved for assigned jobs and pending builds that wait for that worker. A build can wait while that available RAM can't fit the predicted peak. Only workers with no reservations they can release start a build with fewer cores. A build with priority can wait for the RAM of builds that run on a single worker. A build that waited 60 seconds can do the same. A smaller build can start on that worker if its expected finish is before the waiting build can start. The end time of a running job can be unknown. Builds of at most 10 minutes can still start then, until only such short builds keep the waiting build from starting. A smaller build can always use RAM that the waiting build doesn't need. A build that no instance measured yet can count as the average peak RAM of builds for that instance. Substitute-only builtin fetches get a more lenient CPU threshold. Each build too large for any worker available to the project can get a cap equal to total RAM of the largest such worker. Such a build can wait for that worker and run there. Smaller workers don't take part. An idle worker with the highest total RAM among the available workers can start a build when no core steps fit in free RAM. This is a last resort. That build can use the smallest core step, normally 1 core, with no penalty."
     }
 }
 
@@ -120,6 +122,7 @@ mod tests {
     use crate::score::context::{ScoredBuild, ScoredJob, WorkerMetricsView};
     use crate::score::weights::RESOURCE_SATURATION_PENALTY as PENALTY;
     use gradient_types::ids::ProjectId;
+    use gradient_types::memory_kill_retries::AttemptKilledForMemory;
 
     fn job_with_estimate(estimate: BuildEstimate) -> ScoredJob<'static> {
         ScoredJob::new_build(
@@ -203,6 +206,39 @@ mod tests {
             rule.score(&ctx(&job), &idle, &InstanceContext::default()),
             0.0
         );
+    }
+
+    #[test]
+    fn low_ram_penalty_skips_killed_build_fitting_free_ram() {
+        let rule = ResourceSaturationRule::default();
+        let worker = |free_mb| {
+            worker_with(WorkerMetricsView {
+                ram_total_mb: 64_000,
+                ram_free_mb: Some(free_mb),
+                ram_without_jobs_mb: Some(free_mb),
+                ..Default::default()
+            })
+        };
+        let score = |killed: bool, free_mb: u64| {
+            let mut estimate = BuildEstimate::fixed(Some(1_000), None, 5);
+            if killed {
+                estimate.attempts_killed_for_memory = vec![AttemptKilledForMemory {
+                    cores: 1,
+                    peak_ram_mb: Some(1_827),
+                    ..Default::default()
+                }];
+            }
+            let job = job_with_estimate(estimate);
+            let job = JobContext {
+                largest_usable_worker_ram_mb: Some(5_760),
+                ..ctx(&job)
+            };
+            rule.score(&job, &worker(free_mb), &InstanceContext::default())
+        };
+
+        assert_eq!(score(true, 5_760), 0.0);
+        assert_eq!(score(false, 5_760), -PENALTY);
+        assert!(score(true, 1_900) <= -PENALTY);
     }
 
     #[test]

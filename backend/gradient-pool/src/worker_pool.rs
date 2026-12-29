@@ -398,6 +398,14 @@ impl WorkerPool {
             s.cpu_usage_pct = Some(cpu_usage_pct);
             s.assigned_cpu_build_jobs_at_report = s.assigned_cpu_build_jobs();
             s.ram_free_mb = Some(ram_free_mb);
+            let without_jobs_mb = ram_free_mb.saturating_add(s.assigned_jobs_live_ram_mb());
+            s.ram_without_jobs_mb = Some(match s.ram_total_mb {
+                0 => without_jobs_mb,
+                total_mb => without_jobs_mb.min(total_mb),
+            });
+            if s.build_jobs() as usize == s.assigned_jobs.len() {
+                s.ram_without_jobs_mb_with_only_builds = s.ram_without_jobs_mb;
+            }
             s.disk_speed_mbps = disk_speed_mbps;
             s.upload_speed_mbps = upload_speed_mbps;
             s.download_speed_mbps = download_speed_mbps;
@@ -622,6 +630,8 @@ impl WorkerPool {
                 cpu_core_score: s.cpu_core_score,
                 ram_total_mb: s.ram_total_mb,
                 ram_free_mb: s.ram_free_mb,
+                ram_without_jobs_mb: s.ram_without_jobs_mb,
+                ram_without_jobs_mb_with_only_builds: s.ram_without_jobs_mb_with_only_builds,
                 cpu_usage_pct: s.scaled_cpu_percent(),
                 disk_speed_mbps: s.disk_speed_mbps,
                 upload_speed_mbps: s.upload_speed_mbps,
@@ -1171,6 +1181,8 @@ impl WorkerPool {
             project_access: s.project_access.clone(),
             cpu_usage_pct: s.cpu_usage_pct,
             ram_free_mb: s.ram_free_mb,
+            ram_without_jobs_mb: s.ram_without_jobs_mb,
+            ram_without_jobs_mb_with_only_builds: s.ram_without_jobs_mb_with_only_builds,
             disk_space: s.disk_space,
             ram_total_mb: s.ram_total_mb,
             disk_speed_mbps: s.disk_speed_mbps,
@@ -1257,6 +1269,10 @@ pub struct WorkerInfo {
     pub project_access: ProjectAccess,
     pub cpu_usage_pct: Option<f32>,
     pub ram_free_mb: Option<u64>,
+    #[serde(default)]
+    pub ram_without_jobs_mb: Option<u64>,
+    #[serde(default)]
+    pub ram_without_jobs_mb_with_only_builds: Option<u64>,
     pub disk_space: Option<WorkerDiskSpace>,
     pub ram_total_mb: u64,
     pub disk_speed_mbps: Option<f32>,
@@ -1600,6 +1616,7 @@ mod tests {
         let view = pool.metrics_for("w1").unwrap();
         assert_eq!(view.cpu_usage_pct, Some(42.5));
         assert_eq!(view.ram_free_mb, Some(3000));
+        assert_eq!(view.ram_without_jobs_mb, Some(3000));
         assert_eq!(view.disk_speed_mbps, Some(550.0));
         assert_eq!(view.upload_speed_mbps, Some(120.0));
         assert_eq!(view.download_speed_mbps, Some(900.0));

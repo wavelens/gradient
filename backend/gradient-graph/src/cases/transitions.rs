@@ -14,7 +14,7 @@ use gradient_entity::evaluation::EvaluationStatus;
 use gradient_entity::ids::{CacheId, EvaluationId};
 use gradient_fixtures::shape::{Shape, build_assignment, shape};
 use gradient_wire::types::{BuildFailureKind, BuildMetrics};
-use sea_orm::{ActiveModelTrait, IntoActiveModel};
+use sea_orm::{ActiveModelTrait, ConnectionTrait, IntoActiveModel};
 use serde_json::json;
 
 use super::{
@@ -606,6 +606,7 @@ async fn t18_late_permanent_failure_report_from_old_dispatch_after_thaw_keeps_bu
             substitute: false,
             build_context: serde_json::json!({}),
             metrics: None,
+            max_memory_mb: None,
         }),
     })
     .await;
@@ -653,6 +654,7 @@ async fn failed_build_closes_dispatched_job() {
                 substitute: false,
                 build_context: json!({}),
                 metrics: None,
+                max_memory_mb: None,
             }),
         })
         .await;
@@ -984,6 +986,7 @@ async fn t12_worker_failure_report_after_build_regressed_from_queued_to_created_
             substitute: false,
             build_context: serde_json::json!({}),
             metrics: None,
+            max_memory_mb: None,
         }),
     })
     .await;
@@ -1248,6 +1251,7 @@ async fn two_projects_alternate_dispatch_of_one_shared_build_each_killed_out_of_
                     build_cores: Some(core_count_reported_at_oom_kill),
                     ..Default::default()
                 }),
+                max_memory_mb: None,
             }),
         })
         .await;
@@ -1260,6 +1264,98 @@ async fn two_projects_alternate_dispatch_of_one_shared_build_each_killed_out_of_
         "two projects that alternate on one shared build end it after their core steps, within projects times core steps plus the attempt limit"
     );
     case.finish().await;
+}
+
+#[tokio::test]
+async fn memory_killed_build_retry_shows_in_failure_and_log() {
+    let e1 = EvaluationId::now_v7();
+    for (cores, best_worker_mb, status, next) in [
+        (
+            1,
+            Some(12_000),
+            BuildStatus::FailedTransient,
+            "waiting for a worker with at least 3300 MB of free memory",
+        ),
+        (
+            2,
+            Some(2_581),
+            BuildStatus::FailedTransient,
+            "trying again with fewer cores because no available worker has more memory",
+        ),
+        (
+            1,
+            Some(2_581),
+            BuildStatus::FailedPermanent,
+            "no available worker can give the build more memory",
+        ),
+    ] {
+        let case = Case::start(chain(e1)).await;
+        let dispatched_job = case
+            .assigned(e1, B, false)
+            .await
+            .expect("the claim of B is accepted");
+        case.db
+            .connection()
+            .execute_unprepared(&format!(
+                "UPDATE dispatched_job SET worker_context = jsonb_build_object($$ram_total_mb$$, 3000, $$ram_available_mb$$, 2581) WHERE id = $${dispatched_job}$$"
+            ))
+            .await
+            .expect("the RAM of the worker is written");
+        case.build_started(B).await;
+
+        case.transition(Transition::BuildFailed {
+            shared_build: case.sb(B).await.id,
+            error: "the builder was killed".into(),
+            log_banner: "the builder was killed".into(),
+            kind: BuildFailureKind::Permanent,
+            missing_paths: Vec::new(),
+            dispatch_that_reported_failure: Some(FailedBuildDispatchReport {
+                dispatched_job,
+                received_at: gradient_types::now(),
+                outcome: DispatchedJobOutcome::Failed,
+                substitute: false,
+                build_context: json!({}),
+                metrics: Some(BuildMetrics {
+                    oom_killed: true,
+                    peak_ram_mb: Some(1_936),
+                    build_cores: Some(cores),
+                    ..Default::default()
+                }),
+                max_memory_mb: best_worker_mb,
+            }),
+        })
+        .await;
+
+        let unit = if cores == 1 { "core" } else { "cores" };
+        let message = format!("out of memory at 1936 MB on {cores} {unit}, {next}");
+        let attempt = case.latest_attempt(B).await;
+        let shared = case.sb(B).await;
+        assert_eq!(
+            (
+                shared.status,
+                shared.attempt,
+                attempt.reason,
+                attempt.failure_message.as_deref()
+            ),
+            (
+                status,
+                0,
+                Some(AttemptFailureReason::Oom),
+                Some(message.as_str())
+            )
+        );
+        let logs = &case.ctx.storage.log_storage;
+        let log = [
+            logs.read(attempt.id).await.unwrap_or_default(),
+            logs.read_inline(attempt.id).await.unwrap_or_default(),
+        ]
+        .concat();
+        assert!(
+            log.contains(&format!("the builder was killed\n{message}")),
+            "{log:?}"
+        );
+        case.finish().await;
+    }
 }
 
 #[tokio::test]

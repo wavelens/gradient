@@ -335,7 +335,7 @@ impl Model {
                 .filter(|(_, s)| s.lower_bound)
                 .filter_map(|(_, s)| Some((s.cores?, s.peak_ram_mb?)))
                 .collect(),
-            max_cores: None,
+            attempts_killed_for_memory: Vec::new(),
             usage_phases: own
                 .iter()
                 .filter(|(_, sample)| !sample.lower_bound && sample.usage_phases.len() >= 2)

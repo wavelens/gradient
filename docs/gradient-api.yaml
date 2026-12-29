@@ -31173,6 +31173,24 @@ components:
             type: string
             enum:
             - exec_jobs
+      - type: object
+        required:
+        - builds_waiting_for_memory
+        - needed_free_memory_mb
+        - kind
+        properties:
+          builds_waiting_for_memory:
+            type: integer
+            format: int32
+            minimum: 0
+          needed_free_memory_mb:
+            type: integer
+            format: int64
+            minimum: 0
+          kind:
+            type: string
+            enum:
+            - more_memory_workers
     WalkMode:
       type: string
       enum:

@@ -172,6 +172,8 @@ pub struct WorkerShared {
     pub cpu_usage_pct: Option<f32>,
     pub assigned_cpu_build_jobs_at_report: u32,
     pub ram_free_mb: Option<u64>,
+    pub ram_without_jobs_mb: Option<u64>,
+    pub ram_without_jobs_mb_with_only_builds: Option<u64>,
     pub disk_space: Option<WorkerDiskSpace>,
     pub disk_speed_mbps: Option<f32>,
     pub upload_speed_mbps: Option<f32>,
@@ -258,6 +260,16 @@ impl WorkerShared {
     pub fn ram_reserved_unused_mb(&self) -> Option<u64> {
         self.observes_build_ram
             .then(|| self.assigned_jobs.ram_reserved_unused_mb())
+    }
+
+    pub fn assigned_jobs_live_ram_mb(&self) -> u64 {
+        self.assigned_jobs
+            .iter()
+            .map(|(_, job)| match self.observes_build_ram {
+                true => job.live_ram_mb(),
+                false => job.live_ram_mb().max(job.reserved_ram_mb),
+            })
+            .sum()
     }
 
     pub fn observed_build_ram(&self) -> impl Iterator<Item = (String, u64)> + '_ {
@@ -394,6 +406,8 @@ impl TypedWorker<Active> {
                 cpu_usage_pct: None,
                 assigned_cpu_build_jobs_at_report: 0,
                 ram_free_mb: None,
+                ram_without_jobs_mb: None,
+                ram_without_jobs_mb_with_only_builds: None,
                 disk_space: None,
                 disk_speed_mbps: None,
                 upload_speed_mbps: None,

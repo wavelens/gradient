@@ -140,6 +140,18 @@ describe('explainWaiting', () => {
     expect(explainWaiting({ kind: 'exec_jobs', waiting_exec_jobs: 1 }, 'acme', ADMIN).detail).toBe('Builds are complete. 1 exec job waits to start.');
     expect(waitingReasonText({ kind: 'exec_jobs', waiting_exec_jobs: 1 })).toBe('Waiting for exec jobs');
   });
+
+  it('names the memory that builds need after they ran out of memory', () => {
+    const waiting = (builds: number): WaitingReason =>
+      ({ kind: 'more_memory_workers', builds_waiting_for_memory: builds, needed_free_memory_mb: 2048 });
+    const explained = explainWaiting(waiting(3), 'acme', ADMIN);
+    expect(explained.title).toBe('Waiting for more memory');
+    expect(explained.detail).toContain('3 builds ran out of memory. They need a worker with at least 2.0 GiB of free memory.');
+    expect(linkOf(waiting(3), ADMIN)).toBe('/project/acme/workers');
+    expect(explainWaiting(waiting(1), 'acme', VIEWER).detail).toContain('1 build ran out of memory. It needs a worker');
+    expect(explainWaiting(waiting(1), 'acme', VIEWER).hint).toContain('a worker with more memory');
+    expect(waitingReasonText(waiting(1))).toBe('Waiting for more memory');
+  });
 });
 
 describe('waitingReasonText', () => {
