@@ -183,6 +183,16 @@ def task_evaluation_time_figures(task_name):
     return float(alone_ms), int(workers), float(split_ms)
 
 
+def set_task_evaluation_times(task_name, alone_ms, worker_count, all_workers_ms):
+    now = "now() AT TIME ZONE 'UTC'"
+    sql(
+        f"UPDATE eval_task_cost SET single_worker_mean_ms = {alone_ms}, single_worker_measured_at = {now}, "
+        f"worker_count = {worker_count}, total_member_shard_span_ms = {all_workers_ms}, split_measured_at = {now} "
+        f"WHERE task = (SELECT id FROM task WHERE name = '{task_name}')"
+    )
+    assert task_evaluation_time_figures(task_name) == (alone_ms, worker_count, all_workers_ms)
+
+
 def count_worker_jobs(evaluation):
     return int(sql(f"SELECT count(*) FROM dispatched_job WHERE evaluation_id = '{evaluation}' AND kind = 0"))
 
@@ -296,10 +306,11 @@ wait_evaluation(split, "Completed", timeout=600)
 assert_split_eval_complete(split, expected)
 figures = task_evaluation_time_figures(slow)
 print(f"independent packages (ms on one worker, workers, ms of all workers): {figures}")
-assert figures[1] >= 2 and figures[2] < figures[0] * 2, figures
+assert figures[1] >= 2 and figures[2] > float(evaluation_duration_seconds(split)) * 1000, figures
 
 for lost_member in ["companion", "primary"]:
     banner(f"{lost_member} lost during a split evaluation")
+    set_task_evaluation_times(slow, 10000, 3, 10000)
     test_kill_worker_during_split_evaluation(slow, expected, lost_member)
 assert_clean()
 
@@ -322,11 +333,21 @@ assert_split_eval_complete(forced, expected)
 figures = task_evaluation_time_figures(common)
 print(f"common work (ms on one worker, workers, ms of all workers): {figures}")
 assert figures[0] == alone_ms, f"the split changed the time on one worker: {alone_ms} -> {figures[0]}"
-assert figures[1] >= 2 and figures[2] > alone_ms * 1.5, figures
+assert figures[1] >= 2 and figures[2] > float(evaluation_duration_seconds(forced)) * 1000, figures
 
+predict_a_gain(common)
+set_task_evaluation_times(common, 10000, 3, 30000)
 wait_workers_ready()
-after = publish_changed_file_and_evaluate(common)
-wait_evaluation(after, "Completed", timeout=600)
-assert count_worker_jobs(after) == 1, "a split that was measured as slower was repeated"
-assert package_entries_text(after) == expected
+after_slower = publish_changed_file_and_evaluate(common)
+wait_evaluation(after_slower, "Completed", timeout=600)
+assert count_worker_jobs(after_slower) == 1, "a split that was measured as slower was repeated"
+assert package_entries_text(after_slower) == expected
+
+predict_a_gain(common)
+set_task_evaluation_times(common, 10000, 3, 10000)
+wait_workers_ready()
+after_faster = publish_changed_file_and_evaluate(common)
+wait_evaluation(after_faster, "Completed", timeout=600)
+assert count_worker_jobs(after_faster) >= 2, "A split that the scheduler measured as faster was not repeated"
+assert_split_eval_complete(after_faster, expected)
 assert_clean()
