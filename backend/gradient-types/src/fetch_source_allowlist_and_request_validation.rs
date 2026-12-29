@@ -353,7 +353,7 @@ fn check_url_attribute_schemes_and_require_host_for_input_type(
     input_type: &str,
     url: &str,
 ) -> Result<(), InputError> {
-    let refused = || InputError::NotAllowedUrl(url.to_owned());
+    let refused = || InputError::NotAllowedUrl(redact_credentials(url).into_owned());
     if url.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return Err(refused());
     }
@@ -742,6 +742,18 @@ mod tests {
                 refused(&request),
                 InputError::NotAllowedUrl("file:///etc/passwd".into())
             );
+        }
+    }
+
+    #[test]
+    fn the_message_for_a_refused_url_hides_the_login() {
+        for (input_type, url, shown) in [
+            ("tarball", "ftp://me:secret@h/x.tar.gz", "ftp://h/x.tar.gz"),
+            ("git", "ssh://me:secret@h:port/r", "ssh://me@h:port/r"),
+            ("file", "ftp://h/x?access_token=secret", "ftp://h/x"),
+        ] {
+            let request = tree(serde_json::json!({ "type": input_type, "url": url }));
+            assert_eq!(refused(&request), InputError::NotAllowedUrl(shown.into()));
         }
     }
 

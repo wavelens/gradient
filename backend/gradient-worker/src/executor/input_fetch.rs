@@ -16,6 +16,7 @@ use gradient_eval::pool::{DownloadSink, EvalPoolConfig, EvalWorker};
 use gradient_types::fetch_source_allowlist_and_request_validation::{
     ALLOWED_URI_SCHEMES_FOR_ALL_REMOTE_SOURCES, AllowedFetchRequest,
 };
+use gradient_types::input::redact_credentials;
 use gradient_types::{SecretString, repository_url_host_port_path};
 use gradient_util::http::HttpClientForUserSuppliedUrls;
 use gradient_util::http_validation::{DestinationUrlRejectedError, UserUrlDestinationAllowlist};
@@ -451,7 +452,7 @@ async fn fetch_immutable_url(url: &str, client: &HttpClientForUserSuppliedUrls) 
     let response = match request.send().await {
         Ok(response) => response,
         Err(error) => {
-            warn!(%url, error = %error.without_url(), "The worker failed to retrieve the immutable URL for the tarball of the Nix channel. The worker can fetch the channel URL and lock that URL.");
+            warn!(url = %redact_credentials(url), error = %error.without_url(), "The worker failed to retrieve the immutable URL for the tarball of the Nix channel. The worker can fetch the channel URL and lock that URL.");
             return None;
         }
     };
@@ -462,7 +463,7 @@ async fn fetch_immutable_url(url: &str, client: &HttpClientForUserSuppliedUrls) 
         .filter_map(|value| value.to_str().ok())
         .find_map(find_immutable_link_url)
     else {
-        debug!(%url, status = %response.status(), "no Link header with rel=\"immutable\" on the channel tarball, locking the channel URL itself");
+        debug!(url = %redact_credentials(url), status = %response.status(), "no Link header with rel=\"immutable\" on the channel tarball, locking the channel URL itself");
         return None;
     };
     let mut immutable = url::Url::parse(url).ok()?.join(&target).ok()?;
