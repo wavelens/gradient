@@ -6,6 +6,7 @@
 
 mod abort;
 mod aliases;
+mod build_counter_repair;
 mod case_layer;
 mod claims;
 mod clusters;

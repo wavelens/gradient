@@ -253,7 +253,30 @@ impl WaitingRefresh<'_> {
                 .await
                 .context("read evaluation shared build counters")?;
         let in_flight = ids.iter().copied().collect::<HashSet<_>>();
-        lock(self.memo).retain(&in_flight);
+        let counted_as_building: Vec<EvaluationId> = ids
+            .iter()
+            .copied()
+            .filter(|id| counters.get(id).is_some_and(|c| c.building > 0))
+            .collect();
+        let eval_ids_with_building_builds =
+            gradient_db::evaluations::counters::eval_ids_with_building_builds(
+                &self.db.worker_db,
+                &counted_as_building,
+            )
+            .await
+            .context("find evaluations with a build on a worker")?;
+        let assessed_build_ids = {
+            let mut memo = lock(self.memo);
+            memo.retain(&in_flight);
+            memo.build_ids()
+        };
+        let unfinished_build_ids = gradient_db::evaluations::counters::unfinished_shared_build_ids(
+            &self.db.worker_db,
+            &assessed_build_ids,
+        )
+        .await
+        .context("read the builds of the last assessments")?;
+        lock(self.memo).retain_unfinished_builds(&unfinished_build_ids);
         self.progress
             .lock()
             .warned_errors_by_evaluation
@@ -264,6 +287,7 @@ impl WaitingRefresh<'_> {
             tasks,
             project_ids_and_repository_hosts_with_https_git_credential,
             counters,
+            eval_ids_with_building_builds,
             unfinished_eval_ids,
             fetched_eval_ids,
             now: gradient_types::now(),
@@ -317,6 +341,7 @@ impl WaitingRefresh<'_> {
         let workers = pass.workers;
         let deadline = pass.deadline;
         let eval_counters = pass.counters.get(&eval.id).copied().unwrap_or_default();
+        let has_building_build = pass.eval_ids_with_building_builds.contains(&eval.id);
         let reason = eval
             .waiting_reason
             .as_ref()
@@ -382,6 +407,7 @@ impl WaitingRefresh<'_> {
                         .build_phase_decision(
                             eval.id,
                             eval_counters,
+                            has_building_build,
                             worker_caps,
                             reason.as_ref(),
                             deadline,
@@ -418,6 +444,7 @@ impl WaitingRefresh<'_> {
                         .build_phase_decision(
                             eval.id,
                             eval_counters,
+                            has_building_build,
                             worker_caps,
                             reason.as_ref(),
                             deadline,
@@ -590,6 +617,7 @@ struct WaitingRefreshPassSharedInputs<'a> {
     tasks: EvalTasks,
     project_ids_and_repository_hosts_with_https_git_credential: HashSet<(ProjectId, String)>,
     counters: HashMap<EvaluationId, EvalCounters>,
+    eval_ids_with_building_builds: HashSet<EvaluationId>,
     unfinished_eval_ids: HashSet<EvaluationId>,
     fetched_eval_ids: HashSet<EvaluationId>,
     now: chrono::NaiveDateTime,
@@ -642,14 +670,42 @@ impl EvalTasks {
 }
 
 impl WaitingRefresh<'_> {
+    async fn evaluation_build_counters(
+        &self,
+        evaluation_id: EvaluationId,
+        counters: EvalCounters,
+        has_building_build: bool,
+    ) -> Result<EvalCounters> {
+        if counters.building <= 0 || has_building_build {
+            return Ok(counters);
+        }
+
+        gradient_db::evaluations::counters::recount_evaluations(
+            &self.db.worker_db,
+            &[evaluation_id],
+        )
+        .await
+        .context("recount counters without a build on a worker")?;
+        Ok(
+            gradient_db::evaluations::counters::eval_counters(&self.db.worker_db, evaluation_id)
+                .await
+                .context("read evaluation shared build counters after the recount")?
+                .unwrap_or_default(),
+        )
+    }
+
     async fn build_phase_decision(
         &self,
         evaluation_id: EvaluationId,
         counters: EvalCounters,
+        has_building_build: bool,
         worker_caps: &[BuildWorkerCaps],
         current: Option<&WaitingReason>,
         deadline: Instant,
     ) -> Result<BuildPhase> {
+        let counters = self
+            .evaluation_build_counters(evaluation_id, counters, has_building_build)
+            .await?;
         let a = match assess_buildability(
             &self.db.worker_db,
             Some(self.memo),
@@ -783,8 +839,8 @@ async fn assess_buildability(
             counters,
             worker_caps,
             now,
-            target,
-            reason.clone(),
+            pending[0].id,
+            (target, reason.clone()),
         );
     }
 

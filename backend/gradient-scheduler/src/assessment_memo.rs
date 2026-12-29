@@ -4,8 +4,9 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-//! An evaluation's build-phase assessment is reusable while its counters and the connected pool are
-//! unchanged. Every other input, like a passthrough flip or a feature edge, is re-read after
+//! The assessment of the build phase for an evaluation can remain valid. The counters of the
+//! evaluation, the connected pool, and one build that the evaluation found unfinished must all stay
+//! unchanged. All other inputs, such as passthrough inversion and feature edges, reload after
 //! [`AssessmentMemo::TTL`].
 
 use std::collections::hash_map::DefaultHasher;
@@ -24,6 +25,7 @@ pub(crate) type Caps = [BuildWorkerCaps];
 struct Entry {
     key: (EvalCounters, u64),
     at: Instant,
+    unfinished_build_id: DerivationBuildId,
     target: EvaluationStatus,
     reason: Option<WaitingReason>,
 }
@@ -55,14 +57,15 @@ impl AssessmentMemo {
         counters: EvalCounters,
         caps: &Caps,
         now: Instant,
-        target: EvaluationStatus,
-        reason: Option<WaitingReason>,
+        unfinished_build_id: DerivationBuildId,
+        (target, reason): (EvaluationStatus, Option<WaitingReason>),
     ) {
         self.entries.insert(
             evaluation,
             Entry {
                 key: (counters, caps_fingerprint(caps)),
                 at: now,
+                unfinished_build_id,
                 target,
                 reason,
             },
@@ -71,6 +74,20 @@ impl AssessmentMemo {
 
     pub(crate) fn retain(&mut self, live: &HashSet<EvaluationId>) {
         self.entries.retain(|e, _| live.contains(e));
+    }
+
+    pub(crate) fn build_ids(&self) -> Vec<DerivationBuildId> {
+        let ids: HashSet<_> = self
+            .entries
+            .values()
+            .map(|entry| entry.unfinished_build_id)
+            .collect();
+        ids.into_iter().collect()
+    }
+
+    pub(crate) fn retain_unfinished_builds(&mut self, unfinished: &HashSet<DerivationBuildId>) {
+        self.entries
+            .retain(|_, entry| unfinished.contains(&entry.unfinished_build_id));
     }
 }
 
@@ -116,7 +133,8 @@ mod tests {
             ..Default::default()
         };
         let t0 = Instant::now();
-        memo.put(e, c, &caps(), t0, EvaluationStatus::Waiting, None);
+        let build = DerivationBuildId::now_v7();
+        memo.put(e, c, &caps(), t0, build, (EvaluationStatus::Waiting, None));
 
         assert!(
             memo.get(e, c, &caps(), t0 + Duration::from_secs(5))
@@ -164,10 +182,34 @@ mod tests {
             EvalCounters::default(),
             &[],
             now,
-            EvaluationStatus::Building,
-            None,
+            DerivationBuildId::now_v7(),
+            (EvaluationStatus::Building, None),
         );
         memo.retain(&HashSet::new());
         assert!(memo.get(e, EvalCounters::default(), &[], now).is_none());
+    }
+
+    #[test]
+    fn a_finished_build_drops_only_the_assessments_that_name_it() {
+        let mut memo = AssessmentMemo::default();
+        let now = Instant::now();
+        let [(ended, ended_build), (open, open_build)] =
+            [(); 2].map(|()| (EvaluationId::now_v7(), DerivationBuildId::now_v7()));
+        for (evaluation, build) in [(ended, ended_build), (open, open_build)] {
+            memo.put(
+                evaluation,
+                EvalCounters::default(),
+                &[],
+                now,
+                build,
+                (EvaluationStatus::Waiting, None),
+            );
+        }
+
+        memo.retain_unfinished_builds(&HashSet::from([open_build]));
+
+        let known = |e| memo.get(e, EvalCounters::default(), &[], now).is_some();
+        assert_eq!((known(ended), known(open)), (false, true));
+        assert_eq!(memo.build_ids(), vec![open_build]);
     }
 }

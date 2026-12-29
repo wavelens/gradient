@@ -7,11 +7,12 @@
 //! The `evaluation_shared_build_*` triggers are the only writers of the ledger.
 
 use crate::advisory_locks::FOLD_LOCK;
+use crate::scheduling::assignment_record::BUILD_KEY_PREFIX;
 use gradient_entity::build::BuildStatus;
 use gradient_entity::evaluation::EvaluationStatus;
 use gradient_types::*;
 use sea_orm::{ConnectionTrait, DatabaseTransaction, DbErr, QueryResult, TransactionTrait, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -158,6 +159,36 @@ crate::sql_lazy! {
 crate::sql_fn! {
     IN_FLIGHT_EVALS = in_flight_evals_sql,
         params = [];
+
+    EVAL_IDS_WITH_BUILDING_BUILDS = eval_ids_with_building_builds_sql,
+        params = [EvaluationIds(64)],
+        tier = Bulk;
+
+    UNFINISHED_SHARED_BUILD_IDS = unfinished_shared_build_ids_sql,
+        params = [SharedBuildIds(64)],
+        tier = Bulk;
+}
+
+fn eval_ids_with_building_builds_sql() -> String {
+    format!(
+        "WITH building AS MATERIALIZED (SELECT db.derivation FROM dispatched_job dj \
+         CROSS JOIN LATERAL (SELECT db.derivation FROM derivation_build db \
+         WHERE db.id = CASE WHEN dj.job_id LIKE '{BUILD_KEY_PREFIX}%' \
+         THEN substr(dj.job_id, {id_start})::uuid END AND db.status = {building} OFFSET 0) db \
+         WHERE dj.finished_at IS NULL) \
+         SELECT e.id FROM unnest($1::uuid[]) e(id) WHERE EXISTS (SELECT 1 FROM building b \
+         WHERE EXISTS (SELECT 1 FROM build_job bj WHERE bj.evaluation = e.id \
+         AND bj.derivation = b.derivation OFFSET 0) OFFSET 0)",
+        id_start = BUILD_KEY_PREFIX.len() + 1,
+        building = crate::sql::status::build(BuildStatus::Building),
+    )
+}
+
+fn unfinished_shared_build_ids_sql() -> String {
+    format!(
+        "SELECT db.id FROM derivation_build db WHERE db.id = ANY($1::uuid[]) AND {}",
+        crate::graph::predicates::evaluation_unfinished_predicate("db"),
+    )
 }
 
 fn in_flight_evals_sql() -> String {
@@ -201,6 +232,41 @@ pub async fn in_flight_counters<C: ConnectionTrait>(
     }
 
     Ok(out)
+}
+
+pub async fn eval_ids_with_building_builds<C: ConnectionTrait>(
+    db: &C,
+    evaluations: &[EvaluationId],
+) -> Result<HashSet<EvaluationId>, DbErr> {
+    let mut found = HashSet::new();
+    for chunk in evaluations.chunks(crate::IN_CHUNK_SIZE) {
+        for row in db
+            .query_all_raw(EVAL_IDS_WITH_BUILDING_BUILDS.bind([uuids(chunk)]))
+            .await?
+        {
+            found.insert(EvaluationId::new(row.try_get("", "id")?));
+        }
+    }
+
+    Ok(found)
+}
+
+pub async fn unfinished_shared_build_ids<C: ConnectionTrait>(
+    db: &C,
+    shared_builds: &[DerivationBuildId],
+) -> Result<HashSet<DerivationBuildId>, DbErr> {
+    let mut found = HashSet::new();
+    for chunk in shared_builds.chunks(crate::IN_CHUNK_SIZE) {
+        let ids: Vec<uuid::Uuid> = chunk.iter().map(|b| b.into_inner()).collect();
+        for row in db
+            .query_all_raw(UNFINISHED_SHARED_BUILD_IDS.bind([ids.into()]))
+            .await?
+        {
+            found.insert(DerivationBuildId::new(row.try_get("", "id")?));
+        }
+    }
+
+    Ok(found)
 }
 
 pub async fn fold_shared_build_deltas<C>(db: &C) -> Result<bool, DbErr>
