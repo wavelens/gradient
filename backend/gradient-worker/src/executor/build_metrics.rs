@@ -258,7 +258,9 @@ impl RunningBuilds {
             };
             let ram_mb = std::fs::read_to_string(cgroup.path().join("memory.stat"))
                 .ok()
-                .map(|stat| parse_cgroup_memory_stat_unreclaimable_bytes(&stat) / BYTES_PER_MB);
+                .map(|stat| parse_cgroup_memory_stat_unreclaimable_bytes(&stat))
+                .filter(|bytes| *bytes > 0)
+                .map(|bytes| bytes.div_ceil(BYTES_PER_MB));
             let cpu_usec = std::fs::read_to_string(cgroup.path().join("cpu.stat"))
                 .ok()
                 .and_then(|stat| parse_cgroup_cpu_stat_usage_usec(&stat));
@@ -533,7 +535,7 @@ fn metrics_from(
 
     BuildMetrics {
         peak_ram_mb: max_sampled_unreclaimable_ram_mb
-            .or(usage.memory_peak.map(|b| b / BYTES_PER_MB)),
+            .or(usage.memory_peak.map(|bytes| bytes.div_ceil(BYTES_PER_MB))),
         cpu_time_ms,
         avg_cpu_pct,
         disk_read_bytes: usage.io_read_bytes,
@@ -586,7 +588,7 @@ mod tests {
         assert_eq!(
             metrics_from(usage, 4_000, 4, None),
             BuildMetrics {
-                peak_ram_mb: Some(3),
+                peak_ram_mb: Some(4),
                 cpu_time_ms: Some(8_000),
                 avg_cpu_pct: Some(50.0),
                 disk_read_bytes: Some(10),
@@ -675,6 +677,44 @@ mod tests {
         };
         assert_eq!(metrics_from(usage, 1_000, 4, Some(6)).peak_ram_mb, Some(6));
         assert_eq!(metrics_from(usage, 1_000, 4, None).peak_ram_mb, Some(40));
+    }
+
+    #[test]
+    fn small_peak_memory_recorded_as_one_megabyte() {
+        let peak_ram_mb = |memory_peak| {
+            let usage = ResourceUsage {
+                memory_peak,
+                ..Default::default()
+            };
+            metrics_from(usage, 1_000, 4, None).peak_ram_mb
+        };
+        assert_eq!(peak_ram_mb(Some(1)), Some(1));
+        assert_eq!(peak_ram_mb(Some(BYTES_PER_MB)), Some(1));
+        assert_eq!(peak_ram_mb(None), None);
+    }
+
+    #[test]
+    fn peak_memory_below_one_megabyte_is_one_megabyte_and_missing_is_none() {
+        for (stat, expected) in [
+            ("anon 4096\nkernel 8192\n", Some(1)),
+            ("anon 0\nkernel 0\n", None),
+            ("", None),
+        ] {
+            let daemon = tempfile::TempDir::new().unwrap();
+            let cgroup = daemon.path().join("nix-build@aaaa-nixbld1");
+            std::fs::create_dir_all(&cgroup).unwrap();
+            std::fs::write(cgroup.join("memory.stat"), stat).unwrap();
+            let builds = RunningBuilds::new();
+            let running = builds.start("job-1", "/nix/store/aaaa-hello-2.12.drv");
+
+            builds.raise_max_unreclaimable_ram_from_nix_build_child_cgroups(daemon.path());
+
+            assert_eq!(
+                running.largest_sampled_unreclaimable_ram_mb(),
+                expected,
+                "{stat:?}"
+            );
+        }
     }
 
     #[test]
