@@ -1389,7 +1389,7 @@ async fn k33_a_resolve_retried_after_its_write_committed_still_requeues_the_clus
 }
 
 #[tokio::test]
-async fn k34_a_split_cluster_retried_after_its_place_deadline_is_not_dissolved() {
+async fn k34_a_planned_split_cluster_retried_after_its_place_deadline_is_not_dissolved() {
     let (c, e1, _) = cluster_ids();
     let case = SchedulerCase::start(split_of_three(c, e1)).await;
     let seated = two_workers_accept_member_jobs(&case).await;
@@ -1398,9 +1398,16 @@ async fn k34_a_split_cluster_retried_after_its_place_deadline_is_not_dissolved()
     case.db
         .execute("UPDATE cluster_job SET dissolve_after = now() AT TIME ZONE 'UTC' - interval '1 second'")
         .await;
+    case.db
+        .execute("UPDATE eval_split SET planned_at = now() AT TIME ZONE 'UTC'")
+        .await;
     case.check("step 1").await;
 
-    let (worker, key, assignment) = &seated[1];
+    let primary = eval_key(e1);
+    let (worker, key, assignment) = seated
+        .iter()
+        .find(|(_, key, _)| *key == primary)
+        .expect("the primary member is seated");
     case.fail(
         worker,
         key,

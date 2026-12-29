@@ -9,7 +9,10 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use gradient_db::eval_costs::TaskEvalCosts;
 
 pub const SPLIT_MIN_GAIN: f64 = 0.9;
-pub const NEAR_BEST: f64 = 1.05;
+pub const DEFAULT_REPEATED_WORK_SHARE: f64 = 0.4;
+pub const MAX_SLOWER_TRY_COST: f64 = 0.05;
+pub const MIN_EVALUATIONS_BETWEEN_SLOWER_TRIES: f64 = 5.0;
+pub const MAX_EVALUATIONS_BETWEEN_SLOWER_TRIES: f64 = 40.0;
 pub const SHARDS_PER_MEMBER: f64 = 4.0;
 pub const MIN_SHARD_ROUND_TRIPS: f64 = 20.0;
 pub const UNKNOWN_CHILD_MS: f64 = 100.0;
@@ -46,38 +49,85 @@ pub struct PlannedShard {
     pub predicted_ms: f64,
 }
 
-pub fn choose_members(costs: &TaskEvalCosts, params: &SplitParams) -> usize {
-    let forecast = forecast_wall_ms(costs, params);
-    let Some((&alone_ms, split)) = forecast.split_first() else {
-        return 1;
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct WorkerCountChoice {
+    pub members: usize,
+    pub single_worker_lower_median_ms: Option<f64>,
+    pub split_eval_ms: Option<f64>,
+    pub tries_slower_way: bool,
+}
+
+pub fn choose_worker_count(costs: &TaskEvalCosts, params: &SplitParams) -> WorkerCountChoice {
+    let single_worker_lower_median_ms = costs.single_worker_lower_median_ms();
+    let worker_count = i16::try_from(params.max_members).unwrap_or(i16::MAX);
+    let measured = costs.closest_measured_sample(worker_count);
+    let split_eval_ms = match measured {
+        _ if params.max_members < 2 => None,
+        Some(sample) => sample.lower_median_time(),
+        None => predict_divided_ms_from_package_costs(costs, params),
+    };
+    let (Some(alone_ms), Some(all_ms)) = (single_worker_lower_median_ms, split_eval_ms) else {
+        return WorkerCountChoice {
+            members: 1,
+            single_worker_lower_median_ms,
+            split_eval_ms,
+            tries_slower_way: false,
+        };
     };
 
-    let fastest_ms = split.iter().copied().fold(f64::INFINITY, f64::min);
-    let Some(members) = split.iter().position(|ms| *ms <= fastest_ms * NEAR_BEST) else {
-        return 1;
-    };
-
-    if split[members] <= alone_ms * SPLIT_MIN_GAIN {
-        members + 2
+    let split_is_faster = all_ms <= alone_ms * SPLIT_MIN_GAIN;
+    let (slower_count, slower_sample, loss) = if split_is_faster {
+        let sample = costs.last_times_by_worker_count.get(&1);
+        (1, sample, alone_ms / all_ms - 1.0)
     } else {
-        1
+        (worker_count, measured, all_ms / alone_ms - 1.0)
+    };
+    let evaluations = costs
+        .last_times_by_worker_count
+        .get(&slower_count)
+        .map_or(0, |sample| sample.evaluations_since_chosen);
+    let times = slower_sample.map_or(0, |sample| sample.recent_eval_ms.len());
+    let tries_slower_way = f64::from(evaluations) >= slow_retry_evaluations(loss, times);
+
+    WorkerCountChoice {
+        members: if split_is_faster == tries_slower_way {
+            1
+        } else {
+            params.max_members
+        },
+        single_worker_lower_median_ms,
+        split_eval_ms,
+        tries_slower_way,
     }
 }
 
-pub fn forecast_wall_ms(costs: &TaskEvalCosts, params: &SplitParams) -> Vec<f64> {
-    if costs.subtrees.is_empty() || costs.single_worker_mean_ms.is_none() || params.max_members < 2
-    {
-        return Vec::new();
+fn slow_retry_evaluations(loss: f64, measured_times: usize) -> f64 {
+    if measured_times < 2 {
+        return MIN_EVALUATIONS_BETWEEN_SLOWER_TRIES;
     }
 
+    (loss / MAX_SLOWER_TRY_COST).clamp(
+        MIN_EVALUATIONS_BETWEEN_SLOWER_TRIES,
+        MAX_EVALUATIONS_BETWEEN_SLOWER_TRIES,
+    )
+}
+
+fn predict_divided_ms_from_package_costs(
+    costs: &TaskEvalCosts,
+    params: &SplitParams,
+) -> Option<f64> {
     let listed = listed_from_history(costs);
     let index = CostIndex::new(costs);
-    (1..=params.max_members)
-        .map(|members| {
-            let shards = plan_shards(&index, &listed, members, params);
-            predict_wall_ms(costs, &shards, members, params)
-        })
-        .collect()
+    let predicted_ms = |members| {
+        let shards = plan_shards(&index, &listed, members, params);
+        predict_wall_ms(costs, &shards, members, params)
+    };
+    let growth = predicted_ms(params.max_members) / predicted_ms(1);
+
+    costs
+        .single_worker_lower_median_ms()
+        .map(|alone_ms| alone_ms * growth)
+        .filter(|ms| ms.is_finite())
 }
 
 pub fn plan_shards(
@@ -115,7 +165,7 @@ pub fn predict_wall_ms(
     if members <= 1 {
         one_member_wall_ms(&startups, shards, params)
     } else {
-        let repeated_by_others = costs.repeated_work_share() * (members - 1) as f64;
+        let repeated_by_others = DEFAULT_REPEATED_WORK_SHARE * (members - 1) as f64;
         simulate(&startups, shards, 1.0 + repeated_by_others, members, params)
     }
 }
@@ -324,7 +374,8 @@ fn unpaid_startup_ms<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gradient_db::eval_costs::{SetCost, SplitEvalTotals, SubtreeCost};
+    use gradient_db::eval_costs::{SetCost, SubtreeCost, WorkerCountSample};
+    use std::collections::BTreeMap;
 
     fn segs(path: &[&str]) -> Vec<String> {
         path.iter().map(|seg| seg.to_string()).collect()
@@ -336,6 +387,10 @@ mod tests {
             subprocesses: 4,
             ..Default::default()
         }
+    }
+
+    fn members(costs: &TaskEvalCosts, params: &SplitParams) -> usize {
+        choose_worker_count(costs, params).members
     }
 
     fn set(path: &[&str], startup_ms: f64) -> SetCost {
@@ -366,8 +421,7 @@ mod tests {
                     subtree(&path, 1.0, ms)
                 })
                 .collect(),
-            single_worker_mean_ms: Some(startup_ms + children as f64 * ms / 4.0),
-            ..Default::default()
+            last_times_by_worker_count: measured(&[(1, startup_ms + children as f64 * ms / 4.0)]),
         }
     }
 
@@ -411,8 +465,7 @@ mod tests {
                     skewed_children(python, 11_706, python_ms, python_largest_ms),
                 ]
                 .concat(),
-                single_worker_mean_ms: Some(self.single_worker_ms),
-                last_split_eval: None,
+                last_times_by_worker_count: measured(&[(1, self.single_worker_ms)]),
             }
         }
     }
@@ -442,16 +495,22 @@ mod tests {
         single_worker_ms: 27_100.0,
     };
 
-    fn split_eval_totals(worker_count: i16, wall_ms: f64) -> Option<SplitEvalTotals> {
-        Some(SplitEvalTotals {
-            worker_count,
-            total_member_shard_span_ms: f64::from(worker_count) * wall_ms,
-        })
+    fn measured(times: &[(i16, f64)]) -> BTreeMap<i16, WorkerCountSample> {
+        times
+            .iter()
+            .map(|(worker_count, ms)| {
+                let sample = WorkerCountSample {
+                    recent_eval_ms: vec![*ms; 2],
+                    evaluations_since_chosen: 0,
+                };
+                (*worker_count, sample)
+            })
+            .collect()
     }
 
     fn independent_packages() -> TaskEvalCosts {
         TaskEvalCosts {
-            single_worker_mean_ms: Some(50_100.0),
+            last_times_by_worker_count: measured(&[(1, 50_100.0)]),
             ..flat_flake(&["packages", "x86_64-linux"], 300.0, 24, 8300.0)
         }
     }
@@ -466,8 +525,8 @@ mod tests {
         ] {
             let costs = recorded.costs();
             for seats in 2..=4 {
-                let forecast = forecast_wall_ms(&costs, &params(seats));
-                assert_eq!(choose_members(&costs, &params(seats)), 1, "{forecast:.0?}");
+                let choice = choose_worker_count(&costs, &params(seats));
+                assert_eq!(choice.members, 1, "{choice:.0?}");
             }
         }
     }
@@ -475,16 +534,15 @@ mod tests {
     #[test]
     fn recorded_independent_packages_split_before_and_after_the_first_split() {
         let unknown = independent_packages();
-        assert_eq!(choose_members(&unknown, &params(3)), 3);
+        assert_eq!(members(&unknown, &params(3)), 3);
 
         for wall_ms in [22_300.0, 24_500.0, 27_000.0] {
             let learned = TaskEvalCosts {
-                last_split_eval: split_eval_totals(3, wall_ms),
+                last_times_by_worker_count: measured(&[(1, 50_100.0), (3, wall_ms)]),
                 ..unknown.clone()
             };
-            let forecast = forecast_wall_ms(&learned, &params(3));
-            assert_eq!(choose_members(&learned, &params(3)), 3, "{forecast:.0?}");
-            assert!(forecast[2] > wall_ms, "{forecast:.0?} for {wall_ms}");
+            let choice = choose_worker_count(&learned, &params(3));
+            assert_eq!((choice.members, choice.split_eval_ms), (3, Some(wall_ms)));
         }
     }
 
@@ -494,44 +552,109 @@ mod tests {
         for subtree in &mut costs.subtrees {
             subtree.ms_per_attr *= 20.0;
         }
-        costs.single_worker_mean_ms = Some(20.0 * BEFORE_SPLIT.single_worker_ms);
-        assert!(choose_members(&costs, &params(3)) > 1);
+        let alone_ms = 20.0 * BEFORE_SPLIT.single_worker_ms;
+        costs.last_times_by_worker_count = measured(&[(1, alone_ms)]);
+        assert!(members(&costs, &params(3)) > 1);
 
-        costs.last_split_eval = split_eval_totals(3, 20.0 * 43_300.0);
+        costs.last_times_by_worker_count = measured(&[(1, alone_ms), (3, 20.0 * 43_300.0)]);
         for seats in 2..=4 {
-            assert_eq!(choose_members(&costs, &params(seats)), 1);
+            assert_eq!(members(&costs, &params(seats)), 1);
         }
+    }
+
+    #[test]
+    fn measuring_the_slower_way_again_costs_at_most_five_percent() {
+        for (alone_ms, split_ms) in [
+            (1_800_000.0, 600_000.0),
+            (1_800_000.0, 1_500_000.0),
+            (600_000.0, 1_200_000.0),
+        ] {
+            let mut costs = TaskEvalCosts {
+                last_times_by_worker_count: measured(&[(1, alone_ms), (3, split_ms)]),
+                ..independent_packages()
+            };
+            let faster_ms = f64::min(alone_ms, split_ms);
+            let (mut spent_ms, mut tries) = (0.0, 0);
+            for _ in 0..400 {
+                let choice = choose_worker_count(&costs, &params(3));
+                tries += u32::from(choice.tries_slower_way);
+                for (worker_count, sample) in &mut costs.last_times_by_worker_count {
+                    if usize::try_from(*worker_count) == Ok(choice.members) {
+                        spent_ms += sample.recent_eval_ms[0];
+                        sample.evaluations_since_chosen = 0;
+                    } else {
+                        sample.evaluations_since_chosen += 1;
+                    }
+                }
+            }
+
+            assert!(tries >= 9, "{alone_ms} {split_ms}: {tries}");
+            assert!(spent_ms <= 400.0 * faster_ms * 1.05);
+        }
+    }
+
+    #[test]
+    fn a_much_slower_way_is_measured_again_after_forty_evaluations() {
+        for times in [
+            [(1, 10_000.0), (3, 500_000.0)],
+            [(1, 500_000.0), (3, 10_000.0)],
+        ] {
+            let tries_after = |evaluations| {
+                let mut costs = TaskEvalCosts {
+                    last_times_by_worker_count: measured(&times),
+                    ..independent_packages()
+                };
+                for sample in costs.last_times_by_worker_count.values_mut() {
+                    sample.evaluations_since_chosen = evaluations;
+                }
+                choose_worker_count(&costs, &params(3)).tries_slower_way
+            };
+
+            assert_eq!([39, 40].map(tries_after), [false, true]);
+        }
+    }
+
+    #[test]
+    fn an_unmeasured_worker_count_uses_the_times_of_the_closest_one() {
+        let costs = TaskEvalCosts {
+            last_times_by_worker_count: measured(&[(1, 10_000.0), (2, 20_000.0), (4, 5_000.0)]),
+            ..independent_packages()
+        };
+
+        assert_eq!(
+            [2, 4, 6].map(|seats| members(&costs, &params(seats))),
+            [1, 4, 6]
+        );
     }
 
     #[test]
     fn no_split_before_the_time_on_one_worker_is_known() {
         let costs = TaskEvalCosts {
-            single_worker_mean_ms: None,
+            last_times_by_worker_count: BTreeMap::new(),
             ..independent_packages()
         };
 
-        assert_eq!(choose_members(&costs, &params(4)), 1);
-        assert!(forecast_wall_ms(&costs, &params(4)).is_empty());
+        assert_eq!(members(&costs, &params(4)), 1);
     }
 
     #[test]
     fn no_history_means_one_member() {
-        assert_eq!(choose_members(&TaskEvalCosts::default(), &params(4)), 1);
+        assert_eq!(members(&TaskEvalCosts::default(), &params(4)), 1);
     }
 
     #[test]
     fn a_small_flake_stays_on_one_worker() {
         let costs = flat_flake(&["hydraJobs"], 2000.0, 3, 100.0);
 
-        assert_eq!(choose_members(&costs, &params(4)), 1);
+        assert_eq!(members(&costs, &params(4)), 1);
     }
 
     #[test]
     fn a_large_flake_uses_every_member() {
         let costs = flat_flake(&["legacyPackages", "x86_64-linux"], 3000.0, 400, 1000.0);
 
-        assert_eq!(choose_members(&costs, &params(4)), 4);
-        assert_eq!(choose_members(&costs, &params(2)), 2);
+        assert_eq!(members(&costs, &params(4)), 4);
+        assert_eq!(members(&costs, &params(2)), 2);
     }
 
     #[test]
@@ -610,13 +733,14 @@ mod tests {
         let mut costs = flat_flake(&["hydraJobs", "python"], 300.0, 400, 1000.0);
         costs.sets.push(set(&["hydraJobs"], 10_000.0));
 
-        let forecast = forecast_wall_ms(&costs, &params(4));
+        let forecast =
+            [2, 3, 4].map(|seats| choose_worker_count(&costs, &params(seats)).split_eval_ms);
 
         assert!(
             forecast.windows(2).all(|pair| pair[1] < pair[0]),
             "{forecast:?}"
         );
-        assert_eq!(choose_members(&costs, &params(4)), 4);
+        assert_eq!(members(&costs, &params(4)), 4);
     }
 
     #[test]

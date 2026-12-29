@@ -9,32 +9,37 @@ use std::collections::BTreeMap;
 use gradient_entity::eval_cost_report::{
     Column as CCostReport, Entity as ECostReport, Model as MCostReport,
 };
-use gradient_entity::eval_split::Entity as EEvalSplit;
-use gradient_entity::eval_task_cost::Entity as ETaskCost;
 use gradient_entity::evaluation_metric::{
     Column as CEvaluationMetric, Entity as EEvaluationMetric, Model as MEvaluationMetric,
 };
 use gradient_entity::ids::{EvalCostReportId, EvaluationId, EvaluationMetricId, TaskId};
 use gradient_wire::types::{EvalSetCost, EvalStatsReport, EvalSubtreeCost};
-use sea_orm::sea_query::{LockType, OnConflict};
+use sea_orm::sea_query::OnConflict;
 use sea_orm::{
-    ColumnTrait, ConnectionTrait, DbErr, EntityTrait, IntoActiveModel, QueryFilter, QueryOrder,
-    QuerySelect, TransactionSession, TransactionTrait,
+    ColumnTrait, ConnectionTrait, DbErr, EntityTrait, FromQueryResult, IntoActiveModel,
+    QueryFilter, QueryOrder, TransactionSession, TransactionTrait,
 };
 
-use crate::eval_costs::{record_eval_costs, record_worker_eval_time, save_split_costs};
-use crate::eval_shards::read_member_count_and_time;
+use crate::eval_costs::{record_eval_costs, record_last_five_times, save_split_costs};
 
 crate::sql! {
-    WORKER_EVAL_OVERLAP = "SELECT EXISTS ( \
-             SELECT 1 FROM dispatched_job own \
-             JOIN dispatched_job other ON other.worker_id = own.worker_id AND other.kind = 0 \
-               AND other.evaluation_id <> own.evaluation_id \
-               AND other.dispatched_at > own.dispatched_at - interval '1 day' \
-               AND other.dispatched_at < COALESCE(own.finished_at, now() AT TIME ZONE 'UTC') \
-               AND (other.finished_at IS NULL OR other.finished_at > own.dispatched_at) \
-             WHERE own.evaluation_id = $1 AND own.kind = 0) AS overlaps",
-        params = [EvaluationId];
+    EVALUATION_ELAPSED_MS = "SELECT run.worker_count, \
+             extract(epoch FROM $2::timestamp - run.started_at)::float8 * 1000 AS elapsed_ms \
+         FROM (SELECT count(*)::smallint AS worker_count, min(c.created_at) AS started_at \
+               FROM cluster_member m JOIN cluster_job c ON c.id = m.cluster_job \
+               WHERE m.evaluation = $1 AND m.eval_index IS NOT NULL \
+               HAVING count(*) > 0 \
+               UNION ALL \
+               SELECT 1::smallint, max(d.dispatched_at) FROM dispatched_job d \
+               WHERE d.evaluation_id = $1 AND d.kind = 0) run \
+         WHERE run.started_at IS NOT NULL ORDER BY run.worker_count DESC LIMIT 1",
+        params = [EvaluationId, Now];
+}
+
+#[derive(Debug, FromQueryResult)]
+struct EvaluationRun {
+    worker_count: i16,
+    elapsed_ms: f64,
 }
 
 pub async fn stage_eval_report<C: ConnectionTrait>(
@@ -92,34 +97,30 @@ async fn save_report_costs<C: ConnectionTrait + TransactionTrait>(
     evaluation_succeeded: bool,
 ) -> Result<(), DbErr> {
     let (sets, subtrees) = (&merged.sets, &merged.subtrees);
-    ETaskCost::find_by_id(task)
-        .lock(LockType::NoKeyUpdate)
-        .one(txn)
-        .await?;
-    if EEvalSplit::find_by_id(evaluation).one(txn).await?.is_some() {
-        if evaluation_succeeded
-            && let Some(totals) = read_member_count_and_time(txn, evaluation).await?
-        {
-            save_split_costs(txn, task, sets, subtrees, totals).await?;
+    let run = evaluation_elapsed_ms(txn, evaluation).await?;
+    match &run {
+        Some(run) if run.worker_count > 1 => {
+            if evaluation_succeeded {
+                let all_workers_ms = f64::from(run.worker_count) * run.elapsed_ms;
+                save_split_costs(txn, task, sets, subtrees, all_workers_ms).await?;
+            }
         }
-
-        return Ok(());
+        _ => record_eval_costs(txn, task, sets, subtrees).await?,
     }
-
-    record_eval_costs(txn, task, sets, subtrees).await?;
-    if evaluation_succeeded && !has_worker_eval_overlap(txn, evaluation).await? {
-        record_worker_eval_time(txn, task, merged.total_eval_ms).await?;
+    if evaluation_succeeded && let Some(run) = run {
+        record_last_five_times(txn, task, run.worker_count, run.elapsed_ms).await?;
     }
 
     Ok(())
 }
 
-async fn has_worker_eval_overlap<C: ConnectionTrait>(
+async fn evaluation_elapsed_ms<C: ConnectionTrait>(
     db: &C,
     evaluation: EvaluationId,
-) -> Result<bool, DbErr> {
-    WORKER_EVAL_OVERLAP
-        .scalar(db, [evaluation.into()], "overlaps")
+) -> Result<Option<EvaluationRun>, DbErr> {
+    let values = [evaluation.into(), gradient_types::now().into()];
+    EvaluationRun::find_by_statement(EVALUATION_ELAPSED_MS.bind(values))
+        .one(db)
         .await
 }
 
@@ -269,15 +270,11 @@ async fn upsert_metric(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::eval_costs::{
-        DEFAULT_REPEATED_WORK_SHARE, SplitEvalTotals, TaskEvalCosts, load_eval_costs,
-    };
-    use chrono::TimeDelta;
+    use crate::eval_costs::{TaskEvalCosts, WorkerCountSample, load_eval_costs};
     use gradient_entity::cluster_job::ClusterJobStatus;
-    use gradient_entity::eval_shard::{Entity as EEvalShard, EvalShardState, Model as MEvalShard};
-    use gradient_entity::ids::{ClusterJobId, EvalShardId};
+    use gradient_entity::ids::ClusterJobId;
     use gradient_fixtures::mock::{exec_ok, mock_db, raw_statements};
-    use sea_orm::{DatabaseConnection, Statement, Value};
+    use sea_orm::{DatabaseConnection, Statement};
 
     fn path(name: &str) -> Vec<String> {
         vec!["hydraJobs".into(), name.into()]
@@ -324,9 +321,7 @@ mod tests {
     fn holding(rows: Vec<MCostReport>) -> DatabaseConnection {
         mock_db()
             .append_query_results([rows])
-            .append_query_results([Vec::<gradient_entity::eval_task_cost::Model>::new()])
-            .append_query_results([Vec::<gradient_entity::eval_split::Model>::new()])
-            .append_query_results([[BTreeMap::from([("overlaps", Value::from(false))])]])
+            .append_query_results([Vec::<BTreeMap<&str, sea_orm::Value>>::new()])
             .append_exec_results((0..16).map(|_| exec_ok()))
             .into_connection()
     }
@@ -431,11 +426,8 @@ mod tests {
         );
     }
 
-    const TIME_OF_ONE_WORKER_MS: u64 = 40_000;
-
     fn single_worker_report() -> EvalStatsReport {
         EvalStatsReport {
-            total_eval_ms: TIME_OF_ONE_WORKER_MS,
             sets: vec![set("perl", Some(100), 900)],
             subtrees: vec![subtree("perl", 10, 5000)],
             ..member("w1", 1000, 900)
@@ -444,11 +436,14 @@ mod tests {
 
     fn split_member_report() -> EvalStatsReport {
         EvalStatsReport {
-            total_eval_ms: 30_000,
             sets: vec![set("perl", Some(700), 1300)],
             subtrees: vec![subtree("perl", 10, 9000), subtree("added", 1, 900)],
             ..member("w2", 1000, 1300)
         }
+    }
+
+    fn whole_seconds(times_ms: &[f64]) -> Vec<f64> {
+        times_ms.iter().map(|ms| (ms / 1000.0).floor()).collect()
     }
 
     struct SplitEvaluationCase {
@@ -467,7 +462,12 @@ mod tests {
             );
             let db = gradient_fixtures::shape::shape()
                 .evaluation(single)
+                .eval_assignment()
                 .evaluation(split)
+                .eval_assignment()
+                .split_member_of(cluster, "primary", 0)
+                .split_member_of(cluster, "companion", 1)
+                .split_member_of(cluster, "companion", 2)
                 .cluster(
                     cluster,
                     false,
@@ -506,43 +506,35 @@ mod tests {
                 .expect("fold");
         }
 
-        async fn evaluate_on_one_worker(&self) {
-            self.fold(self.single, &[single_worker_report()], true)
+        async fn evaluate_on_one_worker(&self, eval_ms: u64, evaluation_succeeded: bool) {
+            self.db
+                .execute(&format!(
+                    "UPDATE dispatched_job SET dispatched_at = \
+                     now() AT TIME ZONE 'UTC' - interval '{eval_ms} ms'"
+                ))
+                .await;
+            self.fold(self.single, &[single_worker_report()], evaluation_succeeded)
                 .await;
         }
 
-        async fn evaluate_on_three_workers(
-            &self,
-            member_ms: i64,
-            attempts: i16,
-            evaluation_succeeded: bool,
-        ) {
-            let conn = self.db.connection();
-            EEvalShard::delete_many().exec(&conn).await.expect("empty");
-            let start = gradient_types::now();
-            let shards = (0..6).map(|seq| {
-                let begin = start + TimeDelta::milliseconds(i64::from(seq / 3) * member_ms / 2);
-                MEvalShard {
-                    id: EvalShardId::now_v7(),
-                    evaluation: self.split,
-                    seq,
-                    pattern: "hydraJobs.perl.*".into(),
-                    state: EvalShardState::Done,
-                    attempts,
-                    taken_job: Some(format!("eval:{}:{}", self.split, seq % 3)),
-                    created_at: start,
-                    taken_at: Some(begin),
-                    finished_at: Some(begin + TimeDelta::milliseconds(member_ms / 2)),
-                    ..Default::default()
-                }
-                .into_active_model()
-            });
-            EEvalShard::insert_many(shards)
-                .exec_without_returning(&conn)
-                .await
-                .expect("the shards insert");
+        async fn evaluate_on_three_workers(&self, eval_ms: u64, evaluation_succeeded: bool) {
+            self.db
+                .execute(&format!(
+                    "UPDATE cluster_job SET created_at = \
+                     now() AT TIME ZONE 'UTC' - interval '{eval_ms} ms'"
+                ))
+                .await;
             let reports = [(); 3].map(|()| split_member_report());
             self.fold(self.split, &reports, evaluation_succeeded).await;
+        }
+
+        async fn seconds(&self, worker_count: i16) -> Vec<f64> {
+            self.costs()
+                .await
+                .last_times_by_worker_count
+                .get(&worker_count)
+                .map(|sample| whole_seconds(&sample.recent_eval_ms))
+                .unwrap_or_default()
         }
 
         async fn costs(&self) -> TaskEvalCosts {
@@ -555,174 +547,68 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn split_evaluations_teach_the_repeated_work_and_keep_the_times_of_one_worker() {
+    async fn split_evaluations_store_their_time_and_keep_the_costs_of_one_worker() {
         let case = SplitEvaluationCase::start().await;
-        case.evaluate_on_one_worker().await;
+        case.evaluate_on_one_worker(40_000, true).await;
         let alone = case.costs().await;
-        for _ in 0..3 {
-            case.evaluate_on_three_workers(30_000, 0, true).await;
-        }
-        let after_splits = case.costs().await;
-        case.evaluate_on_one_worker().await;
-        let alone_again = case.costs().await;
+        case.evaluate_on_three_workers(30_000, true).await;
+        let after_split = case.costs().await;
+        let seconds = [case.seconds(1).await, case.seconds(3).await];
         case.db.finish().await;
 
-        assert_eq!(alone.single_worker_mean_ms, Some(40_000.0));
-        assert_eq!(alone.repeated_work_share(), DEFAULT_REPEATED_WORK_SHARE);
-        assert_eq!(after_splits.single_worker_mean_ms, Some(40_000.0));
-        assert_eq!(
-            after_splits.last_split_eval,
-            Some(SplitEvalTotals {
-                worker_count: 3,
-                total_member_shard_span_ms: 90_000.0,
-            })
-        );
-        assert_eq!(after_splits.repeated_work_share(), 0.625);
-        assert_eq!(after_splits.sets[0].startup_ms, Some(100.0));
-        assert_eq!(after_splits.sets[0].max_peak_rss_mb, 1300.0);
-        let times: Vec<(&str, f64)> = after_splits
+        assert_eq!(seconds, [[40.0], [30.0]]);
+        assert_eq!(alone.closest_measured_sample(3), None);
+        assert_eq!(after_split.sets[0].startup_ms, Some(100.0));
+        assert_eq!(after_split.sets[0].max_peak_rss_mb, 1300.0);
+        let times: Vec<(&str, f64)> = after_split
             .subtrees
             .iter()
-            .map(|subtree| (subtree.path[1].as_str(), subtree.ms_per_attr))
+            .map(|subtree| (subtree.path[1].as_str(), subtree.ms_per_attr.round()))
             .collect();
         assert_eq!(times, vec![("added", 400.0), ("perl", 500.0)]);
-        assert_eq!(alone_again, after_splits);
     }
 
     #[tokio::test]
-    async fn two_split_evaluations_that_end_together_both_count() {
-        const WAITING: &str = "SELECT wait_event_type FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'";
+    async fn only_the_last_five_times_of_each_worker_count_stay_and_their_median_ignores_outliers()
+    {
         let case = SplitEvaluationCase::start().await;
-        case.evaluate_on_one_worker().await;
-        case.evaluate_on_three_workers(30_000, 0, true).await;
-
-        let other = case.db.connection().begin().await.expect("begin");
-        other
-            .execute_unprepared("UPDATE eval_task_cost SET total_member_shard_span_ms = 60000")
-            .await
-            .expect("the other evaluation stores its time");
-        let commit_other = async {
-            let mut polls = 0;
-            while case.db.texts(WAITING).await.is_empty() {
-                polls += 1;
-                assert!(polls < 500, "the evaluation never waited for the other one");
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            }
-            other.commit().await.expect("commit");
-        };
-        tokio::join!(
-            case.evaluate_on_three_workers(30_000, 0, true),
-            commit_other
-        );
-
-        let learned = case.costs().await.last_split_eval.expect("a measurement");
-        case.db.finish().await;
-        assert!(
-            (60_000.0..90_000.0).contains(&learned.total_member_shard_span_ms),
-            "{learned:?}"
-        );
-    }
-
-    #[tokio::test]
-    async fn split_with_retried_shards_cached_results_or_failure_teaches_nothing() {
-        let case = SplitEvaluationCase::start().await;
-        case.evaluate_on_three_workers(30_000, 0, true).await;
-        let without_single_worker_time = case.costs().await;
-        case.evaluate_on_one_worker().await;
-        let alone = case.costs().await;
-        let mut after = Vec::new();
-        for (member_ms, attempts, evaluation_succeeded) in
-            [(30_000, 1, true), (2000, 0, true), (30_000, 0, false)]
-        {
-            case.evaluate_on_three_workers(member_ms, attempts, evaluation_succeeded)
-                .await;
-            after.push(case.costs().await);
+        for seconds in [900, 40, 42, 800, 41, 43] {
+            case.evaluate_on_one_worker(seconds * 1000, true).await;
         }
-        case.fold(
-            case.single,
-            &[EvalStatsReport {
-                total_eval_ms: 90_000,
-                ..single_worker_report()
-            }],
-            false,
-        )
-        .await;
-        after.push(case.costs().await);
+        case.evaluate_on_three_workers(30_000, true).await;
+        case.evaluate_on_three_workers(600_000, true).await;
+        let costs = case.costs().await;
+        let seconds = [case.seconds(1).await, case.seconds(3).await];
         case.db.finish().await;
 
-        assert_eq!(without_single_worker_time, TaskEvalCosts::default());
-        assert!(after.iter().all(|costs| *costs == alone), "{after:?}");
+        assert_eq!(
+            seconds,
+            [vec![43.0, 41.0, 800.0, 42.0, 40.0], vec![600.0, 30.0]]
+        );
+        let medians = [
+            Some(&costs.last_times_by_worker_count[&1]),
+            costs.closest_measured_sample(4),
+        ]
+        .map(|sample| sample.and_then(WorkerCountSample::lower_median_time));
+        assert_eq!(
+            whole_seconds(&medians.map(Option::unwrap_or_default)),
+            [42.0, 30.0]
+        );
     }
 
     #[tokio::test]
-    async fn the_time_of_one_worker_counts_only_without_another_evaluation_on_it() {
-        let start = gradient_types::now() - TimeDelta::minutes(10);
-        let minute = TimeDelta::minutes(1);
-        let time_beside = |worker: &'static str, from: i32, until: Option<i32>| async move {
-            let (single, other) = (EvaluationId::now_v7(), EvaluationId::now_v7());
-            let db = gradient_fixtures::shape::shape()
-                .evaluation(single)
-                .eval_assignment()
-                .by_worker("w1")
-                .dispatched_at(start)
-                .assignment_option(|job| job.finished_at = Some(start + minute * 5))
-                .evaluation(other)
-                .eval_assignment()
-                .by_worker(worker)
-                .dispatched_at(start + minute * from)
-                .assignment_option(|job| {
-                    job.finished_at = until.map(|until| start + minute * until);
-                })
-                .into_database()
-                .await;
-            let task = db.task_of(single).await;
-            let conn = db.connection();
-            stage_eval_report(&conn, single, "eval:job", &single_worker_report())
-                .await
-                .expect("stage");
-            fold_eval_reports(&conn, single, Some(task), true)
-                .await
-                .expect("fold");
-            let costs = load_eval_costs(&conn, task).await.expect("costs");
-            db.finish().await;
-            assert_eq!(costs.subtrees.len(), 1);
-            costs.single_worker_mean_ms
-        };
-        let alone = Some(TIME_OF_ONE_WORKER_MS as f64);
-
-        assert_eq!(time_beside("w1", -5, Some(0)).await, alone);
-        assert_eq!(time_beside("w1", 5, None).await, alone);
-        assert_eq!(time_beside("w2", 1, Some(2)).await, alone);
-        assert_eq!(time_beside("w1", 1, Some(2)).await, None);
-        assert_eq!(time_beside("w1", -5, Some(1)).await, None);
-        assert_eq!(time_beside("w1", 4, None).await, None);
-    }
-
-    #[tokio::test]
-    async fn measurements_older_than_thirty_days_are_forgotten() {
+    async fn failed_evaluations_store_no_time() {
         let case = SplitEvaluationCase::start().await;
-        case.evaluate_on_one_worker().await;
-        case.evaluate_on_three_workers(30_000, 0, true).await;
-        case.db
-            .execute("UPDATE eval_task_cost SET split_measured_at = split_measured_at - interval '40 days'")
-            .await;
-        let split_expired = case.costs().await;
-        case.db
-            .execute("UPDATE eval_task_cost SET single_worker_measured_at = single_worker_measured_at - interval '40 days'")
-            .await;
-        let both_expired = case.costs().await;
-        case.evaluate_on_three_workers(30_000, 0, true).await;
-        let rows = case
-            .db
-            .rows::<gradient_entity::eval_task_cost::Entity>()
-            .await
-            .len();
+        case.evaluate_on_one_worker(40_000, true).await;
+        let alone = case.costs().await;
+        case.evaluate_on_three_workers(30_000, false).await;
+        let after_split = case.costs().await;
+        case.evaluate_on_one_worker(90_000, false).await;
+        let seconds = [case.seconds(1).await, case.seconds(3).await];
         case.db.finish().await;
 
-        assert_eq!(split_expired.single_worker_mean_ms, Some(40_000.0));
-        assert_eq!(split_expired.last_split_eval, None);
-        assert_eq!(both_expired.single_worker_mean_ms, None);
-        assert_eq!(rows, 0);
+        assert_eq!(after_split, alone);
+        assert_eq!(seconds, [vec![40.0], vec![]]);
     }
 
     #[tokio::test]

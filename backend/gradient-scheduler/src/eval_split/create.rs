@@ -8,8 +8,8 @@ use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 
 use anyhow::Result;
-use gradient_db::eval_costs::TaskEvalCosts;
-use gradient_db::scheduling::cluster::SPLIT_PLACE_TIMEOUT;
+use chrono::TimeDelta;
+use gradient_db::eval_costs::{TaskEvalCosts, load_eval_costs, record_worker_count_choice};
 use gradient_entity::cluster_job::{ClusterJobStatus, Entity as EClusterJob, Model as MClusterJob};
 use gradient_entity::cluster_member::{
     ActiveModel as AClusterMember, Entity as EClusterMember, Model as MClusterMember,
@@ -30,13 +30,15 @@ use sea_orm::{
 };
 use tracing::info;
 
-use super::planner::{choose_members, forecast_wall_ms};
+use super::planner::{WorkerCountChoice, choose_worker_count};
 use super::split_params;
 use crate::Scheduler;
 use crate::cluster::{Slot, SlotKind};
 
 pub const MAX_SPLIT_MEMBERS: usize = 4;
 pub const SPLIT_RETRY_BUDGET: i32 = 2;
+const SHORTEST_WORKER_WAIT_MS: f64 = 5_000.0;
+const MAX_SPLIT_WORKER_WAIT_MS: f64 = 30_000.0;
 
 #[derive(Clone, Debug, Default)]
 pub struct SplitDecisions(Arc<Mutex<HashSet<EvaluationId>>>);
@@ -71,14 +73,6 @@ pub fn split_seats(slots: &[Slot]) -> usize {
     workers.len().min(MAX_SPLIT_MEMBERS)
 }
 
-pub fn split_members(costs: &TaskEvalCosts, seats: usize) -> usize {
-    if seats < 2 {
-        return 1;
-    }
-
-    choose_members(costs, &split_params(seats))
-}
-
 impl Scheduler {
     pub async fn decide_split(&self, evaluation: &MEvaluation) -> Result<Option<ClusterJobId>> {
         if self.split_decisions.has_final_split_decision(evaluation.id) {
@@ -102,14 +96,15 @@ impl Scheduler {
             return Ok(None);
         }
 
-        let costs = gradient_db::eval_costs::load_eval_costs(&self.db.worker_db, task).await?;
-        let forecast = forecast_wall_ms(&costs, &split_params(seats));
-        let members = split_members(&costs, seats);
-        if members < 2 {
+        let (costs, choice) =
+            load_costs_and_choose_worker_count(&self.db.worker_db, task, seats).await?;
+        if choice.members < 2 {
             self.split_decisions
                 .record_final_split_decision(evaluation.id);
-            let message = if costs.single_worker_mean_ms.is_none() {
+            let message = if choice.single_worker_lower_median_ms.is_none() {
                 "evaluation kept on one worker: the time of this task on one worker is not known yet"
+            } else if choice.tries_slower_way {
+                "evaluation kept on one worker: another measurement of the time on one worker"
             } else {
                 "evaluation kept on one worker: a split is not predicted to be faster"
             };
@@ -118,7 +113,8 @@ impl Scheduler {
                 seats,
                 cost_sets = costs.sets.len(),
                 cost_subtrees = costs.subtrees.len(),
-                forecast_ms = %format!("{forecast:.0?}"),
+                single_worker_lower_median_ms = choice.single_worker_lower_median_ms,
+                split_eval_ms = choice.split_eval_ms,
                 "{message}"
             );
             return Ok(None);
@@ -128,7 +124,7 @@ impl Scheduler {
             &self.db.worker_db,
             self.db.server_instance_id,
             evaluation.id,
-            members,
+            &choice,
             min_free_ram_mb(&costs),
         )
         .await?;
@@ -138,14 +134,30 @@ impl Scheduler {
             info!(
                 evaluation_id = %evaluation.id,
                 %cluster,
-                members,
-                forecast_ms = %format!("{forecast:.0?}"),
+                members = choice.members,
+                tries_slower_way = choice.tries_slower_way,
+                single_worker_lower_median_ms = choice.single_worker_lower_median_ms,
+                split_eval_ms = choice.split_eval_ms,
                 "evaluation split into a cluster job"
             );
         }
 
         Ok(created)
     }
+}
+
+async fn load_costs_and_choose_worker_count<C: ConnectionTrait>(
+    db: &C,
+    task: TaskId,
+    seats: usize,
+) -> Result<(TaskEvalCosts, WorkerCountChoice)> {
+    let costs = load_eval_costs(db, task).await?;
+    let choice = choose_worker_count(&costs, &split_params(seats));
+    let (seats, members) = (i16::try_from(seats)?, i16::try_from(choice.members)?);
+    let other = if members == 1 { seats } else { 1 };
+    record_worker_count_choice(db, task, members, other).await?;
+
+    Ok((costs, choice))
 }
 
 async fn opted_in<C: ConnectionTrait>(db: &C, task: TaskId) -> Result<bool> {
@@ -176,7 +188,7 @@ pub async fn create_split<C>(
     db: &C,
     creator: ServerInstanceId,
     evaluation: EvaluationId,
-    members: usize,
+    choice: &WorkerCountChoice,
     min_free_ram_mb: Option<i32>,
 ) -> Result<Option<ClusterJobId>>
 where
@@ -188,14 +200,19 @@ where
         return Ok(None);
     }
 
-    let cluster = cluster_row(creator);
+    let cluster = cluster_row(creator, worker_wait_timeout(choice));
     let id = cluster.id;
     EClusterJob::insert(cluster.into_active_model())
         .exec_without_returning(&txn)
         .await?;
-    EClusterMember::insert_many(member_rows(id, evaluation, members, min_free_ram_mb)?)
-        .exec_without_returning(&txn)
-        .await?;
+    EClusterMember::insert_many(member_rows(
+        id,
+        evaluation,
+        choice.members,
+        min_free_ram_mb,
+    )?)
+    .exec_without_returning(&txn)
+    .await?;
     let split = MEvalSplit {
         evaluation,
         cluster_job: id,
@@ -223,11 +240,19 @@ async fn is_dispatched(txn: &DatabaseTransaction, evaluation: EvaluationId) -> R
     Ok(open.is_some())
 }
 
-fn cluster_row(creator: ServerInstanceId) -> MClusterJob {
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "the value is clamped to 5 to 30 seconds first"
+)]
+fn worker_wait_timeout(choice: &WorkerCountChoice) -> TimeDelta {
+    let gain_ms =
+        choice.single_worker_lower_median_ms.unwrap_or(0.0) - choice.split_eval_ms.unwrap_or(0.0);
+
+    TimeDelta::milliseconds(gain_ms.clamp(SHORTEST_WORKER_WAIT_MS, MAX_SPLIT_WORKER_WAIT_MS) as i64)
+}
+
+fn cluster_row(creator: ServerInstanceId, wait: TimeDelta) -> MClusterJob {
     let now = gradient_types::now();
-    let dissolve_after = chrono::TimeDelta::from_std(SPLIT_PLACE_TIMEOUT)
-        .ok()
-        .map(|timeout| now + timeout);
 
     MClusterJob {
         id: ClusterJobId::now_v7(),
@@ -235,7 +260,7 @@ fn cluster_row(creator: ServerInstanceId) -> MClusterJob {
         retry_budget: SPLIT_RETRY_BUDGET,
         created_at: now,
         updated_at: now,
-        dissolve_after,
+        dissolve_after: Some(now + wait),
         creator_server_instance: Some(creator),
         ..Default::default()
     }
@@ -273,11 +298,10 @@ fn member_rows(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gradient_db::eval_costs::{SetCost, SubtreeCost, load_eval_costs};
+    use gradient_db::eval_costs::{SetCost, SubtreeCost, WorkerCountSample};
     use gradient_db::eval_reports::{fold_eval_reports, stage_eval_report};
-    use gradient_entity::eval_shard::{
-        ActiveModel as AEvalShard, Entity as EEvalShard, EvalShardState, Model as MEvalShard,
-    };
+    use gradient_db::scheduling::cluster::dissolve_unplaced_clusters;
+    use gradient_entity::eval_shard::{Entity as EEvalShard, EvalShardState, Model as MEvalShard};
     use gradient_fixtures::mock::{all_statements, mock_db};
     use gradient_pool::WorkerCaps;
     use gradient_types::ids::EvalShardId;
@@ -319,71 +343,36 @@ mod tests {
                     ms_per_attr: 1000.0,
                 })
                 .collect(),
-            single_worker_mean_ms: Some(103_000.0),
-            ..Default::default()
+            last_times_by_worker_count: BTreeMap::from([(
+                1,
+                WorkerCountSample {
+                    recent_eval_ms: vec![103_000.0],
+                    ..Default::default()
+                },
+            )]),
         }
     }
 
     #[test]
     fn no_split_without_history_or_with_one_idle_worker() {
-        assert_eq!(split_members(&TaskEvalCosts::default(), 4), 1);
-        assert_eq!(split_members(&large_flake(), 1), 1);
-        assert_eq!(split_members(&large_flake(), 4), 4);
+        let members =
+            |costs: &TaskEvalCosts, seats| choose_worker_count(costs, &split_params(seats)).members;
+
+        assert_eq!(members(&TaskEvalCosts::default(), 4), 1);
+        assert_eq!(members(&large_flake(), 1), 1);
+        assert_eq!(members(&large_flake(), 4), 4);
     }
 
-    struct EvaluationTimes {
+    struct EvaluatedTask {
+        db: gradient_fixtures::database::TestDatabase,
+        task: TaskId,
+        alone: EvaluationId,
+        split: EvaluationId,
         child_ms: Vec<u64>,
-        one_worker_ms: u64,
-        three_workers_ms: i64,
-        repeated_by_members: u64,
     }
 
-    impl EvaluationTimes {
-        fn report(&self, times_evaluated: u64, total_eval_ms: u64) -> EvalStatsReport {
-            let path = vec!["hydraJobs".to_owned()];
-            EvalStatsReport {
-                total_eval_ms,
-                sets: vec![EvalSetCost {
-                    path: path.clone(),
-                    startup_ms: Some(300 * times_evaluated),
-                    peak_rss_mb: 1024,
-                }],
-                subtrees: (0..)
-                    .zip(&self.child_ms)
-                    .map(|(index, ms): (usize, &u64)| EvalSubtreeCost {
-                        path: [path.clone(), vec![format!("p{index}")]].concat(),
-                        attrs: 1,
-                        eval_ms: ms * times_evaluated,
-                    })
-                    .collect(),
-                ..Default::default()
-            }
-        }
-
-        fn shards(&self, evaluation: EvaluationId) -> Vec<AEvalShard> {
-            let start = gradient_types::now();
-            (0..3)
-                .map(|member| {
-                    MEvalShard {
-                        id: EvalShardId::now_v7(),
-                        evaluation,
-                        seq: member,
-                        pattern: "hydraJobs.*".into(),
-                        state: EvalShardState::Done,
-                        taken_job: Some(format!("eval:{evaluation}:{member}")),
-                        created_at: start,
-                        taken_at: Some(start),
-                        finished_at: Some(
-                            start + chrono::TimeDelta::milliseconds(self.three_workers_ms),
-                        ),
-                        ..Default::default()
-                    }
-                    .into_active_model()
-                })
-                .collect()
-        }
-
-        async fn members_after_each_evaluation(&self) -> Vec<usize> {
+    impl EvaluatedTask {
+        async fn start(child_ms: Vec<u64>) -> Self {
             let (alone, split, cluster) = (
                 EvaluationId::now_v7(),
                 EvaluationId::now_v7(),
@@ -391,7 +380,11 @@ mod tests {
             );
             let db = gradient_fixtures::shape::shape()
                 .evaluation(alone)
+                .eval_assignment()
                 .evaluation(split)
+                .split_member_of(cluster, SPLIT_PRIMARY_ROLE, 0)
+                .split_member_of(cluster, SPLIT_COMPANION_ROLE, 1)
+                .split_member_of(cluster, SPLIT_COMPANION_ROLE, 2)
                 .cluster(
                     cluster,
                     false,
@@ -403,58 +396,263 @@ mod tests {
                 .eval_split_of(cluster)
                 .into_database()
                 .await;
-            let (conn, task) = (db.connection(), db.task_of(alone).await);
-            EEvalShard::insert_many(self.shards(split))
-                .exec_without_returning(&conn)
+            let shards = (0..2).map(|member| {
+                MEvalShard {
+                    id: EvalShardId::now_v7(),
+                    evaluation: split,
+                    seq: member,
+                    pattern: "hydraJobs.*".into(),
+                    state: EvalShardState::Done,
+                    attempts: 1,
+                    taken_job: Some(format!("eval:{split}:{member}")),
+                    created_at: gradient_types::now(),
+                    ..Default::default()
+                }
+                .into_active_model()
+            });
+            EEvalShard::insert_many(shards)
+                .exec_without_returning(&db.connection())
                 .await
                 .expect("the shards insert");
+            let task = db.task_of(alone).await;
 
-            let on_one_worker = (alone, self.report(1, self.one_worker_ms));
-            let on_three_workers = (split, self.report(self.repeated_by_members, 1));
-            let mut members = Vec::new();
-            for (evaluation, report) in [
-                &on_one_worker,
-                &on_three_workers,
-                &on_three_workers,
-                &on_one_worker,
-                &on_three_workers,
-                &on_one_worker,
-                &on_one_worker,
-            ] {
-                stage_eval_report(&conn, *evaluation, "eval:job", report)
-                    .await
-                    .expect("stage");
-                fold_eval_reports(&conn, *evaluation, Some(task), true)
-                    .await
-                    .expect("fold");
-                let costs = load_eval_costs(&conn, task).await.expect("costs");
-                members.push(split_members(&costs, 3));
+            Self {
+                db,
+                task,
+                alone,
+                split,
+                child_ms,
             }
-            db.finish().await;
+        }
 
-            members
+        async fn evaluate(&self, workers: usize, eval_ms: u64) {
+            for (table, column) in [
+                ("dispatched_job", "dispatched_at"),
+                ("cluster_job", "created_at"),
+            ] {
+                self.db
+                    .execute(&format!(
+                        "UPDATE {table} SET {column} = \
+                         now() AT TIME ZONE 'UTC' - interval '{eval_ms} ms'"
+                    ))
+                    .await;
+            }
+            let evaluation = if workers == 1 { self.alone } else { self.split };
+            let path = vec!["hydraJobs".to_owned()];
+            let report = EvalStatsReport {
+                sets: vec![EvalSetCost {
+                    path: path.clone(),
+                    startup_ms: Some(300),
+                    peak_rss_mb: 1024,
+                }],
+                subtrees: (0..)
+                    .zip(&self.child_ms)
+                    .map(|(index, ms): (usize, &u64)| EvalSubtreeCost {
+                        path: [path.clone(), vec![format!("p{index}")]].concat(),
+                        attrs: 1,
+                        eval_ms: *ms,
+                    })
+                    .collect(),
+                ..Default::default()
+            };
+            let conn = self.db.connection();
+            stage_eval_report(&conn, evaluation, "eval:job", &report)
+                .await
+                .expect("stage");
+            fold_eval_reports(&conn, evaluation, Some(self.task), true)
+                .await
+                .expect("fold");
+        }
+
+        async fn next_members(&self) -> usize {
+            load_costs_and_choose_worker_count(&self.db.connection(), self.task, 3)
+                .await
+                .expect("costs")
+                .1
+                .members
+        }
+
+        async fn evaluate_as_chosen(
+            &self,
+            evaluations: usize,
+            alone_ms: u64,
+            split_ms: u64,
+        ) -> Vec<usize> {
+            let mut chosen = Vec::new();
+            for _ in 0..evaluations {
+                let members = self.next_members().await;
+                let ms = if members == 1 { alone_ms } else { split_ms };
+                self.evaluate(members, ms).await;
+                chosen.push(members);
+            }
+            chosen
         }
     }
 
     #[tokio::test]
-    async fn repeated_evaluations_of_unchanged_work_keep_the_same_member_count() {
-        let independent = EvaluationTimes {
-            child_ms: vec![8300; 24],
-            one_worker_ms: 50_100,
-            three_workers_ms: 24_500,
-            repeated_by_members: 1,
-        };
-        let shared = EvaluationTimes {
-            child_ms: std::iter::successors(Some(2000), |ms| Some(ms * 976 / 1000))
-                .take(300)
-                .collect(),
-            one_worker_ms: 33_700,
-            three_workers_ms: 43_300,
-            repeated_by_members: 2,
+    async fn the_first_split_depends_on_the_forecast_and_later_ones_on_the_measured_time() {
+        let independent = EvaluatedTask::start(vec![8300; 24]).await;
+        independent.evaluate(1, 50_100).await;
+        let independent_members = independent.evaluate_as_chosen(6, 50_100, 24_500).await;
+        independent.db.finish().await;
+
+        let shared = std::iter::successors(Some(2000), |ms| Some(ms * 976 / 1000)).take(300);
+        let shared = EvaluatedTask::start(shared.collect()).await;
+        shared.evaluate(1, 33_700).await;
+        let shared_members = shared.evaluate_as_chosen(6, 33_700, 43_300).await;
+        shared.db.finish().await;
+
+        assert_eq!(independent_members, [3, 3, 3, 3, 3, 1]);
+        assert_eq!(shared_members, [1, 1, 1, 1, 1, 3]);
+    }
+
+    #[tokio::test]
+    async fn the_slower_splits_of_the_cluster_test_are_not_repeated() {
+        for (alone_ms, split_ms, later_members) in [
+            (7300, 8800, 1),
+            (7700, 13_500, 1),
+            (15_800, 14_100, 3),
+            (15_800, 23_100, 1),
+            (17_300, 29_200, 1),
+        ] {
+            let task = EvaluatedTask::start(vec![100_000; 12]).await;
+            task.evaluate(1, alone_ms).await;
+            task.evaluate(1, alone_ms).await;
+            let members = task.evaluate_as_chosen(5, alone_ms, split_ms).await;
+            task.db.finish().await;
+
+            assert_eq!(members[0], 3, "{alone_ms} {split_ms}");
+            assert_eq!(members[1..], [later_members; 4], "{alone_ms} {split_ms}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_slow_first_evaluation_on_one_worker_is_corrected_after_five_splits() {
+        for (first_ms, alone_ms, split_ms) in [(60_000, 10_000, 13_000), (100_000, 10_000, 14_000)]
+        {
+            let task = EvaluatedTask::start(vec![100_000; 12]).await;
+            task.evaluate(1, first_ms).await;
+            let members = task.evaluate_as_chosen(10, alone_ms, split_ms).await;
+            task.db.finish().await;
+
+            assert_eq!(members, [[3; 5], [1; 5]].concat());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_short_task_without_a_predicted_gain_is_split_after_five_evaluations() {
+        let task = EvaluatedTask::start(vec![4000; 24]).await;
+        task.evaluate(1, 24_300).await;
+        let members = task.evaluate_as_chosen(10, 24_300, 12_000).await;
+        task.db.finish().await;
+
+        assert_eq!(members, [[1; 5], [3; 5]].concat());
+    }
+
+    #[tokio::test]
+    async fn slow_splits_with_a_repeated_shard_and_an_idle_worker_are_not_repeated() {
+        let task = EvaluatedTask::start(vec![100_000; 12]).await;
+        task.evaluate(1, 20_000).await;
+        task.evaluate(1, 20_000).await;
+        let members = task.evaluate_as_chosen(60, 20_000, 60_000).await;
+        task.db.finish().await;
+
+        let splits = members.iter().filter(|count| **count > 1).count();
+        assert_eq!(members[..6], [3, 1, 1, 1, 1, 1]);
+        assert_eq!(splits, 3, "{members:?}");
+    }
+
+    #[tokio::test]
+    async fn a_slow_first_split_is_measured_again_after_five_evaluations() {
+        for first_split_ms in [100_000, 400_000] {
+            let task = EvaluatedTask::start(vec![100_000; 12]).await;
+            task.evaluate(1, 60_000).await;
+            task.evaluate(1, 60_000).await;
+            task.evaluate(3, first_split_ms).await;
+            let members = task.evaluate_as_chosen(10, 60_000, 20_000).await;
+            task.db.finish().await;
+
+            assert_eq!(members, [[1; 5], [3; 5]].concat(), "{first_split_ms}");
+        }
+    }
+
+    #[tokio::test]
+    async fn one_slow_measurement_does_not_change_the_faster_way() {
+        let slow_alone = EvaluatedTask::start(vec![100_000; 12]).await;
+        slow_alone.evaluate(1, 10_000).await;
+        slow_alone.evaluate(3, 13_000).await;
+        slow_alone.evaluate(1, 200_000).await;
+        let after_slow_alone = slow_alone.evaluate_as_chosen(8, 10_000, 13_000).await;
+        slow_alone.db.finish().await;
+
+        let slow_split = EvaluatedTask::start(vec![100_000; 12]).await;
+        slow_split.evaluate(1, 40_000).await;
+        slow_split.evaluate(3, 20_000).await;
+        slow_split.evaluate(3, 400_000).await;
+        let after_slow_split = slow_split.evaluate_as_chosen(8, 40_000, 20_000).await;
+        slow_split.db.finish().await;
+
+        assert_eq!(after_slow_alone, [1, 1, 1, 1, 1, 3, 1, 1]);
+        assert_eq!(after_slow_split, [3, 3, 3, 3, 3, 1, 3, 3]);
+    }
+
+    #[test]
+    fn a_split_waits_for_its_workers_at_most_as_long_as_it_can_gain() {
+        let wait_ms = |alone_ms, split_ms| {
+            let choice = WorkerCountChoice {
+                single_worker_lower_median_ms: Some(alone_ms),
+                split_eval_ms: Some(split_ms),
+                ..Default::default()
+            };
+            worker_wait_timeout(&choice).num_milliseconds()
         };
 
-        assert_eq!(independent.members_after_each_evaluation().await, [3; 7]);
-        assert_eq!(shared.members_after_each_evaluation().await, [1; 7]);
+        assert_eq!(wait_ms(100_000.0, 20_000.0), 30_000);
+        assert_eq!(wait_ms(24_000.0, 12_000.0), 12_000);
+        assert_eq!(wait_ms(10_000.0, 30_000.0), 5000);
+    }
+
+    #[tokio::test]
+    async fn a_worker_that_rejects_every_split_is_asked_again_only_after_some_evaluations() {
+        let task = EvaluatedTask::start(vec![100_000; 12]).await;
+        task.db
+            .execute(&format!(
+                "UPDATE evaluation SET task = '{}', concurrent = true",
+                task.task
+            ))
+            .await;
+        task.evaluate(1, 20_000).await;
+        let mut members = Vec::new();
+        for _ in 0..12 {
+            let chosen = task.next_members().await;
+            members.push(chosen);
+            if chosen > 1 {
+                task.db
+                    .execute(
+                        "UPDATE cluster_job SET status = 0, \
+                         created_at = now() AT TIME ZONE 'UTC' - interval '10 s', \
+                         dissolve_after = now() AT TIME ZONE 'UTC' - interval '1 s'",
+                    )
+                    .await;
+                let conn = task.db.connection();
+                let dissolved = dissolve_unplaced_clusters(&conn).await.expect("dissolve");
+                assert_eq!(dissolved.len(), 1);
+                let cluster = cluster_row(ServerInstanceId::now_v7(), TimeDelta::seconds(5));
+                let id = cluster.id;
+                EClusterJob::insert(cluster.into_active_model())
+                    .exec_without_returning(&conn)
+                    .await
+                    .expect("cluster");
+                EClusterMember::insert_many(member_rows(id, task.split, 3, None).expect("members"))
+                    .exec_without_returning(&conn)
+                    .await
+                    .expect("members");
+            }
+            task.evaluate(1, 20_000).await;
+        }
+        task.db.finish().await;
+
+        assert_eq!(members, [3, 1, 1, 1, 1, 1, 3, 1, 1, 1, 1, 1]);
     }
 
     #[test]
@@ -535,7 +733,7 @@ mod tests {
             &db,
             ServerInstanceId::now_v7(),
             EvaluationId::now_v7(),
-            3,
+            &three_workers(),
             Some(1024),
         )
         .await
@@ -564,7 +762,7 @@ mod tests {
             &db,
             ServerInstanceId::now_v7(),
             EvaluationId::now_v7(),
-            3,
+            &three_workers(),
             Some(1024),
         )
         .await
@@ -591,6 +789,13 @@ mod tests {
         assert!(members.contains(SPLIT_PRIMARY_ROLE) && members.contains(SPLIT_COMPANION_ROLE));
         assert!(members.contains("SmallInt(Some(2))"), "{members}");
         assert_eq!(statements.last().map(|s| s.sql.as_str()), Some("COMMIT"));
+    }
+
+    fn three_workers() -> WorkerCountChoice {
+        WorkerCountChoice {
+            members: 3,
+            ..Default::default()
+        }
     }
 
     fn exec(rows_affected: u64) -> sea_orm::MockExecResult {

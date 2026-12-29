@@ -9,12 +9,11 @@ use sea_orm_migration::prelude::*;
 const UP_SQL: &str = r#"
 SET LOCAL lock_timeout = '5s';
 CREATE TABLE IF NOT EXISTS public.eval_task_cost (
-    task uuid PRIMARY KEY REFERENCES public.task(id) ON DELETE CASCADE,
-    single_worker_mean_ms double precision NOT NULL,
-    single_worker_measured_at timestamp without time zone NOT NULL,
-    worker_count smallint,
-    total_member_shard_span_ms double precision,
-    split_measured_at timestamp without time zone
+    task uuid NOT NULL REFERENCES public.task(id) ON DELETE CASCADE,
+    worker_count smallint NOT NULL,
+    recent_eval_ms double precision[] NOT NULL DEFAULT '{}',
+    evaluations_since_chosen integer NOT NULL DEFAULT 0,
+    PRIMARY KEY (task, worker_count)
 );
 "#;
 

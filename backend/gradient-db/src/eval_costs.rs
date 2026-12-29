@@ -4,6 +4,8 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+use std::collections::BTreeMap;
+
 use chrono::{NaiveDateTime, TimeDelta};
 use gradient_entity::eval_set_cost::{Column as CSetCost, Entity as ESetCost, Model as MSetCost};
 use gradient_entity::eval_subtree_cost::{
@@ -25,8 +27,6 @@ use crate::chunked::insert_in_chunks;
 pub const ESTIMATE_WEIGHT: f64 = 0.5;
 pub const STALE_AFTER: TimeDelta = TimeDelta::days(30);
 pub const ROWS_PER_STATEMENT: usize = 1000;
-pub const DEFAULT_REPEATED_WORK_SHARE: f64 = 0.4;
-const IGNORED_SPLIT_TIME_SHARE: f64 = 0.5;
 
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct SetCost {
@@ -43,29 +43,39 @@ pub struct SubtreeCost {
     pub ms_per_attr: f64,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
-pub struct SplitEvalTotals {
-    pub worker_count: i16,
-    pub total_member_shard_span_ms: f64,
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct WorkerCountSample {
+    pub recent_eval_ms: Vec<f64>,
+    pub evaluations_since_chosen: i32,
+}
+
+impl WorkerCountSample {
+    pub fn lower_median_time(&self) -> Option<f64> {
+        let mut times = self.recent_eval_ms.clone();
+        times.sort_by(f64::total_cmp);
+
+        times.get(times.len().saturating_sub(1) / 2).copied()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct TaskEvalCosts {
     pub sets: Vec<SetCost>,
     pub subtrees: Vec<SubtreeCost>,
-    pub single_worker_mean_ms: Option<f64>,
-    pub last_split_eval: Option<SplitEvalTotals>,
+    pub last_times_by_worker_count: BTreeMap<i16, WorkerCountSample>,
 }
 
 impl TaskEvalCosts {
-    pub fn repeated_work_share(&self) -> f64 {
-        let (Some(alone_ms), Some(split)) = (self.single_worker_mean_ms, self.last_split_eval)
-        else {
-            return DEFAULT_REPEATED_WORK_SHARE;
-        };
-        let other_workers = f64::from(split.worker_count) - 1.0;
+    pub fn single_worker_lower_median_ms(&self) -> Option<f64> {
+        self.last_times_by_worker_count.get(&1)?.lower_median_time()
+    }
 
-        ((split.total_member_shard_span_ms / alone_ms - 1.0) / other_workers).clamp(0.0, 1.0)
+    pub fn closest_measured_sample(&self, worker_count: i16) -> Option<&WorkerCountSample> {
+        self.last_times_by_worker_count
+            .range(2..)
+            .filter(|(_, sample)| !sample.recent_eval_ms.is_empty())
+            .min_by_key(|(count, _)| count.abs_diff(worker_count))
+            .map(|(_, sample)| sample)
     }
 }
 
@@ -85,29 +95,25 @@ pub async fn record_eval_costs<C: ConnectionTrait + TransactionTrait>(
     txn.commit().await
 }
 
-pub async fn record_worker_eval_time<C: ConnectionTrait>(
+pub async fn record_last_five_times<C: ConnectionTrait>(
     db: &C,
     task: TaskId,
-    total_eval_ms: u64,
+    worker_count: i16,
+    eval_ms: f64,
 ) -> Result<(), DbErr> {
-    if total_eval_ms == 0 {
-        return Ok(());
-    }
-
     let row = MTaskCost {
         task,
-        single_worker_mean_ms: total_eval_ms as f64,
-        single_worker_measured_at: gradient_types::now(),
+        worker_count,
+        recent_eval_ms: vec![eval_ms],
         ..Default::default()
     };
+    let newest_five = Expr::cust(
+        "(\"excluded\".\"recent_eval_ms\" || \"eval_task_cost\".\"recent_eval_ms\")[1:5]",
+    );
     ETaskCost::insert(row.into_active_model())
         .on_conflict(
-            OnConflict::column(CTaskCost::Task)
-                .value(
-                    CTaskCost::SingleWorkerMeanMs,
-                    moving_average("eval_task_cost", "single_worker_mean_ms"),
-                )
-                .update_column(CTaskCost::SingleWorkerMeasuredAt)
+            OnConflict::columns([CTaskCost::Task, CTaskCost::WorkerCount])
+                .value(CTaskCost::RecentEvalMs, newest_five)
                 .to_owned(),
         )
         .exec_without_returning(db)
@@ -121,17 +127,15 @@ pub async fn save_split_costs<C: ConnectionTrait>(
     task: TaskId,
     sets: &[EvalSetCost],
     subtrees: &[EvalSubtreeCost],
-    totals: SplitEvalTotals,
+    all_workers_ms: f64,
 ) -> Result<(), DbErr> {
     let now = gradient_types::now();
     delete_stale(db, task, now).await?;
-    let Some(known) = ETaskCost::find_by_id(task).one(db).await? else {
+    let sample = ETaskCost::find_by_id((task, 1)).one(db).await?;
+    let Some(single_worker_ms) = sample.and_then(|row| read_sample(row).1.lower_median_time())
+    else {
         return Ok(());
     };
-    let growth = totals.total_member_shard_span_ms / known.single_worker_mean_ms;
-    if growth < IGNORED_SPLIT_TIME_SHARE {
-        return Ok(());
-    }
 
     let sets = sets.iter().map(|set| EvalSetCost {
         startup_ms: None,
@@ -139,46 +143,60 @@ pub async fn save_split_costs<C: ConnectionTrait>(
     });
     let sets = set_rows(task, &sets.collect::<Vec<_>>(), now);
     insert_in_chunks(db, sets, ROWS_PER_STATEMENT, Some(max_memory_conflict())).await?;
+    let work_repeat_factor = (all_workers_ms / single_worker_ms).max(1.0);
     let subtrees = subtree_rows(task, subtrees, now)
         .into_iter()
         .map(|mut row| {
-            row.ms_per_attr = Set(row.ms_per_attr.unwrap() / growth.max(1.0));
+            row.ms_per_attr = Set(row.ms_per_attr.unwrap() / work_repeat_factor);
             row
         })
         .collect();
     let keep_known = OnConflict::columns([CSubtreeCost::Task, CSubtreeCost::Path])
         .do_nothing()
         .to_owned();
-    insert_in_chunks(db, subtrees, ROWS_PER_STATEMENT, Some(keep_known)).await?;
+    insert_in_chunks(db, subtrees, ROWS_PER_STATEMENT, Some(keep_known)).await
+}
 
-    let before = read_recent_split_measurement(&known, now)
-        .filter(|old| old.worker_count == totals.worker_count);
-    let span_ms = before.map_or(totals.total_member_shard_span_ms, |old| {
-        old.total_member_shard_span_ms * (1.0 - ESTIMATE_WEIGHT)
-            + totals.total_member_shard_span_ms * ESTIMATE_WEIGHT
-    });
-    ETaskCost::update_many()
-        .set(gradient_entity::eval_task_cost::ActiveModel {
-            worker_count: Set(Some(totals.worker_count)),
-            total_member_shard_span_ms: Set(Some(span_ms)),
-            split_measured_at: Set(Some(now)),
+pub async fn record_worker_count_choice<C: ConnectionTrait>(
+    db: &C,
+    task: TaskId,
+    chosen: i16,
+    other: i16,
+) -> Result<(), DbErr> {
+    let mut choices = [(chosen, 0), (other, 1)];
+    choices.sort_unstable();
+    let rows = choices.map(|(worker_count, evaluations_since_chosen)| {
+        MTaskCost {
+            task,
+            worker_count,
+            evaluations_since_chosen,
             ..Default::default()
-        })
-        .filter(CTaskCost::Task.eq(task))
-        .exec(db)
+        }
+        .into_active_model()
+    });
+    let count = Expr::cust(
+        "CASE \"excluded\".\"evaluations_since_chosen\" WHEN 0 THEN 0 \
+         ELSE \"eval_task_cost\".\"evaluations_since_chosen\" + 1 END",
+    );
+    ETaskCost::insert_many(rows)
+        .on_conflict(
+            OnConflict::columns([CTaskCost::Task, CTaskCost::WorkerCount])
+                .value(CTaskCost::EvaluationsSinceChosen, count)
+                .to_owned(),
+        )
+        .exec_without_returning(db)
         .await?;
 
     Ok(())
 }
 
-fn read_recent_split_measurement(row: &MTaskCost, now: NaiveDateTime) -> Option<SplitEvalTotals> {
-    row.split_measured_at
-        .filter(|at| *at >= now - STALE_AFTER)?;
+fn read_sample(row: MTaskCost) -> (i16, WorkerCountSample) {
+    let sample = WorkerCountSample {
+        recent_eval_ms: row.recent_eval_ms,
+        evaluations_since_chosen: row.evaluations_since_chosen,
+    };
 
-    Some(SplitEvalTotals {
-        worker_count: row.worker_count?,
-        total_member_shard_span_ms: row.total_member_shard_span_ms?,
-    })
+    (row.worker_count, sample)
 }
 
 pub async fn load_eval_costs<C: ConnectionTrait>(
@@ -193,10 +211,9 @@ pub async fn load_eval_costs<C: ConnectionTrait>(
         .filter(CSubtreeCost::Task.eq(task))
         .all(db)
         .await?;
-    let now = gradient_types::now();
-    let task_cost = ETaskCost::find_by_id(task)
-        .filter(CTaskCost::SingleWorkerMeasuredAt.gte(now - STALE_AFTER))
-        .one(db)
+    let samples = ETaskCost::find()
+        .filter(CTaskCost::Task.eq(task))
+        .all(db)
         .await?;
 
     Ok(TaskEvalCosts {
@@ -217,10 +234,7 @@ pub async fn load_eval_costs<C: ConnectionTrait>(
                 ms_per_attr: row.ms_per_attr,
             })
             .collect(),
-        single_worker_mean_ms: task_cost.as_ref().map(|row| row.single_worker_mean_ms),
-        last_split_eval: task_cost
-            .as_ref()
-            .and_then(|row| read_recent_split_measurement(row, now)),
+        last_times_by_worker_count: samples.into_iter().map(read_sample).collect(),
     })
 }
 
@@ -345,12 +359,6 @@ async fn delete_stale(
         .filter(CSubtreeCost::UpdatedAt.lt(cutoff))
         .exec(db)
         .await?;
-    ETaskCost::delete_many()
-        .filter(CTaskCost::Task.eq(task))
-        .filter(CTaskCost::SingleWorkerMeasuredAt.lt(cutoff))
-        .exec(db)
-        .await?;
-
     Ok(())
 }
 
@@ -444,5 +452,47 @@ mod tests {
             (2, 2500),
             "the other task keeps its stale rows"
         );
+    }
+
+    #[tokio::test]
+    async fn opposite_worker_count_choices_of_two_connections_do_not_deadlock() {
+        let evaluation = EvaluationId::now_v7();
+        let db = gradient_fixtures::shape::shape()
+            .evaluation(evaluation)
+            .into_database()
+            .await;
+        let conn = db.connection();
+        let task = db.task_of(evaluation).await;
+        record_worker_count_choice(&conn, task, 1, 3).await.unwrap();
+        let first = conn.begin().await.unwrap();
+        let choose = |count| {
+            format!(
+                "UPDATE eval_task_cost SET evaluations_since_chosen = 0 WHERE worker_count = {count}"
+            )
+        };
+        first.execute_unprepared(&choose(1)).await.unwrap();
+        let lock_waits = format!(
+            "SELECT wait_event_type FROM pg_stat_activity WHERE datname = '{}' AND wait_event_type = 'Lock'",
+            db.name()
+        );
+
+        let take_second_row_after_wait = async {
+            let mut polls = 0;
+            while db.texts(&lock_waits).await.is_empty() {
+                polls += 1;
+                assert!(polls < 500, "the second choice never waited");
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            first.execute_unprepared(&choose(3)).await?;
+            first.commit().await
+        };
+        let (second, first) = tokio::join!(
+            record_worker_count_choice(&conn, task, 3, 1),
+            take_second_row_after_wait
+        );
+        db.finish().await;
+
+        first.expect("the first choice is stored");
+        second.expect("the second choice is stored");
     }
 }

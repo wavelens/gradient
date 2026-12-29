@@ -175,22 +175,24 @@ def predict_a_gain(task_name, package_count=12):
 
 
 def task_evaluation_time_figures(task_name):
-    row = sql(
-        "SELECT c.single_worker_mean_ms, coalesce(c.worker_count, 0), coalesce(c.total_member_shard_span_ms, 0) "
-        f"FROM eval_task_cost c JOIN task t ON t.id = c.task WHERE t.name = '{task_name}'"
+    rows = sql(
+        "SELECT c.worker_count, c.recent_eval_ms[1] FROM eval_task_cost c JOIN task t ON t.id = c.task "
+        f"WHERE t.name = '{task_name}' AND cardinality(c.recent_eval_ms) > 0 ORDER BY c.worker_count"
     )
-    alone_ms, workers, split_ms = row.split("|")
-    return float(alone_ms), int(workers), float(split_ms)
+    times = {int(workers): float(ms) for workers, ms in (row.split("|") for row in rows.splitlines())}
+    workers = max(times)
+    return (times[1], workers, times[workers]) if workers > 1 else (times[1], 0, 0.0)
 
 
-def set_task_evaluation_times(task_name, alone_ms, worker_count, all_workers_ms):
-    now = "now() AT TIME ZONE 'UTC'"
+def set_task_evaluation_times(task_name, alone_ms, worker_count, split_ms):
+    task = sql(f"SELECT id FROM task WHERE name = '{task_name}'")
     sql(
-        f"UPDATE eval_task_cost SET single_worker_mean_ms = {alone_ms}, single_worker_measured_at = {now}, "
-        f"worker_count = {worker_count}, total_member_shard_span_ms = {all_workers_ms}, split_measured_at = {now} "
-        f"WHERE task = (SELECT id FROM task WHERE name = '{task_name}')"
+        f"DELETE FROM eval_task_cost WHERE task = '{task}';\n"
+        "INSERT INTO eval_task_cost (task, worker_count, recent_eval_ms, evaluations_since_chosen) "
+        f"VALUES ('{task}', 1, ARRAY[{alone_ms}, {alone_ms}], 0), "
+        f"('{task}', {worker_count}, ARRAY[{split_ms}, {split_ms}], 0);"
     )
-    assert task_evaluation_time_figures(task_name) == (alone_ms, worker_count, all_workers_ms)
+    assert task_evaluation_time_figures(task_name) == (alone_ms, worker_count, split_ms)
 
 
 def count_worker_jobs(evaluation):
@@ -305,12 +307,12 @@ split = publish_changed_file_and_evaluate(slow)
 wait_evaluation(split, "Completed", timeout=600)
 assert_split_eval_complete(split, expected)
 figures = task_evaluation_time_figures(slow)
-print(f"independent packages (ms on one worker, workers, ms of all workers): {figures}")
+print(f"independent packages (ms on one worker, workers, ms of the split): {figures}")
 assert figures[1] >= 2 and figures[2] > float(evaluation_duration_seconds(split)) * 1000, figures
 
 for lost_member in ["companion", "primary"]:
     banner(f"{lost_member} lost during a split evaluation")
-    set_task_evaluation_times(slow, 10000, 3, 10000)
+    set_task_evaluation_times(slow, 60000, 3, 10000)
     test_kill_worker_during_split_evaluation(slow, expected, lost_member)
 assert_clean()
 
@@ -331,7 +333,7 @@ forced = publish_changed_file_and_evaluate(common)
 wait_evaluation(forced, "Completed", timeout=600)
 assert_split_eval_complete(forced, expected)
 figures = task_evaluation_time_figures(common)
-print(f"common work (ms on one worker, workers, ms of all workers): {figures}")
+print(f"common work (ms on one worker, workers, ms of the split): {figures}")
 assert figures[0] == alone_ms, f"the split changed the time on one worker: {alone_ms} -> {figures[0]}"
 assert figures[1] >= 2 and figures[2] > float(evaluation_duration_seconds(forced)) * 1000, figures
 
@@ -344,7 +346,7 @@ assert count_worker_jobs(after_slower) == 1, "a split that was measured as slowe
 assert package_entries_text(after_slower) == expected
 
 predict_a_gain(common)
-set_task_evaluation_times(common, 10000, 3, 10000)
+set_task_evaluation_times(common, 60000, 3, 10000)
 wait_workers_ready()
 after_faster = publish_changed_file_and_evaluate(common)
 wait_evaluation(after_faster, "Completed", timeout=600)
