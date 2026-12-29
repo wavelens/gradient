@@ -5,22 +5,17 @@
  */
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::Arc;
 
 use anyhow::{Context as _, Result};
 use futures::{StreamExt as _, TryStreamExt as _};
 use gradient_db::lookup::by_id;
 use gradient_db::status::{EvaluationFailure, update_evaluation_status_with_error};
-use gradient_db::store_path_content_variant_trust::find_worker_credentials_for_project_job;
-use gradient_db::upload_reference_check::project_allowed_hashes;
-use gradient_entity::cached_path::join_sorted_deduplicated_references_with_spaces;
-use gradient_entity::evaluation::{EvaluationStatus, WalkMode};
-use gradient_storage::{
-    ServerComputedNarAndCompressedFileHashesAndSizes, UploadedStorePathAndContentAddress,
-    compress_nar_and_compute_hashes_and_sizes, file_hash_sri,
+use gradient_db::store_path_content_variant_trust::{
+    ProvenWorkerCredentialIds, find_worker_credentials_for_project_job,
 };
-use gradient_util::nix_hash::normalize_nar_hash;
-use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+use gradient_db::upload_reference_check::project_allowed_hashes;
+use gradient_entity::evaluation::{EvaluationStatus, WalkMode};
+use sea_orm::EntityTrait;
 use tracing::{debug, warn};
 
 use gradient_graph::derivation_closure_input_addressed_output_verification::{
@@ -30,12 +25,10 @@ use gradient_graph::derivation_closure_input_addressed_output_verification::{
 use gradient_graph::read_derivation_from_trusted_nar::{
     DerivationFileStorageReadError, StorePathVerifiedDerivationRecord,
     load_verified_trusted_derivation_records, map_verified_derivation_records_by_store_path,
-    verify_inline_derivation_nar_against_store_path,
+    verify_and_compress_drv_text,
 };
 use gradient_graph::writer::derivation_save_failure_user_message;
-use gradient_graph::{
-    EvaluationBatchDerivation, NarCommit, NarCommitContent, RecordBatch, StoredContentProducer,
-};
+use gradient_graph::{EvaluationBatchDerivation, RecordBatch, ReportedDerivation};
 use gradient_types::*;
 use gradient_wire::types::{DiscoveredDerivation, NixChannelInput, NixChannelInputPinned};
 
@@ -46,7 +39,7 @@ use crate::jobs::{PendingEvalJob, PendingJob};
 const MAX_CONCURRENT_DERIVATION_FILES: usize = 16;
 
 pub struct CheckedEvaluationReport {
-    check_result: Result<(Vec<EvaluationBatchDerivation>, Vec<NarCommit>), String>,
+    check_result: Result<Vec<EvaluationBatchDerivation>, String>,
     entry_points: Vec<DiscoveredDerivation>,
     warnings: Vec<String>,
     errors: Vec<String>,
@@ -58,88 +51,41 @@ impl CheckedEvaluationReport {
         self.warnings.extend(later.warnings);
         self.errors.extend(later.errors);
         match (&mut self.check_result, later.check_result) {
-            (Ok((derivations, commits)), Ok((later_derivations, later_commits))) => {
-                derivations.extend(later_derivations);
-                commits.extend(later_commits);
-            }
+            (Ok(derivations), Ok(later_derivations)) => derivations.extend(later_derivations),
             (Ok(_), Err(message)) => self.check_result = Err(message),
             (Err(_), _) => {}
         }
     }
 }
 
-enum InlineCommitSource {
-    Existing(CachedPathId),
-    Compressed {
-        compressed: Vec<u8>,
-        hashes: ServerComputedNarAndCompressedFileHashesAndSizes,
-    },
-}
-
-fn verify_and_compress_drv_bytes(
-    mapper: &StorePathMapper,
-    verified_cached_paths_by_store_path_hash: &HashMap<String, Vec<MCachedPath>>,
-    drv_path: &str,
-    drv_bytes: &[u8],
-) -> Result<(
-    StorePathVerifiedDerivationRecord,
-    StorePath,
-    Vec<String>,
-    String,
-    InlineCommitSource,
-)> {
-    let (record, nar) =
-        verify_inline_derivation_nar_against_store_path(mapper, drv_path, drv_bytes)?;
-    let stored = StorePath::parse_stored(drv_path)?;
-    let derivation = record.to_discovered_derivation();
-    let stored_reference_paths = derivation
-        .dependencies
-        .iter()
-        .chain(&derivation.input_sources)
-        .map(|path| StorePath::parse_stored(path))
-        .collect::<Result<Vec<_>, _>>()?;
-    let mapped_stored_reference_basenames: Vec<String> =
-        stored_reference_paths.iter().map(StorePath::base).collect();
-    let content_address = record.text_content_address();
-    let ca = content_address.to_string();
-    let references_text =
-        join_sorted_deduplicated_references_with_spaces(&mapped_stored_reference_basenames);
-    let nar_hash = normalize_nar_hash(&file_hash_sri(&nar));
-    let source = match verified_cached_paths_by_store_path_hash
-        .get(stored.hash())
-        .into_iter()
-        .flatten()
-        .find(|cached_path| {
-            cached_path.is_server_verified_and_matches_nar_hash_references_text_and_content_address(
-                &nar_hash,
-                &references_text,
-                Some(&ca),
-            )
-        }) {
-        Some(cached_path) => InlineCommitSource::Existing(cached_path.id),
-        None => {
-            let client_ref_basenames: Vec<String> = stored_reference_paths
-                .iter()
-                .map(|path| mapper.outbound(path).base())
-                .collect();
-            let (compressed, hashes) = compress_nar_and_compute_hashes_and_sizes(
-                &nar,
-                &client_ref_basenames,
-                UploadedStorePathAndContentAddress {
-                    store_path: record.original_client_derivation_store_path(),
-                    content_address: Some(content_address),
-                },
-            )?;
-            InlineCommitSource::Compressed { compressed, hashes }
-        }
-    };
-    Ok((
-        record,
-        stored,
-        mapped_stored_reference_basenames,
-        ca,
-        source,
-    ))
+async fn verify_derivation(
+    mapper: StorePathMapper,
+    project: ProjectId,
+    credentials: ProvenWorkerCredentialIds,
+    mut reported: DiscoveredDerivation,
+) -> Result<EvaluationBatchDerivation> {
+    let drv_path = reported.drv_path;
+    let drv_bytes = reported.drv_bytes.take().unwrap_or_default();
+    let (record, compressed_drv) = tokio::task::spawn_blocking(move || {
+        verify_and_compress_drv_text(&mapper, &drv_path, &drv_bytes)
+    })
+    .await
+    .context(
+        "A background task failed before it returned a result. The failure happened during verification and compression of a derivation file that came inline.",
+    )??;
+    Ok(EvaluationBatchDerivation {
+        store_path_verified_derivation_record: record,
+        attr: reported.attr,
+        ifd: reported.ifd,
+        licenses: reported.licenses,
+        exec: reported.exec,
+        closure_checked_hash_modulo: None,
+        derivation_to_insert: Some(ReportedDerivation {
+            compressed_drv,
+            project,
+            credentials,
+        }),
+    })
 }
 
 fn unmapped_store_paths_message(project: ProjectId, error: &impl std::fmt::Display) -> String {
@@ -474,7 +420,7 @@ impl Scheduler {
             warnings,
             errors,
         } = checked;
-        let (mut derivations, inline_drv_nar_commits) = match check_result {
+        let mut derivations = match check_result {
             Ok(checked) => checked,
             Err(message) => {
                 self.mark_evaluation_failed_with_message(job.evaluation_id, &message)
@@ -580,7 +526,6 @@ impl Scheduler {
                 warnings,
                 errors,
                 continuation: job.continuation,
-                inline_drv_nar_commits,
                 entry_points,
             })
             .await
@@ -654,83 +599,41 @@ impl Scheduler {
         project: ProjectId,
         mapper: &StorePathMapper,
         derivations: Vec<DiscoveredDerivation>,
-    ) -> Result<(Vec<EvaluationBatchDerivation>, Vec<NarCommit>), String> {
+    ) -> Result<Vec<EvaluationBatchDerivation>, String> {
         let (inline_drv_derivations, uploaded_drv_derivations): (Vec<_>, Vec<_>) = derivations
             .into_iter()
             .partition(|derivation| derivation.drv_bytes.is_some());
         let mut verified = Vec::with_capacity(inline_drv_derivations.len());
-        let mut commits = Vec::with_capacity(inline_drv_derivations.len());
         if !inline_drv_derivations.is_empty() {
-            let evaluation_worker = self
-                .evaluation_worker_producer(worker_id, assignment_id, project)
+            let credentials = find_worker_credentials_for_project_job(&self.db.worker_db, worker_id, project)
                 .await
                 .map_err(|error| {
                     warn!(%project, %worker_id, %assignment_id, error = format!("{error:#}"), "Failed to look up the worker that sent the derivation files of the evaluation");
                     "The server can't find the worker for this evaluation. Run the evaluation again."
                         .to_owned()
                 })?;
-            let evaluation_worker = &evaluation_worker;
-            let verified_cached_paths_by_store_path_hash = Arc::new(
-                self.load_cached_paths_by_hash(&inline_drv_derivations)
-                    .await
-                    .map_err(|error| {
-                        warn!(%project, error = format!("{error:#}"), "Failed to look up the stored copies of the derivation files sent inside the evaluation result");
-                        "The server can't look up the stored derivation files in the database. The server log records the cause. Run the evaluation again.".to_owned()
-                    })?,
-            );
-            let verified_inline_drvs = futures::stream::iter(inline_drv_derivations)
-                .map(|mut reported| {
+            if credentials.is_empty() {
+                warn!(%project, %worker_id, %assignment_id, "The worker of the evaluation is not active for the project, or it is a team worker with an additional registration in the project");
+                return Err("The server can't use this worker for the project. Use a worker with active status in the project or team. A team worker can't have any registration in the project, active or inactive. Fix the registration or rerun the evaluation with another worker.".to_owned());
+            }
+            let checked = futures::stream::iter(inline_drv_derivations)
+                .map(|reported| {
                     let mapper = mapper.clone();
-                    let verified_cached_paths_by_store_path_hash =
-                        Arc::clone(&verified_cached_paths_by_store_path_hash);
+                    let credentials = credentials.clone();
                     async move {
-                        let drv_bytes = reported.drv_bytes.take().unwrap_or_default();
-                        match Self::verify_derivation_file_for_write(
-                                mapper,
-                                evaluation_worker,
-                                verified_cached_paths_by_store_path_hash,
-                                reported.drv_path.clone(),
-                                drv_bytes,
-                            )
-                            .await
-                        {
-                            Ok((record, commit, unstored_nar)) => Ok((
-                                EvaluationBatchDerivation {
-                                    store_path_verified_derivation_record: record,
-                                    attr: reported.attr,
-                                    ifd: reported.ifd,
-                                    licenses: reported.licenses,
-                                    exec: reported.exec,
-                                    closure_checked_hash_modulo: None,
-                                },
-                                commit,
-                                unstored_nar,
-                            )),
-                            Err(error) => {
-                                warn!(%project, drv_path = %reported.drv_path, error = format!("{error:#}"), "Failed to verify the derivation file sent inside the evaluation result");
-                                Err(not_uploaded_or_mismatching(&reported.drv_path))
-                            }
-                        }
+                        let drv_path = reported.drv_path.clone();
+                        verify_derivation(mapper, project, credentials, reported)
+                        .await
+                        .map_err(|error| {
+                            warn!(%project, %drv_path, error = format!("{error:#}"), "Failed to verify the derivation file sent inside the evaluation result");
+                            not_uploaded_or_mismatching(&drv_path)
+                        })
                     }
                 })
                 .buffered(MAX_CONCURRENT_DERIVATION_FILES)
                 .try_collect::<Vec<_>>()
                 .await?;
-            let mut unstored_nars = Vec::new();
-            for (derivation, commit, unstored_nar) in verified_inline_drvs {
-                verified.push(derivation);
-                commits.push(commit);
-                unstored_nars.extend(unstored_nar.map(|(key, nar)| (key, nar.into())));
-            }
-            self.db
-                .storage
-                .nar_storage
-                .write_batch_and_sync(unstored_nars)
-                .await
-                .map_err(|error| {
-                    warn!(%project, error = format!("{error:#}"), "Failed to store the derivation files sent inside the evaluation result");
-                    "The server can't write the derivation files of the evaluation to storage. The server log records the cause. Run the evaluation again.".to_owned()
-                })?;
+            verified.extend(checked);
         }
         if !uploaded_drv_derivations.is_empty() {
             verified.extend(
@@ -742,7 +645,7 @@ impl Scheduler {
                 .await?,
             );
         }
-        Ok((verified, commits))
+        Ok(verified)
     }
 
     async fn find_disallowed_input(
@@ -769,96 +672,6 @@ impl Scheduler {
             .into_iter()
             .find(|(hash, _)| !allowed.contains(hash))
             .map(|(_, pair)| pair))
-    }
-
-    async fn evaluation_worker_producer(
-        &self,
-        worker_id: &str,
-        assignment_id: DispatchedJobId,
-        project: ProjectId,
-    ) -> Result<StoredContentProducer> {
-        let credentials =
-            find_worker_credentials_for_project_job(&self.db.worker_db, worker_id, project).await?;
-        Ok(StoredContentProducer::Worker {
-            project,
-            credentials,
-            dispatched_job: Some(assignment_id),
-        })
-    }
-
-    async fn verify_derivation_file_for_write(
-        mapper: StorePathMapper,
-        evaluation_worker: &StoredContentProducer,
-        verified_cached_paths_by_store_path_hash: Arc<HashMap<String, Vec<MCachedPath>>>,
-        drv_path: String,
-        drv_bytes: Vec<u8>,
-    ) -> Result<(
-        StorePathVerifiedDerivationRecord,
-        NarCommit,
-        Option<(String, Vec<u8>)>,
-    )> {
-        let (record, stored, mapped_stored_reference_basenames, ca, source) =
-            tokio::task::spawn_blocking(move || {
-                verify_and_compress_drv_bytes(
-                    &mapper,
-                    &verified_cached_paths_by_store_path_hash,
-                    &drv_path,
-                    &drv_bytes,
-                )
-            })
-            .await
-            .context(
-                "A background task failed before it returned a result. The failure happened during verification and compression of a derivation file that came inline.",
-            )??;
-        let (content, unstored_nar) = match source {
-            InlineCommitSource::Existing(cached_path_id) => (
-                NarCommitContent::ExistingServerVerifiedCachedPathId(cached_path_id),
-                None,
-            ),
-            InlineCommitSource::Compressed { compressed, hashes } => {
-                let key = hashes.object_storage_key_for_store_path_hash_and_compressed_file_sha256(
-                    stored.hash(),
-                );
-                (
-                    NarCommitContent::ServerComputedNarAndCompressedFileHashesAndSizes(hashes),
-                    Some((key, compressed)),
-                )
-            }
-        };
-        let commit = NarCommit {
-            store_path: stored.full(),
-            content,
-            references: mapped_stored_reference_basenames,
-            deriver: None,
-            ca: Some(ca),
-            producer: evaluation_worker.clone(),
-        };
-        Ok((record, commit, unstored_nar))
-    }
-
-    async fn load_cached_paths_by_hash(
-        &self,
-        inline_drv_derivations: &[DiscoveredDerivation],
-    ) -> Result<HashMap<String, Vec<MCachedPath>>> {
-        let hashes = inline_drv_derivations
-            .iter()
-            .filter_map(|derivation| StorePath::parse_stored(&derivation.drv_path).ok())
-            .map(|path| path.hash().to_owned())
-            .collect::<Vec<_>>();
-        let mut verified_cached_paths_by_store_path_hash: HashMap<String, Vec<MCachedPath>> =
-            HashMap::new();
-        for cached_path in ECachedPath::find()
-            .filter(CCachedPath::Hash.is_in(hashes))
-            .filter(CCachedPath::ServerComputedStorePath.eq(true))
-            .all(&self.db.worker_db)
-            .await?
-        {
-            verified_cached_paths_by_store_path_hash
-                .entry(cached_path.hash.clone())
-                .or_default()
-                .push(cached_path);
-        }
-        Ok(verified_cached_paths_by_store_path_hash)
     }
 
     async fn load_trusted_evaluation_batch_derivations(
@@ -915,6 +728,7 @@ impl Scheduler {
                     licenses: reported.licenses,
                     exec: reported.exec,
                     closure_checked_hash_modulo: None,
+                    derivation_to_insert: None,
                 })
             })
             .collect::<Result<Vec<_>, _>>()?;

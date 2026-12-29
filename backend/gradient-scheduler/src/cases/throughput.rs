@@ -53,7 +53,7 @@ const TIMED_SPANS: &[&str] = &[
     "claim_dispatch",
     "flush",
     "transact_once",
-    "record_one",
+    "apply_batch",
     "commit_nars",
     "eval_stream_completed",
     "repair_build_graph",

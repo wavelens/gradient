@@ -29,13 +29,12 @@ use super::writer::{
 };
 use super::{
     A, A_OUT, A1, A1_OUT, A2, A2_OUT, B, B_OUT, Case, D, D_OUT, P, P_OUT, X, X_OUT, chain, drv,
-    drv_nar, nar, narinfo, reported_output, with_attr, with_output, with_references,
+    nar, narinfo, reported_output, with_attr, with_output, with_references,
 };
 use crate::messages::{
     BuildClaimResult, BuildCompleted, Demotion, GcRequest, NarCommit, OrphanCause, RecordReport,
     RequeueScope, Transition,
 };
-use crate::test_ctx::Batch;
 use crate::writer::{
     CLAIM_TRANSACTION_KIND, GraphMsg, GraphWriterTransactionLimits, MAINTENANCE_WAIT_OVERRIDE,
     MAX_BUILDS_PER_RECHECK, RECORD_ROW_BUDGET_OVERRIDE, WAIT_AFTER_LAST_STATEMENT,
@@ -215,10 +214,9 @@ async fn dependent_of_completing_dependency(pause_record: bool) {
         Case::start(building_with_open_dispatch(shape().evaluation(e1), D, D_OUT).cached_output(D))
             .await;
     let of_p = with_attr(with_output(drv(P, &[D]), P_OUT), "pkg.p");
-    let walk = Batch {
-        inline_drv_nar_commits: vec![nar_of(&case, e1, drv_nar(P)).await],
-        ..case.tasked(e1, vec![of_p]).await
-    };
+    let walk = case
+        .with_derivation_texts(e1, case.tasked(e1, vec![of_p]).await)
+        .await;
     let of_d = output_report(&case, D, D_OUT, "d").await;
     case.ctx.memory.startable_set.take();
 
@@ -374,21 +372,13 @@ async fn record_two_parents_with_commit_order(record_commits_first: bool) {
         .last_unblocked_parent_id
         .expect("the first step leaves parents of D blocked");
     assert!(below < unblocked_up_to, "P sorts below the position");
-    let walk = Batch {
-        inline_drv_nar_commits: vec![
-            nar_of(&case, e1, drv_nar(P)).await,
-            nar_of(&case, e1, drv_nar(X)).await,
-        ],
-        ..case
-            .tasked(
-                e1,
-                vec![
-                    with_attr(with_output(drv(P, &[D]), P_OUT), "pkg.p"),
-                    with_attr(with_output(drv(X, &[D]), X_OUT), "pkg.x"),
-                ],
-            )
-            .await
-    };
+    let of_p_and_x = vec![
+        with_attr(with_output(drv(P, &[D]), P_OUT), "pkg.p"),
+        with_attr(with_output(drv(X, &[D]), X_OUT), "pkg.x"),
+    ];
+    let walk = case
+        .with_derivation_texts(e1, case.tasked(e1, of_p_and_x).await)
+        .await;
 
     let metrics = case
         .record_writer_metrics(async {
@@ -763,18 +753,12 @@ fn layer_derivation(layer: usize, index: usize) -> DiscoveredDerivation {
 
 async fn record_and_probe_every_layer(case: &Case, evaluation: EvaluationId) {
     for layer in 0..LAYERS {
-        let mut inline_drv_nar_commits = Vec::with_capacity(LAYER_WIDTH);
-        for index in 0..LAYER_WIDTH {
-            inline_drv_nar_commits
-                .push(nar_of(case, evaluation, drv_nar(&layer_path(layer, index))).await);
-        }
         let derivations = (0..LAYER_WIDTH)
             .map(|index| layer_derivation(layer, index))
             .collect();
-        let walk = Batch {
-            inline_drv_nar_commits,
-            ..case.tasked(evaluation, derivations).await
-        };
+        let walk = case
+            .with_derivation_texts(evaluation, case.tasked(evaluation, derivations).await)
+            .await;
         case.walk(walk).await;
         let paths: Vec<String> = (0..LAYER_WIDTH)
             .map(|index| layer_path(layer, index))

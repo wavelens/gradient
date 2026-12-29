@@ -5,12 +5,16 @@
  */
 
 use super::*;
+use gradient_entity::project_cache::CacheSubscriptionMode;
+use gradient_entity::{cache, project_cache};
 use gradient_fixtures::database::TestDatabase;
+use gradient_fixtures::rows::{cache_with_id, project_cache_link};
 use gradient_fixtures::shape::shape;
 use gradient_fixtures::store_path_content_variants::{BUILD_A, BUILD_B};
 use gradient_util::nar::single_file_nar;
 use gradient_wire::types::DerivationOutput;
 use sea_orm::sqlx::postgres::PgConnectOptions;
+use sea_orm::{EntityTrait as _, IntoActiveModel as _};
 
 const INPUT_SOURCE: &str = "/nix/store/0c0v1aqy6l8gwn3bn7qn8rcnzvz6phhj-builder.sh";
 const OUTPUT: &str = "/nix/store/1b1v1aqy6l8gwn3bn7qn8rcnzvz6phhj-hello";
@@ -119,6 +123,42 @@ impl StoredDrv {
             .await;
     }
 
+    async fn in_database(stored_text: &[u8], isolate_projects: bool) -> Self {
+        let text = drv_text("x86_64-linux", 0);
+        let stored = Self::on_instance(&text, &text, isolate_projects).await;
+        stored
+            .db
+            .replace_nar_with_derivation_text(&stored.hash, stored_text, &[])
+            .await;
+        stored
+    }
+
+    async fn share_cache(&self, reader_mode: CacheSubscriptionMode) -> CacheId {
+        let shared_id = CacheId::now_v7();
+        let shared = cache::Model {
+            created_by: None,
+            ..cache_with_id(shared_id, "shared", UserId::now_v7())
+        };
+        let links = [
+            (self.trusting, CacheSubscriptionMode::ReadWrite),
+            (self.other, reader_mode),
+        ]
+        .map(|(project, mode)| {
+            project_cache_link(ProjectCacheId::now_v7(), project, shared.id, mode)
+                .into_active_model()
+        });
+        let connection = self.db.connection();
+        cache::Entity::insert(shared.into_active_model())
+            .exec(&connection)
+            .await
+            .expect("the cache is stored");
+        project_cache::Entity::insert_many(links)
+            .exec(&connection)
+            .await
+            .expect("both projects use the cache");
+        shared_id
+    }
+
     async fn read(
         &self,
         project: ProjectId,
@@ -192,6 +232,132 @@ async fn test_drv_file_stored_by_other_project_is_not_found_under_project_isolat
         record.is_none(),
         "Isolated projects don't trust a .drv file of another project whose store path the server never computed."
     );
+    stored.db.finish().await;
+}
+
+fn compressed(text: &[u8]) -> Vec<u8> {
+    zstd::bulk::compress(text, 0).expect("zstd compresses the text")
+}
+
+#[tokio::test]
+async fn test_drv_text_in_database_is_readable_by_its_reporter_after_its_evaluation_is_gone() {
+    let text = drv_text("x86_64-linux", 0);
+    let stored = StoredDrv::in_database(&compressed(&text), true).await;
+    stored.db.execute("DELETE FROM build_job").await;
+    stored.db.execute("DELETE FROM evaluation").await;
+
+    let record = stored
+        .read(stored.trusting)
+        .await
+        .expect("the read succeeds");
+
+    assert_eq!(
+        record.map(|record| record.verified_derivation_file_bytes().to_vec()),
+        Some(text)
+    );
+    stored.db.finish().await;
+}
+
+#[tokio::test]
+async fn test_drv_text_in_database_reaches_another_project_only_without_isolation() {
+    let text = compressed(&drv_text("x86_64-linux", 0));
+    for isolate_projects in [false, true] {
+        let stored = StoredDrv::in_database(&text, isolate_projects).await;
+
+        let record = stored.read(stored.other).await.expect("the read succeeds");
+
+        assert_eq!(record.is_some(), !isolate_projects);
+        stored.db.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn test_drv_text_in_database_reaches_an_isolated_project_that_reads_a_cache_of_its_reporter()
+{
+    let text = compressed(&drv_text("x86_64-linux", 0));
+    for (reader_mode, writable_at_report, readable) in [
+        (CacheSubscriptionMode::ReadOnly, true, true),
+        (CacheSubscriptionMode::ReadOnly, false, false),
+        (CacheSubscriptionMode::WriteOnly, true, false),
+    ] {
+        let stored = StoredDrv::in_database(&text, true).await;
+        let shared = stored.share_cache(reader_mode.clone()).await;
+        if writable_at_report {
+            stored
+                .db
+                .execute(&format!(
+                    "UPDATE derivation_text_producer SET writable_cache_uuids = ARRAY['{shared}'::uuid]"
+                ))
+                .await;
+        }
+
+        let record = stored.read(stored.other).await.expect("the read succeeds");
+
+        assert_eq!(
+            record.is_some(),
+            readable,
+            "mode {reader_mode:?}, writable at the report: {writable_at_report}"
+        );
+        stored.db.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn test_damaged_drv_text_in_database_is_refused() {
+    let honest = compressed(&drv_text("x86_64-linux", 0));
+    let swapped = compressed(&drv_text("aarch64-linux", 0));
+    for damaged in [&honest[..honest.len() / 2], &swapped, b"no archive"] {
+        let stored = StoredDrv::in_database(damaged, false).await;
+
+        let refused = stored.read(stored.trusting).await;
+        assert!(refused.is_err_and(|e| e.is::<crate::BuildRequestRefusedError>()));
+        stored.db.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn test_drv_text_saved_during_the_check_of_a_damaged_text_stays() {
+    let valid = compressed(&drv_text("x86_64-linux", 0));
+    let stored = StoredDrv::in_database(&valid, false).await;
+    let db = stored.db.connection();
+    let readable = readable_derivations(&db, stored.trusting, std::slice::from_ref(&stored.hash))
+        .await
+        .expect("the lookup succeeds");
+    let derivation = readable[&stored.hash].derivation;
+
+    for (checked, deleted) in [(b"damaged".to_vec(), false), (valid, true)] {
+        assert_eq!(
+            delete_derivation_text(&db, derivation, checked)
+                .await
+                .expect("the statement succeeds"),
+            deleted
+        );
+        let text = read_compressed_derivation_text(&db, derivation)
+            .await
+            .expect("the read succeeds");
+        assert_eq!(text.is_none(), deleted);
+    }
+    stored.db.finish().await;
+}
+
+#[tokio::test]
+async fn test_drv_text_in_database_is_deleted_with_its_derivation() {
+    let text = compressed(&drv_text("x86_64-linux", 0));
+    let stored = StoredDrv::in_database(&text, false).await;
+
+    stored
+        .db
+        .execute(&format!(
+            "DELETE FROM derivation WHERE hash = '{}'",
+            stored.hash
+        ))
+        .await;
+
+    let record = stored
+        .read(stored.trusting)
+        .await
+        .expect("the read succeeds");
+    assert!(record.is_none());
     stored.db.finish().await;
 }
 
@@ -475,7 +641,7 @@ fn building_map_fails_when_verified_derivation_drv_path_is_not_store_path() {
 #[test]
 fn the_verified_drv_cache_evicts_the_least_recently_used_file_to_stay_in_its_byte_budget() {
     let key = |name: &str| VerifiedDrvCacheKey {
-        nar_object_storage_key: format!("{name}-nar"),
+        stored_copy_key: format!("{name}-nar"),
         drv_path: format!("/nix/store/{name}.drv"),
         original_client_derivation_store_path: format!("{name}.drv"),
     };

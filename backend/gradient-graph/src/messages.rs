@@ -41,6 +41,14 @@ pub struct EvaluationBatchDerivation {
     pub licenses: Vec<License>,
     pub exec: Option<ExecSpec>,
     pub closure_checked_hash_modulo: Option<VerifiedDerivationHashModulo>,
+    pub derivation_to_insert: Option<ReportedDerivation>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReportedDerivation {
+    pub compressed_drv: Vec<u8>,
+    pub project: ProjectId,
+    pub credentials: ProvenWorkerCredentialIds,
 }
 
 impl EvaluationBatchDerivation {
@@ -68,7 +76,6 @@ pub struct RecordBatch {
     pub warnings: Vec<String>,
     pub errors: Vec<String>,
     pub continuation: Option<ExecJobId>,
-    pub inline_drv_nar_commits: Vec<NarCommit>,
 }
 
 impl RecordBatch {
@@ -116,6 +123,7 @@ pub enum StoredContentProducer {
         credentials: ProvenWorkerCredentialIds,
         dispatched_job: Option<DispatchedJobId>,
     },
+    DerivationFile,
     Upload {
         caches: Vec<CacheId>,
         user: Option<UserId>,
@@ -403,6 +411,7 @@ pub enum Demotion {
 #[derive(Debug, Clone, Default)]
 pub struct DemoteReport {
     pub producers: Vec<DerivationId>,
+    pub store_path: Option<String>,
     pub cached_path: Option<MCachedPath>,
     pub others_remain: bool,
 }

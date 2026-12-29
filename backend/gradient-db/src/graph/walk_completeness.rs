@@ -76,8 +76,15 @@ RETURNING d.id, (d0.inputs_recorded AND d0.unrecorded_input_closure_count = 0 AN
     CLEAR_INPUTS_RECORDED = "UPDATE derivation SET inputs_recorded = false WHERE id = ANY($1)",
         params = [DerivationIds(64)];
 
-    SELECT_DERIVATION_IDS_WITH_DRV_OR_INPUT_SOURCE_HASH_AMONG = "SELECT id FROM derivation WHERE hash = ANY($1::text[]) \
-             UNION SELECT derivation FROM derivation_input_source WHERE hash = ANY($1::text[])",
+    SELECT_DERIVATION_IDS_WITH_DRV_OR_INPUT_SOURCE_HASH_AMONG = "SELECT id FROM derivation \
+             WHERE hash = ANY($1::text[]) \
+               AND NOT EXISTS (SELECT 1 FROM derivation_text stored_text \
+                               WHERE stored_text.derivation = derivation.id) \
+             UNION SELECT derivation FROM derivation_input_source input_source \
+             WHERE hash = ANY($1::text[]) \
+               AND NOT EXISTS (SELECT 1 FROM derivation source_drv \
+                               JOIN derivation_text source_text ON source_text.derivation = source_drv.id \
+                               WHERE source_drv.hash = input_source.hash)",
         params = [CachedPathHashes(64)];
 
     UNRECORDED_INPUT_CLOSURE_COUNT_DRIFTED = UNRECORDED_INPUT_CLOSURE_COUNT_DRIFTED_SQL,

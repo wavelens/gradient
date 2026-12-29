@@ -9,6 +9,7 @@ use futures::StreamExt as _;
 use futures::stream::FuturesUnordered;
 use gradient_db::cache_paths::delete_removed_path_rows;
 use gradient_db::caches::demotion::OBJECT_EXISTS_RESPONSE_TIMEOUT;
+use gradient_db::derivation_texts::{DerivationTextSender, load_and_lock_derivation_text_senders};
 use gradient_db::store_path_content_variant_trust::{
     AllowedCache, CACHED_PATH_SIGNATURE_CONFLICT_CLAUSE, CommittedContentVariantSigningCandidates,
     caches_allowed_to_sign_committed_store_path_content_variants,
@@ -74,9 +75,16 @@ pub(crate) async fn commit(
         &[c.computed_nar_size().unwrap_or(-1)],
     )
     .await?;
-    let upserted = upsert_cached_paths(db, from_ref(c), from_ref(&sp), upload_key_existence)
-        .await?
-        .swap_remove(0);
+    let senders = lock_senders_of_derivation_files(db, from_ref(c), from_ref(&sp)).await?;
+    let upserted = upsert_cached_paths(
+        db,
+        from_ref(c),
+        from_ref(&sp),
+        &senders,
+        upload_key_existence,
+    )
+    .await?
+    .swap_remove(0);
     queue_cached_paths_for_store_import(db, ctx.config.nar_store_kind, from_ref(&upserted)).await?;
     let (created, was_backed) = (upserted.created, upserted.was_backed);
     let references = upserted.committed_store_path_references();
@@ -118,7 +126,7 @@ pub(crate) async fn commit(
         retract_shared_builds(ctx, txn, &seeded.incomplete).await?;
     }
 
-    let written = sign_into_caches(ctx, &[(&c.producer, &sp, &upserted)])
+    let written = sign_into_caches(ctx, &[(&c.producer, &sp, &upserted)], &senders)
         .await?
         .pop()
         .unwrap_or_default();
@@ -175,7 +183,8 @@ pub(crate) async fn commit_batch(
         txn, &hashes, &nar_sizes,
     )
     .await?;
-    let upserted = upsert_cached_paths(db, commits, &paths, upload_key_existence).await?;
+    let senders = lock_senders_of_derivation_files(db, commits, &paths).await?;
+    let upserted = upsert_cached_paths(db, commits, &paths, &senders, upload_key_existence).await?;
     queue_cached_paths_for_store_import(db, ctx.config.nar_store_kind, &upserted).await?;
     let (created_hashes, created_references): (Vec<String>, Vec<Vec<String>>) = hashes
         .iter()
@@ -226,7 +235,7 @@ pub(crate) async fn commit_batch(
         .zip(&upserted)
         .map(|((c, sp), u)| (&c.producer, sp, u))
         .collect();
-    let written = sign_into_caches(ctx, &signing).await?;
+    let written = sign_into_caches(ctx, &signing, &senders).await?;
     ctx.request_parent_build_checks_for_dependency_derivations_with_fetchable_outputs(
         recounted, false,
     );
@@ -337,10 +346,37 @@ async fn lock_cached_paths(
     Ok(existing)
 }
 
+async fn lock_senders_of_derivation_files(
+    db: &WorkerDb,
+    commits: &[NarCommit],
+    paths: &[StorePath],
+) -> anyhow::Result<HashMap<String, Vec<DerivationTextSender>>> {
+    let written_from_text: Vec<&StorePath> = commits
+        .iter()
+        .zip(paths)
+        .filter(|(c, _)| c.producer == StoredContentProducer::DerivationFile)
+        .map(|(_, path)| path)
+        .collect();
+    let hashes: Vec<String> = written_from_text
+        .iter()
+        .map(|path| path.hash().to_owned())
+        .collect();
+    let senders = load_and_lock_derivation_text_senders(db, &hashes).await?;
+    for path in written_from_text {
+        anyhow::ensure!(
+            senders.contains_key(path.hash()),
+            "The database has no text of the derivation file {path} anymore. Request the file again.",
+            path = path.full()
+        );
+    }
+    Ok(senders)
+}
+
 async fn upsert_cached_paths(
     db: &WorkerDb,
     commits: &[NarCommit],
     paths: &[StorePath],
+    senders: &HashMap<String, Vec<DerivationTextSender>>,
     upload_key_existence: &UploadKeyExistence,
 ) -> anyhow::Result<Vec<Upserted>> {
     let mut existing = lock_cached_paths(db, paths.iter().map(|sp| sp.hash()).collect()).await?;
@@ -370,7 +406,13 @@ async fn upsert_cached_paths(
         .iter()
         .zip(&upserted)
         .flat_map(|(c, u)| {
-            store_path_content_producer_rows_for_variant(u.row.id, &c.producer, &sign_output_caches)
+            let senders = senders.get(&u.row.hash).map_or(&[][..], Vec::as_slice);
+            store_path_content_producer_rows_for_variant(
+                u.row.id,
+                &c.producer,
+                senders,
+                &sign_output_caches,
+            )
         })
         .collect();
     insert_store_path_content_producers(db, &producers).await?;
@@ -709,8 +751,7 @@ fn plan_variant_write(
     upload_key_existence: &UploadKeyExistence,
 ) -> anyhow::Result<Upserted> {
     if let StoredContentProducer::Worker { credentials, .. } = &c.producer
-        && credentials.worker_registrations.is_empty()
-        && credentials.team_worker.is_none()
+        && credentials.is_empty()
     {
         anyhow::bail!(
             "rejected commit of {} by worker: worker has no credentials for the job's project",
@@ -869,7 +910,9 @@ fn cached_path_row_to_json(
     producer: &StoredContentProducer,
 ) -> serde_json::Value {
     let (uploaded_by_user, upload_cache, uploading_project) = match producer {
-        StoredContentProducer::Worker { .. } => (None, None, None),
+        StoredContentProducer::Worker { .. } | StoredContentProducer::DerivationFile => {
+            (None, None, None)
+        }
         StoredContentProducer::Upload { user, caches, .. } => (*user, caches.first(), None),
         StoredContentProducer::ProjectUserContentUpload { user, project, .. } => {
             (*user, None, Some(project))
@@ -954,6 +997,7 @@ async fn insert_store_path_content_producers(
 fn store_path_content_producer_rows_for_variant(
     cached_path: CachedPathId,
     producer: &StoredContentProducer,
+    senders: &[DerivationTextSender],
     sign_output_caches: &HashMap<ProjectId, Vec<CacheId>>,
 ) -> Vec<store_path_content_producer::Model> {
     let row = |kind| store_path_content_producer::Model {
@@ -981,6 +1025,14 @@ fn store_path_content_producer_rows_for_variant(
     };
 
     match producer {
+        StoredContentProducer::DerivationFile => senders
+            .iter()
+            .map(|sender| store_path_content_producer::Model {
+                worker_registration: sender.worker_registration,
+                team_worker: sender.team_worker,
+                ..row(StoredContentVariantProducerKind::BuiltInDispatchedBuildJob)
+            })
+            .collect(),
         StoredContentProducer::Worker {
             credentials,
             dispatched_job,
@@ -1069,7 +1121,7 @@ fn new_row(
 impl StoredContentProducer {
     fn build_output_project(&self) -> Option<ProjectId> {
         match self {
-            Self::Upload { .. } => None,
+            Self::Upload { .. } | Self::DerivationFile => None,
             Self::ProjectUserContentUpload { project, .. } | Self::Worker { project, .. } => {
                 Some(*project)
             }
@@ -1080,7 +1132,7 @@ impl StoredContentProducer {
         match self {
             Self::Upload { .. } => true,
             Self::ProjectUserContentUpload { may_be_signed, .. } => *may_be_signed,
-            Self::Worker { .. } => false,
+            Self::Worker { .. } | Self::DerivationFile => false,
         }
     }
 
@@ -1088,25 +1140,31 @@ impl StoredContentProducer {
         &'a self,
         variant: CachedPathId,
         build_output_caches: &'a HashMap<ProjectId, Vec<CacheId>>,
+        derivation_file_caches: Option<&'a Vec<CacheId>>,
     ) -> CommittedContentVariantSigningCandidates<'a> {
         let project_caches = |project: &ProjectId| {
             build_output_caches
                 .get(project)
                 .map_or(&[][..], Vec::as_slice)
         };
-        let (project, caches, is_project_upload_commit) = match self {
+        let (project, caches, caches_can_hold_path) = match self {
             Self::Upload { caches, .. } => (None, caches.as_slice(), false),
             Self::ProjectUserContentUpload { project, .. } => {
                 (Some(*project), project_caches(project), true)
             }
             Self::Worker { project, .. } => (Some(*project), project_caches(project), false),
+            Self::DerivationFile => (
+                None,
+                derivation_file_caches.map_or(&[][..], Vec::as_slice),
+                true,
+            ),
         };
 
         CommittedContentVariantSigningCandidates {
             variant,
             project,
             caches,
-            is_project_upload_commit,
+            caches_can_hold_path,
         }
     }
 }
@@ -1120,6 +1178,7 @@ struct NarCommitResult {
 async fn sign_into_caches(
     ctx: &DbContext,
     committed: &[(&StoredContentProducer, &StorePath, &Upserted)],
+    senders: &HashMap<String, Vec<DerivationTextSender>>,
 ) -> anyhow::Result<Vec<NarCommitResult>> {
     let db = &ctx.worker_db;
     let mut written = vec![NarCommitResult::default(); committed.len()];
@@ -1134,10 +1193,21 @@ async fn sign_into_caches(
         .into_iter()
         .collect();
     let build_output_caches = get_build_output_cache_ids_by_project(db, &projects).await?;
+    let derivation_file_caches: HashMap<&str, Vec<CacheId>> = senders
+        .iter()
+        .map(|(hash, senders)| {
+            let caches = senders.iter().flat_map(DerivationTextSender::caches);
+            (hash.as_str(), caches.collect())
+        })
+        .collect();
     let candidates: Vec<CommittedContentVariantSigningCandidates> = committed
         .iter()
-        .map(|(producer, _, upserted)| {
-            producer.signing_candidates(upserted.row.id, &build_output_caches)
+        .map(|(producer, sp, upserted)| {
+            producer.signing_candidates(
+                upserted.row.id,
+                &build_output_caches,
+                derivation_file_caches.get(sp.hash()),
+            )
         })
         .collect();
     let allowed_caches_per_committed_path =

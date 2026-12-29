@@ -2996,6 +2996,7 @@ dependencies = [
  "tracing",
  "uuid",
  "wiremock",
+ "zstd",
 ]
 
 [[package]]

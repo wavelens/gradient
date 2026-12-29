@@ -456,6 +456,7 @@ async fn add_batches(
                 .verified_hash_modulo_by_stored_derivation_path_for_equal_client_and_stored_paths
                 .get(path)
                 .cloned(),
+            derivation_to_insert: None,
         })
         .collect();
     for batch in derivations.chunks(RECORD_BATCH_SIZE) {
@@ -469,7 +470,6 @@ async fn add_batches(
                 warnings: vec![],
                 errors: vec![],
                 continuation: None,
-                inline_drv_nar_commits: Vec::new(),
             })
             .await
             .map_err(|e| {
@@ -547,6 +547,7 @@ mod tests {
     use gradient_derivation::{Derivation, DerivationOutput, discovered_derivation, parse_drv};
     use gradient_fixtures::mock::{empty_db, mock_db, model_to_row_with_was_inserted};
     use gradient_graph::derivation_closure_input_addressed_output_verification::check_input_addressed_output_paths;
+    use gradient_graph::read_derivation_from_trusted_nar::verify_and_compress_drv_text;
     use gradient_test_support::state::TestState;
     use gradient_wire::types::DiscoveredDerivation;
     use harmonia_store_aterm::parse_derivation_aterm;
@@ -1079,6 +1080,82 @@ mod tests {
 
         assert_eq!(readable, [true, false]);
         stored.db.finish().await;
+    }
+
+    #[tokio::test]
+    async fn ssh_build_request_refuses_drv_text_withdrawn_from_the_only_cache_the_project_reads() {
+        use gradient_entity::{cache, project_cache};
+        use gradient_fixtures::rows::{cache_with_id, project_cache_link, user};
+
+        let root = DEP_PATH.trim().to_owned();
+        let mapper = StorePathMapper::for_project(Arc::new(IdentityMapping), ProjectId::nil())
+            .await
+            .expect("the identity mapping resolves");
+        let (_, compressed_drv) = verify_and_compress_drv_text(&mapper, &root, DEP_ATERM)
+            .expect("the text matches its path");
+        let hash = StorePath::parse_stored(&root)
+            .expect("a store path")
+            .hash()
+            .to_owned();
+        for withdrawn in [false, true] {
+            let stored =
+                TestDatabaseWithOneProjectBuiltContentVariantAndLocalNarStorage::new(DEP_ATERM)
+                    .await;
+            let connection = stored.db.connection();
+            let cache = CacheId::now_v7();
+            gradient_db::rows::insert::<cache::Entity, _>(
+                &connection,
+                cache::Model {
+                    created_by: None,
+                    ..cache_with_id(cache, "shared", user().id)
+                },
+            )
+            .await
+            .expect("the cache is stored");
+            gradient_db::rows::insert::<project_cache::Entity, _>(
+                &connection,
+                project_cache_link(
+                    ProjectCacheId::now_v7(),
+                    stored.other,
+                    cache,
+                    project_cache::CacheSubscriptionMode::ReadOnly,
+                ),
+            )
+            .await
+            .expect("the other project reads the cache");
+            stored
+                .db
+                .replace_nar_with_derivation_text(&hash, &compressed_drv, &[cache])
+                .await;
+            if withdrawn {
+                let graph = gradient_graph::Graph::new();
+                let state = TestState::new()
+                    .worker_db(connection.clone())
+                    .web_db(connection)
+                    .build();
+                graph
+                    .spawn(state.db(), None, None)
+                    .await
+                    .expect("the graph writer starts");
+                graph
+                    .demote(gradient_graph::Demotion::CacheClaim {
+                        cache,
+                        hash: hash.clone(),
+                    })
+                    .await
+                    .expect("the cache is withdrawn");
+            }
+
+            let mut read = Vec::new();
+            for project in [stored.trusting, stored.other] {
+                let session = stored.open_ssh_session(project, true).await;
+                let source = VerifiedProjectDrvSource { session: &session };
+                read.push(closure(&source, std::slice::from_ref(&root)).await.is_ok());
+            }
+
+            assert_eq!(read, [true, !withdrawn]);
+            stored.db.finish().await;
+        }
     }
 
     #[tokio::test]

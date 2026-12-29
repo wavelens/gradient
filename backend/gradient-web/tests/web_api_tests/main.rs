@@ -119,6 +119,7 @@ mod public_project_details_on_real_db;
 mod pull_requests;
 mod rate_limit;
 mod registration_email_taken;
+mod removal_of_drv_text_from_cache_on_real_db;
 mod reports_require_auth;
 mod repository_url_logins_on_real_db;
 mod request_id;

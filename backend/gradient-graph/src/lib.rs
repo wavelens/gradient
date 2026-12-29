@@ -30,6 +30,7 @@ mod self_heal;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
 mod transition;
+mod write_drv_on_request;
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -61,6 +62,7 @@ pub use claims::{
 pub use gc::MAX_GC_BATCH_SIZE;
 pub use messages::*;
 pub use policy::retry_backoff_elapsed;
+pub use write_drv_on_request::write_drv_on_request;
 use writer::{CALL_TIMEOUT, GraphArgs, GraphMsg, GraphWriter, HEALTH_NAME};
 
 #[derive(Debug, thiserror::Error)]

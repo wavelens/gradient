@@ -37,13 +37,13 @@ crate::sql_fn! {
                                OR held_content.nar_hash <> committed.nar_hash \
                                OR coalesce(held_content.\"references\", '') <> coalesce(committed.\"references\", ''))) \
                     AS signed_copy_differs \
-         FROM (SELECT submitted.batch_position, submitted.variant, submitted.cache, submitted.is_project_upload_commit, \
+         FROM (SELECT submitted.batch_position, submitted.variant, submitted.cache, submitted.caches_can_hold_path, \
                       submitted.has_producer_project, \
                       CASE WHEN submitted.has_producer_project THEN submitted.project END AS project \
                FROM unnest($1::int8[], $2::uuid[], $3::bool[], $4::uuid[], $5::uuid[], $6::bool[]) \
-                    AS submitted(batch_position, variant, has_producer_project, project, cache, is_project_upload_commit)) candidate \
+                    AS submitted(batch_position, variant, has_producer_project, project, cache, caches_can_hold_path)) candidate \
          JOIN cache target ON target.id = candidate.cache AND target.active \
-         WHERE candidate.is_project_upload_commit OR {uploaded} OR {trusted} \
+         WHERE candidate.caches_can_hold_path OR {uploaded} OR {trusted} \
          ORDER BY candidate.batch_position, target.id",
         signing = signing_subscription("signature_requesting_subscription"),
         uploaded = uploaded_into_cache("candidate.variant", "target.id"),
@@ -456,8 +456,15 @@ fn mode(mode: CacheSubscriptionMode) -> i32 {
 
 pub fn signing_subscription(subscription: &str) -> String {
     format!(
-        "{subscription}.mode IN ({read_write}, {write_only}) AND {subscription}.sign_outputs \
-         AND EXISTS (SELECT 1 FROM cache signing_cache WHERE signing_cache.id = {subscription}.cache AND signing_cache.active)",
+        "{writing} AND {subscription}.sign_outputs",
+        writing = writing_subscription(subscription),
+    )
+}
+
+pub fn writing_subscription(subscription: &str) -> String {
+    format!(
+        "{subscription}.mode IN ({read_write}, {write_only}) \
+         AND EXISTS (SELECT 1 FROM cache written_cache WHERE written_cache.id = {subscription}.cache AND written_cache.active)",
         read_write = mode(CacheSubscriptionMode::ReadWrite),
         write_only = mode(CacheSubscriptionMode::WriteOnly),
     )
@@ -1433,7 +1440,7 @@ pub struct CommittedContentVariantSigningCandidates<'a> {
     pub variant: CachedPathId,
     pub project: Option<ProjectId>,
     pub caches: &'a [CacheId],
-    pub is_project_upload_commit: bool,
+    pub caches_can_hold_path: bool,
 }
 
 #[derive(FromQueryResult)]
@@ -1454,7 +1461,7 @@ pub async fn caches_allowed_to_sign_committed_store_path_content_variants<C: Con
     let mut has_producer_projects = Vec::new();
     let mut projects = Vec::new();
     let mut caches = Vec::new();
-    let mut project_upload_commits = Vec::new();
+    let mut caches_can_hold_paths = Vec::new();
     for (batch_position, candidate) in (0_i64..).zip(candidates) {
         let distinct: BTreeSet<CacheId> = candidate.caches.iter().copied().collect();
         for cache in distinct {
@@ -1468,7 +1475,7 @@ pub async fn caches_allowed_to_sign_committed_store_path_content_variants<C: Con
                     .unwrap_or_default(),
             );
             caches.push(cache.into_inner());
-            project_upload_commits.push(candidate.is_project_upload_commit);
+            caches_can_hold_paths.push(candidate.caches_can_hold_path);
         }
     }
     if batch_positions.is_empty() {
@@ -1482,7 +1489,7 @@ pub async fn caches_allowed_to_sign_committed_store_path_content_variants<C: Con
             has_producer_projects.into(),
             projects.into(),
             caches.into(),
-            project_upload_commits.into(),
+            caches_can_hold_paths.into(),
         ]),
     )
     .all(db)
@@ -1531,6 +1538,12 @@ pub async fn get_sign_output_cache_ids_for_projects<C: ConnectionTrait>(
 pub struct ProvenWorkerCredentialIds {
     pub worker_registrations: Vec<WorkerRegistrationId>,
     pub team_worker: Option<TeamWorkerId>,
+}
+
+impl ProvenWorkerCredentialIds {
+    pub fn is_empty(&self) -> bool {
+        self.worker_registrations.is_empty() && self.team_worker.is_none()
+    }
 }
 
 fn worker_id_matches_registration(table: &str, worker_id: &str) -> Expr {

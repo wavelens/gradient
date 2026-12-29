@@ -27,16 +27,16 @@ use uuid::Uuid;
 
 const UPLOADED_STORE_PATH_HASH: &str = "0123456789abcdfghijklmnpqrsvwxyz";
 
-struct CacheTestSetup {
-    db: TestDatabase,
-    servers: [TestServer; 3],
-    authorization: String,
-    cache: CacheId,
+pub(super) struct CacheTestSetup {
+    pub(super) db: TestDatabase,
+    pub(super) servers: [TestServer; 3],
+    pub(super) authorization: String,
+    pub(super) cache: CacheId,
     nar_dir: TempDir,
     _base_dirs: [TempDir; 3],
 }
 
-async fn start_three_servers_with_cache_admin() -> CacheTestSetup {
+pub(super) async fn start_three_servers_with_cache_admin() -> CacheTestSetup {
     let cache = CacheId::now_v7();
     let db = shape()
         .evaluation(EvaluationId::now_v7())

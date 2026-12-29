@@ -11,6 +11,7 @@ use gradient_db::caches::demotion::{
     DemoteWhen, StoreContentToRetire, demote_cached_output,
     find_cached_path_for_store_hash_with_cache_signature, object_exists_in_storage_or_error,
 };
+use gradient_db::derivation_texts::{RemovedCacheRow, remove_cache_read_access};
 use gradient_types::events::cache;
 use gradient_types::*;
 use sea_orm::{ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter};
@@ -93,43 +94,49 @@ async fn cache_claim(
     object_present: bool,
 ) -> Result<DemotionReportAndNarObjectKeysToDelete> {
     let db = &ctx.worker_db;
-    let Some(cached_path) =
-        find_cached_path_for_store_hash_with_cache_signature(db, cache, &hash).await?
+    let text = remove_cache_read_access(db, cache, &hash).await?;
+    let cached_path =
+        find_cached_path_for_store_hash_with_cache_signature(db, cache, &hash).await?;
+    let Some(store_path) = cached_path
+        .as_ref()
+        .map(MCachedPath::store_path)
+        .or_else(|| text.as_ref().map(RemovedCacheRow::store_path))
     else {
         return Ok(DemotionReportAndNarObjectKeysToDelete::default());
     };
-
-    ECachedPathSignature::delete_many()
-        .filter(CCachedPathSignature::CachedPath.eq(cached_path.id))
-        .filter(CCachedPathSignature::Cache.eq(cache))
-        .exec(db)
-        .await?;
     insert_removed_path(db, cache, &hash).await?;
 
-    let remaining = ECachedPathSignature::find()
-        .filter(CCachedPathSignature::CachedPath.eq(cached_path.id))
-        .count(db)
-        .await?;
-    let others_remain = remaining > 0;
-
-    let nar_object_keys_to_delete = if others_remain {
-        Vec::new()
-    } else {
-        demote_cached_output(
-            ctx,
-            &StoreContentToRetire::OnlyTheseCachedPathIds(vec![cached_path.id]),
-            DemoteWhen::Always,
-            object_present,
-        )
-        .await?
-        .unreferenced_cached_path_object_storage_keys
-    };
+    let mut others_remain = text.is_some_and(|text| text.others_remain);
+    let mut nar_object_keys_to_delete = Vec::new();
+    if let Some(cached_path) = &cached_path {
+        ECachedPathSignature::delete_many()
+            .filter(CCachedPathSignature::CachedPath.eq(cached_path.id))
+            .filter(CCachedPathSignature::Cache.eq(cache))
+            .exec(db)
+            .await?;
+        others_remain |= ECachedPathSignature::find()
+            .filter(CCachedPathSignature::CachedPath.eq(cached_path.id))
+            .count(db)
+            .await?
+            > 0;
+        if !others_remain {
+            nar_object_keys_to_delete = demote_cached_output(
+                ctx,
+                &StoreContentToRetire::OnlyTheseCachedPathIds(vec![cached_path.id]),
+                DemoteWhen::Always,
+                object_present,
+            )
+            .await?
+            .unreferenced_cached_path_object_storage_keys;
+        }
+    }
 
     ctx.events.publish(cache::Changed {});
 
     Ok(DemotionReportAndNarObjectKeysToDelete {
         report: DemoteReport {
-            cached_path: Some(cached_path),
+            store_path: Some(store_path),
+            cached_path,
             others_remain,
             ..Default::default()
         },

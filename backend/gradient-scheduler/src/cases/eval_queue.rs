@@ -8,7 +8,6 @@ use gradient_db::store_path_content_variant_reader_choice::{
     StorePathContentVariantReader, StorePathInputClosureHashes,
     get_content_variants_served_by_binary_cache_for_store_path_hashes,
     get_trusted_content_variant_for_each_store_path_hash_for_project_shared_build_or_binary_cache,
-    highest_ranked_trusted_content_variant_by_store_path_hash_for_project,
 };
 use gradient_entity::build::BuildStatus;
 use gradient_entity::build_attempt::{AttemptFailureReason, AttemptOutcome};
@@ -19,6 +18,9 @@ use gradient_entity::evaluation_message::MessageLevel;
 use gradient_entity::ids::{CacheId, EvaluationId};
 use gradient_fixtures::shape::{Shape, shape};
 use gradient_graph::NarCommit;
+use gradient_graph::read_derivation_from_trusted_nar::{
+    TrustedDerivationFiles, VerifiedDerivationCache,
+};
 use gradient_test_support::derivation_file_from_reported_facts::DerivationFileFromReportedFacts;
 use gradient_types::vec_to_hex;
 use gradient_types::waiting_reason::{EvalCapability, UnmetRequirement, WaitingReason};
@@ -34,6 +36,7 @@ use super::{
     x86_64_linux_vm_kind,
 };
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+use std::sync::Arc;
 use std::time::Duration;
 
 const SSH_REPOSITORY: &str = "git+ssh://git@example.invalid/repo.git";
@@ -3296,8 +3299,12 @@ async fn an_inline_drv_batch_is_recorded_without_an_upload() {
 
     case.eval_result(&key, vec![reported]).await.unwrap();
     assert!(
-        case.cached_path(&hash).await.is_some(),
+        case.stored_drv_text(&hash).await.is_some(),
         "the drv file is stored"
+    );
+    assert!(
+        case.cached_path(&hash).await.is_none(),
+        "the drv file is no cache object"
     );
     case.upstream_probed(&[&base]).await;
     assert_eq!(case.sb(&base).await.status, BuildStatus::Queued);
@@ -3332,14 +3339,14 @@ async fn a_report_checked_ahead_changes_the_evaluation_only_at_its_save() {
         case.evaluation(e1).await.status,
         EvaluationStatus::EvaluatingDerivation
     );
-    assert!(case.cached_path(&first_hash).await.is_none());
+    assert!(case.stored_drv_text(&first_hash).await.is_none());
 
     let mismatching = checked.pop().unwrap();
     case.scheduler
         .save_checked_report(W1, &key, checked.pop().unwrap())
         .await
         .unwrap();
-    assert!(case.cached_path(&first_hash).await.is_some());
+    assert!(case.stored_drv_text(&first_hash).await.is_some());
     assert_eq!(
         case.evaluation(e1).await.status,
         EvaluationStatus::EvaluatingDerivation
@@ -3354,28 +3361,550 @@ async fn a_report_checked_ahead_changes_the_evaluation_only_at_its_save() {
     case.finish().await;
 }
 
+async fn request_drvs(case: &SchedulerCase, evaluation: EvaluationId, bases: &[&str]) {
+    let project = case.db.project_of(evaluation).await;
+    let mapper = case.ctx.project_mapper(project).await.unwrap();
+    let paths: Vec<String> = bases
+        .iter()
+        .map(|base| format!("/nix/store/{base}"))
+        .collect();
+    gradient_graph::write_drv_on_request(&case.graph, &case.ctx, &mapper, project, &paths)
+        .await
+        .expect("the request is answered");
+}
+
 #[tokio::test]
-async fn an_inline_drv_is_stored_with_a_server_computed_store_path() {
+async fn a_requested_inline_drv_is_written_with_a_server_computed_store_path() {
+    let e1 = EvaluationId::now_v7();
+    let case = SchedulerCase::start(shape().evalq(e1).worker_registration(W1)).await;
+    let key = evaluating_derivations_on(&case, W1, e1).await;
+    let file = drv_file(A, A_OUT);
+    let reported = with_inline_bytes(&file, &file.text);
+    let (base, hash) = base_and_hash(&reported);
+    case.eval_result(&key, vec![reported]).await.unwrap();
+
+    request_drvs(&case, e1, &[&base]).await;
+
+    let stored = case
+        .cached_path(&hash)
+        .await
+        .expect("the requested drv file is stored");
+    assert!(stored.server_computed_store_path);
+    assert!(stored.server_computed_hashes_and_sizes);
+    assert!(
+        case.ctx
+            .storage
+            .nar_storage
+            .exists(&stored.nar_object_storage_key)
+            .await
+            .unwrap()
+    );
+
+    case.finish().await;
+}
+
+async fn replace_stored_drv_text(
+    case: &SchedulerCase,
+    hash: &str,
+    change: impl Fn(Vec<u8>) -> Vec<u8>,
+) {
+    let text = case.stored_drv_text(hash).await;
+    let changed = change(text.expect("the text is stored"));
+    let hex: String = changed.iter().map(|byte| format!("{byte:02x}")).collect();
+    case.db
+        .execute(&format!(
+            "UPDATE derivation_text SET compressed_drv = decode('{hex}', 'hex')"
+        ))
+        .await;
+}
+
+fn cut_off(text: Vec<u8>) -> Vec<u8> {
+    text[..text.len() / 2].to_vec()
+}
+
+async fn fail_build_with_missing_drv(
+    case: &SchedulerCase,
+    worker: &str,
+    base: &str,
+    missing: &str,
+) {
+    case.build_kick_pass().await;
+    let assignment = case
+        .request_job(worker, JobKind::Build)
+        .await
+        .expect("the build is dispatched");
+    let missing = failure(BuildFailureKind::InputsUnavailable)
+        .error("the derivation file is missing")
+        .missing(&[format!("/nix/store/{missing}")]);
+    let key = case.key(base).await;
+    assert_eq!(assignment.job_id(), key);
+    case.fail(worker, &key, assignment.assignment_id(), missing)
+        .await;
+    assert_ne!(case.sb(base).await.status, BuildStatus::Building);
+}
+
+#[tokio::test]
+async fn a_damaged_drv_text_is_replaced_by_the_next_valid_report() {
     let e1 = EvaluationId::now_v7();
     let case = SchedulerCase::start(shape().evalq(e1).worker_registration(W1)).await;
     let key = evaluating_derivations_on(&case, W1, e1).await;
     let file = drv_file(A, A_OUT);
     let reported = with_inline_bytes(&file, &file.text);
     let (_, hash) = base_and_hash(&reported);
+    case.eval_result(&key, vec![reported.clone()])
+        .await
+        .unwrap();
+    let valid = case.stored_drv_text(&hash).await;
+    replace_stored_drv_text(&case, &hash, cut_off).await;
 
     case.eval_result(&key, vec![reported]).await.unwrap();
-    let stored = case
-        .cached_path(&hash)
-        .await
-        .expect("the drv file is stored");
-    assert!(stored.server_computed_store_path);
-    assert!(stored.server_computed_hashes_and_sizes);
 
+    assert_eq!(case.stored_drv_text(&hash).await, valid);
     case.finish().await;
 }
 
 #[tokio::test]
-async fn a_reported_inline_drv_reuses_its_verified_stored_copy() {
+async fn a_build_that_failed_on_a_damaged_drv_text_is_queued_by_the_next_report() {
+    let e1 = EvaluationId::now_v7();
+    let case = SchedulerCase::start(shape().evalq(e1).worker_registration(W1)).await;
+    let key = evaluating_derivations_on(&case, W1, e1).await;
+    let file = drv_file(A, A_OUT);
+    let reported = with_inline_bytes(&file, &file.text);
+    let (base, hash) = base_and_hash(&reported);
+    case.eval_result(&key, vec![reported.clone()])
+        .await
+        .unwrap();
+    case.upstream_probed(&[&base]).await;
+    assert_eq!(case.sb(&base).await.status, BuildStatus::Queued);
+    replace_stored_drv_text(&case, &hash, cut_off).await;
+
+    fail_build_with_missing_drv(&case, W1, &base, &base).await;
+
+    assert!(case.stored_drv_text(&hash).await.is_none());
+    assert!(
+        case.graph
+            .known_derivations(vec![hash.clone()])
+            .await
+            .unwrap()
+            .is_empty(),
+        "the worker sends the text again"
+    );
+    case.check("after the failure").await;
+
+    case.eval_result(&key, vec![reported]).await.unwrap();
+    case.backdate_shared_build(&base, gradient_types::now() - chrono::Duration::seconds(60))
+        .await;
+    case.requeue_transient_retries().await;
+
+    assert!(case.stored_drv_text(&hash).await.is_some());
+    assert_eq!(case.sb(&base).await.status, BuildStatus::Queued);
+    case.check("after the new report").await;
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn a_valid_drv_text_stays_when_a_worker_reports_the_file_missing() {
+    let e1 = EvaluationId::now_v7();
+    let case = SchedulerCase::start(shape().evalq(e1).worker_registration(W1)).await;
+    let key = evaluating_derivations_on(&case, W1, e1).await;
+    let file = drv_file(A, A_OUT);
+    let reported = with_inline_bytes(&file, &file.text);
+    let (base, hash) = base_and_hash(&reported);
+    case.eval_result(&key, vec![reported]).await.unwrap();
+    case.upstream_probed(&[&base]).await;
+
+    fail_build_with_missing_drv(&case, W1, &base, &base).await;
+
+    assert!(case.stored_drv_text(&hash).await.is_some());
+    assert_eq!(
+        case.graph
+            .known_derivations(vec![hash])
+            .await
+            .unwrap()
+            .len(),
+        1,
+        "the derivation stays recorded"
+    );
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn a_lost_old_object_is_replaced_from_a_valid_drv_text_after_a_failed_build() {
+    let e1 = EvaluationId::now_v7();
+    let case = SchedulerCase::start(shape().evalq(e1).worker_registration(W1)).await;
+    let key = evaluating_derivations_on(&case, W1, e1).await;
+    let file = drv_file(A, A_OUT);
+    let reported = with_inline_bytes(&file, &file.text);
+    let (base, hash) = base_and_hash(&reported);
+    case.upload_drv(&key, &file.derivation).await;
+    case.eval_result(&key, vec![reported]).await.unwrap();
+    case.db
+        .execute("UPDATE cached_path SET server_computed_hashes_and_sizes = false")
+        .await;
+    let old = case.cached_path(&hash).await.expect("the old row exists");
+    let nar_storage = &case.ctx.storage.nar_storage;
+    nar_storage
+        .delete(&old.nar_object_storage_key)
+        .await
+        .unwrap();
+    case.upstream_probed(&[&base]).await;
+
+    fail_build_with_missing_drv(&case, W1, &base, &base).await;
+
+    assert!(case.cached_path(&hash).await.is_none(), "the old row goes");
+    assert!(case.stored_drv_text(&hash).await.is_some());
+    case.db
+        .execute("UPDATE derivation_build SET updated_at = updated_at - interval '1 hour'")
+        .await;
+    case.requeue_transient_retries().await;
+    case.build_kick_pass().await;
+    assert!(
+        case.request_job(W1, JobKind::Build).await.is_some(),
+        "the build starts again"
+    );
+    request_drvs(&case, e1, &[&base]).await;
+    let new = case
+        .cached_path(&hash)
+        .await
+        .expect("the file is written again");
+    assert!(
+        nar_storage
+            .exists(&new.nar_object_storage_key)
+            .await
+            .unwrap()
+    );
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn a_damaged_drv_text_is_never_written_for_a_request() {
+    let damaged_texts: [fn(Vec<u8>) -> Vec<u8>; 3] = [
+        cut_off,
+        |mut text| {
+            let middle = text.len() / 2;
+            text[middle] ^= 0xff;
+            text
+        },
+        |_| zstd::bulk::compress(&drv_file(B, B_OUT).text, 3).unwrap(),
+    ];
+    for damage in damaged_texts {
+        let e1 = EvaluationId::now_v7();
+        let case = SchedulerCase::start(shape().evalq(e1).worker_registration(W1)).await;
+        let key = evaluating_derivations_on(&case, W1, e1).await;
+        let file = drv_file(A, A_OUT);
+        let reported = with_inline_bytes(&file, &file.text);
+        let (base, hash) = base_and_hash(&reported);
+        case.eval_result(&key, vec![reported]).await.unwrap();
+        replace_stored_drv_text(&case, &hash, damage).await;
+
+        request_drvs(&case, e1, &[&base]).await;
+
+        assert!(case.cached_path(&hash).await.is_none());
+        case.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn a_reported_drv_text_notes_the_caches_its_project_can_write_to() {
+    for (subscription, writable) in [
+        ("mode = 0, sign_outputs = false", 1),
+        ("mode = 1, sign_outputs = false", 0),
+        ("mode = 2", 1),
+    ] {
+        let e1 = EvaluationId::now_v7();
+        let case = SchedulerCase::start(shape().evalq(e1).worker_registration(W1)).await;
+        case.db
+            .execute(&format!("UPDATE project_cache SET {subscription}"))
+            .await;
+        let key = evaluating_derivations_on(&case, W1, e1).await;
+        let file = drv_file(A, A_OUT);
+        case.eval_result(&key, vec![with_inline_bytes(&file, &file.text)])
+            .await
+            .unwrap();
+
+        assert_eq!(
+            case.count(
+                "SELECT count(*) FROM derivation_text_producer producer \
+                 JOIN project_cache subscription \
+                   ON producer.writable_cache_uuids = ARRAY[subscription.cache]"
+            )
+            .await,
+            writable,
+            "{subscription}"
+        );
+        case.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn a_drv_text_withdrawn_from_a_cache_is_unreadable_for_projects_that_read_only_this_cache() {
+    for withdrawn in [false, true] {
+        let [e1, e2, e3] = std::array::from_fn(|_| EvaluationId::now_v7());
+        let (shared, kept) = (CacheId::now_v7(), CacheId::now_v7());
+        let case = SchedulerCase::start_with(
+            shape()
+                .evalq(e1)
+                .worker_registration(W1)
+                .into_cache(shared)
+                .into_cache(kept)
+                .evalq(e2)
+                .worker_registration(W2)
+                .into_cache(shared)
+                .evalq(e3)
+                .into_cache(kept)
+                .projects_isolated(true),
+            |config| config.trust.isolate_projects = true,
+        )
+        .await;
+        let file = drv_file(A, A_OUT);
+        let reported = with_inline_bytes(&file, &file.text);
+        let (base, hash) = base_and_hash(&reported);
+        let key = evaluating_derivations_on(&case, W1, e1).await;
+        case.eval_result(&key, vec![reported]).await.unwrap();
+
+        let others_remain = if withdrawn {
+            case.graph
+                .demote(gradient_graph::Demotion::CacheClaim {
+                    cache: shared,
+                    hash: hash.clone(),
+                })
+                .await
+                .unwrap()
+                .others_remain
+        } else {
+            true
+        };
+
+        let mut fetchable = Vec::new();
+        for evaluation in [e2, e1, e3] {
+            request_drvs(&case, evaluation, &[&base]).await;
+            fetchable.push(is_fetchable_by_project_of(&case, e2, &hash).await);
+        }
+        assert!(is_fetchable_by_project_of(&case, e1, &hash).await);
+        assert!(is_fetchable_by_project_of(&case, e3, &hash).await);
+
+        let key = evaluating_derivations_on(&case, W2, e2).await;
+        let split_evaluation = case.eval_result(&key, vec![file.derivation.clone()]).await;
+        assert_eq!(
+            (fetchable, split_evaluation.is_ok()),
+            (vec![!withdrawn; 3], !withdrawn),
+            "{split_evaluation:?}"
+        );
+        assert!(others_remain);
+        case.finish().await;
+    }
+}
+
+async fn is_fetchable_by_project_of(
+    case: &SchedulerCase,
+    evaluation: EvaluationId,
+    hash: &str,
+) -> bool {
+    use gradient_db::store_path_content_variant_reader_choice::{
+        StorePathContentVariantReader,
+        get_trusted_content_variant_for_each_store_path_hash_for_project_shared_build_or_binary_cache as trusted_variants,
+    };
+    let reader = StorePathContentVariantReader::Project(case.db.project_of(evaluation).await);
+    trusted_variants(&case.db.connection(), reader, &[hash.to_owned()])
+        .await
+        .unwrap()
+        .contains_key(hash)
+}
+
+#[tokio::test]
+async fn a_failed_build_never_deletes_a_drv_text_its_project_cannot_read() {
+    for damaged in [false, true] {
+        let (e1, e2) = (EvaluationId::now_v7(), EvaluationId::now_v7());
+        let case = SchedulerCase::start_with(
+            shape()
+                .evalq(e1)
+                .worker_registration(W1)
+                .evalq(e2)
+                .worker_registration(W2)
+                .projects_isolated(true),
+            |config| config.trust.isolate_projects = true,
+        )
+        .await;
+        let (foreign, own) = (drv_file(A, A_OUT), drv_file(B, B_OUT));
+        let foreign = with_inline_bytes(&foreign, &foreign.text);
+        let own = with_inline_bytes(&own, &own.text);
+        let ((foreign_base, foreign_hash), (own_base, _)) =
+            (base_and_hash(&foreign), base_and_hash(&own));
+        let key = evaluating_derivations_on(&case, W1, e1).await;
+        case.eval_result(&key, vec![foreign]).await.unwrap();
+        if damaged {
+            replace_stored_drv_text(&case, &foreign_hash, cut_off).await;
+        }
+        let project = case.db.project_of(e2).await;
+        case.connect_for_projects(W2, w_all(), &[project]).await;
+        let key = evaluating_derivations_on(&case, W2, e2).await;
+        case.eval_result(&key, vec![own]).await.unwrap();
+        case.upstream_probed(&[&own_base]).await;
+
+        let missing = if damaged {
+            foreign_base
+        } else {
+            format!("{foreign_hash}-other.drv")
+        };
+        fail_build_with_missing_drv(&case, W2, &own_base, &missing).await;
+
+        assert!(
+            case.stored_drv_text(&foreign_hash).await.is_some(),
+            "damaged: {damaged}"
+        );
+        case.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn a_failed_build_with_a_wrong_drv_name_keeps_the_valid_text_of_its_own_project() {
+    let e1 = EvaluationId::now_v7();
+    let case = SchedulerCase::start(shape().evalq(e1).worker_registration(W1)).await;
+    let key = evaluating_derivations_on(&case, W1, e1).await;
+    let file = drv_file(A, A_OUT);
+    let reported = with_inline_bytes(&file, &file.text);
+    let (base, hash) = base_and_hash(&reported);
+    case.eval_result(&key, vec![reported]).await.unwrap();
+    case.upstream_probed(&[&base]).await;
+
+    fail_build_with_missing_drv(&case, W1, &base, &format!("{hash}-other.drv")).await;
+
+    assert!(case.stored_drv_text(&hash).await.is_some());
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn drv_texts_of_a_worker_without_credentials_are_refused() {
+    let e1 = EvaluationId::now_v7();
+    let case = SchedulerCase::start(shape().evalq(e1).worker_registration(W1)).await;
+    let key = evaluating_derivations_on(&case, W1, e1).await;
+    case.db
+        .execute("UPDATE worker_registration SET active = false")
+        .await;
+    let file = drv_file(A, A_OUT);
+    let reported = with_inline_bytes(&file, &file.text);
+    let (_, hash) = base_and_hash(&reported);
+
+    assert!(case.eval_result(&key, vec![reported]).await.is_err());
+
+    assert!(case.stored_drv_text(&hash).await.is_none());
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn drv_texts_of_a_deleted_worker_stay_readable_through_their_caches() {
+    let e1 = EvaluationId::now_v7();
+    let case = SchedulerCase::start_with(
+        shape()
+            .evalq(e1)
+            .worker_registration(W1)
+            .worker_registration(W2)
+            .projects_isolated(true),
+        |config| config.trust.isolate_projects = true,
+    )
+    .await;
+    let (a, b) = (drv_file(A, A_OUT), drv_file(B, B_OUT));
+    let (a, b) = (
+        with_inline_bytes(&a, &a.text),
+        with_inline_bytes(&b, &b.text),
+    );
+    let ((a_base, a_hash), (b_base, b_hash)) = (base_and_hash(&a), base_and_hash(&b));
+    let key = evaluating_derivations_on(&case, W1, e1).await;
+    case.eval_result(&key, vec![a, b]).await.unwrap();
+    case.db
+        .execute(&format!(
+            "UPDATE derivation_text_producer SET worker_registration = \
+               (SELECT id FROM worker_registration WHERE worker_id = '{W2}') \
+             WHERE derivation = (SELECT id FROM derivation WHERE hash = '{b_hash}'); \
+             DELETE FROM worker_registration WHERE worker_id = '{W1}'"
+        ))
+        .await;
+
+    request_drvs(&case, e1, &[&a_base, &b_base]).await;
+
+    for hash in [&a_hash, &b_hash] {
+        assert!(is_fetchable_by_project_of(&case, e1, hash).await, "{hash}");
+    }
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn a_repeated_report_adds_a_new_cache_and_keeps_the_earlier_one() {
+    let e1 = EvaluationId::now_v7();
+    let (first, second) = (CacheId::now_v7(), CacheId::now_v7());
+    let case = SchedulerCase::start(
+        shape()
+            .evalq(e1)
+            .worker_registration(W1)
+            .into_cache(first)
+            .into_cache(second),
+    )
+    .await;
+    let key = evaluating_derivations_on(&case, W1, e1).await;
+    let file = drv_file(A, A_OUT);
+    let reported = with_inline_bytes(&file, &file.text);
+    for writable in [first, second] {
+        case.db
+            .execute(&format!(
+                "UPDATE project_cache SET sign_outputs = false, \
+                 mode = CASE WHEN cache = '{writable}' THEN 0 ELSE 1 END"
+            ))
+            .await;
+        case.eval_result(&key, vec![reported.clone()])
+            .await
+            .unwrap();
+    }
+
+    assert_eq!(
+        case.count(&format!(
+            "SELECT count(*) FROM derivation_text_producer \
+             WHERE writable_cache_uuids @> ARRAY['{first}', '{second}']::uuid[] \
+               AND cardinality(writable_cache_uuids) = 2"
+        ))
+        .await,
+        1
+    );
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn a_valid_old_object_is_used_when_the_drv_text_is_damaged() {
+    let e1 = EvaluationId::now_v7();
+    let case = SchedulerCase::start(shape().evalq(e1).worker_registration(W1)).await;
+    let key = evaluating_derivations_on(&case, W1, e1).await;
+    let file = drv_file(A, A_OUT);
+    let (_, hash) = base_and_hash(&file.derivation);
+    case.upload_drv(&key, &file.derivation).await;
+    case.eval_result(&key, vec![with_inline_bytes(&file, &file.text)])
+        .await
+        .unwrap();
+    replace_stored_drv_text(&case, &hash, cut_off).await;
+
+    let project = case.db.project_of(e1).await;
+    let mapper = case.ctx.project_mapper(project).await.unwrap();
+    let (db, paths) = (case.db.connection(), [file.derivation.drv_path.clone()]);
+    let files = TrustedDerivationFiles::lookup_trusted_copies(
+        &db,
+        &case.ctx.storage.nar_storage,
+        &mapper,
+        project,
+        &paths,
+    )
+    .await
+    .unwrap();
+    let record = files.read_verified_derivation(&paths[0]).await.unwrap();
+    let bytes = files
+        .read_verified_derivation_bytes(&paths[0], &VerifiedDerivationCache::default())
+        .await
+        .unwrap();
+
+    assert_eq!(record.unwrap().verified_derivation_file_bytes(), file.text);
+    assert_eq!(bytes.unwrap().as_ref(), file.text);
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn a_drv_reported_by_a_second_project_keeps_its_text_and_adds_the_reporter() {
     let (e1, e2) = (EvaluationId::now_v7(), EvaluationId::now_v7());
     let case = SchedulerCase::start(
         shape()
@@ -3392,21 +3921,46 @@ async fn a_reported_inline_drv_reuses_its_verified_stored_copy() {
     case.eval_result(&key, vec![reported.clone()])
         .await
         .unwrap();
-    let first = case
-        .cached_path(&hash)
-        .await
-        .expect("the drv file is stored");
+    let first = case.stored_drv_text(&hash).await;
+    assert!(first.is_some());
 
     let key = evaluating_derivations_on(&case, W2, e2).await;
     case.eval_result(&key, vec![reported]).await.unwrap();
-    let variants = case
-        .db
-        .rows::<gradient_entity::cached_path::Entity>()
+
+    assert_eq!(case.stored_drv_text(&hash).await, first);
+    assert_eq!(
+        case.count("SELECT count(DISTINCT worker_registration) FROM derivation_text_producer")
+            .await,
+        2
+    );
+
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn an_acknowledged_drv_text_is_committed_synchronously() {
+    let e1 = EvaluationId::now_v7();
+    let case = SchedulerCase::start(shape().evalq(e1).worker_registration(W1)).await;
+    case.db
+        .execute(
+            "CREATE TABLE commit_setting (value text); \
+             CREATE FUNCTION note_commit_setting() RETURNS trigger LANGUAGE plpgsql AS $$ \
+             BEGIN INSERT INTO commit_setting VALUES (current_setting('synchronous_commit')); RETURN NULL; END $$; \
+             CREATE CONSTRAINT TRIGGER note_commit_setting AFTER INSERT ON derivation_text \
+             DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION note_commit_setting();",
+        )
+        .await;
+    let key = evaluating_derivations_on(&case, W1, e1).await;
+    let file = drv_file(A, A_OUT);
+    case.eval_result(&key, vec![with_inline_bytes(&file, &file.text)])
         .await
-        .into_iter()
-        .filter(|cached_path| cached_path.hash == hash)
-        .collect::<Vec<_>>();
-    assert_eq!(variants, vec![first]);
+        .unwrap();
+
+    assert_eq!(
+        case.count("SELECT count(*) FROM commit_setting WHERE value = 'on'")
+            .await,
+        1
+    );
 
     case.finish().await;
 }
@@ -3424,30 +3978,37 @@ async fn inline_drv_bytes_that_do_not_hash_to_the_path_fail_the_batch() {
         error.to_string().contains("does not match its path"),
         "{error:#}"
     );
-    assert!(case.cached_path(&hash).await.is_none());
+    assert!(case.stored_drv_text(&hash).await.is_none());
 
     case.finish().await;
 }
 
 #[tokio::test]
-async fn a_storage_write_failure_asks_to_run_the_evaluation_again() {
+async fn inline_drv_batch_recorded_when_nar_storage_refuses_writes() {
     let e1 = EvaluationId::now_v7();
     let case = SchedulerCase::start(shape().evalq(e1).worker_registration(W1)).await;
     let key = evaluating_derivations_on(&case, W1, e1).await;
     let file = drv_file(A, A_OUT);
+    let reported = with_inline_bytes(&file, &file.text);
+    let (base, hash) = base_and_hash(&reported);
     let storage = case.ctx.storage.nar_storage.local_base().unwrap();
-    std::fs::write(storage.join("nars"), b"").unwrap();
+    let blocked = storage.join("nars");
+    std::fs::write(&blocked, b"").unwrap();
 
-    let error = case
-        .eval_result(&key, vec![with_inline_bytes(&file, &file.text)])
+    case.eval_result(&key, vec![reported]).await.unwrap();
+    assert!(case.stored_drv_text(&hash).await.is_some());
+
+    let project = case.db.project_of(e1).await;
+    let mapper = case.ctx.project_mapper(project).await.unwrap();
+    let requested = [format!("/nix/store/{base}")];
+    gradient_graph::write_drv_on_request(&case.graph, &case.ctx, &mapper, project, &requested)
         .await
-        .unwrap_err()
-        .to_string();
-    assert!(
-        error.contains("can't write the derivation files"),
-        "{error}"
-    );
-    assert!(error.ends_with("Run the evaluation again."), "{error}");
+        .unwrap_err();
+    assert!(case.cached_path(&hash).await.is_none());
+
+    std::fs::remove_file(&blocked).unwrap();
+    request_drvs(&case, e1, &[&base]).await;
+    assert!(case.cached_path(&hash).await.is_some());
 
     case.finish().await;
 }
@@ -3462,8 +4023,10 @@ async fn a_batch_with_one_mismatching_inline_drv_stores_no_drv_file() {
         with_inline_bytes(&valid, &valid.text),
         with_inline_bytes(&mismatching, &valid.text),
     ];
+    let (_, valid_hash) = base_and_hash(&batch[0]);
 
     case.eval_result(&key, batch).await.unwrap_err();
+    assert!(case.stored_drv_text(&valid_hash).await.is_none());
     let stored_nars = case
         .ctx
         .storage
@@ -3507,7 +4070,7 @@ async fn isolated_project_may_not_name_an_unreported_input_derivation_of_another
                 .await
                 .unwrap();
             let (_, leaf_hash) = base_and_hash(&leaf.derivation);
-            let readable = highest_ranked_trusted_content_variant_by_store_path_hash_for_project(
+            let readable = gradient_db::derivation_texts::readable_derivations(
                 &case.db.connection(),
                 case.db.project_of(e2).await,
                 std::slice::from_ref(&leaf_hash),
@@ -3562,7 +4125,6 @@ async fn an_oversized_drv_without_drv_bytes_still_needs_the_uploaded_file() {
 #[tokio::test]
 async fn an_inline_drv_batch_is_recorded_when_project_store_paths_are_mapped() {
     use gradient_entity::RotatedHashMapping;
-    use std::sync::Arc;
 
     let e1 = EvaluationId::now_v7();
     let case = SchedulerCase::start_with_store_path_mapping(
@@ -3603,7 +4165,7 @@ async fn an_inline_drv_batch_is_recorded_when_project_store_paths_are_mapped() {
     let mapped_leaf = map_reported(&leaf);
     let mapped_parent = map_reported(&parent);
     let (leaf_base, leaf_hash) = base_and_hash(&mapped_leaf);
-    let (_, parent_hash) = base_and_hash(&mapped_parent);
+    let (parent_base, parent_hash) = base_and_hash(&mapped_parent);
     assert_ne!(
         leaf.derivation.drv_path, mapped_leaf.drv_path,
         "rotated mapping changes the stored path hash"
@@ -3613,6 +4175,7 @@ async fn an_inline_drv_batch_is_recorded_when_project_store_paths_are_mapped() {
         .await
         .unwrap();
 
+    request_drvs(&case, e1, &[&leaf_base, &parent_base]).await;
     let stored_leaf = case
         .cached_path(&leaf_hash)
         .await

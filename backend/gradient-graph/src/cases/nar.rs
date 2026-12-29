@@ -37,7 +37,6 @@ use super::{
     with_output, with_verified_content_from_nar_bytes,
 };
 use crate::messages::{NarCommit, NarCommitContent, QueuedBuildOutput, StoredContentProducer};
-use crate::test_ctx::Batch;
 use gradient_util::telemetry::metric::GRAPH_TRANSACTION_MS;
 
 fn chain_with_b_building(evaluation: EvaluationId) -> Shape {
@@ -1646,9 +1645,6 @@ async fn record_inline_drv_while_build_waits() -> (Case, Vec<(&'static str, &'st
         "after 0: sb(B) waits for drv(A)"
     );
 
-    let mut drv_of_a = drv_nar(A);
-    drv_of_a.producer = case.make_worker_producer_for_evaluation_project(e1).await;
-    crate::testing::write_commit_compressed_object_to_object_storage(&case.ctx, &drv_of_a).await;
     let batch_of_a = case
         .tasked(
             e1,
@@ -1656,10 +1652,7 @@ async fn record_inline_drv_while_build_waits() -> (Case, Vec<(&'static str, &'st
         )
         .await;
     let metrics = case
-        .record_writer_metrics(case.walk(Batch {
-            inline_drv_nar_commits: vec![drv_of_a],
-            ..batch_of_a
-        }))
+        .record_writer_metrics(case.walk(case.with_derivation_texts(e1, batch_of_a).await))
         .await;
     (case, metrics)
 }

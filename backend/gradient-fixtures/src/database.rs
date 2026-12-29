@@ -8,7 +8,8 @@ use std::time::Duration;
 
 use gradient_entity::evaluation_message::{self, MessageLevel};
 use gradient_entity::ids::{
-    DerivationId, EvaluationId, ProjectId, TaskId, WorkerConnectionId, WorkerRegistrationId,
+    CacheId, DerivationId, EvaluationId, ProjectId, TaskId, WorkerConnectionId,
+    WorkerRegistrationId,
 };
 use gradient_entity::{
     build_attempt, build_job, cached_path, cached_path_signature, derivation, derivation_build,
@@ -103,6 +104,35 @@ impl TestDatabase {
 
     pub async fn execute(&self, sql: &str) {
         run(&self.connection, sql).await;
+    }
+
+    pub async fn replace_nar_with_derivation_text(
+        &self,
+        hash: &str,
+        compressed_drv: &[u8],
+        writable_caches: &[CacheId],
+    ) {
+        let hex: String = compressed_drv
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        let caches: Vec<String> = writable_caches.iter().map(ToString::to_string).collect();
+        let caches = caches.join(",");
+        self.execute(&format!(
+            "INSERT INTO derivation (id, hash, name, architecture, inputs_recorded, created_at) \
+             SELECT uuidv7(), hash, regexp_replace(package, '[.]drv$', ''), '', true, now() \
+             FROM cached_path WHERE hash = '{hash}' ON CONFLICT DO NOTHING; \
+             INSERT INTO derivation_text \
+             SELECT id, decode('{hex}', 'hex') FROM derivation WHERE hash = '{hash}'; \
+             INSERT INTO derivation_text_producer \
+                 (derivation, worker_registration, writable_cache_uuids) \
+             SELECT d.id, p.worker_registration, '{{{caches}}}' \
+             FROM derivation d JOIN cached_path c ON c.hash = d.hash \
+             JOIN store_path_content_producer p ON p.cached_path = c.id \
+             WHERE d.hash = '{hash}'; \
+             DELETE FROM cached_path WHERE hash = '{hash}'"
+        ))
+        .await;
     }
 
     pub async fn ensure_open_worker_connection_id(&self, worker: &str) -> WorkerConnectionId {

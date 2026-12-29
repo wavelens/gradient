@@ -14,10 +14,10 @@ use gradient_entity::ids::{
     CacheUpstreamId, ClusterJobId, DispatchedJobId, EvaluationId, TaskTriggerId,
 };
 use gradient_entity::{
-    build_attempt, build_job, cached_path, cluster_attempt, cluster_job, derivation_build,
-    derivation_metric, derivation_output, dispatched_job, dispatched_job_phase, eval_cache_store,
-    evaluation, evaluation_input_update, evaluation_message, evaluation_metric, pending_delivery,
-    task_trigger, upstream_metric, worker_connection, worker_sample,
+    build_attempt, build_job, cached_path, cluster_attempt, cluster_job, derivation,
+    derivation_build, derivation_metric, derivation_output, dispatched_job, dispatched_job_phase,
+    eval_cache_store, evaluation, evaluation_input_update, evaluation_message, evaluation_metric,
+    pending_delivery, task_trigger, upstream_metric, worker_connection, worker_sample,
 };
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder};
 
@@ -121,6 +121,18 @@ impl SchedulerCase {
 
     pub async fn cached_path(&self, hash: &str) -> Option<cached_path::Model> {
         self.db.cached_path(hash).await
+    }
+
+    pub async fn stored_drv_text(&self, hash: &str) -> Option<Vec<u8>> {
+        let db = self.db.connection();
+        let derivation = derivation::Entity::find()
+            .filter(derivation::Column::Hash.eq(hash))
+            .one(&db)
+            .await
+            .expect("the derivation reads")?;
+        gradient_db::derivation_texts::read_compressed_derivation_text(&db, derivation.id)
+            .await
+            .expect("the derivation text reads")
     }
 
     pub async fn assignments(&self, key: &str) -> Vec<dispatched_job::Model> {

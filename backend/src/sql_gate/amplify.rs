@@ -159,6 +159,16 @@ const TARGETS: &[Target] = &[
         rewrite: &[("derivation", Rewrite::Remap), ("hash", Rewrite::Rehash)],
     },
     Target {
+        table: "derivation_text",
+        scale: Scale::With("derivation"),
+        rewrite: &[("derivation", Rewrite::Remap)],
+    },
+    Target {
+        table: "derivation_text_producer",
+        scale: Scale::With("derivation"),
+        rewrite: &[("derivation", Rewrite::Remap)],
+    },
+    Target {
         table: "debug_info",
         scale: Scale::With("derivation"),
         rewrite: &[("id", Rewrite::Remap), ("cached_path", Rewrite::Remap)],

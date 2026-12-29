@@ -362,7 +362,7 @@ pub(super) async fn delete_nar_from_cache(
     graph: &Arc<Graph>,
     cache_id: CacheId,
     hash: &str,
-) -> WebResult<(MCachedPath, DeleteOutcome)> {
+) -> WebResult<(String, DeleteOutcome)> {
     let report = graph
         .demote(Demotion::CacheClaim {
             cache: cache_id,
@@ -370,13 +370,15 @@ pub(super) async fn delete_nar_from_cache(
         })
         .await
         .context("demote the cache claim")?;
-    let cached_path = report.cached_path.or_not_found(Resource::Nar)?;
-    nar_storage
-        .hot()
-        .invalidate(&cached_path.nar_object_storage_key);
+    let store_path = report.store_path.or_not_found(Resource::Nar)?;
+    if let Some(cached_path) = report.cached_path {
+        nar_storage
+            .hot()
+            .invalidate(&cached_path.nar_object_storage_key);
+    }
 
     Ok((
-        cached_path,
+        store_path,
         DeleteOutcome {
             ref_counted_others: report.others_remain,
         },

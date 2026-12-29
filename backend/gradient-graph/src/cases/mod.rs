@@ -557,6 +557,26 @@ impl Case {
         }
     }
 
+    pub async fn with_derivation_texts(&self, evaluation: EvaluationId, mut batch: Batch) -> Batch {
+        let project = self.db.project_of(evaluation).await;
+        let worker_registrations = self
+            .db
+            .worker_registration_ids_for_project_or_insert_inactive(project)
+            .await;
+        for entry in &mut batch.derivations {
+            entry.derivation_to_insert = Some(crate::messages::ReportedDerivation {
+                compressed_drv: b"compressed derivation file".to_vec(),
+                project,
+                credentials:
+                    gradient_db::store_path_content_variant_trust::ProvenWorkerCredentialIds {
+                        worker_registrations: worker_registrations.clone(),
+                        team_worker: None,
+                    },
+            });
+        }
+        batch
+    }
+
     pub async fn walk_in(scoped: &DbContext, batch: &Batch) -> anyhow::Result<BatchReport> {
         apply_in(scoped, batch).await
     }

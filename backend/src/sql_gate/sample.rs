@@ -93,6 +93,7 @@ pub fn draw_sql(param: &Param) -> Option<&'static str> {
         | Param::Texts(..)
         | Param::Ints(..)
         | Param::Bools(..)
+        | Param::Blobs(_)
         | Param::Positions(_)
         | Param::Now => return None,
     })
@@ -144,6 +145,7 @@ fn shape(param: &Param) -> Option<Shape> {
         | Param::Texts(..)
         | Param::Ints(..)
         | Param::Bools(..)
+        | Param::Blobs(_)
         | Param::Positions(_)
         | Param::Now => return None,
     })
@@ -228,6 +230,7 @@ fn literal(param: &Param) -> Option<Value> {
         Param::Texts(text, width) => Value::from(vec![(*text).to_string(); *width]),
         Param::Ints(n, width) => Value::from(vec![*n; *width]),
         Param::Bools(b, width) => Value::from(vec![*b; *width]),
+        Param::Blobs(width) => Value::from(vec![vec![0_u8; 1024]; *width]),
         Param::Positions(width) => Value::from((0..*width as i64).collect::<Vec<i64>>()),
         Param::Now => Value::from(sea_orm::prelude::DateTimeUtc::from(
             std::time::SystemTime::now(),

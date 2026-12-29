@@ -61,3 +61,4 @@ proptest    = { workspace = true }
 rand        = { workspace = true }
 tokio       = { workspace = true, features = ["macros", "net", "sync", "time", "rt-multi-thread", "test-util"] }
 wiremock    = { workspace = true }
+zstd        = { workspace = true }

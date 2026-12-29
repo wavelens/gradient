@@ -21,6 +21,7 @@ use gradient_entity::ids::{
 use gradient_entity::{cluster_job, cluster_member, eval_shard, eval_split, eval_task_cost};
 use gradient_fixtures::shape::shape;
 use gradient_pool::session_port::SessionSignal;
+use gradient_test_support::derivation_file_from_reported_facts::DerivationFileFromReportedFacts;
 use gradient_util::shutdown::Shutdown;
 use gradient_wire::types::{
     BuildFailureKind, ClusterPeer, DiscoveredDerivation, EvalAttrCost, EvalShardOutcome,
@@ -29,6 +30,7 @@ use gradient_wire::types::{
 };
 use sea_orm::{ConnectionTrait, TransactionTrait};
 
+use super::eval_queue::{drv_file, with_inline_bytes};
 use super::{
     A, A_OUT, B, B_OUT, CaseShapes, ClusterAssignment, D, D_OUT, SchedulerCase, ago, attr_of, drv,
     eval_key, failure, output_nar, w_all, w_eval, w_network_eval, with_attr, with_output,
@@ -1742,6 +1744,95 @@ async fn a_refused_result_of_any_split_member_fails_the_evaluation_after_a_faile
 }
 
 #[tokio::test]
+async fn two_workers_same_derivation_keeps_one_text_with_both_senders() {
+    let (c, e1, _) = cluster_ids();
+    let shape = split_of_three(c, e1)
+        .worker_registration(W1)
+        .worker_registration(W2)
+        .projects_isolated(true);
+    let case =
+        SchedulerCase::start_with(shape, |config| config.trust.isolate_projects = true).await;
+    let seated = two_workers_accept_member_jobs(&case).await;
+    move_to_evaluating_derivation(&case, &seated).await;
+    let file = drv_file(A, A_OUT);
+
+    let reports = seated.iter().map(|(worker, key, _)| {
+        let reported = vec![with_inline_bytes(&file, &file.text)];
+        case.scheduler
+            .handle_eval_result(worker, key, reported, Vec::new(), Vec::new())
+    });
+    for reported in futures::future::join_all(reports).await {
+        reported.expect("the result is saved");
+    }
+
+    assert_ne!(case.evaluation(e1).await.status, EvaluationStatus::Failed);
+    assert_eq!(derivation_text_and_producer_count(&case).await, (1, 2));
+    case.signals(W1);
+    case.signals(W2);
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn split_evaluation_fails_when_a_worker_has_no_active_registration() {
+    for refused in [0, 1] {
+        let (c, e1, _) = cluster_ids();
+        let case = SchedulerCase::start(
+            split_of_three(c, e1)
+                .worker_registration(W1)
+                .worker_registration(W2),
+        )
+        .await;
+        let seated = two_workers_accept_member_jobs(&case).await;
+        move_to_evaluating_derivation(&case, &seated).await;
+        case.signals(W1);
+        case.signals(W2);
+        let (kept, late) = (drv_file(A, A_OUT), drv_file(B, B_OUT));
+        let report = |(worker, key, _): &AcceptedJob, file: &DerivationFileFromReportedFacts| {
+            let (worker, key) = (worker.to_owned(), key.clone());
+            let reported = vec![with_inline_bytes(file, &file.text)];
+            let scheduler = &case.scheduler;
+            async move {
+                scheduler
+                    .handle_eval_result(worker, &key, reported, Vec::new(), Vec::new())
+                    .await
+                    .expect("the result is handled");
+            }
+        };
+        report(&seated[1 - refused], &kept).await;
+        case.db
+            .execute(&format!(
+                "UPDATE worker_registration SET active = false WHERE worker_id = '{}'",
+                seated[refused].0
+            ))
+            .await;
+
+        report(&seated[refused], &late).await;
+
+        assert_eq!(case.evaluation(e1).await.status, EvaluationStatus::Failed);
+        for (worker, key, _) in &seated {
+            let signals = case.signals(worker);
+            assert!(
+                matches!(&signals[..], [SessionSignal::Abort { job_id, .. }] if job_id == key),
+                "{signals:?}"
+            );
+        }
+        for member in &seated {
+            report(member, &late).await;
+        }
+        assert_eq!(derivation_text_and_producer_count(&case).await, (1, 1));
+        for (worker, key, assignment) in &seated {
+            let aborted = failure(BuildFailureKind::Aborted);
+            case.fail(worker, key, *assignment, aborted).await;
+        }
+        assert_eq!(case.cluster(c).await.status, ClusterJobStatus::Aborted);
+        case.assign_queued_evals().await;
+        assert!(!case.pending(&eval_key(e1)).await);
+        assert_eq!(case.evaluation(e1).await.status, EvaluationStatus::Failed);
+        case.finish().await;
+    }
+}
+
+#[tokio::test]
 async fn split_without_retries_left_is_evaluated_once_more_on_one_worker() {
     let (c, e1, _) = cluster_ids();
     let case = SchedulerCase::start(split_of_three(c, e1)).await;
@@ -2540,6 +2631,23 @@ async fn report_refused_without_status_write(case: &SchedulerCase, (worker, job,
     case.db
         .execute("ALTER TABLE evaluation DROP CONSTRAINT refuse_failed")
         .await;
+}
+
+async fn move_to_evaluating_derivation(case: &SchedulerCase, seated: &[AcceptedJob]) {
+    let (worker, primary, _) = seated
+        .iter()
+        .find(|(_, key, _)| key.matches(':').count() == 1)
+        .expect("a worker holds the first job");
+    case.advance_evaluation(worker, primary, EvaluationStatus::EvaluatingDerivation)
+        .await;
+}
+
+async fn derivation_text_and_producer_count(case: &SchedulerCase) -> (i64, i64) {
+    (
+        case.count("SELECT count(*) FROM derivation_text").await,
+        case.count("SELECT count(*) FROM derivation_text_producer")
+            .await,
+    )
 }
 
 async fn taken_shard_attempts(case: &SchedulerCase) -> Vec<i16> {

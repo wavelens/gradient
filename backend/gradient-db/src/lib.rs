@@ -34,6 +34,7 @@ pub mod deliveries;
 pub mod derivation_builds;
 pub mod derivation_dependencies;
 pub mod derivation_outputs;
+pub mod derivation_texts;
 pub mod derivations;
 pub mod entry_points;
 pub mod error;

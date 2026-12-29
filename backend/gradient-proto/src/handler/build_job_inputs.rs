@@ -8,6 +8,7 @@ use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
 use futures::StreamExt as _;
+use gradient_db::WorkerDb;
 use gradient_db::scheduling::build_input_closure::ClosureQueryRow;
 use gradient_entity::store_path::STORE_DIR;
 use gradient_graph::read_derivation_from_trusted_nar::{
@@ -91,7 +92,7 @@ async fn trusted_derivation_files_by_project<'a>(
     handles: &'a SessionHandles,
     mappers: &'a HashMap<ProjectId, StorePathMapper>,
     jobs: &[BuildJobToFill<'_>],
-) -> anyhow::Result<HashMap<ProjectId, TrustedDerivationFiles<'a>>> {
+) -> anyhow::Result<HashMap<ProjectId, TrustedDerivationFiles<'a, WorkerDb>>> {
     let mut files = HashMap::new();
     for (project, mapper) in mappers {
         let drv_paths: HashSet<String> = jobs
@@ -131,7 +132,7 @@ fn cache_requests(jobs: &[BuildJobToFill<'_>]) -> Vec<SharedBuildRequest> {
 
 async fn fill_build_job(
     job: BuildJobToFill<'_>,
-    files: &TrustedDerivationFiles<'_>,
+    files: &TrustedDerivationFiles<'_, WorkerDb>,
     mapper: &StorePathMapper,
     cache: &VerifiedDerivationCache,
     cached: Vec<CachedPath>,
@@ -169,7 +170,7 @@ async fn fill_build_job(
 }
 
 async fn input_drv_files(
-    files: &TrustedDerivationFiles<'_>,
+    files: &TrustedDerivationFiles<'_, WorkerDb>,
     cache: &VerifiedDerivationCache,
     rows: &[ClosureQueryRow],
     budget: &mut MessageBytesRemaining,
@@ -240,10 +241,12 @@ mod tests {
     use gradient_db::scheduling::dependency_graph_load::load_in_flight_evaluations;
     use gradient_entity::derivation_build::BuildStatus;
     use gradient_entity::evaluation::EvaluationStatus;
+    use gradient_entity::project_cache::CacheSubscriptionMode;
+    use gradient_fixtures::rows::project_cache_link;
     use gradient_fixtures::shape::shape;
     use gradient_test_support::derivation_file_from_reported_facts::DerivationFileFromReportedFacts;
     use gradient_test_support::state::TestState;
-    use gradient_types::ids::{CacheId, DerivationId, EvaluationId};
+    use gradient_types::ids::{CacheId, DerivationId, EvaluationId, ProjectCacheId};
     use gradient_wire::types::{
         BuildJob, BuildRequirement, BuildSpec, DerivationOutput, DiscoveredDerivation,
     };
@@ -522,6 +525,61 @@ mod tests {
         assert_eq!(untrusted[0].build.drv_bytes, None);
         assert!(untrusted[0].build.missing_drv_files.is_empty());
         fixture.db.finish().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_build_job_gets_no_drv_text_withdrawn_from_the_only_cache_its_project_reads() {
+        for withdrawn in [false, true] {
+            let fixture = make_build_job_inputs(1).await;
+            let connection = fixture.db.connection();
+            let cache = fixture
+                .db
+                .rows::<gradient_entity::project_cache::Entity>()
+                .await[0]
+                .cache;
+            gradient_db::rows::insert::<gradient_entity::project_cache::Entity, _>(
+                &connection,
+                project_cache_link(
+                    ProjectCacheId::now_v7(),
+                    fixture.untrusted_project_id,
+                    cache,
+                    CacheSubscriptionMode::ReadOnly,
+                ),
+            )
+            .await
+            .unwrap();
+            let graph = gradient_graph::Graph::new();
+            let state = TestState::new()
+                .worker_db(connection.clone())
+                .web_db(connection)
+                .build();
+            graph.spawn(state.db(), None, None).await.unwrap();
+            for file in [&fixture.builds[0].a, &fixture.builds[0].b] {
+                let hash = hash_part_from_store_path(&file.derivation.drv_path);
+                let text = zstd::encode_all(file.text.as_slice(), 0).unwrap();
+                fixture
+                    .db
+                    .replace_nar_with_derivation_text(&hash, &text, &[cache])
+                    .await;
+                if withdrawn {
+                    graph
+                        .demote(gradient_graph::Demotion::CacheClaim { cache, hash })
+                        .await
+                        .unwrap();
+                }
+            }
+
+            let reporter = fixture.create_filled_build_jobs(fixture.project).await;
+            let reader = fixture
+                .create_filled_build_jobs(fixture.untrusted_project_id)
+                .await;
+
+            assert!(reporter[0].build.drv_bytes.is_some());
+            assert_eq!(reporter[0].build.missing_drv_files.len(), 1);
+            assert_eq!(reader[0].build.drv_bytes.is_some(), !withdrawn);
+            assert_eq!(reader[0].build.missing_drv_files.is_empty(), withdrawn);
+            fixture.db.finish().await;
+        }
     }
 
     fn drv_lookup_hash_counts_on(

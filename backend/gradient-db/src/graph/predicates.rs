@@ -9,8 +9,16 @@ use gradient_entity::evaluation::EvaluationStatus;
 
 pub fn drv_present_predicate(alias: &str) -> String {
     format!(
-        "EXISTS (SELECT 1 FROM derivation d JOIN cached_path cp ON cp.hash = d.hash \
-         WHERE d.id = {alias}.derivation)"
+        "({text_exists} OR EXISTS (SELECT 1 FROM derivation d JOIN cached_path cp ON cp.hash = d.hash \
+         WHERE d.id = {alias}.derivation))",
+        text_exists = derivation_text_exists_predicate(alias),
+    )
+}
+
+fn derivation_text_exists_predicate(alias: &str) -> String {
+    format!(
+        "EXISTS (SELECT 1 FROM derivation_text stored_text \
+         WHERE stored_text.derivation = {alias}.derivation)"
     )
 }
 
@@ -19,7 +27,10 @@ pub fn inputs_cached_predicate(alias: &str) -> String {
         "NOT EXISTS (SELECT 1 FROM derivation_input_source input_source \
          WHERE input_source.derivation = {alias}.derivation \
            AND NOT EXISTS (SELECT 1 FROM cached_path stored_source \
-                           WHERE stored_source.hash = input_source.hash))"
+                           WHERE stored_source.hash = input_source.hash) \
+           AND NOT EXISTS (SELECT 1 FROM derivation source_drv \
+                           JOIN derivation_text source_text ON source_text.derivation = source_drv.id \
+                           WHERE source_drv.hash = input_source.hash))"
     )
 }
 

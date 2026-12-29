@@ -692,13 +692,43 @@ async fn query(
         .map(|(h, _)| (*h).to_owned())
         .collect();
 
+    let mapper = match job.mapper {
+        Some(mapper) => Some(mapper),
+        None => project_mapper(&handles.db, project_id).await,
+    };
     let unapproved_fork_evaluation = job.content_variant_reader.is_unapproved_fork_evaluation();
-    let trusted = gradient_db::store_path_content_variant_reader_choice::get_trusted_content_variant_for_each_store_path_hash_for_project_shared_build_or_binary_cache(
-        &handles.cache_db,
-        job.content_variant_reader,
-        &hashes,
-    )
-    .await?;
+    let find_trusted = || {
+        gradient_db::store_path_content_variant_reader_choice::get_trusted_content_variant_for_each_store_path_hash_for_project_shared_build_or_binary_cache(
+            &handles.cache_db,
+            job.content_variant_reader.clone(),
+            &hashes,
+        )
+    };
+    let mut trusted = find_trusted().await?;
+    let missing_drv_paths: Vec<String> = parsed
+        .iter()
+        .filter(|(stored, _)| stored.is_derivation() && !trusted.contains_key(stored.hash()))
+        .map(|(stored, _)| stored.full())
+        .collect();
+    if !matches!(mode, QueryMode::Push)
+        && !missing_drv_paths.is_empty()
+        && let Some(mapper) = &mapper
+    {
+        if let Err(error) = gradient_graph::write_drv_on_request(
+            &handles.graph,
+            &handles.db,
+            mapper,
+            project_id,
+            &missing_drv_paths,
+        )
+        .await
+        {
+            warn!(
+                "The server can't write the requested derivation files of project {project_id} as cache objects. {error:#}"
+            );
+        }
+        trusted = find_trusted().await?;
+    }
 
     if matches!(mode, QueryMode::Push) && !unapproved_fork_evaluation {
         handles
@@ -768,10 +798,6 @@ async fn query(
         &handles.worker_job_policy,
     );
     let allowed = AllowedUpstreams(&allowed_jobs);
-    let mapper = match job.mapper {
-        Some(mapper) => Some(mapper),
-        None => project_mapper(&handles.db, project_id).await,
-    };
     if !may_consult_upstream_caches(mode, external) {
         if matches!(mode, QueryMode::Pull | QueryMode::Push)
             && let Some(mapper) = mapper

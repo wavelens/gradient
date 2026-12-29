@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+use crate::derivation_texts::derivation_text_is_readable_by_project_sql;
 use crate::store_path_content_variant_trust::{
     active_public_cache_signature_sql, project_trusts_content_variant_copy_sql,
     project_trusts_content_variant_exists_sql,
@@ -20,8 +21,16 @@ pub enum UploadDestination {
 }
 
 crate::sql_fn! {
-    REFERENCES_READABLE_BY_PROJECT = || readable_references_sql(
-        &project_trusts_content_variant_exists_sql("stored.id", "$2::uuid"),
+    REFERENCES_READABLE_BY_PROJECT = || format!(
+        "{stored_paths} \
+         UNION \
+         SELECT built.hash FROM derivation built \
+         JOIN derivation_text_producer producer ON producer.derivation = built.id \
+         WHERE built.hash = ANY($1::text[]) AND {readable_text}",
+        stored_paths = readable_references_sql(
+            &project_trusts_content_variant_exists_sql("stored.id", "$2::uuid"),
+        ),
+        readable_text = derivation_text_is_readable_by_project_sql("producer", "$2::uuid"),
     ),
         params = [CachedPathHashes(64), ProjectId];
 
@@ -36,6 +45,9 @@ crate::sql_fn! {
              SELECT wanted.hash, \
                     EXISTS (SELECT 1 FROM cached_path stored \
                             WHERE stored.hash = wanted.hash AND {stored_by_project}) \
+                    OR EXISTS (SELECT 1 FROM derivation reported \
+                               JOIN derivation_text_producer producer ON producer.derivation = reported.id \
+                               WHERE reported.hash = wanted.hash AND {readable_text}) \
                         AS stored_path_trusted \
              FROM unnest($1::text[]) AS wanted(hash)), \
          untrusted_hash_evaluations AS MATERIALIZED ( \
@@ -55,6 +67,7 @@ crate::sql_fn! {
              WHERE task.project = $2::uuid)",
         stored_by_project =
             project_trusts_content_variant_copy_sql("stored.id", "$2::uuid", None),
+        readable_text = derivation_text_is_readable_by_project_sql("producer", "$2::uuid"),
     ),
         params = [CachedPathHashes(64), ProjectId];
 }

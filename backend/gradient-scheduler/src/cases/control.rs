@@ -759,6 +759,7 @@ impl SchedulerCase {
                 licenses: uploaded.licenses,
                 exec: uploaded.exec,
                 closure_checked_hash_modulo: None,
+                derivation_to_insert: None,
             });
         }
         let derivations = verified;

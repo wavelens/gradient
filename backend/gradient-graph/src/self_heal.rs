@@ -16,6 +16,8 @@ use std::collections::hash_map::Entry;
 use std::time::{Duration, Instant};
 use tracing::{info, warn};
 
+use crate::read_derivation_from_trusted_nar::TrustedDerivationFiles;
+
 const MISSING_INPUT_REPAIR_TIMEOUT: Duration = Duration::from_secs(20);
 const MIN_CONTENT_CHECK_INTERVAL: Duration = Duration::from_secs(600);
 
@@ -98,6 +100,7 @@ async fn stored_content_with_missing_object(
     ctx: &DbContext,
     path: &str,
     hash: &str,
+    text_remains: bool,
 ) -> Option<StoreContentToRetire> {
     let variants = match list_all_content_variant_rows_for_store_path_hashes(
         &ctx.worker_db,
@@ -111,6 +114,9 @@ async fn stored_content_with_missing_object(
             return None;
         }
     };
+    if variants.is_empty() && text_remains {
+        return None;
+    }
     if variants.is_empty() {
         warn!(%path, hash, "missing input: no stored content variant");
         return Some(StoreContentToRetire::StoreHashesWithGraphOutput(vec![
@@ -141,12 +147,31 @@ async fn stored_content_with_missing_object(
     (!missing.is_empty()).then_some(StoreContentToRetire::OnlyTheseCachedPathIds(missing))
 }
 
+async fn text_remains_after_check(
+    ctx: &DbContext,
+    project: ProjectId,
+    drv_path: &str,
+) -> Result<bool> {
+    let mapper = ctx.project_mapper(project).await?;
+    TrustedDerivationFiles::lookup_trusted_copies(
+        &ctx.worker_db,
+        &ctx.storage.nar_storage,
+        &mapper,
+        project,
+        &[drv_path.to_owned()],
+    )
+    .await?
+    .remove_mismatched_text(drv_path)
+    .await
+}
+
 /// Present inputs stay, whoever reported them missing: a worker view of the cache can lag behind
 /// storage. Retire the `cached_path` row of a gone object. An immediate retry for its
 /// terminal-failed producer.
 pub(crate) async fn repair_missing_inputs(
     ctx: &DbContext,
     failed_derivation: DerivationId,
+    reporting_project: Option<ProjectId>,
     missing_paths: &[String],
 ) -> Result<()> {
     use gradient_db::caches::demotion::{
@@ -170,8 +195,20 @@ pub(crate) async fn repair_missing_inputs(
         let Ok(stored) = StorePath::parse_stored(path) else {
             continue;
         };
+        let text_remains = match reporting_project.filter(|_| stored.is_derivation()) {
+            None => false,
+            Some(project) => match text_remains_after_check(ctx, project, path).await {
+                Ok(remains) => remains,
+                Err(e) => {
+                    warn!(%path, error = %e, "missing input: check of the derivation text failed");
+                    kept.push(path);
+                    continue;
+                }
+            },
+        };
         let hash = stored.hash();
-        let Some(content) = stored_content_with_missing_object(ctx, path, hash).await else {
+        let Some(content) = stored_content_with_missing_object(ctx, path, hash, text_remains).await
+        else {
             kept.push(path);
             continue;
         };

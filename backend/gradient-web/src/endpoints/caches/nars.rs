@@ -517,9 +517,9 @@ pub async fn delete(
     let mapper = db.cache_mapper(cache.id);
     let stored = stored_hash(&mapper, &hash)?;
 
-    let (cp, outcome) =
+    let (store_path, outcome) =
         delete_nar_from_cache(&state.nar_storage, &state.graph, cache.id, &stored).await?;
-    audit.write(Action::CacheNarDelete, EventOwner::cache(cache.id), serde_json::json!({ "cache_id": cache.id.to_string(), "cache_name": cache.name, "hash": hash, "store_path": original_text(&mapper, cp.store_path()), "ref_counted_others": outcome.ref_counted_others, }))
+    audit.write(Action::CacheNarDelete, EventOwner::cache(cache.id), serde_json::json!({ "cache_id": cache.id.to_string(), "cache_name": cache.name, "hash": hash, "store_path": original_text(&mapper, store_path), "ref_counted_others": outcome.ref_counted_others, }))
     .await;
     Ok(StatusCode::NO_CONTENT)
 }

@@ -5,12 +5,17 @@
  */
 
 use crate::BuildRequestRefusedError;
+use anyhow::Context as _;
 use futures::StreamExt as _;
+use gradient_db::derivation_texts::{
+    ReadableDerivation, delete_derivation_text, read_compressed_derivation_text,
+    readable_derivations,
+};
 use gradient_db::store_path_content_variant_reader_choice::trusted_content_variants_for_project_by_store_path_hash_best_ranked_first_up_to_count_per_hash;
 use gradient_derivation::{Derivation, discovered_derivation, parse_drv};
 use gradient_storage::NarStore;
 use gradient_types::*;
-use gradient_util::nar::{single_file_nar, single_file_nar_frame, single_file_nar_len};
+use gradient_util::nar::{single_file_nar_frame, single_file_nar_len};
 use gradient_util::sync::Mutex;
 use gradient_wire::content_addressed_store_path_from_name_address_references::path_for;
 use gradient_wire::types::{DerivationOutput, DiscoveredDerivation};
@@ -19,6 +24,7 @@ use harmonia_store_path::{StorePath as NixStorePath, StorePathSet};
 use harmonia_utils_hash::Sha256;
 use sea_orm::ConnectionTrait;
 use std::collections::{BTreeMap, HashMap};
+use std::io::Read as _;
 use std::sync::Arc;
 use tokio::io::AsyncReadExt as _;
 
@@ -91,6 +97,7 @@ impl crate::messages::EvaluationBatchDerivation {
                 verified_derivation_file_bytes: Arc::from([]),
             },
             closure_checked_hash_modulo: Some(crate::derivation_closure_input_addressed_output_verification::VerifiedDerivationHashModulo::verified_derivation_hash_modulo_deferred_form_for_tests()),
+            derivation_to_insert: None,
         }
     }
 }
@@ -142,55 +149,65 @@ pub async fn load_verified_trusted_derivation_records<C: ConnectionTrait>(
     Ok(results_up_to_first_unverified_file)
 }
 
-pub struct TrustedDerivationFiles<'a> {
+pub struct TrustedDerivationFiles<'a, C> {
+    db: &'a C,
     nar_storage: &'a NarStore,
     mapper: &'a StorePathMapper,
+    project: ProjectId,
+    database_derivations_by_hash: HashMap<String, ReadableDerivation>,
     variants_by_hash: HashMap<String, Vec<MCachedPath>>,
 }
 
-impl<'a> TrustedDerivationFiles<'a> {
-    pub async fn lookup_trusted_copies<C: ConnectionTrait>(
-        db: &C,
+impl<'a, C: ConnectionTrait> TrustedDerivationFiles<'a, C> {
+    pub async fn lookup_trusted_copies(
+        db: &'a C,
         nar_storage: &'a NarStore,
         mapper: &'a StorePathMapper,
         project: ProjectId,
         drv_paths: &[String],
     ) -> anyhow::Result<Self> {
-        let hashes = drv_paths
+        let mut hashes = drv_paths
             .iter()
             .filter_map(|drv_path| StorePath::parse_stored(drv_path).ok())
             .filter(StorePath::is_derivation)
             .map(|stored| stored.hash().to_owned())
             .collect::<Vec<_>>();
-        let variants_by_hash =
-            trusted_content_variants_for_project_by_store_path_hash_best_ranked_first_up_to_count_per_hash(
-                db,
-                project,
-                &hashes,
-                MAX_TRUSTED_DRV_CONTENT_VARIANTS_READ_AND_VERIFIED_PER_FILE,
-            )
-            .await?;
-        Ok(Self {
+        let database_derivations_by_hash = readable_derivations(db, project, &hashes).await?;
+        hashes.retain(|hash| !database_derivations_by_hash.contains_key(hash));
+        let mut files = Self {
+            db,
             nar_storage,
             mapper,
-            variants_by_hash,
-        })
+            project,
+            database_derivations_by_hash,
+            variants_by_hash: HashMap::new(),
+        };
+        files.variants_by_hash = files.trusted_variants(&hashes).await?;
+        Ok(files)
+    }
+
+    async fn trusted_variants(
+        &self,
+        hashes: &[String],
+    ) -> Result<HashMap<String, Vec<MCachedPath>>, sea_orm::DbErr> {
+        trusted_content_variants_for_project_by_store_path_hash_best_ranked_first_up_to_count_per_hash(
+            self.db,
+            self.project,
+            hashes,
+            MAX_TRUSTED_DRV_CONTENT_VARIANTS_READ_AND_VERIFIED_PER_FILE,
+        )
+        .await
     }
 
     pub async fn read_verified_derivation(
         &self,
         drv_path: &str,
     ) -> anyhow::Result<Option<StorePathVerifiedDerivationRecord>> {
-        let (stored, variants) = self.trusted_variants_for_derivation(drv_path)?;
-        let verified = read_and_verify_first_valid_trusted_variant(
-            self.nar_storage,
-            self.mapper,
-            &stored,
-            drv_path,
-            variants,
-        )
-        .await?;
-        Ok(verified.map(|(_, record)| record))
+        let stored = derivation_file_path(drv_path)?;
+        let copy = self
+            .read_verified_derivation_copy(&stored, drv_path)
+            .await?;
+        Ok(copy.map(|(_, record)| record))
     }
 
     pub async fn read_verified_derivation_bytes(
@@ -198,55 +215,165 @@ impl<'a> TrustedDerivationFiles<'a> {
         drv_path: &str,
         cache: &VerifiedDerivationCache,
     ) -> anyhow::Result<Option<Arc<[u8]>>> {
-        let (stored, variants) = self.trusted_variants_for_derivation(drv_path)?;
+        let stored = derivation_file_path(drv_path)?;
         let original_client_derivation_store_path = self.mapper.outbound(&stored).base();
-        let key = |variant: &MCachedPath| VerifiedDrvCacheKey {
-            nar_object_storage_key: variant.nar_object_storage_key.clone(),
+        let key = |stored_copy_key: String| VerifiedDrvCacheKey {
+            stored_copy_key,
             drv_path: drv_path.to_owned(),
             original_client_derivation_store_path: original_client_derivation_store_path.clone(),
         };
-        if let Some(bytes) = variants.iter().find_map(|variant| cache.get(&key(variant))) {
-            return Ok(Some(bytes));
+        let text = self.database_derivation(&stored);
+        let variants = self.variants_by_hash.get(stored.hash());
+        let verified = text
+            .map(|text| text.derivation.to_string())
+            .into_iter()
+            .chain(
+                variants
+                    .into_iter()
+                    .flatten()
+                    .map(|variant| variant.nar_object_storage_key.clone()),
+            )
+            .find_map(|copy| cache.get(&key(copy)));
+        if verified.is_some() {
+            return Ok(verified);
         }
 
-        let verified = read_and_verify_first_valid_trusted_variant(
-            self.nar_storage,
-            self.mapper,
-            &stored,
-            drv_path,
-            variants,
-        )
-        .await?;
-        Ok(verified.map(|(variant, record)| {
+        let copy = self
+            .read_verified_derivation_copy(&stored, drv_path)
+            .await?;
+        Ok(copy.map(|(stored_copy_key, record)| {
             let bytes = record.verified_derivation_file_bytes;
-            cache.insert(key(variant), Arc::clone(&bytes));
+            cache.insert(key(stored_copy_key), Arc::clone(&bytes));
             bytes
         }))
     }
 
-    fn trusted_variants_for_derivation(
+    pub(crate) fn readable_derivation_files<'p>(
         &self,
-        drv_path: &str,
-    ) -> anyhow::Result<(StorePath, &[MCachedPath])> {
-        let stored = StorePath::parse_stored(drv_path)?;
-        anyhow::ensure!(
-            stored.is_derivation(),
-            BuildRequestRefusedError(format!("{drv_path} is not a derivation file"))
-        );
-        let variants = self
-            .variants_by_hash
-            .get(stored.hash())
-            .map(Vec::as_slice)
-            .unwrap_or_default();
-        Ok((stored, variants))
+        drv_paths: &'p [String],
+    ) -> impl Iterator<Item = &'p str> {
+        drv_paths.iter().map(String::as_str).filter(|drv_path| {
+            StorePath::parse_stored(drv_path)
+                .is_ok_and(|stored| self.database_derivation(&stored).is_some())
+        })
     }
+
+    pub(crate) async fn remove_mismatched_text(&self, drv_path: &str) -> anyhow::Result<bool> {
+        let stored = derivation_file_path(drv_path)?;
+        let Some(readable) = self.database_derivation(&stored) else {
+            return Ok(false);
+        };
+        let Some(text) = read_compressed_derivation_text(self.db, readable.derivation).await?
+        else {
+            return Ok(false);
+        };
+        let Err(error) =
+            verified_derivation_from_compressed_text(self.mapper, &stored, drv_path, &text)
+        else {
+            return Ok(true);
+        };
+        let deleted = delete_derivation_text(self.db, readable.derivation, text).await?;
+        if deleted {
+            tracing::warn!(%drv_path, "Deleted the damaged text of a derivation file. The next evaluation can store the text again. {error:#}");
+        }
+        Ok(!deleted)
+    }
+
+    fn database_derivation(&self, stored: &StorePath) -> Option<&ReadableDerivation> {
+        self.database_derivations_by_hash
+            .get(stored.hash())
+            .filter(|readable| readable.store_path() == *stored)
+    }
+
+    async fn read_verified_derivation_copy(
+        &self,
+        stored: &StorePath,
+        drv_path: &str,
+    ) -> anyhow::Result<Option<(String, StorePathVerifiedDerivationRecord)>> {
+        let mut text_error = None;
+        if let Some(readable) = self.database_derivation(stored) {
+            match self
+                .read_database_derivation(stored, drv_path, readable)
+                .await
+            {
+                Ok(Some(record)) => return Ok(Some((readable.derivation.to_string(), record))),
+                Ok(None) => {}
+                Err(error) => {
+                    tracing::warn!(
+                        "The saved text for derivation file {drv_path} is corrupt. The server can search for a stored NAR of that file. {error:#}"
+                    );
+                    text_error = Some(error);
+                }
+            }
+        }
+        let queried;
+        let variants = match self.variants_by_hash.get(stored.hash()) {
+            None if self
+                .database_derivations_by_hash
+                .contains_key(stored.hash()) =>
+            {
+                queried = self.trusted_variants(&[stored.hash().to_owned()]).await?;
+                queried.get(stored.hash())
+            }
+            variants => variants,
+        };
+        let verified = read_and_verify_first_valid_trusted_variant(
+            self.nar_storage,
+            self.mapper,
+            stored,
+            drv_path,
+            variants.map_or(&[], Vec::as_slice),
+        )
+        .await?;
+        match (verified, text_error) {
+            (Some((variant, record)), _) => {
+                Ok(Some((variant.nar_object_storage_key.clone(), record)))
+            }
+            (None, Some(error)) => Err(error),
+            (None, None) => Ok(None),
+        }
+    }
+
+    async fn read_database_derivation(
+        &self,
+        stored: &StorePath,
+        drv_path: &str,
+        readable: &ReadableDerivation,
+    ) -> anyhow::Result<Option<StorePathVerifiedDerivationRecord>> {
+        let compressed_drv = read_compressed_derivation_text(self.db, readable.derivation)
+            .await
+            .map_err(|error| DerivationFileStorageReadError {
+                drv_path: stored.full(),
+                source: error.into(),
+            })?;
+        compressed_drv
+            .map(|compressed_drv| {
+                verified_derivation_from_compressed_text(
+                    self.mapper,
+                    stored,
+                    drv_path,
+                    &compressed_drv,
+                )
+                .map_err(|refusal| BuildRequestRefusedError(format!("{refusal:#}")).into())
+            })
+            .transpose()
+    }
+}
+
+fn derivation_file_path(drv_path: &str) -> anyhow::Result<StorePath> {
+    let stored = StorePath::parse_stored(drv_path)?;
+    anyhow::ensure!(
+        stored.is_derivation(),
+        BuildRequestRefusedError(format!("{drv_path} is not a derivation file"))
+    );
+    Ok(stored)
 }
 
 pub const DEFAULT_DRV_BYTES_CACHE_CAPACITY: usize = 64 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct VerifiedDrvCacheKey {
-    nar_object_storage_key: String,
+    stored_copy_key: String,
     drv_path: String,
     original_client_derivation_store_path: String,
 }
@@ -459,7 +586,7 @@ async fn read_trusted_derivation_nar(
     Ok(Some(nar))
 }
 
-pub fn verify_inline_derivation_nar_against_store_path(
+pub fn verify_and_compress_drv_text(
     mapper: &StorePathMapper,
     drv_path: &str,
     drv_bytes: &[u8],
@@ -475,7 +602,29 @@ pub fn verify_inline_derivation_nar_against_store_path(
         limit = MAX_DRV_FILE_BYTES_READ_INTO_MEMORY
     );
     let record = verified_derivation_from_bytes(mapper, &stored, drv_path, drv_bytes)?;
-    Ok((record, single_file_nar(drv_bytes, false)))
+    let compressed_drv = zstd::bulk::compress(drv_bytes, zstd::DEFAULT_COMPRESSION_LEVEL)?;
+    Ok((record, compressed_drv))
+}
+
+fn verified_derivation_from_compressed_text(
+    mapper: &StorePathMapper,
+    stored: &StorePath,
+    drv_path: &str,
+    compressed_drv: &[u8],
+) -> anyhow::Result<StorePathVerifiedDerivationRecord> {
+    let mut contents = Vec::new();
+    zstd::Decoder::new(compressed_drv)?
+        .take(MAX_DRV_FILE_BYTES_READ_INTO_MEMORY + 1)
+        .read_to_end(&mut contents)
+        .with_context(|| {
+            format!("Decompress the stored text of the derivation file {drv_path}.")
+        })?;
+    anyhow::ensure!(
+        contents.len() as u64 <= MAX_DRV_FILE_BYTES_READ_INTO_MEMORY,
+        "The compressed text of a derivation file is larger than {limit} bytes after decompression",
+        limit = MAX_DRV_FILE_BYTES_READ_INTO_MEMORY
+    );
+    verified_derivation_from_bytes(mapper, stored, drv_path, &contents)
 }
 
 fn verify_derivation_nar_against_store_path(

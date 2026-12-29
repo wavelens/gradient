@@ -9,6 +9,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use anyhow::{Context, Result, anyhow};
 use gradient_db::scheduling::dependency_graph::EvaluationDerivation;
+use gradient_db::store_path_content_variant_trust::{
+    ProvenWorkerCredentialIds, writing_subscription,
+};
 use gradient_db::{
     DbContext, MissingRow, WorkerDb,
     status::{
@@ -29,6 +32,7 @@ use tracing::{debug, error, warn};
 
 use crate::known::{CompleteDerivation, drv_hash_name, load_complete_derivations};
 use crate::messages::{EvaluationBatchDerivation, RecordBatch, RecordReport, UpstreamHit};
+use crate::writer::queue_builds_for_stored_inputs;
 
 gradient_db::sql! {
     WALKED_UPSERT = r#"
@@ -154,6 +158,16 @@ ON CONFLICT (derivation, hash) DO NOTHING
             Texts("0123456789abcdfghijklmnpqrsvwxyz-hello-1.0", 64), Now,
         ];
 
+    INSERT_DERIVATION_TEXTS_RETURNING_IDS = r#"
+INSERT INTO derivation_text (derivation, compressed_drv)
+SELECT t.derivation, t.compressed_drv
+FROM unnest($1::uuid[], $2::bytea[]) AS t(derivation, compressed_drv)
+ON CONFLICT (derivation) DO UPDATE SET compressed_drv = EXCLUDED.compressed_drv
+    WHERE derivation_text.compressed_drv <> EXCLUDED.compressed_drv
+RETURNING derivation
+"#,
+        params = [DerivationIds(64), Blobs(64)];
+
     SYSTEM_REQUIREMENT_FEATURE_NAME_INSERT_IF_ABSENT = r#"
 INSERT INTO system_requirement (id, name, kind)
 SELECT f.id, f.name, 'feature'
@@ -208,6 +222,25 @@ WHERE d.serialized_derivation_hash_for_dependent_output_paths <> c.value
 }
 
 gradient_db::sql_fn! {
+    INSERT_DERIVATION_TEXT_PRODUCER = || format!(r#"
+INSERT INTO derivation_text_producer (derivation, worker_registration, team_worker, writable_cache_uuids)
+SELECT p.derivation,
+       nullif(p.worker_registration, '00000000-0000-0000-0000-000000000000'), nullif(p.team_worker, '00000000-0000-0000-0000-000000000000'),
+       coalesce(writable.caches, '{{}}')
+FROM unnest($1::uuid[], $2::uuid[], $3::uuid[], $4::uuid[])
+    AS p(derivation, project, worker_registration, team_worker)
+LEFT JOIN (SELECT subscription.project, array_agg(subscription.cache) AS caches
+           FROM project_cache subscription
+           WHERE subscription.project = ANY($2::uuid[]) AND {writing}
+           GROUP BY subscription.project) writable ON writable.project = p.project
+ORDER BY p.derivation
+ON CONFLICT ON CONSTRAINT derivation_text_producer_unique DO UPDATE SET writable_cache_uuids =
+    ARRAY(SELECT unnest(derivation_text_producer.writable_cache_uuids)
+          UNION SELECT unnest(EXCLUDED.writable_cache_uuids))
+    WHERE NOT derivation_text_producer.writable_cache_uuids @> EXCLUDED.writable_cache_uuids
+"#, writing = writing_subscription("subscription")),
+        params = [DerivationIds(64), RepeatedProjectIds(64), NewUuids(64), NewUuids(64)];
+
     FLIP_CACHE_AVAILABLE = flip_cache_available_sql,
         params = [DerivationIds(64), DerivationIds(64), Texts("dev", 64)];
 
@@ -1235,6 +1268,76 @@ impl BatchWriter<'_> {
     }
 
     #[tracing::instrument(level = "debug", skip_all)]
+    async fn persist_derivation_texts(
+        &self,
+        reported: &[EvaluationBatchDerivation],
+        ids: &HashMap<String, DerivationId>,
+    ) -> Result<Vec<DerivationId>> {
+        let mut texts: BTreeMap<uuid::Uuid, Vec<u8>> = BTreeMap::new();
+        let mut producers: BTreeSet<[uuid::Uuid; 4]> = BTreeSet::new();
+        for entry in reported {
+            let drv_path = entry
+                .store_path_verified_derivation_record
+                .derivation_file_store_path();
+            let (Some(text), Some(id)) = (&entry.derivation_to_insert, ids.get(drv_path)) else {
+                continue;
+            };
+            let id = id.into_inner();
+            texts
+                .entry(id)
+                .or_insert_with(|| text.compressed_drv.clone());
+            let project = text.project.into_inner();
+            let ProvenWorkerCredentialIds {
+                worker_registrations,
+                team_worker,
+            } = &text.credentials;
+            let nil = uuid::Uuid::nil();
+            let registrations = worker_registrations
+                .iter()
+                .map(|registration| [id, project, registration.into_inner(), nil]);
+            let team_worker =
+                team_worker.map(|team_worker| [id, project, nil, team_worker.into_inner()]);
+            producers.extend(registrations.chain(team_worker));
+        }
+        if texts.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        // The role setting can turn synchronous_commit off. An acknowledged batch must survive a crash, because the database has the only copy of the derivation text.
+        self.txn()?
+            .execute_unprepared("SET LOCAL synchronous_commit = on")
+            .await?;
+        let (text_ids, compressed_drvs): (Vec<uuid::Uuid>, Vec<Vec<u8>>) =
+            texts.into_iter().unzip();
+        let inserted = self
+            .db()
+            .query_all_raw(
+                INSERT_DERIVATION_TEXTS_RETURNING_IDS
+                    .bind([text_ids.into(), compressed_drvs.into()]),
+            )
+            .await
+            .context("Insert the texts of the derivation files in a batch.")?;
+        let column = |index: usize| -> Vec<uuid::Uuid> {
+            producers.iter().map(|producer| producer[index]).collect()
+        };
+        self.db()
+            .execute_raw(INSERT_DERIVATION_TEXT_PRODUCER.bind([
+                column(0).into(),
+                column(1).into(),
+                column(2).into(),
+                column(3).into(),
+            ]))
+            .await
+            .context(
+                "Insert the projects and workers that sent the derivation files in a batch.",
+            )?;
+        inserted
+            .iter()
+            .map(|row| Ok(row.try_get("", "derivation")?))
+            .collect()
+    }
+
+    #[tracing::instrument(level = "debug", skip_all)]
     async fn add_system_features(
         &self,
         derivations: &[DiscoveredDerivation],
@@ -1582,6 +1685,9 @@ pub(crate) async fn apply_batch(ctx: &DbContext, batch: &RecordBatch) -> Result<
             .record_walk_completeness(&resolved, &newly_walked, &grew)
             .await?;
         writer.persist_input_sources(&derivations, ids).await?;
+        let newly_readable = writer
+            .persist_derivation_texts(&batch.derivations, ids)
+            .await?;
         let stored = writer.stored_derivations(&derivations, ids).await?;
         let inserted_derivations = writer.resolve_shared_builds(ids, &stored).await?;
         writer.add_system_features(&derivations, ids).await?;
@@ -1598,7 +1704,14 @@ pub(crate) async fn apply_batch(ctx: &DbContext, batch: &RecordBatch) -> Result<
             .filter_map(|h| resolved.by_hash.get(h).copied())
             .collect();
         let need_roots = [&newly_recorded[..], &grew, &adopted].concat();
-        let seeded = sorted_unique_ids(need_roots.iter().chain(&stored).copied().collect());
+        let seeded = sorted_unique_ids(
+            need_roots
+                .iter()
+                .chain(&stored)
+                .chain(&newly_readable)
+                .copied()
+                .collect(),
+        );
         let named = sorted_unique_ids(ids.values().copied().collect());
         let unanswered = sorted_unique_ids(
             [
@@ -1643,6 +1756,16 @@ pub(crate) async fn apply_batch(ctx: &DbContext, batch: &RecordBatch) -> Result<
             .context("bump the graph version for the batch")?;
 
         writer.claim_cached_outputs(ids).await?;
+        let newly_readable: HashSet<DerivationId> = newly_readable.into_iter().collect();
+        let newly_stored_drv_hashes: Vec<String> = resolved
+            .by_hash
+            .iter()
+            .filter(|(_, id)| newly_readable.contains(id))
+            .map(|(hash, _)| hash.clone())
+            .collect();
+        if !newly_stored_drv_hashes.is_empty() {
+            queue_builds_for_stored_inputs(ctx, &newly_stored_drv_hashes).await?;
+        }
         report.walked = newly_walked.len();
         debug!(%evaluation_id, walked = report.walked, named = ids.len(), "batch written");
     }

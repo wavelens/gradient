@@ -6,7 +6,7 @@
 
 use sea_orm::{ConnectionTrait, DbErr};
 
-pub const REFRESHED_TABLE_NAMES: [&str; 14] = [
+pub const REFRESHED_TABLE_NAMES: [&str; 16] = [
     "derivation",
     "derivation_dependency",
     "derivation_output",
@@ -19,6 +19,8 @@ pub const REFRESHED_TABLE_NAMES: [&str; 14] = [
     "cached_path_signature",
     "store_path_content_producer",
     "derivation_input_source",
+    "derivation_text",
+    "derivation_text_producer",
     "store_path_reference",
     "path_closure_completeness",
 ];

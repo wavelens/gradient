@@ -5,7 +5,7 @@
  */
 
 use std::collections::hash_map::Entry;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -24,15 +24,15 @@ use crate::messages::{
     CachedNarAddedToStore, EvaluationBatchDerivation, NarCommit, NarCommitted, RecordBatch,
     RecordReport, Transition, TransitionReport, UpstreamHit,
 };
+use crate::record;
 use crate::writer::{
     CommitOutcomeUnknown, GraphMsg, GraphWriterTransactionLimits, INITIAL_ROW_BUDGET,
     NAR_COMMIT_BUDGET, RECORD_ROW_COUNT_RANGE, RECORD_TRANSACTION_TIME_TARGET, Reply,
     apply_transition, apply_upstream_cache_hits, ask_probe, commit_queued_nar_uploads,
     compute_builds_needed_again, derivation_save_failure_user_message, graph_transaction_timed_out,
-    maintenance_wait_overdue, queue_builds_for_stored_inputs, record_cached_nar_added,
-    record_graph_health, run_transaction_with_savepoint_retry, store_path_hash, transact,
+    maintenance_wait_overdue, record_cached_nar_added, record_graph_health,
+    run_transaction_with_savepoint_retry, store_path_hash, transact,
 };
-use crate::{nar, record};
 
 #[derive(Clone, Default)]
 pub(crate) struct PendingWork {
@@ -477,25 +477,16 @@ async fn write_record_batch_group_in_own_transaction(
     record_group: RecordGroup,
 ) {
     let RecordGroup {
-        batch: mut group,
+        batch: group,
         replies,
         first_batch_split,
     } = record_group;
     let group_hashes = derivation_store_hashes(&group.derivations);
-    group
-        .inline_drv_nar_commits
-        .sort_unstable_by(|a, b| a.store_path.cmp(&b.store_path));
-    group
-        .inline_drv_nar_commits
-        .dedup_by(|a, b| a.store_path == b.store_path);
-    let upload_key_existence =
-        &nar::find_object_keys_in_storage_at_batch_start(&st.ctx, &group.inline_drv_nar_commits)
-            .await;
     let group_ref = &group;
     let limits = GraphWriterTransactionLimits::for_message_kind("record");
     let write_group = || {
         run_transaction_with_savepoint_retry(&st.ctx, limits, move |scoped| async move {
-            record_one(&scoped, group_ref, upload_key_existence).await
+            record::apply_batch(&scoped, group_ref).await
         })
     };
     let outcome = match write_group().await {
@@ -509,17 +500,7 @@ async fn write_record_batch_group_in_own_transaction(
     let batch_count = replies.len();
 
     match outcome {
-        Ok((report, committed)) => {
-            let mut unreferenced = Vec::new();
-            for (commit, done) in group.inline_drv_nar_commits.iter().zip(&committed) {
-                unreferenced.extend(
-                    nar::uploaded_object_key_if_unreferenced_and_same_content_kept(
-                        &st.ctx, commit, done,
-                    )
-                    .await,
-                );
-            }
-            nar::delete_unreferenced_objects(&st.ctx, unreferenced).await;
+        Ok(report) => {
             record::after_commit(&st.ctx, &group, &report).await;
             if first_batch_split {
                 st.committed_parts_report = Some(merge_record_reports(
@@ -606,10 +587,6 @@ fn take_record_group_within_budget(
         group.batch.entry_points.extend(joined.entry_points);
         group.batch.warnings.extend(joined.warnings);
         group.batch.errors.extend(joined.errors);
-        group
-            .batch
-            .inline_drv_nar_commits
-            .extend(joined.inline_drv_nar_commits);
         group.replies.push((reply, None));
     }
 
@@ -623,22 +600,6 @@ fn take_first_derivations(batch: &mut RecordBatch, rows: usize) -> RecordBatch {
     let derivations = std::mem::replace(&mut batch.derivations, rest);
     let rest = batch.entry_points.split_off(rows - derivations.len());
     let entry_points = std::mem::replace(&mut batch.entry_points, rest);
-    let taken_hashes: HashSet<String> = derivations
-        .iter()
-        .filter_map(|derivation| {
-            store_path_hash(
-                derivation
-                    .store_path_verified_derivation_record
-                    .derivation_file_store_path(),
-            )
-        })
-        .collect();
-    let (inline_drv_nar_commits, rest_commits) = std::mem::take(&mut batch.inline_drv_nar_commits)
-        .into_iter()
-        .partition(|commit| {
-            store_path_hash(&commit.store_path).is_some_and(|hash| taken_hashes.contains(&hash))
-        });
-    batch.inline_drv_nar_commits = rest_commits;
     RecordBatch {
         evaluation: batch.evaluation,
         task: batch.task,
@@ -647,7 +608,6 @@ fn take_first_derivations(batch: &mut RecordBatch, rows: usize) -> RecordBatch {
         warnings: Vec::new(),
         errors: Vec::new(),
         continuation: batch.continuation,
-        inline_drv_nar_commits,
     }
 }
 
@@ -665,29 +625,6 @@ fn merge_record_reports(earlier: Option<RecordReport>, later: RecordReport) -> R
     }
 }
 
-#[tracing::instrument(level = "debug", skip_all)]
-async fn record_one(
-    scoped: &DbContext,
-    batch: &RecordBatch,
-    upload_key_existence: &nar::UploadKeyExistence,
-) -> anyhow::Result<(RecordReport, Vec<NarCommitted>)> {
-    let committed = if batch.inline_drv_nar_commits.is_empty() {
-        Vec::new()
-    } else {
-        nar::commit_batch(scoped, &batch.inline_drv_nar_commits, upload_key_existence).await?
-    };
-    let report = record::apply_batch(scoped, batch).await?;
-    let hashes: Vec<String> = batch
-        .inline_drv_nar_commits
-        .iter()
-        .filter_map(|commit| store_path_hash(&commit.store_path))
-        .collect();
-    if !hashes.is_empty() {
-        queue_builds_for_stored_inputs(scoped, &hashes).await?;
-    }
-    Ok((report, committed))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -702,7 +639,6 @@ mod tests {
             evaluation,
             task,
             continuation,
-            inline_drv_nar_commits: Vec::new(),
             entry_points: Vec::new(),
             derivations: paths
                 .iter()
@@ -935,27 +871,15 @@ mod tests {
             .map(|i| crate::cases::store_path(&format!("{i:032}"), &format!("p{i}.drv")))
             .collect();
         let drv_paths: Vec<&str> = drv_paths.iter().map(String::as_str).collect();
-        let mut oversized = batch(evaluation, None, None, &drv_paths);
-        oversized.inline_drv_nar_commits = (0..5)
-            .rev()
-            .map(|i| crate::cases::nar(&format!("{i:032}"), &format!("p{i}.drv")))
-            .collect();
+        let oversized = batch(evaluation, None, None, &drv_paths);
 
         let groups = record_groups(vec![oversized], 2);
 
         let parts: Vec<_> = groups
             .iter()
             .map(|group| {
-                let mut committed: Vec<&str> = group
-                    .batch
-                    .inline_drv_nar_commits
-                    .iter()
-                    .map(|commit| commit.store_path.as_str())
-                    .collect();
-                committed.sort_unstable();
                 (
                     paths(&group.batch),
-                    committed,
                     group.batch.warnings.len(),
                     group.replies.len(),
                     group.first_batch_split,
@@ -965,21 +889,9 @@ mod tests {
         assert_eq!(
             parts,
             vec![
-                (drv_paths[..2].to_vec(), drv_paths[..2].to_vec(), 0, 0, true),
-                (
-                    drv_paths[2..4].to_vec(),
-                    drv_paths[2..4].to_vec(),
-                    0,
-                    0,
-                    true
-                ),
-                (
-                    drv_paths[4..].to_vec(),
-                    drv_paths[4..].to_vec(),
-                    5,
-                    1,
-                    false
-                ),
+                (drv_paths[..2].to_vec(), 0, 0, true),
+                (drv_paths[2..4].to_vec(), 0, 0, true),
+                (drv_paths[4..].to_vec(), 5, 1, false),
             ]
         );
     }

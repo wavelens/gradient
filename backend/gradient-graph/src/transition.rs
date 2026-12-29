@@ -935,8 +935,13 @@ async fn build_failed(
                 max_loops,
                 "InputsUnavailable self-heal circuit open; failing without repair to break the hot loop"
             );
-        } else if let Err(e) =
-            crate::self_heal::repair_missing_inputs(ctx, derivation_id, missing_paths).await
+        } else if let Err(e) = crate::self_heal::repair_missing_inputs(
+            ctx,
+            derivation_id,
+            sender_project,
+            missing_paths,
+        )
+        .await
         {
             warn!(%derivation_build, error = %e, "failed to repair missing inputs");
         }
