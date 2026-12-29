@@ -102,12 +102,14 @@ mod tests {
         response
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn cache_info_answered_at_once_and_not_counted_as_narinfo() {
         let cache = FakeCacheServer::start().await.unwrap();
 
+        let started = tokio::time::Instant::now();
         let response = get(&cache, "/nix-cache-info").await;
 
+        assert_eq!(started.elapsed(), Duration::ZERO);
         assert!(response.starts_with("HTTP/1.1 200"), "{response}");
         assert!(response.contains("WantMassQuery: 1"), "{response}");
         assert_eq!(cache.counts().request_count, 0);
