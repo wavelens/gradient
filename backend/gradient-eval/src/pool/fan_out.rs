@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use futures::stream::{FuturesUnordered, StreamExt};
-use tokio::time::{Instant, timeout};
+use tokio::time::{Instant, sleep, timeout};
 
 use crate::ipc::{AttrError, DiscoveryShard, ResolvedItem};
 use crate::stats::{AttrCost, StatsDelta};
@@ -21,10 +21,20 @@ use crate::wildcard_walk::{parse_pattern, segments_to_pattern};
 use super::dependencies::EvalDependencies;
 use super::derivation_folder::PendingDerivationFolder;
 use super::lock;
-use super::memory::cpu_time_of_pid;
+use super::memory::{MemoryGuard, cpu_time_of_pid};
 use super::transport::{EvalTimeout, Listing};
 
 pub const MAX_CRASH_ATTEMPTS: u32 = 2;
+
+const MAX_UNPAUSED_MEMORY_GUARD_RETRIES: u32 = 5;
+
+const MEMORY_GUARD_RETRY_PAUSES: [Duration; 5] = [
+    Duration::from_secs(10),
+    Duration::from_secs(20),
+    Duration::from_secs(40),
+    Duration::from_secs(80),
+    Duration::from_secs(150),
+];
 
 const MAX_BATCH: usize = 64;
 
@@ -46,11 +56,65 @@ fn batch_size(items: usize, workers: usize) -> usize {
     items.div_ceil(workers.max(1) * 4).clamp(1, MAX_BATCH)
 }
 
+#[derive(Debug, Default)]
+pub(super) struct PausedDuration {
+    total_paused_time: Duration,
+    latest_pause_end: Option<Instant>,
+}
+
+impl PausedDuration {
+    fn add_pause(&mut self, pause: Duration) {
+        let now = Instant::now();
+        let counted_until = self.latest_pause_end.map_or(now, |end| end.max(now));
+        let end = counted_until.max(now + pause);
+        self.total_paused_time += end - counted_until;
+        self.latest_pause_end = Some(end);
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct CallRetryState {
+    pub(super) crash_count: u32,
+    no_pause_retry_count: u32,
+    pauses_used: usize,
+    pub(super) retry_not_before: Option<Instant>,
+}
+
+impl CallRetryState {
+    pub(super) fn pause_after_memory_kill(
+        &mut self,
+        guard: MemoryGuard,
+        other_evaluators_running: bool,
+        paused_duration: &mut PausedDuration,
+    ) -> Option<Duration> {
+        if other_evaluators_running && self.no_pause_retry_count < MAX_UNPAUSED_MEMORY_GUARD_RETRIES
+        {
+            self.no_pause_retry_count += 1;
+            return Some(Duration::ZERO);
+        }
+        if !matches!(guard, MemoryGuard::MinFreeRam(_)) {
+            return None;
+        }
+        let pause = *MEMORY_GUARD_RETRY_PAUSES.get(self.pauses_used)?;
+        if paused_duration.total_paused_time >= MEMORY_GUARD_RETRY_PAUSES.iter().sum() {
+            return None;
+        }
+        paused_duration.add_pause(pause);
+        self.pauses_used += 1;
+        Some(pause)
+    }
+
+    pub(super) fn is_paused(&self) -> bool {
+        self.retry_not_before.is_some_and(|at| at > Instant::now())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct DiscoveryCall {
     pub(super) wildcards: Vec<String>,
     pub(super) only: Option<Vec<String>>,
     pub(super) names_reused: bool,
+    pub(super) retry_state: CallRetryState,
 }
 
 impl DiscoveryCall {
@@ -60,6 +124,13 @@ impl DiscoveryCall {
 
     pub(super) fn attribute_count(&self) -> usize {
         self.only.as_ref().map_or(1, Vec::len)
+    }
+
+    pub(super) fn attribute_path_or_pattern(&self) -> String {
+        match self.only.as_deref() {
+            Some([name]) => member_attr(self.pattern(), name),
+            _ => self.pattern().to_owned(),
+        }
     }
 }
 
@@ -83,6 +154,7 @@ pub(super) fn discovery_calls(
                 wildcards: wildcards(shard.pattern),
                 only: None,
                 names_reused: false,
+                retry_state: CallRetryState::default(),
             }],
             Some(names) => names
                 .chunks(batch_size(names.len(), workers).max(min_names_per_call))
@@ -90,6 +162,7 @@ pub(super) fn discovery_calls(
                     wildcards: wildcards(shard.pattern.clone()),
                     only: Some(chunk.to_vec()),
                     names_reused: false,
+                    retry_state: CallRetryState::default(),
                 })
                 .collect(),
         })
@@ -170,7 +243,7 @@ pub(super) fn crashed_listing(
     let pattern = call.wildcards.first()?;
     let mut listing = Listing::default();
     let timeout = crash.downcast_ref::<EvalTimeout>();
-    let attr = match call.only.as_deref() {
+    match call.only.as_deref() {
         Some([]) => return None,
         Some(names @ [_, _, ..]) => {
             listing.deferred.push(DiscoveryShard {
@@ -180,11 +253,10 @@ pub(super) fn crashed_listing(
             return Some(listing);
         }
         _ if attempt < MAX_CRASH_ATTEMPTS && timeout.is_none() => return None,
-        Some([name]) => member_attr(pattern, name),
-        None => pattern.clone(),
-    };
+        _ => {}
+    }
     listing.errors.push(AttrError {
-        attr,
+        attr: call.attribute_path_or_pattern(),
         message: timeout.map_or_else(
             || format!("evaluator crashed while listing this attribute: {crash:#}"),
             EvalTimeout::to_string,
@@ -414,11 +486,15 @@ pub(super) fn choose_next_call(
 ) -> Option<usize> {
     waiting
         .iter()
-        .position(|call| call.only.is_some() && loaded_patterns.contains(call.pattern()))
+        .position(|call| {
+            call.only.is_some()
+                && loaded_patterns.contains(call.pattern())
+                && !call.retry_state.is_paused()
+        })
         .or_else(|| {
-            waiting
-                .iter()
-                .position(|call| more_evaluators_required || !call.names_reused)
+            waiting.iter().position(|call| {
+                (more_evaluators_required || !call.names_reused) && !call.retry_state.is_paused()
+            })
         })
 }
 
@@ -448,7 +524,8 @@ where
 
         match timeout(EVALUATOR_COUNT_RECOMPUTE_INTERVAL, running.next()).await {
             Ok(Some(done)) => queue.extend(done?),
-            Ok(None) => return Ok(()),
+            Ok(None) if queue.is_empty() => return Ok(()),
+            Ok(None) => sleep(EVALUATOR_COUNT_RECOMPUTE_INTERVAL).await,
             Err(_) => {}
         }
     }
@@ -533,6 +610,7 @@ mod tests {
             ],
             only: None,
             names_reused: false,
+            retry_state: CallRetryState::default(),
         }));
     }
 
@@ -570,11 +648,13 @@ mod tests {
             wildcards: vec!["hydraJobs.*".into(), "!hydraJobs.ap1".into()],
             only: Some(vec!["ap10".into(), "ap11".into()]),
             names_reused: false,
+            retry_state: CallRetryState::default(),
         };
         let lone = DiscoveryCall {
             wildcards: vec!["hydraJobs.*".into()],
             only: Some(vec!["ap10".into()]),
             names_reused: false,
+            retry_state: CallRetryState::default(),
         };
         let whole = DiscoveryCall {
             wildcards: vec![
@@ -583,6 +663,7 @@ mod tests {
             ],
             only: None,
             names_reused: false,
+            retry_state: CallRetryState::default(),
         };
 
         let split = crashed_listing(&batch, 1, &crash).expect("a batch splits at once");
@@ -605,6 +686,7 @@ mod tests {
             wildcards: vec!["checks.*.*".into()],
             only: Some(vec!["x86_64-linux".into()]),
             names_reused: false,
+            retry_state: CallRetryState::default(),
         };
         let failed = crashed_listing(&nested, MAX_CRASH_ATTEMPTS, &crash).expect("then fails");
         assert_eq!(failed.errors[0].attr, "checks.x86_64-linux.*");
@@ -617,6 +699,80 @@ mod tests {
             "nixosConfigurations.host.config.system.build.toplevel"
         );
         assert!(failed.deferred.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pauses_after_kills_by_the_memory_guard() {
+        let free = MemoryGuard::MinFreeRam(1);
+        let total = MemoryGuard::MaxTotal(1);
+        for (guard, others, expected) in [
+            (free, false, vec![10, 20, 40, 80, 150]),
+            (free, true, vec![0, 0, 0, 0, 0, 10, 20, 40, 80, 150]),
+            (total, false, vec![]),
+            (total, true, vec![0; 5]),
+        ] {
+            let mut retry_state = CallRetryState::default();
+            let mut paused_duration = PausedDuration::default();
+            let pauses: Vec<u64> = std::iter::from_fn(|| {
+                let paused = &mut paused_duration;
+                retry_state.pause_after_memory_kill(guard, others, paused)
+            })
+            .map(|pause| pause.as_secs())
+            .collect();
+            assert_eq!(pauses, expected, "{guard:?}, others {others}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_time_with_a_paused_call_counts_and_counts_once() {
+        let first_pause = |paused: &mut PausedDuration| {
+            let guard = MemoryGuard::MinFreeRam(1);
+            CallRetryState::default().pause_after_memory_kill(guard, false, paused)
+        };
+        let mut paused = PausedDuration::default();
+        for (seconds_later, total) in [(0, 10), (0, 10), (4, 14), (400, 24)] {
+            tokio::time::advance(Duration::from_secs(seconds_later)).await;
+            assert!(first_pause(&mut paused).is_some());
+            assert_eq!(paused.total_paused_time, Duration::from_secs(total));
+        }
+        for _ in 0..28 {
+            tokio::time::advance(Duration::from_secs(10)).await;
+            assert!(first_pause(&mut paused).is_some());
+        }
+        assert_eq!(paused.total_paused_time, Duration::from_secs(304));
+        assert!(first_pause(&mut paused).is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn too_large_attributes_share_the_time_for_pauses() {
+        let paused_duration = &Mutex::new(PausedDuration::default());
+        let failed = &AtomicUsize::new(0);
+        let started = Instant::now();
+        pooled_fan_out(
+            1,
+            vec![single_call(); 20],
+            |_| 1,
+            |waiting, _| choose_next_call(waiting, &HashSet::new(), true),
+            |mut call| async move {
+                sleep(Duration::from_secs(5)).await;
+                let pause = call.retry_state.pause_after_memory_kill(
+                    MemoryGuard::MinFreeRam(1),
+                    false,
+                    &mut lock(paused_duration),
+                );
+                call.retry_state.retry_not_before = pause.map(|pause| Instant::now() + pause);
+                call.retry_state.crash_count += u32::from(pause.is_none());
+                if call.retry_state.crash_count < MAX_CRASH_ATTEMPTS {
+                    return Ok(vec![call]);
+                }
+                failed.fetch_add(1, Ordering::Relaxed);
+                Ok(Vec::new())
+            },
+        )
+        .await
+        .expect("no errors");
+        assert_eq!(failed.load(Ordering::Relaxed), 20);
+        assert!(started.elapsed() < Duration::from_secs(600));
     }
 
     #[test]
@@ -903,6 +1059,7 @@ mod tests {
             wildcards: vec![format!("checks.{set}.*")],
             only: Some(vec!["a".into()]),
             names_reused,
+            retry_state: CallRetryState::default(),
         };
         let returned = VecDeque::from([call("perl", true), call("python", true)]);
         let loaded = |set: &str| HashSet::from([format!("checks.{set}.*")]);
@@ -959,6 +1116,7 @@ mod tests {
             wildcards: vec!["hydraJobs.a".into()],
             only: None,
             names_reused: false,
+            retry_state: CallRetryState::default(),
         }
     }
 
@@ -1146,6 +1304,7 @@ mod tests {
             wildcards: vec!["hydraJobs.*".into()],
             only: Some((0..64).map(|i| format!("ap{i}")).collect()),
             names_reused: false,
+            retry_state: CallRetryState::default(),
         };
         let killed = crashed_listing(&batch, 1, &anyhow::anyhow!("killed")).expect("a split");
         let split = discovery_calls(killed.deferred, &[], 16, 1);

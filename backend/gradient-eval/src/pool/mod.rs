@@ -26,9 +26,10 @@ use crate::nix_eval::EvalMode;
 use crate::wildcard_walk::{parse_pattern, segments_to_pattern};
 
 use self::fan_out::{
-    DiscoveryCall, EvalDependencyWaits, EvaluationCallDurations, INITIAL_EVALUATOR_COUNT,
-    MAX_CRASH_ATTEMPTS, RunningListCall, choose_next_call, count_attributes_at_first_wildcard,
-    crashed_listing, discovery_calls, entry_point_of, pooled_fan_out,
+    CallRetryState, DiscoveryCall, EvalDependencyWaits, EvaluationCallDurations,
+    INITIAL_EVALUATOR_COUNT, MAX_CRASH_ATTEMPTS, PausedDuration, RunningListCall, choose_next_call,
+    count_attributes_at_first_wildcard, crashed_listing, discovery_calls, entry_point_of,
+    pooled_fan_out,
 };
 use self::transport::{EvalErrorResponse, Listing, MemoryGuardKillError, SpawnConfig};
 use self::workers::{EvalWorkerPool, PooledEvalWorker};
@@ -66,6 +67,7 @@ pub struct EvalPoolConfig {
 #[derive(Debug)]
 pub struct EvalPool {
     workers: Arc<EvalWorkerPool>,
+    memory_guard: MemoryGuard,
     cache_dir: String,
 }
 
@@ -104,6 +106,7 @@ impl EvalPool {
         }
         Arc::new(Self {
             workers,
+            memory_guard: config.memory,
             cache_dir: config.cache_dir,
         })
     }
@@ -149,6 +152,7 @@ impl EvalPool {
                 wildcards: vec![attr],
                 only: None,
                 names_reused: false,
+                retry_state: CallRetryState::default(),
             })
             .collect();
         let mut discovery = self
@@ -220,9 +224,9 @@ impl EvalPool {
         wildcards: Vec<String>,
         dependencies: &dyn EvalDependencies,
     ) -> Result<(Vec<DiscoveryShard>, Vec<AttrError>)> {
-        let mut attempt = 0;
+        let mut retry_state = CallRetryState::default();
+        let mut paused_duration = PausedDuration::default();
         loop {
-            attempt += 1;
             let mut worker = self.workers.acquire_with_retries(None).await?;
             match worker
                 .plan(eval_target.clone(), wildcards.clone(), dependencies)
@@ -231,16 +235,58 @@ impl EvalPool {
                 Ok(planned) => return Ok(planned),
                 Err(e) => {
                     worker.mark_dead();
-                    if attempt >= MAX_CRASH_ATTEMPTS || !e.is::<EvalWorkerCrash>() {
+                    drop(worker);
+                    if !e.is::<EvalWorkerCrash>() {
+                        return Err(e);
+                    }
+                    self.record_attempt_failure(
+                        &wildcards.join(" "),
+                        &e,
+                        &mut retry_state,
+                        &mut paused_duration,
+                    );
+                    if retry_state.crash_count >= MAX_CRASH_ATTEMPTS {
                         return Err(e);
                     }
                     warn!(
                         error = %format!("{e:#}"),
                         "The evaluator crashed while it planned the evaluation. Trying again with a new process."
                     );
+                    if let Some(at) = retry_state.retry_not_before {
+                        tokio::time::sleep_until(at).await;
+                    }
                 }
             }
         }
+    }
+
+    fn record_attempt_failure(
+        &self,
+        attr: &str,
+        failure: &anyhow::Error,
+        retry_state: &mut CallRetryState,
+        paused_duration: &mut PausedDuration,
+    ) {
+        let retry_pause = failure
+            .is::<MemoryGuardKillError>()
+            .then(|| {
+                retry_state.pause_after_memory_kill(
+                    self.memory_guard,
+                    self.workers.in_use_count() > 0,
+                    paused_duration,
+                )
+            })
+            .flatten();
+        match retry_pause {
+            None => retry_state.crash_count += 1,
+            Some(Duration::ZERO) => {}
+            Some(pause) => warn!(
+                attr,
+                pause_seconds = pause.as_secs(),
+                "The memory guard killed the evaluator. Trying again after a pause."
+            ),
+        }
+        retry_state.retry_not_before = retry_pause.map(|pause| tokio::time::Instant::now() + pause);
     }
 
     pub async fn list_given(
@@ -305,9 +351,14 @@ impl EvalPool {
                     self.workers.idle_count(),
                     flake_load_pending,
                 )),
+                paused_duration: Mutex::default(),
             };
             let evaluator_count = |waiting: &VecDeque<DiscoveryCall>| {
-                let attributes = waiting.iter().map(DiscoveryCall::attribute_count).sum();
+                let attributes = waiting
+                    .iter()
+                    .filter(|call| !call.retry_state.is_paused())
+                    .map(DiscoveryCall::attribute_count)
+                    .sum();
                 lock(&inputs.call_durations).choose_evaluator_count(attributes)
             };
             pooled_fan_out(
@@ -320,7 +371,10 @@ impl EvalPool {
                     choose_next_call(waiting, &loaded, running < required)
                 },
                 |call| async move {
-                    let (listing, call_stats) = self.list_shard(inputs, call).await?;
+                    let (listing, call_stats) = match self.list_shard(inputs, call).await? {
+                        CallAttempt::FinishedWithListing(listing, stats) => (listing, stats),
+                        CallAttempt::Requeue(call) => return Ok(vec![call]),
+                    };
                     let crashed = call_stats.is_none();
                     let (local, returned): (Vec<_>, Vec<_>) =
                         listing.deferred.into_iter().partition(|shard| {
@@ -351,7 +405,7 @@ impl EvalPool {
                     lock(warnings).extend(listing.warnings);
                     lock(errors).extend(listing.errors);
                     if let Some(call_stats) = call_stats {
-                        lock(calls_seen).push(call_stats);
+                        lock(calls_seen).push(*call_stats);
                     }
                     Ok(next_calls)
                 },
@@ -376,38 +430,49 @@ impl EvalPool {
     async fn list_shard(
         &self,
         inputs: &ListInputs<'_>,
-        call: DiscoveryCall,
-    ) -> Result<(Listing, Option<CallStats>)> {
-        let mut attempt = 0;
+        mut call: DiscoveryCall,
+    ) -> Result<CallAttempt> {
         loop {
             let worker = self
                 .workers
                 .acquire_with_retries(Some((inputs.eval_target, call.pattern())))
                 .await?;
-            match self.list_once(worker, inputs, call.clone()).await {
-                Ok((listing, stats)) => return Ok((listing, Some(stats))),
-                Err(flake_error) if flake_error.is::<EvalErrorResponse>() => {
-                    attempt += 1;
-                    if attempt >= MAX_CRASH_ATTEMPTS {
-                        return Err(flake_error);
-                    }
-                    warn!(
-                        error = %format!("{flake_error:#}"),
-                        "The evaluator failed to load the flake. Retry with a new process."
-                    );
+            let failure = match self.list_once(worker, inputs, call.clone()).await {
+                Ok((listing, stats)) => {
+                    *lock(&inputs.paused_duration) = PausedDuration::default();
+                    return Ok(CallAttempt::FinishedWithListing(
+                        listing,
+                        Some(Box::new(stats)),
+                    ));
                 }
-                Err(crash) => {
-                    let others_use_memory =
-                        crash.is::<MemoryGuardKillError>() && self.workers.in_use_count() > 0;
-                    attempt += u32::from(!others_use_memory);
-                    if let Some(listing) = crashed_listing(&call, attempt, &crash) {
-                        return Ok((listing, None));
-                    }
-                    if attempt >= MAX_CRASH_ATTEMPTS {
-                        return Err(crash);
-                    }
-                }
+                Err(failure) => failure,
+            };
+            let flake_load_failed = failure.is::<EvalErrorResponse>();
+            if call.attribute_count() <= 1 || flake_load_failed {
+                self.record_attempt_failure(
+                    &call.attribute_path_or_pattern(),
+                    &failure,
+                    &mut call.retry_state,
+                    &mut lock(&inputs.paused_duration),
+                );
             }
+            if !flake_load_failed
+                && let Some(listing) =
+                    crashed_listing(&call, call.retry_state.crash_count, &failure)
+            {
+                return Ok(CallAttempt::FinishedWithListing(listing, None));
+            }
+            if call.retry_state.crash_count >= MAX_CRASH_ATTEMPTS {
+                return Err(failure);
+            }
+            if !flake_load_failed {
+                call.names_reused = false;
+                return Ok(CallAttempt::Requeue(call));
+            }
+            warn!(
+                error = %format!("{failure:#}"),
+                "The evaluator failed to load the flake. Retry with a new process."
+            );
         }
     }
 
@@ -535,6 +600,12 @@ struct ListInputs<'a> {
     run_overrides: Option<&'a str>,
     dependencies: &'a dyn EvalDependencies,
     call_durations: Mutex<EvaluationCallDurations>,
+    paused_duration: Mutex<PausedDuration>,
+}
+
+enum CallAttempt {
+    FinishedWithListing(Listing, Option<Box<CallStats>>),
+    Requeue(DiscoveryCall),
 }
 
 fn excludes_of(wildcards: &[String]) -> Vec<String> {
@@ -659,7 +730,12 @@ mod tests {
     #[tokio::test]
     async fn a_flake_that_does_not_load_is_one_error_after_a_second_try() {
         let pool = pool(1);
-        for tag in ["load-error-1", "load-error-2"] {
+        for tag in [
+            "load-error-1",
+            "load-error-2",
+            "load-error-3",
+            "load-error-4",
+        ] {
             pool.workers.push_for_test(replying_worker(
                 &EvalResponse::Err {
                     message: "syntax error".into(),
@@ -671,7 +747,9 @@ mod tests {
         let failed = pool
             .list_attrs(
                 &placeholder_repo_eval_target(),
-                vec!["hydraJobs.a".into()],
+                ["a", "b", "c"]
+                    .map(|name| format!("hydraJobs.{name}"))
+                    .into(),
                 &RefuseDependencies("the test"),
                 &|_| {},
             )
@@ -679,7 +757,7 @@ mod tests {
 
         let error = failed.err().expect("the whole flake fails");
         assert_eq!(error.to_string(), "eval worker: syntax error");
-        assert_eq!(pool.workers.idle_count(), 0);
+        assert_eq!(pool.workers.idle_count(), 4 - 2, "loaded twice");
     }
 
     #[tokio::test]

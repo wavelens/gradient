@@ -1339,7 +1339,7 @@ pub(super) mod tests {
         let _running = pool.acquire(None).await.unwrap();
 
         let reaper = tokio::spawn(reap_loop(Arc::downgrade(&pool), MemoryGuard::MaxTotal(1)));
-        let killed = tokio::time::timeout(REAP_COOLDOWN + REAPER_INTERVAL * 6, async {
+        let killed = tokio::time::timeout(Duration::from_secs(30), async {
             while pool.live_pids().contains(&pid) {
                 pool.push_for_test(fake_worker());
                 tokio::time::sleep(REAPER_INTERVAL).await;
@@ -1467,31 +1467,86 @@ pub(super) mod tests {
         listed.expect("8 imports at the same time").expect("list");
     }
 
-    #[tokio::test]
-    async fn memory_used_by_other_evaluators_fails_no_attribute() {
-        for (others, failed) in [(1, 0), (0, 1)] {
-            let pool = eval_pool(4, MemoryGuard::None);
-            pool.workers.in_use.fetch_add(others, Ordering::SeqCst);
-            for _ in 0..3 {
-                pool.workers
-                    .push_for_test(worker_killed_by_memory_guard("hydraJobs.a"));
-            }
-            let answer = EvalResponse::ListOk {
-                items: vec![crate::ipc::ResolvedItem {
-                    attr: "hydraJobs.a".into(),
-                    drv_path: Some("/nix/store/aaaa-a.drv".into()),
+    fn eval_pool_without_killer(workers: usize, memory_guard: MemoryGuard) -> Arc<EvalPool> {
+        Arc::new(EvalPool {
+            workers: Arc::new(pool(workers)),
+            memory_guard,
+            cache_dir: String::new(),
+        })
+    }
+
+    fn fake_list_ok_response(
+        attrs: &[&str],
+        deferred: Vec<crate::ipc::DiscoveryShard>,
+    ) -> EvalResponse {
+        EvalResponse::ListOk {
+            items: attrs
+                .iter()
+                .map(|attr| crate::ipc::ResolvedItem {
+                    attr: (*attr).into(),
+                    drv_path: Some(format!("/nix/store/aaaa-{attr}.drv")),
                     licenses: vec![],
                     error: None,
                     cost: None,
                     exec: None,
-                }],
-                deferred: vec![],
-                warnings: vec![],
-                errors: vec![],
-                stats: None,
-            };
-            pool.workers
-                .push_for_test(replying_worker(&answer, &format!("killed-{others}")));
+                })
+                .collect(),
+            deferred,
+            warnings: vec![],
+            errors: vec![],
+            stats: None,
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_attribute_killed_again_and_again_by_the_memory_guard_fails() {
+        for (others, guard, evaluators) in [
+            (1, MemoryGuard::MaxTotal(1), 7),
+            (0, MemoryGuard::MaxTotal(1), 2),
+            (0, MemoryGuard::MinFreeRam(1), 7),
+            (1, MemoryGuard::MinFreeRam(1), 12),
+        ] {
+            let pool = eval_pool_without_killer(4, guard);
+            pool.workers.in_use.fetch_add(others, Ordering::SeqCst);
+            for _ in 0..20 {
+                pool.workers
+                    .push_for_test(worker_killed_by_memory_guard("hydraJobs.a"));
+            }
+
+            let discovery = pool
+                .list_attrs(
+                    &placeholder_repo_eval_target(),
+                    vec!["hydraJobs.a".into()],
+                    &RefuseDependencies("the test"),
+                    &|_| {},
+                )
+                .await
+                .expect("list");
+
+            assert_eq!(discovery.errors.len(), 1);
+            assert_eq!(discovery.errors[0].attr, "hydraJobs.a");
+            assert_eq!(pool.workers.idle_count(), 20 - evaluators);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn memory_used_by_others_fails_no_attribute() {
+        for (others, guard, kills, failed) in [
+            (1, MemoryGuard::MaxTotal(1), 3, 0),
+            (0, MemoryGuard::MaxTotal(1), 3, 1),
+            (0, MemoryGuard::MinFreeRam(1), 3, 0),
+            (1, MemoryGuard::MinFreeRam(1), 9, 0),
+        ] {
+            let pool = eval_pool_without_killer(4, guard);
+            pool.workers.in_use.fetch_add(others, Ordering::SeqCst);
+            for _ in 0..kills {
+                pool.workers
+                    .push_for_test(worker_killed_by_memory_guard("hydraJobs.a"));
+            }
+            pool.workers.push_for_test(replying_worker(
+                &fake_list_ok_response(&["hydraJobs.a"], vec![]),
+                &format!("killed-{others}-{kills}-{failed}"),
+            ));
 
             let discovery = pool
                 .list_attrs(
@@ -1505,6 +1560,208 @@ pub(super) mod tests {
 
             assert_eq!(discovery.errors.len(), failed, "{:?}", discovery.errors);
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_long_evaluation_between_kills_uses_up_no_pause() {
+        let dir = tempfile::tempdir().unwrap();
+        let [used, waited] = ["used", "waited"].map(|name| dir.path().join(name));
+        let answer = fake_list_ok_response(&["hydraJobs.a"], vec![]);
+        let answer = response_file(&[answer], "after-long-evaluation");
+        let pool = eval_pool_without_killer(1, MemoryGuard::MinFreeRam(1));
+        for _ in 0..4 {
+            let mut cmd = Command::new("sh");
+            cmd.arg("-c").arg(format!(
+                "head -c 1 >/dev/null; echo >>'{0}'; n=$(wc -l <'{0}'); [ $n -ne 2 ] || until [ -e '{1}' ]; do sleep 0.01; done; [ $n -gt 3 ] || kill -9 $$; cat '{2}'; cat >/dev/null",
+                used.display(),
+                waited.display(),
+                answer.display()
+            ));
+            let mut worker = EvalWorker::from_command(cmd, Arc::default()).expect("spawn sh");
+            worker.pid_guard.live = Some(Arc::default());
+            pool.workers.push_for_test(worker);
+        }
+        let second_try_lasts_long = async {
+            while std::fs::read(&used).map_or(0, |lines| lines.len()) < 2 {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            tokio::time::sleep(Duration::from_secs(360)).await;
+            std::fs::write(&waited, "").unwrap();
+        };
+
+        let (target, refuse) = (
+            placeholder_repo_eval_target(),
+            RefuseDependencies("the test"),
+        );
+        let (discovery, ()) = tokio::join!(
+            pool.list_attrs(&target, vec!["hydraJobs.a".into()], &refuse, &|_| {}),
+            second_try_lasts_long
+        );
+
+        let errors = discovery.expect("list").errors;
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(pool.workers.idle_count(), 1, "answered by the fourth one");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn planning_goes_on_after_memory_used_by_others() {
+        for (guard, kills, evaluators, planned) in [
+            (MemoryGuard::MinFreeRam(1), 3, 4, true),
+            (MemoryGuard::MinFreeRam(1), 20, 7, false),
+            (MemoryGuard::MaxTotal(1), 3, 2, false),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let used = dir.path().join("used");
+            let answer = EvalResponse::PlanOk {
+                shards: vec![],
+                errors: vec![],
+            };
+            let answer = response_file(&[answer], &format!("planned-{evaluators}"));
+            let pool = eval_pool_without_killer(1, guard);
+            for _ in 0..=kills {
+                let mut cmd = Command::new("sh");
+                cmd.arg("-c").arg(format!(
+                    "head -c 1 >/dev/null; echo >>'{0}'; [ $(wc -l <'{0}') -gt {kills} ] || kill -9 $$; cat '{1}'; cat >/dev/null",
+                    used.display(),
+                    answer.display()
+                ));
+                let mut worker = EvalWorker::from_command(cmd, Arc::default()).expect("spawn sh");
+                worker.pid_guard.live = Some(Arc::default());
+                pool.workers.push_for_test(worker);
+            }
+
+            let result = pool
+                .plan(
+                    &placeholder_repo_eval_target(),
+                    vec!["hydraJobs.*".into()],
+                    &RefuseDependencies("the test"),
+                )
+                .await;
+
+            assert_eq!(result.is_ok(), planned, "{result:?}");
+            let used = std::fs::read_to_string(used).unwrap();
+            assert_eq!(used.lines().count(), evaluators);
+        }
+    }
+
+    fn small_reply_else_killed_worker(small: &std::path::Path) -> EvalWorker {
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c").arg(format!(
+            "head -c 4 >/dev/null; dd bs=65536 count=1 2>/dev/null | grep -aq small || kill -9 $$; cat '{}'; cat >/dev/null",
+            small.display()
+        ));
+        let mut worker = EvalWorker::from_command(cmd, Arc::default()).expect("spawn sh");
+        worker.pid_guard.live = Some(Arc::default());
+        worker
+    }
+
+    #[tokio::test]
+    async fn paused_attributes_hold_up_no_other_attribute() {
+        let small_found = |limit: usize, large: usize| async move {
+            let pool = eval_pool_without_killer(limit, MemoryGuard::MinFreeRam(1));
+            let small = fake_list_ok_response(&["hydraJobs.small"], vec![]);
+            let small = response_file(&[small], &format!("small-{limit}"));
+            let attrs = (0..large)
+                .map(|i| format!("hydraJobs.large{i}"))
+                .chain(["hydraJobs.small".to_owned()])
+                .collect();
+            let found = tokio::sync::Notify::new();
+            let (target, refuse) = (
+                placeholder_repo_eval_target(),
+                RefuseDependencies("the test"),
+            );
+            let notify = |_| found.notify_one();
+            let new_evaluators = async {
+                loop {
+                    if pool.workers.idle_count() < limit {
+                        pool.workers
+                            .push_for_test(small_reply_else_killed_worker(&small));
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            };
+            tokio::select! {
+                () = found.notified() => true,
+                () = tokio::time::sleep(Duration::from_secs(8)) => false,
+                () = new_evaluators => false,
+                _ = pool.list_attrs(&target, attrs, &refuse, &notify) => false,
+            }
+        };
+        assert_eq!(
+            tokio::join!(small_found(1, 1), small_found(4, 4)),
+            (true, true)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_paused_attribute_holds_up_no_returned_name() {
+        let pool = eval_pool_without_killer(4, MemoryGuard::MinFreeRam(1));
+        let target = placeholder_repo_eval_target();
+        let first_request = crate::ipc::EvalRequest::List {
+            eval_target: target.clone(),
+            wildcards: vec!["hydraJobs.*".into()],
+            only: None,
+            run_overrides: None,
+        };
+        let request_bytes = crate::ipc::encode_request(&first_request).unwrap().len() + 4;
+        let returned = crate::ipc::DiscoveryShard {
+            pattern: "hydraJobs.*".into(),
+            only: Some(vec!["a".into(), "b".into()]),
+        };
+        let first_answer = fake_list_ok_response(&["hydraJobs.x"], vec![returned]);
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c").arg(format!(
+            "sleep 1; cat '{}'; head -c {request_bytes} >/dev/null; head -c 1 >/dev/null; kill -9 $$",
+            response_file(&[first_answer], "returned").display()
+        ));
+        let mut killed_later = EvalWorker::from_command(cmd, Arc::default()).expect("spawn sh");
+        killed_later.pid_guard.live = Some(Arc::default());
+        killed_later.record_loaded_patterns(&target, ["hydraJobs.*".to_owned()]);
+        pool.workers.push_for_test(killed_later);
+
+        let names = tokio::sync::Semaphore::new(0);
+        let found = |items: Vec<crate::ipc::ResolvedItem>| {
+            if items.iter().any(|item| item.attr == "hydraJobs.x") {
+                pool.workers.push_for_test(replying_worker(
+                    &fake_list_ok_response(&["hydraJobs.b"], vec![]),
+                    "returned-b",
+                ));
+            }
+            names.add_permits(items.len());
+        };
+        let refuse = RefuseDependencies("the test");
+        let both_found = tokio::select! {
+            _ = names.acquire_many(2) => true,
+            () = tokio::time::sleep(Duration::from_secs(8)) => false,
+            _ = pool.list_attrs(&target, vec!["hydraJobs.*".into()], &refuse, &found) => false,
+        };
+        assert!(both_found);
+    }
+
+    #[tokio::test]
+    async fn an_abort_ends_a_pause_at_once() {
+        let pool = eval_pool_without_killer(1, MemoryGuard::MinFreeRam(1));
+        for _ in 0..3 {
+            pool.workers
+                .push_for_test(worker_killed_by_memory_guard("hydraJobs.a"));
+        }
+        let (target, refuse) = (
+            placeholder_repo_eval_target(),
+            RefuseDependencies("the test"),
+        );
+        let paused = async {
+            while pool.workers.idle_count() == 3 || pool.workers.in_use_count() > 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::select! {
+            _ = pool.list_attrs(&target, vec!["hydraJobs.a".into()], &refuse, &|_| {}) => {
+                panic!("the pause lasts longer")
+            }
+            () = paused => {}
+        }
+        assert_eq!(pool.workers.idle_count(), 2);
+        assert_eq!(pool.workers.semaphore.available_permits(), 1);
     }
 
     #[tokio::test]
