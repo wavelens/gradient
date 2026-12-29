@@ -740,6 +740,17 @@ pub fn eval_scope_tables() -> &'static [TableSpec] {
             ]
         ),
         spec!(
+            "derivation_text",
+            "CREATE TABLE derivation_text (hash TEXT)",
+            concat!(
+                report_cte!(),
+                "SELECT d.hash::text FROM derivation d JOIN derivation_text t ON t.derivation = d.id WHERE d.hash IN (SELECT hash FROM exported_path_hashes)"
+            ),
+            "the hashes of .drv files with a text in the database, without the text",
+            Evaluation,
+            ["hash" => StoreHash]
+        ),
+        spec!(
             "cached_path_signature",
             "CREATE TABLE cached_path_signature (id TEXT, cached_path TEXT, cache TEXT, cache_name TEXT, signed INTEGER, last_fetched_at TEXT, fetch_count INTEGER, created_at TEXT)",
             concat!(

@@ -63,9 +63,11 @@ GATE_COLUMNS = (
     "db.probed",
     "db.probed_at",
     "EXISTS (SELECT 1 FROM derivation_output o WHERE o.derivation = db.derivation) AS has_output",
-    "EXISTS (SELECT 1 FROM cached_path cp WHERE cp.hash = d.hash) AS drv_in_cache",
+    "EXISTS (SELECT hash FROM cached_path WHERE hash = d.hash"
+    "        UNION ALL SELECT hash FROM derivation_text WHERE hash = d.hash) AS drv_is_stored",
     "(SELECT count(*) FROM derivation_input_source s WHERE s.derivation = db.derivation"
-    "   AND NOT EXISTS (SELECT 1 FROM cached_path cp WHERE cp.hash = s.hash))"
+    "   AND NOT EXISTS (SELECT hash FROM cached_path WHERE hash = s.hash"
+    "                   UNION ALL SELECT hash FROM derivation_text WHERE hash = s.hash))"
     " AS uncached_input_source_count",
 )
 
@@ -268,7 +270,7 @@ def why_stuck(conn: sqlite3.Connection) -> str:
             )
         if a["blocking_deps"]:
             build_from_source_closed_reasons.append(f"blocking_deps = {a['blocking_deps']}")
-        if not a["drv_in_cache"]:
+        if not a["drv_is_stored"]:
             build_from_source_closed_reasons.append(".drv file not in the cache")
         if a["uncached_input_source_count"]:
             build_from_source_closed_reasons.append(

@@ -94,6 +94,7 @@ The start counters count edges. The far end of every edge is in the file. An abs
 | `path_closure_completeness` | Every exported store path and every path such a store path references. `is_missing` is an integer |
 | `derivation_input_source` | Input sources of the exported derivations |
 | `cached_path` | Those derivations' outputs, `.drv` files and input sources |
+| `derivation_text` | Hashes of `.drv` files with a text in the database, without the text |
 | `build_job` | The evaluation's jobs **and every job an exported attempt was running under** |
 
 - One hop is enough. The `blocking_deps` counter will count one per build edge and read the dependency's own shared build, outputs and cached paths.
@@ -182,7 +183,7 @@ The `nix develop` shell has `gradient-report` on `PATH`. Outside the shell, run 
 
 Start with **`why-stuck`** on a hung evaluation. The command covers every shared build driven by the evaluation that never finished.
 
-- The output lines show each closed queue condition (`inputs_recorded`, `wanted`, `probed`, `blocking_deps`, the `.drv` file and the input sources in the cache).
+- The output lines show each closed queue condition (`inputs_recorded`, `wanted`, `probed`, `blocking_deps`, the stored `.drv` file and the stored input sources).
 - A passthrough with `cache_available` and a known output can skip every condition except `wanted`.
 - The output lists every dependency below that is not `fetchable` yet.
 

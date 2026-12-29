@@ -342,6 +342,15 @@ async fn export_rows_include_dependency_build_job_phase_path_and_cluster_member_
         exported_column(&db, "cached_path", "hash", evaluation).await,
         ids([hash('1')])
     );
+    db.execute(
+        "INSERT INTO derivation_text (derivation, compressed_drv) \
+         SELECT id, ''::bytea FROM derivation WHERE left(hash, 1) IN ('b', 'd')",
+    )
+    .await;
+    assert_eq!(
+        exported_column(&db, "derivation_text", "hash", evaluation).await,
+        ids([hash('b')])
+    );
     let own_cached_path = db
         .rows::<cached_path::Entity>()
         .await

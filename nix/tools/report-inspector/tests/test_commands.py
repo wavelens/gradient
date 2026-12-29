@@ -33,6 +33,7 @@ def build_report(path, *, schema_version: int = SUPPORTED_SCHEMA, with_instance:
         CREATE TABLE derivation_output (derivation TEXT, hash TEXT);
         CREATE TABLE derivation_input_source (derivation TEXT, hash TEXT);
         CREATE TABLE cached_path (hash TEXT);
+        CREATE TABLE derivation_text (hash TEXT);
         CREATE TABLE derivation_build (id TEXT, derivation TEXT, status INTEGER,
             cache_available INTEGER, probed INTEGER, fetchable INTEGER, blocking_deps INTEGER,
             wanted INTEGER, missing_runtime_deps INTEGER);
@@ -108,7 +109,9 @@ def build_report(path, *, schema_version: int = SUPPORTED_SCHEMA, with_instance:
         """
         ALTER TABLE derivation ADD COLUMN hash TEXT;
         UPDATE derivation SET hash = 'drv-' || id;
-        INSERT INTO cached_path SELECT hash FROM derivation WHERE id <> 'd11';
+        INSERT INTO cached_path SELECT hash FROM derivation WHERE id NOT IN ('d4', 'd11');
+        INSERT INTO derivation_text SELECT hash FROM derivation WHERE id = 'd4';
+        INSERT INTO derivation_input_source SELECT 'd4', hash FROM derivation WHERE id = 'd4';
         ALTER TABLE derivation_build ADD COLUMN probed_at TEXT;
         UPDATE derivation_build SET probed_at = '2026-08-31T23:48:00'
             WHERE probed AND id <> 'b12';
