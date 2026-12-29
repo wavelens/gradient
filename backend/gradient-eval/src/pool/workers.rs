@@ -226,7 +226,9 @@ impl EvalWorkerPool {
 
     async fn wait_for_start(&self, thunks: &Arc<LiveThunks>) -> Result<EvaluatorInUseGuard> {
         let waiting = self.start_order.wait_for_start(thunks);
+        let mut next_memory_check = tokio::time::Instant::now();
         loop {
+            let evaluator_place_freed = self.start_order.evaluator_place_freed();
             if self.shutting_down.load(Ordering::SeqCst) {
                 bail!("The evaluator pool has shut down.");
             }
@@ -234,21 +236,22 @@ impl EvalWorkerPool {
             if let Some(in_use) = waiting.try_start_evaluator(allowed.min(self.max)) {
                 return Ok(in_use);
             }
-            if allowed >= self.max || self.in_use_count() < allowed {
-                tokio::time::sleep(PRESSURE_BACKOFF).await;
-                continue;
+            if tokio::time::Instant::now() >= next_memory_check {
+                if allowed < self.max && self.in_use_count() >= allowed {
+                    if !lock(&self.measured_evaluators).is_empty()
+                        && !self
+                            .memory_wait_warning_logged
+                            .swap(true, Ordering::Relaxed)
+                    {
+                        warn!(
+                            "Not enough memory for all evaluators. New calls wait until a running evaluator finishes."
+                        );
+                    }
+                    self.release_idle().await;
+                }
+                next_memory_check = tokio::time::Instant::now() + PRESSURE_BACKOFF;
             }
-            if !lock(&self.measured_evaluators).is_empty()
-                && !self
-                    .memory_wait_warning_logged
-                    .swap(true, Ordering::Relaxed)
-            {
-                warn!(
-                    "Not enough memory for all evaluators. New calls wait until a running evaluator finishes."
-                );
-            }
-            self.release_idle().await;
-            tokio::time::sleep(PRESSURE_BACKOFF).await;
+            let _ = tokio::time::timeout_at(next_memory_check, evaluator_place_freed).await;
         }
     }
 
@@ -1104,6 +1107,36 @@ pub(super) mod tests {
         }
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn freed_evaluator_places_are_taken_without_waiting_for_the_poll() {
+        let pool = pool(2);
+        let [a, b]: [Arc<LiveThunks>; 2] = Default::default();
+        let running = [
+            pool.wait_for_start(&a).await.unwrap(),
+            pool.wait_for_start(&a).await.unwrap(),
+        ];
+        let start = |evaluation| {
+            let pool = &pool;
+            async move {
+                let in_use = pool.wait_for_start(evaluation).await.unwrap();
+                (in_use, tokio::time::Instant::now())
+            }
+        };
+        let finish_calls = async {
+            tokio::time::sleep(PRESSURE_BACKOFF / 4).await;
+            drop(running);
+            tokio::time::Instant::now()
+        };
+
+        let ((_b, b_started_at), (_a, a_started_at), freed_at) =
+            tokio::join!(start(&b), start(&a), finish_calls);
+
+        for started_at in [a_started_at, b_started_at] {
+            let waited = started_at - freed_at;
+            assert!(waited < PRESSURE_BACKOFF / 10, "{waited:?}");
+        }
+    }
+
     async fn run_two_evaluation_calls(allowed: usize, call_seconds: [u64; 2]) -> Vec<(u64, usize)> {
         let pool = pool(8);
         (0..allowed).for_each(|_| pool.push_for_test(fake_worker()));
@@ -1177,7 +1210,7 @@ pub(super) mod tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
     async fn waiting_calls_leave_the_other_evaluation_its_loaded_evaluator() {
         let pool = Arc::new(pool(16));
         let target = placeholder_repo_eval_target();

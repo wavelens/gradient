@@ -7,6 +7,8 @@
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
+use tokio::sync::Notify;
+use tokio::sync::futures::Notified;
 use tokio::time::Instant;
 
 use super::live_thunks::LiveThunks;
@@ -15,7 +17,10 @@ use super::lock;
 const SINGLE_EVALUATOR_HOLD_SECONDS: u64 = 10;
 
 #[derive(Debug, Default)]
-pub(super) struct EvaluatorStartOrder(Mutex<Vec<EvaluationEntry>>);
+pub(super) struct EvaluatorStartOrder {
+    entries: Mutex<Vec<EvaluationEntry>>,
+    evaluator_place_freed: Notify,
+}
 
 #[derive(Debug)]
 struct EvaluationEntry {
@@ -48,7 +53,7 @@ impl EvaluatorStartOrder {
         self: &Arc<Self>,
         evaluation: &Arc<LiveThunks>,
     ) -> WaitForStartGuard {
-        let mut entries = lock(&self.0);
+        let mut entries = lock(&self.entries);
         entries.retain(|entry| entry.evaluation.strong_count() > 0);
         match entries.iter_mut().find(|entry| entry.is_for(evaluation)) {
             Some(entry) => entry.waiting_calls += 1,
@@ -66,15 +71,19 @@ impl EvaluatorStartOrder {
         }
     }
 
+    pub(super) fn evaluator_place_freed(&self) -> Notified<'_> {
+        self.evaluator_place_freed.notified()
+    }
+
     pub(super) fn in_use_count(&self) -> usize {
-        lock(&self.0)
+        lock(&self.entries)
             .iter()
             .map(|entry| entry.active_evaluators)
             .sum()
     }
 
     pub(super) fn has_in_use_or_waiting(&self) -> bool {
-        lock(&self.0)
+        lock(&self.entries)
             .iter()
             .any(|entry| entry.active_evaluators + entry.waiting_calls > 0)
     }
@@ -84,7 +93,7 @@ impl EvaluatorStartOrder {
         evaluation: &Arc<LiveThunks>,
         change: impl FnOnce(&mut EvaluationEntry),
     ) {
-        if let Some(entry) = lock(&self.0)
+        if let Some(entry) = lock(&self.entries)
             .iter_mut()
             .find(|entry| entry.is_for(evaluation))
         {
@@ -100,7 +109,7 @@ pub(super) struct WaitForStartGuard {
 
 impl WaitForStartGuard {
     pub(super) fn try_start_evaluator(&self, allowed: usize) -> Option<EvaluatorInUseGuard> {
-        let mut entries = lock(&self.order.0);
+        let mut entries = lock(&self.order.entries);
         let in_use: usize = entries.iter().map(|entry| entry.active_evaluators).sum();
         let own = entries
             .iter()
@@ -118,6 +127,10 @@ impl WaitForStartGuard {
             own.first_call_end_time = None;
         }
         own.active_evaluators += 1;
+        drop(entries);
+        if in_use + 1 < allowed {
+            self.order.evaluator_place_freed.notify_waiters();
+        }
         Some(EvaluatorInUseGuard {
             order: Arc::clone(&self.order),
             evaluation: Arc::clone(&self.evaluation),
@@ -145,5 +158,6 @@ impl Drop for EvaluatorInUseGuard {
             entry.last_used_at = now;
             entry.first_call_end_time.get_or_insert(now);
         });
+        self.order.evaluator_place_freed.notify_waiters();
     }
 }
