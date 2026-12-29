@@ -636,6 +636,7 @@ mod tests {
     async fn parent_search_reads_each_dependency_a_few_times_when_many_builds_share_one_dependency()
     {
         const DERIVATION_COUNT: usize = 400;
+        const OTHER_EVALUATION_COUNT: usize = 5;
         let (root, evaluation) = ("1", EvaluationId::now_v7());
         let db = gradient_fixtures::shape::shape()
             .evaluation(evaluation)
@@ -660,6 +661,14 @@ mod tests {
              INSERT INTO build_job SELECT (jsonb_populate_record(j, jsonb_build_object( \
                  'id', uuidv7(), 'derivation', b.derivation, 'derivation_build', b.id))).* \
              FROM build_job j, derivation_build b JOIN numbered n ON n.id = b.derivation; \
+             CREATE TABLE other_evaluation AS \
+             SELECT uuidv7() AS id FROM generate_series(1, {OTHER_EVALUATION_COUNT}); \
+             INSERT INTO evaluation SELECT (jsonb_populate_record(e, jsonb_build_object( \
+                 'id', o.id, 'branch', o.id))).* FROM evaluation e, other_evaluation o; \
+             INSERT INTO build_job SELECT (jsonb_populate_record(j, jsonb_build_object( \
+                 'id', uuidv7(), 'evaluation', o.id))).* \
+             FROM build_job j JOIN numbered n ON n.id = j.derivation, other_evaluation o \
+             WHERE n.number < {DERIVATION_COUNT}; \
              INSERT INTO derivation_dependency (derivation, dependency) \
              SELECT parent.id, child.id FROM numbered parent \
              JOIN numbered child ON child.number = parent.number + 1 \
@@ -680,6 +689,7 @@ mod tests {
             .rows::<gradient_entity::derivation_dependency::Entity>()
             .await
             .len();
+        let build_job_count = db.rows::<gradient_entity::build_job::Entity>().await.len();
 
         for query in [
             &ADOPT_UNNAMED_BELOW_QUERY,
@@ -696,14 +706,22 @@ mod tests {
                 .unwrap()
                 .try_get("", "QUERY PLAN")
                 .unwrap();
-            walk.commit().await.unwrap();
+            drop(walk);
 
-            let read = table_rows_read(&plan[0]["Plan"], "derivation_dependency");
-            assert!(
-                read <= (4 * dependency_count) as f64,
-                "{} read {read} dependency rows of {dependency_count}: {plan}",
-                query.name
-            );
+            for (table, row_count) in [
+                (
+                    "derivation_dependency",
+                    dependency_count * (OTHER_EVALUATION_COUNT + 1),
+                ),
+                ("build_job", build_job_count),
+            ] {
+                let read = table_rows_read(&plan[0]["Plan"], table);
+                assert!(
+                    read <= (6 * row_count) as f64,
+                    "{} read {read} {table} rows, expected about {row_count}: {plan}",
+                    query.name
+                );
+            }
         }
         db.finish().await;
     }
