@@ -20,8 +20,9 @@ use tokio::task::JoinHandle;
 use tracing::{debug, trace, warn};
 
 use crate::ipc::{
-    AttrError, DiscoveryShard, EVAL_IPC_VERSION, EvalRequest, EvalResponse, FlakeEvalTarget,
-    MAX_FRAME_BYTES, ResolvedItem, decode_response, encode_request, write_frame,
+    AttrError, DependencyDescriptionQuery, DerivationMetaReport, DiscoveryShard, EVAL_IPC_VERSION,
+    EvalRequest, EvalResponse, FlakeEvalTarget, MAX_FRAME_BYTES, ResolvedItem, decode_response,
+    encode_request, write_frame,
 };
 use crate::stats::StatsDelta;
 
@@ -757,6 +758,25 @@ impl EvalWorker {
             dependencies,
             |resp| match resp {
                 EvalResponse::LockNestedOk { flake_lock } => Ok(flake_lock),
+                other => Err(Box::new(other)),
+            },
+        )
+        .await
+    }
+
+    pub(super) async fn dependency_descriptions(
+        &mut self,
+        eval_target: FlakeEvalTarget,
+        query: DependencyDescriptionQuery,
+        dependencies: &dyn EvalDependencies,
+    ) -> Result<Vec<DerivationMetaReport>> {
+        self.served = true;
+        self.call(
+            EvalRequest::DependencyDescriptions { eval_target, query },
+            "DependencyDescriptions",
+            dependencies,
+            |resp| match resp {
+                EvalResponse::DependencyDescriptions(rows) => Ok(rows),
                 other => Err(Box::new(other)),
             },
         )

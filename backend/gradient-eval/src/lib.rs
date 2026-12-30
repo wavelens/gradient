@@ -4,6 +4,8 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+mod dependency_descriptions;
+pub use dependency_descriptions::FailedDerivationSummary;
 pub mod eval_worker;
 pub mod exec_app;
 pub mod flake_walk;

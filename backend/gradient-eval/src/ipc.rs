@@ -158,6 +158,11 @@ pub enum EvalRequest {
         eval_target: FlakeEvalTarget,
         updated_inputs: Vec<String>,
     },
+    DependencyDescriptions {
+        #[serde(flatten)]
+        eval_target: FlakeEvalTarget,
+        query: DependencyDescriptionQuery,
+    },
     FetchInput {
         request: String,
         #[serde(default)]
@@ -200,6 +205,7 @@ pub enum EvalResponse {
     LockNestedOk {
         flake_lock: String,
     },
+    DependencyDescriptions(Vec<DerivationMetaReport>),
     FetchOk {
         response: String,
     },
@@ -263,6 +269,69 @@ pub struct ExecApp {
 pub struct ExecAppFile {
     pub path: String,
     pub content: String,
+}
+
+#[derive(
+    Debug,
+    Clone,
+    Default,
+    PartialEq,
+    Eq,
+    Archive,
+    RkyvSerialize,
+    RkyvDeserialize,
+    Serialize,
+    Deserialize,
+)]
+#[rkyv(derive(Debug))]
+pub struct DependencyDescriptionQuery {
+    #[serde(default)]
+    pub attribute_paths: Vec<String>,
+    #[serde(default)]
+    pub packages: Vec<NixpkgsPackageQuery>,
+}
+
+#[derive(
+    Debug,
+    Clone,
+    Default,
+    PartialEq,
+    Eq,
+    Archive,
+    RkyvSerialize,
+    RkyvDeserialize,
+    Serialize,
+    Deserialize,
+)]
+#[rkyv(derive(Debug))]
+pub struct NixpkgsPackageQuery {
+    pub system: String,
+    pub names: Vec<String>,
+}
+
+#[derive(
+    Debug,
+    Clone,
+    Default,
+    PartialEq,
+    Eq,
+    Archive,
+    RkyvSerialize,
+    RkyvDeserialize,
+    Serialize,
+    Deserialize,
+)]
+#[rkyv(derive(Debug))]
+pub struct DerivationMetaReport {
+    pub drv_path: String,
+    pub license_json: Option<String>,
+    pub homepage: Option<String>,
+    pub source_urls: Vec<String>,
+    pub cpe: Option<String>,
+    pub purls: Vec<String>,
+    pub pname: Option<String>,
+    pub src_path: Option<String>,
+    pub nixpkgs_source_store_path: Option<String>,
 }
 
 pub fn encode_request(req: &EvalRequest) -> Result<AlignedVec, RkyvError> {

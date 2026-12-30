@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use anyhow::{Context as _, Result};
 use async_trait::async_trait;
 use bytes::Bytes;
-use futures::{Stream, TryStreamExt as _};
+use futures::{Stream, StreamExt as _, TryStreamExt as _};
 use gradient_wire::PROTO_VERSIONS;
 use gradient_wire::codec::Proto as _;
 use gradient_wire::messages::{MAX_PROTO_BATCH_BYTES, chunk_by_encoded_size};
@@ -20,9 +20,14 @@ use gradient_wire::types::{
 use harmonia_file_nar::{NarByteStream, NarEvent, parse_nar_stream};
 use sha2::Digest as _;
 use tokio::io::AsyncBufReadExt as _;
+use tokio_util::sync::CancellationToken;
 
 use super::compute::{RunningComputeJob, Step};
 use super::failure::BuildError;
+use super::output_names::{decode_file_name, make_paths_unique};
+
+pub(super) const OUTPUT_FILES_READ_STOPPED: &str =
+    "The job stopped before reading all files of the output.";
 
 enum RunningHash {
     Blake3(Box<blake3::Hasher>),
@@ -84,16 +89,14 @@ fn finish_all(hashers: Vec<RunningHash>) -> Vec<HashValue> {
     hashers.into_iter().map(RunningHash::finish).collect()
 }
 
-fn join_relative_path(directories: &[Option<String>], name: &[u8]) -> Option<String> {
-    let mut parts = Vec::with_capacity(directories.len());
-    for directory in directories.iter().skip(1) {
-        parts.push(directory.as_deref()?);
-    }
-    let name = std::str::from_utf8(name).ok()?;
-    if !name.is_empty() {
-        parts.push(name);
-    }
-    Some(parts.join("/"))
+fn join_relative_path(directories: &[Bytes], name: &[u8]) -> String {
+    let parts: Vec<&[u8]> = directories
+        .iter()
+        .skip(1)
+        .map(Bytes::as_ref)
+        .chain(std::iter::once(name).filter(|name| !name.is_empty()))
+        .collect();
+    decode_file_name(&parts.join(&b'/'))
 }
 
 pub(crate) async fn hash_nar_stream<S>(
@@ -107,18 +110,17 @@ where
     let mut nar_sha256 = sha2::Sha256::new();
     let mut nar_hashers = RunningHash::start_all(nar_algorithms);
     let mut files = Vec::new();
-    let mut skipped_non_utf8_files = 0u32;
     {
         let tapped = nar.inspect_ok(|chunk| {
             nar_sha256.update(chunk);
             update_all(&mut nar_hashers, chunk);
         });
         let mut events = std::pin::pin!(parse_nar_stream(tapped));
-        let mut directories: Vec<Option<String>> = Vec::new();
+        let mut directories: Vec<Bytes> = Vec::new();
         while let Some(event) = events.try_next().await? {
             match event {
                 NarEvent::StartDirectory { name } => {
-                    directories.push(std::str::from_utf8(&name).ok().map(str::to_owned));
+                    directories.push(Bytes::copy_from_slice(&name));
                 }
                 NarEvent::EndDirectory => {
                     directories.pop();
@@ -128,10 +130,7 @@ where
                     if file_algorithms.is_empty() {
                         continue;
                     }
-                    let Some(path) = join_relative_path(&directories, &name) else {
-                        skipped_non_utf8_files = skipped_non_utf8_files.saturating_add(1);
-                        continue;
-                    };
+                    let path = join_relative_path(&directories, &name);
                     let mut reader = std::pin::pin!(reader);
                     let mut hashers = RunningHash::start_all(file_algorithms);
                     loop {
@@ -151,31 +150,58 @@ where
             }
         }
     }
+    make_paths_unique(files.iter_mut().map(|file| &mut file.path));
     Ok(OutputPathHashes {
         store_path: String::new(),
         nar_hash: gradient_worker_client::nar::sha256_digest_nix32(&nar_sha256.finalize()),
         nar: finish_all(nar_hashers),
         files,
         complete_file_algorithms: file_algorithms.to_vec(),
-        skipped_non_utf8_files,
+        skipped_non_utf8_files: 0,
     })
 }
 
+pub(super) async fn run_blocking_with_cancel<T: Send + 'static>(
+    work: impl FnOnce(CancellationToken) -> Result<T> + Send + 'static,
+) -> Result<T> {
+    let cancel = CancellationToken::new();
+    let _cancel_on_drop = cancel.clone().drop_guard();
+    tokio::task::spawn_blocking(move || work(cancel)).await?
+}
+
+pub(super) fn hash_nar_until_cancelled(
+    location: PathBuf,
+    nar_algorithms: &[HashAlgorithm],
+    file_algorithms: &[HashAlgorithm],
+    cancel: &CancellationToken,
+) -> io::Result<OutputPathHashes> {
+    let nar = NarByteStream::new(location).map(|chunk| {
+        if cancel.is_cancelled() {
+            return Err(io::Error::other(OUTPUT_FILES_READ_STOPPED));
+        }
+        chunk
+    });
+    tokio::runtime::Handle::current().block_on(hash_nar_stream(
+        nar,
+        nar_algorithms,
+        file_algorithms,
+    ))
+}
+
 pub(crate) async fn hash_store_path(
+    location: PathBuf,
     store_path: String,
     nar_algorithms: Vec<HashAlgorithm>,
     file_algorithms: Vec<HashAlgorithm>,
 ) -> Result<OutputPathHashes> {
-    let runtime = tokio::runtime::Handle::current();
-    tokio::task::spawn_blocking(move || {
-        let nar = NarByteStream::new(PathBuf::from(&store_path));
-        let mut hashes = runtime
-            .block_on(hash_nar_stream(nar, &nar_algorithms, &file_algorithms))
-            .with_context(|| format!("hash the NAR of {store_path}"))?;
+    run_blocking_with_cancel(move |cancel| {
+        let mut hashes =
+            hash_nar_until_cancelled(location, &nar_algorithms, &file_algorithms, &cancel)
+                .with_context(|| format!("hash the NAR of {store_path}"))?;
         hashes.store_path = store_path;
         Ok(hashes)
     })
-    .await?
+    .await
 }
 
 fn report_size(report: &OutputPathHashes) -> usize {
@@ -277,9 +303,10 @@ impl Step for Hash {
             return Ok(());
         }
         let mut reports = Vec::new();
-        for store_path in job.fetch_outputs_with_gc_roots().await? {
+        for store_path in job.read_output_paths() {
+            let location = job.readable_output_path(&store_path).await?;
             reports.push(
-                hash_store_path(store_path, self.nar.clone(), self.files.clone())
+                hash_store_path(location, store_path, self.nar.clone(), self.files.clone())
                     .await
                     .map_err(BuildError::transient)?,
             );
@@ -496,12 +523,38 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn non_utf8_names_are_skipped_and_counted() {
+    async fn an_archive_with_a_latin_1_name_has_its_sha512() {
+        let dir = tempfile::tempdir().unwrap();
+        let name = std::ffi::OsStr::from_bytes(b"r\xe9sum\xe9.zip");
+        std::fs::write(dir.path().join(name), "hello\n").unwrap();
+
+        let hashes = hash_nar_stream(
+            NarByteStream::new(dir.path().to_path_buf()),
+            &[],
+            &[HashAlgorithm::Sha512],
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            hashes.files,
+            vec![FileHash {
+                path: "r\u{fffd}sum\u{fffd}.zip".to_owned(),
+                hashes: values(&HELLO_DIGESTS[1..2]),
+            }]
+        );
+        assert_eq!(hashes.skipped_non_utf8_files, 0);
+    }
+
+    #[tokio::test]
+    async fn names_that_become_equal_get_a_number() {
         let dir = fixture();
         let odd = dir.path().join(std::ffi::OsStr::from_bytes(b"caf\xe9"));
         std::fs::create_dir(&odd).unwrap();
         std::fs::write(odd.join("inside"), "x").unwrap();
-        std::fs::write(dir.path().join(std::ffi::OsStr::from_bytes(b"\xff")), "y").unwrap();
+        for name in [b"\xfe", b"\xff"] {
+            std::fs::write(dir.path().join(std::ffi::OsStr::from_bytes(name)), "y").unwrap();
+        }
 
         let hashes = hash_nar_stream(
             NarByteStream::new(dir.path().to_path_buf()),
@@ -511,9 +564,17 @@ mod tests {
         .await
         .unwrap();
 
-        assert_eq!(hashes.skipped_non_utf8_files, 2);
         let paths: Vec<&str> = hashes.files.iter().map(|f| f.path.as_str()).collect();
-        assert_eq!(paths, ["bin/run", "hello"]);
+        assert_eq!(
+            paths,
+            [
+                "bin/run",
+                "caf\u{fffd}/inside",
+                "hello",
+                "\u{fffd}~1",
+                "\u{fffd}~2",
+            ]
+        );
     }
 
     #[tokio::test]
@@ -554,13 +615,16 @@ mod tests {
     #[tokio::test]
     async fn a_store_path_is_hashed_from_disk() {
         let dir = fixture();
-        let store_path = dir.path().to_str().unwrap().to_owned();
+        let hashes = hash_store_path(
+            dir.path().to_path_buf(),
+            "/nix/store/a".to_owned(),
+            vec![HashAlgorithm::Md5],
+            vec![],
+        )
+        .await
+        .unwrap();
 
-        let hashes = hash_store_path(store_path.clone(), vec![HashAlgorithm::Md5], vec![])
-            .await
-            .unwrap();
-
-        assert_eq!(hashes.store_path, store_path);
+        assert_eq!(hashes.store_path, "/nix/store/a");
         assert_eq!(hashes.nar, values(&NAR_DIGESTS[2..3]));
     }
 

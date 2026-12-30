@@ -18,8 +18,9 @@ use gradient_types::fetch_source_allowlist_and_request_validation::{
     ALLOWED_URI_SCHEMES_FOR_ALL_REMOTE_SOURCES, check_allowed_uri_prefix_has_remote_nix_scheme,
 };
 use gradient_util::sync::Mutex;
-use gradient_wire::types::License;
-use gradient_wire::types::NixEvaluationFetchUrlAccess;
+use gradient_wire::types::{
+    DependencyDescriptionQuery, DerivationMetaReport, License, NixEvaluationFetchUrlAccess,
+};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -220,6 +221,36 @@ impl WorkerPoolResolver {
     }
 }
 
+fn protocol_query_to_ipc(
+    query: DependencyDescriptionQuery,
+) -> gradient_eval::ipc::DependencyDescriptionQuery {
+    gradient_eval::ipc::DependencyDescriptionQuery {
+        attribute_paths: query.attribute_paths,
+        packages: query
+            .packages
+            .into_iter()
+            .map(|package| gradient_eval::ipc::NixpkgsPackageQuery {
+                system: package.system,
+                names: package.names,
+            })
+            .collect(),
+    }
+}
+
+fn to_protocol_report(report: gradient_eval::ipc::DerivationMetaReport) -> DerivationMetaReport {
+    DerivationMetaReport {
+        drv_path: report.drv_path,
+        license_json: report.license_json,
+        homepage: report.homepage,
+        source_urls: report.source_urls,
+        cpe: report.cpe,
+        purls: report.purls,
+        pname: report.pname,
+        src_path: report.src_path,
+        nixpkgs_source_store_path: report.nixpkgs_source_store_path,
+    }
+}
+
 #[async_trait]
 impl DerivationResolver for WorkerPoolResolver {
     async fn fingerprint(&self, eval_target: &FlakeEvalTarget) -> Result<Option<String>> {
@@ -241,6 +272,24 @@ impl DerivationResolver for WorkerPoolResolver {
                 &self.make_source_dependencies(dependencies),
             )
             .await
+    }
+
+    async fn dependency_descriptions(
+        &self,
+        eval_target: &FlakeEvalTarget,
+        query: DependencyDescriptionQuery,
+        dependencies: &dyn EvalDependencies,
+    ) -> Result<Vec<DerivationMetaReport>> {
+        let reports = self
+            .pool
+            .dependency_descriptions(
+                &eval_target_to_flake_eval_target(eval_target),
+                protocol_query_to_ipc(query),
+                &self.make_source_dependencies(dependencies),
+            )
+            .await?;
+
+        Ok(reports.into_iter().map(to_protocol_report).collect())
     }
 
     async fn list_flake_derivations(
@@ -397,6 +446,53 @@ mod tests {
             gradient_eval::ipc::NixEvaluationFetchUrlAccess::LockedInputsAndUrlPrefixes {
                 allowed_uri_prefixes: schemes,
                 extra_allowed_uri_prefixes: vec!["https://example.com/".to_owned()],
+            }
+        );
+    }
+
+    #[test]
+    fn package_description_types_keep_every_field_across_the_evaluator_boundary() {
+        let query = protocol_query_to_ipc(DependencyDescriptionQuery {
+            attribute_paths: vec!["attribute".into()],
+            packages: vec![gradient_wire::types::NixpkgsPackageQuery {
+                system: "system".into(),
+                names: vec!["name".into()],
+            }],
+        });
+        let report = to_protocol_report(gradient_eval::ipc::DerivationMetaReport {
+            drv_path: "drv_path".into(),
+            license_json: Some("license_json".into()),
+            homepage: Some("homepage".into()),
+            source_urls: vec!["source_url".into()],
+            cpe: Some("cpe".into()),
+            purls: vec!["purl".into()],
+            pname: Some("pname".into()),
+            src_path: Some("src_path".into()),
+            nixpkgs_source_store_path: Some("nixpkgs_source_store_path".into()),
+        });
+
+        assert_eq!(
+            query,
+            gradient_eval::ipc::DependencyDescriptionQuery {
+                attribute_paths: vec!["attribute".into()],
+                packages: vec![gradient_eval::ipc::NixpkgsPackageQuery {
+                    system: "system".into(),
+                    names: vec!["name".into()],
+                }],
+            }
+        );
+        assert_eq!(
+            report,
+            DerivationMetaReport {
+                drv_path: "drv_path".into(),
+                license_json: Some("license_json".into()),
+                homepage: Some("homepage".into()),
+                source_urls: vec!["source_url".into()],
+                cpe: Some("cpe".into()),
+                purls: vec!["purl".into()],
+                pname: Some("pname".into()),
+                src_path: Some("src_path".into()),
+                nixpkgs_source_store_path: Some("nixpkgs_source_store_path".into()),
             }
         );
     }

@@ -23,7 +23,10 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use tracing::warn;
 
-use crate::ipc::{AttrError, DiscoveryShard, FlakeEvalTarget, ResolvedItem};
+use crate::ipc::{
+    AttrError, DependencyDescriptionQuery, DerivationMetaReport, DiscoveryShard, FlakeEvalTarget,
+    ResolvedItem,
+};
 use crate::nix_eval::EvalMode;
 use crate::wildcard_walk::{parse_pattern, segments_to_pattern};
 
@@ -240,26 +243,57 @@ impl EvalPool {
         wildcards: Vec<String>,
         dependencies: &dyn EvalDependencies,
     ) -> Result<(Vec<DiscoveryShard>, Vec<AttrError>)> {
+        let wildcards = &wildcards;
+        self.run_request(eval_target, &wildcards.join(" "), |mut worker| async move {
+            worker
+                .plan(eval_target.clone(), wildcards.clone(), dependencies)
+                .await
+                .inspect_err(|_| worker.mark_dead())
+        })
+        .await
+    }
+
+    pub async fn dependency_descriptions(
+        &self,
+        eval_target: &FlakeEvalTarget,
+        query: DependencyDescriptionQuery,
+        dependencies: &dyn EvalDependencies,
+    ) -> Result<Vec<DerivationMetaReport>> {
+        let query = &query;
+        let attribute_paths = query.attribute_paths.join(" ");
+        self.run_request(eval_target, &attribute_paths, |mut worker| async move {
+            worker
+                .dependency_descriptions(eval_target.clone(), query.clone(), dependencies)
+                .await
+                .inspect_err(|_| worker.mark_dead())
+        })
+        .await
+    }
+
+    async fn run_request<T, F>(
+        &self,
+        eval_target: &FlakeEvalTarget,
+        attribute_paths: &str,
+        request: impl Fn(PooledEvalWorker) -> F,
+    ) -> Result<T>
+    where
+        F: Future<Output = Result<T>>,
+    {
         let mut retry_state = CallRetryState::default();
         let mut paused_duration = PausedDuration::default();
         loop {
-            let mut worker = self
+            let worker = self
                 .workers
                 .acquire_with_retries(&self.thunks, Some((eval_target, None)))
                 .await?;
-            match worker
-                .plan(eval_target.clone(), wildcards.clone(), dependencies)
-                .await
-            {
-                Ok(planned) => return Ok(planned),
+            match request(worker).await {
+                Ok(answer) => return Ok(answer),
                 Err(e) => {
-                    worker.mark_dead();
-                    drop(worker);
                     if !e.is::<EvalWorkerCrash>() {
                         return Err(e);
                     }
                     self.record_attempt_failure(
-                        &wildcards.join(" "),
+                        attribute_paths,
                         &e,
                         &mut retry_state,
                         &mut paused_duration,
@@ -269,7 +303,7 @@ impl EvalPool {
                     }
                     warn!(
                         error = %format!("{e:#}"),
-                        "The evaluator crashed while it planned the evaluation. Trying again with a new process."
+                        "The evaluator crashed. Trying again with a new process."
                     );
                     if let Some(at) = retry_state.retry_not_before {
                         tokio::time::sleep_until(at).await;

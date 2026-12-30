@@ -270,6 +270,24 @@ fn answer_requests<R: Read, W: Write>(
                     }),
                 )
             }
+            EvalRequest::DependencyDescriptions { eval_target, query } => {
+                frames.begin();
+                let described = walkers.with(ev, &eval_target, |walker| {
+                    walker.describe_dependencies(&query)
+                });
+                frames.end(None);
+                or_err(described.map(|(rows, failed)| {
+                    if failed.count > 0 {
+                        tracing::warn!(
+                            count = failed.count,
+                            first_error = failed.first_error,
+                            drv_paths = ?failed.broken_dependency_drv_paths,
+                            "Evaluation failed, so some of the requested derivations don't appear in the package description."
+                        );
+                    }
+                    EvalResponse::DependencyDescriptions(rows)
+                }))
+            }
             EvalRequest::FetchInput {
                 request,
                 git_subprocess_environment,
@@ -430,6 +448,9 @@ fn response_kind(resp: &EvalResponse) -> String {
         }
         EvalResponse::LockNestedOk { flake_lock } => {
             format!("LockNestedOk({} bytes)", flake_lock.len())
+        }
+        EvalResponse::DependencyDescriptions(rows) => {
+            format!("DependencyDescriptions({} rows)", rows.len())
         }
         EvalResponse::FetchOk { response } => format!("FetchOk({response})"),
         EvalResponse::Stats { delta } => format!("Stats({} thunks)", delta.nr_thunks),

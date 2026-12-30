@@ -83,6 +83,10 @@ impl WorkerConfig {
         self.base_dir.join("nar-partial")
     }
 
+    pub fn nar_unpack_dir(&self) -> std::path::PathBuf {
+        self.base_dir.join("unpacked-build-outputs")
+    }
+
     pub fn repositories_dir(&self) -> std::path::PathBuf {
         self.base_dir.join("repositories")
     }

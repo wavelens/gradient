@@ -1,0 +1,16 @@
+[package]
+name = "rust-hello"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+itoa = "=1.0.15"
+
+[profile.release]
+opt-level = "z"
+lto = true
+panic = "abort"
+codegen-units = 1
+strip = true
+
+[workspace]
