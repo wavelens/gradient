@@ -106,7 +106,10 @@ pub(super) async fn run(c: Commit) {
             )
             .await
         }
-        Err(outcome) => Err(outcome),
+        Err(outcome) => {
+            super::abandon_transfer(&c.handles.db, &c.key, c.transfer).await;
+            Err(outcome)
+        }
     };
     drop(verification_slot);
     let outcome = match placed {
@@ -1923,6 +1926,11 @@ mod tests {
         .await;
 
         assert_eq!(state.memory.upload_admission.in_flight(), 0);
+        assert_eq!(
+            partials.staged_len("peer/o").await,
+            0,
+            "no received bytes stay in the staging folder"
+        );
         match gradient_wire::codec::from_bytes::<ServerMessage>(
             sent.try_recv().unwrap(),
             *gradient_wire::PROTO_VERSIONS.end(),
