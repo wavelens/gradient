@@ -55,11 +55,23 @@ pub enum TriggerType {
         sea_orm(num_value = 5)
     )]
     NixChannelPolling = 5,
+    #[cfg_attr(
+        feature = "server-only-sea-orm-and-trait-derives",
+        sea_orm(num_value = 6)
+    )]
+    ReporterPullRequestComment = 6,
 }
 
 impl TriggerType {
     pub fn starts_evaluation_on_evaluated_head(self) -> bool {
         matches!(self, Self::Time | Self::NixChannelPolling)
+    }
+
+    pub fn starts_evaluation_from_git_host_webhook(self) -> bool {
+        matches!(
+            self,
+            Self::ReporterPush | Self::ReporterPullRequest | Self::ReporterPullRequestComment
+        )
     }
 }
 
@@ -68,6 +80,8 @@ pub const DEFAULT_NIX_CHANNEL_POLLING_INTERVAL_SECS: u32 = 3600;
 pub const MAX_TRIGGER_PATH_FILTER_PATTERN_COUNT: usize = 64;
 
 pub const MAX_TRIGGER_PATH_FILTER_PATTERN_CHARACTER_COUNT: usize = 512;
+
+pub const MAX_WORD_CHARACTER_COUNT: usize = 64;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -119,6 +133,11 @@ pub enum TriggerConfig {
         interval_secs: u32,
         #[serde(default)]
         branch: Option<String>,
+    },
+    ReporterPullRequestComment {
+        word: String,
+        #[serde(default)]
+        branches: Vec<String>,
     },
 }
 
@@ -190,6 +209,10 @@ pub enum TriggerConfigError {
     PathFilterHasTooManyPatterns { max_count: usize },
     #[error("pattern for a path filter can't be longer than {max_length} characters")]
     PathFilterPatternTooLong { max_length: usize },
+    #[error(
+        "Keep the trigger word between 1 and {max_length} characters. Use only ASCII letters, digits, '-', '_' and '.'."
+    )]
+    InvalidTriggerWord { max_length: usize },
     #[error("malformed config: {0}")]
     Malformed(#[from] serde_json::Error),
 }
@@ -203,6 +226,7 @@ impl TriggerConfig {
             Self::Time { .. } => TriggerType::Time,
             Self::PostRequest { .. } => TriggerType::PostRequest,
             Self::NixChannelPolling { .. } => TriggerType::NixChannelPolling,
+            Self::ReporterPullRequestComment { .. } => TriggerType::ReporterPullRequestComment,
         }
     }
 
@@ -229,6 +253,7 @@ impl TriggerConfig {
                 cron.parse::<cron::Schedule>()
                     .map_err(|e| TriggerConfigError::InvalidCron(e.to_string()))?;
             }
+            Self::ReporterPullRequestComment { word, .. } => validate_trigger_word(word)?,
             _ => {}
         }
         self.path_filter()
@@ -288,7 +313,9 @@ impl TriggerConfig {
             | Self::ReporterPush { path_filter, .. }
             | Self::ReporterPullRequest { path_filter, .. }
             | Self::PostRequest { path_filter, .. } => Some(path_filter),
-            Self::Time { .. } | Self::NixChannelPolling { .. } => None,
+            Self::Time { .. }
+            | Self::NixChannelPolling { .. }
+            | Self::ReporterPullRequestComment { .. } => None,
         }
     }
 
@@ -310,12 +337,12 @@ impl TriggerConfig {
             | Self::Time { branch, .. }
             | Self::PostRequest { branch, .. }
             | Self::NixChannelPolling { branch, .. } => branch.as_deref(),
-            Self::ReporterPush { branches, .. } | Self::ReporterPullRequest { branches, .. } => {
-                branches
-                    .iter()
-                    .map(String::as_str)
-                    .find(|b| !b.starts_with('!') && !b.contains(['*', '?', '[']))
-            }
+            Self::ReporterPush { branches, .. }
+            | Self::ReporterPullRequest { branches, .. }
+            | Self::ReporterPullRequestComment { branches, .. } => branches
+                .iter()
+                .map(String::as_str)
+                .find(|b| !b.starts_with('!') && !b.contains(['*', '?', '['])),
         }
     }
 
@@ -366,6 +393,10 @@ impl TriggerConfig {
                 require_approval,
                 path_filter,
             },
+            Self::ReporterPullRequestComment { word, .. } => Self::ReporterPullRequestComment {
+                word,
+                branches: vec![branch],
+            },
         }
     }
 
@@ -375,7 +406,9 @@ impl TriggerConfig {
             | Self::Time { branch, .. }
             | Self::PostRequest { branch, .. }
             | Self::NixChannelPolling { branch, .. } => vec![branch.clone()],
-            Self::ReporterPush { branches, .. } | Self::ReporterPullRequest { branches, .. } => {
+            Self::ReporterPush { branches, .. }
+            | Self::ReporterPullRequest { branches, .. }
+            | Self::ReporterPullRequestComment { branches, .. } => {
                 let included: Vec<_> = branches
                     .iter()
                     .filter(|b| !b.starts_with('!'))
@@ -398,6 +431,20 @@ impl TriggerConfig {
             m.remove("type");
         }
         v
+    }
+}
+
+fn validate_trigger_word(word: &str) -> Result<(), TriggerConfigError> {
+    let valid = (1..=MAX_WORD_CHARACTER_COUNT).contains(&word.len())
+        && word
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
+    if valid {
+        Ok(())
+    } else {
+        Err(TriggerConfigError::InvalidTriggerWord {
+            max_length: MAX_WORD_CHARACTER_COUNT,
+        })
     }
 }
 

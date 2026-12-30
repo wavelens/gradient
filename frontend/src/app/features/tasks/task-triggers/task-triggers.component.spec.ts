@@ -102,11 +102,11 @@ describe('TaskTriggersComponent - access gating', () => {
     expect(Array.from(el.querySelectorAll('a')).some((a) => a.textContent?.includes('Repository'))).toBe(false);
   });
 
-  it('offers all five trigger kinds when creating a trigger', () => {
+  it('offers all six trigger kinds when creating a trigger', () => {
     const fixture = setup({ managed: false, canEdit: true, canTrigger: true });
     fixture.componentInstance.startCreate();
     fixture.detectChanges();
-    expect(fixture.componentInstance.typeOptions.map((o) => o.value)).toEqual(['polling', 'reporter_push', 'reporter_pull_request', 'time', 'post_request']);
+    expect(fixture.componentInstance.typeOptions.map((o) => o.value)).toEqual(['polling', 'reporter_push', 'reporter_pull_request', 'reporter_pull_request_comment', 'time', 'post_request']);
     expect(document.querySelector('#trig-type')).not.toBeNull();
   });
 
@@ -425,6 +425,30 @@ describe('TaskTriggersComponent - validation', () => {
     component.form.branch = ' release ';
     component.saveCreate();
     expect(create).toHaveBeenCalledWith('acme', 'demo', { config: { type: 'time', cron: '0 2 * * *', branch: 'release' }, active: true });
+  });
+
+  it('refuses an invalid trigger word and creates a pull request comment trigger with a valid one', () => {
+    const { fixture, component, create } = withCreate();
+    component.startCreate('reporter_pull_request_comment');
+    component.form.word = 'two words';
+    component.saveCreate();
+    fixture.detectChanges();
+    expect(create).not.toHaveBeenCalled();
+    expect(document.querySelector('.gr-dialog')?.textContent).toContain('Use 1 to 64 letters, digits, -, _ or .');
+    expect(document.querySelector('#trig-include-paths')).toBeNull();
+    component.form.word = ' nightly ';
+    component.form.branches = 'main, release/*';
+    component.saveCreate();
+    expect(create).toHaveBeenCalledWith('acme', 'demo', { config: { type: 'reporter_pull_request_comment', word: 'nightly', branches: ['main', 'release/*'] }, active: true });
+  });
+
+  it('shows the comment that fires a pull request comment trigger and loads its word into the edit form', () => {
+    const comment = { ...trigger, id: 't2', type: 'reporter_pull_request_comment' as const, config: { type: 'reporter_pull_request_comment', word: 'nightly', branches: ['main'] } };
+    const { component } = withCreate();
+    expect(component.configSummary(comment as any)).toBe('/gradient trigger nightly / branches: main');
+    component.startEdit(comment as any);
+    expect(component.form.word).toBe('nightly');
+    expect(component.form.branches).toBe('main');
   });
 
   it('describes the schedule in plain words under the cron field and in the list', () => {

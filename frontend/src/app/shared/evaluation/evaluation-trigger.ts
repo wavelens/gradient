@@ -11,6 +11,7 @@ export function getCiTriggerTypeLabel(type: TriggerType): string {
     case 'polling': return 'New commits';
     case 'reporter_push': return 'Push';
     case 'reporter_pull_request': return 'Pull request';
+    case 'reporter_pull_request_comment': return 'Pull request comment';
     case 'time': return 'Schedule (cron)';
     case 'post_request': return 'POST request';
     case 'nix_channel_polling': return 'Nix channel';
@@ -26,7 +27,7 @@ export function getEvaluationTriggerLabel(evaluation: {
   const type = evaluation.trigger?.type;
   const kind = !type
     ? 'Manual'
-    : type === 'reporter_pull_request'
+    : type === 'reporter_pull_request' || type === 'reporter_pull_request_comment'
       ? ['PR', evaluation.pr_number && `#${evaluation.pr_number}`].filter(Boolean).join(' ')
       : getCiTriggerTypeLabel(type);
 

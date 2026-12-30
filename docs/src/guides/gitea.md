@@ -229,6 +229,7 @@ services.gradient.state.tasks.app = {
 |---|---|
 | Open or update a pull request | The head commit of the pull request get evaluated |
 | Comment `/gradient run` | Gradient can start a new evaluation of the head commit. Gradient does not start an evaluation for a fork pull request while maintainer approval is on, even when its author can push. The reply comments from Gradient contain `/gradient run <commit>` for the head commit. |
+| Comment `/gradient trigger <word>` | New evaluation of the head commit by every [pull request comment trigger](../concepts/triggers.md#pull-request-comment) with that word. Fork pull requests need the full commit hash after the word. |
 | Comment `/gradient approve <commit>` | Maintainers approve and evaluate that commit on a fork pull request with pending approval. Use the full 40-character hash. |
 | Approve the review | Maintainers with write permission approve the commit from their latest approving review if pending approvals sit on that commit. Gradient read that commit only from the reviews API, never from the webhook. Newer reviews with a change request from that same maintainer approve nothing. Newer comments-only reviews from that maintainer keep the approval. |
 | Comment `/gradient summary` | One comment with the built, failed and unchanged packages, updated after every push |

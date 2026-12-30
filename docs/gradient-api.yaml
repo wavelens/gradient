@@ -8459,7 +8459,7 @@ paths:
         - `merge_group` - `checks_requested` evaluates the merge group head on every push
           trigger whose branch filter matches the queue's base branch.
         - `check_run` - the "Approve and Run" action clears a fork-PR approval gate.
-        - `issue_comment` - `/gradient run` / `/gradient approve` / `/gradient summary` / `/gradient abort` maintainer commands.
+        - `issue_comment` - `/gradient run` / `/gradient trigger` / `/gradient approve` / `/gradient summary` / `/gradient abort` maintainer commands.
         - `pull_request_review` - a maintainer's approving review clears a fork-PR approval gate.
         - `installation` / `installation_repositories` - Create or update the connection to the Git host for the installation's instance. Delete that connection after installation removal. Suspension of the installation turns the connection off.
         - `ping` - always returns 200.
@@ -30472,6 +30472,21 @@ components:
             type: string
             enum:
             - nix_channel_polling
+      - type: object
+        required:
+        - word
+        - type
+        properties:
+          word:
+            type: string
+          branches:
+            type: array
+            items:
+              type: string
+          type:
+            type: string
+            enum:
+            - reporter_pull_request_comment
     TriggerFiringQueuedResponse:
       type: object
       required:
@@ -30533,6 +30548,7 @@ components:
       - time
       - post_request
       - nix_channel_polling
+      - reporter_pull_request_comment
     UnmetRequirement:
       type: object
       required:

@@ -268,21 +268,20 @@ fn validate_task_git_host_connection_reference(
     }
 
     let has_reporter_trigger = task.triggers.iter().flatten().any(|trigger| {
-        matches!(
-            trigger.trigger_type,
-            TriggerType::ReporterPush | TriggerType::ReporterPullRequest
-        )
+        trigger
+            .trigger_type
+            .starts_evaluation_from_git_host_webhook()
     });
     if has_reporter_trigger {
         match (name, connection) {
             (None, _) => errors.push(
                 format!("tasks.{}.triggers", task.name),
-                "The `reporter_push` and `reporter_pull_request` triggers require the task's `git_host_connection`.",
+                "The `reporter_push`, `reporter_pull_request` and `reporter_pull_request_comment` triggers require the task's `git_host_connection`.",
             ),
             (Some(_), Some(connection)) if !connection.receives_events => errors.push(
                 format!("tasks.{}.triggers", task.name),
                 format!(
-                    "The reporter_push/reporter_pull_request triggers need a connection to a git host with receives_events set. '{}' does not have that setting.",
+                    "The reporter_push/reporter_pull_request/reporter_pull_request_comment triggers need a connection to a git host with receives_events set. '{}' does not have that setting.",
                     connection.name
                 ),
             ),

@@ -8,7 +8,10 @@ use super::approval::{
     PullRequestApprovalContext, abort_branch_evaluations,
     approve_approval_and_start_approved_commit_evaluation, login_can_push_to_repository,
 };
-use super::fanout::trigger_pr_for_connection;
+use super::fanout::{
+    load_trigger_task, parse_trigger_config, trigger_comment_for_connection,
+    trigger_pr_for_connection,
+};
 use super::installation::{resolve_github_app_targets, task_serves_repository};
 use super::payloads::{CommentPayload, GitlabNoteAttrs};
 use super::response::TaskEvaluationNotStartedReason;
@@ -20,10 +23,11 @@ use gradient_db::WebDb;
 use gradient_db::fork_pull_request_approvals as approvals;
 use gradient_scheduler::Scheduler;
 use gradient_types::input::InputError;
+use gradient_types::triggers::{TriggerConfig, TriggerType};
 use gradient_types::wildcard::Wildcard;
 use gradient_types::*;
 use serde::Deserialize;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use tracing::{debug, info, warn};
 
@@ -310,6 +314,17 @@ async fn handle_comment_for_connection(ctx: &CommentRoute<'_>) -> WebResult<bool
         }
         PullRequestCommentCommandOutcome::ValidMaintainerCommand => {}
     }
+    if let GradientCommand::TriggerRun { word, .. } = ctx.cmd
+        && let Some(words) = trigger_words_for_unknown_reply(ctx, word).await?
+    {
+        post_reply_comment_on_pull_request(
+            ctx,
+            probe_task,
+            &build_reply_comment_for_unknown_trigger_word(&words),
+        )
+        .await;
+        return Ok(false);
+    }
 
     match ctx.cmd {
         GradientCommand::Summary => return Ok(enable_summaries(ctx, &task_ids).await),
@@ -317,7 +332,9 @@ async fn handle_comment_for_connection(ctx: &CommentRoute<'_>) -> WebResult<bool
             let branch = branch_key::pull_request(ctx.pr_number);
             return abort_branch_evaluations(ctx.ci, ctx.scheduler, &task_ids, &branch, None).await;
         }
-        GradientCommand::Run { .. } | GradientCommand::Approve { .. } => {}
+        GradientCommand::Run { .. }
+        | GradientCommand::Approve { .. }
+        | GradientCommand::TriggerRun { .. } => {}
     }
     let Some(snapshot) =
         fetch_pr_snapshot(ctx.ci, &task_ids, ctx.owner, ctx.repo, ctx.pr_number).await
@@ -493,7 +510,8 @@ fn decide_allowed_comment_action(
         CommitSpecifiedInCommentCommand::FullCommitHash(hash) => Some(hash),
         CommitSpecifiedInCommentCommand::NoCommitHashSpecified => None,
     };
-    if let Some(commit) = named_commit
+    if !matches!(cmd, GradientCommand::TriggerRun { .. })
+        && let Some(commit) = named_commit
         && pending_approvals
             .iter()
             .any(|pending| &pending.commit_hash == commit)
@@ -503,10 +521,12 @@ fn decide_allowed_comment_action(
         );
     }
     match (cmd, named_commit) {
-        (GradientCommand::Run { .. }, None) => {
+        (GradientCommand::Run { .. } | GradientCommand::TriggerRun { .. }, None) => {
             MaintainerCommentCommandDecision::StartPullRequestHeadCommitEvaluation
         }
-        (GradientCommand::Run { .. }, Some(commit)) if commit.as_slice() == head_sha => {
+        (GradientCommand::Run { .. } | GradientCommand::TriggerRun { .. }, Some(commit))
+            if commit.as_slice() == head_sha =>
+        {
             MaintainerCommentCommandDecision::StartPullRequestHeadCommitEvaluation
         }
         (GradientCommand::Approve { .. }, _) if pending_approvals.is_empty() => {
@@ -575,21 +595,50 @@ async fn load_pending_maintainer_approval_commit_hashes_for_pull_request_tasks(
     Ok(pending_commits)
 }
 
-fn build_reply_comment_for_commit_not_matching_head(
-    cmd: &GradientCommand,
-    head_sha: &str,
-) -> String {
+fn reply_command_with_commit_hash(cmd: &GradientCommand, head_sha: &str) -> String {
     let head_sha = head_sha.to_ascii_lowercase();
-    let command = match cmd {
+    match cmd {
         GradientCommand::Run {
             wildcard: Some(wildcard),
             ..
         } => format!("/gradient run {head_sha} {wildcard}"),
         GradientCommand::Run { .. } => format!("/gradient run {head_sha}"),
+        GradientCommand::TriggerRun { word, .. } => format!("/gradient trigger {word} {head_sha}"),
         _ => format!("/gradient approve {head_sha}"),
-    };
+    }
+}
+
+fn build_reply_comment_for_started_and_awaiting_approval(
+    cmd: &GradientCommand,
+    head_sha: &str,
+) -> String {
+    let command = reply_command_with_commit_hash(cmd, head_sha);
+    format!(
+        "Gradient started some evaluations. Other tasks need approval of this fork commit first. Use the comment below to start them for the current HEAD commit.\n\n```\n{command}\n```"
+    )
+}
+
+fn build_reply_comment_for_commit_not_matching_head(
+    cmd: &GradientCommand,
+    head_sha: &str,
+) -> String {
+    let command = reply_command_with_commit_hash(cmd, head_sha);
     format!(
         "Gradient did not run anything. The comment named no commit, a short hash, or a commit other than the pull request HEAD. Use a full 40-character commit hash in the command. Use the comment below to target the current HEAD commit.\n\n```\n{command}\n```"
+    )
+}
+
+fn build_reply_comment_for_unknown_trigger_word(configured_words: &[String]) -> String {
+    if configured_words.is_empty() {
+        return "Gradient did not run anything. This repository has no active trigger for pull request comments.".to_owned();
+    }
+    let words = configured_words
+        .iter()
+        .map(|word| format!("`{word}`"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "Gradient did not run anything. No active trigger in this repository has that word. The configured trigger words are {words}."
     )
 }
 
@@ -604,6 +653,8 @@ fn build_bare_approve_reply_comment_when_head_commit_recorded_too_recently(
         "Gradient approved nothing. Gradient recorded {head}, the HEAD commit of the pull request, at {recorded_at} UTC. The gap to this comment is less than {margin} seconds. Commands to approve without a commit hash need a HEAD commit that Gradient recorded at least {margin} seconds before this comment. Use the comment below to approve this commit.\n\n```\n/gradient approve {head}\n```"
     )
 }
+
+const TARGET_BRANCH_FILTERED_REPLY_COMMENT: &str = "Gradient did not run anything. The branch filters of the triggers with that word exclude the target branch of this pull request.";
 
 const CLOSED_PULL_REQUEST_REPLY_COMMENT: &str = "Gradient did not run anything. The pull request is closed. Reopen the pull request, then repeat the command.";
 
@@ -705,39 +756,76 @@ async fn run_fresh_evaluation(
         warn!(
             connection_id = %ctx.connection_id,
             pr_number = ctx.pr_number,
-            "/gradient run: no repository URL in the comment payload"
+            "/gradient comment: no repository URL in the comment payload"
         );
         return Ok(false);
     }
-    let outcome = trigger_pr_for_connection(
-        ctx.ci,
-        ctx.scheduler,
-        ctx.connection_id,
-        ctx.repository_urls,
-        snapshot.base_branch.as_deref(),
-        "synchronize",
-        commit_hash,
-        snapshot.title.clone(),
-        Some(ctx.sender.to_string()),
-        approval_ctx,
-        snapshot.head_clone_url.clone(),
-        true,
-        ctx.wildcard_override.clone(),
-        build_source_comment_for_pull_request_command(ctx.reaction_target.as_ref()),
-    )
-    .await?;
+    let source_comment =
+        build_source_comment_for_pull_request_command(ctx.reaction_target.as_ref());
+    let outcome = if let GradientCommand::TriggerRun { word, .. } = ctx.cmd {
+        trigger_comment_for_connection(
+            ctx.ci,
+            ctx.scheduler,
+            ctx.connection_id,
+            ctx.repository_urls,
+            word,
+            &snapshot,
+            commit_hash,
+            ctx.sender,
+            approval_ctx,
+            source_comment,
+        )
+        .await?
+    } else {
+        trigger_pr_for_connection(
+            ctx.ci,
+            ctx.scheduler,
+            ctx.connection_id,
+            ctx.repository_urls,
+            snapshot.base_branch.as_deref(),
+            "synchronize",
+            commit_hash,
+            snapshot.title.clone(),
+            Some(ctx.sender.to_string()),
+            approval_ctx,
+            snapshot.head_clone_url.clone(),
+            true,
+            ctx.wildcard_override.clone(),
+            source_comment,
+        )
+        .await?
+    };
     if outcome.skipped.iter().any(|skipped| {
         matches!(
             skipped.reason,
             TaskEvaluationNotStartedReason::ForkPullRequestCommitWaitsForMaintainerApproval
         )
     }) {
-        post_refusal_reply_comment_with_command_naming_head_commit(
-            ctx,
-            probe_task,
-            &snapshot.head_sha,
-        )
-        .await;
+        if outcome.queued.is_empty() {
+            post_refusal_reply_comment_with_command_naming_head_commit(
+                ctx,
+                probe_task,
+                &snapshot.head_sha,
+            )
+            .await;
+        } else {
+            post_reply_comment_on_pull_request(
+                ctx,
+                probe_task,
+                &build_reply_comment_for_started_and_awaiting_approval(ctx.cmd, &snapshot.head_sha),
+            )
+            .await;
+        }
+    } else if matches!(ctx.cmd, GradientCommand::TriggerRun { .. })
+        && outcome.queued.is_empty()
+        && !outcome.skipped.is_empty()
+        && outcome
+            .skipped
+            .iter()
+            .all(|skipped| matches!(skipped.reason, TaskEvaluationNotStartedReason::Filter))
+    {
+        post_reply_comment_on_pull_request(ctx, probe_task, TARGET_BRANCH_FILTERED_REPLY_COMMENT)
+            .await;
     }
     if !outcome.queued.is_empty() {
         info!(
@@ -746,14 +834,14 @@ async fn run_fresh_evaluation(
             sender = %ctx.sender,
             wildcard_override = ctx.wildcard_override.as_deref(),
             queued = outcome.queued.len(),
-            "/gradient run created fresh evaluation"
+            "The /gradient comment created a new evaluation."
         );
         Ok(true)
     } else {
         debug!(
             connection_id = %ctx.connection_id,
             pr_number = ctx.pr_number,
-            "/gradient run: trigger fan-out queued nothing"
+            "/gradient comment: trigger fan-out queued nothing"
         );
         Ok(false)
     }
@@ -828,6 +916,67 @@ pub(super) async fn load_active_pull_request_tasks_for_event_repository(
     Ok(filter_task_ids_by_repository_url_owner_and_name(
         task_ids, &tasks, owner, repo,
     ))
+}
+
+/// Connections to the same repository each own a separate webhook for a single comment. The other connections stay silent when one connection can match that word, because that connection can start the evaluation.
+async fn trigger_words_for_unknown_reply(
+    ctx: &CommentRoute<'_>,
+    comment_word: &str,
+) -> WebResult<Option<Vec<String>>> {
+    let db = &ctx.ci.db.web_db;
+    let has_word = |words: &[String]| {
+        words
+            .iter()
+            .any(|word| word.eq_ignore_ascii_case(comment_word))
+    };
+    let own_words = load_repo_trigger_words(db, ctx.connection_id, ctx.owner, ctx.repo).await?;
+    if has_word(&own_words) {
+        return Ok(None);
+    }
+    let other_connections: BTreeSet<_> =
+        gradient_db::triggers::list_other_active_git_host_connections_with_trigger_type_on_tasks(
+            db,
+            ctx.connection_id,
+            TriggerType::ReporterPullRequestComment,
+        )
+        .await?
+        .into_iter()
+        .filter(|(_, repository)| task_serves_repository(repository, ctx.owner, ctx.repo))
+        .map(|(connection_id, _)| connection_id)
+        .collect();
+    for connection_id in other_connections {
+        let words = load_repo_trigger_words(db, connection_id, ctx.owner, ctx.repo).await?;
+        if has_word(&words) || (own_words.is_empty() && !words.is_empty()) {
+            return Ok(None);
+        }
+    }
+    Ok(Some(own_words))
+}
+
+async fn load_repo_trigger_words(
+    db: &WebDb,
+    connection_id: GitHostConnectionId,
+    owner: &str,
+    repo: &str,
+) -> WebResult<Vec<String>> {
+    let triggers =
+        gradient_db::triggers::list_active_triggers_of_type_on_tasks_using_git_host_connection(
+            db,
+            connection_id,
+            TriggerType::ReporterPullRequestComment,
+        )
+        .await?;
+    let mut words = BTreeMap::new();
+    for trigger in triggers {
+        if let Some(TriggerConfig::ReporterPullRequestComment { word, .. }) =
+            parse_trigger_config(&trigger)
+            && let Some(task) = load_trigger_task(db, &trigger).await?
+            && task_serves_repository(&task.repository, owner, repo)
+        {
+            words.entry(word.to_ascii_lowercase()).or_insert(word);
+        }
+    }
+    Ok(words.into_values().collect())
 }
 
 fn filter_task_ids_by_repository_url_owner_and_name(
@@ -909,6 +1058,10 @@ pub(super) enum GradientCommand {
     Approve {
         commit_named_in_comment: CommitSpecifiedInCommentCommand,
     },
+    TriggerRun {
+        word: String,
+        commit_named_in_comment: CommitSpecifiedInCommentCommand,
+    },
     Summary,
     Abort,
 }
@@ -929,6 +1082,10 @@ impl GradientCommand {
             }
             | GradientCommand::Approve {
                 commit_named_in_comment,
+            }
+            | GradientCommand::TriggerRun {
+                commit_named_in_comment,
+                ..
             } => commit_named_in_comment,
             GradientCommand::Summary | GradientCommand::Abort => {
                 &CommitSpecifiedInCommentCommand::NoCommitHashSpecified
@@ -1004,6 +1161,20 @@ pub(super) fn parse_gradient_command(body: &str) -> Option<GradientCommand> {
             });
             continue;
         }
+        if verb.eq_ignore_ascii_case("trigger") {
+            if first_arg.is_empty() {
+                return None;
+            }
+            found = Some(GradientCommand::TriggerRun {
+                word: first_arg.to_owned(),
+                commit_named_in_comment: if after_first_arg.is_empty() {
+                    CommitSpecifiedInCommentCommand::NoCommitHashSpecified
+                } else {
+                    parse_commit_from_comment_word(after_first_arg)?
+                },
+            });
+            continue;
+        }
         let bare = if verb.eq_ignore_ascii_case("summary") {
             GradientCommand::Summary
         } else if verb.eq_ignore_ascii_case("abort") {
@@ -1047,6 +1218,7 @@ mod tests {
         build_bare_approve_reply_comment_when_head_commit_recorded_too_recently,
         build_invalid_gradient_run_wildcard_reply_comment,
         build_reply_comment_for_commit_not_matching_head,
+        build_reply_comment_for_unknown_trigger_word,
         comment_command_action_from_push_permission_and_parse_error,
         comment_time_used_for_approval_decision, decide_allowed_comment_action,
         filter_task_ids_by_repository_url_owner_and_name, parse_comment_event,
@@ -1725,6 +1897,13 @@ mod tests {
         }
     }
 
+    fn trigger_nightly(word: Option<&str>) -> GradientCommand {
+        GradientCommand::TriggerRun {
+            word: "nightly".to_owned(),
+            commit_named_in_comment: commit(word),
+        }
+    }
+
     const COMMIT_X: [u8; 20] = [0xaa; 20];
     const COMMIT_Y: [u8; 20] = [0xbb; 20];
 
@@ -1983,6 +2162,69 @@ mod tests {
                 commit_named_in_comment: NoCommitHashSpecified,
                 wildcard: Some("a".repeat(41)),
             })
+        );
+    }
+
+    #[test]
+    fn trigger_command_takes_one_word_and_an_optional_commit() {
+        let full_x = hex::encode(COMMIT_X);
+        for (comment, expected) in [
+            ("/gradient trigger nightly", Some(trigger_nightly(None))),
+            ("/Gradient TRIGGER  nightly ", Some(trigger_nightly(None))),
+            (
+                &format!("/gradient trigger nightly {full_x}"),
+                Some(trigger_nightly(Some(&full_x))),
+            ),
+            (
+                "/gradient trigger nightly abcdef0",
+                Some(trigger_nightly(Some("abcdef0"))),
+            ),
+            ("/gradient trigger", None),
+            ("/gradient trigger nightly please", None),
+            (&format!("/gradient trigger nightly {full_x} x"), None),
+            ("/gradient trigger nightly\nthanks", None),
+        ] {
+            assert_eq!(parse_gradient_command(comment), expected, "{comment}");
+        }
+    }
+
+    #[test]
+    fn trigger_command_starts_only_the_head_and_leaves_pending_approvals_alone() {
+        let start = MaintainerCommentCommandDecision::StartPullRequestHeadCommitEvaluation;
+        let refuse = MaintainerCommentCommandDecision::RefuseAndReplyWithCommandNamingHeadCommit;
+        let pending = [
+            pending_approval_for_commit_recorded_at(COMMIT_X, fixed_test_comment_time()),
+            pending_approval_for_commit_recorded_at(COMMIT_Y, fixed_test_comment_time()),
+        ];
+        for (cmd, expected) in [
+            (trigger_nightly(None), start.clone()),
+            (trigger_nightly(Some(&hex::encode(COMMIT_Y))), start),
+            (
+                trigger_nightly(Some(&hex::encode(COMMIT_X))),
+                refuse.clone(),
+            ),
+            (trigger_nightly(Some("bbbbbbb")), refuse),
+        ] {
+            assert_eq!(
+                decide_allowed_comment_action(&cmd, &COMMIT_Y, &pending, None),
+                expected,
+                "{cmd:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn trigger_command_replies_name_the_head_or_the_configured_words() {
+        let head = "ab".repeat(20);
+        let reply = build_reply_comment_for_commit_not_matching_head(&trigger_nightly(None), &head);
+        assert!(
+            reply.contains(&format!("\n/gradient trigger nightly {head}\n")),
+            "{reply}"
+        );
+        let reply = build_reply_comment_for_unknown_trigger_word(&["bench".into(), "e2e".into()]);
+        assert!(reply.contains("`bench`, `e2e`"), "{reply}");
+        assert!(
+            build_reply_comment_for_unknown_trigger_word(&[]).contains("has no active trigger")
         );
     }
 
