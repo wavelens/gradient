@@ -162,6 +162,7 @@ mod tests {
                 "oidc-discovery-url",
                 "s3-access-key-id",
                 "s3-endpoint",
+                "sbom-license-api-address",
                 "sentry-dsn",
             ]
         );

@@ -54,6 +54,14 @@ pub enum PendingDeliveryKind {
     SourceCommentReactionDelivery = 12,
     #[sea_orm(num_value = 13)]
     LearnedResultsUpdate = 13,
+    #[sea_orm(num_value = 14)]
+    CreateReleases = 14,
+    #[sea_orm(num_value = 15)]
+    FinishReleaseSbom = 15,
+    #[sea_orm(num_value = 16)]
+    SignPublishedSboms = 16,
+    #[sea_orm(num_value = 17)]
+    UploadPublishedSboms = 17,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -70,13 +78,17 @@ impl PendingDeliveryKind {
             | Self::CommitStatusCheckDelivery
             | Self::PullRequestSummaryDelivery
             | Self::SourceCommentReactionDelivery
-            | Self::LearnedResultsUpdate => DeliveryLocation::ExternalDelivery,
+            | Self::LearnedResultsUpdate
+            | Self::UploadPublishedSboms => DeliveryLocation::ExternalDelivery,
             Self::LogFinalize
             | Self::Event
             | Self::TriggerFire
             | Self::EvalCacheCompact
             | Self::TaskEventCommitStatusPost
-            | Self::ChannelAdvance => DeliveryLocation::Internal,
+            | Self::ChannelAdvance
+            | Self::CreateReleases
+            | Self::FinishReleaseSbom
+            | Self::SignPublishedSboms => DeliveryLocation::Internal,
         }
     }
 }

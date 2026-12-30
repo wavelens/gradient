@@ -59,6 +59,7 @@ pub fn write_mask() -> PermissionMask {
         ManageWebhooks,
         OpenJobTerminal,
         RunExecJob,
+        EditProducts,
     ])
 }
 
@@ -172,6 +173,7 @@ mod tests {
         assert!(mask_grants(write, Permission::OpenJobTerminal));
         assert!(!mask_grants(write, Permission::UseSecrets));
         assert!(mask_grants(write, Permission::RunExecJob));
+        assert!(mask_grants(write, Permission::EditProducts));
         assert!(!mask_grants(
             mask_from(&[Permission::ViewProject, Permission::TriggerEvaluation]),
             Permission::OpenJobTerminal
@@ -183,6 +185,7 @@ mod tests {
         assert!(!mask_grants(view, Permission::ManageMembers));
         assert!(!mask_grants(view, Permission::ManageRoles));
         assert!(!mask_grants(view, Permission::OpenJobTerminal));
+        assert!(!mask_grants(view, Permission::EditProducts));
         assert!(mask_grants(view, Permission::ViewProject));
 
         for p in CachePermission::ALL.iter().copied() {

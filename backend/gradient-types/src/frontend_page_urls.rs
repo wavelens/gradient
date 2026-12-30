@@ -29,6 +29,23 @@ pub fn task(frontend_url: &str, project: &str, task: &str) -> String {
     format!("{}/project/{project}/task/{task}", base(frontend_url))
 }
 
+pub fn release_page_url(
+    frontend_url: &str,
+    project: &str,
+    task: &str,
+    product: impl Display,
+    release: impl Display,
+) -> String {
+    format!(
+        "{}/releases/{product}/{release}",
+        self::task(frontend_url, project, task)
+    )
+}
+
+pub fn customer_page_url(frontend_url: &str, product: impl Display) -> String {
+    format!("{}/sbom/{product}", base(frontend_url))
+}
+
 pub fn evaluation(frontend_url: &str, project: &str, evaluation: impl Display) -> String {
     format!("{}/project/{project}/log/{evaluation}", base(frontend_url))
 }
@@ -86,6 +103,11 @@ mod tests {
             evaluation(base, "p", "e"),
             "https://ci.example/project/p/log/e"
         );
+        assert_eq!(
+            release_page_url(base, "p", "t", "g", "r"),
+            "https://ci.example/project/p/task/t/releases/g/r"
+        );
+        assert_eq!(customer_page_url(base, "g"), "https://ci.example/sbom/g");
         assert_eq!(cache(base, "c"), "https://ci.example/caches/c");
         assert_eq!(
             cached_store_path_page_url(base, "c", "h"),

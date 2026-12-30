@@ -21,6 +21,7 @@ pub mod gc;
 pub mod graph;
 pub mod names;
 pub mod proto;
+pub mod release;
 pub mod vm;
 pub mod webhook;
 pub mod worker;
@@ -232,6 +233,8 @@ events! {
     Proto(proto::Message),
     CacheChanged(cache::Changed),
     CacheNarSigned(cache::NarSigned),
+    ReleaseStateChanged(release::StateChanged),
+    ReleaseCollectionFinished(release::CollectionFinished),
     GcSwept(gc::Swept),
     GcDeepFinished(gc::DeepFinished),
     Audit(audit::Audited),

@@ -40,6 +40,9 @@ pub const FORK_PULL_REQUEST_APPROVAL_EVALUATION_STARTED_AFTER_APPROVAL: &str =
 pub const FORK_PULL_REQUEST_APPROVAL_APPROVAL_WITHOUT_CHANGED_FILE_MATCHING_TRIGGER_PATH: &str =
     "fork_pull_request_approval.approval_without_changed_file_matching_trigger_path";
 
+pub const RELEASE_STATE_CHANGED: &str = "release.state_changed";
+pub const RELEASE_COLLECTION_FINISHED: &str = "release.collection_finished";
+
 pub const CACHE_CHANGED: &str = "cache.changed";
 pub const CACHE_NAR_SIGNED: &str = "cache.nar.signed";
 

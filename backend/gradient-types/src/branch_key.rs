@@ -11,7 +11,8 @@
 pub const NO_BRANCH: &str = "none";
 
 const BRANCH_REFS: &str = "refs/heads/";
-const MERGE_QUEUE_BRANCH_REFS: &str = "refs/heads/gh-readonly-queue/";
+pub const TAG_REFS: &str = "refs/tags/";
+pub const MERGE_QUEUE_BRANCH_REFS: &str = "refs/heads/gh-readonly-queue/";
 
 pub fn branch(name: &str) -> String {
     format!("{BRANCH_REFS}{name}")
@@ -26,7 +27,15 @@ pub fn branch_name(key: &str) -> Option<&str> {
 }
 
 pub fn tag(name: &str) -> String {
-    format!("refs/tags/{name}")
+    format!("{TAG_REFS}{name}")
+}
+
+pub fn tag_name(key: &str) -> Option<&str> {
+    key.strip_prefix(TAG_REFS)
+}
+
+pub fn branch_or_tag_name(key: &str) -> Option<&str> {
+    branch_name(key).or_else(|| tag_name(key))
 }
 
 pub fn pull_request(number: u64) -> String {
@@ -56,6 +65,14 @@ mod tests {
         ];
         let distinct: std::collections::HashSet<_> = keys.iter().collect();
         assert_eq!(distinct.len(), keys.len(), "{keys:?}");
+    }
+
+    #[test]
+    fn only_branches_and_tags_have_a_name() {
+        assert_eq!(branch_or_tag_name(&branch("release/2")), Some("release/2"));
+        assert_eq!(branch_or_tag_name(&tag("v2")), Some("v2"));
+        assert_eq!(branch_or_tag_name(&pull_request(1)), None);
+        assert_eq!(branch_or_tag_name(NO_BRANCH), None);
     }
 
     #[test]

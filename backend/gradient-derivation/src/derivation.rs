@@ -7,7 +7,9 @@
 use super::drv_output_spec::DrvOutputSpec;
 use anyhow::{Result, anyhow};
 use harmonia_store_content_address::ContentAddressMethodAlgorithm;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+
+const JSON_ATTRIBUTES_ENV: &str = "__json";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DerivationOutput {
@@ -45,7 +47,7 @@ impl Derivation {
             derivation: self,
             structured: self
                 .environment
-                .get("__json")
+                .get(JSON_ATTRIBUTES_ENV)
                 .and_then(|s| serde_json::from_str(s).ok()),
         }
     }
@@ -135,6 +137,36 @@ impl DerivationAttributesWithStructuredJsonFallback<'_> {
         }
     }
 
+    pub fn all_attribute_strings(&self, key: &str) -> Vec<String> {
+        fn collect(value: &serde_json::Value, strings: &mut Vec<String>) {
+            match value {
+                serde_json::Value::String(text) => {
+                    strings.extend(text.split_whitespace().map(str::to_owned));
+                }
+                serde_json::Value::Array(values) => {
+                    for value in values {
+                        collect(value, strings);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut strings = Vec::new();
+        match &self.structured {
+            Some(attributes) => {
+                if let Some(value) = attributes.get(key) {
+                    collect(value, &mut strings);
+                }
+            }
+            None => {
+                if let Some(text) = self.env(key) {
+                    strings.extend(text.split_whitespace().map(str::to_owned));
+                }
+            }
+        }
+        strings
+    }
+
     fn attr_bool(&self, key: &str) -> Option<bool> {
         match &self.structured {
             Some(a) => a.get(key).map(|v| match v {
@@ -155,6 +187,19 @@ impl DerivationAttributesWithStructuredJsonFallback<'_> {
             }),
             None => self.env(key).and_then(|v| v.trim().parse().ok()),
         }
+    }
+
+    pub fn all_attributes(&self) -> BTreeMap<&str, String> {
+        let environment = self.derivation.environment.iter();
+        let environment = environment
+            .filter(|(key, _)| self.structured.is_none() || *key != JSON_ATTRIBUTES_ENV)
+            .map(|(key, value)| (key.as_str(), value.clone()));
+        let structured = self.structured.as_ref().and_then(|value| value.as_object());
+        let structured = structured
+            .into_iter()
+            .flatten()
+            .map(|(key, value)| (key.as_str(), value.to_string()));
+        environment.chain(structured).collect()
     }
 
     pub fn attr_string(&self, key: &str) -> Option<String> {
@@ -535,6 +580,24 @@ mod tests {
         assert_eq!(meta.timeout_secs, Some(3600));
 
         assert!(!drv.allow_substitutes());
+    }
+
+    #[test]
+    fn all_attribute_strings_take_one_string_or_a_list() {
+        let flat = br#"Derive([("out","/nix/store/a","","")],[],[],"x86_64-linux","/bin/sh",[],[("name","x"),("src","/nix/store/s"),("srcs","/nix/store/a /nix/store/b"),("empty","")])"#;
+        let structured = br#"Derive([("out","/nix/store/a","","")],[],[],"x86_64-linux","/bin/sh",[],[("__json","{\"src\":\"/nix/store/s\",\"srcs\":[\"/nix/store/a\",[\"/nix/store/b\",null]],\"empty\":[]}"),("name","x")])"#;
+        for text in [flat.as_slice(), structured.as_slice()] {
+            let drv = parse_drv(text).unwrap();
+            let attributes = drv.parse_json_attributes();
+            assert_eq!(attributes.all_attribute_strings("src"), ["/nix/store/s"]);
+            assert_eq!(
+                attributes.all_attribute_strings("srcs"),
+                ["/nix/store/a", "/nix/store/b"]
+            );
+            for absent in ["empty", "cargoDeps"] {
+                assert!(attributes.all_attribute_strings(absent).is_empty());
+            }
+        }
     }
 
     #[test]

@@ -52,6 +52,30 @@ fn match_pattern_with_optional_question_mark_single_character(
     pattern[p..].iter().all(|&ch| ch == '*')
 }
 
+pub fn version_from_tag(tag: &str, tag_patterns: &[String]) -> String {
+    let tag = tag.strip_prefix("refs/tags/").unwrap_or(tag);
+    let text_before_star = tag_patterns
+        .iter()
+        .filter(|pattern| !pattern.starts_with('!'))
+        .find(|pattern| matches_pattern_with_only_star_wildcard(pattern, tag))
+        .and_then(|pattern| pattern.split_once('*'))
+        .map_or("", |(before, _)| before);
+    let rest = tag.strip_prefix(text_before_star).unwrap_or(tag);
+    let version = match rest.strip_prefix('v') {
+        Some(number) if number.starts_with(|c: char| c.is_ascii_digit()) => number,
+        _ => rest,
+    };
+    let version = if version.is_empty() { tag } else { version };
+    version
+        .chars()
+        .map(|c| if is_version_character(c) { c } else { '-' })
+        .collect()
+}
+
+pub fn is_version_character(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '+' | '~' | '-')
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -146,6 +170,28 @@ mod tests {
                     "{pattern:?} {candidate:?}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn version_from_tag_removes_the_text_before_the_star_and_a_leading_v() {
+        for (tag, patterns, version) in [
+            ("v2.4.0", &["v*"][..], "2.4.0"),
+            ("refs/tags/v2.4.0", &["v*"], "2.4.0"),
+            ("gateway-cli-v1.2.0", &["gateway-cli-v*"], "1.2.0"),
+            (
+                "gateway-cli-v1.2.0",
+                &["!*-rc*", "v*", "gateway-cli-*"],
+                "1.2.0",
+            ),
+            ("release-7", &["*"], "release-7"),
+            ("v2.4.0", &["v2.4.0"], "2.4.0"),
+            ("vista", &["*"], "vista"),
+            ("release-", &["release-*"], "release-"),
+            ("gateway/2.0 b", &["*"], "gateway-2.0-b"),
+        ] {
+            let list: Vec<String> = patterns.iter().map(|p| (*p).to_owned()).collect();
+            assert_eq!(version_from_tag(tag, &list), version, "{tag} {patterns:?}");
         }
     }
 }

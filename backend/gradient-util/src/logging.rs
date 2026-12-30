@@ -29,6 +29,9 @@ pub const NOISY_DEPS: &[&str] = &[
     "reqwest",
     "rustls",
     "harmonia_protocol",
+    "cranelift",
+    "regalloc2",
+    "wasmtime",
 ];
 
 pub type AdditionalTracingLayer = Box<dyn Layer<Registry> + Send + Sync>;
