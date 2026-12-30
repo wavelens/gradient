@@ -520,6 +520,14 @@ impl JobUpdater {
 
         let mut guard = self.phase(JobPhase::CacheQueryWait);
         guard.record(clamp_to_u32(paths.len()), 0);
+        self.query_cached_paths(paths, nar_sizes).await
+    }
+
+    pub(crate) async fn query_cached_paths(
+        &self,
+        paths: Vec<String>,
+        nar_sizes: Vec<Option<u64>>,
+    ) -> Result<Vec<CachedPath>> {
         cache_query_with_timeout(
             &self.job_id,
             &self.writer,
