@@ -1,0 +1,40 @@
+# SPDX-FileCopyrightText: 2026 Wavelens GmbH <info@wavelens.io>
+# SPDX-License-Identifier: AGPL-3.0-only
+[package]
+name = "gradient-sbom"
+description = "Software bills of materials from build facts and answers of users"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish = false
+
+[lib]
+name = "gradient_sbom"
+path = "src/lib.rs"
+doctest = false
+
+[lints]
+workspace = true
+
+[dependencies]
+gradient-lockfile-reader = { workspace = true }
+gradient-wildcard = { workspace = true }
+
+chrono = { workspace = true }
+harmonia-store-content-address = { workspace = true }
+harmonia-store-path = { workspace = true }
+harmonia-utils-hash = { workspace = true }
+percent-encoding = { workspace = true }
+quick-xml = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+spdx = { workspace = true }
+thiserror = { workspace = true }
+url = { workspace = true, features = ["std"] }
+uuid = { workspace = true }
+
+[dev-dependencies]
+jsonschema = { workspace = true }
+proptest = { workspace = true }

@@ -1,0 +1,922 @@
+[
+  {
+    "store_path": "/nix/store/j1j1j1j1j1j1j1j1j1j1j1j1j1j1j1j1-acme-log-search-3.2.0",
+    "nar_hash": "sha256:0crwspzfrpziadb5n97yndn5njbwdiiidymdq10b9a5s2fwnnnpj",
+    "files": [
+      {
+        "path": "bin/acme-log-search",
+        "size": 6400000,
+        "executable": true,
+        "structured": true,
+        "compiled_program": true,
+        "compiler": "rustc 1.99.1"
+      }
+    ],
+    "texts": [
+      {
+        "path": "bin/acme-log-search!/.dep-v0",
+        "lines": [
+          "{\"packages\": [",
+          "{\"name\": \"acme-arguments\", \"version\": \"0.3.2\", \"source\": \"crates.io\"},",
+          "{\"name\": \"acme-binding-generator\", \"version\": \"1.11.3\", \"source\": \"crates.io\", \"kind\": \"build\", \"dependencies\": [12]},",
+          "{\"name\": \"acme-byte-search\", \"version\": \"1.4.0\", \"source\": \"crates.io\"},",
+          "{\"name\": \"acme-byte-search\", \"version\": \"2.8.3\", \"source\": \"crates.io\"},",
+          "{\"name\": \"acme-charset\", \"version\": \"0.8.3\", \"source\": \"crates.io\", \"dependencies\": [2]},",
+          "{\"name\": \"acme-compression\", \"version\": \"0.2.11\", \"source\": \"crates.io\", \"dependencies\": [6]},",
+          "{\"name\": \"acme-compression-sys\", \"version\": \"0.7.1+5.3.1\", \"source\": \"crates.io\", \"dependencies\": [1, 12]},",
+          "{\"name\": \"acme-log-format\", \"version\": \"1.0.9\", \"source\": \"crates.io\", \"dependencies\": [3]},",
+          "{\"name\": \"acme-log-search\", \"version\": \"3.2.0\", \"source\": \"local\", \"dependencies\": [0, 3, 9, 11], \"root\": true},",
+          "{\"name\": \"acme-output\", \"version\": \"0.3.1\", \"source\": \"local\", \"dependencies\": [7]},",
+          "{\"name\": \"acme-pattern\", \"version\": \"0.4.19\", \"source\": \"crates.io\", \"dependencies\": [3]},",
+          "{\"name\": \"acme-search-engine\", \"version\": \"0.4.2\", \"source\": \"local\", \"dependencies\": [4, 5, 10]},",
+          "{\"name\": \"acme-system-calls\", \"version\": \"0.2.7\", \"source\": \"crates.io\"}",
+          "], \"format\": 1}"
+        ]
+      }
+    ],
+    "skipped": [],
+    "linked_store_paths": []
+  },
+  {
+    "store_path": "/nix/store/k1k1k1k1k1k1k1k1k1k1k1k1k1k1k1k1-source",
+    "nar_hash": "sha256:0ywin0d6xv5j004jz87ncqyd1crn54jq9ps5ral343a0yzga9y1q",
+    "files": [
+      {
+        "path": "ci/install-packages",
+        "size": 542,
+        "executable": true
+      },
+      {
+        "path": "tools/copy-examples.sh",
+        "size": 1114,
+        "executable": true
+      }
+    ],
+    "texts": [
+      {
+        "path": "COPYING",
+        "lines": [
+          "Choose the MIT license or the Unlicense for this package.",
+          ""
+        ]
+      },
+      {
+        "path": "Cargo.lock",
+        "lines": [
+          "version = 4",
+          "",
+          "[[package]]",
+          "name = \"acme-allocator-sys\"",
+          "version = \"5.3.1+0-g5ac3e07\"",
+          "source = \"registry+https://github.com/rust-lang/crates.io-index\"",
+          "checksum = \"f65e072dc7b1753613a4aecbc0ae8bb6fceefb58ebdaed55a6c7057f8f0878c5\"",
+          "dependencies = [",
+          " \"acme-binding-generator\",",
+          "]",
+          "",
+          "[[package]]",
+          "name = \"acme-arguments\"",
+          "version = \"0.3.2\"",
+          "source = \"registry+https://github.com/rust-lang/crates.io-index\"",
+          "checksum = \"4cd158f023850345e681b0ea632568bda294eef2c3fe6abbbae53e7b0bedd6fc\"",
+          "",
+          "[[package]]",
+          "name = \"acme-binding-generator\"",
+          "version = \"1.11.3\"",
+          "source = \"registry+https://github.com/rust-lang/crates.io-index\"",
+          "checksum = \"7fcef87e9ec4cec1eeb5a93f80e8bc5b5f2ecf93a5241bfb2a2433fc23f26dfa\"",
+          "dependencies = [",
+          " \"acme-system-calls\",",
+          "]",
+          "",
+          "[[package]]",
+          "name = \"acme-byte-search\"",
+          "version = \"1.4.0\"",
+          "source = \"registry+https://github.com/rust-lang/crates.io-index\"",
+          "checksum = \"09cee143df2c5ca4209b43f62fff0df2f52d383b12cd5f4b2ea3f9dae2691c11\"",
+          "",
+          "[[package]]",
+          "name = \"acme-byte-search\"",
+          "version = \"2.8.3\"",
+          "source = \"registry+https://github.com/rust-lang/crates.io-index\"",
+          "checksum = \"1f506df54544d8cb61aae9ab91c843163cf131a348dfa1b38a55ff88bb8926ed\"",
+          "",
+          "[[package]]",
+          "name = \"acme-charset\"",
+          "version = \"0.8.3\"",
+          "source = \"registry+https://github.com/rust-lang/crates.io-index\"",
+          "checksum = \"631d460360b9628bf604be50946dadb1cc187c2e7d253001671ee644025171d8\"",
+          "dependencies = [",
+          " \"acme-byte-search 1.4.0\",",
+          "]",
+          "",
+          "[[package]]",
+          "name = \"acme-compression\"",
+          "version = \"0.2.11\"",
+          "source = \"registry+https://github.com/rust-lang/crates.io-index\"",
+          "checksum = \"7337c07630f20485965364d4304b11dee0d60ba09e9fa4605061bb01bfeeb2ca\"",
+          "dependencies = [",
+          " \"acme-compression-sys\",",
+          "]",
+          "",
+          "[[package]]",
+          "name = \"acme-compression-sys\"",
+          "version = \"0.7.1+5.3.1\"",
+          "source = \"registry+https://github.com/rust-lang/crates.io-index\"",
+          "checksum = \"ab3ad333b0dd131bdef48d63c9eca3dada5ea41fd8311537983355cf1be332cb\"",
+          "dependencies = [",
+          " \"acme-binding-generator\",",
+          " \"acme-system-calls\",",
+          "]",
+          "",
+          "[[package]]",
+          "name = \"acme-fuzz-input\"",
+          "version = \"1.5.0\"",
+          "source = \"registry+https://github.com/rust-lang/crates.io-index\"",
+          "checksum = \"b6988290398901eb8374182326cfc2a15190ebb84f4c5d0b151c79b964944403\"",
+          "",
+          "[[package]]",
+          "name = \"acme-log-format\"",
+          "version = \"1.0.9\"",
+          "source = \"registry+https://github.com/rust-lang/crates.io-index\"",
+          "checksum = \"845f1ff924d510e543f8df0815e0d69825b846039a4b4c57280498e9f7b05ae0\"",
+          "dependencies = [",
+          " \"acme-byte-search 2.8.3\",",
+          "]",
+          "",
+          "[[package]]",
+          "name = \"acme-log-search\"",
+          "version = \"3.2.0\"",
+          "dependencies = [",
+          " \"acme-allocator-sys\",",
+          " \"acme-arguments\",",
+          " \"acme-byte-search 2.8.3\",",
+          " \"acme-fuzz-input\",",
+          " \"acme-output\",",
+          " \"acme-search-engine\",",
+          "]",
+          "",
+          "[[package]]",
+          "name = \"acme-output\"",
+          "version = \"0.3.1\"",
+          "dependencies = [",
+          " \"acme-log-format\",",
+          " \"acme-windows-console\",",
+          "]",
+          "",
+          "[[package]]",
+          "name = \"acme-pattern\"",
+          "version = \"0.4.19\"",
+          "source = \"registry+https://github.com/rust-lang/crates.io-index\"",
+          "checksum = \"cd7b0af9ed2d61459e469288f394b32a351e94f666a9062e862694a130f3e5e4\"",
+          "dependencies = [",
+          " \"acme-byte-search 2.8.3\",",
+          "]",
+          "",
+          "[[package]]",
+          "name = \"acme-search-engine\"",
+          "version = \"0.4.2\"",
+          "dependencies = [",
+          " \"acme-charset\",",
+          " \"acme-compression\",",
+          " \"acme-pattern\",",
+          "]",
+          "",
+          "[[package]]",
+          "name = \"acme-system-calls\"",
+          "version = \"0.2.7\"",
+          "source = \"registry+https://github.com/rust-lang/crates.io-index\"",
+          "checksum = \"b08030b8159f4d887f234f28abe435c707a2d821bb92327aa68dc7d55425ab83\"",
+          "",
+          "[[package]]",
+          "name = \"acme-windows-console\"",
+          "version = \"0.1.11\"",
+          "source = \"registry+https://github.com/rust-lang/crates.io-index\"",
+          "checksum = \"550915a42def1d02569b659a81fd4515a079b82c75fa9b641a889f4ff4bc6c17\"",
+          ""
+        ]
+      },
+      {
+        "path": "Cargo.toml",
+        "lines": [
+          "[package]",
+          "name = \"acme-log-search\"",
+          "version = \"3.2.0\"",
+          "authors = [\"Ada Example <ada@example.org>\"]",
+          "license = \"Unlicense OR MIT\"",
+          "repository = \"https://github.com/acme/acme-log-search\"",
+          "",
+          "[dependencies]",
+          "acme-arguments = \"0.3\"",
+          "acme-byte-search = \"2.8\"",
+          "acme-output = { version = \"0.3.1\", path = \"crates/output\" }",
+          "acme-search-engine = { version = \"0.4.2\", path = \"crates/search-engine\" }",
+          "",
+          "[workspace]",
+          "members = [\"crates/output\", \"crates/search-engine\"]",
+          ""
+        ]
+      },
+      {
+        "path": "LICENSE-MIT",
+        "lines": [
+          "This package can be used under the MIT license.",
+          ""
+        ]
+      },
+      {
+        "path": "UNLICENSE",
+        "lines": [
+          "This package can be used under the Unlicense.",
+          ""
+        ]
+      },
+      {
+        "path": "crates/output/Cargo.toml",
+        "lines": [
+          "[package]",
+          "name = \"acme-output\"",
+          "version = \"0.3.1\"",
+          "authors = [\"Ada Example <ada@example.org>\"]",
+          "license = \"Unlicense OR MIT\"",
+          "repository = \"https://github.com/acme/acme-log-search\"",
+          ""
+        ]
+      },
+      {
+        "path": "crates/output/LICENSE-MIT",
+        "lines": [
+          "This package can be used under the MIT license.",
+          ""
+        ]
+      },
+      {
+        "path": "crates/output/UNLICENSE",
+        "lines": [
+          "This package can be used under the Unlicense.",
+          ""
+        ]
+      },
+      {
+        "path": "crates/search-engine/Cargo.toml",
+        "lines": [
+          "[package]",
+          "name = \"acme-search-engine\"",
+          "version = \"0.4.2\"",
+          "authors = [\"Ada Example <ada@example.org>\"]",
+          "license = \"Unlicense OR MIT\"",
+          "repository = \"https://github.com/acme/acme-log-search\"",
+          ""
+        ]
+      },
+      {
+        "path": "crates/search-engine/LICENSE-MIT",
+        "lines": [
+          "This package can be used under the MIT license.",
+          ""
+        ]
+      },
+      {
+        "path": "crates/search-engine/UNLICENSE",
+        "lines": [
+          "This package can be used under the Unlicense.",
+          ""
+        ]
+      },
+      {
+        "path": "fuzz/Cargo.lock",
+        "lines": [
+          "version = 4",
+          "",
+          "[[package]]",
+          "name = \"acme-byte-search\"",
+          "version = \"2.7.0\"",
+          "source = \"registry+https://github.com/rust-lang/crates.io-index\"",
+          "checksum = \"111c78ed0395c3da254d711f391d3035d92c9f811af20c7ac5aa0d29198b6b4b\"",
+          "",
+          "[[package]]",
+          "name = \"acme-fuzz\"",
+          "version = \"0.0.1\"",
+          "dependencies = [",
+          " \"acme-byte-search\",",
+          " \"acme-fuzz-runner\",",
+          "]",
+          "",
+          "[[package]]",
+          "name = \"acme-fuzz-runner\"",
+          "version = \"0.4.9\"",
+          "source = \"registry+https://github.com/rust-lang/crates.io-index\"",
+          "checksum = \"802130f82973ba8611366ec60377c1173455c7afad6aad413afa476eaeadcc0c\"",
+          ""
+        ]
+      },
+      {
+        "path": "fuzz/Cargo.toml",
+        "lines": [
+          "[package]",
+          "name = \"acme-fuzz\"",
+          "version = \"0.0.1\"",
+          "publish = false",
+          ""
+        ]
+      }
+    ],
+    "skipped": [],
+    "linked_store_paths": []
+  },
+  {
+    "store_path": "/nix/store/l1l1l1l1l1l1l1l1l1l1l1l1l1l1l1l1-acme-log-search-3.2.0-vendor",
+    "nar_hash": "sha256:1wkhrqygwnkphcjvdzkw3svb9nb2kpjvh5580l0rhwvlgpnjs70k",
+    "files": [
+      {
+        "path": "source-registry-0/acme-allocator-sys-5.3.1+0-g5ac3e07/allocator/configure",
+        "size": 482189,
+        "executable": true
+      },
+      {
+        "path": "source-registry-0/acme-compression-sys-0.7.1+5.3.1/engine/configure",
+        "size": 48218,
+        "executable": true
+      },
+      {
+        "path": "source-registry-0/acme-compression-sys-0.7.1+5.3.1/engine/build/find-system.sh",
+        "size": 5085,
+        "executable": true
+      },
+      {
+        "path": "source-registry-0/acme-compression-sys-0.7.1+5.3.1/engine/tests/run-tests.py",
+        "size": 4047,
+        "executable": true
+      }
+    ],
+    "texts": [
+      {
+        "path": "Cargo.lock",
+        "lines": [
+          "version = 4",
+          "",
+          "[[package]]",
+          "name = \"acme-allocator-sys\"",
+          "version = \"5.3.1+0-g5ac3e07\"",
+          "source = \"registry+https://github.com/rust-lang/crates.io-index\"",
+          "checksum = \"f65e072dc7b1753613a4aecbc0ae8bb6fceefb58ebdaed55a6c7057f8f0878c5\"",
+          "dependencies = [",
+          " \"acme-binding-generator\",",
+          "]",
+          "",
+          "[[package]]",
+          "name = \"acme-arguments\"",
+          "version = \"0.3.2\"",
+          "source = \"registry+https://github.com/rust-lang/crates.io-index\"",
+          "checksum = \"4cd158f023850345e681b0ea632568bda294eef2c3fe6abbbae53e7b0bedd6fc\"",
+          "",
+          "[[package]]",
+          "name = \"acme-binding-generator\"",
+          "version = \"1.11.3\"",
+          "source = \"registry+https://github.com/rust-lang/crates.io-index\"",
+          "checksum = \"7fcef87e9ec4cec1eeb5a93f80e8bc5b5f2ecf93a5241bfb2a2433fc23f26dfa\"",
+          "dependencies = [",
+          " \"acme-system-calls\",",
+          "]",
+          "",
+          "[[package]]",
+          "name = \"acme-byte-search\"",
+          "version = \"1.4.0\"",
+          "source = \"registry+https://github.com/rust-lang/crates.io-index\"",
+          "checksum = \"09cee143df2c5ca4209b43f62fff0df2f52d383b12cd5f4b2ea3f9dae2691c11\"",
+          "",
+          "[[package]]",
+          "name = \"acme-byte-search\"",
+          "version = \"2.8.3\"",
+          "source = \"registry+https://github.com/rust-lang/crates.io-index\"",
+          "checksum = \"1f506df54544d8cb61aae9ab91c843163cf131a348dfa1b38a55ff88bb8926ed\"",
+          "",
+          "[[package]]",
+          "name = \"acme-charset\"",
+          "version = \"0.8.3\"",
+          "source = \"registry+https://github.com/rust-lang/crates.io-index\"",
+          "checksum = \"631d460360b9628bf604be50946dadb1cc187c2e7d253001671ee644025171d8\"",
+          "dependencies = [",
+          " \"acme-byte-search 1.4.0\",",
+          "]",
+          "",
+          "[[package]]",
+          "name = \"acme-compression\"",
+          "version = \"0.2.11\"",
+          "source = \"registry+https://github.com/rust-lang/crates.io-index\"",
+          "checksum = \"7337c07630f20485965364d4304b11dee0d60ba09e9fa4605061bb01bfeeb2ca\"",
+          "dependencies = [",
+          " \"acme-compression-sys\",",
+          "]",
+          "",
+          "[[package]]",
+          "name = \"acme-compression-sys\"",
+          "version = \"0.7.1+5.3.1\"",
+          "source = \"registry+https://github.com/rust-lang/crates.io-index\"",
+          "checksum = \"ab3ad333b0dd131bdef48d63c9eca3dada5ea41fd8311537983355cf1be332cb\"",
+          "dependencies = [",
+          " \"acme-binding-generator\",",
+          " \"acme-system-calls\",",
+          "]",
+          "",
+          "[[package]]",
+          "name = \"acme-fuzz-input\"",
+          "version = \"1.5.0\"",
+          "source = \"registry+https://github.com/rust-lang/crates.io-index\"",
+          "checksum = \"b6988290398901eb8374182326cfc2a15190ebb84f4c5d0b151c79b964944403\"",
+          "",
+          "[[package]]",
+          "name = \"acme-log-format\"",
+          "version = \"1.0.9\"",
+          "source = \"registry+https://github.com/rust-lang/crates.io-index\"",
+          "checksum = \"845f1ff924d510e543f8df0815e0d69825b846039a4b4c57280498e9f7b05ae0\"",
+          "dependencies = [",
+          " \"acme-byte-search 2.8.3\",",
+          "]",
+          "",
+          "[[package]]",
+          "name = \"acme-log-search\"",
+          "version = \"3.2.0\"",
+          "dependencies = [",
+          " \"acme-allocator-sys\",",
+          " \"acme-arguments\",",
+          " \"acme-byte-search 2.8.3\",",
+          " \"acme-fuzz-input\",",
+          " \"acme-output\",",
+          " \"acme-search-engine\",",
+          "]",
+          "",
+          "[[package]]",
+          "name = \"acme-output\"",
+          "version = \"0.3.1\"",
+          "dependencies = [",
+          " \"acme-log-format\",",
+          " \"acme-windows-console\",",
+          "]",
+          "",
+          "[[package]]",
+          "name = \"acme-pattern\"",
+          "version = \"0.4.19\"",
+          "source = \"registry+https://github.com/rust-lang/crates.io-index\"",
+          "checksum = \"cd7b0af9ed2d61459e469288f394b32a351e94f666a9062e862694a130f3e5e4\"",
+          "dependencies = [",
+          " \"acme-byte-search 2.8.3\",",
+          "]",
+          "",
+          "[[package]]",
+          "name = \"acme-search-engine\"",
+          "version = \"0.4.2\"",
+          "dependencies = [",
+          " \"acme-charset\",",
+          " \"acme-compression\",",
+          " \"acme-pattern\",",
+          "]",
+          "",
+          "[[package]]",
+          "name = \"acme-system-calls\"",
+          "version = \"0.2.7\"",
+          "source = \"registry+https://github.com/rust-lang/crates.io-index\"",
+          "checksum = \"b08030b8159f4d887f234f28abe435c707a2d821bb92327aa68dc7d55425ab83\"",
+          "",
+          "[[package]]",
+          "name = \"acme-windows-console\"",
+          "version = \"0.1.11\"",
+          "source = \"registry+https://github.com/rust-lang/crates.io-index\"",
+          "checksum = \"550915a42def1d02569b659a81fd4515a079b82c75fa9b641a889f4ff4bc6c17\"",
+          ""
+        ]
+      },
+      {
+        "path": "source-registry-0/acme-allocator-sys-5.3.1+0-g5ac3e07/Cargo.toml",
+        "lines": [
+          "[package]",
+          "name = \"acme-allocator-sys\"",
+          "version = \"5.3.1+0-g5ac3e07\"",
+          "authors = [\"Ben Example <ben@example.org>\"]",
+          "license = \"MIT/Apache-2.0\"",
+          "repository = \"https://github.com/acme/allocator\"",
+          ""
+        ]
+      },
+      {
+        "path": "source-registry-0/acme-allocator-sys-5.3.1+0-g5ac3e07/LICENSE-APACHE",
+        "lines": [
+          "This package can be used under the Apache license 2.0.",
+          ""
+        ]
+      },
+      {
+        "path": "source-registry-0/acme-allocator-sys-5.3.1+0-g5ac3e07/LICENSE-MIT",
+        "lines": [
+          "This package can be used under the MIT license.",
+          ""
+        ]
+      },
+      {
+        "path": "source-registry-0/acme-allocator-sys-5.3.1+0-g5ac3e07/allocator/COPYING",
+        "lines": [
+          "The Acme tables have their own license: BSD-3-Clause.",
+          ""
+        ]
+      },
+      {
+        "path": "source-registry-0/acme-arguments-0.3.2/Cargo.toml",
+        "lines": [
+          "[package]",
+          "name = \"acme-arguments\"",
+          "version = \"0.3.2\"",
+          "authors = [\"Ada Example <ada@example.org>\"]",
+          "license = \"MIT\"",
+          "repository = \"https://github.com/acme/arguments\"",
+          ""
+        ]
+      },
+      {
+        "path": "source-registry-0/acme-arguments-0.3.2/LICENSE",
+        "lines": [
+          "The MIT License (MIT)",
+          "",
+          "Copyright (c) 2019-2026 Acme Industrial Gateways GmbH and contributors",
+          "",
+          "Permission is hereby granted, free of charge, to any person obtaining a copy",
+          "of this software and associated documentation files (the \"Software\"), to deal",
+          "in the Software without restriction, including without limitation the rights",
+          "to use, copy, modify, merge, publish, distribute, sublicense and/or sell",
+          "copies of the Software and to permit persons to whom the Software is",
+          "furnished to do so, subject to the following conditions:",
+          "",
+          "The above copyright notice and this permission notice shall be included in all",
+          "copies or substantial portions of the Software.",
+          "",
+          "THE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR",
+          "IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,",
+          "FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE",
+          "AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER",
+          "LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,",
+          "OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE",
+          "SOFTWARE.",
+          ""
+        ]
+      },
+      {
+        "path": "source-registry-0/acme-binding-generator-1.11.3/Cargo.toml",
+        "lines": [
+          "[package]",
+          "name = \"acme-binding-generator\"",
+          "version = \"1.11.3\"",
+          "license = \"MIT OR Apache-2.0\"",
+          "repository = \"https://github.com/acme/binding-generator\"",
+          ""
+        ]
+      },
+      {
+        "path": "source-registry-0/acme-binding-generator-1.11.3/LICENSE-APACHE",
+        "lines": [
+          "This package can be used under the Apache license 2.0.",
+          ""
+        ]
+      },
+      {
+        "path": "source-registry-0/acme-binding-generator-1.11.3/LICENSE-MIT",
+        "lines": [
+          "This package can be used under the MIT license.",
+          ""
+        ]
+      },
+      {
+        "path": "source-registry-0/acme-byte-search-1.4.0/Cargo.lock",
+        "lines": [
+          "version = 4",
+          "",
+          "[[package]]",
+          "name = \"acme-byte-search\"",
+          "version = \"1.4.0\"",
+          "dependencies = [",
+          " \"acme-fuzz-input\",",
+          "]",
+          "",
+          "[[package]]",
+          "name = \"acme-fuzz-input\"",
+          "version = \"1.4.0\"",
+          "source = \"registry+https://github.com/rust-lang/crates.io-index\"",
+          "checksum = \"20fdea0fb0e2537e2f0812103c093f1b34717a9cf3dcbcc5e6a32aa060c37d0d\"",
+          ""
+        ]
+      },
+      {
+        "path": "source-registry-0/acme-byte-search-1.4.0/Cargo.toml",
+        "lines": [
+          "[package]",
+          "name = \"acme-byte-search\"",
+          "version = \"1.4.0\"",
+          "authors = [\"Ada Example <ada@example.org>\"]",
+          "license = \"Unlicense/MIT\"",
+          "repository = \"https://github.com/acme/byte-search\"",
+          ""
+        ]
+      },
+      {
+        "path": "source-registry-0/acme-byte-search-1.4.0/COPYING",
+        "lines": [
+          "Choose the MIT license or the Unlicense for this package.",
+          ""
+        ]
+      },
+      {
+        "path": "source-registry-0/acme-byte-search-1.4.0/LICENSE-MIT",
+        "lines": [
+          "This package can be used under the MIT license.",
+          ""
+        ]
+      },
+      {
+        "path": "source-registry-0/acme-byte-search-1.4.0/UNLICENSE",
+        "lines": [
+          "This package can be used under the Unlicense.",
+          ""
+        ]
+      },
+      {
+        "path": "source-registry-0/acme-byte-search-2.8.3/Cargo.lock",
+        "lines": [
+          "version = 4",
+          "",
+          "[[package]]",
+          "name = \"acme-byte-search\"",
+          "version = \"2.8.3\"",
+          "dependencies = [",
+          " \"acme-fuzz-input\",",
+          "]",
+          "",
+          "[[package]]",
+          "name = \"acme-fuzz-input\"",
+          "version = \"1.4.0\"",
+          "source = \"registry+https://github.com/rust-lang/crates.io-index\"",
+          "checksum = \"20fdea0fb0e2537e2f0812103c093f1b34717a9cf3dcbcc5e6a32aa060c37d0d\"",
+          ""
+        ]
+      },
+      {
+        "path": "source-registry-0/acme-byte-search-2.8.3/Cargo.toml",
+        "lines": [
+          "[package]",
+          "name = \"acme-byte-search\"",
+          "version = \"2.8.3\"",
+          "authors = [\"Ada Example <ada@example.org>\", \"byteworks\"]",
+          "license = \"Unlicense OR MIT\"",
+          "repository = \"https://github.com/acme/byte-search\"",
+          ""
+        ]
+      },
+      {
+        "path": "source-registry-0/acme-byte-search-2.8.3/COPYING",
+        "lines": [
+          "Choose the MIT license or the Unlicense for this package.",
+          ""
+        ]
+      },
+      {
+        "path": "source-registry-0/acme-byte-search-2.8.3/LICENSE-MIT",
+        "lines": [
+          "This package can be used under the MIT license.",
+          ""
+        ]
+      },
+      {
+        "path": "source-registry-0/acme-byte-search-2.8.3/UNLICENSE",
+        "lines": [
+          "This package can be used under the Unlicense.",
+          ""
+        ]
+      },
+      {
+        "path": "source-registry-0/acme-charset-0.8.3/Cargo.toml",
+        "lines": [
+          "[package]",
+          "name = \"acme-charset\"",
+          "version = \"0.8.3\"",
+          "authors = [\"Ben Example <ben@example.org>\"]",
+          "license = \"(Apache-2.0 OR MIT) AND BSD-3-Clause\"",
+          "repository = \"https://github.com/acme/charset\"",
+          ""
+        ]
+      },
+      {
+        "path": "source-registry-0/acme-charset-0.8.3/LICENSE-APACHE",
+        "lines": [
+          "This package can be used under the Apache license 2.0.",
+          ""
+        ]
+      },
+      {
+        "path": "source-registry-0/acme-charset-0.8.3/LICENSE-MIT",
+        "lines": [
+          "This package can be used under the MIT license.",
+          ""
+        ]
+      },
+      {
+        "path": "source-registry-0/acme-charset-0.8.3/LICENSE-TABLES",
+        "lines": [
+          "The Acme tables have their own license: BSD-3-Clause.",
+          ""
+        ]
+      },
+      {
+        "path": "source-registry-0/acme-compression-0.2.11/Cargo.toml",
+        "lines": [
+          "[package]",
+          "name = \"acme-compression\"",
+          "version = \"0.2.11\"",
+          "authors = [\"The Acme Project Developers\", \"Ben Example <ben@example.org>\"]",
+          "license = \"MIT OR Apache-2.0\"",
+          "repository = \"https://github.com/acme/compression\"",
+          ""
+        ]
+      },
+      {
+        "path": "source-registry-0/acme-compression-0.2.11/LICENSE-APACHE",
+        "lines": [
+          "This package can be used under the Apache license 2.0.",
+          ""
+        ]
+      },
+      {
+        "path": "source-registry-0/acme-compression-0.2.11/LICENSE-MIT",
+        "lines": [
+          "This package can be used under the MIT license.",
+          ""
+        ]
+      },
+      {
+        "path": "source-registry-0/acme-compression-sys-0.7.1+5.3.1/Cargo.toml",
+        "lines": [
+          "[package]",
+          "name = \"acme-compression-sys\"",
+          "version = \"0.7.1+5.3.1\"",
+          "authors = [\"Ben Example <ben@example.org>\"]",
+          "license = \"MIT/Apache-2.0\"",
+          "repository = \"https://github.com/acme/compression\"",
+          ""
+        ]
+      },
+      {
+        "path": "source-registry-0/acme-compression-sys-0.7.1+5.3.1/LICENSE-APACHE",
+        "lines": [
+          "This package can be used under the Apache license 2.0.",
+          ""
+        ]
+      },
+      {
+        "path": "source-registry-0/acme-compression-sys-0.7.1+5.3.1/LICENSE-MIT",
+        "lines": [
+          "This package can be used under the MIT license.",
+          ""
+        ]
+      },
+      {
+        "path": "source-registry-0/acme-compression-sys-0.7.1+5.3.1/engine/COPYING",
+        "lines": [
+          "The Acme tables have their own license: BSD-3-Clause.",
+          ""
+        ]
+      },
+      {
+        "path": "source-registry-0/acme-fuzz-input-1.5.0/Cargo.toml",
+        "lines": [
+          "[package]",
+          "name = \"acme-fuzz-input\"",
+          "version = \"1.5.0\"",
+          "authors = [\"Ben Example <ben@example.org>\"]",
+          "license = \"MIT OR Apache-2.0\"",
+          "repository = \"https://github.com/acme/fuzz-input\"",
+          ""
+        ]
+      },
+      {
+        "path": "source-registry-0/acme-fuzz-input-1.5.0/LICENSE-APACHE",
+        "lines": [
+          "This package can be used under the Apache license 2.0.",
+          ""
+        ]
+      },
+      {
+        "path": "source-registry-0/acme-fuzz-input-1.5.0/LICENSE-MIT",
+        "lines": [
+          "This package can be used under the MIT license.",
+          ""
+        ]
+      },
+      {
+        "path": "source-registry-0/acme-log-format-1.0.9/Cargo.lock",
+        "lines": [
+          "version = 4",
+          "",
+          "[[package]]",
+          "name = \"acme-log-format\"",
+          "version = \"1.0.9\"",
+          "dependencies = [",
+          " \"acme-fuzz-input\",",
+          "]",
+          "",
+          "[[package]]",
+          "name = \"acme-fuzz-input\"",
+          "version = \"1.4.0\"",
+          "source = \"registry+https://github.com/rust-lang/crates.io-index\"",
+          "checksum = \"20fdea0fb0e2537e2f0812103c093f1b34717a9cf3dcbcc5e6a32aa060c37d0d\"",
+          ""
+        ]
+      },
+      {
+        "path": "source-registry-0/acme-log-format-1.0.9/Cargo.toml",
+        "lines": [
+          "[package]",
+          "name = \"acme-log-format\"",
+          "version = \"1.0.9\"",
+          "authors = [\"byteworks\"]",
+          "license = \"MIT\"",
+          "repository = \"https://github.com/acme/log-format\"",
+          ""
+        ]
+      },
+      {
+        "path": "source-registry-0/acme-log-format-1.0.9/LICENSE-MIT",
+        "lines": [
+          "This package can be used under the MIT license.",
+          ""
+        ]
+      },
+      {
+        "path": "source-registry-0/acme-pattern-0.4.19/Cargo.toml",
+        "lines": [
+          "[package]",
+          "name = \"acme-pattern\"",
+          "version = \"0.4.19\"",
+          "authors = [\"Ada Example <ada@example.org>\"]",
+          "license = \"MIT OR Apache-2.0\"",
+          "repository = \"https://github.com/acme/pattern\"",
+          ""
+        ]
+      },
+      {
+        "path": "source-registry-0/acme-pattern-0.4.19/LICENSE-APACHE",
+        "lines": [
+          "This package can be used under the Apache license 2.0.",
+          ""
+        ]
+      },
+      {
+        "path": "source-registry-0/acme-pattern-0.4.19/LICENSE-MIT",
+        "lines": [
+          "This package can be used under the MIT license.",
+          ""
+        ]
+      },
+      {
+        "path": "source-registry-0/acme-pattern-0.4.19/src/tables/LICENSE-TABLES",
+        "lines": [
+          "The Acme tables have their own license: BSD-3-Clause.",
+          ""
+        ]
+      },
+      {
+        "path": "source-registry-0/acme-system-calls-0.2.7/Cargo.toml",
+        "lines": [
+          "[package]",
+          "name = \"acme-system-calls\"",
+          "version = \"0.2.7\"",
+          "license = \"MIT OR Apache-2.0\"",
+          "repository = \"https://github.com/acme/system-calls\"",
+          ""
+        ]
+      },
+      {
+        "path": "source-registry-0/acme-system-calls-0.2.7/LICENSE-APACHE",
+        "lines": [
+          "This package can be used under the Apache license 2.0.",
+          ""
+        ]
+      },
+      {
+        "path": "source-registry-0/acme-system-calls-0.2.7/LICENSE-MIT",
+        "lines": [
+          "This package can be used under the MIT license.",
+          ""
+        ]
+      },
+      {
+        "path": "source-registry-0/acme-windows-console-0.1.11/Cargo.toml",
+        "lines": [
+          "[package]",
+          "name = \"acme-windows-console\"",
+          "version = \"0.1.11\"",
+          "license = \"MIT OR Apache-2.0\"",
+          "repository = \"https://github.com/acme/windows-console\"",
+          ""
+        ]
+      }
+    ],
+    "skipped": [],
+    "linked_store_paths": []
+  }
+]

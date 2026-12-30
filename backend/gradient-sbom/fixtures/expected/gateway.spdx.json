@@ -1,0 +1,1266 @@
+{
+  "@context": "https://spdx.org/rdf/3.0.1/spdx-context.jsonld",
+  "@graph": [
+    {
+      "@id": "_:creation",
+      "created": "2026-12-26T10:11:12Z",
+      "createdBy": [
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/sbom-creator/1"
+      ],
+      "createdUsing": [
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/sbom-tool/1"
+      ],
+      "specVersion": "3.0.1",
+      "type": "CreationInfo"
+    },
+    {
+      "creationInfo": "_:creation",
+      "profileConformance": [
+        "core",
+        "software",
+        "simpleLicensing"
+      ],
+      "rootElement": [
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3"
+      ],
+      "spdxId": "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/document/spdx",
+      "type": "SpdxDocument"
+    },
+    {
+      "creationInfo": "_:creation",
+      "element": [
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/sbom-creator/1",
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/sbom-tool/1",
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/license-text/LicenseRef-acme-eula",
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/creator/ann%40authors.example/Ann%20Author",
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/package/cargo:cc%401.2.0",
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/license/ISC",
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/hasConcludedLicense/package/cargo:cc%401.2.0",
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/hasDeclaredLicense/package/cargo:cc%401.2.0",
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/dependsOn/package/cargo:cc%401.2.0",
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/package/cargo:ring%400.17.8",
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/hasConcludedLicense/package/cargo:ring%400.17.8",
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/hasDeclaredLicense/package/cargo:ring%400.17.8",
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/dependsOn/package/cargo:ring%400.17.8",
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/package/generic:postgresql%4017",
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/hasConcludedLicense/package/generic:postgresql%4017",
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/hasDeclaredLicense/package/generic:postgresql%4017",
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/dependsOn/package/generic:postgresql%4017",
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/creator/https:%2F%2Facme.example%2Fgateway",
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/package/nix:bash%405.3",
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/license/GPL-3.0-or-later",
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/hasConcludedLicense/package/nix:bash%405.3",
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/hasDeclaredLicense/package/nix:bash%405.3",
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/dependsOn/package/nix:bash%405.3",
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/file/nix:bash%405.3%23%2Fnix%2Fstore%2Fed8bea003fd798720123456789abcdef-bash-5.3%2Fbin%2Fbash",
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/hasConcludedLicense/file/nix:bash%405.3%23%2Fnix%2Fstore%2Fed8bea003fd798720123456789abcdef-bash-5.3%2Fbin%2Fbash",
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/hasDeclaredLicense/file/nix:bash%405.3%23%2Fnix%2Fstore%2Fed8bea003fd798720123456789abcdef-bash-5.3%2Fbin%2Fbash",
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/dependsOn/file/nix:bash%405.3%23%2Fnix%2Fstore%2Fed8bea003fd798720123456789abcdef-bash-5.3%2Fbin%2Fbash",
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/hasDistributionArtifact/package/nix:bash%405.3",
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/creator/info%40acme.example/Acme%20GmbH",
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/package/nix:deploy.sh",
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/license/LicenseRef-acme-eula",
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/hasConcludedLicense/package/nix:deploy.sh",
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/dependsOn/package/nix:deploy.sh",
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/file/nix:deploy.sh%23%2Fnix%2Fstore%2F05fb6b366b61c8a30123456789abcdef-deploy.sh",
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/hasConcludedLicense/file/nix:deploy.sh%23%2Fnix%2Fstore%2F05fb6b366b61c8a30123456789abcdef-deploy.sh",
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/dependsOn/file/nix:deploy.sh%23%2Fnix%2Fstore%2F05fb6b366b61c8a30123456789abcdef-deploy.sh",
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/hasDistributionArtifact/package/nix:deploy.sh",
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/package/nix:gateway%402.4.0",
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/license/MIT",
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/hasConcludedLicense/package/nix:gateway%402.4.0",
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/hasDeclaredLicense/package/nix:gateway%402.4.0",
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/source/nix:gateway%402.4.0",
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/generates/source/nix:gateway%402.4.0",
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/dependsOn/package/nix:gateway%402.4.0",
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/file/nix:gateway%402.4.0%23%2Fnix%2Fstore%2Fd20ee1d4e62fa9660123456789abcdef-gateway-2.4.0%2Fbin%2Fgateway",
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/hasConcludedLicense/file/nix:gateway%402.4.0%23%2Fnix%2Fstore%2Fd20ee1d4e62fa9660123456789abcdef-gateway-2.4.0%2Fbin%2Fgateway",
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/hasDeclaredLicense/file/nix:gateway%402.4.0%23%2Fnix%2Fstore%2Fd20ee1d4e62fa9660123456789abcdef-gateway-2.4.0%2Fbin%2Fgateway",
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/dependsOn/file/nix:gateway%402.4.0%23%2Fnix%2Fstore%2Fd20ee1d4e62fa9660123456789abcdef-gateway-2.4.0%2Fbin%2Fgateway",
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/file/nix:gateway%402.4.0%23%2Fnix%2Fstore%2Fd20ee1d4e62fa9660123456789abcdef-gateway-2.4.0%2Fbin%2Fstart",
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/hasConcludedLicense/file/nix:gateway%402.4.0%23%2Fnix%2Fstore%2Fd20ee1d4e62fa9660123456789abcdef-gateway-2.4.0%2Fbin%2Fstart",
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/hasDeclaredLicense/file/nix:gateway%402.4.0%23%2Fnix%2Fstore%2Fd20ee1d4e62fa9660123456789abcdef-gateway-2.4.0%2Fbin%2Fstart",
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/dependsOn/file/nix:gateway%402.4.0%23%2Fnix%2Fstore%2Fd20ee1d4e62fa9660123456789abcdef-gateway-2.4.0%2Fbin%2Fstart",
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/file/nix:gateway%402.4.0%23%2Fnix%2Fstore%2Fd20ee1d4e62fa9660123456789abcdef-gateway-2.4.0%2Fshare%2Ffirmware.a",
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/hasConcludedLicense/file/nix:gateway%402.4.0%23%2Fnix%2Fstore%2Fd20ee1d4e62fa9660123456789abcdef-gateway-2.4.0%2Fshare%2Ffirmware.a",
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/hasDeclaredLicense/file/nix:gateway%402.4.0%23%2Fnix%2Fstore%2Fd20ee1d4e62fa9660123456789abcdef-gateway-2.4.0%2Fshare%2Ffirmware.a",
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/dependsOn/file/nix:gateway%402.4.0%23%2Fnix%2Fstore%2Fd20ee1d4e62fa9660123456789abcdef-gateway-2.4.0%2Fshare%2Ffirmware.a",
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/file/nix:gateway%402.4.0%23%2Fnix%2Fstore%2Fd20ee1d4e62fa9660123456789abcdef-gateway-2.4.0%2Fshare%2Fplugins.tar.gz",
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/hasConcludedLicense/file/nix:gateway%402.4.0%23%2Fnix%2Fstore%2Fd20ee1d4e62fa9660123456789abcdef-gateway-2.4.0%2Fshare%2Fplugins.tar.gz",
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/hasDeclaredLicense/file/nix:gateway%402.4.0%23%2Fnix%2Fstore%2Fd20ee1d4e62fa9660123456789abcdef-gateway-2.4.0%2Fshare%2Fplugins.tar.gz",
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/dependsOn/file/nix:gateway%402.4.0%23%2Fnix%2Fstore%2Fd20ee1d4e62fa9660123456789abcdef-gateway-2.4.0%2Fshare%2Fplugins.tar.gz",
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/hasDistributionArtifact/package/nix:gateway%402.4.0",
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/creator/https:%2F%2Fgithub.com%2Fopenssl/openssl",
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/package/nix:openssl%403.5.9",
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/license/Apache-2.0",
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/hasConcludedLicense/package/nix:openssl%403.5.9",
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/license/Apache-2.0%20OR%20OpenSSL",
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/hasDeclaredLicense/package/nix:openssl%403.5.9",
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/source/nix:openssl%403.5.9",
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/generates/source/nix:openssl%403.5.9",
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/dependsOn/package/nix:openssl%403.5.9",
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/file/nix:openssl%403.5.9%23%2Fnix%2Fstore%2F734f6371bd38e4cd0123456789abcdef-openssl-3.5.9%2Fbin%2Fopenssl",
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/hasConcludedLicense/file/nix:openssl%403.5.9%23%2Fnix%2Fstore%2F734f6371bd38e4cd0123456789abcdef-openssl-3.5.9%2Fbin%2Fopenssl",
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/hasDeclaredLicense/file/nix:openssl%403.5.9%23%2Fnix%2Fstore%2F734f6371bd38e4cd0123456789abcdef-openssl-3.5.9%2Fbin%2Fopenssl",
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/dependsOn/file/nix:openssl%403.5.9%23%2Fnix%2Fstore%2F734f6371bd38e4cd0123456789abcdef-openssl-3.5.9%2Fbin%2Fopenssl",
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/hasDistributionArtifact/package/nix:openssl%403.5.9",
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/package/npm:%40scope%2Fx%401.0",
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/hasConcludedLicense/package/npm:%40scope%2Fx%401.0",
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/hasDeclaredLicense/package/npm:%40scope%2Fx%401.0",
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/source/npm:%40scope%2Fx%401.0",
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/generates/source/npm:%40scope%2Fx%401.0",
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/dependsOn/package/npm:%40scope%2Fx%401.0",
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/package/product",
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/hasConcludedLicense/package/product",
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/source/product",
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/generates/source/product",
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/dependsOn/package/product"
+      ],
+      "rootElement": [
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/package/product"
+      ],
+      "software_sbomType": [
+        "build"
+      ],
+      "spdxId": "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3",
+      "type": "software_Sbom"
+    },
+    {
+      "creationInfo": "_:creation",
+      "externalIdentifier": [
+        {
+          "externalIdentifierType": "email",
+          "identifier": "info@acme.example",
+          "type": "ExternalIdentifier"
+        }
+      ],
+      "name": "Acme GmbH",
+      "spdxId": "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/sbom-creator/1",
+      "type": "Organization"
+    },
+    {
+      "creationInfo": "_:creation",
+      "name": "Gradient 2.3.0",
+      "spdxId": "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/sbom-tool/1",
+      "type": "Tool"
+    },
+    {
+      "creationInfo": "_:creation",
+      "name": "Acme End User License",
+      "simplelicensing_licenseText": "Acme End User License\n\nUse \"Gateway\" <only> as agreed.\n",
+      "spdxId": "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/license-text/LicenseRef-acme-eula",
+      "type": "simplelicensing_SimpleLicensingText"
+    },
+    {
+      "creationInfo": "_:creation",
+      "externalIdentifier": [
+        {
+          "externalIdentifierType": "email",
+          "identifier": "ann@authors.example",
+          "type": "ExternalIdentifier"
+        }
+      ],
+      "name": "Ann Author",
+      "spdxId": "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/creator/ann%40authors.example/Ann%20Author",
+      "type": "Organization"
+    },
+    {
+      "creationInfo": "_:creation",
+      "externalIdentifier": [
+        {
+          "externalIdentifierType": "packageUrl",
+          "identifier": "pkg:cargo/cc@1.2.0",
+          "type": "ExternalIdentifier"
+        }
+      ],
+      "name": "cc",
+      "originatedBy": [
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/creator/ann%40authors.example/Ann%20Author"
+      ],
+      "software_packageVersion": "1.2.0",
+      "spdxId": "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/package/cargo:cc%401.2.0",
+      "type": "software_Package"
+    },
+    {
+      "creationInfo": "_:creation",
+      "simplelicensing_licenseExpression": "ISC",
+      "spdxId": "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/license/ISC",
+      "type": "simplelicensing_LicenseExpression"
+    },
+    {
+      "completeness": "complete",
+      "creationInfo": "_:creation",
+      "from": "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/package/cargo:cc%401.2.0",
+      "relationshipType": "hasConcludedLicense",
+      "spdxId": "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/hasConcludedLicense/package/cargo:cc%401.2.0",
+      "to": [
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/license/ISC"
+      ],
+      "type": "Relationship"
+    },
+    {
+      "completeness": "complete",
+      "creationInfo": "_:creation",
+      "from": "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/package/cargo:cc%401.2.0",
+      "relationshipType": "hasDeclaredLicense",
+      "spdxId": "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/hasDeclaredLicense/package/cargo:cc%401.2.0",
+      "to": [
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/license/ISC"
+      ],
+      "type": "Relationship"
+    },
+    {
+      "completeness": "noAssertion",
+      "creationInfo": "_:creation",
+      "from": "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/package/cargo:cc%401.2.0",
+      "relationshipType": "dependsOn",
+      "spdxId": "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/dependsOn/package/cargo:cc%401.2.0",
+      "to": [
+        "https://spdx.org/rdf/3.0.1/terms/Core/NoAssertionElement"
+      ],
+      "type": "Relationship"
+    },
+    {
+      "creationInfo": "_:creation",
+      "externalIdentifier": [
+        {
+          "externalIdentifierType": "packageUrl",
+          "identifier": "pkg:cargo/ring@0.17.8",
+          "type": "ExternalIdentifier"
+        }
+      ],
+      "name": "ring",
+      "originatedBy": [
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/creator/ann%40authors.example/Ann%20Author"
+      ],
+      "software_packageVersion": "0.17.8",
+      "spdxId": "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/package/cargo:ring%400.17.8",
+      "type": "software_Package"
+    },
+    {
+      "completeness": "complete",
+      "creationInfo": "_:creation",
+      "from": "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/package/cargo:ring%400.17.8",
+      "relationshipType": "hasConcludedLicense",
+      "spdxId": "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/hasConcludedLicense/package/cargo:ring%400.17.8",
+      "to": [
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/license/ISC"
+      ],
+      "type": "Relationship"
+    },
+    {
+      "completeness": "complete",
+      "creationInfo": "_:creation",
+      "from": "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/package/cargo:ring%400.17.8",
+      "relationshipType": "hasDeclaredLicense",
+      "spdxId": "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/hasDeclaredLicense/package/cargo:ring%400.17.8",
+      "to": [
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/license/ISC"
+      ],
+      "type": "Relationship"
+    },
+    {
+      "completeness": "noAssertion",
+      "creationInfo": "_:creation",
+      "from": "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/package/cargo:ring%400.17.8",
+      "relationshipType": "dependsOn",
+      "spdxId": "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/dependsOn/package/cargo:ring%400.17.8",
+      "to": [
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/package/cargo:cc%401.2.0"
+      ],
+      "type": "Relationship"
+    },
+    {
+      "comment": "Needed by the product, but not delivered with it.",
+      "creationInfo": "_:creation",
+      "externalIdentifier": [
+        {
+          "externalIdentifierType": "packageUrl",
+          "identifier": "pkg:generic/postgresql@17",
+          "type": "ExternalIdentifier"
+        }
+      ],
+      "name": "postgresql",
+      "originatedBy": [
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/creator/ann%40authors.example/Ann%20Author"
+      ],
+      "software_packageVersion": "17",
+      "spdxId": "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/package/generic:postgresql%4017",
+      "type": "software_Package"
+    },
+    {
+      "completeness": "complete",
+      "creationInfo": "_:creation",
+      "from": "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/package/generic:postgresql%4017",
+      "relationshipType": "hasConcludedLicense",
+      "spdxId": "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/hasConcludedLicense/package/generic:postgresql%4017",
+      "to": [
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/license/ISC"
+      ],
+      "type": "Relationship"
+    },
+    {
+      "completeness": "complete",
+      "creationInfo": "_:creation",
+      "from": "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/package/generic:postgresql%4017",
+      "relationshipType": "hasDeclaredLicense",
+      "spdxId": "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/hasDeclaredLicense/package/generic:postgresql%4017",
+      "to": [
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/license/ISC"
+      ],
+      "type": "Relationship"
+    },
+    {
+      "completeness": "noAssertion",
+      "creationInfo": "_:creation",
+      "from": "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/package/generic:postgresql%4017",
+      "relationshipType": "dependsOn",
+      "spdxId": "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/dependsOn/package/generic:postgresql%4017",
+      "to": [
+        "https://spdx.org/rdf/3.0.1/terms/Core/NoAssertionElement"
+      ],
+      "type": "Relationship"
+    },
+    {
+      "creationInfo": "_:creation",
+      "externalIdentifier": [
+        {
+          "externalIdentifierType": "other",
+          "identifier": "https://acme.example/gateway",
+          "type": "ExternalIdentifier"
+        }
+      ],
+      "spdxId": "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/creator/https:%2F%2Facme.example%2Fgateway",
+      "type": "Organization"
+    },
+    {
+      "creationInfo": "_:creation",
+      "externalIdentifier": [
+        {
+          "externalIdentifierType": "packageUrl",
+          "identifier": "pkg:generic/bash@5.3",
+          "type": "ExternalIdentifier"
+        }
+      ],
+      "name": "bash",
+      "originatedBy": [
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/creator/https:%2F%2Facme.example%2Fgateway"
+      ],
+      "software_packageVersion": "5.3",
+      "spdxId": "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/package/nix:bash%405.3",
+      "type": "software_Package"
+    },
+    {
+      "creationInfo": "_:creation",
+      "simplelicensing_licenseExpression": "GPL-3.0-or-later",
+      "spdxId": "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/license/GPL-3.0-or-later",
+      "type": "simplelicensing_LicenseExpression"
+    },
+    {
+      "completeness": "complete",
+      "creationInfo": "_:creation",
+      "from": "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/package/nix:bash%405.3",
+      "relationshipType": "hasConcludedLicense",
+      "spdxId": "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/hasConcludedLicense/package/nix:bash%405.3",
+      "to": [
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/license/GPL-3.0-or-later"
+      ],
+      "type": "Relationship"
+    },
+    {
+      "completeness": "complete",
+      "creationInfo": "_:creation",
+      "from": "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/package/nix:bash%405.3",
+      "relationshipType": "hasDeclaredLicense",
+      "spdxId": "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/hasDeclaredLicense/package/nix:bash%405.3",
+      "to": [
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/license/GPL-3.0-or-later"
+      ],
+      "type": "Relationship"
+    },
+    {
+      "completeness": "complete",
+      "creationInfo": "_:creation",
+      "from": "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/package/nix:bash%405.3",
+      "relationshipType": "dependsOn",
+      "spdxId": "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/dependsOn/package/nix:bash%405.3",
+      "to": [
+        "https://spdx.org/rdf/3.0.1/terms/Core/NoneElement"
+      ],
+      "type": "Relationship"
+    },
+    {
+      "comment": "software_additionalPurpose field is used to indicate the properties of BSI TR-03183-2",
+      "creationInfo": "_:creation",
+      "externalRef": [
+        {
+          "externalRefType": "binaryArtifact",
+          "locator": [
+            "nix-store:/nix/store/ed8bea003fd798720123456789abcdef-bash-5.3/bin/bash"
+          ],
+          "type": "ExternalRef"
+        }
+      ],
+      "name": "bash",
+      "originatedBy": [
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/creator/https:%2F%2Facme.example%2Fgateway"
+      ],
+      "software_additionalPurpose": [
+        "executable",
+        "firmware"
+      ],
+      "spdxId": "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/file/nix:bash%405.3%23%2Fnix%2Fstore%2Fed8bea003fd798720123456789abcdef-bash-5.3%2Fbin%2Fbash",
+      "type": "software_File",
+      "verifiedUsing": [
+        {
+          "algorithm": "sha512",
+          "hashValue": "abababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababab",
+          "type": "Hash"
+        }
+      ]
+    },
+    {
+      "completeness": "complete",
+      "creationInfo": "_:creation",
+      "from": "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/file/nix:bash%405.3%23%2Fnix%2Fstore%2Fed8bea003fd798720123456789abcdef-bash-5.3%2Fbin%2Fbash",
+      "relationshipType": "hasConcludedLicense",
+      "spdxId": "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/hasConcludedLicense/file/nix:bash%405.3%23%2Fnix%2Fstore%2Fed8bea003fd798720123456789abcdef-bash-5.3%2Fbin%2Fbash",
+      "to": [
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/license/GPL-3.0-or-later"
+      ],
+      "type": "Relationship"
+    },
+    {
+      "completeness": "complete",
+      "creationInfo": "_:creation",
+      "from": "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/file/nix:bash%405.3%23%2Fnix%2Fstore%2Fed8bea003fd798720123456789abcdef-bash-5.3%2Fbin%2Fbash",
+      "relationshipType": "hasDeclaredLicense",
+      "spdxId": "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/hasDeclaredLicense/file/nix:bash%405.3%23%2Fnix%2Fstore%2Fed8bea003fd798720123456789abcdef-bash-5.3%2Fbin%2Fbash",
+      "to": [
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/license/GPL-3.0-or-later"
+      ],
+      "type": "Relationship"
+    },
+    {
+      "completeness": "complete",
+      "creationInfo": "_:creation",
+      "from": "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/file/nix:bash%405.3%23%2Fnix%2Fstore%2Fed8bea003fd798720123456789abcdef-bash-5.3%2Fbin%2Fbash",
+      "relationshipType": "dependsOn",
+      "spdxId": "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/dependsOn/file/nix:bash%405.3%23%2Fnix%2Fstore%2Fed8bea003fd798720123456789abcdef-bash-5.3%2Fbin%2Fbash",
+      "to": [
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/package/nix:bash%405.3"
+      ],
+      "type": "Relationship"
+    },
+    {
+      "completeness": "complete",
+      "creationInfo": "_:creation",
+      "from": "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/package/nix:bash%405.3",
+      "relationshipType": "hasDistributionArtifact",
+      "spdxId": "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/hasDistributionArtifact/package/nix:bash%405.3",
+      "to": [
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/file/nix:bash%405.3%23%2Fnix%2Fstore%2Fed8bea003fd798720123456789abcdef-bash-5.3%2Fbin%2Fbash"
+      ],
+      "type": "Relationship"
+    },
+    {
+      "creationInfo": "_:creation",
+      "externalIdentifier": [
+        {
+          "externalIdentifierType": "email",
+          "identifier": "info@acme.example",
+          "type": "ExternalIdentifier"
+        }
+      ],
+      "name": "Acme GmbH",
+      "spdxId": "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/creator/info%40acme.example/Acme%20GmbH",
+      "type": "Organization"
+    },
+    {
+      "creationInfo": "_:creation",
+      "externalIdentifier": [
+        {
+          "externalIdentifierType": "packageUrl",
+          "identifier": "pkg:generic/deploy.sh@2.4.0",
+          "type": "ExternalIdentifier"
+        }
+      ],
+      "name": "deploy.sh",
+      "originatedBy": [
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/creator/info%40acme.example/Acme%20GmbH"
+      ],
+      "software_packageVersion": "2.4.0",
+      "spdxId": "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/package/nix:deploy.sh",
+      "type": "software_Package"
+    },
+    {
+      "creationInfo": "_:creation",
+      "simplelicensing_customIdToUri": [
+        {
+          "key": "LicenseRef-acme-eula",
+          "type": "DictionaryEntry",
+          "value": "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/license-text/LicenseRef-acme-eula"
+        }
+      ],
+      "simplelicensing_licenseExpression": "LicenseRef-acme-eula",
+      "spdxId": "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/license/LicenseRef-acme-eula",
+      "type": "simplelicensing_LicenseExpression"
+    },
+    {
+      "completeness": "complete",
+      "creationInfo": "_:creation",
+      "from": "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/package/nix:deploy.sh",
+      "relationshipType": "hasConcludedLicense",
+      "spdxId": "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/hasConcludedLicense/package/nix:deploy.sh",
+      "to": [
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/license/LicenseRef-acme-eula"
+      ],
+      "type": "Relationship"
+    },
+    {
+      "completeness": "complete",
+      "creationInfo": "_:creation",
+      "from": "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/package/nix:deploy.sh",
+      "relationshipType": "dependsOn",
+      "spdxId": "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/dependsOn/package/nix:deploy.sh",
+      "to": [
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/package/nix:bash%405.3"
+      ],
+      "type": "Relationship"
+    },
+    {
+      "comment": "software_additionalPurpose field is used to indicate the properties of BSI TR-03183-2",
+      "creationInfo": "_:creation",
+      "externalRef": [
+        {
+          "externalRefType": "binaryArtifact",
+          "locator": [
+            "nix-store:/nix/store/05fb6b366b61c8a30123456789abcdef-deploy.sh"
+          ],
+          "type": "ExternalRef"
+        }
+      ],
+      "name": "deploy.sh",
+      "originatedBy": [
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/creator/info%40acme.example/Acme%20GmbH"
+      ],
+      "software_additionalPurpose": [
+        "executable",
+        "firmware"
+      ],
+      "spdxId": "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/file/nix:deploy.sh%23%2Fnix%2Fstore%2F05fb6b366b61c8a30123456789abcdef-deploy.sh",
+      "type": "software_File",
+      "verifiedUsing": [
+        {
+          "algorithm": "sha512",
+          "hashValue": "abababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababab",
+          "type": "Hash"
+        }
+      ]
+    },
+    {
+      "completeness": "complete",
+      "creationInfo": "_:creation",
+      "from": "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/file/nix:deploy.sh%23%2Fnix%2Fstore%2F05fb6b366b61c8a30123456789abcdef-deploy.sh",
+      "relationshipType": "hasConcludedLicense",
+      "spdxId": "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/hasConcludedLicense/file/nix:deploy.sh%23%2Fnix%2Fstore%2F05fb6b366b61c8a30123456789abcdef-deploy.sh",
+      "to": [
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/license/LicenseRef-acme-eula"
+      ],
+      "type": "Relationship"
+    },
+    {
+      "completeness": "noAssertion",
+      "creationInfo": "_:creation",
+      "from": "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/file/nix:deploy.sh%23%2Fnix%2Fstore%2F05fb6b366b61c8a30123456789abcdef-deploy.sh",
+      "relationshipType": "dependsOn",
+      "spdxId": "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/dependsOn/file/nix:deploy.sh%23%2Fnix%2Fstore%2F05fb6b366b61c8a30123456789abcdef-deploy.sh",
+      "to": [
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/package/nix:bash%405.3"
+      ],
+      "type": "Relationship"
+    },
+    {
+      "completeness": "complete",
+      "creationInfo": "_:creation",
+      "from": "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/package/nix:deploy.sh",
+      "relationshipType": "hasDistributionArtifact",
+      "spdxId": "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/hasDistributionArtifact/package/nix:deploy.sh",
+      "to": [
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/file/nix:deploy.sh%23%2Fnix%2Fstore%2F05fb6b366b61c8a30123456789abcdef-deploy.sh"
+      ],
+      "type": "Relationship"
+    },
+    {
+      "creationInfo": "_:creation",
+      "externalIdentifier": [
+        {
+          "externalIdentifierType": "packageUrl",
+          "identifier": "pkg:generic/gateway@2.4.0",
+          "type": "ExternalIdentifier"
+        }
+      ],
+      "name": "gateway",
+      "originatedBy": [
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/creator/https:%2F%2Facme.example%2Fgateway"
+      ],
+      "software_packageVersion": "2.4.0",
+      "spdxId": "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/package/nix:gateway%402.4.0",
+      "type": "software_Package"
+    },
+    {
+      "creationInfo": "_:creation",
+      "simplelicensing_licenseExpression": "MIT",
+      "spdxId": "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/license/MIT",
+      "type": "simplelicensing_LicenseExpression"
+    },
+    {
+      "completeness": "complete",
+      "creationInfo": "_:creation",
+      "from": "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/package/nix:gateway%402.4.0",
+      "relationshipType": "hasConcludedLicense",
+      "spdxId": "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/hasConcludedLicense/package/nix:gateway%402.4.0",
+      "to": [
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/license/MIT"
+      ],
+      "type": "Relationship"
+    },
+    {
+      "completeness": "complete",
+      "creationInfo": "_:creation",
+      "from": "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/package/nix:gateway%402.4.0",
+      "relationshipType": "hasDeclaredLicense",
+      "spdxId": "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/hasDeclaredLicense/package/nix:gateway%402.4.0",
+      "to": [
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/license/MIT"
+      ],
+      "type": "Relationship"
+    },
+    {
+      "creationInfo": "_:creation",
+      "externalRef": [
+        {
+          "externalRefType": "sourceArtifact",
+          "locator": [
+            "git+https://github.com/acme/gateway@3f9c1aa"
+          ],
+          "type": "ExternalRef"
+        }
+      ],
+      "name": "gateway",
+      "software_primaryPurpose": "source",
+      "spdxId": "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/source/nix:gateway%402.4.0",
+      "type": "software_Package"
+    },
+    {
+      "completeness": "complete",
+      "creationInfo": "_:creation",
+      "from": "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/source/nix:gateway%402.4.0",
+      "relationshipType": "generates",
+      "spdxId": "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/generates/source/nix:gateway%402.4.0",
+      "to": [
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/package/nix:gateway%402.4.0"
+      ],
+      "type": "Relationship"
+    },
+    {
+      "completeness": "complete",
+      "creationInfo": "_:creation",
+      "from": "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/package/nix:gateway%402.4.0",
+      "relationshipType": "dependsOn",
+      "spdxId": "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/dependsOn/package/nix:gateway%402.4.0",
+      "to": [
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/package/cargo:ring%400.17.8",
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/package/nix:bash%405.3",
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/package/nix:openssl%403.5.9",
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/package/npm:%40scope%2Fx%401.0"
+      ],
+      "type": "Relationship"
+    },
+    {
+      "comment": "software_additionalPurpose field is used to indicate the properties of BSI TR-03183-2",
+      "creationInfo": "_:creation",
+      "externalRef": [
+        {
+          "externalRefType": "binaryArtifact",
+          "locator": [
+            "nix-store:/nix/store/d20ee1d4e62fa9660123456789abcdef-gateway-2.4.0/bin/gateway"
+          ],
+          "type": "ExternalRef"
+        }
+      ],
+      "name": "gateway",
+      "originatedBy": [
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/creator/https:%2F%2Facme.example%2Fgateway"
+      ],
+      "software_additionalPurpose": [
+        "executable",
+        "firmware"
+      ],
+      "spdxId": "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/file/nix:gateway%402.4.0%23%2Fnix%2Fstore%2Fd20ee1d4e62fa9660123456789abcdef-gateway-2.4.0%2Fbin%2Fgateway",
+      "type": "software_File",
+      "verifiedUsing": [
+        {
+          "algorithm": "sha512",
+          "hashValue": "abababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababab",
+          "type": "Hash"
+        }
+      ]
+    },
+    {
+      "completeness": "complete",
+      "creationInfo": "_:creation",
+      "from": "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/file/nix:gateway%402.4.0%23%2Fnix%2Fstore%2Fd20ee1d4e62fa9660123456789abcdef-gateway-2.4.0%2Fbin%2Fgateway",
+      "relationshipType": "hasConcludedLicense",
+      "spdxId": "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/hasConcludedLicense/file/nix:gateway%402.4.0%23%2Fnix%2Fstore%2Fd20ee1d4e62fa9660123456789abcdef-gateway-2.4.0%2Fbin%2Fgateway",
+      "to": [
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/license/MIT"
+      ],
+      "type": "Relationship"
+    },
+    {
+      "completeness": "complete",
+      "creationInfo": "_:creation",
+      "from": "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/file/nix:gateway%402.4.0%23%2Fnix%2Fstore%2Fd20ee1d4e62fa9660123456789abcdef-gateway-2.4.0%2Fbin%2Fgateway",
+      "relationshipType": "hasDeclaredLicense",
+      "spdxId": "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/hasDeclaredLicense/file/nix:gateway%402.4.0%23%2Fnix%2Fstore%2Fd20ee1d4e62fa9660123456789abcdef-gateway-2.4.0%2Fbin%2Fgateway",
+      "to": [
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/license/MIT"
+      ],
+      "type": "Relationship"
+    },
+    {
+      "completeness": "complete",
+      "creationInfo": "_:creation",
+      "from": "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/file/nix:gateway%402.4.0%23%2Fnix%2Fstore%2Fd20ee1d4e62fa9660123456789abcdef-gateway-2.4.0%2Fbin%2Fgateway",
+      "relationshipType": "dependsOn",
+      "spdxId": "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/dependsOn/file/nix:gateway%402.4.0%23%2Fnix%2Fstore%2Fd20ee1d4e62fa9660123456789abcdef-gateway-2.4.0%2Fbin%2Fgateway",
+      "to": [
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/package/nix:gateway%402.4.0"
+      ],
+      "type": "Relationship"
+    },
+    {
+      "comment": "software_additionalPurpose field is used to indicate the properties of BSI TR-03183-2",
+      "creationInfo": "_:creation",
+      "externalRef": [
+        {
+          "externalRefType": "binaryArtifact",
+          "locator": [
+            "nix-store:/nix/store/d20ee1d4e62fa9660123456789abcdef-gateway-2.4.0/bin/start"
+          ],
+          "type": "ExternalRef"
+        }
+      ],
+      "name": "start",
+      "originatedBy": [
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/creator/https:%2F%2Facme.example%2Fgateway"
+      ],
+      "software_additionalPurpose": [
+        "executable",
+        "firmware"
+      ],
+      "spdxId": "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/file/nix:gateway%402.4.0%23%2Fnix%2Fstore%2Fd20ee1d4e62fa9660123456789abcdef-gateway-2.4.0%2Fbin%2Fstart",
+      "type": "software_File",
+      "verifiedUsing": [
+        {
+          "algorithm": "sha512",
+          "hashValue": "abababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababab",
+          "type": "Hash"
+        }
+      ]
+    },
+    {
+      "completeness": "complete",
+      "creationInfo": "_:creation",
+      "from": "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/file/nix:gateway%402.4.0%23%2Fnix%2Fstore%2Fd20ee1d4e62fa9660123456789abcdef-gateway-2.4.0%2Fbin%2Fstart",
+      "relationshipType": "hasConcludedLicense",
+      "spdxId": "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/hasConcludedLicense/file/nix:gateway%402.4.0%23%2Fnix%2Fstore%2Fd20ee1d4e62fa9660123456789abcdef-gateway-2.4.0%2Fbin%2Fstart",
+      "to": [
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/license/MIT"
+      ],
+      "type": "Relationship"
+    },
+    {
+      "completeness": "complete",
+      "creationInfo": "_:creation",
+      "from": "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/file/nix:gateway%402.4.0%23%2Fnix%2Fstore%2Fd20ee1d4e62fa9660123456789abcdef-gateway-2.4.0%2Fbin%2Fstart",
+      "relationshipType": "hasDeclaredLicense",
+      "spdxId": "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/hasDeclaredLicense/file/nix:gateway%402.4.0%23%2Fnix%2Fstore%2Fd20ee1d4e62fa9660123456789abcdef-gateway-2.4.0%2Fbin%2Fstart",
+      "to": [
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/license/MIT"
+      ],
+      "type": "Relationship"
+    },
+    {
+      "completeness": "noAssertion",
+      "creationInfo": "_:creation",
+      "from": "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/file/nix:gateway%402.4.0%23%2Fnix%2Fstore%2Fd20ee1d4e62fa9660123456789abcdef-gateway-2.4.0%2Fbin%2Fstart",
+      "relationshipType": "dependsOn",
+      "spdxId": "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/dependsOn/file/nix:gateway%402.4.0%23%2Fnix%2Fstore%2Fd20ee1d4e62fa9660123456789abcdef-gateway-2.4.0%2Fbin%2Fstart",
+      "to": [
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/package/nix:bash%405.3"
+      ],
+      "type": "Relationship"
+    },
+    {
+      "comment": "software_additionalPurpose field is used to indicate the properties of BSI TR-03183-2",
+      "creationInfo": "_:creation",
+      "externalRef": [
+        {
+          "externalRefType": "binaryArtifact",
+          "locator": [
+            "nix-store:/nix/store/d20ee1d4e62fa9660123456789abcdef-gateway-2.4.0/share/firmware.a"
+          ],
+          "type": "ExternalRef"
+        }
+      ],
+      "name": "firmware.a",
+      "originatedBy": [
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/creator/https:%2F%2Facme.example%2Fgateway"
+      ],
+      "software_additionalPurpose": [
+        "archive",
+        "firmware"
+      ],
+      "spdxId": "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/file/nix:gateway%402.4.0%23%2Fnix%2Fstore%2Fd20ee1d4e62fa9660123456789abcdef-gateway-2.4.0%2Fshare%2Ffirmware.a",
+      "type": "software_File",
+      "verifiedUsing": [
+        {
+          "algorithm": "sha512",
+          "hashValue": "abababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababab",
+          "type": "Hash"
+        }
+      ]
+    },
+    {
+      "completeness": "complete",
+      "creationInfo": "_:creation",
+      "from": "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/file/nix:gateway%402.4.0%23%2Fnix%2Fstore%2Fd20ee1d4e62fa9660123456789abcdef-gateway-2.4.0%2Fshare%2Ffirmware.a",
+      "relationshipType": "hasConcludedLicense",
+      "spdxId": "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/hasConcludedLicense/file/nix:gateway%402.4.0%23%2Fnix%2Fstore%2Fd20ee1d4e62fa9660123456789abcdef-gateway-2.4.0%2Fshare%2Ffirmware.a",
+      "to": [
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/license/MIT"
+      ],
+      "type": "Relationship"
+    },
+    {
+      "completeness": "complete",
+      "creationInfo": "_:creation",
+      "from": "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/file/nix:gateway%402.4.0%23%2Fnix%2Fstore%2Fd20ee1d4e62fa9660123456789abcdef-gateway-2.4.0%2Fshare%2Ffirmware.a",
+      "relationshipType": "hasDeclaredLicense",
+      "spdxId": "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/hasDeclaredLicense/file/nix:gateway%402.4.0%23%2Fnix%2Fstore%2Fd20ee1d4e62fa9660123456789abcdef-gateway-2.4.0%2Fshare%2Ffirmware.a",
+      "to": [
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/license/MIT"
+      ],
+      "type": "Relationship"
+    },
+    {
+      "completeness": "noAssertion",
+      "creationInfo": "_:creation",
+      "from": "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/file/nix:gateway%402.4.0%23%2Fnix%2Fstore%2Fd20ee1d4e62fa9660123456789abcdef-gateway-2.4.0%2Fshare%2Ffirmware.a",
+      "relationshipType": "dependsOn",
+      "spdxId": "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/dependsOn/file/nix:gateway%402.4.0%23%2Fnix%2Fstore%2Fd20ee1d4e62fa9660123456789abcdef-gateway-2.4.0%2Fshare%2Ffirmware.a",
+      "to": [
+        "https://spdx.org/rdf/3.0.1/terms/Core/NoAssertionElement"
+      ],
+      "type": "Relationship"
+    },
+    {
+      "comment": "software_additionalPurpose field is used to indicate the properties of BSI TR-03183-2",
+      "creationInfo": "_:creation",
+      "externalRef": [
+        {
+          "externalRefType": "binaryArtifact",
+          "locator": [
+            "nix-store:/nix/store/d20ee1d4e62fa9660123456789abcdef-gateway-2.4.0/share/plugins.tar.gz"
+          ],
+          "type": "ExternalRef"
+        }
+      ],
+      "name": "plugins.tar.gz",
+      "originatedBy": [
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/creator/https:%2F%2Facme.example%2Fgateway"
+      ],
+      "software_additionalPurpose": [
+        "archive",
+        "container"
+      ],
+      "spdxId": "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/file/nix:gateway%402.4.0%23%2Fnix%2Fstore%2Fd20ee1d4e62fa9660123456789abcdef-gateway-2.4.0%2Fshare%2Fplugins.tar.gz",
+      "type": "software_File",
+      "verifiedUsing": [
+        {
+          "algorithm": "sha512",
+          "hashValue": "abababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababab",
+          "type": "Hash"
+        }
+      ]
+    },
+    {
+      "completeness": "complete",
+      "creationInfo": "_:creation",
+      "from": "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/file/nix:gateway%402.4.0%23%2Fnix%2Fstore%2Fd20ee1d4e62fa9660123456789abcdef-gateway-2.4.0%2Fshare%2Fplugins.tar.gz",
+      "relationshipType": "hasConcludedLicense",
+      "spdxId": "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/hasConcludedLicense/file/nix:gateway%402.4.0%23%2Fnix%2Fstore%2Fd20ee1d4e62fa9660123456789abcdef-gateway-2.4.0%2Fshare%2Fplugins.tar.gz",
+      "to": [
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/license/MIT"
+      ],
+      "type": "Relationship"
+    },
+    {
+      "completeness": "complete",
+      "creationInfo": "_:creation",
+      "from": "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/file/nix:gateway%402.4.0%23%2Fnix%2Fstore%2Fd20ee1d4e62fa9660123456789abcdef-gateway-2.4.0%2Fshare%2Fplugins.tar.gz",
+      "relationshipType": "hasDeclaredLicense",
+      "spdxId": "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/hasDeclaredLicense/file/nix:gateway%402.4.0%23%2Fnix%2Fstore%2Fd20ee1d4e62fa9660123456789abcdef-gateway-2.4.0%2Fshare%2Fplugins.tar.gz",
+      "to": [
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/license/MIT"
+      ],
+      "type": "Relationship"
+    },
+    {
+      "completeness": "noAssertion",
+      "creationInfo": "_:creation",
+      "from": "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/file/nix:gateway%402.4.0%23%2Fnix%2Fstore%2Fd20ee1d4e62fa9660123456789abcdef-gateway-2.4.0%2Fshare%2Fplugins.tar.gz",
+      "relationshipType": "dependsOn",
+      "spdxId": "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/dependsOn/file/nix:gateway%402.4.0%23%2Fnix%2Fstore%2Fd20ee1d4e62fa9660123456789abcdef-gateway-2.4.0%2Fshare%2Fplugins.tar.gz",
+      "to": [
+        "https://spdx.org/rdf/3.0.1/terms/Core/NoAssertionElement"
+      ],
+      "type": "Relationship"
+    },
+    {
+      "completeness": "complete",
+      "creationInfo": "_:creation",
+      "from": "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/package/nix:gateway%402.4.0",
+      "relationshipType": "hasDistributionArtifact",
+      "spdxId": "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/hasDistributionArtifact/package/nix:gateway%402.4.0",
+      "to": [
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/file/nix:gateway%402.4.0%23%2Fnix%2Fstore%2Fd20ee1d4e62fa9660123456789abcdef-gateway-2.4.0%2Fbin%2Fgateway",
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/file/nix:gateway%402.4.0%23%2Fnix%2Fstore%2Fd20ee1d4e62fa9660123456789abcdef-gateway-2.4.0%2Fbin%2Fstart",
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/file/nix:gateway%402.4.0%23%2Fnix%2Fstore%2Fd20ee1d4e62fa9660123456789abcdef-gateway-2.4.0%2Fshare%2Ffirmware.a",
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/file/nix:gateway%402.4.0%23%2Fnix%2Fstore%2Fd20ee1d4e62fa9660123456789abcdef-gateway-2.4.0%2Fshare%2Fplugins.tar.gz"
+      ],
+      "type": "Relationship"
+    },
+    {
+      "creationInfo": "_:creation",
+      "externalIdentifier": [
+        {
+          "externalIdentifierType": "other",
+          "identifier": "https://github.com/openssl",
+          "type": "ExternalIdentifier"
+        }
+      ],
+      "name": "openssl",
+      "spdxId": "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/creator/https:%2F%2Fgithub.com%2Fopenssl/openssl",
+      "type": "Organization"
+    },
+    {
+      "creationInfo": "_:creation",
+      "externalIdentifier": [
+        {
+          "externalIdentifierType": "packageUrl",
+          "identifier": "pkg:github/openssl/openssl@openssl-3.5.9",
+          "type": "ExternalIdentifier"
+        },
+        {
+          "externalIdentifierType": "cpe23",
+          "identifier": "cpe:2.3:a:openssl:openssl:3.5.9:*:*:*:*:*:*:*",
+          "type": "ExternalIdentifier"
+        }
+      ],
+      "name": "openssl",
+      "originatedBy": [
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/creator/https:%2F%2Fgithub.com%2Fopenssl/openssl"
+      ],
+      "software_packageVersion": "3.5.9",
+      "spdxId": "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/package/nix:openssl%403.5.9",
+      "type": "software_Package"
+    },
+    {
+      "creationInfo": "_:creation",
+      "simplelicensing_licenseExpression": "Apache-2.0",
+      "spdxId": "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/license/Apache-2.0",
+      "type": "simplelicensing_LicenseExpression"
+    },
+    {
+      "completeness": "complete",
+      "creationInfo": "_:creation",
+      "from": "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/package/nix:openssl%403.5.9",
+      "relationshipType": "hasConcludedLicense",
+      "spdxId": "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/hasConcludedLicense/package/nix:openssl%403.5.9",
+      "to": [
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/license/Apache-2.0"
+      ],
+      "type": "Relationship"
+    },
+    {
+      "creationInfo": "_:creation",
+      "simplelicensing_licenseExpression": "Apache-2.0 OR OpenSSL",
+      "spdxId": "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/license/Apache-2.0%20OR%20OpenSSL",
+      "type": "simplelicensing_LicenseExpression"
+    },
+    {
+      "completeness": "complete",
+      "creationInfo": "_:creation",
+      "from": "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/package/nix:openssl%403.5.9",
+      "relationshipType": "hasDeclaredLicense",
+      "spdxId": "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/hasDeclaredLicense/package/nix:openssl%403.5.9",
+      "to": [
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/license/Apache-2.0%20OR%20OpenSSL"
+      ],
+      "type": "Relationship"
+    },
+    {
+      "creationInfo": "_:creation",
+      "externalRef": [
+        {
+          "externalRefType": "sourceArtifact",
+          "locator": [
+            "https://github.com/openssl/openssl/releases/download/openssl-3.5.9.tar.gz"
+          ],
+          "type": "ExternalRef"
+        }
+      ],
+      "name": "openssl",
+      "software_primaryPurpose": "source",
+      "spdxId": "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/source/nix:openssl%403.5.9",
+      "type": "software_Package"
+    },
+    {
+      "completeness": "complete",
+      "creationInfo": "_:creation",
+      "from": "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/source/nix:openssl%403.5.9",
+      "relationshipType": "generates",
+      "spdxId": "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/generates/source/nix:openssl%403.5.9",
+      "to": [
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/package/nix:openssl%403.5.9"
+      ],
+      "type": "Relationship"
+    },
+    {
+      "completeness": "complete",
+      "creationInfo": "_:creation",
+      "from": "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/package/nix:openssl%403.5.9",
+      "relationshipType": "dependsOn",
+      "spdxId": "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/dependsOn/package/nix:openssl%403.5.9",
+      "to": [
+        "https://spdx.org/rdf/3.0.1/terms/Core/NoneElement"
+      ],
+      "type": "Relationship"
+    },
+    {
+      "comment": "software_additionalPurpose field is used to indicate the properties of BSI TR-03183-2",
+      "creationInfo": "_:creation",
+      "externalRef": [
+        {
+          "externalRefType": "binaryArtifact",
+          "locator": [
+            "nix-store:/nix/store/734f6371bd38e4cd0123456789abcdef-openssl-3.5.9/bin/openssl"
+          ],
+          "type": "ExternalRef"
+        }
+      ],
+      "name": "openssl",
+      "originatedBy": [
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/creator/https:%2F%2Fgithub.com%2Fopenssl/openssl"
+      ],
+      "software_additionalPurpose": [
+        "executable",
+        "firmware"
+      ],
+      "spdxId": "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/file/nix:openssl%403.5.9%23%2Fnix%2Fstore%2F734f6371bd38e4cd0123456789abcdef-openssl-3.5.9%2Fbin%2Fopenssl",
+      "type": "software_File",
+      "verifiedUsing": [
+        {
+          "algorithm": "sha512",
+          "hashValue": "abababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababab",
+          "type": "Hash"
+        }
+      ]
+    },
+    {
+      "completeness": "complete",
+      "creationInfo": "_:creation",
+      "from": "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/file/nix:openssl%403.5.9%23%2Fnix%2Fstore%2F734f6371bd38e4cd0123456789abcdef-openssl-3.5.9%2Fbin%2Fopenssl",
+      "relationshipType": "hasConcludedLicense",
+      "spdxId": "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/hasConcludedLicense/file/nix:openssl%403.5.9%23%2Fnix%2Fstore%2F734f6371bd38e4cd0123456789abcdef-openssl-3.5.9%2Fbin%2Fopenssl",
+      "to": [
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/license/Apache-2.0"
+      ],
+      "type": "Relationship"
+    },
+    {
+      "completeness": "complete",
+      "creationInfo": "_:creation",
+      "from": "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/file/nix:openssl%403.5.9%23%2Fnix%2Fstore%2F734f6371bd38e4cd0123456789abcdef-openssl-3.5.9%2Fbin%2Fopenssl",
+      "relationshipType": "hasDeclaredLicense",
+      "spdxId": "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/hasDeclaredLicense/file/nix:openssl%403.5.9%23%2Fnix%2Fstore%2F734f6371bd38e4cd0123456789abcdef-openssl-3.5.9%2Fbin%2Fopenssl",
+      "to": [
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/license/Apache-2.0%20OR%20OpenSSL"
+      ],
+      "type": "Relationship"
+    },
+    {
+      "completeness": "complete",
+      "creationInfo": "_:creation",
+      "from": "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/file/nix:openssl%403.5.9%23%2Fnix%2Fstore%2F734f6371bd38e4cd0123456789abcdef-openssl-3.5.9%2Fbin%2Fopenssl",
+      "relationshipType": "dependsOn",
+      "spdxId": "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/dependsOn/file/nix:openssl%403.5.9%23%2Fnix%2Fstore%2F734f6371bd38e4cd0123456789abcdef-openssl-3.5.9%2Fbin%2Fopenssl",
+      "to": [
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/package/nix:openssl%403.5.9"
+      ],
+      "type": "Relationship"
+    },
+    {
+      "completeness": "complete",
+      "creationInfo": "_:creation",
+      "from": "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/package/nix:openssl%403.5.9",
+      "relationshipType": "hasDistributionArtifact",
+      "spdxId": "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/hasDistributionArtifact/package/nix:openssl%403.5.9",
+      "to": [
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/file/nix:openssl%403.5.9%23%2Fnix%2Fstore%2F734f6371bd38e4cd0123456789abcdef-openssl-3.5.9%2Fbin%2Fopenssl"
+      ],
+      "type": "Relationship"
+    },
+    {
+      "creationInfo": "_:creation",
+      "externalIdentifier": [
+        {
+          "externalIdentifierType": "packageUrl",
+          "identifier": "pkg:npm/%40scope/x@1.0",
+          "type": "ExternalIdentifier"
+        }
+      ],
+      "name": "@scope/x",
+      "originatedBy": [
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/creator/ann%40authors.example/Ann%20Author"
+      ],
+      "software_packageVersion": "1.0",
+      "spdxId": "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/package/npm:%40scope%2Fx%401.0",
+      "type": "software_Package"
+    },
+    {
+      "completeness": "complete",
+      "creationInfo": "_:creation",
+      "from": "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/package/npm:%40scope%2Fx%401.0",
+      "relationshipType": "hasConcludedLicense",
+      "spdxId": "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/hasConcludedLicense/package/npm:%40scope%2Fx%401.0",
+      "to": [
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/license/ISC"
+      ],
+      "type": "Relationship"
+    },
+    {
+      "completeness": "complete",
+      "creationInfo": "_:creation",
+      "from": "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/package/npm:%40scope%2Fx%401.0",
+      "relationshipType": "hasDeclaredLicense",
+      "spdxId": "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/hasDeclaredLicense/package/npm:%40scope%2Fx%401.0",
+      "to": [
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/license/ISC"
+      ],
+      "type": "Relationship"
+    },
+    {
+      "creationInfo": "_:creation",
+      "externalRef": [
+        {
+          "externalRefType": "sourceArtifact",
+          "locator": [
+            "https://registry.npmjs.org/@scope/x/-/x-1.0.tgz"
+          ],
+          "type": "ExternalRef"
+        }
+      ],
+      "name": "@scope/x",
+      "software_primaryPurpose": "source",
+      "spdxId": "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/source/npm:%40scope%2Fx%401.0",
+      "type": "software_Package"
+    },
+    {
+      "completeness": "complete",
+      "creationInfo": "_:creation",
+      "from": "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/source/npm:%40scope%2Fx%401.0",
+      "relationshipType": "generates",
+      "spdxId": "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/generates/source/npm:%40scope%2Fx%401.0",
+      "to": [
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/package/npm:%40scope%2Fx%401.0"
+      ],
+      "type": "Relationship"
+    },
+    {
+      "completeness": "noAssertion",
+      "creationInfo": "_:creation",
+      "from": "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/package/npm:%40scope%2Fx%401.0",
+      "relationshipType": "dependsOn",
+      "spdxId": "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/dependsOn/package/npm:%40scope%2Fx%401.0",
+      "to": [
+        "https://spdx.org/rdf/3.0.1/terms/Core/NoAssertionElement"
+      ],
+      "type": "Relationship"
+    },
+    {
+      "creationInfo": "_:creation",
+      "name": "Gateway",
+      "originatedBy": [
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/creator/info%40acme.example/Acme%20GmbH"
+      ],
+      "software_packageVersion": "2.4.0",
+      "spdxId": "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/package/product",
+      "type": "software_Package"
+    },
+    {
+      "completeness": "complete",
+      "creationInfo": "_:creation",
+      "from": "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/package/product",
+      "relationshipType": "hasConcludedLicense",
+      "spdxId": "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/hasConcludedLicense/package/product",
+      "to": [
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/license/LicenseRef-acme-eula"
+      ],
+      "type": "Relationship"
+    },
+    {
+      "creationInfo": "_:creation",
+      "externalRef": [
+        {
+          "externalRefType": "sourceArtifact",
+          "locator": [
+            "git+https://github.com/acme/gateway@3f9c1aa"
+          ],
+          "type": "ExternalRef"
+        }
+      ],
+      "name": "Gateway",
+      "software_primaryPurpose": "source",
+      "spdxId": "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/source/product",
+      "type": "software_Package"
+    },
+    {
+      "completeness": "complete",
+      "creationInfo": "_:creation",
+      "from": "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/source/product",
+      "relationshipType": "generates",
+      "spdxId": "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/generates/source/product",
+      "to": [
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/package/product"
+      ],
+      "type": "Relationship"
+    },
+    {
+      "completeness": "complete",
+      "creationInfo": "_:creation",
+      "from": "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/package/product",
+      "relationshipType": "dependsOn",
+      "spdxId": "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/dependsOn/package/product",
+      "to": [
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/package/generic:postgresql%4017",
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/package/nix:deploy.sh",
+        "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e#3/package/nix:gateway%402.4.0"
+      ],
+      "type": "Relationship"
+    }
+  ]
+}

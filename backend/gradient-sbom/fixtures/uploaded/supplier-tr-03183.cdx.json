@@ -1,0 +1,126 @@
+{
+  "bomFormat": "CycloneDX",
+  "specVersion": "1.6",
+  "serialNumber": "urn:uuid:6f0d3b1e-54d5-4c55-9a08-3c1f3f0a7d11",
+  "version": 1,
+  "metadata": {
+    "timestamp": "2026-03-02T09:15:00Z",
+    "manufacturer": {
+      "name": "Example Networks GmbH",
+      "url": ["https://networks.example"]
+    },
+    "component": {
+      "type": "firmware",
+      "bom-ref": "router-firmware",
+      "name": "Router Firmware",
+      "version": "4.2.0",
+      "manufacturer": {
+        "name": "Example Networks GmbH",
+        "contact": [{ "email": "sbom@networks.example" }]
+      },
+      "licenses": [
+        { "expression": "GPL-2.0-only AND MIT", "acknowledgement": "concluded" },
+        { "expression": "(GPL-2.0-only OR BSD-3-Clause) AND MIT", "acknowledgement": "declared" }
+      ],
+      "cpe": "cpe:2.3:o:example_networks:router_firmware:4.2.0:*:*:*:*:*:*:*",
+      "purl": "pkg:generic/example-networks/router-firmware@4.2.0",
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "https://networks.example/downloads/4.2.0/firmware.bin",
+          "hashes": [
+            {
+              "alg": "SHA-512",
+              "content": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+            }
+          ]
+        },
+        {
+          "type": "source-distribution",
+          "url": "https://networks.example/downloads/4.2.0/firmware-source.tar.gz"
+        },
+        { "type": "rfc-9116", "url": "https://networks.example/.well-known/security.txt" }
+      ],
+      "properties": [
+        { "name": "bsi:component:filename", "value": "firmware.bin" },
+        { "name": "bsi:component:executable", "value": "executable" },
+        { "name": "bsi:component:archive", "value": "archive" },
+        { "name": "bsi:component:structured", "value": "structured" }
+      ]
+    }
+  },
+  "components": [
+    {
+      "type": "application",
+      "bom-ref": "busybox",
+      "name": "busybox",
+      "version": "1.36.1",
+      "manufacturer": {
+        "name": "BusyBox",
+        "url": ["https://busybox.net"]
+      },
+      "licenses": [{ "expression": "GPL-2.0-only", "acknowledgement": "concluded" }],
+      "cpe": "cpe:2.3:a:busybox:busybox:1.36.1:*:*:*:*:*:*:*",
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "https://networks.example/downloads/4.2.0/busybox",
+          "hashes": [
+            {
+              "alg": "SHA-512",
+              "content": "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2"
+            }
+          ]
+        }
+      ],
+      "properties": [
+        { "name": "bsi:component:filename", "value": "busybox" },
+        { "name": "bsi:component:executable", "value": "executable" },
+        { "name": "bsi:component:archive", "value": "no archive" },
+        { "name": "bsi:component:structured", "value": "unstructured" }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "musl",
+      "name": "musl",
+      "version": "1.2.5",
+      "manufacturer": {
+        "name": "musl",
+        "url": ["https://musl.libc.org"]
+      },
+      "licenses": [{ "expression": "MIT", "acknowledgement": "concluded" }],
+      "purl": "pkg:generic/musl@1.2.5",
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "https://networks.example/downloads/4.2.0/libc.so",
+          "hashes": [
+            {
+              "alg": "SHA-512",
+              "content": "c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3"
+            }
+          ]
+        }
+      ],
+      "properties": [
+        { "name": "bsi:component:filename", "value": "libc.so" },
+        { "name": "bsi:component:executable", "value": "executable" },
+        { "name": "bsi:component:archive", "value": "no archive" },
+        { "name": "bsi:component:structured", "value": "unstructured" }
+      ]
+    }
+  ],
+  "dependencies": [
+    { "ref": "router-firmware", "dependsOn": ["busybox", "musl"] },
+    { "ref": "busybox", "dependsOn": ["musl"] },
+    { "ref": "musl", "dependsOn": [] }
+  ],
+  "compositions": [
+    {
+      "aggregate": "complete",
+      "assemblies": ["router-firmware", "busybox", "musl"],
+      "dependencies": ["router-firmware", "busybox", "musl"]
+    }
+  ]
+}

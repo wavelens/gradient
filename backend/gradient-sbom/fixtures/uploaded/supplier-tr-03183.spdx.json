@@ -1,0 +1,374 @@
+{
+  "@context": "https://spdx.org/rdf/3.0.1/spdx-context.jsonld",
+  "@graph": [
+    {
+      "type": "CreationInfo",
+      "@id": "_:creation",
+      "specVersion": "3.0.1",
+      "createdBy": [
+        "https://networks.example/sbom/4.2.0#example-networks"
+      ],
+      "created": "2026-03-02T09:15:00Z"
+    },
+    {
+      "type": "SpdxDocument",
+      "spdxId": "https://networks.example/sbom/4.2.0#document",
+      "creationInfo": "_:creation",
+      "rootElement": [
+        "https://networks.example/sbom/4.2.0#sbom"
+      ],
+      "profileConformance": [
+        "core",
+        "software",
+        "simpleLicensing"
+      ]
+    },
+    {
+      "type": "software_Sbom",
+      "spdxId": "https://networks.example/sbom/4.2.0#sbom",
+      "creationInfo": "_:creation",
+      "rootElement": [
+        "https://networks.example/sbom/4.2.0#router-firmware"
+      ]
+    },
+    {
+      "type": "Organization",
+      "spdxId": "https://networks.example/sbom/4.2.0#example-networks",
+      "creationInfo": "_:creation",
+      "name": "Example Networks GmbH",
+      "externalIdentifier": [
+        {
+          "type": "ExternalIdentifier",
+          "externalIdentifierType": "email",
+          "identifier": "sbom@networks.example"
+        }
+      ]
+    },
+    {
+      "type": "Organization",
+      "spdxId": "https://networks.example/sbom/4.2.0#busybox-project",
+      "creationInfo": "_:creation",
+      "name": "BusyBox",
+      "externalIdentifier": [
+        {
+          "type": "ExternalIdentifier",
+          "externalIdentifierType": "urlScheme",
+          "identifier": "https://busybox.net"
+        }
+      ]
+    },
+    {
+      "type": "Organization",
+      "spdxId": "https://networks.example/sbom/4.2.0#musl-project",
+      "creationInfo": "_:creation",
+      "name": "musl",
+      "externalIdentifier": [
+        {
+          "type": "ExternalIdentifier",
+          "externalIdentifierType": "other",
+          "identifier": "https://musl.libc.org"
+        }
+      ]
+    },
+    {
+      "type": "software_Package",
+      "spdxId": "https://networks.example/sbom/4.2.0#router-firmware",
+      "creationInfo": "_:creation",
+      "name": "Router Firmware",
+      "software_packageVersion": "4.2.0",
+      "originatedBy": [
+        "https://networks.example/sbom/4.2.0#example-networks"
+      ],
+      "externalIdentifier": [
+        {
+          "type": "ExternalIdentifier",
+          "externalIdentifierType": "cpe23",
+          "identifier": "cpe:2.3:o:example_networks:router_firmware:4.2.0:*:*:*:*:*:*:*"
+        },
+        {
+          "type": "ExternalIdentifier",
+          "externalIdentifierType": "packageUrl",
+          "identifier": "pkg:generic/example-networks/router-firmware@4.2.0"
+        }
+      ]
+    },
+    {
+      "type": "software_File",
+      "spdxId": "https://networks.example/sbom/4.2.0#router-firmware-file",
+      "creationInfo": "_:creation",
+      "name": "firmware.bin",
+      "software_additionalPurpose": [
+        "executable",
+        "archive",
+        "container"
+      ],
+      "comment": "software_additionalPurpose field is used to indicate the properties of BSI TR-03183-2",
+      "verifiedUsing": [
+        {
+          "type": "Hash",
+          "algorithm": "sha512",
+          "hashValue": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+        }
+      ],
+      "externalRef": [
+        {
+          "type": "ExternalRef",
+          "externalRefType": "binaryArtifact",
+          "locator": [
+            "https://networks.example/downloads/4.2.0/firmware.bin"
+          ]
+        }
+      ]
+    },
+    {
+      "type": "Relationship",
+      "spdxId": "https://networks.example/sbom/4.2.0#router-firmware-hasDistributionArtifact",
+      "creationInfo": "_:creation",
+      "from": "https://networks.example/sbom/4.2.0#router-firmware",
+      "relationshipType": "hasDistributionArtifact",
+      "to": [
+        "https://networks.example/sbom/4.2.0#router-firmware-file"
+      ],
+      "completeness": "complete"
+    },
+    {
+      "type": "software_Package",
+      "spdxId": "https://networks.example/sbom/4.2.0#busybox",
+      "creationInfo": "_:creation",
+      "name": "busybox",
+      "software_packageVersion": "1.36.1",
+      "originatedBy": [
+        "https://networks.example/sbom/4.2.0#busybox-project"
+      ],
+      "externalIdentifier": [
+        {
+          "type": "ExternalIdentifier",
+          "externalIdentifierType": "cpe23",
+          "identifier": "cpe:2.3:a:busybox:busybox:1.36.1:*:*:*:*:*:*:*"
+        }
+      ]
+    },
+    {
+      "type": "software_File",
+      "spdxId": "https://networks.example/sbom/4.2.0#busybox-file",
+      "creationInfo": "_:creation",
+      "name": "busybox",
+      "software_additionalPurpose": [
+        "executable",
+        "firmware"
+      ],
+      "comment": "software_additionalPurpose field is used to indicate the properties of BSI TR-03183-2",
+      "verifiedUsing": [
+        {
+          "type": "Hash",
+          "algorithm": "sha512",
+          "hashValue": "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2"
+        }
+      ],
+      "externalRef": [
+        {
+          "type": "ExternalRef",
+          "externalRefType": "binaryArtifact",
+          "locator": [
+            "https://networks.example/downloads/4.2.0/busybox"
+          ]
+        }
+      ]
+    },
+    {
+      "type": "Relationship",
+      "spdxId": "https://networks.example/sbom/4.2.0#busybox-hasDistributionArtifact",
+      "creationInfo": "_:creation",
+      "from": "https://networks.example/sbom/4.2.0#busybox",
+      "relationshipType": "hasDistributionArtifact",
+      "to": [
+        "https://networks.example/sbom/4.2.0#busybox-file"
+      ],
+      "completeness": "complete"
+    },
+    {
+      "type": "software_Package",
+      "spdxId": "https://networks.example/sbom/4.2.0#musl",
+      "creationInfo": "_:creation",
+      "name": "musl",
+      "software_packageVersion": "1.2.5",
+      "originatedBy": [
+        "https://networks.example/sbom/4.2.0#musl-project"
+      ],
+      "externalIdentifier": [
+        {
+          "type": "ExternalIdentifier",
+          "externalIdentifierType": "packageUrl",
+          "identifier": "pkg:generic/musl@1.2.5"
+        }
+      ]
+    },
+    {
+      "type": "software_File",
+      "spdxId": "https://networks.example/sbom/4.2.0#musl-file",
+      "creationInfo": "_:creation",
+      "name": "libc.so",
+      "software_additionalPurpose": [
+        "executable",
+        "firmware"
+      ],
+      "comment": "software_additionalPurpose field is used to indicate the properties of BSI TR-03183-2",
+      "verifiedUsing": [
+        {
+          "type": "Hash",
+          "algorithm": "sha512",
+          "hashValue": "c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3"
+        }
+      ],
+      "externalRef": [
+        {
+          "type": "ExternalRef",
+          "externalRefType": "binaryArtifact",
+          "locator": [
+            "https://networks.example/downloads/4.2.0/libc.so"
+          ]
+        }
+      ]
+    },
+    {
+      "type": "Relationship",
+      "spdxId": "https://networks.example/sbom/4.2.0#musl-hasDistributionArtifact",
+      "creationInfo": "_:creation",
+      "from": "https://networks.example/sbom/4.2.0#musl",
+      "relationshipType": "hasDistributionArtifact",
+      "to": [
+        "https://networks.example/sbom/4.2.0#musl-file"
+      ],
+      "completeness": "complete"
+    },
+    {
+      "type": "software_Package",
+      "spdxId": "https://networks.example/sbom/4.2.0#router-firmware-source",
+      "creationInfo": "_:creation",
+      "name": "Router Firmware",
+      "software_primaryPurpose": "source",
+      "externalRef": [
+        {
+          "type": "ExternalRef",
+          "externalRefType": "sourceArtifact",
+          "locator": [
+            "https://networks.example/downloads/4.2.0/firmware-source.tar.gz"
+          ]
+        }
+      ]
+    },
+    {
+      "type": "Relationship",
+      "spdxId": "https://networks.example/sbom/4.2.0#router-firmware-source-generates",
+      "creationInfo": "_:creation",
+      "from": "https://networks.example/sbom/4.2.0#router-firmware-source",
+      "relationshipType": "generates",
+      "to": [
+        "https://networks.example/sbom/4.2.0#router-firmware"
+      ],
+      "completeness": "complete"
+    },
+    {
+      "type": "simplelicensing_LicenseExpression",
+      "spdxId": "https://networks.example/sbom/4.2.0#license-GPL-2.0-only-AND-MIT",
+      "creationInfo": "_:creation",
+      "simplelicensing_licenseExpression": "GPL-2.0-only AND MIT"
+    },
+    {
+      "type": "Relationship",
+      "spdxId": "https://networks.example/sbom/4.2.0#router-firmware-hasConcludedLicense",
+      "creationInfo": "_:creation",
+      "from": "https://networks.example/sbom/4.2.0#router-firmware",
+      "relationshipType": "hasConcludedLicense",
+      "to": [
+        "https://networks.example/sbom/4.2.0#license-GPL-2.0-only-AND-MIT"
+      ],
+      "completeness": "complete"
+    },
+    {
+      "type": "simplelicensing_LicenseExpression",
+      "spdxId": "https://networks.example/sbom/4.2.0#license-GPL-2.0-only-OR-BSD-3-Clause-AND-MIT",
+      "creationInfo": "_:creation",
+      "simplelicensing_licenseExpression": "(GPL-2.0-only OR BSD-3-Clause) AND MIT"
+    },
+    {
+      "type": "Relationship",
+      "spdxId": "https://networks.example/sbom/4.2.0#router-firmware-hasDeclaredLicense",
+      "creationInfo": "_:creation",
+      "from": "https://networks.example/sbom/4.2.0#router-firmware",
+      "relationshipType": "hasDeclaredLicense",
+      "to": [
+        "https://networks.example/sbom/4.2.0#license-GPL-2.0-only-OR-BSD-3-Clause-AND-MIT"
+      ],
+      "completeness": "complete"
+    },
+    {
+      "type": "simplelicensing_LicenseExpression",
+      "spdxId": "https://networks.example/sbom/4.2.0#license-GPL-2.0-only",
+      "creationInfo": "_:creation",
+      "simplelicensing_licenseExpression": "GPL-2.0-only"
+    },
+    {
+      "type": "Relationship",
+      "spdxId": "https://networks.example/sbom/4.2.0#busybox-hasConcludedLicense",
+      "creationInfo": "_:creation",
+      "from": "https://networks.example/sbom/4.2.0#busybox",
+      "relationshipType": "hasConcludedLicense",
+      "to": [
+        "https://networks.example/sbom/4.2.0#license-GPL-2.0-only"
+      ],
+      "completeness": "complete"
+    },
+    {
+      "type": "simplelicensing_LicenseExpression",
+      "spdxId": "https://networks.example/sbom/4.2.0#license-MIT",
+      "creationInfo": "_:creation",
+      "simplelicensing_licenseExpression": "MIT"
+    },
+    {
+      "type": "Relationship",
+      "spdxId": "https://networks.example/sbom/4.2.0#musl-hasConcludedLicense",
+      "creationInfo": "_:creation",
+      "from": "https://networks.example/sbom/4.2.0#musl",
+      "relationshipType": "hasConcludedLicense",
+      "to": [
+        "https://networks.example/sbom/4.2.0#license-MIT"
+      ],
+      "completeness": "complete"
+    },
+    {
+      "type": "Relationship",
+      "spdxId": "https://networks.example/sbom/4.2.0#router-firmware-dependsOn",
+      "creationInfo": "_:creation",
+      "from": "https://networks.example/sbom/4.2.0#router-firmware",
+      "relationshipType": "dependsOn",
+      "to": [
+        "https://networks.example/sbom/4.2.0#busybox",
+        "https://networks.example/sbom/4.2.0#musl"
+      ],
+      "completeness": "complete"
+    },
+    {
+      "type": "Relationship",
+      "spdxId": "https://networks.example/sbom/4.2.0#busybox-dependsOn",
+      "creationInfo": "_:creation",
+      "from": "https://networks.example/sbom/4.2.0#busybox",
+      "relationshipType": "dependsOn",
+      "to": [
+        "https://networks.example/sbom/4.2.0#musl"
+      ],
+      "completeness": "complete"
+    },
+    {
+      "type": "Relationship",
+      "spdxId": "https://networks.example/sbom/4.2.0#musl-dependsOn",
+      "creationInfo": "_:creation",
+      "from": "https://networks.example/sbom/4.2.0#musl",
+      "relationshipType": "dependsOn",
+      "to": [
+        "https://spdx.org/rdf/3.0.1/terms/Core/NoneElement"
+      ],
+      "completeness": "complete"
+    }
+  ]
+}

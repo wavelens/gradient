@@ -1,0 +1,100 @@
+[
+  {
+    "store_path": "/nix/store/m1m1m1m1m1m1m1m1m1m1m1m1m1m1m1m1-acme-messenger-0.1.0-vendor",
+    "nar_hash": "sha256:16n1k6k3vpy9mjd89pzwf9pyjf105lnbsq120nni3n5zbzpkch3y",
+    "files": [
+      {
+        "path": "source-registry-0/acme-cipher-0.5.2/asm/generate-x86_64.pl",
+        "size": 48000,
+        "executable": true
+      },
+      {
+        "path": "source-registry-0/acme-cipher-0.5.2/asm/generate-aarch64.pl",
+        "size": 27351,
+        "executable": true
+      }
+    ],
+    "texts": [
+      {
+        "path": "source-registry-0/acme-cipher-0.5.2/Cargo.toml",
+        "lines": [
+          "[package]",
+          "name = \"acme-cipher\"",
+          "version = \"0.5.2\"",
+          "authors = [\"Clara Example <clara@example.org>\"]",
+          "license-file = \"LICENSE\"",
+          "repository = \"https://github.com/acme/cipher\"",
+          ""
+        ]
+      },
+      {
+        "path": "source-registry-0/acme-cipher-0.5.2/LICENSE",
+        "lines": [
+          "The license of Acme Cipher has three parts.",
+          "",
+          "1. The Rust code belongs to Acme Cipher Works. Everybody can use, copy and change",
+          "   the Rust code. Changed copies need a new name and the page about the product",
+          "   needs to mention Acme Cipher Works as the source.",
+          "2. The assembly code in the folder asm came from the older product Acme Safe. That",
+          "   code can be used in products for the protection of messages, files and",
+          "   connections. For other products, write to the address in Cargo.toml first.",
+          "   The answer needs at most ten working days.",
+          "3. The number tables in the folder third_party/tables were made by Acme Industrial",
+          "   Gateways. The text below applies to these tables and to nothing else.",
+          "",
+          "The MIT License (MIT)",
+          "",
+          "Copyright (c) 2019-2026 Acme Industrial Gateways GmbH and contributors",
+          "",
+          "Permission is hereby granted, free of charge, to any person obtaining a copy",
+          "of this software and associated documentation files (the \"Software\"), to deal",
+          "in the Software without restriction, including without limitation the rights",
+          "to use, copy, modify, merge, publish, distribute, sublicense and/or sell",
+          "copies of the Software and to permit persons to whom the Software is",
+          "furnished to do so, subject to the following conditions:",
+          "",
+          "The above copyright notice and this permission notice shall be included in all",
+          "copies or substantial portions of the Software.",
+          "",
+          "THE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR",
+          "IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,",
+          "FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE",
+          "AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER",
+          "LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,",
+          "OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE",
+          "SOFTWARE.",
+          ""
+        ]
+      },
+      {
+        "path": "source-registry-0/acme-cipher-0.5.2/third_party/tables/LICENSE",
+        "lines": [
+          "The MIT License (MIT)",
+          "",
+          "Copyright (c) 2019-2026 Acme Industrial Gateways GmbH and contributors",
+          "",
+          "Permission is hereby granted, free of charge, to any person obtaining a copy",
+          "of this software and associated documentation files (the \"Software\"), to deal",
+          "in the Software without restriction, including without limitation the rights",
+          "to use, copy, modify, merge, publish, distribute, sublicense and/or sell",
+          "copies of the Software and to permit persons to whom the Software is",
+          "furnished to do so, subject to the following conditions:",
+          "",
+          "The above copyright notice and this permission notice shall be included in all",
+          "copies or substantial portions of the Software.",
+          "",
+          "THE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR",
+          "IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,",
+          "FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE",
+          "AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER",
+          "LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,",
+          "OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE",
+          "SOFTWARE.",
+          ""
+        ]
+      }
+    ],
+    "skipped": [],
+    "linked_store_paths": []
+  }
+]

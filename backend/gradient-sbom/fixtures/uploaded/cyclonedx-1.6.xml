@@ -1,0 +1,129 @@
+<?xml version='1.0' encoding='utf-8'?>
+<bom xmlns="http://cyclonedx.org/schema/bom/1.6" serialNumber="urn:uuid:3551f83c-9edf-4809-8bc3-c8ddda853524" version="1">
+  <metadata>
+    <timestamp>2026-12-26T17:05:08Z</timestamp>
+    <tools>
+      <components>
+        <component type="application" bom-ref="pkg:npm/@cdxgen/cdxgen@13.7.0">
+          <authors>
+            <author>
+              <name>OWASP Foundation</name>
+            </author>
+          </authors>
+          <publisher>OWASP Foundation</publisher>
+          <group>@cdxgen</group>
+          <name>cdxgen</name>
+          <version>13.7.0</version>
+          <purl>pkg:npm/%40cdxgen/cdxgen@13.7.0</purl>
+        </component>
+      </components>
+    </tools>
+    <authors>
+      <author>
+        <name>OWASP Foundation</name>
+      </author>
+    </authors>
+    <component type="application" bom-ref="pkg:cargo/hexyl@0.16.0">
+      <author>David Peter &lt;mail@david-peter.de&gt;</author>
+      <group />
+      <name>hexyl</name>
+      <version>0.16.0</version>
+      <licenses>
+        <license>
+          <name>MIT/Apache-2.0</name>
+          <properties>
+            <property name="cdx:license:category">Unstated License</property>
+            <property name="cdx:license:foss">false</property>
+            <property name="cdx:license:osiApproved">false</property>
+            <property name="cdx:license:fsfLibre">false</property>
+            <property name="cdx:license:deprecated">false</property>
+          </properties>
+        </license>
+      </licenses>
+      <purl>pkg:cargo/hexyl@0.16.0</purl>
+      <externalReferences>
+        <reference type="vcs">
+          <url>https://github.com/sharkdp/hexyl</url>
+        </reference>
+        <reference type="vcs">
+          <url>https://github.com/sharkdp/hexyl</url>
+        </reference>
+      </externalReferences>
+      <properties>
+        <property name="cdx:license:category">Unstated License</property>
+      </properties>
+    </component>
+    <properties>
+      <property name="cdx:bom:componentTypes">cargo</property>
+    </properties>
+    <lifecycles>
+      <lifecycle>
+        <phase>pre-build</phase>
+      </lifecycle>
+    </lifecycles>
+  </metadata>
+  <components>
+    <component type="library" bom-ref="pkg:cargo/anyhow@1.0.91">
+      <group />
+      <name>anyhow</name>
+      <version>1.0.91</version>
+      <hashes>
+        <hash alg="SHA-256">c042108f3ed77fd83760a5fd79b53be043192bb3b9dba91d8c574c0ada7850c8</hash>
+      </hashes>
+      <purl>pkg:cargo/anyhow@1.0.91</purl>
+    </component>
+    <component type="library" bom-ref="pkg:cargo/assert_cmd@2.0.16">
+      <group />
+      <name>assert_cmd</name>
+      <version>2.0.16</version>
+      <scope>excluded</scope>
+      <hashes>
+        <hash alg="SHA-256">dc1835b7f27878de8525dc71410b5a31cdcc5f230aed5ba5df968e09c201b23d</hash>
+      </hashes>
+      <purl>pkg:cargo/assert_cmd@2.0.16</purl>
+    </component>
+    <component type="library" bom-ref="pkg:cargo/clap@4.5.20">
+      <group />
+      <name>clap</name>
+      <version>4.5.20</version>
+      <hashes>
+        <hash alg="SHA-256">b97f376d85a664d5837dbae44bf546e6477a679ff6610010f17276f686d867e8</hash>
+      </hashes>
+      <purl>pkg:cargo/clap@4.5.20</purl>
+    </component>
+    <component type="library" bom-ref="pkg:cargo/clap_lex@0.7.2">
+      <group />
+      <name>clap_lex</name>
+      <version>0.7.2</version>
+      <hashes>
+        <hash alg="SHA-256">1462739cb27611015575c0c11df5df7601141071f07518d56fcc1be504cbec97</hash>
+      </hashes>
+      <purl>pkg:cargo/clap_lex@0.7.2</purl>
+    </component>
+    <component type="library" bom-ref="pkg:cargo/libc@0.2.161">
+      <group />
+      <name>libc</name>
+      <version>0.2.161</version>
+      <hashes>
+        <hash alg="SHA-256">8e9489c2807c139ffd9c1794f4af0ebe86a828db53ecdc7fea2111d0fed085d1</hash>
+      </hashes>
+      <purl>pkg:cargo/libc@0.2.161</purl>
+    </component>
+  </components>
+  <dependencies>
+    <dependency ref="pkg:cargo/anyhow@1.0.91" />
+    <dependency ref="pkg:cargo/assert_cmd@2.0.16">
+      <dependency ref="pkg:cargo/libc@0.2.161" />
+    </dependency>
+    <dependency ref="pkg:cargo/clap@4.5.20">
+      </dependency>
+    <dependency ref="pkg:cargo/clap_lex@0.7.2" />
+    <dependency ref="pkg:cargo/hexyl@0.16.0">
+      <dependency ref="pkg:cargo/anyhow@1.0.91" />
+      <dependency ref="pkg:cargo/assert_cmd@2.0.16" />
+      <dependency ref="pkg:cargo/clap@4.5.20" />
+      <dependency ref="pkg:cargo/libc@0.2.161" />
+    </dependency>
+    <dependency ref="pkg:cargo/libc@0.2.161" />
+  </dependencies>
+</bom>
