@@ -264,6 +264,12 @@ impl<'a> PrefetchRun<'a> {
                     let recorded = step.and_then(|step| self.record_step_result(step, progress));
                     if self.missing_paths.is_empty() {
                         recorded?;
+                    } else if let Err(error) = recorded {
+                        warn!(
+                            build_id = %self.build_id,
+                            error = %format!("{error:#}"),
+                            "An input of the build failed to download or import. The job already reports other inputs as missing, so this error is not part of the job result."
+                        );
                     }
                 }
             }
