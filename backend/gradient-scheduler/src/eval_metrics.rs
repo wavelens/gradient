@@ -50,8 +50,14 @@ impl Scheduler {
         task: Option<TaskId>,
         evaluation_succeeded: bool,
     ) {
-        if let Err(e) =
-            fold_eval_reports(&self.db.worker_db, evaluation, task, evaluation_succeeded).await
+        if let Err(e) = fold_eval_reports(
+            &self.db.worker_db,
+            evaluation,
+            task,
+            evaluation_succeeded,
+            gradient_types::now(),
+        )
+        .await
         {
             warn!(%evaluation, error = %e, "failed to fold eval stats");
         }

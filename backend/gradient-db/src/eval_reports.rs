@@ -6,6 +6,7 @@
 
 use std::collections::BTreeMap;
 
+use chrono::NaiveDateTime;
 use gradient_entity::cluster_job::ClusterJobStatus;
 use gradient_entity::eval_cost_report::{
     Column as CCostReport, Entity as ECostReport, Model as MCostReport,
@@ -103,6 +104,7 @@ pub async fn fold_eval_reports<C: ConnectionTrait + TransactionTrait>(
     evaluation: EvaluationId,
     task: Option<TaskId>,
     evaluation_succeeded: bool,
+    end_time: NaiveDateTime,
 ) -> Result<(), DbErr> {
     let txn = db.begin().await?;
     let reports = staged_reports(&txn, evaluation).await?;
@@ -116,7 +118,15 @@ pub async fn fold_eval_reports<C: ConnectionTrait + TransactionTrait>(
     if let Some(task) = task
         && has_costs
     {
-        save_report_costs(&txn, evaluation, task, &merged, evaluation_succeeded).await?;
+        save_report_costs(
+            &txn,
+            evaluation,
+            task,
+            &merged,
+            evaluation_succeeded,
+            end_time,
+        )
+        .await?;
     }
 
     drop_eval_reports(&txn, evaluation).await?;
@@ -129,9 +139,10 @@ async fn save_report_costs<C: ConnectionTrait + TransactionTrait>(
     task: TaskId,
     merged: &EvalStatsReport,
     evaluation_succeeded: bool,
+    end_time: NaiveDateTime,
 ) -> Result<(), DbErr> {
     let (sets, subtrees) = (&merged.sets, &merged.subtrees);
-    let run = evaluation_elapsed_ms(txn, evaluation).await?;
+    let run = evaluation_elapsed_ms(txn, evaluation, end_time).await?;
     match &run {
         Some(run) if run.worker_count > 1 => {
             if evaluation_succeeded && !run.has_failed_shard {
@@ -154,8 +165,9 @@ async fn save_report_costs<C: ConnectionTrait + TransactionTrait>(
 async fn evaluation_elapsed_ms<C: ConnectionTrait>(
     db: &C,
     evaluation: EvaluationId,
+    end_time: NaiveDateTime,
 ) -> Result<Option<EvaluationRun>, DbErr> {
-    let values = [evaluation.into(), gradient_types::now().into()];
+    let values = [evaluation.into(), end_time.into()];
     EvaluationRun::find_by_statement(EVALUATION_ELAPSED_MS.bind(values))
         .one(db)
         .await
@@ -351,6 +363,7 @@ mod tests {
     use gradient_entity::evaluation::EvaluationStatus;
     use gradient_entity::ids::ClusterJobId;
     use gradient_fixtures::mock::{exec_ok, mock_db, raw_statements};
+    use gradient_fixtures::test_date;
     use sea_orm::{DatabaseConnection, Statement};
 
     fn path(name: &str) -> Vec<String> {
@@ -474,7 +487,7 @@ mod tests {
             staged(evaluation, &companion),
         ]);
 
-        fold_eval_reports(&db, evaluation, Some(TaskId::now_v7()), true)
+        fold_eval_reports(&db, evaluation, Some(TaskId::now_v7()), true, test_date())
             .await
             .expect("fold");
 
@@ -519,8 +532,8 @@ mod tests {
         }
     }
 
-    fn whole_seconds(times_ms: &[f64]) -> Vec<f64> {
-        times_ms.iter().map(|ms| (ms / 1000.0).floor()).collect()
+    fn evaluation_start_time(eval_ms: i64) -> NaiveDateTime {
+        test_date() - chrono::TimeDelta::milliseconds(eval_ms)
     }
 
     struct SplitEvaluationCase {
@@ -580,27 +593,33 @@ mod tests {
                     .await
                     .expect("stage");
             }
-            fold_eval_reports(&conn, evaluation, Some(self.task), evaluation_succeeded)
-                .await
-                .expect("fold");
+            fold_eval_reports(
+                &conn,
+                evaluation,
+                Some(self.task),
+                evaluation_succeeded,
+                test_date(),
+            )
+            .await
+            .expect("fold");
         }
 
-        async fn evaluate_on_one_worker(&self, eval_ms: u64, evaluation_succeeded: bool) {
+        async fn evaluate_on_one_worker(&self, eval_ms: i64, evaluation_succeeded: bool) {
             self.db
                 .execute(&format!(
-                    "UPDATE dispatched_job SET dispatched_at = \
-                     now() AT TIME ZONE 'UTC' - interval '{eval_ms} ms'"
+                    "UPDATE dispatched_job SET dispatched_at = '{}'",
+                    evaluation_start_time(eval_ms)
                 ))
                 .await;
             self.fold(self.single, &[single_worker_report()], evaluation_succeeded)
                 .await;
         }
 
-        async fn evaluate_on_three_workers(&self, eval_ms: u64, evaluation_succeeded: bool) {
+        async fn evaluate_on_three_workers(&self, eval_ms: i64, evaluation_succeeded: bool) {
             self.db
                 .execute(&format!(
-                    "UPDATE cluster_job SET created_at = \
-                     now() AT TIME ZONE 'UTC' - interval '{eval_ms} ms'"
+                    "UPDATE cluster_job SET created_at = '{}'",
+                    evaluation_start_time(eval_ms)
                 ))
                 .await;
             let reports = [(); 3].map(|()| split_member_report());
@@ -612,7 +631,7 @@ mod tests {
                 .await
                 .last_times_by_worker_count
                 .get(&worker_count)
-                .map(|sample| whole_seconds(&sample.recent_eval_ms))
+                .map(|sample| sample.recent_eval_ms.iter().map(|ms| ms / 1000.0).collect())
                 .unwrap_or_default()
         }
 
@@ -642,7 +661,7 @@ mod tests {
         let times: Vec<(&str, f64)> = after_split
             .subtrees
             .iter()
-            .map(|subtree| (subtree.path[1].as_str(), subtree.ms_per_attr.round()))
+            .map(|subtree| (subtree.path[1].as_str(), subtree.ms_per_attr))
             .collect();
         assert_eq!(times, vec![("added", 400.0), ("perl", 500.0)]);
     }
@@ -669,10 +688,7 @@ mod tests {
             costs.closest_measured_sample(4),
         ]
         .map(|sample| sample.and_then(WorkerCountSample::lower_median_time));
-        assert_eq!(
-            whole_seconds(&medians.map(Option::unwrap_or_default)),
-            [42.0, 30.0]
-        );
+        assert_eq!(medians, [Some(42_000.0), Some(30_000.0)]);
     }
 
     #[tokio::test]
@@ -698,10 +714,10 @@ mod tests {
             .await
             .expect("finish");
         case.db
-            .execute(
-                "UPDATE dispatched_job SET \
-                 dispatched_at = now() AT TIME ZONE 'UTC' - interval '40 s'",
-            )
+            .execute(&format!(
+                "UPDATE dispatched_job SET dispatched_at = '{}'",
+                evaluation_start_time(40_000)
+            ))
             .await;
         case.fold(case.split, &[single_worker_report()], true).await;
         let seconds = [case.seconds(1).await, case.seconds(3).await];
@@ -734,21 +750,22 @@ mod tests {
     #[tokio::test]
     async fn time_of_one_worker_includes_its_separate_source_download() {
         let evaluation = EvaluationId::now_v7();
-        let ago = |seconds| gradient_types::now() - chrono::TimeDelta::seconds(seconds);
         let db = gradient_fixtures::shape::shape()
             .evaluation(evaluation)
             .eval_assignment()
-            .dispatched_at(ago(60))
-            .assignment_option(|download| download.finished_at = Some(ago(40)))
+            .dispatched_at(evaluation_start_time(60_000))
+            .assignment_option(|download| {
+                download.finished_at = Some(evaluation_start_time(40_000))
+            })
             .eval_assignment()
-            .dispatched_at(ago(30))
+            .dispatched_at(evaluation_start_time(30_000))
             .into_database()
             .await;
-        let run = evaluation_elapsed_ms(&db.connection(), evaluation).await;
+        let run = evaluation_elapsed_ms(&db.connection(), evaluation, test_date()).await;
         db.finish().await;
 
         let run = run.expect("the time reads").expect("the evaluation ran");
-        assert_eq!(whole_seconds(&[run.elapsed_ms]), [50.0]);
+        assert_eq!(run.elapsed_ms, 50_000.0);
     }
 
     #[tokio::test]
@@ -780,7 +797,7 @@ mod tests {
             stage_eval_report(&conn, evaluation, "eval:job", &report)
                 .await
                 .expect("stage");
-            fold_eval_reports(&conn, evaluation, Some(task), true)
+            fold_eval_reports(&conn, evaluation, Some(task), true, test_date())
                 .await
                 .expect("fold");
             let costs = load_eval_costs(&conn, task).await.expect("costs");
@@ -802,7 +819,7 @@ mod tests {
         let evaluation = EvaluationId::now_v7();
         let db = holding(vec![staged(evaluation, &member("w1", 1000, 800))]);
 
-        fold_eval_reports(&db, evaluation, None, true)
+        fold_eval_reports(&db, evaluation, None, true, test_date())
             .await
             .expect("fold");
 

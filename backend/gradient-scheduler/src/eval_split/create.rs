@@ -448,16 +448,15 @@ mod tests {
             }
         }
 
-        async fn evaluate(&self, workers: usize, eval_ms: u64) {
+        async fn evaluate(&self, workers: usize, eval_ms: i64) {
+            let end_time = gradient_fixtures::test_date();
+            let start_time = end_time - TimeDelta::milliseconds(eval_ms);
             for (table, column) in [
                 ("dispatched_job", "dispatched_at"),
                 ("cluster_job", "created_at"),
             ] {
                 self.db
-                    .execute(&format!(
-                        "UPDATE {table} SET {column} = \
-                         now() AT TIME ZONE 'UTC' - interval '{eval_ms} ms'"
-                    ))
+                    .execute(&format!("UPDATE {table} SET {column} = '{start_time}'"))
                     .await;
             }
             let evaluation = if workers == 1 { self.alone } else { self.split };
@@ -482,7 +481,7 @@ mod tests {
             stage_eval_report(&conn, evaluation, "eval:job", &report)
                 .await
                 .expect("stage");
-            fold_eval_reports(&conn, evaluation, Some(self.task), true)
+            fold_eval_reports(&conn, evaluation, Some(self.task), true, end_time)
                 .await
                 .expect("fold");
         }
@@ -499,8 +498,8 @@ mod tests {
         async fn evaluate_as_chosen(
             &self,
             evaluations: usize,
-            alone_ms: u64,
-            split_ms: u64,
+            alone_ms: i64,
+            split_ms: i64,
         ) -> Vec<usize> {
             let mut chosen = Vec::new();
             for _ in 0..evaluations {
