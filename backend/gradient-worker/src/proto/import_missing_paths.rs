@@ -1505,7 +1505,14 @@ mod tests {
         let fixture = start(ONLY_SINGLE_NARS, Vec::new()).await;
 
         let mut fetch = Box::pin(run_with_byte_limit(&fixture, entries, 4 * size));
-        drive_until(&mut fetch, tokio::time::sleep(Duration::from_millis(300))).await;
+        drive_until(&mut fetch, async {
+            wait_for_condition("three downloads run", || {
+                server.store_requested_paths().len() >= 3
+            })
+            .await;
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        })
+        .await;
         assert_eq!(server.store_requested_paths().len(), 3);
         server.release_archive(&leaf);
 

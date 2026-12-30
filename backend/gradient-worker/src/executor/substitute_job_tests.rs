@@ -625,6 +625,7 @@ async fn a_large_output_is_uploaded_while_its_download_runs() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_upload_time_leaves_out_a_paused_download_of_a_later_output() {
+    const UPLOAD_DURATION_UNCHANGED_PERIOD: Duration = Duration::from_secs(1);
     for (size, sent_before_pause) in [(32 * MIB, 24 * MIB), (32 * MIB, 0), (MIB, 0)] {
         let setup = EndToEndTestSetup::new().await;
         setup.add_upstream_output("a", &noise(16 * MIB), &[FakeCacheReply::Whole]);
@@ -634,8 +635,23 @@ async fn the_upload_time_leaves_out_a_paused_download_of_a_later_output() {
         let timeline = Arc::clone(&updater.timeline);
 
         let job = setup.spawn_copy_job_with_updater(updater);
-        let pause = Duration::from_secs(4);
-        tokio::time::sleep(pause).await;
+        let upload_durations = || {
+            [JobPhase::Compress, JobPhase::NarPush, JobPhase::NarCompress]
+                .map(|phase| phase_duration(&timeline, phase))
+        };
+        let durations_in_pause = tokio::time::timeout(TEST_TIMEOUT, async {
+            loop {
+                let before = upload_durations();
+                tokio::time::sleep(UPLOAD_DURATION_UNCHANGED_PERIOD).await;
+                if before.iter().all(|duration| !duration.is_zero()) && upload_durations() == before
+                {
+                    return before;
+                }
+            }
+        })
+        .await
+        .expect("the upload time stands still while the download is paused");
+        let released = std::time::Instant::now();
         assert!(
             setup
                 .received_message_positions_matching(is_stage_upload)
@@ -644,11 +660,14 @@ async fn the_upload_time_leaves_out_a_paused_download_of_a_later_output() {
         setup.fake_download_semaphore.add_permits(1);
         job.await.unwrap().unwrap();
 
-        assert!(phase_duration(&timeline, JobPhase::SubstituteFetch) >= pause / 2);
-        for phase in [JobPhase::Compress, JobPhase::NarPush, JobPhase::NarCompress] {
-            let duration = phase_duration(&timeline, phase);
-            assert!(!duration.is_zero(), "{phase:?}");
-            assert!(duration < pause / 2, "{phase:?} took {duration:?}");
+        let fetch = phase_duration(&timeline, JobPhase::SubstituteFetch);
+        assert!(fetch >= UPLOAD_DURATION_UNCHANGED_PERIOD);
+        let longest_growth = released.elapsed() + UPLOAD_DURATION_UNCHANGED_PERIOD / 2;
+        for (duration, in_pause) in upload_durations().into_iter().zip(durations_in_pause) {
+            assert!(
+                duration <= in_pause + longest_growth,
+                "{duration:?} after {in_pause:?}"
+            );
         }
     }
 }

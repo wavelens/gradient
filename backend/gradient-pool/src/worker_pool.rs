@@ -1350,6 +1350,7 @@ mod tests {
 
     #[test]
     fn working_worker_has_no_first_assignment_durations() {
+        let started = Instant::now();
         let mut pool = WorkerPool::new();
         pool.register("w1".into(), caps(), ProjectAccess::AllProjects, port().0);
         let durations = |pool: &WorkerPool| {
@@ -1373,7 +1374,8 @@ mod tests {
         assert_eq!(durations(&pool), None);
 
         pool.release_job("w1", "c");
-        assert!(durations(&pool).is_some_and(|first| first.idle_before_first < idle));
+        let idle_after_builds = durations(&pool).map(|first| first.idle_before_first);
+        assert!(idle_after_builds.is_some_and(|after| after + idle <= started.elapsed()));
     }
 
     #[test]

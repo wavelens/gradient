@@ -831,7 +831,7 @@ mod tests {
         assert!(err.to_string().contains("boom on 2"));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn pooled_fan_out_runs_follow_ups_while_the_slow_item_is_in_flight() {
         let seen = Mutex::new(Vec::new());
         let seen_ref = &seen;

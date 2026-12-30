@@ -599,7 +599,7 @@ mod tests {
             .collect()
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn many_small_logs_pause_the_jobs_with_the_most_waiting_log_before_the_reader_waits() {
         const JOBS: usize = 128;
         let shutdown = Shutdown::new();

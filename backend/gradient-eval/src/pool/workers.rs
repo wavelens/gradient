@@ -1113,7 +1113,8 @@ pub(super) mod tests {
 
         pool.set_allowed_by_memory(usize::MAX);
         let next =
-            tokio::time::timeout(Duration::from_secs(1), pool.acquire(&Arc::default(), None)).await;
+            tokio::time::timeout(Duration::from_secs(1), pool.wait_for_start(&Arc::default()))
+                .await;
         assert!(next.is_ok(), "free memory lets the pool go on");
         assert!(!pool.memory_wait_warning_logged.load(Ordering::Relaxed));
     }
@@ -1654,6 +1655,9 @@ pub(super) mod tests {
 
         let reaper = tokio::spawn(reap_loop(Arc::downgrade(&pool), guard));
         tokio::time::sleep(REAPER_INTERVAL * 3).await;
+        while pool.live_pids().len() > 1 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
         reaper.abort();
 
         assert_eq!(pool.live_pids(), [running.spawned_pid()]);

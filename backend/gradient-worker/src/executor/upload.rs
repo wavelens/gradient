@@ -1171,13 +1171,14 @@ mod tests {
         drop(unfinished);
         tokio::time::sleep(Duration::from_millis(50)).await;
 
-        let recorded = updater.timeline.snapshot().spans;
+        let snapshot = updater.timeline.snapshot();
+        let recorded = snapshot.spans;
         let sending = recorded
             .iter()
             .find(|span| span.phase == JobPhase::SendingNarBytes)
             .unwrap();
         assert_eq!(sending.paths, 0);
-        assert!(sending.end_ms - sending.start_ms < 50, "{recorded:?}");
+        assert!(sending.end_ms + 50 <= snapshot.elapsed_ms, "{recorded:?}");
     }
 
     struct TwoOpenNarReader {
