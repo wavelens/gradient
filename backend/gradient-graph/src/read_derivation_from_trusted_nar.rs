@@ -300,7 +300,7 @@ impl<'a, C: ConnectionTrait> TrustedDerivationFiles<'a, C> {
                 Ok(None) => {}
                 Err(error) => {
                     tracing::warn!(
-                        "The saved text for derivation file {drv_path} is corrupt. The server can search for a stored NAR of that file. {error:#}"
+                        "The server failed to read or verify the stored text of the derivation file {drv_path}. The server can look up a stored NAR for that file. {error:#}"
                     );
                     text_error = Some(error);
                 }
