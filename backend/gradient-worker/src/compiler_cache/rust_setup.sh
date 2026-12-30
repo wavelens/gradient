@@ -115,7 +115,14 @@ setSourceFileTimes() {
       { content[substr($0, 67)] = "f" substr($0, 1, 64) }
       END {
         if (firstBuild) {
-          for (path in time) if (path ~ /\/Cargo\.toml$/ && time[path] + 0 < 2) time[path] = 2
+          for (path in time) if (content[path] !~ /^d/) {
+            package = path
+            while (sub(/\/[^\/]*$/, "", package)) if ((package "/Cargo.toml") in time) {
+              if (time[path] + 0 > newest[package] + 0) newest[package] = time[path] + 0
+              break
+            }
+          }
+          for (package in newest) time[package "/Cargo.toml"] = newest[package] + 1
         } else {
           for (path in time) {
             if (!(path in savedTime)) { markChanged(path); added[path] }
