@@ -2252,6 +2252,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn multipart_upload_with_swapped_part_etags_fails() {
+        use wiremock::matchers::{method, query_param};
+        use wiremock::{Mock, MockServer, Request, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(query_param("uploadId", "up-1"))
+            .respond_with(|request: &Request| {
+                let body = String::from_utf8_lossy(&request.body);
+                let etags: Vec<_> = body.match_indices("part-").map(|(at, _)| &body[at..][..6]).collect();
+                match etags[..] {
+                    ["part-1", "part-2"] => ResponseTemplate::new(200).set_body_string(
+                        "<CompleteMultipartUploadResult><ETag>\"all\"</ETag></CompleteMultipartUploadResult>",
+                    ),
+                    _ => ResponseTemplate::new(400)
+                        .set_body_string("<Error><Code>InvalidPart</Code></Error>"),
+                }
+            })
+            .mount(&server)
+            .await;
+        let store = s3_store(&server.uri());
+
+        for (etags, accepted) in [(["part-1", "part-2"], true), (["part-2", "part-1"], false)] {
+            let receipt = gradient_wire::types::CompletedMultipart {
+                upload_id: "up-1".into(),
+                etags: etags.map(|etag| format!("\"{etag}\"")).into(),
+            };
+            let completed = store
+                .complete_multipart("nar-uploads/ab-1.nar.zst", &receipt)
+                .await;
+            assert_eq!(completed.is_ok(), accepted, "{etags:?}");
+        }
+    }
+
+    #[tokio::test]
     async fn open_is_none_for_an_unknown_hash() {
         let (_d, store) = tiered_store(64 * 1024);
         assert!(store.open("nothing", 0).await.expect("open").is_none());
