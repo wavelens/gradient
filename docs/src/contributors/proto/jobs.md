@@ -116,6 +116,7 @@ sequenceDiagram
 - Workers number each job update that can change the result of an evaluation (since 80). Workers keep these updates until `JobUpdateAcknowledged`. Workers resend the rest in their original order after a [reconnect](connection.md#server-restart) and before `JobCompleted`. A second save of the same update changes nothing.
 - The kept updates are `Fetching`, `FetchResult`, `EvaluatingFlake`, `EvaluatingDerivations`, `InputSources`, `InputUpdateResult`, `InputUpdateExpansion` and `EvalResult`. A connection drop or a server crash can lose job messages outside this list, except the final report. Examples are `EvalMessage`, `EvalStats`, `EvalProgress` and build updates.
 - Evaluations fail with a reason when the server can't save one of the kept updates. The server can retry updates other than `EvalResult` once after 2 seconds. Acknowledgements arrive after the failure. The server can close the session without an acknowledgement when it can't store that failure either.
+- The exception is `InputSources`. The server can only record a warning in the server log after a failed second attempt. The evaluation can continue. Input sources appear again in the next evaluation.
 - A kept update of a job that the session does not hold leads to `AbortJob` instead.
 - Evaluations in `EvaluatingFlake` or `EvaluatingDerivation` turn `Building` on `JobCompleted`.
 - `EvalResult` errors (no derivation matched, a failed listing) become error messages. Error messages fail the evaluation at the end.

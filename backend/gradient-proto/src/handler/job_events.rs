@@ -976,9 +976,14 @@ impl SchedulerJobEvents {
 
         warn!(%peer_id, %job_id, kind, error = %format!("{error:#}"), "The server did not save the job update. The server tries once more after a short wait.");
         tokio::time::sleep(JOB_UPDATE_RETRY_DELAY).await;
+        let evaluation_needs_update = !matches!(update, JobUpdateKind::InputSources { .. });
         let Err(error) = self.update(job_id, update).await else {
             return Ok(());
         };
+        if !evaluation_needs_update {
+            warn!(%peer_id, %job_id, error = %format!("{error:#}"), "The server didn't store the flake input sources on the second attempt either. The evaluation continued without them. The next evaluation can report them again.");
+            return Ok(());
+        }
 
         error!(%peer_id, %job_id, kind, error = %format!("{error:#}"), "The server did not save the job update on the second try either. The evaluation fails.");
         let reason = format!(
