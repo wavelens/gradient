@@ -223,7 +223,6 @@ pub(super) async fn trigger_pr_for_connection(
     source_comment: Option<serde_json::Value>,
 ) -> WebResult<WebhookTriggerOutcome> {
     let action_owned = action.to_string();
-    let base_branch_owned = base_branch.map(str::to_string);
     let pull_request_key = approval_ctx.pr_number.map_or_else(
         || branch_key::NO_BRANCH.to_owned(),
         branch_key::pull_request,
@@ -253,11 +252,7 @@ pub(super) async fn trigger_pr_for_connection(
                         TaskEvaluationNotStartedReason::PullRequestActionNotInTrigger,
                     );
                 }
-                let matches = match base_branch_owned.as_deref() {
-                    Some(b) => glob_matches(branches, b),
-                    None => branches.is_empty(),
-                };
-                if !matches {
+                if !pr_target_matches_branch_patterns(branches, base_branch) {
                     return FilterResult::SkipFilter(TaskEvaluationNotStartedReason::Filter);
                 }
                 FilterResult::FirePr {
@@ -273,6 +268,61 @@ pub(super) async fn trigger_pr_for_connection(
         wildcard_override,
         source_comment,
         path_filter_base_commit_description,
+    )
+    .await
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "arg-heavy; refactor tracked in #503"
+)]
+pub(super) async fn trigger_comment_for_connection(
+    ci: &CiContext,
+    scheduler: &Arc<Scheduler>,
+    connection_id: GitHostConnectionId,
+    event_repo_urls: &[String],
+    comment_word: &str,
+    snapshot: &gradient_ci::PullRequestSnapshot,
+    commit_hash: Vec<u8>,
+    commenter: &str,
+    approval_ctx: PullRequestApprovalContext,
+    source_comment: Option<serde_json::Value>,
+) -> WebResult<WebhookTriggerOutcome> {
+    let pull_request_key = approval_ctx.pr_number.map_or_else(
+        || branch_key::NO_BRANCH.to_owned(),
+        branch_key::pull_request,
+    );
+    fan_out_triggers(
+        ci,
+        scheduler,
+        connection_id,
+        event_repo_urls,
+        TriggerType::ReporterPullRequestComment,
+        pull_request_key,
+        EventCommit::Known(commit_hash),
+        snapshot.title.clone(),
+        Some(commenter.to_owned()),
+        |cfg| match cfg {
+            TriggerConfig::ReporterPullRequestComment { word, branches }
+                if word.eq_ignore_ascii_case(comment_word) =>
+            {
+                if pr_target_matches_branch_patterns(branches, snapshot.base_branch.as_deref()) {
+                    FilterResult::FirePr {
+                        require_approval: true,
+                    }
+                } else {
+                    FilterResult::SkipFilter(TaskEvaluationNotStartedReason::Filter)
+                }
+            }
+            _ => FilterResult::Skip,
+        },
+        Some(approval_ctx),
+        snapshot.head_clone_url.clone(),
+        true,
+        false,
+        None,
+        source_comment,
+        None,
     )
     .await
 }
@@ -884,6 +934,11 @@ async fn require_maintainer_approval_for_untrusted_fork_pull_request_commit(
     if approved {
         return None;
     }
+    if trig.trigger_type == TriggerType::ReporterPullRequestComment {
+        return Some(
+            TaskEvaluationNotStartedReason::ForkPullRequestCommitWaitsForMaintainerApproval,
+        );
+    }
     let created_at = gradient_types::now();
     if commit_event_arrived_late(ci, task, pr_number, commit_hash).await {
         return Some(TaskEvaluationNotStartedReason::CommitIsNotCurrentHead);
@@ -935,6 +990,10 @@ fn pr_action_matches(actions: &[String], action: &str) -> bool {
     } else {
         actions.iter().any(|a| a == action)
     }
+}
+
+fn pr_target_matches_branch_patterns(branches: &[String], target_branch: Option<&str>) -> bool {
+    target_branch.map_or(branches.is_empty(), |branch| glob_matches(branches, branch))
 }
 
 pub(crate) fn glob_matches(globs: &[String], name: &str) -> bool {

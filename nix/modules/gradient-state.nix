@@ -854,12 +854,13 @@
       interval_secs = makeNullableOption types.ints.positive "Seconds between two checks for the `polling` or `nix_channel_polling` trigger. The minimum value is 10. Use 300 for `polling` and 3600 for `nix_channel_polling` when the value is null.";
       branch = makeNullableOption types.str "The branch that `polling`, `time`, `post_request`, or `nix_channel_polling` triggers evaluate. The remote HEAD is the source for `null`.";
       cron = makeNullableOption types.str "Cron schedule for the `time` trigger in UTC (5 fields (`min hour dom mon dow`) or 6 fields (`sec min hour dom mon dow`)).";
-      branches = makeNullableOption patterns "Branch patterns for `reporter_push` or `reporter_pull_request` triggers (for example, `[ \"main\" \"release/*\" ]`). An empty list or `null` matches all branches.";
+      branches = makeNullableOption patterns "Branch patterns for `reporter_push`, `reporter_pull_request` or `reporter_pull_request_comment` triggers (for example, `[ \"main\" \"release/*\" ]`). An empty list or `null` matches all branches.";
       tags = makeNullableOption patterns "Tag patterns for the reporter_push trigger. An empty list or null can match every tag.";
       releases_only = makeNullableOption types.bool "Restrict the `reporter_push` trigger to releases. Use false for a null value.";
       include_flake_inputs = makeNullableOption types.bool "Whether a push to the repository of a tracked flake input can fire the `reporter_push` trigger. `null` can use `false`.";
       actions = makeNullableOption patterns "Pull request actions that fire the reporter_pull_request trigger. Empty lists match all actions. A null value can select opened, synchronize and reopened.";
       require_approval = makeNullableOption types.bool "Whether pull requests from contributors who don't have write permission wait for approval before `reporter_pull_request` triggers evaluate them. `null` uses `true`.";
+      word = makeNullableOption types.str "A word to fire the `reporter_pull_request_comment` trigger from a `/gradient trigger <word>` comment on a pull request. Trigger types of this kind require `word`. The word can contain 1 to 64 ASCII letters, digits, `-`, `_`, or `.`. Case doesn't matter.";
       include_paths = makeNullableOption patterns "Relative path patterns from the repository root. Evaluation can start only for commits that change a file covered by one of these patterns. An empty list or `null` can match every commit.";
       exclude_paths = makeNullableOption patterns "Relative path patterns from the repository root. Changed files that match any of these patterns don't start an evaluation.";
     };
@@ -868,7 +869,7 @@
   defaultTriggerType = types.submodule {
     options = {
       type = mkOption {
-        type = types.enum [ "polling" "reporter_push" "reporter_pull_request" "time" "nix_channel_polling" ];
+        type = types.enum [ "polling" "reporter_push" "reporter_pull_request" "reporter_pull_request_comment" "time" "nix_channel_polling" ];
         description = "Trigger kind, as for task triggers.";
       };
 
@@ -884,7 +885,7 @@
   triggerType = types.submodule ({ ... }: {
     options = {
       type = mkOption {
-        type = types.enum [ "polling" "reporter_push" "reporter_pull_request" "time" "post_request" "nix_channel_polling" ];
+        type = types.enum [ "polling" "reporter_push" "reporter_pull_request" "reporter_pull_request_comment" "time" "post_request" "nix_channel_polling" ];
         description = ''
           Trigger kind, determining the expected `config` and the firing behavior of the trigger.
         '';
@@ -909,6 +910,7 @@
             for an input with no branch.
           - `reporter_pull_request` takes
             `{ branches = [ ]; actions = [ "opened" "synchronize" "reopened" ]; require_approval = true; }`.
+          - Configure `reporter_pull_request_comment` with `{ word = "nightly"; branches = [ ]; }`. A user with write permission can fire the trigger with a `/gradient trigger nightly` comment on the pull request. Use `branches` to filter the target branch of the pull request.
           - `time` can receive `{ cron = "0 2 * * *"; branch = "main"; }` in UTC. There are 5
             fields in `cron` (`min hour dom mon dow`, seconds are `0`) or 6 fields
             (`sec min hour dom mon dow`). The default for `branch` is remote HEAD.

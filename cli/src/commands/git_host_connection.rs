@@ -74,7 +74,7 @@ pub struct NewRepositoryTaskArgs {
     /// Post commit status from tasks added by Gradient to a new repository: true or false. The connection must also post commit status for this option to take effect.
     #[arg(long)]
     post_commit_status: Option<bool>,
-    /// Triggers for Gradient tasks added to a new repository are `polling`, `cron=<expression>`, `push`, `pr`, or `nix-channel[=<seconds>]`. Repeat this flag to specify multiple triggers. Calls to this flag replace the current list.
+    /// Triggers for Gradient tasks added to a new repository are `polling`, `cron=<expression>`, `push`, `pr`, `pr-comment=<word>`, or `nix-channel[=<seconds>]`. Repeat this flag to specify multiple triggers. Calls to this flag replace the current list.
     #[arg(long, value_parser = parse_trigger_value)]
     trigger: Vec<CommandLineTrigger>,
 }

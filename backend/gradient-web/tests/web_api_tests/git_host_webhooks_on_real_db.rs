@@ -1417,6 +1417,285 @@ async fn bare_approve_five_seconds_after_recorded_head_is_refused_despite_2020_c
     s.db.finish().await;
 }
 
+async fn insert_pull_request_comment_trigger(
+    s: &ForkPullRequestApprovalTestFixture,
+    task: TaskId,
+    word: &str,
+    branches: &[&str],
+) -> TaskTriggerId {
+    let comment = TriggerConfig::ReporterPullRequestComment {
+        word: word.into(),
+        branches: branches.iter().map(|branch| (*branch).into()).collect(),
+    };
+    gradient_db::triggers::insert(
+        &s.db.connection(),
+        task_trigger::Model {
+            id: TaskTriggerId::now_v7(),
+            task,
+            trigger_type: comment.trigger_type(),
+            config: comment.to_db_json(),
+            active: true,
+            created_at: test_date(),
+            updated_at: test_date(),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap()
+    .id
+}
+
+#[tokio::test]
+async fn trigger_comment_starts_only_the_matching_trigger_and_again_for_the_same_commit() {
+    let secret = "webhook-secret-plaintext";
+    let s =
+        set_up_test_database_and_mock_gitea_repository_for_pull_request_with_required_approval_and_write_permission(
+            secret, 1..,
+        )
+        .await;
+    let nightly = insert_pull_request_comment_trigger(&s, task_id(), "nightly", &["main"]).await;
+    insert_pull_request_comment_trigger(&s, task_id(), "bench", &[]).await;
+    insert_pull_request_comment_trigger(&s, task_id(), "release", &["release/*"]).await;
+    let head_sha = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let own_repository = json!({
+        "full_name": "test-org/repo",
+        "clone_url": s.repository_clone_url,
+    });
+    Mock::given(method("GET"))
+        .and(path("/api/v1/repos/test-org/repo/pulls/7"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "number": 7,
+            "title": "Own change",
+            "user": { "login": "maintainer" },
+            "head": { "sha": head_sha, "ref": "feature", "repo": own_repository },
+            "base": { "sha": "c".repeat(40), "ref": "main", "repo": own_repository },
+        })))
+        .mount(&s.git_host)
+        .await;
+    let evaluation_triggers = || async {
+        s.db.rows::<evaluation::Entity>()
+            .await
+            .into_iter()
+            .map(|evaluation| evaluation.trigger)
+            .collect::<Vec<_>>()
+    };
+
+    register_mock_gitea_pull_request_reply_comment_with_named_commit(
+        &s,
+        "exclude the target branch",
+        1,
+    )
+    .await;
+
+    for (comment, expected_evaluations) in [
+        ("/gradient trigger release", 0),
+        ("/gradient trigger Nightly", 1),
+        ("/gradient trigger nightly", 2),
+    ] {
+        send_signed_gitea_issue_comment_webhook_with_comment_created_at(
+            &s,
+            secret,
+            comment,
+            gradient_types::now(),
+        )
+        .await;
+        assert_eq!(
+            evaluation_triggers().await,
+            vec![Some(nightly); expected_evaluations],
+            "{comment}"
+        );
+    }
+    s.git_host.verify().await;
+    s.db.finish().await;
+}
+
+#[tokio::test]
+async fn trigger_comment_on_a_fork_needs_the_full_head_hash_and_stores_no_approval() {
+    let secret = "webhook-secret-plaintext";
+    let s =
+        set_up_test_database_and_mock_gitea_repository_for_pull_request_with_required_approval_and_write_permission(
+            secret, 1..,
+        )
+        .await;
+    let nightly = insert_pull_request_comment_trigger(&s, task_id(), "nightly", &[]).await;
+    let head_sha = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let command_with_head = format!("/gradient trigger nightly {head_sha}");
+    register_mock_gitea_pull_request_7_with_head_commit(&s, head_sha).await;
+    register_mock_gitea_pull_request_reply_comment_with_named_commit(&s, &command_with_head, 1)
+        .await;
+
+    send_signed_gitea_issue_comment_webhook_with_comment_created_at(
+        &s,
+        secret,
+        "/gradient trigger nightly",
+        gradient_types::now(),
+    )
+    .await;
+
+    assert!(s.db.rows::<evaluation::Entity>().await.is_empty());
+    assert!(
+        read_stored_pull_request_approval_rows(&s.db)
+            .await
+            .is_empty()
+    );
+
+    send_signed_gitea_issue_comment_webhook_with_comment_created_at(
+        &s,
+        secret,
+        &command_with_head,
+        gradient_types::now(),
+    )
+    .await;
+
+    let evaluations = s.db.rows::<evaluation::Entity>().await;
+    assert_eq!(evaluations.len(), 1);
+    assert_eq!(evaluations[0].trigger, Some(nightly));
+    assert!(evaluations[0].is_from_fork_pull_request);
+    s.git_host.verify().await;
+    s.db.finish().await;
+}
+
+#[tokio::test]
+async fn trigger_comment_with_an_unknown_word_gets_one_reply_with_the_configured_words() {
+    let secret = "webhook-secret-plaintext";
+    let s =
+        set_up_test_database_and_mock_gitea_repository_for_pull_request_with_required_approval_and_write_permission(
+            secret, 1..,
+        )
+        .await;
+    insert_pull_request_comment_trigger(&s, task_id(), "nightly", &[]).await;
+    insert_pull_request_comment_trigger(&s, task_id(), "bench", &[]).await;
+    register_mock_gitea_pull_request_7_with_head_commit(&s, &"b".repeat(40)).await;
+    register_mock_gitea_pull_request_reply_comment_with_named_commit(&s, "`bench`, `nightly`", 1)
+        .await;
+
+    send_signed_gitea_issue_comment_webhook_with_comment_created_at(
+        &s,
+        secret,
+        "/gradient trigger nightlyy",
+        gradient_types::now(),
+    )
+    .await;
+
+    assert!(s.db.rows::<evaluation::Entity>().await.is_empty());
+    s.git_host.verify().await;
+    s.db.finish().await;
+}
+
+#[tokio::test]
+async fn trigger_comment_for_a_word_of_another_connection_gets_no_reply() {
+    let secret = "webhook-secret-plaintext";
+    let s =
+        set_up_test_database_and_mock_gitea_repository_for_pull_request_with_required_approval_and_write_permission(
+            secret, 1..,
+        )
+        .await;
+    let conn = s.db.connection();
+    let other_connection = gradient_db::rows::insert::<git_host_connection::Entity, _>(
+        &conn,
+        git_host_connection::Model {
+            id: GitHostConnectionId::now_v7(),
+            name: "other".into(),
+            ..s.connection.clone()
+        },
+    )
+    .await
+    .unwrap();
+    let other_task = TaskId::now_v7();
+    gradient_db::rows::insert::<task::Entity, _>(
+        &conn,
+        task::Model {
+            id: other_task,
+            name: "other".into(),
+            repository: s.repository_clone_url.clone(),
+            git_host_connection: Some(other_connection.id),
+            ..rows::task()
+        },
+    )
+    .await
+    .unwrap();
+    insert_pull_request_comment_trigger(&s, task_id(), "bench", &[]).await;
+    insert_pull_request_comment_trigger(&s, other_task, "nightly", &[]).await;
+    register_mock_gitea_pull_request_7_with_head_commit(&s, &"b".repeat(40)).await;
+    register_mock_gitea_pull_request_reply_comment_with_named_commit(&s, "`bench`", 1).await;
+
+    for comment in ["/gradient trigger nightly", "/gradient trigger unknown"] {
+        send_signed_gitea_issue_comment_webhook_with_comment_created_at(
+            &s,
+            secret,
+            comment,
+            gradient_types::now(),
+        )
+        .await;
+    }
+
+    assert!(s.db.rows::<evaluation::Entity>().await.is_empty());
+    s.git_host.verify().await;
+    s.db.finish().await;
+}
+
+#[tokio::test]
+async fn trigger_comment_names_the_tasks_that_still_need_approval_after_a_partial_start() {
+    let secret = "webhook-secret-plaintext";
+    let s =
+        set_up_test_database_and_mock_gitea_repository_for_pull_request_with_required_approval_and_write_permission(
+            secret, 1..,
+        )
+        .await;
+    let head_sha = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let other_task = TaskId::now_v7();
+    gradient_db::rows::insert::<task::Entity, _>(
+        &s.db.connection(),
+        task::Model {
+            id: other_task,
+            name: "other".into(),
+            repository: s.repository_clone_url.clone(),
+            git_host_connection: Some(s.connection.id),
+            ..rows::task()
+        },
+    )
+    .await
+    .unwrap();
+    let nightly = insert_pull_request_comment_trigger(&s, task_id(), "nightly", &[]).await;
+    insert_pull_request_comment_trigger(&s, other_task, "nightly", &[]).await;
+    insert_pending_approval_for_pull_request_7_with_commit_and_gradient_recorded_time(
+        &s,
+        head_sha,
+        gradient_types::now() - chrono::TimeDelta::minutes(20),
+    )
+    .await;
+    register_mock_gitea_pull_request_7_with_head_commit(&s, head_sha).await;
+    register_mock_gitea_pull_request_reply_comment_with_named_commit(
+        &s,
+        "Gradient started some evaluations",
+        1,
+    )
+    .await;
+
+    for comment in [
+        format!("/gradient approve {head_sha}"),
+        "/gradient trigger nightly".to_owned(),
+    ] {
+        send_signed_gitea_issue_comment_webhook_with_comment_created_at(
+            &s,
+            secret,
+            &comment,
+            gradient_types::now(),
+        )
+        .await;
+    }
+
+    let from_comment_trigger: Vec<_> =
+        s.db.rows::<evaluation::Entity>()
+            .await
+            .into_iter()
+            .filter(|evaluation| evaluation.trigger == Some(nightly))
+            .collect();
+    assert_eq!(from_comment_trigger.len(), 1);
+    s.git_host.verify().await;
+    s.db.finish().await;
+}
+
 #[tokio::test]
 async fn approve_comment_from_read_permission_user_approves_nothing_and_posts_no_reply() {
     let secret = "webhook-secret-plaintext";

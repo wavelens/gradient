@@ -427,7 +427,7 @@ pub struct TaskCreateTriggerFlags {
     /// Branch that the triggers evaluate. Default: the default branch of the repository
     #[arg(short, long)]
     branch: Option<String>,
-    /// Triggers to add are `polling`, `cron=<expression>`, `push`, `pr`, `post-request`, or `nix-channel[=<seconds>]`. Repeat this flag for multiple triggers. Omit this flag to set one polling trigger on the task.
+    /// Triggers to add are `polling`, `cron=<expression>`, `push`, `pr`, `pr-comment=<word>`, `post-request`, or `nix-channel[=<seconds>]`. A `/gradient trigger <word>` comment on a pull request fires the `pr-comment` trigger. Repeat this flag for multiple triggers. Omit this flag to set one polling trigger on the task.
     #[arg(long = "trigger", value_parser = parse_trigger_value)]
     triggers: Vec<CommandLineTrigger>,
     /// Create a task without a default trigger for polling.
@@ -449,6 +449,7 @@ pub enum CommandLineTrigger {
     Cron(String),
     Push,
     PullRequest,
+    PullRequestComment(String),
     PostRequest,
     NixChannelPolling(u32),
 }
@@ -456,7 +457,7 @@ pub enum CommandLineTrigger {
 pub(crate) fn parse_trigger_value(value: &str) -> Result<CommandLineTrigger, String> {
     let unknown_trigger_error = || {
         format!(
-            "Unknown trigger '{value}'. Accepted values are polling, cron=<expression>, push, pr, post-request, nix-channel[=<seconds>]."
+            "Unknown trigger '{value}'. Accepted values are polling, cron=<expression>, push, pr, pr-comment=<word>, post-request, nix-channel[=<seconds>]."
         )
     };
     match value.split_once('=') {
@@ -470,6 +471,9 @@ pub(crate) fn parse_trigger_value(value: &str) -> Result<CommandLineTrigger, Str
         Some(("cron", expression)) if !expression.trim().is_empty() => {
             Ok(CommandLineTrigger::Cron(expression.trim().to_owned()))
         }
+        Some(("pr-comment", word)) if !word.trim().is_empty() => Ok(
+            CommandLineTrigger::PullRequestComment(word.trim().to_owned()),
+        ),
         Some(("nix-channel", seconds)) => seconds
             .trim()
             .parse()
@@ -616,6 +620,10 @@ pub fn trigger_config_from_cli(
             actions: default_pr_actions(),
             require_approval: default_require_approval(),
             path_filter,
+        },
+        CommandLineTrigger::PullRequestComment(word) => TriggerConfig::ReporterPullRequestComment {
+            word,
+            branches: branch.into_iter().collect(),
         },
     }
 }
@@ -1079,5 +1087,23 @@ mod tests {
             Ok(CommandLineTrigger::NixChannelPolling(600))
         );
         assert!(parse_trigger_value("nix-channel=soon").is_err());
+    }
+
+    #[test]
+    fn pull_request_comment_trigger_needs_a_word_and_filters_the_target_branch() {
+        let trigger = parse_trigger_value("pr-comment= nightly ").unwrap();
+        assert_eq!(
+            trigger_config_from_cli(
+                trigger,
+                Some("main".into()),
+                ChangedFilePathFilter::default()
+            ),
+            TriggerConfig::ReporterPullRequestComment {
+                word: "nightly".into(),
+                branches: vec!["main".into()],
+            }
+        );
+        assert!(parse_trigger_value("pr-comment").is_err());
+        assert!(parse_trigger_value("pr-comment= ").is_err());
     }
 }

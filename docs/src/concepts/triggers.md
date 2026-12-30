@@ -9,9 +9,9 @@ Triggers determine when to evaluate a task and which commit to use for that eval
 
 ```mermaid
 flowchart LR
-    hook["Git host webhook"] --> push[Push] & pr[Pull Request]
+    hook["Git host webhook"] --> push[Push] & pr[Pull Request] & comment["Pull Request Comment"]
     clock["Server clock"] --> polling[Polling] & time["Time (cron)"] & channel["Nix channel"]
-    push & pr & polling & time & channel --> eval[Evaluation]
+    push & pr & comment & polling & time & channel --> eval[Evaluation]
 ```
 
 | `type` | UI label | Fires on | Commit already evaluated |
@@ -20,6 +20,7 @@ flowchart LR
 | `time` | Time (cron) | Each time of the cron schedule | Evaluated again |
 | `reporter_push` | Push (reporter) | A push, a release or a merge queue entry | Skipped |
 | `reporter_pull_request` | Pull Request (reporter) | A pull request event or a `/gradient run` comment | Skipped, except for `/gradient run` |
+| `reporter_pull_request_comment` | Pull request comment | A `/gradient trigger <word>` comment with the word of the trigger | Evaluated again |
 | `post_request` | POST request | A POST request to the trigger URL with the trigger secret | Skipped |
 | `nix_channel_polling` | [Nix channel](#nix-channel) | A newer tarball in a Nix channel of the project | Evaluated again |
 
@@ -148,6 +149,7 @@ Users with write permission to the repository can steer a pull request with comm
 | `/gradient run` | New evaluation of the current head commit. Fork pull requests get no evaluation while `require_approval` is on, even when their authors can push. Gradient replies contain `/gradient run <commit>` for the head commit. |
 | `/gradient run <commit>` | Approve and evaluate that commit when approval for that commit is pending. Otherwise, start a new evaluation of that commit when that commit is the current head commit. A commit with a prior evaluation can still get a new evaluation. |
 | `/gradient run [<commit>] <wildcard>` | The same with a different [wildcard](../reference/wildcards.md) |
+| `/gradient trigger <word> [<commit>]` | New evaluation of the current head commit by every [pull request comment trigger](#pull-request-comment) with that word. Fork pull requests need the `<commit>`. |
 | `/gradient approve <commit>` | Approval and evaluation of that commit if its maintainer approval is pending. |
 | `/gradient summary` | One comment with the built, failed and unchanged packages, updated after every push |
 | `/gradient abort` | Abort of all running evaluations for the pull request in every task |
@@ -155,6 +157,18 @@ Users with write permission to the repository can steer a pull request with comm
 A `<commit>` is a full 40-character commit hash. Gradient does not accept short hashes. A brute-force search can identify a short prefix. Commands with a commit target only that commit. A `/gradient approve` comment with no commit approves the head commit only when Gradient recorded that commit at least 60 seconds before the comment. Other `/gradient approve` comments without a commit get no approval. Gradient may have recorded the head commit later, or not at all. Replies from Gradient then contain `/gradient approve <commit>` with the full hash of the head commit. Replies to a rejected command show the command name and the full hash of the current head commit. Approve commands on a pull request with no pending approval get no reply. Approval requests on a commit status show a command with the full hash. Approval reviews on GitHub apply to the commit under review. Approval reviews in Gitea and Forgejo attach to the commit of the reviewer's latest approval review in the review API. See [Gitea and Forgejo](../guides/gitea.md#pull-requests) for details. Later pushes need a new approval. Newer pushes replace pending approval for an older commit. Gradient can't create an evaluation before approval. Approved commits can use project secrets, SSH keys for the project, and all task actions.
 
 `/gradient run` fire pull request triggers with action `synchronize`. Triggers without `synchronize` in `actions`, or with a `branches` filter that does not match, ignore that command.
+
+## Pull Request Comment
+
+The trigger for a pull request comment can start an evaluation only on request. A comment `/gradient trigger <word>` on a pull request can start every active trigger with that word. The typical use is a slow test task that a maintainer can start by hand.
+
+- **Word**: `word` has 1 to 64 letters, digits, `-`, `_` or `.`. Uppercase and lowercase letters are equal. Two triggers can share a word and one comment can then start both.
+- **Branches**: `branches` can filter the target branches of pull requests. An empty list can match every target branch. Gradient can reply that the evaluation did not start when no trigger with that word can cover the target branch.
+- **Permission**: Only users with write permission to the repository can use the command. Gradient can ignore the comment of any other user.
+- **Commit**: The current head commit of the pull request. Commits with an earlier evaluation evaluate again.
+- **Fork Pull Requests**: The comment needs the full hash of the head commit, as in `/gradient trigger <word> <commit>`. That hash is the approval of the commit for this one evaluation. Gradient can reply with the full command if the hash is absent. A commit with an earlier approval for the same task needs no hash.
+- **Unknown Word**: Gradient can reply with a list of the configured words of the repository.
+- **Path Filters**: Not available for this type.
 
 ## Path Filters
 

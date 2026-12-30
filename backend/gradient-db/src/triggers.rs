@@ -142,13 +142,52 @@ pub async fn list_active_triggers_of_type_on_tasks_using_git_host_connection<C: 
 }
 
 crate::sql! {
+    OTHER_ACTIVE_GIT_HOST_CONNECTIONS_WITH_TRIGGER_TYPE_ON_TASKS = "SELECT DISTINCT c.id AS connection, t.repository FROM task_trigger tt \
+         JOIN task t ON t.id = tt.task \
+         JOIN git_host_connection c ON c.id = t.git_host_connection \
+         WHERE tt.active = true \
+           AND t.active = true \
+           AND tt.trigger_type = $1 \
+           AND c.receives_events = true \
+           AND c.pending_approval = false \
+           AND c.installation_suspended = false \
+           AND c.id <> $2",
+        params = [Int(6), GitHostConnectionId];
+}
+
+pub async fn list_other_active_git_host_connections_with_trigger_type_on_tasks<
+    C: ConnectionTrait,
+>(
+    db: &C,
+    connection: GitHostConnectionId,
+    trigger_type: TriggerType,
+) -> Result<Vec<(GitHostConnectionId, String)>, DbErr> {
+    let stmt = OTHER_ACTIVE_GIT_HOST_CONNECTIONS_WITH_TRIGGER_TYPE_ON_TASKS.bind([
+        Value::SmallInt(Some(i16::from(trigger_type))),
+        Value::Uuid(Some(connection.into_inner())),
+    ]);
+
+    #[derive(FromQueryResult)]
+    struct ConnectionRow {
+        connection: GitHostConnectionId,
+        repository: String,
+    }
+    Ok(ConnectionRow::find_by_statement(stmt)
+        .all(db)
+        .await?
+        .into_iter()
+        .map(|row| (row.connection, row.repository))
+        .collect())
+}
+
+crate::sql! {
     ACTIVE_PULL_REQUEST_TASK_IDS_FOR_GIT_HOST_CONNECTION = "SELECT DISTINCT tt.task FROM task_trigger tt \
          JOIN task t ON t.id = tt.task \
          WHERE tt.active = true \
            AND t.active = true \
-           AND tt.trigger_type = $1 \
-           AND t.git_host_connection = $2",
-        params = [Int(2), GitHostConnectionId];
+           AND tt.trigger_type IN ($1, $2) \
+           AND t.git_host_connection = $3",
+        params = [Int(2), Int(6), GitHostConnectionId];
 }
 
 pub async fn active_pull_request_task_ids_using_git_host_connection<C: ConnectionTrait>(
@@ -157,6 +196,7 @@ pub async fn active_pull_request_task_ids_using_git_host_connection<C: Connectio
 ) -> Result<Vec<TaskId>, DbErr> {
     let stmt = ACTIVE_PULL_REQUEST_TASK_IDS_FOR_GIT_HOST_CONNECTION.bind([
         Value::SmallInt(Some(i16::from(TriggerType::ReporterPullRequest))),
+        Value::SmallInt(Some(i16::from(TriggerType::ReporterPullRequestComment))),
         Value::Uuid(Some(connection.into_inner())),
     ]);
 

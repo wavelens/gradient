@@ -258,7 +258,22 @@
     </gr-form-field>
   }
 
-  @if (form.type === 'reporter_push' || form.type === 'reporter_pull_request') {
+  @if (form.type === 'reporter_pull_request_comment') {
+    <gr-form-field label="Trigger Word" for="trig-word" required
+      [invalid]="(submitAttempted() || wordModel.touched) && !!triggerWordError" [error]="triggerWordError ?? ''">
+      <span slot="hint">A comment <code>/gradient trigger &lt;word&gt;</code> on a pull request can start an evaluation. The user who comments must have write access to the repository. Valid characters are letters, digits, -, _ and . The maximum length is 64 characters.</span>
+      <input
+        grInput
+        id="trig-word"
+        [(ngModel)]="form.word"
+        #wordModel="ngModel"
+        placeholder="nightly"
+        (keyup.enter)="submitForm()"
+      />
+    </gr-form-field>
+  }
+
+  @if (form.type === 'reporter_push' || form.type === 'reporter_pull_request' || form.type === 'reporter_pull_request_comment') {
     <gr-form-field label="Branches" for="trig-branches" hint="Comma-separated list. Prefix with ! to exclude. Leave blank to match any branch.">
       <input
         grInput
@@ -315,7 +330,7 @@
     </gr-form-field>
   }
 
-  @if (form.type !== 'time' && form.type !== 'nix_channel_polling') {
+  @if (form.type !== 'time' && form.type !== 'nix_channel_polling' && form.type !== 'reporter_pull_request_comment') {
     <gr-form-field label="Include Paths" for="trig-include-paths">
       <gr-label-help slot="label" doc="concepts/triggers/#path-filters" title="Triggers fire only for commits that change files that match. Triggers fire anyway when Gradient cannot list the changed files." />
       <span slot="hint">Comma-separated path patterns relative to the repository root. The <code>*</code> wildcard can match <code>/</code> too. Leave blank to match every changed file.</span>
@@ -366,7 +381,7 @@
       label="Active"
     />
 
-  @if ((form.type === 'reporter_push' || form.type === 'reporter_pull_request') && repository(); as repo) {
+  @if ((form.type === 'reporter_push' || form.type === 'reporter_pull_request' || form.type === 'reporter_pull_request_comment') && repository(); as repo) {
     <app-task-repository-status-check-summary class="repository-status-check-summary" [chain]="repo.chain" [repositoryPageLink]="links.taskPage(projectName, taskName, 'repository')"
       [dialogToCloseFirst]="dialog" data-testid="trigger-connection-chain" />
   }

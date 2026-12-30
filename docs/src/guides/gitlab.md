@@ -143,6 +143,7 @@ services.gradient.state.tasks.app = {
 |---|---|
 | Open or update a merge request | Evaluate the head commit of that merge request |
 | Comment `/gradient run` | A new evaluation of the head commit runs without project secrets for a merge request from a fork if the option is off. Gradient waits for approval with the option on, then answers with the command for the head commit. |
+| Comment `/gradient trigger <word>` | New evaluation of the head commit by every [pull request comment trigger](../concepts/triggers.md#pull-request-comment) with that word. Merge requests from forks need the full commit hash after the word. |
 | Comment `/gradient approve <commit>` | Start the evaluation of that commit in a merge request from a fork with pending maintainer approval. Use the full 40-character hash. |
 | Comment `/gradient summary` | Post one comment with the built, failed and unchanged packages, and update it after every push |
 | Comment `/gradient abort` | Abort all evaluations in progress for the merge request. |

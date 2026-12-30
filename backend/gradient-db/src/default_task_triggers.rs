@@ -53,6 +53,7 @@ fn works_without_webhook(config: &TriggerConfig) -> bool {
         | TriggerConfig::PostRequest { .. } => true,
         TriggerConfig::ReporterPush { .. }
         | TriggerConfig::ReporterPullRequest { .. }
+        | TriggerConfig::ReporterPullRequestComment { .. }
         | TriggerConfig::NixChannelPolling { .. } => false,
     }
 }
@@ -122,10 +123,9 @@ pub fn add_polling_trigger_without_webhook(
 
 fn triggers_are_webhook_only(configs: &[TriggerConfig]) -> bool {
     configs.iter().any(|config| {
-        matches!(
-            config,
-            TriggerConfig::ReporterPush { .. } | TriggerConfig::ReporterPullRequest { .. }
-        )
+        config
+            .trigger_type()
+            .starts_evaluation_from_git_host_webhook()
     }) && !configs.iter().any(works_without_webhook)
 }
 

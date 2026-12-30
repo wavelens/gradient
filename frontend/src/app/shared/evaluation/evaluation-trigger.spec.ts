@@ -23,6 +23,7 @@ describe('getEvaluationTriggerLabel', () => {
     expect(getEvaluationTriggerLabel({ trigger: { type: 'reporter_push' } })).toBe('Push');
     expect(getEvaluationTriggerLabel({ trigger: { type: 'reporter_pull_request' }, pr_number: 12 })).toBe('PR #12');
     expect(getEvaluationTriggerLabel({ trigger: { type: 'reporter_pull_request' } })).toBe('PR');
+    expect(getEvaluationTriggerLabel({ trigger: { type: 'reporter_pull_request_comment' }, pr_number: 12, triggered_by: 'dave' })).toBe('PR #12 · dave');
     expect(getEvaluationTriggerLabel({ trigger: { type: 'time' } })).toBe('Schedule (cron)');
   });
 

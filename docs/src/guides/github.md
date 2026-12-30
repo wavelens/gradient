@@ -131,6 +131,7 @@ Push events require the **Push (reporter)** trigger from step 4. Pull Requests r
 |---|---|
 | Open or update a pull request | Evaluation of the pull request's head commit |
 | Comment `/gradient run` | New evaluation of the head commit. Fork pull requests get no evaluation while maintainer approval is on, even when their authors can push. Gradient replies carry `/gradient run <commit>` for the head commit. |
+| Comment `/gradient trigger <word>` | New evaluation of the head commit by every [pull request comment trigger](../concepts/triggers.md#pull-request-comment) with that word. Fork pull requests need the full commit hash after the word. |
 | Comment `/gradient approve <commit>` | Evaluation of that commit in a fork pull request awaiting maintainer approval. Use the full 40-character hash for the commit. |
 | Approve the review | Evaluation of the reviewed commit in a fork pull request awaiting maintainer approval. Reviews approve nothing if checks of write access take longer than 4 seconds. Use a `/gradient approve` comment with the full commit hash instead. |
 | Comment `/gradient summary` | One comment with the built, failed and unchanged packages, updated after every push |

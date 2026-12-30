@@ -170,6 +170,8 @@ assert failsWith (cacheWithUpstreams [ { type = "internal"; display_name = "Othe
   [ "caches.main.upstream_caches.0" "`internal`" "`cache_name`" ];
 assert (first_task_trigger_config_by_trigger { type = "reporter_pull_request"; config.branches = [ "main" "flake-update/*" ]; }).config
   == { branches = [ "main" "flake-update/*" ]; };
+assert (first_task_trigger_config_by_trigger { type = "reporter_pull_request_comment"; config.word = "nightly"; }).config
+  == { word = "nightly"; };
 assert (first_task_trigger_config_by_trigger { type = "polling"; }).config == { };
 assert throws (first_task_trigger_config_by_trigger { type = "reporter_pull_request"; config.branches = "*"; }).config;
 assert throws (first_task_trigger_config_by_trigger { type = "reporter_push"; config.branche = [ "main" ]; }).config;

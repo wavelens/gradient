@@ -70,6 +70,7 @@ interface TriggerFormState {
   include_flake_inputs: boolean;
   actions: string;
   require_approval: boolean;
+  word: string;
   cron: string;
   include_paths: string;
   exclude_paths: string;
@@ -86,6 +87,7 @@ const DEFAULT_FORM: TriggerFormState = {
   include_flake_inputs: false,
   actions: '',
   require_approval: true,
+  word: '',
   cron: '',
   include_paths: '',
   exclude_paths: '',
@@ -93,7 +95,9 @@ const DEFAULT_FORM: TriggerFormState = {
 
 const secondsInOneHour = 3600;
 
-const ALL_TASK_TRIGGER_TYPES = ['polling', 'reporter_push', 'reporter_pull_request', 'time', 'post_request'] as const;
+const ALL_TASK_TRIGGER_TYPES = ['polling', 'reporter_push', 'reporter_pull_request', 'reporter_pull_request_comment', 'time', 'post_request'] as const;
+
+const TRIGGER_WORD_PATTERN = /^[A-Za-z0-9._-]{1,64}$/;
 
 function getPollingIntervalSecondsOrDefault(trigger: TriggerOut): number {
   return (trigger.config as { interval_secs?: number }).interval_secs ?? 300;
@@ -294,6 +298,10 @@ export class TaskTriggersComponent implements OnInit {
       : 'Enter an integer of at least 10 seconds.';
   }
 
+  get triggerWordError(): string | null {
+    return TRIGGER_WORD_PATTERN.test(this.form.word.trim()) ? null : 'Use 1 to 64 letters, digits, -, _ or .';
+  }
+
   get cronError(): string | null {
     const cron = this.form.cron.trim();
     if (!cron) return 'Enter a cron expression.';
@@ -316,6 +324,8 @@ export class TaskTriggersComponent implements OnInit {
       case 'reporter_pull_request':
       case 'post_request':
         return null;
+      case 'reporter_pull_request_comment':
+        return this.triggerWordError;
       case 'time':
         return this.cronError;
     }
@@ -355,6 +365,7 @@ export class TaskTriggersComponent implements OnInit {
       include_flake_inputs: cfg.include_flake_inputs ?? false,
       actions: (cfg.actions ?? []).join(', '),
       require_approval: cfg.require_approval ?? true,
+      word: cfg.word ?? '',
       cron: cfg.cron ?? '',
       include_paths: (cfg.include_paths ?? []).join(', '),
       exclude_paths: (cfg.exclude_paths ?? []).join(', '),
@@ -405,6 +416,10 @@ export class TaskTriggersComponent implements OnInit {
         cfg.actions = actions;
         cfg.require_approval = this.form.require_approval !== false;
         return cfg;
+      }
+      case 'reporter_pull_request_comment': {
+        const branches = splitList(this.form.branches);
+        return { type: 'reporter_pull_request_comment', word: this.form.word.trim(), ...(branches.length ? { branches } : {}) } as TriggerConfig;
       }
       case 'time':
         return { type: 'time', cron: this.form.cron.trim(), branch } as TriggerConfig;
@@ -595,6 +610,10 @@ export class TaskTriggersComponent implements OnInit {
         if (cfg.require_approval === false) parts.push('approval gate off');
         parts.push(...getPathFilterSummaryParts(cfg));
         return parts.join(' / ');
+      }
+      case 'reporter_pull_request_comment': {
+        const command = `/gradient trigger ${cfg.word}`;
+        return cfg.branches?.length ? `${command} / branches: ${cfg.branches.join(', ')}` : command;
       }
       case 'time': {
         const cron = cfg.cron ?? '';

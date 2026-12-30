@@ -14,7 +14,8 @@ pub use gradient_api_types::MissingChannelBranchError;
 pub use gradient_api_types::{
     ChangedFilePathFilter, DEFAULT_NIX_CHANNEL_POLLING_INTERVAL_SECS,
     MAX_TRIGGER_PATH_FILTER_PATTERN_CHARACTER_COUNT, MAX_TRIGGER_PATH_FILTER_PATTERN_COUNT,
-    MIN_INTERVAL_SECONDS, TriggerConfig, TriggerConfigError, github_action_name,
+    MAX_WORD_CHARACTER_COUNT, MIN_INTERVAL_SECONDS, TriggerConfig, TriggerConfigError,
+    github_action_name,
 };
 pub use gradient_entity::task::{ConcurrencyPolicy, TaskKind};
 pub use gradient_entity::task_trigger::TriggerType;
@@ -462,7 +463,11 @@ mod tests {
             include_flake_inputs: true,
             path_filter: ChangedFilePathFilter::default(),
         };
-        for cfg in [polling, time, push] {
+        let comment = TriggerConfig::ReporterPullRequestComment {
+            word: "nightly".into(),
+            branches: vec!["main".into()],
+        };
+        for cfg in [polling, time, push, comment] {
             let moved = cfg.with_branch(release());
             assert_eq!(moved.trigger_branch(), Some("release"));
             assert_eq!(
@@ -470,6 +475,34 @@ mod tests {
                 vec![Some(release())]
             );
         }
+    }
+
+    #[test]
+    fn pull_request_comment_trigger_needs_a_valid_word() {
+        let parse =
+            |config| TriggerConfig::parse_row(TriggerType::ReporterPullRequestComment, &config);
+        let longest = "a".repeat(MAX_WORD_CHARACTER_COUNT);
+        for word in ["nightly", "e2e-v1.2_x", &longest] {
+            let stored = serde_json::json!({ "word": word });
+            assert_eq!(
+                parse(stored).unwrap(),
+                TriggerConfig::ReporterPullRequestComment {
+                    word: word.into(),
+                    branches: vec![],
+                }
+            );
+        }
+        let too_long = format!("{longest}a");
+        for word in ["", "two words", "`code`", "ünit", &too_long] {
+            assert!(
+                matches!(
+                    parse(serde_json::json!({ "word": word })),
+                    Err(TriggerConfigError::InvalidTriggerWord { .. })
+                ),
+                "{word}"
+            );
+        }
+        assert!(parse(serde_json::json!({})).is_err());
     }
 
     #[test]
