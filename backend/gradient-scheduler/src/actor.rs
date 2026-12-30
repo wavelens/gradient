@@ -1251,9 +1251,9 @@ impl SchedulerCore {
         }
     }
 
-    fn can_take_job(&self, worker: &str, kind: &JobKind, instance: &InstanceContext) -> bool {
+    fn can_take_job(&self, worker: &str, kind: &JobKind) -> bool {
         self.pool.has_capacity(worker, kind)
-            && (!self.vetoes_all_builds(worker, kind, instance) || self.has_non_build_job(worker))
+            && (!self.vetoes_all_builds(worker, kind) || self.has_non_build_job(worker))
     }
 
     fn worker_job_capacity(&self, worker: &str, kind: &JobKind, instance: &InstanceContext) -> u32 {
@@ -1373,8 +1373,7 @@ impl SchedulerCore {
                 .as_ref()
                 .is_some_and(|r| r.holds(worker, slot))
                 || !self.pool.has_capacity(worker, kind)
-                || (self.vetoes_all_builds(worker, kind, &instance)
-                    && !self.record_full_cpu_refusals(worker))
+                || (self.vetoes_all_builds(worker, kind) && !self.record_full_cpu_refusals(worker))
             {
                 continue;
             }
@@ -1403,7 +1402,7 @@ impl SchedulerCore {
             while picked.len() < MAX_JOBS_PER_WORKER_PER_FILL
                 && self.pool.remaining_capacity(worker, kind) > 0
             {
-                if matches!(kind, JobKind::Build) && !self.can_take_job(worker, kind, &instance) {
+                if matches!(kind, JobKind::Build) && !self.can_take_job(worker, kind) {
                     break;
                 }
                 let caps = self.pool.worker_caps(worker);
@@ -1457,7 +1456,7 @@ impl SchedulerCore {
         }
     }
 
-    fn vetoes_all_builds(&self, worker: &str, kind: &JobKind, instance: &InstanceContext) -> bool {
+    fn vetoes_all_builds(&self, worker: &str, kind: &JobKind) -> bool {
         if !matches!(kind, JobKind::Build) {
             return false;
         }
@@ -1465,7 +1464,7 @@ impl SchedulerCore {
             .pool
             .running_build_phase_timelines(worker, Instant::now());
         self.policy
-            .vetoes_all_builds(&self.build_worker_score_input(worker, &phases), instance)
+            .vetoes_all_builds(&self.build_worker_score_input(worker, &phases))
     }
 
     fn has_non_build_job(&self, worker: &str) -> bool {
@@ -2402,7 +2401,7 @@ impl SchedulerCore {
                         .reservation
                         .as_ref()
                         .is_some_and(|r| r.holds(other, SlotKind::Build))
-                    && !self.vetoes_all_builds(other, kind, instance)
+                    && !self.vetoes_all_builds(other, kind)
             })
             .collect()
     }
@@ -4183,9 +4182,7 @@ mod tests {
     fn worker_takes_substitution_job_when_builds_reserve_all_cores() {
         let mut core = core_with_a_sixteen_core_network_worker();
         run_builds_reserving_cpu_with_pending_build(&mut core, "net", 16_000);
-        let signalled = |core: &SchedulerCore| {
-            core.can_take_job("net", &JobKind::Build, &core.latest_instance_snapshot)
-        };
+        let signalled = |core: &SchedulerCore| core.can_take_job("net", &JobKind::Build);
         assert!(!signalled(&core));
 
         let shared_build = DerivationBuildId::now_v7();
@@ -4222,12 +4219,8 @@ mod tests {
         let at_limit = scheduler_with_reserved_millicores(16_000);
         let below_limit = scheduler_with_reserved_millicores(15_000);
 
-        assert!(!at_limit.can_take_job("w1", &JobKind::Build, &at_limit.latest_instance_snapshot));
-        assert!(below_limit.can_take_job(
-            "w1",
-            &JobKind::Build,
-            &below_limit.latest_instance_snapshot
-        ));
+        assert!(!at_limit.can_take_job("w1", &JobKind::Build));
+        assert!(below_limit.can_take_job("w1", &JobKind::Build));
     }
 
     #[test]

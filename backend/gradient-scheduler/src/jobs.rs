@@ -2165,7 +2165,7 @@ impl JobTracker {
             rejected_job_ids: Some(&rejected),
             ..worker_context_of(Some(worker_id), caps)
         };
-        let veto_all_builds = builds && policy.vetoes_all_builds(&alone, instance);
+        let veto_all_builds = builds && policy.vetoes_all_builds(&alone);
         let waiting = (builds && !veto_all_builds)
             .then(|| {
                 self.recheck_waiting_build(

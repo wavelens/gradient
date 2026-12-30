@@ -297,7 +297,7 @@ pub trait ScoreRule: Send + Sync + std::fmt::Debug {
     ) -> bool {
         false
     }
-    fn vetoes_all_builds(&self, _worker: &WorkerContext<'_>, _instance: &InstanceContext) -> bool {
+    fn vetoes_all_builds(&self, _worker: &WorkerContext<'_>) -> bool {
         false
     }
     fn uses_project_work_share(&self) -> bool {

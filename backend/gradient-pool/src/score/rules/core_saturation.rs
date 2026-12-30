@@ -156,7 +156,7 @@ impl ScoreRule for CoreSaturationRule {
         }
     }
 
-    fn vetoes_all_builds(&self, worker: &WorkerContext<'_>, _instance: &InstanceContext) -> bool {
+    fn vetoes_all_builds(&self, worker: &WorkerContext<'_>) -> bool {
         worker.metrics.as_ref().is_some_and(|metrics| {
             if metrics.assigned_build_job_count == 0 {
                 return false;
@@ -278,7 +278,7 @@ mod tests {
             two_one_core_builds,
             Some(0.5)
         ));
-        assert!(!vetoes_all(two_one_core_builds, Some(0.5)));
+        assert!(!vetoes_all(two_one_core_builds));
     }
 
     #[test]
@@ -354,21 +354,20 @@ mod tests {
         }
     }
 
-    fn vetoes_all(metrics: WorkerMetricsView, slowdown: Option<f64>) -> bool {
+    fn vetoes_all(metrics: WorkerMetricsView) -> bool {
         let worker = WorkerContext {
             metrics: Some(metrics),
             worker_id: Some("w1"),
             ..Default::default()
         };
-        let instance = context_with_w1_slowdown(slowdown);
-        CoreSaturationRule.vetoes_all_builds(&worker, &instance)
+        CoreSaturationRule.vetoes_all_builds(&worker)
     }
 
     #[test]
     fn worker_vetoes_all_builds_when_smallest_build_does_not_fit() {
-        assert!(vetoes_all(worker_with(2, 15_950), None));
-        assert!(!vetoes_all(worker_with(2, 15_900), None));
-        assert!(!vetoes_all(worker_with(0, 0), Some(0.5)));
+        assert!(vetoes_all(worker_with(2, 15_950)));
+        assert!(!vetoes_all(worker_with(2, 15_900)));
+        assert!(!vetoes_all(worker_with(0, 0)));
     }
 
     #[test]
@@ -377,7 +376,7 @@ mod tests {
             assigned_build_job_count: 40,
             ..Default::default()
         };
-        assert!(!vetoes_all(unmeasured, None));
+        assert!(!vetoes_all(unmeasured));
     }
 
     #[test]
@@ -462,9 +461,9 @@ mod tests {
             running_build_phases: &running,
             ..Default::default()
         };
-        let instance = context_with_w1_slowdown(Some(0.5));
-        assert!(!CoreSaturationRule.vetoes_all_builds(&worker, &instance));
+        assert!(!CoreSaturationRule.vetoes_all_builds(&worker));
 
+        let instance = context_with_w1_slowdown(Some(0.5));
         let short_est = BuildEstimate {
             avg_cores: Some(4.0),
             ..BuildEstimate::fixed(Some(2_000), Some(10_000), 3)

@@ -45,7 +45,7 @@ pub trait ScoringPolicy: Send + Sync + std::fmt::Debug {
     fn uses_free_cpu_cap(&self) -> bool {
         true
     }
-    fn vetoes_all_builds(&self, _worker: &WorkerContext<'_>, _instance: &InstanceContext) -> bool {
+    fn vetoes_all_builds(&self, _worker: &WorkerContext<'_>) -> bool {
         false
     }
 }
@@ -148,10 +148,8 @@ impl ScoringPolicy for RulePolicy {
         self.uses_free_cpu_cap
     }
 
-    fn vetoes_all_builds(&self, worker: &WorkerContext<'_>, instance: &InstanceContext) -> bool {
-        self.rules
-            .iter()
-            .any(|r| r.vetoes_all_builds(worker, instance))
+    fn vetoes_all_builds(&self, worker: &WorkerContext<'_>) -> bool {
+        self.rules.iter().any(|r| r.vetoes_all_builds(worker))
     }
 }
 
@@ -354,7 +352,7 @@ mod tests {
         assert!(older.vetoes.is_empty());
         assert!(older.total > newer.total);
         assert!(newer.total >= crate::score::weights::ASSIGN_FLOOR);
-        assert!(!policy.vetoes_all_builds(&saturated, &full));
+        assert!(!policy.vetoes_all_builds(&saturated));
         assert!(!policy.uses_free_cpu_cap());
         assert!(policy_for(gradient_types::ScoringPolicy::Simple).uses_free_cpu_cap());
     }
