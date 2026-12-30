@@ -28,6 +28,10 @@
         <app-wildcard-pattern-editor inputId="task-may-skip-attributes" selectsSkip [(ngModel)]="skipForm.patterns"
           [appManagedDisable]="skipAttributesAccess()" [disabled]="savingSkipAttributes()" (patternInputEnter)="saveMaySkipAttributes()" />
       </gr-form-field>
+      <gr-form-field hint="Pull requests can skip an attribute after enough successful builds with changes to the same files. Turn this off to skip only attributes where Ignore rules cover all changed files. Gradient still records the results of builds.">
+        <gr-checkbox inputId="task-auto-learn-skip-rules" [(ngModel)]="skipForm.autoLearnSkipRules" [binary]="true"
+          [appManagedDisable]="skipAttributesAccess()" [disabled]="savingSkipAttributes()" [label]="skipAttributesAccess().definedInRepo ? 'Auto-Learn Skip Rules (set in gradient.toml)' : 'Auto-Learn Skip Rules'" />
+      </gr-form-field>
       <div *appWritable="skipAttributesAccess()" class="gr-form-actions">
         <button grButton label="Save Changes" icon="check" (click)="saveMaySkipAttributes()" [loading]="savingSkipAttributes()"
           [disabled]="savingSkipAttributes() || !!skipPatternsError || !unsaved.changed()"></button>
@@ -55,7 +59,7 @@
                 <gr-badge severity="danger">Failing</gr-badge>
               }
               @if (attribute.skippable_target_failures) {
-                <gr-badge severity="warning" grTooltip="Builds that failed on the target branch. A pull request with the same changed files could have skipped them.">{{ plural(attribute.skippable_target_failures, 'missed failure') }}</gr-badge>
+                <gr-badge severity="warning" grTooltip="Builds that failed on the target branch. Learned results would have let a pull request with the same changed files skip them.">{{ plural(attribute.skippable_target_failures, 'missed failure') }}</gr-badge>
               }
               <span>Last build counted: {{ attribute.gradient_last_counted_at | relativeTime }}</span>
             </div>
@@ -64,7 +68,7 @@
                 <thead>
                   <tr>
                     <th>Path</th>
-                    <th>Successful Builds <gr-label-help title="Successful builds" explanationText="The number of successful builds since the last failure and the number needed before a pull request can skip that attribute." /></th>
+                    <th>Successful Builds <gr-label-help title="Successful builds" explanationText="The number of successful builds since the last failure and the number needed before learned results allow a skip." /></th>
                     <th class="num">Failures</th>
                     <th>Rule</th>
                   </tr>

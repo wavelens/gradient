@@ -90,6 +90,7 @@ services.gradient.state = {
 | `actions.*.name` | string | - | Action name, unique within the task. |
 | `actions.*.type` | one of `send_mail` `send_web_request` `send_matrix_message` `send_slack_message` `open_pr` `start_evaluation` | - | The kind of action, which determines the expected `config`. |
 | `active` | bool | `true` | Whether this task is active. |
+| `auto_learn_skip_rules` | bool | `true` | Whether a pull request can skip attributes because of past successful builds. With `false`, only rules with the value Ignore on the Skip Rules page can allow a skip. A pull request with an identical source tree can still skip attributes. Gradient still records build results. |
 | `channel_branch` | null or string | `null` | The branch where tasks of type `build_and_publish_channel` publish evaluated commits as a Nix channel. Required for that type. `null` is the stored value for `build_only` tasks. The value set there has no effect. |
 | `concurrency` | one of `auto` `hard_abort` `soft_abort` `skip` `all` | `"auto"` | What happens when a new trigger event arrives while an evaluation of the same branch is still running, see [concurrency](../concepts/projects-and-tasks.md#concurrency). |
 | `created_by` | string | - | User name of the task's creator. |

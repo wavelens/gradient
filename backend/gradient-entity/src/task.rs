@@ -44,6 +44,7 @@ pub struct Model {
     pub restrict_evaluation_fetches: bool,
     pub extra_allowed_uri_prefixes: Vec<String>,
     pub may_skip_attributes: Vec<String>,
+    pub auto_learn_skip_rules: bool,
     pub last_fetch_at: Option<NaiveDateTime>,
     pub last_fetch_ok_at: Option<NaiveDateTime>,
     #[sea_orm(column_type = "Text", nullable)]

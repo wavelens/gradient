@@ -64,6 +64,7 @@ pub fn task() -> task::Model {
         keep_evaluations: 10,
         concurrency: ConcurrencyPolicy::Skip,
         sign_outputs: true,
+        auto_learn_skip_rules: true,
         ..Default::default()
     }
 }
@@ -166,6 +167,7 @@ pub fn build_request_task(id: TaskId) -> task::Model {
         keep_evaluations: 30,
         concurrency: ConcurrencyPolicy::SoftAbort,
         sign_outputs: true,
+        auto_learn_skip_rules: true,
         ..Default::default()
     }
 }

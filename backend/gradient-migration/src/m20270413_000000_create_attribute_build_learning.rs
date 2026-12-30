@@ -39,7 +39,8 @@ CREATE TABLE IF NOT EXISTS public.attribute_path_result (
         REFERENCES public.attribute_build_learning(id) ON DELETE CASCADE
 );
 ALTER TABLE public.task
-    ADD COLUMN IF NOT EXISTS may_skip_attributes text[] DEFAULT '{}'::text[] NOT NULL;
+    ADD COLUMN IF NOT EXISTS may_skip_attributes text[] DEFAULT '{}'::text[] NOT NULL,
+    ADD COLUMN IF NOT EXISTS auto_learn_skip_rules boolean DEFAULT true NOT NULL;
 ALTER TABLE public.evaluation
     ADD COLUMN IF NOT EXISTS skipped_attributes text[] DEFAULT '{}'::text[] NOT NULL,
     ADD COLUMN IF NOT EXISTS pr_base_branch_name text,
@@ -52,7 +53,9 @@ ALTER TABLE public.evaluation
     DROP COLUMN IF EXISTS original_created_at,
     DROP COLUMN IF EXISTS pr_base_branch_name,
     DROP COLUMN IF EXISTS skipped_attributes;
-ALTER TABLE public.task DROP COLUMN IF EXISTS may_skip_attributes;
+ALTER TABLE public.task
+    DROP COLUMN IF EXISTS auto_learn_skip_rules,
+    DROP COLUMN IF EXISTS may_skip_attributes;
 DROP TABLE IF EXISTS public.attribute_path_result;
 DROP TABLE IF EXISTS public.attribute_build_learning;
 "#;

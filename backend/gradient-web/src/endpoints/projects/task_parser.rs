@@ -42,6 +42,8 @@ struct TaskConfig {
     only_evaluate: bool,
     #[serde(default)]
     may_skip_attributes: Vec<String>,
+    #[serde(default = "default_auto_learn_skip_rules")]
+    auto_learn_skip_rules: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,6 +56,7 @@ pub(crate) struct CheckedTaskDefinition {
     pub concurrency: ConcurrencyPolicy,
     pub only_evaluate: bool,
     pub may_skip_attributes: Vec<String>,
+    pub auto_learn_skip_rules: bool,
 }
 
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
@@ -188,7 +191,12 @@ fn check_task_table(
         concurrency: table.concurrency,
         only_evaluate: table.only_evaluate,
         may_skip_attributes,
+        auto_learn_skip_rules: table.auto_learn_skip_rules,
     })
+}
+
+fn default_auto_learn_skip_rules() -> bool {
+    true
 }
 
 fn parse_trigger_config(project: &MProject, table: toml::Table) -> Result<TriggerConfig, String> {
@@ -243,6 +251,7 @@ mod tests {
             wildcard = ["packages.x86_64-linux.*", "checks.x86_64-linux.*"]
             concurrency = "hard_abort"
             may_skip_attributes = ["checks.x86_64-linux.vm-*"]
+            auto_learn_skip_rules = false
             [[tasks.main.triggers]]
             type = "reporter_push"
             branches = ["main"]
@@ -268,6 +277,8 @@ mod tests {
         assert_eq!(tasks[0].concurrency, ConcurrencyPolicy::HardAbort);
         assert_eq!(tasks[0].may_skip_attributes, ["checks.x86_64-linux.vm-*"]);
         assert!(tasks[1].may_skip_attributes.is_empty());
+        assert!(!tasks[0].auto_learn_skip_rules);
+        assert!(tasks[1].auto_learn_skip_rules);
         let triggers = tasks[0].triggers.as_ref().unwrap();
         assert!(
             matches!(&triggers[0], TriggerConfig::ReporterPush { branches, .. } if branches == &["main"])

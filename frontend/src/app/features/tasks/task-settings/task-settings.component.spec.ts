@@ -49,6 +49,7 @@ function taskFor(c: AccessCase) {
     restrict_evaluation_fetches: false,
     extra_allowed_uri_prefixes: [],
     may_skip_attributes: [],
+    auto_learn_skip_rules: true,
     managed: c.managed,
     can_edit: c.canEdit,
     can_trigger: c.canTrigger ?? c.canEdit,

@@ -202,6 +202,8 @@ pub struct MakeTaskRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub may_skip_attributes: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_learn_skip_rules: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub triggers: Option<Vec<TriggerConfig>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub git_host_connection: Option<GitHostConnectionId>,
@@ -254,6 +256,8 @@ pub struct PatchTaskRequest {
     pub extra_allowed_uri_prefixes: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub may_skip_attributes: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_learn_skip_rules: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<TaskKind>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -337,6 +341,9 @@ pub struct TaskResponse {
     #[serde(default)]
     #[schema(required = true)]
     pub may_skip_attributes: Vec<String>,
+    #[serde(default = "default_true")]
+    #[schema(required = true)]
+    pub auto_learn_skip_rules: bool,
     pub repository_fetch: Option<RepositoryFetchStatus>,
     pub branches: Vec<Option<String>>,
     pub next_polling_trigger_check_at: Option<chrono::NaiveDateTime>,

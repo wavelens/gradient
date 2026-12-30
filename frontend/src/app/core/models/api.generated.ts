@@ -2133,6 +2133,7 @@ export interface MakeTaskRequest {
   restrict_evaluation_fetches?: boolean | null;
   extra_allowed_uri_prefixes?: string[] | null;
   may_skip_attributes?: string[] | null;
+  auto_learn_skip_rules?: boolean | null;
   triggers?: TriggerConfig[] | null;
   git_host_connection?: GitHostConnectionId | null;
   report_status?: boolean | null;
@@ -2568,6 +2569,7 @@ export interface PatchTaskRequest {
   restrict_evaluation_fetches?: boolean | null;
   extra_allowed_uri_prefixes?: string[] | null;
   may_skip_attributes?: string[] | null;
+  auto_learn_skip_rules?: boolean | null;
   kind?: TaskKind | null;
   channel_branch?: string | null;
 }
@@ -3551,6 +3553,7 @@ export interface TaskResponse {
   restrict_evaluation_fetches: boolean;
   extra_allowed_uri_prefixes: string[];
   may_skip_attributes: string[];
+  auto_learn_skip_rules: boolean;
   repository_fetch?: RepositoryFetchStatus | null;
   branches: (string | null)[];
   next_polling_trigger_check_at?: string | null;

@@ -101,6 +101,8 @@ Evaluations of pull requests can skip expensive attributes such as tests for Nix
 
 The **Skip Rules** page of the task shows the learned result of each folder and file. Members with permission to edit the task can replace a learned result with a fixed rule.
 
+Learned results don't apply when the **Auto-Learn Skip Rules** checkbox (`auto_learn_skip_rules`, on by default) is off. A pull request can then skip an attribute only when **Ignore** rules cover every changed file, or the source tree is identical. Learning can continue in the background and the checkbox can turn learned skips back on at any time.
+
 | Rule | Effect |
 |---|---|
 | **Learned** | Gradient decides from past builds |

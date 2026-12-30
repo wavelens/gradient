@@ -154,6 +154,7 @@ impl<'a> StateApplicator<'a> {
                 proj.extra_allowed_uri_prefixes =
                     Set(state_task.extra_allowed_uri_prefixes.clone());
                 proj.may_skip_attributes = Set(state_task.may_skip_attributes.clone());
+                proj.auto_learn_skip_rules = Set(state_task.auto_learn_skip_rules);
                 proj.git_host_connection = Set(connection_id);
                 proj.report_status = Set(state_task.report_status);
                 proj.kind = Set(state_task.kind);
@@ -190,6 +191,7 @@ impl<'a> StateApplicator<'a> {
                     restrict_evaluation_fetches: state_task.restrict_evaluation_fetches,
                     extra_allowed_uri_prefixes: state_task.extra_allowed_uri_prefixes.clone(),
                     may_skip_attributes: state_task.may_skip_attributes.clone(),
+                    auto_learn_skip_rules: state_task.auto_learn_skip_rules,
                     git_host_connection: connection_id,
                     report_status: state_task.report_status,
                     kind: state_task.kind,

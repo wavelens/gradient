@@ -183,6 +183,7 @@ pub(crate) async fn create_repository_task_cache_and_evaluation(
             restrict_evaluation_fetches: None,
             extra_allowed_uri_prefixes: None,
             may_skip_attributes: None,
+            auto_learn_skip_rules: None,
             triggers: None,
             git_host_connection: None,
             report_status: None,

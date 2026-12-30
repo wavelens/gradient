@@ -54,7 +54,7 @@ function setup(
   const getAttributeRules = vi.fn(() => of(structuredClone(attributes)));
   const setAttributeRule = vi.fn(() => of('ok'));
   const updateTask = vi.fn(() => of('ok'));
-  const taskInfo = { display_name: 'Demo Task', may_skip_attributes: ['checks.x86_64-linux.*', '!checks.x86_64-linux.docs'], source_repository: null, ...task };
+  const taskInfo = { display_name: 'Demo Task', may_skip_attributes: ['checks.x86_64-linux.*', '!checks.x86_64-linux.docs'], auto_learn_skip_rules: true, source_repository: null, ...task };
   const notify = { success: vi.fn(), failure: vi.fn() };
   TestBed.configureTestingModule({
     imports: [TaskAttributeRulesComponent],
@@ -118,7 +118,20 @@ describe('TaskAttributeRulesComponent', () => {
     patternInputs(fixture)[0].dispatchEvent(new Event('input'));
     fixture.detectChanges();
     fixture.componentInstance.saveMaySkipAttributes();
-    expect(updateTask).toHaveBeenCalledWith('acme', 'demo', { may_skip_attributes: ['hydraJobs.vm', '!checks.x86_64-linux.docs'] });
+    expect(updateTask).toHaveBeenCalledWith('acme', 'demo', { may_skip_attributes: ['hydraJobs.vm', '!checks.x86_64-linux.docs'], auto_learn_skip_rules: true });
+    expect(getAttributeRules).toHaveBeenCalledTimes(2);
+  });
+
+  it('stops learning skip rules with a checkbox that is on by default', async () => {
+    const { fixture, updateTask, getAttributeRules } = setup([]);
+    await settle(fixture);
+    const checkbox = element(fixture).querySelector<HTMLInputElement>('#task-auto-learn-skip-rules')!;
+    expect(checkbox.checked).toBe(true);
+
+    checkbox.click();
+    fixture.detectChanges();
+    fixture.componentInstance.saveMaySkipAttributes();
+    expect(updateTask).toHaveBeenCalledWith('acme', 'demo', expect.objectContaining({ auto_learn_skip_rules: false }));
     expect(getAttributeRules).toHaveBeenCalledTimes(2);
   });
 
@@ -175,7 +188,7 @@ describe('TaskAttributeRulesComponent', () => {
     expect(updateTask).not.toHaveBeenCalled();
     fixture.componentInstance.skipForm.patterns = '';
     fixture.componentInstance.saveMaySkipAttributes();
-    expect(updateTask).toHaveBeenCalledWith('acme', 'demo', { may_skip_attributes: [] });
+    expect(updateTask).toHaveBeenCalledWith('acme', 'demo', { may_skip_attributes: [], auto_learn_skip_rules: true });
   });
 
   it('locks the patterns of a task from gradient.toml or the server configuration', async () => {
@@ -186,6 +199,7 @@ describe('TaskAttributeRulesComponent', () => {
       const { fixture, updateTask } = setup([learnedAttribute([])], access, task);
       await settle(fixture);
       expect(patternInputs(fixture).every((input) => input.disabled)).toBe(true);
+      expect(element(fixture).querySelector<HTMLInputElement>('#task-auto-learn-skip-rules')!.disabled).toBe(true);
       expect(element(fixture).querySelector(`gr-form-field ${reason}`)).not.toBeNull();
       expect(element(fixture).textContent).not.toContain('Save Changes');
       expect(element(fixture).textContent).toContain('New Path Rule');

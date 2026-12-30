@@ -157,6 +157,56 @@ async fn an_editor_sets_a_rule_and_the_list_shows_it_with_the_learned_results() 
 }
 
 #[tokio::test]
+async fn a_task_that_stops_learning_skip_rules_keeps_only_the_skips_of_ignore_rules() {
+    let (db, server, auth) = database_and_server(BASE_ROLE_ADMIN_ID).await;
+    let id = add_learning(&db, "github.com/test/repo", "checks.vm").await;
+    db.execute("UPDATE attribute_path_result SET successful_changes_since_failure = 60")
+        .await;
+    let task = async || {
+        let response = server
+            .get("/api/v1/tasks/test-project/test-task")
+            .add_header("authorization", auth.clone())
+            .await;
+        response.json::<Value>()["message"]["auto_learn_skip_rules"].clone()
+    };
+    let docs = async || {
+        let response = server
+            .get(URL)
+            .add_header("authorization", auth.clone())
+            .await;
+        let docs = response.json::<Value>()["message"][0]["paths"][0].clone();
+        (
+            docs["skip_build_now"].clone(),
+            docs["successful_changes_since_failure"].clone(),
+        )
+    };
+    assert_eq!(task().await, json!(true));
+    assert_eq!(docs().await, (json!(true), json!(60)));
+
+    server
+        .patch("/api/v1/tasks/test-project/test-task")
+        .add_header("authorization", auth.clone())
+        .json(&json!({ "auto_learn_skip_rules": false }))
+        .await
+        .assert_status_ok();
+    assert_eq!(task().await, json!(false));
+    assert_eq!(docs().await, (json!(false), json!(60)));
+
+    server
+        .put(URL)
+        .add_header("authorization", auth.clone())
+        .json(&json!({
+            "attribute_build_learning": id,
+            "path": "docs",
+            "rule": "ignore_path_changes",
+        }))
+        .await
+        .assert_status_ok();
+    assert_eq!(docs().await, (json!(true), json!(60)));
+    db.finish().await;
+}
+
+#[tokio::test]
 async fn a_member_without_edit_permission_reads_rules_but_cannot_set_them() {
     let (db, server, auth) = database_and_server(BASE_ROLE_VIEW_ID).await;
     let id = add_learning(&db, "github.com/test/repo", "checks.vm").await;

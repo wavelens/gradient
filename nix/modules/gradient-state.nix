@@ -499,6 +499,14 @@
         '';
       };
 
+      auto_learn_skip_rules = mkOption {
+        type = types.bool;
+        default = true;
+        description = ''
+          Whether a pull request can skip attributes because of past successful builds. With `false`, only rules with the value Ignore on the Skip Rules page can allow a skip. A pull request with an identical source tree can still skip attributes. Gradient still records build results.
+        '';
+      };
+
       concurrency = mkOption {
         type = types.enum [ "auto" "hard_abort" "soft_abort" "skip" "all" ];
         default = "auto";
