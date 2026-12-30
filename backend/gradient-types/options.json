@@ -678,7 +678,7 @@
     "flag": "upload-concurrency",
     "env": "GRADIENT_UPLOAD_CONCURRENCY",
     "type": "NonZeroUsize",
-    "description": "The number of uploads over 1 MiB (NAR and eval cache segments) that transfer data at the\nsame time. All workers, REST clients and SSH `nix copy` clients share this limit. Smaller\nuploads have a dedicated pool of 128 slots. Uploads from workers count against this limit\nuntil all bytes arrived. The same number of received worker uploads can then be checked and\nstored at the same time. Uploads over SSH count until their objects reach storage. Other\nuploads wait for free capacity. A single `nix copy` can take at most half of these slots,\nwith a minimum of one.\nREST uploads count against this limit only during the check and the import. The transfer\nfrom the client has a separate limit of 64 uploads.",
+    "description": "The number of uploads over 1 MiB (NAR and eval cache segments) that transfer data at the\nsame time. All workers, REST clients and SSH `nix copy` clients share this limit. Smaller\nuploads have a dedicated pool of 128 slots. Uploads from workers count against this limit\nuntil all bytes arrived. The same number of received worker uploads can then be checked and\nstored at the same time. Uploads over SSH count until their objects reach storage. Other\nuploads wait for free capacity. A single `nix copy` can take at most half of these slots,\nwith a minimum of one.\nREST uploads count against this limit only during the check and the import. The transfer\nfrom the client has a separate limit of 64 uploads.\nThis value can also delay builds. A build with a large upload can wait while half this value\nof other large uploads are scheduled.",
     "default": "8",
     "values": []
   },
@@ -788,7 +788,7 @@
     "flag": "nar-max-concurrent-downloads",
     "env": "GRADIENT_NAR_MAX_CONCURRENT_DOWNLOADS",
     "type": "NonZeroUsize",
-    "description": "NAR downloads from storage that can run at once across all connections, keeping the\nstorage near its best total throughput. Sessions of cache clients can use at most half.",
+    "description": "NAR downloads from storage that can run at once across all connections, keeping the\nstorage near its best total throughput. Sessions of cache clients can use at most half.\nThis value can also delay builds. A build with large downloads can wait while that many\nother large downloads take place.",
     "default": "64",
     "values": []
   },

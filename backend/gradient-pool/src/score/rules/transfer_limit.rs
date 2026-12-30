@@ -138,7 +138,7 @@ impl ScoreRule for TransferLimitRule {
     }
 
     fn description(&self) -> &'static str {
-        "Hold a build with a large download or upload while too many other large transfers are due at the same time. Lower its score by 1 point per second of storage time that those transfers need, up to 4000 points. The cost can decrease by 1 point per second of waiting. Builds on the critical path are exempt."
+        "Hold a build with a large download or upload while too many other large transfers are due at the same time. Lower its score by 1 point per second of storage time that those transfers need, up to 4000 points. The cost can decrease by 1 point per second of waiting. Builds on the critical path are exempt. Only transfers of other prioritized builds can hold a prioritized build. Uploads that still wait for the storage also count."
     }
 }
 

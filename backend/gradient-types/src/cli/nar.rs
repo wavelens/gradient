@@ -51,6 +51,8 @@ pub struct NarArgs {
 
     /// NAR downloads from storage that can run at once across all connections, keeping the
     /// storage near its best total throughput. Sessions of cache clients can use at most half.
+    /// This value can also delay builds. A build with large downloads can wait while that many
+    /// other large downloads take place.
     #[arg(default_value = "64")]
     pub max_concurrent_downloads: NonZeroUsize,
 

@@ -21,6 +21,8 @@ pub struct UploadArgs {
     /// with a minimum of one.
     /// REST uploads count against this limit only during the check and the import. The transfer
     /// from the client has a separate limit of 64 uploads.
+    /// This value can also delay builds. A build with a large upload can wait while half this value
+    /// of other large uploads are scheduled.
     #[arg(default_value = "8")]
     pub concurrency: NonZeroUsize,
 
