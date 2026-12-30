@@ -146,23 +146,19 @@ fn scan_deletable_path_hashes_sql() -> String {
                    AND NOT EXISTS (SELECT 1 FROM derivation_input_source s WHERE s.hash = cp.hash)) cp
              WHERE cp.unclaimed OR EXISTS (SELECT 1 FROM cached_path_signature s
                                            WHERE s.cached_path = cp.id AND {unused})),
+         cache_paths_for_deletion_scan AS MATERIALIZED (
+             SELECT c.id, c.hash, c.unclaimed, o.derivation, {output_root} AS is_gc_root
+             FROM cached_paths_with_unused_cache_claims_and_hash_not_derivation_file_or_input_source c
+             LEFT JOIN derivation_output o ON o.hash = c.hash),
          non_root_derivations_producing_cached_path_hash AS MATERIALIZED (
-             SELECT DISTINCT o.derivation FROM derivation_output o
-             WHERE o.hash IN (
-                 SELECT hash
-                 FROM cached_paths_with_unused_cache_claims_and_hash_not_derivation_file_or_input_source)
-               AND NOT {output_root}),
+             SELECT DISTINCT derivation FROM cache_paths_for_deletion_scan
+             WHERE derivation IS NOT NULL AND NOT is_gc_root),
          {reachability},
          unreachable_cached_paths AS MATERIALIZED (
-             SELECT c.id, c.hash, c.unclaimed
-             FROM cached_paths_with_unused_cache_claims_and_hash_not_derivation_file_or_input_source c
-             WHERE NOT EXISTS (
-                 SELECT 1 FROM derivation_output o
-                 WHERE o.hash = c.hash AND {output_root})
-               AND NOT EXISTS (
-                 SELECT 1 FROM derivation_output o
-                 JOIN reachable_non_root_derivations r ON r.derivation = o.derivation
-                 WHERE o.hash = c.hash)),
+             SELECT c.id, c.hash, c.unclaimed FROM cache_paths_for_deletion_scan c
+             LEFT JOIN reachable_non_root_derivations r ON r.derivation = c.derivation
+             GROUP BY c.id, c.hash, c.unclaimed
+             HAVING NOT bool_or(c.is_gc_root OR r.derivation IS NOT NULL)),
          {keep_claims}
          SELECT c.hash FROM unreachable_cached_paths c
          WHERE c.unclaimed OR c.id IN (
@@ -187,8 +183,6 @@ crate::sql_fn! {
     SCAN_DELETABLE_PATH_HASHES = scan_deletable_path_hashes_sql,
         params = [Now, Now],
         tier = Sweep,
-        budget = crate::sql::Budget::sweep().buffers(1_500_000)
-            .because("read all cached paths and their cache claims before a scan can name a dead path"),
         flags = [Walk];
 }
 
