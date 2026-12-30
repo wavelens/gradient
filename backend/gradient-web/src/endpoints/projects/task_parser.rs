@@ -12,6 +12,7 @@ use gradient_api_types::triggers::{
     DEFAULT_NIX_CHANNEL_POLLING_INTERVAL_SECS, deserialize_strict_trigger_config,
 };
 use gradient_types::consts::DEFAULT_TASK_WILDCARD;
+use gradient_types::path_tracking::validate_path_rules;
 use gradient_types::triggers::TriggerConfig;
 use gradient_types::*;
 use serde::Deserialize;
@@ -44,6 +45,8 @@ struct TaskConfig {
     may_skip_attributes: Vec<String>,
     #[serde(default = "default_auto_learn_skip_rules")]
     auto_learn_skip_rules: bool,
+    #[serde(default)]
+    skip_path_rules: SkipPathRules,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,6 +60,7 @@ pub(crate) struct CheckedTaskDefinition {
     pub only_evaluate: bool,
     pub may_skip_attributes: Vec<String>,
     pub auto_learn_skip_rules: bool,
+    pub skip_path_rules: SkipPathRules,
 }
 
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
@@ -166,6 +170,7 @@ fn check_task_table(
         .to_string();
     let may_skip_attributes = Wildcard::parse_optional_patterns(&table.may_skip_attributes)
         .map_err(|e| invalid(e.to_string()))?;
+    let skip_path_rules = validate_path_rules(&table.skip_path_rules.0).map_err(invalid)?;
     let triggers = table
         .triggers
         .map(|tables| {
@@ -192,6 +197,7 @@ fn check_task_table(
         only_evaluate: table.only_evaluate,
         may_skip_attributes,
         auto_learn_skip_rules: table.auto_learn_skip_rules,
+        skip_path_rules,
     })
 }
 
@@ -242,6 +248,14 @@ mod tests {
     }
 
     #[test]
+    fn a_path_rule_outside_the_repository_is_an_error_of_its_task() {
+        let error = error_text(
+            "[[tasks.main.skip_path_rules]]\npath = \"../docs\"\nrule = \"ignore_path_changes\"",
+        );
+        assert!(error.contains("[tasks.main]"), "{error}");
+    }
+
+    #[test]
     fn a_file_defines_several_tasks_with_the_repository_name_in_front() {
         let tasks = parse(
             r#"
@@ -252,6 +266,10 @@ mod tests {
             concurrency = "hard_abort"
             may_skip_attributes = ["checks.x86_64-linux.vm-*"]
             auto_learn_skip_rules = false
+            [[tasks.main.skip_path_rules]]
+            attributes = ["checks.*.vm-web"]
+            path = "docs/"
+            rule = "ignore_path_changes"
             [[tasks.main.triggers]]
             type = "reporter_push"
             branches = ["main"]
@@ -279,6 +297,15 @@ mod tests {
         assert!(tasks[1].may_skip_attributes.is_empty());
         assert!(!tasks[0].auto_learn_skip_rules);
         assert!(tasks[1].auto_learn_skip_rules);
+        assert_eq!(
+            tasks[0].skip_path_rules.0,
+            [ConfiguredPathRule {
+                attributes: vec!["checks.*.vm-web".into()],
+                path: "docs".into(),
+                rule: PathChangeRule::IgnorePathChanges,
+            }]
+        );
+        assert!(tasks[1].skip_path_rules.0.is_empty());
         let triggers = tasks[0].triggers.as_ref().unwrap();
         assert!(
             matches!(&triggers[0], TriggerConfig::ReporterPush { branches, .. } if branches == &["main"])

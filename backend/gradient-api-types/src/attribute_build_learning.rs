@@ -39,6 +39,15 @@ pub enum PathChangeRule {
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ConfiguredPathRule {
+    #[serde(default)]
+    pub attributes: Vec<String>,
+    pub path: String,
+    pub rule: PathChangeRule,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, utoipa::ToSchema)]
 pub struct AttributeRulesResponse {
     pub id: AttributeBuildLearningId,
     pub attribute: String,
@@ -53,6 +62,8 @@ pub struct AttributeRulesResponse {
 pub struct PathRule {
     pub path: String,
     pub rule: PathChangeRule,
+    /// Whether the rule is from `skip_path_rules` of the task. This endpoint can't change such rules.
+    pub from_task: bool,
     pub count_children_separately: bool,
     pub successful_changes_since_failure: i32,
     /// Number of successful builds before changes under this path stop triggering a build. Null if changes always trigger a build, as with `flake.nix` or `flake.lock`.

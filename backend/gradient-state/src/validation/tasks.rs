@@ -10,6 +10,7 @@ use crate::provisioning::build_trigger_config;
 use gradient_types::git_host::GitHostConnectionOwner;
 use gradient_types::input::check_allowed_uri_prefix_has_remote_nix_scheme;
 use gradient_types::input::check_task_name;
+use gradient_types::path_tracking::validate_path_rules;
 use gradient_types::triggers::TriggerType;
 use gradient_types::wildcard::Wildcard;
 use gradient_types::{ActionType, RepositoryUrl};
@@ -68,6 +69,9 @@ pub(super) fn validate(lookup: &EntityLookup, errors: &mut ErrorCollector) {
             format!("tasks.{}.may_skip_attributes", task.name),
             Wildcard::parse_optional_patterns(&task.may_skip_attributes).map(drop),
         );
+        if let Err(reason) = validate_path_rules(&task.skip_path_rules.0) {
+            errors.push(format!("tasks.{}.skip_path_rules", task.name), reason);
+        }
 
         if task.keep_evaluations < 1 {
             errors.push(

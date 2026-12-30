@@ -22,6 +22,7 @@ use gradient_db::git_host_connection_repository_grants::{
 use gradient_db::lookup::by_id;
 use gradient_entity::*;
 use gradient_types::input::validate_email;
+use gradient_types::path_tracking::validate_path_rules;
 use gradient_types::triggers::{TriggerConfig, TriggerConfigError, TriggerType};
 use gradient_types::*;
 use sea_orm::{
@@ -131,6 +132,7 @@ impl<'a> StateApplicator<'a> {
 
             let now = now();
 
+            let skip_path_rules = validate_path_rules(&state_task.skip_path_rules.0)?;
             let created = existing_task.is_none();
             let task_row = if let Some(existing) = existing_task {
                 let task_id = existing.id;
@@ -155,6 +157,7 @@ impl<'a> StateApplicator<'a> {
                     Set(state_task.extra_allowed_uri_prefixes.clone());
                 proj.may_skip_attributes = Set(state_task.may_skip_attributes.clone());
                 proj.auto_learn_skip_rules = Set(state_task.auto_learn_skip_rules);
+                proj.skip_path_rules = Set(skip_path_rules);
                 proj.git_host_connection = Set(connection_id);
                 proj.report_status = Set(state_task.report_status);
                 proj.kind = Set(state_task.kind);
@@ -192,6 +195,7 @@ impl<'a> StateApplicator<'a> {
                     extra_allowed_uri_prefixes: state_task.extra_allowed_uri_prefixes.clone(),
                     may_skip_attributes: state_task.may_skip_attributes.clone(),
                     auto_learn_skip_rules: state_task.auto_learn_skip_rules,
+                    skip_path_rules,
                     git_host_connection: connection_id,
                     report_status: state_task.report_status,
                     kind: state_task.kind,

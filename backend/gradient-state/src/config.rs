@@ -16,7 +16,7 @@ use gradient_types::git_host::{
 use gradient_types::triggers::{ConcurrencyPolicy, TaskKind, TriggerType};
 use gradient_types::{
     DEFAULT_TASK_WILDCARD, GitHostType, NIXOS_CACHE_NAME, NIXOS_CACHE_PUBLIC_KEY, NIXOS_CACHE_URL,
-    PatchGeneratorKind, PrGranularity, VerifyGate,
+    PatchGeneratorKind, PrGranularity, SkipPathRules, VerifyGate,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -145,6 +145,8 @@ pub struct StateTask {
     pub may_skip_attributes: Vec<String>,
     #[serde(default = "default_true")]
     pub auto_learn_skip_rules: bool,
+    #[serde(default)]
+    pub skip_path_rules: SkipPathRules,
     #[serde(default)]
     pub flake_input_overrides: HashMap<String, StateFlakeInputOverride>,
     #[serde(default)]

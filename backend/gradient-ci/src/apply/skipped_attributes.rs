@@ -52,9 +52,11 @@ pub async fn skipped_attributes_for_pull_request<C: ConnectionTrait>(
             return Ok(Vec::new());
         }
         let mut learned = load_learning_rows_with_paths(db, learnings).await?;
-        if !task.auto_learn_skip_rules {
-            for attribute in &mut learned {
-                attribute.paths = attribute.paths.keep_person_set_rules();
+        for AttributeLearningWithPaths { learning, paths } in &mut learned {
+            *paths = std::mem::take(paths)
+                .apply_config_rules_to_attribute(&learning.attribute, &task.skip_path_rules.0);
+            if !task.auto_learn_skip_rules {
+                *paths = paths.reset_learned_counts();
             }
         }
         let attributes = learned

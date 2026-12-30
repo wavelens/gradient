@@ -491,6 +491,7 @@ fn fill_task_row(
         only_evaluate: definition.only_evaluate,
         may_skip_attributes: definition.may_skip_attributes,
         auto_learn_skip_rules: definition.auto_learn_skip_rules,
+        skip_path_rules: definition.skip_path_rules,
         git_host_connection: repository.git_host_connection,
         report_status,
         ..task

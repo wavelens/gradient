@@ -8,7 +8,7 @@ import { ComponentFixture, TestBed } from '@angular/core/testing';
 import { ActivatedRoute, convertToParamMap, provideRouter } from '@angular/router';
 import { provideHttpClient } from '@angular/common/http';
 import { provideHttpClientTesting } from '@angular/common/http/testing';
-import { Subject, of, throwError } from 'rxjs';
+import { Observable, Subject, of, throwError } from 'rxjs';
 import { vi } from 'vitest';
 import { TaskAttributeRulesComponent } from './task-attribute-rules.component';
 import { NotifyService } from '@core/services/notify.service';
@@ -16,7 +16,8 @@ import { ProjectsService } from '@core/services/projects.service';
 import { TasksService } from '@core/services/tasks.service';
 import { AccessState } from '@core/models/access.model';
 import { taskAccessData } from '@core/resolvers/access-route.testing';
-import type { AttributeRulesResponse, PathRule, TaskDetailsResponse, TaskResponse } from '@core/models';
+import type { AttributeRulesResponse, ConfiguredPathRule, PathRule, TaskDetailsResponse, TaskResponse } from '@core/models';
+import { ConfirmService } from '@shared/confirm';
 
 const editor: AccessState = { managed: false, canEdit: true, canTrigger: true };
 
@@ -27,6 +28,7 @@ function pathRule(path: string, extra: Partial<PathRule> = {}): PathRule {
     count_children_separately: false,
     successful_changes_since_failure: 12,
     successful_builds_before_skip: 30,
+    from_task: false,
     skip_build_now: false,
     path_build_break_count: 0,
     ...extra,
@@ -48,13 +50,14 @@ function learnedAttribute(paths: PathRule[], extra: Partial<AttributeRulesRespon
 function setup(
   attributes: AttributeRulesResponse[],
   access: AccessState = editor,
-  task: Partial<TaskDetailsResponse> = {},
+  task: Partial<TaskDetailsResponse & TaskResponse> = {},
   service: Partial<TasksService> = {},
+  confirm: unknown = vi.fn(),
 ) {
   const getAttributeRules = vi.fn(() => of(structuredClone(attributes)));
   const setAttributeRule = vi.fn(() => of('ok'));
   const updateTask = vi.fn(() => of('ok'));
-  const taskInfo = { display_name: 'Demo Task', may_skip_attributes: ['checks.x86_64-linux.*', '!checks.x86_64-linux.docs'], auto_learn_skip_rules: true, source_repository: null, ...task };
+  const taskInfo = { display_name: 'Demo Task', may_skip_attributes: ['checks.x86_64-linux.*', '!checks.x86_64-linux.docs'], auto_learn_skip_rules: true, skip_path_rules: [], source_repository: null, ...task };
   const notify = { success: vi.fn(), failure: vi.fn() };
   TestBed.configureTestingModule({
     imports: [TaskAttributeRulesComponent],
@@ -71,6 +74,7 @@ function setup(
         },
       },
       { provide: NotifyService, useValue: notify },
+      { provide: ConfirmService, useValue: { confirm } },
       { provide: ProjectsService, useValue: { getProject: () => of({ display_name: 'Acme' }) } },
       {
         provide: TasksService,
@@ -137,7 +141,7 @@ describe('TaskAttributeRulesComponent', () => {
 
   it('loads the patterns and the learned results again after a failure', () => {
     let attempts = 0;
-    const patterns = { may_skip_attributes: ['checks.*'] } as TaskResponse;
+    const patterns = { may_skip_attributes: ['checks.*'], skip_path_rules: [] as ConfiguredPathRule[] } as TaskResponse;
     const { fixture } = setup([learnedAttribute([])], editor, {}, {
       getTaskInfo: () => (attempts++ ? of(patterns) : throwError(() => new Error('offline'))),
     });
@@ -176,7 +180,7 @@ describe('TaskAttributeRulesComponent', () => {
   });
 
   it('names the first step while no pattern is saved', () => {
-    expect(element(setup([], editor, {}, { getTaskInfo: () => of({ may_skip_attributes: [] as string[] } as TaskResponse) }).fixture).textContent).toContain('Save a pattern above first.');
+    expect(element(setup([], editor, {}, { getTaskInfo: () => of({ may_skip_attributes: [] as string[], skip_path_rules: [] as ConfiguredPathRule[] } as TaskResponse) }).fixture).textContent).toContain('Save a pattern above first.');
     TestBed.resetTestingModule();
     expect(element(setup([]).fixture).textContent).not.toContain('Save a pattern above first.');
   });
@@ -318,6 +322,54 @@ describe('TaskAttributeRulesComponent', () => {
 
     expect(element(fixture).textContent).not.toContain('New Path Rule');
     expect(fixture.componentInstance.access().canEdit).toBe(false);
+  });
+
+  it('locks only the paths with a rule of the task itself', async () => {
+    const fromTask = pathRule('web', { rule: 'ignore_path_changes', from_task: true });
+    const { fixture } = setup([learnedAttribute([pathRule('docs'), fromTask])]);
+
+    openPaths(fixture);
+    await settle(fixture);
+
+    const rows = Array.from(element(fixture).querySelectorAll('tbody tr'));
+    expect(rows.map((row) => row.querySelector<HTMLButtonElement>('gr-select button, gr-select select')!.disabled)).toEqual([false, true]);
+    expect(rows.map((row) => !!row.querySelector('gr-icon[name="lock"]'))).toEqual([false, true]);
+  });
+
+  const taskPathRules: ConfiguredPathRule[] = [
+    { attributes: [], path: 'docs', rule: 'ignore_path_changes' },
+    { attributes: ['checks.*.vm', 'checks.*.e2e'], path: 'nixos/modules', rule: 'always_build_attribute_on_path_change' },
+  ];
+  const taskPathRuleRows = (fixture: ComponentFixture<TaskAttributeRulesComponent>) =>
+    Array.from(element(fixture).querySelectorAll('gr-settings-section tbody tr'));
+
+  it('changes and deletes the path rules of a task', async () => {
+    const confirm = vi.fn(({ action }: { action: () => Observable<unknown> }) => action());
+    const { fixture, updateTask } = setup([], editor, { skip_path_rules: taskPathRules }, {}, confirm);
+    await settle(fixture);
+    expect(taskPathRuleRows(fixture).map((row) => Array.from(row.querySelectorAll('.path-name')).map((cell) => cell.textContent))).toEqual([
+      ['docs', 'All'],
+      ['nixos/modules', 'checks.*.vm, checks.*.e2e'],
+    ]);
+
+    fixture.componentInstance.savePathRules(fixture.componentInstance.pathRules()[0], 'decide_from_learned_results');
+    const changed = { ...taskPathRules[0], rule: 'decide_from_learned_results' };
+    expect(updateTask).toHaveBeenLastCalledWith('acme', 'demo', { skip_path_rules: [changed, taskPathRules[1]] });
+    fixture.detectChanges();
+
+    taskPathRuleRows(fixture)[1].querySelector<HTMLButtonElement>('button[icon="delete"]')!.click();
+    expect(updateTask).toHaveBeenLastCalledWith('acme', 'demo', { skip_path_rules: [changed] });
+    fixture.detectChanges();
+    expect(taskPathRuleRows(fixture)).toHaveLength(1);
+  });
+
+  it('shows the path rules of a task from a file read-only', async () => {
+    const { fixture } = setup([], { ...editor, managed: true }, { skip_path_rules: taskPathRules });
+    await settle(fixture);
+
+    const [row] = taskPathRuleRows(fixture);
+    expect(row.querySelector<HTMLButtonElement>('gr-select button, gr-select select')!.disabled).toBe(true);
+    expect(row.querySelector('button[icon="delete"]')).toBeNull();
   });
 
   it('allows rule changes on a task from a configuration file', () => {

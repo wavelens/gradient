@@ -814,6 +814,12 @@ export interface CompletedGitHostOAuthConnection {
 
 export type ConcurrencyPolicy = "hard_abort" | "soft_abort" | "all" | "skip" | "auto";
 
+export interface ConfiguredPathRule {
+  attributes?: string[];
+  path: string;
+  rule: PathChangeRule;
+}
+
 export interface ConnectedLoginProvider {
   id: string;
   label: string;
@@ -2570,6 +2576,7 @@ export interface PatchTaskRequest {
   extra_allowed_uri_prefixes?: string[] | null;
   may_skip_attributes?: string[] | null;
   auto_learn_skip_rules?: boolean | null;
+  skip_path_rules?: ConfiguredPathRule[] | null;
   kind?: TaskKind | null;
   channel_branch?: string | null;
 }
@@ -2620,6 +2627,7 @@ export type PathChangeRule = "decide_from_learned_results" | "always_build_attri
 export interface PathRule {
   path: string;
   rule: PathChangeRule;
+  from_task: boolean;
   count_children_separately: boolean;
   successful_changes_since_failure: number;
   successful_builds_before_skip?: number | null;
@@ -3554,6 +3562,7 @@ export interface TaskResponse {
   extra_allowed_uri_prefixes: string[];
   may_skip_attributes: string[];
   auto_learn_skip_rules: boolean;
+  skip_path_rules: ConfiguredPathRule[];
   repository_fetch?: RepositoryFetchStatus | null;
   branches: (string | null)[];
   next_polling_trigger_check_at?: string | null;

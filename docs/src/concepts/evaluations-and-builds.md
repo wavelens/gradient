@@ -109,6 +109,8 @@ Learned results don't apply when the **Auto-Learn Skip Rules** checkbox (`auto_l
 | **Always Build** | A change below the path always builds the attribute |
 | **Ignore** | A change below the path never causes a build of the attribute |
 
+Rules from `skip_path_rules` replace the rules of learned attributes for the same path. The **Path Rules of This Task** table on the page can show these rules. The table is read-only while the state or `gradient.toml` defines the task.
+
 Commit statuses for skipped attributes report success and the description states the skip. Builds in another evaluation of the same commit take precedence over that status. Manual evaluation and `/gradient run` build all attributes.
 
 ## Flake Inputs

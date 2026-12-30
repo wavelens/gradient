@@ -89,7 +89,7 @@ fn apply(
     changed_files: &[&str],
 ) -> Option<(MAttributeBuildLearning, Vec<String>)> {
     let changed_files: Vec<String> = changed_files.iter().map(|f| (*f).to_owned()).collect();
-    apply_with_optional_files(before, outcome, kind, Some(&changed_files))
+    apply_with_optional_files(before, outcome, kind, Some(&changed_files), &[])
 }
 
 fn apply_with_optional_files(
@@ -97,14 +97,18 @@ fn apply_with_optional_files(
     outcome: AttributeBuildOutcome,
     kind: EvaluationUpdateKind,
     changed_files: Option<&[String]>,
+    task_rules: &[ConfiguredPathRule],
 ) -> Option<(MAttributeBuildLearning, Vec<String>)> {
     let (after, rows) = apply_attribute_outcome(
         before,
         outcome,
-        kind,
+        FinishedEvaluation {
+            kind,
+            original_created_at: Some(test_date()),
+            commit: &COMMIT,
+        },
         changed_files,
-        Some(test_date()),
-        &COMMIT,
+        task_rules,
         test_date(),
     )?;
     let rows = rows
@@ -215,12 +219,35 @@ fn a_target_branch_failure_with_unknown_changed_files_stops_skips() {
         AttributeBuildOutcome::Failed,
         EvaluationUpdateKind::Branch,
         None,
+        &[],
     )
     .unwrap();
 
     assert!(after.latest_is_failure);
     assert_eq!(after.skippable_target_failures, 0);
     assert_eq!(rows, ["docs +0 -0"]);
+}
+
+#[test]
+fn a_failure_under_a_path_the_config_file_ignores_is_counted() {
+    let before = learned(MAttributeBuildLearning::default(), &[("docs", 3, 0)]);
+    let ignored = |path: &str| ConfiguredPathRule {
+        attributes: Vec::new(),
+        path: path.to_owned(),
+        rule: PathChangeRule::IgnorePathChanges,
+    };
+    for (path, failures) in [("docs", 1), ("web", 0)] {
+        let (after, rows) = apply_with_optional_files(
+            &before,
+            AttributeBuildOutcome::Failed,
+            EvaluationUpdateKind::Branch,
+            Some(&["docs/a.md".to_owned()]),
+            &[ignored(path)],
+        )
+        .unwrap();
+        assert_eq!(after.skippable_target_failures, failures, "{path}");
+        assert_eq!(rows, ["docs/a.md +0 -1", "docs +0 -1"]);
+    }
 }
 
 #[test]

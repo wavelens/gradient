@@ -4,7 +4,11 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-use crate::{AttributeBuildLearningId, MAttributePathResult, PathChangeRule};
+use crate::wildcard::Wildcard;
+use crate::{
+    AttributeBuildLearningId, ConfiguredPathRule, MAttributePathResult, PathChangeRule,
+    SkipPathRules,
+};
 use chrono::NaiveDateTime;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -12,6 +16,8 @@ const REQUIRED_SUCCESSFUL_PATH_CHANGE_BUILDS: i32 = 30;
 const MAX_REQUIRED_SUCCESSFUL_BUILDS: i32 = 240;
 const MAX_PATHS_WITH_FAILURE_COUNTS: usize = 20;
 pub const MAX_PATH_ROWS_PER_ATTRIBUTE: usize = 10_000;
+const MAX_PATH_RULES_PER_TASK: usize = 100;
+const MAX_RULE_PATH_LENGTH: usize = 1024;
 const ALWAYS_BUILD_FILES: [&str; 2] = ["flake.nix", "flake.lock"];
 
 pub fn successful_builds_before_skip(path: &str, path_build_break_count: i32) -> Option<i32> {
@@ -28,10 +34,68 @@ pub fn successful_builds_before_skip(path: &str, path_build_break_count: i32) ->
     Some(builds)
 }
 
+pub fn validate_rule_path(path: &str) -> Option<&str> {
+    let path = path.trim().trim_end_matches('/');
+    let is_relative_path = path.len() <= MAX_RULE_PATH_LENGTH
+        && !path.contains('\0')
+        && path
+            .split('/')
+            .all(|segment| !matches!(segment, "" | "." | ".."));
+    is_relative_path.then_some(path)
+}
+
+pub fn validate_path_rules(rules: &[ConfiguredPathRule]) -> Result<SkipPathRules, String> {
+    if rules.len() > MAX_PATH_RULES_PER_TASK {
+        return Err(format!(
+            "A task can have at most {MAX_PATH_RULES_PER_TASK} entries in `skip_path_rules`."
+        ));
+    }
+    rules
+        .iter()
+        .zip(1..)
+        .map(|(rule, position)| {
+            let attributes = Wildcard::parse_optional_patterns(&rule.attributes)
+                .map_err(|error| format!("`skip_path_rules` entry {position}: {error}"))?;
+            if !attributes.is_empty() && attributes.iter().all(|pattern| pattern.starts_with('!')) {
+                return Err(format!(
+                    "`skip_path_rules` entry {position}: The attributes need at least one pattern without `!`."
+                ));
+            }
+            let path = validate_rule_path(&rule.path).ok_or_else(|| {
+                format!(
+                    "`skip_path_rules` entry {position}: The path `{}` needs to be a relative path inside the repository, for example `nixos/modules`.",
+                    rule.path
+                )
+            })?;
+            if path.contains('*') {
+                return Err(format!(
+                    "`skip_path_rules` entry {position}: The path `{path}` can't contain `*`. Rules for a folder already cover everything under that folder."
+                ));
+            }
+            Ok(ConfiguredPathRule {
+                attributes,
+                path: path.to_owned(),
+                rule: rule.rule,
+            })
+        })
+        .collect::<Result<_, _>>()
+        .map(SkipPathRules)
+}
+
+pub fn applies_to_attribute(rule: &ConfiguredPathRule, attribute: &str) -> bool {
+    rule.attributes.is_empty()
+        || rule
+            .attributes
+            .join(",")
+            .parse::<Wildcard>()
+            .is_ok_and(|wildcard| wildcard.matches(attribute))
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct AttributePathResults {
     attribute_build_learning: AttributeBuildLearningId,
     rows: BTreeMap<String, MAttributePathResult>,
+    task_rules: BTreeMap<String, PathChangeRule>,
 }
 
 impl AttributePathResults {
@@ -45,6 +109,7 @@ impl AttributePathResults {
                 .into_iter()
                 .map(|row| (row.path.clone(), row))
                 .collect(),
+            task_rules: BTreeMap::new(),
         }
     }
 
@@ -52,13 +117,28 @@ impl AttributePathResults {
         self.rows.values()
     }
 
-    pub fn keep_person_set_rules(&self) -> Self {
-        Self::new(
-            self.attribute_build_learning,
-            self.rows()
-                .filter(|row| row.rule != PathChangeRule::DecideFromLearnedResults)
-                .cloned(),
-        )
+    pub fn reset_learned_counts(&self) -> Self {
+        let mut reset = self.clone();
+        for row in reset.rows.values_mut() {
+            row.successful_changes_since_failure = 0;
+        }
+        reset
+    }
+
+    pub fn apply_config_rules_to_attribute(
+        mut self,
+        attribute: &str,
+        rules: &[ConfiguredPathRule],
+    ) -> Self {
+        for rule in rules
+            .iter()
+            .filter(|rule| applies_to_attribute(rule, attribute))
+        {
+            let new_row = self.new_row(&rule.path);
+            self.rows.entry(rule.path.clone()).or_insert(new_row).rule = rule.rule;
+            self.task_rules.insert(rule.path.clone(), rule.rule);
+        }
+        self
     }
 
     pub fn row_count_path_for_file<'a>(&self, file: &'a str) -> &'a str {
@@ -171,7 +251,7 @@ impl AttributePathResults {
     }
 
     pub fn changed_file_allows_skip(&self, file: &str) -> bool {
-        match self.find_deepest_rule(file) {
+        match self.effective_rule_for_file(file) {
             PathChangeRule::IgnorePathChanges => true,
             PathChangeRule::AlwaysBuildAttributeOnPathChange => false,
             PathChangeRule::DecideFromLearnedResults => self
@@ -184,13 +264,23 @@ impl AttributePathResults {
         }
     }
 
-    fn find_deepest_rule(&self, file: &str) -> PathChangeRule {
-        std::iter::once(file)
-            .chain(ancestor_dirs(file).collect::<Vec<_>>().into_iter().rev())
-            .filter_map(|path| self.rows.get(path))
-            .map(|row| row.rule)
-            .find(|rule| *rule != PathChangeRule::DecideFromLearnedResults)
-            .unwrap_or_default()
+    fn effective_rule_for_file(&self, file: &str) -> PathChangeRule {
+        let mut shared_rule = PathChangeRule::DecideFromLearnedResults;
+        for path in
+            std::iter::once(file).chain(file.rmatch_indices('/').map(|(end, _)| &file[..end]))
+        {
+            if let Some(task_rule) = self.task_rules.get(path) {
+                return match (shared_rule, *task_rule) {
+                    (PathChangeRule::DecideFromLearnedResults, task_rule) => task_rule,
+                    (_, PathChangeRule::AlwaysBuildAttributeOnPathChange) => *task_rule,
+                    (deeper_shared_rule, _) => deeper_shared_rule,
+                };
+            }
+            if shared_rule == PathChangeRule::DecideFromLearnedResults {
+                shared_rule = self.rows.get(path).map(|row| row.rule).unwrap_or_default();
+            }
+        }
+        shared_rule
     }
 
     fn group_files_by_count_path<'a>(
@@ -354,11 +444,147 @@ mod tests {
                 PathChangeRule::AlwaysBuildAttributeOnPathChange,
             ),
         ])
-        .keep_person_set_rules();
+        .reset_learned_counts();
         assert!(may_skip(&results, &["frontend/a.ts"]));
         assert!(!may_skip(&results, &["docs/a.md"]));
         assert!(!may_skip(&results, &["frontend/a.ts", "docs/a.md"]));
         assert!(!may_skip(&results, &["frontend/src/a.ts"]));
+    }
+
+    fn from_config(attributes: &[&str], path: &str, rule: PathChangeRule) -> ConfiguredPathRule {
+        ConfiguredPathRule {
+            attributes: files(attributes),
+            path: path.into(),
+            rule,
+        }
+    }
+
+    #[test]
+    fn a_rule_from_the_config_file_replaces_the_stored_rule_of_matching_attributes() {
+        let stored = results(vec![
+            MAttributePathResult {
+                rule: PathChangeRule::AlwaysBuildAttributeOnPathChange,
+                ..row("docs", 7, 1)
+            },
+            with_rule("docs/api", PathChangeRule::AlwaysBuildAttributeOnPathChange),
+        ]);
+        let rules = [
+            from_config(&[], "docs", PathChangeRule::IgnorePathChanges),
+            from_config(
+                &["checks.*", "!checks.vm"],
+                "frontend",
+                PathChangeRule::IgnorePathChanges,
+            ),
+        ];
+
+        let vm = stored
+            .clone()
+            .apply_config_rules_to_attribute("checks.vm", &rules);
+        assert!(may_skip(&vm, &["docs/a.md"]));
+        assert!(!may_skip(&vm, &["docs/api/a.md"]));
+        assert!(!may_skip(&vm, &["frontend/a.ts"]));
+        let docs = vm.rows().find(|row| row.path == "docs").unwrap();
+        assert_eq!(docs.successful_changes_since_failure, 7);
+
+        let clippy = stored.apply_config_rules_to_attribute("checks.clippy", &rules);
+        assert!(may_skip(&clippy, &["docs/a.md", "frontend/a.ts"]));
+        assert!(may_skip(&clippy.reset_learned_counts(), &["frontend/a.ts"]));
+    }
+
+    #[test]
+    fn the_last_matching_rule_for_a_path_counts() {
+        let rules = [
+            from_config(&[], "docs", PathChangeRule::IgnorePathChanges),
+            from_config(
+                &["checks.vm"],
+                "docs",
+                PathChangeRule::AlwaysBuildAttributeOnPathChange,
+            ),
+        ];
+        let empty = results(vec![]);
+        let applied = |attribute| {
+            empty
+                .clone()
+                .apply_config_rules_to_attribute(attribute, &rules)
+        };
+        assert!(!may_skip(&applied("checks.vm"), &["docs/a.md"]));
+        assert!(may_skip(&applied("checks.clippy"), &["docs/a.md"]));
+    }
+
+    #[test]
+    fn a_deeper_learned_rule_of_the_task_cancels_ignore_rules_above() {
+        let stored = results(vec![
+            row("nixos", 500, 0),
+            with_rule("web", PathChangeRule::IgnorePathChanges),
+        ]);
+        let rules = [
+            from_config(&[], "nixos", PathChangeRule::IgnorePathChanges),
+            from_config(
+                &[],
+                "nixos/modules",
+                PathChangeRule::DecideFromLearnedResults,
+            ),
+            from_config(&[], "web/src", PathChangeRule::DecideFromLearnedResults),
+        ];
+        let applied = stored.apply_config_rules_to_attribute("checks.vm", &rules);
+        assert!(may_skip(&applied, &["nixos/modules/a.nix"]));
+        assert!(!may_skip(&applied, &["web/src/a.ts"]));
+
+        let without_learning = applied.reset_learned_counts();
+        assert!(may_skip(&without_learning, &["nixos/a.nix", "web/a.ts"]));
+        assert!(!may_skip(&without_learning, &["nixos/modules/a.nix"]));
+        assert!(!may_skip(&without_learning, &["web/src/a.ts"]));
+    }
+
+    #[test]
+    fn an_always_build_rule_of_the_task_wins_over_shared_ignore_rules_below() {
+        let stored = results(vec![with_rule(
+            "nixos/modules",
+            PathChangeRule::IgnorePathChanges,
+        )]);
+        let rules = [
+            from_config(
+                &[],
+                "nixos",
+                PathChangeRule::AlwaysBuildAttributeOnPathChange,
+            ),
+            from_config(&[], "nixos/doc", PathChangeRule::IgnorePathChanges),
+        ];
+        let applied = stored.apply_config_rules_to_attribute("checks.vm", &rules);
+        assert!(!may_skip(&applied, &["nixos/modules/a.nix"]));
+        assert!(may_skip(&applied, &["nixos/doc/a.md"]));
+    }
+
+    #[test]
+    fn path_rules_need_a_relative_path_without_wildcards_and_valid_patterns() {
+        let ignore = PathChangeRule::IgnorePathChanges;
+        assert_eq!(
+            validate_path_rules(&[from_config(&["checks.*"], "nixos/modules/", ignore)])
+                .unwrap()
+                .0,
+            [from_config(&["checks.*"], "nixos/modules", ignore)]
+        );
+        for invalid in [
+            from_config(&[], "../docs", ignore),
+            from_config(&["#"], "docs", ignore),
+            from_config(&["!checks.vm"], "docs", ignore),
+            from_config(&[], "nixos/modules/**", ignore),
+        ] {
+            let valid = from_config(&[], "web", ignore);
+            let error = validate_path_rules(&[valid, invalid.clone()]).unwrap_err();
+            assert!(error.contains('2'), "{invalid:?}: {error}");
+        }
+        let many = vec![from_config(&[], "docs", ignore); MAX_PATH_RULES_PER_TASK + 1];
+        assert!(validate_path_rules(&many).is_err());
+    }
+
+    #[test]
+    fn rule_paths_are_relative_and_lose_their_trailing_slash() {
+        assert_eq!(validate_rule_path("nixos/modules/"), Some("nixos/modules"));
+        assert_eq!(validate_rule_path("flake.lock"), Some("flake.lock"));
+        for path in ["", "/", "/etc", "../a", "a/./b", "a//b"] {
+            assert_eq!(validate_rule_path(path), None, "{path}");
+        }
     }
 
     #[test]

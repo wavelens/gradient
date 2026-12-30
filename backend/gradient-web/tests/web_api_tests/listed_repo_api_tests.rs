@@ -366,7 +366,8 @@ async fn a_sync_updates_deactivates_and_reactivates_tasks_and_keeps_settings_mad
         .await;
 
     let commit = s.commit_gradient_toml(
-        "[tasks.main]\nwildcard = [\"checks.x86_64-linux.*\"]\nauto_learn_skip_rules = false\n",
+        "[tasks.main]\nwildcard = [\"checks.x86_64-linux.*\"]\nauto_learn_skip_rules = false\n\
+         [[tasks.main.skip_path_rules]]\npath = \"docs\"\nrule = \"ignore_path_changes\"\n",
     );
     let shorter = s.start_manual_sync().await;
     let main = s.load_task_by_name("web-main").await.unwrap();
@@ -388,6 +389,7 @@ async fn a_sync_updates_deactivates_and_reactivates_tasks_and_keeps_settings_mad
     assert_eq!(main.wildcard, "checks.x86_64-linux.*");
     assert!(original.auto_learn_skip_rules);
     assert!(!main.auto_learn_skip_rules);
+    assert_eq!(main.skip_path_rules.0[0].path, "docs");
     assert!(main.exec_enabled);
     assert_eq!(main.keep_evaluations, 7);
     assert!(!removed.active);
@@ -892,6 +894,11 @@ async fn settings_from_the_file_are_locked_and_other_settings_stay_editable() {
             Method::PATCH,
             String::new(),
             json!({ "auto_learn_skip_rules": false }),
+        ),
+        (
+            Method::PATCH,
+            String::new(),
+            json!({ "skip_path_rules": [{ "path": "docs", "rule": "ignore_path_changes" }] }),
         ),
         (
             Method::PATCH,

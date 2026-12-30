@@ -168,6 +168,7 @@ pub fn build_task_response_from_task_row_latest_evaluation_recent_evaluation_bar
         extra_allowed_uri_prefixes: task.extra_allowed_uri_prefixes,
         may_skip_attributes: task.may_skip_attributes,
         auto_learn_skip_rules: task.auto_learn_skip_rules,
+        skip_path_rules: task.skip_path_rules.0,
         repository_fetch,
         branches,
         next_polling_trigger_check_at,

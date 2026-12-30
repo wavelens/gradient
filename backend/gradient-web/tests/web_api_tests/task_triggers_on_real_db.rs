@@ -533,6 +533,12 @@ async fn duplicating_a_task_copies_settings_triggers_and_actions_onto_the_new_br
     let source = task::Model {
         exec_enabled: true,
         wait_for_workers: true,
+        managed: true,
+        skip_path_rules: task::SkipPathRules(vec![task::ConfiguredPathRule {
+            attributes: vec![],
+            path: "nixos/modules".into(),
+            rule: task::PathChangeRule::AlwaysBuildAttributeOnPathChange,
+        }]),
         ..rows::task()
     };
     gradient_db::rows::insert::<task::Entity, _>(&conn, source.clone())
@@ -619,6 +625,7 @@ async fn duplicating_a_task_copies_settings_triggers_and_actions_onto_the_new_br
     assert_eq!(copy.name, "test-task-release");
     assert!(copy.exec_enabled && copy.wait_for_workers);
     assert_eq!(copy.repository, source.repository);
+    assert_eq!(copy.skip_path_rules.0[0].path, "nixos/modules");
 
     let triggers: Vec<_> =
         s.db.rows::<task_trigger::Entity>()

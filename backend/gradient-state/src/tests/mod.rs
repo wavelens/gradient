@@ -262,6 +262,21 @@ fn state_validation_accepts_an_empty_list_but_no_invalid_pattern_of_skippable_at
 }
 
 #[test]
+fn state_validation_rejects_a_path_rule_outside_the_repository() {
+    for (path, is_valid) in [("docs", true), ("../docs", false)] {
+        let mut cfg = reporter_cfg("github", "{}");
+        cfg.tasks.get_mut("web").unwrap().skip_path_rules = serde_json::from_value(
+            serde_json::json!([{ "path": path, "rule": "ignore_path_changes" }]),
+        )
+        .unwrap();
+        let is_rejected = errors_of(&cfg)
+            .iter()
+            .any(|(field, _)| field == "tasks.web.skip_path_rules");
+        assert_eq!(is_rejected, !is_valid);
+    }
+}
+
+#[test]
 fn state_validation_rejects_an_empty_or_invalid_wildcard_pattern() {
     for wildcard in [
         vec![],

@@ -13560,6 +13560,8 @@ paths:
         Use `decide_from_learned_results` to delete the manual rule.
 
         Rules for deeper paths take precedence. The rules apply to every task in projects that use the same repository.
+
+        The task's own rules in `skip_path_rules` replace those rules for the same path. Requests for such a path return a conflict.
       operationId: setTaskAttributeRule
       parameters:
       - name: project
@@ -21612,6 +21614,21 @@ components:
       - all
       - skip
       - auto
+    ConfiguredPathRule:
+      type: object
+      required:
+      - path
+      - rule
+      properties:
+        attributes:
+          type: array
+          items:
+            type: string
+        path:
+          type: string
+        rule:
+          $ref: '#/components/schemas/PathChangeRule'
+      additionalProperties: false
     ConnectedLoginProvider:
       type: object
       required:
@@ -26941,6 +26958,12 @@ components:
           type:
           - boolean
           - 'null'
+        skip_path_rules:
+          type:
+          - array
+          - 'null'
+          items:
+            $ref: '#/components/schemas/ConfiguredPathRule'
         kind:
           oneOf:
           - $ref: '#/components/schemas/TaskKind'
@@ -27096,6 +27119,7 @@ components:
       required:
       - path
       - rule
+      - from_task
       - count_children_separately
       - successful_changes_since_failure
       - skip_build_now
@@ -27105,6 +27129,9 @@ components:
           type: string
         rule:
           $ref: '#/components/schemas/PathChangeRule'
+        from_task:
+          type: boolean
+          description: Whether the rule is from `skip_path_rules` of the task. This endpoint can't change such rules.
         count_children_separately:
           type: boolean
         successful_changes_since_failure:
@@ -29716,6 +29743,7 @@ components:
       - extra_allowed_uri_prefixes
       - may_skip_attributes
       - auto_learn_skip_rules
+      - skip_path_rules
       - branches
       - can_edit
       - can_trigger
@@ -29795,6 +29823,10 @@ components:
             type: string
         auto_learn_skip_rules:
           type: boolean
+        skip_path_rules:
+          type: array
+          items:
+            $ref: '#/components/schemas/ConfiguredPathRule'
         repository_fetch:
           oneOf:
           - $ref: '#/components/schemas/RepositoryFetchStatus'

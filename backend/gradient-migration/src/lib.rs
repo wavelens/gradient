@@ -115,6 +115,7 @@ mod m20270410_000000_chunked_uploads_add_chunk_offsets_and_delete_uploads;
 mod m20270411_000000_create_proxy_added_workers;
 mod m20270412_000000_create_project_git_repository;
 mod m20270413_000000_create_attribute_build_learning;
+mod m20270414_000000_add_skip_path_rules_to_task;
 pub mod sql_on_one_connection;
 
 pub struct UpgradeFloor {
@@ -324,6 +325,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20270411_000000_create_proxy_added_workers::Migration),
             Box::new(m20270412_000000_create_project_git_repository::Migration),
             Box::new(m20270413_000000_create_attribute_build_learning::Migration),
+            Box::new(m20270414_000000_add_skip_path_rules_to_task::Migration),
         ]
     }
 }

@@ -50,6 +50,7 @@ function taskFor(c: AccessCase) {
     extra_allowed_uri_prefixes: [],
     may_skip_attributes: [],
     auto_learn_skip_rules: true,
+    skip_path_rules: [],
     managed: c.managed,
     can_edit: c.canEdit,
     can_trigger: c.canTrigger ?? c.canEdit,

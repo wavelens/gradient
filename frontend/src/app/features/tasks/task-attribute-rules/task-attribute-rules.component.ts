@@ -14,7 +14,7 @@ import { CanComponentDeactivate } from '@core/guards/unsaved-changes.guard';
 import { TasksService } from '@core/services/tasks.service';
 import { apiErrorMessage } from '@core/services/api.service';
 import { injectTaskAccessData, injectTaskAccessTo } from '@core/resolvers/inject-access';
-import { AttributeRulesResponse, PathChangeRule, PathRule } from '@core/models';
+import { AttributeRulesResponse, ConfiguredPathRule, PathChangeRule, PathRule } from '@core/models';
 import {
   BadgeComponent,
   ButtonComponent,
@@ -42,6 +42,7 @@ import {
   disableFileTaskEditing,
   requestIfProjectMember,
 } from '@shared/access';
+import { ConfirmService } from '@shared/confirm';
 import { unsavedChanges } from '@shared/forms';
 import { LabelHelpComponent } from '@shared/ui';
 import { RelativeTimePipe, plural } from '@shared/text';
@@ -89,6 +90,7 @@ export class TaskAttributeRulesComponent implements OnInit, CanComponentDeactiva
   private tasksService = inject(TasksService);
   private crumbs = inject(BreadcrumbsService);
   private notify = inject(NotifyService);
+  private confirm = inject(ConfirmService);
   private accessService = inject(AccessService);
   private taskAccessData = injectTaskAccessData();
   private taskEditAccess = injectTaskAccessTo('editTask');
@@ -112,6 +114,8 @@ export class TaskAttributeRulesComponent implements OnInit, CanComponentDeactiva
   loadError = signal<unknown>(null);
   saving = signal(false);
   attributes = signal<AttributeRulesResponse[]>([]);
+  pathRules = signal<ConfiguredPathRule[]>([]);
+  isPathRuleEditable = computed(() => this.accessService.isWritable(this.skipAttributesAccess()));
   hasSeveralBranches = computed(() => new Set(this.attributes().map((attribute) => attribute.branch)).size > 1);
   openPathTableAttributeIds = signal<ReadonlySet<string>>(new Set());
   private shownPathCounts = signal<ReadonlyMap<string, number>>(new Map());
@@ -163,6 +167,7 @@ export class TaskAttributeRulesComponent implements OnInit, CanComponentDeactiva
       next: ({ task, attributes }) => {
         this.skipForm = { patterns: task.may_skip_attributes.join(','), autoLearnSkipRules: task.auto_learn_skip_rules };
         this.unsaved.mark();
+        this.pathRules.set(task.skip_path_rules);
         this.attributes.set(attributes);
         this.loading.set(false);
       },
@@ -194,6 +199,43 @@ export class TaskAttributeRulesComponent implements OnInit, CanComponentDeactiva
           this.savingSkipAttributes.set(false);
           this.notify.failure('Failed to save settings.', error);
         },
+      });
+  }
+
+  savePathRules(changed: ConfiguredPathRule, rule: PathChangeRule): void {
+    if (this.saving() || changed.rule === rule) return;
+    const rules = this.pathRules().map((current) => (current === changed ? { ...current, rule } : current));
+    this.saving.set(true);
+    this.tasksService.updateTask(this.projectName, this.taskName, { skip_path_rules: rules }).subscribe({
+      next: () => {
+        this.saving.set(false);
+        this.pathRules.set(rules);
+        this.notify.success('Rule saved');
+        this.loadAttributes();
+      },
+      error: (error: unknown) => {
+        this.saving.set(false);
+        this.pathRules.set(this.pathRules().map((current) => ({ ...current })));
+        this.notify.failure('Failed to save the rule.', error);
+      },
+    });
+  }
+
+  deletePathRule(deleted: ConfiguredPathRule): void {
+    const rules = this.pathRules().filter((current) => current !== deleted);
+    this.confirm
+      .confirm({
+        title: 'Delete Path Rule',
+        target: deleted.path,
+        consequence: 'The shared rules and learned results then decide about changes under this path.',
+        confirmLabel: 'Delete',
+        failure: 'Failed to delete the rule.',
+        action: () => this.tasksService.updateTask(this.projectName, this.taskName, { skip_path_rules: rules }),
+      })
+      .subscribe(() => {
+        this.pathRules.set(rules);
+        this.notify.success('Rule deleted');
+        this.loadAttributes();
       });
   }
 
