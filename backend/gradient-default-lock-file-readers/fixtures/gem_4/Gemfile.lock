@@ -1,0 +1,48 @@
+GEM
+  remote: https://rubygems.org/
+  specs:
+    rubydex (0.4.4)
+    rubydex (0.4.4-aarch64-linux)
+    rubydex (0.4.4-arm64-darwin)
+    rubydex (0.4.4-x86_64-darwin)
+    rubydex (0.4.4-x86_64-linux)
+
+PLATFORMS
+  aarch64-linux
+  aarch64-linux-gnu
+  aarch64-linux-musl
+  arm-linux-gnu
+  arm-linux-musl
+  arm64-darwin
+  ruby
+  x86-linux-gnu
+  x86-linux-musl
+  x86_64-darwin
+  x86_64-linux
+  x86_64-linux-gnu
+  x86_64-linux-musl
+
+DEPENDENCIES
+  rubydex
+
+CONTENT ADDRESSES
+  rubydex (0.4.4-aarch64-linux) 987027c9 abi=4.0 sha256=987027c90ff8bd01019c97d9fc10ca3889e026cfb1c145a4fd885b28c1ed59a6
+  rubydex (0.4.4-arm64-darwin) eb12dc89 abi=4.0 sha256=eb12dc898630f83377141714a81f95e999d5d882f2e7563804eca6c5d78b9ee9
+  rubydex (0.4.4-x86_64-darwin) 96d183cf abi=4.0 sha256=96d183cf0b03dae8de6471bb0ce510daa9fa9ad9b373c0c1fe9ed61342a9044d
+  rubydex (0.4.4-x86_64-linux) 2628331c abi=4.0 sha256=2628331c928743cb8d29e597aa33c16018dfd4bad861254e4fd7c9d1b048ca6e
+
+CHECKSUMS
+  rubydex (0.4.4) sha256=f506bcc9f4ef4c55ac1312392410f95392ce919a4c0b0c36a18f243969bdd2ba
+  rubydex (0.4.4-aarch64-linux) sha256=3638b08b7d683f264eb3215e86974c0f2458c7d63e4aab0c772d625e9e0392ea
+  rubydex (0.4.4-arm64-darwin) sha256=e593b7a2b820e3d91ba3d6b7371916efe7c742b75d44f6eaa39cd04546211c09
+  rubydex (0.4.4-x86_64-darwin) sha256=596c0820bc12c475321550dbb3320d8fe7f08f2f068565884ba3a02ca39acb50
+  rubydex (0.4.4-x86_64-linux) sha256=6c9144ac21ec4455850bc3b087f0bdce350af9358429675610c9d61fb8bfccfd
+
+RUBY ABIS
+  4.0
+
+RUBY VERSION
+  ruby 4.0.10
+
+BUNDLED WITH
+  4.1.0

@@ -4,6 +4,7 @@
 # Pins the toolchain for rustup / non-nix contributors. The nix devShell
 # (flake.lock) remains the source of truth; keep this channel in sync with it.
 [toolchain]
-channel    = "1.95.0"
+channel    = "1.99.1"
 components = ["rustfmt", "clippy"]
+targets    = ["wasm32-unknown-unknown"]
 profile    = "minimal"
