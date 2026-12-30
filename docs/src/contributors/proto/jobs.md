@@ -112,10 +112,11 @@ sequenceDiagram
 - The server can store each batch in the graph and move each startable build to `Queued` right away.
 - Consecutive `EvalResult` batches of a job, already waiting in the session queue, reach the graph writer together. Limits of the merge: 5000 derivations, and no other event in between.
 - The server can check waiting `EvalResult` batches ahead of their turn, at most 4 at a time. The check can compare each `.drv` text with the hash in the store path. Rows stay unchanged. The batch transaction can store the texts later. Batches with separately uploaded `.drv` files keep the check in message order.
-- Workers can have at most 128 unsaved `EvalResult` updates per job (since 80) and at most 256 MiB of them per server. The server can answer each update with `EvalResultAcknowledged` and its `result_number` after the save. Evaluation queries and uploads continue while the graph writer is busy.
-- Workers hold each `EvalResult` until its acknowledgement. They resend the remaining ones after a [reconnect](connection.md#server-restart), before `JobCompleted`. A second save of the same batch changes nothing.
-- A result can lead to a failed evaluation when the server can't save it. The acknowledgement follows after that. The server can close the session without an acknowledgement when it can't store that failure either.
-- A result of a job that the session does not hold leads to `AbortJob` instead.
+- Workers can have at most 128 unsaved `EvalResult` updates per job (since 80) and at most 256 MiB of them per server. The server can answer each update with `JobUpdateAcknowledged` and its `update_number` after the save. Evaluation queries and uploads continue while the graph writer is busy.
+- Workers number each job update that can change the result of an evaluation (since 80). Workers keep these updates until `JobUpdateAcknowledged`. Workers resend the rest in their original order after a [reconnect](connection.md#server-restart) and before `JobCompleted`. A second save of the same update changes nothing.
+- The kept updates are `Fetching`, `FetchResult`, `EvaluatingFlake`, `EvaluatingDerivations`, `InputSources`, `InputUpdateResult`, `InputUpdateExpansion` and `EvalResult`. A connection drop or a server crash can lose job messages outside this list, except the final report. Examples are `EvalMessage`, `EvalStats`, `EvalProgress` and build updates.
+- Evaluations fail with a reason when the server can't save one of the kept updates. The server can retry updates other than `EvalResult` once after 2 seconds. Acknowledgements arrive after the failure. The server can close the session without an acknowledgement when it can't store that failure either.
+- A kept update of a job that the session does not hold leads to `AbortJob` instead.
 - Evaluations in `EvaluatingFlake` or `EvaluatingDerivation` turn `Building` on `JobCompleted`.
 - `EvalResult` errors (no derivation matched, a failed listing) become error messages. Error messages fail the evaluation at the end.
 
