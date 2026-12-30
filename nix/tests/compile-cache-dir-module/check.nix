@@ -47,7 +47,7 @@ let
     && lib.elem folder (writablePaths config)
     && (tmpfilesRules config).${folder}.d.mode == "0711"
     && (tmpfilesRules config).${folder}.d.user == "gradient-worker"
-    && (tmpfilesRules config)."${folder}/leftover".e.age == "0"
+    && (tmpfilesRules config)."${folder}/leftover".e.age == "mM:0"
     && lib.hasSuffix "--clean --prefix=${folder}/leftover" config.systemd.services.${removalUnit}.serviceConfig.ExecStart
     && !(config.systemd.services.${removalUnit}.serviceConfig ? User)
     && config.systemd.timers.${removalUnit}.timerConfig.OnCalendar == "hourly"

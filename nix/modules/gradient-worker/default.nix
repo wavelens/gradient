@@ -59,7 +59,9 @@ in {
           group = "gradient-worker";
           mode = "0711";
         };
-        ${leftoverFilesFolder}.e.age = "0";
+        # Cargo hard-links its output files. A removed link changes the ctime of the others,
+        # and with ctime systemd would keep them until the next run.
+        ${leftoverFilesFolder}.e.age = "mM:0";
       };
 
       timers.gradient-worker-remove-leftover-files = lib.mkIf compileCacheEnabled {
