@@ -1125,7 +1125,6 @@ mod tests {
                 assignment_id: "dispatch-1".into(),
                 spans: vec![],
                 elapsed_ms: 1,
-                sent_result_count: None,
             },
         )
         .await;
@@ -1150,7 +1149,6 @@ mod tests {
             assignment_id: assignment_id.into(),
             spans: vec![],
             elapsed_ms: 1,
-            sent_result_count: None,
         }
     }
 

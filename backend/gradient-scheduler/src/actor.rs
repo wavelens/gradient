@@ -500,17 +500,6 @@ pub enum SchedulerMsg {
         assignments: Vec<(String, DispatchedJobId)>,
         reply: RpcReplyPort<Vec<bool>>,
     },
-    CountEvalResult {
-        worker: String,
-        job_id: String,
-        assignment_id: DispatchedJobId,
-        reply: RpcReplyPort<bool>,
-    },
-    ReceivedFewerResultsThanSent {
-        job_id: String,
-        sent: u32,
-        reply: RpcReplyPort<bool>,
-    },
     PendingJob {
         job_id: String,
         reply: RpcReplyPort<Option<PendingJob>>,
@@ -764,8 +753,6 @@ impl SchedulerMsg {
             Self::ActiveExecAttempt { .. } => "ActiveExecAttempt",
             Self::OwnsDispatch { .. } => "OwnsDispatch",
             Self::CanSendAssignments { .. } => "CanSendAssignments",
-            Self::CountEvalResult { .. } => "CountEvalResult",
-            Self::ReceivedFewerResultsThanSent { .. } => "ReceivedFewerResultsThanSent",
             Self::PendingJob { .. } => "PendingJob",
             Self::Untracked { .. } => "Untracked",
             Self::BuildsWithPendingInput { .. } => "BuildsWithPendingInput",
@@ -3436,24 +3423,6 @@ impl CoreActor {
                     .map(|(job_id, id)| core.tracker.can_send_assignment(&worker, job_id, *id))
                     .collect();
                 let _ = reply.send(can_send);
-            }
-            SchedulerMsg::CountEvalResult {
-                worker,
-                job_id,
-                assignment_id,
-                reply,
-            } => {
-                let owned = core
-                    .tracker
-                    .count_eval_result(&worker, &job_id, assignment_id);
-                let _ = reply.send(owned);
-            }
-            SchedulerMsg::ReceivedFewerResultsThanSent {
-                job_id,
-                sent,
-                reply,
-            } => {
-                let _ = reply.send(core.tracker.received_fewer_results_than_sent(&job_id, sent));
             }
             SchedulerMsg::PendingJob { job_id, reply } => {
                 let _ = reply.send(core.tracker.pending_job(&job_id).cloned());

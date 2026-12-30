@@ -27,8 +27,8 @@ use gradient_scheduler::jobs::{Assignment, PendingJob, Reattached};
 use gradient_scheduler::reclaim::JobWaitingForNodes;
 use gradient_scheduler::{ReportedTimeline, Scheduler};
 use gradient_wire::messages::{
-    BuildFailureKind, CACHE_QUERY_BUDGET, ClientMessage, ClusterMembership,
-    EVAL_RESULT_ACKNOWLEDGED_SINCE, JobUpdateKind, RunningAssignment, ServerMessage,
+    CACHE_QUERY_BUDGET, ClientMessage, ClusterMembership, EVAL_RESULT_ACKNOWLEDGED_SINCE,
+    JobUpdateKind, RunningAssignment, ServerMessage,
 };
 use gradient_wire::types::{
     BuildProgressPhase as WireBuildProgressPhase, EvalProgress as WireEvalProgress,
@@ -693,17 +693,12 @@ impl<'a> InboundContext<'a> {
                 assignment_id,
                 update,
             } => {
-                let dispatch = match self.owned(&job_id, &assignment_id).await {
-                    Ok(Some(dispatch)) => dispatch,
+                match self.owned(&job_id, &assignment_id).await {
+                    Ok(Some(_)) => {}
                     Ok(None) => return true,
                     Err(_) => return false,
-                };
-                trace!(peer_id = %self.peer_id, %job_id, update = update.variant_name(), "JobUpdate");
-                if matches!(update, JobUpdateKind::EvalResult { .. }) {
-                    self.scheduler
-                        .count_eval_result(self.peer_id, &job_id, dispatch)
-                        .await;
                 }
+                trace!(peer_id = %self.peer_id, %job_id, update = update.variant_name(), "JobUpdate");
                 self.on_job_update(job_id, update, message_size, eval_result_ack)
                     .await;
                 true
@@ -745,7 +740,6 @@ impl<'a> InboundContext<'a> {
                 assignment_id,
                 spans,
                 elapsed_ms,
-                sent_result_count,
             } => {
                 let report = ReportedTimeline::received(spans, elapsed_ms);
                 self.forget_uploads(&job_id, uploads).await;
@@ -755,41 +749,14 @@ impl<'a> InboundContext<'a> {
                     Ok(None) => return true,
                     Err(_) => return false,
                 };
-                let results_lost = match sent_result_count {
-                    Some(sent) => {
-                        self.scheduler
-                            .received_fewer_results_than_sent(&job_id, sent)
-                            .await
-                    }
-                    None => false,
-                };
                 self.scheduler
-                    .release_worker_slot(self.peer_id, &job_id, assignment_id, !results_lost)
+                    .release_worker_slot(self.peer_id, &job_id, assignment_id, true)
                     .await;
                 self.active.remove(&job_id);
-                let event = if results_lost {
-                    warn!(peer_id = %self.peer_id, %job_id, "evaluation results lost on the connection");
-                    self.scheduler
-                        .record_results_lost_on_connection(self.peer_id, &job_id);
-                    JobEvent::Failed {
-                        job_id,
-                        assignment_id,
-                        failure: Failure {
-                            error:
-                                "The connection to the worker lost some of the evaluation results."
-                                    .to_owned(),
-                            kind: BuildFailureKind::Transient,
-                            missing_paths: Vec::new(),
-                        },
-                        metrics: None,
-                        report,
-                    }
-                } else {
-                    JobEvent::Completed {
-                        job_id,
-                        assignment_id,
-                        report,
-                    }
+                let event = JobEvent::Completed {
+                    job_id,
+                    assignment_id,
+                    report,
                 };
                 self.job_events.push_final_report(event, logs_flushed).await;
                 true
@@ -1306,19 +1273,14 @@ impl<'a> InboundContext<'a> {
         let ClientMessage::JobUpdate {
             job_id,
             assignment_id,
-            update: update @ (JobUpdateKind::EvalResult { .. } | JobUpdateKind::FetchResult { .. }),
+            update: JobUpdateKind::EvalResult { .. } | JobUpdateKind::FetchResult { .. },
         } = msg
         else {
             return;
         };
-        let Ok(Some(dispatch)) = self.owned(job_id, assignment_id).await else {
+        let Ok(Some(_)) = self.owned(job_id, assignment_id).await else {
             return;
         };
-        if matches!(update, JobUpdateKind::EvalResult { .. }) {
-            self.scheduler
-                .count_eval_result(self.peer_id, job_id, dispatch)
-                .await;
-        }
         self.job_events
             .push(JobEvent::ResultRejected {
                 job_id: job_id.clone(),
@@ -2906,7 +2868,6 @@ pub(in crate::handler) mod fixture {
             continuation: None,
             flake_fetch_needs_secrets: false,
             derivation_batch_save_failure_message: None,
-            received_result_count: None,
             allows_project_credentials_and_privileged_actions: true,
         })
     }
@@ -4537,7 +4498,7 @@ mod running_jobs_tests {
 
 #[cfg(test)]
 mod exec_report_tests {
-    use super::fixture::{TestSession, decode, job_assignment, pending_eval, pending_exec};
+    use super::fixture::{TestSession, decode, job_assignment, pending_exec};
     use super::*;
     use crate::handler::job_events::{ApplyJobEvent, JobEvent};
     use gradient_fixtures::mock::empty_db;
@@ -4614,46 +4575,6 @@ mod exec_report_tests {
         );
 
         assignment_id
-    }
-
-    #[derive(Clone)]
-    struct FailureKinds(Arc<gradient_util::sync::Mutex<Vec<BuildFailureKind>>>);
-
-    impl ApplyJobEvent for FailureKinds {
-        async fn apply(&self, event: JobEvent) {
-            if let JobEvent::Failed { failure, .. } = event {
-                self.0.lock().push(failure.kind);
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn split_evaluation_with_lost_result_messages_fails_as_transient() {
-        let state = test_state(empty_db());
-        let (mut session, _sent, _admitted) = TestSession::new(&state).await;
-        let PendingJob::Eval(mut eval) = pending_eval() else {
-            panic!("expected an evaluation job");
-        };
-        eval.received_result_count = Some(0);
-        let pending = PendingJob::Eval(eval);
-        let job_id = pending.job_key();
-        let assignment =
-            run_job_in_session(&session, pending, Some(ClusterAttemptId::now_v7())).await;
-        let kinds = FailureKinds(Default::default());
-        session.job_events = JobEvents::spawn(&state.shutdown, "w1", kinds.clone());
-
-        let (mut ctx, uploads) = session.split();
-        let completed = ClientMessage::JobCompleted {
-            job_id,
-            assignment_id: assignment.to_string(),
-            spans: Vec::new(),
-            elapsed_ms: 1,
-            sent_result_count: Some(1),
-        };
-        assert!(ctx.handle(completed, uploads).await);
-        session.job_events.finish().await;
-
-        assert_eq!(*kinds.0.lock(), vec![BuildFailureKind::Transient]);
     }
 
     #[tokio::test]
@@ -4764,7 +4685,6 @@ mod exec_report_tests {
             assignment_id: node.assignment_id.to_string(),
             spans: Vec::new(),
             elapsed_ms: 1,
-            sent_result_count: None,
         }
     }
 
@@ -5886,7 +5806,6 @@ mod job_limit_tests {
                 assignment_id: assignment_id.clone(),
                 spans: Vec::new(),
                 elapsed_ms: 0,
-                sent_result_count: None,
             })
             .await;
 
@@ -5907,55 +5826,6 @@ mod job_limit_tests {
             .await
             .expect("the claim goes through once the row is gone");
         assert_eq!(job_id, blocked);
-        stop_sessions_actor_wait_for_server_shutdown_and_drop_test_database(setup).await;
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn an_evaluation_with_a_lost_result_message_does_not_complete() {
-        let e1 = EvaluationId::now_v7();
-        let (_secret, mut setup) = session_with_queued_evaluations(&[e1]).await;
-        setup.worker.send(eval_job_limit(1)).await;
-        let (job_id, assignment_id) = assigned(&mut setup.worker, WAIT)
-            .await
-            .expect("the evaluation job goes out");
-        setup
-            .worker
-            .send(ClientMessage::JobUpdate {
-                job_id: job_id.clone(),
-                assignment_id: assignment_id.clone(),
-                update: JobUpdateKind::EvalResult {
-                    derivations: vec![],
-                    warnings: vec![],
-                    errors: vec![],
-                },
-            })
-            .await;
-        setup
-            .worker
-            .send(ClientMessage::JobCompleted {
-                job_id,
-                assignment_id: assignment_id.clone(),
-                spans: Vec::new(),
-                elapsed_ms: 0,
-                sent_result_count: Some(2),
-            })
-            .await;
-
-        let dispatch: DispatchedJobId = assignment_id.parse().unwrap();
-        eventually(&setup.db, async |db| {
-            db.find::<dispatched_job::Entity>(dispatch)
-                .await
-                .is_some_and(|row| row.finished_at.is_some() && row.outcome.is_some())
-        })
-        .await;
-        assert_eq!(
-            setup
-                .db
-                .find::<dispatched_job::Entity>(dispatch)
-                .await
-                .and_then(|row| row.outcome),
-            Some(gradient_entity::dispatched_job::DispatchedJobOutcome::Failed)
-        );
         stop_sessions_actor_wait_for_server_shutdown_and_drop_test_database(setup).await;
     }
 
@@ -5990,7 +5860,6 @@ mod job_limit_tests {
                 assignment_id,
                 spans: Vec::new(),
                 elapsed_ms: 0,
-                sent_result_count: Some(1),
             })
             .await;
 

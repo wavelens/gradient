@@ -764,7 +764,6 @@ impl MessageLoopState {
 
         let completed_kind = job.kind;
         let assignment_id = job.assignment_id.get();
-        let sent_result_count = Some(job.assignment_id.sent_eval_result_count());
         let dropped_spans = job.timeline.dropped();
         let TimelineSnapshot { spans, elapsed_ms } = job.timeline.snapshot();
 
@@ -780,7 +779,6 @@ impl MessageLoopState {
                     assignment_id,
                     spans,
                     elapsed_ms,
-                    sent_result_count,
                 };
                 self.jobs
                     .send_final_report(completed_kind.clone(), completed)

@@ -2006,7 +2006,8 @@ async fn split_evaluation_with_lost_result_messages_is_planned_and_evaluated_aga
         }
         assert_eq!(case.count("SELECT count(*) FROM eval_cost_report").await, 1);
         case.scheduler
-            .record_results_lost_on_connection(worker, &lost);
+            .shards_taken_after_drop
+            .record_dropped_result(worker, &primary);
         let transient = failure(BuildFailureKind::Transient);
         case.fail(worker, &lost, assignment, transient).await;
 
@@ -2045,7 +2046,8 @@ async fn split_evaluation_with_retry_write_rejected_by_database_is_planned_and_e
             case.complete(worker, key, *assignment, Vec::new(), 0).await;
         }
         case.scheduler
-            .record_results_lost_on_connection(worker, &lost);
+            .shards_taken_after_drop
+            .record_dropped_result(worker, &primary);
 
         case.db
             .execute(

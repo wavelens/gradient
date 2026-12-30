@@ -234,7 +234,6 @@ impl Worker {
             assignment_id: claimed.assignment_id.clone(),
             spans: Vec::new(),
             elapsed_ms: 0,
-            sent_result_count: None,
         })
         .await;
     }

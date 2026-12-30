@@ -340,7 +340,6 @@ mod tests {
             assignment_id: "a".into(),
             spans: vec![],
             elapsed_ms: 1,
-            sent_result_count: None,
         }
     }
 

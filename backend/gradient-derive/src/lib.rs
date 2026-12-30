@@ -30,8 +30,20 @@ pub fn derive_proto(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
 }
 
 struct Removed {
+    from: u16,
     until: u16,
     ty: Type,
+}
+
+impl Removed {
+    fn present(&self) -> TokenStream {
+        let Self { from, until, .. } = self;
+        if *from == 0 {
+            quote!(version < #until)
+        } else {
+            quote!((#from..#until).contains(&version))
+        }
+    }
 }
 
 #[derive(Default)]
@@ -78,19 +90,24 @@ fn parse_versions(input: ParseStream, out: &mut Versions) -> syn::Result<()> {
                 "removed" => {
                     let content;
                     syn::parenthesized!(content in input);
-                    let until = content.parse::<LitInt>()?.base10_parse()?;
+                    let first = content.parse::<LitInt>()?.base10_parse()?;
                     if content.is_empty() {
-                        out.removed_at = Some(until);
+                        out.removed_at = Some(first);
                     } else {
+                        let (from, until) = if content.parse::<Option<Token![..]>>()?.is_some() {
+                            (first, content.parse::<LitInt>()?.base10_parse()?)
+                        } else {
+                            (0, first)
+                        };
                         content.parse::<Token![,]>()?;
                         let ty = content.parse()?;
-                        out.removed.push(Removed { until, ty });
+                        out.removed.push(Removed { from, until, ty });
                     }
                 }
                 _ => {
                     return Err(syn::Error::new(
                         word.span(),
-                        "expected a version, `default`, `oldest = N`, `fallback = Variant`, `removed(N)` or `removed(N, Type)`",
+                        "expected a version, `default`, `oldest = N`, `fallback = Variant`, `removed(N)`, `removed(N, Type)` or `removed(M..N, Type)`",
                     ));
                 }
             }
@@ -207,16 +224,18 @@ fn field_versions(fields: &[Field], present_since: u16) -> (Vec<TokenStream>, Ve
 
 fn encode_removed(removed: &[Removed]) -> TokenStream {
     let codec = codec();
-    let steps = removed.iter().map(|Removed { until, ty }| {
-        quote!(if version < #until { #codec::Proto::encode(&<#ty as ::core::default::Default>::default(), version, out)?; })
+    let steps = removed.iter().map(|field @ Removed { ty, .. }| {
+        let present = field.present();
+        quote!(if #present { #codec::Proto::encode(&<#ty as ::core::default::Default>::default(), version, out)?; })
     });
     quote!(#(#steps)*)
 }
 
 fn decode_removed(removed: &[Removed]) -> TokenStream {
     let codec = codec();
-    let steps = removed.iter().map(|Removed { until, ty }| {
-        quote!(if version < #until { <#ty as #codec::Proto>::decode(input, version)?; })
+    let steps = removed.iter().map(|field @ Removed { ty, .. }| {
+        let present = field.present();
+        quote!(if #present { <#ty as #codec::Proto>::decode(input, version)?; })
     });
     quote!(#(#steps)*)
 }
@@ -251,8 +270,9 @@ fn sum_encoded_field_lengths(fields: &[Field], present_since: u16) -> TokenStrea
 
 fn add_removed_default_len(removed: &[Removed]) -> TokenStream {
     let codec = codec();
-    let steps = removed.iter().map(|Removed { until, ty }| {
-        quote!(if version < #until { size += #codec::Proto::encoded_size(&<#ty as ::core::default::Default>::default(), version)?; })
+    let steps = removed.iter().map(|field @ Removed { ty, .. }| {
+        let present = field.present();
+        quote!(if #present { size += #codec::Proto::encoded_size(&<#ty as ::core::default::Default>::default(), version)?; })
     });
     quote!(#(#steps)*)
 }
@@ -295,9 +315,10 @@ fn describe_fields(fields: &[Field], removed: &[Removed], present_since: u16) ->
             describe(f.member.as_ref(), &f.ty),
         )
     });
-    let removed_steps = removed.iter().map(|Removed { until, ty }| {
+    let removed_steps = removed.iter().map(|field @ Removed { ty, .. }| {
+        let present = field.present();
         let step = describe(None, ty);
-        quote!(if version < #until { #step })
+        quote!(if #present { #step })
     });
     quote!({
         out.push('{');

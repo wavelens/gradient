@@ -285,7 +285,6 @@ pub struct AssignmentHandle(Arc<watch::Sender<AssignmentProgress>>);
 #[derive(Debug, Default)]
 struct AssignmentProgress {
     assignment_id: String,
-    sent_eval_results: u32,
     session: u64,
     unacknowledged_eval_results: u32,
 }
@@ -303,10 +302,8 @@ impl AssignmentHandle {
     }
 
     pub fn set(&self, assignment_id: String) {
-        self.0.send_modify(|progress| {
-            progress.assignment_id = assignment_id;
-            progress.sent_eval_results = 0;
-        });
+        self.0
+            .send_modify(|progress| progress.assignment_id = assignment_id);
     }
 
     pub async fn wait_for_eval_result_slot(&self, writer: &ReconnectingWriter) {
@@ -322,7 +319,6 @@ impl AssignmentHandle {
                     || progress.unacknowledged_eval_results < EVAL_RESULT_WINDOW;
                 if has_slot {
                     progress.unacknowledged_eval_results += 1;
-                    progress.sent_eval_results += 1;
                 }
                 has_slot
             });
@@ -374,10 +370,6 @@ impl AssignmentHandle {
             progress.unacknowledged_eval_results =
                 progress.unacknowledged_eval_results.saturating_sub(1);
         });
-    }
-
-    pub fn sent_eval_result_count(&self) -> u32 {
-        self.0.borrow().sent_eval_results
     }
 }
 
@@ -646,7 +638,6 @@ mod tests {
 
         let mut next = std::pin::pin!(assignment.wait_for_eval_result_slot(&writer));
         assert!(futures::poll!(next.as_mut()).is_pending());
-        assert_eq!(assignment.sent_eval_result_count(), EVAL_RESULT_WINDOW);
 
         assignment.acknowledge_result();
         tokio::time::timeout(Duration::from_secs(5), next)
@@ -778,7 +769,6 @@ mod tests {
         let assignment = AssignmentHandle::new("a1".into());
         let mut first = std::pin::pin!(assignment.wait_for_eval_result_slot(&writer));
         assert!(futures::poll!(first.as_mut()).is_pending());
-        assert_eq!(assignment.sent_eval_result_count(), 0);
 
         let session = crate::testing::mock_session().await;
         writer.attach(session.writer.clone()).await.unwrap();
@@ -801,8 +791,6 @@ mod tests {
 
         fill_unacknowledged_results(&assignment, &writer).await;
         fill_unacknowledged_results(&assignment, &writer).await;
-
-        assert_eq!(assignment.sent_eval_result_count(), 2 * EVAL_RESULT_WINDOW);
     }
 
     #[test]

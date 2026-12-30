@@ -12,7 +12,6 @@ use gradient_util::sync::Mutex;
 use sea_orm::DbErr;
 
 use crate::Scheduler;
-use crate::jobs::{eval_job_key, parse_eval_job_key};
 
 type ShardIdsByWorker = HashMap<String, HashSet<String>>;
 
@@ -81,13 +80,6 @@ impl ShardsTakenAfterDrop {
 }
 
 impl Scheduler {
-    pub fn record_results_lost_on_connection(&self, worker_id: &str, job_id: &str) {
-        if let Some((evaluation, _)) = parse_eval_job_key(job_id) {
-            self.shards_taken_after_drop
-                .record_dropped_result(worker_id, &eval_job_key(evaluation, 0));
-        }
-    }
-
     pub(crate) async fn remove_unassigned_dropped_results(&self) -> Result<(), DbErr> {
         let recorded = self.shards_taken_after_drop.dropped_result_pairs();
         if recorded.is_empty() {

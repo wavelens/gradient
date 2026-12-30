@@ -72,6 +72,14 @@ struct Trimmed {
     upload: Option<f32>,
 }
 
+#[derive(Proto, Debug, Clone, PartialEq)]
+#[proto(removed(28..30, Option<u32>))]
+struct RemovedAfterTwoVersions {
+    id: String,
+    #[proto(30, default)]
+    added_later: bool,
+}
+
 #[derive(Proto, Debug, Clone, PartialEq, Default)]
 struct BeforeTrim {
     id: String,
@@ -359,4 +367,31 @@ fn the_encoded_size_is_the_length_of_the_encoded_bytes_at_every_version() {
     same(&Refusal::Full { reason: "r".into() });
     same(&Replaced::Old { url: "u".into() });
     same(&vec![vec![7u8; 300], Vec::new()]);
+}
+
+#[test]
+fn a_field_added_and_removed_again_is_only_sent_between_both_versions() {
+    let value = RemovedAfterTwoVersions {
+        id: "a".into(),
+        added_later: false,
+    };
+
+    for (version, expected) in [
+        (27, "{id:str}"),
+        (28, "{id:str,opt<u32>}"),
+        (29, "{id:str,opt<u32>}"),
+        (30, "{id:str,added_later:bool}"),
+    ] {
+        assert_eq!(shape::<RemovedAfterTwoVersions>(version), expected);
+        assert_eq!(
+            from_bytes::<RemovedAfterTwoVersions>(at(&value, version), version),
+            Ok(value.clone()),
+            "version {version}"
+        );
+        assert_eq!(
+            value.encoded_size(version).unwrap(),
+            at(&value, version).len(),
+            "version {version}"
+        );
+    }
 }
