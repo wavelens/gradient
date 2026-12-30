@@ -54,7 +54,7 @@ pub(super) const REAPER_INTERVAL: Duration = Duration::from_millis(500);
 
 pub(super) const REAP_COOLDOWN: Duration = Duration::from_secs(5);
 
-/// Smaller victims leave the host under the margin and bring another reap (#579); only the
+/// Smaller victims leave the host under the margin and bring another reap (#579).
 pub(super) fn victim(
     guard: &MemoryGuard,
     candidates: &[(u32, u64)],
@@ -116,11 +116,12 @@ pub(super) fn count_evaluators_that_fit(
 #[cfg(target_os = "linux")]
 pub(super) fn rss_of_pid(pid: u32) -> Option<u64> {
     let statm = std::fs::read_to_string(format!("/proc/{pid}/statm")).ok()?;
+    let page_size = u64::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).ok()?;
     statm
         .split_whitespace()
         .nth(1)
         .and_then(|pages| pages.parse::<u64>().ok())
-        .map(|pages| pages * 4096)
+        .map(|pages| pages * page_size)
 }
 
 #[cfg(not(target_os = "linux"))]
