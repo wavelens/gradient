@@ -541,11 +541,11 @@ mod tests {
             let task = EvaluatedTask::start(vec![100_000; 12]).await;
             task.evaluate(1, alone_ms).await;
             task.evaluate(1, alone_ms).await;
-            let members = task.evaluate_as_chosen(5, alone_ms, split_ms).await;
+            task.evaluate(3, split_ms).await;
+            let members = task.evaluate_as_chosen(4, alone_ms, split_ms).await;
             task.db.finish().await;
 
-            assert_eq!(members[0], 3, "{alone_ms} {split_ms}");
-            assert_eq!(members[1..], [later_members; 4], "{alone_ms} {split_ms}");
+            assert_eq!(members, [later_members; 4], "{alone_ms} {split_ms}");
         }
     }
 
@@ -575,9 +575,9 @@ mod tests {
     #[tokio::test]
     async fn slow_splits_with_a_repeated_shard_and_an_idle_worker_are_not_repeated() {
         let task = EvaluatedTask::start(vec![100_000; 12]).await;
-        task.evaluate(1, 20_000).await;
-        task.evaluate(1, 20_000).await;
-        let members = task.evaluate_as_chosen(60, 20_000, 60_000).await;
+        task.evaluate(1, 60_000).await;
+        task.evaluate(1, 60_000).await;
+        let members = task.evaluate_as_chosen(60, 60_000, 180_000).await;
         task.db.finish().await;
 
         let splits = members.iter().filter(|count| **count > 1).count();
@@ -644,7 +644,7 @@ mod tests {
                 task.task
             ))
             .await;
-        task.evaluate(1, 20_000).await;
+        task.evaluate(1, 60_000).await;
         let mut members = Vec::new();
         for _ in 0..12 {
             let chosen = task.next_members().await;
@@ -673,7 +673,7 @@ mod tests {
                     .await
                     .expect("members");
             }
-            task.evaluate(1, 20_000).await;
+            task.evaluate(1, 60_000).await;
         }
         task.db.finish().await;
 

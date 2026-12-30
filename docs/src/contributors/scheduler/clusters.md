@@ -172,19 +172,21 @@ flowchart LR
 - A split stores no time after a permanent error of its first job before `planned_at`.
 - Mostly cached evaluations store no time. They have less than half of the thunks of the largest recent evaluation with the same worker count.
 - Up to 10 evaluations per worker count store no time after a project became much smaller, and the old times stay until then.
-- The rows in the table below show predictions for tasks with no measured splits. The planner can multiply the single-worker time by the ratio of the two predicted times.
+- The rows in the table below show predictions for tasks without a measured split. The planner can multiply set startup time, shard work and the largest entry point by a ratio. That ratio is the measured time on one worker divided by the predicted time on one worker. The margin and the 250 ms per shard are fixed times that don't get the ratio.
 
 | Members | Predicted Time |
 |---|---|
-| 1 | One worker: startup of every set + total work / 4 subprocesses |
-| 2 or more | Assign each shard to the first free member. Members pay for set startup once. Setup is 10 s. Shards add 250 ms each. Multiply the work of each shard by the repeat factor. |
+| 1 | One worker: startup of every set + total work / 4 subprocesses, at least the time of the largest entry point |
+| 2 or more | Assign each shard to the first free member. Members pay for set startup once. Shards add 250 ms each. Multiply the work of each shard by the repeat factor. The result is at least the time of the largest entry point. Add a safety margin of 10 s. |
 
 - Repeat factor: `1 + 0.4 * (members - 1)`. All members repeat common work, because their attributes use the same Nix values. The share of 0.4 is an assumption. Measured split times replace the forecast.
+- Safety margin: Database writes and uneven shard sizes fit inside a fixed 10-second margin. Measurements showed that setting up additional workers took only about 2 seconds.
 
-| Example | Decision |
-|---|---|
-| Independent packages | 24 independent packages, 50 s on one worker: 41 s predicted for 3 members before the first split, 24.5 s measured. Split |
-| Common work | perl and python package sets of nixpkgs, 33.7 s on one worker, 47 s measured with 3 members. One worker |
+| Example | Members | Predicted | Measured | Decision |
+|---|---|---|---|---|
+| 24 independent packages, 50 s on one worker | 3 | 41 s | 24.5 s | Split |
+| perl and python package sets of nixpkgs, 24.9 s on one worker | 2 | 29.4 s | 27.6 s | One worker |
+| The same package sets | 4 | 25.9 s | 28.2 s | One worker |
 
 [Cost Estimates](../eval-metrics.md#cost-estimates) can explain the measurements behind the forecast.
 

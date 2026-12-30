@@ -163,7 +163,11 @@ def entry_points_of(evaluation):
 
 def predict_a_gain(task_name, package_count=12):
     task = sql(f"SELECT id FROM task WHERE name = '{task_name}'")
+    alone_ms = 3000.0 + package_count * 100000 / 4
     sql(
+        f"DELETE FROM eval_task_cost WHERE task = '{task}';\n"
+        "INSERT INTO eval_task_cost (task, worker_count, recent_eval_ms, evaluations_since_chosen) "
+        f"VALUES ('{task}', 1, ARRAY[{alone_ms}, {alone_ms}], 0);\n"
         f"DELETE FROM eval_set_cost WHERE task = '{task}';\n"
         f"DELETE FROM eval_subtree_cost WHERE task = '{task}';\n"
         "INSERT INTO eval_set_cost (id, task, path, startup_ms, peak_rss_mb, samples, updated_at) "
@@ -172,6 +176,7 @@ def predict_a_gain(task_name, package_count=12):
         f"SELECT gen_random_uuid(), '{task}', ARRAY['packages', 'x86_64-linux', 'p' || i], 1, 100000, 1, "
         f"now() AT TIME ZONE 'UTC' FROM generate_series(0, {package_count - 1}) AS i;"
     )
+    return alone_ms
 
 
 def task_evaluation_time_figures(task_name):
@@ -403,10 +408,10 @@ expected = package_entries_text(first)
 second = publish_changed_file_and_evaluate(common)
 wait_evaluation(second, "Completed", timeout=600)
 assert [count_worker_jobs(first), count_worker_jobs(second)] == [1, 1]
-alone_ms, workers, _ = task_evaluation_time_figures(common)
+_, workers, _ = task_evaluation_time_figures(common)
 assert workers == 0, workers
 
-predict_a_gain(common)
+alone_ms = predict_a_gain(common)
 wait_workers_ready()
 forced = publish_changed_file_and_evaluate(common)
 wait_evaluation(forced, "Completed", timeout=600)
