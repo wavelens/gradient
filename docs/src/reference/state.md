@@ -123,6 +123,7 @@ services.gradient.state = {
 | `created_by` | string | - | User name of the task's creator. |
 | `description` | null or string | `null` | Description of the task. |
 | `display_name` | string | `name` | Name of the task shown in the UI. |
+| `enable_compile_cache` | bool | `false` | Whether Rust builds of this task can start from compiler files of a previous build. Small changes don't trigger a full rebuild. Builds that fail this way rerun without these files. Only Rust builds on Linux workers with a compile cache folder use this option. The output can differ from a build without these files. |
 | `exec_enabled` | bool | `false` | Set to `true` to start exec jobs of the task. Exec entry points of a task without it fail with a message. |
 | `extra_allowed_uri_prefixes` | list of string | `[ ]` | URL prefixes this task can fetch during evaluation. They add to the URL prefixes that locked flake inputs and the server allow. Prefixes match the same URL or a URL under it at the `/` position. Entries like `github:` allow a whole URL scheme. Nothing changes when `restrict_evaluation_fetches` is `false`. |
 | `flake_input_overrides` | attrs of submodule | `{ }` | Overrides applied when fetching flake inputs, with one entry per input name. |

@@ -2391,6 +2391,7 @@ export interface MakeTaskRequest {
   restrict_evaluation_fetches?: boolean | null;
   extra_allowed_uri_prefixes?: string[] | null;
   auto_learn_wildcards?: string[] | null;
+  enable_compile_cache?: boolean | null;
   triggers?: TriggerConfig[] | null;
   git_host_connection?: GitHostConnectionId | null;
   report_status?: boolean | null;
@@ -2951,6 +2952,7 @@ export interface PatchTaskRequest {
   restrict_evaluation_fetches?: boolean | null;
   extra_allowed_uri_prefixes?: string[] | null;
   auto_learn_wildcards?: string[] | null;
+  enable_compile_cache?: boolean | null;
   skip_path_rules?: ConfiguredPathRule[] | null;
   kind?: TaskKind | null;
   channel_branch?: string | null;
@@ -4286,6 +4288,7 @@ export interface TaskResponse {
   restrict_evaluation_fetches: boolean;
   extra_allowed_uri_prefixes: string[];
   auto_learn_wildcards: string[];
+  enable_compile_cache: boolean;
   skip_path_rules: ConfiguredPathRule[];
   repository_fetch?: RepositoryFetchStatus | null;
   branches: (string | null)[];

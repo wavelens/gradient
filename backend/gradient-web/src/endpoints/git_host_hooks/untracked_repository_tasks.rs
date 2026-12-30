@@ -421,6 +421,7 @@ async fn insert_task_if_repository_untracked(
             restrict_evaluation_fetches: None,
             extra_allowed_uri_prefixes: None,
             auto_learn_wildcards: None,
+            enable_compile_cache: None,
             triggers: Some(defaults.triggers),
             git_host_connection: Some(connection.id),
             report_status: Some(defaults.report_status && connection.reports_status),

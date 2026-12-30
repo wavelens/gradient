@@ -366,6 +366,7 @@ pub(crate) async fn create_task_with_triggers(
             restrict_evaluation_fetches: body.restrict_evaluation_fetches.unwrap_or(false),
             extra_allowed_uri_prefixes,
             auto_learn_wildcards,
+            enable_compile_cache: body.enable_compile_cache.unwrap_or(false),
             git_host_connection,
             report_status,
             kind,
@@ -553,6 +554,7 @@ pub async fn patch_task(
             body.extra_allowed_uri_prefixes.is_some(),
         ),
         ("auto_learn_wildcards", body.auto_learn_wildcards.is_some()),
+        ("enable_compile_cache", body.enable_compile_cache.is_some()),
         ("skip_path_rules", body.skip_path_rules.is_some()),
     ]);
     let repository_changed = body
@@ -648,6 +650,9 @@ pub async fn patch_task(
     if let Some(patterns) = body.auto_learn_wildcards {
         patcher.atask.auto_learn_wildcards = Set(validate_auto_learn_wildcards(&patterns)?);
     }
+    if let Some(enable_compile_cache) = body.enable_compile_cache {
+        patcher.atask.enable_compile_cache = Set(enable_compile_cache);
+    }
     if let Some(rules) = body.skip_path_rules {
         patcher.atask.skip_path_rules = Set(validate_path_rules(&rules)
             .map_err(|error| WebError::BadRequest(ErrorCode::VALIDATION, error))?);
@@ -723,6 +728,11 @@ fn first_defined_setting_change(task: &MTask, body: &PatchTaskRequest) -> Option
             body.auto_learn_wildcards
                 .as_ref()
                 .is_some_and(|patterns| *patterns != task.auto_learn_wildcards),
+        ),
+        (
+            "enable_compile_cache",
+            body.enable_compile_cache
+                .is_some_and(|enabled| enabled != task.enable_compile_cache),
         ),
         (
             "skip_path_rules",

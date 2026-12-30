@@ -453,6 +453,53 @@ async fn test_action_delete_by_name_looks_up_and_deletes_by_uuid() {
 }
 
 #[tokio::test]
+async fn test_task_create_sends_the_compile_cache_switch_only_when_given() {
+    for (flags, expected) in [
+        (
+            vec!["--enable-compile-cache", "true"],
+            serde_json::json!(true),
+        ),
+        (vec![], serde_json::Value::Null),
+    ] {
+        let server = MockServer::start().await;
+        mount_task_create(&server, 1).await;
+        let home = home_with(&server);
+        run_gradient_json_with_temp_home(&home, &create_task_args(&flags)).success();
+        assert_eq!(
+            sent_task_create_body(&server).await["enable_compile_cache"],
+            expected
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_task_edit_sends_only_the_compile_cache_switch() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/tasks/proj/nightly/details"))
+        .respond_with(ok(serde_json::json!({
+            "id": TASK_ID, "name": "nightly", "display_name": "Nightly", "description": "",
+            "repository": REPOSITORY, "wildcard": "*", "active": true,
+            "created_at": "2026-01-01T00:00:00", "keep_evaluations": 30, "branches": [],
+            "queue": {"building": 0, "queued": 0}, "last_evaluations": [],
+            "can_edit": true, "can_trigger": true, "permissions": [], "managed": false
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("PATCH"))
+        .and(path("/api/v1/tasks/proj/nightly"))
+        .and(body_json(serde_json::json!({"enable_compile_cache": true})))
+        .respond_with(ok(serde_json::json!("updated")))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let home = home_with(&server);
+    run_gradient_json_with_temp_home(&home, &["task", "edit", "--enable-compile-cache", "true"])
+        .success();
+}
+
+#[tokio::test]
 async fn test_flake_input_edit_clear_url_sends_null_url() {
     let server = MockServer::start().await;
     Mock::given(method("PATCH"))

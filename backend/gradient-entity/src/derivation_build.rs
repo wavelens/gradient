@@ -38,6 +38,7 @@ pub struct Model {
     pub wanted: bool,
     pub prioritized: bool,
     pub attempt: i32,
+    pub used_compile_cache: bool,
     pub created_at: NaiveDateTime,
     pub updated_at: NaiveDateTime,
     pub queued_at: Option<NaiveDateTime>,

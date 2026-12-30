@@ -55,6 +55,7 @@ interface TaskForm {
   wait_for_workers: boolean;
   retry_failed_builds: boolean;
   sign_outputs: boolean;
+  enable_compile_cache: boolean;
   multi_node_evaluation: boolean;
   exec_enabled: boolean;
   only_evaluate: boolean;
@@ -162,6 +163,7 @@ export class TaskSettingsComponent implements OnInit, CanComponentDeactivate {
     wait_for_workers: false,
     retry_failed_builds: true,
     sign_outputs: true,
+    enable_compile_cache: false,
     multi_node_evaluation: false,
     exec_enabled: false,
     only_evaluate: false,
@@ -257,6 +259,7 @@ export class TaskSettingsComponent implements OnInit, CanComponentDeactivate {
           wait_for_workers: task.wait_for_workers,
           retry_failed_builds: task.retry_failed_builds,
           sign_outputs: task.sign_outputs,
+          enable_compile_cache: task.enable_compile_cache,
           multi_node_evaluation: task.multi_node_evaluation,
           exec_enabled: task.exec_enabled,
           only_evaluate: task.only_evaluate,

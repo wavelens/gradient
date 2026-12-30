@@ -49,6 +49,7 @@ function taskFor(c: AccessCase) {
     restrict_evaluation_fetches: false,
     extra_allowed_uri_prefixes: [],
     auto_learn_wildcards: [],
+    enable_compile_cache: false,
     skip_path_rules: [],
     managed: c.managed,
     can_edit: c.canEdit,
@@ -145,6 +146,22 @@ describe('TaskSettingsComponent - task kind', () => {
     fixture.componentInstance.formData.sign_outputs = false;
     fixture.componentInstance.saveSettings();
     expect(updateTask).toHaveBeenCalledWith('acme', 'demo', { sign_outputs: false });
+  });
+
+  it('sends only enable_compile_cache after a click on Enable Compile Cache', async () => {
+    const updateTask = vi.fn(() => of('ok'));
+    const fixture = setup(editor, undefined, updateTask);
+    await fixture.whenStable();
+    fixture.detectChanges();
+    const component = fixture.componentInstance;
+    const checkbox = (fixture.nativeElement as HTMLElement).querySelector<HTMLInputElement>('#task-enable-compile-cache')!;
+    expect(checkbox.checked).toBe(false);
+    expect(component.unsaved.changed()).toBe(false);
+    checkbox.click();
+    fixture.detectChanges();
+    expect(component.unsaved.changed()).toBe(true);
+    component.saveSettings();
+    expect(updateTask).toHaveBeenCalledWith('acme', 'demo', { enable_compile_cache: true });
   });
 });
 
@@ -614,7 +631,7 @@ describe('TaskSettingsComponent - task defined in gradient.toml', () => {
     const root = await definedInRepo();
     expect(root.querySelector('[data-testid="defined-in-repository"]')).not.toBeNull();
     expect(root.querySelectorAll('[aria-label="Set in gradient.toml"]').length).toBe(5);
-    for (const locked of ['#task-display', '#task-desc', '#task-only-evaluate']) {
+    for (const locked of ['#task-display', '#task-desc', '#task-only-evaluate', '#task-enable-compile-cache']) {
       expect(root.querySelector<HTMLInputElement>(locked)?.disabled, locked).toBe(true);
     }
     expect(root.querySelector<HTMLInputElement>('#task-keep')?.disabled).toBe(false);

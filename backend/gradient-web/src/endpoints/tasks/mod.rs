@@ -167,6 +167,7 @@ pub fn build_task_response_from_task_row_latest_evaluation_recent_evaluation_bar
         restrict_evaluation_fetches: task.restrict_evaluation_fetches,
         extra_allowed_uri_prefixes: task.extra_allowed_uri_prefixes,
         auto_learn_wildcards: task.auto_learn_wildcards,
+        enable_compile_cache: task.enable_compile_cache,
         skip_path_rules: task.skip_path_rules.0,
         repository_fetch,
         branches,

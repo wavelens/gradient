@@ -186,6 +186,29 @@ async fn cache_rename_with_declared_id_frees_old_name_and_new_entry_gets_new_row
 }
 
 #[tokio::test]
+async fn apply_stores_the_compile_cache_switch_of_new_and_existing_tasks() {
+    let test_db = create_empty_test_postgres_database_with_built_in_admin_role_row().await;
+    let db = test_db.connection();
+    let ids = StateFileDeclaredProjectTaskCacheUuids::new();
+    let state = create_temp_credentials_dir_with_project_ssh_keys_and_cache_signing_keys(
+        &["acme"],
+        &["main"],
+    );
+    let mut config = build_state_file_json_with_one_admin_user_one_project_one_task_and_one_cache(
+        "acme", "web", "main", &ids,
+    );
+    for enabled in [true, false, true] {
+        config["tasks"]["web"]["enable_compile_cache"] = json!(enabled);
+        apply(&state, &db, &config).await.unwrap();
+        assert_eq!(
+            test_db.rows::<ETask>().await[0].enable_compile_cache,
+            enabled
+        );
+    }
+    test_db.finish().await;
+}
+
+#[tokio::test]
 async fn apply_fails_for_task_declaring_id_of_task_in_another_project() {
     let test_db = create_empty_test_postgres_database_with_built_in_admin_role_row().await;
     let db = test_db.connection();
