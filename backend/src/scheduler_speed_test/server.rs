@@ -90,7 +90,7 @@ impl SpeedTestServer {
             connection_limit,
             &nar_upload_dir,
         )?;
-        let proto_url = start_worker_server(&state).await?;
+        let (_, proto_url) = start_worker_server(&state).await?;
         let counting_connection = TransactionCountingConnection::connect(db.name()).await?;
         Ok(Self {
             db,
@@ -207,7 +207,9 @@ pub(crate) async fn seed_scheduler_test_database(
     Ok(db)
 }
 
-pub(crate) async fn start_worker_server(state: &Arc<ServerState>) -> anyhow::Result<String> {
+pub(crate) async fn start_worker_server(
+    state: &Arc<ServerState>,
+) -> anyhow::Result<(Arc<Scheduler>, String)> {
     state
         .shutdown
         .supervise_now(state.graph.child_spec(state.db()))
@@ -223,7 +225,7 @@ pub(crate) async fn start_worker_server(state: &Arc<ServerState>) -> anyhow::Res
         .map_err(anyhow::Error::msg)?;
     let router = gradient_web::create_router_with_scheduler(
         Arc::clone(state),
-        scheduler,
+        Arc::clone(&scheduler),
         sessions,
         Arc::new(gradient_wire::ProtoLimiter::new(
             state.config.proto.max_connections.get(),
@@ -241,5 +243,5 @@ pub(crate) async fn start_worker_server(state: &Arc<ServerState>) -> anyhow::Res
         .with_graceful_shutdown(stopped.cancelled_owned())
         .await
     });
-    Ok(format!("ws://{address}/proto"))
+    Ok((scheduler, format!("ws://{address}/proto")))
 }
