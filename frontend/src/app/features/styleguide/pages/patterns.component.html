@@ -17,6 +17,16 @@ SPDX-License-Identifier: AGPL-3.0-only
   </gr-page-layout>
 </div>
 
+<p>Long page titles keep the version readable.</p>
+<div class="sg-frame">
+  <gr-page-layout title="SBOM of the controller firmware for the central building automation gateway" titleSuffix="2027.1.0" [breadcrumb]="crumbs">
+    <div slot="actions">
+      <button grButton label="Download" icon="download" severity="secondary"></button>
+      <button grButton label="Publish" icon="publish"></button>
+    </div>
+  </gr-page-layout>
+</div>
+
 <h2>Breadcrumbs</h2>
 <p>A breadcrumb list can appear above the page title. All items except the last link to their page. The last item is the current page marker. Loading items show a placeholder while their names load.</p>
 <div class="sg-frame">
@@ -45,6 +55,28 @@ SPDX-License-Identifier: AGPL-3.0-only
       <span slot="meta">revoked on 2026-08-14</span>
     </gr-row>
   </gr-row-list>
+</div>
+
+<h2>List with details</h2>
+<p>A list with one opened entry beside it. On phones the page shows only one of them and the page header shrinks to a back button and the title while an entry is open.</p>
+<div class="sg-frame">
+  <gr-page-layout title="SBOM of gateway" titleSuffix="2.4.0" [phoneBackLabel]="showOpenedEntryOnPhone() ? 'All packages' : undefined" (phoneBack)="showOpenedEntryOnPhone.set(false)">
+    <gr-list-detail-layout [showOpenedEntry]="showOpenedEntryOnPhone()">
+      <ul slot="list" class="sg-selectable-list" aria-label="Packages">
+        @for (name of styleguidePackageSamples; track name) {
+          <li [class.is-selected]="name === selectedPackageName()">
+            <button type="button" [attr.aria-current]="name === selectedPackageName()" (click)="selectedPackageName.set(name); showOpenedEntryOnPhone.set(true)">{{ name }}</button>
+          </li>
+        }
+      </ul>
+      <h3>{{ selectedPackageName() }}</h3>
+      <gr-field-row label="License" value="MIT" />
+      <details>
+        <summary>More about this package</summary>
+        <p>Text that users open on request.</p>
+      </details>
+    </gr-list-detail-layout>
+  </gr-page-layout>
 </div>
 
 <h2>Index cards</h2>

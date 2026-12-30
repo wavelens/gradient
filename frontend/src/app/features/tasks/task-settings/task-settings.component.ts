@@ -15,7 +15,7 @@ import { ProjectsService } from '@core/services/projects.service';
 import { ConfigService } from '@core/services/config.service';
 import { NotifyService } from '@core/services/notify.service';
 import { apiErrorMessage } from '@core/services/api.service';
-import { ConfirmService } from '@shared/confirm';
+import { ConfirmService, confirmDeleteWithPublishedSboms } from '@shared/confirm';
 import {
   ButtonComponent,
   CheckboxComponent,
@@ -44,6 +44,7 @@ import { injectProject } from '@core/resolvers/project-access.resolver';
 import { taskKindOptions } from '../task-kind-options';
 import { links } from '@shared/routing';
 import { TaskSettingsNavigationComponent } from '../task-settings-navigation/task-settings-navigation.component';
+import { type TransferSkippedRow, buildTransferSkippedRows } from './transfer-skipped-rows';
 
 interface TaskForm {
   display_name: string;
@@ -124,6 +125,7 @@ export class TaskSettingsComponent implements OnInit, CanComponentDeactivate {
   saving = signal(false);
   toggling = signal(false);
   transferring = signal(false);
+  protected transferSkippedRows = signal<TransferSkippedRow[]>([]);
 
   task = signal<TaskResponse | null>(null);
   showTransferDialog = signal(false);
@@ -346,6 +348,7 @@ export class TaskSettingsComponent implements OnInit, CanComponentDeactivate {
   }
 
   onTransferDialogHide(): void {
+    if (this.transferSkippedRows().length) this.openMovedTaskAndShowSuccess(this.transferProjectName);
     this.transferProjectName = '';
     this.transferError.set(null);
   }
@@ -353,21 +356,27 @@ export class TaskSettingsComponent implements OnInit, CanComponentDeactivate {
   transferOwnership(): void {
     const targetProject = this.transferProjectName;
     if (!targetProject) return;
-    const targetLabel = this.transferTargetProjectOptions().find((option) => option.value === targetProject)?.label ?? targetProject;
     this.transferring.set(true);
     this.transferError.set(null);
     this.tasksService.transferOwnership(this.projectName, this.taskName, targetProject).subscribe({
-      next: () => {
+      next: (skipped) => {
         this.transferring.set(false);
+        this.transferSkippedRows.set(buildTransferSkippedRows(skipped));
+        if (this.transferSkippedRows().length) return;
         this.showTransferDialog.set(false);
-        this.notify.success(`Task transferred to ${targetLabel}`);
-        this.router.navigateByUrl(links.task(targetProject, this.taskName));
+        this.openMovedTaskAndShowSuccess(targetProject);
       },
       error: (error) => {
         this.transferError.set(apiErrorMessage(error, 'Failed to transfer ownership.'));
         this.transferring.set(false);
       },
     });
+  }
+
+  private openMovedTaskAndShowSuccess(targetProject: string): void {
+    const targetLabel = this.transferTargetProjectOptions().find((option) => option.value === targetProject)?.label ?? targetProject;
+    this.notify.success(`Task transferred to ${targetLabel}`);
+    this.router.navigateByUrl(links.task(targetProject, this.taskName));
   }
 
   openDuplicateTaskDialogWithPrefilledFields(): void {
@@ -406,15 +415,14 @@ export class TaskSettingsComponent implements OnInit, CanComponentDeactivate {
   }
 
   deleteTask(): void {
-    this.confirm.confirm({
+    confirmDeleteWithPublishedSboms(this.confirm, 'task', {
       title: 'Delete task',
       target: formatEntityLabel({ display_name: this.task()?.display_name, name: this.taskName }),
       consequence: 'All evaluations, triggers, actions, and overrides for flake inputs disappear along with the task.',
       isIrreversible: true,
       confirmLabel: 'Delete',
       failure: 'Failed to delete the task.',
-      action: () => this.tasksService.deleteTask(this.projectName, this.taskName),
-    }).subscribe(() => {
+    }, (publishedSbomCount) => this.tasksService.deleteTask(this.projectName, this.taskName, publishedSbomCount)).subscribe(() => {
       this.notify.success('Task deleted');
       this.router.navigateByUrl(links.project(this.projectName));
     });

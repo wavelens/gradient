@@ -116,6 +116,16 @@ export const routes: Routes = [
           ),
       },
 
+      {
+        path: 'releases',
+        title: 'Releases',
+        resolve: { projectAccess: projectAccessResolver },
+        loadComponent: () =>
+          import('./features/releases/project-releases/project-releases.component').then(
+            (m) => m.ProjectReleasesComponent,
+          ),
+      },
+
       // Task tree with parent layout + access resolver
       {
         path: 'task/:task',
@@ -218,6 +228,35 @@ export const routes: Routes = [
             loadComponent: () =>
               import('./features/tasks/task-attribute-rules/task-attribute-rules.component').then(
                 (m) => m.TaskAttributeRulesComponent,
+              ),
+          },
+          {
+            path: 'releases',
+            title: 'Releases',
+            data: { hideGradientLogo: true },
+            loadComponent: () =>
+              import('./features/releases/task-product-releases/task-product-releases.component').then(
+                (m) => m.TaskProductReleasesComponent,
+              ),
+          },
+          {
+            path: 'releases/:product/settings',
+            title: 'Product Settings',
+            data: { hideGradientLogo: true },
+            canDeactivate: [unsavedChangesGuard],
+            loadComponent: () =>
+              import('./features/releases/product-settings/product-settings.component').then(
+                (m) => m.ProductSettingsComponent,
+              ),
+          },
+          {
+            path: 'releases/:product/:release',
+            data: { hideGradientLogo: true },
+            title: 'SBOM',
+            canDeactivate: [unsavedChangesGuard],
+            loadComponent: () =>
+              import('./features/releases/release-sbom-page/release-sbom-page.component').then(
+                (m) => m.ReleaseSbomPageComponent,
               ),
           },
         ],
@@ -544,6 +583,16 @@ export const routes: Routes = [
           import('./features/projects/nix-channels/nix-channels.component').then((m) => m.NixChannelsComponent),
       },
 
+      {
+        path: 'project/:project/sbom',
+        data: { hideGradientLogo: true },
+        title: 'SBOM',
+        resolve: { projectAccess: projectAccessResolver },
+        canDeactivate: [unsavedChangesGuard],
+        loadComponent: () =>
+          import('./features/projects/project-sbom/project-sbom-settings.component').then((m) => m.ProjectSbomSettingsComponent),
+      },
+
       // Event notifications
       {
         path: 'project/:project/webhooks',
@@ -645,6 +694,14 @@ export const routes: Routes = [
     path: 'admin',
     canActivate: [authGuard, adminGuard],
     loadChildren: () => import('./features/admin/admin.routes').then((m) => m.ADMIN_ROUTES),
+  },
+
+  // Public page for customers of a company
+  {
+    path: 'sbom/:id',
+    data: { hideHeader: true, hideFooter: true, hideGradientLogo: true, showErrorsInPage: true },
+    loadComponent: () =>
+      import('./features/releases/published-sbom-files/published-sbom-files.component').then((m) => m.PublishedSbomFilesComponent),
   },
 
   // Style guide: reference for developers. No links point to this route. Production builds omit the route.

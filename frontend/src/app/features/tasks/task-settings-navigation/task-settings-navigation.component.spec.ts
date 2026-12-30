@@ -12,7 +12,6 @@ import { TaskDetailsResponse } from '@core/models';
 import { TaskSettingsNavigationComponent } from './task-settings-navigation.component';
 
 async function render(canEdit: boolean, task: Partial<TaskDetailsResponse> = {}) {
-  HTMLElement.prototype.scrollIntoView ??= () => {};
   TestBed.configureTestingModule({
     providers: [
       provideRouter([]),
@@ -34,6 +33,11 @@ describe('TaskSettingsNavigationComponent', () => {
     const root = await render(true);
     expect(labels(root)).toEqual(['General', 'Repository', 'Triggers', 'Actions', 'Flake inputs', 'Skip Rules', 'Project Settings']);
     expect(root.querySelector('hr + a')?.getAttribute('href')).toBe('/project/acme/settings');
+  });
+
+  it('links the SBOM page of the project for a user with only editProducts', async () => {
+    const root = await render(false, { permissions: ['viewProject', 'editProducts'] });
+    expect(root.querySelector('hr + a')?.getAttribute('href')).toBe('/project/acme/sbom');
   });
 
   it('leaves out the project settings link for a viewer who cannot change them', async () => {

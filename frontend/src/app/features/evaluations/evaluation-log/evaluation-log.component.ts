@@ -77,9 +77,9 @@ import {
   lockScroll,
 } from '@gradient/ui/ui';
 import { BuildProgressComponent, EvalStatusBadgeComponent, InputFetchListComponent, LiveStatusComponent, ThunkProgressComponent, UpdatesStoppedWarningComponent, WaitingNoticeComponent } from '@shared/ui';
-import { abortBuildConfirm, buildStatusNameFromStatusCode, abortedWithoutBuildsTitle, abortEvaluationConfirm, buildAbortTargetLine, evaluationAbortTarget, buildDurationTextForEvaluation, buildPhase, buildOutcomeLabel, buildPhaseFinished, buildStatusToShowInEvaluation, canAbortBuild, canPrioritizeBuild, canRetryBuild, commitLabel, getAbortedEvaluationExplanationWithReplacementId, getArtefactsMenuItemDisabledReason, getClosureMenuItemDisabledReason, getDownloadLogMenuItemDisabledReason, getSbomDownloadMenuItemDisabledReason, showJobMenuItemDisabledReason, evaluationDuration, getEvaluationTriggerLabel, getKeyKindLabel, isPendingBuildStatus, isRunningEvaluationStatus, phaseProgress, thunkProgress, waitingAccessFrom, getEvaluationMessageSourceLabel, removeNixErrorInternalsFromEvaluationMessage, PHASE_COLOR, type StatusPhase } from '@shared/evaluation';
-import { saveResponse } from '@shared/download';
+import { abortBuildConfirm, buildStatusNameFromStatusCode, abortedWithoutBuildsTitle, abortEvaluationConfirm, buildAbortTargetLine, evaluationAbortTarget, buildDurationTextForEvaluation, buildPhase, buildOutcomeLabel, buildPhaseFinished, buildStatusToShowInEvaluation, canAbortBuild, canPrioritizeBuild, canRetryBuild, commitLabel, getAbortedEvaluationExplanationWithReplacementId, getArtefactsMenuItemDisabledReason, getClosureMenuItemDisabledReason, getDownloadLogMenuItemDisabledReason, getSbomDownloadMenuItemDisabledReason, createOpenOrDownloadReleaseSbom, type CreateReleaseInput, showJobMenuItemDisabledReason, evaluationDuration, getEvaluationTriggerLabel, getKeyKindLabel, isPendingBuildStatus, isRunningEvaluationStatus, phaseProgress, thunkProgress, waitingAccessFrom, getEvaluationMessageSourceLabel, removeNixErrorInternalsFromEvaluationMessage, PHASE_COLOR, type StatusPhase } from '@shared/evaluation';
 import { reloadOneAtATime } from '@shared/paging';
+import { CreateReleaseDialogComponent } from '@features/releases/create-release-dialog/create-release-dialog.component';
 
 const packageNameVisibleTrailingCharacterCount = 10;
 const MIN_FULL_BUILD_LIST_DOWNLOAD_INTERVAL_MS = 10_000;
@@ -89,7 +89,7 @@ const emptyBuildPageForEvaluationOnly: PaginatedBuilds = { builds: [], total: 0,
 @Component({
   selector: 'app-evaluation-log',
   standalone: true,
-  imports: [CommonModule, ServerTimestampToLocalDateTimePipe, RouterModule, LoadingSpinnerComponent, LoadStateComponent, ButtonComponent, IconComponent, BadgeComponent, SkeletonComponent, BuildProgressComponent, EvalStatusBadgeComponent, ExecJobListComponent, InputDirective, InputFetchListComponent, LiveStatusComponent, LogAttemptListComponent, LogViewerComponent, MenuComponent, MessageBannerComponent, ThunkProgressComponent, UpdatesStoppedWarningComponent, WaitingNoticeComponent, WritableDirective, DrawerDirective],
+  imports: [CommonModule, ServerTimestampToLocalDateTimePipe, RouterModule, LoadingSpinnerComponent, LoadStateComponent, ButtonComponent, IconComponent, BadgeComponent, SkeletonComponent, BuildProgressComponent, EvalStatusBadgeComponent, ExecJobListComponent, InputDirective, InputFetchListComponent, LiveStatusComponent, LogAttemptListComponent, LogViewerComponent, MenuComponent, MessageBannerComponent, ThunkProgressComponent, UpdatesStoppedWarningComponent, WaitingNoticeComponent, WritableDirective, DrawerDirective, CreateReleaseDialogComponent],
   templateUrl: './evaluation-log.component.html',
   changeDetection: ChangeDetectionStrategy.Eager,
   styleUrls: [
@@ -155,6 +155,8 @@ export class EvaluationLogComponent implements OnInit, OnDestroy {
   access = signal<AccessState>({ managed: false, canEdit: false, canTrigger: false });
   triggerAccess = computed(() => this.accessService.triggerAccess(this.access()));
   private taskPermissions = signal<readonly Permission[]>([]);
+  createReleaseDialogInput = signal<CreateReleaseInput | null>(null);
+  private openOrDownloadReleaseSbom = createOpenOrDownloadReleaseSbom((input) => this.createReleaseDialogInput.set(input));
   waitingAccess = computed(() =>
     waitingAccessFrom(this.taskPermissions(), this.authService.user()?.superuser === true, { canStartExecJob: true }),
   );
@@ -271,7 +273,10 @@ export class EvaluationLogComponent implements OnInit, OnDestroy {
         label: 'SBOM',
         icon: 'description',
         disabledReason: getSbomDownloadMenuItemDisabledReason(build.status),
-        command: () => this.downloadSbom(build),
+        command: () => this.openOrDownloadReleaseSbom({
+          id: build.id, fileName: this.buildFileName(build.name), packageName: build.entry_points[0] ?? null, project: this.projectName,
+          task: this.evaluation()?.task_name ?? '', evaluation: this.evaluation(), canEditProducts: this.taskPermissions().includes('editProducts'),
+        }),
       },
       this.copyMenuService.createCopyMenuItemWithCliCommandApiUrlAndLink({
         gradientCliCommand: `gradient builds log ${build.id}`,
@@ -1225,13 +1230,6 @@ export class EvaluationLogComponent implements OnInit, OnDestroy {
     link.download = `${this.buildFileName(build.name)}.log`;
     link.click();
     URL.revokeObjectURL(url);
-  }
-
-  downloadSbom(build: BuildItem): void {
-    this.evalService.downloadBuildSbom(build.id).pipe(takeUntilDestroyed(this.destroyRef)).subscribe({
-      next: response => saveResponse(response, `${this.buildFileName(build.name)}-sbom.cdx.json`),
-      error: (error: unknown) => this.notify.failure('Failed to download SBOM', error),
-    });
   }
 
     canPrioritize(build: BuildItem): boolean {

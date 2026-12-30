@@ -253,11 +253,16 @@ export class TaskTriggersComponent implements OnInit {
   }
 
   private openCreateDialogFromLink(): void {
-    const type = this.typeOptions.find((option) => option.value === this.route.snapshot.queryParamMap.get('new_trigger'))?.value;
+    const query = this.route.snapshot.queryParamMap;
+    const type = this.typeOptions.find((option) => option.value === query.get('new_trigger'))?.value;
     if (!type) return;
-    void this.router.navigate([], { relativeTo: this.route, queryParams: { new_trigger: null }, queryParamsHandling: 'merge', replaceUrl: true });
+    void this.router.navigate([], { relativeTo: this.route, queryParams: { new_trigger: null, branches: null, tags: null }, queryParamsHandling: 'merge', replaceUrl: true });
     const access = this.access();
-    if (access?.canEdit && !access.managed) this.startCreate(type);
+    if (!access?.canEdit || access.managed) return;
+    this.startCreate(type);
+    const branches = query.get('branches') ?? '';
+    Object.assign(this.form, type === 'polling' ? { branch: branches } : { branches, tags: query.get('tags') ?? '' });
+    this.triggerFormChanges.mark();
   }
 
   private loadRepository(): void {

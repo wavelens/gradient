@@ -12,7 +12,6 @@ import { AuthService } from '@core/services/auth.service';
 import { TeamSettingsNavigationComponent } from './team-settings-navigation.component';
 
 async function labels(role: 'admin' | 'member', superuser = false) {
-  HTMLElement.prototype.scrollIntoView ??= () => {};
   const data = { teamAccess: { team: { name: 'core', role } } };
   TestBed.configureTestingModule({
     providers: [

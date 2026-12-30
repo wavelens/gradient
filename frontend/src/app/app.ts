@@ -4,8 +4,8 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-import { Component, DestroyRef, ElementRef, Injector, afterNextRender, inject, computed, viewChild, ChangeDetectionStrategy } from '@angular/core';
-import { Router, RouterOutlet, NavigationCancel, NavigationEnd, NavigationError, NavigationSkipped, NavigationStart } from '@angular/router';
+import { Component, DestroyRef, ElementRef, Injector, afterNextRender, inject, computed, effect, viewChild, ChangeDetectionStrategy } from '@angular/core';
+import { Router, RouterOutlet, NavigationCancel, NavigationEnd, NavigationError, NavigationSkipped, NavigationStart, RoutesRecognized } from '@angular/router';
 import { takeUntilDestroyed, toSignal } from '@angular/core/rxjs-interop';
 import { of, timer } from 'rxjs';
 import { filter, map, skip, switchMap } from 'rxjs/operators';
@@ -16,6 +16,7 @@ import { CommandPaletteComponent } from '@shared/chrome/command-palette/command-
 import { AuthService } from '@core/services/auth.service';
 import { ConfigService } from '@core/services/config.service';
 import { ThemeService } from '@core/services/theme.service';
+import { getInnermostRouteData } from '@core/routing/get-innermost-route-data';
 import { followOverscroll } from '@core/overscroll/overscroll';
 import { WhatsNewDialogComponent } from '@core/whats-new/whats-new-dialog.component';
 import { YearlyRecapFullscreenSlideshowComponent } from '@core/yearly-instance-summary/yearly-recap-fullscreen-slideshow.component';
@@ -58,6 +59,10 @@ export class App {
 
   constructor() {
     inject(DestroyRef).onDestroy(followOverscroll(window));
+    effect(() => {
+      const data = this.recognizedRouteData();
+      document.body.classList.toggle('hide-page-logo', data === null || !!data['hideGradientLogo']);
+    });
     const injector = inject(Injector);
     this.router.events
       .pipe(filter((e) => e instanceof NavigationEnd), skip(1), takeUntilDestroyed())
@@ -93,14 +98,23 @@ export class App {
   protected readonly routeData = toSignal(
     this.router.events.pipe(
       filter((e) => e instanceof NavigationEnd),
-      map(() => {
-        let route = this.router.routerState.root;
-        while (route.firstChild) route = route.firstChild;
-        return route.snapshot.data;
-      })
+      map(() => getInnermostRouteData(this.router.routerState.snapshot.root)),
     ),
     { initialValue: null }
   );
+
+  private readonly recognizedRouteData = toSignal(
+    this.router.events.pipe(
+      filter((e) => e instanceof NavigationEnd || (e instanceof RoutesRecognized && this.routeData() === null)),
+      map((e) => getInnermostRouteData(e instanceof RoutesRecognized ? e.state.root : this.router.routerState.snapshot.root)),
+    ),
+    { initialValue: null },
+  );
+
+  protected readonly showHeader = computed(() => {
+    const data = this.recognizedRouteData();
+    return data !== null && !data['hideHeader'];
+  });
 
   showFooter = computed(() => {
     const data = this.routeData();

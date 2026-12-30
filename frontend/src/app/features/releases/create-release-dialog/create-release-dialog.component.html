@@ -1,0 +1,110 @@
+<!--
+  SPDX-FileCopyrightText: 2026 Wavelens GmbH <info@wavelens.io>
+
+  SPDX-License-Identifier: AGPL-3.0-only
+-->
+
+<gr-dialog
+  #releaseDialog
+  header="New release"
+  width="560px"
+  [visible]="!!release()"
+  (visibleChange)="$event || release.set(null)"
+  (hide)="forgetAfterClose()"
+  [error]="error()"
+  [busy]="saving()"
+  [confirmDiscard]="isChanged()"
+>
+  @let loaded = taskProducts();
+  <gr-load-state
+    flat
+    titleAsParagraph
+    [loading]="!loaded.products && !loaded.error"
+    [error]="loaded.error"
+    [empty]="!loaded.products"
+    loadingMessage="Loading products..."
+    errorTitle="Failed to load products"
+    (retry)="retry()"
+  >
+    @for (input of [opened()]; track input) {
+      @if (input) {
+        <div class="gr-form-group">
+          @if (!product() && !hasNoEvaluation()) {
+            <h3>This release</h3>
+          }
+          @if (products().length) {
+            <gr-form-field label="Product" for="release-product">
+              <gr-select inputId="release-product" [options]="productOptions()" [ngModel]="productId()" (ngModelChange)="chooseProduct($event)" />
+            </gr-form-field>
+          }
+          @if (!product() && packagesSettled()) {
+            <gr-form-field [label]="products().length ? 'Name' : 'Product'" for="release-product-name" required>
+              <input grInput id="release-product-name" autocomplete="off" [ngModel]="name()" (ngModelChange)="typedName.set($event)" />
+            </gr-form-field>
+          }
+
+          <app-release-build-picker
+            [project]="input.project"
+            [task]="input.task"
+            [openedEvaluation]="input.evaluation ?? null"
+            [mainBranch]="mainBranch()"
+            [preferredPackages]="preferredPackages()"
+          >
+            @if (packagesSettled()) {
+              <gr-form-field label="Version" for="release-version" required [invalid]="!!versionError() || !!existingRelease()" [error]="versionError() ?? ''">
+                <input grInput id="release-version" autocomplete="off" placeholder="2.4.0" [ngModel]="version()" (ngModelChange)="typeVersion($event)" />
+                @if (existingRelease(); as existing) {
+                  <app-version-exists-error [release]="existing" (opened)="release.set(null)" />
+                }
+              </gr-form-field>
+            }
+          </app-release-build-picker>
+          @if (changesProductPackages()) {
+            <p class="gr-form-aside">
+              Only for this release.
+              <a target="_blank" [routerLink]="links.productSettings(input.project, input.task, productId())">Product settings</a>
+            </p>
+          }
+        </div>
+
+        @if (!product() && evaluation()) {
+          <div class="gr-form-group">
+            <h3>Next releases</h3>
+            <gr-form-field>
+              <div class="automatic-release">
+                <gr-checkbox label="Create a release for every tag that matches" [ngModel]="createsTagReleases()" (ngModelChange)="createsTagReleases.set($event)" />
+                <input grInput id="release-tag-patterns" aria-label="Tag patterns" autocomplete="off"
+                       [disabled]="!createsTagReleases()" [ngModel]="tagPatterns()" (ngModelChange)="tagPatterns.set($event)" />
+              </div>
+            </gr-form-field>
+            <app-no-tag-trigger-warning
+              [project]="input.project"
+              [task]="input.task"
+              [patterns]="typedPatterns()"
+              [tagBuilds]="tagBuilds()"
+              [access]="loaded.access ?? noTaskTriggerAccess"
+            />
+            <gr-form-field>
+              <div class="automatic-release">
+                <gr-checkbox label="Check the next release on branch" [ngModel]="checksNextRelease()" (ngModelChange)="checksNextRelease.set($event)" />
+                <input grInput id="release-next-branch" aria-label="Branch of the next release" autocomplete="off"
+                       [disabled]="!checksNextRelease()" [ngModel]="nextReleaseBranch()" (ngModelChange)="typedBranch.set($event)" />
+              </div>
+            </gr-form-field>
+          </div>
+        }
+      }
+    }
+  </gr-load-state>
+  <div grDialogFooter>
+    @if (onlyEntryPoint()) {
+      <button class="plain-sbom" grButton severity="secondary" icon="download" label="Plain SBOM" aria-label="Download the plain SBOM instead" (click)="downloadPlainSbom()"></button>
+    }
+    <button grButton label="Cancel" severity="secondary" [disabled]="saving()" (click)="releaseDialog.close()"></button>
+    @if (hasNoEvaluation()) {
+      <a grButton label="Open task" [routerLink]="links.task(opened()!.project, opened()!.task)"></a>
+    } @else {
+      <button grButton icon="check" label="Create release" (grSubmit)="create()" [loading]="saving()" [disabledReason]="blockedReason()"></button>
+    }
+  </div>
+</gr-dialog>

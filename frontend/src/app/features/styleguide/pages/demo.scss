@@ -51,6 +51,14 @@ button[grButton] {
   margin-bottom: $spacing-md;
 }
 
+gr-bordered-row-list :is(gr-status-badge, button[grButton]) {
+  margin: 0;
+}
+
+gr-bordered-row-list {
+  margin-bottom: $space-block;
+}
+
 // Light specimens sit close together; heavy ones get a block of air.
 gr-copy-field,
 gr-field-row,

@@ -45,6 +45,9 @@ SPDX-License-Identifier: AGPL-3.0-only
 <h2>Message banners</h2>
 <gr-message-banner type="error">Evaluation failed: attribute not found</gr-message-banner>
 <gr-message-banner type="info">This project has no builds yet</gr-message-banner>
+<gr-message-banner type="warning">No trigger builds the tags of this task.
+  <button slot="action" grButton size="small" severity="secondary" icon="add" label="Add trigger"></button>
+</gr-message-banner>
 
 <gr-divider />
 
@@ -129,10 +132,12 @@ SPDX-License-Identifier: AGPL-3.0-only
 }
 
 <h2>Status badge</h2>
-<p><code>gr-status-badge</code> takes a phase and a label, for statuses outside evaluations such as exec jobs.</p>
+<p><code>gr-status-badge</code> takes a phase and a label, for statuses outside evaluations such as exec jobs.
+   Set <code>noBackground</code> for a state that needs no attention.</p>
 @for (phase of statusPhases; track phase) {
   <gr-status-badge [phase]="phase" [label]="phase" />
 }
+<gr-status-badge phase="success" label="success" noBackground />
 
 <h2>Progress bars</h2>
 <p>Every progress bar is a <code>gr-segmented-bar</code>. Build counts show a tooltip on hover.

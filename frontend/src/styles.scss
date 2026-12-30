@@ -12,10 +12,8 @@
 // Fonts are loaded via <link> tags in index.html
 
 // Global Styles
-html,
-body {
-  overflow-x: hidden;
-}
+html { overflow-x: hidden; }
+body { overflow-x: clip; }
 
 // The main element and its routed page fill the height between the header and footer. The footer can stay at the bottom. The router can insert the page as a sibling of the `router-outlet` element.
 .app-main {

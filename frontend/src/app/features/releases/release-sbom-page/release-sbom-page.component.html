@@ -1,0 +1,209 @@
+<!--
+SPDX-FileCopyrightText: 2026 Wavelens GmbH <info@wavelens.io>
+SPDX-License-Identifier: AGPL-3.0-only
+-->
+
+<gr-page-layout width="detail" [breadcrumb]="breadcrumb()" [title]="loaded() ? 'SBOM of ' + loaded()!.product.name : 'SBOM'" [titleSuffix]="loaded() ? (release()!.version ?? '(next release)') : undefined" [subtitle]="createdBySubtitle()" [phoneBackLabel]="phoneBackLabel()" [phoneBackDisabled]="!!allPackages()?.savingBlocksBack()" (phoneBack)="goBackToList()">
+  @if (loaded()) {
+    <gr-status-badge slot="after-title" [phase]="status().phase" [label]="status().label" />
+  }
+  @if (isReady() && unknownDependencyPackageCount(); as count) {
+    <button slot="after-title" grButton class="gr-button-padding-outside" type="button" text size="small" severity="secondary" [label]="plural(count, 'package') + ' with unknown dependencies' + (loaded()!.page.packages_being_read ? ' so far' : '')" (click)="openPackagesForFilter('unknown_dependencies')"></button>
+  }
+  @if (loaded(); as shown) {
+    <div slot="actions" class="release-actions">
+      <app-answer-history-dialog [context]="answerContext()" [page]="shown.page" />
+      <app-sbom-download-menu class="phone-icon-buttons" [project]="ids.project" [task]="ids.task" [release]="release()!" />
+      @if (canEdit()) {
+        <app-release-sbom-publish-dialog
+          [context]="answerContext()"
+          [product]="shown.product"
+          [release]="release()!"
+          [packageCount]="shown.page.packages.length"
+          [unknownDependencyPackageCount]="unknownDependencyPackageCount()"
+          [noCpeOrRegistryAddressPackageCount]="noCpeOrRegistryAddressPackageCount()"
+          [packagesBeingRead]="shown.page.packages_being_read"
+          [unreadLockFiles]="shown.page.unread_lock_files"
+          [gitHostName]="gitHostName()"
+          [canChooseCache]="canChooseCache()"
+          (published)="onPublishFinished($event)"
+          (createRelease)="actionsMenu()?.requestNewRelease()"
+          (showRowPackages)="openPackagesForFilter($event)"
+        />
+      }
+      <app-release-actions-menu
+        size="normal"
+        [project]="ids.project"
+        [task]="ids.task"
+        [product]="shown.product"
+        [release]="release()!"
+        [canEdit]="canEdit()"
+        [menuEntriesAbove]="unchangedReleaseMenuEntries()"
+        (changed)="storeChangedRelease($event)"
+        (deleted)="leaveDeletedRelease()"
+        (createRelease)="createInput.set($event)"
+      />
+    </div>
+  }
+  @if (updatesStoppedReason(); as reason) {
+    <gr-updates-stopped-warning slot="banner" [reason]="reason" (retry)="reloadAndFollowLiveUpdates()" />
+  }
+  @if (loaded() && !loadError()) {
+    <div slot="banner" class="sections" [class.is-behind-opened-entry]="!!phoneBackLabel()">
+      @if (isReady()) {
+        <app-release-sbom-progress-bars [totals]="loaded()!.page.totals" />
+      }
+      @if (hasStateNotes()) {
+        <div class="release-state" [class.release-state--centered-card]="!isReady()">
+          <app-release-status-description [project]="ids.project" [task]="ids.task" [product]="loaded()!.product" [release]="release()!" [access]="access()" />
+          <app-release-fix-actions
+            [project]="ids.project"
+            [task]="ids.task"
+            [product]="loaded()!.product"
+            [release]="release()!"
+            [access]="access()"
+            [isPrimary]="!isReady()"
+            (changed)="storeChangedRelease($event)"
+            (useAnotherBuild)="actionsMenu()?.openUseAnotherBuildDialog()"
+          />
+        </div>
+      }
+      @if (newQuestionsSinceSbomText(); as text) {
+        <p class="new-questions">
+          {{ text }}<gr-label-help
+            doc="guides/cyber-resilience-act/#4-answer-the-questions"
+            title="New questions"
+            [explanationText]="'Gradient can find more contents after an update, with a new lock file reader or in another build of this release. Undoing an answer opens its question again. SBOM ' + release()!.published!.document_version + ' stays published until an update is published.'"
+          />
+        </p>
+      }
+      @if (isReady()) {
+        <app-release-sbom-unread-lock-files-notice [project]="ids.project" [unreadLockFiles]="loaded()!.page.unread_lock_files" [canEdit]="canEdit()" />
+        <div class="tabs">
+          <gr-tab-switch underlineTabs ariaLabel="SBOM" [options]="tabOptions()" [ngModel]="selectedTab()" (ngModelChange)="selectedTab.set($event)" />
+          @if (showGroupToggleButton() && list(); as list) {
+            <button grButton class="gr-button-padding-outside" type="button" text size="small" [icon]="list.allGroupsCollapsed() ? 'unfold_more' : 'unfold_less'" [label]="list.allGroupsCollapsed() ? 'Expand all' : 'Collapse all'" (click)="list.toggleAllGroups()"></button>
+          }
+        </div>
+      }
+    </div>
+  }
+
+  <gr-load-state
+    [loading]="!loaded() && !loadError()"
+    [error]="loadError()"
+    [empty]="!loaded()"
+    loadingMessage="Loading SBOM..."
+    errorTitle="Failed to load the SBOM"
+    emptyIcon="inventory_2"
+    emptyTitle="No SBOM"
+    (retry)="load()"
+  >
+    @if (loaded(); as shown) {
+      <div class="sections">
+        @if (packagesStillReading()) {
+          <gr-empty-state icon="hourglass_empty" title="Loading packages" />
+        }
+        @if (visibleTab() === 'published-versions') {
+          <app-published-versions [context]="answerContext()" [product]="shown.product" [release]="release()!" [gitHostName]="gitHostName()" />
+        }
+        @if (visibleTab() === 'all-packages') {
+          <app-all-packages [context]="answerContext()" [page]="lastReadyPage()!" [barColorLicenses]="barColorLicenses()" [(selectedPackageId)]="selectedPackageId" [(kindFilter)]="packageKindFilter" (goToFirstOpenQuestion)="openFirstQuestionOf($event)" />
+        }
+        @if (visibleTab() === 'to-fix') {
+          @if (note(); as text) {
+            <gr-message-banner compact type="info">{{ text }}</gr-message-banner>
+          }
+          @if (questions().length) {
+            <gr-list-detail-layout [showOpenedEntry]="showsQuestion()">
+              <app-open-question-list
+                slot="list"
+                class="gr-scroll-fade-column-end"
+                [groups]="groups()"
+                [nameOf]="nameOf()"
+                [versionOf]="versionOf()"
+                [shownKeys]="shownKeys()"
+                [canEdit]="canEdit()"
+                [groupsWithLookupPackages]="groupsWithLookupPackages()"
+                [lookingUp]="lookingUp()"
+                [withoutLicense]="withoutLicense()"
+                [packagesWithoutCreator]="packagesWithoutCreator()"
+                [licenseLookupOutageText]="licenseLookupOutageText()"
+                [readAgainKeys]="readAgainKeys()"
+                [(selected)]="selected"
+                [(collapsedGroupKinds)]="collapsedGroupKinds"
+                (pick)="openQuestion($event)"
+                (acceptSuggestions)="openSuggestions($event)"
+                (answerSelected)="answerSelected($event)"
+                (lookUp)="lookUpPublicPackages()"
+              />
+              @if (canEdit()) {
+                <p slot="list" class="missing-file-link"><ng-container [ngTemplateOutlet]="missingFileLink" /></p>
+              }
+              @if (question(); as open) {
+                <app-package-question-step
+                  [project]="ids.project"
+                  [task]="ids.task"
+                  [release]="ids.release"
+                  [evaluation]="shown.page.evaluation ?? null"
+                  [question]="open"
+                  [heading]="heading()"
+                  [nameOf]="nameOf()"
+                  [packageNameWithVersion]="packageNameWithVersion()"
+                  [canEdit]="canEdit()"
+                  [manufacturer]="settings()?.manufacturer ?? null"
+                  [customLicenses]="settings()?.licenses ?? []"
+                  [readers]="settings()?.readers ?? []"
+                  [otherReleases]="otherReleases()"
+                  [releasesByVersion]="shown.page.releases_by_version"
+                  [sameAnswerFor]="several()?.questions ?? null"
+                  [saving]="saving()"
+                  [error]="errorOfQuestion()"
+                  [isLast]="isLast()"
+                  [draft]="draft()!"
+                  (draftChange)="changeDraft($event)"
+                  (save)="save()"
+                  (skip)="skip()"
+                  (readAgain)="readAgain()"
+                />
+              } @else {
+                <gr-empty-state #doneMessage flat tabindex="-1" icon="hourglass_empty" title="The file is being read again" actionLabel="All packages" (actionClick)="selectedTab.set('all-packages')" />
+              }
+            </gr-list-detail-layout>
+          } @else {
+            <div class="nothing-missing-panel">
+              <gr-empty-state
+                #doneMessage
+                flat
+                tabindex="-1"
+                [icon]="emptyFixTabPanel().icon"
+                [title]="emptyFixTabPanel().title"
+                [message]="emptyFixTabPanel().message"
+              />
+              @if (canEdit()) {
+                <p class="missing-file-link"><ng-container [ngTemplateOutlet]="missingFileLink" /></p>
+              }
+            </div>
+          }
+        }
+      </div>
+    }
+  </gr-load-state>
+</gr-page-layout>
+
+<ng-template #missingFileLink>
+  <a grButton text size="small" class="gr-button-padding-outside" [routerLink]="links.projectPage(ids.project, 'sbom')" label="Add a missing file"></a>
+</ng-template>
+
+@if (suggestionGroup(); as group) {
+  <app-group-suggestions-dialog
+    [group]="group"
+    [nameOf]="nameOf()"
+    [versionOf]="versionOf()"
+    [saving]="saving()"
+    [error]="suggestionError()"
+    (visibleChange)="suggestionKind.set(null)"
+    (accept)="acceptSuggestions($event)"
+  />
+}
+<app-create-release-dialog [(release)]="createInput" />

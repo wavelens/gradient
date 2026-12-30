@@ -1,0 +1,41 @@
+<!--
+  SPDX-FileCopyrightText: 2026 Wavelens GmbH <info@wavelens.io>
+
+  SPDX-License-Identifier: AGPL-3.0-only
+-->
+
+@let evaluationsState = evaluations.state();
+<gr-load-state
+  flat
+  titleAsParagraph
+  [loading]="!evaluationsState.value && !evaluationsState.error"
+  [error]="evaluationsState.error"
+  [empty]="!options().length"
+  loadingMessage="Loading evaluations..."
+  errorTitle="Failed to load evaluations"
+  emptyTitle="Build the task first"
+  emptyIcon="deployed_code"
+  (retry)="evaluations.retry()"
+>
+  <gr-form-field label="Built from" for="release-build">
+    <gr-select inputId="release-build" [options]="options()" [ngModel]="evaluation()?.id ?? null" (ngModelChange)="chosenEvaluation.set($event)" />
+  </gr-form-field>
+  <ng-content></ng-content>
+  @let packagesState = packages.state();
+  <gr-load-state
+    flat
+    titleAsParagraph
+    [loading]="!packagesSettled()"
+    [error]="packagesState.error"
+    [empty]="!rows().length"
+    loadingMessage="Loading packages..."
+    errorTitle="Failed to load packages"
+    emptyTitle="This evaluation found no packages"
+    emptyIcon="deployed_code"
+    (retry)="packages.retry()"
+  >
+    <gr-form-field>
+      <app-searchable-package-checklist [packages]="rows()" [selected]="selected()" (selectedChange)="select($event)" />
+    </gr-form-field>
+  </gr-load-state>
+</gr-load-state>

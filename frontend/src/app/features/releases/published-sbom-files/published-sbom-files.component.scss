@@ -1,0 +1,233 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Wavelens GmbH <info@wavelens.io>
+ *
+ * SPDX-License-Identifier: AGPL-3.0-only
+ */
+
+@use '@gradient/ui/styles/variables' as *;
+@use '@gradient/ui/styles/mixins' as *;
+
+:host {
+  display: flex;
+  flex-direction: column;
+  min-height: 100dvh;
+}
+
+.page-width {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: $spacing-xs $spacing-lg;
+  max-width: $content-width-settings;
+  margin-inline: auto;
+  padding: $spacing-md;
+}
+
+.manufacturer-header {
+  background: var(--gr-surface-sunken);
+  border-bottom: 1px solid var(--gr-border);
+}
+
+.manufacturer-name {
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.page-footer {
+  margin-block-start: auto;
+  border-top: 1px solid var(--gr-border);
+
+  .page-width { padding-block: $spacing-sm; }
+}
+
+.security-contact,
+.page-footer,
+.date,
+.help,
+.other-release {
+  color: var(--gr-text-secondary);
+  font-size: $font-size-sm;
+}
+
+.security-contact {
+  overflow-wrap: anywhere;
+
+  a { text-decoration: underline; }
+}
+
+.report-encryption-key {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  column-gap: $spacing-xs;
+}
+
+.open-questions,
+.reason,
+.help {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.newest-release {
+  margin-block-end: $spacing-lg;
+  padding: $spacing-lg;
+  @include raised-panel;
+}
+
+.newest-release-heading {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: $spacing-xs $spacing-md;
+
+  h2 {
+    margin: 0;
+    font-size: $font-size-xl;
+    overflow-wrap: anywhere;
+  }
+
+  gr-status-badge { margin-inline-end: auto; }
+
+  + .missing-contents { margin-block-start: $spacing-sm; }
+}
+
+.newest-release-files {
+  margin: $spacing-md 0;
+  padding: 0;
+  list-style: none;
+
+  li {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: $spacing-sm;
+    padding-block: $spacing-sm + $spacing-xs;
+    border-top: 1px solid var(--gr-border-subtle);
+  }
+
+  li:last-child { border-bottom: 1px solid var(--gr-border-subtle); }
+}
+
+.file-format {
+  display: flex;
+  flex: 1 1 14rem;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0 $spacing-sm;
+  font-weight: 500;
+
+  .help { font-weight: 400; }
+}
+
+gr-form-field ::ng-deep .form-field { margin-bottom: 0; }
+
+.other-releases {
+  display: grid;
+  grid-column: 1 / -1;
+  grid-template-columns: minmax(0, 1fr) 7.5rem 10rem repeat(3, auto);
+  column-gap: $spacing-md;
+}
+
+.other-release {
+  display: grid;
+  grid-column: 1 / -1;
+  grid-template-columns: subgrid;
+  grid-template-areas:
+    'version status date files files files'
+    '. . missing missing missing missing'
+    '. . signature signature signature signature';
+  align-items: center;
+  padding: ($spacing-sm + $spacing-xs) $spacing-lg;
+
+  + .other-release { border-top: 1px solid var(--gr-border-subtle); }
+
+  .missing-contents,
+  .other-release-signature {
+    width: 0;
+    min-width: 100%;
+  }
+
+  .missing-contents { grid-area: missing; }
+  .date { grid-area: date; }
+}
+
+.other-release-version {
+  margin: 0;
+  color: var(--gr-text-primary);
+  font-size: $font-size-md;
+  font-weight: 500;
+  overflow-wrap: anywhere;
+}
+
+.other-release-files {
+  display: grid;
+  grid-area: files;
+  grid-template-columns: subgrid;
+  align-items: center;
+
+  .help { padding-inline: $spacing-sm; }
+}
+
+.other-release-signature {
+  grid-area: signature;
+  margin-block-start: $spacing-md;
+}
+
+.signature-files {
+  display: flex;
+  flex-wrap: wrap;
+  gap: $spacing-md;
+  margin-block-start: $spacing-sm;
+}
+
+.older-failed { color: var(--gr-status-danger-text); }
+
+@media (max-width: $breakpoint-lg - 1px) {
+  .other-releases { grid-template-columns: minmax(0, 1fr) 7.5rem repeat(3, auto); }
+
+  .other-release {
+    grid-template-areas:
+      'version status files files files'
+      'date date date date date'
+      'missing missing missing missing missing'
+      'signature signature signature signature signature';
+  }
+}
+
+@media (max-width: $breakpoint-md - 1px) {
+  .newest-release { padding-inline: $spacing-md; }
+
+  .report-encryption-key > :first-child { flex-basis: 100%; }
+
+  .newest-release-files li .gr-button--text { margin-inline: (-$spacing-md) auto; }
+
+  .other-releases { grid-template-columns: 6.5rem minmax(0, 1fr); }
+
+  .other-release {
+    grid-template-areas:
+      'version status'
+      'date date'
+      'missing missing'
+      'files files'
+      'signature signature';
+    row-gap: $spacing-xs;
+    padding-inline: $spacing-md;
+  }
+
+  .other-release-files {
+    display: flex;
+    flex-wrap: wrap;
+    margin-block: (-$spacing-xs) (-$spacing-sm);
+
+    > :first-child {
+      flex: 0 0 7rem;
+      justify-content: start;
+    }
+  }
+
+  .signature-files { gap: 0; }
+
+  .other-release-signature { margin-block: $spacing-sm (-$spacing-sm); }
+}

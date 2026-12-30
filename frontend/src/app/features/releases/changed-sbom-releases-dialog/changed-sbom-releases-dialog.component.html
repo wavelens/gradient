@@ -1,0 +1,71 @@
+<!--
+  SPDX-FileCopyrightText: 2026 Wavelens GmbH <info@wavelens.io>
+
+  SPDX-License-Identifier: AGPL-3.0-only
+-->
+
+<gr-dialog #updatesDialog header="Publish updates" width="560px" [(visible)]="visible" (hide)="hide.emit()" [error]="error()" [busy]="publishing()"
+           [confirmDiscard]="!isFinished() && !!reason().trim()">
+  @if (results().length) {
+    <ul class="publish-results" role="status">
+      @for (result of resultRows(); track result.id) {
+        <li>
+          <gr-icon size="sm" [name]="result.failed ? 'error' : 'check_circle'" [class]="result.failed ? 'is-failed' : 'is-published'" />
+          <strong>{{ result.version }}</strong>&ngsp;<span>{{ result.text }}</span>
+        </li>
+      }
+    </ul>
+  }
+  @if (!isFinished()) {
+    <gr-load-state
+      flat
+      titleAsParagraph
+      [loading]="!releases() && !loadError()"
+      [error]="loadError()"
+      [empty]="!rows().length"
+      loadingMessage="Loading changed releases..."
+      errorTitle="Failed to load changed releases"
+      emptyIcon="check_circle"
+      emptyTitle="All published SBOMs are up to date"
+      (retry)="load()"
+    >
+      <div class="gr-form-group">
+        <gr-form-field>
+          <div #releaseList class="gr-checkbox-list" role="group" tabindex="-1" aria-label="Changed releases">
+            @for (row of shownReleases(); track row.id) {
+              <gr-checkbox dimLabelWhenDisabled label=" " [ngModel]="row.ticked" (ngModelChange)="tick(row.id, $event)" [disabled]="!!row.cannotPublishReason || publishing()">
+                <strong>{{ row.version }}</strong>&ngsp;<gr-status-badge [phase]="row.status.phase" [label]="row.status.label" [noBackground]="row.status.phase === 'success'" />&ngsp;
+                @if (row.cannotPublishReason; as text) {
+                  <span class="cannot-publish-reason">{{ text }}</span>
+                }
+              </gr-checkbox>
+            }
+          </div>
+          @if (shownReleases().length < rows().length) {
+            <button grButton type="button" text size="small" icon="expand_more" [label]="'Show all ' + rows().length" (click)="showAllReleases()"></button>
+          }
+        </gr-form-field>
+        @if (needsReason()) {
+          <gr-form-field label="Reason for the missing data" for="publish-updates-reason" required>
+            <textarea grInput id="publish-updates-reason" rows="2" [ngModel]="reason()" (ngModelChange)="reason.set($event)"></textarea>
+          </gr-form-field>
+        }
+      </div>
+      @if (progress(); as text) {
+        <p class="progress" role="status">{{ text }}</p>
+      }
+    </gr-load-state>
+  }
+  <div grDialogFooter>
+    @if (isFinished() || (releases() && !rows().length)) {
+      <button grButton label="Close" severity="secondary" (click)="updatesDialog.close()"></button>
+      @if (hasFailedRelease()) {
+        <button grButton icon="refresh" label="Try again" [loading]="publishing()" (click)="tryFailedReleasesAgain()"></button>
+      }
+    } @else {
+      <button grButton label="Cancel" severity="secondary" [disabled]="publishing()" (click)="updatesDialog.close()"></button>
+      <button grButton icon="publish" [label]="publishLabel()" [loading]="publishing()" [disabledReason]="blockedReason()"
+              (grSubmit)="publish()"></button>
+    }
+  </div>
+</gr-dialog>

@@ -40,6 +40,12 @@
                   [routerLink]="links.taskPage(projectName, taskName, 'settings')"></a>
         }
       }
+      @if (releasesButtonVisible()) {
+        <a grButton label="Releases" icon="sell" severity="secondary" [badge]="totalReleasesToFix()"
+           [badgeLabel]="totalReleasesToFix() === 1 ? 'release to fix' : 'releases to fix'"
+           [badgeWarning]="hasUnpublishedSbomReadFailure() ? 'Reading failed' : null"
+           [routerLink]="links.releases(projectName, taskName)"></a>
+      }
       <a grButton label="Metrics" icon="show_chart" severity="secondary"
               [routerLink]="links.taskPage(projectName, taskName, 'metrics')"></a>
       <button grButton label="Copy link or CLI" icon="content_copy" severity="secondary" (click)="copyMenu.toggle($event)"></button>
@@ -496,3 +502,5 @@
     </div>
   </gr-dialog>
 }
+
+<app-create-release-dialog [(release)]="createReleaseDialogInput" />

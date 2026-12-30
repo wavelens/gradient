@@ -1,0 +1,61 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Wavelens GmbH <info@wavelens.io>
+ *
+ * SPDX-License-Identifier: AGPL-3.0-only
+ */
+
+@use '@gradient/ui/styles/variables' as *;
+
+:host {
+  container-type: inline-size;
+  display: grid;
+  gap: $spacing-lg;
+  min-width: 0;
+
+  ::ng-deep .form-field { margin-bottom: 0; }
+}
+
+.package {
+  display: grid;
+  grid-template-columns: minmax(0, 2fr) minmax(0, 1fr) minmax(0, 3fr) auto;
+  gap: $spacing-md $spacing-sm;
+
+  > button {
+    grid-area: 1 / 4;
+    align-self: start;
+    margin-top: calc(1.5rem + #{$space-pair});
+  }
+
+  > .creator { grid-column: 1 / 3; }
+
+  @container (max-width: 560px) {
+    grid-template-columns: repeat(2, minmax(0, 1fr)) auto;
+
+    > app-spdx-license-search-box { grid-column: 1 / 3; }
+    > .creator { grid-column: 1; }
+    > button { grid-area: 1 / 3; }
+  }
+
+  @container (max-width: 400px) {
+    grid-template-columns: minmax(0, 1fr) auto;
+
+    > gr-form-field,
+    > app-spdx-license-search-box { grid-column: 1; }
+    > button { grid-area: 1 / 2; }
+  }
+}
+
+details {
+  grid-column: 1 / -1;
+}
+
+.ids {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr));
+  gap: $spacing-md $spacing-sm;
+  margin-top: $spacing-sm;
+}
+
+.add {
+  justify-self: start;
+}

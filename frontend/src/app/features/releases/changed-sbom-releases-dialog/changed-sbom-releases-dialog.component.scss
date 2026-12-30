@@ -1,0 +1,49 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Wavelens GmbH <info@wavelens.io>
+ *
+ * SPDX-License-Identifier: AGPL-3.0-only
+ */
+
+@use '@gradient/ui/styles/variables' as *;
+
+gr-checkbox ::ng-deep .gr-checkbox__label {
+  display: grid;
+  flex: 1;
+  grid-template-columns: 8rem 6rem minmax(0, 1fr);
+  gap: 0 $spacing-md;
+  align-items: baseline;
+  overflow-wrap: anywhere;
+
+  @media (max-width: $breakpoint-sm) {
+    display: flex;
+    flex-wrap: wrap;
+  }
+}
+
+.cannot-publish-reason {
+  color: var(--gr-text-secondary);
+  font-size: $font-size-sm;
+}
+
+.progress {
+  margin: 0;
+}
+
+.publish-results {
+  display: grid;
+  gap: $spacing-sm;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+
+  li {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: $spacing-xs $spacing-sm;
+    overflow-wrap: anywhere;
+  }
+
+  .is-published { color: var(--gr-status-success-text); }
+  .is-failed { color: var(--gr-status-danger-text); }
+}

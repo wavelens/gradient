@@ -1,0 +1,18 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Wavelens GmbH <info@wavelens.io>
+ *
+ * SPDX-License-Identifier: AGPL-3.0-only
+ */
+
+@use '@gradient/ui/styles/variables' as *;
+
+:host {
+  display: block;
+  min-width: 0;
+}
+
+.product-actions {
+  display: flex;
+  align-items: center;
+  gap: $spacing-sm;
+}

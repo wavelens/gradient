@@ -1,0 +1,226 @@
+<!--
+SPDX-FileCopyrightText: 2026 Wavelens GmbH <info@wavelens.io>
+SPDX-License-Identifier: AGPL-3.0-only
+-->
+
+<header>
+  <h2 #headingElement tabindex="-1" [id]="group + '-heading'">{{ heading() }}</h2>
+  @if (path().start.length > 1 || path().hidden) {
+    <p class="path">
+      <span class="sr-only">Path from the product: </span>
+      @for (name of path().start; track $index) {
+        @if ($index) { <span aria-hidden="true">›</span> }
+        <span>{{ name }}</span>
+      }
+      @if (path().hidden) {
+        <span aria-hidden="true">›</span>
+        <button grButton type="button" text size="small" severity="secondary" [label]="path().hidden + ' more'" (click)="pathOpen.set(true)"></button>
+        @for (name of path().end; track $index) {
+          <span aria-hidden="true">›</span>
+          <span>{{ name }}</span>
+        }
+      }
+    </p>
+  }
+  @if (sameAnswerFor()) {
+    <p class="fact">{{ selectedNames() }}</p>
+  } @else {
+    @if (shownFilePath(); as file) {
+      <p class="fact">File: {{ toDisplayFilePath(file, question().same_display_paths) }}</p>
+    }
+    @if (registryPage(); as page) {
+      <p class="fact"><a [href]="page.address" target="_blank" rel="noopener noreferrer">Package page on {{ page.registry }}</a></p>
+    }
+    @if (namesOfSharedQuestion(); as names) {
+      <p class="fact">{{ question().file ? 'Same file in' : 'Also for' }} {{ names }}</p>
+    }
+    @for (licenseName of question().non_spdx_license_names; track $index) {
+      <p class="fact">License name in {{ formatFoundPlace(licenseName, question().non_spdx_license_names) }}: {{ licenseName.value }}</p>
+    }
+    @if (remainingFiles(); as files) {
+      <app-remaining-source-files [files]="files" />
+    }
+    @if (missingNames(); as missing) {
+      <p class="fact">Missing in the list: {{ missing }}</p>
+    }
+    @if (failedReaderText(); as text) {
+      <p class="fact">{{ text }}</p>
+    }
+  }
+  @for (line of earlierAnswerLines(); track line) {
+    <p class="fact">{{ line }}</p>
+  }
+  @for (file of licenseFiles(); track file.path) {
+    <details>
+      <summary>Read {{ licenseFilePaths()[$index] }}</summary>
+      <pre grScrollRegion>{{ file.text }}</pre>
+    </details>
+  }
+</header>
+
+@if (isChecksum()) {
+  <p class="fact">
+    The file is gone from the caches.<gr-label-help doc="guides/cyber-resilience-act/#4-answer-the-questions" title="Missing checksum" explanationText="Read the release again to look for the file once more." />
+  </p>
+  @if (canEdit()) {
+    <div class="actions">
+      <button grButton type="button" icon="refresh" label="Read again" [loading]="saving()" (click)="readAgain.emit()"></button>
+      @if (!isLast()) {
+        <button grButton type="button" severity="secondary" label="Skip" (click)="skip.emit()"></button>
+      }
+    </div>
+  }
+} @else if (canEdit()) {
+  <form (ngSubmit)="trySave()">
+    @if (onlyChoice(); as choice) {
+      <ng-container *ngTemplateOutlet="fields; context: { $implicit: choice }" />
+    } @else {
+      <div class="choices" role="radiogroup" [attr.aria-labelledby]="group + '-heading'">
+        @for (option of choices(); track option.choice) {
+          <app-answer-option-row [group]="group" [value]="option.choice" [label]="option.label" [explanation]="option.explanation"
+                                 [selected]="draft().choice === option.choice" (choose)="choose(option.choice)">
+            @if (draft().choice === option.choice) {
+              <ng-container *ngTemplateOutlet="fields; context: { $implicit: option.choice }" />
+            }
+          </app-answer-option-row>
+        }
+      </div>
+    }
+    @if (!sameAnswerFor()) {
+      @for (id of question().same_license_file; track id) {
+        <gr-checkbox [label]="'Also for ' + packageNameWithVersion()(id) + ', which has the same ' + fileName() + lookedUpLicenseSuffix(id)" [ngModel]="!uncheckedPackages().includes(id)"
+                     [ngModelOptions]="{ standalone: true }" (ngModelChange)="setManualPackageTick(id, $event)" />
+      }
+    }
+    @if (releasesToOffer().length) {
+      <app-other-releases-choice [releases]="releasesToOffer()" [selected]="draft().otherReleases" (selectedChange)="change({ otherReleases: $event })" />
+    }
+    <p class="error" role="alert">{{ shownError() }}</p>
+    <div class="actions">
+      <button grButton type="submit" icon="check" [label]="isLast() ? 'Save' : 'Save and next'" [loading]="saving() || saveWait.saveWaitingForLicenseLists()"></button>
+      @if (!isLast()) {
+        <button grButton type="button" severity="secondary" label="Skip" (click)="skip.emit()"></button>
+      }
+      <span class="fact">{{ releaseScopeText() }}</span>
+    </div>
+  </form>
+} @else {
+  @for (option of choices(); track option.choice) {
+    @if (option.choice.startsWith('suggestion:')) {
+      <p class="suggestion">{{ option.label }}<span class="fact">{{ option.explanation }}</span></p>
+    }
+  }
+  <p class="fact">Only people who can edit products can answer.</p>
+}
+
+@if (details.error()) {
+  <div class="actions">
+    <span class="fact">The details of this package could not be loaded.</span>
+    <button grButton type="button" size="small" severity="secondary" icon="refresh" label="Try again" (click)="details.reload()"></button>
+  </div>
+}
+@if (shownDetails(); as loaded) {
+  <app-package-details [details]="loaded" />
+}
+
+<ng-template #fields let-choice>
+  @switch (choice) {
+    @case ('manufacturer') {
+      @if (manufacturerAccess().managed) {
+        <p class="fact">{{ managedReason }}</p>
+      }
+      <gr-form-field label="Company" for="manufacturer-company">
+        <input grInput id="manufacturer-company" name="company" autocomplete="organization" [appManagedDisable]="manufacturerAccess()" [ngModel]="manufacturerForDisplay().company" (ngModelChange)="change({ company: $event })" />
+      </gr-form-field>
+      <gr-form-field label="Website or email" for="manufacturer-contact">
+        <input grInput id="manufacturer-contact" name="contact" autocomplete="off" [appManagedDisable]="manufacturerAccess()" [ngModel]="manufacturerForDisplay().contact" (ngModelChange)="change({ contact: $event })" />
+      </gr-form-field>
+      <gr-form-field label="Contact for security problems" for="manufacturer-security-contact" hint="Empty: the same contact">
+        <input grInput id="manufacturer-security-contact" name="securityContact" autocomplete="off" [appManagedDisable]="manufacturerAccess()" [ngModel]="manufacturerForDisplay().securityContact" (ngModelChange)="change({ securityContact: $event })" />
+      </gr-form-field>
+    }
+    @case ('license') {
+      <app-spdx-license-search-box
+        [expression]="draft().license" (expressionChange)="change({ license: $event })"
+        [typedText]="draft().typedLicense" (typedTextChange)="change({ typedLicense: $event })"
+        [customLicenses]="customLicenses()"
+        (createCustomLicense)="change({ choice: 'own_license', licenseName: draft().licenseName || $event })"
+      />
+    }
+    @case ('own_license') {
+      <app-own-license-form
+        [needsCompany]="!manufacturer()?.name" [companyAccess]="manufacturerAccess()"
+        [name]="draft().licenseName" (nameChange)="change({ licenseName: $event })"
+        [text]="draft().licenseText" (textChange)="change({ licenseText: $event })"
+        [company]="draft().company" (companyChange)="change({ company: $event })"
+      />
+    }
+    @case ('creator') {
+      <gr-form-field label="Company, project or person" for="creator-name">
+        <input grInput id="creator-name" name="creatorName" autocomplete="off" [ngModel]="draft().creatorName" (ngModelChange)="change({ creatorName: $event })" />
+      </gr-form-field>
+      <gr-form-field label="Website or email" for="creator-contact">
+        <input grInput id="creator-contact" name="creatorContact" autocomplete="off" [ngModel]="draft().contact" (ngModelChange)="change({ contact: $event })" />
+      </gr-form-field>
+    }
+    @case ('version') {
+      <gr-form-field [label]="fieldLabels[question().field]" for="typed-version">
+        <input grInput id="typed-version" name="version" autocomplete="off" [ngModel]="draft().version" (ngModelChange)="change({ version: $event })" />
+      </gr-form-field>
+    }
+    @case ('choose_columns') {
+      <app-reader-file-step
+        [reader]="reader()" [changedReader]="draft().changedReader" [packageName]="packageName()"
+        [filePattern]="draft().filePattern" (filePatternChange)="change({ filePattern: $event })"
+        [onlyInPackage]="draft().onlyInPackage" (onlyInPackageChange)="change({ onlyInPackage: $event })"
+        (changeReader)="changeReader($event)"
+      />
+      <app-lock-file-column-meaning-chooser [file]="shownFile()" [settings]="draft().columns" (settingsChange)="change({ columns: $event })" (useProgram)="switchToProgramUpload()" />
+    }
+    @case ('upload_reader') {
+      <app-reader-file-step
+        isProgram
+        [reader]="reader()" [changedReader]="draft().changedReader" [packageName]="packageName()"
+        [filePattern]="draft().filePattern" (filePatternChange)="change({ filePattern: $event })"
+        [onlyInPackage]="draft().onlyInPackage" (onlyInPackageChange)="change({ onlyInPackage: $event })"
+        (changeReader)="changeReader($event)"
+      />
+      <app-file-chooser label="Choose program" accept=".wasm" [file]="draft().file" (fileChange)="change({ file: $event })" />
+    }
+    @case ('upload_sbom') {
+      <app-file-chooser label="Choose SBOM" accept=".json,.xml,.cdx,.spdx" [file]="draft().file" (fileChange)="change({ file: $event })" />
+      @if (chosenSbomSummary(); as text) {
+        <p class="fact" role="status">{{ text }}</p>
+      }
+    }
+    @case ('lists_no_packages') {
+      <gr-form-field label="Reason" for="no-packages-reason">
+        <input grInput id="no-packages-reason" name="reason" autocomplete="off" placeholder="Only settings for tests" [ngModel]="draft().reason" (ngModelChange)="change({ reason: $event })" />
+      </gr-form-field>
+    }
+    @case ('packages') {
+      <app-manual-package-list
+        [customLicenses]="customLicenses()" [notDelivered]="isNotDelivered()" [allowEmptyList]="question().kind.type === 'added_packages_need_review'"
+        [packages]="draft().packages" (packagesChange)="change({ packages: $event })"
+      />
+    }
+    @case ('package_of') {
+      <gr-form-field label="Package">
+        <gr-select name="otherPackage" [options]="otherPackages.hasValue() ? otherPackages.value() : []"
+                   [placeholder]="otherPackages.isLoading() ? 'Loading packages…' : 'Choose a package'"
+                   [ngModel]="draft().otherPackage" (ngModelChange)="change({ otherPackage: $event })" />
+      </gr-form-field>
+    }
+    @case ('libraries') {
+      <gr-form-field label="Static libraries that the build had available"
+                     [hint]="packagesDifferInLibraries() ? 'The form can save a checked library only for the selected packages that contain that library.' : undefined">
+        <div class="libraries">
+          @for (library of libraries(); track library) {
+            <gr-checkbox [label]="libraryCheckboxText(library)" [ngModel]="draft().checkedLibraryNames.includes(library)" [ngModelOptions]="{ standalone: true }"
+                         (ngModelChange)="toggle(library, $event)" />
+          }
+        </div>
+      </gr-form-field>
+    }
+  }
+</ng-template>

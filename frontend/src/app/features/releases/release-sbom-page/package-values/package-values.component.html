@@ -1,0 +1,84 @@
+<!--
+SPDX-FileCopyrightText: 2026 Wavelens GmbH <info@wavelens.io>
+SPDX-License-Identifier: AGPL-3.0-only
+-->
+
+<header>
+  <h2 #headingElement tabindex="-1">{{ package().name }} <span class="secondary">{{ package().version }}</span></h2>
+  @if (path()) {
+    <p class="secondary">{{ path() }}</p>
+  }
+  @if (package().question_count) {
+    <div class="open-questions">
+      <gr-status-badge phase="action-needed" [label]="package().question_count + ' to fix'" noBackground />
+      <button grButton type="button" text size="small" icon="arrow_forward" label="Show question" (click)="goToFirstOpenQuestion.emit(package().id)"></button>
+    </div>
+  }
+</header>
+
+@if (shownDetails(); as details) {
+  <dl>
+    @for (row of values(); track $index) {
+      <div>
+        <dt>{{ row.label }}</dt>
+        <dd>
+          <span [class.secondary]="!row.value">{{ row.value ?? (row.field === 'license' || row.field === 'creator' ? 'Missing' : 'None') }}</span>
+          @if (context().canEdit) {
+            <button grButton type="button" text size="small" severity="secondary" [icon]="row.value ? 'edit' : 'add'" [label]="row.value ? 'Change' : 'Add'" [attr.aria-label]="(row.value ? 'Change ' : 'Add ') + row.label"
+                    (click)="change(row.field, row.question)"></button>
+          }
+          @if (row.origin) {
+            <span class="secondary origin">{{ row.origin }}</span>
+          }
+        </dd>
+      </div>
+    }
+    @if (details.unknown_dependency_reason; as reason) {
+      <div>
+        <dt>Dependencies</dt>
+        <dd>
+          <span>Unknown<gr-label-help doc="guides/cyber-resilience-act/#unknown-dependencies" title="Unknown dependencies" explanationText="The file shows unknown dependencies for this package. This status doesn't need an answer and the SBOM can still be complete. A supplier's SBOM can fill them in, as can a lock file with a dependency list, such as Cargo.lock." /></span>
+          <span class="secondary origin">{{ formatUnknownReason(reason) }}</span>
+        </dd>
+      </div>
+    }
+    @if (usedBy().length) {
+      <div>
+        <dt>Used by</dt>
+        <dd class="users">
+          @for (user of usedBy(); track user.id) {
+            <button grButton type="button" text size="small" severity="secondary" [label]="user.name" (click)="packageSelected.emit(user.id)"></button>
+          }
+          @if (moreUsers()) {
+            <button grButton type="button" text size="small" icon="expand_more" [label]="moreUsers() + ' more'" (click)="showMoreUsers()"></button>
+          }
+        </dd>
+      </div>
+    }
+  </dl>
+  @if (context().canEdit) {
+    <div class="actions">
+      <button grButton type="button" size="small" severity="secondary" icon="add" label="Add packages" (click)="openDialog('add', details)"></button>
+      @if (!isRoot()) {
+        <button grButton type="button" size="small" severity="secondary" icon="remove" label="Not part of the product" (click)="openDialog('remove', details)"></button>
+      }
+    </div>
+  }
+  @if (filesAndPaths(); as files) {
+    <app-package-details [details]="files" />
+  }
+} @else if (details.error()) {
+  <div class="actions">
+    <span class="secondary">Failed to load the values for this package.</span>
+    <button grButton type="button" size="small" severity="secondary" icon="refresh" label="Try again" (click)="details.reload()"></button>
+  </div>
+} @else {
+  <p class="secondary" role="status">Loading…</p>
+}
+@if (dialog(); as opened) {
+  @if (opened.type === 'add') {
+    <app-add-package-dialog [context]="context()" [details]="dialogDetails()!" [missingPackageText]="missingPackageText()" (hide)="dialog.set(null)" />
+  } @else {
+    <app-remove-package-dialog [context]="context()" [package]="opened.package" [missingPackageText]="missingPackageText()" (hide)="dialog.set(null)" />
+  }
+}

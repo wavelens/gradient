@@ -1,0 +1,106 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Wavelens GmbH <info@wavelens.io>
+ *
+ * SPDX-License-Identifier: AGPL-3.0-only
+ */
+
+@use '@gradient/ui/styles/variables' as *;
+@use '@gradient/ui/styles/mixins' as *;
+
+:host {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: $spacing-lg;
+}
+
+h2,
+p {
+  margin: 0;
+}
+
+h2 {
+  color: var(--gr-text-primary);
+  font-size: $font-size-lg;
+}
+
+p {
+  overflow-wrap: anywhere;
+}
+
+.muted {
+  color: var(--gr-text-secondary);
+  font-size: $font-size-sm;
+}
+
+.customer-page {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: $spacing-sm $spacing-md;
+
+  gr-copy-field {
+    flex: 1 1 20rem;
+    min-width: 0;
+  }
+}
+
+.versions {
+  @include raised-panel;
+
+  margin: 0;
+  padding: 0;
+  list-style: none;
+
+  > li {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: $spacing-sm;
+    padding: $spacing-lg;
+    border-bottom: 1px solid var(--gr-border-subtle);
+
+    &:last-child {
+      border-bottom: 0;
+    }
+  }
+}
+
+header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: $spacing-sm $spacing-md;
+
+  gr-status-badge { margin-inline-end: auto; }
+}
+
+.files {
+  display: flex;
+  gap: $spacing-sm;
+}
+
+.attachment {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: $spacing-xs $spacing-md;
+}
+
+.signature {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: center;
+  gap: $spacing-sm $spacing-md;
+  padding-top: $spacing-sm;
+}
+
+@media (max-width: $breakpoint-md - 1px) {
+  .versions > li {
+    padding: $spacing-md;
+  }
+}
+
+@media (max-width: $breakpoint-sm) {
+  .signature {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

@@ -1,0 +1,78 @@
+<!--
+  SPDX-FileCopyrightText: 2026 Wavelens GmbH <info@wavelens.io>
+
+  SPDX-License-Identifier: AGPL-3.0-only
+-->
+
+<gr-bordered-row-list [title]="product().name" [columnHeadingsId]="rows().length ? columnHeadingsId() : undefined">
+  @if (releasesToFixLabel(); as text) {
+    <gr-status-badge slot="after-title" phase="action-needed" [label]="text" />
+  }
+  <div slot="actions" class="product-actions phone-icon-buttons gr-button-padding-outside">
+    <a grButton text size="small" severity="secondary" icon="settings" label="Settings" [attr.aria-label]="'Settings of ' + product().name"
+       [routerLink]="links.productSettings(project(), task(), product().id)"></a>
+    <gr-menu-button text [items]="menuItems()" [label]="'Actions for ' + product().name" />
+  </div>
+
+  @for (row of rows(); track row.release.id) {
+    <gr-entry-row [link]="row.link" [isDone]="row.status.phase === 'success'" [isBranchEntry]="!row.release.version">
+      {{ row.heading }}
+      <gr-status-badge slot="status" [phase]="row.status.phase" [label]="row.status.label" [noBackground]="row.status.phase === 'success'" />
+      @if (row.builtFrom) {
+        <span slot="source" class="mono">{{ row.builtFrom }}</span>
+      }
+      @if (row.published; as published) {
+        <span slot="date"><span class="phone-sr-only">Published </span>{{ published.day }}</span>
+      }
+      @if (row.published; as published) {
+        <span slot="date-detail">SBOM {{ published.documentVersion }}{{ row.release.changed_since_published ? ' · Changed since' : '' }}</span>
+      } @else {
+        <span slot="status" class="sr-only">Not published</span>
+      }
+      @if (row.hasNotes) {
+        <app-release-status-description slot="description" [project]="project()" [task]="task()" [product]="product()" [release]="row.release" [access]="access()" />
+      }
+      @if (row.hasFixButton) {
+        <app-release-fix-actions
+          slot="action"
+          text
+          [project]="project()"
+          [task]="task()"
+          [product]="product()"
+          [release]="row.release"
+          [access]="access()"
+          (changed)="releaseChanged.emit($event); focusReleaseLink($event.id)"
+          (useAnotherBuild)="openUseAnotherBuildDialog(row.release.id)"
+        />
+      }
+      @if (access().canEditProducts) {
+        <app-release-actions-menu
+          slot="menu"
+          text
+          [project]="project()"
+          [task]="task()"
+          [product]="product()"
+          [release]="row.release"
+          (changed)="releaseChanged.emit($event)"
+          (dialogClosedFocusReturned)="focusReleaseLink(row.release.id)"
+          (deleted)="releaseDeleted.emit($event)"
+          (createRelease)="createRelease.emit($event)"
+        />
+      }
+    </gr-entry-row>
+  }
+
+  @if (!rows().length) {
+    <gr-empty-state slot="footer" flat titleAsParagraph icon="inventory_2" title="No release yet">
+      @if (access().canEditProducts) {
+        <button slot="action" grButton icon="add" label="New release" (click)="requestNewRelease()"></button>
+      }
+    </gr-empty-state>
+  } @else if (hasOlder()) {
+    <button slot="footer" grButton text size="small" icon="expand_more" label="Show older" [loading]="loadingOlder()" (click)="showOlder.emit()"></button>
+  }
+</gr-bordered-row-list>
+
+@if (updatesDialog()) {
+  <app-changed-sbom-releases-dialog [product]="product()" (hide)="updatesDialog.set(false)" (published)="productChanged.emit()" />
+}

@@ -1,0 +1,55 @@
+<!--
+  SPDX-FileCopyrightText: 2026 Wavelens GmbH <info@wavelens.io>
+
+  SPDX-License-Identifier: AGPL-3.0-only
+-->
+
+<gr-page-layout width="detail" [breadcrumb]="breadcrumb()" title="Releases">
+  @if (canEditProducts() && hasProductRelease()) {
+    <button slot="actions" grButton icon="add" label="New release" (click)="openNewRelease()"></button>
+  }
+  @if (liveUpdatesStopped()) {
+    <gr-updates-stopped-warning slot="banner" reason="The server closed the live connection." (retry)="reloadAndFollowLiveUpdates()" />
+  }
+  <gr-load-state
+    [loading]="!products() && !loadError()"
+    [error]="loadError()"
+    [empty]="!products()?.length"
+    loadingMessage="Loading releases..."
+    errorTitle="Failed to load releases"
+    emptyIcon="inventory_2"
+    emptyTitle="No release yet"
+    (retry)="load()"
+  >
+    @if (canEditProducts()) {
+      <button slot="empty-action" grButton icon="add" label="New release" (click)="openNewRelease()"></button>
+    }
+    @for (tag of buildingTags(); track tag.evaluation) {
+      <gr-message-banner type="info">
+        <a [routerLink]="links.task(project, task, tag.evaluation)">{{ tag.tag }} is being built</a>
+      </gr-message-banner>
+    }
+    @if (hasProductRelease()) {
+      <gr-row-list-column-headings [id]="columnHeadingsId" [headings]="columnHeadings()" />
+    }
+    @for (section of sections(); track section.product.id) {
+      <app-product-releases
+        [project]="project"
+        [task]="task"
+        [product]="section.product"
+        [releases]="section.releases"
+        [hasOlder]="section.hasOlder"
+        [loadingOlder]="loadingOlder().has(section.product.id)"
+        [access]="access()"
+        [columnHeadingsId]="columnHeadingsId"
+        (releaseChanged)="storeChangedRelease($event)"
+        (releaseDeleted)="removeRelease($event)"
+        (productChanged)="reloadSoon()"
+        (createRelease)="openNewRelease($event)"
+        (showOlder)="showOlder(section.product)"
+      />
+    }
+  </gr-load-state>
+</gr-page-layout>
+
+<app-create-release-dialog [(release)]="createInput" />

@@ -223,6 +223,15 @@ describe('WebhooksComponent', () => {
     );
   });
 
+  it('offer Release SBOM ready or failed', () => {
+    const { fixture, component } = setup({ webhookScope: 'project' }, { project: 'p' }, () => of([hook]), [{ name: 'release.collection_finished', durable: true }]);
+    component.startCreate();
+    fixture.detectChanges();
+    const text = document.querySelector('.gr-dialog')?.textContent;
+    expect(text).toContain('Release');
+    expect(text).toContain('SBOM ready or failed');
+  });
+
   it('keeps subscribed events outside the scope visible in the globs field', () => {
     const { component, service } = setup({ webhookScope: 'team' }, { team: 'platform' });
     component.startEdit({ ...hook, events: ['team.worker.create', 'evaluation.completed', 'build.*'] });

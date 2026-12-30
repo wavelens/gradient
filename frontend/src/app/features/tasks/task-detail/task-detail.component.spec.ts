@@ -21,11 +21,13 @@ import { StarsService } from '@core/services/stars.service';
 import { LiveEvent, LiveService } from '@core/services/live.service';
 import { NotifyService } from '@core/services/notify.service';
 import { ApiError } from '@core/services/api.service';
+import { SbomApiService } from '@core/services/sbom-api.service';
 import { AccessState } from '@core/models/access.model';
-import { BuildStatusCounts, EntryPointSummary, EvaluationSummary, ProjectReadinessResponse, TaskDetailsResponse } from '@core/models';
+import { BuildStatusCounts, EntryPointSummary, EvaluationSummary, ProjectReadinessResponse, ReleaseSummary, TaskDetailsResponse, TaskProductsResponse } from '@core/models';
 import { ConfirmService, type ConfirmRequest } from '@shared/confirm';
 import { monthDayClockTime } from '@shared/text';
-import { CopyMenuService } from '@shared/routing';
+import { buildProduct, buildReleaseSummary } from '@shared/releases/release.testing';
+import { CopyMenuService, links } from '@shared/routing';
 
 const projectReadinessResponseWithNoRegisteredWorker: ProjectReadinessResponse = {
   ready: false,
@@ -67,6 +69,8 @@ function evalSummary(
     id,
     commit: 'abc1234def5678',
     commit_message: null,
+    git_ref: null,
+    release_ready: false,
     status,
     wildcard: 'packages.x86_64-linux.**',
     trigger: null,
@@ -91,7 +95,7 @@ function evalSummary(
 function activatedRouteStub(access: AccessState, query: BehaviorSubject<ParamMap>, task: unknown): ActivatedRoute {
   return {
     snapshot: {
-      paramMap: convertToParamMap({ project: 'acme', task: 'demo' }),
+      paramMap: convertToParamMap({ project: 'acme', task: (task as { name: string }).name }),
     },
     queryParamMap: query,
     data: of({}),
@@ -153,6 +157,9 @@ type SetupOverrides = Partial<{
   primary: Partial<EvaluationSummary>;
   repository: string;
   task: Partial<TaskDetailsResponse>;
+  getTaskProducts: () => Observable<Partial<TaskProductsResponse>>;
+  getEvaluationReleases: (evaluation: string) => Observable<ReleaseSummary[]>;
+  getBuildReleases: (build: string) => Observable<ReleaseSummary[]>;
 }>;
 
 function resolvedTask(access: AccessState, overrides: SetupOverrides) {
@@ -224,6 +231,11 @@ function setup(
         liveConnectionChange.fn = onChange;
         return frames;
       } } },
+      { provide: SbomApiService, useValue: {
+        getTaskProducts: serviceOverrides.getTaskProducts ?? (() => of({ products: [], building_tags: [] })),
+        getEvaluationReleases: serviceOverrides.getEvaluationReleases ?? (() => of([])),
+        getBuildReleases: serviceOverrides.getBuildReleases ?? (() => of([])),
+      } },
       { provide: NotifyService, useValue: notify },
       { provide: ConfirmService, useValue: { confirm } },
     ],
@@ -2588,5 +2600,154 @@ describe('TaskDetailComponent two-part run button', () => {
     runButtonParts(fixture)[0].click();
     expect(start).not.toHaveBeenCalled();
     expect(fixture.componentInstance.runDialogOpen()).toBe(true);
+  });
+});
+
+describe('TaskDetailComponent - releases', () => {
+  const reader = { managed: false, canEdit: false, canTrigger: false };
+  const editor: Partial<TaskDetailsResponse> = { permissions: ['editProducts'] };
+  const releasable: Partial<EvaluationSummary> = { release_ready: true };
+  const createItem = (fixture: ComponentFixture<TaskDetailComponent>) =>
+    fixture.componentInstance.panelMenuModel().find((item) => item.label === 'Create release');
+  const openItems = (fixture: ComponentFixture<TaskDetailComponent>) =>
+    fixture.componentInstance.panelMenuModel().filter((item) => item.label?.startsWith('Open '));
+  const headerButtons = (fixture: ComponentFixture<TaskDetailComponent>) =>
+    [...(fixture.nativeElement as HTMLElement).querySelectorAll('.head-actions .gr-button')].map((button) => (button.textContent ?? '').replace(/\s+/g, ' ').trim());
+  const releasesButton = (fixture: ComponentFixture<TaskDetailComponent>) =>
+    [...(fixture.nativeElement as HTMLElement).querySelectorAll<HTMLAnchorElement>('.head-actions a')].find((link) => link.textContent?.includes('Releases'));
+  const products = (answer: Partial<TaskProductsResponse> = {}) => vi.fn(() => of({
+    products: [buildProduct({ releases: [buildReleaseSummary()] })], building_tags: [], ...answer,
+  }));
+
+  it('build-request has no Releases and no Create release, SBOM downloads', () => {
+    const getTaskProducts = products();
+    const getBuildReleases = vi.fn(() => of([buildReleaseSummary()]));
+    const { fixture, evaluationsService } = setup(reader, {
+      primaryStatus: 'Completed', primary: releasable, task: { ...editor, name: 'build-request' }, getTaskProducts, getBuildReleases,
+    });
+    const download = vi.fn(() => NEVER);
+    (evaluationsService as unknown as Record<string, unknown>)['downloadBuildSbom'] = download;
+    fixture.detectChanges();
+    expect(releasesButton(fixture)).toBeUndefined();
+    expect(createItem(fixture)).toBeUndefined();
+    fixture.componentInstance.openPkgMenu(new Event('click'), epSummary('hello'), 'e1', { toggle: () => {} });
+    fixture.componentInstance.pkgMenuModel().find((item) => item.label === 'SBOM')!.command!();
+    expect(download).toHaveBeenCalledWith('b-hello');
+    expect(getBuildReleases).not.toHaveBeenCalled();
+  });
+
+  it('Create release is disabled without release_ready and says why for a pull request and an input update', () => {
+    const pullRequest = setup(reader, { primaryStatus: 'Completed', primary: { pr_number: 12 }, task: editor });
+    expect(createItem(pullRequest.fixture)?.disabledReason).toBe('Releases are not made from pull requests');
+    TestBed.resetTestingModule();
+    const inputUpdate = setup(reader, { primaryStatus: 'Completed', task: editor });
+    expect(createItem(inputUpdate.fixture)?.disabledReason).toBe('Releases are made from a commit of a branch or tag');
+  });
+
+  it('hides Create release for an evaluation that builds nothing', () => {
+    const { fixture } = setup(reader, { primaryStatus: 'Completed', primary: { ...releasable, only_evaluate: true }, task: editor });
+    expect(createItem(fixture)).toBeUndefined();
+  });
+
+  it('Create release is disabled while the evaluation runs', () => {
+    const { fixture } = setup(reader, { primaryStatus: 'Building', primary: releasable, task: editor });
+    expect(createItem(fixture)?.disabledReason).toBe('This evaluation is still running');
+  });
+
+  it('names the product in Open when the task has several', () => {
+    const { fixture } = setup(reader, {
+      primaryStatus: 'Completed',
+      getTaskProducts: products({ products: [buildProduct(), buildProduct({ id: 'cli-id', name: 'gateway-cli' })] }),
+      getEvaluationReleases: () => of([buildReleaseSummary(), buildReleaseSummary({ id: 'r2', product: 'cli-id', version: '1.0.0' })]),
+    });
+    expect(openItems(fixture).map(({ label }) => label)).toEqual(['Open gateway 2.4.0', 'Open gateway-cli 1.0.0']);
+    expect(String(openItems(fixture)[1].routerLink)).toBe(links.release('acme', 'demo', 'cli-id', 'r2').toString());
+  });
+
+  it('shows Releases between Settings and Metrics with the number of releases to fix and a failed reading', () => {
+    const state = { type: 'ready', open_questions: 1, open_questions_can_change: false, all_packages_known: false } as const;
+    const failed = { type: 'failed', failure: 'ReadingError', message: 'worker stopped' } as const;
+    const published = { document_version: 1, published_at: '2026-12-12T10:00:00', open_questions: 0 };
+    const getTaskProducts = products({ products: [
+      buildProduct({ releases: [buildReleaseSummary({ version: null, state }), buildReleaseSummary({ state: failed })] }),
+      buildProduct({ id: 'cli-id', releases: [buildReleaseSummary({ state: { ...state, open_questions: 0 } }), buildReleaseSummary({ version: '1', state, published })] }),
+    ] });
+    const { fixture, frames } = setup(reader, { primaryStatus: 'Completed', getTaskProducts, task: { permissions: ['editTask'] } });
+    fixture.detectChanges();
+    const labels = headerButtons(fixture);
+    const position = labels.findIndex((label) => label.includes('Releases'));
+    expect(labels[position]).toContain('3 releases to fix');
+    expect(labels[position]).toContain('Reading failed');
+    expect(labels[position - 1]).toContain('Settings');
+    expect(labels[position + 1]).toContain('Metrics');
+    expect(releasesButton(fixture)?.getAttribute('href')).toBe(links.releases('acme', 'demo').toString());
+
+    vi.useFakeTimers();
+    getTaskProducts.mockReturnValue(of({ products: [buildProduct({ releases: [buildReleaseSummary({ state }), buildReleaseSummary({ version: '1', state: failed, published })] })], building_tags: [] }));
+    frames.next({ event: 'release.state_changed', content: { release: 'r1' } } as LiveEvent);
+    vi.advanceTimersByTime(500);
+    vi.useRealTimers();
+    fixture.detectChanges();
+    const updated = headerButtons(fixture).find((label) => label.includes('Releases'));
+    expect(updated).toContain('1 release to fix');
+    expect(updated).not.toContain('Reading failed');
+  });
+
+  it('hides Releases from a visitor when the task has no release', () => {
+    const empty = setup(reader, { getTaskProducts: products({ products: [buildProduct()] }), task: { permissions: [] } }, 'anonymous');
+    empty.fixture.detectChanges();
+    expect(releasesButton(empty.fixture)).toBeUndefined();
+    TestBed.resetTestingModule();
+    const released = setup(reader, { getTaskProducts: products(), task: { permissions: [] } }, 'anonymous');
+    released.fixture.detectChanges();
+    expect(releasesButton(released.fixture)).toBeDefined();
+  });
+
+  it('offers Create release in More for a finished evaluation, also when a next release uses it', () => {
+    const { fixture } = setup(reader, {
+      primaryStatus: 'Completed', primary: releasable, task: editor,
+      getEvaluationReleases: () => of([buildReleaseSummary({ version: null })]),
+    });
+    expect(createItem(fixture)?.disabledReason).toBeNull();
+    expect(openItems(fixture)).toEqual([]);
+    expect(menuLabels(fixture)).toContain('Create release');
+    createItem(fixture)!.command!();
+    expect(fixture.componentInstance.createReleaseDialogInput()).toEqual({ project: 'acme', task: 'demo', evaluation: 'e1' });
+  });
+
+  it('one Open release item per numbered release', () => {
+    const { fixture } = setup(reader, {
+      primaryStatus: 'Completed',
+      getTaskProducts: products(),
+      getEvaluationReleases: () => of([buildReleaseSummary({ id: 'next', version: null }), buildReleaseSummary(), buildReleaseSummary({ id: 'r2', version: '2.4.1' })]),
+    });
+    expect(openItems(fixture).map(({ label }) => label)).toEqual(['Open release 2.4.0', 'Open release 2.4.1']);
+  });
+
+  it('neither without editProducts and release', () => {
+    const { fixture } = setup(reader, { primaryStatus: 'Completed', primary: releasable, task: { permissions: ['triggerEvaluation'] } });
+    expect(createItem(fixture)).toBeUndefined();
+    expect(openItems(fixture)).toEqual([]);
+  });
+
+  it('a slow answer for the evaluation selected before does not replace the releases of the selected one', () => {
+    const slow = new Subject<ReleaseSummary[]>();
+    const { fixture } = setup(reader, {
+      primaryStatus: 'Completed', extraEvals: [evalSummary('e2', 'Completed')],
+      getEvaluationReleases: (evaluation) => (evaluation === 'e1' ? slow : of([buildReleaseSummary({ version: '3.0.0' })])),
+    });
+    fixture.componentInstance.select(evalSummary('e2', 'Completed'));
+    fixture.detectChanges();
+    slow.next([buildReleaseSummary()]);
+    expect(openItems(fixture).map(({ label }) => label)).toEqual(['Open release 3.0.0']);
+  });
+
+  it('SBOM of a package opens the dialog with only this package', () => {
+    const { fixture } = setup(reader, { primaryStatus: 'Completed', primary: releasable, task: editor });
+    fixture.componentInstance.openPkgMenu(new Event('click'), epSummary('hello'), 'e1', { toggle: () => {} });
+    fixture.componentInstance.pkgMenuModel().find((item) => item.label === 'SBOM')!.command!();
+    expect(fixture.componentInstance.createReleaseDialogInput()).toEqual({
+      project: 'acme', task: 'demo', evaluation: 'e1', packages: ['packages."x86_64-linux".hello'],
+    });
   });
 });

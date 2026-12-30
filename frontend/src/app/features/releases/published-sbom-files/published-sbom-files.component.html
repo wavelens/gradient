@@ -1,0 +1,216 @@
+<!--
+  SPDX-FileCopyrightText: 2026 Wavelens GmbH <info@wavelens.io>
+
+  SPDX-License-Identifier: AGPL-3.0-only
+-->
+
+@if (page()?.company || contact()) {
+  <header class="manufacturer-header">
+    <div class="page-width">
+      @if (page()?.company; as company) {
+        <span class="manufacturer-name">{{ company }}</span>
+      }
+      @if (contact(); as securityContact) {
+        <div class="security-contact">
+          <span>
+            Security contact:
+            @if (securityContact.link; as link) {
+              <a [href]="link">{{ securityContact.text }}</a>
+            } @else {
+              {{ securityContact.text }}
+            }
+          </span>
+          @if (page()?.report_encryption_key; as key) {
+            <div class="report-encryption-key">
+              <span>PGP key for security reports</span>
+              <button grButton text size="small" icon="content_copy" label="Copy" aria-label="Copy PGP key for security reports" (click)="copyPublicKey(key)"></button>
+              <button grButton text size="small" icon="download" label="Download" aria-label="Download PGP key for security reports" (click)="savePublicKey(key)"></button>
+            </div>
+          }
+        </div>
+      }
+    </div>
+  </header>
+}
+@if (isPublicPageUnavailable()) {
+  <gr-page-layout width="settings" [title]="title()" subtitle="The page doesn't exist or the company disabled it." />
+} @else {
+  <gr-page-layout width="settings" [title]="title()" [subtitle]="page() ? 'Software Bill of Materials (SBOM)' : ''">
+    <gr-load-state
+      [loading]="!page() && !loadFailed()"
+      [error]="loadFailed() ? 'Try again in a few minutes.' : null"
+      [empty]="!page()?.releases?.length"
+      loadingMessage="Loading SBOMs..."
+      errorTitle="Failed to load the published SBOMs"
+      (retry)="load()"
+    >
+      <gr-empty-state slot="empty" icon="inventory_2" title="No SBOM published yet" />
+      @if (page()?.releases?.[0]; as release) {
+        <section class="newest-release">
+          <div class="newest-release-heading">
+            <h2>{{ release.version }}</h2>
+            <ng-container [ngTemplateOutlet]="completeness" [ngTemplateOutletContext]="{ $implicit: release }" />
+            <span class="date">{{ publishedDate(release) }}</span>
+          </div>
+          <ng-container [ngTemplateOutlet]="missingContents" [ngTemplateOutletContext]="{ $implicit: release }" />
+          <ul class="newest-release-files">
+            @for (file of formats; track file.format) {
+              <li>
+                <span class="file-format">
+                  {{ file.label }}
+                  @if ($first) {
+                    <span class="help">Read by most tools</span>
+                  }
+                </span>
+                @if (file.signatureOf(release)) {
+                  <a
+                    grButton
+                    text
+                    severity="secondary"
+                    icon="download"
+                    label="Signature"
+                    [href]="buildSbomDownloadUrl(release, file.format, '.sig')"
+                    download
+                    [attr.aria-label]="'Download ' + file.label + ' signature for ' + release.version"
+                  ></a>
+                }
+                <a
+                  grButton
+                  [severity]="$first ? 'primary' : 'secondary'"
+                  icon="download"
+                  label="Download"
+                  [href]="buildSbomDownloadUrl(release, file.format)"
+                  download
+                  [attr.aria-label]="'Download ' + file.label + ' for ' + release.version"
+                ></a>
+              </li>
+            }
+          </ul>
+          @if (release.public_key; as publicKey) {
+            <gr-form-field label="Public key">
+              <gr-copy-field [value]="publicKey" />
+            </gr-form-field>
+            <div class="signature-files gr-button-padding-outside">
+              <ng-container [ngTemplateOutlet]="signatureCheckLink" />
+            </div>
+          } @else {
+            <p class="help">Not signed</p>
+          }
+        </section>
+      }
+      @if (otherReleases().length || page()?.more_releases) {
+        <gr-bordered-row-list title="Other releases">
+          <div class="other-releases" role="none">
+            @for (release of otherReleases(); track release.id) {
+              <div class="other-release" role="listitem">
+                <h3 class="other-release-version" tabindex="-1">{{ release.version }}</h3>
+                <ng-container [ngTemplateOutlet]="completeness" [ngTemplateOutletContext]="{ $implicit: release }" />
+                <span class="date">{{ publishedDate(release) }}</span>
+                <div class="other-release-files gr-button-padding-outside">
+                  @if (release.public_key) {
+                    <button
+                      grButton
+                      text
+                      size="small"
+                      severity="secondary"
+                      label="Signature"
+                      [icon]="releasesWithOpenSignature().has(release.id) ? 'expand_less' : 'expand_more'"
+                      [attr.aria-label]="'Signature of ' + release.version"
+                      [attr.aria-expanded]="releasesWithOpenSignature().has(release.id)"
+                      [attr.aria-controls]="'signature-' + release.id"
+                      (click)="toggleSignature(release.id)"
+                    ></button>
+                  } @else {
+                    <span class="help">Not signed</span>
+                  }
+                  @for (file of formats; track file.format) {
+                    <a
+                      grButton
+                      text
+                      size="small"
+                      icon="download"
+                      [label]="file.label"
+                      [href]="buildSbomDownloadUrl(release, file.format)"
+                      download
+                      [attr.aria-label]="'Download ' + file.label + ' for ' + release.version"
+                    ></a>
+                  }
+                </div>
+                <ng-container [ngTemplateOutlet]="missingContents" [ngTemplateOutletContext]="{ $implicit: release }" />
+                @if (releasesWithOpenSignature().has(release.id) && release.public_key; as publicKey) {
+                  <div class="other-release-signature" [id]="'signature-' + release.id">
+                    <gr-form-field label="Public key">
+                      <gr-copy-field [value]="publicKey" />
+                    </gr-form-field>
+                    <div class="signature-files gr-button-padding-outside">
+                      @for (file of formats; track file.format) {
+                        @if (file.signatureOf(release)) {
+                          <a
+                            grButton
+                            text
+                            size="small"
+                            icon="download"
+                            [label]="file.label + ' signature'"
+                            [href]="buildSbomDownloadUrl(release, file.format, '.sig')"
+                            download
+                            [attr.aria-label]="'Download ' + file.label + ' signature for ' + release.version"
+                          ></a>
+                        }
+                      }
+                      <ng-container [ngTemplateOutlet]="signatureCheckLink" />
+                    </div>
+                  </div>
+                }
+              </div>
+            }
+          </div>
+          @if (olderFailed()) {
+            <span slot="footer" role="alert" class="older-failed">Failed to load other releases.</span>
+          }
+          @if (page()?.more_releases) {
+            <button slot="footer" grButton text size="small" icon="expand_more" label="Show older" [loading]="!!loadingOlderAfter()" (click)="showOlder()"></button>
+          }
+        </gr-bordered-row-list>
+      }
+    </gr-load-state>
+  </gr-page-layout>
+}
+<footer class="page-footer">
+  <div class="page-width">
+    <span>Published with <a href="https://gradient.ci" target="_blank" rel="noopener">Gradient</a></span>
+  </div>
+</footer>
+
+<ng-template #completeness let-release>
+  <gr-status-badge
+    [phase]="release.complete ? 'success' : 'action-needed'"
+    [label]="release.complete ? 'Complete' : 'Incomplete'"
+    [noBackground]="release.complete"
+  />
+</ng-template>
+
+<ng-template #missingContents let-release>
+  @if (release.unknown_dependency_package_count || (!release.complete && (release.open_questions || release.reason))) {
+    <div class="missing-contents">
+      @if (release.unknown_dependency_package_count; as count) {
+        <p class="open-questions">
+          <span>{{ plural(count, 'package') }} with unknown dependencies</span>
+          <gr-label-help title="Unknown dependencies" explanationText="The manufacturer's sources provide these packages without dependencies. The SBOM entries name each package and mark its dependencies as unknown." />
+        </p>
+      }
+      @if (!release.complete && release.open_questions) {
+        <p class="open-questions">
+          <span>{{ plural(release.open_questions, 'open question') }}</span>
+          <gr-label-help title="Open questions" explanationText="Each question covers a value or a file that the manufacturer had not filled in or checked when publishing this SBOM." />
+        </p>
+      }
+      @if (!release.complete && release.reason) {
+        <p class="reason">{{ release.reason }}</p>
+      }
+    </div>
+  }
+</ng-template>
+
+<ng-template #signatureCheckLink>
+  <a grButton text size="small" icon="open_in_new" label="How to check the signature" [href]="signatureCheckDocsUrl" target="_blank" rel="noopener noreferrer"></a>
+</ng-template>

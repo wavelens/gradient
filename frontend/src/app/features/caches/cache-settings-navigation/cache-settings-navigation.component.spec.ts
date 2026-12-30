@@ -18,7 +18,6 @@ const getSubscriptionRequests = vi.fn(() => of([{ project: 'p1' }, { project: 'p
 async function render(canEdit: boolean, livePendingCount?: number, signedInPersonRoleAndSuperuser: { role?: string | null; superuser?: boolean } = {}) {
   const { superuser = false, ...role } = signedInPersonRoleAndSuperuser;
   getSubscriptionRequests.mockClear();
-  HTMLElement.prototype.scrollIntoView ??= () => {};
   TestBed.configureTestingModule({
     providers: [
       provideRouter([]),

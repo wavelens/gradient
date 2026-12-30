@@ -1,0 +1,65 @@
+<!--
+SPDX-FileCopyrightText: 2026 Wavelens GmbH <info@wavelens.io>
+SPDX-License-Identifier: AGPL-3.0-only
+-->
+
+<gr-dialog #dialog header="Changes" width="560px" [(visible)]="visible" [error]="error()">
+  <gr-load-state [loading]="!loaded() && !loadError()" [empty]="!loaded()" [error]="loaded() ? null : loadError()" errorTitle="Failed to load the changes" flat (retry)="load()">
+    <ul>
+      @for (row of rows(); track row.group.answer_group_id) {
+        <li [class.is-undone]="row.group.undone_at">
+          <div class="answer">
+            <span class="title">{{ row.title }}</span>
+            <span>{{ row.packages }}</span>
+            @if (row.reason) {
+              <span class="muted">{{ row.reason }}</span>
+            }
+            <span class="muted saved"><span>{{ row.group.user ? row.group.user + ', ' : '' }}{{ row.group.created_at | serverDate }}</span> <span>{{ row.scope }}</span></span>
+            @if (row.group.answers.length > 1) {
+              <details (toggle)="toggle(row.group.answer_group_id, $event)">
+                <summary>{{ row.group.answers.length }} answers</summary>
+                @if (opened().has(row.group.answer_group_id)) {
+                  <ul class="answers">
+                    @for (answer of listAnswers(row.group); track $index) {
+                      <li>
+                        {{ answer.name }}<span class="muted">, {{ answer.text }}</span>
+                        @if (answer.reason && answer.reason !== row.reason) {
+                          <span class="muted">({{ answer.reason }})</span>
+                        }
+                      </li>
+                    }
+                  </ul>
+                }
+              </details>
+            }
+          </div>
+          @if (row.group.undone_at) {
+            <span class="muted">{{ row.group.undone_by ? 'Undone by ' + row.group.undone_by : 'Undone' }}</span>
+          } @else if (context().canEdit) {
+            <button
+              grButton
+              class="gr-button-padding-outside"
+              type="button"
+              text
+              size="small"
+              icon="undo"
+              label="Undo"
+              [attr.aria-label]="'Undo ' + row.title + ', ' + row.packages"
+              [loading]="undoing() === row.group.answer_group_id"
+              [disabled]="!!undoing()"
+              (click)="undo(row.group)"
+            ></button>
+          }
+        </li>
+      } @empty {
+        <gr-empty-state flat icon="history" title="No changes" />
+      }
+    </ul>
+    @if (hasOlder()) {
+      <button grButton class="gr-button-padding-outside" type="button" text size="small" icon="expand_more" label="Load older" [loading]="loadingOlder()" (click)="loadOlder()"></button>
+    }
+  </gr-load-state>
+  <div grDialogFooter>
+    <button grButton type="button" severity="secondary" label="Close" (click)="dialog.close()"></button>
+  </div>
+</gr-dialog>

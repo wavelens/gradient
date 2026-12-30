@@ -45,6 +45,26 @@ SPDX-License-Identifier: AGPL-3.0-only
   <gr-password-input inputId="sg-pw" [(ngModel)]="password" />
 </gr-form-field>
 
+<h2>Form groups</h2>
+<p>Wrap related fields in <code>gr-form-group</code>. Separate the two groups with a line.</p>
+<div class="gr-form-group">
+  <h3>Releases</h3>
+  <div class="gr-grid-form">
+    <gr-form-field label="Tag" for="sg-tag">
+      <input grInput id="sg-tag" />
+    </gr-form-field>
+    <gr-form-field label="Branch" for="sg-branch">
+      <input grInput id="sg-branch" />
+    </gr-form-field>
+  </div>
+</div>
+<div class="gr-form-group">
+  <h3>Customer page</h3>
+  <gr-form-field label="Description" for="sg-description">
+    <input grInput id="sg-description" />
+  </gr-form-field>
+</div>
+
 <h2>Submit guard</h2>
 <p>Bind <code>(grSubmit)</code> instead of <code>(click)</code> on a save button. It stays blocked
    while any form field in the same settings section or dialog shows an error.</p>
@@ -94,6 +114,17 @@ SPDX-License-Identifier: AGPL-3.0-only
   optionValue="value"
   [(ngModel)]="window"
 />
+<p>The underlined look switches views for the whole page. Place the tab switch directly below the page header.</p>
+<gr-tab-switch
+  underlineTabs
+  ariaLabel="Time window of the page"
+  [options]="windows"
+  optionLabel="label"
+  optionValue="value"
+  [(ngModel)]="window"
+/>
+<p>Tabs that filter a chart by category show the legend color of each option. Name the field with that color in <code>optionColor</code>.</p>
+<gr-tab-switch ariaLabel="Packages per license" optionColor="color" [options]="licenses" [(ngModel)]="license" />
 
 <gr-checkbox inputId="sg-accept" label="Accept terms" [binary]="true" [(ngModel)]="accepted" />
 
@@ -127,6 +158,39 @@ SPDX-License-Identifier: AGPL-3.0-only
   </tbody>
 </gr-table>
 
+<h2>Rows with a status, a date and a button</h2>
+<p>A <code>gr-entry-row</code> can show one item with a name, source, status, message, buttons and menu. Columns line up
+   across all rows in <code>gr-bordered-row-list</code>. Leave out any slot with no value. Set <code>isDone</code> on items
+   that need no more work. Unfinished items then stand out. Set <code>isBranchEntry</code> on branch entries. A branch is a
+   different kind of item from the released versions beneath it.</p>
+<gr-row-list-column-headings id="demo-column-headings" [headings]="{ name: 'Release', source: 'Built from', status: 'Status', details: 'Details' }" />
+<gr-bordered-row-list title="gateway" columnHeadingsId="demo-column-headings">
+  <div slot="actions" class="gr-button-padding-outside"><gr-menu-button text [items]="menuItems" label="Actions for gateway" /></div>
+  <gr-entry-row isBranchEntry>
+    main
+    <span slot="source" class="mono">c04d12ab</span>
+    <gr-status-badge slot="status" phase="success" label="Complete" noBackground />
+    <span slot="date">Oct 12</span>
+    <gr-menu-button slot="menu" text [items]="menuItems" label="Actions for main" />
+  </gr-entry-row>
+  <gr-entry-row>
+    2.1.0
+    <span slot="source" class="mono">main, 3b51714f</span>
+    <gr-status-badge slot="status" phase="failure" label="Failed" />
+    <span slot="description">The worker stopped</span>
+    <button slot="action" grButton size="small" severity="secondary" icon="refresh" label="Try again"></button>
+    <gr-menu-button slot="menu" text [items]="menuItems" label="Actions for 2.1.0" />
+  </gr-entry-row>
+  <gr-entry-row isDone>
+    2.0.0
+    <span slot="source" class="mono">v2.0.0, 91c2e07d</span>
+    <gr-status-badge slot="status" phase="success" label="Complete" noBackground />
+    <span slot="date">Oct 9</span>
+    <span slot="date-detail">SBOM 2</span>
+    <gr-menu-button slot="menu" text [items]="menuItems" label="Actions for 2.0.0" />
+  </gr-entry-row>
+</gr-bordered-row-list>
+
 <h2>Terminal</h2>
 <p>An interactive terminal over a <code>TerminalSource</code>: bytes in, typed text and size
    changes out. <code>terminalSocket(path)</code> is the source for the server's terminal
@@ -137,6 +201,7 @@ SPDX-License-Identifier: AGPL-3.0-only
 <button grButton label="Open menu" icon="more_vert" severity="secondary" (click)="menu.toggle($event)"></button>
 <gr-menu #menu [model]="menuItems" />
 <gr-menu-button [items]="menuItems" label="More actions" />
+<gr-menu-button text [items]="menuItems" label="Actions in a table row" />
 
 <button grButton label="Open popover" severity="secondary" (click)="popover.toggle($event)"></button>
 <gr-popover #popover><p>Popover body</p></gr-popover>

@@ -119,7 +119,7 @@ export class ActionFormComponent implements OnChanges {
   name = signal('');
   active = signal(true);
   events = signal<string[]>([]);
-  readonly taskFamilies = ['build', 'evaluation', 'exec_job', 'task'];
+  readonly taskFamilies = ['build', 'evaluation', 'exec_job', 'task', 'release'];
   recipientsRaw = signal('');
   teams = input<string[]>([]);
   project = input<string>('');
