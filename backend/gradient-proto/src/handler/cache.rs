@@ -31,6 +31,7 @@ pub(super) struct CacheQueryJob {
     pub(super) project: ProjectId,
     pub(super) content_variant_reader: StorePathContentVariantReader,
     pub(super) mapper: Option<StorePathMapper>,
+    pub(super) upload_never_copy_paths: bool,
     pub(super) proxy_worker_id: Option<String>,
 }
 
@@ -41,6 +42,7 @@ impl CacheQueryJob {
             project,
             content_variant_reader: StorePathContentVariantReader::Project(project),
             mapper: None,
+            upload_never_copy_paths: false,
             proxy_worker_id: None,
         }
     }
@@ -799,9 +801,12 @@ async fn query(
     );
     let allowed = AllowedUpstreams(&allowed_jobs);
     if !may_consult_upstream_caches(mode, external) {
-        if matches!(mode, QueryMode::Pull | QueryMode::Push)
-            && let Some(mapper) = mapper
-        {
+        let asks_upstreams = match mode {
+            QueryMode::Pull => true,
+            QueryMode::Push => !job.upload_never_copy_paths,
+            QueryMode::Normal => false,
+        };
+        if asks_upstreams && let Some(mapper) = mapper {
             extend_with_upstream_cache_hits(
                 handles,
                 allowed,
@@ -1679,6 +1684,61 @@ mod tests {
         assert_eq!(output_hold(&db, FRESH_OUT).await, (None, None));
         drop((handles, state));
         db.finish().await;
+    }
+
+    async fn push_of_a_path_that_a_never_copy_upstream_has(
+        upload_never_copy_paths: bool,
+    ) -> (bool, Option<CacheUpstreamId>) {
+        let never_copy = CacheUpstreamId::now_v7();
+        let (server, key) = upstream_serving_held_narinfo().await;
+        let db = database_with_outputs(
+            None,
+            &[SeededUpstream {
+                id: never_copy,
+                url: &server.uri(),
+                key: &key,
+                never_copy_to_cache: true,
+            }],
+        )
+        .await;
+        let project = fixture_project_id(&db).await;
+        let state = state_allowing_loopback_upstreams(&db, None);
+        let handles = SessionHandles::from_state(&state);
+
+        let answer = query(
+            &handles,
+            "worker",
+            CacheQueryJob {
+                upload_never_copy_paths,
+                ..CacheQueryJob::for_test_project(project)
+            },
+            &[held_path()],
+            &[Some(1)],
+            QueryMode::Push,
+            false,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(answer.len(), 1, "{answer:?}");
+        let (_, verified_by) = output_hold(&db, HELD_OUT).await;
+        drop((handles, state));
+        db.finish().await;
+        (answer[0].cached, verified_by.filter(|id| *id == never_copy))
+    }
+
+    #[tokio::test]
+    async fn a_push_query_of_an_sbom_job_reports_a_path_of_a_never_copy_upstream_as_not_cached() {
+        let (cached, verified_by) = push_of_a_path_that_a_never_copy_upstream_has(true).await;
+        assert!(!cached);
+        assert_eq!(verified_by, None);
+    }
+
+    #[tokio::test]
+    async fn a_build_job_still_does_not_copy_a_path_of_a_never_copy_upstream() {
+        let (cached, verified_by) = push_of_a_path_that_a_never_copy_upstream_has(false).await;
+        assert!(cached);
+        assert!(verified_by.is_some());
     }
 
     #[tokio::test]

@@ -17,10 +17,15 @@ doctest = false
 [lints]
 workspace = true
 
+[features]
+sbom-reader = ["gradient-db/sbom-reader"]
+
 [dependencies]
+gradient-api-types = { workspace = true }
 gradient-types = { workspace = true }
 gradient-db    = { workspace = true }
 gradient-git-host = { workspace = true }
+gradient-sbom  = { workspace = true }
 gradient-util  = { workspace = true }
 gradient-wildcard = { workspace = true }
 gradient-wire  = { workspace = true }

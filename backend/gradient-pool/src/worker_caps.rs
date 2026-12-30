@@ -36,16 +36,20 @@ impl WorkerNeeds for ComputeStep {
                     && (capabilities.network
                         || !build_needs_network(build.kind, build.is_fixed_output))
             }
-            Self::HashNarOutputs(_) | Self::HashOutputFiles(_) => capabilities.build,
+            Self::HashNarOutputs(_) | Self::HashOutputFiles(_) | Self::ReadOutputFiles(_) => {
+                capabilities.build
+            }
         }
     }
 
     fn uses_compiler_cores(&self, build_kind: BuildSpecKind, outputs_present: bool) -> bool {
         match self {
             Self::Build => build_kind == BuildSpecKind::Build && !outputs_present,
-            Self::Prefetch | Self::Upload | Self::HashNarOutputs(_) | Self::HashOutputFiles(_) => {
-                false
-            }
+            Self::Prefetch
+            | Self::Upload
+            | Self::HashNarOutputs(_)
+            | Self::HashOutputFiles(_)
+            | Self::ReadOutputFiles(_) => false,
         }
     }
 }
@@ -197,10 +201,15 @@ impl WorkerCaps {
     }
 
     pub fn can_eval(&self, job: &FlakeJob, flake_fetch_needs_secrets: bool) -> bool {
+        self.allows_flake_job(job, flake_fetch_needs_secrets)
+            && job.supports_protocol(self.protocol_version)
+    }
+
+    pub fn allows_flake_job(&self, job: &FlakeJob, flake_fetch_needs_secrets: bool) -> bool {
         let needs_eval = job
             .steps
             .iter()
-            .any(|t| matches!(t, FlakeStep::EvaluateFlake | FlakeStep::EvaluateDerivations));
+            .any(|step| !matches!(step, FlakeStep::FetchFlake));
 
         (!job.steps.contains(&FlakeStep::FetchFlake)
             || self.can_fetch_input(flake_fetch_needs_secrets))
@@ -289,6 +298,63 @@ mod tests {
         let builder = x86_worker(true);
         assert!(builder.can_build(gradient_types::BUILTIN_ARCH, &[]));
         assert!(builder.can_build("x86_64-linux", &[]));
+    }
+
+    fn dependency_description_job() -> FlakeJob {
+        FlakeJob {
+            steps: vec![FlakeStep::EvaluateDependencyDescriptions(Default::default())],
+            source: gradient_wire::types::FlakeSource::Cached {
+                store_path: "/nix/store/abc-source".into(),
+                commit: None,
+            },
+            wildcards: Vec::new(),
+            timeout_secs: None,
+            input_overrides: Vec::new(),
+            input_update: None,
+            flake_dir: None,
+            run_overrides: None,
+            nix_evaluation_fetch_url_access: Default::default(),
+            nix_channels: None,
+            hide_other_evaluations: false,
+            project_id: None,
+        }
+    }
+
+    #[test]
+    fn a_worker_below_80_cannot_evaluate_dependency_descriptions() {
+        let worker = |protocol_version| WorkerCaps {
+            protocol_version,
+            ..x86_worker(false)
+        };
+
+        assert!(!worker(79).can_eval(&dependency_description_job(), false));
+        assert!(worker(80).can_eval(&dependency_description_job(), false));
+    }
+
+    #[test]
+    fn the_step_needs_the_evaluation_capability() {
+        let fetch_only = WorkerCaps {
+            capabilities: GradientCapabilities {
+                network: true,
+                ..Default::default()
+            },
+            protocol_version: 80,
+            ..Default::default()
+        };
+
+        assert!(!fetch_only.can_eval(&dependency_description_job(), false));
+        assert!(!fetch_only.allows_flake_job(&dependency_description_job(), false));
+        assert!(x86_worker(false).allows_flake_job(&dependency_description_job(), false));
+    }
+
+    #[test]
+    fn reading_output_files_needs_build_and_no_compiler_cores() {
+        let step = ComputeStep::ReadOutputFiles(vec!["*.lock".into()]);
+        let build = BuildSpec::default();
+
+        assert!(step.allows_step(&x86_worker(true).capabilities, &build));
+        assert!(!step.allows_step(&x86_worker(false).capabilities, &build));
+        assert!(!step.uses_compiler_cores(BuildSpecKind::Build, false));
     }
 
     fn fixed_output_job() -> ComputeJob {

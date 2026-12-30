@@ -1321,7 +1321,9 @@ impl<'a> InboundContext<'a> {
             self.ack_after_save_or_refusal(job_id.clone(), *update_number, applied);
         } else if matches!(
             update,
-            JobUpdateKind::EvalResult { .. } | JobUpdateKind::FetchResult { .. }
+            JobUpdateKind::EvalResult { .. }
+                | JobUpdateKind::SbomEvalReport(_)
+                | JobUpdateKind::FetchResult { .. }
         ) && self.owns(job_id, assignment_id).await
         {
             self.job_events.push(rejected).await;
@@ -2278,6 +2280,9 @@ impl RpcContext {
                     project: project_id,
                     content_variant_reader,
                     mapper: Some(mapper.clone()),
+                    upload_never_copy_paths:
+                        gradient_db::scheduling::assignment_record::sbom_outputs_job_of_key(&job_id)
+                            .is_some(),
                     proxy_worker_id: self.proxy_worker_id.clone(),
                 };
                 self.on_cache_query(
@@ -2935,6 +2940,7 @@ pub(in crate::handler) mod fixture {
             prioritized: false,
             build_request: false,
             continuation: None,
+            evaluation_kind: gradient_entity::evaluation::EvaluationKind::Normal,
             flake_fetch_needs_secrets: false,
             derivation_batch_save_failure_message: None,
             allows_project_credentials_and_privileged_actions: true,
@@ -3470,6 +3476,7 @@ mod assignment_response_tests {
         let key = gradient_scheduler::jobs::sbom_outputs_job_key(
             gradient_types::ids::EvaluationId::now_v7(),
             gradient_types::ids::DerivationId::now_v7(),
+            "a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0",
         );
         let progress = BuildProgress {
             phase: BuildProgressPhase::Download,
@@ -5841,7 +5848,8 @@ mod job_limit_tests {
         ClientMessage, JobUpdateKind, MAX_PROTO_BATCH_BYTES, ServerMessage,
     };
     use gradient_wire::types::{
-        CachedPath, ComputeJob, DerivationOutput, DiscoveredDerivation, InlineDrvFile, Job, JobKind,
+        CachedPath, ComputeJob, DerivationMetaReport, DerivationOutput, DiscoveredDerivation,
+        InlineDrvFile, Job, JobKind,
     };
     use gradient_wire::worker_store_path_bloom_filter::WorkerStorePathBloomFilter;
     use sea_orm::{ConnectionTrait, DbBackend, Statement, TransactionTrait};
@@ -6063,10 +6071,17 @@ mod job_limit_tests {
         stop_sessions_actor_wait_for_server_shutdown_and_drop_test_database(setup).await;
     }
 
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_refused_result_message_fails_the_evaluation_with_the_reason() {
+    async fn assert_update_fails_the_evaluation(update: JobUpdateKind, reason: &str) {
         let e1 = EvaluationId::now_v7();
-        let (_secret, mut setup) = session_with_queued_evaluations(&[e1]).await;
+        let (_secret, setup) = session_with_queued_evaluations(&[e1]).await;
+        let refusal = "The server rejected the evaluation result";
+        assert_update_fails_the_queued_evaluation(setup, e1, (update, 0), &[refusal, reason]).await;
+    }
+
+    async fn send_evaluation_result(
+        setup: &mut RunningWorkerSessionTestSetup,
+        (update, update_number): (JobUpdateKind, u64),
+    ) {
         setup.worker.send(eval_job_limit(1)).await;
         let (job_id, assignment_id) = assigned(&mut setup.worker, WAIT)
             .await
@@ -6076,16 +6091,8 @@ mod job_limit_tests {
             .send(ClientMessage::JobUpdate {
                 job_id: job_id.clone(),
                 assignment_id: assignment_id.clone(),
-                update: JobUpdateKind::EvalResult {
-                    derivations: vec![DiscoveredDerivation {
-                        attr: "a".into(),
-                        drv_path: "abc-a.drv".into(),
-                        ..Default::default()
-                    }],
-                    warnings: vec![],
-                    errors: vec![],
-                },
-                update_number: 0,
+                update,
+                update_number,
             })
             .await;
         setup
@@ -6097,6 +6104,15 @@ mod job_limit_tests {
                 elapsed_ms: 0,
             })
             .await;
+    }
+
+    async fn assert_update_fails_the_queued_evaluation(
+        mut setup: RunningWorkerSessionTestSetup,
+        e1: EvaluationId,
+        numbered_update: (JobUpdateKind, u64),
+        message_parts: &[&str],
+    ) {
+        send_evaluation_result(&mut setup, numbered_update).await;
 
         eventually(&setup.db, async |db| {
             db.find::<gradient_entity::evaluation::Entity>(e1)
@@ -6110,12 +6126,87 @@ mod job_limit_tests {
                 .await
                 .unwrap();
         assert!(
-            messages.iter().any(|m| m
-                .message
-                .contains("The server rejected the evaluation result")),
+            messages
+                .iter()
+                .any(|m| message_parts.iter().all(|part| m.message.contains(part))),
             "{messages:?}"
         );
         stop_sessions_actor_wait_for_server_shutdown_and_drop_test_database(setup).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_refused_result_message_fails_the_evaluation_with_the_reason() {
+        assert_update_fails_the_evaluation(
+            JobUpdateKind::EvalResult {
+                derivations: vec![DiscoveredDerivation {
+                    attr: "a".into(),
+                    drv_path: "abc-a.drv".into(),
+                    ..Default::default()
+                }],
+                warnings: vec![],
+                errors: vec![],
+            },
+            "abc-a.drv",
+        )
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_refused_dependency_description_fails_the_evaluation_with_the_reason() {
+        assert_update_fails_the_evaluation(
+            JobUpdateKind::SbomEvalReport(vec![DerivationMetaReport {
+                drv_path: "/nix/store/abc-a.drv".into(),
+                ..Default::default()
+            }]),
+            "abc-a.drv",
+        )
+        .await;
+    }
+
+    fn package_description() -> JobUpdateKind {
+        JobUpdateKind::SbomEvalReport(vec![DerivationMetaReport {
+            drv_path: format!("/nix/store/{}-hello-2.12.drv", "d0".repeat(16)),
+            homepage: Some("https://example.org/hello".into()),
+            ..Default::default()
+        }])
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_reported_package_description_is_stored_for_the_project() {
+        let e1 = EvaluationId::now_v7();
+        let (_secret, mut setup) = session_with_queued_evaluations(&[e1]).await;
+        setup
+            .db
+            .execute(&format!(
+                "INSERT INTO derivation (id, hash, name, architecture, created_at) \
+                 VALUES (gen_random_uuid(), '{}', 'hello-2.12', 'x86_64-linux', now())",
+                rotate(&"d0".repeat(16))
+            ))
+            .await;
+
+        send_evaluation_result(&mut setup, (package_description(), 1)).await;
+
+        eventually(&setup.db, async |db| {
+            db.texts("SELECT homepage FROM project_derivation_meta")
+                .await
+                == ["https://example.org/hello"]
+        })
+        .await;
+        stop_sessions_actor_wait_for_server_shutdown_and_drop_test_database(setup).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_package_description_that_cannot_be_stored_fails_the_evaluation() {
+        let e1 = EvaluationId::now_v7();
+        let (_secret, setup) = session_with_queued_evaluations(&[e1]).await;
+        setup.db.execute("DROP TABLE project_derivation_meta").await;
+        assert_update_fails_the_queued_evaluation(
+            setup,
+            e1,
+            (package_description(), 1),
+            &["The server did not save this update from the worker on two tries"],
+        )
+        .await;
     }
 
     struct BuildOfAOnB {

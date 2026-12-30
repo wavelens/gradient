@@ -117,6 +117,8 @@ mod tests {
     fn make_project(name: &str, public_key: &str) -> MProject {
         MProject {
             owner_team: None,
+            deleting_server_instance: None,
+            deleting_run_id: None,
             id: gradient_types::ids::ProjectId::nil(),
             name: name.to_string(),
             display_name: name.to_string(),

@@ -132,6 +132,10 @@ impl JobEvent {
             }
             | JobEvent::ResultWithDerivationCheck { .. } => EVAL_RESULT_KIND,
             JobEvent::Update {
+                update: JobUpdateKind::SbomEvalReport(..),
+                ..
+            } => "sbom_eval_report",
+            JobEvent::Update {
                 update: JobUpdateKind::Building { .. },
                 ..
             } => "building",
@@ -1091,8 +1095,14 @@ impl SchedulerJobEvents {
                 }
             }
             JobUpdateKind::Compressing => {}
+            JobUpdateKind::SbomEvalReport(reports) => {
+                scheduler
+                    .persist_derivation_meta_reports(peer_id, job_id, &reports)
+                    .instrument(info_span!("persist_derivation_meta_reports", %peer_id, %job_id))
+                    .await?;
+            }
             JobUpdateKind::StepResult(result) => {
-                let Some((evaluation, derivation)) =
+                let Some(job) =
                     gradient_db::scheduling::assignment_record::sbom_outputs_job_of_key(job_id)
                 else {
                     warn!(%peer_id, %job_id, "A worker reported the result of a step for a job that doesn't belong to an SBOM evaluation. The server can ignore that result.");
@@ -1100,14 +1110,22 @@ impl SchedulerJobEvents {
                 };
                 if let Err(e) = gradient_db::evaluations::compute_pipeline::store_compute_result(
                     &scheduler.db.worker_db,
-                    evaluation,
-                    derivation,
-                    &result,
+                    &job,
+                    result,
                 )
                 .instrument(info_span!("store_compute_result", %peer_id, %job_id))
                 .await
                 {
                     error!(%peer_id, %job_id, error = %e, "Failed to store the step result that the worker reported.");
+                    return Ok(());
+                }
+                let db = &scheduler.db;
+                let publisher = &db.memory.release_state_publisher;
+                if let Err(e) = publisher
+                    .publish_if_due(&db.worker_db, &db.events, job.evaluation)
+                    .await
+                {
+                    debug!(%peer_id, %job_id, error = %e, "no live update for the release");
                 }
             }
             JobUpdateKind::ProgramStarted => {

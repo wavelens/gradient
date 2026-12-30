@@ -463,6 +463,8 @@ mod tests {
             created_by: Some(gradient_types::ids::UserId::nil()),
             created_at: gradient_types::now(),
             managed: false,
+            deleting_server_instance: None,
+            deleting_run_id: None,
         }
     }
 

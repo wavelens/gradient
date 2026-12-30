@@ -6,7 +6,10 @@
 
 use anyhow::Result;
 use async_trait::async_trait;
-use gradient_wire::types::{ExecSpec, License, NixEvaluationFetchUrlAccess};
+use gradient_wire::types::{
+    DependencyDescriptionQuery, DerivationMetaReport, ExecSpec, License,
+    NixEvaluationFetchUrlAccess,
+};
 
 pub type ResolvedDerivation = (String, Result<Resolved>);
 
@@ -116,6 +119,15 @@ pub trait DerivationResolver: Send + Sync + std::fmt::Debug + 'static {
         _dependencies: &dyn EvalDependencies,
     ) -> Result<String> {
         anyhow::bail!("this resolver cannot lock flakes")
+    }
+
+    async fn dependency_descriptions(
+        &self,
+        _eval_target: &FlakeEvalTarget,
+        _query: DependencyDescriptionQuery,
+        _dependencies: &dyn EvalDependencies,
+    ) -> Result<Vec<DerivationMetaReport>> {
+        anyhow::bail!("this resolver cannot describe dependencies")
     }
 
     async fn release_evaluators(&self);

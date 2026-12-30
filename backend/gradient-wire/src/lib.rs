@@ -45,7 +45,7 @@ pub use self::messages::{
     JOB_LIMITS_SINCE, JOB_PROXY_WORKERS_TOTALS_SINCE, MAX_NAR_SIZE_IN_MULTI_NAR,
     MAX_PROTO_BATCH_BYTES, MAX_UNSAVED_EVAL_RESULT_BYTES, MIN_WORKER_PROTO_VERSION,
     NUMBERED_JOB_UPDATE_ACKNOWLEDGED_SINCE, PAUSE_JOB_LOG_SINCE, PROTO_VERSIONS,
-    STOP_JOB_AT_PHASE_END_SINCE, ServerMessage, chunk_by_encoded_size,
+    SBOM_COLLECTION_SINCE, STOP_JOB_AT_PHASE_END_SINCE, ServerMessage, chunk_by_encoded_size,
 };
 pub use self::rejection::Rejection;
 pub use self::session::frame::WireMessage;

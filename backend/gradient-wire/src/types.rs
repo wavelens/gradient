@@ -9,7 +9,9 @@ use std::iter::Sum;
 use std::ops::AddAssign;
 
 use crate::codec::{Proto, impl_proto_for_shared_enum, impl_proto_for_shared_struct};
-use crate::messages::JOB_COMPUTE_SINCE;
+use crate::messages::{
+    HIDE_OTHER_EVAL_STORE_PATHS_SINCE, JOB_COMPUTE_SINCE, PROTO_VERSIONS, SBOM_COLLECTION_SINCE,
+};
 use gradient_secret::SecretString;
 use serde::{Deserialize as SerdeDeserialize, Serialize as SerdeSerialize};
 
@@ -205,6 +207,16 @@ pub struct FlakeJob {
     pub project_id: Option<String>,
 }
 
+impl FlakeJob {
+    pub fn supports_protocol(&self, version: u16) -> bool {
+        self.steps
+            .iter()
+            .all(|step| step.min_worker_version() <= version)
+            && (self.nix_channels.is_none() || version >= NIX_CHANNELS_SINCE)
+            && (!self.hide_other_evaluations || version >= HIDE_OTHER_EVAL_STORE_PATHS_SINCE)
+    }
+}
+
 #[derive(Proto, Debug, Clone, PartialEq, Eq)]
 pub struct NixChannelInput {
     pub name: String,
@@ -248,6 +260,31 @@ pub enum FlakeStep {
     FetchFlake,
     EvaluateFlake,
     EvaluateDerivations,
+    #[proto(80)]
+    EvaluateDependencyDescriptions(DependencyDescriptionQuery),
+}
+
+impl FlakeStep {
+    pub fn min_worker_version(&self) -> u16 {
+        match self {
+            Self::FetchFlake | Self::EvaluateFlake | Self::EvaluateDerivations => {
+                *PROTO_VERSIONS.start()
+            }
+            Self::EvaluateDependencyDescriptions(_) => SBOM_COLLECTION_SINCE,
+        }
+    }
+}
+
+#[derive(Proto, Debug, Clone, PartialEq, Eq, Default)]
+pub struct DependencyDescriptionQuery {
+    pub attribute_paths: Vec<String>,
+    pub packages: Vec<NixpkgsPackageQuery>,
+}
+
+#[derive(Proto, Debug, Clone, PartialEq, Eq, Default)]
+pub struct NixpkgsPackageQuery {
+    pub system: String,
+    pub names: Vec<String>,
 }
 
 #[derive(Proto, Debug, Clone, PartialEq)]
@@ -294,6 +331,8 @@ pub enum ComputeStep {
     Upload,
     HashNarOutputs(Vec<HashAlgorithm>),
     HashOutputFiles(Vec<HashAlgorithm>),
+    #[proto(80)]
+    ReadOutputFiles(Vec<String>),
 }
 
 impl ComputeStep {
@@ -301,11 +340,10 @@ impl ComputeStep {
 
     pub fn min_worker_version(&self) -> u16 {
         match self {
-            Self::Prefetch
-            | Self::Build
-            | Self::Upload
-            | Self::HashNarOutputs(_)
-            | Self::HashOutputFiles(_) => JOB_COMPUTE_SINCE,
+            Self::Prefetch | Self::Build | Self::Upload => JOB_COMPUTE_SINCE,
+            Self::HashNarOutputs(_) | Self::HashOutputFiles(_) | Self::ReadOutputFiles(_) => {
+                SBOM_COLLECTION_SINCE
+            }
         }
     }
 }
@@ -332,9 +370,57 @@ pub struct OutputPathHashes {
     pub skipped_non_utf8_files: u32,
 }
 
+#[derive(Proto, Debug, Clone, PartialEq, Eq, Default)]
+pub struct OutputFile {
+    pub path: String,
+    pub size: u64,
+    pub executable: bool,
+    pub archive: bool,
+    pub structured: bool,
+    pub static_library: bool,
+    pub static_binary: bool,
+    pub compiled_program: bool,
+    pub windows_program: bool,
+    pub python_packaged: bool,
+    pub compiler: Option<String>,
+    pub interpreter: Option<String>,
+}
+
+#[derive(Proto, Debug, Clone, PartialEq, Eq, Default)]
+pub struct LockOrLicenseFile {
+    pub path: String,
+    pub text: Vec<u8>,
+}
+
+#[derive(Proto, Debug, Clone, PartialEq, Eq, Default)]
+pub struct OutputFileReport {
+    pub store_path: String,
+    pub nar_hash: String,
+    pub files: Vec<OutputFile>,
+    pub texts: Vec<LockOrLicenseFile>,
+    pub skipped: Vec<String>,
+    pub read_stopped_at_size_limit: bool,
+    pub linked_store_paths: Vec<String>,
+    pub complete_patterns: Vec<String>,
+    /// First 8 bytes of the SHA-256 of each regular file, sorted, without duplicates.
+    pub short_file_hashes: Vec<u8>,
+    pub read_result: Option<StorePathReadResult>,
+}
+
+#[derive(Proto, Debug, Clone, PartialEq, Eq, Default)]
+pub struct StorePathReadResult {
+    pub has_regular_files: bool,
+    pub may_contain_windows_program: bool,
+    pub has_unopened_package_files: bool,
+    pub ecosystems: Option<Vec<String>>,
+    pub extra_source_ecosystems: Option<Vec<String>>,
+}
+
 #[derive(Proto, Debug, Clone, PartialEq, Eq)]
 pub enum StepResult {
     OutputHashes(Vec<OutputPathHashes>),
+    #[proto(80)]
+    OutputFiles(Vec<OutputFileReport>),
 }
 
 impl StepResult {
@@ -343,6 +429,10 @@ impl StepResult {
             Self::OutputHashes(outputs) => outputs
                 .iter_mut()
                 .map(|output| &mut output.store_path)
+                .collect(),
+            Self::OutputFiles(reports) => reports
+                .iter_mut()
+                .map(|report| &mut report.store_path)
                 .collect(),
         }
     }
@@ -454,6 +544,21 @@ pub enum JobUpdateKind {
     },
     #[proto(78)]
     StepResult(StepResult),
+    #[proto(80)]
+    SbomEvalReport(Vec<DerivationMetaReport>),
+}
+
+#[derive(Proto, Debug, Clone, PartialEq, Eq, Default)]
+pub struct DerivationMetaReport {
+    pub drv_path: String,
+    pub license_json: Option<String>,
+    pub homepage: Option<String>,
+    pub source_urls: Vec<String>,
+    pub cpe: Option<String>,
+    pub purls: Vec<String>,
+    pub pname: Option<String>,
+    pub src_path: Option<String>,
+    pub nixpkgs_source_store_path: Option<String>,
 }
 
 impl JobUpdateKind {
@@ -466,6 +571,7 @@ impl JobUpdateKind {
                 | Self::EvaluatingFlake
                 | Self::EvaluatingDerivations
                 | Self::EvalResult { .. }
+                | Self::SbomEvalReport(_)
                 | Self::InputUpdateResult { .. }
                 | Self::InputUpdateExpansion { .. }
                 | Self::InputSources { .. }
@@ -491,6 +597,7 @@ impl JobUpdateKind {
             Self::ProgramExited { .. } => "ProgramExited",
             Self::InputSources { .. } => "InputSources",
             Self::StepResult(_) => "StepResult",
+            Self::SbomEvalReport(_) => "SbomEvalReport",
         }
     }
 }

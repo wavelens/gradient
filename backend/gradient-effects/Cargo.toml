@@ -23,6 +23,7 @@ gradient-ci        = { workspace = true }
 gradient-db        = { workspace = true }
 gradient-entity    = { workspace = true }
 gradient-scheduler = { workspace = true }
+gradient-sources   = { workspace = true, features = ["sbom-reader"] }
 gradient-types     = { workspace = true }
 gradient-util      = { workspace = true }
 
