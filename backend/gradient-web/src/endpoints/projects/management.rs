@@ -137,7 +137,7 @@ fn build_project_response_api_body_from_project_owner_team_names_caller_role_and
 
 #[utoipa::path(
     get,
-    path = "/projects/available",
+    path = "/project-name-available",
     operation_id = "checkProjectNameAvailable",
     tag = "projects",
     summary = "Check project name availability",
@@ -464,7 +464,7 @@ type PaginatedPublicProjectSummary = Paginated<PublicProjectSummary>;
 
 #[utoipa::path(
     get,
-    path = "/projects/public",
+    path = "/public-projects",
     operation_id = "listPublicProjects",
     tag = "projects",
     summary = "List public projects",

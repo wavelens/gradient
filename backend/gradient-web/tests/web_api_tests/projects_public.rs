@@ -21,7 +21,7 @@ async fn the_public_listing_leaves_out_the_private_key() {
         .append_query_results([vec![public_project()]]);
 
     let res = make_test_server(db.into_connection())
-        .get("/api/v1/projects/public")
+        .get("/api/v1/public-projects")
         .await;
 
     res.assert_status_ok();

@@ -514,6 +514,42 @@ pub fn api_spec_yaml() -> Result<String, SpecError> {
 
 #[cfg(test)]
 mod tests {
+    const USER_NAME_PATH_PARAMS: &[&str] = &[
+        "{cache}",
+        "{name}",
+        "{project}",
+        "{task}",
+        "{team}",
+        "{user}",
+    ];
+
+    #[test]
+    fn fixed_segments_do_not_conflict_with_parameters() {
+        let spec = super::api_spec().unwrap();
+        let paths: Vec<Vec<&str>> = spec
+            .paths
+            .paths
+            .keys()
+            .map(|path| path.split('/').collect())
+            .collect();
+        for param in USER_NAME_PATH_PARAMS {
+            assert!(paths.iter().any(|path| path.contains(param)), "{param}");
+        }
+        for path in &paths {
+            for (index, segment) in path.iter().enumerate() {
+                if !USER_NAME_PATH_PARAMS.contains(segment) {
+                    continue;
+                }
+                for other in &paths {
+                    let conflicts = other.len() > index
+                        && other[..index] == path[..index]
+                        && !other[index].starts_with('{');
+                    assert!(!conflicts, "{} hides {}", other.join("/"), path.join("/"));
+                }
+            }
+        }
+    }
+
     #[test]
     fn schemas_declare_times_without_an_offset() {
         let spec = super::api_spec().unwrap();

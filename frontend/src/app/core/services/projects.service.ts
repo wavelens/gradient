@@ -57,7 +57,7 @@ export class ProjectsService {
   }
 
   getPublicProjects(page = 1, perPage = 50): Observable<Paginated<PublicProjectSummary[]>> {
-    return this.api.get<Paginated<PublicProjectSummary[]>>(apiPath`projects/public?page=${page}&per_page=${perPage}`);
+    return this.api.get<Paginated<PublicProjectSummary[]>>(apiPath`public-projects?page=${page}&per_page=${perPage}`);
   }
 
   setPublic(name: string): Observable<string> {
@@ -180,7 +180,7 @@ export class ProjectsService {
   }
 
   checkProjectNameAvailable(name: string): Observable<boolean> {
-    return this.api.get<boolean>(apiPath`projects/available?name=${name}`);
+    return this.api.get<boolean>(apiPath`project-name-available?name=${name}`);
   }
 
   getProjectReadiness(project: string): Observable<ProjectReadinessResponse> {

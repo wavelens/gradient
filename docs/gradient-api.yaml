@@ -1407,6 +1407,34 @@ paths:
           $ref: '#/components/responses/Error'
       security:
       - bearerAuth: []
+  /api/v1/all-teams:
+    get:
+      tags:
+      - teams
+      summary: List all teams
+      description: List all teams in the Grant Team picker for a project or cache. Response fields include the number of members, the number of workers, and whether the caller is an admin of that team. Grants to a team where the caller isn't an admin require approval from that team. The list includes only the caller's teams when server option `trust.restrictListings` is on.
+      operationId: listAllTeams
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - error
+                - message
+                properties:
+                  error:
+                    type: boolean
+                  message:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/TeamGrantPickerRow'
+        default:
+          $ref: '#/components/responses/Error'
+      security:
+      - bearerAuth: []
   /api/v1/auth/basic/login:
     post:
       tags:
@@ -3978,6 +4006,38 @@ paths:
       security:
       - {}
       - bearerAuth: []
+  /api/v1/cache-name-available:
+    get:
+      tags:
+      - caches
+      summary: Check cache name availability
+      description: Returns `true` if the caller can use the name. Returns `false` for a name in use and for a name that is reserved after a rename or deletion.
+      operationId: checkCacheNameAvailable
+      parameters:
+      - name: name
+        in: query
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: Availability result
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - error
+                - message
+                properties:
+                  error:
+                    type: boolean
+                  message:
+                    type: boolean
+        default:
+          $ref: '#/components/responses/Error'
+      security:
+      - bearerAuth: []
   /api/v1/caches:
     get:
       tags:
@@ -4050,65 +4110,6 @@ paths:
           $ref: '#/components/responses/Error'
       security:
       - bearerAuth: []
-  /api/v1/caches/available:
-    get:
-      tags:
-      - caches
-      summary: Check cache name availability
-      description: Returns `true` if the caller can use the name. Returns `false` for a name in use and for a name that is reserved after a rename or deletion.
-      operationId: checkCacheNameAvailable
-      parameters:
-      - name: name
-        in: query
-        required: true
-        schema:
-          type: string
-      responses:
-        '200':
-          description: Availability result
-          content:
-            application/json:
-              schema:
-                type: object
-                required:
-                - error
-                - message
-                properties:
-                  error:
-                    type: boolean
-                  message:
-                    type: boolean
-        default:
-          $ref: '#/components/responses/Error'
-      security:
-      - bearerAuth: []
-  /api/v1/caches/public:
-    get:
-      tags:
-      - caches
-      summary: List public caches
-      description: Returns every public cache. Does not require authentication. Servers that run with `GRADIENT_PUBLIC_LISTING=false` return `404`.
-      operationId: listPublicCaches
-      responses:
-        '200':
-          description: Public cache list
-          content:
-            application/json:
-              schema:
-                type: object
-                required:
-                - error
-                - message
-                properties:
-                  error:
-                    type: boolean
-                  message:
-                    type: array
-                    items:
-                      $ref: '#/components/schemas/Cache'
-        default:
-          $ref: '#/components/responses/Error'
-      security: []
   /api/v1/caches/{cache}:
     get:
       tags:
@@ -8862,6 +8863,38 @@ paths:
           $ref: '#/components/responses/Error'
       security:
       - bearerAuth: []
+  /api/v1/project-name-available:
+    get:
+      tags:
+      - projects
+      summary: Check project name availability
+      description: Returns `true` if the caller can use the name. Returns `false` for a name in use and for a name that is reserved after a rename or deletion.
+      operationId: checkProjectNameAvailable
+      parameters:
+      - name: name
+        in: query
+        required: false
+        schema:
+          type: string
+      responses:
+        '200':
+          description: Availability result
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - error
+                - message
+                properties:
+                  error:
+                    type: boolean
+                  message:
+                    type: boolean
+        default:
+          $ref: '#/components/responses/Error'
+      security:
+      - bearerAuth: []
   /api/v1/projects:
     get:
       tags:
@@ -8934,78 +8967,6 @@ paths:
           $ref: '#/components/responses/Error'
       security:
       - bearerAuth: []
-  /api/v1/projects/available:
-    get:
-      tags:
-      - projects
-      summary: Check project name availability
-      description: Returns `true` if the caller can use the name. Returns `false` for a name in use and for a name that is reserved after a rename or deletion.
-      operationId: checkProjectNameAvailable
-      parameters:
-      - name: name
-        in: query
-        required: false
-        schema:
-          type: string
-      responses:
-        '200':
-          description: Availability result
-          content:
-            application/json:
-              schema:
-                type: object
-                required:
-                - error
-                - message
-                properties:
-                  error:
-                    type: boolean
-                  message:
-                    type: boolean
-        default:
-          $ref: '#/components/responses/Error'
-      security:
-      - bearerAuth: []
-  /api/v1/projects/public:
-    get:
-      tags:
-      - projects
-      summary: List public projects
-      description: Returns a paginated list of all public projects, ordered by name. Does not require authentication. Servers that run with `GRADIENT_PUBLIC_LISTING=false` return `404`.
-      operationId: listPublicProjects
-      parameters:
-      - name: page
-        in: query
-        required: false
-        schema:
-          type: integer
-          format: int64
-          minimum: 0
-      - name: per_page
-        in: query
-        required: false
-        schema:
-          type: integer
-          format: int64
-          minimum: 0
-      responses:
-        '200':
-          description: Paginated public project list
-          content:
-            application/json:
-              schema:
-                type: object
-                required:
-                - error
-                - message
-                properties:
-                  error:
-                    type: boolean
-                  message:
-                    $ref: '#/components/schemas/Paginated_PublicProjectSummary'
-        default:
-          $ref: '#/components/responses/Error'
-      security: []
   /api/v1/projects/{project}:
     get:
       tags:
@@ -11476,6 +11437,43 @@ paths:
           $ref: '#/components/responses/Error'
       security:
       - bearerAuth: []
+  /api/v1/projects/{project}/task-name-available:
+    get:
+      tags:
+      - tasks
+      summary: Check task name availability
+      description: Returns `true` if no task with the given name exists in the project, `false` if it is already taken.
+      operationId: checkTaskNameAvailable
+      parameters:
+      - name: project
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: name
+        in: query
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: Availability result
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - error
+                - message
+                properties:
+                  error:
+                    type: boolean
+                  message:
+                    type: boolean
+        default:
+          $ref: '#/components/responses/Error'
+      security:
+      - bearerAuth: []
   /api/v1/projects/{project}/task-repositories:
     get:
       tags:
@@ -12681,6 +12679,73 @@ paths:
           $ref: '#/components/responses/Error'
       security:
       - bearerAuth: []
+  /api/v1/public-caches:
+    get:
+      tags:
+      - caches
+      summary: List public caches
+      description: Returns every public cache. Does not require authentication. Servers that run with `GRADIENT_PUBLIC_LISTING=false` return `404`.
+      operationId: listPublicCaches
+      responses:
+        '200':
+          description: Public cache list
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - error
+                - message
+                properties:
+                  error:
+                    type: boolean
+                  message:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Cache'
+        default:
+          $ref: '#/components/responses/Error'
+      security: []
+  /api/v1/public-projects:
+    get:
+      tags:
+      - projects
+      summary: List public projects
+      description: Returns a paginated list of all public projects, ordered by name. Does not require authentication. Servers that run with `GRADIENT_PUBLIC_LISTING=false` return `404`.
+      operationId: listPublicProjects
+      parameters:
+      - name: page
+        in: query
+        required: false
+        schema:
+          type: integer
+          format: int64
+          minimum: 0
+      - name: per_page
+        in: query
+        required: false
+        schema:
+          type: integer
+          format: int64
+          minimum: 0
+      responses:
+        '200':
+          description: Paginated public project list
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - error
+                - message
+                properties:
+                  error:
+                    type: boolean
+                  message:
+                    $ref: '#/components/schemas/Paginated_PublicProjectSummary'
+        default:
+          $ref: '#/components/responses/Error'
+      security: []
   /api/v1/search:
     get:
       tags:
@@ -12809,43 +12874,6 @@ paths:
                     type: boolean
                   message:
                     $ref: '#/components/schemas/CreatedEntityResponse'
-        default:
-          $ref: '#/components/responses/Error'
-      security:
-      - bearerAuth: []
-  /api/v1/tasks/{project}/available:
-    get:
-      tags:
-      - tasks
-      summary: Check task name availability
-      description: Returns `true` if no task with the given name exists in the project, `false` if it is already taken.
-      operationId: checkTaskNameAvailable
-      parameters:
-      - name: project
-        in: path
-        required: true
-        schema:
-          type: string
-      - name: name
-        in: query
-        required: true
-        schema:
-          type: string
-      responses:
-        '200':
-          description: Availability result
-          content:
-            application/json:
-              schema:
-                type: object
-                required:
-                - error
-                - message
-                properties:
-                  error:
-                    type: boolean
-                  message:
-                    type: boolean
         default:
           $ref: '#/components/responses/Error'
       security:
@@ -15134,6 +15162,37 @@ paths:
           $ref: '#/components/responses/Error'
       security:
       - bearerAuth: []
+  /api/v1/team-name-available:
+    get:
+      tags:
+      - teams
+      summary: Check a team name
+      operationId: teamNameAvailable
+      parameters:
+      - name: name
+        in: query
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: Whether the name is valid and free
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - error
+                - message
+                properties:
+                  error:
+                    type: boolean
+                  message:
+                    type: boolean
+        default:
+          $ref: '#/components/responses/Error'
+      security:
+      - bearerAuth: []
   /api/v1/teams:
     get:
       tags:
@@ -15189,65 +15248,6 @@ paths:
                     type: boolean
                   message:
                     $ref: '#/components/schemas/CreatedEntityResponse'
-        default:
-          $ref: '#/components/responses/Error'
-      security:
-      - bearerAuth: []
-  /api/v1/teams/all:
-    get:
-      tags:
-      - teams
-      summary: List all teams
-      description: List all teams in the Grant Team picker for a project or cache. Response fields include the number of members, the number of workers, and whether the caller is an admin of that team. Grants to a team where the caller isn't an admin require approval from that team. The list includes only the caller's teams when server option `trust.restrictListings` is on.
-      operationId: listAllTeams
-      responses:
-        '200':
-          description: OK
-          content:
-            application/json:
-              schema:
-                type: object
-                required:
-                - error
-                - message
-                properties:
-                  error:
-                    type: boolean
-                  message:
-                    type: array
-                    items:
-                      $ref: '#/components/schemas/TeamGrantPickerRow'
-        default:
-          $ref: '#/components/responses/Error'
-      security:
-      - bearerAuth: []
-  /api/v1/teams/available:
-    get:
-      tags:
-      - teams
-      summary: Check a team name
-      operationId: teamNameAvailable
-      parameters:
-      - name: name
-        in: query
-        required: true
-        schema:
-          type: string
-      responses:
-        '200':
-          description: Whether the name is valid and free
-          content:
-            application/json:
-              schema:
-                type: object
-                required:
-                - error
-                - message
-                properties:
-                  error:
-                    type: boolean
-                  message:
-                    type: boolean
         default:
           $ref: '#/components/responses/Error'
       security:

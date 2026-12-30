@@ -193,7 +193,7 @@ async fn all_teams_are_listed_with_counts_and_caller_admin_mark() {
     let server = make_test_server(db.into_connection());
 
     let res = server
-        .get("/api/v1/teams/all")
+        .get("/api/v1/all-teams")
         .add_header("authorization", auth)
         .await;
 

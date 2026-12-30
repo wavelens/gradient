@@ -90,7 +90,10 @@ async fn instance_with_project_and_cache() -> Instance {
 
 impl Instance {
     async fn create(&self, kind: &str, name: &str, auth: &str) -> TestResponse {
-        let mut body = json!({ "name": name, "display_name": "New", "description": "" });
+        let mut body = json!({ "name": name, "display_name": "New" });
+        if kind != "teams" {
+            body["description"] = json!("");
+        }
         if kind == "caches" {
             body["priority"] = json!(40);
         }
@@ -111,7 +114,10 @@ impl Instance {
 
     async fn is_available(&self, kind: &str, name: &str, auth: &str) -> bool {
         self.server
-            .get(&format!("/api/v1/{kind}/available?name={name}"))
+            .get(&format!(
+                "/api/v1/{}-name-available?name={name}",
+                kind.trim_end_matches('s')
+            ))
             .add_header("authorization", auth)
             .await
             .json::<Value>()["message"]
@@ -170,4 +176,39 @@ async fn old_name_is_free_for_former_members_and_superusers_only() {
             .assert_status_ok();
         instance.db.finish().await;
     }
+}
+
+#[tokio::test]
+async fn former_api_path_names_are_free_for_caches_projects_and_teams() {
+    let instance = instance_with_project_and_cache().await;
+    for kind in ["projects", "caches", "teams"] {
+        for name in ["public", "available", "all"] {
+            let path = format!("/api/v1/{kind}/{name}");
+            instance
+                .create(kind, name, &instance.superuser)
+                .await
+                .assert_status_ok();
+            let opened = instance
+                .server
+                .get(&path)
+                .add_header("authorization", instance.superuser.as_str())
+                .await;
+            opened.assert_status_ok();
+            assert_eq!(opened.json::<Value>()["message"]["name"], name, "{path}");
+            instance
+                .server
+                .patch(&path)
+                .add_header("authorization", instance.superuser.as_str())
+                .json(&json!({ "display_name": "Edited" }))
+                .await
+                .assert_status_ok();
+            instance
+                .server
+                .delete(&path)
+                .add_header("authorization", instance.superuser.as_str())
+                .await
+                .assert_status_ok();
+        }
+    }
+    instance.db.finish().await;
 }

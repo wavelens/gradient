@@ -38,7 +38,7 @@ export class TeamsService {
   }
 
   checkTeamNameAvailable(name: string): Observable<boolean> {
-    return this.api.get<boolean>(apiPath`teams/available?name=${name}`);
+    return this.api.get<boolean>(apiPath`team-name-available?name=${name}`);
   }
 
   create(name: string, displayName: string): Observable<CreatedEntityResponse> {
@@ -62,7 +62,7 @@ export class TeamsService {
   }
 
   listAllTeamsWithCountsForGrantTeamPicker(): Observable<TeamGrantPickerRow[]> {
-    return this.api.get<TeamGrantPickerRow[]>(apiPath`teams/all`);
+    return this.api.get<TeamGrantPickerRow[]>(apiPath`all-teams`);
   }
 
   addMember(team: string, user: string, role: TeamRole, addNow: boolean): Observable<string> {

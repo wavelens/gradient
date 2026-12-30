@@ -474,7 +474,10 @@ async fn job_token_reads_evaluation_of_other_task_requested_by_its_exec_job() {
 
 #[tokio::test]
 async fn job_token_is_rejected_when_listing_project_tasks() {
-    for path in ["/api/v1/tasks/infra", "/api/v1/tasks/infra/available"] {
+    for path in [
+        "/api/v1/tasks/infra",
+        "/api/v1/projects/infra/task-name-available",
+    ] {
         let db = with_job_token(mock_db());
         let server = make_test_server(db.into_connection());
 
