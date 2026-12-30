@@ -9,9 +9,16 @@ use gradient_entity::evaluation::EvaluationStatus;
 
 pub fn drv_present_predicate(alias: &str) -> String {
     format!(
-        "({text_exists} OR EXISTS (SELECT 1 FROM derivation d JOIN cached_path cp ON cp.hash = d.hash \
-         WHERE d.id = {alias}.derivation))",
+        "({text_exists} OR {nar_exists})",
         text_exists = derivation_text_exists_predicate(alias),
+        nar_exists = drv_nar_exists_predicate(alias),
+    )
+}
+
+fn drv_nar_exists_predicate(alias: &str) -> String {
+    format!(
+        "EXISTS (SELECT 1 FROM derivation d JOIN cached_path cp ON cp.hash = d.hash \
+         WHERE d.id = {alias}.derivation)"
     )
 }
 
@@ -35,7 +42,11 @@ pub fn inputs_cached_predicate(alias: &str) -> String {
 }
 
 pub fn drv_nar_absent_predicate(alias: &str) -> String {
-    format!("NOT {}", drv_present_predicate(alias))
+    format!(
+        "(NOT {text_exists} AND NOT {nar_exists})",
+        text_exists = derivation_text_exists_predicate(alias),
+        nar_exists = drv_nar_exists_predicate(alias),
+    )
 }
 
 pub fn inputs_recorded_predicate(alias: &str) -> String {
@@ -1045,6 +1056,22 @@ mod tests {
         }
         assert_eq!(blocking, expected_blocking);
         assert_eq!(open, expected_open);
+    }
+
+    #[tokio::test]
+    async fn missing_drv_predicate_is_planned_as_two_anti_joins_without_subplans() {
+        let db = gradient_fixtures::database::TestDatabase::create().await;
+        let plan = db
+            .texts(&format!(
+                "EXPLAIN SELECT db.id FROM derivation_build db WHERE {}",
+                drv_nar_absent_predicate("db")
+            ))
+            .await
+            .join("\n");
+        db.finish().await;
+
+        assert_eq!(plan.matches("Anti Join").count(), 2, "{plan}");
+        assert!(!plan.contains("SubPlan"), "{plan}");
     }
 
     #[test]
