@@ -359,9 +359,6 @@ impl Default for NarReceiver {
     }
 }
 
-/// The client can't tell the server to stop the transfer. Dropped handles discard the rest of the
-/// NAR. New requests for the same job and path wait for the server to send everything, so those
-/// chunks don't mix with old ones.
 pub struct PendingNar {
     stager: Stager,
     key: Key,
@@ -716,13 +713,19 @@ impl NarReceiver {
                 job_id,
                 store_path
             )),
-            Err(_) => Err(anyhow::anyhow!(
-                "NarRequest for {} made no progress for {}s waiting for NarPush \
-                 (job_id={})",
-                store_path,
-                TRANSFER_TIMEOUT.as_secs(),
-                job_id,
-            )),
+            Err(_) => {
+                self.inner
+                    .lock()
+                    .sending_transfers
+                    .retain(|_, transfer| transfer.number != pending.number);
+                Err(anyhow::anyhow!(
+                    "NarRequest for {} made no progress for {}s waiting for NarPush \
+                     (job_id={})",
+                    store_path,
+                    TRANSFER_TIMEOUT.as_secs(),
+                    job_id,
+                ))
+            }
         }
     }
 
@@ -1429,6 +1432,22 @@ mod tests {
         let begun = tokio::time::Instant::now();
         let mut newer = begin_registered_download(&r, "j", "/nix/store/x").await;
         assert_eq!(begun.elapsed(), TRANSFER_TIMEOUT);
+        final_chunk(&r, "j", "/nix/store/x", b"nar").await;
+        assert_eq!(bytes(r.await_pending(&mut newer).await.unwrap()), b"nar");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_new_request_after_a_timed_out_one_starts_at_once() {
+        let r = NarReceiver::new();
+        let mut stalled = begin_registered_download(&r, "j", "/nix/store/x").await;
+        stalled.mark_request_sent();
+        assert!(r.await_pending(&mut stalled).await.is_err());
+        drop(stalled);
+
+        let begun = tokio::time::Instant::now();
+        let mut newer = begin_registered_download(&r, "j", "/nix/store/x").await;
+
+        assert_eq!(begun.elapsed(), Duration::ZERO);
         final_chunk(&r, "j", "/nix/store/x", b"nar").await;
         assert_eq!(bytes(r.await_pending(&mut newer).await.unwrap()), b"nar");
     }
