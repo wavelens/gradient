@@ -996,6 +996,7 @@ impl BuildAssignMaps {
             evaluation_id: eval_id,
             project_id,
             job: build_job,
+            build_ram: None,
             shared_direct_input_store_paths_with_probe_words_and_nar_sizes: inputs,
             output_path_bloom_filter_probe_words_after_store_path_mapping: outputs,
             dependency_count: self

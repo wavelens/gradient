@@ -139,6 +139,7 @@ pub(crate) fn build_job(
     derivation_build: DerivationBuildId,
 ) -> PendingComputeJob {
     PendingComputeJob {
+        build_ram: None,
         derivation_build: Some(derivation_build),
         derivation: DerivationId::now_v7(),
         evaluation_id,

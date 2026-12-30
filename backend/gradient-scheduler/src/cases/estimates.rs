@@ -944,6 +944,47 @@ async fn killed_build_retries_on_worker_with_more_memory_and_all_cores() {
 }
 
 #[tokio::test]
+async fn retried_build_ram_reservation_unchanged_after_reconnect_and_restart() {
+    let case = start(shape().one(EvaluationId::now_v7(), A, A_OUT).one(
+        EvaluationId::now_v7(),
+        B,
+        B_OUT,
+    ))
+    .await;
+    let large_worker = || w_build().slots(4).cpus(8).ram_total_mb(9_000);
+    case.connect(W1, w_build().cpus(8).ram_total_mb(3_000))
+        .await;
+    case.connect_reclaiming(W2, large_worker()).await;
+    run_small_worker_build_expect_oom(&case, 8).await;
+    run_small_worker_build_expect_oom(&case, 8).await;
+    case.disconnect(W1).await;
+
+    let retry = dispatch(&case, W2).await.expect("W2 takes one retry");
+    assert_eq!(reserved_mb(&retry), Some(4_260));
+    assert!(
+        dispatch(&case, W2).await.is_none(),
+        "W2 has no RAM for the second retry"
+    );
+
+    let restarts_server = [false, true];
+    let mut second_retry_starts = Vec::new();
+    for restarts in restarts_server {
+        if restarts {
+            case.restart_server().await;
+        } else {
+            case.disconnect(W2).await;
+        }
+        case.connect_reclaiming(W2, large_worker()).await;
+        let reclaimed = case.reclaim(W2, &[retry.assignment_id()]).await;
+        assert_eq!(reclaimed.reattached.len(), 1, "restart: {restarts}");
+        case.resync_startable_set().await;
+        second_retry_starts.push(dispatch(&case, W2).await.map(|taken| reserved_mb(&taken)));
+    }
+    assert_eq!(second_retry_starts, [None, None]);
+    case.finish().await;
+}
+
+#[tokio::test]
 async fn retries_out_of_memory_build_on_more_memory_worker() {
     let case = start(shape().one(EvaluationId::now_v7(), A, A_OUT)).await;
     case.connect(W1, w_build().cpus(1).ram_total_mb(3_000))

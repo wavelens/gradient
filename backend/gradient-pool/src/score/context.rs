@@ -300,7 +300,7 @@ pub struct WorkerMetricsView {
 }
 
 /// The RAM a job is expected to hold on its worker, reserved from the assignment to the release.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RamNeed {
     #[default]

@@ -210,6 +210,7 @@ fn create_job_tracker_with_pending_builds(
         let derivation_build = DerivationBuildId::now_v7();
         let architecture = architectures[index % architectures.len()];
         let job = PendingJob::Compute(PendingComputeJob {
+            build_ram: None,
             derivation_build: Some(derivation_build),
             derivation: DerivationId::now_v7(),
             evaluation_id: EvaluationId::now_v7(),
@@ -1055,6 +1056,7 @@ fn the_closure_statement_binds_no_derivation_the_worker_already_holds() {
                 .enqueue_build_job(
                     build_job_key(derivation_build),
                     PendingComputeJob {
+                        build_ram: None,
                         derivation_build: Some(derivation_build),
                         derivation,
                         evaluation_id: evaluation,

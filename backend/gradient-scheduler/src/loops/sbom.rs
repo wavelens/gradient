@@ -86,6 +86,7 @@ fn sbom_outputs_job(
     now: chrono::NaiveDateTime,
 ) -> PendingJob {
     PendingJob::Compute(PendingComputeJob {
+        build_ram: None,
         evaluation_id: work.evaluation,
         project_id: work.project,
         derivation: work.derivation,

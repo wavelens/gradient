@@ -2749,6 +2749,7 @@ pub(in crate::handler) mod fixture {
 
     pub(in crate::handler) fn pending_build(derivation_build: DerivationBuildId) -> PendingJob {
         PendingJob::Compute(PendingComputeJob {
+            build_ram: None,
             derivation_build: Some(derivation_build),
             derivation: DerivationId::now_v7(),
             evaluation_id: EvaluationId::now_v7(),

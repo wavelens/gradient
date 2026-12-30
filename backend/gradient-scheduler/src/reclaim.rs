@@ -15,7 +15,9 @@ use gradient_db::scheduling::assignment_record::{
 };
 use gradient_entity::dispatched_job::Model as MDispatchedJob;
 use gradient_graph::OrphanCause;
+use gradient_pool::score::RamNeed;
 use gradient_types::*;
+use serde::Deserialize;
 use tracing::warn;
 
 use crate::Scheduler;
@@ -416,6 +418,11 @@ fn stored_core_count(job_context: &serde_json::Value) -> Option<u32> {
     u32::try_from(estimate.get("cores")?.as_u64()?).ok()
 }
 
+fn stored_ram_need(job_context: &serde_json::Value) -> Option<RamNeed> {
+    let ram_need = job_context.get("estimate")?.get("ram_need")?;
+    RamNeed::deserialize(ram_need).ok()
+}
+
 fn settle_rows(rows: Vec<MDispatchedJob>, mut row_jobs: RowJobs) -> SettledRows {
     let mut settled = SettledRows::default();
     for row in rows {
@@ -424,6 +431,7 @@ fn settle_rows(rows: Vec<MDispatchedJob>, mut row_jobs: RowJobs) -> SettledRows 
             Some(mut job) => {
                 if let PendingJob::Compute(build) = &mut job {
                     build.job.build.build_cores = stored_core_count(&row.job_context);
+                    build.build_ram = stored_ram_need(&row.job_context);
                 }
                 settled.restored.push(Reattached::single(key, row.id, job));
             }
@@ -495,12 +503,18 @@ mod tests {
     }
 
     #[test]
-    fn running_build_keeps_core_count_after_restart() {
+    fn running_build_keeps_core_count_and_ram_need_after_restart() {
         use gradient_pool::estimate::cores::CoreCountReason;
 
-        for (core_count_reason, expected) in
-            [(Some(CoreCountReason::FitsFreeRam), Some(48)), (None, None)]
-        {
+        for (core_count_reason, expected, ram_need) in [
+            (
+                Some(CoreCountReason::FitsFreeRam),
+                Some(48),
+                Some(RamNeed::Predicted(4_260)),
+            ),
+            (None, None, Some(RamNeed::Unmeasured)),
+            (None, None, None),
+        ] {
             let estimate = crate::views::EstimateView {
                 own_samples: 3,
                 cores: 48,
@@ -508,7 +522,7 @@ mod tests {
                 build_ms: None,
                 output_nar_bytes: None,
                 core_count_reason,
-                ram_need: None,
+                ram_need,
             };
             let mut stored = row("w1", true);
             stored.job_context = serde_json::json!({ "estimate": estimate });
@@ -529,6 +543,7 @@ mod tests {
                 panic!("the row belongs to a build");
             };
             assert_eq!(build.job.build.build_cores, expected);
+            assert_eq!(build.build_ram, ram_need);
         }
     }
 }

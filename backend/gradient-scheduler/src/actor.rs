@@ -2212,11 +2212,12 @@ impl SchedulerCore {
             let job_id = reattached.job_id.clone();
             let assigned_at = assignment_created_at(reattached.assignment_id);
             let job = reattached.job.clone();
-            let cores = match &job {
-                PendingJob::Compute(build) => build.job.build.build_cores,
-                PendingJob::Eval(_) | PendingJob::Exec(_) => None,
+            let (cores, build_ram) = match &job {
+                PendingJob::Compute(build) => (build.job.build.build_cores, build.build_ram),
+                PendingJob::Eval(_) | PendingJob::Exec(_) => (None, None),
             };
-            let ram_need = job.ram_need_at(cores.unwrap_or(REFERENCE_CORES), false);
+            let ram_need = build_ram
+                .unwrap_or_else(|| job.ram_need_at(cores.unwrap_or(REFERENCE_CORES), false));
             let held = match &job {
                 PendingJob::Exec(exec) => Some((exec.spec.devices.clone(), exec.spec.guest)),
                 PendingJob::Eval(_) | PendingJob::Compute(_) => None,

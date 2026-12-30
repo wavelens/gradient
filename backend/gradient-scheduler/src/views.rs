@@ -198,6 +198,7 @@ mod tests {
     fn build_pending() -> PendingJob {
         let now = gradient_types::now();
         PendingJob::Compute(crate::jobs::PendingComputeJob {
+            build_ram: None,
             derivation_build: Some(DerivationBuildId::now_v7()),
             derivation: gradient_types::ids::DerivationId::now_v7(),
             evaluation_id: EvaluationId::now_v7(),

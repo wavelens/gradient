@@ -161,6 +161,7 @@ pub struct PendingComputeJob {
     pub evaluation_id: EvaluationId,
     pub project_id: ProjectId,
     pub job: ComputeJob,
+    pub build_ram: Option<RamNeed>,
     pub shared_direct_input_store_paths_with_probe_words_and_nar_sizes: Arc<[Arc<StorePathNode>]>,
     pub output_path_bloom_filter_probe_words_after_store_path_mapping: Arc<[Option<[u64; 2]>]>,
     pub dependency_count: u32,
@@ -344,6 +345,7 @@ impl PendingJob {
                 dispatch.map(|(_, wire)| Job::Exec(Box::new(wire)))
             }
             PendingJob::Compute(compute) => {
+                compute.build_ram = record.choice.as_ref().map(|c| c.need);
                 let job = &mut compute.job;
                 job.build.build_cores = record.choice.as_ref().map(|c| c.cores);
                 let protocol_version = caps.map_or(0, |c| c.protocol_version);
@@ -5219,6 +5221,7 @@ mod tests {
     ) -> PendingJob {
         let derivation_build = DerivationBuildId::now_v7();
         PendingJob::Compute(PendingComputeJob {
+            build_ram: None,
             derivation_build: Some(derivation_build),
             derivation: DerivationId::now_v7(),
             evaluation_id: EvaluationId::now_v7(),
