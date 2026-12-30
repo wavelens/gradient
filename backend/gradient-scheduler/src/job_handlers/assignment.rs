@@ -763,6 +763,15 @@ impl Scheduler {
             .await;
     }
 
+    pub async fn apply_job_not_ended(&self, worker_id: &str, job_id: &str) {
+        let _ = self
+            .cast(SchedulerMsg::ResetJobForReportResend {
+                worker: worker_id.to_owned(),
+                job_id: job_id.to_owned(),
+            })
+            .await;
+    }
+
     pub(crate) async fn drop_assignment(&self, worker_id: &str, job_id: &str) {
         let worker = worker_id.to_owned();
         let job_id = job_id.to_owned();

@@ -228,6 +228,10 @@ pub(super) trait ApplyJobEvent: Send + Sync + 'static {
     ) -> JobEvent {
         event
     }
+
+    fn apply_job_not_ended(&self, _job_id: &str) -> impl Future<Output = ()> + Send {
+        std::future::ready(())
+    }
 }
 
 struct AppliedReport {
@@ -523,6 +527,9 @@ async fn drain(
             }
         }
     }
+    for job_id in &unsaved_job_ids {
+        handler.apply_job_not_ended(job_id).await;
+    }
 }
 
 fn push_report(queues: &mut HashMap<String, VecDeque<QueuedJobReport>>, incoming: QueuedJobReport) {
@@ -776,7 +783,10 @@ impl ApplyJobEvent for SchedulerJobEvents {
                 job_id,
                 assignment_id,
                 report,
-            } => self.completed(job_id, assignment_id, report).await,
+            } => {
+                self.completed(&job_id, assignment_id, report).await;
+                self.active.remove_if_assignment_id(&job_id, assignment_id);
+            }
             JobEvent::Failed {
                 job_id,
                 assignment_id,
@@ -784,8 +794,9 @@ impl ApplyJobEvent for SchedulerJobEvents {
                 metrics,
                 report,
             } => {
-                self.failed(job_id, assignment_id, failure, metrics, report)
-                    .await
+                self.failed(&job_id, assignment_id, failure, metrics, report)
+                    .await;
+                self.active.remove_if_assignment_id(&job_id, assignment_id);
             }
             JobEvent::ImportRequest {
                 job_id,
@@ -890,6 +901,12 @@ impl ApplyJobEvent for SchedulerJobEvents {
             }
             event => event,
         }
+    }
+
+    async fn apply_job_not_ended(&self, job_id: &str) {
+        self.scheduler
+            .apply_job_not_ended(&self.peer_id, job_id)
+            .await;
     }
 }
 
@@ -1126,7 +1143,7 @@ impl SchedulerJobEvents {
 
     async fn completed(
         &self,
-        job_id: String,
+        job_id: &str,
         assignment_id: DispatchedJobId,
         report: ReportedTimeline,
     ) {
@@ -1134,7 +1151,7 @@ impl SchedulerJobEvents {
         info!(%peer_id, %job_id, phases = report.spans.len(), "job completed");
         if let Err(e) = self
             .scheduler
-            .handle_job_completed(peer_id, &job_id, assignment_id, report)
+            .handle_job_completed(peer_id, job_id, assignment_id, report)
             .await
         {
             error!(%peer_id, %job_id, error = %e, "handle_job_completed failed");
@@ -1160,7 +1177,7 @@ impl SchedulerJobEvents {
 
     async fn failed(
         &self,
-        job_id: String,
+        job_id: &str,
         assignment_id: DispatchedJobId,
         failure: Failure,
         metrics: Option<BuildMetrics>,
@@ -1169,7 +1186,7 @@ impl SchedulerJobEvents {
         let peer_id = self.peer_id.as_str();
         if let Err(e) = self
             .scheduler
-            .handle_job_failed(peer_id, &job_id, assignment_id, failure, metrics, report)
+            .handle_job_failed(peer_id, job_id, assignment_id, failure, metrics, report)
             .await
         {
             error!(%peer_id, %job_id, error = %e, "handle_job_failed failed");

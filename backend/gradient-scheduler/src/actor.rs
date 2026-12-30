@@ -422,6 +422,10 @@ pub enum SchedulerMsg {
         assignment_id: DispatchedJobId,
         job_succeeded: bool,
     },
+    ResetJobForReportResend {
+        worker: String,
+        job_id: String,
+    },
     AbortJob {
         worker: String,
         job_id: String,
@@ -734,6 +738,7 @@ impl SchedulerMsg {
             Self::ReturnUnclaimedAssignment { .. } => "ReturnUnclaimedAssignment",
             Self::Release { .. } => "Release",
             Self::JobFinished { .. } => "JobFinished",
+            Self::ResetJobForReportResend { .. } => "ResetJobForReportResend",
             Self::AbortJob { .. } => "AbortJob",
             Self::ReapOverdueAborts { .. } => "ReapOverdueAborts",
             Self::AbortEvaluation { .. } => "AbortEvaluation",
@@ -3241,6 +3246,9 @@ impl CoreActor {
                 assignment_id,
                 job_succeeded,
             } => core.worker_finished_job(&worker, &job_id, assignment_id, job_succeeded),
+            SchedulerMsg::ResetJobForReportResend { worker, job_id } => core
+                .tracker
+                .clear_end_reported_and_lost_report_failure(&worker, &job_id),
             SchedulerMsg::AbortJob {
                 worker,
                 job_id,

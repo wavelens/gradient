@@ -3323,6 +3323,19 @@ impl JobTracker {
         }
     }
 
+    pub fn clear_end_reported_and_lost_report_failure(&mut self, worker_id: &str, job_id: &str) {
+        if let Some(active) = self
+            .active
+            .get_mut(job_id)
+            .filter(|active| active.worker == worker_id)
+        {
+            active.end_reported = false;
+            if let PendingJob::Eval(job) = &mut active.job {
+                job.derivation_batch_save_failure_message = None;
+            }
+        }
+    }
+
     pub fn end_reported(&self, job_id: &str) -> bool {
         self.active
             .get(job_id)
@@ -8102,6 +8115,38 @@ mod tests {
         assert!(gone.requeued.is_empty());
         assert!(tracker.owns_dispatch("w1", "eval:ended", ended));
         assert!(!tracker.owns_dispatch("w1", "eval:running", running));
+    }
+
+    #[test]
+    fn cleared_report_job_kept_for_worker_after_disconnect_ignores_other_worker() {
+        let peer = ProjectId::now_v7();
+        let mut tracker = JobTracker::new();
+        let unsaved = held_on_w1(&mut tracker, "eval:unsaved", eval_job(peer));
+        let failure_message = |tracker: &JobTracker| match tracker.active_job("eval:unsaved") {
+            Some(PendingJob::Eval(job)) => job.derivation_batch_save_failure_message.clone(),
+            other => panic!("expected an active evaluation job, got {other:?}"),
+        };
+        let evaluation = tracker.active_job("eval:unsaved").unwrap().evaluation_id();
+        tracker.set_end_reported("eval:unsaved");
+        tracker.store_lost_report_batch_failure_message_for_evaluation_job(
+            "eval:unsaved",
+            evaluation,
+            "not saved".into(),
+        );
+
+        tracker.clear_end_reported_and_lost_report_failure("w2", "eval:unsaved");
+        assert!(tracker.end_reported("eval:unsaved"));
+        assert_eq!(failure_message(&tracker).as_deref(), Some("not saved"));
+        tracker.clear_end_reported_and_lost_report_failure("w1", "eval:unsaved");
+        assert_eq!(failure_message(&tracker), None);
+
+        let gone = tracker.hold_for_reclaim(
+            "w1",
+            Instant::now() + Duration::from_secs(600),
+            &HashMap::new(),
+            &HashSet::new(),
+        );
+        assert_eq!(gone.held_dispatch_ids, vec![unsaved]);
     }
 
     #[test]

@@ -280,13 +280,17 @@ impl ActiveJobs {
                 }
             }
             self.3.lock().remove(&job_id);
-            let mut jobs = self.0.lock();
-            if jobs
-                .get(&job_id)
-                .is_some_and(|job| job.assignment_id == assignment_id)
-            {
-                jobs.remove(&job_id);
-            }
+            self.remove_if_assignment_id(&job_id, assignment_id);
+        }
+    }
+
+    pub(crate) fn remove_if_assignment_id(&self, job_id: &str, assignment_id: DispatchedJobId) {
+        let mut jobs = self.0.lock();
+        if jobs
+            .get(job_id)
+            .is_some_and(|job| job.assignment_id == assignment_id)
+        {
+            jobs.remove(job_id);
         }
     }
 
@@ -296,6 +300,13 @@ impl ActiveJobs {
         {
             job.cache_full_refusal = true;
         }
+    }
+
+    pub(crate) fn is_cache_full_refused(&self, job_id: &str) -> bool {
+        self.0
+            .lock()
+            .get(job_id)
+            .is_some_and(|job| job.cache_full_refusal)
     }
 
     pub(crate) fn contains(&self, job_id: &str) -> bool {
@@ -762,7 +773,7 @@ impl<'a> InboundContext<'a> {
                 let report = ReportedTimeline::received(spans, elapsed_ms);
                 self.forget_uploads(&job_id, uploads).await;
                 let logs_flushed = self.logs.finished(self.log_target(&job_id));
-                let assignment_id = match self.owned(&job_id, &assignment_id).await {
+                let assignment_id = match self.owned_final_job(&job_id, &assignment_id).await {
                     Ok(Some(assignment_id)) => assignment_id,
                     Ok(None) => return true,
                     Err(_) => return false,
@@ -770,7 +781,6 @@ impl<'a> InboundContext<'a> {
                 self.scheduler
                     .release_worker_slot(self.peer_id, &job_id, assignment_id, true)
                     .await;
-                self.active.remove(&job_id);
                 let event = JobEvent::Completed {
                     job_id,
                     assignment_id,
@@ -792,17 +802,18 @@ impl<'a> InboundContext<'a> {
                 let report = ReportedTimeline::received(spans, elapsed_ms);
                 self.forget_uploads(&job_id, uploads).await;
                 let logs_flushed = self.logs.finished(self.log_target(&job_id));
-                let assignment_id = match self.owned(&job_id, &assignment_id).await {
+                let assignment_id = match self.owned_final_job(&job_id, &assignment_id).await {
                     Ok(Some(assignment_id)) => assignment_id,
                     Ok(None) => return true,
                     Err(_) => return false,
                 };
-                let cache_full_refusal = self
-                    .active
-                    .remove(&job_id)
-                    .is_some_and(|job| job.cache_full_refusal);
-                let kind = failure_kind_to_act_on(kind, cache_full_refusal, self.writer.version());
+                let kind = failure_kind_to_act_on(
+                    kind,
+                    self.active.is_cache_full_refused(&job_id),
+                    self.writer.version(),
+                );
                 if self.scheduler.cluster_member_released(&job_id).await {
+                    self.active.remove_if_assignment_id(&job_id, assignment_id);
                     info!(peer_id = %self.peer_id, %job_id, %error, "waiting cluster member released before its start");
                 } else {
                     self.scheduler
@@ -1426,6 +1437,20 @@ impl<'a> InboundContext<'a> {
 
         warn!(peer_id = %self.peer_id, %job_id, reported, "report from another dispatch; dropped");
         Ok(None)
+    }
+
+    async fn owned_final_job(
+        &self,
+        job_id: &str,
+        reported: &str,
+    ) -> anyhow::Result<Option<DispatchedJobId>> {
+        let owned = self.owned(job_id, reported).await?;
+        if owned.is_some() && self.active.assignment_id(job_id) != owned {
+            warn!(peer_id = %self.peer_id, %job_id, reported, "A worker sent a final report for a job that this session doesn't hold. The server ignored that report.");
+            return Ok(None);
+        }
+
+        Ok(owned)
     }
 
     async fn owns(&self, job_id: &str, reported: &str) -> bool {
@@ -4615,7 +4640,7 @@ mod running_jobs_tests {
 mod exec_report_tests {
     use super::fixture::{TestSession, decode, job_assignment, pending_exec};
     use super::*;
-    use crate::handler::job_events::{ApplyJobEvent, JobEvent};
+    use crate::handler::job_events::{ApplyJobEvent, JobEvent, SchedulerJobEvents};
     use gradient_fixtures::mock::empty_db;
     use gradient_pool::ProjectAccess;
     use gradient_test_support::prelude::*;
@@ -4822,10 +4847,23 @@ mod exec_report_tests {
             event: JobEvent,
             _kept_until_acknowledged: bool,
         ) -> anyhow::Result<()> {
-            if let JobEvent::Completed { job_id, .. } = event {
+            if let JobEvent::Completed { job_id, .. } | JobEvent::Failed { job_id, .. } = event {
                 self.0.lock().push(job_id);
             }
             Ok(())
+        }
+    }
+
+    fn failed(node: &Reattached) -> ClientMessage {
+        ClientMessage::JobFailed {
+            job_id: node.job_id.clone(),
+            assignment_id: node.assignment_id.to_string(),
+            error: "failed".into(),
+            kind: gradient_wire::types::BuildFailureKind::Permanent,
+            missing_paths: Vec::new(),
+            spans: Vec::new(),
+            elapsed_ms: 1,
+            metrics: None,
         }
     }
 
@@ -4859,6 +4897,68 @@ mod exec_report_tests {
             );
         }
         (session, jobs, sent)
+    }
+
+    #[tokio::test]
+    async fn final_reports_of_jobs_the_session_does_not_hold_are_refused() {
+        let state = test_state(empty_db());
+        let (mut session, jobs, _sent) = session_with_running_exec_jobs(&state, 4).await;
+        let reports = Reports::default();
+        session.job_events = JobEvents::spawn(
+            &state.shutdown,
+            "w1",
+            FlushedCompletions(Arc::clone(&reports)),
+        );
+        session.active.remove(&jobs[0].job_id);
+        session.active.remove(&jobs[1].job_id);
+
+        let (mut ctx, uploads) = session.split();
+        for message in [
+            completed(&jobs[0]),
+            failed(&jobs[1]),
+            completed(&jobs[2]),
+            failed(&jobs[3]),
+        ] {
+            assert!(ctx.handle(message, uploads).await);
+        }
+        session.job_events.finish().await;
+
+        let mut applied = reports.lock().clone();
+        applied.sort();
+        let mut held = vec![jobs[2].job_id.clone(), jobs[3].job_id.clone()];
+        held.sort();
+        assert_eq!(applied, held);
+    }
+
+    #[tokio::test]
+    async fn session_holds_a_job_until_its_final_report_is_applied() {
+        let state = test_state(empty_db());
+        let (mut session, jobs, _sent) = session_with_running_exec_jobs(&state, 1).await;
+        session.job_events = JobEvents::spawn(
+            &state.shutdown,
+            "w1",
+            FlushedCompletions(Reports::default()),
+        );
+        let [job] = jobs.try_into().unwrap();
+
+        let (mut ctx, uploads) = session.split();
+        assert!(ctx.handle(completed(&job), uploads).await);
+        session.job_events.finish().await;
+        assert!(session.active.contains(&job.job_id));
+
+        let events = SchedulerJobEvents {
+            scheduler: Arc::clone(&session.scheduler),
+            peer_id: "w1".into(),
+            active: session.active.clone(),
+        };
+        let report = ReportedTimeline::received(Vec::new(), 1);
+        let event = JobEvent::Completed {
+            job_id: job.job_id.clone(),
+            assignment_id: job.assignment_id,
+            report,
+        };
+        events.apply(event, false).await.unwrap();
+        assert!(!session.active.contains(&job.job_id));
     }
 
     fn worker_metrics() -> ClientMessage {
@@ -5045,7 +5145,6 @@ mod exec_report_tests {
                 format!("completed {}", node.assignment_id)
             ]
         );
-        assert!(session.active.assignment_id(&node.job_id).is_none());
     }
 
     #[tokio::test]
