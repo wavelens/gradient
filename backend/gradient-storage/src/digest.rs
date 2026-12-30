@@ -13,9 +13,14 @@ use harmonia_store_content_address::{ContentAddress, ContentAddressMethodAlgorit
 use harmonia_store_path::{StorePath, StorePathSet};
 use harmonia_utils_hash::{Algorithm, Context, HashFormat as _, Sha256};
 use std::collections::HashSet;
+use std::io::Read as _;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Poll, ready};
 use tokio::io::{AsyncRead, AsyncReadExt as _, BufReader, ReadBuf};
+use tokio::task::JoinSet;
 
 pub fn file_hash_sri(bytes: &[u8]) -> String {
     Sha256::digest(bytes).as_sri().to_string()
@@ -316,12 +321,57 @@ impl<R: AsyncRead + Unpin> AsyncRead for Sha256AndByteCountReaderWithClaimedSize
 }
 
 const NIX32_HASH_PART_CHARACTER_LENGTH: usize = 32;
+const MAX_REMEMBERED_HASH_PARTS: usize = 65_536;
 
 /// The last 31 bytes of the previous chunk stay in the buffer, so the scanner can also find hash parts that span two chunks. The scanner can check each 32-byte window in reverse, starting at its last byte. The first byte outside the nix32 alphabet is the signal for the scanner to skip every window that contains it, so most bytes can go unread.
+#[derive(Default)]
+struct Nix32WindowScanner {
+    previous_chunk_tail: Vec<u8>,
+}
+
+impl Nix32WindowScanner {
+    fn feed(&mut self, chunk: &[u8], mut on_window: impl FnMut(&[u8])) {
+        let mut joined = std::mem::take(&mut self.previous_chunk_tail);
+        let boundary_len = joined.len();
+        joined.extend_from_slice(&chunk[..chunk.len().min(NIX32_HASH_PART_CHARACTER_LENGTH - 1)]);
+        Self::scan(&joined, &mut on_window);
+        Self::scan(chunk, &mut on_window);
+        joined.truncate(boundary_len);
+        joined.extend_from_slice(
+            &chunk[chunk
+                .len()
+                .saturating_sub(NIX32_HASH_PART_CHARACTER_LENGTH - 1)..],
+        );
+        let keep_from = joined
+            .len()
+            .saturating_sub(NIX32_HASH_PART_CHARACTER_LENGTH - 1);
+        joined.drain(..keep_from);
+        self.previous_chunk_tail = joined;
+    }
+
+    fn scan(bytes: &[u8], on_window: &mut impl FnMut(&[u8])) {
+        let mut start = 0;
+        while let Some(window) = bytes.get(start..start + NIX32_HASH_PART_CHARACTER_LENGTH) {
+            if let Some(outside_alphabet) = window.iter().rposition(|byte| !is_nix32_char(*byte)) {
+                start += outside_alphabet + 1;
+                continue;
+            }
+            let nix32_run = bytes[start..]
+                .split(|byte| !is_nix32_char(*byte))
+                .next()
+                .unwrap_or_default();
+            nix32_run
+                .windows(NIX32_HASH_PART_CHARACTER_LENGTH)
+                .for_each(&mut *on_window);
+            start += nix32_run.len();
+        }
+    }
+}
+
 struct NarReferenceHashPartScanner<'a> {
     claimed: Vec<(&'a str, [u8; NIX32_HASH_PART_CHARACTER_LENGTH])>,
     unseen: HashSet<[u8; NIX32_HASH_PART_CHARACTER_LENGTH]>,
-    previous_chunk_tail: Vec<u8>,
+    windows: Nix32WindowScanner,
 }
 
 impl<'a> NarReferenceHashPartScanner<'a> {
@@ -346,45 +396,15 @@ impl<'a> NarReferenceHashPartScanner<'a> {
         Ok(Self {
             claimed,
             unseen,
-            previous_chunk_tail: Vec::with_capacity(2 * NIX32_HASH_PART_CHARACTER_LENGTH),
+            windows: Nix32WindowScanner::default(),
         })
     }
 
     fn feed_next_decoded_nar_bytes_chunk(&mut self, chunk: &[u8]) {
-        if self.unseen.is_empty() {
-            return;
-        }
-        let boundary_len = self.previous_chunk_tail.len();
-        self.previous_chunk_tail
-            .extend_from_slice(&chunk[..chunk.len().min(NIX32_HASH_PART_CHARACTER_LENGTH - 1)]);
-        let boundary = std::mem::take(&mut self.previous_chunk_tail);
-        self.remove_hash_parts_found_in_bytes_from_unseen_claimed_references(&boundary);
-        self.remove_hash_parts_found_in_bytes_from_unseen_claimed_references(chunk);
-        let mut joined = boundary;
-        joined.truncate(boundary_len);
-        joined.extend_from_slice(chunk);
-        let keep_from = joined
-            .len()
-            .saturating_sub(NIX32_HASH_PART_CHARACTER_LENGTH - 1);
-        joined.drain(..keep_from);
-        self.previous_chunk_tail = joined;
-    }
-
-    fn remove_hash_parts_found_in_bytes_from_unseen_claimed_references(&mut self, bytes: &[u8]) {
-        let mut start = 0;
-        while let Some(window) = bytes.get(start..start + NIX32_HASH_PART_CHARACTER_LENGTH) {
-            if let Some(outside_alphabet) = window.iter().rposition(|byte| !is_nix32_char(*byte)) {
-                start += outside_alphabet + 1;
-                continue;
-            }
-            let nix32_run = bytes[start..]
-                .split(|byte| !is_nix32_char(*byte))
-                .next()
-                .unwrap_or_default();
-            for hash_part in nix32_run.windows(NIX32_HASH_PART_CHARACTER_LENGTH) {
+        if !self.unseen.is_empty() {
+            self.windows.feed(chunk, |hash_part| {
                 self.unseen.remove(hash_part);
-            }
-            start += nix32_run.len();
+            });
         }
     }
 
@@ -571,8 +591,48 @@ pub async fn verify_zstd_nar_stream_sha256_and_sizes_against_claims<R: AsyncRead
         claimed.uploaded_nar_with_stated_content_address_to_check,
     )?;
 
+    let (file_hash, file_size) =
+        hash_compressed_nar_stream(compressed, claimed.file_size, |chunk| {
+            if verifier.nar_size().saturating_add(chunk.len() as u64) > claimed.nar_size {
+                return Err(VerifyError::DecodedNarLargerThanClaimedNarSize {
+                    limit: claimed.nar_size,
+                });
+            }
+            verifier.feed(chunk);
+            Ok(())
+        })
+        .await?;
+    if file_size != claimed.file_size {
+        return Err(VerifyError::Size {
+            expected: claimed.file_size,
+            actual: file_size,
+        });
+    }
+    if file_hash != claimed_file_hash {
+        return Err(VerifyError::Hash {
+            expected: claimed_file_hash,
+            computed: file_hash,
+        });
+    }
+    let (nar_hash, nar_size, server_computed_store_path) =
+        verifier.verify_nar(Some((&claimed_nar_hash, claimed.nar_size)))?;
+
+    Ok(ServerComputedNarAndCompressedFileHashesAndSizes {
+        file_hash,
+        file_size,
+        nar_hash,
+        nar_size,
+        server_computed_store_path,
+    })
+}
+
+async fn hash_compressed_nar_stream<R: AsyncRead + Unpin>(
+    compressed: R,
+    file_size_limit: u64,
+    mut on_nar_chunk: impl FnMut(&[u8]) -> Result<(), VerifyError>,
+) -> Result<(String, u64), VerifyError> {
     let mut decoder = nar_reader_from_zstd(BufReader::new(
-        Sha256AndByteCountReaderWithClaimedSizeLimit::new(compressed, claimed.file_size),
+        Sha256AndByteCountReaderWithClaimedSizeLimit::new(compressed, file_size_limit),
     ));
     let mut buf = vec![0u8; 256 * 1024];
     loop {
@@ -594,39 +654,153 @@ pub async fn verify_zstd_nar_stream_sha256_and_sizes_against_claims<R: AsyncRead
         if n == 0 {
             break;
         }
-        if verifier.nar_size().saturating_add(n as u64) > claimed.nar_size {
-            return Err(VerifyError::DecodedNarLargerThanClaimedNarSize {
-                limit: claimed.nar_size,
-            });
-        }
-        verifier.feed(&buf[..n]);
+        on_nar_chunk(&buf[..n])?;
         tokio::task::yield_now().await;
     }
 
     let compressed = decoder.into_inner().into_inner();
-    if compressed.len != claimed.file_size {
-        return Err(VerifyError::Size {
-            expected: claimed.file_size,
-            actual: compressed.len,
-        });
-    }
-    let file_hash = finish_sha256_context_to_nix32_string(compressed.hash)?;
-    if file_hash != claimed_file_hash {
-        return Err(VerifyError::Hash {
-            expected: claimed_file_hash,
-            computed: file_hash,
-        });
-    }
-    let (nar_hash, nar_size, server_computed_store_path) =
-        verifier.verify_nar(Some((&claimed_nar_hash, claimed.nar_size)))?;
+    Ok((
+        finish_sha256_context_to_nix32_string(compressed.hash)?,
+        compressed.len,
+    ))
+}
 
-    Ok(ServerComputedNarAndCompressedFileHashesAndSizes {
-        file_hash,
-        file_size: compressed.len,
-        nar_hash,
-        nar_size,
-        server_computed_store_path,
+/// The background task can execute during file upload to the server. The task can exit early on drop of this value.
+pub struct CompressedNarCheck {
+    digest: JoinSet<Option<NarDigest>>,
+    nar_size_limit: Arc<AtomicU64>,
+}
+
+impl CompressedNarCheck {
+    pub(crate) fn start<R: AsyncRead + Unpin + Send + 'static>(compressed: R) -> Self {
+        let nar_size_limit = Arc::new(AtomicU64::new(u64::MAX));
+        let mut digest = JoinSet::new();
+        digest.spawn(NarDigest::of(compressed, Arc::clone(&nar_size_limit)));
+        Self {
+            digest,
+            nar_size_limit,
+        }
+    }
+
+    pub(crate) async fn wait_for_verified_digest(
+        mut self,
+        claimed: &ClientClaimedNarUploadHashesAndSizes<'_>,
+    ) -> Option<NarDigest> {
+        self.nar_size_limit
+            .store(claimed.nar_size, Ordering::Relaxed);
+        let digest = self.digest.join_next().await?.ok()??;
+        digest.proves_all_claims(claimed).then_some(digest)
+    }
+}
+
+pub(crate) struct NarDigest {
+    file_hash: String,
+    file_size: u64,
+    nar_hash: String,
+    nar_size: u64,
+    hash_parts: HashSet<[u8; NIX32_HASH_PART_CHARACTER_LENGTH]>,
+}
+
+impl NarDigest {
+    async fn of<R: AsyncRead + Unpin>(
+        compressed: R,
+        nar_size_limit: Arc<AtomicU64>,
+    ) -> Option<Self> {
+        let mut nar_hash = Context::new(Algorithm::SHA256);
+        let mut nar_size = 0;
+        let mut hash_parts = HashSet::new();
+        let mut windows = Nix32WindowScanner::default();
+        let (file_hash, file_size) = hash_compressed_nar_stream(compressed, u64::MAX, |chunk| {
+            nar_size += chunk.len() as u64;
+            let limit = nar_size_limit.load(Ordering::Relaxed);
+            if nar_size > limit {
+                return Err(VerifyError::DecodedNarLargerThanClaimedNarSize { limit });
+            }
+            nar_hash.update(chunk);
+            if hash_parts.len() < MAX_REMEMBERED_HASH_PARTS {
+                windows.feed(chunk, |window| {
+                    if hash_parts.len() < MAX_REMEMBERED_HASH_PARTS {
+                        hash_parts
+                            .extend(<[u8; NIX32_HASH_PART_CHARACTER_LENGTH]>::try_from(window));
+                    }
+                });
+            }
+            Ok(())
+        })
+        .await
+        .ok()?;
+        Some(Self {
+            file_hash,
+            file_size,
+            nar_hash: finish_sha256_context_to_nix32_string(nar_hash).ok()?,
+            nar_size,
+            hash_parts,
+        })
+    }
+
+    fn proves_all_claims(&self, claimed: &ClientClaimedNarUploadHashesAndSizes<'_>) -> bool {
+        let equals = |claimed_hash, computed: &str| {
+            normalize_client_hash_or_reject_if_not_sha256(claimed_hash)
+                .is_ok_and(|claimed_hash| claimed_hash == computed)
+        };
+        self.file_size == claimed.file_size
+            && self.nar_size == claimed.nar_size
+            && equals(claimed.file_hash, &self.file_hash)
+            && equals(claimed.nar_hash, &self.nar_hash)
+            && NarReferenceHashPartScanner::new(claimed.claimed_store_path_references)
+                .is_ok_and(|claimed| claimed.unseen.is_subset(&self.hash_parts))
+    }
+}
+
+async fn file_hash_and_size(path: PathBuf) -> anyhow::Result<(String, u64)> {
+    tokio::task::spawn_blocking(move || {
+        let mut file = std::fs::File::open(path)?;
+        let mut hash = Context::new(Algorithm::SHA256);
+        let mut size = 0;
+        let mut chunk = vec![0; 256 * 1024];
+        loop {
+            match file.read(&mut chunk)? {
+                0 => break,
+                read => {
+                    hash.update(&chunk[..read]);
+                    size += read as u64;
+                }
+            }
+        }
+        Ok((finish_sha256_context_to_nix32_string(hash)?, size))
     })
+    .await?
+}
+
+pub async fn verify_received_nar_file_against_claims(
+    check: Option<CompressedNarCheck>,
+    path: &Path,
+    claimed: &ClientClaimedNarUploadHashesAndSizes<'_>,
+) -> Result<ServerComputedNarAndCompressedFileHashesAndSizes, VerifyError> {
+    let has_content_address = match claimed.uploaded_nar_with_stated_content_address_to_check {
+        Some(uploaded) => uploaded
+            .content_address_method_and_hash_algorithm_to_check()?
+            .is_some(),
+        None => false,
+    };
+    if let Some(check) = check.filter(|_| !has_content_address)
+        && let Some(digest) = check.wait_for_verified_digest(claimed).await
+    {
+        let (file_hash, file_size) = file_hash_and_size(path.to_owned()).await?;
+        if file_hash == digest.file_hash && file_size == digest.file_size {
+            return Ok(ServerComputedNarAndCompressedFileHashesAndSizes {
+                file_hash,
+                file_size,
+                nar_hash: digest.nar_hash,
+                nar_size: digest.nar_size,
+                server_computed_store_path: false,
+            });
+        }
+    }
+    let file = tokio::fs::File::open(path)
+        .await
+        .map_err(|error| VerifyError::Store(error.into()))?;
+    verify_zstd_nar_stream_sha256_and_sizes_against_claims(file, claimed).await
 }
 
 #[cfg(test)]
@@ -891,6 +1065,187 @@ mod tests {
                 VerifyError::HashAlgorithmIsNotSha256 { .. }
             ));
         }
+    }
+
+    struct ReceivedNar {
+        compressed: Vec<u8>,
+        file_hash: String,
+        nar_hash: String,
+        nar_size: u64,
+        references: Vec<String>,
+    }
+
+    impl ReceivedNar {
+        fn of(nar: &[u8]) -> Self {
+            let compressed = zstd_compress_nar_bytes(nar);
+            let (file_hash, nar_hash) =
+                expected_sri_sha256_hashes_for_compressed_file_and_nar(&compressed, nar);
+            Self {
+                compressed,
+                file_hash,
+                nar_hash,
+                nar_size: nar.len() as u64,
+                references: Vec::new(),
+            }
+        }
+
+        fn claims(&self) -> ClientClaimedNarUploadHashesAndSizes<'_> {
+            ClientClaimedNarUploadHashesAndSizes {
+                file_hash: &self.file_hash,
+                file_size: self.compressed.len() as u64,
+                nar_hash: &self.nar_hash,
+                nar_size: self.nar_size,
+                claimed_store_path_references: &self.references,
+                uploaded_nar_with_stated_content_address_to_check: None,
+            }
+        }
+
+        fn check(&self) -> CompressedNarCheck {
+            CompressedNarCheck::start(std::io::Cursor::new(self.compressed.clone()))
+        }
+
+        async fn check_proves_its_claims(&self) -> bool {
+            self.check()
+                .wait_for_verified_digest(&self.claims())
+                .await
+                .is_some()
+        }
+
+        async fn verify_file(
+            &self,
+            file: &[u8],
+        ) -> Result<ServerComputedNarAndCompressedFileHashesAndSizes, VerifyError> {
+            let received = tempfile::NamedTempFile::new().unwrap();
+            std::fs::write(received.path(), file).unwrap();
+            verify_received_nar_file_against_claims(
+                Some(self.check()),
+                received.path(),
+                &self.claims(),
+            )
+            .await
+        }
+    }
+
+    #[tokio::test]
+    async fn the_check_during_the_upload_proves_honest_claims() {
+        let mut received = ReceivedNar::of(
+            format!("lib /nix/store/{REFERENCED_HASH_PART}-dep/lib {SELF_HASH_PART}").as_bytes(),
+        );
+        received.references = vec![format!("{REFERENCED_HASH_PART}-dep")];
+        assert!(received.check_proves_its_claims().await);
+        let after_the_upload = verify_zstd_nar_stream_sha256_and_sizes_against_claims(
+            received.compressed.as_slice(),
+            &received.claims(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            received.verify_file(&received.compressed).await.unwrap(),
+            after_the_upload
+        );
+    }
+
+    #[tokio::test]
+    async fn the_check_during_the_upload_proves_no_wrong_claim() {
+        let other_hash = file_hash_sri(b"other");
+        let wrong_claims: [fn(&mut ReceivedNar, String); 5] = [
+            |received, other_hash| received.nar_hash = other_hash,
+            |received, other_hash| received.file_hash = other_hash,
+            |received, _| received.nar_size += 1,
+            |received, _| received.nar_size -= 1,
+            |received, _| received.references = vec![format!("{REFERENCED_HASH_PART}-dep")],
+        ];
+        for (index, claim_wrongly) in wrong_claims.into_iter().enumerate() {
+            let mut received = ReceivedNar::of(NAR);
+            claim_wrongly(&mut received, other_hash.clone());
+            assert!(!received.check_proves_its_claims().await, "claim {index}");
+            let error = received
+                .verify_file(&received.compressed)
+                .await
+                .expect_err("a wrong claim is refused");
+            assert!(error.is_caused_by_uploader(), "claim {index}: {error}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_file_changed_after_its_check_is_refused() {
+        let received = ReceivedNar::of(NAR);
+        let changed = zstd_compress_nar_bytes(b"gradient nar integrity CHECK");
+        let cut_off = &received.compressed[..received.compressed.len() - 1];
+        for file in [changed.as_slice(), cut_off, &[]] {
+            assert!(received.verify_file(file).await.is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_cut_off_upload_proves_nothing() {
+        let received = ReceivedNar::of(NAR);
+        let cut_off = received.compressed[..received.compressed.len() - 1].to_vec();
+        let check = CompressedNarCheck::start(std::io::Cursor::new(cut_off));
+        assert!(
+            check
+                .wait_for_verified_digest(&received.claims())
+                .await
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_stated_content_address_needs_the_complete_verification() {
+        let nar = build_regular_file_nar_bytes_with_contents(b"tarball bytes").await;
+        let received = ReceivedNar::of(&nar);
+        let wrong = ContentAddress::NixArchive(Hash::SHA256(Sha256::digest(b"other")));
+        let store_path =
+            test_store_path_from_name_content_address_and_references("source", &wrong, &[]);
+        let claims = ClientClaimedNarUploadHashesAndSizes {
+            uploaded_nar_with_stated_content_address_to_check: Some(
+                UploadedStorePathAndContentAddress {
+                    store_path: &store_path,
+                    content_address: Some(wrong),
+                },
+            ),
+            ..received.claims()
+        };
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), &received.compressed).unwrap();
+        assert!(matches!(
+            verify_received_nar_file_against_claims(Some(received.check()), file.path(), &claims)
+                .await,
+            Err(VerifyError::ContentAddressHashMismatch { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn the_check_remembers_a_limited_number_of_hash_parts() {
+        let hash_parts: String = (0..=MAX_REMEMBERED_HASH_PARTS)
+            .map(|number| format!("{number:032} "))
+            .collect();
+        let mut received = ReceivedNar::of(hash_parts.as_bytes());
+        received.references = vec![format!("{MAX_REMEMBERED_HASH_PARTS:032}-dep")];
+        assert!(!received.check_proves_its_claims().await);
+        received
+            .verify_file(&received.compressed)
+            .await
+            .expect("the complete verification has no such limit");
+    }
+
+    #[tokio::test]
+    async fn the_check_stops_once_the_nar_is_larger_than_claimed() {
+        let compressed_zeros = zstd_compress_nar_bytes(&vec![0u8; 1 << 20]);
+        let compressed_zeros = bytes::Bytes::from(compressed_zeros);
+        let endless = futures::StreamExt::map(
+            futures::stream::repeat(compressed_zeros),
+            Ok::<_, std::io::Error>,
+        );
+        let check = CompressedNarCheck::start(tokio_util::io::StreamReader::new(endless));
+        let received = ReceivedNar::of(NAR);
+        let digest = tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            check.wait_for_verified_digest(&received.claims()),
+        )
+        .await
+        .expect("the check ends");
+        assert!(digest.is_none());
     }
 
     async fn build_regular_file_nar_bytes_with_contents(contents: &[u8]) -> Vec<u8> {

@@ -21,8 +21,7 @@ use gradient_storage::eval_cache_segment::CheckedEvalCacheFingerprint;
 use gradient_storage::{
     ClientClaimedNarUploadHashesAndSizes, NarStore,
     ServerComputedNarAndCompressedFileHashesAndSizes, StagedFile,
-    UploadedStorePathAndContentAddress, VerifyError,
-    verify_zstd_nar_stream_sha256_and_sizes_against_claims,
+    UploadedStorePathAndContentAddress, VerifyError, verify_received_nar_file_against_claims,
 };
 use gradient_types::EExecJob;
 use gradient_types::exec::ContinueFile;
@@ -543,21 +542,18 @@ async fn place_passed_through(
     nar_storage: &NarStore,
     hash: &str,
     store_path: &str,
-    writer: gradient_storage::PartialWriter,
+    mut writer: gradient_storage::PartialWriter,
     meta: &NarUploadMetadata,
 ) -> Result<ServerComputedNarAndCompressedFileHashesAndSizes, UploadOutcome> {
     let resumed = writer.resumed();
+    let check = writer.take_check();
     let staged = writer.finish().await.map_err(retry)?;
-    let verified = match tokio::fs::File::open(&staged.path).await {
-        Ok(file) => {
-            verify_zstd_nar_stream_sha256_and_sizes_against_claims(
-                file,
-                &borrow_client_claimed_nar_upload_fields(store_path, meta),
-            )
-            .await
-        }
-        Err(e) => Err(VerifyError::Store(e.into())),
-    };
+    let verified = verify_received_nar_file_against_claims(
+        check,
+        &staged.path,
+        &borrow_client_claimed_nar_upload_fields(store_path, meta),
+    )
+    .await;
     let verified = match verified {
         Ok(verified) => verified,
         Err(e) => {
@@ -1507,6 +1503,43 @@ mod tests {
             "verified bytes at the variant key"
         );
         assert!(!file.exists());
+    }
+
+    #[tokio::test]
+    async fn a_passed_through_file_swapped_after_its_check_is_not_stored() {
+        let hash = "w".repeat(32);
+        let state = test_state(empty_db());
+        let dir = tempfile::TempDir::new().unwrap();
+        let partials = gradient_storage::PartialStore::new(dir.path()).unwrap();
+        let mut writer = partials.open_writer("peer/w", "w", 0, 0).await.unwrap();
+        writer.start_check().await.unwrap();
+        let (compressed, metadata) = build_upload_metadata_with_matching_nar_hash_and_size(b"abc");
+        writer.append(0, &compressed).await.unwrap();
+        let (swapped, _) = build_upload_metadata_with_matching_nar_hash_and_size(b"xyz");
+        assert_eq!(swapped.len(), compressed.len());
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        std::fs::write(partials.path("peer/w"), &swapped).unwrap();
+
+        let placed = place(
+            &state.db(),
+            &ObjectKey::Nar(hash.clone()),
+            &UploadObject::Nar {
+                store_path: format!("/nix/store/{hash}-p"),
+            },
+            &format!("/nix/store/{hash}-p"),
+            Transfer::Passthrough(Box::new(writer)),
+            &metadata,
+            3,
+        )
+        .await;
+
+        assert!(
+            matches!(placed, Err(UploadOutcome::Rejected { .. })),
+            "{placed:?}"
+        );
+        assert!(!partials.path("peer/w").exists());
+        let stored = state.nar_storage.local_base().unwrap().join("nars");
+        assert!(!stored.exists(), "no object is stored");
     }
 
     #[tokio::test]
