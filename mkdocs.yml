@@ -63,6 +63,7 @@ nav:
       - Evaluations and Builds: concepts/evaluations-and-builds.md
       - Workers: concepts/workers.md
       - Caches: concepts/caches.md
+      - Compile Cache: concepts/compile-cache.md
       - Declarative State: concepts/declarative-state.md
   - Guides:
       - Add a Remote Worker: guides/remote-worker.md
