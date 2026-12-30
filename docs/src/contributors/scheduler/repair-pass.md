@@ -56,7 +56,7 @@ Every status change reports a `(derivation, from, to)` move to `emit_transition_
 
 | Effect | Condition |
 |---|---|
-| `StartableSet::record` | A shared build entered or left `Queued` |
+| `StartableSet::record` | A shared build entered or left `Queued`. `StartableSet::enter` can also add a build that stays `Queued`, for example after a withdrawn assignment |
 | `bump_graph_version` | Once per emit, for each evaluation with a `build_job` on a moved shared build (`from != to`) |
 | Board `build::StatusChanged` | Every `build_job` of a moved shared build |
 | `build::Reported` event, written as an `Event` pending-delivery row | An entry-point `build_job` that reached `Queued`, `Building` or a terminal status |

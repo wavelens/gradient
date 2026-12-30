@@ -26,7 +26,7 @@ sequenceDiagram
 ## Permission
 
 - Proxy registrations need `can_manage_workers`. The details appear in [Workers of a Proxy](../../concepts/workers.md#workers-of-a-proxy).
-- The proxy provides the `federate` capability and needs protocol version 79 or later. The granted capabilities are in `InitAck`.
+- The proxy provides the `federate` capability and needs protocol version 80 or later. The granted capabilities are in `InitAck`.
 - Proxies with registrations in multiple projects need `can_manage_workers` on all registrations that proved the token.
 - Sessions with `federate` receive no jobs and have no job slots. All other capabilities are off in those sessions.
 - `AddedWorkers` messages in sessions without `federate` lead to error `400` and session termination.
