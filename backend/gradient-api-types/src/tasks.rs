@@ -259,6 +259,8 @@ pub struct PatchTaskRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_learn_skip_rules: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skip_path_rules: Option<Vec<ConfiguredPathRule>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<TaskKind>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub channel_branch: Option<String>,
@@ -344,6 +346,9 @@ pub struct TaskResponse {
     #[serde(default = "default_true")]
     #[schema(required = true)]
     pub auto_learn_skip_rules: bool,
+    #[serde(default)]
+    #[schema(required = true)]
+    pub skip_path_rules: Vec<ConfiguredPathRule>,
     pub repository_fetch: Option<RepositoryFetchStatus>,
     pub branches: Vec<Option<String>>,
     pub next_polling_trigger_check_at: Option<chrono::NaiveDateTime>,

@@ -2871,6 +2871,37 @@ async fn a_task_that_does_not_learn_skip_rules_skips_only_through_ignore_rules()
     s.db.finish().await;
 }
 
+#[tokio::test]
+async fn a_rule_from_the_config_file_lets_a_pull_request_skip_without_learned_results() {
+    let secret = "webhook-secret-plaintext";
+    let served = tempfile::tempdir().unwrap();
+    let head =
+        create_forked_repository_with_base_commit_and_fork_commit_and_return_fork_head_commit_hash(
+            served.path(),
+            "src/main.rs",
+            "docs/guide.md",
+        );
+    let (_daemon, daemon_url) =
+        start_git_daemon_on_free_loopback_port_serving_base_directory(served.path());
+    let url = format!("{daemon_url}/test-org/repo");
+    let base = commit_id(&served.path().join("test-org/repo"), "main");
+    let s = start_server_with_pr_task(secret, &url, base).await;
+    s.db.execute(
+        r#"UPDATE task SET managed = true, auto_learn_skip_rules = false, skip_path_rules =
+           '[{"attributes": ["checks.*.too-few-builds"], "path": "docs", "rule": "ignore_path_changes"}]'"#,
+    )
+    .await;
+
+    post_signed_pull_request_webhook(&s, secret, &url, "external/repo", &head, "opened").await;
+
+    let evaluation = s.db.rows::<evaluation::Entity>().await.remove(0);
+    assert_eq!(
+        evaluation.skipped_attributes,
+        ["checks.x86_64-linux.too-few-builds"]
+    );
+    s.db.finish().await;
+}
+
 fn commit_id(repository: &std::path::Path, revision: &str) -> git2::Oid {
     git2::Repository::open(repository)
         .unwrap()

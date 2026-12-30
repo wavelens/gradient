@@ -14,6 +14,7 @@ use uuid::Uuid;
 pub use gradient_entity::api::ApiKeyOwner;
 pub use gradient_entity::attribute_path_result::PathChangeRule;
 pub use gradient_entity::git_host_connection_repository_grant::RepositoryGrantSource;
+pub use gradient_entity::task::{ConfiguredPathRule, SkipPathRules};
 pub use gradient_entity::team_project::TeamGrantSource;
 pub use gradient_entity::team_user::{TeamMemberSource, TeamRole};
 pub use gradient_entity::user::AccountOrigin;

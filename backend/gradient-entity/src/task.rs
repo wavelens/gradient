@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use crate::ids::{
     EvaluationId, GitHostConnectionId, ProjectGitRepositoryId, ProjectId, TaskId, UserId,
 };
-pub use gradient_api_types::{ConcurrencyPolicy, TaskKind};
+pub use gradient_api_types::{ConcurrencyPolicy, ConfiguredPathRule, PathChangeRule, TaskKind};
 
 #[derive(Clone, Debug, Default, PartialEq, DeriveEntityModel, Deserialize, Serialize)]
 #[sea_orm(table_name = "task")]
@@ -45,6 +45,8 @@ pub struct Model {
     pub extra_allowed_uri_prefixes: Vec<String>,
     pub may_skip_attributes: Vec<String>,
     pub auto_learn_skip_rules: bool,
+    #[sea_orm(column_type = "JsonBinary")]
+    pub skip_path_rules: SkipPathRules,
     pub last_fetch_at: Option<NaiveDateTime>,
     pub last_fetch_ok_at: Option<NaiveDateTime>,
     #[sea_orm(column_type = "Text", nullable)]
@@ -55,6 +57,9 @@ pub struct Model {
     pub channel_branch: Option<String>,
     pub source_repository: Option<ProjectGitRepositoryId>,
 }
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, FromJsonQueryResult)]
+pub struct SkipPathRules(pub Vec<ConfiguredPathRule>);
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
 pub enum Relation {

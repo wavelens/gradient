@@ -28,7 +28,7 @@ use crate::endpoints::git_host_connections::github_repository_grant::{
 use crate::endpoints::projects::project_creation::{
     ProjectNames, first_available_task_name, repository_names_from_url,
 };
-use crate::error::{WebError, WebResult};
+use crate::error::{ErrorCode, WebError, WebResult};
 use crate::extractors::{JsonBody, Path, Query};
 use crate::helpers::{CreatedEntityResponse, OptionExt, ok_json, paginate};
 use crate::names::{NameAvailabilityQuery, TaskDisplayName, TaskName};
@@ -59,6 +59,7 @@ use gradient_types::consts::*;
 use gradient_types::input::{
     InputError, check_allowed_uri_prefix_has_remote_nix_scheme, check_url_has_no_login, vec_to_hex,
 };
+use gradient_types::path_tracking::validate_path_rules;
 use gradient_types::triggers::{ConcurrencyPolicy, TriggerConfig};
 use gradient_types::wildcard::Wildcard;
 use gradient_types::*;
@@ -547,6 +548,7 @@ pub async fn patch_task(
             "auto_learn_skip_rules",
             body.auto_learn_skip_rules.is_some(),
         ),
+        ("skip_path_rules", body.skip_path_rules.is_some()),
     ]);
     let repository_changed = body
         .repository
@@ -644,6 +646,10 @@ pub async fn patch_task(
     if let Some(auto_learn_skip_rules) = body.auto_learn_skip_rules {
         patcher.atask.auto_learn_skip_rules = Set(auto_learn_skip_rules);
     }
+    if let Some(rules) = body.skip_path_rules {
+        patcher.atask.skip_path_rules = Set(validate_path_rules(&rules)
+            .map_err(|error| WebError::BadRequest(ErrorCode::VALIDATION, error))?);
+    }
     atask.kind = Set(kind);
     atask.channel_branch = Set(channel_branch);
 
@@ -719,6 +725,12 @@ fn first_defined_setting_change(task: &MTask, body: &PatchTaskRequest) -> Option
                 .is_some_and(|auto_learn_skip_rules| {
                     auto_learn_skip_rules != task.auto_learn_skip_rules
                 }),
+        ),
+        (
+            "skip_path_rules",
+            body.skip_path_rules
+                .as_ref()
+                .is_some_and(|rules| *rules != task.skip_path_rules.0),
         ),
     ]
     .into_iter()

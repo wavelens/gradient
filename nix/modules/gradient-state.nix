@@ -503,7 +503,39 @@
         type = types.bool;
         default = true;
         description = ''
-          Whether a pull request can skip attributes because of past successful builds. With `false`, only rules with the value Ignore on the Skip Rules page can allow a skip. A pull request with an identical source tree can still skip attributes. Gradient still records build results.
+          Whether a pull request can skip attributes because of past successful builds. With `false`, only Ignore rules in `skip_path_rules` or on the Skip Rules page can allow a skip. A pull request with an identical source tree can still skip attributes. Gradient still records build results.
+        '';
+      };
+
+      skip_path_rules = mkOption {
+        type = types.listOf (types.submodule {
+          options = {
+            attributes = mkOption {
+              type = types.listOf types.str;
+              default = [];
+              example = [ "checks.x86_64-linux.vm-*" ];
+              description = "Wildcard patterns of the attributes the rule applies to. An empty list means all attributes.";
+            };
+
+            path = mkOption {
+              type = types.str;
+              example = "docs";
+              description = "File or folder relative to the repository root, without wildcards. The rule also applies to everything under a folder.";
+            };
+
+            rule = mkOption {
+              type = types.enum [ "ignore_path_changes" "always_build_attribute_on_path_change" "decide_from_learned_results" ];
+              description = "`ignore_path_changes`: changes under the path never cause a build in a pull request. `always_build_attribute_on_path_change`: changes under the path always build the attributes. `decide_from_learned_results`: no fixed rule. Use this entry to cancel the rule of a parent folder or an earlier entry for the same path.";
+            };
+          };
+        });
+        default = [];
+        example = [
+          { path = "docs"; rule = "ignore_path_changes"; }
+          { attributes = [ "checks.x86_64-linux.vm-*" ]; path = "nixos/modules"; rule = "always_build_attribute_on_path_change"; }
+        ];
+        description = ''
+          Rules for files and folders that override learned results when a pull request can skip an attribute. The rule for the deepest path is in effect and for the same path the last matching entry. These rules take precedence over the rules on the Skip Rules page for the same path. Always Build rules in this list also override Ignore rules on that page for deeper paths.
         '';
       };
 

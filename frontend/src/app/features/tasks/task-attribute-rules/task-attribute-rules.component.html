@@ -38,6 +38,42 @@
       </div>
     </gr-settings-section>
 
+    @if (pathRules().length) {
+      <gr-settings-section title="Path Rules of This Task" [card]="false"
+        description="Rules for files and folders of this task alone. These rules take precedence over the shared rules below for the same path. The rule for the deepest path is in effect and for the same path the last matching rule. Always Build rules of this task also override shared Ignore rules for deeper paths.">
+        @if (skipAttributesAccess().managed) {
+          <app-server-configuration-managed-lock-button slot="after-title" />
+        } @else if (skipAttributesAccess().definedInRepo) {
+          <gr-icon slot="after-title" name="lock" size="sm" label="Set in gradient.toml" grTooltip="Set in gradient.toml" />
+        }
+        <gr-table>
+          <thead>
+            <tr>
+              <th>Path</th>
+              <th>Attributes</th>
+              <th>Rule</th>
+              <th *appWritable="skipAttributesAccess()"></th>
+            </tr>
+          </thead>
+          <tbody>
+            @for (pathRule of pathRules(); track pathRule) {
+              <tr>
+                <td class="mono path-name">{{ pathRule.path }}</td>
+                <td class="path-name" [class.mono]="pathRule.attributes?.length">{{ pathRule.attributes?.join(', ') || 'All' }}</td>
+                <td class="rule-cell">
+                  <gr-select [ariaLabel]="'Rule of this task for ' + pathRule.path" [options]="ruleOptions" [ngModel]="pathRule.rule"
+                    [disabled]="saving() || !isPathRuleEditable()" (ngModelChange)="savePathRules(pathRule, $event)" />
+                </td>
+                <td *appWritable="skipAttributesAccess()">
+                  <button grButton label="Delete" icon="delete" severity="danger" size="small" [disabled]="saving()" (click)="deletePathRule(pathRule)"></button>
+                </td>
+              </tr>
+            }
+          </tbody>
+        </gr-table>
+      </gr-settings-section>
+    }
+
     @if (attributes().length) {
       <gr-row-list>
         @for (attribute of attributes(); track attribute.id) {
@@ -76,7 +112,12 @@
                 <tbody>
                   @for (path of shownPaths(attribute); track path.path) {
                     <tr>
-                      <td class="mono path-name">{{ path.path }}</td>
+                      <td class="mono path-name">
+                        {{ path.path }}
+                        @if (path.from_task) {
+                          <gr-icon name="lock" size="sm" label="Set in the path rules of this task" grTooltip="Set in the path rules of this task" />
+                        }
+                      </td>
                       <td>
                         {{ pathBuildProgressText(path) }}
                         @if (path.skip_build_now) {
@@ -86,7 +127,7 @@
                       <td class="num">{{ path.path_build_break_count }}</td>
                       <td class="rule-cell">
                         <gr-select [ariaLabel]="'Rule for ' + path.path" [options]="ruleOptions" [(ngModel)]="path.rule"
-                          [disabled]="saving() || !access().canEdit" (ngModelChange)="savePathRule(attribute, path.path, $event)" />
+                          [disabled]="saving() || !access().canEdit || path.from_task" (ngModelChange)="savePathRule(attribute, path.path, $event)" />
                       </td>
                     </tr>
                   }

@@ -92,11 +92,40 @@ All fields are optional. An unknown field is an error.
 | `only_evaluate` | bool | `false` | Evaluation without builds |
 | `may_skip_attributes` | list of strings | `[]` | Wildcard patterns of attributes a pull request can skip, see [Skipped Attributes](../concepts/evaluations-and-builds.md#skipped-attributes) |
 | `auto_learn_skip_rules` | bool | `true` | Whether a pull request can skip attributes after an earlier successful build. With `false`, only **Ignore** rules or an identical source tree allow a skip. |
+| `skip_path_rules` | list of tables | `[]` | Fixed rules for files and folders, see [Skip Rules in the File](#skip-rules-in-the-file) |
 
 Each entry in `triggers` has a `type` and the options from [Trigger Types](../reference/state.md#trigger-types), without a separate `config` table.
 
 - **POST Request**: A `post_request` trigger needs a secret. Add this trigger on the **Triggers** page of the task. The file can't define this type.
 - **Pull Requests From Forks**: `require_approval = false` is an error in the file. The default [approval rules](../concepts/triggers.md#pull-request) always apply.
+
+## Skip Rules in the File
+
+Entries in `skip_path_rules` set a fixed rule for a file or folder. Fixed rules take effect before Gradient can learn anything about that path. Attributes still need a successful build on the target branch within the past 14 days.
+
+```toml
+[tasks.main]
+may_skip_attributes = ["checks.x86_64-linux.*"]
+
+[[tasks.main.skip_path_rules]]
+path = "docs"
+rule = "ignore_path_changes"
+
+[[tasks.main.skip_path_rules]]
+attributes = ["checks.x86_64-linux.vm-*"]
+path = "nixos/modules"
+rule = "always_build_attribute_on_path_change"
+```
+
+| Key | Default | Description |
+|---|---|---|
+| `attributes` | `[]` | Wildcard patterns of the attributes for this rule. An empty list means all attributes. |
+| `path` | - | File or folder relative to the repository root, without wildcards. Rules for a folder also apply to everything under that folder. |
+| `rule` | - | `ignore_path_changes`, `always_build_attribute_on_path_change` or `decide_from_learned_results`. The last value can cancel a rule for a parent folder or an earlier entry for the same path. See [Skipped Attributes](../concepts/evaluations-and-builds.md#skipped-attributes). |
+
+The rule for the deepest path takes effect, with one exception. Always Build rules of the task also override Ignore rules that members set for a deeper path on the **Skip Rules** page. The last matching entry in the file takes effect for the same path.
+
+The **Path Rules of This Task** table on the **Skip Rules** page can show these rules but not change them. Rules stay active after a repository removal or in a copy of the task. Members with permission to edit the task can then change or remove the rules in the table.
 
 ## Permissions
 

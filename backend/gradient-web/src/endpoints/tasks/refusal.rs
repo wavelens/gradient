@@ -28,6 +28,10 @@ pub(crate) enum TaskRefusal {
         "The path needs to be a relative path inside the repository (for example, `nixos/modules`)."
     )]
     InvalidRulePath,
+    #[error(
+        "This task has its own rule for `{path}` in `skip_path_rules`. Change or remove that rule first."
+    )]
+    PathAlreadyHasSkipRule { path: String },
     #[error("trigger is inactive")]
     InactiveTrigger,
     #[error("the default trigger cannot be deleted, make another trigger the default first")]
@@ -220,6 +224,7 @@ impl Refusal for TaskRefusal {
             | Self::DefaultTriggerDeletion
             | Self::TooManyTriggers { .. }
             | Self::TooManyStoredPaths { .. }
+            | Self::PathAlreadyHasSkipRule { .. }
             | Self::TaskAlreadyHasActiveFlakeLockUpdateAction
             | Self::TooManyEvaluationsInRow { .. }
             | Self::TooManyUnfinishedEvaluations { .. }

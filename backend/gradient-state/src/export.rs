@@ -729,6 +729,7 @@ fn export_task(
         extra_allowed_uri_prefixes: task.extra_allowed_uri_prefixes.clone(),
         may_skip_attributes: task.may_skip_attributes.clone(),
         auto_learn_skip_rules: task.auto_learn_skip_rules,
+        skip_path_rules: task.skip_path_rules.clone(),
         flake_input_overrides: HashMap::new(),
         actions: Vec::new(),
         git_host_connection: None,
@@ -1228,6 +1229,14 @@ mod tests {
     fn skip_settings_of_a_task_survive_an_export_round_trip() {
         let task = gradient_entity::task::Model {
             may_skip_attributes: vec!["checks.x86_64-linux.vm-*".into()],
+            skip_path_rules: gradient_entity::task::SkipPathRules(vec![
+                gradient_entity::task::ConfiguredPathRule {
+                    attributes: Vec::new(),
+                    path: "docs".into(),
+                    rule: gradient_entity::task::PathChangeRule::IgnorePathChanges,
+                },
+            ]),
+            managed: true,
             ..Default::default()
         };
 
@@ -1236,6 +1245,15 @@ mod tests {
             serde_json::from_value(serde_json::to_value(&exported).unwrap()).unwrap();
         assert_eq!(reread.may_skip_attributes, task.may_skip_attributes);
         assert!(!reread.auto_learn_skip_rules);
+        assert_eq!(reread.skip_path_rules, task.skip_path_rules);
+        let released = gradient_entity::task::Model {
+            managed: false,
+            ..task.clone()
+        };
+        assert_eq!(
+            export_task(&released, &HashMap::new(), &HashMap::new()).skip_path_rules,
+            task.skip_path_rules
+        );
 
         let mut without_auto_learn_skip_rules = serde_json::to_value(&exported).unwrap();
         without_auto_learn_skip_rules

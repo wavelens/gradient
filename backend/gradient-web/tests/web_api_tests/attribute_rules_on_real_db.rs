@@ -21,6 +21,7 @@ use gradient_types::*;
 use serde_json::{Value, json};
 
 const URL: &str = "/api/v1/tasks/test-project/test-task/attribute-rules";
+const TASK: &str = "/api/v1/tasks/test-project/test-task";
 
 async fn database_and_server(role: RoleId) -> (TestDatabase, TestServer, String) {
     let db = TestDatabase::create().await;
@@ -132,6 +133,7 @@ async fn an_editor_sets_a_rule_and_the_list_shows_it_with_the_learned_results() 
             "paths": [{
                 "path": "docs",
                 "rule": "ignore_path_changes",
+                "from_task": false,
                 "count_children_separately": false,
                 "successful_changes_since_failure": 12,
                 "successful_builds_before_skip": 60,
@@ -203,6 +205,92 @@ async fn a_task_that_stops_learning_skip_rules_keeps_only_the_skips_of_ignore_ru
         .await
         .assert_status_ok();
     assert_eq!(docs().await, (json!(true), json!(60)));
+    db.finish().await;
+}
+
+#[tokio::test]
+async fn rules_from_the_config_file_are_listed_and_cannot_be_changed() {
+    let (db, server, auth) = database_and_server(BASE_ROLE_ADMIN_ID).await;
+    let id = add_learning(&db, "github.com/test/repo", "checks.vm").await;
+    db.execute(
+        r#"UPDATE task SET managed = true, auto_learn_skip_rules = false, skip_path_rules =
+           '[{"attributes": ["checks.vm"], "path": "web", "rule": "ignore_path_changes"}]'"#,
+    )
+    .await;
+    let paths = async || {
+        let response = server
+            .get(URL)
+            .add_header("authorization", auth.clone())
+            .await;
+        response.json::<Value>()["message"][0]["paths"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|path| {
+                json!([
+                    path["path"],
+                    path["rule"],
+                    path["from_task"],
+                    path["skip_build_now"]
+                ])
+            })
+            .collect::<Vec<_>>()
+    };
+    let set_rule = async |path: &str, rule: &str| {
+        server
+            .put(URL)
+            .add_header("authorization", auth.clone())
+            .json(&json!({ "attribute_build_learning": id, "path": path, "rule": rule }))
+            .await
+    };
+    let always_build = "always_build_attribute_on_path_change";
+    let docs = json!(["docs", "decide_from_learned_results", false, false]);
+    assert_eq!(
+        paths().await,
+        [
+            docs.clone(),
+            json!(["web", "ignore_path_changes", true, true])
+        ]
+    );
+    set_rule("web", always_build).await.assert_status_conflict();
+    set_rule("web/src", always_build).await.assert_status_ok();
+
+    let own_rules = async || {
+        let response = server.get(TASK).add_header("authorization", &auth).await;
+        response.json::<Value>()["message"]["skip_path_rules"].clone()
+    };
+    let replace_own_rules = async |rules: Value| {
+        server
+            .patch(TASK)
+            .add_header("authorization", &auth)
+            .json(&json!({ "skip_path_rules": rules }))
+            .await
+    };
+    let web =
+        json!([{ "attributes": ["checks.vm"], "path": "web", "rule": "ignore_path_changes" }]);
+    assert_eq!(own_rules().await, web);
+    replace_own_rules(json!([])).await.assert_status_forbidden();
+
+    db.execute("UPDATE task SET managed = false").await;
+    let web_src = json!(["web/src", always_build, false, false]);
+    assert_eq!(
+        paths().await,
+        [
+            docs.clone(),
+            json!(["web", "ignore_path_changes", true, true]),
+            web_src.clone()
+        ]
+    );
+    set_rule("web", always_build).await.assert_status_conflict();
+    replace_own_rules(json!([{ "path": "web/*", "rule": always_build }]))
+        .await
+        .assert_status_bad_request();
+    assert_eq!(own_rules().await, web);
+
+    replace_own_rules(json!([])).await.assert_status_ok();
+    assert_eq!(own_rules().await, json!([]));
+    assert_eq!(paths().await, [docs, web_src]);
+    set_rule("web", always_build).await.assert_status_ok();
     db.finish().await;
 }
 

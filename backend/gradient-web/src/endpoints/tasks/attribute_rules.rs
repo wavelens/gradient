@@ -22,11 +22,12 @@ use gradient_db::attribute_build_learning::{
 use gradient_db::lookup::by_id;
 use gradient_types::events::EventOwner;
 use gradient_types::events::audit::Action;
-use gradient_types::path_tracking::{MAX_PATH_ROWS_PER_ATTRIBUTE, successful_builds_before_skip};
+use gradient_types::path_tracking::{
+    MAX_PATH_ROWS_PER_ATTRIBUTE, applies_to_attribute, successful_builds_before_skip,
+    validate_rule_path,
+};
 use gradient_types::wildcard::Wildcard;
 use gradient_types::*;
-
-const MAX_RULE_PATH_LENGTH: usize = 1024;
 
 #[utoipa::path(
     get,
@@ -55,7 +56,7 @@ pub async fn get_task_attribute_rules(
     Ok(ok_json(
         learned
             .into_iter()
-            .map(|learned| learned_rules_to_response(learned, can_skip, task.auto_learn_skip_rules))
+            .map(|learned| learned_rules_to_response(learned, can_skip, &task))
             .collect(),
     ))
 }
@@ -66,7 +67,7 @@ pub async fn get_task_attribute_rules(
     operation_id = "setTaskAttributeRule",
     tag = "tasks",
     summary = "Set an attribute rule",
-    description = "Set a rule for one file or directory on a single attribute.\n\nPull requests that change files under the path always build that attribute when the rule is `always_build_attribute_on_path_change`.\n\nChanges under the path don't count as a reason to build that attribute when the rule is `ignore_path_changes`.\n\nUse `decide_from_learned_results` to delete the manual rule.\n\nRules for deeper paths take precedence. The rules apply to every task in projects that use the same repository.",
+    description = "Set a rule for one file or directory on a single attribute.\n\nPull requests that change files under the path always build that attribute when the rule is `always_build_attribute_on_path_change`.\n\nChanges under the path don't count as a reason to build that attribute when the rule is `ignore_path_changes`.\n\nUse `decide_from_learned_results` to delete the manual rule.\n\nRules for deeper paths take precedence. The rules apply to every task in projects that use the same repository.\n\nThe task's own rules in `skip_path_rules` replace those rules for the same path. Requests for such a path return a conflict.",
     params(TaskPath),
     request_body = SetAttributeRuleRequest,
     responses((status = OK, description = "Rule saved", body = String, content_type = "application/json"), WebError)
@@ -76,7 +77,7 @@ pub async fn put_attribute_rule(
     audit: Audit,
     JsonBody(body): JsonBody<SetAttributeRuleRequest>,
 ) -> WebResult<Json<BaseResponse<String>>> {
-    let path = validate_rule_path(&body.path)?;
+    let path = validate_rule_path(&body.path).ok_or(TaskRefusal::InvalidRulePath)?;
     let learning = by_id::<EAttributeBuildLearning, _>(&db.web_db, body.attribute_build_learning)
         .await?
         .filter(|learning| {
@@ -85,6 +86,12 @@ pub async fn put_attribute_rule(
                     == Some(&learning.repository)
         })
         .or_not_found(Resource::Attribute)?;
+    if has_own_rule(&task, &learning.attribute, path) {
+        return Err(TaskRefusal::PathAlreadyHasSkipRule {
+            path: path.to_owned(),
+        }
+        .into());
+    }
     if !set_path_rule(&db.web_db, learning.id, path, body.rule).await? {
         return Err(TaskRefusal::TooManyStoredPaths {
             maximum: MAX_PATH_ROWS_PER_ATTRIBUTE,
@@ -102,35 +109,31 @@ pub async fn put_attribute_rule(
     Ok(ok_json("Attribute rule saved".to_string()))
 }
 
-fn validate_rule_path(path: &str) -> WebResult<&str> {
-    let path = path.trim().trim_end_matches('/');
-    let is_relative_path = path.len() <= MAX_RULE_PATH_LENGTH
-        && !path.contains('\0')
-        && path
-            .split('/')
-            .all(|segment| !matches!(segment, "" | "." | ".."));
-    if is_relative_path {
-        Ok(path)
-    } else {
-        Err(TaskRefusal::InvalidRulePath.into())
-    }
+fn has_own_rule(task: &MTask, attribute: &str, path: &str) -> bool {
+    task.skip_path_rules
+        .0
+        .iter()
+        .any(|rule| rule.path == path && applies_to_attribute(rule, attribute))
 }
 
 fn learned_rules_to_response(
     learned: AttributeLearningWithPaths,
     can_skip: bool,
-    auto_learn_skip_rules: bool,
+    task: &MTask,
 ) -> AttributeRulesResponse {
     let AttributeLearningWithPaths { learning, paths } = learned;
+    let paths = paths.apply_config_rules_to_attribute(&learning.attribute, &task.skip_path_rules.0);
     let can_skip = can_skip && last_target_build_passed_recently(&learning, now());
-    let person_set_rules = (!auto_learn_skip_rules).then(|| paths.keep_person_set_rules());
-    let skip_rules = person_set_rules.as_ref().unwrap_or(&paths);
+    let skip_rules = if task.auto_learn_skip_rules {
+        paths.clone()
+    } else {
+        paths.reset_learned_counts()
+    };
     AttributeRulesResponse {
         id: learning.id,
         branch: branch_key::branch_name(&learning.branch)
             .unwrap_or(&learning.branch)
             .to_owned(),
-        attribute: learning.attribute,
         latest_is_failure: learning.latest_is_failure,
         gradient_last_counted_at: learning.gradient_last_counted_at,
         skippable_target_failures: learning.skippable_target_failures,
@@ -139,6 +142,7 @@ fn learned_rules_to_response(
             .map(|row| PathRule {
                 path: row.path.clone(),
                 rule: row.rule,
+                from_task: has_own_rule(task, &learning.attribute, &row.path),
                 count_children_separately: row.count_children_separately,
                 successful_changes_since_failure: row.successful_changes_since_failure,
                 successful_builds_before_skip: successful_builds_before_skip(
@@ -150,22 +154,6 @@ fn learned_rules_to_response(
                 last_build_failure_time: row.last_build_failure_time,
             })
             .collect(),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn rule_paths_are_relative_and_lose_their_trailing_slash() {
-        assert_eq!(
-            validate_rule_path("nixos/modules/").unwrap(),
-            "nixos/modules"
-        );
-        assert_eq!(validate_rule_path("flake.lock").unwrap(), "flake.lock");
-        for path in ["", "/", "/etc", "../a", "a/./b", "a//b"] {
-            assert!(validate_rule_path(path).is_err(), "{path}");
-        }
+        attribute: learning.attribute,
     }
 }

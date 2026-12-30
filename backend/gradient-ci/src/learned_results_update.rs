@@ -32,6 +32,13 @@ enum EvaluationUpdateKind {
     PullRequest,
 }
 
+#[derive(Clone, Copy)]
+struct FinishedEvaluation<'a> {
+    kind: EvaluationUpdateKind,
+    original_created_at: Option<NaiveDateTime>,
+    commit: &'a [u8],
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AttributeBuildOutcome {
     Built,
@@ -156,10 +163,13 @@ pub async fn apply_build_results(
             apply_attribute_outcome(
                 stored,
                 outcome,
-                kind,
+                FinishedEvaluation {
+                    kind,
+                    original_created_at: evaluation.original_created_at,
+                    commit: &commit,
+                },
                 changed_files,
-                evaluation.original_created_at,
-                &commit,
+                &task.skip_path_rules.0,
                 now(),
             )
         })
@@ -279,10 +289,9 @@ fn comparison_base_commit(
 fn apply_attribute_outcome(
     before: &AttributeLearningWithPaths,
     outcome: AttributeBuildOutcome,
-    kind: EvaluationUpdateKind,
+    evaluation: FinishedEvaluation,
     changed_files: Option<&[String]>,
-    original_created_at: Option<NaiveDateTime>,
-    commit: &[u8],
+    task_rules: &[ConfiguredPathRule],
     now: NaiveDateTime,
 ) -> Option<(MAttributeBuildLearning, Vec<MAttributePathResult>)> {
     let AttributeLearningWithPaths { learning, paths } = before;
@@ -296,13 +305,13 @@ fn apply_attribute_outcome(
             paths.new_and_changed_rows(changed_files.unwrap_or_default())
         }
     };
-    if kind == EvaluationUpdateKind::PullRequest {
+    if evaluation.kind == EvaluationUpdateKind::PullRequest {
         let teaches = outcome == AttributeBuildOutcome::Failed && !changed_paths.is_empty();
         return teaches.then(|| (learning.clone(), changed_paths));
     }
 
     let mut after = MAttributeBuildLearning {
-        last_evaluation_created_at: original_created_at,
+        last_evaluation_created_at: evaluation.original_created_at,
         gradient_last_counted_at: Some(now),
         latest_is_failure: outcome == AttributeBuildOutcome::Failed,
         ..learning.clone()
@@ -311,11 +320,16 @@ fn apply_attribute_outcome(
         AttributeBuildOutcome::Failed => {
             let would_have_been_skipped = !learning.latest_is_failure
                 && changed_files.is_some_and(|changed_files| {
-                    paths.all_changed_files_have_enough_builds_or_ignore_rule(changed_files)
+                    paths
+                        .clone()
+                        .apply_config_rules_to_attribute(&learning.attribute, task_rules)
+                        .all_changed_files_have_enough_builds_or_ignore_rule(changed_files)
                 });
             after.skippable_target_failures += i32::from(would_have_been_skipped);
         }
-        AttributeBuildOutcome::Built => after.latest_build_commit_hash = Some(commit.to_vec()),
+        AttributeBuildOutcome::Built => {
+            after.latest_build_commit_hash = Some(evaluation.commit.to_vec())
+        }
     }
     Some((after, changed_paths))
 }
