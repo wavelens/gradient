@@ -15,8 +15,8 @@ use super::triggers::{
     validate_trigger_config_and_return_config_to_store,
 };
 use crate::access::{
-    Caller, ProjectAccess, caller_project_mask, check_secret_use_permission, load_project,
-    require_permission,
+    AccessRefusal, Caller, ProjectAccess, caller_project_mask, check_secret_use_permission,
+    has_permission, load_project, require_permission,
 };
 use crate::api_spec::{ProjectPath, TaskPath};
 use crate::audit::{Audit, changed_fields};
@@ -25,12 +25,16 @@ use crate::endpoints::evals::task_run_history::get_last_n_evaluation_runs_by_lat
 use crate::endpoints::git_host_connections::github_repository_grant::{
     GitHubAppRepositoryGrant, GitHubPushGrantInputs,
 };
+use crate::endpoints::products::{DeletePublishedSbomsQuery, ensure_no_published_sboms};
 use crate::endpoints::projects::project_creation::{
     ProjectNames, first_available_task_name, repository_names_from_url,
 };
+use crate::endpoints::sbom_settings::custom_licenses::license_audit_metadata;
+use crate::endpoints::sbom_settings::lock_file_readers::build_copied_reader_audit_json;
+use crate::endpoints::sbom_settings::{manufacturer_audit_metadata, manufacturer_response};
 use crate::error::{ErrorCode, WebError, WebResult};
 use crate::extractors::{JsonBody, Path, Query};
-use crate::helpers::{CreatedEntityResponse, OptionExt, ok_json, paginate};
+use crate::helpers::{CreatedEntityResponse, ok_json, paginate};
 use crate::names::{NameAvailabilityQuery, TaskDisplayName, TaskName};
 use crate::permissions::Permission;
 use crate::refusal::{Change, SharedRefusal};
@@ -39,15 +43,22 @@ use crate::scope::{Member, ProjectScope, Readable, Requires, RequiresUnmanaged, 
 use axum::extract::State;
 use axum::{Extension, Json};
 use gradient_db::WebDb;
+use gradient_db::audit_log::AuditLogWithEvents;
 use gradient_db::default_task_triggers::build_task_trigger_row_from_config_and_flags;
 use gradient_db::deliveries::trigger_fire::enqueue_default_trigger_fire_for_settings_change;
 use gradient_db::git_host_connection_repository_grants::load_task_project_and_grants_and_check_given_git_host_connection_for_task_repository_access;
+use gradient_db::products::{ProductOwner, lock_project_rows};
 use gradient_types::events::EventOwner;
 use gradient_types::events::audit::Action;
 
 use crate::endpoints::tasks::build_task_response_from_task_row_latest_evaluation_recent_evaluation_bars_triggers_and_caller_permission_mask;
 pub use gradient_api_types::{
     DuplicateTaskRequest, MakeTaskRequest, PatchTaskRequest, TransferOwnershipRequest,
+    TransferSkipped,
+};
+use gradient_ci::product_releases::{
+    EditProductsPermissions, MoveTaskError, MovedTaskWithCopiedSbom,
+    move_with_sbom_answers_and_settings,
 };
 use gradient_core::ServerState;
 use gradient_db::DbContext;
@@ -653,6 +664,9 @@ pub async fn patch_task(
         atask.last_fetch_error = Set(None);
     }
     let transaction = state.web_db.begin().await?;
+    if repository_changed {
+        lock_project_rows(&transaction, &[project.id]).await?;
+    }
     let task = gradient_db::tasks::update(&transaction, atask)
         .await
         .map_err(|e| WebError::from_db_err(e, Resource::TaskName))?;
@@ -790,7 +804,8 @@ impl<'a> TaskPatcher<'a> {
     operation_id = "deleteTask",
     tag = "tasks",
     summary = "Delete task",
-    params(TaskPath),
+    description = "Delete the task completely, along with its evaluations, products and releases. The response is `409` with the number of published SBOMs in `published_sboms` if the task has any. Send this number as `delete_published_sboms` to delete them too. This also needs the `editProducts` permission. Another number gets `409` again with the current one. Until a task is deleted, the server doesn't allow moving the task to another project or changing the task's products and releases. A second request during deletion gets `409` with code `delete_in_progress`.",
+    params(TaskPath, DeletePublishedSbomsQuery),
     responses((status = OK, description = "Deleted", body = String, content_type = "application/json"), WebError)
 )]
 pub async fn delete_task(
@@ -798,9 +813,11 @@ pub async fn delete_task(
         project: project_row,
         task,
         user,
+        api_key,
         db,
         ..
     }: TaskScope<RequiresUnmanaged<can::EditTask>>,
+    Query(query): Query<DeletePublishedSbomsQuery>,
     Extension(scheduler): Extension<Arc<Scheduler>>,
     audit: Audit,
 ) -> WebResult<Json<BaseResponse<String>>> {
@@ -808,15 +825,28 @@ pub async fn delete_task(
         return Err(TaskRefusal::TaskStillDefined.into());
     }
     let task_id = task.id;
-    let task_name = task.name.clone();
-    let evaluations = gradient_db::evaluations::ids_of_tasks(&db.web_db, &[task_id]).await?;
-    scheduler
-        .abort_and_delete_evaluations(evaluations, Some(EvaluationAborter::User(user.id)))
+    let owner = ProductOwner::Task {
+        task: task_id,
+        project: project_row.id,
+    };
+    query
+        .check_count_and_permission(&db.web_db, &user, api_key.as_ref(), project_row.id, owner)
         .await?;
-    gradient_db::rows::delete_with_cascade::<ETask>(db.web_db.inner(), task).await?;
-
-    audit.write(Action::TaskDelete, EventOwner::task(project_row.id, task_id), serde_json::json!({ "project_id": project_row.id.to_string(), "task_id": task_id.to_string(), "task_name": task_name, }))
-    .await;
+    let entry = audit.build_entry_for_request_user(
+        Action::TaskDelete,
+        &[EventOwner::task(project_row.id, task_id)],
+        serde_json::json!({
+            "project_id": project_row.id.to_string(),
+            "task_id": task_id.to_string(),
+            "task_name": task.name,
+            "deleted_published_sboms": query.delete_published_sboms,
+        }),
+    );
+    let aborted_by = EvaluationAborter::User(user.id);
+    let deleted = scheduler
+        .abort_and_delete_task_or_project(owner, query.delete_published_sboms, aborted_by, entry)
+        .await?;
+    ensure_no_published_sboms(deleted, owner)?;
 
     let res = BaseResponse {
         error: false,
@@ -1015,6 +1045,8 @@ pub async fn duplicate_task(
         last_fetch_ok_at: None,
         last_fetch_error: None,
         channel_branch,
+        deleting_server_instance: None,
+        deleting_run_id: None,
         source_repository: None,
         ..task
     };
@@ -1092,10 +1124,10 @@ pub async fn duplicate_task(
     operation_id = "transferTask",
     tag = "tasks",
     summary = "Move task to another project",
-    description = "Move the task to the project in the request body. The caller needs edit-task permission in the current project and create-task permission in the target project. Reject tasks and target projects under state management. Return `409` while the task has running evaluations or exec jobs. A task can use a connection to a Git host in repository settings or in an action to open a pull request. Reject that task if the connection is unavailable to the target project. A connection of the instance or of a team also needs a grant for the task repository in the target project. Return `409` for a name already present in the target project. Both projects receive the audit event. People with access to the target project can read the task's earlier evaluations, builds and logs after the transfer.",
+    description = "Move the task to the project in the request body. The caller needs edit-task permission in the current project and create-task permission in the target project. Callers of a task with products also need the `editProducts` permission on the target project. Callers of a task with published SBOMs need the `editProducts` permission on the current project too. Next the server can copy the SBOM settings into the target project. That covers answers for all products, custom licenses, lockfile readers and manufacturers. Values that already exist in the target project stay as they are and audit logs record every copy. Everything that differs in the target project and every file pattern that the server did not copy appear in the response. Reject tasks and target projects under state management. The endpoint rejects the move with `409` before any change if the target project would have too many custom licenses or lock file readers. The message includes the numbers. Return `409` while the task has running evaluations or exec jobs. A task can use a connection to a Git host in repository settings or in an action to open a pull request. Reject that task if the connection is unavailable to the target project. A connection of the instance or of a team also needs a grant for the task repository in the target project. Return `409` for a name already present in the target project. The response is `409` with code `delete_in_progress` while the server deletes the task or one of the two projects. Both projects receive the audit event. People with access to the target project can read the task's earlier evaluations, builds and logs after the transfer.",
     params(TaskPath),
     request_body = TransferOwnershipRequest,
-    responses((status = OK, description = "Task moved", body = String, content_type = "application/json"), WebError)
+    responses((status = OK, description = "What the move did not copy", body = TransferSkipped), WebError)
 )]
 pub async fn post_task_transfer(
     TaskScope {
@@ -1106,9 +1138,10 @@ pub async fn post_task_transfer(
         db,
         ..
     }: TaskScope<RequiresUnmanaged<can::EditTask>>,
+    state: State<Arc<ServerState>>,
     audit: Audit,
     JsonBody(body): JsonBody<TransferOwnershipRequest>,
-) -> WebResult<Json<BaseResponse<String>>> {
+) -> WebResult<Json<BaseResponse<TransferSkipped>>> {
     if task.source_repository.is_some() {
         return Err(TaskRefusal::TaskCannotMove.into());
     }
@@ -1137,38 +1170,91 @@ pub async fn post_task_transfer(
     {
         return Err(TaskRefusal::TaskUsesGitHostConnectionTargetProjectCannotUse.into());
     }
-    if gradient_db::tasks::task_has_active_evaluation_or_unfinished_exec_job(&db.web_db, task.id)
-        .await?
-    {
-        return Err(TaskRefusal::TaskCannotMoveProjectWhileRunningEvaluationsOrExecJobs.into());
+    let can_edit_products = async |project: ProjectId| {
+        let permission = Permission::EditProducts;
+        has_permission(&db.web_db, user.id, project, permission, api_key_ref).await
+    };
+    let permissions = EditProductsPermissions {
+        can_edit_products_in_source_project: can_edit_products(project.id).await?,
+        can_edit_products_in_target_project: can_edit_products(new_project.id).await?,
+    };
+    let ctx = state.ci();
+    let tx = ctx.db.worker_db.begin().await?;
+    let moved =
+        move_with_sbom_answers_and_settings(&tx, task, new_project.id, user.id, permissions).await;
+    let moved = moved.map_err(|error| match error {
+        MoveTaskError::TaskIsRunning => {
+            TaskRefusal::TaskCannotMoveProjectWhileRunningEvaluationsOrExecJobs.into()
+        }
+        MoveTaskError::TaskNotFound => WebError::not_found(Resource::Task),
+        MoveTaskError::NotAllowedToEditProducts(missing_in) => {
+            let is_target = missing_in == new_project.id;
+            let missing_in = if is_target { &new_project } else { &project };
+            AccessRefusal::MissingPermissionInProject {
+                permission: Permission::EditProducts,
+                project: missing_in.name.clone(),
+            }
+            .into()
+        }
+        MoveTaskError::ExceedsMaximum(error) => TaskRefusal::MoveExceedsMaximum(error).into(),
+        MoveTaskError::Lock(error) => error.into(),
+        MoveTaskError::Database(error) => WebError::from_db_err(error, Resource::Task),
+    })?;
+    let logs = collect_task_move_audit_logs(&tx, &audit, project.id, &moved).await?;
+    for log in &logs {
+        log.save(&tx).await?;
+    }
+    tx.commit().await?;
+    moved.publish_moved_task_state(&ctx);
+    for log in logs {
+        log.log_and_emit(&ctx.db.events);
     }
 
-    let moved = gradient_db::tasks::move_to_project(&db.web_db, task, new_project.id)
-        .await
-        .map_err(|e| WebError::from_db_err(e, Resource::Task))?
-        .or_not_found(Resource::Task)?;
+    let copied = moved.copied;
+    Ok(ok_json(TransferSkipped {
+        conflicting_package_names: copied.conflicting_package_names.into_iter().collect(),
+        conflicting_license_ids: copied.conflicting_license_ids,
+        reader_conflict_patterns: copied.reader_conflict_patterns,
+        missing_file_patterns: copied.missing_file_patterns,
+    }))
+}
 
-    audit
-        .write_for_each_owner(
-            Action::TaskMoveToProject,
-            &[
-                EventOwner::task(project.id, moved.id),
-                EventOwner::task(new_project.id, moved.id),
-            ],
-            serde_json::json!({
-                "task": moved.name,
-                "from_project_id": project.id.to_string(),
-                "to_project_id": new_project.id.to_string(),
-            }),
-        )
-        .await;
-
-    let res = BaseResponse {
-        error: false,
-        message: "Ownership transferred".to_string(),
-    };
-
-    Ok(Json(res))
+async fn collect_task_move_audit_logs(
+    db: &DatabaseTransaction,
+    audit: &Audit,
+    from: ProjectId,
+    moved: &MovedTaskWithCopiedSbom,
+) -> WebResult<Vec<AuditLogWithEvents>> {
+    let MovedTaskWithCopiedSbom { task, copied, .. } = moved;
+    let mut entries = Vec::new();
+    if let Some((before, after)) = &copied.manufacturer_before_after {
+        let before = manufacturer_response(db, before.clone()).await?;
+        let after = manufacturer_response(db, Some(after.clone())).await?;
+        let metadata = manufacturer_audit_metadata(&before, &after);
+        entries.push((Action::ProjectManufacturerUpdate, metadata));
+    }
+    let licenses = copied.licenses.iter().map(license_audit_metadata);
+    entries.extend(licenses.map(|metadata| (Action::ProjectCustomLicenseCreate, metadata)));
+    let readers = copied.readers.iter().map(build_copied_reader_audit_json);
+    entries.extend(readers.map(|metadata| (Action::ProjectLockFileParserCreate, metadata)));
+    if !copied.answer_group_ids.is_empty() {
+        let metadata = serde_json::json!({ "answer_group_ids": copied.answer_group_ids });
+        entries.push((Action::SbomAnswerCreate, metadata));
+    }
+    let both = [from, task.project].map(|project| EventOwner::task(project, task.id));
+    let metadata = serde_json::json!({
+        "task": task.name,
+        "from_project_id": from.to_string(),
+        "to_project_id": task.project.to_string(),
+    });
+    let move_entry = audit.build_entry_for_request_user(Action::TaskMoveToProject, &both, metadata);
+    let copies = entries.into_iter().map(|(action, mut metadata)| {
+        metadata["task_id"] = task.id.to_string().into();
+        metadata["from_project_id"] = from.to_string().into();
+        let owner = EventOwner::project(task.project);
+        audit.build_entry_for_request_user(action, &[owner], metadata)
+    });
+    Ok(std::iter::once(move_entry).chain(copies).collect())
 }
 
 async fn task_uses_git_host_connection_unusable_by_target_project(

@@ -522,7 +522,7 @@ pub async fn set_default(
 }
 
 pub(super) struct FireRequest {
-    pub started_by: Option<gradient_ci::StartedBy>,
+    pub started_by: Option<UserOrApiKey>,
     pub walk_mode: WalkMode,
     pub wildcard_override: Option<String>,
     pub counts_as_trigger_run: bool,
@@ -559,7 +559,7 @@ pub async fn fire_now(
     }
 
     let request = FireRequest {
-        started_by: Some(gradient_ci::StartedBy::User(user.id)),
+        started_by: Some(UserOrApiKey::User(user.id)),
         walk_mode: WalkMode::Pruned,
         wildcard_override: None,
         counts_as_trigger_run: true,

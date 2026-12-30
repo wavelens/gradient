@@ -11,7 +11,10 @@ use gradient_fixtures::mock::{exec_ok, mock_db};
 use gradient_fixtures::rows::{live_session, superuser, user};
 use gradient_test_support::web::{api_key_project_permission_rows, make_test_server, make_token};
 use gradient_types::permissions::{Permission, PermissionMask, mask_from};
-use gradient_types::{ApiId, ProjectId, SessionId};
+use gradient_types::{
+    ApiId, MCustomLicense, MLockFileParser, MManufacturer, MProduct, MProjectFilePattern,
+    ProjectId, SessionId,
+};
 use gradient_web::authorization::hash_api_key;
 use sea_orm::MockDatabase;
 use serde_json::Value;
@@ -118,6 +121,11 @@ fn with_empty_export(db: MockDatabase) -> MockDatabase {
         .append_query_results([Vec::<gradient_entity::project_secret::Model>::new()])
         .append_query_results([Vec::<gradient_entity::project_git_https_credential::Model>::new()])
         .append_query_results([Vec::<gradient_entity::project_nix_channel::Model>::new()])
+        .append_query_results([Vec::<MManufacturer>::new()])
+        .append_query_results([Vec::<MCustomLicense>::new()])
+        .append_query_results([Vec::<MLockFileParser>::new()])
+        .append_query_results([Vec::<MProjectFilePattern>::new()])
+        .append_query_results([Vec::<MProduct>::new()])
         .append_query_results([Vec::<gradient_entity::project_git_repository::Model>::new()])
 }
 

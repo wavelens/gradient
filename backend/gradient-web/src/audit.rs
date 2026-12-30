@@ -13,6 +13,7 @@ use axum::http::HeaderMap;
 use axum::http::request::Parts;
 use gradient_core::ServerState;
 use gradient_db::DbContext;
+use gradient_db::audit_log::AuditLogWithEvents;
 use gradient_types::events::EventOwner;
 use gradient_types::events::audit::{Action, Audited};
 use gradient_types::*;
@@ -44,6 +45,7 @@ impl RequestInfo {
     }
 }
 
+#[derive(Clone)]
 pub struct Audit {
     db: DbContext,
     info: RequestInfo,
@@ -118,16 +120,6 @@ impl Audit {
         self.write_as(self.actor, action, owner, details).await;
     }
 
-    pub async fn write_for_each_owner(
-        &self,
-        action: Action,
-        owners: &[EventOwner],
-        details: impl Into<Option<serde_json::Value>>,
-    ) {
-        self.write_as_for_each_owner(self.actor, action, owners, details)
-            .await;
-    }
-
     pub async fn write_as(
         &self,
         actor: Option<UserId>,
@@ -135,18 +127,33 @@ impl Audit {
         owner: EventOwner,
         details: impl Into<Option<serde_json::Value>>,
     ) {
-        self.write_as_for_each_owner(actor, action, &[owner], details)
-            .await;
+        let mut log = self.build_log_with_events(actor, action, &[owner], details.into());
+        let events = std::mem::take(&mut log.events);
+        if let Err(error) = log.save(&self.db.web_db).await {
+            tracing::warn!(event = action.name(), %error, "failed to write audit_log entry");
+        }
+        log.log_and_emit(&self.db.events);
+        for event in events {
+            self.db.record(event).await;
+        }
     }
 
-    async fn write_as_for_each_owner(
+    pub fn build_entry_for_request_user(
+        &self,
+        action: Action,
+        owners: &[EventOwner],
+        details: serde_json::Value,
+    ) -> AuditLogWithEvents {
+        self.build_log_with_events(self.actor, action, owners, Some(details))
+    }
+
+    fn build_log_with_events(
         &self,
         actor: Option<UserId>,
         action: Action,
         owners: &[EventOwner],
-        details: impl Into<Option<serde_json::Value>>,
-    ) {
-        let mut metadata = details.into();
+        mut metadata: Option<serde_json::Value>,
+    ) -> AuditLogWithEvents {
         if let (None, Some(api_key_id)) = (actor, self.project_or_cache_key_id)
             && let Some(fields) = metadata
                 .get_or_insert_with(|| serde_json::json!({}))
@@ -154,40 +161,23 @@ impl Audit {
         {
             fields.insert("api_key_id".to_owned(), serde_json::json!(api_key_id));
         }
-        let event = action.name();
-        tracing::info!(
-            target: "audit",
-            event,
-            user_id = actor.map(|id| id.to_string()),
-            ip = self.info.ip.as_deref(),
-            user_agent = self.info.user_agent.as_deref(),
-            metadata = metadata.as_ref().map(|m| m.to_string()),
-            "security event",
-        );
-
-        let row = MAuditLog {
-            id: AuditLogId::now_v7(),
-            user_id: actor,
-            event: event.to_owned(),
-            ip: self.info.ip.clone(),
-            user_agent: self.info.user_agent.clone(),
+        let events = owners.iter().map(|&owner| Audited {
+            action,
+            user: actor,
+            owner,
             metadata: metadata.clone(),
-            created_at: gradient_types::now(),
-        };
-
-        if let Err(e) = gradient_db::audit_log::insert(&self.db.web_db, row).await {
-            tracing::warn!(event, error = %e, "failed to write audit_log entry");
-        }
-
-        for &owner in owners {
-            self.db
-                .record(Audited {
-                    action,
-                    user: actor,
-                    owner,
-                    metadata: metadata.clone(),
-                })
-                .await;
+        });
+        AuditLogWithEvents {
+            events: events.collect(),
+            row: MAuditLog {
+                id: AuditLogId::now_v7(),
+                user_id: actor,
+                event: action.name().to_owned(),
+                ip: self.info.ip.clone(),
+                user_agent: self.info.user_agent.clone(),
+                metadata,
+                created_at: gradient_types::now(),
+            },
         }
     }
 }

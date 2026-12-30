@@ -13,9 +13,10 @@ use axum_test::{TestResponse, TestServer};
 use gradient_ci::actions::encrypt_secret_with_file;
 use gradient_db::attribute_build_learning::{repository_key_with_flake_dir, save_target_learning};
 use gradient_entity::build::BuildStatus;
+use gradient_entity::pending_delivery::PendingDeliveryKind;
 use gradient_entity::{
     build_job, commit, derivation, derivation_build, entry_point, evaluation, git_host_connection,
-    project_git_repository, task, task_trigger,
+    product, product_release, project_git_repository, task, task_trigger,
 };
 use gradient_fixtures::database::TestDatabase;
 use gradient_fixtures::ids::{project_id, task_id, user_id};
@@ -235,6 +236,63 @@ async fn signed_push_webhook_queues_evaluation_for_task_using_git_host_connectio
     s.db.finish().await;
 }
 
+async fn evaluations_after_a_pushed_tag_with_skip_marker(tag_pattern: &str) -> usize {
+    let secret = "webhook-secret-plaintext";
+    let s =
+        create_test_database_with_user_project_task_gitea_webhook_secret_push_trigger_and_http_server(
+            secret,
+            "https://gitea.example.com",
+            "https://gitea.example.com/test-org/repo",
+            ChangedFilePathFilter::default(),
+            Some(project_id()),
+        )
+        .await;
+    gradient_db::rows::insert::<product::Entity, _>(
+        &s.db.connection(),
+        product::Model {
+            id: ProductId::now_v7(),
+            task: task_id(),
+            name: "gateway".to_owned(),
+            tag_patterns: vec![tag_pattern.to_owned()],
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let mut body: Value =
+        serde_json::from_str(GITEA_PUSH_WEBHOOK_JSON_BODY_FOR_MAIN_BRANCH).unwrap();
+    body["ref"] = json!("refs/tags/v2.4.0");
+    body["head_commit"] = json!({ "id": body["after"], "message": "release [skip ci]" });
+
+    post_signed_gitea_push_webhook(
+        &s.server,
+        &format!("/api/v1/hooks/{}", s.connection.id),
+        secret,
+        body.to_string().as_bytes(),
+    )
+    .await
+    .assert_status_ok();
+    let evaluations = s.db.rows::<evaluation::Entity>().await.len();
+    s.db.finish().await;
+    evaluations
+}
+
+#[tokio::test]
+async fn a_tag_on_a_skip_ci_commit_that_matches_a_product_is_built() {
+    assert_eq!(
+        evaluations_after_a_pushed_tag_with_skip_marker("v*").await,
+        1
+    );
+}
+
+#[tokio::test]
+async fn a_tag_on_a_skip_ci_commit_that_matches_no_product_is_skipped() {
+    assert_eq!(
+        evaluations_after_a_pushed_tag_with_skip_marker("cli-*").await,
+        0
+    );
+}
+
 #[tokio::test]
 async fn push_webhook_starts_nothing_without_an_active_evaluator() {
     let secret = "webhook-secret-plaintext";
@@ -323,6 +381,15 @@ async fn push_webhook_with_wrong_signature_counts_on_the_connection_without_a_de
 
 #[tokio::test]
 async fn only_a_published_release_starts_an_evaluation_of_the_tagged_commit() {
+    assert_only_published_release_evaluates(false).await;
+}
+
+#[tokio::test]
+async fn a_failed_upload_queue_starts_the_evaluation_of_a_published_release() {
+    assert_only_published_release_evaluates(true).await;
+}
+
+async fn assert_only_published_release_evaluates(upload_queue_fails: bool) {
     let secret = "webhook-secret-plaintext";
     let served = tempfile::tempdir().unwrap();
     let repo = git2::Repository::init(served.path().join("test-org/repo")).unwrap();
@@ -357,6 +424,10 @@ async fn only_a_published_release_starts_an_evaluation_of_the_tagged_commit() {
         .exec(&s.db.connection())
         .await
         .unwrap();
+    if upload_queue_fails {
+        s.db.execute("ALTER TABLE product RENAME TO product_moved")
+            .await;
+    }
 
     for (action, evaluations) in [("updated", 0), ("deleted", 0), ("published", 1)] {
         let body = json!({
@@ -383,6 +454,72 @@ async fn only_a_published_release_starts_an_evaluation_of_the_tagged_commit() {
     let commits = s.db.rows::<commit::Entity>().await;
     assert_eq!(commits.len(), 1);
     assert_eq!(commits[0].hash, tagged.as_bytes());
+    s.db.finish().await;
+}
+
+#[tokio::test]
+async fn a_published_release_queues_the_upload_of_its_sbom() {
+    let secret = "webhook-secret-plaintext";
+    let url = "https://gitea.example.com/test-org/repo";
+    let s =
+        create_test_database_with_user_project_task_gitea_webhook_secret_push_trigger_and_http_server(
+            secret,
+            "http://127.0.0.1",
+            url,
+            ChangedFilePathFilter::default(),
+            Some(project_id()),
+        )
+        .await;
+    let db = s.db.connection();
+    let product = product::Model {
+        id: ProductId::now_v7(),
+        task: task_id(),
+        name: "gateway".into(),
+        attach_to_git_host_release: true,
+        ..Default::default()
+    };
+    let release = product_release::Model {
+        id: ProductReleaseId::now_v7(),
+        product: product.id,
+        version: Some("1".into()),
+        git_tag_name: Some("v1".into()),
+        serial: Uuid::now_v7(),
+        ..Default::default()
+    };
+    let release_id = release.id;
+    gradient_db::rows::insert::<product::Entity, _>(&db, product)
+        .await
+        .unwrap();
+    gradient_db::rows::insert::<product_release::Entity, _>(&db, release)
+        .await
+        .unwrap();
+    s.db.insert_released_sbom(release_id).await;
+    s.db.execute("UPDATE released_sbom SET build_git_tag_name = 'v1'")
+        .await;
+
+    for (tag, action, queued) in [
+        ("v2", "published", vec![]),
+        ("v1", "updated", vec![]),
+        ("v1", "published", vec![release_id.to_string()]),
+    ] {
+        let body = json!({
+            "action": action,
+            "release": { "tag_name": tag, "target_commitish": "main" },
+            "repository": { "clone_url": url, "ssh_url": url },
+        });
+        post_signed_gitea_webhook_with_event_name(
+            &s.server,
+            &format!("/api/v1/hooks/{}", s.connection.id),
+            "release",
+            secret,
+            body.to_string().as_bytes(),
+        )
+        .await
+        .assert_status_ok();
+        let kind = i16::from(PendingDeliveryKind::UploadPublishedSboms);
+        let query = format!("SELECT key FROM pending_delivery WHERE kind = {kind}");
+        assert_eq!(s.db.texts(&query).await, queued, "{tag} {action}");
+    }
     s.db.finish().await;
 }
 

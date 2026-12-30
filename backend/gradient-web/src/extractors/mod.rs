@@ -81,10 +81,10 @@ where
     }
 }
 
-const DEPENDENCY_CLOSURE_PERMIT_WAIT: Duration = Duration::from_secs(10);
+pub(crate) const DEPENDENCY_CLOSURE_PERMIT_WAIT: Duration = Duration::from_secs(10);
 
 pub struct DependencyClosurePermit {
-    _permit: OwnedSemaphorePermit,
+    permit: OwnedSemaphorePermit,
 }
 
 impl DependencyClosurePermit {
@@ -96,8 +96,12 @@ impl DependencyClosurePermit {
         tokio::time::timeout(DEPENDENCY_CLOSURE_PERMIT_WAIT, permits.acquire_owned())
             .await
             .map_err(|_| busy())?
-            .map(|_permit| Self { _permit })
+            .map(|permit| Self { permit })
             .map_err(|_| busy())
+    }
+
+    pub(crate) fn semaphore(&self) -> Arc<Semaphore> {
+        Arc::clone(self.permit.semaphore())
     }
 }
 

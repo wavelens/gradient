@@ -12,12 +12,13 @@ use crate::endpoints::git_host_connections::github_repository_grant::{
     linked_account_can_grant, user_has_github_login,
 };
 use crate::endpoints::git_host_connections::repository_fit_for_git_host_connection;
-use crate::endpoints::git_host_hooks::{SkippedTaskEntry, repo_identity, tasks_in_other_projects};
+use crate::endpoints::git_host_hooks::{SkippedTaskEntry, tasks_in_other_projects};
 use crate::endpoints::tasks::repository::task_commit_status_post_attempt_from_row_with_details_only_for_task_editor;
 use crate::error::WebResult;
 use crate::permissions::{Permission, mask_grants};
 use gradient_db::git_host_connections::{self as connections, GitHostConnectionOwnerByDatabaseId};
 use gradient_entity::incoming_webhook_delivery;
+use gradient_types::flake_url::repo_identity;
 use gradient_types::git_host::GitHostConnectionOwner;
 use gradient_types::*;
 use std::collections::{HashMap, HashSet};

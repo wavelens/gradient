@@ -22,10 +22,11 @@ gradient-api-types = { workspace = true }
 gradient-core = { workspace = true }
 gradient-state = { workspace = true }
 gradient-ci = { workspace = true }
-gradient-sources = { workspace = true }
+gradient-sources = { workspace = true, features = ["sbom-reader"] }
 gradient-sops = { workspace = true }
 gradient-git-host = { workspace = true }
-gradient-db = { workspace = true }
+gradient-db = { workspace = true, features = ["sbom-reader"] }
+gradient-sbom = { workspace = true }
 gradient-graph = { workspace = true }
 gradient-storage = { workspace = true }
 gradient-notify = { workspace = true }
@@ -98,8 +99,11 @@ async-trait       = { workspace = true }
 axum-test         = { workspace = true }
 git2              = { workspace = true }
 harmonia-file-nar = { workspace = true, features = ["test"] }
+ed25519-compact   = { workspace = true }
 hmac              = { workspace = true }
+jsonschema        = { workspace = true }
 gradient-fixtures = { workspace = true }
+gradient-sbom-wasm = { workspace = true, features = ["testing"] }
 gradient-test-support = { workspace = true }
 gradient-util     = { workspace = true, features = ["test-functions"] }
 tonic        = { workspace = true, features = ["transport"] }
@@ -107,5 +111,6 @@ tokio-tungstenite = { workspace = true }
 tower        = { workspace = true }
 rusqlite     = { workspace = true }
 opentelemetry_sdk = { workspace = true, features = ["testing"] }
+wat          = { workspace = true }
 wiremock     = { workspace = true }
 zstd         = { workspace = true }

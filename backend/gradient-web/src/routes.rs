@@ -42,10 +42,73 @@ impl BodyLimits {
     }
 }
 
+fn product_sbom_routes() -> OpenApiRouter<Arc<ServerState>> {
+    OpenApiRouter::new()
+        .routes(routes!(sbom_settings::update_project_manufacturer))
+        .routes(routes!(
+            sbom_settings::custom_licenses::create_custom_license
+        ))
+        .routes(routes!(
+            sbom_settings::custom_licenses::change_custom_license,
+            sbom_settings::custom_licenses::delete_custom_license
+        ))
+        .routes(limited(
+            routes!(sbom_settings::lock_file_readers::create_lock_file_reader),
+            sbom_settings::lock_file_readers::MAX_UPLOAD_REQUEST_BYTES,
+        ))
+        .routes(limited(
+            routes!(sbom_settings::lock_file_readers::check_lock_file_readers),
+            sbom_settings::lock_file_readers::MAX_UPLOAD_REQUEST_BYTES,
+        ))
+        .routes(limited(
+            routes!(
+                sbom_settings::lock_file_readers::change_lock_file_reader,
+                sbom_settings::lock_file_readers::delete_lock_file_reader
+            ),
+            sbom_settings::lock_file_readers::MAX_UPLOAD_REQUEST_BYTES,
+        ))
+        .routes(routes!(sbom_settings::file_patterns::create_file_pattern))
+        .routes(routes!(
+            sbom_settings::file_patterns::change_file_pattern,
+            sbom_settings::file_patterns::delete_file_pattern
+        ))
+        .routes(limited(
+            routes!(releases::lock_file_preview::preview_sample_lock_file),
+            releases::lock_file_preview::MAX_SAMPLE_FORM_BYTES,
+        ))
+        .routes(routes!(
+            products::patch_task_product,
+            products::delete_product
+        ))
+        .routes(routes!(products::get_tag_build_triggers))
+        .routes(routes!(products::reread_product_packages))
+        .routes(routes!(
+            releases::change_release_build,
+            releases::delete_release_without_sbom
+        ))
+        .routes(routes!(releases::set_release_unlisted_reason))
+        .routes(routes!(releases::collect_release_packages))
+        .routes(routes!(releases::answers::save_release_answers))
+        .routes(routes!(releases::answers::undo_saved_answers))
+        .routes(routes!(releases::answers::lookup_release_licenses))
+        .routes(limited(
+            routes!(releases::answers::save_supplier_sbom_answer),
+            releases::multipart_upload::MAX_FORM_BYTES,
+        ))
+        .routes(limited(
+            routes!(releases::answers::read_supplier_sbom_summary),
+            releases::multipart_upload::MAX_FORM_BYTES,
+        ))
+        .routes(routes!(releases::lock_file_preview::preview_lock_file))
+        .routes(routes!(releases::published::attach_published_files))
+        .routes(routes!(releases::published::publish_sbom_for_releases))
+}
+
 pub(crate) fn auth_api(limits: &BodyLimits) -> OpenApiRouter<Arc<ServerState>> {
     secured(
         enveloped(
             OpenApiRouter::new()
+                .merge(product_sbom_routes())
                 .routes(routes!(
                     projects::management::get,
                     projects::management::put
@@ -540,6 +603,19 @@ pub(crate) fn optional_api() -> OpenApiRouter<Arc<ServerState>> {
                     tasks::deployable_output::get_latest_deployable_output
                 ))
                 .routes(routes!(tasks::evaluations::get_task_entry_points))
+                .routes(routes!(products::list_changed_releases))
+                .routes(routes!(releases::list_evaluation_releases))
+                .routes(routes!(releases::list_releases_for_build))
+                .routes(routes!(releases::sbom::package_values))
+                .routes(routes!(releases::answers::list_release_answers))
+                .routes(routes!(sbom_settings::get_project_manufacturer))
+                .routes(routes!(
+                    sbom_settings::custom_licenses::list_custom_licenses
+                ))
+                .routes(routes!(
+                    sbom_settings::lock_file_readers::list_lock_file_readers
+                ))
+                .routes(routes!(sbom_settings::file_patterns::list_file_patterns))
                 .routes(routes!(tasks::metrics::get_task_metrics))
                 .routes(routes!(tasks::metrics::get_entry_point_metrics))
                 .routes(routes!(evals::summary::get_evaluation_summary))
@@ -627,6 +703,17 @@ pub(crate) fn optional_sign_in_read_routes() -> OpenApiRouter<Arc<ServerState>> 
                 .routes(routes!(builds::log_chunks::get_build_log_chunk))
                 .routes(routes!(builds::log_chunks::get_build_log_lines))
                 .routes(routes!(builds::log_chunks::get_build_log_search))
+                .routes(routes!(products::list_project_products))
+                .routes(routes!(products::list_task_products))
+                .routes(routes!(products::older_releases))
+                .routes(routes!(releases::get_release_summary))
+                .routes(routes!(releases::sbom::get_release_sbom_page))
+                .routes(routes!(releases::sbom::get_sbom_diff))
+                .routes(routes!(releases::sbom::get_draft_sbom))
+                .routes(routes!(releases::published::list_published_sboms))
+                .routes(routes!(releases::published::list_product_published_sboms))
+                .routes(routes!(releases::published::get_published_sbom_diff))
+                .routes(routes!(releases::published::download_file_or_signature))
                 .routes(routes!(caches::management::get_cache)),
         ),
         BEARER,
@@ -639,6 +726,8 @@ pub(crate) fn required_signin_action_api_routes() -> OpenApiRouter<Arc<ServerSta
             OpenApiRouter::new()
                 .routes(routes!(tasks::evaluations::post_task_evaluate))
                 .routes(routes!(evals::actions::post_evaluation))
+                .routes(routes!(releases::create_product_release))
+                .routes(routes!(releases::published::publish_sbom))
                 .routes(routes!(builds::actions::post_build_abort)),
         ),
         BEARER,
@@ -720,6 +809,8 @@ pub(crate) fn open_api() -> OpenApiRouter<Arc<ServerState>> {
             .routes(routes!(auth::post_logout))
             .routes(routes!(endpoints::get_health))
             .routes(routes!(endpoints::get_config))
+            .routes(routes!(published_sboms::get_public_sbom_page))
+            .routes(routes!(published_sboms::download_published_sbom))
             .routes(routes!(admin::github_app::callback))
             .routes(routes!(
                 git_host_connections::project_gitea_oauth2_connection::get_git_host_oauth_callback

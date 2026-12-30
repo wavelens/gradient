@@ -7,6 +7,7 @@
 use super::actions::MIN_ACTION_TEST_INTERVAL;
 use crate::error::ErrorCode;
 use crate::refusal::{Refusal, RefusalStatus};
+use gradient_db::sbom::copy_sbom_to_project::MoveExceedsMaximumError;
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum TaskRefusal {
@@ -145,6 +146,8 @@ pub(crate) enum TaskRefusal {
     TooManyEvaluationsInRow { maximum: i16 },
     #[error("the task already has {maximum} unfinished evaluations of requested commits")]
     TooManyUnfinishedEvaluations { maximum: u64 },
+    #[error(transparent)]
+    MoveExceedsMaximum(MoveExceedsMaximumError),
     #[error("Select a Git host connection first on the repository page for the task.")]
     GitHostConnectionMissing,
     #[error(
@@ -235,6 +238,7 @@ impl Refusal for TaskRefusal {
             | Self::TaskCannotMove
             | Self::TaskHostOnlyAtRepository { .. }
             | Self::TaskUsesGitHostConnectionTargetProjectCannotUse
+            | Self::MoveExceedsMaximum(_)
             | Self::TaskCannotMoveProjectWhileRunningEvaluationsOrExecJobs => {
                 RefusalStatus::Conflict
             }

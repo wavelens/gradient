@@ -23,7 +23,6 @@ use crate::endpoints::git_host_connections::{
     self as connections, GitHostConnectionRefusal, GitHostConnectionSummary,
     IncomingWebhookDeliveryResponse, repository_fits_connection_with_known_host,
 };
-use crate::endpoints::git_host_hooks::repo_identity;
 use crate::endpoints::tasks::repository_fetch_status_for_task_row_when_caller_can_edit_task;
 use crate::error::{WebError, WebResult};
 use crate::extractors::JsonBody;
@@ -54,6 +53,7 @@ use gradient_git_host::{GitHostRegistry, WebhookEventKind};
 use gradient_sources::format_public_key;
 use gradient_types::events::EventOwner;
 use gradient_types::events::audit::Action;
+use gradient_types::flake_url::repo_identity;
 use gradient_types::ids::{PendingDeliveryId, TaskCommitStatusPostAttemptId};
 use gradient_types::input::check_repository_url_is_ssh;
 use gradient_types::triggers::TriggerType;

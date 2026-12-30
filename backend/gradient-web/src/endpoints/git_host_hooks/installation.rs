@@ -20,7 +20,6 @@ use crate::permissions::{Permission, mask_grants};
 use crate::resource::Resource;
 use anyhow::Context;
 use gradient_ci::github_app_connection::GithubAppConnectionInput;
-use gradient_ci::parse_owner_repo;
 use gradient_db::default_task_triggers::replace_default_triggers;
 use gradient_db::git_host_connection_repository_grants::filter_task_ids_by_git_host_connection_repository_grants;
 use gradient_db::git_host_connections::{
@@ -36,6 +35,8 @@ use gradient_types::*;
 use sea_orm::{ConnectionTrait, DatabaseConnection, TransactionTrait};
 use std::collections::HashSet;
 use tracing::{info, warn};
+
+pub(crate) use gradient_types::flake_url::{event_repo_matches_task, repo_identity};
 
 pub(super) async fn handle_github_installation(
     db: &WebDb,
@@ -257,19 +258,6 @@ async fn may_edit_task(db: &impl ConnectionTrait, user: &MUser, task: &MTask) ->
         || gradient_db::access::project_permission_mask(db, task.project, user.id)
             .await?
             .is_some_and(|mask| mask_grants(mask, Permission::EditTask)))
-}
-
-pub(crate) fn repo_identity(url: &str) -> Option<String> {
-    parse_owner_repo(url).map(|(owner, repo)| format!("{owner}/{repo}").to_ascii_lowercase())
-}
-
-pub(crate) fn event_repo_matches_task(event_repo_urls: &[String], task_repository: &str) -> bool {
-    repo_identity(task_repository).is_some_and(|target| {
-        event_repo_urls
-            .iter()
-            .filter_map(|url| repo_identity(url))
-            .any(|identity| identity == target)
-    })
 }
 
 pub(super) fn task_serves_repository(task_repository: &str, owner: &str, repo: &str) -> bool {

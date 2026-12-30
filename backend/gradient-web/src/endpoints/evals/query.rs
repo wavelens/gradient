@@ -35,6 +35,7 @@ use crate::endpoints::evals::types::{
 use crate::endpoints::tasks::EvaluationTriggerSummary;
 use gradient_api_types::{ContinuedEvaluation, NixChannelPin};
 use gradient_db::evaluation_channel_pins;
+use gradient_db::evaluations::release_ready::is_release_ready;
 use gradient_entity::build::BuildStatus;
 
 #[utoipa::path(
@@ -68,7 +69,7 @@ pub async fn get_evaluation(
 
     let commit_hash = by_id::<ECommit, _>(&state.web_db, evaluation.commit)
         .await?
-        .map(|c| vec_to_hex(&c.hash))
+        .map(|commit| commit.hash)
         .unwrap_or_default();
 
     let messages = gradient_db::evaluations::messages::evaluation_message_counts_and_error_text(
@@ -177,7 +178,8 @@ pub async fn get_evaluation(
                 .project_mapper(ctx.project_id)
                 .await?
                 .outbound_if_store_path(&evaluation.repository),
-            commit: commit_hash,
+            commit: vec_to_hex(&commit_hash),
+            release_ready: is_release_ready(&evaluation, &commit_hash),
             wildcard: evaluation.wildcard,
             only_evaluate: evaluation.only_evaluate,
             status: evaluation.status,

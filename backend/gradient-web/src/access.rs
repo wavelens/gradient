@@ -21,7 +21,7 @@ use gradient_types::consts::{BASE_CACHE_ROLE_ADMIN_ID, BASE_ROLE_ADMIN_ID};
 use gradient_types::ids::{CacheId, ExecJobId, ProjectId, TaskId, UserId};
 use gradient_types::{
     CProjectUser, EProjectUser, MCache, MEvaluation, MProject, MProjectUser, MTask, MTeam, MUser,
-    TeamRole,
+    TeamRole, UserOrApiKey,
 };
 use sea_orm::sea_query::Expr;
 use sea_orm::{Condition, ConnectionTrait};
@@ -40,6 +40,11 @@ pub(crate) enum AccessRefusal {
     KeyHasNoUser,
     #[error("Requests to this project need the \"{}\" permission.", .0.permission_label())]
     MissingProjectPermission(Permission),
+    #[error("You don't have the \"{}\" permission in the project \"{project}\".", .permission.permission_label())]
+    MissingPermissionInProject {
+        permission: Permission,
+        project: String,
+    },
     #[error("Requests to this endpoint need the \"{}\" permission.", .0.permission_label())]
     MissingServerWidePermission(Permission),
     #[error("Requests to this cache need the \"{}\" permission.", .0.permission_label())]
@@ -69,6 +74,7 @@ impl Refusal for AccessRefusal {
     fn missing_permission_wire_names(&self) -> Vec<&'static str> {
         match self {
             Self::MissingProjectPermission(permission)
+            | Self::MissingPermissionInProject { permission, .. }
             | Self::MissingServerWidePermission(permission) => vec![permission.as_wire_name()],
             Self::MissingCachePermission(permission) => vec![permission.as_wire_name()],
             Self::MissingUpstreamCacheStorePermissions(permissions)
@@ -120,6 +126,14 @@ impl<'a> Caller<'a> {
         match self {
             Caller::User(u) => Some(u.id),
             Caller::Anon | Caller::ApiKey(_) => None,
+        }
+    }
+
+    pub(crate) fn user_or_api_key(&self) -> Option<UserOrApiKey> {
+        match self {
+            Caller::User(user) => Some(UserOrApiKey::User(user.id)),
+            Caller::ApiKey(key) => key.project_or_cache_key_id.map(UserOrApiKey::ApiKey),
+            Caller::Anon => None,
         }
     }
 }
@@ -361,7 +375,12 @@ pub async fn can_access_project_resource(
     }
     match mask {
         Some(mask) if mask_grants(mask, permission) => Ok(()),
-        _ => Err(AccessRefusal::MissingProjectPermission(permission).into()),
+        Some(_) => Err(AccessRefusal::MissingPermissionInProject {
+            permission,
+            project: project.name.clone(),
+        }
+        .into()),
+        None => Err(AccessRefusal::MissingProjectPermission(permission).into()),
     }
 }
 

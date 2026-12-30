@@ -251,6 +251,8 @@ mod summary_tests {
             cluster_job: None,
             prioritized: false,
             only_evaluate: false,
+            git_ref: None,
+            release_ready: false,
             created_at: chrono::NaiveDateTime::default(),
             started_at: None,
             finished_at: None,

@@ -267,6 +267,19 @@ pub struct TransferOwnershipRequest {
     pub project: String,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct TransferSkipped {
+    /// Ids of licenses which both projects have with a different name or text. The texts of the target project stay and now also apply to the moved answers.
+    pub conflicting_license_ids: Vec<String>,
+    /// File patterns of lock file readers that both projects have with different settings. The readers of the target project stay.
+    pub reader_conflict_patterns: Vec<String>,
+    /// Program and archive file patterns of the old project that the target project does not have or has with other settings. The move does not copy them.
+    pub missing_file_patterns: Vec<String>,
+    /// Names of packages for which both projects have different answers, or the same answer with another reason. The answers of the target project stay.
+    #[serde(default)]
+    pub conflicting_package_names: Vec<String>,
+}
+
 #[derive(Serialize, Deserialize, Debug, utoipa::ToSchema)]
 pub struct TaskMetricPoint {
     pub evaluation_id: EvaluationId,
@@ -370,6 +383,9 @@ pub struct EntryPointSummary {
     pub build_id: BuildJobId,
     pub derivation_path: String,
     pub eval: String,
+    #[serde(default)]
+    #[schema(required = true)]
+    pub version: Option<String>,
     pub build_status: BuildStatus,
     pub has_artefacts: bool,
     pub outputs: std::collections::BTreeMap<String, String>,
@@ -453,6 +469,13 @@ pub struct EvaluationSummary {
     pub triggered_by: Option<String>,
     pub started_by_key: Option<StartedByKey>,
     pub pr_number: Option<u64>,
+    #[serde(default)]
+    #[schema(required = true)]
+    pub git_ref: Option<String>,
+    /// Indicates whether this evaluation can produce a release. The release process excludes pull requests, automatic updates to flake inputs and evaluations without builds.
+    #[serde(default)]
+    #[schema(required = true)]
+    pub release_ready: bool,
     pub total_builds: i64,
     pub builds: BuildStatusCounts,
     #[serde(default)]

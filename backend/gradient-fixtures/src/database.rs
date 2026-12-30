@@ -6,15 +6,16 @@
 
 use std::time::Duration;
 
+use gradient_entity::evaluation::EvaluationStatus;
 use gradient_entity::evaluation_message::{self, MessageLevel};
 use gradient_entity::ids::{
-    CacheId, DerivationId, EvaluationId, ProjectId, TaskId, WorkerConnectionId,
-    WorkerRegistrationId,
+    CacheId, DerivationId, EntryPointId, EvaluationId, ProductId, ProductReleaseId, ProjectId,
+    ReleasedSbomId, TaskId, WorkerConnectionId, WorkerRegistrationId,
 };
 use gradient_entity::{
     build_attempt, build_job, cached_path, cached_path_signature, derivation, derivation_build,
-    derivation_dependency, derivation_output, dispatched_job, entry_point, evaluation, project,
-    task, worker_connection, worker_registration,
+    derivation_dependency, derivation_output, dispatched_job, entry_point, evaluation, product,
+    product_release, project, released_sbom, task, worker_connection, worker_registration,
 };
 use gradient_migration::{Migrator, MigratorTrait};
 use sea_orm::sqlx::postgres::{PgConnectOptions, PgPoolOptions};
@@ -171,6 +172,23 @@ impl TestDatabase {
             .iter()
             .map(|row| row.try_get_by_index(0).expect("a text column"))
             .collect()
+    }
+
+    pub async fn wait_for_row_lock_waiter(&self) {
+        self.wait_for_row_lock_waiters(1).await;
+    }
+
+    pub async fn wait_for_row_lock_waiters(&self, count: usize) {
+        let waiting = "SELECT pid::text FROM pg_stat_activity \
+                       WHERE datname = current_database() AND wait_event_type = 'Lock' \
+                       AND wait_event <> 'object'";
+        for _ in 0..3000 {
+            if self.texts(waiting).await.len() >= count {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("fewer than {count} connections wait for a row lock");
     }
 
     pub async fn columns_containing(&self, needle: &str) -> Vec<String> {
@@ -406,6 +424,102 @@ impl TestDatabase {
             .expect("the task reads")
             .expect("the task of the evaluation")
             .project
+    }
+
+    pub async fn entry_point_ids_of(&self, evaluation: EvaluationId) -> Vec<EntryPointId> {
+        entry_point::Entity::find()
+            .filter(entry_point::Column::Evaluation.eq(evaluation))
+            .order_by_asc(entry_point::Column::Id)
+            .all(&self.connection)
+            .await
+            .expect("the entry points read")
+            .into_iter()
+            .map(|entry_point| entry_point.id)
+            .collect()
+    }
+
+    pub async fn move_evaluation_to_task(&self, evaluation: EvaluationId, task: TaskId) {
+        self.execute(&format!(
+            "UPDATE entry_point SET task = '{task}' WHERE evaluation = '{evaluation}'"
+        ))
+        .await;
+        self.execute(&format!(
+            "UPDATE evaluation SET task = '{task}', \
+               repository = (SELECT repository FROM task WHERE id = '{task}'), \
+               commit = (SELECT c.id FROM commit c JOIN commit own ON own.hash = c.hash \
+                 WHERE own.id = evaluation.commit ORDER BY c.id LIMIT 1) \
+             WHERE id = '{evaluation}'"
+        ))
+        .await;
+    }
+
+    pub async fn insert_release_for_evaluation(
+        &self,
+        evaluation: EvaluationId,
+        version: Option<&str>,
+    ) -> ProductReleaseId {
+        let product = product::Model {
+            id: ProductId::now_v7(),
+            task: self.task_of(evaluation).await,
+            name: format!("product-{}", ProductId::now_v7()),
+            packages: vec!["packages.x86_64-linux.gateway".into()],
+            ..Default::default()
+        };
+        let release = product_release::Model {
+            id: ProductReleaseId::now_v7(),
+            product: product.id,
+            version: version.map(str::to_owned),
+            packages: product.packages.clone(),
+            evaluation: Some(evaluation),
+            serial: Uuid::now_v7(),
+            created_at: gradient_types::now(),
+            ..Default::default()
+        };
+        product
+            .into_active_model()
+            .insert(&self.connection)
+            .await
+            .expect("the product is inserted");
+        release
+            .into_active_model()
+            .insert(&self.connection)
+            .await
+            .expect("the release is inserted")
+            .id
+    }
+
+    pub async fn insert_released_sbom(&self, release: ProductReleaseId) -> ReleasedSbomId {
+        released_sbom::Model {
+            id: ReleasedSbomId::now_v7(),
+            release,
+            document_version: 1,
+            cyclonedx: b"cyclonedx".to_vec(),
+            spdx: b"spdx".to_vec(),
+            complete: true,
+            published_at: gradient_types::now(),
+            ..Default::default()
+        }
+        .into_active_model()
+        .insert(&self.connection)
+        .await
+        .expect("the published sbom is inserted")
+        .id
+    }
+
+    pub async fn set_evaluation_building_after_derivations_read(&self, sbom: EvaluationId) {
+        self.execute(&format!(
+            "UPDATE evaluation SET status = {building}, building_started_at = now() AT TIME ZONE 'UTC' \
+             WHERE id = '{sbom}'",
+            building = i32::from(EvaluationStatus::Building),
+        ))
+        .await;
+        self.execute(&format!(
+            "INSERT INTO derivation_read_state (project, derivation, readable, last_read_result_at) \
+             SELECT t.project, d.id, true, now() AT TIME ZONE 'UTC' \
+             FROM evaluation e JOIN task t ON t.id = e.task CROSS JOIN derivation d \
+             WHERE e.id = '{sbom}' ON CONFLICT DO NOTHING"
+        ))
+        .await;
     }
 
     pub async fn worker_registration_ids_for_project_or_insert_inactive(

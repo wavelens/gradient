@@ -17,8 +17,8 @@ use axum::extract::State;
 use axum::{Extension, Json};
 use gradient_core::ServerState;
 use gradient_db::lookup::by_id;
-use gradient_db::status::EvaluationAborter;
-use gradient_entity::evaluation::EvaluationStatus;
+use gradient_db::status::{EvaluationAborter, publish_evaluation_status};
+use gradient_entity::evaluation::{EvaluationKind, EvaluationStatus};
 use gradient_types::*;
 use std::sync::Arc;
 
@@ -126,9 +126,15 @@ pub async fn post_evaluation_retry(
         gradient_ci::TriggerError::AlreadyInProgress => {
             WebError::from(EvaluationRefusal::TaskAlreadyEvaluating)
         }
+        gradient_ci::TriggerError::BuildEvaluationMissing => {
+            WebError::from(EvaluationRefusal::BuildEvaluationDeleted)
+        }
         gradient_ci::TriggerError::Db(db_err) => WebError::from(db_err),
     })?;
-    if retried.status == EvaluationStatus::Building {
+    if retried.kind == EvaluationKind::Sbom {
+        publish_evaluation_status(&state.web_db, &state.db().events, &retried, retried.status)
+            .await;
+    } else if retried.status == EvaluationStatus::Building {
         state
             .graph
             .transition(gradient_graph::Transition::Repair {

@@ -20,6 +20,7 @@ use gradient_api_types::SUBSCRIPTION_REQUESTED_TEXT;
 pub use gradient_api_types::{CacheSubscriptionItem, SubscribeCacheRequest, SubscriptionStatus};
 use gradient_ci::CiContext;
 use gradient_core::ServerState;
+use gradient_db::deliveries::release_sbom::enqueue_sign_release_sboms;
 use gradient_db::lookup::by_ids;
 use gradient_db::{DbContext, WebDb};
 use gradient_entity::project_cache::CacheSubscriptionMode;
@@ -323,18 +324,23 @@ pub(crate) async fn insert_project_cache_subscription(
     cache: &MCache,
     mode: CacheSubscriptionMode,
 ) -> WebResult<MProjectCache> {
-    gradient_db::rows::insert::<EProjectCache, _>(
+    let writes_to_cache = mode.writes_build_outputs_to_cache();
+    let subscription = gradient_db::rows::insert::<EProjectCache, _>(
         db,
         MProjectCache {
             project: project.id,
             cache: cache.id,
-            sign_outputs: mode.writes_build_outputs_to_cache(),
+            sign_outputs: writes_to_cache,
             mode,
             ..Default::default()
         },
     )
     .await
-    .map_err(|e| WebError::from_db_err(e, Resource::CacheSubscription))
+    .map_err(|e| WebError::from_db_err(e, Resource::CacheSubscription))?;
+    if writes_to_cache {
+        enqueue_sign_release_sboms(db, project.id).await?;
+    }
+    Ok(subscription)
 }
 
 pub(crate) async fn on_cache_subscription_committed(

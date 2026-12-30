@@ -7,7 +7,8 @@
 use crate::error::{WebError, WebResult};
 use crate::resource::Resource;
 use gradient_types::{
-    EApi, EBuildJob, ECacheRole, ECommit, EEvaluation, ERole, ESession, EUploadSession,
+    EApi, EBuildJob, ECacheRole, ECommit, EEvaluation, EProduct, EProductRelease, ERole, ESession,
+    EUploadSession,
 };
 use sea_orm::{ConnectionTrait, EntityTrait, PrimaryKeyTrait};
 
@@ -29,6 +30,8 @@ has_resource! {
     ECacheRole => Role,
     ECommit => Commit,
     EEvaluation => Evaluation,
+    EProduct => Product,
+    EProductRelease => Release,
     ERole => Role,
     ESession => Session,
     EUploadSession => UploadSession,

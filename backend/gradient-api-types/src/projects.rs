@@ -137,6 +137,10 @@ pub struct ProjectResponse {
     #[serde(default)]
     #[schema(required = true)]
     pub git_credential_hosts: Vec<String>,
+    /// Whether any task of the project has a product.
+    #[serde(default)]
+    #[schema(required = true)]
+    pub has_products: bool,
     pub managed: bool,
     pub owner_team: Option<TeamNameAndDisplayName>,
     pub created_by: Option<UserId>,

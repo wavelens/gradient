@@ -7,6 +7,8 @@
 use crate::endpoints::badges::BadgeStyle;
 use crate::endpoints::board_cache::BoardCacheSnapshot;
 use crate::endpoints::builds::graph::GraphDirection;
+use crate::endpoints::releases::published::PublishedSbomFile;
+use crate::endpoints::releases::sbom::SbomFormat;
 use crate::endpoints::stats::TrafficKind;
 use crate::error::{ErrorResponseBody, WebError};
 use crate::routes::{self, BodyLimits};
@@ -33,7 +35,7 @@ const JSON: &str = "application/json";
 #[derive(OpenApi)]
 #[openapi(
     info(title = "Gradient API", description = include_str!("api.md")),
-    components(schemas(ErrorResponseBody, ScimErrorBody, ApiId, SessionId, BadgeStyle, TrafficKind, BoardCacheSnapshot, GraphDirection)),
+    components(schemas(ErrorResponseBody, ScimErrorBody, ApiId, SessionId, BadgeStyle, TrafficKind, BoardCacheSnapshot, GraphDirection, SbomFormat, PublishedSbomFile)),
     tags(
         (name = "general", description = "Health check and server configuration"),
         (name = "board", description = "Job Board - metric queries, live assigned jobs, workers, scoring, and expensive builds"),
@@ -45,6 +47,7 @@ const JSON: &str = "application/json";
         (name = "projects", description = "Project management, members, SSH keys, cache subscriptions"),
         (name = "teams", description = "Teams, their members, workers, grants and requests"),
         (name = "tasks", description = "Task management and evaluation triggers"),
+        (name = "releases", description = "Products of a task, their releases and SBOM states"),
         (name = "triggers", description = "Per-task evaluation triggers (polling, reporter_push, reporter_pull_request, time)"),
         (name = "flake-inputs", description = "Per-task flake input URL overrides applied during evaluation fetch."),
         (name = "evals", description = "Evaluation details, status, and log streaming"),
@@ -145,6 +148,27 @@ pub struct ProjectPath {
 pub struct ProjectSecretPath {
     pub project: String,
     pub name: String,
+}
+
+#[derive(IntoParams)]
+#[into_params(parameter_in = Path)]
+pub struct CustomLicensePath {
+    pub project: String,
+    pub id: gradient_types::CustomLicenseId,
+}
+
+#[derive(IntoParams)]
+#[into_params(parameter_in = Path)]
+pub struct LockFileReaderPath {
+    pub project: String,
+    pub id: gradient_types::LockFileParserId,
+}
+
+#[derive(IntoParams)]
+#[into_params(parameter_in = Path)]
+pub struct FilePatternPath {
+    pub project: String,
+    pub pattern: String,
 }
 
 #[derive(IntoParams)]

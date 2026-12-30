@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 
 [workspace]
-members      = [".", "gradient-api-types", "gradient-cache", "gradient-ci", "gradient-core", "gradient-daemon", "gradient-db", "gradient-derivation", "gradient-derive", "gradient-effects", "gradient-entity", "gradient-fixtures", "gradient-eval", "gradient-git-host", "gradient-graph", "gradient-guest-agent", "gradient-migration", "gradient-notify", "gradient-pool", "gradient-proto", "gradient-redact", "gradient-report", "gradient-scheduler", "gradient-secret", "gradient-sops", "gradient-sources", "gradient-ssh", "gradient-state", "gradient-storage", "gradient-test-support", "gradient-types", "gradient-util", "gradient-vm", "gradient-web", "gradient-wildcard", "gradient-wire", "gradient-worker", "gradient-worker-client"]
-default-members = [".", "gradient-api-types", "gradient-cache", "gradient-ci", "gradient-core", "gradient-daemon", "gradient-db", "gradient-derivation", "gradient-derive", "gradient-effects", "gradient-entity", "gradient-fixtures", "gradient-eval", "gradient-git-host", "gradient-graph", "gradient-guest-agent", "gradient-migration", "gradient-notify", "gradient-pool", "gradient-proto", "gradient-redact", "gradient-report", "gradient-scheduler", "gradient-secret", "gradient-sops", "gradient-sources", "gradient-ssh", "gradient-state", "gradient-storage", "gradient-test-support", "gradient-types", "gradient-util", "gradient-vm", "gradient-web", "gradient-wildcard", "gradient-wire", "gradient-worker", "gradient-worker-client"]
+members      = [".", "gradient-api-types", "gradient-cache", "gradient-ci", "gradient-core", "gradient-daemon", "gradient-db", "gradient-default-lock-file-readers", "gradient-derivation", "gradient-derive", "gradient-effects", "gradient-entity", "gradient-fixtures", "gradient-eval", "gradient-git-host", "gradient-graph", "gradient-guest-agent", "gradient-lockfile-reader", "gradient-migration", "gradient-notify", "gradient-pool", "gradient-proto", "gradient-redact", "gradient-report", "gradient-sbom", "gradient-sbom-wasm", "gradient-scheduler", "gradient-secret", "gradient-sops", "gradient-sources", "gradient-ssh", "gradient-state", "gradient-storage", "gradient-test-support", "gradient-types", "gradient-util", "gradient-vm", "gradient-web", "gradient-wildcard", "gradient-wire", "gradient-worker", "gradient-worker-client"]
+default-members = [".", "gradient-api-types", "gradient-cache", "gradient-ci", "gradient-core", "gradient-daemon", "gradient-db", "gradient-default-lock-file-readers", "gradient-derivation", "gradient-derive", "gradient-effects", "gradient-entity", "gradient-fixtures", "gradient-eval", "gradient-git-host", "gradient-graph", "gradient-guest-agent", "gradient-lockfile-reader", "gradient-migration", "gradient-notify", "gradient-pool", "gradient-proto", "gradient-redact", "gradient-report", "gradient-sbom", "gradient-sbom-wasm", "gradient-scheduler", "gradient-secret", "gradient-sops", "gradient-sources", "gradient-ssh", "gradient-state", "gradient-storage", "gradient-test-support", "gradient-types", "gradient-util", "gradient-vm", "gradient-web", "gradient-wildcard", "gradient-wire", "gradient-worker", "gradient-worker-client"]
 resolver     = "2"
 
 [workspace.package]
@@ -32,7 +32,7 @@ gradient-cache        = { path = "gradient-cache" }
 gradient-ci           = { path = "gradient-ci" }
 gradient-core         = { path = "gradient-core" }
 gradient-daemon       = { path = "gradient-daemon" }
-gradient-db           = { path = "gradient-db" }
+gradient-db           = { path = "gradient-db", default-features = false }
 gradient-derivation   = { path = "gradient-derivation" }
 gradient-effects      = { path = "gradient-effects" }
 gradient-api-types    = { path = "gradient-api-types", features = ["server-only-sea-orm-and-trait-derives"] }
@@ -40,11 +40,14 @@ gradient-entity       = { path = "gradient-entity" }
 gradient-fixtures     = { path = "gradient-fixtures" }
 gradient-git-host     = { path = "gradient-git-host" }
 gradient-graph        = { path = "gradient-graph" }
+gradient-lockfile-reader = { path = "gradient-lockfile-reader" }
 gradient-migration    = { path = "gradient-migration" }
 gradient-notify       = { path = "gradient-notify" }
 gradient-proto        = { path = "gradient-proto" }
 gradient-redact       = { path = "gradient-redact" }
 gradient-report       = { path = "gradient-report" }
+gradient-sbom         = { path = "gradient-sbom" }
+gradient-sbom-wasm    = { path = "gradient-sbom-wasm" }
 gradient-scheduler    = { path = "gradient-scheduler" }
 gradient-pool         = { path = "gradient-pool" }
 gradient-secret       = { path = "gradient-secret" }
@@ -118,14 +121,20 @@ age             = { version = "0.13", default-features = false, features = ["arm
 bech32          = { version = "0.12", default-features = false, features = ["std"] }
 curve25519-dalek = { version = "5", default-features = false }
 yaml_serde      = { version = "0.10", default-features = false }
+wasmtime        = { version = "52.0.1", default-features = false, features = ["cranelift", "runtime"] }
+wat             = { version = "1", default-features = false }
 zeroize         = { version = "1", default-features = false, features = ["alloc"] }
 
 # Compression / archive
 async-compression = { version = "0.4", default-features = false, features = ["tokio", "zstd"] }
 bzip2             = { version = "0.6" } # defaults: pure-Rust backend is only reachable via `default`
 flate2            = { version = "1", default-features = false, features = ["rust_backend"] }
+memchr            = { version = "2", default-features = false, features = ["std"] }
+object            = { version = "0.37", default-features = false, features = ["read_core", "elf", "macho", "pe", "std", "unaligned"] }
 tar               = { version = "0.4", default-features = false }
+walkdir           = { version = "2", default-features = false }
 xz2               = { version = "0.1", default-features = false }
+zip               = { version = "9", default-features = false, features = ["deflate-flate2"] }
 zstd              = { version = "0.14", default-features = false, features = ["zstdmt"] }
 
 # Bytes / buffers
@@ -134,6 +143,7 @@ prost = { version = "0.14", default-features = false, features = ["std", "derive
 
 # Text search
 aho-corasick = { version = "1.1", default-features = false, features = ["std", "perf-literal"] }
+spdx         = { version = "0.13", default-features = false, features = ["detection-inline-cache"] }
 
 # Concurrency
 arc-swap = { version = "1", default-features = false }
@@ -213,6 +223,7 @@ rustls        = { version = "0.23", default-features = false, features = ["std",
 rustls-native-certs = { version = "0.8", default-features = false }
 subtle        = { version = "2.6", default-features = false }
 tempfile      = { version = "3.27", default-features = false }
+quick-xml     = { version = "0.41", default-features = false }
 toml          = { version = "1.1", default-features = false, features = ["std", "serde", "parse", "display"] }
 rusqlite      = { version = "0.43", default-features = false, features = ["bundled"] }
 url           = { version = "2.5", default-features = false }
@@ -227,9 +238,10 @@ mime_guess = { version = "2", default-features = false }
 tonic-prost-build = { version = "0.14", default-features = false }
 
 # Test utilities
-axum-test = { version = "21.0", default-features = false }
-proptest  = { version = "1.12", default-features = false, features = ["std"] }
-wiremock  = { version = "0.6", default-features = false }
+axum-test  = { version = "21.0", default-features = false }
+jsonschema = { version = "0.67", default-features = false, features = ["idna"] }
+proptest   = { version = "1.12", default-features = false, features = ["std"] }
+wiremock   = { version = "0.6", default-features = false }
 
 # Each `tests/*.rs` file in `web` is its own binary that links the full crate
 # graph (axum + tokio + sea-orm + …); 17 of them in parallel pushes link-time
@@ -241,6 +253,14 @@ debug = "line-tables-only"
 [profile.speed-run-test]
 inherits = "test"
 opt-level = 2
+
+[profile.wasm-small]
+inherits = "release"
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
 
 # Test targets compile unoptimised, their dependencies must not: an unoptimised
 # argon2 or blake3 costs the run far more than opt-level 0 saves on the compile.
@@ -293,7 +313,7 @@ gradient-cache     = { workspace = true }
 gradient-effects   = { workspace = true }
 clap               = { workspace = true }
 anyhow             = { workspace = true, optional = true }
-gradient-db        = { workspace = true }
+gradient-db        = { workspace = true, features = ["sbom-reader"] }
 gradient-ci        = { workspace = true, optional = true }
 gradient-graph     = { workspace = true, optional = true }
 gradient-report    = { workspace = true, optional = true }
@@ -303,6 +323,7 @@ serde_json         = { workspace = true, optional = true }
 uuid               = { workspace = true, optional = true }
 gradient-core      = { workspace = true }
 gradient-ssh       = { workspace = true }
+gradient-sbom-wasm = { workspace = true }
 gradient-state     = { workspace = true }
 gradient-util      = { workspace = true }
 gradient-types     = { workspace = true }

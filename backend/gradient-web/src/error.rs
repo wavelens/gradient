@@ -61,6 +61,20 @@ impl ErrorCode {
     pub const ALREADY_EXISTS: Self = Self("already_exists");
     pub const USERNAME_ALREADY_IN_USE: Self = Self("username_already_in_use");
     pub const EMAIL_ADDRESS_ALREADY_IN_USE: Self = Self("email_address_already_in_use");
+    pub const NEXT_RELEASE: Self = Self("next_release");
+    pub const RELEASE_STILL_READING: Self = Self("release_still_reading");
+    pub const LOCK_FILES_NOT_READ: Self = Self("lock_files_not_read");
+    pub const RELEASE_READ_FAILED: Self = Self("release_read_failed");
+    pub const RELEASE_BUILD_REMOVED: Self = Self("release_build_removed");
+    pub const RELEASE_CHANGED_MEANWHILE: Self = Self("release_changed_meanwhile");
+    pub const DELETE_IN_PROGRESS: Self = Self("delete_in_progress");
+    pub const COMMIT_MISMATCH: Self = Self("commit_mismatch");
+    pub const MANUFACTURER_MISSING: Self = Self("manufacturer_missing");
+    pub const PUBLISH_REASON_REQUIRED: Self = Self("publish_reason_required");
+    pub const PUBLISH_ONLY_COMPLETE: Self = Self("publish_only_complete");
+    pub const NOTHING_CHANGED: Self = Self("nothing_changed");
+    pub const ANSWERS_ALREADY_UNDONE: Self = Self("answers_already_undone");
+    pub const FILE_TOO_LARGE: Self = Self("file_too_large");
 
     pub const GONE: Self = Self("gone");
 
@@ -103,6 +117,12 @@ pub enum WebError {
     NotFound(ErrorCode, String),
     #[error("Conflict [{0}]: {1}")]
     Conflict(ErrorCode, String),
+    #[error("Conflict [already_exists]: {0}")]
+    ExistingRelease(String, gradient_types::ProductReleaseId),
+    #[error(
+        "The published SBOMs of this {owner} block its deletion. Number of published SBOMs: {count}. Set `delete_published_sboms={count}` to delete them too."
+    )]
+    PublishedSbomsExist { owner: &'static str, count: u64 },
     #[error("Gone [{0}]: {1}")]
     Gone(ErrorCode, String),
     #[error("Payload Too Large [{0}]: {1}")]
@@ -125,6 +145,8 @@ pub enum WebError {
     NarDownloadBusy { retry_after: std::time::Duration },
     #[error("Too many requests for dependency data are running. Try again after {retry_after:?}.")]
     DependencyWalkBusy { retry_after: std::time::Duration },
+    #[error("The server is already checking another program. Try again after {retry_after:?}.")]
+    ProgramCheckBusy { retry_after: std::time::Duration },
     #[error("An upstream cache did not answer. Try again after {retry_after:?}.")]
     CacheUnavailable { retry_after: std::time::Duration },
     #[error("All slots for password hashing remained in use. Retry after {retry_after:?}.")]
@@ -146,7 +168,9 @@ impl WebError {
             Self::Unauthorized(..) => StatusCode::UNAUTHORIZED,
             Self::Forbidden(..) => StatusCode::FORBIDDEN,
             Self::NotFound(..) => StatusCode::NOT_FOUND,
-            Self::Conflict(..) => StatusCode::CONFLICT,
+            Self::Conflict(..) | Self::ExistingRelease(..) | Self::PublishedSbomsExist { .. } => {
+                StatusCode::CONFLICT
+            }
             Self::Gone(..) => StatusCode::GONE,
             Self::PayloadTooLarge(..) => StatusCode::PAYLOAD_TOO_LARGE,
             Self::UnprocessableEntity(..) => StatusCode::UNPROCESSABLE_ENTITY,
@@ -156,6 +180,7 @@ impl WebError {
             | Self::UploadBusy { .. }
             | Self::CacheUnavailable { .. }
             | Self::DependencyWalkBusy { .. }
+            | Self::ProgramCheckBusy { .. }
             | Self::NarDownloadBusy { .. }
             | Self::PasswordHashBusy { .. } => StatusCode::SERVICE_UNAVAILABLE,
             Self::DataInconsistency(_) | Self::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
@@ -175,9 +200,12 @@ impl WebError {
             | Self::TooManyRequests(c, _)
             | Self::BadGateway(c, _)
             | Self::ServiceUnavailable(c, _) => *c,
+            Self::ExistingRelease(..) => ErrorCode::ALREADY_EXISTS,
+            Self::PublishedSbomsExist { .. } => ErrorCode::CONFLICT,
             Self::UploadBusy { .. }
             | Self::CacheUnavailable { .. }
             | Self::DependencyWalkBusy { .. }
+            | Self::ProgramCheckBusy { .. }
             | Self::NarDownloadBusy { .. }
             | Self::PasswordHashBusy { .. } => ErrorCode::SERVICE_UNAVAILABLE,
             Self::SignInBusy { .. } => ErrorCode::RATE_LIMIT_EXCEEDED,
@@ -295,6 +323,24 @@ impl From<gradient_db::exec_jobs::run_again::RunRefusal> for WebError {
     }
 }
 
+impl From<gradient_db::products::LockError> for WebError {
+    fn from(error: gradient_db::products::LockError) -> Self {
+        use gradient_db::products::LockError;
+        let code = match error {
+            LockError::TaskInOtherProject => ErrorCode::RELEASE_CHANGED_MEANWHILE,
+            LockError::DeleteInProgress => ErrorCode::DELETE_IN_PROGRESS,
+            LockError::Database(error) => return error.into(),
+        };
+        Self::Conflict(code, error.to_string())
+    }
+}
+
+impl From<gradient_sbom::SbomTooLargeError> for WebError {
+    fn from(error: gradient_sbom::SbomTooLargeError) -> Self {
+        Self::Conflict(ErrorCode::FILE_TOO_LARGE, error.to_string())
+    }
+}
+
 impl From<gradient_types::MappingError> for WebError {
     fn from(err: gradient_types::MappingError) -> Self {
         Self::ServiceUnavailable(
@@ -341,15 +387,18 @@ impl WebError {
             | Self::Forbidden(_, m, _)
             | Self::NotFound(_, m)
             | Self::Conflict(_, m)
+            | Self::ExistingRelease(m, _)
             | Self::Gone(_, m)
             | Self::PayloadTooLarge(_, m)
             | Self::UnprocessableEntity(_, m)
             | Self::TooManyRequests(_, m)
             | Self::BadGateway(_, m)
             | Self::ServiceUnavailable(_, m) => m.clone(),
+            Self::PublishedSbomsExist { .. } => self.to_string(),
             Self::UploadBusy { .. } => "upload capacity exhausted".to_string(),
             Self::CacheUnavailable { .. } => "An upstream cache did not answer. Try again after the time in the Retry-After header.".to_string(),
             Self::DependencyWalkBusy { .. } => "Too many requests for dependency data are running. Try again after the time in the Retry-After header.".to_string(),
+            Self::ProgramCheckBusy { .. } => "The server is already checking another program. Try again after the time in the Retry-After header.".to_string(),
             Self::NarDownloadBusy { .. } => "Too many file downloads are running. Try again after the time in the Retry-After header.".to_string(),
             Self::SignInBusy { .. } => "Too many incorrect password attempts for this account. Wait for the time in the Retry-After header. Then try again.".to_string(),
             Self::PasswordHashBusy { .. } => "The server is busy with password checks. Wait for the duration in the Retry-After header. Then try again.".to_string(),
@@ -370,7 +419,17 @@ impl IntoResponse for WebError {
             Self::Unauthorized(.., missing) | Self::Forbidden(.., missing) => missing.as_slice(),
             _ => &[],
         };
+        let existing_release = match &self {
+            Self::ExistingRelease(_, release) => Some(*release),
+            _ => None,
+        };
+        let published_sboms = match &self {
+            Self::PublishedSbomsExist { count, .. } => Some(*count),
+            _ => None,
+        };
         let body = Json(ErrorResponseBody {
+            existing_release,
+            published_sboms,
             error: true,
             code: code.to_string(),
             message,
@@ -393,6 +452,7 @@ impl IntoResponse for WebError {
             Self::SignInBusy { retry_after }
             | Self::CacheUnavailable { retry_after }
             | Self::DependencyWalkBusy { retry_after }
+            | Self::ProgramCheckBusy { retry_after }
             | Self::NarDownloadBusy { retry_after }
             | Self::PasswordHashBusy { retry_after } => (
                 status,
