@@ -29,7 +29,7 @@ import type { LogViewerComponent } from '@shared/log';
 import { clockTime } from '@shared/text';
 
 function build(id: string, name: string, status = 'Completed', depth = 0): BuildItem {
-  return { id, name, status, has_artefacts: false, updated_at: '', build_time_ms: null, build_started_at: null, dispatched_job: null, depth, prioritized: false, ifd: false, entry_points: [] };
+  return { id, name, status, has_artefacts: false, updated_at: '', build_time_ms: null, build_started_at: null, dispatched_job: null, depth, prioritized: false, ifd: false, entry_points: [], used_compile_cache: false };
 }
 
 function setup(): {
@@ -932,7 +932,7 @@ describe('EvaluationLogComponent', () => {
       const getBuild = vi.fn((id: string) => buildEvaluation.pipe(map((evaluation) => ({
         id, evaluation, status: 'Completed', derivation_path: `hash-${id}.drv`,
         architecture: 'x86_64-linux', worker: null, dispatched_job: null, output: {}, prioritized: false, ifd: false, created_at: '', updated_at: '',
-        entry_points: [`packages.x86_64-linux.${id}`],
+        entry_points: [`packages.x86_64-linux.${id}`], used_compile_cache: id === 'cached',
       }))));
       const getBuilds = vi.fn((...args: unknown[]) =>
         extra.getBuildsImplementation?.(...args) ?? of({ builds: listed, total: listed.length, active_count: 0 }));
@@ -1125,6 +1125,15 @@ describe('EvaluationLogComponent', () => {
       fixture.detectChanges();
       const title = (fixture.nativeElement as HTMLElement).querySelector('.log-header-title');
       expect(title?.querySelector('.log-header-entry-points')?.textContent).toBe('packages.x86_64-linux.fail');
+      fixture.destroy();
+    });
+
+    it.each([['cached', 'Built with Compile Cache'], ['full', undefined]])('labels the linked build %s in the log header with %s', (id, label) => {
+      const { cmp, fixture } = setupScoped({ filter: 'pkg', build: id });
+      cmp.logLoading.set(false);
+      fixture.detectChanges();
+      const badge = (fixture.nativeElement as HTMLElement).querySelector('[data-testid="used-compile-cache"]');
+      expect(badge?.textContent?.trim()).toBe(label);
       fixture.destroy();
     });
 

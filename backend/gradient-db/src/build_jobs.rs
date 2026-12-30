@@ -36,6 +36,10 @@ pub async fn evaluation_build_statuses<C: ConnectionTrait>(
         .collect())
 }
 
+pub fn build_used_compile_cache(job: &MBuildJob, shared_build: &MDerivationBuild) -> bool {
+    shared_build.used_compile_cache && build_status(job, shared_build) == BuildStatus::Completed
+}
+
 pub async fn clear_saved_build_statuses<C: ConnectionTrait>(
     db: &C,
     evaluation: EvaluationId,

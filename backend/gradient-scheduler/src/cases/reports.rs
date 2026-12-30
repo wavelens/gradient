@@ -473,7 +473,7 @@ async fn build_output_for_other_projects_build_id_is_ignored() {
         ..build_output(B, B_OUT)
     };
     case.scheduler
-        .handle_build_output(W1, &b, vec![forged], None, true)
+        .handle_build_output(W1, &b, vec![forged], None, true, false)
         .await
         .expect("the report of W1 is handled");
     assert_eq!(

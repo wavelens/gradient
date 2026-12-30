@@ -482,6 +482,7 @@ mod tests {
             prioritized: false,
             status: status.to_string(),
             updated_at: Default::default(),
+            used_compile_cache: false,
         }
     }
 

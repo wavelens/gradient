@@ -28,6 +28,7 @@ mod build_requests_source;
 mod build_requests_unapproved_fork;
 mod build_requests_url;
 mod build_sbom;
+mod build_used_compile_cache;
 mod cache_api_key_pinning;
 mod cache_creation_limit;
 mod cache_json;

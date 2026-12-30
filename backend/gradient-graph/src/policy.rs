@@ -202,6 +202,7 @@ pub(crate) fn attempt_outcome(kind: BuildFailureKind) -> AttemptOutcome {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BuildEnd {
     Built,
+    BuiltFromCompileCache,
     Substituted,
     Failed,
 }
@@ -211,7 +212,7 @@ pub(crate) enum BuildEnd {
 pub(crate) fn history_sample(metrics: Option<BuildMetrics>, end: BuildEnd) -> Option<BuildMetrics> {
     metrics.filter(|m| match end {
         BuildEnd::Built => true,
-        BuildEnd::Substituted => false,
+        BuildEnd::BuiltFromCompileCache | BuildEnd::Substituted => false,
         BuildEnd::Failed => m.oom_killed,
     })
 }

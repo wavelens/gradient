@@ -344,6 +344,9 @@
                 {{ buildDisplayName(build.name) }}
               }
             </code>
+            @if (selectedBuild()?.used_compile_cache) {
+              <gr-badge logTitle data-testid="used-compile-cache">Built with Compile Cache</gr-badge>
+            }
             @if (transferProgress(); as p) {
               <gr-build-progress [progress]="p" [compact]="true" />
             }

@@ -1074,7 +1074,7 @@ async fn build_reports_of_an_sbom_job_are_ignored_without_a_warning() {
             .handle_build_status_update(assignment.job_id(), W1)
             .await;
         scheduler
-            .handle_build_output(W1, assignment.job_id(), Vec::new(), None, true)
+            .handle_build_output(W1, assignment.job_id(), Vec::new(), None, true, false)
             .await
             .expect("the report is ignored");
     }

@@ -212,6 +212,7 @@ pub struct QueuedBuildOutput {
     pub outputs: Vec<BuildOutput>,
     pub metrics: Option<BuildMetrics>,
     pub substituted: bool,
+    pub used_compile_cache: bool,
 }
 
 #[derive(Debug, Clone, Default)]

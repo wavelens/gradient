@@ -456,6 +456,7 @@ pub async fn get_evaluation_builds(
                 })
             }),
             entry_points: entry_points.get(&j.derivation).cloned().unwrap_or_default(),
+            used_compile_cache: gradient_db::build_jobs::build_used_compile_cache(j, shared_build),
         });
     }
 

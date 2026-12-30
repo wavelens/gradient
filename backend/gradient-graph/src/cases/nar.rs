@@ -1820,6 +1820,7 @@ async fn m12_a_nar_commit_and_the_output_report_in_one_flush_complete_the_build(
         outputs: vec![reported_output(B_OUT, "b")],
         metrics: None,
         substituted: false,
+        used_compile_cache: false,
     };
 
     let (committed, reported) = together(

@@ -57,12 +57,14 @@ FROM unnest($1::uuid[], $2::uuid[], $3::text[], $4::text[], $5::text[], $6::text
             Texts("/nix/store/x-doc/index.html", 64), Ints(1, 64), Now,
         ];
 
-    WRITE_BUILD_OUTPUTS_SUBSTITUTED = r#"
-UPDATE derivation_build db SET substituted = v.substituted, updated_at = $3
-FROM unnest($1::uuid[], $2::bool[]) AS v(id, substituted)
-WHERE db.id = v.id AND db.substituted <> v.substituted
+    WRITE_BUILD_OUTPUTS_SET_SUBSTITUTED_AND_USED_COMPILE_CACHE = r#"
+UPDATE derivation_build db
+SET substituted = v.substituted, used_compile_cache = v.used_compile_cache, updated_at = $4
+FROM unnest($1::uuid[], $2::bool[], $3::bool[]) AS v(id, substituted, used_compile_cache)
+WHERE db.id = v.id
+  AND (db.substituted, db.used_compile_cache) IS DISTINCT FROM (v.substituted, v.used_compile_cache)
 "#,
-        params = [SharedBuildIds(64), Bools(false, 64), Now];
+        params = [SharedBuildIds(64), Bools(false, 64), Bools(false, 64), Now];
 
     WRITE_BUILD_OUTPUTS_MARK_REPORTED = r#"
 UPDATE build_attempt SET outputs_reported_at = $2
@@ -86,7 +88,7 @@ pub(crate) async fn write_build_outputs(
         recompute_runtime_closure_completeness(scoped, &producers, &filled_path_hashes).await?;
     }
     replace_build_products_with_size(scoped, &open, &output_rows).await?;
-    mark_outputs_substituted(scoped, &open).await?;
+    mark_shared_build_cache_flags(scoped, &open).await?;
     mark_outputs_reported(scoped, &open).await?;
     for (report, shared_build) in &open {
         write_metric_history_row(scoped, report, shared_build).await;
@@ -306,19 +308,22 @@ async fn replace_build_products_with_size(
     Ok(())
 }
 
-async fn mark_outputs_substituted(
+async fn mark_shared_build_cache_flags(
     scoped: &DbContext,
     open: &[(&QueuedBuildOutput, MDerivationBuild)],
 ) -> Result<()> {
     scoped
         .worker_db
-        .execute_raw(WRITE_BUILD_OUTPUTS_SUBSTITUTED.bind([
-            map_rows_to_array(open, |(_, b)| b.id.into_inner()),
-            map_rows_to_array(open, |(report, _)| report.substituted),
-            now().into(),
-        ]))
+        .execute_raw(
+            WRITE_BUILD_OUTPUTS_SET_SUBSTITUTED_AND_USED_COMPILE_CACHE.bind([
+                map_rows_to_array(open, |(_, b)| b.id.into_inner()),
+                map_rows_to_array(open, |(report, _)| report.substituted),
+                map_rows_to_array(open, |(report, _)| report.used_compile_cache),
+                now().into(),
+            ]),
+        )
         .await
-        .context("write the substituted flag of the shared builds")?;
+        .context("write the substituted and used_compile_cache flags of the shared builds")?;
 
     Ok(())
 }
@@ -346,6 +351,8 @@ async fn write_metric_history_row(
 ) {
     let end = if report.substituted {
         policy::BuildEnd::Substituted
+    } else if report.used_compile_cache {
+        policy::BuildEnd::BuiltFromCompileCache
     } else {
         policy::BuildEnd::Built
     };
