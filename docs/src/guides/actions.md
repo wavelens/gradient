@@ -79,6 +79,7 @@ An action without events can never fire. Most actions need only a few of them, l
 | `evaluation.completed` | All builds in the evaluation passed |
 | `evaluation.failed` | The evaluation failed |
 | `build.failed` | A single build failed |
+| `release.collection_finished` | All files of a release are read, or the reading failed |
 | `fork_pull_request_approval.needs_maintainer_approval` | A commit of a fork pull request waits for maintainer approval |
 
 The [events reference](../reference/events.md) list every available event.

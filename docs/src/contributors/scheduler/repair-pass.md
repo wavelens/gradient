@@ -185,11 +185,12 @@ Gradient prevent an unbacked terminal-success output instead of repairing one. O
 
 | Pass | Reclaimed |
 |---|---|
-| Evaluation GC (`cleanup_old_evaluations`, per task over `keep_evaluations`) | Old evaluations. Live evaluations first adopt pending shared builds via `adopt_pending_closures` |
+| Evaluation GC (`cleanup_old_evaluations`, if tasks go over `keep_evaluations`, or if completed SBOM evaluations have no source evaluation) | Old evaluations. Live evaluations first adopt pending shared builds via `adopt_pending_closures` |
 | Derivation GC (`collect_orphan_derivations`) | Derivations outside the dependency closure of every `entry_point` and `build_job` once they exceed `gc.orphanDerivationHours` (24). This pass also removes their attempt logs from log storage |
 | Stale-path eviction (`evict_expired_cached_paths`) | Each cache's claims on unreachable paths with no fetch from that cache in `gc.narTtlHours` (336), then paths left without a claim |
 | Orphan NAR files | Stored NARs referenced by no row, probed in batches of 64 and older than `gc.narUploadGraceHours` (24) |
 
 - Keep the `.drv` and input-source NARs of any derivation with a shared build, regardless of status. Only an evaluation can re-push them.
 - Active evaluations never block GC for the task that owns them. The GC pass can never delete them. These evaluations never count toward `keep_evaluations`. The first GC step is deletion of `Aborted` evaluations. The second GC step is deletion of the oldest terminal evaluations. The latest evaluation of a task and its latest `Completed` evaluation remain even if they exceed `keep_evaluations`.
+- SBOM evaluations don't count towards `keep_evaluations`. Evaluations that a release uses stay out of the count too. GC passes never delete those evaluations. GC passes delete completed SBOM evaluations together with their source evaluation, or once a newer SBOM evaluation for the same source evaluation can replace them. An SBOM evaluation can still run while GC passes delete the source evaluation. GC passes delete that evaluation on the first pass after completion. Tasks with no new evaluations or `keep_evaluations` set to 0 follow the same rule.
 - Inside the graph writer, always re-check roots created since the Derivation GC scan. Un-walk surviving derivations that need a deleted derivation.

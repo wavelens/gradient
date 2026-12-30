@@ -290,6 +290,18 @@ GitHub can send the browser to `/admin/git-host-connections` after installation 
 - NARs uploaded over HTTP can have an unpacked size of at most 128 times `services.gradient.nar.maxUploadSize`, 64 GiB by default.
 - Each server can compute up to 8 closure pages, SBOM pages and pages for task metrics at the same time. Further requests wait 10 seconds and can then get `503` with `Retry-After`.
 
+### SBOM Contents
+
+- SBOMs of builds now show only the packages that the build outputs need at runtime, plus the language packages compiled into them. Earlier releases also showed all build tools. To get those, add `?build_dependencies=true` to the URL.
+- The document now has one component per package instead of one per store path. Licenses are SPDX expressions. The document no longer includes properties `nix:nar_size` and `nix:attribute`, or the SHA-256 NAR hash.
+- The document no longer has `pkg:nix/...` purls. Nix packages now have a `pkg:github/...` or `pkg:generic/...` purl, or the purl from nixpkgs.
+- `metadata.component.version` is now the version of the built package. Earlier releases put the commit of the repository there.
+
+### Task Transfer Response
+
+- `POST /tasks/{project}/{task}/transfer` now returns an object that lists the settings and answers left out of the transfer. Earlier releases returned the text `Ownership transferred`.
+- Update the CLI with the server. Old versions of `gradient task transfer` still transfer the task, then print an error and exit with code 1.
+
 ### Signed Paths
 
 - Stop all old servers before the database upgrade. Old servers can't write signatures into the upgraded database.

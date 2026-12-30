@@ -92,6 +92,7 @@ nav:
       - Set Up Clusters: guides/clusters.md
       - Run Multi-Node Evaluations: guides/multi-node-evaluations.md
       - Export an SBOM: guides/sbom.md
+      - Publish SBOMs for the CRA: guides/cyber-resilience-act.md
       - Use Dynamic Derivations: guides/dynamic-derivations.md
       - Report a Bug: guides/diagnostic-report.md
   - Exec:

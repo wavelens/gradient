@@ -152,6 +152,19 @@ The **Pull Request (reporter)** trigger options include **Require maintainer app
 
 Only project members with the Developer role or higher can use `/gradient` commands. Accepted commands get a 👀 reaction, rejected ones a 😕.
 
+## Release Files
+
+Products can attach their published SBOM files to the matching release on GitLab. The option **Attach to the release on the Git host** in the product settings can turn the upload on or off.
+
+- **Files**: One CycloneDX file and one SPDX file. Projects with a signing cache also attach a `.sig` file with the signature of each file.
+- **Storage**: Gradient can store files in the package registry of a GitLab project as generic package `sbom`. Gradient can then add one link per file to the release.
+- **Conditions**: The build comes from a Git tag. GitLab has a release for that tag.
+- **Later Releases**: GitLab releases that come after the SBOM also include the files. Set trigger **Releases events** on the webhook.
+- **New Versions**: The links point to the files of the latest published SBOM. Old files stay in the package registry. Allow duplicate generic packages in the GitLab group.
+- **Moved Tags**: Published SBOM files remain on the release of the tag used at publication, even when the tag later moves to another commit.
+- **Equal File Names**: Two products can upload to the same release, for example from two tasks with the same repository. Give them different names. Products with the same name and version replace each other's files. File names have `-` in place of spaces and other special characters. The products `a b` and `a-b` therefore share one file name.
+- **Permission**: Scope `api` and the Developer role. Protected tags also require the permission to create tags.
+
 ## Troubleshooting
 
 | Symptom | Fix |

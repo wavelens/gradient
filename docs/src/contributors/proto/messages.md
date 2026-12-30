@@ -70,7 +70,7 @@ The message definitions live in `backend/gradient-wire/src/messages` and cover e
 | `JobLimit` | Set how many jobs of this kind the worker can receive concurrently (since 75). | `kind`, `limit` |
 | `AssignJobResponse` | Accepts or declines an `AssignJob` | `job_id`, `accepted`, `reason`, `job_limit_exceeded` (since 75) |
 | `ClusterSignal` | Sends a control message to a single member (`to` set) or to all other members (`to` unset) of a started attempt | `attempt`, `to`, `payload` |
-| `JobUpdate` | Report job progress. `EvalResult` and all updates with a nonzero `update_number` can use the bulk lane in job order, at the same point as `JobCompleted`. `EvalResult` batches can have up to `worker.eval.chunkBytes` (default 512 KiB). All other updates use the control lane. A nonzero `update_number` can request a `JobUpdateAcknowledged`. | `job_id`, `assignment_id`, `update`, `update_number` (since 80) |
+| `JobUpdate` | Report job progress. `EvalResult`, `SbomEvalReport`, `StepResult::OutputFiles` and all updates with a nonzero `update_number` can use the bulk lane in job order, at the same point as `JobCompleted`. `EvalResult` batches can have up to `worker.eval.chunkBytes` (default 512 KiB). `StepResult::OutputFiles` can hold up to 4 MiB per message, or one file of up to 7 MiB. All other updates use the control lane. A nonzero `update_number` can request a `JobUpdateAcknowledged`. | `job_id`, `assignment_id`, `update`, `update_number` (since 80) |
 | `JobCompleted` (bulk) | Mark the job complete. Carry the phase timeline. Use the bulk lane after logs and uploads of this job and before logs and uploads of all other jobs. | `job_id`, `assignment_id`, `spans` |
 | `JobFailed` (bulk) | Mark a job failed and carry the metrics of the failed build. Same place in the bulk lane as `JobCompleted` | `job_id`, `assignment_id`, `error`, `kind`, `missing_paths`, `spans`, `metrics` |
 | `BuildProgress` | Reports bytes and paths for a build's prefetch, download or upload | `job_id`, `assignment_id`, `build_id`, `phase`, `bytes_done`, `bytes_total`, `paths_done`, `paths_total` |
@@ -136,6 +136,23 @@ The message definitions live in `backend/gradient-wire/src/messages` and cover e
 - `finished` fields: the shard id and the deferred sets found while listing the shard.
 - A worker without work can wait up to 20 s for the answer to `EvalShardRequest`. The answer arrives as soon as there is work.
 - See [Split Evaluations](../scheduler/clusters.md#split-evaluations) for the server side.
+
+## SBOM Steps
+
+These job steps supply the SBOM data. All of them need protocol version 80. The server can only hand out jobs that contain any of these steps to workers at version 80 or later.
+
+| Step | Job | Result | Content |
+|---|---|---|---|
+| `HashNarOutputs` | `Compute` | `StepResult::OutputHashes` | Hash of each output NAR with the given algorithms |
+| `HashOutputFiles` | `Compute` | `StepResult::OutputHashes` | Hash of each regular file of the outputs with the given algorithms |
+| `ReadOutputFiles` | `Compute` | `StepResult::OutputFiles` | Executable files, archives, linked store paths, short file hashes for each output and text of all files matching specified filename patterns. Workers read these files inside tar, zip and `ar` archives up to one level. |
+| `EvaluateDependencyDescriptions` | `Flake` | `SbomEvalReport` | License, homepage, source addresses, CPE, purl, name and store path of the source of the packages behind the given attribute paths and names |
+
+`HashNarOutputs`, `HashOutputFiles` and `ReadOutputFiles` read outputs from the worker's local store. A worker without the output can download only this output's NAR from the Gradient cache. Workers always check the NAR hash first. The worker can then unpack the NAR into a temporary folder under `<baseDir>/unpacked-build-outputs` and skip the import into the local store. Worker processes each use their own subfolder there and hold a lock on that subfolder. Workers delete only the subfolders without a lock at startup. The cache can lack some store paths in the output's set of dependencies.
+
+Read limits are 256 MiB of text per output, 4 GiB of expanded archive bytes, and 1,000,000 archive entries. `skipped` lists each matching file, archive and program that was not fully read. Every WebAssembly program and every Windows program with Go build info is in that list. Archive formats the worker can't open also belong in that list, such as 7z, rar, rpm, cpio, and disk images. `skipped` can hold at most 10,000 paths and 4 MiB. A limit hit and a lack of room in `skipped` both set `read_stopped_at_size_limit` to `true`.
+
+Invalid paths in `linked_store_paths`, `interpreter` or `src_path` stay out of the report. All other report fields remain. Messages with invalid `store_path` or `drv_path` fail as a whole.
 
 ## Evaluation Messages
 

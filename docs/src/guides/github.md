@@ -150,6 +150,19 @@ Merge queue entries count as a push to the target branch of the queue. A **Push 
 
 GitHub can merge an entry after a passed check, or drop the entry after a failed one. Gradient can cancel the evaluation of a dropped entry.
 
+### Release Files
+
+Products can attach their published SBOM files to the matching release on GitHub. The option **Attach to the release on the Git host** in the product settings can turn the upload on or off.
+
+- **Files**: One CycloneDX file and one SPDX file. Projects with a signing cache also attach `.sig` files with the signature for each file.
+- **Conditions**: The build starts from a Git tag. GitHub has a published release for this tag. Drafts get no files.
+- **Later Releases**: Releases that GitHub publishes after the SBOM also get files. GitHub needs to send an event to Gradient to make that happen.
+- **New Versions**: Files from a newer published SBOM replace files with the same name.
+- **Moved Tags**: Published SBOM files remain on the release of the tag used at publication, even when the tag later moves to another commit.
+- **Equal File Names**: Two products can upload to the same release, for example from two tasks with the same repository. Give them different names. Products with the same name and version replace each other's files. File names have `-` in place of spaces and other special characters. The products `a b` and `a-b` therefore share one file name.
+- **Permission**: GitHub App `contents: write`. Apps created with `contents: read` can't attach files. Change permissions in the App's **Permissions & events**. Each installation then needs to approve the new permissions on GitHub.
+- **Immutable Releases**: GitHub doesn't accept new files for them.
+
 ### Add New Repositories Automatically
 
 An installation can create a task for each new flake repository. A push to a new repository can start CI without setup.

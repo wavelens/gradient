@@ -317,6 +317,12 @@ SPDX-License-Identifier: AGPL-3.0-only
 | `s3.secretAccessKeyFile` | null or path not in the Nix store | `null` | `GRADIENT_S3_SECRET_ACCESS_KEY_FILE` | File containing the AWS secret access key. Set it to `null` to use instance credentials. |
 | `s3.virtualHostedStyle` | bool | `false` | `GRADIENT_S3_VIRTUAL_HOSTED_STYLE` | Whether to address a custom `s3.endpoint` virtual-hosted style (`https://<bucket>.<endpoint>/key`) instead of path style (`https://<endpoint>/<bucket>/key`). MinIO, Garage and most self-hosted services need path style. It has no effect without a custom endpoint. |
 
+## `sbom`
+
+| Option | Type | Default | Env | Description |
+|---|---|---|---|---|
+| `sbom.licenseApiAddress` | string | `"https://api.deps.dev/v3"` | `GRADIENT_SBOM_LICENSE_API_ADDRESS` | Address of the service for license and creator suggestions for Cargo and npm packages. Use a service with support for deps.dev API version 3. Options include a public server, a proxy, or a custom mirror. Leave the value empty to disable lookups. Requests for npm packages include only the SHA-512 checksum from the lockfile. Requests for crates from crates.io and npm packages without a checksum include the name and version. Requests never include scoped npm packages without a checksum, because they can be private. The client can send requests only after a click on the button on the SBOM page. |
+
 ## `scheduler`
 
 | Option | Type | Default | Env | Description |
