@@ -675,7 +675,7 @@ impl ApplyJobEvent for SchedulerJobEvents {
                 ..
             } => {
                 if let Err(e) = self.merge_and_save_reports(&job_id, report_tasks).await {
-                    error!(peer_id = %self.peer_id, %job_id, error = %e, "handle_eval_result failed");
+                    error!(peer_id = %self.peer_id, %job_id, error = %format!("{e:#}"), "handle_eval_result failed");
                 }
             }
             JobEvent::ResultRejected { job_id, reason } => {
@@ -815,29 +815,40 @@ impl SchedulerJobEvents {
         report_tasks: Vec<JoinHandle<anyhow::Result<Option<CheckedEvaluationReport>>>>,
     ) -> anyhow::Result<()> {
         let mut merged: Option<CheckedEvaluationReport> = None;
+        let mut first_check_error = None;
         for task in report_tasks {
             let checked = match task.await {
-                Ok(checked) => checked?,
+                Ok(checked) => checked,
                 Err(stopped) if stopped.is_panic() => {
                     std::panic::resume_unwind(stopped.into_panic())
                 }
-                Err(stopped) => return Err(stopped.into()),
+                Err(stopped) => Err(stopped.into()),
             };
-            let Some(checked) = checked else {
-                continue;
+            let checked = match checked {
+                Ok(Some(checked)) => checked,
+                Ok(None) => continue,
+                Err(error) => {
+                    first_check_error = Some(error);
+                    break;
+                }
             };
             match &mut merged {
                 Some(earlier) => earlier.merge_later(checked),
                 None => merged = Some(checked),
             }
         }
-        match merged {
+        let saved = match merged {
             Some(checked) => {
                 self.scheduler
                     .save_checked_report(&self.peer_id, job_id, checked)
                     .await
             }
             None => Ok(()),
+        };
+        match (saved, first_check_error) {
+            (Err(save_error), Some(error)) => Err(error.context(format!("{save_error:#}"))),
+            (saved, None) => saved,
+            (Ok(()), Some(error)) => Err(error),
         }
     }
 
@@ -1725,6 +1736,42 @@ mod tests {
             .merge_and_save_reports(&result_job, checks)
             .await;
         }
+    }
+
+    #[tokio::test]
+    async fn reports_checked_before_a_failed_check_are_saved() {
+        use crate::handler::inbound::fixture::{JOB, TestSession};
+
+        let state = gradient_test_support::state::test_state(gradient_fixtures::mock::empty_db());
+        let (session, _sent, _admitted) = TestSession::new(&state).await;
+        session.register_test_worker_with_job().await;
+        let checked = session
+            .scheduler
+            .store_derivation_files("w1", JOB, vec![], vec![], vec![])
+            .await
+            .unwrap();
+        let checks = vec![
+            state.shutdown.spawn(async { Ok(checked) }),
+            state
+                .shutdown
+                .spawn(async { Err(anyhow::anyhow!("the second check fails")) }),
+        ];
+        tokio::time::pause();
+
+        let error = SchedulerJobEvents {
+            scheduler: Arc::new(Scheduler::new(Arc::clone(&state))),
+            peer_id: "w1".into(),
+            active: ActiveJobs::default(),
+        }
+        .merge_and_save_reports(JOB, checks)
+        .await
+        .unwrap_err();
+
+        let causes: Vec<String> = error.chain().map(ToString::to_string).collect();
+        assert!(
+            causes.len() > 1 && causes.contains(&"the second check fails".to_owned()),
+            "the scheduler without a core refuses the save of the first report: {causes:?}"
+        );
     }
 
     #[tokio::test]
