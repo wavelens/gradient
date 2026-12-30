@@ -17,6 +17,7 @@ useSavedCompilerFiles() {
   ln -s "$compilerCacheFolder/target" "$target"
   export NIX_ENFORCE_PURITY=0
   remove_saved_release_outputs
+  remove_workspace_build_script_outputs
   replace_saved_executables_with_owned_copies
   setSourceFileTimes
   if [ -n "$compilerCacheIncremental" ]; then
@@ -30,6 +31,30 @@ remove_saved_release_outputs() {
     find "$profile" -maxdepth 1 ! -type d -delete
     rm -rf "$profile-tmp"
   done < <(find "$compilerCacheFolder/target" -maxdepth 3 -name .fingerprint -printf '%h\0')
+}
+
+remove_workspace_build_script_outputs() {
+  local -A isWorkspacePackage=()
+  local name folder
+  while IFS= read -r name; do
+    isWorkspacePackage[$name]=1
+  done < <(find "$NIX_BUILD_TOP" -name Cargo.lock ! -type d \
+    ! -exec sh -c 'test -e "${1%/*}/.cargo-checksum.json"' _ {} \; -exec awk -F '"' '
+      function printWorkspacePackage() {
+        if (name != "" && !downloaded) print name
+        name = ""
+        downloaded = 0
+      }
+      /^\[/ { printWorkspacePackage() }
+      /^name = / { name = $2 }
+      /^source = / { downloaded = 1 }
+      END { printWorkspacePackage() }' {} +)
+  while IFS= read -r -d '' folder; do
+    name="${folder##*/}"
+    if [ -n "${isWorkspacePackage[${name%-*}]:-}" ]; then
+      rm -rf "$folder/output" "$folder/out"
+    fi
+  done < <(find "$compilerCacheFolder/target" -path "*/build/*/output" -printf '%h\0')
 }
 
 # The linker mold changes the mode of an existing program and only the owner of a file can do that.

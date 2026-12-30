@@ -352,6 +352,41 @@ mod tests {
     }
 
     #[test]
+    fn build_scripts_of_the_project_run_again() {
+        const LOCK: &str = "version = 4\n\n[[package]]\nname = \"a\"\nversion = \"1.0.0\"\n\
+            dependencies = [\n \"a-sys\",\n]\n\n[[package]]\nname = \"a-sys\"\nversion = \"1.0.0\"\n\
+            source = \"registry\"\n\n[[package]]\nname = \"b\"\nversion = \"1.0.0\"\n";
+        const VENDORED_LOCK: &str = "[[package]]\nname = \"a-sys\"\nversion = \"1.0.0\"\n";
+        let files = with(&[
+            ("Cargo.lock", LOCK),
+            ("../vendor/a-sys/Cargo.lock", VENDORED_LOCK),
+            ("../vendor/a-sys/.cargo-checksum.json", "{}"),
+        ]);
+        let project = Project::new();
+        project.build(&files);
+        let kept = [
+            "release/build/a-sys-0123456789abcdef/output",
+            "release/build/a-sys-0123456789abcdef/out/x",
+            "release/build/a-0123456789abcdef/build-script-build",
+        ];
+        let deleted = [
+            "release/build/a-0123456789abcdef/output",
+            "release/build/a-0123456789abcdef/out/x",
+            "x86/debug/build/b-0123456789abcdef/output",
+        ];
+        for path in kept.iter().chain(&deleted) {
+            project.write(&format!("cache/target/{path}"));
+        }
+        project.build(&files);
+        for path in kept {
+            assert!(project.path("cache/target").join(path).exists(), "{path}");
+        }
+        for path in deleted {
+            assert!(!project.path("cache/target").join(path).exists(), "{path}");
+        }
+    }
+
+    #[test]
     fn programs_of_another_user_are_copied() {
         let mut project = Project::new();
         project.build(FILES);
