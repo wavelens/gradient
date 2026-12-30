@@ -7,6 +7,16 @@
 mod derivation;
 mod folders;
 
+pub use derivation::{hash_without_source_version, input_store_paths, with_post_hook};
+pub use folders::RustOutputFolder;
+
+pub const COMPILER_OUTPUT_MOUNT_PATH: &str = "/gradient-cache";
+
+pub struct IncrementalBuild {
+    pub output_folder: RustOutputFolder,
+    pub incremental: bool,
+}
+
 pub fn cargo_saved_output_script(folder: &str, incremental: bool) -> String {
     let incremental = if incremental { "1" } else { "" };
     format!(

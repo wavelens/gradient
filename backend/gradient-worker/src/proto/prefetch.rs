@@ -1234,7 +1234,11 @@ pub(crate) mod multi_nar_tests {
         DaemonError, DaemonResult, DaemonStore, FutureResultExt as _, HandshakeDaemonStore,
         ResultLog, ResultLogExt as _, TrustLevel,
     };
+    use harmonia_protocol::daemon_wire::types2::{BuildMode, BuildResult, KeyedBuildResult};
+    use harmonia_protocol::types::ClientOptions;
     use harmonia_protocol::valid_path_info::{NarHash, UnkeyedValidPathInfo, ValidPathInfo};
+    use harmonia_store_derivation::derivation::BasicDerivation;
+    use harmonia_store_derivation::derived_path::DerivedPath;
     use harmonia_store_path::{StoreDir, StorePath, StorePathSet};
     use std::pin::Pin;
     use std::sync::Arc;
@@ -1255,6 +1259,9 @@ pub(crate) mod multi_nar_tests {
         pub(crate) invalid_reference_adds: Mutex<Vec<(String, String)>>,
         served_import_count: AtomicUsize,
         max_concurrent_imports: AtomicUsize,
+        pub(crate) client_options: Mutex<Vec<ClientOptions>>,
+        pub(crate) built_derivations: Mutex<Vec<BasicDerivation>>,
+        pub(crate) build_result: Mutex<Option<BuildResult>>,
     }
 
     impl FakeDaemon {
@@ -1262,12 +1269,22 @@ pub(crate) mod multi_nar_tests {
             self.ops.lock().push(op);
         }
 
-        fn count(&self, op: &str) -> usize {
+        pub(crate) fn count(&self, op: &str) -> usize {
             self.ops.lock().iter().filter(|seen| **seen == op).count()
         }
 
         pub(crate) fn max_concurrent_imports(&self) -> usize {
             self.max_concurrent_imports.load(Ordering::Relaxed)
+        }
+
+        fn write_into_mounted_folder(&self) {
+            let options = self.client_options.lock();
+            let mount = &options.last().unwrap().other_settings["extra-sandbox-paths"];
+            let (_, folder) = std::str::from_utf8(mount).unwrap().split_once('=').unwrap();
+            let file = std::path::Path::new(folder).join("build");
+            let earlier = std::fs::read_to_string(&file).unwrap_or_default();
+            let number = self.built_derivations.lock().len();
+            std::fs::write(file, format!("{earlier}{number}")).unwrap();
         }
     }
 
@@ -1288,6 +1305,58 @@ pub(crate) mod multi_nar_tests {
 
         fn shutdown(&mut self) -> impl Future<Output = DaemonResult<()>> + Send + '_ {
             std::future::ready(Ok(()))
+        }
+
+        fn set_options<'a>(
+            &'a mut self,
+            options: &'a ClientOptions,
+        ) -> impl ResultLog<Output = DaemonResult<()>> + Send + 'a {
+            self.0.client_options.lock().push(options.clone());
+            std::future::ready(Ok(())).empty_logs()
+        }
+
+        fn add_temp_root<'a>(
+            &'a mut self,
+            _path: &'a StorePath,
+        ) -> impl ResultLog<Output = DaemonResult<()>> + Send + 'a {
+            self.0.record("add_temp_root");
+            std::future::ready(Ok(())).empty_logs()
+        }
+
+        fn build_derivation<'a>(
+            &'a mut self,
+            _drv_path: &'a StorePath,
+            drv: &'a BasicDerivation,
+            _mode: BuildMode,
+        ) -> impl ResultLog<Output = DaemonResult<BuildResult>> + Send + 'a {
+            self.0.record("build_derivation");
+            self.0.built_derivations.lock().push(drv.clone());
+            self.0.write_into_mounted_folder();
+            let result = self.0.build_result.lock().clone();
+            async move {
+                match result {
+                    Some(result) => Ok(result),
+                    None => std::future::pending().await,
+                }
+            }
+            .empty_logs()
+        }
+
+        fn build_paths_with_results<'a>(
+            &'a mut self,
+            drvs: &'a [DerivedPath],
+            _mode: BuildMode,
+        ) -> impl ResultLog<Output = DaemonResult<Vec<KeyedBuildResult>>> + Send + 'a {
+            self.0.record("build_paths_with_results");
+            let result = self.0.build_result.lock().clone().unwrap();
+            let results = drvs
+                .iter()
+                .map(|path| KeyedBuildResult {
+                    path: path.clone(),
+                    result: result.clone(),
+                })
+                .collect();
+            std::future::ready(Ok(results)).empty_logs()
         }
 
         fn is_valid_path<'a>(

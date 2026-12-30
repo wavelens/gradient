@@ -14,7 +14,7 @@ use tokio::process::Command;
 use tokio::sync::RwLock;
 use tracing::warn;
 
-/// The Nix daemon can only mount a folder below parents that every user may enter.
+/// The Nix daemon can mount a folder only when every user can enter the parent folder.
 const PARENT_MODE: u32 = 0o711;
 const MOUNTED_MODE: u32 = 0o777;
 

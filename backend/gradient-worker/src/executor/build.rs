@@ -12,8 +12,9 @@ use gradient_util::hydra::parse_hydra_product_line;
 use gradient_util::store_path::{nix_store_path, strip_store_prefix};
 use gradient_wire::messages::{BuildOutput, BuildProduct, BuildSpec, BuildSpecKind};
 use gradient_wire::types::BuildMetrics;
+use harmonia_protocol::daemon::{DaemonError, DaemonResult, ResultLog};
 use harmonia_protocol::daemon_wire::types2::{
-    BuildMode, BuildResult, BuildResultInner, KeyedBuildResult,
+    BuildMode, BuildResult, BuildResultInner, KeyedBuildResult, SuccessStatus,
 };
 use harmonia_protocol::log::{ActivityType, Field, LogMessage, ResultType, Verbosity};
 use harmonia_protocol::types::ClientOptions;
@@ -27,6 +28,10 @@ use std::pin::{Pin, pin};
 use std::sync::Arc;
 use tracing::{debug, info, warn};
 
+use crate::compiler_cache::{
+    COMPILER_OUTPUT_MOUNT_PATH, IncrementalBuild, cargo_saved_output_script,
+    hash_without_source_version, input_store_paths, with_post_hook,
+};
 use crate::executor::watchdog::{Watchdog, Watched};
 use crate::nix::store::LocalNixStore;
 use crate::proto::job::JobUpdater;
@@ -123,35 +128,19 @@ impl ParsedDerivation {
 
         // The connection is marked broken on abort or timeout. The nix-daemon is killing the
         // in-flight build only once its socket closes.
-        let silent = max_silent_secs.map(std::time::Duration::from_secs);
-        enum Drained {
-            Completed(Vec<KeyedBuildResult>),
-            Aborted,
-            Timeout(anyhow::Error),
-        }
         let request = &self.request;
-        let updater_ref = &mut *updater;
-        let abort_ref = &mut *abort;
-        let drained = guard
+        let end = guard
             .execute(|client| async move {
                 let logs = client.build_paths_with_results(request, BuildMode::Normal);
-                let mut logs = pin!(logs);
-                match drain_build_logs_with_timeout(
-                    logs.as_mut(),
-                    updater_ref,
-                    silent,
-                    abort_ref,
+                forward_build_logs_until_done(
+                    logs,
+                    updater,
+                    drv_path,
+                    max_silent_secs,
+                    abort,
                     log_limits,
                 )
                 .await
-                {
-                    Ok(DrainOutcome::Completed(stats)) => {
-                        log_stream_summary(&stats, drv_path);
-                        Ok(Drained::Completed(logs.await?))
-                    }
-                    Ok(DrainOutcome::Aborted) => Ok(Drained::Aborted),
-                    Err(e) => Ok(Drained::Timeout(e)),
-                }
             })
             .await
             .map_err(|e| {
@@ -161,18 +150,91 @@ impl ParsedDerivation {
                     e
                 ))
             })?;
-
-        match drained {
-            Drained::Completed(results) => single_result(results, drv_path),
-            Drained::Aborted => {
-                guard.mark_broken();
-                Err(BuildError::aborted(drv_path))
-            }
-            Drained::Timeout(e) => {
-                guard.mark_broken();
-                Err(BuildError::timeout(e))
-            }
+        if !matches!(end, BuildEnd::Completed(_)) {
+            guard.mark_broken();
         }
+        single_result(end.build_end_to_result(drv_path)?, drv_path)
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "arg-heavy; refactor tracked in #503"
+    )]
+    pub(super) async fn realize_with_saved_output(
+        &self,
+        build: &IncrementalBuild,
+        store: &LocalNixStore,
+        updater: &mut JobUpdater,
+        drv_path: &str,
+        max_silent_secs: Option<u64>,
+        abort: &mut super::AbortSignal,
+        log_limits: crate::executor::log_limit::LogRateLimits,
+        build_cores: Option<NonZeroU32>,
+    ) -> Result<Option<BuildResult>, BuildError> {
+        let drv_store_path = StorePath::from_base_path(strip_store_prefix(drv_path))
+            .map_err(BuildError::transient)?;
+        let drv_name = drv_store_path.name().to_string();
+        let name = drv_name.strip_suffix(".drv").unwrap_or(&drv_name);
+        let inputs = input_store_paths(&self.drv, |path| {
+            parse_drv(&std::fs::read(path).with_context(|| format!("read .drv file: {path}"))?)
+        })
+        .map_err(BuildError::transient)?;
+        let Some(inputs) = inputs else {
+            return Ok(None);
+        };
+        let script = cargo_saved_output_script(COMPILER_OUTPUT_MOUNT_PATH, build.incremental);
+        let package = hash_without_source_version(&self.drv, name, &inputs, &script);
+        let Some(drv) =
+            with_post_hook(&self.drv, name, inputs, &script).map_err(BuildError::transient)?
+        else {
+            return Ok(None);
+        };
+        let copy = build
+            .output_folder
+            .copy_latest_saved_output(&package)
+            .await
+            .map_err(BuildError::transient)?;
+
+        let mut options = build_local_nix_daemon_client_options(build_cores);
+        options.other_settings.insert(
+            "extra-sandbox-paths".into(),
+            format!(
+                "{COMPILER_OUTPUT_MOUNT_PATH}={}",
+                copy.mounted_folder().display()
+            )
+            .into(),
+        );
+        let end = async {
+            let mut client = store.open_unshared_connection().await?;
+            client.set_options(&options).await?;
+            for input in &drv.inputs {
+                client.add_temp_root(input).await?;
+            }
+            forward_build_logs_until_done(
+                client.build_derivation(&drv_store_path, &drv, BuildMode::Normal),
+                updater,
+                drv_path,
+                max_silent_secs,
+                abort,
+                log_limits,
+            )
+            .await
+        }
+        .await
+        .map_err(|e: DaemonError| {
+            BuildError::transient(anyhow::anyhow!(
+                "build_derivation failed for {drv_path}: {e}"
+            ))
+        })?;
+
+        let result = end.build_end_to_result(drv_path)?;
+        if let BuildResultInner::Success(success) = &result.inner
+            && success.status == SuccessStatus::Built
+            && let Err(error) = copy.save().await
+        {
+            warn!(drv = %drv_path, error = %format!("{error:#}"), "failed to save the compiler files of the build");
+        }
+        Ok(Some(result))
     }
 
     pub(super) async fn outputs(
@@ -353,6 +415,10 @@ pub struct LocalBuildResult {
     pub substituted: bool,
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "arg-heavy; refactor tracked in #503"
+)]
 pub async fn build_derivation(
     store: &LocalNixStore,
     task: &BuildSpec,
@@ -361,6 +427,7 @@ pub async fn build_derivation(
     log_limits: crate::executor::log_limit::LogRateLimits,
     log_fetch_from_store: bool,
     host: BuildHost,
+    incremental_build: Option<&IncrementalBuild>,
 ) -> Result<LocalBuildResult, BuildError> {
     let parsed = ParsedDerivation::load(&task.drv_path)
         .await
@@ -372,15 +439,35 @@ pub async fn build_derivation(
         crate::metrics::host_static().cpu_count,
     );
     let running = RUNNING_BUILDS.start(&updater.job_id, &task.drv_path);
-    let realize = parsed.realize(
-        store,
-        updater,
-        &task.drv_path,
-        task.max_silent_secs,
-        abort,
-        log_limits,
-        NonZeroU32::new(cores),
-    );
+    let realize = async {
+        if let Some(build) = incremental_build
+            && let Some(result) = parsed
+                .realize_with_saved_output(
+                    build,
+                    store,
+                    updater,
+                    &task.drv_path,
+                    task.max_silent_secs,
+                    abort,
+                    log_limits,
+                    NonZeroU32::new(cores),
+                )
+                .await?
+        {
+            return Ok(result);
+        }
+        parsed
+            .realize(
+                store,
+                updater,
+                &task.drv_path,
+                task.max_silent_secs,
+                abort,
+                log_limits,
+                NonZeroU32::new(cores),
+            )
+            .await
+    };
 
     let started = std::time::Instant::now();
     let realized = match task.timeout_secs.map(std::time::Duration::from_secs) {
@@ -479,6 +566,42 @@ struct LogStreamStats {
     total_msgs: u64,
     forwarded_lines: u64,
     forwarded_bytes: u64,
+}
+
+enum BuildEnd<T> {
+    Completed(T),
+    Aborted,
+    Timeout(anyhow::Error),
+}
+
+impl<T> BuildEnd<T> {
+    fn build_end_to_result(self, drv_path: &str) -> Result<T, BuildError> {
+        match self {
+            Self::Completed(value) => Ok(value),
+            Self::Aborted => Err(BuildError::aborted(drv_path)),
+            Self::Timeout(e) => Err(BuildError::timeout(e)),
+        }
+    }
+}
+
+async fn forward_build_logs_until_done<T>(
+    logs: impl ResultLog<Output = DaemonResult<T>>,
+    updater: &mut JobUpdater,
+    drv_path: &str,
+    max_silent_secs: Option<u64>,
+    abort: &mut super::AbortSignal,
+    log_limits: crate::executor::log_limit::LogRateLimits,
+) -> DaemonResult<BuildEnd<T>> {
+    let silent = max_silent_secs.map(std::time::Duration::from_secs);
+    let mut logs = pin!(logs);
+    match drain_build_logs_with_timeout(logs.as_mut(), updater, silent, abort, log_limits).await {
+        Ok(DrainOutcome::Completed(stats)) => {
+            log_stream_summary(&stats, drv_path);
+            Ok(BuildEnd::Completed(logs.await?))
+        }
+        Ok(DrainOutcome::Aborted) => Ok(BuildEnd::Aborted),
+        Err(e) => Ok(BuildEnd::Timeout(e)),
+    }
 }
 
 enum DrainOutcome {
@@ -946,5 +1069,273 @@ mod tests {
         let products = load_products(output.to_str().unwrap()).await;
 
         assert!(products.is_empty(), "{products:?}");
+    }
+
+    mod saved_output {
+        use super::*;
+        use crate::compiler_cache::RustOutputFolder;
+        use crate::executor::AbortSignal;
+        use crate::executor::log_limit::LogRateLimits;
+        use crate::proto::prefetch::multi_nar_tests::{
+            PrefetchTestFixture, start_fake_daemon_and_updater, store_path,
+        };
+        use gradient_derivation::DerivationOutput;
+        use gradient_wire::JOB_LIMITS_SINCE;
+        use harmonia_protocol::daemon_wire::types2::{
+            BuildResultFailure, BuildResultSuccess, FailureStatus,
+        };
+        use harmonia_store_derivation::derivation::DerivationOutput as DaemonOutput;
+        use std::collections::HashMap;
+        use std::path::PathBuf;
+
+        struct SavedOutputTest {
+            dir: tempfile::TempDir,
+            daemon: PrefetchTestFixture,
+            build: IncrementalBuild,
+            parsed: ParsedDerivation,
+            drv_path: String,
+        }
+
+        fn result(inner: BuildResultInner) -> BuildResult {
+            BuildResult {
+                inner,
+                times_built: 1,
+                start_time: 0,
+                stop_time: 0,
+                cpu_user: None,
+                cpu_system: None,
+                memory_peak: None,
+                oom_kills: None,
+                io_read_bytes: None,
+                io_write_bytes: None,
+            }
+        }
+
+        fn success(status: SuccessStatus) -> BuildResult {
+            result(BuildResultInner::Success(BuildResultSuccess {
+                status,
+                built_outputs: BTreeMap::new(),
+            }))
+        }
+
+        fn failure() -> BuildResult {
+            result(BuildResultInner::Failure(BuildResultFailure {
+                status: FailureStatus::PermanentFailure,
+                error_msg: b"builder failed".to_vec(),
+                is_non_deterministic: false,
+            }))
+        }
+
+        impl SavedOutputTest {
+            async fn new() -> Self {
+                let dir = tempfile::tempdir().unwrap();
+                let source = store_path('b', "source");
+                let drv = gradient_derivation::Derivation {
+                    outputs: vec![DerivationOutput {
+                        name: "out".to_owned(),
+                        path: store_path('a', "hello-1.0"),
+                        hash_algo: String::new(),
+                        hash: String::new(),
+                    }],
+                    input_derivations: vec![],
+                    input_sources: vec![source],
+                    system: "x86_64-linux".to_owned(),
+                    builder: "/bin/sh".to_owned(),
+                    args: vec![],
+                    environment: HashMap::from([("stdenv".to_owned(), store_path('c', "stdenv"))]),
+                };
+                let drv_path = store_path('d', "hello-1.0.drv");
+                let drv_store_path =
+                    StorePath::from_base_path(strip_store_prefix(&drv_path)).unwrap();
+                Self {
+                    daemon: start_fake_daemon_and_updater(JOB_LIMITS_SINCE, vec![]).await,
+                    build: IncrementalBuild {
+                        output_folder: RustOutputFolder::open(dir.path().join("cache")).unwrap(),
+                        incremental: true,
+                    },
+                    dir,
+                    parsed: ParsedDerivation {
+                        drv,
+                        request: [DerivedPath::Built {
+                            drv_path: Arc::new(SingleDerivedPath::Opaque(drv_store_path)),
+                            outputs: OutputSpec::All,
+                        }],
+                    },
+                    drv_path,
+                }
+            }
+
+            async fn build(
+                &mut self,
+                result: Option<BuildResult>,
+                abort: &mut AbortSignal,
+            ) -> Result<Option<BuildResult>, BuildError> {
+                *self.daemon.daemon.build_result.lock() = result;
+                self.parsed
+                    .realize_with_saved_output(
+                        &self.build,
+                        &self.daemon.store,
+                        &mut self.daemon.updater,
+                        &self.drv_path,
+                        None,
+                        abort,
+                        LogRateLimits {
+                            burst_bytes_per_min: u64::MAX,
+                            sustained_bytes_per_hour: u64::MAX,
+                        },
+                        None,
+                    )
+                    .await
+            }
+
+            async fn finish(&mut self, result: BuildResult) -> Option<BuildResult> {
+                self.build(Some(result), &mut AbortSignal::never())
+                    .await
+                    .unwrap()
+            }
+
+            fn saved_builds(&self) -> Vec<String> {
+                let saved = self.dir.path().join("cache/saved");
+                let mut builds = Vec::new();
+                for package in std::fs::read_dir(saved).unwrap() {
+                    for version in std::fs::read_dir(package.unwrap().path()).unwrap() {
+                        let file = version.unwrap().path().join("files/build");
+                        builds.push(std::fs::read_to_string(file).unwrap());
+                    }
+                }
+                builds
+            }
+
+            fn building(&self) -> usize {
+                std::fs::read_dir(self.dir.path().join("cache/building"))
+                    .unwrap()
+                    .count()
+            }
+
+            fn mounts(&self) -> Vec<Option<PathBuf>> {
+                self.daemon
+                    .daemon
+                    .client_options
+                    .lock()
+                    .iter()
+                    .map(|options| {
+                        let mount = options.other_settings.get("extra-sandbox-paths")?;
+                        let mount = std::str::from_utf8(mount).unwrap();
+                        Some(mount.strip_prefix("/gradient-cache=").unwrap().into())
+                    })
+                    .collect()
+            }
+        }
+
+        #[tokio::test]
+        async fn build_mounts_copy_and_sends_script() {
+            let mut test = SavedOutputTest::new().await;
+            assert!(test.finish(success(SuccessStatus::Built)).await.is_some());
+
+            let mounts = test.mounts();
+            let [Some(mount)] = mounts.as_slice() else {
+                panic!("one connection with a mounted folder: {mounts:?}");
+            };
+            assert!(mount.starts_with(test.dir.path().join("cache/building")));
+
+            let built = test.daemon.daemon.built_derivations.lock();
+            let [drv] = built.as_slice() else {
+                panic!("one derivation: {built:?}");
+            };
+            let script = std::str::from_utf8(&drv.env["postHook".as_bytes()]).unwrap();
+            assert!(script.contains("compilerCacheFolder=/gradient-cache\n"));
+            assert!(script.contains("compilerCacheIncremental=1\n"));
+            assert_eq!(
+                drv.outputs[&"out".parse().unwrap()],
+                DaemonOutput::InputAddressed(
+                    StorePath::from_base_path(strip_store_prefix(&store_path('a', "hello-1.0")))
+                        .unwrap()
+                )
+            );
+            assert_eq!(test.daemon.daemon.count("add_temp_root"), 1);
+        }
+
+        #[tokio::test]
+        async fn built_result_is_saved() {
+            let mut test = SavedOutputTest::new().await;
+            test.finish(success(SuccessStatus::Built)).await;
+            assert_eq!(test.saved_builds(), ["1"]);
+            test.finish(success(SuccessStatus::Built)).await;
+            assert_eq!(test.saved_builds(), ["12"]);
+            assert_eq!(test.building(), 0);
+        }
+
+        #[tokio::test]
+        async fn already_valid_result_saves_nothing() {
+            let mut test = SavedOutputTest::new().await;
+            test.finish(success(SuccessStatus::Built)).await;
+            test.finish(success(SuccessStatus::AlreadyValid)).await;
+            assert_eq!(test.saved_builds(), ["1"]);
+            assert_eq!(test.building(), 0);
+        }
+
+        #[tokio::test]
+        async fn failed_build_saves_nothing() {
+            let mut test = SavedOutputTest::new().await;
+            test.finish(success(SuccessStatus::Built)).await;
+            assert_eq!(test.finish(failure()).await, Some(failure()));
+            assert_eq!(test.saved_builds(), ["1"]);
+            assert_eq!(test.building(), 0);
+        }
+
+        #[tokio::test]
+        async fn aborted_build_saves_nothing() {
+            let mut test = SavedOutputTest::new().await;
+            let (sender, mut abort) = AbortSignal::channel();
+            let daemon = Arc::clone(&test.daemon.daemon);
+            let abort_running_build = async {
+                while daemon.built_derivations.lock().is_empty() {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+                sender.send(true).unwrap();
+            };
+            let (result, ()) = tokio::join!(test.build(None, &mut abort), abort_running_build);
+            let error = result.unwrap_err();
+            assert_eq!(error.kind, BuildError::aborted("").kind);
+            assert!(test.saved_builds().is_empty());
+            assert_eq!(test.building(), 0);
+        }
+
+        #[tokio::test]
+        async fn shared_connections_never_get_the_mount() {
+            let mut test = SavedOutputTest::new().await;
+            test.finish(success(SuccessStatus::Built)).await;
+            test.parsed
+                .realize(
+                    &test.daemon.store,
+                    &mut test.daemon.updater,
+                    &test.drv_path,
+                    None,
+                    &mut AbortSignal::never(),
+                    LogRateLimits {
+                        burst_bytes_per_min: u64::MAX,
+                        sustained_bytes_per_hour: u64::MAX,
+                    },
+                    None,
+                )
+                .await
+                .unwrap();
+            let mounts = test.mounts();
+            assert!(mounts[0].is_some());
+            assert!(mounts.len() > 1);
+            assert!(mounts[1..].iter().all(Option::is_none), "{mounts:?}");
+            assert_eq!(test.daemon.daemon.count("build_derivation"), 1);
+            assert_eq!(test.daemon.daemon.count("build_paths_with_results"), 1);
+        }
+
+        #[tokio::test]
+        async fn unsupported_derivation_is_not_built() {
+            let mut test = SavedOutputTest::new().await;
+            test.parsed.drv.outputs[0].hash_algo = "sha256".to_owned();
+            test.parsed.drv.outputs[0].hash = "2cf24dba".to_owned();
+            assert_eq!(test.finish(success(SuccessStatus::Built)).await, None);
+            assert_eq!(test.daemon.daemon.count("build_derivation"), 0);
+            assert_eq!(test.building(), 0);
+        }
     }
 }
