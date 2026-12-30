@@ -49,6 +49,7 @@ fn build_local_nix_daemon_client_options(build_cores: Option<NonZeroU32>) -> Cli
     opts.use_substitutes = false;
     opts.build_cores = build_cores.map_or(0, NonZeroU32::get);
     opts.other_settings.insert("builders".into(), "".into());
+    opts.other_settings.insert("build-hook".into(), "".into());
     opts
 }
 
@@ -668,12 +669,15 @@ mod tests {
     }
 
     #[test]
-    fn daemon_options_for_build_set_builders_to_empty_string() {
+    fn daemon_build_options_clear_builders_and_build_hook() {
         let opts = build_local_nix_daemon_client_options(NonZeroU32::new(4));
-        assert_eq!(
-            opts.other_settings.get("builders"),
-            Some(&harmonia_protocol::types::DaemonString::new())
-        );
+        for setting in ["builders", "build-hook"] {
+            assert_eq!(
+                opts.other_settings.get(setting),
+                Some(&harmonia_protocol::types::DaemonString::new()),
+                "{setting}"
+            );
+        }
         assert_eq!(opts.build_cores, 4);
         assert!(!opts.use_substitutes);
     }
