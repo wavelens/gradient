@@ -87,6 +87,9 @@ pub enum Commands {
         /// Learn from past builds when pull requests can skip these attributes. Comma-separated wildcard patterns. Default: none
         #[arg(long, value_delimiter = ',', value_name = "PATTERNS")]
         auto_learn_wildcards: Option<Vec<String>>,
+        /// Start the Rust build for this task from the compiler files of previous builds. Values: true or false. A failed build reruns without these files. Default: false
+        #[arg(long)]
+        enable_compile_cache: Option<bool>,
         /// Task kind: `build` for build only. `channel` for publishing commits of `--channel-branch` as a Nix channel. Default: build
         #[arg(long, value_enum)]
         kind: Option<TaskKindChoice>,
@@ -142,6 +145,9 @@ pub enum Commands {
         /// Learn from past builds when pull requests can skip these attributes. Comma-separated wildcard patterns replace the current list. Use an empty value to clear the list.
         #[arg(long, value_delimiter = ',', value_name = "PATTERNS")]
         auto_learn_wildcards: Option<Vec<String>>,
+        /// Start the Rust build for this task from the compiler files of previous builds. Values: true or false. A failed build reruns without these files.
+        #[arg(long)]
+        enable_compile_cache: Option<bool>,
     },
     /// Delete the selected task
     #[command(add = McpToolMayRunCommand)]
@@ -755,6 +761,7 @@ pub async fn handle(cmd: Commands, out: Output) {
             report_status,
             sign_outputs,
             auto_learn_wildcards,
+            enable_compile_cache,
             kind,
             channel_branch,
             task_create_trigger_flags,
@@ -820,6 +827,7 @@ pub async fn handle(cmd: Commands, out: Output) {
                         restrict_evaluation_fetches: None,
                         extra_allowed_uri_prefixes: None,
                         auto_learn_wildcards: auto_learn_wildcards.map(non_empty_patterns),
+                        enable_compile_cache,
                         triggers,
                         git_host_connection,
                         report_status,
@@ -883,6 +891,7 @@ pub async fn handle(cmd: Commands, out: Output) {
             channel_branch,
             sign_outputs,
             auto_learn_wildcards,
+            enable_compile_cache,
         } => {
             let (project, task) = selected_task(out);
 
@@ -909,7 +918,8 @@ pub async fn handle(cmd: Commands, out: Output) {
                 kind.is_some()
                     || channel_branch.is_some()
                     || sign_outputs.is_some()
-                    || auto_learn_wildcards.is_some(),
+                    || auto_learn_wildcards.is_some()
+                    || enable_compile_cache.is_some(),
                 out,
             );
 
@@ -930,6 +940,7 @@ pub async fn handle(cmd: Commands, out: Output) {
                         channel_branch,
                         sign_outputs,
                         auto_learn_wildcards: auto_learn_wildcards.map(non_empty_patterns),
+                        enable_compile_cache,
                         ..Default::default()
                     },
                 )

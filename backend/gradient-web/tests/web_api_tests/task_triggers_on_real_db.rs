@@ -388,6 +388,44 @@ fn test_project_github_app_installation_git_host_connection_for_webhook_events()
     }
 }
 
+#[tokio::test]
+async fn the_compile_cache_switch_is_stored_on_create_and_change() {
+    let s = seeded(BASE_ROLE_ADMIN_ID).await;
+    let mut body = new_task(None);
+    body["enable_compile_cache"] = json!(true);
+    let created = s
+        .server
+        .put("/api/v1/tasks/test-project")
+        .add_header("authorization", &s.auth)
+        .json(&body)
+        .await;
+    created.assert_status_ok();
+    let url = format!(
+        "/api/v1/tasks/test-project/{}",
+        body["name"].as_str().unwrap()
+    );
+    let shown = async || {
+        let task = s
+            .server
+            .get(&url)
+            .add_header("authorization", &s.auth)
+            .await;
+        task.json::<Value>()["message"]["enable_compile_cache"].clone()
+    };
+    assert_eq!(shown().await, json!(true));
+
+    for enabled in [false, true] {
+        s.server
+            .patch(&url)
+            .add_header("authorization", &s.auth)
+            .json(&json!({ "enable_compile_cache": enabled }))
+            .await
+            .assert_status_ok();
+        assert_eq!(shown().await, json!(enabled));
+    }
+    s.db.finish().await;
+}
+
 async fn create_task_and_read_triggers(
     s: &Seeded,
     connection: git_host_connection::Model,
@@ -533,6 +571,7 @@ async fn duplicating_a_task_copies_settings_triggers_and_actions_onto_the_new_br
     let source = task::Model {
         exec_enabled: true,
         wait_for_workers: true,
+        enable_compile_cache: true,
         managed: true,
         skip_path_rules: task::SkipPathRules(vec![task::ConfiguredPathRule {
             attributes: vec![],
@@ -623,7 +662,7 @@ async fn duplicating_a_task_copies_settings_triggers_and_actions_onto_the_new_br
     let copy_id: TaskId = created["id"].as_str().unwrap().parse().unwrap();
     let copy = s.db.find::<task::Entity>(copy_id).await.unwrap();
     assert_eq!(copy.name, "test-task-release");
-    assert!(copy.exec_enabled && copy.wait_for_workers);
+    assert!(copy.exec_enabled && copy.wait_for_workers && copy.enable_compile_cache);
     assert_eq!(copy.repository, source.repository);
     assert_eq!(copy.skip_path_rules.0[0].path, "nixos/modules");
 

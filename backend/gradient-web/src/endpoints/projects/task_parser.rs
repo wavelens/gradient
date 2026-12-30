@@ -44,6 +44,8 @@ struct TaskConfig {
     #[serde(default)]
     auto_learn_wildcards: Vec<String>,
     #[serde(default)]
+    enable_compile_cache: bool,
+    #[serde(default)]
     skip_path_rules: SkipPathRules,
 }
 
@@ -57,6 +59,7 @@ pub(crate) struct CheckedTaskDefinition {
     pub concurrency: ConcurrencyPolicy,
     pub only_evaluate: bool,
     pub auto_learn_wildcards: Vec<String>,
+    pub enable_compile_cache: bool,
     pub skip_path_rules: SkipPathRules,
 }
 
@@ -193,6 +196,7 @@ fn check_task_table(
         concurrency: table.concurrency,
         only_evaluate: table.only_evaluate,
         auto_learn_wildcards,
+        enable_compile_cache: table.enable_compile_cache,
         skip_path_rules,
     })
 }
@@ -257,6 +261,7 @@ mod tests {
             wildcard = ["packages.x86_64-linux.*", "checks.x86_64-linux.*"]
             concurrency = "hard_abort"
             auto_learn_wildcards = ["checks.x86_64-linux.vm-*"]
+            enable_compile_cache = true
             [[tasks.main.skip_path_rules]]
             attributes = ["checks.*.vm-web"]
             path = "docs/"
@@ -286,6 +291,8 @@ mod tests {
         assert_eq!(tasks[0].concurrency, ConcurrencyPolicy::HardAbort);
         assert_eq!(tasks[0].auto_learn_wildcards, ["checks.x86_64-linux.vm-*"]);
         assert!(tasks[1].auto_learn_wildcards.is_empty());
+        assert!(tasks[0].enable_compile_cache);
+        assert!(!tasks[1].enable_compile_cache);
         assert_eq!(
             tasks[0].skip_path_rules.0,
             [ConfiguredPathRule {

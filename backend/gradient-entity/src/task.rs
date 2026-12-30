@@ -45,6 +45,7 @@ pub struct Model {
     pub restrict_evaluation_fetches: bool,
     pub extra_allowed_uri_prefixes: Vec<String>,
     pub auto_learn_wildcards: Vec<String>,
+    pub enable_compile_cache: bool,
     #[sea_orm(column_type = "JsonBinary")]
     pub skip_path_rules: SkipPathRules,
     pub last_fetch_at: Option<NaiveDateTime>,

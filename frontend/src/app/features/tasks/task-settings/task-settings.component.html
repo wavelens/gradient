@@ -109,6 +109,16 @@
       />
     </gr-form-field>
 
+    <gr-form-field hint="Rust builds start from compiler files of the previous build. Small changes compile much faster. A build that failed this way can run again without these files. Build output can differ slightly from a regular build.">
+      <gr-checkbox
+        inputId="task-enable-compile-cache"
+        [(ngModel)]="formData.enable_compile_cache"
+        [binary]="true"
+        [appManagedDisable]="fileSettingsAccess()"
+        [label]="fileSettingsAccess().definedInRepo ? 'Enable Compile Cache (set in gradient.toml)' : 'Enable Compile Cache'"
+      />
+    </gr-form-field>
+
     <gr-form-field>
       <gr-checkbox
         inputId="task-only-evaluate"

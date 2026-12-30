@@ -490,6 +490,7 @@ fn fill_task_row(
         concurrency: definition.concurrency,
         only_evaluate: definition.only_evaluate,
         auto_learn_wildcards: definition.auto_learn_wildcards,
+        enable_compile_cache: definition.enable_compile_cache,
         skip_path_rules: definition.skip_path_rules,
         git_host_connection: repository.git_host_connection,
         report_status,

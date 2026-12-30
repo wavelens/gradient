@@ -762,6 +762,14 @@
         '';
       };
 
+      enable_compile_cache = mkOption {
+        type = types.bool;
+        default = false;
+        description = ''
+          Whether Rust builds of this task can start from compiler files of a previous build. Small changes don't trigger a full rebuild. Builds that fail this way rerun without these files. Only Rust builds on Linux workers with a compile cache folder use this option. The output can differ from a build without these files.
+        '';
+      };
+
       skip_path_rules = mkOption {
         type = types.listOf (types.submodule {
           options = {

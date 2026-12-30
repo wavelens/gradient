@@ -28479,6 +28479,10 @@ components:
           - 'null'
           items:
             type: string
+        enable_compile_cache:
+          type:
+          - boolean
+          - 'null'
         triggers:
           type:
           - array
@@ -30231,6 +30235,10 @@ components:
           - 'null'
           items:
             type: string
+        enable_compile_cache:
+          type:
+          - boolean
+          - 'null'
         skip_path_rules:
           type:
           - array
@@ -34144,6 +34152,7 @@ components:
       - restrict_evaluation_fetches
       - extra_allowed_uri_prefixes
       - auto_learn_wildcards
+      - enable_compile_cache
       - skip_path_rules
       - branches
       - can_edit
@@ -34222,6 +34231,8 @@ components:
           type: array
           items:
             type: string
+        enable_compile_cache:
+          type: boolean
         skip_path_rules:
           type: array
           items:

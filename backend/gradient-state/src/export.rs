@@ -782,6 +782,7 @@ fn export_task(
         restrict_evaluation_fetches: task.restrict_evaluation_fetches,
         extra_allowed_uri_prefixes: task.extra_allowed_uri_prefixes.clone(),
         auto_learn_wildcards: task.auto_learn_wildcards.clone(),
+        enable_compile_cache: task.enable_compile_cache,
         skip_path_rules: task.skip_path_rules.clone(),
         flake_input_overrides: HashMap::new(),
         actions: Vec::new(),
@@ -1374,6 +1375,7 @@ mod tests {
         let task = gradient_entity::task::Model {
             name: "web".into(),
             exec_enabled: true,
+            enable_compile_cache: true,
             ..Default::default()
         };
 
@@ -1381,6 +1383,7 @@ mod tests {
         let reread: StateTask =
             serde_json::from_value(serde_json::to_value(&exported).unwrap()).unwrap();
         assert!(reread.exec_enabled);
+        assert!(reread.enable_compile_cache);
     }
 
     #[test]

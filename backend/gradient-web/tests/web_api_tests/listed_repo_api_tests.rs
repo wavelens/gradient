@@ -366,7 +366,7 @@ async fn a_sync_updates_deactivates_and_reactivates_tasks_and_keeps_settings_mad
         .await;
 
     let commit = s.commit_gradient_toml(
-        "[tasks.main]\nwildcard = [\"checks.x86_64-linux.*\"]\nauto_learn_wildcards = [\"checks.**\"]\n\
+        "[tasks.main]\nwildcard = [\"checks.x86_64-linux.*\"]\nauto_learn_wildcards = [\"checks.**\"]\nenable_compile_cache = true\n\
          [[tasks.main.skip_path_rules]]\nattributes = [\"checks.**\"]\npath = \"docs\"\nrule = \"ignore_path_changes\"\n",
     );
     let shorter = s.start_manual_sync().await;
@@ -389,6 +389,8 @@ async fn a_sync_updates_deactivates_and_reactivates_tasks_and_keeps_settings_mad
     assert_eq!(main.wildcard, "checks.x86_64-linux.*");
     assert!(original.auto_learn_wildcards.is_empty());
     assert_eq!(main.auto_learn_wildcards, ["checks.**"]);
+    assert!(!original.enable_compile_cache);
+    assert!(main.enable_compile_cache);
     assert_eq!(main.skip_path_rules.0[0].path, "docs");
     assert!(main.exec_enabled);
     assert_eq!(main.keep_evaluations, 7);
@@ -899,6 +901,11 @@ async fn settings_from_the_file_are_locked_and_other_settings_stay_editable() {
             Method::PATCH,
             String::new(),
             json!({ "skip_path_rules": [{ "attributes": ["checks.**"], "path": "docs", "rule": "ignore_path_changes" }] }),
+        ),
+        (
+            Method::PATCH,
+            String::new(),
+            json!({ "enable_compile_cache": true }),
         ),
         (
             Method::PATCH,

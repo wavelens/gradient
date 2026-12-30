@@ -147,6 +147,8 @@ pub struct StateTask {
     #[serde(default)]
     pub auto_learn_wildcards: Vec<String>,
     #[serde(default)]
+    pub enable_compile_cache: bool,
+    #[serde(default)]
     pub skip_path_rules: SkipPathRules,
     #[serde(default)]
     pub flake_input_overrides: HashMap<String, StateFlakeInputOverride>,

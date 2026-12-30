@@ -156,6 +156,7 @@ impl<'a> StateApplicator<'a> {
                 proj.extra_allowed_uri_prefixes =
                     Set(state_task.extra_allowed_uri_prefixes.clone());
                 proj.auto_learn_wildcards = Set(state_task.auto_learn_wildcards.clone());
+                proj.enable_compile_cache = Set(state_task.enable_compile_cache);
                 proj.skip_path_rules = Set(skip_path_rules);
                 proj.git_host_connection = Set(connection_id);
                 proj.report_status = Set(state_task.report_status);
@@ -193,6 +194,7 @@ impl<'a> StateApplicator<'a> {
                     restrict_evaluation_fetches: state_task.restrict_evaluation_fetches,
                     extra_allowed_uri_prefixes: state_task.extra_allowed_uri_prefixes.clone(),
                     auto_learn_wildcards: state_task.auto_learn_wildcards.clone(),
+                    enable_compile_cache: state_task.enable_compile_cache,
                     skip_path_rules,
                     git_host_connection: connection_id,
                     report_status: state_task.report_status,

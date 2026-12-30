@@ -91,6 +91,7 @@ All fields are optional. An unknown field is an error.
 | `concurrency` | string | `"auto"` | Handling of a new evaluation while another one is in progress, see [Concurrency](../concepts/projects-and-tasks.md#concurrency) |
 | `only_evaluate` | bool | `false` | Evaluation without builds |
 | `auto_learn_wildcards` | list of strings | `[]` | Wildcard patterns of attributes with skip rules learned from past builds, see [Skipped Attributes](../concepts/evaluations-and-builds.md#skipped-attributes) |
+| `enable_compile_cache` | bool | `false` | Option to start a Rust build from compiler files of a previous build. Failed builds run again without these files. |
 | `skip_path_rules` | list of tables | `[]` | Fixed rules for files and folders, see [Skip Rules in the File](#skip-rules-in-the-file) |
 
 Each entry in `triggers` has a `type` and the options from [Trigger Types](../reference/state.md#trigger-types), without a separate `config` table.

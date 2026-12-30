@@ -202,6 +202,8 @@ pub struct MakeTaskRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_learn_wildcards: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enable_compile_cache: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub triggers: Option<Vec<TriggerConfig>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub git_host_connection: Option<GitHostConnectionId>,
@@ -254,6 +256,8 @@ pub struct PatchTaskRequest {
     pub extra_allowed_uri_prefixes: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_learn_wildcards: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enable_compile_cache: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skip_path_rules: Option<Vec<ConfiguredPathRule>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -352,6 +356,9 @@ pub struct TaskResponse {
     #[serde(default)]
     #[schema(required = true)]
     pub auto_learn_wildcards: Vec<String>,
+    #[serde(default)]
+    #[schema(required = true)]
+    pub enable_compile_cache: bool,
     #[serde(default)]
     #[schema(required = true)]
     pub skip_path_rules: Vec<ConfiguredPathRule>,
