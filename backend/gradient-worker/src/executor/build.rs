@@ -190,7 +190,9 @@ impl ParsedDerivation {
         };
         let copy = unless_aborted(
             abort,
-            build.output_folder.copy_latest_saved_output(&package),
+            build
+                .output_folder
+                .copy_latest_saved_output(std::slice::from_ref(&package), Some(&package)),
         )
         .await
         .map_err(|_| BuildError::aborted(drv_path))?
@@ -1191,7 +1193,7 @@ mod tests {
                 Self {
                     daemon: start_fake_daemon_and_updater(JOB_LIMITS_SINCE, vec![]).await,
                     build: IncrementalBuild {
-                        output_folder: RustOutputFolder::open(dir.path().join("cache")).unwrap(),
+                        output_folder: RustOutputFolder::open(dir.path().join("cache"), 0).unwrap(),
                         incremental: true,
                     },
                     dir,

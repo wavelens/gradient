@@ -188,8 +188,27 @@ mod tests {
         let project = Project::new();
         project.build(FILES);
         project.build(&with(&[("a/src/lib.rs", "changed")]));
+        let last_build = std::fs::metadata(project.path("cache/build-end")).unwrap();
         project.build(FILES);
         assert!(project.is_new("a/src/lib.rs"));
+        assert!(project.time("a/src/lib.rs") as i64 > last_build.mtime());
+    }
+
+    #[test]
+    fn first_build_makes_cargo_toml_the_newest_file() {
+        let project = Project::new();
+        project.unpack(FILES);
+        for (path, seconds) in [("a/src/lib.rs", 100), ("a/Cargo.toml", 50), ("a/src", 5000)] {
+            std::fs::File::open(project.path("build/source").join(path))
+                .unwrap()
+                .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(seconds))
+                .unwrap();
+        }
+        project.start_build();
+        assert_eq!(project.time("a/src/lib.rs"), 100);
+        assert_eq!(project.time("a/Cargo.toml"), 101);
+        assert_eq!(project.time("b/Cargo.toml"), 2);
+        assert_eq!(project.time("Cargo.toml"), 2);
     }
 
     #[test]
