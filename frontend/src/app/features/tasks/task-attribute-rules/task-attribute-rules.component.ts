@@ -7,8 +7,10 @@
 import { ChangeDetectionStrategy, Component, OnInit, computed, inject, signal } from '@angular/core';
 import { FormsModule } from '@angular/forms';
 import { ActivatedRoute } from '@angular/router';
+import { Observable, forkJoin } from 'rxjs';
 import { BreadcrumbsService } from '@core/services/breadcrumbs.service';
 import { NotifyService } from '@core/services/notify.service';
+import { CanComponentDeactivate } from '@core/guards/unsaved-changes.guard';
 import { TasksService } from '@core/services/tasks.service';
 import { apiErrorMessage } from '@core/services/api.service';
 import { injectTaskAccessData, injectTaskAccessTo } from '@core/resolvers/inject-access';
@@ -17,6 +19,7 @@ import {
   BadgeComponent,
   ButtonComponent,
   DialogComponent,
+  EmptyStateComponent,
   FormFieldComponent,
   IconComponent,
   InputDirective,
@@ -25,12 +28,23 @@ import {
   PageLayoutComponent,
   RowListComponent,
   SelectComponent,
+  SettingsSectionComponent,
   TableComponent,
   TooltipDirective,
 } from '@gradient/ui/ui';
-import { SettingsAccessStateBadgeComponent, WritableDirective, requestIfProjectMember } from '@shared/access';
+import {
+  AccessService,
+  ManagedDisableDirective,
+  ServerConfigurationManagedLockButtonComponent,
+  SettingsAccessStateBadgeComponent,
+  WritableDirective,
+  disableFileTaskEditing,
+  requestIfProjectMember,
+} from '@shared/access';
+import { unsavedChanges } from '@shared/forms';
 import { LabelHelpComponent } from '@shared/ui';
 import { RelativeTimePipe, plural } from '@shared/text';
+import { WildcardPatternEditorComponent, wildcardError } from '@shared/wildcard';
 import { TaskSettingsNavigationComponent } from '../task-settings-navigation/task-settings-navigation.component';
 
 const PATHS_PER_PAGE = 100;
@@ -42,6 +56,7 @@ const PATHS_PER_PAGE = 100;
     BadgeComponent,
     ButtonComponent,
     DialogComponent,
+    EmptyStateComponent,
     FormFieldComponent,
     FormsModule,
     IconComponent,
@@ -49,25 +64,30 @@ const PATHS_PER_PAGE = 100;
     LabelHelpComponent,
     LoadMoreComponent,
     LoadStateComponent,
+    ManagedDisableDirective,
     PageLayoutComponent,
     RelativeTimePipe,
     RowListComponent,
     SelectComponent,
+    ServerConfigurationManagedLockButtonComponent,
     SettingsAccessStateBadgeComponent,
+    SettingsSectionComponent,
     TableComponent,
     TaskSettingsNavigationComponent,
     TooltipDirective,
+    WildcardPatternEditorComponent,
     WritableDirective,
   ],
   templateUrl: './task-attribute-rules.component.html',
   styleUrl: './task-attribute-rules.component.scss',
   changeDetection: ChangeDetectionStrategy.Eager,
 })
-export class TaskAttributeRulesComponent implements OnInit {
+export class TaskAttributeRulesComponent implements OnInit, CanComponentDeactivate {
   private route = inject(ActivatedRoute);
   private tasksService = inject(TasksService);
   private crumbs = inject(BreadcrumbsService);
   private notify = inject(NotifyService);
+  private accessService = inject(AccessService);
   private taskAccessData = injectTaskAccessData();
   private taskEditAccess = injectTaskAccessTo('editTask');
 
@@ -79,6 +99,13 @@ export class TaskAttributeRulesComponent implements OnInit {
   ];
 
   access = computed(() => ({ ...this.taskEditAccess(), managed: false }));
+  skipAttributesAccess = computed(() =>
+    disableFileTaskEditing(this.taskEditAccess(), !!this.taskAccessData()?.task?.source_repository),
+  );
+  skipForm = { patterns: '' };
+  savingSkipAttributes = signal(false);
+  readonly unsaved = unsavedChanges(() => this.skipForm, 'Skip Rules');
+
   loading = signal(true);
   loadError = signal<unknown>(null);
   saving = signal(false);
@@ -102,18 +129,38 @@ export class TaskAttributeRulesComponent implements OnInit {
     return path.split('/').some((segment) => ['', '.', '..'].includes(segment)) ? 'Enter a path relative to the repository root.' : null;
   }
 
+  get skipPatternsError(): string | null {
+    return this.skipForm.patterns ? wildcardError(this.skipForm.patterns, true) : null;
+  }
+
+  get emptyLearnedAttributesMessage(): string {
+    return this.skipForm.patterns
+      ? 'Attributes show up here after a build of the pull request and a later build of the target branch.'
+      : 'Save a pattern above first. Matching attributes show up here after a build of a pull request and a later build of the target branch.';
+  }
+
+  canDeactivate(): boolean | Observable<boolean> {
+    return this.unsaved.canLeave();
+  }
+
   ngOnInit(): void {
     this.projectName = this.route.snapshot.paramMap.get('project') || '';
     this.taskName = this.route.snapshot.paramMap.get('task') || '';
-    this.loadAttributes();
+    this.loadPatternsAndAttributes();
   }
 
-  loadAttributes(): void {
+  loadPatternsAndAttributes(): void {
+    this.loading.set(true);
     this.loadError.set(null);
     requestIfProjectMember(this.taskAccessData()?.task, () =>
-      this.tasksService.getAttributeRules(this.projectName, this.taskName),
+      forkJoin({
+        task: this.tasksService.getTaskInfo(this.projectName, this.taskName),
+        attributes: this.tasksService.getAttributeRules(this.projectName, this.taskName),
+      }),
     ).subscribe({
-      next: (attributes) => {
+      next: ({ task, attributes }) => {
+        this.skipForm.patterns = task.may_skip_attributes.join(',');
+        this.unsaved.mark();
         this.attributes.set(attributes);
         this.loading.set(false);
       },
@@ -121,6 +168,34 @@ export class TaskAttributeRulesComponent implements OnInit {
         this.loadError.set(error);
         this.loading.set(false);
       },
+    });
+  }
+
+  saveMaySkipAttributes(): void {
+    if (this.savingSkipAttributes() || !this.unsaved.changed() || this.skipPatternsError) return;
+    if (!this.accessService.isWritable(this.skipAttributesAccess())) return;
+    const patterns = this.skipForm.patterns;
+    this.savingSkipAttributes.set(true);
+    this.tasksService
+      .updateTask(this.projectName, this.taskName, { may_skip_attributes: patterns ? patterns.split(',') : [] })
+      .subscribe({
+        next: () => {
+          this.savingSkipAttributes.set(false);
+          this.unsaved.mark();
+          this.notify.success('Task settings saved');
+          this.loadAttributes();
+        },
+        error: (error: unknown) => {
+          this.savingSkipAttributes.set(false);
+          this.notify.failure('Failed to save settings.', error);
+        },
+      });
+  }
+
+  private loadAttributes(): void {
+    this.tasksService.getAttributeRules(this.projectName, this.taskName).subscribe({
+      next: (attributes) => this.attributes.set(attributes),
+      error: (error: unknown) => this.notify.failure('Failed to load the skip rules.', error),
     });
   }
 

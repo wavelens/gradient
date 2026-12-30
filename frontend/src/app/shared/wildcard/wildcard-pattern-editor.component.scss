@@ -47,7 +47,7 @@
     }
   }
 
-  &__row--excluded &__mode {
+  &__row--skipped &__mode {
     color: var(--gr-status-danger-text);
   }
 

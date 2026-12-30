@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-import { ChangeDetectionStrategy, Component, ElementRef, Injector, afterNextRender, computed, forwardRef, inject, input, output, signal, viewChildren } from '@angular/core';
+import { ChangeDetectionStrategy, Component, ElementRef, Injector, afterNextRender, booleanAttribute, computed, forwardRef, inject, input, output, signal, viewChildren } from '@angular/core';
 import { ControlValueAccessor, NG_VALUE_ACCESSOR } from '@angular/forms';
 import { ButtonComponent, IconComponent, InputDirective } from '@gradient/ui/ui';
 import { WildcardPattern, parseWildcardPatterns, patternsToWildcard } from './wildcard';
@@ -25,6 +25,7 @@ interface PatternRow extends WildcardPattern {
 })
 export class WildcardPatternEditorComponent implements ControlValueAccessor {
   inputId = input('');
+  selectsSkip = input(false, { transform: booleanAttribute });
   patternInputEnter = output();
 
   private nextId = 0;
@@ -33,7 +34,9 @@ export class WildcardPatternEditorComponent implements ControlValueAccessor {
   protected patternListHint = computed(() => {
     const keys = this.rows().map((row) => (row.path.trim() ? `${row.excluded ? '!' : ''}${row.path.trim()}` : ''));
     const filled = keys.filter(Boolean);
-    if (filled.length && filled.every((key) => key.startsWith('!'))) return 'Skip patterns alone build nothing. Add a Build pattern.';
+    if (filled.length && filled.every((key) => key.startsWith('!'))) {
+      return this.selectsSkip() ? 'Build patterns alone skip nothing. Add a Skip pattern.' : 'Skip patterns alone build nothing. Add a Build pattern.';
+    }
     const duplicate = keys.findIndex((key, i) => key && keys.indexOf(key) !== i);
     if (duplicate < 0) return null;
     return `Pattern ${duplicate + 1}: duplicate of pattern ${keys.indexOf(keys[duplicate]) + 1}.`;
@@ -66,6 +69,10 @@ export class WildcardPatternEditorComponent implements ControlValueAccessor {
 
   protected invalid(row: PatternRow): boolean {
     return row.path.trim() !== '' && patternError(`${row.excluded ? '!' : ''}${row.path.trim()}`) !== null;
+  }
+
+  protected skips(row: PatternRow): boolean {
+    return row.excluded !== this.selectsSkip();
   }
 
   protected onPathInput(index: number, event: Event): void {

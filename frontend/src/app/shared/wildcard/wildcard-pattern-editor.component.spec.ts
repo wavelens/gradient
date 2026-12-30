@@ -16,12 +16,13 @@ import { WildcardPatternEditorComponent } from './wildcard-pattern-editor.compon
   imports: [FormsModule, FormFieldComponent, WildcardPatternEditorComponent],
   template: `
     <gr-form-field label="Flake outputs to build" for="wildcard" [invalid]="showsError()" error="Broken pattern">
-      <app-wildcard-pattern-editor inputId="wildcard" [(ngModel)]="wildcard" (patternInputEnter)="enterCount = enterCount + 1" />
+      <app-wildcard-pattern-editor inputId="wildcard" [selectsSkip]="selectsSkip()" [(ngModel)]="wildcard" (patternInputEnter)="enterCount = enterCount + 1" />
     </gr-form-field>`,
 })
 class HostComponent {
   wildcard = 'packages.x86_64-linux.*, !packages.x86_64-linux.docs';
   showsError = signal(false);
+  selectsSkip = signal(false);
   enterCount = 0;
 }
 
@@ -64,6 +65,16 @@ describe('WildcardPatternEditorComponent', () => {
     root().querySelectorAll<HTMLButtonElement>('.wildcard-pattern-editor__mode')[0].click();
     fixture.detectChanges();
     expect(hint()).toBe('Pattern 2: duplicate of pattern 1.');
+  });
+
+  it('labels the rows the other way round in a list of outputs to skip', async () => {
+    fixture.componentInstance.selectsSkip.set(true);
+    fixture.detectChanges();
+    const labels = () => Array.from(root().querySelectorAll('.wildcard-pattern-editor__mode')).map((button) => button.textContent?.replace(/^\s*(add|remove)/, '').trim());
+    expect(labels()).toEqual(['Skip', 'Build']);
+    await type(0, '!packages.x86_64-linux.hello');
+    expect(labels()).toEqual(['Build', 'Build']);
+    expect(root().querySelector('.wildcard-pattern-editor__hint')?.textContent).toBe('Build patterns alone skip nothing. Add a Skip pattern.');
   });
 
   it('names every row that the form field label does not name', async () => {

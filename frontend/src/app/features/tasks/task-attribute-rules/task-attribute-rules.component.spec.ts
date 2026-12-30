@@ -8,7 +8,7 @@ import { ComponentFixture, TestBed } from '@angular/core/testing';
 import { ActivatedRoute, convertToParamMap, provideRouter } from '@angular/router';
 import { provideHttpClient } from '@angular/common/http';
 import { provideHttpClientTesting } from '@angular/common/http/testing';
-import { of, throwError } from 'rxjs';
+import { Subject, of, throwError } from 'rxjs';
 import { vi } from 'vitest';
 import { TaskAttributeRulesComponent } from './task-attribute-rules.component';
 import { NotifyService } from '@core/services/notify.service';
@@ -16,7 +16,7 @@ import { ProjectsService } from '@core/services/projects.service';
 import { TasksService } from '@core/services/tasks.service';
 import { AccessState } from '@core/models/access.model';
 import { taskAccessData } from '@core/resolvers/access-route.testing';
-import type { AttributeRulesResponse, PathRule, TaskDetailsResponse } from '@core/models';
+import type { AttributeRulesResponse, PathRule, TaskDetailsResponse, TaskResponse } from '@core/models';
 
 const editor: AccessState = { managed: false, canEdit: true, canTrigger: true };
 
@@ -40,7 +40,6 @@ function learnedAttribute(paths: PathRule[], extra: Partial<AttributeRulesRespon
     branch: 'main',
     latest_is_failure: false,
     skippable_target_failures: 0,
-    retry_passed_count: 0,
     paths,
     ...extra,
   };
@@ -54,6 +53,8 @@ function setup(
 ) {
   const getAttributeRules = vi.fn(() => of(structuredClone(attributes)));
   const setAttributeRule = vi.fn(() => of('ok'));
+  const updateTask = vi.fn(() => of('ok'));
+  const taskInfo = { display_name: 'Demo Task', may_skip_attributes: ['checks.x86_64-linux.*', '!checks.x86_64-linux.docs'], source_repository: null, ...task };
   const notify = { success: vi.fn(), failure: vi.fn() };
   TestBed.configureTestingModule({
     imports: [TaskAttributeRulesComponent],
@@ -73,16 +74,23 @@ function setup(
       { provide: ProjectsService, useValue: { getProject: () => of({ display_name: 'Acme' }) } },
       {
         provide: TasksService,
-        useValue: { getTaskInfo: () => of({ display_name: 'Demo Task' }), getAttributeRules, setAttributeRule, ...service },
+        useValue: { getTaskInfo: () => of(taskInfo), getAttributeRules, setAttributeRule, updateTask, ...service },
       },
     ],
   });
   const fixture = TestBed.createComponent(TaskAttributeRulesComponent);
   fixture.detectChanges();
-  return { fixture, getAttributeRules, setAttributeRule, notify };
+  return { fixture, getAttributeRules, setAttributeRule, updateTask, notify };
 }
 
 const element = (fixture: ComponentFixture<TaskAttributeRulesComponent>) => fixture.nativeElement as HTMLElement;
+
+async function settle(fixture: ComponentFixture<TaskAttributeRulesComponent>): Promise<void> {
+  for (let round = 0; round < 2; round++) {
+    await fixture.whenStable();
+    fixture.detectChanges();
+  }
+}
 
 function openPaths(fixture: ComponentFixture<TaskAttributeRulesComponent>): string[] {
   element(fixture).querySelector<HTMLButtonElement>('.attribute-toggle')!.click();
@@ -98,6 +106,95 @@ describe('TaskAttributeRulesComponent', () => {
     expect(element(fixture).textContent).toContain('Only the members of this project can view this.');
   });
 
+  const patternInputs = (fixture: ComponentFixture<TaskAttributeRulesComponent>) =>
+    Array.from(element(fixture).querySelectorAll<HTMLInputElement>('app-wildcard-pattern-editor input'));
+
+  it('saves the attributes pull requests may skip and reloads the learned results', async () => {
+    const { fixture, updateTask, getAttributeRules } = setup([]);
+    await settle(fixture);
+    expect(patternInputs(fixture).map((input) => input.value)).toEqual(['checks.x86_64-linux.*', 'checks.x86_64-linux.docs']);
+
+    patternInputs(fixture)[0].value = 'hydraJobs.vm';
+    patternInputs(fixture)[0].dispatchEvent(new Event('input'));
+    fixture.detectChanges();
+    fixture.componentInstance.saveMaySkipAttributes();
+    expect(updateTask).toHaveBeenCalledWith('acme', 'demo', { may_skip_attributes: ['hydraJobs.vm', '!checks.x86_64-linux.docs'] });
+    expect(getAttributeRules).toHaveBeenCalledTimes(2);
+  });
+
+  it('loads the patterns and the learned results again after a failure', () => {
+    let attempts = 0;
+    const patterns = { may_skip_attributes: ['checks.*'] } as TaskResponse;
+    const { fixture } = setup([learnedAttribute([])], editor, {}, {
+      getTaskInfo: () => (attempts++ ? of(patterns) : throwError(() => new Error('offline'))),
+    });
+    expect(patternInputs(fixture)).toHaveLength(0);
+
+    const retry = Array.from(element(fixture).querySelectorAll('button')).find((button) => button.textContent?.includes('Try Again'))!;
+    retry.click();
+    fixture.detectChanges();
+
+    expect(patternInputs(fixture)).toHaveLength(1);
+    expect(element(fixture).textContent).toContain('checks.x86_64-linux.vm');
+  });
+
+  it('locks the patterns during a save and counts a later change as unsaved', async () => {
+    const saved = new Subject<string>();
+    const { fixture } = setup([], editor, {}, { updateTask: () => saved });
+    const component = fixture.componentInstance;
+    component.skipForm.patterns = 'hydraJobs.vm';
+    component.saveMaySkipAttributes();
+    fixture.changeDetectorRef.markForCheck();
+    await settle(fixture);
+    expect(patternInputs(fixture).every((input) => input.disabled)).toBe(true);
+
+    saved.next('ok');
+    await settle(fixture);
+    expect(patternInputs(fixture).some((input) => input.disabled)).toBe(false);
+    expect(component.unsaved.changed()).toBe(false);
+    component.skipForm.patterns = 'hydraJobs.web';
+    expect(component.unsaved.changed()).toBe(true);
+  });
+
+  it('sends no save without a change', () => {
+    const { fixture, updateTask } = setup([]);
+    fixture.componentInstance.saveMaySkipAttributes();
+    expect(updateTask).not.toHaveBeenCalled();
+  });
+
+  it('names the first step while no pattern is saved', () => {
+    expect(element(setup([], editor, {}, { getTaskInfo: () => of({ may_skip_attributes: [] as string[] } as TaskResponse) }).fixture).textContent).toContain('Save a pattern above first.');
+    TestBed.resetTestingModule();
+    expect(element(setup([]).fixture).textContent).not.toContain('Save a pattern above first.');
+  });
+
+  it('saves an empty list but no broken pattern', () => {
+    const { fixture, updateTask } = setup([]);
+    fixture.componentInstance.skipForm.patterns = 'checks.#';
+    fixture.componentInstance.saveMaySkipAttributes();
+    expect(updateTask).not.toHaveBeenCalled();
+    fixture.componentInstance.skipForm.patterns = '';
+    fixture.componentInstance.saveMaySkipAttributes();
+    expect(updateTask).toHaveBeenCalledWith('acme', 'demo', { may_skip_attributes: [] });
+  });
+
+  it('locks the patterns of a task from gradient.toml or the server configuration', async () => {
+    for (const [access, task, reason] of [
+      [editor, { source_repository: 'r1' }, '[aria-label="Set in gradient.toml"]'],
+      [{ ...editor, managed: true }, {}, 'app-server-configuration-managed-lock-button'],
+    ] as const) {
+      const { fixture, updateTask } = setup([learnedAttribute([])], access, task);
+      await settle(fixture);
+      expect(patternInputs(fixture).every((input) => input.disabled)).toBe(true);
+      expect(element(fixture).querySelector(`gr-form-field ${reason}`)).not.toBeNull();
+      expect(element(fixture).textContent).not.toContain('Save Changes');
+      expect(element(fixture).textContent).toContain('New Path Rule');
+      fixture.componentInstance.saveMaySkipAttributes();
+      expect(updateTask).not.toHaveBeenCalled();
+      TestBed.resetTestingModule();
+    }
+  });
+
   it('says that nothing was learned yet', () => {
     const { fixture } = setup([]);
 
@@ -106,14 +203,15 @@ describe('TaskAttributeRulesComponent', () => {
 
   it('shows the counted results of an attribute', () => {
     const { fixture } = setup([
-      learnedAttribute([pathRule('')], { latest_is_failure: true, skippable_target_failures: 2, retry_passed_count: 1 }),
+      learnedAttribute([pathRule('')], { latest_is_failure: true, skippable_target_failures: 2 }),
     ]);
     const text = element(fixture).textContent;
 
     expect(text).toContain('checks.x86_64-linux.vm');
     expect(text).toContain('Failing');
     expect(text).toContain('2 missed failures');
-    expect(text).toContain('1 flaky build');
+    expect(text).not.toContain('flaky');
+    expect(text).not.toContain('1 path');
   });
 
   it('shows the branch only if attributes were learned on more than one', () => {
