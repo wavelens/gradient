@@ -32,6 +32,36 @@ describe('gr-breadcrumb', () => {
     expect(root.querySelectorAll('.breadcrumb-separator')).toHaveLength(2);
   });
 
+  it('marks long names, which are the only ones cut off', () => {
+    const root = renderBreadcrumbWithCrumbs([
+      { label: 'Projects', link: ['/projects'] },
+      { label: 'building-automation', link: ['/project', 'building-automation'] },
+      { label: 'Releases' },
+    ]);
+
+    expect(Array.from(root.querySelectorAll('.breadcrumb-name')).map((crumb) => crumb.textContent?.trim())).toEqual(['building-automation']);
+  });
+
+  it('sets a shortened name to the width of its visible text and gives it the full width again when there is room', () => {
+    let isNarrow = true;
+    let resize = () => {};
+    vi.stubGlobal('ResizeObserver', class { constructor(callback: () => void) { resize = callback; } observe() {} disconnect() {} });
+    Object.defineProperty(document, 'fonts', { configurable: true, value: { ready: Promise.resolve() } });
+    onTestFinished(() => {
+      vi.unstubAllGlobals();
+      vi.restoreAllMocks();
+      Reflect.deleteProperty(document, 'fonts');
+    });
+    vi.spyOn(HTMLElement.prototype, 'scrollWidth', 'get').mockImplementation(() => (isNarrow ? 190 : 0));
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 0, 77, 20));
+    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue({ measureText: (text: string) => ({ width: text.length * 10 }) } as never);
+    const name = renderBreadcrumbWithCrumbs([{ label: 'building-automation' }]).querySelector<HTMLElement>('.breadcrumb-name')!;
+    expect(name.style.width).toBe('71px');
+    isNarrow = false;
+    resize();
+    expect(name.style.width).toBe('');
+  });
+
   it('show a placeholder during loading of the crumb name', () => {
     const root = renderBreadcrumbWithCrumbs([{ label: null, link: ['/project', 'acme'] }, { label: 'Tasks' }]);
 

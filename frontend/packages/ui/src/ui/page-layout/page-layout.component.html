@@ -3,7 +3,7 @@ SPDX-FileCopyrightText: 2026 Wavelens GmbH <info@wavelens.io>
 SPDX-License-Identifier: AGPL-3.0-only
 -->
 
-<div class="page-layout" [class]="'page-layout page-layout--' + width()">
+<div class="page-layout" [class]="'page-layout page-layout--' + width()" [class.page-layout--shows-phone-back]="!!phoneBackLabel()">
   @if (breadcrumb().length) {
     <gr-breadcrumb [trail]="breadcrumb()" />
   }
@@ -12,9 +12,18 @@ SPDX-License-Identifier: AGPL-3.0-only
   </div>
   <div class="page-layout__main-column">
     <header class="page-layout__header">
+      @if (phoneBackLabel(); as label) {
+        <button class="page-layout__phone-back" grButton type="button" severity="secondary" size="small" icon="arrow_back" [label]="label" [disabled]="phoneBackDisabled()" (click)="phoneBack.emit()"></button>
+      }
       <div class="page-layout__title-row">
-        <h1 tabindex="-1" [attr.title]="title()">{{ title() }}</h1>
-        <ng-content select="[slot=after-title]"></ng-content>
+        @if (titleSuffix(); as suffix) {
+          <h1 class="page-layout__title-with-suffix" tabindex="-1" [attr.title]="title() + ' ' + suffix"><span>{{ title() }}</span>&ngsp;<span>{{ suffix }}</span></h1>
+        } @else {
+          <h1 tabindex="-1" [attr.title]="title()">{{ title() }}</h1>
+        }
+        <div class="page-layout__after-title">
+          <ng-content select="[slot=after-title]"></ng-content>
+        </div>
       </div>
       @if (subtitle()) {
         <p class="page-layout__subtitle">{{ subtitle() }}</p>

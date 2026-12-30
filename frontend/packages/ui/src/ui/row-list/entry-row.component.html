@@ -1,0 +1,31 @@
+<!--
+SPDX-FileCopyrightText: 2026 Wavelens GmbH <info@wavelens.io>
+SPDX-License-Identifier: AGPL-3.0-only
+-->
+
+<ng-template #name><ng-content></ng-content></ng-template>
+
+<div class="entry-row__content">
+  <div class="entry-row__name-status">
+    <div class="entry-row__name">
+      @if (link(); as destination) {
+        <a class="entry-row__link" [routerLink]="destination"><ng-container [ngTemplateOutlet]="name" /></a>
+      } @else {
+        <ng-container [ngTemplateOutlet]="name" />
+      }
+    </div>
+    <div class="entry-row__status"><ng-content select="[slot=status]"></ng-content></div>
+  </div>
+  <div class="entry-row__source"><ng-content select="[slot=source]"></ng-content></div>
+  <div class="entry-row__details">
+    <div class="entry-row__date-message">
+      <div class="entry-row__date-group">
+        <div class="entry-row__date"><ng-content select="[slot=date]"></ng-content></div>
+        <div class="entry-row__date-detail"><ng-content select="[slot=date-detail]"></ng-content></div>
+      </div>
+      <div class="entry-row__description"><ng-content select="[slot=description]"></ng-content></div>
+    </div>
+    <div class="entry-row__action"><ng-content select="[slot=action]"></ng-content></div>
+  </div>
+</div>
+<div class="entry-row__menu"><ng-content select="[slot=menu]"></ng-content></div>

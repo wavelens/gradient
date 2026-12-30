@@ -24,6 +24,14 @@ describe('gr-empty-state', () => {
     expect(root.querySelector('.material-symbols-outlined')?.textContent).toContain('inbox');
   });
 
+  it('has a heading, also without a background, except inside a dialog that has one', async () => {
+    expect((await render(base)).root.querySelector('h2')).not.toBeNull();
+    expect((await render({ ...base, flat: true })).root.querySelector('h2')).not.toBeNull();
+    const { root } = await render({ ...base, titleAsParagraph: true });
+    expect(root.querySelector('h2')).toBeNull();
+    expect(root.querySelector('.empty-title')?.textContent).toBe('No items yet');
+  });
+
   it('omits the message when not given', async () => {
     expect((await render(base)).root.querySelector('.empty-message')).toBeNull();
   });

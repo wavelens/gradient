@@ -36,6 +36,12 @@
     gap: $spacing-xs;
   }
 
+  &__control-wrapper:has(> gr-checkbox) {
+    @media (max-width: $breakpoint-sm) {
+      margin-block: calc((#{$font-size-md * $line-height-base} - $control-height) / 2);
+    }
+  }
+
   .required {
     color: var(--gr-status-danger);
   }

@@ -51,6 +51,16 @@ class ReasonHostComponent {
   clicks = 0;
 }
 
+@Component({
+  standalone: true,
+  imports: [ButtonComponent],
+  template: `<a grButton label="Releases" icon="new_releases" [badge]="badge()" badgeLabel="open questions" [badgeWarning]="warning()"></a>`,
+})
+class BadgeHostComponent {
+  badge = signal(3);
+  warning = signal<string | null>(null);
+}
+
 function render() {
   TestBed.configureTestingModule({ imports: [HostComponent] });
   const fixture = TestBed.createComponent(HostComponent);
@@ -185,5 +195,35 @@ describe('ButtonComponent', () => {
     fixture.componentInstance.size.set('small');
     fixture.detectChanges();
     expect(btn().classList).toContain('gr-button--small');
+  });
+});
+
+describe('ButtonComponent badge', () => {
+  function link(badge: number, warning: string | null = null): HTMLElement {
+    const fixture = TestBed.createComponent(BadgeHostComponent);
+    fixture.componentInstance.badge.set(badge);
+    fixture.componentInstance.warning.set(warning);
+    fixture.detectChanges();
+    return fixture.nativeElement.querySelector('a');
+  }
+
+  it('shows the badge, also on phones where the label is hidden and reads it to screen readers', () => {
+    const button = link(3);
+    const badge = button.querySelector('.gr-button__badge')!;
+    expect(badge.closest('.gr-button__label')).toBeNull();
+    expect(button.querySelector('.gr-button__label')?.textContent).toBe('Releases');
+    expect(badge.querySelector('gr-badge')?.textContent?.trim()).toBe('3');
+    expect(badge.querySelector('.gr-button__badge-label')?.textContent?.trim()).toBe('open questions');
+  });
+
+  it('no badge for 0', () => {
+    expect(link(0).querySelector('.gr-button__badge')).toBeNull();
+  });
+
+  it('a warning sign next to the number for a failed release', () => {
+    const button = link(3, 'Reading failed');
+    expect(button.querySelector('.gr-button__badge gr-icon')).not.toBeNull();
+    expect(button.textContent).toContain('Reading failed');
+    expect(link(0, 'Reading failed').querySelector('.gr-button__badge gr-icon')).not.toBeNull();
   });
 });

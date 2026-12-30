@@ -47,6 +47,7 @@ const PAIRS: Array<[string, string, number]> = [
     [role, '--gr-surface-raised', 3],
     [role, '--gr-surface-base', 3],
   ]),
+  ...['category-1', 'category-2', 'category-3', 'category-4', 'other', 'no-license'].map((part): [string, string, number] => [`--gr-chart-${part}`, '--gr-surface-raised', 3]),
   // Components use status colours and accent for text. Hover rows do the same. Each one must meet the contrast ratio for text on every surface.
   ...['--gr-status-success', '--gr-status-danger', '--gr-status-warning', '--gr-status-info', '--gr-accent'].flatMap(
     (role): Array<[string, string, number]> => [
@@ -69,21 +70,22 @@ function mix(fg: string, bg: string, pct: number): string {
   return '#' + out.map((c) => c.toString(16).padStart(2, '0')).join('');
 }
 
-const TINTED: Array<[string, number]> = [
+const TINTED: Array<[string, number, string?]> = [
   ['--gr-status-success', 18],
   ['--gr-status-danger', 18],
   ['--gr-status-warning', 18],
   ['--gr-status-info', 18],
+  ['--gr-status-action-needed', 18, '--gr-status-warning-text'],
 ];
 
 // Badges and banners sit on the page, card and hover surfaces. Check the tint on each surface.
 const TINT_SURFACES = ['--gr-surface-base', '--gr-surface-raised', '--gr-surface-hover'];
 
 describe.each(['dark', 'light'] as Theme[])('%s theme tinted badges', (theme) => {
-  it.each(TINTED)('%s label reads on its own %s%% tint', (role, pct) => {
+  it.each(TINTED)('%s label reads on its own %s%% tint', (role, pct, text = `${role}-text`) => {
     for (const surface of TINT_SURFACES) {
       const tint = mix(resolveRole(role, theme), resolveRole(surface, theme), pct);
-      expect(ratio(resolveRole(`${role}-text`, theme), tint), surface).toBeGreaterThanOrEqual(4.5);
+      expect(ratio(resolveRole(text, theme), tint), surface).toBeGreaterThanOrEqual(4.5);
     }
   });
 });

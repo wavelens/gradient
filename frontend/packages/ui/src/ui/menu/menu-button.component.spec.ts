@@ -32,6 +32,15 @@ describe('MenuButtonComponent', () => {
     expect(document.querySelector('[role=menu]')?.textContent).toContain('Regenerate');
   });
 
+  it('can leave out the background of the button', () => {
+    const fixture = render([{ label: 'Regenerate' }]);
+    const button = (fixture.nativeElement as HTMLElement).querySelector('button')!;
+    expect(button.classList).not.toContain('gr-button--text');
+    fixture.componentRef.setInput('text', true);
+    fixture.detectChanges();
+    expect(button.classList).toContain('gr-button--text');
+  });
+
   it('renders nothing without items', () => {
     expect((render([]).nativeElement as HTMLElement).querySelector('button')).toBeNull();
   });

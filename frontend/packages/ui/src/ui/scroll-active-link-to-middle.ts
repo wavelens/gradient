@@ -15,13 +15,17 @@ export function scrollActiveLinkToMiddleAfterRenderAndResize(
     linkItems();
     const link = activeLink();
     const row = rowElement();
-    if (!link) return;
-    const rowFitsWithoutScrolling = () => !!row && row.clientWidth > 0 && row.scrollWidth <= row.clientWidth;
-    const scrollActiveLinkToMiddle = () => rowFitsWithoutScrolling() || link.scrollIntoView?.({ block: 'nearest', inline: 'center' });
+    if (!link || !row) return;
+    const rowFitsWithoutScrolling = () => row.clientWidth > 0 && row.scrollWidth <= row.clientWidth;
+    const scrollActiveLinkToMiddle = () => {
+      if (rowFitsWithoutScrolling()) return;
+      const [linkBox, rowBox] = [link.getBoundingClientRect(), row.getBoundingClientRect()];
+      row.scrollTo?.({ left: row.scrollLeft + linkBox.left + linkBox.width / 2 - rowBox.left - rowBox.width / 2 });
+    };
     if (typeof ResizeObserver === 'undefined') return scrollActiveLinkToMiddle();
     const resizeObserver = new ResizeObserver(scrollActiveLinkToMiddle);
     resizeObserver.observe(link);
-    if (row) resizeObserver.observe(row);
+    resizeObserver.observe(row);
     onCleanup(() => resizeObserver.disconnect());
   });
 }

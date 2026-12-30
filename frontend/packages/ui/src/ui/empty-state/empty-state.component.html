@@ -8,7 +8,11 @@
   <div class="empty-icon">
     <gr-icon [name]="icon()" size="xl" />
   </div>
-  <h2 class="empty-title">{{ title() }}</h2>
+  @if (titleAsParagraph()) {
+    <p class="empty-title">{{ title() }}</p>
+  } @else {
+    <h2 class="empty-title">{{ title() }}</h2>
+  }
   @if (message()) {
     <p class="empty-message">{{ message() }}</p>
   }

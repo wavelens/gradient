@@ -30,6 +30,9 @@ const ICONS: Record<MessageSeverity, string> = {
             <strong>{{ message.summary }}</strong>
             @if (message.detail) { <span>{{ message.detail }}</span> }
           </div>
+          @if (message.action; as action) {
+            <button type="button" class="gr-toast__action" (click)="messageService.remove(message.id); action.command()">{{ action.label }}</button>
+          }
           <button type="button" class="gr-toast__close" aria-label="Dismiss" (click)="messageService.remove(message.id)">
             <span class="material-symbols-outlined" aria-hidden="true">close</span>
           </button>
@@ -62,7 +65,7 @@ export class ToastComponent {
     const below = pageHeader.getBoundingClientRect().bottom + TOAST_GAP_PX;
     const appHeaderBottom = appHeader?.getBoundingClientRect().bottom ?? 0;
     const viewportHeight = this.document.defaultView?.innerHeight ?? 0;
-    const belowAppHeader = below > appHeaderBottom + TOAST_GAP_PX;
+    const belowAppHeader = below > Math.max(appHeaderBottom, 0) + TOAST_GAP_PX;
     const leavesRoomForToasts = below <= viewportHeight * HIGHEST_PAGE_HEADER_BOTTOM_VIEWPORT_FRACTION;
     return belowAppHeader && leavesRoomForToasts ? below : null;
   }

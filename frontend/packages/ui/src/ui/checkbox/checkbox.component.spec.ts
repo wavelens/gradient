@@ -141,3 +141,19 @@ describe('gr-checkbox required', () => {
     expect((fixture.nativeElement as HTMLElement).querySelector('input')?.required).toBe(true);
   });
 });
+
+describe('gr-checkbox dimLabelWhenDisabled', () => {
+  it.each([
+    [true, true, true],
+    [true, false, false],
+    [false, true, false],
+  ])('input %s and disabled %s: dimmed label %s', async (dimLabelWhenDisabled, disabled, isDimmed) => {
+    const fixture = TestBed.createComponent(CheckboxComponent);
+    fixture.componentRef.setInput('label', 'Public customer page');
+    fixture.componentRef.setInput('dimLabelWhenDisabled', dimLabelWhenDisabled);
+    fixture.componentInstance.setDisabledState(disabled);
+    fixture.detectChanges();
+    await fixture.whenStable();
+    expect((fixture.nativeElement as HTMLElement).querySelector('label')!.classList.contains('is-dimmed')).toBe(isDimmed);
+  });
+});

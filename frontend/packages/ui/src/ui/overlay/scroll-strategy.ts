@@ -6,32 +6,43 @@
 
 import { ScrollStrategy } from '@angular/cdk/overlay';
 
-let lockCount = 0;
+type PageStyle = Partial<Pick<CSSStyleDeclaration, 'overflow' | 'paddingInlineEnd' | 'scrollbarGutter'>>;
 
-export function lockScroll(): () => void {
-  const page = document.documentElement;
-  if (++lockCount === 1) page.style.overflow = 'hidden';
-  let released = false;
+function setPageStyleUntilLastRelease(getStyle: () => PageStyle): () => () => void {
+  let holderCount = 0;
+  let style: PageStyle = {};
   return () => {
-    if (released) return;
-    released = true;
-    if (--lockCount === 0) page.style.overflow = '';
+    const page = document.documentElement;
+    if (++holderCount === 1) Object.assign(page.style, (style = getStyle()));
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      if (--holderCount === 0) for (const property of Object.keys(style)) page.style[property as keyof PageStyle] = '';
+    };
   };
 }
 
+export const lockScroll = setPageStyleUntilLastRelease(() => ({ overflow: 'hidden' }));
+
+const replaceScrollbarGutterWithPadding = setPageStyleUntilLastRelease(() => ({
+  scrollbarGutter: 'auto',
+  paddingInlineEnd: `${window.innerWidth - document.documentElement.getBoundingClientRect().width}px`,
+}));
+
 /// Lock scroll without moving the page. Block strategies in CDK scroll back to the old offset on dialog close. Dialog actions navigate to another page and that scroll back cancels the scroll to top.
 export class HtmlOverflowHiddenScrollStrategy implements ScrollStrategy {
-  private releaseScrollLock: (() => void) | null = null;
+  private releases: (() => void)[] = [];
 
   attach(): void {}
 
   enable(): void {
-    this.releaseScrollLock ??= lockScroll();
+    if (!this.releases.length) this.releases = [replaceScrollbarGutterWithPadding(), lockScroll()];
   }
 
   disable(): void {
-    this.releaseScrollLock?.();
-    this.releaseScrollLock = null;
+    this.releases.forEach((release) => release());
+    this.releases = [];
   }
 
   detach(): void {

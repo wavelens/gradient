@@ -42,8 +42,8 @@ $line-height-base: 1.5;
 $line-height-relaxed: 1.7;
 
 // One height for every interactive control, so they align when set side by side.
-$control-height: 34px;
-$control-height-sm: 28px;
+$control-height: var(--gr-control-height);
+$control-height-sm: var(--gr-control-height-sm);
 
 $content-width-form: 720px;
 $content-width-settings: 880px;

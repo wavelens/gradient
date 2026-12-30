@@ -5,6 +5,7 @@
  */
 
 @use '../../styles/variables' as *;
+@use '../../styles/mixins' as *;
 
 .settings-section {
   display: block;
@@ -19,13 +20,16 @@
     margin-bottom: $spacing-lg;
 
     h2 {
+      min-width: 0;
       font-size: $font-size-xl;
       margin: 0;
+      overflow-wrap: break-word;
     }
   }
 
   &__heading {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     gap: $spacing-xs;
     flex: 1 1 12rem;
@@ -43,10 +47,9 @@
   }
 
   &__body--card {
-    background: var(--gr-surface-raised);
-    border: 1px solid var(--gr-border-subtle);
-    border-radius: $border-radius-md;
-    box-shadow: var(--gr-shadow-raised);
+    container: settings-card / inline-size;
+    @include raised-panel;
+
     padding: $spacing-lg;
   }
 

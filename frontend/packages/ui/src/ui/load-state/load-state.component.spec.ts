@@ -13,7 +13,7 @@ import { LoadStateComponent, MissingPermissionLoadStateError, loadErrorText } fr
   template: `
     <gr-load-state [loading]="loading()" [error]="error()" [empty]="items().length === 0"
                    loadingMessage="Loading things..." emptyTitle="No things yet" errorTitle="Couldn't load things"
-                   (retry)="retried = retried + 1">
+                   [titleAsParagraph]="titleAsParagraph()" (retry)="retried = retried + 1">
       <button slot="empty-action">Create thing</button>
       <ul>@for (item of items(); track item) { <li>{{ item }}</li> }</ul>
     </gr-load-state>
@@ -23,6 +23,7 @@ class HostComponent {
   loading = signal(true);
   error = signal<unknown>(null);
   items = signal<string[]>([]);
+  titleAsParagraph = signal(false);
   retried = 0;
 }
 
@@ -41,6 +42,19 @@ describe('LoadStateComponent', () => {
   it('shows the spinner while the first load runs', () => {
     const { text } = render();
     expect(text()).toContain('Loading things...');
+  });
+
+  it('shows its titles as headings unless a heading already exists around it', () => {
+    const { host, fixture, text } = render();
+    host.loading.set(false);
+    expect(text()).toContain('No things yet');
+    expect((fixture.nativeElement as HTMLElement).querySelector('h2')).not.toBeNull();
+    host.titleAsParagraph.set(true);
+    expect(text()).toContain('No things yet');
+    expect((fixture.nativeElement as HTMLElement).querySelector('h2')).toBeNull();
+    host.error.set({ status: 500, message: 'database is down' });
+    expect(text()).toContain("Couldn't load things");
+    expect((fixture.nativeElement as HTMLElement).querySelector('h2')).toBeNull();
   });
 
   it('never shows the empty state after a failed load', () => {

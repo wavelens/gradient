@@ -6,12 +6,14 @@
 
 import {
   ConnectedPosition,
+  FlexibleConnectedPositionStrategy,
   FlexibleConnectedPositionStrategyOrigin,
   Overlay,
   OverlayRef,
 } from '@angular/cdk/overlay';
 import { TemplatePortal } from '@angular/cdk/portal';
 import { disposeAnimated } from '../overlay/overlay-animation';
+import { shiftPaneForScrollbarGutter } from '../overlay/overlay-scrollbar-gutter';
 import {
   Component,
   OnDestroy,
@@ -30,12 +32,16 @@ import { RouterLink } from '@angular/router';
 import { TooltipDirective } from '../tooltip/tooltip.directive';
 import { MenuItem } from '../types';
 
+const menuEdgeMargin = 16;
+
 const DROPDOWN_POSITIONS: ConnectedPosition[] = [
   { originX: 'end', originY: 'bottom', overlayX: 'end', overlayY: 'top', offsetY: 4 },
   { originX: 'end', originY: 'top', overlayX: 'end', overlayY: 'bottom', offsetY: -4 },
   { originX: 'start', originY: 'bottom', overlayX: 'start', overlayY: 'top', offsetY: 4 },
   { originX: 'start', originY: 'top', overlayX: 'start', overlayY: 'bottom', offsetY: -4 },
 ];
+
+const LEFT_EDGE_POSITIONS = DROPDOWN_POSITIONS.filter(({ overlayX }) => overlayX === 'start');
 
 // A point origin collapses every corner onto the cursor, so the four entries
 // only differ in which way the panel unfolds when it would leave the viewport.
@@ -115,6 +121,7 @@ let disabledReasonMenuSeq = 0;
             [class.gr-menu__item--danger]="item.danger"
             [disabled]="item.disabled"
             [grTooltip]="item.disabledReason ?? ''"
+            tooltipPosition="left"
             [attr.aria-disabled]="item.disabledReason ? 'true' : null"
             [attr.aria-describedby]="item.disabledReason ? reasonId : null"
             (click)="run(item)"
@@ -163,7 +170,9 @@ export class MenuComponent implements OnDestroy {
   }
 
   show(origin: HTMLElement): void {
-    this.attach(origin, DROPDOWN_POSITIONS);
+    const strategy = this.attach(origin, DROPDOWN_POSITIONS);
+    const leftEdge = origin.getBoundingClientRect().right - this.ref!.overlayElement.offsetWidth;
+    if (leftEdge < menuEdgeMargin) strategy.withPositions(LEFT_EDGE_POSITIONS);
   }
 
   /** Opens the menu at the cursor, replacing the browser's own context menu. */
@@ -181,14 +190,20 @@ export class MenuComponent implements OnDestroy {
   private attach(
     origin: FlexibleConnectedPositionStrategyOrigin,
     positions: ConnectedPosition[],
-  ): void {
+  ): FlexibleConnectedPositionStrategy {
     this.hide();
     this.expandedTopLevelItemIndex.set(null);
     this.returnFocus = origin instanceof HTMLElement ? origin : undefined;
+    const positionStrategy = this.overlay
+      .position()
+      .flexibleConnectedTo(origin)
+      .withFlexibleDimensions(false)
+      .withViewportMargin(menuEdgeMargin)
+      .withPositions(positions);
     this.ref = this.overlay.create({
       panelClass: 'gr-menu-panel',
       scrollStrategy: this.overlay.scrollStrategies.reposition(),
-      positionStrategy: this.overlay.position().flexibleConnectedTo(origin).withPositions(positions),
+      positionStrategy,
     });
     this.ref.outsidePointerEvents().subscribe((event) => {
       if (event.type === 'auxclick' && event.button === 2) return;
@@ -198,9 +213,11 @@ export class MenuComponent implements OnDestroy {
     });
     this.ref.keydownEvents().subscribe((e) => this.onKeydown(e));
     this.ref.attach(new TemplatePortal(this.panel(), this.vcr));
+    shiftPaneForScrollbarGutter(this.ref);
     this.openState.set(true);
     const panel = this.ref.overlayElement;
     afterNextRender(() => this.items(panel)[0]?.focus(), { injector: this.injector });
+    return positionStrategy;
   }
 
   hide(): void {

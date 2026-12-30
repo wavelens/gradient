@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+import { FlexibleConnectedPositionStrategy } from '@angular/cdk/overlay';
 import { Component, signal } from '@angular/core';
 import { TestBed } from '@angular/core/testing';
 import { TooltipDirective } from './tooltip.directive';
@@ -22,6 +23,25 @@ function render() {
   const fixture = TestBed.createComponent(HostComponent);
   fixture.detectChanges();
   return { fixture, target: () => fixture.nativeElement.querySelector('.target') as HTMLElement };
+}
+
+@Component({
+  standalone: true,
+  imports: [TooltipDirective],
+  template: `
+    <button class="outside" grTooltip="Reason" tooltipPosition="right">Run</button>
+    <ul class="gr-menu" id="menu"><li><ul class="gr-menu__submenu" id="submenu"><li><button class="in-submenu" grTooltip="Reason" tooltipPosition="right">Run</button></li></ul></li></ul>
+  `,
+})
+class SidePositionsHostComponent {}
+
+function triedPositions(selector: string) {
+  const positions = vi.spyOn(FlexibleConnectedPositionStrategy.prototype, 'withPositions');
+  onTestFinished(() => void vi.restoreAllMocks());
+  const fixture = TestBed.createComponent(SidePositionsHostComponent);
+  fixture.detectChanges();
+  (fixture.nativeElement as HTMLElement).querySelector(selector)!.dispatchEvent(new MouseEvent('mouseenter'));
+  return positions.mock.calls[0][0].map(({ originX, originY, offsetY }) => [originX, originY, offsetY]);
 }
 
 const tip = () => document.querySelector('.gr-tooltip');
@@ -82,6 +102,18 @@ describe('TooltipDirective', () => {
     target().dispatchEvent(new MouseEvent('mouseenter'));
     fixture.detectChanges();
     expect(document.querySelectorAll('.gr-tooltip')).toHaveLength(1);
+  });
+
+  it('is tried at the side first, then below and above its host', () => {
+    expect(triedPositions('.outside')).toEqual([['end', 'center', undefined], ['start', 'center', undefined], ['center', 'bottom', 6], ['center', 'top', -6]]);
+  });
+
+  it('is never placed over an item of a menu, not even from a submenu', () => {
+    const box = (top: number, bottom: number) => new DOMRect(0, top, 100, bottom - top);
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+      return this.id === 'menu' ? box(100, 400) : this.id === 'submenu' ? box(200, 300) : box(210, 240);
+    });
+    expect(triedPositions('.in-submenu').slice(2)).toEqual([['center', 'bottom', 166], ['center', 'top', -116]]);
   });
 
   it('is torn down with the host', () => {

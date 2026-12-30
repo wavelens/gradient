@@ -3,9 +3,10 @@ SPDX-FileCopyrightText: 2026 Wavelens GmbH <info@wavelens.io>
 SPDX-License-Identifier: AGPL-3.0-only
 -->
 
-<div class="tab-switch" role="tablist" [attr.aria-label]="ariaLabel() || null" (keydown)="selectAndFocusTabOnTabListKeydown($event)">
+<div #tabList class="tab-switch" [class.has-underlined-tabs]="underlineTabs()" [class.gr-scroll-fade-row]="underlineTabs()" role="tablist" [attr.aria-label]="ariaLabel() || null" (keydown)="selectAndFocusTabOnTabListKeydown($event)">
   @for (option of options(); track $index) {
     <button
+      #tab
       type="button"
       role="tab"
       class="tab-switch__tab"
@@ -15,6 +16,9 @@ SPDX-License-Identifier: AGPL-3.0-only
       [disabled]="isDisabled()"
       (click)="pick(option)"
     >
+      @if (colorOf(option); as color) {
+        <i aria-hidden="true" [style.background]="color"></i>
+      }
       {{ labelOf(option) }}
     </button>
   }

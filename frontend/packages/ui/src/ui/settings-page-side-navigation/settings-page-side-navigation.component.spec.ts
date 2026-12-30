@@ -20,7 +20,6 @@ const projectLinks: VerticalNavigationLink[] = [
 ];
 
 async function renderAt(url: string, links: VerticalNavigationLink[]) {
-  HTMLElement.prototype.scrollIntoView ??= () => {};
   TestBed.configureTestingModule({ providers: [provideRouter([{ path: '**', component: PageComponent }])] });
   await TestBed.inject(Router).navigateByUrl(url);
   const fixture = TestBed.createComponent(SettingsPageSideNavigationComponent);
@@ -56,13 +55,15 @@ describe('gr-settings-page-side-navigation', () => {
   });
 
   it('Badge on a different link -> scroll the link of the current page back to the center', async () => {
-    const scrolledElements: HTMLElement[] = [];
-    const original = HTMLElement.prototype.scrollIntoView;
-    HTMLElement.prototype.scrollIntoView = function (this: HTMLElement) {
-      scrolledElements.push(this);
-    };
+    const scrollTo = HTMLElement.prototype.scrollTo;
+    const scrolled = vi.fn();
+    HTMLElement.prototype.scrollTo = scrolled;
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+      return this.textContent?.trim().endsWith('Workers') && this.tagName === 'A' ? new DOMRect(300, 0, 100, 40) : new DOMRect(0, 0, 200, 40);
+    });
     onTestFinished(() => {
-      HTMLElement.prototype.scrollIntoView = original;
+      HTMLElement.prototype.scrollTo = scrollTo;
+      vi.restoreAllMocks();
     });
     const withoutBadge = projectLinks.map(({ badge: _badge, ...link }) => link);
     TestBed.configureTestingModule({ providers: [provideRouter([{ path: '**', component: PageComponent }])] });
@@ -72,13 +73,13 @@ describe('gr-settings-page-side-navigation', () => {
     fixture.componentRef.setInput('links', withoutBadge);
     fixture.detectChanges();
     await fixture.whenStable();
-    scrolledElements.length = 0;
+    scrolled.mockClear();
 
     fixture.componentRef.setInput('links', projectLinks);
     fixture.detectChanges();
     await fixture.whenStable();
 
-    expect(scrolledElements.at(-1)?.textContent).toContain('Workers');
+    expect(scrolled).toHaveBeenLastCalledWith({ left: 250 });
   });
 
   it('renders nothing when there is only one page to link to', async () => {

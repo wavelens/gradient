@@ -5,6 +5,8 @@
  */
 
 import { Component, ElementRef, OnDestroy, booleanAttribute, computed, effect, inject, input, ChangeDetectionStrategy } from '@angular/core';
+import { BadgeComponent } from '../badge/badge.component';
+import { IconComponent } from '../icon/icon.component';
 import { TooltipDirective, TooltipOverlay } from '../tooltip/tooltip.directive';
 
 export type ButtonSeverity = 'primary' | 'secondary' | 'danger';
@@ -16,6 +18,7 @@ let disabledReasonSpanSeq = 0;
 @Component({
   selector: 'button[grButton], a[grButton]',
   standalone: true,
+  imports: [BadgeComponent, IconComponent],
   template: `
     @if (loading()) {
       <span class="gr-button__spinner" aria-hidden="true"></span>
@@ -26,6 +29,16 @@ let disabledReasonSpanSeq = 0;
       <span class="gr-button__label">{{ label() }}</span>
     }
     <ng-content />
+    @if (badge() || badgeWarning()) {
+      <span class="gr-button__badge">
+        @if (badge()) {
+          <gr-badge>{{ badge() }}</gr-badge><span class="gr-button__badge-label sr-only"> {{ badgeLabel() }}</span>
+        }
+        @if (badgeWarning(); as warning) {
+          <gr-icon name="warning" size="sm" /><span class="gr-button__badge-label sr-only"> {{ warning }}</span>
+        }
+      </span>
+    }
     @if (!loading() && icon() && iconPos() === 'right') {
       <span class="gr-button__icon material-symbols-outlined" aria-hidden="true">{{ icon() }}</span>
     }
@@ -61,6 +74,9 @@ export class ButtonComponent implements OnDestroy {
   loading = input(false, { transform: booleanAttribute });
   text = input(false, { transform: booleanAttribute });
   disabledReason = input<string | null | undefined>(null);
+  badge = input(0);
+  badgeLabel = input('');
+  badgeWarning = input<string | null>(null);
 
   protected disabledReasonDescriptionId = `gr-button-disabled-reason-${disabledReasonSpanSeq++}`;
   protected blocked = computed(() => this.loading() || !!this.disabledReason());

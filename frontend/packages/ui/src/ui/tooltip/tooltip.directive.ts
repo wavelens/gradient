@@ -12,6 +12,7 @@ import {
 } from '@angular/cdk/overlay';
 import { ComponentPortal } from '@angular/cdk/portal';
 import { disposeAnimated } from '../overlay/overlay-animation';
+import { shiftPaneForScrollbarGutter } from '../overlay/overlay-scrollbar-gutter';
 import { DOCUMENT } from '@angular/common';
 import {
   ChangeDetectionStrategy,
@@ -35,6 +36,8 @@ const POSITIONS: Record<TooltipPosition, ConnectedPosition> = {
   left: { originX: 'start', originY: 'center', overlayX: 'end', overlayY: 'center', offsetX: -6 },
   right: { originX: 'end', originY: 'center', overlayX: 'start', overlayY: 'center', offsetX: 6 },
 };
+
+const FALLBACKS: Record<TooltipPosition, TooltipPosition> = { top: 'bottom', bottom: 'top', left: 'right', right: 'left' };
 
 @Component({
   selector: 'gr-tooltip-panel',
@@ -102,14 +105,25 @@ export class TooltipOverlay {
     this.ref = this.overlay.create({
       positionStrategy: this.positions
         .flexibleConnectedTo(this.host)
-        .withPositions([POSITIONS[position], POSITIONS.bottom]),
+        .withPositions([POSITIONS[position], POSITIONS[FALLBACKS[position]], ...this.positionsTriedLast()]),
       scrollStrategy: this.overlay.scrollStrategies.close(),
       panelClass: 'gr-tooltip-overlay',
     });
     this.panel = this.ref.attach(new ComponentPortal(TooltipPanelComponent));
+    shiftPaneForScrollbarGutter(this.ref, this.ref.hostElement);
     this.update(text);
     // A disabled host doesn't fire mouseleave. Listeners on the document watch the pointer target instead.
     this.document.addEventListener('pointermove', this.hideWhenPointerLeavesHost, { passive: true });
+  }
+
+  private positionsTriedLast(): ConnectedPosition[] {
+    const item = this.host.nativeElement.getBoundingClientRect();
+    const menu = this.host.nativeElement.closest('.gr-menu')?.getBoundingClientRect();
+    if (!menu) return [POSITIONS.bottom, POSITIONS.top];
+    return [
+      { ...POSITIONS.bottom, offsetY: menu.bottom - item.bottom + 6 },
+      { ...POSITIONS.top, offsetY: menu.top - item.top - 6 },
+    ];
   }
 
   hide(): void {

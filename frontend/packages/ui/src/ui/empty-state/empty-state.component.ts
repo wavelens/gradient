@@ -25,6 +25,7 @@ export class EmptyStateComponent {
   actionLabel = input<string>();
   /// Renders without the boxed background, for use inside panels.
   flat = input(false, { transform: booleanAttribute });
+  titleAsParagraph = input(false, { transform: booleanAttribute });
   actionClick = output<void>();
 
   onActionClick(): void {

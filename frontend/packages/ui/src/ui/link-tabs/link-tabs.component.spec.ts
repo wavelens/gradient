@@ -14,12 +14,17 @@ class PageComponent {}
 
 async function renderTabsOnInvitesPage(tabs: LinkTab[]) {
   const scrolled: { element: HTMLElement; options: unknown }[] = [];
-  const original = HTMLElement.prototype.scrollIntoView;
-  HTMLElement.prototype.scrollIntoView = function (this: HTMLElement, options) {
+  const { scrollTo, scrollIntoView } = HTMLElement.prototype;
+  const record = function (this: HTMLElement, options?: unknown) {
     scrolled.push({ element: this, options });
   };
+  Object.assign(HTMLElement.prototype, { scrollTo: record, scrollIntoView: record });
+  vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+    return this.classList.contains('is-active') ? new DOMRect(300, 900, 100, 40) : new DOMRect(20, 900, 200, 40);
+  });
   onTestFinished(() => {
-    HTMLElement.prototype.scrollIntoView = original;
+    Object.assign(HTMLElement.prototype, { scrollTo, scrollIntoView });
+    vi.restoreAllMocks();
   });
   TestBed.configureTestingModule({
     providers: [provideRouter([{ path: '**', component: PageComponent }])],
@@ -38,7 +43,7 @@ async function renderTabsOnInvitesPage(tabs: LinkTab[]) {
 }
 
 describe('gr-link-tabs', () => {
-  it('scrolls the active tab to the middle of the row, clear of the edge fade', async () => {
+  it('scrolls the active tab to the middle of the row, clear of the edge fade and never the page', async () => {
     const { fixture, scrolled } = await renderTabsOnInvitesPage([
       { label: 'Profile', link: ['/settings', 'profile'] },
       { label: 'Invites', link: ['/settings', 'invites'] },
@@ -46,7 +51,8 @@ describe('gr-link-tabs', () => {
 
     const active = (fixture.nativeElement as HTMLElement).querySelector('.is-active');
     expect(active?.textContent).toBe('Invites');
-    expect(scrolled.map((call) => call.options)).toContainEqual({ block: 'nearest', inline: 'center' });
+    expect(scrolled.at(-1)).toEqual({ element: active?.closest('nav'), options: { left: 230 } });
+    expect(new Set(scrolled.map(({ element }) => element)).size).toBe(1);
   });
 
   it('scrolls the active tab back into view after its label changes', async () => {
@@ -64,7 +70,7 @@ describe('gr-link-tabs', () => {
 
     const active = (fixture.nativeElement as HTMLElement).querySelector<HTMLElement>('.is-active');
     expect(active?.textContent).toBe('Invites (6)');
-    expect(scrolled.at(-1)?.element).toBe(active);
+    expect(scrolled.at(-1)).toEqual({ element: active?.closest('nav'), options: { left: 230 } });
   });
 
   it.each([
@@ -87,7 +93,6 @@ describe('gr-link-tabs', () => {
       { label: 'Invites', link: ['/settings', 'invites'] },
     ]);
     const root = fixture.nativeElement as HTMLElement;
-    const active = root.querySelector<HTMLElement>('.is-active');
     const resized = target(root);
     expect(resized).not.toBeNull();
     const watch = observed.filter((entry) => entry.target === resized).at(-1);
@@ -96,6 +101,6 @@ describe('gr-link-tabs', () => {
 
     watch?.notify();
 
-    expect(scrolled).toEqual([{ element: active, options: { block: 'nearest', inline: 'center' } }]);
+    expect(scrolled).toEqual([{ element: root.querySelector('nav'), options: { left: 230 } }]);
   });
 });

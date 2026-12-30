@@ -18,6 +18,7 @@ import { TabSwitchComponent } from './tab-switch.component';
       [options]="windows"
       optionLabel="label"
       optionValue="value"
+      [optionColor]="colorKey()"
       [ngModel]="window()"
       (ngModelChange)="window.set($event)"
       name="window"
@@ -26,9 +27,10 @@ import { TabSwitchComponent } from './tab-switch.component';
 })
 class HostComponent {
   window = signal('hours');
+  colorKey = signal<string | undefined>(undefined);
   windows = [
     { label: 'Minutes', value: 'minutes' },
-    { label: 'Hours', value: 'hours' },
+    { label: 'Hours', value: 'hours', color: 'rgb(1, 2, 3)' },
     { label: 'Days', value: 'days' },
   ];
 }
@@ -48,6 +50,16 @@ describe('gr-tab-switch', () => {
   it('renders one tab per option', async () => {
     const { tabs } = await render();
     expect(tabs().map((t) => t.textContent?.trim())).toEqual(['Minutes', 'Hours', 'Days']);
+  });
+
+  it('shows a hidden color square only for options with a color', async () => {
+    const { fixture, tabs } = await render();
+    expect(tabs().flatMap((tab) => [...tab.children])).toEqual([]);
+    fixture.componentInstance.colorKey.set('color');
+    fixture.detectChanges();
+    const squares = tabs().flatMap((tab) => [...tab.querySelectorAll('i')]);
+    expect(squares.map((square) => [square.style.background, square.getAttribute('aria-hidden')])).toEqual([['rgb(1, 2, 3)', 'true']]);
+    expect(squares[0].parentElement?.textContent?.trim()).toBe('Hours');
   });
 
   it('marks the selected option', async () => {
