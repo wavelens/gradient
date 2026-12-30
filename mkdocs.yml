@@ -71,7 +71,7 @@ nav:
       - Connect Gitea or Forgejo: guides/gitea.md
       - Connect GitLab: guides/gitlab.md
       - Build Before Pushing: guides/build-before-push.md
-      - Build over SSH: guides/build-over-ssh.md
+      - Build Remotely: guides/build-remotely.md
       - Share a Cache: guides/share-a-cache.md
       - Upload NARs: guides/upload-nars.md
       - Artefacts: guides/artefacts.md

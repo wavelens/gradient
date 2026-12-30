@@ -10,7 +10,7 @@ Browser terminals, SSH logins and port forwards into a running exec job.
 **Requirements:**
 
 - An exec worker with `exec.allow.ssh = true`, see [Set Up an Exec Worker](worker.md)
-- The SSH server and a key for SSH logins, see [Build over SSH](../guides/build-over-ssh.md)
+- The SSH server and a key for SSH logins, see [Build Remotely](../guides/build-remotely.md)
 
 ## 1. Allow Terminals { #ssh-and-terminal }
 
@@ -106,6 +106,6 @@ Click **Keep VM running** on the job page to hold the guest up after the program
 
 ## Next Steps
 
-- [Build over SSH](../guides/build-over-ssh.md): SSH server and key setup
+- [Build Remotely](../guides/build-remotely.md): SSH server and key setup
 - [Members and Roles](../ui/members-and-roles.md): `openJobTerminal` permission
 - [Spread a Job over Workers](multi-node.md): node logins

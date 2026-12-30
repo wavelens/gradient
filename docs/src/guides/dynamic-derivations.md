@@ -88,8 +88,8 @@ Generating builds behave like [Imported Derivations](../concepts/evaluations-and
 
 ## Limits
 
-- Dynamic derivations over [SSH](build-over-ssh.md) end with the error `dynamic derivations are not supported over SSH`.
-- Floating content-addressed derivations get no support over [SSH](build-over-ssh.md) either.
+- Dynamic derivations over [SSH](build-remotely.md) end with the error `dynamic derivations are not supported over SSH`.
+- Floating content-addressed derivations get no support over [SSH](build-remotely.md) either.
 
 ## Next steps
 
