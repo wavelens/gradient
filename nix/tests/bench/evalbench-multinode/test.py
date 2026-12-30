@@ -8,6 +8,10 @@ from datetime import timedelta
 
 EVALUATED = {"Completed", "Failed"}
 EVALUATION_STATUS_NAME_TO_DATABASE_VALUE = {"Building": 3, "Waiting": 4, "Completed": 5, "Failed": 6}
+EXPECTED_FLAKE_COUNTS_BY_TASK = {"large": 192, "small": 1}
+ONLY_WHOLE_EVALUATION_ERRORS = (
+    " AND (source IS NULL OR source NOT LIKE 'nix-eval:%') AND message NOT LIKE '% more attributes failed. %'"
+)
 EVAL_TIMEOUT = 900
 # Eval cache segment uploads add one compaction delivery to the queue, due after 15 minutes. Waiting for that delivery can leave each phase idle. Leased rows move next_attempt_at forward, so a filter on due time can skip deliveries that are still in progress.
 EVAL_CACHE_COMPACT_PENDING_DELIVERY_KIND = 7
@@ -347,7 +351,14 @@ def save_eval_costs(label):
     return costs
 
 
-def assert_clean_evaluation(eval_id):
+def split_decision(eval_id):
+    return server.succeed(
+        "journalctl -u gradient-server -o cat --no-pager | grep -F 'eval_split::create:'"
+        f" | grep -F 'evaluation_id={eval_id}' | sed -e 's/.*eval_split::create: //' -e 's/ evaluation_id=[^ ]*//' || true"
+    ).strip()
+
+
+def assert_clean_evaluation(eval_id, task, status):
     evaluation_job_count = int(psql(
         f"SELECT count(*) FROM dispatched_job WHERE evaluation_id = '{eval_id}' AND kind = 0"
     ))
@@ -360,14 +371,24 @@ def assert_clean_evaluation(eval_id):
         f"SELECT count(*) FROM dispatched_job WHERE evaluation_id = '{eval_id}' AND kind = 1"
     ))
     assert dispatched_build_job_count == 0, f"only-evaluate evaluation {eval_id} dispatched {dispatched_build_job_count} build job(s)"
-    entry_point_count = int(psql(f"SELECT count(*) FROM entry_point WHERE evaluation = '{eval_id}'"))
-    assert entry_point_count > 0, f"evaluation {eval_id} recorded no entry points"
     evaluation_error_messages = psql(
         "SELECT coalesce(source, '<none>') || ': ' || message FROM evaluation_message"
-        f" WHERE evaluation = '{eval_id}' AND level = 0 AND (source IS NULL OR source NOT LIKE 'nix-eval:%')"
-        " AND message NOT LIKE '% more attributes failed. %'"
+        f" WHERE evaluation = '{eval_id}' AND level = 0"
+        + (ONLY_WHOLE_EVALUATION_ERRORS if task == "nixpkgs" else "")
     )
-    assert not evaluation_error_messages, f"evaluation {eval_id} recorded evaluation-wide errors:\n{evaluation_error_messages}"
+    assert (status == "Completed" or task == "nixpkgs") and not evaluation_error_messages, (
+        f"evaluation {eval_id} {status}:\n{evaluation_error_messages}"
+    )
+    entry_point_count = int(psql(f"SELECT count(*) FROM entry_point WHERE evaluation = '{eval_id}'"))
+    if task == "nixpkgs":
+        assert entry_point_count > 10_000, (
+            f"evaluation {eval_id} of {task} stored only {entry_point_count} entry points, more than 10000 expected"
+        )
+    else:
+        expected = EXPECTED_FLAKE_COUNTS_BY_TASK[task]
+        assert entry_point_count == expected, (
+            f"Evaluation of {task} for {eval_id} saved {entry_point_count} entry points instead of {expected}"
+        )
 
 
 def wait_until_delivered():
@@ -391,9 +412,8 @@ def measure(token, task):
     eval_id = api("POST", f"tasks/project/{task}/evaluate", token, body={})["id"]
     label = f"{task}-{workers}"
     captured = {}
-    accepted_final_statuses = {"Completed"} if task == "small" else EVALUATED
     try:
-        status = wait_for_status(token, eval_id, accepted_final_statuses, timeout=EVAL_TIMEOUT, poll=2)
+        status = wait_for_status(token, eval_id, EVALUATED, timeout=EVAL_TIMEOUT, poll=2)
         wait_until_delivered()
     finally:
         captured["load"] = save_vm_load(label, load_before)
@@ -405,7 +425,7 @@ def measure(token, task):
         captured["costs"] = save_eval_costs(label)
         save_job_phases(label, eval_id)
         save_shards(label, eval_id)
-    assert_clean_evaluation(eval_id)
+    assert_clean_evaluation(eval_id, task, status)
     statements = int(psql(
         "SELECT coalesce(sum(s.calls), 0) FROM pg_stat_statements s"
         " JOIN pg_roles r ON r.oid = s.userid WHERE r.rolname = 'gradient'"
@@ -424,6 +444,7 @@ def measure(token, task):
         "statements": statements,
         "shards": shards,
         "jobs": jobs,
+        "split_decision": split_decision(eval_id),
         "phases": phases,
         "shard_timings": shard_timings(eval_id),
         "status": status,
@@ -432,14 +453,14 @@ def measure(token, task):
     return result
 
 
-def write_summary(runs, small):
+def write_summary(runs, small, nixpkgs=None):
     out = pathlib.Path(server.out_dir)
-    (out / "summary.json").write_text(json.dumps({"runs": runs, "small": small}, indent=2))
-    text = report.render(runs, small)
+    (out / "summary.json").write_text(json.dumps({"runs": runs, "small": small, "nixpkgs": nixpkgs}, indent=2))
+    text = report.render(runs, small, nixpkgs)
     (out / "summary.txt").write_text(text)
     failed = report.verdicts(runs, small)
     (out / "report").mkdir(exist_ok=True)
-    (out / "report" / "index.html").write_text(page.render(runs, small, failed, out))
+    (out / "report" / "index.html").write_text(page.render(runs, small, failed, out, nixpkgs))
     print(text)
     below = report.speedup_below_target_lines(runs)
     if below:
@@ -470,6 +491,13 @@ def measure_small(token, runs):
     return small
 
 
+def measure_nixpkgs(token, runs, small):
+    bump("nixpkgs")
+    reset_workers()
+    use_workers(token, 1)
+    write_summary(runs, small, measure(token, "nixpkgs"))
+
+
 assert_enough_cpus()
 start_all()
 pin_vms()
@@ -486,6 +514,7 @@ server.succeed(f"{GIT} config --global --add safe.directory '*'")
 server.succeed(f"{GIT} config --global init.defaultBranch main")
 server.succeed(f"{GIT} config --global user.email 'nixos@localhost' && {GIT} config --global user.name 'NixOS test'")
 seed("large")
+seed("nixpkgs")
 seed("small")
 psql("CREATE EXTENSION IF NOT EXISTS pg_stat_statements;")
 token = login()
@@ -500,6 +529,7 @@ try:
 
     runs = measure_large(token)
     small = measure_small(token, runs) if MEASURE_SMALL_FLAKE else {}
+    measure_nixpkgs(token, runs, small)
 finally:
     sync_vm_disks()
 out = pathlib.Path(server.out_dir)

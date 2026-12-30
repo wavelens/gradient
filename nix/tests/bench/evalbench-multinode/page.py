@@ -226,10 +226,12 @@ def anchor(title):
     return "".join(c if c.isalnum() else "-" for c in title.lower())
 
 
-def render(runs, small, failed, out_dir=None):
+def render(runs, small, failed, out_dir=None, nixpkgs=None):
     titled = [(f"N={n}", runs[n]) for n in sorted(runs)]
     if report.small_complete(small):
         titled += [(f"Small Flake, {label}", small[label]) for label in ("standalone", "multinode")]
+    if nixpkgs:
+        titled.append(("Nixpkgs Flake", nixpkgs))
     nav = "<nav>" + "".join(f'<a href="#{anchor(title)}">{escape(title)}</a>' for title, _ in titled) + "</nav>"
     sections = nav + "".join(run_section(title, run, out_dir) for title, run in titled)
     speedup = (f"<h2>Speedup</h2>{worker_speedup_target_card(runs)}"

@@ -35,6 +35,10 @@ def jobs_text(jobs):
     return f"{jobs} job" if jobs == 1 else f"{jobs} jobs"
 
 
+def jobs_and_split_decision(run):
+    return f"ran on {jobs_text(run['jobs'])}: {run['split_decision'] or 'no split decision in the server log'}"
+
+
 def speedup_below_target_lines(runs):
     if 1 not in runs:
         return []
@@ -47,7 +51,7 @@ def failure_lines_for_worker_counts_above_one_with_single_job(runs):
     if 1 not in runs:
         return []
 
-    return [f"N={n}: ran on {jobs_text(runs[n]['jobs'])}"
+    return [f"N={n}: {jobs_and_split_decision(runs[n])}"
             for n in sorted(n for n in runs if n > 1) if runs[n]["jobs"] <= 1]
 
 
@@ -65,7 +69,7 @@ def small_verdicts(small):
         failed.append(f"small flake: {get_evaluation_duration_milliseconds(multinode)} ms with 4 workers up,"
                       f" {get_evaluation_duration_milliseconds(standalone)} ms standalone")
     if multinode["jobs"] != 1:
-        failed.append(f"small flake: ran on {jobs_text(multinode['jobs'])}")
+        failed.append(f"small flake: {jobs_and_split_decision(multinode)}")
 
     return failed
 
@@ -82,7 +86,7 @@ def run_line(runs, n):
             f"  {run['statements']:7} statements  {run['shards']:4} shards  {jobs_text(run['jobs'])}")
 
 
-def render(runs, small):
+def render(runs, small, nixpkgs=None):
     lines = [run_line(runs, n) for n in sorted(runs)]
     if small_complete(small):
         standalone, multinode = small["standalone"], small["multinode"]
@@ -90,5 +94,9 @@ def render(runs, small):
                      f" {get_evaluation_duration_milliseconds(multinode) / 1000:.1f} s with 4 workers up on {jobs_text(multinode['jobs'])}"
                      f"  worker phase {standalone[WORKERS_EVALUATION_PHASE_SPAN_MS_KEY] / 1000:.1f} s standalone,"
                      f" {multinode[WORKERS_EVALUATION_PHASE_SPAN_MS_KEY] / 1000:.1f} s with 4 workers up")
+
+    if nixpkgs:
+        lines.append(f"nixpkgs flake: end-to-end {get_evaluation_duration_milliseconds(nixpkgs) / 1000:.1f} s,"
+                     f" worker phase {nixpkgs[WORKERS_EVALUATION_PHASE_SPAN_MS_KEY] / 1000:.1f} s on {jobs_text(nixpkgs['jobs'])}")
 
     return "\n".join(lines) + "\n"

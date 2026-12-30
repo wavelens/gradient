@@ -7,10 +7,13 @@ import unittest
 from report import evaluation_phase_span_milliseconds, render, speedup_below_target_lines, verdicts
 
 
+SPLIT_DECISION = "evaluation kept on one worker: a split is not predicted to be faster single_worker_lower_median_ms=24919.9 split_eval_ms=36504.4"
+
+
 def run(end_to_end, statements=500, shards=4, jobs=1, phase_span=None):
     return {"evaluation_request_to_building_started_ms": end_to_end,
             "workers_evaluation_phase_span_ms": end_to_end if phase_span is None else phase_span,
-            "statements": statements, "shards": shards, "jobs": jobs}
+            "statements": statements, "shards": shards, "jobs": jobs, "split_decision": SPLIT_DECISION}
 
 
 def ph(phase, start_ms, end_ms, offset_ms=0):
@@ -31,7 +34,7 @@ class ReportTest(unittest.TestCase):
 
     def test_a_split_that_never_happened_fails(self):
         runs = {1: run(100_000), 2: run(50_000, jobs=1)}
-        self.assertIn("N=2: ran on 1 job", verdicts(runs))
+        self.assertEqual(verdicts(runs), [f"N=2: ran on 1 job: {SPLIT_DECISION}"])
 
     def test_phase_span_covers_both_eval_phases_of_every_job(self):
         self.assertEqual(evaluation_phase_span_milliseconds([
@@ -47,7 +50,7 @@ class ReportTest(unittest.TestCase):
         small = {"standalone": run(10_000, phase_span=20_000), "multinode": run(12_000, jobs=2, phase_span=5_000)}
         self.assertEqual(verdicts(runs, small), [
             "small flake: 12000 ms with 4 workers up, 10000 ms standalone",
-            "small flake: ran on 2 jobs",
+            f"small flake: ran on 2 jobs: {SPLIT_DECISION}",
         ])
 
     def test_small_flake_with_slow_worker_phase_span_and_fast_end_to_end_duration_passes_slowdown_check(self):
@@ -59,6 +62,10 @@ class ReportTest(unittest.TestCase):
         self.assertEqual(render({}, small).splitlines()[-1],
                          "small flake: end-to-end 10.0 s standalone, 10.5 s with 4 workers up on 1 job"
                          "  worker phase 5.0 s standalone, 9.0 s with 4 workers up")
+
+    def test_rendered_summary_lists_the_nixpkgs_flake(self):
+        self.assertEqual(render({}, {}, run(84_000, phase_span=69_000)),
+                         "nixpkgs flake: end-to-end 84.0 s, worker phase 69.0 s on 1 job\n")
 
     def test_a_half_measured_small_flake_renders_the_large_runs_only(self):
         runs = {1: run(100_000)}
