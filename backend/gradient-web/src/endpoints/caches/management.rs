@@ -17,7 +17,7 @@ use crate::endpoints::teams::management::lookup_team_id_by_name_if_user_is_team_
 use crate::error::{WebError, WebResult, require_create_permission};
 use crate::extractors::{JsonBody, Query};
 use crate::helpers::{CreatedEntityResponse, ok_json};
-use crate::names::{CacheDisplayName, CacheName};
+use crate::names::{CacheDisplayName, CacheName, NameAvailabilityQuery};
 use crate::permissions::{
     CachePermission, Permission, cache_mask_grants, cache_mask_to_vec, mask_grants,
 };
@@ -45,7 +45,6 @@ use sea_orm::sea_query::Expr;
 use sea_orm::{
     ColumnTrait, Condition, ConnectionTrait, DatabaseTransaction, DbErr, TransactionTrait,
 };
-use std::collections::HashMap;
 use std::sync::Arc;
 
 fn build_cache_response_body_from_cache_row_owner_team_names_public_key_and_caller_role_permission_mask(
@@ -95,15 +94,14 @@ fn validate_max_storage_gb(value: i64) -> WebResult<i32> {
     tag = "caches",
     summary = "Check cache name availability",
     description = "Returns `true` if the caller can use the name. Returns `false` for a name in use and for a name that is reserved after a rename or deletion.",
-    params(("name" = String, Query)),
+    params(NameAvailabilityQuery),
     responses((status = OK, description = "Availability result", body = bool, content_type = "application/json"), WebError)
 )]
 pub async fn get_cache_name_available(
     state: State<Arc<ServerState>>,
     Extension(user): Extension<MUser>,
-    Query(params): Query<HashMap<String, String>>,
+    Query(NameAvailabilityQuery { name }): Query<NameAvailabilityQuery>,
 ) -> WebResult<Json<BaseResponse<bool>>> {
-    let name = params.get("name").cloned().unwrap_or_default();
     let Ok(name) = CacheName::try_from(name) else {
         return Ok(ok_json(false));
     };

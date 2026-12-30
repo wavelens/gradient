@@ -212,3 +212,38 @@ async fn former_api_path_names_are_free_for_caches_projects_and_teams() {
     }
     instance.db.finish().await;
 }
+
+#[tokio::test]
+async fn name_availability_endpoints_validate_length_and_chars() {
+    let instance = instance_with_project_and_cache().await;
+    let project = rows::project().name;
+    for path in [
+        "/api/v1/cache-name-available".to_string(),
+        "/api/v1/project-name-available".to_string(),
+        "/api/v1/team-name-available".to_string(),
+        format!("/api/v1/projects/{project}/task-name-available"),
+    ] {
+        let request = || {
+            instance
+                .server
+                .get(&path)
+                .add_header("authorization", instance.owner.as_str())
+        };
+        request().await.assert_status(StatusCode::BAD_REQUEST);
+        request()
+            .add_query_param("name", "a".repeat(65))
+            .await
+            .assert_status(StatusCode::BAD_REQUEST);
+
+        for (name, available) in [("a".repeat(64), true), ("A".repeat(64), false)] {
+            let answer = request().add_query_param("name", &name).await;
+            answer.assert_status_ok();
+            assert_eq!(
+                answer.json::<Value>()["message"],
+                available,
+                "{path} {name}"
+            );
+        }
+    }
+    instance.db.finish().await;
+}

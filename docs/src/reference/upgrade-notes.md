@@ -369,6 +369,7 @@ ORDER BY cache.name, stored.package;
 ### REST API
 
 - The old paths hid caches, projects, teams and tasks with names like `public`, so 7 endpoints moved. `GET /caches/public` is now `GET /public-caches`. `GET /projects/public` is now `GET /public-projects`. `GET /teams/all` is now `GET /all-teams`. `GET /caches/available` is now `GET /cache-name-available`. `GET /projects/available` is now `GET /project-name-available`. `GET /teams/available` is now `GET /team-name-available`. `GET /tasks/{project}/available` is now `GET /projects/{project}/task-name-available`.
+- The four endpoints for name availability now reject requests with status 400 when `name` is absent or longer than 64 characters. Earlier, those endpoints returned `false`.
 - The exec log endpoint has a new `limit` parameter and a new `next_offset` field. Clients can load long logs in parts with both.
 - Log searches stop after 10000 hits. `total_matches` can still count all hits.
 - The evaluation list of a task has a new `evaluation_ids` filter.
