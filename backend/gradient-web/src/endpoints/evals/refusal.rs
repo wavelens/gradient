@@ -17,6 +17,8 @@ pub(crate) enum EvaluationRefusal {
     WithoutTask,
     #[error("Another evaluation of the task is running")]
     TaskAlreadyEvaluating,
+    #[error("The build for this SBOM evaluation no longer exists. A restart is impossible.")]
+    BuildEvaluationDeleted,
     #[error("Instance context requires the ManageWorkers permission")]
     ManageWorkersRequired,
     #[error("Too many reports are in progress. Try again in a few minutes.")]
@@ -29,7 +31,8 @@ impl Refusal for EvaluationRefusal {
             Self::StillRunning
             | Self::EvaluationAlreadyFinished
             | Self::WithoutTask
-            | Self::TaskAlreadyEvaluating => RefusalStatus::Conflict,
+            | Self::TaskAlreadyEvaluating
+            | Self::BuildEvaluationDeleted => RefusalStatus::Conflict,
             Self::ManageWorkersRequired => RefusalStatus::Forbidden,
             Self::ReportLimitReached => RefusalStatus::TooManyRequests,
         }
@@ -42,7 +45,25 @@ impl Refusal for EvaluationRefusal {
             | Self::EvaluationAlreadyFinished
             | Self::WithoutTask
             | Self::TaskAlreadyEvaluating
+            | Self::BuildEvaluationDeleted
             | Self::ReportLimitReached => Vec::new(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::http::StatusCode;
+
+    use super::EvaluationRefusal;
+    use crate::error::WebError;
+
+    #[test]
+    fn a_restart_without_the_build_is_a_conflict_that_names_the_restart() {
+        let message = EvaluationRefusal::BuildEvaluationDeleted.to_string();
+        let answer = WebError::from(EvaluationRefusal::BuildEvaluationDeleted);
+
+        assert_eq!(answer.status(), StatusCode::CONFLICT);
+        assert!(message.contains("restart"), "{message}");
     }
 }

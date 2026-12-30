@@ -151,6 +151,7 @@ mod tests {
             commit: String::new(),
             wildcard: String::new(),
             only_evaluate: false,
+            release_ready: false,
             status: gradient_entity::evaluation::EvaluationStatus::EvaluatingFlake,
             previous: None,
             next: None,

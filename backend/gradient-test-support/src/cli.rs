@@ -34,6 +34,9 @@ pub fn test_cli() -> Cli {
             jwt_file: "test-jwt".into(),
         },
         registration: RegistrationArgs { enable: false },
+        sbom: SbomArgs {
+            license_api_address: "https://api.deps.dev/v3".into(),
+        },
         proto: ProtoArgs {
             max_connections: std::num::NonZeroUsize::new(16).expect("non-zero"),
             discoverable: false,

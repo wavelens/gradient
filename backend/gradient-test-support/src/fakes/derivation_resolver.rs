@@ -10,6 +10,7 @@ use gradient_sources::{
     AttrError, DerivationResolver, EvalDependencies, FlakeDiscovery, FlakeEvalTarget,
     FoundDerivations, ResolvedDerivation,
 };
+use gradient_wire::types::{DependencyDescriptionQuery, DerivationMetaReport};
 use std::collections::HashMap;
 use std::sync::Mutex;
 
@@ -22,6 +23,7 @@ pub struct FakeDerivationResolver {
     release_all_idle_evaluators_call_count: Mutex<usize>,
     fingerprint: Option<String>,
     flake_lock: Option<String>,
+    dependency_descriptions: Vec<DerivationMetaReport>,
 }
 
 impl FakeDerivationResolver {
@@ -39,6 +41,13 @@ impl FakeDerivationResolver {
     pub fn with_flake_lock(self, flake_lock: impl Into<String>) -> Self {
         Self {
             flake_lock: Some(flake_lock.into()),
+            ..self
+        }
+    }
+
+    pub fn with_dependency_descriptions(self, descriptions: Vec<DerivationMetaReport>) -> Self {
+        Self {
+            dependency_descriptions: descriptions,
             ..self
         }
     }
@@ -139,6 +148,15 @@ impl DerivationResolver for FakeDerivationResolver {
         self.flake_lock
             .clone()
             .ok_or_else(|| anyhow!("no fake flake.lock"))
+    }
+
+    async fn dependency_descriptions(
+        &self,
+        _eval_target: &FlakeEvalTarget,
+        _query: DependencyDescriptionQuery,
+        _dependencies: &dyn EvalDependencies,
+    ) -> Result<Vec<DerivationMetaReport>> {
+        Ok(self.dependency_descriptions.clone())
     }
 
     async fn release_evaluators(&self) {

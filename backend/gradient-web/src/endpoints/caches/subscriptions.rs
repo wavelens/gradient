@@ -11,7 +11,7 @@ use crate::access::{
 use crate::api_spec::CachePath;
 use crate::audit::Audit;
 use crate::endpoints::invites::check_active_sender_permissions;
-use crate::endpoints::projects::settings::mode_label;
+use crate::endpoints::projects::settings::{insert_project_cache_subscription, mode_label};
 use crate::endpoints::projects::workers::reauth_project_workers;
 use crate::error::{WebError, WebResult};
 use crate::helpers::ok_json;
@@ -287,18 +287,7 @@ pub async fn post_approve_subscription_request(
     if !gradient_db::rows::delete_was_present::<ECacheSubscriptionRequest, _>(&tx, request).await? {
         return Err(WebError::not_found(Resource::SubscriptionRequest));
     }
-    gradient_db::rows::insert::<EProjectCache, _>(
-        &tx,
-        MProjectCache {
-            project: project.id,
-            cache: cache.id,
-            sign_outputs: mode.writes_build_outputs_to_cache(),
-            mode: mode.clone(),
-            ..Default::default()
-        },
-    )
-    .await
-    .map_err(|e| WebError::from_db_err(e, Resource::CacheSubscription))?;
+    insert_project_cache_subscription(&tx, &project, &cache, mode.clone()).await?;
     tx.commit().await?;
     if mode.writes_build_outputs_to_cache() {
         state.wake.run_signature_backfill_now.notify_one();

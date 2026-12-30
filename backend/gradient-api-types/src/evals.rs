@@ -459,6 +459,9 @@ pub struct EvaluationResponse {
     pub commit: String,
     pub wildcard: String,
     pub only_evaluate: bool,
+    #[serde(default)]
+    #[schema(required = true)]
+    pub release_ready: bool,
     pub status: EvaluationStatus,
     pub previous: Option<EvaluationId>,
     pub next: Option<EvaluationId>,

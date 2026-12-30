@@ -8,6 +8,8 @@ use gradient_core::ServerExtensions;
 use gradient_types::Cli;
 
 pub fn main() -> std::io::Result<()> {
+    gradient_sbom_wasm::compile_wasm_from_stdin();
+
     // rustls 0.23 is panicking on a TLS handshake without an installed provider. See issue #232.
     gradient_util::http::init_crypto_provider();
 

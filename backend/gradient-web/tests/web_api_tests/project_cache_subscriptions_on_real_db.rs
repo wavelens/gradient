@@ -12,6 +12,7 @@ use axum_test::TestServer;
 use gradient_db::DbContext;
 use gradient_entity::build::BuildStatus;
 use gradient_entity::evaluation::EvaluationStatus;
+use gradient_entity::pending_delivery::PendingDeliveryKind;
 use gradient_entity::project_cache::CacheSubscriptionMode;
 use gradient_entity::store_path_content_producer::StoredContentVariantProducerKind;
 use gradient_entity::{
@@ -141,6 +142,37 @@ async fn a_cache_admin_approves_a_request_on_a_configured_cache_with_a_lower_mod
     assert_eq!(rows[0].mode, CacheSubscriptionMode::ReadOnly);
     assert!(!rows[0].managed);
     instance.db.finish().await;
+}
+
+#[tokio::test]
+async fn a_new_subscription_queues_the_signing_of_published_sboms_only_with_write_access() {
+    for (mode, queued) in [("ReadWrite", 1), ("WriteOnly", 1), ("ReadOnly", 0)] {
+        for approved_request in [false, true] {
+            let instance =
+                instance_with_project_admin_and_cache_from_server_configuration(true).await;
+            let path = if approved_request {
+                request_subscription(&instance, CacheSubscriptionMode::ReadWrite).await;
+                "/api/v1/caches/test-cache/subscription-requests/test-project"
+            } else {
+                "/api/v1/projects/test-project/subscribe/test-cache"
+            };
+            instance
+                .server
+                .post(path)
+                .add_header("authorization", instance.auth.clone())
+                .json(&json!({ "mode": mode }))
+                .await
+                .assert_status_ok();
+            assert_eq!(subscriptions(&instance).await.len(), 1);
+            let sign = format!(
+                "SELECT payload->>'project' FROM pending_delivery WHERE kind = {}",
+                i16::from(PendingDeliveryKind::SignPublishedSboms)
+            );
+            let projects = instance.db.texts(&sign).await;
+            assert_eq!(projects, vec![rows::project().id.to_string(); queued]);
+            instance.db.finish().await;
+        }
+    }
 }
 
 #[tokio::test]
@@ -416,15 +448,15 @@ const COMPLETED_DEPENDENCY_BUILD_F_OUTPUT_STORE_PATH_HASH: &str =
 const BUILD_G_WAITING_ON_F_DERIVATION_PATH: &str = "22222222222222222222222222222222-g.drv";
 const WAITING_BUILD_G_OUTPUT_STORE_PATH_HASH: &str = "g0g0g0g0g0g0g0g0g0g0g0g0g0g0g0g0";
 
-struct ProjectDeleteWebApiTestSetup {
-    db: TestDatabase,
+pub(super) struct ProjectDeleteWebApiTestSetup {
+    pub(super) db: TestDatabase,
     graph_consistency_check_database_context: DbContext,
-    server: TestServer,
-    auth: String,
-    project_name: String,
+    pub(super) server: TestServer,
+    pub(super) auth: String,
+    pub(super) project_name: String,
 }
 
-async fn start_graph_writer_scheduler_without_startup_recount_and_web_test_server_and_sign_in_project_admin(
+pub(super) async fn start_graph_writer_scheduler_without_startup_recount_and_web_test_server_and_sign_in_project_admin(
     db: TestDatabase,
     deleted_project_evaluation_id: EvaluationId,
 ) -> ProjectDeleteWebApiTestSetup {

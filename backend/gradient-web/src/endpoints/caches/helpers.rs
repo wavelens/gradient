@@ -227,7 +227,7 @@ impl CacheContext {
     }
 }
 
-pub(super) fn cache_client_ip(
+pub(crate) fn cache_client_ip(
     config: &RuntimeConfig,
     headers: &HeaderMap,
     peer: Option<SocketAddr>,

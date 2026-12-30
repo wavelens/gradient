@@ -9,7 +9,7 @@ pub mod artefacts;
 pub mod log;
 mod progress;
 pub mod query;
-mod refusal;
+pub(super) mod refusal;
 pub mod report;
 pub(crate) mod report_limits_and_permits;
 pub mod summary;

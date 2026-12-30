@@ -5,8 +5,8 @@
  */
 
 use crate::access::{
-    CacheAccess, Caller, ProjectAccess, TaskAccess, TeamAccess, load_cache, load_project,
-    load_task, load_team,
+    CacheAccess, Caller, ProjectAccess, TaskAccess, TeamAccess, can_view_project_people,
+    load_cache, load_project, load_task, load_team,
 };
 use crate::authorization::{ApiKeyContext, JobPrincipal, MaybeApiKey, MaybeUser, Principal};
 use crate::error::{WebError, WebResult};
@@ -16,8 +16,11 @@ use crate::resource::Resource;
 use axum::extract::{FromRequestParts, Path};
 use axum::http::request::Parts;
 use gradient_core::ServerState;
-use gradient_db::DbContext;
-use gradient_types::{ApiId, ExecJobId, MCache, MProject, MTask, MTeam, MUser, TeamRole, UserId};
+use gradient_db::exec_jobs::reads::evaluation_of_job;
+use gradient_db::{DbContext, WebDb};
+use gradient_types::{
+    ApiId, ExecJobId, MCache, MProject, MTask, MTeam, MUser, TeamRole, UserId, UserOrApiKey,
+};
 use std::collections::HashMap;
 use std::marker::PhantomData;
 use std::str::FromStr;
@@ -114,6 +117,16 @@ impl WorkCaller {
             Self::User(user) => Some(user.id),
             Self::ApiKey(_) | Self::Job(_) => None,
         }
+    }
+
+    pub(crate) async fn started_by(&self, db: &WebDb) -> WebResult<Option<UserOrApiKey>> {
+        Ok(match self {
+            Self::User(user) => Some(UserOrApiKey::User(user.id)),
+            Self::ApiKey(key) => Some(UserOrApiKey::ApiKey(*key)),
+            Self::Job(job) => evaluation_of_job(db, job.job)
+                .await?
+                .and_then(|evaluation| UserOrApiKey::from_evaluation(&evaluation)),
+        })
     }
 
     pub(crate) fn sender_id(&self) -> String {
@@ -252,6 +265,7 @@ pub mod can {
             ManageNotices,
             ManageProjectApiAndLoginKeys,
             UseSecrets,
+            EditProducts,
             CreateProject,
             ReadSuperuser,
             WriteSuperuser,
@@ -438,6 +452,14 @@ pub struct ProjectScope<R: ProjectRule> {
     rule: PhantomData<R>,
 }
 
+impl<R: ProjectRule> ProjectScope<R> {
+    pub async fn can_view_people(&self) -> WebResult<bool> {
+        let api_key = self.api_key.as_ref();
+        let caller = self.user.caller(api_key);
+        can_view_project_people(&self.db.web_db, caller, api_key, self.project.id).await
+    }
+}
+
 impl<R: ProjectRule> FromRequestParts<Arc<ServerState>> for ProjectScope<R> {
     type Rejection = WebError;
 
@@ -475,6 +497,14 @@ pub struct TaskScope<R: TaskRule> {
     pub db: DbContext,
     pub params: PathParams,
     rule: PhantomData<R>,
+}
+
+impl<R: TaskRule> TaskScope<R> {
+    pub async fn can_view_people(&self) -> WebResult<bool> {
+        let api_key = self.api_key.as_ref();
+        let caller = self.user.caller(api_key);
+        can_view_project_people(&self.db.web_db, caller, api_key, self.project.id).await
+    }
 }
 
 impl<R: TaskRule> FromRequestParts<Arc<ServerState>> for TaskScope<R> {

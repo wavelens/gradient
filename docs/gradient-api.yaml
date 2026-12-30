@@ -3906,6 +3906,41 @@ paths:
           $ref: '#/components/responses/Error'
       security:
       - bearerAuth: []
+  /api/v1/builds/{build}/releases:
+    get:
+      tags:
+      - releases
+      summary: List releases of a build
+      description: List releases that contain packages of the build, with the next release first. Anyone with read access to the build can call this endpoint.
+      operationId: listBuildReleases
+      parameters:
+      - name: build
+        in: path
+        required: true
+        schema:
+          $ref: '#/components/schemas/BuildJobId'
+      responses:
+        '200':
+          description: List of releases
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - error
+                - message
+                properties:
+                  error:
+                    type: boolean
+                  message:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/ReleaseSummary'
+        default:
+          $ref: '#/components/responses/Error'
+      security:
+      - {}
+      - bearerAuth: []
   /api/v1/builds/{build}/retry:
     post:
       tags:
@@ -3980,13 +4015,7 @@ paths:
       tags:
       - builds
       summary: Download the build's SBOM
-      description: |-
-        The endpoint can return CycloneDX 1.6 JSON for the build outputs and all store paths
-        needed to build them. Paths outside the runtime closure of the outputs carry scope
-        `excluded`. Licenses come from `meta.license`. They're known only for entry points.
-        Derivations without a known output path appear under their `.drv` path. Gradient can
-        mark the document with `incomplete` when a runtime path is absent from the cache or
-        Gradient did not record the derivation inputs.
+      description: This endpoint can return the build's SBOM as CycloneDX 1.6 JSON. The document can list packages that the build outputs need at runtime and libraries compiled into them. Specify `build_dependencies=true` to also list build tools with scope `excluded`. The document can include property `gradient:complete`. The value can be `false` if Gradient can't determine everything about a package, for example because Gradient did not read a store path.
       operationId: getBuildSbom
       parameters:
       - name: build
@@ -3994,6 +4023,12 @@ paths:
         required: true
         schema:
           $ref: '#/components/schemas/BuildJobId'
+      - name: build_dependencies
+        in: query
+        description: Add the packages that were only used to build the outputs. They have scope `excluded`. The default value is `false`.
+        required: false
+        schema:
+          type: boolean
       responses:
         '200':
           description: CycloneDX SBOM
@@ -7603,6 +7638,41 @@ paths:
           $ref: '#/components/responses/Error'
       security:
       - bearerAuth: []
+  /api/v1/evals/{evaluation}/releases:
+    get:
+      tags:
+      - releases
+      summary: List releases of an evaluation
+      description: List the releases that use the evaluation, starting with the next release. Anyone with read access to the evaluation can call this endpoint.
+      operationId: listEvaluationReleases
+      parameters:
+      - name: evaluation
+        in: path
+        required: true
+        schema:
+          $ref: '#/components/schemas/EvaluationId'
+      responses:
+        '200':
+          description: List of releases
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - error
+                - message
+                properties:
+                  error:
+                    type: boolean
+                  message:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/ReleaseSummary'
+        default:
+          $ref: '#/components/responses/Error'
+      security:
+      - {}
+      - bearerAuth: []
   /api/v1/evals/{evaluation}/report:
     get:
       tags:
@@ -8864,6 +8934,187 @@ paths:
           $ref: '#/components/responses/Error'
       security:
       - bearerAuth: []
+  /api/v1/products/{product}/changed-releases:
+    get:
+      tags:
+      - releases
+      summary: List releases changed after publishing
+      description: Lists every release of a product whose content changed after its last published SBOM. The response has no limit.
+      operationId: listChangedReleases
+      parameters:
+      - name: product
+        in: path
+        required: true
+        schema:
+          $ref: '#/components/schemas/ProductId'
+      responses:
+        '200':
+          description: List of releases
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - error
+                - message
+                properties:
+                  error:
+                    type: boolean
+                  message:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/ReleaseSummary'
+        default:
+          $ref: '#/components/responses/Error'
+      security:
+      - {}
+      - bearerAuth: []
+  /api/v1/products/{product}/collect:
+    post:
+      tags:
+      - releases
+      summary: Read all releases again
+      description: Read all packages of every release of a product again. Store paths that had no cache also get a retry. Releases keep their current numbers until the end of the new read. The response is `409` with code `release_changed_meanwhile` if the task moved to another project. The response is `409` with code `delete_in_progress` while a deletion by the server of the task or its project is in progress. Callers need the `editProducts` permission.
+      operationId: collectProduct
+      parameters:
+      - name: product
+        in: path
+        required: true
+        schema:
+          $ref: '#/components/schemas/ProductId'
+      responses:
+        '200':
+          description: The product whose releases the server reads again
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - error
+                - message
+                properties:
+                  error:
+                    type: boolean
+                  message:
+                    $ref: '#/components/schemas/ProductResponse'
+        default:
+          $ref: '#/components/responses/Error'
+      security:
+      - bearerAuth: []
+  /api/v1/products/{product}/published-sboms:
+    get:
+      tags:
+      - releases
+      summary: List published SBOMs of a product
+      description: List published SBOMs for all releases of a product in newest-first order. Use `id` from this list to compare a published SBOM with another SBOM. Anyone with read access to the task can call this endpoint.
+      operationId: listProductPublishedSboms
+      parameters:
+      - name: product
+        in: path
+        required: true
+        schema:
+          $ref: '#/components/schemas/ProductId'
+      responses:
+        '200':
+          description: Published SBOMs
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - error
+                - message
+                properties:
+                  error:
+                    type: boolean
+                  message:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/PublishedSbomVersion'
+        default:
+          $ref: '#/components/responses/Error'
+      security:
+      - {}
+      - bearerAuth: []
+  /api/v1/products/{product}/published-updates:
+    post:
+      tags:
+      - releases
+      summary: Publish SBOMs of several releases
+      description: Publish a new SBOM for each release in the request, one at a time, in order. A request can include up to 20 releases. Send more releases in groups. Include `reason` only in incomplete SBOMs. Return one result per release in the same order. The other releases continue after a publish failure for one release. `failure` has the same codes as a request for one release. Callers need `editProducts` permission.
+      operationId: publishReleaseSboms
+      parameters:
+      - name: product
+        in: path
+        required: true
+        schema:
+          $ref: '#/components/schemas/ProductId'
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PublishSbomsRequest'
+        required: true
+      responses:
+        '200':
+          description: One result per release
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - error
+                - message
+                properties:
+                  error:
+                    type: boolean
+                  message:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/ReleaseSbomResult'
+        default:
+          $ref: '#/components/responses/Error'
+      security:
+      - bearerAuth: []
+  /api/v1/products/{product}/releases:
+    get:
+      tags:
+      - releases
+      summary: List older releases of a product
+      description: Up to 50 numbered releases of a product can fit in one response, ordered newest to oldest. Set `before` to the id of the last release in the previous response to get the next releases. A `/tasks/{project}/{task}/products` response can also include some older releases, so the same release can appear in both responses.
+      operationId: listProductReleases
+      parameters:
+      - name: product
+        in: path
+        required: true
+        schema:
+          $ref: '#/components/schemas/ProductId'
+      - name: before
+        in: query
+        description: The ID of the last release in the previous response. Releases in the response come after this ID.
+        required: false
+        schema:
+          $ref: '#/components/schemas/ProductReleaseId'
+      responses:
+        '200':
+          description: One page of releases
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - error
+                - message
+                properties:
+                  error:
+                    type: boolean
+                  message:
+                    $ref: '#/components/schemas/ProductReleasesResponse'
+        default:
+          $ref: '#/components/responses/Error'
+      security:
+      - {}
+      - bearerAuth: []
   /api/v1/project-name-available:
     get:
       tags:
@@ -9005,9 +9256,7 @@ paths:
       tags:
       - projects
       summary: Delete project
-      description: |-
-        Permanently deletes the project and all its resources. Requires
-        the caller to hold the **admin** role in the project.
+      description: Delete a project and all its resources completely. Callers need the **admin** role in the project. The response is `409` with the number of published SBOMs in `published_sboms` if the project has any. Send this number as `delete_published_sboms` to delete them too. This also needs the `editProducts` permission. Another number gets `409` again with the current one. The server won't move tasks to or from the project until the deletion finishes. It also won't allow changes to its products and releases. A second request during deletion gets `409` with code `delete_in_progress`.
       operationId: deleteProject
       parameters:
       - name: project
@@ -9015,6 +9264,14 @@ paths:
         required: true
         schema:
           type: string
+      - name: delete_published_sboms
+        in: query
+        description: Number of published SBOMs that the user agreed to delete with the task or project. The default is 0. The response is `409` with the current number if the number is different.
+        required: false
+        schema:
+          type: integer
+          format: int64
+          minimum: 0
       responses:
         '200':
           description: Deleted
@@ -9359,6 +9616,308 @@ paths:
                     type: boolean
                   message:
                     type: string
+        default:
+          $ref: '#/components/responses/Error'
+      security:
+      - bearerAuth: []
+  /api/v1/projects/{project}/custom-licenses:
+    get:
+      tags:
+      - projects
+      summary: List custom licenses
+      description: Lists the company's own licenses. Answers can use them in addition to the licenses of the SPDX list. Anyone with read access to the project can call this endpoint.
+      operationId: listProjectCustomLicenses
+      parameters:
+      - name: project
+        in: path
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: Licenses by id
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - error
+                - message
+                properties:
+                  error:
+                    type: boolean
+                  message:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/ProjectLicense'
+        default:
+          $ref: '#/components/responses/Error'
+      security:
+      - {}
+      - bearerAuth: []
+    post:
+      tags:
+      - projects
+      summary: Add custom license
+      description: Add a license that isn't on the SPDX list. `license_ref` can't change after creation. The response is `409` if the project already has this id. The caller must have `editProducts` permission.
+      operationId: createProjectCustomLicense
+      parameters:
+      - name: project
+        in: path
+        required: true
+        schema:
+          type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CustomLicenseCreateRequest'
+        required: true
+      responses:
+        '200':
+          description: The new license
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - error
+                - message
+                properties:
+                  error:
+                    type: boolean
+                  message:
+                    $ref: '#/components/schemas/ProjectLicense'
+        default:
+          $ref: '#/components/responses/Error'
+      security:
+      - bearerAuth: []
+  /api/v1/projects/{project}/custom-licenses/{id}:
+    delete:
+      tags:
+      - projects
+      summary: Delete custom license
+      description: Deletes a license. The response is `409` with the names of the packages if answers use the license. The response is `403` for a license from the server configuration. The caller needs the `editProducts` permission.
+      operationId: deleteProjectCustomLicense
+      parameters:
+      - name: project
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: id
+        in: path
+        required: true
+        schema:
+          $ref: '#/components/schemas/CustomLicenseId'
+      responses:
+        '200':
+          description: License deleted
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - error
+                - message
+                properties:
+                  error:
+                    type: boolean
+                  message:
+                    $ref: '#/components/schemas/DeletedResponse'
+        default:
+          $ref: '#/components/responses/Error'
+      security:
+      - bearerAuth: []
+    patch:
+      tags:
+      - projects
+      summary: Change custom license
+      description: Changes the name or the text of a license. Published SBOMs keep the old text. The response is `403` for a license from the server configuration. The caller needs the `editProducts` permission.
+      operationId: updateProjectCustomLicense
+      parameters:
+      - name: project
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: id
+        in: path
+        required: true
+        schema:
+          $ref: '#/components/schemas/CustomLicenseId'
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ChangeCustomLicenseRequest'
+        required: true
+      responses:
+        '200':
+          description: The changed license
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - error
+                - message
+                properties:
+                  error:
+                    type: boolean
+                  message:
+                    $ref: '#/components/schemas/ProjectLicense'
+        default:
+          $ref: '#/components/responses/Error'
+      security:
+      - bearerAuth: []
+  /api/v1/projects/{project}/file-patterns:
+    get:
+      tags:
+      - projects
+      summary: List file patterns
+      description: Lists the file names that count as executable files or archives in this project. Anyone with read access to the project can call this endpoint.
+      operationId: listProjectFilePatterns
+      parameters:
+      - name: project
+        in: path
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: Patterns by name
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - error
+                - message
+                properties:
+                  error:
+                    type: boolean
+                  message:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/ProjectFilePattern'
+        default:
+          $ref: '#/components/responses/Error'
+      security:
+      - {}
+      - bearerAuth: []
+    post:
+      tags:
+      - projects
+      summary: Add file pattern
+      description: Sets whether files whose names match `file_pattern` count as executables or archives in all SBOMs of the project. This setting replaces what the server detected. With both `false` the files count as neither. The caller must have `editProducts` permission.
+      operationId: createProjectFilePattern
+      parameters:
+      - name: project
+        in: path
+        required: true
+        schema:
+          type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateFilePatternRequest'
+        required: true
+      responses:
+        '200':
+          description: The new pattern
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - error
+                - message
+                properties:
+                  error:
+                    type: boolean
+                  message:
+                    $ref: '#/components/schemas/ProjectFilePattern'
+        default:
+          $ref: '#/components/responses/Error'
+      security:
+      - bearerAuth: []
+  /api/v1/projects/{project}/file-patterns/{pattern}:
+    delete:
+      tags:
+      - projects
+      summary: Delete file pattern
+      description: Deletes a pattern. The SBOMs then use what the server detected. The response is `403` for a pattern from the server configuration. Callers need the `editProducts` permission.
+      operationId: deleteProjectFilePattern
+      parameters:
+      - name: project
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: pattern
+        in: path
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: Pattern deleted
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - error
+                - message
+                properties:
+                  error:
+                    type: boolean
+                  message:
+                    $ref: '#/components/schemas/DeletedResponse'
+        default:
+          $ref: '#/components/responses/Error'
+      security:
+      - bearerAuth: []
+    patch:
+      tags:
+      - projects
+      summary: Change file pattern
+      description: Changes the fields in the request. The response is `403` for a pattern from the server configuration. The caller needs the `editProducts` permission.
+      operationId: updateProjectFilePattern
+      parameters:
+      - name: project
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: pattern
+        in: path
+        required: true
+        schema:
+          type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/FilePatternUpdateRequest'
+        required: true
+      responses:
+        '200':
+          description: The changed pattern
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - error
+                - message
+                properties:
+                  error:
+                    type: boolean
+                  message:
+                    $ref: '#/components/schemas/ProjectFilePattern'
         default:
           $ref: '#/components/responses/Error'
       security:
@@ -10028,6 +10587,303 @@ paths:
           $ref: '#/components/responses/Error'
       security:
       - bearerAuth: []
+  /api/v1/projects/{project}/lock-file-parsers:
+    get:
+      tags:
+      - projects
+      summary: List lock file readers
+      description: Call this endpoint to list how the server can read package lists. Readers bundled with the server come first. Project readers for the same filename replace them. Anyone with read access to the project can call this endpoint.
+      operationId: listProjectLockFileParsers
+      parameters:
+      - name: project
+        in: path
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: Readers by name
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - error
+                - message
+                properties:
+                  error:
+                    type: boolean
+                  message:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/LockFileParser'
+        default:
+          $ref: '#/components/responses/Error'
+      security:
+      - {}
+      - bearerAuth: []
+    post:
+      tags:
+      - projects
+      summary: Add lock file reader
+      description: Add a reader for files that match `file_pattern`. Use `settings` or a WebAssembly program in `wasm` to read the file. Files with neither option stay unresolved for the release. A reader with `pname` can apply only to that package and take precedence over other readers. The response is `409` with the names of other readers if these files already have a reader in the project. The worker can read the open release again to find the file. The response is `503` with a `Retry-After` header if the server is still checking another program. The response is `503` without this header if the server can't start the compiler. Callers need `editProducts` permission.
+      operationId: createProjectLockFileParser
+      parameters:
+      - name: project
+        in: path
+        required: true
+        schema:
+          type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateLockFileParserRequest'
+        required: true
+      responses:
+        '200':
+          description: The new reader
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - error
+                - message
+                properties:
+                  error:
+                    type: boolean
+                  message:
+                    $ref: '#/components/schemas/LockFileParser'
+        default:
+          $ref: '#/components/responses/Error'
+      security:
+      - bearerAuth: []
+  /api/v1/projects/{project}/lock-file-parsers/check:
+    post:
+      tags:
+      - projects
+      summary: Check lock file reader program
+      description: Compile the WebAssembly program without saving the program. Return the names of readable files. Use these names as candidates for `file_pattern`. Programs that import functions, miss exports, or exceed limits produce a `400` response with a reason. The response is `503` with a `Retry-After` header if the server is still checking another program. The response is `503` without this header if the server can't start the compiler. The caller must have `editProducts` permission.
+      operationId: checkProjectLockFileParser
+      parameters:
+      - name: project
+        in: path
+        required: true
+        schema:
+          type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CheckLockFileParserRequest'
+        required: true
+      responses:
+        '200':
+          description: Names of readable files
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - error
+                - message
+                properties:
+                  error:
+                    type: boolean
+                  message:
+                    $ref: '#/components/schemas/ReadableFileNamesResponse'
+        default:
+          $ref: '#/components/responses/Error'
+      security:
+      - bearerAuth: []
+  /api/v1/projects/{project}/lock-file-parsers/{id}:
+    delete:
+      tags:
+      - projects
+      summary: Delete lock file reader
+      description: Deletes a reader. Its files become questions of the open releases again. The response is `403` for a reader from the server configuration. The caller needs the `editProducts` permission.
+      operationId: deleteProjectLockFileParser
+      parameters:
+      - name: project
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: id
+        in: path
+        required: true
+        schema:
+          $ref: '#/components/schemas/LockFileParserId'
+      responses:
+        '200':
+          description: Reader deleted
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - error
+                - message
+                properties:
+                  error:
+                    type: boolean
+                  message:
+                    $ref: '#/components/schemas/DeletedResponse'
+        default:
+          $ref: '#/components/responses/Error'
+      security:
+      - bearerAuth: []
+    patch:
+      tags:
+      - projects
+      summary: Change lock file reader
+      description: Changes the fields in the request. The server then reads the files again with the new settings. The response is `403` for a reader from the server configuration. The response is `409` if another reader already reads the same files. The response is `503` with a `Retry-After` header if the server is still checking another program. The response is `503` without this header if the server can't start the compiler. The caller needs the `editProducts` permission.
+      operationId: updateProjectLockFileParser
+      parameters:
+      - name: project
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: id
+        in: path
+        required: true
+        schema:
+          $ref: '#/components/schemas/LockFileParserId'
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ChangeLockFileParserRequest'
+        required: true
+      responses:
+        '200':
+          description: The changed reader
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - error
+                - message
+                properties:
+                  error:
+                    type: boolean
+                  message:
+                    $ref: '#/components/schemas/LockFileParser'
+        default:
+          $ref: '#/components/responses/Error'
+      security:
+      - bearerAuth: []
+  /api/v1/projects/{project}/lock-file-preview:
+    post:
+      tags:
+      - projects
+      summary: Preview sample lock file
+      description: Read an uploaded sample file and return the first 50 lines and packages. Use `settings` to read the file by columns, or `program` to read it with a WebAssembly program. A request with both can get response `400`. The time limit and size limit match the limits on a server release read. Failed programs report the reason in `error`. The server can suggest `settings` when neither is present. The server does not store the file or the program. The caller must have the `editProducts` permission.
+      operationId: previewSampleLockFile
+      parameters:
+      - name: project
+        in: path
+        required: true
+        schema:
+          type: string
+      requestBody:
+        content:
+          multipart/form-data:
+            schema:
+              $ref: '#/components/schemas/SampleFileForm'
+        required: true
+      responses:
+        '200':
+          description: Lines and packages of the file
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - error
+                - message
+                properties:
+                  error:
+                    type: boolean
+                  message:
+                    $ref: '#/components/schemas/LockFilePreview'
+        default:
+          $ref: '#/components/responses/Error'
+      security:
+      - bearerAuth: []
+  /api/v1/projects/{project}/manufacturer:
+    get:
+      tags:
+      - projects
+      summary: Get manufacturer
+      description: Shows the manufacturer in the SBOMs of this project, its contact details and the cache whose key signs published SBOMs. All values stay null until users set them. Anyone with read access to the project can call this endpoint.
+      operationId: getProjectManufacturer
+      parameters:
+      - name: project
+        in: path
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: Manufacturer of the products
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - error
+                - message
+                properties:
+                  error:
+                    type: boolean
+                  message:
+                    $ref: '#/components/schemas/ManufacturerResponse'
+        default:
+          $ref: '#/components/responses/Error'
+      security:
+      - {}
+      - bearerAuth: []
+    put:
+      tags:
+      - projects
+      summary: Set manufacturer
+      description: Changes only the fields in the request. Set a field to null to clear it. Contact fields need an email address or website address. The fields `name`, `contact`, `security_contact` and `report_encryption_key` need the `editProducts` permission, `signing_cache` needs `manageProjectSettings`. A new signing cache can sign published SBOMs that lack signatures. The rest keep their existing signatures. The response is `403` if the server configuration manages the manufacturer.
+      operationId: putProjectManufacturer
+      parameters:
+      - name: project
+        in: path
+        required: true
+        schema:
+          type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ManufacturerRequest'
+        required: true
+      responses:
+        '200':
+          description: The changed manufacturer
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - error
+                - message
+                properties:
+                  error:
+                    type: boolean
+                  message:
+                    $ref: '#/components/schemas/ManufacturerResponse'
+        default:
+          $ref: '#/components/responses/Error'
+      security:
+      - bearerAuth: []
   /api/v1/projects/{project}/nix-channels:
     get:
       tags:
@@ -10362,6 +11218,41 @@ paths:
         default:
           $ref: '#/components/responses/Error'
       security:
+      - bearerAuth: []
+  /api/v1/projects/{project}/products:
+    get:
+      tags:
+      - releases
+      summary: List products of a project
+      description: List all products of a project with their task, the newest numbered release and the next release, ordered by task and product. Anyone with read access to the project can call this endpoint.
+      operationId: listProjectProducts
+      parameters:
+      - name: project
+        in: path
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: Products and their newest releases
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - error
+                - message
+                properties:
+                  error:
+                    type: boolean
+                  message:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/ProjectProduct'
+        default:
+          $ref: '#/components/responses/Error'
+      security:
+      - {}
       - bearerAuth: []
   /api/v1/projects/{project}/public:
     post:
@@ -12749,6 +13640,872 @@ paths:
         default:
           $ref: '#/components/responses/Error'
       security: []
+  /api/v1/published-sboms/{product}:
+    get:
+      tags:
+      - releases
+      summary: Get customer page of a product
+      description: This endpoint can display the product and the 10 most recent releases that have a published SBOM. Hidden releases don't appear. Set the id of the last release in the previous response to `before` to fetch older releases. Anyone can access this endpoint without sign-in and private projects can use this endpoint too. The response is `404` for unknown products and products with the customer page off.
+      operationId: getCustomerPage
+      parameters:
+      - name: product
+        in: path
+        required: true
+        schema:
+          $ref: '#/components/schemas/ProductId'
+      - name: before
+        in: query
+        description: The ID of the last release in the previous response. Releases in the response come after this ID.
+        required: false
+        schema:
+          $ref: '#/components/schemas/ProductReleaseId'
+      responses:
+        '200':
+          description: Product with its published releases
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - error
+                - message
+                properties:
+                  error:
+                    type: boolean
+                  message:
+                    $ref: '#/components/schemas/CustomerPage'
+        default:
+          $ref: '#/components/responses/Error'
+      security: []
+  /api/v1/published-sboms/{product}/{version}/{format}:
+    get:
+      tags:
+      - releases
+      summary: Download SBOM as a customer
+      description: Download the latest published file for a version or the file numbered `document_version`. `format` is `cyclonedx` or `spdx`. Append `.sig` to get the file signature. The endpoint requires no sign-in. The response is `404` when the customer page is off, the release is hidden, or the file does not exist.
+      operationId: downloadCustomerSbom
+      parameters:
+      - name: product
+        in: path
+        required: true
+        schema:
+          $ref: '#/components/schemas/ProductId'
+      - name: version
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: format
+        in: path
+        required: true
+        schema:
+          $ref: '#/components/schemas/PublishedSbomFile'
+      - name: document_version
+        in: query
+        description: Number of the published SBOM. The default is the newest one.
+        required: false
+        schema:
+          type: integer
+          format: int32
+      responses:
+        '200':
+          description: CycloneDX file, SPDX file or signature
+          content:
+            application/vnd.cyclonedx+json:
+              schema:
+                $ref: '#/components/schemas/Binary'
+            application/ld+json:
+              schema:
+                $ref: '#/components/schemas/Binary'
+            text/plain:
+              schema:
+                type: string
+        default:
+          $ref: '#/components/responses/Error'
+      security: []
+  /api/v1/releases/{release}:
+    get:
+      tags:
+      - releases
+      summary: Get release
+      description: Shows a release with its state, its packages and its newest published SBOM. Everyone with read access to the task can call this endpoint.
+      operationId: getRelease
+      parameters:
+      - name: release
+        in: path
+        required: true
+        schema:
+          $ref: '#/components/schemas/ProductReleaseId'
+      responses:
+        '200':
+          description: Release details
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - error
+                - message
+                properties:
+                  error:
+                    type: boolean
+                  message:
+                    $ref: '#/components/schemas/ReleaseSummary'
+        default:
+          $ref: '#/components/responses/Error'
+      security:
+      - {}
+      - bearerAuth: []
+    delete:
+      tags:
+      - releases
+      summary: Delete release
+      description: Delete a release. The response is `409` if the release has a published SBOM. The response is also `409` for the next release. To delete the next release, clear the branch in the product. The response is `409` with code `release_changed_meanwhile` if the task moved to another project. The response is `409` with code `delete_in_progress` while a deletion by the server of the task or its project is in progress. Callers need the `editProducts` permission.
+      operationId: deleteRelease
+      parameters:
+      - name: release
+        in: path
+        required: true
+        schema:
+          $ref: '#/components/schemas/ProductReleaseId'
+      responses:
+        '200':
+          description: Release deleted
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - error
+                - message
+                properties:
+                  error:
+                    type: boolean
+                  message:
+                    $ref: '#/components/schemas/DeletedResponse'
+        default:
+          $ref: '#/components/responses/Error'
+      security:
+      - bearerAuth: []
+    patch:
+      tags:
+      - releases
+      summary: Update release
+      description: Changes the version, the build or the packages of a release. The version can change only before the first published SBOM. After that, another build needs a `reason` and published files stay unchanged. The next release always follows its branch, so the response for it is `409`. The response is `409` with code `release_changed_meanwhile` if the task moved to another project. The response is `409` with code `delete_in_progress` while a deletion by the server of the task or its project is in progress. The caller needs the `editProducts` permission.
+      operationId: updateRelease
+      parameters:
+      - name: release
+        in: path
+        required: true
+        schema:
+          $ref: '#/components/schemas/ProductReleaseId'
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ReleasePatchRequest'
+        required: true
+      responses:
+        '200':
+          description: The changed release
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - error
+                - message
+                properties:
+                  error:
+                    type: boolean
+                  message:
+                    $ref: '#/components/schemas/ReleaseSummary'
+        default:
+          $ref: '#/components/responses/Error'
+      security:
+      - bearerAuth: []
+  /api/v1/releases/{release}/answers:
+    get:
+      tags:
+      - releases
+      summary: List answers
+      description: Lists the answers for this release, newest first. Answers that a user saved together form one entry. The server returns at most 200 entries. Pass the id of the last entry as `before` to fetch older entries. Anyone with read access to this task can call this endpoint.
+      operationId: listReleaseAnswers
+      parameters:
+      - name: release
+        in: path
+        required: true
+        schema:
+          $ref: '#/components/schemas/ProductReleaseId'
+      - name: before
+        in: query
+        description: Shows only entries older than the one with this `answer_group_id`.
+        required: false
+        schema:
+          type: string
+          format: uuid
+      responses:
+        '200':
+          description: Saved answers, newest first
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - error
+                - message
+                properties:
+                  error:
+                    type: boolean
+                  message:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/AnswerGroup'
+        default:
+          $ref: '#/components/responses/Error'
+      security:
+      - {}
+      - bearerAuth: []
+    post:
+      tags:
+      - releases
+      summary: Save answers
+      description: Saves answers to open questions or corrects values. If one answer is wrong, the server saves none. Most answers apply to every product in the project. The product license, packages that aren't part of the product, added packages and needed software apply to this release and to the releases in `other_release_ids`. Answers for the release with the highest version also apply to the next release. The response is `409` with code `release_changed_meanwhile` if the release got another `evaluation` or if the task moved to another project. The response is `409` with code `delete_in_progress` while a deletion by the server of the task or its project is in progress. The caller needs `editProducts` permission.
+      operationId: createReleaseAnswers
+      parameters:
+      - name: release
+        in: path
+        required: true
+        schema:
+          $ref: '#/components/schemas/ProductReleaseId'
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AnswersRequest'
+        required: true
+      responses:
+        '200':
+          description: The changed SBOM
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - error
+                - message
+                properties:
+                  error:
+                    type: boolean
+                  message:
+                    $ref: '#/components/schemas/SaveAnswersResponse'
+        default:
+          $ref: '#/components/responses/Error'
+      security:
+      - bearerAuth: []
+  /api/v1/releases/{release}/answers/{answer_group_id}/undo:
+    post:
+      tags:
+      - releases
+      summary: Undo answers
+      description: Undoes all answers that a user saved together, in every release where they apply. Earlier answers take effect again. Later answers stay unchanged. The response is `409` with code `answers_already_undone` when a user already undid them. The response is `409` with code `release_changed_meanwhile` if the release got another `evaluation` or if the task moved to another project. The response is `409` with code `delete_in_progress` while a deletion by the server of the task or its project is in progress. The caller must have `editProducts` permission.
+      operationId: undoReleaseAnswers
+      parameters:
+      - name: release
+        in: path
+        required: true
+        schema:
+          $ref: '#/components/schemas/ProductReleaseId'
+      - name: answer_group_id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UndoAnswersRequest'
+        required: true
+      responses:
+        '200':
+          description: The changed SBOM
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - error
+                - message
+                properties:
+                  error:
+                    type: boolean
+                  message:
+                    $ref: '#/components/schemas/SaveAnswersResponse'
+        default:
+          $ref: '#/components/responses/Error'
+      security:
+      - bearerAuth: []
+  /api/v1/releases/{release}/collect:
+    post:
+      tags:
+      - releases
+      summary: Read release again
+      description: Read release packages again, even after a full read. The server can also retry store paths that were in no cache before. The response is `409` with code `release_changed_meanwhile` if the task moved to another project. The response is `409` with code `delete_in_progress` while a deletion by the server of the task or its project is in progress. Callers need the `editProducts` permission.
+      operationId: collectRelease
+      parameters:
+      - name: release
+        in: path
+        required: true
+        schema:
+          $ref: '#/components/schemas/ProductReleaseId'
+      responses:
+        '200':
+          description: The release that the server reads again
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - error
+                - message
+                properties:
+                  error:
+                    type: boolean
+                  message:
+                    $ref: '#/components/schemas/ReleaseSummary'
+        default:
+          $ref: '#/components/responses/Error'
+      security:
+      - bearerAuth: []
+  /api/v1/releases/{release}/license-lookup:
+    post:
+      tags:
+      - releases
+      summary: Look up missing licenses and creators
+      description: The server can suggest a license and a creator for packages that lack either. Suggestions come from the address in server setting `sbom.license_api_address`, with the public deps.dev database as the default. The creator is the owner of the source repository that the database names for the package. The `creator` field is null if the database has no repository or if the host is not a known source code host. Names of private packages never leave the server. The server can send the name and version for Cargo packages from crates.io. The server can send only the SHA-512 checksum for npm packages that have this checksum in the lockfile. The server can send the name and version of npm packages from the public registry that have no checksum in the lockfile, but only for packages without a scope such as `@acme`. The server does not look up other packages, such as Go modules. The SBOM response can use `license_lookup_available` to show packages that the server can look up. Other packages have null values for `license` and `creator`. `retryable` can be true for a package when the database cannot return an answer. Administrators can disable lookups. The response can use `403` in that case. Callers need the `editProducts` permission.
+      operationId: lookupReleaseLicenses
+      parameters:
+      - name: release
+        in: path
+        required: true
+        schema:
+          $ref: '#/components/schemas/ProductReleaseId'
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LicenseLookupRequest'
+        required: true
+      responses:
+        '200':
+          description: One suggestion per package of the request
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - error
+                - message
+                properties:
+                  error:
+                    type: boolean
+                  message:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/LicenseLookupAnswer'
+        default:
+          $ref: '#/components/responses/Error'
+      security:
+      - bearerAuth: []
+  /api/v1/releases/{release}/lock-file-preview:
+    post:
+      tags:
+      - releases
+      summary: Preview lock file
+      description: Reads a lock file of the release with `settings` and returns the first 50 lines and packages. Without `settings` the server suggests them. The server stores nothing. The response is `404` if the project can't read the file. The caller needs the `editProducts` permission.
+      operationId: previewReleaseLockFile
+      parameters:
+      - name: release
+        in: path
+        required: true
+        schema:
+          $ref: '#/components/schemas/ProductReleaseId'
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LockFilePreviewRequest'
+        required: true
+      responses:
+        '200':
+          description: Lines and packages of the file
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - error
+                - message
+                properties:
+                  error:
+                    type: boolean
+                  message:
+                    $ref: '#/components/schemas/LockFilePreview'
+        default:
+          $ref: '#/components/responses/Error'
+      security:
+      - bearerAuth: []
+  /api/v1/releases/{release}/packages:
+    get:
+      tags:
+      - releases
+      summary: Get package of a release
+      description: Shows every value of one package with its source, its files, the shortest path from the product to the package and the text of its license files. The server returns at most 1000 files. Any user with read access to the task can call this endpoint.
+      operationId: getReleasePackage
+      parameters:
+      - name: release
+        in: path
+        required: true
+        schema:
+          $ref: '#/components/schemas/ProductReleaseId'
+      - name: id
+        in: query
+        description: Id of the package in `packages` of the release SBOM.
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: Values of the package
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - error
+                - message
+                properties:
+                  error:
+                    type: boolean
+                  message:
+                    $ref: '#/components/schemas/SbomPackageDetails'
+        default:
+          $ref: '#/components/responses/Error'
+      security:
+      - {}
+      - bearerAuth: []
+  /api/v1/releases/{release}/published:
+    get:
+      tags:
+      - releases
+      summary: List published SBOMs of a release
+      description: Lists all published SBOMs of a release, newest number first, with their signatures and the changes since the number before. The first number has the changes since the previous release. Everyone with read access to the task can call this endpoint.
+      operationId: listPublishedReleaseSboms
+      parameters:
+      - name: release
+        in: path
+        required: true
+        schema:
+          $ref: '#/components/schemas/ProductReleaseId'
+      responses:
+        '200':
+          description: Published SBOMs
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - error
+                - message
+                properties:
+                  error:
+                    type: boolean
+                  message:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/PublishedSbom'
+        default:
+          $ref: '#/components/responses/Error'
+      security:
+      - {}
+      - bearerAuth: []
+    post:
+      tags:
+      - releases
+      summary: Publish SBOM of a release
+      description: Store the release CycloneDX and SPDX files under the next number and sign them with the key of the signing cache. Published files never change. If the SBOM fails to publish, the response is `409`. Causes like `nothing_changed` and `publish_reason_required` show up in `code`. `lock_files_not_read` means the server hasn't read all lock files yet and packages are missing. `commit_mismatch` means the release came from a commit different from `commit`. `release_changed_meanwhile` means the build or SBOM values differ from what the user saw, or the task moved to another project. `delete_in_progress` means the server has begun deletion of the task or its project. The caller needs `editProducts` permission.
+      operationId: publishReleaseSbom
+      parameters:
+      - name: release
+        in: path
+        required: true
+        schema:
+          $ref: '#/components/schemas/ProductReleaseId'
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PublishSbomRequest'
+        required: true
+      responses:
+        '200':
+          description: The published SBOM
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - error
+                - message
+                properties:
+                  error:
+                    type: boolean
+                  message:
+                    $ref: '#/components/schemas/PublishedSbom'
+        default:
+          $ref: '#/components/responses/Error'
+      security:
+      - bearerAuth: []
+  /api/v1/releases/{release}/published/{number}/attachment:
+    post:
+      tags:
+      - releases
+      summary: Attach published SBOM to the Git host again
+      description: Re-queue the upload of CycloneDX files, SPDX files and their signatures to the release on the Git host. The uploads happen later in the background. The `attachment_status` in the response is `Waiting`. The response is `409` for an SBOM of a build without a Git tag, for an SBOM that's not the latest in the release and for products with `attach_to_git_host_release` off. Callers need the `editProducts` permission.
+      operationId: attachPublishedReleaseSbom
+      parameters:
+      - name: release
+        in: path
+        required: true
+        schema:
+          $ref: '#/components/schemas/ProductReleaseId'
+      - name: number
+        in: path
+        required: true
+        schema:
+          type: integer
+          format: int32
+      responses:
+        '200':
+          description: The published SBOM
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - error
+                - message
+                properties:
+                  error:
+                    type: boolean
+                  message:
+                    $ref: '#/components/schemas/PublishedSbom'
+        default:
+          $ref: '#/components/responses/Error'
+      security:
+      - bearerAuth: []
+  /api/v1/releases/{release}/published/{number}/changes:
+    get:
+      tags:
+      - releases
+      summary: Compare two published SBOMs
+      description: Compare a published SBOM with another published SBOM of the same product. The endpoint can return changes since that SBOM. The response for another SBOM from a different product is `404`. The server can handle one comparison at a time. A wait over 10 seconds can return `503` and `Retry-After`. Anyone with read access to the task can call this endpoint.
+      operationId: getPublishedSbomDiff
+      parameters:
+      - name: release
+        in: path
+        required: true
+        schema:
+          $ref: '#/components/schemas/ProductReleaseId'
+      - name: number
+        in: path
+        required: true
+        schema:
+          type: integer
+          format: int32
+      - name: compare_to_sbom_id
+        in: query
+        description: The `id` of the published SBOM to compare with.
+        required: true
+        schema:
+          $ref: '#/components/schemas/ReleasedSbomId'
+      responses:
+        '200':
+          description: Changes since the other SBOM
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - error
+                - message
+                properties:
+                  error:
+                    type: boolean
+                  message:
+                    $ref: '#/components/schemas/PublishedSbomChanges'
+        default:
+          $ref: '#/components/responses/Error'
+      security:
+      - {}
+      - bearerAuth: []
+  /api/v1/releases/{release}/published/{number}/{format}:
+    get:
+      tags:
+      - releases
+      summary: Download published SBOM
+      description: Download the stored bytes of a published file. `format` can be `cyclonedx` or `spdx`. Append `.sig` to get the file's Ed25519 signature in format `name:base64`, or `404` for files without a signature. This endpoint works even when the customer page stays disabled. Anyone with read access to the task can call this endpoint.
+      operationId: downloadPublishedReleaseSbom
+      parameters:
+      - name: release
+        in: path
+        required: true
+        schema:
+          $ref: '#/components/schemas/ProductReleaseId'
+      - name: number
+        in: path
+        required: true
+        schema:
+          type: integer
+          format: int32
+      - name: format
+        in: path
+        required: true
+        schema:
+          $ref: '#/components/schemas/PublishedSbomFile'
+      responses:
+        '200':
+          description: CycloneDX file, SPDX file or signature
+          content:
+            application/vnd.cyclonedx+json:
+              schema:
+                $ref: '#/components/schemas/Binary'
+            application/ld+json:
+              schema:
+                $ref: '#/components/schemas/Binary'
+            text/plain:
+              schema:
+                type: string
+        default:
+          $ref: '#/components/responses/Error'
+      security:
+      - {}
+      - bearerAuth: []
+  /api/v1/releases/{release}/sbom:
+    get:
+      tags:
+      - releases
+      summary: Get SBOM of a release
+      description: Returns all packages of a release, the open questions and the licenses in use. While the server hasn't read all packages yet, the lists are empty and `state` shows the reason. Anyone with read access to the task can call this endpoint.
+      operationId: getReleaseSbom
+      parameters:
+      - name: release
+        in: path
+        required: true
+        schema:
+          $ref: '#/components/schemas/ProductReleaseId'
+      responses:
+        '200':
+          description: Packages and open questions
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - error
+                - message
+                properties:
+                  error:
+                    type: boolean
+                  message:
+                    $ref: '#/components/schemas/ReleaseSbomResponse'
+        default:
+          $ref: '#/components/responses/Error'
+      security:
+      - {}
+      - bearerAuth: []
+  /api/v1/releases/{release}/sbom/changes:
+    get:
+      tags:
+      - releases
+      summary: Compare current SBOM with published SBOM
+      description: Return the diff between the current SBOM of a release and the last published SBOM of the same release. Releases without a published SBOM compare against the previous release. The previous release is the highest lower version in the same product with a published SBOM. The highest version is the comparison target for the next release. The compared release and SBOM number appear in `compared_with`. The response is a `409` with a reason while packages still load or after a package load failure. Any user with read access to the task can call this endpoint.
+      operationId: getSbomDiff
+      parameters:
+      - name: release
+        in: path
+        required: true
+        schema:
+          $ref: '#/components/schemas/ProductReleaseId'
+      responses:
+        '200':
+          description: Compared SBOM and changes
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - error
+                - message
+                properties:
+                  error:
+                    type: boolean
+                  message:
+                    $ref: '#/components/schemas/SbomComparisonReply'
+        default:
+          $ref: '#/components/responses/Error'
+      security:
+      - {}
+      - bearerAuth: []
+  /api/v1/releases/{release}/sbom/{format}:
+    get:
+      tags:
+      - releases
+      summary: Download draft SBOM
+      description: Download the current SBOM as a draft. Unresolved questions appear in the file. The server can return `409` with a reason when packages still load, when reading the packages failed, or when the SBOM is too large for one file. Lock files that the server hasn't loaded yet don't block the download, but those packages don't appear in the draft. Any user with read access to the task can call this endpoint.
+      operationId: downloadReleaseDraftSbom
+      parameters:
+      - name: release
+        in: path
+        required: true
+        schema:
+          $ref: '#/components/schemas/ProductReleaseId'
+      - name: format
+        in: path
+        required: true
+        schema:
+          $ref: '#/components/schemas/SbomFormat'
+      responses:
+        '200':
+          description: CycloneDX or SPDX file
+          content:
+            application/vnd.cyclonedx+json:
+              schema:
+                $ref: '#/components/schemas/Binary'
+            application/ld+json:
+              schema:
+                $ref: '#/components/schemas/Binary'
+        default:
+          $ref: '#/components/responses/Error'
+      security:
+      - {}
+      - bearerAuth: []
+  /api/v1/releases/{release}/unlisted-reason:
+    put:
+      tags:
+      - releases
+      summary: Hide release from customers
+      description: Hide a release that has a published SBOM from the customer page. To show the release again, send `null`. The response is `409` with code `release_changed_meanwhile` if the task moved to another project. The response is `409` with code `delete_in_progress` while a deletion by the server of the task or its project is in progress. Callers need the `editProducts` permission.
+      operationId: setReleaseUnlistedReason
+      parameters:
+      - name: release
+        in: path
+        required: true
+        schema:
+          $ref: '#/components/schemas/ProductReleaseId'
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UnlistedReasonRequest'
+        required: true
+      responses:
+        '200':
+          description: The changed release
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - error
+                - message
+                properties:
+                  error:
+                    type: boolean
+                  message:
+                    $ref: '#/components/schemas/ReleaseSummary'
+        default:
+          $ref: '#/components/responses/Error'
+      security:
+      - bearerAuth: []
+  /api/v1/releases/{release}/uploaded-contents:
+    post:
+      tags:
+      - releases
+      summary: Answer with supplier SBOM
+      description: Answers a question about the contents of a package with the SBOM of its supplier. The file can be CycloneDX or SPDX. The response is `409` with code `release_changed_meanwhile` if the release got another `evaluation` or if the task moved to another project. The response is `409` with code `delete_in_progress` while a deletion by the server of the task or its project is in progress. The caller needs the `editProducts` permission.
+      operationId: uploadReleasePackageContents
+      parameters:
+      - name: release
+        in: path
+        required: true
+        schema:
+          $ref: '#/components/schemas/ProductReleaseId'
+      requestBody:
+        content:
+          multipart/form-data:
+            schema:
+              $ref: '#/components/schemas/SupplierSbomForm'
+        required: true
+      responses:
+        '200':
+          description: The changed SBOM
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - error
+                - message
+                properties:
+                  error:
+                    type: boolean
+                  message:
+                    $ref: '#/components/schemas/SaveAnswersResponse'
+        default:
+          $ref: '#/components/responses/Error'
+      security:
+      - bearerAuth: []
+  /api/v1/releases/{release}/uploaded-contents/preview:
+    post:
+      tags:
+      - releases
+      summary: Preview uploaded SBOM
+      description: Read the SBOM file and return the product names and versions from the file, plus the package count. The server won't save anything. Requests with unreadable files get a `400` response with the reason. Callers need the `editProducts` permission.
+      operationId: previewReleasePackageContents
+      parameters:
+      - name: release
+        in: path
+        required: true
+        schema:
+          $ref: '#/components/schemas/ProductReleaseId'
+      requestBody:
+        content:
+          multipart/form-data:
+            schema:
+              $ref: '#/components/schemas/SbomPreviewForm'
+        required: true
+      responses:
+        '200':
+          description: Product and number of packages in the file
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - error
+                - message
+                properties:
+                  error:
+                    type: boolean
+                  message:
+                    $ref: '#/components/schemas/SbomPreview'
+        default:
+          $ref: '#/components/responses/Error'
+      security:
+      - bearerAuth: []
   /api/v1/search:
     get:
       tags:
@@ -12922,6 +14679,7 @@ paths:
       tags:
       - tasks
       summary: Delete task
+      description: Delete the task completely, along with its evaluations, products and releases. The response is `409` with the number of published SBOMs in `published_sboms` if the task has any. Send this number as `delete_published_sboms` to delete them too. This also needs the `editProducts` permission. Another number gets `409` again with the current one. Until a task is deleted, the server doesn't allow moving the task to another project or changing the task's products and releases. A second request during deletion gets `409` with code `delete_in_progress`.
       operationId: deleteTask
       parameters:
       - name: project
@@ -12934,6 +14692,14 @@ paths:
         required: true
         schema:
           type: string
+      - name: delete_published_sboms
+        in: query
+        description: Number of published SBOMs that the user agreed to delete with the task or project. The default is 0. The response is `409` with the current number if the number is different.
+        required: false
+        schema:
+          type: integer
+          format: int64
+          minimum: 0
       responses:
         '200':
           description: Deleted
@@ -14161,6 +15927,8 @@ paths:
         or that it built - read `/tasks/{project}/{task}/entry-points` for that.
 
         `evaluation_ids` is a comma-separated list of evaluation UUIDs. The endpoint can restrict the response to those evaluations and exclude IDs of other tasks and invalid IDs.
+
+        Set `release_ready=true` to list only evaluations that can become a release.
       operationId: getTaskEvaluations
       parameters:
       - name: project
@@ -14217,6 +15985,11 @@ paths:
         required: false
         schema:
           type: string
+      - name: release_ready
+        in: query
+        required: false
+        schema:
+          type: boolean
       responses:
         '200':
           description: List of evaluation summaries
@@ -14243,7 +16016,7 @@ paths:
       tags:
       - tasks
       summary: Delete old evaluations
-      description: Delete completed evaluations of a task created before `before`, together with their builds and the cached outputs that only those evaluations referenced. Running evaluations and the latest completed evaluation stay. The response body is the number of deleted evaluations. Callers need permission to edit the task.
+      description: Delete completed evaluations of a task created before `before`, together with their builds and the cached outputs that only those evaluations referenced. Running evaluations, evaluations that a release uses and the latest completed evaluation stay. The response body is the number of deleted evaluations. Callers need permission to edit the task.
       operationId: deleteTaskEvaluations
       parameters:
       - name: project
@@ -14502,7 +16275,9 @@ paths:
         persisted during the evaluation phase, before any build changes status,
         so the build/dependency totals grow live. `evaluation_activity` carries
         an `EvaluationProgress` snapshot at most once per second while the
-        evaluation fetches or evaluates. Requires read access.
+        evaluation fetches or evaluates. `release.state_changed` fires after each
+        change of a release of this task and at most once per second while workers
+        read its packages. Requires read access.
       operationId: taskLive
       parameters:
       - name: project
@@ -14560,6 +16335,133 @@ paths:
           $ref: '#/components/responses/Error'
       security:
       - {}
+      - bearerAuth: []
+  /api/v1/tasks/{project}/{task}/products:
+    get:
+      tags:
+      - releases
+      summary: List products of a task
+      description: List the products of a task and their latest 10 releases. This list also includes older releases without published SBOM that failed or have a deleted build, open questions, unknown packages, or a lockfile that the server hasn't loaded. Fetch other releases from `/products/{product}/releases`. Anyone with read access to the task can call this endpoint.
+      operationId: listTaskProducts
+      parameters:
+      - name: project
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: task
+        in: path
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: Products and their releases
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - error
+                - message
+                properties:
+                  error:
+                    type: boolean
+                  message:
+                    $ref: '#/components/schemas/TaskProductsResponse'
+        default:
+          $ref: '#/components/responses/Error'
+      security:
+      - {}
+      - bearerAuth: []
+  /api/v1/tasks/{project}/{task}/products/{product}:
+    delete:
+      tags:
+      - releases
+      summary: Delete product
+      description: Delete a product along with all its releases and answers. Products that have a published SBOM stay and the response is `409`. The response is `409` with code `release_changed_meanwhile` if the task moved to another project. The response is `409` with code `delete_in_progress` while a deletion by the server of the task or its project is in progress. Callers need `editProducts` permission.
+      operationId: deleteProduct
+      parameters:
+      - name: project
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: task
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: product
+        in: path
+        required: true
+        schema:
+          $ref: '#/components/schemas/ProductId'
+      responses:
+        '200':
+          description: Product deleted
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - error
+                - message
+                properties:
+                  error:
+                    type: boolean
+                  message:
+                    $ref: '#/components/schemas/DeletedResponse'
+        default:
+          $ref: '#/components/responses/Error'
+      security:
+      - bearerAuth: []
+    patch:
+      tags:
+      - releases
+      summary: Update product
+      description: Change the specified fields of a product. Changes to the packages or branch make the server read the next release again. Numbered releases keep their packages. This endpoint can't change products from server configuration. The response is `409` with code `release_changed_meanwhile` if the task moved to another project. The response is `409` with code `delete_in_progress` while a deletion by the server of the task or its project is in progress. Callers need `editProducts` permission.
+      operationId: updateProduct
+      parameters:
+      - name: project
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: task
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: product
+        in: path
+        required: true
+        schema:
+          $ref: '#/components/schemas/ProductId'
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ProductRequest'
+        required: true
+      responses:
+        '200':
+          description: The changed product
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - error
+                - message
+                properties:
+                  error:
+                    type: boolean
+                  message:
+                    $ref: '#/components/schemas/ProductResponse'
+        default:
+          $ref: '#/components/responses/Error'
+      security:
       - bearerAuth: []
   /api/v1/tasks/{project}/{task}/pull-request-approvals:
     get:
@@ -14682,6 +16584,49 @@ paths:
                     type: boolean
                   message:
                     $ref: '#/components/schemas/PullRequestResponse'
+        default:
+          $ref: '#/components/responses/Error'
+      security:
+      - bearerAuth: []
+  /api/v1/tasks/{project}/{task}/releases:
+    post:
+      tags:
+      - releases
+      summary: Create release
+      description: Creates a release from the packages of a completed evaluation. `product` is an existing product or the settings of a new one. The server creates both or neither. If the product already has this version, the response is `409` with the id of that release in `existing_release`. Evaluations of pull requests, automatic updates of flake inputs and evaluations without builds can't become a release. The response is `409` with code `release_changed_meanwhile` if the task moved to another project. The response is `409` with code `delete_in_progress` while a deletion by the server of the task or its project is in progress. The caller needs the `editProducts` permission.
+      operationId: createRelease
+      parameters:
+      - name: project
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: task
+        in: path
+        required: true
+        schema:
+          type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ReleaseRequest'
+        required: true
+      responses:
+        '200':
+          description: The new release
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - error
+                - message
+                properties:
+                  error:
+                    type: boolean
+                  message:
+                    $ref: '#/components/schemas/ReleaseSummary'
         default:
           $ref: '#/components/responses/Error'
       security:
@@ -14926,12 +16871,57 @@ paths:
           $ref: '#/components/responses/Error'
       security:
       - bearerAuth: []
+  /api/v1/tasks/{project}/{task}/tag-builds:
+    get:
+      tags:
+      - releases
+      summary: Check which tags a task builds
+      description: Checks whether the triggers of the task build all tags that match the specified patterns. The response also includes a suggested branch for the next release of a new product. The server can query the repository for the default branch. The caller needs the `editProducts` permission.
+      operationId: getTagBuilds
+      parameters:
+      - name: project
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: task
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: pattern
+        in: query
+        description: Tag pattern such as `v*`. Patterns that start with `!` exclude tags. Repeat the parameter for several patterns.
+        required: false
+        schema:
+          type: array
+          items:
+            type: string
+      responses:
+        '200':
+          description: Which tags the task builds
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - error
+                - message
+                properties:
+                  error:
+                    type: boolean
+                  message:
+                    $ref: '#/components/schemas/TagBuildsResponse'
+        default:
+          $ref: '#/components/responses/Error'
+      security:
+      - bearerAuth: []
   /api/v1/tasks/{project}/{task}/transfer:
     post:
       tags:
       - tasks
       summary: Move task to another project
-      description: Move the task to the project in the request body. The caller needs edit-task permission in the current project and create-task permission in the target project. Reject tasks and target projects under state management. Return `409` while the task has running evaluations or exec jobs. A task can use a connection to a Git host in repository settings or in an action to open a pull request. Reject that task if the connection is unavailable to the target project. A connection of the instance or of a team also needs a grant for the task repository in the target project. Return `409` for a name already present in the target project. Both projects receive the audit event. People with access to the target project can read the task's earlier evaluations, builds and logs after the transfer.
+      description: Move the task to the project in the request body. The caller needs edit-task permission in the current project and create-task permission in the target project. Callers of a task with products also need the `editProducts` permission on the target project. Callers of a task with published SBOMs need the `editProducts` permission on the current project too. Next the server can copy the SBOM settings into the target project. That covers answers for all products, custom licenses, lockfile readers and manufacturers. Values that already exist in the target project stay as they are and audit logs record every copy. Everything that differs in the target project and every file pattern that the server did not copy appear in the response. Reject tasks and target projects under state management. The endpoint rejects the move with `409` before any change if the target project would have too many custom licenses or lock file readers. The message includes the numbers. Return `409` while the task has running evaluations or exec jobs. A task can use a connection to a Git host in repository settings or in an action to open a pull request. Reject that task if the connection is unavailable to the target project. A connection of the instance or of a team also needs a grant for the task repository in the target project. Return `409` for a name already present in the target project. The response is `409` with code `delete_in_progress` while the server deletes the task or one of the two projects. Both projects receive the audit event. People with access to the target project can read the task's earlier evaluations, builds and logs after the transfer.
       operationId: transferTask
       parameters:
       - name: project
@@ -14952,7 +16942,7 @@ paths:
         required: true
       responses:
         '200':
-          description: Task moved
+          description: What the move did not copy
           content:
             application/json:
               schema:
@@ -14964,7 +16954,7 @@ paths:
                   error:
                     type: boolean
                   message:
-                    type: string
+                    $ref: '#/components/schemas/TransferSkipped'
         default:
           $ref: '#/components/responses/Error'
       security:
@@ -19696,6 +21686,253 @@ components:
             oneOf:
             - $ref: '#/components/schemas/ProxyWorker'
             - type: 'null'
+    AnswerCounts:
+      type: object
+      required:
+      - done
+      - total
+      properties:
+        done:
+          type: integer
+          format: int32
+          minimum: 0
+        total:
+          type: integer
+          format: int32
+          minimum: 0
+    AnswerGroup:
+      type: object
+      required:
+      - answer_group_id
+      - created_at
+      - release_scope
+      - other_releases
+      - answers
+      properties:
+        answer_group_id:
+          type: string
+          format: uuid
+        user:
+          type:
+          - string
+          - 'null'
+          description: Name of the user who saved the answers. Null after the deletion of the account and if the caller is not a member of the project.
+        created_at:
+          type: string
+          format: date-time-local
+        undone_by:
+          type:
+          - string
+          - 'null'
+          description: Name of the user who undid the answers. Null after the deletion of the account and if the caller is not a member of the project. `undone_at` shows whether someone undid the answers.
+        undone_at:
+          type:
+          - string
+          - 'null'
+          format: date-time-local
+        release_scope:
+          $ref: '#/components/schemas/AnswerScope'
+        other_releases:
+          type: array
+          items:
+            type:
+            - string
+            - 'null'
+          description: Versions of the other releases that have the same answers. `release_scope` does not include them. Undo removes the answers from them too. Null stands for the next release.
+        answers:
+          type: array
+          items:
+            $ref: '#/components/schemas/HistoryAnswer'
+    AnswerRequest:
+      type: object
+      required:
+      - package
+      - field
+      - value
+      properties:
+        package:
+          type: string
+          description: Package id from the SBOM of the release, or `product` for an answer about the whole product.
+        field:
+          $ref: '#/components/schemas/PackageField'
+        question:
+          type:
+          - string
+          - 'null'
+        value:
+          description: 'A text for most fields. `null` as `version` for a package without a version. `false` as `included` for a package that is not part of the product. For `contents` one of `"no_other_packages"`, `"lists_no_packages"`, `"use_lock_file"`, `"unread_lines_are_no_packages"`, `{"package": name}`, `{"packages": [...]}` or `{"libraries": [...]}`. For `added_packages` a list of packages.'
+        reason:
+          type:
+          - string
+          - 'null'
+      additionalProperties: false
+    AnswerScope:
+      oneOf:
+      - type: object
+        required:
+        - type
+        properties:
+          type:
+            type: string
+            enum:
+            - all_products
+      - type: object
+        required:
+        - type
+        properties:
+          type:
+            type: string
+            enum:
+            - this_release_only
+      - type: object
+        required:
+        - type
+        properties:
+          below_version:
+            type:
+            - string
+            - 'null'
+            description: Next higher version that exists. The answer does not apply to that version. Null if the answer applies to all later releases.
+          type:
+            type: string
+            enum:
+            - this_release_and_later
+    AnswerSummary:
+      oneOf:
+      - type: object
+        required:
+        - text
+        - type
+        properties:
+          text:
+            type: string
+          type:
+            type: string
+            enum:
+            - text
+      - type: object
+        required:
+        - type
+        properties:
+          type:
+            type: string
+            enum:
+            - no_version
+      - type: object
+        required:
+        - type
+        properties:
+          type:
+            type: string
+            enum:
+            - not_part_of_product
+      - type: object
+        required:
+        - type
+        properties:
+          type:
+            type: string
+            enum:
+            - no_other_packages
+      - type: object
+        required:
+        - type
+        properties:
+          type:
+            type: string
+            enum:
+            - lists_no_packages
+      - type: object
+        required:
+        - type
+        properties:
+          type:
+            type: string
+            enum:
+            - use_lock_file
+      - type: object
+        required:
+        - type
+        properties:
+          type:
+            type: string
+            enum:
+            - unread_lines_are_no_packages
+      - type: object
+        required:
+        - name
+        - type
+        properties:
+          name:
+            type: string
+          type:
+            type: string
+            enum:
+            - package
+      - type: object
+        required:
+        - package_count
+        - type
+        properties:
+          package_count:
+            type: integer
+            format: int32
+            minimum: 0
+          type:
+            type: string
+            enum:
+            - packages
+      - type: object
+        required:
+        - package_count
+        - type
+        properties:
+          package_count:
+            type: integer
+            format: int32
+            minimum: 0
+          type:
+            type: string
+            enum:
+            - uploaded_sbom
+      - type: object
+        required:
+        - names
+        - type
+        properties:
+          names:
+            type: array
+            items:
+              type: string
+          type:
+            type: string
+            enum:
+            - libraries
+    AnswersRequest:
+      type: object
+      required:
+      - evaluation
+      - answers
+      properties:
+        evaluation:
+          oneOf:
+          - $ref: '#/components/schemas/EvaluationId'
+          - type: 'null'
+        change_key:
+          type:
+          - string
+          - 'null'
+          description: The `change_key` of the page or of the last reply. All packages appear in the reply if this value is missing or another user changed something after that.
+        answers:
+          type: array
+          items:
+            $ref: '#/components/schemas/AnswerRequest'
+        other_release_ids:
+          type: array
+          items:
+            $ref: '#/components/schemas/ProductReleaseId'
+          description: Releases of the same product that get the same answers. Only allowed for the product license, `included` and `added_packages`.
+      additionalProperties: false
     ApiId:
       type: string
       format: uuid
@@ -20068,6 +22305,17 @@ components:
         commit:
           type: string
       additionalProperties: false
+    BeforeAfterValue:
+      type: object
+      properties:
+        before:
+          type:
+          - string
+          - 'null'
+        after:
+          type:
+          - string
+          - 'null'
     Binary:
       type: string
       format: binary
@@ -21155,6 +23403,43 @@ components:
           type: string
         durable:
           type: boolean
+    ChangeCustomLicenseRequest:
+      type: object
+      properties:
+        name:
+          type:
+          - string
+          - 'null'
+        text:
+          type:
+          - string
+          - 'null'
+      additionalProperties: false
+    ChangeLockFileParserRequest:
+      type: object
+      properties:
+        name:
+          type:
+          - string
+          - 'null'
+        file_pattern:
+          type:
+          - string
+          - 'null'
+        pname:
+          type:
+          - string
+          - 'null'
+        settings:
+          oneOf:
+          - $ref: '#/components/schemas/TextLockReadSettings'
+          - type: 'null'
+        wasm:
+          type:
+          - string
+          - 'null'
+          description: A WebAssembly program in base64 form, up to 10 MiB. The reader can read a file instead of `settings`. See the SBOM guide for the functions that need export.
+      additionalProperties: false
     ChangeMemberRoleRequest:
       type: object
       required:
@@ -21177,6 +23462,51 @@ components:
         new_password:
           type: string
       additionalProperties: false
+    ChangedDependencies:
+      type: object
+      description: Each list has the first five package names in alphabetical order. The counts cover all of them.
+      required:
+      - added
+      - added_count
+      - removed
+      - removed_count
+      properties:
+        added:
+          type: array
+          items:
+            type: string
+        added_count:
+          type: integer
+          format: int32
+          minimum: 0
+        removed:
+          type: array
+          items:
+            type: string
+        removed_count:
+          type: integer
+          format: int32
+          minimum: 0
+    ChangedFileCounts:
+      type: object
+      required:
+      - added
+      - removed
+      - changed
+      properties:
+        added:
+          type: integer
+          format: int32
+          minimum: 0
+        removed:
+          type: integer
+          format: int32
+          minimum: 0
+        changed:
+          type: integer
+          format: int32
+          description: Files with the same name and another checksum.
+          minimum: 0
     ChangedFilePathFilter:
       type: object
       properties:
@@ -21190,6 +23520,77 @@ components:
           items:
             type: string
           default: []
+    ChangedPackage:
+      type: object
+      required:
+      - name
+      - values
+      properties:
+        name:
+          type: string
+        version:
+          type:
+          - string
+          - 'null'
+        values:
+          type: array
+          items:
+            $ref: '#/components/schemas/ChangedPackageValue'
+        files:
+          oneOf:
+          - $ref: '#/components/schemas/ChangedFileCounts'
+            description: Null if the files of the package are the same in both SBOMs.
+          - type: 'null'
+        dependencies:
+          oneOf:
+          - $ref: '#/components/schemas/ChangedDependencies'
+            description: Null if both SBOMs have the same dependencies. Dependencies are compared by name, without their version.
+          - type: 'null'
+    ChangedPackageField:
+      type: string
+      enum:
+      - name
+      - version
+      - license
+      - declared_license
+      - creator
+      - purl
+      - cpe
+      - source_url
+      - delivery
+      - dependencies
+      - files
+    ChangedPackageValue:
+      type: object
+      required:
+      - field
+      properties:
+        field:
+          $ref: '#/components/schemas/ChangedPackageField'
+        before:
+          type:
+          - string
+          - 'null'
+        after:
+          type:
+          - string
+          - 'null'
+    ChangedSbomPage:
+      allOf:
+      - $ref: '#/components/schemas/ReleaseSbomResponse'
+      - type: object
+        required:
+        - all_packages_returned
+        - removed_packages
+        properties:
+          all_packages_returned:
+            type: boolean
+            description: '`true` if all packages in the release appear in `packages`, not only the changed packages. Three cases set this flag. Another user changed something in the meantime. The request did not include `change_key`. The list of unread lock files changed. The client can then replace the entire package list. `removed_packages` is empty.'
+          removed_packages:
+            type: array
+            items:
+              type: string
+      description: Only new and changed packages appear, unless `all_packages_returned` is true. All other fields contain values for the entire release.
     ChannelBranchEvaluation:
       type: object
       required:
@@ -21270,6 +23671,15 @@ components:
       properties:
         url:
           type: string
+      additionalProperties: false
+    CheckLockFileParserRequest:
+      type: object
+      required:
+      - wasm
+      properties:
+        wasm:
+          type: string
+          description: A WebAssembly program in base64 form, up to 10 MiB. See the SBOM guide for the functions that need export.
       additionalProperties: false
     CheckRepositoryRequest:
       type: object
@@ -21557,6 +23967,17 @@ components:
           type:
           - string
           - 'null'
+    ColumnDelimiter:
+      oneOf:
+      - type: string
+        enum:
+        - whitespace
+      - type: object
+        required:
+        - text
+        properties:
+          text:
+            type: string
     Commit:
       type: object
       required:
@@ -21624,6 +24045,18 @@ components:
           $ref: '#/components/schemas/EvaluationId'
         commit:
           type: string
+    ComparedSbom:
+      type: object
+      required:
+      - version
+      - document_version
+      properties:
+        version:
+          type: string
+        document_version:
+          type: integer
+          format: int32
+          minimum: 0
     CompleteGitHostOAuthConnectionRequest:
       type: object
       required:
@@ -21842,6 +24275,19 @@ components:
           items:
             type: string
       additionalProperties: false
+    CreateFilePatternRequest:
+      type: object
+      required:
+      - file_pattern
+      properties:
+        file_pattern:
+          type: string
+          description: File name, or a pattern with `*` such as `*.rom`. Files with a pattern that is neither executable nor archive count as neither.
+        executable:
+          type: boolean
+        archive:
+          type: boolean
+      additionalProperties: false
     CreateFlakeInputOverrideRequest:
       type: object
       required:
@@ -21910,6 +24356,32 @@ components:
           - $ref: '#/components/schemas/AutoAddedTaskDefaults'
             description: Only GitHub App connections accept this field. This field can configure tasks that Gradient can add later to new repositories. Omit this field to use server defaults. `post_request` triggers need a secret and fail validation.
           - type: 'null'
+      additionalProperties: false
+    CreateLockFileParserRequest:
+      type: object
+      required:
+      - name
+      - file_pattern
+      properties:
+        name:
+          type: string
+        file_pattern:
+          type: string
+          description: File name such as `custom.lock`, or a pattern with `*` such as `*.lock`.
+        pname:
+          type:
+          - string
+          - 'null'
+          description: Use this reader only for files of the package with this name.
+        settings:
+          oneOf:
+          - $ref: '#/components/schemas/TextLockReadSettings'
+          - type: 'null'
+        wasm:
+          type:
+          - string
+          - 'null'
+          description: A WebAssembly program in base64 form, up to 10 MiB. The reader can read a file instead of `settings`. See the SBOM guide for the functions that need export.
       additionalProperties: false
     CreateNoticeRequest:
       type: object
@@ -22085,11 +24557,72 @@ components:
           type: string
         url:
           type: string
+    CreatorWithSource:
+      type: object
+      required:
+      - email_or_url
+      - source
+      properties:
+        name:
+          type:
+          - string
+          - 'null'
+        email_or_url:
+          type: string
+        source:
+          $ref: '#/components/schemas/ValueOrigin'
     CredentialSchemeItem:
       type: string
       enum:
       - basic
       - bearer
+    CustomLicenseCreateRequest:
+      type: object
+      required:
+      - license_ref
+      - name
+      - text
+      properties:
+        license_ref:
+          type: string
+          description: '`LicenseRef-` followed by letters, digits, dots and hyphens, for example `LicenseRef-Acme-Commercial`.'
+        name:
+          type: string
+        text:
+          type: string
+      additionalProperties: false
+    CustomLicenseId:
+      type: string
+      format: uuid
+    CustomerPage:
+      type: object
+      required:
+      - product
+      - releases
+      - more_releases
+      properties:
+        product:
+          type: string
+        company:
+          type:
+          - string
+          - 'null'
+        security_contact:
+          type:
+          - string
+          - 'null'
+          description: The manufacturer's normal contact if no security contact exists.
+        report_encryption_key:
+          type:
+          - string
+          - 'null'
+          description: PGP public key of the security contact as armored text for encrypted reports about vulnerabilities. This is not the key for the file signatures.
+        releases:
+          type: array
+          items:
+            $ref: '#/components/schemas/PublishedSbomRelease'
+        more_releases:
+          type: boolean
     DashboardStats:
       type: object
       required:
@@ -22868,6 +25401,7 @@ components:
       - build_id
       - derivation_path
       - eval
+      - version
       - build_status
       - has_artefacts
       - outputs
@@ -22886,6 +25420,10 @@ components:
           type: string
         eval:
           type: string
+        version:
+          type:
+          - string
+          - 'null'
         build_status:
           $ref: '#/components/schemas/BuildStatus'
         has_artefacts:
@@ -22948,6 +25486,18 @@ components:
           items:
             type: string
           description: Wire names of the permissions that the signed-in caller does not have for this request (for example, `readStore`). Only 401 and 403 responses to authenticated callers include this field. The names match the values of `permissions` on the API key.
+        existing_release:
+          oneOf:
+          - $ref: '#/components/schemas/ProductReleaseId'
+            description: Id of the release that already has this version.
+          - type: 'null'
+        published_sboms:
+          type:
+          - integer
+          - 'null'
+          format: int64
+          description: Number of published SBOMs that block the deletion. Send `delete_published_sboms=<this number>` to delete them too.
+          minimum: 0
     EvalCapability:
       type: string
       enum:
@@ -23138,6 +25688,7 @@ components:
         - commit
         - wildcard
         - only_evaluate
+        - release_ready
         - status
         - created_at
         - updated_at
@@ -23169,6 +25720,8 @@ components:
           wildcard:
             type: string
           only_evaluate:
+            type: boolean
+          release_ready:
             type: boolean
           status:
             $ref: '#/components/schemas/EvaluationStatus'
@@ -23273,6 +25826,8 @@ components:
         - commit
         - status
         - wildcard
+        - git_ref
+        - release_ready
         - total_builds
         - builds
         - errors
@@ -23312,6 +25867,13 @@ components:
             - 'null'
             format: int64
             minimum: 0
+          git_ref:
+            type:
+            - string
+            - 'null'
+          release_ready:
+            type: boolean
+            description: Indicates whether this evaluation can produce a release. The release process excludes pull requests, automatic updates to flake inputs and evaluations without builds.
           total_builds:
             type: integer
             format: int64
@@ -24164,6 +26726,18 @@ components:
           minimum: 0
         newly_failing:
           type: boolean
+    FilePatternUpdateRequest:
+      type: object
+      properties:
+        executable:
+          type:
+          - boolean
+          - 'null'
+        archive:
+          type:
+          - boolean
+          - 'null'
+      additionalProperties: false
     FileTree:
       oneOf:
       - type: object
@@ -24824,6 +27398,35 @@ components:
           items:
             type: integer
             format: int64
+    HistoryAnswer:
+      type: object
+      required:
+      - package
+      - field
+      - value
+      properties:
+        package:
+          type: string
+          description: Package kind and name without a version, for example `cargo:ring`, or `product`.
+        field:
+          $ref: '#/components/schemas/PackageField'
+        question:
+          type:
+          - string
+          - 'null'
+        value:
+          $ref: '#/components/schemas/AnswerSummary'
+        reason:
+          type:
+          - string
+          - 'null'
+        displayed_question:
+          oneOf:
+          - $ref: '#/components/schemas/OpenQuestion'
+            description: The question that this answer closed, with all its choices, so that a user can change the answer. Only set in `answers` of the package details and only for a question about the contents of the package.
+          - type: 'null'
+        full_typed_value:
+          description: 'The full content of the saved value, in the same format as `value` for a new answer (example: `{"libraries": ["zlib"]}`). Only set together with `displayed_question` and for the field `added_packages`. Uploaded SBOMs omit this field. The value can get very large.'
     HistoryBar:
       type: object
       required:
@@ -25333,6 +27936,54 @@ components:
           oneOf:
           - $ref: '#/components/schemas/WaitingReason'
           - type: 'null'
+    LicenseExpressionCount:
+      type: object
+      required:
+      - expression
+      - packages
+      properties:
+        expression:
+          type: string
+        packages:
+          type: integer
+          format: int32
+          minimum: 0
+    LicenseLookupAnswer:
+      type: object
+      required:
+      - package
+      - retryable
+      properties:
+        package:
+          type: string
+        license:
+          type:
+          - string
+          - 'null'
+        creator:
+          type:
+          - string
+          - 'null'
+          description: Owner of the source repository, as `name <address>`.
+        creator_repository:
+          type:
+          - string
+          - 'null'
+          description: Source repository that the creator comes from. Null without a creator.
+        retryable:
+          type: boolean
+          description: The license database gave no answer for this package, for example because of an outage. The caller can try again.
+    LicenseLookupRequest:
+      type: object
+      required:
+      - packages
+      properties:
+        packages:
+          type: array
+          items:
+            type: string
+          description: Package ids from the SBOM of the release.
+      additionalProperties: false
     ListResponse_GroupResource:
       type: object
       required:
@@ -25462,6 +28113,135 @@ components:
           type: integer
           format: int32
           minimum: 0
+    LockColumnMeaning:
+      oneOf:
+      - type: string
+        enum:
+        - name
+      - type: string
+        enum:
+        - version
+      - type: object
+        required:
+        - name_and_version
+        properties:
+          name_and_version:
+            type: object
+            required:
+            - separator
+            properties:
+              separator:
+                type: string
+      - type: string
+        enum:
+        - license
+      - type: string
+        enum:
+        - creator
+      - type: string
+        enum:
+        - source
+      - type: string
+        enum:
+        - checksum
+      - type: string
+        enum:
+        - ignore
+    LockFileParser:
+      type: object
+      required:
+      - name
+      - file_pattern
+      - is_wasm
+      - built_in
+      - managed
+      properties:
+        id:
+          oneOf:
+          - $ref: '#/components/schemas/LockFileParserId'
+            description: Null for a reader that ships with the server.
+          - type: 'null'
+        name:
+          type: string
+        file_pattern:
+          type: string
+        pname:
+          type:
+          - string
+          - 'null'
+        settings:
+          oneOf:
+          - $ref: '#/components/schemas/TextLockReadSettings'
+            description: How to read the file. Null for a program and for a reader that reads no packages. Files of a reader without both are questions of the release.
+          - type: 'null'
+        is_wasm:
+          type: boolean
+          description: True if a WebAssembly program can read the file.
+        compile_refusal_reason:
+          type:
+          - string
+          - 'null'
+          description: The reason for a compilation refusal from the server for the program of this reader. Null when the program can compile, or when no release needed the program since the last start of the server.
+        built_in:
+          type: boolean
+          description: '`true` for a reader that is bundled with the server. Nobody can change it. Project readers with the same file name replace it.'
+        managed:
+          type: boolean
+    LockFileParserId:
+      type: string
+      format: uuid
+    LockFilePreview:
+      type: object
+      required:
+      - lines
+      - packages
+      - package_count
+      - unread_lines
+      - guess
+      properties:
+        lines:
+          type: array
+          items:
+            type: string
+          description: The first 50 lines of the file.
+        packages:
+          type: array
+          items:
+            $ref: '#/components/schemas/PreviewPackage'
+          description: The first 50 packages. `package_count` has the number of all packages in the file.
+        package_count:
+          type: integer
+          format: int32
+          minimum: 0
+        unread_lines:
+          type: array
+          items:
+            type: integer
+            format: int32
+            minimum: 0
+        error:
+          type:
+          - string
+          - 'null'
+        guess:
+          $ref: '#/components/schemas/TextLockReadSettings'
+    LockFilePreviewRequest:
+      type: object
+      required:
+      - package
+      - file
+      properties:
+        package:
+          type: string
+        file:
+          type: string
+          description: The value of `file` in the open question of the package.
+        settings:
+          oneOf:
+          - $ref: '#/components/schemas/TextLockReadSettings'
+            description: The server can use settings inferred from the file text when no settings exist.
+          - type: 'null'
+      additionalProperties: false
     LogChunkIndex:
       type: object
       required:
@@ -25816,6 +28596,61 @@ components:
           type: string
         client_secret:
           type: string
+    ManufacturerRequest:
+      type: object
+      properties:
+        name:
+          type:
+          - string
+          - 'null'
+        contact:
+          type:
+          - string
+          - 'null'
+        security_contact:
+          type:
+          - string
+          - 'null'
+        report_encryption_key:
+          type:
+          - string
+          - 'null'
+          description: PGP public key as armored text. Customers encrypt reports about vulnerabilities with this key.
+        signing_cache:
+          type:
+          - string
+          - 'null'
+          description: The name of the cache that the project can write to. Use `null` to delete the cache. Change the name only with the `manageProjectSettings` permission.
+      additionalProperties: false
+    ManufacturerResponse:
+      type: object
+      required:
+      - managed
+      properties:
+        name:
+          type:
+          - string
+          - 'null'
+        contact:
+          type:
+          - string
+          - 'null'
+        security_contact:
+          type:
+          - string
+          - 'null'
+        report_encryption_key:
+          type:
+          - string
+          - 'null'
+          description: PGP public key as armored text. Customers encrypt reports about vulnerabilities with this key.
+        signing_cache:
+          type:
+          - string
+          - 'null'
+          description: Name of the cache whose key signs published SBOMs.
+        managed:
+          type: boolean
     MemberItem:
       type: object
       required:
@@ -26203,6 +29038,25 @@ components:
           - string
           - 'null'
       additionalProperties: false
+    NewestPublishedDocument:
+      type: object
+      required:
+      - document_version
+      - published_at
+      - open_questions
+      properties:
+        document_version:
+          type: integer
+          format: int32
+          minimum: 0
+        published_at:
+          type: string
+          format: date-time-local
+        open_questions:
+          type: integer
+          format: int32
+          description: Number of questions that were open when this SBOM was published.
+          minimum: 0
     NixCacheInfo:
       type: object
       required:
@@ -26403,6 +29257,226 @@ components:
       - info
       - warning
       - urgent
+    OpenQuestion:
+      type: object
+      required:
+      - package
+      - kind
+      - field
+      - has_lock_file
+      - suggestions
+      - suggestions_differ
+      - other_package_ids
+      - same_license_file
+      - missing_dependency_names
+      - release_scope
+      properties:
+        package:
+          type: string
+          description: Id of the package in `packages`, or `product` for a question about the whole product.
+        kind:
+          $ref: '#/components/schemas/OpenQuestionKind'
+        field:
+          $ref: '#/components/schemas/PackageField'
+        question:
+          type:
+          - string
+          - 'null'
+        file:
+          type:
+          - string
+          - 'null'
+        has_lock_file:
+          type: boolean
+        suggestions:
+          type: array
+          items:
+            $ref: '#/components/schemas/SuggestedAnswer'
+        suggestions_differ:
+          type: boolean
+          description: True if the `suggestions` values differ. Licenses use SPDX expressions for the comparison.
+        other_package_ids:
+          type: array
+          items:
+            type: string
+          description: These packages also appear in the question. A single answer to `package` is enough to close the question for all of those packages.
+        same_license_file:
+          type: array
+          items:
+            type: string
+          description: Other packages with the same license file and the same suggestion. Use the same answer for them too. Empty if the suggestions for `package` differ.
+        missing_dependency_names:
+          type: array
+          items:
+            type: string
+        release_scope:
+          $ref: '#/components/schemas/AnswerScope'
+          description: The releases that the answer to this question can apply to.
+    OpenQuestionKind:
+      oneOf:
+      - type: object
+        required:
+        - type
+        properties:
+          type:
+            type: string
+            enum:
+            - manufacturer
+      - type: object
+        required:
+        - type
+        properties:
+          type:
+            type: string
+            enum:
+            - missing_license
+      - type: object
+        required:
+        - type
+        properties:
+          type:
+            type: string
+            enum:
+            - missing_creator
+      - type: object
+        required:
+        - type
+        properties:
+          type:
+            type: string
+            enum:
+            - unknown_lock_file
+      - type: object
+        required:
+        - error
+        - type
+        properties:
+          error:
+            type: string
+          type:
+            type: string
+            enum:
+            - failed_lock_file
+      - type: object
+        required:
+        - type
+        properties:
+          type:
+            type: string
+            enum:
+            - lock_file_too_large
+      - type: object
+        required:
+        - type
+        properties:
+          type:
+            type: string
+            enum:
+            - subfolder_lock_file_lists_program
+      - type: object
+        required:
+        - type
+        properties:
+          type:
+            type: string
+            enum:
+            - program_without_package_list
+      - type: object
+        description: Counts include all files. Each list can store at most 200 paths.
+        required:
+        - lock_files
+        - programs
+        - lock_file_paths
+        - program_paths
+        - type
+        properties:
+          lock_files:
+            type: integer
+            format: int32
+            minimum: 0
+          programs:
+            type: integer
+            format: int32
+            minimum: 0
+          lock_file_paths:
+            type: array
+            items:
+              type: string
+          program_paths:
+            type: array
+            items:
+              type: string
+          type:
+            type: string
+            enum:
+            - remaining_source_folder_files
+      - type: object
+        required:
+        - libraries
+        - unreadable_libraries
+        - type
+        properties:
+          libraries:
+            type: array
+            items:
+              type: string
+          unreadable_libraries:
+            type: array
+            items:
+              type: string
+            description: Names from `libraries` that the server could not read. Unknown whether they contain static libraries.
+          type:
+            type: string
+            enum:
+            - static_libraries_linked
+      - type: object
+        required:
+        - type
+        properties:
+          type:
+            type: string
+            enum:
+            - source_unavailable
+      - type: object
+        required:
+        - type
+        properties:
+          type:
+            type: string
+            enum:
+            - checksum_unavailable
+      - type: object
+        required:
+        - type
+        properties:
+          type:
+            type: string
+            enum:
+            - required_software_not_delivered
+      - type: object
+        required:
+        - type
+        properties:
+          type:
+            type: string
+            enum:
+            - missing_version
+      - type: object
+        required:
+        - type
+        properties:
+          type:
+            type: string
+            enum:
+            - corrected_source_differs
+      - type: object
+        required:
+        - type
+        properties:
+          type:
+            type: string
+            enum:
+            - added_packages_need_review
     OutputArtefacts:
       type: object
       required:
@@ -26441,6 +29515,140 @@ components:
           minimum: 0
         unfinished:
           type: integer
+          minimum: 0
+    PackageField:
+      type: string
+      enum:
+      - name
+      - license
+      - declared_license
+      - creator
+      - version
+      - purl
+      - cpe
+      - source_url
+      - contents
+      - included
+      - added_packages
+    PackageFile:
+      type: object
+      required:
+      - path
+      - size
+      - executable
+      - archive
+      properties:
+        path:
+          type: string
+        size:
+          type: integer
+          format: int64
+          minimum: 0
+        executable:
+          type: boolean
+        archive:
+          type: boolean
+        sha512:
+          type:
+          - string
+          - 'null'
+    PackageLicenseFile:
+      type: object
+      required:
+      - path
+      - text
+      properties:
+        path:
+          type: string
+        text:
+          type: string
+    PackageRow:
+      type: object
+      required:
+      - id
+      - name
+      - depends_on
+      - question_count
+      - delivered
+      - from_product_settings
+      - license_lookup_available
+      - dependencies_unknown
+      - lacks_cpe_and_registry
+      properties:
+        id:
+          type: string
+        name:
+          type: string
+        version:
+          type:
+          - string
+          - 'null'
+          description: Null for a package without a version, even if the SBOM file shows the date of its first build instead.
+        license:
+          type:
+          - string
+          - 'null'
+        creator:
+          type:
+          - string
+          - 'null'
+        depends_on:
+          type: array
+          items:
+            type: string
+        question_count:
+          type: integer
+          format: int32
+          minimum: 0
+        delivered:
+          type: boolean
+        from_product_settings:
+          type: boolean
+          description: Packages are outputs of the company's Nix configuration. Their values come from product and project settings.
+        license_lookup_available:
+          type: boolean
+          description: True if a license lookup can query the license database for this package.
+        dependencies_unknown:
+          type: boolean
+          description: Exported SBOM files mark the dependency list of this package as unknown. No open questions exist about this.
+        lacks_cpe_and_registry:
+          type: boolean
+          description: No complete CPE and no Package URL of a package registry, a Linux distribution or GitHub. Vulnerability scanners can't match such a package.
+    PackageValueWithSource:
+      type: object
+      required:
+      - value
+      - source
+      properties:
+        value:
+          type: string
+        source:
+          $ref: '#/components/schemas/ValueOrigin'
+    PackageVersion:
+      type: object
+      required:
+      - name
+      properties:
+        name:
+          type: string
+        version:
+          type:
+          - string
+          - 'null'
+    PackagesWithChange:
+      type: object
+      required:
+      - field
+      - change
+      - count
+      properties:
+        field:
+          $ref: '#/components/schemas/ChangedPackageField'
+        change:
+          $ref: '#/components/schemas/ValueChange'
+        count:
+          type: integer
+          format: int32
           minimum: 0
     PaginatedBuilds:
       type: object
@@ -27418,6 +30626,7 @@ components:
       - manageNotices
       - manageProjectApiAndLoginKeys
       - useSecrets
+      - editProducts
       - createProject
       - readSuperuser
       - writeSuperuser
@@ -27506,6 +30715,29 @@ components:
       enum:
       - per_run
       - per_input
+    PreviewPackage:
+      type: object
+      required:
+      - name
+      - version
+      - dependencies
+      properties:
+        name:
+          type: string
+        version:
+          type: string
+        license:
+          type:
+          - string
+          - 'null'
+        creator:
+          type:
+          - string
+          - 'null'
+        dependencies:
+          type: array
+          items:
+            type: string
     ProcessStat:
       type: object
       required:
@@ -27558,6 +30790,140 @@ components:
           - integer
           - 'null'
           format: int64
+    ProductId:
+      type: string
+      format: uuid
+    ProductReleaseId:
+      type: string
+      format: uuid
+    ProductReleasesResponse:
+      type: object
+      required:
+      - releases
+      - more_releases
+      properties:
+        releases:
+          type: array
+          items:
+            $ref: '#/components/schemas/ReleaseSummary'
+        more_releases:
+          type: boolean
+    ProductRequest:
+      type: object
+      properties:
+        name:
+          type:
+          - string
+          - 'null'
+        packages:
+          type:
+          - array
+          - 'null'
+          items:
+            type: string
+        tag_patterns:
+          type:
+          - array
+          - 'null'
+          items:
+            type: string
+        next_release_branch:
+          type:
+          - string
+          - 'null'
+          description: The branch for the latest build as the next release. Use `null` to turn this off and delete the next release.
+        publish_only_when_complete:
+          type:
+          - boolean
+          - 'null'
+        attach_to_git_host_release:
+          type:
+          - boolean
+          - 'null'
+        public_page:
+          type:
+          - boolean
+          - 'null'
+      additionalProperties: false
+    ProductResponse:
+      type: object
+      required:
+      - id
+      - name
+      - customer_url
+      - packages
+      - tag_patterns
+      - publish_only_when_complete
+      - attach_to_git_host_release
+      - public_page
+      - managed
+      - builds_tags
+      - builds_next_release_branch
+      - receives_git_host_events
+      - releases
+      - more_releases
+      - has_published_sbom
+      properties:
+        id:
+          $ref: '#/components/schemas/ProductId'
+        name:
+          type: string
+        customer_url:
+          type: string
+        packages:
+          type: array
+          items:
+            type: string
+        tag_patterns:
+          type: array
+          items:
+            type: string
+        next_release_branch:
+          type:
+          - string
+          - 'null'
+        publish_only_when_complete:
+          type: boolean
+        attach_to_git_host_release:
+          type: boolean
+        public_page:
+          type: boolean
+        managed:
+          type: boolean
+        builds_tags:
+          type: boolean
+          description: Whether triggers for a task build tags that match `tag_patterns`.
+        builds_next_release_branch:
+          type: boolean
+          description: Whether active triggers build `next_release_branch`. Triggers without a branch of their own build the default branch of the repository. This value is true until the first evaluation of such a trigger can show which branch is the default branch.
+        receives_git_host_events:
+          type: boolean
+        releases:
+          type: array
+          items:
+            $ref: '#/components/schemas/ReleaseSummary'
+          description: 'Latest 10 releases plus all older releases with no published SBOM and any of 5 problems: failure, deleted build, unresolved question, unknown package, unread lockfile.'
+        more_releases:
+          type: boolean
+        has_published_sbom:
+          type: boolean
+          description: Whether any release of the product has a published SBOM, including releases that are not in `releases`.
+    ProjectFilePattern:
+      type: object
+      required:
+      - file_pattern
+      - executable
+      - archive
+      - managed
+      properties:
+        file_pattern:
+          type: string
+        executable:
+          type: boolean
+        archive:
+          type: boolean
+        managed:
+          type: boolean
     ProjectGitHttpsCredentialId:
       type: string
       format: uuid
@@ -27567,6 +30933,25 @@ components:
     ProjectId:
       type: string
       format: uuid
+    ProjectLicense:
+      type: object
+      required:
+      - id
+      - license_ref
+      - name
+      - text
+      - managed
+      properties:
+        id:
+          $ref: '#/components/schemas/CustomLicenseId'
+        license_ref:
+          type: string
+        name:
+          type: string
+        text:
+          type: string
+        managed:
+          type: boolean
     ProjectNixChannelSummary:
       type: object
       required:
@@ -27603,6 +30988,43 @@ components:
           type: array
           items:
             type: string
+    ProjectProduct:
+      type: object
+      required:
+      - id
+      - name
+      - task
+      - task_display_name
+      - builds_next_release_branch
+      - older_releases_to_fix
+      properties:
+        id:
+          $ref: '#/components/schemas/ProductId'
+        name:
+          type: string
+        task:
+          type: string
+        task_display_name:
+          type: string
+        next_release_branch:
+          type:
+          - string
+          - 'null'
+        builds_next_release_branch:
+          type: boolean
+        newest_release:
+          oneOf:
+          - $ref: '#/components/schemas/ReleaseSummary'
+          - type: 'null'
+        next_release:
+          oneOf:
+          - $ref: '#/components/schemas/ReleaseSummary'
+          - type: 'null'
+        older_releases_to_fix:
+          type: integer
+          format: int32
+          description: Number of releases with a version older than `newest_release` that need work. A release needs work if it has no published SBOM and has a failed read, a deleted build, an open question, or an unknown package.
+          minimum: 0
     ProjectReadinessResponse:
       type: object
       required:
@@ -27657,6 +31079,7 @@ components:
       - allow_exec_in_build_requests
       - enable_nix_channels
       - git_credential_hosts
+      - has_products
       - managed
       - created_at
       - permissions
@@ -27685,6 +31108,9 @@ components:
           type: array
           items:
             type: string
+        has_products:
+          type: boolean
+          description: Whether any task of the project has a product.
         managed:
           type: boolean
         owner_team:
@@ -28069,6 +31495,269 @@ components:
         created_at:
           type: string
           format: date-time-local
+    PublishSbomRequest:
+      type: object
+      properties:
+        reason:
+          type:
+          - string
+          - 'null'
+          description: Required while the SBOM is incomplete. Customers see the reason in the file and on the customer page. Ignored for a complete SBOM.
+        commit:
+          type:
+          - string
+          - 'null'
+          description: A full commit hash. The response is `409` if the release and the commit differ.
+        evaluation:
+          oneOf:
+          - $ref: '#/components/schemas/EvaluationId'
+            description: The `evaluation` of the release SBOM that the user saw. The response is `409` with the code `release_changed_meanwhile` if the release has another build now.
+          - type: 'null'
+        change_key:
+          type:
+          - string
+          - 'null'
+          description: The `change_key` of the release SBOM that the user saw. The response is `409` with the code `release_changed_meanwhile` if anything in the SBOM changed since.
+      additionalProperties: false
+    PublishSbomsRequest:
+      type: object
+      required:
+      - releases
+      properties:
+        releases:
+          type: array
+          items:
+            $ref: '#/components/schemas/ProductReleaseId'
+        seen_releases:
+          type: array
+          items:
+            $ref: '#/components/schemas/SeenRelease'
+          description: The build and the `change_key` of the releases as the user saw them. The server won't publish a release when one of these values differs now and its result has the code `release_changed_meanwhile`. Releases without an entry here publish without this check. A release can have only one entry.
+        reason:
+          type:
+          - string
+          - 'null'
+          description: Required while the SBOM is incomplete. Customers see the reason in the file and on the customer page. Ignored for a complete SBOM.
+      additionalProperties: false
+    PublishedSbom:
+      type: object
+      required:
+      - document_version
+      - published_at
+      - complete
+      - open_questions
+      - unknown_dependency_package_count
+      properties:
+        document_version:
+          type: integer
+          format: int32
+          minimum: 0
+        published_at:
+          type: string
+          format: date-time-local
+        published_by:
+          type:
+          - string
+          - 'null'
+          description: Name of the user who published it. Null after the deletion of the account and if the caller is not a member of the project.
+        published_by_key:
+          type:
+          - string
+          - 'null'
+          description: Name of the project's API key that published it. Null when a user published it, after deletion of the key, and if the caller is not a member of the project.
+        complete:
+          type: boolean
+        open_questions:
+          type: integer
+          format: int32
+          minimum: 0
+        unknown_dependency_package_count:
+          type: integer
+          format: int32
+          description: Number of packages whose dependency list is unknown in the files of this SBOM.
+          minimum: 0
+        reason:
+          type:
+          - string
+          - 'null'
+        cyclonedx_signature:
+          type:
+          - string
+          - 'null'
+        spdx_signature:
+          type:
+          - string
+          - 'null'
+        public_key:
+          type:
+          - string
+          - 'null'
+          description: The keys that verify both signatures, in the format of `name:base64`. Null for an unsigned SBOM.
+        build_git_tag_name:
+          type:
+          - string
+          - 'null'
+          description: Git tag of the build at the time of publishing, or a tag pushed later for the same commit. The files go only to the release of this tag on the Git host. Null for a build without a tag.
+        attachment_status:
+          oneOf:
+          - $ref: '#/components/schemas/ReleaseAttachmentStatus'
+            description: State of the files on the release of the Git host. `NoRelease` means that the Git host has no release for the tag yet. Null when the build has no tag, the product does not attach files or a newer SBOM replaced this one before the upload.
+          - type: 'null'
+        attachment_message:
+          type:
+          - string
+          - 'null'
+          description: The reason that the last upload to the Git host failed. The server can retry automatically for status `Waiting`.
+        attachment_url:
+          type:
+          - string
+          - 'null'
+        changes:
+          oneOf:
+          - $ref: '#/components/schemas/PublishedSbomChanges'
+            description: Changes since the previous SBOM of the release. First SBOMs of releases compare against the last published SBOM of the previous release. Null when no lower versions of the product have a published SBOM.
+          - type: 'null'
+        previous_release_version:
+          type:
+          - string
+          - 'null'
+          description: The version of the previous release that `changes` can compare against. Use Null for comparison against the previous SBOM of the same release.
+    PublishedSbomChanges:
+      type: object
+      description: Each list has at most 200 packages in alphabetical order. The counts cover all packages.
+      required:
+      - added
+      - added_count
+      - removed
+      - removed_count
+      - changed
+      - changed_count
+      - packages_by_change
+      - license_texts_changed
+      properties:
+        added:
+          type: array
+          items:
+            $ref: '#/components/schemas/PackageVersion'
+        added_count:
+          type: integer
+          format: int32
+          minimum: 0
+        removed:
+          type: array
+          items:
+            $ref: '#/components/schemas/PackageVersion'
+        removed_count:
+          type: integer
+          format: int32
+          minimum: 0
+        changed:
+          type: array
+          items:
+            $ref: '#/components/schemas/ChangedPackage'
+          description: For more than 200 changed packages the list has packages for every entry of `packages_by_change`.
+        changed_count:
+          type: integer
+          format: int32
+          minimum: 0
+        packages_by_change:
+          type: array
+          items:
+            $ref: '#/components/schemas/PackagesWithChange'
+          description: Number of packages for each kind of change, over all changed packages. A package with several changes counts for each of them.
+        manufacturer:
+          oneOf:
+          - $ref: '#/components/schemas/BeforeAfterValue'
+          - type: 'null'
+        security_contact:
+          oneOf:
+          - $ref: '#/components/schemas/BeforeAfterValue'
+          - type: 'null'
+        exchange_reason:
+          oneOf:
+          - $ref: '#/components/schemas/BeforeAfterValue'
+            description: The reason a build got exchanged after the release went public.
+          - type: 'null'
+        license_texts_changed:
+          type: boolean
+    PublishedSbomFile:
+      type: string
+      enum:
+      - cyclonedx
+      - cyclonedx.sig
+      - spdx
+      - spdx.sig
+    PublishedSbomRelease:
+      type: object
+      required:
+      - id
+      - version
+      - document_version
+      - published_at
+      - complete
+      - open_questions
+      - unknown_dependency_package_count
+      properties:
+        id:
+          $ref: '#/components/schemas/ProductReleaseId'
+        version:
+          type: string
+        document_version:
+          type: integer
+          format: int32
+          minimum: 0
+        published_at:
+          type: string
+          format: date-time-local
+        complete:
+          type: boolean
+        open_questions:
+          type: integer
+          format: int32
+          description: Number of questions that were open when this SBOM was published.
+          minimum: 0
+        unknown_dependency_package_count:
+          type: integer
+          format: int32
+          description: Number of packages whose dependency list is unknown in the files of this SBOM.
+          minimum: 0
+        reason:
+          type:
+          - string
+          - 'null'
+        cyclonedx_signature:
+          type:
+          - string
+          - 'null'
+        spdx_signature:
+          type:
+          - string
+          - 'null'
+        public_key:
+          type:
+          - string
+          - 'null'
+          description: Different releases can have a different key, for example after a change of the signing cache.
+    PublishedSbomVersion:
+      type: object
+      required:
+      - id
+      - version
+      - document_version
+      - published_at
+      properties:
+        id:
+          $ref: '#/components/schemas/ReleasedSbomId'
+        version:
+          type: string
+          description: Version of the release.
+        document_version:
+          type: integer
+          format: int32
+          minimum: 0
+        published_at:
+          type: string
+          format: date-time-local
     PullRequestApprovalId:
       type: string
       format: uuid
@@ -28197,6 +31886,16 @@ components:
           oneOf:
           - $ref: '#/components/schemas/EvaluationStatus'
           - type: 'null'
+    ReadableFileNamesResponse:
+      type: object
+      required:
+      - file_names
+      properties:
+        file_names:
+          type: array
+          items:
+            type: string
+          description: File names that the program can read, as patterns with `*`. Empty if the program does not export `file_names`.
     RecapBuildRecord:
       type: object
       properties:
@@ -28271,6 +31970,357 @@ components:
           maximum: 1000
           minimum: 0
       additionalProperties: false
+    RegistryPage:
+      type: object
+      required:
+      - registry
+      - address
+      properties:
+        registry:
+          type: string
+        address:
+          type: string
+    ReleaseAttachmentStatus:
+      type: string
+      enum:
+      - Waiting
+      - NoRelease
+      - Attached
+      - Failed
+    ReleasePatchRequest:
+      type: object
+      properties:
+        version:
+          type:
+          - string
+          - 'null'
+        evaluation:
+          oneOf:
+          - $ref: '#/components/schemas/EvaluationId'
+          - type: 'null'
+        packages:
+          type:
+          - array
+          - 'null'
+          items:
+            type: string
+        reason:
+          type:
+          - string
+          - 'null'
+          description: Required for releases that contain a published SBOM. The next published SBOM records this reason.
+      additionalProperties: false
+    ReleaseProduct:
+      oneOf:
+      - type: object
+        required:
+        - existing
+        properties:
+          existing:
+            $ref: '#/components/schemas/ProductId'
+      - type: object
+        required:
+        - new
+        properties:
+          new:
+            $ref: '#/components/schemas/ProductRequest'
+    ReleaseReadFailure:
+      type: string
+      enum:
+      - NotBuilt
+      - FilesNotReadable
+      - ReadingError
+    ReleaseRequest:
+      type: object
+      required:
+      - product
+      - version
+      - evaluation
+      - packages
+      properties:
+        product:
+          $ref: '#/components/schemas/ReleaseProduct'
+        version:
+          type: string
+        evaluation:
+          $ref: '#/components/schemas/EvaluationId'
+        packages:
+          type: array
+          items:
+            type: string
+      additionalProperties: false
+    ReleaseSbomProgress:
+      type: object
+      required:
+      - licenses
+      - creators
+      - contents
+      properties:
+        licenses:
+          $ref: '#/components/schemas/AnswerCounts'
+        creators:
+          $ref: '#/components/schemas/AnswerCounts'
+        contents:
+          $ref: '#/components/schemas/AnswerCounts'
+    ReleaseSbomResponse:
+      type: object
+      required:
+      - state
+      - packages_being_read
+      - totals
+      - licenses
+      - questions
+      - roots
+      - packages
+      - unread_lock_files
+      - release_scope
+      - releases_by_version
+      properties:
+        evaluation:
+          oneOf:
+          - $ref: '#/components/schemas/EvaluationId'
+            description: The evaluation that built the packages on this page. Send the value with every answer, upload and undo operation. Cleanup can delete the build and the value is null from then on.
+          - type: 'null'
+        change_key:
+          type:
+          - string
+          - 'null'
+          description: Changes when a value on the page changes. Send it with every answer, upload, undo and publish, so the server can tell whether something changed after you loaded the page. Null if the page has no packages. Publishing with a value from a page with `packages_being_read` or with entries in `unread_lock_files` gets `409`.
+        state:
+          $ref: '#/components/schemas/ReleaseState'
+        packages_being_read:
+          type: boolean
+          description: Whether a re-read of the packages for this release is in progress on the server. The previous result is on the page until completion of the re-read.
+        license_lookup_host:
+          type:
+          - string
+          - 'null'
+          description: The host of the license database, for users with the `editProducts` permission. Null for everyone else and if an administrator disabled lookups.
+        product_license:
+          type:
+          - string
+          - 'null'
+        totals:
+          $ref: '#/components/schemas/ReleaseSbomProgress'
+        licenses:
+          type: array
+          items:
+            $ref: '#/components/schemas/LicenseExpressionCount'
+        questions:
+          type: array
+          items:
+            $ref: '#/components/schemas/OpenQuestion'
+        roots:
+          type: array
+          items:
+            type: string
+          description: Ids of the packages that the release was created from.
+        packages:
+          type: array
+          items:
+            $ref: '#/components/schemas/PackageRow'
+        unread_lock_files:
+          type: array
+          items:
+            type: string
+          description: Paths of lock files that the server could not read yet. The server was busy or the release hit the limit for read time. Packages from these files are absent. Later requests make the server try them again. Files where the reader took too long do not appear in this list. A question at `questions` for that file can identify the reason.
+        release_scope:
+          $ref: '#/components/schemas/AnswerScope'
+          description: The release where changes to the product license or the package list apply.
+        releases_by_version:
+          type: array
+          items:
+            $ref: '#/components/schemas/ReleaseVersion'
+          description: Releases of the product in ascending order of their version, with the next release last. A page can use the order to name the releases that get an answer.
+    ReleaseSbomResult:
+      type: object
+      description: Exactly one of `published` and `failure` has a value.
+      required:
+      - release
+      properties:
+        release:
+          $ref: '#/components/schemas/ProductReleaseId'
+        published:
+          oneOf:
+          - $ref: '#/components/schemas/PublishedSbom'
+          - type: 'null'
+        failure:
+          oneOf:
+          - $ref: '#/components/schemas/SbomPublishFailure'
+          - type: 'null'
+    ReleaseState:
+      oneOf:
+      - type: object
+        required:
+        - type
+        properties:
+          type:
+            type: string
+            enum:
+            - no_finished_build
+      - type: object
+        required:
+        - type
+        properties:
+          type:
+            type: string
+            enum:
+            - build_removed
+      - type: object
+        required:
+        - no_worker
+        - type
+        properties:
+          no_worker:
+            type: boolean
+            description: No connected worker can read the packages.
+          type:
+            type: string
+            enum:
+            - waiting
+      - type: object
+        required:
+        - done
+        - total
+        - type
+        properties:
+          done:
+            type: integer
+            format: int64
+            minimum: 0
+          total:
+            type: integer
+            format: int64
+            minimum: 0
+          type:
+            type: string
+            enum:
+            - reading
+      - type: object
+        required:
+        - message
+        - failure
+        - type
+        properties:
+          message:
+            type: string
+          failure:
+            $ref: '#/components/schemas/ReleaseReadFailure'
+          type:
+            type: string
+            enum:
+            - failed
+      - type: object
+        required:
+        - open_questions
+        - open_questions_can_change
+        - all_packages_known
+        - type
+        properties:
+          open_questions:
+            type: integer
+            format: int32
+            minimum: 0
+          open_questions_can_change:
+            type: boolean
+            description: The number of open questions can still change. The server hasn't read every lock file yet, or the reader of a file took too long.
+          has_unread_lock_files:
+            type: boolean
+            description: The server hasn't read every lock file yet, so it refuses to publish the SBOM. A file whose reader took too long doesn't count.
+          all_packages_known:
+            type: boolean
+            description: False while an open question can still add packages, or if a store path of the release has no known package.
+          type:
+            type: string
+            enum:
+            - ready
+    ReleaseSummary:
+      type: object
+      required:
+      - id
+      - product
+      - packages
+      - reading_newer_build
+      - state
+      - changed_since_published
+      - uses_older_tag_build
+      properties:
+        id:
+          $ref: '#/components/schemas/ProductReleaseId'
+        product:
+          $ref: '#/components/schemas/ProductId'
+        version:
+          type:
+          - string
+          - 'null'
+        evaluation:
+          oneOf:
+          - $ref: '#/components/schemas/EvaluationId'
+          - type: 'null'
+        packages:
+          type: array
+          items:
+            type: string
+        reading_newer_build:
+          type: boolean
+        failed_newest_commit:
+          oneOf:
+          - $ref: '#/components/schemas/UnreadableBuild'
+            description: The latest build that failed to read. Other values still represent the old build.
+          - type: 'null'
+        commit:
+          type:
+          - string
+          - 'null'
+        git_ref:
+          type:
+          - string
+          - 'null'
+        git_tag_name:
+          type:
+          - string
+          - 'null'
+          description: Git tag that the build of this release started from. Also set for a release that a person created by hand from a build of a tag. Null for a build from a branch, or if another release of the product already has the tag.
+        state:
+          $ref: '#/components/schemas/ReleaseState'
+        published:
+          oneOf:
+          - $ref: '#/components/schemas/NewestPublishedDocument'
+          - type: 'null'
+        changed_since_published:
+          type: boolean
+        unlisted_reason:
+          type:
+          - string
+          - 'null'
+        created_by:
+          type:
+          - string
+          - 'null'
+          description: Null if the caller is not a member of the project, if an API key created the release, or after the deletion of the user.
+        created_by_key:
+          type:
+          - string
+          - 'null'
+          description: Name of the API key that created the release. Null if a user created it, after the deletion of the key and if the caller is not a member of the project.
+        uses_older_tag_build:
+          type: boolean
+          description: The tag for this release was built again from another commit.
+    ReleaseVersion:
+      type: object
+      required:
+      - id
+      properties:
+        id:
+          $ref: '#/components/schemas/ProductReleaseId'
+        version:
+          type:
+          - string
+          - 'null'
+          description: Null for the next release.
+    ReleasedSbomId:
+      type: string
+      format: uuid
     RemoveMemberRequest:
       type: object
       required:
@@ -28654,6 +32704,38 @@ components:
             format: int32
             minimum: 0
       additionalProperties: false
+    SampleFileForm:
+      type: object
+      required:
+      - file
+      properties:
+        file:
+          type: string
+          format: binary
+          description: The sample file, at most 7 MiB.
+        settings:
+          type:
+          - string
+          - 'null'
+          description: '`TextLockReadSettings` as JSON.'
+        program:
+          type:
+          - string
+          - 'null'
+          format: binary
+          description: The WebAssembly program of a reader, at most 10 MiB.
+      additionalProperties: false
+    SaveAnswersResponse:
+      type: object
+      required:
+      - answer_group_id
+      - sbom
+      properties:
+        answer_group_id:
+          type: string
+          format: uuid
+        sbom:
+          $ref: '#/components/schemas/ChangedSbomPage'
     SaveGitHttpsCredentialRequestBody:
       type: object
       required:
@@ -28684,6 +32766,155 @@ components:
         public_key:
           type: string
       additionalProperties: false
+    SbomComparisonReply:
+      type: object
+      description: Both values are null if the product has no published SBOM to compare with.
+      properties:
+        compared_with:
+          oneOf:
+          - $ref: '#/components/schemas/ComparedSbom'
+          - type: 'null'
+        changes:
+          oneOf:
+          - $ref: '#/components/schemas/PublishedSbomChanges'
+          - type: 'null'
+    SbomFormat:
+      type: string
+      enum:
+      - cyclonedx
+      - spdx
+    SbomPackageDetails:
+      type: object
+      required:
+      - id
+      - name
+      - store_paths
+      - files
+      - file_count
+      - path_from_product
+      - depends_on
+      - delivered
+      - license_files
+      - answers
+      - release_scope
+      properties:
+        id:
+          type: string
+        name:
+          $ref: '#/components/schemas/PackageValueWithSource'
+        version:
+          oneOf:
+          - $ref: '#/components/schemas/PackageValueWithSource'
+          - type: 'null'
+        license:
+          oneOf:
+          - $ref: '#/components/schemas/PackageValueWithSource'
+          - type: 'null'
+        declared_license:
+          type:
+          - string
+          - 'null'
+        creator:
+          oneOf:
+          - $ref: '#/components/schemas/CreatorWithSource'
+          - type: 'null'
+        purl:
+          type:
+          - string
+          - 'null'
+        cpe:
+          type:
+          - string
+          - 'null'
+        source_url:
+          type:
+          - string
+          - 'null'
+        registry_page:
+          oneOf:
+          - $ref: '#/components/schemas/RegistryPage'
+            description: Page of the package on its public registry. Null unless the lock file proves that the package comes from there.
+          - type: 'null'
+        store_paths:
+          type: array
+          items:
+            type: string
+        files:
+          type: array
+          items:
+            $ref: '#/components/schemas/PackageFile'
+          description: The first 1000 files. `file_count` has the number of all files.
+        file_count:
+          type: integer
+          format: int32
+          minimum: 0
+        path_from_product:
+          type: array
+          items:
+            type: string
+          description: Package IDs on the shortest path from a release package to this package, inclusive of both ends. Empty when no packages depend on this.
+        depends_on:
+          type: array
+          items:
+            type: string
+        unknown_dependency_reason:
+          oneOf:
+          - $ref: '#/components/schemas/UnknownDependencyReason'
+            description: Why the dependencies of the package are unknown. Null unless `dependencies_unknown` is true for the package.
+          - type: 'null'
+        delivered:
+          type: boolean
+        license_files:
+          type: array
+          items:
+            $ref: '#/components/schemas/PackageLicenseFile'
+        answers:
+          type: array
+          items:
+            $ref: '#/components/schemas/HistoryAnswer'
+          description: The answers that currently apply to this package.
+        release_scope:
+          $ref: '#/components/schemas/AnswerScope'
+          description: The release that a change to a package value can apply to.
+    SbomPreview:
+      type: object
+      required:
+      - package_count
+      properties:
+        product_name:
+          type:
+          - string
+          - 'null'
+          description: Null unless the contents of the file name the product.
+        product_version:
+          type:
+          - string
+          - 'null'
+        package_count:
+          type: integer
+          format: int32
+          minimum: 0
+    SbomPreviewForm:
+      type: object
+      required:
+      - file
+      properties:
+        file:
+          type: string
+          format: binary
+          description: The CycloneDX or SPDX file, at most 7 MiB.
+      additionalProperties: false
+    SbomPublishFailure:
+      type: object
+      required:
+      - code
+      - message
+      properties:
+        code:
+          type: string
+          description: Machine-readable cause such as `nothing_changed`, `publish_reason_required` or `publish_only_complete`.
+        message:
+          type: string
     ScannedHostKey:
       type: object
       required:
@@ -28778,6 +33009,22 @@ components:
           type: string
         starred:
           type: boolean
+    SeenRelease:
+      type: object
+      required:
+      - release
+      properties:
+        release:
+          $ref: '#/components/schemas/ProductReleaseId'
+        evaluation:
+          oneOf:
+          - $ref: '#/components/schemas/EvaluationId'
+          - type: 'null'
+        change_key:
+          type:
+          - string
+          - 'null'
+      additionalProperties: false
     SeenVersionRequest:
       type: object
       required:
@@ -29223,6 +33470,26 @@ components:
       enum:
       - active
       - pending
+    SuggestedAnswer:
+      type: object
+      required:
+      - value
+      - found_in
+      - invalid_spdx_expression
+      properties:
+        value:
+          type: string
+        found_in:
+          type: string
+        confidence:
+          type:
+          - number
+          - 'null'
+          format: float
+          description: How sure the license detection is, from 0 to 1. Null for values that were not detected from a text.
+        invalid_spdx_expression:
+          type: boolean
+          description: This field is true for license text that isn't a valid SPDX expression. The server does not accept such text as an answer.
     SupervisedLoop:
       type: object
       required:
@@ -29254,6 +33521,38 @@ components:
           type:
           - string
           - 'null'
+    SupplierSbomForm:
+      type: object
+      required:
+      - file
+      - package
+      - question
+      properties:
+        file:
+          type: string
+          format: binary
+          description: The CycloneDX or SPDX file, at most 7 MiB.
+        package:
+          type: string
+          description: Package id from the SBOM of the release.
+        question:
+          type: string
+          description: The value of `question` in the open question.
+        evaluation:
+          oneOf:
+          - $ref: '#/components/schemas/EvaluationId'
+            description: The `evaluation` of the release SBOM. Only omit this field when the value is null.
+          - type: 'null'
+        change_key:
+          type:
+          - string
+          - 'null'
+          description: The `change_key` of the page or of the last reply. All packages appear in the reply if this value is missing or another user changed something after that.
+        reason:
+          type:
+          - string
+          - 'null'
+      additionalProperties: false
     SyncOutcome:
       type: object
       required:
@@ -29276,6 +33575,30 @@ components:
           type: array
           items:
             type: string
+    TagBuildsResponse:
+      type: object
+      required:
+      - builds_tags
+      - receives_git_host_events
+      properties:
+        builds_tags:
+          type: boolean
+        receives_git_host_events:
+          type: boolean
+        initial_branch:
+          type:
+          - string
+          - 'null'
+    TagEvaluation:
+      type: object
+      required:
+      - tag
+      - evaluation
+      properties:
+        tag:
+          type: string
+        evaluation:
+          $ref: '#/components/schemas/EvaluationId'
     TaskActionDeliveryId:
       type: string
       format: uuid
@@ -29711,6 +34034,20 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/TaskMetricPoint'
+    TaskProductsResponse:
+      type: object
+      required:
+      - building_tags
+      - products
+      properties:
+        building_tags:
+          type: array
+          items:
+            $ref: '#/components/schemas/TagEvaluation'
+        products:
+          type: array
+          items:
+            $ref: '#/components/schemas/ProductResponse'
     TaskRepositoryConnectionAndCommitStatusPatchRequest:
       type: object
       properties:
@@ -30373,6 +34710,32 @@ components:
             oneOf:
             - $ref: '#/components/schemas/ProxyWorker'
             - type: 'null'
+    TextLockReadSettings:
+      type: object
+      required:
+      - separator
+      - columns
+      properties:
+        separator:
+          $ref: '#/components/schemas/ColumnDelimiter'
+        columns:
+          type: array
+          items:
+            $ref: '#/components/schemas/LockColumnMeaning'
+        comment_prefixes:
+          type: array
+          items:
+            type: string
+        dependency_line_prefix:
+          type:
+          - string
+          - 'null'
+        ecosystem:
+          type:
+          - string
+          - 'null'
+        without_versions:
+          type: boolean
     Tier:
       type: string
       enum:
@@ -30416,6 +34779,33 @@ components:
         project:
           type: string
       additionalProperties: false
+    TransferSkipped:
+      type: object
+      required:
+      - conflicting_license_ids
+      - reader_conflict_patterns
+      - missing_file_patterns
+      properties:
+        conflicting_license_ids:
+          type: array
+          items:
+            type: string
+          description: Ids of licenses which both projects have with a different name or text. The texts of the target project stay and now also apply to the moved answers.
+        reader_conflict_patterns:
+          type: array
+          items:
+            type: string
+          description: File patterns of lock file readers that both projects have with different settings. The readers of the target project stay.
+        missing_file_patterns:
+          type: array
+          items:
+            type: string
+          description: Program and archive file patterns of the old project that the target project does not have or has with other settings. The move does not copy them.
+        conflicting_package_names:
+          type: array
+          items:
+            type: string
+          description: Names of packages for which both projects have different answers, or the same answer with another reason. The answers of the target project stay.
     TriggerConfig:
       oneOf:
       - allOf:
@@ -30611,6 +35001,86 @@ components:
       - post_request
       - nix_channel_polling
       - reporter_pull_request_comment
+    UndoAnswersRequest:
+      type: object
+      required:
+      - evaluation
+      properties:
+        evaluation:
+          oneOf:
+          - $ref: '#/components/schemas/EvaluationId'
+          - type: 'null'
+        change_key:
+          type:
+          - string
+          - 'null'
+          description: The `change_key` of the page or of the last reply. All packages appear in the reply if this value is missing or another user changed something after that.
+      additionalProperties: false
+    UnknownDependencyReason:
+      oneOf:
+      - type: object
+        description: The package is not part of the delivery, so Gradient does not look into it.
+        required:
+        - type
+        properties:
+          type:
+            type: string
+            enum:
+            - not_delivered
+      - type: object
+        description: The caches don't have a store path that this package or its contents need, or the path belongs to no package.
+        required:
+        - type
+        properties:
+          type:
+            type: string
+            enum:
+            - store_path_not_assigned_or_cached
+      - type: object
+        description: A file with a list of packages doesn't include all their dependencies. For example `go.sum` or `vendor/modules.txt`.
+        required:
+        - path
+        - type
+        properties:
+          path:
+            type: string
+          type:
+            type: string
+            enum:
+            - missing_dependencies
+      - type: object
+        required:
+        - type
+        properties:
+          type:
+            type: string
+            enum:
+            - uploaded_sbom
+      - type: object
+        required:
+        - type
+        properties:
+          type:
+            type: string
+            enum:
+            - typed_in_form
+      - type: object
+        required:
+        - type
+        properties:
+          type:
+            type: string
+            enum:
+            - source_without_dependency_info
+    UnlistedReasonRequest:
+      type: object
+      properties:
+        reason:
+          type:
+          - string
+          - 'null'
+          description: Reason why customers no longer see this release. `null` shows the release again.
+      additionalProperties: false
     UnmetRequirement:
       type: object
       required:
@@ -30628,6 +35098,19 @@ components:
           type: integer
           format: int32
           minimum: 0
+    UnreadableBuild:
+      type: object
+      required:
+      - commit
+      - failure
+      - message
+      properties:
+        commit:
+          type: string
+        failure:
+          $ref: '#/components/schemas/ReleaseReadFailure'
+        message:
+          type: string
     UpdateActionRequest:
       type: object
       properties:
@@ -31014,6 +35497,117 @@ components:
         source:
           $ref: '#/components/schemas/TeamMemberSource'
     Value: {}
+    ValueChange:
+      type: string
+      enum:
+      - added
+      - removed
+      - changed
+    ValueOrigin:
+      oneOf:
+      - type: object
+        required:
+        - type
+        properties:
+          user:
+            type:
+            - string
+            - 'null'
+            description: Name of the user who saved the answer. Null after the deletion of the account and if the caller is not a member of the project.
+          reason:
+            type:
+            - string
+            - 'null'
+          type:
+            type: string
+            enum:
+            - answer
+      - type: object
+        required:
+        - path
+        - type
+        properties:
+          path:
+            type: string
+          type:
+            type: string
+            enum:
+            - manifest
+      - type: object
+        required:
+        - path
+        - type
+        properties:
+          path:
+            type: string
+          type:
+            type: string
+            enum:
+            - lock_file
+      - type: object
+        required:
+        - type
+        properties:
+          type:
+            type: string
+            enum:
+            - nixpkgs
+      - type: object
+        required:
+        - type
+        properties:
+          type:
+            type: string
+            enum:
+            - derivation
+      - type: object
+        required:
+        - type
+        properties:
+          type:
+            type: string
+            enum:
+            - source_url
+      - type: object
+        required:
+        - type
+        properties:
+          type:
+            type: string
+            enum:
+            - uploaded_sbom
+      - type: object
+        required:
+        - type
+        properties:
+          type:
+            type: string
+            enum:
+            - product_settings
+      - type: object
+        required:
+        - type
+        properties:
+          type:
+            type: string
+            enum:
+            - first_stored_date
+      - type: object
+        required:
+        - type
+        properties:
+          type:
+            type: string
+            enum:
+            - gradient_knowledge
+      - type: object
+        required:
+        - type
+        properties:
+          type:
+            type: string
+            enum:
+            - task_repository_commit
     VerifyGate:
       type: string
       enum:
@@ -31777,6 +36371,8 @@ tags:
   description: Teams, their members, workers, grants and requests
 - name: tasks
   description: Task management and evaluation triggers
+- name: releases
+  description: Products of a task, their releases and SBOM states
 - name: triggers
   description: Per-task evaluation triggers (polling, reporter_push, reporter_pull_request, time)
 - name: flake-inputs

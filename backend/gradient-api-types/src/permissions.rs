@@ -50,6 +50,7 @@ pub enum Permission {
     ManageNotices,
     ManageProjectApiAndLoginKeys,
     UseSecrets,
+    EditProducts,
 
     CreateProject,
     ReadSuperuser,
@@ -80,6 +81,7 @@ impl Permission {
         Permission::ManageNotices,
         Permission::ManageProjectApiAndLoginKeys,
         Permission::UseSecrets,
+        Permission::EditProducts,
         Permission::CreateProject,
         Permission::ReadSuperuser,
         Permission::WriteSuperuser,
@@ -118,6 +120,7 @@ impl Permission {
             Permission::ManageProjectApiAndLoginKeys => 20,
             Permission::RunExecJob => 21,
             Permission::UseSecrets => 22,
+            Permission::EditProducts => 23,
         };
         1_i64 << pos
     }
@@ -144,6 +147,7 @@ impl Permission {
             Permission::ManageNotices => "manageNotices",
             Permission::ManageProjectApiAndLoginKeys => "manageProjectApiAndLoginKeys",
             Permission::UseSecrets => "useSecrets",
+            Permission::EditProducts => "editProducts",
             Permission::CreateProject => "createProject",
             Permission::ReadSuperuser => "readSuperuser",
             Permission::WriteSuperuser => "writeSuperuser",
@@ -187,6 +191,7 @@ impl Permission {
                 "Manage a project's API keys and SSH keys for login."
             }
             Permission::UseSecrets => "Start jobs and register workers that get the secrets.",
+            Permission::EditProducts => "Create releases, answer questions and publish SBOMs.",
             Permission::CreateProject => "Create a new project on the server.",
             Permission::ReadSuperuser => "Use owner's superuser rights on GET, HEAD, OPTIONS",
             Permission::WriteSuperuser => {
@@ -217,6 +222,7 @@ impl Permission {
             Permission::ManageNotices => "manage notices",
             Permission::ManageProjectApiAndLoginKeys => "project api and login keys",
             Permission::UseSecrets => "use secrets",
+            Permission::EditProducts => "edit products",
             Permission::CreateProject => "create project",
             Permission::ReadSuperuser => "superuser read",
             Permission::WriteSuperuser => "superuser write",

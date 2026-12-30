@@ -91,6 +91,8 @@ pub fn draw_sql(param: &Param) -> Option<&'static str> {
         | Param::Int(_)
         | Param::Bool(_)
         | Param::Texts(..)
+        | Param::Bytea(_)
+        | Param::Byteas(..)
         | Param::Ints(..)
         | Param::Bools(..)
         | Param::Blobs(_)
@@ -143,6 +145,8 @@ fn shape(param: &Param) -> Option<Shape> {
         | Param::Int(_)
         | Param::Bool(_)
         | Param::Texts(..)
+        | Param::Bytea(_)
+        | Param::Byteas(..)
         | Param::Ints(..)
         | Param::Bools(..)
         | Param::Blobs(_)
@@ -228,6 +232,8 @@ fn literal(param: &Param) -> Option<Value> {
             Value::from((0..*width).map(|_| Uuid::now_v7()).collect::<Vec<Uuid>>())
         }
         Param::Texts(text, width) => Value::from(vec![(*text).to_string(); *width]),
+        Param::Bytea(text) => Value::from(text.as_bytes().to_vec()),
+        Param::Byteas(text, width) => Value::from(vec![text.as_bytes().to_vec(); *width]),
         Param::Ints(n, width) => Value::from(vec![*n; *width]),
         Param::Bools(b, width) => Value::from(vec![*b; *width]),
         Param::Blobs(width) => Value::from(vec![vec![0_u8; 1024]; *width]),
@@ -330,6 +336,8 @@ mod tests {
             Param::NewUuid,
             Param::NewUuids(4),
             Param::Texts("x", 4),
+            Param::Bytea("x"),
+            Param::Byteas("x", 4),
             Param::Ints(1, 4),
             Param::Bools(true, 4),
             Param::Positions(4),

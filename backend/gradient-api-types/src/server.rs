@@ -87,6 +87,12 @@ pub struct ErrorResponseBody {
     /// Wire names of the permissions that the signed-in caller does not have for this request (for example, `readStore`). Only 401 and 403 responses to authenticated callers include this field. The names match the values of `permissions` on the API key.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub missing_permissions: Vec<String>,
+    /// Id of the release that already has this version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub existing_release: Option<crate::ProductReleaseId>,
+    /// Number of published SBOMs that block the deletion. Send `delete_published_sboms=<this number>` to delete them too.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub published_sboms: Option<u64>,
 }
 
 #[derive(Deserialize, Serialize, Debug, utoipa::ToSchema)]

@@ -13,6 +13,7 @@ use crate::audit::{Audit, changed_fields};
 use crate::authorization::{ApiKeyContext, MaybeApiKey};
 use crate::endpoints::access::{TeamNameAndDisplayName, team_names};
 use crate::endpoints::membership::load_permission_mask_by_role_id;
+use crate::endpoints::products::{DeletePublishedSbomsQuery, ensure_no_published_sboms};
 use crate::endpoints::projects::project_creation::{
     UserWithApiKey, after_create_from_repository_commit,
     create_repository_task_cache_and_evaluation, is_project_name_unavailable,
@@ -35,6 +36,7 @@ use crate::resource::Resource;
 use crate::scope::{ProjectScope, Readable, RequiresUnmanaged, can};
 use axum::extract::State;
 use axum::{Extension, Json};
+use gradient_db::products::{ProductOwner, has_products};
 use gradient_types::events::EventOwner;
 use gradient_types::events::audit::Action;
 
@@ -111,6 +113,7 @@ fn build_project_response_api_body_from_project_owner_team_names_caller_role_and
     owner_team: Option<TeamNameAndDisplayName>,
     role: Option<String>,
     permissions: PermissionMask,
+    has_products: bool,
 ) -> ProjectResponse {
     ProjectResponse {
         owner_team,
@@ -124,6 +127,7 @@ fn build_project_response_api_body_from_project_owner_team_names_caller_role_and
         allow_exec_in_build_requests: project.allow_exec_in_build_requests,
         enable_nix_channels: project.enable_nix_channels,
         git_credential_hosts: project.git_credential_hosts,
+        has_products,
         managed: project.managed,
         created_by: project
             .created_by
@@ -518,11 +522,13 @@ pub async fn get_project(
         .into_values()
         .next();
 
+    let has_products = has_products(&state.web_db, project.id).await?;
     Ok(ok_json(build_project_response_api_body_from_project_owner_team_names_caller_role_and_permission_mask(
         project,
         owner_team,
         role,
         permissions,
+        has_products,
     )))
 }
 
@@ -751,37 +757,41 @@ pub async fn patch_project(
     operation_id = "deleteProject",
     tag = "projects",
     summary = "Delete project",
-    description = "Permanently deletes the project and all its resources. Requires\nthe caller to hold the **admin** role in the project.",
-    params(ProjectPath),
+    description = "Delete a project and all its resources completely. Callers need the **admin** role in the project. The response is `409` with the number of published SBOMs in `published_sboms` if the project has any. Send this number as `delete_published_sboms` to delete them too. This also needs the `editProducts` permission. Another number gets `409` again with the current one. The server won't move tasks to or from the project until the deletion finishes. It also won't allow changes to its products and releases. A second request during deletion gets `409` with code `delete_in_progress`.",
+    params(ProjectPath, DeletePublishedSbomsQuery),
     responses((status = OK, description = "Deleted", body = String, content_type = "application/json"), WebError)
 )]
 pub async fn delete_project(
     ProjectScope {
-        project, user, db, ..
+        project,
+        user,
+        api_key,
+        db,
+        ..
     }: ProjectScope<RequiresUnmanaged<can::DeleteProject>>,
+    Query(query): Query<DeletePublishedSbomsQuery>,
     audit: Audit,
     Extension(scheduler): Extension<Arc<Scheduler>>,
 ) -> WebResult<Json<BaseResponse<String>>> {
     let project_id = project.id;
-    let project_name = project.name.clone();
-    let workers =
-        gradient_db::projects::workers::worker_ids_for_project(&db.web_db, project_id).await?;
-    let tasks: Vec<TaskId> = gradient_db::tasks::of_projects(&db.web_db, vec![project_id])
-        .await?
-        .into_iter()
-        .map(|task| task.id)
-        .collect();
-    let evaluations = gradient_db::evaluations::ids_of_tasks(&db.web_db, &tasks).await?;
-    scheduler
-        .abort_and_delete_evaluations(evaluations, Some(EvaluationAborter::User(user.id)))
+    let owner = ProductOwner::Project(project_id);
+    query
+        .check_count_and_permission(&db.web_db, &user, api_key.as_ref(), project_id, owner)
         .await?;
-    gradient_db::rows::delete_with_cascade::<EProject>(db.web_db.inner(), project).await?;
-    for worker_id in &workers {
-        scheduler.request_reauth(worker_id).await;
-    }
-
-    audit.write(Action::ProjectDelete, EventOwner::project(project_id), serde_json::json!({ "project_id": project_id.to_string(), "project_name": project_name, }))
-    .await;
+    let entry = audit.build_entry_for_request_user(
+        Action::ProjectDelete,
+        &[EventOwner::project(project_id)],
+        serde_json::json!({
+            "project_id": project_id.to_string(),
+            "project_name": project.name,
+            "deleted_published_sboms": query.delete_published_sboms,
+        }),
+    );
+    let aborted_by = EvaluationAborter::User(user.id);
+    let deleted = scheduler
+        .abort_and_delete_task_or_project(owner, query.delete_published_sboms, aborted_by, entry)
+        .await?;
+    ensure_no_published_sboms(deleted, owner)?;
 
     let res = BaseResponse {
         error: false,

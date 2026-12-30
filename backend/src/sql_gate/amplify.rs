@@ -64,6 +64,32 @@ const TARGETS: &[Target] = &[
         ],
     },
     Target {
+        table: "product",
+        scale: Scale::With("project"),
+        rewrite: &[("id", Rewrite::Remap), ("task", Rewrite::Remap)],
+    },
+    Target {
+        table: "product_release",
+        scale: Scale::With("project"),
+        rewrite: &[
+            ("id", Rewrite::Remap),
+            ("product", Rewrite::Remap),
+            ("evaluation", Rewrite::Remap),
+            ("sbom_evaluation", Rewrite::Remap),
+            ("next_release_build", Rewrite::Remap),
+        ],
+    },
+    Target {
+        table: "package_field_override",
+        scale: Scale::With("project"),
+        rewrite: &[
+            ("id", Rewrite::Remap),
+            ("project", Rewrite::Remap),
+            ("release", Rewrite::Remap),
+            ("replaced_by", Rewrite::Remap),
+        ],
+    },
+    Target {
         table: "entry_point",
         scale: Scale::With("project"),
         rewrite: &[
@@ -120,6 +146,64 @@ const TARGETS: &[Target] = &[
         table: "nar_file_hash_complete",
         scale: Scale::With("derivation"),
         rewrite: &[("cached_path", Rewrite::Remap)],
+    },
+    Target {
+        table: "sbom_file",
+        scale: Scale::With("derivation"),
+        rewrite: &[("cached_path", Rewrite::Remap)],
+    },
+    Target {
+        table: "nar_file_kind",
+        scale: Scale::With("derivation"),
+        rewrite: &[("cached_path", Rewrite::Remap)],
+    },
+    Target {
+        table: "short_file_hashes",
+        scale: Scale::With("derivation"),
+        rewrite: &[("cached_path", Rewrite::Remap)],
+    },
+    Target {
+        table: "store_path_read_results",
+        scale: Scale::With("derivation"),
+        rewrite: &[("cached_path", Rewrite::Remap)],
+    },
+    Target {
+        table: "sbom_file_pattern_read",
+        scale: Scale::With("derivation"),
+        rewrite: &[("cached_path", Rewrite::Remap)],
+    },
+    Target {
+        table: "sbom_symlink_target_paths",
+        scale: Scale::With("derivation"),
+        rewrite: &[("cached_path", Rewrite::Remap), ("hash", Rewrite::Rehash)],
+    },
+    Target {
+        table: "derivation_read_state",
+        scale: Scale::With("derivation"),
+        rewrite: &[("derivation", Rewrite::Remap)],
+    },
+    Target {
+        table: "package_read_paths",
+        scale: Scale::With("derivation"),
+        rewrite: &[("derivation", Rewrite::Remap), ("hash", Rewrite::Rehash)],
+    },
+    Target {
+        table: "project_derivation_meta",
+        scale: Scale::With("derivation"),
+        rewrite: &[("derivation", Rewrite::Remap)],
+    },
+    Target {
+        table: "project_derivation_package_name_version",
+        scale: Scale::With("derivation"),
+        rewrite: &[("derivation", Rewrite::Remap)],
+    },
+    Target {
+        table: "sbom_evaluation_entry_point",
+        scale: Scale::With("project"),
+        rewrite: &[
+            ("evaluation", Rewrite::Remap),
+            ("entry_point", Rewrite::Remap),
+        ],
     },
     Target {
         table: "derivation_output",

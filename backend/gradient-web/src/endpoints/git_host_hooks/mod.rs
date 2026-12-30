@@ -19,7 +19,6 @@ mod response;
 mod trigger_webhook;
 mod untracked_repository_tasks;
 
-pub(crate) use fanout::glob_matches;
 use response::evaluation_start_error;
 pub use response::{
     IncomingWebhookResponse, QueuedEvaluation, SkippedTask, TaskEvaluationNotStartedReason,
@@ -67,7 +66,6 @@ use gradient_git_host::{
     MergeGroupOutcome, ParsedMergeGroupEvent, ParsedPullRequestEvent, ParsedPushEvent,
     ParsedReleaseEvent, PushOutcome, ReleaseOutcome,
 };
-pub(crate) use installation::repo_identity;
 use installation::{
     handle_github_installation, link_installed_repositories, resolve_github_app_targets,
     switch_task_triggers_for_coverage,

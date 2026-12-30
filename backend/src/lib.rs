@@ -119,6 +119,7 @@ pub async fn run(
     );
     gradient_util::http_validation::read_network_interface_addresses_and_log_error_on_failure();
 
+    gradient_db::sbom::compile_readers_in_background();
     let listener = gradient_web::bind_http_server_tcp_listener(&state).await?;
     let db = state.db();
     state.shutdown.spawn(async move {
@@ -211,6 +212,7 @@ mod tests {
         assert!(d.starts_with("info,"));
         assert!(d.contains("hyper=warn"));
         assert!(d.contains("sqlx=warn"));
+        assert!(d.contains("cranelift=warn,regalloc2=warn,wasmtime=warn"));
         assert!(d.contains("gradient_web=debug"));
         assert!(d.contains("gradient_scheduler=trace"));
         assert!(d.contains("gradient_pool=trace"));

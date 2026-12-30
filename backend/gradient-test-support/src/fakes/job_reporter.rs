@@ -13,7 +13,8 @@ use gradient_wire::messages::{
 };
 use gradient_wire::traits::{EvalProgressSink, InputProgressSink, JobReporter};
 use gradient_wire::types::{
-    EvalProgress, ImportOutcome, InputOutcome, JobPhase, NixChannelInputPinned, Realisation,
+    DerivationMetaReport, EvalProgress, ImportOutcome, InputOutcome, JobPhase,
+    NixChannelInputPinned, Realisation,
 };
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -33,6 +34,9 @@ pub enum ReportedEvent {
         derivations: Vec<DiscoveredDerivation>,
         warnings: Vec<String>,
         errors: Vec<String>,
+    },
+    PackageDescriptionsReported {
+        descriptions: Vec<DerivationMetaReport>,
     },
     EntryPointCheckRequested {
         entry_points: Vec<(String, String)>,
@@ -405,6 +409,14 @@ impl JobReporter for RecordingJobReporter {
             warnings,
             errors,
         });
+        Ok(())
+    }
+
+    async fn report_package_descriptions(
+        &self,
+        descriptions: Vec<DerivationMetaReport>,
+    ) -> Result<()> {
+        self.record(ReportedEvent::PackageDescriptionsReported { descriptions });
         Ok(())
     }
 

@@ -19,6 +19,7 @@ use crate::audit::Audit;
 use crate::authorization::{MaybeApiKey, MaybeUser};
 use crate::client_ip::ClientIp;
 use crate::endpoints::builds::downloads::{downloadable_outputs, find_and_serve_file};
+use crate::endpoints::evals::refusal::EvaluationRefusal;
 use crate::endpoints::evals::types::{
     load_aborted_by_names, load_started_by_keys,
     new_evaluation_abort_replacement_retry_phase_starts_and_expected_duration,
@@ -30,24 +31,23 @@ use crate::extractors::{Path, Query};
 use crate::helpers::{CreatedEntityResponse, OptionExt, ok_json};
 use crate::lookup::require;
 use crate::resource::Resource;
-use crate::scope::{Readable, Requires, RequiresOrJobToken, TaskScope, WorkCaller, can};
+use crate::scope::{Readable, Requires, RequiresOrJobToken, TaskScope, can};
 use crate::store_paths::original_text;
 use anyhow::Context;
 use axum::extract::State;
 use axum::response::Response;
 use axum::{Extension, Json};
-use gradient_ci::StartedBy;
 use gradient_core::{InstanceMemory, ServerState};
 use gradient_db::evaluations::TaskEvaluationFilter;
 use gradient_db::evaluations::automatic_evaluations::{
     MAX_CONSECUTIVE_AUTO_STARTS, consecutive_auto_start_count_for_next_evaluation,
     write_evaluation_start_fields,
 };
+use gradient_db::evaluations::release_ready::is_release_ready;
 use gradient_db::evaluations::requested_commit_evaluations::{
     MAX_ACTIVE_COMMIT_RUNS_PER_TASK, count_unfinished_requested_commit_evaluations,
     find_unfinished_evaluation_for_same_wildcard_walk_mode,
 };
-use gradient_db::exec_jobs::reads::evaluation_of_job;
 use gradient_db::lookup::{by_id, by_ids, get_any_task_by_name};
 use gradient_db::task_board::dep_counts::FailedDependency;
 use gradient_db::{DbContext, WebDb};
@@ -60,6 +60,7 @@ use gradient_types::branch_key;
 use gradient_types::events::EventOwner;
 use gradient_types::events::audit::Action;
 use gradient_types::input::{hex_to_vec, vec_to_hex};
+use gradient_types::version_compare::parse_drv_version;
 use gradient_types::*;
 use sea_orm::{ConnectionTrait, Iterable, TransactionTrait};
 use serde::Deserialize;
@@ -228,7 +229,11 @@ pub(super) async fn evaluations_to_summaries(
             }),
         );
 
+        let release_ready =
+            commit.is_some_and(|commit| is_release_ready(&evaluation, &commit.hash));
         out.push(EvaluationSummary {
+            git_ref: branch_key::branch_or_tag_name(&evaluation.branch).map(str::to_owned),
+            release_ready,
             id: evaluation.id,
             commit: commit_hash,
             commit_message,
@@ -308,13 +313,7 @@ pub async fn post_task_evaluate(
         Some(job) => next_auto_start_count(&db.web_db, job).await?,
         None => 0,
     };
-    let started_by = match user {
-        WorkCaller::User(user) => Some(StartedBy::User(user.id)),
-        WorkCaller::ApiKey(key) => Some(StartedBy::ApiKey(key)),
-        WorkCaller::Job(job) => evaluation_of_job(&db.web_db, job.job)
-            .await?
-            .and_then(|evaluation| StartedBy::from_evaluation(&evaluation)),
-    };
+    let started_by = user.started_by(&db.web_db).await?;
 
     let frontend_url = db.config.server.frontend_url.clone();
     let task_name = task.name.clone();
@@ -455,7 +454,7 @@ async fn refuse_at_unfinished_evaluation_limit<C: ConnectionTrait>(
 async fn evaluate_commit(
     db: &DbContext,
     task: &MTask,
-    started_by: Option<StartedBy>,
+    started_by: Option<UserOrApiKey>,
     commit: &str,
     attr: Option<String>,
     walk_mode: WalkMode,
@@ -524,6 +523,9 @@ async fn evaluate_commit(
         gradient_ci::TriggerError::AlreadyInProgress => {
             WebError::from(TaskRefusal::EvaluationInProgress)
         }
+        gradient_ci::TriggerError::BuildEvaluationMissing => {
+            WebError::from(EvaluationRefusal::BuildEvaluationDeleted)
+        }
         gradient_ci::TriggerError::Db(db_err) => WebError::from(db_err),
     })?;
     if auto_start_count > 0 {
@@ -542,7 +544,7 @@ async fn evaluate_commit(
     operation_id = "getTaskEvaluations",
     tag = "tasks",
     summary = "List and search evaluations",
-    description = "Returns the `keep_evaluations` most recent evaluations for the task,\nnewest first. The `commit`, `status` and `attr` filters combine (AND) to\nanswer \"has this attribute at this commit been evaluated, and is it still\nrunning?\" without walking the whole history.\n\n`attr` matches an evaluation's **wildcard**, not its entry points. The\nwildcard is set when the evaluation row is created, so the filter answers\nwhile the evaluation is still `Queued` or `EvaluatingFlake`; entry points\ndo not exist until derivations have resolved. The flip side is that a\nmatch means the attribute was *in scope*, not that it exists in the flake\nor that it built - read `/tasks/{project}/{task}/entry-points` for that.\n\n`evaluation_ids` is a comma-separated list of evaluation UUIDs. The endpoint can restrict the response to those evaluations and exclude IDs of other tasks and invalid IDs.",
+    description = "Returns the `keep_evaluations` most recent evaluations for the task,\nnewest first. The `commit`, `status` and `attr` filters combine (AND) to\nanswer \"has this attribute at this commit been evaluated, and is it still\nrunning?\" without walking the whole history.\n\n`attr` matches an evaluation's **wildcard**, not its entry points. The\nwildcard is set when the evaluation row is created, so the filter answers\nwhile the evaluation is still `Queued` or `EvaluatingFlake`; entry points\ndo not exist until derivations have resolved. The flip side is that a\nmatch means the attribute was *in scope*, not that it exists in the flake\nor that it built - read `/tasks/{project}/{task}/entry-points` for that.\n\n`evaluation_ids` is a comma-separated list of evaluation UUIDs. The endpoint can restrict the response to those evaluations and exclude IDs of other tasks and invalid IDs.\n\nSet `release_ready=true` to list only evaluations that can become a release.",
     params(TaskPath, EvaluationsQuery),
     responses((status = OK, description = "List of evaluation summaries", body = Vec<EvaluationSummary>), WebError)
 )]
@@ -563,7 +565,10 @@ pub async fn get_task_evaluations(
         .min(TASK_EVALUATION_LIST_MAX_LIMIT);
     let attr = params.attr.as_deref().map(parse_attr_filter).transpose()?;
 
-    let mut filter = TaskEvaluationFilter::default();
+    let mut filter = TaskEvaluationFilter {
+        only_release_ready: params.release_ready.unwrap_or(false),
+        ..Default::default()
+    };
 
     if let Some(before) = params.before {
         let cursor = gradient_db::evaluations::by_id_in_task(&state.web_db, task.id, before)
@@ -703,6 +708,7 @@ pub struct EvaluationsQuery {
     pub status: Option<String>,
     pub attr: Option<String>,
     pub evaluation_ids: Option<String>,
+    pub release_ready: Option<bool>,
 }
 
 #[derive(Deserialize, Debug, utoipa::IntoParams)]
@@ -717,7 +723,7 @@ pub struct DeleteEvaluationsBeforeQuery {
     operation_id = "deleteTaskEvaluations",
     tag = "tasks",
     summary = "Delete old evaluations",
-    description = "Delete completed evaluations of a task created before `before`, together with their builds and the cached outputs that only those evaluations referenced. Running evaluations and the latest completed evaluation stay. The response body is the number of deleted evaluations. Callers need permission to edit the task.",
+    description = "Delete completed evaluations of a task created before `before`, together with their builds and the cached outputs that only those evaluations referenced. Running evaluations, evaluations that a release uses and the latest completed evaluation stay. The response body is the number of deleted evaluations. Callers need permission to edit the task.",
     params(TaskPath, DeleteEvaluationsBeforeQuery),
     responses((status = OK, description = "Number of deleted evaluations", body = u64, content_type = "application/json"), WebError)
 )]
@@ -733,10 +739,7 @@ pub async fn delete_finished_evaluations_before_date(
     let ids = gradient_db::maintenance::gc::finished_evaluations_of_task_created_before(
         &db.web_db, task.id, before,
     )
-    .await?
-    .into_iter()
-    .map(|evaluation| evaluation.id)
-    .collect();
+    .await?;
     let graph = Arc::clone(&state.graph);
     let owner = EventOwner::task(project.id, task.id);
     // Runs in its own task, so a client disconnect can't stop the deletion between parts and skip the audit entry.
@@ -1097,6 +1100,7 @@ impl EntryPointRelatedData {
             let attempt = self.attempts.get(&ep.derivation);
             let failed_dependency = self.failed_dependencies.get(&ep.derivation);
             summaries.push(EntryPointSummary {
+                version: parse_drv_version(&drv.name, drv.pname.as_deref()),
                 id: ep.id,
                 build_id,
                 derivation_path: original_text(mapper, drv.drv_path()),

@@ -21,7 +21,7 @@ use bytes::Bytes;
 use futures::{Sink, Stream};
 use gradient_core::ServerState;
 use gradient_types::events::access_recheck::AccessCloseReason;
-use gradient_types::events::{Envelope, Event, EventRx, evaluation};
+use gradient_types::events::{Envelope, Event, EventRx, evaluation, release};
 use gradient_types::*;
 use gradient_util::shutdown::CancellationToken;
 use std::collections::HashSet;
@@ -190,7 +190,7 @@ fn frame(env: &Envelope) -> Option<String> {
     operation_id = "taskLive",
     tag = "tasks",
     summary = "Task live updates (WebSocket)",
-    description = "Upgrades to a WebSocket emitting `evaluation_status_changed`,\n`build_status_changed`, `evaluation_progress` and `evaluation_activity`\nevents for this task, so the task page refetches on change instead of\npolling. `evaluation_progress` fires as builds and entry-points are\npersisted during the evaluation phase, before any build changes status,\nso the build/dependency totals grow live. `evaluation_activity` carries\nan `EvaluationProgress` snapshot at most once per second while the\nevaluation fetches or evaluates. Requires read access.",
+    description = "Upgrades to a WebSocket emitting `evaluation_status_changed`,\n`build_status_changed`, `evaluation_progress` and `evaluation_activity`\nevents for this task, so the task page refetches on change instead of\npolling. `evaluation_progress` fires as builds and entry-points are\npersisted during the evaluation phase, before any build changes status,\nso the build/dependency totals grow live. `evaluation_activity` carries\nan `EvaluationProgress` snapshot at most once per second while the\nevaluation fetches or evaluates. `release.state_changed` fires after each\nchange of a release of this task and at most once per second while workers\nread its packages. Requires read access.",
     params(TaskPath),
     responses((status = SWITCHING_PROTOCOLS, description = "Switching Protocols - WebSocket upgrade successful"), WebError)
 )]
@@ -269,6 +269,9 @@ fn task_frame(
             frame(env)
         }
         Event::BuildStatusChanged(b) if known.contains(&b.evaluation_id) => frame(env),
+        Event::ReleaseStateChanged(release::StateChanged { task, .. }) if *task == task_id => {
+            frame(env)
+        }
         _ => None,
     }
 }
@@ -479,6 +482,19 @@ mod tests {
         assert!(task_frame(&activity(eid(1), Some(tid(2))), tid(1), &mut known).is_none());
         let shared_build = DerivationBuildId::new(Uuid::from_u128(2));
         assert!(build_frame(&activity(eid(1), Some(tid(1))), eid(1), shared_build).is_none());
+    }
+
+    #[test]
+    fn the_task_channel_forwards_the_release_states_of_its_task() {
+        let release = ProductReleaseId::new(Uuid::from_u128(3));
+        let changed = env(release::StateChanged {
+            release,
+            task: tid(1),
+        });
+        let mut known = HashSet::new();
+        let line = task_frame(&changed, tid(1), &mut known).expect("a release of this task");
+        assert!(line.contains("release.state_changed"), "{line}");
+        assert!(task_frame(&changed, tid(2), &mut known).is_none());
     }
 
     #[test]

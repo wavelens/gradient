@@ -26,8 +26,10 @@ const ALLOWED_PROJECT_ROUTE_PREFIXES: &[&str] = &[
     "/gradient-ci",
     "/metrics/tasks",
     "/notices",
+    "/products",
     "/project-name-available",
     "/projects",
+    "/releases",
     "/tasks",
     "/team-name-available",
     "/teams",
@@ -134,6 +136,8 @@ mod tests {
             "/api/v1/tasks/{project}/{task}/live",
             "/api/v1/user/stars/caches/{cache}",
             "/api/v1/caches-overview",
+            "/api/v1/products/{product}/releases",
+            "/api/v1/releases/{release}",
             "/api/v1/user",
         ] {
             assert!(
@@ -184,6 +188,8 @@ mod tests {
             "/api/v1/projects/{project}/task-name-available",
             "/api/v1/team-name-available",
             "/api/v1/commits/{commit}",
+            "/api/v1/products/{product}/releases",
+            "/api/v1/releases/{release}",
             "/api/v1/user",
             "/api/v1/user/search",
             "/api/v1/user/stars/projects/{project}",

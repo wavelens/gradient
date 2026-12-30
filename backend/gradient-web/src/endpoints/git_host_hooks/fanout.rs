@@ -18,6 +18,9 @@ use crate::endpoints::projects::gradient_task_sync::start_default_branch_syncs;
 use crate::error::WebResult;
 use anyhow::Context;
 use gradient_ci::CiContext;
+use gradient_ci::product_releases::{
+    queue_sbom_upload_after_release_created, tag_matches_patterns,
+};
 use gradient_ci::trigger::TriggerError;
 use gradient_ci::{
     ApplyError, ApplyInput, ApplyOutcome, EvaluationCodeTrust, PathFilterBaseCommit,
@@ -25,6 +28,7 @@ use gradient_ci::{
     parse_owner_repo, should_fire_trigger_for_path_filter, skipped_attributes_for_pull_request,
 };
 use gradient_db::lookup::by_id;
+use gradient_db::products::load_task_products;
 use gradient_db::projects::can_start_project_work;
 use gradient_db::{DbContext, WebDb};
 use gradient_entity::evaluation::WalkMode;
@@ -33,6 +37,7 @@ use gradient_git_host::{ParsedMergeGroupEvent, ParsedPushEvent, ParsedReleaseEve
 use gradient_scheduler::Scheduler;
 use gradient_types::branch_key;
 use gradient_types::triggers::{TriggerConfig, TriggerType};
+use gradient_types::wildcard::glob_matches;
 use gradient_types::*;
 use std::sync::Arc;
 use std::time::Duration;
@@ -333,6 +338,11 @@ pub(super) async fn trigger_release_for_connection(
     connection_id: GitHostConnectionId,
     release: &ParsedReleaseEvent,
 ) -> WebResult<WebhookTriggerOutcome> {
+    let (urls, tag) = (&release.repository_urls, &release.tag);
+    if let Err(error) = queue_sbom_upload_after_release_created(ci, connection_id, urls, tag).await
+    {
+        warn!(error = format!("{error:#}"), connection = %connection_id, tag, "Failed to queue the upload of published SBOMs to the release on the Git host. The evaluations for the release start anyway.");
+    }
     fan_out_triggers(
         ci,
         scheduler,
@@ -637,7 +647,8 @@ where
             commit_message: commit_message.clone(),
             author_name: author_name.clone(),
             manual,
-            honors_skip_marker,
+            honors_skip_marker: honors_skip_marker
+                && !tag_creates_product_release(&ci.db.web_db, &task, &branch).await?,
             code_trust,
             pull_request: PullRequestContext {
                 is_from_fork: pr_require_approval.is_some()
@@ -664,6 +675,16 @@ where
         .await;
     }
     Ok(outcome)
+}
+
+async fn tag_creates_product_release(db: &WebDb, task: &MTask, branch: &str) -> WebResult<bool> {
+    let Some(tag) = branch_key::tag_name(branch) else {
+        return Ok(false);
+    };
+    let products = load_task_products(db, task.id).await?;
+    Ok(products
+        .iter()
+        .any(|product| tag_matches_patterns(tag, &product.tag_patterns)))
 }
 
 pub(super) fn parse_trigger_config(trig: &ept::Model) -> Option<TriggerConfig> {
@@ -996,15 +1017,6 @@ fn pr_target_matches_branch_patterns(branches: &[String], target_branch: Option<
     target_branch.map_or(branches.is_empty(), |branch| glob_matches(branches, branch))
 }
 
-pub(crate) fn glob_matches(globs: &[String], name: &str) -> bool {
-    let covers = |glob: &str| gradient_types::wildcard::segment_covers(glob, name);
-    if globs.iter().filter_map(|g| g.strip_prefix('!')).any(covers) {
-        return false;
-    }
-    let mut included = globs.iter().filter(|g| !g.starts_with('!')).peekable();
-    included.peek().is_none() || included.any(|g| covers(g))
-}
-
 pub(super) async fn project_name_for(db: &WebDb, project_id: ProjectId) -> Option<String> {
     by_id::<EProject, _>(db, project_id)
         .await
@@ -1023,7 +1035,7 @@ mod tests {
         PullRequestCommitEvaluationStartDecision,
         decide_evaluation_code_trust_for_pull_request_commit,
         decide_evaluation_code_trust_from_approval_context_repository_and_push_rights,
-        glob_matches, pr_action_matches,
+        pr_action_matches,
     };
     use gradient_ci::EvaluationCodeTrust;
     use gradient_git_host::ParsedPullRequestEvent;
@@ -1465,52 +1477,5 @@ mod tests {
             trust,
             fork_pull_request_awaiting_maintainer_approval_for_author("")
         );
-    }
-
-    #[test]
-    fn glob_patterns_match_lists_and_wildcards() {
-        assert!(glob_matches(&[], "main"));
-        assert!(glob_matches(&[], "anything"));
-
-        let globs = vec!["main".to_string()];
-        assert!(glob_matches(&globs, "main"));
-        assert!(!glob_matches(&globs, "develop"));
-
-        let globs = vec!["main".to_string(), "release/*".to_string()];
-        assert!(glob_matches(&globs, "main"));
-        assert!(glob_matches(&globs, "release/1.0"));
-        assert!(!glob_matches(&globs, "develop"));
-
-        let feature = vec!["feature/*".to_string()];
-        assert!(glob_matches(&feature, "feature/my-branch"));
-        assert!(glob_matches(&feature, "feature/nested/branch"));
-        assert!(!glob_matches(&feature, "bugfix/my-branch"));
-        assert!(glob_matches(&["*".to_string()], "main"));
-        assert!(glob_matches(&["*".to_string()], ""));
-        assert!(glob_matches(&["**".to_string()], "a/b"));
-        assert!(glob_matches(&["re*se/*.x".to_string()], "release/v1.x"));
-        assert!(!glob_matches(&["re*se/*.x".to_string()], "release/v1.y"));
-        assert!(glob_matches(&["*-hotfix".to_string()], "-hotfix"));
-    }
-
-    #[test]
-    fn exclusion_patterns_skip_matching_names() {
-        let all_but_main = vec!["!main".to_string()];
-        assert!(!glob_matches(&all_but_main, "main"));
-        assert!(glob_matches(&all_but_main, "develop"));
-        assert!(glob_matches(&all_but_main, "feature/main"));
-
-        let releases_without_rc = vec!["!release/*-rc*".to_string(), "release/*".to_string()];
-        assert!(glob_matches(&releases_without_rc, "release/1.0"));
-        assert!(!glob_matches(&releases_without_rc, "release/1.0-rc1"));
-        assert!(!glob_matches(&releases_without_rc, "develop"));
-
-        assert!(!glob_matches(&["*".to_string(), "!*".to_string()], "main"));
-    }
-
-    #[test]
-    fn branch_glob_with_many_stars_finishes_quickly_and_does_not_match() {
-        let pattern = vec!["*a*a*a*a*a*a*a*a*a*a*a*a*a*a*b".to_string()];
-        assert!(!glob_matches(&pattern, &"a".repeat(60)));
     }
 }

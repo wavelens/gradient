@@ -23,7 +23,6 @@ use axum::extract::State;
 pub use gradient_api_types::{
     BaseCommitRequest, DispatchRequest, DispatchResponse, InputOverrideBody,
 };
-use gradient_ci::StartedBy;
 use gradient_core::ServerState;
 use gradient_db::DbContext;
 use gradient_db::caches::capacity::{project_caches_all_full, upload_fits_storage_limit};
@@ -49,7 +48,7 @@ use gradient_types::input::{
 use gradient_types::{
     BaseResponse, BuildArgs, ECache, EProject, EUploadSession, MCommit, MEvaluation,
     MEvaluationFlakeInputOverride, MProject, MUploadSession, OriginalStorePath, RepositoryUrl,
-    StorePath, StorePathMapper, now,
+    StorePath, StorePathMapper, UserOrApiKey, now,
 };
 use sea_orm::{ConnectionTrait, TransactionTrait};
 use std::sync::Arc;
@@ -404,8 +403,8 @@ pub(super) async fn queue_build_request<C: ConnectionTrait>(
     .await?;
 
     let started_by = match sender {
-        WorkCaller::User(user) => Some(StartedBy::User(user.id)),
-        WorkCaller::ApiKey(key) => Some(StartedBy::ApiKey(*key)),
+        WorkCaller::User(user) => Some(UserOrApiKey::User(user.id)),
+        WorkCaller::ApiKey(key) => Some(UserOrApiKey::ApiKey(*key)),
         WorkCaller::Job(job) => {
             let parent = load_evaluation_with_job_lock(tx, job.job).await?;
             refuse_when_build_limits_reached(
@@ -415,10 +414,10 @@ pub(super) async fn queue_build_request<C: ConnectionTrait>(
                 sender.allows_project_credentials_and_privileged_actions(),
             )
             .await?;
-            parent.as_ref().and_then(StartedBy::from_evaluation)
+            parent.as_ref().and_then(UserOrApiKey::from_evaluation)
         }
     };
-    let (started_by, started_by_api_key_id) = StartedBy::split_started_by(started_by);
+    let (started_by, started_by_api_key_id) = UserOrApiKey::split_into_ids(started_by);
     let (base_repository, base_commit_hash) = source.base.unzip();
     let now_ts = now();
     let evaluation = gradient_db::evaluations::insert(
