@@ -5,14 +5,16 @@
  */
 
 use super::{
-    StateApiKey, StateCache, StateCacheMemberEntry, StateCacheProject, StateCacheRoleEntry,
-    StateCacheTeam, StateConfiguration, StateFlakeInputOverride, StateGitHostConnection,
-    StateHostLoginEntry, StateNewProjectGrant, StateProject, StateProjectMemberEntry,
-    StateProjectTeam, StateRole, StateTask, StateTaskRepoEntry, StateTeam, StateTeamMember,
-    StateTrigger, StateUpstream, StateUser, StateWorker,
+    CustomLicenseConfig, FilePatternConfig, LockFileReaderConfig, ManufacturerConfig,
+    ProductConfig, SbomConfig, StateApiKey, StateCache, StateCacheMemberEntry, StateCacheProject,
+    StateCacheRoleEntry, StateCacheTeam, StateConfiguration, StateFlakeInputOverride,
+    StateGitHostConnection, StateHostLoginEntry, StateNewProjectGrant, StateProject,
+    StateProjectMemberEntry, StateProjectTeam, StateRole, StateTask, StateTaskRepoEntry, StateTeam,
+    StateTeamMember, StateTrigger, StateUpstream, StateUser, StateWorker,
 };
 use crate::ExternalIdentity;
 use gradient_db::git_host_connections::GitHostConnectionOwnerByDatabaseId;
+use gradient_db::sbom::settings_reads::load_all_project_lock_file_readers_by_name;
 use gradient_entity::api::ApiKeyOwner;
 use gradient_entity::cache_upstream::{CacheUpstreamKind, UpstreamCredentialScheme};
 use gradient_entity::ids::*;
@@ -25,6 +27,11 @@ use gradient_types::permissions::{
     PermissionMask, cache_mask_to_vec, is_builtin_cache_role, is_builtin_role, mask_to_vec,
 };
 use gradient_types::triggers::TriggerConfig;
+use gradient_types::{
+    CCustomLicense, CProduct, CProjectFilePattern, ECustomLicense, EManufacturer, EProduct,
+    EProjectFilePattern, MCustomLicense, MLockFileParser, MManufacturer, MProduct, MProjectCache,
+    MProjectFilePattern,
+};
 use gradient_util::http_base_url::{
     upstream_cache_url_for_display_without_username_password_query_and_fragment,
     url_origin_without_credentials,
@@ -36,6 +43,7 @@ use std::collections::{BTreeMap, HashMap};
 pub(crate) const CREDENTIAL_FILE_PLACEHOLDER: &str = "REPLACE_WITH_CREDENTIAL_FILE";
 pub(crate) const PATH_PLACEHOLDER: &str = "REPLACE_WITH_PATH";
 const USER_NAME_PLACEHOLDER: &str = "REPLACE_WITH_USER_NAME";
+const LICENSE_TEXT_AND_PROGRAM_FILES_NOTE: &str = "The database stores the content of these files, not their paths. The export wrote REPLACE_WITH_PATH for each file. Save the texts and programs as files on the server and enter their paths.";
 
 pub struct ExportedState {
     pub configuration: StateConfiguration,
@@ -127,6 +135,21 @@ pub async fn export_state<C: ConnectionTrait>(db: &C) -> Result<ExportedState, D
         .await?;
     let nix_channels = gradient_entity::project_nix_channel::Entity::find()
         .filter(gradient_entity::project_nix_channel::Column::Managed.eq(true))
+        .all(db)
+        .await?;
+
+    let manufacturers = EManufacturer::find().all(db).await?;
+    let licenses = ECustomLicense::find()
+        .order_by_asc(CCustomLicense::LicenseRef)
+        .all(db)
+        .await?;
+    let readers = load_all_project_lock_file_readers_by_name(db).await?;
+    let file_patterns = EProjectFilePattern::find()
+        .order_by_asc(CProjectFilePattern::FilePattern)
+        .all(db)
+        .await?;
+    let products = EProduct::find()
+        .order_by_asc(CProduct::Name)
         .all(db)
         .await?;
 
@@ -228,6 +251,26 @@ pub async fn export_state<C: ConnectionTrait>(db: &C) -> Result<ExportedState, D
             .map(|channel| (channel.name.clone(), channel.url.clone()))
             .collect();
         project.nix_channels = (!channels.is_empty()).then_some(channels);
+        let manufacturer = manufacturers.iter().find(|row| row.project == o.id);
+        let sbom_option = format!("projects.{}.sbom", o.name);
+        project.sbom = export_sbom_config(
+            &sbom_option,
+            manufacturer,
+            licenses.iter().filter(|license| license.project == o.id),
+            readers.iter().filter(|reader| reader.project == o.id),
+            file_patterns
+                .iter()
+                .filter(|pattern| pattern.project == o.id),
+            (&project_caches, &cache_name),
+            &mut omission_notes_for_admin,
+        );
+        let stores_files = !project.sbom.custom_licenses.is_empty()
+            || (project.sbom.lock_file_parsers.iter()).any(|reader| reader.wasm_path.is_some());
+        if stores_files {
+            omission_notes_for_admin.push(format!(
+                "{sbom_option}: {LICENSE_TEXT_AND_PROGRAM_FILES_NOTE}"
+            ));
+        }
         project.task_repositories = task_repositories
             .iter()
             .filter(|entry| entry.project == o.id)
@@ -243,7 +286,16 @@ pub async fn export_state<C: ConnectionTrait>(db: &C) -> Result<ExportedState, D
 
     let task_name: HashMap<TaskId, String> = tasks.iter().map(|t| (t.id, t.name.clone())).collect();
     for p in &tasks {
-        if p.source_repository.is_some() || (p.managed && p.name == "build-request") {
+        if p.managed && p.name == "build-request" {
+            continue;
+        }
+        if p.source_repository.is_some() {
+            if products.iter().any(|row| row.task == p.id) {
+                omission_notes_for_admin.push(format!(
+                    "tasks.{}.products: The products for this task don't appear in the export. The task definition is in gradient.toml. Add only the products again after import.",
+                    p.name
+                ));
+            }
             continue;
         }
         let task_triggers: Vec<StateTrigger> = triggers
@@ -288,6 +340,7 @@ pub async fn export_state<C: ConnectionTrait>(db: &C) -> Result<ExportedState, D
         task.triggers = (!task_triggers.is_empty()).then_some(task_triggers);
         task.flake_input_overrides = flake_input_overrides;
         task.actions = task_actions;
+        task.products = export_product_configs(products.iter().filter(|row| row.task == p.id));
         let label = if tasks.iter().filter(|other| other.name == p.name).count() > 1 {
             format!("{}-{}", task.project, task.name)
         } else {
@@ -691,6 +744,7 @@ fn export_project(
         members,
         teams,
         owner_team: None,
+        sbom: Default::default(),
     }
 }
 
@@ -735,7 +789,128 @@ fn export_task(
         report_status: task.report_status,
         kind: task.kind,
         channel_branch: task.channel_branch.clone(),
+        products: Vec::new(),
     }
+}
+
+fn export_sbom_config<'a>(
+    option: &str,
+    manufacturer: Option<&MManufacturer>,
+    licenses: impl Iterator<Item = &'a MCustomLicense>,
+    readers: impl Iterator<Item = &'a MLockFileParser>,
+    file_patterns: impl Iterator<Item = &'a MProjectFilePattern>,
+    caches: (&[MProjectCache], &HashMap<CacheId, String>),
+    omission_notes_for_admin: &mut Vec<String>,
+) -> SbomConfig {
+    SbomConfig {
+        manufacturer: manufacturer.and_then(|row| {
+            let option = format!("{option}.manufacturer");
+            manufacturer_row_to_config(&option, row, caches, omission_notes_for_admin)
+        }),
+        custom_licenses: licenses
+            .map(|row| CustomLicenseConfig {
+                license_ref: row.license_ref.clone(),
+                name: row.name.clone(),
+                text_file: PATH_PLACEHOLDER.to_owned(),
+            })
+            .collect(),
+        lock_file_parsers: readers
+            .map(|row| {
+                let option = format!("{option}.lock_file_parsers.{}", row.name);
+                lock_file_reader_config_from_row(&option, row, omission_notes_for_admin)
+            })
+            .collect(),
+        file_patterns: file_patterns
+            .map(|row| FilePatternConfig {
+                file_pattern: row.file_pattern.clone(),
+                executable: row.executable,
+                archive: row.archive,
+            })
+            .collect(),
+    }
+}
+
+fn manufacturer_row_to_config(
+    option: &str,
+    row: &MManufacturer,
+    (project_caches, cache_name): (&[MProjectCache], &HashMap<CacheId, String>),
+    omission_notes_for_admin: &mut Vec<String>,
+) -> Option<ManufacturerConfig> {
+    let (Some(name), Some(contact)) = (row.name.clone(), row.contact.clone()) else {
+        tracing::warn!(
+            option,
+            "The export omitted the manufacturer because the project lacked a manufacturer name or contact."
+        );
+        omission_notes_for_admin.push(format!(
+            "{option}: The manufacturer isn't in this export because its name or contact is missing. The state file needs both. The values stay in the database."
+        ));
+        return None;
+    };
+    let mut signing_cache = row
+        .signing_cache
+        .and_then(|id| cache_name.get(&id).cloned());
+    let has_write_access = project_caches.iter().any(|subscription| {
+        subscription.project == row.project
+            && Some(subscription.cache) == row.signing_cache
+            && subscription.mode.writes_build_outputs_to_cache()
+    });
+    if let Some(cache) = signing_cache.take_if(|_| !has_write_access) {
+        tracing::warn!(
+            option = format!("{option}.signing_cache"),
+            cache,
+            "The export left out the signing cache because the project has no write access to it."
+        );
+        omission_notes_for_admin.push(format!(
+            "{option}.signing_cache: The export left out the cache \"{cache}\" because the project has no write access to it. The server rejects state files that contain such signing caches."
+        ));
+    }
+    Some(ManufacturerConfig {
+        name,
+        contact,
+        security_contact: row.security_contact.clone(),
+        report_encryption_key: row.report_encryption_key.clone(),
+        signing_cache,
+    })
+}
+
+fn lock_file_reader_config_from_row(
+    option: &str,
+    row: &MLockFileParser,
+    omission_notes_for_admin: &mut Vec<String>,
+) -> LockFileReaderConfig {
+    let settings = row.text_settings.clone().map(serde_json::from_value);
+    let settings = settings.transpose().unwrap_or_else(|error| {
+        tracing::warn!(
+            option,
+            %error,
+            "The database contains settings of a lock file reader that the server can't read. The export left them out."
+        );
+        omission_notes_for_admin.push(format!(
+            "{option}.settings: The export left out the settings of this reader, because the server can't read them. Enter the settings again."
+        ));
+        None
+    });
+    LockFileReaderConfig {
+        name: row.name.clone(),
+        file_pattern: row.file_pattern.clone(),
+        pname: row.pname.clone(),
+        settings,
+        wasm_path: row.wasm.is_some().then(|| PATH_PLACEHOLDER.to_owned()),
+    }
+}
+
+fn export_product_configs<'a>(products: impl Iterator<Item = &'a MProduct>) -> Vec<ProductConfig> {
+    products
+        .map(|row| ProductConfig {
+            name: row.name.clone(),
+            packages: row.packages.clone(),
+            tag_patterns: row.tag_patterns.clone(),
+            next_release_branch: row.next_release_branch.clone(),
+            publish_only_when_complete: row.publish_only_when_complete,
+            attach_to_git_host_release: row.attach_to_git_host_release,
+            public_page: row.public_page,
+        })
+        .collect()
 }
 
 fn export_team(

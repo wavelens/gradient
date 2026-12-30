@@ -136,6 +136,7 @@ mod tests {
     fn state_project(name: &str, hosts: &[&str]) -> StateProject {
         StateProject {
             owner_team: None,
+            sbom: Default::default(),
             name: name.into(),
             display_name: name.into(),
             id: None,

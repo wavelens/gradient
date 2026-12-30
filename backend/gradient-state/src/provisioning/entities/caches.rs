@@ -14,6 +14,7 @@ use super::super::{
 use crate::config::*;
 use anyhow::Result;
 use base64::{Engine, engine::general_purpose};
+use gradient_db::deliveries::release_sbom::enqueue_sign_release_sboms;
 use gradient_db::state_file_takeover::TakenRowKey;
 use gradient_db::status::TransitionChange;
 use gradient_entity::project_cache::CacheSubscriptionMode;
@@ -283,7 +284,10 @@ impl<'a> StateApplicator<'a> {
                 Some(row)
                     if row.managed
                         && row.mode == subscription.mode
-                        && row.sign_outputs == cache_signs_outputs => {}
+                        && row.sign_outputs == cache_signs_outputs =>
+                {
+                    continue;
+                }
                 Some(row) => {
                     let mut active = row.clone().into_active_model();
                     active.managed = Set(true);
@@ -309,6 +313,9 @@ impl<'a> StateApplicator<'a> {
                         "Created project_cache association"
                     );
                 }
+            }
+            if subscription.mode.writes_build_outputs_to_cache() {
+                enqueue_sign_release_sboms(self.db, project_id).await?;
             }
         }
 
@@ -929,6 +936,12 @@ mod tests {
         assert_eq!(added.mode, CacheSubscriptionMode::ReadWrite);
         assert!(added.sign_outputs);
         assert!(!rows[&project_map["hand-made"]].managed);
+        let sign = pending_delivery::PendingDeliveryKind::SignPublishedSboms;
+        let queued = db.rows::<EPendingDelivery>().await;
+        let queued: Vec<_> = queued.iter().filter(|row| row.kind == sign).collect();
+        assert_eq!(queued.len(), 1);
+        let project = project_map["added"].to_string();
+        assert_eq!(queued[0].payload["project"], project);
         db.finish().await;
     }
 

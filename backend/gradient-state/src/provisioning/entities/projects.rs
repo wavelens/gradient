@@ -129,6 +129,8 @@ impl<'a> StateApplicator<'a> {
             } else {
                 let project_id = declared_id.unwrap_or_else(ProjectId::now_v7);
                 let project = project::Model {
+                    deleting_server_instance: None,
+                    deleting_run_id: None,
                     owner_team,
                     id: project_id,
                     name: state_project.name.clone(),

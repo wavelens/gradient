@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+use super::fixtures::CapturedLogs;
 use super::postgres_state_apply_account_identity_tests::TemporaryCredentialsDirectoryAndCryptSecretWithStateApply;
 use crate::url_credential_migration::move_credentials_from_urls;
 use gradient_db::project_git_https_credentials as credentials;
@@ -13,31 +14,8 @@ use gradient_fixtures::rows;
 use gradient_types::*;
 use sea_orm::{DatabaseConnection, TransactionTrait};
 use std::io::Write as _;
-use std::sync::{Arc, Mutex};
 
 const TOKEN: &str = "glpat-Zk3vQ81xYt";
-
-#[derive(Clone, Default)]
-struct CapturedLogs(Arc<Mutex<Vec<u8>>>);
-
-impl std::io::Write for CapturedLogs {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CapturedLogs {
-    type Writer = Self;
-
-    fn make_writer(&'a self) -> Self::Writer {
-        self.clone()
-    }
-}
 
 struct Fixture {
     db: TestDatabase,
@@ -131,17 +109,13 @@ impl Fixture {
 
     async fn run(&self) -> String {
         let logs = CapturedLogs::default();
-        let subscriber = tracing_subscriber::fmt()
-            .with_writer(logs.clone())
-            .with_ansi(false)
-            .finish();
-        let _guard = tracing::subscriber::set_default(subscriber);
+        let _guard = logs.install_thread_subscriber();
         let transaction = self.connection.begin().await.unwrap();
         move_credentials_from_urls(&transaction, self.crypt_file())
             .await
             .unwrap();
         transaction.commit().await.unwrap();
-        String::from_utf8(logs.0.lock().unwrap().clone()).unwrap()
+        logs.text()
     }
 
     async fn repository(&self, task: TaskId) -> String {
