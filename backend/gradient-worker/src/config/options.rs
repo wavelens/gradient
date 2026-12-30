@@ -340,6 +340,18 @@ pub struct BuildArgs {
     /// The build cgroups need {option}`services.gradient.worker.build.metrics` and Gradient's
     /// Nix fork on the daemon. `null` reports nothing.
     pub cgroup: Option<PathBuf>,
+
+    /// Folder for compiler files that are saved after a build. Builds of tasks with "Enable Compile
+    /// Cache" set start from these files. All users need access to the parent folder because the
+    /// Nix daemon can mount copies in the build sandbox. Set `null` to disable the compile cache for
+    /// this worker.
+    pub compile_cache_dir: Option<PathBuf>,
+
+    /// Maximum total size of all saved compiler files (MiB). The worker can delete the least
+    /// recently used files first and can delete files unused for 14 days. Set `0` to remove the
+    /// size limit.
+    #[arg(default_value_t = 100 * 1024)]
+    pub max_compiler_cache_mb: u64,
 }
 
 #[config_group("nar", env = "worker_nar")]

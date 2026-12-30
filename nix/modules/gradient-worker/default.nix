@@ -8,6 +8,9 @@
   cfg = config.services.gradient.worker;
   inherit (cfg) exec;
 
+  compileCacheEnabled = cfg.build.compileCacheDir != null;
+  leftoverFilesFolder = "${cfg.build.compileCacheDir}/leftover";
+
   sharedWorkerModule = import ./options-assertions-environment.nix { inherit lib pkgs cfg; };
 in {
   disabledModules = [ "services/continuous-integration/gradient/worker.nix" ];
@@ -50,9 +53,29 @@ in {
           group = "gradient-worker";
           mode = "0750";
         };
+      } // lib.optionalAttrs compileCacheEnabled {
+        ${cfg.build.compileCacheDir}.d = {
+          user = "gradient-worker";
+          group = "gradient-worker";
+          mode = "0711";
+        };
+        ${leftoverFilesFolder}.e.age = "0";
+      };
+
+      timers.gradient-worker-remove-leftover-files = lib.mkIf compileCacheEnabled {
+        wantedBy = [ "timers.target" ];
+        timerConfig.OnCalendar = "hourly";
       };
 
       services = {
+        gradient-worker-remove-leftover-files = lib.mkIf compileCacheEnabled {
+          description = "Delete compiler files left by killed builds";
+          serviceConfig = {
+            Type = "oneshot";
+            ExecStart = "${config.systemd.package}/bin/systemd-tmpfiles --clean --prefix=${leftoverFilesFolder}";
+          };
+        };
+
         nix-daemon.serviceConfig = {
           Delegate = lib.mkIf cfg.build.metrics true;
           OOMScoreAdjust = lib.mkIf (cfg.build.oomScoreAdjust != null) (
@@ -79,6 +102,8 @@ in {
             GRADIENT_WORKER_EXEC_ALLOW_PORTS = lib.concatMapStringsSep "," formatPortEntry exec.allow.ports;
           } // lib.optionalAttrs (cfg.build.cgroup != null) {
             GRADIENT_WORKER_BUILD_CGROUP = cfg.build.cgroup;
+          } // lib.optionalAttrs compileCacheEnabled {
+            GRADIENT_WORKER_BUILD_COMPILE_CACHE_DIR = cfg.build.compileCacheDir;
           } // sharedWorkerModule.environment;
         in {
           wantedBy = [ "multi-user.target" ];
@@ -109,7 +134,8 @@ in {
             ProtectSystem = "strict";
             ReadWritePaths = [ cfg.baseDir ]
               ++ lib.optional (cfg.gcrootsDir != "") cfg.gcrootsDir
-              ++ lib.optional (cfg.log.traceDir != null) cfg.log.traceDir;
+              ++ lib.optional (cfg.log.traceDir != null) cfg.log.traceDir
+              ++ lib.optional compileCacheEnabled cfg.build.compileCacheDir;
             Restart = "on-failure";
             RestartSec = 10;
             KillMode = "mixed";

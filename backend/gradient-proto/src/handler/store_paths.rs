@@ -539,6 +539,7 @@ mod tests {
                 }],
                 metrics: None,
                 substituted: false,
+                used_compile_cache: false,
             },
             update_number: 0,
         };
@@ -580,6 +581,7 @@ mod tests {
                 }],
                 metrics: None,
                 substituted: false,
+                used_compile_cache: false,
             },
             update_number: 0,
         };
@@ -636,6 +638,7 @@ mod tests {
                 }],
                 metrics: None,
                 substituted: false,
+                used_compile_cache: false,
             },
             update_number: 0,
         };

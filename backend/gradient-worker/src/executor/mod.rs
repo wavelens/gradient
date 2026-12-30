@@ -77,6 +77,7 @@ use gradient_wire::messages::CachedPath;
 use gradient_wire::traits::WorkerStore;
 use gradient_worker_client::nar;
 
+use crate::compiler_cache::RustOutputFolder;
 pub use abort::AbortSignal;
 pub use build_metrics::BuildHost;
 pub(crate) use build_metrics::{
@@ -472,6 +473,7 @@ pub struct JobExecutor {
     pub(crate) log_fetch_from_store: bool,
     pub(crate) host: BuildHost,
     pub(crate) unpack_dir: Arc<WorkerUnpackDir>,
+    pub(crate) rust_output_folder: Option<RustOutputFolder>,
     #[cfg(feature = "exec")]
     pub(crate) exec: Option<Arc<ExecHost>>,
     locally_built_unuploaded_derivations: UnreportedBuildMetricsByDerivationPath,
@@ -492,6 +494,7 @@ impl JobExecutor {
         log_fetch_from_store: bool,
         host: BuildHost,
         unpack_dir: WorkerUnpackDir,
+        rust_output_folder: Option<RustOutputFolder>,
     ) -> Self {
         Self {
             store: Arc::new(store),
@@ -503,6 +506,7 @@ impl JobExecutor {
             log_fetch_from_store,
             host,
             unpack_dir: Arc::new(unpack_dir),
+            rust_output_folder,
             #[cfg(feature = "exec")]
             exec: None,
             locally_built_unuploaded_derivations: UnreportedBuildMetricsByDerivationPath::default(),
@@ -873,7 +877,13 @@ impl JobExecutor {
             BuildSpecKind::Substitute | BuildSpecKind::Download => (None, true),
         };
         updater
-            .report_build_output(build.build_id.clone(), reported, metrics, substituted)
+            .report_build_output(
+                build.build_id.clone(),
+                reported,
+                metrics,
+                substituted,
+                false,
+            )
             .await?;
         Ok(realised
             .into_iter()
@@ -923,7 +933,7 @@ impl JobExecutor {
             }
         }));
         updater
-            .report_build_output(build.build_id.clone(), reported, None, true)
+            .report_build_output(build.build_id.clone(), reported, None, true, false)
             .await?;
 
         let local = realised
@@ -976,7 +986,7 @@ impl JobExecutor {
             products: Vec::new(),
         }];
         updater
-            .report_build_output(build.build_id.clone(), reported, None, false)
+            .report_build_output(build.build_id.clone(), reported, None, false, false)
             .await?;
         Ok(vec![upload::OutputNar {
             build_id: build.build_id.clone(),
@@ -1009,7 +1019,7 @@ impl JobExecutor {
             self.log_limits,
             self.log_fetch_from_store,
             self.host,
-            None,
+            self.rust_output_folder.as_ref(),
         )
         .await?;
         for o in &built.outputs {
@@ -1025,6 +1035,7 @@ impl JobExecutor {
                 built.outputs.clone(),
                 Some(built.metrics),
                 built.substituted,
+                built.used_compile_cache,
             )
             .await
             .map_err(build::BuildError::transient)?;

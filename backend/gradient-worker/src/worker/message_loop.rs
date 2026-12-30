@@ -16,8 +16,8 @@ use anyhow::{Result, anyhow, bail};
 #[cfg(feature = "exec")]
 use gradient_vm::AddressLease;
 use gradient_wire::messages::{
-    BuildFailureKind, CachedPath, ClientMessage, ClusterAddress, ClusterMembership, ClusterPeer,
-    GuestChannelKind, JOB_LIMITS_SINCE, Job, JobKind, JobPhaseSpan, ServerMessage,
+    BuildFailureKind, BuildSpec, CachedPath, ClientMessage, ClusterAddress, ClusterMembership,
+    ClusterPeer, GuestChannelKind, JOB_LIMITS_SINCE, Job, JobKind, JobPhaseSpan, ServerMessage,
 };
 use gradient_wire::types::WorkerDiskSpace;
 use tokio_util::sync::CancellationToken;
@@ -1465,15 +1465,15 @@ async fn run_job(
             until_aborted(Box::pin(run), abort).await
         }
         Job::Build(build_job) => {
-            let timeout_secs = build_job.build.timeout_secs;
+            let limit = max_build_job_duration(&build_job.build);
             let run =
                 executor.execute_compute_job(build_job.into(), updater, job_abort, early_inputs);
-            run_build_job_with_timeout(until_aborted(Box::pin(run), abort), timeout_secs).await
+            run_build_job_with_timeout(until_aborted(Box::pin(run), abort), limit).await
         }
         Job::Compute(compute_job) => {
-            let timeout_secs = compute_job.build.timeout_secs;
+            let limit = max_build_job_duration(&compute_job.build);
             let run = executor.execute_compute_job(compute_job, updater, job_abort, early_inputs);
-            run_build_job_with_timeout(until_aborted(Box::pin(run), abort), timeout_secs).await
+            run_build_job_with_timeout(until_aborted(Box::pin(run), abort), limit).await
         }
         Job::Exec(exec_job) => {
             Box::pin(executor.execute_exec_job(
@@ -1499,14 +1499,23 @@ async fn wait_until_assignment_confirmed_or_aborted(
     }
 }
 
+fn max_build_job_duration(build: &BuildSpec) -> Option<Duration> {
+    let builds = if build.compile_cache.is_some() { 2 } else { 1 };
+    let timeout = Duration::from_secs(build.timeout_secs?);
+    Some(
+        timeout
+            .saturating_mul(builds)
+            .saturating_add(BUILD_JOB_TRANSFER_TIMEOUT_EXTRA),
+    )
+}
+
 async fn run_build_job_with_timeout(
     run: impl std::future::Future<Output = Result<()>>,
-    timeout_secs: Option<u64>,
+    limit: Option<Duration>,
 ) -> Result<()> {
-    let Some(timeout_secs) = timeout_secs else {
+    let Some(limit) = limit else {
         return run.await;
     };
-    let limit = Duration::from_secs(timeout_secs).saturating_add(BUILD_JOB_TRANSFER_TIMEOUT_EXTRA);
     tokio::time::timeout(limit, run).await.unwrap_or_else(|_| {
         Err(BuildError::timeout(anyhow!(
             "The job with its downloads and uploads took longer than {} seconds.",
@@ -1595,10 +1604,15 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_build_job_without_an_end_times_out_one_hour_after_the_limit_of_its_build() {
         let started = tokio::time::Instant::now();
+        let build = BuildSpec {
+            timeout_secs: Some(600),
+            ..BuildSpec::default()
+        };
 
-        let error = run_build_job_with_timeout(std::future::pending(), Some(600))
-            .await
-            .unwrap_err();
+        let error =
+            run_build_job_with_timeout(std::future::pending(), max_build_job_duration(&build))
+                .await
+                .unwrap_err();
 
         assert_eq!(started.elapsed().as_secs(), 600 + 3600);
         assert_eq!(
@@ -1609,7 +1623,26 @@ mod tests {
             tokio::time::sleep(Duration::from_secs(90_000)).await;
             Ok(())
         };
-        assert!(run_build_job_with_timeout(slow, None).await.is_ok());
+        let no_limit = max_build_job_duration(&BuildSpec::default());
+        assert!(run_build_job_with_timeout(slow, no_limit).await.is_ok());
+    }
+
+    #[test]
+    fn job_time_limit_covers_both_builds() {
+        let limit = |timeout_secs, compile_cache| {
+            max_build_job_duration(&BuildSpec {
+                timeout_secs,
+                compile_cache,
+                ..BuildSpec::default()
+            })
+        };
+        let cache = Some(gradient_wire::types::CompileCache::default());
+        assert_eq!(limit(Some(600), None), Some(Duration::from_secs(4200)));
+        assert_eq!(
+            limit(Some(600), cache.clone()),
+            Some(Duration::from_secs(4800))
+        );
+        assert_eq!(limit(None, cache), None);
     }
 
     #[tokio::test]

@@ -683,6 +683,7 @@ async fn claim_build_job_for_derivation_a_as_fake_worker(worker: &mut Worker) ->
                 }],
                 metrics: None,
                 substituted: false,
+                used_compile_cache: false,
             },
         )
         .await;

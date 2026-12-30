@@ -469,6 +469,15 @@ pub struct BuildSpec {
     pub missing_input_paths: Vec<CachedPath>,
     #[proto(75, default)]
     pub missing_drv_files: Vec<InlineDrvFile>,
+    #[proto(80, default)]
+    pub compile_cache: Option<CompileCache>,
+}
+
+#[derive(Proto, Debug, Clone, PartialEq, Default)]
+pub struct CompileCache {
+    pub cache_folder_names: Vec<String>,
+    pub cache_dir: Option<String>,
+    pub incremental: bool,
 }
 
 #[derive(Proto, Debug, Clone, PartialEq, Default)]
@@ -519,6 +528,8 @@ pub enum JobUpdateKind {
         outputs: Vec<BuildOutput>,
         metrics: Option<BuildMetrics>,
         substituted: bool,
+        #[proto(80, default)]
+        used_compile_cache: bool,
     },
     Compressing,
     EvalStats(EvalStatsReport),

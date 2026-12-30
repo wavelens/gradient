@@ -631,6 +631,7 @@ async fn run_build_job(
             .collect(),
         metrics: None,
         substituted: false,
+        used_compile_cache: false,
     }))
     .await?;
     peer.send(update(JobUpdateKind::Stage(BuildStage::Upload)))

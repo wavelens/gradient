@@ -1262,6 +1262,7 @@ pub(crate) mod multi_nar_tests {
         pub(crate) client_options: Mutex<Vec<ClientOptions>>,
         pub(crate) built_derivations: Mutex<Vec<BasicDerivation>>,
         pub(crate) build_result: Mutex<Option<BuildResult>>,
+        pub(crate) normal_build_result: Mutex<Option<BuildResult>>,
     }
 
     impl FakeDaemon {
@@ -1348,7 +1349,10 @@ pub(crate) mod multi_nar_tests {
             _mode: BuildMode,
         ) -> impl ResultLog<Output = DaemonResult<Vec<KeyedBuildResult>>> + Send + 'a {
             self.0.record("build_paths_with_results");
-            let result = self.0.build_result.lock().clone().unwrap();
+            let normal_result = self.0.normal_build_result.lock().clone();
+            let result = normal_result
+                .or_else(|| self.0.build_result.lock().clone())
+                .unwrap();
             let results = drvs
                 .iter()
                 .map(|path| KeyedBuildResult {
@@ -1529,6 +1533,15 @@ pub(crate) mod multi_nar_tests {
                     _ => None,
                 })
                 .collect()
+        }
+
+        pub(crate) fn sent_build_log(&self) -> String {
+            let received = self.received.lock();
+            let chunks = received.iter().filter_map(|msg| match msg {
+                ClientMessage::LogChunk { data, .. } => Some(String::from_utf8_lossy(data)),
+                _ => None,
+            });
+            chunks.collect()
         }
 
         pub(crate) fn sent_message_variant_names(&self) -> Vec<&'static str> {

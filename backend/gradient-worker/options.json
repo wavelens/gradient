@@ -483,6 +483,26 @@
     "values": []
   },
   {
+    "group": "build",
+    "field": "compile_cache_dir",
+    "flag": "build-compile-cache-dir",
+    "env": "GRADIENT_WORKER_BUILD_COMPILE_CACHE_DIR",
+    "type": "Option<PathBuf>",
+    "description": "Folder for compiler files that are saved after a build. Builds of tasks with \"Enable Compile\nCache\" set start from these files. All users need access to the parent folder because the\nNix daemon can mount copies in the build sandbox. Set `null` to disable the compile cache for\nthis worker.",
+    "default": null,
+    "values": []
+  },
+  {
+    "group": "build",
+    "field": "max_compiler_cache_mb",
+    "flag": "build-max-compiler-cache-mb",
+    "env": "GRADIENT_WORKER_BUILD_MAX_COMPILER_CACHE_MB",
+    "type": "u64",
+    "description": "Maximum total size of all saved compiler files (MiB). The worker can delete the least\nrecently used files first and can delete files unused for 14 days. Set `0` to remove the\nsize limit.",
+    "default": "102400",
+    "values": []
+  },
+  {
     "group": "nar",
     "field": "max_concurrent_uploads",
     "flag": "nar-max-concurrent-uploads",

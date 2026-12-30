@@ -10,8 +10,10 @@ use gradient_derivation::parse_drv;
 use gradient_sources::{StoreDaemonError, get_hash_from_path};
 use gradient_util::hydra::parse_hydra_product_line;
 use gradient_util::store_path::{nix_store_path, strip_store_prefix};
-use gradient_wire::messages::{BuildOutput, BuildProduct, BuildSpec, BuildSpecKind};
-use gradient_wire::types::BuildMetrics;
+use gradient_wire::messages::{
+    BuildFailureKind, BuildOutput, BuildProduct, BuildSpec, BuildSpecKind,
+};
+use gradient_wire::types::{BuildMetrics, CompileCache};
 use harmonia_protocol::daemon::{DaemonError, DaemonResult, ResultLog};
 use harmonia_protocol::daemon_wire::types2::{
     BuildMode, BuildResult, BuildResultInner, KeyedBuildResult, SuccessStatus,
@@ -30,8 +32,8 @@ use std::sync::Arc;
 use tracing::{debug, info, warn};
 
 use crate::compiler_cache::{
-    COMPILER_OUTPUT_MOUNT_PATH, CompilerOutputCopy, IncrementalBuild, cargo_saved_output_script,
-    hash_without_source_version, input_store_paths, with_post_hook,
+    COMPILER_OUTPUT_MOUNT_PATH, CompilerOutputCopy, RustOutputFolder, cargo_saved_output_script,
+    hash_without_source_version, input_store_paths, is_valid_folder_name, with_post_hook,
 };
 use crate::executor::watchdog::{Watchdog, Watched};
 use crate::nix::store::LocalNixStore;
@@ -64,6 +66,7 @@ pub(super) struct IncrementalBuildInputs {
     drv_store_path: StorePath,
     drv: BasicDerivation,
     copy: CompilerOutputCopy,
+    save_to: Option<String>,
 }
 
 pub(super) struct ParsedDerivation {
@@ -166,10 +169,16 @@ impl ParsedDerivation {
 
     pub(super) async fn rewrite_with_saved_output(
         &self,
-        build: &IncrementalBuild,
+        output_folder: &RustOutputFolder,
+        cache: &CompileCache,
         drv_path: &str,
         abort: &super::AbortSignal,
     ) -> Result<Option<IncrementalBuildInputs>, BuildError> {
+        let mut folder_names = cache.cache_folder_names.iter().chain(&cache.cache_dir);
+        if !folder_names.all(|name| is_valid_folder_name(name)) {
+            warn!(drv = %drv_path, "the server sent an invalid folder name for the compile cache, building without it");
+            return Ok(None);
+        }
         let drv_store_path = StorePath::from_base_path(strip_store_prefix(drv_path))
             .map_err(BuildError::transient)?;
         let drv_name = drv_store_path.name().to_string();
@@ -181,18 +190,19 @@ impl ParsedDerivation {
         let Some(inputs) = inputs else {
             return Ok(None);
         };
-        let script = cargo_saved_output_script(COMPILER_OUTPUT_MOUNT_PATH, build.incremental);
+        let script = cargo_saved_output_script(COMPILER_OUTPUT_MOUNT_PATH, cache.incremental);
         let package = hash_without_source_version(&self.drv, name, &inputs, &script);
         let Some(drv) =
             with_post_hook(&self.drv, name, inputs, &script).map_err(BuildError::transient)?
         else {
             return Ok(None);
         };
+        let folder_of = |name: &String| format!("{name}-{package}");
+        let start_from: Vec<String> = cache.cache_folder_names.iter().map(folder_of).collect();
+        let save_to = cache.cache_dir.as_ref().map(folder_of);
         let copy = unless_aborted(
             abort,
-            build
-                .output_folder
-                .copy_latest_saved_output(std::slice::from_ref(&package), Some(&package)),
+            output_folder.copy_latest_saved_output(&start_from, save_to.as_deref()),
         )
         .await
         .map_err(|_| BuildError::aborted(drv_path))?
@@ -201,6 +211,7 @@ impl ParsedDerivation {
             drv_store_path,
             drv,
             copy,
+            save_to,
         }))
     }
 
@@ -210,7 +221,7 @@ impl ParsedDerivation {
     )]
     pub(super) async fn realize_with_saved_output(
         &self,
-        inputs: IncrementalBuildInputs,
+        inputs: &IncrementalBuildInputs,
         store: &LocalNixStore,
         updater: &mut JobUpdater,
         drv_path: &str,
@@ -218,11 +229,12 @@ impl ParsedDerivation {
         abort: &mut super::AbortSignal,
         log_limits: crate::executor::log_limit::LogRateLimits,
         build_cores: Option<NonZeroU32>,
-    ) -> Result<(BuildResult, Option<CompilerOutputCopy>), BuildError> {
+    ) -> Result<BuildResult, BuildError> {
         let IncrementalBuildInputs {
             drv_store_path,
             drv,
             copy,
+            ..
         } = inputs;
         let mut options = build_local_nix_daemon_client_options(build_cores);
         options.other_settings.insert(
@@ -240,7 +252,7 @@ impl ParsedDerivation {
                 client.add_temp_root(input).await?;
             }
             forward_build_logs_until_done(
-                client.build_derivation(&drv_store_path, &drv, BuildMode::Normal),
+                client.build_derivation(drv_store_path, drv, BuildMode::Normal),
                 updater,
                 drv_path,
                 max_silent_secs,
@@ -256,12 +268,7 @@ impl ParsedDerivation {
             ))
         })?;
 
-        let result = end.build_end_to_result(drv_path)?;
-        let built = matches!(
-            &result.inner,
-            BuildResultInner::Success(success) if success.status == SuccessStatus::Built
-        );
-        Ok((result, built.then_some(copy)))
+        end.build_end_to_result(drv_path)
     }
 
     pub(super) async fn outputs(
@@ -440,6 +447,7 @@ pub struct LocalBuildResult {
     pub outputs: Vec<BuildOutput>,
     pub metrics: BuildMetrics,
     pub substituted: bool,
+    pub used_compile_cache: bool,
 }
 
 #[allow(
@@ -454,109 +462,187 @@ pub async fn build_derivation(
     log_limits: crate::executor::log_limit::LogRateLimits,
     log_fetch_from_store: bool,
     host: BuildHost,
-    incremental_build: Option<&IncrementalBuild>,
+    rust_output_folder: Option<&RustOutputFolder>,
 ) -> Result<LocalBuildResult, BuildError> {
     let parsed = ParsedDerivation::load(&task.drv_path)
         .await
         .map_err(BuildError::transient)?;
+    SharedLocalBuildInputs {
+        parsed,
+        store,
+        task,
+        log_limits,
+        log_fetch_from_store,
+        host,
+        rust_output_folder,
+    }
+    .build_with_cached_retry(updater, abort)
+    .await
+}
 
-    let cores = build_cores_for(
-        task.build_cores,
-        host.build_cores,
-        crate::metrics::host_static().cpu_count,
-    );
-    let incremental_inputs = match incremental_build {
-        Some(build) => {
-            parsed
-                .rewrite_with_saved_output(build, &task.drv_path, abort)
-                .await?
+struct SharedLocalBuildInputs<'a> {
+    parsed: ParsedDerivation,
+    store: &'a LocalNixStore,
+    task: &'a BuildSpec,
+    log_limits: crate::executor::log_limit::LogRateLimits,
+    log_fetch_from_store: bool,
+    host: BuildHost,
+    rust_output_folder: Option<&'a RustOutputFolder>,
+}
+
+impl SharedLocalBuildInputs<'_> {
+    async fn build_with_cached_retry(
+        &self,
+        updater: &mut JobUpdater,
+        abort: &mut super::AbortSignal,
+    ) -> Result<LocalBuildResult, BuildError> {
+        let drv_path = &self.task.drv_path;
+        let (Some(output_folder), Some(cache)) =
+            (self.rust_output_folder, &self.task.compile_cache)
+        else {
+            return self.build_package_once(None, updater, abort).await;
+        };
+        let inputs = match self
+            .parsed
+            .rewrite_with_saved_output(output_folder, cache, drv_path, abort)
+            .await
+        {
+            Err(error) if error.kind != BuildFailureKind::Aborted => {
+                warn!(drv = %drv_path, %error, "failed to prepare the saved compiler files, building without them");
+                None
+            }
+            inputs => inputs?,
+        };
+        let Some(inputs) = inputs else {
+            return self.build_package_once(None, updater, abort).await;
+        };
+
+        let result = self.build_package_once(Some(&inputs), updater, abort).await;
+        let IncrementalBuildInputs { copy, save_to, .. } = inputs;
+        match &result {
+            Ok(built) if built.used_compile_cache => {
+                if let Err(error) = copy.save().await {
+                    warn!(drv = %drv_path, error = %format!("{error:#}"), "failed to save the compiler files of the build");
+                }
+                return result;
+            }
+            Ok(_) => {
+                copy.discard_private_copy().await;
+                return result;
+            }
+            Err(error) => {
+                copy.discard_private_copy().await;
+                if error.kind == BuildFailureKind::Aborted {
+                    return result;
+                }
+            }
         }
-        None => None,
-    };
-    let running = RUNNING_BUILDS.start(&updater.job_id, &task.drv_path);
-    let realize = async {
-        if let Some(inputs) = incremental_inputs {
-            return parsed
-                .realize_with_saved_output(
-                    inputs,
-                    store,
-                    updater,
-                    &task.drv_path,
-                    task.max_silent_secs,
-                    abort,
-                    log_limits,
-                    NonZeroU32::new(cores),
-                )
-                .await;
+
+        updater
+            .send_log_chunk(LOG_SAVED_COMPILER_FILES_FAILED_REBUILD.to_vec())
+            .await;
+        let built = self.build_package_once(None, updater, abort).await?;
+        if let Some(save_to) = save_to
+            && let Err(error) = output_folder.delete_saved_output(&save_to).await
+        {
+            warn!(drv = %drv_path, error = %format!("{error:#}"), "failed to delete the saved compiler files that made a build fail");
         }
-        parsed
-            .realize(
-                store,
+        Ok(built)
+    }
+
+    async fn build_package_once(
+        &self,
+        inputs: Option<&IncrementalBuildInputs>,
+        updater: &mut JobUpdater,
+        abort: &mut super::AbortSignal,
+    ) -> Result<LocalBuildResult, BuildError> {
+        let task = self.task;
+        let cores = build_cores_for(
+            task.build_cores,
+            self.host.build_cores,
+            crate::metrics::host_static().cpu_count,
+        );
+        let running = RUNNING_BUILDS.start(&updater.job_id, &task.drv_path);
+        let realize = async {
+            match inputs {
+                Some(inputs) => {
+                    self.parsed
+                        .realize_with_saved_output(
+                            inputs,
+                            self.store,
+                            updater,
+                            &task.drv_path,
+                            task.max_silent_secs,
+                            abort,
+                            self.log_limits,
+                            NonZeroU32::new(cores),
+                        )
+                        .await
+                }
+                None => {
+                    self.parsed
+                        .realize(
+                            self.store,
+                            updater,
+                            &task.drv_path,
+                            task.max_silent_secs,
+                            abort,
+                            self.log_limits,
+                            NonZeroU32::new(cores),
+                        )
+                        .await
+                }
+            }
+        };
+
+        let started = std::time::Instant::now();
+        let realized = match task.timeout_secs.map(std::time::Duration::from_secs) {
+            Some(d) => tokio::time::timeout(d, realize).await.unwrap_or_else(|_| {
+                Err(BuildError::timeout(anyhow::anyhow!(
+                    "build exceeded wall-clock timeout of {}s",
+                    d.as_secs()
+                )))
+            }),
+            None => realize.await,
+        };
+
+        let usage = realized
+            .as_ref()
+            .map(ResourceUsage::from)
+            .unwrap_or_default();
+        let metrics = build_metrics(
+            usage,
+            u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            self.host,
+            cores,
+            &running,
+        );
+        drop(running);
+        let result = realized.map_err(|e| e.with_metrics(metrics.clone()))?;
+        let used_compile_cache = inputs.is_some()
+            && matches!(
+                &result.inner,
+                BuildResultInner::Success(success) if success.status == SuccessStatus::Built
+            );
+        let (outputs, substituted) = self
+            .parsed
+            .outputs(
+                result.inner,
+                result.oom_kills,
                 updater,
                 &task.drv_path,
-                task.max_silent_secs,
-                abort,
-                log_limits,
-                NonZeroU32::new(cores),
+                self.log_fetch_from_store,
+                self.log_limits,
             )
             .await
-            .map(|result| (result, None))
-    };
-
-    let started = std::time::Instant::now();
-    let realized = match task.timeout_secs.map(std::time::Duration::from_secs) {
-        Some(d) => tokio::time::timeout(d, realize).await.unwrap_or_else(|_| {
-            Err(BuildError::timeout(anyhow::anyhow!(
-                "build exceeded wall-clock timeout of {}s",
-                d.as_secs()
-            )))
-        }),
-        None => realize.await,
-    };
-    let (realized, copy) = match realized {
-        Ok((result, copy)) => (Ok(result), copy),
-        Err(error) => (Err(error), None),
-    };
-
-    let usage = realized
-        .as_ref()
-        .map(ResourceUsage::from)
-        .unwrap_or_default();
-    let metrics = build_metrics(
-        usage,
-        u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-        host,
-        cores,
-        &running,
-    );
-    drop(running);
-    if let Some(copy) = copy
-        && let Err(error) = copy.save().await
-    {
-        warn!(drv = %task.drv_path, error = %format!("{error:#}"), "failed to save the compiler files of the build");
+            .map_err(|e| e.with_metrics(metrics.clone()))?;
+        Ok(LocalBuildResult {
+            outputs,
+            metrics,
+            substituted,
+            used_compile_cache,
+        })
     }
-    let built = match realized {
-        Ok(result) => {
-            parsed
-                .outputs(
-                    result.inner,
-                    result.oom_kills,
-                    updater,
-                    &task.drv_path,
-                    log_fetch_from_store,
-                    log_limits,
-                )
-                .await
-        }
-        Err(e) => Err(e),
-    };
-
-    let (outputs, substituted) = built.map_err(|e| e.with_metrics(metrics.clone()))?;
-    Ok(LocalBuildResult {
-        outputs,
-        metrics,
-        substituted,
-    })
 }
 
 pub(super) async fn forward_store_build_log(
@@ -594,6 +680,9 @@ pub(super) async fn forward_store_build_log(
     }
     debug!(drv = %drv_path, truncated = log.truncated, "forwarded stored nix build log for already-built derivation");
 }
+
+const LOG_SAVED_COMPILER_FILES_FAILED_REBUILD: &[u8] =
+    b"\x1b[0m[gradient: the build with the compile cache failed, building again without the cache]\n";
 
 const LOG_PAUSED: &[u8] =
     b"\x1b[0m[gradient: log paused, the build can write output faster than the rate limit for the log]\n";
@@ -1116,7 +1205,6 @@ mod tests {
 
     mod saved_output {
         use super::*;
-        use crate::compiler_cache::RustOutputFolder;
         use crate::executor::AbortSignal;
         use crate::executor::log_limit::LogRateLimits;
         use crate::proto::prefetch::multi_nar_tests::{
@@ -1134,9 +1222,9 @@ mod tests {
         struct SavedOutputTest {
             dir: tempfile::TempDir,
             daemon: PrefetchTestFixture,
-            build: IncrementalBuild,
-            parsed: ParsedDerivation,
-            drv_path: String,
+            output_folder: RustOutputFolder,
+            drv: gradient_derivation::Derivation,
+            task: BuildSpec,
         }
 
         fn result(inner: BuildResultInner) -> BuildResult {
@@ -1161,10 +1249,10 @@ mod tests {
             }))
         }
 
-        fn failure() -> BuildResult {
+        fn failure(message: &str) -> BuildResult {
             result(BuildResultInner::Failure(BuildResultFailure {
                 status: FailureStatus::PermanentFailure,
-                error_msg: b"builder failed".to_vec(),
+                error_msg: message.as_bytes().to_vec(),
                 is_non_deterministic: false,
             }))
         }
@@ -1187,76 +1275,93 @@ mod tests {
                     args: vec![],
                     environment: HashMap::from([("stdenv".to_owned(), store_path('c', "stdenv"))]),
                 };
-                let drv_path = store_path('d', "hello-1.0.drv");
-                let drv_store_path =
-                    StorePath::from_base_path(strip_store_prefix(&drv_path)).unwrap();
                 Self {
                     daemon: start_fake_daemon_and_updater(JOB_LIMITS_SINCE, vec![]).await,
-                    build: IncrementalBuild {
-                        output_folder: RustOutputFolder::open(dir.path().join("cache"), 0).unwrap(),
-                        incremental: true,
-                    },
+                    output_folder: RustOutputFolder::open(dir.path().join("cache"), 0).unwrap(),
                     dir,
-                    parsed: ParsedDerivation {
-                        drv,
-                        request: [DerivedPath::Built {
-                            drv_path: Arc::new(SingleDerivedPath::Opaque(drv_store_path)),
-                            outputs: OutputSpec::All,
-                        }],
+                    drv,
+                    task: BuildSpec {
+                        drv_path: store_path('d', "hello-1.0.drv"),
+                        compile_cache: Some(CompileCache {
+                            cache_folder_names: vec!["pr1".to_owned(), "main".to_owned()],
+                            cache_dir: Some("pr1".to_owned()),
+                            incremental: true,
+                        }),
+                        ..BuildSpec::default()
                     },
-                    drv_path,
                 }
+            }
+
+            async fn save_as(&mut self, folder: &str) {
+                let cache = self.task.compile_cache.as_mut().unwrap();
+                let earlier = cache.cache_dir.replace(folder.to_owned());
+                let result = self.finish(success(SuccessStatus::Built)).await;
+                assert!(result.unwrap().used_compile_cache);
+                self.task.compile_cache.as_mut().unwrap().cache_dir = earlier;
             }
 
             async fn build(
                 &mut self,
                 result: Option<BuildResult>,
                 abort: &mut AbortSignal,
-            ) -> Result<Option<BuildResult>, BuildError> {
-                let Some((result, copy)) = self.build_without_saving(result, abort).await? else {
-                    return Ok(None);
-                };
-                if let Some(copy) = copy {
-                    copy.save().await.unwrap();
-                }
-                Ok(Some(result))
-            }
-
-            async fn build_without_saving(
-                &mut self,
-                result: Option<BuildResult>,
-                abort: &mut AbortSignal,
-            ) -> Result<Option<(BuildResult, Option<CompilerOutputCopy>)>, BuildError> {
+            ) -> Result<LocalBuildResult, BuildError> {
                 *self.daemon.daemon.build_result.lock() = result;
-                let Some(inputs) = self
-                    .parsed
-                    .rewrite_with_saved_output(&self.build, &self.drv_path, abort)
-                    .await?
-                else {
-                    return Ok(None);
-                };
-                self.parsed
-                    .realize_with_saved_output(
-                        inputs,
-                        &self.daemon.store,
-                        &mut self.daemon.updater,
-                        &self.drv_path,
-                        None,
-                        abort,
-                        LogRateLimits {
-                            burst_bytes_per_min: u64::MAX,
-                            sustained_bytes_per_hour: u64::MAX,
-                        },
-                        None,
-                    )
-                    .await
-                    .map(Some)
+                let drv_store_path =
+                    StorePath::from_base_path(strip_store_prefix(&self.task.drv_path)).unwrap();
+                SharedLocalBuildInputs {
+                    parsed: ParsedDerivation {
+                        drv: self.drv.clone(),
+                        request: [DerivedPath::Built {
+                            drv_path: Arc::new(SingleDerivedPath::Opaque(drv_store_path)),
+                            outputs: OutputSpec::All,
+                        }],
+                    },
+                    store: &self.daemon.store,
+                    task: &self.task,
+                    log_limits: LogRateLimits {
+                        burst_bytes_per_min: u64::MAX,
+                        sustained_bytes_per_hour: u64::MAX,
+                    },
+                    log_fetch_from_store: false,
+                    host: BuildHost {
+                        build_cores: None,
+                        cpu_core_score: 0,
+                    },
+                    rust_output_folder: Some(&self.output_folder),
+                }
+                .build_with_cached_retry(&mut self.daemon.updater, abort)
+                .await
             }
 
-            async fn finish(&mut self, result: BuildResult) -> Option<BuildResult> {
-                self.build(Some(result), &mut AbortSignal::never())
-                    .await
+            async fn finish(
+                &mut self,
+                result: BuildResult,
+            ) -> Result<LocalBuildResult, BuildError> {
+                self.build(Some(result), &mut AbortSignal::never()).await
+            }
+
+            async fn finish_twice(
+                &mut self,
+                cached: BuildResult,
+                normal: BuildResult,
+            ) -> Result<LocalBuildResult, BuildError> {
+                *self.daemon.daemon.normal_build_result.lock() = Some(normal);
+                self.finish(cached).await
+            }
+
+            fn requests(&self) -> (usize, usize) {
+                let count = |name| self.daemon.daemon.count(name);
+                (count("build_derivation"), count("build_paths_with_results"))
+            }
+
+            fn saved_folder_names(&self) -> Vec<String> {
+                let mut names: Vec<String> = std::fs::read_dir(self.dir.path().join("cache/saved"))
                     .unwrap()
+                    .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                    .map(|name| name.split_once('-').unwrap().0.to_owned())
+                    .collect();
+                names.sort();
+                names
             }
 
             fn saved_builds(&self) -> Vec<String> {
@@ -1295,7 +1400,7 @@ mod tests {
         #[tokio::test]
         async fn build_mounts_copy_and_sends_script() {
             let mut test = SavedOutputTest::new().await;
-            assert!(test.finish(success(SuccessStatus::Built)).await.is_some());
+            test.finish(success(SuccessStatus::Built)).await.unwrap();
 
             let mounts = test.mounts();
             let [Some(mount)] = mounts.as_slice() else {
@@ -1321,28 +1426,163 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn built_result_is_saved() {
+        async fn passed_cached_build_reports_the_cache() {
             let mut test = SavedOutputTest::new().await;
-            test.finish(success(SuccessStatus::Built)).await;
+            for expected in ["1", "12"] {
+                let built = test.finish(success(SuccessStatus::Built)).await.unwrap();
+                assert!(built.used_compile_cache);
+                assert_eq!(test.saved_builds(), [expected]);
+                assert_eq!(test.building(), 0);
+            }
+            assert_eq!(test.saved_folder_names(), ["pr1"]);
+            assert_eq!(test.requests(), (2, 0));
+        }
+
+        #[tokio::test]
+        async fn build_without_own_files_starts_from_the_next_folder() {
+            let mut test = SavedOutputTest::new().await;
+            test.save_as("main").await;
+            test.finish(success(SuccessStatus::Built)).await.unwrap();
+            let mut saved = test.saved_builds();
+            saved.sort();
+            assert_eq!(saved, ["1", "12"]);
+        }
+
+        #[tokio::test]
+        async fn build_without_a_folder_to_save_to_saves_nothing() {
+            let mut test = SavedOutputTest::new().await;
+            test.save_as("main").await;
+            test.task.compile_cache.as_mut().unwrap().cache_dir = None;
+            let built = test.finish(success(SuccessStatus::Built)).await.unwrap();
+            assert!(built.used_compile_cache);
             assert_eq!(test.saved_builds(), ["1"]);
-            test.finish(success(SuccessStatus::Built)).await;
-            assert_eq!(test.saved_builds(), ["12"]);
+            assert_eq!(test.saved_folder_names(), ["main"]);
             assert_eq!(test.building(), 0);
         }
 
         #[tokio::test]
-        async fn result_is_known_before_the_files_are_saved() {
+        async fn already_valid_result_does_not_report_the_cache() {
             let mut test = SavedOutputTest::new().await;
-            let built = Some(success(SuccessStatus::Built));
-            let (result, copy) = test
-                .build_without_saving(built.clone(), &mut AbortSignal::never())
-                .await
-                .unwrap()
-                .unwrap();
-            assert_eq!(Some(result), built);
-            assert!(test.saved_builds().is_empty());
-            copy.unwrap().save().await.unwrap();
+            test.finish(success(SuccessStatus::Built)).await.unwrap();
+            let valid = test.finish(success(SuccessStatus::AlreadyValid)).await;
+            assert!(!valid.unwrap().used_compile_cache);
             assert_eq!(test.saved_builds(), ["1"]);
+            assert_eq!(test.building(), 0);
+            assert_eq!(test.requests(), (2, 0));
+        }
+
+        #[tokio::test]
+        async fn failed_cached_build_passes_without_the_cache() {
+            let mut test = SavedOutputTest::new().await;
+            test.save_as("main").await;
+            test.save_as("pr1").await;
+            assert_eq!(test.saved_folder_names(), ["main", "pr1"]);
+
+            let built = test
+                .finish_twice(failure("a"), success(SuccessStatus::Built))
+                .await
+                .unwrap();
+            assert!(!built.used_compile_cache);
+            assert_eq!(test.saved_folder_names(), ["main"]);
+            assert_eq!(test.building(), 0);
+            assert_eq!(test.requests(), (3, 1));
+            let mounts = test.mounts();
+            let (cached, normal) = mounts.split_at(3);
+            assert!(cached.iter().all(Option::is_some), "{mounts:?}");
+            assert!(!normal.is_empty());
+            assert!(normal.iter().all(Option::is_none), "{mounts:?}");
+        }
+
+        #[tokio::test]
+        async fn failure_without_the_cache_is_the_result() {
+            let mut test = SavedOutputTest::new().await;
+            test.save_as("pr1").await;
+            let error = test
+                .finish_twice(failure("a"), failure("b"))
+                .await
+                .err()
+                .unwrap();
+            assert_eq!(error.to_string(), "b");
+            assert!(error.metrics.is_some());
+            assert_eq!(test.saved_builds(), ["1"]);
+            assert_eq!(test.building(), 0);
+        }
+
+        #[tokio::test]
+        async fn timeout_of_the_cached_build_gets_a_new_time_limit() {
+            let mut test = SavedOutputTest::new().await;
+            test.task.timeout_secs = Some(1);
+            *test.daemon.daemon.normal_build_result.lock() = Some(success(SuccessStatus::Built));
+            let built = test.build(None, &mut AbortSignal::never()).await.unwrap();
+            assert!(!built.used_compile_cache);
+            assert_eq!(test.requests(), (1, 1));
+            assert_eq!(test.building(), 0);
+        }
+
+        #[tokio::test]
+        async fn retry_is_announced_in_the_log() {
+            let announcements = |test: &SavedOutputTest| {
+                let log = test.daemon.server.sent_build_log();
+                log.matches("building again without the cache").count()
+            };
+            let mut test = SavedOutputTest::new().await;
+            test.finish(success(SuccessStatus::Built)).await.unwrap();
+            assert_eq!(announcements(&test), 0);
+            test.finish_twice(failure("a"), success(SuccessStatus::Built))
+                .await
+                .unwrap();
+            test.daemon
+                .server
+                .wait_for_message_condition(|server| !server.sent_build_log().is_empty())
+                .await;
+            assert_eq!(announcements(&test), 1);
+        }
+
+        #[tokio::test]
+        async fn failed_copy_builds_without_the_cache() {
+            let mut test = SavedOutputTest::new().await;
+            let root = test.dir.path().join("cache");
+            std::fs::remove_dir_all(&root).unwrap();
+            std::fs::write(&root, "").unwrap();
+            let built = test.finish(success(SuccessStatus::Built)).await.unwrap();
+            assert!(!built.used_compile_cache);
+            assert_eq!(test.requests(), (0, 1));
+        }
+
+        #[tokio::test]
+        async fn invalid_folder_names_turn_the_cache_off() {
+            for (name, cache_dir) in [("../x", Some("main")), ("main", Some("../x"))] {
+                let mut test = SavedOutputTest::new().await;
+                test.task.compile_cache = Some(CompileCache {
+                    cache_folder_names: vec![name.to_owned()],
+                    cache_dir: cache_dir.map(str::to_owned),
+                    incremental: false,
+                });
+                let built = test.finish(success(SuccessStatus::Built)).await.unwrap();
+                assert!(!built.used_compile_cache);
+                assert_eq!(test.requests(), (0, 1));
+                assert!(test.mounts().iter().all(Option::is_none));
+            }
+        }
+
+        #[tokio::test]
+        async fn build_order_without_the_cache_builds_once() {
+            let mut test = SavedOutputTest::new().await;
+            test.task.compile_cache = None;
+            assert!(test.finish(failure("a")).await.is_err());
+            assert_eq!(test.requests(), (0, 1));
+            assert!(test.saved_builds().is_empty());
+        }
+
+        #[tokio::test]
+        async fn unsupported_derivation_builds_without_the_cache() {
+            let mut test = SavedOutputTest::new().await;
+            test.drv.outputs[0].hash_algo = "sha256".to_owned();
+            test.drv.outputs[0].hash = "2cf24dba".to_owned();
+            let built = test.finish(success(SuccessStatus::Built)).await.unwrap();
+            assert!(!built.used_compile_cache);
+            assert_eq!(test.requests(), (0, 1));
+            assert_eq!(test.building(), 0);
         }
 
         #[tokio::test]
@@ -1353,32 +1593,15 @@ mod tests {
             let error = test
                 .build(Some(success(SuccessStatus::Built)), &mut abort)
                 .await
-                .unwrap_err();
-            assert_eq!(error.kind, BuildError::aborted("").kind);
-            assert!(test.mounts().is_empty());
+                .err()
+                .unwrap();
+            assert_eq!(error.kind, BuildFailureKind::Aborted);
+            assert_eq!(test.requests(), (0, 0));
             assert_eq!(test.building(), 0);
         }
 
         #[tokio::test]
-        async fn already_valid_result_saves_nothing() {
-            let mut test = SavedOutputTest::new().await;
-            test.finish(success(SuccessStatus::Built)).await;
-            test.finish(success(SuccessStatus::AlreadyValid)).await;
-            assert_eq!(test.saved_builds(), ["1"]);
-            assert_eq!(test.building(), 0);
-        }
-
-        #[tokio::test]
-        async fn failed_build_saves_nothing() {
-            let mut test = SavedOutputTest::new().await;
-            test.finish(success(SuccessStatus::Built)).await;
-            assert_eq!(test.finish(failure()).await, Some(failure()));
-            assert_eq!(test.saved_builds(), ["1"]);
-            assert_eq!(test.building(), 0);
-        }
-
-        #[tokio::test]
-        async fn aborted_build_saves_nothing() {
+        async fn abort_is_not_retried() {
             let mut test = SavedOutputTest::new().await;
             let (sender, mut abort) = AbortSignal::channel();
             let daemon = Arc::clone(&test.daemon.daemon);
@@ -1389,46 +1612,9 @@ mod tests {
                 sender.send(true).unwrap();
             };
             let (result, ()) = tokio::join!(test.build(None, &mut abort), abort_running_build);
-            let error = result.unwrap_err();
-            assert_eq!(error.kind, BuildError::aborted("").kind);
+            assert_eq!(result.err().unwrap().kind, BuildFailureKind::Aborted);
+            assert_eq!(test.requests(), (1, 0));
             assert!(test.saved_builds().is_empty());
-            assert_eq!(test.building(), 0);
-        }
-
-        #[tokio::test]
-        async fn shared_connections_never_get_the_mount() {
-            let mut test = SavedOutputTest::new().await;
-            test.finish(success(SuccessStatus::Built)).await;
-            test.parsed
-                .realize(
-                    &test.daemon.store,
-                    &mut test.daemon.updater,
-                    &test.drv_path,
-                    None,
-                    &mut AbortSignal::never(),
-                    LogRateLimits {
-                        burst_bytes_per_min: u64::MAX,
-                        sustained_bytes_per_hour: u64::MAX,
-                    },
-                    None,
-                )
-                .await
-                .unwrap();
-            let mounts = test.mounts();
-            assert!(mounts[0].is_some());
-            assert!(mounts.len() > 1);
-            assert!(mounts[1..].iter().all(Option::is_none), "{mounts:?}");
-            assert_eq!(test.daemon.daemon.count("build_derivation"), 1);
-            assert_eq!(test.daemon.daemon.count("build_paths_with_results"), 1);
-        }
-
-        #[tokio::test]
-        async fn unsupported_derivation_is_not_built() {
-            let mut test = SavedOutputTest::new().await;
-            test.parsed.drv.outputs[0].hash_algo = "sha256".to_owned();
-            test.parsed.drv.outputs[0].hash = "2cf24dba".to_owned();
-            assert_eq!(test.finish(success(SuccessStatus::Built)).await, None);
-            assert_eq!(test.daemon.daemon.count("build_derivation"), 0);
             assert_eq!(test.building(), 0);
         }
     }
