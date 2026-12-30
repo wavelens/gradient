@@ -56,7 +56,7 @@ pub fn validate_path_rules(rules: &[ConfiguredPathRule]) -> Result<SkipPathRules
         .map(|(rule, position)| {
             let attributes = Wildcard::parse_optional_patterns(&rule.attributes)
                 .map_err(|error| format!("`skip_path_rules` entry {position}: {error}"))?;
-            if !attributes.is_empty() && attributes.iter().all(|pattern| pattern.starts_with('!')) {
+            if attributes.iter().all(|pattern| pattern.starts_with('!')) {
                 return Err(format!(
                     "`skip_path_rules` entry {position}: The attributes need at least one pattern without `!`."
                 ));
@@ -82,13 +82,25 @@ pub fn validate_path_rules(rules: &[ConfiguredPathRule]) -> Result<SkipPathRules
         .map(SkipPathRules)
 }
 
+pub fn skipped_attribute_wildcards(
+    auto_learn_wildcards: &[String],
+    rules: &[ConfiguredPathRule],
+) -> Vec<Wildcard> {
+    let ignore_rules = rules
+        .iter()
+        .filter(|rule| rule.rule == PathChangeRule::IgnorePathChanges)
+        .map(|rule| rule.attributes.as_slice());
+    std::iter::once(auto_learn_wildcards)
+        .chain(ignore_rules)
+        .filter_map(|patterns| patterns.join(",").parse().ok())
+        .collect()
+}
+
 pub fn applies_to_attribute(rule: &ConfiguredPathRule, attribute: &str) -> bool {
-    rule.attributes.is_empty()
-        || rule
-            .attributes
-            .join(",")
-            .parse::<Wildcard>()
-            .is_ok_and(|wildcard| wildcard.matches(attribute))
+    rule.attributes
+        .join(",")
+        .parse::<Wildcard>()
+        .is_ok_and(|wildcard| wildcard.matches(attribute))
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -117,12 +129,10 @@ impl AttributePathResults {
         self.rows.values()
     }
 
-    pub fn reset_learned_counts(&self) -> Self {
-        let mut reset = self.clone();
-        for row in reset.rows.values_mut() {
-            row.successful_changes_since_failure = 0;
-        }
-        reset
+    pub fn keep_always_build_rules(mut self) -> Self {
+        self.rows
+            .retain(|_, row| row.rule == PathChangeRule::AlwaysBuildAttributeOnPathChange);
+        self
     }
 
     pub fn apply_config_rules_to_attribute(
@@ -434,22 +444,7 @@ mod tests {
         assert!(may_skip(&results, &["docs/examples/images/a.png"]));
     }
 
-    #[test]
-    fn only_rules_set_by_a_person_can_allow_a_skip_without_learned_results() {
-        let results = results(vec![
-            row("docs", 500, 0),
-            with_rule("frontend", PathChangeRule::IgnorePathChanges),
-            with_rule(
-                "frontend/src",
-                PathChangeRule::AlwaysBuildAttributeOnPathChange,
-            ),
-        ])
-        .reset_learned_counts();
-        assert!(may_skip(&results, &["frontend/a.ts"]));
-        assert!(!may_skip(&results, &["docs/a.md"]));
-        assert!(!may_skip(&results, &["frontend/a.ts", "docs/a.md"]));
-        assert!(!may_skip(&results, &["frontend/src/a.ts"]));
-    }
+    const ALL: &[&str] = &["**"];
 
     fn from_config(attributes: &[&str], path: &str, rule: PathChangeRule) -> ConfiguredPathRule {
         ConfiguredPathRule {
@@ -469,7 +464,7 @@ mod tests {
             with_rule("docs/api", PathChangeRule::AlwaysBuildAttributeOnPathChange),
         ]);
         let rules = [
-            from_config(&[], "docs", PathChangeRule::IgnorePathChanges),
+            from_config(ALL, "docs", PathChangeRule::IgnorePathChanges),
             from_config(
                 &["checks.*", "!checks.vm"],
                 "frontend",
@@ -488,13 +483,59 @@ mod tests {
 
         let clippy = stored.apply_config_rules_to_attribute("checks.clippy", &rules);
         assert!(may_skip(&clippy, &["docs/a.md", "frontend/a.ts"]));
-        assert!(may_skip(&clippy.reset_learned_counts(), &["frontend/a.ts"]));
+    }
+
+    #[test]
+    fn auto_learn_wildcards_and_ignore_rules_select_the_attributes_a_pull_request_can_skip() {
+        let rules = [
+            from_config(&["checks.vm"], "docs", PathChangeRule::IgnorePathChanges),
+            from_config(
+                &["checks.lint"],
+                "docs",
+                PathChangeRule::AlwaysBuildAttributeOnPathChange,
+            ),
+        ];
+        let selected = |auto_learn_wildcards: &[&str], attribute: &str| {
+            skipped_attribute_wildcards(&files(auto_learn_wildcards), &rules)
+                .iter()
+                .any(|wildcard| wildcard.matches(attribute))
+        };
+        assert!(selected(&["packages.*"], "packages.app"));
+        assert!(selected(&["checks.*", "!checks.vm"], "checks.vm"));
+        assert!(selected(&[], "checks.vm"));
+        assert!(!selected(&[], "checks.lint"));
+        assert!(!selected(&[], "packages.app"));
+        assert!(skipped_attribute_wildcards(&[], &[]).is_empty());
+    }
+
+    #[test]
+    fn without_learned_results_only_stored_always_build_rules_stay() {
+        let kept = results(vec![
+            row("src", 500, 0),
+            with_rule("web", PathChangeRule::IgnorePathChanges),
+            with_rule("docs/api", PathChangeRule::AlwaysBuildAttributeOnPathChange),
+        ])
+        .keep_always_build_rules();
+        assert_eq!(
+            kept.rows().map(|row| row.path.as_str()).collect::<Vec<_>>(),
+            ["docs/api"]
+        );
+        let rules = [from_config(
+            &["checks.**"],
+            "docs",
+            PathChangeRule::IgnorePathChanges,
+        )];
+        let applied = kept.apply_config_rules_to_attribute("checks.x86_64-linux.vm", &rules);
+        assert!(may_skip(&applied, &["docs/a.md"]));
+        assert!(!may_skip(&applied, &["docs/api/a.md"]));
+        assert!(!may_skip(&applied, &["src/main.rs"]));
+        assert!(!may_skip(&applied, &["web/a.ts"]));
     }
 
     #[test]
     fn the_last_matching_rule_for_a_path_counts() {
         let rules = [
-            from_config(&[], "docs", PathChangeRule::IgnorePathChanges),
+            from_config(ALL, "docs", PathChangeRule::IgnorePathChanges),
             from_config(
                 &["checks.vm"],
                 "docs",
@@ -518,20 +559,20 @@ mod tests {
             with_rule("web", PathChangeRule::IgnorePathChanges),
         ]);
         let rules = [
-            from_config(&[], "nixos", PathChangeRule::IgnorePathChanges),
+            from_config(ALL, "nixos", PathChangeRule::IgnorePathChanges),
             from_config(
-                &[],
+                ALL,
                 "nixos/modules",
                 PathChangeRule::DecideFromLearnedResults,
             ),
-            from_config(&[], "web/src", PathChangeRule::DecideFromLearnedResults),
+            from_config(ALL, "web/src", PathChangeRule::DecideFromLearnedResults),
         ];
         let applied = stored.apply_config_rules_to_attribute("checks.vm", &rules);
         assert!(may_skip(&applied, &["nixos/modules/a.nix"]));
         assert!(!may_skip(&applied, &["web/src/a.ts"]));
 
-        let without_learning = applied.reset_learned_counts();
-        assert!(may_skip(&without_learning, &["nixos/a.nix", "web/a.ts"]));
+        let without_learning = results(vec![]).apply_config_rules_to_attribute("checks.vm", &rules);
+        assert!(may_skip(&without_learning, &["nixos/a.nix"]));
         assert!(!may_skip(&without_learning, &["nixos/modules/a.nix"]));
         assert!(!may_skip(&without_learning, &["web/src/a.ts"]));
     }
@@ -544,11 +585,11 @@ mod tests {
         )]);
         let rules = [
             from_config(
-                &[],
+                ALL,
                 "nixos",
                 PathChangeRule::AlwaysBuildAttributeOnPathChange,
             ),
-            from_config(&[], "nixos/doc", PathChangeRule::IgnorePathChanges),
+            from_config(ALL, "nixos/doc", PathChangeRule::IgnorePathChanges),
         ];
         let applied = stored.apply_config_rules_to_attribute("checks.vm", &rules);
         assert!(!may_skip(&applied, &["nixos/modules/a.nix"]));
@@ -565,16 +606,17 @@ mod tests {
             [from_config(&["checks.*"], "nixos/modules", ignore)]
         );
         for invalid in [
-            from_config(&[], "../docs", ignore),
+            from_config(ALL, "../docs", ignore),
             from_config(&["#"], "docs", ignore),
             from_config(&["!checks.vm"], "docs", ignore),
-            from_config(&[], "nixos/modules/**", ignore),
+            from_config(&[], "docs", ignore),
+            from_config(ALL, "nixos/modules/**", ignore),
         ] {
-            let valid = from_config(&[], "web", ignore);
+            let valid = from_config(ALL, "web", ignore);
             let error = validate_path_rules(&[valid, invalid.clone()]).unwrap_err();
             assert!(error.contains('2'), "{invalid:?}: {error}");
         }
-        let many = vec![from_config(&[], "docs", ignore); MAX_PATH_RULES_PER_TASK + 1];
+        let many = vec![from_config(ALL, "docs", ignore); MAX_PATH_RULES_PER_TASK + 1];
         assert!(validate_path_rules(&many).is_err());
     }
 

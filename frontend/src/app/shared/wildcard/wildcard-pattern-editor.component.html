@@ -6,14 +6,14 @@
 
 <div class="wildcard-pattern-editor">
   @for (row of rows(); track row.id; let index = $index) {
-    <div class="wildcard-pattern-editor__row" [class.wildcard-pattern-editor__row--skipped]="skips(row)"
+    <div class="wildcard-pattern-editor__row" [class.wildcard-pattern-editor__row--skipped]="row.excluded"
          [class.wildcard-pattern-editor__row--invalid]="invalid(row)">
       <button type="button" class="wildcard-pattern-editor__mode" [disabled]="isDisabled()"
-              [attr.aria-pressed]="row.excluded" [attr.aria-label]="(skips(row) ? 'Skips' : 'Builds') + ' pattern ' + (index + 1)"
+              [attr.aria-pressed]="row.excluded" [attr.aria-label]="patternRowButtonLabel(row) + ' pattern ' + (index + 1)"
               (click)="toggleExcluded(index)">
-        <gr-icon [name]="skips(row) ? 'remove' : 'add'" size="sm" />{{ skips(row) ? 'Skip' : 'Build' }}
+        <gr-icon [name]="row.excluded ? 'remove' : 'add'" size="sm" />{{ patternRowButtonLabel(row) }}
       </button>
-      <input #pathInput grInput class="wildcard-pattern-editor__path" spellcheck="false" autocomplete="off" [placeholder]="selectsSkip() ? 'checks.x86_64-linux.*' : 'packages.x86_64-linux.*'"
+      <input #pathInput grInput class="wildcard-pattern-editor__path" spellcheck="false" autocomplete="off" [placeholder]="selectsAttributes() ? 'checks.x86_64-linux.*' : 'packages.x86_64-linux.*'"
              [attr.id]="index === inputIdRowIndex() ? inputId() || null : null" [attr.aria-label]="index === inputIdRowIndex() && inputId() ? null : 'Pattern ' + (index + 1)"
              [attr.aria-invalid]="invalid(row)" [value]="row.path" [disabled]="isDisabled()"
              (input)="onPathInput(index, $event)" (blur)="onTouched()" (keyup.enter)="patternInputEnter.emit()" />

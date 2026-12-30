@@ -1140,7 +1140,7 @@ mod tests {
             seeded = seeded
                 .evaluation_status(EvaluationStatus::Completed)
                 .task_option(|task| {
-                    task.may_skip_attributes = vec!["checks.*.*".into()];
+                    task.auto_learn_wildcards = vec!["checks.*.*".into()];
                     task.repository = url.clone();
                 })
                 .repository(&url)
@@ -1203,7 +1203,7 @@ mod tests {
             [("docs".to_owned(), 1)]
         );
 
-        db.execute("UPDATE task SET may_skip_attributes = '{}'")
+        db.execute("UPDATE task SET auto_learn_wildcards = '{}'")
             .await;
         let disabled = plan_learned_results_update(
             &state.ci(),

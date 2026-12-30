@@ -42,9 +42,7 @@ struct TaskConfig {
     #[serde(default)]
     only_evaluate: bool,
     #[serde(default)]
-    may_skip_attributes: Vec<String>,
-    #[serde(default = "default_auto_learn_skip_rules")]
-    auto_learn_skip_rules: bool,
+    auto_learn_wildcards: Vec<String>,
     #[serde(default)]
     skip_path_rules: SkipPathRules,
 }
@@ -58,8 +56,7 @@ pub(crate) struct CheckedTaskDefinition {
     pub triggers: Option<Vec<TriggerConfig>>,
     pub concurrency: ConcurrencyPolicy,
     pub only_evaluate: bool,
-    pub may_skip_attributes: Vec<String>,
-    pub auto_learn_skip_rules: bool,
+    pub auto_learn_wildcards: Vec<String>,
     pub skip_path_rules: SkipPathRules,
 }
 
@@ -168,7 +165,7 @@ fn check_task_table(
         .parse::<Wildcard>()
         .map_err(|e| invalid(e.to_string()))?
         .to_string();
-    let may_skip_attributes = Wildcard::parse_optional_patterns(&table.may_skip_attributes)
+    let auto_learn_wildcards = Wildcard::parse_optional_patterns(&table.auto_learn_wildcards)
         .map_err(|e| invalid(e.to_string()))?;
     let skip_path_rules = validate_path_rules(&table.skip_path_rules.0).map_err(invalid)?;
     let triggers = table
@@ -195,14 +192,9 @@ fn check_task_table(
         triggers,
         concurrency: table.concurrency,
         only_evaluate: table.only_evaluate,
-        may_skip_attributes,
-        auto_learn_skip_rules: table.auto_learn_skip_rules,
+        auto_learn_wildcards,
         skip_path_rules,
     })
-}
-
-fn default_auto_learn_skip_rules() -> bool {
-    true
 }
 
 fn parse_trigger_config(project: &MProject, table: toml::Table) -> Result<TriggerConfig, String> {
@@ -250,7 +242,7 @@ mod tests {
     #[test]
     fn a_path_rule_outside_the_repository_is_an_error_of_its_task() {
         let error = error_text(
-            "[[tasks.main.skip_path_rules]]\npath = \"../docs\"\nrule = \"ignore_path_changes\"",
+            "[[tasks.main.skip_path_rules]]\nattributes = [\"checks.**\"]\npath = \"../docs\"\nrule = \"ignore_path_changes\"",
         );
         assert!(error.contains("[tasks.main]"), "{error}");
     }
@@ -264,8 +256,7 @@ mod tests {
             description = " Builds everything "
             wildcard = ["packages.x86_64-linux.*", "checks.x86_64-linux.*"]
             concurrency = "hard_abort"
-            may_skip_attributes = ["checks.x86_64-linux.vm-*"]
-            auto_learn_skip_rules = false
+            auto_learn_wildcards = ["checks.x86_64-linux.vm-*"]
             [[tasks.main.skip_path_rules]]
             attributes = ["checks.*.vm-web"]
             path = "docs/"
@@ -293,10 +284,8 @@ mod tests {
             "packages.x86_64-linux.*,checks.x86_64-linux.*"
         );
         assert_eq!(tasks[0].concurrency, ConcurrencyPolicy::HardAbort);
-        assert_eq!(tasks[0].may_skip_attributes, ["checks.x86_64-linux.vm-*"]);
-        assert!(tasks[1].may_skip_attributes.is_empty());
-        assert!(!tasks[0].auto_learn_skip_rules);
-        assert!(tasks[1].auto_learn_skip_rules);
+        assert_eq!(tasks[0].auto_learn_wildcards, ["checks.x86_64-linux.vm-*"]);
+        assert!(tasks[1].auto_learn_wildcards.is_empty());
         assert_eq!(
             tasks[0].skip_path_rules.0,
             [ConfiguredPathRule {

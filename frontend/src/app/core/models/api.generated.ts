@@ -246,7 +246,6 @@ export interface AttributeRulesResponse {
   latest_is_failure: boolean;
   gradient_last_counted_at?: string | null;
   skippable_target_failures: number;
-  paths: PathRule[];
 }
 
 export interface AuditLogEntry {
@@ -815,7 +814,7 @@ export interface CompletedGitHostOAuthConnection {
 export type ConcurrencyPolicy = "hard_abort" | "soft_abort" | "all" | "skip" | "auto";
 
 export interface ConfiguredPathRule {
-  attributes?: string[];
+  attributes: string[];
   path: string;
   rule: PathChangeRule;
 }
@@ -2138,8 +2137,7 @@ export interface MakeTaskRequest {
   exec_enabled?: boolean | null;
   restrict_evaluation_fetches?: boolean | null;
   extra_allowed_uri_prefixes?: string[] | null;
-  may_skip_attributes?: string[] | null;
-  auto_learn_skip_rules?: boolean | null;
+  auto_learn_wildcards?: string[] | null;
   triggers?: TriggerConfig[] | null;
   git_host_connection?: GitHostConnectionId | null;
   report_status?: boolean | null;
@@ -2574,8 +2572,7 @@ export interface PatchTaskRequest {
   only_evaluate?: boolean | null;
   restrict_evaluation_fetches?: boolean | null;
   extra_allowed_uri_prefixes?: string[] | null;
-  may_skip_attributes?: string[] | null;
-  auto_learn_skip_rules?: boolean | null;
+  auto_learn_wildcards?: string[] | null;
   skip_path_rules?: ConfiguredPathRule[] | null;
   kind?: TaskKind | null;
   channel_branch?: string | null;
@@ -3560,8 +3557,7 @@ export interface TaskResponse {
   only_evaluate: boolean;
   restrict_evaluation_fetches: boolean;
   extra_allowed_uri_prefixes: string[];
-  may_skip_attributes: string[];
-  auto_learn_skip_rules: boolean;
+  auto_learn_wildcards: string[];
   skip_path_rules: ConfiguredPathRule[];
   repository_fetch?: RepositoryFetchStatus | null;
   branches: (string | null)[];

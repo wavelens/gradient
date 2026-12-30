@@ -9,8 +9,10 @@ use chrono::{NaiveDateTime, TimeDelta};
 use gradient_entity::attribute_path_result::PathChangeRule;
 use gradient_entity::build_attempt::{AttemptFailureReason, AttemptOutcome};
 use gradient_entity::evaluation::EvaluationStatus;
-use gradient_types::path_tracking::{AttributePathResults, MAX_PATH_ROWS_PER_ATTRIBUTE};
-use gradient_types::wildcard::{OutputPathParts, SplitWildcard, Wildcard};
+use gradient_types::path_tracking::{
+    AttributePathResults, MAX_PATH_ROWS_PER_ATTRIBUTE, skipped_attribute_wildcards,
+};
+use gradient_types::wildcard::{OutputPathParts, SplitWildcard};
 use gradient_types::*;
 use sea_orm::sea_query::{Expr, LockType, OnConflict, Query};
 use sea_orm::{
@@ -41,7 +43,10 @@ pub async fn pull_requests_may_skip_attributes<C: ConnectionTrait>(
     db: &C,
     task: &MTask,
 ) -> Result<bool, DbErr> {
-    if task.only_evaluate || task.may_skip_attributes.is_empty() {
+    if task.only_evaluate
+        || skipped_attribute_wildcards(&task.auto_learn_wildcards, &task.skip_path_rules.0)
+            .is_empty()
+    {
         return Ok(false);
     }
     let overrides = crate::flake_input_overrides::of_task(db, task.id).await?;
@@ -60,7 +65,7 @@ impl AttributeSkipPatterns {
         let tasks = ETask::find()
             .filter(CTask::Project.eq(project))
             .filter(Expr::cust(
-                "cardinality(\"task\".\"may_skip_attributes\") > 0",
+                "(cardinality(\"task\".\"auto_learn_wildcards\") > 0 OR \"task\".\"skip_path_rules\" <> '[]')",
             ))
             .all(db)
             .await?;
@@ -71,7 +76,9 @@ impl AttributeSkipPatterns {
                     repository_key_with_flake_dir(&task.repository).as_deref()
                         == Some(repository_key)
                 })
-                .filter_map(|task| task.may_skip_attributes.join(",").parse::<Wildcard>().ok())
+                .flat_map(|task| {
+                    skipped_attribute_wildcards(&task.auto_learn_wildcards, &task.skip_path_rules.0)
+                })
                 .map(|patterns| patterns.split())
                 .collect(),
         ))
@@ -591,6 +598,7 @@ mod tests {
                 false,
                 false,
             ),
+            ("packages.ignored", None, false, true),
             ("packages.app", None, false, false),
             ("checks.vm", None, true, false),
         ] {
@@ -599,7 +607,14 @@ mod tests {
                 .evaluation(evaluation)
                 .evaluation_status(EvaluationStatus::Building)
                 .evaluation_option(|e| e.is_from_fork_pull_request = from_fork)
-                .task_option(|task| task.may_skip_attributes = vec!["checks.*".into()])
+                .task_option(|task| {
+                    task.auto_learn_wildcards = vec!["checks.*".into()];
+                    task.skip_path_rules = SkipPathRules(vec![ConfiguredPathRule {
+                        attributes: vec!["packages.ignored".into()],
+                        path: "docs".into(),
+                        rule: PathChangeRule::IgnorePathChanges,
+                    }]);
+                })
                 .derivation(DRV)
                 .entry_point(attribute)
                 .job();

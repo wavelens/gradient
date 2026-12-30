@@ -6,6 +6,10 @@
 
 @use '@gradient/ui/styles/variables' as *;
 
+.attribute-search {
+  margin-bottom: $spacing-md;
+}
+
 .attribute-card {
   min-width: 0;
   overflow: hidden;
@@ -28,7 +32,7 @@
   padding-right: $spacing-lg;
 }
 
-gr-load-more:not(:empty) {
+.path-load-more:not(:empty) {
   display: block;
   padding-bottom: $spacing-lg;
 }
@@ -79,7 +83,10 @@ gr-load-more:not(:empty) {
   font-size: $font-size-sm;
 }
 
-.path-name,
+.path-name {
+  min-width: 7rem;
+}
+
 .rule-cell {
   min-width: 10rem;
 }

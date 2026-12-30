@@ -23,6 +23,7 @@ import {
   TaskMetricsResponse,
   EntryPointMetricsResponse,
   MakeTaskRequest,
+  PathRule,
   PatchTaskRequest,
   TaskRepositoryResponse,
   TaskRepositoryConnectionAndCommitStatusPatchRequest,
@@ -70,6 +71,10 @@ export class TasksService {
 
   getAttributeRules(project: string, task: string): Observable<AttributeRulesResponse[]> {
     return this.api.get<AttributeRulesResponse[]>(apiPath`tasks/${project}/${task}/attribute-rules`);
+  }
+
+  getAttributeRule(project: string, task: string, id: string): Observable<PathRule[]> {
+    return this.api.get<PathRule[]>(apiPath`tasks/${project}/${task}/attribute-rules/${id}`);
   }
 
   setAttributeRule(project: string, task: string, data: SetAttributeRuleRequest): Observable<string> {

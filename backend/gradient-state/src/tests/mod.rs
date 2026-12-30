@@ -253,10 +253,10 @@ fn state_validation_accepts_an_empty_list_but_no_invalid_pattern_of_skippable_at
         (vec!["#".to_owned()], false),
     ] {
         let mut cfg = reporter_cfg("github", "{}");
-        cfg.tasks.get_mut("web").unwrap().may_skip_attributes = patterns;
+        cfg.tasks.get_mut("web").unwrap().auto_learn_wildcards = patterns;
         let is_rejected = errors_of(&cfg)
             .iter()
-            .any(|(field, _)| field == "tasks.web.may_skip_attributes");
+            .any(|(field, _)| field == "tasks.web.auto_learn_wildcards");
         assert_eq!(is_rejected, !is_valid);
     }
 }
@@ -266,7 +266,7 @@ fn state_validation_rejects_a_path_rule_outside_the_repository() {
     for (path, is_valid) in [("docs", true), ("../docs", false)] {
         let mut cfg = reporter_cfg("github", "{}");
         cfg.tasks.get_mut("web").unwrap().skip_path_rules = serde_json::from_value(
-            serde_json::json!([{ "path": path, "rule": "ignore_path_changes" }]),
+            serde_json::json!([{ "attributes": ["checks.*"], "path": path, "rule": "ignore_path_changes" }]),
         )
         .unwrap();
         let is_rejected = errors_of(&cfg)

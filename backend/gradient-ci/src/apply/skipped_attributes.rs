@@ -13,6 +13,7 @@ use gradient_db::attribute_build_learning::{
     load_target_learning, pull_requests_may_skip_attributes, repository_key_with_flake_dir,
 };
 use gradient_db::evaluations::newest_attribute_results::newest_attribute_results;
+use gradient_types::path_tracking::skipped_attribute_wildcards;
 use gradient_types::wildcard::Wildcard;
 use gradient_types::*;
 use sea_orm::{ConnectionTrait, DbErr};
@@ -52,12 +53,18 @@ pub async fn skipped_attributes_for_pull_request<C: ConnectionTrait>(
             return Ok(Vec::new());
         }
         let mut learned = load_learning_rows_with_paths(db, learnings).await?;
+        let auto_learned = task.auto_learn_wildcards.join(",").parse::<Wildcard>().ok();
         for AttributeLearningWithPaths { learning, paths } in &mut learned {
-            *paths = std::mem::take(paths)
-                .apply_config_rules_to_attribute(&learning.attribute, &task.skip_path_rules.0);
-            if !task.auto_learn_skip_rules {
-                *paths = paths.reset_learned_counts();
+            let learned_paths = std::mem::take(paths);
+            let uses_learned_paths = auto_learned
+                .as_ref()
+                .is_some_and(|wildcard| wildcard.matches(&learning.attribute));
+            *paths = if uses_learned_paths {
+                learned_paths
+            } else {
+                learned_paths.keep_always_build_rules()
             }
+            .apply_config_rules_to_attribute(&learning.attribute, &task.skip_path_rules.0);
         }
         let attributes = learned
             .iter()
@@ -129,18 +136,20 @@ async fn load_skippable_attribute_results<C: ConnectionTrait>(
     if !pull_requests_may_skip_attributes(db, task).await? {
         return Ok(Vec::new());
     }
-    let (Ok(may_skip), Ok(evaluated), Some(repository_key)) = (
-        task.may_skip_attributes.join(",").parse::<Wildcard>(),
+    let (Ok(evaluated), Some(repository_key)) = (
         task.wildcard.parse::<Wildcard>(),
         repository_key_with_flake_dir(&task.repository),
     ) else {
         return Ok(Vec::new());
     };
+    let may_skip = skipped_attribute_wildcards(&task.auto_learn_wildcards, &task.skip_path_rules.0);
     let branch = branch_key::branch(base_branch_name);
     let mut learnings =
         load_target_learning(db, task.project, &repository_key, Some(&branch)).await?;
     learnings.retain(|learning| {
-        may_skip.matches(&learning.attribute)
+        may_skip
+            .iter()
+            .any(|wildcard| wildcard.matches(&learning.attribute))
             && evaluated.matches(&learning.attribute)
             && last_target_build_passed_recently(learning, now())
     });

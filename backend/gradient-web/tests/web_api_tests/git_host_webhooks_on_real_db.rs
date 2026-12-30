@@ -2933,7 +2933,7 @@ async fn start_server_with_pr_task(
     )
     .await
     .unwrap();
-    s.db.execute("UPDATE task SET wildcard = '*.*.*', may_skip_attributes = '{checks.*.*}'")
+    s.db.execute("UPDATE task SET wildcard = '*.*.*', auto_learn_wildcards = '{checks.*.*}'")
         .await;
     let now = gradient_types::now();
     for (attribute, successes, counted_at) in [
@@ -3117,7 +3117,7 @@ async fn a_pull_request_skips_only_attributes_that_its_changed_files_often_left_
 }
 
 #[tokio::test]
-async fn a_task_that_does_not_learn_skip_rules_skips_only_through_ignore_rules() {
+async fn an_attribute_outside_the_auto_learn_wildcards_ignores_its_shared_rules() {
     let secret = "webhook-secret-plaintext";
     let served = tempfile::tempdir().unwrap();
     let head =
@@ -3131,7 +3131,7 @@ async fn a_task_that_does_not_learn_skip_rules_skips_only_through_ignore_rules()
     let url = format!("{daemon_url}/test-org/repo");
     let base = commit_id(&served.path().join("test-org/repo"), "main");
     let s = start_server_with_pr_task(secret, &url, base).await;
-    s.db.execute("UPDATE task SET auto_learn_skip_rules = false")
+    s.db.execute("UPDATE task SET auto_learn_wildcards = '{checks.*.enough-builds}'")
         .await;
     s.db.execute(&format!(
         "UPDATE attribute_path_result SET rule = {} WHERE attribute_build_learning IN \
@@ -3145,13 +3145,13 @@ async fn a_task_that_does_not_learn_skip_rules_skips_only_through_ignore_rules()
     let evaluation = s.db.rows::<evaluation::Entity>().await.remove(0);
     assert_eq!(
         evaluation.skipped_attributes,
-        ["checks.x86_64-linux.too-few-builds"]
+        ["checks.x86_64-linux.enough-builds"]
     );
     s.db.finish().await;
 }
 
 #[tokio::test]
-async fn a_rule_from_the_config_file_lets_a_pull_request_skip_without_learned_results() {
+async fn an_ignore_rule_for_a_wildcard_lets_a_pull_request_skip_without_auto_learning() {
     let secret = "webhook-secret-plaintext";
     let served = tempfile::tempdir().unwrap();
     let head =
@@ -3166,7 +3166,7 @@ async fn a_rule_from_the_config_file_lets_a_pull_request_skip_without_learned_re
     let base = commit_id(&served.path().join("test-org/repo"), "main");
     let s = start_server_with_pr_task(secret, &url, base).await;
     s.db.execute(
-        r#"UPDATE task SET managed = true, auto_learn_skip_rules = false, skip_path_rules =
+        r#"UPDATE task SET auto_learn_wildcards = '{}', skip_path_rules =
            '[{"attributes": ["checks.*.too-few-builds"], "path": "docs", "rule": "ignore_path_changes"}]'"#,
     )
     .await;
@@ -3178,6 +3178,19 @@ async fn a_rule_from_the_config_file_lets_a_pull_request_skip_without_learned_re
         evaluation.skipped_attributes,
         ["checks.x86_64-linux.too-few-builds"]
     );
+
+    s.db.execute(&format!(
+        "INSERT INTO attribute_path_result (attribute_build_learning, path, rule) \
+         SELECT id, 'docs/guide.md', {} FROM attribute_build_learning \
+         WHERE attribute LIKE '%.too-few-builds'",
+        gradient_types::PathChangeRule::AlwaysBuildAttributeOnPathChange as i16
+    ))
+    .await;
+    s.db.execute("UPDATE task SET last_evaluation = NULL").await;
+    s.db.execute("DELETE FROM evaluation").await;
+    post_signed_pull_request_webhook(&s, secret, &url, "external/repo", &head, "opened").await;
+    let evaluation = s.db.rows::<evaluation::Entity>().await.remove(0);
+    assert!(evaluation.skipped_attributes.is_empty());
     s.db.finish().await;
 }
 

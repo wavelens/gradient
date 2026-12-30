@@ -35,7 +35,9 @@ function pathRule(path: string, extra: Partial<PathRule> = {}): PathRule {
   };
 }
 
-function learnedAttribute(paths: PathRule[], extra: Partial<AttributeRulesResponse> = {}): AttributeRulesResponse {
+type LearnedAttribute = AttributeRulesResponse & { paths: PathRule[] };
+
+function learnedAttribute(paths: PathRule[], extra: Partial<AttributeRulesResponse> = {}): LearnedAttribute {
   return {
     id: 'a1',
     attribute: 'checks.x86_64-linux.vm',
@@ -48,16 +50,18 @@ function learnedAttribute(paths: PathRule[], extra: Partial<AttributeRulesRespon
 }
 
 function setup(
-  attributes: AttributeRulesResponse[],
+  attributes: LearnedAttribute[],
   access: AccessState = editor,
   task: Partial<TaskDetailsResponse & TaskResponse> = {},
   service: Partial<TasksService> = {},
   confirm: unknown = vi.fn(),
 ) {
-  const getAttributeRules = vi.fn(() => of(structuredClone(attributes)));
+  const getAttributeRules = vi.fn(() => of(attributes.map(({ paths: _, ...attribute }) => attribute)));
+  const getAttributeRule = vi.fn((_project: string, _task: string, id: string) =>
+    of(structuredClone(attributes.find((attribute) => attribute.id === id)!.paths)));
   const setAttributeRule = vi.fn(() => of('ok'));
   const updateTask = vi.fn(() => of('ok'));
-  const taskInfo = { display_name: 'Demo Task', may_skip_attributes: ['checks.x86_64-linux.*', '!checks.x86_64-linux.docs'], auto_learn_skip_rules: true, skip_path_rules: [], source_repository: null, ...task };
+  const taskInfo = { display_name: 'Demo Task', auto_learn_wildcards: ['checks.x86_64-linux.*', '!checks.x86_64-linux.docs'], skip_path_rules: [], source_repository: null, ...task };
   const notify = { success: vi.fn(), failure: vi.fn() };
   TestBed.configureTestingModule({
     imports: [TaskAttributeRulesComponent],
@@ -78,13 +82,13 @@ function setup(
       { provide: ProjectsService, useValue: { getProject: () => of({ display_name: 'Acme' }) } },
       {
         provide: TasksService,
-        useValue: { getTaskInfo: () => of(taskInfo), getAttributeRules, setAttributeRule, updateTask, ...service },
+        useValue: { getTaskInfo: () => of(taskInfo), getAttributeRules, getAttributeRule, setAttributeRule, updateTask, ...service },
       },
     ],
   });
   const fixture = TestBed.createComponent(TaskAttributeRulesComponent);
   fixture.detectChanges();
-  return { fixture, getAttributeRules, setAttributeRule, updateTask, notify };
+  return { fixture, getAttributeRules, getAttributeRule, setAttributeRule, updateTask, notify };
 }
 
 const element = (fixture: ComponentFixture<TaskAttributeRulesComponent>) => fixture.nativeElement as HTMLElement;
@@ -113,7 +117,7 @@ describe('TaskAttributeRulesComponent', () => {
   const patternInputs = (fixture: ComponentFixture<TaskAttributeRulesComponent>) =>
     Array.from(element(fixture).querySelectorAll<HTMLInputElement>('app-wildcard-pattern-editor input'));
 
-  it('saves the attributes pull requests may skip and reloads the learned results', async () => {
+  it('saves the auto-learn wildcards and reloads the learned results', async () => {
     const { fixture, updateTask, getAttributeRules } = setup([]);
     await settle(fixture);
     expect(patternInputs(fixture).map((input) => input.value)).toEqual(['checks.x86_64-linux.*', 'checks.x86_64-linux.docs']);
@@ -121,27 +125,14 @@ describe('TaskAttributeRulesComponent', () => {
     patternInputs(fixture)[0].value = 'hydraJobs.vm';
     patternInputs(fixture)[0].dispatchEvent(new Event('input'));
     fixture.detectChanges();
-    fixture.componentInstance.saveMaySkipAttributes();
-    expect(updateTask).toHaveBeenCalledWith('acme', 'demo', { may_skip_attributes: ['hydraJobs.vm', '!checks.x86_64-linux.docs'], auto_learn_skip_rules: true });
-    expect(getAttributeRules).toHaveBeenCalledTimes(2);
-  });
-
-  it('stops learning skip rules with a checkbox that is on by default', async () => {
-    const { fixture, updateTask, getAttributeRules } = setup([]);
-    await settle(fixture);
-    const checkbox = element(fixture).querySelector<HTMLInputElement>('#task-auto-learn-skip-rules')!;
-    expect(checkbox.checked).toBe(true);
-
-    checkbox.click();
-    fixture.detectChanges();
-    fixture.componentInstance.saveMaySkipAttributes();
-    expect(updateTask).toHaveBeenCalledWith('acme', 'demo', expect.objectContaining({ auto_learn_skip_rules: false }));
+    fixture.componentInstance.saveAutoLearnWildcards();
+    expect(updateTask).toHaveBeenCalledWith('acme', 'demo', { auto_learn_wildcards: ['hydraJobs.vm', '!checks.x86_64-linux.docs'] });
     expect(getAttributeRules).toHaveBeenCalledTimes(2);
   });
 
   it('loads the patterns and the learned results again after a failure', () => {
     let attempts = 0;
-    const patterns = { may_skip_attributes: ['checks.*'], skip_path_rules: [] as ConfiguredPathRule[] } as TaskResponse;
+    const patterns = { auto_learn_wildcards: ['checks.*'], skip_path_rules: [] as ConfiguredPathRule[] } as TaskResponse;
     const { fixture } = setup([learnedAttribute([])], editor, {}, {
       getTaskInfo: () => (attempts++ ? of(patterns) : throwError(() => new Error('offline'))),
     });
@@ -160,7 +151,7 @@ describe('TaskAttributeRulesComponent', () => {
     const { fixture } = setup([], editor, {}, { updateTask: () => saved });
     const component = fixture.componentInstance;
     component.skipForm.patterns = 'hydraJobs.vm';
-    component.saveMaySkipAttributes();
+    component.saveAutoLearnWildcards();
     fixture.changeDetectorRef.markForCheck();
     await settle(fixture);
     expect(patternInputs(fixture).every((input) => input.disabled)).toBe(true);
@@ -175,24 +166,24 @@ describe('TaskAttributeRulesComponent', () => {
 
   it('sends no save without a change', () => {
     const { fixture, updateTask } = setup([]);
-    fixture.componentInstance.saveMaySkipAttributes();
+    fixture.componentInstance.saveAutoLearnWildcards();
     expect(updateTask).not.toHaveBeenCalled();
   });
 
   it('names the first step while no pattern is saved', () => {
-    expect(element(setup([], editor, {}, { getTaskInfo: () => of({ may_skip_attributes: [] as string[], skip_path_rules: [] as ConfiguredPathRule[] } as TaskResponse) }).fixture).textContent).toContain('Save a pattern above first.');
+    expect(element(setup([], editor, {}, { getTaskInfo: () => of({ auto_learn_wildcards: [] as string[], skip_path_rules: [] as ConfiguredPathRule[] } as TaskResponse) }).fixture).textContent).toContain('Save Auto-Learn Wildcards above or add a new wildcard.');
     TestBed.resetTestingModule();
-    expect(element(setup([]).fixture).textContent).not.toContain('Save a pattern above first.');
+    expect(element(setup([]).fixture).textContent).not.toContain('Save Auto-Learn Wildcards above or add a new wildcard.');
   });
 
   it('saves an empty list but no broken pattern', () => {
     const { fixture, updateTask } = setup([]);
     fixture.componentInstance.skipForm.patterns = 'checks.#';
-    fixture.componentInstance.saveMaySkipAttributes();
+    fixture.componentInstance.saveAutoLearnWildcards();
     expect(updateTask).not.toHaveBeenCalled();
     fixture.componentInstance.skipForm.patterns = '';
-    fixture.componentInstance.saveMaySkipAttributes();
-    expect(updateTask).toHaveBeenCalledWith('acme', 'demo', { may_skip_attributes: [], auto_learn_skip_rules: true });
+    fixture.componentInstance.saveAutoLearnWildcards();
+    expect(updateTask).toHaveBeenCalledWith('acme', 'demo', { auto_learn_wildcards: [] });
   });
 
   it('locks the patterns of a task from gradient.toml or the server configuration', async () => {
@@ -203,11 +194,11 @@ describe('TaskAttributeRulesComponent', () => {
       const { fixture, updateTask } = setup([learnedAttribute([])], access, task);
       await settle(fixture);
       expect(patternInputs(fixture).every((input) => input.disabled)).toBe(true);
-      expect(element(fixture).querySelector<HTMLInputElement>('#task-auto-learn-skip-rules')!.disabled).toBe(true);
       expect(element(fixture).querySelector(`gr-form-field ${reason}`)).not.toBeNull();
       expect(element(fixture).textContent).not.toContain('Save Changes');
       expect(element(fixture).textContent).toContain('New Path Rule');
-      fixture.componentInstance.saveMaySkipAttributes();
+      expect(element(fixture).textContent).not.toContain('New Wildcard');
+      fixture.componentInstance.saveAutoLearnWildcards();
       expect(updateTask).not.toHaveBeenCalled();
       TestBed.resetTestingModule();
     }
@@ -260,18 +251,41 @@ describe('TaskAttributeRulesComponent', () => {
     expect(rows.map((row) => row.includes('Can skip'))).toEqual([false, true, false, false]);
   });
 
-  it('saves a changed rule and loads the list again', () => {
-    const { fixture, getAttributeRules, setAttributeRule } = setup([learnedAttribute([pathRule('docs')])]);
-    const component = fixture.componentInstance;
+  it('loads the paths of an attribute only once it is opened', () => {
+    const { fixture, getAttributeRule } = setup([learnedAttribute([pathRule('docs')]), learnedAttribute([], { id: 'a2' })]);
+    expect(getAttributeRule).not.toHaveBeenCalled();
 
-    component.savePathRule(component.attributes()[0], 'docs', 'ignore_path_changes');
+    openPaths(fixture);
+
+    expect(getAttributeRule.mock.calls).toEqual([['acme', 'demo', 'a1']]);
+  });
+
+  it('offers another try after the paths of an attribute failed to load', () => {
+    let attempts = 0;
+    const { fixture } = setup([learnedAttribute([])], editor, {}, {
+      getAttributeRule: () => (attempts++ ? of([pathRule('docs')]) : throwError(() => new Error('offline'))),
+    });
+    expect(openPaths(fixture)).toEqual([]);
+
+    Array.from(element(fixture).querySelectorAll('button')).find((button) => button.textContent?.includes('Try Again'))!.click();
+    fixture.detectChanges();
+
+    expect(element(fixture).querySelector('tbody tr')?.textContent).toContain('docs');
+  });
+
+  it('saves a changed rule and loads the paths again', () => {
+    const { fixture, getAttributeRule, setAttributeRule } = setup([learnedAttribute([pathRule('docs')])]);
+    const component = fixture.componentInstance;
+    openPaths(fixture);
+
+    component.changePathRule(component.attributes()[0], component.rulesOrErrorByAttributeId().get('a1')!.rules![0], 'ignore_path_changes');
 
     expect(setAttributeRule).toHaveBeenCalledWith('acme', 'demo', {
       attribute_build_learning: 'a1',
       path: 'docs',
       rule: 'ignore_path_changes',
     });
-    expect(getAttributeRules).toHaveBeenCalledTimes(2);
+    expect(getAttributeRule).toHaveBeenCalledTimes(2);
   });
 
   it('brings the saved rule back after a failed save', () => {
@@ -279,12 +293,54 @@ describe('TaskAttributeRulesComponent', () => {
       setAttributeRule: () => throwError(() => new Error('offline')),
     });
     const component = fixture.componentInstance;
-    component.attributes()[0].paths[0].rule = 'ignore_path_changes';
+    openPaths(fixture);
 
-    component.savePathRule(component.attributes()[0], 'docs', 'ignore_path_changes');
+    const path = () => component.rulesOrErrorByAttributeId().get('a1')!.rules![0];
+    component.changePathRule(component.attributes()[0], path(), 'ignore_path_changes');
 
     expect(notify.failure).toHaveBeenCalled();
-    expect(component.attributes()[0].paths[0].rule).toBe('decide_from_learned_results');
+    expect(path().rule).toBe('decide_from_learned_results');
+  });
+
+  const names = (fixture: ComponentFixture<TaskAttributeRulesComponent>) =>
+    Array.from(element(fixture).querySelectorAll('.attribute-name')).map((name) => name.textContent);
+  const twoHundredAttributes = () =>
+    Array.from({ length: 200 }, (_, index) =>
+      learnedAttribute([], { id: `a${index}`, attribute: `checks.x86_64-linux.vm-${index}`, latest_is_failure: index === 150 }),
+    );
+  const search = (fixture: ComponentFixture<TaskAttributeRulesComponent>, text: string) => {
+    const field = element(fixture).querySelector<HTMLInputElement>('input[type="search"]')!;
+    field.value = text;
+    field.dispatchEvent(new Event('input'));
+    fixture.detectChanges();
+  };
+
+  it('shows 200 attributes page by page with failing attributes first', () => {
+    const { fixture } = setup(twoHundredAttributes());
+    expect(names(fixture)).toHaveLength(25);
+    expect(names(fixture).slice(0, 2)).toEqual(['checks.x86_64-linux.vm-150', 'checks.x86_64-linux.vm-0']);
+    expect(element(fixture).textContent).toContain('Showing 25 of 200');
+
+    element(fixture).querySelector<HTMLButtonElement>('gr-load-more button')!.click();
+    fixture.detectChanges();
+    expect(names(fixture)).toHaveLength(50);
+  });
+
+  it('finds one of 200 attributes and a wildcard by a part of the name', () => {
+    const { fixture } = setup(twoHundredAttributes(), editor, { skip_path_rules: wildcardRules });
+    search(fixture, 'VM-19');
+    expect(names(fixture)).toHaveLength(11);
+    search(fixture, 'e2e');
+    expect(names(fixture)).toEqual(['checks.*.vm, checks.*.e2e']);
+    search(fixture, 'nothing');
+    expect(element(fixture).textContent).toContain('No matching attributes');
+    search(fixture, '');
+    expect(names(fixture)).toHaveLength(25);
+  });
+
+  it('shows no search for a list that fits on one page', () => {
+    const { fixture } = setup(twoHundredAttributes().slice(0, 25));
+    expect(element(fixture).querySelector('input[type="search"]')).toBeNull();
   });
 
   it('refuses a new rule for a path outside the repository', () => {
@@ -301,7 +357,7 @@ describe('TaskAttributeRulesComponent', () => {
     component.newRule.path = 'nixos/modules/';
     component.saveNewRule();
     expect(setAttributeRule).toHaveBeenCalledOnce();
-    expect(component.newRuleAttribute()).toBeNull();
+    expect(component.newPathRuleTarget()).toBeNull();
   });
 
   it('keeps the dialog open with the error of a failed new rule', () => {
@@ -313,7 +369,7 @@ describe('TaskAttributeRulesComponent', () => {
     component.saveNewRule();
 
     expect(component.dialogError()).not.toBeNull();
-    expect(component.newRuleAttribute()).not.toBeNull();
+    expect(component.newPathRuleTarget()).not.toBeNull();
   });
 
   it('gives a viewer no way to change a rule', () => {
@@ -331,45 +387,99 @@ describe('TaskAttributeRulesComponent', () => {
     openPaths(fixture);
     await settle(fixture);
 
-    const rows = Array.from(element(fixture).querySelectorAll('tbody tr'));
-    expect(rows.map((row) => row.querySelector<HTMLButtonElement>('gr-select button, gr-select select')!.disabled)).toEqual([false, true]);
-    expect(rows.map((row) => !!row.querySelector('gr-icon[name="lock"]'))).toEqual([false, true]);
+    const pathRows = Array.from(element(fixture).querySelectorAll('tbody tr'));
+    expect(pathRows.map((row) => row.querySelector<HTMLButtonElement>('gr-select button, gr-select select')!.disabled)).toEqual([false, true]);
+    expect(pathRows.map((row) => !!row.querySelector('gr-icon[name="lock"]'))).toEqual([false, true]);
   });
 
-  const taskPathRules: ConfiguredPathRule[] = [
-    { attributes: [], path: 'docs', rule: 'ignore_path_changes' },
+  const wildcardRules: ConfiguredPathRule[] = [
+    { attributes: ['checks.**'], path: 'docs', rule: 'ignore_path_changes' },
     { attributes: ['checks.*.vm', 'checks.*.e2e'], path: 'nixos/modules', rule: 'always_build_attribute_on_path_change' },
+    { attributes: ['checks.**'], path: 'web', rule: 'ignore_path_changes' },
   ];
-  const taskPathRuleRows = (fixture: ComponentFixture<TaskAttributeRulesComponent>) =>
-    Array.from(element(fixture).querySelectorAll('gr-settings-section tbody tr'));
-
-  it('changes and deletes the path rules of a task', async () => {
-    const confirm = vi.fn(({ action }: { action: () => Observable<unknown> }) => action());
-    const { fixture, updateTask } = setup([], editor, { skip_path_rules: taskPathRules }, {}, confirm);
+  const openWildcard = async (fixture: ComponentFixture<TaskAttributeRulesComponent>, index = 0) => {
+    element(fixture).querySelectorAll<HTMLButtonElement>('.attribute-toggle')[index].click();
+    fixture.detectChanges();
     await settle(fixture);
-    expect(taskPathRuleRows(fixture).map((row) => Array.from(row.querySelectorAll('.path-name')).map((cell) => cell.textContent))).toEqual([
-      ['docs', 'All'],
-      ['nixos/modules', 'checks.*.vm, checks.*.e2e'],
-    ]);
+  };
+  const rows = (fixture: ComponentFixture<TaskAttributeRulesComponent>) => Array.from(element(fixture).querySelectorAll('tbody tr'));
+
+  it('lists each wildcard once with its own paths above the learned attributes', async () => {
+    const { fixture } = setup([learnedAttribute([])], editor, { skip_path_rules: wildcardRules });
+    expect(names(fixture)).toEqual(['checks.**', 'checks.*.vm, checks.*.e2e', 'checks.x86_64-linux.vm']);
+    expect(element(fixture).textContent).toContain('2 path rules');
+
+    await openWildcard(fixture);
+    expect(rows(fixture).map((row) => row.querySelector('.path-name')!.textContent?.trim())).toEqual(['docs', 'web']);
+  });
+
+  it('changes and deletes the rules of a wildcard', async () => {
+    const confirm = vi.fn(({ action }: { action: () => Observable<unknown> }) => action());
+    const { fixture, updateTask } = setup([], editor, { skip_path_rules: wildcardRules }, {}, confirm);
+    await openWildcard(fixture);
 
     fixture.componentInstance.savePathRules(fixture.componentInstance.pathRules()[0], 'decide_from_learned_results');
-    const changed = { ...taskPathRules[0], rule: 'decide_from_learned_results' };
-    expect(updateTask).toHaveBeenLastCalledWith('acme', 'demo', { skip_path_rules: [changed, taskPathRules[1]] });
+    const changed = { ...wildcardRules[0], rule: 'decide_from_learned_results' };
+    expect(updateTask).toHaveBeenLastCalledWith('acme', 'demo', { skip_path_rules: [changed, wildcardRules[1], wildcardRules[2]] });
     fixture.detectChanges();
 
-    taskPathRuleRows(fixture)[1].querySelector<HTMLButtonElement>('button[icon="delete"]')!.click();
-    expect(updateTask).toHaveBeenLastCalledWith('acme', 'demo', { skip_path_rules: [changed] });
-    fixture.detectChanges();
-    expect(taskPathRuleRows(fixture)).toHaveLength(1);
+    for (const left of [[wildcardRules[1], wildcardRules[2]], [wildcardRules[1]]]) {
+      rows(fixture)[0].querySelector<HTMLButtonElement>('button[icon="delete"]')!.click();
+      expect(updateTask).toHaveBeenLastCalledWith('acme', 'demo', { skip_path_rules: left });
+      fixture.detectChanges();
+    }
+    expect(names(fixture)).toEqual(['checks.*.vm, checks.*.e2e']);
   });
 
-  it('shows the path rules of a task from a file read-only', async () => {
-    const { fixture } = setup([], { ...editor, managed: true }, { skip_path_rules: taskPathRules });
-    await settle(fixture);
+  it('adds a wildcard with its first path rule', () => {
+    const { fixture, updateTask } = setup([], editor, { skip_path_rules: wildcardRules.slice(0, 1) });
+    const component = fixture.componentInstance;
+    Array.from(element(fixture).querySelectorAll('button')).find((button) => button.textContent?.includes('New Wildcard'))!.click();
+    expect(component.newRule.rule).toBe('ignore_path_changes');
+    component.newRule.path = 'docs/';
 
-    const [row] = taskPathRuleRows(fixture);
+    for (const wildcard of ['', 'checks.#', '!checks.vm']) {
+      component.newRule.attributes = wildcard;
+      component.saveNewRule();
+    }
+    expect(updateTask).not.toHaveBeenCalled();
+
+    component.newRule.attributes = 'packages.*,!packages.app';
+    component.saveNewRule();
+    expect(updateTask).toHaveBeenCalledWith('acme', 'demo', {
+      skip_path_rules: [wildcardRules[0], { attributes: ['packages.*', '!packages.app'], path: 'docs', rule: 'ignore_path_changes' }],
+    });
+    expect(component.newPathRuleTarget()).toBeNull();
+    fixture.detectChanges();
+    expect(names(fixture)).toEqual(['checks.**', 'packages.*, !packages.app']);
+  });
+
+  it('adds a path to a wildcard behind its other paths and replaces the rule of a known path', () => {
+    const { fixture, updateTask } = setup([], editor, { skip_path_rules: wildcardRules.slice(0, 2) });
+    const component = fixture.componentInstance;
+    const add = (path: string, rule: ConfiguredPathRule['rule']) => {
+      component.openNewRuleDialog(component.matchingPathRulesByWildcard()[0]);
+      component.newRule.path = path;
+      component.newRule.rule = rule;
+      component.saveNewRule();
+    };
+
+    add('web', 'ignore_path_changes');
+    expect(updateTask).toHaveBeenLastCalledWith('acme', 'demo', { skip_path_rules: [wildcardRules[0], wildcardRules[2], wildcardRules[1]] });
+    add('docs', 'always_build_attribute_on_path_change');
+    expect(updateTask).toHaveBeenLastCalledWith('acme', 'demo', {
+      skip_path_rules: [{ ...wildcardRules[0], rule: 'always_build_attribute_on_path_change' }, wildcardRules[2], wildcardRules[1]],
+    });
+  });
+
+  it('shows the rules of a wildcard from a file read-only', async () => {
+    const { fixture } = setup([], { ...editor, managed: true }, { skip_path_rules: wildcardRules });
+    await openWildcard(fixture);
+
+    const [row] = rows(fixture);
     expect(row.querySelector<HTMLButtonElement>('gr-select button, gr-select select')!.disabled).toBe(true);
     expect(row.querySelector('button[icon="delete"]')).toBeNull();
+    expect(element(fixture).textContent).not.toContain('New Path Rule');
   });
 
   it('allows rule changes on a task from a configuration file', () => {
