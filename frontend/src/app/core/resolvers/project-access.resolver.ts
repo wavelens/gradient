@@ -12,6 +12,7 @@ import { BreadcrumbsService } from '@core/services/breadcrumbs.service';
 import { ProjectsService } from '@core/services/projects.service';
 import { ProjectResponse } from '@core/models';
 import { denyOnRefusal } from '@core/routing/access-denied';
+import { getSettingsButtonTarget } from '@shared/access/settings-access';
 import { links } from '@shared/routing';
 
 export interface ProjectAccessData {
@@ -23,7 +24,10 @@ export const projectAccessResolver: ResolveFn<ProjectAccessData> = (route, state
   const crumbs = inject(BreadcrumbsService);
   const name = route.paramMap.get('project') ?? '';
   return projects.getProject(name).pipe(
-    tap((project) => crumbs.rememberProject(name, project.display_name)),
+    tap((project) => {
+      crumbs.rememberProject(name, project.display_name);
+      crumbs.rememberProjectSettingsPage(name, getSettingsButtonTarget(project));
+    }),
     map((project) => ({ project })),
     denyOnRefusal({ kind: 'project', name, back: String(links.projects()) }, state.url),
   );

@@ -8,6 +8,7 @@ export type FieldCheck = (value: unknown) => string | null;
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const BASE64 = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+const EMAIL_ADDRESS = /^(?:mailto:)?[\p{Alphabetic}\p{N}._+'-]+@[A-Za-z0-9._+~-]+\.[A-Za-z0-9._+~-]+$/u;
 const LOCAL_REPOSITORY = /^(?:file:|\/|\.{1,2}\/|~)/i;
 const REMOTE_FLAKE_URL_PREFIXES = [
   'github:', 'gitlab:', 'sourcehut:', 'git+ssh://', 'git+https://', 'git+http://', 'git://', 'https://', 'http://', 'flake:',
@@ -52,6 +53,10 @@ export const fieldChecks = {
       : `Start the flake URL with one of ${REMOTE_FLAKE_URL_PREFIXES.join(', ')}. Don't include spaces.`;
   }) as FieldCheck,
 };
+
+export function isEmailOrWebAddress(address: string): boolean {
+  return EMAIL_ADDRESS.test(address) || /^https?:\/\//i.test(address) && URL.canParse(address);
+}
 
 export function firstFieldError(value: unknown, ...checks: FieldCheck[]): string | null {
   for (const check of checks) {

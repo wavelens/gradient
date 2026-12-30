@@ -7,7 +7,7 @@
 import { ActivatedRouteSnapshot, DefaultUrlSerializer, PRIMARY_OUTLET, Params, UrlSegment, UrlSegmentGroup, UrlTree } from '@angular/router';
 import type { GitHostConnectionOwner, TriggerType } from '@core/models';
 
-export type ProjectPage = 'settings' | 'members' | 'connect' | 'repositories' | 'workers' | 'git-host-connections' | 'secrets' | 'keys' | 'nix-channels' | 'webhooks' | 'notices' | 'caches';
+export type ProjectPage = 'settings' | 'members' | 'connect' | 'repositories' | 'workers' | 'git-host-connections' | 'secrets' | 'keys' | 'nix-channels' | 'sbom' | 'webhooks' | 'notices' | 'caches';
 export type TaskPage = 'settings' | 'repository' | 'triggers' | 'actions' | 'flake-inputs' | 'attribute-rules' | 'metrics';
 export type CachePage = 'settings' | 'members' | 'upstream-caches' | 'api-keys' | 'nars' | 'subscriptions' | 'webhooks' | 'notices';
 export type TeamPage = 'settings' | 'members' | 'webhooks' | 'git-host-connections';
@@ -92,8 +92,19 @@ export const links = {
   task: (project: string, task: string, evaluation?: string | null) =>
     url(['project', project, 'task', task], { eval: evaluation }),
   taskPage: (project: string, task: string, page: TaskPage) => url(['project', project, 'task', task, page]),
-  taskTriggerCreate: (project: string, task: string, type: TriggerType) =>
-    url(['project', project, 'task', task, 'triggers'], { new_trigger: type }),
+  taskTriggerCreate: (project: string, task: string, type: TriggerType, filled: { branches?: readonly string[]; tags?: readonly string[] } = {}) =>
+    url(['project', project, 'task', task, 'triggers'], {
+      new_trigger: type,
+      branches: filled.branches?.join(', '),
+      tags: filled.tags?.join(', '),
+    }),
+  projectReleases: (project: string) => url(['project', project, 'releases']),
+  releases: (project: string, task: string) => url(['project', project, 'task', task, 'releases']),
+  release: (project: string, task: string, product: string, release: string) =>
+    url(['project', project, 'task', task, 'releases', product, release]),
+  productSettings: (project: string, task: string, product: string) =>
+    url(['project', project, 'task', task, 'releases', product, 'settings']),
+  publicProductSboms: (product: string) => url(['sbom', product]),
   entryPointMetrics: (project: string, task: string, entryPoint: string) =>
     url(['project', project, 'task', task, 'entry-point-metrics'], { eval: entryPoint }),
   execJob: (project: string, task: string, job: string, options: { node?: number; terminal?: boolean } = {}) =>

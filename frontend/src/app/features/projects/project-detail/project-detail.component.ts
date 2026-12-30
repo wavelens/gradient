@@ -28,6 +28,7 @@ import { AddRepositoryComponent } from '@shared/forms';
 import {
   NonMemberBannerComponent,
   canOpenProjectSettings,
+  getSettingsButtonTarget,
   exposesOutputsPublicly,
   isViewerProjectMember,
 } from '@shared/access';
@@ -79,6 +80,7 @@ export class ProjectDetailComponent implements OnInit {
 
   project = signal<ProjectResponse>((this.route.snapshot.data['projectAccess'] as ProjectAccessData).project);
   canCreateTask = computed(() => !this.project().managed && this.project().permissions.includes('createTask'));
+  protected readonly getSettingsButtonTarget = getSettingsButtonTarget;
   canShowSettingsButton = computed(() => canOpenProjectSettings(this.project()));
   tasks = pagedList<TaskResponse>('tasks', (page) => this.tasksService.getTasks(this.projectName, page, 50));
   starred = signal(false);

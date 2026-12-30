@@ -4,7 +4,15 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-import { fieldChecks, firstFieldError } from './validators';
+import { fieldChecks, firstFieldError, isEmailOrWebAddress } from './validators';
+
+describe('isEmailOrWebAddress', () => {
+  it.each(['info@acme.example', "o'neil+sbom@acme-mail.example", 'jürgen@acme.example', 'mailto:info@acme.example', 'https://acme.example/help', 'http://acme.example'])(
+    'accepts %s', (address) => expect(isEmailOrWebAddress(address)).toBe(true));
+
+  it.each(['a!b@c.de', 'a@b@c.de', 'info@acme', 'info@acme.example/help', 'info@müller.example', '@acme.example', 'acme.example', 'ftp://acme.example', 'info at acme'])(
+    'refuses %s like the server', (address) => expect(isEmailOrWebAddress(address)).toBe(false));
+});
 
 describe('fieldChecks', () => {
   it('leaves empty values to the required decision', () => {

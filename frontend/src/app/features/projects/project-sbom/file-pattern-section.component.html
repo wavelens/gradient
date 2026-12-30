@@ -1,0 +1,40 @@
+<!--
+  SPDX-FileCopyrightText: 2026 Wavelens GmbH <info@wavelens.io>
+
+  SPDX-License-Identifier: AGPL-3.0-only
+-->
+
+<gr-bordered-row-list title="Executables and archives" emptyText="File names that count as executables or archives, for example *.rom.">
+  @if (canEdit()) {
+    <button slot="actions" grButton label="Add pattern" icon="add" severity="secondary" size="small" (click)="open(null)"></button>
+  }
+  @for (pattern of filePatterns(); track pattern.file_pattern) {
+    <app-project-sbom-row
+      [name]="pattern.file_pattern" isNameMonospace [description]="describeFileKind(pattern)" [managed]="pattern.managed" [canEdit]="canEdit()"
+      (editOrViewRequested)="open(pattern)" (deletePressed)="delete(pattern)"
+    />
+  }
+</gr-bordered-row-list>
+
+<gr-dialog
+  #dialog
+  width="420px"
+  [header]="editedPattern() ? 'Edit pattern' : 'Add pattern'"
+  [(visible)]="dialogOpen"
+  [error]="error()"
+  [busy]="saving()"
+  [confirmDiscard]="changes.changed()"
+>
+  <div class="gr-form-group">
+    <gr-form-field label="For files named" for="file-pattern" [invalid]="!!patternError()" [error]="patternError() ?? ''">
+      <input grInput id="file-pattern" autocomplete="off" placeholder="*.rom" [disabled]="!!editedPattern()" [(ngModel)]="pattern" (keyup.enter)="save()" />
+    </gr-form-field>
+    <gr-form-field label="Count as" for="file-kind">
+      <gr-select inputId="file-kind" [options]="fileKindLabels" [(ngModel)]="kind" />
+    </gr-form-field>
+  </div>
+  <div grDialogFooter>
+    <button grButton label="Cancel" severity="secondary" [disabled]="saving()" (click)="dialog.close()"></button>
+    <button grButton icon="check" [label]="editedPattern() ? 'Save' : 'Add'" [loading]="saving()" [disabledReason]="saveError()" (click)="save()"></button>
+  </div>
+</gr-dialog>

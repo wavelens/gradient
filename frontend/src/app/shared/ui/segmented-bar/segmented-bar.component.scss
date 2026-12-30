@@ -12,6 +12,7 @@
 
 .segbar {
   display: flex;
+  gap: var(--segbar-gap, 0);
   height: var(--segbar-h, 9px);
   width: 100%;
   border-radius: $border-radius-sm;

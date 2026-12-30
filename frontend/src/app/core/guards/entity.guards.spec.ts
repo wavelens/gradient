@@ -47,7 +47,7 @@ const refused = (status: number) => throwError(() => new ApiError('refused', sta
 
 function configure(services: Record<string, unknown>, user: { superuser: boolean } | null = { superuser: false }) {
   const fakes = {
-    projects: { getProject: () => of({}) },
+    projects: { getProject: () => of({ permissions: [] }) },
     tasks: { getTask: () => of({ id: 't1' }) },
     caches: { getCache: () => of({}) },
     teams: { get: () => of({}) },
@@ -112,7 +112,7 @@ describe('not-found or no-access page', () => {
 
   it('lets a visible project through', async () => {
     configure({});
-    expect(await outcome(projectAccessResolver as unknown as CanActivateFn, { project: 'acme' })).toEqual({ project: {} });
+    expect(await outcome(projectAccessResolver as unknown as CanActivateFn, { project: 'acme' })).toEqual({ project: { permissions: [] } });
   });
 
   it('replaces a task without access and links back to its project when the project is readable', async () => {

@@ -11,6 +11,7 @@ import { ConfirmService } from '@shared/confirm';
 export interface UnsavedChanges {
   mark(): void;
   changed(): boolean;
+  hasUnsavedInput(): boolean;
   canLeave(): boolean | Observable<boolean>;
 }
 
@@ -24,20 +25,21 @@ export class SettingsFormGuard {
   }
 
   confirmUnsavedChanges(): Observable<boolean> {
-    const answer = [...this.forms].find((form) => form.changed())?.canLeave() ?? true;
+    const answer = [...this.forms].find((form) => form.hasUnsavedInput())?.canLeave() ?? true;
     return typeof answer === 'boolean' ? of(answer) : answer;
   }
 }
 
 /// Use this helper to track the settings form against the last saved state. Call `mark()` after load and after each save. Create the helper in an injection context. The helper can warn before the browser tab closes and before in-app navigation through `canLeave()`.
-export function unsavedChanges(read: () => unknown, page: string): UnsavedChanges {
+export function unsavedChanges(read: () => unknown, page: string, hasUnsavedDialogInput: () => boolean = () => false): UnsavedChanges {
   const confirm = inject(ConfirmService);
   let saved: string | null = null;
   const snapshot = () => JSON.stringify(read());
   const changed = () => saved !== null && snapshot() !== saved;
+  const hasUnsavedInput = () => changed() || hasUnsavedDialogInput();
 
   const beforeUnload = (event: BeforeUnloadEvent) => {
-    if (changed()) event.preventDefault();
+    if (hasUnsavedInput()) event.preventDefault();
   };
   window.addEventListener('beforeunload', beforeUnload);
   const destroyRef = inject(DestroyRef);
@@ -46,8 +48,9 @@ export function unsavedChanges(read: () => unknown, page: string): UnsavedChange
   const form: UnsavedChanges = {
     mark: () => (saved = snapshot()),
     changed,
+    hasUnsavedInput,
     canLeave: () =>
-      !changed() ||
+      !hasUnsavedInput() ||
       confirm
         .confirm({
           title: 'Leave Without Saving',
@@ -61,6 +64,11 @@ export function unsavedChanges(read: () => unknown, page: string): UnsavedChange
   };
   inject(SettingsFormGuard).add(form, destroyRef);
   return form;
+}
+
+export function mergeServerFieldsKeepingEdits<Form extends object>(formAtRequest: Form, currentForm: Form, serverForm: Form): Form {
+  const isEdited = (key: string) => JSON.stringify(currentForm[key as keyof Form]) !== JSON.stringify(formAtRequest[key as keyof Form]);
+  return { ...serverForm, ...Object.fromEntries(Object.entries(currentForm).filter(([key]) => isEdited(key))) };
 }
 
 export interface UnsavedChangesFlag {

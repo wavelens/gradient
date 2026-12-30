@@ -148,6 +148,75 @@ export type AdminWorkerListEntry = WorkerConnection & {
   via?: ProxyWorker | null;
 };
 
+export interface AnswerCounts {
+  done: number;
+  total: number;
+}
+
+export interface AnswerGroup {
+  answer_group_id: string;
+  user?: string | null;
+  created_at: string;
+  undone_by?: string | null;
+  undone_at?: string | null;
+  release_scope: AnswerScope;
+  other_releases: (string | null)[];
+  answers: HistoryAnswer[];
+}
+
+export interface AnswerRequest {
+  package: string;
+  field: PackageField;
+  question?: string | null;
+  value: unknown;
+  reason?: string | null;
+}
+
+export type AnswerScope = {
+  type: "all_products";
+} | {
+  type: "this_release_only";
+} | {
+  below_version?: string | null;
+  type: "this_release_and_later";
+};
+
+export type AnswerSummary = {
+  text: string;
+  type: "text";
+} | {
+  type: "no_version";
+} | {
+  type: "not_part_of_product";
+} | {
+  type: "no_other_packages";
+} | {
+  type: "lists_no_packages";
+} | {
+  type: "use_lock_file";
+} | {
+  type: "unread_lines_are_no_packages";
+} | {
+  name: string;
+  type: "package";
+} | {
+  package_count: number;
+  type: "packages";
+} | {
+  package_count: number;
+  type: "uploaded_sbom";
+} | {
+  names: string[];
+  type: "libraries";
+};
+
+export interface AnswersRequest {
+  evaluation: EvaluationId | null;
+  change_key?: string | null;
+  answers: AnswerRequest[];
+  other_release_ids?: ProductReleaseId[];
+}
+
 export type ApiId = string;
 
 export interface ApiKeyCachePermission {
@@ -275,6 +344,11 @@ export type BadgeStyle = "flat" | "flat-square";
 export interface BaseCommitRequest {
   repository: string;
   commit: string;
+}
+
+export interface BeforeAfterValue {
+  before?: string | null;
+  after?: string | null;
 }
 
 export type Binary = string;
@@ -627,6 +701,19 @@ export interface CatalogEntry {
   durable: boolean;
 }
 
+export interface ChangeCustomLicenseRequest {
+  name?: string | null;
+  text?: string | null;
+}
+
+export interface ChangeLockFileParserRequest {
+  name?: string | null;
+  file_pattern?: string | null;
+  pname?: string | null;
+  settings?: TextLockReadSettings | null;
+  wasm?: string | null;
+}
+
 export interface ChangeMemberRoleRequest {
   user: string;
   role: string;
@@ -637,10 +724,44 @@ export interface ChangeUserPasswordRequest {
   new_password: string;
 }
 
+export interface ChangedDependencies {
+  added: string[];
+  added_count: number;
+  removed: string[];
+  removed_count: number;
+}
+
+export interface ChangedFileCounts {
+  added: number;
+  removed: number;
+  changed: number;
+}
+
 export interface ChangedFilePathFilter {
   include_paths?: string[];
   exclude_paths?: string[];
 }
+
+export interface ChangedPackage {
+  name: string;
+  version?: string | null;
+  values: ChangedPackageValue[];
+  files?: ChangedFileCounts | null;
+  dependencies?: ChangedDependencies | null;
+}
+
+export type ChangedPackageField = "name" | "version" | "license" | "declared_license" | "creator" | "purl" | "cpe" | "source_url" | "delivery" | "dependencies" | "files";
+
+export interface ChangedPackageValue {
+  field: ChangedPackageField;
+  before?: string | null;
+  after?: string | null;
+}
+
+export type ChangedSbomPage = ReleaseSbomResponse & {
+  all_packages_returned: boolean;
+  removed_packages: string[];
+};
 
 export interface ChannelBranchEvaluation {
   id: EvaluationId;
@@ -671,6 +792,10 @@ export interface ChannelUpdatePublishFailure {
 
 export interface CheckCacheUrlRequest {
   url: string;
+}
+
+export interface CheckLockFileParserRequest {
+  wasm: string;
 }
 
 export interface CheckRepositoryRequest {
@@ -776,6 +901,10 @@ export interface ClusterSubJobView {
   outcome?: string | null;
 }
 
+export type ColumnDelimiter = "whitespace" | {
+  text: string;
+};
+
 export interface Commit {
   id: CommitId;
   message: string;
@@ -799,6 +928,11 @@ export type CommitId = string;
 export interface ComparedEvaluation {
   id: EvaluationId;
   commit: string;
+}
+
+export interface ComparedSbom {
+  version: string;
+  document_version: number;
 }
 
 export interface CompleteGitHostOAuthConnectionRequest {
@@ -883,6 +1017,12 @@ export interface CreateApiKeyRequest {
   allowed_ips?: string[] | null;
 }
 
+export interface CreateFilePatternRequest {
+  file_pattern: string;
+  executable?: boolean;
+  archive?: boolean;
+}
+
 export interface CreateFlakeInputOverrideRequest {
   input_name: string;
   url?: string | null;
@@ -902,6 +1042,14 @@ export interface CreateGitHostConnectionRequest {
   installation_id?: number | null;
   auto_add_project?: string | null;
   auto_add_task_defaults?: AutoAddedTaskDefaults | null;
+}
+
+export interface CreateLockFileParserRequest {
+  name: string;
+  file_pattern: string;
+  pname?: string | null;
+  settings?: TextLockReadSettings | null;
+  wasm?: string | null;
 }
 
 export interface CreateNoticeRequest {
@@ -974,7 +1122,30 @@ export interface CreatedEntityResponse {
   url: string;
 }
 
+export interface CreatorWithSource {
+  name?: string | null;
+  email_or_url: string;
+  source: ValueOrigin;
+}
+
 export type CredentialSchemeItem = "basic" | "bearer";
+
+export interface CustomLicenseCreateRequest {
+  license_ref: string;
+  name: string;
+  text: string;
+}
+
+export type CustomLicenseId = string;
+
+export interface CustomerPage {
+  product: string;
+  company?: string | null;
+  security_contact?: string | null;
+  report_encryption_key?: string | null;
+  releases: PublishedSbomRelease[];
+  more_releases: boolean;
+}
 
 export interface DashboardStats {
   cpu_time_ms?: number | null;
@@ -1242,6 +1413,7 @@ export interface EntryPointSummary {
   build_id: BuildJobId;
   derivation_path: string;
   eval: string;
+  version: string | null;
   build_status: BuildStatus;
   has_artefacts: boolean;
   outputs: { [key: string]: string };
@@ -1263,6 +1435,8 @@ export interface ErrorResponseBody {
   code: string;
   message: string;
   missing_permissions?: string[];
+  existing_release?: ProductReleaseId | null;
+  published_sboms?: number | null;
 }
 
 export type EvalCapability = "network" | "secrets" | "eval" | "exec";
@@ -1333,6 +1507,7 @@ export type EvaluationResponse = EvaluationAbortReplacementRetryPhaseStartsAndEx
   commit: string;
   wildcard: string;
   only_evaluate: boolean;
+  release_ready: boolean;
   status: EvaluationStatus;
   previous?: EvaluationId | null;
   next?: EvaluationId | null;
@@ -1369,6 +1544,8 @@ export type EvaluationSummary = EvaluationAbortReplacementRetryPhaseStartsAndExp
   triggered_by?: string | null;
   started_by_key?: StartedByKey | null;
   pr_number?: number | null;
+  git_ref: string | null;
+  release_ready: boolean;
   total_builds: number;
   builds: BuildStatusCounts;
   building_dependencies?: number;
@@ -1628,6 +1805,11 @@ export interface FailedBuildSummary {
   newly_failing: boolean;
 }
 
+export interface FilePatternUpdateRequest {
+  executable?: boolean | null;
+  archive?: boolean | null;
+}
+
 export type FileTree = {
   executable?: boolean;
   size: number;
@@ -1861,6 +2043,16 @@ export interface HeatmapBand {
   counts: number[];
 }
 
+export interface HistoryAnswer {
+  package: string;
+  field: PackageField;
+  question?: string | null;
+  value: AnswerSummary;
+  reason?: string | null;
+  displayed_question?: OpenQuestion | null;
+  full_typed_value?: unknown;
+}
+
 export interface HistoryBar {
   id: EvaluationId;
   status: EvaluationStatus;
@@ -2034,6 +2226,23 @@ export interface Latest {
   waiting_reason?: WaitingReason | null;
 }
 
+export interface LicenseExpressionCount {
+  expression: string;
+  packages: number;
+}
+
+export interface LicenseLookupAnswer {
+  package: string;
+  license?: string | null;
+  creator?: string | null;
+  creator_repository?: string | null;
+  retryable: boolean;
+}
+
+export interface LicenseLookupRequest {
+  packages: string[];
+}
+
 export interface ListResponse_GroupResource {
   schemas: string[];
   totalResults: number;
@@ -2071,6 +2280,41 @@ export interface LoadBucket {
   in_flight: number;
   capacity: number;
   workers: number;
+}
+
+export type LockColumnMeaning = "name" | "version" | {
+  name_and_version: {
+    separator: string;
+  };
+} | "license" | "creator" | "source" | "checksum" | "ignore";
+
+export interface LockFileParser {
+  id?: LockFileParserId | null;
+  name: string;
+  file_pattern: string;
+  pname?: string | null;
+  settings?: TextLockReadSettings | null;
+  is_wasm: boolean;
+  compile_refusal_reason?: string | null;
+  built_in: boolean;
+  managed: boolean;
+}
+
+export type LockFileParserId = string;
+
+export interface LockFilePreview {
+  lines: string[];
+  packages: PreviewPackage[];
+  package_count: number;
+  unread_lines: number[];
+  error?: string | null;
+  guess: TextLockReadSettings;
+}
+
+export interface LockFilePreviewRequest {
+  package: string;
+  file: string;
+  settings?: TextLockReadSettings | null;
 }
 
 export interface LogChunkIndex {
@@ -2190,6 +2434,23 @@ export interface ManifestResult {
   webhook_secret: string;
   client_id: string;
   client_secret: string;
+}
+
+export interface ManufacturerRequest {
+  name?: string | null;
+  contact?: string | null;
+  security_contact?: string | null;
+  report_encryption_key?: string | null;
+  signing_cache?: string | null;
+}
+
+export interface ManufacturerResponse {
+  name?: string | null;
+  contact?: string | null;
+  security_contact?: string | null;
+  report_encryption_key?: string | null;
+  signing_cache?: string | null;
+  managed: boolean;
 }
 
 export interface MemberItem {
@@ -2326,6 +2587,12 @@ export interface NarinfoPart {
   ca?: string | null;
 }
 
+export interface NewestPublishedDocument {
+  document_version: number;
+  published_at: string;
+  open_questions: number;
+}
+
 export interface NixCacheInfo {
   WantMassQuery: boolean;
   StoreDir: string;
@@ -2393,6 +2660,62 @@ export type NoticeScope = "server" | "project" | "cache";
 
 export type NoticeSeverity = "info" | "warning" | "urgent";
 
+export interface OpenQuestion {
+  package: string;
+  kind: OpenQuestionKind;
+  field: PackageField;
+  question?: string | null;
+  file?: string | null;
+  has_lock_file: boolean;
+  suggestions: SuggestedAnswer[];
+  suggestions_differ: boolean;
+  other_package_ids: string[];
+  same_license_file: string[];
+  missing_dependency_names: string[];
+  release_scope: AnswerScope;
+}
+
+export type OpenQuestionKind = {
+  type: "manufacturer";
+} | {
+  type: "missing_license";
+} | {
+  type: "missing_creator";
+} | {
+  type: "unknown_lock_file";
+} | {
+  error: string;
+  type: "failed_lock_file";
+} | {
+  type: "lock_file_too_large";
+} | {
+  type: "subfolder_lock_file_lists_program";
+} | {
+  type: "program_without_package_list";
+} | {
+  lock_files: number;
+  programs: number;
+  lock_file_paths: string[];
+  program_paths: string[];
+  type: "remaining_source_folder_files";
+} | {
+  libraries: string[];
+  unreadable_libraries: string[];
+  type: "static_libraries_linked";
+} | {
+  type: "source_unavailable";
+} | {
+  type: "checksum_unavailable";
+} | {
+  type: "required_software_not_delivered";
+} | {
+  type: "missing_version";
+} | {
+  type: "corrected_source_differs";
+} | {
+  type: "added_packages_need_review";
+};
+
 export interface OutputArtefacts {
   name: string;
   store_path: string;
@@ -2405,6 +2728,52 @@ export interface PackageCounts {
   failed: number;
   blocked: number;
   unfinished: number;
+}
+
+export type PackageField = "name" | "license" | "declared_license" | "creator" | "version" | "purl" | "cpe" | "source_url" | "contents" | "included" | "added_packages";
+
+export interface PackageFile {
+  path: string;
+  size: number;
+  executable: boolean;
+  archive: boolean;
+  sha512?: string | null;
+}
+
+export interface PackageLicenseFile {
+  path: string;
+  text: string;
+}
+
+export interface PackageRow {
+  id: string;
+  name: string;
+  version?: string | null;
+  license?: string | null;
+  creator?: string | null;
+  depends_on: string[];
+  question_count: number;
+  delivered: boolean;
+  from_product_settings: boolean;
+  license_lookup_available: boolean;
+  dependencies_unknown: boolean;
+  lacks_cpe_and_registry: boolean;
+}
+
+export interface PackageValueWithSource {
+  value: string;
+  source: ValueOrigin;
+}
+
+export interface PackageVersion {
+  name: string;
+  version?: string | null;
+}
+
+export interface PackagesWithChange {
+  field: ChangedPackageField;
+  change: ValueChange;
+  count: number;
 }
 
 export interface PaginatedBuilds {
@@ -2699,7 +3068,7 @@ export interface PendingUserDecisionsResponse {
   team_requests: TeamGrantRequestInboxEntry[];
 }
 
-export type Permission = "viewProject" | "manageProjectSettings" | "deleteProject" | "manageMembers" | "manageRoles" | "manageIntegrations" | "manageActions" | "manageWorkers" | "manageSubscriptions" | "manageSshKey" | "createTask" | "editTask" | "triggerEvaluation" | "manageTriggers" | "manageWebhooks" | "openJobTerminal" | "runExecJob" | "manageNotices" | "manageProjectApiAndLoginKeys" | "useSecrets" | "createProject" | "readSuperuser" | "writeSuperuser";
+export type Permission = "viewProject" | "manageProjectSettings" | "deleteProject" | "manageMembers" | "manageRoles" | "manageIntegrations" | "manageActions" | "manageWorkers" | "manageSubscriptions" | "manageSshKey" | "createTask" | "editTask" | "triggerEvaluation" | "manageTriggers" | "manageWebhooks" | "openJobTerminal" | "runExecJob" | "manageNotices" | "manageProjectApiAndLoginKeys" | "useSecrets" | "editProducts" | "createProject" | "readSuperuser" | "writeSuperuser";
 
 export interface PermissionEntry {
   id: string;
@@ -2731,6 +3100,14 @@ export interface PhaseMeasurement {
 
 export type PrGranularity = "per_run" | "per_input";
 
+export interface PreviewPackage {
+  name: string;
+  version: string;
+  license?: string | null;
+  creator?: string | null;
+  dependencies: string[];
+}
+
 export interface ProcessStat {
   resident_memory_bytes: number;
   virtual_memory_bytes: number;
@@ -2749,11 +3126,64 @@ export interface ProductArtefact {
   size?: number | null;
 }
 
+export type ProductId = string;
+
+export type ProductReleaseId = string;
+
+export interface ProductReleasesResponse {
+  releases: ReleaseSummary[];
+  more_releases: boolean;
+}
+
+export interface ProductRequest {
+  name?: string | null;
+  packages?: string[] | null;
+  tag_patterns?: string[] | null;
+  next_release_branch?: string | null;
+  publish_only_when_complete?: boolean | null;
+  attach_to_git_host_release?: boolean | null;
+  public_page?: boolean | null;
+}
+
+export interface ProductResponse {
+  id: ProductId;
+  name: string;
+  customer_url: string;
+  packages: string[];
+  tag_patterns: string[];
+  next_release_branch?: string | null;
+  publish_only_when_complete: boolean;
+  attach_to_git_host_release: boolean;
+  public_page: boolean;
+  managed: boolean;
+  builds_tags: boolean;
+  builds_next_release_branch: boolean;
+  receives_git_host_events: boolean;
+  releases: ReleaseSummary[];
+  more_releases: boolean;
+  has_published_sbom: boolean;
+}
+
+export interface ProjectFilePattern {
+  file_pattern: string;
+  executable: boolean;
+  archive: boolean;
+  managed: boolean;
+}
+
 export type ProjectGitHttpsCredentialId = string;
 
 export type ProjectGitRepositoryId = string;
 
 export type ProjectId = string;
+
+export interface ProjectLicense {
+  id: CustomLicenseId;
+  license_ref: string;
+  name: string;
+  text: string;
+  managed: boolean;
+}
 
 export interface ProjectNixChannelSummary {
   name: string;
@@ -2767,6 +3197,18 @@ export interface ProjectNixChannelSummary {
 export interface ProjectPermissions {
   project: string;
   permissions: string[];
+}
+
+export interface ProjectProduct {
+  id: ProductId;
+  name: string;
+  task: string;
+  task_display_name: string;
+  next_release_branch?: string | null;
+  builds_next_release_branch: boolean;
+  newest_release?: ReleaseSummary | null;
+  next_release?: ReleaseSummary | null;
+  older_releases_to_fix: number;
 }
 
 export interface ProjectReadinessResponse {
@@ -2795,6 +3237,7 @@ export interface ProjectResponse {
   allow_exec_in_build_requests: boolean;
   enable_nix_channels: boolean;
   git_credential_hosts: string[];
+  has_products: boolean;
   managed: boolean;
   owner_team?: TeamNameAndDisplayName | null;
   created_by?: UserId | null;
@@ -2930,6 +3373,76 @@ export interface PublicProjectSummary {
   created_at: string;
 }
 
+export interface PublishSbomRequest {
+  reason?: string | null;
+  commit?: string | null;
+  evaluation?: EvaluationId | null;
+  change_key?: string | null;
+}
+
+export interface PublishSbomsRequest {
+  releases: ProductReleaseId[];
+  seen_releases?: SeenRelease[];
+  reason?: string | null;
+}
+
+export interface PublishedSbom {
+  document_version: number;
+  published_at: string;
+  published_by?: string | null;
+  published_by_key?: string | null;
+  complete: boolean;
+  open_questions: number;
+  unknown_dependency_package_count: number;
+  reason?: string | null;
+  cyclonedx_signature?: string | null;
+  spdx_signature?: string | null;
+  public_key?: string | null;
+  build_git_tag_name?: string | null;
+  attachment_status?: ReleaseAttachmentStatus | null;
+  attachment_message?: string | null;
+  attachment_url?: string | null;
+  changes?: PublishedSbomChanges | null;
+  previous_release_version?: string | null;
+}
+
+export interface PublishedSbomChanges {
+  added: PackageVersion[];
+  added_count: number;
+  removed: PackageVersion[];
+  removed_count: number;
+  changed: ChangedPackage[];
+  changed_count: number;
+  packages_by_change: PackagesWithChange[];
+  manufacturer?: BeforeAfterValue | null;
+  security_contact?: BeforeAfterValue | null;
+  exchange_reason?: BeforeAfterValue | null;
+  license_texts_changed: boolean;
+}
+
+export type PublishedSbomFile = "cyclonedx" | "cyclonedx.sig" | "spdx" | "spdx.sig";
+
+export interface PublishedSbomRelease {
+  id: ProductReleaseId;
+  version: string;
+  document_version: number;
+  published_at: string;
+  complete: boolean;
+  open_questions: number;
+  unknown_dependency_package_count: number;
+  reason?: string | null;
+  cyclonedx_signature?: string | null;
+  spdx_signature?: string | null;
+  public_key?: string | null;
+}
+
+export interface PublishedSbomVersion {
+  id: ReleasedSbomId;
+  version: string;
+  document_version: number;
+  published_at: string;
+}
+
 export type PullRequestApprovalId = string;
 
 export interface PullRequestResponse {
@@ -2982,6 +3495,10 @@ export interface RailTask {
   status?: EvaluationStatus | null;
 }
 
+export interface ReadableFileNamesResponse {
+  file_names: string[];
+}
+
 export interface RecapBuildRecord {
   kind?: YearlyBuildRecordMetric;
   value?: number;
@@ -3008,6 +3525,114 @@ export interface RegisterWorkerRequest {
   can_manage_workers?: boolean;
   max_added_workers?: number;
 }
+
+export interface RegistryPage {
+  registry: string;
+  address: string;
+}
+
+export type ReleaseAttachmentStatus = "Waiting" | "NoRelease" | "Attached" | "Failed";
+
+export interface ReleasePatchRequest {
+  version?: string | null;
+  evaluation?: EvaluationId | null;
+  packages?: string[] | null;
+  reason?: string | null;
+}
+
+export type ReleaseProduct = {
+  existing: ProductId;
+} | {
+  new: ProductRequest;
+};
+
+export type ReleaseReadFailure = "NotBuilt" | "FilesNotReadable" | "ReadingError";
+
+export interface ReleaseRequest {
+  product: ReleaseProduct;
+  version: string;
+  evaluation: EvaluationId;
+  packages: string[];
+}
+
+export interface ReleaseSbomProgress {
+  licenses: AnswerCounts;
+  creators: AnswerCounts;
+  contents: AnswerCounts;
+}
+
+export interface ReleaseSbomResponse {
+  evaluation?: EvaluationId | null;
+  change_key?: string | null;
+  state: ReleaseState;
+  packages_being_read: boolean;
+  license_lookup_host?: string | null;
+  product_license?: string | null;
+  totals: ReleaseSbomProgress;
+  licenses: LicenseExpressionCount[];
+  questions: OpenQuestion[];
+  roots: string[];
+  packages: PackageRow[];
+  unread_lock_files: string[];
+  release_scope: AnswerScope;
+  releases_by_version: ReleaseVersion[];
+}
+
+export interface ReleaseSbomResult {
+  release: ProductReleaseId;
+  published?: PublishedSbom | null;
+  failure?: SbomPublishFailure | null;
+}
+
+export type ReleaseState = {
+  type: "no_finished_build";
+} | {
+  type: "build_removed";
+} | {
+  no_worker: boolean;
+  type: "waiting";
+} | {
+  done: number;
+  total: number;
+  type: "reading";
+} | {
+  message: string;
+  failure: ReleaseReadFailure;
+  type: "failed";
+} | {
+  open_questions: number;
+  open_questions_can_change: boolean;
+  has_unread_lock_files?: boolean;
+  all_packages_known: boolean;
+  type: "ready";
+};
+
+export interface ReleaseSummary {
+  id: ProductReleaseId;
+  product: ProductId;
+  version?: string | null;
+  evaluation?: EvaluationId | null;
+  packages: string[];
+  reading_newer_build: boolean;
+  failed_newest_commit?: UnreadableBuild | null;
+  commit?: string | null;
+  git_ref?: string | null;
+  git_tag_name?: string | null;
+  state: ReleaseState;
+  published?: NewestPublishedDocument | null;
+  changed_since_published: boolean;
+  unlisted_reason?: string | null;
+  created_by?: string | null;
+  created_by_key?: string | null;
+  uses_older_tag_build: boolean;
+}
+
+export interface ReleaseVersion {
+  id: ProductReleaseId;
+  version?: string | null;
+}
+
+export type ReleasedSbomId = string;
 
 export interface RemoveMemberRequest {
   user: string;
@@ -3148,6 +3773,17 @@ export interface RunOptions {
   ports?: number[];
 }
 
+export interface SampleFileForm {
+  file: string;
+  settings?: string | null;
+  program?: string | null;
+}
+
+export interface SaveAnswersResponse {
+  answer_group_id: string;
+  sbom: ChangedSbomPage;
+}
+
 export interface SaveGitHttpsCredentialRequestBody {
   host: string;
   username: string;
@@ -3158,6 +3794,51 @@ export interface SaveHostKeyRequestBody {
   host: string;
   port: number;
   public_key: string;
+}
+
+export interface SbomComparisonReply {
+  compared_with?: ComparedSbom | null;
+  changes?: PublishedSbomChanges | null;
+}
+
+export type SbomFormat = "cyclonedx" | "spdx";
+
+export interface SbomPackageDetails {
+  id: string;
+  name: PackageValueWithSource;
+  version?: PackageValueWithSource | null;
+  license?: PackageValueWithSource | null;
+  declared_license?: string | null;
+  creator?: CreatorWithSource | null;
+  purl?: string | null;
+  cpe?: string | null;
+  source_url?: string | null;
+  registry_page?: RegistryPage | null;
+  store_paths: string[];
+  files: PackageFile[];
+  file_count: number;
+  path_from_product: string[];
+  depends_on: string[];
+  unknown_dependency_reason?: UnknownDependencyReason | null;
+  delivered: boolean;
+  license_files: PackageLicenseFile[];
+  answers: HistoryAnswer[];
+  release_scope: AnswerScope;
+}
+
+export interface SbomPreview {
+  product_name?: string | null;
+  product_version?: string | null;
+  package_count: number;
+}
+
+export interface SbomPreviewForm {
+  file: string;
+}
+
+export interface SbomPublishFailure {
+  code: string;
+  message: string;
 }
 
 export interface ScannedHostKey {
@@ -3193,6 +3874,12 @@ export interface SearchHit {
   sublabel: string;
   route: string;
   starred: boolean;
+}
+
+export interface SeenRelease {
+  release: ProductReleaseId;
+  evaluation?: EvaluationId | null;
+  change_key?: string | null;
 }
 
 export interface SeenVersionRequest {
@@ -3363,6 +4050,13 @@ export interface SubscriptionRequestItem {
 
 export type SubscriptionStatus = "active" | "pending";
 
+export interface SuggestedAnswer {
+  value: string;
+  found_in: string;
+  confidence?: number | null;
+  invalid_spdx_expression: boolean;
+}
+
 export interface SupervisedLoop {
   name: string;
   restarts: number;
@@ -3372,11 +4066,31 @@ export interface SupervisedLoop {
   last_error?: string | null;
 }
 
+export interface SupplierSbomForm {
+  file: string;
+  package: string;
+  question: string;
+  evaluation?: EvaluationId | null;
+  change_key?: string | null;
+  reason?: string | null;
+}
+
 export interface SyncOutcome {
   commit_hash: string;
   created_tasks: string[];
   updated_tasks: string[];
   deactivated_tasks: string[];
+}
+
+export interface TagBuildsResponse {
+  builds_tags: boolean;
+  receives_git_host_events: boolean;
+  initial_branch?: string | null;
+}
+
+export interface TagEvaluation {
+  tag: string;
+  evaluation: EvaluationId;
 }
 
 export type TaskActionDeliveryId = string;
@@ -3514,6 +4228,11 @@ export interface TaskMetricPoint {
 export interface TaskMetricsResponse {
   keep_evaluations: number;
   points: TaskMetricPoint[];
+}
+
+export interface TaskProductsResponse {
+  building_tags: TagEvaluation[];
+  products: ProductResponse[];
 }
 
 export interface TaskRepositoryConnectionAndCommitStatusPatchRequest {
@@ -3743,6 +4462,15 @@ export type TeamWorkerEntry = WorkerConnection & {
   via?: ProxyWorker | null;
 };
 
+export interface TextLockReadSettings {
+  separator: ColumnDelimiter;
+  columns: LockColumnMeaning[];
+  comment_prefixes?: string[];
+  dependency_line_prefix?: string | null;
+  ecosystem?: string | null;
+  without_versions?: boolean;
+}
+
 export type Tier = "starred_active" | "active" | "starred" | "team" | "member";
 
 export interface TopProjectBuildTime {
@@ -3757,6 +4485,13 @@ export type TrafficKind = "total" | "external";
 
 export interface TransferOwnershipRequest {
   project: string;
+}
+
+export interface TransferSkipped {
+  conflicting_license_ids: string[];
+  reader_conflict_patterns: string[];
+  missing_file_patterns: string[];
+  conflicting_package_names?: string[];
 }
 
 export type TriggerConfig = ChangedFilePathFilter & {
@@ -3816,10 +4551,40 @@ export interface TriggerOut {
 
 export type TriggerType = "polling" | "reporter_push" | "reporter_pull_request" | "time" | "post_request" | "nix_channel_polling" | "reporter_pull_request_comment";
 
+export interface UndoAnswersRequest {
+  evaluation: EvaluationId | null;
+  change_key?: string | null;
+}
+
+export type UnknownDependencyReason = {
+  type: "not_delivered";
+} | {
+  type: "store_path_not_assigned_or_cached";
+} | {
+  path: string;
+  type: "missing_dependencies";
+} | {
+  type: "uploaded_sbom";
+} | {
+  type: "typed_in_form";
+} | {
+  type: "source_without_dependency_info";
+};
+
+export interface UnlistedReasonRequest {
+  reason?: string | null;
+}
+
 export interface UnmetRequirement {
   architecture: string;
   required_features: string[];
   build_count: number;
+}
+
+export interface UnreadableBuild {
+  commit: string;
+  failure: ReleaseReadFailure;
+  message: string;
 }
 
 export interface UpdateActionRequest {
@@ -3963,6 +4728,36 @@ export interface UserTeamMembership {
 }
 
 export type Value = unknown;
+
+export type ValueChange = "added" | "removed" | "changed";
+
+export type ValueOrigin = {
+  user?: string | null;
+  reason?: string | null;
+  type: "answer";
+} | {
+  path: string;
+  type: "manifest";
+} | {
+  path: string;
+  type: "lock_file";
+} | {
+  type: "nixpkgs";
+} | {
+  type: "derivation";
+} | {
+  type: "source_url";
+} | {
+  type: "uploaded_sbom";
+} | {
+  type: "product_settings";
+} | {
+  type: "first_stored_date";
+} | {
+  type: "gradient_knowledge";
+} | {
+  type: "task_repository_commit";
+};
 
 export type VerifyGate = "none" | "eval" | "build";
 

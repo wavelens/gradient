@@ -234,10 +234,25 @@ describe('ProjectRepositoryComponent', () => {
     deleteTask.mockReturnValueOnce(of('')).mockReturnValueOnce(throwError(() => refusal));
     confirm.mockImplementation((request) => request.action(['web-main', 'web-old']));
     buttonIn(element, 'Remove')!.click();
-    expect(deleteTask.mock.calls).toEqual([['acme', 'web-main'], ['acme', 'web-old']]);
+    expect(deleteTask.mock.calls).toEqual([['acme', 'web-main', 0], ['acme', 'web-old', 0]]);
     expect(service.remove.mock.invocationCallOrder[0]).toBeLessThan(deleteTask.mock.invocationCallOrder[0]);
     expect(notify.failure).toHaveBeenCalledWith('Repository removed, but the deletion failed for web-old', refusal);
     expect(notify.success).not.toHaveBeenCalled();
+  });
+
+  it('links the settings of a task that has published SBOMs', async () => {
+    const { element, notify, confirm, deleteTask, navigate } = await setup();
+    deleteTask
+      .mockReturnValueOnce(throwError(() => new ApiError('An evaluation is in progress.', 409)))
+      .mockReturnValueOnce(throwError(() => new ApiError('Set `delete_published_sboms=2` to delete them too.', 409, undefined, undefined, undefined, 2)));
+    confirm.mockImplementation((request) => request.action(['web-main', 'web-old']));
+    buttonIn(element, 'Remove')!.click();
+    const [summary, error, action] = notify.failure.mock.calls[0];
+    expect(summary).toBe('Repository removed, but the deletion failed for web-main, web-old');
+    expect((error as ApiError).message).toBe('Task web-old has published SBOMs. Delete the task in its settings.');
+    expect(action?.label).toBe('Task settings');
+    action?.command();
+    expect(String(navigate.mock.calls.at(-1)![0])).toBe('/project/acme/task/web-old/settings');
   });
 
   it('deletes no task and stays on the page when the removal fails', async () => {

@@ -10,8 +10,8 @@ import { injectOnScreen } from '@gradient/ui/ui';
 import { buildingCountText } from '@shared/evaluation';
 
 export type SegmentTone = 'completed' | 'failed' | 'blocked' | 'aborted' | 'building' | 'queued';
-export interface BarSegment { tone: SegmentTone; pct: number; }
-interface CountSegment extends BarSegment { label: string; }
+export interface BarSegment { tone?: SegmentTone; color?: string; pct: number; }
+interface CountSegment extends BarSegment { tone: SegmentTone; label: string; }
 interface Tip { text: string; x: number; }
 
 const ORDER: SegmentTone[] = ['completed', 'failed', 'blocked', 'aborted', 'building', 'queued'];
@@ -39,9 +39,10 @@ function countSegments(counts: BuildStatusCounts, buildingDependencies: number):
   changeDetection: ChangeDetectionStrategy.OnPush,
   template: `
     <span class="segbar" [class.segbar--build-status-counts]="!segments()" (mouseleave)="tip.set(null)">
-      @for (s of shown(); track s.tone) {
-        <i class="seg seg-{{ s.tone }}" [class.seg-pulsing]="onScreen() && s.tone === 'building' && s.pct > 0"
-           [style.width.%]="s.pct" [style.min-width.px]="!segments() && s.tone === 'building' && s.pct > 0 ? minBuildingPx : null"
+      @for (s of shown(); track $index) {
+        <i class="seg" [class]="s.tone ? 'seg-' + s.tone : ''" [class.seg-pulsing]="onScreen() && s.tone === 'building' && s.pct > 0"
+           [style.width.%]="s.pct" [style.background]="s.color"
+           [style.min-width.px]="!segments() && s.tone === 'building' && s.pct > 0 ? minBuildingPx : null"
            (mouseenter)="showTip($event, s.label)"></i>
       } @empty {
         <i class="seg seg-empty"></i>
@@ -55,14 +56,14 @@ function countSegments(counts: BuildStatusCounts, buildingDependencies: number):
 })
 export class SegmentedBarComponent {
   counts = input<BuildStatusCounts>();
+  segments = input<readonly BarSegment[]>();
   buildingDependencies = input<number>(0);
-  segments = input<BarSegment[]>();
 
   tip = signal<Tip | null>(null);
   protected readonly onScreen = injectOnScreen();
   protected readonly minBuildingPx = BUILDING_SEGMENT_MIN_PX;
 
-  shown = computed<(BarSegment & Partial<CountSegment>)[]>(() => {
+  shown = computed<readonly (BarSegment & Partial<CountSegment>)[]>(() => {
     const counts = this.counts();
     return this.segments() ?? (counts ? countSegments(counts, this.buildingDependencies()) : []);
   });

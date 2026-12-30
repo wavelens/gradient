@@ -15,7 +15,7 @@ import type {
 import type { BadgeSeverity } from '@gradient/ui/ui';
 import { isRunningEvaluationStatus } from './duration';
 
-export type StatusPhase = 'queued' | 'waiting' | 'running' | 'success' | 'failure' | 'aborted';
+export type StatusPhase = 'queued' | 'waiting' | 'running' | 'success' | 'action-needed' | 'failure' | 'aborted';
 
 /// All pages render each status phase with one color and one badge severity. Failure, running and waiting jobs look the same everywhere as a result.
 export const PHASE_COLOR: Record<StatusPhase, string> = {
@@ -23,6 +23,7 @@ export const PHASE_COLOR: Record<StatusPhase, string> = {
   running: 'var(--gr-graph-running)',
   waiting: 'var(--gr-status-warning)',
   success: 'var(--gr-graph-success)',
+  'action-needed': 'var(--gr-status-action-needed)',
   failure: 'var(--gr-graph-danger)',
   aborted: 'var(--gr-text-secondary)',
 };
@@ -32,6 +33,7 @@ export const PHASE_SEVERITY: Record<StatusPhase, BadgeSeverity> = {
   running: 'info',
   waiting: 'warning',
   success: 'success',
+  'action-needed': 'warning',
   failure: 'danger',
   aborted: 'neutral',
 };

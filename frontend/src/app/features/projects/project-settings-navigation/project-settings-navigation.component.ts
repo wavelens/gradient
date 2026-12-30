@@ -52,6 +52,9 @@ export class ProjectSettingsNavigationComponent {
       ...((this.nixChannelsEnabledOverride() ?? project?.enable_nix_channels)
         ? [{ label: 'Nix channels', icon: 'link', link: links.projectPage(name, 'nix-channels') }]
         : []),
+      ...(accessTo(project, 'editProducts').canEdit || accessTo(project, 'manageProjectSettings').canEdit
+        ? [{ label: 'SBOM', icon: 'inventory_2', link: links.projectPage(name, 'sbom') }]
+        : []),
       ...(accessTo(project, 'manageWebhooks').canEdit
         ? [{ label: 'Event notifications', icon: 'webhook', link: links.projectPage(name, 'webhooks') }]
         : []),

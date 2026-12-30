@@ -1,0 +1,47 @@
+<!--
+SPDX-FileCopyrightText: 2026 Wavelens GmbH <info@wavelens.io>
+SPDX-License-Identifier: AGPL-3.0-only
+-->
+
+@if (program()) {
+  <gr-form-field label="Sample file">
+    <gr-label-help
+      slot="label"
+      doc="guides/sbom/#3-add-a-lock-file-reader"
+      title="Sample file"
+      explanationText="Gradient can run the program on this file and show the packages that the program can find. Release limits apply. Gradient doesn't save the file."
+    />
+    <app-file-chooser label="Choose sample file" [(file)]="sample" />
+  </gr-form-field>
+  @if (preview(); as result) {
+    @if (result.packages.length) {
+      <gr-table class="packages gr-scroll-fade-row">
+        <thead>
+          <tr>
+            <th scope="col">Package</th>
+            <th scope="col">Version</th>
+            <th scope="col">License</th>
+            <th scope="col">Creator</th>
+          </tr>
+        </thead>
+        <tbody>
+          @for (row of result.packages; track $index) {
+            <tr>
+              <td>{{ row.name }}</td>
+              <td>{{ row.version }}</td>
+              <td>{{ row.license }}</td>
+              <td>{{ row.creator }}</td>
+            </tr>
+          }
+        </tbody>
+      </gr-table>
+    }
+    <p class="result" role="status" [class.has-error]="result.error">
+      {{ lockFileSummaryLine(result) }}@if (result.package_count > result.packages.length && result.packages.length) {, first {{ result.packages.length }} shown}
+    </p>
+  } @else if (sample()) {
+    <gr-load-state empty [loading]="!failed()" [error]="failed()" loadingMessage="Running the program…" errorTitle="The program could not be tested" (retry)="runAgain()" flat />
+  }
+} @else {
+  <a grButton class="gr-button-padding-outside" text size="small" icon="open_in_new" label="Program template" [href]="templateUrl" target="_blank" rel="noopener noreferrer"></a>
+}

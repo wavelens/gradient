@@ -6,6 +6,7 @@
 
 import { describe, expect, it } from 'vitest';
 import { eventNameToReadableText, groupCatalog } from './event.model';
+import { eventNamePrefixesByNotificationScope } from './webhook.model';
 
 const catalog = [
   { name: 'build.completed', durable: true },
@@ -44,6 +45,28 @@ describe('eventNameToReadableText', () => {
     expect(groupCatalog([{ name: 'webhook.ping', durable: true }])).toEqual([
       { group: 'Event notification', items: [{ value: 'webhook.ping', label: 'Test delivery' }] },
     ]);
+  });
+});
+
+describe('events of products and releases', () => {
+  const names = [
+    'product.create', 'product.update', 'product.delete', 'release.create', 'release.update', 'release.delete',
+    'release.collect', 'release.hide', 'release.show', 'release.state_changed', 'release.collection_finished',
+  ];
+
+  it('have one label each', () => {
+    expect(names.map(eventNameToReadableText)).toEqual([
+      'Product created', 'Product changed', 'Product deleted', 'Release created', 'Release changed', 'Release deleted',
+      'Release SBOM read again', 'Release hidden from customer page', 'Release shown on customer page',
+      'Release SBOM state changed', 'Release SBOM ready or failed',
+    ]);
+  });
+
+  it('offer Release SBOM ready or failed', () => {
+    const catalog = names.map((name) => ({ name, durable: name !== 'release.state_changed' }));
+    const release = groupCatalog(catalog, eventNamePrefixesByNotificationScope.project).find((group) => group.group === 'Release');
+    expect(release?.items).toContainEqual({ value: 'release.collection_finished', label: 'SBOM ready or failed' });
+    expect(groupCatalog(catalog, eventNamePrefixesByNotificationScope.cache)).toEqual([]);
   });
 });
 

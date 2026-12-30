@@ -36,6 +36,30 @@ describe('ApiService errors', () => {
     expect(error.status).toBe(409);
   });
 
+  it('names the release that already has the version', async () => {
+    const { api, http } = setup();
+    const result = failure(firstValueFrom(api.post(apiPath`tasks/acme/web/releases`, {})));
+    http.expectOne(() => true).flush(
+      { error: true, message: 'This product already has the version 2.4.0', existing_release: 'r1' },
+      { status: 409, statusText: 'Conflict' },
+    );
+    expect((await result).existingReleaseId).toBe('r1');
+  });
+
+  it('carries the number of published SBOMs that block a deletion', async () => {
+    const { api, http } = setup();
+    const result = failure(firstValueFrom(api.delete(apiPath`tasks/acme/web`)));
+    http.expectOne(() => true).flush({ error: true, message: 'This task has published SBOMs', published_sboms: 2 }, { status: 409, statusText: 'Conflict' });
+    expect((await result).publishedSbomCount).toBe(2);
+  });
+
+  it('carries the permissions that a refused request lacks', async () => {
+    const { api, http } = setup();
+    const result = failure(firstValueFrom(api.delete(apiPath`tasks/acme/web`)));
+    http.expectOne(() => true).flush({ error: true, message: 'No access', missing_permissions: ['editProducts'] }, { status: 403, statusText: 'Forbidden' });
+    expect((await result).missingPermissions).toEqual(['editProducts']);
+  });
+
   it('asks to sign in on a 401 instead of the server text', async () => {
     const { api, http } = setup();
     const result = failure(firstValueFrom(api.put(apiPath`projects/acme`, {})));
@@ -65,7 +89,27 @@ describe('ApiService errors', () => {
     http.expectOne(() => true).flush('Too Many Requests! Wait for 6s', { status: 429, statusText: 'Too Many Requests', headers: { 'retry-after': '6' } });
     const error = await result;
     expect(error.retryAfterSeconds).toBe(6);
-    expect(error.message).toBe('Too many requests. Try again after 6 seconds.');
+    expect(error.message).toBe('Too many requests. Try again in 6 seconds.');
+  });
+
+  it.each([
+    ['The server is already checking another program. Try again after the time in the Retry-After header.', 'The server is already checking another program. Try again in 10 seconds.'],
+    ['The upstream cache is slow. See the Retry-After field.', 'The upstream cache is slow. Try again in 10 seconds.'],
+    ['The server is busy', 'The server is busy. Try again in 10 seconds.'],
+    [undefined, 'The server is not available. Try again in 10 seconds.'],
+    ['The server is busy with password checks. Wait for the duration in the Retry-After header. Then try again.', 'The server is busy with password checks. Try again in 10 seconds.'],
+  ])('names the seconds instead of the header of the answer: %s', async (message, shown) => {
+    const { api, http } = setup();
+    const result = failure(firstValueFrom(api.post(apiPath`projects/acme/lock-file-parsers`, {})));
+    http.expectOne(() => true).flush({ error: true, code: 'service_unavailable', message }, { status: 503, statusText: 'Service Unavailable', headers: { 'retry-after': '10' } });
+    expect((await result).message).toBe(shown);
+  });
+
+  it('keeps the text of a 503 without a waiting time', async () => {
+    const { api, http } = setup();
+    const result = failure(firstValueFrom(api.post(apiPath`projects/acme/lock-file-parsers`, {})));
+    http.expectOne(() => true).flush({ error: true, code: 'service_unavailable', message: "The server couldn't start the compiler" }, { status: 503, statusText: 'Service Unavailable' });
+    expect((await result).message).toBe("The server couldn't start the compiler");
   });
 
   it('fails a request whose answer has no body, so the page shows an error instead of crashing', async () => {

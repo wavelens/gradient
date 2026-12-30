@@ -18,6 +18,7 @@
   font-weight: 400;
   letter-spacing: 0.02em;
   text-transform: uppercase;
+  white-space: nowrap;
   background: color-mix(in srgb, var(--phase-color) 18%, transparent);
   transition: color $transition-base, background $transition-base;
 
@@ -27,4 +28,18 @@
   &[data-phase='waiting'] { color: var(--gr-status-warning-text); }
   &[data-phase='queued'] { color: var(--gr-text-secondary); background: transparent; outline: 1px dashed var(--gr-border); outline-offset: -1px; }
   &[data-phase='running'] { color: var(--gr-status-info-text); }
+
+  &[data-phase='action-needed'] {
+    color: var(--gr-status-warning-text);
+
+    gr-status-icon { color: inherit; }
+  }
+
+  &.has-no-background {
+    background: transparent;
+
+    &:not([data-phase='action-needed']) { color: var(--gr-text-secondary); }
+  }
 }
+
+.label { align-self: baseline; }

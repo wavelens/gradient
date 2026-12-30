@@ -1,0 +1,75 @@
+<!--
+  SPDX-FileCopyrightText: 2026 Wavelens GmbH <info@wavelens.io>
+
+  SPDX-License-Identifier: AGPL-3.0-only
+-->
+
+<gr-page-layout width="settings" [breadcrumb]="breadcrumb()" title="SBOM">
+  <app-settings-access-state-badge slot="after-title" [access]="pageAccess()" kind="project" permission="editProducts" showReadOnlyNote />
+  <app-project-settings-navigation slot="settings-navigation" [projectUrlName]="project" />
+  <gr-load-state
+    [loading]="!form() && !loadError()"
+    [empty]="!form()"
+    [error]="loadError()"
+    loadingMessage="Loading SBOM settings..."
+    errorTitle="Failed to load the SBOM settings"
+    (retry)="load()"
+  >
+    @if (form(); as values) {
+      <gr-settings-section>
+        <div class="gr-form-group">
+          <div class="gr-form-group-heading-row">
+            <h2>Manufacturer</h2>
+            @if (manufacturer()?.managed) {
+              <app-server-configuration-managed-lock-button />
+            }
+          </div>
+          <gr-form-field label="Company" for="sbom-company">
+            <input grInput id="sbom-company" autocomplete="organization" [ngModel]="values.company" (ngModelChange)="change({ company: $event })"
+                   [appManagedDisable]="companyAccess()" (keyup.enter)="save()" />
+          </gr-form-field>
+          <gr-form-field label="Email or website" for="sbom-contact" [invalid]="!!contact.touched && !!contactError()" [error]="contactError() ?? ''">
+            <input #contact="ngModel" grInput id="sbom-contact" autocomplete="off" placeholder="info@example.com" [ngModel]="values.contact" (ngModelChange)="change({ contact: $event })"
+                   [appManagedDisable]="companyAccess()" (keyup.enter)="save()" />
+          </gr-form-field>
+          <gr-form-field label="Security contact" for="sbom-security-contact"
+                         hint="Customers see this on the customer page, so they can report security issues. The page shows the email address or website above when the field is empty."
+                         [invalid]="!!securityContact.touched && !!securityContactError()" [error]="securityContactError() ?? ''">
+            <input #securityContact="ngModel" grInput id="sbom-security-contact" autocomplete="off" placeholder="security@example.com"
+                   [ngModel]="values.securityContact" (ngModelChange)="change({ securityContact: $event })" [appManagedDisable]="companyAccess()" (keyup.enter)="save()" />
+          </gr-form-field>
+          <gr-form-field label="PGP public key" for="sbom-report-encryption-key"
+                         hint="Customers can copy this key from the customer page to encrypt reports about security issues. The page only shows the key, if the project has a security contact, an email address or a website. Paste the text of the exported public key."
+                         [invalid]="!!pgpPublicKeyError()" [error]="pgpPublicKeyError() ?? ''">
+            <textarea grInput id="sbom-report-encryption-key" rows="4" autocomplete="off" spellcheck="false" placeholder="-----BEGIN PGP PUBLIC KEY BLOCK-----"
+                      [ngModel]="values.reportEncryptionKey" (beforeinput)="preventPrivateKeyInput($event)" (ngModelChange)="onPgpPublicKeyChange($event)" [appManagedDisable]="companyAccess()"></textarea>
+          </gr-form-field>
+        </div>
+        <div class="gr-form-group">
+          <h2>Signature</h2>
+          <gr-form-field label="Signing cache" for="sbom-signing-cache" [hint]="signingCacheHint()">
+            <gr-select inputId="sbom-signing-cache" [options]="signingCacheOptions()" [ngModel]="values.signingCache" (ngModelChange)="change({ signingCache: $event })"
+                       [appManagedDisable]="signingCacheAccess()" />
+          </gr-form-field>
+        </div>
+        @if (error(); as message) {
+          <gr-message-banner type="error">{{ message }}</gr-message-banner>
+        }
+        @if (canSave()) {
+          <div class="gr-form-actions">
+            <button grButton label="Save Changes" icon="check" [loading]="saving()" [disabled]="!unsaved.changed()"
+                    [disabledReason]="fieldError()" (click)="save()"></button>
+          </div>
+        }
+      </gr-settings-section>
+
+      <app-project-licenses-section
+        [project]="project" [canEdit]="productsAccess().canEdit" [(licenses)]="licenses"
+        [savedCompany]="manufacturer()?.name ?? ''" [typedCompany]="values.company" [companySetByConfig]="!!manufacturer()?.managed"
+        (companySaved)="showCompanySavedWithLicense($event)"
+      />
+      <app-lock-file-readers-section [project]="project" [canEdit]="productsAccess().canEdit" [(readers)]="readers" />
+      <app-file-pattern-section [project]="project" [canEdit]="productsAccess().canEdit" [(filePatterns)]="filePatterns" />
+    }
+  </gr-load-state>
+</gr-page-layout>

@@ -8,7 +8,10 @@
 
 .search-trigger {
   @media (max-width: $breakpoint-md) {
-    width: auto;
+    justify-content: center;
+    width: $control-height;
+    height: $control-height;
+    padding: 0;
 
     span,
     kbd {

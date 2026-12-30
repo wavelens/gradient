@@ -20,3 +20,4 @@ export * from './repository';
 export * from './status-phase';
 export * from './waiting-reason';
 export * from './next-poll';
+export * from './open-or-download-release-sbom';

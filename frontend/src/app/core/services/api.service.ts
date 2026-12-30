@@ -10,7 +10,7 @@ import { Observable, from, throwError } from 'rxjs';
 import { map, catchError, switchMap } from 'rxjs/operators';
 import { environment } from '@environments/environment';
 import { ApiPath } from './api-path';
-import { ApiResponse } from '@core/models';
+import { ApiResponse, ErrorResponseBody } from '@core/models';
 import { plural } from '@shared/text';
 
 /// A failed request, carrying the status so a caller can tell "the server said
@@ -22,6 +22,9 @@ export class ApiError extends Error {
     readonly status: number,
     readonly code?: string,
     readonly retryAfterSeconds?: number,
+    readonly existingReleaseId?: string,
+    readonly publishedSbomCount?: number,
+    readonly missingPermissions: readonly string[] = [],
   ) {
     super(message);
     this.name = 'ApiError';
@@ -31,6 +34,11 @@ export class ApiError extends Error {
   /// request itself was rejected.
   get unreachable(): boolean {
     return [0, 429, 502, 503, 504].includes(this.status);
+  }
+
+  get isReplyLost(): boolean {
+    const isServerBusy = this.status === 503 && !!this.retryAfterSeconds;
+    return this.status === 0 || (this.status >= 500 && !isServerBusy);
   }
 }
 
@@ -60,8 +68,8 @@ export function parseRetryAfterHeaderToMilliseconds(headers: HttpHeaders | undef
   return Number.isFinite(milliseconds) ? Math.max(0, milliseconds) : undefined;
 }
 
-function statusMessage(status: number, retryAfterSeconds?: number): string {
-  if (status === 429 && retryAfterSeconds) return `Too many requests. Try again after ${plural(retryAfterSeconds, 'second')}.`;
+function statusMessage(status: number, hasWaitTime = false): string {
+  if (hasWaitTime) return status === 429 ? 'Too many requests.' : 'The server is not available.';
   if (STATUS_MESSAGES[status]) return STATUS_MESSAGES[status];
   return status >= 500 ? 'The server failed to process the request. Try again later.' : 'The server rejected the request.';
 }
@@ -71,9 +79,26 @@ function readErrorCode(body: unknown): string | undefined {
   return typeof code === 'string' && code ? code : undefined;
 }
 
+function readExistingReleaseId(body: unknown): string | undefined {
+  return (body as Partial<ErrorResponseBody> | null)?.existing_release ?? undefined;
+}
+
+function readPublishedSbomCount(body: unknown): number | undefined {
+  return (body as Partial<ErrorResponseBody> | null)?.published_sboms ?? undefined;
+}
+
+function readMissingPermissions(body: unknown): string[] {
+  return (body as Partial<ErrorResponseBody> | null)?.missing_permissions ?? [];
+}
+
 function serverMessage(body: unknown): string | undefined {
   const message = (body as { message?: unknown } | null)?.message;
   return typeof message === 'string' && message ? message : undefined;
+}
+
+function nameWaitTime(message: string, seconds: number): string {
+  const text = message.replace(/[^.]*\bRetry-After\b.*/is, '').trim();
+  return `${text}${/[.!?]$/.test(text) ? '' : '.'} Try again in ${plural(seconds, 'second')}.`;
 }
 
 export function isSessionEndedUnauthorizedResponse(status: number, body: unknown): boolean {
@@ -85,9 +110,13 @@ export function isSessionEndedUnauthorizedResponse(status: number, body: unknown
 function toApiError(error: HttpErrorResponse, body: unknown = error.error): ApiError {
   const code = readErrorCode(body);
   const sessionEnded = isSessionEndedUnauthorizedResponse(error.status, body);
-  const retryAfterMilliseconds = error.status === 429 ? parseRetryAfterHeaderToMilliseconds(error.headers) : undefined;
+  const retryAfterMilliseconds = [429, 503].includes(error.status) ? parseRetryAfterHeaderToMilliseconds(error.headers) : undefined;
   const retryAfterSeconds = retryAfterMilliseconds === undefined ? undefined : Math.max(1, Math.ceil(retryAfterMilliseconds / 1000));
-  return new ApiError((sessionEnded ? undefined : serverMessage(body)) ?? statusMessage(error.status, retryAfterSeconds), error.status, code, retryAfterSeconds);
+  const text = (sessionEnded ? undefined : serverMessage(body)) ?? statusMessage(error.status, !!retryAfterSeconds);
+  const message = retryAfterSeconds ? nameWaitTime(text, retryAfterSeconds) : text;
+  return new ApiError(
+    message, error.status, code, retryAfterSeconds, readExistingReleaseId(body), readPublishedSbomCount(body), readMissingPermissions(body),
+  );
 }
 
 function parseJson(text: string): unknown {

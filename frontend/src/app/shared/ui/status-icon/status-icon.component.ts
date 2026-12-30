@@ -63,6 +63,8 @@ function motionAllowed(): boolean {
           <path class="glyph slash" pathLength="1" d="M8.6 15.4l6.8-6.8" />
           <path class="glyph bar" pathLength="1" d="M10.2 9.2v5.6" />
           <path class="glyph bar second" pathLength="1" d="M13.8 9.2v5.6" />
+          <path class="glyph exclamation" pathLength="1" d="M12 7.6v5" />
+          <path class="glyph exclamation second" pathLength="1" d="M12 16v.01" />
         </svg>
       </span>
     </span>

@@ -131,6 +131,7 @@ describe('phase colours', () => {
     ['running', 'info', '--gr-graph-running'],
     ['waiting', 'warning', '--gr-status-warning'],
     ['success', 'success', '--gr-graph-success'],
+    ['action-needed', 'warning', '--gr-status-action-needed'],
     ['failure', 'danger', '--gr-graph-danger'],
     ['aborted', 'neutral', '--gr-text-secondary'],
   ])('display %s in the color of the %s badge', (phase, severity, role) => {

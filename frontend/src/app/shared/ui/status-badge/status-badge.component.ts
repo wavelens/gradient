@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-import { Component, input, computed, ChangeDetectionStrategy } from '@angular/core';
+import { Component, input, computed, booleanAttribute, ChangeDetectionStrategy } from '@angular/core';
 import { PHASE_COLOR, type StatusPhase } from '@shared/evaluation';
 import { StatusIconComponent } from '../status-icon/status-icon.component';
 
@@ -13,9 +13,9 @@ import { StatusIconComponent } from '../status-icon/status-icon.component';
   standalone: true,
   imports: [StatusIconComponent],
   template: `
-    <span class="status-badge" [attr.data-phase]="phase()" [style.--phase-color]="statusPhaseColor()">
+    <span class="status-badge" [class.has-no-background]="noBackground()" [attr.data-phase]="phase()" [style.--phase-color]="statusPhaseColor()">
       <gr-status-icon [phase]="phase()" [prioritized]="prioritized()" size="sm" />
-      {{ label() }}
+      <span class="label">{{ label() }}</span>
     </span>
   `,
   changeDetection: ChangeDetectionStrategy.Eager,
@@ -25,5 +25,6 @@ export class StatusBadgeComponent {
   phase = input.required<StatusPhase>();
   label = input.required<string>();
   prioritized = input(false);
+  noBackground = input(false, { transform: booleanAttribute });
   protected readonly statusPhaseColor = computed(() => PHASE_COLOR[this.phase()]);
 }

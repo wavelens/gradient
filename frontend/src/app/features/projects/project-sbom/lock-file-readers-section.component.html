@@ -1,0 +1,71 @@
+<!--
+  SPDX-FileCopyrightText: 2026 Wavelens GmbH <info@wavelens.io>
+
+  SPDX-License-Identifier: AGPL-3.0-only
+-->
+
+<gr-bordered-row-list title="Lock file readers" emptyText="Settings for lock files that Gradient can't read without help.">
+  @if (canEdit()) {
+    <button slot="actions" grButton label="Add reader" icon="add" severity="secondary" size="small" (click)="open(null)"></button>
+  }
+  @for (reader of ownReaders(); track reader.id) {
+    <app-project-sbom-row
+      [name]="reader.file_pattern" isNameMonospace [description]="describeLockFileReader(reader)" [managed]="reader.managed" [canEdit]="canEdit()"
+      (editOrViewRequested)="open(reader)" (deletePressed)="delete(reader)"
+    />
+  }
+  @if (builtInReaders().length) {
+    <details slot="footer">
+      <summary>Built in ({{ builtInReaders().length }})</summary>
+      <ul>
+        @for (reader of builtInReaders(); track reader.file_pattern) {
+          <li class="mono">{{ reader.file_pattern }}</li>
+        }
+      </ul>
+    </details>
+  }
+</gr-bordered-row-list>
+
+<gr-dialog
+  #dialog
+  width="560px"
+  [header]="editedReader() ? 'Edit reader' : 'Add reader'"
+  [(visible)]="dialogOpen"
+  [error]="error()"
+  [busy]="saving()"
+  [confirmDiscard]="changes.changed()"
+>
+  <div class="gr-form-group">
+    <gr-form-field label="For files named" for="reader-file-pattern" [invalid]="!!filePatternError()" [error]="filePatternError() ?? ''">
+      <input grInput id="reader-file-pattern" autocomplete="off" placeholder="custom.lock" [(ngModel)]="filePattern" (keyup.enter)="save()" />
+    </gr-form-field>
+    <gr-form-field label="Only in package" for="reader-package">
+      <input grInput id="reader-package" autocomplete="off" placeholder="All packages" [(ngModel)]="packageName" (keyup.enter)="save()" />
+    </gr-form-field>
+    <gr-form-field label="Read with">
+      <gr-select-button ariaLabel="Read with" [allowEmpty]="false" [options]="modes()" [(ngModel)]="mode" />
+    </gr-form-field>
+    @switch (mode()) {
+      @case ('columns') {
+        <gr-form-field>
+          <app-file-chooser label="Choose sample file" [file]="sample()" (fileChange)="chooseSample($event)" />
+        </gr-form-field>
+        @if (sampleFile(); as file) {
+          <app-lock-file-column-meaning-chooser [file]="file" [(settings)]="columns" (useProgram)="switchToProgramUpload()" />
+        }
+      }
+      @case ('program') {
+        <gr-form-field [invalid]="!!programError()" [error]="programError() ?? ''">
+          <app-file-chooser label="Choose program" accept=".wasm" [file]="programFile()" (fileChange)="checkWasmBeforeUpload($event)" />
+        </gr-form-field>
+        @if (dialogOpen()) {
+          <app-lock-file-reader-preview [project]="project()" [program]="programContent() ? programFile() : null" />
+        }
+      }
+    }
+  </div>
+  <div grDialogFooter>
+    <button grButton label="Cancel" severity="secondary" [disabled]="saving()" (click)="dialog.close()"></button>
+    <button grButton icon="check" [label]="editedReader() ? 'Save' : 'Add'" [loading]="saving()" [disabledReason]="saveError()" (click)="save()"></button>
+  </div>
+</gr-dialog>

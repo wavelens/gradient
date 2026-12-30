@@ -183,6 +183,12 @@ describe('ProjectDetailComponent header', () => {
     expect(headerHrefs(render(true, undefined, { role: null, permissions: [] }).root)).not.toContain('/project/acme/settings');
   });
 
+  it('a user with only editProducts sees the Settings button and lands on SBOM', () => {
+    const { root } = render(true, undefined, { role: 'Release manager', permissions: ['viewProject', 'editProducts'] });
+    const settings = Array.from(root.querySelectorAll('[slot="actions"] a[grButton]')).find((link) => link.textContent?.includes('Settings'));
+    expect(settings?.getAttribute('href')).toBe('/project/acme/sbom');
+  });
+
   it('gives a viewer neither Settings nor Connect repository', () => {
     const { root } = render(true, undefined, { role: 'View', permissions: ['viewProject'] });
     const labels = Array.from(root.querySelectorAll('[slot="actions"] [grButton]')).map((el) => el.querySelector('.gr-button__label')?.textContent?.trim());
@@ -265,6 +271,12 @@ describe('ProjectDetailComponent connect repository', () => {
     const createTaskLinks = Array.from(root.querySelectorAll('[slot="actions"] a')).filter((a) => a.textContent?.includes('Create task'));
     expect(createTaskLinks.map((a) => a.getAttribute('href'))).toEqual(hrefs);
     expect(root.querySelector('app-add-repository')).toBeNull();
+  });
+
+  it.each([[true, ['/project/acme/releases']], [false, []]])('with products (%s) links to the releases %j, also for a stranger', (has_products, hrefs) => {
+    const { root } = render(false, undefined, { role: null, permissions: [], has_products });
+    const releases = [...root.querySelectorAll('[slot="actions"] a')].filter((link) => link.textContent?.includes('Releases'));
+    expect(releases.map((link) => link.getAttribute('href'))).toEqual(hrefs);
   });
 
   it('tells view-only members whom to ask instead of offering the flow', async () => {

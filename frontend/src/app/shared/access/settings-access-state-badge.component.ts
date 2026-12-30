@@ -40,7 +40,7 @@ let chipInstanceIdCounter = 0;
 })
 export class SettingsAccessStateBadgeComponent {
   access = input.required<AccessState | null | undefined>();
-  kind = input.required<'project' | 'cache' | 'team' | 'task'>();
+  kind = input.required<'project' | 'cache' | 'team' | 'task' | 'product'>();
   showReadOnlyNote = input(false, { transform: booleanAttribute });
   permission = input<Permission | CachePermission>();
 
@@ -58,7 +58,7 @@ export class SettingsAccessStateBadgeComponent {
       };
     }
     if (!this.showReadOnlyNote() || access.canEdit) return null;
-    const settingsEditors = getMembersWithPermissionPhrase(kind === 'task' ? 'project' : kind, this.permission());
+    const settingsEditors = getMembersWithPermissionPhrase(kind === 'task' || kind === 'product' ? 'project' : kind, this.permission());
     return { label: 'Read-only', lockIcon: false, tooltip: `Only the ${settingsEditors} can change these settings.` };
   });
 }

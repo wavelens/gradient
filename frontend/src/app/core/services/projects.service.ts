@@ -7,7 +7,7 @@
 import { Injectable, inject } from '@angular/core';
 import { EMPTY, Observable, expand, map, reduce } from 'rxjs';
 import { ApiService } from './api.service';
-import { apiPath } from './api-path';
+import { apiPath, appendQueryParams } from './api-path';
 import {
   Paginated,
   RoleListResponse_ProjectRoleOwner,
@@ -83,8 +83,8 @@ export class ProjectsService {
     return this.api.patch<string>(apiPath`projects/${name}`, data);
   }
 
-  deleteProject(name: string): Observable<string> {
-    return this.api.delete<string>(apiPath`projects/${name}`);
+  deleteProject(name: string, publishedSbomCount: number): Observable<string> {
+    return this.api.delete<string>(appendQueryParams(apiPath`projects/${name}`, { delete_published_sboms: publishedSbomCount || undefined }));
   }
 
   getAccess(project: string): Observable<PersonWithAccessToProjectOrCache[]> {

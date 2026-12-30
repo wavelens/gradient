@@ -19,12 +19,18 @@ const projectSettingsChangePermissions: readonly Permission[] = [
   'manageProjectApiAndLoginKeys',
   'manageWebhooks',
   'manageNotices',
+  'editProducts',
 ];
 
 const taskSettingsChangePermissions: readonly Permission[] = ['editTask', 'manageTriggers', 'manageActions'];
 
 export function canOpenProjectSettings(projectOrTask: Pick<WithPermissions<Permission>, 'permissions'> | null | undefined): boolean {
   return projectSettingsChangePermissions.some((permission) => projectOrTask?.permissions.includes(permission));
+}
+
+export function getSettingsButtonTarget(project: Pick<WithPermissions<Permission>, 'permissions'>): 'settings' | 'sbom' {
+  const usable = projectSettingsChangePermissions.filter((permission) => project.permissions.includes(permission));
+  return usable.length === 1 && usable[0] === 'editProducts' ? 'sbom' : 'settings';
 }
 
 export function canOpenTaskSettings(task: Pick<WithPermissions<Permission>, 'permissions'> | null | undefined): boolean {

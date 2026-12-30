@@ -12,6 +12,7 @@ import type { EventEnvelope, BuildProgressPhase, EvaluationProgress } from '@cor
 
 export type LiveEvent = EventEnvelope<{
   task?: string | null;
+  release?: string;
   evaluation_id?: string;
   build_id?: string;
   derivation_build?: string;

@@ -33,7 +33,7 @@ import {
 import { LabelHelpComponent, formatEntityLabel } from '@shared/ui';
 import { RelativeTimePipe, ServerTimestampToLocalDateTimePipe } from '@shared/text';
 import { AccessService, ManagedDisableDirective, ServerConfigurationManagedLockButtonComponent, SettingsAccessStateBadgeComponent, requestIfProjectMember, isViewerProjectMember, injectSaveSettingsWithPrivateToPublicConfirmation } from '@shared/access';
-import { ConfirmRequest, ConfirmService } from '@shared/confirm';
+import { ConfirmRequest, ConfirmService, confirmDeleteWithPublishedSboms } from '@shared/confirm';
 import { RenameUrlNameComponent, maxDisplayNameCharacterCount, nameAvailability, splitLines, unsavedChanges } from '@shared/forms';
 import { CanComponentDeactivate } from '@core/guards/unsaved-changes.guard';
 import { GitHttpsCredentialResponse, GitSshHostKeyResponse, PatchProjectRequest, ProjectResponse, accessTo } from '@core/models';
@@ -329,21 +329,17 @@ export class ProjectSettingsComponent implements OnInit, CanComponentDeactivate 
   }
 
   deleteProject(): void {
-    this.confirm
-      .confirm({
-        title: 'Delete project',
-        target: formatEntityLabel({ display_name: this.project()?.display_name, name: this.projectName }),
-        consequence:
-          "The project's tasks, evaluations, builds, logs, secrets, workers and members are deleted.",
-        isIrreversible: true,
-        confirmLabel: 'Delete',
-        failure: 'Project deletion failed.',
-        action: () => this.projectsService.deleteProject(this.projectName),
-      })
-      .subscribe(() => {
-        this.notify.success('Project deleted');
-        this.router.navigateByUrl(links.projects());
-      });
+    confirmDeleteWithPublishedSboms(this.confirm, 'project', {
+      title: 'Delete project',
+      target: formatEntityLabel({ display_name: this.project()?.display_name, name: this.projectName }),
+      consequence: "The project's tasks, evaluations, builds, logs, secrets, workers and members are deleted.",
+      isIrreversible: true,
+      confirmLabel: 'Delete',
+      failure: 'Project deletion failed.',
+    }, (publishedSbomCount) => this.projectsService.deleteProject(this.projectName, publishedSbomCount)).subscribe(() => {
+      this.notify.success('Project deleted');
+      this.router.navigateByUrl(links.projects());
+    });
   }
 
   regenerateSSHKey(): void {
