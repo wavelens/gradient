@@ -33,7 +33,8 @@ pub use self::debug_info::{BuildIdEntry, scan_build_ids};
 pub use self::digest::{
     ClientClaimedNarUploadHashesAndSizes, ServerComputedNarAndCompressedFileHashesAndSizes,
     UploadedStorePathAndContentAddress, VerifyError, compress_nar_and_compute_hashes_and_sizes,
-    file_hash_sri, verify_zstd_nar_stream_sha256_and_sizes_against_claims,
+    file_hash_sri, verify_received_nar_file_against_claims,
+    verify_zstd_nar_stream_sha256_and_sizes_against_claims,
 };
 #[cfg(feature = "testing")]
 pub use self::digest::{

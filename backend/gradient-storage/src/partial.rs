@@ -8,10 +8,15 @@ use std::io::SeekFrom;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
+use crate::digest::CompressedNarCheck;
 use crate::slow_disk::warn_when_saving_is_slow;
 use anyhow::{Context, Result, bail};
 use bytes::{Bytes, BytesMut};
-use tokio::io::{AsyncSeekExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
+use tokio::sync::watch;
+use tokio_util::io::StreamReader;
+
+const READ_BYTES: usize = 256 * 1024;
 
 static CLAIM_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -30,10 +35,11 @@ pub struct StagedFile {
 pub struct PartialWriter {
     file: tokio::fs::File,
     path: PathBuf,
-    len: u64,
+    received: watch::Sender<u64>,
     resumed: bool,
     retained: Option<BytesMut>,
     retain_up_to: u64,
+    check: Option<CompressedNarCheck>,
 }
 
 impl PartialWriter {
@@ -42,19 +48,32 @@ impl PartialWriter {
     }
 
     pub fn len(&self) -> u64 {
-        self.len
+        *self.received.borrow()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.len == 0
+        self.len() == 0
+    }
+
+    pub async fn start_check(&mut self) -> Result<()> {
+        let file = tokio::fs::File::open(&self.path)
+            .await
+            .context("open partial for its check")?;
+        self.check = Some(CompressedNarCheck::start(read_written_bytes(
+            file,
+            self.received.subscribe(),
+        )));
+        Ok(())
+    }
+
+    pub fn take_check(&mut self) -> Option<CompressedNarCheck> {
+        self.check.take()
     }
 
     pub async fn append(&mut self, offset: u64, data: &[u8]) -> Result<()> {
-        if offset != self.len {
-            bail!(
-                "non-contiguous partial append: offset {offset} != len {}",
-                self.len
-            );
+        let len = self.len();
+        if offset != len {
+            bail!("non-contiguous partial append: offset {offset} != len {len}");
         }
 
         self.file
@@ -63,38 +82,64 @@ impl PartialWriter {
             .context("write partial chunk")?;
         self.file.flush().await.context("flush partial chunk")?;
         if let Some(buf) = self.retained.as_mut() {
-            if self.len + data.len() as u64 > self.retain_up_to {
+            if len + data.len() as u64 > self.retain_up_to {
                 self.retained = None;
             } else {
                 buf.extend_from_slice(data);
             }
         }
 
-        self.len += data.len() as u64;
+        self.received.send_replace(len + data.len() as u64);
         Ok(())
     }
 
-    pub async fn finish(mut self) -> Result<StagedFile> {
-        self.file.flush().await.context("flush partial")?;
-        warn_when_saving_is_slow(self.file.sync_data())
+    pub async fn finish(self) -> Result<StagedFile> {
+        let (file, staged) = self.close().await?;
+        warn_when_saving_is_slow(file.sync_data())
             .await
             .context("Sync partial data to disk")?;
-        self.finish_without_fsync().await
+        Ok(staged)
     }
 
-    pub async fn finish_without_fsync(mut self) -> Result<StagedFile> {
+    pub async fn finish_without_fsync(self) -> Result<StagedFile> {
+        Ok(self.close().await?.1)
+    }
+
+    async fn close(mut self) -> Result<(tokio::fs::File, StagedFile)> {
         self.file.flush().await.context("flush partial")?;
-        Ok(StagedFile {
+        let staged = StagedFile {
+            len: self.len(),
             path: self.path,
-            len: self.len,
             bytes: self.retained.map(BytesMut::freeze),
-        })
+        };
+        Ok((self.file, staged))
     }
 
     pub async fn discard(self) -> Result<()> {
         remove_if_present(&self.path).await?;
         remove_if_present(&self.path.with_extension("token")).await
     }
+}
+
+fn read_written_bytes(
+    file: tokio::fs::File,
+    received: watch::Receiver<u64>,
+) -> impl AsyncRead + Send + Unpin {
+    StreamReader::new(Box::pin(futures::stream::try_unfold(
+        (file, received, 0),
+        |(mut file, mut received, read)| async move {
+            let Ok(len) = received.wait_for(|len| *len > read).await.map(|len| *len) else {
+                return Ok(None);
+            };
+            let mut chunk = BytesMut::with_capacity(READ_BYTES);
+            (&mut file).take(len - read).read_buf(&mut chunk).await?;
+            if chunk.is_empty() {
+                return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof));
+            }
+            let read = read + chunk.len() as u64;
+            Ok(Some((chunk.freeze(), (file, received, read))))
+        },
+    )))
 }
 
 impl PartialStore {
@@ -184,10 +229,11 @@ impl PartialStore {
         Ok(PartialWriter {
             file,
             path,
-            len: resume_from,
+            received: watch::Sender::new(resume_from),
             resumed: resume_from > 0,
             retained: (resume_from == 0 && retain_up_to > 0).then(BytesMut::new),
             retain_up_to,
+            check: None,
         })
     }
 
@@ -499,6 +545,45 @@ mod tests {
             .unwrap();
         assert_eq!(staged.len, 11);
         assert_eq!(tokio::fs::read(&staged.path).await.unwrap(), b"hello world");
+    }
+
+    #[tokio::test]
+    async fn the_check_reads_the_received_bytes_of_every_connection_until_the_end() {
+        let (_d, s) = store();
+        let nar = vec![7u8; 3 << 20];
+        let compressed = zstd::encode_all(nar.as_slice(), 1).unwrap();
+        let (first, rest) = compressed.split_at(compressed.len() / 3);
+        let mut interrupted = s.open_writer("k", "tok", 0, 0).await.unwrap();
+        interrupted.append(0, first).await.unwrap();
+        drop(interrupted);
+
+        let mut w = s
+            .open_writer("k", "tok", first.len() as u64, 0)
+            .await
+            .unwrap();
+        w.start_check().await.unwrap();
+        for chunk in rest.chunks(7) {
+            w.append(w.len(), chunk).await.unwrap();
+            tokio::task::yield_now().await;
+        }
+        let check = w.take_check().expect("the check was started");
+        let staged = w.finish().await.unwrap();
+        assert_eq!(staged.len, compressed.len() as u64);
+        let (file_hash, nar_hash) = (
+            crate::file_hash_sri(&compressed),
+            crate::file_hash_sri(&nar),
+        );
+        let digest = check
+            .wait_for_verified_digest(&crate::ClientClaimedNarUploadHashesAndSizes {
+                file_hash: &file_hash,
+                file_size: compressed.len() as u64,
+                nar_hash: &nar_hash,
+                nar_size: nar.len() as u64,
+                claimed_store_path_references: &[],
+                uploaded_nar_with_stated_content_address_to_check: None,
+            })
+            .await;
+        assert!(digest.is_some());
     }
 
     #[tokio::test]

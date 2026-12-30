@@ -726,10 +726,13 @@ impl UploadTransferOpener {
                 } else {
                     received
                 };
-                let writer = self
+                let mut writer = self
                     .partials
                     .open_writer(&partial, &token, received, self.retain_up_to)
                     .await?;
+                if matches!(key, ObjectKey::Nar(_)) {
+                    writer.start_check().await?;
+                }
                 (
                     GrantTarget::Passthrough {
                         resume_offset: received,
