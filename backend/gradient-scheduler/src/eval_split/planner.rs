@@ -22,7 +22,7 @@ pub struct SplitParams {
     pub max_members: usize,
     pub subprocesses: usize,
     pub round_trip_ms: f64,
-    pub companion_setup_ms: f64,
+    pub margin_ms: f64,
 }
 
 impl Default for SplitParams {
@@ -31,7 +31,7 @@ impl Default for SplitParams {
             max_members: 1,
             subprocesses: 1,
             round_trip_ms: 250.0,
-            companion_setup_ms: 10_000.0,
+            margin_ms: 10_000.0,
         }
     }
 }
@@ -123,16 +123,34 @@ fn predict_divided_ms_from_package_costs(
 ) -> Option<f64> {
     let listed = listed_from_history(costs);
     let index = CostIndex::new(costs);
-    let predicted_ms = |members| {
-        let shards = plan_shards(&index, &listed, members, params);
-        predict_wall_ms(costs, &shards, members, params)
-    };
-    let growth = predicted_ms(params.max_members) / predicted_ms(1);
-
-    costs
+    let startups = startup_times(costs);
+    let shards = |members| plan_shards(&index, &listed, members, params);
+    let slowest_entry_ms = slowest_entry_wall_ms(costs, &startups);
+    let stored_single_worker_ms =
+        one_member_wall_ms(&startups, &shards(1), params).max(slowest_entry_ms);
+    let measured_to_stored_ratio = costs
         .single_worker_lower_median_ms()
-        .map(|single_worker_ms| single_worker_ms * growth)
-        .filter(|ms| ms.is_finite())
+        .map(|single_worker_ms| single_worker_ms / stored_single_worker_ms)
+        .filter(|ratio| ratio.is_finite())?;
+
+    let divided_ms = simulate(
+        &startups,
+        &shards(params.max_members),
+        measured_to_stored_ratio,
+        params,
+    );
+
+    Some(divided_ms.max(slowest_entry_ms * measured_to_stored_ratio) + params.margin_ms)
+}
+
+fn slowest_entry_wall_ms(costs: &TaskEvalCosts, startups: &HashMap<&[String], f64>) -> f64 {
+    costs
+        .subtrees
+        .iter()
+        .map(|subtree| {
+            unpaid_startup_ms(startups, &mut HashSet::new(), &subtree.path) + subtree.ms_per_attr
+        })
+        .fold(0.0, f64::max)
 }
 
 pub fn plan_shards(
@@ -155,24 +173,12 @@ pub fn plan_shards(
     sets.into_iter().flat_map(|(_, shards)| shards).collect()
 }
 
-pub fn predict_wall_ms(
-    costs: &TaskEvalCosts,
-    shards: &[PlannedShard],
-    members: usize,
-    params: &SplitParams,
-) -> f64 {
-    let startups: HashMap<&[String], f64> = costs
+fn startup_times(costs: &TaskEvalCosts) -> HashMap<&[String], f64> {
+    costs
         .sets
         .iter()
         .map(|set| (set.path.as_slice(), set.startup_ms.unwrap_or(0.0)))
-        .collect();
-
-    if members <= 1 {
-        one_member_wall_ms(&startups, shards, params)
-    } else {
-        let repeated_by_others = DEFAULT_REPEATED_WORK_SHARE * (members - 1) as f64;
-        simulate(&startups, shards, 1.0 + repeated_by_others, members, params)
-    }
+        .collect()
 }
 
 pub fn listed_from_history(costs: &TaskEvalCosts) -> Vec<ListedSet> {
@@ -338,22 +344,22 @@ fn one_member_wall_ms(
 fn simulate(
     startups: &HashMap<&[String], f64>,
     shards: &[PlannedShard],
-    work_repeat_factor: f64,
-    members: usize,
+    measured_to_stored_ratio: f64,
     params: &SplitParams,
 ) -> f64 {
+    let members = params.max_members;
     let subprocesses = params.subprocesses.max(1) as f64;
+    let work_repeat_factor = 1.0 + DEFAULT_REPEATED_WORK_SHARE * (members - 1) as f64;
     let mut free_at_ms = vec![0.0; members];
     let mut paid: Vec<HashSet<&[String]>> = vec![HashSet::new(); members];
     for shard in shards {
         let member = first_free(&free_at_ms);
-        free_at_ms[member] += unpaid_startup_ms(startups, &mut paid[member], &shard.set);
-        free_at_ms[member] +=
-            shard.predicted_ms * work_repeat_factor / subprocesses + params.round_trip_ms;
+        let stored_ms = unpaid_startup_ms(startups, &mut paid[member], &shard.set)
+            + shard.predicted_ms * work_repeat_factor / subprocesses;
+        free_at_ms[member] += stored_ms * measured_to_stored_ratio + params.round_trip_ms;
     }
 
-    let last_ms = free_at_ms.iter().copied().fold(0.0, f64::max);
-    last_ms + params.companion_setup_ms
+    free_at_ms.iter().copied().fold(0.0, f64::max)
 }
 
 fn first_free(free_at_ms: &[f64]) -> usize {
@@ -500,6 +506,13 @@ mod tests {
         single_worker_ms: 27_100.0,
     };
 
+    const RECORDED_IN_CI: RecordedPackageSets = RecordedPackageSets {
+        startup_ms: [190.0, 0.0, 0.0],
+        perl_work_and_largest_ms: (11_470.0, 1783.0),
+        python_work_and_largest_ms: (40_470.0, 1172.0),
+        single_worker_ms: 24_920.0,
+    };
+
     fn measured(times: &[(i16, f64)]) -> BTreeMap<i16, WorkerCountSample> {
         times
             .iter()
@@ -527,6 +540,7 @@ mod tests {
             RAISED_BY_EARLIER_SPLIT,
             FASTER_WORKER,
             FASTER_WORKER_LATER,
+            RECORDED_IN_CI,
         ] {
             let costs = recorded.costs();
             for seats in 2..=4 {
@@ -534,6 +548,47 @@ mod tests {
                 assert_eq!(choice.members, 1, "{choice:.0?}");
             }
         }
+    }
+
+    #[test]
+    fn entry_points_stay_on_one_worker_when_split_not_faster_than_largest() {
+        for (count, entry_ms) in [(2, 60_000.0), (3, 40_000.0)] {
+            let costs = TaskEvalCosts {
+                last_times_by_worker_count: measured(&[(1, entry_ms)]),
+                ..flat_flake(&["packages"], 0.0, count, entry_ms)
+            };
+            let choice = choose_worker_count(&costs, &params(count));
+
+            assert_eq!(choice.members, 1, "{choice:.0?}");
+            assert!(choice.split_eval_ms.unwrap() > entry_ms, "{choice:.0?}");
+        }
+    }
+
+    #[test]
+    fn forecast_matches_measured_for_packages() {
+        let costs = RECORDED_IN_CI.costs();
+        for (seats, measured_ms) in [(2, 27_565.0), (3, 28_100.0), (4, 28_224.0)] {
+            let split_ms = choose_worker_count(&costs, &params(seats)).split_eval_ms;
+            let error = split_ms.unwrap() / measured_ms - 1.0;
+            assert!(error.abs() < 0.1, "{seats}: {split_ms:?} {measured_ms}");
+        }
+    }
+
+    #[test]
+    fn split_fixed_time_added_unscaled() {
+        let costs = TaskEvalCosts {
+            last_times_by_worker_count: measured(&[(1, 2659.0)]),
+            ..flat_flake(&["packages"], 0.0, 4, 108.0)
+        };
+        let split_ms = choose_worker_count(&costs, &params(2)).split_eval_ms;
+        let SplitParams {
+            margin_ms,
+            round_trip_ms,
+            ..
+        } = SplitParams::default();
+        let work_ms = split_ms.unwrap() - margin_ms - round_trip_ms;
+
+        assert!((2659.0..2.0 * 2659.0).contains(&work_ms), "{split_ms:?}");
     }
 
     #[test]
@@ -728,7 +783,7 @@ mod tests {
         assert_eq!(shards.len(), 1);
         assert_eq!(shards[0].predicted_ms, 3000.0);
         assert_eq!(
-            predict_wall_ms(&costs, &shards, 1, &params(1)),
+            one_member_wall_ms(&startup_times(&costs), &shards, &params(1)),
             3000.0 + 500.0 + 3000.0 / 4.0
         );
     }
