@@ -8,11 +8,11 @@ use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::Duration;
 
-use gradient_core::ServerState;
 use gradient_entity::evaluation::{self, EvaluationStatus};
 use gradient_fixtures::database::TestDatabase;
 use gradient_graph::testing;
 use gradient_types::ids::{EvaluationId, ProjectId};
+use gradient_util::shutdown::Shutdown;
 use gradient_wire::messages::{
     ClientMessage, GradientCapabilities, JobKind, RunningAssignment, ServerMessage,
 };
@@ -46,7 +46,7 @@ struct ServerRestartState {
 }
 
 struct RunningServer {
-    state: Arc<ServerState>,
+    shutdown: Shutdown,
     proto_url: String,
     runtime: ServerRuntime,
 }
@@ -75,7 +75,7 @@ impl ServerRestartState {
         let database = PgConnectOptions::new().database(self.db.name());
         let secret_path = self.secret_path.clone();
         let nar_upload_dir = Arc::clone(&self.nar_upload_dir);
-        let (state, proto_url) = runtime
+        let (shutdown, proto_url) = runtime
             .handle()
             .spawn(async move {
                 let pool = PgPoolOptions::new().connect_with(database).await.unwrap();
@@ -87,12 +87,12 @@ impl ServerRestartState {
                 )
                 .unwrap();
                 let proto_url = start_worker_server(&state).await.unwrap();
-                (state, proto_url)
+                (state.shutdown.clone(), proto_url)
             })
             .await
             .unwrap();
         RunningServer {
-            state,
+            shutdown,
             proto_url,
             runtime,
         }
@@ -305,7 +305,7 @@ async fn a_server_crash_loses_no_sent_evaluation_results() {
         );
     }
 
-    let stopped = server.state.shutdown.cancel_and_drain(DEADLINE).await;
+    let stopped = server.shutdown.cancel_and_drain(DEADLINE).await;
     assert!(stopped, "the server stops");
     drop(server.runtime);
     test.db.finish().await;
