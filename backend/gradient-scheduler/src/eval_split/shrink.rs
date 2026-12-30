@@ -91,7 +91,7 @@ impl Scheduler {
 
     async fn dissolve_split(&self, cluster: ClusterJobId) {
         match dissolve_split_cluster(&self.db.worker_db, cluster).await {
-            Ok(true) => self.forget_dissolved(vec![cluster]).await,
+            Ok(true) => self.forget_dissolved(&[cluster]).await,
             Ok(false) => {}
             Err(e) => {
                 warn!(%cluster, error = %e, "dissolving a split cluster without seats failed")

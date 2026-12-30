@@ -174,7 +174,10 @@ async fn lock_cluster_job_row(
     Ok(open_attempts == 0)
 }
 
-pub async fn dissolve_unplaced_clusters<C>(db: &C) -> Result<Vec<ClusterJobId>, DbErr>
+pub async fn dissolve_unplaced_clusters<C>(
+    db: &C,
+    this_server: ServerInstanceId,
+) -> Result<Vec<ClusterJobId>, DbErr>
 where
     C: ConnectionTrait + TransactionTrait<Transaction = DatabaseTransaction>,
 {
@@ -188,6 +191,9 @@ where
         .await?;
     let mut dissolved = Vec::new();
     for cluster in due {
+        if !can_shrink_or_dissolve_split_cluster(db, cluster, this_server).await? {
+            continue;
+        }
         let txn = db.begin().await?;
         if lock_cluster_job_row(&txn, cluster).await? {
             record_unsuccessful_split_time(&txn, cluster).await?;
@@ -878,7 +884,7 @@ mod tests {
 
         let finished_live = finish_cluster_job(&conn, running, ClusterJobStatus::Failed).await;
         let finished_done = finish_cluster_job(&conn, done, ClusterJobStatus::Failed).await;
-        let dissolved = dissolve_unplaced_clusters(&conn).await;
+        let dissolved = dissolve_unplaced_clusters(&conn, ServerInstanceId::now_v7()).await;
         let split_not_due = dissolve_split_cluster(&conn, not_due).await;
         let split_plain = dissolve_split_cluster(&conn, plain).await;
         let split_placed = dissolve_split_cluster(&conn, placed).await;
@@ -1134,7 +1140,9 @@ mod tests {
         }
 
         assert_eq!(
-            dissolve_unplaced_clusters(&conn).await.expect("dissolve"),
+            dissolve_unplaced_clusters(&conn, ServerInstanceId::now_v7())
+                .await
+                .expect("dissolve"),
             []
         );
         assert!(deadline().await > gradient_types::now());

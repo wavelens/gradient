@@ -1250,6 +1250,11 @@ async fn an_instance_without_seats_keeps_the_split_of_another_running_instance()
     assert_eq!(split_indexes(&case, c).await, vec![0, 1, 2]);
     assert!(second.waiting_cluster(c).await.is_some());
 
+    expire_split_evaluations(&case).await;
+    second.plan_clusters().await;
+
+    assert_eq!(split_indexes(&case, c).await, vec![0, 1, 2]);
+
     creator
         .release_lock_and_close_connection()
         .await
@@ -1289,6 +1294,42 @@ async fn an_assigned_evaluation_split_decision_records_no_worker_count() {
     assert_eq!(case.count(recorded).await, 0);
     case.stop_actors_and_delete_test_database_without_final_checks()
         .await;
+}
+
+#[tokio::test]
+async fn a_split_with_finished_wait_and_two_free_workers_is_placed_on_first_pass() {
+    let (c, e1, _) = cluster_ids();
+    let case = SchedulerCase::start(split_of_three(c, e1)).await;
+    set_split_creator(&case, case.scheduler.db.server_instance_id).await;
+    case.connect(W1, w_network_eval()).await;
+    case.connect(W2, w_eval()).await;
+    case.assign_queued_evals().await;
+    case.limit_above_used_returns_none(W1, JobKind::Flake).await;
+    case.limit_above_used_returns_none(W2, JobKind::Flake).await;
+    expire_split_evaluations(&case).await;
+
+    case.plan_clusters().await;
+
+    assert_eq!(split_indexes(&case, c).await, vec![0, 1]);
+    only_attempt(&case, c).await;
+    case.signals(W1);
+    case.signals(W2);
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn expired_split_without_placement_dissolves_same_pass() {
+    let (c, e1, _) = cluster_ids();
+    let case = SchedulerCase::start(split_of_three(c, e1)).await;
+    set_split_creator(&case, case.scheduler.db.server_instance_id).await;
+    expire_split_evaluations(&case).await;
+
+    case.plan_clusters().await;
+
+    assert!(case.db.rows::<cluster_job::Entity>().await.is_empty());
+    case.assign_queued_evals().await;
+    assert!(case.pending(&eval_key(e1)).await);
+    case.finish().await;
 }
 
 #[tokio::test]
@@ -1430,9 +1471,7 @@ async fn k34_a_planned_split_cluster_retried_after_its_place_deadline_is_not_dis
     let seated = two_workers_accept_member_jobs(&case).await;
     case.signals(W1);
     case.signals(W2);
-    case.db
-        .execute("UPDATE cluster_job SET dissolve_after = now() AT TIME ZONE 'UTC' - interval '1 second'")
-        .await;
+    expire_split_evaluations(&case).await;
     case.db
         .execute("UPDATE eval_split SET planned_at = now() AT TIME ZONE 'UTC'")
         .await;
@@ -2849,6 +2888,12 @@ async fn set_split_creator(case: &SchedulerCase, creator: ServerInstanceId) {
         .execute(&format!(
             "UPDATE cluster_job SET creator_server_instance = '{creator}'"
         ))
+        .await;
+}
+
+async fn expire_split_evaluations(case: &SchedulerCase) {
+    case.db
+        .execute("UPDATE cluster_job SET dissolve_after = now() AT TIME ZONE 'UTC' - interval '1 second'")
         .await;
 }
 

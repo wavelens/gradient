@@ -66,7 +66,7 @@ The `claim_cluster` function in `backend/gradient-db/src/scheduling/cluster/clai
 
 ## Placement
 
-The `cluster-dispatch` pass can run every 5 s. It can also run whenever `RequestJob` messages go unanswered. Expire overdue prepares first. Then place all clusters that can start, prioritized clusters before the oldest ones.
+The `cluster-dispatch` pass can run every 5 s. It can also run whenever `RequestJob` messages go unanswered. Expire overdue prepares first. Then place all clusters that can start, prioritized clusters before the oldest ones. Dissolve split evaluations past their wait limit last. Splits with queued jobs get a placement attempt before that step.
 
 - A worker can seat a member when three conditions hold. It must have an idle slot of the member's kind, match the member's `pin`, and be able to run the job (capabilities, project access).
 - Bipartite matching: each member sits on its own worker, one worker per member.
@@ -113,7 +113,7 @@ When a member reports `JobCompleted` or `JobFailed`, its job can be released. Th
 - Reports that arrive while the attempt is being settled follow the decided verdict.
 - Members with an open attempt count as tracked. The `closed-worker-job-requeuer` pass and the evaluation watchdog leave their rows to the attempt verdict.
 - `cluster_job.retry_budget` can hold the count of automatic retries after the first start. A requeue needs `attempts - attempts_outside_budget <= retry_budget`. This budget is separate from the per-evaluation assignment budget. A user retry of a build disregard it.
-- `cluster_job.creator_server_instance` can hold the server instance that split the evaluation. Other running instances leave the size of that split unchanged. Any instance can shrink or dissolve the split after the end of its creator.
+- `cluster_job.creator_server_instance` can hold the server instance that split the evaluation. Other running instances leave that split unchanged and never dissolve the split, even past its wait limit. Any instance can shrink or dissolve the split after the end of its creator.
 - Members lost with their worker, or reaped after an unconfirmed abort, report into the same verdict.
 
 ## Aging Reservations

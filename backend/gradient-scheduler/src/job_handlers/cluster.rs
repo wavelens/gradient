@@ -105,7 +105,6 @@ impl Scheduler {
             .expire_resolved(Instant::now(), RESOLVED_ATTEMPT_TTL)
             .await;
         self.abort_dead_clusters().await?;
-        self.dissolve_unplaced_splits().await?;
 
         let mut snapshot = self.cluster_snapshot().await;
         let aging = snapshot.clone();
@@ -127,7 +126,11 @@ impl Scheduler {
                 seated.extend(workers);
             }
         }
+        let dissolved_clusters = self.dissolve_unplaced_splits().await?;
         let mut aging = aging;
+        aging
+            .clusters
+            .retain(|c| !dissolved_clusters.contains(&c.id));
         aging.slots.retain(|s| !seated.contains(&s.worker));
         self.age(&aging).await;
 
@@ -650,21 +653,23 @@ impl Scheduler {
         Ok(())
     }
 
-    async fn dissolve_unplaced_splits(&self) -> anyhow::Result<()> {
-        let dissolved =
-            gradient_db::scheduling::cluster::dissolve_unplaced_clusters(&self.db.worker_db)
-                .await?;
-        self.forget_dissolved(dissolved).await;
+    async fn dissolve_unplaced_splits(&self) -> anyhow::Result<Vec<ClusterJobId>> {
+        let dissolved = gradient_db::scheduling::cluster::dissolve_unplaced_clusters(
+            &self.db.worker_db,
+            self.db.server_instance_id,
+        )
+        .await?;
+        self.forget_dissolved(&dissolved).await;
 
-        Ok(())
+        Ok(dissolved)
     }
 
-    pub(crate) async fn forget_dissolved(&self, dissolved: Vec<ClusterJobId>) {
+    pub(crate) async fn forget_dissolved(&self, dissolved: &[ClusterJobId]) {
         if dissolved.is_empty() {
             return;
         }
 
-        for cluster in dissolved {
+        for &cluster in dissolved {
             info!(%cluster, "split cluster dissolved; its evaluation runs on one worker");
             let _ = self
                 .call(|reply| SchedulerMsg::DropWaiting { cluster, reply })

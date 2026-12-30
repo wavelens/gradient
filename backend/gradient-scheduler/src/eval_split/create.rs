@@ -658,7 +658,9 @@ mod tests {
                     )
                     .await;
                 let conn = task.db.connection();
-                let dissolved = dissolve_unplaced_clusters(&conn).await.expect("dissolve");
+                let dissolved = dissolve_unplaced_clusters(&conn, ServerInstanceId::now_v7())
+                    .await
+                    .expect("dissolve");
                 assert_eq!(dissolved.len(), 1);
                 let cluster = cluster_row(ServerInstanceId::now_v7(), TimeDelta::seconds(5));
                 let id = cluster.id;
