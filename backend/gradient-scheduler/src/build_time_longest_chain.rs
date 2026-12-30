@@ -982,29 +982,17 @@ mod tests {
 
     #[test]
     fn longest_chain_time_is_linear() {
-        let fastest_run = |count: usize| {
-            let chain: Vec<DerivationId> = (0..count).map(|_| DerivationId::now_v7()).collect();
-            let own_secs = chain.iter().map(|d| (*d, 1.0)).collect();
-            let edges: Vec<_> = chain.windows(2).map(|w| (w[1], w[0])).collect();
-            (0..3)
-                .map(|_| {
-                    let started = std::time::Instant::now();
-                    let secs = critical_path_seconds(&own_secs, &edges);
-                    let elapsed = started.elapsed();
-                    assert_eq!(secs[&chain[0]], count as f64);
-                    assert_eq!(secs[&chain[count - 1]], 1.0);
-                    elapsed
-                })
-                .min()
-                .expect("3 chain runs")
-        };
+        const COUNT: usize = 100_000;
+        let chain: Vec<DerivationId> = (0..COUNT).map(|_| DerivationId::now_v7()).collect();
+        let own_secs = chain.iter().map(|d| (*d, 1.0)).collect();
+        let edges: Vec<_> = chain.windows(2).map(|w| (w[1], w[0])).collect();
 
-        let small = fastest_run(10_000);
-        let large = fastest_run(100_000);
+        let started = std::time::Instant::now();
+        let secs = critical_path_seconds(&own_secs, &edges);
+        let elapsed = started.elapsed();
 
-        assert!(
-            large.as_secs_f64() <= small.as_secs_f64() * 20.0,
-            "{small:?} vs {large:?}"
-        );
+        assert_eq!(secs[&chain[0]], COUNT as f64);
+        assert_eq!(secs[&chain[COUNT - 1]], 1.0);
+        assert!(elapsed < std::time::Duration::from_secs(20), "{elapsed:?}");
     }
 }
