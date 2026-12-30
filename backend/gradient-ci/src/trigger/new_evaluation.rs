@@ -54,32 +54,6 @@ pub(super) async fn link_to_previous<C: ConnectionTrait>(
     Ok(())
 }
 
-pub(super) async fn copy_channel_pins<C: ConnectionTrait>(
-    db: &C,
-    from: EvaluationId,
-    to: EvaluationId,
-) -> Result<(), DbErr> {
-    let pins: Vec<AEvaluationChannelPin> = EEvaluationChannelPin::find()
-        .filter(CEvaluationChannelPin::Evaluation.eq(from))
-        .all(db)
-        .await?
-        .into_iter()
-        .map(|pin| {
-            MEvaluationChannelPin {
-                evaluation: to,
-                ..pin
-            }
-            .into_active_model()
-        })
-        .collect();
-    if pins.is_empty() {
-        return Ok(());
-    }
-
-    EEvaluationChannelPin::insert_many(pins).exec(db).await?;
-    Ok(())
-}
-
 pub(super) fn fork_repository_url_if_same_host_and_port(
     task: &MTask,
     fork: Option<RepositoryUrl>,
@@ -123,29 +97,6 @@ pub(super) fn evaluation_repository_url(
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum StartedBy {
-    User(UserId),
-    ApiKey(ApiId),
-}
-
-impl StartedBy {
-    pub fn from_evaluation(evaluation: &MEvaluation) -> Option<Self> {
-        evaluation
-            .started_by
-            .map(Self::User)
-            .or(evaluation.started_by_api_key_id.map(Self::ApiKey))
-    }
-
-    pub fn split_started_by(started_by: Option<Self>) -> (Option<UserId>, Option<ApiId>) {
-        match started_by {
-            Some(Self::User(user)) => (Some(user), None),
-            Some(Self::ApiKey(key)) => (None, Some(key)),
-            None => (None, None),
-        }
-    }
-}
-
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PullRequestContext {
     pub is_from_fork: bool,
@@ -170,7 +121,7 @@ pub async fn trigger_evaluation<C: ConnectionTrait>(
     repository_override: Option<RepositoryUrl>,
     wildcard_override: Option<String>,
     source_comment: Option<serde_json::Value>,
-    started_by: Option<StartedBy>,
+    started_by: Option<UserOrApiKey>,
     walk_mode: WalkMode,
     commit_was_branch_head: bool,
     code_trust: &EvaluationCodeTrust,
@@ -191,7 +142,7 @@ pub async fn trigger_evaluation<C: ConnectionTrait>(
     };
 
     let now = gradient_types::now();
-    let (started_by, started_by_api_key_id) = StartedBy::split_started_by(started_by);
+    let (started_by, started_by_api_key_id) = UserOrApiKey::split_into_ids(started_by);
 
     let message = commit_message.unwrap_or_default();
     let commit =

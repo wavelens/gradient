@@ -11,7 +11,7 @@ use crate::EvaluationCodeTrust;
 use crate::apply::tests::fixtures::{with_eval_worker, with_writable_cache};
 use fixtures::{make_entry_point, make_eval, make_shared_build, make_task, no_evaluation_errors};
 use gradient_entity::build::BuildStatus;
-use gradient_entity::evaluation::{self, EvaluationStatus, RunOptions, WalkMode};
+use gradient_entity::evaluation::{self, EvaluationKind, EvaluationStatus, RunOptions, WalkMode};
 use gradient_fixtures::mock::{mock_db, raw_statements};
 use gradient_types::*;
 use sea_orm::MockExecResult;
@@ -1427,5 +1427,86 @@ async fn an_older_evaluation_of_a_commit_only_finishes_its_own_check_runs() {
         .expect("reports");
         assert_eq!(!reports.is_empty(), reported, "{row:?}");
     }
+    db.finish().await;
+}
+
+#[tokio::test]
+async fn a_retried_sbom_evaluation_reads_the_same_packages_again() {
+    use gradient_db::evaluations::sbom::{read_evaluation_entry_point_ids, start_sbom_evaluation};
+    use gradient_fixtures::shape::shape;
+
+    let source = EvaluationId::now_v7();
+    let db = shape()
+        .evaluation(source)
+        .evaluation_status(EvaluationStatus::Completed)
+        .derivation("/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-a.drv")
+        .entry_point("a")
+        .into_database()
+        .await;
+    let conn = db.connection();
+    let entry_points = db.entry_point_ids_of(source).await;
+    let failed = start_sbom_evaluation(&conn, source, &entry_points)
+        .await
+        .expect("the sbom evaluation");
+    db.execute(&format!(
+        "UPDATE evaluation SET status = {} WHERE id = '{failed}'",
+        i32::from(EvaluationStatus::Failed)
+    ))
+    .await;
+    let failed = db
+        .find::<evaluation::Entity>(failed)
+        .await
+        .expect("the failed sbom evaluation");
+    let task = db
+        .find::<gradient_entity::task::Entity>(db.task_of(source).await)
+        .await
+        .expect("the task");
+
+    let started_by = gradient_fixtures::rows::user().id;
+    let retry = trigger_evaluation_retry(
+        &conn,
+        &task,
+        &failed,
+        started_by,
+        EvaluationId::now_v7(),
+        &Default::default(),
+    )
+    .await
+    .expect("the retry is created");
+
+    assert_ne!(retry.id, failed.id);
+    assert_eq!(
+        (retry.kind, retry.status, retry.previous),
+        (EvaluationKind::Sbom, EvaluationStatus::Queued, Some(source))
+    );
+    assert_eq!(retry.started_by, Some(started_by));
+    let covered = read_evaluation_entry_point_ids(&conn, retry.id)
+        .await
+        .expect("the entry points of the retry");
+    assert_eq!(covered.into_iter().collect::<Vec<_>>(), entry_points);
+    let unchanged = db
+        .find::<gradient_entity::task::Entity>(task.id)
+        .await
+        .expect("the task");
+    assert_eq!(unchanged.last_evaluation, task.last_evaluation);
+
+    let without_source = MEvaluation {
+        previous: None,
+        ..failed
+    };
+    let refused = trigger_evaluation_retry(
+        &conn,
+        &task,
+        &without_source,
+        started_by,
+        EvaluationId::now_v7(),
+        &Default::default(),
+    )
+    .await
+    .expect_err("the source is deleted");
+    assert!(
+        matches!(refused, TriggerError::BuildEvaluationMissing),
+        "{refused:?}"
+    );
     db.finish().await;
 }

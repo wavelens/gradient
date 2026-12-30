@@ -8,6 +8,7 @@ use super::github;
 use super::{
     CiReport, CiReporter, CiStatus, CommitStatusId, PullRequestSnapshot, ReactionKind,
     ReactionTarget, RequestedAction, parse_user_git_host_base_url_and_check_allowlist,
+    sbom_release_upload,
 };
 use crate::client::{HostClient, validated_public_github_api_base_url};
 use crate::github_app::with_installation_client_retry;
@@ -17,6 +18,7 @@ use async_trait::async_trait;
 use gradient_util::http::HttpClientForUserSuppliedUrls;
 use gradient_util::http_base_url::ValidatedHttpBaseUrl;
 use serde::{Deserialize, Serialize};
+use url::Url;
 
 pub struct GithubAppReporter {
     api_base_url: ValidatedHttpBaseUrl,
@@ -297,6 +299,28 @@ impl CiReporter for GithubAppReporter {
     async fn default_branch(&self, owner: &str, repo: &str) -> Result<String> {
         self.with_installation_client(|client| async move {
             crate::pr::github::default_branch(&client, owner, repo).await
+        })
+        .await
+    }
+
+    async fn attach_sbom_to_release(
+        &self,
+        owner: &str,
+        repo: &str,
+        tag: &str,
+        files: &[(String, Vec<u8>)],
+        files_to_delete: &[String],
+    ) -> Result<Option<Url>> {
+        self.with_installation_client(|client| async move {
+            Ok(sbom_release_upload::github::attach(
+                &client,
+                owner,
+                repo,
+                tag,
+                files,
+                files_to_delete,
+            )
+            .await?)
         })
         .await
     }

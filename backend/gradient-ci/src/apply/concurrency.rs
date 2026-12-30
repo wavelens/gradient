@@ -13,14 +13,14 @@ use gradient_types::branch_key::NO_BRANCH;
 use gradient_types::events::EventBus;
 use gradient_types::triggers::ConcurrencyPolicy;
 use gradient_types::*;
-use sea_orm::ConnectionTrait;
+use sea_orm::{ConnectionTrait, TransactionTrait};
 
 pub(super) struct ConcurrencyDecision {
     pub concurrent_flag: bool,
     pub aborted_evaluations: Vec<(EvaluationId, bool)>,
 }
 
-pub(super) async fn resolve_concurrency<C: ConnectionTrait>(
+pub(super) async fn resolve_concurrency<C: ConnectionTrait + TransactionTrait>(
     db: &C,
     bus: &EventBus,
     task: &MTask,
@@ -73,7 +73,7 @@ pub(super) async fn resolve_concurrency<C: ConnectionTrait>(
 /// manual run. Newer and older follow arrival order, same as `supersede.rs`. Git ancestry checks
 /// need a network call while the lock on the task row is active. Push timestamps and the before
 /// hash are missing or unreliable for polling, manual runs and force pushes.
-async fn abort_superseded_queued_evaluations<C: ConnectionTrait>(
+async fn abort_superseded_queued_evaluations<C: ConnectionTrait + TransactionTrait>(
     db: &C,
     bus: &EventBus,
     task: &MTask,
@@ -116,7 +116,7 @@ pub(super) fn find_newest_waiting_evaluation_that_newer_trigger_can_replace(
     replaceable.then_some(newest.id)
 }
 
-pub(super) async fn abort_superseded_waiting_evaluation<C: ConnectionTrait>(
+pub(super) async fn abort_superseded_waiting_evaluation<C: ConnectionTrait + TransactionTrait>(
     db: &C,
     bus: &EventBus,
     waiting: EvaluationId,

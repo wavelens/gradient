@@ -974,7 +974,7 @@ fn a_failed_delivery_does_not_move_the_last_fired_time() {
 
 #[test]
 fn skipped_attributes_report_success_unless_the_same_commit_builds_them_elsewhere() {
-    use gradient_entity::evaluation::EvaluationStatus;
+    use gradient_entity::evaluation::{EvaluationKind, EvaluationStatus};
     use gradient_fixtures::shape::shape;
     use gradient_types::EvaluationId;
 
@@ -982,6 +982,7 @@ fn skipped_attributes_report_success_unless_the_same_commit_builds_them_elsewher
         let evaluation = EvaluationId::now_v7();
         let pushed = EvaluationId::now_v7();
         let aborted = EvaluationId::now_v7();
+        let sbom_only_evaluation = EvaluationId::now_v7();
         let commit = [7; 20];
         let skipped = ["vm", "lint", "docs"].map(|name| format!("checks.x86_64-linux.{name}"));
         let db = shape()
@@ -1004,12 +1005,18 @@ fn skipped_attributes_report_success_unless_the_same_commit_builds_them_elsewher
             .derivation("/nix/store/h3gw4zy8gryn820kjys1na70a9d6gy6r-vm.drv")
             .job()
             .entry_point(&skipped[0])
+            .evaluation(sbom_only_evaluation)
+            .same_task_as(evaluation)
+            .evaluation_kind(EvaluationKind::Sbom)
+            .evaluation_status(EvaluationStatus::Failed)
+            .commit_hash(&commit)
             .into_database()
             .await;
         db.execute(&format!(
             "INSERT INTO evaluation_message (id, evaluation, level, message, source, created_at) \
-             VALUES (gen_random_uuid(), '{pushed}', 0, 'error', 'nix-eval:{}', now())",
-            skipped[2]
+             VALUES (gen_random_uuid(), '{pushed}', 0, 'error', 'nix-eval:{}', now()), \
+                 (gen_random_uuid(), '{sbom_only_evaluation}', 0, 'error', 'nix-eval:{}', now())",
+            skipped[2], skipped[0]
         ))
         .await;
         let ctx = make_ctx_with_database_connection(db.connection());

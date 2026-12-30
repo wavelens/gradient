@@ -8,8 +8,10 @@ use super::evaluation_rows::{load_evaluation_rows, load_project_name};
 use crate::context::CiContext;
 use anyhow::{Context, Result};
 use gradient_db::lookup::by_id;
+use gradient_types::events::names::RELEASE_COLLECTION_FINISHED;
+use gradient_types::events::release::CollectionFinished;
 use gradient_types::input::vec_to_hex;
-use gradient_types::{EEvaluation, EvaluationId};
+use gradient_types::{EEvaluation, EProduct, ETask, EvaluationId};
 use serde_json::Value as JsonValue;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -23,6 +25,7 @@ pub(crate) struct EventSummary {
     pub(crate) commit: Option<String>,
     pub(crate) derivation: Option<String>,
     pub(crate) link: Option<String>,
+    pub(crate) sentence: Option<String>,
 }
 
 impl EventSummary {
@@ -66,8 +69,54 @@ impl EventSummary {
                 summary.link = text("link");
             }
         }
+        if event == RELEASE_COLLECTION_FINISHED
+            && let Ok(finished) = serde_json::from_value(content.clone())
+        {
+            summary.fill_from_collection_finished(ctx, finished).await?;
+        }
 
         Ok(summary)
+    }
+
+    async fn fill_from_collection_finished(
+        &mut self,
+        ctx: &CiContext,
+        finished: CollectionFinished,
+    ) -> Result<()> {
+        let db = &ctx.db.worker_db;
+        let product = by_id::<EProduct, _>(db, finished.product)
+            .await
+            .context("load product")?;
+        let task = by_id::<ETask, _>(db, finished.task)
+            .await
+            .context("load task")?;
+        let names = [product.map(|product| product.name), finished.version];
+        let release = names.into_iter().flatten().collect::<Vec<_>>().join(" ");
+        let result = match (&finished.error, finished.failed, finished.open_questions) {
+            (Some(error), _, _) => format!("failed: {error}"),
+            (None, true, _) => "failed".to_owned(),
+            (None, false, 1) => "is ready: 1 open question".to_owned(),
+            (None, false, count) => format!("is ready: {count} open questions"),
+        };
+        let is_incomplete =
+            !finished.failed && finished.open_questions == 0 && !finished.all_packages_known;
+        let note = match (finished.open_questions_can_change, is_incomplete) {
+            (true, _) => {
+                ". The number can still change. The server couldn't read a lock file yet, \
+                 or the reader of a lock file took too long"
+            }
+            (false, true) => {
+                ". The SBOM is incomplete because at least one store path of the release \
+                 has no known package"
+            }
+            (false, false) => "",
+        };
+        self.sentence = Some(format!("SBOM of {release} {result}{note}"));
+        self.id = finished.release.to_string();
+        self.status = if finished.failed { "failed" } else { "ready" }.to_owned();
+        self.project = load_project_name(ctx, finished.project).await;
+        self.task = task.map(|task| task.name);
+        Ok(())
     }
 
     async fn fill_from_evaluation(&mut self, ctx: &CiContext, id: EvaluationId) -> Result<()> {
@@ -98,6 +147,9 @@ impl EventSummary {
     }
 
     fn headline(&self, escape: fn(&str) -> String) -> String {
+        if let Some(sentence) = &self.sentence {
+            return escape(sentence);
+        }
         let mut line = match (&self.project, &self.task) {
             (Some(p), Some(t)) => format!("{}/{}", escape(p), escape(t)),
             (None, Some(t)) => escape(t),
@@ -115,6 +167,13 @@ impl EventSummary {
         line
     }
 
+    fn link_text(&self) -> &'static str {
+        match self.event.as_str() {
+            RELEASE_COLLECTION_FINISHED => "Open release",
+            _ => "View evaluation",
+        }
+    }
+
     pub(crate) fn plain(&self) -> String {
         let line = self.headline(str::to_owned);
         match &self.link {
@@ -127,8 +186,9 @@ impl EventSummary {
         let line = self.headline(escape_html);
         match &self.link {
             Some(link) => format!(
-                "{line}<br><a href=\"{}\">View evaluation</a>",
-                escape_html(link)
+                "{line}<br><a href=\"{}\">{}</a>",
+                escape_html(link),
+                self.link_text()
             ),
             None => line,
         }
@@ -137,7 +197,7 @@ impl EventSummary {
     pub(crate) fn slack(&self) -> String {
         let line = self.headline(escape_slack);
         match &self.link {
-            Some(link) => format!("{line} <{}|View evaluation>", escape_slack(link)),
+            Some(link) => format!("{line} <{}|{}>", escape_slack(link), self.link_text()),
             None => line,
         }
     }
@@ -153,6 +213,9 @@ impl EventSummary {
     }
 
     pub(crate) fn subject(&self, template: Option<&str>) -> String {
+        if let (None, Some(sentence)) = (template, &self.sentence) {
+            return format!("[Gradient] {sentence}");
+        }
         template
             .unwrap_or("[Gradient] {event}: {task}")
             .replace("{event}", &self.event)

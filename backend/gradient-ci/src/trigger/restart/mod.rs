@@ -7,10 +7,14 @@
 mod entry_points;
 
 use super::TriggerError;
-use super::flake_snapshot::copy_evaluation_input_overrides;
 use super::input_update::copy_settings_to_retry;
 use super::new_evaluation::{
-    active_evaluation_conflict, copy_channel_pins, ensure_no_active_evaluation, link_to_previous,
+    active_evaluation_conflict, ensure_no_active_evaluation, link_to_previous,
+};
+use gradient_db::evaluation_channel_pins::copy_channel_pins;
+use gradient_db::evaluations::flake_input_overrides::copy_evaluation_input_overrides;
+use gradient_db::evaluations::sbom::{
+    read_evaluation_entry_point_ids, start_sbom_evaluation_for_user,
 };
 use gradient_db::status::count_evaluation_errors;
 use gradient_entity::build::BuildStatus;
@@ -18,7 +22,7 @@ use gradient_entity::evaluation::{EvaluationKind, EvaluationStatus, RunOptions};
 use gradient_types::*;
 use sea_orm::ActiveValue::Set;
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseTransaction, EntityTrait,
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseTransaction, DbErr, EntityTrait,
     IntoActiveModel, QueryFilter, TransactionTrait,
 };
 
@@ -40,6 +44,10 @@ pub async fn trigger_evaluation_retry<C>(
 where
     C: ConnectionTrait + TransactionTrait<Transaction = DatabaseTransaction>,
 {
+    if prev_eval.kind == EvaluationKind::Sbom {
+        return retry_sbom_evaluation(db, prev_eval, started_by).await;
+    }
+
     let runs_beside_others = prev_eval.concurrent && prev_eval.kind != EvaluationKind::InputUpdate;
     if !runs_beside_others {
         ensure_no_active_evaluation(db, task.id, &prev_eval.branch).await?;
@@ -146,6 +154,30 @@ where
     txn.commit().await?;
 
     Ok(new_eval)
+}
+
+async fn retry_sbom_evaluation<C>(
+    db: &C,
+    prev_eval: &MEvaluation,
+    started_by: UserId,
+) -> Result<MEvaluation, TriggerError>
+where
+    C: ConnectionTrait + TransactionTrait<Transaction = DatabaseTransaction>,
+{
+    let source = prev_eval
+        .previous
+        .ok_or(TriggerError::BuildEvaluationMissing)?;
+    let entry_points: Vec<EntryPointId> = read_evaluation_entry_point_ids(db, prev_eval.id)
+        .await?
+        .into_iter()
+        .collect();
+    let started_by = Some(UserOrApiKey::User(started_by));
+    let retry = start_sbom_evaluation_for_user(db, source, &entry_points, started_by).await?;
+
+    Ok(EEvaluation::find_by_id(retry)
+        .one(db)
+        .await?
+        .ok_or_else(|| DbErr::RecordNotFound(format!("evaluation {retry}")))?)
 }
 
 /// A missing shared build is pending because the new evaluation must build it.

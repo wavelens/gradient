@@ -13,6 +13,7 @@ use gradient_util::outbound_http_status_error::OutboundHttpNonSuccessStatusError
 use reqwest::{Method, Response, StatusCode};
 use serde::{Serialize, de::DeserializeOwned};
 use std::fmt;
+use std::time::Duration;
 
 pub const GITHUB_API_URL: &str = "https://api.github.com";
 
@@ -38,6 +39,9 @@ const GITHUB_HEADERS: &[(&str, &str)] = &[
 ];
 
 const NO_BODY: Option<&()> = None;
+const UPLOAD_REQUEST_TIMEOUT: Duration = Duration::from_secs(240);
+const ENTRIES_PER_PAGE: usize = 100;
+const MAX_PAGES: usize = 50;
 
 #[derive(Clone, Copy)]
 enum TokenHeader {
@@ -164,8 +168,19 @@ impl HostClient {
         }
     }
 
+    pub(crate) fn with_base_url(&self, base_url: ValidatedHttpBaseUrl) -> Self {
+        Self {
+            base_url,
+            ..self.clone()
+        }
+    }
+
     pub(crate) fn base_url(&self) -> &str {
         self.base_url.as_str()
+    }
+
+    pub(crate) fn validated_base_url(&self) -> &ValidatedHttpBaseUrl {
+        &self.base_url
     }
 
     pub(crate) fn token(&self) -> &str {
@@ -186,6 +201,27 @@ impl HostClient {
         }
 
         reply.into_success().await?.json().await.map(Some)
+    }
+
+    pub(crate) async fn get_all_pages<T: DeserializeOwned>(
+        &self,
+        path: &str,
+    ) -> Result<Vec<T>, HostError> {
+        let separator = if path.contains('?') { '&' } else { '?' };
+        let mut entries = Vec::new();
+        for page in 1..=MAX_PAGES {
+            let of_page: Vec<T> = self
+                .get_json(&format!(
+                    "{path}{separator}per_page={ENTRIES_PER_PAGE}&page={page}"
+                ))
+                .await?;
+            let is_last = of_page.len() < ENTRIES_PER_PAGE;
+            entries.extend(of_page);
+            if is_last {
+                break;
+            }
+        }
+        Ok(entries)
     }
 
     pub(crate) async fn post_json<T: DeserializeOwned, B: Serialize + ?Sized>(
@@ -246,7 +282,7 @@ impl HostClient {
         path: &str,
         form: &F,
     ) -> Result<T, HostError> {
-        let url = self.url(path);
+        let url = self.api_url(path);
         let request = self.request(Method::POST, &url)?.form(form);
         Self::send(Method::POST, url, request)
             .await?
@@ -254,6 +290,44 @@ impl HostClient {
             .await?
             .json()
             .await
+    }
+
+    pub(crate) async fn send_file_json<T: DeserializeOwned>(
+        &self,
+        method: Method,
+        path: &str,
+        content: Vec<u8>,
+    ) -> Result<T, HostError> {
+        let url = self.api_url(path);
+        let request = self
+            .request(method.clone(), &url)?
+            .header("Content-Type", "application/octet-stream")
+            .body(content);
+        Self::send_upload(method, url, request).await
+    }
+
+    pub(crate) async fn post_file_json<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        field: &'static str,
+        file_name: &str,
+        content: Vec<u8>,
+    ) -> Result<T, HostError> {
+        let url = self.api_url(path);
+        let file = reqwest::multipart::Part::bytes(content).file_name(file_name.to_owned());
+        let form = reqwest::multipart::Form::new().part(field, file);
+        let request = self.request(Method::POST, &url)?.multipart(form);
+        Self::send_upload(Method::POST, url, request).await
+    }
+
+    async fn send_upload<T: DeserializeOwned>(
+        method: Method,
+        url: String,
+        request: reqwest::RequestBuilder,
+    ) -> Result<T, HostError> {
+        let request = request.timeout(UPLOAD_REQUEST_TIMEOUT);
+        let reply = Self::send(method, url, request).await?;
+        reply.into_success().await?.json().await
     }
 
     async fn succeed<B: Serialize + ?Sized>(
@@ -271,7 +345,7 @@ impl HostClient {
         path: &str,
         body: Option<&B>,
     ) -> Result<Reply, HostError> {
-        let url = self.url(path);
+        let url = self.api_url(path);
         let mut request = self.request(method.clone(), &url)?;
         if let Some(body) = body {
             request = request.json(body);
@@ -279,7 +353,7 @@ impl HostClient {
         Self::send(method, url, request).await
     }
 
-    fn url(&self, path: &str) -> String {
+    pub(crate) fn api_url(&self, path: &str) -> String {
         self.base_url
             .append_api_path_to_base_url(&format!("{}{path}", self.api_prefix))
     }
