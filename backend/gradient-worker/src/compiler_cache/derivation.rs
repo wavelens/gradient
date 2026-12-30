@@ -7,12 +7,15 @@
 use anyhow::{Context, Result};
 use bytes::Bytes;
 use gradient_derivation::{Derivation, DrvOutputSpec};
-use gradient_util::store_path::strip_store_prefix;
+use gradient_util::store_path::{nix_store_path, strip_store_prefix};
 use harmonia_store_derivation::derivation::{
     BasicDerivation, DerivationOutput as DaemonOutput, DerivationOutputs, StructuredAttrs,
 };
 use harmonia_store_path::{StorePath, StorePathSet};
+use sha2::{Digest as _, Sha256};
 use std::collections::BTreeMap;
+
+const STORE_PREFIX: &str = "/nix/store/";
 
 pub fn input_store_paths(
     drv: &Derivation,
@@ -39,7 +42,7 @@ pub fn input_store_paths(
     Ok(Some(paths))
 }
 
-pub fn with_setup_script(
+pub fn with_post_hook(
     drv: &Derivation,
     name: &str,
     inputs: StorePathSet,
@@ -94,6 +97,83 @@ pub fn with_setup_script(
         env,
         structured_attrs,
     }))
+}
+
+pub fn hash_without_source_version(
+    drv: &Derivation,
+    name: &str,
+    inputs: &StorePathSet,
+    script: &str,
+) -> String {
+    let mut attributes: BTreeMap<String, String> = drv
+        .environment
+        .iter()
+        .filter(|(key, _)| *key != "__json")
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect();
+    if let Some(json) = drv.environment.get("__json") {
+        let structured: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_str(json).unwrap_or_default();
+        attributes.extend(
+            structured
+                .into_iter()
+                .map(|(key, value)| (key, value.to_string())),
+        );
+    }
+
+    let sources: Vec<String> = ["src", "srcs"]
+        .iter()
+        .filter_map(|key| attributes.remove(*key))
+        .flat_map(|value| find_store_paths(&value))
+        .collect();
+    let output_names = drv.outputs.iter().map(|output| output.name.as_str());
+    for key in ["version", "name"].into_iter().chain(output_names) {
+        attributes.remove(key);
+    }
+    for value in attributes.values_mut() {
+        for source in &sources {
+            *value = value.replace(source, "");
+        }
+    }
+    let inputs: Vec<String> = inputs
+        .iter()
+        .map(|path| nix_store_path(&path.to_string()))
+        .filter(|path| !sources.contains(path))
+        .collect();
+    let pname = gradient_derivation::derive_pname(drv.attr_string("pname").as_deref(), name)
+        .unwrap_or_default();
+
+    let mut hash = Sha256::new();
+    hash_length_prefixed_texts(&mut hash, [script, &drv.system, &pname, &drv.builder]);
+    hash_length_prefixed_texts(&mut hash, drv.args.iter().map(String::as_str));
+    hash_length_prefixed_texts(&mut hash, attributes.keys().map(String::as_str));
+    hash_length_prefixed_texts(&mut hash, attributes.values().map(String::as_str));
+    hash_length_prefixed_texts(&mut hash, inputs.iter().map(String::as_str));
+    hex::encode(hash.finalize())
+}
+
+fn hash_length_prefixed_texts<'t>(
+    hash: &mut Sha256,
+    texts: impl IntoIterator<Item = &'t str, IntoIter: ExactSizeIterator>,
+) {
+    let texts = texts.into_iter();
+    hash.update((texts.len() as u64).to_le_bytes());
+    for text in texts {
+        hash.update((text.len() as u64).to_le_bytes());
+        hash.update(text);
+    }
+}
+
+fn find_store_paths(text: &str) -> Vec<String> {
+    text.split(STORE_PREFIX)
+        .skip(1)
+        .map(|rest| {
+            let end = rest
+                .find(|c: char| !c.is_ascii_alphanumeric() && !"+-._?=".contains(c))
+                .unwrap_or(rest.len());
+            nix_store_path(&rest[..end])
+        })
+        .collect()
 }
 
 fn store_path(path: &str) -> Result<StorePath> {
@@ -161,7 +241,7 @@ mod tests {
     }
 
     fn changed(drv: &Derivation) -> BasicDerivation {
-        with_setup_script(drv, "hello-1.0", store_paths(&[SOURCE]), "SCRIPT")
+        with_post_hook(drv, "hello-1.0", store_paths(&[SOURCE]), "SCRIPT")
             .unwrap()
             .expect("derivation can use the cache")
     }
@@ -254,8 +334,106 @@ mod tests {
         without_stdenv.environment.remove("stdenv");
 
         for drv in [fixed_output, content_addressed, without_stdenv] {
-            let changed = with_setup_script(&drv, "hello-1.0", StorePathSet::new(), "SCRIPT");
+            let changed = with_post_hook(&drv, "hello-1.0", StorePathSet::new(), "SCRIPT");
             assert_eq!(changed.unwrap(), None);
+        }
+    }
+
+    mod hash_without_source_version {
+        use super::*;
+
+        const NEXT_OUT: &str = "/nix/store/66666666666666666666666666666666-hello-2.0";
+        const NEXT_SOURCE: &str = "/nix/store/77777777777777777777777777777777-source";
+
+        fn folder(drv: &Derivation, name: &str, inputs: &[&str]) -> String {
+            hash_without_source_version(drv, name, &store_paths(inputs), "SCRIPT")
+        }
+
+        fn with_output(drv: Derivation, path: &str) -> Derivation {
+            let mut drv = drv;
+            drv.outputs = vec![output("out", path)];
+            drv.environment.insert("out".to_owned(), path.to_owned());
+            drv
+        }
+
+        #[test]
+        fn new_source_keeps_the_name() {
+            let versions = [
+                (OUT, SOURCE, "1.0", "hello-1.0"),
+                (NEXT_OUT, NEXT_SOURCE, "2.0", "hello-2.0"),
+            ];
+            let [first, second] = versions.map(|(out, src, version, name)| {
+                let attributes = [("src", src), ("version", version), ("name", name)];
+                folder(
+                    &with_output(plain(&attributes), out),
+                    name,
+                    &[src, COMPILER],
+                )
+            });
+            assert_eq!(first, second);
+            assert_eq!(first.len(), 64);
+
+            let [first, second] = versions.map(|(out, src, version, name)| {
+                let attributes = json!({
+                    "stdenv": STDENV, "srcs": [src], "version": version, "name": name,
+                });
+                folder(
+                    &with_output(structured(attributes), out),
+                    name,
+                    &[src, COMPILER],
+                )
+            });
+            assert_eq!(first, second);
+        }
+
+        #[test]
+        fn source_inside_another_attribute_keeps_the_name() {
+            let [first, second] = [SOURCE, NEXT_SOURCE].map(|src| {
+                let lock = format!("{src}/Cargo.lock");
+                let drv = plain(&[("src", src), ("cargoLock", &lock)]);
+                folder(&drv, "hello-1.0", &[src, COMPILER])
+            });
+            assert_eq!(first, second);
+        }
+
+        #[test]
+        fn source_sub_folder_keeps_the_name() {
+            let [first, second] = [SOURCE, NEXT_SOURCE].map(|src| {
+                let drv = plain(&[("src", &format!("{src}/backend"))]);
+                folder(&drv, "hello-1.0", &[src, COMPILER])
+            });
+            assert_eq!(first, second);
+        }
+
+        #[test]
+        fn other_input_changes_the_name() {
+            let drv = plain(&[("src", SOURCE)]);
+            assert_ne!(
+                folder(&drv, "hello-1.0", &[SOURCE, COMPILER]),
+                folder(&drv, "hello-1.0", &[SOURCE, COMPILER_DEV]),
+            );
+        }
+
+        #[test]
+        fn other_flag_changes_the_name() {
+            let [first, second] = ["--release", "--workspace"].map(|flag| {
+                let drv = plain(&[("cargoExtraArgs", flag)]);
+                folder(&drv, "hello-1.0", &[COMPILER])
+            });
+            assert_ne!(first, second);
+        }
+
+        #[test]
+        fn other_script_changes_the_name() {
+            let [first, second] = ["SCRIPT", "OTHER"].map(|script| {
+                hash_without_source_version(
+                    &plain(&[]),
+                    "hello-1.0",
+                    &store_paths(&[COMPILER]),
+                    script,
+                )
+            });
+            assert_ne!(first, second);
         }
     }
 }
