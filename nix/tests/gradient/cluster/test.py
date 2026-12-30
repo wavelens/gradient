@@ -376,6 +376,25 @@ wait_evaluation(after_failed_split, "Completed", timeout=600)
 assert package_entries_text(after_failed_split) == expected
 assert_clean()
 
+banner("server crash during an evaluation on one worker")
+predict_a_gain(slow, 24)
+set_task_evaluation_times(slow, 10000, 3, 30000)
+wait_workers_ready()
+after_crash = publish_changed_file_and_evaluate(slow)
+for _ in range(180):
+    saved_entry_points = len(entry_points_of(after_crash).splitlines())
+    if saved_entry_points:
+        break
+    server.sleep(1)
+print(f"server crash after {saved_entry_points} of {len(expected.splitlines())} saved entry points")
+assert 0 < saved_entry_points < len(expected.splitlines()), saved_entry_points
+server.succeed("systemctl kill --signal=KILL gradient-server.service; systemctl restart gradient-server.service")
+login()
+wait_evaluation(after_crash, "Completed", timeout=600)
+assert count_worker_jobs(after_crash) == 1, "the evaluation started again after the server crash"
+assert package_entries_text(after_crash) == expected
+assert_clean()
+
 banner("packages with common work stay on one worker")
 common = "repeated-slow-work"
 first = phase(common)
