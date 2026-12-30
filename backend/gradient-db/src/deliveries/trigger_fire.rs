@@ -99,6 +99,10 @@ pub async fn enqueue_delayed_trigger_fire<C: ConnectionTrait>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::deliveries::pending::Outcome;
+    use crate::deliveries::pending::tests::claim_and_mark_due_row;
+    use gradient_entity::pending_delivery;
+    use gradient_fixtures::database::TestDatabase;
     use gradient_fixtures::mock::{all_statements, exec_ok, mock_db};
 
     fn at(s: &str) -> NaiveDateTime {
@@ -146,6 +150,32 @@ mod tests {
             serde_json::from_value::<TriggerFire>(payload).unwrap(),
             fire
         );
+    }
+
+    #[tokio::test]
+    async fn a_failed_trigger_fire_keeps_its_delay_after_another_post_request() {
+        let db = TestDatabase::create().await;
+        let conn = db.connection();
+        let fire = TriggerFire {
+            trigger: TaskTriggerId::now_v7(),
+            last_fired_at: None,
+            requires_force_evaluation: false,
+        };
+        enqueue_or_increment_trigger_fire_for_post_request(&conn, &fire)
+            .await
+            .expect("the first request is queued");
+        claim_and_mark_due_row(&conn, Outcome::Retry("502".into())).await;
+        let failed = db.rows::<pending_delivery::Entity>().await;
+
+        enqueue_or_increment_trigger_fire_for_post_request(&conn, &fire)
+            .await
+            .expect("the second request is queued");
+
+        let rows = db.rows::<pending_delivery::Entity>().await;
+        assert_eq!(rows.len(), 1);
+        assert_eq!((rows[0].revision, rows[0].attempts), (1, 0));
+        assert_eq!(rows[0].next_attempt_at, failed[0].next_attempt_at);
+        db.finish().await;
     }
 
     #[tokio::test]

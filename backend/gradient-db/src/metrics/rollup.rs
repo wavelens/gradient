@@ -803,13 +803,14 @@ pub(super) fn eval_count_sql(m: &EvalCount, range: &SourceRange, rule: ConflictR
                 hashtextextended(p.project::text, 0), \
                 count(*)::bigint, 0, 0, 0, 0, NULL \
          FROM evaluation e JOIN task p ON p.id = e.task \
-         WHERE {finished_in_range} \
+         WHERE {finished_in_range} AND {not_sbom} \
            AND ({filter}) \
          GROUP BY date_trunc('minute', e.finished_at), p.project \
          {upsert}",
         upsert = on_conflict_update_changed(COUNT_COLUMNS, rule),
         name = m.name,
         finished_in_range = range.timestamp_range_condition("e.finished_at"),
+        not_sbom = crate::exclude_sbom_evaluations!("e"),
         filter = m.filter,
     )
 }
@@ -1044,6 +1045,63 @@ mod tests {
             .map(|row| row.count)
             .collect();
         assert_eq!(counts, [1]);
+        db.finish().await;
+    }
+
+    #[tokio::test]
+    async fn the_statistics_and_the_yearly_summary_do_not_count_sbom_evaluations() {
+        use crate::yearly_instance_summary::compute_year_recap_statistics_from_metric_rollups_and_records;
+        use gradient_entity::evaluation::{EvaluationKind, EvaluationStatus};
+        use gradient_types::EvaluationId;
+        use sea_orm::ConnectionTrait;
+
+        let june = |day: u32| {
+            chrono::NaiveDate::from_ymd_opt(2026, 6, day)
+                .and_then(|day| day.and_hms_opt(12, 0, 0))
+                .expect("a day in june")
+        };
+        let source = EvaluationId::now_v7();
+        let mut seed = gradient_fixtures::shape::shape()
+            .evaluation(source)
+            .evaluation_status(EvaluationStatus::Completed)
+            .evaluation_option(|e| e.finished_at = Some(june(2)));
+        for status in [EvaluationStatus::Completed, EvaluationStatus::Failed] {
+            seed = seed
+                .evaluation(EvaluationId::now_v7())
+                .same_task_as(source)
+                .evaluation_kind(EvaluationKind::Sbom)
+                .evaluation_status(status)
+                .evaluation_option(|e| e.finished_at = Some(june(2)));
+        }
+        let db = seed.into_database().await;
+        let conn = db.connection();
+        let range = SourceRange {
+            start: june(1),
+            end: Some(june(3)),
+        };
+
+        for m in eval_counts() {
+            conn.execute_unprepared(&eval_count_sql(&m, &range, ConflictRule::Overwrite))
+                .await
+                .expect("the evaluation count rollup runs");
+        }
+        conn.execute_unprepared(&cascade_sql(
+            RollupGranularity::Day,
+            RollupGranularity::Minute,
+            &range,
+        ))
+        .await
+        .expect("the days are summed up");
+
+        assert_eq!(
+            minute_rows(&db, metric::EVALS_COMPLETED).await,
+            [(june(2), 1, 0.0)]
+        );
+        assert_eq!(minute_rows(&db, metric::EVALS_FAILED).await, []);
+        let (year, _) = compute_year_recap_statistics_from_metric_rollups_and_records(&conn, 2026)
+            .await
+            .expect("the yearly summary");
+        assert_eq!(year.totals.evaluations, 1);
         db.finish().await;
     }
 

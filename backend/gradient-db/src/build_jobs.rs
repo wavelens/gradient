@@ -18,6 +18,24 @@ pub fn build_status(job: &MBuildJob, shared_build: &MDerivationBuild) -> BuildSt
         .for_api()
 }
 
+pub async fn evaluation_build_statuses<C: ConnectionTrait>(
+    db: &C,
+    evaluation: EvaluationId,
+    derivations: &[DerivationId],
+) -> Result<HashMap<DerivationId, BuildStatus>, DbErr> {
+    let jobs = of_derivations_in_evaluation(db, evaluation, derivations).await?;
+    let shared_build_ids: Vec<DerivationBuildId> =
+        jobs.iter().map(|job| job.derivation_build).collect();
+    let shared_builds = crate::lookup::by_ids::<EDerivationBuild, _>(db, &shared_build_ids).await?;
+    Ok(jobs
+        .iter()
+        .filter_map(|job| {
+            let shared_build = shared_builds.get(&job.derivation_build)?;
+            Some((job.derivation, build_status(job, shared_build)))
+        })
+        .collect())
+}
+
 pub async fn clear_saved_build_statuses<C: ConnectionTrait>(
     db: &C,
     evaluation: EvaluationId,

@@ -4,7 +4,8 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-use gradient_entity::evaluation::{EvaluationKind, EvaluationStatus};
+use super::sbom::not_sbom;
+use gradient_entity::evaluation::EvaluationStatus;
 use gradient_entity::evaluation_message::MessageLevel;
 use gradient_types::*;
 use gradient_wire::types::{attr_eval_source, attr_of_eval_source};
@@ -19,6 +20,7 @@ fn on_branch(task: TaskId, branch: &str) -> Condition {
     Condition::all()
         .add(CEvaluation::Task.eq(task))
         .add(CEvaluation::Branch.eq(branch))
+        .add(not_sbom())
 }
 
 pub(super) fn active() -> Condition {
@@ -145,6 +147,7 @@ pub async fn skipped_attributes_not_built_elsewhere<C: ConnectionTrait>(
     };
     let others: Vec<EvaluationId> = evaluations_for_commit(CEvaluation::Task.eq(task), commit_hash)
         .filter(CEvaluation::Id.ne(evaluation.id))
+        .filter(not_sbom())
         .filter(CEvaluation::OnlyEvaluate.eq(false))
         .filter(CEvaluation::Status.ne(EvaluationStatus::Aborted))
         .all(db)
@@ -204,7 +207,6 @@ pub async fn active_on_branch<C: ConnectionTrait>(
     EEvaluation::find()
         .filter(on_branch(task, branch))
         .filter(active())
-        .filter(CEvaluation::Kind.ne(EvaluationKind::Sbom))
         .all(db)
         .await
 }

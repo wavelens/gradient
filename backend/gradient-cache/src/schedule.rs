@@ -243,6 +243,10 @@ impl CacheMaintenance {
             "channel tarball retention",
             gradient_db::maintenance::gc::cleanup_old_channel_tarballs(&self.db).await,
         );
+        log_failure(
+            "lock and license file text GC",
+            gradient_db::maintenance::gc::delete_unreferenced_file_text(&self.db.worker_db).await,
+        );
         Ok(())
     }
 }

@@ -43,6 +43,8 @@ pub enum Param {
     Int(i64),
     Bool(bool),
     Texts(&'static str, usize),
+    Bytea(&'static str),
+    Byteas(&'static str, usize),
     Ints(i64, usize),
     Bools(bool, usize),
     Blobs(usize),
@@ -60,6 +62,8 @@ impl Param {
                 | Self::NewUuid
                 | Self::NewUuids(_)
                 | Self::Texts(..)
+                | Self::Bytea(_)
+                | Self::Byteas(..)
                 | Self::Ints(..)
                 | Self::Bools(..)
                 | Self::Blobs(_)

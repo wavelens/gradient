@@ -7,6 +7,8 @@
 use super::evaluation_message::EvaluationFailure;
 use super::logging::{PhaseSubjectKind, insert_evaluation_message, record_phase_event};
 use crate::DbContext;
+use crate::deliveries::release_sbom::enqueue_finish_release_sbom;
+use crate::product_releases::publish_release_state_changed;
 use crate::sql::StatusWrite;
 use chrono::NaiveDateTime;
 use gradient_entity::evaluation::{AbortReason, EvaluationKind, EvaluationStatus};
@@ -95,19 +97,23 @@ pub async fn stamp_superseded_by_on_aborted_evaluations<C: ConnectionTrait>(
 }
 
 fn running_evaluations_with_job_may_finish_sql() -> String {
+    use gradient_entity::dispatched_job::DispatchedJobOutcome;
+
     use crate::scheduling::assignment_record::{
-        eval_newest_dispatch_completed_sql, open_dispatch_live_worker_predicate,
+        newest_dispatch_outcome_sql, open_dispatch_live_worker_predicate,
     };
 
     let evaluation_id = r#""evaluation"."id""#;
     format!(
         "SELECT evaluation.*, ({open} OR (evaluation.status NOT IN ({not_started}) \
          AND {completed})) AS eval_job_can_finish FROM evaluation \
-         WHERE evaluation.status IN ({running}) AND evaluation.kind <> {sbom} \
+         WHERE evaluation.status IN ({running}) \
+           AND NOT (evaluation.kind = {sbom} AND evaluation.status = {building}) \
          ORDER BY evaluation.id",
         sbom = i32::from(EvaluationKind::Sbom),
+        building = crate::sql::status::eval(EvaluationStatus::Building),
         open = open_dispatch_live_worker_predicate(evaluation_id),
-        completed = eval_newest_dispatch_completed_sql(evaluation_id),
+        completed = newest_dispatch_outcome_sql(evaluation_id, DispatchedJobOutcome::Completed),
         not_started =
             crate::sql::status::eval_in(&[EvaluationStatus::Queued, EvaluationStatus::Waiting]),
         running = crate::sql::status::eval_in(&[
@@ -300,9 +306,7 @@ async fn update_evaluation_status_only_if_changed(
         ) {
             ctx.queue_request_signature_sweep_to_check_all_parent_builds();
         }
-        if let Some(event) = new_status_event(updated, status) {
-            ctx.events.publish(event);
-        }
+        publish_evaluation_status(&ctx.worker_db, &ctx.events, updated, status).await;
     }
     Ok(updated)
 }
@@ -382,10 +386,11 @@ fn reopen_evaluation_for_exec_job_sql() -> String {
          WHERE e.id = $1 AND e.status IN ({reopenable}) \
            AND NOT EXISTS (\
              SELECT 1 FROM evaluation o \
-             WHERE o.task = e.task AND o.id <> e.id \
+             WHERE o.task = e.task AND o.id <> e.id AND {not_sbom} \
                AND (o.created_at > e.created_at OR o.status NOT IN ({terminal})))",
         building = crate::sql::status::to(reopen),
         reopenable = crate::sql::status::from(reopen),
+        not_sbom = crate::exclude_sbom_evaluations!("o"),
         terminal = crate::sql::status::eval_in(&EvaluationStatus::TERMINAL),
     )
 }
@@ -428,10 +433,23 @@ pub async fn report_evaluation_status<C: ConnectionTrait>(
     now: NaiveDateTime,
 ) -> Result<(), DbErr> {
     store_status_event(db, evaluation, status, now).await?;
+    publish_evaluation_status(db, bus, evaluation, status).await;
+    Ok(())
+}
+
+pub async fn publish_evaluation_status<C: ConnectionTrait>(
+    db: &C,
+    bus: &EventBus,
+    evaluation: &MEvaluation,
+    status: EvaluationStatus,
+) {
     if let Some(event) = new_status_event(evaluation, status) {
         bus.publish(event);
+        return;
     }
-    Ok(())
+    if let Err(error) = publish_release_state_changed(db, bus, evaluation).await {
+        warn!(%error, evaluation_id = %evaluation.id, "Failed to read the release of the SBOM evaluation. Open pages won't show the new status until a reload.");
+    }
 }
 
 fn new_status_event(evaluation: &MEvaluation, status: EvaluationStatus) -> Option<Reported> {
@@ -444,14 +462,16 @@ fn new_status_event(evaluation: &MEvaluation, status: EvaluationStatus) -> Optio
     })
 }
 
-async fn store_status_event<C: ConnectionTrait>(
+pub async fn store_status_event<C: ConnectionTrait>(
     db: &C,
     evaluation: &MEvaluation,
     status: EvaluationStatus,
     now: NaiveDateTime,
 ) -> Result<(), DbErr> {
-    if let Some(event) = new_status_event(evaluation, status) {
-        crate::deliveries::events::record_pending(db, &[event.into()]).await?;
+    match new_status_event(evaluation, status) {
+        Some(event) => crate::deliveries::events::record_pending(db, &[event.into()]).await?,
+        None if status.is_terminal() => enqueue_finish_release_sbom(db, evaluation.id).await?,
+        None => {}
     }
     record_phase_event(
         db,

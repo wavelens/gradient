@@ -61,14 +61,18 @@ pub(crate) async fn is_old_statistics_recalculated<C: ConnectionTrait>(
 }
 
 fn project_deletion_cutoff_sql() -> &'static str {
-    "SELECT t.project, max(CASE \
+    concat!(
+        "SELECT t.project, max(CASE \
          WHEN t.keep_evaluations > 0 AND k.kept >= t.keep_evaluations \
          THEN date_trunc('minute', k.oldest) + interval '1 minute' \
          ELSE '-infinity'::timestamp END) AS cutoff \
      FROM task t \
      JOIN (SELECT task, count(*) AS kept, min(created_at) AS oldest \
-           FROM evaluation GROUP BY task) k ON k.task = t.id \
+           FROM evaluation e WHERE ",
+        crate::exclude_sbom_evaluations!("e"),
+        " GROUP BY task) k ON k.task = t.id \
      GROUP BY t.project"
+    )
 }
 
 fn recalculation_statements(range: &SourceRange, dispatched_since: NaiveDateTime) -> Vec<String> {
@@ -279,8 +283,7 @@ mod tests {
         db.finish().await;
     }
 
-    #[tokio::test]
-    async fn durations_older_than_the_oldest_kept_evaluation_of_a_full_task_stay() {
+    async fn recalculated_duration_count(keep_evaluations: i32, has_sbom: bool) -> Vec<i64> {
         const DRV: &str = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-a.drv";
         let now = gradient_types::now();
         let built = RollupGranularity::Day.bucket_start(now) - TimeDelta::days(3);
@@ -297,9 +300,14 @@ mod tests {
             .attempt(AttemptOutcome::Built, None)
             .into_database()
             .await;
+        if has_sbom {
+            crate::evaluations::sbom::start_sbom_evaluation(&db.connection(), evaluation, &[])
+                .await
+                .expect("the sbom evaluation starts");
+        }
         db.execute(&format!(
             "UPDATE build_job SET created_at = '{built}'; \
-             UPDATE task SET keep_evaluations = 1; \
+             UPDATE task SET keep_evaluations = {keep_evaluations}; \
              UPDATE evaluation SET created_at = '{built}'::timestamp + interval '1 day'; \
              UPDATE build_attempt SET build_started_at = '{built}'::timestamp - interval '10 seconds', \
                  build_finished_at = '{built}'"
@@ -318,7 +326,7 @@ mod tests {
             .await
             .expect("the recalculation runs");
 
-        let kept: Vec<_> = db
+        let counts = db
             .rows::<metric_rollup::Entity>()
             .await
             .into_iter()
@@ -326,8 +334,18 @@ mod tests {
             .filter(|row| row.granularity == RollupGranularity::Minute)
             .map(|row| row.count)
             .collect();
-        assert_eq!(kept, [9]);
         crate::test_ctx::settle(ctx).await;
         db.finish().await;
+        counts
+    }
+
+    #[tokio::test]
+    async fn durations_older_than_the_oldest_kept_evaluation_of_a_full_task_stay() {
+        assert_eq!(recalculated_duration_count(1, false).await, [9]);
+    }
+
+    #[tokio::test]
+    async fn an_sbom_evaluation_does_not_make_a_task_full() {
+        assert_eq!(recalculated_duration_count(2, true).await, [1]);
     }
 }

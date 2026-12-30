@@ -387,7 +387,6 @@ fn transitive_closure_output_sizes(
 mod tests {
     use super::*;
     use crate::graph::runtime_closure::runtime_closure_reachable;
-    use crate::graph::sbom::with_referenced_paths;
     use crate::scheduling::dependency_graph::EvaluationDerivation;
     use crate::store_path_content_variant_reader_choice::StorePathContentVariantReader;
     use gradient_fixtures::mock::{all_statements, empty_db, mock_db};
@@ -712,7 +711,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn runtime_closure_output_sizes_and_sbom_reference_completion_use_content_variant_trusted_by_reading_project_for_shared_store_path_hash()
+    async fn runtime_closure_and_output_sizes_use_content_variant_trusted_by_reading_project_for_shared_store_path_hash()
      {
         let (readers, derivation_a, derivation_b) =
             insert_two_content_variants_with_derivation_output().await;
@@ -728,24 +727,11 @@ mod tests {
             let closure = runtime_closure_reachable(&conn, reader.clone(), &seeds)
                 .await
                 .expect("The runtime closure walk ran.");
-            let referencing = MCachedPath {
-                hash: "root".into(),
-                references: Some(format!("{SHARED}-shared")),
-                ..Default::default()
-            };
-            let completed = with_referenced_paths(
-                &conn,
-                reader.clone(),
-                HashMap::from([("root".into(), referencing)]),
-            )
-            .await
-            .expect("The SBOM reference completion ran.");
             let sizes = output_sizes_by_drv(&conn, reader, &[derivation])
                 .await
                 .expect("The output size read ran.");
             seen.push((
                 optional_path_row_to_storage_key_nar_size_and_references(closure.get(SHARED)),
-                optional_path_row_to_storage_key_nar_size_and_references(completed.get(SHARED)),
                 sizes.get(&derivation).copied(),
             ));
         }
@@ -754,10 +740,7 @@ mod tests {
         let second = Some((SECOND_KEY.to_owned(), 200, Some(format!("{SHARED}-second"))));
         assert_eq!(
             seen,
-            vec![
-                (first.clone(), first, Some(100)),
-                (second.clone(), second, Some(200)),
-            ],
+            vec![(first, Some(100)), (second, Some(200)),],
             "Projects read only the content variant that they trust. Content variants contain their own row, references and size."
         );
         readers.db.finish().await;

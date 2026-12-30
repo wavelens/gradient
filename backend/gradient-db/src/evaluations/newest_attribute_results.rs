@@ -23,7 +23,7 @@ fn newest_branch_attribute_statuses_sql() -> String {
     format!(
         "WITH past AS (SELECT e.id, e.commit, e.repository, e.created_at, e.flake_generated, \
                 COALESCE(e.original_created_at, e.created_at) AS first_created_at FROM evaluation e \
-            WHERE e.task = $1 AND e.branch = $2 \
+            WHERE e.task = $1 AND e.branch = $2 AND {not_sbom} \
                 AND NOT EXISTS (SELECT 1 FROM evaluation_flake_input_override o \
                     WHERE o.evaluation = e.id AND o.url IS NOT NULL)), \
         result AS (SELECT ep.evaluation, ep.eval AS attribute, \
@@ -44,6 +44,7 @@ fn newest_branch_attribute_statuses_sql() -> String {
             OR (result.status IN ({passed}) AND past.created_at > $3 \
                 AND NOT past.flake_generated) \
         ORDER BY past.first_created_at DESC, past.created_at DESC, past.id DESC, passed",
+        not_sbom = crate::exclude_sbom_evaluations!("e"),
         failed = i32::from(BuildStatus::FailedPermanent),
         error = MessageLevel::Error.to_value(),
         passed = codes(&BuildStatus::TERMINAL_SUCCESS),
@@ -95,7 +96,7 @@ pub async fn newest_attribute_results<C: ConnectionTrait>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gradient_entity::evaluation::EvaluationStatus;
+    use gradient_entity::evaluation::{EvaluationKind, EvaluationStatus};
     use gradient_fixtures::shape::shape;
     use gradient_wire::types::attr_eval_source;
 
@@ -103,6 +104,7 @@ mod tests {
     const REPOSITORY: &str = "https://git.example.com/org/repo";
 
     struct PastEvaluation {
+        kind: EvaluationKind,
         age_days: i64,
         pull_request: u64,
         status: BuildStatus,
@@ -115,6 +117,7 @@ mod tests {
 
     fn past_evaluation(age_days: i64, status: BuildStatus) -> PastEvaluation {
         PastEvaluation {
+            kind: EvaluationKind::Normal,
             age_days,
             pull_request: 7,
             status,
@@ -136,6 +139,7 @@ mod tests {
             }
             seeded = seeded
                 .evaluation_status(EvaluationStatus::Completed)
+                .evaluation_kind(past.kind)
                 .branch(&branch_key::pull_request(past.pull_request))
                 .commit_hash(&[u8::try_from(index).unwrap(); 20])
                 .evaluation_option(|e| {
@@ -229,6 +233,26 @@ mod tests {
             past_evaluation(2, BuildStatus::Completed),
         ];
         assert_eq!(index_of_passing_evaluation(&evaluations).await, Some(None));
+    }
+
+    #[tokio::test]
+    async fn an_sbom_evaluation_neither_counts_as_passed_nor_hides_a_result() {
+        let sbom = |has_error| PastEvaluation {
+            kind: EvaluationKind::Sbom,
+            has_error,
+            ..past_evaluation(1, BuildStatus::Completed)
+        };
+        let passed = past_evaluation(2, BuildStatus::Completed);
+        let failed = past_evaluation(2, BuildStatus::FailedPermanent);
+        assert_eq!(
+            index_of_passing_evaluation(&[sbom(true), passed]).await,
+            Some(Some(1))
+        );
+        assert_eq!(
+            index_of_passing_evaluation(&[sbom(false), failed]).await,
+            Some(None)
+        );
+        assert_eq!(index_of_passing_evaluation(&[sbom(false)]).await, None);
     }
 
     #[tokio::test]

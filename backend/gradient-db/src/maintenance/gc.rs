@@ -6,16 +6,17 @@
 
 use anyhow::{Context, Result};
 use chrono::{Duration as ChronoDuration, NaiveDateTime};
-use gradient_entity::evaluation::EvaluationStatus;
+use gradient_entity::evaluation::{EvaluationKind, EvaluationStatus};
 use sea_orm::{ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, QueryOrder, QuerySelect};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use tracing::info;
 use uuid::Uuid;
 
-use crate::DbContext;
+use crate::evaluations::sbom::not_sbom;
 use crate::graph::walks::{
     build_gc_root_reachability_cte_bodies, derivation_is_garbage_collection_root_predicate,
 };
+use crate::{DbContext, WorkerDb};
 use gradient_types::*;
 
 // Both scans start at their own candidates, not at every root. The scans follow each non-root candidate upward and stop at a root. They then walk down inside that upward set, starting at the derivations directly under the root. The proof that these steps find exactly the candidates that roots can reach is in docs/src/contributors/scheduler/cache-closure.md.
@@ -135,6 +136,40 @@ pub fn keep_claim_cte_bodies(checked_claims: &str, unused_since: &str) -> String
     )
 }
 
+pub fn evaluations_used_by_releases() -> &'static str {
+    "EXISTS (SELECT 1 FROM product_release r \
+             WHERE r.evaluation = e.id OR r.sbom_evaluation = e.id OR r.next_release_build = e.id)"
+}
+
+fn newer_sbom_evaluation_condition() -> String {
+    format!(
+        "EXISTS (SELECT 1 FROM evaluation newer \
+                 WHERE newer.previous = e.previous AND newer.kind = {sbom} \
+                   AND (newer.created_at, newer.id) > (e.created_at, e.id))",
+        sbom = i32::from(EvaluationKind::Sbom),
+    )
+}
+
+pub fn release_needed_hash_condition(hash: &str) -> String {
+    format!(
+        "(EXISTS (WITH RECURSIVE path_and_folders_with_symlink_to_it(hash) AS ( \
+                      SELECT {hash} \
+                      UNION \
+                      SELECT folder.hash FROM path_and_folders_with_symlink_to_it named \
+                      JOIN sbom_symlink_target_paths target ON target.hash = named.hash \
+                      JOIN cached_path folder ON folder.id = target.cached_path) \
+                  SELECT 1 FROM path_and_folders_with_symlink_to_it named \
+                  JOIN package_read_paths p ON p.hash = named.hash \
+                  WHERE p.project = ANY(ARRAY( \
+                      SELECT DISTINCT t.project FROM product_release r \
+                      JOIN product pr ON pr.id = r.product \
+                      JOIN task t ON t.id = pr.task))) \
+          OR EXISTS (SELECT 1 FROM evaluation e \
+                     WHERE substr(e.flake_source, length('/nix/store/') + 1, 32) = {hash} AND {used}))",
+        used = evaluations_used_by_releases(),
+    )
+}
+
 fn scan_deletable_path_hashes_sql() -> String {
     format!(
         "WITH RECURSIVE
@@ -159,21 +194,25 @@ fn scan_deletable_path_hashes_sql() -> String {
              LEFT JOIN reachable_non_root_derivations r ON r.derivation = c.derivation
              GROUP BY c.id, c.hash, c.unclaimed
              HAVING NOT bool_or(c.is_gc_root OR r.derivation IS NOT NULL)),
+         deletable_cached_paths AS MATERIALIZED (
+             SELECT c.id, c.hash, c.unclaimed FROM unreachable_cached_paths c
+             WHERE NOT {needed_by_release}),
          {keep_claims}
-         SELECT c.hash FROM unreachable_cached_paths c
+         SELECT c.hash FROM deletable_cached_paths c
          WHERE c.unclaimed OR c.id IN (
              SELECT s.cached_path FROM cached_path_signature s
-             WHERE s.cached_path IN (SELECT id FROM unreachable_cached_paths) AND {unused}
+             WHERE s.cached_path IN (SELECT id FROM deletable_cached_paths) AND {unused}
                AND s.id NOT IN (SELECT id FROM referenced_cache_claims))",
         unclaimed = cached_path_delete_condition("$1", "$2"),
         unused = unused_claim("s", "$1"),
         output_root = derivation_is_garbage_collection_root_predicate("o.derivation"),
+        needed_by_release = release_needed_hash_condition("c.hash"),
         reachability = build_gc_root_reachability_cte_bodies(
             "reachable_non_root_derivations",
             "SELECT derivation FROM non_root_derivations_producing_cached_path_hash"
         ),
         keep_claims = keep_claim_cte_bodies(
-            "s.cached_path IN (SELECT id FROM unreachable_cached_paths)",
+            "s.cached_path IN (SELECT id FROM deletable_cached_paths)",
             "$1"
         ),
     )
@@ -214,19 +253,52 @@ where
         .collect())
 }
 
-crate::sql! {
-    TASKS_EXCEEDING_EVALUATION_LIMIT = "SELECT t.id, t.keep_evaluations FROM task t \
-         WHERE t.keep_evaluations > 0 \
-           AND EXISTS (SELECT 1 FROM evaluation e WHERE e.task = t.id \
-                       OFFSET t.keep_evaluations LIMIT 1)",
+crate::sql_fn! {
+    TASKS_WITH_EVALUATIONS_TO_DELETE = || format!(
+        "SELECT t.id, t.keep_evaluations FROM task t \
+         WHERE (t.keep_evaluations > 0 \
+                AND EXISTS (SELECT 1 FROM evaluation e \
+                            WHERE e.task = t.id AND {counted} AND NOT {used} \
+                            OFFSET t.keep_evaluations LIMIT 1)) \
+            OR EXISTS (SELECT 1 FROM evaluation e \
+                       WHERE e.task = t.id AND e.kind = {sbom} \
+                         AND (e.previous IS NULL OR {replaced}) \
+                         AND e.status IN ({terminal}) AND NOT {used})",
+        counted = crate::exclude_sbom_evaluations!("e"),
+        sbom = i32::from(EvaluationKind::Sbom),
+        terminal = crate::sql::status::eval_in(&EvaluationStatus::TERMINAL),
+        used = evaluations_used_by_releases(),
+        replaced = newer_sbom_evaluation_condition(),
+    ),
         params = [],
+        tier = Sweep;
+
+    FINISHED_SBOM_EVALUATIONS_TO_DELETE = || format!(
+        "SELECT e.id FROM evaluation e \
+         WHERE e.task = $1 AND e.kind = {sbom} AND e.status IN ({terminal}) \
+           AND (e.previous IS NULL OR e.previous = ANY($2::uuid[]) OR {replaced}) \
+           AND NOT {used} \
+         ORDER BY e.created_at DESC",
+        sbom = i32::from(EvaluationKind::Sbom),
+        terminal = crate::sql::status::eval_in(&EvaluationStatus::TERMINAL),
+        used = evaluations_used_by_releases(),
+        replaced = newer_sbom_evaluation_condition(),
+    ),
+        params = [TaskId, EvaluationIds(64)],
+        tier = Sweep;
+
+    EVALUATIONS_USED_BY_RELEASES = || format!(
+        "SELECT e.id FROM evaluation e WHERE e.id = ANY($1::uuid[]) AND {}",
+        evaluations_used_by_releases(),
+    ),
+        params = [EvaluationIds(64)],
         tier = Sweep;
 }
 
-pub async fn tasks_exceeding_evaluation_limit<C: ConnectionTrait>(
+pub async fn tasks_with_evaluations_to_delete<C: ConnectionTrait>(
     db: &C,
 ) -> Result<Vec<(TaskId, usize)>> {
-    db.query_all_raw(TASKS_EXCEEDING_EVALUATION_LIMIT.stmt())
+    db.query_all_raw(TASKS_WITH_EVALUATIONS_TO_DELETE.stmt())
         .await
         .context("GC: query the tasks with more evaluations than they keep")?
         .iter()
@@ -244,54 +316,99 @@ pub async fn evaluation_gc_plan<C: ConnectionTrait>(
     keep: usize,
 ) -> Result<Vec<EvaluationId>> {
     if keep == 0 {
-        return Ok(Vec::new());
+        return evaluations_to_delete(db, task_id, Vec::new()).await;
     }
 
-    let (ids, statuses): (Vec<EvaluationId>, Vec<EvaluationStatus>) = EEvaluation::find()
+    let newest_first: Vec<(EvaluationId, EvaluationStatus)> = EEvaluation::find()
         .select_only()
         .column(CEvaluation::Id)
         .column(CEvaluation::Status)
         .filter(CEvaluation::Task.eq(task_id))
+        .filter(not_sbom())
         .order_by_desc(CEvaluation::CreatedAt)
         .into_tuple::<(EvaluationId, EvaluationStatus)>()
         .all(db)
         .await
-        .context("GC: query evaluations")?
+        .context("GC: query evaluations")?;
+    let ids = newest_first.iter().map(|(id, _)| *id).collect();
+    let used = evaluations_with_a_release(db, ids).await?;
+    let (ids, statuses): (Vec<EvaluationId>, Vec<EvaluationStatus>) = newest_first
         .into_iter()
+        .filter(|(id, _)| !used.contains(id))
         .unzip();
 
-    Ok(evaluations_to_gc(&statuses, keep)
+    let chosen = evaluations_to_gc(&statuses, keep)
         .into_iter()
         .map(|i| ids[i])
-        .collect())
+        .collect();
+    evaluations_to_delete(db, task_id, chosen).await
+}
+
+async fn evaluations_to_delete<C: ConnectionTrait>(
+    db: &C,
+    task_id: TaskId,
+    mut deleted: Vec<EvaluationId>,
+) -> Result<Vec<EvaluationId>> {
+    deleted.extend(finished_sbom_evaluations_to_delete(db, task_id, &deleted).await?);
+    Ok(deleted)
+}
+
+async fn evaluations_with_a_release<C: ConnectionTrait>(
+    db: &C,
+    evaluations: Vec<EvaluationId>,
+) -> Result<HashSet<EvaluationId>> {
+    let raw: Vec<Uuid> = evaluations.iter().map(|id| id.into_inner()).collect();
+    db.query_all_raw(EVALUATIONS_USED_BY_RELEASES.bind([raw.into()]))
+        .await
+        .context("GC: query which evaluations the releases use")?
+        .iter()
+        .map(|row| Ok(EvaluationId::new(row.try_get::<Uuid>("", "id")?)))
+        .collect()
+}
+
+async fn finished_sbom_evaluations_to_delete<C: ConnectionTrait>(
+    db: &C,
+    task_id: TaskId,
+    deleted: &[EvaluationId],
+) -> Result<Vec<EvaluationId>> {
+    let deleted: Vec<Uuid> = deleted.iter().map(|id| id.into_inner()).collect();
+    db.query_all_raw(
+        FINISHED_SBOM_EVALUATIONS_TO_DELETE.bind([task_id.into_inner().into(), deleted.into()]),
+    )
+    .await
+    .context("GC: query the SBOM evaluations of deleted evaluations")?
+    .iter()
+    .map(|row| Ok(EvaluationId::new(row.try_get::<Uuid>("", "id")?)))
+    .collect()
 }
 
 pub async fn finished_evaluations_of_task_created_before<C: ConnectionTrait>(
     db: &C,
     task_id: TaskId,
     before: NaiveDateTime,
-) -> Result<Vec<MEvaluation>> {
+) -> Result<Vec<EvaluationId>> {
     let finished = EEvaluation::find()
         .filter(CEvaluation::Task.eq(task_id))
-        .filter(CEvaluation::Status.is_in([
-            EvaluationStatus::Completed,
-            EvaluationStatus::Failed,
-            EvaluationStatus::Aborted,
-        ]))
+        .filter(not_sbom())
+        .filter(CEvaluation::Status.is_in(EvaluationStatus::TERMINAL))
         .order_by_desc(CEvaluation::CreatedAt)
         .all(db)
         .await
         .context("query finished evaluations of task")?;
 
+    let used = evaluations_with_a_release(db, finished.iter().map(|e| e.id).collect()).await?;
     let newest_first: Vec<EvaluationStatus> = finished.iter().map(|e| e.status).collect();
-    Ok(finished
+    let chosen = finished
         .into_iter()
         .enumerate()
         .filter(|(index, evaluation)| {
-            evaluation.created_at < before && !must_keep_evaluation(&newest_first, *index)
+            evaluation.created_at < before
+                && !must_keep_evaluation(&newest_first, *index)
+                && !used.contains(&evaluation.id)
         })
-        .map(|(_, evaluation)| evaluation)
-        .collect())
+        .map(|(_, evaluation)| evaluation.id)
+        .collect();
+    evaluations_to_delete(db, task_id, chosen).await
 }
 
 pub const KEPT_TARBALL_UPDATES_PER_TASK: usize = 20;
@@ -328,6 +445,26 @@ pub async fn clear_tarballs<C: ConnectionTrait>(db: &C, updates: &[ChannelUpdate
         .await
         .context("clear the tarball of old channel updates")?;
     Ok(())
+}
+
+crate::sql! {
+    DELETE_UNREFERENCED_FILE_TEXT_SQL =
+        "WITH unreferenced AS ( \
+           SELECT sha256 FROM sbom_file_text text \
+           WHERE NOT EXISTS (SELECT 1 FROM sbom_file file WHERE file.sha256 = text.sha256) \
+           ORDER BY sha256 FOR UPDATE) \
+         DELETE FROM sbom_file_text stored USING unreferenced \
+         WHERE stored.sha256 = unreferenced.sha256",
+        params = [],
+        tier = Sweep;
+}
+
+pub async fn delete_unreferenced_file_text(db: &WorkerDb) -> Result<u64> {
+    let deleted = db
+        .execute_raw(DELETE_UNREFERENCED_FILE_TEXT_SQL.stmt())
+        .await
+        .context("GC: delete the texts of lock and license files that no output has")?;
+    Ok(deleted.rows_affected())
 }
 
 pub async fn cleanup_old_channel_tarballs(ctx: &DbContext) -> Result<()> {
@@ -549,7 +686,7 @@ mod tests {
         ))
         .await;
         assert!(
-            tasks_exceeding_evaluation_limit(&db.connection())
+            tasks_with_evaluations_to_delete(&db.connection())
                 .await
                 .expect("the query runs")
                 .is_empty()
@@ -560,7 +697,7 @@ mod tests {
         ))
         .await;
         assert_eq!(
-            tasks_exceeding_evaluation_limit(&db.connection())
+            tasks_with_evaluations_to_delete(&db.connection())
                 .await
                 .expect("the query runs"),
             vec![(task, 1)]
@@ -777,15 +914,14 @@ mod tests {
             .and_then(|e| e.task)
             .expect("a task");
 
-        let ids = |rows: Vec<MEvaluation>| rows.into_iter().map(|e| e.id).collect::<Vec<_>>();
         let everything = finished_evaluations_of_task_created_before(&conn, task, day(10))
             .await
             .expect("the evaluations read");
-        assert_eq!(ids(everything), vec![older, oldest]);
+        assert_eq!(everything, vec![older, oldest]);
         let before_older = finished_evaluations_of_task_created_before(&conn, task, day(2))
             .await
             .expect("the evaluations read");
-        assert_eq!(ids(before_older), vec![oldest]);
+        assert_eq!(before_older, vec![oldest]);
         db.finish().await;
     }
 

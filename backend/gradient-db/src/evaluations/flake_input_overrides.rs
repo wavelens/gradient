@@ -33,3 +33,25 @@ pub async fn insert_many<C: ConnectionTrait>(
 
     Ok(())
 }
+
+pub async fn copy_evaluation_input_overrides<C: ConnectionTrait>(
+    db: &C,
+    from: EvaluationId,
+    to: EvaluationId,
+) -> Result<(), DbErr> {
+    let overrides: Vec<MEvaluationFlakeInputOverride> = EEvaluationFlakeInputOverride::find()
+        .filter(CEvaluationFlakeInputOverride::Evaluation.eq(from))
+        .all(db)
+        .await?
+        .into_iter()
+        .map(|input_override| MEvaluationFlakeInputOverride {
+            id: EvaluationFlakeInputOverrideId::now_v7(),
+            evaluation: to,
+            ..input_override
+        })
+        .collect();
+    if overrides.is_empty() {
+        return Ok(());
+    }
+    insert_many(db, overrides).await
+}

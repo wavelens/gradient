@@ -7,13 +7,15 @@
 use crate::BuildRequestRefusedError;
 use anyhow::Context as _;
 use futures::StreamExt as _;
+use futures::stream::BoxStream;
 use gradient_db::derivation_texts::{
     ReadableDerivation, delete_derivation_text, read_compressed_derivation_text,
     readable_derivations,
 };
 use gradient_db::store_path_content_variant_reader_choice::trusted_content_variants_for_project_by_store_path_hash_best_ranked_first_up_to_count_per_hash;
 use gradient_derivation::{Derivation, discovered_derivation, parse_drv};
-use gradient_storage::NarStore;
+use gradient_storage::nar_reader::nar_reader_from_zstd;
+use gradient_storage::{NarSource, NarStore};
 use gradient_types::*;
 use gradient_util::nar::{single_file_nar_frame, single_file_nar_len};
 use gradient_util::sync::Mutex;
@@ -27,6 +29,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::io::Read as _;
 use std::sync::Arc;
 use tokio::io::AsyncReadExt as _;
+use tokio_util::io::StreamReader;
 
 pub const MAX_DRV_FILE_BYTES_READ_INTO_MEMORY: u64 = 64 * 1024 * 1024;
 pub const MAX_TRUSTED_DRV_CONTENT_VARIANTS_READ_AND_VERIFIED_PER_FILE: i64 = 4;
@@ -156,6 +159,7 @@ pub struct TrustedDerivationFiles<'a, C> {
     project: ProjectId,
     database_derivations_by_hash: HashMap<String, ReadableDerivation>,
     variants_by_hash: HashMap<String, Vec<MCachedPath>>,
+    retry_timing: ReadRetryTiming,
 }
 
 impl<'a, C: ConnectionTrait> TrustedDerivationFiles<'a, C> {
@@ -181,6 +185,7 @@ impl<'a, C: ConnectionTrait> TrustedDerivationFiles<'a, C> {
             project,
             database_derivations_by_hash,
             variants_by_hash: HashMap::new(),
+            retry_timing: ReadRetryTiming::DEFAULT,
         };
         files.variants_by_hash = files.trusted_variants(&hashes).await?;
         Ok(files)
@@ -197,6 +202,11 @@ impl<'a, C: ConnectionTrait> TrustedDerivationFiles<'a, C> {
             MAX_TRUSTED_DRV_CONTENT_VARIANTS_READ_AND_VERIFIED_PER_FILE,
         )
         .await
+    }
+
+    pub fn read_once_with_short_timeout(mut self) -> Self {
+        self.retry_timing = ReadRetryTiming::SINGLE_ATTEMPT;
+        self
     }
 
     pub async fn read_verified_derivation(
@@ -320,6 +330,7 @@ impl<'a, C: ConnectionTrait> TrustedDerivationFiles<'a, C> {
         let verified = read_and_verify_first_valid_trusted_variant(
             self.nar_storage,
             self.mapper,
+            self.retry_timing,
             stored,
             drv_path,
             variants.map_or(&[], Vec::as_slice),
@@ -457,6 +468,7 @@ impl VerifiedDerivationCache {
 async fn read_and_verify_first_valid_trusted_variant<'v>(
     nar_storage: &NarStore,
     mapper: &StorePathMapper,
+    retry_timing: ReadRetryTiming,
     stored: &StorePath,
     drv_path: &str,
     variants: &'v [MCachedPath],
@@ -466,6 +478,7 @@ async fn read_and_verify_first_valid_trusted_variant<'v>(
     for variant in variants {
         let nar = match read_trusted_derivation_nar_retrying_storage_errors(
             nar_storage,
+            retry_timing,
             drv_path,
             &variant.nar_object_storage_key,
         )
@@ -473,6 +486,11 @@ async fn read_and_verify_first_valid_trusted_variant<'v>(
         {
             Ok(Some(nar)) => nar,
             Ok(None) => continue,
+            Err(error) if error.is::<DerivationFileDecompressError>() => {
+                warn_damaged_derivation_copy(drv_path, &error);
+                refusal = Some(error);
+                continue;
+            }
             Err(source) => {
                 storage_read_failure = Some(DerivationFileStorageReadError {
                     drv_path: stored.full(),
@@ -484,9 +502,7 @@ async fn read_and_verify_first_valid_trusted_variant<'v>(
         match verify_derivation_nar_against_store_path(mapper, stored, drv_path, &nar) {
             Ok(record) => return Ok(Some((variant, record))),
             Err(error) => {
-                tracing::warn!(
-                    "Verification failed for the trusted copy of {drv_path} in storage. The server can check the next copy. {error:#}"
-                );
+                warn_damaged_derivation_copy(drv_path, &error);
                 refusal = Some(error);
             }
         }
@@ -498,6 +514,12 @@ async fn read_and_verify_first_valid_trusted_variant<'v>(
     }
 }
 
+fn warn_damaged_derivation_copy(drv_path: &str, error: &anyhow::Error) {
+    tracing::warn!(
+        "Verification failed for the trusted copy of {drv_path} in storage. The server can check the next copy. {error:#}"
+    );
+}
+
 /// A storage error is temporary. The trusted copy can still be valid, so the caller must not report the file as missing or refused.
 #[derive(Debug, thiserror::Error)]
 #[error("the server can't read derivation file {drv_path} from storage")]
@@ -506,6 +528,14 @@ pub struct DerivationFileStorageReadError {
     #[source]
     source: anyhow::Error,
 }
+
+#[derive(Debug, thiserror::Error)]
+#[error("the server can't decompress the stored copy of the derivation file")]
+struct DerivationFileDecompressError(#[source] std::io::Error);
+
+#[derive(Debug, thiserror::Error)]
+#[error("{0:#}")]
+struct StorageStreamReadError(anyhow::Error);
 
 #[cfg(not(test))]
 const DERIVATION_FILE_STORAGE_READ_RETRY_DELAYS: [std::time::Duration; 4] = [
@@ -520,24 +550,40 @@ const DERIVATION_FILE_STORAGE_READ_RETRY_DELAYS: [std::time::Duration; 2] = [
     std::time::Duration::from_millis(1),
 ];
 
-const DERIVATION_FILE_STORAGE_READ_DEADLINE: std::time::Duration =
-    std::time::Duration::from_secs(120);
+#[derive(Clone, Copy)]
+struct ReadRetryTiming {
+    delays: &'static [std::time::Duration],
+    deadline: std::time::Duration,
+}
+
+impl ReadRetryTiming {
+    const DEFAULT: Self = Self {
+        delays: &DERIVATION_FILE_STORAGE_READ_RETRY_DELAYS,
+        deadline: std::time::Duration::from_secs(120),
+    };
+    const SINGLE_ATTEMPT: Self = Self {
+        delays: &[],
+        deadline: std::time::Duration::from_secs(10),
+    };
+}
 
 async fn read_trusted_derivation_nar_retrying_storage_errors(
     nar_storage: &NarStore,
+    retry_timing: ReadRetryTiming,
     drv_path: &str,
     nar_object_storage_key: &str,
 ) -> anyhow::Result<Option<Vec<u8>>> {
     tokio::time::timeout(
-        DERIVATION_FILE_STORAGE_READ_DEADLINE,
-        retry_after_each_failure(&DERIVATION_FILE_STORAGE_READ_RETRY_DELAYS, drv_path, || {
+        retry_timing.deadline,
+        retry_after_each_failure(retry_timing.delays, drv_path, || {
             read_trusted_derivation_nar(nar_storage, nar_object_storage_key)
         }),
     )
     .await
     .unwrap_or_else(|_| {
         Err(anyhow::anyhow!(
-            "reading took longer than {DERIVATION_FILE_STORAGE_READ_DEADLINE:?}"
+            "reading took longer than {:?}",
+            retry_timing.deadline
         ))
     })
 }
@@ -553,7 +599,7 @@ where
     let mut delays = delays.iter();
     loop {
         match attempt().await {
-            Err(error) => {
+            Err(error) if !error.is::<DerivationFileDecompressError>() => {
                 let Some(&delay) = delays.next() else {
                     return Err(error);
                 };
@@ -571,19 +617,31 @@ async fn read_trusted_derivation_nar(
     nar_storage: &NarStore,
     nar_object_storage_key: &str,
 ) -> anyhow::Result<Option<Vec<u8>>> {
-    let Some(reader) = nar_storage
-        .open_uncompressed(nar_object_storage_key)
-        .await?
-    else {
-        return Ok(None);
-    };
+    let compressed: BoxStream<'static, _> =
+        match nar_storage.open(nar_object_storage_key, 0).await? {
+            None => return Ok(None),
+            Some(NarSource::Hot(bytes)) => futures::stream::iter([Ok(bytes)]).boxed(),
+            Some(NarSource::Stream { stream, .. }) => stream,
+        };
+    let compressed = StreamReader::new(
+        compressed.map(|chunk| chunk.map_err(|e| std::io::Error::other(StorageStreamReadError(e)))),
+    );
 
     let mut nar = Vec::new();
-    reader
+    let read = nar_reader_from_zstd(compressed)
         .take(MAX_DRV_FILE_BYTES_READ_INTO_MEMORY + 1)
         .read_to_end(&mut nar)
-        .await?;
-    Ok(Some(nar))
+        .await;
+    match read {
+        Ok(_) => Ok(Some(nar)),
+        Err(e)
+            if e.get_ref()
+                .is_some_and(|e| e.is::<StorageStreamReadError>()) =>
+        {
+            Err(e.into())
+        }
+        Err(e) => Err(DerivationFileDecompressError(e).into()),
+    }
 }
 
 pub fn verify_and_compress_drv_text(

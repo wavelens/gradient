@@ -290,6 +290,18 @@ fn select_running_servers() -> Select<EServerInstance> {
         )))
 }
 
+pub async fn is_delete_mark_server_running<C: ConnectionTrait>(
+    db: &C,
+    marked: ServerInstanceId,
+    this_server: ServerInstanceId,
+) -> Result<bool, DbErr> {
+    if marked == this_server {
+        return Ok(true);
+    }
+    let running = select_running_servers().filter(CServerInstance::Id.eq(marked));
+    Ok(running.one(db).await?.is_some())
+}
+
 pub async fn find_other_running_servers<C: ConnectionTrait>(
     db: &C,
     this_server: ServerInstanceId,

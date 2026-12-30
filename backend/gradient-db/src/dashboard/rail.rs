@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-use super::NO_PULL_REQUEST;
+use super::COUNTED_EVALUATION_CONDITION;
 use super::stars::user_value;
 use super::tasks::eval_status;
 use crate::evaluations::current_evaluation::task_current_evaluation_subquery_sql;
@@ -45,7 +45,7 @@ fn rail_projects_sql() -> String {
             EXISTS (SELECT 1 FROM project_access pu WHERE pu.\"user\" = $1 AND pu.project = p.id) AS member, \
             EXISTS (SELECT 1 FROM project_access ta WHERE ta.project = p.id AND ta.\"user\" = $1 AND ta.via_team) AS team, \
             (SELECT count(*) FROM evaluation e JOIN task t ON t.id = e.task \
-                WHERE t.project = p.id AND {NO_PULL_REQUEST} AND e.created_at > now() - interval '14 days')::bigint AS recent_14d, \
+                WHERE t.project = p.id AND {COUNTED_EVALUATION_CONDITION} AND e.created_at > now() - interval '14 days')::bigint AS recent_14d, \
             (SELECT latest.status FROM task t CROSS JOIN LATERAL ({current}) latest WHERE t.project = p.id \
                 ORDER BY {severity} LIMIT 1) AS status, \
             (SELECT count(*) FROM task t WHERE t.project = p.id)::bigint AS task_count \
