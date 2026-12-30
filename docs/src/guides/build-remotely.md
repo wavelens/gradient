@@ -103,11 +103,11 @@ nix.gradient-ssh = {
 
 ## 5. Use the gRPC Store
 
-The gRPC store uploads the whole derivation graph from the client. Gradient schedules each derivation on a worker. Standard Nix doesn't include the nix-grpc-store plugin, so the client needs a Nix build that has it.
+The gRPC store uploads the whole derivation graph from the client. Gradient schedules each derivation on a worker. The client needs Nix with the nix-grpc-store plugin loaded. Standard Nix can't use the gRPC store.
 
 **Requirements:**
 
-- A Nix build that includes the [nix-grpc-store](https://github.com/Mic92/nix-grpc-store) plugin
+- Nix with the [nix-grpc-store](https://github.com/Mic92/nix-grpc-store) plugin loaded, through `plugin-files` in `nix.conf` or the NixOS client module of that project
 - A project API key with the `viewProject` and `triggerEvaluation` permissions. Create it in **Settings** -> **API Keys and SSH Keys** of the project.
 
 ### Save the Key
@@ -150,22 +150,25 @@ Build requests from both stores appear in the UI under **Build Requests**.
 
 ## Limits
 
+Both stores:
+
+- Gradient refuses `--check`, `--rebuild` and `--repair`.
+- [Dynamic derivations](dynamic-derivations.md) and floating content-addressed derivations don't work.
+- An upload ends after 60 seconds without data. It also ends when its average speed stays below 16 KiB/s after the first minute.
+
 SSH:
 
 - `ssh://` has no support in Gradient. Use `--build-host` with the `ssh-ng://` prefix instead.
 - The Nix client can't run `nix log --store ssh-ng://`. Use an SSH command to run `nix log` instead.
-- [Dynamic derivations](dynamic-derivations.md) and floating content-addressed derivations don't work over SSH.
 - Pass `--eval-store auto` to `nix build --store`. Gradient rejects evaluation writes.
 
 gRPC:
 
-- Gradient refuses `--check`, `--rebuild` and `--repair` over both stores.
 - Cache keys can't use the gRPC store. Job tokens can't upload or build over it.
 - One API key can run 24 builds over gRPC at a time. Further builds wait for a free slot.
 - One request can name up to 50000 store paths.
 - One API key can hold 32 gRPC calls open at a time. Calls beyond that fail with `RESOURCE_EXHAUSTED`.
 - Calls count toward the rate limit of the caller's network address. Calls beyond the limit fail with `RESOURCE_EXHAUSTED`.
-- An upload ends after 5 minutes without data.
 
 ## Next Steps
 
