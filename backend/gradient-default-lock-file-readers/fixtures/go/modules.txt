@@ -1,0 +1,26 @@
+# github.com/alexbrainman/sspi v0.0.0-20210105120005-909beea2cc74
+## explicit; go 1.13
+github.com/alexbrainman/sspi
+github.com/alexbrainman/sspi/internal/common
+github.com/alexbrainman/sspi/negotiate
+# github.com/avast/retry-go v2.4.2+incompatible
+## explicit
+github.com/avast/retry-go
+# github.com/davecgh/go-spew v1.1.1
+## explicit
+github.com/davecgh/go-spew/spew
+# github.com/dpotapov/go-spnego v0.0.0-20210315154721-298b63a54430
+## explicit; go 1.12
+github.com/dpotapov/go-spnego
+# github.com/git-lfs/gitobj/v2 v2.1.1
+## explicit; go 1.11
+github.com/git-lfs/gitobj/v2
+github.com/git-lfs/gitobj/v2/errors
+github.com/git-lfs/gitobj/v2/pack
+github.com/git-lfs/gitobj/v2/storage
+# github.com/git-lfs/go-netrc v0.0.0-20250218165306-ba0029b43d11
+## explicit; go 1.13
+github.com/git-lfs/go-netrc/netrc
+# github.com/git-lfs/pktline v0.0.0-20210330133718-06e9096e2825
+## explicit; go 1.12
+github.com/git-lfs/pktline

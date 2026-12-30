@@ -1,0 +1,71 @@
+---
+lockfileVersion: '9.0'
+
+importers:
+
+  .:
+    configDependencies:
+      '@pnpm/security-patches':
+        specifier: 0.1.1
+        version: 0.1.1
+
+packages:
+
+  '@pnpm/security-patches@0.1.1':
+    resolution: {integrity: sha512-oJ00hHs1NeCNcI5E7T6gzUI8UCVph5++AnRqIYk92laGGC0pVBUIZ74krUZJLA/VjzyaEcvRq632EaxNkki0lw==}
+
+snapshots:
+
+  '@pnpm/security-patches@0.1.1': {}
+
+---
+{
+	"lockfileVersion": "13.0",
+
+	"settings": {
+		"autoDedupe": true,
+		"autoInstallPeers": true,
+		"catalogs": {
+			"default": {
+				"eslint": "10.0.0",
+			},
+		},
+	},
+
+	"projects": {
+		".": {
+			"devDependencies": {
+				"eslint": "catalog:",
+			},
+		},
+	},
+
+	"packages": {
+		"isexe@2.0.0": {
+			"integrity": "sha512-RHxMLp9lnKHGHRng9QFhRCMbYAcVpn69smSGcq3f36xjgVVWThj4qqLbTLlq7Ssj8B+fIQ1EuCEGI2lKsyQeIw==",
+		},
+
+		"isexe@4.0.0": {
+			"integrity": "sha512-FFUtZMpoZ8RqHS3XeXEmHWLA4thH+ZxCv2lOiPIn1Xc7CxrqhWzNSDzD+/chS/zbYezmiwWLdQC09JdQKmthOw==",
+			"engines": {"node": ">=20"},
+		},
+
+		"which@2.0.2": {
+			"integrity": "sha512-BLI3Tl1TW3Pvl70l3yq3Y64i+awpwXqsGBYWkkqMtnbXgrMD+yj7rhW0kuEDxzJaYXGjEW5ogapKNMEKNMjibA==",
+			"engines": {"node": ">= 8"},
+			"hasBin": true,
+			"dependencies": {
+				"isexe": "2.0.0",
+			},
+		},
+
+		"which@6.0.1": {
+			"integrity": "sha512-oGLe46MIrCRqX7ytPUf66EAYvdeMIZYn3WaocqqKZAxrBpkqHfL/qvTyJ/bTk5+AqHCjXmrv3CEWgy368zhRUg==",
+			"engines": {"node": "^20.17.0 || >=22.9.0"},
+			"hasBin": true,
+			"dependencies": {
+				"isexe": "4.0.0",
+			},
+		},
+	},
+}

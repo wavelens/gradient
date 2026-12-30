@@ -1,0 +1,41 @@
+# SPDX-FileCopyrightText: 2026 Wavelens GmbH <info@wavelens.io>
+# SPDX-License-Identifier: AGPL-3.0-only
+[package]
+name = "gradient-sbom-wasm"
+description = "Run WebAssembly programs that read lock files with limits on time and memory."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish = false
+
+[lib]
+name = "gradient_sbom_wasm"
+path = "src/lib.rs"
+doctest = false
+
+[features]
+testing = []
+
+[lints]
+workspace = true
+
+[dependencies]
+gradient-lockfile-reader = { workspace = true }
+gradient-sbom = { workspace = true }
+
+harmonia-utils-hash = { workspace = true }
+libc = { workspace = true }
+nix = { workspace = true, features = ["process", "resource", "signal"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true, features = ["io-util", "macros", "process", "rt", "sync", "time"] }
+tracing = { workspace = true }
+uuid = { workspace = true }
+wasmtime = { workspace = true }
+
+[dev-dependencies]
+nix = { workspace = true, features = ["fs"] }
+gradient-sbom-wasm = { path = ".", features = ["testing"] }
+wat = { workspace = true }

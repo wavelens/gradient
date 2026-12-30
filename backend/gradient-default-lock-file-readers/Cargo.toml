@@ -1,0 +1,30 @@
+# SPDX-FileCopyrightText: 2026 Wavelens GmbH <info@wavelens.io>
+# SPDX-License-Identifier: AGPL-3.0-only
+[package]
+name = "gradient-default-lock-file-readers"
+description = "WebAssembly program to read lock files with the reader bundled with Gradient"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish = false
+
+[lib]
+name = "gradient_default_lock_file_readers"
+path = "src/lib.rs"
+crate-type = ["cdylib"]
+doctest = false
+
+[lints]
+workspace = true
+
+[dependencies]
+gradient-lockfile-reader = { workspace = true }
+
+serde_json = { workspace = true }
+
+[dev-dependencies]
+gradient-sbom = { workspace = true }
+gradient-sbom-wasm = { workspace = true }
+proptest = { workspace = true }
