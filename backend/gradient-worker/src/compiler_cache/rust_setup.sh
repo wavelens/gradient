@@ -3,7 +3,8 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 
 useSavedCompilerFiles() {
-  if ! command -v cargo >/dev/null || [ -n "${CRANE_BUILD_DEPS_ONLY:-}" ]; then
+  if ! command -v cargo >/dev/null || [ -n "${CRANE_BUILD_DEPS_ONLY:-}" ] ||
+    [ "${installCargoArtifactsMode:-}" = use-symlink ]; then
     return 0
   fi
   local target="${CARGO_TARGET_DIR:-target}"
@@ -14,62 +15,113 @@ useSavedCompilerFiles() {
   rm -rf "$target"
   mkdir -p "$(dirname "$target")"
   ln -s "$compilerCacheFolder/target" "$target"
-  # The linker wrapper in nixpkgs rejects files outside the store and outside the build folder.
   export NIX_ENFORCE_PURITY=0
+  remove_saved_release_outputs
+  replace_saved_executables_with_owned_copies
   setSourceFileTimes
   if [ -n "$compilerCacheIncremental" ]; then
     export CARGO_INCREMENTAL=1
   fi
 }
 
+remove_saved_release_outputs() {
+  local profile
+  while IFS= read -r -d '' profile; do
+    find "$profile" -maxdepth 1 ! -type d -delete
+    rm -rf "$profile-tmp"
+  done < <(find "$compilerCacheFolder/target" -maxdepth 3 -name .fingerprint -printf '%h\0')
+}
+
+# The linker mold changes the mode of an existing program and only the owner of a file can do that.
+replace_saved_executables_with_owned_copies() {
+  find "$compilerCacheFolder/target" -type f -perm /111 ! -user "$(id -u)" -print0 |
+    xargs -0 -r -n 8 -P "${NIX_BUILD_CORES:-1}" bash -euc 'for file; do
+      cp --preserve=mode,timestamps --reflink=auto -- "$file" "$file.copy"
+      mv -f -- "$file.copy" "$file"
+    done' _
+}
+
 setSourceFileTimes() {
-  local top="$PWD" list="$compilerCacheFolder/source-files" lists firstBuild="" file
-  case "${sourceRoot:-}" in
-    "" | . | ./* | /*) ;;
-    *) top="$NIX_BUILD_TOP/${sourceRoot%%/*}" ;;
-  esac
-  lists="$(mktemp -d)"
+  local list="$compilerCacheFolder/source-files" end="$compilerCacheFolder/build-end"
+  local lists now earliest file firstBuild=""
+  lists="$(mktemp -d -p "$compilerCacheFolder")"
+  now="$(date +%s)"
+  if [ -e "$end" ]; then
+    earliest="$(($(stat -c %Y "$end") + 2))"
+    now="$((now > earliest ? now : earliest))"
+  fi
   mkdir "$lists/times"
+  : >"$lists/links"
   if [ ! -e "$list" ]; then
     firstBuild=1
     : >"$list"
   fi
   (
-    cd "$top" || exit
-    find . -name .git -prune -o -type f -printf '%Ts %p\0' >"$lists/current"
-    find . -name .git -prune -o -type f -print0 | xargs -0 -r sha256sum -z >"$lists/hashes"
-    awk -v RS='\0' -v ORS='\0' -v now="$(date +%s)" -v firstBuild="$firstBuild" \
-      -v saved="$list" -v current="$lists/current" -v folder="$lists/times" '
-      function touchPackage(path) {
-        while (sub(/\/[^\/]*$/, "", path))
-          if ((path "/Cargo.toml") in hash) { time[path "/Cargo.toml"] = now; return }
+    cd "$NIX_BUILD_TOP" || exit
+    find . -lname "$compilerCacheFolder/target" -o -printf '%Ts\0%y\0%l\0%p\0' >"$lists/current"
+    find . -type f -print0 | xargs -0 -r sha256sum -z >"$lists/hashes"
+    awk -v RS='\0' -v ORS='\0' -v now="$now" -v firstBuild="$firstBuild" \
+      -v saved="$list" -v current="$lists/current" -v links="$lists/links" -v folder="$lists/times" '
+      function markChanged(path) {
+        time[path] = now - 1
+        changed[path]
       }
-      { separator = index($0, " "); first = substr($0, 1, separator - 1); rest = substr($0, separator + 1) }
-      FILENAME == saved { path = substr(rest, 67); savedHash[path] = substr(rest, 1, 64); savedTime[path] = first; next }
-      FILENAME == current { time[rest] = first; next }
-      { hash[substr($0, 67)] = first }
+      function markFolderOf(path) {
+        sub(/\/[^\/]*$/, "", path)
+        if (path in time) markChanged(path)
+      }
+      function touchPackage(path) {
+        do if ((path "/Cargo.toml") in time) { time[path "/Cargo.toml"] = now; return }
+        while (sub(/\/[^\/]*$/, "", path))
+      }
+      FILENAME == saved {
+        if (FNR % 3 == 1) seconds = $0
+        else if (FNR % 3 == 2) known = $0
+        else { savedTime[$0] = seconds; savedContent[$0] = known }
+        next
+      }
+      FILENAME == current {
+        if (FNR % 4 == 1) seconds = $0
+        else if (FNR % 4 == 2) type = $0
+        else if (FNR % 4 == 3) target = $0
+        else { time[$0] = seconds; content[$0] = type target }
+        next
+      }
+      { content[substr($0, 67)] = "f" substr($0, 1, 64) }
       END {
-        for (path in hash) {
-          if (firstBuild) { if (path ~ /\/Cargo\.toml$/ && time[path] < 2) time[path] = 2 }
-          else if (savedHash[path] == hash[path]) time[path] = savedTime[path]
-          else { time[path] = now - 1; changed[path] }
+        if (firstBuild) {
+          for (path in time) if (path ~ /\/Cargo\.toml$/ && time[path] + 0 < 2) time[path] = 2
+        } else {
+          for (path in time) {
+            if (!(path in savedTime)) { markChanged(path); added[path] }
+            else if (savedContent[path] != content[path] || content[path] == "f") markChanged(path)
+            else time[path] = savedTime[path]
+          }
+          for (path in added) markFolderOf(path)
+          for (path in savedTime) if (!(path in time)) markFolderOf(path)
+          for (path in changed) touchPackage(path)
+          for (path in savedContent)
+            if (savedContent[path] ~ /^l/ && savedContent[path] != content[path]) print path > links
         }
-        for (path in savedHash) if (!(path in hash)) changed[path]
-        for (path in changed) touchPackage(path)
-        for (path in hash) {
+        for (path in time) {
           print path > (folder "/" time[path])
-          print time[path] " " hash[path] "  " path > (saved ".new")
+          printf "%s%c%s%c%s%c", time[path], 0, content[path], 0, path, 0 > (saved ".new")
         }
       }' "$list" "$lists/current" "$lists/hashes"
     for file in "$lists"/times/*; do
-      xargs -0 -r touch -d "@${file##*/}" -- <"$file"
+      xargs -0 -r touch -h -d "@${file##*/}" -- <"$file"
     done
   )
+  # Cargo's records contain the target of a symbolic link. A changed symbolic link can go unnoticed.
+  if [ -s "$lists/links" ]; then
+    find "$compilerCacheFolder/target" -mindepth 1 -delete
+  fi
   mv "$list.new" "$list"
   rm -rf "$lists"
 }
 
 openCompilerFilePermissions() {
+  touch "$compilerCacheFolder/build-end"
   find "$compilerCacheFolder" -user "$(id -u)" ! -type l -exec chmod a+rwX {} + || true
 }
 

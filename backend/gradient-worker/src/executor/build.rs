@@ -18,6 +18,7 @@ use harmonia_protocol::daemon_wire::types2::{
 };
 use harmonia_protocol::log::{ActivityType, Field, LogMessage, ResultType, Verbosity};
 use harmonia_protocol::types::ClientOptions;
+use harmonia_store_derivation::derivation::BasicDerivation;
 use harmonia_store_derivation::derived_path::{DerivedPath, OutputSpec, SingleDerivedPath};
 use harmonia_store_path::StorePath;
 use harmonia_store_remote::DaemonStore as _;
@@ -29,7 +30,7 @@ use std::sync::Arc;
 use tracing::{debug, info, warn};
 
 use crate::compiler_cache::{
-    COMPILER_OUTPUT_MOUNT_PATH, IncrementalBuild, cargo_saved_output_script,
+    COMPILER_OUTPUT_MOUNT_PATH, CompilerOutputCopy, IncrementalBuild, cargo_saved_output_script,
     hash_without_source_version, input_store_paths, with_post_hook,
 };
 use crate::executor::watchdog::{Watchdog, Watched};
@@ -46,6 +47,7 @@ use super::compute::{RunningComputeJob, Step};
 pub use super::failure::BuildError;
 use super::failure::{classify_build_error, upload_to_cache_hint};
 use super::{fully_realised, report_building_after_inputs};
+use crate::exec::job::unless_aborted;
 
 fn build_local_nix_daemon_client_options(build_cores: Option<NonZeroU32>) -> ClientOptions {
     let mut opts = ClientOptions::default();
@@ -56,6 +58,12 @@ fn build_local_nix_daemon_client_options(build_cores: Option<NonZeroU32>) -> Cli
     opts.other_settings.insert("builders".into(), "".into());
     opts.other_settings.insert("build-hook".into(), "".into());
     opts
+}
+
+pub(super) struct IncrementalBuildInputs {
+    drv_store_path: StorePath,
+    drv: BasicDerivation,
+    copy: CompilerOutputCopy,
 }
 
 pub(super) struct ParsedDerivation {
@@ -156,21 +164,12 @@ impl ParsedDerivation {
         single_result(end.build_end_to_result(drv_path)?, drv_path)
     }
 
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "arg-heavy; refactor tracked in #503"
-    )]
-    pub(super) async fn realize_with_saved_output(
+    pub(super) async fn rewrite_with_saved_output(
         &self,
         build: &IncrementalBuild,
-        store: &LocalNixStore,
-        updater: &mut JobUpdater,
         drv_path: &str,
-        max_silent_secs: Option<u64>,
-        abort: &mut super::AbortSignal,
-        log_limits: crate::executor::log_limit::LogRateLimits,
-        build_cores: Option<NonZeroU32>,
-    ) -> Result<Option<BuildResult>, BuildError> {
+        abort: &super::AbortSignal,
+    ) -> Result<Option<IncrementalBuildInputs>, BuildError> {
         let drv_store_path = StorePath::from_base_path(strip_store_prefix(drv_path))
             .map_err(BuildError::transient)?;
         let drv_name = drv_store_path.name().to_string();
@@ -189,12 +188,40 @@ impl ParsedDerivation {
         else {
             return Ok(None);
         };
-        let copy = build
-            .output_folder
-            .copy_latest_saved_output(&package)
-            .await
-            .map_err(BuildError::transient)?;
+        let copy = unless_aborted(
+            abort,
+            build.output_folder.copy_latest_saved_output(&package),
+        )
+        .await
+        .map_err(|_| BuildError::aborted(drv_path))?
+        .map_err(BuildError::transient)?;
+        Ok(Some(IncrementalBuildInputs {
+            drv_store_path,
+            drv,
+            copy,
+        }))
+    }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "arg-heavy; refactor tracked in #503"
+    )]
+    pub(super) async fn realize_with_saved_output(
+        &self,
+        inputs: IncrementalBuildInputs,
+        store: &LocalNixStore,
+        updater: &mut JobUpdater,
+        drv_path: &str,
+        max_silent_secs: Option<u64>,
+        abort: &mut super::AbortSignal,
+        log_limits: crate::executor::log_limit::LogRateLimits,
+        build_cores: Option<NonZeroU32>,
+    ) -> Result<(BuildResult, Option<CompilerOutputCopy>), BuildError> {
+        let IncrementalBuildInputs {
+            drv_store_path,
+            drv,
+            copy,
+        } = inputs;
         let mut options = build_local_nix_daemon_client_options(build_cores);
         options.other_settings.insert(
             "extra-sandbox-paths".into(),
@@ -228,13 +255,11 @@ impl ParsedDerivation {
         })?;
 
         let result = end.build_end_to_result(drv_path)?;
-        if let BuildResultInner::Success(success) = &result.inner
-            && success.status == SuccessStatus::Built
-            && let Err(error) = copy.save().await
-        {
-            warn!(drv = %drv_path, error = %format!("{error:#}"), "failed to save the compiler files of the build");
-        }
-        Ok(Some(result))
+        let built = matches!(
+            &result.inner,
+            BuildResultInner::Success(success) if success.status == SuccessStatus::Built
+        );
+        Ok((result, built.then_some(copy)))
     }
 
     pub(super) async fn outputs(
@@ -438,12 +463,20 @@ pub async fn build_derivation(
         host.build_cores,
         crate::metrics::host_static().cpu_count,
     );
+    let incremental_inputs = match incremental_build {
+        Some(build) => {
+            parsed
+                .rewrite_with_saved_output(build, &task.drv_path, abort)
+                .await?
+        }
+        None => None,
+    };
     let running = RUNNING_BUILDS.start(&updater.job_id, &task.drv_path);
     let realize = async {
-        if let Some(build) = incremental_build
-            && let Some(result) = parsed
+        if let Some(inputs) = incremental_inputs {
+            return parsed
                 .realize_with_saved_output(
-                    build,
+                    inputs,
                     store,
                     updater,
                     &task.drv_path,
@@ -452,9 +485,7 @@ pub async fn build_derivation(
                     log_limits,
                     NonZeroU32::new(cores),
                 )
-                .await?
-        {
-            return Ok(result);
+                .await;
         }
         parsed
             .realize(
@@ -467,6 +498,7 @@ pub async fn build_derivation(
                 NonZeroU32::new(cores),
             )
             .await
+            .map(|result| (result, None))
     };
 
     let started = std::time::Instant::now();
@@ -478,6 +510,10 @@ pub async fn build_derivation(
             )))
         }),
         None => realize.await,
+    };
+    let (realized, copy) = match realized {
+        Ok((result, copy)) => (Ok(result), copy),
+        Err(error) => (Err(error), None),
     };
 
     let usage = realized
@@ -492,6 +528,11 @@ pub async fn build_derivation(
         &running,
     );
     drop(running);
+    if let Some(copy) = copy
+        && let Err(error) = copy.save().await
+    {
+        warn!(drv = %task.drv_path, error = %format!("{error:#}"), "failed to save the compiler files of the build");
+    }
     let built = match realized {
         Ok(result) => {
             parsed
@@ -1170,10 +1211,31 @@ mod tests {
                 result: Option<BuildResult>,
                 abort: &mut AbortSignal,
             ) -> Result<Option<BuildResult>, BuildError> {
+                let Some((result, copy)) = self.build_without_saving(result, abort).await? else {
+                    return Ok(None);
+                };
+                if let Some(copy) = copy {
+                    copy.save().await.unwrap();
+                }
+                Ok(Some(result))
+            }
+
+            async fn build_without_saving(
+                &mut self,
+                result: Option<BuildResult>,
+                abort: &mut AbortSignal,
+            ) -> Result<Option<(BuildResult, Option<CompilerOutputCopy>)>, BuildError> {
                 *self.daemon.daemon.build_result.lock() = result;
+                let Some(inputs) = self
+                    .parsed
+                    .rewrite_with_saved_output(&self.build, &self.drv_path, abort)
+                    .await?
+                else {
+                    return Ok(None);
+                };
                 self.parsed
                     .realize_with_saved_output(
-                        &self.build,
+                        inputs,
                         &self.daemon.store,
                         &mut self.daemon.updater,
                         &self.drv_path,
@@ -1186,6 +1248,7 @@ mod tests {
                         None,
                     )
                     .await
+                    .map(Some)
             }
 
             async fn finish(&mut self, result: BuildResult) -> Option<BuildResult> {
@@ -1262,6 +1325,35 @@ mod tests {
             assert_eq!(test.saved_builds(), ["1"]);
             test.finish(success(SuccessStatus::Built)).await;
             assert_eq!(test.saved_builds(), ["12"]);
+            assert_eq!(test.building(), 0);
+        }
+
+        #[tokio::test]
+        async fn result_is_known_before_the_files_are_saved() {
+            let mut test = SavedOutputTest::new().await;
+            let built = Some(success(SuccessStatus::Built));
+            let (result, copy) = test
+                .build_without_saving(built.clone(), &mut AbortSignal::never())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(Some(result), built);
+            assert!(test.saved_builds().is_empty());
+            copy.unwrap().save().await.unwrap();
+            assert_eq!(test.saved_builds(), ["1"]);
+        }
+
+        #[tokio::test]
+        async fn abort_stops_the_copy() {
+            let mut test = SavedOutputTest::new().await;
+            let (sender, mut abort) = AbortSignal::channel();
+            sender.send(true).unwrap();
+            let error = test
+                .build(Some(success(SuccessStatus::Built)), &mut abort)
+                .await
+                .unwrap_err();
+            assert_eq!(error.kind, BuildError::aborted("").kind);
+            assert!(test.mounts().is_empty());
             assert_eq!(test.building(), 0);
         }
 

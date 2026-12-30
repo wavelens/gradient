@@ -8,7 +8,7 @@ mod derivation;
 mod folders;
 
 pub use derivation::{hash_without_source_version, input_store_paths, with_post_hook};
-pub use folders::RustOutputFolder;
+pub use folders::{CompilerOutputCopy, RustOutputFolder};
 
 pub const COMPILER_OUTPUT_MOUNT_PATH: &str = "/gradient-cache";
 
@@ -28,6 +28,7 @@ pub fn cargo_saved_output_script(folder: &str, incremental: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
     use std::path::PathBuf;
     use std::process::Command;
     use std::time::{Duration, SystemTime};
@@ -42,7 +43,7 @@ mod tests {
 
     struct Project {
         dir: tempfile::TempDir,
-        source_root: &'static str,
+        source_root: String,
         environment: &'static str,
         incremental: bool,
         start: u64,
@@ -58,7 +59,7 @@ mod tests {
                 .as_secs();
             Self {
                 dir,
-                source_root: "source",
+                source_root: "source".to_owned(),
                 environment: "",
                 incremental: false,
                 start,
@@ -74,19 +75,31 @@ mod tests {
             for (path, content) in files {
                 let path = self.path("build/source").join(path);
                 std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-                std::fs::write(&path, content).unwrap();
-                std::fs::File::open(&path)
-                    .unwrap()
-                    .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(1))
-                    .unwrap();
+                match content.strip_prefix("-> ") {
+                    Some(target) => std::os::unix::fs::symlink(target, &path).unwrap(),
+                    None => std::fs::write(&path, content).unwrap(),
+                }
             }
+            let status = Command::new("find")
+                .arg(self.path("build"))
+                .args(["-exec", "touch", "-h", "-d", "@1", "{}", "+"])
+                .status()
+                .unwrap();
+            assert!(status.success());
+        }
+
+        fn write(&self, path: &str) {
+            let path = self.path(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "compiled").unwrap();
         }
 
         fn start_build(&self) -> String {
             let script = format!(
                 "cargo() {{ :; }}\npreBuildHooks=() exitHooks=() failureHooks=()\n{}\n{}\n\
-                 cd \"$NIX_BUILD_TOP/$sourceRoot\"\n\
+                 cd \"$NIX_BUILD_TOP\" && cd \"$sourceRoot\"\n\
                  for hook in \"${{preBuildHooks[@]}}\"; do \"$hook\"; done\n\
+                 for hook in \"${{exitHooks[@]}}\"; do \"$hook\"; done\n\
                  echo \"hooks=${{#preBuildHooks[@]}} incremental=${{CARGO_INCREMENTAL:-}}\"",
                 self.environment,
                 cargo_saved_output_script(self.path("cache").to_str().unwrap(), self.incremental),
@@ -94,7 +107,7 @@ mod tests {
             let output = Command::new("bash")
                 .args(["-euc", &script])
                 .env("NIX_BUILD_TOP", self.path("build"))
-                .env("sourceRoot", self.source_root)
+                .env("sourceRoot", &self.source_root)
                 .env("CARGO_INCREMENTAL", "0")
                 .env_remove("CARGO_TARGET_DIR")
                 .output()
@@ -200,6 +213,19 @@ mod tests {
     }
 
     #[test]
+    fn changed_file_is_newer_than_the_last_build() {
+        let project = Project::new();
+        project.build(FILES);
+        let end = project.start + 1000;
+        std::fs::File::open(project.path("cache/build-end"))
+            .unwrap()
+            .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(end))
+            .unwrap();
+        project.build(&with(&[("a/src/lib.rs", "changed")]));
+        assert!(project.time("a/src/lib.rs") > end);
+    }
+
+    #[test]
     fn special_file_names() {
         let names = ["a/src/with space.rs", "a/src/back\\slash.rs", "a/src/ü.rs"];
         for changed in names {
@@ -217,11 +243,150 @@ mod tests {
     #[test]
     fn files_next_to_the_source_root() {
         let mut project = Project::new();
-        project.source_root = "source/b";
+        project.source_root = "source/b".to_owned();
         project.build(&with(&[("docs/x.md", "text")]));
         project.build(&with(&[("docs/x.md", "changed")]));
         assert!(project.is_new("docs/x.md"));
         assert!(!project.is_new("b/src/lib.rs"));
+    }
+
+    #[test]
+    fn source_root_with_other_spellings() {
+        for absolute in [false, true] {
+            let mut project = Project::new();
+            project.source_root = match absolute {
+                true => project.path("build/source/b").to_str().unwrap().to_owned(),
+                false => "./source/b".to_owned(),
+            };
+            project.build(FILES);
+            project.build(&with(&[("a/src/lib.rs", "changed")]));
+            assert!(project.is_new("a/src/lib.rs"));
+            assert!(!project.is_new("b/src/lib.rs"));
+        }
+    }
+
+    #[test]
+    fn second_source_folder() {
+        let project = Project::new();
+        project.build(&with(&[("../other/x.rs", "x"), ("../other/y.rs", "y")]));
+        project.build(&with(&[
+            ("../other/x.rs", "changed"),
+            ("../other/y.rs", "y"),
+        ]));
+        assert!(project.is_new("../other/x.rs"));
+        assert!(!project.is_new("../other/y.rs"));
+    }
+
+    #[test]
+    fn git_folder() {
+        let project = Project::new();
+        project.build(&with(&[(".git/HEAD", "main"), (".git/config", "same")]));
+        project.build(&with(&[(".git/HEAD", "other"), (".git/config", "same")]));
+        assert!(project.is_new(".git/HEAD"));
+        assert!(!project.is_new(".git/config"));
+    }
+
+    #[test]
+    fn folder_is_new_when_its_names_change() {
+        let project = Project::new();
+        let two = with(&[("a/sql/1.sql", "one"), ("a/sql/2.sql", "two")]);
+        project.build(&two);
+        project.build(&two);
+        assert!(!project.is_new("a/sql"));
+        project.build(&with(&[("a/sql/1.sql", "changed"), ("a/sql/2.sql", "two")]));
+        assert!(!project.is_new("a/sql"));
+        project.build(&with(&[("a/sql/1.sql", "changed")]));
+        assert!(project.is_new("a/sql"));
+        assert!(!project.is_new("a/src"));
+    }
+
+    #[test]
+    fn changed_link_deletes_the_saved_files() {
+        let one = ("a/src/x.rs", "-> ../../x/1.rs");
+        let changes: [(&[(&str, &str)], bool); 4] = [
+            (&[one], false),
+            (&[("a/src/x.rs", "-> ../../x/2.rs")], true),
+            (&[("a/src/x.rs", "two")], true),
+            (&[("a/src/x/mod.rs", "two")], true),
+        ];
+        for (change, deleted) in changes {
+            let project = Project::new();
+            let files = with(&[("x/1.rs", "one"), ("x/2.rs", "two")]);
+            project.build(&[&files, &[one][..]].concat());
+            project.write("cache/target/release/deps/a");
+            project.build(&[&files, change].concat());
+            let saved = project.path("cache/target/release/deps/a");
+            assert_eq!(!saved.exists(), deleted, "{change:?}");
+            assert!(project.path("cache/target").is_dir());
+        }
+    }
+
+    #[test]
+    fn finished_programs_of_the_last_build_are_deleted() {
+        let project = Project::new();
+        project.build(FILES);
+        let kept = [
+            "release/deps/app-1",
+            "release/build/app-1/out/x",
+            "release/.fingerprint/app-1/x",
+            "x86/debug/.fingerprint/app-1/x",
+            "x86/debug/incremental/x",
+        ];
+        let deleted = [
+            "release/app",
+            "release/libapp.so",
+            "release-tmp/app",
+            "x86/debug/app",
+            "x86/debug-tmp/deps/app-1",
+        ];
+        for path in kept.iter().chain(&deleted) {
+            project.write(&format!("cache/target/{path}"));
+        }
+        project.build(FILES);
+        for path in kept {
+            assert!(project.path("cache/target").join(path).exists(), "{path}");
+        }
+        for path in deleted {
+            assert!(!project.path("cache/target").join(path).exists(), "{path}");
+        }
+    }
+
+    #[test]
+    fn programs_of_another_user_are_copied() {
+        let mut project = Project::new();
+        project.build(FILES);
+        let time = SystemTime::UNIX_EPOCH + Duration::from_secs(5);
+        for (name, mode) in [("app-1", 0o755), ("app-1.d", 0o644)] {
+            let path = format!("cache/target/debug/deps/{name}");
+            project.write(&path);
+            let file = std::fs::File::open(project.path(&path)).unwrap();
+            file.set_modified(time).unwrap();
+            file.set_permissions(std::fs::Permissions::from_mode(mode))
+                .unwrap();
+        }
+        let files =
+            ["app-1", "app-1.d"].map(|name| project.path("cache/target/debug/deps").join(name));
+        let read = || files.each_ref().map(|file| file.metadata().unwrap());
+        let before = read();
+        for (environment, copied) in [("", false), ("id() { echo 1; }", true)] {
+            project.environment = environment;
+            project.build(FILES);
+            let after = read();
+            assert_eq!(after[0].ino() != before[0].ino(), copied);
+            assert_eq!(after[1].ino(), before[1].ino());
+            assert_eq!(after[0].modified().unwrap(), time);
+            assert_eq!(after[0].mode() & 0o111, 0o111);
+        }
+    }
+
+    #[test]
+    fn installed_target_folder_is_never_a_link() {
+        let mut project = Project::new();
+        project.environment = "installCargoArtifactsMode=use-symlink";
+        project.unpack(FILES);
+        std::fs::create_dir(project.path("build/source/target")).unwrap();
+        project.start_build();
+        assert!(!project.path("build/source/target").is_symlink());
     }
 
     #[test]

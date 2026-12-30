@@ -5,6 +5,8 @@
  */
 
 use anyhow::{Context, Result, ensure};
+use gradient_util::sync::Mutex;
+use std::collections::HashMap;
 use std::fs::Permissions;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
@@ -21,7 +23,7 @@ const MOUNTED_MODE: u32 = 0o777;
 #[derive(Clone, Debug)]
 pub struct RustOutputFolder {
     root: PathBuf,
-    running_copies: Arc<RwLock<()>>,
+    package_locks: Arc<Mutex<HashMap<String, Arc<RwLock<()>>>>>,
 }
 
 #[derive(Debug)]
@@ -29,7 +31,7 @@ pub struct CompilerOutputCopy {
     folder: TempDir,
     mounted_folder: PathBuf,
     package_folder: PathBuf,
-    running_copies: Arc<RwLock<()>>,
+    package_lock: Arc<RwLock<()>>,
 }
 
 impl RustOutputFolder {
@@ -47,8 +49,16 @@ impl RustOutputFolder {
         }
         Ok(Self {
             root,
-            running_copies: Arc::default(),
+            package_locks: Arc::default(),
         })
+    }
+
+    fn package_lock(&self, package: &str) -> Arc<RwLock<()>> {
+        self.package_locks
+            .lock()
+            .entry(package.to_owned())
+            .or_default()
+            .clone()
     }
 
     pub async fn copy_latest_saved_output(&self, package: &str) -> Result<CompilerOutputCopy> {
@@ -61,10 +71,10 @@ impl RustOutputFolder {
             mounted_folder: folder.path().join("files"),
             folder,
             package_folder: self.root.join("saved").join(package),
-            running_copies: self.running_copies.clone(),
+            package_lock: self.package_lock(package),
         };
 
-        let _running_copy = self.running_copies.read().await;
+        let running_copy = copy.package_lock.read().await;
         match list_saved_versions(&copy.package_folder)
             .await?
             .into_iter()
@@ -87,6 +97,7 @@ impl RustOutputFolder {
             }
             None => tokio::fs::create_dir(&copy.mounted_folder).await?,
         }
+        drop(running_copy);
         tokio::fs::set_permissions(&copy.mounted_folder, Permissions::from_mode(MOUNTED_MODE))
             .await?;
         Ok(copy)
@@ -99,7 +110,7 @@ impl CompilerOutputCopy {
     }
 
     pub async fn save(self) -> Result<()> {
-        let _no_running_copy = self.running_copies.write().await;
+        let no_running_copy = self.package_lock.write().await;
         tokio::fs::create_dir_all(&self.package_folder).await?;
         let older = list_saved_versions(&self.package_folder).await?;
         let next = older.iter().max().map_or(1, |newest| newest + 1);
@@ -108,13 +119,19 @@ impl CompilerOutputCopy {
             self.package_folder.join(next.to_string()),
         )
         .await?;
-        let _ = self.folder.keep();
-
+        let replaced = self.folder.keep();
+        tokio::fs::create_dir(&replaced).await?;
         for number in older {
-            let path = self.package_folder.join(number.to_string());
-            if let Err(error) = tokio::fs::remove_dir_all(&path).await {
-                warn!(path = %path.display(), %error, "failed to delete the replaced compiler files");
-            }
+            tokio::fs::rename(
+                self.package_folder.join(number.to_string()),
+                replaced.join(number.to_string()),
+            )
+            .await?;
+        }
+        drop(no_running_copy);
+
+        if let Err(error) = tokio::fs::remove_dir_all(&replaced).await {
+            warn!(path = %replaced.display(), %error, "failed to delete the replaced compiler files");
         }
         Ok(())
     }
@@ -221,10 +238,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn save_waits_for_running_copy() {
+    async fn save_waits_for_running_copy_of_the_same_package() {
         let (_dir, files) = open();
         let copy = files.copy_latest_saved_output("p").await.unwrap();
-        let running_copy = files.running_copies.read().await;
+        let other = files.copy_latest_saved_output("q").await.unwrap();
+        let lock = files.package_lock("p");
+        let running_copy = lock.read().await;
+        tokio::time::timeout(Duration::from_secs(10), other.save())
+            .await
+            .unwrap()
+            .unwrap();
         let mut save = std::pin::pin!(copy.save());
         let early = tokio::time::timeout(Duration::from_millis(100), &mut save).await;
         assert!(early.is_err());
