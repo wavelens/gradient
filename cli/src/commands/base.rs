@@ -231,6 +231,11 @@ enum MainCommands {
         #[command(subcommand)]
         cmd: builds::Commands,
     },
+    /// List, publish and download the SBOMs of releases of the selected task
+    Sbom {
+        #[command(subcommand)]
+        cmd: sbom::Commands,
+    },
     /// Evaluation control and inspection support retry, cancellation, prioritization, failure summary, diagnostic report, dependency closures, live events and waiting for results. Pass an evaluation as a UUID, as `project/task` (the latest evaluation of a task), as `project/task@<commit>`, or as a link copied from the Web UI.
     Evaluation {
         #[command(subcommand)]
@@ -674,6 +679,7 @@ async fn run_cli(cli: Cli) -> std::io::Result<()> {
         MainCommands::Team { cmd } => team::handle(cmd, out).await,
         MainCommands::User { cmd } => user_access::handle(cmd, out).await,
         MainCommands::Builds { cmd } => builds::handle(cmd, out).await,
+        MainCommands::Sbom { cmd } => sbom::handle(cmd, out).await,
         MainCommands::Evaluation { cmd } => evaluation::handle(cmd, out).await,
         MainCommands::Generate { cmd } => generate::handle(cmd, out).await,
         #[cfg(feature = "eval")]
@@ -865,6 +871,8 @@ mod tests {
             "team worker register",
             "evaluation report",
             "builds sbom",
+            "sbom download",
+            "sbom verify",
             "exec-job artifact download",
             "exec-job console",
             "download",

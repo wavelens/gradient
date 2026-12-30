@@ -157,6 +157,26 @@ pub fn write_bytes_to_download_destination(
     opened.finish()
 }
 
+pub fn write_files_all_or_none(
+    files: &[(&Path, &[u8])],
+    replace_existing: bool,
+) -> Result<(), CliError> {
+    let mut staged_files = Vec::with_capacity(files.len());
+    for (path, bytes) in files {
+        let write_error = |e| CliError::file(FileAction::Write, *path, e);
+        if std::fs::symlink_metadata(path).is_ok_and(|entry| entry.is_dir()) {
+            return Err(write_error(io::ErrorKind::IsADirectory.into()));
+        }
+        let mut staged = create_temporary_file_for_atomic_rename_to_download_path(path, 0o666)
+            .map_err(write_error)?;
+        staged.write_all(bytes).map_err(write_error)?;
+        staged_files.push((staged, path));
+    }
+    staged_files.into_iter().try_for_each(|(staged, path)| {
+        rename_temp_download_to_final_path(staged, path, replace_existing)
+    })
+}
+
 enum OpenedDownloadDestination<'a> {
     PathTypedByUser(std::fs::File),
     TemporaryFileToRenameOntoTarget {

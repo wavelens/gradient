@@ -56,8 +56,15 @@ impl ProjectsApi<'_> {
         http::decode(req.send().await?).await
     }
 
-    pub async fn delete(&self, project: &str) -> Result<String, ConnectorError> {
-        let req = self.0.request(Method::DELETE, &["projects", project])?;
+    pub async fn delete(
+        &self,
+        project: &str,
+        delete_published_sboms: Option<u64>,
+    ) -> Result<String, ConnectorError> {
+        let mut req = self.0.request(Method::DELETE, &["projects", project])?;
+        if let Some(count) = delete_published_sboms {
+            req = req.query(&[("delete_published_sboms", count)]);
+        }
         http::decode(req.send().await?).await
     }
 

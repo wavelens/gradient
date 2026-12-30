@@ -14,6 +14,7 @@ mod narinfo;
 mod netrc;
 pub mod output;
 mod session_token_renewal;
+mod signature_check;
 mod tui;
 
 use commands::base;

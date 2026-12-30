@@ -5,7 +5,7 @@ use crate::api::{
     CreateTriggerRequest, CreatedEntityResponse, DeletedResponse, DuplicateTaskRequest,
     EvaluationSummary, FireOutcome, MakeTaskRequest, Paginated, PaginatedEntryPoints,
     PatchTaskRequest, TaskChannelResponse, TaskDetailsResponse, TaskResponse,
-    TransferOwnershipRequest, TriggerConfig, TriggerOut, UpdateTriggerRequest,
+    TransferOwnershipRequest, TransferSkipped, TriggerConfig, TriggerOut, UpdateTriggerRequest,
 };
 use crate::{Client, ConnectorError, http};
 use reqwest::Method;
@@ -81,8 +81,16 @@ impl TasksApi<'_> {
         http::decode(req.send().await?).await
     }
 
-    pub async fn delete(&self, project: &str, proj: &str) -> Result<String, ConnectorError> {
-        let req = self.0.request(Method::DELETE, &["tasks", project, proj])?;
+    pub async fn delete(
+        &self,
+        project: &str,
+        proj: &str,
+        delete_published_sboms: Option<u64>,
+    ) -> Result<String, ConnectorError> {
+        let mut req = self.0.request(Method::DELETE, &["tasks", project, proj])?;
+        if let Some(count) = delete_published_sboms {
+            req = req.query(&[("delete_published_sboms", count)]);
+        }
         http::decode(req.send().await?).await
     }
 
@@ -171,6 +179,25 @@ impl TasksApi<'_> {
         http::decode(req.send().await?).await
     }
 
+    pub async fn list_release_ready_task_evaluations_at_commit(
+        &self,
+        project: &str,
+        task: &str,
+        commit: &str,
+    ) -> Result<Vec<EvaluationSummary>, ConnectorError> {
+        const MAX_COMMIT_EVALUATIONS: &str = "100";
+
+        let req = self
+            .0
+            .request(Method::GET, &["tasks", project, task, "evaluations"])?
+            .query(&[
+                ("commit", commit),
+                ("release_ready", "true"),
+                ("limit", MAX_COMMIT_EVALUATIONS),
+            ]);
+        http::decode(req.send().await?).await
+    }
+
     pub async fn triggers(
         &self,
         project: &str,
@@ -238,7 +265,7 @@ impl TasksApi<'_> {
         project: &str,
         proj: &str,
         target_project: &str,
-    ) -> Result<String, ConnectorError> {
+    ) -> Result<TransferSkipped, ConnectorError> {
         let req = self
             .0
             .request(Method::POST, &["tasks", project, proj, "transfer"])?

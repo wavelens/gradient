@@ -29,6 +29,7 @@ unwrap_used                     = "deny"
 connector          = { path = "connector" }
 gradient-api-types = { path = "../backend/gradient-api-types" }
 gradient-eval      = { path = "../backend/gradient-eval" }
+gradient-wildcard  = { path = "../backend/gradient-wildcard" }
 
 # Async / runtime
 async-stream = { version = "0.3" }
@@ -72,6 +73,7 @@ strum_macros  = { version = "0.28" }
 # Misc
 anyhow        = { version = "1" }
 blake3        = { version = "1", default-features = false, features = ["std"] }
+ed25519-dalek = { version = "3", default-features = false }
 etcetera      = { version = "0.11" }
 git2          = { version = "0.21" }
 password-auth = { version = "2", features = ["argon2"] }
@@ -119,6 +121,7 @@ clap_complete = { workspace = true }
 crossterm     = { workspace = true }
 base64        = { workspace = true }
 connector     = { workspace = true }
+ed25519-dalek = { workspace = true }
 etcetera      = { workspace = true }
 futures       = { workspace = true }
 git2          = { workspace = true }
@@ -142,6 +145,7 @@ toml          = { workspace = true }
 uuid          = { workspace = true }
 
 gradient-eval         = { workspace = true, optional = true }
+gradient-wildcard     = { workspace = true }
 harmonia-file-nar     = { workspace = true }
 harmonia-store-path   = { workspace = true, optional = true }
 harmonia-store-remote = { workspace = true, optional = true }

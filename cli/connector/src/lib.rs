@@ -17,6 +17,7 @@ pub mod flake_inputs;
 pub mod git_host_connections;
 pub mod projects;
 pub mod pull_requests;
+pub mod sbom;
 pub mod search;
 pub mod task_evaluation_build_reference_parser;
 pub mod task_event_actions;
@@ -154,6 +155,9 @@ impl Client {
     }
     pub fn pull_requests(&self) -> pull_requests::PullRequestsApi<'_> {
         pull_requests::PullRequestsApi(self)
+    }
+    pub fn sbom(&self) -> sbom::SbomApi<'_> {
+        sbom::SbomApi(self)
     }
     pub fn tasks(&self) -> tasks::TasksApi<'_> {
         tasks::TasksApi(self)

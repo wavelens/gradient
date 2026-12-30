@@ -21,6 +21,7 @@ pub mod cache_upload;
 pub mod cache_upload_nix;
 pub mod cache_upstream;
 pub mod completion;
+pub mod delete_with_published_sboms;
 pub mod download;
 #[cfg(feature = "eval")]
 pub mod eval;
@@ -43,6 +44,7 @@ mod run_logs;
 mod run_terminal;
 mod run_waiting;
 pub mod saved_account_commands;
+pub mod sbom;
 pub mod search_command;
 mod source_upload;
 pub mod task;

@@ -98,6 +98,7 @@ mod tests {
         let server_error = || ConnectorError::Api {
             status: reqwest::StatusCode::BAD_GATEWAY,
             message: String::new(),
+            machine_readable_parts: Box::default(),
         };
         let connections = AtomicUsize::new(0);
         let checks = AtomicUsize::new(0);

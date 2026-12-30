@@ -127,7 +127,9 @@ fn upload_error_message(
              or services.gradient.http.maxSourceUploadSize on NixOS; the built-in \
              reverse proxy's client_max_body_size tracks it)."
         ),
-        ConnectorError::Api { status, message } if status.as_u16() == 400 => format!(
+        ConnectorError::Api {
+            status, message, ..
+        } if status.as_u16() == 400 => format!(
             "Failed to upload {what}: the server could not read the upload (HTTP 400): {message}. \
              A reverse proxy may have truncated or rewritten the request body."
         ),
@@ -162,6 +164,7 @@ mod tests {
         let err = ConnectorError::Api {
             status: StatusCode::PAYLOAD_TOO_LARGE,
             message: "<html><body>413 Request Entity Too Large</body></html>".to_string(),
+            machine_readable_parts: Box::default(),
         };
         let msg = upload_error_message(&err, 208_685_264, 53318, "acme");
         assert!(msg.contains("199.0 MiB"), "{msg}");
@@ -181,6 +184,7 @@ mod tests {
         let err = ConnectorError::Api {
             status: StatusCode::BAD_REQUEST,
             message: "Failed to read nar: Error parsing `multipart/form-data` request".to_string(),
+            machine_readable_parts: Box::default(),
         };
         let msg = upload_error_message(&err, 1024, 3, "acme");
         assert!(msg.contains("HTTP 400"), "{msg}");
