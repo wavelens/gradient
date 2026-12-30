@@ -114,11 +114,14 @@ pkgs.testers.runNixOSTest ({ lib, ... }: {
           flakeFiles = {
             "large.nix" = ./flake_large.nix;
             "large.lock" = ./flake_large.lock;
+            "nixpkgs.nix" = ./flake_nixpkgs.nix;
+            "nixpkgs.lock" = ./flake_large.lock;
             "small.nix" = "${e2e}/flake_repository.nix";
             "small.lock" = "${e2e}/flake_repository.lock";
           };
           tasks = {
             large = benchTask "large" // { wildcard = [ "hydraJobs.**" ]; };
+            nixpkgs = benchTask "nixpkgs" // { wildcard = [ "hydraJobs.**" ]; };
             small = benchTask "small";
           };
         })

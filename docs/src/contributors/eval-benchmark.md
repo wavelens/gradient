@@ -57,9 +57,11 @@ cat result/summary.txt
 | Server | One VM with 4 cores and 8 GiB |
 | Workers | Four eval-only VMs with 4 cores and 6 GiB each, `eval.maxConcurrent = 1` |
 | Links | `netem` on every worker: 40 ms delay and 100 Mbit in each direction, 80 ms round trip |
-| Large flake | `hydraJobs.perl` and `hydraJobs.python` from nixpkgs, task wildcard `hydraJobs.**` |
+| Large flake | 192 small NixOS machines in `hydraJobs.machines` with the task wildcard `hydraJobs.**`. The machines each need their own module evaluation. Only a small part of the work is common to all of them. |
+| Nixpkgs flake | `hydraJobs.perl` and `hydraJobs.python` come from nixpkgs. One worker can evaluate them once, with no split check. The evaluations in this flake have more than 10,000 entry points. |
 | Small flake | The e2e hello flake |
 
+- Package sets like `hydraJobs.python` don't run faster. Those packages mostly use the same Nix values. Every worker has to re-evaluate those values. The server can also write the results of one evaluation to the database, one transaction at a time. More workers don't make these writes any shorter. The planner keeps such flakes on one worker.
 - A warm-up evaluation of a large flake on a single worker records a cost estimate. The warm-up doesn't run if the database already has a cost estimate for that flake.
 - Server spans for each measured evaluation go into `spans-<task>-<N>.jsonl`. Worker spans go into `spans-<task>-<N>-<worker>.jsonl` for each active worker, including the eval subprocess. The log can print a table of span totals per process, ordered by total time.
 - Names for all job phases appear in the log, for example `eval_flake` and `nar_push`.
@@ -72,6 +74,7 @@ cat result/summary.txt
 |---|---|
 | Speedup rate (report only) | End-to-end time with 1 worker divided by end-to-end time with N workers. The target is at least 1 + 0.15 × (N - 1). |
 | Split | Multiple jobs on multiple workers |
+| Entry points | There are exactly 192 entry points in the large flake and 1 in the small flake. Both finish at `Completed`. There are more than 10,000 entry points in the nixpkgs flake. The final state of the nixpkgs flake is `Failed`. About 1200 broken or removed packages in nixpkgs throw errors. Package errors are the only allowed errors. |
 | Small flake | One job with 4 workers up, end-to-end time at most 10% slower than standalone |
 
 - ``summary.txt`` and the HTML page show a speedup below target. The test doesn't fail. A missing split or small flake check can make the test fail. That failure can only happen after ``summary.txt`` and ``evalbench-multinode.tar.gz`` exist.
