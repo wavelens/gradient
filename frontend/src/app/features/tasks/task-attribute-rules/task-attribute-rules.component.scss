@@ -6,10 +6,31 @@
 
 @use '@gradient/ui/styles/variables' as *;
 
-section + section {
-  margin-top: $space-block;
-  padding-top: $space-block;
-  border-top: 1px solid var(--gr-border-subtle);
+.attribute-card {
+  min-width: 0;
+  overflow: hidden;
+  background: var(--gr-surface-raised);
+  border: 1px solid var(--gr-border-subtle);
+  border-radius: $border-radius-md;
+}
+
+gr-table {
+  border-width: 1px 0 0;
+  border-radius: 0;
+  box-shadow: none;
+}
+
+:is(th, td):first-child {
+  padding-left: $spacing-lg;
+}
+
+:is(th, td):last-child {
+  padding-right: $spacing-lg;
+}
+
+gr-load-more:not(:empty) {
+  display: block;
+  padding-bottom: $spacing-lg;
 }
 
 .attribute-header,
@@ -18,6 +39,10 @@ section + section {
   flex-wrap: wrap;
   align-items: center;
   gap: $spacing-sm;
+}
+
+.attribute-header {
+  padding: $spacing-md $spacing-lg $spacing-sm;
 }
 
 .attribute-toggle {
@@ -50,12 +75,8 @@ section + section {
 }
 
 .attribute-meta {
-  margin-top: $spacing-sm;
+  padding: 0 $spacing-lg $spacing-md;
   font-size: $font-size-sm;
-}
-
-gr-table {
-  margin-top: $spacing-md;
 }
 
 .path-name,
