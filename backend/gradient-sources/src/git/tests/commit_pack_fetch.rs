@@ -172,6 +172,32 @@ fn a_server_without_version_2_is_fetched_with_a_ref_listing() {
 }
 
 #[test]
+fn only_a_server_that_names_the_object_format_is_sent_one() {
+    let served = ServedRepository::with_two_commits();
+    let repository = Repository::open(served.directory.path()).unwrap();
+    let naming = TestGitHttpServerResponse::ServeRepository(served.directory.path().to_owned());
+    let silent = TestGitHttpServerResponse::ServeRefAdvertisementAndUploadPackResponse {
+        advertisement: v2_shallow_filter_info_refs(),
+        upload_pack_response: pack_bytes_for_objects(&repository, &[]),
+    };
+
+    for (response, sent) in [(naming, true), (silent, false)] {
+        let server = start_git_http_test_server_with_header_recording(response);
+        let url = format!("http://127.0.0.1:{}/r.git", server.port)
+            .parse()
+            .unwrap();
+        let _ = fetch(&url, served.tip);
+
+        let bodies = server.recorded_http_request_bodies();
+        let request = bodies
+            .iter()
+            .find(|body| body.contains("command=fetch"))
+            .unwrap();
+        assert_eq!(request.contains("object-format=sha1"), sent, "{request}");
+    }
+}
+
+#[test]
 fn a_commit_missing_on_the_server_fails_the_fetch() {
     let served = ServedRepository::with_two_commits();
     let (_server, url) = served.serve(TestGitHttpServerResponse::ServeRepository);

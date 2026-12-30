@@ -34,6 +34,11 @@ pub(super) struct FetchRequest<'a> {
     pub(super) cache: Option<&'a FetchCache>,
 }
 
+struct ServerFetchFlags {
+    supports_object_format: bool,
+    supports_filter: bool,
+}
+
 pub(super) fn fetch_commit_v2(
     repository: &Repository,
     url: &str,
@@ -43,7 +48,7 @@ pub(super) fn fetch_commit_v2(
         return Ok(false);
     }
     let transport = GitHttpSmartSubtransport::new_with_thread_credentials(url);
-    let Some(supports_filter) = server_supports_v2_filter(&transport, url)? else {
+    let Some(flags) = request_v2_capabilities(&transport, url)? else {
         return Ok(false);
     };
     let already_have_commit = match request.cache {
@@ -56,7 +61,7 @@ pub(super) fn fetch_commit_v2(
         repository,
         &transport,
         url,
-        &build_fetch_request_body(request, already_have_commit, supports_filter),
+        &build_fetch_request_body(request, already_have_commit, &flags),
     )
     .and_then(|()| repository.find_commit(request.commit).map(drop));
     match fetched {
@@ -81,10 +86,10 @@ pub(super) fn fetch_commit_v2(
     }
 }
 
-fn server_supports_v2_filter(
+fn request_v2_capabilities(
     transport: &GitHttpSmartSubtransport,
     url: &str,
-) -> Result<Option<bool>, git2::Error> {
+) -> Result<Option<ServerFetchFlags>, git2::Error> {
     let stream = transport
         .request_stream_for_service(url, Service::UploadPackLs)?
         .request_protocol_version_2();
@@ -107,25 +112,28 @@ fn server_supports_v2_filter(
     if values(b"object-format=").any(|format| format != b"sha1") {
         return Ok(None);
     }
-    Ok(Some(
-        values(b"fetch=")
+    Ok(Some(ServerFetchFlags {
+        supports_object_format: values(b"object-format=").next().is_some(),
+        supports_filter: values(b"fetch=")
             .flat_map(|features| features.split(|byte| *byte == b' '))
             .any(|feature| feature == b"filter"),
-    ))
+    }))
 }
 
 fn build_fetch_request_body(
     request: &FetchRequest<'_>,
     already_have_commit: Option<Oid>,
-    supports_filter: bool,
+    flags: &ServerFetchFlags,
 ) -> Vec<u8> {
     let mut body = Vec::new();
     append_length_prefixed_line(&mut body, "command=fetch");
-    append_length_prefixed_line(&mut body, "object-format=sha1");
+    if flags.supports_object_format {
+        append_length_prefixed_line(&mut body, "object-format=sha1");
+    }
     body.extend(b"0001");
     append_length_prefixed_line(&mut body, "ofs-delta");
     append_length_prefixed_line(&mut body, "deepen 1");
-    if supports_filter && request.objects == CommitObjectsToSend::CommitOnly {
+    if flags.supports_filter && request.objects == CommitObjectsToSend::CommitOnly {
         append_length_prefixed_line(&mut body, "filter tree:0");
     }
     append_length_prefixed_line(&mut body, &format!("want {}", request.commit));
