@@ -19,8 +19,7 @@ use super::submodules::{fetch_submodules_into_repository, list_submodules_in_tre
 use anyhow::{Context, Result};
 use git2::{Commit, Direction, ObjectType, Oid, Remote, Repository, Tree};
 use gradient_types::RepositoryUrl;
-use gradient_types::input::redact_credentials;
-use gradient_types::input::redact_credentials_in_text;
+use gradient_types::input::{redact_credentials, redact_credentials_in_text};
 use gradient_util::http_base_url::upstream_cache_url_for_display_without_username_password_query_and_fragment;
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};

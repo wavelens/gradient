@@ -46,7 +46,6 @@ use gradient_types::events::EventOwner;
 use gradient_types::events::audit::Action;
 
 use crate::endpoints::tasks::build_task_response_from_task_row_latest_evaluation_recent_evaluation_bars_triggers_and_caller_permission_mask;
-use gradient_api_types::repository_login_removal::redact_credentials;
 pub use gradient_api_types::{
     DuplicateTaskRequest, MakeTaskRequest, PatchTaskRequest, TransferOwnershipRequest,
 };
@@ -56,9 +55,9 @@ use gradient_db::status::EvaluationAborter;
 use gradient_scheduler::Scheduler;
 use gradient_sources::{SourceError, resolve_remote_ref};
 use gradient_types::consts::*;
-use gradient_types::input::redact_credentials_in_text;
 use gradient_types::input::{
-    InputError, check_allowed_uri_prefix_has_remote_nix_scheme, check_url_has_no_login, vec_to_hex,
+    InputError, check_allowed_uri_prefix_has_remote_nix_scheme, check_url_has_no_login,
+    redact_credentials, redact_credentials_in_text, vec_to_hex,
 };
 use gradient_types::path_tracking::validate_path_rules;
 use gradient_types::triggers::{ConcurrencyPolicy, TriggerConfig};
