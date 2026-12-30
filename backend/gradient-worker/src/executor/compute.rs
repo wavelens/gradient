@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use anyhow::Result;
 use async_trait::async_trait;
 use gradient_util::store_path::strip_store_prefix;
-use gradient_wire::messages::BuildSpec;
+use gradient_wire::messages::{BuildSpec, CachedPath};
 use gradient_wire::types::{BuildProgressPhase, BuildSpecKind, ComputeJob, ComputeStep};
 use tempfile::TempDir;
 use tokio::task::JoinSet;
@@ -47,6 +47,7 @@ pub(super) struct RunningComputeJob<'a> {
     pub(super) outputs: Vec<upload::OutputNar<'a>>,
     pub(super) output_store_paths: Option<Vec<String>>,
     pub(super) download_tasks: JoinSet<()>,
+    pub(super) output_cache_entries: JoinSet<Result<Vec<CachedPath>>>,
     presence: Option<(NamedOutputs, NamedOutputs)>,
     last_read_output: Option<OutputToRead>,
     output_download_progress: Progress<BuildProgressSink>,
@@ -189,6 +190,7 @@ impl JobExecutor {
             outputs: Vec::new(),
             output_store_paths: None,
             download_tasks: JoinSet::new(),
+            output_cache_entries: JoinSet::new(),
             presence: None,
             last_read_output: None,
             output_download_progress,
@@ -733,7 +735,7 @@ mod tests {
                 drv_bytes: Some(target.drv_bytes),
                 outputs: vec![DerivationOutput {
                     name: "out".to_owned(),
-                    path: output,
+                    path: output.clone(),
                 }],
                 ..BuildSpec::default()
             },
@@ -758,6 +760,10 @@ mod tests {
                 JobUpdateKind::Stage(BuildStage::Prefetch),
                 JobUpdateKind::Stage(BuildStage::Build),
             ]
+        );
+        assert!(
+            fixture.server.cache_query_paths().contains(&output),
+            "the cache is asked for the output before the build ends"
         );
         let phases: Vec<JobPhase> = fixture
             .updater

@@ -47,6 +47,7 @@ pub(crate) struct CompressedOutput<'a> {
 pub async fn push_outputs(
     updater: &mut JobUpdater,
     outputs: Vec<OutputNar<'_>>,
+    output_cache_entries: Vec<CachedPath>,
     abort: &super::AbortSignal,
 ) -> Result<UploadedNar> {
     if outputs.is_empty() {
@@ -58,7 +59,13 @@ pub async fn push_outputs(
     if downloaded {
         updater.report_stage(BuildStage::Upload).await?;
     }
-    let (pending, resolved) = uncached_closure(updater, outputs).await?;
+    let mut seen = outputs
+        .iter()
+        .map(|output| nix_store_path(&output.store_path))
+        .collect();
+    let pending = uncached(updater, outputs, output_cache_entries).await?;
+    let resolved = ResolvedMeta::of(&pending).await;
+    let referenced = unseen_references(&pending, &resolved, &mut seen);
     let (mut progress, tallies) = upload_progress(updater, &pending, &resolved);
     let uploads = pending
         .into_iter()
@@ -68,7 +75,15 @@ pub async fn push_outputs(
             source: resolved.source(output.source),
         })
         .collect();
-    let mut upload = std::pin::pin!(upload_job_outputs(updater, uploads, &resolved, abort));
+    let closure_updater = updater.concurrent();
+    let mut upload = std::pin::pin!(async {
+        let (mut uploaded, closure) = futures::try_join!(
+            upload_job_outputs(updater, uploads, &resolved, abort),
+            upload_unseen_closure(&closure_updater, referenced, seen, abort),
+        )?;
+        uploaded += closure;
+        Ok(uploaded)
+    });
     if !downloaded {
         tokio::select! {
             biased;
@@ -82,6 +97,24 @@ pub async fn push_outputs(
         build.finish().await;
     }
     uploaded
+}
+
+async fn upload_unseen_closure(
+    updater: &JobUpdater,
+    referenced: Vec<OutputNar<'_>>,
+    seen: HashSet<String>,
+    abort: &super::AbortSignal,
+) -> Result<UploadedNar> {
+    let (pending, resolved) = uncached_closure(updater, referenced, seen).await?;
+    let uploads = pending
+        .into_iter()
+        .map(|(cached, output)| NarUpload {
+            tally: Tally::default(),
+            cached,
+            source: resolved.source(output.source),
+        })
+        .collect();
+    upload_job_outputs(updater, uploads, &resolved, abort).await
 }
 
 fn wait_for_nar_downloads(outputs: &[OutputNar<'_>]) -> impl Future<Output = Result<()>> + use<> {
@@ -102,11 +135,28 @@ pub(super) struct Upload;
 
 #[async_trait]
 impl Step for Upload {
+    async fn before_first_step(&self, job: &mut RunningComputeJob<'_>) -> Result<()> {
+        let updater = job.updater.concurrent();
+        let paths = super::named_outputs(job.build)
+            .into_iter()
+            .map(|(_, path)| path)
+            .collect::<Vec<_>>();
+        if !paths.is_empty() {
+            job.output_cache_entries
+                .spawn(async move { updater.query_cached_paths(paths, Vec::new()).await });
+        }
+        Ok(())
+    }
+
     async fn run(&self, job: &mut RunningComputeJob<'_>) -> Result<()> {
         let outputs = std::mem::take(&mut job.outputs);
         let mut compress = job.updater.phase(JobPhase::Compress);
         compress.record(clamp_to_u32(outputs.len()), 0);
-        let packed = push_outputs(job.updater, outputs, &job.abort)
+        let output_cache_entries = match job.output_cache_entries.join_next().await {
+            Some(Ok(Ok(entries))) => entries,
+            _ => Vec::new(),
+        };
+        let packed = push_outputs(job.updater, outputs, output_cache_entries, &job.abort)
             .await
             .map_err(|e| super::failure::classify_upload_build_failure(&job.build.build_id, e))?;
         compress.record(0, packed.nar_size);
@@ -319,17 +369,13 @@ type Pending<'a> = Vec<(CachedPath, OutputNar<'a>)>;
 
 async fn uncached_closure<'a>(
     updater: &JobUpdater,
-    outputs: Vec<OutputNar<'a>>,
+    mut frontier: Vec<OutputNar<'a>>,
+    mut seen: HashSet<String>,
 ) -> Result<(Pending<'a>, ResolvedMeta)> {
-    let mut seen: HashSet<String> = outputs
-        .iter()
-        .map(|o| nix_store_path(&o.store_path))
-        .collect();
     let mut pending = Vec::new();
     let mut resolved = ResolvedMeta::default();
-    let mut frontier = outputs;
     while !frontier.is_empty() {
-        let found = uncached(updater, frontier).await?;
+        let found = uncached(updater, frontier, Vec::new()).await?;
         let found_meta = ResolvedMeta::of(&found).await;
         frontier = unseen_references(&found, &found_meta, &mut seen);
         resolved.0.extend(found_meta.0);
@@ -338,13 +384,19 @@ async fn uncached_closure<'a>(
     Ok((pending, resolved))
 }
 
-async fn uncached<'a>(updater: &JobUpdater, outputs: Vec<OutputNar<'a>>) -> Result<Pending<'a>> {
-    let paths: Vec<String> = outputs
+async fn uncached<'a>(
+    updater: &JobUpdater,
+    outputs: Vec<OutputNar<'a>>,
+    mut entries: Vec<CachedPath>,
+) -> Result<Pending<'a>> {
+    entries.retain(|entry| !entry.cached);
+    let missing: HashSet<String> = entries.iter().map(|cp| nix_store_path(&cp.path)).collect();
+    let (paths, sizes) = outputs
         .iter()
-        .map(|o| nix_store_path(&o.store_path))
-        .collect();
-    let sizes: Vec<Option<u64>> = outputs.iter().map(|o| o.source.nar_size()).collect();
-    let entries = super::query_fetched_paths(updater, paths, sizes).await?;
+        .map(|o| (nix_store_path(&o.store_path), o.source.nar_size()))
+        .filter(|(path, _)| !missing.contains(path))
+        .unzip();
+    entries.extend(super::query_fetched_paths(updater, paths, sizes).await?);
     let mut sources: HashMap<String, OutputNar<'a>> = outputs
         .into_iter()
         .map(|o| (nix_store_path(&o.store_path), o))
@@ -760,6 +812,7 @@ mod tests {
                     },
                 },
             ],
+            Vec::new(),
             &abort,
         )
         .await
@@ -874,6 +927,7 @@ mod tests {
                     store_path: output.clone(),
                     source: NarSource::Path { meta: Some(store) },
                 }],
+                Vec::new(),
                 &abort,
             )
             .await;
@@ -895,6 +949,113 @@ mod tests {
             "a cached reference is not followed"
         );
         pump.abort();
+    }
+
+    #[tokio::test]
+    async fn an_output_missing_during_the_build_uploads_before_the_cache_answers_for_its_references()
+     {
+        use gradient_worker_client::nar::{PathMeta, PathMetaSource};
+
+        let path = |name: &str| format!("/nix/store/{}-{name}", "w".repeat(32));
+        let (missing, landed_later, input) = (path("out"), path("dev"), path("input"));
+
+        struct Store(String);
+
+        #[async_trait::async_trait]
+        impl PathMetaSource for Store {
+            async fn path_meta(&self, _store_path: &str) -> Option<PathMeta> {
+                Some(PathMeta {
+                    nar_size: Some(1),
+                    references: vec![self.0.clone()],
+                    ..Default::default()
+                })
+            }
+        }
+
+        let store: &'static Store = Box::leak(Box::new(Store(input.clone())));
+        let output = |store_path: &str| OutputNar {
+            build_id: "b1".to_owned(),
+            store_path: store_path.to_owned(),
+            source: NarSource::Path { meta: Some(store) },
+        };
+
+        let server = MockProtoServer::bind().await;
+        let url = server.url().to_owned();
+        let landed_path = landed_later.clone();
+        let server_task = tokio::spawn(async move {
+            let mut sc = server
+                .accept_worker_websocket_with_max_protocol_version(JOB_LIMITS_SINCE - 1)
+                .await;
+            let mut queried: Vec<Vec<String>> = Vec::new();
+            loop {
+                match sc.recv().await.unwrap() {
+                    ClientMessage::CacheQuery {
+                        query_id, paths, ..
+                    } => {
+                        queried.push(paths.clone());
+                        if paths.contains(&landed_path) {
+                            let cached = paths
+                                .iter()
+                                .map(|p| CachedPath {
+                                    cached: true,
+                                    ..uncached(p)
+                                })
+                                .collect();
+                            sc.send(ServerMessage::CacheStatus { query_id, cached })
+                                .await
+                                .unwrap();
+                        }
+                    }
+                    ClientMessage::UploadRequest {
+                        object: UploadObject::Nar { store_path },
+                        ..
+                    } => return (queried, store_path),
+                    _ => {}
+                }
+            }
+        });
+
+        let conn = ProtoConnection::open(&url).await.unwrap();
+        let (writer, reader, _flush) = conn.split();
+        let uploads = UploadClient::new(ReconnectingWriter::attached_to(writer.clone()), 8);
+        let cache_waiters: CacheWaiters = Arc::new(Mutex::new(HashMap::new()));
+        let mut updater = updater(
+            "job-early-cache-answer",
+            writer,
+            cache_waiters.clone(),
+            uploads.clone(),
+        );
+        let pump = pump(reader, cache_waiters, uploads);
+        let (_tx, abort) = crate::executor::AbortSignal::channel();
+        let output_cache_entries = vec![
+            uncached(&missing),
+            CachedPath {
+                cached: true,
+                ..uncached(&landed_later)
+            },
+        ];
+        let outputs = vec![output(&missing), output(&landed_later)];
+        let push = tokio::spawn(async move {
+            let _ = push_outputs(&mut updater, outputs, output_cache_entries, &abort).await;
+        });
+
+        let (queried, uploaded) = tokio::time::timeout(Duration::from_secs(10), server_task)
+            .await
+            .expect("the upload starts without the answer for the references")
+            .unwrap();
+
+        push.abort();
+        pump.abort();
+        assert_eq!(uploaded, missing);
+        assert_eq!(
+            queried.first(),
+            Some(&vec![landed_later]),
+            "only an output reported as cached is asked for again"
+        );
+        assert!(
+            queried.iter().flatten().all(|p| *p != missing),
+            "{queried:?}"
+        );
     }
 
     #[tokio::test]
@@ -1013,6 +1174,7 @@ mod tests {
                     store_path: output.clone(),
                     source: NarSource::Path { meta: Some(store) },
                 }],
+                Vec::new(),
                 &abort,
             ),
         )
@@ -1134,6 +1296,7 @@ mod tests {
                 output("b2", cached, raw(999)),
                 output("b2", path("three"), raw(30)),
             ],
+            Vec::new(),
             &abort,
         )
         .await
@@ -1438,7 +1601,12 @@ mod tests {
 
         tokio::time::timeout(
             Duration::from_secs(30),
-            push_outputs(&mut updater, vec![raw(&kept), raw(&refused)], &abort),
+            push_outputs(
+                &mut updater,
+                vec![raw(&kept), raw(&refused)],
+                Vec::new(),
+                &abort,
+            ),
         )
         .await
         .expect("The push finishes.")
@@ -1511,7 +1679,12 @@ mod tests {
             let _compress = updater.phase(super::JobPhase::Compress);
             tokio::time::timeout(
                 Duration::from_secs(30),
-                push_outputs(&mut updater, vec![raw(&first), raw(&second)], &abort),
+                push_outputs(
+                    &mut updater,
+                    vec![raw(&first), raw(&second)],
+                    Vec::new(),
+                    &abort,
+                ),
             )
             .await
             .expect("The push finishes.")
