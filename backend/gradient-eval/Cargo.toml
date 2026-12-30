@@ -33,7 +33,7 @@ serde        = { version = "1", default-features = false, features = ["std", "de
 serde_json   = { version = "1.0", default-features = false, features = ["std"] }
 sysinfo      = { version = "0.40", default-features = false, features = ["system"] }
 tempfile     = { version = "3.27", default-features = false }
-tokio        = { version = "1.50", default-features = false, features = ["rt", "rt-multi-thread", "process", "io-util", "sync", "time", "macros"] }
+tokio        = { version = "1.50", default-features = false, features = ["fs", "rt", "rt-multi-thread", "process", "io-util", "sync", "time", "macros"] }
 tracing      = { version = "0.1", default-features = false, features = ["std", "attributes"] }
 
 [dev-dependencies]
