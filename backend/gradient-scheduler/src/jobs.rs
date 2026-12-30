@@ -14,7 +14,7 @@ use gradient_db::scheduling::assignment_record::{
 };
 use gradient_db::scheduling::build_input_closure::ClosureQueryRow;
 use gradient_entity::dispatched_job::DispatchedJobKind;
-use gradient_entity::evaluation::WalkMode;
+use gradient_entity::evaluation::{EvaluationKind, WalkMode};
 use gradient_entity::store_path_mapping::StorePathMapper;
 use gradient_types::cli::ASSIGNMENT_RECLAIM_GRACE;
 use gradient_types::ids::{
@@ -62,6 +62,7 @@ use gradient_pool::{ProjectAccess, WorkerCaps, WorkerJob};
 #[derive(Debug, Clone)]
 pub struct PendingEvalJob {
     pub evaluation_id: EvaluationId,
+    pub evaluation_kind: EvaluationKind,
     pub task_id: Option<TaskId>,
     pub project_id: ProjectId,
     pub commit_id: CommitId,
@@ -83,13 +84,23 @@ pub struct PendingEvalJob {
 }
 
 impl PendingEvalJob {
+    fn needs_project_secret_worker(&self) -> bool {
+        self.flake_fetch_needs_secrets && self.allows_project_credentials_and_privileged_actions
+    }
+
     pub fn cached_followup(
         &self,
         store_path: String,
         mapper: Option<&StorePathMapper>,
     ) -> PendingEvalJob {
         let mut follow = self.clone();
-        follow.job.steps = vec![FlakeStep::EvaluateFlake, FlakeStep::EvaluateDerivations];
+        follow
+            .job
+            .steps
+            .retain(|step| matches!(step, FlakeStep::EvaluateDependencyDescriptions(_)));
+        if follow.job.steps.is_empty() {
+            follow.job.steps = vec![FlakeStep::EvaluateFlake, FlakeStep::EvaluateDerivations];
+        }
         follow.shared_direct_input_store_paths_with_probe_words_and_nar_sizes =
             build_pending_job_shared_inputs_from_stored_path_and_cache_info_pairs_with_optional_project_store_path_mapping(
                 mapper,
@@ -219,9 +230,13 @@ pub fn build_job_key(shared_build: DerivationBuildId) -> String {
     )
 }
 
-pub fn sbom_outputs_job_key(evaluation: EvaluationId, derivation: DerivationId) -> String {
+pub fn sbom_outputs_job_key(
+    evaluation: EvaluationId,
+    derivation: DerivationId,
+    store_hash: &str,
+) -> String {
     format!(
-        "{}{evaluation}:{derivation}",
+        "{}{evaluation}:{derivation}:{store_hash}",
         gradient_db::scheduling::assignment_record::SBOM_OUTPUTS_KEY_PREFIX
     )
 }
@@ -230,7 +245,7 @@ impl PendingComputeJob {
     pub fn job_key(&self) -> String {
         match self.derivation_build {
             Some(shared_build) => build_job_key(shared_build),
-            None => sbom_outputs_job_key(self.evaluation_id, self.derivation),
+            None => self.job.build.build_id.clone(),
         }
     }
 
@@ -811,10 +826,7 @@ pub(crate) fn worker_capability_flags_allow_job(
             capabilities: capabilities.clone(),
             ..WorkerCaps::default()
         }
-        .can_eval(
-            &j.job,
-            j.flake_fetch_needs_secrets && j.allows_project_credentials_and_privileged_actions,
-        ),
+        .allows_flake_job(&j.job, j.needs_project_secret_worker()),
         PendingJob::Compute(j) => gradient_pool::capability_flags_allow_job(capabilities, &j.job),
     }
 }
@@ -823,22 +835,18 @@ fn job_eligible_for_caps(job: &PendingJob, caps: Option<&WorkerCaps>) -> bool {
     let Some(c) = caps else {
         return match job {
             PendingJob::Exec(_) => false,
-            PendingJob::Eval(j) => j.job.nix_channels.is_none() && !j.job.hide_other_evaluations,
+            PendingJob::Eval(j) => j
+                .job
+                .supports_protocol(*gradient_wire::PROTO_VERSIONS.start()),
             PendingJob::Compute(j) => j.job.has_build_job_steps(),
         };
     };
-    let flags_allow = || worker_capability_flags_allow_job(job, &c.capabilities);
     c.allowed_jobs.contains(job.worker_job())
         && match job {
-            PendingJob::Exec(j) => flags_allow() && j.fits(c),
-            PendingJob::Eval(j) => {
-                flags_allow()
-                    && (j.job.nix_channels.is_none()
-                        || c.protocol_version >= gradient_wire::types::NIX_CHANNELS_SINCE)
-                    && (!j.job.hide_other_evaluations
-                        || c.protocol_version
-                            >= gradient_wire::messages::HIDE_OTHER_EVAL_STORE_PATHS_SINCE)
+            PendingJob::Exec(j) => {
+                worker_capability_flags_allow_job(job, &c.capabilities) && j.fits(c)
             }
+            PendingJob::Eval(j) => c.can_eval(&j.job, j.needs_project_secret_worker()),
             PendingJob::Compute(j) => c.can_run_compute(&j.job),
         }
 }
@@ -3931,9 +3939,11 @@ impl JobTracker {
                     ),
                     PendingJob::Eval(e) => {
                         let fetch = e.job.steps.contains(&FlakeStep::FetchFlake);
-                        let eval = e.job.steps.iter().any(|t| {
-                            matches!(t, FlakeStep::EvaluateFlake | FlakeStep::EvaluateDerivations)
-                        });
+                        let eval = e
+                            .job
+                            .steps
+                            .iter()
+                            .any(|step| !matches!(step, FlakeStep::FetchFlake));
                         (None, Vec::new(), fetch, eval)
                     }
                     PendingJob::Exec(r) => (Some(r.architecture.clone()), Vec::new(), false, false),
@@ -4095,7 +4105,7 @@ impl JobTracker {
         let awaiting_reclaim = self
             .awaiting_reclaim
             .keys()
-            .filter_map(|key| sbom_outputs_job_of_key(key).map(|(evaluation, _)| evaluation));
+            .filter_map(|key| sbom_outputs_job_of_key(key).map(|job| job.evaluation));
         queued_or_running
             .chain(awaiting_reclaim)
             .filter(|evaluation| active.contains(evaluation))
@@ -4210,6 +4220,7 @@ mod tests {
     use super::*;
     use crate::test_jobs::store_path_hashes;
     use gradient_pool::score::InstanceContext;
+    use gradient_wire::SBOM_COLLECTION_SINCE;
     use gradient_wire::types::{
         BuildJob, BuildRequirement, BuildSpec, BuildSpecKind, FlakeJob, FlakeSource, FlakeStep,
         GuestSize,
@@ -4388,6 +4399,31 @@ mod tests {
         assert!(!job_eligible_for_caps(&job, None));
         assert!(!job_eligible_for_caps(&job, Some(&caps)));
         caps.protocol_version = 78;
+        assert!(job_eligible_for_caps(&job, Some(&caps)));
+    }
+
+    #[test]
+    fn dependency_descriptions_require_protocol_79() {
+        let mut job = eval_job(ProjectId::now_v7());
+        if let PendingJob::Eval(j) = &mut job {
+            j.job.steps = vec![FlakeStep::EvaluateDependencyDescriptions(Default::default())];
+        }
+        let mut caps = WorkerCaps {
+            capabilities: GradientCapabilities {
+                eval: true,
+                ..GradientCapabilities::default()
+            },
+            protocol_version: SBOM_COLLECTION_SINCE - 1,
+            ..WorkerCaps::default()
+        };
+
+        assert!(!job_eligible_for_caps(&job, None));
+        assert!(!job_eligible_for_caps(&job, Some(&caps)));
+        assert!(
+            worker_capability_flags_allow_job(&job, &caps.capabilities),
+            "a worker of another version can keep the job"
+        );
+        caps.protocol_version = SBOM_COLLECTION_SINCE;
         assert!(job_eligible_for_caps(&job, Some(&caps)));
     }
 
@@ -4644,9 +4680,14 @@ mod tests {
         assert_eq!(Some(build.job_key()), b.derivation_build.map(build_job_key));
 
         let hash = crate::test_jobs::sbom_outputs_job(EvaluationId::now_v7(), peer);
+        let parts = sbom_outputs_job_of_key(&hash.job_key()).expect("the key of an SBOM job");
         assert_eq!(
-            hash.job_key(),
-            sbom_outputs_job_key(hash.evaluation_id, hash.derivation)
+            (parts.evaluation, parts.derivation, parts.store_hash),
+            (
+                hash.evaluation_id,
+                hash.derivation,
+                crate::cases::A_OUT.to_owned()
+            )
         );
     }
 
@@ -4726,6 +4767,7 @@ mod tests {
             walk_mode: Default::default(),
             eval_index: 0,
             continuation: None,
+            evaluation_kind: EvaluationKind::Normal,
             flake_fetch_needs_secrets: false,
             derivation_batch_save_failure_message: None,
             allows_project_credentials_and_privileged_actions: true,
@@ -4771,6 +4813,7 @@ mod tests {
             walk_mode: Default::default(),
             eval_index: 0,
             continuation: None,
+            evaluation_kind: EvaluationKind::Normal,
             flake_fetch_needs_secrets: true,
             derivation_batch_save_failure_message: None,
             allows_project_credentials_and_privileged_actions: true,
@@ -5126,7 +5169,11 @@ mod tests {
         let mut record = record_for(&tracker, "build:a");
         let mut job = tracker.pending_job("build:a").cloned().expect("pending");
         let newest = WorkerCaps {
-            protocol_version: JOB_COMPUTE_SINCE,
+            protocol_version: SBOM_COLLECTION_SINCE,
+            ..crate::test_jobs::build_only_caps()
+        };
+        let without_hash_steps = WorkerCaps {
+            protocol_version: SBOM_COLLECTION_SINCE - 1,
             ..crate::test_jobs::build_only_caps()
         };
         let older = WorkerCaps {
@@ -5153,6 +5200,7 @@ mod tests {
         ));
         assert!(!job_eligible_for_caps(&hash, None));
         assert!(!job_eligible_for_caps(&hash, Some(&older)));
+        assert!(!job_eligible_for_caps(&hash, Some(&without_hash_steps)));
         assert!(job_eligible_for_caps(&hash, Some(&newest)));
     }
 
@@ -5312,6 +5360,7 @@ mod tests {
                 secrets: true,
                 ..Default::default()
             },
+            protocol_version: SBOM_COLLECTION_SINCE,
             ..Default::default()
         };
         let network_only = WorkerCaps {
@@ -5319,6 +5368,7 @@ mod tests {
                 network: true,
                 ..Default::default()
             },
+            protocol_version: SBOM_COLLECTION_SINCE,
             ..Default::default()
         };
         let eval_only = WorkerCaps {
@@ -5326,6 +5376,7 @@ mod tests {
                 eval: true,
                 ..Default::default()
             },
+            protocol_version: SBOM_COLLECTION_SINCE,
             ..Default::default()
         };
         let both = WorkerCaps {
@@ -5335,6 +5386,7 @@ mod tests {
                 eval: true,
                 ..Default::default()
             },
+            protocol_version: SBOM_COLLECTION_SINCE,
             ..Default::default()
         };
         let bundled = flake_job(vec![
@@ -5572,6 +5624,7 @@ mod tests {
                 eval: true,
                 ..Default::default()
             },
+            protocol_version: SBOM_COLLECTION_SINCE,
             ..Default::default()
         };
         assert!(
@@ -5605,6 +5658,7 @@ mod tests {
                 eval: true,
                 ..Default::default()
             },
+            protocol_version: SBOM_COLLECTION_SINCE,
             ..Default::default()
         };
         let p = gradient_pool::score::policy_for(gradient_types::ScoringPolicy::Simple);

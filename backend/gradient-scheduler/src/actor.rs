@@ -3967,6 +3967,8 @@ mod tests {
         };
         core.pool
             .register(worker.into(), caps, ProjectAccess::AllProjects, port().0);
+        core.pool
+            .set_worker_protocol_version(worker, *gradient_wire::PROTO_VERSIONS.end());
         core.pool.update_capabilities(
             worker,
             gradient_pool::WorkerProfile {
@@ -4760,7 +4762,7 @@ mod tests {
     fn early_build_keeps_assignment_after_reap() {
         let mut core = core_with_a_128_gb_worker();
         core.pool
-            .set_worker_protocol_version("w1", gradient_wire::JOB_COMPUTE_SINCE);
+            .set_worker_protocol_version("w1", gradient_wire::SBOM_COLLECTION_SINCE);
         let mut receiver = assignment_channel(&mut core, "w1");
         let project = ProjectId::now_v7();
         let input = build_job(EvaluationId::now_v7(), project, DerivationBuildId::now_v7());
@@ -4927,6 +4929,8 @@ mod tests {
         };
         core.pool
             .replace_worker_authorization("w1", ProjectAccess::AllProjects, evaluator);
+        core.pool
+            .set_worker_protocol_version("w1", *gradient_wire::PROTO_VERSIONS.end());
         let mut assignments = assignment_channel(&mut core, "w1");
         for _ in 0..4 {
             let evaluation = PendingJob::Eval(crate::test_jobs::eval_job(ProjectId::now_v7()));
@@ -6422,6 +6426,8 @@ mod tests {
         let (session, signals) = port();
         core.pool
             .register(worker.into(), capabilities, access, session);
+        core.pool
+            .set_worker_protocol_version(worker, *gradient_wire::PROTO_VERSIONS.end());
         core.update_capabilities(worker, profile);
         set_all_job_limits(core, worker);
         signals

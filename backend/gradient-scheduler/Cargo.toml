@@ -25,7 +25,7 @@ gradient-graph = { workspace = true }
 gradient-sources = { workspace = true }
 gradient-storage = { workspace = true }
 gradient-sops = { workspace = true }
-gradient-db = { workspace = true }
+gradient-db = { workspace = true, features = ["sbom-reader"] }
 gradient-types = { workspace = true }
 gradient-pool = { workspace = true }
 gradient-wire = { workspace = true }

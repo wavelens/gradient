@@ -673,15 +673,16 @@ struct EvalHistoryRow {
 }
 
 gradient_db::sql! {
-    EVAL_HISTORY_P95_RAM = r#"
+    EVAL_HISTORY_P95_RAM = concat!(r#"
         SELECT e.task AS task,
                COALESCE(percentile_cont(0.95) WITHIN GROUP (ORDER BY m.peak_rss_mb), 0)::float8 AS p95_ram,
                COUNT(*)::bigint AS samples
         FROM evaluation_metric m
         JOIN evaluation e ON e.id = m.evaluation
         WHERE m.created_at >= $1 AND e.task IS NOT NULL
+          AND "#, gradient_db::exclude_sbom_evaluations!("e"), r#"
         GROUP BY e.task
-    "#,
+    "#),
         params = [Now];
 }
 
@@ -695,7 +696,7 @@ struct EvalDurationRow {
 }
 
 gradient_db::sql! {
-    EVAL_HISTORY_DURATION = r#"
+    EVAL_HISTORY_DURATION = concat!(r#"
         WITH job AS (
           SELECT d.task, d.worker_elapsed_ms AS elapsed,
                  SUM(p.end_ms - p.start_ms) FILTER (WHERE p.phase = $4 AND p.parent_seq IS NULL) AS fetch_ms,
@@ -703,6 +704,7 @@ gradient_db::sql! {
           FROM dispatched_job d
           JOIN dispatched_job_phase p
             ON p.dispatched_job = d.id AND p.phase IN ($4, $5, $6)
+          JOIN evaluation e ON e.id = d.evaluation_id AND "#, gradient_db::exclude_sbom_evaluations!("e"), r#"
           WHERE d.kind = $2 AND d.outcome = $3 AND d.dispatched_at >= $1
             AND d.task IS NOT NULL AND d.worker_elapsed_ms IS NOT NULL
           GROUP BY d.id, d.task, d.worker_elapsed_ms
@@ -715,7 +717,7 @@ gradient_db::sql! {
                (COUNT(*) FILTER (WHERE evaluated))::bigint AS evaluate_samples
         FROM job
         GROUP BY task
-    "#,
+    "#),
         params = [Now, Int(0), Int(0), Int(0), Int(2), Int(3)];
 }
 
@@ -892,6 +894,67 @@ mod tests {
         FlakeStep::EvaluateFlake,
         FlakeStep::EvaluateDerivations,
     ];
+
+    #[tokio::test]
+    async fn reading_package_descriptions_does_not_count_as_an_evaluation_of_the_flake() {
+        use gradient_entity::dispatched_job::DispatchedJobOutcome;
+        use gradient_entity::evaluation::EvaluationKind;
+        use gradient_entity::evaluation_metric;
+        use gradient_types::EvaluationId;
+
+        let now = gradient_types::now();
+        let (build, sbom) = (EvaluationId::now_v7(), EvaluationId::now_v7());
+        let evaluate = JobPhase::EvalFlake.as_i16();
+        let db = gradient_fixtures::shape::shape()
+            .evaluation(build)
+            .eval_assignment()
+            .dispatched_at(now)
+            .closed(DispatchedJobOutcome::Completed, now)
+            .worker_elapsed_ms(60_000)
+            .phase(evaluate, 0, 60_000)
+            .evaluation(sbom)
+            .same_task_as(build)
+            .evaluation_kind(EvaluationKind::Sbom)
+            .evaluation_option(|e| e.concurrent = true)
+            .eval_assignment()
+            .dispatched_at(now)
+            .closed(DispatchedJobOutcome::Completed, now)
+            .worker_elapsed_ms(2_000)
+            .phase(evaluate, 0, 2_000)
+            .into_database()
+            .await;
+
+        for (evaluation, peak_rss_mb) in [(build, 4_000), (sbom, 100)] {
+            gradient_db::rows::insert::<evaluation_metric::Entity, _>(
+                &db.connection(),
+                evaluation_metric::Model {
+                    id: gradient_types::ids::EvaluationMetricId::now_v7(),
+                    evaluation,
+                    peak_rss_mb,
+                    created_at: now,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("the metric");
+        }
+
+        let rows = eval_duration_rows(&db.connection(), now)
+            .await
+            .expect("the durations");
+        let ram = eval_ram_rows(&db.connection(), now)
+            .await
+            .expect("the memory use");
+        db.finish().await;
+
+        let measured: Vec<_> = rows
+            .iter()
+            .map(|row| (row.evaluate_ms, row.evaluate_samples))
+            .collect();
+        assert_eq!(measured, [(Some(60_000.0), 1)]);
+        let ram: Vec<_> = ram.iter().map(|row| (row.p95_ram, row.samples)).collect();
+        assert_eq!(ram, [(4_000.0, 1)]);
+    }
 
     fn durations(task: TaskId, fetch_ms: Option<f64>, evaluate_ms: Option<f64>) -> EvalDurationRow {
         EvalDurationRow {

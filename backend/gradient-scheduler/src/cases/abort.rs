@@ -7,6 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
+use gradient_db::products::ProductOwner;
 use gradient_db::status::{
     BuildRefusal, EvaluationAbortReasonWithUserIdAndReplacementId, EvaluationAborter,
 };
@@ -2130,5 +2131,49 @@ async fn a24_admin_abort_of_build_with_output_not_in_cache_and_unrecorded_runtim
     );
     case.check("step 3").await;
 
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn a_panic_during_a_delete_ends_its_mark_and_no_mark_of_another_delete() {
+    let case = SchedulerCase::start(shape().evalq(EvaluationId::now_v7())).await;
+    let task = &case.db.rows::<gradient_entity::task::Entity>().await[0];
+    let (server, run) = (case.scheduler.db.server_instance_id, uuid::Uuid::now_v7());
+    let mark = |table: &str, id: String| {
+        format!(
+            "UPDATE {table} SET deleting_server_instance = '{server}', deleting_run_id = '{run}' WHERE id = '{id}'"
+        )
+    };
+    case.db.execute(&mark("task", task.id.to_string())).await;
+    case.db
+        .execute(&mark("project", task.project.to_string()))
+        .await;
+    let panics = async |owner, run| {
+        case.scheduler
+            .delete_and_clear_mark_on_failure(owner, run, async { panic!("the delete panics") })
+            .await
+            .expect_err("the panic is an error of the delete");
+    };
+    let marks = async || {
+        let task = &case.db.rows::<gradient_entity::task::Entity>().await[0];
+        let project = &case.db.rows::<gradient_entity::project::Entity>().await[0];
+        [
+            (task.deleting_server_instance, task.deleting_run_id),
+            (project.deleting_server_instance, project.deleting_run_id),
+        ]
+    };
+    let project = task.project;
+    let owner = ProductOwner::Task {
+        task: task.id,
+        project,
+    };
+
+    panics(owner, uuid::Uuid::now_v7()).await;
+    let set = (Some(server), Some(run));
+    assert_eq!(marks().await, [set, set]);
+    panics(owner, run).await;
+    assert_eq!(marks().await, [(None, None), set]);
+    panics(ProductOwner::Project(project), run).await;
+    assert_eq!(marks().await, [(None, None), (None, None)]);
     case.finish().await;
 }

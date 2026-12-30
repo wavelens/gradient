@@ -11,13 +11,15 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gradient_db::WorkerDb;
+use gradient_db::evaluations::dependency_descriptions::load_dependency_description_query;
+use gradient_db::evaluations::sbom::{not_sbom, sbom_evaluation_ids_with_stored_source};
 use gradient_db::scheduling::assignment_record::{
     evaluations_with_completed_job, exec_job_of_continuation_key,
 };
 use gradient_entity::dispatched_job::{
     Column as CDispatchedJob, DispatchedJobKind, Entity as EDispatchedJob, Model as MDispatchedJob,
 };
-use gradient_entity::evaluation::EvaluationStatus;
+use gradient_entity::evaluation::{EvaluationKind, EvaluationStatus};
 use gradient_types::fetch_source_allowlist_and_request_validation::{
     ALLOWED_URI_SCHEMES_FOR_ALL_REMOTE_SOURCES, check_allowed_uri_prefix_has_remote_nix_scheme,
 };
@@ -47,9 +49,11 @@ use crate::missing_download_paths::{
 use gradient_db::exec_jobs::continuations::{self, ContinuationRow};
 use gradient_entity::store_path_mapping::StorePathMapper;
 use gradient_wire::types::{
-    FlakeJob, FlakeStep, JobKind, NixChannelInput, NixChannelPin, NixEvaluationFetchUrlAccess,
-    RequiredPath,
+    DependencyDescriptionQuery, FlakeJob, FlakeStep, JobKind, NixChannelInput, NixChannelPin,
+    NixEvaluationFetchUrlAccess, RequiredPath,
 };
+
+pub(super) const DEPENDENCY_PACKAGE_QUERY_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub(crate) struct EvalDispatch {
     pub(crate) scheduler: Arc<Scheduler>,
@@ -90,6 +94,7 @@ async fn assign_queued_evaluations(scheduler: &Scheduler) -> anyhow::Result<()> 
     // in-memory fast path and is empty after a respawn.
     let evals = EEvaluation::find()
         .filter(CEvaluation::Status.eq(EvaluationStatus::Queued))
+        .filter(not_sbom())
         .filter(Expr::exists(open_eval_dispatch()).not())
         .all(&scheduler.db.worker_db)
         .await?;
@@ -97,7 +102,9 @@ async fn assign_queued_evaluations(scheduler: &Scheduler) -> anyhow::Result<()> 
     scheduler
         .remove_matching_pending_jobs(JobKind::Flake, move |job| {
             matches!(job, PendingJob::Eval(eval)
-                if eval.continuation.is_none() && !queued.contains(&eval.evaluation_id))
+                if eval.evaluation_kind != EvaluationKind::Sbom
+                    && eval.continuation.is_none()
+                    && !queued.contains(&eval.evaluation_id))
         })
         .await;
     let evals = park_on_full_caches(scheduler, evals).await?;
@@ -133,8 +140,7 @@ async fn assign_queued_evaluations(scheduler: &Scheduler) -> anyhow::Result<()> 
     }
 
     let maps = assign_evaluation_maps(scheduler, &evals).await?;
-    let has_idle_worker_without_network = scheduler.has_idle_eval_only_worker(false).await;
-    let has_idle_worker_without_secrets = scheduler.has_idle_eval_only_worker(true).await;
+    let gaps = WorkerCapabilityGaps::load(scheduler).await;
     let eval_history = scheduler.scoring.eval_history.load();
     let mut member_job_queued = false;
 
@@ -143,33 +149,16 @@ async fn assign_queued_evaluations(scheduler: &Scheduler) -> anyhow::Result<()> 
             continue;
         };
         let single = matches!(members.as_slice(), [(0, _, Route::Single)]);
-        let fetch_needs_secrets = eval
-            .task
-            .and_then(|task| maps.projects.get(&task))
-            .is_some_and(|project| {
-                evaluation_fetch_needs_secrets_capability(
-                    *project,
-                    &eval,
-                    &maps.project_ids_and_repository_hosts_with_https_git_credential,
-                )
-            });
-        let stored_source = eval
-            .flake_source
-            .as_deref()
-            .filter(|_| single && fetched.contains(&eval.id));
-        let split_fetch = single
-            && stored_source.is_none()
-            && if fetch_needs_secrets {
-                has_idle_worker_without_secrets
-            } else {
-                has_idle_worker_without_network
-            };
-        let Some(mut pending) = assemble_eval_job(&eval, &maps, split_fetch, &eval_history) else {
+        let Some(pending) = build_pending_eval_job(
+            &eval,
+            &maps,
+            None,
+            single && fetched.contains(&eval.id),
+            if single { gaps } else { Default::default() },
+            &eval_history,
+        ) else {
             continue;
         };
-        if let Some(source) = stored_source {
-            pending = job_for_stored_source(&eval, pending, source, &maps, &eval_history);
-        }
 
         for (eval_index, job_id, route) in members {
             let is_cluster_member_job = matches!(route, Route::Member(_));
@@ -187,7 +176,7 @@ async fn assign_queued_evaluations(scheduler: &Scheduler) -> anyhow::Result<()> 
             }
 
             member_job_queued |= is_cluster_member_job;
-            debug!(evaluation_id = %eval.id, %job_id, split_fetch, "eval job enqueued");
+            debug!(evaluation_id = %eval.id, %job_id, "eval job enqueued");
         }
     }
     if member_job_queued {
@@ -195,6 +184,59 @@ async fn assign_queued_evaluations(scheduler: &Scheduler) -> anyhow::Result<()> 
     }
 
     Ok(())
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct WorkerCapabilityGaps {
+    has_idle_worker_without_network: bool,
+    has_idle_worker_without_secrets: bool,
+}
+
+impl WorkerCapabilityGaps {
+    pub(super) async fn load(scheduler: &Scheduler) -> Self {
+        Self {
+            has_idle_worker_without_network: scheduler.has_idle_eval_only_worker(false).await,
+            has_idle_worker_without_secrets: scheduler.has_idle_eval_only_worker(true).await,
+        }
+    }
+}
+
+pub(super) fn build_pending_eval_job(
+    eval: &MEvaluation,
+    maps: &EvalAssignMaps,
+    descriptions: Option<&DependencyDescriptionQuery>,
+    has_stored_source: bool,
+    gaps: WorkerCapabilityGaps,
+    eval_history: &EvalHistory,
+) -> Option<PendingEvalJob> {
+    let stored_source = eval.flake_source.as_deref().filter(|_| has_stored_source);
+    if let Some(source) = stored_source {
+        let pending = assemble_eval_job(eval, maps, descriptions, false, eval_history)?;
+        return Some(job_for_stored_source(
+            eval,
+            pending,
+            source,
+            maps,
+            eval_history,
+        ));
+    }
+
+    let fetch_needs_secrets = eval
+        .task
+        .and_then(|task| maps.projects.get(&task))
+        .is_some_and(|project| {
+            evaluation_fetch_needs_secrets_capability(
+                *project,
+                eval,
+                &maps.project_ids_and_repository_hosts_with_https_git_credential,
+            )
+        });
+    let split_fetch = if fetch_needs_secrets {
+        gaps.has_idle_worker_without_secrets
+    } else {
+        gaps.has_idle_worker_without_network
+    };
+    assemble_eval_job(eval, maps, descriptions, split_fetch, eval_history)
 }
 
 pub(crate) async fn assign_continuations(scheduler: &Scheduler) -> anyhow::Result<()> {
@@ -245,7 +287,7 @@ fn continuation_eval_job(
     eval_history: &EvalHistory,
 ) -> Option<PendingEvalJob> {
     let eval = &continuation.evaluation;
-    let pending = assemble_eval_job(eval, maps, false, eval_history)?;
+    let pending = assemble_eval_job(eval, maps, None, false, eval_history)?;
     let source = eval.flake_source.as_deref().unwrap_or(&eval.repository);
     let (mut job, required_paths) = flake_job_for_eval_source(
         source,
@@ -289,7 +331,9 @@ pub(crate) async fn evaluations_with_stored_source(
         .map(|e| e.id)
         .collect();
 
-    evaluations_with_completed_job(db, &ids).await
+    let mut stored = evaluations_with_completed_job(db, &ids).await?;
+    stored.extend(sbom_evaluation_ids_with_stored_source(db, &ids).await?);
+    Ok(stored)
 }
 
 fn job_for_stored_source(
@@ -320,7 +364,7 @@ fn member_job(job: &FlakeJob, eval_index: u16) -> FlakeJob {
     job
 }
 
-fn open_eval_dispatch() -> SelectStatement {
+pub(super) fn open_eval_dispatch() -> SelectStatement {
     Query::select()
         .expr(Expr::val(1))
         .from(EDispatchedJob)
@@ -365,6 +409,7 @@ async fn membership_after_splits(
 fn assemble_eval_job(
     eval: &MEvaluation,
     maps: &EvalAssignMaps,
+    descriptions: Option<&DependencyDescriptionQuery>,
     split_fetch: bool,
     eval_history: &EvalHistory,
 ) -> Option<PendingEvalJob> {
@@ -414,6 +459,16 @@ fn assemble_eval_job(
         input_overrides,
         input_update,
     );
+    if let Some(query) = descriptions {
+        flake_job
+            .steps
+            .retain(|step| *step == FlakeStep::FetchFlake);
+        if !split_fetch {
+            flake_job
+                .steps
+                .push(FlakeStep::EvaluateDependencyDescriptions(query.clone()));
+        }
+    }
     flake_job.run_overrides = eval
         .run_options
         .as_ref()
@@ -447,6 +502,7 @@ fn assemble_eval_job(
 
     Some(PendingEvalJob {
         evaluation_id: eval.id,
+        evaluation_kind: eval.kind,
         task_id: eval.task,
         project_id,
         commit_id: eval.commit,
@@ -480,13 +536,30 @@ pub(crate) async fn pending_eval_jobs(
 
     let maps = assign_evaluation_maps(scheduler, &evaluations).await?;
     let eval_history = scheduler.scoring.eval_history.load();
-    Ok(evaluations
-        .iter()
-        .filter_map(|eval| {
-            let pending = assemble_eval_job(eval, &maps, false, &eval_history)?;
-            Some((crate::jobs::eval_job_key(eval.id, 0), pending))
-        })
-        .collect())
+    let mut jobs = Vec::with_capacity(evaluations.len());
+    for eval in &evaluations {
+        let descriptions = match eval.kind {
+            EvaluationKind::Sbom => {
+                match load_dependency_description_query(
+                    &scheduler.db.worker_db,
+                    eval.id,
+                    DEPENDENCY_PACKAGE_QUERY_TIMEOUT,
+                )
+                .await
+                {
+                    Ok(query) => Some(query),
+                    Err(e) => {
+                        warn!(evaluation_id = %eval.id, error = %e, "Failed to read the packages of the SBOM evaluation. The worker's job went back into the queue.");
+                        continue;
+                    }
+                }
+            }
+            _ => None,
+        };
+        let pending = assemble_eval_job(eval, &maps, descriptions.as_ref(), false, &eval_history);
+        jobs.extend(pending.map(|job| (crate::jobs::eval_job_key(eval.id, 0), job)));
+    }
+    Ok(jobs)
 }
 
 pub(crate) async fn rebuild_eval_job(
@@ -524,7 +597,7 @@ pub(crate) async fn rebuild_eval_job(
     })
 }
 
-async fn assign_evaluation_maps(
+pub(super) async fn assign_evaluation_maps(
     scheduler: &Scheduler,
     evals: &[MEvaluation],
 ) -> anyhow::Result<EvalAssignMaps> {
@@ -540,7 +613,7 @@ async fn assign_evaluation_maps(
     Ok(maps)
 }
 
-struct EvalAssignMaps {
+pub(super) struct EvalAssignMaps {
     commits: HashMap<CommitId, MCommit>,
     sidecars: HashMap<EvaluationId, gradient_entity::evaluation_input_update::Model>,
     overrides: HashMap<EvaluationId, Vec<gradient_wire::types::FlakeInputOverride>>,
@@ -571,7 +644,7 @@ impl EvalAssignMaps {
 
         let update_ids: Vec<EvaluationId> = evals
             .iter()
-            .filter(|e| e.kind == gradient_entity::evaluation::EvaluationKind::InputUpdate)
+            .filter(|e| e.kind == EvaluationKind::InputUpdate)
             .map(|e| e.id)
             .collect();
         use gradient_entity::evaluation_input_update as eiu;

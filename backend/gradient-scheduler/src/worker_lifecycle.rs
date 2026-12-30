@@ -627,10 +627,15 @@ impl Scheduler {
     }
 
     pub async fn unregister_worker(&self, worker_id: &str) {
+        let close_reason = if self.db.shutdown.is_cancelled() {
+            ConnectionCloseReason::ServerEnded
+        } else {
+            ConnectionCloseReason::Disconnected
+        };
         self.unregister_and_reassign_input_fetches(
             worker_id,
             self.reclaim_grace_of(worker_id),
-            ConnectionCloseReason::Disconnected,
+            close_reason,
         )
         .await;
         self.requeue_unreclaimed(Instant::now()).await;

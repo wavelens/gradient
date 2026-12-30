@@ -215,6 +215,7 @@ mod tests {
                     eval: true,
                     ..Default::default()
                 },
+                protocol_version: *gradient_wire::PROTO_VERSIONS.end(),
                 ..Default::default()
             },
             authorized: gradient_pool::ProjectAccess::AllProjects,

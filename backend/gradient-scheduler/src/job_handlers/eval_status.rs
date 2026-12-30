@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use anyhow::{Context as _, Result};
 use futures::{StreamExt as _, TryStreamExt as _};
+use gradient_db::evaluations::derivation_meta::store_derivation_meta;
 use gradient_db::lookup::by_id;
 use gradient_db::status::{EvaluationFailure, update_evaluation_status_with_error};
 use gradient_db::store_path_content_variant_trust::{
@@ -30,7 +31,9 @@ use gradient_graph::read_derivation_from_trusted_nar::{
 use gradient_graph::writer::derivation_save_failure_user_message;
 use gradient_graph::{EvaluationBatchDerivation, RecordBatch, ReportedDerivation};
 use gradient_types::*;
-use gradient_wire::types::{DiscoveredDerivation, NixChannelInput, NixChannelInputPinned};
+use gradient_wire::types::{
+    DerivationMetaReport, DiscoveredDerivation, NixChannelInput, NixChannelInputPinned,
+};
 
 use crate::Scheduler;
 use crate::actor::SchedulerMsg;
@@ -789,6 +792,18 @@ impl Scheduler {
             .await;
         self.mark_evaluation_failed_with_message(job.evaluation_id, message)
             .await
+    }
+
+    pub async fn persist_derivation_meta_reports(
+        &self,
+        worker_id: &str,
+        job_id: &str,
+        reports: &[DerivationMetaReport],
+    ) -> Result<()> {
+        if let Some((job, _)) = self.find_reported_eval_job(worker_id, job_id).await? {
+            store_derivation_meta(&self.db.worker_db, job.evaluation_id, reports).await?;
+        }
+        Ok(())
     }
 
     pub(crate) async fn mark_evaluation_failed_with_message(

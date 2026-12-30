@@ -103,6 +103,7 @@ pub struct Scheduler {
     pub(crate) waiting_refresh_database_pool: DbContext,
     pub(crate) waiting_refresh_state_between_passes:
         Arc<gradient_util::sync::Mutex<waiting_state::WaitingRefreshStateBetweenPasses>>,
+    pub(crate) waiting_eval_order: Arc<gradient_util::sync::Mutex<loops::WaitingEvalOrder>>,
     pub graph: Arc<Graph>,
     pub(crate) upstream_query: Arc<UpstreamQueryLimits>,
     pub(crate) job_policy: Arc<dyn gradient_pool::WorkerJobPolicy>,
@@ -165,6 +166,7 @@ impl Scheduler {
         Self {
             waiting_refresh_database_pool: waiting_state::waiting_refresh_database_pool(&db),
             waiting_refresh_state_between_passes: Arc::default(),
+            waiting_eval_order: Arc::default(),
             db,
             graph: Arc::clone(&state.graph),
             upstream_query: Arc::clone(&state.memory.upstream_query),

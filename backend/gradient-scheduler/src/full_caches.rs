@@ -48,7 +48,7 @@ pub(crate) async fn park_on_full_caches(
     Ok(open)
 }
 
-async fn task_projects(
+pub(crate) async fn task_projects(
     db: &WorkerDb,
     evals: &[MEvaluation],
 ) -> Result<HashMap<TaskId, ProjectId>, sea_orm::DbErr> {
