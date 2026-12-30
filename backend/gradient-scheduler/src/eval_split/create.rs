@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use chrono::TimeDelta;
-use gradient_db::eval_costs::{TaskEvalCosts, load_eval_costs, record_worker_count_choice};
+use gradient_db::eval_costs::{self, TaskEvalCosts, load_eval_costs};
 use gradient_entity::cluster_job::{ClusterJobStatus, Entity as EClusterJob, Model as MClusterJob};
 use gradient_entity::cluster_member::{
     ActiveModel as AClusterMember, Entity as EClusterMember, Model as MClusterMember,
@@ -28,7 +28,7 @@ use sea_orm::{
     ColumnTrait, ConnectionTrait, DatabaseTransaction, EntityTrait, IntoActiveModel, QueryFilter,
     QuerySelect, TransactionTrait,
 };
-use tracing::info;
+use tracing::{info, warn};
 
 use super::planner::{WorkerCountChoice, choose_worker_count};
 use super::split_params;
@@ -101,6 +101,7 @@ impl Scheduler {
         if choice.members < 2 {
             self.split_decisions
                 .record_final_split_decision(evaluation.id);
+            record_worker_count_choice(&self.db.worker_db, task, seats, &choice).await;
             let message = if choice.single_worker_lower_median_ms.is_none() {
                 "evaluation kept on one worker: the time of this task on one worker is not known yet"
             } else if choice.tries_slower_way {
@@ -131,6 +132,7 @@ impl Scheduler {
         self.split_decisions
             .record_final_split_decision(evaluation.id);
         if let Some(cluster) = created {
+            record_worker_count_choice(&self.db.worker_db, task, seats, &choice).await;
             info!(
                 evaluation_id = %evaluation.id,
                 %cluster,
@@ -153,11 +155,30 @@ async fn load_costs_and_choose_worker_count<C: ConnectionTrait>(
 ) -> Result<(TaskEvalCosts, WorkerCountChoice)> {
     let costs = load_eval_costs(db, task).await?;
     let choice = choose_worker_count(&costs, &split_params(seats));
-    let (seats, members) = (i16::try_from(seats)?, i16::try_from(choice.members)?);
-    let other = if members == 1 { seats } else { 1 };
-    record_worker_count_choice(db, task, members, other).await?;
 
     Ok((costs, choice))
+}
+
+async fn record_worker_count_choice<C: ConnectionTrait>(
+    db: &C,
+    task: TaskId,
+    seats: usize,
+    choice: &WorkerCountChoice,
+) {
+    let saved: Result<()> = async {
+        let (seats, members) = (i16::try_from(seats)?, i16::try_from(choice.members)?);
+        let other = if members == 1 { seats } else { 1 };
+        eval_costs::record_worker_count_choice(db, task, members, other).await?;
+        Ok(())
+    }
+    .await;
+    if let Err(error) = saved {
+        warn!(
+            %task,
+            error = %format!("{error:#}"),
+            "Failed to save the worker count selected for this evaluation. The next evaluation of this task can select the same count again."
+        );
+    }
 }
 
 async fn opted_in<C: ConnectionTrait>(db: &C, task: TaskId) -> Result<bool> {
@@ -467,11 +488,12 @@ mod tests {
         }
 
         async fn next_members(&self) -> usize {
-            load_costs_and_choose_worker_count(&self.db.connection(), self.task, 3)
+            let db = self.db.connection();
+            let (_, choice) = load_costs_and_choose_worker_count(&db, self.task, 3)
                 .await
-                .expect("costs")
-                .1
-                .members
+                .expect("costs");
+            record_worker_count_choice(&db, self.task, 3, &choice).await;
+            choice.members
         }
 
         async fn evaluate_as_chosen(

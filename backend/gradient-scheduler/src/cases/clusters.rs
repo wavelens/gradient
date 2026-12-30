@@ -1262,6 +1262,36 @@ async fn an_instance_without_seats_keeps_the_split_of_another_running_instance()
 }
 
 #[tokio::test]
+async fn an_assigned_evaluation_split_decision_records_no_worker_count() {
+    let (_, e1, _) = cluster_ids();
+    let case = SchedulerCase::start(shape().evalq(e1).eval_assignment()).await;
+    case.db
+        .execute("UPDATE task SET multi_node_evaluation = true")
+        .await;
+    case.db
+        .execute(
+            "INSERT INTO eval_task_cost \
+                 (task, worker_count, recent_eval_ms, evaluations_since_chosen) \
+             SELECT id, count, ARRAY[time_ms]::float8[], 3 \
+             FROM task, (VALUES (1, 20000), (2, 10000)) AS measured (count, time_ms)",
+        )
+        .await;
+    case.connect(W1, w_network_eval()).await;
+    case.connect(W2, w_eval()).await;
+    case.limit_above_used_returns_none(W1, JobKind::Flake).await;
+    case.limit_above_used_returns_none(W2, JobKind::Flake).await;
+    let evaluation = case.evaluation(e1).await;
+
+    let split = case.scheduler.decide_split(&evaluation).await;
+
+    assert_eq!(split.expect("the decision is made"), None);
+    let recorded = "SELECT count(*) FROM eval_task_cost WHERE evaluations_since_chosen <> 3";
+    assert_eq!(case.count(recorded).await, 0);
+    case.stop_actors_and_delete_test_database_without_final_checks()
+        .await;
+}
+
+#[tokio::test]
 async fn k31_a_split_cluster_with_one_free_seat_dissolves_at_once() {
     let (c, e1, _) = cluster_ids();
     let case = SchedulerCase::start(split_of_three(c, e1)).await;
