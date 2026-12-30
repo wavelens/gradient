@@ -51,15 +51,15 @@ enum DownloadTransport {
 }
 
 struct JobArchiveDiskLimit {
-    archive_bytes_budget: Arc<Semaphore>,
-    archive_bytes_semaphore: Arc<Semaphore>,
+    total_archive_bytes: Arc<Semaphore>,
+    archive_bytes_waiting_for_referenced_path_import: Arc<Semaphore>,
 }
 
 impl JobArchiveDiskLimit {
     fn new(limit: usize) -> Self {
         Self {
-            archive_bytes_budget: Arc::new(Semaphore::new(limit)),
-            archive_bytes_semaphore: Arc::new(Semaphore::new(limit / 2)),
+            total_archive_bytes: Arc::new(Semaphore::new(limit)),
+            archive_bytes_waiting_for_referenced_path_import: Arc::new(Semaphore::new(limit / 2)),
         }
     }
 
@@ -70,9 +70,9 @@ impl JobArchiveDiskLimit {
     ) -> Option<Vec<OwnedSemaphorePermit>> {
         let bytes = u32::try_from(bytes).ok()?;
         let take = |permits: &Arc<Semaphore>| Arc::clone(permits).try_acquire_many_owned(bytes);
-        let mut permits = vec![take(&self.archive_bytes_budget).ok()?];
+        let mut permits = vec![take(&self.total_archive_bytes).ok()?];
         if has_missing_reference {
-            permits.push(take(&self.archive_bytes_semaphore).ok()?);
+            permits.push(take(&self.archive_bytes_waiting_for_referenced_path_import).ok()?);
         }
         Some(permits)
     }

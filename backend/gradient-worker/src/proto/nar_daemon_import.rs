@@ -157,8 +157,6 @@ impl<'a> NarImporter<'a> {
 const READ_BYTES: usize = 1 << 16;
 const DECOMPRESSED_CHUNK_QUEUE_CAPACITY: usize = 16;
 
-/// Fetched NARs stay compressed. Each read decompresses them chunk by chunk. The decompressed NARs
-/// of all running jobs together don't fit in RAM.
 pub(crate) struct FetchedNar {
     compressed: NarPayload,
     url: Option<String>,
@@ -180,9 +178,9 @@ impl FetchedNar {
         NarDigest::of(self.decoder()?).context("read compressed NAR")
     }
 
-    /// The importer can send the final chunk after the total size and hash of the NAR match and
-    /// not before. The Nix daemon therefore can never receive a complete NAR different from the
-    /// claimed one.
+    /// The daemon can receive the final chunk only after the full NAR size and hash match. A wrong
+    /// NAR that is shorter than the claimed size can already be complete before that point. The
+    /// daemon hash check then rejects that NAR.
     fn decompress_and_hash_nar(
         &self,
         store_path: &str,
@@ -226,8 +224,6 @@ impl FetchedNar {
     }
 }
 
-/// Compression is detected from the payload magic bytes, then the narinfo `URL:` field, then
-/// zstd. A `NarRequest` over the WebSocket is only carrying zstd.
 fn read_uncompressed_nar<'a>(
     mut body: impl std::io::Read + Send + 'a,
     url: Option<&str>,
