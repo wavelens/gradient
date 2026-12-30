@@ -72,10 +72,13 @@ struct EvalCountRow {
 
 crate::sql! {
     BUILDING_DEPENDENCY_COUNTS_BY_EVALUATION = "SELECT bj.evaluation AS evaluation, COUNT(*) AS cnt \
-         FROM build_job bj JOIN derivation_build db ON db.id = bj.derivation_build \
-         WHERE bj.evaluation = ANY($1) AND bj.status_at_evaluation_end IS NULL AND db.status = 2 \
-           AND NOT EXISTS (SELECT 1 FROM entry_point ep \
-                           WHERE ep.evaluation = bj.evaluation AND ep.derivation = db.derivation) \
+         FROM build_job bj \
+         WHERE bj.evaluation = ANY($1) AND bj.status_at_evaluation_end IS NULL \
+           AND (bj.derivation_build IN (SELECT id FROM derivation_build WHERE status = 2)) IS TRUE \
+           AND bj.evaluation <> ALL (ARRAY( \
+               SELECT ep.evaluation FROM derivation_build db \
+               JOIN entry_point ep ON ep.derivation = db.derivation \
+               WHERE db.id = bj.derivation_build)) \
          GROUP BY 1",
         params = [EvaluationIds(64)],
         tier = Bulk;
