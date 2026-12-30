@@ -7,6 +7,7 @@
 use crate::commands::NoOwnerArguments;
 use crate::commands::api_key_commands::{ApiKeySubcommands, run_api_key_subcommand};
 use crate::commands::completion;
+use crate::commands::delete_with_published_sboms::delete_with_published_sboms;
 use crate::commands::git_host_connection::{
     GitHostConnectionSubcommands, resolve_git_host_connection_available_to_project,
     run_git_host_connection_subcommand,
@@ -95,6 +96,9 @@ pub enum Commands {
         /// Delete without a confirmation prompt
         #[arg(short = 'y', long)]
         yes: bool,
+        /// Also delete the published SBOMs of the project
+        #[arg(long)]
+        delete_published_sboms: bool,
     },
     /// Manage members of the selected project
     User {
@@ -628,19 +632,27 @@ pub async fn handle(cmd: Commands, out: Output) {
             }
         }
 
-        Commands::Delete { yes } => {
+        Commands::Delete {
+            yes,
+            delete_published_sboms,
+        } => {
             let project = selected_project(out);
             if !confirm_change(&format!("Delete project \"{project}\"?"), yes, out) {
                 return;
             }
 
             let client = client_from_config(out);
-            match client.projects().delete(&project).await {
-                Ok(_) => {
-                    out.ok(&serde_json::json!({"deleted": true}));
-                    out.human("Project deleted.");
-                }
-                Err(e) => out.fail(e),
+            let deleted = delete_with_published_sboms(
+                async |count| client.projects().delete(&project, count).await,
+                &format!("Project '{project}'"),
+                delete_published_sboms,
+                yes,
+                out,
+            )
+            .await;
+            if deleted {
+                out.ok(&serde_json::json!({"deleted": true}));
+                out.human("Project deleted.");
             }
         }
 

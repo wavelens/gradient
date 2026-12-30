@@ -407,7 +407,7 @@ async fn call_every_function(client: &Client) -> Vec<(&'static str, Option<Strin
         prioritize(ID),
         closure(ID),
         runtime_closure(ID),
-        sbom(ID),
+        sbom(ID, true),
         download_file(ID, "f"),
     );
     record_call_errors!(calls, "caches", client.caches();
@@ -534,7 +534,7 @@ async fn call_every_function(client: &Client) -> Vec<(&'static str, Option<Strin
         create(body()),
         get("p"),
         update("p", body()),
-        delete("p"),
+        delete("p", Some(1)),
         users("p"),
         list_project_access("p"),
         add_user("p", body()),
@@ -572,6 +572,18 @@ async fn call_every_function(client: &Client) -> Vec<(&'static str, Option<Strin
         revoke_project_invitation("p", body()),
     );
     record_call_errors!(calls, "pull_requests", client.pull_requests(); open("p", "t", body()));
+    record_call_errors!(calls, "sbom", client.sbom();
+        list_task_products("p", "t"),
+        list_older_releases(ID, Some(ID)),
+        create_release("p", "t", &body()),
+        get_release_summary(ID),
+        get_release_sbom(ID),
+        download_draft_sbom(ID, "cyclonedx"),
+        publish_release(ID, &body()),
+        list_published_documents(ID),
+        download_published_sbom(ID, 1, "spdx"),
+        download_published_signature(ID, 1, "spdx"),
+    );
     record_call_errors!(calls, "search", client.search(); find_by_query("a", Some(1)));
     record_call_errors!(calls, "task_event_actions", client.task_event_actions();
         list("p", "t"),
@@ -600,13 +612,14 @@ async fn call_every_function(client: &Client) -> Vec<(&'static str, Option<Strin
         duplicate_task("p", "t", &body()),
         get_webhook_trigger_suggestions_for_repository("p", "r"),
         update("p", "t", body()),
-        delete("p", "t"),
+        delete("p", "t", Some(1)),
         details("p", "t"),
         channel("p", "t"),
         entry_points("p", "t", Some(ID), Some(1), Some(1)),
         evaluate("p", "t", Some("a")),
         evaluations("p", "t"),
         list_task_evaluations_at_commit("p", "t", "a"),
+        list_release_ready_task_evaluations_at_commit("p", "t", "a"),
         triggers("p", "t"),
         create_trigger("p", "t", body()),
         get_trigger("p", "t", ID),

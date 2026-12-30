@@ -141,7 +141,7 @@ async fn moving_task_posts_target_project_name_to_transfer() {
     Mock::given(method("POST"))
         .and(path("/api/v1/tasks/proj/nightly/transfer"))
         .and(body_json(serde_json::json!({"project": "other"})))
-        .respond_with(ResponseTemplate::new(200).set_body_json(ok("moved")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(ok(serde_json::json!({"conflicting_license_ids": [], "reader_conflict_patterns": [], "missing_file_patterns": ["*.jar"]}))))
         .expect(1)
         .mount(&server)
         .await;
@@ -151,11 +151,12 @@ async fn moving_task_posts_target_project_name_to_transfer() {
         .token("t")
         .build()
         .unwrap();
-    client
+    let skipped = client
         .tasks()
         .move_task_to_project("proj", "nightly", "other")
         .await
         .unwrap();
+    assert_eq!(skipped.missing_file_patterns, ["*.jar"]);
 }
 
 #[tokio::test]

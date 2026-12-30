@@ -22,6 +22,8 @@ pub enum ExitKind {
     Unauthorized,
     EvaluationAborted,
     EvaluationTimeout,
+    OpenSbomQuestions,
+    SbomStillReading,
 }
 
 impl ExitKind {
@@ -33,6 +35,8 @@ impl ExitKind {
             Self::Unauthorized => 3,
             Self::EvaluationAborted => 4,
             Self::EvaluationTimeout => 5,
+            Self::OpenSbomQuestions => 6,
+            Self::SbomStillReading => 7,
         }
     }
 

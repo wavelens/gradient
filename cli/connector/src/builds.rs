@@ -125,10 +125,17 @@ impl BuildsApi<'_> {
         http::decode(req.send().await?).await
     }
 
-    pub async fn sbom(&self, id: &str) -> Result<DownloadedBinaryFile, ConnectorError> {
-        let req = self
+    pub async fn sbom(
+        &self,
+        id: &str,
+        build_dependencies: bool,
+    ) -> Result<DownloadedBinaryFile, ConnectorError> {
+        let mut req = self
             .0
             .unauthenticated_request_without_time_limit(Method::GET, &["builds", id, "sbom"])?;
+        if build_dependencies {
+            req = req.query(&[("build_dependencies", true)]);
+        }
         http::decode_downloaded_file(req.send().await?).await
     }
 

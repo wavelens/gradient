@@ -173,6 +173,7 @@ mod tests {
         ConnectorError::Api {
             status: StatusCode::BAD_GATEWAY,
             message: String::new(),
+            machine_readable_parts: Box::default(),
         }
     }
 

@@ -184,12 +184,14 @@ async fn download_build_sbom_returns_bytes_and_content_disposition_filename_or_a
         .await;
 
     let builds = build_api_client_for_wiremock_server(&server);
-    let file = builds.builds().sbom("b1").await.unwrap();
+    let file = builds.builds().sbom("b1", false).await.unwrap();
     assert_eq!(file.suggested_filename.as_deref(), Some("hello.cdx.json"));
     assert_eq!(&file.bytes[..], br#"{"bomFormat":"CycloneDX"}"#);
 
-    match builds.builds().sbom("missing").await {
-        Err(ConnectorError::Api { status, message }) => {
+    match builds.builds().sbom("missing", false).await {
+        Err(ConnectorError::Api {
+            status, message, ..
+        }) => {
             assert_eq!(status.as_u16(), 404);
             assert_eq!(message, "Build not found");
         }

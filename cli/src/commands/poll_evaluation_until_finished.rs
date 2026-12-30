@@ -11,7 +11,8 @@ use connector::{Client, ConnectorError};
 use std::time::Duration;
 use tokio::time::Instant;
 
-const WATCH_POLL: Duration = Duration::from_secs(5);
+pub const WATCH_POLL: Duration = Duration::from_secs(5);
+pub const GRADIENT_WAIT_MAX_SECONDS: &str = "GRADIENT_WAIT_MAX_SECONDS";
 
 pub async fn retry_read<T, Reply>(
     read: impl Fn() -> Reply,

@@ -89,6 +89,9 @@ pub enum Commands {
         /// Replace an existing file at the server-proposed filename
         #[arg(long)]
         replace_existing: bool,
+        /// List the build tools too. They have the scope `excluded`.
+        #[arg(long)]
+        build_dependencies: bool,
     },
     /// Print the live status and progress events of a build until the build finishes. Use `--json` to print one JSON line per event.
     #[command(add = McpToolMayRunCommand)]
@@ -158,10 +161,11 @@ pub async fn handle(cmd: Commands, out: Output) {
             id,
             output_file,
             replace_existing,
+            build_dependencies,
         } => {
             let file = client
                 .builds()
-                .sbom(&id)
+                .sbom(&id, build_dependencies)
                 .await
                 .unwrap_or_else(|e| out.fail(e));
             save_downloaded_file(

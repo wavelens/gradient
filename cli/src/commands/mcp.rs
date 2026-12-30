@@ -5,7 +5,9 @@
  */
 
 use crate::commands::base::{CommandRunCheckResult, parse_cli_arguments_and_decide_run_permission};
-use crate::commands::poll_evaluation_until_finished::poll_evaluation_until_terminal;
+use crate::commands::poll_evaluation_until_finished::{
+    GRADIENT_WAIT_MAX_SECONDS, poll_evaluation_until_terminal,
+};
 use crate::config::{
     ConfigKey, SavedLogin, account_name_from_flag_or_env, saved_login_for_invocation,
     saved_login_or_error,
@@ -30,6 +32,7 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
+use tokio::process::Command;
 use tokio::time::Instant;
 use uuid::Uuid;
 
@@ -49,6 +52,7 @@ The command [\"task\", \"--help\"] can list the subcommands and flags of a comma
 `--project` and `--task` can select targets without changing the current selection.";
 
 const GRADIENT_COMMAND_TIMEOUT_SECONDS: Duration = Duration::from_secs(600);
+const COMMAND_WAIT_TIMEOUT_SECONDS: u64 = 480;
 const CLI_OUTPUT_SIZE_BEFORE_TEMP_FILE_BYTES: usize = 16 * 1024;
 
 const INLINE_LOG_LINES: usize = 10;
@@ -281,6 +285,29 @@ impl GradientMcp {
         Ok(cached.1.clone())
     }
 
+    fn build_command(&self, program: PathBuf, args: &[String]) -> Command {
+        let mut command = Command::new(program);
+        command
+            .arg("--json")
+            .args(args)
+            .env(
+                GRADIENT_WAIT_MAX_SECONDS,
+                COMMAND_WAIT_TIMEOUT_SECONDS.to_string(),
+            )
+            .stdin(std::process::Stdio::null())
+            .kill_on_drop(true);
+        if let Some(account) = &self.account_name {
+            command.env("GRADIENT_ACCOUNT", account);
+        }
+        let project_given = args
+            .iter()
+            .any(|arg| arg == "--project" || arg.starts_with("--project="));
+        if let Some(project) = self.selected_project.as_ref().filter(|_| !project_given) {
+            command.arg(format!("--project={project}"));
+        }
+        command
+    }
+
     fn project(&self, given: Option<String>) -> Result<String, ErrorData> {
         given
             .or_else(|| self.selected_project.clone())
@@ -494,7 +521,7 @@ impl GradientMcp {
     #[tool(
         description = "Run `gradient` CLI commands through `--json` and return the output. The first \
                        argument is the command group (project, task, cache, worker, team, \
-                       builds, evaluation, logs, search, status, info, exec-job). Commands that \
+                       builds, sbom, evaluation, logs, search, status, info, exec-job). Commands that \
                        write local files, reveal secret values, or need a terminal don't run here."
     )]
     async fn run_gradient_command(
@@ -523,33 +550,20 @@ impl GradientMcp {
 
         let exe =
             std::env::current_exe().map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
-        let mut command = tokio::process::Command::new(exe);
-        command
-            .arg("--json")
-            .args(&args)
-            .stdin(std::process::Stdio::null())
-            .kill_on_drop(true);
-        if let Some(account) = &self.account_name {
-            command.env("GRADIENT_ACCOUNT", account);
-        }
-        let project_given = args
-            .iter()
-            .any(|arg| arg == "--project" || arg.starts_with("--project="));
-        if let Some(project) = self.selected_project.as_ref().filter(|_| !project_given) {
-            command.arg(format!("--project={project}"));
-        }
+        let mut command = self.build_command(exe, &args);
 
-        let output =
-            match tokio::time::timeout(GRADIENT_COMMAND_TIMEOUT_SECONDS, command.output()).await {
-                Ok(output) => output.map_err(|e| ErrorData::internal_error(e.to_string(), None))?,
-                Err(_) => {
-                    let command = args.join(" ");
-                    let seconds = GRADIENT_COMMAND_TIMEOUT_SECONDS.as_secs();
-                    return Ok(CallToolResult::error(vec![ContentBlock::text(format!(
-                        "`gradient {command}` did not finish within {seconds} seconds."
-                    ))]));
-                }
-            };
+        let output = match tokio::time::timeout(GRADIENT_COMMAND_TIMEOUT_SECONDS, command.output())
+            .await
+        {
+            Ok(output) => output.map_err(|e| ErrorData::internal_error(e.to_string(), None))?,
+            Err(_) => {
+                let command = args.join(" ");
+                let seconds = GRADIENT_COMMAND_TIMEOUT_SECONDS.as_secs();
+                return Ok(CallToolResult::error(vec![ContentBlock::text(format!(
+                    "`gradient {command}` did not finish within {seconds} seconds. The server can still run the last request. Verify the result before re-running the command."
+                ))]));
+            }
+        };
 
         let streams = if output.status.success() {
             vec![output.stdout]
@@ -717,6 +731,24 @@ mod tests {
     use super::*;
     use crate::commands::base::collect_leaf_subcommands_with_name_chain_and_refusal;
     use std::collections::BTreeSet;
+
+    #[test]
+    fn a_command_ends_its_wait_before_the_mcp_server_stops_it() {
+        let login = SavedLogin {
+            server: Some("http://127.0.0.1:1".to_owned()),
+            ..SavedLogin::default()
+        };
+        let client = client_from_login(&login).expect("a client");
+        let command =
+            GradientMcp::new(client, login, None, true).build_command(PathBuf::from("x"), &[]);
+        let longest_wait: u64 = command
+            .as_std()
+            .get_envs()
+            .find(|(name, _)| *name == GRADIENT_WAIT_MAX_SECONDS)
+            .and_then(|(_, value)| value?.to_str()?.parse().ok())
+            .expect("the command gets the longest wait");
+        assert!(Duration::from_secs(longest_wait + 60) < GRADIENT_COMMAND_TIMEOUT_SECONDS);
+    }
 
     #[test]
     fn test_run_gradient_command_description_lists_top_level_groups_with_runnable_leaf() {

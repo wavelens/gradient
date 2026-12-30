@@ -494,7 +494,7 @@ async fn test_task_trigger_default_and_task_transfer_call_matching_endpoints() {
     Mock::given(method("POST"))
         .and(path("/api/v1/tasks/proj/nightly/transfer"))
         .and(body_json(serde_json::json!({"project": "other"})))
-        .respond_with(ok(serde_json::json!("moved")))
+        .respond_with(ok(serde_json::json!({"conflicting_license_ids": [], "reader_conflict_patterns": [], "missing_file_patterns": ["*.jar"]})))
         .expect(1)
         .mount(&server)
         .await;

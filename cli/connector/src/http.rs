@@ -3,6 +3,7 @@
 
 use crate::api::ErrorResponseBody;
 use crate::auth::CliPollOutcome;
+use crate::error::ApiErrorDetails;
 use crate::{Client, ConnectorError};
 use bytes::Bytes;
 use futures::stream::{Stream, StreamExt};
@@ -60,17 +61,30 @@ fn error_from_body(status: reqwest::StatusCode, body: &[u8]) -> ConnectorError {
     {
         return ConnectorError::WebBrowserSignInRequired;
     }
-    let message = error.map(|error| error.message).or_else(|| {
-        serde_json::from_slice::<Envelope<String>>(body)
-            .ok()
-            .map(|envelope| envelope.message)
-    });
+    let (message, machine_readable_parts) = match error {
+        Some(error) => (
+            Some(error.message),
+            ApiErrorDetails {
+                code: Some(error.code),
+                missing_permissions: error.missing_permissions,
+                existing_release: error.existing_release,
+                published_sboms: error.published_sboms,
+            },
+        ),
+        None => (
+            serde_json::from_slice::<Envelope<String>>(body)
+                .ok()
+                .map(|envelope| envelope.message),
+            ApiErrorDetails::default(),
+        ),
+    };
     if status == reqwest::StatusCode::UNAUTHORIZED {
         return ConnectorError::Unauthorized(message);
     }
     ConnectorError::Api {
         status,
         message: message.unwrap_or_else(|| String::from_utf8_lossy(body).into_owned()),
+        machine_readable_parts: Box::new(machine_readable_parts),
     }
 }
 
@@ -269,16 +283,14 @@ pub(crate) async fn decode_cli_poll(res: Response) -> Result<CliPollOutcome, Con
             "cli_auth_pending" => Ok(CliPollOutcome::Pending),
             "cli_auth_expired" => Ok(CliPollOutcome::Expired),
             "cli_auth_denied" => Ok(CliPollOutcome::Denied),
-            _ => Err(ConnectorError::Api {
-                status,
-                message: env.message,
-            }),
+            _ => Err(error_from_body(status, &bytes)),
         };
     }
 
     Err(ConnectorError::Api {
         status,
         message: String::from_utf8_lossy(&bytes).into_owned(),
+        machine_readable_parts: Box::default(),
     })
 }
 

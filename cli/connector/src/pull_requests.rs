@@ -56,6 +56,7 @@ pub async fn redact_through_agent(
         return Err(ConnectorError::Api {
             status,
             message: String::from_utf8_lossy(&body).into_owned(),
+            machine_readable_parts: Box::default(),
         });
     }
     Ok(body.to_vec())

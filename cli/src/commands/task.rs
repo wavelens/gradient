@@ -5,6 +5,7 @@
  */
 
 use crate::commands::builds::BuildClass;
+use crate::commands::delete_with_published_sboms::delete_with_published_sboms;
 use crate::commands::git_host_connection::resolve_git_host_connection_available_to_project;
 use crate::commands::mcp_command_run_decisions::{
     McpToolCommandPermission::McpToolMayRunCommand, NOT_AVAILABLE_BECAUSE_COMMAND_USES_LOCAL_FILES,
@@ -148,6 +149,9 @@ pub enum Commands {
         /// Delete without a confirmation prompt
         #[arg(short = 'y', long)]
         yes: bool,
+        /// Also delete the published SBOMs of the task
+        #[arg(long)]
+        delete_published_sboms: bool,
     },
     /// Start an evaluation of the selected task
     #[command(add = McpToolMayRunCommand)]
@@ -979,19 +983,27 @@ pub async fn handle(cmd: Commands, out: Output) {
             }
         }
 
-        Commands::Delete { yes } => {
+        Commands::Delete {
+            yes,
+            delete_published_sboms,
+        } => {
             let (project, task) = selected_task(out);
             if !confirm_change(&format!("Delete task '{project}/{task}'?"), yes, out) {
                 return;
             }
 
             let client = client_from_config(out);
-            match client.tasks().delete(&project, &task).await {
-                Ok(_) => {
-                    out.ok(&serde_json::json!({"deleted": true}));
-                    out.human("Task deleted.");
-                }
-                Err(e) => out.fail(e),
+            let deleted = delete_with_published_sboms(
+                async |count| client.tasks().delete(&project, &task, count).await,
+                &format!("Task '{project}/{task}'"),
+                delete_published_sboms,
+                yes,
+                out,
+            )
+            .await;
+            if deleted {
+                out.ok(&serde_json::json!({"deleted": true}));
+                out.human("Task deleted.");
             }
         }
 
@@ -1018,15 +1030,31 @@ pub async fn handle(cmd: Commands, out: Output) {
                 .move_task_to_project(&project, &task, &target)
                 .await
             {
-                Ok(_) => {
+                Ok(skipped) => {
                     let old = format!("{project}/{task}");
                     update_or_create_saved_login_in_config_file(|login| {
                         if login.selected_task.as_deref() == Some(old.as_str()) {
                             login.selected_task = Some(format!("{target}/{task}"));
                         }
                     });
-                    out.ok(&serde_json::json!({"moved": true, "project": target, "task": task}));
+                    out.ok(&serde_json::json!({
+                        "moved": true,
+                        "project": target,
+                        "task": task,
+                        "skipped": skipped,
+                    }));
                     out.human(format!("Moved task to project {target}."));
+                    let names = [
+                        skipped.conflicting_license_ids,
+                        skipped.reader_conflict_patterns,
+                        skipped.missing_file_patterns,
+                        skipped.conflicting_package_names,
+                    ]
+                    .concat();
+                    if !names.is_empty() {
+                        let names = names.join(", ");
+                        out.human(format!("Not copied to project {target}: {names}"));
+                    }
                 }
                 Err(e) => out.fail(e),
             }
