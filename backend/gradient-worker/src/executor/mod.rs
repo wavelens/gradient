@@ -1009,6 +1009,7 @@ impl JobExecutor {
             self.log_limits,
             self.log_fetch_from_store,
             self.host,
+            None,
         )
         .await?;
         for o in &built.outputs {

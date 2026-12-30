@@ -24,7 +24,7 @@ use gradient_util::nar::single_file_nar;
 use gradient_util::store_path::strip_store_prefix;
 use gradient_util::sync::Mutex;
 use gradient_wire::content_addressed_store_path_from_name_address_references::path_for;
-use harmonia_protocol::daemon::DaemonError;
+use harmonia_protocol::daemon::{DaemonError, DaemonResult};
 use harmonia_protocol::types::ClientOptions;
 use harmonia_protocol::valid_path_info::{UnkeyedValidPathInfo, ValidPathInfo};
 use harmonia_store_content_address::{ContentAddress, ContentAddressMethodAlgorithm};
@@ -36,6 +36,7 @@ use harmonia_utils_hash::{Algorithm, Hash};
 use harmonia_utils_signature::SecretKey;
 use sha2::{Digest as _, Sha256};
 use tokio::io::{AsyncBufRead, AsyncRead, ReadBuf};
+use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::sync::{Semaphore, SemaphorePermit};
 use tokio::time::Instant;
 use tracing::{debug, warn};
@@ -183,6 +184,14 @@ impl LocalNixStore {
             .await
             .map_err(|e| anyhow::anyhow!("acquire permit for metadata lookup on daemon: {e}"))?;
         Ok((permit, self.acquire().await?))
+    }
+
+    pub async fn open_unshared_connection(
+        &self,
+    ) -> DaemonResult<DaemonClient<OwnedReadHalf, OwnedWriteHalf>> {
+        DaemonClient::builder()
+            .connect_unix(&self.socket_path)
+            .await
     }
 
     pub async fn acquire(&self) -> Result<PooledConnectionGuard> {
@@ -347,9 +356,7 @@ impl LocalNixStore {
         let clock = DaemonStallClock::start();
         clock
             .run_with_stall_timeout(async {
-                let mut client = DaemonClient::builder()
-                    .connect_unix(&self.socket_path)
-                    .await?;
+                let mut client = self.open_unshared_connection().await?;
                 client.set_options(&options).await?;
                 for realisation in &realisations {
                     clock.record_move();

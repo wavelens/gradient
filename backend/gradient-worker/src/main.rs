@@ -4,7 +4,13 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-#[cfg_attr(not(test), expect(dead_code, reason = "unused until a task setting can switch the compiler cache on"))]
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "unused until a task setting can switch the compiler cache on"
+    )
+)]
 mod compiler_cache;
 mod config;
 mod connection_state;
