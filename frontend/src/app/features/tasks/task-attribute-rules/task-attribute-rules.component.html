@@ -19,68 +19,66 @@
     emptyMessage="Attributes show up here after a build of the pull request and a later build of the target branch. There's a list of attributes that pull requests can skip on the General settings page."
     (retry)="loadAttributes()"
   >
-    <gr-row-list>
-      @for (attribute of attributes(); track attribute.id) {
-        @let open = openPathTableAttributeIds().has(attribute.id);
-        <div class="attribute-card">
-          <div class="attribute-header">
-            <button type="button" class="attribute-toggle" [attr.aria-expanded]="open" (click)="togglePathTable(attribute.id)">
-              <gr-icon name="expand_more" size="sm" class="attribute-chevron" [class.collapsed]="!open" />
-              <span class="mono attribute-name">{{ attribute.attribute }}</span>
-            </button>
-            <button *appWritable="access()" grButton label="New Path Rule" icon="add" severity="secondary" size="small"
-              (click)="openNewRuleDialog(attribute)"></button>
-          </div>
-          <div class="attribute-meta text-secondary">
-            @if (hasSeveralBranches()) {
-              <gr-badge>{{ attribute.branch }}</gr-badge>
-            }
-            @if (attribute.latest_is_failure) {
-              <gr-badge severity="danger">Failing</gr-badge>
-            }
-            @if (attribute.skippable_target_failures) {
-              <gr-badge severity="warning" grTooltip="Builds that failed on the target branch. A pull request with the same changed files could have skipped them.">{{ plural(attribute.skippable_target_failures, 'missed failure') }}</gr-badge>
-            }
-            @if (attribute.retry_passed_count) {
-              <gr-badge severity="warning" grTooltip="A build that failed on the first attempt and succeeded on the second.">{{ plural(attribute.retry_passed_count, 'flaky build') }}</gr-badge>
-            }
-            <span>{{ plural(attribute.paths.length, 'path') }}</span>
-            <span>Last build counted: {{ attribute.gradient_last_counted_at | relativeTime }}</span>
-          </div>
-          @if (open) {
-            <gr-table>
-              <thead>
-                <tr>
-                  <th>Path</th>
-                  <th>Successful Builds <gr-label-help title="Successful builds" explanationText="The number of successful builds since the last failure and the number needed before a pull request can skip that attribute." /></th>
-                  <th class="num">Failures</th>
-                  <th>Rule</th>
-                </tr>
-              </thead>
-              <tbody>
-                @for (path of shownPaths(attribute); track path.path) {
-                  <tr>
-                    <td class="mono path-name">{{ path.path }}</td>
-                    <td>
-                      {{ pathBuildProgressText(path) }}
-                      @if (path.skip_build_now) {
-                        <gr-badge severity="success">Can skip</gr-badge>
-                      }
-                    </td>
-                    <td class="num">{{ path.path_build_break_count }}</td>
-                    <td class="rule-cell">
-                      <gr-select [ariaLabel]="'Rule for ' + path.path" [options]="ruleOptions" [(ngModel)]="path.rule"
-                        [disabled]="saving() || !access().canEdit" (ngModelChange)="savePathRule(attribute, path.path, $event)" />
-                    </td>
-                  </tr>
-                }
-              </tbody>
-            </gr-table>
-            <gr-load-more [shown]="shownPaths(attribute).length" [total]="attribute.paths.length" (more)="showMorePaths(attribute)" />
-          }
+    @for (attribute of attributes(); track attribute.id) {
+      @let open = openPathTableAttributeIds().has(attribute.id);
+      <section>
+        <div class="attribute-header">
+          <button type="button" class="attribute-toggle" [attr.aria-expanded]="open" (click)="togglePathTable(attribute.id)">
+            <gr-icon name="expand_more" size="sm" class="attribute-chevron" [class.collapsed]="!open" />
+            <span class="mono attribute-name">{{ attribute.attribute }}</span>
+          </button>
+          <button *appWritable="access()" grButton label="New Path Rule" icon="add" severity="secondary" size="small"
+            (click)="openNewRuleDialog(attribute)"></button>
         </div>
-      }
-    </gr-row-list>
+        <div class="attribute-meta text-secondary">
+          @if (hasSeveralBranches()) {
+            <gr-badge>{{ attribute.branch }}</gr-badge>
+          }
+          @if (attribute.latest_is_failure) {
+            <gr-badge severity="danger">Failing</gr-badge>
+          }
+          @if (attribute.skippable_target_failures) {
+            <gr-badge severity="warning" grTooltip="Builds that failed on the target branch. A pull request with the same changed files could have skipped them.">{{ plural(attribute.skippable_target_failures, 'missed failure') }}</gr-badge>
+          }
+          @if (attribute.retry_passed_count) {
+            <gr-badge severity="warning" grTooltip="A build that failed on the first attempt and succeeded on the second.">{{ plural(attribute.retry_passed_count, 'flaky build') }}</gr-badge>
+          }
+          <span>{{ plural(attribute.paths.length, 'path') }}</span>
+          <span>Last build counted: {{ attribute.gradient_last_counted_at | relativeTime }}</span>
+        </div>
+        @if (open) {
+          <gr-table>
+            <thead>
+              <tr>
+                <th>Path</th>
+                <th>Successful Builds <gr-label-help title="Successful builds" explanationText="The number of successful builds since the last failure and the number needed before a pull request can skip that attribute." /></th>
+                <th class="num">Failures</th>
+                <th>Rule</th>
+              </tr>
+            </thead>
+            <tbody>
+              @for (path of shownPaths(attribute); track path.path) {
+                <tr>
+                  <td class="mono path-name">{{ path.path }}</td>
+                  <td>
+                    {{ pathBuildProgressText(path) }}
+                    @if (path.skip_build_now) {
+                      <gr-badge severity="success">Can skip</gr-badge>
+                    }
+                  </td>
+                  <td class="num">{{ path.path_build_break_count }}</td>
+                  <td class="rule-cell">
+                    <gr-select [ariaLabel]="'Rule for ' + path.path" [options]="ruleOptions" [(ngModel)]="path.rule"
+                      [disabled]="saving() || !access().canEdit" (ngModelChange)="savePathRule(attribute, path.path, $event)" />
+                  </td>
+                </tr>
+              }
+            </tbody>
+          </gr-table>
+          <gr-load-more [shown]="shownPaths(attribute).length" [total]="attribute.paths.length" (more)="showMorePaths(attribute)" />
+        }
+      </section>
+    }
   </gr-load-state>
 </gr-page-layout>
 
