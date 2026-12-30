@@ -26,12 +26,14 @@ workspace = true
 gradient-eval = { path = "../gradient-eval" }
 gradient-sources = { workspace = true }
 gradient-redact = { workspace = true }
+gradient-sbom = { workspace = true }
 gradient-sops = { workspace = true }
 gradient-derivation = { workspace = true }
 gradient-derive = { workspace = true }
 gradient-util = { workspace = true }
 gradient-types = { workspace = true }
 gradient-vm = { workspace = true, optional = true }
+gradient-wildcard = { workspace = true }
 gradient-secret = { workspace = true }
 gradient-wire = { workspace = true }
 gradient-worker-client = { workspace = true }
@@ -43,6 +45,7 @@ bytes                 = { workspace = true }
 blake3                = { workspace = true }
 bzip2                 = { workspace = true }
 clap                  = { workspace = true }
+flate2                = { workspace = true }
 futures               = { workspace = true }
 git2                  = { workspace = true }
 harmonia-daemon                = { workspace = true }
@@ -57,8 +60,10 @@ harmonia-utils-signature       = { workspace = true }
 hex                   = { workspace = true }
 ipnet                 = { workspace = true }
 md-5                  = { workspace = true }
+memchr                = { workspace = true }
 nix                   = { workspace = true }
 nix-bindings          = { workspace = true, features = ["store"] }
+object                = { workspace = true }
 percent-encoding      = { workspace = true }
 rand                  = { workspace = true }
 reqwest               = { workspace = true }
@@ -70,6 +75,7 @@ sd-notify             = { workspace = true }
 sha1                  = { workspace = true }
 sha2                  = { workspace = true }
 sysinfo               = { workspace = true }
+tar                   = { workspace = true }
 tempfile              = { workspace = true }
 thiserror             = { workspace = true }
 tokio                 = { workspace = true, features = ["macros", "process", "fs", "io-util", "signal"] }
@@ -78,7 +84,9 @@ tokio-util            = { workspace = true, features = ["rt", "io-util"] }
 tracing               = { workspace = true }
 url                   = { workspace = true }
 uuid                  = { workspace = true }
+walkdir               = { workspace = true }
 xz2                   = { workspace = true }
+zip                   = { workspace = true }
 zstd                  = { workspace = true }
 
 [dev-dependencies]

@@ -1509,7 +1509,7 @@ async fn run_build_job_with_timeout(
     let limit = Duration::from_secs(timeout_secs).saturating_add(BUILD_JOB_TRANSFER_TIMEOUT_EXTRA);
     tokio::time::timeout(limit, run).await.unwrap_or_else(|_| {
         Err(BuildError::timeout(anyhow!(
-            "The build with its downloads and uploads took longer than {} seconds.",
+            "The job with its downloads and uploads took longer than {} seconds.",
             limit.as_secs()
         ))
         .into())

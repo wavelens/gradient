@@ -29,6 +29,7 @@ use crate::connection_state::{Connected, Disconnected, Side};
 #[cfg(feature = "exec")]
 use crate::exec::reattach::ResumedJob;
 use crate::executor::eval_cache_cleanup_by_size::trim_eval_cache;
+use crate::executor::worker_unpack_dir::WorkerUnpackDir;
 use crate::executor::{JobExecutor, WorkerEvaluator};
 use crate::nix::store::LocalNixStore;
 use crate::proto::credentials::parse_allowlist_entries_and_build_http_client;
@@ -245,6 +246,14 @@ pub(crate) async fn build_executor(config: &WorkerConfig) -> Result<JobExecutor>
     if let Err(e) = gcroots.purge_all().await {
         tracing::warn!(error = %e, "gcroot purge failed at startup; continuing");
     }
+    let unpack_dir = config.nar_unpack_dir();
+    let unpack_dir =
+        WorkerUnpackDir::clear_and_lock_process_folder(&unpack_dir).with_context(|| {
+            format!(
+                "prepare the folder for unpacked build outputs below {}",
+                unpack_dir.display()
+            )
+        })?;
     let repositories_dir = config.repositories_dir();
     let repository_cache =
         RepositoryCache::create_fresh(repositories_dir.clone()).with_context(|| {
@@ -268,6 +277,7 @@ pub(crate) async fn build_executor(config: &WorkerConfig) -> Result<JobExecutor>
             build_cores: config.build_cores(),
             cpu_core_score: config.cpu_core_score(),
         },
+        unpack_dir,
     );
     Ok(executor)
 }
@@ -422,7 +432,10 @@ pub(crate) fn test_executor_with_store(
     gcroots: &std::path::Path,
     store: LocalNixStore,
 ) -> JobExecutor {
-    let config = WorkerConfig::default();
+    let config = WorkerConfig {
+        base_dir: gcroots.to_owned(),
+        ..WorkerConfig::default()
+    };
     JobExecutor::new(
         store.clone(),
         WorkerEvaluator::new(
@@ -449,6 +462,8 @@ pub(crate) fn test_executor_with_store(
             build_cores: None,
             cpu_core_score: 0,
         },
+        WorkerUnpackDir::clear_and_lock_process_folder(&config.nar_unpack_dir())
+            .expect("unpack folder"),
     )
 }
 

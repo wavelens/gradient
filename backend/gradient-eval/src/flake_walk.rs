@@ -15,8 +15,11 @@ use nix_bindings::flake::{
 };
 use nix_bindings::{Context, EvalState};
 
+use crate::FailedDerivationSummary;
 use crate::exec_app::{self, AppKind};
-use crate::ipc::{AttrError, DiscoveryShard, ExecApp, License};
+use crate::ipc::{
+    AttrError, DependencyDescriptionQuery, DerivationMetaReport, DiscoveryShard, ExecApp, License,
+};
 use crate::license::licenses_of;
 use crate::nix_eval::FlakeLockCheckFn;
 use crate::run_app::{RunProgram, read_plain_app, read_run_app};
@@ -93,6 +96,15 @@ impl<'a> FlakeWalker<'a> {
             .get_attr("sourceInfo")?
             .get_attr("outPath")?
             .as_string()?)
+    }
+
+    #[tracing::instrument(level = "debug", skip_all)]
+    pub fn describe_dependencies(
+        &self,
+        query: &DependencyDescriptionQuery,
+    ) -> Result<(Vec<DerivationMetaReport>, FailedDerivationSummary)> {
+        let flake = self.locked.output_attrs(self.settings, self.state)?;
+        crate::dependency_descriptions::describe_dependencies(self.state, &flake, query)
     }
 
     pub fn input_fetch_urls(&self) -> Result<Vec<String>> {

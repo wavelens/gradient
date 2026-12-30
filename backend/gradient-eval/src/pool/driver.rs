@@ -90,6 +90,10 @@ pub async fn run_eval_driver(
                 .compute_flake_lock(eval_target, updated_inputs, &dependencies)
                 .await
                 .map(|flake_lock| json!({"kind": "lock_nested_ok", "flake_lock": flake_lock})),
+            EvalRequest::DependencyDescriptions { eval_target, query } => worker
+                .dependency_descriptions(eval_target, query, &dependencies)
+                .await
+                .map(|rows| json!({"kind": "dependency_descriptions", "rows": rows})),
             EvalRequest::FetchInput { .. } => {
                 Err(anyhow::anyhow!("the eval driver does not fetch inputs"))
             }

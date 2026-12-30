@@ -31,11 +31,15 @@ use gradient_types::fetch_source_allowlist_and_request_validation::{
     ValidatedFlakeLock, check_flake_input_override_is_remote,
 };
 use gradient_util::error_cause_chain_formatting::redact_and_truncate;
+use gradient_wire::PROTO_VERSIONS;
+use gradient_wire::codec::Proto as _;
 use gradient_wire::messages::{
     DiscoveredDerivation, EvalAttrCost, EvalStatsReport, FlakeJob, FlakeOutputNode, FlakeSource,
+    MAX_PROTO_BATCH_BYTES, chunk_by_encoded_size,
 };
 use gradient_wire::types::{
-    EvalMessageLevel, ExecSpec, License, attr_eval_source, exec_image_attr,
+    DependencyDescriptionQuery, DerivationMetaReport, EvalMessageLevel, ExecSpec, License,
+    attr_eval_source, exec_image_attr,
 };
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
@@ -317,6 +321,78 @@ pub async fn evaluate_derivations(
         sharing.flush().await;
     }
 
+    Ok(())
+}
+
+pub async fn evaluate_dependency_descriptions(
+    evaluator: &WorkerEvaluator,
+    drv_reader: &FsDrvReader,
+    job: &FlakeJob,
+    query: &DependencyDescriptionQuery,
+    local_flake_path: Option<&str>,
+    updater: &mut JobUpdater,
+    abort: &mut super::AbortSignal,
+) -> Result<()> {
+    let thunks = make_thunk_count_since_call(evaluator);
+    let sink = updater.eval_progress_sink();
+    report_thunks_during(
+        &*sink,
+        thunks,
+        evaluate_dependency_descriptions_with(
+            &*evaluator.resolver,
+            drv_reader,
+            job,
+            query,
+            local_flake_path,
+            updater,
+            abort,
+        ),
+    )
+    .await
+}
+
+async fn evaluate_dependency_descriptions_with(
+    resolver: &dyn DerivationResolver,
+    drv_reader: &dyn DrvReader,
+    job: &FlakeJob,
+    query: &DependencyDescriptionQuery,
+    local_flake_path: Option<&str>,
+    updater: &mut dyn JobReporter,
+    abort: &mut super::AbortSignal,
+) -> Result<()> {
+    if abort.is_aborted() {
+        return Err(abort_err());
+    }
+    updater.report_evaluating_flake().await?;
+
+    let eval_target = build_job_eval_target(job, local_flake_path).await?;
+    let imports = Imports::new(&*updater, drv_reader, abort.clone());
+    let dependencies = EvalDependencySource::new(imports);
+    let describe = resolver.dependency_descriptions(&eval_target, query.clone(), &dependencies);
+    let descriptions = unless_aborted(abort, describe).await?;
+    resolver.release_evaluators().await;
+
+    let encoded_size = |description: &DerivationMetaReport| {
+        description
+            .encoded_size(*PROTO_VERSIONS.end())
+            .unwrap_or(usize::MAX)
+    };
+    let trim_package_row = |description: DerivationMetaReport| {
+        let bytes = encoded_size(&description);
+        if bytes <= MAX_PROTO_BATCH_BYTES {
+            return description;
+        }
+        let drv_path = description.drv_path;
+        warn!(%drv_path, bytes, "The package description is too large to send. Only the derivation path can go out.");
+        DerivationMetaReport {
+            drv_path,
+            ..Default::default()
+        }
+    };
+    let sendable = descriptions.into_iter().map(trim_package_row).collect();
+    for batch in chunk_by_encoded_size(sendable, MAX_PROTO_BATCH_BYTES, encoded_size) {
+        updater.report_package_descriptions(batch).await?;
+    }
     Ok(())
 }
 
@@ -1552,6 +1628,7 @@ mod tests {
     };
     use crate::executor::failure::wire_failure;
     use crate::nix::worker_gc_roots::tests::{make_locked_derivation_folder, write_drv_file};
+    use crate::proto::prefetch::multi_nar_tests::start_fake_daemon_and_updater;
     use crate::traits::tests::reader_without_nix_daemon;
     use gradient_eval::pool::PendingDerivationFolder;
     use gradient_test_support::fakes::derivation_resolver::FakeDerivationResolver;
@@ -2449,6 +2526,104 @@ mod tests {
             "error should mention abort: {err:#}"
         );
         assert!(reporter.is_empty(), "reporter should not see any events");
+    }
+
+    fn description(name: &str, license_bytes: usize) -> DerivationMetaReport {
+        DerivationMetaReport {
+            drv_path: format!("{:0>32}-{name}.drv", 0),
+            license_json: Some(format!("\"{}\"", "x".repeat(license_bytes))),
+            ..Default::default()
+        }
+    }
+
+    async fn sent_after_describing(
+        descriptions: Vec<DerivationMetaReport>,
+        batch_count: usize,
+    ) -> Vec<JobUpdateKind> {
+        let mut fixture = start_fake_daemon_and_updater(*PROTO_VERSIONS.end(), vec![]).await;
+        evaluate_dependency_descriptions_with(
+            &FakeDerivationResolver::new().with_dependency_descriptions(descriptions),
+            &FakeDrvReader::new(),
+            &make_flake_job("https://example.com/repo"),
+            &DependencyDescriptionQuery::default(),
+            None,
+            &mut fixture.updater,
+            &mut never_abort(),
+        )
+        .await
+        .unwrap();
+        fixture
+            .server
+            .wait_for_message_condition(|server| server.sent_job_update_kinds().len() > batch_count)
+            .await;
+        fixture.server.sent_job_update_kinds()
+    }
+
+    fn batches_of_descriptions(updates: &[JobUpdateKind]) -> Vec<Vec<DerivationMetaReport>> {
+        updates
+            .iter()
+            .filter_map(|update| match update {
+                JobUpdateKind::SbomEvalReport(batch) => Some(batch.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn five_thousand_rows_arrive_in_messages_below_the_batch_limit() {
+        let descriptions: Vec<_> = (0..5000)
+            .map(|index| description(&format!("package-{index}"), 2000))
+            .collect();
+
+        let updates = sent_after_describing(descriptions.clone(), 3).await;
+
+        assert!(matches!(updates[0], JobUpdateKind::EvaluatingFlake));
+        let batches = batches_of_descriptions(&updates);
+        assert_eq!(batches.len(), 3);
+        for batch in &batches {
+            let bytes: usize = batch
+                .iter()
+                .map(|row| row.encoded_size(*PROTO_VERSIONS.end()).unwrap())
+                .sum();
+            assert!(bytes <= MAX_PROTO_BATCH_BYTES, "{bytes}");
+        }
+        assert_eq!(batches.concat(), descriptions);
+    }
+
+    #[tokio::test]
+    async fn descriptions_larger_than_a_message_keep_only_their_drv_path() {
+        let small = description("small", 10);
+        let large = description("large", MAX_PROTO_BATCH_BYTES);
+
+        let updates = sent_after_describing(vec![large, small.clone()], 1).await;
+
+        let trimmed = DerivationMetaReport {
+            drv_path: description("large", 0).drv_path,
+            ..Default::default()
+        };
+        assert_eq!(batches_of_descriptions(&updates), [vec![trimmed, small]]);
+    }
+
+    #[tokio::test]
+    async fn aborted_descriptions_report_nothing() {
+        let mut reporter = RecordingJobReporter::new();
+        let (tx, mut abort) = crate::executor::AbortSignal::channel();
+        tx.send(true).unwrap();
+
+        let error = evaluate_dependency_descriptions_with(
+            &FakeDerivationResolver::new(),
+            &FakeDrvReader::new(),
+            &make_flake_job("https://example.com/repo"),
+            &DependencyDescriptionQuery::default(),
+            None,
+            &mut reporter,
+            &mut abort,
+        )
+        .await
+        .unwrap_err();
+
+        assert!(error.is::<crate::executor::failure::JobAborted>());
+        assert!(reporter.is_empty());
     }
 
     #[derive(Debug)]

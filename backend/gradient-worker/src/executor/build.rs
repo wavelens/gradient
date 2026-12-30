@@ -646,7 +646,8 @@ impl Step for Build {
                 }
             }
         };
-        job.output_store_paths = Some(outputs.iter().map(|o| o.store_path.clone()).collect());
+        job.output_store_paths = (build.kind != BuildSpecKind::Substitute)
+            .then(|| outputs.iter().map(|o| o.store_path.clone()).collect());
         job.outputs = outputs;
         Ok(())
     }

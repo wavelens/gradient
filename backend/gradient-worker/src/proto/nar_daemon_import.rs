@@ -5,18 +5,23 @@
  */
 
 use std::io::Read as _;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use bytes::{Bytes, BytesMut};
+use futures::TryStreamExt as _;
 use gradient_sources::StoreDaemonError;
 use gradient_wire::messages::CachedPath;
 use gradient_wire::nar_content_address::ContentAddressHasher;
+use harmonia_file_nar::{NarWriteError, parse_nar, restore};
 use harmonia_protocol::valid_path_info::ValidPathInfo;
 use harmonia_store_content_address::{ContentAddress, ContentAddressMethodAlgorithm};
 use harmonia_store_path::StorePath;
 use sha2::{Digest as _, Sha256};
+use tokio::io::{BufReader, DuplexStream};
 use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
 use tokio_util::io::StreamReader;
 use tracing::debug;
 
@@ -65,13 +70,7 @@ impl<'a> NarImporter<'a> {
 
     async fn import(&self, payload: NarPayload) -> Result<()> {
         let compressed_len = payload.byte_len().await;
-        let nar = Arc::new(FetchedNar::new(
-            payload,
-            self.meta
-                .url
-                .as_ref()
-                .map(|url| url.as_full_url_with_access_credential_query().to_owned()),
-        ));
+        let nar = Arc::new(FetchedNar::from_cached_path(payload, self.meta));
         let claimed_nar_hash = self.meta.nar_hash.as_deref().with_context(|| {
             format!(
                 "cache response for {} has no NAR hash, so there's no way to check the NAR before import",
@@ -81,51 +80,20 @@ impl<'a> NarImporter<'a> {
         let nar_size = match self.meta.nar_size {
             Some(size) => size,
             None => {
-                self.verify_archive_and_get_uncompressed_size(&nar, claimed_nar_hash)
+                nar.verify_size_and_hash(self.store_path, self.meta)
                     .await?
+                    .size
             }
         };
         if let Err(failed) = self
             .import_and_verify(&nar, nar_size, claimed_nar_hash)
             .await
         {
-            self.verify_archive_and_get_uncompressed_size(&nar, claimed_nar_hash)
-                .await?;
+            nar.verify_size_and_hash(self.store_path, self.meta).await?;
             return Err(failed);
         }
         debug!(%self.store_path, bytes = compressed_len, "imported NAR into local store");
         Ok(())
-    }
-
-    async fn verify_archive_and_get_uncompressed_size(
-        &self,
-        nar: &Arc<FetchedNar>,
-        claimed_nar_hash: &str,
-    ) -> Result<u64> {
-        let store_path = self.store_path.to_owned();
-        let digesting = Arc::clone(nar);
-        let digest = tokio::task::spawn_blocking(move || {
-            digesting.digest().map_err(|e| {
-                let undecodable = e
-                    .downcast_ref::<std::io::Error>()
-                    .is_some_and(|io| io.raw_os_error().is_none());
-                let failed = format!("decompress {store_path}: {e:#}");
-                if undecodable {
-                    anyhow::Error::new(CorruptCachedNar(store_path)).context(failed)
-                } else {
-                    e.context(failed)
-                }
-            })
-        })
-        .await
-        .context("decompress task panicked")??;
-        verify_nar(
-            self.store_path,
-            &digest,
-            self.meta.nar_size,
-            claimed_nar_hash,
-        )?;
-        Ok(digest.size)
     }
 
     async fn import_and_verify(
@@ -155,6 +123,7 @@ impl<'a> NarImporter<'a> {
 }
 
 const READ_BYTES: usize = 1 << 16;
+const PIPE_BYTES: usize = 1 << 20;
 const DECOMPRESSED_CHUNK_QUEUE_CAPACITY: usize = 16;
 
 pub(crate) struct FetchedNar {
@@ -165,6 +134,56 @@ pub(crate) struct FetchedNar {
 impl FetchedNar {
     pub(crate) fn new(compressed: NarPayload, url: Option<String>) -> Self {
         Self { compressed, url }
+    }
+
+    pub(crate) fn from_cached_path(compressed: NarPayload, meta: &CachedPath) -> Self {
+        let url = meta
+            .url
+            .as_ref()
+            .map(|url| url.as_full_url_with_access_credential_query().to_owned());
+        Self::new(compressed, url)
+    }
+
+    async fn verify_size_and_hash(
+        self: &Arc<Self>,
+        store_path: &str,
+        meta: &CachedPath,
+    ) -> Result<NarDigest> {
+        let claimed_nar_hash = meta.nar_hash.as_deref().with_context(|| {
+            format!(
+                "cache response for {store_path} has no NAR hash, so there's no way to check the NAR before import"
+            )
+        })?;
+        let undecodable_path = store_path.to_owned();
+        let nar = Arc::clone(self);
+        let digest = tokio::task::spawn_blocking(move || {
+            nar.digest().map_err(|e| {
+                let undecodable = e
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|io| io.raw_os_error().is_none());
+                let failed = format!("decompress {undecodable_path}: {e:#}");
+                if undecodable {
+                    anyhow::Error::new(CorruptCachedNar(undecodable_path)).context(failed)
+                } else {
+                    e.context(failed)
+                }
+            })
+        })
+        .await
+        .context("decompress task panicked")??;
+        verify_nar(store_path, &digest, meta.nar_size, claimed_nar_hash)?;
+        Ok(digest)
+    }
+
+    fn decompress_in_background(self: &Arc<Self>) -> (DuplexStream, JoinHandle<Result<()>>) {
+        let (reader, writer) = tokio::io::duplex(PIPE_BYTES);
+        let nar = Arc::clone(self);
+        let decompressing = tokio::task::spawn_blocking(move || {
+            let mut bridge = tokio_util::io::SyncIoBridge::new(writer);
+            std::io::copy(&mut nar.decoder()?, &mut bridge).context("stream verified NAR")?;
+            Ok(())
+        });
+        (reader, decompressing)
     }
 
     fn decoder(&self) -> Result<Box<dyn std::io::Read + Send + '_>> {
@@ -329,12 +348,7 @@ pub(crate) async fn digest_of(nar: Arc<dyn NarReader>) -> Result<NarDigest> {
 }
 
 pub(crate) async fn holds_claimed_nar(compressed: &NarPayload, cp: &CachedPath) -> bool {
-    let nar = FetchedNar::new(
-        compressed.clone(),
-        cp.url
-            .as_ref()
-            .map(|url| url.as_full_url_with_access_credential_query().to_owned()),
-    );
+    let nar = FetchedNar::from_cached_path(compressed.clone(), cp);
     let nar_size = cp.nar_size;
     let claimed = cp
         .nar_hash
@@ -433,6 +447,24 @@ pub async fn import_received_nar(
     NarImporter::new(store, store_path, meta)
         .import(payload)
         .await
+}
+
+pub(crate) async fn extract_nar_to_folder(
+    store_path: &str,
+    payload: NarPayload,
+    meta: &CachedPath,
+    target: PathBuf,
+) -> Result<()> {
+    let nar = Arc::new(FetchedNar::from_cached_path(payload, meta));
+    nar.verify_size_and_hash(store_path, meta).await?;
+    let (reader, decompressing) = nar.decompress_in_background();
+    let events = parse_nar(BufReader::new(reader))
+        .map_err(|e| NarWriteError::create_file_error(PathBuf::from(store_path), e));
+    let extracted = restore(events, target)
+        .await
+        .with_context(|| format!("unpack the NAR of {store_path} into a temporary folder"));
+    let decompressed = decompressing.await.context("decompress task panicked")?;
+    extracted.and(decompressed)
 }
 
 #[cfg(test)]

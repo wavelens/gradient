@@ -5,27 +5,31 @@
  */
 
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 use std::time::Duration;
 
+use crate::nix::store::{LocalNixStore, referenced_store_paths};
+use crate::proto::import_missing_paths::{PrefetchRun, RunInput, download_entry_nar};
+use crate::proto::job::JobUpdater;
+use crate::proto::nar_daemon_import::{extract_nar_to_folder, holds_claimed_nar};
+use crate::proto::progress::{BodyTooLargeError, Progress, ProgressSink, Tally, stage_body};
 use anyhow::{Context, Result};
 use gradient_derivation::parse_drv;
-use gradient_util::store_path::nix_store_path;
-use gradient_wire::CachedPathInfo;
-use gradient_wire::messages::{BuildSpec, CachedPath, QueryMode, Realisation};
-use gradient_wire::types::BuildProgressPhase;
-use tracing::{debug, warn};
-
-use crate::nix::store::{LocalNixStore, referenced_store_paths};
-use crate::proto::import_missing_paths::{PrefetchRun, RunInput};
-use crate::proto::job::JobUpdater;
-use crate::proto::nar_daemon_import::holds_claimed_nar;
-use crate::proto::progress::{BodyTooLargeError, Progress, ProgressSink, Tally, stage_body};
+use gradient_sources::StoreDaemonError;
 use gradient_util::http::HttpClientForUserSuppliedUrls;
 use gradient_util::http_base_url::presigned_url_without_signature_credential_user_info_and_fragment_for_error_and_log_messages_or_placeholder;
 use gradient_util::http_validation::DestinationUrlRejectedError;
+use gradient_util::store_path::{nix_store_path, strip_store_prefix};
+use gradient_wire::CachedPathInfo;
+use gradient_wire::messages::{BuildSpec, CachedPath, QueryMode, Realisation};
+use gradient_wire::types::{BuildProgressPhase, JobPhase};
 use gradient_worker_client::download_reader::DownloadStateSender;
 use gradient_worker_client::http::download_binary_cache_file;
 use gradient_worker_client::nar_recv::{DownloadSink, NarPayload, NarReceiver};
+use gradient_worker_client::throughput::DOWNLOAD;
+use harmonia_store_path::StorePath;
+use tempfile::TempDir;
+use tracing::{debug, warn};
 
 const PRESIGNED_DOWNLOAD_MAX_ATTEMPTS: u32 = 4;
 
@@ -718,6 +722,66 @@ pub async fn pull_cached(
     Ok(())
 }
 
+pub(crate) async fn request_cached_path(
+    store_path: &str,
+    updater: &JobUpdater,
+) -> Result<CachedPath> {
+    StorePath::from_base_path(strip_store_prefix(store_path)).map_err(|cause| {
+        StoreDaemonError::InvalidStorePath {
+            path: store_path.to_owned(),
+            cause,
+        }
+    })?;
+    let asked = vec![store_path.to_owned()];
+    let entries = updater.query_cache(asked.clone(), QueryMode::Pull).await?;
+    entries
+        .into_iter()
+        .find(|entry| entry.path == store_path && entry.cached)
+        .ok_or_else(|| anyhow::Error::new(MissingInputs(asked)))
+}
+
+pub(crate) async fn pull_nar_to_temp(
+    cached_path: CachedPath,
+    nar_unpack_dir: &Path,
+    updater: &JobUpdater,
+    progress: &mut Progress<impl ProgressSink>,
+) -> Result<TempDir> {
+    let store_path = &cached_path.path;
+    let name = strip_store_prefix(store_path);
+    progress.expect(download_size(std::iter::once(&cached_path)), 1);
+    let mut fetch = updater.phase(JobPhase::NarFetch);
+    let transfer = DOWNLOAD.start_transfer();
+    let tally = progress.tally();
+    let nar = progress
+        .during(download_entry_nar(updater, &cached_path, &tally))
+        .await?
+        .ok_or_else(|| anyhow::Error::new(MissingInputs(vec![store_path.clone()])))?;
+    let downloaded_bytes = nar.byte_len().await;
+    transfer.finish(downloaded_bytes);
+    fetch.record(1, downloaded_bytes);
+    drop(fetch);
+    progress.finish().await;
+
+    tokio::fs::create_dir_all(nar_unpack_dir)
+        .await
+        .with_context(|| {
+            format!(
+                "create the folder {} for unpacked build outputs",
+                nar_unpack_dir.display()
+            )
+        })?;
+    let folder = tempfile::tempdir_in(nar_unpack_dir)
+        .with_context(|| format!("create a temporary folder for the files of {store_path}"))?;
+    extract_nar_to_folder(store_path, nar, &cached_path, folder.path().join(name))
+        .await
+        .inspect_err(|e| {
+            if e.downcast_ref::<CorruptCachedNar>().is_some() {
+                updater.nar_recv.shared_downloads().evict(store_path);
+            }
+        })?;
+    Ok(folder)
+}
+
 async fn read_local_drv(drv_path: &str) -> Result<gradient_derivation::Derivation> {
     let full = nix_store_path(drv_path);
     let bytes = tokio::fs::read(&full)
@@ -1154,6 +1218,7 @@ pub(crate) mod multi_nar_tests {
     )]
 
     use super::*;
+    use crate::nix::store::tests::content_addressed;
     use crate::proto::job::tests::make_updater;
     use bytes::Bytes;
     use gradient_test_support::content_address_and_store_path::compute_derivation_store_path_and_text_content_address;
@@ -1162,13 +1227,14 @@ pub(crate) mod multi_nar_tests {
     use gradient_wire::JOB_LIMITS_SINCE;
     use gradient_wire::messages::{ClientMessage, CompressedNar, ServerMessage};
     use gradient_wire::types::InlineDrvFile;
+    use gradient_worker_client::compression::parse_nar_hash_to_bytes;
     use gradient_worker_client::correlation::deliver_cache_reply;
     use gradient_worker_client::nar::sha256_nix32;
     use harmonia_protocol::daemon::{
         DaemonError, DaemonResult, DaemonStore, FutureResultExt as _, HandshakeDaemonStore,
         ResultLog, ResultLogExt as _, TrustLevel,
     };
-    use harmonia_protocol::valid_path_info::{NarHash, ValidPathInfo};
+    use harmonia_protocol::valid_path_info::{NarHash, UnkeyedValidPathInfo, ValidPathInfo};
     use harmonia_store_path::{StoreDir, StorePath, StorePathSet};
     use std::pin::Pin;
     use std::sync::Arc;
@@ -1184,6 +1250,7 @@ pub(crate) mod multi_nar_tests {
     #[derive(Default)]
     pub(crate) struct FakeDaemon {
         valid: Mutex<HashSet<String>>,
+        nar_hashes: Mutex<HashMap<String, String>>,
         ops: Mutex<Vec<&'static str>>,
         pub(crate) invalid_reference_adds: Mutex<Vec<(String, String)>>,
         served_import_count: AtomicUsize,
@@ -1229,6 +1296,26 @@ pub(crate) mod multi_nar_tests {
         ) -> impl ResultLog<Output = DaemonResult<bool>> + Send + 'a {
             self.0.record("is_valid_path");
             std::future::ready(Ok(self.0.valid.lock().contains(&path.to_string()))).empty_logs()
+        }
+
+        fn query_path_info<'a>(
+            &'a mut self,
+            path: &'a StorePath,
+        ) -> impl ResultLog<Output = DaemonResult<Option<UnkeyedValidPathInfo>>> + Send + 'a
+        {
+            self.0.record("query_path_info");
+            let info = self
+                .0
+                .nar_hashes
+                .lock()
+                .get(&path.to_string())
+                .map(|nar_hash| {
+                    let nar_sha256 = parse_nar_hash_to_bytes(nar_hash).expect("a NAR hash");
+                    content_addressed(path.name().as_ref(), &nar_sha256, 1)
+                        .expect("content addressed path info")
+                        .info
+                });
+            std::future::ready(Ok(info)).empty_logs()
         }
 
         fn add_indirect_root<'a>(
@@ -1354,6 +1441,22 @@ pub(crate) mod multi_nar_tests {
                 .iter()
                 .filter_map(|msg| match msg {
                     ClientMessage::JobUpdate { update, .. } => Some(update.clone()),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        pub(crate) fn sent_download_progress(&self) -> Vec<(u64, u32)> {
+            self.received
+                .lock()
+                .iter()
+                .filter_map(|msg| match msg {
+                    ClientMessage::BuildProgress {
+                        phase: BuildProgressPhase::Download,
+                        bytes_done,
+                        paths_done,
+                        ..
+                    } => Some((*bytes_done, *paths_done)),
                     _ => None,
                 })
                 .collect()
@@ -1508,14 +1611,35 @@ pub(crate) mod multi_nar_tests {
         path: &str,
         contents: &[u8],
     ) -> (CachedPath, Vec<u8>) {
-        let nar = gradient_util::nar::single_file_nar(contents, false);
-        let compressed = zstd::encode_all(nar.as_slice(), 0).unwrap();
+        compress_nar_with_cache_metadata(
+            path,
+            &gradient_util::nar::single_file_nar(contents, false),
+        )
+    }
+
+    pub(crate) async fn make_dir_nar_with_cache_metadata(
+        path: &str,
+        folder: &std::path::Path,
+    ) -> (CachedPath, Vec<u8>) {
+        let chunks: Vec<Bytes> = futures::TryStreamExt::try_collect(
+            harmonia_file_nar::NarByteStream::new(folder.into()),
+        )
+        .await
+        .unwrap();
+        compress_nar_with_cache_metadata(path, &chunks.concat())
+    }
+
+    pub(crate) fn compress_nar_with_cache_metadata(
+        path: &str,
+        nar: &[u8],
+    ) -> (CachedPath, Vec<u8>) {
+        let compressed = zstd::encode_all(nar, 0).unwrap();
         let cp = CachedPath {
             path: path.to_owned(),
             cached: true,
             file_size: Some(compressed.len() as u64),
             nar_size: Some(nar.len() as u64),
-            nar_hash: Some(sha256_nix32(&nar)),
+            nar_hash: Some(sha256_nix32(nar)),
             file_hash: Some(sha256_nix32(&compressed)),
             references: Some(Vec::new()),
             ..CachedPath::default()
@@ -1554,6 +1678,14 @@ pub(crate) mod multi_nar_tests {
                 .valid
                 .lock()
                 .insert(gradient_util::store_path::strip_store_prefix(path).to_owned());
+        }
+
+        pub(crate) fn mark_store_path_valid_with_nar_hash(&self, path: &str, nar_hash: &str) {
+            self.mark_store_path_valid(path);
+            self.daemon
+                .nar_hashes
+                .lock()
+                .insert(strip_store_prefix(path).to_owned(), nar_hash.to_owned());
         }
 
         pub(crate) fn fake_daemon_holds_store_path_as_valid(&self, path: &str) -> bool {
@@ -1623,6 +1755,87 @@ pub(crate) mod multi_nar_tests {
 
     pub(crate) fn store_path(hash_char: char, name: &str) -> String {
         format!("/nix/store/{}-{name}", hash_char.to_string().repeat(32))
+    }
+
+    #[tokio::test]
+    async fn pull_nar_to_temp_unpacks_a_folder_without_an_import() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let tree = tempfile::tempdir().unwrap();
+        let program = tree.path().join("bin/app");
+        std::fs::create_dir(tree.path().join("bin")).unwrap();
+        std::fs::write(&program, "app").unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::os::unix::fs::symlink("bin/app", tree.path().join("link")).unwrap();
+        let (mut cached, nar) = make_dir_nar_with_cache_metadata(B_OUT, tree.path()).await;
+        cached.references = Some(vec!["unknown-reference".to_owned()]);
+        let fixture = start_fake_daemon_and_updater(JOB_LIMITS_SINCE, vec![(cached, nar)]).await;
+
+        let base = tempfile::tempdir().unwrap();
+        let unpack_dir = base.path().join("unpacked");
+
+        let cached_path = request_cached_path(B_OUT, &fixture.updater).await.unwrap();
+        let folder = pull_nar_to_temp(
+            cached_path,
+            &unpack_dir,
+            &fixture.updater,
+            &mut Progress::silent(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(folder.path().parent(), Some(unpack_dir.as_path()));
+
+        let unpacked = folder.path().join(strip_store_prefix(B_OUT));
+        let app = std::fs::metadata(unpacked.join("bin/app")).unwrap();
+        assert_eq!(std::fs::read(unpacked.join("bin/app")).unwrap(), b"app");
+        assert_ne!(app.permissions().mode() & 0o111, 0);
+        assert_eq!(
+            std::fs::read_link(unpacked.join("link")).unwrap(),
+            std::path::Path::new("bin/app")
+        );
+        assert_eq!(fixture.server.cache_query_paths(), [B_OUT]);
+        assert!(fixture.daemon.ops.lock().is_empty());
+        let path = folder.path().to_owned();
+        folder.close().unwrap();
+        assert!(!path.exists());
+    }
+
+    #[tokio::test]
+    async fn pull_nar_to_temp_a_nar_with_a_wrong_hash_is_refused() {
+        let (mut cached, nar) = make_nar_with_cache_metadata(B_OUT, SMALL);
+        cached.nar_hash = Some(sha256_nix32(b"another archive"));
+        let fixture = start_fake_daemon_and_updater(JOB_LIMITS_SINCE, vec![(cached, nar)]).await;
+
+        let unpack_dir = tempfile::tempdir().unwrap();
+
+        let cached_path = request_cached_path(B_OUT, &fixture.updater).await.unwrap();
+        let error = pull_nar_to_temp(
+            cached_path,
+            unpack_dir.path(),
+            &fixture.updater,
+            &mut Progress::silent(),
+        )
+        .await
+        .unwrap_err();
+
+        assert!(
+            error.downcast_ref::<CorruptCachedNar>().is_some(),
+            "{error:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn request_cached_path_refuses_a_path_outside_the_store() {
+        let fixture = start_fake_daemon_and_updater(JOB_LIMITS_SINCE, vec![]).await;
+
+        let error = request_cached_path("/nix/store/../etc", &fixture.updater)
+            .await
+            .unwrap_err();
+
+        assert!(
+            error.downcast_ref::<StoreDaemonError>().is_some(),
+            "{error:#}"
+        );
+        assert!(fixture.server.cache_query_paths().is_empty());
     }
 
     pub(crate) fn drv_file(

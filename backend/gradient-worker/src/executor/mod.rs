@@ -24,8 +24,10 @@ pub(crate) mod hash;
 pub(crate) mod input_fetch;
 mod locked_input_downloader;
 pub mod log_limit;
+mod output_names;
 mod prefetch;
 mod progress_report;
+mod read_outputs;
 mod source;
 mod ssh_client_config;
 mod substitute;
@@ -34,6 +36,7 @@ mod substitute_job_tests;
 pub mod timeline;
 pub mod upload;
 pub mod watchdog;
+pub(crate) mod worker_unpack_dir;
 
 use std::sync::Arc;
 
@@ -62,6 +65,7 @@ use crate::exec::host::ExecHost;
 #[cfg(feature = "exec")]
 use crate::exec::reattach::ResumedJob;
 use crate::executor::timeline::{PendingUpload, PhaseGuard, PhaseSpan};
+use crate::executor::worker_unpack_dir::WorkerUnpackDir;
 use crate::nix::evaluation_store_socket::LimitedEvaluationDaemon;
 use crate::nix::gcroots::{GcRootHandle, GcRootKeeper};
 use crate::nix::store::LocalNixStore;
@@ -467,6 +471,7 @@ pub struct JobExecutor {
     pub(crate) log_limits: crate::executor::log_limit::LogRateLimits,
     pub(crate) log_fetch_from_store: bool,
     pub(crate) host: BuildHost,
+    pub(crate) unpack_dir: Arc<WorkerUnpackDir>,
     #[cfg(feature = "exec")]
     pub(crate) exec: Option<Arc<ExecHost>>,
     locally_built_unuploaded_derivations: UnreportedBuildMetricsByDerivationPath,
@@ -486,6 +491,7 @@ impl JobExecutor {
         log_limits: crate::executor::log_limit::LogRateLimits,
         log_fetch_from_store: bool,
         host: BuildHost,
+        unpack_dir: WorkerUnpackDir,
     ) -> Self {
         Self {
             store: Arc::new(store),
@@ -496,6 +502,7 @@ impl JobExecutor {
             log_limits,
             log_fetch_from_store,
             host,
+            unpack_dir: Arc::new(unpack_dir),
             #[cfg(feature = "exec")]
             exec: None,
             locally_built_unuploaded_derivations: UnreportedBuildMetricsByDerivationPath::default(),
@@ -762,12 +769,8 @@ impl JobExecutor {
                     updater.report_evaluating_flake().await?
                 }
                 FlakeStep::EvaluateDerivations => {
-                    if local_flake_path.is_none()
-                        && let Some(src) = eval::required_local_source(&job.source)
-                    {
-                        crate::proto::prefetch::ensure_path(&self.store, src, updater).await?;
-                    }
-
+                    self.ensure_source_in_store(job, local_flake_path, updater)
+                        .await?;
                     let _g = updater.phase(JobPhase::EvalDerivations);
                     let drv_reader = self.create_derivation_reader();
                     eval::evaluate_derivations(
@@ -785,9 +788,44 @@ impl JobExecutor {
                     .await
                     .inspect_err(|error| drv_reader.exclude_folders_if_retryable(error))?;
                 }
+                FlakeStep::EvaluateDependencyDescriptions(query) => {
+                    self.ensure_source_in_store(job, local_flake_path, updater)
+                        .await?;
+                    let _g = updater.phase(JobPhase::EvalFlake);
+                    let drv_reader = self.create_derivation_reader();
+                    eval::evaluate_dependency_descriptions(
+                        &self
+                            .evaluator
+                            .evaluator_for_single_evaluation_job_with_own_statistics(Arc::clone(
+                                &drv_reader,
+                            )),
+                        &drv_reader,
+                        job,
+                        query,
+                        local_flake_path,
+                        updater,
+                        &mut abort.clone(),
+                    )
+                    .await
+                    .inspect_err(|error| drv_reader.exclude_folders_if_retryable(error))?;
+                }
             }
         }
         Ok(())
+    }
+
+    async fn ensure_source_in_store(
+        &self,
+        job: &FlakeJob,
+        local_flake_path: Option<&str>,
+        updater: &mut JobUpdater,
+    ) -> Result<()> {
+        match eval::required_local_source(&job.source) {
+            Some(source) if local_flake_path.is_none() => {
+                crate::proto::prefetch::ensure_path(&self.store, source, updater).await
+            }
+            _ => Ok(()),
+        }
     }
 
     async fn fetch_flake(
@@ -1155,6 +1193,60 @@ mod tests {
 
         assert!(realised.is_empty());
         assert_eq!(missing, wanted);
+    }
+
+    fn cached_source_job() -> FlakeJob {
+        FlakeJob {
+            steps: vec![FlakeStep::EvaluateDependencyDescriptions(Default::default())],
+            source: gradient_wire::messages::FlakeSource::Cached {
+                store_path: B_OUT.to_owned(),
+                commit: None,
+            },
+            wildcards: Vec::new(),
+            timeout_secs: None,
+            input_overrides: Vec::new(),
+            input_update: None,
+            flake_dir: None,
+            run_overrides: None,
+            nix_evaluation_fetch_url_access: Default::default(),
+            nix_channels: None,
+            hide_other_evaluations: false,
+            project_id: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_cached_source_is_downloaded_before_its_packages_are_described() {
+        let mut fixture =
+            start_fake_daemon_and_updater(*gradient_wire::PROTO_VERSIONS.end(), vec![]).await;
+        let gcroots = tempfile::tempdir().unwrap();
+        let error = crate::worker::test_executor_with_store(gcroots.path(), fixture.store.clone())
+            .evaluate_steps(
+                &cached_source_job(),
+                None,
+                &mut fixture.updater,
+                &AbortSignal::never(),
+            )
+            .await
+            .unwrap_err();
+
+        assert!(format!("{error:#}").contains(B_OUT), "{error:#}");
+        assert_eq!(fixture.server.cache_query_paths(), [B_OUT]);
+    }
+
+    #[tokio::test]
+    async fn a_downloaded_cached_source_is_in_the_store() {
+        let source = make_nar_with_cache_metadata(B_OUT, SMALL);
+        let mut fixture =
+            start_fake_daemon_and_updater(*gradient_wire::PROTO_VERSIONS.end(), vec![source]).await;
+        let gcroots = tempfile::tempdir().unwrap();
+
+        crate::worker::test_executor_with_store(gcroots.path(), fixture.store.clone())
+            .ensure_source_in_store(&cached_source_job(), None, &mut fixture.updater)
+            .await
+            .unwrap();
+
+        assert!(fixture.store.has_path(B_OUT).await.unwrap());
     }
 
     #[test]

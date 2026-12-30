@@ -42,6 +42,7 @@ use tracing::{debug, warn};
 
 use gradient_wire::traits::{NarStream, WorkerStore};
 use gradient_wire::types::Realisation as WireRealisation;
+use gradient_worker_client::compression::parse_nar_hash_to_bytes;
 use gradient_worker_client::nar::{PathMeta, PathMetaSource};
 
 /// Nix daemons reject unsigned realisations, even from trusted users. Daemons read the trusted keys once per connection, so the worker must declare this key on a new connection before the first registration.
@@ -276,6 +277,16 @@ impl LocalNixStore {
     }
 
     async fn nar_size(&self, store_path: &str) -> Result<u64> {
+        let record = self.query_path_record(store_path).await?;
+        Ok(record.nar_size)
+    }
+
+    pub async fn has_nar_hash(&self, store_path: &str, nar_hash: &str) -> Result<bool> {
+        let record = self.query_path_record(store_path).await?;
+        Ok(record.nar_hash.digest_bytes() == parse_nar_hash_to_bytes(nar_hash)?)
+    }
+
+    async fn query_path_record(&self, store_path: &str) -> Result<UnkeyedValidPathInfo> {
         let base = strip_store_prefix(store_path);
         let sp = StorePath::from_base_path(base).map_err(|cause| {
             StoreDaemonError::InvalidStorePath {
@@ -285,7 +296,7 @@ impl LocalNixStore {
         })?;
 
         let (_permit, mut guard) = self.acquire_lookup_permit_and_connection().await?;
-        let info = DaemonStallClock::start()
+        DaemonStallClock::start()
             .run_with_stall_timeout(
                 guard.execute(|client| async move { client.query_path_info(&sp).await }),
             )
@@ -294,9 +305,7 @@ impl LocalNixStore {
             .map_err(|e| anyhow::anyhow!("query_path_info failed for {store_path}: {e}"))?
             .ok_or_else(|| {
                 anyhow::anyhow!("query_path_info: path not in local store: {store_path}")
-            })?;
-
-        Ok(info.nar_size)
+            })
     }
 
     pub async fn import_nar(

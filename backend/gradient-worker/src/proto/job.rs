@@ -42,9 +42,9 @@ use crate::proto::progress::{
 };
 use gradient_wire::traits::{EvalProgressSink, InputProgressSink, JobReporter};
 use gradient_wire::types::{
-    BuildProgressPhase, BuildStage, EvalShardOutcome, EvalShardSpec, FinishedShard, GrantTarget,
-    ImportOutcome, InputOutcome, NixChannelInputPinned, Realisation, SegmentFetch, SegmentSource,
-    UploadMetadata, UploadObject, UrlWithSecretQuery,
+    BuildProgressPhase, BuildStage, DerivationMetaReport, EvalShardOutcome, EvalShardSpec,
+    FinishedShard, GrantTarget, ImportOutcome, InputOutcome, NixChannelInputPinned, Realisation,
+    SegmentFetch, SegmentSource, UploadMetadata, UploadObject, UrlWithSecretQuery,
 };
 #[cfg(feature = "exec")]
 use gradient_wire::types::{EXEC_METRICS_SINCE, ExecMetrics};
@@ -990,6 +990,14 @@ impl JobReporter for JobUpdater {
             errors,
         })
         .await
+    }
+
+    async fn report_package_descriptions(
+        &self,
+        descriptions: Vec<DerivationMetaReport>,
+    ) -> Result<()> {
+        self.send_update(JobUpdateKind::SbomEvalReport(descriptions))
+            .await
     }
 
     fn should_push_drv_files(&self) -> bool {

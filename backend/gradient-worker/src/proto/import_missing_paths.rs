@@ -726,18 +726,27 @@ async fn download_archive(
     transport: DownloadTransport,
     tally: &Tally,
 ) -> Result<std::result::Result<DownloadedArchive, CachedPath>> {
-    let body = match transport {
+    Ok(
+        match download_entry_nar(updater, &download.entry, tally).await? {
+            Some(body) => Ok(download.build_downloaded_archive(body, transport).await),
+            None => Err(download.entry),
+        },
+    )
+}
+
+pub(super) async fn download_entry_nar(
+    updater: &JobUpdater,
+    entry: &CachedPath,
+    tally: &Tally,
+) -> Result<Option<NarPayload>> {
+    match entry_download_transport(entry) {
         DownloadTransport::PresignedUrl => {
-            download_shared_archive(Staging::from(updater), &download.entry, tally)
+            download_shared_archive(Staging::from(updater), entry, tally)
                 .await
-                .context("download the presigned NAR")?
+                .context("download the presigned NAR")
         }
-        _ => updater.shared_nar(&download.entry.path, tally).await?,
-    };
-    Ok(match body {
-        Some(body) => Ok(download.build_downloaded_archive(body, transport).await),
-        None => Err(download.entry),
-    })
+        _ => updater.shared_nar(&entry.path, tally).await,
+    }
 }
 
 async fn request_archives_to_files(
