@@ -31,11 +31,8 @@ const INSERTED_ROWS: [(&str, &str); 4] = [
 async fn tables_with_file_shortened_by_vacuum(db: &TestDatabase) -> Vec<&'static str> {
     let mut shortened = Vec::new();
     for (table, row) in INSERTED_ROWS {
-        db.execute(&format!(
-            "SET LOCAL session_replication_role = replica; \
-             INSERT INTO {table} {row}; DELETE FROM {table}"
-        ))
-        .await;
+        db.execute(&format!("INSERT INTO {table} {row}; DELETE FROM {table}"))
+            .await;
         db.execute(&format!("VACUUM {table}")).await;
         if db
             .texts(&format!("SELECT pg_relation_size('{table}')::text"))
@@ -51,6 +48,18 @@ async fn tables_with_file_shortened_by_vacuum(db: &TestDatabase) -> Vec<&'static
 #[tokio::test]
 async fn vacuum_keeps_the_file_size_of_emptied_tables_until_the_migration_is_rolled_back() {
     let db = TestDatabase::create().await;
+    for (table, _) in INSERTED_ROWS {
+        let foreign_keys = format!(
+            "SELECT quote_ident(conname) FROM pg_constraint \
+             WHERE conrelid = '{table}'::regclass AND contype = 'f'"
+        );
+        for foreign_key in db.texts(&foreign_keys).await {
+            db.execute(&format!(
+                "ALTER TABLE {table} DROP CONSTRAINT {foreign_key}"
+            ))
+            .await;
+        }
+    }
 
     assert_eq!(
         tables_with_file_shortened_by_vacuum(&db).await,
