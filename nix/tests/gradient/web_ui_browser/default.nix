@@ -5,6 +5,7 @@
  */
 
 { pkgs, ... }: let
+  builtInPatternsMarker = import ../../harness/built-in-patterns-marker.nix;
   frontendPlaywrightTestsSource = pkgs.lib.cleanSourceWith {
     filter = name: type: !(type == "directory" && builtins.elem (baseNameOf name) [ "test-results" "signed-in-browser-storage-states" "playwright-report" ]);
     src = pkgs.lib.cleanSource ../../../../frontend/playwright-tests;
@@ -34,6 +35,8 @@ in {
     };
 
     testScript = ''
+      BUILT_IN_PATTERNS_MARKER = "${builtInPatternsMarker}"
+      SQL_FILE_STORE_PATH = "${./build-without-license.sql}"
       PLAYWRIGHT_SPEC_DIRECTORY_STORE_PATH = "${frontendPlaywrightTestsSource}"
       PLAYWRIGHT_TEST_NODE_MODULES_STORE_PATH = "${pkgs.playwright-test}/lib/node_modules"
       PLAYWRIGHT_CHROMIUM_BROWSERS_STORE_PATH = "${pkgs.playwright-driver.browsers}"

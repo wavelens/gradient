@@ -118,6 +118,25 @@ let
 
   jwtFileOption = jwtFile: (evaluateGradientSystemConfig { secrets = { inherit jwtFile; }; }).services.gradient.secrets.jwtFile;
 
+  projectWithLockFileReaderSettings = settings: {
+    projects.acme = {
+      created_by = "admin";
+      private_key_file = "/run/keys/ssh";
+      sbom = {
+        lock_file_parsers = [ { name = "deps"; file_pattern = "deps.txt"; inherit settings; } ];
+        custom_licenses = [ { license_ref = "LicenseRef-acme"; name = "Acme"; text_file = ./check.nix; } ];
+      };
+    };
+  };
+
+  stateWithManufacturer = manufacturer: {
+    projects.acme = {
+      created_by = "admin";
+      private_key_file = "/run/keys/ssh";
+      sbom = { inherit manufacturer; };
+    };
+  };
+
   giteaConnection = {
     git_host_type = "gitea";
     owner = "project/acme";
@@ -142,6 +161,31 @@ assert !throws (evaluateGradientStateModuleWithState {
   projects.acme = { created_by = "admin"; private_key_file = "/run/keys/ssh"; secret_files.token = "/run/keys/token"; };
   inherit (cacheWithUpstreams [ (external // { bearer_token_file = "/run/keys/token"; }) ]) caches;
 }).services.gradient.state;
+assert !throws (evaluateGradientStateModuleWithState (projectWithLockFileReaderSettings {
+  separator.text = ",";
+  columns = [ { name_and_version.separator = "@"; } "license" ];
+})).services.gradient.state.projects;
+assert throws (evaluateGradientStateModuleWithState (projectWithLockFileReaderSettings {
+  separator = "comma";
+  columns = [ "name" ];
+})).services.gradient.state.projects;
+assert !throws (evaluateGradientStateModuleWithState (stateWithManufacturer {
+  name = "Acme GmbH";
+  contact = "sbom@acme.example";
+})).services.gradient.state.projects;
+assert lib.all (manufacturer: throws (evaluateGradientStateModuleWithState (stateWithManufacturer manufacturer)).services.gradient.state.projects) [
+  { signing_cache = "main"; }
+  { name = "Acme GmbH"; signing_cache = "main"; }
+  { contact = "sbom@acme.example"; signing_cache = "main"; }
+];
+assert throws (evaluateGradientStateModuleWithState {
+  tasks.app = {
+    project = "acme";
+    created_by = "admin";
+    repository = "https://example.com/app";
+    products = [ { name = "App"; packages = [ ]; } ];
+  };
+}).services.gradient.state.tasks;
 assert lib.hasInfix "/nix/store/" (lib.findFirst (lib.hasPrefix "gradient_database_url:") ""
   defaultSystemConfig.systemd.services.gradient-server.serviceConfig.LoadCredential);
 assert failedAssertionMessages (taskWithAction "send_web_request" { url = "https://example.org"; token_file = "/run/secrets/token"; }) == [ ];

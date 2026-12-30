@@ -35,6 +35,8 @@
 , zstd
 }:
 let
+  version = "2.1.1";
+
   testStore = import ../scripts/store.nix { inherit pkgs; };
 
   workerOnlyCargoArgs = "--locked -p gradient-worker --no-default-features";
@@ -59,6 +61,11 @@ let
       (lib.fileset.fileFilter (file: file.hasExt "json") ../../backend/gradient-db/tests)
       (lib.fileset.fileFilter (file: file.hasExt "json") ../../backend/gradient-daemon/tests)
       ../../backend/gradient-daemon/proto
+      ../../backend/gradient-default-lock-file-readers/fixtures
+      ../../backend/gradient-sbom/fixtures
+      ../../backend/gradient-sbom-wasm/fixtures
+      ../../backend/gradient-worker/fixtures
+      ../../backend/gradient-sbom/src/scancode-licenses.json
       ../../backend/gradient-types/options.json
       ../../backend/gradient-util/private_networks.json
       ../../backend/gradient-worker/options.json
@@ -126,6 +133,59 @@ let
     inherit dummyrs;
   });
 
+  buildLockfileReaderWasm = { pname, src, cargoArgs, profile }: craneLib.mkCargoDerivation {
+    inherit pname version src cargoVendorDir;
+    strictDeps = true;
+    cargoArtifacts = null;
+    doInstallCargoArtifacts = false;
+    nativeBuildInputs = [
+      craneLib.removeReferencesToVendoredSourcesHook
+      llvmPackages.lld
+    ];
+    env.CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_LINKER = "wasm-ld";
+    buildPhaseCargoCommand = ''
+      cargo build --offline --lib --target wasm32-unknown-unknown --profile ${profile} ${cargoArgs}
+    '';
+    installPhaseCommand = "install -m 644 -D target/wasm32-unknown-unknown/${profile}/*.wasm $out/reader.wasm";
+  };
+
+  readersWorkspaceSources = craneLib.mkDummySrc {
+    src = depsSrc;
+    inherit dummyrs;
+    extraDummyScript = ''
+      rm -r $out/{gradient-lockfile-reader,gradient-default-lock-file-readers}/src
+      cp -r ${../../backend/gradient-lockfile-reader/src} $out/gradient-lockfile-reader/src
+      cp -r ${../../backend/gradient-default-lock-file-readers/src} \
+        $out/gradient-default-lock-file-readers/src
+    '';
+  };
+
+  lockFileReadersWasm = buildLockfileReaderWasm {
+    pname = "gradient-default-lock-file-readers";
+    src = readersWorkspaceSources;
+    cargoArgs = "--locked -p gradient-default-lock-file-readers";
+    profile = "wasm-small";
+  };
+
+  templateLockFileReaderWasm = buildLockfileReaderWasm {
+    pname = "gradient-lock-file-reader-template";
+    src = pkgs.runCommand "lock-file-reader-template-source" { } ''
+      cp -r --no-preserve=mode ${../../docs/examples/lock-file-reader} $out
+      cp ${../../backend/Cargo.lock} $out/Cargo.lock
+      substituteInPlace $out/Cargo.toml --replace-fail \
+        'git = "https://github.com/wavelens/gradient"' \
+        'path = "${readersWorkspaceSources}/gradient-lockfile-reader"'
+    '';
+    cargoArgs = "";
+    profile = "release";
+  };
+
+  commonArgsWithWasmPath = commonArgs // {
+    env = commonArgs.env // {
+      GRADIENT_WASM_PATH = "${lockFileReadersWasm}/reader.wasm";
+    };
+  };
+
   moldCraneLib = craneLib.overrideScope (_: _: {
     stdenvSelector = p:
       if p.stdenv.hostPlatform.isLinux then
@@ -146,10 +206,9 @@ let
     buildPhaseCargoCommand = "cargoWithProfile build $cargoExtraArgs";
   });
 in
-craneLib.buildPackage (commonArgs // rec {
-  inherit cargoArtifacts;
+craneLib.buildPackage ((if workerOnly then commonArgs else commonArgsWithWasmPath) // {
+  inherit cargoArtifacts version;
   pname = "gradient";
-  version = "2.1.1";
   separateDebugInfo = true;
 
   # `separateDebugInfo` is exporting `NIX_RUSTFLAGS=-g -C strip=none` for the whole derivation.
@@ -161,7 +220,7 @@ craneLib.buildPackage (commonArgs // rec {
     if workerOnly then
       workerOnlyCargoArgs
     else
-      "--locked --features sql-gate,api-spec,gradient-daemon/mock";
+      "--locked --workspace --exclude gradient-default-lock-file-readers --features sql-gate,api-spec,gradient-daemon/mock";
 
   postInstall = lib.optionalString (!workerOnly) ''
     mkdir -p $gate/bin $daemon/bin $guest/bin
@@ -175,7 +234,9 @@ craneLib.buildPackage (commonArgs // rec {
   '';
 
   passthru = {
-    clippy = craneLib.cargoClippy (commonArgs // {
+    inherit lockFileReadersWasm templateLockFileReaderWasm;
+
+    clippy = craneLib.cargoClippy (commonArgsWithWasmPath // {
       inherit cargoArtifacts;
       cargoClippyExtraArgs =
         lib.optionalString (!workerOnly) "--workspace " + "--all-targets -- -D warnings";
@@ -199,7 +260,10 @@ craneLib.buildPackage (commonArgs // rec {
       meta.mainProgram = "proxy_add_workers";
     });
 
-    tests = moldCraneLib.cargoNextest (commonArgs // {
+    tests = moldCraneLib.cargoNextest (commonArgsWithWasmPath // {
+      env = commonArgsWithWasmPath.env // {
+        TEMPLATE_WASM_PATH = "${templateLockFileReaderWasm}/reader.wasm";
+      };
       inherit version;
       cargoArtifacts = testArtifacts;
       CARGO_PROFILE = "test";
@@ -221,6 +285,10 @@ craneLib.buildPackage (commonArgs // rec {
       '';
       preCheck = ''
         ln -s ${testStore} ./test-store
+        license_lists=../frontend/src/app/shared/spdx-license-search-box
+        mkdir -p $license_lists
+        ln -s ${../../frontend/src/app/shared/spdx-license-search-box/scancode-licenses.json} $license_lists/scancode-licenses.json
+        ln -s ${../../frontend/src/app/shared/spdx-license-search-box/spdx-licenses.json} $license_lists/spdx-licenses.json
         export HOME=$TMPDIR/home NIX_CONFIG="experimental-features = nix-command flakes"
         for directory in STORE STATE LOG CONF; do
           export NIX_"$directory"_DIR=$TMPDIR/nix/$directory

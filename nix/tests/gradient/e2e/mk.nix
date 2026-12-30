@@ -5,6 +5,7 @@
  */
 
 { self, pkgs, topology }: let
+  builtInPatternsMarker = import ../../harness/built-in-patterns-marker.nix;
   nixpkgsTarball = import ../../harness/nixpkgs-tarball.nix { inherit pkgs; inherit (self.inputs) nixpkgs; };
 
   testStore = import ../../../scripts/store.nix {
@@ -20,6 +21,8 @@
   '';
   gitHttpsHtpasswd = pkgs.writeText "gradient-e2e-git-htpasswd" "gradient:{PLAIN}${gitHttpsPassword}
 ";
+
+  giteaWebhookSecret = "e2e-gitea-webhook-secret";
 
   workerToken = "C9ve6tvVONhtbRzFks56HQlYQotlRmXel/5NFLk/HjbSFGc+IZjCGfxegW2NKpY5";
   workerIds = {
@@ -113,6 +116,11 @@ pkgs.testers.runNixOSTest ({ pkgs, lib, ... }: {
           "gradient/secrets/git_https_password" = {
             mode = "0600";
             text = gitHttpsPassword;
+          };
+
+          "gradient/secrets/gitea_webhook_secret" = {
+            mode = "0600";
+            text = giteaWebhookSecret;
           };
 
           "gradient/secrets/upstream_key" = {
@@ -224,6 +232,35 @@ pkgs.testers.runNixOSTest ({ pkgs, lib, ... }: {
                   }
                 ];
               };
+
+              build-hello-release = {
+                project = "project";
+                repository = "git://server/acme/hello";
+                created_by = "admin";
+                git_host_connection = "gitea-tag-webhook";
+                triggers = [
+                  {
+                    type = "reporter_push";
+                    config = { tags = [ "v*" ]; };
+                  }
+                ];
+                products = [
+                  {
+                    name = "hello";
+                    packages = [ "packages.x86_64-linux.default" ];
+                    tag_patterns = [ "v*" ];
+                    public_page = true;
+                  }
+                ];
+              };
+            };
+
+            git_host_connections.gitea-tag-webhook = {
+              owner = "project/project";
+              git_host_type = "gitea";
+              base_url = "http://server";
+              secret_file = "/etc/gradient/secrets/gitea_webhook_secret";
+              created_by = "admin";
             };
 
             caches = {
@@ -346,6 +383,8 @@ pkgs.testers.runNixOSTest ({ pkgs, lib, ... }: {
   testScript = { nodes, ... }:
     ''
     from datetime import timedelta
+    import hashlib
+    import hmac
     import json
     import time
 
@@ -356,6 +395,11 @@ pkgs.testers.runNixOSTest ({ pkgs, lib, ... }: {
     CLI     = "${lib.getExe pkgs.gradient-cli}"
     API     = "http://gradient.local/api/v1"
     CACHE   = "http://server/cache/main"
+
+    CYCLONEDX_CLI    = "${lib.getExe pkgs.cyclonedx-cli}"
+    CHECK_JSONSCHEMA = "${lib.getExe pkgs.check-jsonschema}"
+    SPDX_JSON_SCHEMA = "${../../../../backend/gradient-sbom/fixtures/schemas/spdx-3.0.1.schema.json}"
+    CACHE_PUBLIC_KEY = "gradient.local-main:bw27zKszGUvnq/wRPLnG8TUhuSmfAdBCzuEyWpfJmZc="
     ${import ../../harness/prelude.nix { inherit lib; topology = topo; }}
 
     def banner(msg):
@@ -371,6 +415,13 @@ pkgs.testers.runNixOSTest ({ pkgs, lib, ... }: {
         return server.succeed(
             f'{CURL} -sf -H "Authorization: Bearer {token}" "{API}/{path}"'
         )
+
+    def poll(query, want, what, timeout=180):
+        for _ in range(timeout):
+            if sql(query) == want:
+                return
+            server.sleep(1)
+        raise Exception(f"{what} (still {sql(query)!r}, want {want!r})")
 
     def blocking_shared_builds(evaluation):
         """The shared builds keeping `evaluation` in its build phase, bucketed by the
@@ -1459,18 +1510,117 @@ pkgs.testers.runNixOSTest ({ pkgs, lib, ... }: {
     assert hello_build, f"could not find hello's build in eval {eval_id}"
     sbom = json.loads(api_get(token, f"builds/{hello_build}/sbom"))
     assert sbom["bomFormat"] == "CycloneDX", sbom
-    assert sbom["metadata"]["component"]["name"].startswith("hello-"), sbom["metadata"]
-    sbom_refs = {c["bom-ref"] for c in sbom["components"]}
-    hello_sbom = [c for c in sbom["components"] if c["name"] == "hello"]
-    assert hello_sbom, f"no hello component in {sorted(sbom_refs)}"
-    assert hello_sbom[0]["licenses"] == [{"license": {"id": "GPL-3.0-or-later"}}], hello_sbom[0]
-    assert {"name": "nix:store_path", "value": store_path} in hello_sbom[0]["properties"], hello_sbom[0]
+    hello_sbom = sbom["metadata"]["component"]
+    sbom_refs = {c["bom-ref"] for c in [hello_sbom, *sbom["components"]]}
+    assert hello_sbom["name"] == "hello", hello_sbom
+    assert hello_sbom["licenses"] == [
+        {"expression": "GPL-3.0-or-later", "acknowledgement": "concluded"}
+    ], hello_sbom
+    assert {"name": "nix:store_path", "value": store_path} in hello_sbom["properties"], hello_sbom
     dangling = [
         (d["ref"], target)
         for d in sbom["dependencies"] for target in d["dependsOn"]
         if target not in sbom_refs
     ]
     assert not dangling, f"dependsOn targets without a component: {dangling}"
+
+    banner("Phase 8c: a pushed Git tag gives customers a signed release SBOM")
+    server.succeed(
+        f"mkdir -p /var/lib/git/acme && {GIT} clone --bare /var/lib/git/test /var/lib/git/acme/hello"
+        f" && {GIT} -C /var/lib/git/test push /var/lib/git/acme/hello HEAD:refs/tags/v1.0"
+        " && chown git:git -R /var/lib/git/acme"
+    )
+    tag_commit = server.succeed(f"{GIT} -C /var/lib/git/acme/hello rev-parse v1.0").strip()
+    push_event = json.dumps({
+        "ref": "refs/tags/v1.0",
+        "after": tag_commit,
+        "repository": {"clone_url": "git://server/acme/hello", "default_branch": "main"},
+        "head_commit": {"id": tag_commit, "message": "Initial commit"},
+    })
+    push_signature = hmac.new(b"${giteaWebhookSecret}", push_event.encode(), hashlib.sha256).hexdigest()
+    delivery = json.loads(server.succeed(
+        f"{CURL} -sS --fail-with-body -H 'Content-Type: application/json' -H 'X-Gitea-Event: push' "
+        f"-H 'X-Gitea-Signature: {push_signature}' --data-binary '{push_event}' "
+        f"{API}/hooks/gitea/project/gitea-tag-webhook"
+    ))["message"]
+    assert len(delivery["queued"]) == 1, f"the push of the tag queued no evaluation: {delivery}"
+
+    def sbom_json(arguments):
+        rc, output = server.execute(
+            f"{CLI} --json --project project --task build-hello-release sbom {arguments} --wait --timeout 900",
+            timeout=960,
+        )
+        assert rc in (0, 6), f"gradient sbom {arguments} exited with {rc}: {output}"
+        reply = json.loads(output)
+        assert not reply["error"], f"gradient sbom {arguments} failed: {reply}"
+        return reply["message"]
+
+    def question_kinds(status):
+        return {question["kind"]["type"] for question in status["questions"]}
+
+    release_status = sbom_json("status hello 1.0")
+    print(f"open questions of the release: {question_kinds(release_status)}")
+    assert "manufacturer" in question_kinds(release_status), release_status
+
+    server.succeed(
+        f'{CURL} -sS --fail-with-body -X PUT -H "Authorization: Bearer {token}" -H "Content-Type: application/json" '
+        "-d '{\"name\": \"Acme GmbH\", \"contact\": \"security@example.com\", \"signing_cache\": \"main\"}' "
+        f"{API}/projects/project/manufacturer"
+    )
+    release_status = sbom_json("status hello 1.0")
+    assert "manufacturer" not in question_kinds(release_status), release_status
+
+    is_incomplete = bool(release_status["questions"]) or not release_status["release"]["state"]["all_packages_known"]
+    reason = "--allow-missing 'This test cannot download the source code of every package.'" if is_incomplete else ""
+    published = sbom_json(f"publish hello 1.0 --commit {tag_commit} {reason}")
+    assert published["document_version"] == 1, published
+
+    product_id = sql("SELECT id FROM product WHERE name = 'hello';")
+
+    def download_public_sbom_hashes():
+        files = ["cyclonedx", "cyclonedx.sig", "spdx", "spdx.sig"]
+        for name in files:
+            client.succeed(
+                f"{CURL} -sS --fail-with-body -o /tmp/hello.{name} "
+                f"http://server/api/v1/published-sboms/{product_id}/1.0/{name}"
+            )
+        return client.succeed("cd /tmp && sha256sum " + " ".join(f"hello.{name}" for name in files))
+
+    downloaded_hashes = download_public_sbom_hashes()
+    for name in ["cyclonedx", "spdx"]:
+        client.succeed(f"{CLI} sbom verify /tmp/hello.{name} /tmp/hello.{name}.sig --key {CACHE_PUBLIC_KEY}")
+    client.succeed(
+        f"{CYCLONEDX_CLI} validate --input-file /tmp/hello.cyclonedx --input-format json "
+        "--input-version v1_6 --fail-on-errors"
+    )
+    client.succeed(f"{CHECK_JSONSCHEMA} --schemafile {SPDX_JSON_SCHEMA} /tmp/hello.spdx")
+
+    release_sbom = json.loads(client.succeed("cat /tmp/hello.cyclonedx"))
+    assert release_sbom["metadata"]["manufacturer"]["name"] == "Acme GmbH", release_sbom["metadata"]
+    assert release_sbom["metadata"]["component"]["version"] == "1.0", release_sbom["metadata"]
+    glibc_files = [
+        file
+        for component in release_sbom["components"] if component["name"] == "glibc"
+        for file in component.get("components", []) if file["type"] == "file"
+    ]
+    assert glibc_files, "the release SBOM lists no files of glibc"
+    for file in glibc_files:
+        checksums = [
+            checksum["content"]
+            for place in [file, *file.get("externalReferences", [])]
+            for checksum in place.get("hashes", []) if checksum["alg"] == "SHA-512"
+        ]
+        assert checksums and all(len(checksum) == 128 for checksum in checksums), f"no SHA-512: {file}"
+
+    deep_gc = json.loads(server.succeed(
+        f'{CURL} -sS --fail-with-body -X POST -H "Authorization: Bearer {token}" {API}/admin/maintenance/deep-gc'
+    ))["message"]
+    poll(f"SELECT status FROM admin_task WHERE id = '{deep_gc['task_id']}';", "2",
+         "garbage collection did not complete", timeout=300)
+    assert download_public_sbom_hashes() == downloaded_hashes, "garbage collection changed the published SBOM"
+
+    # Releases protect the store paths of their packages from garbage collection. Later phases assume that garbage collection can delete the paths for hello and glibc.
+    sql("DELETE FROM released_sbom; DELETE FROM product WHERE name = 'hello';")
 
     banner("Phase 9: gradient cache upload compresses + signs (#509)")
     server.succeed("echo gradient-upload-regression-509 > /tmp/upload-probe.txt")
@@ -1667,13 +1817,6 @@ pkgs.testers.runNixOSTest ({ pkgs, lib, ... }: {
             "  AND NOT EXISTS (SELECT 1 FROM cached_path cp "
             "                  WHERE cp.hash = o.hash AND cp.file_hash IS NOT NULL);"
         ))
-
-    def poll(query, want, what, timeout=180):
-        for _ in range(timeout):
-            if sql(query) == want:
-                return
-            server.sleep(1)
-        raise Exception(f"{what} (still {sql(query)!r}, want {want!r})")
 
     assert runtime_drift() == 0, "complete-closure counter disagrees with its recount before the retire"
     assert shared_build_drift() == 0, "shared build counters disagree with their recount before the retire"
@@ -2995,6 +3138,66 @@ pkgs.testers.runNixOSTest ({ pkgs, lib, ... }: {
         "ON CONFLICT DO NOTHING;"
     )
     sql(
+        "INSERT INTO sbom_file_text (sha256, text) "
+        "SELECT sha256(uuid_send(id)), uuid_send(id) FROM cached_path "
+        "ON CONFLICT DO NOTHING;"
+    )
+    sql(
+        "INSERT INTO sbom_file (cached_path, file_path, sha256, size) "
+        "SELECT id, 'Cargo.lock', sha256(uuid_send(id)), 16 FROM cached_path "
+        "WHERE get_byte(uuid_send(id), 15) % 2 = 0 "
+        "ON CONFLICT DO NOTHING;"
+    )
+    sql(
+        "INSERT INTO nar_file_kind "
+        "(cached_path, file_path, size, executable, archive, structured, static_library, static_binary, compiled_program, "
+        "windows_program, python_packaged) "
+        "SELECT cached_path, 'bin/gate', 16, true, false, false, false, false, true, false, false FROM sbom_file "
+        "ON CONFLICT DO NOTHING;"
+    )
+    sql(
+        "INSERT INTO short_file_hashes (cached_path, hashes) "
+        "SELECT cached_path, sha256 FROM sbom_file WHERE sha256 IS NOT NULL "
+        "ON CONFLICT DO NOTHING;"
+    )
+    sql(
+        "INSERT INTO sbom_file_pattern_read (cached_path, pattern, read_stopped_at_size_limit) "
+        "SELECT cached_path, '${builtInPatternsMarker}', false FROM sbom_file "
+        "ON CONFLICT DO NOTHING;"
+    )
+    sql(
+        "INSERT INTO sbom_symlink_target_paths (cached_path, hash) "
+        "SELECT f.cached_path, o.hash FROM sbom_file f "
+        "CROSS JOIN (SELECT hash FROM derivation_output WHERE hash IS NOT NULL ORDER BY id LIMIT 4) o "
+        "ON CONFLICT DO NOTHING;"
+    )
+    sql(
+        "INSERT INTO derivation_read_state (project, derivation, readable, last_read_result_at) "
+        "SELECT p.id, d.id, get_byte(uuid_send(d.id), 15) % 10 <> 0, now() AT TIME ZONE 'UTC' "
+        "FROM (SELECT id FROM project ORDER BY id LIMIT 1) p CROSS JOIN derivation d "
+        "ON CONFLICT DO NOTHING;"
+    )
+    sql(
+        "INSERT INTO package_read_paths (project, derivation, hash, package, role) "
+        "SELECT state.project, d.derivation, o.hash, o.package, 4 FROM derivation_dependency d "
+        "JOIN derivation_read_state state ON state.derivation = d.derivation "
+        "JOIN derivation_output o ON o.derivation = d.dependency AND o.hash IS NOT NULL "
+        "ON CONFLICT DO NOTHING;"
+    )
+    sql(
+        "INSERT INTO project_derivation_meta (project, derivation, source_urls, purls) "
+        "SELECT project, derivation, '{}', '{}' FROM derivation_read_state "
+        "ON CONFLICT DO NOTHING;"
+    )
+    sql(
+        "INSERT INTO sbom_evaluation_entry_point (evaluation, entry_point) "
+        "SELECT evaluation, id FROM entry_point ON CONFLICT DO NOTHING;"
+    )
+    sql(
+        "INSERT INTO sbom_uncached_paths (evaluation, hash) "
+        "SELECT id, md5(id::text) FROM evaluation ON CONFLICT DO NOTHING;"
+    )
+    sql(
         "INSERT INTO cluster_job (id, status, retry_budget, attempts, created_at, updated_at) "
         "SELECT gen_random_uuid(), 3, 0, 1, created_at, created_at FROM exec_job;"
     )
@@ -3051,6 +3254,42 @@ pkgs.testers.runNixOSTest ({ pkgs, lib, ... }: {
     sql(
         "INSERT INTO reserved_name (kind, name, reserved_until, former_members) "
         "VALUES (0, 'gate-old-name', NOW() + interval '1 day', '{}');"
+    )
+    sql(
+        "INSERT INTO product (id, task, name, packages, tag_patterns, publish_only_when_complete, "
+        "attach_to_git_host_release, public_page, managed) "
+        "SELECT gen_random_uuid(), id, 'gate', '{gate}', '{v*}', false, false, false, false FROM task;"
+    )
+    sql(
+        "INSERT INTO product_release (id, product, version, packages, evaluation, serial, created_at) "
+        "SELECT gen_random_uuid(), p.id, ev.id::text, '{gate}', ev.id, gen_random_uuid(), ev.created_at "
+        "FROM evaluation ev JOIN product p ON p.task = ev.task "
+        "WHERE get_byte(uuid_send(ev.id), 15) % 4 = 0;"
+    )
+    sql(
+        "INSERT INTO package_field_override "
+        "(id, project, release, answer_key, field, value, answer_group_id, created_at) "
+        "SELECT gen_random_uuid(), t.project, r.id, 'pname:gate', 0, '\"MIT\"', gen_random_uuid(), r.created_at "
+        "FROM product_release r JOIN product p ON p.id = r.product JOIN task t ON t.id = p.task;"
+    )
+    sql(
+        "INSERT INTO released_sbom "
+        "(id, release, document_version, commit_hash, cyclonedx, spdx, complete, open_questions, "
+        "unknown_dependency_package_count, published_at, server_version) "
+        "SELECT gen_random_uuid(), id, 1, '\\x00', '\\x00', '\\x00', true, 0, 0, created_at, 'gate' "
+        "FROM product_release;"
+    )
+    sql(
+        "INSERT INTO custom_license (id, project, license_ref, name, text, managed) "
+        "SELECT gen_random_uuid(), id, 'LicenseRef-gate', 'gate', 'gate', false FROM project;"
+    )
+    sql(
+        "INSERT INTO project_file_pattern (project, file_pattern, executable, archive, managed) "
+        "SELECT id, '*.gate', false, true, false FROM project;"
+    )
+    sql(
+        "INSERT INTO lock_file_parser (id, project, name, file_pattern, revision, managed) "
+        "SELECT gen_random_uuid(), id, 'gate', 'gate.lock', 1, false FROM project;"
     )
 
     print(server.succeed(

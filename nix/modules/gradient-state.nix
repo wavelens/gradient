@@ -94,7 +94,7 @@
         type = types.bool;
         default = false;
         description = ''
-          Use this option to stop Gradient from copying paths from this external Nix binary cache to its own cache. Workers download these paths from the upstream cache when they need them. Workers upload nothing. Paths stay available only while the upstream cache keeps them. This option conflicts with `basic_auth_user`, `basic_auth_password_file` and `bearer_token_file`.
+          Use this option to stop Gradient from copying paths from this external Nix binary cache to its own cache. Workers download these paths from the upstream cache when they need them. Workers upload nothing, except the files of a product release for its SBOM. Paths stay available only while the upstream cache keeps them. This option conflicts with `basic_auth_user`, `basic_auth_password_file` and `bearer_token_file`.
         '';
       };
 
@@ -180,6 +180,212 @@
       };
     };
   });
+
+  sbomManufacturerType = types.submodule {
+    options = {
+      name = mkOption {
+        type = types.str;
+        description = "The manufacturer name. An SBOM can't go public without a manufacturer name and contact details, so set this option.";
+      };
+
+      contact = mkOption {
+        type = types.str;
+        description = "Email address or URL for questions about the product. The SBOM can't be published without the manufacturer name and contact, so this option is required.";
+      };
+
+      security_contact = mkOption {
+        type = types.nullOr types.str;
+        default = null;
+        description = "Email address or URL for reports about vulnerabilities in the products.";
+      };
+
+      report_encryption_key = mkOption {
+        type = types.nullOr types.str;
+        default = null;
+        description = "PGP public key as armored text, for example from `builtins.readFile ./security.asc`. Customers can download this key from the customer page and encrypt reports about vulnerabilities. Never enter a private key.";
+      };
+
+      signing_cache = mkOption {
+        type = types.nullOr types.str;
+        default = null;
+        description = ''
+          Name of the cache whose key signs published SBOMs. The project needs a subscription with write access to this cache. The key of a new cache signs only published SBOMs without a signature. Signed SBOMs keep their existing signatures.
+        '';
+      };
+    };
+  };
+
+  customLicenseType = types.submodule {
+    options = {
+      license_ref = mkOption {
+        type = types.str;
+        example = "LicenseRef-acme-proprietary";
+        description = ''
+          Add the `LicenseRef-` prefix to the license identifier. Letters, digits, dots and dashes can follow the prefix.
+        '';
+      };
+
+      name = mkOption {
+        type = types.str;
+        description = "Name of the license in the UI and in SBOMs.";
+      };
+
+      text_file = mkOption {
+        type = types.path;
+        example = literalExpression "./acme-license.txt";
+        description = ''
+          A file with UTF-8 license text. Maximum 200,000 characters. The server does one read of this file on each startup. A file in the Nix store is usable, but files in `/home` or `/tmp` are not.
+        '';
+      };
+    };
+  };
+
+  textLockSettingsType = types.submodule {
+    options = {
+      separator = mkOption {
+        type = types.either (types.enum [ "whitespace" ]) (types.submodule {
+          options.text = mkOption {
+            type = types.str;
+            description = "Text between two columns.";
+          };
+        });
+        description = ''
+          Separator between the columns of a line. Use `whitespace` for spaces and tabs, or `{ text = ","; }` for a specific text.
+        '';
+      };
+
+      columns = mkOption {
+        type = types.listOf (types.either
+          (types.enum [ "name" "version" "license" "creator" "source" "checksum" "ignore" ])
+          (types.submodule {
+            options.name_and_version.separator = mkOption {
+              type = types.str;
+              description = "Text between the name and the version.";
+            };
+          }));
+        example = [ "name" "version" "license" ];
+        description = ''
+          Meaning of each column, from left to right. Use `{ name_and_version.separator = "@"; }` for a column with the package name and the version.
+        '';
+      };
+
+      comment_prefixes = mkOption {
+        type = types.listOf types.str;
+        default = [ ];
+        example = [ "#" ];
+        description = "Lines that start with one of these texts are comments.";
+      };
+
+      dependency_line_prefix = mkOption {
+        type = types.nullOr types.str;
+        default = null;
+        description = "Lines that start with this text name a dependency of the package above them.";
+      };
+
+      ecosystem = mkOption {
+        type = types.nullOr types.str;
+        default = null;
+        description = "Package ecosystem of the entries, such as `npm` or `pypi`.";
+      };
+
+      without_versions = mkOption {
+        type = types.bool;
+        default = false;
+        description = "Whether the file is a list of packages without versions.";
+      };
+    };
+  };
+
+  lockFileReaderType = types.submodule {
+    options = {
+      name = mkOption {
+        type = types.str;
+        description = "Name of the reader in the UI.";
+      };
+
+      file_pattern = mkOption {
+        type = types.str;
+        description = "A file name such as `custom.lock`, or a pattern with `*` like `*.lock`. Slashes aren't allowed.";
+      };
+
+      pname = mkOption {
+        type = types.nullOr types.str;
+        default = null;
+        description = "Use this reader only for files of the package with this name. `null` includes files of all packages.";
+      };
+
+      settings = mkOption {
+        type = types.nullOr textLockSettingsType;
+        default = null;
+        description = "Settings for text files with one package per line.";
+      };
+
+      wasm_path = mkOption {
+        type = types.nullOr types.path;
+        default = null;
+        description = ''
+          A WebAssembly program (max 10 MiB) that reads the lock file. The server reads this file on every startup. Files in the Nix store work. Files in `/home` and `/tmp` don't work.
+        '';
+      };
+    };
+  };
+
+  sbomFilePatternType = types.submodule {
+    options = {
+      file_pattern = mkOption {
+        type = types.str;
+        description = "A file name, or a pattern with `*` (example: `*.rom`). Slashes don't work.";
+      };
+
+      executable = mkOption {
+        type = types.bool;
+        default = false;
+        description = "Whether matching files are executable.";
+      };
+
+      archive = mkOption {
+        type = types.bool;
+        default = false;
+        description = "Whether matching files are archives.";
+      };
+    };
+  };
+
+  projectSbomType = types.submodule {
+    options = {
+      manufacturer = mkOption {
+        type = types.nullOr sbomManufacturerType;
+        default = null;
+        description = ''
+          Manufacturer in the SBOMs of the project. A declaration needs `name` and `contact`. With `null`, users can edit the values in the UI. The values of a removed declaration stay in the database and become editable again.
+        '';
+      };
+
+      custom_licenses = mkOption {
+        type = types.listOf customLicenseType;
+        default = [ ];
+        description = ''
+          Licenses that aren't on the list of SPDX licenses. The server deletes a license after its removal from this list. Licenses that SBOM answers use remain and users can edit them in the UI.
+        '';
+      };
+
+      lock_file_parsers = mkOption {
+        type = types.listOf lockFileReaderType;
+        default = [ ];
+        description = ''
+          Readers for formats of lock files unknown to Gradient. A reader uses either `settings` or `wasm_path`. A reader with neither of them reads no packages and its files become questions of the release. The server deletes a reader after its removal from this list.
+        '';
+      };
+
+      file_patterns = mkOption {
+        type = types.listOf sbomFilePatternType;
+        default = [ ];
+        description = ''
+          Patterns for file names. Matching files in a package appear in the SBOM as executables or archives. The server deletes a pattern after its removal from this list.
+        '';
+      };
+    };
+  };
 
   projectType = types.submodule ({ config, name, ... }: {
     options = {
@@ -336,6 +542,14 @@
         default = null;
         description = "The team with ownership of the project, or `null` when no owner. The team's `new_projects` settings decide the grant for that team on the project.";
       };
+
+      sbom = mkOption {
+        type = projectSbomType;
+        default = { };
+        description = ''
+          SBOM settings for a project. Declared entries stay read-only in the UI and API. Users can add their own licenses, lockfile readers and file patterns. The declarative state won't change or delete those user entries.
+        '';
+      };
     };
   });
 
@@ -359,6 +573,55 @@
       };
     };
   });
+
+  productType = types.submodule {
+    options = {
+      name = mkOption {
+        type = types.str;
+        description = ''
+          Name of the product. Unique within the task. The server treats a changed name as a removed product and a new product. With `delete = true`, the server deletes the old product with its releases and their answers. Products with a published SBOM stay with their releases and users can edit them in the UI.
+        '';
+      };
+
+      packages = mkOption {
+        type = types.nonEmptyListOf types.str;
+        description = "Attribute paths of the packages in the product, such as `packages.x86_64-linux.app`.";
+      };
+
+      tag_patterns = mkOption {
+        type = types.listOf types.str;
+        default = [ ];
+        example = [ "v*" ];
+        description = "Git tag patterns (e.g. `v*`). Builds of matching tags create releases of the product.";
+      };
+
+      next_release_branch = mkOption {
+        type = types.nullOr types.str;
+        default = null;
+        description = ''
+          Git branch for the latest build to appear as the next release. Set `null` to disable this and delete the next release.
+        '';
+      };
+
+      publish_only_when_complete = mkOption {
+        type = types.bool;
+        default = false;
+        description = "Whether publishing an SBOM requires an answer to every question about it.";
+      };
+
+      attach_to_git_host_release = mkOption {
+        type = types.bool;
+        default = false;
+        description = "Make Gradient attach the published SBOM as a file to the release on the Git host.";
+      };
+
+      public_page = mkOption {
+        type = types.bool;
+        default = false;
+        description = "Whether the customer page of the product is open to everyone without sign-in.";
+      };
+    };
+  };
 
   taskType = types.submodule ({ config, name, ... }: {
     options = {
@@ -676,6 +939,14 @@
       created_by = mkOption {
         type = types.str;
         description = "User name of the task's creator.";
+      };
+
+      products = mkOption {
+        type = types.listOf productType;
+        default = [ ];
+        description = ''
+          Products of a task. Products group packages that customers receive together. Releases of a product get one SBOM each. The UI and API treat declared products as read-only. Products that users create in the UI don't change. Products with a published SBOM stay after removal from this list. Users can edit them in the UI.
+        '';
       };
     };
   });
@@ -1655,9 +1926,11 @@
         type = types.bool;
         default = true;
         description = ''
-          Whether the server can delete users, roles, projects, tasks, caches, teams, workers and connections to Git hosts that are no longer declared. Those items stay in the database with `false`. Users and workers become inactive. Users lose superuser privileges.
+          Whether the server can delete users, roles, projects, tasks, products, caches, teams, workers and connections to Git hosts that are no longer declared. Those items stay in the database with `false`. Users and workers become inactive. Users lose superuser privileges.
 
           Two exceptions stay in the database with `true`. One exception is a user who created a project, task, task action, cache, Webhook, or a connection to a Git host that is still present. The other exception is a role that members or teams still have.
+
+          Projects, tasks and products with published SBOMs are never deleted. They become editable in the UI after removal from the declaration. The server logs a warning with the names and count of published SBOMs.
 
           Both values delete undeclared API keys.
         '';
@@ -1845,6 +2118,7 @@ in
         Fields that name an entry, such as `name`, `username`, `display_name`, default to the attribute name.
         Files in `password_file`, `private_key_file`, `signing_key_file`, `key_file`, `token_file`, `secret_file`, `access_token_file`, `basic_auth_password_file`, `bearer_token_file` and secret files of
         task actions become systemd credentials of the server.
+        The server can read `text_file` and `wasm_path` of `sbom` directly, without systemd credentials.
       '';
     };
   };
