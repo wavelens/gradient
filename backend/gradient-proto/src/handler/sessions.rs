@@ -97,13 +97,8 @@ impl SessionsHandle {
         };
         for session in running {
             warn!(%worker_id, "A worker logged in with the ID of a worker still connected. The server ended the old session. Many messages like this one point to two machines with the same worker ID.");
-            if let Err(error) = session
-                .stop_and_wait(
-                    Some("the worker logged in again".into()),
-                    Some(CALL_TIMEOUT),
-                )
-                .await
-            {
+            session.stop(Some("the worker logged in again".into()));
+            if let Err(error) = session.wait(Some(CALL_TIMEOUT)).await {
                 warn!(%worker_id, %error, "The old session of the worker did not end in time.");
             }
         }
@@ -245,6 +240,7 @@ mod tests {
     use gradient_test_support::prelude::*;
     use gradient_wire::types::GradientCapabilities;
     use ractor::{ActorCell, ActorStatus};
+    use sea_orm::{ConnectionTrait, TransactionTrait};
 
     use super::super::SessionHandles;
     use super::super::session_actor::tests::connected_pair;
@@ -305,6 +301,20 @@ mod tests {
         assert!(scheduler.is_worker_connected("w1").await);
         wait_for_session_running(&new).await;
         assert_eq!(new.get_status(), ActorStatus::Running);
+
+        let lock = db.connection().begin().await.unwrap();
+        lock.execute_unprepared("LOCK TABLE worker_connection IN EXCLUSIVE MODE")
+            .await
+            .unwrap();
+        new.stop(None);
+        let release_lock = async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert_eq!(new.get_status(), ActorStatus::Stopping);
+            lock.rollback().await.unwrap();
+        };
+        tokio::join!(sessions.stop_worker_sessions("w1"), release_lock);
+        assert_eq!(new.get_status(), ActorStatus::Stopped);
+        assert!(!scheduler.is_worker_connected("w1").await);
         db.finish().await;
     }
 }
