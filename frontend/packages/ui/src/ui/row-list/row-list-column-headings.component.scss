@@ -1,0 +1,35 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Wavelens GmbH <info@wavelens.io>
+ *
+ * SPDX-License-Identifier: AGPL-3.0-only
+ */
+
+@use '../../styles/variables' as *;
+@use '../../styles/mixins' as *;
+@use 'row-width' as *;
+
+:host {
+  display: block;
+  container: bordered-row-list / inline-size;
+}
+
+.row-list-column-headings { display: none; }
+
+@include wide-row {
+  .row-list-column-headings {
+    display: grid;
+    padding: 0 1px $spacing-sm;
+
+    @include column-heading;
+    @include shared-columns;
+
+    background: none;
+
+    > * { padding-inline-start: $spacing-md; }
+    > :first-child { padding-inline-start: $spacing-lg; }
+  }
+}
+
+@media (max-width: #{$breakpoint-lg - 1px}) {
+  .row-list-column-headings > :nth-child(2) { display: none; }
+}

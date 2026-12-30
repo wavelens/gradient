@@ -1,0 +1,99 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Wavelens GmbH <info@wavelens.io>
+ *
+ * SPDX-License-Identifier: AGPL-3.0-only
+ */
+
+@use '../../styles/variables' as *;
+@use '../../styles/mixins' as *;
+@use 'row-width' as *;
+
+:host {
+  display: block;
+  container: bordered-row-list / inline-size;
+  overflow: hidden;
+  @include raised-panel;
+}
+
+.bordered-row-list__header {
+  display: flex;
+  align-items: flex-start;
+  gap: $spacing-md;
+  padding: $spacing-md $spacing-lg;
+
+  &:not(:last-child) { border-bottom: 1px solid var(--gr-border-subtle); }
+
+  h2 {
+    min-width: 0;
+    margin: 0;
+    font-size: $font-size-lg;
+    overflow-wrap: break-word;
+  }
+}
+
+.bordered-row-list__heading {
+  display: flex;
+  flex: 1;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: $spacing-xs $spacing-sm;
+  min-width: 0;
+}
+
+.bordered-row-list__actions {
+  display: flex;
+  align-items: center;
+  gap: $spacing-sm;
+  height: $font-size-lg * $line-height-tight;
+}
+
+.bordered-row-list__footer {
+  display: flex;
+  flex-wrap: wrap;
+  gap: $spacing-sm;
+  align-items: center;
+  justify-content: center;
+  padding: $spacing-sm $spacing-lg;
+  color: var(--gr-text-secondary);
+  font-size: $font-size-sm;
+}
+
+.bordered-row-list__empty-text {
+  margin: 0;
+  padding: $spacing-md $spacing-lg;
+  color: var(--gr-text-secondary);
+}
+
+.bordered-row-list__empty-text ~ .bordered-row-list__footer,
+.bordered-row-list__rows:not(:empty) + .bordered-row-list__footer { border-top: 1px solid var(--gr-border-subtle); }
+
+.bordered-row-list__actions:empty,
+.bordered-row-list__empty-text:has(+ .bordered-row-list__rows:not(:empty)),
+.bordered-row-list__rows:empty,
+.bordered-row-list__footer:empty { display: none; }
+
+@media (max-width: #{$breakpoint-md - 1px}) {
+  .bordered-row-list__header,
+  .bordered-row-list__empty-text,
+  .bordered-row-list__footer { padding-inline: $spacing-md; }
+  .bordered-row-list__actions { gap: 0; }
+}
+
+@include wide-row {
+  .bordered-row-list__rows {
+    display: grid;
+    grid-template-columns: minmax(0, 7fr) minmax(0, 5fr) minmax(0, 9fr) auto;
+  }
+}
+
+@include wide-row($breakpoint-lg) {
+  .bordered-row-list__rows {
+    grid-template-columns: minmax(0, 9fr) minmax(0, 6fr) minmax(0, 6fr) minmax(0, 15fr) auto;
+  }
+
+  :host(:not(.has-shared-columns)) .bordered-row-list__rows:not(:has(.entry-row__source:not(:empty))) {
+    grid-template-columns: minmax(0, 9fr) 0 minmax(0, 6fr) minmax(0, 21fr) auto;
+  }
+}
+
+:host(.has-shared-columns) .bordered-row-list__rows { @include shared-columns; }

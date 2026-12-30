@@ -68,3 +68,68 @@
   color: var(--gr-text-secondary);
   font-size: $font-size-sm;
 }
+
+.gr-checkbox-list {
+  display: grid;
+  gap: $spacing-sm $spacing-lg;
+
+  @media (max-width: $breakpoint-sm) {
+    gap: 0;
+  }
+}
+
+@mixin title-beside-fields($title-column-width) {
+  > :is(h2, h3, .gr-form-group-heading-row) {
+    float: left;
+    width: $title-column-width - 1rem;
+    margin-top: 0;
+  }
+
+  > :not(h2, h3, .gr-form-group-heading-row),
+  ~ :not(.gr-form-group) { margin-inline-start: $title-column-width; }
+}
+
+.gr-form-group {
+  display: flow-root;
+
+  > :is(h2, h3, .gr-form-group-heading-row) { margin: 0 0 $spacing-md; }
+
+  > :is(h2, h3),
+  > .gr-form-group-heading-row > h2 { font-size: $font-size-lg; }
+
+  > .gr-form-group-heading-row {
+    display: flex;
+    align-items: center;
+    gap: $spacing-xs;
+
+    > h2 { margin: 0; }
+  }
+
+  .gr-grid-form { row-gap: 0; }
+
+  .form-field.form-field,
+  .message-banner.message-banner {
+    margin-bottom: $spacing-md;
+  }
+
+  &:last-child > gr-form-field:last-child .form-field.form-field,
+  &:last-child > :last-child gr-form-field:last-child .form-field.form-field { margin-bottom: 0; }
+
+  + .gr-form-group {
+    margin-top: $spacing-sm;
+    padding-top: $spacing-lg;
+    border-top: 1px solid var(--gr-border-subtle);
+  }
+
+  @container settings-card (min-width: 36rem) {
+    @include title-beside-fields(11rem);
+
+    .gr-grid-form { grid-template-columns: minmax(0, 1fr); }
+  }
+
+  @container settings-card (min-width: 60rem) { @include title-beside-fields(15rem); }
+}
+
+@media (max-width: $breakpoint-md - 1px) {
+  .settings-section__body--card.settings-section__body--card:has(> .gr-form-group) { padding: $spacing-md; }
+}

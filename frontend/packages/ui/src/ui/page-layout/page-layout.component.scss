@@ -49,7 +49,7 @@ $left-settings-navigation-column-width: 15rem;
   &__header {
     margin-bottom: $spacing-xxl;
 
-    &:has(+ .page-layout__banners gr-link-tabs) {
+    &:has(+ .page-layout__banners :is(gr-link-tabs, gr-tab-switch)) {
       margin-bottom: $spacing-md;
     }
 
@@ -72,7 +72,32 @@ $left-settings-navigation-column-width: 15rem;
       line-clamp: 2;
       overflow: hidden;
     }
+
+    .page-layout__title-with-suffix {
+      display: flex;
+      flex-wrap: wrap;
+      column-gap: 0.25em;
+
+      span:first-child {
+        display: -webkit-box;
+        -webkit-box-orient: vertical;
+        -webkit-line-clamp: 2;
+        line-clamp: 2;
+        overflow: hidden;
+      }
+    }
+
+    &:has(.page-layout__title-with-suffix) .page-layout__title-row { row-gap: $spacing-sm; }
+
+    &:has(.page-layout__title-with-suffix) .page-layout__actions {
+      align-self: start;
+      min-height: calc(1.25 * #{$font-size-xxl});
+    }
   }
+
+  &__after-title { display: contents; }
+
+  &__phone-back { display: none; }
 
   &__title-row {
     grid-area: title;
@@ -166,5 +191,76 @@ gr-breadcrumb {
     justify-content: flex-start;
 
     &:empty { display: none; }
+  }
+
+  .page-layout__header:has(.page-layout__title-with-suffix) {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: $spacing-sm;
+
+    .page-layout__title-row { display: contents; }
+
+    h1,
+    .page-layout__subtitle,
+    .page-layout__meta { flex: 0 0 100%; }
+
+    h1 { font-size: $font-size-xl; }
+
+    .page-layout__after-title {
+      display: flex;
+      flex: none;
+      flex-wrap: wrap;
+      gap: $spacing-xs $spacing-sm;
+      max-width: 100%;
+    }
+
+    .page-layout__actions {
+      flex-shrink: 0;
+      margin-inline-start: auto;
+      min-height: 0;
+    }
+  }
+}
+
+@media (max-width: $breakpoint-md - 1px) {
+  .page-layout.page-layout--shows-phone-back {
+    > gr-breadcrumb,
+    .page-layout__after-title,
+    .page-layout__subtitle,
+    .page-layout__meta,
+    .page-layout__actions { display: none; }
+
+    .page-layout__phone-back { display: inline-flex; }
+
+    .page-layout__header {
+      display: flex;
+      flex-wrap: nowrap;
+      align-items: center;
+      column-gap: $spacing-sm;
+      margin-bottom: $spacing-md;
+
+      h1 {
+        flex: 0 1 auto;
+        flex-wrap: nowrap;
+        font-size: $font-size-md;
+        -webkit-line-clamp: 1;
+        line-clamp: 1;
+
+        span {
+          display: block;
+          overflow: hidden;
+          text-overflow: ellipsis;
+          white-space: nowrap;
+        }
+
+        span:first-child {
+          flex-shrink: 1000;
+          min-width: min(5em, 50%);
+        }
+      }
+    }
+
+    .page-layout__banners { margin-bottom: 0; }
   }
 }

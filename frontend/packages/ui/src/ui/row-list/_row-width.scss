@@ -1,0 +1,34 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Wavelens GmbH <info@wavelens.io>
+ *
+ * SPDX-License-Identifier: AGPL-3.0-only
+ */
+
+@use '../../styles/variables' as *;
+
+$stacked-list-width: 40rem;
+$message-text-min-width: 18rem;
+
+@mixin stack-row-when-narrow {
+  @media (max-width: #{$breakpoint-md - 1px}) { @content; }
+
+  @media (min-width: $breakpoint-md) {
+    @container bordered-row-list (max-width: #{$stacked-list-width}) { @content; }
+  }
+}
+
+@mixin shared-columns {
+  $menu-column: calc(var(--gr-control-height-sm) + #{$spacing-lg});
+
+  grid-template-columns: minmax(0, 7fr) minmax(0, 5fr) minmax(0, 9fr) $menu-column;
+
+  @media (min-width: $breakpoint-lg) {
+    grid-template-columns: minmax(0, 9fr) minmax(0, 6fr) minmax(0, 6fr) minmax(0, 15fr) $menu-column;
+  }
+}
+
+@mixin wide-row($from: $breakpoint-md) {
+  @media (min-width: $from) {
+    @container bordered-row-list (min-width: #{$stacked-list-width + 0.01rem}) { @content; }
+  }
+}

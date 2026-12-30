@@ -6,6 +6,48 @@
 
 @use 'variables' as *;
 
+@mixin raised-panel {
+  background: var(--gr-surface-raised);
+  border: 1px solid var(--gr-border-subtle);
+  border-radius: $border-radius-md;
+  box-shadow: var(--gr-shadow-raised);
+}
+
+@mixin selectable-row($selected) {
+  &:hover {
+    background: color-mix(in srgb, var(--gr-surface-hover) 45%, transparent);
+  }
+
+  &#{$selected} {
+    background: color-mix(in srgb, var(--gr-accent) 20%, transparent);
+    box-shadow: inset 3px 0 var(--gr-accent);
+  }
+}
+
+@mixin two-line-row-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+
+  &.name { line-height: $line-height-tight; }
+
+  &.second-line {
+    color: var(--gr-text-secondary);
+    font-size: $font-size-sm;
+  }
+}
+
+@mixin column-heading {
+  background: var(--gr-surface-hover);
+  color: var(--gr-text-secondary);
+  font-family: $font-family-mono;
+  font-size: $font-size-xs;
+  font-weight: 400;
+  letter-spacing: 0.02em;
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+
 @mixin card-link-surface {
   background: var(--gr-surface-raised);
   border: 1px solid var(--gr-border-subtle);

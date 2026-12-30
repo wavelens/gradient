@@ -116,6 +116,16 @@
   line-height: 1;
 }
 
+.gr-button__badge {
+  display: inline-flex;
+  align-items: center;
+  gap: $spacing-xs;
+
+  gr-icon {
+    color: var(--gr-status-warning-text);
+  }
+}
+
 .gr-button__spinner {
   width: 1em;
   height: 1em;

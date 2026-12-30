@@ -1,0 +1,218 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Wavelens GmbH <info@wavelens.io>
+ *
+ * SPDX-License-Identifier: AGPL-3.0-only
+ */
+
+@use '../../styles/variables' as *;
+@use 'row-width' as *;
+
+$first-line-height: #{$line-height-base * 1rem};
+$row-padding-block: $spacing-sm + $spacing-xs;
+$button-overhang: calc((#{$first-line-height} - var(--gr-control-height-sm)) / 2);
+
+:host {
+  position: relative;
+  padding: $row-padding-block $spacing-lg;
+  color: var(--gr-text-secondary);
+  font-size: $font-size-sm;
+  line-height: $line-height-base;
+
+  &:not(:first-child) { border-top: 1px solid var(--gr-border-subtle); }
+
+  @media (max-width: #{$breakpoint-md - 1px}) { padding-inline: $spacing-md; }
+}
+
+:host(.is-link:hover) { background: color-mix(in srgb, var(--gr-surface-hover) 60%, var(--gr-surface-raised)); }
+
+:host(.is-branch-entry) { background: color-mix(in srgb, var(--gr-surface-sunken) 60%, var(--gr-surface-raised)); }
+:host(.is-branch-entry.is-link:hover) { background: var(--gr-surface-hover); }
+
+[class^='entry-row__'] {
+  min-width: 0;
+
+  &:empty { display: none; }
+}
+
+.entry-row__name {
+  color: var(--gr-text-primary);
+  font-size: $font-size-md;
+  font-weight: 500;
+  overflow-wrap: anywhere;
+}
+
+:host(.is-done) .entry-row__name { font-weight: 400; }
+
+.entry-row__link {
+  padding: 0;
+
+  &:hover {
+    background: none;
+    text-decoration: underline;
+    text-underline-offset: 2px;
+  }
+
+  &::after {
+    content: '';
+    position: absolute;
+    inset: 0;
+  }
+}
+
+.entry-row__status {
+  display: flex;
+  align-items: center;
+  min-height: $first-line-height;
+}
+
+.entry-row__source,
+.entry-row__description {
+  overflow-wrap: anywhere;
+}
+
+.entry-row__date-group {
+  display: flex;
+  flex-wrap: wrap;
+}
+
+.entry-row__date,
+.entry-row__date-detail {
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.entry-row__date:has(+ .entry-row__date-detail:not(:empty))::after {
+  content: '\a0· ';
+  white-space: pre;
+}
+
+.entry-row__description ::ng-deep a:not(.gr-button) {
+  position: relative;
+  z-index: 1;
+  padding: 0;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+
+  &:hover { background: none; }
+}
+
+.entry-row__action,
+.entry-row__menu {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  margin-block: $button-overhang;
+}
+
+.entry-row__menu {
+  justify-content: flex-end;
+  margin-inline-end: -$spacing-sm;
+}
+
+.entry-row__action {
+  flex-wrap: wrap;
+  gap: $spacing-xs;
+}
+
+@include wide-row {
+  :host {
+    display: grid;
+    grid-column: 1 / -1;
+    grid-template-columns: subgrid;
+    align-items: start;
+  }
+
+  .entry-row__content,
+  .entry-row__name-status { display: contents; }
+
+  .entry-row__status,
+  .entry-row__details { padding-inline-start: $spacing-md; }
+
+  .entry-row__details {
+    display: flex;
+    flex-wrap: wrap;
+    gap: $spacing-sm $spacing-md;
+    align-items: flex-start;
+  }
+
+  .entry-row__date-message {
+    flex: 1 1 $message-text-min-width;
+    padding-block-start: calc((#{$first-line-height} - #{$line-height-base * $font-size-sm}) / 2);
+  }
+
+  .entry-row__date-message:not(:has(.entry-row__date:not(:empty), .entry-row__description:not(:empty))) { flex-basis: 0; }
+
+  .entry-row__date-group:has(.entry-row__date:not(:empty)) + .entry-row__description { margin-block-start: $spacing-xs; }
+
+  .entry-row__action {
+    flex: none;
+    margin-inline-start: auto;
+  }
+
+  .entry-row__menu {
+    grid-area: 1 / -2;
+    padding-inline-start: $spacing-sm;
+  }
+}
+
+@media (max-width: #{$breakpoint-lg - 1px}) {
+  @include wide-row {
+    :host { grid-template-rows: auto 1fr; }
+
+    .entry-row__name { grid-area: 1 / 1; }
+    .entry-row__name:has(+ .entry-row__status:empty) { grid-column: 1 / span 2; }
+    .entry-row__source { grid-area: 2 / 1; }
+    .entry-row__status { grid-area: 1 / 2; }
+    .entry-row__details { grid-area: 1 / 3 / span 2; }
+  }
+}
+
+@include wide-row($breakpoint-lg) {
+  .entry-row__name { grid-area: 1 / 1; }
+
+  .entry-row__source {
+    grid-area: 1 / 2;
+    padding-inline-start: $spacing-md;
+    line-height: $first-line-height;
+  }
+
+  .entry-row__status { grid-area: 1 / 3; }
+  .entry-row__details { grid-area: 1 / 4; }
+
+  :host(:has(.entry-row__source:empty)) .entry-row__name { grid-column: 1 / span 2; }
+  :host(:has(.entry-row__source:empty)) .entry-row__name:has(+ .entry-row__status:empty) { grid-column: 1 / span 3; }
+}
+
+@include stack-row-when-narrow {
+  :host {
+    display: flex;
+    align-items: center;
+  }
+
+  .entry-row__content {
+    display: flex;
+    flex: 1;
+    flex-wrap: wrap;
+  }
+
+  .entry-row__name-status { flex-basis: 100%; }
+  .entry-row__status ::ng-deep .has-no-background { padding-inline-start: 0; }
+  .entry-row__menu { margin-inline-start: $spacing-sm; }
+
+  :host(:has(.entry-row__status:not(:empty))) .entry-row__menu { align-self: flex-start; }
+
+  .entry-row__details,
+  .entry-row__date-message,
+  .entry-row__date-group { display: contents; }
+
+  .entry-row__source:has(+ .entry-row__details .entry-row__date:not(:empty))::after {
+    content: '\a0· ';
+    white-space: pre;
+  }
+
+  .entry-row__description,
+  .entry-row__action {
+    flex-basis: 100%;
+    margin-block: $spacing-sm 0;
+  }
+}

@@ -27,6 +27,9 @@ import { SelectComponent } from '../select/select.component';
       (hide)="hidden.set(hidden() + 1)"
     >
       <p class="body">Are you sure?</p>
+      @if (loading()) {
+        <p aria-busy="true">Loading</p>
+      }
       @if (withField()) {
         <input class="field" />
       }
@@ -48,6 +51,7 @@ class HostComponent {
   hidden = signal(0);
   confirmDisabled = signal(false);
   withField = signal(false);
+  loading = signal(false);
   clicks: string[] = [];
   dialog = viewChild.required(DialogComponent);
 }
@@ -362,6 +366,33 @@ describe('DialogComponent', () => {
     fixture.componentInstance.open.set(true);
     await fixture.whenStable();
     expect(document.activeElement?.classList).toContain('field');
+  });
+
+  it('focuses the first field once its content is loaded, unless the user moved the focus', async () => {
+    const fixture = render();
+    const { open, loading, withField } = fixture.componentInstance;
+    const finishLoading = async () => {
+      loading.set(false);
+      withField.set(true);
+      fixture.detectChanges();
+      await new Promise((resolve) => setTimeout(resolve));
+    };
+    loading.set(true);
+    open.set(true);
+    await fixture.whenStable();
+    expect(document.activeElement?.classList).toContain('cancel');
+    await finishLoading();
+    expect(document.activeElement?.classList).toContain('field');
+
+    open.set(false);
+    withField.set(false);
+    loading.set(true);
+    fixture.detectChanges();
+    open.set(true);
+    await fixture.whenStable();
+    panel()!.querySelector<HTMLElement>('.confirm')!.focus();
+    await finishLoading();
+    expect(document.activeElement?.classList).toContain('confirm');
   });
 
   it('returns focus to the element that opened it', async () => {

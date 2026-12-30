@@ -8,6 +8,8 @@
 
 $menu-item-icon-glyph-font-size: 1.125rem;
 
+:host { display: contents; }
+
 .gr-menu {
   min-width: 11rem;
   margin: 0;
@@ -38,6 +40,10 @@ $menu-item-icon-glyph-font-size: 1.125rem;
   font-size: $font-size-sm;
   text-align: left;
   cursor: pointer;
+
+  @media (max-width: $breakpoint-sm) {
+    min-height: $control-height;
+  }
 
   &:hover:not(:disabled, [aria-disabled='true']) { background: var(--gr-surface-hover); }
   &:disabled, &[aria-disabled='true'] { opacity: 0.5; cursor: not-allowed; }

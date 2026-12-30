@@ -6,6 +6,10 @@
 
 @use '../../styles/variables' as *;
 
+$label-padding-on-phones: calc(($control-height - #{$font-size-md * $line-height-base}) / 2);
+$input-size: 1.05rem;
+$input-margin: calc(($font-size-md * $line-height-base - $input-size) / 2);
+
 :host {
   display: inline-flex;
   align-items: flex-start;
@@ -19,15 +23,28 @@
   color: var(--gr-text-primary);
   cursor: pointer;
   user-select: none;
+
+  &.is-dimmed {
+    color: color-mix(in srgb, var(--gr-text-primary) 50%, transparent);
+    cursor: not-allowed;
+  }
+
+  @media (max-width: $breakpoint-sm) {
+    padding-block: $label-padding-on-phones;
+  }
 }
 
 .gr-checkbox__input {
-  width: 1.05rem;
-  height: 1.05rem;
+  width: $input-size;
+  height: $input-size;
   flex-shrink: 0;
-  margin: calc(($font-size-md * $line-height-base - 1.05rem) / 2) 0 0;
+  margin: $input-margin 0 0;
   accent-color: var(--gr-accent);
   cursor: pointer;
+
+  @media (max-width: $breakpoint-sm) {
+    margin-top: calc(#{$label-padding-on-phones} + #{$input-margin});
+  }
 
   &:disabled { cursor: not-allowed; opacity: 0.5; }
   &:focus-visible { outline: 2px solid var(--gr-accent); outline-offset: 2px; }

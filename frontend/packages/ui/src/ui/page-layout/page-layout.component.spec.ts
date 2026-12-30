@@ -36,6 +36,42 @@ class Host {}
 class HostWithSettingsNavigation {}
 
 describe('gr-page-layout', () => {
+  it('keeps the whole title with its suffix as text and tooltip', () => {
+    const fixture = TestBed.createComponent(PageLayoutComponent);
+    fixture.componentRef.setInput('title', 'SBOM of Gateway');
+    fixture.componentRef.setInput('titleSuffix', '2.4.0');
+    fixture.detectChanges();
+    const heading = (fixture.nativeElement as HTMLElement).querySelector('h1')!;
+    expect(heading.textContent).toBe('SBOM of Gateway 2.4.0');
+    expect(heading.title).toBe('SBOM of Gateway 2.4.0');
+  });
+
+  it('has a phone header with a back button only while a text for the button is set', () => {
+    const fixture = TestBed.createComponent(PageLayoutComponent);
+    const root = fixture.nativeElement as HTMLElement;
+    const goBack = vi.fn();
+    fixture.componentInstance.phoneBack.subscribe(goBack);
+    fixture.componentRef.setInput('title', 'SBOM of Gateway');
+    fixture.detectChanges();
+    expect(root.querySelector('header button')).toBeNull();
+    expect(root.querySelector('.page-layout--shows-phone-back')).toBeNull();
+
+    fixture.componentRef.setInput('phoneBackLabel', 'All packages');
+    fixture.detectChanges();
+    expect(root.querySelector('.page-layout--shows-phone-back')).not.toBeNull();
+    const button = root.querySelector<HTMLButtonElement>('header button')!;
+    expect(button.textContent).toContain('All packages');
+    expect(button.disabled).toBe(false);
+    button.click();
+    expect(goBack).toHaveBeenCalledOnce();
+
+    fixture.componentRef.setInput('phoneBackDisabled', true);
+    fixture.detectChanges();
+    expect(button.disabled).toBe(true);
+    button.click();
+    expect(goBack).toHaveBeenCalledOnce();
+  });
+
   beforeEach(() => TestBed.configureTestingModule({ providers: [provideRouter([])] }));
 
   async function renderCrumbs(crumbs: unknown) {
@@ -104,7 +140,7 @@ describe('gr-page-layout', () => {
 
   it('puts the after-title content on the title row, directly after the heading', async () => {
     const row = (await render()).querySelector('.page-layout__title-row')!;
-    expect(Array.from(row.children).map((child) => child.tagName)).toEqual(['H1', 'SPAN']);
+    expect(Array.from(row.children).map((child) => child.tagName)).toEqual(['H1', 'DIV']);
     expect(row.querySelector('h1')?.textContent?.trim()).toBe('Integrations');
   });
 

@@ -24,7 +24,7 @@ let nextCheckboxId = 0;
       (blur)="onTouched()"
     />
     @if (label()) {
-      <label class="gr-checkbox__label" [attr.for]="resolvedId()">{{ label() }}<ng-content /></label>
+      <label class="gr-checkbox__label" [class.is-dimmed]="dimLabelWhenDisabled() && isDisabled()" [attr.for]="resolvedId()">{{ label() }}<ng-content /></label>
     }
   `,
   styleUrl: './checkbox.component.scss',
@@ -38,6 +38,7 @@ export class CheckboxComponent implements ControlValueAccessor {
   label = input('');
   binary = input(true, { transform: booleanAttribute });
   required = input(false, { transform: booleanAttribute });
+  dimLabelWhenDisabled = input(false, { transform: booleanAttribute });
 
   // A label only toggles the box it is bound to, so a caller that gives no id
   // still gets one rather than an inert `for=""`.

@@ -34,6 +34,7 @@ import {
 import { TemplateRef } from '@angular/core';
 
 let dialogSeq = 0;
+const formFieldSelector = '.gr-dialog__content :is(input, select, textarea, [role=combobox])';
 
 /// CDK modal overlay. Esc, backdrop, and close button close it. Three inputs drive close confirmation. Requests set `busy`. One-time secrets turn `closable` off. Unsaved edit forms turn `confirmDiscard` on. `readOnly` can turn all fields off and replace the footer with a single close button. `close(afterClose)` can run `afterClose` on dialog close and can discard it on continued editing. Ctrl+Enter does not resubmit while busy.
 @Component({
@@ -107,14 +108,16 @@ export class DialogComponent implements OnDestroy {
   private ref?: OverlayRef;
   private leaving = false;
   private elementFocusedBeforeDialogOpened: HTMLElement | null = null;
-  protected isDiscardChangesPromptVisible = signal(false);
+  readonly isDiscardChangesPromptVisible = signal(false);
   private runAfterClose: (() => void) | null = null;
+  private contentObserver?: MutationObserver;
 
   constructor() {
     effect(() => (this.visible() ? this.open() : this.detach()));
   }
 
   ngOnDestroy(): void {
+    this.contentObserver?.disconnect();
     this.ref?.dispose();
   }
 
@@ -156,20 +159,38 @@ export class DialogComponent implements OnDestroy {
     this.elementFocusedBeforeDialogOpened = document.activeElement as HTMLElement | null;
     this.ref ??= this.createOverlay();
     this.ref.attach(new TemplatePortal(this.panel(), this.vcr));
-    afterNextRender(() => this.focusInitialElementThenFirstFormFieldThenFooterButton(), { injector: this.injector });
+    afterNextRender(() => {
+      this.focusInitialElementThenFirstFormFieldThenFooterButton();
+      this.focusFirstFormFieldOncePresentUnlessFocusMoved();
+    }, { injector: this.injector });
   }
 
   private focusInitialElementThenFirstFormFieldThenFooterButton(): void {
-    const panel = this.ref?.overlayElement;
-    if (!panel) return;
-    const firstTabbable = (selector: string) =>
-      Array.from(panel.querySelectorAll<HTMLElement>(selector)).find((el) => this.checker.isFocusable(el) && this.checker.isTabbable(el));
     const target =
-      panel.querySelector<HTMLElement>('[cdkFocusInitial]') ??
-      firstTabbable('.gr-dialog__content :is(input, select, textarea)') ??
-      firstTabbable('.gr-dialog__footer :is(button, a[href])') ??
-      firstTabbable('button, a[href], input, select, textarea, [tabindex]');
+      this.ref?.overlayElement.querySelector<HTMLElement>('[cdkFocusInitial]') ??
+      this.firstTabbable(formFieldSelector) ??
+      this.firstTabbable('.gr-dialog__footer :is(button, a[href])') ??
+      this.firstTabbable('button, a[href], input, select, textarea, [tabindex]');
     target?.focus();
+  }
+
+  private focusFirstFormFieldOncePresentUnlessFocusMoved(): void {
+    const panel = this.ref?.overlayElement;
+    if (!panel?.querySelector('.gr-dialog__content [aria-busy="true"]') || this.firstTabbable(formFieldSelector)) return;
+    const focused = document.activeElement;
+    this.contentObserver = new MutationObserver(() => {
+      const moved = document.activeElement !== focused;
+      const field = this.firstTabbable(formFieldSelector);
+      if (!moved && !field) return;
+      this.contentObserver?.disconnect();
+      if (!moved) field?.focus();
+    });
+    this.contentObserver.observe(panel, { childList: true, subtree: true });
+  }
+
+  private firstTabbable(selector: string): HTMLElement | undefined {
+    return Array.from(this.ref?.overlayElement.querySelectorAll<HTMLElement>(selector) ?? [])
+      .find((el) => this.checker.isFocusable(el) && this.checker.isTabbable(el));
   }
 
   private createOverlay(): OverlayRef {
@@ -214,6 +235,7 @@ export class DialogComponent implements OnDestroy {
 
   private detach(): void {
     if (this.leaving || !this.ref?.hasAttached()) return;
+    this.contentObserver?.disconnect();
     this.leaving = true;
     detachAnimated(this.ref, () => {
       this.leaving = false;

@@ -58,6 +58,26 @@ describe('MessageService and ToastComponent', () => {
     expect(items()).toHaveLength(0);
   });
 
+  it('runs the action of a message once and closes the message', () => {
+    const { fixture, service, items } = render();
+    const undo = vi.fn();
+    service.add({ summary: 'Saved: ISC', life: 0, action: { label: 'Undo', command: undo } });
+    fixture.detectChanges();
+    const button = items()[0].querySelector('.gr-toast__action') as HTMLButtonElement;
+    expect(button.textContent?.trim()).toBe('Undo');
+    button.click();
+    fixture.detectChanges();
+    expect(undo).toHaveBeenCalledTimes(1);
+    expect(items()).toHaveLength(0);
+  });
+
+  it('shows no action button on a message without an action', () => {
+    const { fixture, service, items } = render();
+    service.add({ summary: 'Saved', life: 0 });
+    fixture.detectChanges();
+    expect(items()[0].querySelector('.gr-toast__action')).toBeNull();
+  });
+
   it('expires a message after its life elapses', async () => {
     const { fixture, service, items } = render();
     service.add({ summary: 'Transient', life: 10 });
@@ -93,6 +113,15 @@ describe('MessageService and ToastComponent', () => {
     it('keeps the default place when the page header is scrolled under the app header', () => {
       fakeHeader('main-header', 56);
       fakeHeader('page-layout__header', 20);
+      const { fixture, service } = render();
+      service.add({ summary: 'Saved', life: 0 });
+      fixture.detectChanges();
+      expect(stack(fixture).style.top).toBe('');
+    });
+
+    it('keeps the default place when both headers are scrolled out of the window', () => {
+      fakeHeader('main-header', -300);
+      fakeHeader('page-layout__header', -200);
       const { fixture, service } = render();
       service.add({ summary: 'Saved', life: 0 });
       fixture.detectChanges();

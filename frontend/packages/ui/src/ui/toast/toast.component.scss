@@ -61,10 +61,13 @@
   flex: 1;
   flex-direction: column;
   gap: 2px;
+  min-width: 0;
+  overflow-wrap: anywhere;
 
   span { color: var(--gr-text-secondary); }
 }
 
+.gr-toast__action,
 .gr-toast__close {
   padding: 0;
   background: none;
@@ -73,6 +76,14 @@
   cursor: pointer;
 
   &:hover { color: var(--gr-text-primary); }
+}
+
+.gr-toast__action {
+  color: var(--gr-text-primary);
+  font: inherit;
+  font-weight: 600;
+
+  &:hover { text-decoration: underline; }
 }
 
 @media (prefers-reduced-motion: reduce) {

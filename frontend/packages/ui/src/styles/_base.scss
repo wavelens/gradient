@@ -5,8 +5,17 @@
  */
 
 @use 'variables' as *;
+@use 'mixins' as *;
 
 html {
+  --gr-control-height: 34px;
+  --gr-control-height-sm: 28px;
+
+  @media (max-width: $breakpoint-sm) {
+    --gr-control-height: 40px;
+    --gr-control-height-sm: 40px;
+  }
+
   background-color: var(--gr-surface-sunken);
   scrollbar-gutter: stable;
 }
@@ -60,6 +69,8 @@ body::before {
   pointer-events: none;
 }
 
+body.hide-page-logo::before { display: none; }
+
 * {
   box-sizing: border-box;
 }
@@ -78,7 +89,6 @@ a {
 
 .breadcrumb {
   display: flex;
-  flex-wrap: wrap;
   align-items: center;
   gap: $spacing-xs;
   margin-bottom: $spacing-sm;
@@ -200,6 +210,12 @@ a {
   @include sr-only;
 }
 
+@media (max-width: #{$breakpoint-md - 1px}) {
+  .phone-sr-only { @include sr-only; }
+}
+
+.gr-button-padding-outside { margin-inline: -$spacing-sm; }
+
 @property --gr-scroll-fade-start {
   syntax: '<length>';
   inherits: false;
@@ -220,19 +236,28 @@ a {
   from { --gr-scroll-fade-end: #{$spacing-xl}; }
 }
 
+@mixin scroll-fade($direction, $axis) {
+  mask-image: linear-gradient(
+    $direction,
+    transparent,
+    black var(--gr-scroll-fade-start),
+    black calc(100% - var(--gr-scroll-fade-end)),
+    transparent
+  );
+  animation: gr-scroll-fade-start linear both, gr-scroll-fade-end linear both;
+  animation-timeline: scroll(self $axis);
+  animation-range: 0 $spacing-xl, calc(100% - #{$spacing-xl}) 100%;
+}
+
 // Items that are cut off at a scrollable edge fade out. The row can look like more items continue there instead of clipped text.
 @supports (animation-timeline: scroll()) {
-  .gr-scroll-fade-row {
-    mask-image: linear-gradient(
-      to right,
-      transparent,
-      black var(--gr-scroll-fade-start),
-      black calc(100% - var(--gr-scroll-fade-end)),
-      transparent
-    );
-    animation: gr-scroll-fade-start linear both, gr-scroll-fade-end linear both;
-    animation-timeline: scroll(self inline);
-    animation-range: 0 $spacing-xl, calc(100% - #{$spacing-xl}) 100%;
+  :where(.gr-scroll-fade-row:not(gr-table), .gr-scroll-fade-row > .gr-table__scroll) { @include scroll-fade(to right, inline); }
+  .gr-scroll-fade-column { @include scroll-fade(to bottom, block); }
+
+  .gr-scroll-fade-column-end {
+    @include scroll-fade(to bottom, block);
+
+    animation-name: none, gr-scroll-fade-end;
   }
 }
 
@@ -254,9 +279,9 @@ a {
   }
 }
 
-// Buttons in these groups keep only their icon on phones, the label stays for assistive tech.
-@media (max-width: $breakpoint-sm) {
+@mixin hide-button-label {
   .phone-icon-buttons .gr-button:has(.gr-button__icon) {
+    min-width: var(--gr-control-height-sm);
     padding: 0 $spacing-sm;
   }
 
@@ -264,6 +289,10 @@ a {
     @include sr-only;
   }
 }
+
+// Buttons in these groups show only icons on smartphones and in narrow lists. Labels remain for assistive technology.
+@media (max-width: $breakpoint-sm) { @include hide-button-label; }
+@container bordered-row-list (max-width: 40rem) { @include hide-button-label; }
 
 .joined-button-pair {
   display: inline-flex;
@@ -401,6 +430,38 @@ input[type="radio"] {
   }
 }
 
+summary {
+  display: flex;
+  align-items: center;
+  gap: $spacing-sm;
+  width: fit-content;
+  max-width: 100%;
+  padding-block: $spacing-xs;
+  color: var(--gr-text-secondary);
+  font-size: $font-size-sm;
+  cursor: pointer;
+
+  &::-webkit-details-marker { display: none; }
+
+  &::before {
+    content: '';
+    flex-shrink: 0;
+    width: 0.4rem;
+    height: 0.4rem;
+    margin-inline: 0.2rem;
+    border: solid currentcolor;
+    border-width: 0 1.5px 1.5px 0;
+    transform: rotate(-45deg);
+    transition: transform $transition-fast;
+  }
+
+  &:hover { color: var(--gr-text-primary); }
+
+  @media (max-width: $breakpoint-sm) { min-height: $control-height; }
+}
+
+details[open] > summary::before { transform: translateY(-0.1rem) rotate(45deg); }
+
 select:disabled,
 textarea:disabled {
   cursor: not-allowed;
@@ -507,6 +568,8 @@ div[slot='action'],
 
 [grDialogFooter] {
   display: flex;
+  flex: 1;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: flex-end;
   gap: $spacing-sm;

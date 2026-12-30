@@ -39,9 +39,13 @@ export const PALETTE: Record<string, string> = {
   '--gr-gray-750': '#333d49',
   '--gr-gray-700': '#2d333b',
   '--gr-gray-720': '#3f4a57',
+  '--gr-gray-600': '#555555',
   '--gr-gray-400': '#818181',
+  '--gr-gray-375': '#939393',
+  '--gr-gray-360': '#a4a4a4',
   '--gr-gray-350': '#aab3bd',
   '--gr-gray-300': '#c2c9d1',
+  '--gr-gray-275': '#ccd6e1',
   '--gr-gray-200': '#d0d7de',
   '--gr-gray-250': '#7d8898',
   '--gr-gray-100': '#eaeef2',
@@ -98,6 +102,15 @@ export const PALETTE: Record<string, string> = {
   '--gr-purple-400': '#a78bfa',
   '--gr-purple-300': '#c084fc',
   '--gr-cyan-800': '#0b7285',
+  '--gr-sky-800': '#20548a',
+  '--gr-sky-600': '#2c7caa',
+  '--gr-teal-600': '#2c9171',
+  '--gr-teal-450': '#56b390',
+  '--gr-violet-600': '#876eb2',
+  '--gr-violet-400': '#a78cd1',
+  '--gr-rose-700': '#8b3f49',
+  '--gr-rose-500': '#b0605e',
+  '--gr-amber-600': '#c28100',
 };
 
 /// Layer 2. Every value is a palette key, never a literal, so a theme is a pure remap.
@@ -131,6 +144,7 @@ export const DARK_ROLES: Record<string, string> = {
   '--gr-status-warning-text': '--gr-amber-500',
   '--gr-status-warning-hover': '--gr-amber-550',
   '--gr-status-warning-fg': '--gr-black',
+  '--gr-status-action-needed': '--gr-amber-500',
   '--gr-status-info': '--gr-blue-400',
   '--gr-status-info-text': '--gr-blue-300',
   '--gr-graph-success': '--gr-green-400',
@@ -146,6 +160,12 @@ export const DARK_ROLES: Record<string, string> = {
   '--gr-chart-purple': '--gr-purple-400',
   '--gr-chart-pink': '--gr-pink-400',
   '--gr-chart-teal': '--gr-teal-400',
+  '--gr-chart-category-1': '--gr-sky-600',
+  '--gr-chart-category-2': '--gr-teal-450',
+  '--gr-chart-category-3': '--gr-violet-400',
+  '--gr-chart-category-4': '--gr-rose-500',
+  '--gr-chart-other': '--gr-gray-275',
+  '--gr-chart-no-license': '--gr-amber-500',
 };
 
 export const LIGHT_ROLES: Record<string, string> = {
@@ -178,6 +198,7 @@ export const LIGHT_ROLES: Record<string, string> = {
   '--gr-status-warning-text': '--gr-amber-900',
   '--gr-status-warning-hover': '--gr-amber-900',
   '--gr-status-warning-fg': '--gr-white',
+  '--gr-status-action-needed': '--gr-amber-500',
   '--gr-status-info': '--gr-blue-700',
   '--gr-status-info-text': '--gr-blue-900',
   '--gr-graph-success': '--gr-green-600',
@@ -193,6 +214,12 @@ export const LIGHT_ROLES: Record<string, string> = {
   '--gr-chart-purple': '--gr-purple-500',
   '--gr-chart-pink': '--gr-pink-700',
   '--gr-chart-teal': '--gr-teal-700',
+  '--gr-chart-category-1': '--gr-sky-800',
+  '--gr-chart-category-2': '--gr-teal-600',
+  '--gr-chart-category-3': '--gr-violet-600',
+  '--gr-chart-category-4': '--gr-rose-700',
+  '--gr-chart-other': '--gr-slate-500',
+  '--gr-chart-no-license': '--gr-amber-600',
 };
 
 export const SEMANTIC_ROLES: readonly RoleDoc[] = [
@@ -225,6 +252,7 @@ export const SEMANTIC_ROLES: readonly RoleDoc[] = [
   { name: '--gr-status-warning', usage: 'Warnings and degraded states' },
   { name: '--gr-status-warning-hover', usage: 'Hover state for warning surfaces' },
   { name: '--gr-status-warning-fg', usage: 'Text and icons on a warning background' },
+  { name: '--gr-status-action-needed', usage: 'Badge fill for states that need user action.' },
   { name: '--gr-status-info-text', usage: 'Label on a tinted info badge or banner' },
   { name: '--gr-status-info', usage: 'Informational badges and links' },
   { name: '--gr-graph-success', usage: 'Success for charts, progress bars, status icons, and row edges.' },
@@ -240,6 +268,12 @@ export const SEMANTIC_ROLES: readonly RoleDoc[] = [
   { name: '--gr-chart-purple', usage: 'Chart, no status: purple' },
   { name: '--gr-chart-pink', usage: 'Chart, no status: pink' },
   { name: '--gr-chart-teal', usage: 'Chart, no status: teal' },
+  { name: '--gr-chart-category-1', usage: 'Chart, no status: first color for categories such as licenses' },
+  { name: '--gr-chart-category-2', usage: 'Chart, no status: second color for categories such as licenses' },
+  { name: '--gr-chart-category-3', usage: 'Chart, no status: third color for categories such as licenses' },
+  { name: '--gr-chart-category-4', usage: 'Chart, no status: fourth color for categories such as licenses' },
+  { name: '--gr-chart-other', usage: 'Chart, no status: all categories after the fourth, counted together' },
+  { name: '--gr-chart-no-license', usage: 'Chart, no status: packages without a license' },
 ] as const;
 
 export function resolveRole(role: string, theme: 'dark' | 'light'): string {

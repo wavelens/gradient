@@ -6,11 +6,13 @@
 
 @use '../../styles/variables' as *;
 
+:host { display: contents; }
+
 .gr-dialog {
   display: flex;
   flex-direction: column;
   max-width: calc(100vw - #{$spacing-xl});
-  max-height: calc(100vh - #{$spacing-xl});
+  max-height: calc(100dvh - #{$spacing-xl});
   background: var(--gr-surface-raised);
   border: 1px solid var(--gr-border-subtle);
   border-radius: $border-radius-md;
@@ -37,6 +39,8 @@
 
 .gr-dialog__close {
   display: inline-flex;
+  align-items: center;
+  justify-content: center;
   padding: $spacing-xs;
   background: none;
   border: 0;
@@ -45,6 +49,12 @@
   cursor: pointer;
 
   &:hover { background: var(--gr-surface-hover); color: var(--gr-text-primary); }
+
+  @media (max-width: $breakpoint-sm) {
+    width: $control-height;
+    height: $control-height;
+    margin: (-$spacing-sm) (-$spacing-sm) (-$spacing-sm) 0;
+  }
 }
 
 .gr-dialog__content {

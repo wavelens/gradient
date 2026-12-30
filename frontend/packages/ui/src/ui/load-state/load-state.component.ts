@@ -57,7 +57,7 @@ const REFUSAL_TITLES = { forbidden: 'No access', missing: 'Not found or access d
       }
       @case ('error') {
         <gr-empty-state class="gr-load-state__error" [icon]="refusal() ? 'lock' : 'cloud_off'"
-          [title]="refusal() ? refusalTitles[refusal()!] : errorTitle()" [message]="errorText()" [flat]="flat()">
+          [title]="refusal() ? refusalTitles[refusal()!] : errorTitle()" [message]="errorText()" [flat]="flat()" [titleAsParagraph]="titleAsParagraph()">
           @if (!refusal()) {
             <button slot="action" grButton label="Try Again" icon="refresh" severity="secondary" (click)="retry.emit()"></button>
           }
@@ -65,7 +65,7 @@ const REFUSAL_TITLES = { forbidden: 'No access', missing: 'Not found or access d
       }
       @case ('empty') {
         @if (emptyTitle(); as title) {
-          <gr-empty-state [icon]="emptyIcon()" [title]="title" [message]="emptyMessage()" [flat]="flat()">
+          <gr-empty-state [icon]="emptyIcon()" [title]="title" [message]="emptyMessage()" [flat]="flat()" [titleAsParagraph]="titleAsParagraph()">
             <ng-container ngProjectAs="[slot=action]"><ng-content select="[slot=empty-action]" /></ng-container>
           </gr-empty-state>
         } @else {
@@ -90,6 +90,7 @@ export class LoadStateComponent {
   emptyTitle = input<string>();
   emptyMessage = input<string>();
   flat = input(false, { transform: booleanAttribute });
+  titleAsParagraph = input(false, { transform: booleanAttribute });
   retry = output<void>();
   protected readonly refusalTitles = REFUSAL_TITLES;
 

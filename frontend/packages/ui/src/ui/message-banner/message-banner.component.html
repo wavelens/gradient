@@ -12,6 +12,7 @@
     }
     <ng-content></ng-content>
   </span>
+  <span class="message-banner__action"><ng-content select="[slot=action]"></ng-content></span>
   @if (showCloseButton()) {
     <button type="button" class="message-banner__close" [attr.aria-label]="'Dismiss: ' + (heading() ?? 'message')" (click)="closeButtonClicked.emit()">
       <gr-icon name="close" size="sm" />

@@ -18,9 +18,13 @@
   --gr-gray-750: #333d49;
   --gr-gray-700: #2d333b;
   --gr-gray-720: #3f4a57;
+  --gr-gray-600: #555555;
   --gr-gray-400: #818181;
+  --gr-gray-375: #939393;
+  --gr-gray-360: #a4a4a4;
   --gr-gray-350: #aab3bd;
   --gr-gray-300: #c2c9d1;
+  --gr-gray-275: #ccd6e1;
   --gr-gray-200: #d0d7de;
   --gr-gray-250: #7d8898;
   --gr-gray-100: #eaeef2;
@@ -77,6 +81,15 @@
   --gr-purple-400: #a78bfa;
   --gr-purple-300: #c084fc;
   --gr-cyan-800: #0b7285;
+  --gr-sky-800: #20548a;
+  --gr-sky-600: #2c7caa;
+  --gr-teal-600: #2c9171;
+  --gr-teal-450: #56b390;
+  --gr-violet-600: #876eb2;
+  --gr-violet-400: #a78cd1;
+  --gr-rose-700: #8b3f49;
+  --gr-rose-500: #b0605e;
+  --gr-amber-600: #c28100;
 }
 
 @mixin dark-roles {
@@ -110,6 +123,7 @@
   --gr-status-warning-text: var(--gr-amber-500);
   --gr-status-warning-hover: var(--gr-amber-550);
   --gr-status-warning-fg: var(--gr-black);
+  --gr-status-action-needed: var(--gr-amber-500);
   --gr-status-info: var(--gr-blue-400);
   --gr-status-info-text: var(--gr-blue-300);
   --gr-graph-success: var(--gr-green-400);
@@ -125,6 +139,12 @@
   --gr-chart-purple: var(--gr-purple-400);
   --gr-chart-pink: var(--gr-pink-400);
   --gr-chart-teal: var(--gr-teal-400);
+  --gr-chart-category-1: var(--gr-sky-600);
+  --gr-chart-category-2: var(--gr-teal-450);
+  --gr-chart-category-3: var(--gr-violet-400);
+  --gr-chart-category-4: var(--gr-rose-500);
+  --gr-chart-other: var(--gr-gray-275);
+  --gr-chart-no-license: var(--gr-amber-500);
   --gr-shadow-raised: inset 0 1px 0 rgb(255 255 255 / 0.05);
   --gr-shadow-overlay: 0 8px 24px rgb(0 0 0 / 0.55), 0 0 0 1px rgb(255 255 255 / 0.07);
   --gr-shadow-modal: 0 20px 48px rgb(0 0 0 / 0.65), 0 0 0 1px rgb(255 255 255 / 0.09);
@@ -162,6 +182,7 @@
   --gr-status-warning-text: var(--gr-amber-900);
   --gr-status-warning-hover: var(--gr-amber-900);
   --gr-status-warning-fg: var(--gr-white);
+  --gr-status-action-needed: var(--gr-amber-500);
   --gr-status-info: var(--gr-blue-700);
   --gr-status-info-text: var(--gr-blue-900);
   --gr-graph-success: var(--gr-green-600);
@@ -177,6 +198,12 @@
   --gr-chart-purple: var(--gr-purple-500);
   --gr-chart-pink: var(--gr-pink-700);
   --gr-chart-teal: var(--gr-teal-700);
+  --gr-chart-category-1: var(--gr-sky-800);
+  --gr-chart-category-2: var(--gr-teal-600);
+  --gr-chart-category-3: var(--gr-violet-600);
+  --gr-chart-category-4: var(--gr-rose-700);
+  --gr-chart-other: var(--gr-slate-500);
+  --gr-chart-no-license: var(--gr-amber-600);
   --gr-shadow-raised: 0 1px 2px rgb(31 35 40 / 0.08);
   --gr-shadow-overlay: 0 8px 24px rgb(31 35 40 / 0.16);
   --gr-shadow-modal: 0 20px 48px rgb(31 35 40 / 0.24);

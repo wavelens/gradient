@@ -30,6 +30,8 @@
   margin: 0 0 $spacing-sm 0;
 }
 
+p.empty-title { font-weight: 700; }
+
 .empty-message {
   font-size: $font-size-md;
   color: var(--gr-text-secondary);

@@ -30,6 +30,20 @@
     overflow-wrap: anywhere;
   }
 
+  &__action {
+    flex-shrink: 0;
+
+    &:empty { display: none; }
+
+    @media (max-width: $breakpoint-md - 1px) { flex-basis: 100%; }
+  }
+
+  @media (max-width: $breakpoint-md - 1px) {
+    &:has(> .message-banner__action:not(:empty)) { flex-wrap: wrap; }
+
+    &:has(> .message-banner__action:not(:empty)) .message-banner__content { flex-basis: 70%; }
+  }
+
   &--compact {
     margin-bottom: 0;
     padding: $spacing-sm $spacing-md;

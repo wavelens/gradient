@@ -31,6 +31,7 @@ export interface Message {
   detail?: string;
   life?: number;
   key?: string;
+  action?: { label: string; command: () => void };
 }
 
 export type BadgeSeverity = 'neutral' | 'success' | 'danger' | 'warning' | 'info';

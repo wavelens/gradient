@@ -5,6 +5,7 @@
  */
 
 @use '../../styles/variables' as *;
+@use '../../styles/mixins' as *;
 
 :host {
   display: block;
@@ -50,16 +51,7 @@ table {
     text-align: right;
   }
 
-  thead th {
-    background: var(--gr-surface-hover);
-    color: var(--gr-text-secondary);
-    font-family: $font-family-mono;
-    font-size: $font-size-xs;
-    font-weight: 400;
-    letter-spacing: 0.02em;
-    text-transform: uppercase;
-    white-space: nowrap;
-  }
+  thead th { @include column-heading; }
 
   tbody:last-of-type tr:last-child > * {
     border-bottom: 0;
