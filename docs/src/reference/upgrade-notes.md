@@ -5,9 +5,16 @@ SPDX-License-Identifier: AGPL-3.0-only
 
 # Upgrade Notes
 
-The sections for each release cover only the work that admins do after an upgrade, and the changes that users see. New features are in the release notes.
+The sections for each release deal only with admin work before, during and after an upgrade and with the changes users see. Release notes list new features.
 
 ## 2.2
+
+### Upgrade Order
+
+1. Back up the database, secret files and state directory (see [Back Up and Restore](../guides/back-up-and-restore.md)). This backup is the only way back to 2.1.
+2. Stop all 2.1 servers.
+3. Upgrade servers and workers at the same time. Workers need OpenSSH 10.0 or later.
+4. Upgrade proxies last. New proxies reject servers and workers from the old release.
 
 ### API Key Permissions per Project and Cache
 
@@ -30,6 +37,8 @@ The sections for each release cover only the work that admins do after an upgrad
 - New `.drv` files now keep their text in a new database table, `derivation_text`. They no longer exist as NAR files in the NAR store.
 - The database is the only place with these texts. Include the database in every backup, see [Back Up and Restore](../guides/back-up-and-restore.md). A new evaluation can create lost texts again.
 - `.drv` files from older releases stay readable in the NAR store.
+- A withdrawal of a `.drv` file from a cache can also end access to its text through that cache.
+- Evaluations on a worker write `.drv` files to a RAM folder under `/dev/shm` instead of `/nix/store`. 10,000 files need about 60 MiB. When `/dev/shm` is full, new files go to the Nix store. The `eval.maxMemory` option doesn't count these files.
 - Do not start an older release on the migrated database. The backup from before the upgrade is the only way back.
 - Nix clients can send a `.drv` file over SSH again after an evaluation recorded the same file.
 - Evaluations fail when their worker is not active in the project or in the team at the time of the report. Evaluations also fail when a team worker has a registration in the project, even an inactive one. Correct the registration or start the evaluation again on a different worker.
@@ -61,8 +70,9 @@ The sections for each release cover only the work that admins do after an upgrad
 ### Transfer Costs in the Build Score
 
 - This release removed option `scheduler.storageBacklogSecs`. Hosts on NixOS that still set this option fail at evaluation time. Servers that start with the removed flag `--scheduler-storage-backlog-secs` stop immediately with an error about an unknown argument. Servers ignore `GRADIENT_SCHEDULER_STORAGE_BACKLOG_SECS` in the environment. Remove all three from the configuration.
-- Builds with a large transfer now wait while too many other large transfers are due. Each second of storage time for those transfers also costs 1 point. The builds on the critical path never wait for transfers. See [Transfer Limits](scheduler-policies.md#transfer-limits).
+- Builds with a large transfer now wait while too many other large transfers are due. Each second of storage time for those transfers also costs 1 point. The builds on the critical path never wait for transfers. Prioritized builds wait only for transfers of other prioritized builds. Uploads still in the queue of the storage also count. See [Transfer Limits](scheduler-policies.md#transfer-limits).
 - Full transfer slots no longer lower the score of a build. The server can still limit the uploads at the same time with `upload.concurrency` and `upload.bytesBudget`.
+- Two metrics changed meaning. Adjust any alerts that use them. The window for `gradient_storage_backlog_seconds{direction="upload"}` changed from 120 seconds to 20 seconds. The meaning of `gradient_builds_held_by_transfer_limit` changed to cover builds that `TransferLimitRule` can reject or lower below a score of 0.
 
 ### Worker Settings Check
 
@@ -543,6 +553,7 @@ Changes that give code or people access to project secrets need the new project 
 - Evaluations fail for `path:` inputs that point outside the Nix store and for local submodules of a remote repository.
 - **Private addresses:** Workers reject flake inputs and `builtin:fetchurl` downloads whose hosts resolve to private addresses. Projects that include inputs from internal Git servers or internal web servers must add those hosts to `outbound.allowedNonPublicNetworkTargets` before the upgrade. Pull requests from forks that await approval get no exception. Checks only cover the first address. Redirects and submodules inside Nix can reach a private address without the filter `services.gradient.worker.allowedPrivateNetworks`. Loopback addresses of the worker host stay reachable even with the filter.
 - **Download limits:** Workers stop downloading flake inputs after one hour or 64 GiB. Workers stop build jobs one hour after the build timeout and that hour includes downloads and uploads. Builds that hit the time limit stay failed until a user retry.
+- **Kept repositories:** Workers now keep up to 2 GiB of data from Git repositories in `<baseDir>/repositories`. Workers delete this directory each time they start. Don't store other files there.
 - **SSH limit:** Workers now provide the project SSH key only to project-approved hosts and repositories. Flake inputs and submodules follow the same restriction.
 - **OpenSSH version:** Workers require OpenSSH 10.0 or newer. NixOS 25.05 and newer include this version. Older OpenSSH versions cause input fetching to fail with an error about the required OpenSSH version.
 - **Older workers:** Upgrade workers together with the server. Workers from earlier releases present the project SSH key to every SSH host that a submodule names. New workers with an older server can fetch private submodules over SSH only from the repository of the input itself. Other private submodules over SSH fail until the server upgrade.
@@ -610,6 +621,7 @@ Changes that give code or people access to project secrets need the new project 
 - Fetches that use HTTPS credentials need a worker with the `secrets` capability. Evaluations of such tasks wait for such a worker.
 - Repository URLs in the state file still accept logins and trigger a warning. Move the logins to `git_https_credentials` before the next release.
 - Checks of the state file now cover the full repository URL. URLs with a wrong port or an unknown scheme stop the server at startup. `ssh://` URLs are valid.
+- Tasks fail evaluation if their repository URL has two host candidates (for example, a second `@`). Fix the task URL. See [Unclear Hosts](../concepts/projects-and-tasks.md#repository-url).
 
 ### Hosts for Git Credentials
 
