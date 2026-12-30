@@ -12,13 +12,17 @@ use gradient_db::graph::can_start::ParentWithPendingInput;
 use gradient_db::lookup::{by_id, by_ids};
 use tracing::{info, warn};
 
+use gradient_db::DbContext;
 use gradient_db::evaluations::compute_pipeline::{
-    MissingResultTarget, collect_pending_derivations,
+    RequestedResultsPresence, all_step_results_stored, record_uncached_path,
 };
 use gradient_db::scheduling::assignment_record::{
-    eval_attempts, exec_job_of_continuation_key, finish_dispatched_job,
+    SbomJobKeyParts, count_sbom_job_worker_assignments, exec_job_of_continuation_key,
+    finish_dispatched_job, sbom_outputs_job_of_key,
 };
-use gradient_db::status::update_evaluation_status;
+use gradient_db::status::{
+    EvaluationFailure, update_evaluation_status, update_evaluation_status_with_error,
+};
 use gradient_entity::build::BuildStatus;
 use gradient_entity::dispatched_job::DispatchedJobOutcome;
 use gradient_entity::evaluation::EvaluationStatus;
@@ -28,18 +32,33 @@ use gradient_graph::{
     SubstituteLog, Transition,
 };
 use gradient_types::*;
-use gradient_wire::types::{BuildFailureKind, BuildMetrics, BuildOutput};
+use gradient_wire::types::{BuildFailureKind, BuildMetrics, BuildOutput, FlakeSource, FlakeStep};
 
 use super::timeline::failed_job_outcome;
 use crate::actor::SchedulerMsg;
 use crate::cluster::{Failure, MemberReport};
 use crate::exec_secrets::SecretResolutionError;
-use crate::jobs::{
-    PendingComputeJob, PendingEvalJob, PendingJob, parse_eval_job_key, sbom_outputs_job_key,
-};
+use crate::jobs::{PendingComputeJob, PendingEvalJob, PendingJob, parse_eval_job_key};
 use crate::{ReportedTimeline, Scheduler};
 
 const SBOM_OUTPUTS_JOB_MAX_ATTEMPTS: u64 = 3;
+
+pub(crate) const fn sbom_outputs_job_attempts_used_up(attempts: u64) -> bool {
+    attempts >= SBOM_OUTPUTS_JOB_MAX_ATTEMPTS
+}
+
+pub(crate) async fn fail_sbom_evaluation(
+    db: &DbContext,
+    evaluation: EvaluationId,
+    failure: &EvaluationFailure<'_>,
+) -> Result<()> {
+    let evaluation = by_id::<EEvaluation, _>(&db.worker_db, evaluation).await?;
+    if let Some(evaluation) = evaluation.filter(|e| !e.status.is_terminal()) {
+        update_evaluation_status_with_error(db, evaluation, EvaluationStatus::Failed, failure)
+            .await?;
+    }
+    Ok(())
+}
 
 const MAX_BUILD_PRODUCTS_PER_REPORT: usize = 1_000;
 
@@ -49,8 +68,28 @@ pub struct DispatchedJobCompletion {
     pub received_at: NaiveDateTime,
 }
 
+fn failure_kind_for_retry(job: &PendingEvalJob, reported: BuildFailureKind) -> BuildFailureKind {
+    let reads_descriptions = job
+        .job
+        .steps
+        .iter()
+        .any(|step| matches!(step, FlakeStep::EvaluateDependencyDescriptions(_)));
+    let is_from_stored_source = matches!(job.job.source, FlakeSource::Cached { .. });
+    match reported {
+        BuildFailureKind::Permanent | BuildFailureKind::InputsUnavailable
+            if reads_descriptions && is_from_stored_source =>
+        {
+            BuildFailureKind::Transient
+        }
+        kind => kind,
+    }
+}
+
 impl Scheduler {
     pub async fn handle_build_status_update(&self, build_id_str: &str, worker_id: &str) {
+        if sbom_outputs_job_of_key(build_id_str).is_some() {
+            return;
+        }
         let derivation_build = match build_id_str.parse::<DerivationBuildId>() {
             Ok(id) => id,
             Err(_) => {
@@ -126,6 +165,9 @@ impl Scheduler {
         metrics: Option<BuildMetrics>,
         substituted: bool,
     ) -> Result<()> {
+        if sbom_outputs_job_of_key(job_id).is_some() {
+            return Ok(());
+        }
         let (worker, job) = (worker_id.to_owned(), job_id.to_owned());
         let accepted = self
             .call(|reply| SchedulerMsg::AcceptFirstActiveBuildOutputReport {
@@ -413,18 +455,28 @@ impl Scheduler {
     }
 
     async fn on_sbom_outputs_job_complete(&self, job: &PendingComputeJob) -> Result<()> {
-        let target = MissingResultTarget::Derivation {
-            evaluation: job.evaluation_id,
-            derivation: job.derivation,
+        let key = job.job_key();
+        let Some(parts) = sbom_outputs_job_of_key(&key) else {
+            warn!(%key, "invalid key of an SBOM job");
+            return Ok(());
         };
-        match collect_pending_derivations(&self.db.worker_db, target).await {
-            Ok(missing) if missing.is_empty() => Ok(()),
-            Ok(_) => {
-                self.fail_evaluation_permanently(
-                    job.evaluation_id,
-                    "The worker finished the job, but it did not report every requested result for the derivation outputs.".into(),
-                )
-                .await
+        let stored = all_step_results_stored(
+            &self.db.worker_db,
+            job.project_id,
+            &parts.store_hash,
+            &job.job.steps,
+        )
+        .await;
+        match stored {
+            Ok(RequestedResultsPresence::AllStored) => Ok(()),
+            Ok(RequestedResultsPresence::NoTrustedCopy) => {
+                info!(evaluation_id = %job.evaluation_id, store_hash = %parts.store_hash, "Cache cleanup deleted the stored copy of this store path before the worker finished the job.");
+                self.end_or_requeue_sbom_attempt(job, &parts, None).await
+            }
+            Ok(RequestedResultsPresence::SomeMissing) => {
+                let error = "The worker finished the job, but it did not report every requested result for the derivation outputs.";
+                self.end_or_requeue_sbom_attempt(job, &parts, Some(error.to_owned()))
+                    .await
             }
             Err(e) => {
                 warn!(evaluation_id = %job.evaluation_id, derivation = %job.derivation, error = %e, "Unable to determine whether the worker reported all requested results for the derivation outputs.");
@@ -444,19 +496,46 @@ impl Scheduler {
         ) {
             return Ok(());
         }
-        if failure.kind != BuildFailureKind::Permanent {
-            let job_key = sbom_outputs_job_key(job.evaluation_id, job.derivation);
-            match eval_attempts(&self.db.worker_db, &job_key).await {
-                Ok(attempts) if attempts.without_lost_workers >= SBOM_OUTPUTS_JOB_MAX_ATTEMPTS => {}
-                Ok(_) => return Ok(()),
-                Err(e) => {
-                    warn!(evaluation_id = %job.evaluation_id, derivation = %job.derivation, error = %e, "Failed to count previous attempts for the SBOM evaluation job.");
-                    return Ok(());
-                }
+        let is_final = matches!(
+            failure.kind,
+            BuildFailureKind::Permanent | BuildFailureKind::Timeout
+        );
+        let parts = sbom_outputs_job_of_key(&job.job_key()).filter(|_| !is_final);
+        let Some(parts) = parts else {
+            let failure = EvaluationFailure::ReportedByWorker(&failure.error);
+            return fail_sbom_evaluation(&self.db, job.evaluation_id, &failure).await;
+        };
+        let is_in_no_cache = matches!(
+            failure.kind,
+            BuildFailureKind::InputsUnavailable | BuildFailureKind::SubstituteUnavailable
+        );
+        let error = (!is_in_no_cache).then(|| failure.error.clone());
+        self.end_or_requeue_sbom_attempt(job, &parts, error).await
+    }
+
+    async fn end_or_requeue_sbom_attempt(
+        &self,
+        job: &PendingComputeJob,
+        parts: &SbomJobKeyParts,
+        error: Option<String>,
+    ) -> Result<()> {
+        let db = &self.db.worker_db;
+        match count_sbom_job_worker_assignments(db, &job.job_key()).await {
+            Ok(attempts) if sbom_outputs_job_attempts_used_up(attempts.ended_by_worker) => {}
+            Ok(_) => return Ok(()),
+            Err(e) => {
+                warn!(evaluation_id = %job.evaluation_id, derivation = %job.derivation, error = %e, "Failed to count previous attempts for the SBOM evaluation job.");
+                return Ok(());
             }
         }
-        self.fail_evaluation_permanently(job.evaluation_id, failure.error.clone())
+        if let Some(error) = error {
+            let failure = EvaluationFailure::ReportedByWorker(&error);
+            return fail_sbom_evaluation(&self.db, job.evaluation_id, &failure).await;
+        }
+        info!(evaluation_id = %job.evaluation_id, store_hash = %parts.store_hash, "No cache offered this store path. The SBOM evaluation continues without that path.");
+        record_uncached_path(db, parts.evaluation, &parts.store_hash)
             .await
+            .map_err(Into::into)
     }
 
     pub(crate) async fn fail_evaluation_permanently(
@@ -613,7 +692,7 @@ impl Scheduler {
                     .transition(Transition::EvalFailed {
                         evaluation: j.evaluation_id,
                         error,
-                        kind: failure.kind,
+                        kind: failure_kind_for_retry(&j, failure.kind),
                         missing_paths: failure.missing_paths.clone(),
                     })
                     .await

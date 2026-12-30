@@ -6,8 +6,9 @@
 
 use gradient_db::lookup::by_id;
 use gradient_db::scheduling::assignment_record::{
-    abandon_open_except_taken_over, eval_attempts, eval_of_key, exec_job_of_continuation_key,
-    exec_job_of_key, select_jobs_ended_by_proxy_worker_removal, shared_build_of_key,
+    SbomJobKeyParts, abandon_open_except_taken_over, count_sbom_job_worker_assignments,
+    eval_attempts, eval_of_key, exec_job_of_continuation_key, exec_job_of_key,
+    sbom_outputs_job_of_key, select_jobs_ended_by_proxy_worker_removal, shared_build_of_key,
 };
 use gradient_db::status::{
     EvaluationFailure, set_evaluation_waiting_without_open_dispatch,
@@ -21,6 +22,7 @@ use gradient_types::*;
 use sea_orm::DbErr;
 use tracing::{info, warn};
 
+use crate::job_handlers::build_status::{fail_sbom_evaluation, sbom_outputs_job_attempts_used_up};
 use crate::jobs::PendingJob;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -154,6 +156,17 @@ async fn requeue_keys_for_cause(
         }
     }
 
+    if cause == OrphanCause::WorkerLost {
+        for key in keys {
+            let Some(job) = sbom_outputs_job_of_key(key) else {
+                continue;
+            };
+            if let Err(e) = record_lost_worker_and_fail_eval(db, key, &job).await {
+                warn!(error = %e, evaluation_id = %job.evaluation, "Failed to set the SBOM evaluation to failed after too many lost workers.");
+            }
+        }
+    }
+
     for evaluation_id in keys.iter().filter_map(|key| eval_of_key(key)) {
         match by_id::<EEvaluation, _>(&db.worker_db, evaluation_id).await {
             Ok(Some(eval))
@@ -190,6 +203,30 @@ async fn requeue_keys_for_cause(
             Err(e) => warn!(error = %e, %evaluation_id, "requeue orphaned eval: load failed"),
         }
     }
+}
+
+async fn record_lost_worker_and_fail_eval(
+    db: &DbContext,
+    key: &str,
+    job: &SbomJobKeyParts,
+) -> anyhow::Result<()> {
+    let lost_connections = count_sbom_job_worker_assignments(&db.worker_db, key)
+        .await?
+        .lost_workers;
+    if !sbom_outputs_job_attempts_used_up(lost_connections) {
+        return Ok(());
+    }
+    let derivation = by_id::<EDerivation, _>(&db.worker_db, job.derivation).await?;
+    let package = derivation.map_or_else(|| job.store_hash.clone(), |derivation| derivation.name);
+    fail_sbom_evaluation(
+        db,
+        job.evaluation,
+        &EvaluationFailure::AllWorkersDisconnected {
+            package: &package,
+            lost_connections,
+        },
+    )
+    .await
 }
 
 pub(crate) async fn park_orphaned_eval(db: &DbContext, eval: MEvaluation) {

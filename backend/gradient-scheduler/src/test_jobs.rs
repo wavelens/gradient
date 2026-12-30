@@ -6,6 +6,7 @@
 
 use std::sync::Arc;
 
+use gradient_entity::evaluation::EvaluationKind;
 use gradient_pool::session_port::{SessionPort, SessionSignal};
 use gradient_types::ids::*;
 use gradient_wire::host_resource_project_access::WorkerResourceProjectAccess;
@@ -101,6 +102,7 @@ pub(crate) fn eval_job(peer: ProjectId) -> PendingEvalJob {
         walk_mode: Default::default(),
         eval_index: 0,
         continuation: None,
+        evaluation_kind: EvaluationKind::Normal,
         flake_fetch_needs_secrets: false,
         derivation_batch_save_failure_message: None,
         allows_project_credentials_and_privileged_actions: true,
@@ -111,12 +113,18 @@ pub(crate) fn sbom_outputs_job(
     evaluation_id: EvaluationId,
     project_id: ProjectId,
 ) -> PendingComputeJob {
+    let derivation = DerivationId::now_v7();
     PendingComputeJob {
-        derivation: DerivationId::now_v7(),
+        derivation,
         evaluation_id,
         project_id,
         job: ComputeJob {
             build: BuildSpec {
+                build_id: crate::jobs::sbom_outputs_job_key(
+                    evaluation_id,
+                    derivation,
+                    crate::cases::A_OUT,
+                ),
                 kind: BuildSpecKind::Download,
                 ..Default::default()
             },

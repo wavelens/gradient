@@ -8,7 +8,14 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
+use gradient_db::audit_log::AuditLogWithEvents;
+use gradient_db::evaluations::ids_of_tasks;
 use gradient_db::lookup::by_id;
+use gradient_db::products::{
+    DeleteRefusal, ProductOwner, begin_delete_task_or_project, clear_failed_delete_fields,
+    delete_task_or_project_with_published_sboms,
+};
+use gradient_db::projects::workers::worker_ids_for_project;
 use gradient_db::scheduling::assignment_record::{abandon_open_assignments, shared_build_of_key};
 use gradient_db::status::{
     BuildRefusal, EvaluationAbortReasonWithUserIdAndReplacementId, EvaluationAborter,
@@ -16,13 +23,17 @@ use gradient_db::status::{
 };
 use gradient_entity::evaluation::AbortReason;
 use gradient_entity::evaluation::EvaluationStatus;
-use gradient_graph::{GcRequest, OrphanCause, Transition};
+use gradient_graph::{GcRequest, OrphanCause, Transition, load_evaluation_reference_ids};
 use gradient_types::*;
+use sea_orm::TransactionTrait;
+use sea_orm::prelude::Uuid;
 use tracing::{info, warn};
 
 use crate::Scheduler;
 use crate::actor::SchedulerMsg;
 use crate::unbuildable::Unbuildable;
+
+const DELETE_MARK_CLEAR_RETRY_WAIT: Duration = Duration::from_secs(1);
 
 fn aborted(evaluation_id: EvaluationId, marked: Result<MEvaluation, sea_orm::DbErr>) -> bool {
     match marked {
@@ -125,6 +136,108 @@ impl Scheduler {
             Ok(())
         })
         .await
+    }
+
+    pub async fn abort_and_delete_task_or_project(
+        self: &Arc<Self>,
+        owner: ProductOwner,
+        confirmed_sbom_count: u64,
+        aborted_by: EvaluationAborter,
+        audit: AuditLogWithEvents,
+    ) -> anyhow::Result<Result<(), DeleteRefusal>> {
+        let scheduler = Arc::clone(self);
+        let run = Uuid::now_v7();
+        let delete = async move {
+            let tx = scheduler.db.worker_db.begin().await?;
+            let server = scheduler.db.server_instance_id;
+            let started =
+                begin_delete_task_or_project(&tx, owner, confirmed_sbom_count, server, run).await?;
+            if started.is_err() {
+                return Ok(started);
+            }
+            tx.commit().await?;
+            scheduler
+                .abort_then_delete_task_or_project(owner, confirmed_sbom_count, aborted_by, audit)
+                .await
+        };
+        self.delete_and_clear_mark_on_failure(owner, run, delete)
+            .await
+    }
+
+    pub(crate) async fn delete_and_clear_mark_on_failure(
+        self: &Arc<Self>,
+        owner: ProductOwner,
+        run: Uuid,
+        delete: impl Future<Output = anyhow::Result<Result<(), DeleteRefusal>>> + Send + 'static,
+    ) -> anyhow::Result<Result<(), DeleteRefusal>> {
+        let scheduler = Arc::clone(self);
+        self.spawn_and_wait(async move {
+            let deleted = scheduler.spawn_and_wait(delete).await;
+            if matches!(deleted, Ok(Ok(()))) {
+                return deleted;
+            }
+            let db = scheduler.db.worker_db.clone();
+            if let Err(error) = clear_failed_delete_fields(&db, owner, run).await {
+                warn!(%error, ?owner, "The delete failed. The server didn't clear the delete mark in the database either. Retries happen every second. No one can delete or move this task or project. It also can't fetch new releases or publish SBOMs while the delete mark is in the database.");
+                let shutdown = scheduler.db.shutdown.clone();
+                scheduler.db.shutdown.spawn(async move {
+                    loop {
+                        tokio::select! {
+                            () = shutdown.cancelled() => return,
+                            () = tokio::time::sleep(DELETE_MARK_CLEAR_RETRY_WAIT) => {}
+                        }
+                        if clear_failed_delete_fields(&db, owner, run).await.is_ok() {
+                            return;
+                        }
+                    }
+                });
+            }
+            deleted
+        })
+        .await
+    }
+
+    async fn abort_then_delete_task_or_project(
+        self: &Arc<Self>,
+        owner: ProductOwner,
+        confirmed_sbom_count: u64,
+        aborted_by: EvaluationAborter,
+        audit: AuditLogWithEvents,
+    ) -> anyhow::Result<Result<(), DeleteRefusal>> {
+        let db = &self.db.worker_db;
+        let (tasks, workers) = match owner {
+            ProductOwner::Task { task, .. } => (vec![task], Vec::new()),
+            ProductOwner::Project(project) => {
+                let tasks = gradient_db::tasks::of_projects(db, vec![project]).await?;
+                let workers = worker_ids_for_project(db, project).await?;
+                (tasks.iter().map(|task| task.id).collect(), workers)
+            }
+        };
+        let evaluations = ids_of_tasks(db, &tasks).await?;
+        self.abort_and_delete_evaluations(evaluations, Some(aborted_by))
+            .await?;
+        let used_by_releases = ids_of_tasks(db, &tasks).await?;
+        let references = load_evaluation_reference_ids(db, &used_by_releases).await?;
+
+        let tx = db.begin().await?;
+        let deleted = delete_task_or_project_with_published_sboms(&tx, owner, confirmed_sbom_count)
+            .await?
+            .map(drop);
+        if deleted.is_err() {
+            return Ok(deleted);
+        }
+        audit.save(&tx).await?;
+        tx.commit().await?;
+
+        audit.log_and_emit(&self.db.events);
+        let cleanup = GcRequest::CleanupDeletedEvaluations(references);
+        if let Err(failure) = self.graph.gc(cleanup).await {
+            warn!(error = %failure.error, ?owner, "The task or project was deleted, but the cleanup after its evaluations failed. Files of its jobs can remain in storage.");
+        }
+        for worker in &workers {
+            self.request_reauth(worker).await;
+        }
+        Ok(deleted)
     }
 
     pub async fn stop_aborted_evaluation(&self, evaluation: EvaluationId, hard_abort: bool) {

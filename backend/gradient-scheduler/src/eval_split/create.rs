@@ -18,6 +18,7 @@ use gradient_entity::dispatched_job::{
     Column as CDispatchedJob, DispatchedJobKind, Entity as EDispatchedJob,
 };
 use gradient_entity::eval_split::{Entity as EEvalSplit, Model as MEvalSplit};
+use gradient_entity::evaluation::EvaluationKind;
 use gradient_types::ids::{
     ClusterJobId, ClusterMemberId, DispatchedJobId, EvaluationId, ServerInstanceId, TaskId,
 };
@@ -79,7 +80,10 @@ impl Scheduler {
             return Ok(None);
         }
 
-        let Some(task) = evaluation.task else {
+        let splittable_task = evaluation
+            .task
+            .filter(|_| evaluation.kind != EvaluationKind::Sbom);
+        let Some(task) = splittable_task else {
             self.split_decisions
                 .record_final_split_decision(evaluation.id);
             return Ok(None);

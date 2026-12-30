@@ -449,6 +449,7 @@ pub(crate) async fn dead_instance_pass(
             clusters_aborted = process.clusters.clusters_aborted,
             pending_deliveries_made_due = process.pending_deliveries_made_due,
             evaluation_holds_released = process.evaluation_holds_released,
+            deletes_ended = process.deletes_ended,
             "ended a server instance whose process stopped"
         );
         crate::build::requeue_closed_keys(

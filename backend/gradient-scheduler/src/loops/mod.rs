@@ -26,6 +26,7 @@ mod build;
 mod eval;
 mod exec;
 mod sbom;
+mod sbom_eval_loop;
 
 use background::{
     BuildHistoryRefit, ClosedWorkerJobRequeuer, DeadInstanceTermination, EvalCompletionWatchdog,
@@ -36,6 +37,7 @@ use background::{
 use eval::EvalDispatch;
 use exec::ExecDispatch;
 use sbom::SbomOutputsQueueLoop;
+use sbom_eval_loop::SbomEvalDispatchLoop;
 
 #[cfg(test)]
 pub(crate) use background::{
@@ -63,6 +65,9 @@ pub(crate) use exec::assign_exec_jobs;
 pub(crate) use exec::{ProgramClosures, caps_of, pending_exec_job, serves_project};
 #[cfg(test)]
 pub(crate) use sbom::assign_sbom_outputs_jobs;
+pub(crate) use sbom_eval_loop::WaitingEvalOrder;
+#[cfg(test)]
+pub(crate) use sbom_eval_loop::assign_sbom_eval_flake_jobs;
 
 pub(crate) const ASSIGN_TICK_SECS: u64 = 5;
 pub(super) const ASSIGN_TICK: Duration = Duration::from_secs(ASSIGN_TICK_SECS);
@@ -122,6 +127,9 @@ fn child_specs(scheduler: &Arc<Scheduler>) -> Vec<ChildSpec> {
                     scheduler: Arc::clone(scheduler),
                 }),
                 ChildSpec::pass(ExecDispatch {
+                    scheduler: Arc::clone(scheduler),
+                }),
+                ChildSpec::pass(SbomEvalDispatchLoop {
                     scheduler: Arc::clone(scheduler),
                 }),
                 ChildSpec::pass(SbomOutputsQueueLoop {

@@ -8,7 +8,7 @@ use gradient_ci::{AbortKind, abort_evaluation};
 use gradient_db::evaluations::branch::active_on_branch;
 use gradient_db::lookup::by_id;
 use gradient_db::status::EvaluationAbortReasonWithUserIdAndReplacementId;
-use gradient_entity::evaluation::EvaluationStatus;
+use gradient_entity::evaluation::{EvaluationKind, EvaluationStatus};
 use gradient_graph::Transition;
 use gradient_types::branch_key::NO_BRANCH;
 use gradient_types::triggers::ConcurrencyPolicy;
@@ -23,6 +23,7 @@ pub(crate) fn superseded_by(
     active: &[MEvaluation],
 ) -> Vec<EvaluationId> {
     if policy != ConcurrencyPolicy::Auto
+        || newer.kind == EvaluationKind::Sbom
         || newer.status != EvaluationStatus::Building
         || newer.branch == NO_BRANCH
     {

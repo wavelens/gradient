@@ -124,6 +124,9 @@ impl SchedulerCase {
         crate::loops::assign_queued_evals(&self.scheduler)
             .await
             .expect("the eval pass runs");
+        crate::loops::assign_sbom_eval_flake_jobs(&self.scheduler)
+            .await
+            .expect("the sbom eval pass runs");
     }
 
     pub async fn refresh_waiting_state(&self) {

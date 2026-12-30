@@ -1695,11 +1695,15 @@ pub(crate) async fn pending_build_jobs(
         .collect())
 }
 
-fn nonzero(v: u64) -> Option<u64> {
+pub(super) fn nonzero(v: u64) -> Option<u64> {
     (v != 0).then_some(v)
 }
 
-fn resolve_limit(stored: Option<i64>, default: Option<u64>, max: Option<u64>) -> Option<u64> {
+pub(super) fn resolve_limit(
+    stored: Option<i64>,
+    default: Option<u64>,
+    max: Option<u64>,
+) -> Option<u64> {
     let limit = match stored {
         Some(0) => None,
         Some(v) if v > 0 => Some(v as u64),
