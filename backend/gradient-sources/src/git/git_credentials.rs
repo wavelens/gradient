@@ -25,6 +25,11 @@ thread_local! {
         const { RefCell::new(None) };
 }
 
+pub(super) fn is_host_rate_limit_refused() -> bool {
+    CURRENT_THREAD_GIT_TRANSPORT_ERROR
+        .with_borrow(|stored| matches!(stored, Some(SourceError::HostRateLimitRefused { .. })))
+}
+
 #[derive(Clone, Debug)]
 pub struct GitOperationCredentials {
     pub ssh_git_private_key_and_known_hosts: Option<SshGitPrivateKeyKnownHostsAndObservations>,

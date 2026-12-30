@@ -10,6 +10,7 @@ use super::git_smart_http_subtransport_and_admin_allowlist_tests::{
     git_operation_credentials_with_admin_allowlist_from_entries,
     start_git_http_test_server_with_header_recording,
 };
+use crate::SourceError;
 use crate::git::SubmoduleFetch;
 use crate::git::checkout::{
     FetchedCommitInTemporaryBareRepository, fetch_commit_into_new_bare_temporary_repository,
@@ -195,6 +196,23 @@ fn only_a_server_that_names_the_object_format_is_sent_one() {
             .unwrap();
         assert_eq!(request.contains("object-format=sha1"), sent, "{request}");
     }
+}
+
+#[test]
+fn a_rate_limited_fetch_is_not_repeated_another_way() {
+    let served = ServedRepository::with_two_commits();
+    let (server, url) = served.serve(TestGitHttpServerResponse::RateLimitsUploadPack);
+
+    let error = fetch(&url, served.tip).err().unwrap();
+
+    assert!(
+        matches!(
+            error.downcast_ref(),
+            Some(SourceError::HostRateLimitRefused { .. })
+        ),
+        "{error:#}"
+    );
+    assert_eq!(server.recorded_http_request_heads().len(), 2);
 }
 
 #[test]

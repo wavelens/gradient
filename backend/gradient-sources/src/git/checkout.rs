@@ -6,7 +6,7 @@
 
 use super::commit_pack_fetch::{CommitObjectsToSend, FetchRequest, fetch_commit_v2};
 use super::git_credentials::{
-    CURRENT_THREAD_GIT_TRANSPORT_ERROR, GitOperationCredentials,
+    CURRENT_THREAD_GIT_TRANSPORT_ERROR, GitOperationCredentials, is_host_rate_limit_refused,
     run_blocking_libgit2_operation_with_git_credentials,
 };
 use super::git_network_limits::{
@@ -25,7 +25,7 @@ use gradient_util::http_base_url::upstream_cache_url_for_display_without_usernam
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
 use tempfile::TempDir;
-use tracing::debug;
+use tracing::{debug, warn};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SubmoduleFetch {
@@ -185,10 +185,16 @@ impl FetchCache {
                     Err(error)
                         if self.kept_repo_packs_linked()
                             && !error.is::<RepositoryLimitExceeded>()
+                            && !is_host_rate_limit_refused()
                             && blocking_git_fetch_limit_exceeded_reason_before_connect()
                                 .is_none() =>
                     {
                         CURRENT_THREAD_GIT_TRANSPORT_ERROR.take();
+                        warn!(
+                            %commit,
+                            error = %redact_credentials_in_text(&format!("{error:#}")),
+                            "A fetch that used kept repositories failed. The worker can repeat the fetch of the commit without the kept repositories."
+                        );
                         let fetched = fetch(None)?;
                         self.remove_used_kept();
                         Ok(fetched)

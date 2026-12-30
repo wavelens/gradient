@@ -477,6 +477,28 @@ fn failed_read_removes_only_used_entries() {
 }
 
 #[test]
+fn rate_limited_fetch_with_kept_repository_is_not_repeated() {
+    let served = ServedRepository::with_two_commits();
+    let (_server, url) = served.serve(TestGitHttpServerResponse::ServeRepository);
+    let (_directory, cache) = empty_cache_in_temp_dir();
+    fetch_commit_with_local_credentials(&cache, &url, served.first).unwrap();
+    let kept = all_cached_file_paths(&cache);
+    let (limited, limited_url) = served.serve(TestGitHttpServerResponse::RateLimitsUploadPack);
+    cache.repositories.lock().unwrap()[0].key.url = limited_url.git_connection_url().into();
+
+    let fetched = fetch_commit_with_local_credentials(&cache, &limited_url, served.tip);
+
+    assert!(fetched.is_err());
+    assert_eq!(limited.recorded_http_request_heads().len(), 2);
+    let bodies = limited.recorded_http_request_bodies();
+    assert!(
+        bodies.iter().any(|body| body.contains("have ")),
+        "{bodies:?}"
+    );
+    assert_eq!(all_cached_file_paths(&cache), kept);
+}
+
+#[test]
 fn create_fresh_removes_old_files_and_restricts_permissions() {
     let directory = TempDir::new().unwrap();
     let root = directory.path().join("repositories");

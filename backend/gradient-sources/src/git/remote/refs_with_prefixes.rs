@@ -7,7 +7,7 @@
 use super::AdvertisedRef;
 use crate::SourceError;
 use crate::git::allowlisted_git_smart_http_subtransport::GitHttpSmartSubtransport;
-use crate::git::git_credentials::CURRENT_THREAD_GIT_TRANSPORT_ERROR;
+use crate::git::git_credentials::{CURRENT_THREAD_GIT_TRANSPORT_ERROR, is_host_rate_limit_refused};
 use crate::git::git_network_limits::RefAdvertisementEnd;
 use crate::git::packet_line::{
     Packet, PacketReader, VERSION_2_LINE, append_length_prefixed_line, parse_full_object_id,
@@ -94,10 +94,7 @@ fn read_refs_over_stream<S: Read + Write>(
     send_request(packets, &request)
         .and_then(|()| read_ls_refs_reply(packets))
         .map_err(|error| {
-            let is_rate_limited = CURRENT_THREAD_GIT_TRANSPORT_ERROR.with_borrow(|stored| {
-                matches!(stored, Some(SourceError::HostRateLimitRefused { .. }))
-            });
-            if is_rate_limited {
+            if is_host_rate_limit_refused() {
                 return error;
             }
             CURRENT_THREAD_GIT_TRANSPORT_ERROR.take();

@@ -5,7 +5,7 @@
  */
 
 use super::allowlisted_git_smart_http_subtransport::GitHttpSmartSubtransport;
-use super::git_credentials::CURRENT_THREAD_GIT_TRANSPORT_ERROR;
+use super::git_credentials::{CURRENT_THREAD_GIT_TRANSPORT_ERROR, is_host_rate_limit_refused};
 use super::git_network_limits::{
     RefAdvertisementEnd, blocking_git_fetch_limit_exceeded_reason_before_connect,
 };
@@ -73,7 +73,7 @@ pub(super) fn fetch_commit_v2(
             }
             Ok(true)
         }
-        Err(error) if already_have_commit.is_some() => Err(error),
+        Err(error) if already_have_commit.is_some() || is_host_rate_limit_refused() => Err(error),
         Err(error) => {
             CURRENT_THREAD_GIT_TRANSPORT_ERROR.take();
             debug!(
