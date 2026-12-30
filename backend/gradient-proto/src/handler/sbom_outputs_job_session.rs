@@ -10,13 +10,16 @@ use gradient_fixtures::database::TestDatabase;
 use gradient_fixtures::shape::shape;
 use gradient_graph::testing;
 use gradient_scheduler::jobs::sbom_outputs_job_key;
+use gradient_types::events::names::RELEASE_STATE_CHANGED;
 use gradient_types::ids::{CacheId, EvaluationId};
+use gradient_wire::constants::BUILT_IN_PATTERNS_MARKER;
 use gradient_wire::types::{
-    FileHash, HashAlgorithm, HashValue, Job, JobKind, JobUpdateKind, OutputPathHashes, StepResult,
+    FileHash, HashAlgorithm, HashValue, Job, JobKind, JobUpdateKind, OutputFileReport,
+    OutputPathHashes, StepResult,
 };
 
 use super::stored_paths::{
-    eventually, start_worker_session_with_capabilities_for_test_database,
+    WAIT, eventually, start_worker_session_with_capabilities_for_test_database,
     stop_sessions_actor_wait_for_server_shutdown_and_drop_test_database,
 };
 
@@ -45,7 +48,7 @@ fn report(store_path: &str) -> OutputPathHashes {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn hashes_reported_before_job_completed_complete_the_sbom_evaluation() {
+async fn results_reported_before_job_completed_complete_the_sbom_evaluation() {
     let source = EvaluationId::now_v7();
     let (secret, _) = testing::secret_file();
     let secret_path = secret.path().to_string_lossy().into_owned();
@@ -56,14 +59,27 @@ async fn hashes_reported_before_job_completed_complete_the_sbom_evaluation() {
         .derivation(A)
         .output(A_OUT)
         .job()
+        .entry_point("a")
         .cached_output(A)
         .worker_registration("w1")
+        .into_cache(CacheId::now_v7())
         .into_database()
         .await;
-    let sbom = start_sbom_evaluation(&db.connection(), source)
-        .await
-        .expect("the sbom evaluation starts");
-    let key = sbom_outputs_job_key(sbom, db.id_of(A).await);
+    let sbom = start_sbom_evaluation(
+        &db.connection(),
+        source,
+        &db.entry_point_ids_of(source).await,
+    )
+    .await
+    .expect("the sbom evaluation starts");
+    db.set_evaluation_building_after_derivations_read(sbom)
+        .await;
+    let release = db.insert_release_for_evaluation(source, Some("1")).await;
+    db.execute(&format!(
+        "UPDATE product_release SET sbom_evaluation = '{sbom}' WHERE id = '{release}'"
+    ))
+    .await;
+    let key = sbom_outputs_job_key(sbom, db.id_of(A).await, A_OUT);
     let mut setup =
         start_worker_session_with_capabilities_for_test_database(db, &[source], secret_path).await;
 
@@ -87,13 +103,20 @@ async fn hashes_reported_before_job_completed_complete_the_sbom_evaluation() {
         complete_file_algorithms: HashAlgorithm::ALL.to_vec(),
         ..report(&store_path)
     };
-    for outputs in [vec![nar], vec![files]] {
+    let read_files = OutputFileReport {
+        store_path,
+        nar_hash: nar.nar_hash.clone(),
+        complete_patterns: vec![BUILT_IN_PATTERNS_MARKER.to_owned()],
+        ..Default::default()
+    };
+    for result in [
+        StepResult::OutputHashes(vec![nar]),
+        StepResult::OutputHashes(vec![files]),
+        StepResult::OutputFiles(vec![read_files]),
+    ] {
         setup
             .worker
-            .update(
-                &sbom_outputs_job,
-                JobUpdateKind::StepResult(StepResult::OutputHashes(outputs)),
-            )
+            .update(&sbom_outputs_job, JobUpdateKind::StepResult(result))
             .await;
     }
     setup.worker.complete(&sbom_outputs_job).await;
@@ -111,5 +134,15 @@ async fn hashes_reported_before_job_completed_complete_the_sbom_evaluation() {
         .expect("the sbom evaluation")
         .status;
     assert_eq!(status, EvaluationStatus::Completed);
+    let one_while_reading_and_one_at_the_end = async {
+        let mut changes = 0;
+        while changes < 2 {
+            let event = setup.events.recv().await.expect("an event").to_line();
+            changes += usize::from(event.contains(RELEASE_STATE_CHANGED));
+        }
+    };
+    tokio::time::timeout(WAIT, one_while_reading_and_one_at_the_end)
+        .await
+        .expect("two events about the release");
     stop_sessions_actor_wait_for_server_shutdown_and_drop_test_database(setup).await;
 }

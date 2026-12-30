@@ -56,6 +56,7 @@ impl ReceiverCooldown {
             Outcome::Delivered | Outcome::PermanentFailure(_) => {
                 receivers.remove(&receiver);
             }
+            Outcome::WaitingForLockReader => {}
         }
     }
 }

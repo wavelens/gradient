@@ -91,6 +91,12 @@ pub async fn remote_branch_head(
         .await
 }
 
+pub async fn remote_default_branch(ctx: &DbContext, task: &MTask) -> Result<String, SourceError> {
+    remote_branch_head(ctx, task, None)
+        .await
+        .map(|head| head.branch)
+}
+
 #[instrument(skip_all, fields(task_id = %task.id, task_name = %task.name))]
 pub async fn remote_tag_commit(
     ctx: &DbContext,

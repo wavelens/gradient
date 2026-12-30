@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+use std::collections::HashSet;
 use std::convert::Infallible;
 
 use gradient_db::DbContext;
@@ -16,7 +17,7 @@ use gradient_types::{MappingError, StorePathMapper};
 use gradient_wire::messages::{BuildFailureKind, ClientMessage, ServerMessage};
 use gradient_wire::types::{
     BuildSpec, CachedPath, EvalShardOutcome, FlakeSource, ImportOutcome, InputOutcome, Job,
-    JobUpdateKind, Realisation, UploadMetadata, UploadObject,
+    JobUpdateKind, Realisation, StepResult, UploadMetadata, UploadObject,
 };
 use serde_json::Value;
 
@@ -195,10 +196,55 @@ fn inbound_update(
             for store_path in result.iter_store_paths_mut() {
                 paths.path(store_path)?;
             }
+            if let StepResult::OutputFiles(reports) = result {
+                for report in reports {
+                    let mut dropped = 0u32;
+                    let mut keep = |path: &mut String| {
+                        let is_valid = rewrite_store_path(paths.mapper, path);
+                        dropped += u32::from(!is_valid);
+                        is_valid
+                    };
+                    let mut seen = HashSet::new();
+                    report
+                        .linked_store_paths
+                        .retain_mut(|path| keep(path) && seen.insert(path.clone()));
+                    for file in &mut report.files {
+                        file.interpreter.take_if(|path| !keep(path));
+                    }
+                    if dropped > 0 {
+                        tracing::warn!(store_path = %report.store_path, count = dropped, "Drop reported paths because they do not lie in a valid store path");
+                    }
+                }
+            }
+        }
+        JobUpdateKind::SbomEvalReport(reports) => {
+            for report in reports {
+                paths.path(&mut report.drv_path)?;
+                for path in [&mut report.src_path, &mut report.nixpkgs_source_store_path] {
+                    path.take_if(|path| !rewrite_store_path(paths.mapper, path));
+                }
+            }
         }
         _ => {}
     }
     Ok(())
+}
+
+fn rewrite_store_path(mapper: &StorePathMapper, path: &mut String) -> bool {
+    let store_path_length = path
+        .match_indices('/')
+        .nth(3)
+        .map_or(path.len(), |(index, _)| index);
+    match mapper.map_and_validate_build_product_path(&path[..store_path_length]) {
+        Ok(stored) => {
+            *path = stored;
+            true
+        }
+        Err(error) => {
+            tracing::debug!(%path, %error, "invalid path in the report of an output");
+            false
+        }
+    }
 }
 
 pub(super) async fn inbound_or_refuse(
@@ -373,8 +419,9 @@ mod tests {
     use gradient_types::ids::CacheId;
     use gradient_wire::messages::ServerMessage;
     use gradient_wire::types::{
-        BuildJob, BuildOutput, BuildProduct, BuildSpec, DerivationOutput, DiscoveredDerivation,
-        ExecJob, ExecSpec, Job, JobContext, JobUpdateKind, NarUploadMetadata, UploadMetadata,
+        BuildJob, BuildOutput, BuildProduct, BuildSpec, DerivationMetaReport, DerivationOutput,
+        DiscoveredDerivation, ExecJob, ExecSpec, Job, JobContext, JobUpdateKind, NarUploadMetadata,
+        OutputFile, OutputFileReport, StepResult, UploadMetadata,
     };
     use std::sync::Arc;
 
@@ -602,6 +649,130 @@ mod tests {
         assert_eq!(
             outputs[0].products,
             vec![product(format!("/nix/store/{S}-a/share/doc/a b.pdf"))]
+        );
+    }
+
+    fn inbound_job_update(update: JobUpdateKind) -> Result<JobUpdateKind, StorePathError> {
+        let msg = ClientMessage::JobUpdate {
+            job_id: "j1".into(),
+            assignment_id: "a1".into(),
+            update,
+            update_number: 0,
+        };
+        let ClientMessage::JobUpdate { update, .. } = inbound_message(msg, &mapper())? else {
+            panic!("a JobUpdate stays a JobUpdate")
+        };
+        Ok(update)
+    }
+
+    fn output_file_report(
+        store_path: String,
+        linked_store_paths: Vec<String>,
+        interpreters: Vec<Option<String>>,
+    ) -> JobUpdateKind {
+        JobUpdateKind::StepResult(StepResult::OutputFiles(vec![OutputFileReport {
+            store_path,
+            linked_store_paths,
+            files: interpreters
+                .into_iter()
+                .map(|interpreter| OutputFile {
+                    path: "bin/x".into(),
+                    interpreter,
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        }]))
+    }
+
+    #[test]
+    fn a_dependency_description_maps_its_derivation_path() {
+        let report = |drv_path: String, src_path: Option<String>| {
+            JobUpdateKind::SbomEvalReport(vec![DerivationMetaReport {
+                drv_path,
+                nixpkgs_source_store_path: src_path.clone(),
+                src_path,
+                homepage: Some(format!("/nix/store/{O}-page")),
+                ..Default::default()
+            }])
+        };
+
+        assert_eq!(
+            inbound_job_update(report(
+                format!("/nix/store/{O}-a.drv"),
+                Some(format!("/nix/store/{O}-source"))
+            )),
+            Ok(report(
+                format!("/nix/store/{S}-a.drv"),
+                Some(format!("/nix/store/{S}-source"))
+            ))
+        );
+        assert_eq!(
+            inbound_job_update(report(
+                format!("/nix/store/{O}-a.drv"),
+                Some("/nix/store/abc-source".into())
+            )),
+            Ok(report(format!("/nix/store/{S}-a.drv"), None))
+        );
+        assert!(inbound_job_update(report("/nix/store/abc-a.drv".into(), None)).is_err());
+    }
+
+    #[test]
+    fn an_output_file_report_maps_its_paths_and_cuts_links_and_interpreters_to_the_store_path() {
+        let reported = output_file_report(
+            format!("/nix/store/{O}-a"),
+            vec![
+                format!("/nix/store/{O}-lock"),
+                format!("/nix/store/{O}-src/Cargo.lock"),
+                format!("/nix/store/{O}-src/package.json"),
+                format!("/nix/store/{O}-src"),
+            ],
+            vec![Some(format!("/nix/store/{O}-bash/bin/bash")), None],
+        );
+
+        assert_eq!(
+            inbound_job_update(reported),
+            Ok(output_file_report(
+                format!("/nix/store/{S}-a"),
+                vec![
+                    format!("/nix/store/{S}-lock"),
+                    format!("/nix/store/{S}-src")
+                ],
+                vec![Some(format!("/nix/store/{S}-bash")), None],
+            ))
+        );
+        assert!(
+            inbound_job_update(output_file_report(
+                "/nix/store/abc-a".into(),
+                vec![],
+                vec![]
+            ))
+            .is_err(),
+            "an invalid output path refuses the report"
+        );
+    }
+
+    #[test]
+    fn an_invalid_interpreter_or_link_is_dropped_and_the_report_stays() {
+        let invalid = "/nix/store/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee-bash/bin/bash";
+        let reported = output_file_report(
+            format!("/nix/store/{O}-a"),
+            vec![
+                invalid.into(),
+                "/etc/passwd".into(),
+                String::new(),
+                format!("/nix/store/{O}-lock"),
+            ],
+            vec![Some(invalid.into()), Some("/bin/sh".into())],
+        );
+
+        assert_eq!(
+            inbound_job_update(reported),
+            Ok(output_file_report(
+                format!("/nix/store/{S}-a"),
+                vec![format!("/nix/store/{S}-lock")],
+                vec![None, None],
+            ))
         );
     }
 

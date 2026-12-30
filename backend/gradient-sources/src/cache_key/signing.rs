@@ -44,10 +44,12 @@ impl CacheSigner {
         self.format_signature_for_narinfo(&raw)
     }
 
+    pub fn sign_file(&self, bytes: &[u8]) -> String {
+        self.format_signature_for_narinfo(self.secret_key.sign(bytes, None).as_ref())
+    }
+
     pub fn sign_parsed_narinfo(&self, path_info: &NixPathInfo) -> String {
-        let fingerprint = narinfo::narinfo_signing_fingerprint(path_info);
-        let sig = self.secret_key.sign(fingerprint.as_bytes(), None);
-        self.format_signature_for_narinfo(sig.as_ref())
+        self.sign_file(narinfo::narinfo_signing_fingerprint(path_info).as_bytes())
     }
 
     fn format_signature_for_narinfo(&self, raw_signature: &[u8]) -> String {
@@ -56,10 +58,7 @@ impl CacheSigner {
     }
 
     pub fn sign_realisation(&self, drv_path: &str, output: &str, out_path: &str) -> String {
-        let fingerprint = realisation::fingerprint(drv_path, output, out_path);
-        let sig = self.secret_key.sign(fingerprint.as_bytes(), None);
-        let sig_b64 = general_purpose::STANDARD.encode(*sig);
-        format!("{}-{}:{}", self.base_url, self.cache_name, sig_b64)
+        self.sign_file(realisation::fingerprint(drv_path, output, out_path).as_bytes())
     }
 
     pub fn sign_stored_narinfo(

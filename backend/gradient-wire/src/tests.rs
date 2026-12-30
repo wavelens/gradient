@@ -2058,9 +2058,9 @@ fn compute_job_round_trips_at_78() {
 }
 
 #[test]
-fn hash_steps_need_protocol_78_and_build_steps_run_on_every_protocol() {
-    use crate::JOB_COMPUTE_SINCE;
+fn hash_steps_need_protocol_80_and_build_steps_run_on_every_protocol() {
     use crate::types::{BuildJob, ComputeJob, Job};
+    use crate::{JOB_COMPUTE_SINCE, SBOM_COLLECTION_SINCE};
 
     let Job::Compute(hash_job) = hash_only_compute_job() else {
         panic!("the helper builds a compute job");
@@ -2070,9 +2070,69 @@ fn hash_steps_need_protocol_78_and_build_steps_run_on_every_protocol() {
         requirement: Default::default(),
     });
 
-    assert!(hash_job.supports_protocol(JOB_COMPUTE_SINCE));
-    assert!(!hash_job.supports_protocol(JOB_COMPUTE_SINCE - 1));
+    assert!(hash_job.supports_protocol(SBOM_COLLECTION_SINCE));
+    assert!(!hash_job.supports_protocol(SBOM_COLLECTION_SINCE - 1));
     assert!(build_job.supports_protocol(JOB_COMPUTE_SINCE - 1));
+}
+
+#[test]
+fn a_version_79_worker_gets_no_sbom_steps() {
+    use crate::PROTO_VERSIONS;
+    use crate::types::{ComputeStep, FlakeStep};
+
+    assert_eq!(
+        ComputeStep::ReadOutputFiles(vec!["*.lock".into()]).min_worker_version(),
+        80
+    );
+    assert_eq!(
+        FlakeStep::EvaluateDependencyDescriptions(Default::default()).min_worker_version(),
+        80
+    );
+    assert_eq!(
+        ComputeStep::HashNarOutputs(Default::default()).min_worker_version(),
+        80
+    );
+    assert_eq!(
+        ComputeStep::HashOutputFiles(Default::default()).min_worker_version(),
+        80
+    );
+    assert_eq!(ComputeStep::Build.min_worker_version(), 78);
+    assert_eq!(
+        FlakeStep::EvaluateFlake.min_worker_version(),
+        PROTO_VERSIONS.start().to_owned()
+    );
+}
+
+#[test]
+fn an_output_file_report_exposes_its_store_path_for_rewriting() {
+    use crate::types::{OutputFile, OutputFileReport, StepResult};
+
+    let report = |store_path: &str| {
+        StepResult::OutputFiles(vec![OutputFileReport {
+            store_path: store_path.into(),
+            files: vec![OutputFile {
+                path: "bin/x".into(),
+                interpreter: Some("/nix/store/b-bash".into()),
+                ..Default::default()
+            }],
+            linked_store_paths: vec!["/nix/store/c-lock".into()],
+            ..Default::default()
+        }])
+    };
+    let mut result = report("/nix/store/a-x");
+
+    for path in result.iter_store_paths_mut() {
+        *path = "/nix/store/z-x".into();
+    }
+
+    assert_eq!(result, report("/nix/store/z-x"));
+}
+
+#[test]
+fn workers_keep_package_descriptions_until_the_server_saved_them() {
+    use crate::types::JobUpdateKind;
+
+    assert!(JobUpdateKind::SbomEvalReport(vec![]).needs_acknowledgement());
 }
 
 #[test]

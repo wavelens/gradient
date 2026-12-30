@@ -384,6 +384,7 @@ pub(super) struct RunningWorkerSessionTestSetup {
     project: ProjectId,
     end_flow: oneshot::Sender<()>,
     event_lines: JoinHandle<Vec<String>>,
+    pub(super) events: EventRx,
 }
 
 pub(super) fn test_database_shape_with_queued_evaluation_repository_signing_cache_and_worker(
@@ -440,6 +441,7 @@ pub(super) async fn start_worker_session_with_max_protocol_version(
         .store_path_mapping(Arc::new(RotatedHashMapping))
         .build();
     let (end_flow, flow_ended) = oneshot::channel();
+    let events = state.events.subscribe();
     let event_lines = state
         .shutdown
         .spawn(collect_event_lines(state.events.subscribe(), flow_ended));
@@ -534,6 +536,7 @@ pub(super) async fn start_worker_session_with_max_protocol_version(
         project,
         end_flow,
         event_lines,
+        events,
     }
 }
 

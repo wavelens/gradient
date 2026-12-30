@@ -31,6 +31,7 @@ use crate::codec::agreement::{agree, version_frame};
 use crate::codec::{self, Proto};
 use crate::messages::{ClientMessage, PROTO_VERSIONS, ServerMessage};
 use crate::rejection::Rejection;
+use crate::types::{JobUpdateKind, StepResult};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum SendError {
@@ -199,7 +200,9 @@ impl WireMessage for ClientMessage {
                     ..
                 }
                 | ClientMessage::JobUpdate {
-                    update: crate::types::JobUpdateKind::EvalResult { .. },
+                    update: JobUpdateKind::EvalResult { .. }
+                        | JobUpdateKind::SbomEvalReport(_)
+                        | JobUpdateKind::StepResult(StepResult::OutputFiles(_)),
                     ..
                 }
                 | ClientMessage::EvalShardRequest {
@@ -1210,6 +1213,19 @@ mod tests {
     }
 
     #[test]
+    fn the_files_of_an_output_ride_the_bulk_lane_and_its_hashes_the_control_lane() {
+        let update = |result| ClientMessage::JobUpdate {
+            job_id: "compute:1".into(),
+            assignment_id: "dispatch-1".into(),
+            update: JobUpdateKind::StepResult(result),
+            update_number: 0,
+        };
+
+        assert!(update(StepResult::OutputFiles(Vec::new())).is_bulk());
+        assert!(!update(StepResult::OutputHashes(Vec::new())).is_bulk());
+    }
+
+    #[test]
     fn eval_result_and_finished_shard_request_ride_bulk_lane() {
         assert!(
             ClientMessage::JobUpdate {
@@ -1220,6 +1236,15 @@ mod tests {
                     warnings: Vec::new(),
                     errors: Vec::new(),
                 },
+                update_number: 0,
+            }
+            .is_bulk()
+        );
+        assert!(
+            ClientMessage::JobUpdate {
+                job_id: "eval:1".into(),
+                assignment_id: "dispatch-1".into(),
+                update: crate::types::JobUpdateKind::SbomEvalReport(Vec::new()),
                 update_number: 0,
             }
             .is_bulk()

@@ -13,6 +13,9 @@ pub mod flake_lock;
 pub mod git;
 pub mod legacy_flake;
 pub mod nar_writer;
+pub mod package_license;
+#[cfg(feature = "sbom-reader")]
+pub mod sbom_publish;
 pub mod secret;
 pub mod server_key_columns;
 pub mod ssh_key;
@@ -34,8 +37,8 @@ pub use self::git::{
     commit_working_tree, fetch_commit_into_new_bare_temporary_repository, fetch_ssh_host_key,
     get_changed_file_path_pairs_between_commits, get_commit_info, head_commit,
     initialize_libgit2_once, open_or_init_repo, read_remote_file_at_head,
-    recheck_task_write_access, remote_branch_head, remote_tag_commit, resolve_remote_ref,
-    run_cancellable_git_operation, set_default_git_http_client,
+    recheck_task_write_access, remote_branch_head, remote_default_branch, remote_tag_commit,
+    resolve_remote_ref, run_cancellable_git_operation, set_default_git_http_client,
 };
 pub use self::secret::{decrypt_secret, encrypt_secret};
 pub use self::ssh_key::{decrypt_ssh_private_key, format_public_key, generate_ssh_key};

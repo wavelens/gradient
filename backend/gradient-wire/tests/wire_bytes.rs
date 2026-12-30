@@ -6,12 +6,14 @@
 
 use gradient_wire::PROTO_VERSIONS;
 use gradient_wire::codec::agreement::version_frame;
-use gradient_wire::codec::{Proto, from_bytes, to_bytes};
+use gradient_wire::codec::{EncodeError, Proto, from_bytes, to_bytes};
 use gradient_wire::messages::ClientMessage;
 use gradient_wire::types::{
     BuildJob, BuildRequirement, BuildSpec, BuildSpecKind, CachedPath, ComputeJob, ComputeStep,
-    EvalCachePullOutcome, ExecJob, FlakeJob, GrantTarget, HashAlgorithm, Job, PresignedMultipart,
-    QueryMode, SegmentFetch, SegmentSource,
+    DependencyDescriptionQuery, DerivationMetaReport, EvalCachePullOutcome, ExecJob, FlakeJob,
+    FlakeStep, GrantTarget, HashAlgorithm, Job, JobUpdateKind, LockOrLicenseFile,
+    NixpkgsPackageQuery, OutputFile, OutputFileReport, PresignedMultipart, QueryMode, SegmentFetch,
+    SegmentSource, StepResult, StorePathReadResult,
 };
 
 #[derive(Proto)]
@@ -250,11 +252,102 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn assert_pinned(message: ClientMessage, expected: &str) {
-    let version = 65;
-    let bytes = to_bytes(&message, version).expect("encodes");
+fn assert_pinned<T: Proto + PartialEq + std::fmt::Debug>(value: T, version: u16, expected: &str) {
+    let bytes = to_bytes(&value, version).expect("encodes");
     assert_eq!(hex(&bytes), expected, "protocol {version}");
-    assert_eq!(from_bytes::<ClientMessage>(bytes, version), Ok(message));
+    assert_eq!(from_bytes::<T>(bytes, version), Ok(value));
+}
+
+fn assert_pinned_since_80<T: Proto + PartialEq + std::fmt::Debug>(value: T, expected: &str) {
+    assert!(
+        matches!(
+            to_bytes(&value, 79),
+            Err(EncodeError::NewerThanPeer { since: 80, .. })
+        ),
+        "{value:?} is refused for a peer of version 79"
+    );
+    assert_pinned(value, 80, expected);
+}
+
+#[test]
+fn the_dependency_description_step_keeps_its_bytes() {
+    assert_pinned_since_80(
+        FlakeStep::EvaluateDependencyDescriptions(DependencyDescriptionQuery {
+            attribute_paths: vec!["a".into()],
+            packages: vec![NixpkgsPackageQuery {
+                system: "s".into(),
+                names: vec!["n".into()],
+            }],
+        }),
+        "0301016101017301016e",
+    );
+}
+
+#[test]
+fn the_dependency_description_report_keeps_its_bytes() {
+    assert_pinned_since_80(
+        JobUpdateKind::SbomEvalReport(vec![DerivationMetaReport {
+            drv_path: "d".into(),
+            license_json: Some("l".into()),
+            homepage: None,
+            source_urls: vec!["u".into()],
+            cpe: Some("c".into()),
+            purls: vec!["p".into()],
+            pname: Some("n".into()),
+            src_path: Some("s".into()),
+            nixpkgs_source_store_path: Some("x".into()),
+        }]),
+        "1101016401016c0001017501016301017001016e010173010178",
+    );
+}
+
+#[test]
+fn the_output_file_step_keeps_its_bytes() {
+    assert_pinned_since_80(
+        ComputeStep::ReadOutputFiles(vec!["*.lock".into()]),
+        "0501062a2e6c6f636b",
+    );
+}
+
+#[test]
+fn the_output_file_report_keeps_its_bytes() {
+    assert_pinned_since_80(
+        StepResult::OutputFiles(vec![OutputFileReport {
+            store_path: "s".into(),
+            nar_hash: "h".into(),
+            files: vec![OutputFile {
+                path: "f".into(),
+                size: 300,
+                executable: true,
+                archive: false,
+                structured: true,
+                static_library: false,
+                static_binary: true,
+                compiled_program: true,
+                windows_program: false,
+                python_packaged: true,
+                compiler: Some("g".into()),
+                interpreter: None,
+            }],
+            texts: vec![LockOrLicenseFile {
+                path: "l".into(),
+                text: vec![1, 255],
+            }],
+            skipped: vec!["k".into()],
+            read_stopped_at_size_limit: true,
+            linked_store_paths: vec!["s".into()],
+            complete_patterns: vec!["*".into()],
+            short_file_hashes: vec![0, 1],
+            read_result: Some(StorePathReadResult {
+                has_regular_files: true,
+                may_contain_windows_program: false,
+                has_unopened_package_files: true,
+                ecosystems: Some(vec!["e".into()]),
+                extra_source_ecosystems: Some(vec!["x".into()]),
+            }),
+        }]),
+        "010101730168010166ac0201000100010100010101670001016c0201ff01016b0101017301012a020001010100010101016501010178",
+    );
 }
 
 #[test]
@@ -268,6 +361,7 @@ fn a_cache_query_keeps_its_baseline_bytes() {
             nar_sizes: vec![None, Some(300)],
             external: true,
         },
+        65,
         "13016a017102022f61022f6201020001ac0201",
     );
 }
@@ -287,6 +381,7 @@ fn worker_metrics_keep_their_baseline_bytes() {
             running_build_cpu_ram_samples: None,
             disk_space: None,
         },
+        65,
         "050000c03f800101000000c00000000000",
     );
 }

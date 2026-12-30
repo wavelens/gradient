@@ -10,6 +10,10 @@ use anyhow::{Context, Result, anyhow};
 use gradient_ci::CiContext;
 use gradient_ci::actions::{active_actions_for_task, execute_action, matching_actions};
 use gradient_ci::learned_results_update::apply_build_results;
+use gradient_ci::product_releases::{
+    DatabaseErrorAction, LockReadersBusy, UploadTemporaryErrorAction, apply_sbom_evaluation,
+    create_product_releases_on_tag_match, update_next_product_release_sbom, upload_release_sbom,
+};
 use gradient_ci::pull_request_summary::{new_pr_summary_delivery, sync_pull_request_summary};
 use gradient_ci::reactions::{react_to_source_comment_on_terminal, started_by_pr_comment};
 use gradient_ci::reporting::{CommitStatusCheckWithIds, check_context_kind_for_event};
@@ -22,19 +26,23 @@ use gradient_db::attribute_build_learning::{AttributeSkipPatterns, repository_ke
 use gradient_db::deliveries::pending::{
     NewPendingDelivery, Outcome, PendingDelivery, PendingDeliveryKind, enqueue_many,
     enqueue_or_increment_revision, enqueue_or_increment_revision_many, mark_delivered,
+    should_stop_retrying,
 };
 use gradient_db::deliveries::trigger_fire::TriggerFire;
 use gradient_db::eval_cache::DecodedCompactionJob;
 use gradient_db::lookup::by_id;
 use gradient_db::pull_request_summaries;
 use gradient_entity::evaluation::EvaluationStatus;
+use gradient_sources::sbom_publish::sign_unsigned_sboms;
 use gradient_types::events::{Envelope, Event, EventOwner, evaluation};
 use gradient_types::ids::{BuildAttemptId, PendingDeliveryId, TaskActionId, WebhookId};
 use gradient_types::*;
 use gradient_util::outbound_http_status_error::OutboundHttpNonSuccessStatusError;
 use reqwest::StatusCode;
 use reqwest::header::HeaderMap;
-use sea_orm::{ConnectionTrait, DatabaseTransaction, EntityTrait, TransactionTrait};
+use sea_orm::{
+    ColumnTrait, ConnectionTrait, DatabaseTransaction, EntityTrait, QueryFilter, TransactionTrait,
+};
 use serde_json::Value as JsonValue;
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
@@ -178,6 +186,10 @@ async fn consume(ctx: &EffectsCtx, row: &PendingDelivery) -> Result<()> {
             deliver_pull_request(ctx, row).await
         }
         PendingDeliveryKind::LearnedResultsUpdate => deliver_learned_results_update(ctx, row).await,
+        PendingDeliveryKind::CreateReleases => deliver_create_releases(ctx, row).await,
+        PendingDeliveryKind::FinishReleaseSbom => deliver_finish_release_sbom(ctx, row).await,
+        PendingDeliveryKind::SignPublishedSboms => consume_sbom_sign_request(ctx, row).await,
+        PendingDeliveryKind::UploadPublishedSboms => upload_release_sboms(ctx, row).await,
     }
 }
 
@@ -200,6 +212,9 @@ async fn deliver_channel_advance(ctx: &EffectsCtx, row: &PendingDelivery) -> Res
 }
 
 fn failed_delivery_error_to_outcome(e: &anyhow::Error) -> Outcome {
+    if e.is::<LockReadersBusy>() {
+        return Outcome::WaitingForLockReader;
+    }
     let error = format!("{e:#}");
     let rejection = e
         .chain()
@@ -428,6 +443,7 @@ async fn enrich_events_plan_enqueue_and_run_reactions(
             .await?;
         if let Event::EvaluationReported(reported) = &envelope.event {
             deliveries.extend(plan_pr_deliveries(&ci, reported).await?);
+            deliveries.extend(plan_release_delivery(&ci, reported).await?);
             deliveries.extend(plan_learned_results_update(&ci, reported).await?);
         }
         plan.push((*parent, deliveries));
@@ -486,7 +502,8 @@ async fn insert_planned_delivery_rows_by_kind(
     for (kind, rows) in by_kind {
         match kind {
             PendingDeliveryKind::CommitStatusCheckDelivery
-            | PendingDeliveryKind::PullRequestSummaryDelivery => {
+            | PendingDeliveryKind::PullRequestSummaryDelivery
+            | PendingDeliveryKind::CreateReleases => {
                 enqueue_or_increment_revision_many(txn, kind, rows).await
             }
             _ => enqueue_many(txn, kind, rows).await,
@@ -642,6 +659,85 @@ async fn plan_pr_deliveries(
     Ok(deliveries)
 }
 
+async fn plan_release_delivery(
+    ci: &CiContext,
+    reported: &evaluation::Reported,
+) -> Result<Option<(PendingDeliveryKind, NewPendingDelivery)>> {
+    let status = EvaluationStatus::try_from(i32::from(reported.status));
+    let (false, Some(task), Ok(EvaluationStatus::Completed | EvaluationStatus::Failed)) =
+        (reported.created, reported.task, status)
+    else {
+        return Ok(None);
+    };
+    let has_products = EProduct::find()
+        .filter(CProduct::Task.eq(task))
+        .one(&ci.db.worker_db)
+        .await
+        .context("look up the products of a task")?
+        .is_some();
+    let evaluation = reported.evaluation_id;
+    Ok(has_products.then(|| {
+        let delivery = NewPendingDelivery {
+            key: evaluation.to_string(),
+            payload: serde_json::json!({ "evaluation": evaluation }),
+            event_owner_id: reported.project.map(ProjectId::into_inner),
+        };
+        (PendingDeliveryKind::CreateReleases, delivery)
+    }))
+}
+
+async fn deliver_create_releases(ctx: &EffectsCtx, row: &PendingDelivery) -> Result<()> {
+    let ci = ctx.ci();
+    let evaluation = EvaluationId::new(uuid_field(row, "evaluation")?);
+    let Some(evaluation) = EEvaluation::find_by_id(evaluation)
+        .one(&ci.db.worker_db)
+        .await
+        .context("look up the evaluation of a release")?
+    else {
+        return Ok(());
+    };
+    let created = create_product_releases_on_tag_match(&ci, &evaluation, evaluation.status).await;
+    update_next_product_release_sbom(&ci, &evaluation, evaluation.status)
+        .await
+        .context("update the next release")?;
+    created.context("create the releases of a tag")
+}
+
+async fn deliver_finish_release_sbom(ctx: &EffectsCtx, row: &PendingDelivery) -> Result<()> {
+    let evaluation = EvaluationId::new(uuid_field(row, "evaluation")?);
+    let ci = ctx.ci();
+    let on_database_error =
+        if row.attempts > 0 && should_stop_retrying(&ci.db.worker_db, row.id).await? {
+            DatabaseErrorAction::StoreFailure
+        } else {
+            DatabaseErrorAction::ReturnError
+        };
+    apply_sbom_evaluation(&ci, evaluation, on_database_error)
+        .await
+        .context("store the result of an SBOM evaluation")
+}
+
+async fn consume_sbom_sign_request(ctx: &EffectsCtx, row: &PendingDelivery) -> Result<()> {
+    let project = ProjectId::new(uuid_field(row, "project")?);
+    sign_unsigned_sboms(&ctx.db(), project)
+        .await
+        .context("sign the published SBOMs of a project")
+}
+
+async fn upload_release_sboms(ctx: &EffectsCtx, row: &PendingDelivery) -> Result<()> {
+    let release = ProductReleaseId::new(uuid_field(row, "release")?);
+    let ci = ctx.ci();
+    let on_temporary_error =
+        if row.attempts > 0 && should_stop_retrying(&ci.db.worker_db, row.id).await? {
+            UploadTemporaryErrorAction::StoreFailure
+        } else {
+            UploadTemporaryErrorAction::ReturnError
+        };
+    upload_release_sbom(&ci, release, on_temporary_error)
+        .await
+        .context("attach the published SBOM of a release")
+}
+
 async fn plan_learned_results_update(
     ci: &CiContext,
     reported: &evaluation::Reported,
@@ -758,6 +854,9 @@ async fn deliver_action(ctx: &EffectsCtx, row: &PendingDelivery) -> Result<()> {
 }
 
 #[cfg(test)]
+mod release_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use gradient_db::deliveries::pending::PendingDelivery;
@@ -811,6 +910,16 @@ mod tests {
             failed_delivery_error_to_outcome(&anyhow!("connection reset")),
             Outcome::Retry(_)
         ));
+    }
+
+    #[test]
+    fn a_count_that_waits_for_a_lock_file_reader_is_not_a_failure() {
+        let busy =
+            anyhow::Error::new(LockReadersBusy).context("store the result of an SBOM evaluation");
+        assert_eq!(
+            failed_delivery_error_to_outcome(&busy),
+            Outcome::WaitingForLockReader
+        );
     }
 
     #[test]

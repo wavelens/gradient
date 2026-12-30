@@ -102,6 +102,11 @@ pub trait JobReporter: Send + Sync {
         errors: Vec<String>,
     ) -> Result<()>;
 
+    async fn report_package_descriptions(
+        &self,
+        descriptions: Vec<crate::types::DerivationMetaReport>,
+    ) -> Result<()>;
+
     fn should_push_drv_files(&self) -> bool;
 
     fn eval_result_batch_byte_limit(&self) -> usize {

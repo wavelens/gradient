@@ -106,6 +106,24 @@ fn cache_signer_matches_one_shot_signer() {
 }
 
 #[test]
+fn the_signature_of_a_file_verifies_with_the_public_key_and_only_for_its_bytes() {
+    let (_f, path) = temp_secret_file();
+    let (encrypted_priv, pub_b64) = generate_signing_key(&path).expect("generate failed");
+    let cache = make_cache("sigcache", &pub_b64, &encrypted_priv);
+    let signer = CacheSigner::from_cache(&path, &cache, "https://ci.example.com").expect("signer");
+
+    let signed = signer.sign_file(b"{\"bomFormat\":\"CycloneDX\"}");
+    let (name, signature) = signed.split_once(':').expect("name and signature");
+    assert_eq!(name, "ci.example.com-sigcache");
+    let decode = |text: &str| general_purpose::STANDARD.decode(text).expect("base64");
+    let signature = ed25519_compact::Signature::from_slice(&decode(signature)).expect("signature");
+    let public_key = ed25519_compact::PublicKey::from_slice(&decode(&pub_b64)).expect("key");
+    let verifies = |bytes: &[u8]| public_key.verify(bytes, &signature).is_ok();
+    assert!(verifies(b"{\"bomFormat\":\"CycloneDX\"}"));
+    assert!(!verifies(b"{\"bomFormat\": \"CycloneDX\"}"));
+}
+
+#[test]
 fn cache_signer_rejects_bad_key_at_build_time() {
     let (_f, path) = temp_secret_file();
     let cache = make_cache("badcache", "", "!!!not-base64!!!");
