@@ -86,12 +86,17 @@ The server can only mark a build as Completed, when stored copies of every neede
 
 ## Skipped Attributes
 
-Evaluations of pull requests can skip expensive attributes such as tests for NixOS VMs when changed files are unlikely to break them. Enter wildcard patterns for these attributes in the **Attributes Pull Requests May Skip** field of the **Skip Rules** page of a task (`may_skip_attributes`). The list is empty by default, and all evaluations build all attributes.
+Evaluations of pull requests can skip expensive attributes such as tests for NixOS VMs when changed files are unlikely to break them. The **Skip Rules** page of a task has two ways to select these attributes. Both are empty by default, and all evaluations build all attributes.
+
+- **Auto-Learn Wildcards** (`auto_learn_wildcards`): Gradient can learn from past builds which files matter to the matching attributes. The page can list each learned attribute with the result for each folder and file.
+- **New Wildcard** (`skip_path_rules`): Fixed rules for the paths under one wildcard, valid for all matching attributes. **Ignore** rules let pull requests skip these attributes without learned results.
+
+Skips follow these rules. The counts of successful builds only matter for learned attributes.
 
 - **Target Branch**: Evaluations on the target branch always build all attributes. Gradient can compare that result with the files that changed since the last counted build of the attribute.
 - **Start**: Gradient can learn only for the target branch of a pull request. The first build on the target branch after the first pull request is the start of learning. At first all files count as important. A folder or file can lose this status after 30 successful builds that modified files beneath it.
 - **Failures**: Failures double the required number of successful builds for a changed file, up to a maximum of 240.
-- **Pull Requests**: A pull request can skip an attribute only when all changed files have enough successful builds. The changed files are the diff between the pull request and a commit where that attribute succeeded. This commit is the last successful build on the target branch or the last successful build of the pull request itself. Either comparison can allow a skip. This can preserve results from before a rebase. Commits on the target branch with incomplete builds also count as changes. A pull request with an identical source tree can also skip attributes. The pull request must rebuild the attributes that failed in its latest build. Only successful builds from the past 14 days count. Results of deleted evaluations no longer count for the pull request. Changed files with no past result force a build. A missing list of changed files can force a build too. A failure in the last build on the target branch can force a build too.
+- **Pull Requests**: A pull request can skip an attribute only when all changed files have enough successful builds or an **Ignore** rule. The changed files are the diff between the pull request and a commit where that attribute succeeded. This commit is the last successful build on the target branch or the last successful build of the pull request itself. Either comparison can allow a skip. This can preserve results from before a rebase. Commits on the target branch with incomplete builds also count as changes. A pull request with an identical source tree can also skip attributes. The pull request must rebuild the attributes that failed in its latest build. Only successful builds from the past 14 days count. Results of deleted evaluations no longer count for the pull request. Changed files with no past result force a build. A missing list of changed files can force a build too. A failure in the last build on the target branch can force a build too.
 - **Push Triggers**: Push triggers for all branches fully build every feature branch as well and the savings cancel out. Limit push triggers to the target branch.
 - **Flake Files**: Changes to `flake.nix` and `flake.lock` always trigger a build unless a rule can ignore that file.
 - **Replaced Flake Inputs**: Tasks that replace a flake input with another URL always build all attributes. Results of these tasks don't count for other tasks.
@@ -99,9 +104,7 @@ Evaluations of pull requests can skip expensive attributes such as tests for Nix
 - **Missing Lock Entries**: Gradient cannot detect new versions of flake inputs without an entry in `flake.lock`. Commit a complete `flake.lock` before pull requests skip attributes.
 - **Flaky Tests**: Failed tests get a second attempt before the failures count. Successes on the second attempt count as successes. Failed dependencies of the attribute count at once.
 
-The **Skip Rules** page of the task shows the learned result of each folder and file. Members with permission to edit the task can replace a learned result with a fixed rule.
-
-Learned results don't apply when the **Auto-Learn Skip Rules** checkbox (`auto_learn_skip_rules`, on by default) is off. A pull request can then skip an attribute only when **Ignore** rules cover every changed file, or the source tree is identical. Learning can continue in the background and the checkbox can turn learned skips back on at any time.
+Members with permission to edit the task can replace a learned result with a fixed rule for one attribute.
 
 | Rule | Effect |
 |---|---|
@@ -109,7 +112,7 @@ Learned results don't apply when the **Auto-Learn Skip Rules** checkbox (`auto_l
 | **Always Build** | A change below the path always builds the attribute |
 | **Ignore** | A change below the path never causes a build of the attribute |
 
-Rules from `skip_path_rules` replace the rules of learned attributes for the same path. The **Path Rules of This Task** table on the page can show these rules. The table is read-only while the state or `gradient.toml` defines the task.
+Rules of a wildcard replace the rules of learned attributes for the same path. The rules of a wildcard are read-only on the page while the state or `gradient.toml` defines the task.
 
 Commit statuses for skipped attributes report success and the description states the skip. Builds in another evaluation of the same commit take precedence over that status. Manual evaluation and `/gradient run` build all attributes.
 

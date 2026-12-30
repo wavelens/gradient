@@ -90,8 +90,7 @@ All fields are optional. An unknown field is an error.
 | `triggers` | list of tables | Same triggers as a new task from the UI | Start conditions of an evaluation, see [Triggers](../concepts/triggers.md) |
 | `concurrency` | string | `"auto"` | Handling of a new evaluation while another one is in progress, see [Concurrency](../concepts/projects-and-tasks.md#concurrency) |
 | `only_evaluate` | bool | `false` | Evaluation without builds |
-| `may_skip_attributes` | list of strings | `[]` | Wildcard patterns of attributes a pull request can skip, see [Skipped Attributes](../concepts/evaluations-and-builds.md#skipped-attributes) |
-| `auto_learn_skip_rules` | bool | `true` | Whether a pull request can skip attributes after an earlier successful build. With `false`, only **Ignore** rules or an identical source tree allow a skip. |
+| `auto_learn_wildcards` | list of strings | `[]` | Wildcard patterns of attributes with skip rules learned from past builds, see [Skipped Attributes](../concepts/evaluations-and-builds.md#skipped-attributes) |
 | `skip_path_rules` | list of tables | `[]` | Fixed rules for files and folders, see [Skip Rules in the File](#skip-rules-in-the-file) |
 
 Each entry in `triggers` has a `type` and the options from [Trigger Types](../reference/state.md#trigger-types), without a separate `config` table.
@@ -101,13 +100,14 @@ Each entry in `triggers` has a `type` and the options from [Trigger Types](../re
 
 ## Skip Rules in the File
 
-Entries in `skip_path_rules` set a fixed rule for a file or folder. Fixed rules take effect before Gradient can learn anything about that path. Attributes still need a successful build on the target branch within the past 14 days.
+Entries in `skip_path_rules` set a fixed rule for a file or folder and for the attributes that match the wildcards. Pull requests can skip these attributes when **Ignore** rules cover every changed file. An entry in `auto_learn_wildcards` is optional. Attributes still need a successful build on the target branch within the past 14 days.
 
 ```toml
 [tasks.main]
-may_skip_attributes = ["checks.x86_64-linux.*"]
+auto_learn_wildcards = ["checks.x86_64-linux.*"]
 
 [[tasks.main.skip_path_rules]]
+attributes = ["checks.**"]
 path = "docs"
 rule = "ignore_path_changes"
 
@@ -119,13 +119,13 @@ rule = "always_build_attribute_on_path_change"
 
 | Key | Default | Description |
 |---|---|---|
-| `attributes` | `[]` | Wildcard patterns of the attributes for this rule. An empty list means all attributes. |
+| `attributes` | - | Wildcard patterns for the attributes of this rule. Rules require at least one pattern. `checks.**` can match every check. A lone `**` can match only names with one or two parts. |
 | `path` | - | File or folder relative to the repository root, without wildcards. Rules for a folder also apply to everything under that folder. |
 | `rule` | - | `ignore_path_changes`, `always_build_attribute_on_path_change` or `decide_from_learned_results`. The last value can cancel a rule for a parent folder or an earlier entry for the same path. See [Skipped Attributes](../concepts/evaluations-and-builds.md#skipped-attributes). |
 
 The rule for the deepest path takes effect, with one exception. Always Build rules of the task also override Ignore rules that members set for a deeper path on the **Skip Rules** page. The last matching entry in the file takes effect for the same path.
 
-The **Path Rules of This Task** table on the **Skip Rules** page can show these rules but not change them. Rules stay active after a repository removal or in a copy of the task. Members with permission to edit the task can then change or remove the rules in the table.
+The **Rules** list on the **Skip Rules** page can show these rules for each wildcard but not change them. Rules stay active after a repository removal or in a copy of the task. Members with permission to edit the task can then change or remove the rules in the list.
 
 ## Permissions
 

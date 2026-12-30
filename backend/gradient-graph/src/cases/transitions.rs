@@ -1614,7 +1614,7 @@ async fn an_attribute_that_pull_requests_can_skip_gets_one_more_attempt_after_a_
     let case = Case::start(building(
         chain_done(e1)
             .evaluation_status(EvaluationStatus::Building)
-            .task_option(|task| task.may_skip_attributes = vec!["pkg.*".into()]),
+            .task_option(|task| task.auto_learn_wildcards = vec!["pkg.*".into()]),
         A,
     ))
     .await;

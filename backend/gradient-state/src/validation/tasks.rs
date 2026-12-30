@@ -66,8 +66,8 @@ pub(super) fn validate(lookup: &EntityLookup, errors: &mut ErrorCollector) {
         );
 
         errors.record_input_error_at_field(
-            format!("tasks.{}.may_skip_attributes", task.name),
-            Wildcard::parse_optional_patterns(&task.may_skip_attributes).map(drop),
+            format!("tasks.{}.auto_learn_wildcards", task.name),
+            Wildcard::parse_optional_patterns(&task.auto_learn_wildcards).map(drop),
         );
         if let Err(reason) = validate_path_rules(&task.skip_path_rules.0) {
             errors.push(format!("tasks.{}.skip_path_rules", task.name), reason);

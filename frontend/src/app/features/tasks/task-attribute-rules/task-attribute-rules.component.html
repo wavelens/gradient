@@ -17,141 +17,174 @@
     (retry)="loadPatternsAndAttributes()"
   >
     <gr-settings-section>
-      <gr-form-field label="Attributes Pull Requests May Skip" for="task-may-skip-attributes" [invalid]="!!skipPatternsError" [error]="skipPatternsError ?? ''">
+      <gr-form-field label="Auto-Learn Wildcards" for="task-auto-learn-wildcards" [invalid]="!!skipPatternsError" [error]="skipPatternsError ?? ''">
         @if (skipAttributesAccess().managed) {
           <app-server-configuration-managed-lock-button slot="label" />
         } @else if (skipAttributesAccess().definedInRepo) {
           <gr-icon slot="label" name="lock" size="sm" label="Set in gradient.toml" />
         }
-        <gr-label-help slot="label" doc="reference/wildcards/" title="Attributes pull requests may skip"
-          explanationText="Pull requests can skip these attributes if the changed files rarely broke them in past builds. All attributes still build on every push. Limit the push trigger to the target branches of pull requests to save builds." />
-        <app-wildcard-pattern-editor inputId="task-may-skip-attributes" selectsSkip [(ngModel)]="skipForm.patterns"
-          [appManagedDisable]="skipAttributesAccess()" [disabled]="savingSkipAttributes()" (patternInputEnter)="saveMaySkipAttributes()" />
-      </gr-form-field>
-      <gr-form-field hint="Pull requests can skip an attribute after enough successful builds with changes to the same files. Turn this off to skip only attributes where Ignore rules cover all changed files. Gradient still records the results of builds.">
-        <gr-checkbox inputId="task-auto-learn-skip-rules" [(ngModel)]="skipForm.autoLearnSkipRules" [binary]="true"
-          [appManagedDisable]="skipAttributesAccess()" [disabled]="savingSkipAttributes()" [label]="skipAttributesAccess().definedInRepo ? 'Auto-Learn Skip Rules (set in gradient.toml)' : 'Auto-Learn Skip Rules'" />
+        <gr-label-help slot="label" doc="reference/wildcards/" title="Auto-learn wildcards"
+          explanationText="Gradient learns from past builds which files matter to these attributes. Pull requests can skip these attributes if the changed files rarely broke them. All attributes still build on every push. Limit the push trigger to the target branches of pull requests to save builds. Always Build rules for one attribute stay in effect after you remove the attribute from the wildcards." />
+        <app-wildcard-pattern-editor inputId="task-auto-learn-wildcards" selectsAttributes [(ngModel)]="skipForm.patterns"
+          [appManagedDisable]="skipAttributesAccess()" [disabled]="savingSkipAttributes()" (patternInputEnter)="saveAutoLearnWildcards()" />
       </gr-form-field>
       <div *appWritable="skipAttributesAccess()" class="gr-form-actions">
-        <button grButton label="Save Changes" icon="check" (click)="saveMaySkipAttributes()" [loading]="savingSkipAttributes()"
+        <button grButton label="Save Changes" icon="check" (click)="saveAutoLearnWildcards()" [loading]="savingSkipAttributes()"
           [disabled]="savingSkipAttributes() || !!skipPatternsError || !unsaved.changed()"></button>
       </div>
     </gr-settings-section>
 
-    @if (pathRules().length) {
-      <gr-settings-section title="Path Rules of This Task" [card]="false"
-        description="Rules for files and folders of this task alone. These rules take precedence over the shared rules below for the same path. The rule for the deepest path is in effect and for the same path the last matching rule. Always Build rules of this task also override shared Ignore rules for deeper paths.">
-        @if (skipAttributesAccess().managed) {
-          <app-server-configuration-managed-lock-button slot="after-title" />
-        } @else if (skipAttributesAccess().definedInRepo) {
-          <gr-icon slot="after-title" name="lock" size="sm" label="Set in gradient.toml" grTooltip="Set in gradient.toml" />
-        }
-        <gr-table>
-          <thead>
-            <tr>
-              <th>Path</th>
-              <th>Attributes</th>
-              <th>Rule</th>
-              <th *appWritable="skipAttributesAccess()"></th>
-            </tr>
-          </thead>
-          <tbody>
-            @for (pathRule of pathRules(); track pathRule) {
-              <tr>
-                <td class="mono path-name">{{ pathRule.path }}</td>
-                <td class="path-name" [class.mono]="pathRule.attributes?.length">{{ pathRule.attributes?.join(', ') || 'All' }}</td>
-                <td class="rule-cell">
-                  <gr-select [ariaLabel]="'Rule of this task for ' + pathRule.path" [options]="ruleOptions" [ngModel]="pathRule.rule"
-                    [disabled]="saving() || !isPathRuleEditable()" (ngModelChange)="savePathRules(pathRule, $event)" />
-                </td>
-                <td *appWritable="skipAttributesAccess()">
-                  <button grButton label="Delete" icon="delete" severity="danger" size="small" [disabled]="saving()" (click)="deletePathRule(pathRule)"></button>
-                </td>
-              </tr>
-            }
-          </tbody>
-        </gr-table>
-      </gr-settings-section>
-    }
-
-    @if (attributes().length) {
-      <gr-row-list>
-        @for (attribute of attributes(); track attribute.id) {
-          @let open = openPathTableAttributeIds().has(attribute.id);
-          <div class="attribute-card">
-            <div class="attribute-header">
-              <button type="button" class="attribute-toggle" [attr.aria-expanded]="open" (click)="togglePathTable(attribute.id)">
-                <gr-icon name="expand_more" size="sm" class="attribute-chevron" [class.collapsed]="!open" />
-                <span class="mono attribute-name">{{ attribute.attribute }}</span>
-              </button>
-              <button *appWritable="access()" grButton label="New Path Rule" icon="add" severity="secondary" size="small"
-                (click)="openNewRuleDialog(attribute)"></button>
-            </div>
-            <div class="attribute-meta text-secondary">
-              @if (hasSeveralBranches()) {
-                <gr-badge>{{ attribute.branch }}</gr-badge>
-              }
-              @if (attribute.latest_is_failure) {
-                <gr-badge severity="danger">Failing</gr-badge>
-              }
-              @if (attribute.skippable_target_failures) {
-                <gr-badge severity="warning" grTooltip="Builds that failed on the target branch. Learned results would have let a pull request with the same changed files skip them.">{{ plural(attribute.skippable_target_failures, 'missed failure') }}</gr-badge>
-              }
-              <span>Last build counted: {{ attribute.gradient_last_counted_at | relativeTime }}</span>
-            </div>
-            @if (open) {
-              <gr-table>
-                <thead>
-                  <tr>
-                    <th>Path</th>
-                    <th>Successful Builds <gr-label-help title="Successful builds" explanationText="The number of successful builds since the last failure and the number needed before learned results allow a skip." /></th>
-                    <th class="num">Failures</th>
-                    <th>Rule</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  @for (path of shownPaths(attribute); track path.path) {
+    <gr-settings-section title="Rules" [card]="false"
+      description="Each wildcard has its own rules for files and folders. Ignore rules let pull requests skip all matching attributes. These rules take precedence over the rules of a learned attribute for the same path. The rule for the deepest path is in effect and for the same path the last matching rule. Always Build rules of a wildcard also override Ignore rules of a learned attribute for deeper paths.">
+      <button slot="actions" *appWritable="skipAttributesAccess()" grButton label="New Wildcard" icon="add" severity="secondary" (click)="openNewRuleDialog()"></button>
+      @let wildcards = matchingPathRulesByWildcard();
+      @let learned = sortedMatchingAttributes();
+      @let total = wildcards.length + learned.length;
+      @if (attributeSearchText() || total > attributesPerPage) {
+        <input grInput type="search" class="w-full attribute-search" placeholder="Search Attributes" aria-label="Search attributes"
+          [value]="attributeSearchText()" (input)="setSearchText($any($event.target).value)" />
+      }
+      @if (total) {
+        <gr-row-list>
+          @for (wildcard of wildcards | slice: 0 : shownAttributeLimit(); track joinWildcardPatterns(wildcard.attributes)) {
+            @let key = joinWildcardPatterns(wildcard.attributes);
+            @let open = openPathTableKeys().has(key);
+            <div class="attribute-card">
+              <div class="attribute-header">
+                <button type="button" class="attribute-toggle" [attr.aria-expanded]="open" (click)="togglePathTable(key)">
+                  <gr-icon name="expand_more" size="sm" class="attribute-chevron" [class.collapsed]="!open" />
+                  <span class="mono attribute-name">{{ wildcard.attributes.join(', ') }}</span>
+                </button>
+                @if (skipAttributesAccess().managed) {
+                  <app-server-configuration-managed-lock-button />
+                } @else if (skipAttributesAccess().definedInRepo) {
+                  <gr-icon name="lock" size="sm" label="Set in gradient.toml" grTooltip="Set in gradient.toml" />
+                }
+                <button *appWritable="skipAttributesAccess()" grButton label="New Path Rule" icon="add" severity="secondary" size="small"
+                  (click)="openNewRuleDialog(wildcard)"></button>
+              </div>
+              <div class="attribute-meta text-secondary">
+                <gr-badge>Wildcard</gr-badge>
+                <span>{{ plural(wildcard.rules.length, 'path rule') }}</span>
+              </div>
+              @if (open) {
+                <gr-table>
+                  <thead>
                     <tr>
-                      <td class="mono path-name">
-                        {{ path.path }}
-                        @if (path.from_task) {
-                          <gr-icon name="lock" size="sm" label="Set in the path rules of this task" grTooltip="Set in the path rules of this task" />
-                        }
-                      </td>
-                      <td>
-                        {{ pathBuildProgressText(path) }}
-                        @if (path.skip_build_now) {
-                          <gr-badge severity="success">Can skip</gr-badge>
-                        }
-                      </td>
-                      <td class="num">{{ path.path_build_break_count }}</td>
-                      <td class="rule-cell">
-                        <gr-select [ariaLabel]="'Rule for ' + path.path" [options]="ruleOptions" [(ngModel)]="path.rule"
-                          [disabled]="saving() || !access().canEdit || path.from_task" (ngModelChange)="savePathRule(attribute, path.path, $event)" />
-                      </td>
+                      <th>Path</th>
+                      <th>Rule</th>
+                      <th *appWritable="skipAttributesAccess()"></th>
                     </tr>
-                  }
-                </tbody>
-              </gr-table>
-              <gr-load-more [shown]="shownPaths(attribute).length" [total]="attribute.paths.length" (more)="showMorePaths(attribute)" />
-            }
-          </div>
-        }
-      </gr-row-list>
-    } @else {
-      <gr-empty-state icon="rule" title="No learned attributes" [message]="emptyLearnedAttributesMessage" />
-    }
+                  </thead>
+                  <tbody>
+                    @for (pathRule of wildcard.rules; track pathRule) {
+                      <tr>
+                        <td class="mono path-name">{{ pathRule.path }}</td>
+                        <td class="rule-cell">
+                          <gr-select [ariaLabel]="'Rule for ' + pathRule.path" [options]="ruleOptions" [ngModel]="pathRule.rule"
+                            [disabled]="saving() || !isPathRuleEditable()" (ngModelChange)="savePathRules(pathRule, $event)" />
+                        </td>
+                        <td *appWritable="skipAttributesAccess()">
+                          <button grButton icon="delete" severity="danger" size="small" [attr.aria-label]="'Delete rule for ' + pathRule.path" [disabled]="saving()" (click)="deletePathRule(pathRule)"></button>
+                        </td>
+                      </tr>
+                    }
+                  </tbody>
+                </gr-table>
+              }
+            </div>
+          }
+          @for (attribute of learned | slice: 0 : (shownAttributeLimit() > wildcards.length ? shownAttributeLimit() - wildcards.length : 0); track attribute.id) {
+            @let open = openPathTableKeys().has(attribute.id);
+            <div class="attribute-card">
+              <div class="attribute-header">
+                <button type="button" class="attribute-toggle" [attr.aria-expanded]="open" (click)="togglePathTableAndLoadRules(attribute.id)">
+                  <gr-icon name="expand_more" size="sm" class="attribute-chevron" [class.collapsed]="!open" />
+                  <span class="mono attribute-name">{{ attribute.attribute }}</span>
+                </button>
+                <button *appWritable="access()" grButton label="New Path Rule" icon="add" severity="secondary" size="small"
+                  (click)="openNewRuleDialog(attribute)"></button>
+              </div>
+              <div class="attribute-meta text-secondary">
+                @if (hasSeveralBranches()) {
+                  <gr-badge>{{ attribute.branch }}</gr-badge>
+                }
+                @if (attribute.latest_is_failure) {
+                  <gr-badge severity="danger">Failing</gr-badge>
+                }
+                @if (attribute.skippable_target_failures) {
+                  <gr-badge severity="warning" grTooltip="Builds that failed on the target branch. Learned results would have let a pull request with the same changed files skip them.">{{ plural(attribute.skippable_target_failures, 'missed failure') }}</gr-badge>
+                }
+                <span>Last build counted: {{ attribute.gradient_last_counted_at | relativeTime }}</span>
+              </div>
+              @if (open) {
+                @let loaded = rulesOrErrorByAttributeId().get(attribute.id);
+                <gr-load-state flat [loading]="!loaded?.rules && !loaded?.error" [error]="loaded?.error" [empty]="!loaded?.rules" loadingMessage="Loading paths..."
+                  errorTitle="Failed to load paths" (retry)="loadAttributeRules(attribute.id)">
+                  <gr-table>
+                    <thead>
+                      <tr>
+                        <th>Path</th>
+                        <th>Successful Builds <gr-label-help title="Successful builds" explanationText="The number of successful builds since the last failure and the number needed before learned results allow a skip." /></th>
+                        <th class="num">Failures</th>
+                        <th>Rule</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      @for (path of shownPaths(attribute.id); track path.path) {
+                        <tr>
+                          <td class="mono path-name">
+                            {{ path.path }}
+                            @if (path.from_task) {
+                              <gr-icon name="lock" size="sm" label="Set in a wildcard" grTooltip="Set in a wildcard" />
+                            }
+                          </td>
+                          <td>
+                            {{ pathBuildProgressText(path) }}
+                            @if (path.skip_build_now) {
+                              <gr-badge severity="success">Can skip</gr-badge>
+                            }
+                          </td>
+                          <td class="num">{{ path.path_build_break_count }}</td>
+                          <td class="rule-cell">
+                            <gr-select [ariaLabel]="'Rule for ' + path.path" [options]="ruleOptions" [ngModel]="path.rule"
+                              [disabled]="saving() || !access().canEdit || path.from_task" (ngModelChange)="changePathRule(attribute, path, $event)" />
+                          </td>
+                        </tr>
+                      }
+                    </tbody>
+                  </gr-table>
+                  <gr-load-more class="path-load-more" [shown]="shownPaths(attribute.id).length" [total]="loaded?.rules?.length ?? 0" (more)="showMorePaths(attribute.id)" />
+                </gr-load-state>
+              }
+            </div>
+          }
+        </gr-row-list>
+        <gr-load-more [shown]="shownAttributeLimit()" [total]="total" (more)="shownAttributeLimit.set(shownAttributeLimit() + attributesPerPage)" />
+      } @else if (attributeSearchText()) {
+        <gr-empty-state icon="search_off" title="No matching attributes" />
+      } @else {
+        <gr-empty-state icon="rule" title="No learned attributes"
+          [message]="(skipForm.patterns ? '' : 'Save Auto-Learn Wildcards above or add a new wildcard. ') + 'Attributes that match Auto-Learn Wildcards appear here after a build of a pull request and a later build of the target branch.'" />
+      }
+    </gr-settings-section>
   </gr-load-state>
 </gr-page-layout>
 
 <gr-dialog
-  header="New Path Rule"
-  [visible]="newRuleAttribute() !== null"
+  [header]="createsNewWildcard() ? 'New Wildcard' : 'New Path Rule'"
+  [visible]="newPathRuleTarget() !== null"
   [error]="dialogError()"
   [busy]="saving()"
   width="520px"
-  (hide)="newRuleAttribute.set(null)"
+  (hide)="newPathRuleTarget.set(null)"
 >
+  @if (createsNewWildcard()) {
+    <gr-form-field label="Wildcard" for="attribute-rule-wildcard" required hint="The rules apply to all attributes that match the wildcard."
+      [invalid]="submitAttempted() && !!newWildcardError" [error]="newWildcardError ?? ''">
+      <app-wildcard-pattern-editor inputId="attribute-rule-wildcard" selectsAttributes [(ngModel)]="newRule.attributes" (patternInputEnter)="saveNewRule()" />
+    </gr-form-field>
+  }
   <gr-form-field label="Path" for="attribute-rule-path" required hint="Folder or file specified as a relative path from the repository root. Rules also apply to everything under a folder. Rules with a deeper path take precedence."
     [invalid]="submitAttempted() && !!newPathError" [error]="newPathError ?? ''">
     <input grInput id="attribute-rule-path" [(ngModel)]="newRule.path" placeholder="nixos/modules" (keyup.enter)="saveNewRule()" />
@@ -160,7 +193,7 @@
     <gr-select inputId="attribute-rule" [(ngModel)]="newRule.rule" [options]="ruleOptions" />
   </gr-form-field>
   <div grDialogFooter>
-    <button grButton label="Cancel" severity="secondary" (click)="newRuleAttribute.set(null)" [disabled]="saving()"></button>
+    <button grButton label="Cancel" severity="secondary" (click)="newPathRuleTarget.set(null)" [disabled]="saving()"></button>
     <button grButton label="Create" icon="check" (click)="saveNewRule()" [loading]="saving()" [disabled]="saving()"></button>
   </div>
 </gr-dialog>

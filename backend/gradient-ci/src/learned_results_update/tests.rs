@@ -37,7 +37,7 @@ impl PushedEvaluation {
             .repository(UNREACHABLE_REPOSITORY)
             .branch(&branch_key::branch("main"))
             .commit_hash(&self.commit)
-            .task_option(|task| task.may_skip_attributes = vec!["checks.*.*".into()])
+            .task_option(|task| task.auto_learn_wildcards = vec!["checks.*.*".into()])
             .evaluation_option(|e| {
                 let delay = std::time::Duration::from_secs(self.original_creation_delay_seconds);
                 e.original_created_at = Some(e.created_at + delay);
@@ -230,9 +230,15 @@ fn a_target_branch_failure_with_unknown_changed_files_stops_skips() {
 
 #[test]
 fn a_failure_under_a_path_the_config_file_ignores_is_counted() {
-    let before = learned(MAttributeBuildLearning::default(), &[("docs", 3, 0)]);
+    let before = learned(
+        MAttributeBuildLearning {
+            attribute: "checks.vm".into(),
+            ..Default::default()
+        },
+        &[("docs", 3, 0)],
+    );
     let ignored = |path: &str| ConfiguredPathRule {
-        attributes: Vec::new(),
+        attributes: vec!["**".to_owned()],
         path: path.to_owned(),
         rule: PathChangeRule::IgnorePathChanges,
     };

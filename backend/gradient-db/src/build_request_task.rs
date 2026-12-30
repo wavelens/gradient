@@ -113,7 +113,6 @@ fn new_task(project: &MProject, keep_evaluations: i32) -> MTask {
         concurrency: ConcurrencyPolicy::All,
         retry_failed_builds: true,
         sign_outputs: true,
-        auto_learn_skip_rules: true,
         ..Default::default()
     }
 }

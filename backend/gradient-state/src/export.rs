@@ -727,8 +727,7 @@ fn export_task(
         only_evaluate: task.only_evaluate,
         restrict_evaluation_fetches: task.restrict_evaluation_fetches,
         extra_allowed_uri_prefixes: task.extra_allowed_uri_prefixes.clone(),
-        may_skip_attributes: task.may_skip_attributes.clone(),
-        auto_learn_skip_rules: task.auto_learn_skip_rules,
+        auto_learn_wildcards: task.auto_learn_wildcards.clone(),
         skip_path_rules: task.skip_path_rules.clone(),
         flake_input_overrides: HashMap::new(),
         actions: Vec::new(),
@@ -1228,10 +1227,10 @@ mod tests {
     #[test]
     fn skip_settings_of_a_task_survive_an_export_round_trip() {
         let task = gradient_entity::task::Model {
-            may_skip_attributes: vec!["checks.x86_64-linux.vm-*".into()],
+            auto_learn_wildcards: vec!["checks.x86_64-linux.vm-*".into()],
             skip_path_rules: gradient_entity::task::SkipPathRules(vec![
                 gradient_entity::task::ConfiguredPathRule {
-                    attributes: Vec::new(),
+                    attributes: vec!["checks.**".into()],
                     path: "docs".into(),
                     rule: gradient_entity::task::PathChangeRule::IgnorePathChanges,
                 },
@@ -1243,8 +1242,7 @@ mod tests {
         let exported = export_task(&task, &HashMap::new(), &HashMap::new());
         let reread: StateTask =
             serde_json::from_value(serde_json::to_value(&exported).unwrap()).unwrap();
-        assert_eq!(reread.may_skip_attributes, task.may_skip_attributes);
-        assert!(!reread.auto_learn_skip_rules);
+        assert_eq!(reread.auto_learn_wildcards, task.auto_learn_wildcards);
         assert_eq!(reread.skip_path_rules, task.skip_path_rules);
         let released = gradient_entity::task::Model {
             managed: false,
@@ -1254,14 +1252,6 @@ mod tests {
             export_task(&released, &HashMap::new(), &HashMap::new()).skip_path_rules,
             task.skip_path_rules
         );
-
-        let mut without_auto_learn_skip_rules = serde_json::to_value(&exported).unwrap();
-        without_auto_learn_skip_rules
-            .as_object_mut()
-            .unwrap()
-            .remove("auto_learn_skip_rules");
-        let reread: StateTask = serde_json::from_value(without_auto_learn_skip_rules).unwrap();
-        assert!(reread.auto_learn_skip_rules);
     }
 
     #[test]

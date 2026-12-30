@@ -25,7 +25,7 @@ interface PatternRow extends WildcardPattern {
 })
 export class WildcardPatternEditorComponent implements ControlValueAccessor {
   inputId = input('');
-  selectsSkip = input(false, { transform: booleanAttribute });
+  selectsAttributes = input(false, { transform: booleanAttribute });
   patternInputEnter = output();
 
   private nextId = 0;
@@ -35,7 +35,7 @@ export class WildcardPatternEditorComponent implements ControlValueAccessor {
     const keys = this.rows().map((row) => (row.path.trim() ? `${row.excluded ? '!' : ''}${row.path.trim()}` : ''));
     const filled = keys.filter(Boolean);
     if (filled.length && filled.every((key) => key.startsWith('!'))) {
-      return this.selectsSkip() ? 'Build patterns alone skip nothing. Add a Skip pattern.' : 'Skip patterns alone build nothing. Add a Build pattern.';
+      return this.selectsAttributes() ? 'Exclude patterns alone match nothing. Add an Include pattern.' : 'Skip patterns alone build nothing. Add a Build pattern.';
     }
     const duplicate = keys.findIndex((key, i) => key && keys.indexOf(key) !== i);
     if (duplicate < 0) return null;
@@ -71,8 +71,9 @@ export class WildcardPatternEditorComponent implements ControlValueAccessor {
     return row.path.trim() !== '' && patternError(`${row.excluded ? '!' : ''}${row.path.trim()}`) !== null;
   }
 
-  protected skips(row: PatternRow): boolean {
-    return row.excluded !== this.selectsSkip();
+  protected patternRowButtonLabel(row: PatternRow): string {
+    if (this.selectsAttributes()) return row.excluded ? 'Exclude' : 'Include';
+    return row.excluded ? 'Skip' : 'Build';
   }
 
   protected onPathInput(index: number, event: Event): void {

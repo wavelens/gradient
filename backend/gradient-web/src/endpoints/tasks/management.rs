@@ -131,7 +131,7 @@ fn validate_extra_allowed_uri_prefixes(prefixes: Vec<String>) -> WebResult<Vec<S
         .collect::<Result<Vec<_>, _>>()?)
 }
 
-fn validate_may_skip_attributes(patterns: &[String]) -> WebResult<Vec<String>> {
+fn validate_auto_learn_wildcards(patterns: &[String]) -> WebResult<Vec<String>> {
     Ok(Wildcard::parse_optional_patterns(patterns)
         .map_err(|e| TaskRefusal::InvalidWildcard(e.to_string()))?)
 }
@@ -306,8 +306,8 @@ pub(crate) async fn create_task_with_triggers(
         .map_err(TaskRefusal::from)?;
     let extra_allowed_uri_prefixes =
         validate_extra_allowed_uri_prefixes(body.extra_allowed_uri_prefixes.unwrap_or_default())?;
-    let may_skip_attributes =
-        validate_may_skip_attributes(&body.may_skip_attributes.unwrap_or_default())?;
+    let auto_learn_wildcards =
+        validate_auto_learn_wildcards(&body.auto_learn_wildcards.unwrap_or_default())?;
     let (git_host_connection, report_status) = choose_git_host_connection_for_new_task(
         tx,
         &GitHubPushGrantInputs {
@@ -355,8 +355,7 @@ pub(crate) async fn create_task_with_triggers(
             exec_enabled: body.exec_enabled.unwrap_or(false),
             restrict_evaluation_fetches: body.restrict_evaluation_fetches.unwrap_or(false),
             extra_allowed_uri_prefixes,
-            may_skip_attributes,
-            auto_learn_skip_rules: body.auto_learn_skip_rules.unwrap_or(true),
+            auto_learn_wildcards,
             git_host_connection,
             report_status,
             kind,
@@ -543,11 +542,7 @@ pub async fn patch_task(
             "extra_allowed_uri_prefixes",
             body.extra_allowed_uri_prefixes.is_some(),
         ),
-        ("may_skip_attributes", body.may_skip_attributes.is_some()),
-        (
-            "auto_learn_skip_rules",
-            body.auto_learn_skip_rules.is_some(),
-        ),
+        ("auto_learn_wildcards", body.auto_learn_wildcards.is_some()),
         ("skip_path_rules", body.skip_path_rules.is_some()),
     ]);
     let repository_changed = body
@@ -640,11 +635,8 @@ pub async fn patch_task(
         patcher.atask.extra_allowed_uri_prefixes =
             Set(validate_extra_allowed_uri_prefixes(prefixes)?);
     }
-    if let Some(patterns) = body.may_skip_attributes {
-        patcher.atask.may_skip_attributes = Set(validate_may_skip_attributes(&patterns)?);
-    }
-    if let Some(auto_learn_skip_rules) = body.auto_learn_skip_rules {
-        patcher.atask.auto_learn_skip_rules = Set(auto_learn_skip_rules);
+    if let Some(patterns) = body.auto_learn_wildcards {
+        patcher.atask.auto_learn_wildcards = Set(validate_auto_learn_wildcards(&patterns)?);
     }
     if let Some(rules) = body.skip_path_rules {
         patcher.atask.skip_path_rules = Set(validate_path_rules(&rules)
@@ -714,17 +706,10 @@ fn first_defined_setting_change(task: &MTask, body: &PatchTaskRequest) -> Option
                 .is_some_and(|only_evaluate| only_evaluate != task.only_evaluate),
         ),
         (
-            "may_skip_attributes",
-            body.may_skip_attributes
+            "auto_learn_wildcards",
+            body.auto_learn_wildcards
                 .as_ref()
-                .is_some_and(|patterns| *patterns != task.may_skip_attributes),
-        ),
-        (
-            "auto_learn_skip_rules",
-            body.auto_learn_skip_rules
-                .is_some_and(|auto_learn_skip_rules| {
-                    auto_learn_skip_rules != task.auto_learn_skip_rules
-                }),
+                .is_some_and(|patterns| *patterns != task.auto_learn_wildcards),
         ),
         (
             "skip_path_rules",

@@ -200,9 +200,7 @@ pub struct MakeTaskRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extra_allowed_uri_prefixes: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub may_skip_attributes: Option<Vec<String>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub auto_learn_skip_rules: Option<bool>,
+    pub auto_learn_wildcards: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub triggers: Option<Vec<TriggerConfig>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -255,9 +253,7 @@ pub struct PatchTaskRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub extra_allowed_uri_prefixes: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub may_skip_attributes: Option<Vec<String>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub auto_learn_skip_rules: Option<bool>,
+    pub auto_learn_wildcards: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skip_path_rules: Option<Vec<ConfiguredPathRule>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -342,10 +338,7 @@ pub struct TaskResponse {
     pub extra_allowed_uri_prefixes: Vec<String>,
     #[serde(default)]
     #[schema(required = true)]
-    pub may_skip_attributes: Vec<String>,
-    #[serde(default = "default_true")]
-    #[schema(required = true)]
-    pub auto_learn_skip_rules: bool,
+    pub auto_learn_wildcards: Vec<String>,
     #[serde(default)]
     #[schema(required = true)]
     pub skip_path_rules: Vec<ConfiguredPathRule>,

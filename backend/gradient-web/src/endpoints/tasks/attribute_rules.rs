@@ -28,6 +28,7 @@ use gradient_types::path_tracking::{
 };
 use gradient_types::wildcard::Wildcard;
 use gradient_types::*;
+use sea_orm::ConnectionTrait;
 
 #[utoipa::path(
     get,
@@ -35,28 +36,49 @@ use gradient_types::*;
     operation_id = "listTaskAttributeRules",
     tag = "tasks",
     summary = "List attribute rules",
-    description = "List the attributes a pull request for this task can skip for each target branch, plus the file paths and build results Gradient learned.",
+    description = "List the attributes with skip rules that Gradient learns, for each target branch, plus the latest build results of each attribute. Only attributes that match `auto_learn_wildcards` are in the list.",
     params(TaskPath),
     responses((status = OK, description = "Attribute rules", body = Vec<AttributeRulesResponse>), WebError)
 )]
 pub async fn get_task_attribute_rules(
     TaskScope { task, db, .. }: TaskScope<Member>,
 ) -> WebResult<Json<BaseResponse<Vec<AttributeRulesResponse>>>> {
-    let (Some(repository_key), Ok(may_skip)) = (
+    let (Some(repository_key), Ok(auto_learned)) = (
         repository_key_with_flake_dir(&task.repository),
-        task.may_skip_attributes.join(",").parse::<Wildcard>(),
+        task.auto_learn_wildcards.join(",").parse::<Wildcard>(),
     ) else {
         return Ok(ok_json(Vec::new()));
     };
     let mut learnings =
         load_target_learning(&db.web_db, task.project, &repository_key, None).await?;
-    learnings.retain(|learning| may_skip.matches(&learning.attribute));
-    let learned = load_learning_rows_with_paths(&db.web_db, learnings).await?;
+    learnings.retain(|learning| auto_learned.matches(&learning.attribute));
+    Ok(ok_json(
+        learnings.into_iter().map(learning_to_response).collect(),
+    ))
+}
+
+#[utoipa::path(
+    get,
+    path = "/tasks/{project}/{task}/attribute-rules/{id}",
+    operation_id = "getTaskAttributeRule",
+    tag = "tasks",
+    summary = "List rules for attribute paths",
+    description = "List the file paths that Gradient learned for one attribute, together with the rules and the build results for each path. `id` is the id from the list of attribute rules.",
+    params(TaskPath, ("id" = AttributeBuildLearningId, Path)),
+    responses((status = OK, description = "Path rules of the attribute", body = Vec<PathRule>), WebError)
+)]
+pub async fn get_attribute_rule(
+    TaskScope {
+        task, db, params, ..
+    }: TaskScope<Member>,
+) -> WebResult<Json<BaseResponse<Vec<PathRule>>>> {
+    let learning = load_learning_for_task(&db.web_db, &task, params.param("id")?).await?;
     let can_skip = pull_requests_may_skip_attributes(&db.web_db, &task).await?;
+    let learned = load_learning_rows_with_paths(&db.web_db, vec![learning]).await?;
     Ok(ok_json(
         learned
             .into_iter()
-            .map(|learned| learned_rules_to_response(learned, can_skip, &task))
+            .flat_map(|learned| path_rules_to_response(learned, can_skip, &task))
             .collect(),
     ))
 }
@@ -78,14 +100,7 @@ pub async fn put_attribute_rule(
     JsonBody(body): JsonBody<SetAttributeRuleRequest>,
 ) -> WebResult<Json<BaseResponse<String>>> {
     let path = validate_rule_path(&body.path).ok_or(TaskRefusal::InvalidRulePath)?;
-    let learning = by_id::<EAttributeBuildLearning, _>(&db.web_db, body.attribute_build_learning)
-        .await?
-        .filter(|learning| {
-            learning.project == task.project
-                && repository_key_with_flake_dir(&task.repository).as_ref()
-                    == Some(&learning.repository)
-        })
-        .or_not_found(Resource::Attribute)?;
+    let learning = load_learning_for_task(&db.web_db, &task, body.attribute_build_learning).await?;
     if has_own_rule(&task, &learning.attribute, path) {
         return Err(TaskRefusal::PathAlreadyHasSkipRule {
             path: path.to_owned(),
@@ -116,19 +131,27 @@ fn has_own_rule(task: &MTask, attribute: &str, path: &str) -> bool {
         .any(|rule| rule.path == path && applies_to_attribute(rule, attribute))
 }
 
-fn learned_rules_to_response(
-    learned: AttributeLearningWithPaths,
-    can_skip: bool,
+async fn load_learning_for_task<C: ConnectionTrait>(
+    db: &C,
     task: &MTask,
-) -> AttributeRulesResponse {
-    let AttributeLearningWithPaths { learning, paths } = learned;
-    let paths = paths.apply_config_rules_to_attribute(&learning.attribute, &task.skip_path_rules.0);
-    let can_skip = can_skip && last_target_build_passed_recently(&learning, now());
-    let skip_rules = if task.auto_learn_skip_rules {
-        paths.clone()
-    } else {
-        paths.reset_learned_counts()
-    };
+    id: AttributeBuildLearningId,
+) -> WebResult<MAttributeBuildLearning> {
+    by_id::<EAttributeBuildLearning, _>(db, id)
+        .await?
+        .filter(|learning| {
+            learning.project == task.project
+                && repository_key_with_flake_dir(&task.repository).as_ref()
+                    == Some(&learning.repository)
+                && task
+                    .auto_learn_wildcards
+                    .join(",")
+                    .parse::<Wildcard>()
+                    .is_ok_and(|wildcard| wildcard.matches(&learning.attribute))
+        })
+        .or_not_found(Resource::Attribute)
+}
+
+fn learning_to_response(learning: MAttributeBuildLearning) -> AttributeRulesResponse {
     AttributeRulesResponse {
         id: learning.id,
         branch: branch_key::branch_name(&learning.branch)
@@ -137,23 +160,33 @@ fn learned_rules_to_response(
         latest_is_failure: learning.latest_is_failure,
         gradient_last_counted_at: learning.gradient_last_counted_at,
         skippable_target_failures: learning.skippable_target_failures,
-        paths: paths
-            .rows()
-            .map(|row| PathRule {
-                path: row.path.clone(),
-                rule: row.rule,
-                from_task: has_own_rule(task, &learning.attribute, &row.path),
-                count_children_separately: row.count_children_separately,
-                successful_changes_since_failure: row.successful_changes_since_failure,
-                successful_builds_before_skip: successful_builds_before_skip(
-                    &row.path,
-                    row.path_build_break_count,
-                ),
-                skip_build_now: can_skip && skip_rules.changed_file_allows_skip(&row.path),
-                path_build_break_count: row.path_build_break_count,
-                last_build_failure_time: row.last_build_failure_time,
-            })
-            .collect(),
         attribute: learning.attribute,
     }
+}
+
+fn path_rules_to_response(
+    learned: AttributeLearningWithPaths,
+    can_skip: bool,
+    task: &MTask,
+) -> Vec<PathRule> {
+    let AttributeLearningWithPaths { learning, paths } = learned;
+    let paths = paths.apply_config_rules_to_attribute(&learning.attribute, &task.skip_path_rules.0);
+    let can_skip = can_skip && last_target_build_passed_recently(&learning, now());
+    paths
+        .rows()
+        .map(|row| PathRule {
+            path: row.path.clone(),
+            rule: row.rule,
+            from_task: has_own_rule(task, &learning.attribute, &row.path),
+            count_children_separately: row.count_children_separately,
+            successful_changes_since_failure: row.successful_changes_since_failure,
+            successful_builds_before_skip: successful_builds_before_skip(
+                &row.path,
+                row.path_build_break_count,
+            ),
+            skip_build_now: can_skip && paths.changed_file_allows_skip(&row.path),
+            path_build_break_count: row.path_build_break_count,
+            last_build_failure_time: row.last_build_failure_time,
+        })
+        .collect()
 }

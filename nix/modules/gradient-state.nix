@@ -490,20 +490,12 @@
         '';
       };
 
-      may_skip_attributes = mkOption {
+      auto_learn_wildcards = mkOption {
         type = types.listOf types.str;
         default = [];
         example = [ "checks.x86_64-linux.vm-*" ];
         description = ''
-          Specify the attributes that pull request evaluation can skip as wildcard patterns. A pull request can skip an attribute after at least 30 successful builds on the target branch with changes to the same files. Failures raise that number up to 240. All attributes still get a build on the target branch. Set an empty list to disable this feature.
-        '';
-      };
-
-      auto_learn_skip_rules = mkOption {
-        type = types.bool;
-        default = true;
-        description = ''
-          Whether a pull request can skip attributes because of past successful builds. With `false`, only Ignore rules in `skip_path_rules` or on the Skip Rules page can allow a skip. A pull request with an identical source tree can still skip attributes. Gradient still records build results.
+          Wildcard patterns of the attributes whose skip rules Gradient can learn from past builds. A pull request can skip these attributes after at least 30 successful builds on the target branch with changes to the same files. Failures raise that number up to 240. All attributes always build on the target branch. Learned results can't skip any attribute with an empty list. Only `ignore_path_changes` rules in `skip_path_rules` then allow pull requests to skip attributes.
         '';
       };
 
@@ -512,9 +504,8 @@
           options = {
             attributes = mkOption {
               type = types.listOf types.str;
-              default = [];
               example = [ "checks.x86_64-linux.vm-*" ];
-              description = "Wildcard patterns of the attributes the rule applies to. An empty list means all attributes.";
+              description = "Wildcard patterns for the attributes that the rule can apply to. Specify at least one pattern. The pattern `checks.**` can match all checks. A standalone `**` can match only names with one or two parts. Pull requests can skip attributes that match an `ignore_path_changes` rule even without a match from `auto_learn_wildcards`.";
             };
 
             path = mkOption {
@@ -531,11 +522,11 @@
         });
         default = [];
         example = [
-          { path = "docs"; rule = "ignore_path_changes"; }
+          { attributes = [ "checks.**" ]; path = "docs"; rule = "ignore_path_changes"; }
           { attributes = [ "checks.x86_64-linux.vm-*" ]; path = "nixos/modules"; rule = "always_build_attribute_on_path_change"; }
         ];
         description = ''
-          Rules for files and folders that override learned results when a pull request can skip an attribute. The rule for the deepest path is in effect and for the same path the last matching entry. These rules take precedence over the rules on the Skip Rules page for the same path. Always Build rules in this list also override Ignore rules on that page for deeper paths.
+          Fixed rules for files and folders. Each rule applies to the attributes that match its wildcards. A pull request can skip an attribute when `ignore_path_changes` rules cover all changed files. The rule for the deepest path is in effect and for the same path the last matching entry. These rules take precedence over the rules of learned attributes on the Skip Rules page for the same path. Always Build rules in this list also override Ignore rules of learned attributes for deeper paths.
         '';
       };
 

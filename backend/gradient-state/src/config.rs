@@ -142,9 +142,7 @@ pub struct StateTask {
     #[serde(default)]
     pub extra_allowed_uri_prefixes: Vec<String>,
     #[serde(default)]
-    pub may_skip_attributes: Vec<String>,
-    #[serde(default = "default_true")]
-    pub auto_learn_skip_rules: bool,
+    pub auto_learn_wildcards: Vec<String>,
     #[serde(default)]
     pub skip_path_rules: SkipPathRules,
     #[serde(default)]

@@ -47,7 +47,7 @@ async fn database_and_server(role: RoleId) -> (TestDatabase, TestServer, String)
     gradient_db::rows::insert::<ETask, _>(
         &conn,
         MTask {
-            may_skip_attributes: vec!["checks.*".into()],
+            auto_learn_wildcards: vec!["checks.*".into()],
             ..rows::task()
         },
     )
@@ -130,17 +130,27 @@ async fn an_editor_sets_a_rule_and_the_list_shows_it_with_the_learned_results() 
             "latest_is_failure": false,
             "gradient_last_counted_at": null,
             "skippable_target_failures": 0,
-            "paths": [{
-                "path": "docs",
-                "rule": "ignore_path_changes",
-                "from_task": false,
-                "count_children_separately": false,
-                "successful_changes_since_failure": 12,
-                "successful_builds_before_skip": 60,
-                "skip_build_now": true,
-                "path_build_break_count": 1,
-                "last_build_failure_time": null,
-            }],
+        }])
+    );
+    let paths = async |id: AttributeBuildLearningId| {
+        server
+            .get(&format!("{URL}/{id}"))
+            .add_header("authorization", auth.clone())
+            .await
+    };
+    paths(other_repository).await.assert_status_not_found();
+    assert_eq!(
+        paths(id).await.json::<Value>()["message"],
+        json!([{
+            "path": "docs",
+            "rule": "ignore_path_changes",
+            "from_task": false,
+            "count_children_separately": false,
+            "successful_changes_since_failure": 12,
+            "successful_builds_before_skip": 60,
+            "skip_build_now": true,
+            "path_build_break_count": 1,
+            "last_build_failure_time": null,
         }])
     );
 
@@ -150,61 +160,44 @@ async fn an_editor_sets_a_rule_and_the_list_shows_it_with_the_learned_results() 
         task_id()
     ))
     .await;
-    let listed = server.get(URL).add_header("authorization", auth).await;
     assert_eq!(
-        listed.json::<Value>()["message"][0]["paths"][0]["skip_build_now"],
+        paths(id).await.json::<Value>()["message"][0]["skip_build_now"],
         json!(false)
     );
     db.finish().await;
 }
 
 #[tokio::test]
-async fn a_task_that_stops_learning_skip_rules_keeps_only_the_skips_of_ignore_rules() {
+async fn an_attribute_outside_the_auto_learn_wildcards_has_no_learned_rules() {
     let (db, server, auth) = database_and_server(BASE_ROLE_ADMIN_ID).await;
     let id = add_learning(&db, "github.com/test/repo", "checks.vm").await;
-    db.execute("UPDATE attribute_path_result SET successful_changes_since_failure = 60")
-        .await;
-    let task = async || {
-        let response = server
-            .get("/api/v1/tasks/test-project/test-task")
-            .add_header("authorization", auth.clone())
-            .await;
-        response.json::<Value>()["message"]["auto_learn_skip_rules"].clone()
-    };
-    let docs = async || {
-        let response = server
-            .get(URL)
-            .add_header("authorization", auth.clone())
-            .await;
-        let docs = response.json::<Value>()["message"][0]["paths"][0].clone();
-        (
-            docs["skip_build_now"].clone(),
-            docs["successful_changes_since_failure"].clone(),
-        )
-    };
-    assert_eq!(task().await, json!(true));
-    assert_eq!(docs().await, (json!(true), json!(60)));
-
     server
-        .patch("/api/v1/tasks/test-project/test-task")
+        .patch(TASK)
         .add_header("authorization", auth.clone())
-        .json(&json!({ "auto_learn_skip_rules": false }))
+        .json(&json!({ "auto_learn_wildcards": ["checks.*", "!checks.vm"] }))
         .await
         .assert_status_ok();
-    assert_eq!(task().await, json!(false));
-    assert_eq!(docs().await, (json!(false), json!(60)));
 
+    let listed = server
+        .get(URL)
+        .add_header("authorization", auth.clone())
+        .await;
+    assert_eq!(listed.json::<Value>()["message"], json!([]));
+    server
+        .get(&format!("{URL}/{id}"))
+        .add_header("authorization", auth.clone())
+        .await
+        .assert_status_not_found();
     server
         .put(URL)
-        .add_header("authorization", auth.clone())
+        .add_header("authorization", auth)
         .json(&json!({
             "attribute_build_learning": id,
             "path": "docs",
             "rule": "ignore_path_changes",
         }))
         .await
-        .assert_status_ok();
-    assert_eq!(docs().await, (json!(true), json!(60)));
+        .assert_status_not_found();
     db.finish().await;
 }
 
@@ -213,16 +206,16 @@ async fn rules_from_the_config_file_are_listed_and_cannot_be_changed() {
     let (db, server, auth) = database_and_server(BASE_ROLE_ADMIN_ID).await;
     let id = add_learning(&db, "github.com/test/repo", "checks.vm").await;
     db.execute(
-        r#"UPDATE task SET managed = true, auto_learn_skip_rules = false, skip_path_rules =
+        r#"UPDATE task SET managed = true, skip_path_rules =
            '[{"attributes": ["checks.vm"], "path": "web", "rule": "ignore_path_changes"}]'"#,
     )
     .await;
     let paths = async || {
         let response = server
-            .get(URL)
+            .get(&format!("{URL}/{id}"))
             .add_header("authorization", auth.clone())
             .await;
-        response.json::<Value>()["message"][0]["paths"]
+        response.json::<Value>()["message"]
             .as_array()
             .unwrap()
             .iter()
@@ -282,10 +275,16 @@ async fn rules_from_the_config_file_are_listed_and_cannot_be_changed() {
         ]
     );
     set_rule("web", always_build).await.assert_status_conflict();
-    replace_own_rules(json!([{ "path": "web/*", "rule": always_build }]))
+    replace_own_rules(
+        json!([{ "attributes": ["checks.*"], "path": "web/*", "rule": always_build }]),
+    )
+    .await
+    .assert_status_bad_request();
+    assert_eq!(own_rules().await, web);
+
+    replace_own_rules(json!([{ "attributes": [], "path": "web", "rule": always_build }]))
         .await
         .assert_status_bad_request();
-    assert_eq!(own_rules().await, web);
 
     replace_own_rules(json!([])).await.assert_status_ok();
     assert_eq!(own_rules().await, json!([]));
@@ -299,11 +298,13 @@ async fn a_member_without_edit_permission_reads_rules_but_cannot_set_them() {
     let (db, server, auth) = database_and_server(BASE_ROLE_VIEW_ID).await;
     let id = add_learning(&db, "github.com/test/repo", "checks.vm").await;
 
-    server
-        .get(URL)
-        .add_header("authorization", auth.clone())
-        .await
-        .assert_status_ok();
+    for url in [URL.to_owned(), format!("{URL}/{id}")] {
+        server
+            .get(&url)
+            .add_header("authorization", auth.clone())
+            .await
+            .assert_status_ok();
+    }
     server
         .put(URL)
         .add_header("authorization", auth)

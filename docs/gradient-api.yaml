@@ -13512,7 +13512,7 @@ paths:
       tags:
       - tasks
       summary: List attribute rules
-      description: List the attributes a pull request for this task can skip for each target branch, plus the file paths and build results Gradient learned.
+      description: List the attributes with skip rules that Gradient learns, for each target branch, plus the latest build results of each attribute. Only attributes that match `auto_learn_wildcards` are in the list.
       operationId: listTaskAttributeRules
       parameters:
       - name: project
@@ -13595,6 +13595,50 @@ paths:
                     type: boolean
                   message:
                     type: string
+        default:
+          $ref: '#/components/responses/Error'
+      security:
+      - bearerAuth: []
+  /api/v1/tasks/{project}/{task}/attribute-rules/{id}:
+    get:
+      tags:
+      - tasks
+      summary: List rules for attribute paths
+      description: List the file paths that Gradient learned for one attribute, together with the rules and the build results for each path. `id` is the id from the list of attribute rules.
+      operationId: getTaskAttributeRule
+      parameters:
+      - name: project
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: task
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: id
+        in: path
+        required: true
+        schema:
+          $ref: '#/components/schemas/AttributeBuildLearningId'
+      responses:
+        '200':
+          description: Path rules of the attribute
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - error
+                - message
+                properties:
+                  error:
+                    type: boolean
+                  message:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/PathRule'
         default:
           $ref: '#/components/responses/Error'
       security:
@@ -19928,7 +19972,6 @@ components:
       - branch
       - latest_is_failure
       - skippable_target_failures
-      - paths
       properties:
         id:
           $ref: '#/components/schemas/AttributeBuildLearningId'
@@ -19946,10 +19989,6 @@ components:
         skippable_target_failures:
           type: integer
           format: int32
-        paths:
-          type: array
-          items:
-            $ref: '#/components/schemas/PathRule'
     AuditLogEntry:
       type: object
       required:
@@ -21617,6 +21656,7 @@ components:
     ConfiguredPathRule:
       type: object
       required:
+      - attributes
       - path
       - rule
       properties:
@@ -25620,16 +25660,12 @@ components:
           - 'null'
           items:
             type: string
-        may_skip_attributes:
+        auto_learn_wildcards:
           type:
           - array
           - 'null'
           items:
             type: string
-        auto_learn_skip_rules:
-          type:
-          - boolean
-          - 'null'
         triggers:
           type:
           - array
@@ -26948,16 +26984,12 @@ components:
           - 'null'
           items:
             type: string
-        may_skip_attributes:
+        auto_learn_wildcards:
           type:
           - array
           - 'null'
           items:
             type: string
-        auto_learn_skip_rules:
-          type:
-          - boolean
-          - 'null'
         skip_path_rules:
           type:
           - array
@@ -29741,8 +29773,7 @@ components:
       - only_evaluate
       - restrict_evaluation_fetches
       - extra_allowed_uri_prefixes
-      - may_skip_attributes
-      - auto_learn_skip_rules
+      - auto_learn_wildcards
       - skip_path_rules
       - branches
       - can_edit
@@ -29817,12 +29848,10 @@ components:
           type: array
           items:
             type: string
-        may_skip_attributes:
+        auto_learn_wildcards:
           type: array
           items:
             type: string
-        auto_learn_skip_rules:
-          type: boolean
         skip_path_rules:
           type: array
           items:
