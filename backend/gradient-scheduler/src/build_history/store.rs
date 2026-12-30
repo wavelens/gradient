@@ -15,6 +15,7 @@ use gradient_types::ids::{DerivationId, ProjectId, TeamWorkerId, WorkerRegistrat
 use gradient_types::memory_kill_retries::AttemptKilledForMemory;
 use uuid::Uuid;
 
+#[derive(PartialEq)]
 pub(crate) struct LoadedSample {
     pub id: Uuid,
     pub oom_killed: bool,
@@ -102,7 +103,7 @@ impl SampleStore {
         for mut row in loaded {
             row.set_build_ms(&self.slowdown_per_worker);
             if let Some(&position) = self.row_positions_by_id.get(&row.id) {
-                self.replace_changed_sample(position, row.sample);
+                self.replace_changed_sample(position, row);
                 continue;
             }
             self.worker_credentials_of_samples
@@ -125,12 +126,14 @@ impl SampleStore {
         }
     }
 
-    fn replace_changed_sample(&mut self, position: usize, reread: Sample) {
-        if self.rows[position].sample == reread {
+    fn replace_changed_sample(&mut self, position: usize, reread: LoadedSample) {
+        if self.rows[position] == reread {
             return;
         }
-        self.changes.record(&reread);
-        self.rows[position].sample = reread;
+        self.worker_credentials_of_samples
+            .extend(worker_credentials_of(&reread));
+        self.changes.record(&reread.sample);
+        self.rows[position] = reread;
         self.samples_changed_since_last_fit = true;
     }
 
@@ -338,6 +341,26 @@ mod tests {
         store.add(vec![unchanged]);
         assert_eq!(store.samples(), vec![expected]);
         assert!(!store.samples_changed_since_last_fit);
+    }
+
+    #[test]
+    fn a_row_read_again_replaces_its_worker_and_build_time_too() {
+        let mut store = SampleStore::default();
+        let id = Uuid::now_v7();
+        let derivation = DerivationId::now_v7();
+        let first = row(id, derivation, 64, false);
+        let created_at = first.sample.created_at;
+        store.add(vec![first]);
+        let mut reread = row(id, derivation, 64, false);
+        reread.sample.created_at = created_at;
+        reread.build_ms_with_slowdown = Some(40.0);
+        reread.worker_id = "w2".into();
+
+        store.add(vec![reread]);
+        store.set_worker_slowdowns(&HashMap::from([("w2".to_owned(), 0.5)]));
+
+        assert_eq!(store.rows[0].worker_id, "w2");
+        assert_eq!(store.samples()[0].build_ms, Some(40.0));
     }
 
     #[test]
