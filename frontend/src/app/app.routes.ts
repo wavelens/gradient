@@ -214,6 +214,7 @@ export const routes: Routes = [
             path: 'attribute-rules',
             title: 'Task Skip Rules',
             canActivate: [authGuard],
+            canDeactivate: [unsavedChangesGuard],
             loadComponent: () =>
               import('./features/tasks/task-attribute-rules/task-attribute-rules.component').then(
                 (m) => m.TaskAttributeRulesComponent,

@@ -7,18 +7,18 @@
 const BARE_SPECIAL = "A quoted pattern part can't be only !, * or **. A ! can only start a pattern.";
 
 /// Mirrors `Wildcard::from_str` in `backend/gradient-types/src/wildcard.rs`.
-export function wildcardError(wildcard: string): string | null {
+export function wildcardError(wildcard: string, selectsSkip = false): string | null {
   if (wildcard === '') return 'Enter a wildcard.';
   if (wildcard.trim() !== wildcard) return 'Remove the spaces around the wildcard.';
   if (wildcard.includes(',,')) return 'Remove the empty pattern between two commas.';
   for (const part of wildcard.split(',').map((p) => p.trim())) {
-    const error = patternError(part);
+    const error = patternError(part, selectsSkip);
     if (error) return error;
   }
   return null;
 }
 
-export function patternError(part: string): string | null {
+export function patternError(part: string, selectsSkip = false): string | null {
   if (part === '') return 'Remove the empty pattern between two commas.';
   if (/\s/.test(part)) return 'Remove the spaces inside the pattern.';
   const exclusion = part.startsWith('!');
@@ -27,7 +27,7 @@ export function patternError(part: string): string | null {
   if (body.startsWith('.')) return "A pattern can't start with a period.";
   const segments = splitSegments(body);
   if (exclusion && segments.some((s) => !s.quoted && s.text.includes('*'))) {
-    return "Skip patterns can't contain * or **.";
+    return selectsSkip ? "Build patterns can't contain * or **." : "Skip patterns can't contain * or **.";
   }
   for (const { text, quoted } of segments) {
     if (quoted ? ['*', '**', '#', '!'].includes(text.replace(/^"+|"+$/g, '')) : text.startsWith('!')) return BARE_SPECIAL;

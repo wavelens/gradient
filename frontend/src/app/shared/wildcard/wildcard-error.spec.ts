@@ -24,6 +24,7 @@ describe('wildcardError', () => {
     expect(wildcardError('a."*"')).toContain('A ! can only start');
     expect(wildcardError('a.!b')).toContain('A ! can only start');
     expect(wildcardError('!a.*')).toContain('Skip patterns');
+    expect(wildcardError('!a.*', true)).toContain('Build patterns');
     expect(wildcardError('a.#')).toContain("can't use #");
   });
 });

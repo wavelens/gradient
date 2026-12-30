@@ -246,7 +246,6 @@ export interface AttributeRulesResponse {
   latest_is_failure: boolean;
   gradient_last_counted_at?: string | null;
   skippable_target_failures: number;
-  retry_passed_count: number;
   paths: PathRule[];
 }
 
