@@ -497,11 +497,13 @@ impl EvalWorker {
     pub(super) fn needs_shutdown(&self, max_rss: u64) -> bool {
         self.has_failed_import_or_fetch
             || self.started_at.elapsed() >= MAX_WORKER_AGE
-            || self
-                .derivation_folder
-                .as_ref()
-                .is_some_and(|folder| folder.0.needs_replacement())
             || self.rss_bytes() > max_rss
+    }
+
+    pub(super) fn needs_derivation_folder_replacement(&self) -> bool {
+        self.derivation_folder
+            .as_ref()
+            .is_some_and(|folder| folder.0.needs_replacement())
     }
 
     async fn send(&mut self, req: &EvalRequest) -> Result<()> {

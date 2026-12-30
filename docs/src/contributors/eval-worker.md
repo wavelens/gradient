@@ -108,7 +108,7 @@ The evaluation subprocesses of workers write `.drv` files to a folder in RAM. On
 - **Upload:** most `.drv` files travel inside the evaluation results and never enter the store. An upload by store path needs the file in the store. The worker can write the file and all its inputs there first, with the inputs before the file. Such uploads happen for servers before `JOB_LIMITS_SINCE` and for files above `worker.eval.chunkBytes`.
 - **Import From Derivation:** Patched Nix can copy the imported `.drv` file and its inputs to the store before the build request.
 - **Garbage Collection:** The worker can create garbage collector roots for every store path listed in the folder's `.drv` file. The roots exist before the subprocess can exit successfully. The roots last as long as the folder. A killed subprocess can leave a short window without roots. The garbage collector can remove source files during that window. Evaluation can then fail with a retryable error.
-- **Lifetime:** All subprocesses of the pool share one folder. New subprocesses get a new folder after 10 minutes, or after an evaluation with a retryable failure. Once no subprocesses or evaluations need that folder anymore, the worker can delete it.
+- **Lifetime:** All subprocesses in a pool share one folder. New subprocesses get a new folder after 10 minutes, or after an evaluation with a retryable failure. An evaluation can keep subprocesses with the old folder until the end of the evaluation. Other evaluations never take such a subprocess, and the subprocess can end. The worker can delete a folder once no subprocess and no evaluation need that folder.
 - **Killed Worker:** a file lock can mark every folder in use. The kernel can release the lock after the death of the worker. The next worker start on the same host can delete all folders without a lock.
 
 ## Parent Side
@@ -163,7 +163,7 @@ Evaluation memory is guarded at three layers.
 - `worker.eval.requestTimeout` can limit the time of one request. Build and input download time doesn't count toward the limit.
 - The parent can kill a subprocess over the limit and split the batch. A single attribute over the limit fail without a retry.
 - Subprocesses exit after a failed import or a failed input download. Nix can hold such a failure in memory.
-- Subprocesses also exit after 1 hour, or after 5 minutes without requests.
+- Subprocesses over 1 hour of age exit between two calls, even in the middle of an evaluation. Idle subprocesses exit after 5 minutes without requests.
 - Attributes with names over 1024 bytes or settings over 4 MiB become attribute errors. One evaluation can report at most 200 warnings of 8 KiB.
 - A flake with a load error get one retry in a fresh subprocess. The whole evaluation then fail with one error.
 

@@ -168,7 +168,7 @@ impl EvalWorkerPool {
             let (evaluators_to_shutdown, candidate) = {
                 let mut idle = lock(&self.idle);
                 let evaluators_to_shutdown: Vec<EvalWorker> = idle
-                    .extract_if(.., |worker| worker.needs_shutdown(self.max_rss))
+                    .extract_if(.., |worker| !self.can_use_worker_for_eval(worker, thunks))
                     .collect();
                 let candidate = pick_loaded_idle_evaluator_by_memory(&idle, pattern)
                     .map(|at| idle.swap_remove(at));
@@ -288,11 +288,21 @@ impl EvalWorkerPool {
     }
 
     pub(super) fn idle_count(&self) -> usize {
-        self.count_usable_idle_workers_matching(|_| true)
+        self.count_idle_workers_matching(|worker| !worker.needs_shutdown(self.max_rss))
     }
 
-    pub(super) fn has_idle_worker_with_flake(&self, eval_target: &FlakeEvalTarget) -> bool {
-        self.count_usable_idle_workers_matching(|worker| worker.is_flake_loaded(eval_target)) > 0
+    pub(super) fn idle_count_for_eval(&self, evaluation: &Arc<LiveThunks>) -> usize {
+        self.count_idle_workers_matching(|worker| self.can_use_worker_for_eval(worker, evaluation))
+    }
+
+    pub(super) fn has_idle_worker_with_flake(
+        &self,
+        evaluation: &Arc<LiveThunks>,
+        eval_target: &FlakeEvalTarget,
+    ) -> bool {
+        self.count_idle_workers_matching(|worker| {
+            worker.is_flake_loaded(eval_target) && self.can_use_worker_for_eval(worker, evaluation)
+        }) > 0
     }
 
     pub(super) fn idle_loaded_pattern_attrs(
@@ -307,11 +317,17 @@ impl EvalWorkerPool {
             .collect()
     }
 
-    fn count_usable_idle_workers_matching(&self, matches: impl Fn(&EvalWorker) -> bool) -> usize {
+    fn count_idle_workers_matching(&self, matches: impl Fn(&EvalWorker) -> bool) -> usize {
         lock(&self.idle)
             .iter()
-            .filter(|worker| matches(worker) && !worker.needs_shutdown(self.max_rss))
+            .filter(|worker| matches(worker))
             .count()
+    }
+
+    fn can_use_worker_for_eval(&self, worker: &EvalWorker, evaluation: &Arc<LiveThunks>) -> bool {
+        !worker.needs_shutdown(self.max_rss)
+            && (Arc::ptr_eq(&worker.thunks, evaluation)
+                || !worker.needs_derivation_folder_replacement())
     }
 
     #[cfg(test)]
@@ -607,12 +623,38 @@ pub(super) mod tests {
         let mut new = fake_worker();
         new.derivation_folder = Some(EvaluatorDerivationFolder(next));
 
+        let new_pid = new.spawned_pid();
         drop(old);
-        assert_eq!(pool.idle_count(), 0);
-
         pool.push_for_test(new);
-        drop(pool.acquire(&Arc::default(), None).await.expect("acquire"));
-        assert_eq!(pool.idle_count(), 1);
+        let worker = pool.acquire(&Arc::default(), None).await.expect("acquire");
+        assert_eq!(worker.spawned_pid(), new_pid);
+        assert_eq!(pool.idle_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn keeps_evaluator_process_when_shared_folder_is_old() {
+        let pool = pool(2);
+        let target = placeholder_repo_eval_target();
+        let evaluation: Arc<LiveThunks> = Arc::default();
+        pool.push_for_test(silent_worker_with_flake());
+        let mut worker = pool.acquire(&evaluation, None).await.expect("acquire");
+        worker.derivation_folder = Some(EvaluatorDerivationFolder(expired_folder()));
+        let pid = worker.spawned_pid();
+        drop(worker);
+
+        let worker = pool.acquire(&evaluation, None).await.expect("acquire");
+        assert_eq!(worker.spawned_pid(), pid);
+        drop(worker);
+        assert_eq!(pool.idle_count_for_eval(&evaluation), 1);
+        assert!(pool.has_idle_worker_with_flake(&evaluation, &target));
+
+        let next_evaluation = Arc::default();
+        assert_eq!(pool.idle_count_for_eval(&next_evaluation), 0);
+        assert!(!pool.has_idle_worker_with_flake(&next_evaluation, &target));
+        pool.push_for_test(fake_worker());
+        let worker = pool.acquire(&next_evaluation, None).await.expect("acquire");
+        assert_ne!(worker.spawned_pid(), pid);
+        assert_eq!(pool.idle_count(), 0);
     }
 
     #[tokio::test]
@@ -2094,6 +2136,7 @@ pub(super) mod tests {
     #[tokio::test]
     async fn process_switching_flake_counts_as_not_loaded() {
         let pool = pool(1);
+        let evaluation = Arc::default();
         pool.push_for_test(silent_worker_with_flake());
         let loaded = placeholder_repo_eval_target();
         let other = FlakeEvalTarget {
@@ -2101,7 +2144,7 @@ pub(super) mod tests {
             ..loaded.clone()
         };
 
-        assert!(pool.has_idle_worker_with_flake(&loaded));
-        assert!(!pool.has_idle_worker_with_flake(&other));
+        assert!(pool.has_idle_worker_with_flake(&evaluation, &loaded));
+        assert!(!pool.has_idle_worker_with_flake(&evaluation, &other));
     }
 }

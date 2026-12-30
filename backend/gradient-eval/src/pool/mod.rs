@@ -360,14 +360,16 @@ impl EvalPool {
             let (listed_attrs, warnings, errors, calls_seen, deferred) =
                 (&listed_attrs, &warnings, &errors, &calls_seen, &deferred);
             let flake_load_pending = calls.len().min(self.workers.max()) > INITIAL_EVALUATOR_COUNT
-                && !self.workers.has_idle_worker_with_flake(eval_target);
+                && !self
+                    .workers
+                    .has_idle_worker_with_flake(&self.thunks, eval_target);
             let inputs = &ListInputs {
                 eval_target,
                 patterns,
                 run_overrides,
                 dependencies,
                 call_durations: Mutex::new(EvaluationCallDurations::new(
-                    self.workers.idle_count(),
+                    self.workers.idle_count_for_eval(&self.thunks),
                     flake_load_pending,
                 )),
                 paused_duration: Mutex::default(),
