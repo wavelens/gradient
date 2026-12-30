@@ -25,7 +25,7 @@ use gradient_test_support::derivation_file_from_reported_facts::DerivationFileFr
 use gradient_util::shutdown::Shutdown;
 use gradient_wire::types::{
     BuildFailureKind, ClusterPeer, DiscoveredDerivation, EvalAttrCost, EvalShardOutcome,
-    EvalShardSpec, EvalStatsReport, EvalSubtreeCost, FinishedShard, FlakeOutputNode, JobKind,
+    EvalShardSpec, EvalStatsReport, EvalSubtreeCost, FinishedShard, FlakeOutputNode, Job, JobKind,
     SPLIT_COMPANION_ROLE, SPLIT_PRIMARY_ROLE,
 };
 use sea_orm::{ConnectionTrait, TransactionTrait};
@@ -2294,6 +2294,38 @@ async fn split_with_failed_shards_keeps_its_result_after_a_permanent_or_refused_
         case.signals(W2);
         case.finish().await;
     }
+}
+
+#[tokio::test]
+async fn split_members_leave_out_skipped_attributes() {
+    let (c, e1, _) = cluster_ids();
+    let given = split_of_three(c, e1)
+        .wildcard("checks.*.*")
+        .evaluation_option(|evaluation| {
+            evaluation.skipped_attributes = vec!["checks.x86_64-linux.\"vm.api\"".into()];
+        });
+    let case = SchedulerCase::start(given).await;
+    case.connect(W1, w_network_eval()).await;
+    case.connect(W2, w_eval()).await;
+    case.assign_queued_evals().await;
+    case.limit_above_used_returns_none(W1, JobKind::Flake).await;
+    case.limit_above_used_returns_none(W2, JobKind::Flake).await;
+    case.plan_clusters().await;
+
+    for (worker, key) in [(W1, eval_key(e1)), (W2, format!("{}:1", eval_key(e1)))] {
+        let (_, job) = case.take_cluster_job(worker, &key).await;
+        let Job::Flake(job) = job else {
+            panic!("{key} is an evaluation job")
+        };
+        assert_eq!(
+            job.wildcards,
+            ["checks.*.*", "!checks.x86_64-linux.\"vm.api\""],
+            "{key}"
+        );
+        case.signals(worker);
+    }
+    case.stop_actors_and_delete_test_database_without_final_checks()
+        .await;
 }
 
 #[tokio::test]
