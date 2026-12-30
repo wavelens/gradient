@@ -22,7 +22,7 @@ services.gradient.state = {
 |---|---|---|---|
 | `api_keys` | attrs of submodule | `{ }` | API keys, one entry per key name. |
 | `caches` | attrs of submodule | `{ }` | Caches, one entry per cache name. |
-| `delete` | bool | `true` | Delete users, roles, projects, tasks, caches, teams, workers and connections to Git hosts that no longer appear in the declaration. Use `false` to keep them in the database. Users and workers become inactive. Both values delete undeclared API keys. Exceptions appear in [Removal](../concepts/declarative-state.md#removal). |
+| `delete` | bool | `true` | Delete users, roles, projects, tasks, products, caches, teams, workers and connections to Git hosts that no longer appear in the declaration. Use `false` to keep them in the database. Users and workers become inactive. Both values delete undeclared API keys. Exceptions appear in [Removal](../concepts/declarative-state.md#removal). |
 | `git_host_connections` | attrs of submodule | `{ }` | Connections to Git hosts. One entry per connection. |
 | `projects` | attrs of submodule | `{ }` | Projects, one entry per project name. |
 | `roles` | attrs of submodule | `{ }` | Custom roles, one entry per role name. |
@@ -69,6 +69,33 @@ services.gradient.state = {
 | `owner_team` | null or string | `null` | Team with ownership of the project. Grants for that project come from the team's `new_projects` settings. |
 | `private_key_file` | string | - | Path to the SSH private key used for Git access. |
 | `public` | bool | `false` | Set to `true` to make the project visible to all users. |
+| `sbom` | submodule | `{ }` | SBOM settings for a project. Declared entries stay read-only in the UI and API. Users can add their own licenses, lockfile readers and file patterns. The declarative state won't change or delete those user entries. |
+| `sbom.custom_licenses` | list of submodule | `[ ]` | Licenses that aren't on the list of SPDX licenses. The server deletes a license after its removal from this list. Licenses that SBOM answers use remain and users can edit them in the UI. |
+| `sbom.custom_licenses.*.license_ref` | string | - | Add the `LicenseRef-` prefix to the license identifier. Letters, digits, dots and dashes can follow the prefix. |
+| `sbom.custom_licenses.*.name` | string | - | Name of the license in the UI and in SBOMs. |
+| `sbom.custom_licenses.*.text_file` | path | - | A file with UTF-8 license text. Maximum 200,000 characters. The server does one read of this file on each startup. A file in the Nix store is usable, but files in `/home` or `/tmp` are not. |
+| `sbom.file_patterns` | list of submodule | `[ ]` | Patterns for file names. Matching files in a package appear in the SBOM as executables or archives. The server deletes a pattern after its removal from this list. |
+| `sbom.file_patterns.*.archive` | bool | `false` | Whether matching files are archives. |
+| `sbom.file_patterns.*.executable` | bool | `false` | Whether matching files are executable. |
+| `sbom.file_patterns.*.file_pattern` | string | - | A file name, or a pattern with `*` (example: `*.rom`). Slashes don't work. |
+| `sbom.lock_file_parsers` | list of submodule | `[ ]` | Readers for formats of lock files unknown to Gradient. A reader uses either `settings` or `wasm_path`. A reader with neither of them reads no packages and its files become questions of the release. The server deletes a reader after its removal from this list. |
+| `sbom.lock_file_parsers.*.file_pattern` | string | - | A file name such as `custom.lock`, or a pattern with `*` like `*.lock`. Slashes aren't allowed. |
+| `sbom.lock_file_parsers.*.name` | string | - | Name of the reader in the UI. |
+| `sbom.lock_file_parsers.*.pname` | null or string | `null` | Use this reader only for files of the package with this name. `null` includes files of all packages. |
+| `sbom.lock_file_parsers.*.settings` | null or submodule | `null` | Settings for text files with one package per line. |
+| `sbom.lock_file_parsers.*.settings.columns` | list of (one of `name` `version` `license` `creator` `source` `checksum` `ignore`, or submodule) | - | Meaning of each column, from left to right. Use `{ name_and_version.separator = "@"; }` for a column with the package name and the version. |
+| `sbom.lock_file_parsers.*.settings.comment_prefixes` | list of string | `[ ]` | Lines that start with one of these texts are comments. |
+| `sbom.lock_file_parsers.*.settings.dependency_line_prefix` | null or string | `null` | Lines that start with this text name a dependency of the package above them. |
+| `sbom.lock_file_parsers.*.settings.ecosystem` | null or string | `null` | Package ecosystem of the entries, such as `npm` or `pypi`. |
+| `sbom.lock_file_parsers.*.settings.separator` | `"whitespace"` or submodule | - | Separator between the columns of a line. Use `whitespace` for spaces and tabs, or `{ text = ","; }` for a specific text. |
+| `sbom.lock_file_parsers.*.settings.without_versions` | bool | `false` | Whether the file is a list of packages without versions. |
+| `sbom.lock_file_parsers.*.wasm_path` | null or path | `null` | A WebAssembly program (max 10 MiB) that reads the lock file. The server reads this file on every startup. Files in the Nix store work. Files in `/home` and `/tmp` don't work. |
+| `sbom.manufacturer` | null or submodule | `null` | Manufacturer in the SBOMs of the project. A declaration needs `name` and `contact`. With `null`, users can edit the values in the UI. The values of a removed declaration stay in the database and become editable again. |
+| `sbom.manufacturer.contact` | string | - | Email address or URL for questions about the product. The SBOM can't be published without the manufacturer name and contact, so this option is required. |
+| `sbom.manufacturer.name` | string | - | The manufacturer name. An SBOM can't go public without a manufacturer name and contact details, so set this option. |
+| `sbom.manufacturer.report_encryption_key` | null or string | `null` | PGP public key as armored text, for example from `builtins.readFile ./security.asc`. Customers can download this key from the customer page and encrypt reports about vulnerabilities. Never enter a private key. |
+| `sbom.manufacturer.security_contact` | null or string | `null` | Email address or URL for reports about vulnerabilities in the products. |
+| `sbom.manufacturer.signing_cache` | null or string | `null` | Name of the cache whose key signs published SBOMs. The project needs a subscription with write access to this cache. The key of a new cache signs only published SBOMs without a signature. Signed SBOMs keep their existing signatures. |
 | `secret_files` | attrs of string | `{ }` | Files with the project secrets of exec jobs, one entry per secret name. The stored values stay encrypted. Secrets that leave this list vanish on the next state apply. Secrets set through the API stay untouched. |
 | `task_repositories` | list of submodule | `[ ]` | Repositories whose `gradient.toml` can define tasks of the project. Pushes and manual syncs update these tasks. A state apply can remove entries that are missing from this list, but the tasks remain. Entries from the UI, CLI or API stay in the project but can't update tasks. See [Define Tasks in a Repository](../guides/tasks-in-gradient-toml.md). |
 | `task_repositories.*.git_host_connection` | null or string | `null` | Git host connection of the repository. Push events on this connection start a sync. `null` means no sync on push. |
@@ -103,11 +130,19 @@ services.gradient.state = {
 | `flake_input_overrides.<name>.url` | null or string | `null` | Flake reference that replaces this input. |
 | `git_host_connection` | null or string | `null` | Name of the connection for the Git host of a task. Lookup order is the task's project first, then the team for the project, then the instance. Push triggers, pull request triggers, `report_status` and `open_pr` actions use this name. Team and instance connections get a [repository grant](../concepts/projects-and-tasks.md#repository-grants) for exactly the task repository. The grant and the task disappear at the same time. Gradient won't select or link a connection automatically for declared tasks. Declared values override the UI and API. |
 | `id` | null or string | `null` | UUID of the task. Declare a value to rename an existing task by changing its name. Evaluation and triggers carry over. Keep the task in that project. |
-| `keep_evaluations` | int | `30` | Finished evaluations stay regardless of result, up to this number. Active evaluations don't block GC and don't count toward this number. Aborted evaluations go first during GC, then the oldest evaluations. The most recent evaluation and the most recent completed evaluation always stay, even above this number. Set this number in the range 1 to `eval.maxKeep`. |
+| `keep_evaluations` | int | `30` | Finished evaluations stay regardless of result, up to this number. Active evaluations and evaluations of releases always stay and don't count toward this number. Aborted evaluations go first during GC, then the oldest evaluations. The most recent evaluation and the most recent completed evaluation always stay, even above this number. Set this number in the range 1 to `eval.maxKeep`. |
 | `kind` | one of `build_only` `build_and_publish_channel` | `"build_only"` | What the task does during evaluation. `build_only` does evaluation and build. `build_and_publish_channel` can also publish commits from `channel_branch` as Nix channels. This kind doesn't depend on `enable_nix_channels` of the project. |
 | `multi_node_evaluation` | bool | `false` | Whether more than one eval worker may evaluate one evaluation of this task together. The server can split an evaluation only when past evaluations predict a gain. |
 | `name` | string | attribute name | Unique name of the task. |
 | `only_evaluate` | bool | `false` | Set to `true` to evaluate the task only. Evaluations end after evaluation. No build. No exec jobs run. |
+| `products` | list of submodule | `[ ]` | Products of a task. Products group packages that customers receive together. Releases of a product get one SBOM each. The UI and API treat declared products as read-only. Products that users create in the UI don't change. Products with a published SBOM stay after removal from this list. Users can edit them in the UI. |
+| `products.*.attach_to_git_host_release` | bool | `false` | Make Gradient attach the published SBOM as a file to the release on the Git host. |
+| `products.*.name` | string | - | Name of the product. Unique within the task. The server treats a changed name as a removed product and a new product. With `delete = true`, the server deletes the old product with its releases and their answers. Products with a published SBOM stay with their releases and users can edit them in the UI. |
+| `products.*.next_release_branch` | null or string | `null` | Git branch for the latest build to appear as the next release. Set `null` to disable this and delete the next release. |
+| `products.*.packages` | non-empty list of string | - | Attribute paths of the packages in the product, such as `packages.x86_64-linux.app`. |
+| `products.*.public_page` | bool | `false` | Whether the customer page of the product is open to everyone without sign-in. |
+| `products.*.publish_only_when_complete` | bool | `false` | Whether publishing an SBOM requires an answer to every question about it. |
+| `products.*.tag_patterns` | list of string | `[ ]` | Git tag patterns (e.g. `v*`). Builds of matching tags create releases of the product. |
 | `project` | string | - | Name of the project that owns this task. |
 | `report_status` | bool | `false` | Whether to post commit statuses for evaluation and build to the Git host. Requires `git_host_connection` with `reports_status = true`. |
 | `repository` | string | - | Git repository URL of the task. |
@@ -207,7 +242,7 @@ These declarations stop the Nix build during validation. Server-side checks at `
 | `upstream_caches.*.display_name` | null or string | `null` | Name shown in the UI for the upstream cache. Each external upstream cache needs this value. |
 | `upstream_caches.*.http1_only` | boolean | `false` | Whether requests to the external Nix binary cache use HTTP/1.1 only. Enable this for caches that break HTTP/2 transfers. |
 | `upstream_caches.*.mode` | one of `ReadWrite` `ReadOnly` `WriteOnly` | `"ReadWrite"` | Access mode for an internal upstream cache. |
-| `upstream_caches.*.never_copy_to_cache` | boolean | `false` | Whether paths of the external Nix binary cache stay out of the Gradient cache. Workers download them from the upstream cache on every use. Not available together with `basic_auth_user`, `basic_auth_password_file` or `bearer_token_file`. |
+| `upstream_caches.*.never_copy_to_cache` | boolean | `false` | Whether paths of the external Nix binary cache stay out of the Gradient cache. Workers download them from the upstream cache on every use. Files of a product release still go into the Gradient cache for the SBOM. Not available together with `basic_auth_user`, `basic_auth_password_file` or `bearer_token_file`. |
 | `upstream_caches.*.public_key` | null or string | `null` | Public key of the external Nix binary cache. Required for `external` upstream caches. |
 | `upstream_caches.*.type` | one of `internal` `external` | - | Kind of upstream: `internal` for another Gradient cache, `external` for a Nix binary cache URL. |
 | `upstream_caches.*.url` | null or string | `null` | URL of an external Nix binary cache. Always set this value on each external upstream cache. |

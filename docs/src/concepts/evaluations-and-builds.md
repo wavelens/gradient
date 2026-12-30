@@ -126,6 +126,16 @@ Rules of a wildcard replace the rules of learned attributes for the same path. T
 
 Commit statuses for skipped attributes report success and the description states the skip. Builds in another evaluation of the same commit take precedence over that status. Manual evaluation and `/gradient run` build all attributes.
 
+## Releases
+
+Tasks can have products with releases. Each release uses the completed builds of one evaluation.
+
+- **Creation**: Builds of a matching Git tag can create a release. Users and CI jobs can also create releases from other evaluations.
+- **SBOM**: Workers read the stored files of the release again to list the packages inside them.
+- **Retention**: Evaluations of releases survive garbage collection. They don't count toward `keep_evaluations`.
+
+See [Publish SBOMs for the Cyber Resilience Act](../guides/cyber-resilience-act.md).
+
 ## Flake Inputs
 
 Workers fetch the inputs of a flake without any login of their own host. Only the SSH key and the HTTPS credentials of the [project](projects-and-tasks.md) give access to a private input. A worker needs the `secrets` [capability](workers.md) to receive them.

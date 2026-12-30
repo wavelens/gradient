@@ -45,6 +45,8 @@ root
 │   ├── scheduler-core                   actor: WorkerPool and JobTracker behind messages
 │   ├── trigger-dispatch                 every 5 s
 │   ├── eval-dispatch                    5 s tick, woken by every created evaluation
+│   ├── sbom-eval-dispatch               5 s tick: at most 2 waiting jobs of SBOM evaluations per project
+│   ├── sbom-outputs-queue               every 5 s: jobs that compute the SBOM data of build outputs
 │   ├── build-dispatch                   actor: kicks admit builds, 5 s tick for estimates and waiting reasons, resync every 60 s
 │   ├── transient-retry-requeue          every 5 s: transient failures past their backoff back to the queue
 │   ├── needed-output-requeue            every 5 s: passthroughs missing an output a wanted build reads back to real builds

@@ -18,8 +18,8 @@ flowchart LR
 | Entity | Content |
 |---|---|
 | Users | Accounts with a password or OIDC-only login, plus superusers |
-| Projects | Member lists, an SSH key, workers, and cache subscriptions |
-| Tasks | Repository, wildcard, triggers, actions, and concurrency settings |
+| Projects | Member lists, an SSH key, workers, cache subscriptions, and SBOM settings |
+| Tasks | Repository, wildcard, triggers, actions, products, and concurrency settings |
 | Connections to Git Hosts | Connections to a Git host for incoming events and outgoing status updates |
 | Caches | Signing key, upstream caches, and members |
 | Roles | Custom roles for projects and caches |
@@ -36,7 +36,7 @@ flowchart LR
 | Validation | At save time | During the NixOS configuration build |
 | Activate / Deactivate | Through the UI and the API | Through the UI as well, for caches, upstream caches and workers. The declared value comes back on the next start |
 
-Both kinds coexist. A declared project can contain tasks created in the UI.
+Both kinds coexist. A declared project can include tasks that the UI created. A declared task can include products that the UI created. Custom licenses for SBOM, readers of lock files and file patterns work the same way.
 
 ## Validation
 
@@ -118,14 +118,16 @@ services.gradient.state.caches.some-cache = {
 
 ## Removal
 
-`services.gradient.state.delete` controls removal of users, roles, projects, tasks, caches, teams, workers and connections to Git hosts that no longer exist in the configuration. It's enabled by default. Disabling it leaves those entities in the database and editable in the UI. Users and workers become inactive and users lose their superuser rights. API keys removed from the configuration are always deleted.
+`services.gradient.state.delete` controls removal of users, roles, projects, tasks, products, caches, teams, workers and connections to Git hosts that no longer exist in the configuration. It's enabled by default. Disabling it leaves those entities in the database and editable in the UI. Users and workers become inactive and users lose their superuser rights. API keys removed from the configuration are always deleted.
 
 Only the objects listed here fall under this option. Entries inside a declared object (cache roles, triggers, actions, secrets, task repositories) always follow the declaration, even with `delete = false` enabled.
 
-Two kinds of entities remain even with the option on.
+These entities remain even with the option on.
 
 - The server can keep a user as long as projects, tasks, task actions, caches, webhooks, or connections to a Git host still specify that user as the creator. The server can delete the user at the next startup once no entities still specify that user.
 - Roles that members or teams still hold.
+- **Published SBOMs**: Projects, tasks and products with published SBOMs stay. They become editable in the UI. The server log can show a warning with the name and the number of published SBOMs.
+- **Licenses in Use**: SBOM answers that point to a custom license keep that license unchanged. Users can edit the license in the UI.
 
 ## Export
 

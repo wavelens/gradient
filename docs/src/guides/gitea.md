@@ -66,7 +66,7 @@ The token needs these scopes.
 
 | Scope | Needed for |
 |---|---|
-| `write:repository` | Commit statuses, the writer check, flake update branches and pull requests |
+| `write:repository` | Commit statuses, writer checks, branches and pull requests for flake updates, files on releases |
 | `write:issue` | Reactions and replies on pull request comments |
 | `read:user` | Commit author of flake update commits |
 
@@ -247,6 +247,19 @@ Pull requests from the [AGit flow](https://docs.gitea.com/usage/issues-prs/agit/
 - Branch filters match the target branch, as with other pull requests, e.g. `main` for `refs/for/main`.
 
 Only repository writers can send `/gradient` commands. Accepted commands receive a 👀 reaction, rejected ones a 😕.
+
+## Release Files
+
+Products can attach their published SBOM files to the matching release on Gitea or Forgejo. The option **Attach to the release on the Git host** in the product settings can turn the upload on or off.
+
+- **Files**: One CycloneDX file and one SPDX file. Projects with a signing cache also attach a `.sig` file with the signature for each file.
+- **Conditions**: The build comes from a Git tag and the Git host has a published release for this tag. Drafts get no files.
+- **Later Releases**: Files also go to a release on the Git host that is published after the SBOM. Configure the webhook to send release events for those releases.
+- **New Versions**: Files from a newer published SBOM replace files with the same name.
+- **Moved Tags**: Published SBOM files remain on the release of the tag used at publication, even when the tag later moves to another commit.
+- **Equal File Names**: Two products can upload to the same release, for example from two tasks with the same repository. Give them different names. Products with the same name and version replace each other's files. File names have `-` in place of spaces and other special characters. The products `a b` and `a-b` therefore share one file name.
+- **Permission**: The token has the scope `write:repository`. The bot account has **Write** access to the repository.
+- **Instance Settings**: Allow file types `.json` and `.sig` as release attachments on the Git host.
 
 ## Troubleshooting
 

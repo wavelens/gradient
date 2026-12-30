@@ -62,7 +62,7 @@ A Gradient Proto upstream cache needs the public key of the cache on the other s
 
 Some HTTP upstream caches break HTTP/2 transfers. Enable **HTTP/1.1 only** in the add or edit form for such an upstream cache. Declared caches take the value from `http1_only`. These upstream caches show an **HTTP/1.1** badge.
 
-An HTTP upstream cache with **Never copy to cache** enabled doesn't save paths to the Gradient cache. Workers download those paths from the upstream cache on each use and upload nothing. Gradient can count a build as substituted without a job when all its outputs live in such an upstream cache. The paths remain available only while they exist in the upstream cache. This option doesn't work for an upstream cache with credentials. Declared caches get their value from `never_copy_to_cache`. These upstream caches get an **Upstream only** badge.
+An HTTP upstream cache with **Never copy to cache** enabled doesn't save paths to the Gradient cache. Workers download those paths from the upstream cache on each use and upload nothing. Files of a [product release](../guides/cyber-resilience-act.md) are the exception. Workers store them in the Gradient cache for the SBOM. Gradient can count a build as substituted without a job when all its outputs live in such an upstream cache. The paths remain available only while they exist in the upstream cache. This option doesn't work for an upstream cache with credentials. Declared caches get their value from `never_copy_to_cache`. These upstream caches get an **Upstream only** badge.
 
 ## Upstream Credentials
 

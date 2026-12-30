@@ -127,7 +127,7 @@ gradient account switch work
 | `gradient project show` | - | Display the currently selected project |
 | `gradient project list` | - | List all projects owned by the current user |
 | `gradient project edit` | `--new-name <NEW_NAME>`, `--display-name <DISPLAY_NAME>`, `--description <DESCRIPTION>`, `--enable-nix-channels <BOOL>` | Edit details of the selected project. Use `--enable-nix-channels true` to turn on Nix channels for the project. |
-| `gradient project delete` | `--yes` | Remove the selected project |
+| `gradient project delete` | `--yes`, `--delete-published-sboms` | Delete the selected project. Without `--delete-published-sboms`, projects that have published SBOMs remain. |
 | `gradient project user list` | - | Show all project members |
 | `gradient project user add <USER> [ROLE]` | - | Grant a user access to the project |
 | `gradient project user remove <USER>` | `--yes` | Revoke a user's access to the project |
@@ -184,7 +184,7 @@ gradient account switch work
 | `gradient task duplicate` | `--name <NAME>`, `--display-name <DISPLAY_NAME>`, `--branch <BRANCH>` | Copy the selected task to a new task with its settings, triggers and actions. All triggers of the copy use `--branch`. |
 | `gradient task list` | - | List all tasks in the selected project |
 | `gradient task edit` | `--new-name <NEW_NAME>`, `--display-name <DISPLAY_NAME>`, `--description <DESCRIPTION>`, `--repository <REPOSITORY>`, `--wildcard <WILDCARD>`, `--kind <KIND>`, `--channel-branch <BRANCH>`, `--sign-outputs <BOOL>`, `--may-skip-attributes <PATTERNS>`, `--auto-learn-skip-rules <BOOL>` | Change details of the selected task. Pass `--kind build` to delete the channel branch. Pass `--kind channel` with `--channel-branch` when the task has no channel branch yet. Empty `--may-skip-attributes` values clear the list, and all pull requests build all attributes. Use `--auto-learn-skip-rules false` to allow skips only through **Ignore** rules for paths or an identical source tree. |
-| `gradient task delete` | `--yes` | Remove the selected task |
+| `gradient task delete` | `--yes`, `--delete-published-sboms` | Delete the selected task. Without `--delete-published-sboms`, tasks that have published SBOMs remain. |
 | `gradient task evaluate` | - | Trigger a new evaluation of the selected task |
 | `gradient task transfer <PROJECT>` | - | Move the selected task to another project. |
 | `gradient task repository show` | - | Show four steps from the task to the Git host. The four steps are Repository, Connection, Incoming Events, and Commit Status. Each step can show status, details, and the next command to fix that step. |
@@ -235,7 +235,7 @@ gradient account switch work
 | `gradient builds abort <ID>` | - | Abort the builds in created, queued, or running state for the evaluation in progress |
 | `gradient builds prioritize <ID>` | - | Assign builds and their unresolved dependencies before other work. Superuser only. |
 | `gradient builds closure <ID>` | `--runtime-closure` | Show the dependency closure of a build and the size of each store path. `--runtime-closure` shows the paths that the output references at runtime instead. |
-| `gradient builds sbom <ID>` | `--output-file <PATH>` | Save the CycloneDX SBOM of the build, with its runtime and build-time dependencies. Default file: the name from the server in the current directory. |
+| `gradient builds sbom <ID>` | `--output-file <PATH>`, `--build-dependencies` | Save the CycloneDX SBOM of the build, with the packages that its outputs need at runtime. `--build-dependencies` adds the build tools with the scope `excluded`. Default file: the name from the server in the current directory. |
 | `gradient builds follow <ID>` | - | Print live status and progress events for a build. With `--json`, each event is one line of JSON. |
 | `gradient evaluation retry <EVALUATION>` | - | Start a new evaluation of the same commit. If the previous evaluation has error messages or did not finish listing its entry points, evaluate from the start. Otherwise keep the entry points and rebuild only the failed builds. Print the UUID of the new evaluation. |
 | `gradient evaluation abort <EVALUATION>` | `--force` | Abort a running evaluation. `--force`: Stop at once, also a job in a phase started with `gradient-phase --abort finish` |
@@ -251,6 +251,23 @@ gradient account switch work
 - `build` and `run` no longer accept the `-p` short flag. Use the global `--project <NAME>` instead.
 - `<EVALUATION>` can receive an evaluation UUID, `project/task` (the latest evaluation of the task), `project/task@<commit>` (a full or short commit hash), or a link from the Web UI. Build `<ID>` can receive a build UUID, or a link to a log page with `?build=<id>` appended. `--task` can also receive a link to a task page.
 - Exit codes 0, 1, 2, 3, 4 and 5 map to success, server error or evaluation failure, incorrect usage, not logged in, evaluation abort and timeout. A script designed to accept an aborted evaluation can check for 4, for example ``gradient evaluation wait acme/web || [ $? -eq 4 ]``.
+
+## Release SBOMs
+
+| Command | Options | Description |
+|---|---|---|
+| `gradient sbom list` | - | List the products of the selected task with their releases and the state of each SBOM |
+| `gradient sbom create <PRODUCT> <VERSION>` | `--commit <SHA>`, `--evaluation <EVALUATION>`, `--wait`, `--timeout <SECONDS>` | Create a release from the build of one commit. Exit with code 0 on release creation or on an existing release for this commit. The server may still be reading the packages then. Exit with code 1 on failure, for an unknown product, or for a release built from another commit. Exit with code 7 without a completed evaluation for the commit. |
+| `gradient sbom status <PRODUCT> <VERSION\|next>` | `--wait`, `--timeout <SECONDS>` | Show whether a release SBOM is complete and list unresolved questions. Exit 0 for a complete SBOM, a published SBOM with no later changes and a published SBOM whose build was deleted. Exit 1 on failure. Exit 6 for unresolved questions or unknown packages. Exit 7 when the release doesn't exist yet or the server hasn't finished reading packages or lock files. Exit codes 1 and 7 also apply to a published SBOM when the server must read packages again. |
+| `gradient sbom publish <PRODUCT> <VERSION>` | `--commit <SHA>`, `--wait`, `--timeout <SECONDS>`, `--allow-missing <REASON>` | Publish the SBOM for a release. Exit with 0 for a successful publish or no changes from the last publish. Exit with 1 on failure. Exit with 6 for unresolved questions or a release where the server can't identify every package. Exit with 7 for a missing release or an incomplete server read of the packages or lock files. |
+| `gradient sbom download <PRODUCT> <VERSION\|next>` | `--format <cyclonedx\|spdx>`, `--draft`, `--replace-existing` | Save the published SBOM of a release and its signature in the current directory. `--draft` can save the current SBOM without a signature instead. Existing files stay unless `--replace-existing` is present. |
+| `gradient sbom verify <FILE> <SIGNATURE_FILE>` | `--key <NAME:BASE64>` | Check the signature of an SBOM file without a connection to the server |
+
+- `create` and `publish` need the commit of the release. The default is `HEAD` of the Git checkout in the current directory. Pass `--commit <SHA>` outside a checkout. Both commands fail for a release built from another commit. The API key needs the `editProducts` permission.
+- Commands without `--wait` exit immediately. Commands with `--wait` can wait for evaluation, tag builds and release packages. The default `--timeout` is 3600 seconds. Short server outages don't end the wait. The wait can stop early with exit code 1 if success is impossible. Examples include an unknown hostname, a rejected certificate, `next` for a product without a branch and a commit that a new tag build replaced.
+- Through the MCP tool `run_gradient_command`, `--wait` has a limit of 480 seconds. Rerun the same command to continue.
+- Connection interruptions make `publish` read the release again. The result is exit code 0 if the server has published the SBOM. Running `publish` again is safe.
+- Exit codes 6 and 7 belong to `gradient sbom`. Unresolved questions or unknown packages in the SBOM give exit code 6. Exit code 7 is for commits without a completed evaluation in `create`, releases that don't exist yet and packages or lock files the server hasn't read yet. CI jobs can check for 6, for example in `gradient sbom status gateway v2.5.0 --wait || [ $? -eq 6 ]`. Releases with a published SBOM and deleted builds can return exit code 0, because the count of unknown packages is no longer available.
 
 ## Pull Requests
 

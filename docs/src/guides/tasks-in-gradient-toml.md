@@ -134,7 +134,7 @@ The **Rules** list on the **Skip Rules** page can show these rules for each wild
 - **Manual Sync**: Callers need `createTask`, `editTask` and `manageTriggers`.
 - **Default Branch Only**: Other branches and pull requests can't change tasks. Anyone with push access to the default branch can change tasks.
 - **Own Tasks Only**: The file can change only tasks of its own repository in its own project. There's an error for the name of another existing task. No changes happen in that case.
-- **Settings Outside the File**: Actions, exec jobs, signatures, rules for evaluation fetches and entries that override flake inputs stay in the UI, CLI and API.
+- **Settings Outside the File**: Actions, products with their releases, exec jobs, signatures, rules for evaluation fetches and entries that override flake inputs stay in the UI, CLI and API.
 
 The task **General** page and the **Triggers** page show the file settings as read-only.
 
