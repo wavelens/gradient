@@ -1,0 +1,63 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Wavelens GmbH <info@wavelens.io>
+ *
+ * SPDX-License-Identifier: AGPL-3.0-only
+ */
+
+@use '@gradient/ui/styles/variables' as *;
+
+fieldset {
+  display: flex;
+  flex-direction: column;
+  gap: $spacing-sm;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+legend {
+  margin-bottom: $space-pair;
+  padding: 0;
+  color: var(--gr-text-primary);
+  font-size: $font-size-md;
+  font-weight: 600;
+}
+
+p {
+  margin: 0;
+  color: var(--gr-text-secondary);
+  font-size: $font-size-sm;
+}
+
+.package-list {
+  display: grid;
+  gap: $spacing-md;
+  overflow-wrap: anywhere;
+}
+
+.gr-checkbox-list {
+  grid-template-columns: repeat(auto-fill, minmax(min(11rem, 100%), 1fr));
+
+  p { grid-column: 1 / -1; }
+}
+
+.package-count {
+  display: flex;
+  align-items: center;
+  gap: $spacing-md;
+  min-height: $control-height-sm;
+}
+
+gr-checkbox ::ng-deep .gr-checkbox__label {
+  display: flex;
+  flex: 1;
+  gap: $spacing-sm;
+  align-items: baseline;
+}
+
+.package-note {
+  flex: none;
+  color: var(--gr-text-secondary);
+  font-size: $font-size-sm;
+}

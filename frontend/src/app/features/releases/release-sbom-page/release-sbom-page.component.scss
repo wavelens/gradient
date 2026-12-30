@@ -1,0 +1,77 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Wavelens GmbH <info@wavelens.io>
+ *
+ * SPDX-License-Identifier: AGPL-3.0-only
+ */
+
+@use '@gradient/ui/styles/variables' as *;
+@use '@gradient/ui/styles/mixins' as *;
+
+.release-actions {
+  display: contents;
+}
+
+app-answer-history-dialog { position: absolute; }
+
+gr-updates-stopped-warning:not(:last-child) {
+  display: block;
+  margin-bottom: $spacing-md;
+}
+
+.sections {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: $spacing-lg;
+  min-width: 0;
+}
+
+.release-state {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: $spacing-sm $spacing-md;
+}
+
+.release-state--centered-card {
+  @include raised-panel;
+
+  flex-direction: column;
+  gap: $spacing-md;
+  padding: $spacing-xl $spacing-lg;
+  text-align: center;
+}
+
+.new-questions { margin: 0; }
+
+.tabs {
+  position: relative;
+  margin-bottom: $spacing-sm;
+  min-width: 0;
+
+  button {
+    position: absolute;
+    right: 0;
+    bottom: $spacing-xs;
+  }
+}
+
+.nothing-missing-panel {
+  @include raised-panel;
+}
+
+.missing-file-link {
+  flex: none;
+  margin: 0;
+  padding: $spacing-sm $spacing-md;
+  border-top: 1px solid var(--gr-border);
+}
+
+@media (max-width: $breakpoint-md - 1px) {
+  .tabs { margin-bottom: 0; }
+
+  .tabs button { display: none; }
+
+  .sections { gap: $spacing-md; }
+
+  .sections.is-behind-opened-entry { display: none; }
+}

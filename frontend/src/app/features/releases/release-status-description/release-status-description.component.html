@@ -1,0 +1,21 @@
+<!--
+  SPDX-FileCopyrightText: 2026 Wavelens GmbH <info@wavelens.io>
+
+  SPDX-License-Identifier: AGPL-3.0-only
+-->
+
+@for (note of notes(); track note.text) {
+  <p>
+    <span>@for (part of note.parts; track $index) {<span [class.mono]="part.mono">{{ part.text }}</span>}</span>&ngsp;
+    @for (action of note.actions; track action) {
+      @switch (action) {
+        @case ('open-evaluation') {
+          <a [routerLink]="links.task(project(), task(), release().evaluation!)">Open evaluation</a>
+        }
+        @case ('open-product-settings') {
+          <a [routerLink]="links.productSettings(project(), task(), product().id)">Change renamed packages in the product settings</a>
+        }
+      }
+    }
+  </p>
+}

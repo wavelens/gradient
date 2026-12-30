@@ -9,7 +9,7 @@ import { CommonModule } from '@angular/common';
 import { FormsModule } from '@angular/forms';
 import { ActivatedRoute, Router, RouterModule, UrlTree } from '@angular/router';
 import { EMPTY, catchError, finalize, map, Observable, of, Subject, Subscription, switchMap } from 'rxjs';
-import { auditTime, debounceTime, filter, share, tap } from 'rxjs/operators';
+import { auditTime, debounceTime, filter, share, startWith, tap } from 'rxjs/operators';
 import { takeUntilDestroyed, toObservable, toSignal } from '@angular/core/rxjs-interop';
 import { reloadOneAtATime } from '@shared/paging';
 import { apiPath } from '@core/services/api-path';
@@ -19,6 +19,7 @@ import { StarsService } from '@core/services/stars.service';
 import { BreadcrumbsService } from '@core/services/breadcrumbs.service';
 import { TasksService, ReportOptions } from '@core/services/tasks.service';
 import { EvaluationsService } from '@core/services/evaluations.service';
+import { SbomApiService } from '@core/services/sbom-api.service';
 import { NotifyService } from '@core/services/notify.service';
 import { apiErrorMessage } from '@core/services/api.service';
 import { ConfirmService } from '@shared/confirm';
@@ -45,14 +46,16 @@ import {
 import { EvalStatusBadgeComponent, inputFetchRows, LiveStatusComponent, SegmentedBarComponent, StarButtonComponent, StatusIconComponent, ThunkProgressComponent, UpdatesStoppedWarningComponent, WaitingNoticeComponent } from '@shared/ui';
 import { EvaluationWildcardComponent, parseWildcardPatterns } from '@shared/wildcard';
 import { saveResponse } from '@shared/download';
-import { AccessService, WritableDirective, canOpenTaskSettings } from '@shared/access';
+import { AccessService, WritableDirective, canOpenTaskSettings, isViewerProjectMember } from '@shared/access';
 import { injectTaskAccess, injectTaskAccessData } from '@core/resolvers/inject-access';
 import { groupEntryPoints } from './entry-point-groups';
 import { firstLine } from '@features/evaluations/evaluation-summary/summary-text';
 import { ExecJobListComponent } from '@features/exec-jobs/exec-job-list/exec-job-list.component';
 import { ForkPullRequestApprovalComponent } from '../fork-pull-request-approval/fork-pull-request-approval.component';
+import { CreateReleaseDialogComponent } from '@features/releases/create-release-dialog/create-release-dialog.component';
 import { TaskChannelPanelComponent } from '../task-channel-panel/task-channel-panel.component';
 import { TaskSetupStepsComponent } from './task-setup-steps.component';
+import { countReleasesToFix } from '@shared/releases';
 import { CopyMenuService, links } from '@shared/routing';
 import { removeAnsiEscapeSequences } from '@shared/log';
 import { CurrentTimeSignal, formatDuration, monthDayClockTime, plural, ServerTimestampToLocalDateTimePipe, shortenHexRuns } from '@shared/text';
@@ -66,8 +69,10 @@ import {
   EvaluationProgress,
   EvaluateRequest,
   EvaluationStatus,
+  ReleaseSummary,
+  TaskProductsResponse,
 } from '@core/models';
-import { abortBuildConfirm, buildStatusNameFromStatusCode, abortedWithoutBuildsTitle, abortEvaluationConfirm, buildAbortTargetLine, evaluationAbortTarget, buildDurationTextForEvaluation, buildStatusToShowInEvaluation, canAbortBuild, canPrioritizeBuild, canRetryBuild, isRetryableBuildStatus, commitLabel, commitWebUrl, evaluationRetryOrRerunLabel, getAbortedEvaluationExplanationWithReplacementId, getArtefactsMenuItemDisabledReason, getClosureMenuItemDisabledReason, getRunningEvaluationProgress, getSbomDownloadMenuItemDisabledReason, showJobMenuItemDisabledReason, entryPointPhase, phaseInFinishedEvaluation, evaluationDuration, evaluationPhase, evaluationTitle, explainWaiting, getEvaluationTriggerLabel, getKeyKindLabel, inputFetchPhase, isEvaluationNotStartedStatus, isRunningEvaluationStatus, phaseProgress, removeNixErrorInternalsFromEvaluationMessage, buildTally, getBuildCountTextPieces, repositoryWebUrl, type AbortedEvaluationExplanation, type BuildTally, splitRepository, thunkProgress, waitingAccessFrom, type StatusPhase, nextPollText } from '@shared/evaluation';
+import { abortBuildConfirm, buildStatusNameFromStatusCode, abortedWithoutBuildsTitle, abortEvaluationConfirm, buildAbortTargetLine, evaluationAbortTarget, buildDurationTextForEvaluation, buildStatusToShowInEvaluation, canAbortBuild, canPrioritizeBuild, canRetryBuild, isRetryableBuildStatus, commitLabel, commitWebUrl, evaluationRetryOrRerunLabel, getAbortedEvaluationExplanationWithReplacementId, getArtefactsMenuItemDisabledReason, getClosureMenuItemDisabledReason, getRunningEvaluationProgress, getCreateReleaseMenuItemDisabledReason, getSbomDownloadMenuItemDisabledReason, createOpenOrDownloadReleaseSbom, type CreateReleaseInput, showJobMenuItemDisabledReason, entryPointPhase, phaseInFinishedEvaluation, evaluationDuration, evaluationPhase, evaluationTitle, explainWaiting, getEvaluationTriggerLabel, getKeyKindLabel, inputFetchPhase, isEvaluationNotStartedStatus, isRunningEvaluationStatus, phaseProgress, removeNixErrorInternalsFromEvaluationMessage, buildTally, getBuildCountTextPieces, repositoryWebUrl, type AbortedEvaluationExplanation, type BuildTally, splitRepository, thunkProgress, waitingAccessFrom, type StatusPhase, nextPollText } from '@shared/evaluation';
 
 const NO_EVALUATION_SELECTED = 'No evaluation selected.';
 
@@ -82,7 +87,7 @@ type RunDialogStartChoice = 'latest-commit' | 'this-commit' | 'failed-builds';
     SegmentedBarComponent, ThunkProgressComponent, UpdatesStoppedWarningComponent, EvalStatusBadgeComponent,
     IconComponent, InViewDirective, PopoverComponent, StatusIconComponent, StarButtonComponent, CopyFieldComponent,
     ExecJobListComponent, WaitingNoticeComponent, EvaluationWildcardComponent,
-    RepositoryFetchBannerComponent, LiveStatusComponent, ForkPullRequestApprovalComponent, TaskChannelPanelComponent, TaskSetupStepsComponent,
+    RepositoryFetchBannerComponent, LiveStatusComponent, ForkPullRequestApprovalComponent, TaskChannelPanelComponent, TaskSetupStepsComponent, CreateReleaseDialogComponent,
   ],
   templateUrl: './task-detail.component.html',
   changeDetection: ChangeDetectionStrategy.Eager,
@@ -107,6 +112,7 @@ export class TaskDetailComponent implements OnInit, OnDestroy {
   private accessService = inject(AccessService);
   private live = inject(LiveService);
   private stars = inject(StarsService);
+  private sbom = inject(SbomApiService);
   private injector = inject(Injector);
   private destroyRef = inject(DestroyRef);
 
@@ -120,6 +126,19 @@ export class TaskDetailComponent implements OnInit, OnDestroy {
   canOpenSettings = computed(() => canOpenTaskSettings(this.resolved()?.task));
   canIncludeInstance = computed(() => this.resolved()?.task.permissions.includes('manageWorkers') ?? false);
   task = signal<TaskDetailsResponse | null>(null);
+  taskProducts = signal<TaskProductsResponse | null>(null);
+  private selectedEvaluationReleases = signal<ReleaseSummary[]>([]);
+  private reloadEvaluationProductsAndReleases$ = new Subject<void>();
+  createReleaseDialogInput = signal<CreateReleaseInput | null>(null);
+  private openOrDownloadReleaseSbom = createOpenOrDownloadReleaseSbom((input) => this.createReleaseDialogInput.set(input));
+  releasesButtonVisible = computed(() => {
+    const task = this.task();
+    return !!task && task.name !== 'build-request'
+      && (isViewerProjectMember(task) || !!this.taskProducts()?.products.some((product) => product.releases.length));
+  });
+  totalReleasesToFix = computed(() => (this.taskProducts()?.products ?? []).reduce((count, product) => count + countReleasesToFix(product.releases, product), 0));
+  hasUnpublishedSbomReadFailure = computed(() => (this.taskProducts()?.products ?? []).some(({ releases }) =>
+    releases.some(({ published, state }) => !published && state.type === 'failed')));
   entryPoints = signal<EntryPointSummary[]>([]);
   entryPointsTotal = signal(0);
   failedAttributes = signal<FailedAttributeSummary[]>([]);
@@ -246,6 +265,14 @@ export class TaskDetailComponent implements OnInit, OnDestroy {
       reloadOneAtATime(() => this.reloadActiveEvaluations()),
       takeUntilDestroyed(),
     ).subscribe();
+    toObservable(computed(() => this.selected()?.id)).pipe(
+      tap(() => this.selectedEvaluationReleases.set([])),
+      switchMap((id) => (id && this.taskName !== 'build-request' ? this.reloadEvaluationProductsAndReleases$.pipe(
+        startWith(undefined),
+        reloadOneAtATime(() => this.sbom.getEvaluationReleases(id)),
+      ) : EMPTY)),
+      takeUntilDestroyed(),
+    ).subscribe((releases) => this.selectedEvaluationReleases.set(releases));
   }
 
   private loadEvaluationFromQuery(id: string): Observable<EvaluationSummary[]> {
@@ -333,6 +360,13 @@ export class TaskDetailComponent implements OnInit, OnDestroy {
     const resolved = this.resolved()?.task;
     if (resolved) this.applyTask(resolved, false);
     else this.loadTaskData();
+    if (this.taskName !== 'build-request') {
+      this.reloadEvaluationProductsAndReleases$.pipe(
+        startWith(undefined),
+        reloadOneAtATime(() => this.sbom.getTaskProducts(this.projectName, this.taskName)),
+        takeUntilDestroyed(this.destroyRef),
+      ).subscribe((products) => this.taskProducts.set(products));
+    }
     this.startLiveUpdates();
   }
 
@@ -659,6 +693,7 @@ export class TaskDetailComponent implements OnInit, OnDestroy {
   reloadAndStartLiveUpdates(): void {
     this.liveUpdatesStopped.set(false);
     this.loadTaskData();
+    this.reloadEvaluationProductsAndReleases$.next();
     this.startLiveUpdates();
   }
 
@@ -666,7 +701,10 @@ export class TaskDetailComponent implements OnInit, OnDestroy {
     const frames = this.live
       .connect<LiveEvent>(
         apiPath`tasks/${this.projectName}/${this.taskName}/live`,
-        createResyncOnLiveSocketReconnectCallback(() => this.loadTaskData(), (open) => this.liveConnectionOpen.set(open)),
+        createResyncOnLiveSocketReconnectCallback(() => {
+          this.loadTaskData();
+          this.reloadEvaluationProductsAndReleases$.next();
+        }, (open) => this.liveConnectionOpen.set(open)),
       )
       .pipe(share());
     this.liveSub = frames
@@ -694,8 +732,13 @@ export class TaskDetailComponent implements OnInit, OnDestroy {
     );
     this.liveSub.add(
       frames
-        .pipe(filter(e => e.event !== 'evaluation.activity'), auditTime(500))
+        .pipe(filter(e => e.event !== 'evaluation.activity' && e.event !== 'release.state_changed'), auditTime(500))
         .subscribe(() => this.loadTaskData(true)),
+    );
+    this.liveSub.add(
+      frames
+        .pipe(filter(e => e.event === 'release.state_changed'), auditTime(500))
+        .subscribe(() => this.reloadEvaluationProductsAndReleases$.next()),
     );
   }
 
@@ -933,11 +976,30 @@ export class TaskDetailComponent implements OnInit, OnDestroy {
     ];
   });
 
+  private evaluationReleaseItems = computed<MenuItem[]>(() => {
+    const evaluation = this.selected();
+    const task = this.task();
+    if (!evaluation || !task || task.name === 'build-request') return [];
+    const products = this.taskProducts()?.products ?? [];
+    return [
+      ...(task.permissions.includes('editProducts') && !evaluation.only_evaluate
+        ? [{ label: 'Create release', icon: 'add', disabledReason: getCreateReleaseMenuItemDisabledReason(evaluation),
+             command: () => this.createReleaseDialogInput.set({ project: this.projectName, task: this.taskName, evaluation: evaluation.id }) }]
+        : []),
+      ...this.selectedEvaluationReleases().filter(({ version }) => version).map((release) => {
+        const product = products.length > 1 ? products.find(({ id }) => id === release.product)?.name : null;
+        return { label: `Open ${product ?? 'release'} ${release.version}`, icon: 'sell',
+                 routerLink: links.release(this.projectName, this.taskName, release.product, release.id) };
+      }),
+    ];
+  });
+
   // Report generation is authenticated server-side, so an anonymous visitor
   // browsing a public task is not offered an action that can only 403.
   private evaluationActionItems = computed<MenuItem[]>(() => {
     const selected = this.selected();
     return [
+      ...this.evaluationReleaseItems(),
       ...(selected && this.canPrioritizeEvaluation(selected)
         ? [{ label: 'Prioritize', icon: 'keyboard_double_arrow_up',
              command: () => this.runAction(this.evaluationsService.prioritizeEvaluation(selected.id),
@@ -1044,13 +1106,6 @@ export class TaskDetailComponent implements OnInit, OnDestroy {
     });
   }
 
-  private downloadSbom(ep: EntryPointSummary): void {
-    this.evaluationsService.downloadBuildSbom(ep.build_id).subscribe({
-      next: response => saveResponse(response, `${ep.derivation_path.replace(/\.drv$/, '')}-sbom.cdx.json`),
-      error: (error: unknown) => this.notify.failure('Failed to download SBOM', error),
-    });
-  }
-
   private buildPkgMenu(ep: EntryPointSummary, evalId: string): MenuItem[] {
     const evaluation = this.evaluations().find(e => e.id === evalId);
     const from = { task: this.taskName, evaluation: evalId };
@@ -1068,7 +1123,10 @@ export class TaskDetailComponent implements OnInit, OnDestroy {
         label: 'View closure', icon: 'hub', disabledReason: getClosureMenuItemDisabledReason(ep.build_status),
         routerLink: links.closure(this.projectName, 'build', ep.build_id, from),
       },
-      { label: 'SBOM', icon: 'inventory_2', disabledReason: getSbomDownloadMenuItemDisabledReason(ep.build_status), command: () => this.downloadSbom(ep) },
+      { label: 'SBOM', icon: 'inventory_2', disabledReason: getSbomDownloadMenuItemDisabledReason(ep.build_status), command: () => this.openOrDownloadReleaseSbom({
+        id: ep.build_id, fileName: ep.derivation_path.replace(/\.drv$/, ''), packageName: ep.eval, project: this.projectName, task: this.taskName,
+        evaluation: evaluation ?? null, canEditProducts: this.task()?.permissions.includes('editProducts') ?? false,
+      }) },
       {
         label: 'Entry-point metrics', icon: 'show_chart',
         routerLink: links.entryPointMetrics(this.projectName, this.taskName, ep.eval),

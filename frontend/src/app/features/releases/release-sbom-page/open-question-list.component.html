@@ -1,0 +1,76 @@
+<!--
+SPDX-FileCopyrightText: 2026 Wavelens GmbH <info@wavelens.io>
+SPDX-License-Identifier: AGPL-3.0-only
+-->
+
+@for (section of sections(); track section.kind) {
+  <section [attr.aria-label]="section.heading">
+    <header>
+      <div class="heading" [class.contains-open-question]="section.containsOpenQuestion">
+        @if (section.canSelect) {
+          <label>
+            <input type="checkbox" [attr.aria-label]="'Select all of ' + section.heading" [checked]="section.allSelected"
+                   [indeterminate]="section.selected > 0 && !section.allSelected" (change)="toggleAll(section.kind, isChecked($event))" />
+          </label>
+        }
+        <h2>
+          <button type="button" [attr.aria-expanded]="!section.isCollapsed" [attr.aria-controls]="'questions-' + section.kind" [attr.aria-current]="section.containsOpenQuestion || null" (click)="toggleGroupRows(section.kind, $event)">
+            <span>{{ section.heading }}</span>
+            <span class="count">{{ section.count }}</span>
+            <gr-icon [name]="section.isCollapsed ? 'expand_more' : 'expand_less'" size="sm" aria-hidden="true" />
+          </button>
+        </h2>
+      </div>
+      @if (!section.isCollapsed) {
+        <div class="actions">
+          @if (section.suggestions) {
+            <button grButton type="button" size="small" severity="secondary" icon="check" [label]="'Accept ' + section.suggestions"
+                    [attr.aria-label]="'Accept ' + section.suggestions + (section.suggestions === 1 ? ' suggestion' : ' suggestions')"
+                    (click)="acceptSuggestions.emit(section.kind)"></button>
+          }
+          @if (section.canLookUp) {
+            <span class="look-up">
+              <button grButton type="button" size="small" severity="secondary" icon="search" label="Look up public packages" [loading]="lookingUp()" (click)="lookUp.emit()"></button>
+              <gr-label-help doc="guides/cyber-resilience-act/#4-answer-the-questions" title="Public package database"
+                             explanationText="For npm packages with a SHA-512 checksum, Gradient sends only the checksum. For all other packages, it sends the name and version. It never sends npm packages that have a scope but no checksum." />
+            </span>
+          }
+          @if (section.canSelect) {
+            <button grButton type="button" size="small" severity="secondary" icon="checklist" label="Answer selected" [disabled]="section.selected < 2" [disabledReason]="section.answerDisabledReason"
+                    [attr.aria-label]="section.selected < 2 ? null : 'Answer selected, ' + section.selected + ' questions'" (click)="answerSelected.emit(section.kind)"></button>
+          }
+        </div>
+      }
+    </header>
+    @if (section.kind === expandedLookupGroupKind() && licenseLookupOutageText(); as text) {
+      <p role="alert">{{ text }}</p>
+    }
+    @if (!section.isCollapsed && section.packageNamesMissingDatabaseValue; as text) {
+      <p role="status">{{ text }}</p>
+    }
+    <ul #list [id]="'questions-' + section.kind" [attr.data-kind]="section.kind" [style.padding-top.px]="section.above" [style.padding-bottom.px]="section.below">
+      <!-- Angular moves rows of an array and those moved rows lose keyboard focus. Iterator rows don't move. -->
+      @for (row of section.rows.values(); track row.key) {
+        <li [class.is-shown]="shownKeys().includes(row.key)" [style.margin-top.px]="row.skippedRowHeightAbove" (focusin)="focusedKey.set(row.key)" [attr.aria-setsize]="section.count" [attr.aria-posinset]="row.place">
+          @if (section.canSelect) {
+            <label>
+              <input type="checkbox" [attr.aria-label]="['Select', nameOf()(row.question.package), versionOf()(row.question.package)].join(' ').trim()"
+                     [tabIndex]="row.key === tabStop() ? 0 : -1" [checked]="selected().has(row.key)"
+                     (click)="toggle(section.kind, row.key, isChecked($event), $event.shiftKey)" (keyup.shift.space)="toggleRangeFromKeyboard(section.kind, row.key, $event)" />
+            </label>
+          }
+          <button type="button" [attr.data-key]="row.key" [tabIndex]="row.key === tabStop() ? 0 : -1" [attr.aria-current]="shownKeys().includes(row.key) || null"
+                  (click)="openRow(row.question, row.key)" (keydown.arrowdown)="moveFocus($event, row.key, 1)" (keydown.arrowup)="moveFocus($event, row.key, -1)">
+            <span class="name">{{ nameOf()(row.question.package) }}</span>
+            <span class="second-line">{{ row.secondLine }}</span>
+          </button>
+        </li>
+      }
+    </ul>
+    @if (section.isCollapsedOnPhone) {
+      <div class="show-all">
+        <button grButton type="button" text size="small" icon="expand_more" [label]="'Show all ' + section.count" [attr.aria-label]="'Show all ' + section.count + ' of ' + section.heading" (click)="showAllGroupRows(section.kind)"></button>
+      </div>
+    }
+  </section>
+}

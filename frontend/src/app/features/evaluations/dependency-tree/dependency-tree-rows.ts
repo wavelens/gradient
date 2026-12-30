@@ -88,20 +88,23 @@ export function getDirectDependencies(fetched: FetchedDependencyGraph, id: strin
     .sort((a, b) => kindRank(a) - kindRank(b) || compareRowsFailedFirst(a, b));
 }
 
-export function findShortestDerivationPath(fetched: FetchedDependencyGraph, target: string): string[] | null {
-  const previous = new Map<string, string | null>([[fetched.root, null]]);
-  const queue = [fetched.root];
-  for (const id of queue) {
-    if (id === target) {
-      const path = [];
-      for (let step: string | null = id; step != null; step = previous.get(step)!) path.unshift(step);
-      return path;
-    }
-    for (const dependency of fetched.directDependencyUsesByDerivation.get(id)?.keys() ?? []) {
-      if (previous.has(dependency)) continue;
-      previous.set(dependency, id);
-      queue.push(dependency);
+export function findPackageParents(roots: readonly string[], getDependencies: (id: string) => Iterable<string>): Map<string, string | null> {
+  const parents = new Map<string, string | null>(roots.map((root) => [root, null]));
+  for (const id of parents.keys()) {
+    for (const dependency of getDependencies(id)) {
+      if (!parents.has(dependency)) parents.set(dependency, id);
     }
   }
-  return null;
+  return parents;
+}
+
+export function readPathFromRoot(parents: ReadonlyMap<string, string | null>, target: string): string[] | null {
+  if (!parents.has(target)) return null;
+  const path: string[] = [];
+  for (let id: string | null = target; id !== null; id = parents.get(id) ?? null) path.unshift(id);
+  return path;
+}
+
+export function findShortestDerivationPath(fetched: FetchedDependencyGraph, target: string): string[] | null {
+  return readPathFromRoot(findPackageParents([fetched.root], (id) => fetched.directDependencyUsesByDerivation.get(id)?.keys() ?? []), target);
 }

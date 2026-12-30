@@ -1,0 +1,32 @@
+<!--
+SPDX-FileCopyrightText: 2026 Wavelens GmbH <info@wavelens.io>
+SPDX-License-Identifier: AGPL-3.0-only
+-->
+
+<ul #tree role="tree" aria-label="Packages" [style.padding-top.px]="visible().above" [style.padding-bottom.px]="visible().below">
+  @for (row of visible().shown; track row.key) {
+    <li role="treeitem" [attr.data-key]="row.key" [attr.aria-level]="row.depth + 1" [attr.aria-setsize]="row.siblingCount" [attr.aria-posinset]="row.position"
+        [attr.aria-expanded]="row.childCount ? row.isOpen : null" [attr.aria-selected]="!!row.package && row.package.id === selectedPackageId()"
+        [tabIndex]="row.key === tabStop() ? 0 : -1" [style.padding-left.px]="row.indent" (click)="activate(row)" (keydown)="handleKey($event, row)">
+      <span class="toggle" [class.is-open]="row.isOpen" (click)="row.childCount && toggle($event, row)">
+        @if (row.childCount) {
+          <gr-icon name="chevron_right" size="sm" aria-hidden="true" />
+        }
+      </span>
+      <span class="text">
+        <span class="name">{{ row.heading }}</span>
+        @if (row.secondLine) {
+          <span class="second-line">{{ row.secondLine }}</span>
+        }
+      </span>
+      @if (row.package?.question_count) {
+        <gr-status-badge phase="action-needed" [label]="row.package!.question_count + ' to fix'" noBackground />
+      }
+    </li>
+  }
+</ul>
+@if (visibleRowCount() < rows().length) {
+  <div class="show-all">
+    <button grButton type="button" text size="small" icon="expand_more" [label]="'Show all ' + rows().length" (click)="showRow(visibleRowCount(), true)"></button>
+  </div>
+}

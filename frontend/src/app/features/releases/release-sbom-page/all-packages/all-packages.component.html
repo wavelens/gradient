@@ -1,0 +1,44 @@
+<!--
+SPDX-FileCopyrightText: 2026 Wavelens GmbH <info@wavelens.io>
+SPDX-License-Identifier: AGPL-3.0-only
+-->
+
+<app-license-package-filter
+  [parts]="licenseParts()"
+  [productLicense]="page().product_license"
+  [canEdit]="context().canEdit"
+  [selected]="licensePart()?.label ?? null"
+  (selectedChange)="license.set($event)"
+  (licenseChangeRequested)="changeProductLicense()"
+  [class.is-behind-panel]="showsPanel()"
+/>
+<gr-list-detail-layout [showOpenedEntry]="showsPanel()">
+  <div slot="list" class="list">
+    <div class="filters">
+      <input grInput type="search" autocomplete="off" aria-label="Search packages or licenses" placeholder="Package or license" [ngModel]="searchText()" (ngModelChange)="searchText.set($event)" />
+      @if (filterOptions().length > 1) {
+        <gr-select ariaLabel="Missing data" [options]="filterOptions()" [ngModel]="kindFilter()" (ngModelChange)="kindFilter.set($event)" />
+      }
+    </div>
+    @if (rows().length) {
+      <p class="sr-only" role="status">{{ isFiltered() ? rows().length + ' found' : '' }}</p>
+      <app-package-tree class="gr-scroll-fade-column" [rows]="rows()" [secondLineOf]="secondLineOf()" [versionOf]="versionOf()" [selectedPackageId]="selectedPackageId()" (openPackage)="openPackage($event)" (toggleRow)="toggleRow($event)" />
+    } @else {
+      <gr-empty-state flat icon="search_off" title="No package found" />
+    }
+  </div>
+  @if (change(); as shown) {
+    <app-package-value-change [context]="context()" [page]="page()" [change]="shown" (closed)="closeChange()" />
+  } @else if (selectedPackage(); as shown) {
+    <app-package-values
+      [context]="context()"
+      [package]="shown"
+      [packages]="page().packages"
+      [path]="selectedPath()"
+      [isRoot]="page().roots.includes(shown.id)"
+      (changeValueQuestion)="showChange($event)"
+      (packageSelected)="openPackage($event)"
+      (goToFirstOpenQuestion)="goToFirstOpenQuestion.emit($event)"
+    />
+  }
+</gr-list-detail-layout>

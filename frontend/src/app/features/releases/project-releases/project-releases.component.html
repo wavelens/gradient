@@ -1,0 +1,62 @@
+<!--
+  SPDX-FileCopyrightText: 2026 Wavelens GmbH <info@wavelens.io>
+
+  SPDX-License-Identifier: AGPL-3.0-only
+-->
+
+<gr-page-layout width="detail" [breadcrumb]="breadcrumb()" title="Releases">
+  <gr-load-state
+    [loading]="!products() && !loadError()"
+    [error]="products() ? null : loadError()"
+    [empty]="!rows().length"
+    loadingMessage="Loading releases..."
+    errorTitle="Failed to load releases"
+    emptyIcon="inventory_2"
+    emptyTitle="No release yet"
+    [emptyMessage]="canEditProducts() ? 'Create the first release on the page of a task.' : undefined"
+    (retry)="load()"
+  >
+    @if (canEditProducts()) {
+      <a slot="empty-action" grButton label="Tasks" [routerLink]="links.project(project)"></a>
+    }
+    <gr-row-list-column-headings [id]="columnHeadingsId" [headings]="columnHeadings" />
+    <gr-bordered-row-list title="Products" [columnHeadingsId]="columnHeadingsId">
+      @for (row of rows(); track row.product.id) {
+        <gr-entry-row [link]="links.releases(project, row.product.task)" [isDone]="!row.needsFix">
+          {{ row.product.name }}
+          <span slot="source">{{ row.product.task_display_name }}</span>
+          @if (row.newest; as newest) {
+            <span slot="status" class="version-with-status">
+              <a [routerLink]="newest.link">{{ newest.version }}</a>
+              <gr-status-badge [phase]="newest.status.phase" [label]="newest.status.label" [noBackground]="newest.status.phase === 'success'" />
+              @if (!newest.published) {
+                <span class="sr-only">Not published</span>
+              }
+            </span>
+          } @else {
+            <span slot="status">No release</span>
+          }
+          @if (row.newest?.published; as published) {
+            <span slot="date"><span class="phone-sr-only">Published </span>{{ published.day }}</span>
+          }
+          @if (row.newest?.published; as published) {
+            <span slot="date-detail">{{ published.details }}</span>
+          }
+          @if (row.next || row.olderToFix) {
+            <div slot="description" class="other-releases">
+              @if (row.next; as next) {
+                <span class="version-with-status">
+                  <a [routerLink]="next.link">Next release</a>
+                  <gr-status-badge [phase]="next.status.phase" [label]="next.status.label" [noBackground]="next.status.phase === 'success'" />
+                </span>
+              }
+              @if (row.olderToFix; as text) {
+                <gr-status-badge phase="action-needed" [label]="text" />
+              }
+            </div>
+          }
+        </gr-entry-row>
+      }
+    </gr-bordered-row-list>
+  </gr-load-state>
+</gr-page-layout>

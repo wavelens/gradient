@@ -18,6 +18,8 @@ import { TasksService } from '@core/services/tasks.service';
 import { ExecJobsService } from '@core/services/exec-jobs.service';
 import { EMPTY, NEVER, type Observable, Subject, map, of, throwError } from 'rxjs';
 import { ApiError } from '@core/services/api.service';
+import { SbomApiService } from '@core/services/sbom-api.service';
+import { buildReleaseSummary } from '@shared/releases/release.testing';
 import { ConfirmService, type ConfirmRequest } from '@shared/confirm';
 import { NotifyService } from '@core/services/notify.service';
 import { CopyMenuService } from '@shared/routing';
@@ -459,6 +461,27 @@ describe('EvaluationLogComponent', () => {
       expect(clicked[0].download).toBe('hello-1.0-sbom.cdx.json');
       delete objectUrls['createObjectURL'];
       delete objectUrls['revokeObjectURL'];
+    });
+
+    it('opens the release of the package or the dialog for a new one', () => {
+      const { cmp } = setup();
+      const getBuildReleases = vi.spyOn(TestBed.inject(SbomApiService), 'getBuildReleases').mockReturnValue(of([buildReleaseSummary()]));
+      const navigate = vi.spyOn(TestBed.inject(Router), 'navigateByUrl').mockResolvedValue(true);
+      const download = vi.spyOn(TestBed.inject(EvaluationsService), 'downloadBuildSbom').mockReturnValue(NEVER);
+      cmp.evaluation.set({ id: 'eval-1', task_name: 'ci', status: 'Completed', release_ready: true } as EvaluationResponse);
+      const gateway = target({ entry_points: ['packages.x86_64-linux.gateway'] });
+      open(cmp, gateway).get('SBOM')!.command!();
+      expect(getBuildReleases).toHaveBeenCalledWith('b1');
+      expect(String(navigate.mock.calls[0][0])).toBe('/project/proj/task/ci/releases/gateway-id/r1');
+
+      getBuildReleases.mockReturnValue(of([]));
+      open(cmp, gateway).get('SBOM')!.command!();
+      expect(cmp.createReleaseDialogInput()).toBeNull();
+      expect(download).toHaveBeenCalledOnce();
+
+      (cmp as unknown as { taskPermissions: { set: (permissions: string[]) => void } }).taskPermissions.set(['editProducts']);
+      open(cmp, gateway).get('SBOM')!.command!();
+      expect(cmp.createReleaseDialogInput()).toEqual({ project: 'proj', task: 'ci', evaluation: 'eval-1', packages: ['packages.x86_64-linux.gateway'] });
     });
 
     it('opens on a right-click anywhere on the build row, for that row', () => {
@@ -1820,7 +1843,8 @@ describe('EvaluationLogComponent', () => {
       const missing = new ApiError('Build has no SBOM', 404);
       vi.spyOn(TestBed.inject(EvaluationsService), 'downloadBuildSbom').mockReturnValue(throwError(() => missing));
       const failure = vi.spyOn(TestBed.inject(NotifyService), 'failure');
-      cmp.downloadSbom(build('b1', 'hello'));
+      cmp.contextBuild.set(build('b1', 'hello'));
+      cmp.buildMenuModel().find((item) => item.label === 'SBOM')!.command!();
       expect(failure).toHaveBeenCalledWith('Failed to download SBOM', missing);
     });
 

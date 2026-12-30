@@ -15,6 +15,7 @@ const catalog = [
   { name: 'build.status_changed', durable: false },
   { name: 'task.star', durable: true },
   { name: 'proto.client.*', durable: false },
+  { name: 'release.collection_finished', durable: true },
 ];
 
 describe('ActionEventsComponent', () => {
@@ -33,7 +34,14 @@ describe('ActionEventsComponent', () => {
   });
 
   it('groups durable catalog events by namespace', () => {
-    expect(component.grouped().map(g => g.label)).toEqual(['Evaluation', 'Build', 'Task']);
+    expect(component.grouped().map(g => g.label)).toEqual(['Evaluation', 'Build', 'Task', 'Release']);
+  });
+
+  it('offer Release SBOM ready or failed', () => {
+    fixture.componentRef.setInput('eventNamePrefixes', ['release']);
+    expect(component.grouped()).toEqual([
+      expect.objectContaining({ label: 'Release', items: [expect.objectContaining({ value: 'release.collection_finished', label: 'SBOM ready or failed' })] }),
+    ]);
   });
 
   it('limits the groups to the requested families', () => {

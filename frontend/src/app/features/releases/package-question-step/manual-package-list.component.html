@@ -1,0 +1,43 @@
+<!--
+SPDX-FileCopyrightText: 2026 Wavelens GmbH <info@wavelens.io>
+SPDX-License-Identifier: AGPL-3.0-only
+-->
+
+@for (row of rows(); track $index) {
+  <div class="package" role="group" [attr.aria-label]="row.name || 'Package ' + ($index + 1)">
+    <gr-form-field label="Name" [for]="listId + '-name-' + $index">
+      <input grInput [id]="listId + '-name-' + $index" autocomplete="off" [ngModel]="row.name" (ngModelChange)="change($index, { name: $event })" />
+    </gr-form-field>
+    <gr-form-field [label]="notDelivered() ? 'Minimum version' : 'Version'" [for]="listId + '-version-' + $index">
+      <input grInput [id]="listId + '-version-' + $index" autocomplete="off" [ngModel]="row.version" (ngModelChange)="change($index, { version: $event })" />
+    </gr-form-field>
+    <app-spdx-license-search-box
+      [canCreateCustomLicense]="false" [customLicenses]="customLicenses()"
+      [expression]="row.license ?? ''" (expressionChange)="change($index, { license: $event || null })"
+      [typedText]="row.typedLicense ?? ''" (typedTextChange)="change($index, { typedLicense: $event })"
+    />
+    @let author = authorOf(row);
+    <gr-form-field class="creator" label="Creator" [for]="listId + '-creator-' + $index">
+      <input grInput [id]="listId + '-creator-' + $index" autocomplete="off" [ngModel]="author.name" (ngModelChange)="changeAuthor($index, { name: $event })" />
+    </gr-form-field>
+    <gr-form-field label="Website or email of the creator" [for]="listId + '-contact-' + $index">
+      <input grInput [id]="listId + '-contact-' + $index" autocomplete="off" [ngModel]="author.address" (ngModelChange)="changeAuthor($index, { address: $event })" />
+    </gr-form-field>
+    <button grButton type="button" icon="close" text severity="secondary" [attr.aria-label]="'Remove ' + (row.name || 'package ' + ($index + 1))"
+            [disabled]="rows().length === 1 && !allowEmptyList()" (click)="remove($index)"></button>
+    @if (notDelivered() || showPurlAndCpeFields()) {
+      <details>
+        <summary>IDs for vulnerability scanners</summary>
+        <div class="ids">
+          <gr-form-field label="Package URL" [for]="listId + '-purl-' + $index">
+            <input grInput [id]="listId + '-purl-' + $index" autocomplete="off" placeholder="pkg:generic/postgresql@16" [ngModel]="row.purl ?? ''" (ngModelChange)="change($index, { purl: $event || null })" />
+          </gr-form-field>
+          <gr-form-field label="CPE" [for]="listId + '-cpe-' + $index">
+            <input grInput [id]="listId + '-cpe-' + $index" autocomplete="off" [ngModel]="row.cpe ?? ''" (ngModelChange)="change($index, { cpe: $event || null })" />
+          </gr-form-field>
+        </div>
+      </details>
+    }
+  </div>
+}
+<button grButton type="button" class="add gr-button-padding-outside" icon="add" text size="small" label="Add package" (click)="add()"></button>

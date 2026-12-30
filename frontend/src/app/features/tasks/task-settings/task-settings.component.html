@@ -290,13 +290,19 @@
 
 <!-- Transfer Ownership Dialog -->
 <gr-dialog
-header="Transfer Ownership"
+[header]="transferSkippedRows().length ? 'Transferred task' : 'Transfer Ownership'"
 [(visible)]="showTransferDialog"
 [busy]="transferring()"
 [error]="transferError()"
 width="420px"
 (hide)="onTransferDialogHide()"
 >
+@if (transferSkippedRows().length) {
+  @for (row of transferSkippedRows(); track row.label) {
+    <h3>{{ row.label }}</h3>
+    <p>{{ row.names }}</p>
+  }
+} @else {
 <div>
   <p>Transfer <strong><gr-entity-name [displayName]="task()?.display_name" [name]="taskName" /></strong> to another project. This action cannot be undone.</p>
   <gr-form-field label="Target Project">
@@ -308,9 +314,14 @@ width="420px"
     />
   </gr-form-field>
 </div>
+}
 <div grDialogFooter>
-  <button grButton label="Cancel" severity="secondary" (click)="showTransferDialog.set(false)" [disabled]="transferring()"></button>
-  <button grButton label="Transfer" icon="send" severity="danger" (click)="transferOwnership()" [loading]="transferring()" [disabled]="transferring() || !transferProjectName"></button>
+  @if (transferSkippedRows().length) {
+    <button grButton label="Open task" (click)="showTransferDialog.set(false)"></button>
+  } @else {
+    <button grButton label="Cancel" severity="secondary" (click)="showTransferDialog.set(false)" [disabled]="transferring()"></button>
+    <button grButton label="Transfer" icon="send" severity="danger" (click)="transferOwnership()" [loading]="transferring()" [disabled]="transferring() || !transferProjectName"></button>
+  }
 </div>
 </gr-dialog>
 

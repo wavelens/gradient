@@ -1,0 +1,26 @@
+<!--
+SPDX-FileCopyrightText: 2026 Wavelens GmbH <info@wavelens.io>
+SPDX-License-Identifier: AGPL-3.0-only
+-->
+
+@if (options().length || hasChangedPackages() || productSbomsLoadError()) {
+  <details #details [open]="open()" (toggle)="open.set(details.open)">
+    <summary>{{ summary() }}</summary>
+    @if (open()) {
+      @if (options().length) {
+        <gr-form-field class="compared-version" label="Compare with" [for]="selectId()">
+          <gr-select [inputId]="selectId()" placeholder="Choose a version" [options]="options()" [ngModel]="comparedSbomId()" (ngModelChange)="selectedId.set($event)" />
+        </gr-form-field>
+      } @else if (productSbomsLoadError(); as error) {
+        <gr-load-state empty [error]="error" errorTitle="Failed to load the other published versions" (retry)="publishedSbomsRetryRequested.emit()" flat />
+      }
+      @if (changes(); as changes) {
+        <app-published-version-changes [changes]="changes" />
+      } @else if (comparedSbomId()) {
+        <gr-load-state empty [loading]="!failed()" [error]="failed()" loadingMessage="Comparing…" errorTitle="Failed to compare the versions" (retry)="compareAgain()" flat />
+      }
+    }
+  </details>
+} @else {
+  <p>{{ summary() }}</p>
+}

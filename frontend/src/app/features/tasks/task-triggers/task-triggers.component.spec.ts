@@ -172,6 +172,21 @@ describe('TaskTriggersComponent - access gating', () => {
     expect(fixture.componentInstance.form.type).toBe('reporter_push');
   });
 
+  it('fills the branches and tags of a new trigger link and removes them from the address', () => {
+    const navigate = vi.spyOn(Router.prototype, 'navigate').mockResolvedValue(true);
+    const open = (query: Record<string, string>) => {
+      TestBed.resetTestingModule();
+      return setup({ managed: false, canEdit: true, canTrigger: true }, [trigger], undefined, query).componentInstance;
+    };
+    const push = open({ new_trigger: 'reporter_push', branches: '!*', tags: 'v*, !*-rc*' });
+    expect(push.form).toMatchObject({ type: 'reporter_push', branch: '', branches: '!*', tags: 'v*, !*-rc*' });
+    expect(push.triggerFormChanges.changed()).toBe(false);
+    expect(navigate).toHaveBeenCalledWith([], expect.objectContaining({ queryParams: { new_trigger: null, branches: null, tags: null } }));
+    const polling = open({ new_trigger: 'polling', branches: 'main' });
+    expect(polling.form).toMatchObject({ type: 'polling', branch: 'main', branches: '', tags: '' });
+    navigate.mockRestore();
+  });
+
   it('ignores new trigger links that have an unknown type or no edit permission', () => {
     expect(setup({ managed: false, canEdit: false, canTrigger: false }, [trigger], undefined, { new_trigger: 'reporter_push' })
       .componentInstance.showCreateDialog()).toBe(false);

@@ -1,0 +1,73 @@
+<!--
+  SPDX-FileCopyrightText: 2026 Wavelens GmbH <info@wavelens.io>
+
+  SPDX-License-Identifier: AGPL-3.0-only
+-->
+
+<gr-menu-button [size]="size()" [text]="text()" [items]="items()" [label]="'Actions for ' + title()" />
+
+@switch (shownDialog()) {
+  @case ('change-version') {
+    <gr-dialog #versionDialog header="Change version" [(visible)]="dialogVisible" (hide)="forgetDialog()" [error]="error()" [busy]="saving()"
+               [confirmDiscard]="version() !== release().version">
+      <div class="gr-form-group">
+        <gr-form-field label="Version" for="changed-version" required [invalid]="!!versionError() || !!existingRelease()" [error]="versionError() ?? ''">
+          <input grInput id="changed-version" autocomplete="off" [ngModel]="version()" (ngModelChange)="typeVersion($event)" (keyup.enter)="changeVersion()" />
+          @if (existingRelease(); as existing) {
+            <app-version-exists-error [release]="existing" (opened)="dialogVisible.set(false)" />
+          }
+        </gr-form-field>
+      </div>
+      <div grDialogFooter>
+        <button grButton label="Cancel" severity="secondary" [disabled]="saving()" (click)="versionDialog.close()"></button>
+        <button grButton icon="check" label="Change version" [loading]="saving()" [disabledReason]="blockedReason()" (grSubmit)="changeVersion()"></button>
+      </div>
+    </gr-dialog>
+  }
+  @case ('use-another-build') {
+    <gr-dialog #buildDialog header="Use another build" width="560px" [(visible)]="dialogVisible" (hide)="forgetDialog()" [error]="error()"
+               [busy]="saving()" [confirmDiscard]="isBuildChanged()">
+      <div class="gr-form-group">
+        @if (release().published) {
+          <gr-message-banner type="warning">
+            Changed software needs a new version.
+            <button slot="action" grButton size="small" severity="secondary" icon="add" label="Create release" (click)="requestNewRelease()"></button>
+          </gr-message-banner>
+        }
+        <app-release-build-picker
+          [project]="project()"
+          [task]="task()"
+          [mainBranch]="release().git_ref"
+          [preferredPackages]="release().packages"
+        />
+        @if (release().published && picker()?.evaluation()) {
+          <gr-form-field label="Reason" for="another-build-reason" required>
+            <textarea grInput id="another-build-reason" rows="2" [ngModel]="reason()" (ngModelChange)="reason.set($event)"></textarea>
+          </gr-form-field>
+        }
+      </div>
+      <div grDialogFooter>
+        <button grButton label="Cancel" severity="secondary" [disabled]="saving()" (click)="buildDialog.close()"></button>
+        @if (picker()?.hasNoEvaluation()) {
+          <a grButton label="Open task" [routerLink]="links.task(project(), task())"></a>
+        } @else {
+          <button grButton icon="check" label="Use this build" [loading]="saving()" [disabledReason]="blockedReason()" (grSubmit)="useBuild()"></button>
+        }
+      </div>
+    </gr-dialog>
+  }
+  @case ('hide-from-customer-page') {
+    <gr-dialog #hideDialog header="Hide from customer page" [(visible)]="dialogVisible" (hide)="forgetDialog()" [error]="error()"
+               [busy]="saving()" [confirmDiscard]="!!reason().trim()">
+      <div class="gr-form-group">
+        <gr-form-field label="Reason" for="hide-release-reason" required>
+          <textarea grInput id="hide-release-reason" rows="2" [ngModel]="reason()" (ngModelChange)="reason.set($event)"></textarea>
+        </gr-form-field>
+      </div>
+      <div grDialogFooter>
+        <button grButton label="Cancel" severity="secondary" [disabled]="saving()" (click)="hideDialog.close()"></button>
+        <button grButton icon="visibility_off" label="Hide" [loading]="saving()" [disabledReason]="blockedReason()" (grSubmit)="hideFromCustomerPage()"></button>
+      </div>
+    </gr-dialog>
+  }
+}

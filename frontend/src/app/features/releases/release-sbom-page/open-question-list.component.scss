@@ -1,0 +1,161 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Wavelens GmbH <info@wavelens.io>
+ *
+ * SPDX-License-Identifier: AGPL-3.0-only
+ */
+
+@use '@gradient/ui/styles/variables' as *;
+@use '@gradient/ui/styles/mixins' as *;
+
+:host {
+  display: block;
+  min-width: 0;
+  min-height: 0;
+  overflow-y: auto;
+  scroll-padding-bottom: $spacing-xl;
+}
+
+section + section { border-top: 1px solid var(--gr-border); }
+
+header {
+  position: sticky;
+  z-index: 1;
+  top: 0;
+  border-bottom: 1px solid var(--gr-border);
+  background: var(--gr-surface-raised);
+}
+
+.heading {
+  display: flex;
+  background: var(--gr-surface-hover);
+
+  &.contains-open-question { box-shadow: inset 3px 0 var(--gr-accent); }
+}
+
+label {
+  display: flex;
+  flex: none;
+  align-items: center;
+  padding-inline: $spacing-md $spacing-sm;
+  cursor: pointer;
+}
+
+h2 {
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+  font-size: $font-size-sm;
+
+  button {
+    display: flex;
+    align-items: center;
+    gap: $spacing-sm;
+    width: 100%;
+    min-height: 2.5rem;
+    padding: $spacing-sm $spacing-md;
+    border: 0;
+    background: none;
+    color: var(--gr-text-primary);
+    font: inherit;
+    text-align: start;
+    cursor: pointer;
+  }
+
+  gr-icon { margin-inline-start: auto; }
+}
+
+.count,
+p {
+  color: var(--gr-text-secondary);
+  font-size: $font-size-sm;
+}
+
+p {
+  margin: 0;
+  padding: $spacing-sm $spacing-md;
+  border-bottom: 1px solid var(--gr-border-subtle);
+  overflow-wrap: anywhere;
+}
+
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: $spacing-sm;
+  padding: $spacing-sm $spacing-md;
+
+  &:empty { display: none; }
+}
+
+.look-up {
+  display: inline-flex;
+  align-items: center;
+  gap: $spacing-xs;
+}
+
+.show-all {
+  padding: $spacing-xs $spacing-sm;
+  border-top: 1px solid var(--gr-border-subtle);
+}
+
+input {
+  flex: none;
+  width: 1.05rem;
+  height: 1.05rem;
+  margin: 0;
+  accent-color: var(--gr-accent);
+}
+
+ul {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+li {
+  display: flex;
+  align-items: center;
+  box-sizing: border-box;
+  height: var(--row-height);
+
+  @include selectable-row('.is-shown');
+
+  &:not(:last-child) { border-bottom: 1px solid var(--gr-border-subtle); }
+
+  &.is-shown .name { font-weight: 600; }
+
+  label {
+    align-self: stretch;
+    user-select: none;
+  }
+
+  // Sticky group headings cover the top of the list. Rows with keyboard focus stay below the heading because of this margin.
+  button {
+    display: grid;
+    flex: 1;
+    grid-template-columns: minmax(0, 1fr);
+    align-content: center;
+    min-width: 0;
+    height: 100%;
+    padding: 0 $spacing-md;
+    border: 0;
+    background: none;
+    color: var(--gr-text-primary);
+    font: inherit;
+    text-align: start;
+    outline-offset: -$focus-ring-width;
+    scroll-margin-top: var(--sticky-heading-height);
+    cursor: pointer;
+  }
+}
+
+label + h2 button,
+label + button { padding-inline-start: 0; }
+
+.name,
+.second-line { @include two-line-row-text; }
+
+@media (max-width: $breakpoint-md - 1px) {
+  :host { overflow: visible; }
+
+  .heading { background: none; }
+}

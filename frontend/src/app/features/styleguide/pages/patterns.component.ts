@@ -30,7 +30,7 @@ import {
   SettingsPageSideNavigationComponent,
   type VerticalNavigationLink,
 } from '@gradient/ui/ui';
-import { BuildProgressComponent, InputFetchListComponent, ProjectReadinessCardComponent, WaitingNoticeComponent } from '@shared/ui';
+import { BuildProgressComponent, InputFetchListComponent, ListDetailLayoutComponent, ProjectReadinessCardComponent, WaitingNoticeComponent } from '@shared/ui';
 import { ServerConfigurationManagedLockButtonComponent } from '@shared/access';
 import { waitingAccessFrom } from '@shared/evaluation';
 import type { BuildProgress, InputFetch, Permission, ProjectReadinessResponse } from '@core/models';
@@ -58,7 +58,7 @@ const sampleProjectReadiness: ProjectReadinessResponse = {
     NavCardComponent, SelectComponent, IconComponent, InputFetchListComponent, BuildProgressComponent,
     ServerConfigurationManagedLockButtonComponent,
     SettingsPageSideNavigationComponent,
-    BreadcrumbComponent, LinkTabsComponent, ProjectReadinessCardComponent, WaitingNoticeComponent,
+    BreadcrumbComponent, LinkTabsComponent, ListDetailLayoutComponent, ProjectReadinessCardComponent, WaitingNoticeComponent,
   ],
   // The demo setup can use sample data instead of real projects. Real teams remain unchanged after a click on the grant button.
   providers: [
@@ -85,6 +85,9 @@ export class PatternsComponent {
     { label: 'Components', icon: 'view_module', link: ['/styleguide', 'components'], badge: '2 Pending' },
     { label: 'Patterns', icon: 'dashboard', link: ['/styleguide', 'patterns'], showSeparatorLineBeforeLink: true },
   ];
+  styleguidePackageSamples = ['busybox', 'curl', 'openssl'];
+  selectedPackageName = signal('busybox');
+  showOpenedEntryOnPhone = signal(false);
   role = signal('admin');
   roleOptions = [
     { label: 'Admin', value: 'admin' },

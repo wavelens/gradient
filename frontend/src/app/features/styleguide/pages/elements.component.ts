@@ -98,7 +98,7 @@ export class ElementsComponent {
     'Queued', 'Fetching', 'EvaluatingFlake', 'EvaluatingDerivation',
     'Building', 'Waiting', 'Completed', 'Failed', 'Aborted',
   ] as const;
-  statusPhases: StatusPhase[] = ['queued', 'waiting', 'running', 'success', 'failure', 'aborted'];
+  statusPhases: StatusPhase[] = ['queued', 'waiting', 'running', 'success', 'action-needed', 'failure', 'aborted'];
   statusPhase = signal<StatusPhase>('queued');
   allowed: AllowedCapabilities = {
     enable_network: true,

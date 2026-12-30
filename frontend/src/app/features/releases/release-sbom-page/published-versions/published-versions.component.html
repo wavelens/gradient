@@ -1,0 +1,97 @@
+<!--
+SPDX-FileCopyrightText: 2026 Wavelens GmbH <info@wavelens.io>
+SPDX-License-Identifier: AGPL-3.0-only
+-->
+
+<section class="customer-page">
+  <h2>Customer page</h2>
+  @if (product().public_page) {
+    <gr-copy-field label="Customer link" [value]="product().customer_url" />
+  } @else {
+    <span class="muted">Customer page is off</span>
+    @if (product().managed) {
+      <span class="muted">Managed by configuration</span>
+    } @else if (context().canEdit) {
+      <button grButton class="gr-button-padding-outside" type="button" text size="small" icon="public" label="Turn on" (click)="confirmEnablePublicSbomPage()"></button>
+    }
+  }
+</section>
+
+<gr-load-state [loading]="!versions() && !loadError()" [empty]="!versions()" [error]="versions() ? null : loadError()" errorTitle="Failed to load the published versions" (retry)="load()">
+  <ul class="versions">
+    @for (row of rows(); track release().id + row.version.document_version) {
+      <li>
+        <header>
+          <h2>SBOM {{ row.version.document_version }}</h2>
+          <gr-status-badge [phase]="row.version.complete ? 'success' : 'action-needed'" [label]="row.badge" [noBackground]="row.version.complete" />
+          <span class="files gr-button-padding-outside">
+            @for (file of formats; track file.format) {
+              <button
+                grButton
+                type="button"
+                text
+                size="small"
+                icon="download"
+                [label]="file.label"
+                [attr.aria-label]="'Download ' + file.label + ', SBOM ' + row.version.document_version"
+                (click)="download(release(), file.format, row.version.document_version)"
+              ></button>
+            }
+          </span>
+        </header>
+        @let publisher = row.version.published_by || row.version.published_by_key;
+        <p class="muted">{{ publisher ? publisher + ', ' : '' }}{{ row.version.published_at | serverDate }}</p>
+        @if (row.version.unknown_dependency_package_count; as count) {
+          <p class="muted">{{ plural(count, 'package') }} with unknown dependencies</p>
+        }
+        @if (row.version.reason) {
+          <p class="muted">{{ row.version.reason }}</p>
+        }
+        @if (row.attachment; as attachment) {
+          <p class="attachment muted">
+            @if (attachment.url) {
+              <a [href]="attachment.url" target="_blank" rel="noopener noreferrer">{{ attachment.text }}</a>
+            } @else {
+              <span>{{ attachment.text }}</span>
+            }
+            @if (row.canTryAgain) {
+              <button grButton class="gr-button-padding-outside" type="button" text size="small" icon="refresh" label="Try again" [loading]="attaching() === row.version.document_version" (click)="attachAgain(row.version)"></button>
+            }
+          </p>
+        }
+        @if (row.version.changes || productVersions().length > 1 || productSbomsLoadError()) {
+          <app-published-version-comparison
+            [release]="release()"
+            [version]="row.version"
+            [productVersions]="productVersions()"
+            [productSbomsLoadError]="productSbomsLoadError()"
+            [open]="opened() === row.version.document_version"
+            (openChange)="toggle(row.version.document_version, $event)"
+            (publishedSbomsRetryRequested)="reloadPublishedSboms()"
+          />
+        }
+        @if (row.version.public_key) {
+          <details>
+            <summary>Signature</summary>
+            <div class="signature">
+              @if (row.version.cyclonedx_signature; as signature) {
+                <span>CycloneDX</span>
+                <gr-copy-field label="Signature of the CycloneDX file" [value]="signature" />
+              }
+              @if (row.version.spdx_signature; as signature) {
+                <span>SPDX</span>
+                <gr-copy-field label="Signature of the SPDX file" [value]="signature" />
+              }
+              <span>Public key</span>
+              <gr-copy-field label="Public key" [value]="row.version.public_key" />
+            </div>
+          </details>
+        } @else {
+          <p class="muted">Not signed</p>
+        }
+      </li>
+    } @empty {
+      <li><gr-empty-state flat icon="inventory_2" title="Nothing is published" /></li>
+    }
+  </ul>
+</gr-load-state>

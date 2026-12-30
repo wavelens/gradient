@@ -53,6 +53,11 @@ export function getEntryPointShortName(attr: string): string {
   return pathWithinSet(attr).path.join('.');
 }
 
+export function getEntryPointParentPath(attr: string): string {
+  const segments = attrSegments(attr);
+  return segments.slice(0, segments.length - pathWithinSet(attr).path.length).join('.');
+}
+
 function sharedTailLength(paths: string[][]): number {
   const shortest = Math.min(...paths.map((p) => p.length));
   let tail = 0;

@@ -15,7 +15,7 @@ import { TaskSettingsComponent } from './task-settings.component';
 import { TasksService } from '@core/services/tasks.service';
 import { ProjectsService } from '@core/services/projects.service';
 import { AccessState } from '@core/models/access.model';
-import type { Permission, TaskKind } from '@core/models';
+import type { Permission, TaskKind, TransferSkipped } from '@core/models';
 import { ConfigService } from '@core/services/config.service';
 import { NotifyService } from '@core/services/notify.service';
 import { ApiError } from '@core/services/api.service';
@@ -386,7 +386,7 @@ describe('TaskSettingsComponent - write failures', () => {
     const navigate = vi.spyOn(TestBed.inject(Router), 'navigateByUrl').mockResolvedValue(true);
     findByText(fixture.nativeElement, 'delete task')!.click();
     expect(confirm).toHaveBeenCalledWith(expect.objectContaining({ title: 'Delete task', target: 'Demo (demo)' }));
-    expect(deleteTask).toHaveBeenCalledWith('acme', 'demo');
+    expect(deleteTask).toHaveBeenCalledWith('acme', 'demo', 0);
     expect(String(navigate.mock.calls.at(-1)?.[0])).toBe('/project/acme');
   });
 
@@ -418,7 +418,7 @@ describe('TaskSettingsComponent - write failures', () => {
     vi.useFakeTimers();
     try {
       const fixture = setup(admin);
-      tasks()['transferOwnership'] = () => of('ok');
+      tasks()['transferOwnership'] = () => of<TransferSkipped>({ conflicting_license_ids: [], reader_conflict_patterns: [], missing_file_patterns: [] });
       const navigate = vi.spyOn(TestBed.inject(Router), 'navigateByUrl').mockResolvedValue(true);
       const success = vi.spyOn(TestBed.inject(NotifyService), 'success');
       const component = fixture.componentInstance;
@@ -435,6 +435,31 @@ describe('TaskSettingsComponent - write failures', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('names what the target project kept before it opens the moved task', async () => {
+    const fixture = setup(admin);
+    const skipped: TransferSkipped = {
+      conflicting_license_ids: ['LicenseRef-Acme-Firmware'], reader_conflict_patterns: [], missing_file_patterns: ['*.acme'], conflicting_package_names: ['ring', 'zlib'],
+    };
+    tasks()['transferOwnership'] = () => of(skipped);
+    const navigate = vi.spyOn(TestBed.inject(Router), 'navigateByUrl').mockResolvedValue(true);
+    const component = fixture.componentInstance;
+    component.showTransferDialog.set(true);
+    component.transferProjectName = 'other';
+    component.transferOwnership();
+    fixture.detectChanges();
+    const dialog = document.body.querySelector('.gr-dialog')!;
+    expect([...dialog.querySelectorAll('h3')].map((title) => [title.textContent, title.nextElementSibling?.textContent])).toEqual([
+      ['Licenses kept from the target project', 'LicenseRef-Acme-Firmware'],
+      ['Package answers kept from the target project', 'ring, zlib'],
+      ['File patterns not copied', '*.acme'],
+    ]);
+    expect(navigate).not.toHaveBeenCalled();
+    [...dialog.querySelectorAll('button')].find((button) => button.textContent?.includes('Open task'))!.click();
+    fixture.detectChanges();
+    await vi.waitFor(() => expect(String(navigate.mock.calls[0]?.[0])).toBe('/project/other/task/demo'));
+    expect(navigate).toHaveBeenCalledOnce();
   });
 
   it('offers the other unmanaged projects by display name as transfer targets', () => {

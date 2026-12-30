@@ -16,9 +16,11 @@
   </main>
 } @else {
   <a class="gr-skip-link" href="#main-content" (click)="skipToMain($event)">Skip to main content</a>
-  <app-header />
+  @if (showHeader()) {
+    <app-header />
+  }
 
-  @if (authService.isAuthenticated()) {
+  @if (authService.isAuthenticated() && showHeader()) {
     @defer (on idle) {
       <app-command-palette />
       <app-whats-new-dialog />

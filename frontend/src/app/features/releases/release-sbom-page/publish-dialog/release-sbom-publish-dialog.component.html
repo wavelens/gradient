@@ -1,0 +1,91 @@
+<!--
+SPDX-FileCopyrightText: 2026 Wavelens GmbH <info@wavelens.io>
+SPDX-License-Identifier: AGPL-3.0-only
+-->
+
+@if (!release().version) {
+  <button grButton type="button" icon="add" [severity]="canPublishNow() ? 'primary' : 'secondary'" label="Create release" (click)="createRelease.emit()"></button>
+} @else if (isUpToDate()) {
+  <gr-status-badge phase="success" label="Published" />
+} @else {
+  <button grButton type="button" icon="publish" [severity]="canPublishNow() ? 'primary' : 'secondary'" [label]="label()" [disabledReason]="blockReason()" (click)="open()"></button>
+}
+<gr-dialog #dialog [header]="release().published ? 'Publish update' : 'Publish SBOM'" width="560px" [(visible)]="visible" [error]="error()" [busy]="context().saving()" [confirmDiscard]="isEdited()">
+  @if (gapsText(); as text) {
+    <p>{{ text }}</p>
+    <a [routerLink]="links.productSettings(context().project, context().task, product().id)">Product settings</a>
+  } @else {
+    @if (!release().published) {
+      <gr-message-banner type="warning">Published SBOMs cannot be deleted and the version can no longer be changed.</gr-message-banner>
+    }
+    <dl>
+      <dt>Release</dt>
+      <dd>{{ product().name }} {{ release().version }}</dd>
+      @for (row of prePublishFacts(); track row.label) {
+        <dt>{{ row.label }}</dt>
+        <dd>
+          {{ row.text }}
+          @if (!hasNewerBuild() && row.allPackagesFilter; as filter) {
+            <button grButton class="gr-button-padding-outside" type="button" text size="small" label="Show packages" [disabled]="context().saving()" (click)="showPackages(dialog, filter)"></button>
+          }
+          @if (row.isUnsigned) {
+            @if (canChooseCache()) {
+              <a [routerLink]="links.projectPage(context().project, 'sbom')">Choose a cache</a>
+            } @else {
+              <span class="muted">An admin can choose a cache</span>
+            }
+          }
+        </dd>
+      }
+    </dl>
+    <div class="changes">
+      @if (comparisonLoadOrErrorText(); as text) {
+        <span class="muted" role="status">{{ text }}</span>
+        @if (lastPublishedChanges.error()) {
+          <button grButton class="gr-button-padding-outside" type="button" text size="small" icon="refresh" label="Try again" (click)="lastPublishedChanges.reload()"></button>
+        }
+      } @else if (changeSummary(); as summary) {
+        @if (summary.hasChangedPackages) {
+          <details>
+            <summary>{{ summary.text }}</summary>
+            <app-published-version-changes [changes]="summary.changes" />
+          </details>
+        } @else {
+          <span class="muted">{{ summary.text }}</span>
+        }
+      }
+    </div>
+    @if (needsManufacturer()) {
+      <div class="gr-form-group">
+        <h3>Manufacturer</h3>
+        @if (isManaged()) {
+          <p class="muted">{{ managedReason }}</p>
+        }
+        <gr-form-field label="Company" for="publish-company" [required]="!isManaged()">
+          <input grInput id="publish-company" autocomplete="organization" [appManagedDisable]="manufacturerAccess()" [ngModel]="company()" (ngModelChange)="company.set($event)" />
+        </gr-form-field>
+        <gr-form-field label="Website or email" for="publish-contact" [required]="!isManaged()">
+          <input grInput id="publish-contact" autocomplete="off" [appManagedDisable]="manufacturerAccess()" [ngModel]="contact()" (ngModelChange)="contact.set($event)" />
+        </gr-form-field>
+      </div>
+    }
+    @if (requiresPublishReason()) {
+      <div class="gr-form-group">
+        <gr-form-field label="Reason for the missing data" for="publish-reason" required hint="Shown in the file and on the customer page">
+          <textarea grInput id="publish-reason" rows="2" maxlength="1000" [ngModel]="reason()" (ngModelChange)="reason.set($event)"></textarea>
+        </gr-form-field>
+      </div>
+    }
+  }
+  <div grDialogFooter>
+    @if (hasNewerBuild()) {
+      <button grButton type="button" severity="secondary" label="Cancel" [disabled]="context().saving()" (click)="dialog.close()"></button>
+      <button grButton type="button" label="Show new build" [disabled]="context().saving()" (grSubmit)="showNewestBuild()"></button>
+    } @else if (gapsText()) {
+      <button grButton type="button" severity="secondary" label="Close" (click)="dialog.close()"></button>
+    } @else {
+      <button grButton type="button" severity="secondary" label="Cancel" [disabled]="context().saving()" (click)="dialog.close()"></button>
+      <button grButton type="button" icon="publish" [label]="label()" [loading]="context().saving()" [disabledReason]="disabledReason()" (grSubmit)="publish()"></button>
+    }
+  </div>
+</gr-dialog>

@@ -1,0 +1,97 @@
+<!--
+  SPDX-FileCopyrightText: 2026 Wavelens GmbH <info@wavelens.io>
+
+  SPDX-License-Identifier: AGPL-3.0-only
+-->
+
+<gr-page-layout width="detail" [breadcrumb]="breadcrumb()" title="Product settings">
+  <app-settings-access-state-badge slot="after-title" [access]="access()" kind="product" permission="editProducts" showReadOnlyNote />
+  <gr-load-state
+    [loading]="!product() && !loadError()"
+    [error]="loadError()"
+    [empty]="!product()"
+    loadingMessage="Loading product settings..."
+    errorTitle="Failed to load product settings"
+    (retry)="load()"
+  >
+    @if (product(); as saved) {
+      @if (form(); as values) {
+        <gr-settings-section>
+          <div class="gr-form-group">
+            <h2>Product</h2>
+            <gr-form-field label="Name" for="product-name" required [invalid]="!!nameError()" [error]="nameError() ?? ''">
+              <input grInput id="product-name" autocomplete="off" [ngModel]="values.name" (ngModelChange)="change({ name: $event })"
+                     [appManagedDisable]="access()" (keyup.enter)="save()" />
+            </gr-form-field>
+            <gr-form-field [invalid]="packagesMissing()" [error]="packagesMissing() ? 'Select at least one package.' : ''">
+              <app-searchable-package-checklist
+                [packages]="packages()"
+                [selected]="values.packages"
+                (selectedChange)="change({ packages: $event })"
+                [disabled]="!isWritable()"
+              />
+              @if (packagesError()) {
+                <p class="gr-form-aside" role="status">
+                  Failed to load the packages of the newest build.
+                  <button grButton type="button" size="small" severity="secondary" icon="refresh" label="Try again" (click)="loadNewestPackages()"></button>
+                </p>
+              }
+            </gr-form-field>
+          </div>
+          <div class="gr-form-group">
+            <h2>Releases</h2>
+            <div class="gr-grid-form">
+              <gr-form-field label="Create a release for every tag that matches" for="product-tag-patterns">
+                <input grInput id="product-tag-patterns" autocomplete="off" placeholder="v*, !*-rc*" [ngModel]="values.tagPatterns"
+                       (ngModelChange)="change({ tagPatterns: $event })" [appManagedDisable]="access()" (keyup.enter)="save()" />
+              </gr-form-field>
+              <gr-form-field label="Check the next release on branch" for="product-next-branch">
+                <input grInput id="product-next-branch" autocomplete="off" placeholder="No next release" [ngModel]="values.nextReleaseBranch"
+                       (ngModelChange)="change({ nextReleaseBranch: $event })" [appManagedDisable]="access()" (keyup.enter)="save()" />
+              </gr-form-field>
+            </div>
+            <app-no-tag-trigger-warning
+              [project]="project"
+              [task]="task"
+              [patterns]="tagPatterns()"
+              [tagBuilds]="tagBuilds()"
+              [access]="triggerAccess()"
+            />
+            <gr-form-field>
+              <gr-checkbox inputId="product-publish-only-complete" label="Only publish when nothing is missing" [ngModel]="values.publishOnlyWhenComplete"
+                           (ngModelChange)="change({ publishOnlyWhenComplete: $event })" [appManagedDisable]="access()" />
+            </gr-form-field>
+            <gr-form-field>
+              <gr-checkbox inputId="product-attach-to-git-host-release" label="Attach to the release on the Git host" [ngModel]="values.attachToGitHostRelease"
+                           (ngModelChange)="change({ attachToGitHostRelease: $event })" [appManagedDisable]="access()" />
+            </gr-form-field>
+          </div>
+          <div class="gr-form-group">
+            <h2>Customer page</h2>
+            <gr-form-field>
+              <gr-checkbox inputId="product-public-page" label="Public customer page" [ngModel]="values.publicPage"
+                           (ngModelChange)="change({ publicPage: $event })" [appManagedDisable]="access()" />
+            </gr-form-field>
+            <gr-form-field label="Customer link">
+              @if (saved.public_page) {
+                <gr-copy-field [value]="saved.customer_url" />
+              } @else {
+                <span class="gr-form-aside">The customer page is off</span>
+              }
+            </gr-form-field>
+          </div>
+          @if (error(); as message) {
+            <gr-message-banner type="error">{{ message }}</gr-message-banner>
+          }
+          @if (isWritable()) {
+            <div class="gr-form-actions">
+              <button grButton label="Save Changes" icon="check" [loading]="saving()"
+                      [disabled]="!unsaved.changed()"
+                      [disabledReason]="nameError() ? 'Enter a name' : packagesMissing() ? 'Select at least one package' : null" (click)="save()"></button>
+            </div>
+          }
+        </gr-settings-section>
+      }
+    }
+  </gr-load-state>
+</gr-page-layout>

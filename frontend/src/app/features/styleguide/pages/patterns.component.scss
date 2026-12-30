@@ -5,6 +5,7 @@
  */
 
 @use '@gradient/ui/styles/variables' as *;
+@use '@gradient/ui/styles/mixins' as *;
 
 .sg-frame {
   padding: $spacing-lg;
@@ -21,6 +22,34 @@
   background: var(--gr-surface-raised);
 
   h3 { margin: 0 0 $spacing-sm; font-size: $font-size-md; }
+}
+
+gr-list-detail-layout h3 { margin: 0; }
+
+.sg-selectable-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+
+  li {
+    @include selectable-row('.is-selected');
+
+    &:not(:last-child) { border-bottom: 1px solid var(--gr-border-subtle); }
+
+    &.is-selected button { font-weight: 600; }
+  }
+
+  button {
+    width: 100%;
+    min-height: $control-height;
+    padding: $spacing-sm $spacing-md;
+    border: 0;
+    background: none;
+    color: var(--gr-text-primary);
+    font: inherit;
+    text-align: start;
+    cursor: pointer;
+  }
 }
 
 .sg-fetch-hint {

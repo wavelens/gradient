@@ -7,7 +7,10 @@
 import { Component, signal, ChangeDetectionStrategy } from '@angular/core';
 import { FormsModule } from '@angular/forms';
 import {
+  BorderedRowListComponent,
   ButtonComponent,
+  EntryRowComponent,
+  RowListColumnHeadingsComponent,
   CheckboxComponent,
   SelectComponent,
   SelectButtonComponent,
@@ -28,7 +31,7 @@ import {
   SettingsSectionComponent,
   SubmitDirective,
 } from '@gradient/ui/ui';
-import { LabelHelpComponent } from '@shared/ui';
+import { LabelHelpComponent, StatusBadgeComponent } from '@shared/ui';
 import { TerminalComponent, type TerminalSource } from '@shared/terminal';
 import { NEVER, Subject, startWith } from 'rxjs';
 
@@ -52,6 +55,7 @@ function echoSource(): TerminalSource {
     AutoCompleteComponent, MenuComponent, MenuButtonComponent, PopoverComponent, TooltipDirective, InputDirective,
     FormFieldComponent, LabelHelpComponent, DialogComponent, PasswordInputComponent, NameFieldComponent,
     TabSwitchComponent, TableComponent, SettingsSectionComponent, SubmitDirective, TerminalComponent,
+    BorderedRowListComponent, EntryRowComponent, RowListColumnHeadingsComponent, StatusBadgeComponent,
   ],
   templateUrl: './components.component.html',
   changeDetection: ChangeDetectionStrategy.Eager,
@@ -73,6 +77,12 @@ export class ComponentsComponent {
     { label: 'Hours', value: 'hours' },
     { label: 'Days', value: 'days' },
     { label: 'Weeks', value: 'weeks' },
+  ];
+  license = signal<string | null>(null);
+  licenses = [
+    { label: 'All 10', value: null },
+    { label: 'MIT 7', value: 'MIT', color: 'var(--gr-status-info)' },
+    { label: 'No license 3', value: 'No license', color: 'var(--gr-border)' },
   ];
   dialogOpen = signal(false);
   echo = echoSource();
