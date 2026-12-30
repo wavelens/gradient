@@ -307,9 +307,9 @@ pub enum ServerMessage {
     },
 
     #[proto(80)]
-    EvalResultAcknowledged {
+    JobUpdateAcknowledged {
         job_id: String,
-        result_number: u64,
+        update_number: u64,
     },
 }
 
@@ -333,7 +333,7 @@ impl ServerMessage {
             | ServerMessage::OpenGuestChannel { job_id, .. }
             | ServerMessage::ExecKeepVmRunning { job_id, .. }
             | ServerMessage::StopJobAtPhaseEnd { job_id }
-            | ServerMessage::EvalResultAcknowledged { job_id, .. }
+            | ServerMessage::JobUpdateAcknowledged { job_id, .. }
             | ServerMessage::SetJobLogPaused { job_id, .. } => Some(job_id),
             _ => None,
         }
@@ -379,7 +379,7 @@ impl ServerMessage {
             ServerMessage::ExecKeepVmRunning { .. } => "ExecKeepVmRunning",
             ServerMessage::StopJobAtPhaseEnd { .. } => "StopJobAtPhaseEnd",
             ServerMessage::SetJobLogPaused { .. } => "SetJobLogPaused",
-            ServerMessage::EvalResultAcknowledged { .. } => "EvalResultAcknowledged",
+            ServerMessage::JobUpdateAcknowledged { .. } => "JobUpdateAcknowledged",
             ServerMessage::GuestChannelTotalOutputBytesRead { .. } => {
                 "GuestChannelTotalOutputBytesRead"
             }

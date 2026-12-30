@@ -856,7 +856,8 @@ impl SchedulerCase {
         }
         self.scheduler
             .handle_eval_status_update(worker, key, status)
-            .await;
+            .await
+            .unwrap();
     }
 
     pub async fn advance_evaluation(&self, worker: &str, key: &str, to: EvaluationStatus) {
@@ -878,7 +879,8 @@ impl SchedulerCase {
         }
         self.scheduler
             .persist_fetch_result(worker, key, Some(path.to_owned()), false, Vec::new())
-            .await;
+            .await
+            .unwrap();
     }
 
     pub async fn report_eval_result(
@@ -1001,7 +1003,8 @@ impl SchedulerCase {
         }
         self.scheduler
             .persist_input_update_result(worker, key, candidate_lock.to_owned(), bumped)
-            .await;
+            .await
+            .unwrap();
     }
 
     pub async fn report_input_update_expansion(&self, worker: &str, key: &str, matched: &[&str]) {
@@ -1014,7 +1017,8 @@ impl SchedulerCase {
                 key,
                 matched.iter().map(|m| (*m).to_owned()).collect(),
             )
-            .await;
+            .await
+            .unwrap();
     }
 
     pub async fn import_request(

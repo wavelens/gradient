@@ -50,6 +50,7 @@ const GUEST_CHANNEL_QUEUE_FULL: &str = "the job does not read the channel input 
 const BUILD_JOB_TRANSFER_TIMEOUT_EXTRA: Duration = Duration::from_secs(60 * 60);
 const WORKER_UNRECLAIMABLE_RAM_SAMPLE_INTERVAL: Duration = Duration::from_secs(2);
 const MAX_FREE_DISK_SPACE_READ_WAIT: Duration = Duration::from_secs(2);
+const NO_JOB_SESSION: u64 = 0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct LoopEnd {
@@ -60,9 +61,9 @@ pub(super) struct LoopEnd {
 pub(super) async fn run_message_loop(
     state: &mut MessageLoopState,
     mut reader: ProtoReader,
-    job_session: u64,
     stop: CancellationToken,
 ) -> Result<LoopEnd> {
+    let job_session = state.start_session(&mut reader).await?;
     let jobs = Arc::clone(&state.jobs);
     let mut done_rx = jobs.done_rx.lock().await;
 
@@ -157,17 +158,7 @@ pub(super) async fn run_message_loop(
                     info!("server closed connection");
                     break;
                 };
-                let started = std::time::Instant::now();
-                let kind = inbound.variant_name();
-                let result = match state.jobs.nar_recv.absorb(inbound).await {
-                    None => Ok(()),
-                    Some(msg) => state.route(msg).await,
-                };
-                let elapsed_ms = started.elapsed().as_millis();
-                if elapsed_ms > 1_000 {
-                    warn!(kind, elapsed_ms, "slow message dispatch - loop was blocked");
-                }
-                result?;
+                state.handle_server_message(inbound).await?;
             }
         }
         state.report_busy();
@@ -421,6 +412,42 @@ impl MessageLoopState {
             JobKind::Flake | JobKind::Exec => 0,
         };
         self.jobs.registry.lock().active(kind.clone()) + self.holds.held(&kind) + fetches
+    }
+
+    async fn start_session(&mut self, reader: &mut ProtoReader) -> Result<u64> {
+        let jobs = Arc::clone(&self.jobs);
+        let mut session_start = std::pin::pin!(jobs.start_session(self.writer.clone()));
+        loop {
+            tokio::select! {
+                session = &mut session_start => {
+                    return Ok(session.unwrap_or_else(|e| {
+                        warn!(error = %e, "the new session closed before the queued job reports went out");
+                        NO_JOB_SESSION
+                    }));
+                }
+                inbound = reader.recv() => {
+                    let Some(inbound) = inbound else {
+                        warn!("the new session closed before the queued job reports went out");
+                        return Ok(NO_JOB_SESSION);
+                    };
+                    self.handle_server_message(inbound).await?;
+                }
+            }
+        }
+    }
+
+    async fn handle_server_message(&mut self, inbound: ServerMessage) -> Result<()> {
+        let started = std::time::Instant::now();
+        let kind = inbound.variant_name();
+        let result = match self.jobs.nar_recv.absorb(inbound).await {
+            None => Ok(()),
+            Some(msg) => self.route(msg).await,
+        };
+        let elapsed_ms = started.elapsed().as_millis();
+        if elapsed_ms > 1_000 {
+            warn!(kind, elapsed_ms, "slow message dispatch - loop was blocked");
+        }
+        result
     }
 
     async fn route(&mut self, msg: ServerMessage) -> Result<()> {
@@ -679,12 +706,16 @@ impl MessageLoopState {
             } => {
                 self.jobs.set_job_log_paused(&job_id, hold_logs_back);
             }
-            ServerMessage::EvalResultAcknowledged {
+            ServerMessage::JobUpdateAcknowledged {
                 job_id,
-                result_number,
+                update_number,
             } => {
-                if !self.jobs.writer.acknowledge_result(result_number) {
-                    debug!(%job_id, result_number, "the acknowledged eval result is not kept any more");
+                if !self
+                    .jobs
+                    .writer
+                    .remove_acknowledged_job_update(update_number)
+                {
+                    debug!(%job_id, update_number, "the acknowledged job update is not kept any more");
                 }
             }
             ServerMessage::StopJobAtPhaseEnd { job_id } => {
@@ -1519,6 +1550,7 @@ mod tests {
     use crate::worker::JobSlotCounts;
     use gradient_test_support::prelude::{MockProtoServer, MockServerConn};
     use gradient_wire::PROTO_VERSIONS;
+    use gradient_wire::types::JobUpdateKind;
 
     #[test]
     fn stopping_worker_reports_aborted_and_transient_failures_as_canceled_keeps_permanent_failures_and_does_not_remap_when_not_stopping()
@@ -2026,6 +2058,91 @@ mod tests {
             Vec::<String>::new()
         );
         assert!(!state.jobs.registry.lock().runs("build:b1"));
+    }
+
+    #[tokio::test]
+    async fn ack_and_abort_during_resend() {
+        const UPDATES: u64 = 64;
+        let (mut state, _first_server, _slot_counts, _gcroots) =
+            start_fake_protocol_server_connect_worker_and_make_message_loop_state(
+                &[],
+                *PROTO_VERSIONS.end(),
+            )
+            .await;
+        let server = MockProtoServer::bind().await;
+        let (mut server, connection) = tokio::join!(
+            server.accept_worker_websocket_with_max_protocol_version(*PROTO_VERSIONS.end()),
+            gradient_worker_client::connection::ProtoConnection::open(server.url())
+        );
+        let (writer, mut reader, _flush) = connection.unwrap().split();
+        state.writer = writer;
+        for _ in 0..UPDATES {
+            let update = JobUpdateKind::FetchResult {
+                flake_source: Some("x".repeat(1024 * 1024)),
+                flake_generated: false,
+                nix_channel_pins: Vec::new(),
+            };
+            state
+                .jobs
+                .writer
+                .send_job_update_until_acknowledged("eval:2", "dispatch-2".to_owned(), update)
+                .await
+                .unwrap();
+        }
+        let running = state.jobs.register(
+            "eval:1".to_owned(),
+            JobKind::Flake,
+            "dispatch-1".to_owned(),
+            None,
+            false,
+        );
+
+        let mut session_start = Box::pin(state.start_session(&mut reader));
+        for message in [
+            ServerMessage::JobUpdateAcknowledged {
+                job_id: "eval:2".to_owned(),
+                update_number: UPDATES,
+            },
+            ServerMessage::AbortJob {
+                job_id: "eval:1".to_owned(),
+                reason: "canceled".to_owned(),
+            },
+        ] {
+            server.send(message).await.unwrap();
+        }
+        let aborted = async {
+            while !running.abort.is_aborted() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::select! {
+            _ = &mut session_start => panic!("the server reads nothing yet"),
+            aborted = tokio::time::timeout(Duration::from_secs(20), aborted) => {
+                aborted.expect("the worker handles the abort during the resend");
+            }
+        }
+
+        let resent = async {
+            let mut numbers = Vec::new();
+            while numbers.len() < usize::try_from(UPDATES).unwrap() - 1 {
+                if let ClientMessage::JobUpdate { update_number, .. } = server.recv().await.unwrap()
+                {
+                    numbers.push(update_number);
+                }
+            }
+            numbers
+        };
+        let (session, numbers) = tokio::join!(&mut session_start, resent);
+        drop(session_start);
+        assert_ne!(session.unwrap(), NO_JOB_SESSION);
+        assert_eq!(numbers, (1..UPDATES).collect::<Vec<_>>());
+        let later = read_messages_until_end_marker(&state, &mut server).await;
+        assert!(
+            !later
+                .iter()
+                .any(|message| matches!(message, ClientMessage::JobUpdate { .. })),
+            "the acknowledged update is not resent"
+        );
     }
 
     #[tokio::test]

@@ -200,6 +200,7 @@ async fn run_evaluation_job(peer: &ProtoPeer, assignment: &Assignment) -> anyhow
             job_id: assignment.job_id.clone(),
             assignment_id: assignment.assignment_id.clone(),
             update,
+            update_number: 0,
         })
         .await?;
     }
@@ -227,8 +228,8 @@ async fn send_result_batches(
                 derivations,
                 warnings: Vec::new(),
                 errors: Vec::new(),
-                result_number: 0,
             },
+            update_number: 0,
         })
         .await?;
     }

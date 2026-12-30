@@ -420,8 +420,6 @@ pub enum JobUpdateKind {
         derivations: Vec<DiscoveredDerivation>,
         warnings: Vec<String>,
         errors: Vec<String>,
-        #[proto(80, default)]
-        result_number: u64,
     },
     Building {
         build_id: String,
@@ -459,6 +457,21 @@ pub enum JobUpdateKind {
 }
 
 impl JobUpdateKind {
+    /// Statistics stay out because a resend can make the server count twice.
+    pub fn needs_acknowledgement(&self) -> bool {
+        matches!(
+            self,
+            Self::Fetching
+                | Self::FetchResult { .. }
+                | Self::EvaluatingFlake
+                | Self::EvaluatingDerivations
+                | Self::EvalResult { .. }
+                | Self::InputUpdateResult { .. }
+                | Self::InputUpdateExpansion { .. }
+                | Self::InputSources { .. }
+        )
+    }
+
     pub fn variant_name(&self) -> &'static str {
         match self {
             Self::Fetching => "Fetching",

@@ -594,6 +594,7 @@ async fn run_build_job(
         job_id: assignment.job_id.clone(),
         assignment_id: assignment.assignment_id.clone(),
         update,
+        update_number: 0,
     };
     peer.send(update(JobUpdateKind::Building {
         build_id: build.build_id.clone(),

@@ -81,6 +81,8 @@ pub enum ClientMessage {
         job_id: String,
         assignment_id: String,
         update: JobUpdateKind,
+        #[proto(80, default)]
+        update_number: u64,
     },
 
     #[proto(removed(78..80, Option<u32>))]

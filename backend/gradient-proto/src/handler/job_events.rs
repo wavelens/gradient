@@ -7,7 +7,7 @@
 //! Reports are applied off the session's read loop. Waiting inline on a loaded graph writer was
 //! stalling reads, and the worker's other jobs timed out on unread `CacheQuery` replies.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -38,6 +38,7 @@ pub(super) const JOB_EVENT_QUEUE: usize = 64;
 const FINAL_JOB_REPORT_QUEUE: usize = 1024;
 const MAX_CONCURRENT_REPORT_CHECKS: usize = 4;
 const SLOW_JOB_EVENT: Duration = Duration::from_secs(5);
+const JOB_UPDATE_RETRY_DELAY: Duration = Duration::from_secs(2);
 const REPORT_LANE_WAIT_MS: &str = "proto.report_lane_wait_ms";
 const EVAL_RESULT_KIND: &str = "eval_result";
 const EVALUATION_PANIC_MESSAGE: &str = "The server stopped with an internal error while it checked or saved this result. The server log has the cause. Run the evaluation again.";
@@ -214,7 +215,11 @@ impl JobEvent {
 }
 
 pub(super) trait ApplyJobEvent: Send + Sync + 'static {
-    fn apply(&self, event: JobEvent) -> impl Future<Output = anyhow::Result<()>> + Send;
+    fn apply(
+        &self,
+        event: JobEvent,
+        kept_until_acknowledged: bool,
+    ) -> impl Future<Output = anyhow::Result<()>> + Send;
 
     fn apply_queued_independent(
         &self,
@@ -225,9 +230,15 @@ pub(super) trait ApplyJobEvent: Send + Sync + 'static {
     }
 }
 
+struct AppliedReport {
+    elapsed: Duration,
+    needs_resend: bool,
+}
+
 struct QueuedJobReport {
     accepted_at: Instant,
     job_event: JobEvent,
+    kept_until_acknowledged: bool,
     applied_senders: Vec<oneshot::Sender<()>>,
     unapplied_report_guards: Vec<UnappliedReportGuard>,
     capacity_permits: Vec<OwnedSemaphorePermit>,
@@ -313,7 +324,8 @@ impl JobEvents {
     }
 
     pub(super) async fn push(&self, event: JobEvent) {
-        self.send(event, &self.report_limit, 1, None, None).await;
+        self.send(event, &self.report_limit, 1, false, None, None)
+            .await;
     }
 
     pub(super) async fn push_budgeted_report(
@@ -323,8 +335,15 @@ impl JobEvents {
     ) -> oneshot::Receiver<()> {
         let (applied, done) = oneshot::channel();
         let bytes = u32::try_from(size.min(MAX_UNSAVED_EVAL_RESULT_BYTES)).unwrap_or(u32::MAX);
-        self.send(event, &self.result_bytes_limit, bytes, Some(applied), None)
-            .await;
+        self.send(
+            event,
+            &self.result_bytes_limit,
+            bytes,
+            true,
+            Some(applied),
+            None,
+        )
+        .await;
         done
     }
 
@@ -333,8 +352,15 @@ impl JobEvents {
         event: JobEvent,
         logs_flushed: oneshot::Receiver<()>,
     ) {
-        self.send(event, &self.final_report_limit, 1, None, Some(logs_flushed))
-            .await;
+        self.send(
+            event,
+            &self.final_report_limit,
+            1,
+            false,
+            None,
+            Some(logs_flushed),
+        )
+        .await;
     }
 
     pub(super) async fn queue_finished_shard_report_as_unapplied(
@@ -377,7 +403,7 @@ impl JobEvents {
 
     pub(super) async fn push_awaited(&self, event: JobEvent) -> oneshot::Receiver<()> {
         let (applied, done) = oneshot::channel();
-        self.send(event, &self.report_limit, 1, Some(applied), None)
+        self.send(event, &self.report_limit, 1, false, Some(applied), None)
             .await;
         done
     }
@@ -387,6 +413,7 @@ impl JobEvents {
         event: JobEvent,
         capacity: &Arc<Semaphore>,
         permits: u32,
+        kept_until_acknowledged: bool,
         applied: Option<oneshot::Sender<()>>,
         logs_flushed: Option<oneshot::Receiver<()>>,
     ) {
@@ -413,6 +440,7 @@ impl JobEvents {
         let report = QueuedJobReport {
             accepted_at: Instant::now(),
             job_event: event,
+            kept_until_acknowledged,
             applied_senders: applied.into_iter().collect(),
             unapplied_report_guards: vec![guard],
             capacity_permits: vec![permit],
@@ -449,11 +477,16 @@ async fn drain(
 ) {
     let mut queues: HashMap<String, VecDeque<QueuedJobReport>> = HashMap::new();
     let mut applying: HashMap<tokio::task::Id, String> = HashMap::new();
-    let mut tasks: JoinSet<Duration> = JoinSet::new();
+    let mut tasks: JoinSet<AppliedReport> = JoinSet::new();
     let mut inbound_open = true;
     let report_check_limit = Arc::new(Semaphore::new(MAX_CONCURRENT_REPORT_CHECKS));
+    let mut unsaved_job_ids: HashSet<String> = HashSet::new();
     let queue_worker_report = |queues: &mut HashMap<String, VecDeque<QueuedJobReport>>,
+                               unsaved_job_ids: &HashSet<String>,
                                mut report: QueuedJobReport| {
+        if unsaved_job_ids.contains(report.job_event.job_id()) {
+            return;
+        }
         report.job_event = handler.apply_queued_independent(report.job_event, &report_check_limit);
         push_report(queues, report);
     };
@@ -466,21 +499,21 @@ async fn drain(
             biased;
             finished = tasks.join_next_with_id(), if !tasks.is_empty() => {
                 if let Some(finished) = finished {
-                    finish_apply_task(finished, &peer_id, &queues, &mut applying, rx.len());
+                    finish_apply_task(finished, &peer_id, &mut queues, &mut applying, &mut unsaved_job_ids, rx.len());
                 }
                 while let Some(finished) = tasks.try_join_next_with_id() {
-                    finish_apply_task(finished, &peer_id, &queues, &mut applying, rx.len());
+                    finish_apply_task(finished, &peer_id, &mut queues, &mut applying, &mut unsaved_job_ids, rx.len());
                 }
                 if inbound_open {
-                    drain_inbound_reports(&mut rx, &mut queues, &mut inbound_open, &queue_worker_report);
+                    drain_inbound_reports(&mut rx, &mut queues, &unsaved_job_ids, &mut inbound_open, &queue_worker_report);
                 }
                 start_queued_report_applies(&mut queues, &mut applying, &mut tasks, &handler, &peer_id);
             }
             incoming = rx.recv(), if inbound_open => {
                 match incoming {
                     Some(report) => {
-                        queue_worker_report(&mut queues, report);
-                        drain_inbound_reports(&mut rx, &mut queues, &mut inbound_open, &queue_worker_report);
+                        queue_worker_report(&mut queues, &unsaved_job_ids, report);
+                        drain_inbound_reports(&mut rx, &mut queues, &unsaved_job_ids, &mut inbound_open, &queue_worker_report);
                         start_queued_report_applies(&mut queues, &mut applying, &mut tasks, &handler, &peer_id);
                     }
                     None => {
@@ -510,6 +543,7 @@ fn push_report(queues: &mut HashMap<String, VecDeque<QueuedJobReport>>, incoming
             Some(job_event) => Some(QueuedJobReport {
                 accepted_at: incoming.accepted_at,
                 job_event,
+                kept_until_acknowledged: incoming.kept_until_acknowledged,
                 applied_senders: incoming.applied_senders,
                 unapplied_report_guards: incoming.unapplied_report_guards,
                 capacity_permits: incoming.capacity_permits,
@@ -527,12 +561,17 @@ fn push_report(queues: &mut HashMap<String, VecDeque<QueuedJobReport>>, incoming
 fn drain_inbound_reports(
     rx: &mut mpsc::Receiver<QueuedJobReport>,
     queues: &mut HashMap<String, VecDeque<QueuedJobReport>>,
+    unsaved_job_ids: &HashSet<String>,
     inbound_open: &mut bool,
-    queue_worker_report: &impl Fn(&mut HashMap<String, VecDeque<QueuedJobReport>>, QueuedJobReport),
+    queue_worker_report: &impl Fn(
+        &mut HashMap<String, VecDeque<QueuedJobReport>>,
+        &HashSet<String>,
+        QueuedJobReport,
+    ),
 ) {
     loop {
         match rx.try_recv() {
-            Ok(report) => queue_worker_report(queues, report),
+            Ok(report) => queue_worker_report(queues, unsaved_job_ids, report),
             Err(mpsc::error::TryRecvError::Empty) => break,
             Err(mpsc::error::TryRecvError::Disconnected) => {
                 *inbound_open = false;
@@ -545,7 +584,7 @@ fn drain_inbound_reports(
 fn start_queued_report_applies(
     queues: &mut HashMap<String, VecDeque<QueuedJobReport>>,
     applying: &mut HashMap<tokio::task::Id, String>,
-    tasks: &mut JoinSet<Duration>,
+    tasks: &mut JoinSet<AppliedReport>,
     handler: &(impl ApplyJobEvent + Clone),
     peer_id: &str,
 ) {
@@ -569,7 +608,7 @@ fn start_queued_report_applies(
 }
 
 fn spawn_report_apply(
-    tasks: &mut JoinSet<Duration>,
+    tasks: &mut JoinSet<AppliedReport>,
     handler: impl ApplyJobEvent,
     peer_id: String,
     job_id: String,
@@ -594,9 +633,13 @@ fn spawn_report_apply(
                     None => None,
                 };
                 let started = Instant::now();
-                let applied =
-                    apply_job_event_with_reject_on_panic(&handler, &peer_id, report.job_event)
-                        .await;
+                let applied = apply_job_event_with_reject_on_panic(
+                    &handler,
+                    &peer_id,
+                    report.job_event,
+                    report.kept_until_acknowledged,
+                )
+                .await;
                 drop(report.unapplied_report_guards);
                 if applied.is_ok() {
                     for applied in report.applied_senders {
@@ -604,7 +647,10 @@ fn spawn_report_apply(
                     }
                 }
                 drop(report.capacity_permits);
-                started.elapsed()
+                AppliedReport {
+                    elapsed: started.elapsed(),
+                    needs_resend: applied.is_err() && report.kept_until_acknowledged,
+                }
             }
             .instrument(span),
         )
@@ -615,28 +661,31 @@ async fn apply_job_event_with_reject_on_panic(
     handler: &impl ApplyJobEvent,
     peer_id: &str,
     event: JobEvent,
+    kept_until_acknowledged: bool,
 ) -> anyhow::Result<()> {
-    let (job_id, is_result) = (event.job_id().to_owned(), event.is_eval_result());
-    let panic = match AssertUnwindSafe(handler.apply(event)).catch_unwind().await {
+    let job_id = event.job_id().to_owned();
+    let fails_evaluation = kept_until_acknowledged || event.is_eval_result();
+    let apply = handler.apply(event, kept_until_acknowledged);
+    let panic = match AssertUnwindSafe(apply).catch_unwind().await {
         Ok(applied) => return applied,
         Err(panic) => panic,
     };
-    if !is_result {
+    if !fails_evaluation {
         std::panic::resume_unwind(panic);
     }
 
     error!(%peer_id, %job_id, "A panic occurred while checking or saving an evaluation result. The evaluation fails.");
     let reason = EVALUATION_PANIC_MESSAGE.to_owned();
-    handler
-        .apply(JobEvent::ResultRejected { job_id, reason })
-        .await
+    let rejected = JobEvent::ResultRejected { job_id, reason };
+    handler.apply(rejected, kept_until_acknowledged).await
 }
 
 fn finish_apply_task(
-    finished: Result<(tokio::task::Id, Duration), JoinError>,
+    finished: Result<(tokio::task::Id, AppliedReport), JoinError>,
     peer_id: &str,
-    queues: &HashMap<String, VecDeque<QueuedJobReport>>,
+    queues: &mut HashMap<String, VecDeque<QueuedJobReport>>,
     applying: &mut HashMap<tokio::task::Id, String>,
+    unsaved_job_ids: &mut HashSet<String>,
     inbound_queued: usize,
 ) {
     let task = match &finished {
@@ -645,15 +694,20 @@ fn finish_apply_task(
     };
     let job_id = applying.remove(&task).unwrap_or_default();
     match finished {
-        Ok((_, took)) => {
-            if took > SLOW_JOB_EVENT {
+        Ok((_, applied)) => {
+            if applied.elapsed > SLOW_JOB_EVENT {
                 warn!(
                     %peer_id,
                     %job_id,
-                    took_ms = u64::try_from(took.as_millis()).unwrap_or(u64::MAX),
+                    took_ms = u64::try_from(applied.elapsed.as_millis()).unwrap_or(u64::MAX),
                     queued = count_queued_reports(queues) + inbound_queued,
                     "job event applied slowly; the graph is behind",
                 );
+            }
+            if applied.needs_resend {
+                warn!(%peer_id, %job_id, "The server did not save an update of this job and dropped the later reports of the job in this session. The worker can send all of them again after the reconnect.");
+                queues.remove(&job_id);
+                unsaved_job_ids.insert(job_id);
             }
         }
         Err(error) => {
@@ -674,7 +728,7 @@ pub(super) struct SchedulerJobEvents {
 }
 
 impl ApplyJobEvent for SchedulerJobEvents {
-    async fn apply(&self, event: JobEvent) -> anyhow::Result<()> {
+    async fn apply(&self, event: JobEvent, kept_until_acknowledged: bool) -> anyhow::Result<()> {
         match event {
             JobEvent::Update {
                 job_id,
@@ -690,16 +744,20 @@ impl ApplyJobEvent for SchedulerJobEvents {
                     .scheduler
                     .handle_eval_result(&self.peer_id, &job_id, derivations, warnings, errors)
                     .await;
-                return self.saved_or_evaluation_failed(&job_id, saved);
+                return self.saved_or_evaluation_failed(&job_id, saved, kept_until_acknowledged);
             }
-            JobEvent::Update { job_id, update } => self.update(job_id, update).await,
+            JobEvent::Update { job_id, update } => {
+                return self
+                    .save_update_or_mark_failed(&job_id, update, kept_until_acknowledged)
+                    .await;
+            }
             JobEvent::ResultWithDerivationCheck {
                 job_id,
                 report_tasks,
                 ..
             } => {
                 let saved = self.merge_and_save_reports(&job_id, report_tasks).await;
-                return self.saved_or_evaluation_failed(&job_id, saved);
+                return self.saved_or_evaluation_failed(&job_id, saved, kept_until_acknowledged);
             }
             JobEvent::ResultRejected { job_id, reason } => {
                 let marked = self
@@ -712,7 +770,7 @@ impl ApplyJobEvent for SchedulerJobEvents {
                         ),
                     )
                     .await;
-                return self.saved_or_evaluation_failed(&job_id, marked);
+                return self.saved_or_evaluation_failed(&job_id, marked, kept_until_acknowledged);
             }
             JobEvent::Completed {
                 job_id,
@@ -883,6 +941,7 @@ impl SchedulerJobEvents {
         &self,
         job_id: &str,
         saved: anyhow::Result<()>,
+        kept_until_acknowledged: bool,
     ) -> anyhow::Result<()> {
         let Err(error) = saved else {
             return Ok(());
@@ -893,19 +952,54 @@ impl SchedulerJobEvents {
             return Ok(());
         }
         error!(%peer_id, %job_id, error = %format!("{error:#}"), "The server didn't save the evaluation result and didn't mark the evaluation as failed. The worker has to resend the result.");
-        self.scheduler.record_dropped_result(peer_id, job_id);
+        if !kept_until_acknowledged {
+            self.scheduler.record_dropped_result(peer_id, job_id);
+        }
         Err(error)
     }
 
-    async fn update(&self, job_id: String, update: JobUpdateKind) {
+    async fn save_update_or_mark_failed(
+        &self,
+        job_id: &str,
+        update: JobUpdateKind,
+        kept_until_acknowledged: bool,
+    ) -> anyhow::Result<()> {
+        let (peer_id, kind) = (&self.peer_id, update.variant_name());
+        let second_try = kept_until_acknowledged.then(|| update.clone());
+        let Err(error) = self.update(job_id, update).await else {
+            return Ok(());
+        };
+        let Some(update) = second_try else {
+            error!(%peer_id, %job_id, kind, error = %format!("{error:#}"), "The server did not save the job update.");
+            return Ok(());
+        };
+
+        warn!(%peer_id, %job_id, kind, error = %format!("{error:#}"), "The server did not save the job update. The server tries once more after a short wait.");
+        tokio::time::sleep(JOB_UPDATE_RETRY_DELAY).await;
+        let Err(error) = self.update(job_id, update).await else {
+            return Ok(());
+        };
+
+        error!(%peer_id, %job_id, kind, error = %format!("{error:#}"), "The server did not save the job update on the second try either. The evaluation fails.");
+        let reason = format!(
+            "{kind}: The server did not save this update from the worker on two tries. The server log has the cause. Run the evaluation again."
+        );
+        let marked = self
+            .scheduler
+            .mark_evaluation_failed_for_refused_message(peer_id, job_id, &reason)
+            .await;
+        self.saved_or_evaluation_failed(job_id, marked, kept_until_acknowledged)
+    }
+
+    async fn update(&self, job_id: &str, update: JobUpdateKind) -> anyhow::Result<()> {
         use gradient_entity::evaluation::EvaluationStatus;
 
         let (scheduler, peer_id) = (&self.scheduler, self.peer_id.as_str());
         match update {
             JobUpdateKind::Fetching => {
                 scheduler
-                    .handle_eval_status_update(peer_id, &job_id, EvaluationStatus::Fetching)
-                    .await;
+                    .handle_eval_status_update(peer_id, job_id, EvaluationStatus::Fetching)
+                    .await?;
             }
             JobUpdateKind::FetchResult {
                 flake_source,
@@ -916,26 +1010,26 @@ impl SchedulerJobEvents {
                 scheduler
                     .persist_fetch_result(
                         peer_id,
-                        &job_id,
+                        job_id,
                         flake_source,
                         flake_generated,
                         nix_channel_pins,
                     )
-                    .await;
+                    .await?;
             }
             JobUpdateKind::EvaluatingFlake => {
                 scheduler
-                    .handle_eval_status_update(peer_id, &job_id, EvaluationStatus::EvaluatingFlake)
-                    .await;
+                    .handle_eval_status_update(peer_id, job_id, EvaluationStatus::EvaluatingFlake)
+                    .await?;
             }
             JobUpdateKind::EvaluatingDerivations => {
                 scheduler
                     .handle_eval_status_update(
                         peer_id,
-                        &job_id,
+                        job_id,
                         EvaluationStatus::EvaluatingDerivation,
                     )
-                    .await;
+                    .await?;
             }
             JobUpdateKind::EvalResult { .. } => {}
             JobUpdateKind::Building { build_id } => {
@@ -950,7 +1044,7 @@ impl SchedulerJobEvents {
                 substituted,
             } => {
                 if let Err(e) = scheduler
-                    .handle_build_output(peer_id, &job_id, outputs, metrics, substituted)
+                    .handle_build_output(peer_id, job_id, outputs, metrics, substituted)
                     .await
                 {
                     error!(%peer_id, %job_id, error = %e, "handle_build_output failed");
@@ -959,10 +1053,10 @@ impl SchedulerJobEvents {
             JobUpdateKind::Compressing => {}
             JobUpdateKind::StepResult(result) => {
                 let Some((evaluation, derivation)) =
-                    gradient_db::scheduling::assignment_record::sbom_outputs_job_of_key(&job_id)
+                    gradient_db::scheduling::assignment_record::sbom_outputs_job_of_key(job_id)
                 else {
                     warn!(%peer_id, %job_id, "A worker reported the result of a step for a job that doesn't belong to an SBOM evaluation. The server can ignore that result.");
-                    return;
+                    return Ok(());
                 };
                 if let Err(e) = gradient_db::evaluations::compute_pipeline::store_compute_result(
                     &scheduler.db.worker_db,
@@ -977,34 +1071,29 @@ impl SchedulerJobEvents {
                 }
             }
             JobUpdateKind::ProgramStarted => {
-                scheduler.handle_exec_started(peer_id, &job_id).await;
+                scheduler.handle_exec_started(peer_id, job_id).await;
             }
             JobUpdateKind::ProgramExited { code } => {
                 scheduler
-                    .handle_exec_program_exited(peer_id, &job_id, code)
+                    .handle_exec_program_exited(peer_id, job_id, code)
                     .await;
             }
             JobUpdateKind::AbortRequested => {
-                scheduler
-                    .handle_exec_abort_requested(peer_id, &job_id)
-                    .await;
+                scheduler.handle_exec_abort_requested(peer_id, job_id).await;
             }
             JobUpdateKind::Stage(stage) => {
                 let held_drv_probe_words = match stage {
                     BuildStage::Prefetch => Vec::new(),
                     BuildStage::Build | BuildStage::Upload => {
-                        self.active.take_drv_probe_words(&job_id)
+                        self.active.take_drv_probe_words(job_id)
                     }
                 };
                 scheduler
-                    .enter_build_stage(peer_id, &job_id, stage, held_drv_probe_words)
+                    .enter_build_stage(peer_id, job_id, stage, held_drv_probe_words)
                     .await;
             }
             JobUpdateKind::EvalStats(report) => {
-                if let Err(e) = scheduler
-                    .record_eval_metrics(peer_id, &job_id, report)
-                    .await
-                {
+                if let Err(e) = scheduler.record_eval_metrics(peer_id, job_id, report).await {
                     error!(%peer_id, %job_id, error = %e, "record_eval_metrics failed");
                 }
             }
@@ -1013,20 +1102,21 @@ impl SchedulerJobEvents {
                 bumped,
             } => {
                 scheduler
-                    .persist_input_update_result(peer_id, &job_id, candidate_lock, bumped)
-                    .await;
+                    .persist_input_update_result(peer_id, job_id, candidate_lock, bumped)
+                    .await?;
             }
             JobUpdateKind::InputUpdateExpansion { matched } => {
                 scheduler
-                    .persist_input_update_expansion(peer_id, &job_id, matched)
-                    .await;
+                    .persist_input_update_expansion(peer_id, job_id, matched)
+                    .await?;
             }
             JobUpdateKind::InputSources { sources } => {
                 scheduler
-                    .persist_flake_input_sources(peer_id, &job_id, sources)
-                    .await;
+                    .persist_flake_input_sources(peer_id, job_id, sources)
+                    .await?;
             }
         }
+        Ok(())
     }
 
     async fn completed(
@@ -1095,7 +1185,11 @@ mod tests {
     }
 
     impl ApplyJobEvent for Recording {
-        async fn apply(&self, event: JobEvent) -> anyhow::Result<()> {
+        async fn apply(
+            &self,
+            event: JobEvent,
+            _kept_until_acknowledged: bool,
+        ) -> anyhow::Result<()> {
             if event.job_id() == "blocked" {
                 self.gate.notified().await;
             }
@@ -1163,7 +1257,11 @@ mod tests {
     }
 
     impl ApplyJobEvent for BlockingApplyRecorder {
-        async fn apply(&self, event: JobEvent) -> anyhow::Result<()> {
+        async fn apply(
+            &self,
+            event: JobEvent,
+            _kept_until_acknowledged: bool,
+        ) -> anyhow::Result<()> {
             let job_id = event.job_id().to_owned();
             let kind = event.kind();
             let matches_kind = self
@@ -1184,7 +1282,11 @@ mod tests {
     }
 
     impl ApplyJobEvent for SemaphoreWaitApplyJobEvent {
-        async fn apply(&self, _event: JobEvent) -> anyhow::Result<()> {
+        async fn apply(
+            &self,
+            _event: JobEvent,
+            _kept_until_acknowledged: bool,
+        ) -> anyhow::Result<()> {
             if let Ok(permit) = self.apply_semaphore.acquire().await {
                 permit.forget();
             }
@@ -1202,7 +1304,11 @@ mod tests {
     }
 
     impl ApplyJobEvent for FirstEvalResultPauseRecorder {
-        async fn apply(&self, event: JobEvent) -> anyhow::Result<()> {
+        async fn apply(
+            &self,
+            event: JobEvent,
+            _kept_until_acknowledged: bool,
+        ) -> anyhow::Result<()> {
             let job_id = event.job_id().to_owned();
             if job_id == self.blocking_job_id
                 && !self
@@ -1232,7 +1338,6 @@ mod tests {
                 derivations: vec![],
                 warnings: vec![],
                 errors: vec![],
-                result_number: 0,
             },
         };
         assert_eq!(eval_result.kind(), "eval_result");
@@ -1246,7 +1351,11 @@ mod tests {
     struct Labels(UnboundedSender<String>);
 
     impl ApplyJobEvent for Labels {
-        async fn apply(&self, event: JobEvent) -> anyhow::Result<()> {
+        async fn apply(
+            &self,
+            event: JobEvent,
+            _kept_until_acknowledged: bool,
+        ) -> anyhow::Result<()> {
             let label = match &event {
                 JobEvent::Update {
                     update: JobUpdateKind::EvalResult { derivations, .. },
@@ -1266,7 +1375,6 @@ mod tests {
                 derivations: vec![Default::default(); derivations],
                 warnings: vec![],
                 errors: vec![],
-                result_number: 0,
             },
         }
     }
@@ -1281,6 +1389,7 @@ mod tests {
             tx.send(QueuedJobReport {
                 accepted_at: Instant::now(),
                 job_event,
+                kept_until_acknowledged: false,
                 applied_senders: Vec::new(),
                 unapplied_report_guards: vec![guard],
                 capacity_permits: vec![permit],
@@ -1437,7 +1546,11 @@ mod tests {
     }
 
     impl ApplyJobEvent for ResultCheckRecorder {
-        async fn apply(&self, event: JobEvent) -> anyhow::Result<()> {
+        async fn apply(
+            &self,
+            event: JobEvent,
+            _kept_until_acknowledged: bool,
+        ) -> anyhow::Result<()> {
             if let JobEvent::ResultWithDerivationCheck {
                 merged_derivation_count,
                 report_tasks,
@@ -1533,7 +1646,6 @@ mod tests {
                     derivations,
                     warnings: vec![],
                     errors: vec![],
-                    result_number: 0,
                 },
             };
             let queued = handler.apply_queued_independent(event, &Arc::new(Semaphore::new(1)));
@@ -1551,7 +1663,11 @@ mod tests {
     }
 
     impl ApplyJobEvent for PanicOnBuilding {
-        async fn apply(&self, event: JobEvent) -> anyhow::Result<()> {
+        async fn apply(
+            &self,
+            event: JobEvent,
+            _kept_until_acknowledged: bool,
+        ) -> anyhow::Result<()> {
             let kind = event.kind();
             if kind == "building" {
                 self.apply_started.notify_one();
@@ -1560,6 +1676,50 @@ mod tests {
             let _ = self.applied.send(kind);
             Ok(())
         }
+    }
+
+    #[derive(Clone)]
+    struct FailingKeptUpdates(UnboundedSender<String>);
+
+    impl ApplyJobEvent for FailingKeptUpdates {
+        async fn apply(
+            &self,
+            event: JobEvent,
+            kept_until_acknowledged: bool,
+        ) -> anyhow::Result<()> {
+            let _ = self.0.send(event.job_id().to_owned());
+            anyhow::ensure!(!kept_until_acknowledged, "the save fails");
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_save_drops_later_reports_for_same_job_only() {
+        let (applied, mut applied_rx) = mpsc::unbounded_channel();
+        let mut events = JobEvents::spawn(&Shutdown::new(), "w1", FailingKeptUpdates(applied));
+
+        let unsaved = events.push_budgeted_report(update("failed"), 1).await;
+        let later = [
+            events.push_awaited(update("failed")).await,
+            events
+                .push_budgeted_report(eval_result("failed", 1), 1)
+                .await,
+        ];
+        let other = events.push_awaited(update("other")).await;
+
+        assert!(unsaved.await.is_err());
+        for report in later {
+            assert!(report.await.is_err());
+        }
+        other.await.expect("the report of the other job is applied");
+        assert!(events.push_awaited(update("failed")).await.await.is_err());
+        events.finish().await;
+        let mut applied = Vec::new();
+        while let Ok(job_id) = applied_rx.try_recv() {
+            applied.push(job_id);
+        }
+        applied.sort();
+        assert_eq!(applied, ["failed", "other"]);
     }
 
     #[tokio::test]
@@ -1658,7 +1818,11 @@ mod tests {
     }
 
     impl ApplyJobEvent for GatedRecordingApplyJobEvent {
-        async fn apply(&self, event: JobEvent) -> anyhow::Result<()> {
+        async fn apply(
+            &self,
+            event: JobEvent,
+            _kept_until_acknowledged: bool,
+        ) -> anyhow::Result<()> {
             if event.kind() == "eval_result" {
                 self.gate.notified().await;
             }
@@ -1759,7 +1923,11 @@ mod tests {
     }
 
     impl ApplyJobEvent for SaverOfPanickingReports {
-        async fn apply(&self, event: JobEvent) -> anyhow::Result<()> {
+        async fn apply(
+            &self,
+            event: JobEvent,
+            _kept_until_acknowledged: bool,
+        ) -> anyhow::Result<()> {
             let _ = self.applied.send(event.kind());
             let result_job = match event {
                 JobEvent::ResultWithDerivationCheck { job_id, .. } => job_id,
@@ -1908,7 +2076,11 @@ mod tests {
     }
 
     impl ApplyJobEvent for FlushGatedRecording {
-        async fn apply(&self, event: JobEvent) -> anyhow::Result<()> {
+        async fn apply(
+            &self,
+            event: JobEvent,
+            _kept_until_acknowledged: bool,
+        ) -> anyhow::Result<()> {
             let label = format!("{} {}", event.kind(), event.job_id());
             tokio::task::yield_now().await;
             self.applied_event_labels.lock().push(label);

@@ -27,8 +27,8 @@ use gradient_scheduler::jobs::{Assignment, PendingJob, Reattached};
 use gradient_scheduler::reclaim::JobWaitingForNodes;
 use gradient_scheduler::{ReportedTimeline, Scheduler};
 use gradient_wire::messages::{
-    CACHE_QUERY_BUDGET, ClientMessage, ClusterMembership, EVAL_RESULT_ACKNOWLEDGED_SINCE,
-    JobUpdateKind, RunningAssignment, ServerMessage,
+    CACHE_QUERY_BUDGET, ClientMessage, ClusterMembership, JobUpdateKind, RunningAssignment,
+    ServerMessage,
 };
 use gradient_wire::types::{
     BuildProgressPhase as WireBuildProgressPhase, EvalProgress as WireEvalProgress,
@@ -576,14 +576,18 @@ impl<'a> InboundContext<'a> {
         uploads: &mut UploadSession,
     ) -> bool {
         trace!(variant = msg.variant_name(), "received client message");
-        if let ClientMessage::JobUpdate { job_id, update, .. } = &msg
-            && self.result_number_to_acknowledge(update).is_some()
+        if let ClientMessage::JobUpdate {
+            job_id,
+            update_number,
+            ..
+        } = &msg
+            && *update_number != 0
         {
             match self.owns_handed_dispatch(job_id).await {
                 Ok(true) => {}
                 Ok(false) => return self.stop_job_not_held_by_session(job_id).await,
                 Err(error) => {
-                    warn!(peer_id = %self.peer_id, %job_id, %error, "The scheduler did not indicate whether the worker can run this job. The session closed so the worker could resend the evaluation result.");
+                    warn!(peer_id = %self.peer_id, %job_id, %error, "The scheduler did not indicate whether the worker can run this job. The session closed so the worker could resend the job update.");
                     return false;
                 }
             }
@@ -703,8 +707,9 @@ impl<'a> InboundContext<'a> {
                 job_id,
                 assignment_id,
                 update,
+                update_number,
             } => {
-                if self.result_number_to_acknowledge(&update).is_none() {
+                if update_number == 0 {
                     match self.owned(&job_id, &assignment_id).await {
                         Ok(Some(_)) => {}
                         Ok(None) => return true,
@@ -712,7 +717,8 @@ impl<'a> InboundContext<'a> {
                     }
                 }
                 trace!(peer_id = %self.peer_id, %job_id, update = update.variant_name(), "JobUpdate");
-                self.on_job_update(job_id, update, message_size).await;
+                self.on_job_update(job_id, update, update_number, message_size)
+                    .await;
                 true
             }
             ClientMessage::BuildProgress {
@@ -1285,40 +1291,34 @@ impl<'a> InboundContext<'a> {
         let ClientMessage::JobUpdate {
             job_id,
             assignment_id,
-            update: update @ (JobUpdateKind::EvalResult { .. } | JobUpdateKind::FetchResult { .. }),
+            update,
+            update_number,
         } = msg
         else {
             return;
         };
-        let result_number = self.result_number_to_acknowledge(update);
-        if result_number.is_none() && !self.owns(job_id, assignment_id).await {
-            return;
-        }
-        let applied = self
-            .job_events
-            .push_awaited(JobEvent::ResultRejected {
-                job_id: job_id.clone(),
-                reason,
-            })
-            .await;
-        if let Some(result_number) = result_number {
-            self.ack_after_save_or_refusal(job_id.clone(), result_number, applied);
-        }
-    }
-
-    fn result_number_to_acknowledge(&self, update: &JobUpdateKind) -> Option<u64> {
-        match update {
-            JobUpdateKind::EvalResult { result_number, .. }
-                if self.writer.version() >= EVAL_RESULT_ACKNOWLEDGED_SINCE =>
-            {
-                Some(*result_number)
-            }
-            _ => None,
+        let reason_size = reason.len();
+        let rejected = JobEvent::ResultRejected {
+            job_id: job_id.clone(),
+            reason,
+        };
+        if *update_number != 0 {
+            let applied = self
+                .job_events
+                .push_budgeted_report(rejected, reason_size)
+                .await;
+            self.ack_after_save_or_refusal(job_id.clone(), *update_number, applied);
+        } else if matches!(
+            update,
+            JobUpdateKind::EvalResult { .. } | JobUpdateKind::FetchResult { .. }
+        ) && self.owns(job_id, assignment_id).await
+        {
+            self.job_events.push(rejected).await;
         }
     }
 
     async fn stop_job_not_held_by_session(&self, job_id: &str) -> bool {
-        warn!(peer_id = %self.peer_id, %job_id, "The worker sent an evaluation result for a job that the current session doesn't run. The server instructed the worker to abort that job.");
+        warn!(peer_id = %self.peer_id, %job_id, "The worker sent an update for a job that the current session doesn't run. The server instructed the worker to abort that job.");
         let abort = ServerMessage::AbortJob {
             job_id: job_id.to_owned(),
             reason: "The worker does not hold this job in the current session.".into(),
@@ -1329,7 +1329,7 @@ impl<'a> InboundContext<'a> {
     fn ack_after_save_or_refusal(
         &self,
         job_id: String,
-        result_number: u64,
+        update_number: u64,
         saved_or_refused: oneshot::Receiver<()>,
     ) {
         let writer = self.writer.clone();
@@ -1340,21 +1340,26 @@ impl<'a> InboundContext<'a> {
             if saved_or_refused.await.is_err() {
                 if let Some(port) = port {
                     port.signal(SessionSignal::Close {
-                        reason: "The server did not save the evaluation result. The session closed. The worker can send the result again after reconnect.".into(),
+                        reason: "The server did not save the job update. The session closed. The worker can send the update again after reconnect.".into(),
                     });
                 }
                 return;
             }
-            let acknowledged = ServerMessage::EvalResultAcknowledged {
+            let acknowledged = ServerMessage::JobUpdateAcknowledged {
                 job_id,
-                result_number,
+                update_number,
             };
             while writer.send_msg(&acknowledged).await == Err(SendError::Stalled) {}
         });
     }
 
-    async fn on_job_update(&self, job_id: String, update: JobUpdateKind, message_size: usize) {
-        let result_number = self.result_number_to_acknowledge(&update);
+    async fn on_job_update(
+        &self,
+        job_id: String,
+        update: JobUpdateKind,
+        update_number: u64,
+        message_size: usize,
+    ) {
         let started_build_log = match update {
             JobUpdateKind::Building { .. } => self.log_target(&job_id),
             _ => None,
@@ -1366,12 +1371,12 @@ impl<'a> InboundContext<'a> {
         if let Some(target) = started_build_log {
             let applied = self.job_events.push_awaited(event).await;
             self.logs.after(target, applied);
-        } else if let Some(result_number) = result_number {
+        } else if update_number != 0 {
             let applied = self
                 .job_events
                 .push_budgeted_report(event, message_size)
                 .await;
-            self.ack_after_save_or_refusal(job_id, result_number, applied);
+            self.ack_after_save_or_refusal(job_id, update_number, applied);
         } else {
             self.job_events.push(event).await;
         }
@@ -3765,6 +3770,8 @@ mod assignment_response_tests {
         ));
     }
 
+    const UPDATE_NUMBER: u64 = 7;
+
     fn evaluation_result_message(assignment_id: &str, drv_path: Option<&str>) -> ClientMessage {
         let derivations = drv_path
             .map(|drv_path| gradient_wire::types::DiscoveredDerivation {
@@ -3781,8 +3788,8 @@ mod assignment_response_tests {
                 derivations,
                 warnings: vec![],
                 errors: vec![],
-                result_number: 0,
             },
+            update_number: UPDATE_NUMBER,
         }
     }
 
@@ -3790,7 +3797,11 @@ mod assignment_response_tests {
     struct WaitingReportSaver(Arc<Semaphore>);
 
     impl crate::handler::job_events::ApplyJobEvent for WaitingReportSaver {
-        async fn apply(&self, _event: JobEvent) -> anyhow::Result<()> {
+        async fn apply(
+            &self,
+            _event: JobEvent,
+            _kept_until_acknowledged: bool,
+        ) -> anyhow::Result<()> {
             self.0.acquire().await.expect("never closed").forget();
             Ok(())
         }
@@ -3835,9 +3846,9 @@ mod assignment_response_tests {
         for _ in 0..gradient_wire::EVAL_RESULT_WINDOW {
             assert_eq!(
                 wait_for_server_message(&mut sent).await,
-                ServerMessage::EvalResultAcknowledged {
+                ServerMessage::JobUpdateAcknowledged {
                     job_id: JOB.into(),
-                    result_number: 0
+                    update_number: UPDATE_NUMBER
                 }
             );
         }
@@ -3855,9 +3866,9 @@ mod assignment_response_tests {
         let saver = WaitingReportSaver(Arc::clone(&saves));
         session.job_events = JobEvents::spawn(&state.shutdown, "w1", saver);
         let (mut ctx, uploads) = session.split();
-        let acknowledged = ServerMessage::EvalResultAcknowledged {
+        let acknowledged = ServerMessage::JobUpdateAcknowledged {
             job_id: JOB.into(),
-            result_number: 0,
+            update_number: UPDATE_NUMBER,
         };
 
         let of_old_assignment =
@@ -3903,7 +3914,11 @@ mod assignment_response_tests {
     struct PanickingReportSaver;
 
     impl crate::handler::job_events::ApplyJobEvent for PanickingReportSaver {
-        async fn apply(&self, event: JobEvent) -> anyhow::Result<()> {
+        async fn apply(
+            &self,
+            event: JobEvent,
+            _kept_until_acknowledged: bool,
+        ) -> anyhow::Result<()> {
             if !matches!(event, JobEvent::ResultRejected { .. }) {
                 panic!("the save fails");
             }
@@ -3925,9 +3940,9 @@ mod assignment_response_tests {
         assert!(ctx.handle(result, uploads).await);
         assert_eq!(
             wait_for_server_message(&mut sent).await,
-            ServerMessage::EvalResultAcknowledged {
+            ServerMessage::JobUpdateAcknowledged {
                 job_id: JOB.into(),
-                result_number: 0
+                update_number: UPDATE_NUMBER
             }
         );
     }
@@ -4008,9 +4023,9 @@ mod assignment_response_tests {
         saves.add_permits(1);
         assert_eq!(
             wait_for_server_message(&mut sent).await,
-            ServerMessage::EvalResultAcknowledged {
+            ServerMessage::JobUpdateAcknowledged {
                 job_id: JOB.into(),
-                result_number: 0
+                update_number: UPDATE_NUMBER
             }
         );
         assert!(
@@ -4042,9 +4057,9 @@ mod assignment_response_tests {
             );
             assert_eq!(
                 wait_for_server_message(&mut sent).await,
-                ServerMessage::EvalResultAcknowledged {
+                ServerMessage::JobUpdateAcknowledged {
                     job_id: JOB.into(),
-                    result_number: 0
+                    update_number: UPDATE_NUMBER
                 }
             );
         }
@@ -4061,7 +4076,7 @@ mod assignment_response_tests {
         let (mut session, _sent, _admitted) = TestSession::new(&state).await;
         let assignment_id = session.register_test_worker_with_job().await;
         let (socket, mut worker) =
-            capped_protocol_pair(gradient_wire::EVAL_RESULT_ACKNOWLEDGED_SINCE - 1).await;
+            capped_protocol_pair(gradient_wire::NUMBERED_JOB_UPDATE_ACKNOWLEDGED_SINCE - 1).await;
         let (_reader, writer, _) = socket.split(Duration::from_secs(5), None, &state.shutdown);
         session.writer = writer;
         let saves = Arc::new(Semaphore::new(0));
@@ -4072,7 +4087,13 @@ mod assignment_response_tests {
         );
         let mut unsaved = session.job_events.unapplied_report_count_receiver();
         let (mut ctx, uploads) = session.split();
-        let result = || evaluation_result_message(&assignment_id, None);
+        let result = || {
+            let mut message = evaluation_result_message(&assignment_id, None);
+            if let ClientMessage::JobUpdate { update_number, .. } = &mut message {
+                *update_number = 0;
+            }
+            message
+        };
 
         for _ in 0..JOB_EVENT_QUEUE {
             assert!(ctx.handle(result(), uploads).await);
@@ -4608,7 +4629,11 @@ mod exec_report_tests {
     struct Phases(Recorded);
 
     impl ApplyJobEvent for Phases {
-        async fn apply(&self, event: JobEvent) -> anyhow::Result<()> {
+        async fn apply(
+            &self,
+            event: JobEvent,
+            _kept_until_acknowledged: bool,
+        ) -> anyhow::Result<()> {
             if let JobEvent::Phase { name, payload, .. } = event {
                 self.0.lock().push((name, payload.len()));
             }
@@ -4706,7 +4731,11 @@ mod exec_report_tests {
     struct ReportRecorder(Reports);
 
     impl ApplyJobEvent for ReportRecorder {
-        async fn apply(&self, event: JobEvent) -> anyhow::Result<()> {
+        async fn apply(
+            &self,
+            event: JobEvent,
+            _kept_until_acknowledged: bool,
+        ) -> anyhow::Result<()> {
             match event {
                 JobEvent::Phase { name, .. } => self.0.lock().push(format!("phase {name}")),
                 JobEvent::Completed { assignment_id, .. } => {
@@ -4788,7 +4817,11 @@ mod exec_report_tests {
     struct FlushedCompletions(Reports);
 
     impl ApplyJobEvent for FlushedCompletions {
-        async fn apply(&self, event: JobEvent) -> anyhow::Result<()> {
+        async fn apply(
+            &self,
+            event: JobEvent,
+            _kept_until_acknowledged: bool,
+        ) -> anyhow::Result<()> {
             if let JobEvent::Completed { job_id, .. } = event {
                 self.0.lock().push(job_id);
             }
@@ -5390,7 +5423,11 @@ mod eval_shard_request_tests {
     struct NeverFinishingApplyJobEvent;
 
     impl ApplyJobEvent for NeverFinishingApplyJobEvent {
-        async fn apply(&self, _event: JobEvent) -> anyhow::Result<()> {
+        async fn apply(
+            &self,
+            _event: JobEvent,
+            _kept_until_acknowledged: bool,
+        ) -> anyhow::Result<()> {
             std::future::pending::<()>().await;
             Ok(())
         }
@@ -5948,8 +5985,8 @@ mod job_limit_tests {
                     }],
                     warnings: vec![],
                     errors: vec![],
-                    result_number: 0,
                 },
+                update_number: 0,
             })
             .await;
         setup

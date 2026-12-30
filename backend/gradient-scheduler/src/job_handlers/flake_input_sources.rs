@@ -11,7 +11,6 @@ use gradient_types::*;
 use gradient_util::glob::is_pattern;
 use gradient_wildcard::candidate_matches_wildcard_pattern;
 use gradient_wire::types::FlakeInputSourceWire;
-use tracing::warn;
 
 use crate::Scheduler;
 use crate::jobs::{PendingEvalJob, PendingJob};
@@ -22,19 +21,25 @@ impl Scheduler {
         worker_id: &str,
         job_id: &str,
         sources: Vec<FlakeInputSourceWire>,
-    ) {
-        let Some(PendingJob::Eval(PendingEvalJob {
-            task_id: Some(task),
-            ..
-        })) = self
-            .get_job_for_reporting_worker(worker_id, job_id, "flake input sources")
-            .await
+    ) -> anyhow::Result<()> {
+        let Some((
+            PendingJob::Eval(PendingEvalJob {
+                task_id: Some(task),
+                ..
+            }),
+            _,
+        )) = self
+            .get_job_and_assignment_id_for_reporting_worker(
+                worker_id,
+                job_id,
+                "flake input sources",
+            )
+            .await?
         else {
-            return;
+            return Ok(());
         };
-        if let Err(e) = self.store_flake_input_sources(task, sources).await {
-            warn!(error = %e, %task, "Failed to save repository for tracked flake input");
-        }
+        self.store_flake_input_sources(task, sources).await?;
+        Ok(())
     }
 
     async fn store_flake_input_sources(

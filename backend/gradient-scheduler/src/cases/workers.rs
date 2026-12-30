@@ -3479,11 +3479,13 @@ async fn late_evaluation_reports_from_a_removed_worker_are_ignored() {
         ] {
             scheduler
                 .handle_eval_status_update(worker, &key, status)
-                .await;
+                .await
+                .unwrap();
         }
         scheduler
             .persist_fetch_result(worker, &key, Some(FLAKE_SOURCE.to_owned()), false, vec![])
-            .await;
+            .await
+            .unwrap();
         send_evaluation_result(&case, worker, &key, &reported)
             .await
             .expect("the evaluation result is handled");
@@ -3631,6 +3633,7 @@ async fn shard_and_evaluation_run_again_when_core_restart_and_database_error_los
     send_evaluation_result(&case, W1, &key, &uploaded)
         .await
         .expect_err("the assignment of W1 can't be read");
+    case.scheduler.record_dropped_result(W1, &key);
     case.db
         .execute("ALTER TABLE hidden_dispatched_job RENAME TO dispatched_job")
         .await;
@@ -3830,10 +3833,12 @@ async fn late_removed_worker_reports_ignored() {
         let scheduler = &case.scheduler;
         scheduler
             .persist_input_update_result(worker, &key, "{...}".to_owned(), Vec::new())
-            .await;
+            .await
+            .unwrap();
         scheduler
             .persist_input_update_expansion(worker, &key, vec!["nixpkgs".to_owned()])
-            .await;
+            .await
+            .unwrap();
         let source = FlakeInputSourceWire {
             name: "nixpkgs".to_owned(),
             repository_url: "https://github.com/NixOS/nixpkgs".to_owned(),
@@ -3841,7 +3846,8 @@ async fn late_removed_worker_reports_ignored() {
         };
         scheduler
             .persist_flake_input_sources(worker, &key, vec![source])
-            .await;
+            .await
+            .unwrap();
         case.report_eval_message(worker, &key, EvalMessageLevel::Warning, "eval", MESSAGE)
             .await;
         scheduler

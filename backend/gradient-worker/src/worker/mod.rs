@@ -52,8 +52,6 @@ const WRITER_FLUSH_BUDGET: std::time::Duration = std::time::Duration::from_secs(
 const CONNECTION_POOL_REPLACE_INTERVAL: std::time::Duration =
     std::time::Duration::from_secs(15 * 60);
 
-const NO_JOB_SESSION: u64 = 0;
-
 pub struct Worker<S> {
     config: WorkerConfig,
     executor: JobExecutor,
@@ -182,13 +180,6 @@ impl Worker<Connected> {
         } = self;
 
         let (writer, reader, flush) = conn.split();
-        let job_session = jobs
-            .start_session(writer.clone())
-            .await
-            .unwrap_or_else(|e| {
-                warn!(error = %e, "the new session closed before the queued job reports went out");
-                NO_JOB_SESSION
-            });
         let mut state = message_loop::MessageLoopState::new(
             writer,
             side,
@@ -198,8 +189,7 @@ impl Worker<Connected> {
             executor.clone(),
             http_client_for_git_urls_limited_to_allowed_destinations,
         );
-        let outcome =
-            message_loop::run_message_loop(&mut state, reader, job_session, stop.clone()).await;
+        let outcome = message_loop::run_message_loop(&mut state, reader, stop.clone()).await;
         let session_slots = state.disconnect_and_return_slots();
         jobs.end_session();
 

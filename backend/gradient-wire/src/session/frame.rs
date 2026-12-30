@@ -195,6 +195,10 @@ impl WireMessage for ClientMessage {
             ClientMessage::JobCompleted { .. }
                 | ClientMessage::JobFailed { .. }
                 | ClientMessage::JobUpdate {
+                    update_number: 1..,
+                    ..
+                }
+                | ClientMessage::JobUpdate {
                     update: crate::types::JobUpdateKind::EvalResult { .. },
                     ..
                 }
@@ -1215,19 +1219,20 @@ mod tests {
                     derivations: Vec::new(),
                     warnings: Vec::new(),
                     errors: Vec::new(),
-                    result_number: 0,
                 },
+                update_number: 0,
             }
             .is_bulk()
         );
-        assert!(
-            !ClientMessage::JobUpdate {
+        for (update_number, keeps_order_of_job) in [(0, false), (1, true)] {
+            let update = ClientMessage::JobUpdate {
                 job_id: "eval:1".into(),
                 assignment_id: "dispatch-1".into(),
                 update: crate::types::JobUpdateKind::EvaluatingDerivations,
-            }
-            .is_bulk()
-        );
+                update_number,
+            };
+            assert_eq!(update.is_bulk(), keeps_order_of_job);
+        }
         assert!(
             ClientMessage::EvalShardRequest {
                 job_id: "eval:1".into(),
@@ -1587,8 +1592,8 @@ mod writer_tests {
                 derivations: Vec::new(),
                 warnings: Vec::new(),
                 errors: Vec::new(),
-                result_number: 0,
             },
+            update_number: 0,
         }
     }
 

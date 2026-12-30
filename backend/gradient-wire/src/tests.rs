@@ -42,6 +42,7 @@ fn flake_input_sources_reach_only_a_server_of_version_56() {
                 branch: Some("nixos-unstable".into()),
             }],
         },
+        update_number: 0,
     };
     let since = 56;
 
@@ -851,6 +852,7 @@ fn abort_requests_and_program_exits_cross_the_wire_since_version_52() {
         job_id: "exec:x".into(),
         assignment_id: "a1".into(),
         update,
+        update_number: 0,
     };
     for sent in [
         update(JobUpdateKind::AbortRequested),

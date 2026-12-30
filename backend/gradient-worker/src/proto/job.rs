@@ -812,11 +812,18 @@ impl JobUpdater {
 
     async fn send_update(&self, update: JobUpdateKind) -> Result<()> {
         debug!(job_id = %self.job_id, update = update.variant_name(), "sending job update");
+        if update.needs_acknowledgement() {
+            return self
+                .writer
+                .send_job_update_until_acknowledged(&self.job_id, self.assignment_id.get(), update)
+                .await;
+        }
         self.writer
             .send(ClientMessage::JobUpdate {
                 job_id: self.job_id.clone(),
                 assignment_id: self.assignment_id.get(),
                 update,
+                update_number: 0,
             })
             .await
     }
@@ -977,19 +984,12 @@ impl JobReporter for JobUpdater {
         warnings: Vec<String>,
         errors: Vec<String>,
     ) -> Result<()> {
-        let result = ClientMessage::JobUpdate {
-            job_id: self.job_id.clone(),
-            assignment_id: self.assignment_id.get(),
-            update: JobUpdateKind::EvalResult {
-                derivations,
-                warnings,
-                errors,
-                result_number: self.writer.next_result_number(),
-            },
-        };
-        self.writer
-            .send_until_acknowledged(&self.job_id, result)
-            .await
+        self.send_update(JobUpdateKind::EvalResult {
+            derivations,
+            warnings,
+            errors,
+        })
+        .await
     }
 
     fn should_push_drv_files(&self) -> bool {

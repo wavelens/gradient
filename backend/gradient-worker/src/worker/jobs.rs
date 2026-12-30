@@ -1180,18 +1180,14 @@ mod tests {
                 .expect("the worker sends every result")
                 .expect("the session is open");
             let ClientMessage::JobUpdate {
-                update:
-                    JobUpdateKind::EvalResult {
-                        warnings,
-                        result_number,
-                        ..
-                    },
+                update: JobUpdateKind::EvalResult { warnings, .. },
+                update_number,
                 ..
             } = message
             else {
                 panic!("expected an evaluation result, received {message:?}");
             };
-            received.push((result_number, warnings));
+            received.push((update_number, warnings));
         }
         received
     }
@@ -1216,7 +1212,7 @@ mod tests {
                 .unwrap();
         }
         let sent = received_eval_result_names(&mut first, 4).await;
-        assert!(jobs.writer.acknowledge_result(sent[1].0));
+        assert!(jobs.writer.remove_acknowledged_job_update(sent[1].0));
 
         jobs.end_session();
         jobs.send_final_report(JobKind::Flake, completed("eval:1", "as1"))

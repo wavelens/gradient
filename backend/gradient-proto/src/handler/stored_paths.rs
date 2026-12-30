@@ -224,6 +224,7 @@ impl Worker {
             job_id: claimed.job_id.clone(),
             assignment_id: claimed.assignment_id.clone(),
             update,
+            update_number: 0,
         })
         .await;
     }
@@ -613,7 +614,6 @@ async fn report_result_wait_for_derivation_a_store_send_cache_query_and_complete
                 ],
                 warnings: Vec::new(),
                 errors: Vec::new(),
-                result_number: 0,
             },
         )
         .await;

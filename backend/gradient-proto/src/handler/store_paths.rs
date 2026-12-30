@@ -411,8 +411,8 @@ mod tests {
                 derivations: vec![derivation],
                 warnings: vec![],
                 errors: vec![],
-                result_number: 0,
             },
+            update_number: 0,
         };
         let ClientMessage::JobUpdate {
             update: JobUpdateKind::EvalResult { derivations, .. },
@@ -454,8 +454,8 @@ mod tests {
                 derivations: vec![derivation],
                 warnings: vec![],
                 errors: vec![],
-                result_number: 0,
             },
+            update_number: 0,
         };
         let ClientMessage::JobUpdate {
             update: JobUpdateKind::EvalResult { derivations, .. },
@@ -493,6 +493,7 @@ mod tests {
                 metrics: None,
                 substituted: false,
             },
+            update_number: 0,
         };
         let ClientMessage::JobUpdate {
             update: JobUpdateKind::BuildOutput { outputs, .. },
@@ -533,6 +534,7 @@ mod tests {
                 metrics: None,
                 substituted: false,
             },
+            update_number: 0,
         };
         let ClientMessage::JobUpdate {
             update: JobUpdateKind::BuildOutput { outputs, .. },
@@ -588,6 +590,7 @@ mod tests {
                 metrics: None,
                 substituted: false,
             },
+            update_number: 0,
         };
         let ClientMessage::JobUpdate {
             update: JobUpdateKind::BuildOutput { outputs, .. },

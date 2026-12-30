@@ -111,30 +111,27 @@ impl Scheduler {
         worker_id: &str,
         job_id: &str,
         new_status: gradient_entity::evaluation::EvaluationStatus,
-    ) {
-        let Some(PendingJob::Eval(PendingEvalJob {
-            evaluation_id,
-            continuation: None,
-            ..
-        })) = self
-            .get_job_for_reporting_worker(worker_id, job_id, "evaluation status")
-            .await
+    ) -> Result<()> {
+        let Some((
+            PendingJob::Eval(PendingEvalJob {
+                evaluation_id,
+                continuation: None,
+                ..
+            }),
+            _,
+        )) = self
+            .get_job_and_assignment_id_for_reporting_worker(worker_id, job_id, "evaluation status")
+            .await?
         else {
-            return;
+            return Ok(());
         };
-        match by_id::<EEvaluation, _>(&self.db.worker_db, evaluation_id).await {
-            Ok(Some(eval)) => {
-                if let Err(e) =
-                    gradient_db::status::update_evaluation_status(&self.db, eval, new_status).await
-                {
-                    warn!(error = %e, %evaluation_id, "failed to update the evaluation status");
-                }
+        match by_id::<EEvaluation, _>(&self.db.worker_db, evaluation_id).await? {
+            Some(eval) => {
+                gradient_db::status::update_evaluation_status(&self.db, eval, new_status).await?;
             }
-            Ok(None) => warn!(%evaluation_id, "evaluation not found for status update"),
-            Err(e) => {
-                warn!(error = %e, %evaluation_id, "failed to fetch evaluation for status update")
-            }
+            None => warn!(%evaluation_id, "evaluation not found for status update"),
         }
+        Ok(())
     }
 
     pub async fn persist_fetch_result(
@@ -144,20 +141,23 @@ impl Scheduler {
         flake_source: Option<String>,
         flake_generated: bool,
         nix_channel_pins: Vec<NixChannelInputPinned>,
-    ) {
+    ) -> Result<()> {
         use sea_orm::Set;
 
-        let Some(PendingJob::Eval(PendingEvalJob {
-            evaluation_id,
-            task_id,
-            continuation: None,
-            job,
-            ..
-        })) = self
-            .get_job_for_reporting_worker(worker_id, job_id, "fetch result")
-            .await
+        let Some((
+            PendingJob::Eval(PendingEvalJob {
+                evaluation_id,
+                task_id,
+                continuation: None,
+                job,
+                ..
+            }),
+            _,
+        )) = self
+            .get_job_and_assignment_id_for_reporting_worker(worker_id, job_id, "fetch result")
+            .await?
         else {
-            return;
+            return Ok(());
         };
         if let Some(task) = task_id
             && let Err(e) =
@@ -165,7 +165,9 @@ impl Scheduler {
         {
             warn!(error = %e, %task, "failed to record repository fetch");
         }
-        let Some(path) = flake_source else { return };
+        let Some(path) = flake_source else {
+            return Ok(());
+        };
         let pins: Vec<AEvaluationChannelPin> = nix_channel_pins
             .into_iter()
             .filter(|pinned| {
@@ -181,17 +183,15 @@ impl Scheduler {
                 last_modified: Set(pinned.pin.last_modified),
             })
             .collect();
-        if let Err(e) = write_fetch_result(
+        write_fetch_result(
             &self.db.worker_db,
             evaluation_id,
             path,
             flake_generated,
             pins,
         )
-        .await
-        {
-            warn!(error = %e, %evaluation_id, "failed to persist flake_source and pins for nix channels");
-        }
+        .await?;
+        Ok(())
     }
 
     pub async fn persist_input_update_result(
@@ -200,17 +200,21 @@ impl Scheduler {
         job_id: &str,
         candidate_lock: String,
         bumped: Vec<gradient_wire::types::BumpedInputWire>,
-    ) {
+    ) -> Result<()> {
         use gradient_entity::evaluation_input_update as eiu;
         use sea_orm::{
             ActiveModelTrait, ColumnTrait, EntityTrait, IntoActiveModel, QueryFilter, Set,
         };
 
-        let Some(PendingJob::Eval(j)) = self
-            .get_job_for_reporting_worker(worker_id, job_id, "input update result")
-            .await
+        let Some((PendingJob::Eval(j), _)) = self
+            .get_job_and_assignment_id_for_reporting_worker(
+                worker_id,
+                job_id,
+                "input update result",
+            )
+            .await?
         else {
-            return;
+            return Ok(());
         };
         let evaluation_id = j.evaluation_id;
 
@@ -225,29 +229,21 @@ impl Scheduler {
                 .collect::<Vec<_>>()
         );
 
-        let sidecar = match eiu::Entity::find()
+        let Some(sidecar) = eiu::Entity::find()
             .filter(eiu::Column::Evaluation.eq(evaluation_id))
             .one(&self.db.worker_db)
-            .await
-        {
-            Ok(Some(s)) => s,
-            Ok(None) => {
-                warn!(%evaluation_id, "input_update sidecar missing for result");
-                return;
-            }
-            Err(e) => {
-                warn!(error = %e, %evaluation_id, "loading input_update sidecar");
-                return;
-            }
+            .await?
+        else {
+            warn!(%evaluation_id, "input_update sidecar missing for result");
+            return Ok(());
         };
 
         let mut am = sidecar.into_active_model();
         am.candidate_lock = Set(Some(candidate_lock));
         am.bumped_inputs = Set(Some(bumped_json));
         am.updated_at = Set(gradient_types::now());
-        if let Err(e) = am.update(&self.db.worker_db).await {
-            warn!(error = %e, %evaluation_id, "failed to persist input_update result");
-        }
+        am.update(&self.db.worker_db).await?;
+        Ok(())
     }
 
     pub async fn persist_input_update_expansion(
@@ -255,49 +251,44 @@ impl Scheduler {
         worker_id: &str,
         job_id: &str,
         matched: Vec<String>,
-    ) {
+    ) -> Result<()> {
         use sea_orm::{ColumnTrait, QueryFilter};
 
-        let Some(PendingJob::Eval(j)) = self
-            .get_job_for_reporting_worker(worker_id, job_id, "input update expansion")
-            .await
+        let Some((PendingJob::Eval(j), _)) = self
+            .get_job_and_assignment_id_for_reporting_worker(
+                worker_id,
+                job_id,
+                "input update expansion",
+            )
+            .await?
         else {
-            return;
+            return Ok(());
         };
         let evaluation_id = j.evaluation_id;
         let db = &self.db.worker_db;
 
-        let eval = match by_id::<EEvaluation, _>(db, evaluation_id).await {
-            Ok(Some(e)) => e,
-            _ => {
-                warn!(%evaluation_id, "input_update expansion: evaluation missing");
-                return;
-            }
+        let Some(eval) = by_id::<EEvaluation, _>(db, evaluation_id).await? else {
+            warn!(%evaluation_id, "input_update expansion: evaluation missing");
+            return Ok(());
         };
         let Some(task_id) = eval.task else {
-            return;
+            return Ok(());
         };
-        let sidecar = match gradient_entity::evaluation_input_update::Entity::find()
+        let Some(sidecar) = gradient_entity::evaluation_input_update::Entity::find()
             .filter(gradient_entity::evaluation_input_update::Column::Evaluation.eq(evaluation_id))
             .one(db)
-            .await
-        {
-            Ok(Some(s)) => s,
-            _ => {
-                warn!(%evaluation_id, "input_update expansion: sidecar missing");
-                return;
-            }
+            .await?
+        else {
+            warn!(%evaluation_id, "input_update expansion: sidecar missing");
+            return Ok(());
         };
-        let task = match by_id::<ETask, _>(db, task_id).await {
-            Ok(Some(p)) => p,
-            _ => {
-                warn!(%task_id, "input_update expansion: task missing");
-                return;
-            }
+        let Some(task) = by_id::<ETask, _>(db, task_id).await? else {
+            warn!(%task_id, "input_update expansion: task missing");
+            return Ok(());
         };
 
         use gradient_ci::StartedBy;
-        match gradient_ci::trigger::fan_out_expansion(
+        let created = gradient_ci::trigger::fan_out_expansion(
             db,
             &task,
             gradient_ci::trigger::InputUpdateStart {
@@ -310,13 +301,9 @@ impl Scheduler {
                 .map(StartedBy::User)
                 .or(eval.started_by_api_key_id.map(StartedBy::ApiKey)),
         )
-        .await
-        {
-            Ok(created) => {
-                debug!(%evaluation_id, count = created.len(), "fanned out input_update expansion")
-            }
-            Err(e) => warn!(error = %e, %evaluation_id, "input_update fan-out failed"),
-        }
+        .await?;
+        debug!(%evaluation_id, count = created.len(), "fanned out input_update expansion");
+        Ok(())
     }
 
     #[tracing::instrument(level = "debug", skip_all, fields(%job_id, derivations = derivations.len()))]
@@ -344,11 +331,7 @@ impl Scheduler {
     ) -> Result<Option<(PendingEvalJob, DispatchedJobId)>> {
         let found = self
             .get_job_and_assignment_id_for_reporting_worker(worker_id, job_id, "evaluation result")
-            .await
-            .inspect_err(|_| {
-                self.shards_taken_after_drop
-                    .record_dropped_result(worker_id, job_id);
-            })?;
+            .await?;
         match found {
             Some((PendingJob::Eval(job), assignment_id)) => Ok(Some((job, assignment_id))),
             Some(_) => {

@@ -268,7 +268,8 @@ async fn a_repeated_fetch_result_replaces_the_channel_pins_and_stores_flake_gene
                 pinned("home-manager", "sha256-a"),
             ],
         )
-        .await;
+        .await
+        .unwrap();
     case.scheduler
         .persist_fetch_result(
             W1,
@@ -277,7 +278,8 @@ async fn a_repeated_fetch_result_replaces_the_channel_pins_and_stores_flake_gene
             true,
             vec![pinned("nixpkgs", "sha256-b")],
         )
-        .await;
+        .await
+        .unwrap();
 
     let stored = case
         .db

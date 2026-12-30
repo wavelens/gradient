@@ -3977,6 +3977,62 @@ async fn r22_input_update_reports_fill_the_row_and_an_expansion_creates_evaluati
 }
 
 #[tokio::test]
+async fn reprocessing_kept_updates_changes_nothing() {
+    let e1 = EvaluationId::now_v7();
+    let seed = shape()
+        .evalq(e1)
+        .input_update("c0", "nix flake update", &["nixpkgs*"], true)
+        .evaluation_kind(EvaluationKind::InputUpdate);
+    let case = SchedulerCase::start(seed).await;
+    let k = eval_key(e1);
+    case.evalrun(W1, e1).await;
+
+    let mut saved = Vec::new();
+    for _ in 0..2 {
+        for status in [
+            EvaluationStatus::Fetching,
+            EvaluationStatus::EvaluatingFlake,
+            EvaluationStatus::EvaluatingDerivation,
+        ] {
+            case.report_status(W1, &k, status).await;
+            case.report_flake_source(W1, &k, A_OUT).await;
+        }
+        case.report_eval_result(W1, &k, vec![with_attr(drv(A, &[]), "a")])
+            .await;
+        let bumped = BumpedInputWire {
+            name: "nixpkgs".into(),
+            old_rev: Some("a".into()),
+            new_rev: "b".into(),
+        };
+        case.report_input_update_result(W1, &k, "{...}", vec![bumped])
+            .await;
+        case.report_input_update_expansion(W1, &k, &["nixpkgs", "nixpkgs-unstable"])
+            .await;
+
+        let evaluation = case.evaluation(e1).await;
+        assert_eq!(evaluation.status, EvaluationStatus::EvaluatingDerivation);
+        saved.push((
+            evaluation.flake_source,
+            case.db.entry_points(e1).await,
+            case.db
+                .rows::<gradient_entity::derivation::Entity>()
+                .await
+                .len(),
+            case.input_update(e1)
+                .await
+                .map(|update| (update.candidate_lock, update.bumped_inputs)),
+            case.evaluations().await.len(),
+            case.messages(e1).await,
+        ));
+    }
+    assert_eq!(saved[0].1.len(), 1);
+    assert_eq!(saved[0], saved[1]);
+    case.check("both rounds").await;
+
+    case.finish().await;
+}
+
+#[tokio::test]
 async fn r23_the_completion_watchdog_drives_an_evaluation_whose_eval_row_closed_long_ago() {
     let [e1, e2, e3, e4] = [(); 4].map(|_| EvaluationId::now_v7());
     let seed = shape()

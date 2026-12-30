@@ -14,7 +14,7 @@ use gradient_util::sync::Mutex;
 use gradient_wire::messages::{ClientMessage, JobUpdateKind};
 use gradient_wire::session::frame::SendError;
 use gradient_wire::{
-    EVAL_RESULT_ACKNOWLEDGED_SINCE, EVAL_RESULT_WINDOW, MAX_UNSAVED_EVAL_RESULT_BYTES,
+    EVAL_RESULT_WINDOW, MAX_UNSAVED_EVAL_RESULT_BYTES, NUMBERED_JOB_UPDATE_ACKNOWLEDGED_SINCE,
 };
 use tokio::sync::watch;
 use tracing::warn;
@@ -32,7 +32,7 @@ pub struct ReconnectingWriter {
 struct Inner {
     state: Mutex<State>,
     session: watch::Sender<Session>,
-    last_result_number: AtomicU64,
+    last_update_number: AtomicU64,
     room_freed: watch::Sender<()>,
 }
 
@@ -67,9 +67,7 @@ impl State {
     fn unacknowledged_result_count(&self, job_id: &str) -> usize {
         self.outgoing_messages
             .iter()
-            .filter(|outgoing| {
-                eval_result(&outgoing.message).is_some_and(|(result_job, _)| result_job == job_id)
-            })
+            .filter(|outgoing| is_eval_result_for_job(&outgoing.message, job_id))
             .count()
     }
 
@@ -122,10 +120,10 @@ impl ReconnectingWriter {
         }
     }
 
-    /// Messages stay in the list until the writer can send them. Final job reports and evaluation
-    /// results remain after the send until the server no longer needs them and a new session can
-    /// send them again. The writer attaches only when the new session received all messages in the
-    /// list. Concurrent sends then wait behind them in the list and never overtake them.
+    /// Messages stay in the list until the writer can send them. The final job report and numbered
+    /// job updates stay after sending until the server no longer needs them and a new session can
+    /// send them again. The writer can attach only after all messages in the list went to a new
+    /// session. Concurrent sends then wait behind them in the list and never overtake them.
     pub async fn attach(&self, writer: ProtoWriter) -> Result<()> {
         self.inner.state.lock().mark_all_unsent();
         while let Some(message) = self.next_unsent_or_attach(&writer) {
@@ -170,7 +168,7 @@ impl ReconnectingWriter {
     pub fn remove_job_messages(&self, job_id: &str) {
         self.inner.state.lock().outgoing_messages.retain(|m| {
             final_report_job(&m.message) != Some(job_id)
-                && eval_result(&m.message).is_none_or(|(result_job, _)| result_job != job_id)
+                && kept_job_update(&m.message).is_none_or(|(update_job, _)| update_job != job_id)
         });
         self.inner.room_freed.send_replace(());
     }
@@ -185,7 +183,7 @@ impl ReconnectingWriter {
                 }
                 Err(_) => {
                     self.lose(session);
-                    if final_report_job(&message).is_some() {
+                    if kept_after_send(&message, writer.version()) {
                         return Ok(());
                     }
                 }
@@ -195,22 +193,39 @@ impl ReconnectingWriter {
         Ok(())
     }
 
-    pub fn next_result_number(&self) -> u64 {
-        self.inner
-            .last_result_number
+    pub async fn send_job_update_until_acknowledged(
+        &self,
+        job_id: &str,
+        assignment_id: String,
+        update: JobUpdateKind,
+    ) -> Result<()> {
+        let update_number = self
+            .inner
+            .last_update_number
             .fetch_add(1, Ordering::Relaxed)
-            + 1
+            + 1;
+        let message = ClientMessage::JobUpdate {
+            job_id: job_id.to_owned(),
+            assignment_id,
+            update,
+            update_number,
+        };
+        if is_eval_result_for_job(&message, job_id) {
+            self.send_eval_result(job_id, message).await
+        } else {
+            self.send(message).await
+        }
     }
 
-    pub async fn send_until_acknowledged(&self, job_id: &str, msg: ClientMessage) -> Result<()> {
-        let message = Arc::new(msg);
+    async fn send_eval_result(&self, job_id: &str, result: ClientMessage) -> Result<()> {
+        let message = Arc::new(result);
         let mut room_freed = self.inner.room_freed.subscribe();
         loop {
             self.attached().await;
             let Some((writer, session)) = self.current() else {
                 continue;
             };
-            if writer.version() < EVAL_RESULT_ACKNOWLEDGED_SINCE {
+            if writer.version() < NUMBERED_JOB_UPDATE_ACKNOWLEDGED_SINCE {
                 return self.send(Arc::unwrap_or_clone(message)).await;
             }
             let frame = writer.encode(&message)?;
@@ -279,10 +294,10 @@ impl ReconnectingWriter {
         self.inner.state.lock().unacknowledged_result_count(job_id)
     }
 
-    pub fn acknowledge_result(&self, result_number: u64) -> bool {
+    pub fn remove_acknowledged_job_update(&self, update_number: u64) -> bool {
         let mut state = self.inner.state.lock();
         let acknowledged = state.outgoing_messages.iter().position(|outgoing| {
-            eval_result(&outgoing.message).is_some_and(|(_, number)| number == result_number)
+            kept_job_update(&outgoing.message).is_some_and(|(_, number)| number == update_number)
         });
         let removed = acknowledged.and_then(|index| state.outgoing_messages.remove(index));
         drop(state);
@@ -365,7 +380,9 @@ impl ReconnectingWriter {
     fn current_or_enqueue(&self, message: &Arc<ClientMessage>) -> Option<(ProtoWriter, u64)> {
         let mut state = self.inner.state.lock();
         let connection = state.connection.clone();
-        if connection.is_some() && final_report_job(message).is_none() {
+        if let Some((writer, _)) = &connection
+            && !kept_after_send(message, writer.version())
+        {
             return connection;
         }
         let superseded = state
@@ -393,20 +410,31 @@ fn final_report_job(msg: &ClientMessage) -> Option<&str> {
     }
 }
 
-fn eval_result(msg: &ClientMessage) -> Option<(&str, u64)> {
+fn kept_job_update(msg: &ClientMessage) -> Option<(&str, u64)> {
     match msg {
         ClientMessage::JobUpdate {
             job_id,
-            update: JobUpdateKind::EvalResult { result_number, .. },
+            update_number,
             ..
-        } => Some((job_id, *result_number)),
+        } if *update_number != 0 => Some((job_id, *update_number)),
         _ => None,
     }
 }
 
+fn is_eval_result_for_job(msg: &ClientMessage, job_id: &str) -> bool {
+    matches!(
+        msg,
+        ClientMessage::JobUpdate {
+            job_id: result_job,
+            update: JobUpdateKind::EvalResult { .. },
+            ..
+        } if result_job == job_id
+    )
+}
+
 fn kept_after_send(msg: &ClientMessage, version: u16) -> bool {
     final_report_job(msg).is_some()
-        || (version >= EVAL_RESULT_ACKNOWLEDGED_SINCE && eval_result(msg).is_some())
+        || (version >= NUMBERED_JOB_UPDATE_ACKNOWLEDGED_SINCE && kept_job_update(msg).is_some())
 }
 
 fn supersedes(queued: &ClientMessage, msg: &ClientMessage) -> bool {
@@ -426,6 +454,7 @@ fn supersedes(queued: &ClientMessage, msg: &ClientMessage) -> bool {
 mod tests {
     use super::*;
     use crate::testing::mock_session as session;
+    use futures::StreamExt as _;
     use gradient_wire::messages::EvalProgress;
     use std::sync::atomic::AtomicUsize;
 
@@ -434,6 +463,7 @@ mod tests {
             job_id: job_id.into(),
             assignment_id: "a".into(),
             update: JobUpdateKind::Fetching,
+            update_number: 0,
         }
     }
 
@@ -609,27 +639,42 @@ mod tests {
 
     const ANSWER_TIMEOUT: Duration = Duration::from_secs(5);
 
-    fn result(job_id: &str, result_number: u64) -> ClientMessage {
+    fn numbered(job_id: &str, update: JobUpdateKind, update_number: u64) -> ClientMessage {
         ClientMessage::JobUpdate {
             job_id: job_id.into(),
             assignment_id: "a".into(),
-            update: JobUpdateKind::EvalResult {
-                derivations: vec![],
-                warnings: vec![],
-                errors: vec![],
-                result_number,
-            },
+            update,
+            update_number,
         }
     }
 
-    async fn send_result(w: &ReconnectingWriter, job_id: &str) -> u64 {
-        let result_number = w.next_result_number();
-        let sent = w.send_until_acknowledged(job_id, result(job_id, result_number));
+    fn eval_result() -> JobUpdateKind {
+        JobUpdateKind::EvalResult {
+            derivations: vec![],
+            warnings: vec![],
+            errors: vec![],
+        }
+    }
+
+    fn result(job_id: &str, update_number: u64) -> ClientMessage {
+        numbered(job_id, eval_result(), update_number)
+    }
+
+    async fn send_update(w: &ReconnectingWriter, job_id: &str, update: JobUpdateKind) -> u64 {
+        let sent = w.send_job_update_until_acknowledged(job_id, "a".into(), update);
         tokio::time::timeout(ANSWER_TIMEOUT, sent)
             .await
-            .expect("the result does not wait")
+            .expect("the update does not wait")
             .unwrap();
-        result_number
+        w.inner.last_update_number.load(Ordering::Relaxed)
+    }
+
+    async fn send_result(w: &ReconnectingWriter, job_id: &str) -> u64 {
+        send_update(w, job_id, eval_result()).await
+    }
+
+    fn sending_result(w: &ReconnectingWriter) -> impl Future<Output = Result<()>> {
+        w.send_job_update_until_acknowledged("j", "a".into(), eval_result())
     }
 
     async fn send_results_up_to_limit(w: &ReconnectingWriter, job_id: &str) -> u64 {
@@ -640,12 +685,12 @@ mod tests {
         first
     }
 
-    async fn session_without_result_acknowledgements()
+    async fn session_without_update_acknowledgements()
     -> (gradient_wire::testing::MockServerConn, ProtoWriter) {
         let server = gradient_wire::testing::MockProtoServer::bind().await;
         let (server_side, conn) = tokio::join!(
             server.accept_worker_websocket_with_max_protocol_version(
-                EVAL_RESULT_ACKNOWLEDGED_SINCE - 1
+                NUMBERED_JOB_UPDATE_ACKNOWLEDGED_SINCE - 1
             ),
             crate::connection::ProtoConnection::open(server.url()),
         );
@@ -689,8 +734,8 @@ mod tests {
         assert_received(&mut peer.server, unacknowledged.clone()).await;
         for acknowledged in [None, Some(second), None] {
             if let Some(number) = acknowledged {
-                assert!(w.acknowledge_result(number));
-                assert!(!w.acknowledge_result(number));
+                assert!(w.remove_acknowledged_job_update(number));
+                assert!(!w.remove_acknowledged_job_update(number));
                 unacknowledged.retain(|message| *message != result("j", number));
             }
             w.detach();
@@ -743,9 +788,9 @@ mod tests {
     #[tokio::test]
     async fn a_job_waits_for_an_acknowledgement_after_128_results_also_across_sessions() {
         let w = ReconnectingWriter::new();
-        let number = w.next_result_number();
-        let mut first = std::pin::pin!(w.send_until_acknowledged("j", result("j", number)));
+        let mut first = std::pin::pin!(sending_result(&w));
         assert!(futures::poll!(first.as_mut()).is_pending());
+        let number = w.inner.last_update_number.load(Ordering::Relaxed);
         let peer = session().await;
         w.attach(peer.writer.clone()).await.unwrap();
         first.await.unwrap();
@@ -754,15 +799,14 @@ mod tests {
         }
         send_result(&w, "k").await;
 
-        let next_number = w.next_result_number();
-        let mut next = std::pin::pin!(w.send_until_acknowledged("j", result("j", next_number)));
+        let mut next = std::pin::pin!(sending_result(&w));
         assert!(futures::poll!(next.as_mut()).is_pending());
         w.detach();
         let peer = session().await;
         w.attach(peer.writer.clone()).await.unwrap();
         assert!(futures::poll!(next.as_mut()).is_pending());
 
-        assert!(w.acknowledge_result(number));
+        assert!(w.remove_acknowledged_job_update(number));
         tokio::time::timeout(ANSWER_TIMEOUT, next)
             .await
             .expect("the acknowledgement frees one place")
@@ -796,7 +840,7 @@ mod tests {
 
         let mut all = std::pin::pin!(w.wait_for_all_results_acknowledged("j"));
         assert!(futures::poll!(all.as_mut()).is_pending());
-        assert!(w.acknowledge_result(first));
+        assert!(w.remove_acknowledged_job_update(first));
         assert!(futures::poll!(all.as_mut()).is_pending());
         w.detach();
         assert!(futures::poll!(all.as_mut()).is_pending());
@@ -804,7 +848,7 @@ mod tests {
         w.attach(peer.writer.clone()).await.unwrap();
         assert!(futures::poll!(all.as_mut()).is_pending());
 
-        assert!(w.acknowledge_result(second));
+        assert!(w.remove_acknowledged_job_update(second));
         tokio::time::timeout(ANSWER_TIMEOUT, all)
             .await
             .expect("the last result is acknowledged");
@@ -828,13 +872,12 @@ mod tests {
         );
         tokio::time::pause();
 
-        let number = w.next_result_number();
-        let mut next = std::pin::pin!(w.send_until_acknowledged("j", result("j", number)));
+        let mut next = std::pin::pin!(sending_result(&w));
         let waited = tokio::time::timeout(Duration::from_secs(61), next.as_mut()).await;
         assert!(waited.is_err());
         assert_eq!(warnings.load(Ordering::Relaxed), 1);
 
-        assert!(w.acknowledge_result(first));
+        assert!(w.remove_acknowledged_job_update(first));
         next.await.unwrap();
         let all = w.wait_for_all_results_acknowledged("j");
         let waited = tokio::time::timeout(Duration::from_secs(61), all).await;
@@ -848,12 +891,11 @@ mod tests {
         let peer = session().await;
         w.attach(peer.writer.clone()).await.unwrap();
         send_results_up_to_limit(&w, "j").await;
-        let number = w.next_result_number();
-        let mut next = std::pin::pin!(w.send_until_acknowledged("j", result("j", number)));
+        let mut next = std::pin::pin!(sending_result(&w));
         assert!(futures::poll!(next.as_mut()).is_pending());
 
         w.detach();
-        let (mut server, older) = session_without_result_acknowledgements().await;
+        let (mut server, older) = session_without_update_acknowledgements().await;
         w.attach(older).await.unwrap();
         tokio::time::timeout(ANSWER_TIMEOUT, next)
             .await
@@ -867,6 +909,75 @@ mod tests {
             std::iter::repeat_n(result("j", 0), 2 * EVAL_RESULT_WINDOW + 1),
         )
         .await;
+        w.detach();
+        let mut newer = session().await;
+        w.attach(newer.writer.clone()).await.unwrap();
+        assert_nothing_received(&mut newer.server).await;
+    }
+
+    #[tokio::test]
+    async fn job_updates_kept_and_resent_outside_result_limit() {
+        let w = ReconnectingWriter::new();
+        let peer = session().await;
+        w.attach(peer.writer.clone()).await.unwrap();
+        let fetching = send_update(&w, "j", JobUpdateKind::Fetching).await;
+        let evaluating = send_update(&w, "j", JobUpdateKind::EvaluatingFlake).await;
+        let results: Vec<u64> = futures::stream::iter(0..EVAL_RESULT_WINDOW)
+            .then(|_| send_result(&w, "j"))
+            .collect()
+            .await;
+        let last = send_update(&w, "j", JobUpdateKind::EvaluatingDerivations).await;
+        w.send(completed()).await.unwrap();
+        let mut over_limit = std::pin::pin!(sending_result(&w));
+        assert!(futures::poll!(over_limit.as_mut()).is_pending());
+        assert!(w.remove_acknowledged_job_update(evaluating));
+        assert!(futures::poll!(over_limit.as_mut()).is_pending());
+
+        w.detach();
+        let mut next = session().await;
+        w.attach(next.writer.clone()).await.unwrap();
+
+        let resent = std::iter::once(numbered("j", JobUpdateKind::Fetching, fetching))
+            .chain(results.iter().map(|number| result("j", *number)))
+            .chain([
+                numbered("j", JobUpdateKind::EvaluatingDerivations, last),
+                completed(),
+            ]);
+        assert_received(&mut next.server, resent).await;
+        assert_nothing_received(&mut next.server).await;
+    }
+
+    #[tokio::test]
+    async fn status_update_without_session_does_not_wait_and_is_kept_until_acknowledged() {
+        let w = ReconnectingWriter::new();
+        let number = send_update(&w, "j", JobUpdateKind::Fetching).await;
+        let fetching = numbered("j", JobUpdateKind::Fetching, number);
+
+        for _ in 0..2 {
+            let mut peer = session().await;
+            w.attach(peer.writer.clone()).await.unwrap();
+            assert_received(&mut peer.server, [fetching.clone()]).await;
+            w.detach();
+        }
+        assert!(w.remove_acknowledged_job_update(number));
+        let mut peer = session().await;
+        w.attach(peer.writer.clone()).await.unwrap();
+        assert_nothing_received(&mut peer.server).await;
+    }
+
+    #[tokio::test]
+    async fn older_server_receives_status_update_once() {
+        let w = ReconnectingWriter::new();
+        let (mut server, older) = session_without_update_acknowledgements().await;
+        send_update(&w, "j", JobUpdateKind::Fetching).await;
+        w.attach(older).await.unwrap();
+        send_update(&w, "j", JobUpdateKind::EvaluatingFlake).await;
+        let received = [
+            numbered("j", JobUpdateKind::Fetching, 0),
+            numbered("j", JobUpdateKind::EvaluatingFlake, 0),
+        ];
+        assert_received(&mut server, received).await;
+
         w.detach();
         let mut newer = session().await;
         w.attach(newer.writer.clone()).await.unwrap();
