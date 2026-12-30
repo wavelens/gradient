@@ -48,7 +48,7 @@ root
 │   ├── build-dispatch                   actor: kicks admit builds, 5 s tick for estimates and waiting reasons, resync every 60 s
 │   ├── transient-retry-requeue          every 5 s: transient failures past their backoff back to the queue
 │   ├── needed-output-requeue            every 5 s: passthroughs missing an output a wanted build reads back to real builds
-│   ├── cluster-dispatch                 5 s tick, woken when a worker finds no single job
+│   ├── cluster-dispatch                 5 s tick, woken by queued member jobs of a split evaluation
 │   └── upstream-probe                   1 s tick, woken by each probe request: upstream cache lookups for newly wanted shared builds and their dependencies
 ├── sessions                             supervisor: one actor per worker connection
 ├── worker-sample, instance-metrics      metrics collection passes

@@ -1196,6 +1196,10 @@ async fn k30_a_split_cluster_shrinks_to_the_free_seats() {
         3,
         "after 1: members_present"
     );
+    let wake = case.scheduler.cluster.wake.notified();
+    tokio::time::timeout(Duration::ZERO, wake)
+        .await
+        .expect("after 1: queued members wake the placement pass");
     case.check("step 1").await;
 
     case.limit_above_used_returns_none(W1, JobKind::Flake).await;

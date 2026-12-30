@@ -136,6 +136,7 @@ async fn assign_queued_evaluations(scheduler: &Scheduler) -> anyhow::Result<()> 
     let has_idle_worker_without_network = scheduler.has_idle_eval_only_worker(false).await;
     let has_idle_worker_without_secrets = scheduler.has_idle_eval_only_worker(true).await;
     let eval_history = scheduler.scoring.eval_history.load();
+    let mut member_job_queued = false;
 
     for eval in evals {
         let Some(members) = routes.remove(&eval.id) else {
@@ -171,6 +172,7 @@ async fn assign_queued_evaluations(scheduler: &Scheduler) -> anyhow::Result<()> 
         }
 
         for (eval_index, job_id, route) in members {
+            let is_cluster_member_job = matches!(route, Route::Member(_));
             let pending = PendingEvalJob {
                 eval_index,
                 job: member_job(&pending.job, eval_index),
@@ -184,8 +186,12 @@ async fn assign_queued_evaluations(scheduler: &Scheduler) -> anyhow::Result<()> 
                 continue;
             }
 
+            member_job_queued |= is_cluster_member_job;
             debug!(evaluation_id = %eval.id, %job_id, split_fetch, "eval job enqueued");
         }
+    }
+    if member_job_queued {
+        scheduler.cluster.wake.notify_one();
     }
 
     Ok(())

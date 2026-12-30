@@ -66,7 +66,7 @@ The `claim_cluster` function in `backend/gradient-db/src/scheduling/cluster/clai
 
 ## Placement
 
-The `cluster-dispatch` pass can run every 5 s. It can also run whenever `RequestJob` messages go unanswered. Expire overdue prepares first. Then place all clusters that can start, prioritized clusters before the oldest ones. Dissolve split evaluations past their wait limit last. Splits with queued jobs get a placement attempt before that step.
+The `cluster-dispatch` pass can run every 5 s. The pass can also start right after the member jobs of a split evaluation are queued. Expire overdue prepares first. Then place all clusters that can start, prioritized clusters before the oldest ones. Dissolve split evaluations past their wait limit last. Splits with queued jobs get a placement attempt before that step.
 
 - A worker can seat a member when three conditions hold. It must have an idle slot of the member's kind, match the member's `pin`, and be able to run the job (capabilities, project access).
 - Bipartite matching: each member sits on its own worker, one worker per member.
