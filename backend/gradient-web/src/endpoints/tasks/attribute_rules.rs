@@ -131,7 +131,6 @@ fn learned_rules_to_response(
         latest_is_failure: learning.latest_is_failure,
         gradient_last_counted_at: learning.gradient_last_counted_at,
         skippable_target_failures: learning.skippable_target_failures,
-        retry_passed_count: learning.retry_passed_count,
         paths: paths
             .rows()
             .map(|row| PathRule {

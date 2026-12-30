@@ -135,9 +135,7 @@ fn only_test_failures_and_successes_are_build_outcomes() {
     );
     assert_eq!(
         outcome(BuildStatus::Completed, &[test_failure.clone(), built]),
-        Some(AttributeBuildOutcome::BuiltOnSecondAttempt {
-            finished_at: Some(test_date())
-        })
+        Some(AttributeBuildOutcome::Built)
     );
     assert_eq!(
         outcome(
@@ -372,32 +370,6 @@ fn an_evaluation_with_a_replaced_flake_input_stores_nothing() {
 }
 
 #[test]
-fn an_older_failing_attempt_does_not_count_as_a_flaky_build_again() {
-    let second_attempt = AttributeBuildOutcome::BuiltOnSecondAttempt {
-        finished_at: Some(test_date()),
-    };
-    let new_build = learned(MAttributeBuildLearning::default(), &[]);
-    let (after, _) = apply(
-        &new_build,
-        second_attempt,
-        EvaluationUpdateKind::Branch,
-        &[],
-    )
-    .unwrap();
-    assert_eq!(after.retry_passed_count, 1);
-
-    let same_build = learned(after, &[]);
-    let (after, _) = apply(
-        &same_build,
-        second_attempt,
-        EvaluationUpdateKind::Branch,
-        &[],
-    )
-    .unwrap();
-    assert_eq!(after.retry_passed_count, 1);
-}
-
-#[test]
 fn a_pull_request_changes_path_rows_only_on_failure() {
     let before = learned(MAttributeBuildLearning::default(), &[("web", 12, 0)]);
     let apply =
@@ -443,7 +415,7 @@ fn a_failure_after_a_failure_needs_no_changed_files() {
 }
 
 #[test]
-fn forks_partial_evaluations_and_flake_updates_teach_nothing() {
+fn forks_partial_evaluations_flake_updates_and_nix_channels_teach_nothing() {
     let branch = MEvaluation {
         branch: branch_key::branch("main"),
         ..Default::default()
@@ -470,6 +442,10 @@ fn forks_partial_evaluations_and_flake_updates_teach_nothing() {
         },
         MEvaluation {
             only_evaluate: true,
+            ..branch.clone()
+        },
+        MEvaluation {
+            flake_generated: true,
             ..branch.clone()
         },
         MEvaluation {

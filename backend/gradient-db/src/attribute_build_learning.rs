@@ -21,7 +21,7 @@ use sea_orm::{
 use std::collections::{HashMap, HashSet};
 
 const PATH_ROWS_PER_INSERT: usize = 1000;
-const LEARNED_SKIP_DAYS: i64 = 14;
+pub const SKIP_ATTRIBUTE_MAX_AGE: TimeDelta = TimeDelta::days(14);
 
 pub const TEST_FAILURE_REASONS: [AttemptFailureReason; 3] = [
     AttemptFailureReason::BuilderNonzero,
@@ -100,7 +100,7 @@ pub fn last_target_build_passed_recently(
     !learning.latest_is_failure
         && learning
             .gradient_last_counted_at
-            .is_some_and(|counted_at| now - counted_at < TimeDelta::days(LEARNED_SKIP_DAYS))
+            .is_some_and(|counted_at| now - counted_at < SKIP_ATTRIBUTE_MAX_AGE)
 }
 
 pub async fn load_target_learning<C: ConnectionTrait>(
@@ -190,7 +190,6 @@ where
             latest_build_commit_hash: Set(after.latest_build_commit_hash),
             gradient_last_counted_at: Set(after.gradient_last_counted_at),
             skippable_target_failures: Set(after.skippable_target_failures),
-            retry_passed_count: Set(after.retry_passed_count),
             ..Default::default()
         };
         rows::update::<EAttributeBuildLearning, _>(&txn, changed).await?;

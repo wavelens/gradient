@@ -86,16 +86,18 @@ The server can only mark a build as Completed, when stored copies of every neede
 
 ## Skipped Attributes
 
-Evaluations of pull requests can skip expensive attributes such as tests for NixOS VMs when changed files are unlikely to break them. Wildcard patterns for these attributes go in the task field **Attributes Pull Requests May Skip** (`may_skip_attributes`). The list is empty by default, and all evaluations build all attributes.
+Evaluations of pull requests can skip expensive attributes such as tests for NixOS VMs when changed files are unlikely to break them. Enter wildcard patterns for these attributes in the **Attributes Pull Requests May Skip** field of the **Skip Rules** page of a task (`may_skip_attributes`). The list is empty by default, and all evaluations build all attributes.
 
 - **Target Branch**: Evaluations on the target branch always build all attributes. Gradient can compare that result with the files that changed since the last counted build of the attribute.
 - **Start**: Gradient can learn only for the target branch of a pull request. The first build on the target branch after the first pull request is the start of learning. At first all files count as important. A folder or file can lose this status after 30 successful builds that modified files beneath it.
 - **Failures**: Failures double the required number of successful builds for a changed file, up to a maximum of 240.
-- **Pull Requests**: A pull request can skip an attribute only if all changed files have enough successful builds. Changed files without past results force a build. A missing list of changed files forces a build too. A failed last build on the target branch forces a build. So does a target branch with no build in the past 14 days. New commits on the target branch that aren't in the pull request count as changed files.
+- **Pull Requests**: A pull request can skip an attribute only when all changed files have enough successful builds. The changed files are the diff between the pull request and a commit where that attribute succeeded. This commit is the last successful build on the target branch or the last successful build of the pull request itself. Either comparison can allow a skip. This can preserve results from before a rebase. Commits on the target branch with incomplete builds also count as changes. A pull request with an identical source tree can also skip attributes. The pull request must rebuild the attributes that failed in its latest build. Only successful builds from the past 14 days count. Results of deleted evaluations no longer count for the pull request. Changed files with no past result force a build. A missing list of changed files can force a build too. A failure in the last build on the target branch can force a build too.
 - **Push Triggers**: Push triggers for all branches fully build every feature branch as well and the savings cancel out. Limit push triggers to the target branch.
 - **Flake Files**: Changes to `flake.nix` and `flake.lock` always trigger a build unless a rule can ignore that file.
 - **Replaced Flake Inputs**: Tasks that replace a flake input with another URL always build all attributes. Results of these tasks don't count for other tasks.
-- **Flaky Tests**: Failed tests get a second attempt before the failures count. Successes on the second attempt count as successes and appear in the statistics for that attribute. Failed dependencies of the attribute count at once.
+- **Nix Channels**: Tasks for repositories without a `flake.nix` always build all attributes. The list of changed files does not contain new versions of their Nix channels.
+- **Missing Lock Entries**: Gradient cannot detect new versions of flake inputs without an entry in `flake.lock`. Commit a complete `flake.lock` before pull requests skip attributes.
+- **Flaky Tests**: Failed tests get a second attempt before the failures count. Successes on the second attempt count as successes. Failed dependencies of the attribute count at once.
 
 The **Skip Rules** page of the task shows the learned result of each folder and file. Members with permission to edit the task can replace a learned result with a fixed rule.
 

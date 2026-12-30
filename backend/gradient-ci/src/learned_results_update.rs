@@ -35,7 +35,6 @@ enum EvaluationUpdateKind {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AttributeBuildOutcome {
     Built,
-    BuiltOnSecondAttempt { finished_at: Option<NaiveDateTime> },
     Failed,
 }
 
@@ -48,17 +47,7 @@ impl AttributeBuildOutcome {
                     .is_some_and(|reason| TEST_FAILURE_REASONS.contains(&reason))
         };
         match status {
-            BuildStatus::Completed | BuildStatus::Substituted => {
-                if !attempts.iter().any(is_test_failure) {
-                    return Some(Self::Built);
-                }
-                Some(Self::BuiltOnSecondAttempt {
-                    finished_at: attempts
-                        .iter()
-                        .rfind(|attempt| attempt.outcome == AttemptOutcome::Built)
-                        .and_then(|attempt| attempt.build_finished_at),
-                })
-            }
+            BuildStatus::Completed | BuildStatus::Substituted => Some(Self::Built),
             BuildStatus::FailedPermanent | BuildStatus::FailedTimeout => attempts
                 .iter()
                 .rfind(|attempt| attempt.outcome == AttemptOutcome::Failed)
@@ -195,7 +184,8 @@ fn counted_update_from_evaluation(
         evaluation.kind,
         EvaluationKind::Normal | EvaluationKind::Retry | EvaluationKind::DrvRecovery
     ) && !evaluation.only_evaluate
-        && !evaluation.is_from_fork_pull_request;
+        && !evaluation.is_from_fork_pull_request
+        && !evaluation.flake_generated;
     if !is_counted {
         return None;
     }
@@ -302,7 +292,9 @@ fn apply_attribute_outcome(
             Some(changed_files) => paths.changed_rows_after_build_failure(changed_files, now),
             None => paths.all_rows_with_successful_builds_cleared(),
         },
-        _ => paths.new_and_changed_rows(changed_files.unwrap_or_default()),
+        AttributeBuildOutcome::Built => {
+            paths.new_and_changed_rows(changed_files.unwrap_or_default())
+        }
     };
     if kind == EvaluationUpdateKind::PullRequest {
         let teaches = outcome == AttributeBuildOutcome::Failed && !changed_paths.is_empty();
@@ -324,15 +316,6 @@ fn apply_attribute_outcome(
             after.skippable_target_failures += i32::from(would_have_been_skipped);
         }
         AttributeBuildOutcome::Built => after.latest_build_commit_hash = Some(commit.to_vec()),
-        AttributeBuildOutcome::BuiltOnSecondAttempt { finished_at } => {
-            after.latest_build_commit_hash = Some(commit.to_vec());
-            let is_new_build = finished_at.is_some_and(|finished_at| {
-                learning
-                    .gradient_last_counted_at
-                    .is_none_or(|counted_at| finished_at > counted_at)
-            });
-            after.retry_passed_count += i32::from(is_new_build);
-        }
     }
     Some((after, changed_paths))
 }

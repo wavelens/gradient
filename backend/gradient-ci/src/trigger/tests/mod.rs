@@ -1303,6 +1303,26 @@ async fn retries_and_recoveries_keep_the_creation_time_of_the_original_evaluatio
     .await
     .expect("the retry is created");
     assert_eq!(retry.original_created_at, first_time);
+
+    db.execute("UPDATE evaluation SET status = 6").await;
+    let evaluation_before_the_migration = MEvaluation {
+        original_created_at: None,
+        ..retry
+    };
+    let later_retry = trigger_evaluation_retry(
+        &conn,
+        &task,
+        &evaluation_before_the_migration,
+        gradient_fixtures::rows::user().id,
+        EvaluationId::now_v7(),
+        &EXEC_LIMITS,
+    )
+    .await
+    .expect("the later retry is created");
+    assert_eq!(
+        later_retry.original_created_at,
+        Some(evaluation_before_the_migration.created_at)
+    );
     db.finish().await;
 }
 

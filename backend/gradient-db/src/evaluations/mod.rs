@@ -17,6 +17,7 @@ pub mod failed_attributes;
 pub mod flake_input_overrides;
 pub mod imports;
 pub mod messages;
+pub mod newest_attribute_results;
 pub mod newest_finished_build;
 pub mod requested_commit_evaluations;
 pub mod sbom;

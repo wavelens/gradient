@@ -46,7 +46,6 @@ pub struct AttributeRulesResponse {
     pub latest_is_failure: bool,
     pub gradient_last_counted_at: Option<chrono::NaiveDateTime>,
     pub skippable_target_failures: i32,
-    pub retry_passed_count: i32,
     pub paths: Vec<PathRule>,
 }
 

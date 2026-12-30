@@ -20,7 +20,6 @@ CREATE TABLE IF NOT EXISTS public.attribute_build_learning (
     latest_build_commit_hash bytea,
     gradient_last_counted_at timestamp without time zone,
     skippable_target_failures integer DEFAULT 0 NOT NULL,
-    retry_passed_count integer DEFAULT 0 NOT NULL,
     CONSTRAINT attribute_build_learning_pkey PRIMARY KEY (id),
     CONSTRAINT "uq-attribute_build_learning-project-repository-branch-attribute"
         UNIQUE (project, repository, branch, attribute),

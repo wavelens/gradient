@@ -21,8 +21,8 @@ use gradient_ci::CiContext;
 use gradient_ci::trigger::TriggerError;
 use gradient_ci::{
     ApplyError, ApplyInput, ApplyOutcome, EvaluationCodeTrust, PathFilterBaseCommit,
-    PathFilterCommitComparison, PullRequestContext, apply_trigger, parse_owner_repo,
-    should_fire_trigger_for_path_filter, skipped_attributes_for_pull_request,
+    PathFilterCommitComparison, PullRequestBranches, PullRequestContext, apply_trigger,
+    parse_owner_repo, should_fire_trigger_for_path_filter, skipped_attributes_for_pull_request,
 };
 use gradient_db::lookup::by_id;
 use gradient_db::projects::can_start_project_work;
@@ -567,7 +567,10 @@ where
                     &ci.db.web_db,
                     &ci.db,
                     &task,
-                    base_branch_name,
+                    PullRequestBranches {
+                        base_branch_name,
+                        pull_request_branch_key: &branch,
+                    },
                     &commit_hash,
                     head_repository.as_deref(),
                     path_filter_check_deadline.saturating_duration_since(Instant::now()),

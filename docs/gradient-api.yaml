@@ -19926,7 +19926,6 @@ components:
       - branch
       - latest_is_failure
       - skippable_target_failures
-      - retry_passed_count
       - paths
       properties:
         id:
@@ -19943,9 +19942,6 @@ components:
           - 'null'
           format: date-time-local
         skippable_target_failures:
-          type: integer
-          format: int32
-        retry_passed_count:
           type: integer
           format: int32
         paths:
