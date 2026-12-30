@@ -287,7 +287,6 @@ impl Scheduler {
             return Ok(());
         };
 
-        use gradient_ci::StartedBy;
         let created = gradient_ci::trigger::fan_out_expansion(
             db,
             &task,
@@ -296,10 +295,7 @@ impl Scheduler {
                 branch: sidecar.base_branch,
             },
             matched,
-            eval.trigger,
-            eval.started_by
-                .map(StartedBy::User)
-                .or(eval.started_by_api_key_id.map(StartedBy::ApiKey)),
+            &eval,
         )
         .await?;
         debug!(%evaluation_id, count = created.len(), "fanned out input_update expansion");

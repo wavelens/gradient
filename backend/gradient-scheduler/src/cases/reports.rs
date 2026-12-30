@@ -4024,8 +4024,14 @@ async fn reprocessing_kept_updates_changes_nothing() {
             case.evaluations().await.len(),
             case.messages(e1).await,
         ));
+        for evaluation in case.evaluations().await {
+            if evaluation.id != e1 {
+                case.abort_evaluation(evaluation.id).await;
+            }
+        }
     }
     assert_eq!(saved[0].1.len(), 1);
+    assert_eq!(saved[0].4, 3);
     assert_eq!(saved[0], saved[1]);
     case.check("both rounds").await;
 

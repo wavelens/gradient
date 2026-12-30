@@ -12,7 +12,7 @@ use gradient_entity::evaluation::{EvaluationKind, EvaluationStatus};
 use gradient_types::input::vec_to_hex;
 use gradient_types::*;
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, ConnectionTrait, DbErr, EntityTrait, IntoActiveModel,
+    ActiveModelTrait, ColumnTrait, Condition, ConnectionTrait, DbErr, EntityTrait, IntoActiveModel,
     QueryFilter, TransactionSession, TransactionTrait,
 };
 
@@ -272,8 +272,7 @@ pub async fn fan_out_expansion<C: ConnectionTrait + TransactionTrait>(
     task: &MTask,
     start: InputUpdateStart,
     matched: Vec<String>,
-    trigger: Option<TaskTriggerId>,
-    started_by: Option<StartedBy>,
+    expanding_evaluation: &MEvaluation,
 ) -> Result<Vec<EvaluationId>, TriggerError> {
     let transaction = db.begin().await?;
     lock_task_row_for_trigger_apply(&transaction, task.id).await?;
@@ -282,15 +281,19 @@ pub async fn fan_out_expansion<C: ConnectionTrait + TransactionTrait>(
         .copied()
         .map(i32::from)
         .collect();
-    let active = EEvaluation::find()
+    let active_or_newer = EEvaluation::find()
         .filter(CEvaluation::Task.eq(task.id))
         .filter(CEvaluation::Kind.eq(EvaluationKind::InputUpdate))
-        .filter(CEvaluation::Status.is_in(active_codes))
+        .filter(
+            Condition::any()
+                .add(CEvaluation::Status.is_in(active_codes))
+                .add(CEvaluation::CreatedAt.gt(expanding_evaluation.created_at)),
+        )
         .all(&transaction)
         .await?;
-    let active_ids: Vec<EvaluationId> = active.iter().map(|e| e.id).collect();
-    let active_targets: std::collections::BTreeSet<String> = EEvaluationInputUpdate::find()
-        .filter(CEvaluationInputUpdate::Evaluation.is_in(active_ids))
+    let active_or_newer_ids: Vec<EvaluationId> = active_or_newer.iter().map(|e| e.id).collect();
+    let existing_targets: std::collections::BTreeSet<String> = EEvaluationInputUpdate::find()
+        .filter(CEvaluationInputUpdate::Evaluation.is_in(active_or_newer_ids))
         .all(&transaction)
         .await?
         .into_iter()
@@ -302,7 +305,7 @@ pub async fn fan_out_expansion<C: ConnectionTrait + TransactionTrait>(
 
     let mut created = Vec::new();
     for input in matched {
-        if active_targets.contains(&input) {
+        if existing_targets.contains(&input) {
             continue;
         }
         created.push(
@@ -312,8 +315,8 @@ pub async fn fan_out_expansion<C: ConnectionTrait + TransactionTrait>(
                 start.clone(),
                 vec![input],
                 false,
-                trigger,
-                started_by,
+                expanding_evaluation.trigger,
+                StartedBy::from_evaluation(expanding_evaluation),
             )
             .await?,
         );
