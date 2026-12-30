@@ -8,8 +8,8 @@ use super::Cli;
 use super::cli::{
     BuildArgs, CacheArgs, DatabaseArgs, EvalArgs, ExecArgs, GcArgs, GitHubTokenArgs,
     GradientCiArgs, HttpArgs, LogArgs, MetricsArgs, NarArgs, NarStoreKind, OutboundConnectionArgs,
-    PermissionsArgs, ProtoArgs, PullRequestsArgs, RegistrationArgs, SchedulerArgs, SecretsArgs,
-    SentryArgs, ServerArgs, SshArgs, StateArgs, TrustArgs, UploadArgs,
+    PermissionsArgs, ProtoArgs, PullRequestsArgs, RegistrationArgs, SbomArgs, SchedulerArgs,
+    SecretsArgs, SentryArgs, ServerArgs, SshArgs, StateArgs, TrustArgs, UploadArgs,
 };
 use ipnet::IpNet;
 use std::path::{Component, Path, PathBuf};
@@ -302,6 +302,7 @@ pub struct RuntimeConfig {
     pub state: StateArgs,
     pub permissions: PermissionsArgs,
     pub registration: RegistrationArgs,
+    pub sbom: SbomArgs,
     pub trust: TrustArgs,
     pub gradient_ci: GradientCiArgs,
     pub ssh: SshArgs,
@@ -344,6 +345,7 @@ impl RuntimeConfig {
             state: cli.state.clone(),
             permissions: cli.permissions.clone(),
             registration: cli.registration.clone(),
+            sbom: cli.sbom.clone(),
             trust: cli.trust.clone(),
             gradient_ci: cli.gradient_ci.clone(),
             ssh: cli.ssh.clone(),

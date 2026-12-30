@@ -7,7 +7,7 @@
 use chrono::NaiveDateTime;
 use sea_orm::entity::prelude::*;
 
-use crate::ids::{ProjectId, TeamId, UserId};
+use crate::ids::{ProjectId, ServerInstanceId, TeamId, UserId};
 
 #[derive(Clone, Default, PartialEq, DeriveEntityModel)]
 #[sea_orm(table_name = "project")]
@@ -30,6 +30,8 @@ pub struct Model {
     pub owner_team: Option<TeamId>,
     pub enable_nix_channels: bool,
     pub git_credential_hosts: Vec<String>,
+    pub deleting_server_instance: Option<ServerInstanceId>,
+    pub deleting_run_id: Option<Uuid>,
 }
 
 impl std::fmt::Debug for Model {
@@ -52,6 +54,8 @@ impl std::fmt::Debug for Model {
             .field("owner_team", &self.owner_team)
             .field("enable_nix_channels", &self.enable_nix_channels)
             .field("git_credential_hosts", &self.git_credential_hosts)
+            .field("deleting_server_instance", &self.deleting_server_instance)
+            .field("deleting_run_id", &self.deleting_run_id)
             .finish()
     }
 }

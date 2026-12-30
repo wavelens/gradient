@@ -110,6 +110,15 @@ pub fn segment_covers(pattern_segment: &str, name: &str) -> bool {
     covers(&segment(pattern_segment), name)
 }
 
+pub fn glob_matches(globs: &[String], name: &str) -> bool {
+    let covers = |glob: &str| segment_covers(glob, name);
+    if globs.iter().filter_map(|g| g.strip_prefix('!')).any(covers) {
+        return false;
+    }
+    let mut included = globs.iter().filter(|g| !g.starts_with('!')).peekable();
+    included.peek().is_none() || included.any(|g| covers(g))
+}
+
 fn segment(pattern_segment: &str) -> Seg {
     match pattern_segment {
         "*" => Seg::Any,
@@ -555,5 +564,52 @@ mod matches_tests {
         for (pattern, attr, expected) in cases {
             assert_eq!(m(pattern, attr), expected, "{pattern} vs {attr}");
         }
+    }
+
+    #[test]
+    fn glob_patterns_match_lists_and_wildcards() {
+        assert!(glob_matches(&[], "main"));
+        assert!(glob_matches(&[], "anything"));
+
+        let globs = vec!["main".to_string()];
+        assert!(glob_matches(&globs, "main"));
+        assert!(!glob_matches(&globs, "develop"));
+
+        let globs = vec!["main".to_string(), "release/*".to_string()];
+        assert!(glob_matches(&globs, "main"));
+        assert!(glob_matches(&globs, "release/1.0"));
+        assert!(!glob_matches(&globs, "develop"));
+
+        let feature = vec!["feature/*".to_string()];
+        assert!(glob_matches(&feature, "feature/my-branch"));
+        assert!(glob_matches(&feature, "feature/nested/branch"));
+        assert!(!glob_matches(&feature, "bugfix/my-branch"));
+        assert!(glob_matches(&["*".to_string()], "main"));
+        assert!(glob_matches(&["*".to_string()], ""));
+        assert!(glob_matches(&["**".to_string()], "a/b"));
+        assert!(glob_matches(&["re*se/*.x".to_string()], "release/v1.x"));
+        assert!(!glob_matches(&["re*se/*.x".to_string()], "release/v1.y"));
+        assert!(glob_matches(&["*-hotfix".to_string()], "-hotfix"));
+    }
+
+    #[test]
+    fn exclusion_patterns_skip_matching_names() {
+        let all_but_main = vec!["!main".to_string()];
+        assert!(!glob_matches(&all_but_main, "main"));
+        assert!(glob_matches(&all_but_main, "develop"));
+        assert!(glob_matches(&all_but_main, "feature/main"));
+
+        let releases_without_rc = vec!["!release/*-rc*".to_string(), "release/*".to_string()];
+        assert!(glob_matches(&releases_without_rc, "release/1.0"));
+        assert!(!glob_matches(&releases_without_rc, "release/1.0-rc1"));
+        assert!(!glob_matches(&releases_without_rc, "develop"));
+
+        assert!(!glob_matches(&["*".to_string(), "!*".to_string()], "main"));
+    }
+
+    #[test]
+    fn branch_glob_with_many_stars_finishes_quickly_and_does_not_match() {
+        let pattern = vec!["*a*a*a*a*a*a*a*a*a*a*a*a*a*a*b".to_string()];
+        assert!(!glob_matches(&pattern, &"a".repeat(60)));
     }
 }

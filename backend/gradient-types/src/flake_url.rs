@@ -350,6 +350,19 @@ pub fn parse_owner_repo(repository_url: &str) -> Option<(String, String)> {
     Some((owner.to_string(), repo.to_string()))
 }
 
+pub fn repo_identity(url: &str) -> Option<String> {
+    parse_owner_repo(url).map(|(owner, repo)| format!("{owner}/{repo}").to_ascii_lowercase())
+}
+
+pub fn event_repo_matches_task(event_repo_urls: &[String], task_repository: &str) -> bool {
+    repo_identity(task_repository).is_some_and(|target| {
+        event_repo_urls
+            .iter()
+            .filter_map(|url| repo_identity(url))
+            .any(|identity| identity == target)
+    })
+}
+
 pub fn check_flake_dir(dir: &str) -> Result<(), InputError> {
     if dir.split('/').all(is_plain_name_segment) {
         Ok(())

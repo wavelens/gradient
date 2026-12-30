@@ -120,6 +120,10 @@ mod m20270415_000000_replace_skip_rules_with_path_wildcards;
 mod m20270416_000000_create_eval_task_cost;
 mod m20270417_000000_create_derivation_text_tables;
 mod m20270418_000000_disable_vacuum_truncate_on_churn_tables;
+mod m20270420_000000_create_sbom_facts;
+mod m20270420_000001_create_products_and_releases;
+mod m20270420_000002_grant_edit_products;
+mod m20270420_000003_task_and_project_add_deleting_server_instance;
 pub mod sql_on_one_connection;
 
 pub struct UpgradeFloor {
@@ -334,6 +338,10 @@ impl MigratorTrait for Migrator {
             Box::new(m20270416_000000_create_eval_task_cost::Migration),
             Box::new(m20270417_000000_create_derivation_text_tables::Migration),
             Box::new(m20270418_000000_disable_vacuum_truncate_on_churn_tables::Migration),
+            Box::new(m20270420_000000_create_sbom_facts::Migration),
+            Box::new(m20270420_000001_create_products_and_releases::Migration),
+            Box::new(m20270420_000002_grant_edit_products::Migration),
+            Box::new(m20270420_000003_task_and_project_add_deleting_server_instance::Migration),
         ]
     }
 }

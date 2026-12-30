@@ -32,12 +32,14 @@ pub mod repository_address;
 pub use gradient_api_types::Paginated;
 pub use gradient_secret as secret;
 pub mod triggers;
+pub mod version_compare;
 pub mod waiting_reason;
 pub mod wildcard;
 
 mod entity_aliases;
 mod io;
 mod nix_cache;
+mod user_or_api_key;
 
 pub use self::actions::{ActionConfig, ActionType, PatchGeneratorKind, PrGranularity, VerifyGate};
 pub use self::cli::{
@@ -45,7 +47,7 @@ pub use self::cli::{
     ExecArgs, GcArgs, GitHostSoftwareChoice, GitHubAppArgs, GitHubTokenArgs,
     GiteaOAuth2ApplicationArgs, GradientCiArgs, HttpArgs, LogArgs, MetricsArgs, NarArgs,
     NarStoreKind, NixStoreArgs, OidcArgs, OutboundConnectionArgs, PermissionsArgs, ProtoArgs,
-    PullRequestsArgs, RegistrationArgs, S3Args, SchedulerArgs, ScimArgs, ScoringPolicy,
+    PullRequestsArgs, RegistrationArgs, S3Args, SbomArgs, SchedulerArgs, ScimArgs, ScoringPolicy,
     SecretsArgs, SentryArgs, ServerArgs, SshArgs, StateArgs, StorageKindArgs, TrustArgs,
     UploadArgs, in_any, parse_cidr_list,
 };
@@ -76,6 +78,7 @@ pub use self::triggers::{
     ChangedFilePathFilter, ConcurrencyPolicy, MissingChannelBranchError, TaskKind, TriggerConfig,
     TriggerConfigError, TriggerType,
 };
+pub use self::user_or_api_key::UserOrApiKey;
 pub use self::waiting_reason::{EvalCapability, ExecUnmet, UnmetRequirement, WaitingReason};
 pub use self::wildcard::*;
 pub use gradient_secret::{SecretBytes, SecretString};
@@ -104,6 +107,8 @@ pub struct Cli {
     pub permissions: PermissionsArgs,
     #[command(flatten)]
     pub registration: RegistrationArgs,
+    #[command(flatten)]
+    pub sbom: SbomArgs,
     #[command(flatten)]
     pub trust: TrustArgs,
     #[command(flatten)]

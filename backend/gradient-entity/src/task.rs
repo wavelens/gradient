@@ -9,7 +9,8 @@ use sea_orm::entity::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::ids::{
-    EvaluationId, GitHostConnectionId, ProjectGitRepositoryId, ProjectId, TaskId, UserId,
+    EvaluationId, GitHostConnectionId, ProjectGitRepositoryId, ProjectId, ServerInstanceId, TaskId,
+    UserId,
 };
 pub use gradient_api_types::{ConcurrencyPolicy, ConfiguredPathRule, PathChangeRule, TaskKind};
 
@@ -54,6 +55,8 @@ pub struct Model {
     pub report_status: bool,
     pub kind: TaskKind,
     pub channel_branch: Option<String>,
+    pub deleting_server_instance: Option<ServerInstanceId>,
+    pub deleting_run_id: Option<Uuid>,
     pub source_repository: Option<ProjectGitRepositoryId>,
 }
 
