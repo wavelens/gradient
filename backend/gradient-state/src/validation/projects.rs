@@ -8,8 +8,14 @@ use super::helpers::{EntityLookup, ErrorCollector};
 use super::tasks::{
     find_declared_git_host_connection_for_task, format_unknown_connection_name_error_message,
 };
-use crate::config::StateProject;
+use crate::config::{CustomLicenseConfig, FilePatternConfig, LockFileReaderConfig, StateProject};
 use gradient_db::project_git_repository::MAX_REPOSITORIES_PER_PROJECT;
+use gradient_db::sbom::pgp_key_check::check_public_key;
+use gradient_db::sbom::settings_checks::{
+    check_contact, check_file_pattern, check_license_ref, check_name, check_pname,
+    validate_reader_settings_json,
+};
+use gradient_db::sbom::settings_reads::MAX_SBOM_ENTRIES_PER_KIND;
 use gradient_types::https_git_url_host::{
     normalize_bare_https_git_host, normalize_git_credential_hosts,
 };
@@ -78,6 +84,7 @@ pub(super) fn validate(lookup: &EntityLookup, errors: &mut ErrorCollector) {
         validate_project_https_git_credentials(project, errors);
         validate_git_credential_hosts(project, errors);
         validate_project_nix_channel_names(project, errors);
+        validate_project_sbom(project, errors);
         validate_project_task_repos(lookup, project, errors);
     }
 }
@@ -88,6 +95,142 @@ fn validate_project_nix_channel_names(project: &StateProject, errors: &mut Error
             errors.push(
                 format!("projects.{}.nix_channels.{name}", project.name),
                 error.to_string(),
+            );
+        }
+    }
+}
+
+fn validate_project_sbom(project: &StateProject, errors: &mut ErrorCollector) {
+    let sbom = &project.sbom;
+    let option = format!("projects.{}.sbom", project.name);
+    if let Some(manufacturer) = &sbom.manufacturer {
+        let option = format!("{option}.manufacturer");
+        let security_contact = manufacturer.security_contact.as_deref();
+        let report_encryption_key = manufacturer.report_encryption_key.as_deref();
+        for (field, checked) in [
+            ("name", check_name("The name", &manufacturer.name).map(drop)),
+            (
+                "contact",
+                check_contact("The contact", &manufacturer.contact).map(drop),
+            ),
+            (
+                "security_contact",
+                security_contact.map_or(Ok(()), |contact| {
+                    check_contact("The security contact", contact).map(drop)
+                }),
+            ),
+            (
+                "report_encryption_key",
+                report_encryption_key.map_or(Ok(()), |key| check_public_key(key).map(drop)),
+            ),
+        ] {
+            errors.record_input_error_at_field(format!("{option}.{field}"), checked);
+        }
+    }
+    for (list, length) in [
+        ("custom_licenses", sbom.custom_licenses.len()),
+        ("lock_file_parsers", sbom.lock_file_parsers.len()),
+        ("file_patterns", sbom.file_patterns.len()),
+    ] {
+        if length > MAX_SBOM_ENTRIES_PER_KIND {
+            let limit = MAX_SBOM_ENTRIES_PER_KIND;
+            errors.push(
+                format!("{option}.{list}"),
+                format!("A project can have at most {limit} of these entries"),
+            );
+        }
+    }
+    validate_project_licenses(&option, &sbom.custom_licenses, errors);
+    validate_project_lockfile_readers(&option, &sbom.lock_file_parsers, errors);
+    record_pattern_errors(&option, &sbom.file_patterns, errors);
+}
+
+fn validate_project_licenses(
+    option: &str,
+    licenses: &[CustomLicenseConfig],
+    errors: &mut ErrorCollector,
+) {
+    let mut refs_seen = HashSet::new();
+    for license in licenses {
+        let license_ref = &license.license_ref;
+        let option = format!("{option}.custom_licenses.{license_ref}");
+        errors.record_input_error_at_field(
+            format!("{option}.license_ref"),
+            check_license_ref(license_ref).map(drop),
+        );
+        errors.record_input_error_at_field(
+            format!("{option}.name"),
+            check_name("The name", &license.name).map(drop),
+        );
+        if !refs_seen.insert(license_ref.trim().to_lowercase()) {
+            errors.push(
+                format!("{option}.license_ref"),
+                format!(
+                    "State file has multiple declarations of license '{license_ref}' for this project"
+                ),
+            );
+        }
+    }
+}
+
+fn validate_project_lockfile_readers(
+    option: &str,
+    readers: &[LockFileReaderConfig],
+    errors: &mut ErrorCollector,
+) {
+    let mut files_seen = HashSet::new();
+    for reader in readers {
+        let option = format!("{option}.lock_file_parsers.{}", reader.name);
+        let pname = reader.pname.as_deref();
+        for (field, checked) in [
+            ("name", check_name("The name", &reader.name).map(drop)),
+            (
+                "file_pattern",
+                check_file_pattern(&reader.file_pattern).map(drop),
+            ),
+            ("pname", check_pname(pname).map(drop)),
+            (
+                "settings",
+                validate_reader_settings_json(reader.settings.as_ref()).map(drop),
+            ),
+        ] {
+            errors.record_input_error_at_field(format!("{option}.{field}"), checked);
+        }
+        if reader.settings.is_some() && reader.wasm_path.is_some() {
+            errors.push(
+                format!("{option}.wasm_path"),
+                "The reader of the lock file can accept either `settings` or `wasm_path`, never both.",
+            );
+        }
+        let files = (
+            reader.file_pattern.trim().to_lowercase(),
+            pname.map(str::trim),
+        );
+        if !files_seen.insert(files) {
+            errors.push(
+                format!("{option}.file_pattern"),
+                "Other lock file readers in this project already read the same file",
+            );
+        }
+    }
+}
+
+fn record_pattern_errors(
+    option: &str,
+    patterns: &[FilePatternConfig],
+    errors: &mut ErrorCollector,
+) {
+    let mut patterns_seen = HashSet::new();
+    for pattern in patterns {
+        let file_pattern = &pattern.file_pattern;
+        let option = format!("{option}.file_patterns.{file_pattern}.file_pattern");
+        errors.record_input_error_at_field(&option, check_file_pattern(file_pattern).map(drop));
+        if !patterns_seen.insert(file_pattern.trim().to_lowercase()) {
+            errors.push(
+                option,
+                format!(
+                    "Multiple declarations of the file pattern \"{file_pattern}\" for this project appear in the state file"
+                ),
             );
         }
     }

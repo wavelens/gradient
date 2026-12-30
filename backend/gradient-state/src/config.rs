@@ -5,6 +5,7 @@
  */
 
 use crate::validation::ValidationError;
+use gradient_api_types::{ProductRequest, TextLockReadSettings};
 use gradient_entity::project_cache::CacheSubscriptionMode;
 use gradient_entity::proxy_added_workers::DEFAULT_MAX_ADDED_WORKERS;
 use gradient_git_host::repository_fit::GitHostConnectionAddress;
@@ -81,6 +82,8 @@ pub struct StateProject {
     pub teams: Vec<StateProjectTeam>,
     #[serde(default)]
     pub owner_team: Option<String>,
+    #[serde(default)]
+    pub sbom: SbomConfig,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -157,6 +160,92 @@ pub struct StateTask {
     pub kind: TaskKind,
     #[serde(default)]
     pub channel_branch: Option<String>,
+    #[serde(default)]
+    pub products: Vec<ProductConfig>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SbomConfig {
+    #[serde(default)]
+    pub manufacturer: Option<ManufacturerConfig>,
+    #[serde(default)]
+    pub custom_licenses: Vec<CustomLicenseConfig>,
+    #[serde(default)]
+    pub lock_file_parsers: Vec<LockFileReaderConfig>,
+    #[serde(default)]
+    pub file_patterns: Vec<FilePatternConfig>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ManufacturerConfig {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub contact: String,
+    #[serde(default)]
+    pub security_contact: Option<String>,
+    #[serde(default)]
+    pub report_encryption_key: Option<String>,
+    #[serde(default)]
+    pub signing_cache: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CustomLicenseConfig {
+    pub license_ref: String,
+    pub name: String,
+    pub text_file: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LockFileReaderConfig {
+    pub name: String,
+    pub file_pattern: String,
+    #[serde(default)]
+    pub pname: Option<String>,
+    #[serde(default)]
+    pub settings: Option<TextLockReadSettings>,
+    #[serde(default)]
+    pub wasm_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FilePatternConfig {
+    pub file_pattern: String,
+    #[serde(default)]
+    pub executable: bool,
+    #[serde(default)]
+    pub archive: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProductConfig {
+    pub name: String,
+    pub packages: Vec<String>,
+    #[serde(default)]
+    pub tag_patterns: Vec<String>,
+    #[serde(default)]
+    pub next_release_branch: Option<String>,
+    #[serde(default)]
+    pub publish_only_when_complete: bool,
+    #[serde(default)]
+    pub attach_to_git_host_release: bool,
+    #[serde(default)]
+    pub public_page: bool,
+}
+
+impl ProductConfig {
+    pub(crate) fn to_product_request(&self) -> ProductRequest {
+        ProductRequest {
+            name: Some(self.name.clone()),
+            packages: Some(self.packages.clone()),
+            tag_patterns: Some(self.tag_patterns.clone()),
+            next_release_branch: Some(self.next_release_branch.clone()),
+            publish_only_when_complete: Some(self.publish_only_when_complete),
+            attach_to_git_host_release: Some(self.attach_to_git_host_release),
+            public_page: Some(self.public_page),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

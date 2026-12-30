@@ -4,12 +4,15 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-use super::DynError;
-use super::{StateApplicator, StateFileManagedUserIdsByUsername};
+use super::{DynError, StateApplicator, StateFileManagedUserIdsByUsername, WarningWriters};
 use crate::config::StateConfiguration;
 use gradient_db::build_request_task::is_build_request_task;
 use gradient_db::git_host_connections::{
     GitHostConnectionOwnerByDatabaseId, delete_connection_and_enable_task_polling,
+};
+use gradient_db::products::{
+    DeleteRefusal, ProductOwner, count_published_sboms_for_task_or_project,
+    delete_task_or_project_with_published_sboms,
 };
 use gradient_db::rows::delete_row_if_unreferenced;
 use gradient_db::users::{
@@ -22,6 +25,8 @@ use gradient_types::*;
 use sea_orm::sea_query::{Expr, Query};
 use sea_orm::{ActiveModelTrait, ColumnTrait, Condition, EntityTrait, QueryFilter, Set};
 use std::collections::{HashMap, HashSet};
+
+const DELETED_PRODUCT_WARNING_RELEASE_LIMIT: usize = 20;
 
 /// Each set is built from the value's `name` field, the same field every `apply_*`
 /// writes. The attrset key would unmanage or delete rows whose Nix `name` was overridden away from
@@ -70,12 +75,60 @@ macro_rules! unmark_managed {
     }};
 }
 
+macro_rules! unmark_managed_outside_state {
+    ($db:expr, $entity:ident, $projects:expr) => {
+        $entity::Entity::update_many()
+            .col_expr($entity::Column::Managed, Expr::value(false))
+            .filter($entity::Column::Managed.eq(true))
+            .filter($entity::Column::Project.in_subquery($projects))
+            .exec($db)
+            .await?
+    };
+}
+
+pub(super) fn log_kept_editable_entry(kind: &str, name: &str, published_sboms: u64) {
+    if published_sboms > 0 {
+        tracing::warn!(
+            kind,
+            name,
+            published_sboms,
+            "The state file stopped declaring this entry. Published SBOMs need to stay available, so the server kept the entry. Users can now edit this entry."
+        );
+    } else {
+        tracing::info!(
+            kind,
+            name,
+            "The state file stopped declaring this entry. Users can now change the entry."
+        );
+    }
+}
+
+pub(super) fn log_deleted_products(kind: &str, name: &str, releases: &[MProductRelease]) {
+    if releases.is_empty() {
+        tracing::info!(kind, name, "Deleted managed entity");
+        return;
+    }
+    let versions: Vec<&str> = releases
+        .iter()
+        .take(DELETED_PRODUCT_WARNING_RELEASE_LIMIT)
+        .map(|release| release.version.as_deref().unwrap_or("next release"))
+        .collect();
+    tracing::warn!(
+        kind,
+        name,
+        deleted_releases = releases.len(),
+        versions = versions.join(", "),
+        "The state file has stopped declaring this entry. The server deleted the entry together with its releases and their answers. A new name in the state file counts as a new entry."
+    );
+}
+
 impl<'a> StateApplicator<'a> {
     pub(crate) async fn unmark_removed_entities(
         &self,
         config: &StateConfiguration,
         delete_state: bool,
         state_users: &StateFileManagedUserIdsByUsername,
+        warning_writers: &mut WarningWriters,
     ) -> Result<(), DynError> {
         let ManagedKeepSets {
             project_names,
@@ -102,7 +155,31 @@ impl<'a> StateApplicator<'a> {
 
         let db = self.db;
 
-        unmark_managed!(db, project, project_names, name, delete_state, "project");
+        let managed_projects = project::Entity::find()
+            .filter(project::Column::Managed.eq(true))
+            .all(db)
+            .await?;
+        for managed in managed_projects {
+            if project_names.contains(&managed.name) {
+                continue;
+            }
+            let owner = ProductOwner::Project(managed.id);
+            let name = managed.name.clone();
+            if !self
+                .delete_missing_or_keep_editable(
+                    owner,
+                    "project",
+                    &name,
+                    delete_state,
+                    warning_writers,
+                )
+                .await?
+            {
+                let mut active: project::ActiveModel = managed.into();
+                active.managed = Set(false);
+                active.update(db).await?;
+            }
+        }
         unmark_managed!(db, cache, cache_names, name, delete_state, "cache");
         self.delete_undeclared_api_keys(&config.api_keys, state_users)
             .await?;
@@ -121,8 +198,14 @@ impl<'a> StateApplicator<'a> {
         unmark_managed!(db, team, team_names, name, delete_state, "team");
         self.make_retained_parent_children_editable().await?;
 
-        self.unmark_removed_tasks(&task_keys, &project_name_by_id, delete_state)
-            .await?;
+        self.unmark_removed_tasks(
+            &task_keys,
+            &project_name_by_id,
+            delete_state,
+            warning_writers,
+        )
+        .await?;
+        self.make_unmanaged_sbom_items_editable().await?;
         self.delete_removed_repositories(config, &project_name_by_id)
             .await?;
         let team_name_by_id: HashMap<TeamId, String> = team::Entity::find()
@@ -334,6 +417,7 @@ impl<'a> StateApplicator<'a> {
         task_keys: &HashSet<(&str, &str)>,
         project_name_by_id: &HashMap<ProjectId, String>,
         delete_state: bool,
+        warning_writers: &mut WarningWriters,
     ) -> Result<(), DynError> {
         let managed_tasks = task::Entity::find()
             .filter(task::Column::Managed.eq(true))
@@ -349,17 +433,81 @@ impl<'a> StateApplicator<'a> {
             if task_keys.contains(&(project_name, managed.name.as_str())) {
                 continue;
             }
-            let task_name = managed.name.clone();
-            if delete_state {
-                task::Entity::delete_by_id(managed.id).exec(self.db).await?;
-                tracing::info!(project = %project_name, task = %task_name, "Deleted managed task");
-            } else {
+            let owner = ProductOwner::Task {
+                task: managed.id,
+                project: managed.project,
+            };
+            let name = format!("{project_name}/{}", managed.name);
+            if !self
+                .delete_missing_or_keep_editable(
+                    owner,
+                    "task",
+                    &name,
+                    delete_state,
+                    warning_writers,
+                )
+                .await?
+            {
                 let mut active: task::ActiveModel = managed.into();
                 active.managed = Set(false);
                 active.update(self.db).await?;
-                tracing::info!(project = %project_name, task = %task_name, "Unmarked managed task");
             }
         }
+        Ok(())
+    }
+
+    async fn delete_missing_or_keep_editable(
+        &self,
+        owner: ProductOwner,
+        kind: &'static str,
+        name: &str,
+        delete_state: bool,
+        warning_writers: &mut WarningWriters,
+    ) -> Result<bool, DynError> {
+        let published_sboms = if delete_state {
+            match delete_task_or_project_with_published_sboms(self.db, owner, 0).await? {
+                Err(DeleteRefusal::PublishedSbomsExist { count }) => count,
+                Err(DeleteRefusal::DeleteInProgress | DeleteRefusal::NotFoundOrNotInProject) => {
+                    return Ok(true);
+                }
+                Ok(releases) => {
+                    let name = name.to_owned();
+                    warning_writers.push(Box::new(move || {
+                        log_deleted_products(kind, &name, &releases);
+                    }));
+                    return Ok(true);
+                }
+            }
+        } else {
+            count_published_sboms_for_task_or_project(self.db, owner).await?
+        };
+        log_kept_editable_entry(kind, name, published_sboms);
+        Ok(false)
+    }
+
+    async fn make_unmanaged_sbom_items_editable(&self) -> Result<(), DynError> {
+        let projects = || {
+            Query::select()
+                .column(project::Column::Id)
+                .from(project::Entity)
+                .and_where(project::Column::Managed.eq(false))
+                .to_owned()
+        };
+        let tasks = Query::select()
+            .column(task::Column::Id)
+            .from(task::Entity)
+            .and_where(task::Column::Managed.eq(false))
+            .to_owned();
+        product::Entity::update_many()
+            .col_expr(product::Column::Managed, Expr::value(false))
+            .filter(product::Column::Managed.eq(true))
+            .filter(product::Column::Task.in_subquery(tasks))
+            .exec(self.db)
+            .await?;
+        unmark_managed_outside_state!(self.db, manufacturer, projects());
+        unmark_managed_outside_state!(self.db, custom_license, projects());
+        unmark_managed_outside_state!(self.db, lock_file_parser, projects());
+        unmark_managed_outside_state!(self.db, project_file_pattern, projects());
         Ok(())
     }
 

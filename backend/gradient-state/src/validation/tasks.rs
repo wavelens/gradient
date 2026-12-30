@@ -7,6 +7,7 @@
 use super::helpers::{EntityLookup, ErrorCollector};
 use crate::config::{StateAction, StateGitHostConnection, StateTask};
 use crate::provisioning::build_trigger_config;
+use gradient_ci::product_releases::check_product_values;
 use gradient_types::git_host::GitHostConnectionOwner;
 use gradient_types::input::check_allowed_uri_prefix_has_remote_nix_scheme;
 use gradient_types::input::check_task_name;
@@ -138,6 +139,25 @@ pub(super) fn validate(lookup: &EntityLookup, errors: &mut ErrorCollector) {
         validate_task_git_host_connection_reference(lookup, task, errors);
         validate_nix_channel_triggers(lookup, task, errors);
         validate_build_and_publish_channel_branch(task, errors);
+        validate_task_products(task, errors);
+    }
+}
+
+fn validate_task_products(task: &StateTask, errors: &mut ErrorCollector) {
+    let mut names_seen = HashSet::new();
+    for product in &task.products {
+        let name = &product.name;
+        let option = format!("tasks.{}.products.{name}", task.name);
+        errors.record_input_error_at_field(
+            &option,
+            check_product_values(product.to_product_request()),
+        );
+        if !names_seen.insert(name.trim()) {
+            errors.push(
+                format!("{option}.name"),
+                format!("State file: product \"{name}\" declared more than once for this task."),
+            );
+        }
     }
 }
 

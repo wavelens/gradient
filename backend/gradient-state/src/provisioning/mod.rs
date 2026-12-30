@@ -31,6 +31,7 @@ pub(crate) use lookups::{
 };
 
 pub(crate) type DynError = Box<dyn std::error::Error>;
+pub(crate) type WarningWriters = Vec<Box<dyn FnOnce() + Send>>;
 
 pub(super) async fn apply_state_to_database(
     db: &DatabaseConnection,
@@ -43,6 +44,9 @@ pub(super) async fn apply_state_to_database(
 ) -> Result<Vec<gradient_db::status::TransitionChange>, DynError> {
     tracing::info!("Applying state to database");
 
+    let mut warning_writers = WarningWriters::new();
+    let wasm_bytes_by_path =
+        entities::load_wasm_programs(db, &config.projects, &mut warning_writers).await?;
     let transaction = db.begin().await?;
     gradient_db::state_file_lock::acquire_apply_lock(&transaction).await?;
     let app = StateApplicator {
@@ -117,12 +121,35 @@ pub(super) async fn apply_state_to_database(
             "Another server with a different state file is active. This server kept all entries that its own state file doesn't declare. Specify the same state file for all servers on this database."
         );
     } else {
-        app.unmark_removed_entities(config, settings.delete_state, &state_users)
-            .await?;
+        app.unmark_removed_entities(
+            config,
+            settings.delete_state,
+            &state_users,
+            &mut warning_writers,
+        )
+        .await?;
     }
+    let delete_missing_rows = server_with_other_state.is_none();
+    app.apply_task_products(
+        &config.tasks,
+        delete_missing_rows,
+        settings.delete_state,
+        &mut warning_writers,
+    )
+    .await?;
+    app.apply_project_sbom_settings(
+        &config.projects,
+        &wasm_bytes_by_path,
+        delete_missing_rows,
+        &mut warning_writers,
+    )
+    .await?;
     crate::url_credential_migration::move_credentials_from_urls(&transaction, crypt_secret_file)
         .await?;
     transaction.commit().await?;
+    for write in warning_writers {
+        write();
+    }
 
     tracing::info!("State applied successfully");
     Ok(transitions)
