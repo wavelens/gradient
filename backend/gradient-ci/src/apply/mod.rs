@@ -26,7 +26,7 @@ pub use changed_paths::{
     should_fire_trigger_for_path_filter,
 };
 pub use gates::park_storage_full;
-pub use skipped_attributes::skipped_attributes_for_pull_request;
+pub use skipped_attributes::{PullRequestBranches, skipped_attributes_for_pull_request};
 
 #[derive(Debug)]
 #[allow(

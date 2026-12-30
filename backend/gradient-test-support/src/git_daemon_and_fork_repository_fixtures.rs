@@ -87,3 +87,26 @@ pub fn create_forked_repository_with_base_commit_and_fork_commit_and_return_fork
     run_git(served, &["clone", "-q", base_path, fork_path]);
     write_file_and_commit(&fork, fork_file)
 }
+
+pub fn rebase_pull_request_branch(
+    repository: &Path,
+    base_file: &str,
+    pull_request_file: &str,
+    file_added_to_main: &str,
+) -> [String; 2] {
+    std::fs::create_dir_all(repository).unwrap();
+    run_git(repository, &["init", "-q", "-b", "main"]);
+    run_git(
+        repository,
+        &["config", "uploadpack.allowAnySHA1InWant", "true"],
+    );
+    write_file_and_commit(repository, base_file);
+    run_git(repository, &["checkout", "-q", "-b", "feature"]);
+    let before = write_file_and_commit(repository, pull_request_file);
+    run_git(repository, &["checkout", "-q", "main"]);
+    write_file_and_commit(repository, file_added_to_main);
+    run_git(repository, &["checkout", "-q", "feature"]);
+    run_git(repository, &["rebase", "-q", "main"]);
+    let after = run_git(repository, &["rev-parse", "HEAD"]);
+    [before, after]
+}

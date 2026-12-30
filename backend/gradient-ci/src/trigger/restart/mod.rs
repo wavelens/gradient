@@ -95,7 +95,7 @@ where
         is_from_fork_pull_request: prev_eval.is_from_fork_pull_request,
         pr_base_branch_name: prev_eval.pr_base_branch_name.clone(),
         skipped_attributes: prev_eval.skipped_attributes.clone(),
-        original_created_at: prev_eval.original_created_at,
+        original_created_at: prev_eval.original_created_at.or(Some(prev_eval.created_at)),
         started_by: Some(started_by),
         walk_mode: prev_eval.walk_mode,
         building_started_at: (!retry_must_walk_again).then_some(now),

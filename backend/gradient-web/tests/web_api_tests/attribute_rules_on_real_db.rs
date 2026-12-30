@@ -129,7 +129,6 @@ async fn an_editor_sets_a_rule_and_the_list_shows_it_with_the_learned_results() 
             "latest_is_failure": false,
             "gradient_last_counted_at": null,
             "skippable_target_failures": 0,
-            "retry_passed_count": 0,
             "paths": [{
                 "path": "docs",
                 "rule": "ignore_path_changes",

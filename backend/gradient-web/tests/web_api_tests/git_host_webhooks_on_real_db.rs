@@ -12,8 +12,10 @@
 use axum_test::{TestResponse, TestServer};
 use gradient_ci::actions::encrypt_secret_with_file;
 use gradient_db::attribute_build_learning::{repository_key_with_flake_dir, save_target_learning};
+use gradient_entity::build::BuildStatus;
 use gradient_entity::{
-    commit, evaluation, git_host_connection, project_git_repository, task, task_trigger,
+    build_job, commit, derivation, derivation_build, entry_point, evaluation, git_host_connection,
+    project_git_repository, task, task_trigger,
 };
 use gradient_fixtures::database::TestDatabase;
 use gradient_fixtures::ids::{project_id, task_id, user_id};
@@ -21,7 +23,7 @@ use gradient_fixtures::rows;
 use gradient_fixtures::test_date;
 use gradient_test_support::git_daemon_and_fork_repository_fixtures::{
     create_forked_repository_with_base_commit_and_fork_commit_and_return_fork_head_commit_hash,
-    start_git_daemon_on_free_loopback_port_serving_base_directory,
+    rebase_pull_request_branch, start_git_daemon_on_free_loopback_port_serving_base_directory,
 };
 use gradient_test_support::state::TestState;
 use gradient_test_support::web::bearer;
@@ -2616,24 +2618,16 @@ async fn an_installation_event_for_a_declared_installation_links_no_task_and_kee
     db.finish().await;
 }
 
-#[tokio::test]
-async fn a_pull_request_skips_only_attributes_that_its_changed_files_often_left_working() {
-    let secret = "webhook-secret-plaintext";
-    let served = tempfile::tempdir().unwrap();
-    let head =
-        create_forked_repository_with_base_commit_and_fork_commit_and_return_fork_head_commit_hash(
-            served.path(),
-            "src/main.rs",
-            "docs/guide.md",
-        );
-    let (_daemon, daemon_url) =
-        start_git_daemon_on_free_loopback_port_serving_base_directory(served.path());
-    let url = format!("{daemon_url}/test-org/repo");
+async fn start_server_with_pr_task(
+    secret: &str,
+    url: &str,
+    passing_target_commit: git2::Oid,
+) -> WebhookTestRealDatabaseHttpServerAndGiteaConnection {
     let s =
         create_test_database_with_user_project_task_gitea_webhook_secret_push_trigger_and_http_server(
             secret,
             "http://127.0.0.1",
-            &url,
+            url,
             ChangedFilePathFilter::default(),
             Some(project_id()),
         )
@@ -2667,6 +2661,7 @@ async fn a_pull_request_skips_only_attributes_that_its_changed_files_often_left_
         ("checks.x86_64-linux.enough-builds", 30, now),
         ("checks.x86_64-linux.failing", 30, now),
         ("checks.x86_64-linux.too-few-builds", 29, now),
+        ("checks.x86_64-linux.without-commit", 30, now),
         (
             "checks.x86_64-linux.outdated",
             30,
@@ -2677,12 +2672,14 @@ async fn a_pull_request_skips_only_attributes_that_its_changed_files_often_left_
         let learning = MAttributeBuildLearning {
             id: AttributeBuildLearningId::now_v7(),
             project: project_id(),
-            repository: repository_key_with_flake_dir(&url).unwrap(),
+            repository: repository_key_with_flake_dir(url).unwrap(),
             branch: branch_key::branch("main"),
             attribute: attribute.into(),
             created_at: test_date(),
             gradient_last_counted_at: Some(counted_at),
             latest_is_failure: attribute.ends_with("failing"),
+            latest_build_commit_hash: (!attribute.ends_with("without-commit"))
+                .then(|| passing_target_commit.as_bytes().to_vec()),
             ..Default::default()
         };
         let docs = MAttributePathResult {
@@ -2700,8 +2697,20 @@ async fn a_pull_request_skips_only_attributes_that_its_changed_files_often_left_
             .unwrap()
         );
     }
+    s
+}
+
+async fn post_signed_pull_request_webhook(
+    s: &WebhookTestRealDatabaseHttpServerAndGiteaConnection,
+    secret: &str,
+    url: &str,
+    head_repository: &str,
+    head: &str,
+    action: &str,
+) {
+    let clone_url = url.replace("test-org/repo", head_repository);
     let body = json!({
-        "action": "opened",
+        "action": action,
         "number": 7,
         "pull_request": {
             "number": 7,
@@ -2709,10 +2718,7 @@ async fn a_pull_request_skips_only_attributes_that_its_changed_files_often_left_
             "head": {
                 "sha": head,
                 "ref": "feature",
-                "repo": {
-                    "full_name": "external/repo",
-                    "clone_url": format!("{daemon_url}/external/repo"),
-                },
+                "repo": { "full_name": head_repository, "clone_url": clone_url },
             },
             "base": { "sha": "0".repeat(40), "ref": "main" },
         },
@@ -2720,19 +2726,95 @@ async fn a_pull_request_skips_only_attributes_that_its_changed_files_often_left_
         "sender": { "login": "contributor" },
     })
     .to_string();
-
-    let res = post_signed_gitea_webhook_with_event_name(
+    post_signed_gitea_webhook_with_event_name(
         &s.server,
         &format!("/api/v1/hooks/{}", s.connection.id),
         "pull_request",
         secret,
         body.as_bytes(),
     )
-    .await;
+    .await
+    .assert_status_ok();
+}
 
-    res.assert_status_ok();
+async fn store_finished_build_for_attribute(
+    db: &TestDatabase,
+    evaluation: EvaluationId,
+    attribute: &str,
+    status: BuildStatus,
+) {
+    let conn = db.connection();
+    let derivation = gradient_db::rows::insert::<derivation::Entity, _>(
+        &conn,
+        rows::derivation_named(DerivationId::now_v7(), attribute),
+    )
+    .await
+    .unwrap()
+    .id;
+    let derivation_build = gradient_db::rows::insert::<derivation_build::Entity, _>(
+        &conn,
+        derivation_build::Model {
+            id: DerivationBuildId::now_v7(),
+            derivation,
+            status,
+            created_at: test_date(),
+            updated_at: test_date(),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap()
+    .id;
+    gradient_db::rows::insert::<build_job::Entity, _>(
+        &conn,
+        build_job::Model {
+            id: BuildJobId::now_v7(),
+            evaluation,
+            derivation,
+            derivation_build,
+            score_breakdown: json!({}),
+            created_at: test_date(),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    gradient_db::rows::insert::<entry_point::Entity, _>(
+        &conn,
+        entry_point::Model {
+            id: EntryPointId::now_v7(),
+            task: task_id(),
+            evaluation,
+            derivation,
+            eval: attribute.into(),
+            created_at: test_date(),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_pull_request_skips_only_attributes_that_its_changed_files_often_left_working() {
+    let secret = "webhook-secret-plaintext";
+    let served = tempfile::tempdir().unwrap();
+    let head =
+        create_forked_repository_with_base_commit_and_fork_commit_and_return_fork_head_commit_hash(
+            served.path(),
+            "src/main.rs",
+            "docs/guide.md",
+        );
+    let (_daemon, daemon_url) =
+        start_git_daemon_on_free_loopback_port_serving_base_directory(served.path());
+    let url = format!("{daemon_url}/test-org/repo");
+    let base = commit_id(&served.path().join("test-org/repo"), "main");
+    let s = start_server_with_pr_task(secret, &url, base).await;
+
+    post_signed_pull_request_webhook(&s, secret, &url, "external/repo", &head, "opened").await;
+
     let evaluations = s.db.rows::<evaluation::Entity>().await;
-    assert_eq!(evaluations.len(), 1, "{}", res.text());
+    assert_eq!(evaluations.len(), 1);
     assert_eq!(
         evaluations[0].skipped_attributes,
         ["checks.x86_64-linux.enough-builds"]
@@ -2748,17 +2830,132 @@ async fn a_pull_request_skips_only_attributes_that_its_changed_files_often_left_
         task_id()
     ))
     .await;
-    post_signed_gitea_webhook_with_event_name(
-        &s.server,
-        &format!("/api/v1/hooks/{}", s.connection.id),
-        "pull_request",
-        secret,
-        body.as_bytes(),
-    )
-    .await
-    .assert_status_ok();
+    post_signed_pull_request_webhook(&s, secret, &url, "external/repo", &head, "opened").await;
     let evaluations = s.db.rows::<evaluation::Entity>().await;
     assert_eq!(evaluations.len(), 1);
     assert!(evaluations[0].skipped_attributes.is_empty());
     s.db.finish().await;
+}
+
+fn commit_id(repository: &std::path::Path, revision: &str) -> git2::Oid {
+    git2::Repository::open(repository)
+        .unwrap()
+        .revparse_single(revision)
+        .unwrap()
+        .id()
+}
+
+async fn skipped_attributes_after_rebase(
+    pull_request_file: &str,
+    file_added_to_main: &str,
+    builds_before_rebase: &[(&str, BuildStatus)],
+) -> Vec<String> {
+    let secret = "webhook-secret-plaintext";
+    let served = tempfile::tempdir().unwrap();
+    let [before, after] = rebase_pull_request_branch(
+        &served.path().join("test-org/repo"),
+        "src/main.rs",
+        pull_request_file,
+        file_added_to_main,
+    );
+    let (_daemon, daemon_url) =
+        start_git_daemon_on_free_loopback_port_serving_base_directory(served.path());
+    let url = format!("{daemon_url}/test-org/repo");
+    let base = commit_id(&served.path().join("test-org/repo"), "main~1");
+    let s = start_server_with_pr_task(secret, &url, base).await;
+
+    post_signed_pull_request_webhook(&s, secret, &url, "test-org/repo", &before, "opened").await;
+    let first = s.db.rows::<evaluation::Entity>().await.remove(0);
+    for (attribute, status) in builds_before_rebase {
+        store_finished_build_for_attribute(&s.db, first.id, attribute, *status).await;
+    }
+
+    post_signed_pull_request_webhook(&s, secret, &url, "test-org/repo", &after, "synchronized")
+        .await;
+    let rebased =
+        s.db.rows::<evaluation::Entity>()
+            .await
+            .into_iter()
+            .find(|evaluation| evaluation.id != first.id)
+            .unwrap();
+    s.db.finish().await;
+    rebased.skipped_attributes
+}
+
+#[tokio::test]
+async fn a_rebase_skips_attributes_that_passed_before_and_rarely_break_from_the_new_files() {
+    let passed = [
+        ("checks.x86_64-linux.enough-builds", BuildStatus::Completed),
+        ("checks.x86_64-linux.too-few-builds", BuildStatus::Completed),
+    ];
+    assert_eq!(
+        skipped_attributes_after_rebase("src/new.rs", "docs/guide.md", &passed).await,
+        ["checks.x86_64-linux.enough-builds"]
+    );
+    assert!(
+        skipped_attributes_after_rebase("src/new.rs", "src/other.rs", &passed)
+            .await
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn a_rebase_builds_attributes_that_failed_or_did_not_finish_before() {
+    for status in [BuildStatus::DependencyFailed, BuildStatus::Building] {
+        assert!(
+            skipped_attributes_after_rebase(
+                "src/new.rs",
+                "docs/guide.md",
+                &[("checks.x86_64-linux.enough-builds", status)]
+            )
+            .await
+            .is_empty(),
+            "{status:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn target_branch_commits_without_a_passed_build_count_as_changes_of_the_pull_request() {
+    for (file_added_to_main, expected) in [
+        ("src/other.rs", [].as_slice()),
+        ("docs/new.md", &["checks.x86_64-linux.enough-builds"]),
+    ] {
+        let secret = "webhook-secret-plaintext";
+        let served = tempfile::tempdir().unwrap();
+        let repository = served.path().join("test-org/repo");
+        let [_, head] = rebase_pull_request_branch(
+            &repository,
+            "src/main.rs",
+            "docs/guide.md",
+            file_added_to_main,
+        );
+        let (_daemon, daemon_url) =
+            start_git_daemon_on_free_loopback_port_serving_base_directory(served.path());
+        let url = format!("{daemon_url}/test-org/repo");
+        let s = start_server_with_pr_task(secret, &url, commit_id(&repository, "main~1")).await;
+
+        post_signed_pull_request_webhook(&s, secret, &url, "test-org/repo", &head, "opened").await;
+
+        let evaluation = s.db.rows::<evaluation::Entity>().await.remove(0);
+        assert_eq!(
+            evaluation.skipped_attributes, expected,
+            "{file_added_to_main}"
+        );
+        s.db.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn a_failure_in_the_pull_request_outweighs_a_passed_build_on_the_target_branch() {
+    let attribute = "checks.x86_64-linux.enough-builds";
+    for (status, expected) in [
+        (BuildStatus::FailedPermanent, [].as_slice()),
+        (BuildStatus::Aborted, &[attribute]),
+    ] {
+        let skipped =
+            skipped_attributes_after_rebase("docs/guide.md", "docs/new.md", &[(attribute, status)])
+                .await;
+        assert_eq!(skipped, expected, "{status:?}");
+    }
 }
