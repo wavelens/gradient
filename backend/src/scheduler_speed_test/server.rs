@@ -234,6 +234,9 @@ pub(crate) async fn start_worker_server(
     .context("the router builds")?;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let address = listener.local_addr()?;
+    let listener = axum::serve::ListenerExt::tap_io(listener, |stream| {
+        gradient_util::net::disable_nagle(stream);
+    });
     let stopped = state.shutdown.token();
     state.shutdown.spawn(async move {
         axum::serve(
