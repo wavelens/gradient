@@ -11,10 +11,12 @@ use tracing::warn;
 
 const SLOW_SAVE_DURATION: Duration = Duration::from_secs(5);
 const SLOW_DISK_WARNING_INTERVAL: Duration = Duration::from_secs(60);
+#[cfg(not(test))]
 static LAST_SLOW_DISK_WARNING: Mutex<Option<Instant>> = Mutex::new(None);
 
 #[cfg(test)]
 thread_local! {
+    static LAST_SLOW_DISK_WARNING: Mutex<Option<Instant>> = const { Mutex::new(None) };
     static DISK_DELAY: std::cell::Cell<Duration> =
         const { std::cell::Cell::new(Duration::ZERO) };
 }
@@ -25,19 +27,24 @@ pub(crate) async fn warn_when_saving_is_slow<T>(save: impl Future<Output = T>) -
     tokio::time::sleep(DISK_DELAY.get()).await;
     let saved = save.await;
     let waited = started.elapsed();
-    if waited > SLOW_SAVE_DURATION && slow_disk_warning_is_due(Instant::now()) {
-        warn!(
-            seconds = waited.as_secs(),
-            "Saving an upload took longer than 5 seconds because the disk of this server is slow. Uploads and builds wait for the disk."
-        );
+    if waited > SLOW_SAVE_DURATION {
+        #[cfg(not(test))]
+        let is_due = slow_disk_warning_is_due(&LAST_SLOW_DISK_WARNING, Instant::now());
+        #[cfg(test)]
+        let is_due =
+            LAST_SLOW_DISK_WARNING.with(|last| slow_disk_warning_is_due(last, Instant::now()));
+        if is_due {
+            warn!(
+                seconds = waited.as_secs(),
+                "Saving an upload took longer than 5 seconds because the disk of this server is slow. Uploads and builds wait for the disk."
+            );
+        }
     }
     saved
 }
 
-fn slow_disk_warning_is_due(now: Instant) -> bool {
-    let mut last = LAST_SLOW_DISK_WARNING
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
+fn slow_disk_warning_is_due(last: &Mutex<Option<Instant>>, now: Instant) -> bool {
+    let mut last = last.lock().unwrap_or_else(PoisonError::into_inner);
     let due = last.is_none_or(|at| now.duration_since(at) >= SLOW_DISK_WARNING_INTERVAL);
     if due {
         *last = Some(now);
@@ -47,7 +54,7 @@ fn slow_disk_warning_is_due(now: Instant) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::DISK_DELAY;
+    use super::{DISK_DELAY, warn_when_saving_is_slow};
     use crate::{NarStore, PartialStore};
     use bytes::Bytes;
     use std::sync::{Arc, Mutex};
@@ -83,6 +90,9 @@ mod tests {
         let partials = PartialStore::new(directory.path().join("partial")).unwrap();
         let lines = LogLines::default();
         let writer = lines.clone();
+        // With a single subscriber, tracing only asks the thread that reaches a log line first.
+        // A slow save in another test could then disable the warning here.
+        let _second_subscriber = tracing::Dispatch::new(tracing_subscriber::registry());
         let _subscriber = tracing::subscriber::set_default(
             tracing_subscriber::fmt()
                 .with_ansi(false)
@@ -112,6 +122,18 @@ mod tests {
         DISK_DELAY.set(Duration::from_secs(4));
         save_batch("a").await;
         assert_eq!(lines.take(), Vec::<String>::new());
+
+        std::thread::spawn(|| {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .start_paused(true)
+                .build()
+                .unwrap();
+            DISK_DELAY.set(Duration::from_secs(7));
+            runtime.block_on(warn_when_saving_is_slow(async {}));
+        })
+        .join()
+        .unwrap();
 
         DISK_DELAY.set(Duration::from_secs(7));
         save_batch("b").await;
