@@ -109,6 +109,7 @@ impl RustOutputFolder {
             };
             let version = package_folder.join(newest.to_string());
             let sizes = SavedVersionSizes::read(&version)
+                .filter(|sizes| sizes.current_bytes > 0)
                 .filter(|sizes| sizes.current_bytes / 2 <= sizes.first_bytes);
             if let Some(sizes) = sizes {
                 copy_folder(&version.join("files"), &mounted_folder).await?;
@@ -183,6 +184,10 @@ impl RustOutputFolder {
 impl CompilerOutputCopy {
     pub fn mounted_folder(&self) -> PathBuf {
         self.folder.path.join("files")
+    }
+
+    pub fn was_restored_from_saved_build(&self) -> bool {
+        self.first_size_bytes.is_some()
     }
 
     pub async fn save(self) -> Result<()> {
@@ -345,6 +350,17 @@ mod tests {
             .copy_latest_saved_output(&[package.to_owned()], Some(package))
             .await
             .unwrap()
+    }
+
+    #[tokio::test]
+    async fn an_empty_saved_folder_does_not_count_as_a_saved_build() {
+        let (_dir, files) = open();
+        for (content, restored) in [("", false), ("x", false), ("", true)] {
+            let copy = private_copy(&files, "main").await;
+            assert_eq!(copy.was_restored_from_saved_build(), restored);
+            std::fs::write(copy.mounted_folder().join("file"), content).unwrap();
+            copy.save().await.unwrap();
+        }
     }
 
     async fn save_mebibytes(files: &RustOutputFolder, package: &str, mebibytes: usize) {

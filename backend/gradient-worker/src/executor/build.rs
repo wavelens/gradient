@@ -519,21 +519,22 @@ impl SharedLocalBuildInputs<'_> {
 
         let result = self.build_package_once(Some(&inputs), updater, abort).await;
         let IncrementalBuildInputs { copy, save_to, .. } = inputs;
-        match &result {
-            Ok(built) if built.used_compile_cache => {
+        match result {
+            Ok(mut built) if built.used_compile_cache => {
+                built.used_compile_cache = copy.was_restored_from_saved_build();
                 if let Err(error) = copy.save().await {
                     warn!(drv = %drv_path, error = %format!("{error:#}"), "failed to save the compiler files of the build");
                 }
-                return result;
+                return Ok(built);
             }
-            Ok(_) => {
+            Ok(built) => {
                 copy.discard_private_copy().await;
-                return result;
+                return Ok(built);
             }
             Err(error) => {
                 copy.discard_private_copy().await;
                 if error.kind == BuildFailureKind::Aborted {
-                    return result;
+                    return Err(error);
                 }
             }
         }
@@ -1295,8 +1296,7 @@ mod tests {
             async fn save_as(&mut self, folder: &str) {
                 let cache = self.task.compile_cache.as_mut().unwrap();
                 let earlier = cache.cache_dir.replace(folder.to_owned());
-                let result = self.finish(success(SuccessStatus::Built)).await;
-                assert!(result.unwrap().used_compile_cache);
+                self.finish(success(SuccessStatus::Built)).await.unwrap();
                 self.task.compile_cache.as_mut().unwrap().cache_dir = earlier;
             }
 
@@ -1426,11 +1426,11 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn passed_cached_build_reports_the_cache() {
+        async fn only_a_build_with_files_of_an_earlier_build_reports_the_cache() {
             let mut test = SavedOutputTest::new().await;
-            for expected in ["1", "12"] {
+            for (expected, used) in [("1", false), ("12", true)] {
                 let built = test.finish(success(SuccessStatus::Built)).await.unwrap();
-                assert!(built.used_compile_cache);
+                assert_eq!(built.used_compile_cache, used);
                 assert_eq!(test.saved_builds(), [expected]);
                 assert_eq!(test.building(), 0);
             }
