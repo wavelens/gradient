@@ -112,9 +112,11 @@ sequenceDiagram
 - The server can store each batch in the graph and move each startable build to `Queued` right away.
 - Consecutive `EvalResult` batches of a job, already waiting in the session queue, reach the graph writer together. Limits of the merge: 5000 derivations, and no other event in between.
 - The server can check waiting `EvalResult` batches ahead of their turn, at most 4 at a time. The check can compare each `.drv` text with the hash in the store path. Rows stay unchanged. The batch transaction can store the texts later. Batches with separately uploaded `.drv` files keep the check in message order.
-- Workers can send at most 128 `EvalResult` updates per job with no `EvalResultAcknowledged` reply (since 80). Acknowledged updates no longer use server memory. The server can also acknowledge updates that failed to save, and updates from earlier assignments. Evaluation queries and uploads continue while the graph writer is busy.
+- Workers can have at most 128 unsaved `EvalResult` updates per job (since 80) and at most 256 MiB of them per server. The server can answer each update with `EvalResultAcknowledged` and its `result_number` after the save. Evaluation queries and uploads continue while the graph writer is busy.
+- Workers hold each `EvalResult` until its acknowledgement. They resend the remaining ones after a [reconnect](connection.md#server-restart), before `JobCompleted`. A second save of the same batch changes nothing.
+- A result can lead to a failed evaluation when the server can't save it. The acknowledgement follows after that. The server can close the session without an acknowledgement when it can't store that failure either.
+- A result of a job that the session does not hold leads to `AbortJob` instead.
 - Evaluations in `EvaluatingFlake` or `EvaluatingDerivation` turn `Building` on `JobCompleted`.
-- The server can compare `sent_result_count` of `JobCompleted` with the number of `EvalResult` updates it received. Evaluations with a lost result fail as `Transient` and start again.
 - `EvalResult` errors (no derivation matched, a failed listing) become error messages. Error messages fail the evaluation at the end.
 
 ## Build Jobs

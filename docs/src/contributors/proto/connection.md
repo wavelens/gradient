@@ -153,7 +153,7 @@ Running builds and evaluations survive a lost connection and a server restart. Q
 | Worker | Keeps its running jobs. Reconnects with backoff that starts at 1 s, doubles each try, and caps at 60 s |
 | Worker | Appends `LogChunk` payloads to `/var/lib/gradient-worker/job-logs/` while detached or paused by `SetJobLogPaused`. At most 1 GiB of unsent log per job. Older bytes give way to one `bytes of log dropped` marker line |
 | Worker | Queues every other job report in memory. Only the newest `BuildProgress` or `EvalProgress` of a job stays in the queue |
-| Worker | Queues again every `JobCompleted` and `JobFailed` sent during the lost session. A dead socket can swallow them unnoticed. An `AbortJob` or a new assignment of the job drops the copy |
+| Worker | Keeps every `EvalResult` until its `EvalResultAcknowledged` (since 80) and every `JobCompleted` and `JobFailed` until the end of the session. A dead socket can swallow them unnoticed. The next session can carry the kept messages again, in order, with results before the final report. An `AbortJob` or a new assignment of the job drops all of them |
 | Worker | Performs a full handshake, then sends `RunningJobs` with the assignment of each running job, an empty list included |
 | Worker | Sends the queued reports first. Replays each buffered log next to the job loop, from the offset already sent |
 | Worker | The worker can send its store summary and then one `JobLimit` for each kind |

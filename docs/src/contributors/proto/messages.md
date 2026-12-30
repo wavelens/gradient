@@ -52,7 +52,7 @@ The message definitions live in `backend/gradient-wire/src/messages` and cover e
 | `WorkerDecision` | Server response for each worker the proxy listed, either accepted or refused with a reason (since 79). Accepted workers can obtain a requested single-use sign-in token, except in sessions that the server opened to the proxy. | `answers` |
 | `QueuedAndRunningWork` | Totals of the queued work per architecture and of the running work per worker ID, sent to a proxy (since 79) | `queued`, `running` |
 | `SetJobLogPaused` | Pause or resume the log of one job (since 80). The worker can store paused log lines on disk and send them in order after the end of the pause. | `job_id`, `hold_logs_back` |
-| `EvalResultAcknowledged` | The server finished processing exactly one evaluation result for a job (since 80). The server saved, refused, or failed to save that result. Workers treat all three outcomes as confirmed. A worker can have at most 128 results per job without this acknowledgement. | `job_id` |
+| `EvalResultAcknowledged` | The server saved exactly one evaluation result of a job, or marked its evaluation as failed (since 80). Workers keep a result until this message and send it again after a reconnect. A worker can have at most 128 results per job without this acknowledgement. | `job_id`, `result_number` (the number from the `EvalResult`) |
 
 ## Worker -> Server
 
@@ -71,7 +71,7 @@ The message definitions live in `backend/gradient-wire/src/messages` and cover e
 | `AssignJobResponse` | Accepts or declines an `AssignJob` | `job_id`, `accepted`, `reason`, `job_limit_exceeded` (since 75) |
 | `ClusterSignal` | Sends a control message to a single member (`to` set) or to all other members (`to` unset) of a started attempt | `attempt`, `to`, `payload` |
 | `JobUpdate` | Report job progress. `EvalResult` can use the bulk lane at the same point as `JobCompleted`, with batches up to `worker.eval.chunkBytes` (default 512 KiB). All other variants use the control lane. | `job_id`, `assignment_id`, `update` |
-| `JobCompleted` (bulk) | Mark the job complete. Carry the phase timeline. Use the bulk lane after logs and uploads of this job and before logs and uploads of all other jobs. | `job_id`, `assignment_id`, `spans`, `sent_result_count` (number of `EvalResult` updates of an evaluation, `None` for older workers and other jobs) |
+| `JobCompleted` (bulk) | Mark the job complete. Carry the phase timeline. Use the bulk lane after logs and uploads of this job and before logs and uploads of all other jobs. | `job_id`, `assignment_id`, `spans` |
 | `JobFailed` (bulk) | Mark a job failed and carry the metrics of the failed build. Same place in the bulk lane as `JobCompleted` | `job_id`, `assignment_id`, `error`, `kind`, `missing_paths`, `spans`, `metrics` |
 | `BuildProgress` | Reports bytes and paths for a build's prefetch, download or upload | `job_id`, `assignment_id`, `build_id`, `phase`, `bytes_done`, `bytes_total`, `paths_done`, `paths_total` |
 | `EvalProgress` | Reports flake input downloads or live thunks of an eval job, at most once per second | `job_id`, `assignment_id`, `progress` |
