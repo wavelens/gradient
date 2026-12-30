@@ -12,9 +12,11 @@ pub use folders::{CompilerOutputCopy, RustOutputFolder};
 
 pub const COMPILER_OUTPUT_MOUNT_PATH: &str = "/gradient-cache";
 
-pub struct IncrementalBuild {
-    pub output_folder: RustOutputFolder,
-    pub incremental: bool,
+pub fn is_valid_folder_name(name: &str) -> bool {
+    (1..=64).contains(&name.len())
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
 }
 
 pub fn cargo_saved_output_script(folder: &str, incremental: bool) -> String {
@@ -144,6 +146,18 @@ mod tests {
             .chain(files)
             .copied()
             .collect()
+    }
+
+    #[test]
+    fn folder_names_have_lowercase_letters_and_digits_only() {
+        let longest = "a".repeat(64);
+        for valid in ["a", "7", "main0123", &longest] {
+            assert!(is_valid_folder_name(valid), "{valid}");
+        }
+        let too_long = "a".repeat(65);
+        for invalid in ["", "../x", "a-b", "A", "a b", "\u{e4}", &too_long] {
+            assert!(!is_valid_folder_name(invalid), "{invalid}");
+        }
     }
 
     #[test]

@@ -24,6 +24,7 @@ use gradient_wire::messages::{ClientMessage, RunningAssignment};
 use gradient_wire::traits::WorkerStore;
 use tracing::{info, warn};
 
+use crate::compiler_cache::RustOutputFolder;
 use crate::config::WorkerConfig;
 use crate::connection_state::{Connected, Disconnected, Side};
 #[cfg(feature = "exec")]
@@ -234,10 +235,12 @@ pub(crate) async fn build_executor(config: &WorkerConfig) -> Result<JobExecutor>
         (config.eval.request_timeout > 0)
             .then(|| std::time::Duration::from_secs(config.eval.request_timeout)),
     );
+    let rust_output_folder = open_rust_output_folder(config);
     start_pool_refresh_and_cache_cleanup(
         store.clone(),
         config.eval_cache_dir().into(),
         config.eval.max_eval_cache_mb.saturating_mul(1024 * 1024),
+        rust_output_folder.clone(),
     );
     let gcroots = crate::nix::gcroots::GcRootKeeper::new(
         &config.gcroots_dir,
@@ -278,14 +281,25 @@ pub(crate) async fn build_executor(config: &WorkerConfig) -> Result<JobExecutor>
             cpu_core_score: config.cpu_core_score(),
         },
         unpack_dir,
+        rust_output_folder,
     );
     Ok(executor)
+}
+
+fn open_rust_output_folder(config: &WorkerConfig) -> Option<RustOutputFolder> {
+    let folder = config.build.compile_cache_dir.clone()?;
+    RustOutputFolder::open(folder, config.build.max_compiler_cache_mb)
+        .inspect_err(|error| {
+            warn!(%error, "Opening the folder for the compile cache failed. Builds run without a cache.");
+        })
+        .ok()
 }
 
 fn start_pool_refresh_and_cache_cleanup(
     store: LocalNixStore,
     eval_cache_dir: PathBuf,
     max_eval_cache_bytes: u64,
+    rust_output_folder: Option<RustOutputFolder>,
 ) {
     #[expect(
         clippy::disallowed_methods,
@@ -308,6 +322,11 @@ fn start_pool_refresh_and_cache_cleanup(
                     warn!(error = %e, "Can't delete cache files from old evaluations.");
                 }
                 Err(e) => warn!(error = %e, "Can't delete cache files from old evaluations."),
+            }
+            if let Some(folder) = &rust_output_folder
+                && let Err(error) = folder.trim_unused_files().await
+            {
+                warn!(error = %format!("{error:#}"), "failed to delete unused compiler files");
             }
         }
     });
@@ -464,6 +483,7 @@ pub(crate) fn test_executor_with_store(
         },
         WorkerUnpackDir::clear_and_lock_process_folder(&config.nar_unpack_dir())
             .expect("unpack folder"),
+        None,
     )
 }
 

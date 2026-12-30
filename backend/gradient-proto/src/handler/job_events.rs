@@ -1086,6 +1086,7 @@ impl SchedulerJobEvents {
                 outputs,
                 metrics,
                 substituted,
+                used_compile_cache: _,
             } => {
                 if let Err(e) = scheduler
                     .handle_build_output(peer_id, job_id, outputs, metrics, substituted)
@@ -1301,6 +1302,7 @@ mod tests {
                 outputs: Vec::new(),
                 metrics: None,
                 substituted: false,
+                used_compile_cache: false,
             },
         }
     }

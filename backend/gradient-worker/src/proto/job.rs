@@ -697,12 +697,14 @@ impl JobUpdater {
         outputs: Vec<BuildOutput>,
         metrics: Option<BuildMetrics>,
         substituted: bool,
+        used_compile_cache: bool,
     ) -> Result<()> {
         self.send_update(JobUpdateKind::BuildOutput {
             build_id,
             outputs,
             metrics,
             substituted,
+            used_compile_cache,
         })
         .await
     }
@@ -1088,6 +1090,7 @@ impl JobReporter for JobUpdater {
             outputs,
             metrics,
             substituted,
+            used_compile_cache: false,
         })
         .await
     }

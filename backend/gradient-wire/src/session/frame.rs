@@ -102,6 +102,10 @@ impl<M: WireMessage> std::fmt::Debug for Redacted<'_, M> {
     }
 }
 
+#[allow(
+    clippy::large_enum_variant,
+    reason = "Connections each create one value of this type and destructure it right away. The size of that value doesn't matter."
+)]
 pub enum FirstMessage {
     Worker(ClientMessage),
     Server(ServerMessage),

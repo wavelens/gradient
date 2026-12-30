@@ -1911,6 +1911,38 @@ fn build_spec_closure_fields_round_trip_at_job_limits_version_and_are_dropped_be
 }
 
 #[test]
+fn compile_cache_fields_round_trip_at_v80_and_default_at_v79() {
+    use crate::codec::{from_bytes, to_bytes};
+    use crate::types::{BuildSpec, CompileCache, JobUpdateKind};
+
+    let spec = BuildSpec {
+        compile_cache: Some(CompileCache {
+            cache_folder_names: vec!["pr1".into(), "main".into()],
+            cache_dir: Some("pr1".into()),
+            incremental: true,
+        }),
+        ..Default::default()
+    };
+    let report = |used_compile_cache| JobUpdateKind::BuildOutput {
+        build_id: "b".into(),
+        outputs: vec![],
+        metrics: None,
+        substituted: false,
+        used_compile_cache,
+    };
+    let spec_at =
+        |version| from_bytes::<BuildSpec>(to_bytes(&spec, version).unwrap(), version).unwrap();
+    let report_at = |version| {
+        from_bytes::<JobUpdateKind>(to_bytes(&report(true), version).unwrap(), version).unwrap()
+    };
+
+    assert_eq!(spec_at(80), spec);
+    assert_eq!(spec_at(79), BuildSpec::default());
+    assert_eq!(report_at(80), report(true));
+    assert_eq!(report_at(79), report(false));
+}
+
+#[test]
 fn inputs_committed_round_trips_and_uncommitted_input_paths_is_dropped_below_job_limits_version() {
     use crate::JOB_LIMITS_SINCE;
     use crate::codec::{EncodeError, from_bytes, to_bytes};

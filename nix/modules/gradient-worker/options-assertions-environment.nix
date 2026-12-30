@@ -14,6 +14,7 @@
     [ "exec" "allow" "ports" ]
     [ "exec" "virtiofsdBin" ]
     [ "build" "cgroup" ]
+    [ "build" "compileCacheDir" ]
   ];
 
   workerResourceProjectsOption = let

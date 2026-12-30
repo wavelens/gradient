@@ -333,6 +333,24 @@ in {
         '';
       };
 
+      compileCacheDir = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = if config.nix.settings.sandbox != false then "/var/cache/gradient-worker" else null;
+        defaultText = lib.literalExpression ''
+          if config.nix.settings.sandbox != false
+          then "/var/cache/gradient-worker"
+          else null
+        '';
+        example = "/srv/compiler-files";
+        description = ''
+          Folder for compiler files stored after a build. Builds for tasks with Enable Compile
+          Cache set start from these files. Allow the Nix daemon to mount a copy in the build
+          sandbox. Give every user access to the parent folder. The default is `null` when
+          {option}`nix.settings.sandbox` is `false`. Set `null` to disable the compile cache on
+          this worker.
+        '';
+      };
+
       oomScoreAdjust = lib.mkOption {
         type = lib.types.nullOr (lib.types.ints.between (-1000) 1000);
         default = 500;

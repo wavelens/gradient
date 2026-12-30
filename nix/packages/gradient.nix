@@ -69,6 +69,7 @@ let
       ../../backend/gradient-types/options.json
       ../../backend/gradient-util/private_networks.json
       ../../backend/gradient-worker/options.json
+      ../../backend/gradient-worker/src/compiler_cache/rust_setup.sh
       ../../backend/gradient-wire/schema
       ../../backend/gradient-ssh/testdata
       ../../backend/gradient-sops/tests/fixtures
