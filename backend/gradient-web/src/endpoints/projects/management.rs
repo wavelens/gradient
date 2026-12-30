@@ -28,7 +28,7 @@ use crate::endpoints::teams::management::lookup_team_id_by_name_if_user_is_team_
 use crate::error::{WebError, WebResult, require_create_permission};
 use crate::extractors::{JsonBody, Query};
 use crate::helpers::{OptionExt, ok_json, paginate};
-use crate::names::{ProjectDisplayName, ProjectName};
+use crate::names::{NameAvailabilityQuery, ProjectDisplayName, ProjectName};
 use crate::permissions::{Permission, PermissionMask, mask_grants, mask_to_vec};
 use crate::refusal::SharedRefusal;
 use crate::resource::Resource;
@@ -55,7 +55,6 @@ use gradient_types::*;
 use sea_orm::ActiveValue::Set;
 use sea_orm::{DatabaseTransaction, TransactionTrait};
 use serde::Serialize;
-use std::collections::HashMap;
 use std::sync::Arc;
 
 fn build_project_summary_from_row_teams_progress_and_caller(
@@ -142,15 +141,14 @@ fn build_project_response_api_body_from_project_owner_team_names_caller_role_and
     tag = "projects",
     summary = "Check project name availability",
     description = "Returns `true` if the caller can use the name. Returns `false` for a name in use and for a name that is reserved after a rename or deletion.",
-    params(("name" = Option<String>, Query)),
+    params(NameAvailabilityQuery),
     responses((status = OK, description = "Availability result", body = bool, content_type = "application/json"), WebError)
 )]
 pub async fn get_project_name_available(
     state: State<Arc<ServerState>>,
     Extension(user): Extension<MUser>,
-    Query(params): Query<HashMap<String, String>>,
+    Query(NameAvailabilityQuery { name }): Query<NameAvailabilityQuery>,
 ) -> WebResult<Json<BaseResponse<bool>>> {
-    let name = params.get("name").cloned().unwrap_or_default();
     let Ok(name) = ProjectName::try_from(name) else {
         return Ok(ok_json(false));
     };

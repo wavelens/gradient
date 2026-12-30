@@ -31,7 +31,7 @@ use crate::endpoints::projects::project_creation::{
 use crate::error::{WebError, WebResult};
 use crate::extractors::{JsonBody, Path, Query};
 use crate::helpers::{CreatedEntityResponse, OptionExt, ok_json, paginate};
-use crate::names::{TaskDisplayName, TaskName};
+use crate::names::{NameAvailabilityQuery, TaskDisplayName, TaskName};
 use crate::permissions::Permission;
 use crate::refusal::{Change, SharedRefusal};
 use crate::resource::Resource;
@@ -66,7 +66,6 @@ use gradient_util::http_base_url::remove_user_name_and_password_from_urls_in_err
 use sea_orm::ActiveValue::Set;
 use sea_orm::{DatabaseTransaction, TransactionTrait};
 use serde::Deserialize;
-use std::collections::HashMap;
 use std::sync::Arc;
 
 const TASK_RECENT_EVALUATION_RUN_COUNT: u64 = 5;
@@ -138,14 +137,13 @@ fn validate_extra_allowed_uri_prefixes(prefixes: Vec<String>) -> WebResult<Vec<S
     tag = "tasks",
     summary = "Check task name availability",
     description = "Returns `true` if no task with the given name exists in the project, `false` if it is already taken.",
-    params(("project" = String, Path), ("name" = String, Query)),
+    params(("project" = String, Path), NameAvailabilityQuery),
     responses((status = OK, description = "Availability result", body = bool, content_type = "application/json"), WebError)
 )]
 pub async fn get_task_name_available(
     ProjectScope { project, db, .. }: ProjectScope<Member>,
-    Query(params): Query<HashMap<String, String>>,
+    Query(NameAvailabilityQuery { name }): Query<NameAvailabilityQuery>,
 ) -> WebResult<Json<BaseResponse<bool>>> {
-    let name = params.get("name").cloned().unwrap_or_default();
     if check_task_name(&name).is_err() {
         return Ok(ok_json(false));
     }

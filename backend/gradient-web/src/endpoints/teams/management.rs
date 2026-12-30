@@ -13,7 +13,7 @@ use crate::authorization::{ApiKeyContext, MaybeApiKey, reject_api_key_authentica
 use crate::error::{WebError, WebResult, require_create_permission, require_superuser};
 use crate::extractors::{JsonBody, Query};
 use crate::helpers::{CreatedEntityResponse, listings_restricted_for_user, ok_json};
-use crate::names::TeamName;
+use crate::names::{NameAvailabilityQuery, TeamName};
 use crate::permissions::Permission;
 use crate::resource::Resource;
 use crate::scope::{AdminUnmanaged, Member, TeamScope};
@@ -29,7 +29,6 @@ use gradient_types::*;
 use sea_orm::ActiveValue::Set;
 use sea_orm::TransactionTrait;
 use serde::Serialize;
-use std::collections::HashMap;
 use std::sync::Arc;
 
 fn team_summary_from_team_row_and_role(team: MTeam, role: TeamRole) -> TeamSummary {
@@ -172,14 +171,13 @@ pub async fn get_all_teams(
     operation_id = "teamNameAvailable",
     tag = "teams",
     summary = "Check a team name",
-    params(("name" = String, Query)),
+    params(NameAvailabilityQuery),
     responses((status = OK, description = "Whether the name is valid and free", body = bool, content_type = "application/json"), WebError)
 )]
 pub async fn get_team_name_available(
     state: State<Arc<ServerState>>,
-    Query(params): Query<HashMap<String, String>>,
+    Query(NameAvailabilityQuery { name }): Query<NameAvailabilityQuery>,
 ) -> WebResult<Json<BaseResponse<bool>>> {
-    let name = params.get("name").cloned().unwrap_or_default();
     let Ok(name) = TeamName::try_from(name) else {
         return Ok(ok_json(false));
     };

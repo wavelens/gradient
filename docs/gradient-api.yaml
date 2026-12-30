@@ -4019,6 +4019,7 @@ paths:
         required: true
         schema:
           type: string
+          maxLength: 64
       responses:
         '200':
           description: Availability result
@@ -8873,9 +8874,10 @@ paths:
       parameters:
       - name: name
         in: query
-        required: false
+        required: true
         schema:
           type: string
+          maxLength: 64
       responses:
         '200':
           description: Availability result
@@ -11455,6 +11457,7 @@ paths:
         required: true
         schema:
           type: string
+          maxLength: 64
       responses:
         '200':
           description: Availability result
@@ -15174,6 +15177,7 @@ paths:
         required: true
         schema:
           type: string
+          maxLength: 64
       responses:
         '200':
           description: Whether the name is valid and free

@@ -182,7 +182,7 @@ expect_api_refusal(409, "PUT", "projects", token=token, body=json.dumps({
 assert api("GET", "projects/myproject", token=token)["id"] == project_id
 projects = api("GET", "projects", token=token)["items"]
 assert any(o["id"] == project_id for o in projects)
-api("GET", "project-name-available", token=token)
+assert api("GET", "project-name-available?name=unused", token=token) is True
 api("GET", "public-projects", token=token)
 api("PATCH", "projects/myproject", token=token, body=json.dumps({"display_name": "My Project 2"}))
 assert api("GET", "projects/myproject", token=token)["display_name"] == "My Project 2"
@@ -267,7 +267,7 @@ expect_api_refusal(400, "PATCH", "tasks/myproject/mytask", token=token,
     body=json.dumps({"keep_evaluations": 6}))  # above the server maximum
 expect_api_refusal(400, "PATCH", "tasks/myproject/mytask", token=token,
     body=json.dumps({"keep_evaluations": 0}))  # below the floor
-api("GET", "projects/myproject/task-name-available", token=token)
+assert api("GET", "projects/myproject/task-name-available?name=unused", token=token) is True
 api("GET", "tasks/myproject/mytask/details", token=token)
 api("PATCH", "tasks/myproject/mytask", token=token, body=json.dumps({"display_name": "MP2"}))
 page = api("GET", "tasks/myproject/mytask/entry-points", token=token)
@@ -339,7 +339,7 @@ expect_api_refusal(409, "PUT", "caches", token=token, body=json.dumps({
     "name": "maincache", "display_name": "Dup", "description": "d", "priority": 10}))  # duplicate name
 api("GET", "caches/maincache", token=token)
 assert any(c["name"] == "maincache" for c in api("GET", "caches", token=token)["items"])
-api("GET", "cache-name-available", token=token)
+assert api("GET", "cache-name-available?name=unused", token=token) is True
 api("GET", "public-caches", token=token)
 api("GET", "caches/maincache/public-key", token=token)
 api("GET", "caches/maincache/key", token=token)
