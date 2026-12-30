@@ -22777,6 +22777,7 @@ components:
       - prioritized
       - ifd
       - entry_points
+      - used_compile_cache
       properties:
         id:
           $ref: '#/components/schemas/BuildJobId'
@@ -22819,6 +22820,9 @@ components:
           type: array
           items:
             type: string
+        used_compile_cache:
+          type: boolean
+          description: True when the finished build started from saved compiler files of an earlier build. The output can differ from a build without these files.
     BuildJobId:
       type: string
       format: uuid
@@ -22942,6 +22946,7 @@ components:
       - created_at
       - updated_at
       - entry_points
+      - used_compile_cache
       properties:
         id:
           $ref: '#/components/schemas/BuildJobId'
@@ -22985,6 +22990,9 @@ components:
           type: array
           items:
             type: string
+        used_compile_cache:
+          type: boolean
+          description: True when the finished build started from saved compiler files of an earlier build. The output can differ from a build without these files.
     BusiestDay:
       type: object
       properties:

@@ -136,6 +136,10 @@ pub async fn get_build(
             Instant::now(),
         ),
         entry_points,
+        used_compile_cache: gradient_db::build_jobs::build_used_compile_cache(
+            &build_job,
+            &shared_build,
+        ),
     };
 
     Ok(ok_json(build_with_outputs))

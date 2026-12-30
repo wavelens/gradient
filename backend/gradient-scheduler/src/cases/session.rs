@@ -763,7 +763,7 @@ impl SchedulerCase {
         }
         let _ = self
             .scheduler
-            .handle_build_output(worker, key, outputs, metrics, substituted)
+            .handle_build_output(worker, key, outputs, metrics, substituted, false)
             .await;
     }
 

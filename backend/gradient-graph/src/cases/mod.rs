@@ -901,6 +901,7 @@ impl Case {
                 outputs,
                 metrics: None,
                 substituted,
+                used_compile_cache: false,
             })
             .await
             .expect("the build output report is written")

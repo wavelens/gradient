@@ -357,6 +357,10 @@ pub struct BuildWithOutputs {
     pub updated_at: chrono::NaiveDateTime,
     pub progress: Option<BuildProgress>,
     pub entry_points: Vec<String>,
+    /// True when the finished build started from saved compiler files of an earlier build. The output can differ from a build without these files.
+    #[serde(default)]
+    #[schema(required = true)]
+    pub used_compile_cache: bool,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, utoipa::ToSchema)]

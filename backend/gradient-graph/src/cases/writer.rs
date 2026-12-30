@@ -2094,6 +2094,7 @@ async fn an_output_report_returns_the_parent_waiting_only_on_it() {
             outputs: vec![reported_output(B_OUT, "b")],
             metrics: None,
             substituted: false,
+            used_compile_cache: false,
         })
         .await
         .expect("the build output report is written");
@@ -2106,6 +2107,46 @@ async fn an_output_report_returns_the_parent_waiting_only_on_it() {
             pending_input: b,
         }]
     );
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn a_result_built_with_the_compile_cache_is_marked_and_stays_out_of_the_metric_history() {
+    let case = Case::start(building_with_open_dispatch(
+        shape()
+            .evaluation(EvaluationId::now_v7())
+            .evaluation_status(EvaluationStatus::Building),
+        B,
+        B_OUT,
+    ))
+    .await;
+    let report = |used_compile_cache, queued: QueuedBuildOutput| QueuedBuildOutput {
+        metrics: Some(gradient_wire::types::BuildMetrics {
+            build_time_ms: Some(1_000),
+            peak_ram_mb: Some(100),
+            ..Default::default()
+        }),
+        used_compile_cache,
+        ..queued
+    };
+
+    for (used_compile_cache, expected_history_rows) in [(true, 0), (false, 1)] {
+        let queued = output_report(&case, B, B_OUT, "b").await;
+        case.graph
+            .queue_build_output(report(used_compile_cache, queued))
+            .await
+            .expect("the build output report is written");
+
+        assert_eq!(case.sb(B).await.used_compile_cache, used_compile_cache);
+        assert_eq!(
+            case.db
+                .rows::<gradient_entity::derivation_metric::Entity>()
+                .await
+                .len(),
+            expected_history_rows,
+            "used_compile_cache: {used_compile_cache}"
+        );
+    }
     case.finish().await;
 }
 
@@ -2172,6 +2213,7 @@ async fn m14_a_thousand_output_reports_commit_in_batches() {
             outputs: vec![reported_output(output, package)],
             metrics: None,
             substituted: false,
+            used_compile_cache: false,
         });
     }
     case.sql(NOTE_TRANSACTIONS).await;
@@ -2318,6 +2360,7 @@ async fn failing_claim_batch_keeps_output_reports() {
         outputs: vec![reported_output(B_OUT, "b")],
         metrics: None,
         substituted: false,
+        used_compile_cache: false,
     };
     let first_good = case.make_build_claim(e1, C, None).await;
     let mut failing = case.make_build_claim(e1, D, None).await;
@@ -2525,6 +2568,7 @@ async fn m_a_build_output_queued_behind_four_record_groups_commits_after_the_fir
         outputs: vec![reported_output(B_OUT, "b")],
         metrics: None,
         substituted: false,
+        used_compile_cache: false,
     };
     RECORD_ROW_BUDGET_OVERRIDE.set(Some(100));
 
@@ -2594,6 +2638,7 @@ pub(super) async fn output_report(
         outputs: vec![reported_output(output, name)],
         metrics: None,
         substituted: false,
+        used_compile_cache: false,
     }
 }
 

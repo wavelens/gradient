@@ -815,6 +815,7 @@ export class EvaluationLogComponent implements OnInit, OnDestroy {
           ifd: b.ifd,
           depth: 0,
           entry_points: b.entry_points,
+          used_compile_cache: b.used_compile_cache,
         };
         this.initialBuildId = null;
         this.builds.update(cur => this.sortBuilds([item, ...cur]));

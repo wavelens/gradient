@@ -164,6 +164,7 @@ impl Scheduler {
         mut outputs: Vec<BuildOutput>,
         metrics: Option<BuildMetrics>,
         substituted: bool,
+        used_compile_cache: bool,
     ) -> Result<()> {
         if sbom_outputs_job_of_key(job_id).is_some() {
             return Ok(());
@@ -198,6 +199,7 @@ impl Scheduler {
                 outputs,
                 metrics,
                 substituted,
+                used_compile_cache,
             })
             .await;
         let logs = match recorded {

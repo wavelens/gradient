@@ -505,6 +505,7 @@ export interface BuildItem {
   ifd: boolean;
   continued_in_evaluation?: ContinuedEvaluation | null;
   entry_points: string[];
+  used_compile_cache: boolean;
 }
 
 export type BuildJobId = string;
@@ -556,6 +557,7 @@ export interface BuildWithOutputs {
   updated_at: string;
   progress?: BuildProgress | null;
   entry_points: string[];
+  used_compile_cache: boolean;
 }
 
 export interface BusiestDay {

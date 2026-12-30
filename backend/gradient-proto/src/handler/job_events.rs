@@ -1086,10 +1086,17 @@ impl SchedulerJobEvents {
                 outputs,
                 metrics,
                 substituted,
-                used_compile_cache: _,
+                used_compile_cache,
             } => {
                 if let Err(e) = scheduler
-                    .handle_build_output(peer_id, job_id, outputs, metrics, substituted)
+                    .handle_build_output(
+                        peer_id,
+                        job_id,
+                        outputs,
+                        metrics,
+                        substituted,
+                        used_compile_cache,
+                    )
                     .await
                 {
                     error!(%peer_id, %job_id, error = %e, "handle_build_output failed");
