@@ -355,6 +355,7 @@ pub(crate) async fn create_task_with_triggers(
             restrict_evaluation_fetches: body.restrict_evaluation_fetches.unwrap_or(false),
             extra_allowed_uri_prefixes,
             may_skip_attributes,
+            auto_learn_skip_rules: body.auto_learn_skip_rules.unwrap_or(true),
             git_host_connection,
             report_status,
             kind,
@@ -542,6 +543,10 @@ pub async fn patch_task(
             body.extra_allowed_uri_prefixes.is_some(),
         ),
         ("may_skip_attributes", body.may_skip_attributes.is_some()),
+        (
+            "auto_learn_skip_rules",
+            body.auto_learn_skip_rules.is_some(),
+        ),
     ]);
     let repository_changed = body
         .repository
@@ -636,6 +641,9 @@ pub async fn patch_task(
     if let Some(patterns) = body.may_skip_attributes {
         patcher.atask.may_skip_attributes = Set(validate_may_skip_attributes(&patterns)?);
     }
+    if let Some(auto_learn_skip_rules) = body.auto_learn_skip_rules {
+        patcher.atask.auto_learn_skip_rules = Set(auto_learn_skip_rules);
+    }
     atask.kind = Set(kind);
     atask.channel_branch = Set(channel_branch);
 
@@ -704,6 +712,13 @@ fn first_defined_setting_change(task: &MTask, body: &PatchTaskRequest) -> Option
             body.may_skip_attributes
                 .as_ref()
                 .is_some_and(|patterns| *patterns != task.may_skip_attributes),
+        ),
+        (
+            "auto_learn_skip_rules",
+            body.auto_learn_skip_rules
+                .is_some_and(|auto_learn_skip_rules| {
+                    auto_learn_skip_rules != task.auto_learn_skip_rules
+                }),
         ),
     ]
     .into_iter()

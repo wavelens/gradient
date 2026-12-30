@@ -55,7 +55,7 @@ pub async fn get_task_attribute_rules(
     Ok(ok_json(
         learned
             .into_iter()
-            .map(|learned| learned_rules_to_response(learned, can_skip))
+            .map(|learned| learned_rules_to_response(learned, can_skip, task.auto_learn_skip_rules))
             .collect(),
     ))
 }
@@ -119,9 +119,12 @@ fn validate_rule_path(path: &str) -> WebResult<&str> {
 fn learned_rules_to_response(
     learned: AttributeLearningWithPaths,
     can_skip: bool,
+    auto_learn_skip_rules: bool,
 ) -> AttributeRulesResponse {
     let AttributeLearningWithPaths { learning, paths } = learned;
     let can_skip = can_skip && last_target_build_passed_recently(&learning, now());
+    let person_set_rules = (!auto_learn_skip_rules).then(|| paths.keep_person_set_rules());
+    let skip_rules = person_set_rules.as_ref().unwrap_or(&paths);
     AttributeRulesResponse {
         id: learning.id,
         branch: branch_key::branch_name(&learning.branch)
@@ -142,7 +145,7 @@ fn learned_rules_to_response(
                     &row.path,
                     row.path_build_break_count,
                 ),
-                skip_build_now: can_skip && paths.changed_file_allows_skip(&row.path),
+                skip_build_now: can_skip && skip_rules.changed_file_allows_skip(&row.path),
                 path_build_break_count: row.path_build_break_count,
                 last_build_failure_time: row.last_build_failure_time,
             })

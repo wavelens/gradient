@@ -365,7 +365,9 @@ async fn a_sync_updates_deactivates_and_reactivates_tasks_and_keeps_settings_mad
     s.db.execute("UPDATE task SET exec_enabled = true, keep_evaluations = 7")
         .await;
 
-    let commit = s.commit_gradient_toml("[tasks.main]\nwildcard = [\"checks.x86_64-linux.*\"]\n");
+    let commit = s.commit_gradient_toml(
+        "[tasks.main]\nwildcard = [\"checks.x86_64-linux.*\"]\nauto_learn_skip_rules = false\n",
+    );
     let shorter = s.start_manual_sync().await;
     let main = s.load_task_by_name("web-main").await.unwrap();
     let removed = s.load_task_by_name("web-pr").await.unwrap();
@@ -384,6 +386,8 @@ async fn a_sync_updates_deactivates_and_reactivates_tasks_and_keeps_settings_mad
         })
     );
     assert_eq!(main.wildcard, "checks.x86_64-linux.*");
+    assert!(original.auto_learn_skip_rules);
+    assert!(!main.auto_learn_skip_rules);
     assert!(main.exec_enabled);
     assert_eq!(main.keep_evaluations, 7);
     assert!(!removed.active);
@@ -884,6 +888,11 @@ async fn settings_from_the_file_are_locked_and_other_settings_stay_editable() {
     let refused = [
         (Method::PATCH, String::new(), json!({ "name": "other" })),
         (Method::PATCH, String::new(), json!({ "wildcard": "*" })),
+        (
+            Method::PATCH,
+            String::new(),
+            json!({ "auto_learn_skip_rules": false }),
+        ),
         (
             Method::PATCH,
             String::new(),

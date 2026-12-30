@@ -52,6 +52,15 @@ impl AttributePathResults {
         self.rows.values()
     }
 
+    pub fn keep_person_set_rules(&self) -> Self {
+        Self::new(
+            self.attribute_build_learning,
+            self.rows()
+                .filter(|row| row.rule != PathChangeRule::DecideFromLearnedResults)
+                .cloned(),
+        )
+    }
+
     pub fn row_count_path_for_file<'a>(&self, file: &'a str) -> &'a str {
         ancestor_dirs(file)
             .find(|directory| {
@@ -333,6 +342,23 @@ mod tests {
         assert!(may_skip(&results, &["docs/a.md"]));
         assert!(!may_skip(&results, &["docs/examples/a.nix"]));
         assert!(may_skip(&results, &["docs/examples/images/a.png"]));
+    }
+
+    #[test]
+    fn only_rules_set_by_a_person_can_allow_a_skip_without_learned_results() {
+        let results = results(vec![
+            row("docs", 500, 0),
+            with_rule("frontend", PathChangeRule::IgnorePathChanges),
+            with_rule(
+                "frontend/src",
+                PathChangeRule::AlwaysBuildAttributeOnPathChange,
+            ),
+        ])
+        .keep_person_set_rules();
+        assert!(may_skip(&results, &["frontend/a.ts"]));
+        assert!(!may_skip(&results, &["docs/a.md"]));
+        assert!(!may_skip(&results, &["frontend/a.ts", "docs/a.md"]));
+        assert!(!may_skip(&results, &["frontend/src/a.ts"]));
     }
 
     #[test]

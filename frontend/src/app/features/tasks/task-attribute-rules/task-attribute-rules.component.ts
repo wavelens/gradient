@@ -18,6 +18,7 @@ import { AttributeRulesResponse, PathChangeRule, PathRule } from '@core/models';
 import {
   BadgeComponent,
   ButtonComponent,
+  CheckboxComponent,
   DialogComponent,
   EmptyStateComponent,
   FormFieldComponent,
@@ -55,6 +56,7 @@ const PATHS_PER_PAGE = 100;
   imports: [
     BadgeComponent,
     ButtonComponent,
+    CheckboxComponent,
     DialogComponent,
     EmptyStateComponent,
     FormFieldComponent,
@@ -102,7 +104,7 @@ export class TaskAttributeRulesComponent implements OnInit, CanComponentDeactiva
   skipAttributesAccess = computed(() =>
     disableFileTaskEditing(this.taskEditAccess(), !!this.taskAccessData()?.task?.source_repository),
   );
-  skipForm = { patterns: '' };
+  skipForm = { patterns: '', autoLearnSkipRules: true };
   savingSkipAttributes = signal(false);
   readonly unsaved = unsavedChanges(() => this.skipForm, 'Skip Rules');
 
@@ -159,7 +161,7 @@ export class TaskAttributeRulesComponent implements OnInit, CanComponentDeactiva
       }),
     ).subscribe({
       next: ({ task, attributes }) => {
-        this.skipForm.patterns = task.may_skip_attributes.join(',');
+        this.skipForm = { patterns: task.may_skip_attributes.join(','), autoLearnSkipRules: task.auto_learn_skip_rules };
         this.unsaved.mark();
         this.attributes.set(attributes);
         this.loading.set(false);
@@ -174,10 +176,13 @@ export class TaskAttributeRulesComponent implements OnInit, CanComponentDeactiva
   saveMaySkipAttributes(): void {
     if (this.savingSkipAttributes() || !this.unsaved.changed() || this.skipPatternsError) return;
     if (!this.accessService.isWritable(this.skipAttributesAccess())) return;
-    const patterns = this.skipForm.patterns;
+    const { patterns, autoLearnSkipRules } = this.skipForm;
     this.savingSkipAttributes.set(true);
     this.tasksService
-      .updateTask(this.projectName, this.taskName, { may_skip_attributes: patterns ? patterns.split(',') : [] })
+      .updateTask(this.projectName, this.taskName, {
+        may_skip_attributes: patterns ? patterns.split(',') : [],
+        auto_learn_skip_rules: autoLearnSkipRules,
+      })
       .subscribe({
         next: () => {
           this.savingSkipAttributes.set(false);

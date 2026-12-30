@@ -728,6 +728,7 @@ fn export_task(
         restrict_evaluation_fetches: task.restrict_evaluation_fetches,
         extra_allowed_uri_prefixes: task.extra_allowed_uri_prefixes.clone(),
         may_skip_attributes: task.may_skip_attributes.clone(),
+        auto_learn_skip_rules: task.auto_learn_skip_rules,
         flake_input_overrides: HashMap::new(),
         actions: Vec::new(),
         git_host_connection: None,
@@ -1224,7 +1225,7 @@ mod tests {
     }
 
     #[test]
-    fn may_skip_attributes_of_a_task_survive_an_export_round_trip() {
+    fn skip_settings_of_a_task_survive_an_export_round_trip() {
         let task = gradient_entity::task::Model {
             may_skip_attributes: vec!["checks.x86_64-linux.vm-*".into()],
             ..Default::default()
@@ -1234,6 +1235,15 @@ mod tests {
         let reread: StateTask =
             serde_json::from_value(serde_json::to_value(&exported).unwrap()).unwrap();
         assert_eq!(reread.may_skip_attributes, task.may_skip_attributes);
+        assert!(!reread.auto_learn_skip_rules);
+
+        let mut without_auto_learn_skip_rules = serde_json::to_value(&exported).unwrap();
+        without_auto_learn_skip_rules
+            .as_object_mut()
+            .unwrap()
+            .remove("auto_learn_skip_rules");
+        let reread: StateTask = serde_json::from_value(without_auto_learn_skip_rules).unwrap();
+        assert!(reread.auto_learn_skip_rules);
     }
 
     #[test]

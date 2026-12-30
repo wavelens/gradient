@@ -51,7 +51,12 @@ pub async fn skipped_attributes_for_pull_request<C: ConnectionTrait>(
         if learnings.is_empty() {
             return Ok(Vec::new());
         }
-        let learned = load_learning_rows_with_paths(db, learnings).await?;
+        let mut learned = load_learning_rows_with_paths(db, learnings).await?;
+        if !task.auto_learn_skip_rules {
+            for attribute in &mut learned {
+                attribute.paths = attribute.paths.keep_person_set_rules();
+            }
+        }
         let attributes = learned
             .iter()
             .map(|attribute| attribute.learning.attribute.clone())

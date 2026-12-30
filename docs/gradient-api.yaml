@@ -25609,6 +25609,10 @@ components:
           - 'null'
           items:
             type: string
+        auto_learn_skip_rules:
+          type:
+          - boolean
+          - 'null'
         triggers:
           type:
           - array
@@ -26933,6 +26937,10 @@ components:
           - 'null'
           items:
             type: string
+        auto_learn_skip_rules:
+          type:
+          - boolean
+          - 'null'
         kind:
           oneOf:
           - $ref: '#/components/schemas/TaskKind'
@@ -29707,6 +29715,7 @@ components:
       - restrict_evaluation_fetches
       - extra_allowed_uri_prefixes
       - may_skip_attributes
+      - auto_learn_skip_rules
       - branches
       - can_edit
       - can_trigger
@@ -29784,6 +29793,8 @@ components:
           type: array
           items:
             type: string
+        auto_learn_skip_rules:
+          type: boolean
         repository_fetch:
           oneOf:
           - $ref: '#/components/schemas/RepositoryFetchStatus'
