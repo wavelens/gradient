@@ -28,7 +28,7 @@ futures      = { version = "0.3", default-features = false, features = ["std", "
 libc         = { version = "0.2", default-features = false }
 nix          = { version = "0.31", default-features = false, features = ["signal", "process"] }
 nix-bindings = { version = "0.2356", default-features = false, features = ["flake", "main", "shim"] }
-rkyv         = { version = "0.8", default-features = false, features = ["alloc", "bytecheck"] }
+rkyv         = { version = "0.8", default-features = false, features = ["alloc", "bytecheck", "unaligned"] }
 serde        = { version = "1", default-features = false, features = ["std", "derive"] }
 serde_json   = { version = "1.0", default-features = false, features = ["std"] }
 sysinfo      = { version = "0.40", default-features = false, features = ["system"] }
