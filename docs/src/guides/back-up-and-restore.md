@@ -21,7 +21,7 @@ Three parts make up a full backup of a Gradient server. They are the database, t
 | `jwtFile` | Path in `services.gradient.secrets.jwtFile` | A new random key is enough. All users sign in again. |
 | NAR files | `/var/lib/gradient/nars` | Workers build the lost paths again. Paths from [`gradient cache upload`](upload-nars.md) disappear. |
 | Build logs | `/var/lib/gradient/logs` | Logs of completed builds are empty. |
-| SSH host key | `/var/lib/gradient/ssh_host_ed25519_key` | Clients of [Build over SSH](build-over-ssh.md) get a warning about a changed host key. |
+| SSH host key | `/var/lib/gradient/ssh_host_ed25519_key` | Clients of [Build Remotely](build-remotely.md) get a warning about a changed host key. |
 
 `/var/lib/gradient` is the default for `services.gradient.baseDir`.
 

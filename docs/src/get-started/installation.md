@@ -187,7 +187,7 @@ The server will handle the API, the worker protocol and the cache. A reverse pro
     | Path | Target |
     |---|---|
     | `/api/`, `/proto`, `/cache/`, `/channel/`, `/scim/` | Gradient server, with WebSocket upgrades and no request or response buffering |
-    | `/nix.remote.NixRemote/`, `/nix.remote.Scheduler/` | Gradient server over HTTP/2 without TLS (gRPC), without a body size limit, only for [Build over SSH](../guides/build-over-ssh.md) |
+    | `/nix.remote.NixRemote/`, `/nix.remote.Scheduler/` | Gradient server over HTTP/2 without TLS (gRPC), without a body size limit, only for [Build Remotely](../guides/build-remotely.md) |
     | everything else | static files from `${pkgs.gradient-frontend}/share/gradient-frontend` |
 
     Small nginx buffers slow the binary cache. Set `/cache/` and `/api/` to these values in a standalone instance of nginx.

@@ -86,7 +86,7 @@ The load balancer must meet these requirements.
 - Let requests for a WebSocket upgrade pass through. Workers connect through `/proto`. UI connections use WebSocket.
 - Keep idle connections open for a long time (for example, one day). Worker connections stay open between jobs.
 - Send the request to another server instance after a failed connection attempt.
-- Forward TCP port `2222` to all server instances for [Build over SSH](build-over-ssh.md).
+- Forward TCP port `2222` to all server instances for [Build Remotely](build-remotely.md).
 
 ## 4. Same State File
 
