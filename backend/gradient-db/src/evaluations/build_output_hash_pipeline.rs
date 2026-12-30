@@ -29,7 +29,7 @@ crate::sql_fn! {
         missing_hash_outputs_for_evaluations_sql,
         params = [EvaluationIds(4)],
         tier = Sweep,
-        budget = MISSING_HASH_OUTPUT_QUERY_BUDGET.buffers(2_000_000);
+        budget = MISSING_HASH_OUTPUT_QUERY_BUDGET.buffers(1_500_000);
 
     SBOM_EVALUATION_DERIVATION_QUERY =
         || missing_hash_outputs_sql("e.id = $1 AND bj.derivation = $2"),

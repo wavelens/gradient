@@ -84,10 +84,10 @@ JOIN (SELECT cached_path_id FROM due_import LIMIT $3) batch ON batch.cached_path
          ON CONFLICT DO NOTHING",
         params = [Now],
         tier = Sweep,
-        budget = gradient_db::sql::Budget::sweep().buffers(3_000_000)
-            .because("all cached paths that are not yet in the Nix store go to the queue on one \
-                      run per process start. about 3.2 million cached paths sit in the amplified \
-                      e2e fixture, observed 2_033_781.");
+        budget = gradient_db::sql::Budget::sweep().buffers(2_000_000)
+            .because("This step can execute once per process start and queue all cached paths \
+                      that aren't in the Nix store yet. The end-to-end test database can hold \
+                      about 150,000 cached paths, which require about 1,185,000 buffers.");
 
     RESET_WAITING_NAR_IMPORT_RETRY_SQL = "UPDATE nar_awaiting_store_path q \
          SET next_attempt_at = $1, attempts = 0, last_error = NULL \
