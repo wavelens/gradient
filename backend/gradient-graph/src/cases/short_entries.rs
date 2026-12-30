@@ -8,7 +8,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 
 use gradient_db::graph::walk_completeness::clear_inputs_recorded;
-use gradient_entity::build::BuildStatus::{Building, Completed, FailedPermanent};
+use gradient_entity::build::BuildStatus::{Building, Completed, FailedPermanent, FailedTransient};
+use gradient_entity::dispatched_job::DispatchedJobOutcome;
 use gradient_entity::evaluation::EvaluationStatus;
 use gradient_entity::ids::{DerivationId, EvaluationId};
 use gradient_fixtures::shape::{Shape, shape};
@@ -20,8 +21,9 @@ use serde_json::Value;
 use super::two_writers::until_sessions_wait_on_lock;
 use super::{
     A, A_OUT, B, B_OUT, C, C_OUT, Case, D, D_OUT, F, F_OUT, G, G_OUT, H, I, I_OUT, M, M_OUT, drv,
-    nar, with_attr, with_output,
+    drv_nar, nar, with_attr, with_output,
 };
+use crate::messages::{FailedBuildDispatchReport, Transition};
 use crate::test_ctx::{Batch, BatchReport};
 use crate::writer::{DEFAULT_GRAPH_WRITER_MESSAGE_TRANSACTION_LIMITS, transact};
 
@@ -676,4 +678,52 @@ async fn a_known_program_that_may_not_run_is_refused_like_its_full_record() {
         assert_eq!(outcomes[1].0.len(), if allowed { 2 } else { 0 });
         assert_eq!(outcomes[1].1.len(), usize::from(!allowed));
     }
+}
+
+#[tokio::test]
+async fn short_known_entry_point_gets_one_retry_and_ignores_duplicate_failure_report() {
+    let (earlier, later) = (EvaluationId::now_v7(), EvaluationId::now_v7());
+    let case = case_with_two_roots(earlier, later).await;
+    case.sql("UPDATE task SET auto_learn_wildcards = ARRAY['pkg.*']")
+        .await;
+    case.set_evaluation_status(earlier, EvaluationStatus::Failed)
+        .await;
+    report(
+        &case,
+        later,
+        Vec::new(),
+        vec![already_stored(&stored_root())],
+    )
+    .await;
+    case.upstream_probed(&[C]).await;
+    case.commit_nar(drv_nar(C)).await;
+    let dispatched_job = case
+        .assigned(later, C, false)
+        .await
+        .expect("a worker claims C");
+    case.build_started(C).await;
+
+    for repeat in 0..2 {
+        case.transition(Transition::BuildFailed {
+            shared_build: case.sb(C).await.id,
+            error: "the test failed".into(),
+            log_banner: String::new(),
+            kind: BuildFailureKind::Permanent,
+            missing_paths: Vec::new(),
+            dispatch_that_reported_failure: Some(FailedBuildDispatchReport {
+                dispatched_job,
+                received_at: gradient_types::now(),
+                outcome: DispatchedJobOutcome::Failed,
+                substitute: false,
+                build_context: serde_json::json!({}),
+                metrics: None,
+                max_memory_mb: None,
+            }),
+        })
+        .await;
+
+        assert_eq!(case.sb(C).await.status, FailedTransient, "report {repeat}");
+        assert!(case.evaluation(later).await.status.is_active());
+    }
+    case.finish().await;
 }
