@@ -135,7 +135,7 @@ pub struct TeamGrantPickerRow {
 
 #[utoipa::path(
     get,
-    path = "/teams/all",
+    path = "/all-teams",
     operation_id = "listAllTeams",
     tag = "teams",
     summary = "List all teams",
@@ -168,7 +168,7 @@ pub async fn get_all_teams(
 
 #[utoipa::path(
     get,
-    path = "/teams/available",
+    path = "/team-name-available",
     operation_id = "teamNameAvailable",
     tag = "teams",
     summary = "Check a team name",

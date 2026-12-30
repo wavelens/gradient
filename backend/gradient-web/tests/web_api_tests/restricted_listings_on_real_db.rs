@@ -227,17 +227,17 @@ async fn restricted_user_search_needs_the_exact_username_or_email() {
 async fn restricted_team_list_shows_only_own_teams() {
     let own = rows::team().name;
     let open = instance(false).await;
-    let everyone = open.names(&open.viewer, "/teams/all", "", "name").await;
+    let everyone = open.names(&open.viewer, "/all-teams", "", "name").await;
     assert_eq!(everyone.len(), 2);
     open.db.finish().await;
 
     let restricted = instance(true).await;
     let listed = restricted
-        .names(&restricted.viewer, "/teams/all", "", "name")
+        .names(&restricted.viewer, "/all-teams", "", "name")
         .await;
     assert_eq!(listed, [own]);
     let listed = restricted
-        .names(&restricted.superuser, "/teams/all", "", "name")
+        .names(&restricted.superuser, "/all-teams", "", "name")
         .await;
     assert_eq!(listed.len(), 2);
     restricted.db.finish().await;

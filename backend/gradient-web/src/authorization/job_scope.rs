@@ -372,7 +372,7 @@ mod tests {
             ),
             (
                 Method::GET,
-                "/api/v1/tasks/{project}/available",
+                "/api/v1/projects/{project}/task-name-available",
                 vec![("project", "infra")],
             ),
             (

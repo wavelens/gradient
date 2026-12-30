@@ -61,7 +61,7 @@ pub struct ServerArgs {
     #[show_in_admin_config_view]
     pub credentials_dir: PathBuf,
     /// Whether to list public projects and caches to everyone. Set this option to `false` for `404`
-    /// from `GET /api/v1/projects/public` and `GET /api/v1/caches/public`. Search, the job board
+    /// from `GET /api/v1/public-projects` and `GET /api/v1/public-caches`. Search, the job board
     /// and the statistics of the job board skip public items without the user's membership, share,
     /// subscription or star. Direct links to public projects, tasks and caches continue to work.
     #[arg(default_value = "true")]

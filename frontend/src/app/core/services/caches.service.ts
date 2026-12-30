@@ -58,7 +58,7 @@ export class CachesService {
   private auth = inject(AuthService);
 
   checkCacheNameAvailable(name: string): Observable<boolean> {
-    return this.api.get<boolean>(apiPath`caches/available?name=${name}`);
+    return this.api.get<boolean>(apiPath`cache-name-available?name=${name}`);
   }
 
   getCaches(page = 1, perPage = 50): Observable<Paginated<Cache[]>> {
@@ -79,7 +79,7 @@ export class CachesService {
   }
 
   getPublicCaches(): Observable<Cache[]> {
-    return this.api.get<Cache[]>(apiPath`caches/public`);
+    return this.api.get<Cache[]>(apiPath`public-caches`);
   }
 
   createCache(data: MakeCacheRequest): Observable<CreatedEntityResponse> {

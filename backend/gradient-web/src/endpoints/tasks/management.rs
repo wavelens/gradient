@@ -133,7 +133,7 @@ fn validate_extra_allowed_uri_prefixes(prefixes: Vec<String>) -> WebResult<Vec<S
 
 #[utoipa::path(
     get,
-    path = "/tasks/{project}/available",
+    path = "/projects/{project}/task-name-available",
     operation_id = "checkTaskNameAvailable",
     tag = "tasks",
     summary = "Check task name availability",

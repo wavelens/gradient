@@ -36,7 +36,7 @@ export class TasksService {
   private api = inject(ApiService);
 
   checkTaskNameAvailable(project: string, name: string): Observable<boolean> {
-    return this.api.get<boolean>(apiPath`tasks/${project}/available?name=${name}`);
+    return this.api.get<boolean>(apiPath`projects/${project}/task-name-available?name=${name}`);
   }
 
   getTasks(project: string, page = 1, perPage = 50): Observable<Paginated<TaskResponse[]>> {

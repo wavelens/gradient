@@ -90,7 +90,7 @@ fn validate_max_storage_gb(value: i64) -> WebResult<i32> {
 
 #[utoipa::path(
     get,
-    path = "/caches/available",
+    path = "/cache-name-available",
     operation_id = "checkCacheNameAvailable",
     tag = "caches",
     summary = "Check cache name availability",
@@ -339,7 +339,7 @@ pub(crate) async fn write_binary_cache_audit_log(audit: &Audit, cache: &MCache) 
 
 #[utoipa::path(
     get,
-    path = "/caches/public",
+    path = "/public-caches",
     operation_id = "listPublicCaches",
     tag = "caches",
     summary = "List public caches",
