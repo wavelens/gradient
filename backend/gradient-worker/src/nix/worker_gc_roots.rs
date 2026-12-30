@@ -59,8 +59,16 @@ impl FolderGcRootHolder for WorkerGcRoots {
             );
             (rooted_drvs, paths)
         });
-        let Ok((rooted_drvs, paths)) = collected.await else {
-            return;
+        let (rooted_drvs, paths) = match collected.await {
+            Ok(collected) => collected,
+            Err(error) => {
+                warn!(
+                    folder = %folder.display(),
+                    %error,
+                    "The worker failed to read the derivation files of this folder. The worker can create the GC roots after the next evaluator for this folder has exited."
+                );
+                return;
+            }
         };
         state.rooted_drvs = rooted_drvs;
         for path in paths {
