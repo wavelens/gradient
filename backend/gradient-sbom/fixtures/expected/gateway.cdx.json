@@ -1,0 +1,802 @@
+{
+  "$schema": "http://cyclonedx.org/schema/bom-1.6.schema.json",
+  "bomFormat": "CycloneDX",
+  "components": [
+    {
+      "bom-ref": "cargo:cc@1.2.0",
+      "licenses": [
+        {
+          "acknowledgement": "concluded",
+          "expression": "ISC"
+        }
+      ],
+      "manufacturer": {
+        "contact": [
+          {
+            "email": "ann@authors.example"
+          }
+        ],
+        "name": "Ann Author"
+      },
+      "name": "cc",
+      "properties": [
+        {
+          "name": "gradient:declaredLicense",
+          "value": "ISC"
+        }
+      ],
+      "purl": "pkg:cargo/cc@1.2.0",
+      "type": "library",
+      "version": "1.2.0"
+    },
+    {
+      "bom-ref": "cargo:ring@0.17.8",
+      "licenses": [
+        {
+          "acknowledgement": "concluded",
+          "expression": "ISC"
+        }
+      ],
+      "manufacturer": {
+        "contact": [
+          {
+            "email": "ann@authors.example"
+          }
+        ],
+        "name": "Ann Author"
+      },
+      "name": "ring",
+      "properties": [
+        {
+          "name": "gradient:declaredLicense",
+          "value": "ISC"
+        }
+      ],
+      "purl": "pkg:cargo/ring@0.17.8",
+      "type": "library",
+      "version": "0.17.8"
+    },
+    {
+      "bom-ref": "generic:postgresql@17",
+      "licenses": [
+        {
+          "acknowledgement": "concluded",
+          "expression": "ISC"
+        }
+      ],
+      "manufacturer": {
+        "contact": [
+          {
+            "email": "ann@authors.example"
+          }
+        ],
+        "name": "Ann Author"
+      },
+      "name": "postgresql",
+      "properties": [
+        {
+          "name": "gradient:declaredLicense",
+          "value": "ISC"
+        },
+        {
+          "name": "gradient:delivered",
+          "value": "false"
+        }
+      ],
+      "purl": "pkg:generic/postgresql@17",
+      "scope": "required",
+      "type": "library",
+      "version": "17"
+    },
+    {
+      "bom-ref": "nix:bash@5.3",
+      "components": [
+        {
+          "bom-ref": "nix:bash@5.3#/nix/store/ed8bea003fd798720123456789abcdef-bash-5.3/bin/bash",
+          "externalReferences": [
+            {
+              "hashes": [
+                {
+                  "alg": "SHA-512",
+                  "content": "abababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababab"
+                }
+              ],
+              "type": "distribution",
+              "url": "nix-store:/nix/store/ed8bea003fd798720123456789abcdef-bash-5.3/bin/bash"
+            }
+          ],
+          "licenses": [
+            {
+              "acknowledgement": "concluded",
+              "expression": "GPL-3.0-or-later"
+            }
+          ],
+          "manufacturer": {
+            "url": [
+              "https://acme.example/gateway"
+            ]
+          },
+          "name": "bash",
+          "properties": [
+            {
+              "name": "bsi:component:filename",
+              "value": "bash"
+            },
+            {
+              "name": "bsi:component:executable",
+              "value": "executable"
+            },
+            {
+              "name": "bsi:component:archive",
+              "value": "no archive"
+            },
+            {
+              "name": "bsi:component:structured",
+              "value": "unstructured"
+            },
+            {
+              "name": "gradient:declaredLicense",
+              "value": "GPL-3.0-or-later"
+            }
+          ],
+          "type": "file",
+          "version": "5.3"
+        }
+      ],
+      "licenses": [
+        {
+          "acknowledgement": "concluded",
+          "expression": "GPL-3.0-or-later"
+        }
+      ],
+      "manufacturer": {
+        "url": [
+          "https://acme.example/gateway"
+        ]
+      },
+      "name": "bash",
+      "properties": [
+        {
+          "name": "gradient:declaredLicense",
+          "value": "GPL-3.0-or-later"
+        },
+        {
+          "name": "nix:store_path",
+          "value": "/nix/store/ed8bea003fd798720123456789abcdef-bash-5.3"
+        }
+      ],
+      "purl": "pkg:generic/bash@5.3",
+      "type": "library",
+      "version": "5.3"
+    },
+    {
+      "bom-ref": "nix:deploy.sh",
+      "components": [
+        {
+          "bom-ref": "nix:deploy.sh#/nix/store/05fb6b366b61c8a30123456789abcdef-deploy.sh",
+          "externalReferences": [
+            {
+              "hashes": [
+                {
+                  "alg": "SHA-512",
+                  "content": "abababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababab"
+                }
+              ],
+              "type": "distribution",
+              "url": "nix-store:/nix/store/05fb6b366b61c8a30123456789abcdef-deploy.sh"
+            }
+          ],
+          "licenses": [
+            {
+              "acknowledgement": "concluded",
+              "expression": "LicenseRef-acme-eula"
+            }
+          ],
+          "manufacturer": {
+            "contact": [
+              {
+                "email": "info@acme.example"
+              }
+            ],
+            "name": "Acme GmbH"
+          },
+          "name": "deploy.sh",
+          "properties": [
+            {
+              "name": "bsi:component:filename",
+              "value": "deploy.sh"
+            },
+            {
+              "name": "bsi:component:executable",
+              "value": "executable"
+            },
+            {
+              "name": "bsi:component:archive",
+              "value": "no archive"
+            },
+            {
+              "name": "bsi:component:structured",
+              "value": "unstructured"
+            }
+          ],
+          "type": "file",
+          "version": "2.4.0"
+        }
+      ],
+      "licenses": [
+        {
+          "acknowledgement": "concluded",
+          "expression": "LicenseRef-acme-eula"
+        }
+      ],
+      "manufacturer": {
+        "contact": [
+          {
+            "email": "info@acme.example"
+          }
+        ],
+        "name": "Acme GmbH"
+      },
+      "name": "deploy.sh",
+      "properties": [
+        {
+          "name": "nix:store_path",
+          "value": "/nix/store/05fb6b366b61c8a30123456789abcdef-deploy.sh"
+        }
+      ],
+      "purl": "pkg:generic/deploy.sh@2.4.0",
+      "type": "library",
+      "version": "2.4.0"
+    },
+    {
+      "bom-ref": "nix:gateway@2.4.0",
+      "components": [
+        {
+          "bom-ref": "nix:gateway@2.4.0#/nix/store/d20ee1d4e62fa9660123456789abcdef-gateway-2.4.0/bin/gateway",
+          "externalReferences": [
+            {
+              "hashes": [
+                {
+                  "alg": "SHA-512",
+                  "content": "abababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababab"
+                }
+              ],
+              "type": "distribution",
+              "url": "nix-store:/nix/store/d20ee1d4e62fa9660123456789abcdef-gateway-2.4.0/bin/gateway"
+            }
+          ],
+          "licenses": [
+            {
+              "acknowledgement": "concluded",
+              "expression": "MIT"
+            }
+          ],
+          "manufacturer": {
+            "url": [
+              "https://acme.example/gateway"
+            ]
+          },
+          "name": "gateway",
+          "properties": [
+            {
+              "name": "bsi:component:filename",
+              "value": "gateway"
+            },
+            {
+              "name": "bsi:component:executable",
+              "value": "executable"
+            },
+            {
+              "name": "bsi:component:archive",
+              "value": "no archive"
+            },
+            {
+              "name": "bsi:component:structured",
+              "value": "unstructured"
+            },
+            {
+              "name": "gradient:declaredLicense",
+              "value": "MIT"
+            }
+          ],
+          "type": "file",
+          "version": "2.4.0"
+        },
+        {
+          "bom-ref": "nix:gateway@2.4.0#/nix/store/d20ee1d4e62fa9660123456789abcdef-gateway-2.4.0/bin/start",
+          "externalReferences": [
+            {
+              "hashes": [
+                {
+                  "alg": "SHA-512",
+                  "content": "abababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababab"
+                }
+              ],
+              "type": "distribution",
+              "url": "nix-store:/nix/store/d20ee1d4e62fa9660123456789abcdef-gateway-2.4.0/bin/start"
+            }
+          ],
+          "licenses": [
+            {
+              "acknowledgement": "concluded",
+              "expression": "MIT"
+            }
+          ],
+          "manufacturer": {
+            "url": [
+              "https://acme.example/gateway"
+            ]
+          },
+          "name": "gateway",
+          "properties": [
+            {
+              "name": "bsi:component:filename",
+              "value": "start"
+            },
+            {
+              "name": "bsi:component:executable",
+              "value": "executable"
+            },
+            {
+              "name": "bsi:component:archive",
+              "value": "no archive"
+            },
+            {
+              "name": "bsi:component:structured",
+              "value": "unstructured"
+            },
+            {
+              "name": "gradient:declaredLicense",
+              "value": "MIT"
+            }
+          ],
+          "type": "file",
+          "version": "2.4.0"
+        },
+        {
+          "bom-ref": "nix:gateway@2.4.0#/nix/store/d20ee1d4e62fa9660123456789abcdef-gateway-2.4.0/share/firmware.a",
+          "externalReferences": [
+            {
+              "hashes": [
+                {
+                  "alg": "SHA-512",
+                  "content": "abababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababab"
+                }
+              ],
+              "type": "distribution",
+              "url": "nix-store:/nix/store/d20ee1d4e62fa9660123456789abcdef-gateway-2.4.0/share/firmware.a"
+            }
+          ],
+          "licenses": [
+            {
+              "acknowledgement": "concluded",
+              "expression": "MIT"
+            }
+          ],
+          "manufacturer": {
+            "url": [
+              "https://acme.example/gateway"
+            ]
+          },
+          "name": "gateway",
+          "properties": [
+            {
+              "name": "bsi:component:filename",
+              "value": "firmware.a"
+            },
+            {
+              "name": "bsi:component:executable",
+              "value": "non-executable"
+            },
+            {
+              "name": "bsi:component:archive",
+              "value": "archive"
+            },
+            {
+              "name": "bsi:component:structured",
+              "value": "unstructured"
+            },
+            {
+              "name": "gradient:declaredLicense",
+              "value": "MIT"
+            }
+          ],
+          "type": "file",
+          "version": "2.4.0"
+        },
+        {
+          "bom-ref": "nix:gateway@2.4.0#/nix/store/d20ee1d4e62fa9660123456789abcdef-gateway-2.4.0/share/plugins.tar.gz",
+          "externalReferences": [
+            {
+              "hashes": [
+                {
+                  "alg": "SHA-512",
+                  "content": "abababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababab"
+                }
+              ],
+              "type": "distribution",
+              "url": "nix-store:/nix/store/d20ee1d4e62fa9660123456789abcdef-gateway-2.4.0/share/plugins.tar.gz"
+            }
+          ],
+          "licenses": [
+            {
+              "acknowledgement": "concluded",
+              "expression": "MIT"
+            }
+          ],
+          "manufacturer": {
+            "url": [
+              "https://acme.example/gateway"
+            ]
+          },
+          "name": "gateway",
+          "properties": [
+            {
+              "name": "bsi:component:filename",
+              "value": "plugins.tar.gz"
+            },
+            {
+              "name": "bsi:component:executable",
+              "value": "non-executable"
+            },
+            {
+              "name": "bsi:component:archive",
+              "value": "archive"
+            },
+            {
+              "name": "bsi:component:structured",
+              "value": "structured"
+            },
+            {
+              "name": "gradient:declaredLicense",
+              "value": "MIT"
+            }
+          ],
+          "type": "file",
+          "version": "2.4.0"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "source-distribution",
+          "url": "git+https://github.com/acme/gateway@3f9c1aa"
+        }
+      ],
+      "licenses": [
+        {
+          "acknowledgement": "concluded",
+          "expression": "MIT"
+        }
+      ],
+      "manufacturer": {
+        "url": [
+          "https://acme.example/gateway"
+        ]
+      },
+      "name": "gateway",
+      "properties": [
+        {
+          "name": "gradient:declaredLicense",
+          "value": "MIT"
+        },
+        {
+          "name": "nix:store_path",
+          "value": "/nix/store/d20ee1d4e62fa9660123456789abcdef-gateway-2.4.0"
+        }
+      ],
+      "purl": "pkg:generic/gateway@2.4.0",
+      "type": "library",
+      "version": "2.4.0"
+    },
+    {
+      "bom-ref": "nix:openssl@3.5.9",
+      "components": [
+        {
+          "bom-ref": "nix:openssl@3.5.9#/nix/store/734f6371bd38e4cd0123456789abcdef-openssl-3.5.9/bin/openssl",
+          "externalReferences": [
+            {
+              "hashes": [
+                {
+                  "alg": "SHA-512",
+                  "content": "abababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababab"
+                }
+              ],
+              "type": "distribution",
+              "url": "nix-store:/nix/store/734f6371bd38e4cd0123456789abcdef-openssl-3.5.9/bin/openssl"
+            }
+          ],
+          "licenses": [
+            {
+              "acknowledgement": "concluded",
+              "expression": "Apache-2.0"
+            }
+          ],
+          "manufacturer": {
+            "name": "openssl",
+            "url": [
+              "https://github.com/openssl"
+            ]
+          },
+          "name": "openssl",
+          "properties": [
+            {
+              "name": "bsi:component:filename",
+              "value": "openssl"
+            },
+            {
+              "name": "bsi:component:executable",
+              "value": "executable"
+            },
+            {
+              "name": "bsi:component:archive",
+              "value": "no archive"
+            },
+            {
+              "name": "bsi:component:structured",
+              "value": "unstructured"
+            },
+            {
+              "name": "gradient:declaredLicense",
+              "value": "Apache-2.0 OR OpenSSL"
+            }
+          ],
+          "type": "file",
+          "version": "3.5.9"
+        }
+      ],
+      "cpe": "cpe:2.3:a:openssl:openssl:3.5.9:*:*:*:*:*:*:*",
+      "externalReferences": [
+        {
+          "type": "source-distribution",
+          "url": "https://github.com/openssl/openssl/releases/download/openssl-3.5.9.tar.gz"
+        }
+      ],
+      "licenses": [
+        {
+          "acknowledgement": "concluded",
+          "expression": "Apache-2.0"
+        }
+      ],
+      "manufacturer": {
+        "name": "openssl",
+        "url": [
+          "https://github.com/openssl"
+        ]
+      },
+      "name": "openssl",
+      "properties": [
+        {
+          "name": "gradient:declaredLicense",
+          "value": "Apache-2.0 OR OpenSSL"
+        },
+        {
+          "name": "nix:store_path",
+          "value": "/nix/store/734f6371bd38e4cd0123456789abcdef-openssl-3.5.9"
+        }
+      ],
+      "purl": "pkg:github/openssl/openssl@openssl-3.5.9",
+      "type": "library",
+      "version": "3.5.9"
+    },
+    {
+      "bom-ref": "npm:@scope/x@1.0",
+      "externalReferences": [
+        {
+          "type": "source-distribution",
+          "url": "https://registry.npmjs.org/@scope/x/-/x-1.0.tgz"
+        }
+      ],
+      "licenses": [
+        {
+          "acknowledgement": "concluded",
+          "expression": "ISC"
+        }
+      ],
+      "manufacturer": {
+        "contact": [
+          {
+            "email": "ann@authors.example"
+          }
+        ],
+        "name": "Ann Author"
+      },
+      "name": "@scope/x",
+      "properties": [
+        {
+          "name": "gradient:declaredLicense",
+          "value": "ISC"
+        }
+      ],
+      "purl": "pkg:npm/%40scope/x@1.0",
+      "type": "library",
+      "version": "1.0"
+    }
+  ],
+  "compositions": [
+    {
+      "aggregate": "complete",
+      "assemblies": [
+        "nix:bash@5.3",
+        "nix:deploy.sh",
+        "nix:gateway@2.4.0",
+        "nix:openssl@3.5.9"
+      ],
+      "dependencies": [
+        "nix:bash@5.3",
+        "nix:deploy.sh",
+        "nix:gateway@2.4.0",
+        "nix:openssl@3.5.9",
+        "product",
+        "nix:bash@5.3#/nix/store/ed8bea003fd798720123456789abcdef-bash-5.3/bin/bash",
+        "nix:gateway@2.4.0#/nix/store/d20ee1d4e62fa9660123456789abcdef-gateway-2.4.0/bin/gateway",
+        "nix:openssl@3.5.9#/nix/store/734f6371bd38e4cd0123456789abcdef-openssl-3.5.9/bin/openssl"
+      ]
+    },
+    {
+      "aggregate": "unknown",
+      "dependencies": [
+        "cargo:cc@1.2.0",
+        "cargo:ring@0.17.8",
+        "generic:postgresql@17",
+        "npm:@scope/x@1.0",
+        "nix:deploy.sh#/nix/store/05fb6b366b61c8a30123456789abcdef-deploy.sh",
+        "nix:gateway@2.4.0#/nix/store/d20ee1d4e62fa9660123456789abcdef-gateway-2.4.0/bin/start",
+        "nix:gateway@2.4.0#/nix/store/d20ee1d4e62fa9660123456789abcdef-gateway-2.4.0/share/firmware.a",
+        "nix:gateway@2.4.0#/nix/store/d20ee1d4e62fa9660123456789abcdef-gateway-2.4.0/share/plugins.tar.gz"
+      ]
+    }
+  ],
+  "dependencies": [
+    {
+      "dependsOn": [],
+      "ref": "cargo:cc@1.2.0"
+    },
+    {
+      "dependsOn": [
+        "cargo:cc@1.2.0"
+      ],
+      "ref": "cargo:ring@0.17.8"
+    },
+    {
+      "dependsOn": [],
+      "ref": "generic:postgresql@17"
+    },
+    {
+      "dependsOn": [],
+      "ref": "nix:bash@5.3"
+    },
+    {
+      "dependsOn": [
+        "nix:bash@5.3"
+      ],
+      "ref": "nix:deploy.sh"
+    },
+    {
+      "dependsOn": [
+        "cargo:ring@0.17.8",
+        "nix:bash@5.3",
+        "nix:openssl@3.5.9",
+        "npm:@scope/x@1.0"
+      ],
+      "ref": "nix:gateway@2.4.0"
+    },
+    {
+      "dependsOn": [],
+      "ref": "nix:openssl@3.5.9"
+    },
+    {
+      "dependsOn": [],
+      "ref": "npm:@scope/x@1.0"
+    },
+    {
+      "dependsOn": [
+        "generic:postgresql@17",
+        "nix:deploy.sh",
+        "nix:gateway@2.4.0"
+      ],
+      "ref": "product"
+    },
+    {
+      "dependsOn": [
+        "nix:bash@5.3"
+      ],
+      "ref": "nix:bash@5.3#/nix/store/ed8bea003fd798720123456789abcdef-bash-5.3/bin/bash"
+    },
+    {
+      "dependsOn": [
+        "nix:bash@5.3"
+      ],
+      "ref": "nix:deploy.sh#/nix/store/05fb6b366b61c8a30123456789abcdef-deploy.sh"
+    },
+    {
+      "dependsOn": [
+        "nix:gateway@2.4.0"
+      ],
+      "ref": "nix:gateway@2.4.0#/nix/store/d20ee1d4e62fa9660123456789abcdef-gateway-2.4.0/bin/gateway"
+    },
+    {
+      "dependsOn": [
+        "nix:bash@5.3"
+      ],
+      "ref": "nix:gateway@2.4.0#/nix/store/d20ee1d4e62fa9660123456789abcdef-gateway-2.4.0/bin/start"
+    },
+    {
+      "dependsOn": [],
+      "ref": "nix:gateway@2.4.0#/nix/store/d20ee1d4e62fa9660123456789abcdef-gateway-2.4.0/share/firmware.a"
+    },
+    {
+      "dependsOn": [],
+      "ref": "nix:gateway@2.4.0#/nix/store/d20ee1d4e62fa9660123456789abcdef-gateway-2.4.0/share/plugins.tar.gz"
+    },
+    {
+      "dependsOn": [
+        "nix:openssl@3.5.9"
+      ],
+      "ref": "nix:openssl@3.5.9#/nix/store/734f6371bd38e4cd0123456789abcdef-openssl-3.5.9/bin/openssl"
+    }
+  ],
+  "metadata": {
+    "component": {
+      "bom-ref": "product",
+      "externalReferences": [
+        {
+          "type": "source-distribution",
+          "url": "git+https://github.com/acme/gateway@3f9c1aa"
+        }
+      ],
+      "licenses": [
+        {
+          "acknowledgement": "concluded",
+          "expression": "LicenseRef-acme-eula"
+        }
+      ],
+      "manufacturer": {
+        "contact": [
+          {
+            "email": "info@acme.example"
+          }
+        ],
+        "name": "Acme GmbH"
+      },
+      "name": "Gateway",
+      "type": "application",
+      "version": "2.4.0"
+    },
+    "lifecycles": [
+      {
+        "phase": "build"
+      }
+    ],
+    "manufacturer": {
+      "contact": [
+        {
+          "email": "info@acme.example"
+        }
+      ],
+      "name": "Acme GmbH"
+    },
+    "properties": [
+      {
+        "name": "gradient:complete",
+        "value": "true"
+      },
+      {
+        "name": "gradient:licenseText:LicenseRef-acme-eula",
+        "value": "Acme End User License\n\nUse \"Gateway\" <only> as agreed.\n"
+      }
+    ],
+    "timestamp": "2026-12-26T10:11:12Z",
+    "tools": {
+      "components": [
+        {
+          "name": "Gradient",
+          "type": "application",
+          "version": "2.3.0"
+        }
+      ]
+    }
+  },
+  "serialNumber": "urn:uuid:01940c1e-5b7a-7cc2-9d5e-3f1a2b4c5d6e",
+  "specVersion": "1.6",
+  "version": 3
+}

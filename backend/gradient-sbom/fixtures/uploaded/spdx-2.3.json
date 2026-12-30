@@ -1,0 +1,155 @@
+{
+  "spdxVersion": "SPDX-2.3",
+  "dataLicense": "CC0-1.0",
+  "SPDXID": "SPDXRef-DOCUMENT",
+  "name": "acme-report-library",
+  "documentNamespace": "https://example.org/sbom/acme-report-library-2.4.1/spdx-2",
+  "creationInfo": {
+    "licenseListVersion": "3.27",
+    "creators": [
+      "Person: Clara Example",
+      "Tool: acme-sbom-writer",
+      "Tool: acme-sbom-editor"
+    ],
+    "created": "2026-03-02T09:30:00Z"
+  },
+  "externalDocumentRefs": [
+    {
+      "externalDocumentId": "DocumentRef-first",
+      "checksum": {
+        "algorithm": "SHA1",
+        "checksumValue": "c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3"
+      },
+      "spdxDocument": "https://example.org/sbom/acme-report-library-2.4.1/first"
+    }
+  ],
+  "packages": [
+    {
+      "name": "Acme Test Runner",
+      "SPDXID": "SPDXRef-test-runner",
+      "versionInfo": "4.2.0",
+      "originator": "Organization: Acme Test Authors",
+      "downloadLocation": "NOASSERTION",
+      "filesAnalyzed": false,
+      "homepage": "https://example.org/test-runner",
+      "licenseConcluded": "NOASSERTION",
+      "licenseDeclared": "EPL-1.0",
+      "copyrightText": "UNSPECIFIED",
+      "description": "Runs the tests of a Java project."
+    },
+    {
+      "name": "Acme Charset API",
+      "SPDXID": "SPDXRef-charset-api",
+      "downloadLocation": "NOASSERTION",
+      "filesAnalyzed": false,
+      "licenseConcluded": "NOASSERTION",
+      "licenseDeclared": "NOASSERTION",
+      "copyrightText": "UNSPECIFIED",
+      "description": "Interfaces for reading text in many character sets."
+    },
+    {
+      "name": "Acme Charset Core",
+      "SPDXID": "SPDXRef-charset-core",
+      "downloadLocation": "NOASSERTION",
+      "filesAnalyzed": false,
+      "licenseConcluded": "NOASSERTION",
+      "licenseDeclared": "NOASSERTION",
+      "copyrightText": "UNSPECIFIED",
+      "description": "Reads text in many character sets."
+    },
+    {
+      "name": "acme-report-library",
+      "SPDXID": "SPDXRef-library",
+      "versionInfo": "2.4.1",
+      "packageFileName": "acme-report-library-2.4.1.jar",
+      "supplier": "Organization: Acme Shop",
+      "originator": "Organization: Acme Foundation",
+      "downloadLocation": "NOASSERTION",
+      "filesAnalyzed": true,
+      "packageVerificationCode": {
+        "packageVerificationCodeValue": "be127ecfae471f3b0b6688bc82d91cd3ef35f5d7"
+      },
+      "checksums": [
+        {
+          "algorithm": "SHA1",
+          "checksumValue": "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2"
+        }
+      ],
+      "homepage": "https://github.com/acme/report-library",
+      "licenseConcluded": "Apache-2.0",
+      "licenseInfoFromFiles": [
+        "Apache-2.0"
+      ],
+      "licenseDeclared": "Apache-2.0 OR MIT",
+      "copyrightText": "Copyright (c) 2026 Acme Foundation",
+      "description": "Writes tables and charts into printable reports.",
+      "primaryPackagePurpose": "LIBRARY"
+    }
+  ],
+  "files": [
+    {
+      "fileName": "./src/main/java/org/example/report/Report.java",
+      "SPDXID": "SPDXRef-source-file",
+      "fileTypes": [
+        "SOURCE"
+      ],
+      "checksums": [
+        {
+          "algorithm": "SHA1",
+          "checksumValue": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+        }
+      ],
+      "licenseConcluded": "Apache-2.0",
+      "licenseInfoInFiles": [
+        "Apache-2.0"
+      ],
+      "licenseComments": "The first line of the file names the license",
+      "copyrightText": "Copyright (c) 2026 Acme Foundation",
+      "noticeText": "SPDX-License-Identifier: Apache-2.0\nCopyright (c) 2026 Acme Foundation",
+      "fileContributors": [
+        "Clara Example"
+      ]
+    }
+  ],
+  "relationships": [
+    {
+      "spdxElementId": "SPDXRef-DOCUMENT",
+      "relationshipType": "AMENDS",
+      "relatedSpdxElement": "DocumentRef-first:SPDXRef-DOCUMENT",
+      "comment": "The first document had no information about the libraries"
+    },
+    {
+      "spdxElementId": "SPDXRef-test-runner",
+      "relationshipType": "TEST_DEPENDENCY_OF",
+      "relatedSpdxElement": "SPDXRef-library",
+      "comment": "Read from the build file of the project"
+    },
+    {
+      "spdxElementId": "SPDXRef-library",
+      "relationshipType": "DYNAMIC_LINK",
+      "relatedSpdxElement": "SPDXRef-charset-api",
+      "comment": "Read from the build file of the project"
+    },
+    {
+      "spdxElementId": "SPDXRef-library",
+      "relationshipType": "DYNAMIC_LINK",
+      "relatedSpdxElement": "SPDXRef-charset-core",
+      "comment": "Read from the build file of the project"
+    },
+    {
+      "spdxElementId": "SPDXRef-source-file",
+      "relationshipType": "GENERATES",
+      "relatedSpdxElement": "SPDXRef-library"
+    },
+    {
+      "spdxElementId": "SPDXRef-DOCUMENT",
+      "relationshipType": "DESCRIBES",
+      "relatedSpdxElement": "SPDXRef-library"
+    },
+    {
+      "spdxElementId": "SPDXRef-library",
+      "relationshipType": "CONTAINS",
+      "relatedSpdxElement": "SPDXRef-source-file"
+    }
+  ]
+}

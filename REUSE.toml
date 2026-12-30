@@ -31,6 +31,9 @@ path = [
     "**/*.json",
     "flake.lock",
     "frontend/pnpm-lock.yaml",
+    "backend/gradient-default-lock-file-readers/fixtures/**",
+    "backend/gradient-sbom/fixtures/**",
+    "backend/gradient-worker/fixtures/**",
     "backend/gradient-ssh/testdata/**",
     "backend/gradient-wire/schema/*.txt",
     "nix/tests/bench/evalbench/fixtures/**/*.jsonl",
@@ -57,3 +60,76 @@ path = [
 precedence = "aggregate"
 SPDX-FileCopyrightText = "Google LLC"
 SPDX-License-Identifier = "Apache-2.0"
+
+[[annotations]]
+path = [
+    "backend/gradient-sbom/src/scancode-licenses.json",
+    "frontend/src/app/shared/spdx-license-search-box/scancode-licenses.json",
+    "frontend/src/app/shared/spdx-license-search-box/spdx-licenses.json",
+]
+precedence = "aggregate"
+SPDX-FileCopyrightText = "nexB Inc. and others"
+SPDX-License-Identifier = "CC-BY-4.0"
+
+[[annotations]]
+path = [
+    "backend/gradient-default-lock-file-readers/fixtures/cargo_auditable/*",
+    "backend/gradient-default-lock-file-readers/fixtures/composer/*",
+    "backend/gradient-default-lock-file-readers/fixtures/gem/*",
+    "backend/gradient-default-lock-file-readers/fixtures/gem_4/*",
+    "backend/gradient-default-lock-file-readers/fixtures/go/modules.txt",
+    "backend/gradient-default-lock-file-readers/fixtures/npm/*",
+    "backend/gradient-default-lock-file-readers/fixtures/nuget/*",
+    "backend/gradient-default-lock-file-readers/fixtures/pnpm_v13/*",
+    "backend/gradient-default-lock-file-readers/fixtures/pnpm_v6/*",
+    "backend/gradient-default-lock-file-readers/fixtures/poetry_*/*",
+    "backend/gradient-default-lock-file-readers/fixtures/uv/*",
+    "backend/gradient-default-lock-file-readers/fixtures/yarn_*/*",
+]
+precedence = "override"
+SPDX-FileCopyrightText = "The Nixpkgs, Git LFS, ripgrep, Wing, pydocstyle, Rich, uv2nix, Feliz, Storybook, GitLab, pnpm and Errbit Authors"
+SPDX-License-Identifier = "MIT"
+
+[[annotations]]
+path = [
+    "backend/gradient-default-lock-file-readers/fixtures/poetry_archive/*",
+    "backend/gradient-default-lock-file-readers/fixtures/yarn_berry_archives/*",
+    "backend/gradient-default-lock-file-readers/fixtures/yarn_classic_git/*",
+]
+precedence = "override"
+SPDX-FileCopyrightText = "The nlm-ingestor, inherent.design rules and SafeDep vet Authors"
+SPDX-License-Identifier = "Apache-2.0"
+
+[[annotations]]
+path = "backend/gradient-default-lock-file-readers/fixtures/requirements/*"
+precedence = "override"
+SPDX-FileCopyrightText = "The Apache Software Foundation"
+SPDX-License-Identifier = "Apache-2.0"
+
+[[annotations]]
+path = "backend/gradient-default-lock-file-readers/fixtures/go/loki-canary.buildinfo"
+precedence = "override"
+SPDX-FileCopyrightText = "Grafana Labs"
+SPDX-License-Identifier = "AGPL-3.0-only"
+
+[[annotations]]
+path = "backend/gradient-sbom/fixtures/uploaded/cyclonedx-*"
+precedence = "override"
+SPDX-FileCopyrightText = "The hexyl Authors"
+SPDX-License-Identifier = "MIT"
+
+[[annotations]]
+path = [
+    "backend/gradient-sbom/fixtures/schemas/bom-1.6.schema.json",
+    "backend/gradient-sbom/fixtures/schemas/jsf-0.82.schema.json",
+    "backend/gradient-sbom/fixtures/schemas/spdx.schema.json",
+]
+precedence = "override"
+SPDX-FileCopyrightText = "OWASP Foundation"
+SPDX-License-Identifier = "Apache-2.0"
+
+[[annotations]]
+path = "backend/gradient-sbom/fixtures/schemas/spdx-3.0.1.schema.json"
+precedence = "override"
+SPDX-FileCopyrightText = "The SPDX Contributors"
+SPDX-License-Identifier = "Community-Spec-1.0"

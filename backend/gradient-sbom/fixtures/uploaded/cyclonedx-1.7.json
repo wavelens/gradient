@@ -1,0 +1,258 @@
+{
+  "bomFormat": "CycloneDX",
+  "specVersion": "1.7",
+  "serialNumber": "urn:uuid:f067c061-249e-4ef7-94a8-f08780a82953",
+  "version": 1,
+  "metadata": {
+    "timestamp": "2026-12-26T17:05:09Z",
+    "tools": {
+      "components": [
+        {
+          "group": "@cdxgen",
+          "name": "cdxgen",
+          "version": "13.7.0",
+          "purl": "pkg:npm/%40cdxgen/cdxgen@13.7.0",
+          "type": "application",
+          "bom-ref": "pkg:npm/@cdxgen/cdxgen@13.7.0",
+          "publisher": "OWASP Foundation",
+          "authors": [
+            {
+              "name": "OWASP Foundation"
+            }
+          ]
+        }
+      ]
+    },
+    "authors": [
+      {
+        "name": "OWASP Foundation"
+      }
+    ],
+    "lifecycles": [
+      {
+        "phase": "pre-build"
+      }
+    ],
+    "component": {
+      "group": "",
+      "name": "hexyl",
+      "version": "0.16.0",
+      "author": "David Peter <mail@david-peter.de>",
+      "purl": "pkg:cargo/hexyl@0.16.0",
+      "bom-ref": "pkg:cargo/hexyl@0.16.0",
+      "type": "application",
+      "licenses": [
+        {
+          "license": {
+            "name": "MIT/Apache-2.0",
+            "properties": [
+              {
+                "name": "cdx:license:category",
+                "value": "Unstated License"
+              },
+              {
+                "name": "cdx:license:foss",
+                "value": "false"
+              },
+              {
+                "name": "cdx:license:osiApproved",
+                "value": "false"
+              },
+              {
+                "name": "cdx:license:fsfLibre",
+                "value": "false"
+              },
+              {
+                "name": "cdx:license:deprecated",
+                "value": "false"
+              }
+            ]
+          }
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/sharkdp/hexyl"
+        },
+        {
+          "type": "vcs",
+          "url": "https://github.com/sharkdp/hexyl"
+        }
+      ],
+      "properties": [
+        {
+          "name": "cdx:license:category",
+          "value": "Unstated License"
+        }
+      ]
+    },
+    "properties": [
+      {
+        "name": "cdx:bom:componentTypes",
+        "value": "cargo"
+      }
+    ]
+  },
+  "components": [
+    {
+      "group": "",
+      "name": "const_format",
+      "version": "0.2.33",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "50c655d81ff1114fb0dcdea9225ea9f0cc712a6f8d189378e82bdf62a473a64b"
+        }
+      ],
+      "purl": "pkg:cargo/const_format@0.2.33",
+      "type": "library",
+      "bom-ref": "pkg:cargo/const_format@0.2.33",
+      "properties": [
+        {
+          "name": "cdx:cargo:dependencyKind",
+          "value": "runtime"
+        },
+        {
+          "name": "cdx:cargo:scope",
+          "value": "runtime"
+        }
+      ]
+    },
+    {
+      "group": "",
+      "name": "const_format_proc_macros",
+      "version": "0.2.33",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "eff1a44b93f47b1bac19a27932f5c591e43d1ba357ee4f61526c8a25603f0eb1"
+        }
+      ],
+      "purl": "pkg:cargo/const_format_proc_macros@0.2.33",
+      "type": "library",
+      "bom-ref": "pkg:cargo/const_format_proc_macros@0.2.33",
+      "properties": [
+        {
+          "name": "cdx:cargo:dependencyKind",
+          "value": "runtime"
+        },
+        {
+          "name": "cdx:cargo:scope",
+          "value": "runtime"
+        }
+      ]
+    },
+    {
+      "group": "",
+      "name": "libc",
+      "version": "0.2.161",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "8e9489c2807c139ffd9c1794f4af0ebe86a828db53ecdc7fea2111d0fed085d1"
+        }
+      ],
+      "purl": "pkg:cargo/libc@0.2.161",
+      "type": "library",
+      "bom-ref": "pkg:cargo/libc@0.2.161",
+      "properties": [
+        {
+          "name": "cdx:cargo:dependencyKind",
+          "value": "runtime"
+        },
+        {
+          "name": "cdx:cargo:dependencyKinds",
+          "value": "dev, runtime"
+        },
+        {
+          "name": "cdx:cargo:scope",
+          "value": "runtime"
+        }
+      ]
+    },
+    {
+      "group": "",
+      "name": "pretty_assertions",
+      "version": "1.4.1",
+      "scope": "excluded",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "3ae130e2f271fbc2ac3a40fb1d07180839cdbbe443c7a27e1e3c13c5cac0116d"
+        }
+      ],
+      "purl": "pkg:cargo/pretty_assertions@1.4.1",
+      "type": "library",
+      "bom-ref": "pkg:cargo/pretty_assertions@1.4.1",
+      "properties": [
+        {
+          "name": "cdx:cargo:dependencyKind",
+          "value": "dev"
+        },
+        {
+          "name": "cdx:cargo:scope",
+          "value": "dev"
+        }
+      ]
+    },
+    {
+      "group": "",
+      "name": "unicode-xid",
+      "version": "0.2.6",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "ebc1c04c71510c7f702b52b7c350734c9ff1295c464a03335b00bb84fc54f853"
+        }
+      ],
+      "purl": "pkg:cargo/unicode-xid@0.2.6",
+      "type": "library",
+      "bom-ref": "pkg:cargo/unicode-xid@0.2.6",
+      "properties": [
+        {
+          "name": "cdx:cargo:dependencyKind",
+          "value": "runtime"
+        },
+        {
+          "name": "cdx:cargo:scope",
+          "value": "runtime"
+        }
+      ]
+    }
+  ],
+  "dependencies": [
+    {
+      "ref": "pkg:cargo/const_format@0.2.33",
+      "dependsOn": [
+        "pkg:cargo/const_format_proc_macros@0.2.33"
+      ]
+    },
+    {
+      "ref": "pkg:cargo/const_format_proc_macros@0.2.33",
+      "dependsOn": [
+        "pkg:cargo/unicode-xid@0.2.6"
+      ]
+    },
+    {
+      "ref": "pkg:cargo/hexyl@0.16.0",
+      "dependsOn": [
+        "pkg:cargo/const_format@0.2.33",
+        "pkg:cargo/libc@0.2.161",
+        "pkg:cargo/pretty_assertions@1.4.1"
+      ]
+    },
+    {
+      "ref": "pkg:cargo/libc@0.2.161",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:cargo/pretty_assertions@1.4.1",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:cargo/unicode-xid@0.2.6",
+      "dependsOn": []
+    }
+  ]
+}

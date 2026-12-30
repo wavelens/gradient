@@ -1,0 +1,415 @@
+{
+  "@context": "https://spdx.org/rdf/3.0.1/spdx-context.jsonld",
+  "@graph": [
+    {
+      "@id": "_:created",
+      "type": "CreationInfo",
+      "specVersion": "3.0.1",
+      "createdBy": [
+        "https://example.org/sbom/acme-report-library-2.4.1/spdx-3/clara"
+      ],
+      "createdUsing": [
+        "https://example.org/sbom/acme-report-library-2.4.1/spdx-3/sbom-writer",
+        "https://example.org/sbom/acme-report-library-2.4.1/spdx-3/sbom-editor"
+      ],
+      "created": "2026-03-02T09:30:00Z"
+    },
+    {
+      "@id": "_:edited",
+      "type": "CreationInfo",
+      "specVersion": "3.0.1",
+      "createdBy": [
+        "https://example.org/sbom/acme-report-library-2.4.1/spdx-3/ben"
+      ],
+      "createdUsing": [
+        "https://example.org/sbom/acme-report-library-2.4.1/spdx-3/sbom-writer",
+        "https://example.org/sbom/acme-report-library-2.4.1/spdx-3/sbom-editor"
+      ],
+      "created": "2026-03-02T09:30:00Z"
+    },
+    {
+      "spdxId": "https://example.org/sbom/acme-report-library-2.4.1/spdx-3/clara",
+      "type": "Person",
+      "creationInfo": "_:created",
+      "name": "Clara Example"
+    },
+    {
+      "spdxId": "https://example.org/sbom/acme-report-library-2.4.1/spdx-3/ben",
+      "type": "Person",
+      "creationInfo": "_:edited",
+      "name": "Ben Example"
+    },
+    {
+      "spdxId": "https://example.org/sbom/acme-report-library-2.4.1/spdx-3/sbom-writer",
+      "type": "Tool",
+      "creationInfo": "_:created",
+      "name": "acme-sbom-writer"
+    },
+    {
+      "spdxId": "https://example.org/sbom/acme-report-library-2.4.1/spdx-3/sbom-editor",
+      "type": "Tool",
+      "creationInfo": "_:edited",
+      "name": "acme-sbom-editor"
+    },
+    {
+      "spdxId": "https://example.org/sbom/acme-report-library-2.4.1/spdx-3/foundation",
+      "type": "Organization",
+      "creationInfo": "_:created",
+      "name": "Acme Foundation"
+    },
+    {
+      "spdxId": "https://example.org/sbom/acme-report-library-2.4.1/spdx-3/shop",
+      "type": "Organization",
+      "creationInfo": "_:created",
+      "name": "Acme Shop"
+    },
+    {
+      "spdxId": "https://example.org/sbom/acme-report-library-2.4.1/spdx-3/test-authors",
+      "type": "Organization",
+      "creationInfo": "_:created",
+      "name": "Acme Test Authors"
+    },
+    {
+      "spdxId": "https://example.org/sbom/acme-report-library-2.4.1/spdx-3/document",
+      "type": "SpdxDocument",
+      "creationInfo": "_:edited",
+      "name": "acme-report-library",
+      "dataLicense": "https://example.org/sbom/acme-report-library-2.4.1/spdx-3/license-of-document",
+      "rootElement": [
+        "https://example.org/sbom/acme-report-library-2.4.1/spdx-3/library"
+      ],
+      "import": [
+        {
+          "type": "ExternalMap",
+          "externalSpdxId": "https://example.org/sbom/acme-report-library-2.4.1/first#SPDXRef-DOCUMENT",
+          "locationHint": "https://example.org/sbom/acme-report-library-2.4.1/first",
+          "verifiedUsing": [
+            {
+              "type": "Hash",
+              "algorithm": "sha1",
+              "hashValue": "c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3"
+            }
+          ]
+        }
+      ],
+      "namespaceMap": [
+        {
+          "type": "NamespaceMap",
+          "prefix": "DocumentRef-first",
+          "namespace": "https://example.org/sbom/acme-report-library-2.4.1/first#"
+        }
+      ]
+    },
+    {
+      "spdxId": "https://example.org/sbom/acme-report-library-2.4.1/spdx-3/license-of-document",
+      "type": "simplelicensing_LicenseExpression",
+      "creationInfo": "_:created",
+      "simplelicensing_licenseExpression": "CC0-1.0"
+    },
+    {
+      "spdxId": "https://example.org/sbom/acme-report-library-2.4.1/spdx-3/license-apache",
+      "type": "simplelicensing_LicenseExpression",
+      "creationInfo": "_:created",
+      "simplelicensing_licenseExpression": "Apache-2.0"
+    },
+    {
+      "spdxId": "https://example.org/sbom/acme-report-library-2.4.1/spdx-3/license-choice",
+      "type": "simplelicensing_LicenseExpression",
+      "creationInfo": "_:created",
+      "simplelicensing_licenseExpression": "Apache-2.0 OR MIT"
+    },
+    {
+      "spdxId": "https://example.org/sbom/acme-report-library-2.4.1/spdx-3/license-eclipse",
+      "type": "simplelicensing_LicenseExpression",
+      "creationInfo": "_:created",
+      "simplelicensing_licenseExpression": "EPL-1.0"
+    },
+    {
+      "spdxId": "https://example.org/sbom/acme-report-library-2.4.1/spdx-3/license-unknown",
+      "type": "simplelicensing_LicenseExpression",
+      "creationInfo": "_:created",
+      "simplelicensing_licenseExpression": "NOASSERTION"
+    },
+    {
+      "spdxId": "https://example.org/sbom/acme-report-library-2.4.1/spdx-3/library",
+      "type": "software_Package",
+      "creationInfo": "_:created",
+      "name": "acme-report-library",
+      "description": "Writes tables and charts into printable reports.",
+      "software_downloadLocation": "NOASSERTION",
+      "software_copyrightText": "Copyright (c) 2026 Acme Foundation",
+      "software_packageVersion": "2.4.1",
+      "software_homePage": "https://github.com/acme/report-library",
+      "software_primaryPurpose": "library",
+      "suppliedBy": "https://example.org/sbom/acme-report-library-2.4.1/spdx-3/shop",
+      "originatedBy": [
+        "https://example.org/sbom/acme-report-library-2.4.1/spdx-3/foundation"
+      ],
+      "verifiedUsing": [
+        {
+          "type": "PackageVerificationCode",
+          "algorithm": "sha1",
+          "hashValue": "be127ecfae471f3b0b6688bc82d91cd3ef35f5d7"
+        }
+      ]
+    },
+    {
+      "spdxId": "https://example.org/sbom/acme-report-library-2.4.1/spdx-3/charset-api",
+      "type": "software_Package",
+      "creationInfo": "_:created",
+      "name": "Acme Charset API",
+      "description": "Interfaces for reading text in many character sets.",
+      "software_downloadLocation": "NOASSERTION",
+      "software_copyrightText": "UNSPECIFIED",
+      "software_packageVersion": "3.1.0"
+    },
+    {
+      "spdxId": "https://example.org/sbom/acme-report-library-2.4.1/spdx-3/plugin",
+      "type": "software_Package",
+      "creationInfo": "_:created",
+      "name": "Acme Report Plugin",
+      "description": "Shows printable reports in an editor.",
+      "software_downloadLocation": "NOASSERTION",
+      "software_copyrightText": "UNSPECIFIED"
+    },
+    {
+      "spdxId": "https://example.org/sbom/acme-report-library-2.4.1/spdx-3/test-runner",
+      "type": "software_Package",
+      "creationInfo": "_:created",
+      "name": "Acme Test Runner",
+      "description": "Runs the tests of a Java project.",
+      "software_downloadLocation": "NOASSERTION",
+      "software_copyrightText": "UNSPECIFIED",
+      "software_packageVersion": "4.2.0",
+      "software_homePage": "https://example.org/test-runner",
+      "originatedBy": [
+        "https://example.org/sbom/acme-report-library-2.4.1/spdx-3/test-authors"
+      ]
+    },
+    {
+      "spdxId": "https://example.org/sbom/acme-report-library-2.4.1/spdx-3/source-file",
+      "type": "software_File",
+      "creationInfo": "_:created",
+      "name": "./src/main/java/org/example/report/Report.java",
+      "comment": "The first line of the file names the license",
+      "software_primaryPurpose": "source",
+      "software_copyrightText": "Copyright (c) 2026 Acme Foundation",
+      "software_attributionText": [
+        "SPDX-License-Identifier: Apache-2.0\nCopyright (c) 2026 Acme Foundation"
+      ],
+      "verifiedUsing": [
+        {
+          "type": "Hash",
+          "algorithm": "sha1",
+          "hashValue": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+        }
+      ]
+    },
+    {
+      "spdxId": "https://example.org/sbom/acme-report-library-2.4.1/spdx-3/archive",
+      "type": "software_File",
+      "creationInfo": "_:created",
+      "name": "acme-report-library-2.4.1.jar",
+      "verifiedUsing": [
+        {
+          "type": "Hash",
+          "algorithm": "sha1",
+          "hashValue": "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2"
+        }
+      ]
+    },
+    {
+      "spdxId": "https://example.org/sbom/acme-report-library-2.4.1/spdx-3/document-describes-library",
+      "type": "Relationship",
+      "creationInfo": "_:created",
+      "from": "https://example.org/sbom/acme-report-library-2.4.1/spdx-3/document",
+      "relationshipType": "describes",
+      "to": [
+        "https://example.org/sbom/acme-report-library-2.4.1/spdx-3/library"
+      ],
+      "completeness": "noAssertion"
+    },
+    {
+      "spdxId": "https://example.org/sbom/acme-report-library-2.4.1/spdx-3/first-SPDXRef-DOCUMENT-amendedBy-document",
+      "type": "Relationship",
+      "creationInfo": "_:created",
+      "from": "https://example.org/sbom/acme-report-library-2.4.1/first#SPDXRef-DOCUMENT",
+      "relationshipType": "amendedBy",
+      "to": [
+        "https://example.org/sbom/acme-report-library-2.4.1/spdx-3/document"
+      ],
+      "comment": "The first document had no information about the libraries",
+      "completeness": "noAssertion"
+    },
+    {
+      "spdxId": "https://example.org/sbom/acme-report-library-2.4.1/spdx-3/library-contains-source-file",
+      "type": "Relationship",
+      "creationInfo": "_:created",
+      "from": "https://example.org/sbom/acme-report-library-2.4.1/spdx-3/library",
+      "relationshipType": "contains",
+      "to": [
+        "https://example.org/sbom/acme-report-library-2.4.1/spdx-3/source-file"
+      ],
+      "completeness": "noAssertion"
+    },
+    {
+      "spdxId": "https://example.org/sbom/acme-report-library-2.4.1/spdx-3/source-file-generates-library",
+      "type": "Relationship",
+      "creationInfo": "_:created",
+      "from": "https://example.org/sbom/acme-report-library-2.4.1/spdx-3/source-file",
+      "relationshipType": "generates",
+      "to": [
+        "https://example.org/sbom/acme-report-library-2.4.1/spdx-3/library"
+      ],
+      "completeness": "noAssertion"
+    },
+    {
+      "spdxId": "https://example.org/sbom/acme-report-library-2.4.1/spdx-3/library-hasDistributionArtifact-archive",
+      "type": "Relationship",
+      "creationInfo": "_:created",
+      "from": "https://example.org/sbom/acme-report-library-2.4.1/spdx-3/library",
+      "relationshipType": "hasDistributionArtifact",
+      "to": [
+        "https://example.org/sbom/acme-report-library-2.4.1/spdx-3/archive"
+      ],
+      "completeness": "complete"
+    },
+    {
+      "spdxId": "https://example.org/sbom/acme-report-library-2.4.1/spdx-3/library-hasDynamicLink-charset-api",
+      "type": "Relationship",
+      "creationInfo": "_:created",
+      "from": "https://example.org/sbom/acme-report-library-2.4.1/spdx-3/library",
+      "relationshipType": "hasDynamicLink",
+      "to": [
+        "https://example.org/sbom/acme-report-library-2.4.1/spdx-3/charset-api"
+      ],
+      "completeness": "noAssertion",
+      "comment": "Read from the build file of the project"
+    },
+    {
+      "spdxId": "https://example.org/sbom/acme-report-library-2.4.1/spdx-3/plugin-hasDynamicLink-library",
+      "type": "Relationship",
+      "creationInfo": "_:created",
+      "from": "https://example.org/sbom/acme-report-library-2.4.1/spdx-3/plugin",
+      "relationshipType": "hasDynamicLink",
+      "to": [
+        "https://example.org/sbom/acme-report-library-2.4.1/spdx-3/library"
+      ],
+      "completeness": "noAssertion",
+      "comment": "Read from the build file of the project"
+    },
+    {
+      "spdxId": "https://example.org/sbom/acme-report-library-2.4.1/spdx-3/library-dependsOn-test-runner",
+      "type": "LifecycleScopedRelationship",
+      "creationInfo": "_:created",
+      "from": "https://example.org/sbom/acme-report-library-2.4.1/spdx-3/library",
+      "relationshipType": "dependsOn",
+      "to": [
+        "https://example.org/sbom/acme-report-library-2.4.1/spdx-3/test-runner"
+      ],
+      "scope": "test",
+      "completeness": "noAssertion",
+      "comment": "Read from the build file of the project"
+    },
+    {
+      "spdxId": "https://example.org/sbom/acme-report-library-2.4.1/spdx-3/library-hasConcludedLicense-license-apache",
+      "type": "Relationship",
+      "creationInfo": "_:created",
+      "from": "https://example.org/sbom/acme-report-library-2.4.1/spdx-3/library",
+      "relationshipType": "hasConcludedLicense",
+      "to": [
+        "https://example.org/sbom/acme-report-library-2.4.1/spdx-3/license-apache"
+      ]
+    },
+    {
+      "spdxId": "https://example.org/sbom/acme-report-library-2.4.1/spdx-3/library-hasDeclaredLicense-license-choice",
+      "type": "Relationship",
+      "creationInfo": "_:created",
+      "from": "https://example.org/sbom/acme-report-library-2.4.1/spdx-3/library",
+      "relationshipType": "hasDeclaredLicense",
+      "to": [
+        "https://example.org/sbom/acme-report-library-2.4.1/spdx-3/license-choice"
+      ]
+    },
+    {
+      "spdxId": "https://example.org/sbom/acme-report-library-2.4.1/spdx-3/source-file-hasConcludedLicense-license-apache",
+      "type": "Relationship",
+      "creationInfo": "_:created",
+      "from": "https://example.org/sbom/acme-report-library-2.4.1/spdx-3/source-file",
+      "relationshipType": "hasConcludedLicense",
+      "to": [
+        "https://example.org/sbom/acme-report-library-2.4.1/spdx-3/license-apache"
+      ]
+    },
+    {
+      "spdxId": "https://example.org/sbom/acme-report-library-2.4.1/spdx-3/source-file-hasDeclaredLicense-license-apache",
+      "type": "Relationship",
+      "creationInfo": "_:created",
+      "from": "https://example.org/sbom/acme-report-library-2.4.1/spdx-3/source-file",
+      "relationshipType": "hasDeclaredLicense",
+      "to": [
+        "https://example.org/sbom/acme-report-library-2.4.1/spdx-3/license-apache"
+      ]
+    },
+    {
+      "spdxId": "https://example.org/sbom/acme-report-library-2.4.1/spdx-3/charset-api-hasConcludedLicense-license-unknown",
+      "type": "Relationship",
+      "creationInfo": "_:created",
+      "from": "https://example.org/sbom/acme-report-library-2.4.1/spdx-3/charset-api",
+      "relationshipType": "hasConcludedLicense",
+      "to": [
+        "https://example.org/sbom/acme-report-library-2.4.1/spdx-3/license-unknown"
+      ]
+    },
+    {
+      "spdxId": "https://example.org/sbom/acme-report-library-2.4.1/spdx-3/charset-api-hasDeclaredLicense-license-unknown",
+      "type": "Relationship",
+      "creationInfo": "_:created",
+      "from": "https://example.org/sbom/acme-report-library-2.4.1/spdx-3/charset-api",
+      "relationshipType": "hasDeclaredLicense",
+      "to": [
+        "https://example.org/sbom/acme-report-library-2.4.1/spdx-3/license-unknown"
+      ]
+    },
+    {
+      "spdxId": "https://example.org/sbom/acme-report-library-2.4.1/spdx-3/plugin-hasConcludedLicense-license-unknown",
+      "type": "Relationship",
+      "creationInfo": "_:created",
+      "from": "https://example.org/sbom/acme-report-library-2.4.1/spdx-3/plugin",
+      "relationshipType": "hasConcludedLicense",
+      "to": [
+        "https://example.org/sbom/acme-report-library-2.4.1/spdx-3/license-unknown"
+      ]
+    },
+    {
+      "spdxId": "https://example.org/sbom/acme-report-library-2.4.1/spdx-3/plugin-hasDeclaredLicense-license-unknown",
+      "type": "Relationship",
+      "creationInfo": "_:created",
+      "from": "https://example.org/sbom/acme-report-library-2.4.1/spdx-3/plugin",
+      "relationshipType": "hasDeclaredLicense",
+      "to": [
+        "https://example.org/sbom/acme-report-library-2.4.1/spdx-3/license-unknown"
+      ]
+    },
+    {
+      "spdxId": "https://example.org/sbom/acme-report-library-2.4.1/spdx-3/test-runner-hasConcludedLicense-license-unknown",
+      "type": "Relationship",
+      "creationInfo": "_:created",
+      "from": "https://example.org/sbom/acme-report-library-2.4.1/spdx-3/test-runner",
+      "relationshipType": "hasConcludedLicense",
+      "to": [
+        "https://example.org/sbom/acme-report-library-2.4.1/spdx-3/license-unknown"
+      ]
+    },
+    {
+      "spdxId": "https://example.org/sbom/acme-report-library-2.4.1/spdx-3/test-runner-hasDeclaredLicense-license-eclipse",
+      "type": "Relationship",
+      "creationInfo": "_:created",
+      "from": "https://example.org/sbom/acme-report-library-2.4.1/spdx-3/test-runner",
+      "relationshipType": "hasDeclaredLicense",
+      "to": [
+        "https://example.org/sbom/acme-report-library-2.4.1/spdx-3/license-eclipse"
+      ]
+    }
+  ]
+}
