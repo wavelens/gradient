@@ -1,0 +1,74 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Wavelens GmbH <info@wavelens.io>
+ *
+ * SPDX-License-Identifier: AGPL-3.0-only
+ */
+
+@use '@gradient/ui/styles/variables' as *;
+
+:host {
+  display: block;
+  min-width: 0;
+}
+
+.reading-fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 200px), 1fr));
+  gap: $spacing-md;
+  align-items: end;
+
+  ::ng-deep .form-field.form-field { margin-bottom: 0; }
+}
+
+.reading-fields,
+.lines,
+gr-checkbox {
+  margin-bottom: $spacing-md;
+}
+
+.lines {
+  max-height: 420px;
+  overflow: auto;
+
+  th gr-select {
+    display: block;
+    min-width: 150px;
+  }
+
+  td {
+    font-family: $font-family-mono;
+    font-size: $font-size-sm;
+    white-space: pre;
+  }
+
+  .line-number,
+  .is-ignored,
+  .other-line {
+    color: var(--gr-text-muted);
+  }
+}
+
+.unread-note {
+  margin-left: $spacing-sm;
+  font-family: $font-family-base;
+  color: var(--gr-status-danger-text);
+}
+
+.program {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  column-gap: $spacing-md;
+  margin: 0 0 $spacing-sm;
+  color: var(--gr-text-secondary);
+}
+
+.result {
+  margin: 0;
+  font-size: $font-size-md;
+  color: var(--gr-text-secondary);
+
+  &.has-error {
+    color: var(--gr-status-danger-text);
+  }
+}

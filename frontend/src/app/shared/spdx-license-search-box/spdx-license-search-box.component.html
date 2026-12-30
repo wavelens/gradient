@@ -1,0 +1,17 @@
+<!--
+SPDX-FileCopyrightText: 2026 Wavelens GmbH <info@wavelens.io>
+SPDX-License-Identifier: AGPL-3.0-only
+-->
+
+<gr-form-field [label]="label()" [for]="inputId" [invalid]="!!errorText()" [error]="errorText()">
+  <gr-autocomplete
+    [inputId]="inputId"
+    placeholder="MIT OR Apache-2.0"
+    [suggestions]="suggestions()"
+    [ngModel]="typedText()"
+    (ngModelChange)="change($event)"
+  />
+</gr-form-field>
+@if (wrongPart(); as wrong) {
+  <p class="typed-expression">{{ wrong.before }}<mark>{{ wrong.text }}</mark>{{ wrong.after }}</p>
+}

@@ -53,7 +53,8 @@ svg * {
 :host([data-phase='success']) .check,
 :host([data-phase='failure']) .cross,
 :host([data-phase='aborted']) .slash,
-:host([data-phase='waiting']) .bar { stroke-dashoffset: 0; opacity: 1; }
+:host([data-phase='waiting']) .bar,
+:host([data-phase='action-needed']) .exclamation { stroke-dashoffset: 0; opacity: 1; }
 
 :host([data-phase='waiting']:not([data-offscreen])) .glyphs { animation: status-pulse 1.6s ease-in-out 600ms infinite; }
 
@@ -68,12 +69,14 @@ svg * {
 :host([data-animate][data-phase='success']) .check,
 :host([data-animate][data-phase='failure']) .cross,
 :host([data-animate][data-phase='aborted']) .slash,
-:host([data-animate][data-phase='waiting']) .bar {
+:host([data-animate][data-phase='waiting']) .bar,
+:host([data-animate][data-phase='action-needed']) .exclamation {
   transition: stroke-dashoffset 220ms cubic-bezier(0.3, 0, 0.2, 1) 260ms, opacity 1ms 260ms;
 }
 
 :host([data-animate][data-phase='failure']) .cross.second,
-:host([data-animate][data-phase='waiting']) .bar.second { transition-delay: 340ms; }
+:host([data-animate][data-phase='waiting']) .bar.second,
+:host([data-animate][data-phase='action-needed']) .exclamation.second { transition-delay: 340ms; }
 
 :host([data-animate][data-phase='success']) .body { animation: status-pop 260ms ease-out 480ms; }
 :host([data-animate][data-phase='failure']) .body { animation: status-shake 320ms ease-in-out 500ms; }

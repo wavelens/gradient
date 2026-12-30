@@ -32,6 +32,7 @@ import {
   DuplicateTaskRequest,
   TaskChannelResponse,
   PendingForkCommit,
+  TransferSkipped,
 } from '@core/models';
 
 @Injectable({ providedIn: 'root' })
@@ -81,8 +82,8 @@ export class TasksService {
     return this.api.put<string>(apiPath`tasks/${project}/${task}/attribute-rules`, data);
   }
 
-  deleteTask(project: string, task: string): Observable<string> {
-    return this.api.delete<string>(apiPath`tasks/${project}/${task}`);
+  deleteTask(project: string, task: string, publishedSbomCount: number): Observable<string> {
+    return this.api.delete<string>(appendQueryParams(apiPath`tasks/${project}/${task}`, { delete_published_sboms: publishedSbomCount || undefined }));
   }
 
   deleteTaskEvaluationsBeforeDate(project: string, task: string, before: string): Observable<number> {
@@ -121,8 +122,8 @@ export class TasksService {
     return this.api.post<string>(apiPath`evals/${evaluationId}`, { method: 'abort' });
   }
 
-  transferOwnership(project: string, task: string, targetProject: string): Observable<string> {
-    return this.api.post<string>(apiPath`tasks/${project}/${task}/transfer`, { project: targetProject });
+  transferOwnership(project: string, task: string, targetProject: string): Observable<TransferSkipped> {
+    return this.api.post<TransferSkipped>(apiPath`tasks/${project}/${task}/transfer`, { project: targetProject });
   }
 
   activateTask(project: string, task: string): Observable<string> {

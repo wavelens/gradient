@@ -1,0 +1,51 @@
+<!--
+  SPDX-FileCopyrightText: 2026 Wavelens GmbH <info@wavelens.io>
+
+  SPDX-License-Identifier: AGPL-3.0-only
+-->
+
+<gr-bordered-row-list title="Own licenses" emptyText="Licenses that don't appear in the SPDX list of licenses (e.g. supplier licenses).">
+  @if (canEdit()) {
+    <button slot="actions" grButton label="Add license" icon="add" severity="secondary" size="small" (click)="open(null)"></button>
+  }
+  @for (license of licenses(); track license.id) {
+    <app-project-sbom-row
+      [name]="license.name" [description]="license.license_ref" isTechnicalDescription [managed]="license.managed" [canEdit]="canEdit()"
+      [readOnly]="!canEdit() || license.managed" (editOrViewRequested)="open(license)" (deletePressed)="delete(license)"
+    />
+  }
+</gr-bordered-row-list>
+
+<gr-dialog
+  #dialog
+  width="560px"
+  [header]="header()"
+  [(visible)]="dialogOpen"
+  [error]="error()"
+  [busy]="saving()"
+  [readOnly]="readOnly()"
+  [confirmDiscard]="changes.changed()"
+>
+  <div class="gr-form-group">
+    @if (cannotAddLicenseUntilAdminSetsCompanyName()) {
+      <gr-message-banner>The company has no name yet. An admin needs to add it in the server's configuration file.</gr-message-banner>
+    } @else {
+      <app-own-license-form
+        [needsCompany]="!shownLicense() && !savedCompany()"
+        [(company)]="company"
+        [(name)]="name"
+        [text]="text()"
+        (textChange)="changeText($event)"
+      />
+    }
+    @if (!readOnly()) {
+      <gr-form-field [invalid]="!!(fileError() ?? textError())" [error]="fileError() ?? textError() ?? ''">
+        <app-file-chooser label="Choose text file" [file]="file()" (fileChange)="readTextFile($event)" />
+      </gr-form-field>
+    }
+  </div>
+  <div grDialogFooter>
+    <button grButton label="Cancel" severity="secondary" [disabled]="saving()" (click)="dialog.close()"></button>
+    <button grButton icon="check" [label]="shownLicense() ? 'Save' : 'Add'" [loading]="saving()" [disabledReason]="saveError()" (click)="save()"></button>
+  </div>
+</gr-dialog>

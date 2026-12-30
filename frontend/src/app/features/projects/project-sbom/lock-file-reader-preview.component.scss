@@ -1,0 +1,33 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Wavelens GmbH <info@wavelens.io>
+ *
+ * SPDX-License-Identifier: AGPL-3.0-only
+ */
+
+@use '@gradient/ui/styles/variables' as *;
+
+:host {
+  display: block;
+  min-width: 0;
+}
+
+.packages {
+  max-height: 420px;
+  margin-bottom: $spacing-md;
+  overflow: auto;
+
+  td {
+    font-family: $font-family-mono;
+    font-size: $font-size-sm;
+  }
+}
+
+.result {
+  margin: 0;
+  color: var(--gr-text-secondary);
+  overflow-wrap: anywhere;
+
+  &.has-error {
+    color: var(--gr-status-danger-text);
+  }
+}

@@ -10,7 +10,6 @@ import {
   ElementRef,
   Injector,
   OnInit,
-  afterNextRender,
   booleanAttribute,
   computed,
   inject,
@@ -68,6 +67,7 @@ import {
   type PermissionsSelection,
   type PermissionTargetOption,
   type TargetPermissions,
+  moveFocusAfterDelete,
   toPermissionsSelection,
 } from '@shared/ui';
 
@@ -549,14 +549,8 @@ export class ApiKeyListComponent implements OnInit {
         this.notify.success('API key deleted');
         const index = this.keys().findIndex((listed) => listed.id === key.id);
         this.keys.update((keys) => keys.filter((listed) => listed.id !== key.id));
-        afterNextRender(() => this.focusNextApiKeyRowOrHeadingAfterDelete(index), { injector: this.injector });
+        moveFocusAfterDelete(this.host.nativeElement, index, this.injector);
       });
-  }
-
-  private focusNextApiKeyRowOrHeadingAfterDelete(index: number): void {
-    const row = this.host.nativeElement.querySelectorAll('gr-row')[index];
-    const target = row?.querySelector<HTMLElement>('button:not(:disabled)') ?? this.host.nativeElement.ownerDocument.querySelector<HTMLElement>('h1');
-    target?.focus();
   }
 
   private rowActionMenuFor(key: ApiKeyInfo): MenuItem[] {

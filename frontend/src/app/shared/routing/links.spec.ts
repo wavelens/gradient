@@ -41,7 +41,7 @@ const every: UrlTree[] = [
   links.projects(),
   links.createProject(),
   links.project('p'),
-  ...(['settings', 'members', 'repositories', 'workers', 'git-host-connections', 'secrets', 'keys', 'nix-channels', 'webhooks', 'notices', 'caches'] as const)
+  ...(['settings', 'members', 'repositories', 'workers', 'git-host-connections', 'secrets', 'keys', 'nix-channels', 'sbom', 'webhooks', 'notices', 'caches'] as const)
     .map((page) => links.projectPage('p', page)),
   links.projectRepository('p', 'r'),
   links.workerMetrics('p', 'w'),
@@ -51,6 +51,11 @@ const every: UrlTree[] = [
   links.task('p', 't', 'e'),
   ...(['settings', 'triggers', 'actions', 'flake-inputs', 'attribute-rules', 'metrics'] as const).map((page) => links.taskPage('p', 't', page)),
   links.taskTriggerCreate('p', 't', 'reporter_push'),
+  links.projectReleases('p'),
+  links.releases('p', 't'),
+  links.release('p', 't', 'product', 'release'),
+  links.productSettings('p', 't', 'product'),
+  links.publicProductSboms('product'),
   links.entryPointMetrics('p', 't', 'packages.x86_64-linux.hello'),
   links.execJob('p', 't', 'j', { node: 1, terminal: true }),
   links.evaluationLog('p', 'e', { build: 'b' }),
@@ -123,6 +128,19 @@ describe('links', () => {
 
   it('opens a new trigger dialog for a task with the specified trigger type', () => {
     expect(String(links.taskTriggerCreate('p', 't', 'reporter_push'))).toBe('/project/p/task/t/triggers?new_trigger=reporter_push');
+  });
+
+  it('fills branches and tags of a new trigger', () => {
+    expect(links.taskTriggerCreate('p', 't', 'reporter_push', { branches: ['!*'], tags: ['v*', '!*-rc*'] }).queryParams)
+      .toEqual({ new_trigger: 'reporter_push', branches: '!*', tags: 'v*, !*-rc*' });
+    expect(links.taskTriggerCreate('p', 't', 'polling', { branches: ['main'], tags: [] }).queryParams)
+      .toEqual({ new_trigger: 'polling', branches: 'main' });
+  });
+
+  it('opens releases by id, so a new name never breaks a link', () => {
+    expect(String(links.release('p', 't', 'product-id', 'release-id'))).toBe('/project/p/task/t/releases/product-id/release-id');
+    expect(String(links.productSettings('p', 't', 'product-id'))).toBe('/project/p/task/t/releases/product-id/settings');
+    expect(String(links.projectPage('p', 'sbom'))).toBe('/project/p/sbom');
   });
 
   it('links a build log line by build, attempt and line, without the sidebar filter', () => {

@@ -30,6 +30,7 @@ export class BreadcrumbsService {
   private taskUrlNameSignalByEvaluationId = new Map<string, Signal<string | null>>();
   private evaluations = new Map<string, string>();
   private taskSettingsAccessByTaskKey = new Map<string, boolean>();
+  private settingsPageByProjectUrl = new Map<string, 'settings' | 'sbom'>();
 
   project(project: string, ...tail: Crumb[]): Crumb[] {
     const name = this.name(`project/${project}`, project, () => this.projects.getProject(project));
@@ -38,7 +39,9 @@ export class BreadcrumbsService {
   }
 
   projectSettings(project: string, ...tail: Crumb[]): Crumb[] {
-    return this.project(project, { label: 'Settings', link: links.projectPage(project, 'settings') }, ...tail);
+    const page = this.settingsPageByProjectUrl.get(project) ?? 'settings';
+
+    return this.project(project, { label: 'Settings', link: links.projectPage(project, page) }, ...tail);
   }
 
   task(project: string, task: string, ...tail: Crumb[]): Crumb[] {
@@ -107,6 +110,10 @@ export class BreadcrumbsService {
 
   rememberProject(project: string, displayName: string): void {
     this.remember(`project/${project}`, displayName);
+  }
+
+  rememberProjectSettingsPage(project: string, page: 'settings' | 'sbom'): void {
+    this.settingsPageByProjectUrl.set(project, page);
   }
 
   rememberTask(project: string, task: string, displayName: string): void {

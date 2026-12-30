@@ -7,6 +7,7 @@
 export * from './clock';
 export * from './clock-time';
 export * from './device-name';
+export * from './display-file-path';
 export * from './error-cause';
 export * from './package-name';
 export * from './nix-cache-client-setup';

@@ -1,0 +1,74 @@
+<!--
+SPDX-FileCopyrightText: 2026 Wavelens GmbH <info@wavelens.io>
+SPDX-License-Identifier: AGPL-3.0-only
+-->
+
+@if (preview() && settings(); as current) {
+  <div class="reading-fields">
+    <gr-form-field label="Columns are split by">
+      <gr-select [options]="separators" [ngModel]="separatorChoice()" (ngModelChange)="chooseSeparator($event)" />
+    </gr-form-field>
+    @if (separatorChoice() === 'other') {
+      <gr-form-field label="Text between columns" for="column-separator-text">
+        <input grInput id="column-separator-text" [ngModel]="separatorText()" (ngModelChange)="setSeparator({ text: $event })" />
+      </gr-form-field>
+    }
+    @if (nameVersionSeparator() !== null) {
+      <gr-form-field label="Text between name and version" for="name-version-separator">
+        <input grInput id="name-version-separator" [ngModel]="nameVersionSeparator()" (ngModelChange)="setNameVersionSeparator($event)" />
+      </gr-form-field>
+    }
+    <gr-form-field label="Comment lines start with" for="comment-prefixes">
+      <input grInput id="comment-prefixes" placeholder="# //" [ngModel]="(current.comment_prefixes ?? []).join(' ')" [ngModelOptions]="{ updateOn: 'blur' }" (ngModelChange)="setCommentPrefixes($event)" />
+    </gr-form-field>
+    <gr-form-field label="Dependency lines start with" for="dependency-line-prefix">
+      <input grInput id="dependency-line-prefix" placeholder="->" [ngModel]="current.dependency_line_prefix ?? ''" (ngModelChange)="change({ dependency_line_prefix: $event || null })" />
+    </gr-form-field>
+  </div>
+
+  @if (!hasVersionColumn()) {
+    <p class="program">
+      A program can read other formats.
+      <button grButton class="gr-button-padding-outside" type="button" text size="small" label="Use a program" (click)="useProgram.emit()"></button>
+    </p>
+  }
+
+  <gr-table class="lines gr-scroll-fade-row">
+    <thead>
+      <tr>
+        <th class="num" scope="col">Line</th>
+        @for (meaning of columnMeanings(); track $index) {
+          <th scope="col">
+            <gr-select [options]="meanings" [ariaLabel]="'Meaning of column ' + ($index + 1)" [ngModel]="meaning" (ngModelChange)="setMeaning($index, $event)" />
+          </th>
+        }
+      </tr>
+    </thead>
+    <tbody>
+      @for (row of rows(); track row.number) {
+        <tr>
+          <td class="num line-number">{{ row.number }}</td>
+          @if (row.kind === 'package') {
+            @for (meaning of columnMeanings(); track $index) {
+              <td [class.is-ignored]="meaning === 'ignore'">{{ row.cells[$index] }}</td>
+            }
+          } @else {
+            <td [attr.colspan]="columnMeanings().length" class="other-line">
+              {{ row.text }}
+              @if (row.kind === 'unread') {
+                <span class="unread-note">Not read</span>
+              }
+            </td>
+          }
+        </tr>
+      }
+    </tbody>
+  </gr-table>
+
+  @if (!hasVersionColumn() || current.without_versions) {
+    <gr-checkbox label="This file has no versions" [ngModel]="current.without_versions ?? false" (ngModelChange)="change({ without_versions: $event })" />
+  }
+  <p class="result" role="status" [class.has-error]="failed() || saveError()" [attr.aria-busy]="reading()">{{ failed() ?? result() }}</p>
+} @else {
+  <gr-load-state empty [loading]="!failed()" [error]="failed()" loadingMessage="Reading the file…" errorTitle="The file could not be read" (retry)="reload()" flat />
+}

@@ -40,6 +40,11 @@ describe('unsavedChangesGuard', () => {
     expect(leave(true).answer).toBe(false);
   });
 
+  it('lets the user leave before the page is shown', () => {
+    TestBed.configureTestingModule({ providers: [{ provide: AuthService, useValue: { isAuthenticated: () => true } }] });
+    expect(TestBed.runInInjectionContext(() => unsavedChangesGuard(null, null as never, null as never, null as never))).toBe(true);
+  });
+
   it('lets the page go once the session ended', () => {
     const { answer, canDeactivate } = leave(false);
     expect(answer).toBe(true);

@@ -15,3 +15,4 @@ export * from './dashboard.model';
 export * from './event.model';
 export * from './webhook.model';
 export * from './notice.model';
+export * from './sbom-page-types';

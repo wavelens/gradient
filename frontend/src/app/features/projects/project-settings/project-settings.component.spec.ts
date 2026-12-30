@@ -38,6 +38,7 @@ function projectFor(access: AccessState): ProjectResponse {
     hide_build_requests: false,
     allow_exec_in_build_requests: false,
     enable_nix_channels: false,
+    has_products: false,
     git_credential_hosts: ['github.com'],
     managed: access.managed,
     created_by: 'u1',
@@ -386,7 +387,7 @@ describe('ProjectSettingsComponent - confirmed actions', () => {
     const navigate = vi.spyOn(TestBed.inject(Router), 'navigateByUrl').mockResolvedValue(true);
     findByText(fixture.nativeElement, 'delete project')!.click();
     expect(confirm).toHaveBeenCalledWith(expect.objectContaining({ title: 'Delete project', target: 'Acme (acme)' }));
-    expect(deleteProject).toHaveBeenCalledWith('acme');
+    expect(deleteProject).toHaveBeenCalledWith('acme', 0);
     expect(String(navigate.mock.calls.at(-1)?.[0])).toBe('/projects');
   });
 

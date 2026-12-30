@@ -18,6 +18,7 @@ export interface ConfirmRequest<T = unknown> {
   consequenceLink?: { label: string; link: UrlTree };
   checkGroupsExplanation?: string;
   checkGroups?: readonly CheckGroup[];
+  checkboxLabel?: string;
   confirmLabel: string;
   failure?: string;
   severity?: ButtonSeverity;

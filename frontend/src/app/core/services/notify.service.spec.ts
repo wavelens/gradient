@@ -37,11 +37,50 @@ describe('NotifyService', () => {
     expect(messages.messages()).toHaveLength(1);
   });
 
+  it('keeps a failure with a button as long as a success with Undo', () => {
+    const { notify, messages } = setup();
+    const command = vi.fn();
+    notify.failure('Deletion failed', new ApiError('Task web has published SBOMs.', 409), { label: 'Task settings', command });
+    vi.advanceTimersByTime(14_000);
+    expect(messages.messages()[0].action).toEqual({ label: 'Task settings', command });
+    vi.advanceTimersByTime(1000);
+    expect(messages.messages()).toEqual([]);
+  });
+
   it('replaces a stale failure with a later success', () => {
     const { notify, messages } = setup();
     notify.failure("Couldn't save role", new ApiError('Conflict', 409));
     notify.success('Role saved');
     expect(messages.messages()).toEqual([expect.objectContaining({ severity: 'success', summary: 'Role saved' })]);
+  });
+
+  it('keeps a success with Undo long enough to be used and lets the next save replace it', () => {
+    const { notify, messages } = setup();
+    const undo = vi.fn();
+    notify.successWithUndo('Saved: ISC', undo);
+    vi.advanceTimersByTime(14_000);
+    const [message] = messages.messages();
+    expect(message).toEqual(expect.objectContaining({ severity: 'success', summary: 'Saved: ISC' }));
+    expect(message.action?.label).toBe('Undo');
+    message.action?.command();
+    expect(undo).toHaveBeenCalledTimes(1);
+    notify.successWithUndo('Saved: MIT', vi.fn());
+    expect(messages.messages().map(({ summary }) => summary)).toEqual(['Saved: MIT']);
+    vi.advanceTimersByTime(15_000);
+    expect(messages.messages()).toEqual([]);
+  });
+
+  it('shows a notice with Undo as long as a success with Undo', () => {
+    const { notify, messages } = setup();
+    const undo = vi.fn();
+    notify.noticeWithUndo('The release changed', undo);
+    vi.advanceTimersByTime(14_000);
+    const [message] = messages.messages();
+    expect(message).toEqual(expect.objectContaining({ severity: 'info', summary: 'The release changed' }));
+    message.action?.command();
+    expect(undo).toHaveBeenCalledTimes(1);
+    vi.advanceTimersByTime(1_000);
+    expect(messages.messages()).toEqual([]);
   });
 
   it('leaves an expired session to the sign-in redirect', () => {

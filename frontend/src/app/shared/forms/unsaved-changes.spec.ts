@@ -10,11 +10,11 @@ import { EMPTY, Observable, firstValueFrom, isObservable } from 'rxjs';
 import { ConfirmRequest, ConfirmService } from '@shared/confirm';
 import { SettingsFormGuard, dialogFormChangesSinceOpen, unsavedChanges } from './unsaved-changes';
 
-function setup(answer: 'leave' | 'stay') {
+function setup(answer: 'leave' | 'stay', hasUnsavedDialogInput?: () => boolean) {
   const confirm = vi.fn((request: ConfirmRequest) => (answer === 'leave' ? request.action() : EMPTY));
   TestBed.configureTestingModule({ providers: [{ provide: ConfirmService, useValue: { confirm } }] });
   const form = { name: 'Acme' };
-  const tracker = runInInjectionContext(TestBed.inject(Injector), () => unsavedChanges(() => form, 'Project settings'));
+  const tracker = runInInjectionContext(TestBed.inject(Injector), () => unsavedChanges(() => form, 'Project settings', hasUnsavedDialogInput));
   return { form, tracker, confirm };
 }
 
@@ -75,6 +75,24 @@ describe('unsavedChanges', () => {
     const dirty = new Event('beforeunload', { cancelable: true });
     window.dispatchEvent(dirty);
     expect(dirty.defaultPrevented).toBe(true);
+  });
+});
+
+describe('unsavedChanges with input in a dialog of the page', () => {
+  it('asks before leaving, reload and sign-out although the form has no edits', async () => {
+    let typed = false;
+    const { tracker, confirm } = setup('stay', () => typed);
+    tracker.mark();
+    expect(tracker.canLeave()).toBe(true);
+    typed = true;
+    expect(tracker.changed()).toBe(false);
+    expect(tracker.hasUnsavedInput()).toBe(true);
+    expect(await firstValueFrom(tracker.canLeave() as Observable<boolean>)).toBe(false);
+    const reload = new Event('beforeunload', { cancelable: true });
+    window.dispatchEvent(reload);
+    expect(reload.defaultPrevented).toBe(true);
+    expect(await firstValueFrom(TestBed.inject(SettingsFormGuard).confirmUnsavedChanges())).toBe(false);
+    expect(confirm).toHaveBeenCalledTimes(2);
   });
 });
 

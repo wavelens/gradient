@@ -11,6 +11,7 @@ import { Observable, Subject, catchError, finalize, forkJoin, map, of, switchMap
 import { docsUrl } from '@core/docs';
 import { ProjectTaskRepositorySummary, RepositoryTask, SyncOutcome, accessTo } from '@core/models';
 import { injectProject } from '@core/resolvers/project-access.resolver';
+import { ApiError } from '@core/services/api.service';
 import { BreadcrumbsService } from '@core/services/breadcrumbs.service';
 import { NotifyService } from '@core/services/notify.service';
 import { ProjectGitRepositoryService } from '@core/services/project-git-repository.service';
@@ -209,8 +210,14 @@ export class ProjectRepositoryComponent implements OnInit {
       })
       .subscribe((failures) => {
         if (failures.length) {
-          const names = failures.map(({ task }) => task.name).join(', ');
-          this.notify.failure(`Repository removed, but the deletion failed for ${names}`, failures[0].error);
+          const summary = `Repository removed, but the deletion failed for ${failures.map(({ task }) => task.name).join(', ')}`;
+          const published = failures.find(({ error }) => error instanceof ApiError && error.publishedSbomCount !== undefined)?.task.name;
+          if (published === undefined) this.notify.failure(summary, failures[0].error);
+          else {
+            const command = () => void this.router.navigateByUrl(links.taskPage(this.projectName, published, 'settings'));
+            const explanation = new ApiError(`Task ${published} has published SBOMs. Delete the task in its settings.`, 409);
+            this.notify.failure(summary, explanation, { label: 'Task settings', command });
+          }
         } else {
           this.notify.success('Repository removed');
         }
@@ -222,7 +229,7 @@ export class ProjectRepositoryComponent implements OnInit {
     if (!tasks.length) return of([]);
     return forkJoin(
       tasks.map((task) =>
-        this.tasksService.deleteTask(this.projectName, task.name).pipe(
+        this.tasksService.deleteTask(this.projectName, task.name, 0).pipe(
           map(() => null),
           catchError((error: unknown) => of({ task, error })),
         ),

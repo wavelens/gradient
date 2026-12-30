@@ -13,5 +13,5 @@ export interface CanComponentDeactivate {
   canDeactivate(): boolean | Observable<boolean>;
 }
 
-export const unsavedChangesGuard: CanDeactivateFn<CanComponentDeactivate> = (component) =>
-  !inject(AuthService).isAuthenticated() || component.canDeactivate();
+export const unsavedChangesGuard: CanDeactivateFn<CanComponentDeactivate | null> = (component) =>
+  !inject(AuthService).isAuthenticated() || (component?.canDeactivate() ?? true);

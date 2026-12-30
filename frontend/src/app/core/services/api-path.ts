@@ -38,10 +38,9 @@ export function socketUrl(path: ApiPath): string {
   return `${proto}://${location.host}${environment.apiUrl}/${path}`;
 }
 
-export function appendQueryParams(path: ApiPath, params: Record<string, PathValue | null | undefined>): ApiPath {
+export function appendQueryParams(path: ApiPath, params: Record<string, PathValue | readonly PathValue[] | null | undefined>): ApiPath {
   const query = Object.entries(params)
-    .filter((param): param is [string, PathValue] => param[1] !== undefined && param[1] !== null)
-    .map(([name, value]) => `${name}=${encodeURIComponent(value)}`)
+    .flatMap(([name, value]) => [value ?? []].flat().map((single: PathValue) => `${name}=${encodeURIComponent(single)}`))
     .join('&');
   if (!query) return path;
   return new ApiPath(`${path}${String(path).includes('?') ? '&' : '?'}${query}`);

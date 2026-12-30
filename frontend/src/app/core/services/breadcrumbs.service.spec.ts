@@ -57,6 +57,14 @@ describe('BreadcrumbsService', () => {
     expect(settings).toEqual({ label: 'Settings', link: undefined });
   });
 
+  it('links the project settings crumb to the page that the settings button opens', () => {
+    const { crumbs } = setup();
+    expect(String(crumbs.projectSettings('acme')[2].link)).toBe('/project/acme/settings');
+    crumbs.rememberProjectSettingsPage('acme', 'sbom');
+    expect(String(crumbs.projectSettings('acme')[2].link)).toBe('/project/acme/sbom');
+    expect(String(crumbs.projectSettings('other')[2].link)).toBe('/project/other/settings');
+  });
+
   it('links the admin crumb to the first admin page', () => {
     const { crumbs } = setup();
 

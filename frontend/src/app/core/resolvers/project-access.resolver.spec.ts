@@ -8,6 +8,7 @@ import { TestBed } from '@angular/core/testing';
 import { ActivatedRouteSnapshot, RedirectCommand, Router, convertToParamMap, provideRouter } from '@angular/router';
 import { Observable, Subject, defer, firstValueFrom, of, throwError } from 'rxjs';
 import { ApiError } from '@core/services/api.service';
+import { BreadcrumbsService } from '@core/services/breadcrumbs.service';
 import { ProjectsService } from '@core/services/projects.service';
 import { AuthService } from '@core/services/auth.service';
 import { projectAccessResolver, ProjectAccessData } from './project-access.resolver';
@@ -39,6 +40,7 @@ describe('projectAccessResolver', () => {
     enable_nix_channels: false,
     git_credential_hosts: [],
     managed: false,
+    has_products: false,
     created_by: 'u1',
     created_at: '2026-01-01T00:00:00',
     permissions: [],
@@ -86,6 +88,13 @@ describe('projectAccessResolver', () => {
     expect(getProject).toHaveBeenCalledWith('wavelens');
     expect(data.project).toBe(baseProject);
   });
+
+  it.each([[['viewProject', 'editProducts'], 'sbom'], [['viewProject', 'editProducts', 'manageProjectSettings'], 'settings']] as const)(
+    'leads the settings breadcrumb of a user with %j to %s', async (permissions, page) => {
+      getProject.mockReturnValue(of({ ...baseProject, permissions: [...permissions] }));
+      await runResolver(snap({ project: 'wavelens' }));
+      expect(String(TestBed.inject(BreadcrumbsService).projectSettings('wavelens')[2].link)).toBe(`/project/wavelens/${page}`);
+    });
 
   it('shows the shared not-found page in place for a hidden or missing project', async () => {
     getProject.mockReturnValue(throwError(() => new ApiError('Project not found', 404)));

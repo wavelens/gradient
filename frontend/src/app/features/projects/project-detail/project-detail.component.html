@@ -14,8 +14,11 @@
     @if (canCreateTask() && tasks.items().length) {
       <a grButton label="Create task" icon="add" [routerLink]="links.projectPage(projectName, 'connect')"></a>
     }
+    @if (project.has_products) {
+      <a grButton label="Releases" icon="sell" severity="secondary" [routerLink]="links.projectReleases(projectName)"></a>
+    }
     @if (canShowSettingsButton()) {
-      <a grButton label="Settings" icon="settings" severity="secondary" [routerLink]="links.projectPage(projectName, 'settings')"></a>
+      <a grButton label="Settings" icon="settings" severity="secondary" [routerLink]="links.projectPage(projectName, getSettingsButtonTarget(project))"></a>
     }
     @if (authService.isAuthenticated()) {
       <gr-star-button labeled [target]="starTarget" [starredItemDisplayName]="project.display_name" [(starred)]="starred" />

@@ -43,6 +43,11 @@ describe('appendQueryParams', () => {
     expect(String(appendQueryParams(apiPath`evals?page=${1}`, { search: 'x' }))).toBe('evals?page=1&search=x');
   });
 
+  it('repeats the name for each value of a list', () => {
+    expect(String(appendQueryParams(apiPath`tag-builds`, { pattern: ['v*', '!*-rc*'] }))).toBe('tag-builds?pattern=v*&pattern=!*-rc*');
+    expect(String(appendQueryParams(apiPath`tag-builds`, { pattern: [] }))).toBe('tag-builds');
+  });
+
   it('returns the path when no value is set', () => {
     expect(String(appendQueryParams(apiPath`evals`, { search: undefined }))).toBe('evals');
   });

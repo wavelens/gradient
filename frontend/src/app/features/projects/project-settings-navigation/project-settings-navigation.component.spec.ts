@@ -28,7 +28,6 @@ interface NavigationOptions {
 }
 
 async function configureTestBedNavigateAndRenderProjectSettingsSideNavigation(options: NavigationOptions) {
-  HTMLElement.prototype.scrollIntoView ??= () => {};
   TestBed.configureTestingModule({
     providers: [
       provideRouter([{ path: '**', component: EmptyRouteTargetComponent }]),
@@ -65,6 +64,7 @@ describe('ProjectSettingsNavigationComponent', () => {
       ['Cache subscriptions', '/project/acme/caches'],
       ['Git host connections', '/project/acme/git-host-connections'],
       ['Secrets', '/project/acme/secrets'],
+      ['SBOM', '/project/acme/sbom'],
       ['Event notifications', '/project/acme/webhooks'],
     ]);
   });
@@ -97,6 +97,7 @@ describe('ProjectSettingsNavigationComponent', () => {
       ['Git host connections', '/project/acme/git-host-connections'],
       ['Secrets', '/project/acme/secrets'],
       ['Nix channels', '/project/acme/nix-channels'],
+      ['SBOM', '/project/acme/sbom'],
       ['Event notifications', '/project/acme/webhooks'],
     ]);
   });
@@ -104,6 +105,15 @@ describe('ProjectSettingsNavigationComponent', () => {
   it('links Nix channels to a member who can only view while the project has them turned on', async () => {
     expect((await linkLabels({ permissions: ['viewProject'], role: 'View', enableNixChannels: true })).map(([label]) => label))
       .toEqual(['General', 'Members', 'Repositories', 'Workers', 'Cache subscriptions', 'Git host connections', 'Nix channels']);
+  });
+
+  it.each([
+    { permissions: ['viewProject', 'editProducts'] as Permission[], shown: true },
+    { permissions: ['viewProject', 'manageProjectSettings'] as Permission[], shown: true },
+    { permissions: ['viewProject', 'manageWorkers'] as Permission[], shown: false },
+  ])('SBOM follows Nix channels and needs editProducts or manageProjectSettings (%o)', async ({ permissions, shown }) => {
+    const labels = (await linkLabels({ permissions, role: 'Write', enableNixChannels: true })).map(([label]) => label);
+    expect(labels.slice(labels.indexOf('Nix channels') + 1)).toEqual(shown ? ['SBOM'] : []);
   });
 
   it('follows the saved setting passed in by the General page over the resolved project', async () => {

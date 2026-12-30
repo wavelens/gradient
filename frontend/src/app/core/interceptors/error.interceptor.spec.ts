@@ -21,13 +21,13 @@ interface Fixture {
   toasts: MessageService;
 }
 
-function setup(auth: Partial<Fixture['auth']> = {}, rendering = true): Fixture {
+function setup(auth: Partial<Fixture['auth']> = {}, rendering = true, showsErrorsInPage = false): Fixture {
   const fake = { sessionLost: vi.fn(), isAuthenticated: () => true, stillSignedIn: () => of(true), ...auth };
   TestBed.configureTestingModule({
     providers: [
       provideRouter([]),
       { provide: AuthService, useValue: fake },
-      { provide: PageRenderTracker, useValue: { isPageStillRendering: () => rendering } },
+      { provide: PageRenderTracker, useValue: { isPageStillRendering: () => rendering, isPageShowingErrors: () => showsErrorsInPage } },
     ],
   });
   const router = TestBed.inject(Router);
@@ -217,6 +217,12 @@ describe('errorInterceptor on an unavailable server', () => {
     const { navigate } = setup();
     await send(failWith(500), asSessionProbe()).catch(() => undefined);
     expect(navigate).toHaveBeenCalledWith(['/error/500'], expect.anything());
+  });
+
+  it.each([500, 503])('keeps a page that shows errors itself when the first session check fails with %i', async (status) => {
+    const { navigate } = setup({}, true, true);
+    await send(failWith(status), asSessionProbe()).catch(() => undefined);
+    expect(navigate).not.toHaveBeenCalled();
   });
 
   it('keeps a failed section read on the page', async () => {

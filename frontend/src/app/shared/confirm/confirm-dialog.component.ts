@@ -4,10 +4,11 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-import { ChangeDetectionStrategy, Component, effect, inject, signal, untracked } from '@angular/core';
+import { ChangeDetectionStrategy, Component, effect, inject, computed, signal, untracked } from '@angular/core';
+import { FormsModule } from '@angular/forms';
 import { RouterLink } from '@angular/router';
 import { defaultIfEmpty, take } from 'rxjs';
-import { ButtonComponent, DialogComponent } from '@gradient/ui/ui';
+import { ButtonComponent, CheckboxComponent, DialogComponent } from '@gradient/ui/ui';
 import { apiErrorMessage } from '@core/services/api.service';
 import { NotifyService } from '@core/services/notify.service';
 import { CheckGroupsComponent } from '@shared/ui';
@@ -16,7 +17,7 @@ import { ConfirmService } from './confirm.service';
 @Component({
   selector: 'app-confirm-dialog',
   standalone: true,
-  imports: [RouterLink, ButtonComponent, CheckGroupsComponent, DialogComponent],
+  imports: [FormsModule, RouterLink, ButtonComponent, CheckboxComponent, CheckGroupsComponent, DialogComponent],
   template: `
     @let current = confirm.pending();
     <gr-dialog
@@ -38,11 +39,14 @@ import { ConfirmService } from './confirm.service';
           <p>{{ pending.request.checkGroupsExplanation }}</p>
           <app-check-groups [groups]="pending.request.checkGroups" [(selected)]="selectedItemIds" [disabled]="running()" />
         }
+        @if (pending.request.checkboxLabel; as label) {
+          <gr-checkbox required [label]="label" [ngModel]="checkboxTicked()" (ngModelChange)="checkboxTicked.set($event)" [disabled]="running()" />
+        }
       }
       <div grDialogFooter>
         <button grButton label="Cancel" severity="secondary" [disabled]="running()" (click)="cancel()"></button>
         <button grButton [label]="current?.request?.confirmLabel ?? ''" [severity]="current?.request?.severity ?? 'danger'"
-                [loading]="running()" (click)="run()"></button>
+                [loading]="running()" [disabledReason]="checkboxMissing()" (click)="run()"></button>
       </div>
     </gr-dialog>
   `,
@@ -54,6 +58,11 @@ export class ConfirmDialogComponent {
   protected running = signal(false);
   protected error = signal<string | null>(null);
   protected selectedItemIds = signal<string[]>([]);
+  protected checkboxTicked = signal(false);
+  protected checkboxMissing = computed(() => {
+    const label = this.confirm.pending()?.request.checkboxLabel;
+    return label && !this.checkboxTicked() ? `Select "${label}" first` : null;
+  });
   private resolveConfirmAfterDialogClosed: (() => void) | null = null;
 
   constructor() {
@@ -63,6 +72,7 @@ export class ConfirmDialogComponent {
         this.error.set(null);
         this.running.set(false);
         this.selectedItemIds.set([]);
+        this.checkboxTicked.set(false);
       });
     });
   }
@@ -86,7 +96,7 @@ export class ConfirmDialogComponent {
 
   protected run(): void {
     const pending = this.confirm.pending();
-    if (!pending || this.running()) return;
+    if (!pending || this.running() || this.checkboxMissing()) return;
     this.running.set(true);
     this.error.set(null);
     pending.request.action(this.selectedItemIds()).pipe(take(1), defaultIfEmpty(undefined)).subscribe({

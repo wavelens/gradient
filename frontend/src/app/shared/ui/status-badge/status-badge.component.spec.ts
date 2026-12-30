@@ -23,4 +23,17 @@ describe('StatusBadgeComponent', () => {
     expect((badge as HTMLElement).style.getPropertyValue('--phase-color')).toBe(PHASE_COLOR.failure);
     expect(icon?.style.getPropertyValue('--phase-color')).toBe(PHASE_COLOR.failure);
   });
+
+  it('keeps the icon and the label without a background', () => {
+    const fixture = TestBed.createComponent(StatusBadgeComponent);
+    fixture.componentRef.setInput('phase', 'success');
+    fixture.componentRef.setInput('label', 'Complete');
+    fixture.componentRef.setInput('noBackground', true);
+    fixture.detectChanges();
+
+    const badge = (fixture.nativeElement as HTMLElement).querySelector('.status-badge');
+    expect(badge?.classList).toContain('has-no-background');
+    expect(badge?.querySelector('gr-status-icon')).not.toBeNull();
+    expect(badge?.textContent?.trim()).toBe('Complete');
+  });
 });

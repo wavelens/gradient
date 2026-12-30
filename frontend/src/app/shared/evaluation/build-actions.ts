@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-import type { BuildStatus, EvaluationStatus } from '@core/models';
+import type { BuildStatus, EvaluationStatus, EvaluationSummary } from '@core/models';
 import { isRunningEvaluationStatus } from './duration';
 import { isPendingBuildStatus } from './status-phase';
 
@@ -18,16 +18,31 @@ const RETRYABLE_BUILD_STATUSES: ReadonlySet<string> = new Set<BuildStatus>([
 const BUILD_OUTPUT_STATUSES: ReadonlySet<string> = new Set<BuildStatus>(['Completed', 'Substituted']);
 const BUILD_STATUSES_WITHOUT_LOG: ReadonlySet<string> = new Set<BuildStatus>(['Created', 'Queued']);
 
+export function hasBuildOutput(buildStatus: string): boolean {
+  return BUILD_OUTPUT_STATUSES.has(buildStatus);
+}
+
+export function canReleaseEvaluation(status: EvaluationStatus): boolean {
+  return status === 'Completed' || status === 'Failed';
+}
+
+export function getCreateReleaseMenuItemDisabledReason(evaluation: Pick<EvaluationSummary, 'pr_number' | 'release_ready' | 'status'>): string | null {
+  if (evaluation.pr_number) return 'Releases are not made from pull requests';
+  if (!evaluation.release_ready) return 'Releases are made from a commit of a branch or tag';
+  if (isRunningEvaluationStatus(evaluation.status)) return 'This evaluation is still running';
+  return canReleaseEvaluation(evaluation.status) ? null : 'This evaluation was aborted';
+}
+
 export function getClosureMenuItemDisabledReason(buildStatus: string): string | null {
-  return BUILD_OUTPUT_STATUSES.has(buildStatus) ? null : 'The closure is available after the build succeeds.';
+  return hasBuildOutput(buildStatus) ? null : 'The closure is available after the build succeeds.';
 }
 
 export function getSbomDownloadMenuItemDisabledReason(buildStatus: string): string | null {
-  return BUILD_OUTPUT_STATUSES.has(buildStatus) ? null : 'The SBOM is available after a successful build.';
+  return hasBuildOutput(buildStatus) ? null : 'The SBOM is available after a successful build.';
 }
 
 export function getArtefactsMenuItemDisabledReason(buildStatus: string, hasArtefacts: boolean): string | null {
-  if (!BUILD_OUTPUT_STATUSES.has(buildStatus)) return 'Artefacts are available after a successful build.';
+  if (!hasBuildOutput(buildStatus)) return 'Artefacts are available after a successful build.';
   return hasArtefacts ? null : 'No stored artefacts for this build.';
 }
 
