@@ -11,6 +11,7 @@ use gradient_types::git_host::{
     check_task_repository_url_host_matches_git_host_connection_host,
     host_name_of_git_host_type_and_base_url,
 };
+use gradient_types::input::redact_credentials;
 
 pub struct GitHostConnectionAddress<'a> {
     pub git_host_type: GitHostType,
@@ -33,7 +34,8 @@ impl GitHostConnectionAddress<'_> {
         )?;
         let Some((owner, _)) = parse_owner_repo(repository) else {
             return Err(format!(
-                "Can't read the owner and repository from {repository}"
+                "Can't read the owner and repository from {}",
+                redact_credentials(repository)
             ));
         };
         if let Some(account) = self.github_app_account
@@ -51,6 +53,23 @@ impl GitHostConnectionAddress<'_> {
 mod tests {
     use super::*;
     use gradient_types::git_host::url_host;
+
+    #[test]
+    fn an_unreadable_repository_url_is_reported_without_its_login() {
+        let github = GitHostConnectionAddress {
+            git_host_type: GitHostType::GitHub,
+            base_url: None,
+            allowed_repository_hosts: &[],
+            github_app_account: None,
+        };
+
+        let reason = github
+            .check_repository("https://user:hunter2@github.com/acme")
+            .unwrap_err();
+
+        assert!(reason.contains("github.com/acme"), "{reason}");
+        assert!(!reason.contains("hunter2"), "{reason}");
+    }
 
     #[test]
     fn host_parsing_covers_url_shapes() {

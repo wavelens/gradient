@@ -10,6 +10,7 @@ use gradient_types::git_host::{
     base_url_of_git_host_connection, check_task_repository_url_can_use_git_host_connection,
     host_name_of_git_host_connection,
 };
+use gradient_types::input::redact_credentials;
 use gradient_types::*;
 use gradient_util::http_base_url::ValidatedHttpBaseUrl;
 use sea_orm::{
@@ -83,7 +84,8 @@ pub fn check_git_host_connection_task_repository_access_without_grants(
         .map_err(TaskRepositoryUrlOnOtherHostOrOwnerAndNameUnreadable)?;
     let (owner, name) = parse_owner_repo(repository).ok_or_else(|| {
         TaskRepositoryUrlOnOtherHostOrOwnerAndNameUnreadable(format!(
-            "Can't read owner and repository from {repository}"
+            "Can't read owner and repository from {}",
+            redact_credentials(repository)
         ))
     })?;
     Ok(GitHostConnectionRepositoryGrantCheck {

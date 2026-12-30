@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+use crate::input::redact_credentials;
 use crate::repository_address::AddressParts;
 pub use gradient_api_types::{AutoAddedTaskDefaults, GitHostConnectionOwner};
 pub use gradient_entity::git_host_connection::GitHostType;
@@ -222,7 +223,10 @@ pub fn check_task_repository_url_can_use_git_host_connection(
         &connection.allowed_repository_hosts,
     )?;
     if crate::flake_url::parse_owner_repo(repository).is_none() {
-        return Err(format!("Can't read owner and repository from {repository}"));
+        return Err(format!(
+            "Can't read owner and repository from {}",
+            redact_credentials(repository)
+        ));
     }
     Ok(())
 }
@@ -326,6 +330,18 @@ mod tests {
             reason.contains("gitlab.com") && reason.contains("github.com"),
             "{reason}"
         );
+    }
+
+    #[test]
+    fn an_unreadable_repository_url_is_reported_without_its_login() {
+        let reason = check_task_repository_url_can_use_git_host_connection(
+            "https://user:hunter2@github.com/acme",
+            &connection(GitHostType::GitHub, None),
+        )
+        .unwrap_err();
+
+        assert!(reason.contains("github.com/acme"), "{reason}");
+        assert!(!reason.contains("hunter2"), "{reason}");
     }
 
     #[test]
