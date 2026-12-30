@@ -11,10 +11,12 @@ The sections for each release deal only with admin work before, during and after
 
 ### Upgrade Order
 
-1. Back up the database, secret files and state directory (see [Back Up and Restore](../guides/back-up-and-restore.md)). This backup is the only way back to 2.1.
-2. Stop all 2.1 servers.
+1. Stop all 2.1 servers.
+2. Back up the database, secret files and state directory (see [Back Up and Restore](../guides/back-up-and-restore.md)). PostgreSQL needs to stay up for this. This backup is the only way back to 2.1. A backup taken before the stop lacks the work done in between.
 3. Upgrade servers and workers at the same time. Workers need OpenSSH 10.0 or later.
 4. Upgrade proxies last. New proxies reject servers and workers from the old release.
+
+Many database migrations of this release stop the server start with an error after 5 seconds without a table lock. Another database connection can hold that lock, for example a backup in progress. End that connection and restart the server. The next start can continue with the failed migration.
 
 ### API Key Permissions per Project and Cache
 
@@ -42,7 +44,6 @@ The sections for each release deal only with admin work before, during and after
 - Do not start an older release on the migrated database. The backup from before the upgrade is the only way back.
 - Nix clients can send a `.drv` file over SSH again after an evaluation recorded the same file.
 - Evaluations fail when their worker is not active in the project or in the team at the time of the report. Evaluations also fail when a team worker has a registration in the project, even an inactive one. Correct the registration or start the evaluation again on a different worker.
-- The migration for these texts can stop after 5 seconds without a table lock. Restart the server in this case. Nothing else is necessary because the migration left no partial changes.
 
 ### Runtime Dependencies per Store Path
 
