@@ -425,6 +425,7 @@ pub enum SchedulerMsg {
     ResetJobForReportResend {
         worker: String,
         job_id: String,
+        disconnect_job_hold_duration: Duration,
     },
     AbortJob {
         worker: String,
@@ -3246,9 +3247,22 @@ impl CoreActor {
                 assignment_id,
                 job_succeeded,
             } => core.worker_finished_job(&worker, &job_id, assignment_id, job_succeeded),
-            SchedulerMsg::ResetJobForReportResend { worker, job_id } => core
-                .tracker
-                .clear_end_reported_and_lost_report_failure(&worker, &job_id),
+            SchedulerMsg::ResetJobForReportResend {
+                worker,
+                job_id,
+                disconnect_job_hold_duration,
+            } => {
+                if core
+                    .tracker
+                    .clear_end_reported_and_lost_report_failure(&worker, &job_id)
+                    && !core.pool.is_connected(&worker)
+                    && !core.tracker.is_aborting(&job_id)
+                {
+                    let deadline = Instant::now() + disconnect_job_hold_duration;
+                    core.tracker
+                        .hold_active_job_for_reclaim(job_id, deadline, None);
+                }
+            }
             SchedulerMsg::AbortJob {
                 worker,
                 job_id,

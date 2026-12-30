@@ -850,6 +850,29 @@ async fn connection_loss_with_all_reports_waiting_on_the_server_loses_nothing() 
         .await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn server_crash_with_all_reports_received_but_not_saved_loses_nothing() {
+    let mut setup = CrashRecoveryTestSetup::with_saved_results(0).await;
+    let lock = setup
+        .test
+        .lock_tables(TABLES_WRITTEN_BY_RESULT_SAVE, "SHARE")
+        .await;
+    setup.send_updates(setup.results(0..12)).await;
+    setup.send_final_report(JobOutcome::Completed).await;
+    setup.wait_until_server_reads_messages().await;
+    tokio::time::timeout(DEADLINE, setup.test.wait_until_save_waits_for_lock())
+        .await
+        .expect("the server saves a result");
+    setup.crash_and_restart_server().await;
+    lock.rollback().await.unwrap();
+    let saved_results = setup.test.db.entry_points(setup.test.evaluation).await;
+    assert!(saved_results.is_empty());
+    setup.reconnect().await;
+    setup
+        .check_all_results_saved_with_outcome(JobOutcome::Completed)
+        .await;
+}
+
 async fn check_resent_final_report_changes_nothing(loss: SessionLoss) {
     let mut setup = CrashRecoveryTestSetup::with_saved_results(12).await;
     setup.send_final_report(JobOutcome::Completed).await;

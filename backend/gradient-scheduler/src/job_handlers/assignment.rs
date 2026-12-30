@@ -768,6 +768,7 @@ impl Scheduler {
             .cast(SchedulerMsg::ResetJobForReportResend {
                 worker: worker_id.to_owned(),
                 job_id: job_id.to_owned(),
+                disconnect_job_hold_duration: self.disconnect_job_hold_duration(None),
             })
             .await;
     }

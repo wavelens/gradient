@@ -317,6 +317,13 @@ impl Scheduler {
         ))
     }
 
+    pub(crate) fn disconnect_job_hold_duration(
+        &self,
+        reconnect_timeout: Option<Duration>,
+    ) -> Duration {
+        unapplied_reports_hold_duration(self.reconnect_grace(reconnect_timeout))
+    }
+
     async fn send_worker_registration_and_apply_last_reported_state(
         &self,
         registration: Registration,
@@ -696,8 +703,7 @@ impl Scheduler {
         let unapplied_reports = self.take_unapplied_report_count_receiver_if_zero(worker_id);
         self.workers.forget(worker_id);
         self.pre_warm.forget(worker_id);
-        let disconnect_job_hold_duration =
-            unapplied_reports_hold_duration(self.reconnect_grace(reconnect_timeout));
+        let disconnect_job_hold_duration = self.disconnect_job_hold_duration(reconnect_timeout);
         let initial_job_hold_duration = if unapplied_reports
             .as_ref()
             .is_some_and(|watch| *watch.borrow() > 0)

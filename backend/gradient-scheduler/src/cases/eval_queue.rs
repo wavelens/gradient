@@ -2763,6 +2763,42 @@ async fn q29_reports_applied_past_the_hold_keep_the_dispatch_and_evaluation() {
 }
 
 #[tokio::test]
+async fn evaluation_with_unsaved_reports_of_a_disconnected_worker_is_queued_again() {
+    for worker_returns in [true, false] {
+        let e1 = EvaluationId::now_v7();
+        let case = SchedulerCase::start(shape().evalq(e1)).await;
+        case.connect_reclaiming(W1, w_all()).await;
+        let key = evaluating_derivations_on(&case, W1, e1).await;
+        let assignment = case.assignments(&key).await[0].id;
+        case.scheduler
+            .release_worker_slot(W1, &key, assignment, true)
+            .await;
+        case.disconnect(W1).await;
+        assert_eq!(case.active(&key).await.as_deref(), Some(W1));
+
+        case.scheduler.apply_job_not_ended(W1, &key).await;
+
+        assert_eq!(case.active(&key).await, None, "{worker_returns}");
+        assert!(case.tracked(&key).await, "{worker_returns}");
+        if worker_returns {
+            case.connect_reclaiming(W1, w_all()).await;
+            let reclaimed = case.reclaim(W1, &[assignment]).await;
+            assert_eq!(reclaimed.unknown, vec![]);
+            assert_eq!(case.active(&key).await.as_deref(), Some(W1));
+        } else {
+            case.requeue_unreclaimed_after(Duration::from_secs(600))
+                .await;
+            assert_eq!(
+                case.assignments(&key).await[0].outcome,
+                Some(DispatchedJobOutcome::Abandoned)
+            );
+            assert!(case.pending(&key).await);
+        }
+        case.finish().await;
+    }
+}
+
+#[tokio::test]
 async fn q30_worker_leaves_lifetime_reports_still_applying() {
     use sea_orm::{ConnectionTrait, TransactionTrait};
     let e1 = EvaluationId::now_v7();

@@ -239,6 +239,12 @@ struct AppliedReport {
     needs_resend: bool,
 }
 
+#[derive(Default)]
+struct ApplyingReport {
+    job_id: String,
+    kept_until_acknowledged: bool,
+}
+
 struct QueuedJobReport {
     accepted_at: Instant,
     job_event: JobEvent,
@@ -480,7 +486,7 @@ async fn drain(
     handler: impl ApplyJobEvent + Clone,
 ) {
     let mut queues: HashMap<String, VecDeque<QueuedJobReport>> = HashMap::new();
-    let mut applying: HashMap<tokio::task::Id, String> = HashMap::new();
+    let mut applying: HashMap<tokio::task::Id, ApplyingReport> = HashMap::new();
     let mut tasks: JoinSet<AppliedReport> = JoinSet::new();
     let mut inbound_open = true;
     let report_check_limit = Arc::new(Semaphore::new(MAX_CONCURRENT_REPORT_CHECKS));
@@ -590,18 +596,19 @@ fn drain_inbound_reports(
 
 fn start_queued_report_applies(
     queues: &mut HashMap<String, VecDeque<QueuedJobReport>>,
-    applying: &mut HashMap<tokio::task::Id, String>,
+    applying: &mut HashMap<tokio::task::Id, ApplyingReport>,
     tasks: &mut JoinSet<AppliedReport>,
     handler: &(impl ApplyJobEvent + Clone),
     peer_id: &str,
 ) {
     queues.retain(|job_id, queue| {
-        if applying.values().any(|applying_job| applying_job == job_id) {
+        if applying.values().any(|report| report.job_id == *job_id) {
             return !queue.is_empty();
         }
         let Some(report) = queue.pop_front() else {
             return false;
         };
+        let kept_until_acknowledged = report.kept_until_acknowledged;
         let task = spawn_report_apply(
             tasks,
             handler.clone(),
@@ -609,7 +616,13 @@ fn start_queued_report_applies(
             job_id.clone(),
             report,
         );
-        applying.insert(task, job_id.clone());
+        applying.insert(
+            task,
+            ApplyingReport {
+                job_id: job_id.clone(),
+                kept_until_acknowledged,
+            },
+        );
         !queue.is_empty()
     });
 }
@@ -691,7 +704,7 @@ fn finish_apply_task(
     finished: Result<(tokio::task::Id, AppliedReport), JoinError>,
     peer_id: &str,
     queues: &mut HashMap<String, VecDeque<QueuedJobReport>>,
-    applying: &mut HashMap<tokio::task::Id, String>,
+    applying: &mut HashMap<tokio::task::Id, ApplyingReport>,
     unsaved_job_ids: &mut HashSet<String>,
     inbound_queued: usize,
 ) {
@@ -699,8 +712,11 @@ fn finish_apply_task(
         Ok((task, _)) => *task,
         Err(error) => error.id(),
     };
-    let job_id = applying.remove(&task).unwrap_or_default();
-    match finished {
+    let ApplyingReport {
+        job_id,
+        kept_until_acknowledged,
+    } = applying.remove(&task).unwrap_or_default();
+    let needs_resend = match finished {
         Ok((_, applied)) => {
             if applied.elapsed > SLOW_JOB_EVENT {
                 warn!(
@@ -711,15 +727,17 @@ fn finish_apply_task(
                     "job event applied slowly; the graph is behind",
                 );
             }
-            if applied.needs_resend {
-                warn!(%peer_id, %job_id, "The server did not save an update of this job and dropped the later reports of the job in this session. The worker can send all of them again after the reconnect.");
-                queues.remove(&job_id);
-                unsaved_job_ids.insert(job_id);
-            }
+            applied.needs_resend
         }
         Err(error) => {
             error!(%peer_id, %job_id, %error, "job event apply task failed");
+            kept_until_acknowledged
         }
+    };
+    if needs_resend {
+        warn!(%peer_id, %job_id, "The server did not save an update of this job and dropped the later reports of the job in this session. The worker can send all of them again after the reconnect.");
+        queues.remove(&job_id);
+        unsaved_job_ids.insert(job_id);
     }
 }
 
@@ -1742,6 +1760,53 @@ mod tests {
         }
         applied.sort();
         assert_eq!(applied, ["failed", "other"]);
+    }
+
+    #[derive(Clone)]
+    struct PanicOnKeptUpdates {
+        applied: UnboundedSender<&'static str>,
+        jobs_not_ended: UnboundedSender<String>,
+    }
+
+    impl ApplyJobEvent for PanicOnKeptUpdates {
+        async fn apply(
+            &self,
+            event: JobEvent,
+            kept_until_acknowledged: bool,
+        ) -> anyhow::Result<()> {
+            let _ = self.applied.send(event.kind());
+            assert!(!kept_until_acknowledged, "the save panics");
+            Ok(())
+        }
+
+        async fn apply_job_not_ended(&self, job_id: &str) {
+            let _ = self.jobs_not_ended.send(job_id.to_owned());
+        }
+    }
+
+    #[tokio::test]
+    async fn panic_in_save_and_in_failure_save_drops_the_final_report() {
+        let (applied, mut applied_rx) = mpsc::unbounded_channel();
+        let (jobs_not_ended, mut jobs_not_ended_rx) = mpsc::unbounded_channel();
+        let mut events = JobEvents::spawn(
+            &Shutdown::new(),
+            "w1",
+            PanicOnKeptUpdates {
+                applied,
+                jobs_not_ended,
+            },
+        );
+
+        let unsaved = events
+            .push_budgeted_report(eval_result("job-a", 1), 1)
+            .await;
+        events.push(completed("job-a")).await;
+        events.finish().await;
+
+        assert!(unsaved.await.is_err());
+        let applied: Vec<_> = std::iter::from_fn(|| applied_rx.try_recv().ok()).collect();
+        assert_eq!(applied, ["eval_result", "result_rejected"]);
+        assert_eq!(jobs_not_ended_rx.try_recv().ok().as_deref(), Some("job-a"));
     }
 
     #[tokio::test]

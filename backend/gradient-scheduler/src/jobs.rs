@@ -3323,17 +3323,23 @@ impl JobTracker {
         }
     }
 
-    pub fn clear_end_reported_and_lost_report_failure(&mut self, worker_id: &str, job_id: &str) {
-        if let Some(active) = self
+    pub fn clear_end_reported_and_lost_report_failure(
+        &mut self,
+        worker_id: &str,
+        job_id: &str,
+    ) -> bool {
+        let Some(active) = self
             .active
             .get_mut(job_id)
             .filter(|active| active.worker == worker_id)
-        {
-            active.end_reported = false;
-            if let PendingJob::Eval(job) = &mut active.job {
-                job.derivation_batch_save_failure_message = None;
-            }
+        else {
+            return false;
+        };
+        active.end_reported = false;
+        if let PendingJob::Eval(job) = &mut active.job {
+            job.derivation_batch_save_failure_message = None;
         }
+        true
     }
 
     pub fn end_reported(&self, job_id: &str) -> bool {
@@ -3684,29 +3690,38 @@ impl JobTracker {
             .collect();
         let mut held_dispatch_ids = Vec::new();
         for job_id in held {
-            let Some(active) = self.active.remove(&job_id) else {
-                continue;
-            };
-            if active.cluster.is_none() {
-                held_dispatch_ids.push(active.assignment_id);
-            }
             let observed_peak_ram_mb = observed_peak_ram_mb.get(&job_id).copied();
-            self.awaiting_reclaim.insert(
+            held_dispatch_ids.extend(self.hold_active_job_for_reclaim(
                 job_id,
-                AwaitingReclaim {
-                    worker: active.worker,
-                    assignment_id: active.assignment_id,
-                    job: Some(active.job),
-                    deadline,
-                    observed_peak_ram_mb,
-                    cluster_attempt_id: active.cluster,
-                },
-            );
+                deadline,
+                observed_peak_ram_mb,
+            ));
         }
         Disconnected {
             held_dispatch_ids,
             ..self.worker_disconnected(worker_id)
         }
+    }
+
+    pub fn hold_active_job_for_reclaim(
+        &mut self,
+        job_id: String,
+        deadline: Instant,
+        observed_peak_ram_mb: Option<u64>,
+    ) -> Option<DispatchedJobId> {
+        let active = self.active.remove(&job_id)?;
+        self.awaiting_reclaim.insert(
+            job_id,
+            AwaitingReclaim {
+                worker: active.worker,
+                assignment_id: active.assignment_id,
+                job: Some(active.job),
+                deadline,
+                observed_peak_ram_mb,
+                cluster_attempt_id: active.cluster,
+            },
+        );
+        active.cluster.is_none().then_some(active.assignment_id)
     }
 
     pub fn await_reclaim(&mut self, kept: AwaitingReclaim, job_key: String) {
