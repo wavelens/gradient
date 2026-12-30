@@ -14,6 +14,7 @@ use tokio::task::JoinHandle;
 use tracing::{Instrument as _, info, warn};
 
 use gradient_db::DbContext;
+use gradient_db::scheduling::build_claim::waiting_build_ids_without_compile_cache;
 use gradient_db::scheduling::build_input_closure::{
     ClosureQueryRow, copy_input_store_paths_to_builds, input_closure_rows_after_commit,
     read_derivation_closure_rows_for_builds,
@@ -23,7 +24,7 @@ use gradient_graph::{
 };
 use gradient_types::*;
 use gradient_util::telemetry::{MinuteStats, metric};
-use gradient_wire::types::BuildFailureKind;
+use gradient_wire::types::{BuildFailureKind, CompileCache, Job};
 
 use crate::actor::{
     ABORTED_BUILD_REASON, BUILD_ALREADY_TAKEN_REASON, DATABASE_ERROR_REASON, SchedulerMsg,
@@ -70,6 +71,8 @@ impl Scheduler {
             assignments_to_send.push((position, assignment));
         }
         self.assign_missing_input_closure(worker_id, &mut assignments_to_send, missing_inputs)
+            .await;
+        self.clear_compile_cache_if_waiter_disabled(&mut assignments_to_send)
             .await;
         kept.extend(assignments_to_send);
         kept.sort_unstable_by_key(|(position, _)| *position);
@@ -453,6 +456,41 @@ impl Scheduler {
                 .await,
         );
         assign_won_build_inputs(kept, missing);
+    }
+
+    async fn clear_compile_cache_if_waiter_disabled(&self, kept: &mut [(usize, Assignment)]) {
+        let mut cached: Vec<(DerivationBuildId, &mut Option<CompileCache>)> = kept
+            .iter_mut()
+            .filter_map(|(_, assignment)| {
+                let shared_build = assignment.assignment_record.derivation_build?;
+                let Job::Compute(job) = &mut assignment.job else {
+                    return None;
+                };
+                let compile_cache = &mut job.build.compile_cache;
+                compile_cache
+                    .is_some()
+                    .then_some((shared_build, compile_cache))
+            })
+            .collect();
+        if cached.is_empty() {
+            return;
+        }
+        let shared_builds: Vec<DerivationBuildId> = cached
+            .iter()
+            .map(|(shared_build, _)| *shared_build)
+            .collect();
+        let switched_off =
+            waiting_build_ids_without_compile_cache(&self.db.worker_db, &shared_builds)
+                .await
+                .unwrap_or_else(|error| {
+                    warn!(%error, "The scheduler failed to check whether all tasks that wait for a build have the compile cache switch on. The worker receives the builds without the compile cache.");
+                    shared_builds.into_iter().collect()
+                });
+        for (shared_build, compile_cache) in &mut cached {
+            if switched_off.contains(shared_build) {
+                **compile_cache = None;
+            }
+        }
     }
 
     pub async fn missing_input_closure_rows(

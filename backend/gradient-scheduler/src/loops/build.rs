@@ -49,10 +49,11 @@ use gradient_entity::build::BuildStatus;
 use gradient_entity::store_path_mapping::StorePathMapper;
 use gradient_pool::estimate::{BuildEstimate, DerivationTraits, GroupKey, estimated_build_seconds};
 use gradient_wire::types::{
-    BuildRequirement, BuildSpec, BuildSpecKind, ComputeJob, ComputeStep, DerivationOutput,
-    Realisation,
+    BuildRequirement, BuildSpec, BuildSpecKind, CompileCache, ComputeJob, ComputeStep,
+    DerivationOutput, Realisation,
 };
 
+use super::compile_cache::{AwaitingBuildEvaluation, compile_cache_settings_for_build};
 use super::{
     ASSIGN_BUDGET, ASSIGN_TICK, MIN_DEPENDENCY_GRAPH_MAINTENANCE_INTERVAL,
     STARTABLE_ENQUEUE_BUDGET, STARTABLE_RESYNC,
@@ -462,7 +463,7 @@ pub(crate) fn child_spec(scheduler: &Arc<Scheduler>) -> ChildSpec {
 struct BuildAssignMaps {
     derivations: HashMap<DerivationId, MDerivation>,
     evaluations: HashMap<EvaluationId, MEvaluation>,
-    tasks: HashMap<TaskId, ProjectId>,
+    tasks: HashMap<TaskId, MTask>,
     features_by_drv: HashMap<DerivationId, Vec<FeatureId>>,
     feature_names: HashMap<FeatureId, String>,
     dep_counts: HashMap<DerivationId, u32>,
@@ -477,6 +478,8 @@ struct BuildAssignMaps {
     computed_sizes: HashMap<DerivationId, i64>,
     estimates: HashMap<(DerivationId, ProjectId), (GroupKey, BuildEstimate)>,
     driving_eval: HashMap<DerivationBuildId, EvaluationId>,
+    evaluations_by_shared_build: HashMap<DerivationBuildId, Vec<EvaluationId>>,
+    entry_points_by_derivation: HashMap<DerivationId, Vec<MEntryPoint>>,
     critical_path_cache: Arc<EvaluationCriticalPathCache>,
     prioritized_by_eval: HashSet<DerivationBuildId>,
     build_request_by_eval: HashSet<DerivationBuildId>,
@@ -520,17 +523,17 @@ impl BuildAssignMaps {
         let mut driving_eval: HashMap<DerivationBuildId, EvaluationId> = HashMap::new();
         let jobs_by_drv =
             gradient_db::graph::reachability::build_jobs_for_derivations(db, &drv_ids).await?;
-        let mut jobs_by_shared_build: HashMap<DerivationBuildId, Vec<EvaluationId>> =
+        let mut evaluations_by_shared_build: HashMap<DerivationBuildId, Vec<EvaluationId>> =
             HashMap::new();
         for shared_build in shared_builds {
             let evals = jobs_by_drv
                 .get(&shared_build.derivation)
                 .map(|jobs| jobs.iter().map(|j| j.evaluation).collect())
                 .unwrap_or_default();
-            jobs_by_shared_build.insert(shared_build.id, evals);
+            evaluations_by_shared_build.insert(shared_build.id, evals);
         }
 
-        let eval_ids: Vec<EvaluationId> = jobs_by_shared_build
+        let eval_ids: Vec<EvaluationId> = evaluations_by_shared_build
             .values()
             .flatten()
             .copied()
@@ -543,7 +546,7 @@ impl BuildAssignMaps {
         let evaluations: HashMap<EvaluationId, MEvaluation> =
             by_ids::<EEvaluation, _>(db, &eval_ids).await?;
 
-        for (shared_build_id, eval_list) in &jobs_by_shared_build {
+        for (shared_build_id, eval_list) in &evaluations_by_shared_build {
             let chosen = eval_list
                 .iter()
                 .find(|e| {
@@ -558,7 +561,9 @@ impl BuildAssignMaps {
         }
 
         let prioritized_by_eval =
-            lifted_by_live_eval(&jobs_by_shared_build, &evaluations, |ev| ev.prioritized);
+            lifted_by_live_eval(&evaluations_by_shared_build, &evaluations, |ev| {
+                ev.prioritized
+            });
 
         let task_ids: Vec<TaskId> = evaluations
             .values()
@@ -570,17 +575,18 @@ impl BuildAssignMaps {
             ETask::find().filter(CTask::Id.is_in(chunk)).all(db).await
         })
         .await?;
-        let tasks: HashMap<TaskId, ProjectId> =
-            task_rows.iter().map(|t| (t.id, t.project)).collect();
         let build_request_tasks: HashSet<TaskId> = task_rows
             .iter()
             .filter(|t| gradient_db::build_request_task::is_build_request_task(t))
             .map(|t| t.id)
             .collect();
         let build_request_by_eval =
-            lifted_by_live_eval(&jobs_by_shared_build, &evaluations, |ev| {
+            lifted_by_live_eval(&evaluations_by_shared_build, &evaluations, |ev| {
                 ev.task.is_some_and(|t| build_request_tasks.contains(&t))
             });
+        let tasks: HashMap<TaskId, MTask> = task_rows.into_iter().map(|t| (t.id, t)).collect();
+        let entry_points_by_derivation =
+            load_entry_points(db, &evaluations, &tasks, &drv_ids).await?;
 
         let ifd_lifted =
             gradient_db::scheduling::priority::import_lifted_shared_builds(db, waited_imports)
@@ -718,8 +724,8 @@ impl BuildAssignMaps {
                     .iter()
                     .filter_map(|shared_build| {
                         let eval = evaluations.get(driving_eval.get(&shared_build.id)?)?;
-                        let project = tasks.get(&eval.task?)?;
-                        Some((shared_build.derivation, *project))
+                        let project = tasks.get(&eval.task?)?.project;
+                        Some((shared_build.derivation, project))
                     })
                     .collect();
                 let output_counts: HashMap<DerivationId, usize> = self_outputs
@@ -764,6 +770,8 @@ impl BuildAssignMaps {
             computed_sizes,
             estimates,
             driving_eval,
+            evaluations_by_shared_build,
+            entry_points_by_derivation,
             critical_path_cache,
             prioritized_by_eval,
             build_request_by_eval,
@@ -774,7 +782,7 @@ impl BuildAssignMaps {
     }
 
     fn resolve_project_id(&self, eval: &MEvaluation) -> Option<ProjectId> {
-        eval.task.and_then(|pid| self.tasks.get(&pid).copied())
+        Some(self.tasks.get(&eval.task?)?.project)
     }
 
     fn live_evaluations(&self) -> HashMap<EvaluationId, ProjectId> {
@@ -882,6 +890,42 @@ impl BuildAssignMaps {
             .unwrap_or_default()
     }
 
+    fn compile_cache_settings(
+        &self,
+        shared_build: &MDerivationBuild,
+        derivation: &MDerivation,
+        driving: EvaluationId,
+        kind: BuildSpecKind,
+    ) -> Option<CompileCache> {
+        if kind != BuildSpecKind::Build
+            || derivation.is_fixed_output
+            || !derivation.architecture.ends_with("-linux")
+        {
+            return None;
+        }
+        let entry_points = self
+            .entry_points_by_derivation
+            .get(&derivation.id)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let waiting: Vec<AwaitingBuildEvaluation<'_>> = self
+            .evaluations_by_shared_build
+            .get(&shared_build.id)?
+            .iter()
+            .filter_map(|id| self.evaluations.get(id))
+            .map(|evaluation| AwaitingBuildEvaluation {
+                evaluation,
+                task: evaluation.task.and_then(|task| self.tasks.get(&task)),
+                entry_point_names: entry_points
+                    .iter()
+                    .filter(|entry_point| entry_point.evaluation == evaluation.id)
+                    .map(|entry_point| entry_point.eval.as_str())
+                    .collect(),
+            })
+            .collect();
+        compile_cache_settings_for_build(&waiting, driving, shared_build.attempt)
+    }
+
     fn classify_assignment(&self, shared_build: &MDerivationBuild) -> AssignOutcome {
         let Some(derivation) = self.derivations.get(&shared_build.derivation) else {
             return AssignOutcome::Skip("derivation not found for shared build");
@@ -951,6 +995,7 @@ impl BuildAssignMaps {
                     .get(&shared_build.derivation)
                     .cloned()
                     .unwrap_or_default(),
+                compile_cache: self.compile_cache_settings(shared_build, derivation, eval_id, kind),
                 ..Default::default()
             },
             requirement,
@@ -1053,6 +1098,43 @@ fn uncached_output_compression_ratio(
         }
     }
     (output_bytes > 0.0).then_some(upload_bytes / output_bytes)
+}
+
+async fn load_entry_points(
+    db: &WorkerDb,
+    evaluations: &HashMap<EvaluationId, MEvaluation>,
+    tasks: &HashMap<TaskId, MTask>,
+    derivations: &[DerivationId],
+) -> anyhow::Result<HashMap<DerivationId, Vec<MEntryPoint>>> {
+    let evaluation_ids: Vec<EvaluationId> = evaluations
+        .values()
+        .filter(|evaluation| !evaluation.status.is_terminal())
+        .filter(|evaluation| {
+            evaluation
+                .task
+                .and_then(|task| tasks.get(&task))
+                .is_some_and(|task| task.enable_compile_cache)
+        })
+        .map(|evaluation| evaluation.id)
+        .collect();
+    let mut by_derivation: HashMap<DerivationId, Vec<MEntryPoint>> = HashMap::new();
+    if evaluation_ids.is_empty() {
+        return Ok(by_derivation);
+    }
+    let entry_points = gradient_db::fetch_in_chunks(derivations, |chunk| {
+        EEntryPoint::find()
+            .filter(CEntryPoint::Evaluation.is_in(evaluation_ids.iter().copied()))
+            .filter(CEntryPoint::Derivation.is_in(chunk))
+            .all(db)
+    })
+    .await?;
+    for entry_point in entry_points {
+        by_derivation
+            .entry(entry_point.derivation)
+            .or_default()
+            .push(entry_point);
+    }
+    Ok(by_derivation)
 }
 
 async fn verifying_keys_of_missing_outputs(
@@ -1444,8 +1526,9 @@ async fn assign_maps(
         scheduler.minute_stats,
     )
     .await?;
+    let projects: HashSet<ProjectId> = maps.tasks.values().map(|task| task.project).collect();
     maps.project_store_path_mappers = scheduler
-        .resolve_store_path_mappers_for_projects(maps.tasks.values().copied())
+        .resolve_store_path_mappers_for_projects(projects)
         .await;
     maps.load_build_input_store_paths(
         &scheduler.db.worker_db,

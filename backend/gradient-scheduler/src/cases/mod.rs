@@ -10,6 +10,7 @@ mod build_counter_repair;
 mod case_layer;
 mod claims;
 mod clusters;
+mod compile_cache;
 mod control;
 mod estimates;
 mod eval_queue;
