@@ -790,6 +790,7 @@ in {
             ProtectSystem = "strict";
             ReadWritePaths = [ cfg.baseDir ] ++ lib.optional (cfg.log.traceDir != null) cfg.log.traceDir
               ++ lib.optional (cfg.storage.backend == "nix-store") cfg.nixStore.gcrootsDir;
+            OOMPolicy = "continue";
             Restart = "on-failure";
             RestartSec = 10;
             LimitNOFILE = 65535;

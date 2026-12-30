@@ -21,6 +21,7 @@ missing_script_status = machine.succeed(
 assert missing_script_status == "404", missing_script_status
 
 machine.succeed(
+    f"runuser -u postgres -- psql -v ON_ERROR_STOP=1 -v built_in_patterns_marker={BUILT_IN_PATTERNS_MARKER} -d gradient -q -f {SQL_FILE_STORE_PATH}",
     f"cp -r {PLAYWRIGHT_SPEC_DIRECTORY_STORE_PATH} {VM_PLAYWRIGHT_SPEC_RUN_DIRECTORY}",
     f"chmod -R u+w {VM_PLAYWRIGHT_SPEC_RUN_DIRECTORY}",
     f"ln -s {PLAYWRIGHT_TEST_NODE_MODULES_STORE_PATH} {VM_PLAYWRIGHT_SPEC_RUN_DIRECTORY}/node_modules",
