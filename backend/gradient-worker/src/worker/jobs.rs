@@ -215,16 +215,6 @@ impl JobRegistry {
         }
     }
 
-    pub(super) fn acknowledge_result(&self, job_id: &str) -> bool {
-        match self.running.get(job_id) {
-            Some(job) => {
-                job.assignment_id.acknowledge_result();
-                true
-            }
-            None => false,
-        }
-    }
-
     pub(super) fn stop_at_phase_end(&self, job_id: &str) -> bool {
         match self.running.get(job_id) {
             Some(job) if job.kind == JobKind::Exec => {
@@ -547,7 +537,7 @@ impl WorkerJobs {
         cluster: Option<String>,
         awaiting_inputs_commit: bool,
     ) -> Registered {
-        self.writer.forget_reports(&job_id);
+        self.writer.remove_job_messages(&job_id);
         let log = match kind {
             JobKind::Exec => JobLog::open_resumable(&self.log_dir, &job_id, JOB_LOG_BUFFER_CAP),
             JobKind::Flake | JobKind::Build => {
@@ -576,7 +566,7 @@ impl WorkerJobs {
         cluster: Option<String>,
         run: impl FnOnce(JobUpdater, AbortSignal, ExecInbox) -> BoxFuture<'static, Result<()>>,
     ) {
-        self.writer.forget_reports(&job_id);
+        self.writer.remove_job_messages(&job_id);
         let log = JobLog::reopen(&self.log_dir, &job_id, JOB_LOG_BUFFER_CAP).unwrap_or_else(|e| {
             warn!(%job_id, error = %e, "unreadable log of a resumed exec job, its output starts over");
             JobLog::open_resumable(&self.log_dir, &job_id, JOB_LOG_BUFFER_CAP)
@@ -628,7 +618,7 @@ impl WorkerJobs {
     }
 
     pub(super) fn abort_job(&self, job_id: &str) -> bool {
-        self.writer.forget_reports(job_id);
+        self.writer.remove_job_messages(job_id);
         self.registry.lock().abort(job_id)
     }
 
@@ -769,6 +759,9 @@ mod tests {
     use crate::executor::failure::JobAborted;
     use crate::worker::slots::JobSlotCounts;
     use std::time::Duration;
+
+    use gradient_wire::messages::JobUpdateKind;
+    use gradient_wire::traits::JobReporter as _;
 
     fn registry() -> (JobRegistry, mpsc::UnboundedReceiver<JobDone>) {
         let (done_tx, done_rx) = mpsc::unbounded_channel();
@@ -1176,33 +1169,67 @@ mod tests {
         );
     }
 
+    async fn received_eval_result_names(
+        session: &mut gradient_worker_client::testing::MockSession,
+        count: usize,
+    ) -> Vec<(u64, Vec<String>)> {
+        let mut received = Vec::new();
+        while received.len() < count {
+            let message = tokio::time::timeout(Duration::from_secs(5), session.server.recv())
+                .await
+                .expect("the worker sends every result")
+                .expect("the session is open");
+            let ClientMessage::JobUpdate {
+                update:
+                    JobUpdateKind::EvalResult {
+                        warnings,
+                        result_number,
+                        ..
+                    },
+                ..
+            } = message
+            else {
+                panic!("expected an evaluation result, received {message:?}");
+            };
+            received.push((result_number, warnings));
+        }
+        received
+    }
+
     #[tokio::test]
-    async fn ack_only_for_running_job() {
+    async fn unacknowledged_results_reach_the_next_session_in_order_before_the_final_report() {
         let (jobs, _base) = worker_jobs();
         let registered = jobs.register_waiting("eval:1", "as1");
-        let session = gradient_worker_client::testing::mock_session().await;
-        jobs.start_session(session.writer.clone()).await.unwrap();
-        for _ in 0..gradient_wire::EVAL_RESULT_WINDOW {
-            registered
-                .assignment_id
-                .wait_for_eval_result_slot(&jobs.writer)
-                .await;
+        let updater = jobs.updater(
+            "eval:1".to_owned(),
+            registered.assignment_id,
+            registered.timeline,
+            registered.log,
+            None,
+        );
+        let mut first = gradient_worker_client::testing::mock_session().await;
+        jobs.start_session(first.writer.clone()).await.unwrap();
+        for name in ["a", "b", "c", "d"] {
+            updater
+                .report_eval_result(vec![], vec![name.to_owned()], vec![])
+                .await
+                .unwrap();
         }
-        let mut next = std::pin::pin!(
-            registered
-                .assignment_id
-                .wait_for_eval_result_slot(&jobs.writer)
-        );
+        let sent = received_eval_result_names(&mut first, 4).await;
+        assert!(jobs.writer.acknowledge_result(sent[1].0));
 
-        assert!(
-            !jobs
-                .registry
-                .lock()
-                .acknowledge_result("eval:of-an-ended-job")
+        jobs.end_session();
+        jobs.send_final_report(JobKind::Flake, completed("eval:1", "as1"))
+            .await;
+        let mut second = gradient_worker_client::testing::mock_session().await;
+        jobs.start_session(second.writer.clone()).await.unwrap();
+
+        let resent = received_eval_result_names(&mut second, 3).await;
+        assert_eq!(resent, [sent[0].clone(), sent[2].clone(), sent[3].clone()]);
+        assert_eq!(
+            second.server.recv().await.unwrap(),
+            completed("eval:1", "as1")
         );
-        assert!(futures::poll!(next.as_mut()).is_pending());
-        assert!(jobs.registry.lock().acknowledge_result("eval:1"));
-        assert!(futures::poll!(next.as_mut()).is_ready());
     }
 
     #[tokio::test]

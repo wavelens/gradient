@@ -420,6 +420,8 @@ pub enum JobUpdateKind {
         derivations: Vec<DiscoveredDerivation>,
         warnings: Vec<String>,
         errors: Vec<String>,
+        #[proto(80, default)]
+        result_number: u64,
     },
     Building {
         build_id: String,

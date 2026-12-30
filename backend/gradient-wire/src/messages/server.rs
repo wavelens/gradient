@@ -309,6 +309,7 @@ pub enum ServerMessage {
     #[proto(80)]
     EvalResultAcknowledged {
         job_id: String,
+        result_number: u64,
     },
 }
 
@@ -332,7 +333,7 @@ impl ServerMessage {
             | ServerMessage::OpenGuestChannel { job_id, .. }
             | ServerMessage::ExecKeepVmRunning { job_id, .. }
             | ServerMessage::StopJobAtPhaseEnd { job_id }
-            | ServerMessage::EvalResultAcknowledged { job_id }
+            | ServerMessage::EvalResultAcknowledged { job_id, .. }
             | ServerMessage::SetJobLogPaused { job_id, .. } => Some(job_id),
             _ => None,
         }

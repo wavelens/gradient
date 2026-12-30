@@ -80,6 +80,11 @@ impl ShardsTakenAfterDrop {
 }
 
 impl Scheduler {
+    pub fn record_dropped_result(&self, worker_id: &str, job_id: &str) {
+        self.shards_taken_after_drop
+            .record_dropped_result(worker_id, job_id);
+    }
+
     pub(crate) async fn remove_unassigned_dropped_results(&self) -> Result<(), DbErr> {
         let recorded = self.shards_taken_after_drop.dropped_result_pairs();
         if recorded.is_empty() {

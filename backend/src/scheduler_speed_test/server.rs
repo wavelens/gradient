@@ -25,7 +25,7 @@ use gradient_types::secret::SecretString;
 use gradient_wire::messages::GradientCapabilities;
 use gradient_worker_client::testing::PeerSpec;
 use sea_orm::sea_query::Expr;
-use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter};
 use sha2::Digest;
 use tempfile::{NamedTempFile, TempDir};
 
@@ -84,22 +84,12 @@ impl SpeedTestServer {
         let connection_limit = NonZeroUsize::new(4 * build_worker_count.max(1)).expect("non-zero");
         let project = db.project_of(evaluation).await;
         let nar_upload_dir = TempDir::new()?;
-        let state = TestState::new()
-            .worker_db(db.connection())
-            .web_db(db.connection())
-            .cache_db(db.connection())
-            .cli(|cli| {
-                cli.secrets.crypt_file = secret_path;
-                cli.proto.max_connections_per_ip = connection_limit;
-                cli.proto.max_connections = connection_limit;
-            })
-            .config(|config| {
-                config.proto.discoverable = true;
-                config.outbound.allowed_non_public_network_targets = vec!["127.0.0.0/8".into()];
-            })
-            .nar_storage(gradient_storage::NarStore::local(nar_upload_dir.path())?)
-            .graph(Graph::new())
-            .build();
+        let state = build_test_server_state(
+            &db.connection(),
+            secret_path,
+            connection_limit,
+            &nar_upload_dir,
+        )?;
         let proto_url = start_worker_server(&state).await?;
         let counting_connection = TransactionCountingConnection::connect(db.name()).await?;
         Ok(Self {
@@ -123,14 +113,8 @@ impl SpeedTestServer {
         max_concurrent_builds: u32,
     ) -> PeerSpec {
         PeerSpec {
-            id: worker_id,
-            tokens: vec![(
-                self.project.to_string(),
-                SecretString::new(TEST_WORKER_TOKEN.to_owned()),
-            )],
-            capabilities,
             max_concurrent_builds,
-            ..PeerSpec::default()
+            ..worker_connection_settings(self.project, worker_id, capabilities)
         }
     }
 
@@ -146,7 +130,47 @@ impl SpeedTestServer {
     }
 }
 
-async fn seed_scheduler_test_database(
+pub(crate) fn worker_connection_settings(
+    project: ProjectId,
+    worker_id: String,
+    capabilities: GradientCapabilities,
+) -> PeerSpec {
+    PeerSpec {
+        id: worker_id,
+        tokens: vec![(
+            project.to_string(),
+            SecretString::new(TEST_WORKER_TOKEN.to_owned()),
+        )],
+        capabilities,
+        ..PeerSpec::default()
+    }
+}
+
+pub(crate) fn build_test_server_state(
+    connection: &DatabaseConnection,
+    secret_path: String,
+    connection_limit: NonZeroUsize,
+    nar_upload_dir: &TempDir,
+) -> anyhow::Result<Arc<ServerState>> {
+    Ok(TestState::new()
+        .worker_db(connection.clone())
+        .web_db(connection.clone())
+        .cache_db(connection.clone())
+        .cli(|cli| {
+            cli.secrets.crypt_file = secret_path;
+            cli.proto.max_connections_per_ip = connection_limit;
+            cli.proto.max_connections = connection_limit;
+        })
+        .config(|config| {
+            config.proto.discoverable = true;
+            config.outbound.allowed_non_public_network_targets = vec!["127.0.0.0/8".into()];
+        })
+        .nar_storage(gradient_storage::NarStore::local(nar_upload_dir.path())?)
+        .graph(Graph::new())
+        .build())
+}
+
+pub(crate) async fn seed_scheduler_test_database(
     evaluation: EvaluationId,
     secret_path: &str,
     upstream_cache_url: &str,
@@ -183,7 +207,7 @@ async fn seed_scheduler_test_database(
     Ok(db)
 }
 
-async fn start_worker_server(state: &Arc<ServerState>) -> anyhow::Result<String> {
+pub(crate) async fn start_worker_server(state: &Arc<ServerState>) -> anyhow::Result<String> {
     state
         .shutdown
         .supervise_now(state.graph.child_spec(state.db()))

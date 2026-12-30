@@ -351,7 +351,10 @@ impl Scheduler {
             })?;
         match found {
             Some((PendingJob::Eval(job), assignment_id)) => Ok(Some((job, assignment_id))),
-            Some(_) => anyhow::bail!("job {} is not an eval job", job_id),
+            Some(_) => {
+                warn!(%job_id, "job is not an eval job");
+                Ok(None)
+            }
             None => Ok(None),
         }
     }
@@ -423,9 +426,9 @@ impl Scheduler {
         let mut derivations = match check_result {
             Ok(checked) => checked,
             Err(message) => {
-                self.mark_evaluation_failed_with_message(job.evaluation_id, &message)
+                return self
+                    .mark_evaluation_failed_with_message(job.evaluation_id, &message)
                     .await;
-                return Ok(());
             }
         };
 
@@ -434,9 +437,9 @@ impl Scheduler {
             Ok(mapper) => mapper,
             Err(error) => {
                 let message = unmapped_store_paths_message(project, &error);
-                self.mark_evaluation_failed_with_message(job.evaluation_id, &message)
+                return self
+                    .mark_evaluation_failed_with_message(job.evaluation_id, &message)
                     .await;
-                return Ok(());
             }
         };
 
@@ -447,12 +450,13 @@ impl Scheduler {
         ) {
             Ok(reported) => reported,
             Err(error) => {
-                self.mark_evaluation_failed_with_message(
-                    job.evaluation_id,
-                    &mapper.rewrite_stored_store_paths_in_text_to_outbound(&format!("{error:#}")),
-                )
-                .await;
-                return Ok(());
+                return self
+                    .mark_evaluation_failed_with_message(
+                        job.evaluation_id,
+                        &mapper
+                            .rewrite_stored_store_paths_in_text_to_outbound(&format!("{error:#}")),
+                    )
+                    .await;
             }
         };
         if self.db.config.trust.isolate_projects {
@@ -467,12 +471,12 @@ impl Scheduler {
                 }
             };
             if let Some(message) = message {
-                self.mark_evaluation_failed_with_message(
-                    job.evaluation_id,
-                    &mapper.rewrite_stored_store_paths_in_text_to_outbound(&message),
-                )
-                .await;
-                return Ok(());
+                return self
+                    .mark_evaluation_failed_with_message(
+                        job.evaluation_id,
+                        &mapper.rewrite_stored_store_paths_in_text_to_outbound(&message),
+                    )
+                    .await;
             }
         }
         let source = ReportedInputDerivationFileAndHashModuloSource {
@@ -488,14 +492,12 @@ impl Scheduler {
             Ok(derivation_closure_check_read_derivations_and_verified_hash_modulos_for_equal_client_and_stored_paths) => derivation_closure_check_read_derivations_and_verified_hash_modulos_for_equal_client_and_stored_paths,
             Err(error) => {
                 warn!(%project, error = %error, "The closure check failed for the derivation files that were reported.");
-                self.mark_evaluation_failed_with_message(
+                return self.mark_evaluation_failed_with_message(
                     job.evaluation_id,
                     &mapper.rewrite_stored_store_paths_in_text_to_outbound(&format!(
                         "The server rejected the derivation file that was reported: {error:#}"
                     )),
-                )
-                .await;
-                return Ok(());
+                ).await;
             }
         };
         for batch_entry in &mut derivations {
@@ -537,7 +539,7 @@ impl Scheduler {
                     job.evaluation_id,
                     &graph_writer_error,
                 )
-                .await;
+                .await?;
                 return Err(GraphWriterDidNotSaveReportBatchError {
                     evaluation_id: job.evaluation_id,
                     graph_writer_error,
@@ -747,7 +749,7 @@ impl Scheduler {
         job_id: &str,
         evaluation_id: EvaluationId,
         graph_writer_error: &anyhow::Error,
-    ) {
+    ) -> Result<()> {
         let report_batch_not_saved_failure_message =
             derivation_save_failure_user_message(graph_writer_error);
         let marked_on_running_job = self
@@ -762,9 +764,9 @@ impl Scheduler {
                 evaluation_id,
                 &report_batch_not_saved_failure_message,
             )
-            .await
+            .await?
         {
-            return;
+            return Ok(());
         }
         // The graph writer can be down at this point. Evaluation jobs for this evaluation can still run, so the scheduler can abort the builds at the end of those jobs. No running jobs create a later point for the abort, so the abort can happen here.
         if marked_on_running_job {
@@ -772,6 +774,7 @@ impl Scheduler {
         } else {
             self.abort_failed_evaluation(evaluation_id).await;
         }
+        Ok(())
     }
 
     async fn store_job_failure_message(
@@ -799,71 +802,51 @@ impl Scheduler {
         worker_id: &str,
         job_id: &str,
         message: &str,
-    ) {
-        match self
-            .get_job_and_assignment_id_for_reporting_worker(
-                worker_id,
-                job_id,
-                "rejected evaluation result",
-            )
+    ) -> Result<()> {
+        let Some((job, _)) = self.find_reported_eval_job(worker_id, job_id).await? else {
+            return Ok(());
+        };
+        self.store_job_failure_message(job_id, job.evaluation_id, message)
+            .await;
+        self.mark_evaluation_failed_with_message(job.evaluation_id, message)
             .await
-        {
-            Ok(Some((PendingJob::Eval(job), _))) => {
-                self.store_job_failure_message(job_id, job.evaluation_id, message)
-                    .await;
-                self.mark_evaluation_failed_with_message(job.evaluation_id, message)
-                    .await;
-            }
-            Ok(_) => {}
-            Err(_) => self
-                .shards_taken_after_drop
-                .record_dropped_result(worker_id, job_id),
-        }
     }
 
     pub(crate) async fn mark_evaluation_failed_with_message(
         &self,
         evaluation_id: EvaluationId,
         message: &str,
-    ) {
+    ) -> Result<()> {
         if self
             .set_failed_with_graph_insert_error(evaluation_id, message)
-            .await
+            .await?
         {
             self.abort_failed_evaluation(evaluation_id).await;
         }
+        Ok(())
     }
 
     async fn set_failed_with_graph_insert_error(
         &self,
         evaluation_id: EvaluationId,
         message: &str,
-    ) -> bool {
-        let eval = match by_id::<EEvaluation, _>(&self.db.worker_db, evaluation_id).await {
-            Ok(Some(eval)) => eval,
-            Ok(None) => {
-                warn!(%evaluation_id, "evaluation not found for status update");
-                return false;
-            }
-            Err(e) => {
-                warn!(error = %e, %evaluation_id, "failed to fetch evaluation for status update");
-                return false;
-            }
+    ) -> Result<bool> {
+        let Some(eval) = by_id::<EEvaluation, _>(&self.db.worker_db, evaluation_id)
+            .await
+            .context("failed to fetch evaluation for status update")?
+        else {
+            warn!(%evaluation_id, "evaluation not found for status update");
+            return Ok(false);
         };
-        match update_evaluation_status_with_error(
+        update_evaluation_status_with_error(
             &self.db,
             eval,
             EvaluationStatus::Failed,
             &EvaluationFailure::GraphInsert(message),
         )
         .await
-        {
-            Ok(_) => true,
-            Err(e) => {
-                warn!(error = %e, %evaluation_id, "failed to fail the evaluation");
-                false
-            }
-        }
+        .context("failed to fail the evaluation")?;
+        Ok(true)
     }
 
     pub async fn record_eval_message(

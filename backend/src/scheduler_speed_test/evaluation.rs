@@ -227,6 +227,7 @@ async fn send_result_batches(
                 derivations,
                 warnings: Vec::new(),
                 errors: Vec::new(),
+                result_number: 0,
             },
         })
         .await?;

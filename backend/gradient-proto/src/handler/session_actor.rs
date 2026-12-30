@@ -83,7 +83,7 @@ pub(super) struct CoreRegistration {
     scheduler: Arc<Scheduler>,
     capabilities: GradientCapabilities,
     authorized_peers: HashSet<ProjectId>,
-    port: Arc<dyn SessionPort>,
+    pub(super) port: Arc<dyn SessionPort>,
     connection: ConnectionFacts,
     assignment_sender: tokio::sync::mpsc::UnboundedSender<AssignmentMessage>,
     core: Mutex<Option<ActorId>>,
@@ -1196,7 +1196,7 @@ pub(in crate::handler) mod tests {
     use tokio_tungstenite::tungstenite::Message;
     use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
-    async fn registration_and_a_running_job(
+    pub(in crate::handler) async fn registration_and_a_running_job(
         db: sea_orm::DatabaseConnection,
         assignment_id: DispatchedJobId,
     ) -> (

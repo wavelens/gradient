@@ -679,9 +679,12 @@ impl MessageLoopState {
             } => {
                 self.jobs.set_job_log_paused(&job_id, hold_logs_back);
             }
-            ServerMessage::EvalResultAcknowledged { job_id } => {
-                if !self.jobs.registry.lock().acknowledge_result(&job_id) {
-                    debug!(%job_id, "the acknowledged eval result belongs to no running job");
+            ServerMessage::EvalResultAcknowledged {
+                job_id,
+                result_number,
+            } => {
+                if !self.jobs.writer.acknowledge_result(result_number) {
+                    debug!(%job_id, result_number, "the acknowledged eval result is not kept any more");
                 }
             }
             ServerMessage::StopJobAtPhaseEnd { job_id } => {

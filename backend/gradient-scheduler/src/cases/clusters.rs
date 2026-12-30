@@ -2510,7 +2510,8 @@ async fn waiting_request_takes_no_shard_after_the_end_of_its_evaluation() {
             } else {
                 case.scheduler
                     .mark_evaluation_failed_with_message(e1, "a test ends the evaluation")
-                    .await;
+                    .await
+                    .expect("the evaluation fails");
             }
             record_single_shard_eval(&case, &primary).await;
         };
@@ -2659,7 +2660,8 @@ async fn report_refused_without_status_write(case: &SchedulerCase, (worker, job,
         .await;
     case.scheduler
         .mark_evaluation_failed_for_refused_message(worker, job, "too large")
-        .await;
+        .await
+        .expect_err("the constraint refuses the status");
     case.db
         .execute("ALTER TABLE evaluation DROP CONSTRAINT refuse_failed")
         .await;

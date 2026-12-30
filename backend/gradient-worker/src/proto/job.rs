@@ -880,8 +880,8 @@ impl JobReporter for JobUpdater {
     ) -> Result<Vec<String>> {
         let mut guard = self.phase(JobPhase::KnownDerivationsWait);
         guard.record(clamp_to_u32(entry_points.len()), 0);
-        self.assignment_id
-            .wait_for_all_results_acknowledged(&self.writer)
+        self.writer
+            .wait_for_all_results_acknowledged(&self.job_id)
             .await;
         let session = self.writer.current_session();
         let (attributes, drv_paths) = entry_points.into_iter().unzip();
@@ -977,15 +977,19 @@ impl JobReporter for JobUpdater {
         warnings: Vec<String>,
         errors: Vec<String>,
     ) -> Result<()> {
-        self.assignment_id
-            .wait_for_eval_result_slot(&self.writer)
-            .await;
-        self.send_update(JobUpdateKind::EvalResult {
-            derivations,
-            warnings,
-            errors,
-        })
-        .await
+        let result = ClientMessage::JobUpdate {
+            job_id: self.job_id.clone(),
+            assignment_id: self.assignment_id.get(),
+            update: JobUpdateKind::EvalResult {
+                derivations,
+                warnings,
+                errors,
+                result_number: self.writer.next_result_number(),
+            },
+        };
+        self.writer
+            .send_until_acknowledged(&self.job_id, result)
+            .await
     }
 
     fn should_push_drv_files(&self) -> bool {

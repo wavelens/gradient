@@ -3532,7 +3532,8 @@ async fn a_refused_result_from_a_removed_worker_does_not_fail_the_evaluation() {
     for (worker, failed) in [(W1, false), (W2, true)] {
         case.scheduler
             .mark_evaluation_failed_for_refused_message(worker, &key, "too large")
-            .await;
+            .await
+            .expect("the refused result is handled");
         assert_eq!(
             case.evaluation(e1).await.status == EvaluationStatus::Failed,
             failed,
@@ -3558,7 +3559,8 @@ async fn a_refused_result_fails_the_evaluation_at_the_job_end_after_a_failed_sta
         .await;
     case.scheduler
         .mark_evaluation_failed_for_refused_message(W1, &key, "too large")
-        .await;
+        .await
+        .expect_err("the constraint refuses the status");
     assert_ne!(case.evaluation(e1).await.status, EvaluationStatus::Failed);
     case.db
         .execute("ALTER TABLE evaluation DROP CONSTRAINT refuse_failed")

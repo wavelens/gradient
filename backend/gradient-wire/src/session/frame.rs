@@ -1215,6 +1215,7 @@ mod tests {
                     derivations: Vec::new(),
                     warnings: Vec::new(),
                     errors: Vec::new(),
+                    result_number: 0,
                 },
             }
             .is_bulk()
@@ -1586,6 +1587,7 @@ mod writer_tests {
                 derivations: Vec::new(),
                 warnings: Vec::new(),
                 errors: Vec::new(),
+                result_number: 0,
             },
         }
     }

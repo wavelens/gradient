@@ -7,7 +7,9 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use gradient_wire::messages::WORKER_LOCAL_STORE_BLOOM_FILTER_REBUILD_AND_RESEND_INTERVAL;
+use gradient_wire::messages::{
+    ClientMessage, WORKER_LOCAL_STORE_BLOOM_FILTER_REBUILD_AND_RESEND_INTERVAL,
+};
 use gradient_wire::traits::WorkerStore;
 use gradient_wire::worker_store_path_bloom_filter::{
     BloomFilterBitArrayChunk, FILTER_BITS_PER_STORE_PATH,
@@ -66,7 +68,7 @@ fn spawn_local_store_bloom_filter_rebuild_and_send_chunks_over_connection_writer
             return;
         };
         for chunk in chunks {
-            if let Err(e) = writer.send(chunk.into()).await {
+            if let Err(e) = writer.send(ClientMessage::from(chunk)).await {
                 warn!(error = %e, "Failed to send the Bloom filter for the local store");
                 return;
             }

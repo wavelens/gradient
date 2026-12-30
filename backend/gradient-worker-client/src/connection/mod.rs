@@ -10,8 +10,9 @@ pub mod reconnecting;
 use anyhow::{Context, Result};
 use gradient_wire::messages::{ClientMessage, ServerMessage};
 use gradient_wire::session::frame::{
-    ClientWriter, ProtoSocket, SendError, ServerReader, accept_tungstenite,
+    ClientWriter, EncodedFrame, ProtoSocket, ServerReader, accept_tungstenite,
 };
+use std::borrow::Borrow;
 use std::time::Duration;
 use tokio::net::TcpStream;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
@@ -128,11 +129,19 @@ impl ProtoWriter {
         self.inner.version()
     }
 
-    pub async fn send(&self, msg: ClientMessage) -> Result<()> {
-        self.inner.send_msg(&msg).await.map_err(|e| match e {
-            SendError::MessageTooLarge(_) | SendError::Encode => e.into(),
-            SendError::Closed | SendError::Stalled => WriterUnavailable.into(),
-        })
+    pub async fn send(&self, msg: impl Borrow<ClientMessage>) -> Result<()> {
+        self.send_encoded(self.encode(msg.borrow())?).await
+    }
+
+    fn encode(&self, msg: &ClientMessage) -> Result<EncodedFrame<ClientMessage>> {
+        Ok(self.inner.encode(msg)?)
+    }
+
+    async fn send_encoded(&self, frame: EncodedFrame<ClientMessage>) -> Result<()> {
+        self.inner
+            .send_encoded(frame)
+            .await
+            .map_err(|_| WriterUnavailable.into())
     }
 }
 

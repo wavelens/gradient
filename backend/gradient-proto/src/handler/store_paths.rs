@@ -411,6 +411,7 @@ mod tests {
                 derivations: vec![derivation],
                 warnings: vec![],
                 errors: vec![],
+                result_number: 0,
             },
         };
         let ClientMessage::JobUpdate {
@@ -453,6 +454,7 @@ mod tests {
                 derivations: vec![derivation],
                 warnings: vec![],
                 errors: vec![],
+                result_number: 0,
             },
         };
         let ClientMessage::JobUpdate {

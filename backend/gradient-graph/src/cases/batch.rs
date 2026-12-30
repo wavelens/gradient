@@ -704,6 +704,49 @@ async fn b12_an_entry_point_is_not_duplicated_and_a_batch_without_a_task_creates
 }
 
 #[tokio::test]
+async fn b12c_a_batch_saved_twice_leaves_the_rows_and_counters_of_the_first_save() {
+    let e1 = EvaluationId::now_v7();
+    let case = Case::start(shape().evaluation(e1)).await;
+    let saved_rows = async || {
+        let mut rows = Vec::new();
+        for table in [
+            "derivation",
+            "derivation_output",
+            "derivation_dependency",
+            "derivation_build",
+            "entry_point",
+            "build_job",
+            "evaluation_message",
+        ] {
+            let sql = format!("SELECT count(*)::text FROM {table}");
+            rows.extend(case.db.texts(&sql).await);
+        }
+        (rows, case.counters(e1).await)
+    };
+    let save = async || {
+        case.walk(Batch {
+            warnings: vec!["a warning".into()],
+            errors: vec!["an error".into()],
+            ..case
+                .tasked(
+                    e1,
+                    vec![with_attr(walked(B, B_OUT, &[]), "pkg.b"), a_above_b()],
+                )
+                .await
+        })
+        .await;
+    };
+
+    save().await;
+    let once = saved_rows().await;
+    assert_eq!(case.entry_points(e1).await.len(), 2);
+    save().await;
+    assert_eq!(saved_rows().await, once);
+    case.zero_drift("saved twice").await;
+    case.finish().await;
+}
+
+#[tokio::test]
 async fn b12b_two_imports_with_one_name_both_get_an_entry_point() {
     let e1 = EvaluationId::now_v7();
     let case = Case::start(shape().evaluation(e1)).await;

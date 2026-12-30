@@ -4,6 +4,8 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+#[cfg(test)]
+mod crash_recovery_tests;
 mod evaluation;
 mod fake_binary_cache;
 mod measurement;

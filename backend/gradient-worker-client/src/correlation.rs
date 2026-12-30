@@ -17,9 +17,8 @@ use gradient_wire::messages::{
 };
 use gradient_wire::traits::InputProgressSink;
 use gradient_wire::types::{ImportOutcome, InputOutcome};
-use gradient_wire::{EVAL_RESULT_ACKNOWLEDGED_SINCE, EVAL_RESULT_WINDOW};
+use tokio::sync::oneshot;
 use tokio::sync::oneshot::error::RecvError;
-use tokio::sync::{oneshot, watch};
 
 use crate::connection::Unresponsive;
 use crate::connection::reconnecting::ReconnectingWriter;
@@ -277,99 +276,20 @@ pub async fn request_input(
         .map_err(|_| anyhow::anyhow!("input waiter dropped - the job ended"))
 }
 
-const EVAL_RESULT_ACK_WARNING_INTERVAL: Duration = Duration::from_secs(60);
-
 #[derive(Clone, Debug)]
-pub struct AssignmentHandle(Arc<watch::Sender<AssignmentProgress>>);
-
-#[derive(Debug, Default)]
-struct AssignmentProgress {
-    assignment_id: String,
-    session: u64,
-    unacknowledged_eval_results: u32,
-}
+pub struct AssignmentHandle(Arc<Mutex<String>>);
 
 impl AssignmentHandle {
     pub fn new(assignment_id: String) -> Self {
-        Self(Arc::new(watch::Sender::new(AssignmentProgress {
-            assignment_id,
-            ..Default::default()
-        })))
+        Self(Arc::new(Mutex::new(assignment_id)))
     }
 
     pub fn get(&self) -> String {
-        self.0.borrow().assignment_id.clone()
+        self.0.lock().clone()
     }
 
     pub fn set(&self, assignment_id: String) {
-        self.0
-            .send_modify(|progress| progress.assignment_id = assignment_id);
-    }
-
-    pub async fn wait_for_eval_result_slot(&self, writer: &ReconnectingWriter) {
-        let mut acknowledged = self.0.subscribe();
-        loop {
-            let (session, version) = writer.attached_with_protocol().await;
-            let has_slot = self.0.send_if_modified(|progress| {
-                if progress.session != session {
-                    progress.session = session;
-                    progress.unacknowledged_eval_results = 0;
-                }
-                let has_slot = version < EVAL_RESULT_ACKNOWLEDGED_SINCE
-                    || progress.unacknowledged_eval_results < EVAL_RESULT_WINDOW;
-                if has_slot {
-                    progress.unacknowledged_eval_results += 1;
-                }
-                has_slot
-            });
-            if has_slot {
-                return;
-            }
-            self.wait_for_result_acknowledgement(&mut acknowledged, writer, session)
-                .await;
-        }
-    }
-
-    pub async fn wait_for_all_results_acknowledged(&self, writer: &ReconnectingWriter) {
-        let mut acknowledged = self.0.subscribe();
-        while let Some(session) = writer.current_session() {
-            let waits_for_answer = {
-                let progress = acknowledged.borrow_and_update();
-                progress.session == session && progress.unacknowledged_eval_results > 0
-            };
-            if !waits_for_answer {
-                return;
-            }
-            self.wait_for_result_acknowledgement(&mut acknowledged, writer, session)
-                .await;
-        }
-    }
-
-    async fn wait_for_result_acknowledgement(
-        &self,
-        acknowledged: &mut watch::Receiver<AssignmentProgress>,
-        writer: &ReconnectingWriter,
-        session: u64,
-    ) {
-        let waiting_since = tokio::time::Instant::now();
-        loop {
-            tokio::select! {
-                _ = acknowledged.changed() => return,
-                () = writer.lost(session) => return,
-                () = tokio::time::sleep(EVAL_RESULT_ACK_WARNING_INTERVAL) => tracing::warn!(
-                    unacknowledged_results = self.0.borrow().unacknowledged_eval_results,
-                    waited_seconds = waiting_since.elapsed().as_secs(),
-                    "The server hasn't acknowledged any evaluation results for a while, so evaluation results wait for an acknowledgement"
-                ),
-            }
-        }
-    }
-
-    pub fn acknowledge_result(&self) {
-        self.0.send_modify(|progress| {
-            progress.unacknowledged_eval_results =
-                progress.unacknowledged_eval_results.saturating_sub(1);
-        });
+        *self.0.lock() = assignment_id;
     }
 }
 
@@ -594,8 +514,6 @@ async fn cache_query_chunk(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
     use super::*;
 
     #[test]
@@ -613,184 +531,6 @@ mod tests {
 
         forget_cache_waiters_for_job(&waiters, "job-A");
         assert_eq!(rx1.try_recv(), Err(TryRecvError::Closed));
-    }
-
-    async fn fill_unacknowledged_results(
-        assignment: &AssignmentHandle,
-        writer: &ReconnectingWriter,
-    ) {
-        for _ in 0..EVAL_RESULT_WINDOW {
-            tokio::time::timeout(
-                Duration::from_secs(5),
-                assignment.wait_for_eval_result_slot(writer),
-            )
-            .await
-            .expect("the window has room");
-        }
-    }
-
-    #[tokio::test]
-    async fn worker_waits_for_acknowledgement_after_128_results() {
-        let session = crate::testing::mock_session().await;
-        let writer = ReconnectingWriter::attached_to(session.writer.clone());
-        let assignment = AssignmentHandle::new("a1".into());
-        fill_unacknowledged_results(&assignment, &writer).await;
-
-        let mut next = std::pin::pin!(assignment.wait_for_eval_result_slot(&writer));
-        assert!(futures::poll!(next.as_mut()).is_pending());
-
-        assignment.acknowledge_result();
-        tokio::time::timeout(Duration::from_secs(5), next)
-            .await
-            .expect("the acknowledgement frees one place");
-        let mut another = std::pin::pin!(assignment.wait_for_eval_result_slot(&writer));
-        assert!(futures::poll!(another.as_mut()).is_pending());
-    }
-
-    #[tokio::test]
-    async fn waiting_for_all_results_ends_with_the_last_acknowledgement_or_the_session() {
-        let session = crate::testing::mock_session().await;
-        let writer = ReconnectingWriter::attached_to(session.writer.clone());
-        let assignment = AssignmentHandle::new("a1".into());
-        assignment.wait_for_all_results_acknowledged(&writer).await;
-
-        assignment.wait_for_eval_result_slot(&writer).await;
-        assignment.wait_for_eval_result_slot(&writer).await;
-        assignment.acknowledge_result();
-        let mut all = std::pin::pin!(assignment.wait_for_all_results_acknowledged(&writer));
-        assert!(futures::poll!(all.as_mut()).is_pending());
-        assignment.acknowledge_result();
-        tokio::time::timeout(Duration::from_secs(5), all)
-            .await
-            .expect("the last result is acknowledged");
-
-        assignment.wait_for_eval_result_slot(&writer).await;
-        let mut lost = std::pin::pin!(assignment.wait_for_all_results_acknowledged(&writer));
-        assert!(futures::poll!(lost.as_mut()).is_pending());
-        writer.detach();
-        tokio::time::timeout(Duration::from_secs(5), lost)
-            .await
-            .expect("a lost session acknowledges nothing any more");
-    }
-
-    #[tokio::test]
-    async fn worker_logs_warning_after_minute_without_acknowledgement() {
-        let session = crate::testing::mock_session().await;
-        let writer = ReconnectingWriter::attached_to(session.writer.clone());
-        let assignment = AssignmentHandle::new("a1".into());
-        fill_unacknowledged_results(&assignment, &writer).await;
-        let warnings = Arc::new(AtomicUsize::new(0));
-        let counted = Arc::clone(&warnings);
-        let _subscriber = tracing::subscriber::set_default(
-            tracing_subscriber::fmt()
-                .with_max_level(tracing::Level::WARN)
-                .with_writer(move || {
-                    counted.fetch_add(1, Ordering::Relaxed);
-                    std::io::sink()
-                })
-                .finish(),
-        );
-        tokio::time::pause();
-
-        let mut next = std::pin::pin!(assignment.wait_for_eval_result_slot(&writer));
-        let waited = tokio::time::timeout(Duration::from_secs(61), next.as_mut()).await;
-        assert!(waited.is_err());
-        assert_eq!(warnings.load(Ordering::Relaxed), 1);
-
-        assignment.acknowledge_result();
-        next.await;
-        let all = assignment.wait_for_all_results_acknowledged(&writer);
-        let waited = tokio::time::timeout(Duration::from_secs(61), all).await;
-        assert!(waited.is_err());
-        assert_eq!(warnings.load(Ordering::Relaxed), 2);
-    }
-
-    #[tokio::test]
-    async fn new_session_starts_without_unacknowledged_results_and_continues_waiting_report() {
-        let session = crate::testing::mock_session().await;
-        let writer = ReconnectingWriter::attached_to(session.writer.clone());
-        let assignment = AssignmentHandle::new("a1".into());
-        fill_unacknowledged_results(&assignment, &writer).await;
-        let mut next = std::pin::pin!(assignment.wait_for_eval_result_slot(&writer));
-        assert!(futures::poll!(next.as_mut()).is_pending());
-
-        writer.detach();
-        let new_session = crate::testing::mock_session().await;
-        writer.attach(new_session.writer.clone()).await.unwrap();
-        tokio::time::timeout(Duration::from_secs(5), next)
-            .await
-            .expect("the lost session acknowledges nothing any more");
-
-        for _ in 1..EVAL_RESULT_WINDOW {
-            assignment.wait_for_eval_result_slot(&writer).await;
-        }
-        let mut full = std::pin::pin!(assignment.wait_for_eval_result_slot(&writer));
-        assert!(futures::poll!(full.as_mut()).is_pending());
-    }
-
-    async fn mock_session_without_result_acks() -> (
-        gradient_wire::testing::MockServerConn,
-        crate::connection::ProtoWriter,
-    ) {
-        let server = gradient_wire::testing::MockProtoServer::bind().await;
-        let (server_side, conn) = tokio::join!(
-            server.accept_worker_websocket_with_max_protocol_version(
-                EVAL_RESULT_ACKNOWLEDGED_SINCE - 1
-            ),
-            crate::connection::ProtoConnection::open(server.url()),
-        );
-        let (writer, _reader, _flush) = conn.unwrap().split();
-        (server_side, writer)
-    }
-
-    #[tokio::test]
-    async fn worker_continues_on_older_server_with_unacknowledged_results() {
-        let session = crate::testing::mock_session().await;
-        let writer = ReconnectingWriter::attached_to(session.writer.clone());
-        let assignment = AssignmentHandle::new("a1".into());
-        fill_unacknowledged_results(&assignment, &writer).await;
-        let mut next = std::pin::pin!(assignment.wait_for_eval_result_slot(&writer));
-        assert!(futures::poll!(next.as_mut()).is_pending());
-
-        writer.detach();
-        let (_server_side, older) = mock_session_without_result_acks().await;
-        writer.attach(older).await.unwrap();
-        tokio::time::timeout(Duration::from_secs(5), next)
-            .await
-            .expect("the older server never acknowledges");
-
-        fill_unacknowledged_results(&assignment, &writer).await;
-        fill_unacknowledged_results(&assignment, &writer).await;
-    }
-
-    #[tokio::test]
-    async fn result_waits_for_reconnect_then_unacknowledged() {
-        let writer = ReconnectingWriter::new();
-        let assignment = AssignmentHandle::new("a1".into());
-        let mut first = std::pin::pin!(assignment.wait_for_eval_result_slot(&writer));
-        assert!(futures::poll!(first.as_mut()).is_pending());
-
-        let session = crate::testing::mock_session().await;
-        writer.attach(session.writer.clone()).await.unwrap();
-        tokio::time::timeout(Duration::from_secs(5), first)
-            .await
-            .expect("the worker is connected again");
-        for _ in 1..EVAL_RESULT_WINDOW {
-            assignment.wait_for_eval_result_slot(&writer).await;
-        }
-
-        let mut full = std::pin::pin!(assignment.wait_for_eval_result_slot(&writer));
-        assert!(futures::poll!(full.as_mut()).is_pending());
-    }
-
-    #[tokio::test]
-    async fn worker_does_not_wait_for_acknowledgement_on_older_server() {
-        let (_server_side, writer) = mock_session_without_result_acks().await;
-        let writer = ReconnectingWriter::attached_to(writer);
-        let assignment = AssignmentHandle::new("a1".into());
-
-        fill_unacknowledged_results(&assignment, &writer).await;
-        fill_unacknowledged_results(&assignment, &writer).await;
     }
 
     #[test]

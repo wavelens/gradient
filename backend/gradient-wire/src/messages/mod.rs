@@ -129,7 +129,9 @@ pub const CACHE_QUERY_MAX_PATHS: usize = 1_000;
 pub const CACHE_QUERY_WINDOW: usize = 4;
 
 /// The maximum number of evaluation results per job that a worker can send without an acknowledgement from the server.
-pub const EVAL_RESULT_WINDOW: u32 = 128;
+pub const EVAL_RESULT_WINDOW: usize = 128;
+
+pub const MAX_UNSAVED_EVAL_RESULT_BYTES: usize = 256 * 1024 * 1024;
 
 // The server must give up and reply `CacheError` while the worker is still listening. A slow query
 // would otherwise read as a silent miss.

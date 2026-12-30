@@ -80,10 +80,12 @@ impl Scheduler {
         };
         if let Err(e) = self.graph.record(batch).await {
             warn!(%evaluation, error = %e, "recording the errors of failed shards failed");
-            self.record_report_batch_save_failure_and_mark_evaluation_failed(
-                job_id, evaluation, &e,
-            )
-            .await;
+            if let Err(e) = self
+                .record_report_batch_save_failure_and_mark_evaluation_failed(job_id, evaluation, &e)
+                .await
+            {
+                warn!(%evaluation, error = %e, "failed to fail the evaluation");
+            }
         }
     }
 }
