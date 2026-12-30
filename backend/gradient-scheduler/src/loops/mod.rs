@@ -23,6 +23,7 @@ use crate::trigger_firing::TriggerDispatch;
 
 mod background;
 mod build;
+mod compile_cache;
 mod eval;
 mod exec;
 mod sbom;

@@ -13,6 +13,7 @@ use crate::status::{TransitionChange, emit_transition_effects, enqueue_log_final
 use chrono::NaiveDateTime;
 use gradient_entity::build::BuildStatus;
 use gradient_entity::dispatched_job::Model as MDispatchedJob;
+use gradient_entity::evaluation::EvaluationStatus;
 use gradient_entity::ids::{DerivationBuildId, DerivationId, DispatchedJobId, WorkerConnectionId};
 use sea_orm::{ConnectionTrait, DbErr};
 use std::collections::HashSet;
@@ -89,6 +90,22 @@ JOIN build_job bj ON bj.evaluation = dj.evaluation_id AND bj.derivation = db.der
         ];
 
     CLAIM_BUILD_BATCH_ABORTED = "SELECT id FROM derivation_build WHERE id = ANY($1::uuid[]) AND status = 5",
+        params = [SharedBuildIds(64)];
+}
+
+fn waiting_build_ids_without_compile_cache_sql() -> String {
+    format!(
+        "SELECT DISTINCT bj.derivation_build AS id FROM build_job bj \
+         JOIN evaluation e ON e.id = bj.evaluation \
+         LEFT JOIN task t ON t.id = e.task \
+         WHERE bj.derivation_build = ANY($1::uuid[]) AND e.status NOT IN ({}) \
+           AND NOT coalesce(t.enable_compile_cache, false)",
+        crate::sql::status::eval_in(&EvaluationStatus::TERMINAL)
+    )
+}
+
+crate::sql_fn! {
+    WAITING_BUILD_IDS_WITHOUT_COMPILE_CACHE = waiting_build_ids_without_compile_cache_sql,
         params = [SharedBuildIds(64)];
 }
 
@@ -385,8 +402,23 @@ async fn insert_build_attempts(
     Ok(())
 }
 
+pub async fn waiting_build_ids_without_compile_cache(
+    db: &impl ConnectionTrait,
+    builds: &[DerivationBuildId],
+) -> Result<HashSet<DerivationBuildId>, DbErr> {
+    build_ids_from_query(db, &WAITING_BUILD_IDS_WITHOUT_COMPILE_CACHE, builds).await
+}
+
 async fn aborted_derivation_build_ids(
     db: &impl ConnectionTrait,
+    builds: &[DerivationBuildId],
+) -> Result<HashSet<DerivationBuildId>, DbErr> {
+    build_ids_from_query(db, &CLAIM_BUILD_BATCH_ABORTED, builds).await
+}
+
+async fn build_ids_from_query(
+    db: &impl ConnectionTrait,
+    query: &crate::sql::Query,
     builds: &[DerivationBuildId],
 ) -> Result<HashSet<DerivationBuildId>, DbErr> {
     if builds.is_empty() {
@@ -394,7 +426,7 @@ async fn aborted_derivation_build_ids(
     }
 
     let ids: Vec<Uuid> = builds.iter().map(|build| build.into_inner()).collect();
-    db.query_all_raw(CLAIM_BUILD_BATCH_ABORTED.bind([ids.into()]))
+    db.query_all_raw(query.bind([ids.into()]))
         .await?
         .iter()
         .map(|row| row.try_get::<Uuid>("", "id").map(DerivationBuildId::new))
