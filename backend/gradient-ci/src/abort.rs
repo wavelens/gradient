@@ -4,22 +4,18 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-//! A call to `abort_evaluation` can set an evaluation to `Aborted` and write the aborted status
-//! report on the same connection. The git host status can leave `pending` in the same
-//! transaction. Callers still need `Scheduler::stop_aborted_evaluation`. The `AbortKind::Hard`
-//! case can also stop unneeded shared builds. Running builds continue and fill the cache in the
-//! `AbortKind::Soft` case.
+//! `abort_evaluation` can set the evaluation to `Aborted` and save the evaluation's status report in one transaction. The status at the Git host can leave `pending` with that report. Callers still need `Scheduler::stop_aborted_evaluation`. `AbortKind::Hard` can also stop unneeded shared builds. Running builds continue and fill the cache in `AbortKind::Soft`.
 
 use gradient_db::lookup::by_id;
 use gradient_db::status::{
     EvaluationAbortReasonWithUserIdAndReplacementId, change_evaluation_status,
-    report_evaluation_status,
+    publish_evaluation_status, store_status_event,
 };
 use gradient_entity::evaluation::EvaluationStatus;
 use gradient_types::events::EventBus;
 use gradient_types::*;
-use sea_orm::ConnectionTrait;
 use sea_orm::sea_query::Expr;
+use sea_orm::{ConnectionTrait, TransactionSession, TransactionTrait};
 use tracing::debug;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -28,24 +24,24 @@ pub enum AbortKind {
     Soft,
 }
 
-pub async fn abort_evaluation<C: ConnectionTrait>(
+pub async fn abort_evaluation<C>(
     db: &C,
     bus: &EventBus,
     eval_id: EvaluationId,
     kind: AbortKind,
     abort: EvaluationAbortReasonWithUserIdAndReplacementId,
-) -> Result<bool, sea_orm::DbErr> {
-    let Some(aborted) = abort_evaluation_without_report(db, eval_id, kind, abort).await? else {
+) -> Result<bool, sea_orm::DbErr>
+where
+    C: ConnectionTrait + TransactionTrait,
+{
+    let tx = db.begin().await?;
+    let Some(aborted) = abort_evaluation_without_report(&tx, eval_id, kind, abort).await? else {
         return Ok(false);
     };
-    report_evaluation_status(
-        db,
-        bus,
-        &aborted,
-        EvaluationStatus::Aborted,
-        aborted.updated_at,
-    )
-    .await?;
+    let status = EvaluationStatus::Aborted;
+    store_status_event(&tx, &aborted, status, aborted.updated_at).await?;
+    tx.commit().await?;
+    publish_evaluation_status(db, bus, &aborted, status).await;
     Ok(true)
 }
 
@@ -133,6 +129,34 @@ mod tests {
                     if reported.evaluation_id == evaluation && reported.phase == Phase::Aborted)
             })
             .count()
+    }
+
+    #[tokio::test]
+    async fn aborting_an_sbom_evaluation_queues_its_result_for_the_releases() {
+        let evaluation = EvaluationId::now_v7();
+        let db = shape()
+            .evaluation(evaluation)
+            .evaluation_status(EvaluationStatus::Building)
+            .evaluation_kind(gradient_entity::evaluation::EvaluationKind::Sbom)
+            .into_database()
+            .await;
+        let bus = EventBus::default();
+        abort_evaluation(
+            &db.connection(),
+            &bus,
+            evaluation,
+            AbortKind::Soft,
+            superseded(),
+        )
+        .await
+        .expect("the abort runs");
+        let deliveries = db.rows::<gradient_entity::pending_delivery::Entity>().await;
+        let [delivery] = &deliveries[..] else {
+            panic!("one delivery: {deliveries:?}");
+        };
+        assert_eq!(delivery.kind, PendingDeliveryKind::FinishReleaseSbom);
+        assert_eq!(delivery.key, evaluation.to_string());
+        db.finish().await;
     }
 
     #[tokio::test]

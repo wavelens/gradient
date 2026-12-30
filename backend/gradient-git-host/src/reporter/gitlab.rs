@@ -7,7 +7,7 @@
 use super::{
     CiReport, CiReporter, CiStatus, CommitStatusId, CreatedComment, GitHostCommentPayload,
     PullRequestSnapshot, ReactionKind, ReactionTarget, author_or_bot, comment_exists,
-    parse_user_git_host_base_url_and_check_allowlist,
+    parse_user_git_host_base_url_and_check_allowlist, sbom_release_upload,
 };
 use crate::client::HostClient;
 use crate::pr::gitlab::project_path;
@@ -17,6 +17,7 @@ use async_trait::async_trait;
 use gradient_util::http::HttpClientForUserSuppliedUrls;
 use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
+use url::Url;
 
 const MEMBERS_PER_PAGE: usize = 100;
 const MEMBER_PAGES: usize = 20;
@@ -321,6 +322,21 @@ impl CiReporter for GitlabReporter {
 
     async fn default_branch(&self, owner: &str, repo: &str) -> Result<String> {
         crate::pr::gitlab::default_branch(&self.client, owner, repo).await
+    }
+
+    async fn attach_sbom_to_release(
+        &self,
+        owner: &str,
+        repo: &str,
+        tag: &str,
+        files: &[(String, Vec<u8>)],
+        files_to_delete: &[String],
+    ) -> Result<Option<Url>> {
+        let client = &self.client;
+        Ok(
+            sbom_release_upload::gitlab::attach(client, owner, repo, tag, files, files_to_delete)
+                .await?,
+        )
     }
 }
 

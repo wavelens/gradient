@@ -12,7 +12,7 @@ use fixtures::{
     mock_database_returning_task_row_for_lock, one_active_per_branch_violation, with_eval_worker,
     with_writable_cache,
 };
-use gradient_entity::evaluation::{AbortReason, EvaluationStatus};
+use gradient_entity::evaluation::{AbortReason, EvaluationKind, EvaluationStatus};
 use gradient_fixtures::database::TestDatabase;
 use gradient_fixtures::mock::empty_db;
 use gradient_fixtures::shape::{Shape, shape};
@@ -959,6 +959,51 @@ async fn auto_policy_creates_evaluation_after_superseding_evaluation_finishes() 
         (evaluation.status, evaluation.concurrent),
         (EvaluationStatus::Queued, false)
     );
+    db.finish().await;
+}
+
+#[tokio::test]
+async fn a_force_push_back_to_a_commit_with_a_replaced_sbom_evaluation_is_built() {
+    let (built, replaced_sbom, running_sbom, newest) = (
+        EvaluationId::now_v7(),
+        EvaluationId::now_v7(),
+        EvaluationId::now_v7(),
+        EvaluationId::now_v7(),
+    );
+    let main = branch_key::branch("main");
+    let mut shape = setup_evaluation_with_concurrency_policy(built, ConcurrencyPolicy::Auto)
+        .branch(&main)
+        .evaluation_status(EvaluationStatus::Completed)
+        .commit_hash(&[0xE1; 20]);
+    for (sbom, status, superseded_by) in [
+        (replaced_sbom, EvaluationStatus::Aborted, Some(running_sbom)),
+        (running_sbom, EvaluationStatus::Building, None),
+    ] {
+        shape = add_evaluation_same_task(shape, sbom, built, &main, status, true)
+            .commit_hash(&[0xE1; 20])
+            .evaluation_kind(EvaluationKind::Sbom)
+            .evaluation_option(|e| {
+                e.excluded_from_task_status = true;
+                e.superseded_by = superseded_by;
+            });
+    }
+    let db = add_evaluation_same_task(
+        shape,
+        newest,
+        built,
+        &main,
+        EvaluationStatus::Completed,
+        false,
+    )
+    .commit_hash(&[0xE2; 20])
+    .evaluation_option(|e| e.created_at += chrono::TimeDelta::minutes(1))
+    .into_database()
+    .await;
+
+    let (evaluation, aborted) = apply_trigger_to_seeded_evaluation(&db, built, &main, 0xE1).await;
+
+    assert_eq!(aborted, []);
+    assert_eq!(evaluation.status, EvaluationStatus::Queued);
     db.finish().await;
 }
 

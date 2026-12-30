@@ -13,16 +13,19 @@ use gradient_util::http_base_url::ValidatedHttpBaseUrl;
 use gradient_util::http_validation::parse_and_check_allowed_outbound_url;
 use serde::{Deserialize, Serialize};
 use tracing::warn;
+use url::Url;
 
 mod gitea;
 mod github;
 mod github_app;
 mod gitlab;
+mod sbom_release_upload;
 
 pub use gitea::GiteaReporter;
 pub use github::GithubReporter;
 pub use github_app::GithubAppReporter;
 pub use gitlab::GitlabReporter;
+pub use sbom_release_upload::{SbomUploadError, UploadFailureReason};
 
 fn author_or_bot(resolved: Result<CommitIdent>, base_url: &str) -> CommitIdent {
     resolved.unwrap_or_else(|e| {
@@ -233,6 +236,17 @@ pub trait CiReporter: Send + Sync + std::fmt::Debug + 'static {
 
     async fn default_branch(&self, _owner: &str, _repo: &str) -> Result<String> {
         anyhow::bail!("this reporter does not support opening pull requests")
+    }
+
+    async fn attach_sbom_to_release(
+        &self,
+        _owner: &str,
+        _repo: &str,
+        _tag: &str,
+        _files: &[(String, Vec<u8>)],
+        _files_to_delete: &[String],
+    ) -> Result<Option<Url>> {
+        Ok(None)
     }
 
     async fn verify(&self, owner: &str, repo: &str) -> Result<()> {

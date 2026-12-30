@@ -15,6 +15,7 @@ pub mod github_app_connection;
 pub mod github_app_manifest;
 pub mod learned_results_update;
 pub mod manifest_state;
+pub mod product_releases;
 pub mod pull_request_summary;
 pub mod pull_requests;
 pub mod reactions;

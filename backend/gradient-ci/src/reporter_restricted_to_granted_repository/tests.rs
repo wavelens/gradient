@@ -70,6 +70,18 @@ impl CiReporter for RecordingReporter {
         self.record("is_repo_writer", owner, repo);
         Ok(true)
     }
+
+    async fn attach_sbom_to_release(
+        &self,
+        owner: &str,
+        repo: &str,
+        tag: &str,
+        _files: &[(String, Vec<u8>)],
+        _files_to_delete: &[String],
+    ) -> Result<Option<Url>> {
+        self.record("attach_sbom_to_release", owner, repo);
+        Ok(Some(format!("https://git.example.com/{tag}").parse()?))
+    }
 }
 
 fn reporter_limited_to_acme_infra() -> (
@@ -227,4 +239,24 @@ async fn forwards_report_reaction_and_branch_for_the_granted_repository_in_any_l
             "upsert_branch Acme/INFRA"
         ]
     );
+}
+
+#[tokio::test]
+async fn attaches_files_only_to_a_release_of_the_granted_repository() {
+    let (recording, limited) = reporter_limited_to_acme_infra();
+    for (owner, repo) in [("acme", "secrets"), ("evil", "infra")] {
+        let refused = limited
+            .attach_sbom_to_release(owner, repo, "v1.0", &[], &[])
+            .await;
+        assert!(refused.is_err(), "{owner}/{repo}");
+    }
+    assert!(recording.calls().is_empty());
+
+    let page = limited
+        .attach_sbom_to_release("acme", "infra", "v1.0", &[], &[])
+        .await
+        .unwrap();
+
+    assert_eq!(page.unwrap().as_str(), "https://git.example.com/v1.0");
+    assert_eq!(recording.calls(), ["attach_sbom_to_release acme/infra"]);
 }

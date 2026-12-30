@@ -5,9 +5,10 @@
  */
 
 use super::TriggerError;
-use super::flake_snapshot::copy_evaluation_input_overrides;
-use super::new_evaluation::{copy_channel_pins, link_to_previous};
+use super::new_evaluation::link_to_previous;
 use crate::abort::{AbortKind, abort_evaluation_without_report};
+use gradient_db::evaluation_channel_pins::copy_channel_pins;
+use gradient_db::evaluations::flake_input_overrides::copy_evaluation_input_overrides;
 use gradient_db::status::{
     EvaluationAbortReasonWithUserIdAndReplacementId, stamp_superseded_by_on_aborted_evaluations,
 };

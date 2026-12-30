@@ -67,7 +67,7 @@ pub struct ApplyInput {
     pub repository_override: Option<RepositoryUrl>,
     pub wildcard_override: Option<String>,
     pub source_comment: Option<serde_json::Value>,
-    pub started_by: Option<crate::trigger::StartedBy>,
+    pub started_by: Option<gradient_types::UserOrApiKey>,
     pub walk_mode: WalkMode,
 }
 
@@ -103,7 +103,7 @@ pub async fn apply_trigger<C: ConnectionTrait + TransactionTrait>(
     Ok(outcome)
 }
 
-async fn apply_trigger_in_transaction<C: ConnectionTrait>(
+async fn apply_trigger_in_transaction<C: ConnectionTrait + TransactionTrait>(
     db: &C,
     bus: &EventBus,
     task: &MTask,

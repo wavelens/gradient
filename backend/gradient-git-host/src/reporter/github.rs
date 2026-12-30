@@ -7,7 +7,7 @@
 use super::{
     CiReport, CiReporter, CiStatus, CommitStatusId, ContentReactionPayload, CreatedComment,
     GitHostCommentPayload, PullRequestSnapshot, ReactionKind, ReactionTarget, comment_exists,
-    parse_user_git_host_base_url_and_check_allowlist,
+    parse_user_git_host_base_url_and_check_allowlist, sbom_release_upload,
 };
 use crate::client::{HostClient, validated_public_github_api_base_url};
 use crate::pr::{BranchCommit, PrRef};
@@ -15,6 +15,7 @@ use anyhow::Result;
 use async_trait::async_trait;
 use gradient_util::http::HttpClientForUserSuppliedUrls;
 use serde::{Deserialize, Serialize};
+use url::Url;
 
 #[derive(Debug)]
 pub struct GithubReporter {
@@ -323,6 +324,21 @@ impl CiReporter for GithubReporter {
 
     async fn default_branch(&self, owner: &str, repo: &str) -> Result<String> {
         crate::pr::github::default_branch(&self.client, owner, repo).await
+    }
+
+    async fn attach_sbom_to_release(
+        &self,
+        owner: &str,
+        repo: &str,
+        tag: &str,
+        files: &[(String, Vec<u8>)],
+        files_to_delete: &[String],
+    ) -> Result<Option<Url>> {
+        let client = &self.client;
+        Ok(
+            sbom_release_upload::github::attach(client, owner, repo, tag, files, files_to_delete)
+                .await?,
+        )
     }
 }
 

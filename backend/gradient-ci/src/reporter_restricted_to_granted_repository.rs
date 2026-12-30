@@ -16,6 +16,7 @@ use gradient_git_host::reporter::{
     CiReport, CiReporter, PullRequestSnapshot, ReactionKind, ReactionTarget,
 };
 use std::sync::Arc;
+use url::Url;
 
 #[derive(Debug)]
 pub struct ReporterRestrictedToGrantedRepository {
@@ -165,6 +166,20 @@ impl CiReporter for ReporterRestrictedToGrantedRepository {
     async fn default_branch(&self, owner: &str, repo: &str) -> Result<String> {
         self.check(owner, repo)?;
         self.inner.default_branch(owner, repo).await
+    }
+
+    async fn attach_sbom_to_release(
+        &self,
+        owner: &str,
+        repo: &str,
+        tag: &str,
+        files: &[(String, Vec<u8>)],
+        files_to_delete: &[String],
+    ) -> Result<Option<Url>> {
+        self.check(owner, repo)?;
+        self.inner
+            .attach_sbom_to_release(owner, repo, tag, files, files_to_delete)
+            .await
     }
 
     async fn verify(&self, owner: &str, repo: &str) -> Result<()> {

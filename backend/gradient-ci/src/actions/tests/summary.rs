@@ -4,10 +4,14 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-use super::fixtures::{make_ctx, make_ctx_with, run};
+use super::fixtures::{make_ctx, make_ctx_with, make_ctx_with_database_connection, run};
 use crate::actions::summary::EventSummary;
 use gradient_fixtures::mock::mock_db;
-use gradient_types::{EvaluationId, MCommit, MEvaluation, MProject, MTask, ProjectId, TaskId};
+use gradient_fixtures::shape::shape;
+use gradient_types::events::release::CollectionFinished;
+use gradient_types::{
+    EProductRelease, EvaluationId, MCommit, MEvaluation, MProject, MTask, ProjectId, TaskId,
+};
 use serde_json::json;
 use uuid::Uuid;
 
@@ -22,6 +26,7 @@ fn build_failed() -> EventSummary {
         commit: Some("3f9c2ab".into()),
         derivation: Some("hello-2.12.1".into()),
         link: Some("https://ci.example/project/web/log/e-1".into()),
+        sentence: None,
     }
 }
 
@@ -199,4 +204,104 @@ fn plain_text_keeps_markup_characters() {
     s.task = Some("a<b>&c".into());
     s.link = None;
     assert_eq!(s.plain(), "web/a<b>&c: hello-2.12.1 failed on 3f9c2ab");
+}
+
+#[tokio::test]
+async fn a_mail_and_a_slack_action_name_product_version_question_count_and_link() {
+    let evaluation = EvaluationId::now_v7();
+    let db = shape().evaluation(evaluation).into_database().await;
+    let release = db
+        .insert_release_for_evaluation(evaluation, Some("2.5.0"))
+        .await;
+    db.execute("UPDATE product SET name = 'gateway & co'").await;
+    let release = db.find::<EProductRelease>(release).await.expect("release");
+    let ctx = make_ctx_with_database_connection(db.connection());
+    let ready = CollectionFinished {
+        release: release.id,
+        product: release.product,
+        version: release.version.clone(),
+        project: db.project_of(evaluation).await,
+        task: db.task_of(evaluation).await,
+        link: "https://ci.example/release".into(),
+        open_questions: 4,
+        ..Default::default()
+    };
+    let summary = async |content: &CollectionFinished| {
+        let envelope = json!({ "at": "2026-10-02T12:00:00Z", "content": content });
+        EventSummary::resolve(&ctx, "release.collection_finished", &envelope)
+            .await
+            .expect("the summary")
+    };
+    let of_ready = summary(&ready).await;
+    assert_eq!(
+        of_ready.slack(),
+        "SBOM of gateway &amp; co 2.5.0 is ready: 4 open questions <https://ci.example/release|Open release>"
+    );
+    assert_eq!(
+        of_ready.html(),
+        "SBOM of gateway &amp; co 2.5.0 is ready: 4 open questions<br><a href=\"https://ci.example/release\">Open release</a>"
+    );
+    assert_eq!(
+        of_ready.subject(None),
+        "[Gradient] SBOM of gateway & co 2.5.0 is ready: 4 open questions"
+    );
+    let body = of_ready.mail_body();
+    assert!(body.starts_with("SBOM of gateway & co 2.5.0 is ready: 4 open questions\n"));
+    assert!(body.contains("Link: https://ci.example/release\n"));
+    let template = Some("{project}/{task} {status} {id}");
+    let subject = of_ready.subject(template);
+    assert!(subject.starts_with("project-") && subject.contains("/task-"));
+    assert!(subject.ends_with(&format!(" ready {}", release.id)));
+
+    let one = summary(&CollectionFinished {
+        open_questions: 1,
+        ..ready.clone()
+    })
+    .await;
+    assert!(
+        one.plain()
+            .starts_with("SBOM of gateway & co 2.5.0 is ready: 1 open question\n")
+    );
+    let can_change = summary(&CollectionFinished {
+        open_questions_can_change: true,
+        ..ready.clone()
+    })
+    .await;
+    assert!(can_change.plain().starts_with(
+        "SBOM of gateway & co 2.5.0 is ready: 4 open questions. The number can still change. \
+         The server couldn't read a lock file yet, or the reader of a lock file took too long\n"
+    ));
+    let unknown_package = async |all_packages_known, open_questions_can_change| {
+        summary(&CollectionFinished {
+            open_questions: 0,
+            open_questions_can_change,
+            all_packages_known,
+            ..ready.clone()
+        })
+        .await
+        .subject(None)
+    };
+    assert_eq!(
+        unknown_package(true, false).await,
+        "[Gradient] SBOM of gateway & co 2.5.0 is ready: 0 open questions"
+    );
+    assert_eq!(
+        unknown_package(false, false).await,
+        "[Gradient] SBOM of gateway & co 2.5.0 is ready: 0 open questions. \
+         The SBOM is incomplete because at least one store path of the release has no known package"
+    );
+    assert!(!unknown_package(false, true).await.contains("incomplete"));
+    let failed = summary(&CollectionFinished {
+        failed: true,
+        error: Some("gateway was not built".into()),
+        ..ready
+    })
+    .await;
+    assert!(
+        failed
+            .plain()
+            .starts_with("SBOM of gateway & co 2.5.0 failed: gateway was not built\n")
+    );
+    assert!(failed.subject(template).contains(" failed "));
+    db.finish().await;
 }

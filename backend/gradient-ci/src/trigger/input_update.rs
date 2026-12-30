@@ -5,7 +5,6 @@
  */
 
 use super::TriggerError;
-use super::new_evaluation::StartedBy;
 use crate::apply::lock_task_row_for_trigger_apply;
 use gradient_db::lookup::by_id;
 use gradient_entity::evaluation::{EvaluationKind, EvaluationStatus};
@@ -35,7 +34,7 @@ pub async fn maybe_trigger_input_update<C: ConnectionTrait + TransactionTrait>(
     task_branch_key: &str,
     base_commit_hash: Vec<u8>,
     trigger: Option<TaskTriggerId>,
-    started_by: Option<StartedBy>,
+    started_by: Option<UserOrApiKey>,
 ) -> Result<InputUpdateOutcome, TriggerError> {
     let actions = gradient_db::actions::active_flake_lock_update_actions(db, task.id).await?;
     let Some((_, ActionConfig::OpenPr { granularity, .. })) = actions.into_iter().next() else {
@@ -85,7 +84,7 @@ async fn start_input_update<C: ConnectionTrait>(
     granularity: PrGranularity,
     tracked: Vec<String>,
     trigger: Option<TaskTriggerId>,
-    started_by: Option<StartedBy>,
+    started_by: Option<UserOrApiKey>,
 ) -> Result<InputUpdateOutcome, TriggerError> {
     lock_task_row_for_trigger_apply(db, task.id).await?;
 
@@ -182,10 +181,10 @@ pub async fn create_input_update_eval<C: ConnectionTrait>(
     target: Vec<String>,
     discover_only: bool,
     trigger: Option<TaskTriggerId>,
-    started_by: Option<StartedBy>,
+    started_by: Option<UserOrApiKey>,
 ) -> Result<EvaluationId, TriggerError> {
     let now = gradient_types::now();
-    let (started_by, started_by_api_key_id) = StartedBy::split_started_by(started_by);
+    let (started_by, started_by_api_key_id) = UserOrApiKey::split_into_ids(started_by);
     let commit = MCommit {
         id: CommitId::now_v7(),
         ..Default::default()
@@ -316,7 +315,7 @@ pub async fn fan_out_expansion<C: ConnectionTrait + TransactionTrait>(
                 vec![input],
                 false,
                 expanding_evaluation.trigger,
-                StartedBy::from_evaluation(expanding_evaluation),
+                UserOrApiKey::from_evaluation(expanding_evaluation),
             )
             .await?,
         );

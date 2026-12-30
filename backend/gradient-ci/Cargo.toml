@@ -24,9 +24,9 @@ gradient-types    = { workspace = true }
 gradient-util     = { workspace = true }
 gradient-storage  = { workspace = true }
 gradient-notify   = { workspace = true }
-gradient-db       = { workspace = true }
+gradient-db       = { workspace = true, features = ["sbom-reader"] }
 gradient-git-host = { workspace = true }
-gradient-sources  = { workspace = true }
+gradient-sources  = { workspace = true, features = ["sbom-reader"] }
 gradient-wire     = { workspace = true }
 gradient-wildcard = { workspace = true }
 
@@ -49,6 +49,7 @@ sha2        = { workspace = true }
 thiserror   = { workspace = true }
 tokio       = { workspace = true, features = ["rt", "macros", "sync", "time", "fs"] }
 tracing     = { workspace = true }
+url         = { workspace = true }
 uuid        = { workspace = true }
 
 [dev-dependencies]

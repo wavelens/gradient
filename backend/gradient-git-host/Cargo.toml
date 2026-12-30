@@ -42,5 +42,6 @@ tracing     = { workspace = true }
 url         = { workspace = true }
 
 [dev-dependencies]
+gradient-util = { workspace = true, features = ["test-functions"] }
 tokio    = { workspace = true, features = ["macros", "rt", "test-util"] }
 wiremock = { workspace = true }
