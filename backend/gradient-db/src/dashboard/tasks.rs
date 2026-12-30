@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-use super::NO_PULL_REQUEST;
+use super::COUNTED_EVALUATION_CONDITION;
 use super::stars::user_value;
 use chrono::NaiveDateTime;
 use gradient_entity::build::BuildStatus;
@@ -39,7 +39,7 @@ fn task_facts_sql() -> String {
             ORDER BY e.created_at DESC LIMIT 1) pv ON true \
         LEFT JOIN LATERAL (SELECT count(*) AS recent_14d \
             FROM evaluation e \
-            WHERE e.task = t.id AND {NO_PULL_REQUEST} AND e.created_at > now() - interval '14 days') a ON true \
+            WHERE e.task = t.id AND {COUNTED_EVALUATION_CONDITION} AND e.created_at > now() - interval '14 days') a ON true \
         LEFT JOIN LATERAL (SELECT (avg(extract(epoch FROM (r.finished_at - r.fetch_started_at))) * 1000)::bigint AS speed_ms \
             FROM (SELECT e.fetch_started_at, e.finished_at FROM evaluation e \
                 WHERE e.task = t.id AND NOT e.excluded_from_task_status AND e.status IN ({run_time}) AND e.finished_at IS NOT NULL AND e.fetch_started_at IS NOT NULL \

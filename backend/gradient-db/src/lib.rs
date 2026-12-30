@@ -69,6 +69,8 @@ pub mod notifications;
 pub mod open_multipart_upload_queries;
 pub mod planner_statistics;
 pub mod pool;
+pub mod product_releases;
+pub mod products;
 pub mod project_git_https_credentials;
 pub mod project_git_repository;
 pub mod project_nix_channels;
@@ -80,6 +82,8 @@ pub mod pull_request_summaries;
 pub mod reserved_names;
 pub mod roles;
 pub mod rows;
+#[cfg(feature = "sbom-reader")]
+pub mod sbom;
 pub mod scheduling;
 pub mod server_instance;
 pub mod sessions;

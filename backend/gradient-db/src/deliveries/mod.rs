@@ -6,4 +6,5 @@
 
 pub mod events;
 pub mod pending;
+pub mod release_sbom;
 pub mod trigger_fire;

@@ -18,6 +18,7 @@ mod continuation;
 mod demote;
 pub mod derivation_closure_input_addressed_output_verification;
 mod exec;
+pub mod fill_library_store_paths;
 mod gc;
 mod known;
 mod nar;
@@ -59,7 +60,7 @@ pub use claims::{
     PARENT_BUILD_SKIP_DURATION_AFTER_ONLY_PARENT_PAGE_PUBLISH_FAILURE,
     SignatureRowForGraphWriterInsert, UnfinishedRequestsError,
 };
-pub use gc::MAX_GC_BATCH_SIZE;
+pub use gc::{MAX_GC_BATCH_SIZE, load_evaluation_reference_ids};
 pub use messages::*;
 pub use policy::retry_backoff_elapsed;
 pub use write_drv_on_request::write_drv_on_request;

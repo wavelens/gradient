@@ -20,6 +20,7 @@ use sea_orm::{
 use tokio::io::AsyncRead;
 
 use crate::DbContext;
+use crate::evaluations::sbom::not_sbom;
 use crate::store_path_content_variant_reader_choice::highest_ranked_trusted_content_variant_by_store_path_hash_for_project;
 
 pub struct ChannelAdvanceCandidate<'a> {
@@ -115,6 +116,7 @@ pub async fn latest_evaluation<C: ConnectionTrait>(
     EEvaluation::find()
         .filter(CEvaluation::Task.eq(task))
         .filter(CEvaluation::Branch.eq(branch_key::branch(channel_branch)))
+        .filter(not_sbom())
         .order_by_desc(CEvaluation::CreatedAt)
         .order_by_desc(CEvaluation::Id)
         .one(db)
@@ -199,12 +201,13 @@ fn project_channel_publishing_tasks_sql() -> String {
             FROM channel_update cu WHERE cu.task = t.id \
             ORDER BY cu.advanced_at DESC, cu.id DESC LIMIT 1) u ON true \
         LEFT JOIN LATERAL (SELECT ev.id, ev.status, ev.created_at, ev.graph_version, ev.commit \
-            FROM evaluation ev WHERE ev.task = t.id AND ev.branch = '{branch_prefix}' || t.channel_branch \
+            FROM evaluation ev WHERE ev.task = t.id AND ev.branch = '{branch_prefix}' || t.channel_branch AND {not_sbom} \
             ORDER BY ev.created_at DESC, ev.id DESC LIMIT 1) e ON true \
         LEFT JOIN commit c ON c.id = e.commit \
         WHERE t.project = $1 AND t.kind = {channel_kind} AND t.channel_branch IS NOT NULL \
         ORDER BY t.name",
         branch_prefix = branch_key::branch(""),
+        not_sbom = crate::exclude_sbom_evaluations!("ev"),
         channel_kind = TaskKind::BuildAndPublishChannel as i16,
     )
 }

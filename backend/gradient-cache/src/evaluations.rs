@@ -7,7 +7,7 @@
 use anyhow::Result;
 use gradient_db::DbContext;
 use gradient_db::maintenance::gc::{
-    evaluation_gc_plan, orphan_derivation_candidates, tasks_exceeding_evaluation_limit,
+    evaluation_gc_plan, orphan_derivation_candidates, tasks_with_evaluations_to_delete,
 };
 use gradient_graph::{GcRequest, Graph};
 use gradient_types::events::gc::Pass;
@@ -15,7 +15,7 @@ use tracing::{info, warn};
 
 pub(crate) async fn cleanup_old_evaluations(db: &DbContext, graph: &Graph) -> Result<()> {
     let mut removed = 0u64;
-    for (task_id, keep) in tasks_exceeding_evaluation_limit(&db.worker_db).await? {
+    for (task_id, keep) in tasks_with_evaluations_to_delete(&db.worker_db).await? {
         let ids = match evaluation_gc_plan(&db.worker_db, task_id, keep).await {
             Ok(ids) if ids.is_empty() => continue,
             Ok(ids) => ids,

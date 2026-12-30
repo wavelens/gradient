@@ -94,6 +94,13 @@ pub enum EvaluationFailure<'a> {
         "evaluation was dispatched {assignments} times and each worker disconnected before reporting a result; giving up"
     )]
     OrphanedOnEveryDispatch { assignments: u64 },
+    #[error(
+        "Workers lost their connection {lost_connections} times while reading the files of {package}. The cause can be a lack of memory on the workers. Check the worker logs, then click \"Read again\" in the release menu."
+    )]
+    AllWorkersDisconnected {
+        package: &'a str,
+        lost_connections: u64,
+    },
     #[error("{0}")]
     ReportedByWorker(&'a str),
     #[error("{0}")]
@@ -107,7 +114,9 @@ pub enum EvaluationFailure<'a> {
 impl EvaluationFailure<'_> {
     pub(super) fn source(&self) -> &'static str {
         match self {
-            Self::OrphanedOnEveryDispatch { .. } => "scheduler",
+            Self::OrphanedOnEveryDispatch { .. } | Self::AllWorkersDisconnected { .. } => {
+                "scheduler"
+            }
             Self::ReportedByWorker(_) => "worker",
             Self::GraphInsert(_) => "db-insert",
             Self::WildcardMatchedNoAttribute => "nix-eval",

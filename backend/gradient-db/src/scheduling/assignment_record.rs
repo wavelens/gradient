@@ -42,11 +42,20 @@ pub const EXEC_KEY_PREFIX: &str = "exec:";
 pub const CONTINUE_KEY_PREFIX: &str = "continue:";
 pub const SBOM_OUTPUTS_KEY_PREFIX: &str = "sbom-outputs:";
 
-pub fn sbom_outputs_job_of_key(job_id: &str) -> Option<(EvaluationId, DerivationId)> {
-    let (evaluation, derivation) = job_id
-        .strip_prefix(SBOM_OUTPUTS_KEY_PREFIX)?
-        .split_once(':')?;
-    Some((evaluation.parse().ok()?, derivation.parse().ok()?))
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SbomJobKeyParts {
+    pub evaluation: EvaluationId,
+    pub derivation: DerivationId,
+    pub store_hash: String,
+}
+
+pub fn sbom_outputs_job_of_key(job_id: &str) -> Option<SbomJobKeyParts> {
+    let mut parts = job_id.strip_prefix(SBOM_OUTPUTS_KEY_PREFIX)?.splitn(3, ':');
+    Some(SbomJobKeyParts {
+        evaluation: parts.next()?.parse().ok()?,
+        derivation: parts.next()?.parse().ok()?,
+        store_hash: parts.next()?.to_owned(),
+    })
 }
 
 pub fn sbom_outputs_job_predicate_sql(job_id_expr: &str) -> String {
@@ -101,13 +110,16 @@ pub fn open_dispatch_live_worker_predicate(evaluation_id_expr: &str) -> String {
     )
 }
 
-pub fn eval_newest_dispatch_completed_sql(evaluation_id_expr: &str) -> String {
+pub fn newest_dispatch_outcome_sql(
+    evaluation_id_expr: &str,
+    outcome: DispatchedJobOutcome,
+) -> String {
     format!(
         "EXISTS (SELECT 1 FROM (SELECT latest.outcome FROM dispatched_job latest \
          WHERE latest.job_id = {key} ORDER BY latest.dispatched_at DESC LIMIT 1) last_dispatch \
-         WHERE last_dispatch.outcome = {completed})",
+         WHERE last_dispatch.outcome = {outcome})",
         key = eval_job_key_sql(evaluation_id_expr),
-        completed = i16::from(DispatchedJobOutcome::Completed),
+        outcome = i16::from(outcome),
     )
 }
 
@@ -120,8 +132,9 @@ pub async fn evaluations_with_completed_job<C: ConnectionTrait>(
             .select_only()
             .column(CEvaluation::Id)
             .filter(CEvaluation::Id.is_in(chunk))
-            .filter(Expr::cust(eval_newest_dispatch_completed_sql(
+            .filter(Expr::cust(newest_dispatch_outcome_sql(
                 r#""evaluation"."id""#,
+                DispatchedJobOutcome::Completed,
             )))
             .into_tuple::<EvaluationId>()
             .all(db)
@@ -419,6 +432,19 @@ pub(crate) fn abandoned_by_proxy_sql(dispatched_job: &str) -> String {
     )
 }
 
+fn abandoned_by_lost_connection_sql(dispatched_job: &str) -> String {
+    format!(
+        "({dispatched_job}.outcome IS NOT DISTINCT FROM {abandoned} \
+          AND EXISTS (SELECT 1 FROM worker_connection wc \
+            WHERE wc.id = {dispatched_job}.worker_connection \
+              AND wc.reason IN ({disconnected}, {moved}) \
+              AND wc.disconnected_at <= {dispatched_job}.finished_at))",
+        abandoned = i16::from(DispatchedJobOutcome::Abandoned),
+        disconnected = i16::from(ConnectionCloseReason::Disconnected),
+        moved = i16::from(ConnectionCloseReason::Moved),
+    )
+}
+
 fn count_eval_attempts_sql() -> String {
     format!(
         "SELECT count(*) FILTER (WHERE NOT {removed}) AS all_attempts, \
@@ -430,9 +456,40 @@ fn count_eval_attempts_sql() -> String {
     )
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct JobEndCounts {
+    pub ended_by_worker: u64,
+    pub lost_workers: u64,
+}
+
+pub async fn count_sbom_job_worker_assignments<C: ConnectionTrait>(
+    db: &C,
+    job_key: &str,
+) -> Result<JobEndCounts, DbErr> {
+    let row = db
+        .query_one_raw(COUNT_SBOM_JOB_WORKER_ASSIGNMENTS.bind([job_key.into()]))
+        .await?
+        .ok_or_else(|| DbErr::RecordNotFound(job_key.to_owned()))?;
+    let count = |column| row.try_get::<i64>("", column).map(|count| count as u64);
+
+    Ok(JobEndCounts {
+        ended_by_worker: count("ended_by_worker")?,
+        lost_workers: count("lost_workers")?,
+    })
+}
+
 crate::sql_fn! {
     COUNT_EVAL_ATTEMPTS = count_eval_attempts_sql,
         params = [Text("eval:0")];
+
+    COUNT_SBOM_JOB_WORKER_ASSIGNMENTS = || format!(
+        "SELECT count(*) FILTER (WHERE outcome IS DISTINCT FROM {abandoned}) AS ended_by_worker, \
+           count(*) FILTER (WHERE {lost_connection}) AS lost_workers \
+         FROM dispatched_job WHERE job_id = $1",
+        abandoned = i16::from(DispatchedJobOutcome::Abandoned),
+        lost_connection = abandoned_by_lost_connection_sql("dispatched_job"),
+    ),
+        params = [Text("sbom-outputs:0")];
 
     SELECT_JOBS_REMOVED_BY_PROXY = || format!(
         "SELECT job_id FROM (SELECT DISTINCT ON (job_id) job_id, outcome, worker_connection \
@@ -1953,6 +2010,74 @@ mod tests {
             EvaluationAttemptCounts {
                 all: 2,
                 without_lost_workers: 1,
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn only_sbom_jobs_closed_after_a_disconnect_or_a_move_count_as_lost_workers() {
+        let key = format!("{SBOM_OUTPUTS_KEY_PREFIX}count");
+        let closed_at = gradient_types::now();
+        let earlier = Some(closed_at - chrono::Duration::seconds(1));
+        let later = Some(closed_at + chrono::Duration::seconds(1));
+        let abandoned = DispatchedJobOutcome::Abandoned;
+        let rows = [
+            (
+                abandoned,
+                earlier,
+                Some(ConnectionCloseReason::Disconnected),
+            ),
+            (abandoned, earlier, Some(ConnectionCloseReason::Moved)),
+            (abandoned, earlier, Some(ConnectionCloseReason::ServerEnded)),
+            (
+                abandoned,
+                earlier,
+                Some(ConnectionCloseReason::ProxyRemovedWorker),
+            ),
+            (abandoned, later, Some(ConnectionCloseReason::Disconnected)),
+            (abandoned, None, None),
+            (
+                DispatchedJobOutcome::Failed,
+                earlier,
+                Some(ConnectionCloseReason::Disconnected),
+            ),
+        ]
+        .map(|row| (DispatchedJobId::now_v7(), row));
+        let mut seed = shape();
+        for (id, (outcome, ..)) in rows {
+            let job_id = key.clone();
+            seed = seed
+                .evaluation(EvaluationId::now_v7())
+                .eval_assignment()
+                .assignment_option(move |a| {
+                    a.id = id;
+                    a.job_id = Some(job_id);
+                })
+                .closed(outcome, closed_at);
+        }
+        let db = seed.into_database().await;
+        let conn = db.connection();
+        for (id, (_, disconnected_at, reason)) in rows {
+            let sent = connection(&conn, &id.to_string(), disconnected_at, None).await;
+            if let Some(reason) = reason {
+                db.execute(&format!(
+                    "UPDATE worker_connection SET reason = {} WHERE id = '{}'",
+                    i16::from(reason),
+                    sent.into_inner()
+                ))
+                .await;
+            }
+            stamp(&db, id, sent).await;
+        }
+
+        let counts = count_sbom_job_worker_assignments(&conn, &key).await;
+
+        db.finish().await;
+        assert_eq!(
+            counts.expect("the count runs"),
+            JobEndCounts {
+                ended_by_worker: 1,
+                lost_workers: 2,
             }
         );
     }

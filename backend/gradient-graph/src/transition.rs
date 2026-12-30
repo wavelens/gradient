@@ -10,6 +10,7 @@ use std::collections::HashMap;
 use anyhow::{Context, Result};
 use gradient_db::attribute_build_learning::is_skippable_first_failure;
 use gradient_db::evaluations::failed_attributes::failed_attributes;
+use gradient_db::evaluations::sbom::finish_flake_evaluation;
 use gradient_db::scheduling::assignment_record::{
     EVAL_KEY_PREFIX, eval_attempts, finish_dispatched_job,
 };
@@ -377,10 +378,15 @@ pub(crate) async fn settle_evaluation_after_repair(
         return Ok(());
     };
 
-    if matches!(
-        eval.status,
-        EvaluationStatus::EvaluatingFlake | EvaluationStatus::EvaluatingDerivation
-    ) {
+    let evaluating = EvaluationStatus::EVALUATING.contains(&eval.status);
+    if eval.kind == EvaluationKind::Sbom {
+        if evaluating {
+            finish_flake_evaluation(ctx, &eval).await?;
+        }
+        return Ok(());
+    }
+
+    if evaluating {
         if !has_matched_attribute(ctx, &eval).await? && eval.flake_generated {
             update_evaluation_status_with_error(
                 ctx,
@@ -478,9 +484,7 @@ async fn eval_failed(
     let failure_is_outdated = EEvaluation::find_by_id(evaluation_id)
         .one(&ctx.worker_db)
         .await?
-        .is_some_and(|eval| {
-            eval.status == EvaluationStatus::Building && eval.kind != EvaluationKind::Sbom
-        });
+        .is_some_and(|eval| eval.status == EvaluationStatus::Building);
     if failure_is_outdated {
         info!(%evaluation_id, %error, "The evaluation stays Building. The server ignored the failure of the outdated evaluation job.");
         return Ok(());

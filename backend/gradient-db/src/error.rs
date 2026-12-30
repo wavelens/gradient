@@ -59,7 +59,7 @@ pub fn is_retryable_connection_failure(err: &anyhow::Error) -> bool {
 }
 
 /// Postgres 18 and later report a delete blocked by `ON DELETE RESTRICT` as 23001.
-pub(crate) fn is_foreign_key_violation(err: &DbErr) -> bool {
+pub fn is_foreign_key_violation(err: &DbErr) -> bool {
     matches!(postgres_sqlstate(err).as_deref(), Some("23503" | "23001"))
 }
 

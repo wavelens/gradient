@@ -4,7 +4,10 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-const NO_PULL_REQUEST: &str = "e.branch NOT LIKE 'pull/%'";
+const COUNTED_EVALUATION_CONDITION: &str = concat!(
+    "e.branch NOT LIKE 'pull/%' AND ",
+    crate::exclude_sbom_evaluations!("e")
+);
 
 /// Visibility rules match `load_*(Readable)`. Superusers can't bypass them. Placeholder arguments
 /// keep the public list flag. Stars from users keep public items visible regardless of that flag.

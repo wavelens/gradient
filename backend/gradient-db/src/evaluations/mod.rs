@@ -10,6 +10,8 @@ pub mod build_output_hash_pipeline;
 pub mod compute_pipeline;
 pub mod counters;
 pub mod current_evaluation;
+pub mod dependency_descriptions;
+pub mod derivation_meta;
 pub mod draining;
 pub mod expected_duration;
 pub mod expected_thunks;
@@ -19,8 +21,12 @@ pub mod imports;
 pub mod messages;
 pub mod newest_attribute_results;
 pub mod newest_finished_build;
+pub mod package_read_paths;
+pub mod read_output_files_pipeline;
+pub mod release_ready;
 pub mod requested_commit_evaluations;
 pub mod sbom;
+pub mod sbom_store_paths;
 pub mod streamed_builds;
 pub mod watchdog;
 
@@ -100,6 +106,7 @@ pub struct TaskEvaluationFilter {
     pub commits: Option<Vec<CommitId>>,
     pub statuses: Option<Vec<EvaluationStatus>>,
     pub evaluation_ids: Option<Vec<EvaluationId>>,
+    pub only_release_ready: bool,
 }
 
 fn older_than(cursor: &MEvaluation) -> Condition {
@@ -118,7 +125,9 @@ pub async fn page_of_task<C: ConnectionTrait>(
     filter: TaskEvaluationFilter,
     limit: u64,
 ) -> Result<Vec<MEvaluation>, DbErr> {
-    let mut query = EEvaluation::find().filter(CEvaluation::Task.eq(task));
+    let mut query = EEvaluation::find()
+        .filter(CEvaluation::Task.eq(task))
+        .filter(sbom::not_sbom());
 
     if let Some(cursor) = &filter.older_than {
         query = query.filter(older_than(cursor));
@@ -131,6 +140,9 @@ pub async fn page_of_task<C: ConnectionTrait>(
     }
     if let Some(ids) = filter.evaluation_ids {
         query = query.filter(CEvaluation::Id.is_in(ids));
+    }
+    if filter.only_release_ready {
+        query = query.filter(release_ready::list_filter());
     }
 
     query
@@ -148,6 +160,7 @@ pub async fn latest_of_task<C: ConnectionTrait>(
 ) -> Result<Vec<MEvaluation>, DbErr> {
     EEvaluation::find()
         .filter(CEvaluation::Task.eq(task))
+        .filter(sbom::not_sbom())
         .order_by_desc(CEvaluation::CreatedAt)
         .order_by_desc(CEvaluation::Id)
         .limit(limit)
@@ -162,6 +175,7 @@ pub async fn get_newest_completed_or_failed_task_evaluations<C: ConnectionTrait>
 ) -> Result<Vec<MEvaluation>, DbErr> {
     EEvaluation::find()
         .filter(CEvaluation::Task.eq(task))
+        .filter(sbom::not_sbom())
         .filter(CEvaluation::Status.is_in(EvaluationStatus::AVERAGE_RUN_TIME_EVALUATION_STATUSES))
         .order_by_desc(CEvaluation::CreatedAt)
         .limit(limit)

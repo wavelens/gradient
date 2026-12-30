@@ -191,6 +191,16 @@ pub async fn load_task_git_host_connection_project_and_grants_and_check_reposito
     .await
 }
 
+pub async fn connection_sends_events<C: ConnectionTrait>(
+    db: &C,
+    task: &MTask,
+) -> Result<bool, DbErr> {
+    let access =
+        load_task_git_host_connection_project_and_grants_and_check_repository_access(db, task)
+            .await?;
+    Ok(access.is_ok_and(|access| access.connection.receives_events))
+}
+
 pub async fn load_task_project_and_grants_and_check_given_git_host_connection_for_task_repository_access<
     C: ConnectionTrait,
 >(

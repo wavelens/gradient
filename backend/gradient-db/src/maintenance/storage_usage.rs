@@ -19,8 +19,8 @@ const STORED_PATHS_OF_TASKS: &str = "SELECT DISTINCT e.task, t.project, cp.id, \
 fn task_stored_bytes_sql() -> String {
     format!(
         "SELECT t.id AS task, t.project, t.name, t.display_name, t.keep_evaluations, \
-                (SELECT count(*) FROM evaluation e WHERE e.task = t.id) AS evaluations, \
-                (SELECT min(e.created_at) FROM evaluation e WHERE e.task = t.id) \
+                (SELECT count(*) FROM evaluation e WHERE e.task = t.id AND {counted}) AS evaluations, \
+                (SELECT min(e.created_at) FROM evaluation e WHERE e.task = t.id AND {counted}) \
                     AS oldest_evaluation_at, \
                 coalesce(stored.bytes, 0)::bigint AS bytes, \
                 coalesce(stored.packages, 0)::bigint AS packages \
@@ -28,7 +28,8 @@ fn task_stored_bytes_sql() -> String {
          LEFT JOIN (SELECT task, sum(file_size) AS bytes, count(*) AS packages \
                     FROM ({STORED_PATHS_OF_TASKS}) paths GROUP BY task) stored \
                 ON stored.task = t.id \
-         ORDER BY bytes DESC, t.name"
+         ORDER BY bytes DESC, t.name",
+        counted = crate::exclude_sbom_evaluations!("e"),
     )
 }
 

@@ -11,14 +11,18 @@ use chrono::NaiveDateTime;
 use gradient_db::DbContext;
 use gradient_db::graph::runtime_can_start::{StoreContentToRetire, retire_outputs};
 use gradient_db::graph::walks::{ClosureDirection, live_store_path_closure_cte_body};
+use gradient_db::maintenance::gc::{evaluations_used_by_releases, release_needed_hash_condition};
 use gradient_entity::build::BuildStatus;
+use gradient_entity::evaluation::{EvaluationKind, EvaluationStatus};
 use gradient_types::ids::{BuildAttemptId, CachedPathId, CommitId, DerivationId, EvaluationId};
 use gradient_types::*;
-use sea_orm::{ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, TransactionTrait, Value};
+use sea_orm::{
+    ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, QuerySelect, TransactionTrait, Value,
+};
 use tracing::{info, warn};
 use uuid::Uuid;
 
-use crate::messages::{GcReport, GcRequest};
+use crate::messages::{DeletionIds, GcReport, GcRequest};
 
 const MAX_DEPENDENT_DERIVATION_UPWARD_WALK_STEPS: usize = 5_000;
 
@@ -59,7 +63,7 @@ fn candidate_store_path_hashes_still_safe_to_delete_query() -> String {
              WHERE NOT EXISTS (SELECT 1 FROM derivation d WHERE d.hash = u.h) \
                AND NOT EXISTS (SELECT 1 FROM derivation_input_source s WHERE s.hash = u.h)) \
          SELECT candidate.hash FROM not_a_derivation_file_or_input_source candidate \
-         WHERE NOT EXISTS ( \
+         WHERE NOT {needed_by_release} AND NOT EXISTS ( \
              WITH RECURSIVE {above} \
              SELECT 1 FROM ( \
                  SELECT a.derivation, row_number() OVER () AS n FROM above a LIMIT {limit_plus_one}) a \
@@ -70,6 +74,7 @@ fn candidate_store_path_hashes_still_safe_to_delete_query() -> String {
                      WHERE d.id = a.derivation AND d.created_at >= $2 \
                  UNION ALL SELECT 1 FROM derivation_output o \
                      WHERE o.derivation = a.derivation AND o.created_at >= $2))",
+        needed_by_release = release_needed_hash_condition("candidate.hash"),
         above = live_store_path_closure_cte_body(
             "above",
             "SELECT o.derivation FROM derivation_output o WHERE o.hash = candidate.hash",
@@ -93,6 +98,23 @@ gradient_db::sql! {
 gradient_db::sql_fn! {
     CANDIDATE_STORE_PATH_HASHES_STILL_SAFE_TO_DELETE_QUERY = candidate_store_path_hashes_still_safe_to_delete_query,
         params = [CachedPathHashes(64), Now],
+        tier = Sweep;
+
+    GC_LOCK_CHOSEN_EVALUATIONS_FOR_UPDATE = || format!(
+        "SELECT e.id FROM evaluation e WHERE e.id = ANY($1::uuid[]) \
+         ORDER BY e.kind = {}, e.id FOR UPDATE",
+        i32::from(EvaluationKind::Sbom),
+    ),
+        params = [EvaluationIds(64)],
+        tier = Sweep;
+
+    GC_CHOSEN_EVALUATIONS_NOT_RELEASED = || format!(
+        "SELECT e.id FROM evaluation e \
+         WHERE e.id = ANY($1::uuid[]) AND e.status IN ({terminal}) AND NOT {used}",
+        terminal = gradient_db::sql::status::eval_in(&EvaluationStatus::TERMINAL),
+        used = evaluations_used_by_releases(),
+    ),
+        params = [EvaluationIds(64)],
         tier = Sweep;
 
     GC_DELETE_STALE_CLAIMS = delete_unused_claims_sql,
@@ -204,6 +226,11 @@ impl GcRequest {
                     GcRequest::Evaluations { ids }
                 })
             }
+            GcRequest::CleanupDeletedEvaluations(deleted) => deleted
+                .split_by_derivation_limit()
+                .into_iter()
+                .map(GcRequest::CleanupDeletedEvaluations)
+                .collect(),
             GcRequest::OrphanObjects {
                 object_storage_keys,
             } => parts(
@@ -214,6 +241,24 @@ impl GcRequest {
                 },
             ),
         }
+    }
+}
+
+impl DeletionIds {
+    fn split_by_derivation_limit(mut self) -> Vec<DeletionIds> {
+        let rest = self
+            .derivations
+            .len()
+            .min(MAX_GC_ORPHAN_DERIVATIONS_PER_PART);
+        let rest = self.derivations.split_off(rest);
+        let rest = rest.chunks(MAX_GC_ORPHAN_DERIVATIONS_PER_PART);
+        let rest: Vec<DeletionIds> = rest
+            .map(|derivations| DeletionIds {
+                derivations: derivations.to_vec(),
+                ..Default::default()
+            })
+            .collect();
+        std::iter::once(self).chain(rest).collect()
     }
 }
 
@@ -260,6 +305,9 @@ pub(crate) async fn apply(ctx: &DbContext, req: GcRequest) -> Result<GcReport> {
             .await
         }
         GcRequest::Evaluations { ids } => delete_evaluations(ctx, &ids).await,
+        GcRequest::CleanupDeletedEvaluations(deleted) => {
+            settle_derivations_after_evaluation_delete(ctx, deleted).await
+        }
         GcRequest::OrphanObjects {
             object_storage_keys,
         } => {
@@ -502,70 +550,90 @@ async fn delete_evaluations(ctx: &DbContext, chosen: &[EvaluationId]) -> Result<
     if chosen.is_empty() {
         return Ok(GcReport::default());
     }
-    let (evaluations, commit_ids): (Vec<EvaluationId>, Vec<CommitId>) = still_finished(db, chosen)
+    let evaluations = lock_evaluations_for_delete(db, chosen)
         .await
-        .context("GC: recheck the status of the evaluations to delete")?
-        .into_iter()
-        .unzip();
-    let evaluations = &evaluations;
+        .context("GC: recheck the status of the evaluations to delete")?;
     if evaluations.is_empty() {
         return Ok(GcReport::default());
     }
-
-    let raw: Vec<Uuid> = evaluations.iter().map(|e| e.into_inner()).collect();
-    let lost: Vec<DerivationId> = db
-        .query_all_raw(GC_SHARED_BUILDS_LOSING_AN_EVALUATION.bind([raw.into()]))
-        .await
-        .context("GC: collect the derivations of the evaluations to delete")?
-        .iter()
-        .filter_map(|r| r.try_get::<Uuid>("", "derivation").ok())
-        .map(DerivationId::new)
-        .collect();
-    let deleted_exec_jobs = gradient_db::exec_jobs::outputs::jobs_of_evaluations(db, evaluations)
-        .await
-        .context("GC: collect the exec jobs of the evaluations to delete")?;
+    let deleted = load_evaluation_reference_ids(db, &evaluations).await?;
 
     EEvaluation::delete_many()
-        .filter(CEvaluation::Id.is_in(evaluations.to_vec()))
+        .filter(CEvaluation::Id.is_in(evaluations.clone()))
         .exec(db)
         .await
         .context("GC: delete the evaluations")?;
 
-    let (adopted, changes) = gradient_db::maintenance::gc::settle_after_delete(ctx, &lost)
+    let report = settle_derivations_after_evaluation_delete(ctx, deleted).await?;
+    info!(deleted = evaluations.len(), "Per-task evaluation GC done");
+    Ok(GcReport {
+        deleted_evaluations: evaluations,
+        ..report
+    })
+}
+
+pub async fn load_evaluation_reference_ids<C: ConnectionTrait>(
+    db: &C,
+    evaluations: &[EvaluationId],
+) -> Result<DeletionIds> {
+    let mut derivations = HashSet::new();
+    let mut commits = HashSet::new();
+    for chunk in evaluations.chunks(MAX_GC_EVALUATIONS_PER_TRANSACTION) {
+        let ids: Vec<Uuid> = chunk.iter().map(|id| id.into_inner()).collect();
+        let rows = db
+            .query_all_raw(GC_SHARED_BUILDS_LOSING_AN_EVALUATION.bind([ids.into()]))
+            .await
+            .context("GC: collect the derivations of the evaluations to delete")?;
+        for row in rows {
+            derivations.insert(DerivationId::new(row.try_get("", "derivation")?));
+        }
+        let rows: Vec<CommitId> = EEvaluation::find()
+            .select_only()
+            .column(CEvaluation::Commit)
+            .filter(CEvaluation::Id.is_in(chunk.iter().copied()))
+            .into_tuple()
+            .all(db)
+            .await
+            .context("GC: collect the commits of the evaluations to delete")?;
+        commits.extend(rows);
+    }
+    Ok(DeletionIds {
+        derivations: derivations.into_iter().collect(),
+        exec_jobs: gradient_db::exec_jobs::outputs::jobs_of_evaluations(db, evaluations)
+            .await
+            .context("GC: collect the exec jobs of the evaluations to delete")?,
+        commits: commits.into_iter().collect(),
+    })
+}
+
+async fn settle_derivations_after_evaluation_delete(
+    ctx: &DbContext,
+    deleted: DeletionIds,
+) -> Result<GcReport> {
+    let (_, changes) = gradient_db::maintenance::gc::settle_after_delete(ctx, &deleted.derivations)
         .await
         .context("GC: settle the queue after deleting evaluations")?;
     gradient_db::status::emit_transition_effects(ctx, &changes).await?;
-
-    info!(
-        deleted = evaluations.len(),
-        adopted, "Per-task evaluation GC done"
-    );
-
     Ok(GcReport {
-        deleted_evaluations: evaluations.to_vec(),
-        deleted_exec_jobs,
-        deleted_evaluation_commit_ids: commit_ids,
+        deleted_exec_jobs: deleted.exec_jobs,
+        deleted_evaluation_commit_ids: deleted.commits,
         ..Default::default()
     })
 }
 
-async fn still_finished<C: ConnectionTrait>(
+// Acquire the lock first. Run the check as a second statement. A release can commit during the lock wait. Only the new statement can see the release.
+async fn lock_evaluations_for_delete<C: ConnectionTrait>(
     db: &C,
     chosen: &[EvaluationId],
-) -> Result<Vec<(EvaluationId, CommitId)>, sea_orm::DbErr> {
-    use gradient_entity::evaluation::EvaluationStatus;
-    use sea_orm::QuerySelect;
-
-    let terminal: Vec<i32> = EvaluationStatus::TERMINAL.map(i32::from).to_vec();
-    EEvaluation::find()
-        .select_only()
-        .column(CEvaluation::Id)
-        .column(CEvaluation::Commit)
-        .filter(CEvaluation::Id.is_in(chosen.to_vec()))
-        .filter(CEvaluation::Status.is_in(terminal))
-        .into_tuple()
-        .all(db)
-        .await
+) -> Result<Vec<EvaluationId>, sea_orm::DbErr> {
+    let chosen: Vec<Uuid> = chosen.iter().map(|id| id.into_inner()).collect();
+    db.execute_raw(GC_LOCK_CHOSEN_EVALUATIONS_FOR_UPDATE.bind([chosen.clone().into()]))
+        .await?;
+    db.query_all_raw(GC_CHOSEN_EVALUATIONS_NOT_RELEASED.bind([chosen.into()]))
+        .await?
+        .iter()
+        .map(|row| Ok(EvaluationId::new(row.try_get("", "id")?)))
+        .collect()
 }
 
 async fn pairs<C: ConnectionTrait>(

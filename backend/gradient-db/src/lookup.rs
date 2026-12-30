@@ -16,7 +16,7 @@ use sea_orm_migration::prelude::*;
 use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
 
-type Key<E> = <<E as EntityTrait>::PrimaryKey as PrimaryKeyTrait>::ValueType;
+pub type Key<E> = <<E as EntityTrait>::PrimaryKey as PrimaryKeyTrait>::ValueType;
 
 pub async fn by_id<E, C>(db: &C, id: Key<E>) -> Result<Option<E::Model>, DbErr>
 where

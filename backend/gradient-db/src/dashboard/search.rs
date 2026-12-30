@@ -26,7 +26,7 @@ crate::sql! {
         t.name AS task, t.display_name AS task_display_name, e.id AS evaluation, \
         encode(c.hash, 'hex') AS hash, e.created_at FROM commit c JOIN evaluation e ON e.commit = c.id \
         JOIN task t ON t.id = e.task JOIN project p ON p.id = t.project \
-        WHERE c.hash BETWEEN decode($2, 'hex') AND decode($3, 'hex') AND ", project_readable!("$4"), " \
+        WHERE c.hash BETWEEN decode($2, 'hex') AND decode($3, 'hex') AND ", crate::exclude_sbom_evaluations!("e"), " AND ", project_readable!("$4"), " \
         ORDER BY c.hash, t.id, e.created_at DESC) latest ORDER BY created_at DESC LIMIT 5"),
         params = [UserId, CommitPrefixLow, CommitPrefixHigh, Bool(true)],
         tier = Bulk;

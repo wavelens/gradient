@@ -13,6 +13,7 @@ use uuid::Uuid;
 const FIRST_MIGRATION: &str = "m20270329_000000_accounts_add_team_roles_to_access_views";
 const EVERY_EARLIER_PERMISSION: i64 = 3_964_927;
 const USE_SECRETS: i64 = 1 << 22;
+const EDIT_PRODUCTS: i64 = 1 << 23;
 
 async fn rollback_before_migration(db: &TestDatabase, name: &str) {
     let migrations = Migrator::migrations();
@@ -70,8 +71,8 @@ async fn only_roles_with_every_earlier_permission_may_use_secrets_after_the_upgr
         )
         .await,
         vec![
-            format!("full {}", EVERY_EARLIER_PERMISSION | USE_SECRETS),
-            format!("partial {}", EVERY_EARLIER_PERMISSION - 1),
+            format!("full {}", EVERY_EARLIER_PERMISSION | USE_SECRETS | EDIT_PRODUCTS),
+            format!("partial {}", (EVERY_EARLIER_PERMISSION - 1) | EDIT_PRODUCTS),
         ],
     );
     db.finish().await;

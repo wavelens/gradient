@@ -613,6 +613,7 @@ pub struct DbMemory {
     pub parents_still_blocked: TransactionBlockedParents,
     pub changed_graph_evaluations: StagedEvaluations,
     pub commit_order_lock: Arc<tokio::sync::Mutex<()>>,
+    pub release_state_publisher: crate::product_releases::ReleaseStateRateLimitedPublisher,
 }
 
 impl DbMemory {

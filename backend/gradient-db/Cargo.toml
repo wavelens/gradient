@@ -14,6 +14,10 @@ name = "gradient_db"
 path = "src/lib.rs"
 doctest = false
 
+[features]
+default     = ["sbom-reader"]
+sbom-reader = ["dep:gradient-sbom-wasm"]
+
 [lints]
 workspace = true
 
@@ -21,15 +25,20 @@ workspace = true
 gradient-api-types = { workspace = true }
 gradient-entity    = { workspace = true }
 gradient-migration = { workspace = true }
+gradient-sbom      = { workspace = true }
+gradient-sbom-wasm = { workspace = true, optional = true }
 gradient-types     = { workspace = true }
 gradient-util      = { workspace = true }
+gradient-wildcard  = { workspace = true }
 gradient-wire      = { workspace = true }
 gradient-storage   = { workspace = true }
 
 anyhow            = { workspace = true }
 async-trait       = { workspace = true }
+base64            = { workspace = true }
 chrono            = { workspace = true }
 futures           = { workspace = true }
+harmonia-utils-hash            = { workspace = true }
 hex               = { workspace = true }
 inventory         = { workspace = true }
 rand              = { workspace = true }
@@ -45,18 +54,24 @@ tokio             = { workspace = true, features = ["sync", "rt", "macros", "tim
 tracing           = { workspace = true }
 utoipa            = { workspace = true }
 uuid              = { workspace = true }
+zstd              = { workspace = true }
+
+[build-dependencies]
+hex  = { workspace = true }
+sha2 = { workspace = true }
 
 [dev-dependencies]
 gradient-fixtures = { workspace = true }
+gradient-sbom-wasm = { workspace = true, features = ["testing"] }
 clap     = { workspace = true }
 object_store = { workspace = true }
 proptest = { workspace = true }
 tokio    = { workspace = true, features = ["test-util"] }
 tempfile = { workspace = true }
+wat      = { workspace = true }
 
 harmonia-file-nar = { workspace = true }
 tar               = { workspace = true }
-zstd              = { workspace = true }
 
 [package.metadata.cargo-shear]
 # Kept only to activate Cargo features: `sqlx` and `sqlx-core` enable TLS for database connections and load the root certificates of the system, respectively.

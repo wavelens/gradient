@@ -435,9 +435,17 @@ pub enum GcRequest {
     Evaluations {
         ids: Vec<EvaluationId>,
     },
+    CleanupDeletedEvaluations(DeletionIds),
     OrphanObjects {
         object_storage_keys: Vec<String>,
     },
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DeletionIds {
+    pub derivations: Vec<DerivationId>,
+    pub exec_jobs: Vec<ExecJobId>,
+    pub commits: Vec<CommitId>,
 }
 
 /// The sweep is reclaiming objects and log files of exactly these rows.

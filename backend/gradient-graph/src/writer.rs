@@ -733,7 +733,7 @@ pub(crate) async fn apply_transition(
     let limits = graph_writer_transaction_limits_for_transition_message(&t);
     let t = &t;
     let result = transact(ctx, limits, move |scoped| async move {
-        transition::apply(&scoped, t.clone()).await
+        Box::pin(transition::apply(&scoped, t.clone())).await
     })
     .await;
     record_graph_health(health, &result);

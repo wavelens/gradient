@@ -662,6 +662,37 @@ async fn c09_without_an_adopter_a_queued_build_is_skipped_and_a_building_build_f
 }
 
 #[tokio::test]
+async fn cleanup_after_a_deleted_evaluation_skips_its_queued_builds_and_reports_its_files() {
+    let evaluation = EvaluationId::now_v7();
+    let case = Case::start(
+        diamond(evaluation)
+            .derivation(C)
+            .build_status(BuildStatus::Building)
+            .attempt(AttemptOutcome::Running, None),
+    )
+    .await;
+    let commit = case.evaluation(evaluation).await.commit;
+    let deleted = crate::load_evaluation_reference_ids(&case.db.connection(), &[evaluation])
+        .await
+        .expect("the ids are loaded");
+    case.db.execute("DELETE FROM evaluation").await;
+
+    let report = case.gc(GcRequest::CleanupDeletedEvaluations(deleted)).await;
+
+    assert_eq!(report.deleted_evaluation_commit_ids, vec![commit]);
+    for (path, status) in [
+        (A, BuildStatus::Skipped),
+        (B, BuildStatus::Skipped),
+        (C, BuildStatus::Building),
+        (D, BuildStatus::Skipped),
+    ] {
+        assert_eq!(case.sb(path).await.status, status, "sb({path})");
+    }
+    case.zero_drift("cleanup").await;
+    case.finish().await;
+}
+
+#[tokio::test]
 async fn c11_evaluation_gc_skips_a_chosen_evaluation_that_runs_again() {
     let (failed, reopened) = (EvaluationId::now_v7(), EvaluationId::now_v7());
     let case = Case::start(

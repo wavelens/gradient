@@ -1971,6 +1971,27 @@ async fn manual_then_follower(case: &Case, evaluation: EvaluationId) -> Vec<exec
 }
 
 #[tokio::test]
+async fn a_manual_exec_job_reopens_a_finished_build_with_a_newer_sbom_evaluation() {
+    let (case, e1) = manual_and_follower_case().await;
+    gradient_db::evaluations::sbom::start_sbom_evaluation(&case.db.connection(), e1, &[])
+        .await
+        .expect("the sbom evaluation starts");
+    assert_eq!(
+        case.evaluation_status(e1).await,
+        EvaluationStatus::Completed,
+        "after 1: the build is finished"
+    );
+
+    run(&case, manual_then_follower(&case, e1).await[0].id).await;
+    assert_eq!(
+        case.evaluation_status(e1).await,
+        EvaluationStatus::Building,
+        "after 2: the run reopens the build"
+    );
+    case.finish().await;
+}
+
+#[tokio::test]
 async fn a_follower_of_a_manual_job_lets_the_evaluation_finish_and_starts_after_the_manual_job() {
     let (case, e1) = manual_and_follower_case().await;
     let rows = manual_then_follower(&case, e1).await;

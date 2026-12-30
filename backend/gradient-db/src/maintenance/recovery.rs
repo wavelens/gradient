@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use crate::advisory_locks::LIVE_SERVER_LOCK_CLASS;
 use crate::deliveries::pending::release_dead_instance_claims;
 use crate::instance_event_batches::delete_event_batches_for_instance;
+use crate::products::clear_dead_instance_references;
 use crate::proxy_added_workers::DISCONNECTED_WORKER_TIMEOUT;
 use crate::scheduling::cluster::{ClusterRecovery, close_ended_server_attempts};
 use crate::server_instance::liveness_advisory_lock_is_held;
@@ -31,6 +32,7 @@ pub struct EndedServerProcess {
     pub clusters: ClusterRecovery,
     pub pending_deliveries_made_due: u64,
     pub evaluation_holds_released: u64,
+    pub deletes_ended: u64,
 }
 
 crate::sql_fn! {
@@ -154,6 +156,7 @@ where
     delete_event_batches_for_instance(&txn, server_instance).await?;
     ended.evaluation_holds_released =
         crate::evaluation_hold_queries::delete_for_instance(&txn, server_instance).await?;
+    ended.deletes_ended = clear_dead_instance_references(&txn, server_instance).await?;
     txn.commit().await?;
 
     Ok(Some(ended))
@@ -179,6 +182,7 @@ pub async fn close_instance_connections_and_attempts<C: ConnectionTrait>(
         clusters,
         pending_deliveries_made_due: 0,
         evaluation_holds_released: 0,
+        deletes_ended: 0,
     })
 }
 
@@ -206,6 +210,7 @@ where
         clusters,
         pending_deliveries_made_due: 0,
         evaluation_holds_released: 0,
+        deletes_ended: 0,
     };
     Ok((ended != EndedServerProcess::default()).then_some(ended))
 }
@@ -607,5 +612,69 @@ mod tests {
         );
         assert!(!dead_hold_left);
         assert!(shared_hold_left, "the hold of the live instance stays");
+    }
+
+    #[tokio::test]
+    async fn an_ended_instance_no_longer_blocks_a_task_and_project_it_was_deleting() {
+        use gradient_types::{EProject, ETask, EvaluationId};
+
+        let db = shape()
+            .evaluation(EvaluationId::now_v7())
+            .evaluation(EvaluationId::now_v7())
+            .into_database()
+            .await;
+        let conn = db.connection();
+        let dead = crate::rows::insert::<EServerInstance, _>(
+            &conn,
+            MServerInstance {
+                id: ServerInstanceId::now_v7(),
+                lock_number: 1_000_004,
+                started_at: gradient_types::now(),
+                ended_at: None,
+                host_name: "host".into(),
+                version: "test".into(),
+                storage_identity: "local:dead".into(),
+                secrets_fingerprint: "fingerprint".into(),
+                state_file_hash: None,
+                shared_database_settings: None,
+            },
+        )
+        .await
+        .expect("the dead instance is written")
+        .id;
+        let other = ServerInstanceId::now_v7();
+        let tasks = db.rows::<ETask>().await;
+        for (task, server) in [(&tasks[0], dead), (&tasks[1], other)] {
+            for (table, id) in [
+                ("task", task.id.to_string()),
+                ("project", task.project.to_string()),
+            ] {
+                db.execute(&format!(
+                    "UPDATE {table} SET deleting_server_instance = '{server}', deleting_run_id = '{server}' WHERE id = '{id}'"
+                ))
+                .await;
+            }
+        }
+
+        let ended = end_dead_instances(&conn, GRACE, &FreeLockSince::new(Duration::ZERO))
+            .await
+            .expect("the pass runs");
+        let task_marks = db.rows::<ETask>().await;
+        let project_marks = db.rows::<EProject>().await;
+        db.finish().await;
+
+        assert_eq!(ended.len(), 1);
+        assert_eq!(ended[0].deletes_ended, 2);
+        let left = task_marks
+            .iter()
+            .map(|task| (task.deleting_server_instance, task.deleting_run_id))
+            .chain(
+                project_marks
+                    .iter()
+                    .map(|project| (project.deleting_server_instance, project.deleting_run_id)),
+            )
+            .filter(|mark| *mark != (None, None));
+        let other = (Some(other), Some(other.into_inner()));
+        assert_eq!(left.collect::<Vec<_>>(), [other, other]);
     }
 }

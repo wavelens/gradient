@@ -43,9 +43,9 @@ pub use evaluation_status::{
     EvaluationAbortReasonWithUserIdAndReplacementId, EvaluationAborter,
     abort_waiting_evaluation_if_unchanged, change_evaluation_status, evaluation_change,
     load_running_evaluations_with_job_can_finish, mark_evaluation_aborted,
-    reopen_evaluation_for_exec_job, report_evaluation_status,
+    publish_evaluation_status, reopen_evaluation_for_exec_job, report_evaluation_status,
     set_evaluation_waiting_without_open_dispatch, stamp_superseded_by_on_aborted_evaluations,
-    update_evaluation_status, update_evaluation_status_with_error,
+    store_status_event, update_evaluation_status, update_evaluation_status_with_error,
 };
 pub use logging::{
     PhaseSubjectKind, enqueue_log_finalize, finalize_build_log, insert_evaluation_messages,

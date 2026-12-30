@@ -13,6 +13,7 @@ use sea_orm::{ConnectionTrait, DbErr, Value};
 
 pub const GIVE_UP_AFTER_SECONDS: i64 = 24 * 60 * 60;
 pub const CLAIM_LEASE_SECS: i64 = 600;
+const MAX_RETRY_WAIT_SECONDS: u64 = 900;
 /// The most deliveries of one project, cache or team that call outside services at the same time.
 pub const MAX_CONCURRENT_OUTSIDE_CALLS: i64 = 4;
 
@@ -44,21 +45,21 @@ crate::sql! {
              SELECT id FROM pending_delivery \
              WHERE delivered_at IS NULL AND failed_at IS NULL \
                AND next_attempt_at <= (now() AT TIME ZONE 'UTC') \
-               AND kind IN (2, 4, 6, 7, 8, 10) \
+               AND kind IN (2, 4, 6, 7, 8, 10, 14, 15, 16) \
              ORDER BY next_attempt_at, id LIMIT $1 FOR UPDATE SKIP LOCKED) \
          RETURNING o.id, o.kind, o.key, o.payload, o.attempts, o.revision",
         params = [Int(8), Int(CLAIM_LEASE_SECS), NewUuid];
 
     CLAIM_DUE_EXTERNAL_DELIVERIES = "WITH running AS MATERIALIZED ( \
              SELECT event_owner_id, count(*) AS deliveries FROM pending_delivery \
-             WHERE delivered_at IS NULL AND failed_at IS NULL AND kind IN (3, 5, 9, 11, 12, 13) \
+             WHERE delivered_at IS NULL AND failed_at IS NULL AND kind IN (3, 5, 9, 11, 12, 13, 17) \
                AND claimed_by IS NOT NULL AND next_attempt_at > (now() AT TIME ZONE 'UTC') \
              GROUP BY event_owner_id), \
          due AS MATERIALIZED ( \
              SELECT d.id, COALESCE(r.deliveries, 0) + row_number() OVER ( \
                  PARTITION BY COALESCE(d.event_owner_id, d.id) ORDER BY d.next_attempt_at, d.id) AS place \
              FROM pending_delivery d LEFT JOIN running r ON r.event_owner_id = d.event_owner_id \
-             WHERE d.delivered_at IS NULL AND d.failed_at IS NULL AND d.kind IN (3, 5, 9, 11, 12, 13) \
+             WHERE d.delivered_at IS NULL AND d.failed_at IS NULL AND d.kind IN (3, 5, 9, 11, 12, 13, 17) \
                AND d.next_attempt_at <= (now() AT TIME ZONE 'UTC')), \
          picked AS MATERIALIZED ( \
              SELECT p.id FROM pending_delivery p JOIN due ON due.id = p.id \
@@ -78,10 +79,13 @@ crate::sql! {
         params = [NewUuids(1), Int(8), Texts("pending-delivery-gate-probe", 1), Texts("{}", 1), NewUuids(1)];
 
     /// Attempt count, dead-letter check and next attempt happen in one statement. Any separate write after the read of `attempts` can drop concurrent retries on the same row.
-    RECORD_CLAIMED_PENDING_DELIVERY_OUTCOMES = "UPDATE pending_delivery p SET \
+    RECORD_CLAIMED_PENDING_DELIVERY_OUTCOMES = "WITH locked AS MATERIALIZED ( \
+             SELECT id FROM pending_delivery WHERE id = ANY($1::uuid[]) \
+             ORDER BY kind DESC, key COLLATE \"C\" FOR NO KEY UPDATE) \
+         UPDATE pending_delivery p SET \
              claimed_by = NULL, \
              attempts = CASE WHEN r.outcome = 'delivered' THEN p.attempts ELSE p.attempts + 1 END, \
-             last_error = CASE WHEN r.outcome = 'delivered' THEN p.last_error ELSE r.error END, \
+             last_error = CASE WHEN r.outcome = 'delivered' THEN p.last_error WHEN r.outcome = 'waiting' THEN NULL ELSE r.error END, \
              first_failed_at = CASE WHEN r.outcome = 'delivered' THEN p.first_failed_at \
                  ELSE COALESCE(p.first_failed_at, (now() AT TIME ZONE 'UTC')) END, \
              delivered_at = CASE WHEN r.outcome = 'delivered' AND p.revision = r.revision THEN (now() AT TIME ZONE 'UTC') END, \
@@ -91,11 +95,16 @@ crate::sql! {
                  THEN (now() AT TIME ZONE 'UTC') END, \
              next_attempt_at = CASE \
                  WHEN p.revision <> r.revision OR r.outcome = 'failed' THEN (now() AT TIME ZONE 'UTC') \
-                 WHEN r.outcome = 'retry' THEN (now() AT TIME ZONE 'UTC') + make_interval(secs => r.retry_after_secs) \
+                 WHEN r.outcome IN ('retry', 'waiting') THEN (now() AT TIME ZONE 'UTC') + make_interval(secs => r.retry_after_secs) \
                  ELSE p.next_attempt_at END \
          FROM unnest($1::uuid[], $2::int[], $3::text[], $4::text[], $5::int[]) AS r(id, revision, outcome, error, retry_after_secs) \
+         JOIN locked ON locked.id = r.id \
          WHERE p.id = r.id AND p.delivered_at IS NULL AND p.failed_at IS NULL",
         params = [NewUuids(64), Ints(0, 64), Texts("retry", 64), Texts("probe", 64), Ints(30, 64), Int(GIVE_UP_AFTER_SECONDS)];
+
+    PENDING_DELIVERY_IS_LAST_TRY = "SELECT EXISTS (SELECT 1 FROM pending_delivery WHERE id = $1 \
+             AND first_failed_at <= (now() AT TIME ZONE 'UTC') - make_interval(secs => $2::int)) AS is_last_try",
+        params = [NewUuid, Int(GIVE_UP_AFTER_SECONDS - MAX_RETRY_WAIT_SECONDS as i64)];
 
     MARK_PENDING_DELIVERIES_DELIVERED = "UPDATE pending_delivery \
          SET delivered_at = (now() AT TIME ZONE 'UTC'), claimed_by = NULL \
@@ -131,7 +140,11 @@ crate::sql! {
 
 pub fn backoff(attempts: i32) -> Duration {
     let shift = u32::try_from(attempts.clamp(0, 20)).unwrap_or(0);
-    Duration::from_secs(30u64.saturating_mul(1u64 << shift).min(900))
+    Duration::from_secs(
+        30u64
+            .saturating_mul(1u64 << shift)
+            .min(MAX_RETRY_WAIT_SECONDS),
+    )
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -167,6 +180,7 @@ pub enum Outcome {
     Retry(String),
     RetryAfterDelay(String, Duration),
     PermanentFailure(String),
+    WaitingForLockReader,
 }
 
 pub async fn enqueue<C: ConnectionTrait>(
@@ -267,6 +281,20 @@ pub async fn enqueue_or_increment_revision_many<C: ConnectionTrait>(
     Ok(())
 }
 
+pub async fn should_stop_retrying<C: ConnectionTrait>(
+    db: &C,
+    delivery: PendingDeliveryId,
+) -> Result<bool, DbErr> {
+    let before_give_up = GIVE_UP_AFTER_SECONDS - MAX_RETRY_WAIT_SECONDS as i64;
+    let row = db
+        .query_one_raw(PENDING_DELIVERY_IS_LAST_TRY.bind([
+            Value::Uuid(Some(delivery.into_inner())),
+            Value::BigInt(Some(before_give_up)),
+        ]))
+        .await?;
+    row.map_or(Ok(false), |row| row.try_get("", "is_last_try"))
+}
+
 fn build_pending_delivery_insert_bind_values(
     kind: PendingDeliveryKind,
     rows: Vec<NewPendingDelivery>,
@@ -355,6 +383,7 @@ pub async fn mark<C: ConnectionTrait>(
                 ("retry", error.as_str(), backoff(row.attempts).max(*delay))
             }
             Outcome::PermanentFailure(error) => ("failed", error.as_str(), Duration::ZERO),
+            Outcome::WaitingForLockReader => ("waiting", "", backoff(row.attempts)),
         };
         ids.push(row.id.into_inner());
         revisions.push(row.revision);
@@ -449,12 +478,12 @@ pub async fn pending_counts<C: ConnectionTrait>(db: &C) -> Result<(i64, i64), Db
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use gradient_entity::pending_delivery;
     use gradient_fixtures::database::TestDatabase;
     use gradient_fixtures::mock::{empty_db, mock_db};
-    use sea_orm::{DatabaseConnection, MockExecResult};
+    use sea_orm::{DatabaseConnection, MockExecResult, TransactionTrait};
 
     #[test]
     fn backoff_doubles_from_thirty_seconds_and_caps_at_fifteen_minutes() {
@@ -810,6 +839,47 @@ mod tests {
         db.finish().await;
     }
 
+    #[tokio::test]
+    async fn outcomes_lock_deliveries_in_the_order_of_a_change_that_queues_both() {
+        let db = TestDatabase::create().await;
+        let conn = db.connection();
+        let kinds = [
+            PendingDeliveryKind::CreateReleases,
+            PendingDeliveryKind::FinishReleaseSbom,
+        ];
+        for kind in kinds {
+            enqueue(&conn, kind, "build".into(), serde_json::json!({}))
+                .await
+                .expect("the delivery enters the queue");
+        }
+        let instance = ServerInstanceId::now_v7();
+        let mut claimed = claim_due(&conn, DeliveryLocation::Internal, 8, instance)
+            .await
+            .expect("both deliveries are claimed");
+        claimed.sort_by_key(|row| i16::from(row.kind));
+        let settled: Vec<_> = claimed
+            .into_iter()
+            .map(|row| (row, Outcome::Delivered))
+            .collect();
+
+        let tx = conn.begin().await.expect("a transaction");
+        enqueue_or_increment_revision(&tx, kinds[1], "build".into(), serde_json::json!({}))
+            .await
+            .expect("the first delivery is locked");
+        let queue_both = async {
+            db.wait_for_row_lock_waiter().await;
+            enqueue_or_increment_revision(&tx, kinds[0], "build".into(), serde_json::json!({}))
+                .await
+                .expect("the second delivery is locked");
+            tx.commit().await.expect("the change is stored");
+        };
+        let (marked, ()) = tokio::join!(mark(&conn, &settled), queue_both);
+        marked.expect("the outcomes are stored");
+        let delivered = db.rows::<pending_delivery::Entity>().await;
+        assert!(delivered.iter().all(|row| row.delivered_at.is_none()));
+        db.finish().await;
+    }
+
     const TEST_BUILD_PENDING_DELIVERY_KEY: &str = "task:build:7";
 
     async fn enqueue_commit_status_post_with_event_name(db: &DatabaseConnection, event: &str) {
@@ -821,6 +891,24 @@ mod tests {
         )
         .await
         .expect("the delivery enters the queue");
+    }
+
+    pub(in crate::deliveries) async fn claim_and_mark_due_row(
+        db: &DatabaseConnection,
+        outcome: Outcome,
+    ) {
+        let claimed = claim_due(
+            db,
+            DeliveryLocation::Internal,
+            8,
+            ServerInstanceId::now_v7(),
+        )
+        .await
+        .expect("claim_due leases a due delivery");
+        let [row] = <[PendingDelivery; 1]>::try_from(claimed).expect("one delivery is due");
+        mark(db, &[(row, outcome)])
+            .await
+            .expect("mark() records the outcome");
     }
 
     async fn claim_due_rows_or_panic(db: &DatabaseConnection) -> Vec<PendingDelivery> {

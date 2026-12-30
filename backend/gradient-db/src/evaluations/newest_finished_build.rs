@@ -13,7 +13,7 @@ use sea_orm::{ConnectionTrait, DbErr, FromQueryResult};
 const NEWEST_RUNS: u32 = 200;
 
 /// Commits sort by their latest run as branch head. A retry of an older commit can never overtake a newer commit.
-fn branch_runs_sql() -> String {
+fn runs_by_commit_of_branch_head_sql() -> String {
     let normal = i32::from(EvaluationKind::Normal);
     let kinds = [
         EvaluationKind::Normal,
@@ -23,12 +23,19 @@ fn branch_runs_sql() -> String {
     .map(|kind| i32::from(kind).to_string())
     .join(", ");
     format!(
-        "WITH run AS (SELECT e.id, e.status, e.wildcard, e.commit, e.created_at, \
+        "WITH run AS (SELECT e.id, e.status, e.wildcard, e.commit, e.created_at, e.only_evaluate, \
                 e.kind = {normal} AND e.commit_was_branch_head AS is_head \
             FROM evaluation e JOIN task t ON t.id = e.task \
             WHERE e.task = $1 AND e.branch = $2 AND e.repository = t.repository AND e.kind IN ({kinds}) \
             ORDER BY e.created_at DESC, e.id DESC LIMIT {NEWEST_RUNS}), \
-        head AS (SELECT commit, max(created_at) AS headed_at FROM run WHERE is_head GROUP BY commit) \
+        head AS (SELECT commit, max(created_at) AS headed_at FROM run WHERE is_head GROUP BY commit)"
+    )
+}
+
+fn branch_runs_sql() -> String {
+    let runs = runs_by_commit_of_branch_head_sql();
+    format!(
+        "{runs} \
         SELECT run.id AS evaluation, run.status AS evaluation_status, run.wildcard, c.hash AS commit, \
             COALESCE(bj.status_at_evaluation_end, db.status) AS build_status, \
             o.hash AS output_hash, o.package AS output_package \
@@ -45,6 +52,37 @@ crate::sql_fn! {
     BRANCH_RUNS = branch_runs_sql,
         params = [TaskId, Text("refs/heads/main"), Text("packages.x86_64-linux.default")],
         tier = Bulk;
+
+    BRANCH_BUILDS_FOR_RELEASE = || format!(
+        "{runs} \
+        SELECT run.id, run.wildcard, run.created_at \
+        FROM head JOIN run ON run.commit = head.commit JOIN \"commit\" c ON c.id = run.commit \
+        WHERE run.status IN ({finished}) AND NOT run.only_evaluate AND c.hash <> '' \
+        ORDER BY head.headed_at DESC, run.created_at DESC, run.id DESC",
+        runs = runs_by_commit_of_branch_head_sql(),
+        finished = crate::sql::status::eval_in(&[EvaluationStatus::Completed, EvaluationStatus::Failed]),
+    ),
+        params = [TaskId, Text("refs/heads/main")];
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, FromQueryResult)]
+pub struct BranchBuildForRelease {
+    pub id: EvaluationId,
+    pub wildcard: String,
+    pub created_at: chrono::NaiveDateTime,
+}
+
+pub async fn load_branch_builds_for_release<C: ConnectionTrait>(
+    db: &C,
+    task: TaskId,
+    branch: &str,
+) -> Result<Vec<BranchBuildForRelease>, DbErr> {
+    BranchBuildForRelease::find_by_statement(
+        BRANCH_BUILDS_FOR_RELEASE
+            .bind([task.into_inner().into(), branch_key::branch(branch).into()]),
+    )
+    .all(db)
+    .await
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, FromQueryResult)]
@@ -134,6 +172,7 @@ pub async fn load_branch_runs<C: ConnectionTrait>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gradient_fixtures::database::TestDatabase;
     use gradient_fixtures::shape::{Shape, shape};
 
     const SYSTEM: &str = "nixosConfigurations.web.config.system.build.toplevel";
@@ -181,7 +220,7 @@ mod tests {
         }
     }
 
-    async fn answer(runs: &[Run]) -> (Option<usize>, Option<usize>, bool) {
+    async fn insert(runs: &[Run]) -> (TestDatabase, Vec<EvaluationId>) {
         let ids: Vec<EvaluationId> = runs.iter().map(|_| EvaluationId::now_v7()).collect();
         let mut declared = shape();
         for (at, run) in runs.iter().enumerate() {
@@ -197,6 +236,11 @@ mod tests {
              WHERE s.hash = c.hash) FROM \"commit\" c WHERE c.id = e.commit",
         )
         .await;
+        (db, ids)
+    }
+
+    async fn answer(runs: &[Run]) -> (Option<usize>, Option<usize>, bool) {
+        let (db, ids) = insert(runs).await;
         let found = load_branch_runs(&db.connection(), db.task_of(ids[0]).await, "main", SYSTEM)
             .await
             .expect("the query runs");
@@ -210,6 +254,37 @@ mod tests {
             index(&found.deployable),
             found.newer_run_in_progress,
         )
+    }
+
+    #[tokio::test]
+    async fn builds_for_a_release_are_finished_and_the_newest_commit_comes_first() {
+        let commit = |commit, evaluation| Run {
+            commit,
+            evaluation,
+            ..FINISHED
+        };
+        let (db, ids) = insert(&[
+            commit(1, EvaluationStatus::Completed),
+            commit(2, EvaluationStatus::Failed),
+            commit(3, EvaluationStatus::Aborted),
+            commit(4, EvaluationStatus::Building),
+            Run {
+                kind: EvaluationKind::Retry,
+                ..commit(1, EvaluationStatus::Completed)
+            },
+            Run {
+                branch: "pull/7",
+                ..commit(5, EvaluationStatus::Completed)
+            },
+        ])
+        .await;
+        let task = db.task_of(ids[0]).await;
+        let found = load_branch_builds_for_release(&db.connection(), task, "main")
+            .await
+            .expect("the query runs");
+        let found: Vec<EvaluationId> = found.into_iter().map(|build| build.id).collect();
+        assert_eq!(found, [ids[1], ids[4], ids[0]]);
+        db.finish().await;
     }
 
     #[tokio::test]

@@ -10,6 +10,7 @@ use sea_orm::{
     QuerySelect, RelationTrait,
 };
 
+use super::sbom::not_sbom;
 use gradient_types::*;
 
 const SAMPLED_EVALUATIONS: u64 = 10;
@@ -24,6 +25,7 @@ pub async fn expected_thunks<C: ConnectionTrait>(
             evaluation_metric::Relation::Evaluation.def(),
         )
         .filter(CEvaluation::Task.eq(task))
+        .filter(not_sbom())
         .filter(evaluation_metric::Column::TotalThunks.gt(0))
         .order_by_desc(CEvaluation::CreatedAt)
         .limit(SAMPLED_EVALUATIONS)

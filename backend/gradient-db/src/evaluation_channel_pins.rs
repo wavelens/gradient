@@ -6,11 +6,12 @@
 
 use gradient_types::*;
 use sea_orm::{
-    ColumnTrait, ConnectionTrait, DbErr, EntityTrait, FromQueryResult, QueryFilter, QueryOrder,
+    ColumnTrait, ConnectionTrait, DbErr, EntityTrait, FromQueryResult, IntoActiveModel,
+    QueryFilter, QueryOrder,
 };
 
 crate::sql! {
-    NEWEST_TRUSTED_CHANNEL_TARBALL_SQL = "SELECT channel.project, newest.name, newest.url, \
+    NEWEST_TRUSTED_CHANNEL_TARBALL_SQL = concat!("SELECT channel.project, newest.name, newest.url, \
             newest.locked_url, newest.nar_hash, newest.last_modified \
          FROM project_nix_channel channel \
          CROSS JOIN LATERAL ( \
@@ -19,8 +20,9 @@ crate::sql! {
             JOIN evaluation_channel_pin pin ON pin.evaluation = ev.id AND pin.name = channel.name \
             WHERE task.project = channel.project \
               AND ev.allows_project_credentials_and_privileged_actions \
+              AND ", crate::exclude_sbom_evaluations!("ev"), " \
             ORDER BY ev.created_at DESC, ev.id DESC LIMIT 1) newest \
-         WHERE channel.project = ANY($1::uuid[])",
+         WHERE channel.project = ANY($1::uuid[])"),
         params = [ProjectIds(8)];
 }
 
@@ -57,4 +59,30 @@ pub async fn list<C: ConnectionTrait>(
         .order_by_asc(CEvaluationChannelPin::Name)
         .all(db)
         .await
+}
+
+pub async fn copy_channel_pins<C: ConnectionTrait>(
+    db: &C,
+    from: EvaluationId,
+    to: EvaluationId,
+) -> Result<(), DbErr> {
+    let pins: Vec<AEvaluationChannelPin> = EEvaluationChannelPin::find()
+        .filter(CEvaluationChannelPin::Evaluation.eq(from))
+        .all(db)
+        .await?
+        .into_iter()
+        .map(|pin| {
+            MEvaluationChannelPin {
+                evaluation: to,
+                ..pin
+            }
+            .into_active_model()
+        })
+        .collect();
+    if pins.is_empty() {
+        return Ok(());
+    }
+
+    EEvaluationChannelPin::insert_many(pins).exec(db).await?;
+    Ok(())
 }

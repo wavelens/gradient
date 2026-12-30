@@ -4,6 +4,8 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+use std::collections::HashMap;
+
 use crate::git_host_connection_repository_grants::filter_task_ids_by_git_host_connection_repository_grants;
 use chrono::NaiveDateTime;
 use gradient_types::triggers::TriggerType;
@@ -46,6 +48,45 @@ pub async fn by_id_in_task<C: ConnectionTrait>(
         .filter(CTaskTrigger::Task.eq(task))
         .one(db)
         .await
+}
+
+/// Read the default branch from the latest evaluation that any of these triggers started. Triggers with their own branch from before can still return the old branch until they start another evaluation.
+pub async fn default_branches_from_triggers<C: ConnectionTrait>(
+    db: &C,
+    tasks: &[TaskId],
+    triggers: &[TaskTriggerId],
+) -> Result<HashMap<TaskId, String>, DbErr> {
+    if triggers.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let tasks: Vec<uuid::Uuid> = tasks.iter().map(|task| task.into_inner()).collect();
+    let triggers: Vec<uuid::Uuid> = triggers.iter().map(|id| id.into_inner()).collect();
+    let statement = NEWEST_BRANCH_BUILT_BY_TRIGGERS.bind([tasks.into(), triggers.into()]);
+    let rows = TaskWithBranch::find_by_statement(statement).all(db).await?;
+    let branches = rows.into_iter().filter_map(|row| {
+        let name = branch_key::branch_name(&row.branch)?.to_owned();
+        Some((row.task, name))
+    });
+    Ok(branches.collect())
+}
+
+#[derive(FromQueryResult)]
+struct TaskWithBranch {
+    task: TaskId,
+    branch: String,
+}
+
+crate::sql_fn! {
+    NEWEST_BRANCH_BUILT_BY_TRIGGERS = || format!(
+        "SELECT t.id AS task, newest.branch FROM task t \
+         CROSS JOIN LATERAL ( \
+             SELECT e.branch FROM evaluation e \
+             WHERE e.task = t.id AND e.trigger = ANY($2::uuid[]) AND starts_with(e.branch, '{}') \
+             ORDER BY e.created_at DESC, e.id DESC LIMIT 1) newest \
+         WHERE t.id = ANY($1::uuid[])",
+        branch_key::branch(""),
+    ),
+        params = [TaskIds(64), NewUuids(64)];
 }
 
 pub async fn default_of_task<C: ConnectionTrait>(

@@ -22,7 +22,7 @@ testing = ["dep:gradient-fixtures", "dep:tempfile", "dep:clap", "gradient-storag
 workspace = true
 
 [dependencies]
-gradient-db      = { workspace = true }
+gradient-db      = { workspace = true, features = ["sbom-reader"] }
 gradient-derivation = { workspace = true }
 gradient-entity  = { workspace = true }
 gradient-fixtures = { workspace = true, optional = true }
@@ -47,7 +47,7 @@ serde_json = { workspace = true }
 tempfile   = { workspace = true, optional = true }
 thiserror  = { workspace = true }
 tokio      = { workspace = true, features = ["io-util", "macros", "sync", "time"] }
-tokio-util = { workspace = true, features = ["rt"] }
+tokio-util = { workspace = true, features = ["io", "rt"] }
 tracing    = { workspace = true }
 uuid       = { workspace = true }
 zstd       = { workspace = true }
