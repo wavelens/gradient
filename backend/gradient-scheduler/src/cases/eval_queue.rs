@@ -882,6 +882,26 @@ async fn q13_a_server_drain_makes_evaluations_wait_and_its_end_returns_them() {
 }
 
 #[tokio::test]
+async fn evaluation_result_saved_while_server_drained() {
+    let e1 = EvaluationId::now_v7();
+    let case = SchedulerCase::start(shape().evalq(e1)).await;
+    let key = eval_key(e1);
+    case.evalrun(W1, e1).await;
+    case.advance_evaluation(W1, &key, EvaluationStatus::EvaluatingDerivation)
+        .await;
+    case.drain_server(true).await;
+    case.refresh_waiting_state().await;
+    assert_eq!(case.evaluation(e1).await.status, EvaluationStatus::Waiting);
+
+    case.report_eval_result(W1, &key, vec![with_attr(drv(A, &[]), "a")])
+        .await;
+    assert_eq!(case.db.entry_points(e1).await.len(), 1);
+
+    case.check("result saved").await;
+    case.finish().await;
+}
+
+#[tokio::test]
 async fn q14_the_waiting_pass_leaves_full_cache_storage_and_a_still_missing_cache_alone() {
     let (e1, e2) = (EvaluationId::now_v7(), EvaluationId::now_v7());
     let case = SchedulerCase::start(

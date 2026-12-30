@@ -1601,13 +1601,7 @@ fn entry_point_licenses(licenses: &[License]) -> Licenses {
 }
 
 fn accepts_batches(status: EvaluationStatus, held: bool) -> bool {
-    match status {
-        EvaluationStatus::Fetching
-        | EvaluationStatus::EvaluatingFlake
-        | EvaluationStatus::EvaluatingDerivation => true,
-        EvaluationStatus::Building | EvaluationStatus::Waiting => held,
-        _ => false,
-    }
+    !EvaluationStatus::TERMINAL.contains(&status) && (status != EvaluationStatus::Building || held)
 }
 
 async fn continues_its_evaluation(ctx: &DbContext, batch: &RecordBatch) -> Result<bool> {
@@ -1628,7 +1622,7 @@ pub(crate) async fn apply_batch(ctx: &DbContext, batch: &RecordBatch) -> Result<
         .await
         .context("fetch evaluation")?;
     let held = match evaluation.as_ref().map(|e| e.status) {
-        Some(EvaluationStatus::Building | EvaluationStatus::Waiting) => {
+        Some(EvaluationStatus::Building) => {
             ctx.is_evaluation_held(evaluation_id)
                 .await
                 .context("check the holds on the evaluation")?
@@ -2287,7 +2281,8 @@ mod tests {
             false
         ));
         assert!(accepts_batches(EvaluationStatus::Building, true));
-        assert!(accepts_batches(EvaluationStatus::Waiting, true));
+        assert!(accepts_batches(EvaluationStatus::Queued, false));
+        assert!(accepts_batches(EvaluationStatus::Waiting, false));
         assert!(!accepts_batches(EvaluationStatus::Building, false));
         assert!(!accepts_batches(EvaluationStatus::Aborted, true));
     }
