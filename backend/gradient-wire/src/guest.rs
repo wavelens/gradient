@@ -22,7 +22,7 @@ use crate::codec::{Proto, from_bytes, to_bytes};
 use crate::exec::ExecMetrics;
 use crate::types::GuestChannelKind;
 
-pub const GUEST_PROTO_VERSIONS: RangeInclusive<u16> = 1..=14;
+pub const GUEST_PROTO_VERSIONS: RangeInclusive<u16> = 1..=15;
 pub const GUEST_CHANNELS_AGENT_SINCE: u16 = 2;
 pub const GUEST_JOB_SECRETS_SINCE: u16 = 2;
 pub const GUEST_UPLOADS_SINCE: u16 = 3;
@@ -35,6 +35,7 @@ pub const GUEST_IPV6_NETWORK_CONFIGURATION_SINCE: u16 = 11;
 pub const GUEST_USAGE_WINDOW_MESSAGE_AGENT_TO_WORKER_SINCE: u16 = 12;
 pub const GUEST_STOP_AFTER_PHASE_SINCE: u16 = 13;
 pub const FIRST_PREPARE_VFIO_VERSION: u16 = 14;
+pub const GUEST_SETUP_FAILED_CAUSE_SINCE: u16 = 15;
 pub const AGENT_KILL_GRACE: Duration = Duration::from_secs(10);
 pub const AGENT_POST_SCRIPT_TIMEOUT: Duration = Duration::from_secs(300);
 pub const AGENT_PATCH_WRITE_TIMEOUT: Duration = Duration::from_secs(300);
@@ -187,6 +188,8 @@ pub enum AgentToWorker {
     },
     SetupFailed {
         message: String,
+        #[proto(15, default)]
+        retryable: bool,
     },
     Exited {
         code: i32,
@@ -425,6 +428,27 @@ mod tests {
     fn an_older_agent_gets_no_work_disk() {
         assert!(run_job_at(GUEST_WORK_DISK_SINCE).work_disk);
         assert!(!run_job_at(GUEST_WORK_DISK_SINCE - 1).work_disk);
+    }
+
+    #[test]
+    fn a_setup_failure_of_an_older_agent_is_not_retryable() {
+        let failed = AgentToWorker::SetupFailed {
+            message: "no disk".into(),
+            retryable: true,
+        };
+        let retryable_at = |version| {
+            let received = from_bytes(to_bytes(&failed, version).expect("encodes"), version);
+            matches!(
+                received,
+                Ok(AgentToWorker::SetupFailed {
+                    retryable: true,
+                    ..
+                })
+            )
+        };
+
+        assert!(retryable_at(GUEST_SETUP_FAILED_CAUSE_SINCE));
+        assert!(!retryable_at(GUEST_SETUP_FAILED_CAUSE_SINCE - 1));
     }
 
     #[tokio::test]

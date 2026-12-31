@@ -774,10 +774,12 @@ async fn forward<R: ExecReport>(
             Err(Some(note)) => reporter.note(&note).await?,
             Err(None) => {}
         },
-        AgentToWorker::SetupFailed { message } => {
-            return Ok(Some(Followed::Ended(BuildError::permanent(anyhow!(
-                redact_and_truncate(&message)
-            )))));
+        AgentToWorker::SetupFailed { message, retryable } => {
+            let error = anyhow!(redact_and_truncate(&message));
+            return Ok(Some(Followed::Ended(match retryable {
+                true => BuildError::guest_boot(error),
+                false => BuildError::permanent(error),
+            })));
         }
         AgentToWorker::JobLost => {
             return Ok(Some(Followed::Ended(BuildError::transient(anyhow!(
@@ -2210,6 +2212,25 @@ mod tests {
 
         assert!(matches!(followed, Followed::Exited(0)), "{followed:?}");
         assert_eq!(reported, [Reported::Dropped(4096), Reported::Exited(0)]);
+    }
+
+    #[tokio::test]
+    async fn a_setup_failure_ends_the_job_only_without_a_retryable_cause() {
+        for (retryable, kind) in [
+            (true, BuildFailureKind::GuestBoot),
+            (false, BuildFailureKind::Permanent),
+        ] {
+            let (followed, _) = followed(vec![AgentToWorker::SetupFailed {
+                message: "no disk".into(),
+                retryable,
+            }])
+            .await;
+
+            assert!(
+                matches!(&followed, Followed::Ended(e) if e.kind == kind),
+                "{followed:?}"
+            );
+        }
     }
 
     #[tokio::test]

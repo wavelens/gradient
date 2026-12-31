@@ -24,7 +24,7 @@ use tokio::process::Command;
 use tokio_vsock::{VMADDR_CID_ANY, VsockAddr, VsockListener};
 
 use crate::cli_config::write_cli_config;
-use crate::context::{context_env, context_json};
+use crate::context::{UnknownPlaceholder, context_env, context_json};
 use crate::exec_agent_location::ExecAgentLocation;
 use crate::redaction::job_redactor;
 use crate::run::{WORK_DIR, program_command};
@@ -43,6 +43,21 @@ const NET_CLASS_DIR: &str = "/sys/class/net";
 const WORK_DISK: &str = "/dev/disk/by-id/virtio-work";
 const WORK_SOURCE_DIR: &str = "/run/gradient-work-source";
 
+#[derive(Clone, Debug)]
+pub struct JobSetupError {
+    pub message: String,
+    pub retryable: bool,
+}
+
+impl From<anyhow::Error> for JobSetupError {
+    fn from(error: anyhow::Error) -> Self {
+        Self {
+            message: format!("{error:#}"),
+            retryable: !error.is::<UnknownPlaceholder>(),
+        }
+    }
+}
+
 pub struct PreparedJob {
     pub program: Command,
     pub env: BTreeMap<String, String>,
@@ -52,10 +67,8 @@ pub struct PreparedJob {
     pub start_commit: String,
 }
 
-pub async fn prepare(job: &RunJob, tasks: &Shutdown) -> Result<PreparedJob, String> {
-    prepare_steps(job, tasks)
-        .await
-        .map_err(|e| format!("{e:#}"))
+pub async fn prepare(job: &RunJob, tasks: &Shutdown) -> Result<PreparedJob, JobSetupError> {
+    prepare_steps(job, tasks).await.map_err(JobSetupError::from)
 }
 
 async fn prepare_steps(job: &RunJob, tasks: &Shutdown) -> Result<PreparedJob> {
@@ -477,9 +490,30 @@ mod tests {
     use gradient_wire::guest::{GuestNetwork, GuestNetworkIpv6};
 
     use super::{
-        GuestNetworkSetupStep, build_guest_network_setup_steps_from_network_message,
-        copy_job_source_to_work, interface_with_mac, write_resolv_conf,
+        GuestNetworkSetupStep, JobSetupError, build_guest_network_setup_steps_from_network_message,
+        copy_job_source_to_work, interface_with_mac, mount_work_disk, write_resolv_conf,
     };
+    use crate::context::UnknownPlaceholder;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_missing_work_disk_is_retryable() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let error = mount_work_disk(&dir.path().join("virtio-work"))
+            .await
+            .unwrap_err();
+
+        let error = JobSetupError::from(error);
+        assert!(error.message.contains("did not appear in the guest"));
+        assert!(error.retryable);
+    }
+
+    #[test]
+    fn an_unknown_placeholder_is_not_retryable() {
+        let error = UnknownPlaceholder("job.branch".to_owned());
+
+        assert!(!JobSetupError::from(anyhow::Error::from(error)).retryable);
+    }
 
     #[tokio::test]
     async fn the_job_source_replaces_the_work_directory_with_links_and_modes() {

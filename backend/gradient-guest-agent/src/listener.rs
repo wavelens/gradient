@@ -32,7 +32,7 @@ use crate::http::HttpState;
 use crate::output::{OutputChunk, OutputReader, OutputReaders};
 use crate::redaction::JobSecrets;
 use crate::run::run;
-use crate::setup::{PreparedJob, prepare};
+use crate::setup::{JobSetupError, PreparedJob, prepare};
 use crate::shell::ShellContext;
 use crate::system_usage_sampler::sample_and_send_exec_metrics_windows_until_shutdown;
 use crate::terminal::{ProgramTerminal, SERIAL_CONSOLE, resize_console};
@@ -52,7 +52,7 @@ pub(crate) struct Progress {
 #[derive(Clone, Debug)]
 pub(crate) enum Outcome {
     Exited(i32),
-    SetupFailed(String),
+    SetupFailed(JobSetupError),
     Lost,
 }
 
@@ -198,14 +198,20 @@ fn initial_progress(restarted: bool) -> Progress {
     }
 }
 
-async fn prepare_until_stopped(job: &RunJob, agent: &Agent) -> Result<PreparedJob, String> {
+async fn prepare_until_stopped(job: &RunJob, agent: &Agent) -> Result<PreparedJob, JobSetupError> {
     tokio::select! {
         prepared = prepare(job, &agent.tasks) => prepared,
-        () = agent.http.program_stop.stopped() => Err("killed during setup".to_owned()),
-        () = tokio::time::sleep(SETUP_TIMEOUT) => Err(format!(
-            "setup did not finish within {} s",
-            SETUP_TIMEOUT.as_secs()
-        )),
+        () = agent.http.program_stop.stopped() => Err(JobSetupError {
+            message: "killed during setup".to_owned(),
+            retryable: false,
+        }),
+        () = tokio::time::sleep(SETUP_TIMEOUT) => Err(JobSetupError {
+            message: format!(
+                "setup did not finish within {} s",
+                SETUP_TIMEOUT.as_secs()
+            ),
+            retryable: true,
+        }),
     }
 }
 
@@ -314,6 +320,7 @@ fn start_job(agent: &Arc<Agent>, job: Box<RunJob>) -> Option<AgentToWorker> {
     if agent.job_claimed.swap(true, Ordering::SeqCst) {
         return Some(AgentToWorker::SetupFailed {
             message: "this guest already ran a job".to_owned(),
+            retryable: true,
         });
     }
     let secrets = JobSecrets::of(&job);
@@ -344,7 +351,7 @@ fn start_job(agent: &Arc<Agent>, job: Box<RunJob>) -> Option<AgentToWorker> {
 async fn prepare_and_run(job: &RunJob, agent: &Agent) -> Outcome {
     let prepared = match prepare_until_stopped(job, agent).await {
         Ok(prepared) => prepared,
-        Err(message) => return Outcome::SetupFailed(message),
+        Err(error) => return Outcome::SetupFailed(error),
     };
     agent.keep_shell_context(ShellContext::of(
         &prepared.program,
@@ -397,8 +404,10 @@ async fn stream_to_worker(
     loop {
         let now = progress.borrow_and_update().clone();
         match now.outcome.clone() {
-            Some(Outcome::SetupFailed(message)) => {
-                let _ = outgoing.send(AgentToWorker::SetupFailed { message }).await;
+            Some(Outcome::SetupFailed(JobSetupError { message, retryable })) => {
+                let _ = outgoing
+                    .send(AgentToWorker::SetupFailed { message, retryable })
+                    .await;
                 return;
             }
             Some(Outcome::Lost) => {
