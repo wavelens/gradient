@@ -27,6 +27,7 @@ use gradient_graph::{
 use gradient_pool::score::InstanceContext;
 use gradient_test_support::cache_fixture::zstd_compressed_nar_of_bytes;
 use gradient_test_support::derivation_file_from_reported_facts::DerivationFileFromReportedFacts;
+use gradient_types::RuntimeConfig;
 use gradient_wire::types::DiscoveredDerivation;
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, EntityTrait, IntoActiveModel, QueryFilter, QueryOrder,
@@ -34,6 +35,7 @@ use sea_orm::{
 };
 
 use super::{SchedulerCase, aliases, lock};
+use crate::Scheduler;
 use crate::instance::{EvalHistory, InstanceCounts};
 use crate::probe::ProbePlan;
 
@@ -886,6 +888,15 @@ impl SchedulerCase {
             .await
             .expect("the dispatched_job row is written");
         id
+    }
+
+    pub fn set_worker_heartbeat_timeout(&mut self, secs: u64) -> u64 {
+        let mut scheduler = Scheduler::clone(&self.scheduler);
+        let mut config = RuntimeConfig::clone(&scheduler.db.config);
+        let previous = std::mem::replace(&mut config.proto.worker_heartbeat_timeout_secs, secs);
+        scheduler.db.config = Arc::new(config);
+        self.scheduler = Arc::new(scheduler);
+        previous
     }
 
     pub async fn graph_writer_down(&self) {

@@ -939,10 +939,7 @@ async fn c14_an_abort_after_the_claim_cancels_the_job() {
 #[tokio::test]
 async fn c15_a_claim_past_its_budget_is_counted_and_requeued_once() {
     let e1 = EvaluationId::now_v7();
-    let case = SchedulerCase::start_with(ready_builds(shape(), e1, 3), |c| {
-        c.proto.worker_heartbeat_timeout_secs = 2
-    })
-    .await;
+    let mut case = SchedulerCase::start(ready_builds(shape(), e1, 3)).await;
     case.connect(W1, w_all().slots(3)).await;
     case.admit_startable_moves().await;
     let picked = picked_build_assignments(&case, W1, 3).await;
@@ -952,6 +949,7 @@ async fn c15_a_claim_past_its_budget_is_counted_and_requeued_once() {
 
     case.scheduler.update_job_limit(W1, JobKind::Build, 0).await;
     case.graph_writer_down().await;
+    let heartbeat_timeout = case.set_worker_heartbeat_timeout(2);
     let stats = case.scheduler.minute_stats;
     let before = count_of(stats, metric::ABANDONED_DISPATCH_CLAIMS, "error");
     let claimed = case
@@ -968,6 +966,7 @@ async fn c15_a_claim_past_its_budget_is_counted_and_requeued_once() {
         "ClaimFailed returns the job to pending in memory"
     );
 
+    case.set_worker_heartbeat_timeout(heartbeat_timeout);
     case.release_writer().await;
     assert_eq!(case.sb(&path).await.status, BuildStatus::Queued);
     assert_eq!(
@@ -2354,10 +2353,7 @@ async fn c36_a_resync_skips_a_build_that_finished_after_its_scan() {
 
 #[tokio::test]
 async fn c37_a_failed_claim_keeps_the_job_pending_until_the_next_fill() {
-    let case = SchedulerCase::start_with(shape().one(EvaluationId::now_v7(), A, A_OUT), |c| {
-        c.proto.worker_heartbeat_timeout_secs = 2
-    })
-    .await;
+    let mut case = SchedulerCase::start(shape().one(EvaluationId::now_v7(), A, A_OUT)).await;
     case.connect(W1, w_all()).await;
     let a = case.key(A).await;
 
@@ -2365,6 +2361,7 @@ async fn c37_a_failed_claim_keeps_the_job_pending_until_the_next_fill() {
     case.check("step 1").await;
 
     case.graph_writer_down().await;
+    let heartbeat_timeout = case.set_worker_heartbeat_timeout(2);
     let refused = case.request_job(W1, JobKind::Build).await;
     assert_eq!(taken(refused.as_ref()), None, "after 2: result == nothing");
     assert_eq!(
@@ -2373,6 +2370,7 @@ async fn c37_a_failed_claim_keeps_the_job_pending_until_the_next_fill() {
         "after 2: a pick of the fill timer fails its claim too"
     );
     assert!(case.pending(&a).await, "after 2: pending(build:A)");
+    case.set_worker_heartbeat_timeout(heartbeat_timeout);
     case.graph_writer_up().await;
     case.check("step 2").await;
 
