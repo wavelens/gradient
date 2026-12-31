@@ -478,6 +478,37 @@ mod tests {
     }
 
     #[test]
+    fn only_a_build_that_uses_the_cache_deletes_the_untouched_file() {
+        for (environment, untouched) in [
+            ("", false),
+            ("CRANE_BUILD_DEPS_ONLY=1", true),
+            ("installCargoArtifactsMode=use-symlink", true),
+        ] {
+            let project = Project {
+                environment,
+                ..Project::new()
+            };
+            project.build(FILES);
+            assert_eq!(
+                project.path("cache/compile-cache-untouched").exists(),
+                untouched,
+                "{environment}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_build_without_its_dependency_files_uses_the_cache() {
+        let project = Project {
+            environment: "preBuildHooks+=(inheritCargoArtifacts) CRANE_BUILD_DEPS_ONLY=1",
+            ..Project::new()
+        };
+        std::fs::create_dir(project.path("cache/target")).unwrap();
+        project.build(FILES);
+        assert!(!project.path("cache/compile-cache-untouched").exists());
+    }
+
+    #[test]
     fn no_mounted_folder_does_nothing() {
         let project = Project::new();
         std::fs::remove_dir(project.path("cache")).unwrap();

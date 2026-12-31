@@ -519,21 +519,23 @@ impl SharedLocalBuildInputs<'_> {
 
         let result = self.build_package_once(Some(&inputs), updater, abort).await;
         let IncrementalBuildInputs { copy, save_to, .. } = inputs;
+        let untouched = copy.compile_cache_untouched();
         match result {
-            Ok(mut built) if built.used_compile_cache => {
+            Ok(mut built) if built.used_compile_cache && !untouched => {
                 built.used_compile_cache = copy.was_restored_from_saved_build();
                 if let Err(error) = copy.save().await {
                     warn!(drv = %drv_path, error = %format!("{error:#}"), "failed to save the compiler files of the build");
                 }
                 return Ok(built);
             }
-            Ok(built) => {
+            Ok(mut built) => {
                 copy.discard_private_copy().await;
+                built.used_compile_cache = false;
                 return Ok(built);
             }
             Err(error) => {
                 copy.discard_private_copy().await;
-                if error.kind == BuildFailureKind::Aborted {
+                if untouched || error.kind == BuildFailureKind::Aborted {
                     return Err(error);
                 }
             }
@@ -1491,6 +1493,37 @@ mod tests {
             assert!(cached.iter().all(Option::is_some), "{mounts:?}");
             assert!(!normal.is_empty());
             assert!(normal.iter().all(Option::is_none), "{mounts:?}");
+        }
+
+        #[tokio::test]
+        async fn a_build_that_never_touched_the_cache_fails_after_one_build() {
+            let mut test = SavedOutputTest::new().await;
+            test.daemon
+                .daemon
+                .compile_cache_untouched
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            let error = test
+                .finish_twice(failure("a"), success(SuccessStatus::Built))
+                .await
+                .err()
+                .unwrap();
+            assert_eq!(error.to_string(), "a");
+            assert_eq!(test.requests(), (1, 0));
+            assert_eq!(test.building(), 0);
+        }
+
+        #[tokio::test]
+        async fn a_build_that_never_touched_the_cache_saves_nothing() {
+            let mut test = SavedOutputTest::new().await;
+            test.daemon
+                .daemon
+                .compile_cache_untouched
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            let built = test.finish(success(SuccessStatus::Built)).await.unwrap();
+            assert!(!built.used_compile_cache);
+            assert!(test.saved_builds().is_empty());
+            assert_eq!(test.requests(), (1, 0));
+            assert_eq!(test.building(), 0);
         }
 
         #[tokio::test]
