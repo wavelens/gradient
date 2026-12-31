@@ -3056,6 +3056,10 @@ pkgs.testers.runNixOSTest ({ pkgs, lib, ... }: {
         "SELECT id, evaluation, '[]'::jsonb, 2, created_at, created_at FROM exec_job;"
     )
     sql(
+        "INSERT INTO exec_job_comment (exec_job, text, updated_at) "
+        "SELECT id, 'gate', created_at FROM exec_job;"
+    )
+    sql(
         "INSERT INTO team (id, name, display_name, created_by, created_at) "
         "SELECT gen_random_uuid(), 'gate', 'gate', id, now() AT TIME ZONE 'UTC' "
         "FROM \"user\" ORDER BY created_at LIMIT 1;"
