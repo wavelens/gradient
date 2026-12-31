@@ -53,9 +53,9 @@ use super::uploads::{
     GuestUploads, OutputUpload, guest_upload_staging_bytes_from_requested_disk_mb,
 };
 use super::work_disk::{WorkDiskError, build_work_disk};
-use crate::executor::AbortSignal;
 use crate::executor::failure::{BuildError, JobAborted, run_job_catching_panic};
 use crate::executor::watchdog::{Watchdog, Watched};
+use crate::executor::{AbortSignal, unless_aborted};
 use crate::nix::gcroots::{GcRootHandle, GcRootKeeper};
 use crate::nix::store::LocalNixStore;
 use crate::proto::credentials::JobCredentials;
@@ -1184,15 +1184,6 @@ pub(super) fn program_store_path(program: &str) -> Result<&str, BuildError> {
         .filter(|name| !name.is_empty())
         .ok_or_else(|| BuildError::permanent(anyhow!("program {program} is not in /nix/store")))?;
     Ok(&program[..STORE_DIR.len() + name.len()])
-}
-
-pub async fn unless_aborted<T>(abort: &AbortSignal, work: impl Future<Output = T>) -> Result<T> {
-    let mut abort = abort.clone();
-    tokio::select! {
-        biased;
-        () = abort.aborted() => Err(Stop::Aborted.into_error()),
-        done = work => Ok(done),
-    }
 }
 
 pub(super) async fn unless_aborted_or_timed_out<T>(
