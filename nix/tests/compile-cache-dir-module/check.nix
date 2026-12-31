@@ -28,7 +28,7 @@ let
   customFolderWorker = evaluateWorkerNixos {
     services.gradient.worker.build = {
       compileCacheDir = "/srv/compiler-files";
-      maxCompilerCacheMb = 2048;
+      maxCompileCacheMb = 2048;
     };
   };
   workersWithoutCache = map evaluateWorkerNixos [
@@ -47,8 +47,7 @@ let
     && lib.elem folder (writablePaths config)
     && (tmpfilesRules config).${folder}.d.mode == "0711"
     && (tmpfilesRules config).${folder}.d.user == "gradient-worker"
-    && (tmpfilesRules config)."${folder}/leftover".e.age == "mM:0"
-    && lib.hasSuffix "--clean --prefix=${folder}/leftover" config.systemd.services.${removalUnit}.serviceConfig.ExecStart
+    && lib.hasSuffix "/bin/find ${folder}/leftover -mindepth 1 -delete" config.systemd.services.${removalUnit}.serviceConfig.ExecStart
     && !(config.systemd.services.${removalUnit}.serviceConfig ? User)
     && config.systemd.timers.${removalUnit}.timerConfig.OnCalendar == "hourly"
     && lib.elem "timers.target" config.systemd.timers.${removalUnit}.wantedBy;
@@ -62,6 +61,6 @@ in
 assert usesFolder "/var/cache/gradient-worker" defaultWorker;
 assert usesFolder "/var/cache/gradient-worker" relaxedSandboxWorker;
 assert usesFolder "/srv/compiler-files" customFolderWorker;
-assert customFolderWorker.systemd.services.gradient-worker.environment.GRADIENT_WORKER_BUILD_MAX_COMPILER_CACHE_MB == "2048";
+assert customFolderWorker.systemd.services.gradient-worker.environment.GRADIENT_WORKER_BUILD_MAX_COMPILE_CACHE_MB == "2048";
 assert lib.all usesNoFolder workersWithoutCache;
 pkgs.runCommand "compile-cache-dir-module-check" { } "touch $out"
