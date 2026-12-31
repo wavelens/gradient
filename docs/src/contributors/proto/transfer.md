@@ -27,8 +27,8 @@ sequenceDiagram
 | Grant | When | Transfer |
 |---|---|---|
 | `Skip` | The path is already stored, or the project has no writable cache for an evaluation cache segment | Nothing |
-| `Passthrough { resume_offset }` | Local NAR storage | `UploadChunk` frames of `worker.nar.chunkBytes` into `<baseDir>/nar-partial`, resuming after a break |
-| `Put { url }` | S3, NAR up to 16 MiB | A single signed PUT to a temporary object under `nar-uploads/`. The URL and lease duration are 1 hour plus transfer time at 256 KiB/s. |
+| `Passthrough { resume_offset }` | Local NAR storage, or S3 with a NAR of up to 8 MiB | `UploadChunk` frames of `worker.nar.chunkBytes` into `<baseDir>/nar-partial`, resuming after a break |
+| `Put { url }` | S3, NAR over 8 MiB up to 16 MiB | A single signed PUT to a temporary object under `nar-uploads/`. The URL and lease duration are 1 hour plus transfer time at 256 KiB/s. |
 | `Multipart` | S3, NAR over 16 MiB | Presign parts of at least 8 MiB. A worker can compress and send up to 4 parts at the same time. |
 
 - **Admission** applies server-wide and treats all sessions fairly.
@@ -50,6 +50,7 @@ sequenceDiagram
     - The server can check the hash and size of each NAR in memory. The server can write the batch with one directory sync and record each path the same way as a completed single upload.
     - `UploadPathResults` messages list each path that the server did not store, with a reason. Workers then upload those paths one at a time through `UploadRequest`.
 - **Commit:** The server does the calculation of the NAR hash, NAR size, file hash, and file size for all transfer types. It compares those values with the declared values from the worker. A mismatch makes the server reject the upload. The server inspects passthrough uploads inside the staged file, then moves them to the NAR store.
+    - S3 passthrough: the server can read the staged file into memory, verify the bytes and write them to the final key in one PUT.
     - Presigned PUT requests and multipart uploads store data at a temporary object key. Commits read the object back. They decode it and run the same checks. Reads abort once the number of bytes read is above the declared size. Commits move the object to the NAR store key only when no other content is present at that path. Commits delete the object otherwise. S3 can copy only up to 5 GiB per request, so objects over 5 GiB on S3 stream to the final key. Deep garbage collection can remove remnants older than 14 days. 14 days is twice the longest upload lease.
 - **Leases:** A passthrough upload expired after `upload.leaseIdleSecs` (300 s) without progress. A failed job or closed session released its uploads.
 - **Evaluation cache segments** reuse the same handshake, with `UploadObject::EvalCacheSegment` and `UploadMetadata::EvalCache` as the payload types.

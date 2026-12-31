@@ -1750,6 +1750,9 @@ impl NarStore {
         let missing = || anyhow::anyhow!("the S3 store could not presign an upload for {object:?}");
         match object {
             ObjectKey::Rest(_) => Ok(StorageTarget::Passthrough),
+            ObjectKey::Nar(_) if size <= MAX_IN_MEMORY_COMPRESSED_NAR_BYTES => {
+                Ok(StorageTarget::Passthrough)
+            }
             ObjectKey::Nar(hash) if size > MULTIPART_UPLOAD_THRESHOLD_BYTES => self
                 .presigned_multipart(hash, size)
                 .await?
@@ -2040,7 +2043,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_s3_store_presigns_nars_and_eval_cache_blobs() {
+    async fn an_s3_store_presigns_large_nars_and_eval_cache_blobs() {
         let store = NarStore::s3(
             "bucket",
             "us-east-1",
@@ -2052,8 +2055,16 @@ mod tests {
             S3Timeouts::default(),
         )
         .unwrap();
+        let largest_through_server = MAX_IN_MEMORY_COMPRESSED_NAR_BYTES;
+        assert_eq!(
+            store
+                .upload_target(&ObjectKey::Nar("a".repeat(32)), largest_through_server)
+                .await
+                .unwrap(),
+            StorageTarget::Passthrough
+        );
         let nar = store
-            .upload_target(&ObjectKey::Nar("a".repeat(32)), 1024)
+            .upload_target(&ObjectKey::Nar("a".repeat(32)), largest_through_server + 1)
             .await
             .unwrap();
         let StorageTarget::PresignedPutToTemporaryUploadObject {
@@ -2104,7 +2115,10 @@ mod tests {
             ObjectKey::Nar("a".repeat(32)),
             ObjectKey::EvalCache("eval-cache/c/fp".into()),
         ] {
-            let target = store.upload_target(&key, 1024).await.unwrap();
+            let target = store
+                .upload_target(&key, MAX_IN_MEMORY_COMPRESSED_NAR_BYTES + 1)
+                .await
+                .unwrap();
             let (StorageTarget::Put { url }
             | StorageTarget::PresignedPutToTemporaryUploadObject { url, .. }) = &target
             else {
@@ -2167,12 +2181,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn tiny_nar_single_presigned_put_upload_lease_and_presigned_url_expire_after_presign_ttl()
-    {
+    async fn nar_single_presigned_put_upload_lease_and_presigned_url_expire_after_presign_ttl() {
         let about_presign_ttl = PRESIGN_TTL..=PRESIGN_TTL + std::time::Duration::from_secs(60);
         let (lease, expires) =
             request_nar_upload_target_for_single_presigned_put_and_return_lease_and_expiry_durations(
-                1024,
+                MAX_IN_MEMORY_COMPRESSED_NAR_BYTES + 1,
             )
             .await;
         assert!(about_presign_ttl.contains(&lease), "{lease:?}");
