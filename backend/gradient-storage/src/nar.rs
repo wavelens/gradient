@@ -2836,17 +2836,17 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn a_large_worker_nar_reaches_its_final_key_without_an_upload_by_the_server() {
+    async fn s3_server_with_worker_upload(
+        nar: &CompressedNar,
+        put: wiremock::ResponseTemplate,
+    ) -> wiremock::MockServer {
         use wiremock::matchers::method;
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
         let server = MockServer::start().await;
-        let nar = CompressedNar::with_compressed_size_above_one_part();
-        let copied = "<CopyObjectResult><ETag>\"1\"</ETag></CopyObjectResult>";
         let deleted = "<DeleteResult><Deleted><Key>nar</Key></Deleted></DeleteResult>";
         for (verb, response) in [
-            ("PUT", ResponseTemplate::new(200).set_body_string(copied)),
+            ("PUT", put),
             ("POST", ResponseTemplate::new(200).set_body_string(deleted)),
             (
                 "GET",
@@ -2861,6 +2861,38 @@ mod tests {
                 .mount(&server)
                 .await;
         }
+        server
+    }
+
+    #[tokio::test]
+    async fn a_small_worker_nar_that_s3_refuses_to_store_is_not_committed() {
+        let nar = CompressedNar::of(vec![0; 9 << 20]);
+        assert!(nar.compressed.len() as u64 <= MAX_IN_MEMORY_COMPRESSED_NAR_BYTES);
+        let server = s3_server_with_worker_upload(&nar, wiremock::ResponseTemplate::new(403)).await;
+
+        let stored = s3_store(&server.uri())
+            .commit_client_upload_to_final_storage_key(
+                "ab12cd",
+                "nar-uploads/ab12cd-1.nar.zst",
+                &nar.claimed(),
+            )
+            .await;
+
+        let error = stored.expect_err("the final write failed");
+        assert!(!error.is_caused_by_uploader(), "{error}");
+        let requests = server.received_requests().await.unwrap();
+        assert!(
+            requests.iter().any(|request| request.method == "PUT"
+                && request.url.path().starts_with("/bucket/nars/ab/"))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_large_worker_nar_reaches_its_final_key_without_an_upload_by_the_server() {
+        let nar = CompressedNar::with_compressed_size_above_one_part();
+        let copied = "<CopyObjectResult><ETag>\"1\"</ETag></CopyObjectResult>";
+        let copied = wiremock::ResponseTemplate::new(200).set_body_string(copied);
+        let server = s3_server_with_worker_upload(&nar, copied).await;
 
         s3_store(&server.uri())
             .commit_client_upload_to_final_storage_key(
@@ -2882,31 +2914,10 @@ mod tests {
 
     #[tokio::test]
     async fn a_small_worker_nar_is_removed_from_its_temporary_key_during_the_write() {
-        use wiremock::matchers::method;
-        use wiremock::{Mock, MockServer, ResponseTemplate};
-
-        let server = MockServer::start().await;
         let nar = CompressedNar::of(b"small".to_vec());
-        let deleted = "<DeleteResult><Deleted><Key>nar</Key></Deleted></DeleteResult>";
-        for (verb, response) in [
-            (
-                "PUT",
-                ResponseTemplate::new(200).set_delay(std::time::Duration::from_secs(60)),
-            ),
-            ("POST", ResponseTemplate::new(200).set_body_string(deleted)),
-            (
-                "GET",
-                ResponseTemplate::new(200)
-                    .insert_header("ETag", "\"1\"")
-                    .insert_header("Last-Modified", "Thu, 01 Jan 2026 00:00:00 GMT")
-                    .set_body_bytes(nar.compressed.clone()),
-            ),
-        ] {
-            Mock::given(method(verb))
-                .respond_with(response)
-                .mount(&server)
-                .await;
-        }
+        let slow =
+            wiremock::ResponseTemplate::new(200).set_delay(std::time::Duration::from_secs(60));
+        let server = s3_server_with_worker_upload(&nar, slow).await;
         let store = s3_store(&server.uri());
         let claimed = nar.claimed();
         let commit = store.commit_client_upload_to_final_storage_key(
