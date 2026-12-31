@@ -8,6 +8,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
+use chrono::NaiveDateTime;
 use gradient_entity::dispatched_job;
 use gradient_entity::evaluation::EvaluationStatus;
 use gradient_entity::ids::{DispatchedJobId, EvaluationId, ProjectId};
@@ -370,10 +371,11 @@ impl SchedulerCase {
         }
     }
 
-    pub fn heartbeat(&self, worker: &str) {
-        let now = gradient_types::now().and_utc().timestamp_millis();
+    pub fn heartbeat(&self, worker: &str, at: NaiveDateTime) {
         if let Some(session) = lock(&self.sessions).get(worker) {
-            session.last_seen.store(now, Ordering::Relaxed);
+            session
+                .last_seen
+                .store(at.and_utc().timestamp_millis(), Ordering::Relaxed);
         }
     }
 

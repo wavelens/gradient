@@ -10,6 +10,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use chrono::NaiveDateTime;
 use gradient_db::WorkerDb;
 use gradient_db::evaluations::watchdog::LostCompletion;
 use gradient_db::maintenance::recovery::{FreeLockSince, end_dead_instances};
@@ -243,16 +244,19 @@ impl Pass for WorkerLiveness {
     }
 
     async fn run(&self) -> Result<(), PassError> {
-        worker_liveness_pass(&self.scheduler)
+        worker_liveness_pass(&self.scheduler, gradient_types::now())
             .await
             .map_err(Into::into)
     }
 }
 
-pub(crate) async fn worker_liveness_pass(scheduler: &Scheduler) -> anyhow::Result<()> {
+pub(crate) async fn worker_liveness_pass(
+    scheduler: &Scheduler,
+    now: NaiveDateTime,
+) -> anyhow::Result<()> {
     let timeout_secs = scheduler.db.config.proto.worker_heartbeat_timeout_secs;
     let timeout_ms = (timeout_secs as i64) * 1000;
-    let now_ms = gradient_types::now().and_utc().timestamp_millis();
+    let now_ms = now.and_utc().timestamp_millis();
     for worker_id in scheduler.stale_workers(now_ms, timeout_ms).await {
         warn!(
             %worker_id,
