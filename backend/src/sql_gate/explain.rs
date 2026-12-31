@@ -213,7 +213,7 @@ async fn relation_rows(db: &DatabaseConnection) -> Result<HashMap<String, u64>> 
             DatabaseBackend::Postgres,
             "SELECT c.relname AS relname, GREATEST(c.reltuples, 0)::bigint AS rows \
              FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
-             WHERE n.nspname = 'public' AND c.relkind = 'r'",
+             WHERE n.nspname IN ('public', 'pg_catalog') AND c.relkind = 'r'",
         ))
         .await?;
 

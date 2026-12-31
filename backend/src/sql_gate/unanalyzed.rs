@@ -53,6 +53,21 @@ const COPIES: &[Copy] = &[
             ("dep_counts_computed_at", "NULL"),
         ],
     },
+    Copy {
+        table: "cluster_member",
+        key: "evaluation",
+        rewrite: &[("id", "uuidv7()"), ("evaluation", "$2::uuid")],
+    },
+    Copy {
+        table: "eval_split",
+        key: "evaluation",
+        rewrite: &[("evaluation", "$2::uuid")],
+    },
+    Copy {
+        table: "eval_shard",
+        key: "evaluation",
+        rewrite: &[("id", "uuidv7()"), ("evaluation", "$2::uuid")],
+    },
 ];
 
 pub async fn copy_largest_evaluation(db: &DatabaseConnection) -> Result<Option<Uuid>> {

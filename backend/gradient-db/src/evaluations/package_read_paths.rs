@@ -105,7 +105,7 @@ crate::sql! {
            SET role = excluded.role, source_attribute = excluded.source_attribute \
            WHERE excluded.role < package_read_paths.role",
         params = [
-            ProjectId, DerivationId, Texts("h", 64), Texts("source", 64), Ints(3, 64), Texts("src", 64)
+            ProjectId, DerivationId, CachedPathHashes(64), Texts("source", 64), Ints(3, 64), Texts("src", 64)
         ];
 
     UPSERT_PACKAGE_NAME_VERSION_SQL =

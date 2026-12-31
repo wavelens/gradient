@@ -44,6 +44,9 @@ pub fn draw_sql(param: &Param) -> Option<&'static str> {
         Param::CachedPathHashes(_) => {
             "SELECT array_agg(hash) AS v FROM (SELECT hash FROM cached_path ORDER BY id LIMIT $1) s"
         }
+        Param::DerivationOutputIds(_) => {
+            "SELECT array_agg(id) AS v FROM (SELECT id FROM derivation_output ORDER BY id LIMIT $1) s"
+        }
         Param::SharedBuildId => "SELECT id AS v FROM derivation_build ORDER BY id LIMIT 1",
         Param::SharedBuildIds(_) => {
             "SELECT array_agg(id) AS v FROM (SELECT id FROM derivation_build ORDER BY id LIMIT $1) s"
@@ -77,6 +80,13 @@ pub fn draw_sql(param: &Param) -> Option<&'static str> {
         }
         Param::TaskActionId => "SELECT id AS v FROM task_action ORDER BY id LIMIT 1",
         Param::GitHostConnectionId => "SELECT id AS v FROM git_host_connection ORDER BY id LIMIT 1",
+        Param::ClusterJobId => {
+            "SELECT cluster_job AS v FROM eval_split ORDER BY cluster_job LIMIT 1"
+        }
+        Param::UploadSessionId => {
+            "SELECT id AS v FROM upload_session \
+             ORDER BY jsonb_array_length(missing) DESC, id LIMIT 1"
+        }
         Param::CommitPrefixLow => {
             "SELECT rpad(left(encode(c.hash, 'hex'), 7), 40, '0') AS v FROM commit c \
              WHERE EXISTS (SELECT 1 FROM evaluation e WHERE e.commit = c.id) ORDER BY c.id LIMIT 1"
@@ -121,13 +131,16 @@ fn shape(param: &Param) -> Option<Shape> {
         | Param::CacheId
         | Param::TaskId
         | Param::TaskActionId
-        | Param::GitHostConnectionId => Shape::Uuid,
+        | Param::GitHostConnectionId
+        | Param::ClusterJobId
+        | Param::UploadSessionId => Shape::Uuid,
         Param::DerivationIds(n)
         | Param::OrphanDerivationIds(n)
         | Param::SharedBuildIds(n)
         | Param::EvaluationIds(n)
         | Param::EntryPointIds(n)
         | Param::CachedPathIds(n)
+        | Param::DerivationOutputIds(n)
         | Param::CacheIds(n)
         | Param::ProjectIds(n)
         | Param::TaskIds(n) => Shape::Uuids(*n),

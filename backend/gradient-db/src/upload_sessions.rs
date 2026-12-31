@@ -23,7 +23,7 @@ crate::sql! {
          SET missing = missing - $1 \
          WHERE id = $2 \
          RETURNING jsonb_array_length(missing)::bigint AS remaining",
-        params = [Text("0"), NewUuid];
+        params = [Text("0"), UploadSessionId];
 }
 
 pub async fn remove_missing_blob_hash_and_count_remaining<C: ConnectionTrait>(

@@ -99,6 +99,33 @@ const TARGETS: &[Target] = &[
         ],
     },
     Target {
+        table: "cluster_job",
+        scale: Scale::With("project"),
+        rewrite: &[("id", Rewrite::Remap)],
+    },
+    Target {
+        table: "cluster_member",
+        scale: Scale::With("project"),
+        rewrite: &[
+            ("id", Rewrite::Remap),
+            ("cluster_job", Rewrite::Remap),
+            ("evaluation", Rewrite::Remap),
+        ],
+    },
+    Target {
+        table: "eval_split",
+        scale: Scale::With("project"),
+        rewrite: &[
+            ("evaluation", Rewrite::Remap),
+            ("cluster_job", Rewrite::Remap),
+        ],
+    },
+    Target {
+        table: "eval_shard",
+        scale: Scale::With("project"),
+        rewrite: &[("id", Rewrite::Remap), ("evaluation", Rewrite::Remap)],
+    },
+    Target {
         table: "derivation",
         scale: Scale::To(100_000),
         rewrite: &[

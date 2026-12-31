@@ -53,7 +53,7 @@ FROM unnest($1::uuid[], $2::uuid[], $3::text[], $4::text[], $5::text[], $6::text
      AS v(id, derivation_output, file_type, subtype, name, path, size)
 "#,
         params = [
-            NewUuids(64), NewUuids(64), Texts("doc", 64), Texts("manual", 64), Texts("index", 64),
+            NewUuids(64), DerivationOutputIds(64), Texts("doc", 64), Texts("manual", 64), Texts("index", 64),
             Texts("/nix/store/x-doc/index.html", 64), Ints(1, 64), Now,
         ];
 
