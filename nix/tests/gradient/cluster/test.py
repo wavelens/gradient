@@ -298,10 +298,15 @@ def test_kill_worker_during_split_evaluation(spec, expected, lost_member):
     )
 
 
-def restart_workers_until_connected(nodes):
+def stop_worker_services(nodes):
+    for node in nodes:
+        node.succeed("systemctl kill --signal=KILL gradient-worker && systemctl stop gradient-worker")
+
+
+def start_workers_until_connected(nodes):
     since = {node.name: node.succeed("date +%s").strip() for node in nodes}
     for node in nodes:
-        node.succeed("systemctl kill --signal=KILL gradient-worker; systemctl restart --no-block gradient-worker")
+        node.succeed("systemctl start --no-block gradient-worker")
     for node in nodes:
         node.wait_until_succeeds(
             f"journalctl -u gradient-worker --no-pager --since=@{since[node.name]} | grep -q 'handshake successful'",
@@ -325,16 +330,18 @@ def test_kill_all_workers_until_no_retries(spec, expected):
         else:
             raise Exception(f"no split evaluation after {lost_attempts} lost attempts")
         cluster = sql(f"SELECT cluster_job FROM cluster_attempt WHERE id = '{attempt}'")
-        sql(f"UPDATE cluster_job SET dissolve_after = dissolve_after + interval '1 hour' WHERE id = '{cluster}'")
         workers = seats_of(attempt).values()
+        nodes = [node for node in WORKER_NODES if WORKER_IDS[node.name] in workers]
         print(f"attempt {attempt}: all of {len(workers)} workers get lost")
-        restart_workers_until_connected([node for node in WORKER_NODES if WORKER_IDS[node.name] in workers])
+        stop_worker_services(nodes)
         for _ in range(180):
             if sql(f"SELECT finished_at IS NOT NULL FROM cluster_attempt WHERE id = '{attempt}'") == "t":
                 break
             server.sleep(1)
         else:
             raise Exception(f"attempt {attempt} stayed open after the loss of all workers")
+        sql(f"UPDATE cluster_job SET dissolve_after = dissolve_after + interval '1 hour' WHERE id = '{cluster}'")
+        start_workers_until_connected(nodes)
     wait_evaluation(evaluation, "Completed", timeout=600)
     assert [cluster_status(cluster), len(attempts_of(cluster))] == ["3", 3], (cluster_status(cluster), attempts_of(cluster))
     single_worker_jobs = sql(
