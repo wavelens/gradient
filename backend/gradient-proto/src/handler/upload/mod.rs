@@ -727,12 +727,17 @@ impl UploadTransferOpener {
                 } else {
                     received
                 };
-                let mut writer = self
-                    .partials
-                    .open_writer(&partial, &token, received, self.retain_up_to)
-                    .await?;
                 let saved_on_local_disk =
                     self.handles.db.storage.nar_storage.local_base().is_some();
+                let retain_up_to = if saved_on_local_disk {
+                    self.retain_up_to
+                } else {
+                    0
+                };
+                let mut writer = self
+                    .partials
+                    .open_writer(&partial, &token, received, retain_up_to)
+                    .await?;
                 if saved_on_local_disk
                     && matches!(key, ObjectKey::Nar(_))
                     && let Some(slot) = permit.try_acquire_slot()
@@ -1016,6 +1021,31 @@ mod tests {
         ] {
             let mut writer = open_passthrough_for_nar_of_size(&state, size).await;
             assert_eq!(writer.take_check().is_some(), checked, "{size}");
+        }
+    }
+
+    #[tokio::test]
+    async fn received_bytes_stay_in_memory_only_for_the_local_disk() {
+        let s3 = gradient_storage::NarStore::s3(
+            "bucket",
+            "us-east-1",
+            Some("http://127.0.0.1:1"),
+            Some("key"),
+            Some("secret"),
+            "",
+            false,
+            gradient_storage::S3Timeouts::default(),
+        )
+        .unwrap();
+        let on_s3 = gradient_test_support::state::TestState::new()
+            .worker_db(empty_db())
+            .nar_storage(s3)
+            .build();
+        for (state, kept) in [(test_state(empty_db()), true), (on_s3, false)] {
+            let mut writer = open_passthrough_for_nar_of_size(&state, 2 << 20).await;
+            assert_eq!(writer.take_check().is_some(), kept);
+            let staged = writer.finish_without_fsync().await.unwrap();
+            assert_eq!(staged.bytes.is_some(), kept);
         }
     }
 
