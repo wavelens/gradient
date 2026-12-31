@@ -1145,13 +1145,14 @@ impl MessageLoopState {
         let exec_inbox = registered.exec_inbox;
         let writer = self.jobs.writer.clone();
         let jobs = Arc::downgrade(&self.jobs);
+        let build_id = job.build_spec().map(|build| build.build_id.clone());
 
         #[expect(
             clippy::disallowed_methods,
             reason = "reports back on done_tx and aborts through the registry"
         )]
         tokio::spawn(async move {
-            let result = run_job_catching_panic(run_job(
+            let mut result = run_job_catching_panic(run_job(
                 executor,
                 job,
                 &mut updater,
@@ -1164,6 +1165,11 @@ impl MessageLoopState {
                 awaiting_inputs_commit.clone(),
             ))
             .await;
+            if let Some(jobs) = jobs.upgrade() {
+                result = jobs
+                    .enforce_job_return_limit(&updater, build_id, result)
+                    .await;
+            }
             if wait_until_assignment_confirmed_or_aborted(
                 awaiting_inputs_commit,
                 abort_of_failed_job,
@@ -1598,17 +1604,21 @@ pub(super) async fn until_aborted(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::executor::early_build_tests::{EarlyBuildTest, build_of_target_with_input};
+    use crate::executor::early_build_tests::{
+        EarlyBuildTest, build_of_target_with_input, target_output,
+    };
     use crate::executor::failure::JobAborted;
     use crate::proto::credentials::parse_allowlist_entries_and_build_http_client;
     use crate::proto::prefetch::multi_nar_tests::{
         B_OUT, BuildReply, C_OUT, SMALL, make_nar_with_cache_metadata,
     };
     use crate::worker::JobSlotCounts;
+    use crate::worker::jobs::MAX_JOB_RETURN_COUNT;
     use gradient_test_support::prelude::{MockProtoServer, MockServerConn};
     use gradient_wire::PROTO_VERSIONS;
     use gradient_wire::types::JobUpdateKind;
     use gradient_wire::types::{ComputeJob, ComputeStep};
+    use std::sync::atomic::Ordering;
 
     #[test]
     fn stopping_worker_reports_aborted_and_transient_failures_as_canceled_keeps_permanent_failures_and_does_not_remap_when_not_stopping()
@@ -2795,6 +2805,15 @@ mod tests {
             .start_session(state.writer.clone())
             .await
             .unwrap();
+        let assignment = target_assign_job_message(input, &[input]);
+        state.route(assignment).await.unwrap();
+        (state, server, gcroots)
+    }
+
+    fn target_assign_job_message(
+        input: &str,
+        uncommitted_input_paths_of_target: &[&str],
+    ) -> ServerMessage {
         let mut assignment = build_job_assignment_message("build:b1");
         if let ServerMessage::AssignJob {
             job,
@@ -2810,10 +2829,13 @@ mod tests {
                 requirement: Default::default(),
                 steps: vec![ComputeStep::Prefetch, ComputeStep::Build].into(),
             });
-            uncommitted_input_paths.push(input.to_owned());
+            uncommitted_input_paths.extend(
+                uncommitted_input_paths_of_target
+                    .iter()
+                    .map(|path| (*path).to_owned()),
+            );
         }
-        state.route(assignment).await.unwrap();
-        (state, server, gcroots)
+        assignment
     }
 
     async fn job_end(state: &mut MessageLoopState) {
@@ -2951,6 +2973,66 @@ mod tests {
                 "{report:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn a_job_that_is_returned_again_and_again_fails_with_the_reason() {
+        let test = EarlyBuildTest::new().await;
+        let (mut state, mut server, _gcroots) =
+            assign_target_before_input_commit(&test, B_OUT).await;
+        test.wait_for_target_in_daemon(true).await;
+        abort_by_server(&mut state).await;
+        job_end(&mut state).await;
+        job_reports(&state, &mut server).await;
+        let untrusted_outputs = &test.executor.store.untrusted_outputs;
+        drop(untrusted_outputs.claim(&[target_output()]).await.unwrap());
+        let refuse_delete = &test.fixture.daemon.refuse_delete;
+        refuse_delete.store(true, Ordering::Relaxed);
+
+        for _ in 0..MAX_JOB_RETURN_COUNT {
+            let assignment = target_assign_job_message(B_OUT, &[]);
+            state.route(assignment).await.unwrap();
+            job_end(&mut state).await;
+            let reports = job_reports(&state, &mut server).await;
+            assert!(
+                matches!(
+                    reports.as_slice(),
+                    [ClientMessage::AssignJobResponse {
+                        accepted: false,
+                        ..
+                    }]
+                ),
+                "{reports:?}"
+            );
+        }
+
+        let assignment = target_assign_job_message(B_OUT, &[]);
+        state.route(assignment).await.unwrap();
+        job_end(&mut state).await;
+        let reports = job_reports(&state, &mut server).await;
+        let [
+            ClientMessage::JobUpdate {
+                update: gradient_wire::types::JobUpdateKind::Building { build_id },
+                ..
+            },
+            ClientMessage::JobFailed { error, kind, .. },
+        ] = reports.as_slice()
+        else {
+            panic!("{reports:?}");
+        };
+        assert_eq!(build_id, "build-1");
+        assert_eq!(*kind, BuildFailureKind::Transient);
+        assert!(error.contains("the path is still alive"), "{error}");
+
+        refuse_delete.store(false, Ordering::Relaxed);
+        let assignment = target_assign_job_message(B_OUT, &[]);
+        state.route(assignment).await.unwrap();
+        job_end(&mut state).await;
+        let reports = job_reports(&state, &mut server).await;
+        assert!(
+            matches!(reports.last(), Some(ClientMessage::JobCompleted { .. })),
+            "{reports:?}"
+        );
     }
 
     async fn stopped_early_build_leaves_nothing_usable(

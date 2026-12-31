@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, anyhow};
 #[cfg(feature = "exec")]
 use futures::future::BoxFuture;
 use gradient_util::http::HttpClientForUserSuppliedUrls;
@@ -34,6 +34,7 @@ use crate::exec::exec_messages::{GuestChannelCommand, GuestChannelReadBytesByCha
 use crate::executor::AbortSignal;
 #[cfg(feature = "exec")]
 use crate::executor::failure::run_job_catching_panic;
+use crate::executor::failure::{BuildError, ReturnJobError};
 use crate::executor::timeline::JobTimeline;
 use crate::exit_clock;
 use crate::nix::store::LocalNixStore;
@@ -48,6 +49,7 @@ pub(super) type JobDone = (String, Result<()>);
 
 const GUEST_CHANNEL_INBOX: usize = 256;
 const CLOSE_RESERVED_SLOTS: usize = 64 * 1024;
+pub(super) const MAX_JOB_RETURN_COUNT: u32 = 3;
 
 pub(super) struct ActiveJob {
     pub(super) kind: JobKind,
@@ -452,6 +454,7 @@ pub(crate) struct WorkerJobs {
     pub(super) writer: ReconnectingWriter,
     slot_usage: SessionSlotUsage,
     reporting: Mutex<HashMap<String, JobKind>>,
+    returned_without_result_counts: Mutex<HashMap<String, u32>>,
     log_dir: PathBuf,
     busy_session: u64,
 }
@@ -529,6 +532,7 @@ impl WorkerJobs {
             writer,
             slot_usage,
             reporting: Mutex::default(),
+            returned_without_result_counts: Mutex::default(),
             log_dir: config.job_log_dir(),
             busy_session: exit_clock::new_session(),
         }
@@ -610,6 +614,36 @@ impl WorkerJobs {
             }
             report_when_drained(log, &writer, done_tx, (job_id, result)).await;
         });
+    }
+
+    pub(super) async fn enforce_job_return_limit(
+        &self,
+        updater: &JobUpdater,
+        build_id: Option<String>,
+        result: Result<()>,
+    ) -> Result<()> {
+        let return_error = result
+            .as_ref()
+            .err()
+            .and_then(ReturnJobError::find_error_in_chain);
+        let reason = {
+            let mut counts = self.returned_without_result_counts.lock();
+            let count = counts.remove(&updater.job_id).unwrap_or_default();
+            let Some(error) = return_error else {
+                return result;
+            };
+            if count < MAX_JOB_RETURN_COUNT {
+                counts.insert(updater.job_id.clone(), count + 1);
+                return result;
+            }
+            format!(
+                "This worker returned the job to the server {MAX_JOB_RETURN_COUNT} times without a result. The last reason was {error}"
+            )
+        };
+        if let Some(build_id) = build_id {
+            updater.report_building(build_id).await?;
+        }
+        Err(BuildError::transient(anyhow!(reason)).into())
     }
 
     pub(super) fn mark_work_ended(&self, job_id: &str) {

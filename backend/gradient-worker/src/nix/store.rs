@@ -9,6 +9,7 @@
 //! A recycled mid-protocol socket would surface as `serialised integer N is too large`.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::ops::{Deref, DerefMut};
 use std::path::PathBuf;
 use std::pin::{Pin, pin};
 use std::sync::{Arc, LazyLock};
@@ -146,12 +147,58 @@ pub(crate) fn build_pool_config(pool_size: usize) -> PoolConfig {
 
 pub(crate) const DEFAULT_DAEMON_SOCKET: &str = "/nix/var/nix/daemon-socket/socket";
 
+pub struct PooledDaemonConnection {
+    guard: Option<PooledConnectionGuard>,
+    pool: Arc<ConnectionPool>,
+    current_pool: Arc<Mutex<Arc<ConnectionPool>>>,
+}
+
+impl PooledDaemonConnection {
+    pub fn mark_broken(mut self) {
+        if let Some(guard) = self.guard.take() {
+            guard.mark_broken();
+        }
+    }
+}
+
+impl Deref for PooledDaemonConnection {
+    type Target = PooledConnectionGuard;
+
+    fn deref(&self) -> &Self::Target {
+        self.guard.as_ref().expect("only drop takes the guard")
+    }
+}
+
+impl DerefMut for PooledDaemonConnection {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.guard.as_mut().expect("only drop takes the guard")
+    }
+}
+
+impl Drop for PooledDaemonConnection {
+    fn drop(&mut self) {
+        let current_pool = self.current_pool.lock();
+        if let Some(guard) = self.guard.take()
+            && !Arc::ptr_eq(&self.pool, &current_pool)
+        {
+            guard.mark_broken();
+        }
+    }
+}
+
+async fn close_idle_connections(pool: &ConnectionPool) {
+    while pool.stats().await.0 > 0
+        && let Ok(connection) = pool.acquire().await
+    {
+        connection.mark_broken();
+    }
+}
+
 #[derive(Clone)]
 pub struct LocalNixStore {
     socket_path: PathBuf,
     pool_size: usize,
-    pool: Arc<Mutex<ConnectionPool>>,
-    retired_pools: Arc<tokio::sync::Mutex<Vec<ConnectionPool>>>,
+    pool: Arc<Mutex<Arc<ConnectionPool>>>,
     metadata_lookup_daemon_connection_semaphore: Arc<Semaphore>,
     pub(crate) untrusted_outputs: UntrustedOutputs,
 }
@@ -173,11 +220,10 @@ impl LocalNixStore {
         Ok(Self {
             socket_path: PathBuf::from(socket_path),
             pool_size,
-            pool: Arc::new(Mutex::new(ConnectionPool::new(
+            pool: Arc::new(Mutex::new(Arc::new(ConnectionPool::new(
                 socket_path,
                 build_pool_config(pool_size),
-            ))),
-            retired_pools: Arc::default(),
+            )))),
             metadata_lookup_daemon_connection_semaphore: Arc::new(Semaphore::new(DAEMON_LOOKUPS)),
             untrusted_outputs: UntrustedOutputs::default(),
         })
@@ -196,17 +242,11 @@ impl LocalNixStore {
         })
     }
 
-    pub(crate) async fn distrust_store_path(&self, store_path: &str) -> Result<()> {
-        let paths = [store_path.to_owned()];
-        drop(self.untrusted_outputs.claim(&paths).await?);
-        Ok(())
-    }
-
     pub(crate) async fn delete_early_build_outputs(
         &self,
         store_paths: &[String],
     ) -> Result<(), ReturnJobError> {
-        for wait in DELETE_RETRY_WAIT_MILLISECONDS {
+        for (failed_tries, wait) in DELETE_RETRY_WAIT_MILLISECONDS.into_iter().enumerate() {
             let Err(error) = self
                 .try_delete_early_build_outputs_and_referrers(store_paths)
                 .await
@@ -217,7 +257,9 @@ impl LocalNixStore {
                 error = format!("{error:#}"),
                 "The worker failed to delete the outputs of a build that ran before the inputs were saved. The worker retries."
             );
-            self.reset_connection_pool().await;
+            if failed_tries == 0 {
+                self.reset_connection_pool().await;
+            }
             tokio::time::sleep(Duration::from_millis(wait)).await;
         }
         self.try_delete_early_build_outputs_and_referrers(store_paths)
@@ -236,10 +278,12 @@ impl LocalNixStore {
         if valid.is_empty() {
             return Ok(());
         }
-        let deleted = self.with_referrers(valid).await?;
-        self.delete_store_paths(&deleted).await?;
-        let deleted: Vec<String> = deleted.into_iter().collect();
-        self.untrusted_outputs.remove_store_paths(&deleted);
+        let paths_to_delete = self.with_referrers(valid).await?;
+        let claim = self
+            .untrusted_outputs
+            .claim_for_deletion(&paths_to_delete)?;
+        self.delete_store_paths(&paths_to_delete).await?;
+        claim.commit_inputs();
         Ok(())
     }
 
@@ -306,24 +350,13 @@ impl LocalNixStore {
     /// The Nix daemon keeps a garbage collection root for each path a connection used until that connection closes.
     pub async fn reset_connection_pool(&self) {
         let pool = ConnectionPool::new(&self.socket_path, build_pool_config(self.pool_size));
-        let replaced = std::mem::replace(&mut *self.pool.lock(), pool);
-        let mut retired_pools = self.retired_pools.lock().await;
-        retired_pools.push(replaced);
-        for pool in std::mem::take(&mut *retired_pools) {
-            while pool.stats().await.0 > 0
-                && let Ok(connection) = pool.acquire().await
-            {
-                connection.mark_broken();
-            }
-            if pool.stats().await.1 > 0 {
-                retired_pools.push(pool);
-            }
-        }
+        let replaced = std::mem::replace(&mut *self.pool.lock(), Arc::new(pool));
+        close_idle_connections(&replaced).await;
     }
 
     async fn acquire_lookup_permit_and_connection(
         &self,
-    ) -> Result<(SemaphorePermit<'_>, PooledConnectionGuard)> {
+    ) -> Result<(SemaphorePermit<'_>, PooledDaemonConnection)> {
         let permit = self
             .metadata_lookup_daemon_connection_semaphore
             .acquire()
@@ -340,16 +373,21 @@ impl LocalNixStore {
             .await
     }
 
-    pub async fn acquire(&self) -> Result<PooledConnectionGuard> {
+    pub async fn acquire(&self) -> Result<PooledDaemonConnection> {
         let pool = self.pool.lock().clone();
-        tokio::time::timeout(POOL_ACQUIRE_TIMEOUT, pool.acquire())
+        let guard = tokio::time::timeout(POOL_ACQUIRE_TIMEOUT, pool.acquire())
             .await
             .map_err(|_| {
                 anyhow::anyhow!(
                     "acquire daemon connection: timed out after {POOL_ACQUIRE_TIMEOUT:?}"
                 )
             })?
-            .map_err(|e| anyhow::anyhow!("acquire daemon connection: {e}"))
+            .map_err(|e| anyhow::anyhow!("acquire daemon connection: {e}"))?;
+        Ok(PooledDaemonConnection {
+            guard: Some(guard),
+            pool,
+            current_pool: Arc::clone(&self.pool),
+        })
     }
 
     /// `is_valid_path` is the authoritative check for a parent the daemon will accept.
@@ -521,6 +559,9 @@ impl LocalNixStore {
                 return Err(ReturnJobError::EarlyOutputDeleteFailed(anyhow::anyhow!("An early build whose inputs were never committed already registered different content at store path {path}. The worker can retry the download.")).into());
             }
             self.untrusted_outputs.remove_store_paths(imported);
+            self.untrusted_outputs
+                .filter_store_paths_used_by_early_build(imported)
+                .map_err(ReturnJobError::EarlyOutputDeleteFailed)?;
         }
         Ok(())
     }
@@ -786,6 +827,7 @@ impl PathMetaSource for LocalNixStore {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::executor::early_build_tests::{EarlyBuildTest, target_output};
     use gradient_daemon::mock::MockBackend;
     use gradient_daemon::mock::nar::{NarFile, encode};
     use harmonia_protocol::daemon::{
@@ -1249,6 +1291,31 @@ pub(crate) mod tests {
         })
         .await;
         assert_eq!(again.ok(), Some(true));
+    }
+
+    #[tokio::test]
+    async fn retries_of_one_deletion_replace_the_connection_pool_only_once() {
+        let test = EarlyBuildTest::new().await;
+        test.stop_after_early_build().await;
+        let daemon = &test.fixture.daemon;
+        daemon.refuse_delete.store(true, Ordering::Relaxed);
+        let store = &test.executor.store;
+        let first_pool = store.pool.lock().clone();
+        let outputs = [target_output()];
+
+        let (deleted, second_pool) =
+            tokio::join!(store.delete_early_build_outputs(&outputs), async {
+                test.fixture
+                    .server
+                    .wait_for_message_condition(|_| daemon.count("collect_garbage") == 2)
+                    .await;
+                store.pool.lock().clone()
+            });
+
+        assert!(deleted.is_err());
+        assert_eq!(daemon.count("collect_garbage"), 4);
+        assert!(!Arc::ptr_eq(&first_pool, &second_pool));
+        assert!(Arc::ptr_eq(&second_pool, &store.pool.lock()));
     }
 
     #[tokio::test]
