@@ -14,7 +14,7 @@ use tokio::task::JoinHandle;
 use tracing::{Instrument as _, info, warn};
 
 use gradient_db::DbContext;
-use gradient_db::scheduling::build_claim::waiting_build_ids_without_compile_cache;
+use gradient_db::scheduling::build_claim::query_builds_without_compile_cache;
 use gradient_db::scheduling::build_input_closure::{
     ClosureQueryRow, copy_input_store_paths_to_builds, input_closure_rows_after_commit,
     read_derivation_closure_rows_for_builds,
@@ -72,7 +72,7 @@ impl Scheduler {
         }
         self.assign_missing_input_closure(worker_id, &mut assignments_to_send, missing_inputs)
             .await;
-        self.clear_compile_cache_if_waiter_disabled(&mut assignments_to_send)
+        self.remove_compile_cache_before_worker(&mut assignments_to_send)
             .await;
         kept.extend(assignments_to_send);
         kept.sort_unstable_by_key(|(position, _)| *position);
@@ -458,7 +458,7 @@ impl Scheduler {
         assign_won_build_inputs(kept, missing);
     }
 
-    async fn clear_compile_cache_if_waiter_disabled(&self, kept: &mut [(usize, Assignment)]) {
+    async fn remove_compile_cache_before_worker(&self, kept: &mut [(usize, Assignment)]) {
         let mut cached: Vec<(DerivationBuildId, &mut Option<CompileCache>)> = kept
             .iter_mut()
             .filter_map(|(_, assignment)| {
@@ -479,15 +479,15 @@ impl Scheduler {
             .iter()
             .map(|(shared_build, _)| *shared_build)
             .collect();
-        let switched_off =
-            waiting_build_ids_without_compile_cache(&self.db.worker_db, &shared_builds)
+        let builds_without_compile_cache =
+            query_builds_without_compile_cache(&self.db.worker_db, &shared_builds)
                 .await
                 .unwrap_or_else(|error| {
-                    warn!(%error, "The scheduler failed to check whether all tasks that wait for a build have the compile cache switch on. The worker receives the builds without the compile cache.");
+                    warn!(%error, "The scheduler failed to check whether the builds can use the compile cache. Workers get the builds without the compile cache.");
                     shared_builds.into_iter().collect()
                 });
         for (shared_build, compile_cache) in &mut cached {
-            if switched_off.contains(shared_build) {
+            if builds_without_compile_cache.contains(shared_build) {
                 **compile_cache = None;
             }
         }

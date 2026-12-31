@@ -12,6 +12,7 @@ use crate::status::logging::record_phase_events_for_build_workers;
 use crate::status::{TransitionChange, emit_transition_effects, enqueue_log_finalize};
 use chrono::NaiveDateTime;
 use gradient_entity::build::BuildStatus;
+use gradient_entity::build_attempt::AttemptFailureReason;
 use gradient_entity::dispatched_job::Model as MDispatchedJob;
 use gradient_entity::evaluation::EvaluationStatus;
 use gradient_entity::ids::{DerivationBuildId, DerivationId, DispatchedJobId, WorkerConnectionId};
@@ -93,19 +94,23 @@ JOIN build_job bj ON bj.evaluation = dj.evaluation_id AND bj.derivation = db.der
         params = [SharedBuildIds(64)];
 }
 
-fn waiting_build_ids_without_compile_cache_sql() -> String {
+fn query_builds_without_compile_cache_sql() -> String {
     format!(
-        "SELECT DISTINCT bj.derivation_build AS id FROM build_job bj \
+        "SELECT bj.derivation_build AS id FROM build_job bj \
          JOIN evaluation e ON e.id = bj.evaluation \
          LEFT JOIN task t ON t.id = e.task \
          WHERE bj.derivation_build = ANY($1::uuid[]) AND e.status NOT IN ({}) \
-           AND NOT coalesce(t.enable_compile_cache, false)",
-        crate::sql::status::eval_in(&EvaluationStatus::TERMINAL)
+           AND NOT coalesce(t.enable_compile_cache, false) \
+         UNION \
+         SELECT ba.derivation_build FROM build_attempt ba \
+         WHERE ba.derivation_build = ANY($1::uuid[]) AND ba.reason = {}",
+        crate::sql::status::eval_in(&EvaluationStatus::TERMINAL),
+        AttemptFailureReason::WorkerLost as i32
     )
 }
 
 crate::sql_fn! {
-    WAITING_BUILD_IDS_WITHOUT_COMPILE_CACHE = waiting_build_ids_without_compile_cache_sql,
+    QUERY_BUILDS_WITHOUT_COMPILE_CACHE = query_builds_without_compile_cache_sql,
         params = [SharedBuildIds(64)];
 }
 
@@ -402,11 +407,11 @@ async fn insert_build_attempts(
     Ok(())
 }
 
-pub async fn waiting_build_ids_without_compile_cache(
+pub async fn query_builds_without_compile_cache(
     db: &impl ConnectionTrait,
     builds: &[DerivationBuildId],
 ) -> Result<HashSet<DerivationBuildId>, DbErr> {
-    build_ids_from_query(db, &WAITING_BUILD_IDS_WITHOUT_COMPILE_CACHE, builds).await
+    build_ids_from_query(db, &QUERY_BUILDS_WITHOUT_COMPILE_CACHE, builds).await
 }
 
 async fn aborted_derivation_build_ids(

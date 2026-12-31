@@ -12,6 +12,7 @@ use gradient_wire::types::{CompileCache, JobKind};
 use super::{A, A_OUT, CaseShapes, SchedulerCase, w_all};
 
 const W1: &str = "w1";
+const W2: &str = "w2";
 
 fn wanted_check(shape: Shape, evaluation: EvaluationId, enable_compile_cache: bool) -> Shape {
     shape
@@ -140,6 +141,33 @@ async fn a_queued_build_keeps_its_compile_cache_when_every_task_has_the_switch()
     ))
     .await;
     assert!(sent_compile_cache(&case, async || {}).await.is_some());
+    case.stop_actors_and_delete_test_database_without_final_checks()
+        .await;
+}
+
+#[tokio::test]
+async fn a_build_that_lost_its_worker_starts_again_without_the_compile_cache() {
+    let case = SchedulerCase::start(wanted_check(shape(), EvaluationId::now_v7(), true)).await;
+    let a = case.key(A).await;
+    let compile_cache_sent_to = async |worker| {
+        case.build_kick_pass().await;
+        let assignment = case
+            .request_job(worker, JobKind::Build)
+            .await
+            .expect("the scheduler offers the build");
+        let spec = assignment.job.build_spec().expect("a build is offered");
+        spec.compile_cache.clone()
+    };
+
+    case.connect(W1, w_all()).await;
+    case.admit_startable_moves().await;
+    assert!(compile_cache_sent_to(W1).await.is_some());
+    case.report_building(W1, &a).await;
+    case.disconnect(W1).await;
+    case.settled().await;
+
+    case.connect(W2, w_all()).await;
+    assert_eq!(compile_cache_sent_to(W2).await, None);
     case.stop_actors_and_delete_test_database_without_final_checks()
         .await;
 }
