@@ -21,7 +21,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Poll, ready};
 use tokio::io::{AsyncRead, AsyncReadExt as _, BufReader, ReadBuf};
-use tokio::sync::mpsc;
+
 use tokio::task::{JoinHandle, JoinSet};
 
 pub fn file_hash_sri(bytes: &[u8]) -> String {
@@ -326,7 +326,7 @@ impl<R: AsyncRead + Unpin> AsyncRead for Sha256AndByteCountReaderWithClaimedSize
 const NIX32_HASH_PART_CHARACTER_LENGTH: usize = 32;
 const MAX_REMEMBERED_HASH_PARTS: usize = 65_536;
 const SHA256_THREAD_MIN_NAR_SIZE: u64 = 8 * 1024 * 1024;
-const CHUNKS_BETWEEN_THREADS: usize = 4;
+const HASH_BATCH_BYTES: usize = 1024 * 1024;
 const NAR_CHUNK_BYTES: usize = 256 * 1024;
 
 /// The last 31 bytes of the previous chunk stay in the buffer, so the scanner can also find hash parts that span two chunks. The scanner can check each 32-byte window in reverse, starting at its last byte. The first byte outside the nix32 alphabet is the signal for the scanner to skip every window that contains it, so most bytes can go unread.
@@ -619,48 +619,59 @@ struct CompressedNarMeasurements {
     nar_size: u64,
 }
 
-enum NarHasher {
-    Inline(Context),
-    Thread {
-        chunks: mpsc::Sender<Bytes>,
-        hash: JoinHandle<Context>,
-    },
+struct NarHasher {
+    hash: Context,
+    running: Option<JoinHandle<Context>>,
+    waiting: Vec<Bytes>,
+    waiting_bytes: usize,
 }
 
 impl NarHasher {
-    fn move_to_thread(&mut self) {
-        let Self::Inline(hash) = self else {
-            return;
-        };
-        let mut hash = std::mem::replace(hash, Context::new(Algorithm::SHA256));
-        let (chunks, mut received) = mpsc::channel::<Bytes>(CHUNKS_BETWEEN_THREADS);
-        *self = Self::Thread {
-            chunks,
-            hash: tokio::task::spawn_blocking(move || {
-                while let Some(chunk) = received.blocking_recv() {
-                    hash.update(&chunk);
-                }
-                hash
-            }),
-        };
+    fn new() -> Self {
+        Self {
+            hash: Context::new(Algorithm::SHA256),
+            running: None,
+            waiting: Vec::new(),
+            waiting_bytes: 0,
+        }
     }
 
     async fn feed(&mut self, chunk: Bytes) -> anyhow::Result<()> {
-        match self {
-            Self::Inline(hash) => hash.update(&chunk),
-            Self::Thread { chunks, .. } => chunks.send(chunk).await?,
+        self.waiting_bytes += chunk.len();
+        self.waiting.push(chunk);
+        if self.waiting_bytes >= HASH_BATCH_BYTES {
+            self.hash_waiting_chunks().await?;
         }
         Ok(())
     }
 
-    async fn finish(self) -> anyhow::Result<Context> {
-        Ok(match self {
-            Self::Inline(hash) => hash,
-            Self::Thread { chunks, hash } => {
-                drop(chunks);
-                hash.await?
+    async fn hash_waiting_chunks(&mut self) -> anyhow::Result<()> {
+        self.wait_for_running().await?;
+        let mut hash = std::mem::replace(&mut self.hash, Context::new(Algorithm::SHA256));
+        let chunks = std::mem::take(&mut self.waiting);
+        self.waiting_bytes = 0;
+        self.running = Some(tokio::task::spawn_blocking(move || {
+            for chunk in chunks {
+                hash.update(&chunk);
             }
-        })
+            hash
+        }));
+        Ok(())
+    }
+
+    async fn wait_for_running(&mut self) -> anyhow::Result<()> {
+        if let Some(running) = self.running.take() {
+            self.hash = running.await?;
+        }
+        Ok(())
+    }
+
+    async fn finish(mut self) -> anyhow::Result<Context> {
+        self.wait_for_running().await?;
+        for chunk in self.waiting {
+            self.hash.update(&chunk);
+        }
+        Ok(self.hash)
     }
 }
 
@@ -672,7 +683,7 @@ async fn hash_compressed_nar_stream<R: AsyncRead + Unpin>(
     let mut decoder = nar_reader_from_zstd(BufReader::new(
         Sha256AndByteCountReaderWithClaimedSizeLimit::new(compressed, file_size_limit),
     ));
-    let mut hasher = NarHasher::Inline(Context::new(Algorithm::SHA256));
+    let mut hasher = NarHasher::new();
     let mut nar_size = 0;
     let mut decoded = BytesMut::new();
     loop {
@@ -698,9 +709,10 @@ async fn hash_compressed_nar_stream<R: AsyncRead + Unpin>(
         nar_size += chunk.len() as u64;
         on_nar_chunk(&chunk, nar_size)?;
         if nar_size > SHA256_THREAD_MIN_NAR_SIZE {
-            hasher.move_to_thread();
+            hasher.feed(chunk).await?;
+        } else {
+            hasher.hash.update(&chunk);
         }
-        hasher.feed(chunk).await?;
         tokio::task::yield_now().await;
     }
 
@@ -713,7 +725,6 @@ async fn hash_compressed_nar_stream<R: AsyncRead + Unpin>(
     })
 }
 
-/// The background task can execute during file upload to the server. The task can exit early on drop of this value.
 pub struct CompressedNarCheck {
     digest: JoinSet<Option<NarDigest>>,
     nar_size_limit: Arc<AtomicU64>,
