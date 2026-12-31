@@ -8,14 +8,14 @@ import { ChangeDetectionStrategy, Component, OnInit, computed, inject, signal } 
 import { FormsModule } from '@angular/forms';
 import { SlicePipe } from '@angular/common';
 import { ActivatedRoute } from '@angular/router';
-import { Observable, forkJoin } from 'rxjs';
+import { Observable, forkJoin, map, of, switchMap } from 'rxjs';
 import { BreadcrumbsService } from '@core/services/breadcrumbs.service';
 import { NotifyService } from '@core/services/notify.service';
 import { CanComponentDeactivate } from '@core/guards/unsaved-changes.guard';
 import { TasksService } from '@core/services/tasks.service';
 import { apiErrorMessage } from '@core/services/api.service';
 import { injectTaskAccessData, injectTaskAccessTo } from '@core/resolvers/inject-access';
-import { AttributeRulesResponse, ConfiguredPathRule, PathChangeRule, PathRule } from '@core/models';
+import { AttributeRulesResponse, ConfiguredPathRule, PatchTaskRequest, PathChangeRule, PathRule, TaskResponse } from '@core/models';
 import {
   BadgeComponent,
   ButtonComponent,
@@ -55,6 +55,27 @@ const ATTRIBUTES_PER_PAGE = 25;
 interface AttributeRuleCard {
   attributes: string[];
   rules: ConfiguredPathRule[];
+}
+
+const pathRuleKey = ({ attributes, path }: ConfiguredPathRule): string => `${attributes.join(',')} ${path}`;
+
+function replacePathRule(rules: ConfiguredPathRule[], changed: ConfiguredPathRule): ConfiguredPathRule[] | null {
+  const replaced = rules.map(pathRuleKey).lastIndexOf(pathRuleKey(changed));
+  return replaced < 0 ? null : rules.map((rule, index) => (index === replaced ? changed : rule));
+}
+
+function replaceOrAppendPathRule(rules: ConfiguredPathRule[], saved: ConfiguredPathRule): ConfiguredPathRule[] {
+  const replaced = replacePathRule(rules, saved);
+  if (replaced) return replaced;
+  const afterWildcard = rules.map(({ attributes }) => attributes.join(',')).lastIndexOf(saved.attributes.join(',')) + 1 || rules.length;
+  return [...rules.slice(0, afterWildcard), saved, ...rules.slice(afterWildcard)];
+}
+
+function mergeWildcardsWithServer(loaded: string[], edited: string[], current: string[]): string[] {
+  return [
+    ...edited.filter((wildcard) => !loaded.includes(wildcard) || current.includes(wildcard)),
+    ...current.filter((wildcard) => !loaded.includes(wildcard) && !edited.includes(wildcard)),
+  ];
 }
 
 @Component({
@@ -113,6 +134,7 @@ export class TaskAttributeRulesComponent implements OnInit, CanComponentDeactiva
     disableFileTaskEditing(this.taskEditAccess(), !!this.taskAccessData()?.task?.source_repository),
   );
   skipForm = { patterns: '' };
+  private loadedAutoLearnWildcards: string[] = [];
   savingSkipAttributes = signal(false);
   readonly unsaved = unsavedChanges(() => this.skipForm, 'Skip Rules');
 
@@ -194,8 +216,7 @@ export class TaskAttributeRulesComponent implements OnInit, CanComponentDeactiva
       }),
     ).subscribe({
       next: ({ task, attributes }) => {
-        this.skipForm = { patterns: task.auto_learn_wildcards.join(',') };
-        this.unsaved.mark();
+        this.setAutoLearnWildcards(task.auto_learn_wildcards);
         this.pathRules.set(task.skip_path_rules);
         this.attributes.set(attributes);
         this.loading.set(false);
@@ -207,38 +228,60 @@ export class TaskAttributeRulesComponent implements OnInit, CanComponentDeactiva
     });
   }
 
+  private setAutoLearnWildcards(wildcards: string[]): void {
+    this.loadedAutoLearnWildcards = wildcards;
+    this.skipForm = { patterns: wildcards.join(',') };
+    this.unsaved.mark();
+  }
+
+  private updateTaskRules<T extends PatchTaskRequest | null>(change: (task: TaskResponse) => T): Observable<T> {
+    return this.tasksService.getTaskInfo(this.projectName, this.taskName).pipe(
+      map(change),
+      switchMap((changed) => {
+        const update: Observable<unknown> = changed ? this.tasksService.updateTask(this.projectName, this.taskName, changed) : of(null);
+        return update.pipe(map(() => changed));
+      }),
+    );
+  }
+
   saveAutoLearnWildcards(): void {
     if (this.savingSkipAttributes() || !this.unsaved.changed() || this.skipPatternsError) return;
     if (!this.accessService.isWritable(this.skipAttributesAccess())) return;
     const { patterns } = this.skipForm;
+    const edited = patterns ? patterns.split(',') : [];
     this.savingSkipAttributes.set(true);
-    this.tasksService
-      .updateTask(this.projectName, this.taskName, {
-        auto_learn_wildcards: patterns ? patterns.split(',') : [],
-      })
-      .subscribe({
-        next: () => {
-          this.savingSkipAttributes.set(false);
-          this.unsaved.mark();
-          this.notify.success('Task settings saved');
-          this.loadAttributes();
-        },
-        error: (error: unknown) => {
-          this.savingSkipAttributes.set(false);
-          this.notify.failure('Failed to save settings.', error);
-        },
-      });
+    this.updateTaskRules((task) => ({
+      auto_learn_wildcards: mergeWildcardsWithServer(this.loadedAutoLearnWildcards, edited, task.auto_learn_wildcards),
+    })).subscribe({
+      next: ({ auto_learn_wildcards }) => {
+        this.savingSkipAttributes.set(false);
+        this.setAutoLearnWildcards(auto_learn_wildcards);
+        this.notify.success('Task settings saved');
+        this.loadAttributes();
+      },
+      error: (error: unknown) => {
+        this.savingSkipAttributes.set(false);
+        this.notify.failure('Failed to save settings.', error);
+      },
+    });
   }
 
   savePathRules(changed: ConfiguredPathRule, rule: PathChangeRule): void {
     if (this.saving() || changed.rule === rule) return;
-    const rules = this.pathRules().map((current) => (current === changed ? { ...current, rule } : current));
     this.saving.set(true);
-    this.tasksService.updateTask(this.projectName, this.taskName, { skip_path_rules: rules }).subscribe({
-      next: () => {
+    this.updateTaskRules((task) => {
+      this.pathRules.set(task.skip_path_rules);
+      const skip_path_rules = replacePathRule(task.skip_path_rules, { ...changed, rule });
+      return skip_path_rules && { skip_path_rules };
+    }).subscribe({
+      next: (saved) => {
         this.saving.set(false);
-        this.pathRules.set(rules);
-        this.notify.success('Rule saved');
+        if (saved) {
+          this.pathRules.set(saved.skip_path_rules);
+          this.notify.success('Rule saved');
+        } else {
+          this.notify.failure('Someone deleted this rule after the page opened. Nothing saved.', null);
+        }
         this.loadAttributes();
       },
       error: (error: unknown) => {
@@ -250,7 +293,7 @@ export class TaskAttributeRulesComponent implements OnInit, CanComponentDeactiva
   }
 
   deletePathRule(deleted: ConfiguredPathRule): void {
-    const rules = this.pathRules().filter((current) => current !== deleted);
+    const deletedKey = pathRuleKey(deleted);
     this.confirm
       .confirm({
         title: 'Delete Path Rule',
@@ -258,10 +301,11 @@ export class TaskAttributeRulesComponent implements OnInit, CanComponentDeactiva
         consequence: 'Learned results then decide about changes under this path, if Gradient learned any.',
         confirmLabel: 'Delete',
         failure: 'Failed to delete the rule.',
-        action: () => this.tasksService.updateTask(this.projectName, this.taskName, { skip_path_rules: rules }),
+        action: () =>
+          this.updateTaskRules((task) => ({ skip_path_rules: task.skip_path_rules.filter((rule) => pathRuleKey(rule) !== deletedKey) })),
       })
-      .subscribe(() => {
-        this.pathRules.set(rules);
+      .subscribe(({ skip_path_rules }) => {
+        this.pathRules.set(skip_path_rules);
         this.notify.success('Rule deleted');
         this.loadAttributes();
       });
@@ -357,16 +401,11 @@ export class TaskAttributeRulesComponent implements OnInit, CanComponentDeactiva
   private saveAddedPathRule(): void {
     if (this.saving()) return;
     const added: ConfiguredPathRule = { attributes: this.newRule.attributes.split(','), path: this.normalizedNewRulePath, rule: this.newRule.rule };
-    const rules = [...this.pathRules()];
-    const wildcards = rules.map((rule) => this.joinWildcardPatterns(rule.attributes));
-    const replaced = rules.map((rule, index) => `${wildcards[index]} ${rule.path}`).lastIndexOf(`${this.newRule.attributes} ${added.path}`);
-    if (replaced >= 0) rules[replaced] = added;
-    else rules.splice(wildcards.lastIndexOf(this.newRule.attributes) + 1 || rules.length, 0, added);
     this.saving.set(true);
-    this.tasksService.updateTask(this.projectName, this.taskName, { skip_path_rules: rules }).subscribe({
-      next: () => {
+    this.updateTaskRules((task) => ({ skip_path_rules: replaceOrAppendPathRule(task.skip_path_rules, added) })).subscribe({
+      next: ({ skip_path_rules }) => {
         this.saving.set(false);
-        this.pathRules.set(rules);
+        this.pathRules.set(skip_path_rules);
         this.newPathRuleTarget.set(null);
         this.notify.success('Rule saved');
         this.loadAttributes();
