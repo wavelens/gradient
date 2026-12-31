@@ -228,6 +228,7 @@ mod tests {
             critical_path_seconds: 0.0,
             chain: gradient_pool::score::ChainRank::default(),
             closure_size: Some(42),
+            closure_size_already_stored: true,
             prefer_local_build: true,
             is_fixed_output: false,
             estimate: BuildEstimate::fixed(Some(900), None, 7),

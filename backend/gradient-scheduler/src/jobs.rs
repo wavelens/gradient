@@ -114,7 +114,10 @@ impl PendingEvalJob {
     }
 }
 
-fn outputs_present(local_store: Option<&WorkerStorePathBloomFilter>, job: &PendingJob) -> bool {
+pub(crate) fn outputs_present(
+    local_store: Option<&WorkerStorePathBloomFilter>,
+    job: &PendingJob,
+) -> bool {
     let outputs = job.output_path_bloom_filter_probe_words_after_store_path_mapping();
     !outputs.is_empty() && outputs.iter().all(|words| store_holds(local_store, *words))
 }
@@ -178,6 +181,7 @@ pub struct PendingComputeJob {
     pub critical_path_seconds: f64,
     pub chain: ChainRank,
     pub closure_size: Option<i64>,
+    pub closure_size_already_stored: bool,
     pub prefer_local_build: bool,
     pub is_fixed_output: bool,
     pub estimate: BuildEstimate,
@@ -242,6 +246,11 @@ pub fn sbom_outputs_job_key(
 }
 
 impl PendingComputeJob {
+    pub fn output_paths(&self) -> Vec<String> {
+        let outputs = self.job.build.outputs.iter();
+        outputs.map(|output| output.path.clone()).collect()
+    }
+
     pub fn job_key(&self) -> String {
         match self.derivation_build {
             Some(shared_build) => build_job_key(shared_build),
@@ -2514,6 +2523,63 @@ impl JobTracker {
         }
 
         worker_ctx
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "arg-heavy; refactor tracked in #503"
+    )]
+    pub(crate) fn queued_build_scores_higher(
+        &self,
+        worker_id: &str,
+        job_id: &str,
+        job: &PendingJob,
+        missing_inputs: &WorkerJobScore,
+        policy: &dyn ScoringPolicy,
+        instance: &gradient_pool::score::InstanceContext,
+        local_store: Option<&WorkerStorePathBloomFilter>,
+        authorized: &ProjectAccess,
+        caps: Option<&WorkerCaps>,
+    ) -> bool {
+        if self.count_eligible_queued_jobs(worker_id, &JobKind::Build) == 0 {
+            return false;
+        }
+        let shares = self.project_work_shares(policy, instance);
+        let rejected = self.rejected_job_ids(worker_id, Instant::now());
+        let alone = WorkerContext {
+            rejected_job_ids: Some(&rejected),
+            ..worker_context_of(Some(worker_id), caps)
+        };
+        let worker_ctx = self.beside_waiting_build(worker_id, alone, caps);
+        let own = self.score_job(
+            job_id,
+            job,
+            missing_inputs,
+            &shares,
+            policy,
+            instance,
+            &worker_ctx,
+            &[],
+            gradient_types::now(),
+        );
+        !wins(&own)
+            || self
+                .score_candidates(
+                    worker_id,
+                    local_store,
+                    authorized,
+                    caps,
+                    &JobKind::Build,
+                    &shares,
+                    policy,
+                    instance,
+                    &worker_ctx,
+                    &[],
+                    false,
+                    1,
+                )
+                .iter()
+                .any(|(_, queued)| wins(queued) && queued.total > own.total)
     }
 
     fn ram_mb_beside_waiting_build(&self, worker_id: &str, job_id: &str, needed_mb: u64) -> u64 {
@@ -5289,6 +5355,7 @@ mod tests {
             critical_path_seconds: 0.0,
             chain: ChainRank::default(),
             closure_size: None,
+            closure_size_already_stored: false,
             prefer_local_build: false,
             is_fixed_output: false,
             estimate: Default::default(),

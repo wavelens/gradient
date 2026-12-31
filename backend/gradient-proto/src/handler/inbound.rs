@@ -31,7 +31,7 @@ use gradient_wire::messages::{
     ServerMessage,
 };
 use gradient_wire::types::{
-    BuildProgressPhase as WireBuildProgressPhase, EvalProgress as WireEvalProgress,
+    BuildProgressPhase as WireBuildProgressPhase, BuildStage, EvalProgress as WireEvalProgress,
     EvalShardOutcome, ExecMetrics, FinishedShard, ImportOutcome, check_phase,
 };
 use gradient_wire::worker_store_path_bloom_filter::{
@@ -721,6 +721,25 @@ impl<'a> InboundContext<'a> {
                 update_number,
             } => {
                 if update_number == 0 {
+                    let succeeded = match update {
+                        JobUpdateKind::Stage(BuildStage::Upload) => Some(true),
+                        JobUpdateKind::EarlyBuildFailed => Some(false),
+                        _ => None,
+                    };
+                    if let Some(succeeded) = succeeded
+                        && let Ok(assignment_id) = assignment_id.parse()
+                        && self
+                            .scheduler
+                            .build_ended_before_commit(
+                                self.peer_id,
+                                &job_id,
+                                assignment_id,
+                                succeeded,
+                            )
+                            .await
+                    {
+                        return true;
+                    }
                     match self.owned(&job_id, &assignment_id).await {
                         Ok(Some(_)) => {}
                         Ok(None) => return true,
@@ -2801,6 +2820,7 @@ pub(in crate::handler) mod fixture {
             critical_path_seconds: 0.0,
             chain: gradient_pool::score::ChainRank::default(),
             closure_size: None,
+            closure_size_already_stored: false,
             prefer_local_build: false,
             is_fixed_output: false,
             estimate: Default::default(),

@@ -14,7 +14,7 @@ use futures::future::BoxFuture;
 use gradient_db::connection::find_sessions_with_transaction_older_than;
 use gradient_db::context::TransactionBlockedParents;
 use gradient_db::exec_jobs::continuations::increment_finished_result_save_attempt;
-use gradient_db::graph::can_start::{ParentWithPendingInput, find_startable_parent_builds};
+use gradient_db::graph::can_start::{ParentWithPendingInputs, find_startable_parent_builds};
 use gradient_db::graph::consistency::BuildGraphConsistencyCheckStep;
 use gradient_db::graph::repair::{
     RepairReport, RepairScope, RepairStep, log_repair_progress, next_repair_step,
@@ -1548,7 +1548,12 @@ async fn write_report_batch(
             .iter()
             .map(|(_, derivation)| *derivation)
             .collect();
-        let parents = find_startable_parent_builds(&scoped.worker_db, &derivations).await?;
+        let on_workers: Vec<DerivationId> = reports
+            .iter()
+            .flat_map(|report| report.other_derivations_on_worker.iter().copied())
+            .collect();
+        let parents =
+            find_startable_parent_builds(&scoped.worker_db, &derivations, &on_workers).await?;
         let substitute_logs = complete_reported_builds(
             &scoped,
             &derivations,
@@ -1571,7 +1576,7 @@ fn split_batch_result_into_replies(
     reports: &[QueuedBuildOutput],
     written_build_id_pairs: &[(DerivationBuildId, DerivationId)],
     substitute_logs: Vec<SubstituteLog>,
-    parents: Vec<ParentWithPendingInput>,
+    parents: Vec<ParentWithPendingInputs>,
 ) -> Vec<BuildOutputReportReply> {
     let derivation_id_by_build_id: HashMap<DerivationBuildId, DerivationId> =
         written_build_id_pairs.iter().copied().collect();
@@ -1579,14 +1584,6 @@ fn split_batch_result_into_replies(
         .into_iter()
         .map(|log| (log.shared_build, log))
         .collect();
-    let mut parents_by_pending_input: HashMap<DerivationId, Vec<ParentWithPendingInput>> =
-        HashMap::new();
-    for parent in parents {
-        parents_by_pending_input
-            .entry(parent.pending_input)
-            .or_default()
-            .push(parent);
-    }
 
     reports
         .iter()
@@ -1597,8 +1594,14 @@ fn split_batch_result_into_replies(
                 .collect(),
             parent_builds_ready_to_assign: derivation_id_by_build_id
                 .get(&report.shared_build)
-                .and_then(|derivation| parents_by_pending_input.remove(derivation))
-                .unwrap_or_default(),
+                .into_iter()
+                .flat_map(|derivation| {
+                    parents
+                        .iter()
+                        .filter(|parent| parent.pending_inputs.contains(derivation))
+                })
+                .cloned()
+                .collect(),
         })
         .collect()
 }

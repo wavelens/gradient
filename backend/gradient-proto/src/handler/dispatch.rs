@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use gradient_scheduler::cluster::Failure;
 use gradient_scheduler::jobs::{Assignment, AssignmentMessage, DispatchAction};
@@ -14,8 +14,9 @@ use gradient_scheduler::{ReportedTimeline, Scheduler};
 use gradient_types::ids::{DerivationBuildId, DispatchedJobId};
 use gradient_util::telemetry::{STATS, metric};
 use gradient_wire::messages::{BuildFailureKind, ClusterMembership, ServerMessage};
-use gradient_wire::types::{GradientCapabilities, Job};
+use gradient_wire::types::{CachedPath, GradientCapabilities, Job};
 use ractor::ActorRef;
+use sea_orm::DbErr;
 use tokio::sync::mpsc;
 use tracing::{Instrument as _, debug_span, info, warn};
 
@@ -313,6 +314,25 @@ async fn send_assign_job_with_capabilities(
     }
 }
 
+const COMMITTED_INPUT_LOOKUP_DELAYS: [Duration; 2] =
+    [Duration::from_millis(200), Duration::from_secs(1)];
+
+async fn query_build_input_cache_entries_with_retry(
+    handles: &SessionHandles,
+    request: &SharedBuildRequest,
+) -> Result<Vec<CachedPath>, DbErr> {
+    let requests = std::slice::from_ref(request);
+    let mut found = query_local_cache_entries_for_builds(handles, requests).await;
+    for delay in COMMITTED_INPUT_LOOKUP_DELAYS {
+        if found.is_ok() {
+            break;
+        }
+        tokio::time::sleep(delay).await;
+        found = query_local_cache_entries_for_builds(handles, requests).await;
+    }
+    Ok(found?.remove(&request.derivation_build).unwrap_or_default())
+}
+
 async fn send_inputs_committed(session: &DispatchSession, assignment: Assignment) -> bool {
     if session.writer.version() < gradient_wire::JOB_LIMITS_SINCE {
         return true;
@@ -340,16 +360,21 @@ async fn send_inputs_committed(session: &DispatchSession, assignment: Assignment
         project: assignment.project_id,
         paths: committed_input_paths,
     };
-    let paths = match query_local_cache_entries_for_builds(
-        &session.handles,
-        std::slice::from_ref(&request),
-    )
-    .await
-    {
-        Ok(mut found) => found.remove(&request.derivation_build).unwrap_or_default(),
+    let paths = match query_build_input_cache_entries_with_retry(&session.handles, &request).await {
+        Ok(paths) => paths,
         Err(error) => {
-            warn!(peer_id = %session.peer_id, %job_id, %error, "The server failed to look up the cache entries for the committed inputs. The worker got a commit message without them and fetched the inputs itself.");
-            Vec::new()
+            warn!(peer_id = %session.peer_id, %job_id, %error, "The server can't look up the cache entries of the committed inputs. It takes the build back from the worker and queues it again.");
+            let sent = abort_and_remove_job(
+                session,
+                job_id.clone(),
+                COMMITTED_INPUT_LOOKUP_FAILED.to_owned(),
+            )
+            .await;
+            session
+                .scheduler
+                .withdraw_assignment(&session.peer_id, &job_id)
+                .await;
+            return sent;
         }
     };
     let committed = outbound_message(ServerMessage::InputsCommitted { job_id, paths }, &mapper);
@@ -386,6 +411,9 @@ async fn abort_running_job(
         .await;
     sent
 }
+
+const COMMITTED_INPUT_LOOKUP_FAILED: &str =
+    "The server can't look up the cache entries of the inputs";
 
 const UNMAPPABLE_STORE_PATHS: &str = "the project's store paths cannot be mapped";
 
@@ -612,6 +640,19 @@ mod tests {
             .expect("core actor");
         let mut job = early_assignment_job(row.project, build.id, vec![]);
         job.assignment_record.assignment_id = row.id;
+        attach_worker_with_claimed_build(&session, &job).await;
+
+        assert!(send_inputs_committed(&session, job).await);
+
+        let row = db.rows::<EDispatchedJob>().await.remove(0);
+        assert!(row.finished_at.is_some());
+        assert_eq!(row.outcome, Some(DispatchedJobOutcome::Failed));
+        let build = db.rows::<EDerivationBuild>().await.remove(0);
+        assert_eq!(build.status, BuildStatus::FailedTransient);
+        db.finish().await;
+    }
+
+    async fn attach_worker_with_claimed_build(session: &DispatchSession, job: &Assignment) {
         let (port, _signals) = mpsc::unbounded_channel();
         session
             .scheduler
@@ -625,7 +666,7 @@ mod tests {
                 Arc::new(port),
                 vec![Reattached::single(
                     job.job_id().to_owned(),
-                    row.id,
+                    job.assignment_id(),
                     job.pending.clone(),
                 )],
                 ConnectionFacts {
@@ -637,14 +678,70 @@ mod tests {
             )
             .await
             .expect("the worker registers");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_failed_lookup_of_the_committed_inputs_queues_the_build_again() {
+        let db = shape()
+            .evaluation(EvaluationId::now_v7())
+            .evaluation_status(EvaluationStatus::Building)
+            .into_cache(CacheId::now_v7())
+            .derivation(&format!("/nix/store/{}-a.drv", "1".repeat(32)))
+            .inputs_recorded()
+            .probed()
+            .drv_cached()
+            .entry_point("packages.x86_64-linux.a")
+            .job()
+            .output(&"4".repeat(32))
+            .build_status(BuildStatus::Queued)
+            .open_assignment()
+            .into_database()
+            .await;
+        gradient_db::graph::can_start::recount_wanted(&db.connection())
+            .await
+            .unwrap();
+        let row = db.rows::<EDispatchedJob>().await.remove(0);
+        let build = db.rows::<EDerivationBuild>().await.remove(0);
+        let graph = Graph::new();
+        let state = TestState::new()
+            .worker_db(db.connection())
+            .web_db(db.connection())
+            .cache_db(sea_orm::DatabaseConnection::default())
+            .graph(Arc::clone(&graph));
+        let (mut session, mut sent) = make_dispatch_session(state, ActiveJobs::default()).await;
+        session.peer_id = row.worker_id.clone();
+        graph
+            .spawn(session.handles.db.clone(), None, None)
+            .await
+            .expect("graph writer");
+        session
+            .scheduler
+            .spawn_core(None)
+            .await
+            .expect("core actor");
+        let input = format!("/nix/store/{EXAMPLE_STORED_HASH}-b");
+        let mut job = early_assignment_job(row.project, build.id, vec![input]);
+        job.assignment_record.assignment_id = row.id;
+        job.assignment_record.job_id = row.job_id.clone().unwrap();
+        attach_worker_with_claimed_build(&session, &job).await;
 
         assert!(send_inputs_committed(&session, job).await);
 
+        assert!(matches!(
+            decode(sent.recv().await.unwrap()),
+            ServerMessage::AbortJob { job_id, .. } if Some(&job_id) == row.job_id.as_ref()
+        ));
+        assert!(
+            sent.try_recv().is_err(),
+            "no InputsCommitted without inputs"
+        );
         let row = db.rows::<EDispatchedJob>().await.remove(0);
         assert!(row.finished_at.is_some());
-        assert_eq!(row.outcome, Some(DispatchedJobOutcome::Failed));
-        let build = db.rows::<EDerivationBuild>().await.remove(0);
-        assert_eq!(build.status, BuildStatus::FailedTransient);
+        let queued = db.rows::<EDerivationBuild>().await.remove(0);
+        assert_eq!(
+            (queued.status, queued.attempt),
+            (BuildStatus::Queued, build.attempt)
+        );
         db.finish().await;
     }
 
@@ -708,8 +805,12 @@ mod tests {
             panic!("a commit is sent as InputsCommitted")
         };
         assert_eq!(job_id, "build:a");
-        let paths: Vec<String> = paths.into_iter().map(|entry| entry.path).collect();
-        assert_eq!(paths, vec![format!("/nix/store/{EXAMPLE_ORIGINAL_HASH}-b")]);
+        assert_eq!(paths.len(), 1);
+        assert_eq!(
+            paths[0].path,
+            format!("/nix/store/{EXAMPLE_ORIGINAL_HASH}-b")
+        );
+        assert!(paths[0].nar_hash.is_some(), "the worker compares contents");
         let ServerMessage::InputsCommitted { paths, .. } = decode(sent.recv().await.unwrap())
         else {
             panic!("a commit is sent as InputsCommitted")

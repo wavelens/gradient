@@ -1056,6 +1056,7 @@ impl BuildAssignMaps {
                 .get(&shared_build.derivation)
                 .copied()
                 .flatten(),
+            closure_size_already_stored: derivation.closure_size.is_some(),
             prefer_local_build: derivation.prefer_local_build,
             is_fixed_output: derivation.is_fixed_output,
             estimate,
@@ -1209,6 +1210,19 @@ async fn load_input_source_hashes(
     .await
 }
 
+async fn compute_closure_sizes(
+    db: &WorkerDb,
+    graph: &DependencyGraph,
+    derivations: &[DerivationId],
+) -> HashMap<DerivationId, i64> {
+    gradient_db::graph::closure::transitive_closure_sizes(db, graph, derivations)
+        .await
+        .unwrap_or_else(|e| {
+            error!(error = %e, "failed to compute closure sizes");
+            HashMap::new()
+        })
+}
+
 async fn load_closure_sizes(
     db: &WorkerDb,
     graph: &DependencyGraph,
@@ -1223,16 +1237,7 @@ async fn load_closure_sizes(
         .filter(|(_, d)| compute_missing && d.closure_size.is_none())
         .map(|(id, _)| *id)
         .collect();
-    let computed = if need.is_empty() {
-        HashMap::new()
-    } else {
-        gradient_db::graph::closure::transitive_closure_sizes(db, graph, &need)
-            .await
-            .unwrap_or_else(|e| {
-                error!(error = %e, "failed to compute closure sizes");
-                HashMap::new()
-            })
-    };
+    let computed = compute_closure_sizes(db, graph, &need).await;
     let closure_sizes = derivations
         .iter()
         .map(|(id, d)| (*id, d.closure_size.or_else(|| computed.get(id).copied())))
@@ -1360,10 +1365,15 @@ pub(crate) async fn resync_startable_set(scheduler: &Scheduler) -> anyhow::Resul
     admit_untracked_startable_builds(scheduler, shared_builds).await
 }
 
+const EARLY_ASSIGNMENTS_PER_QUERY: usize = 256;
+
 pub(crate) async fn withdraw_early_assignments(scheduler: &Scheduler) -> anyhow::Result<()> {
-    let waiting = scheduler.builds_with_pending_input().await;
-    for waiting in waiting.chunks(gradient_db::IN_CHUNK_SIZE / 2) {
-        let (builds, inputs): (Vec<_>, Vec<_>) = waiting.iter().copied().unzip();
+    let waiting = scheduler.builds_with_pending_inputs().await;
+    for waiting in waiting.chunks(EARLY_ASSIGNMENTS_PER_QUERY) {
+        let builds = waiting.iter().map(|(build, _)| *build);
+        let inputs = waiting
+            .iter()
+            .flat_map(|(_, inputs)| inputs.iter().copied());
         let rows = EDerivationBuild::find()
             .filter(
                 Condition::any()
@@ -1377,14 +1387,16 @@ pub(crate) async fn withdraw_early_assignments(scheduler: &Scheduler) -> anyhow:
             .iter()
             .map(|row| (row.derivation, row.status))
             .collect();
-        for (build, input) in waiting {
+        for (build, inputs) in waiting {
             let can_still_start = match build_status.get(build) {
                 Some(BuildStatus::Queued) => true,
-                Some(BuildStatus::Created) => input_status.get(input).is_some_and(|status| {
-                    matches!(
-                        status,
-                        BuildStatus::Created | BuildStatus::Queued | BuildStatus::Building
-                    )
+                Some(BuildStatus::Created) => inputs.iter().all(|input| {
+                    input_status.get(input).is_some_and(|status| {
+                        matches!(
+                            status,
+                            BuildStatus::Created | BuildStatus::Queued | BuildStatus::Building
+                        ) || status.is_terminal_success()
+                    })
                 }),
                 _ => false,
             };
@@ -1442,6 +1454,14 @@ async fn enqueue_startable_shared_builds(
 
     let enqueued_ids: Vec<_> = new_shared_builds.iter().map(|a| a.id).collect();
     let membership = Membership::load(&scheduler.db.worker_db, &[], &enqueued_ids, &[]).await?;
+    let started_builds = start_loaded_waiting_builds(scheduler, &membership, &enqueued_ids).await;
+    let new_shared_builds: Vec<MDerivationBuild> = new_shared_builds
+        .into_iter()
+        .filter(|build| !started_builds.contains(&build.id))
+        .collect();
+    if new_shared_builds.is_empty() {
+        return Ok(());
+    }
 
     let assign_maps_started = Instant::now();
     let maps = assign_maps(scheduler, &new_shared_builds).await?;
@@ -1468,6 +1488,43 @@ async fn enqueue_startable_shared_builds(
     );
 
     Ok(())
+}
+
+async fn start_loaded_waiting_builds(
+    scheduler: &Scheduler,
+    membership: &Membership,
+    shared_builds: &[DerivationBuildId],
+) -> HashSet<DerivationBuildId> {
+    let single_jobs = shared_builds
+        .iter()
+        .map(|build| crate::jobs::build_job_key(*build))
+        .filter(|job_id| matches!(membership.route(job_id), Route::Single))
+        .collect();
+    let started = scheduler.start_loaded_waiting_jobs(single_jobs).await;
+    if started.is_empty() {
+        return HashSet::new();
+    }
+    let sizes_to_store: Vec<DerivationId> = started
+        .iter()
+        .filter(|build| !build.closure_size_already_stored)
+        .map(|build| build.derivation)
+        .collect();
+    let closure_sizes = compute_closure_sizes(
+        &scheduler.db.worker_db,
+        &scheduler.db.memory.derivation_dependencies,
+        &sizes_to_store,
+    )
+    .await
+    .into_iter()
+    .collect();
+    let started: Vec<DerivationBuildId> = started
+        .iter()
+        .filter_map(|build| build.derivation_build)
+        .collect();
+    scheduler
+        .graph
+        .queue_ready_stamp(started.clone(), closure_sizes);
+    started.into_iter().collect()
 }
 
 async fn enqueue_build_slice(

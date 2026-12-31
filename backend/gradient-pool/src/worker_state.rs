@@ -48,6 +48,14 @@ pub struct Draining;
 impl WorkerMarker for Active {}
 impl WorkerMarker for Draining {}
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum BuildSlotUse {
+    #[default]
+    WorkerBuildLimit,
+    UploadResultSlot(String),
+    SentBeforeInputs,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct AssignedJob {
     pub kind: JobKind,
@@ -65,6 +73,7 @@ pub struct AssignedJob {
     pub devices: Vec<DeviceRequest>,
     pub guest: GuestSize,
     pub waiting_for_input: bool,
+    pub slot: BuildSlotUse,
     pub split_member: bool,
     pub assigned_at: NaiveDateTime,
     pub expected_work: JobTotals,
@@ -132,6 +141,7 @@ impl AssignedJob {
 
 pub fn stage_reserves_cpu_cores(job: &AssignedJob) -> bool {
     match job.stage {
+        _ if job.slot == BuildSlotUse::SentBeforeInputs => false,
         None | Some(BuildStage::Build) => true,
         Some(BuildStage::Prefetch | BuildStage::Upload) => false,
     }

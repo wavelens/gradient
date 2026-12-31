@@ -24,7 +24,7 @@ mod repair;
 mod test_rows;
 
 pub use early::{
-    MAX_PARENT_BUILDS_PER_BATCH, ParentWithPendingInput, find_startable_parent_builds,
+    MAX_PARENT_BUILDS_PER_BATCH, ParentWithPendingInputs, find_startable_parent_builds,
 };
 #[cfg(test)]
 pub(crate) use fetchable::tests::{
