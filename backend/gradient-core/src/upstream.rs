@@ -337,6 +337,7 @@ impl Drop for InFlightSlotGuard {
 pub struct UpstreamQueryLimits {
     shared: Arc<Semaphore>,
     mass_query_permits: usize,
+    narinfo_request_timeout: Duration,
     per_upstream: Mutex<HashMap<CacheUpstreamId, Arc<Semaphore>>>,
     in_flight: Mutex<PendingNarinfoRequests>,
 }
@@ -346,9 +347,15 @@ impl UpstreamQueryLimits {
         Self {
             shared: Arc::new(Semaphore::new(shared_permits)),
             mass_query_permits,
+            narinfo_request_timeout: PROBE_TIMEOUT,
             per_upstream: Mutex::default(),
             in_flight: Mutex::default(),
         }
+    }
+
+    pub fn with_narinfo_timeout(mut self, timeout: Duration) -> Self {
+        self.narinfo_request_timeout = timeout;
+        self
     }
 
     pub fn lookup_semaphore(&self, endpoint: &UpstreamEndpoint) -> Arc<Semaphore> {
@@ -397,7 +404,11 @@ async fn fetch_and_verify_upstream_narinfo(
         HttpProtocolSelection::select_http_protocol_from_cache_row(ep.http1_only),
         None,
     ) {
-        Ok(request) => match request.timeout(PROBE_TIMEOUT).send().await {
+        Ok(request) => match request
+            .timeout(upstream_query_limits.narinfo_request_timeout)
+            .send()
+            .await
+        {
             Ok(response) => Some(response),
             Err(error) => {
                 warn_once_per_upstream_until_refusal_reason_changes_that_outbound_address_rule_refused_fetch(ep.id, &ep.url, &error);
