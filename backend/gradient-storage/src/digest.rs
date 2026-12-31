@@ -1162,6 +1162,25 @@ mod tests {
         CompressedNarCheck::start(compressed, nar_size_limit, slot.unwrap())
     }
 
+    #[tokio::test]
+    async fn a_check_keeps_its_slot_until_it_ends() {
+        let slots = Arc::new(tokio::sync::Semaphore::new(1));
+        let slot = Arc::clone(&slots).try_acquire_owned().unwrap();
+        let (mut upload, compressed) = tokio::io::duplex(1024);
+        let nar = zstd_compress_nar_bytes(NAR);
+        let _check = CompressedNarCheck::start(compressed, NAR.len() as u64, slot);
+        tokio::io::AsyncWriteExt::write_all(&mut upload, &nar)
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert_eq!(slots.available_permits(), 0);
+
+        drop(upload);
+
+        let freed = tokio::time::timeout(std::time::Duration::from_secs(5), slots.acquire());
+        assert!(freed.await.is_ok());
+    }
+
     struct ReceivedNar {
         compressed: Vec<u8>,
         file_hash: String,
