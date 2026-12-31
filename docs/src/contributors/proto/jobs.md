@@ -144,6 +144,21 @@ Each build job contains a single `BuildSpec` and maps to one shared build (a `de
 5. Report `BuildOutput` with the outputs, `hydra-build-products` and metrics.
 6. Upload the outputs, then send `JobCompleted`. An upload failure marks the job as `Transient`.
 
+### Builds Before the Commit of Their Inputs
+
+Chain of dependent builds: a build can start on the worker that built its inputs before the server has stored these inputs. Applies to workers with protocol 80 and later.
+
+- **Assignment:** The server can pick the next build in the chain once a build reports its output. Up to 4 builds go to the same worker in advance (`DEPENDENCY_CHAIN_BUILDS_IN_ADVANCE`). Every input the server doesn't have yet must exist on that worker or be assigned to it.
+- **Build Slot:** Waiting builds consume no slot, RAM, or CPU cores. The next build in the chain can take over that slot once its input builds finish and only uploads remain. The uploads of the preceding builds continue in the background.
+- **Priority:** Each start makes the server compare the score of the next build with the builds in the queue. Higher scores on queued builds lead the server to take back that build and every later build in its chain. These builds enter the queue after the inputs commit.
+- **Reports:** Workers send only `Stage(Upload)` for completed builds and only `EarlyBuildFailed` for failed builds before all inputs commit. Both carry `update_number` 0. Failed builds immediately free CPU cores and RAM. Later builds in that chain can't start. `Building`, `BuildOutput`, uploads and error messages follow after `InputsCommitted`. The server doesn't store results before inputs.
+- **Time Limit:** The clock for the job's time limit can start only at `InputsCommitted`, not at assignment. All wait periods before that message fall outside the limit. The server `AbortJob` message or a closed connection can stop a waiting job.
+- **Content Check:** The `InputsCommitted` values give the NAR hash of each stored input. Workers compare that hash against their local copy. On a mismatch, workers reject the job and never use the local copy again. The build can go back to the queue and this doesn't count as a failed attempt.
+- **Failures:** The server takes back all later builds in the chain after an input failure, cancellation, or loss. These builds don't have `dispatched_job` rows yet. The server does not count any attempt.
+- **Reuse:** The outputs of a build that the server took back remain in the worker's Nix store. No job can use them yet. Follow-up jobs for the same build query the server for the hashes of the stored inputs. The worker can reuse the outputs when all hashes match, even after a worker restart. Hash differences cause the worker to delete the outputs and rebuild.
+- **Deletion:** The worker can delete those outputs together with other unconfirmed outputs that reference them. The worker can never delete confirmed paths. The worker can reject the assignment after a failed deletion. The server can return the build to the queue and not count a failed attempt.
+- **Compile Cache:** Builds that use the compile cache start only after `InputsCommitted`. Compiler files never come from an input that the server hasn't stored. Workers without `compile_cache_dir` ignore this setting and can start such builds early.
+
 ## Reports
 
 | `JobUpdate` kind | Effect on the server |
@@ -158,6 +173,7 @@ Each build job contains a single `BuildSpec` and maps to one shared build (a `de
 | `Building { build_id }` | Build turned `Building`. Already aborted builds get `AbortJob` instead |
 | `BuildOutput` | Output sizes, build products, metrics, the `substituted` flag |
 | `Stage(Prefetch / Build / Upload)` | Live stage of the job in the worker pool, used for the [estimated time](../../reference/scheduler-policies.md#estimated-time). `Prefetch` and `Build` apply to the `Build` kind only |
+| `EarlyBuildFailed` | CPU cores and RAM of a failed build become free before the commit of its inputs (protocol 80 and later). The `JobFailed` message can only follow after that commit. |
 | `Compressing` | No change. Workers no longer send it |
 
 - `EvalProgress` messages hold one download row per flake input during fetch, and the live thunk count during evaluation.
