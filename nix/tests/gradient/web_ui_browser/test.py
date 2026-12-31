@@ -27,11 +27,12 @@ machine.succeed(
     f"ln -s {PLAYWRIGHT_TEST_NODE_MODULES_STORE_PATH} {VM_PLAYWRIGHT_SPEC_RUN_DIRECTORY}/node_modules",
 )
 
+# Trace recordings make tests about 5x slower. Trace files stay inside the VM and go away when the test ends.
 status, output = machine.execute(
     f"cd {VM_PLAYWRIGHT_SPEC_RUN_DIRECTORY} && GRADIENT_WEB_UI_BASE_URL=http://gradient.local"
     f" PLAYWRIGHT_BROWSERS_PATH={PLAYWRIGHT_CHROMIUM_BROWSERS_STORE_PATH}"
     " PLAYWRIGHT_SKIP_VALIDATE_HOST_REQUIREMENTS=true"
-    " playwright test 2>&1",
+    " playwright test --trace off 2>&1",
     timeout=None,
 )
 print(output)
