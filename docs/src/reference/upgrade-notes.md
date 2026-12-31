@@ -287,7 +287,8 @@ GitHub can send the browser to `/admin/git-host-connections` after installation 
 - Cache admins get at most one mail per day about subscription requests of the same user. A user can have 20 open requests.
 - Servers handle up to 64 concurrent file downloads and file listings from stored paths. The limit is 16 per client network. A client network is one IPv4 address or one IPv6 /64 network. Additional requests wait 30 seconds, then receive `503` with `Retry-After`. All clients behind an untrusted reverse proxy count as one.
 - Stored paths with a file path longer than 4096 bytes have no file listing and no single file downloads.
-- Servers accept at most 64 concurrent uploads over HTTP. Additional uploads wait 30 seconds and then receive `503` with `Retry-After`. Uploads end with an error after 60 seconds without data, or with an average speed below 16 KiB/s after the first minute.
+- The server can read up to 64 uploads at a time over HTTP and SSH. The limit is 32 for each user, each API key or SSH key of a project or cache and each job. Additional uploads wait in the queue. HTTP uploads wait 20 seconds before they receive `503` with `Retry-After`. Clients can use the `Prefer: wait=600` header to wait up to 10 minutes. Uploads with no data for 60 seconds fail with an error. Uploads that average less than 16 KiB/s after the first minute can end while uploads from others wait.
+- Uploads can wait up to 10 minutes on the server side. Set the idle timeout of a custom reverse proxy longer than that. See [Reverse Proxy and TLS](../get-started/installation.md#5-reverse-proxy-and-tls).
 - NARs uploaded over HTTP can have an unpacked size of at most 128 times `services.gradient.nar.maxUploadSize`, 64 GiB by default.
 - Each server can compute up to 8 closure pages, SBOM pages and pages for task metrics at the same time. Further requests wait 10 seconds and can then get `503` with `Retry-After`.
 
@@ -355,7 +356,7 @@ ORDER BY cache.name, stored.package;
 
 - Connections that haven't logged in close after 60 seconds on the SSH server. Pre-login connections have a limit of 1024 on the SSH server. One client network (one IPv4 address or one IPv6 /64) can open at most 64 of them.
 - One SSH connection can have at most 256 open channels.
-- Uploads over SSH share the 64 upload places of a server with uploads over HTTP. An upload can wait up to 30 seconds for a place. The server can end an upload after 60 seconds without data. An average speed below 16 KiB/s can also end the upload.
+- SSH uploads share the 64 uploads of a server with HTTP uploads. An upload can wait up to 10 minutes for the transfer and up to 10 minutes for checks on the received NAR. The server can terminate an upload after 60 seconds without data. The server can also terminate an upload with an average speed below 16 KiB/s while uploads from others wait.
 - One user or one project key can have up to 256 unfinished build requests over SSH per server.
 - The server can refuse new build requests over SSH if all writable caches of the project or the instance storage are full.
 - A second build request can restart only the failed builds that it needs. Failed builds from other requests in the same evaluation stay failed.

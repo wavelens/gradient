@@ -34,6 +34,8 @@ gradient cache upload main $(readlink -f result)
 
 NARs over 8 MiB upload in parallel chunks of 8 MiB, below the body limit of the reverse proxy. The server will cap a single NAR at [`services.gradient.nar.maxUploadSize`](../reference/configuration.md#nar), 512 MiB by default.
 
+The CLI can adjust the parallel chunk count to match the connection speed. Any number of upload commands can run at the same time. Uploads wait during periods of high server load.
+
 ??? note "Machines Without Nix"
     Upload a NAR dumped elsewhere together with the matching narinfo. Compress the NAR file with zstd. The `FileHash` and `FileSize` fields in the narinfo describe the compressed file. The `NarHash` and `NarSize` fields describe the NAR. This mode is also the only upload mode of the [static binary](../reference/cli.md#install).
 
