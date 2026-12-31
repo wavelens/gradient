@@ -1895,6 +1895,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_directory_that_failed_to_sync_is_synced_again() {
+        let dir = TempDir::new().unwrap();
+        let nar = dir.path().join("nars/0a/a.nar.zst");
+        let synced = SyncedParentDirs::default();
+        let missing = synced
+            .sync_dirs_for_renamed(dir.path(), [nar.as_path()])
+            .await;
+        assert!(missing.is_err());
+        std::fs::create_dir_all(nar.parent().unwrap()).unwrap();
+        let before = TEST_FLUSH_COUNT.get();
+
+        synced
+            .sync_dirs_for_renamed(dir.path(), [nar.as_path()])
+            .await
+            .unwrap();
+
+        assert_eq!(TEST_FLUSH_COUNT.get() - before, 3);
+    }
+
+    #[tokio::test]
     async fn a_nar_written_by_the_server_flushes_the_parents_of_its_directory_once() {
         let dir = TempDir::new().unwrap();
         let store = NarStore::local(dir.path()).unwrap();
