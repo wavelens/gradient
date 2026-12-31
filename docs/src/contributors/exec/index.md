@@ -409,7 +409,7 @@ The agent `gradient-guest-agent` can accept the worker on vsock port 7000. Frame
 | `Output`, `OutputDropped` | Log chunks, a note on dropped bytes |
 | `Phase` | `JobPhase`, dropped above 64 KiB |
 | `UploadStart`, `UploadChunk`, `UploadEnd` | One output upload, guest protocol version 3 |
-| `SetupFailed` | `Permanent` |
+| `SetupFailed` | `GuestBoot` if the guest caused the failure (such as a missing disk), else `Permanent`. Guest protocol version 15 tells the cause |
 | `Exited` | `Permanent` for a non-zero code, or a [held guest](#held-guests) |
 | `JobLost` | `Transient`, sent by a restarted agent |
 | `GuestShutdown` | Guest protocol version 6, see [Held Guests](#held-guests) |
