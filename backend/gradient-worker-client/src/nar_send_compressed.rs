@@ -7,6 +7,7 @@
 use std::io::{Read as _, Write};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::sync_channel;
 
 use anyhow::{Context, Result};
 use bytes::Bytes;
@@ -25,6 +26,7 @@ const SMALL_NAR_COMPRESSED_MAX_BYTES: usize = 9 * 1024 * 1024;
 const MIN_THREADS_PER_NAR: u32 = 2;
 const MAX_THREADS_PER_NAR: u32 = 8;
 const RAW_CHUNK_BYTES: usize = 1 << 20;
+const CHUNKS_BETWEEN_THREADS: usize = 4;
 
 #[derive(Clone)]
 pub struct CompressionSemaphores {
@@ -123,26 +125,27 @@ impl UncompressedNarSource {
         .into())
     }
 
-    fn read_whole_blocking(&self, mut take: impl FnMut(&[u8]) -> Result<()>) -> Result<()> {
+    fn read_whole_blocking(&self, mut take: impl FnMut(Bytes) -> Result<()>) -> Result<()> {
         match self {
             Self::Path(store_path) => {
                 let runtime = Handle::current();
                 let mut nar = harmonia_file_nar::NarByteStream::new(store_path.into());
                 while let Some(chunk) = runtime.block_on(nar.next()) {
-                    take(&chunk.context("NAR stream error")?)?;
+                    take(chunk.context("NAR stream error")?)?;
                 }
             }
             Self::Reader { nar, .. } => {
                 let mut reader = nar.open()?;
-                let mut chunk = Vec::with_capacity(RAW_CHUNK_BYTES);
-                while (&mut reader)
-                    .take(RAW_CHUNK_BYTES as u64)
-                    .read_to_end(&mut chunk)
-                    .context("read raw NAR")?
-                    > 0
-                {
-                    take(&chunk)?;
-                    chunk.clear();
+                loop {
+                    let mut chunk = Vec::with_capacity(RAW_CHUNK_BYTES);
+                    (&mut reader)
+                        .take(RAW_CHUNK_BYTES as u64)
+                        .read_to_end(&mut chunk)
+                        .context("read raw NAR")?;
+                    if chunk.is_empty() {
+                        break;
+                    }
+                    take(chunk.into())?;
                 }
             }
         }
@@ -297,17 +300,28 @@ fn hash_and_compress_nar(
     bytes_read: &AtomicU64,
 ) -> Result<CompressedNarMeta> {
     let mut encoder = nar_encoder(compressed, threads)?;
-    let mut nar_hasher = Sha256::new();
     let mut nar_size = 0u64;
-    nar.read_whole_blocking(|chunk| {
-        nar.check_announced_size_hash(nar_size + chunk.len() as u64, None)?;
-        nar_hasher.update(chunk);
-        encoder.write_all(chunk).context("compress with zstd")?;
-        nar_size += chunk.len() as u64;
-        bytes_read.store(nar_size, Ordering::Relaxed);
-        Ok(())
+    let nar_hash = std::thread::scope(|scope| {
+        let (chunks, received) = sync_channel::<Bytes>(CHUNKS_BETWEEN_THREADS);
+        let nar_hash = scope.spawn(move || {
+            received
+                .iter()
+                .fold(Sha256::new(), |hash, chunk| hash.chain_update(chunk))
+        });
+        nar.read_whole_blocking(|chunk| {
+            nar.check_announced_size_hash(nar_size + chunk.len() as u64, None)?;
+            chunks.send(chunk.clone())?;
+            encoder.write_all(&chunk).context("compress with zstd")?;
+            nar_size += chunk.len() as u64;
+            bytes_read.store(nar_size, Ordering::Relaxed);
+            Ok(())
+        })?;
+        drop(chunks);
+        nar_hash
+            .join()
+            .map_err(|_| anyhow::anyhow!("the NAR compression ended early"))
     })?;
-    let nar_hash = finalize_nix32(nar_hasher);
+    let nar_hash = finalize_nix32(nar_hash);
     nar.check_announced_size_hash(nar_size, Some(&nar_hash))?;
     let mut compressed = encoder.finish().context("finish zstd encoder")?;
     compressed.write_chunk()?;
