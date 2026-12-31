@@ -937,6 +937,16 @@ impl NarStore {
             .await
     }
 
+    pub async fn sync_dirs_for_stored_object(&self, key: &str) -> Result<()> {
+        let Some(base) = self.object_or_host.local_base() else {
+            return Ok(());
+        };
+        let file = base.join(self.object_path(key).as_ref());
+        self.synced_parents
+            .sync_dirs_for_renamed(base, [file.as_path()])
+            .await
+    }
+
     async fn move_staged_file(&self, object: Path, staged: &std::path::Path) -> Result<()> {
         if let Some(base) = self.object_or_host.local_base() {
             let dest = base.join(object.as_ref());
