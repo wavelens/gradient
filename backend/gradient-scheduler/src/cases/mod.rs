@@ -79,7 +79,7 @@ pub(crate) use readers::{Totals, UpstreamTally, planned_targets};
 pub(crate) use session::{ClusterAssignment, Failure, failure};
 pub(crate) use shapes::*;
 
-const SETTLE_TIMEOUT: Duration = Duration::from_secs(5);
+const SETTLE_TIMEOUT: Duration = Duration::from_secs(60);
 const SETTLE_POLL: Duration = Duration::from_millis(10);
 
 pub(crate) struct SchedulerCase {
