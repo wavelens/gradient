@@ -301,26 +301,38 @@ fn hash_and_compress_nar(
 ) -> Result<CompressedNarMeta> {
     let mut encoder = nar_encoder(compressed, threads)?;
     let mut nar_size = 0u64;
-    let nar_hash = std::thread::scope(|scope| {
-        let (chunks, received) = sync_channel::<Bytes>(CHUNKS_BETWEEN_THREADS);
-        let nar_hash = scope.spawn(move || {
-            received
-                .iter()
-                .fold(Sha256::new(), |hash, chunk| hash.chain_update(chunk))
-        });
+    let mut read_and_compress = |hash: &mut dyn FnMut(Bytes) -> Result<()>| {
         nar.read_whole_blocking(|chunk| {
             nar.check_announced_size_hash(nar_size + chunk.len() as u64, None)?;
-            chunks.send(chunk.clone())?;
+            hash(chunk.clone())?;
             encoder.write_all(&chunk).context("compress with zstd")?;
             nar_size += chunk.len() as u64;
             bytes_read.store(nar_size, Ordering::Relaxed);
             Ok(())
+        })
+    };
+    let nar_hash = if threads == 0 {
+        let mut hash = Sha256::new();
+        read_and_compress(&mut |chunk| {
+            hash.update(&chunk);
+            Ok(())
         })?;
-        drop(chunks);
-        nar_hash
-            .join()
-            .map_err(|_| anyhow::anyhow!("the NAR compression ended early"))
-    })?;
+        hash
+    } else {
+        std::thread::scope(|scope| {
+            let (chunks, received) = sync_channel::<Bytes>(CHUNKS_BETWEEN_THREADS);
+            let nar_hash = scope.spawn(move || {
+                received
+                    .iter()
+                    .fold(Sha256::new(), |hash, chunk| hash.chain_update(chunk))
+            });
+            read_and_compress(&mut |chunk| Ok(chunks.send(chunk)?))?;
+            drop(chunks);
+            nar_hash
+                .join()
+                .map_err(|_| anyhow::anyhow!("the NAR compression ended early"))
+        })?
+    };
     let nar_hash = finalize_nix32(nar_hash);
     nar.check_announced_size_hash(nar_size, Some(&nar_hash))?;
     let mut compressed = encoder.finish().context("finish zstd encoder")?;
