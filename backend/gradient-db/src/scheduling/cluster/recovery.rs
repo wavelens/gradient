@@ -263,13 +263,18 @@ where
     C: TransactionTrait<Transaction = DatabaseTransaction>,
 {
     let txn = db.begin().await?;
-    let deletable = lock_cluster_job_row(&txn, cluster).await?;
-    if deletable {
-        EClusterJob::delete_by_id(cluster).exec(&txn).await?;
+    let mut deleted = 0;
+    if lock_cluster_job_row(&txn, cluster).await? {
+        deleted = EClusterJob::delete_many()
+            .filter(CClusterJob::Id.eq(cluster))
+            .filter(CClusterJob::Attempts.eq(0))
+            .exec(&txn)
+            .await?
+            .rows_affected;
     }
     txn.commit().await?;
 
-    Ok(deletable)
+    Ok(deleted == 1)
 }
 
 pub async fn drop_split_companions<C>(

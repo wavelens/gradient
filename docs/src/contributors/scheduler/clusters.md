@@ -152,7 +152,7 @@ flowchart LR
 | Member count | The planner can compare the time on one worker with the time on all free workers. See [Split Forecast](#split-forecast). No split below 2 workers. |
 | One transaction | No open eval dispatch of the evaluation, then the `cluster_job` row, the members and the `eval_split` row |
 | Placement | A worker can seat a member only with free memory of at least `min_free_ram_mb`, the largest `max_peak_rss_mb` of the task. `federate` workers never seat a member |
-| Too few free seats | `cluster-dispatch` can drop the companions with the highest `eval_index` down to the fillable seats. Below 2 fillable seats, the cluster gets deleted on the same pass |
+| Too few free seats | `cluster-dispatch` can remove companions with the highest `eval_index` down to the number of fillable seats. The same pass can remove splits that never started when fillable seats are under 2. Splits that lost a worker wait for those companions until `dissolve_after` |
 | Unplaced | Clusters that remain `Queued` after `dissolve_after` get removed by `cluster-dispatch`. Evaluations stay on one worker after that. The cap is the predicted gain, at least 5 seconds and at most 30 seconds. The wait time plus the time on one worker counts as a measured split time. Splits that no worker can accept count as slow. Later evaluations stay on one worker. |
 
 - The in-memory set of decided evaluations can only save work. A restart can repeat a decision.
