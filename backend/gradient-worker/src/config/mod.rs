@@ -95,6 +95,10 @@ impl WorkerConfig {
         self.base_dir.join("job-logs")
     }
 
+    pub fn uncommitted_store_paths_dir(&self) -> std::path::PathBuf {
+        self.base_dir.join("uncommitted-store-paths")
+    }
+
     pub fn eval_cache_dir(&self) -> String {
         self.eval.cache_dir.clone().unwrap_or_else(|| {
             self.base_dir

@@ -121,6 +121,28 @@ impl std::fmt::Display for JobAborted {
 }
 impl std::error::Error for JobAborted {}
 
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum ReturnJobError {
+    #[error(
+        "The server committed the build input {0} with other content than the copy that this worker used for the build. The worker returned the build to the server."
+    )]
+    InputContentMismatch(String),
+    #[error(
+        "The worker cannot delete old outputs of a build whose inputs were never committed. The worker returned the build to the server. {0:#}"
+    )]
+    EarlyOutputDeleteFailed(anyhow::Error),
+}
+
+impl ReturnJobError {
+    pub(crate) fn find_error_in_chain(error: &anyhow::Error) -> Option<&Self> {
+        let error = match error.downcast_ref::<BuildError>() {
+            Some(classified) => &classified.source,
+            None => error,
+        };
+        error.chain().find_map(|cause| cause.downcast_ref())
+    }
+}
+
 /// The Nix log tail: 25 lines, so the last 40 lines hold any diagnosis.
 const TAIL_LINES: usize = 40;
 /// `Cannot build '<drv>'.` and `Reason: ...` sit above the log tail.

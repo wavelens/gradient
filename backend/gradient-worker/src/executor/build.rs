@@ -48,7 +48,7 @@ use super::capped_regular_file_below_trusted_root_reader::{
 use super::compute::{RunningComputeJob, Step};
 pub use super::failure::BuildError;
 use super::failure::{classify_build_error, upload_to_cache_hint};
-use super::{fully_realised, report_building_after_inputs};
+use super::fully_realised;
 use crate::executor::unless_aborted;
 
 fn build_local_nix_daemon_client_options(build_cores: Option<NonZeroU32>) -> ClientOptions {
@@ -70,18 +70,21 @@ pub(super) struct IncrementalBuildInputs {
 }
 
 pub(super) struct ParsedDerivation {
-    drv: gradient_derivation::Derivation,
+    pub(super) drv: gradient_derivation::Derivation,
     request: [DerivedPath; 1],
 }
 
 impl ParsedDerivation {
-    pub(super) async fn load(drv_path: &str) -> Result<Self> {
-        let path = nix_store_path(drv_path);
+    pub(super) async fn load(task: &BuildSpec) -> Result<Self> {
+        let path = nix_store_path(&task.drv_path);
         debug!(drv = %path, "building derivation locally");
 
-        let drv_bytes = tokio::fs::read(&path)
-            .await
-            .with_context(|| format!("read .drv file: {}", path))?;
+        let drv_bytes = match &task.drv_bytes {
+            Some(drv_bytes) => drv_bytes.clone(),
+            None => tokio::fs::read(&path)
+                .await
+                .with_context(|| format!("read .drv file: {}", path))?,
+        };
 
         let drv = parse_drv(&drv_bytes).with_context(|| format!("parse .drv file: {}", path))?;
 
@@ -448,6 +451,16 @@ pub struct LocalBuildResult {
     pub metrics: BuildMetrics,
     pub substituted: bool,
     pub used_compile_cache: bool,
+    pub built_now: bool,
+}
+
+impl LocalBuildResult {
+    pub(super) fn output_paths(&self) -> Vec<String> {
+        self.outputs
+            .iter()
+            .map(|output| output.store_path.clone())
+            .collect()
+    }
 }
 
 #[allow(
@@ -464,7 +477,7 @@ pub async fn build_derivation(
     host: BuildHost,
     rust_output_folder: Option<&RustOutputFolder>,
 ) -> Result<LocalBuildResult, BuildError> {
-    let parsed = ParsedDerivation::load(&task.drv_path)
+    let parsed = ParsedDerivation::load(task)
         .await
         .map_err(BuildError::transient)?;
     SharedLocalBuildInputs {
@@ -622,11 +635,10 @@ impl SharedLocalBuildInputs<'_> {
         );
         drop(running);
         let result = realized.map_err(|e| e.with_metrics(metrics.clone()))?;
-        let used_compile_cache = inputs.is_some()
-            && matches!(
-                &result.inner,
-                BuildResultInner::Success(success) if success.status == SuccessStatus::Built
-            );
+        let built_now = matches!(
+            &result.inner,
+            BuildResultInner::Success(success) if success.status == SuccessStatus::Built
+        );
         let (outputs, substituted) = self
             .parsed
             .outputs(
@@ -643,7 +655,8 @@ impl SharedLocalBuildInputs<'_> {
             outputs,
             metrics,
             substituted,
-            used_compile_cache,
+            used_compile_cache: inputs.is_some() && built_now,
+            built_now,
         })
     }
 }
@@ -868,20 +881,28 @@ impl Step for Build {
             job.start_output_cache_lookup();
         }
         let early_inputs = job.early_inputs.take();
-        report_building_after_inputs(
-            &job.executor.store,
-            job.build,
-            job.updater,
-            &mut job.abort,
-            early_inputs,
-        )
-        .await
+        job.prior_build_result = job
+            .executor
+            .build_before_or_after_inputs_commit(
+                job.build,
+                job.updater,
+                &mut job.abort,
+                early_inputs,
+                &mut job.gc_handles,
+            )
+            .await?;
+        Ok(())
     }
 
     async fn run(&self, job: &mut RunningComputeJob<'_>) -> Result<()> {
-        let (realised, missing) = job.local_output_presence().await;
         let (executor, build) = (job.executor, job.build);
-        let outputs = if fully_realised(&realised, &missing) {
+        let prior_build_result = job.prior_build_result.take();
+        let (realised, missing) = job.local_output_presence().await;
+        let outputs = if let Some(built) = prior_build_result {
+            executor
+                .finish_local_build(build, built, job.updater, &mut job.gc_handles)
+                .await?
+        } else if fully_realised(&realised, &missing) {
             executor
                 .adopt_realised(build, realised, job.updater, &mut job.gc_handles)
                 .await?

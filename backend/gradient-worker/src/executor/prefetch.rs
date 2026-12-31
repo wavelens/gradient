@@ -16,7 +16,7 @@ pub(super) struct Prefetch;
 #[async_trait]
 impl Step for Prefetch {
     async fn run(&self, job: &mut RunningComputeJob<'_>) -> Result<()> {
-        if job.build.kind != BuildSpecKind::Build {
+        if job.build.kind != BuildSpecKind::Build || job.prior_build_result.is_some() {
             return Ok(());
         }
         let (realised, missing) = job.local_output_presence().await;

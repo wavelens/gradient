@@ -20,7 +20,7 @@ use gradient_wire::messages::{
     BuildMetrics, BuildOutput, CachedPath, ClientMessage, CompressedNar, DiscoveredDerivation,
     EvalCachePullOutcome, EvalMessageLevel, EvalStatsReport, GitSshHostKeyObservation,
     JOB_LIMITS_SINCE, JobPhase, JobUpdateKind, QueryMode, SAVED_ENTRY_POINT_SHORT_FORM_SINCE,
-    StepResult, TRANSFER_TIMEOUT, WorkerReportAssignment,
+    StepResult, TRANSFER_TIMEOUT, UNCOMMITTED_INPUTS_SINCE, WorkerReportAssignment,
 };
 use gradient_worker_client::correlation::{
     AssignmentHandle, CacheWaiters, ImportWaiters, InputWaiters, KnownDerivationWaiters,
@@ -688,7 +688,10 @@ impl JobUpdater {
     }
 
     pub async fn report_building(&self, build_id: String) -> Result<()> {
-        self.send_update(JobUpdateKind::Building { build_id }).await
+        self.send_update(JobUpdateKind::Building { build_id })
+            .await?;
+        self.log.release_hold_and_upload(&self.writer);
+        Ok(())
     }
 
     pub async fn report_build_output(
@@ -725,6 +728,24 @@ impl JobUpdater {
 
     pub async fn report_stage(&self, stage: BuildStage) -> Result<()> {
         self.send_update(JobUpdateKind::Stage(stage)).await
+    }
+
+    pub(crate) async fn report_end_of_early_build(&self) -> Result<()> {
+        self.send_update_before_commit(JobUpdateKind::Stage(BuildStage::Upload))
+            .await
+    }
+
+    pub(crate) async fn report_early_build_failure(&self) -> Result<()> {
+        self.send_update_before_commit(JobUpdateKind::EarlyBuildFailed)
+            .await
+    }
+
+    async fn send_update_before_commit(&self, update: JobUpdateKind) -> Result<()> {
+        let version = self.writer.current_protocol_version();
+        if version.is_some_and(|version| version >= UNCOMMITTED_INPUTS_SINCE) {
+            self.send_update(update).await?;
+        }
+        Ok(())
     }
 
     pub async fn report_step_result(&self, result: StepResult) -> Result<()> {
