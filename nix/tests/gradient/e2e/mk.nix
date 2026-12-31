@@ -3267,8 +3267,8 @@ pkgs.testers.runNixOSTest ({ pkgs, lib, ... }: {
     sql(
         "INSERT INTO product_release (id, product, version, packages, evaluation, serial, created_at) "
         "SELECT gen_random_uuid(), p.id, ev.id::text, '{gate}', ev.id, gen_random_uuid(), ev.created_at "
-        "FROM evaluation ev JOIN product p ON p.task = ev.task "
-        "WHERE get_byte(uuid_send(ev.id), 15) % 4 = 0;"
+        "FROM (SELECT *, row_number() OVER (ORDER BY id) AS position FROM evaluation) ev "
+        "JOIN product p ON p.task = ev.task WHERE ev.position % 4 = 1;"
     )
     sql(
         "INSERT INTO package_field_override "
@@ -3294,6 +3294,130 @@ pkgs.testers.runNixOSTest ({ pkgs, lib, ... }: {
     sql(
         "INSERT INTO lock_file_parser (id, project, name, file_pattern, revision, managed) "
         "SELECT gen_random_uuid(), id, 'gate', 'gate.lock', 1, false FROM project;"
+    )
+    sql(
+        "INSERT INTO cluster_job (id, status, retry_budget, attempts, created_at, updated_at) "
+        "SELECT id, 2, 0, 1, created_at, created_at FROM evaluation ON CONFLICT DO NOTHING;"
+    )
+    sql(
+        "INSERT INTO cluster_member (id, cluster_job, evaluation, role, \"primary\", eval_index) "
+        "SELECT uuidv7(), ev.id, ev.id, 'gate', n = 0, n FROM evaluation ev CROSS JOIN generate_series(0, 3) n "
+        "ON CONFLICT DO NOTHING;"
+    )
+    sql(
+        "INSERT INTO eval_split (evaluation, cluster_job, worker_count) "
+        "SELECT id, id, 4 FROM evaluation ON CONFLICT DO NOTHING;"
+    )
+    sql(
+        "INSERT INTO eval_shard (id, evaluation, seq, pattern, children, predicted_ms, state, created_at) "
+        "SELECT uuidv7(), ev.id, n, 'packages.x86_64-linux.*', "
+        "ARRAY(SELECT 'gate-' || n || '-' || child FROM generate_series(1, 50) child), 1000, "
+        "CASE WHEN n = 0 THEN 3 WHEN n % 2 = 0 THEN 0 ELSE 2 END, ev.created_at "
+        "FROM evaluation ev CROSS JOIN generate_series(0, 63) n ON CONFLICT DO NOTHING;"
+    )
+    sql(
+        "INSERT INTO upload_session (id, project, manifest, missing, total_size, created_at, expires_at) "
+        "SELECT uuidv7(), p.id, files.manifest, files.missing, 1024, now(), now() + interval '1 hour' "
+        "FROM project p CROSS JOIN generate_series(1, 200) session CROSS JOIN LATERAL ( "
+        "SELECT jsonb_agg(jsonb_build_object('path', 'src/' || n, 'hash', md5(n::text) || md5('gate' || n), 'size', 1)) "
+        "AS manifest, jsonb_agg(md5(n::text) || md5('gate' || n)) AS missing "
+        "FROM generate_series(1, CASE session WHEN 1 THEN 5000 ELSE 50 END) n) files;"
+    )
+    sql(
+        "INSERT INTO store_path_pending_runtime_dependency_recheck (hash) "
+        "SELECT hash FROM derivation_output CROSS JOIN generate_series(1, 4) WHERE hash IS NOT NULL;"
+    )
+    sql(
+        "INSERT INTO derivation (id, created_at, architecture, hash, name) "
+        "SELECT ('f' || substr(md5('gate' || id), 2))::uuid, created_at, architecture, md5('gate' || hash), name "
+        "FROM derivation ORDER BY id LIMIT 200;"
+    )
+    sql(
+        "INSERT INTO derivation_output (id, derivation, name, hash, package, created_at) "
+        "SELECT ('f' || substr(md5('gate' || o.id), 2))::uuid, d.id, o.name, md5('gate' || o.hash), o.package, o.created_at "
+        "FROM derivation_output o JOIN derivation d ON d.id = ('f' || substr(md5('gate' || o.derivation), 2))::uuid;"
+    )
+    sql(
+        "INSERT INTO derivation_dependency (derivation, dependency) "
+        "SELECT a.id, b.id FROM derivation_dependency e "
+        "JOIN derivation a ON a.id = ('f' || substr(md5('gate' || e.derivation), 2))::uuid "
+        "JOIN derivation b ON b.id = ('f' || substr(md5('gate' || e.dependency), 2))::uuid;"
+    )
+    sql(
+        "INSERT INTO cached_path (id, hash, package, nar_object_storage_key, nar_hash, nar_size, created_at) "
+        "VALUES ('ffffffff-ffff-7fff-bfff-ffffffffffff', md5('gate'), 'gate', 'gate', 'gate', 1, now());"
+    )
+    sql(
+        "INSERT INTO project_nix_channel (id, project, name, url, created_at) "
+        "SELECT uuidv7(), id, 'nixpkgs', 'https://example.com', created_at FROM project ON CONFLICT DO NOTHING;"
+    )
+    sql(
+        "INSERT INTO evaluation_channel_pin (evaluation, name, url, locked_url, nar_hash, last_modified) "
+        "SELECT id, 'nixpkgs', 'https://example.com', 'https://example.com', 'gate', 1 FROM evaluation "
+        "ON CONFLICT DO NOTHING;"
+    )
+    sql(
+        "INSERT INTO evaluation_flake_input_override (id, evaluation, input_name, url) "
+        "SELECT uuidv7(), id, 'nixpkgs', 'https://example.com' FROM evaluation ORDER BY id LIMIT 4;"
+    )
+    sql(
+        "INSERT INTO evaluation_hold (evaluation, server_instance, created_at) "
+        "SELECT id, uuidv7(), created_at FROM evaluation;"
+    )
+    sql(
+        "INSERT INTO attribute_build_learning (id, project, repository, branch, attribute, created_at) "
+        "SELECT uuidv7(), p.id, 'gate', 'main', 'packages.x86_64-linux.gate-' || n, p.created_at "
+        "FROM project p CROSS JOIN generate_series(1, 20000) n;"
+    )
+    sql(
+        "INSERT INTO attribute_path_result (attribute_build_learning, path, rule) "
+        "SELECT id, 'src/' || n, n - 1 FROM attribute_build_learning CROSS JOIN generate_series(1, 2) n "
+        "WHERE n = 1 OR get_byte(uuid_send(id), 15) % 4 = 0;"
+    )
+    sql(
+        "INSERT INTO webhook_delivery "
+        "(id, webhook_id, event, request_body, success, duration_ms, delivered_at) "
+        "SELECT uuidv7(), w.id, 'build.completed', '{}', true, 1, now() - n * interval '1 minute' "
+        "FROM (SELECT id FROM webhook ORDER BY id LIMIT 1) w CROSS JOIN generate_series(1, 20000) n;"
+    )
+    sql(
+        "INSERT INTO worker_project (worker_id, project, created_at) "
+        "SELECT 'gate-' || n, p.id, p.created_at "
+        "FROM project p CROSS JOIN generate_series(1, 1000) n ON CONFLICT DO NOTHING;"
+    )
+    sql(
+        "INSERT INTO project_secret (id, project, name, value, updated_at) "
+        "SELECT uuidv7(), p.id, 'gate-' || n, 'gate', p.created_at FROM project p CROSS JOIN generate_series(1, 20) n;"
+    )
+    sql(
+        "INSERT INTO storage_migration (name, started_at, applied_at) VALUES ('gate', now(), now());"
+    )
+    sql(
+        "INSERT INTO api (id, owned_by, name, key, last_used_at, created_at) "
+        "SELECT uuidv7(), id, 'gate', 'gate-' || id, created_at, created_at FROM \"user\";"
+    )
+    sql(
+        "INSERT INTO ssh_key (id, owned_by, name, public_key, fingerprint, created_at) "
+        "SELECT uuidv7(), id, 'gate', 'gate', 'gate-' || id, created_at FROM \"user\";"
+    )
+    sql(
+        "INSERT INTO cache_subscription_request_mail_time (requested_by, cache, sent_at) "
+        "SELECT u.id, c.id, u.created_at FROM \"user\" u CROSS JOIN cache c ON CONFLICT DO NOTHING;"
+    )
+    sql(
+        "INSERT INTO cache_invitation (id, cache, \"user\", role, invited_by, token, created_at, expires_at) "
+        "SELECT uuidv7(), c.id, u.id, r.id, u.id, 'gate-' || c.id || u.id, now(), now() + interval '1 day' "
+        "FROM cache c CROSS JOIN \"user\" u CROSS JOIN (SELECT id FROM cache_role ORDER BY id LIMIT 1) r;"
+    )
+    sql(
+        "INSERT INTO project_invitation (id, project, \"user\", role, invited_by, token, created_at, expires_at) "
+        "SELECT uuidv7(), p.id, u.id, r.id, u.id, 'gate-' || p.id || u.id, now(), now() + interval '1 day' "
+        "FROM project p CROSS JOIN \"user\" u CROSS JOIN (SELECT id FROM role ORDER BY id LIMIT 1) r;"
+    )
+    sql(
+        "INSERT INTO team_invitation (id, team, \"user\", role, invited_by, token, created_at, expires_at) "
+        "SELECT uuidv7(), t.id, u.id, 0, u.id, 'gate-' || t.id || u.id, now(), now() + interval '1 day' "
+        "FROM team t CROSS JOIN \"user\" u;"
     )
 
     print(server.succeed(
