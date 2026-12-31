@@ -4,25 +4,31 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+use std::num::{NonZeroU64, NonZeroUsize};
 use std::sync::Arc;
+use std::time::Duration;
 
-use axum::http::StatusCode;
+use axum::body::{Body, Bytes};
+use axum::http::{Request, StatusCode};
 use axum_test::multipart::{MultipartForm, Part};
 use axum_test::{TestResponse, TestServer};
-use gradient_entity::{cache_user, session, user};
+use gradient_core::ServerState;
+use gradient_entity::{cache_user, project, project_user, session, user};
 use gradient_fixtures::database::TestDatabase;
 use gradient_fixtures::rows;
 use gradient_fixtures::shape::shape;
 use gradient_graph::Graph;
 use gradient_storage::NarStore;
+use gradient_storage::admission::ObjectKey;
 use gradient_test_support::state::TestState;
 use gradient_test_support::web::bearer_for_user;
 use gradient_types::SessionId;
-use gradient_types::consts::BASE_CACHE_ROLE_ADMIN_ID;
+use gradient_types::consts::{BASE_CACHE_ROLE_ADMIN_ID, BASE_ROLE_WRITE_ID};
 use gradient_types::ids::*;
-use sea_orm::{ActiveModelTrait, IntoActiveModel};
+use sea_orm::{ActiveModelTrait, EntityTrait, IntoActiveModel};
 use sha2::Digest as _;
 use tempfile::TempDir;
+use tower::ServiceExt as _;
 use uuid::Uuid;
 
 const UPLOADED_STORE_PATH_HASH: &str = "0123456789abcdfghijklmnpqrsvwxyz";
@@ -30,8 +36,10 @@ const UPLOADED_STORE_PATH_HASH: &str = "0123456789abcdfghijklmnpqrsvwxyz";
 pub(super) struct CacheTestSetup {
     pub(super) db: TestDatabase,
     pub(super) servers: [TestServer; 3],
+    states: Vec<Arc<ServerState>>,
     pub(super) authorization: String,
     pub(super) cache: CacheId,
+    uploader: UserId,
     nar_dir: TempDir,
     _base_dirs: [TempDir; 3],
 }
@@ -77,6 +85,7 @@ pub(super) async fn start_three_servers_with_cache_admin() -> CacheTestSetup {
     let nar_dir = TempDir::new().expect("a NAR directory");
     let base_dirs = [(); 3].map(|()| TempDir::new().expect("a staging directory"));
     let mut servers = Vec::new();
+    let mut states = Vec::new();
     for base_dir in &base_dirs {
         let base_dir_path = base_dir.path().to_path_buf();
         let graph = Graph::new();
@@ -86,23 +95,29 @@ pub(super) async fn start_three_servers_with_cache_admin() -> CacheTestSetup {
             .cache_db(db.connection())
             .nar_storage(NarStore::local(nar_dir.path()).expect("a local NAR store"))
             .graph(Arc::clone(&graph))
-            .config(move |config| config.server.base_dir = base_dir_path)
+            .config(move |config| {
+                config.server.base_dir = base_dir_path;
+                config.upload.rest_wait_secs = NonZeroU64::MIN;
+            })
             .build();
         graph
             .spawn(state.db(), None, None)
             .await
             .expect("the graph writer starts");
         servers.push(TestServer::new(
-            gradient_web::create_router(state).expect("the router builds"),
+            gradient_web::create_router(Arc::clone(&state)).expect("the router builds"),
         ));
+        states.push(state);
     }
     CacheTestSetup {
         db,
         servers: servers
             .try_into()
             .unwrap_or_else(|_| panic!("three servers")),
+        states,
         authorization: bearer_for_user(admin.id, session_id),
         cache,
+        uploader: admin.id,
         nar_dir,
         _base_dirs: base_dirs,
     }
@@ -466,6 +481,173 @@ async fn duplicate_offset_keeps_first_chunk() {
         ((total, total), [total, total]),
         "received of the concurrent and the stale chunks"
     );
+    stop_servers_drop_database(setup).await;
+}
+
+#[tokio::test]
+async fn a_chunk_of_a_parallel_upload_counts_once_when_it_is_sent_again() {
+    let setup = start_three_servers_with_cache_admin().await;
+    let (nar, compressed) = example_nar_and_zstd_bytes();
+    let (first, last) = compressed.split_at(compressed.len() / 2);
+    let offset = first.len() as u64;
+    let garbage = vec![0u8; last.len()];
+    let id = Some(Uuid::now_v7());
+
+    let _in_any_order = tokio::join!(
+        send_nar_chunk_with_upload_id(&setup, 0, offset, last, id),
+        send_nar_chunk_with_upload_id(&setup, 1, offset, last, id),
+        send_nar_chunk_with_upload_id(&setup, 2, 0, first, id),
+        send_nar_chunk_with_upload_id(&setup, 0, 0, first, id),
+    );
+    let received = [
+        send_nar_chunk_with_upload_id(&setup, 1, offset, last, id).await,
+        send_nar_chunk_with_upload_id(&setup, 2, offset, &garbage, id).await,
+        send_nar_chunk_with_upload_id(&setup, 0, 0, first, id).await,
+    ];
+
+    assert_eq!(received, [compressed.len() as u64; 3]);
+    assert_eq!(
+        count_chunk_files(&setup.nar_dir.path().join("upload-chunks")),
+        2
+    );
+    send_finalize_request_with_upload_id(&setup, 1, &nar, &compressed, id)
+        .await
+        .assert_status(StatusCode::CREATED);
+    stop_servers_drop_database(setup).await;
+}
+
+#[tokio::test]
+async fn a_chunk_cut_off_during_its_transfer_stores_nothing_and_can_be_sent_again() {
+    for id in [None, Some(Uuid::now_v7())] {
+        let setup = start_three_servers_with_cache_admin().await;
+        let (nar, compressed) = example_nar_and_zstd_bytes();
+        let (first, last) = compressed.split_at(compressed.len() / 2);
+        let offset = first.len() as u64;
+        let query = id.map_or(String::new(), |id| format!("&client_upload_id={id}"));
+        let send_first_byte_only = async |offset: u64, chunk: &[u8]| {
+            let pieces = [
+                Ok(Bytes::copy_from_slice(&chunk[..1])),
+                Err(std::io::Error::from(std::io::ErrorKind::ConnectionReset)),
+            ];
+            let request = Request::put(format!(
+                "{}/{UPLOADED_STORE_PATH_HASH}/chunk?offset={offset}{query}",
+                nar_upload_path(&setup)
+            ))
+            .header("authorization", setup.authorization.clone())
+            .header("content-type", "application/octet-stream")
+            .body(Body::from_stream(futures::stream::iter(pieces)))
+            .unwrap();
+            gradient_web::create_router(Arc::clone(&setup.states[0]))
+                .unwrap()
+                .oneshot(request)
+                .await
+                .unwrap()
+                .status()
+        };
+
+        assert!(!send_first_byte_only(0, first).await.is_success());
+        send_nar_chunk_with_upload_id(&setup, 1, 0, first, id).await;
+        assert!(!send_first_byte_only(offset, last).await.is_success());
+        let received = send_nar_chunk_with_upload_id(&setup, 2, offset, last, id).await;
+
+        assert_eq!(received, compressed.len() as u64);
+        assert_eq!(
+            count_chunk_files(&setup.nar_dir.path().join("upload-chunks")),
+            2
+        );
+        send_finalize_request_with_upload_id(&setup, 0, &nar, &compressed, id)
+            .await
+            .assert_status(StatusCode::CREATED);
+        stop_servers_drop_database(setup).await;
+    }
+}
+
+#[tokio::test]
+async fn a_finalize_request_refused_by_a_busy_server_keeps_the_upload() {
+    let setup = start_three_servers_with_cache_admin().await;
+    let (nar, compressed) = example_nar_and_zstd_bytes();
+    let id = Some(Uuid::now_v7());
+    send_nar_chunk_with_upload_id(&setup, 0, 0, &compressed, id).await;
+    let holder = setup.states[0]
+        .memory
+        .upload_admission
+        .admit(
+            "test",
+            "another uploader",
+            ObjectKey::Nar(UPLOADED_STORE_PATH_HASH.into()),
+            1,
+            Duration::ZERO,
+        )
+        .await
+        .expect("the server is idle");
+
+    let refused = send_finalize_request_with_upload_id(&setup, 0, &nar, &compressed, id).await;
+    drop(holder);
+
+    assert_eq!(refused.status_code(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(refused.contains_header("retry-after"));
+    send_finalize_request_with_upload_id(&setup, 0, &nar, &compressed, id)
+        .await
+        .assert_status(StatusCode::CREATED);
+    stop_servers_drop_database(setup).await;
+}
+
+#[tokio::test]
+async fn source_uploads_of_one_user_share_their_size_limit_also_after_a_wait() {
+    let setup = start_three_servers_with_cache_admin().await;
+    let project = project::Entity::find()
+        .one(&setup.db.connection())
+        .await
+        .expect("the project is read")
+        .expect("one project exists");
+    rows::write_role()
+        .into_active_model()
+        .insert(&setup.db.connection())
+        .await
+        .expect("the role is written");
+    let project_member = project_user::Model {
+        id: ProjectUserId::now_v7(),
+        project: project.id,
+        user: setup.uploader,
+        role: BASE_ROLE_WRITE_ID,
+    };
+    project_member
+        .into_active_model()
+        .insert(&setup.db.connection())
+        .await
+        .expect("the project membership is written");
+    let state = TestState::new()
+        .web_db(setup.db.connection())
+        .nar_storage(NarStore::local(setup.nar_dir.path()).expect("a local NAR store"))
+        .cli(|cli| cli.http.max_source_upload_size = NonZeroUsize::new(4).expect("not zero"))
+        .build();
+    let router = gradient_web::create_router(state).expect("the router builds");
+    let send = |upload: &str, body: Body| {
+        let request = Request::put(format!(
+            "/api/v1/build-requests/source/{upload}/chunk?offset=0&project={}",
+            project.name
+        ))
+        .header("authorization", setup.authorization.clone())
+        .header("content-type", "application/octet-stream")
+        .body(body)
+        .expect("a valid request");
+        router.clone().oneshot(request)
+    };
+    let upload_of_another_command = send("second", Body::from("abc"));
+
+    let first = send(
+        "first",
+        Body::from_stream(futures::stream::once(async move {
+            let second = upload_of_another_command.await.expect("an answer");
+            assert_eq!(second.status(), StatusCode::OK);
+            Ok::<_, std::io::Error>(Bytes::from_static(b"abc"))
+        })),
+    )
+    .await
+    .expect("an answer");
+
+    assert_eq!(first.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    drop(router);
     stop_servers_drop_database(setup).await;
 }
 
