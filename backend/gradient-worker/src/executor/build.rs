@@ -864,6 +864,9 @@ pub(super) struct Build;
 #[async_trait]
 impl Step for Build {
     async fn before_first_step(&self, job: &mut RunningComputeJob<'_>) -> Result<()> {
+        if job.build.kind == BuildSpecKind::Substitute {
+            job.start_output_cache_lookup();
+        }
         let early_inputs = job.early_inputs.take();
         report_building_after_inputs(
             &job.executor.store,
@@ -884,18 +887,7 @@ impl Step for Build {
                 .await?
         } else {
             match build.kind {
-                BuildSpecKind::Substitute => {
-                    executor
-                        .substitute(
-                            build,
-                            realised,
-                            &missing,
-                            job.updater,
-                            &mut job.gc_handles,
-                            &mut job.download_tasks,
-                        )
-                        .await?
-                }
+                BuildSpecKind::Substitute => executor.substitute(job, realised, &missing).await?,
                 BuildSpecKind::Download => executor.download(build, job.updater).await?,
                 BuildSpecKind::Build => {
                     executor

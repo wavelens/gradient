@@ -136,15 +136,7 @@ pub(super) struct Upload;
 #[async_trait]
 impl Step for Upload {
     async fn before_first_step(&self, job: &mut RunningComputeJob<'_>) -> Result<()> {
-        let updater = job.updater.concurrent();
-        let paths = super::named_outputs(job.build)
-            .into_iter()
-            .map(|(_, path)| path)
-            .collect::<Vec<_>>();
-        if !paths.is_empty() {
-            job.output_cache_entries
-                .spawn(async move { updater.query_cached_paths(paths, Vec::new()).await });
-        }
+        job.start_output_cache_lookup();
         Ok(())
     }
 
@@ -152,10 +144,7 @@ impl Step for Upload {
         let outputs = std::mem::take(&mut job.outputs);
         let mut compress = job.updater.phase(JobPhase::Compress);
         compress.record(clamp_to_u32(outputs.len()), 0);
-        let output_cache_entries = match job.output_cache_entries.join_next().await {
-            Some(Ok(Ok(entries))) => entries,
-            _ => Vec::new(),
-        };
+        let output_cache_entries = job.wait_for_output_cache().await.unwrap_or_default();
         let packed = push_outputs(job.updater, outputs, output_cache_entries, &job.abort)
             .await
             .map_err(|e| super::failure::classify_upload_build_failure(&job.build.build_id, e))?;
