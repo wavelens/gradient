@@ -317,6 +317,14 @@ impl ActiveJobs {
         self.0.lock().get(job_id).map(|a| a.assignment_id)
     }
 
+    pub(crate) fn sent_with_compile_cache(&self, job_id: &str) -> bool {
+        self.0
+            .lock()
+            .get(job_id)
+            .and_then(|active| active.pending.derivation_build_job())
+            .is_some_and(|(_, build)| build.job.build.compile_cache.is_some())
+    }
+
     pub(crate) fn project(&self, job_id: &str) -> Option<ProjectId> {
         self.0.lock().get(job_id).map(|a| a.pending.project_id())
     }
