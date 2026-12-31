@@ -125,6 +125,15 @@ with subtest("A real failure fails after both tries"):
     assert build["status"] == "FailedPermanent", build
     assert RETRY_LINE in log and log.count(CHECK_LINE) == 2
 
+with subtest("A failure before the cache is used fails after one try"):
+    flake = machine.succeed(f"cat {MAIN}/flake.nix")
+    early_failure = 'preConfigure = "echo running the check; exit 1";\n      installPhase'
+    commit_changed_files(MAIN, {"flake.nix": flake.replace("installPhase", early_failure)})
+    build, log = run_evaluation("Failed")
+    assert build["status"] == "FailedPermanent", build
+    assert RETRY_LINE not in log and log.count(CHECK_LINE) == 1
+    commit_changed_files(MAIN, {"flake.nix": flake})
+
 with subtest("A pull request from a fork reads the saved files of main and saves nothing"):
     base = commit_changed_files(MAIN, {"package/check.sh": check + "true\n"})
     run_evaluation()
@@ -172,7 +181,6 @@ with subtest("Files of an aborted build are deleted by the timer's service"):
 
 with subtest("A new version without other changes is in the program"):
     commit_changed_files(MAIN, {"package/check.sh": check + "true\n"})
-    flake = machine.succeed(f"cat {MAIN}/flake.nix")
     commit_changed_files(MAIN, {"flake.nix": flake.replace('version = "1.0"', 'version = "2.0"')})
     build, log = run_evaluation()
     assert build["used_compile_cache"], build
