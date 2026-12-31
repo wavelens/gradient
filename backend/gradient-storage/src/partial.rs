@@ -586,6 +586,56 @@ mod tests {
         assert!(digest.is_some());
     }
 
+    #[test]
+    fn checks_of_slow_uploads_keep_no_thread_from_other_file_access() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .max_blocking_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (_d, s) = store();
+        let nar = vec![0; 24 << 20];
+        let compressed = zstd::encode_all(nar.as_slice(), 1).unwrap();
+        let (first, rest) = compressed.split_at(compressed.len() / 2);
+        let (file_hash, nar_hash) = (
+            crate::file_hash_sri(&compressed),
+            crate::file_hash_sri(&nar),
+        );
+        let uploads = async {
+            let mut writers = Vec::new();
+            for number in 0..8 {
+                let key = format!("k{number}");
+                let mut w = s.open_writer(&key, "tok", 0, 0).await.unwrap();
+                w.start_check().await.unwrap();
+                w.append(0, first).await.unwrap();
+                writers.push(w);
+            }
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            for w in &mut writers {
+                w.append(first.len() as u64, rest).await.unwrap();
+            }
+            for mut w in writers {
+                let check = w.take_check().unwrap();
+                w.finish().await.unwrap();
+                let digest = check
+                    .wait_for_verified_digest(&crate::ClientClaimedNarUploadHashesAndSizes {
+                        file_hash: &file_hash,
+                        file_size: compressed.len() as u64,
+                        nar_hash: &nar_hash,
+                        nar_size: nar.len() as u64,
+                        claimed_store_path_references: &[],
+                        uploaded_nar_with_stated_content_address_to_check: None,
+                    })
+                    .await;
+                assert!(digest.is_some());
+            }
+        };
+        let finished = runtime
+            .block_on(async { tokio::time::timeout(Duration::from_secs(40), uploads).await });
+        assert!(finished.is_ok(), "the checks block all file access");
+    }
+
     #[tokio::test]
     async fn a_gap_is_rejected() {
         let (_d, s) = store();
