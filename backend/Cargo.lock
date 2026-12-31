@@ -3197,6 +3197,7 @@ dependencies = [
  "harmonia-store-content-address",
  "hex",
  "mime_guess",
+ "nix 0.31.3",
  "ractor",
  "rand 0.10.3",
  "sea-orm",
