@@ -152,11 +152,11 @@ flowchart LR
 | Member count | The planner can compare the time on one worker with the time on all free workers. See [Split Forecast](#split-forecast). No split below 2 workers. |
 | One transaction | No open eval dispatch of the evaluation, then the `cluster_job` row, the members and the `eval_split` row |
 | Placement | A worker can seat a member only with free memory of at least `min_free_ram_mb`, the largest `max_peak_rss_mb` of the task. `federate` workers never seat a member |
-| Too few free seats | `cluster-dispatch` can remove companions with the highest `eval_index` down to the number of fillable seats. The same pass can remove splits that never started when fillable seats are under 2. Splits that lost a worker wait for those companions until `dissolve_after` |
-| Unplaced | Clusters that remain `Queued` after `dissolve_after` get removed by `cluster-dispatch`. Evaluations stay on one worker after that. The cap is the predicted gain, at least 5 seconds and at most 30 seconds. The wait time plus the time on one worker counts as a measured split time. Splits that no worker can accept count as slow. Later evaluations stay on one worker. |
+| Too few free seats | `cluster-dispatch` can delete companions with the highest `eval_index` if 2 or more seats are free. The number of members then drops to the number of free seats at once. Retries shrink the split the same way. The same pass can delete unstarted splits if fewer than 2 seats are free. Splits that started earlier wait for workers until `dissolve_after` |
+| Unplaced | Clusters that remain `Queued` after `dissolve_after` get removed by `cluster-dispatch`. Evaluations stay on one worker after that. The cap is the predicted gain, at least 5 seconds and at most 30 seconds. Retries start with a fresh 30-second limit. Server restarts grant a new limit to the split only while `attempts <= retry_budget`. Repeated restarts can't extend the wait indefinitely. The wait time plus the time on one worker counts as a measured split time. Splits that no worker can accept count as slow. Later evaluations stay on one worker. |
 
 - The in-memory set of decided evaluations can only save work. A restart can repeat a decision.
-- Split clusters never wait for an aging reservation.
+- Splits that wait for workers only get an aging reservation when `scheduler.clusterReserveAfterSecs` is shorter than the 30-second maximum wait time.
 
 ### Split Forecast
 
