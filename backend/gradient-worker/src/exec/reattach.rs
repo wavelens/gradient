@@ -19,15 +19,15 @@ use super::guest_console_oom_kill_reporter::{
 };
 use super::guest_report_counts::GuestReportCounts;
 use super::host::ExecHost;
-use super::job::{GuestJob, finish, unix_now, unless_aborted};
+use super::job::{GuestJob, finish, unix_now};
 use super::job_channels::JobChannels;
 use super::keep_vm::KeepVmRunning;
 use super::state::StoredJob;
 use super::stop_at_phase::StopAtPhaseRequest;
 use super::uploads::{GuestUploads, guest_upload_staging_bytes_from_requested_disk_mb};
-use crate::executor::AbortSignal;
 use crate::executor::failure::{BuildError, run_job_catching_panic};
 use crate::executor::watchdog::Watchdog;
+use crate::executor::{AbortSignal, unless_aborted};
 use crate::proto::job::JobUpdater;
 
 pub struct ResumedJob {

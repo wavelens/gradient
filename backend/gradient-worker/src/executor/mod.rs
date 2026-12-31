@@ -78,7 +78,7 @@ use gradient_wire::traits::WorkerStore;
 use gradient_worker_client::nar;
 
 use crate::compiler_cache::RustOutputFolder;
-pub use abort::AbortSignal;
+pub use abort::{AbortSignal, unless_aborted};
 pub use build_metrics::BuildHost;
 pub(crate) use build_metrics::{
     peak_ram_of_running_builds, running_build_samples,

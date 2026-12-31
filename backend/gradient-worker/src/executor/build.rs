@@ -49,7 +49,7 @@ use super::compute::{RunningComputeJob, Step};
 pub use super::failure::BuildError;
 use super::failure::{classify_build_error, upload_to_cache_hint};
 use super::{fully_realised, report_building_after_inputs};
-use crate::exec::job::unless_aborted;
+use crate::executor::unless_aborted;
 
 fn build_local_nix_daemon_client_options(build_cores: Option<NonZeroU32>) -> ClientOptions {
     let mut opts = ClientOptions::default();

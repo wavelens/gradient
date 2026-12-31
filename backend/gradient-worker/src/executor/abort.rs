@@ -43,6 +43,15 @@ impl AbortSignal {
     }
 }
 
+pub async fn unless_aborted<T>(abort: &AbortSignal, work: impl Future<Output = T>) -> Result<T> {
+    let mut signal = abort.clone();
+    tokio::select! {
+        biased;
+        () = signal.aborted() => Err(JobAborted("job aborted by server".to_owned()).into()),
+        done = work => Ok(done),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
