@@ -49,9 +49,9 @@ Successful builds with the switch on store the entire Cargo `target` folder on t
 
 ## Retry After a Failure
 
-Builds that fail with the saved files start again without those files in the same job. Only the second result counts. Build logs contain one line between the two attempts. Gradient deletes the saved files of that package after a successful second attempt.
+Builds that fail with the cache start again without the cache in the same job. Only the second result counts. Build logs contain one line between the two attempts. Gradient deletes the files that the branch saved for that package after a successful second attempt. The files of the target branch stay.
 
-Real failures take longer because both attempts have to fail.
+Real failures take longer because both attempts have to fail. Builds that never use the cache fail after one attempt.
 
 ## Branches and Pull Requests
 
@@ -61,6 +61,7 @@ Files of unmerged code never reach another branch.
 |---|---|---|
 | Branch | Files of the branch | Files of the branch |
 | Pull request from the same repository | Files of the pull request, otherwise files of the target branch | Files of the pull request |
+| Merge queue branch | Files of the target branch | Nothing |
 | Pull request from a fork, also after an [approval](triggers.md#pull-request) | Files of the target branch | Nothing |
 
 ## Shared Builds
@@ -78,14 +79,14 @@ Files stay on the worker that created them. A different worker starts without th
 | [Worker Option](../reference/configuration.md) | Default | Meaning |
 |---|---|---|
 | `worker.build.compileCacheDir` | `/var/cache/gradient-worker` | Folder for the saved files, `null` for a worker without a compile cache |
-| `worker.build.maxCompilerCacheMb` | `102400` | Size limit in MiB. Beyond the limit, the least recently used files go first |
+| `worker.build.maxCompileCacheMb` | `102400` | Size limit in MiB. Beyond the limit, the least recently used files go first |
 
 ## Limits
 
 - Only Rust builds with `cargo` use the cache.
 - Only Linux workers with the Nix sandbox use the cache.
 - Fixed-output derivations, downloads from a cache and builds with `gradient build` never use the cache.
-- A build that already had a failed attempt never uses the cache.
+- A build that already had a failed attempt or lost its worker never uses the cache.
 - The dependency builds of crane stay normal builds.
 
 ## Related
