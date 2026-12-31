@@ -1914,7 +1914,7 @@ async fn split_without_retries_left_is_evaluated_once_more_on_one_worker() {
     let mut seated = two_workers_accept_member_jobs(&case).await;
     for _ in 0..2 {
         seated = fail_primary_then_two_workers_accept_member_jobs(&case, &seated).await;
-        assert!(recent_eval_ms_for_worker_count(&case, 2).await.is_empty());
+        assert!(recent_eval_ms_for_worker_count(&case, 3).await.is_empty());
     }
     let companion = find_other_job(&seated, &primary);
     let stats = eval_stats_report_with_one_entry_and_node();
@@ -1928,7 +1928,7 @@ async fn split_without_retries_left_is_evaluated_once_more_on_one_worker() {
     case.fail(worker, &primary, *assignment, transient).await;
     assert_eq!(cluster_state(&case, c).await, (ClusterJobStatus::Failed, 3));
     assert_eq!(case.evaluation(e1).await.status, EvaluationStatus::Queued);
-    let slow_times = recent_eval_ms_for_worker_count(&case, 2).await;
+    let slow_times = recent_eval_ms_for_worker_count(&case, 3).await;
     assert!(
         matches!(slow_times[..], [ms] if ms >= 20_000.0),
         "{slow_times:?}"
@@ -1960,11 +1960,51 @@ async fn split_without_retries_left_is_evaluated_once_more_on_one_worker() {
         assert_eq!(rows, expected, "{table}");
     }
     assert_eq!(
-        recent_eval_ms_for_worker_count(&case, 2).await,
+        recent_eval_ms_for_worker_count(&case, 3).await,
         slow_times,
-        "the evaluation on one worker stores no time for two workers"
+        "the evaluation on one worker stores no time for the split"
     );
     assert_eq!(recent_eval_ms_for_worker_count(&case, 1).await.len(), 2);
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn split_shrink_on_retry_stores_time_for_original_workers() {
+    let (c, e1, _) = cluster_ids();
+    let case = SchedulerCase::start(split_of_three(c, e1)).await;
+    case.db
+        .execute(
+            "INSERT INTO eval_task_cost \
+                 (task, worker_count, recent_eval_ms, evaluations_since_chosen) \
+             SELECT id, workers, ARRAY[ms, ms]::float8[], 0 \
+             FROM task, (VALUES (1, 60000), (3, 10000)) AS stored (workers, ms)",
+        )
+        .await;
+
+    let attempts: [&[&str]; 3] = [&[W1, W2, W3], &[W1, W2], &[W2, W3]];
+    for (lost_attempts, workers) in (1..).zip(attempts) {
+        for worker in workers {
+            case.connect(worker, w_network_eval()).await;
+        }
+        accept_member_jobs(&case, workers).await;
+        assert_eq!(split_indexes(&case, c).await.len(), workers.len());
+        for worker in workers {
+            case.disconnect(worker).await;
+        }
+        assert_eq!(case.cluster(c).await.attempts, lost_attempts);
+    }
+
+    assert_eq!(cluster_state(&case, c).await, (ClusterJobStatus::Failed, 3));
+    assert!(recent_eval_ms_for_worker_count(&case, 2).await.is_empty());
+    let times = recent_eval_ms_for_worker_count(&case, 3).await;
+    assert!(
+        matches!(times[..], [failed, 10_000.0, 10_000.0] if failed > 60_000.0),
+        "{times:?}"
+    );
+    assert_eq!(
+        recent_eval_ms_for_worker_count(&case, 1).await,
+        [60_000.0, 60_000.0]
+    );
     case.finish().await;
 }
 
@@ -2181,7 +2221,7 @@ async fn permanent_error_of_the_first_split_job_fails_the_evaluation_at_once() {
         case.assign_queued_evals().await;
         assert!(!case.pending(&primary).await);
         assert_eq!(
-            recent_eval_ms_for_worker_count(&case, 2).await.len(),
+            recent_eval_ms_for_worker_count(&case, 3).await.len(),
             usize::from(planned)
         );
         case.signals(W1);
@@ -2207,7 +2247,7 @@ async fn aborted_split_evaluation_starts_nothing_and_stores_no_time() {
 
     assert_eq!(case.evaluation(e1).await.status, EvaluationStatus::Aborted);
     assert!(!case.pending(&eval_key(e1)).await);
-    assert!(recent_eval_ms_for_worker_count(&case, 2).await.is_empty());
+    assert!(recent_eval_ms_for_worker_count(&case, 3).await.is_empty());
     case.signals(W1);
     case.signals(W2);
     case.finish().await;
@@ -2231,7 +2271,7 @@ async fn split_with_failed_shards_is_evaluated_once_more_on_one_worker() {
 
     assert_eq!(cluster_state(&case, c).await, (ClusterJobStatus::Failed, 1));
     assert_eq!(case.evaluation(e1).await.status, EvaluationStatus::Queued);
-    assert_eq!(recent_eval_ms_for_worker_count(&case, 2).await.len(), 1);
+    assert_eq!(recent_eval_ms_for_worker_count(&case, 3).await.len(), 1);
     for table in [
         "eval_cost_report",
         "evaluation_attr_cost",
@@ -2724,7 +2764,7 @@ async fn fail_primary_then_two_workers_accept_member_jobs(
     case.signals(W1);
     case.signals(W2);
 
-    accept_member_jobs(case).await
+    accept_member_jobs(case, &[W1, W2]).await
 }
 
 async fn report_refused_without_status_write(case: &SchedulerCase, (worker, job, _): &AcceptedJob) {
@@ -2788,16 +2828,18 @@ fn split_of_three(
 async fn two_workers_accept_member_jobs(case: &SchedulerCase) -> Vec<AcceptedJob> {
     case.connect(W1, w_network_eval()).await;
     case.connect(W2, w_eval()).await;
-    accept_member_jobs(case).await
+    accept_member_jobs(case, &[W1, W2]).await
 }
 
-async fn accept_member_jobs(case: &SchedulerCase) -> Vec<AcceptedJob> {
+async fn accept_member_jobs(case: &SchedulerCase, workers: &[&'static str]) -> Vec<AcceptedJob> {
     case.assign_queued_evals().await;
-    case.limit_above_used_returns_none(W1, JobKind::Flake).await;
-    case.limit_above_used_returns_none(W2, JobKind::Flake).await;
+    for worker in workers {
+        case.limit_above_used_returns_none(worker, JobKind::Flake)
+            .await;
+    }
     case.plan_clusters().await;
     let mut seated = Vec::new();
-    for worker in [W1, W2] {
+    for &worker in workers {
         let key = case
             .signals(worker)
             .into_iter()

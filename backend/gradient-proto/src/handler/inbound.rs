@@ -5546,6 +5546,7 @@ mod eval_shard_request_tests {
             source_store_path: source.then(|| "/nix/store/[hash1]-source".into()),
             fingerprint: source.then(|| "fp".into()),
             planned_at: planned.then(gradient_types::now),
+            ..Default::default()
         }
     }
 

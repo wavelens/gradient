@@ -583,9 +583,15 @@ impl Shape {
 
     pub fn eval_split_of(mut self, cluster: ClusterJobId) -> Self {
         let evaluation = self.evaluations[self.current_evaluation()].id;
+        let split_members = self
+            .members
+            .iter()
+            .filter(|m| m.cluster_job == cluster && m.eval_index.is_some());
+        let worker_count = i16::try_from(split_members.count()).ok();
         self.eval_splits.push(eval_split::Model {
             evaluation,
             cluster_job: cluster,
+            worker_count,
             ..Default::default()
         });
         self
