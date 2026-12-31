@@ -875,6 +875,10 @@ async fn load_project_ids_for_evaluations(
 
 #[cfg(test)]
 impl UpstreamProbe {
+    pub(crate) fn set_query_limits(&mut self, limits: UpstreamQueryLimits) {
+        self.upstream_query = Arc::new(limits);
+    }
+
     pub(crate) async fn is_unprobed(&self, build: DerivationId) -> bool {
         self.unprobed_build_ids.lock().await.contains(&build)
     }

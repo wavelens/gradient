@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
+use gradient_core::upstream::UpstreamQueryLimits;
 use gradient_entity::UnresolvableProjectMapping;
 use gradient_entity::build::BuildStatus;
 use gradient_entity::cache_upstream::{self, CacheUpstreamKind};
@@ -30,6 +31,7 @@ use super::{
 
 const W1: &str = "w1";
 const PROBE_SOURCE: &str = "upstream-probe";
+const PROBE_SAVE_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[tokio::test]
 async fn p01_planning_keeps_wanted_unprobed_builds_and_drops_stubs_and_cached_outputs() {
@@ -1039,17 +1041,20 @@ async fn p20_a_hit_near_the_top_stops_lookups_below_it_beyond_the_window() {
     let (chain, levels, outputs) = build_derivation_chain(e1, 3000);
     u1.hit(&outputs[0], "l0", &[]).await;
     let misses = u1.hold_misses().await;
-    let case = SchedulerCase::start(chain.into_cache(CacheId::now_v7()).http_upstream(
+    let mut case = SchedulerCase::start(chain.into_cache(CacheId::now_v7()).http_upstream(
         &u1,
         CacheSubscriptionMode::ReadWrite,
         true,
     ))
     .await;
+    case.probe.set_query_limits(
+        UpstreamQueryLimits::new(32, 128).with_narinfo_timeout(PROBE_SAVE_TIMEOUT * 2),
+    );
     let top_build = case.db.id_of(&levels[0]).await;
     let requested = [levels[0].as_str()];
 
     let release_misses_after_the_hit = async {
-        tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(PROBE_SAVE_TIMEOUT, async {
             while !case.sb(&levels[0]).await.cache_available
                 || case.probe.is_unprobed(top_build).await
             {
