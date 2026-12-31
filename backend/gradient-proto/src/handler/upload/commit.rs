@@ -546,25 +546,34 @@ async fn place_passed_through(
     meta: &NarUploadMetadata,
 ) -> Result<ServerComputedNarAndCompressedFileHashesAndSizes, UploadOutcome> {
     let resumed = writer.resumed();
-    let check = writer.take_check();
-    let staged = writer.finish().await.map_err(retry)?;
-    let verified = verify_received_nar_file_against_claims(
-        check,
-        &staged.path,
-        &borrow_client_claimed_nar_upload_fields(store_path, meta),
-    )
-    .await;
-    let verified = match verified {
-        Ok(verified) => verified,
-        Err(e) => {
-            let _ = tokio::fs::remove_file(&staged.path).await;
-            return Err(if resumed {
-                retry(e)
-            } else {
-                upload_outcome_for_nar_verification_error(e)
-            });
+    let refused = |e| {
+        if resumed {
+            retry(e)
+        } else {
+            upload_outcome_for_nar_verification_error(e)
         }
     };
+    let claimed = borrow_client_claimed_nar_upload_fields(store_path, meta);
+    if nar_storage.local_base().is_none() {
+        let staged = writer.finish_without_fsync().await.map_err(retry)?;
+        let file = tokio::fs::File::open(&staged.path).await.map_err(retry)?;
+        let stored = nar_storage
+            .store_verified_zstd_nar(hash, file, &claimed)
+            .await;
+        let _ = tokio::fs::remove_file(&staged.path).await;
+        return stored.map_err(refused);
+    }
+
+    let check = writer.take_check();
+    let staged = writer.finish().await.map_err(retry)?;
+    let verified =
+        match verify_received_nar_file_against_claims(check, &staged.path, &claimed).await {
+            Ok(verified) => verified,
+            Err(e) => {
+                let _ = tokio::fs::remove_file(&staged.path).await;
+                return Err(refused(e));
+            }
+        };
 
     let key = verified.object_storage_key_for_store_path_hash_and_compressed_file_sha256(hash);
     let stored = nar_storage.exists(&key).await;
@@ -1540,6 +1549,101 @@ mod tests {
         assert!(!partials.path("peer/w").exists());
         let stored = state.nar_storage.local_base().unwrap().join("nars");
         assert!(!stored.exists(), "no object is stored");
+    }
+
+    async fn place_passed_through_file_in_fake_s3(
+        file: &[u8],
+        metadata: &NarUploadMetadata,
+        put_status: u16,
+    ) -> (Result<(), UploadOutcome>, Vec<wiremock::Request>) {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("PUT"))
+            .respond_with(ResponseTemplate::new(put_status).insert_header("ETag", "\"1\""))
+            .mount(&server)
+            .await;
+        let storage = NarStore::s3(
+            "bucket",
+            "us-east-1",
+            Some(&server.uri()),
+            Some("key"),
+            Some("secret"),
+            "",
+            false,
+            gradient_storage::S3Timeouts::default(),
+        )
+        .unwrap();
+        let hash = "w".repeat(32);
+        let dir = tempfile::TempDir::new().unwrap();
+        let partials = gradient_storage::PartialStore::new(dir.path()).unwrap();
+        let mut writer = partials.open_writer("peer/w", "w", 0, 0).await.unwrap();
+        writer.append(0, file).await.unwrap();
+
+        let placed = place_passed_through(
+            &storage,
+            &hash,
+            &format!("/nix/store/{hash}-p"),
+            writer,
+            metadata,
+        )
+        .await;
+
+        assert!(!partials.path("peer/w").exists());
+        (placed.map(drop), server.received_requests().await.unwrap())
+    }
+
+    #[tokio::test]
+    async fn a_passed_through_nar_reaches_s3_with_one_request() {
+        let (compressed, metadata) = build_upload_metadata_with_matching_nar_hash_and_size(b"abc");
+        let UploadMetadata::Nar(meta) = metadata else {
+            unreachable!()
+        };
+
+        let (placed, requests) =
+            place_passed_through_file_in_fake_s3(&compressed, &meta, 200).await;
+
+        assert!(placed.is_ok(), "{placed:?}");
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].body, compressed);
+        assert!(requests[0].url.path().starts_with("/bucket/nars/ww/"));
+    }
+
+    #[tokio::test]
+    async fn a_passed_through_nar_that_s3_refuses_is_sent_again() {
+        let (compressed, metadata) = build_upload_metadata_with_matching_nar_hash_and_size(b"abc");
+        let UploadMetadata::Nar(meta) = metadata else {
+            unreachable!()
+        };
+
+        let (placed, _) = place_passed_through_file_in_fake_s3(&compressed, &meta, 403).await;
+
+        assert!(
+            matches!(placed, Err(UploadOutcome::Retry { .. })),
+            "{placed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_cut_off_longer_or_swapped_passed_through_nar_never_reaches_s3() {
+        let (compressed, metadata) = build_upload_metadata_with_matching_nar_hash_and_size(b"abc");
+        let UploadMetadata::Nar(meta) = metadata else {
+            unreachable!()
+        };
+        let (swapped, _) = build_upload_metadata_with_matching_nar_hash_and_size(b"xyz");
+        let cut_off = compressed[..compressed.len() - 1].to_vec();
+        let longer = [&compressed[..], b"0"].concat();
+        for damaged in [cut_off, longer, swapped] {
+            let (placed, requests) =
+                place_passed_through_file_in_fake_s3(&damaged, &meta, 200).await;
+
+            assert!(
+                matches!(placed, Err(UploadOutcome::Rejected { .. })),
+                "{placed:?}"
+            );
+            assert_eq!(requests.len(), 0);
+        }
     }
 
     #[tokio::test]

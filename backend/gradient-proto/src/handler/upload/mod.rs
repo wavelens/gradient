@@ -730,7 +730,9 @@ impl UploadTransferOpener {
                     .partials
                     .open_writer(&partial, &token, received, self.retain_up_to)
                     .await?;
-                if matches!(key, ObjectKey::Nar(_)) {
+                let saved_on_local_disk =
+                    self.handles.db.storage.nar_storage.local_base().is_some();
+                if saved_on_local_disk && matches!(key, ObjectKey::Nar(_)) {
                     writer.start_check().await?;
                 }
                 (

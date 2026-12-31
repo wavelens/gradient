@@ -37,6 +37,7 @@ ${baseDir}/nars/<2 chars>/<rest>.nar.zst
 |---|---|
 | Presigned upload (S3) | The worker writes directly to S3. On `UploadFinished`, the server completes the multipart upload. |
 | Passthrough (local storage) | Every upload streams through the server. At commit time, the server checks length and SHA-256, then moves the file in with `adopt_file`. |
+| Passthrough (S3, NAR up to 8 MiB) | Uploads stream through the server. The server can inspect the bytes in memory, then write to the final S3 key in one PUT. |
 | REST upload (`nix copy`) | Uploads go through server staging into a temporary object. Hash and size checks follow. Next is the move to the storage key through `move_verified_upload_to_final_storage_key`. |
 
 - **Chunks:** Chunked REST uploads (`gradient cache upload`) send 8 MiB chunks in parallel and in any order. Each chunk is a temporary object in S3. The server can read all chunks in order, verify the NAR, and write the storage key in one multipart upload in the same pass. The upload can only complete once all checks pass. The `chunked_uploads` table can store one offset per chunk.
