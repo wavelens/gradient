@@ -459,17 +459,18 @@ impl Scheduler {
     }
 
     async fn remove_compile_cache_before_worker(&self, kept: &mut [(usize, Assignment)]) {
-        let mut cached: Vec<(DerivationBuildId, &mut Option<CompileCache>)> = kept
+        let cached: Vec<(DerivationBuildId, [&mut Option<CompileCache>; 2])> = kept
             .iter_mut()
             .filter_map(|(_, assignment)| {
                 let shared_build = assignment.assignment_record.derivation_build?;
-                let Job::Compute(job) = &mut assignment.job else {
+                let (Job::Compute(sent), PendingJob::Compute(pending)) =
+                    (&mut assignment.job, &mut assignment.pending)
+                else {
                     return None;
                 };
-                let compile_cache = &mut job.build.compile_cache;
-                compile_cache
-                    .is_some()
-                    .then_some((shared_build, compile_cache))
+                let sent = &mut sent.build.compile_cache;
+                sent.is_some()
+                    .then_some((shared_build, [sent, &mut pending.job.build.compile_cache]))
             })
             .collect();
         if cached.is_empty() {
@@ -486,9 +487,11 @@ impl Scheduler {
                     warn!(%error, "The scheduler failed to check whether the builds can use the compile cache. Workers get the builds without the compile cache.");
                     shared_builds.into_iter().collect()
                 });
-        for (shared_build, compile_cache) in &mut cached {
-            if builds_without_compile_cache.contains(shared_build) {
-                **compile_cache = None;
+        for (shared_build, compile_caches) in cached {
+            if builds_without_compile_cache.contains(&shared_build) {
+                for compile_cache in compile_caches {
+                    *compile_cache = None;
+                }
             }
         }
     }
