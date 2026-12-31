@@ -50,6 +50,13 @@ pub fn is_unmerged_branch(key: &str) -> bool {
     pull_request_number(key).is_some() || key.starts_with(MERGE_QUEUE_BRANCH_REFS)
 }
 
+pub fn merge_queue_target_branch(key: &str) -> Option<&str> {
+    let (target, _pull_request) = key
+        .strip_prefix(MERGE_QUEUE_BRANCH_REFS)?
+        .rsplit_once("/pr-")?;
+    Some(target)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -80,5 +87,21 @@ mod tests {
         assert_eq!(pull_request_number(&pull_request(42)), Some(42));
         assert_eq!(pull_request_number(&branch("pull/42")), None);
         assert_eq!(pull_request_number(NO_BRANCH), None);
+    }
+
+    #[test]
+    fn a_merge_queue_branch_names_its_target_branch() {
+        for (key, target) in [
+            (branch("gh-readonly-queue/main/pr-7-0a1b2c"), Some("main")),
+            (
+                branch("gh-readonly-queue/release/pr-2/pr-7-0a1b2c"),
+                Some("release/pr-2"),
+            ),
+            (branch("gh-readonly-queue/main"), None),
+            (branch("main"), None),
+            (pull_request(7), None),
+        ] {
+            assert_eq!(merge_queue_target_branch(&key), target, "{key}");
+        }
     }
 }
