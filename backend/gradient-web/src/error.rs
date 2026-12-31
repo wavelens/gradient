@@ -36,6 +36,7 @@ impl ErrorCode {
     pub const OAUTH_DISABLED: Self = Self("oauth_disabled");
     pub const REGISTRATION_DISABLED: Self = Self("registration_disabled");
     pub const REPOSITORY_UNREACHABLE: Self = Self("repository_unreachable");
+    pub const UPLOAD_TOO_SLOW: Self = Self("upload_too_slow");
 
     pub const UNAUTHORIZED: Self = Self("unauthorized");
     pub const INVALID_CREDENTIALS: Self = Self("invalid_credentials");

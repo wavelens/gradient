@@ -55,6 +55,7 @@ use gradient_util::http_validation::{
 };
 use gradient_util::per_key_open_slot_limit::OpenSlotLimitPerKey;
 use gradient_util::shutdown::Shutdown;
+use gradient_util::upload_progress::UploadBodyReadLimit;
 use sea_orm::sea_query::Expr;
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder};
 use std::sync::Arc;
@@ -637,7 +638,7 @@ pub async fn init_state(
             cache_nar_downloads: Arc::new(tokio::sync::Semaphore::new(nar_downloads.div_ceil(2))),
             file_downloads: Arc::new(DownloadLimit::new(64)),
             dependency_closure_permits: Arc::new(tokio::sync::Semaphore::new(8)),
-            upload_request_bodies: Arc::new(tokio::sync::Semaphore::new(64)),
+            upload_body_read_limit: Arc::new(UploadBodyReadLimit::new(64)),
             upload_admission: gradient_storage::admission::UploadAdmission::new(upload_limits),
             upload_capacity: Default::default(),
             ssh_build_admission: Arc::new(OpenSlotLimitPerKey::new(

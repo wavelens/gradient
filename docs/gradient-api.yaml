@@ -5296,6 +5296,8 @@ paths:
         The chunk with `offset == 0` can start an upload. The API can return 409 when free storage on the cache or instance is under 10 MiB. Only the first chunk is subject to the check, so later chunks of an upload in progress can complete. Calls to `POST .../finalize` compare the declared `file_size` with free storage again.
 
         The client can send chunks of one NAR in parallel and in any order, and add `client_upload_id`, a client-created UUID for each upload. Pass the same value in `POST .../finalize`. The server can store each offset once, so the client can safely resend chunks. `received` is the total of all stored chunks. The server can check free storage per chunk. Servers that support this respond to `POST .../nars/missing` with `accepts_parallel_chunks: true`.
+
+        The server can read a limited number of upload bodies at the same time. Additional requests wait 20 seconds, then return a 503 with `Retry-After`. The header `Prefer: wait=<seconds>` can extend this time up to 600 seconds.
       operationId: uploadCacheNarChunk
       parameters:
       - name: cache

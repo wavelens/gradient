@@ -37,10 +37,10 @@ pub struct UploadArgs {
     #[arg(default_value = "300")]
     pub lease_idle_secs: NonZeroU64,
 
-    /// Seconds that uploads of NARs to the upload endpoint of the cache and new store paths sent
-    /// over SSH with `nix copy` wait for a permit. The upload endpoint can return a 503 answer with
-    /// `Retry-After` once the wait time is over. `nix copy` can fail with "upload capacity
-    /// exhausted, retry later". Store paths in the cache need no permit.
+    /// The number of seconds a NAR upload to the cache upload endpoint waits for a permit. The
+    /// upload endpoint can return a 503 response with `Retry-After` if the wait expires. New store
+    /// paths sent over SSH with `nix copy` wait up to 10 minutes, since `nix copy` can't retry.
+    /// Store paths in the cache don't need a permit.
     #[arg(default_value = "30")]
     pub rest_wait_secs: NonZeroU64,
 }

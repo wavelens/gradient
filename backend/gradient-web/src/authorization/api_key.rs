@@ -175,6 +175,14 @@ pub enum RateLimitBucketOwner {
 }
 
 impl RateLimitBucketOwner {
+    pub fn uuid(self) -> uuid::Uuid {
+        match self {
+            Self::User(user) => user.into_inner(),
+            Self::ApiKey(key) => key.into_inner(),
+            Self::Job(job) => job.into_inner(),
+        }
+    }
+
     pub fn from_request_extensions(extensions: &Extensions) -> Option<Self> {
         extensions
             .get::<MUser>()

@@ -28,14 +28,11 @@ use gradient_storage::{
 use gradient_types::events::cache::NarSigned;
 use gradient_types::permissions::Permission;
 use gradient_types::*;
-use gradient_util::upload_progress::{UPLOAD_PLACE_WAIT, UploadProgress};
+use gradient_util::upload_progress::UPLOAD_TURN_TIMEOUT;
 use harmonia_store_path_info::NarHash;
 use harmonia_utils_hash::{Algorithm, Context, HashFormat as _, Sha256};
 use std::path::Path;
-use std::sync::Arc;
-use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::time::{timeout, timeout_at};
 
 const UPLOAD_BUSY_ERROR: &str = "upload capacity exhausted, retry later";
 
@@ -281,7 +278,6 @@ async fn check_uploaded_nar_matches_stored_path(
 
 async fn claim_path(session: &Session, hash: &str, size: u64) -> anyhow::Result<HeldPermit> {
     let handles = &session.handles;
-    let wait = Duration::from_secs(handles.db.config.upload.rest_wait_secs.get());
     let uploader = session.owner.identity().uuid().to_string();
     handles
         .upload_admission
@@ -290,7 +286,7 @@ async fn claim_path(session: &Session, hash: &str, size: u64) -> anyhow::Result<
             &uploader,
             ObjectKey::Nar(hash.to_owned()),
             size,
-            wait,
+            UPLOAD_TURN_TIMEOUT,
         )
         .await
         .ok_or_else(|| anyhow::anyhow!(UPLOAD_BUSY_ERROR))
@@ -302,23 +298,26 @@ pub(crate) async fn read_upload_in_slot(
     announced: u64,
     mut copy: impl AsyncWrite + Unpin + Send,
 ) -> anyhow::Result<(NarHash, u64)> {
-    let places = Arc::clone(&session.handles.upload_places);
-    let _place = timeout(UPLOAD_PLACE_WAIT, places.acquire_owned())
+    let uploader = session.owner.identity().uuid();
+    let mut guard = session
+        .handles
+        .upload_body_read_limit
+        .wait_for_upload_body_read(uploader, UPLOAD_TURN_TIMEOUT)
         .await
-        .map_err(|_| anyhow::anyhow!(UPLOAD_BUSY_ERROR))??;
-    let mut progress = UploadProgress::start();
+        .ok_or_else(|| anyhow::anyhow!(UPLOAD_BUSY_ERROR))?;
     let mut raw = Context::new(Algorithm::SHA256);
     let mut nar_size = 0_u64;
     let mut buf = vec![0_u8; 1 << 16];
     loop {
-        let n = timeout_at(progress.deadline_of_next_read(), reader.read(&mut buf))
+        let n = guard
+            .read_within_limits(reader.read(&mut buf))
             .await
-            .map_err(|_| anyhow::anyhow!("the upload is too slow"))??;
+            .ok_or_else(|| anyhow::anyhow!("the upload is too slow"))??;
         if n == 0 {
             break;
         }
 
-        progress.add_received(n);
+        guard.add_received(n);
         nar_size += n as u64;
         anyhow::ensure!(nar_size <= announced, "NAR is longer than announced");
         raw.update(&buf[..n]);
@@ -381,6 +380,7 @@ mod tests {
     use harmonia_store_path::{StoreDir, StorePath};
     use sea_orm::DatabaseConnection;
     use std::sync::Arc;
+    use std::time::Duration;
 
     const NAR: &[u8] = b"nix-archive-1 stand-in bytes";
 
@@ -483,7 +483,7 @@ mod tests {
             .append_query_results([Vec::<MCachedPath>::new()])
             .into_connection();
         let session = session(db, mask_from(&[Permission::TriggerEvaluation])).await;
-        let places = session.handles.upload_places.available_permits();
+        let remaining_reads = session.handles.upload_body_read_limit.remaining_reads();
         let (mut sender, reader) = tokio::io::duplex(64);
         sender.write_all(&NAR[..1]).await.unwrap();
 
@@ -493,8 +493,35 @@ mod tests {
             .expect("the client sends nothing more");
 
         assert!(e.to_string().contains("too slow"), "{e}");
-        assert_eq!(session.handles.upload_places.available_permits(), places);
+        assert_eq!(
+            session.handles.upload_body_read_limit.remaining_reads(),
+            remaining_reads
+        );
         assert_eq!(session.handles.upload_admission.stats().granted_total, 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_upload_waits_for_minutes_until_another_one_ends() {
+        let session = session(empty_db(), mask_from(&[Permission::TriggerEvaluation])).await;
+        let limit = &session.handles.upload_body_read_limit;
+        let uploader = session.owner.identity().uuid();
+        let mut held = Vec::new();
+        while let Some(guard) = limit
+            .wait_for_upload_body_read(uploader, Duration::ZERO)
+            .await
+        {
+            held.push(guard);
+        }
+
+        let (read, ()) = tokio::join!(
+            read_upload_in_slot(&session, NAR, NAR.len() as u64, tokio::io::sink()),
+            async {
+                tokio::time::sleep(Duration::from_secs(590)).await;
+                drop(held);
+            }
+        );
+
+        assert_eq!(read.unwrap(), (NarHash::digest(NAR), NAR.len() as u64));
     }
 
     #[tokio::test]
@@ -619,7 +646,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn an_upload_waits_for_the_upload_holding_its_path_and_then_checks_again() {
         let existing = MCachedPath {
             hash: "0123456789abcdfghijklmnpqrsvwxyz".into(),
@@ -650,7 +677,7 @@ mod tests {
             let waiting = import(&session, &info, &mut upload);
             tokio::pin!(waiting);
             assert!(
-                tokio::time::timeout(Duration::from_millis(200), &mut waiting)
+                tokio::time::timeout(Duration::from_secs(500), &mut waiting)
                     .await
                     .is_err(),
                 "the upload waits while another upload holds the path"

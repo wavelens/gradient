@@ -16,9 +16,9 @@ use gradient_types::permissions::{Permission, PermissionMask, mask_grants};
 use gradient_types::*;
 use gradient_util::per_key_open_slot_limit::OpenSlotLimitPerKey;
 use gradient_util::shutdown::CancellationToken;
+use gradient_util::upload_progress::UploadBodyReadLimit;
 use std::collections::HashSet;
 use std::sync::Arc;
-use tokio::sync::Semaphore;
 
 #[derive(Clone)]
 pub struct SshHandles {
@@ -27,7 +27,7 @@ pub struct SshHandles {
     pub upload_admission: Arc<UploadAdmission>,
     pub upload_capacity: Arc<UploadCapacity>,
     pub cache_traffic: Arc<CacheTraffic>,
-    pub upload_places: Arc<Semaphore>,
+    pub upload_body_read_limit: Arc<UploadBodyReadLimit>,
     pub ssh_build_admission: Arc<OpenSlotLimitPerKey<uuid::Uuid>>,
     pub scheduler: Arc<Scheduler>,
 }
@@ -40,7 +40,7 @@ impl SshHandles {
             upload_admission: Arc::clone(&state.memory.upload_admission),
             upload_capacity: Arc::clone(&state.memory.upload_capacity),
             cache_traffic: Arc::clone(&state.memory.cache_traffic),
-            upload_places: Arc::clone(&state.memory.upload_request_bodies),
+            upload_body_read_limit: Arc::clone(&state.memory.upload_body_read_limit),
             ssh_build_admission: Arc::clone(&state.memory.ssh_build_admission),
             scheduler,
         }
