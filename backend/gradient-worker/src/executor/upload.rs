@@ -888,18 +888,9 @@ mod tests {
                             .unwrap();
                     }
                     ClientMessage::UploadRequest {
-                        request_id,
                         object: UploadObject::Nar { store_path },
                         ..
-                    } => {
-                        opened.push(store_path);
-                        sc.send(ServerMessage::UploadGrant {
-                            request_id,
-                            target: GrantTarget::Passthrough { resume_offset: 0 },
-                        })
-                        .await
-                        .unwrap();
-                    }
+                    } => opened.push(store_path),
                     _ => {}
                 }
             }
