@@ -1533,7 +1533,8 @@ mod tests {
         let dir = tempfile::TempDir::new().unwrap();
         let partials = gradient_storage::PartialStore::new(dir.path()).unwrap();
         let mut writer = partials.open_writer("peer/w", "w", 0, 0).await.unwrap();
-        writer.start_check().await.unwrap();
+        let slot = Arc::new(tokio::sync::Semaphore::new(1)).try_acquire_owned();
+        writer.start_check(3, slot.unwrap()).await.unwrap();
         let (compressed, metadata) = build_upload_metadata_with_matching_nar_hash_and_size(b"abc");
         writer.append(0, &compressed).await.unwrap();
         let (swapped, _) = build_upload_metadata_with_matching_nar_hash_and_size(b"xyz");

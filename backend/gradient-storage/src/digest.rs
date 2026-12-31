@@ -17,11 +17,9 @@ use std::collections::HashSet;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Poll, ready};
 use tokio::io::{AsyncRead, AsyncReadExt as _, BufReader, ReadBuf};
-
+use tokio::sync::OwnedSemaphorePermit;
 use tokio::task::{JoinHandle, JoinSet};
 
 pub fn file_hash_sri(bytes: &[u8]) -> String {
@@ -727,26 +725,26 @@ async fn hash_compressed_nar_stream<R: AsyncRead + Unpin>(
 
 pub struct CompressedNarCheck {
     digest: JoinSet<Option<NarDigest>>,
-    nar_size_limit: Arc<AtomicU64>,
 }
 
 impl CompressedNarCheck {
-    pub(crate) fn start<R: AsyncRead + Unpin + Send + 'static>(compressed: R) -> Self {
-        let nar_size_limit = Arc::new(AtomicU64::new(u64::MAX));
+    pub(crate) fn start<R: AsyncRead + Unpin + Send + 'static>(
+        compressed: R,
+        nar_size_limit: u64,
+        slot: OwnedSemaphorePermit,
+    ) -> Self {
         let mut digest = JoinSet::new();
-        digest.spawn(NarDigest::of(compressed, Arc::clone(&nar_size_limit)));
-        Self {
-            digest,
-            nar_size_limit,
-        }
+        digest.spawn(async move {
+            let _slot = slot;
+            NarDigest::of(compressed, nar_size_limit).await
+        });
+        Self { digest }
     }
 
     pub(crate) async fn wait_for_verified_digest(
         mut self,
         claimed: &ClientClaimedNarUploadHashesAndSizes<'_>,
     ) -> Option<NarDigest> {
-        self.nar_size_limit
-            .store(claimed.nar_size, Ordering::Relaxed);
         let digest = self.digest.join_next().await?.ok()??;
         digest.proves_all_claims(claimed).then_some(digest)
     }
@@ -758,16 +756,14 @@ pub(crate) struct NarDigest {
 }
 
 impl NarDigest {
-    async fn of<R: AsyncRead + Unpin>(
-        compressed: R,
-        nar_size_limit: Arc<AtomicU64>,
-    ) -> Option<Self> {
+    async fn of<R: AsyncRead + Unpin>(compressed: R, nar_size_limit: u64) -> Option<Self> {
         let mut hash_parts = HashSet::new();
         let mut windows = Nix32WindowScanner::default();
         let measurements = hash_compressed_nar_stream(compressed, u64::MAX, |chunk, nar_size| {
-            let limit = nar_size_limit.load(Ordering::Relaxed);
-            if nar_size > limit {
-                return Err(VerifyError::DecodedNarLargerThanClaimedNarSize { limit });
+            if nar_size > nar_size_limit {
+                return Err(VerifyError::DecodedNarLargerThanClaimedNarSize {
+                    limit: nar_size_limit,
+                });
             }
             if hash_parts.len() < MAX_REMEMBERED_HASH_PARTS {
                 windows.feed(chunk, |window| {
@@ -857,6 +853,7 @@ mod tests {
     use super::*;
     use gradient_wire::content_addressed_store_path_from_name_address_references::path_for;
     use harmonia_utils_hash::Hash;
+    use std::sync::Arc;
 
     const NAR: &[u8] = b"gradient nar integrity check";
     const BLAKE3: &str = "blake3:11cxppanr71mzl1xnyax8rccaj5milx2fx9vnvzk6la672nb6dv4";
@@ -1034,7 +1031,7 @@ mod tests {
                 claimed_store_path_references: &references,
                 uploaded_nar_with_stated_content_address_to_check: None,
             };
-            let check = CompressedNarCheck::start(std::io::Cursor::new(bytes.clone()));
+            let check = start_check(std::io::Cursor::new(bytes.clone()), nar.len() as u64);
             (
                 verify_zstd_nar_stream_sha256_and_sizes_against_claims(&bytes[..], &claimed).await,
                 check.wait_for_verified_digest(&claimed).await.is_some(),
@@ -1157,6 +1154,14 @@ mod tests {
         }
     }
 
+    fn start_check(
+        compressed: impl AsyncRead + Unpin + Send + 'static,
+        nar_size_limit: u64,
+    ) -> CompressedNarCheck {
+        let slot = Arc::new(tokio::sync::Semaphore::new(1)).try_acquire_owned();
+        CompressedNarCheck::start(compressed, nar_size_limit, slot.unwrap())
+    }
+
     struct ReceivedNar {
         compressed: Vec<u8>,
         file_hash: String,
@@ -1191,7 +1196,7 @@ mod tests {
         }
 
         fn check(&self) -> CompressedNarCheck {
-            CompressedNarCheck::start(std::io::Cursor::new(self.compressed.clone()))
+            start_check(std::io::Cursor::new(self.compressed.clone()), self.nar_size)
         }
 
         async fn check_proves_its_claims(&self) -> bool {
@@ -1271,7 +1276,7 @@ mod tests {
     async fn a_cut_off_upload_proves_nothing() {
         let received = ReceivedNar::of(NAR);
         let cut_off = received.compressed[..received.compressed.len() - 1].to_vec();
-        let check = CompressedNarCheck::start(std::io::Cursor::new(cut_off));
+        let check = start_check(std::io::Cursor::new(cut_off), received.nar_size);
         assert!(
             check
                 .wait_for_verified_digest(&received.claims())
@@ -1327,8 +1332,9 @@ mod tests {
             futures::stream::repeat(compressed_zeros),
             Ok::<_, std::io::Error>,
         );
-        let check = CompressedNarCheck::start(tokio_util::io::StreamReader::new(endless));
         let received = ReceivedNar::of(NAR);
+        let endless = tokio_util::io::StreamReader::new(endless);
+        let check = start_check(endless, received.nar_size);
         let digest = tokio::time::timeout(
             std::time::Duration::from_secs(60),
             check.wait_for_verified_digest(&received.claims()),

@@ -45,6 +45,7 @@ pub struct UploadAdmission {
     granted_total: AtomicU64,
     wait_micros_total: AtomicU64,
     verification_slots: Arc<Semaphore>,
+    hashing_slots: Arc<Semaphore>,
 }
 
 impl std::fmt::Debug for UploadAdmission {
@@ -58,6 +59,8 @@ impl std::fmt::Debug for UploadAdmission {
 
 impl UploadAdmission {
     pub fn new(limits: Limits) -> Arc<Self> {
+        let slots = limits.concurrency.max(1);
+        let cores = std::thread::available_parallelism().map_or(1, usize::from);
         Arc::new(Self {
             core: Mutex::new(AdmissionCore::new(limits)),
             sessions: Mutex::new(HashMap::new()),
@@ -67,7 +70,8 @@ impl UploadAdmission {
             next_upload_id: AtomicU64::new(1),
             granted_total: AtomicU64::new(0),
             wait_micros_total: AtomicU64::new(0),
-            verification_slots: Arc::new(Semaphore::new(limits.concurrency.max(1))),
+            verification_slots: Arc::new(Semaphore::new(slots)),
+            hashing_slots: Arc::new(Semaphore::new(slots.min(cores))),
         })
     }
 
@@ -306,6 +310,15 @@ impl UploadPermit {
             .ok()
     }
 
+    pub fn try_acquire_slot(&self) -> Option<OwnedSemaphorePermit> {
+        if self.priority {
+            return None;
+        }
+        Arc::clone(&self.admission.hashing_slots)
+            .try_acquire_owned()
+            .ok()
+    }
+
     pub fn release_budget(&mut self) {
         let (session, id) = (self.session, self.id);
         self.admission
@@ -327,6 +340,41 @@ mod tests {
 
     fn nar(hash: &str) -> ObjectKey {
         ObjectKey::Nar(hash.into())
+    }
+
+    #[tokio::test]
+    async fn uploads_above_the_limit_get_no_slot_for_a_check_during_receipt() {
+        let a = UploadAdmission::new(Limits {
+            concurrency: 1,
+            bytes: u64::MAX,
+        });
+        let (session, mut rx) = a.open_session("w1");
+        for (id, priority) in [(1, false), (2, false), (3, true)] {
+            session.request(id, nar(&id.to_string()), 1, priority);
+        }
+        let mut permits = Vec::new();
+        for _ in 0..2 {
+            let permit = rx.recv().await.unwrap().permit;
+            if !permit.priority {
+                permit.release_slot_acquire_verify_permit().await;
+            }
+            permits.push(permit);
+        }
+        permits.push(rx.recv().await.unwrap().permit);
+        permits.sort_by_key(|permit| permit.id);
+
+        let slot = permits[0].try_acquire_slot();
+        assert!(slot.is_some());
+        assert!(permits[1].try_acquire_slot().is_none(), "the limit is 1");
+        assert!(
+            permits[1]
+                .release_slot_acquire_verify_permit()
+                .await
+                .is_some()
+        );
+        drop(slot);
+        assert!(permits[2].try_acquire_slot().is_none(), "a small upload");
+        assert!(permits[1].try_acquire_slot().is_some());
     }
 
     fn admission(concurrency: usize) -> Arc<UploadAdmission> {

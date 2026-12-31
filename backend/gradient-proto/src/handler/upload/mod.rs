@@ -239,7 +239,7 @@ impl InboundContext<'_> {
         let size = queued.size;
         Some(async move {
             TransferReply {
-                opened: opener.open(&key, size).await,
+                opened: opener.open(&key, size, &permit).await,
                 id,
                 key,
                 permit,
@@ -696,6 +696,7 @@ impl UploadTransferOpener {
         &self,
         key: &ObjectKey,
         size: u64,
+        permit: &UploadPermit,
     ) -> anyhow::Result<(GrantTarget, Transfer, Lease)> {
         let target = self
             .handles
@@ -732,8 +733,11 @@ impl UploadTransferOpener {
                     .await?;
                 let saved_on_local_disk =
                     self.handles.db.storage.nar_storage.local_base().is_some();
-                if saved_on_local_disk && matches!(key, ObjectKey::Nar(_)) {
-                    writer.start_check().await?;
+                if saved_on_local_disk
+                    && matches!(key, ObjectKey::Nar(_))
+                    && let Some(slot) = permit.try_acquire_slot()
+                {
+                    writer.start_check(size, slot).await?;
                 }
                 (
                     GrantTarget::Passthrough {
@@ -977,6 +981,42 @@ mod tests {
         );
         let log = db.into_transaction_log();
         assert_eq!(log.len(), 3, "{log:?}");
+    }
+
+    async fn open_passthrough_for_nar_of_size(
+        state: &Arc<gradient_core::ServerState>,
+        size: u64,
+    ) -> PartialWriter {
+        let (session, mut admitted) = state.memory.upload_admission.open_session("test");
+        let key = ObjectKey::Nar("a".repeat(32));
+        session.request(1, key.clone(), size, size <= SMALL_UPLOAD_BYTES);
+        let permit = admitted.recv().await.unwrap().permit;
+        let dir = tempfile::TempDir::new().unwrap();
+        let opener = UploadTransferOpener {
+            handles: SessionHandles::from_state(state),
+            worker_connection: None,
+            peer_id: "w1".into(),
+            partials: PartialStore::new(dir.path()).unwrap(),
+            retain_up_to: SMALL_UPLOAD_BYTES,
+            idle_lease: Duration::from_secs(60),
+        };
+        match opener.open(&key, size, &permit).await.unwrap() {
+            (_, Transfer::Passthrough(writer), _) => *writer,
+            _ => panic!("a passthrough upload"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_large_nar_for_the_local_disk_is_checked_while_it_arrives() {
+        let state = test_state(empty_db());
+        for (size, checked) in [
+            (SMALL_UPLOAD_BYTES, false),
+            (SMALL_UPLOAD_BYTES + 1, true),
+            (1 << 30, true),
+        ] {
+            let mut writer = open_passthrough_for_nar_of_size(&state, size).await;
+            assert_eq!(writer.take_check().is_some(), checked, "{size}");
+        }
     }
 
     #[tokio::test]
