@@ -192,7 +192,7 @@ The server will handle the API, the worker protocol and the cache. A reverse pro
     | `/nix.remote.NixRemote/`, `/nix.remote.Scheduler/` | Gradient server over HTTP/2 without TLS (gRPC), without a body size limit, only for [Build Remotely](../guides/build-remotely.md) |
     | everything else | static files from `${pkgs.gradient-frontend}/share/gradient-frontend` |
 
-    Small nginx buffers slow the binary cache. Set `/cache/` and `/api/` to these values in a standalone instance of nginx.
+    Small nginx buffers slow the binary cache and uploads can wait up to 10 minutes for the server. Set these values for `/cache/` and `/api/` in a standalone instance of nginx. Other proxies need an idle timeout above 10 minutes for the same paths.
 
     ```nginx
     client_max_body_size 512m;
@@ -201,6 +201,8 @@ The server will handle the API, the worker protocol and the cache. A reverse pro
     proxy_buffers 4 256k;
     proxy_buffering off;
     proxy_request_buffering off;
+    proxy_send_timeout 1h;
+    proxy_read_timeout 1h;
     ```
 
 !!! warning
