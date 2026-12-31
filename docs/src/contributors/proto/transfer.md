@@ -50,8 +50,14 @@ sequenceDiagram
     - The server can check the hash and size of each NAR in memory. The server can write the batch with one directory sync and record each path the same way as a completed single upload.
     - `UploadPathResults` messages list each path that the server did not store, with a reason. Workers then upload those paths one at a time through `UploadRequest`.
 - **Commit:** The server does the calculation of the NAR hash, NAR size, file hash, and file size for all transfer types. It compares those values with the declared values from the worker. A mismatch makes the server reject the upload. The server inspects passthrough uploads inside the staged file, then moves them to the NAR store.
+    - Local storage: the server can check NARs over 1 MiB while their bytes arrive. At most `upload.concurrency` checks run at the same time. That limit cannot exceed the number of CPU cores. Uploads over that limit get a check after the final byte.
     - S3 passthrough: the server can read the staged file into memory, verify the bytes and write them to the final key in one PUT.
     - Presigned PUT requests and multipart uploads store data at a temporary object key. Commits read the object back. They decode it and run the same checks. Reads abort once the number of bytes read is above the declared size. Commits move the object to the NAR store key only when no other content is present at that path. Commits delete the object otherwise. S3 can copy only up to 5 GiB per request, so objects over 5 GiB on S3 stream to the final key. Deep garbage collection can remove remnants older than 14 days. 14 days is twice the longest upload lease.
+- **Disk Space on S3 Servers:** NARs of up to 8 MiB go to `<baseDir>/nar-partial` before the PUT.
+    - An upload can take the NAR size plus 1/128 of it and 1 MiB.
+    - With default settings, 32 large uploads (290 MiB) and 128 small uploads (257 MiB) can take up to 547 MiB at once.
+    - Bytes of interrupted uploads can stay for `nar.partialTtlSecs` (1 day).
+    - Full disks cause `Retry`.
 - **Leases:** A passthrough upload expired after `upload.leaseIdleSecs` (300 s) without progress. A failed job or closed session released its uploads.
 - **Evaluation cache segments** reuse the same handshake, with `UploadObject::EvalCacheSegment` and `UploadMetadata::EvalCache` as the payload types.
     - A request over 8 MiB (`SEGMENT_MAX_BYTES`) got `Rejected`.

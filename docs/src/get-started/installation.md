@@ -138,6 +138,8 @@ Gradient can hold cached store paths in one of three storage backends. Use `serv
 
     NAR files and completed build logs go to a bucket. Object versioning, object lock and replication stay disabled on that bucket. All settings sit in [s3 options](../reference/configuration.md#s3).
 
+    The server still needs local disk space when it uses S3. NARs up to 8 MiB go to `/var/lib/gradient/nar-partial` temporarily before the upload to the bucket. Concurrent uploads can use up to 550 MiB there when `upload.concurrency` has its default of 8. Data from interrupted uploads can stay there for another day. Leave at least 2 GiB free.
+
 Choose a backend before the first build. The server can reject a later switch while paths stay in the cache. The only exception is a switch from `file` to `nix-store` on the same host and `baseDir`.
 
 ## 5. Reverse Proxy and TLS
