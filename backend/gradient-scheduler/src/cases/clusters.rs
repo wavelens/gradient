@@ -2009,6 +2009,32 @@ async fn split_shrink_on_retry_stores_time_for_original_workers() {
 }
 
 #[tokio::test]
+async fn split_with_one_worker_waits_until_place_deadline_then_stores_slow_time() {
+    let (c, e1, _) = cluster_ids();
+    let case = SchedulerCase::start(split_of_three(c, e1)).await;
+    store_only_task_one_worker_time(&case).await;
+    two_workers_accept_member_jobs(&case).await;
+    record_single_shard_eval(&case, &eval_key(e1)).await;
+    for worker in [W1, W2] {
+        case.disconnect(worker).await;
+    }
+
+    case.connect(W1, w_network_eval()).await;
+    case.assign_queued_evals().await;
+    case.limit_above_used_returns_none(W1, JobKind::Flake).await;
+    case.plan_clusters().await;
+    assert_eq!(split_indexes(&case, c).await, [0, 1]);
+    assert_eq!(cluster_state(&case, c).await, (ClusterJobStatus::Queued, 1));
+
+    expire_split_evaluations(&case).await;
+    case.plan_clusters().await;
+    assert!(split_indexes(&case, c).await.is_empty());
+    let times = recent_eval_ms_for_worker_count(&case, 3).await;
+    assert!(matches!(times[..], [ms] if ms >= 20_000.0), "{times:?}");
+    case.finish().await;
+}
+
+#[tokio::test]
 async fn failed_split_starts_again_on_one_worker_with_all_database_writes_or_none() {
     for (block_write, allow_write) in [
         (
