@@ -32,11 +32,11 @@ fn run_cache_upload_with_optional_narinfo_compression(
     server: &MockServer,
     compression: Option<&str>,
 ) -> assert_cmd::assert::Assert {
-    run_cache_upload_with_nar_and_narinfo_metadata(server, b"abc", compression, None)
+    run_cache_upload_with_nar_and_narinfo_metadata(&server.uri(), b"abc", compression, None)
 }
 
 fn run_cache_upload_with_nar_and_narinfo_metadata(
-    server: &MockServer,
+    server_url: &str,
     nar_bytes: &[u8],
     compression: Option<&str>,
     ca: Option<&str>,
@@ -46,7 +46,7 @@ fn run_cache_upload_with_nar_and_narinfo_metadata(
     fs::create_dir_all(&cfg_dir).unwrap();
     fs::write(
         cfg_dir.join("config.toml"),
-        format!("Server = '{}'\nAuthToken = 'test-token'\n", server.uri()),
+        format!("Server = '{server_url}'\nAuthToken = 'test-token'\n"),
     )
     .unwrap();
 
@@ -122,6 +122,14 @@ async fn upload_nar_larger_than_two_chunks(accepts_parallel_chunks: bool) -> Moc
         .await;
     Mock::given(method("POST"))
         .and(path(format!(
+            "/api/v1/caches/mycache/nars/{STORE_HASH}/verify"
+        )))
+        .respond_with(ResponseTemplate::new(204))
+        .expect(u64::from(accepts_parallel_chunks))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path(format!(
             "/api/v1/caches/mycache/nars/{STORE_HASH}/finalize"
         )))
         .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
@@ -131,7 +139,7 @@ async fn upload_nar_larger_than_two_chunks(accepts_parallel_chunks: bool) -> Moc
         .mount(&server)
         .await;
     let nar = vec![7; 2 * CHUNK_SIZE + 1];
-    run_cache_upload_with_nar_and_narinfo_metadata(&server, &nar, None, None).success();
+    run_cache_upload_with_nar_and_narinfo_metadata(&server.uri(), &nar, None, None).success();
     server.verify().await;
     server
 }
@@ -196,12 +204,26 @@ async fn a_server_without_parallel_chunks_gets_them_in_order_without_an_upload_i
 }
 
 #[tokio::test]
+async fn an_unreachable_server_ends_the_upload_at_once() {
+    let server = MockServer::builder().start().await;
+    let url = server.uri();
+    drop(server);
+    let started = std::time::Instant::now();
+
+    run_cache_upload_with_nar_and_narinfo_metadata(&url, b"abc", None, None)
+        .failure()
+        .stderr(predicates::str::contains("Connection refused"));
+
+    assert!(started.elapsed() < std::time::Duration::from_secs(5));
+}
+
+#[tokio::test]
 async fn upload_nar_file_preserves_content_address() {
     let server = MockServer::start().await;
     mount_one_request_upload_mock(&server, 1).await;
     let ca = "fixed:r:sha256:1v325hxans78yb91f0iihz667gscdvszlgjkbddkrlncsa2m7m7d";
 
-    run_cache_upload_with_nar_and_narinfo_metadata(&server, b"abc", Some("zstd"), Some(ca))
+    run_cache_upload_with_nar_and_narinfo_metadata(&server.uri(), b"abc", Some("zstd"), Some(ca))
         .success();
 
     let requests = server.received_requests().await.unwrap();

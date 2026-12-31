@@ -2,10 +2,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use crate::api::{ChunkReceived, DispatchResponse, SourceFinalize};
+use crate::http::RetrySafety;
 use crate::{Client, ConnectorError, http};
 use bytes::Bytes;
-use reqwest::Method;
 use reqwest::header::{CONTENT_LENGTH, CONTENT_TYPE};
+use reqwest::{Method, StatusCode};
 
 pub struct BuildRequestsApi<'a>(pub(crate) &'a Client);
 
@@ -17,8 +18,8 @@ impl BuildRequestsApi<'_> {
         offset: u64,
         chunk: Bytes,
     ) -> Result<u64, ConnectorError> {
-        let timer = self.0.transfer_no_progress_timer();
-        let res = http::send_upload(&timer, || {
+        let timer = self.0.upload_no_progress_timer();
+        let body = http::send_upload(self.0, &timer, RetrySafety::Idempotent, || {
             Ok(self
                 .0
                 .authenticated_request_without_time_limit(
@@ -32,7 +33,7 @@ impl BuildRequestsApi<'_> {
                 .body(timer.request_body_stream_from_bytes_recording_progress(chunk.clone())))
         })
         .await?;
-        let received: ChunkReceived = http::decode(res).await?;
+        let received: ChunkReceived = http::decode_body(StatusCode::OK, &body)?;
         Ok(received.received)
     }
 
@@ -42,7 +43,8 @@ impl BuildRequestsApi<'_> {
         project: &str,
         body: SourceFinalize,
     ) -> Result<DispatchResponse, ConnectorError> {
-        let res = http::send_upload(&self.0.upload_complete_no_progress_timer(), || {
+        let timer = self.0.upload_no_progress_timer();
+        let body = http::send_upload(self.0, &timer, RetrySafety::RetryWhenUnprocessed, || {
             Ok(self
                 .0
                 .authenticated_request_without_time_limit(
@@ -53,7 +55,7 @@ impl BuildRequestsApi<'_> {
                 .json(&body))
         })
         .await?;
-        http::decode(res).await
+        http::decode_body(StatusCode::OK, &body)
     }
 }
 

@@ -11,6 +11,7 @@ pub struct ApiErrorDetails {
     pub missing_permissions: Vec<String>,
     pub existing_release: Option<ProductReleaseId>,
     pub published_sboms: Option<u64>,
+    pub retry_after_seconds: Option<u64>,
 }
 
 #[non_exhaustive]
@@ -28,6 +29,9 @@ pub enum ConnectorError {
     Io(io::Error),
     InvalidTaskEvaluationOrBuildArgument(String),
     InvalidPathSegment(String),
+    UploadOutcomeUnknown {
+        store_path: String,
+    },
 }
 
 impl ConnectorError {
@@ -39,6 +43,10 @@ impl ConnectorError {
             } => machine_readable_parts.code.as_deref(),
             _ => None,
         }
+    }
+
+    pub(crate) fn has_status(&self, expected: reqwest::StatusCode) -> bool {
+        matches!(self, Self::Api { status, .. } if *status == expected)
     }
 
     pub fn blocking_sbom_count(&self) -> Option<u64> {
@@ -167,6 +175,10 @@ impl fmt::Display for ConnectorError {
             Self::Io(e) => write!(f, "io error: {}", e),
             Self::InvalidTaskEvaluationOrBuildArgument(message) => f.write_str(message),
             Self::InvalidPathSegment(segment) => write!(f, "Cannot use `{segment}` as a name or UUID."),
+            Self::UploadOutcomeUnknown { store_path } => write!(
+                f,
+                "Whether {store_path} uploaded successfully is unknown. The server response never arrived and the cache doesn't show a copy with the same content. Upload the path again."
+            ),
         }
     }
 }

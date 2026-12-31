@@ -12,9 +12,9 @@ use crate::download_file_path_and_write::{
 };
 use crate::error::{CliError, FileAction};
 use crate::input::{
-    client_from_config, confirm_change, evaluation_uuid_from_reference, flush_stdout, selected_task,
+    client_from_config, confirm_change, evaluation_uuid_from_reference, selected_task,
 };
-use crate::output::{ExitKind, Output};
+use crate::output::{ExitKind, Output, flush_stdout};
 use connector::api::{ArtefactTree, ProductArtefact};
 use connector::task_evaluation_build_reference_parser::TaskOrEvaluationReference;
 use std::io;
@@ -236,7 +236,7 @@ fn interactive_select(flat: &[FlatProduct<'_>], out: Output) -> Vec<usize> {
         "\nSelect products (comma-separated 1-{}, ranges like 1-3, or 'all'): ",
         flat.len()
     );
-    flush_stdout(out);
+    flush_stdout();
 
     let mut input = String::new();
     io::stdin()

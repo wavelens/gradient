@@ -11,9 +11,12 @@ use crate::api::{
     PendingInvitationItem, RemoveMemberRequest, RevokeInvitationRequest, RoleListResponse,
     RoleResponse, SubscriptionRequestItem, TeamGrantEntry, UpstreamCacheItem, UpstreamTestResponse,
 };
+use crate::http::RetrySafety;
 use crate::{Client, ConnectorError, http};
-use reqwest::Method;
+use harmonia_utils_hash::Sha256;
+use harmonia_utils_hash::fmt::Any;
 use reqwest::multipart::{Form, Part};
+use reqwest::{Method, StatusCode};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -477,7 +480,9 @@ impl CachesApi<'_> {
                 .json(&MissingNarsRequest {
                     hashes: hashes.to_vec(),
                 });
-            let response: MissingNarsResponse = http::decode(req.send().await?).await?;
+            let response = req.send().await?;
+            self.0.record_received_response();
+            let response: MissingNarsResponse = http::decode(response).await?;
             merged.missing.extend(response.missing);
             merged.accepts_parallel_chunks &= response.accepts_parallel_chunks;
         }
@@ -491,8 +496,8 @@ impl CachesApi<'_> {
         nar: bytes::Bytes,
     ) -> Result<(), ConnectorError> {
         let narinfo = serde_json::to_string(narinfo).map_err(http::io_error)?;
-        let timer = self.0.upload_complete_no_progress_timer();
-        let resp = http::send_upload(&timer, || {
+        let timer = self.0.upload_no_progress_timer();
+        let body = http::send_upload(self.0, &timer, RetrySafety::Idempotent, || {
             let nar_body = timer.request_body_stream_from_bytes_recording_progress(nar.clone());
             let form = Form::new()
                 .text("narinfo", narinfo.clone())
@@ -503,7 +508,7 @@ impl CachesApi<'_> {
                 .multipart(form))
         })
         .await?;
-        let _: serde_json::Value = http::decode(resp).await?;
+        let _: serde_json::Value = http::decode_body(StatusCode::OK, &body)?;
         Ok(())
     }
 
@@ -518,8 +523,8 @@ impl CachesApi<'_> {
         offset: u64,
         chunk: bytes::Bytes,
     ) -> Result<u64, ConnectorError> {
-        let timer = self.0.transfer_no_progress_timer();
-        let resp = http::send_upload(&timer, || {
+        let timer = self.0.upload_no_progress_timer();
+        let body = http::send_upload(self.0, &timer, RetrySafety::Idempotent, || {
             Ok(self
                 .0
                 .authenticated_request_without_time_limit(
@@ -533,7 +538,7 @@ impl CachesApi<'_> {
                 .body(timer.request_body_stream_from_bytes_recording_progress(chunk.clone())))
         })
         .await?;
-        let received: ChunkReceived = http::decode(resp).await?;
+        let received: ChunkReceived = http::decode_body(StatusCode::OK, &body)?;
         Ok(received.received)
     }
 
@@ -544,7 +549,8 @@ impl CachesApi<'_> {
         client_upload_id: Uuid,
         narinfo: &NarinfoPart,
     ) -> Result<(), ConnectorError> {
-        let resp = http::send_upload(&self.0.upload_complete_no_progress_timer(), || {
+        let timer = self.0.upload_no_progress_timer();
+        http::send_upload(self.0, &timer, RetrySafety::Idempotent, || {
             Ok(self
                 .0
                 .authenticated_request_without_time_limit(
@@ -555,10 +561,12 @@ impl CachesApi<'_> {
                 .json(narinfo))
         })
         .await?;
-        http::check_success(resp).await?;
         Ok(())
     }
 
+    /// A lost response can lead to a second finalize request. That request can report the result of
+    /// the first. A 400 can mean the server already deleted the chunks. The upload can count as
+    /// successful in that case only if the hash of the NAR in the cache is the same.
     pub async fn nar_upload_finalize(
         &self,
         cache: &str,
@@ -566,19 +574,60 @@ impl CachesApi<'_> {
         client_upload_id: Option<Uuid>,
         narinfo: &NarinfoPart,
     ) -> Result<(), ConnectorError> {
-        let resp = http::send_upload(&self.0.upload_complete_no_progress_timer(), || {
-            Ok(self
+        let timer = self.0.upload_no_progress_timer();
+        let mut safety = RetrySafety::RetryWhenUnprocessed;
+        let mut attempt = 1;
+        loop {
+            let request = self
                 .0
                 .authenticated_request_without_time_limit(
                     Method::POST,
                     &["caches", cache, "nars", store_hash, "finalize"],
                 )?
                 .query(&[("client_upload_id", client_upload_id)])
-                .json(narinfo))
-        })
-        .await?;
-        let _: serde_json::Value = http::decode(resp).await?;
-        Ok(())
+                .json(narinfo);
+            let Err(mut error) = http::send_upload_once(self.0, &timer, request).await else {
+                return Ok(());
+            };
+            if error.may_still_run_on_server() {
+                safety = RetrySafety::Idempotent;
+            }
+            if safety == RetrySafety::Idempotent && error.has_status(StatusCode::BAD_REQUEST) {
+                error = match self
+                    .nar_hash_matches(cache, store_hash, &narinfo.nar_hash)
+                    .await
+                {
+                    Ok(true) => return Ok(()),
+                    Ok(false) => ConnectorError::UploadOutcomeUnknown {
+                        store_path: narinfo.store_path.clone(),
+                    },
+                    Err(error) => error,
+                };
+            }
+            let Some(pause) = http::upload_retry_delay(self.0, &error, attempt, safety) else {
+                return Err(error);
+            };
+            tokio::time::sleep(pause).await;
+            attempt += 1;
+        }
+    }
+
+    async fn nar_hash_matches(
+        &self,
+        cache: &str,
+        store_hash: &str,
+        nar_hash: &str,
+    ) -> Result<bool, ConnectorError> {
+        let request = self
+            .0
+            .request(Method::GET, &["caches", cache, "nars", store_hash])?;
+        let cached: serde_json::Value = match http::decode(request.send().await?).await {
+            Err(error) if error.has_status(StatusCode::NOT_FOUND) => return Ok(false),
+            cached => cached?,
+        };
+        let sha256 = |hash: &str| Some(hash.parse::<Any<Sha256>>().ok()?.into_hash());
+        let cached = cached["nar_hash"].as_str().and_then(sha256);
+        Ok(cached.is_some() && cached == sha256(nar_hash))
     }
 
     pub async fn nar_delete(&self, cache: &str, hash: &str) -> Result<(), ConnectorError> {

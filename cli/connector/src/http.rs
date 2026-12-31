@@ -7,7 +7,7 @@ use crate::error::ApiErrorDetails;
 use crate::{Client, ConnectorError};
 use bytes::Bytes;
 use futures::stream::{Stream, StreamExt};
-use reqwest::{RequestBuilder, Response};
+use reqwest::{RequestBuilder, Response, StatusCode};
 use reqwest_streams::{JsonStreamResponse, error::StreamBodyKind};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -39,17 +39,21 @@ struct Envelope<T> {
 
 pub(crate) async fn decode<T: DeserializeOwned>(res: Response) -> Result<T, ConnectorError> {
     let status = res.status();
-    let bytes = res.bytes().await?;
+    decode_body(status, &res.bytes().await?)
+}
 
-    match serde_json::from_slice::<Envelope<T>>(&bytes) {
-        Ok(env) if !env.error && status != reqwest::StatusCode::UNAUTHORIZED => Ok(env.message),
+pub(crate) fn decode_body<T: DeserializeOwned>(
+    status: StatusCode,
+    body: &[u8],
+) -> Result<T, ConnectorError> {
+    match serde_json::from_slice::<Envelope<T>>(body) {
+        Ok(env) if !env.error && status != StatusCode::UNAUTHORIZED => Ok(env.message),
         Err(e)
-            if status.is_success()
-                && serde_json::from_slice::<Envelope<String>>(&bytes).is_err() =>
+            if status.is_success() && serde_json::from_slice::<Envelope<String>>(body).is_err() =>
         {
             Err(ConnectorError::Decode(e))
         }
-        _ => Err(error_from_body(status, &bytes)),
+        _ => Err(error_from_body(status, body)),
     }
 }
 
@@ -69,6 +73,7 @@ fn error_from_body(status: reqwest::StatusCode, body: &[u8]) -> ConnectorError {
                 missing_permissions: error.missing_permissions,
                 existing_release: error.existing_release,
                 published_sboms: error.published_sboms,
+                ..ApiErrorDetails::default()
             },
         ),
         None => (
@@ -93,10 +98,19 @@ pub(crate) async fn check_success(res: Response) -> Result<Response, ConnectorEr
     if status.is_success() {
         return Ok(res);
     }
-    Err(error_from_body(
-        status,
-        &res.bytes().await.unwrap_or_default(),
-    ))
+    let retry_after = res
+        .headers()
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|value| value.to_str().ok()?.parse().ok());
+    let mut error = error_from_body(status, &res.bytes().await.unwrap_or_default());
+    if let ConnectorError::Api {
+        machine_readable_parts,
+        ..
+    } = &mut error
+    {
+        machine_readable_parts.retry_after_seconds = retry_after;
+    }
+    Err(error)
 }
 
 /// Escaped control characters can grow a line to 6 times the length of the text that the server puts
@@ -119,35 +133,85 @@ pub(crate) async fn json_lines<T: DeserializeOwned + Send + 'static>(
     }))
 }
 
-/// A `503` (upload budget full) or `429` (request rate limit) with `Retry-After` is resent after
-/// that delay, at least one second since the rate limit rounds sub-second waits down to `0`.
-/// Wait times over one minute return an error.
+/// One limit for all reasons to send an upload request again. The pauses alone are long enough to
+/// survive a server restart of about 4 minutes.
+const UPLOAD_ATTEMPTS: u32 = 20;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RetrySafety {
+    Idempotent,
+    RetryWhenUnprocessed,
+}
+
 pub(crate) async fn send_upload(
+    client: &Client,
     timer: &TransferNoProgressTimer,
+    safety: RetrySafety,
     build: impl Fn() -> Result<RequestBuilder, ConnectorError>,
-) -> Result<Response, ConnectorError> {
-    const ATTEMPTS: u32 = 20;
-    const LONGEST_WAIT_SECS: u64 = 60;
+) -> Result<Bytes, ConnectorError> {
     let mut attempt = 1;
     loop {
-        let resp = timer
-            .send_request_and_timeout_when_no_progress_for_idle_limit(build()?)
-            .await?;
-        let wait = matches!(
-            resp.status(),
-            reqwest::StatusCode::SERVICE_UNAVAILABLE | reqwest::StatusCode::TOO_MANY_REQUESTS
-        )
-        .then(|| resp.headers().get(reqwest::header::RETRY_AFTER))
-        .flatten()
-        .and_then(|v| v.to_str().ok()?.parse::<u64>().ok());
-        match wait {
-            Some(secs) if attempt < ATTEMPTS && secs <= LONGEST_WAIT_SECS => {
-                tokio::time::sleep(std::time::Duration::from_secs(secs.max(1))).await;
-                attempt += 1;
-            }
-            _ => return Ok(resp),
-        }
+        let error = match send_upload_once(client, timer, build()?).await {
+            Ok(body) => return Ok(body),
+            Err(error) => error,
+        };
+        let Some(pause) = upload_retry_delay(client, &error, attempt, safety) else {
+            return Err(error);
+        };
+        tokio::time::sleep(pause).await;
+        attempt += 1;
     }
+}
+
+pub(crate) async fn send_upload_once(
+    client: &Client,
+    timer: &TransferNoProgressTimer,
+    request: RequestBuilder,
+) -> Result<Bytes, ConnectorError> {
+    let response = timer
+        .send_request_and_timeout_when_no_progress_for_idle_limit(
+            request.header("prefer", "wait=600"),
+        )
+        .await?;
+    client.record_received_response();
+    Ok(check_success(response).await?.bytes().await?)
+}
+
+pub(crate) fn upload_retry_delay(
+    client: &Client,
+    error: &ConnectorError,
+    attempt: u32,
+    safety: RetrySafety,
+) -> Option<Duration> {
+    const LONGEST_WAIT_SECS: u64 = 60;
+    let is_idempotent = safety == RetrySafety::Idempotent;
+    let can_retry = match error {
+        ConnectorError::Transport(e) if e.is_connect() => client.has_received_response(),
+        ConnectorError::Transport(e) => is_idempotent && !e.is_builder(),
+        ConnectorError::Api {
+            status,
+            machine_readable_parts: parts,
+            ..
+        } => match (*status, parts.retry_after_seconds) {
+            (StatusCode::SERVICE_UNAVAILABLE | StatusCode::TOO_MANY_REQUESTS, Some(secs)) => {
+                return (attempt < UPLOAD_ATTEMPTS && secs <= LONGEST_WAIT_SECS)
+                    .then(|| Duration::from_secs(secs.max(1)));
+            }
+            (StatusCode::TOO_MANY_REQUESTS, None) => true,
+            _ => {
+                is_idempotent
+                    && (status.is_server_error()
+                        || parts.code.as_deref() == Some("upload_too_slow"))
+            }
+        },
+        ConnectorError::UploadOutcomeUnknown { .. } => true,
+        _ => false,
+    };
+    can_retry.then(|| reconnect_delay(attempt)).flatten()
+}
+
+fn reconnect_delay(attempt: u32) -> Option<Duration> {
+    (attempt < UPLOAD_ATTEMPTS).then(|| Duration::from_secs((1 << (attempt - 1).min(4)).min(15)))
 }
 
 #[derive(Clone)]
@@ -390,6 +454,83 @@ pub(crate) fn io_error(error: impl std::error::Error + Send + Sync + 'static) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn api_error(
+        status: u16,
+        code: Option<&str>,
+        retry_after_seconds: Option<u64>,
+    ) -> ConnectorError {
+        ConnectorError::Api {
+            status: StatusCode::from_u16(status).unwrap(),
+            message: String::new(),
+            machine_readable_parts: Box::new(ApiErrorDetails {
+                code: code.map(str::to_owned),
+                retry_after_seconds,
+                ..ApiErrorDetails::default()
+            }),
+        }
+    }
+
+    #[test]
+    fn all_reasons_to_send_an_upload_again_share_one_limit_of_about_four_minutes() {
+        let client = Client::builder()
+            .base_url("http://localhost")
+            .build()
+            .unwrap();
+        let busy = api_error(503, Some("upload_capacity_exhausted"), Some(5));
+        let lost = api_error(502, None, None);
+        let unknown = ConnectorError::UploadOutcomeUnknown {
+            store_path: "/nix/store/x".into(),
+        };
+        let delay = |error: &ConnectorError, attempt| {
+            upload_retry_delay(&client, error, attempt, RetrySafety::Idempotent)
+        };
+
+        assert_eq!(delay(&busy, 19), Some(Duration::from_secs(5)));
+        for error in [&lost, &unknown] {
+            let pauses: Duration = (1..UPLOAD_ATTEMPTS).filter_map(|n| delay(error, n)).sum();
+            assert_eq!(pauses, Duration::from_secs(240));
+        }
+        for error in [&busy, &lost, &unknown] {
+            assert_eq!(delay(error, UPLOAD_ATTEMPTS), None);
+        }
+    }
+
+    #[test]
+    fn only_a_failure_that_can_pass_is_worth_another_upload_attempt() {
+        let client = Client::builder()
+            .base_url("http://localhost")
+            .build()
+            .unwrap();
+        let retries = |error: &ConnectorError, safety| {
+            upload_retry_delay(&client, error, 1, safety).is_some()
+        };
+        for (error, when_idempotent, when_unprocessed) in [
+            (api_error(400, Some("upload_too_slow"), None), true, false),
+            (api_error(500, Some("internal"), None), true, false),
+            (api_error(504, None, None), true, false),
+            (api_error(429, None, None), true, true),
+            (api_error(503, None, Some(25)), true, true),
+            (api_error(503, None, Some(3600)), false, false),
+            (api_error(400, Some("input_validation"), None), false, false),
+            (
+                api_error(409, Some("cache_limit_reached"), None),
+                false,
+                false,
+            ),
+        ] {
+            assert_eq!(
+                retries(&error, RetrySafety::Idempotent),
+                when_idempotent,
+                "{error:?}"
+            );
+            assert_eq!(
+                retries(&error, RetrySafety::RetryWhenUnprocessed),
+                when_unprocessed,
+                "{error:?}"
+            );
+        }
+    }
 
     #[test]
     fn a_user_supplied_name_stays_one_url_component() {

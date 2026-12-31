@@ -36,6 +36,7 @@ pub use gradient_api_types as api;
 
 use reqwest::{Method, RequestBuilder};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 #[derive(Clone)]
@@ -49,6 +50,7 @@ struct ClientInner {
     timeout: Duration,
     base_url: String,
     token: Option<String>,
+    received_response: AtomicBool,
 }
 
 impl Client {
@@ -103,8 +105,16 @@ impl Client {
         })
     }
 
-    pub(crate) fn upload_complete_no_progress_timer(&self) -> http::TransferNoProgressTimer {
-        http::TransferNoProgressTimer::new(UPLOAD_COMPLETE_TIMEOUT)
+    pub(crate) fn has_received_response(&self) -> bool {
+        self.inner.received_response.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn record_received_response(&self) {
+        self.inner.received_response.store(true, Ordering::Relaxed);
+    }
+
+    pub(crate) fn upload_no_progress_timer(&self) -> http::TransferNoProgressTimer {
+        http::TransferNoProgressTimer::new(UPLOAD_IDLE_TIMEOUT)
     }
 
     pub(crate) fn transfer_no_progress_timer(&self) -> http::TransferNoProgressTimer {
@@ -228,7 +238,7 @@ impl Client {
     }
 }
 
-const UPLOAD_COMPLETE_TIMEOUT: Duration = Duration::from_secs(60 * 60);
+const UPLOAD_IDLE_TIMEOUT: Duration = Duration::from_secs(60 * 60);
 
 #[derive(Default)]
 pub struct ClientBuilder {
@@ -260,7 +270,10 @@ impl ClientBuilder {
         let timeout = self.timeout.unwrap_or(Duration::from_secs(30));
         let http = http_client(reqwest::Client::builder().timeout(timeout))?;
         // A total timeout would also bound the body and cut off long-lived log streams.
-        let stream_http = http_client(reqwest::Client::builder().connect_timeout(timeout))?;
+        let stream_http = reqwest::Client::builder().connect_timeout(timeout);
+        #[cfg(target_os = "linux")]
+        let stream_http = stream_http.tcp_user_timeout(None);
+        let stream_http = http_client(stream_http)?;
         Ok(Client {
             inner: Arc::new(ClientInner {
                 http,
@@ -268,6 +281,7 @@ impl ClientBuilder {
                 timeout,
                 base_url,
                 token: self.token,
+                received_response: AtomicBool::new(false),
             }),
         })
     }

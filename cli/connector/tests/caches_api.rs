@@ -3,6 +3,7 @@
 
 use connector::Client;
 use connector::api::UpstreamTestResponse;
+use std::time::Duration;
 use wiremock::matchers::{body_json, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -86,6 +87,293 @@ async fn a_busy_chunk_upload_is_retried_after_the_servers_delay() {
         .expect("retried past the 503");
     assert_eq!(received, 3);
     assert_eq!(server.received_requests().await.unwrap().len(), 2);
+}
+
+fn client_with_token(server_url: &str) -> Client {
+    Client::builder()
+        .base_url(server_url)
+        .token("t")
+        .build()
+        .expect("a valid server URL")
+}
+
+async fn upload_chunk_with_one_second_timeout(
+    server_url: String,
+) -> Result<u64, connector::ConnectorError> {
+    let client = Client::builder()
+        .base_url(server_url)
+        .token("t")
+        .timeout(Duration::from_secs(1))
+        .build()
+        .map_err(|e| connector::ConnectorError::Io(std::io::Error::other(e)))?;
+    let chunk = bytes::Bytes::from_static(&[1, 2, 3]);
+    client
+        .caches()
+        .nar_upload_chunk("mycache", "abc", None, 0, chunk)
+        .await
+}
+
+async fn answer_requests(server: &MockServer, verb: &str, answers: Vec<ResponseTemplate>) {
+    let last = answers.len() - 1;
+    for (number, answer) in answers.into_iter().enumerate() {
+        let mock = Mock::given(method(verb)).respond_with(answer);
+        let mock = if number == last {
+            mock
+        } else {
+            mock.up_to_n_times(1)
+        };
+        mock.mount(server).await;
+    }
+}
+
+fn chunk_received() -> ResponseTemplate {
+    ResponseTemplate::new(200).set_body_json(ok(serde_json::json!({ "received": 3 })))
+}
+
+#[tokio::test]
+async fn a_chunk_waits_longer_than_the_timeout_for_a_busy_server_without_other_requests() {
+    let server = MockServer::start().await;
+    let slow = chunk_received().set_delay(Duration::from_millis(2500));
+    answer_requests(&server, "PUT", vec![slow]).await;
+
+    let received = upload_chunk_with_one_second_timeout(server.uri()).await;
+
+    assert_eq!(received.expect("the server only needs more time"), 3);
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].headers["prefer"], "wait=600");
+}
+
+#[tokio::test]
+async fn a_chunk_is_sent_again_when_the_server_behind_a_proxy_restarts() {
+    let server = MockServer::start().await;
+    let bad_gateway = ResponseTemplate::new(502).set_body_string("<h1>502 Bad Gateway</h1>");
+    answer_requests(&server, "PUT", vec![bad_gateway, chunk_received()]).await;
+
+    let received = upload_chunk_with_one_second_timeout(server.uri()).await;
+
+    assert_eq!(received.unwrap(), 3);
+    assert_eq!(server.received_requests().await.unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn a_chunk_is_sent_again_after_the_server_was_away() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let client = client_with_token(&format!("http://{address}"));
+    let caches = client.caches();
+    let chunk = || bytes::Bytes::from_static(&[1, 2, 3]);
+    let server = MockServer::builder().listener(listener).start().await;
+    answer_requests(&server, "PUT", vec![chunk_received()]).await;
+    let first = caches.nar_upload_chunk("mycache", "abc", None, 0, chunk());
+    assert_eq!(first.await.unwrap(), 3);
+    drop(server);
+
+    let restart = async {
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let listener = std::net::TcpListener::bind(address).unwrap();
+        let server = MockServer::builder().listener(listener).start().await;
+        answer_requests(&server, "PUT", vec![chunk_received()]).await;
+        server
+    };
+    let second = caches.nar_upload_chunk("mycache", "abc", None, 3, chunk());
+    let (received, _server) = tokio::join!(second, restart);
+
+    assert_eq!(received.unwrap(), 3);
+}
+
+#[tokio::test]
+async fn a_server_that_was_never_reached_ends_the_upload_at_once() {
+    let unused = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let refused = format!("http://{}", unused.local_addr().unwrap());
+    drop(unused);
+    let without_tls = MockServer::start().await;
+    let wrong_protocol = without_tls.uri().replace("http://", "https://");
+
+    for (url, reason) in [(refused, "refused"), (wrong_protocol, "InvalidContentType")] {
+        let started = std::time::Instant::now();
+        let error = upload_chunk_with_one_second_timeout(url).await.unwrap_err();
+        assert!(started.elapsed() < Duration::from_millis(900));
+        assert!(error.to_string().contains(reason), "{error}");
+    }
+}
+
+fn narinfo_part() -> connector::api::NarinfoPart {
+    connector::api::NarinfoPart {
+        store_path: format!("/nix/store/{}-x", "a".repeat(32)),
+        file_hash: "sha256:a".into(),
+        file_size: 3,
+        nar_size: 3,
+        nar_hash: "sha256:b".into(),
+        references: vec![],
+        deriver: None,
+        ca: None,
+    }
+}
+
+const UPLOADED_NAR_HASH: &str = "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=";
+const UPLOADED_NAR_HASH_ON_SERVER: &str =
+    "sha256:0mdqa9w1p6cmli6976v4wi0sw9r4p5prkj7lzfd1877wk11c9c73";
+const OTHER_NAR_HASH: &str = "sha256:1b8m03r63zqhnjf7l5wnldhh7c134ap5vpj0850ymkq1iyzicy5s";
+
+fn server_error(status: u16) -> ResponseTemplate {
+    ResponseTemplate::new(status).set_body_json(serde_json::json!({
+        "error": true, "code": "input_validation", "message": "refused"
+    }))
+}
+
+fn nar_with_hash(nar_hash: &str) -> ResponseTemplate {
+    ResponseTemplate::new(200).set_body_json(ok(serde_json::json!({ "nar_hash": nar_hash })))
+}
+
+async fn finalize_with_lost_first_answer(
+    next_finalize_statuses: &[u16],
+    cached_nar: ResponseTemplate,
+) -> (Result<(), String>, Vec<String>) {
+    let server = MockServer::start().await;
+    let mut answers = vec![ResponseTemplate::new(502)];
+    answers.extend(next_finalize_statuses.iter().map(|status| match status {
+        201 => ResponseTemplate::new(201).set_body_json(ok(serde_json::json!({}))),
+        status => server_error(*status),
+    }));
+    answer_requests(&server, "POST", answers).await;
+    answer_requests(&server, "GET", vec![cached_nar]).await;
+
+    let narinfo = connector::api::NarinfoPart {
+        nar_hash: UPLOADED_NAR_HASH.into(),
+        ..narinfo_part()
+    };
+    let finalized = client_with_token(&server.uri())
+        .caches()
+        .nar_upload_finalize("mycache", "abc", None, &narinfo)
+        .await;
+    let requests = server
+        .received_requests()
+        .await
+        .expect("the server records requests");
+    let last_segments = requests.iter().map(|request| {
+        let path = request.url.path();
+        path.rsplit('/').next().unwrap_or_default().to_owned()
+    });
+    (
+        finalized.map_err(|error| error.to_string()),
+        last_segments.collect(),
+    )
+}
+
+#[tokio::test]
+async fn a_finalize_without_an_answer_is_sent_again() {
+    let (finalized, requests) =
+        finalize_with_lost_first_answer(&[201], nar_with_hash(OTHER_NAR_HASH)).await;
+
+    assert_eq!(finalized, Ok(()));
+    assert_eq!(requests, ["finalize", "finalize"]);
+}
+
+#[tokio::test]
+async fn a_refusal_after_a_lost_finalize_answer_ends_the_upload_at_once() {
+    let refusals = [401, 403, 409].map(|status| async move {
+        let same_path = nar_with_hash(UPLOADED_NAR_HASH_ON_SERVER);
+        finalize_with_lost_first_answer(&[status], same_path).await
+    });
+    for (finalized, requests) in futures::future::join_all(refusals).await {
+        let error = finalized.expect_err("the server refused the upload");
+        assert!(error.contains("refused"), "{error}");
+        assert_eq!(requests, ["finalize", "finalize"]);
+    }
+}
+
+#[tokio::test]
+async fn an_upload_without_staged_chunks_is_complete_only_when_the_cache_has_the_same_nar_hash() {
+    let (same, other, missing) = tokio::join!(
+        finalize_with_lost_first_answer(&[400], nar_with_hash(UPLOADED_NAR_HASH_ON_SERVER)),
+        finalize_with_lost_first_answer(&[400, 409], nar_with_hash(OTHER_NAR_HASH)),
+        finalize_with_lost_first_answer(&[400, 201], server_error(404)),
+    );
+
+    assert_eq!(same.0, Ok(()));
+    assert_eq!(same.1, ["finalize", "finalize", "abc"]);
+    let error = other.0.expect_err("the cache has other content");
+    assert!(error.contains("409"), "{error}");
+    assert_eq!(other.1, ["finalize", "finalize", "abc", "finalize"]);
+    assert_eq!(missing.0, Ok(()));
+    assert_eq!(missing.1, ["finalize", "finalize", "abc", "finalize"]);
+}
+
+#[tokio::test]
+async fn an_upload_ends_at_once_when_the_server_refuses_to_show_the_cached_nar() {
+    for status in [401, 403] {
+        let (finalized, requests) =
+            finalize_with_lost_first_answer(&[400], server_error(status)).await;
+
+        let error = finalized.expect_err("nothing confirms the content");
+        assert!(error.contains("refused"), "{error}");
+        assert_eq!(requests, ["finalize", "finalize", "abc"]);
+    }
+}
+
+#[tokio::test]
+async fn a_source_finalize_without_an_answer_is_never_sent_again() {
+    let server = MockServer::start().await;
+    answer_requests(&server, "POST", vec![ResponseTemplate::new(502)]).await;
+    let body = connector::api::SourceFinalize::default();
+
+    let finalized = client_with_token(&server.uri())
+        .build_requests()
+        .finalize_source("id", "project", body)
+        .await;
+
+    assert!(finalized.is_err());
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_connection_stays_open_while_the_server_reads_nothing() {
+    use std::os::fd::BorrowedFd;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let client = client_with_token(&format!("http://{address}"));
+    let caches = client.caches();
+    let mut upload =
+        std::pin::pin!(caches.nar_upload_chunk("mycache", "abc", None, 0, "abc".into()));
+
+    let _accepted = tokio::select! {
+        _ = &mut upload => panic!("the server sends no answer"),
+        accepted = listener.accept() => accepted.unwrap(),
+    };
+
+    let end_of_unread_connections: Vec<_> = std::fs::read_dir("/proc/self/fd")
+        .unwrap()
+        .filter_map(|file| file.unwrap().file_name().to_str()?.parse().ok())
+        .filter_map(|file| {
+            let file = unsafe { BorrowedFd::borrow_raw(file) };
+            let socket = socket2::SockRef::from(&file);
+            let peer = socket.peer_addr().ok()?.as_socket()?;
+            (peer == address).then(|| socket.tcp_user_timeout().unwrap())
+        })
+        .collect();
+    assert_eq!(end_of_unread_connections, [None]);
+}
+
+#[tokio::test]
+async fn a_request_over_the_connection_limit_of_a_proxy_is_sent_again() {
+    let server = MockServer::start().await;
+    Mock::given(method("PUT"))
+        .respond_with(ResponseTemplate::new(429))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("PUT"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(ok(serde_json::json!({ "received": 3 }))),
+        )
+        .mount(&server)
+        .await;
+
+    let received = upload_chunk_with_one_second_timeout(server.uri()).await;
+
+    assert_eq!(received.unwrap(), 3);
 }
 
 #[tokio::test]

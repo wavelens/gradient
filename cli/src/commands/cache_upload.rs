@@ -16,9 +16,10 @@ use connector::api::nix_cache::from_str_lenient;
 use futures::future::{self, FutureExt as _};
 use futures::stream::{self, Stream, StreamExt as _, TryStreamExt as _};
 use std::path::PathBuf;
-use std::pin::pin;
-use std::sync::Arc;
-use tokio::sync::{Semaphore, mpsc};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
+use tokio::time::Instant;
 use uuid::Uuid;
 
 #[derive(clap::Args, Debug)]
@@ -90,6 +91,9 @@ fn check_narinfo_compression_is_zstd(ni: &Narinfo) -> Result<(), String> {
 pub(crate) const NAR_CHUNK_SIZE: usize = 8 * 1024 * 1024;
 
 const MAX_CONCURRENT_UPLOADS: usize = 32;
+const INITIAL_UPLOAD_LIMIT: usize = 8;
+const FAST_UPLOAD_DURATION: Duration = Duration::from_secs(5);
+const SLOW_UPLOAD_DURATION: Duration = Duration::from_secs(10);
 
 /// The 32-char store hash is URL-safe lowercase base32. Full store names can carry `+`, `?` or `=`.
 pub(crate) fn store_hash_of(store_path: &str) -> &str {
@@ -101,7 +105,53 @@ pub(crate) struct UploadTarget {
     client: connector::Client,
     cache: String,
     accepts_parallel_chunks: bool,
-    upload_limit: Arc<Semaphore>,
+    upload_limit: AdaptiveUploadLimit,
+}
+
+struct UploadLimitCounts {
+    allowed: usize,
+    permits: usize,
+}
+
+struct AdaptiveUploadLimit {
+    free: Arc<Semaphore>,
+    counts: Mutex<UploadLimitCounts>,
+}
+
+impl AdaptiveUploadLimit {
+    fn new() -> Self {
+        Self {
+            free: Arc::new(Semaphore::new(INITIAL_UPLOAD_LIMIT)),
+            counts: Mutex::new(UploadLimitCounts {
+                allowed: INITIAL_UPLOAD_LIMIT,
+                permits: INITIAL_UPLOAD_LIMIT,
+            }),
+        }
+    }
+
+    fn counts(&self) -> MutexGuard<'_, UploadLimitCounts> {
+        self.counts.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn acquire(&self) -> impl Future<Output = Option<OwnedSemaphorePermit>> + use<> {
+        Arc::clone(&self.free).acquire_owned().map(Result::ok)
+    }
+
+    fn release(&self, permit: Option<OwnedSemaphorePermit>, upload_duration: Duration) {
+        let mut counts = self.counts();
+        if upload_duration < FAST_UPLOAD_DURATION {
+            counts.allowed = (counts.allowed + 1).min(MAX_CONCURRENT_UPLOADS);
+        } else if upload_duration > SLOW_UPLOAD_DURATION {
+            counts.allowed = (counts.allowed - 1).max(1);
+        }
+        if counts.permits > counts.allowed {
+            permit.into_iter().for_each(OwnedSemaphorePermit::forget);
+            counts.permits -= 1;
+        } else {
+            self.free.add_permits(counts.allowed - counts.permits);
+            counts.permits = counts.allowed;
+        }
+    }
 }
 
 impl UploadTarget {
@@ -114,7 +164,7 @@ impl UploadTarget {
             client,
             cache,
             accepts_parallel_chunks,
-            upload_limit: Arc::new(Semaphore::new(MAX_CONCURRENT_UPLOADS)),
+            upload_limit: AdaptiveUploadLimit::new(),
         }
     }
 
@@ -129,12 +179,15 @@ impl UploadTarget {
         let Some(second) = nar_pieces.recv().await else {
             let narinfo = narinfo.await?;
             referenced_uploads.await;
-            let _permit = self.upload_limit.acquire().await;
-            self.client
+            let permit = self.upload_limit.acquire().await;
+            let started = Instant::now();
+            let uploaded = self
+                .client
                 .caches()
                 .nar_upload_with_narinfo(&self.cache, &narinfo, first)
-                .await?;
-            return Ok(());
+                .await;
+            self.upload_limit.release(permit, started.elapsed());
+            return Ok(uploaded?);
         };
 
         let store_hash = store_hash_of(store_path);
@@ -149,21 +202,36 @@ impl UploadTarget {
             }
         }
         let narinfo = narinfo.await?;
-        let mut referenced_uploads = pin!(referenced_uploads);
-        if referenced_uploads.as_mut().now_or_never().is_none() {
-            if let Some(id) = client_upload_id {
-                self.client
-                    .caches()
-                    .nar_upload_verify(&self.cache, store_hash, id, &narinfo)
-                    .await?;
-            }
-            referenced_uploads.await;
+        if let Some(id) = client_upload_id {
+            self.client
+                .caches()
+                .nar_upload_verify(&self.cache, store_hash, id, &narinfo)
+                .await?;
         }
+        referenced_uploads.await;
         self.client
             .caches()
             .nar_upload_finalize(&self.cache, store_hash, client_upload_id, &narinfo)
             .await?;
         Ok(())
+    }
+
+    async fn upload_nar_chunk(
+        &self,
+        store_hash: &str,
+        client_upload_id: Option<Uuid>,
+        offset: u64,
+        chunk: Bytes,
+        permit: Option<OwnedSemaphorePermit>,
+    ) -> Result<u64, CliError> {
+        let started = Instant::now();
+        let received = self
+            .client
+            .caches()
+            .nar_upload_chunk(&self.cache, store_hash, client_upload_id, offset, chunk)
+            .await;
+        self.upload_limit.release(permit, started.elapsed());
+        Ok(received?)
     }
 
     async fn send_chunks_in_parallel(
@@ -172,33 +240,21 @@ impl UploadTarget {
         client_upload_id: Uuid,
         chunks: impl Stream<Item = Bytes> + Unpin,
     ) -> Result<(), CliError> {
-        let upload_limit = Arc::clone(&self.upload_limit);
-        stream::unfold((chunks, 0), move |(mut chunks, offset)| {
-            let upload_limit = Arc::clone(&upload_limit);
+        stream::unfold((chunks, 0), |(mut chunks, offset)| {
+            let permit = self.upload_limit.acquire();
             async move {
                 let chunk = chunks.next().await?;
-                let permit = upload_limit.acquire_owned().await;
+                let permit = permit.await;
                 let next_offset = offset + chunk.len() as u64;
                 Some(((offset, chunk, permit), (chunks, next_offset)))
             }
         })
-        .map(|(offset, chunk, permit)| async move {
-            let _permit = permit;
-            self.client
-                .caches()
-                .nar_upload_chunk(
-                    &self.cache,
-                    store_hash,
-                    Some(client_upload_id),
-                    offset,
-                    chunk,
-                )
-                .await
+        .map(|(offset, chunk, permit)| {
+            self.upload_nar_chunk(store_hash, Some(client_upload_id), offset, chunk, permit)
         })
         .buffer_unordered(MAX_CONCURRENT_UPLOADS)
         .try_for_each(|_| future::ok(()))
-        .await?;
-        Ok(())
+        .await
     }
 
     async fn send_nar_pieces_from_server_offset(
@@ -209,17 +265,10 @@ impl UploadTarget {
         let mut offset = 0;
         while let Some(mut chunk) = chunks.next().await {
             while !chunk.is_empty() {
-                let _permit = self.upload_limit.acquire().await;
+                let permit = self.upload_limit.acquire().await;
+                let store_hash = store_hash_of(store_path);
                 let received = self
-                    .client
-                    .caches()
-                    .nar_upload_chunk(
-                        &self.cache,
-                        store_hash_of(store_path),
-                        None,
-                        offset,
-                        chunk.clone(),
-                    )
+                    .upload_nar_chunk(store_hash, None, offset, chunk.clone(), permit)
                     .await?;
                 let stored = received
                     .checked_sub(offset)
@@ -271,10 +320,15 @@ async fn upload_nar_file(
 
 #[cfg(test)]
 mod tests {
-    use super::{UploadTarget, store_hash_of};
+    use super::{
+        AdaptiveUploadLimit, INITIAL_UPLOAD_LIMIT, MAX_CONCURRENT_UPLOADS, UploadTarget,
+        store_hash_of,
+    };
+    use crate::error::CliError;
     use bytes::Bytes;
     use connector::api::NarinfoPart;
     use futures::future;
+    use std::time::Duration;
     use tokio::sync::{mpsc, oneshot};
     use wiremock::matchers::{method, path_regex};
     use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -283,6 +337,11 @@ mod tests {
 
     async fn start_chunk_upload_mock_server() -> MockServer {
         let server = MockServer::start().await;
+        mount_successful_upload_answers(&server).await;
+        server
+    }
+
+    async fn mount_successful_upload_answers(server: &MockServer) {
         for (verb, path, status, message) in [
             ("PUT", "/chunk$", 200, serde_json::json!({"received": 1})),
             ("POST", "/verify$", 204, serde_json::Value::Null),
@@ -303,10 +362,9 @@ mod tests {
             Mock::given(method(verb))
                 .and(path_regex(path))
                 .respond_with(response)
-                .mount(&server)
+                .mount(server)
                 .await;
         }
-        server
     }
 
     async fn count_requests_to(server: &MockServer, suffix: &str) -> usize {
@@ -318,6 +376,13 @@ mod tests {
     }
 
     async fn upload_two_chunk_nar(server: &MockServer, referenced: impl Future<Output = ()>) {
+        try_upload_two_chunk_nar(server, referenced).await.unwrap();
+    }
+
+    async fn try_upload_two_chunk_nar(
+        server: &MockServer,
+        referenced: impl Future<Output = ()>,
+    ) -> Result<(), CliError> {
         let client = connector::Client::builder()
             .base_url(server.uri())
             .token("test-token")
@@ -349,7 +414,6 @@ mod tests {
                 referenced,
             )
             .await
-            .unwrap();
     }
 
     #[tokio::test]
@@ -376,13 +440,66 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn finalizes_without_verify_when_no_referenced_upload_runs() {
+    async fn verifies_before_a_finalize_that_waits_for_no_other_upload() {
         let server = start_chunk_upload_mock_server().await;
 
         upload_two_chunk_nar(&server, future::ready(())).await;
 
-        assert_eq!(count_requests_to(&server, "/verify").await, 0);
+        assert_eq!(count_requests_to(&server, "/verify").await, 1);
         assert_eq!(count_requests_to(&server, "/finalize").await, 1);
+    }
+
+    async fn upload_with_first_chunk_answer(answer: ResponseTemplate) -> (bool, usize) {
+        let server = MockServer::start().await;
+        Mock::given(method("PUT"))
+            .respond_with(answer)
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        mount_successful_upload_answers(&server).await;
+        let uploaded = try_upload_two_chunk_nar(&server, future::ready(())).await;
+        (uploaded.is_ok(), count_requests_to(&server, "/chunk").await)
+    }
+
+    #[tokio::test]
+    async fn a_chunk_is_sent_again_after_a_temporary_failure_only() {
+        let refusal = |status, code| {
+            ResponseTemplate::new(status).set_body_json(
+                serde_json::json!({"error": true, "code": code, "message": "refused"}),
+            )
+        };
+        let (bad_gateway, too_slow, wrong_content) = tokio::join!(
+            upload_with_first_chunk_answer(ResponseTemplate::new(502)),
+            upload_with_first_chunk_answer(refusal(400, "upload_too_slow")),
+            upload_with_first_chunk_answer(refusal(400, "invalid_nar")),
+        );
+
+        assert_eq!(bad_gateway, (true, 3));
+        assert_eq!(too_slow, (true, 3));
+        assert!(!wrong_content.0);
+        assert!(wrong_content.1 <= 2);
+    }
+
+    async fn run_requests(limit: &AdaptiveUploadLimit, count: usize, seconds: u64) {
+        for _ in 0..count {
+            let permit = limit.acquire().await;
+            limit.release(permit, Duration::from_secs(seconds));
+        }
+    }
+
+    #[tokio::test]
+    async fn fast_requests_raise_and_slow_requests_lower_the_number_of_parallel_requests() {
+        let limit = AdaptiveUploadLimit::new();
+        assert_eq!(limit.free.available_permits(), INITIAL_UPLOAD_LIMIT);
+
+        run_requests(&limit, 3, 7).await;
+        assert_eq!(limit.free.available_permits(), INITIAL_UPLOAD_LIMIT);
+
+        run_requests(&limit, 100, 1).await;
+        assert_eq!(limit.free.available_permits(), MAX_CONCURRENT_UPLOADS);
+
+        run_requests(&limit, 100, 11).await;
+        assert_eq!(limit.free.available_permits(), 1);
     }
 
     #[test]
