@@ -2935,15 +2935,19 @@ async fn three_core_chain_on_protocol_version(
 ) -> UploadingChain {
     let evaluation = EvaluationId::now_v7();
     let case = SchedulerCase::start(shape().chain(evaluation)).await;
+    send_three_core_averages(&case).await;
+    case.connect_old_protocol(builder, w_all().slots(slots).cpus(8), protocol_version)
+        .await;
+    start_b_building_on_worker(case, evaluation, builder, slots).await
+}
+
+pub(super) async fn send_three_core_averages(case: &SchedulerCase) {
     let instance = Arc::new(three_core_fleet_average_context());
     case.scheduler.scoring.instance.store(Arc::clone(&instance));
     case.scheduler
         .cast(crate::actor::SchedulerMsg::UpdateInstanceContext(instance))
         .await
         .expect("the instance context reaches the scheduler");
-    case.connect_old_protocol(builder, w_all().slots(slots).cpus(8), protocol_version)
-        .await;
-    start_b_building_on_worker(case, evaluation, builder, slots).await
 }
 
 fn three_core_fleet_average_context() -> gradient_pool::score::InstanceContext {

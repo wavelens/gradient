@@ -100,7 +100,8 @@ async fn chain_with_four_builds_assigned_in_advance(
     slots: u32,
 ) -> (SchedulerCase, DispatchedJobId) {
     let case = SchedulerCase::start(chain_shape(EvaluationId::now_v7())).await;
-    case.connect(W1, w_all().slots(slots)).await;
+    super::claims::send_three_core_averages(&case).await;
+    case.connect(W1, w_all().slots(slots).cpus(8)).await;
     let first = start_first_build(&case, W1, slots).await;
     report_output(&case, W1, A, A_OUT).await;
     wait_until_assigned(&case, W1, N).await;
@@ -255,6 +256,7 @@ async fn a_worker_that_lowers_its_build_limit_gets_no_next_step() {
 async fn a_failed_early_build_starts_no_later_step_and_fails_after_the_commit() {
     let (case, first) = chain_with_four_builds_assigned_in_advance(1).await;
     let b = case.process_queued_dispatch(W1).await.remove(0);
+    assert_eq!(case.pool_reserved_cores(W1).await, 3, "B builds");
 
     assert!(
         case.scheduler
@@ -290,13 +292,51 @@ async fn a_draining_worker_gets_no_later_steps() {
     let case = SchedulerCase::start(chain_shape(EvaluationId::now_v7())).await;
     case.connect(W1, w_all().slots(2)).await;
     start_first_build(&case, W1, 2).await;
+    case.connect(W2, w_all().slots(2)).await;
+    case.job_limit(W2, JobKind::Build, 2).await;
     case.draining(W1).await;
 
     report_output(&case, W1, A, A_OUT).await;
 
+    wait_until_assigned(&case, W2, B).await;
     assert_not_started(&case, &[B, C, D, N, P]).await;
     assert_eq!(case.withdrawn_waiting_jobs(W1).await, vec![]);
     case.finish().await;
+}
+
+#[tokio::test]
+async fn a_draining_worker_gets_no_build_that_waits_for_its_later_steps() {
+    for draining in [false, true] {
+        let shape = chain_shape(EvaluationId::now_v7())
+            .depends_on(S)
+            .derivation(S)
+            .inputs_recorded()
+            .probed()
+            .drv_cached()
+            .job()
+            .output(S_OUT)
+            .build_status(BuildStatus::Queued);
+        let case = SchedulerCase::start(shape).await;
+        case.connect(W1, w_all().slots(3)).await;
+        case.admit_startable_moves().await;
+        let claimed = case.job_limit(W1, JobKind::Build, 3).await;
+        assert_eq!(claimed.len(), 2, "A and S");
+        for build in &claimed {
+            case.report_building(W1, build.job_id()).await;
+        }
+        report_output(&case, W1, A, A_OUT).await;
+        wait_until_assigned(&case, W1, N).await;
+        if draining {
+            case.draining(W1).await;
+        }
+
+        report_output(&case, W1, S, S_OUT).await;
+        case.settled().await;
+
+        assert_eq!(waits(&case, W1, N).await, Some(true));
+        assert_eq!(waits(&case, W1, P).await, (!draining).then_some(true));
+        case.finish().await;
+    }
 }
 
 #[tokio::test]
@@ -461,7 +501,7 @@ fn build_with_two_inputs(evaluation: EvaluationId) -> Shape {
 async fn a_build_is_withdrawn_if_one_input_failed_while_the_other_still_builds() {
     let case = SchedulerCase::start(build_with_two_inputs(EvaluationId::now_v7())).await;
     case.connect(W1, w_all().slots(2)).await;
-    start_first_build(&case, W1, 2).await;
+    let first = start_first_build(&case, W1, 2).await;
     report_output(&case, W1, A, A_OUT).await;
     wait_until_assigned(&case, W1, D).await;
     let set_status_of_b = async |from: &'static [BuildStatus], to: BuildStatus| {
@@ -476,15 +516,20 @@ async fn a_build_is_withdrawn_if_one_input_failed_while_the_other_still_builds()
             .await
             .expect("the check of the waiting builds succeeds");
     };
+    commit_and_complete(&case, W1, CHAIN[0], first).await;
+    for path in [B, C] {
+        case.report_building(W1, &case.key(path).await).await;
+        assert_eq!(case.sb(path).await.status, BuildStatus::Building);
+    }
     withdraw().await;
     assert_eq!(waits(&case, W1, D).await, Some(true));
 
-    set_status_of_b(&[BuildStatus::Created], BuildStatus::FailedPermanent).await;
+    set_status_of_b(&[BuildStatus::Building], BuildStatus::FailedPermanent).await;
     withdraw().await;
 
     assert_eq!(waits(&case, W1, D).await, None);
-    assert_eq!(waits(&case, W1, C).await, Some(false), "C still builds");
-    set_status_of_b(&[BuildStatus::FailedPermanent], BuildStatus::Created).await;
+    assert_eq!(case.sb(C).await.status, BuildStatus::Building);
+    set_status_of_b(&[BuildStatus::FailedPermanent], BuildStatus::Building).await;
     case.finish().await;
 }
 
