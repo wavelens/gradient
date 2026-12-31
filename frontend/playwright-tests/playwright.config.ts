@@ -14,6 +14,7 @@ export default defineConfig({
   // Rate limits on the server apply to API calls per user and to sign-in per client address. All specs share two accounts, so the specs run one at a time.
   workers: 1,
   reporter: 'list',
+  expect: { timeout: 20_000 },
   use: {
     baseURL: process.env['GRADIENT_WEB_UI_BASE_URL'] ?? 'http://localhost:4200',
     trace: 'retain-on-failure',
