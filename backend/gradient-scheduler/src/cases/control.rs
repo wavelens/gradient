@@ -148,8 +148,8 @@ impl SchedulerCase {
             .expect("the reheal runs");
     }
 
-    pub async fn worker_liveness(&self) {
-        crate::loops::worker_liveness_pass(&self.scheduler)
+    pub async fn worker_liveness(&self, now: NaiveDateTime) {
+        crate::loops::worker_liveness_pass(&self.scheduler, now)
             .await
             .expect("the liveness pass runs");
     }

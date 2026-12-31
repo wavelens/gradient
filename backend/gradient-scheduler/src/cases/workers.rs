@@ -838,12 +838,17 @@ async fn w12_a_draining_worker_keeps_its_job_and_gets_no_offers_and_no_new_job()
     case.finish().await;
 }
 
+fn heartbeat_timeout(case: &SchedulerCase) -> Duration {
+    Duration::from_secs(case.ctx.config.proto.worker_heartbeat_timeout_secs)
+}
+
 #[tokio::test]
 async fn w13_the_liveness_pass_drops_a_silent_worker_like_a_disconnect() {
     let seed = shape().one(EvaluationId::now_v7(), A, A_OUT);
-    let case = SchedulerCase::start_with(seed, |c| c.proto.worker_heartbeat_timeout_secs = 2).await;
+    let case = SchedulerCase::start(seed).await;
     case.connect(W1, w_all()).await;
     case.connect(W2, w_all()).await;
+    let after_connect = gradient_types::now();
     let a = case.key(A).await;
 
     case.admit_startable_moves().await;
@@ -856,11 +861,11 @@ async fn w13_the_liveness_pass_drops_a_silent_worker_like_a_disconnect() {
     drain_signals(&case, &[W1, W2]);
     case.check("step 1").await;
 
-    tokio::time::sleep(Duration::from_secs_f64(1.0)).await;
-    case.heartbeat(W2);
-    tokio::time::sleep(Duration::from_secs_f64(1.3)).await;
+    let next_heartbeat = after_connect + Duration::from_millis(1);
+    case.heartbeat(W2, next_heartbeat);
 
-    case.worker_liveness().await;
+    case.worker_liveness(next_heartbeat + heartbeat_timeout(&case))
+        .await;
     assert_eq!(case.totals().await.workers, 1, "after 3: counts().workers");
     assert!(
         case.connections(W1).await[0].disconnected_at.is_some(),
@@ -903,12 +908,12 @@ async fn w13_the_liveness_pass_drops_a_silent_worker_like_a_disconnect() {
 
 #[tokio::test]
 async fn w14_a_worker_silent_below_the_timeout_stays_connected() {
-    let case =
-        SchedulerCase::start_with(shape(), |c| c.proto.worker_heartbeat_timeout_secs = 2).await;
+    let case = SchedulerCase::start(shape()).await;
+    let before_connect = gradient_types::now();
     case.connect(W1, w_all()).await;
 
-    tokio::time::sleep(Duration::from_secs_f64(1.0)).await;
-    case.worker_liveness().await;
+    case.worker_liveness(before_connect + heartbeat_timeout(&case))
+        .await;
     assert_eq!(case.totals().await.workers, 1, "after 1: counts().workers");
     assert_eq!(case.signals(W1), vec![], "after 1: signals(W1)");
     case.check("step 1").await;
