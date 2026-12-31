@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+use std::fs::TryLockError;
 use std::io::SeekFrom;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
@@ -16,6 +17,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::{OwnedSemaphorePermit, watch};
 use tokio_util::io::StreamReader;
 
+pub const LOCKED_FILE_EXTENSION: &str = "locked";
 const READ_BYTES: usize = 256 * 1024;
 
 static CLAIM_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -348,6 +350,9 @@ impl PartialStore {
                 Some("token") if !tokio::fs::try_exists(path.with_extension("partial")).await? => {
                     remove_if_present(&path).await?;
                 }
+                Some(LOCKED_FILE_EXTENSION) => {
+                    removed += usize::from(remove_file_if_unlocked(&path).await?);
+                }
                 _ => {}
             }
         }
@@ -403,6 +408,22 @@ async fn remove_if_present(path: &Path) -> Result<()> {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(e).with_context(|| format!("remove {}", path.display())),
+    }
+}
+
+async fn remove_file_if_unlocked(path: &Path) -> Result<bool> {
+    let file = match tokio::fs::File::options().write(true).open(path).await {
+        Ok(file) => file.into_std().await,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e).with_context(|| format!("open {}", path.display())),
+    };
+    match file.try_lock() {
+        Ok(()) => {
+            remove_if_present(path).await?;
+            Ok(true)
+        }
+        Err(TryLockError::WouldBlock) => Ok(false),
+        Err(TryLockError::Error(e)) => Err(e).with_context(|| format!("lock {}", path.display())),
     }
 }
 
