@@ -17,13 +17,13 @@ use tokio::runtime::Handle;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
 use tokio::task::JoinSet;
 
-use crate::nar::{CompressedNarMeta, NarReader, finalize_nix32, nar_encoder};
+use crate::nar::{CompressedNarMeta, NarReader, ZSTD_JOB_SIZE, finalize_nix32, nar_encoder};
 
 const MIN_CHUNK_CHANNEL_CAPACITY: usize = 32;
-pub const MULTI_THREAD_MIN_UNCOMPRESSED_BYTES: u64 = 8 * 1024 * 1024;
+pub const LARGE_NAR_MIN_UNCOMPRESSED_BYTES: u64 = 8 * 1024 * 1024;
 const SMALL_NAR_COMPRESSED_MAX_BYTES: usize = 9 * 1024 * 1024;
 const MIN_THREADS_PER_NAR: u32 = 2;
-const MAX_THREADS_PER_NAR: u32 = 4;
+const MAX_THREADS_PER_NAR: u32 = 8;
 const RAW_CHUNK_BYTES: usize = 1 << 20;
 
 #[derive(Clone)]
@@ -237,10 +237,10 @@ pub(crate) fn spawn_nar_packing(
     };
     let mut packing = JoinSet::new();
     packing.spawn(async move {
-        let (threads, permit) = acquire_compression_threads(&semaphores, nar_size).await?;
+        let (threads, permits) = acquire_compression_threads(&semaphores, nar_size).await?;
         let compressed = CompressedChunkSender::new(sender, chunk_bytes);
         tokio::task::spawn_blocking(move || {
-            let _permit = permit;
+            let _permits = permits;
             hash_and_compress_nar(&nar, threads, compressed, &bytes_read)
         })
         .await
@@ -263,22 +263,31 @@ fn compressed_chunk_capacity(chunk_bytes: usize) -> usize {
 async fn acquire_compression_threads(
     semaphores: &CompressionSemaphores,
     nar_size: Option<u64>,
-) -> Result<(u32, Option<OwnedSemaphorePermit>)> {
-    if nar_size.is_some_and(|size| size < MULTI_THREAD_MIN_UNCOMPRESSED_BYTES) {
-        let slot = Arc::clone(&semaphores.small_nar_compress_slots)
-            .acquire_owned()
-            .await?;
-        return Ok((0, Some(slot)));
+) -> Result<(u32, Vec<OwnedSemaphorePermit>)> {
+    let nar_size = nar_size.unwrap_or(u64::MAX);
+    let is_small = nar_size < LARGE_NAR_MIN_UNCOMPRESSED_BYTES;
+    let mut permits = Vec::new();
+    if is_small {
+        permits.push(
+            Arc::clone(&semaphores.small_nar_compress_slots)
+                .acquire_owned()
+                .await?,
+        );
     }
-    Ok((MIN_THREADS_PER_NAR..=MAX_THREADS_PER_NAR)
-        .rev()
-        .find_map(|threads| {
-            let permits = Arc::clone(&semaphores.zstd_thread_limit)
-                .try_acquire_many_owned(threads)
-                .ok()?;
-            Some((threads, Some(permits)))
-        })
-        .unwrap_or((MIN_THREADS_PER_NAR, None)))
+    let jobs = nar_size.div_ceil(ZSTD_JOB_SIZE.into());
+    if jobs <= 1 {
+        return Ok((0, permits));
+    }
+    let most_threads =
+        u32::try_from(jobs).map_or(MAX_THREADS_PER_NAR, |jobs| jobs.min(MAX_THREADS_PER_NAR));
+    for threads in (MIN_THREADS_PER_NAR..=most_threads).rev() {
+        if let Ok(free) = Arc::clone(&semaphores.zstd_thread_limit).try_acquire_many_owned(threads)
+        {
+            permits.push(free);
+            return Ok((threads, permits));
+        }
+    }
+    Ok((if is_small { 1 } else { MIN_THREADS_PER_NAR }, permits))
 }
 
 fn hash_and_compress_nar(
@@ -510,9 +519,9 @@ mod tests {
 
     #[tokio::test]
     async fn small_nars_wait_for_a_slot_and_large_ones_take_the_threads_that_are_free() {
-        let semaphores = semaphores(1, 6);
-        let large = Some(MULTI_THREAD_MIN_UNCOMPRESSED_BYTES);
-        let small = Some(MULTI_THREAD_MIN_UNCOMPRESSED_BYTES - 1);
+        let semaphores = semaphores(1, 10);
+        let large = Some(LARGE_NAR_MIN_UNCOMPRESSED_BYTES);
+        let small = Some(LARGE_NAR_MIN_UNCOMPRESSED_BYTES - 1);
 
         let first = acquire_compression_threads(&semaphores, large)
             .await
@@ -523,13 +532,13 @@ mod tests {
         let third = acquire_compression_threads(&semaphores, None)
             .await
             .unwrap();
-        assert_eq!((first.0, second.0, third.0), (4, 2, 2));
-        assert!(third.1.is_none());
+        assert_eq!((first.0, second.0, third.0), (8, 2, 2));
+        assert!(third.1.is_empty());
 
         let slot = acquire_compression_threads(&semaphores, small)
             .await
             .unwrap();
-        assert_eq!(slot.0, 0);
+        assert_eq!(slot.0, 1);
         let waits = tokio::time::timeout(
             Duration::from_millis(50),
             acquire_compression_threads(&semaphores, small),
@@ -540,13 +549,36 @@ mod tests {
 
     #[tokio::test]
     async fn a_resumed_upload_finds_the_same_bytes_with_fewer_threads() {
-        let raw: Vec<u8> = noise(256 * 1024).repeat(48);
-        let many = compressed(pack(&semaphores(1, 4), 512 * 1024, &raw))
+        for repeats in [12, 48] {
+            let raw: Vec<u8> = noise(256 * 1024).repeat(repeats);
+            let many = compressed(pack(&semaphores(1, 8), 512 * 1024, &raw))
+                .await
+                .0;
+            let one = compressed(pack(&semaphores(1, 0), 512 * 1024, &raw))
+                .await
+                .0;
+            assert!(many == one, "{} and {} bytes", many.len(), one.len());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_nar_of_three_mib_waits_for_a_slot_and_takes_one_free_thread_per_mib() {
+        let semaphores = semaphores(2, 4);
+        let nar_size = Some(3 << 20);
+
+        let first = acquire_compression_threads(&semaphores, nar_size)
             .await
-            .0;
-        let one = compressed(pack(&semaphores(1, 0), 512 * 1024, &raw))
+            .unwrap();
+        let second = acquire_compression_threads(&semaphores, nar_size)
             .await
-            .0;
-        assert!(many == one, "{} and {} bytes", many.len(), one.len());
+            .unwrap();
+        assert_eq!((first.0, second.0), (3, 1));
+
+        let waits = tokio::time::timeout(
+            Duration::from_millis(50),
+            acquire_compression_threads(&semaphores, nar_size),
+        )
+        .await;
+        assert!(waits.is_err(), "both slots are taken");
     }
 }

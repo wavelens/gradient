@@ -11,6 +11,7 @@ use gradient_util::nix_hash::nix32_encode;
 use gradient_wire::messages::{ClientMessage, NAR_ZSTD_LEVEL};
 use sha2::{Digest, Sha256};
 use tracing::{debug, warn};
+use zstd::zstd_safe::CParameter;
 
 use gradient_util::store_path::nix_store_path;
 
@@ -25,6 +26,8 @@ use gradient_wire::constants::BULK_CHUNK_SIZE;
 use gradient_wire::types::{
     CompletedMultipart, GrantTarget, JobPhase, NarUploadMetadata, UploadMetadata, UploadObject,
 };
+
+pub(crate) const ZSTD_JOB_SIZE: u32 = 1 << 20;
 
 pub fn sha256_nix32(data: &[u8]) -> String {
     sha256_digest_nix32(&Sha256::digest(data))
@@ -47,6 +50,7 @@ pub fn nar_encoder<W: std::io::Write>(
     if threads > 0 {
         encoder
             .multithread(threads)
+            .and_then(|()| encoder.set_parameter(CParameter::JobSize(ZSTD_JOB_SIZE)))
             .context("enable multithreaded zstd")?;
     }
     Ok(encoder)

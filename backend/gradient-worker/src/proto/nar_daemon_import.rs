@@ -34,7 +34,7 @@ use gradient_worker_client::compression::{
 use gradient_worker_client::download_reader::RunningDownload;
 use gradient_worker_client::nar::NarReader;
 use gradient_worker_client::nar_recv::NarPayload;
-use gradient_worker_client::nar_send_compressed::MULTI_THREAD_MIN_UNCOMPRESSED_BYTES;
+use gradient_worker_client::nar_send_compressed::LARGE_NAR_MIN_UNCOMPRESSED_BYTES;
 
 struct NarImporter<'a> {
     store: &'a LocalNixStore,
@@ -287,7 +287,7 @@ impl NarReader for StreamingNarReader {
 
     async fn wait_until_upload_can_start(&self) -> Result<()> {
         let nar_size = self.upstream.nar_size.unwrap_or_default();
-        if nar_size < MULTI_THREAD_MIN_UNCOMPRESSED_BYTES {
+        if nar_size < LARGE_NAR_MIN_UNCOMPRESSED_BYTES {
             return self.wait_for_download().await;
         }
         self.running_download
