@@ -73,7 +73,7 @@ def fleet_tail():
         parts.append(f"--- {node.name} worker journal ---\n" + node.execute(
             "journalctl -u gradient-worker --no-pager -n 60")[1])
         parts.append(f"--- {node.name} guest consoles ---\n" + node.execute(
-            f"for f in {GUESTS}/*/console.log; do tr -cd '\\11\\12\\40-\\176' < $f | tail -n 40; done")[1])
+            "for f in /run/gradient-guests/*/console.log; do tr -cd '\\11\\12\\40-\\176' < $f | tail -n 40; done")[1])
         parts.append(f"--- {node.name} guest units ---\n" + node.execute(
             f"ls -ln {GUESTS}/*/; for s in {GUESTS}/*/sockets/api.sock; do "
             "curl -s --max-time 5 --unix-socket $s http://localhost/api/v1/vm.info | jq -c .state; done; "
