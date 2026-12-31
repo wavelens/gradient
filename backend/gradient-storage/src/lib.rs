@@ -44,4 +44,4 @@ pub use self::digest::{
 pub use self::hot::{HotNarCache, HotNarStats};
 pub use self::log::*;
 pub use self::nar::*;
-pub use self::partial::{PartialStore, PartialWriter, StagedFile};
+pub use self::partial::{LOCKED_FILE_EXTENSION, PartialStore, PartialWriter, StagedFile};
