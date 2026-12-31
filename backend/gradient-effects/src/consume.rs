@@ -874,8 +874,20 @@ mod release_tests;
 mod tests {
     use super::*;
     use gradient_db::deliveries::pending::PendingDelivery;
+    use gradient_entity::attribute_path_result::PathChangeRule;
+    use gradient_entity::build::BuildStatus;
     use gradient_fixtures::mock::mock_db;
+    use gradient_test_support::git_daemon_and_fork_repository_fixtures::{
+        GitDaemonProcessGuard,
+        create_forked_repository_with_base_commit_and_fork_commit_and_return_fork_head_commit_hash,
+        start_git_daemon_on_free_loopback_port_serving_base_directory,
+    };
     use gradient_types::ids::{BuildJobId, EvaluationId, PendingDeliveryId};
+    use gradient_types::input::hex_to_vec;
+    use sea_orm::IntoActiveModel;
+
+    const VM_DRV: &str = "/nix/store/h3gw4zy8gryn820kjys1na70a9d6gy6r-vm.drv";
+    const FAILED_VM_DRV: &str = "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-vm.drv";
 
     fn row(payload: JsonValue) -> PendingDelivery {
         PendingDelivery {
@@ -1234,84 +1246,89 @@ mod tests {
         db.finish().await;
     }
 
-    #[tokio::test]
-    async fn ended_target_branch_evaluations_count_the_changed_files_of_skippable_attributes() {
-        use gradient_entity::build::BuildStatus;
-        use gradient_test_support::git_daemon_and_fork_repository_fixtures::{
-            create_forked_repository_with_base_commit_and_fork_commit_and_return_fork_head_commit_hash,
-            start_git_daemon_on_free_loopback_port_serving_base_directory,
-        };
-        use gradient_types::input::hex_to_vec;
+    struct ParentAndHeadEvaluationSetup {
+        db: gradient_fixtures::database::TestDatabase,
+        state: std::sync::Arc<gradient_core::ServerState>,
+        evaluations: [EvaluationId; 2],
+        head: Vec<u8>,
+        _repository: (tempfile::TempDir, GitDaemonProcessGuard),
+    }
 
-        const DRV: &str = "/nix/store/h3gw4zy8gryn820kjys1na70a9d6gy6r-vm.drv";
-        let served = tempfile::tempdir().unwrap();
-        let head =
-            create_forked_repository_with_base_commit_and_fork_commit_and_return_fork_head_commit_hash(
-                served.path(),
-                "src/main.rs",
-                "docs/guide.md",
-            );
-        let parent = std::process::Command::new("git")
-            .current_dir(served.path().join("external/repo"))
-            .args(["rev-parse", "HEAD~1"])
-            .output()
-            .unwrap()
-            .stdout;
-        let parent = String::from_utf8(parent).unwrap().trim().to_owned();
-        let (_daemon, daemon_url) =
-            start_git_daemon_on_free_loopback_port_serving_base_directory(served.path());
-        let url = format!("{daemon_url}/external/repo");
-
-        let evaluations = [EvaluationId::now_v7(), EvaluationId::now_v7()];
-        let mut seeded = gradient_fixtures::shape::shape();
-        for (evaluation_id, (commit, minutes)) in evaluations.iter().zip([(&parent, 0), (&head, 1)])
-        {
-            seeded = seeded.evaluation(*evaluation_id);
-            if *evaluation_id != evaluations[0] {
-                seeded = seeded.same_task_as(evaluations[0]);
-            }
-            seeded = seeded
-                .evaluation_status(EvaluationStatus::Completed)
-                .task_option(|task| {
-                    task.auto_learn_wildcards = vec!["checks.*.*".into()];
-                    task.repository = url.clone();
-                })
-                .repository(&url)
-                .commit_hash(&hex_to_vec(commit).unwrap())
-                .branch(&branch_key::branch("main"))
-                .evaluation_option(|e| {
-                    e.created_at += std::time::Duration::from_secs(60 * minutes);
-                    e.pr_base_branch_name = Some("main".into());
-                })
-                .derivation(DRV)
-                .entry_point("checks.x86_64-linux.vm")
-                .entry_point("packages.x86_64-linux.app")
-                .job()
-                .build_status(BuildStatus::Completed);
-        }
-        let db = seeded.into_database().await;
-        let state = gradient_test_support::state::TestState::new()
-            .worker_db(db.connection())
-            .build();
-        let ctx = EffectsCtx::new(
-            state.ci(),
-            std::sync::Arc::new(gradient_scheduler::Scheduler::new(std::sync::Arc::clone(
-                &state,
-            ))),
-        );
-
-        for evaluation_id in [evaluations[0], evaluations[1], evaluations[1]] {
-            let reported = evaluation::Reported {
-                evaluation_id,
-                status: i16::try_from(i32::from(EvaluationStatus::Completed)).unwrap(),
-                task: Some(db.task_of(evaluation_id).await),
-                project: Some(db.project_of(evaluation_id).await),
-                ..Default::default()
-            };
-            let (kind, planned) = plan_learned_results_update(&state.ci(), &reported)
-                .await
+    impl ParentAndHeadEvaluationSetup {
+        async fn new(head_derivation: &str, head_status: BuildStatus) -> Self {
+            let served = tempfile::tempdir().unwrap();
+            let head =
+                create_forked_repository_with_base_commit_and_fork_commit_and_return_fork_head_commit_hash(
+                    served.path(),
+                    "src/main.rs",
+                    "docs/guide.md",
+                );
+            let parent = std::process::Command::new("git")
+                .current_dir(served.path().join("external/repo"))
+                .args(["rev-parse", "HEAD~1"])
+                .output()
                 .unwrap()
-                .expect("an ended evaluation of a skippable attribute updates the results");
+                .stdout;
+            let parent = String::from_utf8(parent).unwrap().trim().to_owned();
+            let (daemon, daemon_url) =
+                start_git_daemon_on_free_loopback_port_serving_base_directory(served.path());
+            let url = format!("{daemon_url}/external/repo");
+
+            let evaluations = [EvaluationId::now_v7(), EvaluationId::now_v7()];
+            let mut seeded = gradient_fixtures::shape::shape();
+            for (evaluation_id, commit, minutes, derivation, status) in [
+                (evaluations[0], &parent, 0, VM_DRV, BuildStatus::Completed),
+                (evaluations[1], &head, 1, head_derivation, head_status),
+            ] {
+                seeded = seeded.evaluation(evaluation_id);
+                if evaluation_id != evaluations[0] {
+                    seeded = seeded.same_task_as(evaluations[0]);
+                }
+                seeded = seeded
+                    .evaluation_status(EvaluationStatus::Completed)
+                    .task_option(|task| {
+                        task.wildcard = "checks.*.*,packages.*.*".into();
+                        task.auto_learn_wildcards = vec!["checks.*.*".into()];
+                        task.repository = url.clone();
+                    })
+                    .repository(&url)
+                    .commit_hash(&hex_to_vec(commit).unwrap())
+                    .branch(&branch_key::branch("main"))
+                    .evaluation_option(|e| {
+                        e.created_at += std::time::Duration::from_secs(60 * minutes);
+                        e.pr_base_branch_name = Some("main".into());
+                    })
+                    .derivation(derivation)
+                    .entry_point("checks.x86_64-linux.vm")
+                    .entry_point("packages.x86_64-linux.app")
+                    .job()
+                    .build_status(status);
+            }
+            let db = seeded.into_database().await;
+            let state = gradient_test_support::state::TestState::new()
+                .worker_db(db.connection())
+                .build();
+            Self {
+                db,
+                state,
+                evaluations,
+                head: hex_to_vec(&head).unwrap(),
+                _repository: (served, daemon),
+            }
+        }
+
+        async fn run_learned_results_update(&self, evaluation_id: EvaluationId) {
+            let ctx = EffectsCtx::new(
+                self.state.ci(),
+                std::sync::Arc::new(gradient_scheduler::Scheduler::new(std::sync::Arc::clone(
+                    &self.state,
+                ))),
+            );
+            let (kind, planned) =
+                plan_learned_results_update(&self.state.ci(), &self.reported(evaluation_id).await)
+                    .await
+                    .unwrap()
+                    .expect("an ended evaluation of a skippable attribute updates the results");
             let delivery = PendingDelivery {
                 kind,
                 ..row(planned.payload)
@@ -1319,16 +1336,37 @@ mod tests {
             consume(&ctx, &delivery).await.unwrap();
         }
 
-        let learned = db.rows::<EAttributeBuildLearning>().await;
+        async fn reported(&self, evaluation_id: EvaluationId) -> evaluation::Reported {
+            evaluation::Reported {
+                evaluation_id,
+                status: i16::try_from(i32::from(EvaluationStatus::Completed)).unwrap(),
+                task: Some(self.db.task_of(evaluation_id).await),
+                project: Some(self.db.project_of(evaluation_id).await),
+                ..Default::default()
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn ended_target_branch_evaluations_count_the_changed_files_of_skippable_attributes() {
+        let setup = ParentAndHeadEvaluationSetup::new(VM_DRV, BuildStatus::Completed).await;
+        let [first, second] = setup.evaluations;
+        for evaluation_id in [first, second, second] {
+            setup.run_learned_results_update(evaluation_id).await;
+        }
+
+        let learned = setup.db.rows::<EAttributeBuildLearning>().await;
         assert_eq!(
             learned
                 .iter()
                 .map(|l| (l.attribute.as_str(), l.latest_build_commit_hash.clone()))
                 .collect::<Vec<_>>(),
-            [("checks.x86_64-linux.vm", Some(hex_to_vec(&head).unwrap()))]
+            [("checks.x86_64-linux.vm", Some(setup.head.clone()))]
         );
         assert_eq!(
-            db.rows::<EAttributePathResult>()
+            setup
+                .db
+                .rows::<EAttributePathResult>()
                 .await
                 .into_iter()
                 .map(|row| (row.path, row.successful_changes_since_failure))
@@ -1336,23 +1374,99 @@ mod tests {
             [("docs".to_owned(), 1)]
         );
 
-        db.execute("UPDATE task SET auto_learn_wildcards = '{}'")
+        setup
+            .db
+            .execute("UPDATE task SET auto_learn_wildcards = '{}'")
             .await;
-        let disabled = plan_learned_results_update(
-            &state.ci(),
-            &evaluation::Reported {
-                evaluation_id: evaluations[1],
-                status: i16::try_from(i32::from(EvaluationStatus::Completed)).unwrap(),
-                task: Some(db.task_of(evaluations[1]).await),
-                project: Some(db.project_of(evaluations[1]).await),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
+        let disabled =
+            plan_learned_results_update(&setup.state.ci(), &setup.reported(second).await)
+                .await
+                .unwrap();
         assert!(disabled.is_none());
 
-        drop((ctx, state));
+        let ParentAndHeadEvaluationSetup { db, state, .. } = setup;
+        drop(state);
+        db.finish().await;
+    }
+
+    #[tokio::test]
+    async fn a_missed_failure_counts_only_for_the_tasks_that_would_have_skipped_the_attribute() {
+        let setup =
+            ParentAndHeadEvaluationSetup::new(FAILED_VM_DRV, BuildStatus::DependencyFailed).await;
+        let evaluated = setup.db.rows::<ETask>().await.remove(0);
+        let ignore_docs = MTask {
+            skip_path_rules: gradient_entity::task::SkipPathRules(vec![ConfiguredPathRule {
+                attributes: vec!["checks.*.*".into()],
+                path: "docs".into(),
+                rule: PathChangeRule::IgnorePathChanges,
+            }]),
+            ..evaluated.clone()
+        };
+        let skipping = MTask {
+            id: TaskId::now_v7(),
+            name: "skipping".into(),
+            ..ignore_docs.clone()
+        };
+        let only_evaluating = MTask {
+            id: TaskId::now_v7(),
+            name: "only-evaluating".into(),
+            only_evaluate: true,
+            ..ignore_docs.clone()
+        };
+        let evaluating_packages = MTask {
+            id: TaskId::now_v7(),
+            name: "evaluating-packages".into(),
+            wildcard: "packages.*.*".into(),
+            ..ignore_docs.clone()
+        };
+        let replacing_input = MTask {
+            id: TaskId::now_v7(),
+            name: "replacing-input".into(),
+            ..ignore_docs
+        };
+        let db = setup.db.connection();
+        let replaced = gradient_entity::task_flake_input_override::Model {
+            id: gradient_types::ids::FlakeInputOverrideId::now_v7(),
+            task: replacing_input.id,
+            input_name: "nixpkgs".into(),
+            url: Some("github:NixOS/nixpkgs/master".into()),
+            ..Default::default()
+        };
+        for task in [
+            &skipping,
+            &only_evaluating,
+            &evaluating_packages,
+            &replacing_input,
+        ] {
+            ETask::insert(task.clone().into_active_model())
+                .exec(&db)
+                .await
+                .unwrap();
+        }
+        gradient_entity::task_flake_input_override::Entity::insert(replaced.into_active_model())
+            .exec(&db)
+            .await
+            .unwrap();
+
+        for evaluation_id in setup.evaluations {
+            setup.run_learned_results_update(evaluation_id).await;
+        }
+
+        let missed = setup
+            .db
+            .rows::<gradient_entity::task_attribute_missed_failures::Entity>()
+            .await;
+        assert_eq!(
+            missed
+                .iter()
+                .map(|row| (row.task, row.skipped_failed_builds))
+                .collect::<Vec<_>>(),
+            [(skipping.id, 1)]
+        );
+
+        drop(db);
+        let ParentAndHeadEvaluationSetup { db, state, .. } = setup;
+        drop(state);
         db.finish().await;
     }
 

@@ -10,7 +10,7 @@
 )]
 
 use axum_test::TestServer;
-use gradient_db::attribute_build_learning::save_target_learning;
+use gradient_db::attribute_build_learning::{AttributeLearningChange, save_target_learning};
 use gradient_fixtures::database::TestDatabase;
 use gradient_fixtures::ids::{project_id, task_id};
 use gradient_fixtures::{rows, test_date};
@@ -81,10 +81,13 @@ async fn add_learning(
         ..Default::default()
     };
     assert!(
-        save_target_learning(&db.connection(), &learning, false, |_| Some((
-            learning.clone(),
-            vec![docs]
-        )))
+        save_target_learning(&db.connection(), &learning, false, |_| Some(
+            AttributeLearningChange {
+                learning: learning.clone(),
+                changed_paths: vec![docs],
+                tasks_missed_by_skip_rules: vec![task_id()],
+            }
+        ))
         .await
         .unwrap()
     );
@@ -129,7 +132,7 @@ async fn an_editor_sets_a_rule_and_the_list_shows_it_with_the_learned_results() 
             "branch": "main",
             "latest_is_failure": false,
             "gradient_last_counted_at": null,
-            "skippable_target_failures": 0,
+            "skippable_target_failures": 1,
         }])
     );
     let paths = async |id: AttributeBuildLearningId| {
@@ -164,6 +167,39 @@ async fn an_editor_sets_a_rule_and_the_list_shows_it_with_the_learned_results() 
         paths(id).await.json::<Value>()["message"][0]["skip_build_now"],
         json!(false)
     );
+    db.finish().await;
+}
+
+#[tokio::test]
+async fn another_task_of_the_repository_shows_its_own_missed_failures() {
+    let (db, server, auth) = database_and_server(BASE_ROLE_VIEW_ID).await;
+    gradient_db::rows::insert::<ETask, _>(
+        &db.connection(),
+        MTask {
+            id: TaskId::now_v7(),
+            name: "other-task".into(),
+            auto_learn_wildcards: vec!["checks.*".into()],
+            ..rows::task()
+        },
+    )
+    .await
+    .unwrap();
+    add_learning(&db, "github.com/test/repo", "checks.vm").await;
+
+    for (task, missed_failures) in [("test-task", 1), ("other-task", 0)] {
+        let listed = server
+            .get(&format!(
+                "/api/v1/tasks/test-project/{task}/attribute-rules"
+            ))
+            .add_header("authorization", auth.clone())
+            .await;
+        listed.assert_status_ok();
+        assert_eq!(
+            listed.json::<Value>()["message"][0]["skippable_target_failures"],
+            json!(missed_failures),
+            "{task}"
+        );
+    }
     db.finish().await;
 }
 

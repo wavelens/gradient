@@ -127,6 +127,7 @@ pub mod store_path_read_results;
 pub mod task;
 pub mod task_action;
 pub mod task_action_delivery;
+pub mod task_attribute_missed_failures;
 pub mod task_commit_status_post_attempt;
 pub mod task_flake_input_override;
 pub mod task_flake_input_source;

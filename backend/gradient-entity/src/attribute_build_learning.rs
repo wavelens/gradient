@@ -26,7 +26,6 @@ pub struct Model {
     pub latest_is_failure: bool,
     pub latest_build_commit_hash: Option<Vec<u8>>,
     pub gradient_last_counted_at: Option<NaiveDateTime>,
-    pub skippable_target_failures: i32,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

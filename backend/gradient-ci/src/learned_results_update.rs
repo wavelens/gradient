@@ -9,8 +9,9 @@ use crate::apply::{PathFilterBaseCommit, PathFilterCommitComparison, changed_pat
 use anyhow::{Context, Result, ensure};
 use chrono::NaiveDateTime;
 use gradient_db::attribute_build_learning::{
-    AttributeLearningWithPaths, AttributeSkipPatterns, TEST_FAILURE_REASONS, load_target_learning,
-    repository_key_with_flake_dir, save_target_learning,
+    AttributeLearningChange, AttributeLearningWithPaths, AttributeSkipPatterns,
+    TEST_FAILURE_REASONS, attribute_matches_evaluated_and_auto_learn_wildcards,
+    load_target_learning, repository_key_with_flake_dir, save_target_learning,
 };
 use gradient_db::evaluations::branch::has_pr_evaluation_targeting_branch;
 use gradient_db::evaluations::failed_attributes::failed_attributes;
@@ -102,6 +103,7 @@ pub async fn apply_build_results(
             .into_iter()
             .map(|learning| (learning.attribute.clone(), learning))
             .collect();
+    let skipping_tasks = patterns.tasks_that_may_skip_attributes(db).await?;
     let may_add_attributes = kind == EvaluationUpdateKind::Branch
         && has_pr_evaluation_targeting_branch(db, task.project, &branch_name).await?;
     let mut changed_files_by_base: HashMap<PathFilterBaseCommit, Option<Vec<String>>> =
@@ -159,6 +161,11 @@ pub async fn apply_build_results(
             continue;
         }
 
+        let skipping_tasks: Vec<&MTask> = skipping_tasks
+            .iter()
+            .copied()
+            .filter(|task| attribute_matches_evaluated_and_auto_learn_wildcards(task, &attribute))
+            .collect();
         let is_saved = save_target_learning(db, &before, is_stored, |stored| {
             apply_attribute_outcome(
                 stored,
@@ -169,7 +176,7 @@ pub async fn apply_build_results(
                     commit: &commit,
                 },
                 changed_files,
-                &task.skip_path_rules.0,
+                &skipping_tasks,
                 now(),
             )
         })
@@ -291,9 +298,9 @@ fn apply_attribute_outcome(
     outcome: AttributeBuildOutcome,
     evaluation: FinishedEvaluation,
     changed_files: Option<&[String]>,
-    task_rules: &[ConfiguredPathRule],
+    tasks: &[&MTask],
     now: NaiveDateTime,
-) -> Option<(MAttributeBuildLearning, Vec<MAttributePathResult>)> {
+) -> Option<AttributeLearningChange> {
     let AttributeLearningWithPaths { learning, paths } = before;
     let changed_paths = match outcome {
         AttributeBuildOutcome::Failed if learning.latest_is_failure => Vec::new(),
@@ -307,7 +314,11 @@ fn apply_attribute_outcome(
     };
     if evaluation.kind == EvaluationUpdateKind::PullRequest {
         let teaches = outcome == AttributeBuildOutcome::Failed && !changed_paths.is_empty();
-        return teaches.then(|| (learning.clone(), changed_paths));
+        return teaches.then(|| AttributeLearningChange {
+            learning: learning.clone(),
+            changed_paths,
+            ..Default::default()
+        });
     }
 
     let mut after = MAttributeBuildLearning {
@@ -316,22 +327,31 @@ fn apply_attribute_outcome(
         latest_is_failure: outcome == AttributeBuildOutcome::Failed,
         ..learning.clone()
     };
-    match outcome {
-        AttributeBuildOutcome::Failed => {
-            let would_have_been_skipped = !learning.latest_is_failure
-                && changed_files.is_some_and(|changed_files| {
-                    paths
-                        .clone()
-                        .apply_config_rules_to_attribute(&learning.attribute, task_rules)
-                        .all_changed_files_have_enough_builds_or_ignore_rule(changed_files)
-                });
-            after.skippable_target_failures += i32::from(would_have_been_skipped);
-        }
+    let missed_failure_files = match outcome {
+        AttributeBuildOutcome::Failed if !learning.latest_is_failure => changed_files,
+        AttributeBuildOutcome::Failed => None,
         AttributeBuildOutcome::Built => {
-            after.latest_build_commit_hash = Some(evaluation.commit.to_vec())
+            after.latest_build_commit_hash = Some(evaluation.commit.to_vec());
+            None
         }
-    }
-    Some((after, changed_paths))
+    };
+    let tasks_missed_by_skip_rules = missed_failure_files
+        .into_iter()
+        .flat_map(|changed_files| {
+            tasks.iter().filter(move |task| {
+                paths
+                    .clone()
+                    .apply_config_rules_to_attribute(&learning.attribute, &task.skip_path_rules.0)
+                    .all_changed_files_have_enough_builds_or_ignore_rule(changed_files)
+            })
+        })
+        .map(|task| task.id)
+        .collect();
+    Some(AttributeLearningChange {
+        learning: after,
+        changed_paths,
+        tasks_missed_by_skip_rules,
+    })
 }
 
 #[cfg(test)]
