@@ -59,9 +59,6 @@ in {
           group = "gradient-worker";
           mode = "0711";
         };
-        # Cargo hard-links its output files. A removed link changes the ctime of the others,
-        # and with ctime systemd would keep them until the next run.
-        ${leftoverFilesFolder}.e.age = "mM:0";
       };
 
       timers.gradient-worker-remove-leftover-files = lib.mkIf compileCacheEnabled {
@@ -72,9 +69,10 @@ in {
       services = {
         gradient-worker-remove-leftover-files = lib.mkIf compileCacheEnabled {
           description = "Delete compiler files left by killed builds";
+          unitConfig.ConditionPathIsDirectory = leftoverFilesFolder;
           serviceConfig = {
             Type = "oneshot";
-            ExecStart = "${config.systemd.package}/bin/systemd-tmpfiles --clean --prefix=${leftoverFilesFolder}";
+            ExecStart = "${pkgs.findutils}/bin/find ${leftoverFilesFolder} -mindepth 1 -delete";
           };
         };
 
