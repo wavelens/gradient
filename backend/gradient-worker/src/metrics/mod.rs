@@ -7,7 +7,7 @@
 mod disk_speed;
 
 use std::path::Path;
-use std::sync::OnceLock;
+use std::sync::{LazyLock, OnceLock};
 use std::time::Instant;
 
 use crate::count::clamp_to_u32;
@@ -31,7 +31,7 @@ fn read_host(refreshes: RefreshKind) -> Option<System> {
         .ok()
 }
 
-pub fn host_static() -> HostStatic {
+static HOST_STATIC: LazyLock<HostStatic> = LazyLock::new(|| {
     let sys = read_host(
         RefreshKind::nothing()
             .with_cpu(CpuRefreshKind::nothing())
@@ -42,6 +42,10 @@ pub fn host_static() -> HostStatic {
         cpu_count: clamp_to_u32(cpus.max(1)),
         ram_total_mb: (total_memory / BYTES_PER_MB).max(1),
     }
+});
+
+pub fn host_static() -> &'static HostStatic {
+    &HOST_STATIC
 }
 
 pub struct HostDynamic {
