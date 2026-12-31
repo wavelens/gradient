@@ -274,6 +274,7 @@ gradient account switch work
 | Command | Options | Description |
 |---|---|---|
 | `gradient pr open [PATH]...` | `--title <TITLE>`, `--body <FILE>`, `--branch <NAME>`, `--base <REF>`, `--yes` | Open or update a pull request from the working tree changes of the listed paths, all paths by default |
+| `gradient pr set-comment [TEXT]` | | Set the pull request comment for the current exec job. A new text can replace the previous one. Read standard input when `TEXT` is absent. |
 
 - Before upload, the command can print every file in the patch and ask for confirmation. Pass `--yes` in scripts. Exec jobs upload without a prompt.
 - Start commit: `GRADIENT_COMMIT` inside an exec job, else the merge base of `HEAD` and `origin/<base>`.

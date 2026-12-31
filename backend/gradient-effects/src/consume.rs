@@ -9,6 +9,9 @@
 use anyhow::{Context, Result, anyhow};
 use gradient_ci::CiContext;
 use gradient_ci::actions::{active_actions_for_task, execute_action, matching_actions};
+use gradient_ci::exec_job_comment::{
+    CommentEditedTooSoon, ExecAppCommentKey, post_or_edit_exec_job_comment,
+};
 use gradient_ci::learned_results_update::apply_build_results;
 use gradient_ci::product_releases::{
     DatabaseErrorAction, LockReadersBusy, UploadTemporaryErrorAction, apply_sbom_evaluation,
@@ -156,7 +159,8 @@ fn receiver_id(row: &PendingDelivery) -> Option<uuid::Uuid> {
         PendingDeliveryKind::ActionDelivery => "action",
         PendingDeliveryKind::CommitStatusCheckDelivery
         | PendingDeliveryKind::PullRequestSummaryDelivery
-        | PendingDeliveryKind::SourceCommentReactionDelivery => "task",
+        | PendingDeliveryKind::SourceCommentReactionDelivery
+        | PendingDeliveryKind::PullRequestCommentDelivery => "task",
         _ => return None,
     };
     uuid_field(row, name).ok()
@@ -184,6 +188,13 @@ async fn consume(ctx: &EffectsCtx, row: &PendingDelivery) -> Result<()> {
         PendingDeliveryKind::PullRequestSummaryDelivery
         | PendingDeliveryKind::SourceCommentReactionDelivery => {
             deliver_pull_request(ctx, row).await
+        }
+        PendingDeliveryKind::PullRequestCommentDelivery => {
+            let key: ExecAppCommentKey = serde_json::from_value(row.payload.clone())
+                .context("decode a stored exec app comment key")?;
+            post_or_edit_exec_job_comment(&ctx.ci(), &key)
+                .await
+                .context("update the pull request comment of an exec job")
         }
         PendingDeliveryKind::LearnedResultsUpdate => deliver_learned_results_update(ctx, row).await,
         PendingDeliveryKind::CreateReleases => deliver_create_releases(ctx, row).await,
@@ -214,6 +225,9 @@ async fn deliver_channel_advance(ctx: &EffectsCtx, row: &PendingDelivery) -> Res
 fn failed_delivery_error_to_outcome(e: &anyhow::Error) -> Outcome {
     if e.is::<LockReadersBusy>() {
         return Outcome::WaitingForLockReader;
+    }
+    if let Some(CommentEditedTooSoon(wait)) = e.downcast_ref() {
+        return Outcome::Waiting(*wait);
     }
     let error = format!("{e:#}");
     let rejection = e
@@ -919,6 +933,16 @@ mod tests {
         assert_eq!(
             failed_delivery_error_to_outcome(&busy),
             Outcome::WaitingForLockReader
+        );
+    }
+
+    #[test]
+    fn a_comment_edited_too_soon_waits_without_a_failure() {
+        let wait = std::time::Duration::from_secs(6);
+        let too_soon = anyhow::Error::new(CommentEditedTooSoon(wait)).context("edit the comment");
+        assert_eq!(
+            failed_delivery_error_to_outcome(&too_soon),
+            Outcome::Waiting(wait)
         );
     }
 

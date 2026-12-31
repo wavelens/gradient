@@ -907,6 +907,10 @@ export type ColumnDelimiter = "whitespace" | {
   text: string;
 };
 
+export interface CommentJobRequest {
+  text: string;
+}
+
 export interface Commit {
   id: CommitId;
   message: string;
@@ -1681,6 +1685,7 @@ export interface ExecJobResponse {
   tokens: ExecJobTokenView[];
   started_evaluations: StartedEvaluationView[];
   outputs_size: number;
+  latest_comment?: string | null;
   ssh_command?: string | null;
   forward_commands: string[];
 }

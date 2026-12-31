@@ -62,6 +62,8 @@ pub enum PendingDeliveryKind {
     SignPublishedSboms = 16,
     #[sea_orm(num_value = 17)]
     UploadPublishedSboms = 17,
+    #[sea_orm(num_value = 18)]
+    PullRequestCommentDelivery = 18,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -79,7 +81,8 @@ impl PendingDeliveryKind {
             | Self::PullRequestSummaryDelivery
             | Self::SourceCommentReactionDelivery
             | Self::LearnedResultsUpdate
-            | Self::UploadPublishedSboms => DeliveryLocation::ExternalDelivery,
+            | Self::UploadPublishedSboms
+            | Self::PullRequestCommentDelivery => DeliveryLocation::ExternalDelivery,
             Self::LogFinalize
             | Self::Event
             | Self::TriggerFire

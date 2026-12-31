@@ -25,7 +25,7 @@ All attempts start with their own job token. The `gradient` CLI in the guest can
 | Job token scope | Access |
 |---|---|
 | Reads | Own project, its tasks, evaluations, builds and exec jobs |
-| Writes | Build requests, evaluations and pull requests of the own task |
+| Writes | Build requests, evaluations and pull requests of the own task. The [comment](#pull-request-comment) of the own job |
 | Everything else | `403` with `job tokens only reach their own project and task` |
 | Evaluation without project credentials | Build request routes. `POST /evals/{id}/builds`, `GET /evals/{id}` and `GET /evals/{id}/artefacts` apply only to evaluations from the job's own build request. All other routes return `403` with `job tokens without project credentials for evaluations reach only build requests and the evaluations that those build requests started`. |
 
@@ -89,6 +89,24 @@ gradient pr open --title "flake: update inputs" --branch gradient/update-flake f
 
 - Completed exec jobs of the task fire the action.
 - Jobs without changes in `/work` open nothing.
+
+## 5. Comment on the Pull Request { #pull-request-comment }
+
+A program can write text to the pull request at any time through `gradient pr set-comment`. New texts replace earlier texts in the same comment.
+
+```sh
+gradient pr set-comment "Benchmark 3 of 10 finished"
+gradient pr set-comment < report.md
+```
+
+- The text can be Markdown of up to 40000 bytes. Calls without arguments read text from standard input.
+- Exec apps each have one comment per pull request. New pushes edit the same comment.
+- The first text is visible right away. Later edits can take up to 10 seconds and only the latest text is visible.
+- Jobs outside a pull request keep their text on the job page only.
+- Secret values in the text receive masks before the upload.
+- Lines that start with a comment command such as `/merge` show as plain text.
+- Comments need a connection to the Git host with an access token on the task. They need neither commit statuses nor the `open_pr` action.
+- Jobs for pull requests from unapproved forks can't set comments.
 
 ## Verify Deployment
 

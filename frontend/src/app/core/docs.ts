@@ -21,6 +21,7 @@ export type DocLink =
   | 'concepts/triggers/#path-filters'
   | 'concepts/workers/#capabilities'
   | 'exec/phases-and-outputs/#metrics'
+  | 'exec/pull-requests/#pull-request-comment'
   | 'exec/secrets/'
   | 'exec/secrets/#3-encrypt-repository-sops-files'
   | 'guides/actions/'

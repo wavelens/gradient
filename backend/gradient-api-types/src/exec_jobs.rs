@@ -328,6 +328,11 @@ pub struct AbortJobRequest {
 }
 
 #[derive(Deserialize, Serialize, Debug, utoipa::ToSchema)]
+pub struct CommentJobRequest {
+    pub text: String,
+}
+
+#[derive(Deserialize, Serialize, Debug, utoipa::ToSchema)]
 pub struct ExecJobResponse {
     pub id: ExecJobId,
     pub status: ExecJobStatus,
@@ -370,6 +375,7 @@ pub struct ExecJobResponse {
     pub tokens: Vec<ExecJobTokenView>,
     pub started_evaluations: Vec<StartedEvaluationView>,
     pub outputs_size: i64,
+    pub latest_comment: Option<String>,
     pub ssh_command: Option<String>,
     pub forward_commands: Vec<String>,
 }

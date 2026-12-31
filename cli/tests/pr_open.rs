@@ -14,6 +14,14 @@ use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 fn gradient(home: &Path, args: &[&str]) -> Command {
+    let mut command = gradient_pr(home);
+    command
+        .args(["open", "--title", "update s3cret-value"])
+        .args(args);
+    command
+}
+
+fn gradient_pr(home: &Path) -> Command {
     let mut command = Command::cargo_bin("gradient").expect("the gradient binary");
     command
         .current_dir(home)
@@ -22,8 +30,7 @@ fn gradient(home: &Path, args: &[&str]) -> Command {
         .env_remove("GRADIENT_JOB")
         .env_remove("GRADIENT_COMMIT")
         .env_remove("GRADIENT_AGENT_HTTP_SOCKET")
-        .args(["pr", "open", "--title", "update s3cret-value"])
-        .args(args);
+        .arg("pr");
     command
 }
 
@@ -181,4 +188,56 @@ async fn a_job_token_alone_masks_title_body_branch_and_patch_through_the_socket_
     assert_eq!(body["branch"], "fix/***");
     assert!(body["patch"].as_str().unwrap().contains("+***"), "{body}");
     assert!(!body.to_string().contains("s3cret-value"), "{body}");
+}
+
+async fn server_that_saves_comments(expected_requests: u64) -> MockServer {
+    let server = MockServer::start().await;
+    Mock::given(method("PUT"))
+        .and(path("/api/v1/exec/job1/comment"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({ "error": false, "message": "Success" })),
+        )
+        .expect(expected_requests)
+        .mount(&server)
+        .await;
+    server
+}
+
+#[tokio::test]
+async fn pr_set_comment_sends_the_masked_text_from_the_argument_or_standard_input() {
+    let server = server_that_saves_comments(2).await;
+    let (home, _) = home_with_changed_repository(&server, "GRJ_job");
+    let sockets = TempDir::new().unwrap();
+    let socket = sockets.path().join("agent.sock");
+    mask_secrets_on(UnixListener::bind(&socket).unwrap());
+    let in_job = || {
+        let mut command = gradient_pr(home.path());
+        command
+            .arg("set-comment")
+            .env("GRADIENT_JOB", "job1")
+            .env("GRADIENT_AGENT_HTTP_SOCKET", &socket);
+        command
+    };
+
+    in_job().arg("step 1: s3cret-value").assert().success();
+    assert_eq!(sent_body(&server).await["text"], "step 1: ***");
+
+    in_job()
+        .write_stdin("step 2\ns3cret-value\n")
+        .assert()
+        .success();
+    assert_eq!(sent_body(&server).await["text"], "step 2\n***\n");
+}
+
+#[tokio::test]
+async fn pr_set_comment_outside_an_exec_job_sends_nothing() {
+    let server = server_that_saves_comments(0).await;
+    let (home, _) = home_with_changed_repository(&server, "GRAD-user");
+
+    gradient_pr(home.path())
+        .args(["set-comment", "text"])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("inside an exec job"));
 }

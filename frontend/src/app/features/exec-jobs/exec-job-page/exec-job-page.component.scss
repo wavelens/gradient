@@ -97,3 +97,15 @@ gr-terminal.terminal {
 
   gr-form-field { flex: 1 1 20rem; min-width: 0; }
 }
+
+.latest-comment {
+  flex-shrink: 0;
+  max-height: 50%;
+  margin: 0;
+  overflow-y: auto;
+  overflow-wrap: anywhere;
+  padding: $spacing-sm $spacing-md $spacing-md;
+  font-family: $font-family-mono;
+  font-size: $font-size-sm;
+  white-space: pre-wrap;
+}

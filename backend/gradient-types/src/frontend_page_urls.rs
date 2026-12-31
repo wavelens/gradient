@@ -50,6 +50,15 @@ pub fn evaluation(frontend_url: &str, project: &str, evaluation: impl Display) -
     format!("{}/project/{project}/log/{evaluation}", base(frontend_url))
 }
 
+pub fn exec_job_page_url(
+    frontend_url: &str,
+    project: &str,
+    task: &str,
+    job: impl Display,
+) -> String {
+    format!("{}/exec/{job}", self::task(frontend_url, project, task))
+}
+
 pub fn cache(frontend_url: &str, cache: &str) -> String {
     let cache = utf8_percent_encode(cache, NON_UNRESERVED_URL_BYTES_PERCENT_ENCODE_SET);
     format!("{}/caches/{cache}", base(frontend_url))

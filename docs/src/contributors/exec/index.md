@@ -430,7 +430,7 @@ The agent `gradient-guest-agent` can accept the worker on vsock port 7000. Frame
 
 - `GRADIENT_*` variables win over app `env` of the same name.
 - Output from programs can land in `/run/gradient/output.log`. Only the last 64 MiB stay.
-- `127.0.0.1:7777` handles `POST /phases?name=<name>&finish_on_abort=<bool>`, `POST /outputs/{*path}` and `POST /redact`. `gradient-phase`, `gradient-upload` and `gradient pr open` hit those routes.
+- `127.0.0.1:7777` handles `POST /phases?name=<name>&finish_on_abort=<bool>`, `POST /outputs/{*path}` and `POST /redact`. `gradient-phase`, `gradient-upload`, `gradient pr open` and `gradient pr set-comment` hit those routes.
 - Timeouts belong to the worker watchdog. Workers log the timeout line, send `Kill` and wait up to 10 minutes for open uploads, the post-script and `Exited`.
 - Workers queue up to 64 messages for the guest agent. They treat the agent as gone if it reads no message for 10 seconds.
 

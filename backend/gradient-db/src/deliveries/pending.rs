@@ -52,14 +52,14 @@ crate::sql! {
 
     CLAIM_DUE_EXTERNAL_DELIVERIES = "WITH running AS MATERIALIZED ( \
              SELECT event_owner_id, count(*) AS deliveries FROM pending_delivery \
-             WHERE delivered_at IS NULL AND failed_at IS NULL AND kind IN (3, 5, 9, 11, 12, 13, 17) \
+             WHERE delivered_at IS NULL AND failed_at IS NULL AND kind IN (3, 5, 9, 11, 12, 13, 17, 18) \
                AND claimed_by IS NOT NULL AND next_attempt_at > (now() AT TIME ZONE 'UTC') \
              GROUP BY event_owner_id), \
          due AS MATERIALIZED ( \
              SELECT d.id, COALESCE(r.deliveries, 0) + row_number() OVER ( \
                  PARTITION BY COALESCE(d.event_owner_id, d.id) ORDER BY d.next_attempt_at, d.id) AS place \
              FROM pending_delivery d LEFT JOIN running r ON r.event_owner_id = d.event_owner_id \
-             WHERE d.delivered_at IS NULL AND d.failed_at IS NULL AND d.kind IN (3, 5, 9, 11, 12, 13, 17) \
+             WHERE d.delivered_at IS NULL AND d.failed_at IS NULL AND d.kind IN (3, 5, 9, 11, 12, 13, 17, 18) \
                AND d.next_attempt_at <= (now() AT TIME ZONE 'UTC')), \
          picked AS MATERIALIZED ( \
              SELECT p.id FROM pending_delivery p JOIN due ON due.id = p.id \
@@ -180,6 +180,7 @@ pub enum Outcome {
     Retry(String),
     RetryAfterDelay(String, Duration),
     PermanentFailure(String),
+    Waiting(Duration),
     WaitingForLockReader,
 }
 
@@ -383,6 +384,7 @@ pub async fn mark<C: ConnectionTrait>(
                 ("retry", error.as_str(), backoff(row.attempts).max(*delay))
             }
             Outcome::PermanentFailure(error) => ("failed", error.as_str(), Duration::ZERO),
+            Outcome::Waiting(delay) => ("waiting", "", *delay),
             Outcome::WaitingForLockReader => ("waiting", "", backoff(row.attempts)),
         };
         ids.push(row.id.into_inner());

@@ -7972,6 +7972,47 @@ paths:
           $ref: '#/components/responses/Error'
       security:
       - bearerAuth: []
+  /api/v1/exec/{job}/comment:
+    put:
+      tags:
+      - exec-jobs
+      summary: Set comment of an exec job
+      description: |-
+        Replace the comment text of an exec job. Pull request jobs show that text as one comment on the pull request and later updates edit that comment. The text is Markdown up to 40000 bytes. The task needs a connection to the Git host for the comment.
+
+        **Access:** The job token of this exec job.
+      operationId: setExecJobComment
+      parameters:
+      - name: job
+        in: path
+        required: true
+        schema:
+          $ref: '#/components/schemas/ExecJobId'
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CommentJobRequest'
+        required: true
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - error
+                - message
+                properties:
+                  error:
+                    type: boolean
+                  message:
+                    type: string
+        default:
+          $ref: '#/components/responses/Error'
+      security:
+      - bearerAuth: []
   /api/v1/exec/{job}/console:
     get:
       tags:
@@ -23986,6 +24027,14 @@ components:
         properties:
           text:
             type: string
+    CommentJobRequest:
+      type: object
+      required:
+      - text
+      properties:
+        text:
+          type: string
+      additionalProperties: false
     Commit:
       type: object
       required:
@@ -26345,6 +26394,10 @@ components:
         outputs_size:
           type: integer
           format: int64
+        latest_comment:
+          type:
+          - string
+          - 'null'
         ssh_command:
           type:
           - string

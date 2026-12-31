@@ -496,6 +496,7 @@ async fn call_every_function(client: &Client) -> Vec<(&'static str, Option<Strin
         list_output_files(ID, Some(1)),
         download_job_output_file_from_node(ID, "f", Some(1)),
         set_vm_keep_running(ID, true),
+        set_comment(ID, "text".into()),
         get_exec_job_pull_requests(ID),
     );
     record_call_errors!(calls, "flake_inputs", client.flake_inputs();

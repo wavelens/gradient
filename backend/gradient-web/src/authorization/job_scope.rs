@@ -75,6 +75,7 @@ const JOB_BUILD_REQUEST_ROUTES: &[&str] = &[
 const JOB_WRITE_ROUTES: &[&str] = &[
     "/evals/{evaluation}/builds",
     "/builds/{build}/log",
+    "/exec/{job}/comment",
     "/tasks/{project}/{task}/evaluate",
     "/tasks/{project}/{task}/pull-requests",
 ];

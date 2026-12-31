@@ -9,6 +9,7 @@ mod render;
 
 use crate::actions::evaluation_rows::load_evaluation_rows;
 use crate::context::CiContext;
+use crate::pull_request_comment::PullRequestComment;
 use crate::task_commit_status_posting::reporter_for_task;
 use crate::{ActionError, parse_owner_repo};
 use anyhow::{Context, Result};
@@ -19,7 +20,6 @@ use gradient_db::evaluations::branch::newest_on_branch;
 use gradient_db::lookup::by_id;
 use gradient_db::pull_request_summaries;
 use gradient_entity::evaluation::EvaluationStatus;
-use gradient_git_host::reporter::CiReporter;
 use gradient_types::branch_key;
 use gradient_types::*;
 
@@ -123,86 +123,9 @@ async fn publish(
     Ok(())
 }
 
-struct PullRequestComment<'a> {
-    reporter: &'a dyn CiReporter,
-    owner: &'a str,
-    repo: &'a str,
-    pr_number: u64,
-}
-
-impl PullRequestComment<'_> {
-    async fn post_or_edit(&self, comment_id: Option<i64>, body: &str) -> Result<Option<i64>> {
-        if let Some(id) = comment_id
-            && self
-                .reporter
-                .edit_pr_comment(self.owner, self.repo, self.pr_number, id, body)
-                .await?
-        {
-            return Ok(None);
-        }
-
-        self.reporter
-            .post_pr_comment(self.owner, self.repo, self.pr_number, body)
-            .await
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use async_trait::async_trait;
-    use gradient_git_host::reporter::CiReport;
-    use std::sync::Mutex;
-
-    #[derive(Debug, Default)]
-    struct FakeHost {
-        comments: Mutex<Vec<(i64, String)>>,
-    }
-
-    #[async_trait]
-    impl CiReporter for FakeHost {
-        async fn report(&self, _report: &CiReport) -> Result<Option<crate::CommitStatusId>> {
-            Ok(None)
-        }
-
-        async fn post_pr_comment(
-            &self,
-            _: &str,
-            _: &str,
-            _: u64,
-            body: &str,
-        ) -> Result<Option<i64>> {
-            let mut comments = self.comments.lock().unwrap();
-            let id = 100 + comments.len() as i64;
-            comments.push((id, body.to_owned()));
-            Ok(Some(id))
-        }
-
-        async fn edit_pr_comment(
-            &self,
-            _: &str,
-            _: &str,
-            _: u64,
-            id: i64,
-            body: &str,
-        ) -> Result<bool> {
-            let mut comments = self.comments.lock().unwrap();
-            let Some(comment) = comments.iter_mut().find(|(c, _)| *c == id) else {
-                return Ok(false);
-            };
-            comment.1 = body.to_owned();
-            Ok(true)
-        }
-    }
-
-    fn comment(host: &FakeHost) -> PullRequestComment<'_> {
-        PullRequestComment {
-            reporter: host,
-            owner: "acme",
-            repo: "widgets",
-            pr_number: 7,
-        }
-    }
 
     #[test]
     fn a_summary_command_only_enrolls_tasks_of_the_commented_repository() {
@@ -214,30 +137,5 @@ mod tests {
         ));
         assert!(same_repository("Acme/Widgets", "acme", "widgets"));
         assert!(!same_repository("acme/widgets", "acme", "gadgets"));
-    }
-
-    #[tokio::test]
-    async fn every_push_edits_the_one_summary_comment() {
-        let host = FakeHost::default();
-        let first = comment(&host).post_or_edit(None, "first").await.unwrap();
-        assert_eq!(first, Some(100));
-
-        let second = comment(&host).post_or_edit(first, "second").await.unwrap();
-        assert_eq!(second, None);
-        assert_eq!(
-            *host.comments.lock().unwrap(),
-            vec![(100, "second".to_owned())]
-        );
-    }
-
-    #[tokio::test]
-    async fn a_deleted_summary_comment_is_posted_again() {
-        let host = FakeHost::default();
-        let posted = comment(&host).post_or_edit(Some(42), "body").await.unwrap();
-        assert_eq!(posted, Some(100));
-        assert_eq!(
-            *host.comments.lock().unwrap(),
-            vec![(100, "body".to_owned())]
-        );
     }
 }

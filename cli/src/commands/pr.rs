@@ -39,6 +39,11 @@ pub enum Commands {
         #[arg(short = 'y', long)]
         yes: bool,
     },
+    /// Call this command from an exec job. Set the pull request comment for that job and replace the previous text.
+    SetComment {
+        /// Markdown text of the comment (default: read from standard input)
+        text: Option<String>,
+    },
 }
 
 pub async fn handle(cmd: Commands, out: Output) {
@@ -61,6 +66,7 @@ pub async fn handle(cmd: Commands, out: Output) {
             };
             open(request, out).await
         }
+        Commands::SetComment { text } => set_comment(text, out).await,
     }
 }
 
@@ -129,6 +135,31 @@ async fn open(request: OpenRequest, out: Output) {
     }
 }
 
+async fn set_comment(text: Option<String>, out: Output) {
+    let job = std::env::var("GRADIENT_JOB")
+        .unwrap_or_else(|_| out.err(ExitKind::Usage, "Run this command inside an exec job."));
+    let text = text.unwrap_or_else(|| {
+        std::io::read_to_string(std::io::stdin()).unwrap_or_else(|e| {
+            out.err(
+                ExitKind::Usage,
+                format!("read the comment text from standard input: {e}"),
+            )
+        })
+    });
+    let text = mask_secrets(&text, out).await;
+    match client_from_config(out)
+        .exec_jobs()
+        .set_comment(&job, text)
+        .await
+    {
+        Ok(saved) => {
+            out.ok(&saved);
+            out.human("Comment saved.");
+        }
+        Err(e) => out.fail(e),
+    }
+}
+
 fn is_gradient_ci_job() -> bool {
     std::env::var_os("GRADIENT_JOB").is_some()
         || saved_login_for_invocation()
@@ -143,12 +174,7 @@ async fn mask_secrets(text: &str, out: Output) -> String {
     };
     let masked = redact_through_agent(&address, text.as_bytes().to_vec())
         .await
-        .unwrap_or_else(|e| {
-            out.err(
-                ExitKind::Api,
-                format!("mask secret values in the pull request: {e}"),
-            )
-        });
+        .unwrap_or_else(|e| out.err(ExitKind::Api, format!("mask secret values: {e}")));
     String::from_utf8_lossy(&masked).into_owned()
 }
 

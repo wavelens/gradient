@@ -49,7 +49,10 @@ async fn create_evaluation_with_exec_job() -> (TestDatabase, TestServer, Evaluat
             .await
             .expect("the token is written")
     );
-    let server = TestState::new().web_db(conn).server();
+    let server = TestState::new()
+        .web_db(conn.clone())
+        .worker_db(conn)
+        .server();
     (db, server, evaluation)
 }
 
@@ -130,5 +133,64 @@ async fn job_token_and_project_key_download_subscribed_cache_only() {
             assert_eq!(status.is_success(), readable, "{} {status}", cache.name);
         }
     }
+    db.finish().await;
+}
+
+#[tokio::test]
+async fn job_token_sets_the_comment_of_its_own_job_and_queues_one_pull_request_comment() {
+    let (db, server, evaluation) = create_evaluation_with_exec_job().await;
+    db.execute("UPDATE evaluation SET branch = 'pull/7'").await;
+    let task = db.task_of(evaluation).await;
+    let job = db.rows::<EExecJob>().await.remove(0).id;
+    let set_comment = |job: ExecJobId, text: String| {
+        server
+            .put(&format!("/api/v1/exec/{job}/comment"))
+            .add_header("authorization", format!("Bearer {JOB_TOKEN}"))
+            .json(&serde_json::json!({ "text": text }))
+    };
+
+    for text in ["1 of 2 done", "2 of 2 done"] {
+        set_comment(job, text.to_owned()).await.assert_status_ok();
+    }
+    set_comment(ExecJobId::now_v7(), "other".to_owned())
+        .await
+        .assert_status_forbidden();
+    set_comment(job, " \n".to_owned())
+        .await
+        .assert_status_bad_request();
+    set_comment(job, "a".repeat(40_001))
+        .await
+        .assert_status_bad_request();
+
+    let shown = server
+        .get(&format!("/api/v1/exec/{job}"))
+        .add_header("authorization", format!("Bearer {JOB_TOKEN}"))
+        .await
+        .json::<serde_json::Value>();
+    assert_eq!(shown["message"]["latest_comment"], "2 of 2 done");
+    let queued = db.rows::<EPendingDelivery>().await;
+    assert_eq!(queued.len(), 1);
+    assert_eq!(queued[0].revision, 1);
+    assert_eq!(
+        queued[0].payload,
+        serde_json::json!({ "task": task, "pr_number": 7, "entry_point_name": "program" })
+    );
+    db.finish().await;
+}
+
+#[tokio::test]
+async fn a_comment_of_a_job_outside_a_pull_request_queues_nothing() {
+    let (db, server, _) = create_evaluation_with_exec_job().await;
+    let job = db.rows::<EExecJob>().await.remove(0).id;
+
+    server
+        .put(&format!("/api/v1/exec/{job}/comment"))
+        .add_header("authorization", format!("Bearer {JOB_TOKEN}"))
+        .json(&serde_json::json!({ "text": "done" }))
+        .await
+        .assert_status_ok();
+
+    assert_eq!(db.rows::<EExecJobComment>().await[0].text, "done");
+    assert!(db.rows::<EPendingDelivery>().await.is_empty());
     db.finish().await;
 }

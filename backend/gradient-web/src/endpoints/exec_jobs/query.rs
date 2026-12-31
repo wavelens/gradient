@@ -17,6 +17,7 @@ use gradient_db::exec_jobs::reads::{
 };
 use gradient_db::exec_jobs::tokens::JobTokenRow;
 use gradient_db::exec_jobs::{exec_job_waiting_reason, outputs};
+use gradient_db::lookup::by_id;
 use gradient_db::scheduling::cluster::clusters_of_assignments;
 use gradient_entity::exec_job::ExecJobStatus;
 use gradient_types::exec::{ExecRequirement, ExecSpec};
@@ -237,6 +238,7 @@ fn response(
             .map(started_evaluation_view)
             .collect(),
         outputs_size,
+        latest_comment: None,
         ssh_command,
         forward_commands,
     }
@@ -311,6 +313,9 @@ pub async fn get_exec_job(
         .iter()
         .map(|output| output.size)
         .sum();
+    let latest_comment = by_id::<EExecJobComment, _>(&state.web_db, ctx.detail.job.id)
+        .await?
+        .map(|comment| comment.text);
     let names_for_members = if can_view_project_people(
         &state.web_db,
         caller,
@@ -337,15 +342,18 @@ pub async fn get_exec_job(
             .next(),
         None => None,
     };
-    Ok(ok_json(response(
-        ctx,
-        timeline,
-        cluster_job,
-        outputs_size,
-        names_for_members.as_ref(),
-        &state.config,
-        &mapper,
-    )))
+    Ok(ok_json(ExecJobResponse {
+        latest_comment,
+        ..response(
+            ctx,
+            timeline,
+            cluster_job,
+            outputs_size,
+            names_for_members.as_ref(),
+            &state.config,
+            &mapper,
+        )
+    }))
 }
 
 #[utoipa::path(
