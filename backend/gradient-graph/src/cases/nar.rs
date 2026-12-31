@@ -1933,6 +1933,37 @@ async fn create_build_output_commits(
     commits
 }
 
+#[tokio::test]
+async fn a_repeated_path_and_the_commits_behind_it_wait_for_the_next_batch() {
+    let e1 = EvaluationId::now_v7();
+    let cache = gradient_entity::ids::CacheId::now_v7();
+    let case = Case::start(shape_with_stored_dependency_and_builders(e1, cache, 3)).await;
+    let commits = create_build_output_commits(&case, e1, 3).await;
+    let queued = [0, 1, 0, 2].map(|at| commits[at].clone());
+    let (replies, answers): (Vec<_>, Vec<_>) = queued
+        .iter()
+        .map(|_| tokio::sync::oneshot::channel())
+        .unzip();
+    let queued = queued
+        .into_iter()
+        .zip(replies.into_iter().map(Into::into))
+        .collect();
+
+    let next = crate::writer::commit_queued_nar_uploads(&case.ctx, None, queued).await;
+    let next_paths: Vec<_> = next.iter().map(|(commit, _)| &commit.store_path).collect();
+    assert_eq!(next_paths, [&commits[0].store_path, &commits[2].store_path]);
+
+    let left = crate::writer::commit_queued_nar_uploads(&case.ctx, None, next).await;
+    assert_eq!(left.len(), 0);
+    for answer in answers {
+        answer
+            .await
+            .expect("a reply")
+            .expect("the NAR is committed");
+    }
+    case.finish().await;
+}
+
 async fn count_batch_commit_statements(case: &Case, commits: &[NarCommit]) -> usize {
     let statements = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let mut counted = case.db.connection();
