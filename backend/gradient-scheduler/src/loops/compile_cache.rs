@@ -50,12 +50,12 @@ pub(super) fn compile_cache_settings_for_build(
         .as_deref()
         .or(merge_queue_target)
         .map(|branch| branch_cache_folder_name(task, &branch_key::branch(branch)));
-    let cache_folder_names: Vec<String> = own_folder
+    let read_folder_names: Vec<String> = own_folder
         .iter()
         .cloned()
         .chain(target_branch_folder)
         .collect();
-    if cache_folder_names.is_empty() {
+    if read_folder_names.is_empty() {
         return None;
     }
 
@@ -63,8 +63,8 @@ pub(super) fn compile_cache_settings_for_build(
         .flat_map(|waiting| &waiting.entry_point_names)
         .peekable();
     Some(CompileCache {
-        cache_folder_names,
-        cache_dir: own_folder
+        read_folder_names,
+        save_folder: own_folder
             .filter(|_| unfinished().all(|waiting| !waiting.evaluation.is_from_fork_pull_request)),
         incremental: entry_point_names.peek().is_some()
             && entry_point_names.all(|name| name.starts_with("checks.")),
@@ -148,8 +148,8 @@ mod tests {
         assert_eq!(
             settings_of_one(&push_to_main(&task), &task),
             Some(CompileCache {
-                cache_folder_names: vec![main_folder(&task)],
-                cache_dir: Some(main_folder(&task)),
+                read_folder_names: vec![main_folder(&task)],
+                save_folder: Some(main_folder(&task)),
                 incremental: false,
             })
         );
@@ -160,10 +160,10 @@ mod tests {
         let task = task_with_cache();
         let settings = settings_of_one(&pull_request_7(&task), &task).expect("the cache is on");
         assert_eq!(
-            settings.cache_folder_names,
+            settings.read_folder_names,
             [pull_request_folder(&task), main_folder(&task)]
         );
-        assert_eq!(settings.cache_dir, Some(pull_request_folder(&task)));
+        assert_eq!(settings.save_folder, Some(pull_request_folder(&task)));
         assert_ne!(pull_request_folder(&task), main_folder(&task));
     }
 
@@ -174,8 +174,8 @@ mod tests {
         assert_eq!(
             settings_of_one(&evaluation_of(&task, queued), &task),
             Some(CompileCache {
-                cache_folder_names: vec![main_folder(&task)],
-                cache_dir: None,
+                read_folder_names: vec![main_folder(&task)],
+                save_folder: None,
                 incremental: false,
             })
         );
@@ -186,8 +186,8 @@ mod tests {
         let task = task_with_cache();
         let settings =
             settings_of_one(&fork_pull_request_7(&task), &task).expect("the cache is on");
-        assert_eq!(settings.cache_folder_names, [main_folder(&task)]);
-        assert_eq!(settings.cache_dir, None);
+        assert_eq!(settings.read_folder_names, [main_folder(&task)]);
+        assert_eq!(settings.save_folder, None);
     }
 
     #[test]
@@ -200,8 +200,8 @@ mod tests {
             0,
         )
         .expect("the cache is on");
-        assert_eq!(settings.cache_folder_names, [main_folder(&task)]);
-        assert_eq!(settings.cache_dir, None);
+        assert_eq!(settings.read_folder_names, [main_folder(&task)]);
+        assert_eq!(settings.save_folder, None);
     }
 
     #[test]

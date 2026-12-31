@@ -67,10 +67,10 @@ async fn only_a_task_with_the_switch_gets_a_build_order_with_a_compile_cache() {
         let settings = queued_compile_cache(&case).await;
         assert_eq!(settings.is_some(), enabled);
         if let Some(settings) = settings {
-            assert_eq!(settings.cache_folder_names.len(), 1);
+            assert_eq!(settings.read_folder_names.len(), 1);
             assert_eq!(
-                settings.cache_dir.as_ref(),
-                settings.cache_folder_names.first()
+                settings.save_folder.as_ref(),
+                settings.read_folder_names.first()
             );
         }
         case.finish().await;
