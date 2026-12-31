@@ -54,7 +54,7 @@ crate::sql_fn! {
         completed = i16::from(ClusterJobStatus::Completed),
         failed_shard = i16::from(EvalShardState::Failed),
     ),
-        params = [NewUuid, Now];
+        params = [ClusterJobId, Now];
 }
 
 #[derive(Debug, FromQueryResult)]

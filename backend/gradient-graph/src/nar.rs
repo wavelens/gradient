@@ -884,7 +884,7 @@ FROM jsonb_to_recordset($1::jsonb) AS r(
     upload_channel integer, uploading_member_project_id uuid, created_at timestamp)
 ON CONFLICT DO NOTHING
 "#,
-        params = [Text(r#"[{"id": "00000000-0000-7000-8000-000000000001", "cached_path": "00000000-0000-7000-8000-000000000002", "kind": 3, "created_at": "2026-01-01T00:00:00"}]"#)],
+        params = [Text(r#"[{"id": "00000000-0000-7000-8000-000000000001", "cached_path": "ffffffff-ffff-7fff-bfff-ffffffffffff", "kind": 3, "created_at": "2026-01-01T00:00:00"}]"#)],
         tier = Bulk;
 }
 

@@ -17,7 +17,7 @@ crate::sql! {
          VALUES ($1::uuid, $2::uuid, $3::timestamp) \
          ON CONFLICT (requested_by, cache) DO UPDATE SET sent_at = excluded.sent_at \
          WHERE mail.sent_at < $4::timestamp",
-        params = [NewUuid, NewUuid, Now, Now];
+        params = [UserId, CacheId, Now, Now];
 }
 
 pub async fn count_undecided_for_user<C: ConnectionTrait>(
