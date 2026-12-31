@@ -280,7 +280,8 @@ crate::sql! {
 
     RECOMPUTE_MISSING_RUNTIME_DEPS_SQL = "SELECT derivation, complete FROM recompute_missing_runtime_deps($1::text[])",
         params = [CachedPathHashes(64)],
-        tier = Bulk;
+        tier = Bulk,
+        flags = [Walk, DefaultWorkMem];
 
     DELETE_ALL_ROWS_FROM_DERIVATION_BUILD_PENDING_MISSING_RUNTIME_DEPS_RECHECK = "DELETE FROM derivation_build_pending_missing_runtime_deps_recheck",
         params = [],
@@ -383,6 +384,10 @@ pub async fn settle_store_paths(
         return Ok(Seeded::default());
     }
 
+    txn.execute_unprepared(crate::graph::walks::work_mem(
+        &RECOMPUTE_MISSING_RUNTIME_DEPS_SQL,
+    ))
+    .await?;
     let mut first_and_last: std::collections::BTreeMap<DerivationId, (bool, bool)> =
         std::collections::BTreeMap::new();
     let mut need_roots: BTreeSet<DerivationId> = BTreeSet::new();
@@ -1191,5 +1196,23 @@ mod tests {
             assert_eq!(builds, ["1", "1", "1"], "{start:?}");
             assert!(settled.complete.is_empty(), "{start:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn settle_store_paths_limits_work_mem_to_4mb() {
+        let db = gradient_fixtures::database::TestDatabase::create().await;
+        let connection = db.connection();
+        let txn = connection.begin().await.unwrap();
+        txn.execute_unprepared(crate::graph::walks::WALK_WORK_MEM)
+            .await
+            .unwrap();
+
+        settle_store_paths(&txn, &["5".repeat(32)]).await.unwrap();
+
+        txn.execute_unprepared("DO $$ BEGIN ASSERT current_setting('work_mem') = '4MB'; END $$")
+            .await
+            .unwrap();
+        txn.rollback().await.unwrap();
+        db.finish().await;
     }
 }
