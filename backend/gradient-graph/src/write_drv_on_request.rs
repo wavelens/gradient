@@ -4,6 +4,9 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
+
 use anyhow::Context as _;
 use futures::future::join_all;
 use gradient_db::DbContext;
@@ -12,6 +15,8 @@ use gradient_storage::{
 };
 use gradient_types::{ProjectId, StorePath, StorePathMapper};
 use gradient_util::nar::single_file_nar;
+use gradient_util::sync::Mutex;
+use tokio::sync::watch;
 
 use crate::read_derivation_from_trusted_nar::{
     StorePathVerifiedDerivationRecord, TrustedDerivationFiles,
@@ -19,6 +24,51 @@ use crate::read_derivation_from_trusted_nar::{
 use crate::{Graph, NarCommit, NarCommitContent, StoredContentProducer};
 
 const FILES_PER_CHUNK: usize = 64;
+
+#[derive(Default)]
+pub(crate) struct DrvWritesInProgress(Mutex<HashMap<String, watch::Receiver<bool>>>);
+
+struct DrvWriteGuard<'a> {
+    writes: &'a DrvWritesInProgress,
+    drv_path: &'a str,
+    saved: watch::Sender<bool>,
+}
+
+impl DrvWritesInProgress {
+    fn reserve_or_wait<'a>(
+        &'a self,
+        drv_paths: &[&'a str],
+    ) -> (
+        Vec<DrvWriteGuard<'a>>,
+        Vec<(&'a str, watch::Receiver<bool>)>,
+    ) {
+        let mut writes = self.0.lock();
+        let (mut reserved, mut written_by_others) = (Vec::new(), Vec::new());
+        for &drv_path in drv_paths {
+            match writes.entry(drv_path.to_owned()) {
+                Entry::Occupied(write) => {
+                    written_by_others.push((drv_path, write.get().clone()));
+                }
+                Entry::Vacant(free) => {
+                    let (saved, receiver) = watch::channel(false);
+                    free.insert(receiver);
+                    reserved.push(DrvWriteGuard {
+                        writes: self,
+                        drv_path,
+                        saved,
+                    });
+                }
+            }
+        }
+        (reserved, written_by_others)
+    }
+}
+
+impl Drop for DrvWriteGuard<'_> {
+    fn drop(&mut self) {
+        self.writes.0.lock().remove(self.drv_path);
+    }
+}
 
 pub async fn write_drv_on_request(
     graph: &Graph,
@@ -35,37 +85,61 @@ pub async fn write_drv_on_request(
         drv_paths,
     )
     .await?;
-    let readable: Vec<&str> = files.readable_derivation_files(drv_paths).collect();
+    let mut unsaved: Vec<&str> = files.readable_derivation_files(drv_paths).collect();
+    while !unsaved.is_empty() {
+        let mut written_by_others = Vec::new();
+        for chunk in unsaved.chunks(FILES_PER_CHUNK) {
+            let (reserved, others) = graph.drv_writes_in_progress.reserve_or_wait(chunk);
+            written_by_others.extend(others);
+            write_reserved_drvs(graph, ctx, mapper, &files, reserved).await?;
+        }
+        unsaved.clear();
+        for (drv_path, mut saved) in written_by_others {
+            if saved.wait_for(|saved| *saved).await.is_err() {
+                unsaved.push(drv_path);
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn write_reserved_drvs(
+    graph: &Graph,
+    ctx: &DbContext,
+    mapper: &StorePathMapper,
+    files: &TrustedDerivationFiles<'_, gradient_db::WorkerDb>,
+    reserved: Vec<DrvWriteGuard<'_>>,
+) -> anyhow::Result<()> {
     let warn = |drv_path: &str, error: &anyhow::Error| {
         tracing::warn!(
             "The server can't store derivation file {drv_path} as a cache object. Workers get no response for this path. {error:#}"
         );
     };
-    for chunk in readable.chunks(FILES_PER_CHUNK) {
-        let mut objects = Vec::with_capacity(chunk.len());
-        let mut commits = Vec::with_capacity(chunk.len());
-        for drv_path in chunk {
-            match prepare_drv_write(&files, mapper, drv_path).await {
-                Ok(Some(((key, nar), commit))) => {
-                    objects.push((key, nar.into()));
-                    commits.push(commit);
-                }
-                Ok(None) => {}
-                Err(error) => warn(drv_path, &error),
+    let mut objects = Vec::with_capacity(reserved.len());
+    let mut commits = Vec::with_capacity(reserved.len());
+    for write in reserved {
+        match prepare_drv_write(files, mapper, write.drv_path).await {
+            Ok(Some(((key, nar), commit))) => {
+                objects.push((key, nar.into()));
+                commits.push((write, commit));
             }
+            Ok(None) => {}
+            Err(error) => warn(write.drv_path, &error),
         }
-        ctx.storage
-            .nar_storage
-            .write_batch_and_sync(objects)
-            .await?;
-        join_all(commits.into_iter().map(|commit| async {
-            let drv_path = commit.store_path.clone();
-            if let Err(error) = graph.commit_nar(commit).await {
-                warn(&drv_path, &error);
-            }
-        }))
-        .await;
     }
+    ctx.storage
+        .nar_storage
+        .write_batch_and_sync(objects)
+        .await?;
+    join_all(commits.into_iter().map(|(write, commit)| async move {
+        match graph.commit_nar(commit).await {
+            Ok(_) => {
+                write.saved.send_replace(true);
+            }
+            Err(error) => warn(write.drv_path, &error),
+        }
+    }))
+    .await;
     Ok(())
 }
 

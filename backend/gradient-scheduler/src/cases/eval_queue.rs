@@ -35,7 +35,7 @@ use super::{
     w_network, w_network_eval, w_network_secrets, with_attr, with_output, with_references,
     x86_64_linux_vm_kind,
 };
-use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+use sea_orm::{ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, TransactionTrait};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -3455,6 +3455,77 @@ async fn a_requested_inline_drv_is_written_with_a_server_computed_store_path() {
             .await
             .unwrap()
     );
+
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn two_concurrent_requests_same_derivation_commit_once() {
+    let e1 = EvaluationId::now_v7();
+    let case = SchedulerCase::start(shape().evalq(e1).worker_registration(W1)).await;
+    let key = evaluating_derivations_on(&case, W1, e1).await;
+    let file = drv_file(A, A_OUT);
+    let reported = with_inline_bytes(&file, &file.text);
+    let (base, hash) = base_and_hash(&reported);
+    case.eval_result(&key, vec![reported]).await.unwrap();
+    let mut events = case.ctx.events.subscribe();
+
+    let requested = [base.as_str()];
+    tokio::join!(
+        request_drvs(&case, e1, &requested),
+        request_drvs(&case, e1, &requested)
+    );
+
+    assert!(case.cached_path(&hash).await.is_some());
+    let mut commits = 0;
+    while let Ok(envelope) = events.try_recv() {
+        commits += usize::from(matches!(
+            envelope.event,
+            gradient_types::events::Event::GraphNarCommitted(_)
+        ));
+    }
+    assert_eq!(commits, 1);
+
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn waiting_request_finishes_cancelled_derivation_write() {
+    let e1 = EvaluationId::now_v7();
+    let case = SchedulerCase::start(shape().evalq(e1).worker_registration(W1)).await;
+    let key = evaluating_derivations_on(&case, W1, e1).await;
+    let file = drv_file(A, A_OUT);
+    let reported = with_inline_bytes(&file, &file.text);
+    let (base, hash) = base_and_hash(&reported);
+    case.eval_result(&key, vec![reported]).await.unwrap();
+    let commit_pause = case.db.connection().begin().await.unwrap();
+    commit_pause
+        .execute_unprepared("LOCK TABLE cached_path IN SHARE MODE")
+        .await
+        .unwrap();
+
+    let requested = [base.as_str()];
+    let cancelled = tokio::time::timeout(
+        Duration::from_millis(500),
+        request_drvs(&case, e1, &requested),
+    );
+    let waiting = async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        request_drvs(&case, e1, &requested).await;
+    };
+    let resume_commits = async {
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        commit_pause.rollback().await.unwrap();
+    };
+    let (cancelled, waiting, ()) = tokio::join!(
+        cancelled,
+        tokio::time::timeout(Duration::from_secs(20), waiting),
+        resume_commits
+    );
+
+    assert!(cancelled.is_err());
+    waiting.expect("the second request writes the file");
+    assert!(case.cached_path(&hash).await.is_some());
 
     case.finish().await;
 }

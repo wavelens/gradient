@@ -100,6 +100,7 @@ pub struct Graph {
     last_check_times: tokio::sync::Mutex<self_heal::LastCheckTimes>,
     publish_failure_page_size_and_waiting_parent_builds:
         Mutex<PublishFailurePageSizeAndWaitingParentBuilds>,
+    drv_writes_in_progress: write_drv_on_request::DrvWritesInProgress,
     #[cfg(feature = "stub")]
     stub: bool,
 }
@@ -141,6 +142,7 @@ impl Graph {
             timed_out_check_progress: Default::default(),
             last_check_times: Default::default(),
             publish_failure_page_size_and_waiting_parent_builds: Default::default(),
+            drv_writes_in_progress: Default::default(),
             #[cfg(feature = "stub")]
             stub: false,
         })
@@ -157,6 +159,7 @@ impl Graph {
             timed_out_check_progress: Default::default(),
             last_check_times: Default::default(),
             publish_failure_page_size_and_waiting_parent_builds: Default::default(),
+            drv_writes_in_progress: Default::default(),
             stub: true,
         })
     }
