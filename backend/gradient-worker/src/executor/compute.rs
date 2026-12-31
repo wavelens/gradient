@@ -47,7 +47,8 @@ pub(super) struct RunningComputeJob<'a> {
     pub(super) outputs: Vec<upload::OutputNar<'a>>,
     pub(super) output_store_paths: Option<Vec<String>>,
     pub(super) download_tasks: JoinSet<()>,
-    pub(super) output_cache_entries: JoinSet<Result<Vec<CachedPath>>>,
+    output_cache_lookup: JoinSet<Result<Vec<CachedPath>>>,
+    output_cache_entries: Vec<CachedPath>,
     presence: Option<(NamedOutputs, NamedOutputs)>,
     last_read_output: Option<OutputToRead>,
     output_download_progress: Progress<BuildProgressSink>,
@@ -62,6 +63,25 @@ impl RunningComputeJob<'_> {
             self.presence = Some(split);
         }
         self.presence.clone().unwrap_or_default()
+    }
+
+    pub(super) fn start_output_cache_lookup(&mut self) {
+        let paths: Vec<_> = named_outputs(self.build)
+            .into_iter()
+            .map(|(_, path)| path)
+            .collect();
+        if !paths.is_empty() && self.output_cache_lookup.is_empty() {
+            let updater = self.updater.concurrent();
+            self.output_cache_lookup
+                .spawn(async move { updater.query_cached_paths(paths, Vec::new()).await });
+        }
+    }
+
+    pub(super) async fn wait_for_output_cache(&mut self) -> Result<Vec<CachedPath>> {
+        if let Some(entries) = self.output_cache_lookup.join_next().await {
+            self.output_cache_entries = entries??;
+        }
+        Ok(self.output_cache_entries.clone())
     }
 
     pub(super) fn read_output_paths(&self) -> Vec<String> {
@@ -190,7 +210,8 @@ impl JobExecutor {
             outputs: Vec::new(),
             output_store_paths: None,
             download_tasks: JoinSet::new(),
-            output_cache_entries: JoinSet::new(),
+            output_cache_lookup: JoinSet::new(),
+            output_cache_entries: Vec::new(),
             presence: None,
             last_read_output: None,
             output_download_progress,

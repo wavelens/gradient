@@ -9,8 +9,6 @@
 //! whole NAR before an upload can complete. Nothing can enter the local store and no fetch can
 //! reach anything below an output.
 
-use std::collections::HashSet;
-
 use std::sync::Arc;
 
 use anyhow::Result;
@@ -59,7 +57,6 @@ pub(crate) struct FetchedOutput {
 }
 
 pub(crate) trait UpstreamIo: Send {
-    fn have(&mut self, paths: Vec<String>) -> impl Future<Output = Result<HashSet<String>>> + Send;
     fn locate(&mut self, path: &str) -> impl Future<Output = Result<Option<CachedPath>>> + Send;
     fn download(
         &mut self,
@@ -72,12 +69,15 @@ pub(crate) trait UpstreamIo: Send {
 pub(crate) async fn substitute_outputs(
     mut io: impl UpstreamIo + 'static,
     outputs: &[(String, String)],
+    server_output_entries: &[CachedPath],
     mut progress: Progress<impl ProgressSink + Send + 'static>,
     download_tasks: &mut JoinSet<()>,
 ) -> Result<Vec<FetchedOutput>> {
     let mut downloads = Vec::new();
     let mut fetched = Vec::with_capacity(outputs.len());
-    for (name, store_path, upstream) in locate_missing(&mut io, outputs).await? {
+    for (name, store_path, upstream) in
+        locate_missing(&mut io, outputs, server_output_entries).await?
+    {
         let nar = match upstream {
             Some(upstream) => {
                 let (sender, running_download) = create_download_pair();
@@ -131,13 +131,14 @@ async fn download_output_nars(
 async fn locate_missing(
     io: &mut impl UpstreamIo,
     outputs: &[(String, String)],
+    server_output_entries: &[CachedPath],
 ) -> Result<Vec<(String, String, Option<CachedPath>)>> {
-    let have = io
-        .have(outputs.iter().map(|(_, path)| path.clone()).collect())
-        .await?;
     let mut located = Vec::with_capacity(outputs.len());
     for (name, path) in outputs {
-        let upstream = if have.contains(path) {
+        let stored = server_output_entries
+            .iter()
+            .any(|entry| entry.cached && entry.path == *path);
+        let upstream = if stored {
             None
         } else {
             Some(
@@ -196,18 +197,6 @@ impl RawNar {
 pub(crate) struct JobUpdaterIo(pub JobUpdater);
 
 impl UpstreamIo for JobUpdaterIo {
-    async fn have(&mut self, paths: Vec<String>) -> Result<HashSet<String>> {
-        let sizes = vec![None; paths.len()];
-        Ok(self
-            .0
-            .query_push(paths, sizes)
-            .await?
-            .into_iter()
-            .filter(|cp| cp.cached)
-            .map(|cp| cp.path)
-            .collect())
-    }
-
     async fn locate(&mut self, path: &str) -> Result<Option<CachedPath>> {
         self.0.query_upstream(path.to_owned()).await
     }
@@ -243,20 +232,13 @@ mod tests {
     use std::collections::BTreeMap;
 
     struct Fake {
-        have: HashSet<String>,
+        server_output_entries: Vec<CachedPath>,
         upstream: BTreeMap<String, CachedPath>,
         bodies: BTreeMap<String, Vec<u8>>,
         downloads: Arc<Mutex<Vec<String>>>,
     }
 
     impl UpstreamIo for Fake {
-        async fn have(&mut self, paths: Vec<String>) -> Result<HashSet<String>> {
-            Ok(paths
-                .into_iter()
-                .filter(|p| self.have.contains(p))
-                .collect())
-        }
-
         async fn locate(&mut self, path: &str) -> Result<Option<CachedPath>> {
             Ok(self.upstream.get(path).cloned())
         }
@@ -298,7 +280,7 @@ mod tests {
 
     fn fake(path: &str, nar_hash: &str, references: &[&str]) -> Fake {
         Fake {
-            have: HashSet::new(),
+            server_output_entries: Vec::new(),
             upstream: BTreeMap::from([(path.to_owned(), upstream(path, nar_hash, references))]),
             bodies: BTreeMap::from([(
                 path.to_owned(),
@@ -314,7 +296,9 @@ mod tests {
         progress: Progress<impl ProgressSink + Send + 'static>,
     ) -> Result<Vec<FetchedOutput>> {
         let mut download_tasks = JoinSet::new();
-        let fetched = substitute_outputs(io, outputs, progress, &mut download_tasks).await?;
+        let entries = io.server_output_entries.clone();
+        let fetched =
+            substitute_outputs(io, outputs, &entries, progress, &mut download_tasks).await?;
         download_tasks.join_all().await;
         Ok(fetched)
     }
@@ -324,7 +308,7 @@ mod tests {
     #[tokio::test]
     async fn an_output_already_in_our_cache_is_neither_located_nor_fetched() {
         let mut io = fake(OUT, &sha256_nix32(&nar()), &[]);
-        io.have.insert(OUT.to_owned());
+        io.server_output_entries.push(upstream(OUT, "", &[]));
 
         let downloads = Arc::clone(&io.downloads);
         let fetched = fetch_outputs_from_fake_cache(
@@ -343,7 +327,7 @@ mod tests {
     async fn progress_counts_only_what_is_fetched_against_the_declared_sizes() {
         const CACHED: &str = "/nix/store/cccccccccccccccccccccccccccccccc-dev";
         let mut io = fake(OUT, &sha256_nix32(&nar()), &[]);
-        io.have.insert(CACHED.to_owned());
+        io.server_output_entries.push(upstream(CACHED, "", &[]));
         let body_len = io.bodies[OUT].len() as u64;
         io.upstream.get_mut(OUT).unwrap().file_size = Some(body_len);
         let sent = Arc::new(Mutex::new(Recorded::default()));

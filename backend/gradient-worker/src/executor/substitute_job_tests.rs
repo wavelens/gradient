@@ -11,6 +11,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use anyhow::Result;
@@ -26,7 +27,7 @@ use gradient_wire::types::{
     PresignedMultipart, UploadMetadata, UploadOutcome,
 };
 use gradient_worker_client::connection::{ProtoConnection, ProtoReader};
-use gradient_worker_client::correlation::{CacheWaiters, deliver_cache_reply};
+use gradient_worker_client::correlation::{CacheQueryError, CacheWaiters, deliver_cache_reply};
 use gradient_worker_client::nar::sha256_nix32;
 use gradient_worker_client::nar_recv::NarReceiver;
 use gradient_worker_client::upload::UploadClient;
@@ -75,6 +76,7 @@ struct EndToEndTestSetup {
     fake_download_semaphore: Arc<Semaphore>,
     upload_replies: Arc<Mutex<VecDeque<UploadReply>>>,
     received: Arc<Mutex<Vec<ClientMessage>>>,
+    queries_left_to_fail: Arc<AtomicUsize>,
     http_url: String,
     server_url: String,
     staged: tempfile::TempDir,
@@ -216,6 +218,7 @@ async fn answer_worker_messages(
     upstream: Arc<Mutex<HashMap<String, FakeBuildOutput>>>,
     upload_replies: Arc<Mutex<VecDeque<UploadReply>>>,
     received: Arc<Mutex<Vec<ClientMessage>>>,
+    queries_left_to_fail: Arc<AtomicUsize>,
 ) {
     let mut open = HashMap::new();
     let mut chunk_bytes: HashMap<u64, u64> = HashMap::new();
@@ -243,6 +246,22 @@ async fn answer_worker_messages(
             outcome,
         };
         let answer = match msg {
+            ClientMessage::CacheQuery {
+                query_id,
+                external: false,
+                ..
+            } if queries_left_to_fail
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                    left.checked_sub(1)
+                })
+                .is_ok() =>
+            {
+                Some(ServerMessage::CacheError {
+                    query_id,
+                    message: "database under load".to_owned(),
+                    answer_too_large: false,
+                })
+            }
             ClientMessage::CacheQuery {
                 query_id,
                 paths,
@@ -320,6 +339,17 @@ fn deliver_answers(mut reader: ProtoReader, uploads: UploadClient, waiters: Cach
                 ServerMessage::CacheStatus { query_id, cached } => {
                     deliver_cache_reply(&waiters, &query_id, Ok(cached));
                 }
+                ServerMessage::CacheError {
+                    query_id,
+                    message,
+                    answer_too_large,
+                } => {
+                    let error = CacheQueryError {
+                        message,
+                        answer_too_large,
+                    };
+                    deliver_cache_reply(&waiters, &query_id, Err(error));
+                }
                 msg => uploads.deliver(msg),
             }
         }
@@ -332,6 +362,7 @@ impl EndToEndTestSetup {
         let fake_download_semaphore = Arc::new(Semaphore::new(0));
         let upload_replies: Arc<Mutex<VecDeque<UploadReply>>> = Arc::default();
         let received: Arc<Mutex<Vec<ClientMessage>>> = Arc::default();
+        let queries_left_to_fail: Arc<AtomicUsize> = Arc::default();
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let http_url = format!("http://{}", listener.local_addr().unwrap());
@@ -351,6 +382,7 @@ impl EndToEndTestSetup {
         let (outputs, replies, messages) =
             (upstream.clone(), upload_replies.clone(), received.clone());
         let fake_http_url = http_url.clone();
+        let query_failures = Arc::clone(&queries_left_to_fail);
         tokio::spawn(async move {
             loop {
                 let conn = server.accept().await;
@@ -360,6 +392,7 @@ impl EndToEndTestSetup {
                     outputs.clone(),
                     replies.clone(),
                     messages.clone(),
+                    Arc::clone(&query_failures),
                 ));
             }
         });
@@ -369,6 +402,7 @@ impl EndToEndTestSetup {
             fake_download_semaphore,
             upload_replies,
             received,
+            queries_left_to_fail,
             http_url,
             server_url,
             staged: tempfile::tempdir().unwrap(),
@@ -723,6 +757,38 @@ async fn a_small_output_is_uploaded_after_its_download() {
     job.await.unwrap().unwrap();
 
     assert_eq!(setup.accepted_upload_bytes(), noise(4 * MIB));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn upstream_copy_job_sends_one_output_query_and_lookup() {
+    let setup = EndToEndTestSetup::new().await;
+    setup.add_upstream_output("out", &noise(1024), &[FakeCacheReply::Whole]);
+
+    let job = setup.spawn_copy_outputs_job().await;
+    job.await.unwrap().unwrap();
+
+    let count_queries = |external_lookup| {
+        setup
+            .received_message_positions_matching(|m| {
+                matches!(m, ClientMessage::CacheQuery { external, .. } if *external == external_lookup)
+            })
+            .len()
+    };
+    assert_eq!(count_queries(false), 1);
+    assert_eq!(count_queries(true), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn copy_job_output_query_error_is_transient() {
+    let setup = EndToEndTestSetup::new().await;
+    let path = setup.add_upstream_output("out", &noise(1024), &[FakeCacheReply::NotFound]);
+    setup.edit_upstream_output(&path, |output| output.narinfo.cached = false);
+    setup.queries_left_to_fail.store(1, Ordering::SeqCst);
+
+    assert_eq!(
+        setup.run_failing_copy_job().await,
+        (BuildFailureKind::Transient, Vec::new())
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

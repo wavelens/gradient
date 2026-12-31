@@ -53,7 +53,6 @@ use gradient_wire::messages::{
 use gradient_wire::types::{ExecInventory, ExecJob, WarmGuests};
 use gradient_worker_client::throughput::{ActiveTransfer, UPLOAD};
 use tokio::sync::oneshot;
-use tokio::task::JoinSet;
 use tracing::instrument;
 
 use gradient_wire::messages::JobPhase;
@@ -897,24 +896,30 @@ impl JobExecutor {
             .collect())
     }
 
-    pub(super) async fn substitute<'a>(
+    async fn substitute<'a>(
         &'a self,
-        build: &BuildSpec,
+        job: &mut compute::RunningComputeJob<'_>,
         realised: Vec<(String, String)>,
         missing: &[(String, String)],
-        updater: &mut JobUpdater,
-        gc_handles: &mut Vec<GcRootHandle>,
-        download_tasks: &mut JoinSet<()>,
     ) -> Result<Vec<upload::OutputNar<'a>>> {
+        let build = job.build;
         for (_, path) in &realised {
-            gc_handles.push(self.gcroots.add(path).await);
+            job.gc_handles.push(self.gcroots.add(path).await);
         }
 
+        let lookup_wait = job.updater.phase(JobPhase::CacheQueryWait);
+        let server_output_entries = job
+            .wait_for_output_cache()
+            .await
+            .map_err(|e| failure::classify_substitute_failure(&build.build_id, e))?;
+        drop(lookup_wait);
         let fetched = substitute::substitute_outputs(
-            substitute::JobUpdaterIo(updater.concurrent()),
+            substitute::JobUpdaterIo(job.updater.concurrent()),
             missing,
-            updater.build_progress(build.build_id.clone(), BuildProgressPhase::Download),
-            download_tasks,
+            &server_output_entries,
+            job.updater
+                .build_progress(build.build_id.clone(), BuildProgressPhase::Download),
+            &mut job.download_tasks,
         )
         .await
         .map_err(|e| failure::classify_substitute_failure(&build.build_id, e))?;
@@ -932,7 +937,7 @@ impl JobExecutor {
                 products: Vec::new(),
             }
         }));
-        updater
+        job.updater
             .report_build_output(build.build_id.clone(), reported, None, true, false)
             .await?;
 
