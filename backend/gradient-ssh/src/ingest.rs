@@ -21,8 +21,9 @@ use gradient_proto::import::{
 };
 use gradient_storage::admission::{HeldPermit, ObjectKey};
 use gradient_storage::{
-    ClientClaimedNarUploadHashesAndSizes, ServerComputedNarAndCompressedFileHashesAndSizes,
-    UploadedStorePathAndContentAddress, verify_zstd_nar_stream_sha256_and_sizes_against_claims,
+    ClientClaimedNarUploadHashesAndSizes, LOCKED_FILE_EXTENSION,
+    ServerComputedNarAndCompressedFileHashesAndSizes, UploadedStorePathAndContentAddress,
+    verify_zstd_nar_stream_sha256_and_sizes_against_claims,
 };
 use gradient_types::events::cache::NarSigned;
 use gradient_types::permissions::Permission;
@@ -99,7 +100,10 @@ pub async fn stage(
     let announced = info.nar_hash.as_sri().to_string();
     let dir = handles.db.config.server.nar_upload_partial_dir();
     tokio::fs::create_dir_all(&dir).await?;
-    let file = tempfile::NamedTempFile::new_in(&dir)?;
+    let file = tempfile::Builder::new()
+        .suffix(&format!(".{LOCKED_FILE_EXTENSION}"))
+        .tempfile_in(&dir)?;
+    file.as_file().try_lock()?;
     let (nar_hash, nar_size, file_hash, file_size) =
         compress_into(session, reader, file.path(), info.nar_size).await?;
     anyhow::ensure!(
@@ -783,6 +787,71 @@ mod tests {
             2,
             "No signature and no storage limit check. Only one read per upload: {log:?}"
         );
+    }
+
+    async fn backdate_files_and_clean(directory: &Path) -> Vec<std::ffi::OsString> {
+        let files = || std::fs::read_dir(directory).unwrap().map(Result::unwrap);
+        for file in files() {
+            std::fs::File::options()
+                .write(true)
+                .open(file.path())
+                .unwrap()
+                .set_modified(std::time::SystemTime::now() - Duration::from_secs(7200))
+                .unwrap();
+        }
+        gradient_storage::PartialStore::new(directory)
+            .unwrap()
+            .gc(Duration::from_secs(3600))
+            .await
+            .unwrap();
+        files().map(|file| file.file_name()).collect()
+    }
+
+    #[tokio::test]
+    async fn the_file_of_an_upload_is_deleted_after_a_server_crash() {
+        let session = session(
+            mock_database_with_no_cached_path_and_no_producer_cache(),
+            mask_from(&[Permission::TriggerEvaluation]),
+        )
+        .await;
+        let directory = session.handles.db.config.server.nar_upload_partial_dir();
+        let Pending::New(staged) = stage(&session, &info(NAR), NAR).await.unwrap() else {
+            panic!("the path is new");
+        };
+        staged.file.into_temp_path().keep().unwrap();
+        std::fs::write(directory.join("notes"), b"foreign").unwrap();
+        assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 2);
+
+        assert_eq!(backdate_files_and_clean(&directory).await, ["notes"]);
+    }
+
+    #[tokio::test]
+    async fn a_running_upload_keeps_its_old_file() {
+        let session = session(
+            mock_database_with_no_cached_path_and_no_producer_cache(),
+            mask_from(&[Permission::TriggerEvaluation]),
+        )
+        .await;
+        let directory = session.handles.db.config.server.nar_upload_partial_dir();
+        let nar = single_file_nar(b"hello", false);
+        let info = info(&nar);
+        let (holder, mut admitted) = session.handles.upload_admission.open_session("holder");
+        holder.request(1, ObjectKey::Nar(info.path.hash().to_owned()), 1, false);
+        let Some(Admitted { permit, .. }) = admitted.recv().await else {
+            panic!("the holder leads the path");
+        };
+        let waiting = stage(&session, &info, nar.as_slice());
+        tokio::pin!(waiting);
+        let turn = tokio::time::timeout(Duration::from_millis(200), &mut waiting).await;
+        assert!(turn.is_err(), "the upload waits for its turn");
+        assert_eq!(backdate_files_and_clean(&directory).await.len(), 1);
+        drop(permit);
+
+        let staged = waiting.await.unwrap();
+
+        assert_eq!(backdate_files_and_clean(&directory).await.len(), 1);
+        commit(&session, &info, staged).await.unwrap();
+        assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 0);
     }
 
     const OTHER_ORIGINAL_HASH: &str = "abcdfghijklmnpqrsvwxyz0123456789";
