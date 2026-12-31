@@ -2035,6 +2035,48 @@ async fn split_with_one_worker_waits_until_place_deadline_then_stores_slow_time(
 }
 
 #[tokio::test]
+async fn split_retry_budget_across_restarts() {
+    for planned in [false, true] {
+        let (c, e1, _) = cluster_ids();
+        let mut case = SchedulerCase::start(split_of_three(c, e1)).await;
+        let mut stopped = Vec::new();
+        store_only_task_one_worker_time(&case).await;
+        for attempts in 1..=3 {
+            two_workers_accept_member_jobs(&case).await;
+            if planned && attempts == 1 {
+                record_single_shard_eval(&case, &eval_key(e1)).await;
+            }
+            expire_split_evaluations(&case).await;
+            let next = case.second_instance().await;
+            case.write_stopped_instance_unlocked().await;
+            next.run_dead_instance_pass().await;
+            stopped.push(std::mem::replace(&mut case, next));
+            case.assign_queued_evals().await;
+            case.plan_clusters().await;
+
+            let waiting = case
+                .db
+                .rows::<cluster_job::Entity>()
+                .await
+                .into_iter()
+                .find(|row| row.dissolve_after > Some(gradient_types::now()))
+                .map(|row| (row.status, row.attempts));
+            let expected = (attempts < 3).then_some((ClusterJobStatus::Queued, attempts));
+            assert_eq!(waiting, expected, "planned {planned}");
+        }
+
+        assert!(split_indexes(&case, c).await.is_empty());
+        case.connect(W1, w_network_eval()).await;
+        let assignment = assign_one_normal_job_to_w1(&case).await;
+        assert_eq!(assignment.job_id(), eval_key(e1));
+        case.finish().await;
+        for server in stopped {
+            server.finish().await;
+        }
+    }
+}
+
+#[tokio::test]
 async fn failed_split_starts_again_on_one_worker_with_all_database_writes_or_none() {
     for (block_write, allow_write) in [
         (

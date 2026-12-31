@@ -8,6 +8,7 @@ use super::membership::{abort_dead_queued_clusters, dead_member_of_cluster};
 use crate::eval_costs::{load_eval_costs, record_last_five_times};
 use crate::scheduling::assignment_record::abandon_open_returning_keys;
 use crate::server_instance::find_other_running_servers;
+use chrono::NaiveDateTime;
 use gradient_entity::cluster_attempt::{
     ClusterAttemptOutcome, Column as CClusterAttempt, Entity as EClusterAttempt,
 };
@@ -82,6 +83,18 @@ fn counted_outside_budget() -> Expr {
     Expr::col(CClusterJob::AttemptsOutsideBudget).add(1)
 }
 
+fn dissolve_after_for_requeue(now: NaiveDateTime, renew: Expr) -> Result<Expr, DbErr> {
+    let place_deadline = chrono::TimeDelta::from_std(SPLIT_PLACE_TIMEOUT)
+        .map_err(|e| DbErr::Custom(e.to_string()))?;
+    let is_split = Expr::col(CClusterJob::DissolveAfter).is_not_null();
+
+    Ok(
+        Expr::case(is_split.and(renew), Expr::value(now + place_deadline))
+            .finally(Expr::col(CClusterJob::DissolveAfter))
+            .into(),
+    )
+}
+
 fn split_planned_at() -> SelectStatement {
     Query::select()
         .expr(Expr::val(1))
@@ -99,8 +112,6 @@ pub async fn requeue_cluster_job<C: ConnectionTrait>(
     requeue: Requeue,
 ) -> Result<bool, DbErr> {
     let now = gradient_types::now();
-    let place_deadline = chrono::TimeDelta::from_std(SPLIT_PLACE_TIMEOUT)
-        .map_err(|e| DbErr::Custom(e.to_string()))?;
     let update = EClusterJob::update_many()
         .col_expr(
             CClusterJob::Status,
@@ -109,12 +120,7 @@ pub async fn requeue_cluster_job<C: ConnectionTrait>(
         .col_expr(CClusterJob::UpdatedAt, Expr::value(now))
         .col_expr(
             CClusterJob::DissolveAfter,
-            Expr::case(
-                Expr::exists(split_planned_at()),
-                Expr::value(now + place_deadline),
-            )
-            .finally(Expr::col(CClusterJob::DissolveAfter))
-            .into(),
+            dissolve_after_for_requeue(now, Expr::value(true))?,
         )
         .filter(CClusterJob::Id.eq(cluster))
         .filter(CClusterJob::Status.eq(ClusterJobStatus::Running))
@@ -750,13 +756,19 @@ async fn close_attempts_for_requeue<C: ConnectionTrait>(
         .exec(conn)
         .await?
         .rows_affected;
+    let now = gradient_types::now();
+    let renew_wait = Expr::col(CClusterJob::Attempts).lte(Expr::col(CClusterJob::RetryBudget));
     let requeued = EClusterJob::update_many()
         .col_expr(
             CClusterJob::Status,
             Expr::value(i16::from(ClusterJobStatus::Queued)),
         )
         .col_expr(CClusterJob::AttemptsOutsideBudget, counted_outside_budget())
-        .col_expr(CClusterJob::UpdatedAt, Expr::value(gradient_types::now()))
+        .col_expr(CClusterJob::UpdatedAt, Expr::value(now))
+        .col_expr(
+            CClusterJob::DissolveAfter,
+            dissolve_after_for_requeue(now, renew_wait)?,
+        )
         .filter(CClusterJob::Id.is_in(clusters.iter().copied()))
         .filter(CClusterJob::Status.eq(ClusterJobStatus::Running))
         .filter(
@@ -1104,7 +1116,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn only_a_requeued_split_with_planned_shards_gets_a_fresh_place_deadline() {
+    async fn all_retried_splits_get_fresh_place_deadline() {
         let (split, plain, evaluation) = (
             ClusterJobId::now_v7(),
             ClusterJobId::now_v7(),
@@ -1125,19 +1137,7 @@ mod tests {
             .into_database()
             .await;
         let conn = db.connection();
-        let deadline = async || {
-            db.find::<EClusterJob>(split)
-                .await
-                .and_then(|row| row.dissolve_after)
-                .expect("the split keeps a deadline")
-        };
 
-        let requeued = requeue_cluster_job(&conn, split, Requeue::WithinBudget).await;
-        assert!(requeued.expect("requeue"));
-        assert!(deadline().await < gradient_types::now());
-
-        db.execute("UPDATE cluster_job SET status = 1").await;
-        db.execute("UPDATE eval_split SET planned_at = now()").await;
         for cluster in [split, plain] {
             let requeued = requeue_cluster_job(&conn, cluster, Requeue::WithinBudget).await;
             assert!(requeued.expect("requeue"));
@@ -1149,7 +1149,8 @@ mod tests {
                 .expect("dissolve"),
             []
         );
-        assert!(deadline().await > gradient_types::now());
+        let split_row = db.find::<EClusterJob>(split).await.expect("the split");
+        assert!(split_row.dissolve_after > Some(gradient_types::now()));
         let plain_row = db.find::<EClusterJob>(plain).await.expect("the cluster");
         assert_eq!(plain_row.dissolve_after, None);
         db.finish().await;
