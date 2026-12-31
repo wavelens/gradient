@@ -288,7 +288,7 @@ pub(crate) async fn build_executor(config: &WorkerConfig) -> Result<JobExecutor>
 
 fn open_rust_output_folder(config: &WorkerConfig) -> Option<RustOutputFolder> {
     let folder = config.build.compile_cache_dir.clone()?;
-    RustOutputFolder::open(folder, config.build.max_compiler_cache_mb)
+    RustOutputFolder::open(folder, config.build.max_compile_cache_mb)
         .inspect_err(|error| {
             warn!(%error, "Opening the folder for the compile cache failed. Builds run without a cache.");
         })

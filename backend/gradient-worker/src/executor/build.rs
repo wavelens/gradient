@@ -174,7 +174,7 @@ impl ParsedDerivation {
         drv_path: &str,
         abort: &super::AbortSignal,
     ) -> Result<Option<IncrementalBuildInputs>, BuildError> {
-        let mut folder_names = cache.cache_folder_names.iter().chain(&cache.cache_dir);
+        let mut folder_names = cache.read_folder_names.iter().chain(&cache.save_folder);
         if !folder_names.all(|name| is_valid_folder_name(name)) {
             warn!(drv = %drv_path, "the server sent an invalid folder name for the compile cache, building without it");
             return Ok(None);
@@ -198,8 +198,8 @@ impl ParsedDerivation {
             return Ok(None);
         };
         let folder_of = |name: &String| format!("{name}-{package}");
-        let start_from: Vec<String> = cache.cache_folder_names.iter().map(folder_of).collect();
-        let save_to = cache.cache_dir.as_ref().map(folder_of);
+        let start_from: Vec<String> = cache.read_folder_names.iter().map(folder_of).collect();
+        let save_to = cache.save_folder.as_ref().map(folder_of);
         let copy = unless_aborted(
             abort,
             output_folder.copy_latest_saved_output(&start_from, save_to.as_deref()),
@@ -1286,8 +1286,8 @@ mod tests {
                     task: BuildSpec {
                         drv_path: store_path('d', "hello-1.0.drv"),
                         compile_cache: Some(CompileCache {
-                            cache_folder_names: vec!["pr1".to_owned(), "main".to_owned()],
-                            cache_dir: Some("pr1".to_owned()),
+                            read_folder_names: vec!["pr1".to_owned(), "main".to_owned()],
+                            save_folder: Some("pr1".to_owned()),
                             incremental: true,
                         }),
                         ..BuildSpec::default()
@@ -1297,9 +1297,9 @@ mod tests {
 
             async fn save_as(&mut self, folder: &str) {
                 let cache = self.task.compile_cache.as_mut().unwrap();
-                let earlier = cache.cache_dir.replace(folder.to_owned());
+                let earlier = cache.save_folder.replace(folder.to_owned());
                 self.finish(success(SuccessStatus::Built)).await.unwrap();
-                self.task.compile_cache.as_mut().unwrap().cache_dir = earlier;
+                self.task.compile_cache.as_mut().unwrap().save_folder = earlier;
             }
 
             async fn build(
@@ -1454,7 +1454,7 @@ mod tests {
         async fn build_without_a_folder_to_save_to_saves_nothing() {
             let mut test = SavedOutputTest::new().await;
             test.save_as("main").await;
-            test.task.compile_cache.as_mut().unwrap().cache_dir = None;
+            test.task.compile_cache.as_mut().unwrap().save_folder = None;
             let built = test.finish(success(SuccessStatus::Built)).await.unwrap();
             assert!(built.used_compile_cache);
             assert_eq!(test.saved_builds(), ["1"]);
@@ -1584,11 +1584,11 @@ mod tests {
 
         #[tokio::test]
         async fn invalid_folder_names_turn_the_cache_off() {
-            for (name, cache_dir) in [("../x", Some("main")), ("main", Some("../x"))] {
+            for (name, save_folder) in [("../x", Some("main")), ("main", Some("../x"))] {
                 let mut test = SavedOutputTest::new().await;
                 test.task.compile_cache = Some(CompileCache {
-                    cache_folder_names: vec![name.to_owned()],
-                    cache_dir: cache_dir.map(str::to_owned),
+                    read_folder_names: vec![name.to_owned()],
+                    save_folder: save_folder.map(str::to_owned),
                     incremental: false,
                 });
                 let built = test.finish(success(SuccessStatus::Built)).await.unwrap();

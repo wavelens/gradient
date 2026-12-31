@@ -1917,8 +1917,8 @@ fn compile_cache_fields_round_trip_at_v80_and_default_at_v79() {
 
     let spec = BuildSpec {
         compile_cache: Some(CompileCache {
-            cache_folder_names: vec!["pr1".into(), "main".into()],
-            cache_dir: Some("pr1".into()),
+            read_folder_names: vec!["pr1".into(), "main".into()],
+            save_folder: Some("pr1".into()),
             incremental: true,
         }),
         ..Default::default()

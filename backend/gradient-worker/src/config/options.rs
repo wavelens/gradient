@@ -351,7 +351,7 @@ pub struct BuildArgs {
     /// recently used files first and can delete files unused for 14 days. Set `0` to remove the
     /// size limit.
     #[arg(default_value_t = 100 * 1024)]
-    pub max_compiler_cache_mb: u64,
+    pub max_compile_cache_mb: u64,
 }
 
 #[config_group("nar", env = "worker_nar")]

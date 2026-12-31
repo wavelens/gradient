@@ -494,9 +494,9 @@
   },
   {
     "group": "build",
-    "field": "max_compiler_cache_mb",
-    "flag": "build-max-compiler-cache-mb",
-    "env": "GRADIENT_WORKER_BUILD_MAX_COMPILER_CACHE_MB",
+    "field": "max_compile_cache_mb",
+    "flag": "build-max-compile-cache-mb",
+    "env": "GRADIENT_WORKER_BUILD_MAX_COMPILE_CACHE_MB",
     "type": "u64",
     "description": "Maximum total size of all saved compiler files (MiB). The worker can delete the least\nrecently used files first and can delete files unused for 14 days. Set `0` to remove the\nsize limit.",
     "default": "102400",

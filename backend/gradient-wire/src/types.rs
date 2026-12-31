@@ -475,8 +475,8 @@ pub struct BuildSpec {
 
 #[derive(Proto, Debug, Clone, PartialEq, Default)]
 pub struct CompileCache {
-    pub cache_folder_names: Vec<String>,
-    pub cache_dir: Option<String>,
+    pub read_folder_names: Vec<String>,
+    pub save_folder: Option<String>,
     pub incremental: bool,
 }
 
