@@ -241,6 +241,13 @@
             </div>
           }
         } @else if (view() === 'info') {
+          @if (job.latest_comment; as comment) {
+            <div class="log-header">
+              <span class="log-header-title">Comment</span>
+              <gr-label-help doc="exec/pull-requests/#pull-request-comment" title="About the comment" />
+            </div>
+            <pre class="latest-comment" data-testid="exec-job-latest-comment">{{ comment }}</pre>
+          }
           <div class="log-header">
             <span class="log-header-title">Requested</span>
           </div>

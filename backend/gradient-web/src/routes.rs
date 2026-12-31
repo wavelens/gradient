@@ -374,6 +374,7 @@ pub(crate) fn auth_api(limits: &BodyLimits) -> OpenApiRouter<Arc<ServerState>> {
                 .routes(routes!(builds::actions::post_build_retry))
                 .routes(routes!(exec_jobs::actions::post_exec_job_abort))
                 .routes(routes!(exec_jobs::actions::post_exec_job_run))
+                .routes(routes!(exec_jobs::comment::put_exec_job_comment))
                 .routes(routes!(
                     exec_jobs::actions::post_exec_job_keep_vm_running,
                     exec_jobs::actions::delete_exec_job_keep_vm_running

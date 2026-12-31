@@ -48,7 +48,7 @@ flowchart LR
 | List | Routes |
 |---|---|
 | `JOB_READ_ROUTES` | The exact `GET` and `HEAD` routes to read projects, their tasks, evaluations, builds and exec jobs. Project settings and exec job terminals (`/exec/{job}/shell`, `/console`, `/forward`) don't appear here. |
-| `JOB_WRITE_ROUTES` | The `/build-requests/*` upload and dispatch routes, `POST /evals/{evaluation}/builds`, `/builds/{build}/log`, `/tasks/{project}/{task}/evaluate`, `/tasks/{project}/{task}/pull-requests` |
+| `JOB_WRITE_ROUTES` | The `/build-requests/*` upload and dispatch routes, `POST /evals/{evaluation}/builds`, `/builds/{build}/log`, `/tasks/{project}/{task}/evaluate`, `/tasks/{project}/{task}/pull-requests` and `PUT /exec/{job}/comment` |
 
 - `project` path parameters match the job's project name or ID only. `task` parameters match its task name or ID only.
 - Build requests with a job token get their own job as `evaluation.parent_exec_job`. No job can claim a different parent.
@@ -82,6 +82,14 @@ The first step of the in-job endpoint is a check for the active `open_pr` action
 - The base is `base` from the request, else the default branch of the repository.
 - Job callers use the commit of their evaluation as the start commit. User callers pass `commit`. Requests without both end with `400` and `commit is required outside an exec job`.
 - Requests without a branch get `default_branch_name`: `gradient/<first 8 hex of the job id>/<first 8 hex of sha256 over the sorted touched paths>`. Equal paths reach the same pull request.
+
+## Pull Request Comment
+
+- `PUT /exec/{job}/comment` can accept only the job token of that job. `save_and_queue_comment` can store text in `exec_job_comment`, one row per job.
+- Evaluations of branch `pull/<number>` can also queue `PullRequestCommentDelivery` in the same transaction. The target fields are the task, pull request number and entry point.
+- Deliveries read the text at post time. They prefer the latest job with text.
+- `exec_app_comment` can hold the comment ID from the Git host and the time of the last request (`last_request_at`). Rejected requests count too.
+- Edits within 10 seconds of the last request end with `Outcome::Waiting`. The delivery can wait for the remaining time. This wait is not a failed attempt. Other deliveries to that Git host continue.
 
 ## Exec Events in Actions
 

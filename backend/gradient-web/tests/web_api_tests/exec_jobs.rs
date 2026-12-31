@@ -12,7 +12,8 @@ use gradient_entity::ids::{
     ExecJobId, TaskId,
 };
 use gradient_entity::{
-    entry_point, exec_job, exec_job_attempt, exec_job_output, exec_job_phase, project_access, role,
+    entry_point, exec_job, exec_job_attempt, exec_job_comment, exec_job_output, exec_job_phase,
+    project_access, role,
 };
 use gradient_fixtures::ids::{project_id, task_id};
 use gradient_fixtures::mock::mock_db;
@@ -181,7 +182,8 @@ fn in_cluster(db: MockDatabase, cluster: ClusterJobId) -> MockDatabase {
 async fn an_exec_job_shows_its_wait_reason_and_attempts() {
     let db = with_job(mock_db(), ExecJobStatus::Queued)
         .append_query_results([vec![public_project()]])
-        .append_query_results([Vec::<exec_job_output::Model>::new()]);
+        .append_query_results([Vec::<exec_job_output::Model>::new()])
+        .append_query_results([Vec::<exec_job_comment::Model>::new()]);
     let db = without_timeline_or_cluster(db);
 
     let res = make_test_server(db.into_connection())
@@ -208,7 +210,8 @@ async fn a_started_exec_job_names_the_worker_of_its_attempt() {
     let (db, auth) = signed_in_as(superuser());
     let db = with_job(db, ExecJobStatus::Running)
         .append_query_results([vec![public_project()]])
-        .append_query_results([Vec::<exec_job_output::Model>::new()]);
+        .append_query_results([Vec::<exec_job_output::Model>::new()])
+        .append_query_results([Vec::<exec_job_comment::Model>::new()]);
     let db = without_timeline_or_cluster(db);
 
     let res = make_test_server(db.into_connection())
@@ -478,6 +481,7 @@ async fn job_token_reading_exec_job_of_another_task_in_public_project_gets_404()
     )
     .append_query_results([vec![public_project()]])
     .append_query_results([Vec::<exec_job_output::Model>::new()])
+    .append_query_results([Vec::<exec_job_comment::Model>::new()])
     .append_query_results([Vec::<BTreeMap<String, sea_orm::Value>>::new()]);
     let db = without_timeline_or_cluster(db);
 
@@ -746,7 +750,9 @@ fn with_two_nodes_and_attempts(
 async fn a_two_node_job_lists_both_nodes() {
     let (db, auth) = signed_in_as(superuser());
     let db = without_timeline_or_cluster(
-        with_two_nodes(db).append_query_results([Vec::<exec_job_output::Model>::new()]),
+        with_two_nodes(db)
+            .append_query_results([Vec::<exec_job_output::Model>::new()])
+            .append_query_results([Vec::<exec_job_comment::Model>::new()]),
     );
 
     let res = make_test_server(db.into_connection())
@@ -771,7 +777,9 @@ async fn a_two_node_job_lists_both_nodes() {
 #[tokio::test]
 async fn a_node_row_id_answers_the_same_job() {
     let db = without_timeline_or_cluster(
-        with_two_nodes(mock_db()).append_query_results([Vec::<exec_job_output::Model>::new()]),
+        with_two_nodes(mock_db())
+            .append_query_results([Vec::<exec_job_output::Model>::new()])
+            .append_query_results([Vec::<exec_job_comment::Model>::new()]),
     );
 
     let res = make_test_server(db.into_connection())
@@ -788,7 +796,9 @@ async fn a_two_node_job_names_its_cluster_job() {
     let cluster = ClusterJobId::new(Uuid::from_u128(0xc1));
     let (db, auth) = signed_in_as(superuser());
     let db = in_cluster(
-        with_two_nodes(db).append_query_results([Vec::<exec_job_output::Model>::new()]),
+        with_two_nodes(db)
+            .append_query_results([Vec::<exec_job_output::Model>::new()])
+            .append_query_results([Vec::<exec_job_comment::Model>::new()]),
         cluster,
     );
 

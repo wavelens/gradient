@@ -6,6 +6,7 @@
 
 pub mod attempts;
 pub mod closure;
+pub mod comments;
 pub mod continuations;
 pub mod create;
 mod dependency_waits;

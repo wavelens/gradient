@@ -146,6 +146,9 @@ pub async fn handle(cmd: Commands, out: Output) {
                 if let Some(message) = &details.message {
                     out.human(message);
                 }
+                if let Some(comment) = &details.latest_comment {
+                    out.human(format!("Comment:\n{comment}"));
+                }
             }
             Err(e) => out.fail(e),
         },

@@ -453,6 +453,12 @@ describe('ExecJobPageComponent', () => {
     expect(root.querySelector('app-exec-job-info')?.textContent).toContain('2 CPUs · 500 MB memory · 2048 MB disk');
   });
 
+  it('shows the latest comment as plain text in the Info tab', () => {
+    const { fixture } = setup('running', undefined, { view: 'info' }, { ...job('running'), latest_comment: '**Step 2**\n<b>of 3</b>' });
+    const comment = (fixture.nativeElement as HTMLElement).querySelector('[data-testid="exec-job-latest-comment"]');
+    expect(comment?.textContent).toBe('**Step 2**\n<b>of 3</b>');
+  });
+
   it('keeps the entry point and the views outside the drawer for phones', () => {
     const { fixture } = setup('running');
     const row = (fixture.nativeElement as HTMLElement).querySelector('.phone-breadcrumb-and-view-tabs-row') as HTMLElement;

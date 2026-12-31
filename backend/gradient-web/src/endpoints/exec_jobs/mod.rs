@@ -5,6 +5,7 @@
  */
 
 pub mod actions;
+pub mod comment;
 pub mod log;
 pub mod metrics;
 pub mod outputs;
@@ -17,6 +18,7 @@ pub use self::actions::{
     delete_exec_job_keep_vm_running, post_exec_job_abort, post_exec_job_keep_vm_running,
     post_exec_job_run,
 };
+pub use self::comment::put_exec_job_comment;
 pub use self::log::get_exec_job_log;
 pub use self::outputs::{ExecJobOutputView, get_exec_job_output, list_exec_job_outputs};
 pub use self::pull_requests::{ExecJobPullRequestView, list_exec_job_pull_requests};
@@ -32,6 +34,7 @@ use crate::authorization::ApiKeyContext;
 use crate::error::{WebError, WebResult};
 use crate::refusal::{Refusal, RefusalStatus};
 use crate::resource::Resource;
+use gradient_ci::exec_job_comment::MAX_EXEC_JOB_COMMENT_BYTES;
 use gradient_db::WebDb;
 use gradient_db::exec_jobs::reads::{self, ExecJobDetail, ExecNodeDetail};
 use gradient_db::lookup::by_id;
@@ -43,6 +46,10 @@ pub(crate) enum ExecJobRefusal {
     Finished,
     #[error("no node {0} in this job")]
     NoSuchNode(u32),
+    #[error("only the job token of this exec job can set its comment")]
+    WrongJobToken,
+    #[error("The comment text must be between 1 and {MAX_EXEC_JOB_COMMENT_BYTES} bytes")]
+    TextSizeOutOfRange,
 }
 
 impl Refusal for ExecJobRefusal {
@@ -50,6 +57,8 @@ impl Refusal for ExecJobRefusal {
         match self {
             Self::Finished => RefusalStatus::Conflict,
             Self::NoSuchNode(_) => RefusalStatus::NotFound,
+            Self::WrongJobToken => RefusalStatus::Forbidden,
+            Self::TextSizeOutOfRange => RefusalStatus::BadRequest,
         }
     }
 }

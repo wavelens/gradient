@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use crate::api::{
-    AbortJobRequest, ExecJobLog, ExecJobOutputView, ExecJobPullRequestView, ExecJobResponse,
-    ExecJobSummary,
+    AbortJobRequest, CommentJobRequest, ExecJobLog, ExecJobOutputView, ExecJobPullRequestView,
+    ExecJobResponse, ExecJobSummary,
 };
 use crate::http::io_error;
 use crate::{Client, ConnectorError, http};
@@ -98,6 +98,16 @@ impl ExecJobsApi<'_> {
         let method = if keep { Method::POST } else { Method::DELETE };
         self.0
             .send_authenticated_request(method, &["exec", job, "keep-vm-running"], None::<&()>)
+            .await
+    }
+
+    pub async fn set_comment(&self, job: &str, text: String) -> Result<String, ConnectorError> {
+        self.0
+            .send_authenticated_request(
+                Method::PUT,
+                &["exec", job, "comment"],
+                Some(&CommentJobRequest { text }),
+            )
             .await
     }
 
