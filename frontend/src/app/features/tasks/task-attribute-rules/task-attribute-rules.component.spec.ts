@@ -60,8 +60,12 @@ function setup(
   const getAttributeRule = vi.fn((_project: string, _task: string, id: string) =>
     of(structuredClone(attributes.find((attribute) => attribute.id === id)!.paths)));
   const setAttributeRule = vi.fn(() => of('ok'));
-  const updateTask = vi.fn(() => of('ok'));
   const taskInfo = { display_name: 'Demo Task', auto_learn_wildcards: ['checks.x86_64-linux.*', '!checks.x86_64-linux.docs'], skip_path_rules: [], source_repository: null, ...task };
+  const getTaskInfo = vi.fn((): Observable<unknown> => of({ ...taskInfo }));
+  const updateTask = vi.fn((_project: string, _task: string, changed: object) => {
+    Object.assign(taskInfo, changed);
+    return of('ok');
+  });
   const notify = { success: vi.fn(), failure: vi.fn() };
   TestBed.configureTestingModule({
     imports: [TaskAttributeRulesComponent],
@@ -82,13 +86,13 @@ function setup(
       { provide: ProjectsService, useValue: { getProject: () => of({ display_name: 'Acme' }) } },
       {
         provide: TasksService,
-        useValue: { getTaskInfo: () => of(taskInfo), getAttributeRules, getAttributeRule, setAttributeRule, updateTask, ...service },
+        useValue: { getTaskInfo, getAttributeRules, getAttributeRule, setAttributeRule, updateTask, ...service },
       },
     ],
   });
   const fixture = TestBed.createComponent(TaskAttributeRulesComponent);
   fixture.detectChanges();
-  return { fixture, getAttributeRules, getAttributeRule, setAttributeRule, updateTask, notify };
+  return { fixture, getAttributeRules, getAttributeRule, setAttributeRule, getTaskInfo, updateTask, taskInfo, notify };
 }
 
 const element = (fixture: ComponentFixture<TaskAttributeRulesComponent>) => fixture.nativeElement as HTMLElement;
@@ -470,6 +474,70 @@ describe('TaskAttributeRulesComponent', () => {
     expect(updateTask).toHaveBeenLastCalledWith('acme', 'demo', {
       skip_path_rules: [{ ...wildcardRules[0], rule: 'always_build_attribute_on_path_change' }, wildcardRules[2], wildcardRules[1]],
     });
+  });
+
+  it('keeps path rules that were added elsewhere since the page was opened', async () => {
+    const confirm = vi.fn(({ action }: { action: () => Observable<unknown> }) => action());
+    const { fixture, updateTask, getTaskInfo, taskInfo } = setup([], editor, { skip_path_rules: wildcardRules.slice(0, 1) }, {}, confirm);
+    const component = fixture.componentInstance;
+    const addedElsewhere = (...rules: ConfiguredPathRule[]) => getTaskInfo.mockReturnValue(of({ ...taskInfo, skip_path_rules: rules }));
+    const always: ConfiguredPathRule = { ...wildcardRules[0], rule: 'always_build_attribute_on_path_change' };
+
+    addedElsewhere(...wildcardRules);
+    component.savePathRules(component.pathRules()[0], always.rule);
+    expect(updateTask).toHaveBeenLastCalledWith('acme', 'demo', { skip_path_rules: [always, wildcardRules[1], wildcardRules[2]] });
+    expect(component.pathRules()).toEqual([always, wildcardRules[1], wildcardRules[2]]);
+
+    const app: ConfiguredPathRule = { attributes: ['packages.app'], path: 'app', rule: 'ignore_path_changes' };
+    addedElsewhere(always, wildcardRules[1], wildcardRules[2], app);
+    component.deletePathRule(component.pathRules()[1]);
+    expect(updateTask).toHaveBeenLastCalledWith('acme', 'demo', { skip_path_rules: [always, wildcardRules[2], app] });
+
+    addedElsewhere(always);
+    component.openNewRuleDialog();
+    component.newRule = { attributes: 'packages.cli', path: 'cli', rule: 'ignore_path_changes' };
+    component.saveNewRule();
+    expect(updateTask).toHaveBeenLastCalledWith('acme', 'demo', {
+      skip_path_rules: [always, { attributes: ['packages.cli'], path: 'cli', rule: 'ignore_path_changes' }],
+    });
+  });
+
+  it('does not add a rule again that was deleted elsewhere since the page was opened', () => {
+    const { fixture, updateTask, getTaskInfo, taskInfo, notify } = setup([], editor, { skip_path_rules: wildcardRules });
+    const component = fixture.componentInstance;
+    getTaskInfo.mockReturnValue(of({ ...taskInfo, skip_path_rules: wildcardRules.slice(1) }));
+
+    component.savePathRules(component.pathRules()[0], 'always_build_attribute_on_path_change');
+
+    expect(updateTask).not.toHaveBeenCalled();
+    expect(component.pathRules()).toEqual(wildcardRules.slice(1));
+    expect(notify.failure).toHaveBeenCalled();
+    expect(notify.success).not.toHaveBeenCalled();
+    expect(component.saving()).toBe(false);
+  });
+
+  it('keeps wildcards that were added or deleted elsewhere since the page was opened', () => {
+    const { fixture, updateTask, getTaskInfo, taskInfo } = setup([], editor, { auto_learn_wildcards: ['checks.a', 'checks.b', 'checks.c'] });
+    const component = fixture.componentInstance;
+    getTaskInfo.mockReturnValue(of({ ...taskInfo, auto_learn_wildcards: ['checks.a', 'checks.c', 'checks.added'] }));
+
+    component.skipForm.patterns = 'checks.b,checks.c,checks.new';
+    component.saveAutoLearnWildcards();
+
+    expect(updateTask).toHaveBeenCalledWith('acme', 'demo', { auto_learn_wildcards: ['checks.c', 'checks.new', 'checks.added'] });
+    expect(component.skipForm.patterns).toBe('checks.c,checks.new,checks.added');
+    expect(component.unsaved.changed()).toBe(false);
+  });
+
+  it('saves nothing when the current task does not load', () => {
+    const { fixture, updateTask, getTaskInfo, notify } = setup([], editor, { skip_path_rules: wildcardRules });
+    getTaskInfo.mockReturnValue(throwError(() => new Error('offline')));
+
+    fixture.componentInstance.savePathRules(fixture.componentInstance.pathRules()[0], 'decide_from_learned_results');
+
+    expect(updateTask).not.toHaveBeenCalled();
+    expect(notify.failure).toHaveBeenCalled();
+    expect(fixture.componentInstance.saving()).toBe(false);
   });
 
   it('shows the rules of a wildcard from a file read-only', async () => {
