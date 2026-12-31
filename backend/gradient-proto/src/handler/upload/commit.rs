@@ -838,12 +838,13 @@ mod tests {
     use gradient_core::ServerState;
     use gradient_entity::{EXAMPLE_ORIGINAL_HASH, EXAMPLE_STORED_HASH};
     use gradient_fixtures::mock::{empty_db, mock_db};
+    use gradient_fixtures::shape::shape;
     use gradient_storage::admission::Admitted;
     use gradient_test_support::content_address_and_store_path::{
         compute_derivation_store_path_and_text_content_address,
         flat_fixed_output_store_path_and_content_address_from_file_name_and_bytes,
     };
-    use gradient_test_support::state::test_state;
+    use gradient_test_support::state::{TestState, test_state};
     use gradient_util::nar::single_file_nar;
     use std::sync::Arc;
 
@@ -1139,12 +1140,14 @@ mod tests {
         assert_eq!(state.memory.upload_admission.in_flight(), 0);
     }
 
-    #[tokio::test]
-    async fn proto_upload_on_nix_store_kind_acks_before_import() {
-        use gradient_entity::nar_awaiting_store_path;
-        use gradient_fixtures::shape::shape;
-        use sea_orm::EntityTrait;
-
+    async fn state_with_project_and_running_graph(
+        configure: impl FnOnce(TestState) -> TestState,
+    ) -> (
+        gradient_fixtures::database::TestDatabase,
+        Arc<ServerState>,
+        ProjectId,
+        tempfile::NamedTempFile,
+    ) {
         let evaluation = gradient_types::ids::EvaluationId::now_v7();
         let (secret, _) = gradient_graph::testing::secret_file();
         let secret_path = secret.path().to_string_lossy().into_owned();
@@ -1155,17 +1158,26 @@ mod tests {
             .await;
         let project = db.project_of(evaluation).await;
         let graph = gradient_graph::Graph::new();
-        let state = gradient_test_support::state::TestState::new()
+        let state = TestState::new()
             .worker_db(db.connection())
             .web_db(db.connection())
             .cache_db(db.connection())
-            .cli(|cli| {
-                cli.secrets.crypt_file = secret_path;
-                cli.storage.backend = NarStoreKind::NixStore;
-            })
-            .graph(Arc::clone(&graph))
-            .build();
+            .cli(|cli| cli.secrets.crypt_file = secret_path)
+            .graph(Arc::clone(&graph));
+        let state = configure(state).build();
         graph.spawn(state.db(), None, None).await.unwrap();
+        (db, state, project, secret)
+    }
+
+    #[tokio::test]
+    async fn proto_upload_on_nix_store_kind_acks_before_import() {
+        use gradient_entity::nar_awaiting_store_path;
+        use sea_orm::EntityTrait;
+
+        let (db, state, project, _secret) = state_with_project_and_running_graph(|state| {
+            state.cli(|cli| cli.storage.backend = NarStoreKind::NixStore)
+        })
+        .await;
         let (_session, permit) = granted_permit(&state).await;
         let dir = tempfile::TempDir::new().unwrap();
         let partials = gradient_storage::PartialStore::new(dir.path()).unwrap();
@@ -1551,6 +1563,20 @@ mod tests {
         assert!(!stored.exists(), "no object is stored");
     }
 
+    fn s3_at(server: &wiremock::MockServer) -> NarStore {
+        NarStore::s3(
+            "bucket",
+            "us-east-1",
+            Some(&server.uri()),
+            Some("key"),
+            Some("secret"),
+            "",
+            false,
+            gradient_storage::S3Timeouts::default(),
+        )
+        .unwrap()
+    }
+
     async fn place_passed_through_file_in_fake_s3(
         file: &[u8],
         metadata: &NarUploadMetadata,
@@ -1564,17 +1590,7 @@ mod tests {
             .respond_with(ResponseTemplate::new(put_status).insert_header("ETag", "\"1\""))
             .mount(&server)
             .await;
-        let storage = NarStore::s3(
-            "bucket",
-            "us-east-1",
-            Some(&server.uri()),
-            Some("key"),
-            Some("secret"),
-            "",
-            false,
-            gradient_storage::S3Timeouts::default(),
-        )
-        .unwrap();
+        let storage = s3_at(&server);
         let hash = "w".repeat(32);
         let dir = tempfile::TempDir::new().unwrap();
         let partials = gradient_storage::PartialStore::new(dir.path()).unwrap();
@@ -1592,6 +1608,95 @@ mod tests {
 
         assert!(!partials.path("peer/w").exists());
         (placed.map(drop), server.received_requests().await.unwrap())
+    }
+
+    #[tokio::test]
+    async fn a_presigned_nar_that_s3_refuses_to_store_is_neither_recorded_nor_signed() {
+        use gradient_entity::{cached_path, cached_path_signature, nar_awaiting_store_path};
+        use sea_orm::{EntityTrait, PaginatorTrait};
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let nar = single_file_nar(&vec![0; 9 << 20], false);
+        let (compressed, metadata) = build_upload_metadata_with_matching_nar_hash_and_size(&nar);
+        for (put_status, rows) in [(403, 0), (200, 1)] {
+            let server = MockServer::start().await;
+            let deleted = "<DeleteResult><Deleted><Key>nar</Key></Deleted></DeleteResult>";
+            let object = ResponseTemplate::new(200)
+                .insert_header("ETag", "\"1\"")
+                .insert_header("Last-Modified", "Thu, 01 Jan 2026 00:00:00 GMT")
+                .set_body_bytes(compressed.clone());
+            for (verb, response) in [
+                (
+                    "PUT",
+                    ResponseTemplate::new(put_status).insert_header("ETag", "\"1\""),
+                ),
+                ("POST", ResponseTemplate::new(200).set_body_string(deleted)),
+                ("HEAD", object.clone()),
+                ("GET", object),
+            ] {
+                Mock::given(method(verb))
+                    .respond_with(response)
+                    .mount(&server)
+                    .await;
+            }
+            let (db, state, project, _secret) =
+                state_with_project_and_running_graph(|state| state.nar_storage(s3_at(&server)))
+                    .await;
+            let (_session, permit) = granted_permit(&state).await;
+            let (writer_out, mut sent) = ProtoWriter::spy(std::time::Duration::from_secs(5));
+
+            run(Commit {
+                writer: writer_out,
+                scheduler: Arc::new(Scheduler::new(Arc::clone(&state))),
+                handles: SessionHandles::from_state(&state),
+                peer_id: "w1".into(),
+                request_id: 1,
+                project,
+                dispatched_job: None,
+                fork_evaluation_id: None,
+                active: ActiveJobs::default(),
+                job_id: "build:1".into(),
+                key: ObjectKey::Nar("c".repeat(32)),
+                segment_cache: None,
+                object: CommittedUpload::Nar {
+                    store_path: format!("/nix/store/{}-p", "c".repeat(32)),
+                    deriver_decision: Ok(test_build_job_output_deriver_decision()),
+                },
+                transfer: Transfer::PutToTemporaryUploadObject {
+                    temporary_nar_storage_key: "nar-uploads/c-1.nar.zst".into(),
+                },
+                metadata: metadata.clone(),
+                server_granted_upload_size_bytes: nar.len() as u64,
+                permit,
+                output_byte_reservation: None,
+            })
+            .await;
+
+            let msg = gradient_wire::codec::from_bytes::<ServerMessage>(
+                sent.try_recv().unwrap(),
+                *gradient_wire::PROTO_VERSIONS.end(),
+            )
+            .unwrap();
+            let ServerMessage::UploadCommitted { outcome, .. } = msg else {
+                panic!("{msg:?}");
+            };
+            assert_eq!(
+                matches!(outcome, UploadOutcome::Retry { .. }),
+                rows == 0,
+                "{put_status}: {outcome:?}"
+            );
+            let worker_db = &state.db().worker_db;
+            let recorded = cached_path::Entity::find().count(worker_db).await.unwrap()
+                + nar_awaiting_store_path::Entity::find()
+                    .count(worker_db)
+                    .await
+                    .unwrap();
+            assert_eq!(recorded, rows, "{put_status}: {outcome:?}");
+            let signed = cached_path_signature::Entity::find().count(worker_db);
+            assert_eq!(signed.await.unwrap(), 0);
+            db.finish().await;
+        }
     }
 
     #[tokio::test]
