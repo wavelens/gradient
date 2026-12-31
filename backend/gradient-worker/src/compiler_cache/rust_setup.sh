@@ -7,6 +7,7 @@ useSavedCompilerFiles() {
     [ "${installCargoArtifactsMode:-}" = use-symlink ]; then
     return 0
   fi
+  rm -f "$compilerCacheFolder/compile-cache-untouched"
   local target="${CARGO_TARGET_DIR:-target}"
   if [ ! -d "$compilerCacheFolder/target" ]; then
     mkdir -p "$target"
@@ -158,8 +159,12 @@ openCompilerFilePermissions() {
 }
 
 if [ -d "$compilerCacheFolder" ]; then
+  touch "$compilerCacheFolder/compile-cache-untouched"
   if [ -d "$compilerCacheFolder/target" ]; then
-    inheritCargoArtifacts() { echo "using the saved compiler files"; }
+    inheritCargoArtifacts() {
+      rm -f "$compilerCacheFolder/compile-cache-untouched"
+      echo "using the saved compiler files"
+    }
   fi
   preBuildHooks+=(useSavedCompilerFiles)
   exitHooks+=(openCompilerFilePermissions)

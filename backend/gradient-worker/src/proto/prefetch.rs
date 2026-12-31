@@ -1242,7 +1242,7 @@ pub(crate) mod multi_nar_tests {
     use harmonia_store_path::{StoreDir, StorePath, StorePathSet};
     use std::pin::Pin;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     const A_OUT: &str = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-a";
     pub(crate) const B_OUT: &str = "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-b";
@@ -1263,6 +1263,7 @@ pub(crate) mod multi_nar_tests {
         pub(crate) built_derivations: Mutex<Vec<BasicDerivation>>,
         pub(crate) build_result: Mutex<Option<BuildResult>>,
         pub(crate) normal_build_result: Mutex<Option<BuildResult>>,
+        pub(crate) compile_cache_untouched: AtomicBool,
     }
 
     impl FakeDaemon {
@@ -1286,6 +1287,10 @@ pub(crate) mod multi_nar_tests {
             let earlier = std::fs::read_to_string(&file).unwrap_or_default();
             let number = self.built_derivations.lock().len();
             std::fs::write(file, format!("{earlier}{number}")).unwrap();
+            if self.compile_cache_untouched.load(Ordering::Relaxed) {
+                let marker = std::path::Path::new(folder).join("compile-cache-untouched");
+                std::fs::write(marker, "").unwrap();
+            }
         }
     }
 
