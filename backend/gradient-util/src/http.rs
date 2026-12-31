@@ -771,25 +771,26 @@ mod tests {
     }
 
     #[tokio::test]
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "Set HTTP_PROXY in the process for this test. The aim is to prove that the client does not use it. nextest executions use a separate process for each test. Other tests never see that change."
-    )]
     async fn an_environment_proxy_is_not_used() {
         let proxy = answering_server(200, "proxied").await;
-        let target = answering_server(200, "direct").await;
-        let proxy_url = format!("http://127.0.0.1:{}", proxy.address().port());
-        unsafe {
-            std::env::set_var("HTTP_PROXY", &proxy_url);
-            std::env::set_var("http_proxy", &proxy_url);
-        }
-        let client = client_allowing("127.0.0.0/8");
-        unsafe {
-            std::env::remove_var("HTTP_PROXY");
-            std::env::remove_var("http_proxy");
-        }
+        let test_program = std::env::current_exe().expect("the test program");
+        let result = std::process::Command::new(test_program)
+            .args(["--ignored", "--exact", "http::tests::a_request_is_direct"])
+            .env("HTTP_PROXY", proxy.uri())
+            .env("http_proxy", proxy.uri())
+            .output()
+            .expect("the test program starts");
 
-        let body = client
+        assert!(result.status.success(), "{result:?}");
+        assert!(String::from_utf8_lossy(&result.stdout).contains("1 passed"));
+        assert_eq!(received(&proxy).await, 0);
+    }
+
+    #[tokio::test]
+    #[ignore = "`an_environment_proxy_is_not_used` starts it with a proxy in the environment"]
+    async fn a_request_is_direct() {
+        let target = answering_server(200, "direct").await;
+        let body = client_allowing("127.0.0.0/8")
             .download_get_request_builder(
                 &format!("http://127.0.0.1:{}/", target.address().port()),
                 HttpProtocolSelection::Negotiated,
@@ -804,7 +805,6 @@ mod tests {
             .expect("body");
 
         assert_eq!(body, "direct");
-        assert_eq!(received(&proxy).await, 0);
     }
 
     #[tokio::test]
