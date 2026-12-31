@@ -47,7 +47,7 @@ crate::sql_fn! {
              AND e.status <> {aborted_evaluation} \
              AND (c.status IN ({queued}, {failed}) \
                  OR c.status = {completed} AND EXISTS (SELECT 1 FROM eval_shard s \
-                     WHERE s.evaluation = e.id AND s.state = {failed_shard}))",
+                     WHERE s.evaluation = split.evaluation AND s.state = {failed_shard}))",
         aborted_evaluation = crate::sql::status::eval(EvaluationStatus::Aborted),
         queued = i16::from(ClusterJobStatus::Queued),
         failed = i16::from(ClusterJobStatus::Failed),
