@@ -51,12 +51,17 @@ async fn sent_compile_cache(
         .scheduler
         .claim_assignments_for_worker(W1, picked)
         .await;
-    claimed[0]
+    let sent = &claimed[0]
         .job
         .build_spec()
         .expect("a build is claimed")
-        .compile_cache
-        .clone()
+        .compile_cache;
+    let (_, kept) = claimed[0]
+        .pending
+        .derivation_build_job()
+        .expect("a build is claimed");
+    assert_eq!(&kept.job.build.compile_cache, sent);
+    sent.clone()
 }
 
 #[tokio::test]
