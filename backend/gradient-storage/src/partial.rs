@@ -32,6 +32,13 @@ pub struct StagedFile {
     pub bytes: Option<Bytes>,
 }
 
+impl StagedFile {
+    pub async fn remove(&self) -> Result<()> {
+        remove_if_present(&self.path).await?;
+        remove_if_present(&self.path.with_extension("token")).await
+    }
+}
+
 pub struct PartialWriter {
     file: tokio::fs::File,
     path: PathBuf,

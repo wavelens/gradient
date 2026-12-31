@@ -560,7 +560,7 @@ async fn place_passed_through(
         let stored = nar_storage
             .store_verified_zstd_nar(hash, file, &claimed)
             .await;
-        let _ = tokio::fs::remove_file(&staged.path).await;
+        let _ = staged.remove().await;
         return stored.map_err(refused);
     }
 
@@ -570,7 +570,7 @@ async fn place_passed_through(
         match verify_received_nar_file_against_claims(check, &staged.path, &claimed).await {
             Ok(verified) => verified,
             Err(e) => {
-                let _ = tokio::fs::remove_file(&staged.path).await;
+                let _ = staged.remove().await;
                 return Err(refused(e));
             }
         };
@@ -578,7 +578,7 @@ async fn place_passed_through(
     let key = verified.object_storage_key_for_store_path_hash_and_compressed_file_sha256(hash);
     let stored = nar_storage.exists(&key).await;
     if !matches!(stored, Ok(false)) {
-        let _ = tokio::fs::remove_file(&staged.path).await;
+        let _ = staged.remove().await;
         stored.map_err(retry)?;
         return Ok(verified);
     }
@@ -587,6 +587,7 @@ async fn place_passed_through(
         .adopt_file(&key, &staged.path)
         .await
         .map_err(retry)?;
+    let _ = staged.remove().await;
     match staged.bytes {
         Some(bytes) => nar_storage.hot().insert(&key, bytes),
         None => nar_storage.hot().invalidate(&key),
@@ -679,12 +680,15 @@ async fn place_eval_cache(
                 size_bytes,
                 server_granted_upload_size_bytes,
             ) {
-                let _ = tokio::fs::remove_file(&staged.path).await;
+                let _ = staged.remove().await;
                 return Err(outcome);
             }
-            let bytes = tokio::fs::read(&staged.path).await.map_err(retry)?;
-            let _ = tokio::fs::remove_file(&staged.path).await;
-            nar_storage.put_eval_cache(key, bytes).await.map_err(retry)
+            let bytes = tokio::fs::read(&staged.path).await;
+            let _ = staged.remove().await;
+            nar_storage
+                .put_eval_cache(key, bytes.map_err(retry)?)
+                .await
+                .map_err(retry)
         }
         Transfer::Put
         | Transfer::PutToTemporaryUploadObject { .. }
@@ -737,15 +741,16 @@ async fn place_exec_output(
     let continue_file = match checked {
         Ok(continue_file) => continue_file,
         Err(outcome) => {
-            let _ = tokio::fs::remove_file(&staged.path).await;
+            let _ = staged.remove().await;
             return Err(outcome);
         }
     };
 
-    nar_storage
+    let stored = nar_storage
         .adopt_exec_output(job.into_inner(), path, &staged.path)
-        .await
-        .map_err(retry)?;
+        .await;
+    let _ = staged.remove().await;
+    stored.map_err(retry)?;
     Ok(continue_file)
 }
 
@@ -1559,7 +1564,7 @@ mod tests {
             matches!(placed, Err(UploadOutcome::Rejected { .. })),
             "{placed:?}"
         );
-        assert!(!partials.path("peer/w").exists());
+        assert_eq!(std::fs::read_dir(partials.root()).unwrap().count(), 0);
         let stored = state.nar_storage.local_base().unwrap().join("nars");
         assert!(!stored.exists(), "no object is stored");
     }
@@ -1607,7 +1612,7 @@ mod tests {
         )
         .await;
 
-        assert!(!partials.path("peer/w").exists());
+        assert_eq!(std::fs::read_dir(partials.root()).unwrap().count(), 0);
         (placed.map(drop), server.received_requests().await.unwrap())
     }
 
@@ -1788,6 +1793,7 @@ mod tests {
         .unwrap_or_else(|outcome| panic!("the upload settles: {outcome:?}"));
 
         assert_eq!(state.nar_storage.get(&hash).await.unwrap().unwrap(), b"OLD");
+        assert_eq!(std::fs::read_dir(partials.root()).unwrap().count(), 0);
     }
 
     #[tokio::test]
@@ -2046,8 +2052,9 @@ mod tests {
                 outcome: UploadOutcome::Retry { .. }
             }
         ));
-        assert!(
-            !partials.path("peer/c").exists(),
+        assert_eq!(
+            std::fs::read_dir(partials.root()).unwrap().count(),
+            0,
             "the foreign prefix is gone"
         );
     }
@@ -2170,7 +2177,7 @@ mod tests {
 
         assert_eq!(state.memory.upload_admission.in_flight(), 0);
         assert_eq!(
-            partials.staged_len("peer/o").await,
+            std::fs::read_dir(partials.root()).unwrap().count(),
             0,
             "no received bytes stay in the staging folder"
         );
@@ -2300,6 +2307,7 @@ mod tests {
             server_granted_upload_size_bytes,
         )
         .await;
+        assert_eq!(std::fs::read_dir(partials.root()).unwrap().count(), 0);
         (placed, key)
     }
 
