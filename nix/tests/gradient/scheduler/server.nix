@@ -148,6 +148,8 @@ in
     };
   };
 
+  virtualisation.memorySize = 3072;
+
   systemd.tmpfiles.rules = [
     "d /var/lib/git 0755 git git"
     "C /var/lib/never-copy-upstream - - - - ${neverCopyBinaryCache}"
