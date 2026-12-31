@@ -142,6 +142,21 @@ async fn sync_directory_of(file: &std::path::Path) -> Result<()> {
         .context("Sync the object directory")
 }
 
+async fn read_verified_small_zstd_nar_upload(
+    compressed: impl AsyncRead + Unpin,
+    claimed: &ClientClaimedNarUploadHashesAndSizes<'_>,
+) -> std::result::Result<(Vec<u8>, ServerComputedNarAndCompressedFileHashesAndSizes), VerifyError> {
+    let mut bytes = Vec::new();
+    compressed
+        .take(claimed.file_size + 1)
+        .read_to_end(&mut bytes)
+        .await
+        .context("read the uploaded NAR")?;
+    let verified =
+        verify_zstd_nar_stream_sha256_and_sizes_against_claims(bytes.as_slice(), claimed).await?;
+    Ok((bytes, verified))
+}
+
 async fn directories_to_flush_with_entry(
     destinations: Vec<&std::path::Path>,
 ) -> Result<BTreeMap<&std::path::Path, &std::path::Path>> {
@@ -829,21 +844,14 @@ impl NarStore {
     pub async fn store_verified_zstd_nar<R: AsyncRead + Unpin + Send>(
         &self,
         hash: &str,
-        mut compressed: R,
+        compressed: R,
         claimed: &ClientClaimedNarUploadHashesAndSizes<'_>,
     ) -> std::result::Result<ServerComputedNarAndCompressedFileHashesAndSizes, VerifyError> {
         let key = claimed.object_storage_key_from_claimed_sha256(hash)?;
         let object = self.object_path(&key);
         let verified = if claimed.file_size <= MAX_IN_MEMORY_COMPRESSED_NAR_BYTES {
-            let mut bytes = Vec::new();
-            (&mut compressed)
-                .take(claimed.file_size + 1)
-                .read_to_end(&mut bytes)
-                .await
-                .context("read the uploaded NAR")?;
-            let verified =
-                verify_zstd_nar_stream_sha256_and_sizes_against_claims(bytes.as_slice(), claimed)
-                    .await?;
+            let (bytes, verified) =
+                read_verified_small_zstd_nar_upload(compressed, claimed).await?;
             self.put_object(object, bytes).await?;
             verified
         } else {
@@ -1141,10 +1149,22 @@ impl NarStore {
                 });
             }
             let reader = tokio_util::io::StreamReader::new(stream.map_err(std::io::Error::other));
-            self.store_verified_zstd_nar(hash, reader, claimed).await
+            let (bytes, verified) = read_verified_small_zstd_nar_upload(reader, claimed).await?;
+            let key =
+                verified.object_storage_key_for_store_path_hash_and_compressed_file_sha256(hash);
+            let (saved, ()) = tokio::join!(
+                self.put_object(self.object_path(&key), bytes),
+                self.delete_temporary_upload_ignoring_failure(
+                    hash,
+                    client_temporary_nar_storage_key
+                ),
+            );
+            saved?;
+            self.hot.invalidate(&key);
+            Ok(verified)
         }
         .await;
-        if stored.is_err() || claimed.file_size <= MAX_IN_MEMORY_COMPRESSED_NAR_BYTES {
+        if stored.is_err() {
             self.delete_temporary_upload_ignoring_failure(hash, client_temporary_nar_storage_key)
                 .await;
         }
@@ -2845,6 +2865,62 @@ mod tests {
             [0, 0]
         );
         assert_eq!(requests.len(), 5);
+    }
+
+    #[tokio::test]
+    async fn a_small_worker_nar_is_removed_from_its_temporary_key_during_the_write() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let nar = CompressedNar::of(b"small".to_vec());
+        let deleted = "<DeleteResult><Deleted><Key>nar</Key></Deleted></DeleteResult>";
+        for (verb, response) in [
+            (
+                "PUT",
+                ResponseTemplate::new(200).set_delay(std::time::Duration::from_secs(60)),
+            ),
+            ("POST", ResponseTemplate::new(200).set_body_string(deleted)),
+            (
+                "GET",
+                ResponseTemplate::new(200)
+                    .insert_header("ETag", "\"1\"")
+                    .insert_header("Last-Modified", "Thu, 01 Jan 2026 00:00:00 GMT")
+                    .set_body_bytes(nar.compressed.clone()),
+            ),
+        ] {
+            Mock::given(method(verb))
+                .respond_with(response)
+                .mount(&server)
+                .await;
+        }
+        let store = s3_store(&server.uri());
+        let claimed = nar.claimed();
+        let commit = store.commit_client_upload_to_final_storage_key(
+            "ab12cd",
+            "nar-uploads/ab12cd-1.nar.zst",
+            &claimed,
+        );
+        let put_and_delete_arrived = async {
+            loop {
+                let requests = server.received_requests().await.unwrap();
+                if ["PUT", "POST"]
+                    .iter()
+                    .all(|verb| requests.iter().any(|request| request.method == *verb))
+                {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        };
+
+        tokio::select! {
+            stored = commit => panic!("the commit ended before the write: {:?}", stored.err()),
+            () = put_and_delete_arrived => {}
+            () = tokio::time::sleep(std::time::Duration::from_secs(10)) => {
+                panic!("no delete request during the write")
+            }
+        }
     }
 
     #[tokio::test]
