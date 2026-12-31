@@ -179,8 +179,8 @@ test.describe('SBOM page', () => {
         await page.keyboard.press('ArrowUp');
         const row = group.getByRole('button', { name: `package-${index}` });
         await expect(row).toBeFocused();
-        const header = (await group.locator('header').boundingBox())!;
-        expect((await row.boundingBox())!.y).toBeGreaterThanOrEqual(header.y + header.height - 1);
+        const headingRowGap = await group.evaluate((element) => document.activeElement!.getBoundingClientRect().top - element.querySelector('header')!.getBoundingClientRect().bottom);
+        expect(headingRowGap).toBeGreaterThanOrEqual(-1);
       }
     });
   }
@@ -232,19 +232,26 @@ test.describe('SBOM page', () => {
         const ticks = group.getByRole('listitem').getByRole('checkbox');
         const same = group.getByRole('button', { name: 'Answer selected' });
         const buttons = group.locator('.actions button[grButton]');
+        const selectAll = group.getByRole('checkbox', { name: `Select all of ${name}` });
         await group.evaluate((element) => element.scrollIntoView());
         await expect(buttons).toHaveCount(otherButtons + 1);
-        const readPlaces = async () => {
-          const boxes = await Promise.all([...(await buttons.all()), ...(await ticks.all()).slice(0, 2)].map(readBox));
-          return boxes.map(({ x, y, width: boxWidth, height }) => [x, y, boxWidth, height].map(Math.round));
-        };
+        const readPlaces = () => group.evaluate((element) => {
+          const checkboxes = [...element.querySelectorAll('li input[type="checkbox"]')].slice(0, 2);
+          return [...element.querySelectorAll('.actions button[grButton]'), ...checkboxes].map((part) => {
+            const { x, y, width: boxWidth, height } = part.getBoundingClientRect();
+            return [x, y, boxWidth, height].map(Math.round);
+          });
+        });
         const before = await readPlaces();
+        expect(before.filter(([, , boxWidth, height]) => boxWidth && height)).toHaveLength(otherButtons + 3);
         for (const [index, isEnabled] of [false, true].entries()) {
           await ticks.nth(index).tap();
           await expect(same).toBeEnabled({ enabled: isEnabled });
+          if (!isEnabled) await expect(selectAll).toBeChecked({ indeterminate: true });
           expect(await readPlaces()).toEqual(before);
         }
-        await group.getByRole('checkbox', { name: `Select all of ${name}` }).tap();
+        await selectAll.tap();
+        await expect(ticks.last()).toBeChecked({ checked: await selectAll.isChecked() });
         expect(await readPlaces()).toEqual(before);
         if (name === 'Unknown contents') {
           await expect(same).toHaveAccessibleName('Answer selected, 3 questions');
