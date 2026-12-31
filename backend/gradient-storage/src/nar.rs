@@ -25,13 +25,14 @@ use futures::{StreamExt as _, TryStreamExt as _};
 use gradient_types::NarStoreKind;
 use gradient_types::ids::{CacheId, ProjectId};
 use gradient_util::nix_hash::normalize_nar_hash;
+use gradient_util::sync::Mutex;
 use gradient_util::telemetry::{GAUGES, STATS};
 use gradient_wire::constants::{BULK_CHUNK_SIZE, PRESIGN_TTL, WRITE_STALL_TIMEOUT};
 use harmonia_store_path::StorePath;
 use harmonia_utils_hash::{Algorithm, Context as HashContext};
 pub use object_store::MultipartUpload;
 use object_store::{ClientOptions, ObjectStore, ObjectStoreExt as _, PutPayload, path::Path};
-use std::collections::BTreeMap;
+use std::collections::{BTreeSet, HashSet};
 use std::io::SeekFrom;
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -127,13 +128,10 @@ thread_local! {
     static TEST_FLUSH_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-async fn sync_directory_of(file: &std::path::Path) -> Result<()> {
-    let Some(parent) = file.parent() else {
-        return Ok(());
-    };
+async fn sync_directory(directory: &std::path::Path) -> Result<()> {
     #[cfg(test)]
     TEST_FLUSH_COUNT.with(|count| count.set(count.get() + 1));
-    let directory = tokio::fs::File::open(parent)
+    let directory = tokio::fs::File::open(directory)
         .await
         .context("Sync the object directory")?;
     directory
@@ -157,32 +155,34 @@ async fn read_verified_small_zstd_nar_upload(
     Ok((bytes, verified))
 }
 
-async fn directories_to_flush_with_entry(
-    destinations: Vec<&std::path::Path>,
-) -> Result<BTreeMap<&std::path::Path, &std::path::Path>> {
-    let mut one_entry_per_directory = BTreeMap::new();
-    for dest in destinations {
-        for entry in dest.ancestors() {
-            let Some(directory) = entry.parent() else {
-                break;
-            };
-            one_entry_per_directory.insert(directory, entry);
-            if tokio::fs::try_exists(directory).await? {
-                break;
+const MAX_SYNCED_PARENT_DIRS: usize = 65_536;
+
+#[derive(Clone, Default)]
+struct SyncedParentDirs(Arc<Mutex<HashSet<PathBuf>>>);
+
+impl SyncedParentDirs {
+    async fn sync_dirs_for_renamed(
+        &self,
+        base: &std::path::Path,
+        files: impl IntoIterator<Item = &std::path::Path>,
+    ) -> Result<()> {
+        let mut directories = BTreeSet::new();
+        for file in files {
+            for directory in file.ancestors().skip(1) {
+                directories.insert(directory);
+                if directory == base || self.0.lock().contains(directory) {
+                    break;
+                }
             }
         }
+        futures::future::try_join_all(directories.iter().copied().map(sync_directory)).await?;
+        let mut synced = self.0.lock();
+        if synced.len() > MAX_SYNCED_PARENT_DIRS {
+            synced.clear();
+        }
+        synced.extend(directories.into_iter().map(PathBuf::from));
+        Ok(())
     }
-    Ok(one_entry_per_directory)
-}
-
-async fn sync_all_directories(
-    one_entry_per_directory: BTreeMap<&std::path::Path, &std::path::Path>,
-) -> Result<()> {
-    let syncs: Vec<_> = one_entry_per_directory
-        .into_values()
-        .map(sync_directory_of)
-        .collect();
-    futures::future::try_join_all(syncs).await.map(drop)
 }
 
 async fn sync_filesystem_of(directory: Arc<std::fs::File>) -> Result<()> {
@@ -386,6 +386,7 @@ pub struct NarStore {
     object_or_host: ObjectOrHostStore,
     prefix: String,
     hot: Arc<HotNarCache>,
+    synced_parents: SyncedParentDirs,
 }
 
 pub(crate) const MIN_WRITE_THROUGHPUT_BYTES_PER_SEC: u64 = 256 * 1024;
@@ -430,6 +431,7 @@ impl NarStore {
             },
             prefix: String::new(),
             hot: Arc::new(HotNarCache::disabled()),
+            synced_parents: SyncedParentDirs::default(),
         }
     }
 }
@@ -460,6 +462,7 @@ impl NarStore {
             },
             prefix: String::new(),
             hot: Arc::new(HotNarCache::disabled()),
+            synced_parents: SyncedParentDirs::default(),
         })
     }
 
@@ -483,6 +486,7 @@ impl NarStore {
             },
             prefix: String::new(),
             hot: Arc::new(HotNarCache::disabled()),
+            synced_parents: SyncedParentDirs::default(),
         })
     }
 
@@ -572,6 +576,7 @@ impl NarStore {
             },
             prefix: crate::layout::normalize_prefix(prefix),
             hot: Arc::new(HotNarCache::disabled()),
+            synced_parents: SyncedParentDirs::default(),
         })
     }
 
@@ -796,7 +801,9 @@ impl NarStore {
         hash: &str,
         reader: R,
     ) -> Result<()> {
-        self.put_reader_at(self.object_path(hash), reader).await?;
+        let object = self.object_path(hash);
+        self.put_reader_at(object.clone(), reader).await?;
+        self.sync_dirs_for_written_object(&object).await?;
         self.hot.invalidate(hash);
         Ok(())
     }
@@ -852,12 +859,13 @@ impl NarStore {
         let verified = if claimed.file_size <= MAX_IN_MEMORY_COMPRESSED_NAR_BYTES {
             let (bytes, verified) =
                 read_verified_small_zstd_nar_upload(compressed, claimed).await?;
-            self.put_object(object, bytes).await?;
+            self.put_object(object.clone(), bytes).await?;
             verified
         } else {
             self.upload_checked_multipart(&object, compressed, claimed)
                 .await?
         };
+        self.sync_dirs_for_written_object(&object).await?;
         self.hot.invalidate(&key);
         Ok(verified)
     }
@@ -913,17 +921,37 @@ impl NarStore {
         }
     }
 
+    async fn sync_dirs_for_written_object(&self, object: &Path) -> Result<()> {
+        let Some(base) = self.object_or_host.local_base() else {
+            return Ok(());
+        };
+        let file = base.join(object.as_ref());
+        if file
+            .parent()
+            .is_some_and(|directory| self.synced_parents.0.lock().contains(directory))
+        {
+            return Ok(());
+        }
+        self.synced_parents
+            .sync_dirs_for_renamed(base, [file.as_path()])
+            .await
+    }
+
     async fn move_staged_file(&self, object: Path, staged: &std::path::Path) -> Result<()> {
         if let Some(base) = self.object_or_host.local_base() {
             let dest = base.join(object.as_ref());
-            let directories = directories_to_flush_with_entry(vec![dest.as_path()]).await?;
             if let Some(parent) = dest.parent() {
                 tokio::fs::create_dir_all(parent)
                     .await
                     .context("create the object directory")?;
             }
             match tokio::fs::rename(staged, &dest).await {
-                Ok(()) => return sync_all_directories(directories).await,
+                Ok(()) => {
+                    return self
+                        .synced_parents
+                        .sync_dirs_for_renamed(base, [dest.as_path()])
+                        .await;
+                }
                 Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices => {}
                 Err(e) => return Err(e).context("rename the staged file into the store"),
             }
@@ -965,13 +993,12 @@ impl NarStore {
         if destinations.len() >= SYNC_FILESYSTEM_FROM_FILE_COUNT {
             return write_temp_files_sync_and_rename(&temporary_upload_dir, &destinations).await;
         }
-        let paths = destinations.iter().map(|(dest, _)| dest.as_path());
-        let directories = directories_to_flush_with_entry(paths.collect()).await?;
         futures::future::try_join_all(destinations.iter().map(|(dest, data)| {
             write_temp_file_sync_and_rename(&temporary_upload_dir, dest, data)
         }))
         .await?;
-        sync_all_directories(directories).await
+        let files = destinations.iter().map(|(dest, _)| dest.as_path());
+        self.synced_parents.sync_dirs_for_renamed(base, files).await
     }
 
     async fn get_stream_from(
@@ -1106,13 +1133,11 @@ impl NarStore {
         verified: &ServerComputedNarAndCompressedFileHashesAndSizes,
     ) -> Result<()> {
         let key = verified.object_storage_key_for_store_path_hash_and_compressed_file_sha256(hash);
-        self.move_storage_object_to_key(
-            &temporary.0,
-            &self.object_path(&key),
-            verified.file_size(),
-        )
-        .await
-        .context("Move the verified upload to the final storage key")?;
+        let object = self.object_path(&key);
+        self.move_storage_object_to_key(&temporary.0, &object, verified.file_size())
+            .await
+            .context("Move the verified upload to the final storage key")?;
+        self.sync_dirs_for_written_object(&object).await?;
         self.hot.invalidate(&key);
         Ok(())
     }
@@ -1805,7 +1830,10 @@ mod tests {
             format!("0a{}", "c".repeat(30)),
         );
         let (a, b) = (Bytes::from_static(b"nar a"), Bytes::from_static(b"nar b"));
-        std::fs::create_dir_all(dir.path().join("nars/0a")).unwrap();
+        store
+            .write_batch_and_sync(vec![("0a".repeat(16), a.clone())])
+            .await
+            .unwrap();
         let before = TEST_FLUSH_COUNT.get();
 
         store
@@ -1816,15 +1844,15 @@ mod tests {
         assert_eq!(store.get(&key_a).await.unwrap(), Some(a.to_vec()));
         assert_eq!(store.get(&key_b).await.unwrap(), Some(b.to_vec()));
         assert_eq!(TEST_FLUSH_COUNT.get() - before, 3);
-        assert_eq!(files_in(&dir.path().join("nars/0a")).len(), 2);
+        assert_eq!(files_in(&dir.path().join("nars/0a")).len(), 3);
         assert!(files_in(&dir.path().join(TEMPORARY_NAR_UPLOADS)).is_empty());
     }
 
     #[tokio::test]
-    async fn a_small_batch_flushes_the_parents_of_new_directories() {
+    async fn a_small_batch_flushes_all_parents_of_a_directory_another_upload_created() {
         let dir = TempDir::new().unwrap();
         let store = NarStore::local(dir.path()).unwrap();
-        std::fs::create_dir(dir.path().join("nars")).unwrap();
+        std::fs::create_dir_all(dir.path().join("nars/0a")).unwrap();
         let before = TEST_FLUSH_COUNT.get();
 
         store
@@ -1832,16 +1860,20 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(TEST_FLUSH_COUNT.get() - before, 3);
+        assert_eq!(TEST_FLUSH_COUNT.get() - before, 4);
     }
 
     #[tokio::test]
-    async fn a_moved_file_flushes_the_parents_of_new_directories() {
+    async fn a_moved_file_flushes_all_parents_of_a_directory_another_upload_created() {
         let dir = TempDir::new().unwrap();
         let store = NarStore::local(dir.path()).unwrap();
-        std::fs::create_dir(dir.path().join("nars")).unwrap();
+        std::fs::create_dir_all(dir.path().join("nars/0a")).unwrap();
         let received = dir.path().join("received");
-        for (key, flushes) in [("0a".repeat(16), 2), (format!("0a{}", "b".repeat(30)), 1)] {
+        for (key, flushes) in [
+            ("0a".repeat(16), 3),
+            (format!("0a{}", "b".repeat(30)), 1),
+            (format!("0b{}", "b".repeat(30)), 2),
+        ] {
             std::fs::write(&received, b"nar").unwrap();
             let before = TEST_FLUSH_COUNT.get();
 
@@ -1849,6 +1881,24 @@ mod tests {
 
             assert_eq!(TEST_FLUSH_COUNT.get() - before, flushes, "{key}");
             assert_eq!(store.get(&key).await.unwrap(), Some(b"nar".to_vec()));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_nar_written_by_the_server_flushes_the_parents_of_its_directory_once() {
+        let dir = TempDir::new().unwrap();
+        let store = NarStore::local(dir.path()).unwrap();
+        std::fs::create_dir_all(dir.path().join("nars/0a")).unwrap();
+        for (content, flushes) in [(b"a", 3), (b"b", 0)] {
+            let nar = CompressedNar::of(content.to_vec());
+            let before = TEST_FLUSH_COUNT.get();
+
+            store
+                .store_verified_zstd_nar(&"0a".repeat(16), &nar.compressed[..], &nar.claimed())
+                .await
+                .unwrap();
+
+            assert_eq!(TEST_FLUSH_COUNT.get() - before, flushes);
         }
     }
 
