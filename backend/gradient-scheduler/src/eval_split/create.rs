@@ -241,6 +241,7 @@ where
     let split = MEvalSplit {
         evaluation,
         cluster_job: id,
+        worker_count: Some(i16::try_from(choice.members)?),
         ..Default::default()
     };
     EEvalSplit::insert(split.into_active_model())
@@ -676,6 +677,16 @@ mod tests {
                     .exec_without_returning(&conn)
                     .await
                     .expect("members");
+                let split = MEvalSplit {
+                    evaluation: task.split,
+                    cluster_job: id,
+                    worker_count: Some(3),
+                    ..Default::default()
+                };
+                EEvalSplit::insert(split.into_active_model())
+                    .exec_without_returning(&conn)
+                    .await
+                    .expect("split");
             }
             task.evaluate(1, 60_000).await;
         }

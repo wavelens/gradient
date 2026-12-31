@@ -168,7 +168,7 @@ flowchart LR
 - `eval_task_cost` can store the times for each worker count. New worker counts start from the times of the nearest measured split.
 - Both times come from the server clock and end at report merge. Single-worker times start at dispatch. Split times start at the creation of the cluster job. Worker waits, retries and lost members are part of the time.
 - Failed evaluations on one worker store no time. Aborted evaluations store no time.
-- A split with an error or with failed shards stores its elapsed time plus the median time on one worker. The same split is then not chosen again and again.
+- A split with an error or with failed shards stores its elapsed time plus the median time on one worker. The time counts for the number of workers chosen at the start (`eval_split.worker_count`), even if a retry ran with fewer members. The same split is then not chosen again and again.
 - A split stores no time after a permanent error of its first job before `planned_at`.
 - Mostly cached evaluations store no time. They have less than half of the thunks of the largest recent evaluation with the same worker count.
 - Up to 10 evaluations per worker count store no time after a project became much smaller, and the old times stay until then.
@@ -207,7 +207,7 @@ flowchart LR
 
 | Table | Content |
 |---|---|
-| `eval_split` | One row per split evaluation: `cluster_job`, `source_store_path`, `fingerprint`, `planned_at` |
+| `eval_split` | One row per split evaluation: `cluster_job`, `worker_count` (chosen at the start), `source_store_path`, `fingerprint`, `planned_at` |
 | `eval_shard` | One row per shard: `pattern`, `children`, `predicted_ms`, `state`, `attempts`, `reported_by_job`, `taken_job` |
 
 | `state` | Meaning |

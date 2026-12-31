@@ -545,6 +545,7 @@ mod tests {
                 .then(|| "/nix/store/y1ik7kq0aix92zgaf988pnjwxxsfax4n-source".into()),
             fingerprint: source.then(|| "fp".into()),
             planned_at: planned.then(gradient_types::now),
+            ..Default::default()
         }
     }
 

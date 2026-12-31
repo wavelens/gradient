@@ -38,16 +38,15 @@ use std::collections::{HashMap, HashSet};
 
 crate::sql_fn! {
     UNSUCCESSFUL_SPLIT_QUERY = || format!(
-        "SELECT e.task, count(*)::smallint AS worker_count, \
+        "SELECT e.task, split.worker_count, \
              extract(epoch FROM $2::timestamp - c.created_at)::float8 * 1000 AS elapsed_ms \
-         FROM cluster_job c JOIN cluster_member m ON m.cluster_job = c.id \
-             JOIN evaluation e ON e.id = m.evaluation \
-         WHERE c.id = $1 AND m.eval_index IS NOT NULL AND e.task IS NOT NULL \
+         FROM cluster_job c JOIN eval_split split ON split.cluster_job = c.id \
+             JOIN evaluation e ON e.id = split.evaluation \
+         WHERE c.id = $1 AND split.worker_count IS NOT NULL AND e.task IS NOT NULL \
              AND e.status <> {aborted_evaluation} \
              AND (c.status IN ({queued}, {failed}) \
                  OR c.status = {completed} AND EXISTS (SELECT 1 FROM eval_shard s \
-                     WHERE s.evaluation = e.id AND s.state = {failed_shard})) \
-         GROUP BY e.task, c.created_at",
+                     WHERE s.evaluation = e.id AND s.state = {failed_shard}))",
         aborted_evaluation = crate::sql::status::eval(EvaluationStatus::Aborted),
         queued = i16::from(ClusterJobStatus::Queued),
         failed = i16::from(ClusterJobStatus::Failed),

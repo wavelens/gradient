@@ -19,6 +19,7 @@ pub struct Model {
     pub source_store_path: Option<String>,
     pub fingerprint: Option<String>,
     pub planned_at: Option<NaiveDateTime>,
+    pub worker_count: Option<i16>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
