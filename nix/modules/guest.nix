@@ -106,7 +106,9 @@ in {
   config = lib.mkIf cfg.enable {
     boot = {
       loader.grub.enable = false;
-      kernelParams = [ "console=ttyS0" ];
+      # The clock of a paused guest jumps ahead by the whole pause on resume.
+      # systemd would then kill udev and other services as hung.
+      kernelParams = [ "console=ttyS0" "systemd.service_watchdogs=0" ];
       kernelModules = [ "vhci-hcd" "ext4" ];
       blacklistedKernelModules = [ "vsock_loopback" ];
       initrd.kernelModules = [ "virtio_pci" "virtio_blk" "erofs" "virtiofs" "vsock" "vmw_vsock_virtio_transport" ];
