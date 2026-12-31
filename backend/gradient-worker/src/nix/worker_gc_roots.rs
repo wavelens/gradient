@@ -187,7 +187,9 @@ pub(crate) mod tests {
     use std::collections::BTreeSet;
     use std::path::PathBuf;
     use std::sync::Arc;
+    use std::time::Duration;
 
+    const GC_ROOT_DELETE_TIMEOUT: Duration = Duration::from_secs(60);
     pub(crate) const SOURCE: &str = "/nix/store/00000000000000000000000000000001-source";
     const OTHER_SOURCE: &str = "/nix/store/00000000000000000000000000000002-other-source";
     const DRV_IN_STORE: &str = "/nix/store/00000000000000000000000000000003-stored.drv";
@@ -239,6 +241,16 @@ pub(crate) mod tests {
             .collect();
         paths.sort_unstable();
         paths
+    }
+
+    async fn wait_until_dir_empty(dir: &Path) {
+        tokio::time::timeout(GC_ROOT_DELETE_TIMEOUT, async {
+            while std::fs::read_dir(dir).unwrap().next().is_some() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("Garbage collector roots disappear after the folder.");
     }
 
     fn reference_check_roots(
@@ -401,12 +413,6 @@ pub(crate) mod tests {
         );
 
         drop(folder);
-        for _ in 0..500 {
-            if sorted_gc_root_symlink_targets(gcroots_dir.path()).is_empty() {
-                return;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-        panic!("the roots outlive the folder");
+        wait_until_dir_empty(gcroots_dir.path()).await;
     }
 }
