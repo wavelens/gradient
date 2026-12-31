@@ -40,7 +40,8 @@ const DEVICE_GROUP: &str = "dialout";
 const INTERFACE_WAIT: Duration = Duration::from_secs(60);
 const INTERFACE_POLL: Duration = Duration::from_millis(100);
 const NET_CLASS_DIR: &str = "/sys/class/net";
-const WORK_DISK: &str = "/dev/disk/by-id/virtio-work";
+const BLOCK_DIR: &str = "/sys/block";
+const WORK_DISK_SERIAL: &str = "work";
 const WORK_SOURCE_DIR: &str = "/run/gradient-work-source";
 
 #[derive(Clone, Debug)]
@@ -83,7 +84,7 @@ async fn prepare_steps(job: &RunJob, tasks: &Shutdown) -> Result<PreparedJob> {
     write_secrets(Path::new(SECRETS_DIR), &job.secrets).await?;
     write_phase_payload(job).await?;
     if job.work_disk {
-        mount_work_disk(Path::new(WORK_DISK)).await?;
+        mount_work_disk(Path::new(BLOCK_DIR)).await?;
     }
     mount_shares(&job.mounts).await?;
     if let Some(network) = &job.network {
@@ -224,22 +225,32 @@ async fn mount_shares(mounts: &[GuestMount]) -> Result<()> {
     Ok(())
 }
 
-async fn mount_work_disk(disk: &Path) -> Result<()> {
+async fn mount_work_disk(block_dir: &Path) -> Result<()> {
     let deadline = tokio::time::Instant::now() + INTERFACE_WAIT;
-    while !tokio::fs::try_exists(disk).await.unwrap_or(false) {
+    let disk = loop {
+        if let Some(disk) =
+            find_disk_by_serial(block_dir, WORK_DISK_SERIAL)?.filter(|disk| disk.exists())
+        {
+            break disk;
+        }
         if tokio::time::Instant::now() >= deadline {
-            bail!(
-                "the work disk {} did not appear in the guest",
-                disk.display()
-            );
+            bail!("the work disk did not appear in the guest");
         }
         tokio::time::sleep(INTERFACE_POLL).await;
-    }
+    };
     let disk = disk.to_string_lossy();
     tokio::fs::create_dir_all(WORK_DIR).await?;
     run_command("mount", &["-t", "ext4", &disk, WORK_DIR]).await?;
     let owner = format!("{PROGRAM_USER}:{PROGRAM_USER}");
     run_command("chown", &["-R", &owner, WORK_DIR]).await
+}
+
+fn find_disk_by_serial(block_dir: &Path, serial: &str) -> Result<Option<PathBuf>> {
+    let disk = std::fs::read_dir(block_dir)?.flatten().find(|disk| {
+        std::fs::read_to_string(disk.path().join("serial"))
+            .is_ok_and(|disk_serial| disk_serial.trim() == serial)
+    });
+    Ok(disk.map(|disk| Path::new("/dev").join(disk.file_name())))
 }
 
 #[derive(Debug, PartialEq)]
@@ -491,7 +502,8 @@ mod tests {
 
     use super::{
         GuestNetworkSetupStep, JobSetupError, build_guest_network_setup_steps_from_network_message,
-        copy_job_source_to_work, interface_with_mac, mount_work_disk, write_resolv_conf,
+        copy_job_source_to_work, find_disk_by_serial, interface_with_mac, mount_work_disk,
+        write_resolv_conf,
     };
     use crate::context::UnknownPlaceholder;
 
@@ -499,13 +511,32 @@ mod tests {
     async fn a_missing_work_disk_is_retryable() {
         let dir = tempfile::tempdir().unwrap();
 
-        let error = mount_work_disk(&dir.path().join("virtio-work"))
-            .await
-            .unwrap_err();
+        let error = mount_work_disk(dir.path()).await.unwrap_err();
 
         let error = JobSetupError::from(error);
         assert!(error.message.contains("did not appear in the guest"));
         assert!(error.retryable);
+    }
+
+    #[test]
+    fn a_disk_is_found_by_its_serial_without_a_udev_link() {
+        let block = tempfile::tempdir().unwrap();
+        for (disk, serial) in [
+            ("vda", Some("nix-store")),
+            ("loop0", None),
+            ("vdc", Some("work")),
+        ] {
+            std::fs::create_dir(block.path().join(disk)).unwrap();
+            if let Some(serial) = serial {
+                std::fs::write(block.path().join(disk).join("serial"), serial).unwrap();
+            }
+        }
+
+        assert_eq!(
+            find_disk_by_serial(block.path(), "work").unwrap(),
+            Some(PathBuf::from("/dev/vdc"))
+        );
+        assert_eq!(find_disk_by_serial(block.path(), "wor").unwrap(), None);
     }
 
     #[test]
