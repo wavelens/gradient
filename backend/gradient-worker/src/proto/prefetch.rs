@@ -1274,6 +1274,7 @@ pub(crate) mod multi_nar_tests {
         references: Mutex<HashSet<(String, String)>>,
         connection_protected_paths: Mutex<HashMap<usize, HashSet<String>>>,
         next_connection: AtomicUsize,
+        at_next_referrer_query: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     }
 
     #[derive(Clone, Default)]
@@ -1318,6 +1319,10 @@ pub(crate) mod multi_nar_tests {
 
         pub(crate) fn open_connection_count(&self) -> usize {
             self.connection_protected_paths.lock().len()
+        }
+
+        pub(crate) fn run_at_next_referrer_query(&self, action: impl FnOnce() + Send + 'static) {
+            *self.at_next_referrer_query.lock() = Some(Box::new(action));
         }
 
         fn protect_path(&self, connection: usize, name: &str) {
@@ -1570,6 +1575,9 @@ pub(crate) mod multi_nar_tests {
             &'a mut self,
             path: &'a StorePath,
         ) -> impl ResultLog<Output = DaemonResult<StorePathSet>> + Send + 'a {
+            if let Some(action) = self.0.at_next_referrer_query.lock().take() {
+                action();
+            }
             let referrers = self
                 .0
                 .valid_referrers(&path.to_string())

@@ -361,11 +361,6 @@ impl JobExecutor {
                 _ => None,
             };
             if same_content != Some(true) {
-                if same_content == Some(false)
-                    && let Err(e) = self.store.distrust_store_path(path).await
-                {
-                    warn!(%path, error = format!("{e:#}"), "The local copy of the build input and the committed copy differ. The worker cannot mark that local copy as unusable. Later builds on this worker can still use that copy.");
-                }
                 return Err(ReturnJobError::InputContentMismatch(path.clone()));
             }
         }
@@ -622,7 +617,7 @@ pub(crate) mod tests {
             self.run(&mut self.updater(), build, None).await
         }
 
-        async fn stop_after_early_build(&self) {
+        pub(crate) async fn stop_after_early_build(&self) {
             let (early, _commit) = early_inputs(B_OUT);
             let mut updater = self.updater();
             tokio::select! {
@@ -908,7 +903,48 @@ pub(crate) mod tests {
         );
         assert_eq!(test.updates_of_target(1).await.len(), 1);
         assert!(!test.store_has_target().await);
-        assert!(!test.executor.store.has_path(B_OUT).await.unwrap());
+        assert!(test.executor.store.has_path(B_OUT).await.unwrap());
+    }
+
+    async fn worker_with_other_confirmed_input_copy_and_referrer() -> EarlyBuildTest {
+        let test = EarlyBuildTest::new().await;
+        let other = make_nar_with_cache_metadata(B_OUT, SMALL + 1).0.nar_hash;
+        test.fixture.set_nar_hash(B_OUT, &other.unwrap());
+        add_referrer(&test, B_OUT, false).await;
+        test
+    }
+
+    #[tokio::test]
+    async fn a_build_after_the_commit_uses_a_differing_confirmed_copy_of_its_input() {
+        let test = worker_with_other_confirmed_input_copy_and_referrer().await;
+
+        test.run_after_commit().await.unwrap();
+
+        assert_eq!(test.build_requests(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_job_returned_for_a_differing_confirmed_input_builds_at_the_next_attempt() {
+        let test = worker_with_other_confirmed_input_copy_and_referrer().await;
+        let (early, sender) = early_inputs(B_OUT);
+        commit(sender);
+        let build = build_of_target_with_input(B_OUT);
+        let error = test
+            .run(&mut test.updater(), build, Some(early))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                ReturnJobError::find_error_in_chain(&error),
+                Some(ReturnJobError::InputContentMismatch(_))
+            ),
+            "{error:#}"
+        );
+
+        test.run_after_commit().await.unwrap();
+
+        assert!(test.store_has_target().await);
+        assert!(test.executor.store.has_path(B_OUT).await.unwrap());
     }
 
     #[tokio::test]
@@ -1199,24 +1235,47 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn connections_of_early_builds_close_with_the_reset_of_the_connection_pool() {
+    async fn connections_of_a_replaced_pool_close_as_soon_as_they_are_returned() {
         let test = EarlyBuildTest::new().await;
         test.stop_after_early_build().await;
         let store = &test.executor.store;
-        let used_during_reset = store.acquire().await.unwrap();
-        let server = &test.fixture.server;
-        let open_connections = || test.fixture.daemon.open_connection_count();
+        let returned_first = store.acquire().await.unwrap();
+        let returned_last = store.acquire().await.unwrap();
+        let open_connections = async |count: usize| {
+            let reached = test.fixture.server.wait_for_message_condition(|_| {
+                test.fixture.daemon.open_connection_count() == count
+            });
+            tokio::time::timeout(Duration::from_secs(5), reached)
+                .await
+                .unwrap_or_else(|_| panic!("the daemon never had {count} open connections"));
+        };
 
         store.reset_connection_pool().await;
-        server
-            .wait_for_message_condition(|_| open_connections() == 1)
-            .await;
+        open_connections(2).await;
 
-        drop(used_during_reset);
-        store.reset_connection_pool().await;
-        server
-            .wait_for_message_condition(|_| open_connections() == 0)
-            .await;
+        drop(returned_first);
+        open_connections(1).await;
+
+        drop(returned_last);
+        open_connections(0).await;
+    }
+
+    #[tokio::test]
+    async fn an_output_confirmed_before_its_deletion_stays_in_the_store() {
+        let test = EarlyBuildTest::new().await;
+        test.stop_after_early_build().await;
+        let store = &test.executor.store;
+        let target = [target_output()];
+        test.fixture.daemon.run_at_next_referrer_query({
+            let outputs = store.untrusted_outputs.clone();
+            let target = target.clone();
+            move || outputs.remove_store_paths(&target)
+        });
+
+        store.delete_early_build_outputs(&target).await.unwrap();
+
+        assert!(test.store_has_target().await);
+        assert_eq!(test.fixture.daemon.count("collect_garbage"), 0);
     }
 
     #[tokio::test]
@@ -1315,7 +1374,8 @@ pub(crate) mod tests {
         let nar = gradient_util::nar::single_file_nar(&drv_bytes, false);
         let nar_hash = format!("sha256:{}", hex::encode(Sha256::digest(&nar)));
         test.fixture.set_nar_hash(&drv.drv_path, &nar_hash);
-        store.distrust_store_path(&drv.drv_path).await.unwrap();
+        let drv_paths = std::slice::from_ref(&drv.drv_path);
+        drop(store.untrusted_outputs.claim(drv_paths).await.unwrap());
         assert!(!store.has_path(&drv.drv_path).await.unwrap());
         store
             .write_derivation(&drv.drv_path, &drv_bytes)

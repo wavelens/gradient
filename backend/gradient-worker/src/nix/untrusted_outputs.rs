@@ -4,12 +4,12 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::ErrorKind;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use gradient_util::store_path::{nix_store_path, strip_store_prefix};
 use gradient_util::sync::Mutex;
 use tokio::fs;
@@ -27,9 +27,15 @@ struct Inner {
     outputs: Mutex<HashMap<String, OutputState>>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StorePathUse {
+    Unused,
+    EarlyBuild,
+    Deletion,
+}
+
 struct OutputState {
-    in_use: bool,
+    used_by: StorePathUse,
     uncommitted_input_hashes: Option<BTreeMap<String, String>>,
 }
 
@@ -40,7 +46,7 @@ impl UntrustedOutputs {
             .map(|file| {
                 let file = file?;
                 let state = OutputState {
-                    in_use: false,
+                    used_by: StorePathUse::Unused,
                     uncommitted_input_hashes: serde_json::from_slice(&std::fs::read(file.path())?)
                         .ok(),
                 };
@@ -67,7 +73,7 @@ impl UntrustedOutputs {
             .outputs
             .lock()
             .get(strip_store_prefix(store_path))
-            .is_some_and(|output| !output.in_use)
+            .is_some_and(|output| output.used_by != StorePathUse::EarlyBuild)
     }
 
     pub(crate) fn uncommitted_input_hashes(
@@ -92,7 +98,7 @@ impl UntrustedOutputs {
             .outputs
             .lock()
             .iter()
-            .filter(|(_, output)| !output.in_use)
+            .filter(|(_, output)| output.used_by == StorePathUse::Unused)
             .map(|(name, _)| nix_store_path(name))
             .collect()
     }
@@ -101,7 +107,7 @@ impl UntrustedOutputs {
         &self,
         store_paths: &[String],
     ) -> Result<Vec<String>> {
-        check_early_build_paths(&self.inner.outputs.lock(), store_paths)
+        find_unused_early_build_outputs(&self.inner.outputs.lock(), store_paths)
     }
 
     pub(crate) async fn claim(&self, store_paths: &[String]) -> Result<EarlyBuildOutputClaim> {
@@ -112,7 +118,7 @@ impl UntrustedOutputs {
             .context("no directory for the outputs of early builds")?;
         let (claim, replaces_marker) = {
             let mut known = self.inner.outputs.lock();
-            check_early_build_paths(&known, store_paths)?;
+            find_unused_early_build_outputs(&known, store_paths)?;
             let names: Vec<String> = store_paths
                 .iter()
                 .map(|path| strip_store_prefix(path).to_owned())
@@ -120,7 +126,7 @@ impl UntrustedOutputs {
             let mut replaces_marker = false;
             for name in &names {
                 let claimed = OutputState {
-                    in_use: true,
+                    used_by: StorePathUse::EarlyBuild,
                     uncommitted_input_hashes: None,
                 };
                 replaces_marker |= known.insert(name.clone(), claimed).is_some();
@@ -141,11 +147,41 @@ impl UntrustedOutputs {
         Ok(claim)
     }
 
+    pub(crate) fn claim_for_deletion(
+        &self,
+        store_paths: &HashSet<String>,
+    ) -> Result<EarlyBuildOutputClaim> {
+        let mut known = self.inner.outputs.lock();
+        let mut names = Vec::new();
+        for path in store_paths {
+            let name = strip_store_prefix(path);
+            ensure!(
+                known
+                    .get(name)
+                    .is_some_and(|output| output.used_by == StorePathUse::Unused),
+                "The store path {path} is no longer an unused output of an early build. The worker did not delete it."
+            );
+            names.push(name.to_owned());
+        }
+        for name in &names {
+            if let Some(output) = known.get_mut(name) {
+                output.used_by = StorePathUse::Deletion;
+            }
+        }
+        Ok(EarlyBuildOutputClaim {
+            outputs: self.clone(),
+            names,
+        })
+    }
+
     pub(crate) fn remove_store_paths(&self, store_paths: &[String]) {
         let mut known = self.inner.outputs.lock();
         for path in store_paths {
             let name = strip_store_prefix(path);
-            if known.get(name).is_some_and(|output| !output.in_use) {
+            if known
+                .get(name)
+                .is_some_and(|output| output.used_by == StorePathUse::Unused)
+            {
                 known.remove(name);
                 self.inner.remove_output_marker(name);
             }
@@ -153,18 +189,24 @@ impl UntrustedOutputs {
     }
 }
 
-fn check_early_build_paths(
+fn find_unused_early_build_outputs(
     known: &HashMap<String, OutputState>,
     store_paths: &[String],
 ) -> Result<Vec<String>> {
     let mut found = Vec::new();
     for path in store_paths {
-        match known.get(strip_store_prefix(path)) {
+        match known
+            .get(strip_store_prefix(path))
+            .map(|output| output.used_by)
+        {
             None => {}
-            Some(output) if output.in_use => {
+            Some(StorePathUse::Unused) => found.push(path.clone()),
+            Some(StorePathUse::EarlyBuild) => {
                 bail!("an early build on this worker is still using the store path {path}")
             }
-            Some(_) => found.push(path.clone()),
+            Some(StorePathUse::Deletion) => bail!(
+                "The worker began deletion of the store path {path}. That path is an old output from an early build."
+            ),
         }
     }
     Ok(found)
@@ -218,7 +260,7 @@ impl Drop for EarlyBuildOutputClaim {
         let mut known = self.outputs.inner.outputs.lock();
         for name in &self.names {
             if let Some(output) = known.get_mut(name) {
-                output.in_use = false;
+                output.used_by = StorePathUse::Unused;
             }
         }
     }
@@ -287,6 +329,37 @@ mod tests {
             paths()
         );
         assert!(outputs.claim(&paths()).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn outputs_reserved_for_deletion_can_be_neither_confirmed_nor_claimed() {
+        let dir = tempfile::tempdir().unwrap();
+        let outputs = UntrustedOutputs::open(dir.path().to_owned()).unwrap();
+        let hashes = BTreeMap::from([("/nix/store/input".to_owned(), "sha256:abc".to_owned())]);
+        let early_build = outputs.claim(&paths()).await.unwrap();
+        early_build
+            .save_input_nar_hashes(hashes.clone())
+            .await
+            .unwrap();
+        let to_delete: HashSet<String> = paths().into_iter().collect();
+        assert!(outputs.claim_for_deletion(&to_delete).is_err());
+        drop(early_build);
+
+        let deletion = outputs.claim_for_deletion(&to_delete).unwrap();
+        outputs.remove_store_paths(&paths());
+        assert!(outputs.contains(OUTPUT));
+        assert!(outputs.is_from_stopped_build(OUTPUT));
+        assert!(outputs.claim(&paths()).await.is_err());
+        assert!(outputs.claim_for_deletion(&to_delete).is_err());
+
+        drop(deletion);
+        assert_eq!(outputs.uncommitted_input_hashes(OUTPUT).unwrap(), hashes);
+        outputs
+            .claim_for_deletion(&to_delete)
+            .unwrap()
+            .commit_inputs();
+        assert!(!outputs.contains(OUTPUT));
+        assert!(outputs.claim_for_deletion(&to_delete).is_err());
     }
 
     #[tokio::test]
