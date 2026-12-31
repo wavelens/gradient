@@ -97,7 +97,7 @@ pkgs.testers.runNixOSTest {
     networking.firewall.enable = false;
     virtualisation = {
       cores = 2;
-      memorySize = 2048;
+      memorySize = lib.mkDefault 2048;
       diskSize = 4096;
       writableStore = true;
     };
