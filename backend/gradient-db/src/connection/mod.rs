@@ -47,6 +47,7 @@ fn make_connect_options(
     max_connections: u32,
     min_connections: u32,
     statement_timeout: Option<Duration>,
+    session_settings: &'static [(&'static str, &'static str)],
 ) -> Result<ConnectOptions> {
     let mut opt = ConnectOptions::new(db_url(cli)?);
 
@@ -73,7 +74,8 @@ fn make_connect_options(
                 isolate_projects,
             )])
             // JIT can spend seconds compiling recursive graph walks, because cost estimates hit millions, but actual execution time is milliseconds.
-            .options([("jit", "off")]);
+            .options([("jit", "off")])
+            .options(session_settings.iter().copied());
         match &statement_timeout_ms {
             Some(ms) => pg.options([("statement_timeout", ms.as_str())]),
             None => pg,
@@ -156,6 +158,7 @@ pub async fn connect_db(cli: &Cli) -> Result<DatabaseConnection> {
         cli.database.max_connections.get(),
         cli.database.min_connections,
         None,
+        &[],
     )?)
     .await
     .context("connect to database")?;
@@ -267,6 +270,7 @@ pub async fn connect_web_db(cli: &Cli) -> Result<DatabaseConnection> {
         cli.database.web_max_connections.get(),
         cli.database.web_min_connections,
         Some(WEB_STATEMENT_TIMEOUT),
+        &[],
     )?)
     .await
     .context("connect web database pool")
@@ -281,10 +285,13 @@ pub async fn connect_visitor_db(cli: &Cli) -> Result<DatabaseConnection> {
         cli.database.visitor_max_connections.get(),
         cli.database.visitor_min_connections,
         Some(VISITOR_STATEMENT_TIMEOUT),
+        &[],
     )?)
     .await
     .context("connect visitor database pool")
 }
+
+const CACHE_DB_SESSION_SETTINGS: [(&str, &str); 1] = [("plan_cache_mode", "force_generic_plan")];
 
 pub async fn connect_cache_db(cli: &Cli) -> Result<DatabaseConnection> {
     Database::connect(make_connect_options(
@@ -292,6 +299,7 @@ pub async fn connect_cache_db(cli: &Cli) -> Result<DatabaseConnection> {
         cli.database.cache_max_connections.get(),
         cli.database.cache_min_connections,
         Some(gradient_wire::messages::CACHE_QUERY_BUDGET),
+        &CACHE_DB_SESSION_SETTINGS,
     )?)
     .await
     .context("connect cache database pool")
@@ -406,5 +414,45 @@ mod lock_table_tests {
         assert!(lock_table_warning(511).is_some());
         assert!(lock_table_warning(512).is_none());
         assert!(lock_table_warning(2048).is_none());
+    }
+}
+
+#[cfg(test)]
+mod cache_db_plan_tests {
+    use super::*;
+    use gradient_fixtures::database::TestDatabase;
+
+    crate::sql! {
+        COUNT_PATHS_WITH_HASHES = "SELECT count(*) FROM cached_path WHERE hash = ANY($1::text[])",
+            params = [CachedPathHashes(1)];
+
+        COUNT_REUSED_AND_NEW_PLANS = "SELECT sum(generic_plans)::int8 AS reused, sum(custom_plans)::int8 AS new FROM pg_prepared_statements WHERE statement LIKE 'SELECT count(*) FROM cached_path%'",
+            params = [];
+    }
+
+    #[tokio::test]
+    async fn connect_cache_db_always_uses_general_plan() {
+        let test_db = TestDatabase::create().await;
+        let mut cli = Cli::default();
+        cli.database.url = Some(format!("postgres:///{}", test_db.name()));
+        cli.database.cache_max_connections = std::num::NonZeroU32::MIN;
+        let cache_db = connect_cache_db(&cli).await.unwrap();
+
+        for _ in 0..3 {
+            cache_db
+                .query_one_raw(COUNT_PATHS_WITH_HASHES.bind([vec!["a".to_owned()].into()]))
+                .await
+                .unwrap();
+        }
+
+        let plans = cache_db
+            .query_one_raw(COUNT_REUSED_AND_NEW_PLANS.stmt())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(plans.try_get::<i64>("", "reused").unwrap(), 3);
+        assert_eq!(plans.try_get::<i64>("", "new").unwrap(), 0);
+        cache_db.close().await.unwrap();
+        test_db.finish().await;
     }
 }
