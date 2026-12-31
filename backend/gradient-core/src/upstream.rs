@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use governor::{DefaultDirectRateLimiter, Quota, RateLimiter};
 use gradient_util::sync::Mutex;
 use sea_orm::ConnectionTrait;
-use tokio::sync::{Semaphore, watch};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 
 use gradient_db::caches::upstream::{UpstreamAccum, UpstreamEndpoint};
 use gradient_db::caches::upstream_narinfo::{
@@ -227,11 +227,7 @@ pub fn breakers() -> &'static UpstreamBreakers {
     BREAKERS.get_or_init(UpstreamBreakers::new)
 }
 
-pub const PARALLEL_THRESHOLD: usize = 4;
-
-pub fn should_race(n: usize) -> bool {
-    n <= PARALLEL_THRESHOLD
-}
+const FIRST_ROUND_ALL_CACHES_LIMIT: usize = 4;
 
 pub fn order_endpoints(eps: &mut [UpstreamEndpoint]) {
     eps.sort_by(|a, b| {
@@ -377,14 +373,21 @@ async fn fetch_and_verify_upstream_narinfo(
     ep: &UpstreamEndpoint,
     hash: &str,
     store_path: &str,
+    taken_request_slot: Option<OwnedSemaphorePermit>,
 ) -> SharedProbeOutcome {
     let permit_wait = Instant::now();
-    let _permit = match tokio::time::timeout(
-        PERMIT_ACQUIRE_TIMEOUT,
-        upstream_query_limits.lookup_semaphore(ep).acquire_owned(),
-    )
-    .await
-    {
+    let slot = async {
+        match taken_request_slot {
+            Some(slot) => Ok(slot),
+            None => {
+                upstream_query_limits
+                    .lookup_semaphore(ep)
+                    .acquire_owned()
+                    .await
+            }
+        }
+    };
+    let _permit = match tokio::time::timeout(PERMIT_ACQUIRE_TIMEOUT, slot).await {
         Ok(Ok(permit)) => permit,
         Ok(Err(_)) | Err(_) => {
             return SharedProbeOutcome {
@@ -469,6 +472,7 @@ async fn probe_one(
     mapper: &StorePathMapper,
     hash: &str,
     store_path: &str,
+    mut taken_request_slot: Option<OwnedSemaphorePermit>,
 ) -> (f64, SampleKind, Option<VerifiedPath>, bool) {
     enum StartOrWait {
         Start(watch::Sender<Option<SharedProbeOutcome>>),
@@ -500,6 +504,7 @@ async fn probe_one(
                     ep,
                     hash,
                     store_path,
+                    taken_request_slot.take(),
                 )
                 .await;
                 if let Some(k) = guard.key.take() {
@@ -510,6 +515,7 @@ async fn probe_one(
                 break (outcome, sent_request);
             }
             StartOrWait::Wait(mut rx) => {
+                taken_request_slot = None;
                 if let Ok(guard) = rx.wait_for(Option::is_some).await
                     && let Some(outcome) = guard.as_ref().cloned()
                 {
@@ -774,6 +780,8 @@ pub async fn lookup_upstream_narinfo(
     mapper: StorePathMapper,
     target: StorePath,
 ) -> ProbeResult {
+    use futures::stream::{FuturesUnordered, StreamExt as _};
+
     let original = mapper.outbound(&target);
     let hash = original.hash().to_string();
     let store_path = original.full();
@@ -800,72 +808,40 @@ pub async fn lookup_upstream_narinfo(
         )
     };
 
-    if should_race(endpoints.len()) {
-        use futures::stream::{FuturesUnordered, StreamExt as _};
-        let mut remaining_never_copy = endpoints.iter().filter(|e| e.never_copy_to_cache).count();
-        let mut futs: FuturesUnordered<_> = endpoints
-            .iter()
-            .map(|ep| {
-                let (upstream_query_limits, mapper, hash, path) =
-                    (&upstream_query_limits, &mapper, &hash, &store_path);
-                async move {
-                    let (latency, kind, hit, sent_request) =
-                        probe_one(http, upstream_query_limits, ep, mapper, hash, path).await;
-                    (ep, latency, kind, hit, sent_request)
-                }
-            })
-            .collect();
-
-        let mut results = Vec::new();
-        let mut have_hit = false;
-        let mut have_never_copy_hit = false;
-        while let Some((ep, latency, kind, hit, sent_request)) = futs.next().await {
-            if ep.never_copy_to_cache {
-                remaining_never_copy = remaining_never_copy.saturating_sub(1);
-            }
-            if sent_request {
-                samples.push(ProbeSample {
-                    upstream: ep.id,
-                    latency_ms: latency,
-                    kind,
-                });
-            }
-            match kind {
-                SampleKind::Miss => missed_upstreams.push(ep.id),
-                SampleKind::Error => failed_upstreams.push(ep.id),
-                SampleKind::Hit => {}
-            }
-            if hit.is_some() {
-                have_hit = true;
-                if ep.never_copy_to_cache {
-                    have_never_copy_hit = true;
-                }
-            }
-            results.push((ep, latency, hit));
-            if have_never_copy_hit || (have_hit && remaining_never_copy == 0) {
+    let ask_all_caches_first = endpoints.len() <= FIRST_ROUND_ALL_CACHES_LIMIT;
+    let mut remaining_never_copy = endpoints.iter().filter(|e| e.never_copy_to_cache).count();
+    let mut unasked_caches_by_rating = endpoints.as_slice();
+    let mut pending_cache_requests = FuturesUnordered::new();
+    let mut results = Vec::new();
+    let mut have_hit = false;
+    let mut have_never_copy_hit = false;
+    loop {
+        while !have_hit && let Some((ep, lower_rated)) = unasked_caches_by_rating.split_first() {
+            let taken_request_slot = upstream_query_limits
+                .lookup_semaphore(ep)
+                .try_acquire_owned()
+                .ok();
+            let ask_in_parallel =
+                ask_all_caches_first || (!results.is_empty() && taken_request_slot.is_some());
+            if !ask_in_parallel && !pending_cache_requests.is_empty() {
                 break;
             }
+            unasked_caches_by_rating = lower_rated;
+            let (limits, mapper, hash, path) =
+                (&upstream_query_limits, &mapper, &hash, &store_path);
+            pending_cache_requests.push(async move {
+                let (latency, kind, hit, sent_request) =
+                    probe_one(http, limits, ep, mapper, hash, path, taken_request_slot).await;
+                (ep, latency, kind, hit, sent_request)
+            });
         }
-
-        return ProbeResult::settle(
-            select_best_hit(results),
-            samples,
-            missed_upstreams,
-            tripped,
-            failed_upstreams,
-        );
-    }
-
-    for ep in endpoints.iter() {
-        let (latency, kind, hit, sent_request) = probe_one(
-            http,
-            &upstream_query_limits,
-            ep,
-            &mapper,
-            &hash,
-            &store_path,
-        )
-        .await;
+        let Some((ep, latency, kind, hit, sent_request)) = pending_cache_requests.next().await
+        else {
+            break;
+        };
+        if ep.never_copy_to_cache {
+            remaining_never_copy = remaining_never_copy.saturating_sub(1);
+        }
         if sent_request {
             samples.push(ProbeSample {
                 upstream: ep.id,
@@ -879,11 +855,22 @@ pub async fn lookup_upstream_narinfo(
             SampleKind::Hit => {}
         }
         if hit.is_some() {
-            return ProbeResult::settle(hit, samples, missed_upstreams, tripped, failed_upstreams);
+            have_hit = true;
+            have_never_copy_hit |= ep.never_copy_to_cache;
+        }
+        results.push((ep, latency, hit));
+        if have_never_copy_hit || (have_hit && remaining_never_copy == 0) {
+            break;
         }
     }
 
-    ProbeResult::settle(None, samples, missed_upstreams, tripped, failed_upstreams)
+    ProbeResult::settle(
+        select_best_hit(results),
+        samples,
+        missed_upstreams,
+        tripped,
+        failed_upstreams,
+    )
 }
 
 #[derive(Debug, Clone)]
@@ -2445,13 +2432,6 @@ mod tests {
     }
 
     #[test]
-    fn should_race_only_for_small_n() {
-        assert!(should_race(1));
-        assert!(should_race(4));
-        assert!(!should_race(5));
-    }
-
-    #[test]
     fn select_best_hit_picks_lowest_latency_hit() {
         let (a, b) = (ep(None, None), ep(None, None));
         let hit = |ep: &UpstreamEndpoint| VerifiedPath {
@@ -2619,5 +2599,128 @@ mod tests {
             elapsed < Duration::from_millis(600),
             "raced lookup waited for slow upstream: {elapsed:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn miss_asks_remaining_caches_at_once() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let mut server = tokio::task::JoinSet::new();
+        server.spawn(async move {
+            let mut responses = tokio::task::JoinSet::new();
+            let all_remaining_requests_arrived = Arc::new(tokio::sync::Barrier::new(5));
+            loop {
+                let (mut connection, _) = listener.accept().await.unwrap();
+                let all_remaining_requests_arrived = Arc::clone(&all_remaining_requests_arrived);
+                responses.spawn(async move {
+                    let mut request = [0; 4096];
+                    let length = connection.read(&mut request).await.unwrap();
+                    if !request[..length].starts_with(b"GET /best/") {
+                        all_remaining_requests_arrived.wait().await;
+                    }
+                    let response =
+                        b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
+                    connection.write_all(response).await.unwrap();
+                });
+            }
+        });
+        let endpoints: Vec<UpstreamEndpoint> = ["best", "b", "c", "d", "e", "f"]
+            .into_iter()
+            .map(|name| UpstreamEndpoint {
+                url: format!("http://{address}/{name}/").parse().unwrap(),
+                ..endpoint().want_mass_query(true)
+            })
+            .collect();
+
+        let result = lookup(endpoints).await;
+
+        assert_eq!(result.missed_upstreams.len(), 6);
+        assert!(result.unanswered.is_empty());
+    }
+
+    #[tokio::test]
+    async fn store_path_lookup_waits_one_slot_at_a_time() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let requests = Arc::new(AtomicUsize::new(0));
+        let second_request = Arc::new(Semaphore::new(0));
+        let answers = Arc::new(Semaphore::new(1));
+        let mut server = tokio::task::JoinSet::new();
+        let (seen, arrived, allowed) = (requests.clone(), second_request.clone(), answers.clone());
+        server.spawn(async move {
+            loop {
+                let (mut connection, _) = listener.accept().await.unwrap();
+                let mut request = [0; 4096];
+                assert!(connection.read(&mut request).await.unwrap() > 0);
+                if seen.fetch_add(1, Ordering::SeqCst) == 1 {
+                    arrived.add_permits(1);
+                }
+                allowed.acquire().await.unwrap().forget();
+                let response =
+                    b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
+                connection.write_all(response).await.unwrap();
+            }
+        });
+        let endpoints: Vec<UpstreamEndpoint> = (0..6)
+            .map(|_| UpstreamEndpoint {
+                url: format!("http://{address}/").parse().unwrap(),
+                ..endpoint()
+            })
+            .collect();
+        let limits = Arc::new(UpstreamQueryLimits::new(1, 1));
+        let shared_slots = limits.lookup_semaphore(&endpoints[0]);
+
+        let mut lookup = tokio::task::JoinSet::new();
+        lookup.spawn(async move {
+            lookup_upstream_narinfo(
+                &crate::upstream::http_client_for_user_supplied_urls_allowing_loopback(),
+                Arc::new(endpoints),
+                limits,
+                identity_store_path_mapper(),
+                StorePath::parse_stored(SIGNED_PATH).expect("path"),
+            )
+            .await
+        });
+        second_request.acquire().await.unwrap().forget();
+        let mut other_lookup = Box::pin(shared_slots.acquire_owned());
+        assert!(futures::poll!(other_lookup.as_mut()).is_pending());
+        answers.add_permits(5);
+        let other_slot = other_lookup.await.unwrap();
+
+        assert_eq!(requests.load(Ordering::SeqCst), 2);
+        drop(other_slot);
+        let result = lookup.join_next().await.unwrap().unwrap();
+        assert_eq!(result.missed_upstreams.len(), 6);
+    }
+
+    #[tokio::test]
+    async fn best_rated_cache_hit_skips_other_caches() {
+        let (body, key) = signed_narinfo(SIGNED_PATH);
+        let best_server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_string(body))
+            .mount(&best_server)
+            .await;
+        let other_server = wiremock::MockServer::start().await;
+        let best = UpstreamEndpoint {
+            url: best_server.uri().parse().unwrap(),
+            public_key: Some(key),
+            ..endpoint()
+        };
+        let mut endpoints = vec![best.clone()];
+        endpoints.extend((0..5).map(|_| UpstreamEndpoint {
+            url: other_server.uri().parse().unwrap(),
+            ..endpoint()
+        }));
+
+        let result = lookup(endpoints).await;
+
+        assert_eq!(result.best.expect("hit").verified_by, best.id);
+        assert!(other_server.received_requests().await.unwrap().is_empty());
     }
 }
