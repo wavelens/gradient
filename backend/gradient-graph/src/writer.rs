@@ -1757,11 +1757,23 @@ pub(crate) async fn complete_or_fail_shared_builds(
     Ok(substitute_logs)
 }
 
+fn split_at_repeated_path(
+    queued: &mut Vec<(NarCommit, Reply<NarCommitted>)>,
+) -> Vec<(NarCommit, Reply<NarCommitted>)> {
+    let mut paths = HashSet::new();
+    let batch_len = queued
+        .iter()
+        .take_while(|(commit, _)| paths.insert(commit.store_path.as_str()))
+        .count();
+    queued.split_off(batch_len)
+}
+
 pub(crate) async fn commit_queued_nar_uploads(
     ctx: &DbContext,
     health: Option<&SupervisorHealth>,
-    queued: Vec<(NarCommit, Reply<NarCommitted>)>,
+    mut queued: Vec<(NarCommit, Reply<NarCommitted>)>,
 ) -> Vec<(NarCommit, Reply<NarCommitted>)> {
+    let repeated_path_commits = split_at_repeated_path(&mut queued);
     let (commits, commit_replies): (Vec<NarCommit>, Vec<Reply<NarCommitted>>) =
         queued.into_iter().unzip();
     // Demotion, garbage collection, and the orphan pass of shard repair only run inside the graph writer, and only when the record writer is idle. Only the writer for the commit of a store path can remove the unused uploads of that store path. So the objects found here stay in place until the commit can write their key to a row.
@@ -1781,7 +1793,8 @@ pub(crate) async fn commit_queued_nar_uploads(
     match committed {
         Ok((committed, substitute_logs)) => {
             let mut landed: Vec<_> = commits.into_iter().zip(commit_replies).collect();
-            let deferred = landed.split_off(committed.len());
+            let mut deferred = landed.split_off(committed.len());
+            deferred.extend(repeated_path_commits);
             let mut unreferenced = Vec::new();
             for ((commit, _), outcome) in landed.iter().zip(&committed) {
                 if let Ok(done) = outcome {
@@ -1807,7 +1820,7 @@ pub(crate) async fn commit_queued_nar_uploads(
         }
         Err(e) => {
             send_error_to_replies(commit_replies, &e);
-            Vec::new()
+            repeated_path_commits
         }
     }
 }
