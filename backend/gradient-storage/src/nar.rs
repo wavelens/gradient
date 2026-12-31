@@ -31,6 +31,7 @@ use harmonia_store_path::StorePath;
 use harmonia_utils_hash::{Algorithm, Context as HashContext};
 pub use object_store::MultipartUpload;
 use object_store::{ClientOptions, ObjectStore, ObjectStoreExt as _, PutPayload, path::Path};
+use std::collections::BTreeMap;
 use std::io::SeekFrom;
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -139,6 +140,34 @@ async fn sync_directory_of(file: &std::path::Path) -> Result<()> {
         .sync_all()
         .await
         .context("Sync the object directory")
+}
+
+async fn directories_to_flush_with_entry(
+    destinations: Vec<&std::path::Path>,
+) -> Result<BTreeMap<&std::path::Path, &std::path::Path>> {
+    let mut one_entry_per_directory = BTreeMap::new();
+    for dest in destinations {
+        for entry in dest.ancestors() {
+            let Some(directory) = entry.parent() else {
+                break;
+            };
+            one_entry_per_directory.insert(directory, entry);
+            if tokio::fs::try_exists(directory).await? {
+                break;
+            }
+        }
+    }
+    Ok(one_entry_per_directory)
+}
+
+async fn sync_all_directories(
+    one_entry_per_directory: BTreeMap<&std::path::Path, &std::path::Path>,
+) -> Result<()> {
+    let syncs: Vec<_> = one_entry_per_directory
+        .into_values()
+        .map(sync_directory_of)
+        .collect();
+    futures::future::try_join_all(syncs).await.map(drop)
 }
 
 async fn sync_filesystem_of(directory: Arc<std::fs::File>) -> Result<()> {
@@ -879,13 +908,14 @@ impl NarStore {
     async fn move_staged_file(&self, object: Path, staged: &std::path::Path) -> Result<()> {
         if let Some(base) = self.object_or_host.local_base() {
             let dest = base.join(object.as_ref());
+            let directories = directories_to_flush_with_entry(vec![dest.as_path()]).await?;
             if let Some(parent) = dest.parent() {
                 tokio::fs::create_dir_all(parent)
                     .await
                     .context("create the object directory")?;
             }
             match tokio::fs::rename(staged, &dest).await {
-                Ok(()) => return sync_directory_of(&dest).await,
+                Ok(()) => return sync_all_directories(directories).await,
                 Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices => {}
                 Err(e) => return Err(e).context("rename the staged file into the store"),
             }
@@ -927,26 +957,13 @@ impl NarStore {
         if destinations.len() >= SYNC_FILESYSTEM_FROM_FILE_COUNT {
             return write_temp_files_sync_and_rename(&temporary_upload_dir, &destinations).await;
         }
-        let mut one_entry_per_directory = std::collections::BTreeMap::new();
-        for (dest, _) in &destinations {
-            for entry in dest.ancestors() {
-                let Some(directory) = entry.parent() else {
-                    break;
-                };
-                one_entry_per_directory.insert(directory, entry);
-                if tokio::fs::try_exists(directory).await? {
-                    break;
-                }
-            }
-        }
+        let paths = destinations.iter().map(|(dest, _)| dest.as_path());
+        let directories = directories_to_flush_with_entry(paths.collect()).await?;
         futures::future::try_join_all(destinations.iter().map(|(dest, data)| {
             write_temp_file_sync_and_rename(&temporary_upload_dir, dest, data)
         }))
         .await?;
-        for entry in one_entry_per_directory.into_values() {
-            sync_directory_of(entry).await?;
-        }
-        Ok(())
+        sync_all_directories(directories).await
     }
 
     async fn get_stream_from(
@@ -1793,6 +1810,23 @@ mod tests {
             .unwrap();
 
         assert_eq!(TEST_FLUSH_COUNT.get() - before, 3);
+    }
+
+    #[tokio::test]
+    async fn a_moved_file_flushes_the_parents_of_new_directories() {
+        let dir = TempDir::new().unwrap();
+        let store = NarStore::local(dir.path()).unwrap();
+        std::fs::create_dir(dir.path().join("nars")).unwrap();
+        let received = dir.path().join("received");
+        for (key, flushes) in [("0a".repeat(16), 2), (format!("0a{}", "b".repeat(30)), 1)] {
+            std::fs::write(&received, b"nar").unwrap();
+            let before = TEST_FLUSH_COUNT.get();
+
+            store.adopt_file(&key, &received).await.unwrap();
+
+            assert_eq!(TEST_FLUSH_COUNT.get() - before, flushes, "{key}");
+            assert_eq!(store.get(&key).await.unwrap(), Some(b"nar".to_vec()));
+        }
     }
 
     #[tokio::test]
