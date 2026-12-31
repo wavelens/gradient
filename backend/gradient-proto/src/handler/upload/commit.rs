@@ -580,6 +580,10 @@ async fn place_passed_through(
     if !matches!(stored, Ok(false)) {
         let _ = staged.remove().await;
         stored.map_err(retry)?;
+        nar_storage
+            .sync_dirs_for_stored_object(&key)
+            .await
+            .map_err(retry)?;
         return Ok(verified);
     }
 
@@ -1794,6 +1798,35 @@ mod tests {
 
         assert_eq!(state.nar_storage.get(&hash).await.unwrap().unwrap(), b"OLD");
         assert_eq!(std::fs::read_dir(partials.root()).unwrap().count(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_nar_is_confirmed_only_after_its_directory_is_synced() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let hash = "d".repeat(32);
+        let state = test_state(empty_db());
+        let nar_storage = &state.nar_storage;
+        let directory = nar_storage.local_base().unwrap().join("nars/dd");
+        std::fs::create_dir_all(&directory).unwrap();
+        let dir = tempfile::TempDir::new().unwrap();
+        let partials = gradient_storage::PartialStore::new(dir.path()).unwrap();
+        let (compressed, metadata) = build_upload_metadata_with_matching_nar_hash_and_size(b"abc");
+        let UploadMetadata::Nar(metadata) = metadata else {
+            unreachable!()
+        };
+        for (mode, confirmed) in [(0o300, false), (0o300, false), (0o700, true)] {
+            std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(mode)).unwrap();
+            let mut writer = partials.open_writer("peer/d", "d", 0, 0).await.unwrap();
+            writer.append(0, &compressed).await.unwrap();
+
+            let store_path = format!("/nix/store/{hash}-p");
+            let placed =
+                place_passed_through(nar_storage, &hash, &store_path, writer, &metadata).await;
+
+            assert_eq!(placed.is_ok(), confirmed, "{placed:?}");
+        }
+        assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 1);
     }
 
     #[tokio::test]
