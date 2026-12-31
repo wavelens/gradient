@@ -14,6 +14,7 @@ pub mod gcroots;
 pub mod log;
 pub mod store;
 pub mod system_features;
+pub(crate) mod untrusted_outputs;
 pub(crate) mod worker_gc_roots;
 
 pub fn check_flake_lock_with_allowlist(

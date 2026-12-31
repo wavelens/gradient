@@ -557,6 +557,8 @@ pub enum JobUpdateKind {
     StepResult(StepResult),
     #[proto(80)]
     SbomEvalReport(Vec<DerivationMetaReport>),
+    #[proto(80)]
+    EarlyBuildFailed,
 }
 
 #[derive(Proto, Debug, Clone, PartialEq, Eq, Default)]
@@ -609,6 +611,7 @@ impl JobUpdateKind {
             Self::InputSources { .. } => "InputSources",
             Self::StepResult(_) => "StepResult",
             Self::SbomEvalReport(_) => "SbomEvalReport",
+            Self::EarlyBuildFailed => "EarlyBuildFailed",
         }
     }
 }

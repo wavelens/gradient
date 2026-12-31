@@ -1234,11 +1234,16 @@ pub(crate) mod multi_nar_tests {
         DaemonError, DaemonResult, DaemonStore, FutureResultExt as _, HandshakeDaemonStore,
         ResultLog, ResultLogExt as _, TrustLevel,
     };
-    use harmonia_protocol::daemon_wire::types2::{BuildMode, BuildResult, KeyedBuildResult};
+    use harmonia_protocol::daemon_wire::types2::{
+        BuildMode, BuildResult, BuildResultFailure, BuildResultInner, BuildResultSuccess,
+        CollectGarbageResponse, FailureStatus, GCAction, KeyedBuildResult, SuccessStatus,
+    };
+    use harmonia_protocol::log::LogMessage;
     use harmonia_protocol::types::ClientOptions;
     use harmonia_protocol::valid_path_info::{NarHash, UnkeyedValidPathInfo, ValidPathInfo};
     use harmonia_store_derivation::derivation::BasicDerivation;
-    use harmonia_store_derivation::derived_path::DerivedPath;
+    use harmonia_store_derivation::derived_path::{DerivedPath, SingleDerivedPath};
+    use harmonia_store_derivation::realisation::UnkeyedRealisation;
     use harmonia_store_path::{StoreDir, StorePath, StorePathSet};
     use std::pin::Pin;
     use std::sync::Arc;
@@ -1264,6 +1269,19 @@ pub(crate) mod multi_nar_tests {
         pub(crate) build_result: Mutex<Option<BuildResult>>,
         pub(crate) normal_build_result: Mutex<Option<BuildResult>>,
         pub(crate) compile_cache_untouched: AtomicBool,
+        pub(crate) build_replies: Mutex<HashMap<String, BuildReply>>,
+        pub(crate) refuse_delete: AtomicBool,
+        references: Mutex<HashSet<(String, String)>>,
+        connection_protected_paths: Mutex<HashMap<usize, HashSet<String>>>,
+        next_connection: AtomicUsize,
+    }
+
+    #[derive(Clone, Default)]
+    pub(crate) struct BuildReply {
+        pub(crate) output: String,
+        pub(crate) log_line: Option<&'static str>,
+        pub(crate) error: Option<&'static str>,
+        pub(crate) end: Option<Arc<tokio::sync::Notify>>,
     }
 
     impl FakeDaemon {
@@ -1271,8 +1289,66 @@ pub(crate) mod multi_nar_tests {
             self.ops.lock().push(op);
         }
 
+        fn finish_build(&self, reply: &BuildReply) -> BuildResultInner {
+            if let Some(error) = reply.error {
+                return BuildResultInner::Failure(BuildResultFailure {
+                    status: FailureStatus::PermanentFailure,
+                    error_msg: error.into(),
+                    is_non_deterministic: false,
+                });
+            }
+            let name = gradient_util::store_path::strip_store_prefix(&reply.output);
+            let newly_built = self.valid.lock().insert(name.to_owned());
+            let output = UnkeyedRealisation {
+                out_path: StorePath::from_base_path(name).unwrap(),
+                signatures: Default::default(),
+            };
+            BuildResultInner::Success(BuildResultSuccess {
+                status: match newly_built {
+                    true => SuccessStatus::Built,
+                    false => SuccessStatus::AlreadyValid,
+                },
+                built_outputs: [("out".parse().unwrap(), output)].into(),
+            })
+        }
+
         pub(crate) fn count(&self, op: &str) -> usize {
             self.ops.lock().iter().filter(|seen| **seen == op).count()
+        }
+
+        pub(crate) fn open_connection_count(&self) -> usize {
+            self.connection_protected_paths.lock().len()
+        }
+
+        fn protect_path(&self, connection: usize, name: &str) {
+            self.connection_protected_paths
+                .lock()
+                .entry(connection)
+                .or_default()
+                .insert(name.to_owned());
+        }
+
+        fn valid_referrers(&self, name: &str) -> Vec<String> {
+            let valid = self.valid.lock();
+            self.references
+                .lock()
+                .iter()
+                .filter(|(referrer, path)| path == name && valid.contains(referrer))
+                .map(|(referrer, _)| referrer.clone())
+                .collect()
+        }
+
+        fn path_is_alive(&self, name: &str, deleted: &HashSet<String>) -> bool {
+            self.refuse_delete.load(Ordering::Relaxed)
+                || self
+                    .connection_protected_paths
+                    .lock()
+                    .values()
+                    .any(|paths| paths.contains(name))
+                || self
+                    .valid_referrers(name)
+                    .iter()
+                    .any(|referrer| !deleted.contains(referrer))
         }
 
         pub(crate) fn max_concurrent_imports(&self) -> usize {
@@ -1294,7 +1370,24 @@ pub(crate) mod multi_nar_tests {
         }
     }
 
-    struct RecordingDaemonConnection(Arc<FakeDaemon>);
+    struct RecordingDaemonConnection(Arc<FakeDaemon>, usize);
+
+    impl RecordingDaemonConnection {
+        fn open(daemon: Arc<FakeDaemon>) -> Self {
+            let number = daemon.next_connection.fetch_add(1, Ordering::Relaxed);
+            daemon
+                .connection_protected_paths
+                .lock()
+                .insert(number, HashSet::new());
+            Self(daemon, number)
+        }
+    }
+
+    impl Drop for RecordingDaemonConnection {
+        fn drop(&mut self) {
+            self.0.connection_protected_paths.lock().remove(&self.1);
+        }
+    }
 
     impl HandshakeDaemonStore for RecordingDaemonConnection {
         type Store = Self;
@@ -1323,9 +1416,10 @@ pub(crate) mod multi_nar_tests {
 
         fn add_temp_root<'a>(
             &'a mut self,
-            _path: &'a StorePath,
+            path: &'a StorePath,
         ) -> impl ResultLog<Output = DaemonResult<()>> + Send + 'a {
             self.0.record("add_temp_root");
+            self.0.protect_path(self.1, &path.to_string());
             std::future::ready(Ok(())).empty_logs()
         }
 
@@ -1346,26 +1440,6 @@ pub(crate) mod multi_nar_tests {
                 }
             }
             .empty_logs()
-        }
-
-        fn build_paths_with_results<'a>(
-            &'a mut self,
-            drvs: &'a [DerivedPath],
-            _mode: BuildMode,
-        ) -> impl ResultLog<Output = DaemonResult<Vec<KeyedBuildResult>>> + Send + 'a {
-            self.0.record("build_paths_with_results");
-            let normal_result = self.0.normal_build_result.lock().clone();
-            let result = normal_result
-                .or_else(|| self.0.build_result.lock().clone())
-                .unwrap();
-            let results = drvs
-                .iter()
-                .map(|path| KeyedBuildResult {
-                    path: path.clone(),
-                    result: result.clone(),
-                })
-                .collect();
-            std::future::ready(Ok(results)).empty_logs()
         }
 
         fn is_valid_path<'a>(
@@ -1418,6 +1492,116 @@ pub(crate) mod multi_nar_tests {
             std::future::ready(Ok(found)).empty_logs()
         }
 
+        fn query_all_valid_paths(
+            &mut self,
+        ) -> impl ResultLog<Output = DaemonResult<StorePathSet>> + Send + '_ {
+            let valid = self.0.valid.lock();
+            let paths = valid
+                .iter()
+                .map(|name| StorePath::from_base_path(name).unwrap())
+                .collect();
+            std::future::ready(Ok(paths)).empty_logs()
+        }
+
+        fn build_paths_with_results<'a>(
+            &'a mut self,
+            drvs: &'a [DerivedPath],
+            _mode: BuildMode,
+        ) -> impl ResultLog<Output = DaemonResult<Vec<KeyedBuildResult>>> + Send + 'a {
+            let DerivedPath::Built { drv_path, .. } = &drvs[0] else {
+                panic!("the worker asks for the outputs of a derivation");
+            };
+            let SingleDerivedPath::Opaque(drv_path) = drv_path.as_ref() else {
+                panic!("the worker names the derivation by its store path");
+            };
+            let reply = self
+                .0
+                .build_replies
+                .lock()
+                .get(&format!("/nix/store/{drv_path}"))
+                .cloned();
+            let logs = reply.as_ref().and_then(|reply| reply.log_line);
+            let logs = futures::stream::iter(logs.map(|line| {
+                LogMessage::Message(harmonia_protocol::log::Message {
+                    level: harmonia_protocol::log::Verbosity::Notice,
+                    text: line.into(),
+                })
+            }));
+            self.0.record("build_paths_with_results");
+            let fixed_result = self
+                .0
+                .normal_build_result
+                .lock()
+                .clone()
+                .or_else(|| self.0.build_result.lock().clone());
+            async move {
+                if let Some(result) = fixed_result {
+                    let path = drvs[0].clone();
+                    return Ok(vec![KeyedBuildResult { path, result }]);
+                }
+                let Some(reply) = reply else {
+                    return Err(DaemonError::custom("the test has no answer for this build"));
+                };
+                if let Some(end) = &reply.end {
+                    end.notified().await;
+                }
+                self.0
+                    .protect_path(self.1, strip_store_prefix(&reply.output));
+                Ok(vec![KeyedBuildResult {
+                    path: drvs[0].clone(),
+                    result: BuildResult {
+                        inner: self.0.finish_build(&reply),
+                        times_built: 1,
+                        start_time: 0,
+                        stop_time: 0,
+                        cpu_user: None,
+                        cpu_system: None,
+                        memory_peak: None,
+                        io_read_bytes: None,
+                        io_write_bytes: None,
+                        oom_kills: None,
+                    },
+                }])
+            }
+            .with_logs(logs)
+        }
+
+        fn query_referrers<'a>(
+            &'a mut self,
+            path: &'a StorePath,
+        ) -> impl ResultLog<Output = DaemonResult<StorePathSet>> + Send + 'a {
+            let referrers = self
+                .0
+                .valid_referrers(&path.to_string())
+                .iter()
+                .map(|name| StorePath::from_base_path(name).unwrap())
+                .collect();
+            std::future::ready(Ok(referrers)).empty_logs()
+        }
+
+        fn collect_garbage<'a>(
+            &'a mut self,
+            _action: GCAction,
+            paths_to_delete: &'a StorePathSet,
+            _ignore_liveness: bool,
+            _max_freed: u64,
+        ) -> impl ResultLog<Output = DaemonResult<CollectGarbageResponse>> + Send + 'a {
+            self.0.record("collect_garbage");
+            let deleted: HashSet<String> =
+                paths_to_delete.iter().map(ToString::to_string).collect();
+            let alive = deleted
+                .iter()
+                .any(|name| self.0.path_is_alive(name, &deleted));
+            let answer = match alive {
+                true => Err(DaemonError::custom("the path is still alive")),
+                false => {
+                    self.0.valid.lock().retain(|name| !deleted.contains(name));
+                    Ok(CollectGarbageResponse::default())
+                }
+            };
+            std::future::ready(answer).empty_logs()
+        }
+
         fn add_to_store_nar<'s, 'r, 'i, R>(
             &'s mut self,
             info: &'i ValidPathInfo,
@@ -1446,6 +1630,7 @@ pub(crate) mod multi_nar_tests {
                     .extend(missing.map(|reference| (reference, path.clone())));
             }
             let daemon = Arc::clone(&self.0);
+            daemon.protect_path(self.1, &info.path.to_string());
             async move {
                 let running = daemon.served_import_count.fetch_add(1, Ordering::Relaxed) + 1;
                 daemon
@@ -1769,6 +1954,15 @@ pub(crate) mod multi_nar_tests {
 
         pub(crate) fn mark_store_path_valid_with_nar_hash(&self, path: &str, nar_hash: &str) {
             self.mark_store_path_valid(path);
+            self.set_nar_hash(path, nar_hash);
+        }
+
+        pub(crate) fn add_path_reference(&self, referrer: &str, path: &str) {
+            let reference = [referrer, path].map(|path| strip_store_prefix(path).to_owned());
+            self.daemon.references.lock().insert(reference.into());
+        }
+
+        pub(crate) fn set_nar_hash(&self, path: &str, nar_hash: &str) {
             self.daemon
                 .nar_hashes
                 .lock()
@@ -1801,7 +1995,7 @@ pub(crate) mod multi_nar_tests {
         let serving = Arc::clone(&daemon);
         tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
-                let handler = RecordingDaemonConnection(Arc::clone(&serving));
+                let handler = RecordingDaemonConnection::open(Arc::clone(&serving));
                 tokio::spawn(async move {
                     let (read, write) = tokio::io::split(stream);
                     let _ = harmonia_daemon::server::Builder::new()

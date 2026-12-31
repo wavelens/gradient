@@ -21,10 +21,11 @@ use futures::stream::{self, StreamExt as _};
 use gradient_derivation::{Derivation, parse_drv};
 use gradient_sources::StoreDaemonError;
 use gradient_util::nar::single_file_nar;
-use gradient_util::store_path::strip_store_prefix;
+use gradient_util::store_path::{nix_store_path, strip_store_prefix};
 use gradient_util::sync::Mutex;
 use gradient_wire::content_addressed_store_path_from_name_address_references::path_for;
 use harmonia_protocol::daemon::{DaemonError, DaemonResult};
+use harmonia_protocol::daemon_wire::types2::GCAction;
 use harmonia_protocol::types::ClientOptions;
 use harmonia_protocol::valid_path_info::{UnkeyedValidPathInfo, ValidPathInfo};
 use harmonia_store_content_address::{ContentAddress, ContentAddressMethodAlgorithm};
@@ -32,7 +33,7 @@ use harmonia_store_derivation::realisation::{DrvOutput, Realisation, UnkeyedReal
 use harmonia_store_path::{StoreDir, StorePath, StorePathSet};
 use harmonia_store_remote::pool::{ConnectionPool, PoolConfig, PooledConnectionGuard};
 use harmonia_store_remote::{DaemonClient, DaemonStore as _};
-use harmonia_utils_hash::{Algorithm, Hash};
+use harmonia_utils_hash::{Algorithm, Hash, HashFormat as _};
 use harmonia_utils_signature::SecretKey;
 use sha2::{Digest as _, Sha256};
 use tokio::io::{AsyncBufRead, AsyncRead, ReadBuf};
@@ -46,6 +47,9 @@ use gradient_wire::types::Realisation as WireRealisation;
 use gradient_worker_client::compression::parse_nar_hash_to_bytes;
 use gradient_worker_client::nar::{PathMeta, PathMetaSource};
 
+use super::untrusted_outputs::UntrustedOutputs;
+use crate::executor::failure::ReturnJobError;
+
 /// Nix daemons reject unsigned realisations, even from trusted users. Daemons read the trusted keys once per connection, so the worker must declare this key on a new connection before the first registration.
 static SIGNING_KEY: LazyLock<SecretKey> = LazyLock::new(|| {
     SecretKey::generate(format!("gradient-worker-{}", uuid::Uuid::now_v7()))
@@ -57,6 +61,12 @@ const POOL_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(600);
 const POOL_CONNECT_TIMEOUT: Duration = Duration::from_secs(600);
 
 const DAEMON_INACTIVITY_TIMEOUT: Duration = Duration::from_secs(600);
+
+const DELETE_RETRY_WAIT_MILLISECONDS: [u64; 3] = if cfg!(test) {
+    [50; 3]
+} else {
+    [200, 5_000, 10_000]
+};
 
 /// Timer resets happen on each NAR byte read and each log line sent by the daemon. Calls only fail after the DAEMON_INACTIVITY_TIMEOUT interval with no activity. Daemons that are blocked on a lock for a store path can fail. Slow calls with progress never fail.
 #[derive(Clone)]
@@ -141,7 +151,9 @@ pub struct LocalNixStore {
     socket_path: PathBuf,
     pool_size: usize,
     pool: Arc<Mutex<ConnectionPool>>,
+    retired_pools: Arc<tokio::sync::Mutex<Vec<ConnectionPool>>>,
     metadata_lookup_daemon_connection_semaphore: Arc<Semaphore>,
+    pub(crate) untrusted_outputs: UntrustedOutputs,
 }
 
 impl std::fmt::Debug for LocalNixStore {
@@ -165,14 +177,148 @@ impl LocalNixStore {
                 socket_path,
                 build_pool_config(pool_size),
             ))),
+            retired_pools: Arc::default(),
             metadata_lookup_daemon_connection_semaphore: Arc::new(Semaphore::new(DAEMON_LOOKUPS)),
+            untrusted_outputs: UntrustedOutputs::default(),
         })
     }
 
+    pub(crate) fn with_early_build_outputs(self, dir: PathBuf) -> Result<Self> {
+        let untrusted_outputs = UntrustedOutputs::open(dir.clone()).with_context(|| {
+            format!(
+                "Cannot open the directory for the outputs of early builds {}.",
+                dir.display()
+            )
+        })?;
+        Ok(Self {
+            untrusted_outputs,
+            ..self
+        })
+    }
+
+    pub(crate) async fn distrust_store_path(&self, store_path: &str) -> Result<()> {
+        let paths = [store_path.to_owned()];
+        drop(self.untrusted_outputs.claim(&paths).await?);
+        Ok(())
+    }
+
+    pub(crate) async fn delete_early_build_outputs(
+        &self,
+        store_paths: &[String],
+    ) -> Result<(), ReturnJobError> {
+        for wait in DELETE_RETRY_WAIT_MILLISECONDS {
+            let Err(error) = self
+                .try_delete_early_build_outputs_and_referrers(store_paths)
+                .await
+            else {
+                return Ok(());
+            };
+            debug!(
+                error = format!("{error:#}"),
+                "The worker failed to delete the outputs of a build that ran before the inputs were saved. The worker retries."
+            );
+            self.reset_connection_pool().await;
+            tokio::time::sleep(Duration::from_millis(wait)).await;
+        }
+        self.try_delete_early_build_outputs_and_referrers(store_paths)
+            .await
+            .map_err(ReturnJobError::EarlyOutputDeleteFailed)
+    }
+
+    async fn try_delete_early_build_outputs_and_referrers(
+        &self,
+        store_paths: &[String],
+    ) -> Result<()> {
+        let untrusted = self
+            .untrusted_outputs
+            .filter_store_paths_used_by_early_build(store_paths)?;
+        let valid = self.query_valid_paths_with_early_builds(&untrusted).await?;
+        if valid.is_empty() {
+            return Ok(());
+        }
+        let deleted = self.with_referrers(valid).await?;
+        self.delete_store_paths(&deleted).await?;
+        let deleted: Vec<String> = deleted.into_iter().collect();
+        self.untrusted_outputs.remove_store_paths(&deleted);
+        Ok(())
+    }
+
+    async fn with_referrers(&self, store_paths: HashSet<String>) -> Result<HashSet<String>> {
+        let mut unchecked: Vec<String> = store_paths.iter().cloned().collect();
+        let mut found = store_paths;
+        while let Some(path) = unchecked.pop() {
+            for referrer in self.query_referrers(&path).await? {
+                anyhow::ensure!(
+                    self.untrusted_outputs.is_from_stopped_build(&referrer),
+                    "Note the reference from {referrer} to {path}. Another build can still use {path}."
+                );
+                if found.insert(referrer.clone()) {
+                    unchecked.push(referrer);
+                }
+            }
+        }
+        Ok(found)
+    }
+
+    async fn query_referrers(&self, store_path: &str) -> Result<Vec<String>> {
+        let asked = parse_store_path(store_path)?;
+        let (_permit, mut guard) = self.acquire_lookup_permit_and_connection().await?;
+        let referrers = DaemonStallClock::start()
+            .run_with_stall_timeout(
+                guard.execute(|client| async move { client.query_referrers(&asked).await }),
+            )
+            .await
+            .context("query_referrers")?
+            .map_err(|e| anyhow::anyhow!("query_referrers failed for {store_path}: {e}"))?;
+        Ok(referrers
+            .iter()
+            .map(|path| nix_store_path(&path.to_string()))
+            .filter(|path| path != store_path)
+            .collect())
+    }
+
+    pub(crate) async fn delete_unbuilt_early_build_records(&self) -> Result<()> {
+        let mut unbuilt = self.untrusted_outputs.unused_store_paths();
+        let built = self.query_valid_paths_with_early_builds(&unbuilt).await?;
+        unbuilt.retain(|path| !built.contains(path));
+        self.untrusted_outputs.remove_store_paths(&unbuilt);
+        Ok(())
+    }
+
+    async fn delete_store_paths(&self, store_paths: &HashSet<String>) -> Result<()> {
+        let paths_to_delete: StorePathSet = store_paths
+            .iter()
+            .map(|path| parse_store_path(path))
+            .collect::<Result<_>>()?;
+        let mut guard = self.acquire().await?;
+        DaemonStallClock::start()
+            .run_with_stall_timeout(guard.execute(|client| async move {
+                client
+                    .collect_garbage(GCAction::DeleteSpecific, &paths_to_delete, false, u64::MAX)
+                    .await
+            }))
+            .await
+            .context("collect_garbage")?
+            .map_err(|e| anyhow::anyhow!("collect_garbage failed: {e}"))?;
+        Ok(())
+    }
+
     /// The Nix daemon keeps a garbage collection root for each path a connection used until that connection closes.
-    pub fn reset_connection_pool(&self) {
-        *self.pool.lock() =
-            ConnectionPool::new(&self.socket_path, build_pool_config(self.pool_size));
+    pub async fn reset_connection_pool(&self) {
+        let pool = ConnectionPool::new(&self.socket_path, build_pool_config(self.pool_size));
+        let replaced = std::mem::replace(&mut *self.pool.lock(), pool);
+        let mut retired_pools = self.retired_pools.lock().await;
+        retired_pools.push(replaced);
+        for pool in std::mem::take(&mut *retired_pools) {
+            while pool.stats().await.0 > 0
+                && let Ok(connection) = pool.acquire().await
+            {
+                connection.mark_broken();
+            }
+            if pool.stats().await.1 > 0 {
+                retired_pools.push(pool);
+            }
+        }
     }
 
     async fn acquire_lookup_permit_and_connection(
@@ -210,6 +356,9 @@ impl LocalNixStore {
     /// `query_path_info` can still report metadata after a GC race or an interrupted import.
     /// That false positive would make the prefetch walk skip a path the daemon then rejects.
     pub async fn has_path(&self, store_path: &str) -> Result<bool> {
+        if self.untrusted_outputs.contains(store_path) {
+            return Ok(false);
+        }
         let hash_name = strip_store_prefix(store_path);
         let sp = StorePath::from_base_path(hash_name).map_err(|cause| {
             StoreDaemonError::InvalidStorePath {
@@ -229,6 +378,28 @@ impl LocalNixStore {
     }
 
     pub async fn query_valid_paths(&self, store_paths: &[String]) -> Result<HashSet<String>> {
+        let mut valid = self
+            .query_valid_paths_with_early_builds(store_paths)
+            .await?;
+        valid.retain(|path| !self.untrusted_outputs.contains(path));
+        Ok(valid)
+    }
+
+    pub(crate) async fn query_valid_early_build_inputs(
+        &self,
+        store_paths: &[String],
+    ) -> Result<HashSet<String>> {
+        let mut valid = self
+            .query_valid_paths_with_early_builds(store_paths)
+            .await?;
+        valid.retain(|path| !self.untrusted_outputs.is_from_stopped_build(path));
+        Ok(valid)
+    }
+
+    pub(crate) async fn query_valid_paths_with_early_builds(
+        &self,
+        store_paths: &[String],
+    ) -> Result<HashSet<String>> {
         if store_paths.is_empty() {
             return Ok(HashSet::new());
         }
@@ -269,14 +440,19 @@ impl LocalNixStore {
             .await
             .context("query_all_valid_paths")?
             .map_err(|e| anyhow::anyhow!("query_all_valid_paths failed: {e}"))?;
-        Ok(paths.iter().map(|path| path.hash().to_string()).collect())
+        Ok(paths
+            .iter()
+            .filter(|path| !self.untrusted_outputs.contains(&path.to_string()))
+            .map(|path| path.hash().to_string())
+            .collect())
     }
 
     pub async fn nar_sizes(&self, store_paths: &[String]) -> Vec<Option<u64>> {
         stream::iter(store_paths.iter().cloned())
             .map(|path| async move {
-                self.nar_size(&path)
+                self.query_path_record(&path)
                     .await
+                    .map(|info| info.nar_size)
                     .inspect_err(|e| debug!(path = %path, error = %e, "nar size unknown"))
                     .ok()
             })
@@ -285,14 +461,14 @@ impl LocalNixStore {
             .await
     }
 
-    async fn nar_size(&self, store_path: &str) -> Result<u64> {
-        let record = self.query_path_record(store_path).await?;
-        Ok(record.nar_size)
-    }
-
     pub async fn has_nar_hash(&self, store_path: &str, nar_hash: &str) -> Result<bool> {
         let record = self.query_path_record(store_path).await?;
         Ok(record.nar_hash.digest_bytes() == parse_nar_hash_to_bytes(nar_hash)?)
+    }
+
+    pub(crate) async fn nar_hash(&self, store_path: &str) -> Result<String> {
+        let record = self.query_path_record(store_path).await?;
+        Ok(record.nar_hash.as_base32().to_string())
     }
 
     async fn query_path_record(&self, store_path: &str) -> Result<UnkeyedValidPathInfo> {
@@ -318,6 +494,38 @@ impl LocalNixStore {
     }
 
     pub async fn import_nar(
+        &self,
+        info: &ValidPathInfo,
+        mut nar: impl tokio::io::AsyncBufRead + Send + Unpin,
+    ) -> Result<()> {
+        let path = nix_store_path(&info.path.to_string());
+        let imported = std::slice::from_ref(&path);
+        let untrusted = self
+            .untrusted_outputs
+            .filter_store_paths_used_by_early_build(imported)
+            .unwrap_or_default();
+        if self
+            .query_valid_paths_with_early_builds(&untrusted)
+            .await?
+            .contains(&path)
+            && self.query_path_record(&path).await?.nar_hash == info.info.nar_hash
+        {
+            tokio::io::copy_buf(&mut nar, &mut tokio::io::sink()).await?;
+        } else {
+            self.delete_early_build_outputs(imported).await?;
+            self.send_nar_to_daemon(info, nar).await?;
+        }
+        if self.untrusted_outputs.contains(&path) {
+            let registered = self.query_path_record(&path).await?;
+            if registered.nar_hash != info.info.nar_hash {
+                return Err(ReturnJobError::EarlyOutputDeleteFailed(anyhow::anyhow!("An early build whose inputs were never committed already registered different content at store path {path}. The worker can retry the download.")).into());
+            }
+            self.untrusted_outputs.remove_store_paths(imported);
+        }
+        Ok(())
+    }
+
+    async fn send_nar_to_daemon(
         &self,
         info: &ValidPathInfo,
         nar: impl tokio::io::AsyncBufRead + Send + Unpin,
@@ -1025,7 +1233,7 @@ pub(crate) mod tests {
 
         let use_and_replace = async {
             drop(store.acquire().await.unwrap());
-            store.clone().reset_connection_pool();
+            store.clone().reset_connection_pool().await;
         };
         let ended = tokio::time::timeout(Duration::from_secs(10), async {
             tokio::join!(serve_one(), use_and_replace)

@@ -104,7 +104,12 @@ impl ActiveJob {
 
 impl JobRegistry {
     pub(super) fn active(&self, kind: JobKind) -> u32 {
-        clamp_to_u32(self.running.values().filter(|j| j.kind == kind).count())
+        clamp_to_u32(
+            self.running
+                .values()
+                .filter(|j| j.kind == kind && !j.awaits_inputs_commit())
+                .count(),
+        )
     }
 
     fn count_unfinished(&self, kind: &JobKind) -> u32 {
@@ -544,6 +549,9 @@ impl WorkerJobs {
                 JobLog::open(&self.log_dir, &job_id, JOB_LOG_BUFFER_CAP)
             }
         };
+        if awaiting_inputs_commit {
+            log.keep_log_until_start();
+        }
         self.registry.lock().register(
             job_id,
             kind,
@@ -704,7 +712,8 @@ impl WorkerJobs {
             .context("the session ended while it started")?;
         let logs = self.registry.lock().logs();
         for log in logs {
-            self.spawn_waiting_log_upload(log);
+            log.release_hold();
+            log.spawn_upload_task(&self.writer);
         }
         Ok(session)
     }
@@ -717,22 +726,9 @@ impl WorkerJobs {
         if hold_logs_back {
             log.hold_log();
         } else {
-            self.spawn_waiting_log_upload(log);
+            log.release_hold();
+            log.spawn_upload_task(&self.writer);
         }
-    }
-
-    fn spawn_waiting_log_upload(&self, log: JobLog) {
-        log.release_hold();
-        let writer = self.writer.clone();
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "ends with the replay; a lost session ends it early"
-        )]
-        tokio::spawn(async move {
-            if let Err(e) = log.replay(&writer).await {
-                debug!(error = %e, "job log replay cut short; the next session resumes it");
-            }
-        });
     }
 
     pub(crate) fn end_session(&self) {
@@ -1231,7 +1227,13 @@ mod tests {
     #[tokio::test]
     async fn a_paused_job_log_stays_on_disk_until_the_server_continues_it() {
         let (jobs, _base) = worker_jobs();
-        let registered = jobs.register_waiting("build:1", "as1");
+        let registered = jobs.register(
+            "build:1".to_owned(),
+            JobKind::Build,
+            "as1".to_owned(),
+            None,
+            false,
+        );
         let mut session = gradient_worker_client::testing::mock_session().await;
         jobs.start_session(session.writer.clone()).await.unwrap();
 

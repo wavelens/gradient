@@ -20,7 +20,7 @@ use crate::proto::job::JobUpdater;
 use crate::proto::prefetch::{pull_nar_to_temp, request_cached_path};
 use crate::proto::progress::{BuildProgressSink, Progress};
 
-use super::build::Build;
+use super::build::{Build, LocalBuildResult};
 use super::hash::Hash;
 use super::prefetch::Prefetch;
 use super::read_outputs::ReadOutputFiles;
@@ -43,6 +43,7 @@ pub(super) struct RunningComputeJob<'a> {
     pub(super) updater: &'a mut JobUpdater,
     pub(super) abort: AbortSignal,
     pub(super) early_inputs: Option<EarlyBuildInputs>,
+    pub(super) prior_build_result: Option<LocalBuildResult>,
     pub(super) gc_handles: Vec<GcRootHandle>,
     pub(super) outputs: Vec<upload::OutputNar<'a>>,
     pub(super) output_store_paths: Option<Vec<String>>,
@@ -206,6 +207,7 @@ impl JobExecutor {
             updater,
             abort,
             early_inputs,
+            prior_build_result: None,
             gc_handles: Vec::new(),
             outputs: Vec::new(),
             output_store_paths: None,
@@ -217,7 +219,8 @@ impl JobExecutor {
             output_download_progress,
         };
         let result = async {
-            for step in &steps {
+            // The upload step is last and can send a background query to the cache. The build step can wait here for the server to commit the inputs, so the query must go out first.
+            for step in steps.iter().rev() {
                 step.before_first_step(&mut run).await?;
             }
             for step in &steps {
@@ -513,6 +516,34 @@ mod tests {
             let downloaded: &[&str] = if is_same_nar { &[] } else { &[&output] };
             fixture.server.expect_fetched(downloaded).await;
         }
+    }
+
+    #[tokio::test]
+    async fn an_output_of_a_build_with_uncommitted_inputs_is_read_from_the_cache() {
+        let output = store_path_from_process_maps();
+        let entry = make_nar_with_cache_metadata_for_contents(&output, b"committed copy");
+        let mut fixture = start_fake_daemon_and_updater(*PROTO_VERSIONS.end(), vec![entry]).await;
+        fixture.mark_store_path_valid(&output);
+        let gcroots = tempfile::tempdir().unwrap();
+        let executor =
+            crate::worker::test_executor_with_store(gcroots.path(), fixture.store.clone());
+        let uncommitted = &executor.store.untrusted_outputs;
+        let _claim = uncommitted
+            .claim(std::slice::from_ref(&output))
+            .await
+            .unwrap();
+
+        executor
+            .execute_compute_job(
+                job_with_steps_for_output(&output, hash_and_read_output_steps()),
+                &mut fixture.updater,
+                AbortSignal::never(),
+                None,
+            )
+            .await
+            .unwrap();
+
+        fixture.server.expect_fetched(&[&output]).await;
     }
 
     #[tokio::test]

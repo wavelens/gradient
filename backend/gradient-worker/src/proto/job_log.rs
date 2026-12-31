@@ -53,6 +53,7 @@ struct Inner {
     state: Mutex<State>,
     drained: watch::Sender<bool>,
     hold_requested: AtomicBool,
+    start_sent: AtomicBool,
 }
 
 #[derive(Default)]
@@ -129,6 +130,7 @@ impl JobLog {
                 state: Mutex::new(state),
                 drained: watch::Sender::new(drained),
                 hold_requested: AtomicBool::new(false),
+                start_sent: AtomicBool::new(true),
             }),
         }
     }
@@ -192,8 +194,32 @@ impl JobLog {
         self.inner.hold_requested.store(false, Ordering::SeqCst);
     }
 
+    pub fn keep_log_until_start(&self) {
+        self.inner.start_sent.store(false, Ordering::SeqCst);
+    }
+
+    pub fn release_hold_and_upload(&self, writer: &impl LogChunkSender) {
+        if !self.inner.start_sent.swap(true, Ordering::SeqCst) {
+            self.spawn_upload_task(writer);
+        }
+    }
+
+    pub fn spawn_upload_task(&self, writer: &impl LogChunkSender) {
+        let (log, writer) = (self.clone(), writer.clone());
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "ends with the replay; a lost session ends it early"
+        )]
+        tokio::spawn(async move {
+            if let Err(e) = log.replay(&writer).await {
+                debug!(error = %e, "job log replay cut short; the next session resumes it");
+            }
+        });
+    }
+
     fn is_held(&self) -> bool {
         self.inner.hold_requested.load(Ordering::SeqCst)
+            || !self.inner.start_sent.load(Ordering::SeqCst)
     }
 
     async fn add_to_batch(&self, writer: &impl LogChunkSender, data: &[u8], counted: bool) {
@@ -294,6 +320,13 @@ impl JobLog {
     pub async fn drained(&self) {
         let mut drained = self.inner.drained.subscribe();
         let _ = drained.wait_for(|drained| *drained).await;
+    }
+
+    pub async fn discard_buffered_log(&self) {
+        let mut state = self.inner.state.lock().await;
+        *state = State::default();
+        self.remove();
+        self.inner.drained.send_replace(true);
     }
 
     pub fn remove(&self) {
@@ -595,6 +628,48 @@ mod tests {
         log.replay(&attached).await.unwrap();
         log.drained().await;
         assert_eq!(attached.received(), b"abc");
+    }
+
+    #[tokio::test]
+    async fn a_discarded_log_is_never_sent_and_holds_no_job_end_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = JobLog::open(dir.path(), "build:x", JOB_LOG_BUFFER_CAP);
+        let attached = Recorder::attached();
+        log.keep_log_until_start();
+        log.send(&attached, b"on disk".to_vec()).await;
+        log.flush(&attached).await;
+        log.send(&attached, b"in memory".to_vec()).await;
+
+        log.discard_buffered_log().await;
+        log.flush(&attached).await;
+        tokio::time::timeout(Duration::from_millis(100), log.drained())
+            .await
+            .expect("the job end waits for no discarded line");
+
+        log.release_hold_and_upload(&attached);
+        log.replay(&attached).await.unwrap();
+        assert!(attached.received().is_empty());
+        assert!(!dir.path().join("build_x.log").exists());
+    }
+
+    #[tokio::test]
+    async fn neither_a_reconnect_nor_the_server_releases_a_log_before_the_build_start_is_sent() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = JobLog::open(dir.path(), "build:x", JOB_LOG_BUFFER_CAP);
+        let attached = Recorder::attached();
+        log.keep_log_until_start();
+        log.send(&attached, b"early line".to_vec()).await;
+        log.flush(&attached).await;
+
+        log.release_hold();
+        log.replay(&attached).await.unwrap();
+        assert!(attached.received().is_empty());
+
+        log.release_hold_and_upload(&attached);
+        tokio::time::timeout(Duration::from_secs(5), log.drained())
+            .await
+            .unwrap();
+        assert_eq!(attached.received(), b"early line");
     }
 
     #[cfg(feature = "exec")]

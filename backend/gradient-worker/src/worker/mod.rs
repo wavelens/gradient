@@ -224,7 +224,8 @@ impl Worker<Connected> {
 }
 
 pub(crate) async fn build_executor(config: &WorkerConfig) -> Result<JobExecutor> {
-    let store = LocalNixStore::connect(config.nix_daemon_max_connections().get())?;
+    let store = LocalNixStore::connect(config.nix_daemon_max_connections().get())?
+        .with_early_build_outputs(config.uncommitted_store_paths_dir())?;
     let evaluator = WorkerEvaluator::new(
         config.fork_workers(),
         config.eval.max_rss.get(),
@@ -248,6 +249,9 @@ pub(crate) async fn build_executor(config: &WorkerConfig) -> Result<JobExecutor>
     );
     if let Err(e) = gcroots.purge_all().await {
         tracing::warn!(error = %e, "gcroot purge failed at startup; continuing");
+    }
+    if let Err(e) = store.delete_unbuilt_early_build_records().await {
+        tracing::warn!(error = %format!("{e:#}"), "Workers cannot check at startup which outputs of builds that stopped early are in the Nix store. Workers keep treating all of them as unusable.");
     }
     let unpack_dir = config.nar_unpack_dir();
     let unpack_dir =
@@ -309,7 +313,7 @@ fn start_pool_refresh_and_cache_cleanup(
         let mut interval = tokio::time::interval(CONNECTION_POOL_REPLACE_INTERVAL);
         loop {
             interval.tick().await;
-            store.reset_connection_pool();
+            store.reset_connection_pool().await;
             let eval_cache_dir = eval_cache_dir.clone();
             let trimmed = tokio::task::spawn_blocking(move || {
                 trim_eval_cache(&eval_cache_dir, max_eval_cache_bytes)
@@ -456,6 +460,9 @@ pub(crate) fn test_executor_with_store(
         base_dir: gcroots.to_owned(),
         ..WorkerConfig::default()
     };
+    let store = store
+        .with_early_build_outputs(gcroots.join("uncommitted-store-paths"))
+        .expect("directory for the outputs of early builds");
     JobExecutor::new(
         store.clone(),
         WorkerEvaluator::new(

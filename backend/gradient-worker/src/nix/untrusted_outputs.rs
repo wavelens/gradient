@@ -1,0 +1,327 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Wavelens GmbH <info@wavelens.io>
+ *
+ * SPDX-License-Identifier: AGPL-3.0-only
+ */
+
+use std::collections::{BTreeMap, HashMap};
+use std::io::ErrorKind;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use anyhow::{Context, Result, bail};
+use gradient_util::store_path::{nix_store_path, strip_store_prefix};
+use gradient_util::sync::Mutex;
+use tokio::fs;
+use tracing::warn;
+
+/// Outputs of builds that ran before the server committed the inputs. Other parts of the worker treat these store paths as nonexistent. The worker can keep one file per path on disk so a crash won't lose the set. Each file can store the NAR hashes of the uncommitted inputs. Files that are empty or corrupt give an unknown hash and the worker can never use those outputs.
+#[derive(Clone, Default)]
+pub(crate) struct UntrustedOutputs {
+    inner: Arc<Inner>,
+}
+
+#[derive(Default)]
+struct Inner {
+    dir: Option<PathBuf>,
+    outputs: Mutex<HashMap<String, OutputState>>,
+}
+
+#[derive(Default)]
+struct OutputState {
+    in_use: bool,
+    uncommitted_input_hashes: Option<BTreeMap<String, String>>,
+}
+
+impl UntrustedOutputs {
+    pub(crate) fn open(dir: PathBuf) -> Result<Self> {
+        std::fs::create_dir_all(&dir)?;
+        let outputs = std::fs::read_dir(&dir)?
+            .map(|file| {
+                let file = file?;
+                let state = OutputState {
+                    in_use: false,
+                    uncommitted_input_hashes: serde_json::from_slice(&std::fs::read(file.path())?)
+                        .ok(),
+                };
+                Ok((file.file_name().to_string_lossy().into_owned(), state))
+            })
+            .collect::<Result<_>>()?;
+        Ok(Self {
+            inner: Arc::new(Inner {
+                dir: Some(dir),
+                outputs: Mutex::new(outputs),
+            }),
+        })
+    }
+
+    pub(crate) fn contains(&self, store_path: &str) -> bool {
+        self.inner
+            .outputs
+            .lock()
+            .contains_key(strip_store_prefix(store_path))
+    }
+
+    pub(crate) fn is_from_stopped_build(&self, store_path: &str) -> bool {
+        self.inner
+            .outputs
+            .lock()
+            .get(strip_store_prefix(store_path))
+            .is_some_and(|output| !output.in_use)
+    }
+
+    pub(crate) fn uncommitted_input_hashes(
+        &self,
+        store_path: &str,
+    ) -> Result<BTreeMap<String, String>> {
+        match self
+            .inner
+            .outputs
+            .lock()
+            .get(strip_store_prefix(store_path))
+        {
+            None => Ok(BTreeMap::new()),
+            Some(output) => output.uncommitted_input_hashes.clone().with_context(|| {
+                format!("an early build on this worker did not record the content of the inputs of {store_path}")
+            }),
+        }
+    }
+
+    pub(crate) fn unused_store_paths(&self) -> Vec<String> {
+        self.inner
+            .outputs
+            .lock()
+            .iter()
+            .filter(|(_, output)| !output.in_use)
+            .map(|(name, _)| nix_store_path(name))
+            .collect()
+    }
+
+    pub(crate) fn filter_store_paths_used_by_early_build(
+        &self,
+        store_paths: &[String],
+    ) -> Result<Vec<String>> {
+        check_early_build_paths(&self.inner.outputs.lock(), store_paths)
+    }
+
+    pub(crate) async fn claim(&self, store_paths: &[String]) -> Result<EarlyBuildOutputClaim> {
+        let dir = self
+            .inner
+            .dir
+            .as_ref()
+            .context("no directory for the outputs of early builds")?;
+        let (claim, replaces_marker) = {
+            let mut known = self.inner.outputs.lock();
+            check_early_build_paths(&known, store_paths)?;
+            let names: Vec<String> = store_paths
+                .iter()
+                .map(|path| strip_store_prefix(path).to_owned())
+                .collect();
+            let mut replaces_marker = false;
+            for name in &names {
+                let claimed = OutputState {
+                    in_use: true,
+                    uncommitted_input_hashes: None,
+                };
+                replaces_marker |= known.insert(name.clone(), claimed).is_some();
+            }
+            let claim = EarlyBuildOutputClaim {
+                outputs: self.clone(),
+                names,
+            };
+            (claim, replaces_marker)
+        };
+        for name in &claim.names {
+            let marker = fs::File::create(dir.join(name)).await?;
+            if replaces_marker {
+                marker.sync_all().await?;
+            }
+        }
+        fs::File::open(dir).await?.sync_all().await?;
+        Ok(claim)
+    }
+
+    pub(crate) fn remove_store_paths(&self, store_paths: &[String]) {
+        let mut known = self.inner.outputs.lock();
+        for path in store_paths {
+            let name = strip_store_prefix(path);
+            if known.get(name).is_some_and(|output| !output.in_use) {
+                known.remove(name);
+                self.inner.remove_output_marker(name);
+            }
+        }
+    }
+}
+
+fn check_early_build_paths(
+    known: &HashMap<String, OutputState>,
+    store_paths: &[String],
+) -> Result<Vec<String>> {
+    let mut found = Vec::new();
+    for path in store_paths {
+        match known.get(strip_store_prefix(path)) {
+            None => {}
+            Some(output) if output.in_use => {
+                bail!("an early build on this worker is still using the store path {path}")
+            }
+            Some(_) => found.push(path.clone()),
+        }
+    }
+    Ok(found)
+}
+
+impl Inner {
+    fn remove_output_marker(&self, name: &str) {
+        let Some(dir) = &self.dir else {
+            return;
+        };
+        if let Err(error) = std::fs::remove_file(dir.join(name))
+            && error.kind() != ErrorKind::NotFound
+        {
+            warn!(path = %name, %error, "The worker can't delete the marker file of an early build output. The inputs for that output get a re-check on the next start before the worker can use the output.");
+        }
+    }
+}
+
+pub(crate) struct EarlyBuildOutputClaim {
+    outputs: UntrustedOutputs,
+    names: Vec<String>,
+}
+
+impl EarlyBuildOutputClaim {
+    pub(crate) async fn save_input_nar_hashes(
+        &self,
+        hashes: BTreeMap<String, String>,
+    ) -> Result<()> {
+        let inner = &self.outputs.inner;
+        let content = serde_json::to_vec(&hashes)?;
+        for name in &self.names {
+            if let Some(dir) = &inner.dir {
+                fs::write(dir.join(name), &content).await?;
+            }
+            if let Some(output) = inner.outputs.lock().get_mut(name) {
+                output.uncommitted_input_hashes = Some(hashes.clone());
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn commit_inputs(self) {
+        let (outputs, names) = (self.outputs.clone(), self.names.clone());
+        drop(self);
+        outputs.remove_store_paths(&names);
+    }
+}
+
+impl Drop for EarlyBuildOutputClaim {
+    fn drop(&mut self) {
+        let mut known = self.outputs.inner.outputs.lock();
+        for name in &self.names {
+            if let Some(output) = known.get_mut(name) {
+                output.in_use = false;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const OUTPUT: &str = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-target";
+
+    fn paths() -> Vec<String> {
+        vec![OUTPUT.to_owned()]
+    }
+
+    #[tokio::test]
+    async fn outputs_of_an_early_build_stay_untrusted_after_a_restart_until_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let outputs = UntrustedOutputs::open(dir.path().join("outputs")).unwrap();
+        drop(outputs.claim(&paths()).await.unwrap());
+
+        let restarted = UntrustedOutputs::open(dir.path().join("outputs")).unwrap();
+        assert!(restarted.contains(OUTPUT));
+        assert_eq!(restarted.unused_store_paths(), paths());
+
+        restarted.remove_store_paths(&paths());
+        assert!(!restarted.contains(OUTPUT));
+        let restarted = UntrustedOutputs::open(dir.path().join("outputs")).unwrap();
+        assert!(!restarted.contains(OUTPUT));
+    }
+
+    #[tokio::test]
+    async fn outputs_count_as_normal_store_paths_after_the_commit_of_the_inputs() {
+        let dir = tempfile::tempdir().unwrap();
+        let outputs = UntrustedOutputs::open(dir.path().to_owned()).unwrap();
+        let claim = outputs.claim(&paths()).await.unwrap();
+        assert!(outputs.contains(OUTPUT));
+
+        claim.commit_inputs();
+
+        assert!(!outputs.contains(OUTPUT));
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[tokio::test]
+    async fn outputs_of_a_running_early_build_can_be_neither_claimed_nor_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let outputs = UntrustedOutputs::open(dir.path().to_owned()).unwrap();
+        let running = outputs.claim(&paths()).await.unwrap();
+
+        assert!(outputs.claim(&paths()).await.is_err());
+        assert!(
+            outputs
+                .filter_store_paths_used_by_early_build(&paths())
+                .is_err()
+        );
+        assert_eq!(outputs.unused_store_paths(), Vec::<String>::new());
+        outputs.remove_store_paths(&paths());
+        assert!(outputs.contains(OUTPUT));
+
+        drop(running);
+        assert_eq!(
+            outputs
+                .filter_store_paths_used_by_early_build(&paths())
+                .unwrap(),
+            paths()
+        );
+        assert!(outputs.claim(&paths()).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn input_hashes_survive_a_restart_but_not_a_new_claim_or_a_damaged_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = || UntrustedOutputs::open(dir.path().to_owned()).unwrap();
+        let hashes = BTreeMap::from([("/nix/store/input".to_owned(), "sha256:abc".to_owned())]);
+        let outputs = open();
+        assert_eq!(
+            outputs.uncommitted_input_hashes(OUTPUT).unwrap(),
+            BTreeMap::new()
+        );
+        let claim = outputs.claim(&paths()).await.unwrap();
+        assert!(outputs.uncommitted_input_hashes(OUTPUT).is_err());
+        claim.save_input_nar_hashes(hashes.clone()).await.unwrap();
+        assert_eq!(outputs.uncommitted_input_hashes(OUTPUT).unwrap(), hashes);
+        drop(claim);
+
+        assert_eq!(open().uncommitted_input_hashes(OUTPUT).unwrap(), hashes);
+
+        let marker = dir.path().join(strip_store_prefix(OUTPUT));
+        let content = std::fs::read(&marker).unwrap();
+        std::fs::write(&marker, &content[..content.len() - 1]).unwrap();
+        assert!(open().contains(OUTPUT));
+        assert!(open().uncommitted_input_hashes(OUTPUT).is_err());
+
+        std::fs::write(&marker, &content).unwrap();
+        let outputs = open();
+        drop(outputs.claim(&paths()).await.unwrap());
+        assert!(outputs.uncommitted_input_hashes(OUTPUT).is_err());
+        assert!(open().uncommitted_input_hashes(OUTPUT).is_err());
+    }
+
+    #[tokio::test]
+    async fn no_early_build_without_a_directory_for_its_outputs() {
+        assert!(UntrustedOutputs::default().claim(&paths()).await.is_err());
+    }
+}

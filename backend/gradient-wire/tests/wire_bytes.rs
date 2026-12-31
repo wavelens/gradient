@@ -270,6 +270,11 @@ fn assert_pinned_since_80<T: Proto + PartialEq + std::fmt::Debug>(value: T, expe
 }
 
 #[test]
+fn the_failure_report_of_an_early_build_keeps_its_bytes() {
+    assert_pinned_since_80(gradient_wire::types::JobUpdateKind::EarlyBuildFailed, "12");
+}
+
+#[test]
 fn the_dependency_description_step_keeps_its_bytes() {
     assert_pinned_since_80(
         FlakeStep::EvaluateDependencyDescriptions(DependencyDescriptionQuery {

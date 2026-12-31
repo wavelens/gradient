@@ -12,6 +12,7 @@ mod capped_regular_file_below_trusted_root_reader;
 mod compute;
 mod dependencies;
 pub(crate) mod download;
+mod early_build;
 pub mod eval;
 pub(crate) mod eval_cache_cleanup_by_size;
 mod eval_cache_sharing;
@@ -52,7 +53,6 @@ use gradient_wire::messages::{
 };
 use gradient_wire::types::{ExecInventory, ExecJob, WarmGuests};
 use gradient_worker_client::throughput::{ActiveTransfer, UPLOAD};
-use tokio::sync::oneshot;
 use tracing::instrument;
 
 use gradient_wire::messages::JobPhase;
@@ -85,6 +85,10 @@ pub(crate) use build_metrics::{
     worker_has_any_running_build,
 };
 use built_derivations_awaiting_output_upload::UnreportedBuildMetricsByDerivationPath;
+pub(crate) use early_build::EarlyBuildInputs;
+use early_build::ReadyOutputs;
+#[cfg(test)]
+pub(crate) use early_build::tests as early_build_tests;
 pub use eval::WorkerEvaluator;
 
 async fn query_fetched_paths(
@@ -348,69 +352,6 @@ async fn push_inputs(
     Ok(())
 }
 
-pub(crate) struct EarlyBuildInputs {
-    pub(crate) uncommitted_input_paths: Vec<String>,
-    pub(crate) committed: oneshot::Receiver<Vec<CachedPath>>,
-}
-
-async fn wait_for_inputs_committed(
-    updater: &JobUpdater,
-    committed: oneshot::Receiver<Vec<CachedPath>>,
-    abort: &mut AbortSignal,
-) -> Result<Vec<CachedPath>> {
-    let _wait = updater.phase(JobPhase::LastInputCommitWait);
-    tokio::select! {
-        Ok(paths) = committed => Ok(paths),
-        () = abort.aborted() => Err(failure::JobAborted("job aborted by server".to_owned()).into()),
-    }
-}
-
-async fn prefetch_inputs_before_and_after_commit(
-    store: &LocalNixStore,
-    build: &BuildSpec,
-    updater: &JobUpdater,
-    abort: &mut AbortSignal,
-    early_inputs: EarlyBuildInputs,
-) -> Result<()> {
-    {
-        let mut prefetch = updater.phase(JobPhase::Prefetch);
-        match crate::proto::prefetch::prefetch_committed_inputs(
-            store,
-            build,
-            updater,
-            &early_inputs.uncommitted_input_paths,
-        )
-        .await
-        {
-            Ok(fetched) => prefetch.record(fetched.paths, fetched.bytes),
-            Err(e) => {
-                tracing::debug!(build_id = %build.build_id, error = format!("{e:#}"), "prefetch before the inputs commit failed; the build prefetch retries it");
-            }
-        }
-    }
-    let committed = wait_for_inputs_committed(updater, early_inputs.committed, abort).await?;
-    if let Err(e) = crate::proto::prefetch::fetch_missing_paths(store, committed, updater).await {
-        tracing::debug!(build_id = %build.build_id, error = format!("{e:#}"), "fetch of the committed inputs failed; the build prefetch retries it");
-    }
-    Ok(())
-}
-
-async fn report_building_after_inputs(
-    store: &LocalNixStore,
-    build: &BuildSpec,
-    updater: &JobUpdater,
-    abort: &mut AbortSignal,
-    early_inputs: Option<EarlyBuildInputs>,
-) -> Result<()> {
-    if let Some(early_inputs) = early_inputs {
-        prefetch_inputs_before_and_after_commit(store, build, updater, abort, early_inputs).await?;
-    }
-    // The build must reach `Building` before anything that can fail. The server is only
-    // accepting `Building -> Failed`. An earlier `JobFailed` would leave the build in
-    // `Queued` forever.
-    updater.report_building(build.build_id.clone()).await
-}
-
 fn named_outputs(task: &BuildSpec) -> Vec<(String, String)> {
     task.outputs
         .iter()
@@ -476,6 +417,7 @@ pub struct JobExecutor {
     #[cfg(feature = "exec")]
     pub(crate) exec: Option<Arc<ExecHost>>,
     locally_built_unuploaded_derivations: UnreportedBuildMetricsByDerivationPath,
+    worker_built_outputs: ReadyOutputs,
 }
 
 impl JobExecutor {
@@ -509,6 +451,7 @@ impl JobExecutor {
             #[cfg(feature = "exec")]
             exec: None,
             locally_built_unuploaded_derivations: UnreportedBuildMetricsByDerivationPath::default(),
+            worker_built_outputs: ReadyOutputs::default(),
         }
     }
 
@@ -1027,8 +970,36 @@ impl JobExecutor {
             self.rust_output_folder.as_ref(),
         )
         .await?;
+        let built_paths = built.output_paths();
+        if !built.built_now
+            && built_paths
+                .iter()
+                .any(|path| self.store.untrusted_outputs.contains(path))
+        {
+            return Err(build::BuildError::transient(anyhow::anyhow!(
+                "nix-daemon returned outputs from an earlier build that never committed its inputs. Rerun the build."
+            ))
+            .into());
+        }
+        self.store
+            .untrusted_outputs
+            .remove_store_paths(&built_paths);
+        self.finish_local_build(build, built, updater, gc_handles)
+            .await
+    }
+
+    pub(super) async fn finish_local_build<'a>(
+        &'a self,
+        build: &BuildSpec,
+        built: build::LocalBuildResult,
+        updater: &JobUpdater,
+        gc_handles: &mut Vec<GcRootHandle>,
+    ) -> Result<Vec<upload::OutputNar<'a>>> {
         for o in &built.outputs {
             gc_handles.push(self.gcroots.add(&o.store_path).await);
+        }
+        if built.built_now {
+            self.worker_built_outputs.record(built.output_paths());
         }
         if !built.substituted {
             self.locally_built_unuploaded_derivations
@@ -1125,6 +1096,9 @@ impl JobExecutor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::proto::prefetch::multi_nar_tests::{
+        B_OUT, SMALL, make_nar_with_cache_metadata, start_fake_daemon_and_updater,
+    };
     use gradient_test_support::fakes::worker_store::FakeWorkerStore;
 
     fn spec(kind: BuildSpecKind, outputs: &[(&str, &str)]) -> BuildSpec {
@@ -1294,104 +1268,5 @@ mod tests {
         assert_eq!(out.products.len(), 1);
         assert_eq!(out.products[0].name, "foo.tar.gz");
         assert_eq!(out.products[0].size, Some(3));
-    }
-
-    use crate::proto::prefetch::multi_nar_tests::{
-        B_OUT, C_OUT, FakeGradientServer, SMALL, drv_file, make_nar_with_cache_metadata,
-        start_fake_daemon_and_updater, store_path,
-    };
-    use gradient_wire::JOB_LIMITS_SINCE;
-
-    fn task_waiting_for(
-        path: &str,
-    ) -> (
-        BuildSpec,
-        EarlyBuildInputs,
-        oneshot::Sender<Vec<CachedPath>>,
-    ) {
-        let waited_for = drv_file("waited-for", path, &[], &[]);
-        let committed_dependency = drv_file("committed", C_OUT, &[], &[]);
-        let target = drv_file(
-            "target",
-            &store_path('9', "target"),
-            &[&waited_for.path, &committed_dependency.path],
-            &[],
-        );
-        let task = BuildSpec {
-            build_id: "build-1".to_owned(),
-            drv_path: target.path.clone(),
-            drv_bytes: Some(target.drv_bytes),
-            missing_input_paths: vec![make_nar_with_cache_metadata(C_OUT, SMALL).0],
-            missing_drv_files: vec![waited_for, committed_dependency],
-            ..BuildSpec::default()
-        };
-        let (sender, committed) = oneshot::channel();
-        let early = EarlyBuildInputs {
-            uncommitted_input_paths: vec![path.to_owned()],
-            committed,
-        };
-        (task, early, sender)
-    }
-
-    #[tokio::test]
-    async fn a_waiting_job_prefetches_its_other_inputs_and_builds_after_inputs_committed() {
-        let b = make_nar_with_cache_metadata(B_OUT, SMALL);
-        let c = make_nar_with_cache_metadata(C_OUT, SMALL);
-        let fixture = start_fake_daemon_and_updater(JOB_LIMITS_SINCE, vec![b.clone(), c]).await;
-        let (task, early, commit) = task_waiting_for(B_OUT);
-        let mut abort = AbortSignal::never();
-        let run = report_building_after_inputs(
-            &fixture.store,
-            &task,
-            &fixture.updater,
-            &mut abort,
-            Some(early),
-        );
-        tokio::pin!(run);
-
-        tokio::select! {
-            () = fixture.server.expect_fetched(&[C_OUT]) => {}
-            result = &mut run => panic!("the build ran before its inputs were committed: {result:?}"),
-        }
-        assert!(!fixture.server.build_started());
-
-        commit.send(vec![b.0]).unwrap();
-        run.await.unwrap();
-
-        fixture
-            .server
-            .wait_for_message_condition(FakeGradientServer::build_started)
-            .await;
-        assert!(fixture.store.has_path(B_OUT).await.unwrap());
-        assert_eq!(fixture.server.cache_query_paths(), Vec::<String>::new());
-        assert!(recorded_phases(&fixture).contains(&JobPhase::LastInputCommitWait));
-    }
-
-    #[tokio::test]
-    async fn a_job_without_uncommitted_inputs_records_no_commit_wait() {
-        let fixture = start_fake_daemon_and_updater(JOB_LIMITS_SINCE, vec![]).await;
-        let task = BuildSpec {
-            build_id: "build-1".to_owned(),
-            ..BuildSpec::default()
-        };
-        let mut abort = AbortSignal::never();
-        report_building_after_inputs(&fixture.store, &task, &fixture.updater, &mut abort, None)
-            .await
-            .unwrap();
-
-        assert!(!recorded_phases(&fixture).contains(&JobPhase::LastInputCommitWait));
-    }
-
-    fn recorded_phases(
-        fixture: &crate::proto::prefetch::multi_nar_tests::PrefetchTestFixture,
-    ) -> Vec<JobPhase> {
-        fixture
-            .updater
-            .timeline
-            .snapshot()
-            .spans
-            .iter()
-            .map(|span| span.phase)
-            .collect()
     }
 }

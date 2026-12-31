@@ -20,6 +20,7 @@ use gradient_wire::messages::{
     ClusterPeer, GuestChannelKind, JOB_LIMITS_SINCE, Job, JobKind, JobPhaseSpan, ServerMessage,
 };
 use gradient_wire::types::WorkerDiskSpace;
+use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
@@ -29,7 +30,7 @@ use crate::exec::exec_messages::{ExecInbox, GuestChannelCommand};
 #[cfg(feature = "exec")]
 use crate::exec::job::lease_guest_address;
 use crate::executor::eval_split::SplitMember;
-use crate::executor::failure::{BuildError, run_job_catching_panic};
+use crate::executor::failure::{BuildError, ReturnJobError, run_job_catching_panic};
 use crate::executor::timeline::{JobTimeline, TimelineSnapshot};
 use crate::executor::{AbortSignal, EarlyBuildInputs, JobExecutor};
 use crate::exit_clock;
@@ -796,6 +797,21 @@ impl MessageLoopState {
             return Ok(());
         }
 
+        if let Some(error) = return_job_error(&result) {
+            warn!(%job_id, %error, "rejecting assigned job");
+            self.jobs
+                .writer
+                .send(ClientMessage::AssignJobResponse {
+                    job_id,
+                    accepted: false,
+                    reason: Some(error.to_string()),
+                    endpoint: None,
+                    job_limit_exceeded: false,
+                })
+                .await?;
+            return Ok(());
+        }
+
         let completed_kind = job.kind;
         let assignment_id = job.assignment_id.get();
         let dropped_spans = job.timeline.dropped();
@@ -965,9 +981,10 @@ impl MessageLoopState {
 
         let occupied = self.occupied(kind.clone());
         let own_demand = (!self.speaks_job_limits()).then_some(1);
-        if let Err(limit) = self
-            .session_slots
-            .try_reserve_job_slot(&kind, occupied, own_demand)
+        if uncommitted_input_paths.is_empty()
+            && let Err(limit) = self
+                .session_slots
+                .try_reserve_job_slot(&kind, occupied, own_demand)
         {
             warn!(%job_id, ?kind, occupied, limit, "rejecting assigned job - at capacity");
             return self
@@ -1144,10 +1161,20 @@ impl MessageLoopState {
                 exec_inbox,
                 exec_member,
                 early_inputs,
+                awaiting_inputs_commit.clone(),
             ))
             .await;
-            wait_until_assignment_confirmed_or_aborted(awaiting_inputs_commit, abort_of_failed_job)
-                .await;
+            if wait_until_assignment_confirmed_or_aborted(
+                awaiting_inputs_commit,
+                abort_of_failed_job,
+            )
+            .await
+                && return_job_error(&result).is_none()
+            {
+                log.release_hold_and_upload(&writer);
+            } else {
+                log.discard_buffered_log().await;
+            }
             if let Some(jobs) = jobs.upgrade() {
                 jobs.mark_work_ended(&job_id);
             }
@@ -1458,6 +1485,7 @@ async fn run_job(
     exec_inbox: ExecInbox,
     exec_member: Option<ClusterStart>,
     early_inputs: Option<EarlyBuildInputs>,
+    awaiting_inputs_commit: watch::Receiver<bool>,
 ) -> Result<()> {
     let job_abort = abort.clone();
     match job {
@@ -1470,12 +1498,14 @@ async fn run_job(
             let limit = max_build_job_duration(&build_job.build);
             let run =
                 executor.execute_compute_job(build_job.into(), updater, job_abort, early_inputs);
-            run_build_job_with_timeout(until_aborted(Box::pin(run), abort), limit).await
+            let run = until_aborted(Box::pin(run), abort);
+            run_build_job_with_timeout(run, limit, awaiting_inputs_commit).await
         }
         Job::Compute(compute_job) => {
             let limit = max_build_job_duration(&compute_job.build);
             let run = executor.execute_compute_job(compute_job, updater, job_abort, early_inputs);
-            run_build_job_with_timeout(until_aborted(Box::pin(run), abort), limit).await
+            let run = until_aborted(Box::pin(run), abort);
+            run_build_job_with_timeout(run, limit, awaiting_inputs_commit).await
         }
         Job::Exec(exec_job) => {
             Box::pin(executor.execute_exec_job(
@@ -1491,13 +1521,18 @@ async fn run_job(
     }
 }
 
+fn return_job_error(result: &Result<()>) -> Option<&ReturnJobError> {
+    ReturnJobError::find_error_in_chain(result.as_ref().err()?)
+}
+
 async fn wait_until_assignment_confirmed_or_aborted(
-    mut awaiting_inputs_commit: tokio::sync::watch::Receiver<bool>,
+    mut awaiting_inputs_commit: watch::Receiver<bool>,
     mut abort: AbortSignal,
-) {
+) -> bool {
     tokio::select! {
-        _ = awaiting_inputs_commit.wait_for(|awaiting| !awaiting) => {}
-        () = abort.aborted() => {}
+        biased;
+        committed = awaiting_inputs_commit.wait_for(|awaiting| !awaiting) => committed.is_ok(),
+        () = abort.aborted() => false,
     }
 }
 
@@ -1514,17 +1549,24 @@ fn max_build_job_duration(build: &BuildSpec) -> Option<Duration> {
 async fn run_build_job_with_timeout(
     run: impl std::future::Future<Output = Result<()>>,
     limit: Option<Duration>,
+    mut awaiting_inputs_commit: watch::Receiver<bool>,
 ) -> Result<()> {
     let Some(limit) = limit else {
         return run.await;
     };
-    tokio::time::timeout(limit, run).await.unwrap_or_else(|_| {
-        Err(BuildError::timeout(anyhow!(
+    let time_limit = async {
+        let _ = awaiting_inputs_commit.wait_for(|awaiting| !awaiting).await;
+        tokio::time::sleep(limit).await;
+    };
+    tokio::select! {
+        biased;
+        result = run => result,
+        () = time_limit => Err(BuildError::timeout(anyhow!(
             "The job with its downloads and uploads took longer than {} seconds.",
             limit.as_secs()
         ))
-        .into())
-    })
+        .into()),
+    }
 }
 
 fn failure_kind_reported_to_server(kind: BuildFailureKind, stopping: bool) -> BuildFailureKind {
@@ -1556,12 +1598,17 @@ pub(super) async fn until_aborted(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::executor::early_build_tests::{EarlyBuildTest, build_of_target_with_input};
     use crate::executor::failure::JobAborted;
     use crate::proto::credentials::parse_allowlist_entries_and_build_http_client;
+    use crate::proto::prefetch::multi_nar_tests::{
+        B_OUT, BuildReply, C_OUT, SMALL, make_nar_with_cache_metadata,
+    };
     use crate::worker::JobSlotCounts;
     use gradient_test_support::prelude::{MockProtoServer, MockServerConn};
     use gradient_wire::PROTO_VERSIONS;
     use gradient_wire::types::JobUpdateKind;
+    use gradient_wire::types::{ComputeJob, ComputeStep};
 
     #[test]
     fn stopping_worker_reports_aborted_and_transient_failures_as_canceled_keeps_permanent_failures_and_does_not_remap_when_not_stopping()
@@ -1611,10 +1658,13 @@ mod tests {
             ..BuildSpec::default()
         };
 
-        let error =
-            run_build_job_with_timeout(std::future::pending(), max_build_job_duration(&build))
-                .await
-                .unwrap_err();
+        let error = run_build_job_with_timeout(
+            std::future::pending(),
+            max_build_job_duration(&build),
+            watch::channel(false).1,
+        )
+        .await
+        .unwrap_err();
 
         assert_eq!(started.elapsed().as_secs(), 600 + 3600);
         assert_eq!(
@@ -1626,7 +1676,12 @@ mod tests {
             Ok(())
         };
         let no_limit = max_build_job_duration(&BuildSpec::default());
-        assert!(run_build_job_with_timeout(slow, no_limit).await.is_ok());
+        let inputs_committed = watch::channel(false).1;
+        assert!(
+            run_build_job_with_timeout(slow, no_limit, inputs_committed)
+                .await
+                .is_ok()
+        );
     }
 
     #[test]
@@ -2722,5 +2777,320 @@ mod tests {
 
         jobs.mark_work_ended("build:b1");
         assert_eq!(other.job_limit_for_kind(&JobKind::Build), max_build);
+    }
+
+    async fn assign_target_before_input_commit(
+        test: &EarlyBuildTest,
+        input: &str,
+    ) -> (MessageLoopState, MockServerConn, tempfile::TempDir) {
+        let (mut state, server, _slot_counts, gcroots) =
+            start_fake_protocol_server_connect_worker_and_make_message_loop_state(
+                &[],
+                *PROTO_VERSIONS.end(),
+            )
+            .await;
+        state.executor = test.executor.clone();
+        state
+            .jobs
+            .start_session(state.writer.clone())
+            .await
+            .unwrap();
+        let mut assignment = build_job_assignment_message("build:b1");
+        if let ServerMessage::AssignJob {
+            job,
+            uncommitted_input_paths,
+            ..
+        } = &mut assignment
+        {
+            *job = Job::Compute(ComputeJob {
+                build: BuildSpec {
+                    timeout_secs: Some(600),
+                    ..build_of_target_with_input(input)
+                },
+                requirement: Default::default(),
+                steps: vec![ComputeStep::Prefetch, ComputeStep::Build].into(),
+            });
+            uncommitted_input_paths.push(input.to_owned());
+        }
+        state.route(assignment).await.unwrap();
+        (state, server, gcroots)
+    }
+
+    async fn job_end(state: &mut MessageLoopState) {
+        let jobs = Arc::clone(&state.jobs);
+        let mut done_rx = jobs.done_rx.lock().await;
+        let (job_id, result) = tokio::time::timeout(Duration::from_secs(5), done_rx.recv())
+            .await
+            .expect("the early build ends")
+            .unwrap();
+        state.on_job_done(job_id, result).await.unwrap();
+    }
+
+    async fn job_reports(
+        state: &MessageLoopState,
+        server: &mut MockServerConn,
+    ) -> Vec<ClientMessage> {
+        let mut messages = read_messages_until_end_marker(state, server).await;
+        while let Ok(Ok(message)) =
+            tokio::time::timeout(Duration::from_millis(300), server.recv()).await
+        {
+            messages.push(message);
+        }
+        messages.retain(|message| {
+            [
+                "JobUpdate",
+                "LogChunk",
+                "JobFailed",
+                "JobCompleted",
+                "AssignJobResponse",
+            ]
+            .contains(&message.variant_name())
+                && !matches!(
+                    message,
+                    ClientMessage::AssignJobResponse { accepted: true, .. }
+                )
+        });
+        messages
+    }
+
+    async fn commit_input(state: &mut MessageLoopState, input: &str) {
+        state
+            .route(ServerMessage::InputsCommitted {
+                job_id: "build:b1".to_owned(),
+                paths: vec![make_nar_with_cache_metadata(input, SMALL).0],
+            })
+            .await
+            .unwrap();
+    }
+
+    async fn build_ends_well_after_a_wait_longer_than_its_time_limit(input: &str) {
+        let test = EarlyBuildTest::new().await;
+        test.reply_to_target(finished_build());
+        let (mut state, mut server, _gcroots) =
+            assign_target_before_input_commit(&test, input).await;
+        let builds_early = input == B_OUT;
+        if builds_early {
+            test.wait_for_target_in_daemon(true).await;
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(test.build_requests(), usize::from(builds_early));
+
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(600 + 3600 + 1)).await;
+        tokio::time::resume();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        test.fixture.mark_store_path_valid(input);
+        commit_input(&mut state, input).await;
+        job_end(&mut state).await;
+
+        let reports = job_reports(&state, &mut server).await;
+        assert!(
+            matches!(reports.last(), Some(ClientMessage::JobCompleted { .. })),
+            "{reports:?}"
+        );
+        assert_eq!(test.build_requests(), 1);
+    }
+
+    #[tokio::test]
+    async fn the_time_limit_leaves_out_the_wait_for_an_unbuilt_input() {
+        build_ends_well_after_a_wait_longer_than_its_time_limit(C_OUT).await;
+    }
+
+    #[tokio::test]
+    async fn the_time_limit_leaves_out_the_wait_for_the_commit_of_an_input() {
+        build_ends_well_after_a_wait_longer_than_its_time_limit(B_OUT).await;
+    }
+
+    #[tokio::test]
+    async fn a_job_whose_old_outputs_cannot_be_deleted_is_rejected_without_a_failure() {
+        let (mut state, mut server, _slot_counts, _gcroots) =
+            start_fake_protocol_server_connect_worker_and_make_message_loop_state(
+                &[],
+                *PROTO_VERSIONS.end(),
+            )
+            .await;
+        state
+            .jobs
+            .start_session(state.writer.clone())
+            .await
+            .unwrap();
+        let delete_failed = || {
+            anyhow::Error::from(ReturnJobError::EarlyOutputDeleteFailed(anyhow!(
+                "still alive"
+            )))
+        };
+        let errors = [
+            delete_failed(),
+            BuildError::transient(delete_failed()).into(),
+        ];
+        for error in errors {
+            let _running = state.jobs.register(
+                "build:b1".to_owned(),
+                JobKind::Build,
+                "dispatch-b1".to_owned(),
+                None,
+                false,
+            );
+            state
+                .on_job_done("build:b1".to_owned(), Err(error))
+                .await
+                .unwrap();
+        }
+
+        let reports = job_reports(&state, &mut server).await;
+        assert_eq!(reports.len(), 2);
+        for report in &reports {
+            assert!(
+                matches!(
+                    report,
+                    ClientMessage::AssignJobResponse {
+                        accepted: false,
+                        ..
+                    }
+                ),
+                "{report:?}"
+            );
+        }
+    }
+
+    async fn stopped_early_build_leaves_nothing_usable(
+        input: &str,
+        reply: BuildReply,
+        stop: impl AsyncFnOnce(&mut MessageLoopState),
+    ) {
+        let test = EarlyBuildTest::new().await;
+        let runs_until_stopped = reply.end.is_some();
+        test.reply_to_target(reply);
+        let (mut state, mut server, _gcroots) =
+            assign_target_before_input_commit(&test, input).await;
+        if input == B_OUT {
+            test.wait_for_received_build_requests(1).await;
+            if !runs_until_stopped {
+                test.wait_for_target_in_daemon(true).await;
+            }
+        } else {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert_eq!(test.build_requests(), 0);
+        }
+        assert_eq!(state.jobs.registry.lock().len(), 1);
+        assert_eq!(state.occupied(JobKind::Build), 0);
+
+        stop(&mut state).await;
+        job_end(&mut state).await;
+
+        assert_eq!(state.jobs.registry.lock().len(), 0);
+        assert!(!test.store_has_target().await);
+        let mut reports = job_reports(&state, &mut server).await;
+        reports.retain(|message| !is_end_of_early_build(message));
+        assert_eq!(reports, Vec::<ClientMessage>::new());
+        state.jobs.end_session();
+        assert_eq!(
+            state.jobs.writer.queued_final_reports(),
+            Vec::<String>::new()
+        );
+    }
+
+    fn is_end_of_early_build(message: &ClientMessage) -> bool {
+        matches!(
+            message,
+            ClientMessage::JobUpdate {
+                update: gradient_wire::types::JobUpdateKind::Stage(
+                    gradient_wire::messages::BuildStage::Upload
+                ) | gradient_wire::types::JobUpdateKind::EarlyBuildFailed,
+                update_number: 0,
+                ..
+            }
+        )
+    }
+
+    fn finished_build() -> BuildReply {
+        BuildReply {
+            log_line: Some("line of the early build"),
+            ..BuildReply::default()
+        }
+    }
+
+    fn running_build() -> BuildReply {
+        BuildReply {
+            end: Some(Arc::new(tokio::sync::Notify::new())),
+            ..finished_build()
+        }
+    }
+
+    async fn abort_by_server(state: &mut MessageLoopState) {
+        state
+            .route(ServerMessage::AbortJob {
+                job_id: "build:b1".to_owned(),
+                reason: "the input upload was refused".to_owned(),
+            })
+            .await
+            .unwrap();
+    }
+
+    async fn lose_connection(state: &mut MessageLoopState) {
+        state.jobs.end_session();
+    }
+
+    async fn stop_worker(state: &mut MessageLoopState) {
+        assert_eq!(state.jobs.registry.lock().abort_for_stop(false), 1);
+    }
+
+    #[tokio::test]
+    async fn an_abort_by_the_server_leaves_nothing_usable_of_an_early_build() {
+        stopped_early_build_leaves_nothing_usable(B_OUT, finished_build(), abort_by_server).await;
+        stopped_early_build_leaves_nothing_usable(B_OUT, running_build(), abort_by_server).await;
+        stopped_early_build_leaves_nothing_usable(C_OUT, finished_build(), abort_by_server).await;
+    }
+
+    #[tokio::test]
+    async fn a_lost_connection_leaves_nothing_usable_of_an_early_build() {
+        stopped_early_build_leaves_nothing_usable(B_OUT, finished_build(), lose_connection).await;
+        stopped_early_build_leaves_nothing_usable(B_OUT, running_build(), lose_connection).await;
+        stopped_early_build_leaves_nothing_usable(C_OUT, finished_build(), lose_connection).await;
+    }
+
+    #[tokio::test]
+    async fn a_worker_stop_leaves_nothing_usable_of_an_early_build() {
+        stopped_early_build_leaves_nothing_usable(B_OUT, finished_build(), stop_worker).await;
+        stopped_early_build_leaves_nothing_usable(B_OUT, running_build(), stop_worker).await;
+        stopped_early_build_leaves_nothing_usable(C_OUT, finished_build(), stop_worker).await;
+    }
+
+    #[tokio::test]
+    async fn log_lines_of_an_early_build_follow_the_building_report_after_the_commit() {
+        let test = EarlyBuildTest::new().await;
+        test.reply_to_target(finished_build());
+        let (mut state, mut server, _gcroots) =
+            assign_target_before_input_commit(&test, B_OUT).await;
+        test.wait_for_target_in_daemon(true).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(
+            !read_messages_until_end_marker(&state, &mut server)
+                .await
+                .iter()
+                .filter(|message| !is_end_of_early_build(message))
+                .any(|message| ["JobUpdate", "LogChunk"].contains(&message.variant_name()))
+        );
+
+        commit_input(&mut state, B_OUT).await;
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut building = false;
+            loop {
+                match server.recv().await.unwrap() {
+                    ClientMessage::JobUpdate {
+                        update: gradient_wire::types::JobUpdateKind::Building { .. },
+                        ..
+                    } => building = true,
+                    ClientMessage::LogChunk { .. } => {
+                        assert!(building, "the server drops log lines before Building");
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .unwrap();
     }
 }
