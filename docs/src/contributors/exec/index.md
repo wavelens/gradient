@@ -354,7 +354,7 @@ Guest sizes follow the device path. `GuestSize { cpus, memory_mb, disk_mb }` tra
 1. A sparse image results from `mkfs.ext4 -q -F -L work -d <staging> work.img <diskMb>M`. Budget totals cover the full size, not the sparse one.
 2. A full image can fail the job with `the checkout does not fit in diskMb = <n>`. That error is permanent.
 3. Cleanup steps remove the staging directory. `vm.add-disk` can attach the image.
-4. The agent can mount `/dev/disk/by-id/virtio-work` as ext4 on `/work`, but only with `work_disk` in the guest setup.
+4. The agent can find the disk with serial `work` in `/sys/block` and mount it as ext4 on `/work`. The guest setup needs `work_disk` for this. The agent needs no udev link.
 
 ### Worker Restart
 
