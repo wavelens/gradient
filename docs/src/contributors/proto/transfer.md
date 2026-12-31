@@ -56,7 +56,9 @@ sequenceDiagram
 - **Disk Space on S3 Servers:** NARs of up to 8 MiB go to `<baseDir>/nar-partial` before the PUT.
     - An upload can take the NAR size plus 1/128 of it and 1 MiB.
     - With default settings, 32 large uploads (290 MiB) and 128 small uploads (257 MiB) can take up to 547 MiB at once.
-    - Bytes of interrupted uploads can stay for `nar.partialTtlSecs` (1 day).
+    - Outputs of exec jobs of any size also go to `nar-partial`. All concurrent uploads share `upload.bytesBudget` (8 GiB). A single large upload can reach `exec.maxOutputBytesPerJob` (50 GiB) on its own.
+    - SSH uploads (`nix copy`) go to `<baseDir>/nar-upload-partial` regardless of size. Free space must cover the largest of these files as well.
+    - The server can delete the bytes of an interrupted worker upload at once. Only a server crash can leave files for `nar.partialTtlSecs` (1 day).
     - Full disks cause `Retry`.
 - **Leases:** A passthrough upload expired after `upload.leaseIdleSecs` (300 s) without progress. A failed job or closed session released its uploads.
 - **Evaluation cache segments** reuse the same handshake, with `UploadObject::EvalCacheSegment` and `UploadMetadata::EvalCache` as the payload types.
