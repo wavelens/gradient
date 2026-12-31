@@ -22,6 +22,7 @@ async-stream        = { workspace = true }
 bytes               = { workspace = true }
 futures             = { workspace = true }
 gradient-api-types  = { workspace = true }
+harmonia-utils-hash = { workspace = true }
 reqwest             = { workspace = true, features = ["json", "query", "stream"] }
 reqwest-streams     = { workspace = true }
 rustls              = { workspace = true }
@@ -33,6 +34,7 @@ tokio-tungstenite   = { workspace = true }
 uuid                = { workspace = true }
 
 [dev-dependencies]
+socket2    = { version = "0.6", features = ["all"] }
 tokio      = { workspace = true, features = ["test-util"] }
 wiremock   = { workspace = true }
 yaml_serde = { workspace = true }

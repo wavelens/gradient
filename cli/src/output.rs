@@ -83,6 +83,14 @@ fn filter_mode_for_terminal_output(terminal: bool) -> TerminalColorOrPlainText {
     }
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "The output sink is the only place for writes to stdout and stderr."
+)]
+pub fn flush_stdout() {
+    io::stdout().flush().expect("failed printing to stdout");
+}
+
 #[derive(Clone, Copy)]
 pub struct Output {
     json: bool,
@@ -109,10 +117,7 @@ impl Output {
     pub fn ok<T: Serialize>(&self, data: &T) {
         if self.json {
             let env = serde_json::json!({ "error": false, "message": data });
-            let stdout = io::stdout();
-            let mut lock = stdout.lock();
-            serde_json::to_writer(&mut lock, &env).expect("serialize");
-            let _ = writeln!(lock);
+            println!("{env}");
         }
     }
 
@@ -153,22 +158,19 @@ impl Output {
         filter: &mut StreamingTerminalEscapeSequenceFilter,
         chunk: &str,
     ) {
-        let mut stdout = io::stdout();
-        let _ = stdout.write_all(
-            filter
-                .filter_text_chunk_holding_incomplete_escape(chunk)
-                .as_bytes(),
+        print!(
+            "{}",
+            filter.filter_text_chunk_holding_incomplete_escape(chunk)
         );
-        let _ = stdout.flush();
+        flush_stdout();
     }
 
     pub fn write_unfinished_last_line_and_flush(
         &self,
         filter: &mut StreamingTerminalEscapeSequenceFilter,
     ) {
-        let mut stdout = io::stdout();
-        let _ = stdout.write_all(filter.take_unfinished_line().as_bytes());
-        let _ = stdout.flush();
+        print!("{}", filter.take_unfinished_line());
+        flush_stdout();
     }
 
     pub fn write_filtered_log_text_to_stdout_and_flush(&self, log: &str) {
@@ -178,10 +180,8 @@ impl Output {
     }
 
     pub fn print_serializable_value_as_json_line<T: Serialize>(&self, value: &T) {
-        let stdout = io::stdout();
-        let mut lock = stdout.lock();
-        if serde_json::to_writer(&mut lock, value).is_ok() {
-            let _ = writeln!(lock);
+        if let Ok(json) = serde_json::to_string(value) {
+            println!("{json}");
         }
     }
 
@@ -221,8 +221,7 @@ impl Output {
         let text = msg.to_string();
         if self.json {
             let env = serde_json::json!({ "error": true, "message": text });
-            let _ = serde_json::to_writer(io::stdout(), &env);
-            println!();
+            println!("{env}");
         } else {
             eprintln!(
                 "{}",

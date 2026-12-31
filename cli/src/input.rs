@@ -7,7 +7,7 @@
 use super::config::*;
 use crate::error::{CliError, FileAction};
 use crate::logfmt::{TerminalColorOrPlainText, filter_complete_text_for_terminal_output};
-use crate::output::{ExitKind, Output};
+use crate::output::{ExitKind, Output, flush_stdout};
 use connector::task_evaluation_build_reference_parser::TaskOrEvaluationReference;
 use connector::{Client, ConnectorError};
 use rpassword::read_password;
@@ -352,7 +352,7 @@ pub fn ask_for_secret(prompt: &str, out: Output) -> String {
             TerminalColorOrPlainText::StripEscapeSequences
         )
     );
-    flush_stdout(out);
+    flush_stdout();
 
     let input =
         read_password().unwrap_or_else(|e| out.fail(CliError::ReadInput(prompt.to_owned(), e)));
@@ -410,7 +410,7 @@ pub fn ask_for_input(prompt: &str, out: Output) -> String {
             TerminalColorOrPlainText::StripEscapeSequences
         )
     );
-    flush_stdout(out);
+    flush_stdout();
 
     let mut input = String::new();
     io::stdin()
@@ -450,7 +450,7 @@ pub fn ask_for_choice(prompt: &str, options: &[String], out: Output) -> Option<S
             ),
             options.len()
         );
-        flush_stdout(out);
+        flush_stdout();
 
         let mut input = String::new();
         let read = io::stdin()
@@ -481,16 +481,6 @@ fn parse_choice(input: &str, options: &[String]) -> Result<Option<String>, Strin
         .or_else(|| options.iter().find(|o| *o == input))
         .map(|o| Some(o.clone()))
         .ok_or_else(|| format!("Invalid choice: {}", input))
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "The prompt can output the text that passed the escape filter."
-)]
-pub fn flush_stdout(out: Output) {
-    io::stdout()
-        .flush()
-        .unwrap_or_else(|e| out.err(ExitKind::Api, format!("Failed to write to stdout: {}", e)));
 }
 
 #[cfg(test)]

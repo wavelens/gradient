@@ -51,3 +51,44 @@ fn config_is_read_back_from_xdg_config_home() {
         .success()
         .stdout(predicates::str::contains("http://seeded.invalid"));
 }
+
+#[cfg(unix)]
+#[test]
+fn a_command_ends_without_a_message_when_the_reader_of_its_output_is_gone() {
+    use std::os::unix::process::ExitStatusExt as _;
+    const SIGPIPE: i32 = 13;
+    let home = TempDir::new().unwrap();
+    let closed_pipe = || std::process::Stdio::from(std::io::pipe().unwrap().1);
+    let closed_socket = || {
+        let (socket, _) = std::os::unix::net::UnixStream::pair().unwrap();
+        std::process::Stdio::from(std::os::fd::OwnedFd::from(socket))
+    };
+
+    for closed_output in [
+        closed_pipe(),
+        closed_socket(),
+        closed_pipe(),
+        closed_socket(),
+    ]
+    .into_iter()
+    .zip([
+        &["config", "server"][..],
+        &["config", "server"],
+        &["--json", "account", "list"],
+        &["--json", "account", "list"],
+    ]) {
+        let (stdout, arguments) = closed_output;
+        let ended = std::process::Command::new(assert_cmd::cargo::cargo_bin("gradient"))
+            .env("HOME", home.path())
+            .env("XDG_CONFIG_HOME", home.path())
+            .env("GRADIENT_SERVER", "http://example.invalid")
+            .args(arguments)
+            .stdout(stdout)
+            .stderr(std::process::Stdio::piped())
+            .output()
+            .unwrap();
+
+        assert_eq!(String::from_utf8_lossy(&ended.stderr), "", "{arguments:?}");
+        assert_eq!(ended.status.signal(), Some(SIGPIPE), "{arguments:?}");
+    }
+}
