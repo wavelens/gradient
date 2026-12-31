@@ -88,7 +88,7 @@ Misses follow the gain walk (`gain_need`). Builds that are newly available in th
 | Trust | A hit needs a `Sig` that verifies against the upstream `public_key` and a `StorePath` that matches the asked hash (`verified_narinfo`). An upstream without a key can never produce a hit |
 | Order | Hit rate first, then average latency over the last 60 min of `upstream_metric`. Upstream caches without measurements rank last |
 | At most 4 upstream caches | Queried in parallel. The fastest hit wins |
-| More than 4 | Queried in order. The first hit wins |
+| More than 4 | Query the highest-rated cache first. A miss or error can trigger parallel queries to the next caches, up to the number of free lookup slots. Query them one at a time while no slot is free. A path that no cache can supply can require two round trips instead of one per cache |
 | Timeout | 2 s per narinfo request. 30 s to wait for a free lookup slot |
 | Concurrency | Upstream caches with `WantMassQuery: 1` in `nix-cache-info` and no `http1_only` each get a separate pool of `cache.upstreamHttp2QueryConcurrency` lookup slots (default 128). All other upstream caches share one pool of `cache.upstreamQueryConcurrency` slots (default 32). The probe can reread `nix-cache-info` once per hour (`refresh_stale_upstream_cache_info`). |
 
