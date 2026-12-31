@@ -718,7 +718,7 @@
     "flag": "upload-rest-wait-secs",
     "env": "GRADIENT_UPLOAD_REST_WAIT_SECS",
     "type": "NonZeroU64",
-    "description": "Seconds that uploads of NARs to the upload endpoint of the cache and new store paths sent\nover SSH with `nix copy` wait for a permit. The upload endpoint can return a 503 answer with\n`Retry-After` once the wait time is over. `nix copy` can fail with \"upload capacity\nexhausted, retry later\". Store paths in the cache need no permit.",
+    "description": "The number of seconds a NAR upload to the cache upload endpoint waits for a permit. The\nupload endpoint can return a 503 response with `Retry-After` if the wait expires. New store\npaths sent over SSH with `nix copy` wait up to 10 minutes, since `nix copy` can't retry.\nStore paths in the cache don't need a permit.",
     "default": "30",
     "values": []
   },

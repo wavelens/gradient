@@ -105,7 +105,7 @@ pub enum SharedRefusal {
     #[error("An upload can have at most {max} chunks. Send larger chunks.")]
     TooManyUploadChunks { max: usize },
     #[error(
-        "The upload sent no data for 60 seconds or was slower than 16 KiB per second. Try again."
+        "The upload sent no data for 60 seconds, or it was slower than 16 KiB per second while other uploads waited. Try again."
     )]
     UploadTooSlow,
     #[error("The connection ended before the upload was complete. Try again.")]
@@ -194,6 +194,7 @@ impl Refusal for SharedRefusal {
             Self::SourceIpNotAllowed => ErrorCode::FORBIDDEN_SOURCE_IP,
             Self::InvalidAllowedIp { .. } => ErrorCode::INVALID_ALLOWED_IP,
             Self::RepositoryStateFetchFailed { .. } => ErrorCode::REPOSITORY_UNREACHABLE,
+            Self::UploadTooSlow => ErrorCode::UPLOAD_TOO_SLOW,
             _ => self.status().default_code(),
         }
     }

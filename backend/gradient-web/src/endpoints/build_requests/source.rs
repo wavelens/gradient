@@ -22,7 +22,7 @@ use crate::extractors::{JsonBody, Path, Query};
 use crate::helpers::ok_json;
 use crate::permissions::Permission;
 use crate::scope::{RequestUser as _, WorkCaller};
-use crate::upload_body::{UploadBody, into_async_read, upload_error_to_http};
+use crate::upload_body::{UploadBody, into_async_read, upload_error_to_http, wait_for_first_bytes};
 use axum::Extension;
 use axum::Json;
 use axum::body::Body;
@@ -229,6 +229,7 @@ pub async fn source_chunk(
     )
     .await?;
 
+    let body = wait_for_first_bytes(body).await;
     let key = source_upload_key(&sender, &upload);
     let staged = find_chunked_upload(&state.web_db, key)
         .await?

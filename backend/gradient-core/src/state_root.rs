@@ -40,6 +40,7 @@ use gradient_util::latest::Latest;
 use gradient_util::member_sums::MemberSums;
 use gradient_util::per_key_open_slot_limit::OpenSlotLimitPerKey;
 use gradient_util::shutdown::Shutdown;
+use gradient_util::upload_progress::UploadBodyReadLimit;
 
 use crate::ServerExtensions;
 use crate::login_provider::LoginMethods;
@@ -71,7 +72,7 @@ pub struct InstanceMemory {
     pub cache_nar_downloads: Arc<Semaphore>,
     pub file_downloads: Arc<DownloadLimit>,
     pub dependency_closure_permits: Arc<Semaphore>,
-    pub upload_request_bodies: Arc<Semaphore>,
+    pub upload_body_read_limit: Arc<UploadBodyReadLimit>,
     pub upload_admission: Arc<gradient_storage::admission::UploadAdmission>,
     pub upload_capacity: Arc<gradient_db::caches::upload_capacity::UploadCapacity>,
     pub ssh_build_admission: Arc<OpenSlotLimitPerKey<Uuid>>,
