@@ -13,7 +13,7 @@ use crate::slow_disk::warn_when_saving_is_slow;
 use anyhow::{Context, Result, bail};
 use bytes::{Bytes, BytesMut};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
-use tokio::sync::watch;
+use tokio::sync::{OwnedSemaphorePermit, watch};
 use tokio_util::io::StreamReader;
 
 const READ_BYTES: usize = 256 * 1024;
@@ -55,14 +55,19 @@ impl PartialWriter {
         self.len() == 0
     }
 
-    pub async fn start_check(&mut self) -> Result<()> {
+    pub async fn start_check(
+        &mut self,
+        nar_size_limit: u64,
+        slot: OwnedSemaphorePermit,
+    ) -> Result<()> {
         let file = tokio::fs::File::open(&self.path)
             .await
             .context("open partial for its check")?;
-        self.check = Some(CompressedNarCheck::start(read_written_bytes(
-            file,
-            self.received.subscribe(),
-        )));
+        self.check = Some(CompressedNarCheck::start(
+            read_written_bytes(file, self.received.subscribe()),
+            nar_size_limit,
+            slot,
+        ));
         Ok(())
     }
 
@@ -397,7 +402,9 @@ async fn remove_if_present(path: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
     use tempfile::TempDir;
+    use tokio::sync::Semaphore;
 
     fn store() -> (TempDir, PartialStore) {
         let dir = TempDir::new().unwrap();
@@ -561,7 +568,9 @@ mod tests {
             .open_writer("k", "tok", first.len() as u64, 0)
             .await
             .unwrap();
-        w.start_check().await.unwrap();
+        let slots = Arc::new(Semaphore::new(1));
+        let slot = Arc::clone(&slots).try_acquire_owned().unwrap();
+        w.start_check(nar.len() as u64, slot).await.unwrap();
         for chunk in rest.chunks(7) {
             w.append(w.len(), chunk).await.unwrap();
             tokio::task::yield_now().await;
@@ -584,6 +593,7 @@ mod tests {
             })
             .await;
         assert!(digest.is_some());
+        assert_eq!(slots.available_permits(), 1);
     }
 
     #[test]
@@ -602,12 +612,14 @@ mod tests {
             crate::file_hash_sri(&compressed),
             crate::file_hash_sri(&nar),
         );
+        let slots = Arc::new(Semaphore::new(8));
         let uploads = async {
             let mut writers = Vec::new();
             for number in 0..8 {
                 let key = format!("k{number}");
                 let mut w = s.open_writer(&key, "tok", 0, 0).await.unwrap();
-                w.start_check().await.unwrap();
+                let slot = Arc::clone(&slots).try_acquire_owned().unwrap();
+                w.start_check(nar.len() as u64, slot).await.unwrap();
                 w.append(0, first).await.unwrap();
                 writers.push(w);
             }
