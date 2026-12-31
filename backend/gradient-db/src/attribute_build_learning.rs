@@ -9,12 +9,13 @@ use chrono::{NaiveDateTime, TimeDelta};
 use gradient_entity::attribute_path_result::PathChangeRule;
 use gradient_entity::build_attempt::{AttemptFailureReason, AttemptOutcome};
 use gradient_entity::evaluation::EvaluationStatus;
+use gradient_entity::task_attribute_missed_failures;
 use gradient_types::path_tracking::{
     AttributePathResults, MAX_PATH_ROWS_PER_ATTRIBUTE, skipped_attribute_wildcards,
 };
 use gradient_types::wildcard::{OutputPathParts, SplitWildcard};
 use gradient_types::*;
-use sea_orm::sea_query::{Expr, LockType, OnConflict, Query};
+use sea_orm::sea_query::{Expr, ExprTrait, LockType, OnConflict, Query};
 use sea_orm::{
     ActiveValue::{Set, Unchanged},
     ColumnTrait, ConnectionTrait, DatabaseTransaction, DbErr, EntityTrait, IntoActiveModel,
@@ -53,8 +54,38 @@ pub async fn pull_requests_may_skip_attributes<C: ConnectionTrait>(
     Ok(overrides.iter().all(|replaced| replaced.url.is_none()))
 }
 
+pub fn attribute_matches_auto_learn_wildcards(task: &MTask, attribute: &str) -> bool {
+    task.auto_learn_wildcards
+        .join(",")
+        .parse::<Wildcard>()
+        .is_ok_and(|wildcard| wildcard.matches(attribute))
+}
+
+pub fn attribute_matches_evaluated_and_auto_learn_wildcards(task: &MTask, attribute: &str) -> bool {
+    task.wildcard
+        .parse::<Wildcard>()
+        .is_ok_and(|evaluated| evaluated.matches(attribute))
+        && attribute_matches_auto_learn_wildcards(task, attribute)
+}
+
 #[derive(Default)]
-pub struct AttributeSkipPatterns(Vec<SplitWildcard>);
+pub struct AttributeSkipPatterns {
+    tasks: Vec<MTask>,
+    patterns: Vec<SplitWildcard>,
+}
+
+impl From<Vec<MTask>> for AttributeSkipPatterns {
+    fn from(tasks: Vec<MTask>) -> Self {
+        let patterns = tasks
+            .iter()
+            .flat_map(|task| {
+                skipped_attribute_wildcards(&task.auto_learn_wildcards, &task.skip_path_rules.0)
+            })
+            .map(|patterns| patterns.split())
+            .collect();
+        Self { tasks, patterns }
+    }
+}
 
 impl AttributeSkipPatterns {
     pub async fn load_for_repository<C: ConnectionTrait>(
@@ -69,28 +100,37 @@ impl AttributeSkipPatterns {
             ))
             .all(db)
             .await?;
-        Ok(Self(
-            tasks
-                .iter()
-                .filter(|task| {
-                    repository_key_with_flake_dir(&task.repository).as_deref()
-                        == Some(repository_key)
-                })
-                .flat_map(|task| {
-                    skipped_attribute_wildcards(&task.auto_learn_wildcards, &task.skip_path_rules.0)
-                })
-                .map(|patterns| patterns.split())
-                .collect(),
-        ))
+        Ok(tasks
+            .into_iter()
+            .filter(|task| {
+                repository_key_with_flake_dir(&task.repository).as_deref() == Some(repository_key)
+            })
+            .collect::<Vec<_>>()
+            .into())
     }
 
     pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.patterns.is_empty()
     }
 
     pub fn matches(&self, attribute: &str) -> bool {
         let attribute = OutputPathParts::new(attribute);
-        self.0.iter().any(|patterns| patterns.matches(&attribute))
+        self.patterns
+            .iter()
+            .any(|patterns| patterns.matches(&attribute))
+    }
+
+    pub async fn tasks_that_may_skip_attributes<C: ConnectionTrait>(
+        &self,
+        db: &C,
+    ) -> Result<Vec<&MTask>, DbErr> {
+        let mut tasks = Vec::new();
+        for task in &self.tasks {
+            if pull_requests_may_skip_attributes(db, task).await? {
+                tasks.push(task);
+            }
+        }
+        Ok(tasks)
     }
 }
 
@@ -98,6 +138,13 @@ impl AttributeSkipPatterns {
 pub struct AttributeLearningWithPaths {
     pub learning: MAttributeBuildLearning,
     pub paths: AttributePathResults,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AttributeLearningChange {
+    pub learning: MAttributeBuildLearning,
+    pub changed_paths: Vec<MAttributePathResult>,
+    pub tasks_missed_by_skip_rules: Vec<TaskId>,
 }
 
 pub fn last_target_build_passed_recently(
@@ -160,13 +207,29 @@ pub async fn load_learning_rows_with_paths<C: ConnectionTrait>(
         .collect())
 }
 
+pub async fn load_missed_failure_counts<C: ConnectionTrait>(
+    db: &C,
+    task: TaskId,
+) -> Result<HashMap<AttributeBuildLearningId, i32>, DbErr> {
+    Ok(ETaskAttributeMissedFailures::find()
+        .filter(CTaskAttributeMissedFailures::Task.eq(task))
+        .all(db)
+        .await?
+        .into_iter()
+        .map(|missed| {
+            (
+                missed.attribute_build_learning,
+                missed.skipped_failed_builds,
+            )
+        })
+        .collect())
+}
+
 pub async fn save_target_learning<C>(
     db: &C,
     before: &MAttributeBuildLearning,
     is_stored: bool,
-    apply_outcome: impl FnOnce(
-        &AttributeLearningWithPaths,
-    ) -> Option<(MAttributeBuildLearning, Vec<MAttributePathResult>)>,
+    apply_outcome: impl FnOnce(&AttributeLearningWithPaths) -> Option<AttributeLearningChange>,
 ) -> Result<bool, DbErr>
 where
     C: TransactionTrait<Transaction = DatabaseTransaction>,
@@ -184,7 +247,12 @@ where
         .await?
         .first()
         .and_then(apply_outcome);
-    let Some((after, changed_paths)) = updated else {
+    let Some(AttributeLearningChange {
+        learning: after,
+        changed_paths,
+        tasks_missed_by_skip_rules,
+    }) = updated
+    else {
         txn.rollback().await?;
         return Ok(true);
     };
@@ -196,7 +264,6 @@ where
             latest_is_failure: Set(after.latest_is_failure),
             latest_build_commit_hash: Set(after.latest_build_commit_hash),
             gradient_last_counted_at: Set(after.gradient_last_counted_at),
-            skippable_target_failures: Set(after.skippable_target_failures),
             ..Default::default()
         };
         rows::update::<EAttributeBuildLearning, _>(&txn, changed).await?;
@@ -216,6 +283,34 @@ where
                     CAttributePathResult::PathBuildBreakCount,
                     CAttributePathResult::LastBuildFailureTime,
                 ])
+                .to_owned(),
+            )
+            .exec_without_returning(&txn)
+            .await?;
+    }
+    if !tasks_missed_by_skip_rules.is_empty() {
+        let counts =
+            tasks_missed_by_skip_rules
+                .into_iter()
+                .map(|task| ATaskAttributeMissedFailures {
+                    attribute_build_learning: Set(before.id),
+                    task: Set(task),
+                    skipped_failed_builds: Set(1),
+                });
+        ETaskAttributeMissedFailures::insert_many(counts)
+            .on_conflict(
+                OnConflict::columns([
+                    CTaskAttributeMissedFailures::AttributeBuildLearning,
+                    CTaskAttributeMissedFailures::Task,
+                ])
+                .value(
+                    CTaskAttributeMissedFailures::SkippedFailedBuilds,
+                    Expr::col((
+                        task_attribute_missed_failures::Entity,
+                        CTaskAttributeMissedFailures::SkippedFailedBuilds,
+                    ))
+                    .add(1),
+                )
                 .to_owned(),
             )
             .exec_without_returning(&txn)
@@ -349,13 +444,30 @@ mod tests {
         );
     }
 
+    fn task_with_wildcards(evaluated: &str, auto_learn: &[&str]) -> MTask {
+        MTask {
+            wildcard: evaluated.into(),
+            auto_learn_wildcards: auto_learn.iter().map(|w| (*w).into()).collect(),
+            ..gradient_fixtures::rows::task()
+        }
+    }
+
+    #[test]
+    fn a_task_skips_only_attributes_that_the_task_evaluates_and_learns() {
+        let task = task_with_wildcards("checks.*.*", &["*.*.*", "!checks.x86_64-linux.lint"]);
+        let matches =
+            |attribute| attribute_matches_evaluated_and_auto_learn_wildcards(&task, attribute);
+        assert!(matches("checks.x86_64-linux.vm"));
+        assert!(!matches("checks.x86_64-linux.lint"));
+        assert!(!matches("packages.x86_64-linux.app"));
+    }
+
     #[test]
     fn a_pattern_of_any_task_matches_an_attribute() {
-        let patterns = AttributeSkipPatterns(
-            ["checks.x86_64-linux.vm-*", "hydraJobs.*,!hydraJobs.lint"]
-                .map(|patterns| patterns.parse::<Wildcard>().unwrap().split())
-                .into(),
-        );
+        let patterns = AttributeSkipPatterns::from(vec![
+            task_with_wildcards("**.*", &["checks.x86_64-linux.vm-*"]),
+            task_with_wildcards("**.*", &["hydraJobs.*", "!hydraJobs.lint"]),
+        ]);
         assert!(patterns.matches("checks.x86_64-linux.vm-api"));
         assert!(patterns.matches("hydraJobs.\"test\""));
         assert!(!patterns.matches("hydraJobs.lint"));
@@ -395,10 +507,11 @@ mod tests {
         let project = db.project_of(evaluation).await;
         let first = learning(project, "checks.vm");
         assert!(
-            save_target_learning(&conn, &first, false, |_| Some((
-                first.clone(),
-                vec![path_row(&first, "docs", 1)]
-            )))
+            save_target_learning(&conn, &first, false, |_| Some(AttributeLearningChange {
+                learning: first.clone(),
+                changed_paths: vec![path_row(&first, "docs", 1)],
+                ..Default::default()
+            }))
             .await
             .unwrap()
         );
@@ -409,16 +522,19 @@ mod tests {
         );
 
         let second = MAttributeBuildLearning {
-            skippable_target_failures: 1,
+            latest_is_failure: true,
             ..first.clone()
         };
         assert!(
-            save_target_learning(&conn, &first, true, |stored| Some((
-                second.clone(),
-                stored
-                    .paths
-                    .new_and_changed_rows(&["docs/a".into(), "web/a".into()])
-            )))
+            save_target_learning(&conn, &first, true, |stored| Some(
+                AttributeLearningChange {
+                    learning: second.clone(),
+                    changed_paths: stored
+                        .paths
+                        .new_and_changed_rows(&["docs/a".into(), "web/a".into()]),
+                    ..Default::default()
+                }
+            ))
             .await
             .unwrap()
         );
@@ -455,13 +571,57 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn missed_failures_are_counted_separately_for_each_task() {
+        let [first, second] = [(); 2].map(|()| EvaluationId::now_v7());
+        let db = shape()
+            .evaluation(first)
+            .evaluation(second)
+            .into_database()
+            .await;
+        let conn = db.connection();
+        let learning = learning(db.project_of(first).await, "checks.vm");
+        let [first, second] = [db.task_of(first).await, db.task_of(second).await];
+        assert_ne!(first, second);
+
+        for (is_stored, tasks) in [
+            (false, vec![second]),
+            (true, vec![]),
+            (true, vec![first, second]),
+        ] {
+            assert!(
+                save_target_learning(&conn, &learning, is_stored, |_| Some(
+                    AttributeLearningChange {
+                        learning: learning.clone(),
+                        tasks_missed_by_skip_rules: tasks,
+                        ..Default::default()
+                    }
+                ))
+                .await
+                .unwrap()
+            );
+        }
+
+        for (task, count) in [(first, 1), (second, 2)] {
+            assert_eq!(
+                load_missed_failure_counts(&conn, task).await.unwrap(),
+                HashMap::from([(learning.id, count)])
+            );
+        }
+        db.finish().await;
+    }
+
+    #[tokio::test]
     async fn an_update_does_not_wait_for_a_new_path_rule() {
         let evaluation = EvaluationId::now_v7();
         let db = shape().evaluation(evaluation).into_database().await;
         let conn = db.connection();
         let learning = learning(db.project_of(evaluation).await, "checks.vm");
         save_target_learning(&conn, &learning, false, |_| {
-            Some((learning.clone(), vec![path_row(&learning, "docs", 1)]))
+            Some(AttributeLearningChange {
+                learning: learning.clone(),
+                changed_paths: vec![path_row(&learning, "docs", 1)],
+                ..Default::default()
+            })
         })
         .await
         .unwrap();
@@ -476,10 +636,11 @@ mod tests {
         .unwrap();
 
         let update = save_target_learning(&conn, &learning, true, |stored| {
-            Some((
-                stored.learning.clone(),
-                vec![path_row(&learning, "docs", 2)],
-            ))
+            Some(AttributeLearningChange {
+                learning: stored.learning.clone(),
+                changed_paths: vec![path_row(&learning, "docs", 2)],
+                ..Default::default()
+            })
         });
         let saved = tokio::time::timeout(std::time::Duration::from_secs(10), update)
             .await
@@ -497,7 +658,11 @@ mod tests {
         let conn = db.connection();
         let learning = learning(db.project_of(evaluation).await, "checks.vm");
         save_target_learning(&conn, &learning, false, |_| {
-            Some((learning.clone(), vec![path_row(&learning, "docs", 29)]))
+            Some(AttributeLearningChange {
+                learning: learning.clone(),
+                changed_paths: vec![path_row(&learning, "docs", 29)],
+                ..Default::default()
+            })
         })
         .await
         .unwrap();
@@ -505,16 +670,19 @@ mod tests {
 
         for is_failure in [true, false] {
             assert!(
-                save_target_learning(&conn, &learning, true, |stored| Some((
-                    stored.learning.clone(),
-                    if is_failure {
-                        stored
-                            .paths
-                            .changed_rows_after_build_failure(&changed_files, test_date())
-                    } else {
-                        stored.paths.new_and_changed_rows(&changed_files)
+                save_target_learning(&conn, &learning, true, |stored| Some(
+                    AttributeLearningChange {
+                        learning: stored.learning.clone(),
+                        changed_paths: if is_failure {
+                            stored
+                                .paths
+                                .changed_rows_after_build_failure(&changed_files, test_date())
+                        } else {
+                            stored.paths.new_and_changed_rows(&changed_files)
+                        },
+                        ..Default::default()
                     }
-                )))
+                ))
                 .await
                 .unwrap()
             );
@@ -563,7 +731,11 @@ mod tests {
         let learning = learning(db.project_of(evaluation).await, "checks.vm");
         let docs = path_row(&learning, "docs", 1);
         save_target_learning(&conn, &learning, false, |_| {
-            Some((learning.clone(), vec![docs.clone()]))
+            Some(AttributeLearningChange {
+                learning: learning.clone(),
+                changed_paths: vec![docs.clone()],
+                ..Default::default()
+            })
         })
         .await
         .unwrap();

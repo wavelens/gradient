@@ -11,7 +11,9 @@
 
 use axum_test::{TestResponse, TestServer};
 use gradient_ci::actions::encrypt_secret_with_file;
-use gradient_db::attribute_build_learning::{repository_key_with_flake_dir, save_target_learning};
+use gradient_db::attribute_build_learning::{
+    AttributeLearningChange, repository_key_with_flake_dir, save_target_learning,
+};
 use gradient_entity::build::BuildStatus;
 use gradient_entity::pending_delivery::PendingDeliveryKind;
 use gradient_entity::{
@@ -3105,10 +3107,11 @@ async fn start_server_with_pr_task(
             ..Default::default()
         };
         assert!(
-            save_target_learning(&conn, &learning, false, |_| Some((
-                learning.clone(),
-                vec![docs]
-            )))
+            save_target_learning(&conn, &learning, false, |_| Some(AttributeLearningChange {
+                learning: learning.clone(),
+                changed_paths: vec![docs],
+                ..Default::default()
+            }))
             .await
             .unwrap()
         );

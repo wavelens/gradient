@@ -82,14 +82,23 @@ fn learned(
     }
 }
 
+fn task_with_skip_rules(rules: &[ConfiguredPathRule]) -> MTask {
+    MTask {
+        id: TaskId::now_v7(),
+        skip_path_rules: SkipPathRules(rules.to_vec()),
+        ..gradient_fixtures::rows::task()
+    }
+}
+
 fn apply(
     before: &AttributeLearningWithPaths,
     outcome: AttributeBuildOutcome,
     kind: EvaluationUpdateKind,
     changed_files: &[&str],
-) -> Option<(MAttributeBuildLearning, Vec<String>)> {
+) -> Option<(MAttributeBuildLearning, Vec<String>, Vec<TaskId>)> {
     let changed_files: Vec<String> = changed_files.iter().map(|f| (*f).to_owned()).collect();
-    apply_with_optional_files(before, outcome, kind, Some(&changed_files), &[])
+    let task = task_with_skip_rules(&[]);
+    apply_with_optional_files(before, outcome, kind, Some(&changed_files), &[&task])
 }
 
 fn apply_with_optional_files(
@@ -97,9 +106,9 @@ fn apply_with_optional_files(
     outcome: AttributeBuildOutcome,
     kind: EvaluationUpdateKind,
     changed_files: Option<&[String]>,
-    task_rules: &[ConfiguredPathRule],
-) -> Option<(MAttributeBuildLearning, Vec<String>)> {
-    let (after, rows) = apply_attribute_outcome(
+    tasks: &[&MTask],
+) -> Option<(MAttributeBuildLearning, Vec<String>, Vec<TaskId>)> {
+    let change = apply_attribute_outcome(
         before,
         outcome,
         FinishedEvaluation {
@@ -108,10 +117,11 @@ fn apply_with_optional_files(
             commit: &COMMIT,
         },
         changed_files,
-        task_rules,
+        tasks,
         test_date(),
     )?;
-    let rows = rows
+    let rows = change
+        .changed_paths
         .into_iter()
         .map(|row| {
             format!(
@@ -120,7 +130,7 @@ fn apply_with_optional_files(
             )
         })
         .collect();
-    Some((after, rows))
+    Some((change.learning, rows, change.tasks_missed_by_skip_rules))
 }
 
 #[test]
@@ -165,7 +175,7 @@ fn only_test_failures_and_successes_are_build_outcomes() {
 fn a_target_branch_build_counts_the_changed_paths_and_stores_the_commit() {
     let before = learned(MAttributeBuildLearning::default(), &[("docs", 4, 1)]);
 
-    let (after, rows) = apply(
+    let (after, rows, _) = apply(
         &before,
         AttributeBuildOutcome::Built,
         EvaluationUpdateKind::Branch,
@@ -183,27 +193,27 @@ fn a_target_branch_build_counts_the_changed_paths_and_stores_the_commit() {
 fn a_failure_of_a_skippable_change_is_counted_once_until_the_next_successful_build() {
     let before = learned(MAttributeBuildLearning::default(), &[("docs", 30, 0)]);
 
-    let (after, rows) = apply(
+    let (after, rows, missed) = apply(
         &before,
         AttributeBuildOutcome::Failed,
         EvaluationUpdateKind::Branch,
         &["docs/a.md"],
     )
     .unwrap();
-    assert_eq!(after.skippable_target_failures, 1);
+    assert_eq!(missed.len(), 1);
     assert!(after.latest_is_failure);
     assert_eq!(after.latest_build_commit_hash, None);
     assert_eq!(rows, ["docs/a.md +0 -1", "docs +0 -1"]);
 
     let still_failing = learned(after, &[("docs", 30, 0)]);
-    let (after, rows) = apply(
+    let (_, rows, missed) = apply(
         &still_failing,
         AttributeBuildOutcome::Failed,
         EvaluationUpdateKind::Branch,
-        &[],
+        &["docs/a.md"],
     )
     .unwrap();
-    assert_eq!(after.skippable_target_failures, 1);
+    assert!(missed.is_empty());
     assert!(rows.is_empty());
 }
 
@@ -214,22 +224,22 @@ fn a_target_branch_failure_with_unknown_changed_files_stops_skips() {
         &[("docs", 30, 0), ("web", 0, 1)],
     );
 
-    let (after, rows) = apply_with_optional_files(
+    let (after, rows, missed) = apply_with_optional_files(
         &before,
         AttributeBuildOutcome::Failed,
         EvaluationUpdateKind::Branch,
         None,
-        &[],
+        &[&task_with_skip_rules(&[])],
     )
     .unwrap();
 
     assert!(after.latest_is_failure);
-    assert_eq!(after.skippable_target_failures, 0);
+    assert!(missed.is_empty());
     assert_eq!(rows, ["docs +0 -0"]);
 }
 
 #[test]
-fn a_failure_under_a_path_the_config_file_ignores_is_counted() {
+fn a_failure_is_missed_only_by_tasks_whose_rules_skip_it() {
     let before = learned(
         MAttributeBuildLearning {
             attribute: "checks.vm".into(),
@@ -242,18 +252,21 @@ fn a_failure_under_a_path_the_config_file_ignores_is_counted() {
         path: path.to_owned(),
         rule: PathChangeRule::IgnorePathChanges,
     };
-    for (path, failures) in [("docs", 1), ("web", 0)] {
-        let (after, rows) = apply_with_optional_files(
-            &before,
-            AttributeBuildOutcome::Failed,
-            EvaluationUpdateKind::Branch,
-            Some(&["docs/a.md".to_owned()]),
-            &[ignored(path)],
-        )
-        .unwrap();
-        assert_eq!(after.skippable_target_failures, failures, "{path}");
-        assert_eq!(rows, ["docs/a.md +0 -1", "docs +0 -1"]);
-    }
+    let without_rules = task_with_skip_rules(&[]);
+    let ignores_docs = task_with_skip_rules(&[ignored("docs")]);
+    let ignores_web = task_with_skip_rules(&[ignored("web")]);
+
+    let (_, rows, missed) = apply_with_optional_files(
+        &before,
+        AttributeBuildOutcome::Failed,
+        EvaluationUpdateKind::Branch,
+        Some(&["docs/a.md".to_owned()]),
+        &[&without_rules, &ignores_docs, &ignores_web],
+    )
+    .unwrap();
+
+    assert_eq!(missed, [ignores_docs.id]);
+    assert_eq!(rows, ["docs/a.md +0 -1", "docs +0 -1"]);
 }
 
 #[test]
@@ -318,7 +331,11 @@ fn a_failure_is_stored_when_the_repository_does_not_answer() {
             ..Default::default()
         };
         save_target_learning(&conn, &learning, false, |_| {
-            Some((learning.clone(), vec![docs]))
+            Some(AttributeLearningChange {
+                learning: learning.clone(),
+                changed_paths: vec![docs],
+                ..Default::default()
+            })
         })
         .await
         .unwrap();
@@ -410,8 +427,9 @@ fn a_pull_request_changes_path_rows_only_on_failure() {
 
     assert_eq!(apply(AttributeBuildOutcome::Built, &["web/a.ts"]), None);
     assert_eq!(apply(AttributeBuildOutcome::Failed, &["other/a"]), None);
-    let (after, rows) = apply(AttributeBuildOutcome::Failed, &["web/a.ts"]).unwrap();
+    let (after, rows, missed) = apply(AttributeBuildOutcome::Failed, &["web/a.ts"]).unwrap();
     assert_eq!(after, before.learning);
+    assert!(missed.is_empty());
     assert_eq!(rows, ["web/a.ts +0 -1", "web +0 -1"]);
 }
 

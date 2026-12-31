@@ -433,7 +433,9 @@ mod tests {
 
     #[tokio::test]
     async fn retention_keeps_recent_learned_results_and_attributes_with_user_rules() {
-        use crate::attribute_build_learning::{save_target_learning, set_path_rule};
+        use crate::attribute_build_learning::{
+            AttributeLearningChange, save_target_learning, set_path_rule,
+        };
         use gradient_types::{
             AttributeBuildLearningId, EAttributeBuildLearning, EvaluationId,
             MAttributeBuildLearning, PathChangeRule,
@@ -465,7 +467,10 @@ mod tests {
             };
             let id = learning.id;
             save_target_learning(&conn, &learning, false, |_| {
-                Some((learning.clone(), Vec::new()))
+                Some(AttributeLearningChange {
+                    learning: learning.clone(),
+                    ..Default::default()
+                })
             })
             .await
             .unwrap();

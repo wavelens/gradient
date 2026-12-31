@@ -15,7 +15,8 @@ use crate::scope::{Member, Requires, TaskScope, can};
 use axum::Json;
 use gradient_api_types::{AttributeRulesResponse, PathRule, SetAttributeRuleRequest};
 use gradient_db::attribute_build_learning::{
-    AttributeLearningWithPaths, last_target_build_passed_recently, load_learning_rows_with_paths,
+    AttributeLearningWithPaths, attribute_matches_auto_learn_wildcards,
+    last_target_build_passed_recently, load_learning_rows_with_paths, load_missed_failure_counts,
     load_target_learning, pull_requests_may_skip_attributes, repository_key_with_flake_dir,
     set_path_rule,
 };
@@ -52,8 +53,15 @@ pub async fn get_task_attribute_rules(
     let mut learnings =
         load_target_learning(&db.web_db, task.project, &repository_key, None).await?;
     learnings.retain(|learning| auto_learned.matches(&learning.attribute));
+    let missed_failures = load_missed_failure_counts(&db.web_db, task.id).await?;
     Ok(ok_json(
-        learnings.into_iter().map(learning_to_response).collect(),
+        learnings
+            .into_iter()
+            .map(|learning| {
+                let missed = missed_failures.get(&learning.id).copied();
+                learning_to_response(learning, missed.unwrap_or_default())
+            })
+            .collect(),
     ))
 }
 
@@ -142,16 +150,15 @@ async fn load_learning_for_task<C: ConnectionTrait>(
             learning.project == task.project
                 && repository_key_with_flake_dir(&task.repository).as_ref()
                     == Some(&learning.repository)
-                && task
-                    .auto_learn_wildcards
-                    .join(",")
-                    .parse::<Wildcard>()
-                    .is_ok_and(|wildcard| wildcard.matches(&learning.attribute))
+                && attribute_matches_auto_learn_wildcards(task, &learning.attribute)
         })
         .or_not_found(Resource::Attribute)
 }
 
-fn learning_to_response(learning: MAttributeBuildLearning) -> AttributeRulesResponse {
+fn learning_to_response(
+    learning: MAttributeBuildLearning,
+    skippable_target_failures: i32,
+) -> AttributeRulesResponse {
     AttributeRulesResponse {
         id: learning.id,
         branch: branch_key::branch_name(&learning.branch)
@@ -159,7 +166,7 @@ fn learning_to_response(learning: MAttributeBuildLearning) -> AttributeRulesResp
             .to_owned(),
         latest_is_failure: learning.latest_is_failure,
         gradient_last_counted_at: learning.gradient_last_counted_at,
-        skippable_target_failures: learning.skippable_target_failures,
+        skippable_target_failures,
         attribute: learning.attribute,
     }
 }
