@@ -840,7 +840,7 @@ pub(super) async fn abandon_transfer(db: &DbContext, key: &ObjectKey, transfer: 
         });
     }
     if let Transfer::Passthrough(writer) = transfer
-        && !matches!(key, ObjectKey::Nar(_))
+        && !(matches!(key, ObjectKey::Nar(_)) && db.storage.nar_storage.local_base().is_some())
     {
         discard_received_bytes(*writer).await;
     }
@@ -1028,8 +1028,9 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn received_bytes_stay_in_memory_only_for_the_local_disk() {
+    fn server_state_with_s3_storage(
+        db: sea_orm::DatabaseConnection,
+    ) -> Arc<gradient_core::ServerState> {
         let s3 = gradient_storage::NarStore::s3(
             "bucket",
             "us-east-1",
@@ -1041,11 +1042,45 @@ mod tests {
             gradient_storage::S3Timeouts::default(),
         )
         .unwrap();
-        let on_s3 = gradient_test_support::state::TestState::new()
-            .worker_db(empty_db())
+        gradient_test_support::state::TestState::new()
+            .worker_db(db)
             .nar_storage(s3)
-            .build();
-        for (state, kept) in [(test_state(empty_db()), true), (on_s3, false)] {
+            .build()
+    }
+
+    #[tokio::test]
+    async fn only_the_local_disk_keeps_the_bytes_of_an_interrupted_nar() {
+        let bytes_and_token = 2;
+        for (state, files) in [
+            (test_state(unknown_path()), bytes_and_token),
+            (server_state_with_s3_storage(unknown_path()), 0),
+        ] {
+            let (mut session, mut sent, mut admitted) = TestSession::new(&state).await;
+            let (mut ctx, uploads) = session.split();
+            ctx.on_upload_request(JOB.into(), 1, nar('i'), 8, uploads)
+                .await;
+            ctx.admit_upload_and_wait(admitted.recv().await.unwrap(), uploads)
+                .await;
+            assert!(matches!(
+                decode(sent.try_recv().unwrap()),
+                ServerMessage::UploadGrant { .. }
+            ));
+            ctx.on_upload_chunk(1, 0, b"nar", false, uploads).await;
+
+            ctx.on_upload_cancel(1, uploads).await;
+
+            let left = std::fs::read_dir(uploads.partials.root()).unwrap().count();
+            assert_eq!(left, files);
+            assert_eq!(state.memory.upload_admission.in_flight(), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn received_bytes_stay_in_memory_only_for_the_local_disk() {
+        for (state, kept) in [
+            (test_state(empty_db()), true),
+            (server_state_with_s3_storage(empty_db()), false),
+        ] {
             let mut writer = open_passthrough_for_nar_of_size(&state, 2 << 20).await;
             assert_eq!(writer.take_check().is_some(), kept);
             let staged = writer.finish_without_fsync().await.unwrap();
