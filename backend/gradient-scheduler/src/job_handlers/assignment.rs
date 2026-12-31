@@ -823,6 +823,12 @@ impl Scheduler {
             .await;
     }
 
+    pub async fn withdraw_assignment(&self, worker_id: &str, job_id: &str) {
+        self.requeue_unaccepted_assignments(worker_id, vec![job_id.to_owned()])
+            .await;
+        self.job_rejected(worker_id, job_id, true).await;
+    }
+
     pub async fn job_rejected(&self, worker_id: &str, job_id: &str, job_limit_exceeded: bool) {
         if gradient_db::scheduling::assignment_record::exec_job_of_key(job_id).is_some() {
             return self.exec_rejected(worker_id, job_id).await;

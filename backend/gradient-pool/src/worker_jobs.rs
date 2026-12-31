@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use gradient_wire::types::{BuildStage, JobKind};
 
 use crate::ExpectedJobRelease;
-use crate::worker_state::{AssignedJob, stage_reserves_cpu_cores};
+use crate::worker_state::{AssignedJob, BuildSlotUse, stage_reserves_cpu_cores};
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 struct AssignedJobTotals {
@@ -34,7 +34,11 @@ impl AssignedJobTotals {
             JobKind::Flake => &mut self.flakes,
             JobKind::Exec => &mut self.execs,
         };
-        step(kind_count, 1, add);
+        step(
+            kind_count,
+            u64::from(job.slot == BuildSlotUse::WorkerBuildLimit),
+            add,
+        );
         let reserves_cpu = stage_reserves_cpu_cores(job);
         step(
             &mut self.cpu_build_jobs,
@@ -124,7 +128,24 @@ impl JobsWithTotals {
             &job,
             false,
         );
+        let sharing = self.job_sharing_slot_of(job_id).cloned();
+        if let Some(sharing) = sharing {
+            self.update_job(&sharing, |job| job.slot = BuildSlotUse::WorkerBuildLimit);
+        }
         Some(job)
+    }
+
+    fn job_sharing_slot_of(&self, job_id: &str) -> Option<&String> {
+        self.jobs
+            .iter()
+            .find(
+                |(_, job)| matches!(&job.slot, BuildSlotUse::UploadResultSlot(id) if id == job_id),
+            )
+            .map(|(sharing, _)| sharing)
+    }
+
+    pub fn slot_taken_by_other(&self, job_id: &str) -> bool {
+        self.job_sharing_slot_of(job_id).is_some()
     }
 
     pub fn update_job<R>(
@@ -207,6 +228,7 @@ impl JobsWithTotals {
         self.jobs
             .iter()
             .filter(|(_, job)| job.kind == JobKind::Build && job.expected_end.is_some())
+            .filter(|(job_id, _)| !self.slot_taken_by_other(job_id))
             .map(expected_release)
             .collect()
     }
@@ -227,7 +249,7 @@ impl JobsWithTotals {
         let (end, job_id) = self
             .jobs_by_expected_end
             .range((now, String::new())..)
-            .next()?;
+            .find(|(_, job_id)| !self.slot_taken_by_other(job_id))?;
         Some((end.duration_since(now), job_id, self.jobs.get(job_id)?))
     }
 }
@@ -287,6 +309,7 @@ mod tests {
             devices: Vec::new(),
             guest: GuestSize::default(),
             waiting_for_input: index.is_multiple_of(6),
+            slot: BuildSlotUse::default(),
             split_member: false,
             assigned_at: gradient_types::now(),
             expected_work: Default::default(),

@@ -2901,7 +2901,20 @@ struct UploadingChain {
 async fn chain_with_b_building_on(builder: &str, slots: u32) -> UploadingChain {
     let evaluation = EvaluationId::now_v7();
     let case = SchedulerCase::start(shape().chain(evaluation)).await;
-    start_b_building_on_worker(case, evaluation, builder, w_all().slots(slots), slots).await
+    case.connect(builder, w_all().slots(slots)).await;
+    start_b_building_on_worker(case, evaluation, builder, slots).await
+}
+
+async fn two_build_chain_on_protocol_version(
+    builder: &str,
+    slots: u32,
+    protocol_version: u16,
+) -> UploadingChain {
+    let evaluation = EvaluationId::now_v7();
+    let case = SchedulerCase::start(shape().chain(evaluation)).await;
+    case.connect_old_protocol(builder, w_all().slots(slots), protocol_version)
+        .await;
+    start_b_building_on_worker(case, evaluation, builder, slots).await
 }
 
 async fn chain_with_b_building_on_worker_with_three_core_snapshot(builder: &str) -> UploadingChain {
@@ -2912,6 +2925,14 @@ async fn chain_with_b_building_with_three_core_snapshot(
     builder: &str,
     slots: u32,
 ) -> UploadingChain {
+    three_core_chain_on_protocol_version(builder, slots, *gradient_wire::PROTO_VERSIONS.end()).await
+}
+
+async fn three_core_chain_on_protocol_version(
+    builder: &str,
+    slots: u32,
+    protocol_version: u16,
+) -> UploadingChain {
     let evaluation = EvaluationId::now_v7();
     let case = SchedulerCase::start(shape().chain(evaluation)).await;
     let instance = Arc::new(three_core_fleet_average_context());
@@ -2920,14 +2941,9 @@ async fn chain_with_b_building_with_three_core_snapshot(
         .cast(crate::actor::SchedulerMsg::UpdateInstanceContext(instance))
         .await
         .expect("the instance context reaches the scheduler");
-    start_b_building_on_worker(
-        case,
-        evaluation,
-        builder,
-        w_all().slots(slots).cpus(8),
-        slots,
-    )
-    .await
+    case.connect_old_protocol(builder, w_all().slots(slots).cpus(8), protocol_version)
+        .await;
+    start_b_building_on_worker(case, evaluation, builder, slots).await
 }
 
 fn three_core_fleet_average_context() -> gradient_pool::score::InstanceContext {
@@ -2946,10 +2962,8 @@ async fn start_b_building_on_worker(
     case: SchedulerCase,
     evaluation: EvaluationId,
     builder: &str,
-    profile: super::Profile,
     slots: u32,
 ) -> UploadingChain {
-    case.connect(builder, profile).await;
     let (a, b) = (case.key(A).await, case.key(B).await);
     case.admit_startable_moves().await;
     let claimed = case.job_limit(builder, JobKind::Build, slots).await;
@@ -2985,7 +2999,13 @@ async fn report_b_output(chain: &UploadingChain, builder: &str) {
 
 #[tokio::test]
 async fn c46_a_chain_link_is_assigned_in_memory_at_its_inputs_build_output() {
-    let chain = chain_with_b_building_on(W1, 2).await;
+    for (protocol_version, waits) in [(79, true), (80, false)] {
+        chain_link_is_assigned_in_memory(protocol_version, waits).await;
+    }
+}
+
+async fn chain_link_is_assigned_in_memory(protocol_version: u16, waits: bool) {
+    let chain = two_build_chain_on_protocol_version(W1, 2, protocol_version).await;
     let case = &chain.case;
 
     report_b_output(&chain, W1).await;
@@ -3001,7 +3021,7 @@ async fn c46_a_chain_link_is_assigned_in_memory_at_its_inputs_build_output() {
     assert_eq!(case.dispatched_jobs_of(A).await, vec![]);
     assert_eq!(
         case.job_waits_for_input_commit(W1, &chain.a).await,
-        Some(true)
+        Some(waits)
     );
     assert_eq!(case.job_demand(W1, JobKind::Build), 0);
     case.check("after the build output").await;
@@ -3118,28 +3138,46 @@ async fn c51_an_input_returned_to_the_queue_cancels_it_and_frees_the_slot() {
 
 #[tokio::test]
 async fn c52_losing_the_inputs_worker_cancels_it_on_the_other_worker() {
-    let chain = chain_with_b_building_on(W1, 1).await;
+    for protocol_version in [79, 80] {
+        let chain = chain_with_a_waiting_on_the_other_worker(protocol_version).await;
+        let case = &chain.case;
+
+        case.disconnect(W1).await;
+
+        assert_eq!(case.last_abort_job(W2).await, Some(chain.a.clone()));
+        assert_eq!(case.job_waits_for_input_commit(W2, &chain.a).await, None);
+        assert_eq!(case.sb(A).await.status, BuildStatus::Created);
+        chain.case.finish().await;
+    }
+}
+
+async fn chain_with_a_waiting_on_the_other_worker(protocol_version: u16) -> UploadingChain {
+    let chain = two_build_chain_on_protocol_version(W1, 1, protocol_version).await;
     let case = &chain.case;
     case.connect(W2, w_all().slots(2)).await;
     assert!(case.job_limit(W2, JobKind::Build, 2).await.is_empty());
+    if protocol_version == 80 {
+        case.draining(W1).await;
+    }
     report_b_output(&chain, W1).await;
     assert_eq!(case.last_assign_job(W2).await.job_id, chain.a);
-
-    case.disconnect(W1).await;
-
-    assert_eq!(case.last_abort_job(W2).await, Some(chain.a.clone()));
-    assert_eq!(case.job_waits_for_input_commit(W2, &chain.a).await, None);
-    assert_eq!(case.sb(A).await.status, BuildStatus::Created);
-    chain.case.finish().await;
+    assert_eq!(case.job_waits_for_input_commit(W1, &chain.a).await, None);
+    assert_eq!(
+        case.job_waits_for_input_commit(W2, &chain.a).await,
+        Some(true)
+    );
+    chain
 }
 
 #[tokio::test]
 async fn the_resync_withdraws_a_waiting_build_that_can_no_longer_start() {
-    for (derivation, status) in [
-        (A, BuildStatus::Skipped),
-        (B, BuildStatus::DependencyFailed),
+    for (derivation, status, protocol_version) in [
+        (A, BuildStatus::Skipped, 79),
+        (B, BuildStatus::DependencyFailed, 79),
+        (A, BuildStatus::Skipped, 80),
+        (B, BuildStatus::DependencyFailed, 80),
     ] {
-        let chain = chain_with_b_building_on(W1, 2).await;
+        let chain = two_build_chain_on_protocol_version(W1, 2, protocol_version).await;
         let case = &chain.case;
         report_b_output(&chain, W1).await;
         assert_eq!(case.last_assign_job(W1).await.job_id, chain.a);
@@ -3149,8 +3187,8 @@ async fn the_resync_withdraws_a_waiting_build_that_can_no_longer_start() {
             .expect("the check of the waiting builds succeeds");
         assert_eq!(
             case.job_waits_for_input_commit(W1, &chain.a).await,
-            Some(true),
-            "A keeps waiting while B is building"
+            Some(protocol_version == 79),
+            "A stays on W1 while B is building"
         );
 
         let build = case.sb(derivation).await;
@@ -3302,8 +3340,8 @@ async fn c55_a_promote_from_another_path_still_starts_it() {
     assert!(case.sb(A).await.ready_at.is_some());
     assert_eq!(
         case.pool_reserved_cores(W1).await,
-        6,
-        "B and A reserve 3 cores each"
+        3,
+        "B uploads and only A reserves cores"
     );
     case.check("after the commit").await;
     chain.case.finish().await;
@@ -3311,7 +3349,7 @@ async fn c55_a_promote_from_another_path_still_starts_it() {
 
 #[tokio::test]
 async fn c56_a_commit_without_core_headroom_cancels_it_and_queues_the_build() {
-    let chain = chain_with_b_building_on_worker_with_three_core_snapshot(W1).await;
+    let chain = three_core_chain_on_protocol_version(W1, 2, 79).await;
     let case = &chain.case;
     report_b_output(&chain, W1).await;
     assert_eq!(case.last_assign_job(W1).await.job_id, chain.a);
@@ -3357,8 +3395,8 @@ async fn c66_commit_succeeds_when_other_work_cannot_take_reserved_cores() {
     assert_eq!(case.last_assign_job(W1).await.job_id, chain.a);
     assert_eq!(
         case.pool_reserved_cores(W1).await,
-        6,
-        "B builds on 3 cores and A holds 3 more while its input uploads"
+        3,
+        "B uploads and only A reserves cores"
     );
 
     complete_input_build(&chain, W1).await;
@@ -3400,12 +3438,14 @@ async fn c57_a_lost_inputs_committed_is_requeued_after_reconnect() {
 
 #[tokio::test]
 async fn c58_a_worker_that_lost_access_gets_its_waiting_job_withdrawn_at_once() {
-    let chain = chain_with_b_building_on(W1, 1).await;
+    for protocol_version in [79, 80] {
+        lost_access_withdraws_the_waiting_job(protocol_version).await;
+    }
+}
+
+async fn lost_access_withdraws_the_waiting_job(protocol_version: u16) {
+    let chain = chain_with_a_waiting_on_the_other_worker(protocol_version).await;
     let case = &chain.case;
-    case.connect(W2, w_all().slots(2)).await;
-    assert!(case.job_limit(W2, JobKind::Build, 2).await.is_empty());
-    report_b_output(&chain, W1).await;
-    assert_eq!(case.last_assign_job(W2).await.job_id, chain.a);
 
     case.replace_authorization(W2, ProjectAccess::no_project_access(), w_all().caps)
         .await;

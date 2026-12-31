@@ -544,8 +544,38 @@ impl Scheduler {
         unowned
     }
 
-    pub(crate) async fn builds_with_pending_input(&self) -> Vec<(DerivationBuildId, DerivationId)> {
-        self.call(|reply| SchedulerMsg::BuildsWithPendingInput { reply })
+    pub(crate) async fn builds_with_pending_inputs(
+        &self,
+    ) -> Vec<(DerivationBuildId, Vec<DerivationId>)> {
+        self.call(|reply| SchedulerMsg::BuildsWithPendingInputs { reply })
+            .await
+            .unwrap_or_default()
+    }
+
+    pub async fn build_ended_before_commit(
+        &self,
+        worker_id: &str,
+        job_id: &str,
+        assignment_id: DispatchedJobId,
+        succeeded: bool,
+    ) -> bool {
+        let (worker, job_id) = (worker_id.to_owned(), job_id.to_owned());
+        self.call(|reply| SchedulerMsg::BuildEndedBeforeCommit {
+            worker,
+            job_id,
+            assignment_id,
+            succeeded,
+            reply,
+        })
+        .await
+        .unwrap_or_default()
+    }
+
+    pub(crate) async fn start_loaded_waiting_jobs(
+        &self,
+        job_ids: Vec<String>,
+    ) -> Vec<jobs::PendingComputeJob> {
+        self.call(|reply| SchedulerMsg::StartLoadedWaitingJobs { job_ids, reply })
             .await
             .unwrap_or_default()
     }

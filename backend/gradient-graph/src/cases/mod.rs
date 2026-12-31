@@ -902,6 +902,7 @@ impl Case {
                 metrics: None,
                 substituted,
                 used_compile_cache: false,
+                other_derivations_on_worker: Vec::new(),
             })
             .await
             .expect("the build output report is written")

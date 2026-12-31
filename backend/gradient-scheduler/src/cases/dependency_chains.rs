@@ -1,0 +1,527 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Wavelens GmbH <info@wavelens.io>
+ *
+ * SPDX-License-Identifier: AGPL-3.0-only
+ */
+
+use std::time::Duration;
+
+use gradient_db::status::build_change;
+use gradient_entity::build::BuildStatus;
+use gradient_entity::evaluation::EvaluationStatus;
+use gradient_entity::ids::{DispatchedJobId, EvaluationId};
+use gradient_entity::transition::Transition;
+use gradient_fixtures::shape::{Shape, shape};
+use gradient_graph::{NarCommit, NarCommitContent};
+use gradient_types::CDerivationBuild;
+use gradient_wire::types::{BuildFailureKind, JobKind};
+use sea_orm::{ColumnTrait as _, QueryFilter as _};
+
+use super::{
+    A, A_OUT, B, B_OUT, C, C_OUT, CaseShapes, D, D_OUT, N, N_OUT, P, P_OUT, S, S_OUT,
+    SchedulerCase, attr_of, build_output, failure, output_nar, store_path, w_all,
+};
+use crate::actor::{HIGHER_SCORE_REASON, INSUFFICIENT_CAPACITY_REASON};
+
+const W1: &str = "w1";
+const W2: &str = "w2";
+const CHAIN: [(&str, &str); 6] = [
+    (A, A_OUT),
+    (B, B_OUT),
+    (C, C_OUT),
+    (D, D_OUT),
+    (N, N_OUT),
+    (P, P_OUT),
+];
+
+fn chain_shape(evaluation: EvaluationId) -> Shape {
+    let mut shape = shape()
+        .evaluation(evaluation)
+        .evaluation_status(EvaluationStatus::Building);
+    for (position, (path, out)) in CHAIN.into_iter().enumerate() {
+        shape = shape
+            .derivation(path)
+            .inputs_recorded()
+            .probed()
+            .drv_cached()
+            .job()
+            .output(out);
+        shape = match position.checked_sub(1) {
+            Some(input) => shape.depends_on(CHAIN[input].0),
+            None => shape.build_status(BuildStatus::Queued),
+        };
+    }
+    shape.entry_point(&attr_of(P))
+}
+
+async fn start_first_build(case: &SchedulerCase, worker: &str, slots: u32) -> DispatchedJobId {
+    case.admit_startable_moves().await;
+    let claimed = case.job_limit(worker, JobKind::Build, slots).await;
+    assert_eq!(claimed[0].job_id(), case.key(A).await);
+    case.report_building(worker, claimed[0].job_id()).await;
+    claimed[0].assignment_id()
+}
+
+async fn report_output(case: &SchedulerCase, worker: &str, path: &str, out: &str) {
+    let key = case.key(path).await;
+    case.report_build_output(worker, &key, vec![build_output(path, out)], false, None)
+        .await;
+}
+
+async fn commit_and_complete(
+    case: &SchedulerCase,
+    worker: &str,
+    (path, out): (&str, &str),
+    assignment: DispatchedJobId,
+) {
+    case.commit_nar(output_nar(path, out)).await;
+    let key = case.key(path).await;
+    case.complete(worker, &key, assignment, Vec::new(), 5).await;
+    case.admit_startable_moves().await;
+    case.process_queued_dispatch(worker).await;
+}
+
+async fn waits(case: &SchedulerCase, worker: &str, path: &str) -> Option<bool> {
+    let key = case.key(path).await;
+    case.job_waits_for_input_commit(worker, &key).await
+}
+
+async fn wait_until_assigned(case: &SchedulerCase, worker: &str, path: &str) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while waits(case, worker, path).await.is_none() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{path} is not assigned to {worker} in advance"));
+}
+
+async fn chain_with_four_builds_assigned_in_advance(
+    slots: u32,
+) -> (SchedulerCase, DispatchedJobId) {
+    let case = SchedulerCase::start(chain_shape(EvaluationId::now_v7())).await;
+    case.connect(W1, w_all().slots(slots)).await;
+    let first = start_first_build(&case, W1, slots).await;
+    report_output(&case, W1, A, A_OUT).await;
+    wait_until_assigned(&case, W1, N).await;
+    (case, first)
+}
+
+async fn assert_not_started(case: &SchedulerCase, paths: &[&str]) {
+    for path in paths {
+        let build = case.sb(path).await;
+        assert_eq!((build.status, build.attempt), (BuildStatus::Created, 0));
+        assert_eq!(case.dispatched_jobs_of(path).await, vec![], "{path}");
+        assert_eq!(waits(case, W1, path).await, None, "{path}");
+    }
+}
+
+#[tokio::test]
+async fn four_builds_are_assigned_in_advance_and_only_the_next_one_uses_the_slot() {
+    let (case, first) = chain_with_four_builds_assigned_in_advance(1).await;
+
+    assert_eq!(waits(&case, W1, B).await, Some(false), "B builds");
+    for path in [C, D, N] {
+        assert_eq!(waits(&case, W1, path).await, Some(true), "{path}");
+    }
+    assert_eq!(waits(&case, W1, P).await, None, "the limit is four builds");
+    for path in [B, C, D, N] {
+        assert_eq!(case.sb(path).await.status, BuildStatus::Created);
+        assert_eq!(case.dispatched_jobs_of(path).await, vec![]);
+    }
+    let sent = case.process_queued_dispatch(W1).await;
+    let b = &sent[0];
+    assert_eq!(b.job_id(), case.key(B).await);
+    assert_eq!(b.uncommitted_input_paths(), [store_path(A_OUT, "a")]);
+    case.check("after the first output").await;
+
+    assert!(
+        case.scheduler
+            .build_ended_before_commit(W1, b.job_id(), b.assignment_id(), true)
+            .await
+    );
+    assert_eq!(waits(&case, W1, C).await, Some(false), "C builds next");
+    assert_eq!(waits(&case, W1, D).await, Some(true));
+
+    commit_and_complete(&case, W1, CHAIN[0], first).await;
+    let committed = case.last_inputs_committed(W1).await.expect("B continues");
+    assert_eq!(committed.job_id, b.job_id());
+    assert_eq!(committed.paths, vec![store_path(A_OUT, "a")]);
+    assert_eq!(case.dispatched_jobs_of(B).await.len(), 1);
+    assert_eq!(case.sb(C).await.status, BuildStatus::Created);
+    assert!(
+        !case
+            .scheduler
+            .build_ended_before_commit(W1, b.job_id(), b.assignment_id(), true)
+            .await,
+        "the normal stage report applies after the commit"
+    );
+
+    case.report_building(W1, b.job_id()).await;
+    report_output(&case, W1, B, B_OUT).await;
+    commit_and_complete(&case, W1, CHAIN[1], b.assignment_id()).await;
+    assert_eq!(case.dispatched_jobs_of(C).await.len(), 1);
+    case.check("after the second commit").await;
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn a_build_with_a_higher_score_takes_the_slot_of_the_next_step() {
+    let evaluation = EvaluationId::now_v7();
+    let shape = chain_shape(evaluation).one(EvaluationId::now_v7(), S, S_OUT);
+    let case = SchedulerCase::start(shape).await;
+    case.connect(W1, w_all()).await;
+    case.prioritize_build(A).await;
+    case.admit_startable_moves().await;
+    let claimed = case.job_limit(W1, JobKind::Build, 1).await;
+    assert_eq!(claimed[0].job_id(), case.key(A).await);
+    let first = claimed[0].assignment_id();
+    case.report_building(W1, claimed[0].job_id()).await;
+    case.prioritize_build(S).await;
+
+    report_output(&case, W1, A, A_OUT).await;
+
+    assert_not_started(&case, &[B, C, D, N]).await;
+    commit_and_complete(&case, W1, CHAIN[0], first).await;
+    assert_eq!(case.dispatched_jobs_of(S).await.len(), 1, "S builds next");
+    assert!(case.pending(&case.key(B).await).await, "B queues normally");
+    case.check("after the commit").await;
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn a_waiting_build_with_a_lower_score_leaves_the_slot_to_the_next_step() {
+    let (case, _) = chain_with_four_builds_assigned_in_advance(1).await;
+    case.seed(shape().one(EvaluationId::now_v7(), S, S_OUT))
+        .await;
+    case.admit_startable_moves().await;
+    assert!(case.pending(&case.key(S).await).await, "S waits");
+    let b = case.process_queued_dispatch(W1).await.remove(0);
+
+    case.scheduler
+        .build_ended_before_commit(W1, b.job_id(), b.assignment_id(), true)
+        .await;
+
+    assert_eq!(waits(&case, W1, C).await, Some(false), "C builds next");
+    assert!(case.pending(&case.key(S).await).await, "S still waits");
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn a_later_build_with_a_higher_score_withdraws_the_steps_that_did_not_start() {
+    let (case, _) = chain_with_four_builds_assigned_in_advance(1).await;
+    case.seed(shape().one(EvaluationId::now_v7(), S, S_OUT))
+        .await;
+    case.prioritize_build(S).await;
+    case.admit_startable_moves().await;
+    let b = case.process_queued_dispatch(W1).await.remove(0);
+
+    case.scheduler
+        .build_ended_before_commit(W1, b.job_id(), b.assignment_id(), true)
+        .await;
+
+    let c = case.key(C).await;
+    assert_eq!(waits(&case, W1, B).await, Some(false), "B keeps its slot");
+    assert_not_started(&case, &[C, D, N]).await;
+    assert!(
+        case.withdrawn_waiting_jobs(W1)
+            .await
+            .contains(&(c, HIGHER_SCORE_REASON.to_owned()))
+    );
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn a_worker_that_lowers_its_build_limit_gets_no_next_step() {
+    let (case, _) = chain_with_four_builds_assigned_in_advance(1).await;
+    let b = case.process_queued_dispatch(W1).await.remove(0);
+    case.job_limit(W1, JobKind::Build, 0).await;
+
+    case.scheduler
+        .build_ended_before_commit(W1, b.job_id(), b.assignment_id(), true)
+        .await;
+
+    let c = case.key(C).await;
+    assert_not_started(&case, &[C, D, N]).await;
+    assert!(
+        case.withdrawn_waiting_jobs(W1)
+            .await
+            .contains(&(c, INSUFFICIENT_CAPACITY_REASON.to_owned()))
+    );
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn a_failed_early_build_starts_no_later_step_and_fails_after_the_commit() {
+    let (case, first) = chain_with_four_builds_assigned_in_advance(1).await;
+    let b = case.process_queued_dispatch(W1).await.remove(0);
+
+    assert!(
+        case.scheduler
+            .build_ended_before_commit(W1, b.job_id(), b.assignment_id(), false)
+            .await
+    );
+
+    assert_eq!(waits(&case, W1, C).await, Some(true), "C never builds");
+    assert_eq!(case.pool_reserved_cores(W1).await, 0);
+    assert_eq!(case.sb(B).await.status, BuildStatus::Created);
+
+    commit_and_complete(&case, W1, CHAIN[0], first).await;
+    let committed = case.last_inputs_committed(W1).await.expect("B continues");
+    assert_eq!(committed.job_id, b.job_id());
+    case.report_building(W1, b.job_id()).await;
+    case.fail(
+        W1,
+        b.job_id(),
+        b.assignment_id(),
+        failure(BuildFailureKind::Permanent),
+    )
+    .await;
+    assert_eq!(case.sb(B).await.status, BuildStatus::FailedPermanent);
+    for path in [C, D, N] {
+        assert_eq!(waits(&case, W1, path).await, None, "{path}");
+    }
+    case.check("after the failure").await;
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn a_draining_worker_gets_no_later_steps() {
+    let case = SchedulerCase::start(chain_shape(EvaluationId::now_v7())).await;
+    case.connect(W1, w_all().slots(2)).await;
+    start_first_build(&case, W1, 2).await;
+    case.draining(W1).await;
+
+    report_output(&case, W1, A, A_OUT).await;
+
+    assert_not_started(&case, &[B, C, D, N, P]).await;
+    assert_eq!(case.withdrawn_waiting_jobs(W1).await, vec![]);
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn the_closure_size_is_stored_with_the_sizes_of_the_committed_inputs() {
+    let (case, first) = chain_with_four_builds_assigned_in_advance(1).await;
+    let b = case.db.id_of(B).await;
+    let stored_size = async || {
+        let query = format!(
+            "SELECT closure_size::text FROM derivation WHERE id = '{b}' AND closure_size IS NOT NULL"
+        );
+        case.db.texts(&query).await
+    };
+    assert_eq!(stored_size().await, Vec::<String>::new());
+
+    commit_and_complete(&case, W1, CHAIN[0], first).await;
+    assert!(case.last_inputs_committed(W1).await.is_some());
+    case.build_kick_pass().await;
+
+    let nar_size = output_nar(A, A_OUT).computed_nar_size().unwrap();
+    assert!(nar_size > 0);
+    assert_eq!(stored_size().await, [nar_size.to_string()]);
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn a_failed_input_withdraws_every_later_step_without_an_attempt() {
+    let (case, first) = chain_with_four_builds_assigned_in_advance(2).await;
+
+    case.fail(
+        W1,
+        &case.key(A).await,
+        first,
+        failure(BuildFailureKind::Transient),
+    )
+    .await;
+
+    assert_not_started(&case, &[B, C, D, N, P]).await;
+    assert_eq!(case.withdrawn_waiting_jobs(W1).await.len(), 4);
+    assert_eq!(case.pool_reserved_cores(W1).await, 0);
+    case.check("after the failure").await;
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn a_lost_worker_leaves_the_later_steps_to_another_worker() {
+    let (case, _) = chain_with_four_builds_assigned_in_advance(2).await;
+
+    case.disconnect(W1).await;
+
+    assert_not_started(&case, &[B, C, D, N, P]).await;
+    case.admit_startable_moves().await;
+    case.connect(W2, w_all()).await;
+    let second = start_first_build(&case, W2, 1).await;
+    report_output(&case, W2, A, A_OUT).await;
+    wait_until_assigned(&case, W2, N).await;
+    commit_and_complete(&case, W2, CHAIN[0], second).await;
+    assert_eq!(case.dispatched_jobs_of(B).await.len(), 1);
+    case.check("after the commit on the other worker").await;
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn a_server_restart_keeps_the_dispatched_build_and_forgets_the_later_steps() {
+    let case = SchedulerCase::start(chain_shape(EvaluationId::now_v7())).await;
+    case.connect_reclaiming(W1, w_all().slots(2)).await;
+    let first = start_first_build(&case, W1, 2).await;
+    report_output(&case, W1, A, A_OUT).await;
+    wait_until_assigned(&case, W1, N).await;
+    let b = case.process_queued_dispatch(W1).await.remove(0);
+
+    case.restart_server().await;
+    case.connect_reclaiming(W1, w_all().slots(2)).await;
+    let reclaimed = case.reclaim(W1, &[first, b.assignment_id()]).await;
+
+    assert_eq!(reclaimed.reattached.len(), 1);
+    assert_eq!(reclaimed.unknown, vec![(b.assignment_id(), None)]);
+    assert_not_started(&case, &[B, C, D, N, P]).await;
+    commit_and_complete(&case, W1, CHAIN[0], first).await;
+    assert!(case.tracked(&case.key(B).await).await, "B queues normally");
+    case.check("after the restart").await;
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn a_claim_by_another_server_withdraws_the_later_steps() {
+    let (case, first) = chain_with_four_builds_assigned_in_advance(1).await;
+    let (a, b) = (case.key(A).await, case.key(B).await);
+    case.commit_nar(output_nar(A, A_OUT)).await;
+    case.complete(W1, &a, first, Vec::new(), 5).await;
+    case.admit_startable_moves().await;
+    let second = case.second_instance().await;
+    second.connect(W2, w_all()).await;
+    second.resync_startable_set().await;
+    let claimed = second.request_job(W2, JobKind::Build).await;
+    assert_eq!(claimed.map(|job| job.job_id().to_owned()), Some(b));
+
+    assert!(case.last_inputs_committed(W1).await.is_none());
+
+    assert_eq!(waits(&case, W1, B).await, None);
+    assert_not_started(&case, &[C, D, N, P]).await;
+    assert_eq!(case.pool_reserved_cores(W1).await, 0);
+    second.check("after the claim").await;
+    second.finish().await;
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn an_input_committed_with_other_content_is_named_and_its_build_queues_again() {
+    let (case, _) = chain_with_four_builds_assigned_in_advance(1).await;
+    let b = case.key(B).await;
+    case.process_queued_dispatch(W1).await;
+    let other_content = NarCommit {
+        content: NarCommitContent::ServerComputedNarAndCompressedFileHashesAndSizes(
+            gradient_storage::compress_nar_bytes_and_verify_stream(b"content of another worker"),
+        ),
+        ..output_nar(A, A_OUT)
+    };
+    case.commit_nar(other_content).await;
+    case.admit_startable_moves().await;
+    let committed = case.last_inputs_committed(W1).await.expect("B is claimed");
+    assert_eq!(committed.job_id, b);
+    assert_eq!(committed.paths, vec![store_path(A_OUT, "a")]);
+
+    case.reject(W1, &b).await;
+
+    let build = case.sb(B).await;
+    assert_eq!((build.status, build.attempt), (BuildStatus::Queued, 0));
+    assert_not_started(&case, &[C, D, N, P]).await;
+    assert!(case.dispatched_jobs_of(B).await[0].finished_at.is_some());
+    case.check("after the rejection").await;
+    case.finish().await;
+}
+
+fn build_with_two_inputs(evaluation: EvaluationId) -> Shape {
+    let mut shape = shape()
+        .evaluation(evaluation)
+        .evaluation_status(EvaluationStatus::Building);
+    for (path, out, inputs) in [
+        (A, A_OUT, &[][..]),
+        (B, B_OUT, &[A][..]),
+        (C, C_OUT, &[A][..]),
+        (D, D_OUT, &[B, C][..]),
+    ] {
+        shape = shape
+            .derivation(path)
+            .inputs_recorded()
+            .probed()
+            .drv_cached()
+            .job()
+            .output(out);
+        for input in inputs {
+            shape = shape.depends_on(input);
+        }
+        if inputs.is_empty() {
+            shape = shape.build_status(BuildStatus::Queued);
+        }
+    }
+    shape.entry_point(&attr_of(D))
+}
+
+#[tokio::test]
+async fn a_build_is_withdrawn_if_one_input_failed_while_the_other_still_builds() {
+    let case = SchedulerCase::start(build_with_two_inputs(EvaluationId::now_v7())).await;
+    case.connect(W1, w_all().slots(2)).await;
+    start_first_build(&case, W1, 2).await;
+    report_output(&case, W1, A, A_OUT).await;
+    wait_until_assigned(&case, W1, D).await;
+    let set_status_of_b = async |from: &'static [BuildStatus], to: BuildStatus| {
+        build_change(Transition { from, to })
+            .filter(CDerivationBuild::Id.eq(case.sb(B).await.id))
+            .exec(&case.scheduler.db.worker_db)
+            .await
+            .expect("the status changes without a message to the scheduler");
+    };
+    let withdraw = async || {
+        crate::loops::withdraw_early_assignments(&case.scheduler)
+            .await
+            .expect("the check of the waiting builds succeeds");
+    };
+    withdraw().await;
+    assert_eq!(waits(&case, W1, D).await, Some(true));
+
+    set_status_of_b(&[BuildStatus::Created], BuildStatus::FailedPermanent).await;
+    withdraw().await;
+
+    assert_eq!(waits(&case, W1, D).await, None);
+    assert_eq!(waits(&case, W1, C).await, Some(false), "C still builds");
+    set_status_of_b(&[BuildStatus::FailedPermanent], BuildStatus::Created).await;
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn a_build_starts_after_both_of_its_uncommitted_inputs() {
+    let case = SchedulerCase::start(build_with_two_inputs(EvaluationId::now_v7())).await;
+    case.connect(W1, w_all().slots(2)).await;
+    let first = start_first_build(&case, W1, 2).await;
+    report_output(&case, W1, A, A_OUT).await;
+    wait_until_assigned(&case, W1, D).await;
+    let sent = case.process_queued_dispatch(W1).await;
+    assert_eq!(sent.len(), 3, "B, C and D");
+    let mut paths = sent[2].uncommitted_input_paths().to_vec();
+    paths.sort_unstable();
+    assert_eq!(
+        paths,
+        [(A_OUT, "a"), (B_OUT, "b"), (C_OUT, "c")].map(|(out, name)| store_path(out, name))
+    );
+    assert_eq!(waits(&case, W1, B).await, Some(false));
+    assert_eq!(waits(&case, W1, C).await, Some(false));
+
+    for (input, waiting) in [(&sent[0], true), (&sent[1], false)] {
+        assert_eq!(waits(&case, W1, D).await, Some(true));
+        case.scheduler
+            .build_ended_before_commit(W1, input.job_id(), input.assignment_id(), true)
+            .await;
+        assert_eq!(waits(&case, W1, D).await, Some(waiting));
+    }
+
+    commit_and_complete(&case, W1, CHAIN[0], first).await;
+    for (input, output) in sent.iter().zip([(B, B_OUT), (C, C_OUT)]) {
+        assert_eq!(case.dispatched_jobs_of(D).await, vec![]);
+        case.report_building(W1, input.job_id()).await;
+        report_output(&case, W1, output.0, output.1).await;
+        commit_and_complete(&case, W1, output, input.assignment_id()).await;
+    }
+    assert_eq!(case.dispatched_jobs_of(D).await.len(), 1);
+    case.check("after both commits").await;
+    case.finish().await;
+}

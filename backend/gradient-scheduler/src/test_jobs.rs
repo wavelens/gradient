@@ -176,6 +176,7 @@ pub(crate) fn build_job(
         critical_path_seconds: 1.0,
         chain: gradient_pool::score::ChainRank::default(),
         closure_size: None,
+        closure_size_already_stored: false,
         prefer_local_build: false,
         is_fixed_output: false,
         estimate: Default::default(),

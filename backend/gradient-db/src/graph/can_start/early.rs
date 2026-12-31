@@ -17,62 +17,82 @@ use super::lock::ids;
 
 pub const MAX_PARENT_BUILDS_PER_BATCH: i64 = 64;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ParentWithPendingInput {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParentWithPendingInputs {
     pub derivation: DerivationId,
     pub derivation_build: DerivationBuildId,
-    pub pending_input: DerivationId,
+    pub pending_inputs: Vec<DerivationId>,
 }
 
 // The CTE fence can keep ORDER BY and LIMIT outside the join order. The query planner can scan the whole table in index order to return the first rows fast when the fence is absent.
 crate::sql_fn! {
     STARTABLE_PARENT_BUILDS_QUERY = || format!(
         "WITH startable_parent_builds AS MATERIALIZED (\
-         SELECT p.derivation, p.id AS derivation_build, e.dependency AS pending_input \
-         FROM derivation_dependency e \
-         JOIN derivation_build dep ON dep.derivation = e.dependency \
-         JOIN derivation_build p ON p.derivation = e.derivation \
-         WHERE e.dependency = ANY($1::uuid[]) \
-           AND NOT dep.fetchable \
-           AND NOT {unneeded_output} \
-           AND p.status = {created} AND p.blocking_deps = 1 \
+         SELECT p.derivation, p.id AS derivation_build, pending.inputs AS pending_inputs \
+         FROM (SELECT DISTINCT e.derivation FROM derivation_dependency e \
+               WHERE e.dependency = ANY($1::uuid[])) parent \
+         JOIN derivation_build p ON p.derivation = parent.derivation \
+         CROSS JOIN LATERAL (\
+           SELECT array_agg(i.dependency ORDER BY i.dependency) AS inputs \
+           FROM derivation_dependency i \
+           JOIN derivation_build dep ON dep.derivation = i.dependency \
+           WHERE i.derivation = p.derivation \
+             AND i.dependency = ANY($2::uuid[]) \
+             AND NOT dep.fetchable \
+             AND NOT {unneeded_output}) pending \
+         WHERE p.status = {created} \
+           AND p.blocking_deps BETWEEN 1 AND cardinality($2::uuid[]) \
+           AND cardinality(pending.inputs) = p.blocking_deps \
+           AND pending.inputs && $1::uuid[] \
            AND p.wanted AND p.probed AND NOT p.cache_available AND NOT {withdrawn} \
            AND {inputs_recorded} \
            AND EXISTS (SELECT 1 FROM build_job bj WHERE bj.derivation = p.derivation AND NOT bj.aborted) \
+           AND NOT EXISTS (SELECT 1 FROM cluster_member m WHERE m.derivation_build = p.id) \
            AND {drv_present} \
            AND {inputs_cached}) \
-         SELECT derivation, derivation_build, pending_input FROM startable_parent_builds \
+         SELECT derivation, derivation_build, pending_inputs FROM startable_parent_builds \
          ORDER BY derivation \
-         LIMIT $2",
-        unneeded_output = builds_with_unneeded_output_predicate("e", "dep"),
+         LIMIT $3",
+        unneeded_output = builds_with_unneeded_output_predicate("i", "dep"),
         created = crate::sql::status::build(BuildStatus::Created),
         inputs_recorded = inputs_recorded_predicate("p"),
         drv_present = drv_present_predicate("p"),
         inputs_cached = inputs_cached_predicate("p"),
         withdrawn = probe_answer_withdrawn("p"),
     ),
-        params = [DerivationIds(64), Int(MAX_PARENT_BUILDS_PER_BATCH)],
+        params = [
+            DerivationIds(64),
+            DerivationIds(64),
+            Int(MAX_PARENT_BUILDS_PER_BATCH)
+        ],
         tier = Bulk;
 }
 
 pub async fn find_startable_parent_builds(
     txn: &impl ConnectionTrait,
     reported: &[DerivationId],
-) -> anyhow::Result<Vec<ParentWithPendingInput>> {
+    other_derivations_on_worker: &[DerivationId],
+) -> anyhow::Result<Vec<ParentWithPendingInputs>> {
     if reported.is_empty() {
         return Ok(Vec::new());
     }
 
-    txn.query_all_raw(
-        STARTABLE_PARENT_BUILDS_QUERY.bind([ids(reported), MAX_PARENT_BUILDS_PER_BATCH.into()]),
-    )
+    let mut pending: Vec<DerivationId> = [reported, other_derivations_on_worker].concat();
+    pending.sort_unstable();
+    pending.dedup();
+    txn.query_all_raw(STARTABLE_PARENT_BUILDS_QUERY.bind([
+        ids(reported),
+        ids(&pending),
+        MAX_PARENT_BUILDS_PER_BATCH.into(),
+    ]))
     .await?
     .iter()
     .map(|row| {
-        Ok(ParentWithPendingInput {
+        let pending_inputs: Vec<Uuid> = row.try_get("", "pending_inputs")?;
+        Ok(ParentWithPendingInputs {
             derivation: DerivationId::new(row.try_get::<Uuid>("", "derivation")?),
             derivation_build: DerivationBuildId::new(row.try_get::<Uuid>("", "derivation_build")?),
-            pending_input: DerivationId::new(row.try_get::<Uuid>("", "pending_input")?),
+            pending_inputs: pending_inputs.into_iter().map(DerivationId::new).collect(),
         })
     })
     .collect()
@@ -120,13 +140,24 @@ mod tests {
             .await
     }
 
-    async fn candidates(db: &TestDatabase, reported: &[&str]) -> Vec<ParentWithPendingInput> {
+    async fn candidates(db: &TestDatabase, reported: &[&str]) -> Vec<ParentWithPendingInputs> {
+        candidates_beside(db, reported, &[]).await
+    }
+
+    async fn candidates_beside(
+        db: &TestDatabase,
+        reported: &[&str],
+        others: &[&str],
+    ) -> Vec<ParentWithPendingInputs> {
         let mut ids = Vec::new();
-        for key in reported {
+        for key in reported.iter().chain(others) {
             ids.push(db.id_of(key).await);
         }
+        let (reported, others) = ids.split_at(reported.len());
         let txn = db.connection().begin().await.unwrap();
-        let found = find_startable_parent_builds(&txn, &ids).await.unwrap();
+        let found = find_startable_parent_builds(&txn, reported, others)
+            .await
+            .unwrap();
         txn.rollback().await.unwrap();
         found
     }
@@ -142,17 +173,17 @@ mod tests {
 
         assert_eq!(
             candidates(&db, &[&path('b', "b")]).await,
-            vec![ParentWithPendingInput {
+            vec![ParentWithPendingInputs {
                 derivation: a,
                 derivation_build: a_build,
-                pending_input: b,
+                pending_inputs: vec![b],
             }]
         );
         db.finish().await;
     }
 
     #[tokio::test]
-    async fn a_parent_with_two_uploading_inputs_is_not_assigned_early() {
+    async fn a_parent_with_two_pending_inputs_needs_both_on_the_worker() {
         let fixture = shape()
             .evaluation(EvaluationId::now_v7())
             .derivation(&path('b', "b"))
@@ -162,11 +193,18 @@ mod tests {
         let db = parent_waiting_on(fixture, 2, &[&path('b', "b"), &path('c', "c")])
             .into_database()
             .await;
+        let (b, c) = (path('b', "b"), path('c', "c"));
+        let mut inputs = vec![db.id_of(&b).await, db.id_of(&c).await];
+        inputs.sort_unstable();
 
-        assert_eq!(
-            candidates(&db, &[&path('b', "b"), &path('c', "c")]).await,
-            vec![]
-        );
+        assert_eq!(candidates(&db, &[&b]).await, vec![]);
+        for found in [
+            candidates(&db, &[&b, &c]).await,
+            candidates_beside(&db, &[&b], &[&c]).await,
+        ] {
+            let found: Vec<_> = found.into_iter().map(|p| p.pending_inputs).collect();
+            assert_eq!(found, vec![inputs.clone()]);
+        }
         db.finish().await;
     }
 
@@ -198,6 +236,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_parent_in_a_cluster_job_is_not_a_candidate() {
+        let db = one_reported_input_and_one_fetchable().await;
+        let build = db.shared_build(&path('a', "a")).await.id;
+
+        db.execute(&format!(
+            "WITH cluster AS (\
+               INSERT INTO cluster_job (id, retry_budget, created_at, updated_at) \
+               VALUES (gen_random_uuid(), 0, now(), now()) RETURNING id) \
+             INSERT INTO cluster_member (id, cluster_job, derivation_build, role) \
+             SELECT gen_random_uuid(), id, '{build}', 'left' FROM cluster"
+        ))
+        .await;
+
+        assert_eq!(candidates(&db, &[&path('b', "b")]).await, vec![]);
+        db.finish().await;
+    }
+
+    #[tokio::test]
     async fn a_parent_whose_probe_answer_was_withdrawn_is_not_a_candidate() {
         let db = one_reported_input_and_one_fetchable().await;
         let a = db.id_of(&path('a', "a")).await;
@@ -225,7 +281,11 @@ mod tests {
                     "EXPLAIN (FORMAT JSON) {}",
                     STARTABLE_PARENT_BUILDS_QUERY.text()
                 ),
-                [vec![reported].into(), MAX_PARENT_BUILDS_PER_BATCH.into()],
+                [
+                    vec![reported].into(),
+                    vec![reported].into(),
+                    MAX_PARENT_BUILDS_PER_BATCH.into(),
+                ],
             ))
             .await
             .unwrap()

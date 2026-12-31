@@ -6,7 +6,7 @@
 
 use chrono::NaiveDateTime;
 use gradient_db::exec_jobs::run_again::RunRefusal;
-use gradient_db::graph::can_start::ParentWithPendingInput;
+use gradient_db::graph::can_start::ParentWithPendingInputs;
 use gradient_db::graph::consistency::{
     BuildGraphConsistencyCheckStep, ConsistencyCheckRepairScopeChunkProgress,
 };
@@ -213,12 +213,13 @@ pub struct QueuedBuildOutput {
     pub metrics: Option<BuildMetrics>,
     pub substituted: bool,
     pub used_compile_cache: bool,
+    pub other_derivations_on_worker: Vec<DerivationId>,
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct BuildOutputReportReply {
     pub substitute_logs: Vec<SubstituteLog>,
-    pub parent_builds_ready_to_assign: Vec<ParentWithPendingInput>,
+    pub parent_builds_ready_to_assign: Vec<ParentWithPendingInputs>,
 }
 
 #[derive(Debug, Clone)]

@@ -15,9 +15,16 @@ pub struct UncommittedJobAssignment {
     pub job_id: String,
     pub worker: String,
     pub assignment_id: DispatchedJobId,
-    pub pending_input: DerivationId,
+    pub pending_inputs: Vec<DerivationId>,
     pub uncommitted_input_paths: Vec<String>,
     pub job: PendingJob,
+}
+
+impl UncommittedJobAssignment {
+    pub fn derivation(&self) -> Option<DerivationId> {
+        let (_, build) = self.job.derivation_build_job()?;
+        Some(build.derivation)
+    }
 }
 
 #[derive(Debug, Default)]
@@ -48,12 +55,29 @@ impl UncommittedJobAssignments {
             .filter(move |assignment| assignment.worker == worker)
     }
 
+    pub fn waiting_behind(&self, worker: &str, derivation: DerivationId) -> Vec<DerivationId> {
+        let mut inputs = vec![derivation];
+        let mut next = 0;
+        while let Some(input) = inputs.get(next).copied() {
+            next += 1;
+            for waiting in self.early_assignments_for_worker(worker) {
+                if let Some(derivation) = waiting.derivation()
+                    && waiting.pending_inputs.contains(&input)
+                    && !inputs.contains(&derivation)
+                {
+                    inputs.push(derivation);
+                }
+            }
+        }
+        inputs.split_off(1)
+    }
+
     pub fn take_assignments_for_input(
         &mut self,
         input: DerivationId,
     ) -> Vec<UncommittedJobAssignment> {
         self.assignments_by_job_id
-            .extract_if(|_, assignment| assignment.pending_input == input)
+            .extract_if(|_, assignment| assignment.pending_inputs.contains(&input))
             .map(|(_, assignment)| assignment)
             .collect()
     }

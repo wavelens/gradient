@@ -20,8 +20,10 @@ use crate::project_access::ProjectAccess;
 use crate::resetting_drv_bloom_filter::{ResettingDrvBloomFilter, SENT_DRV_FILTER_CAPACITY};
 use crate::score::WorkerMetricsView;
 use crate::session_port::{SessionPort, SessionSignal};
+use crate::worker_jobs::JobsWithTotals;
 use crate::worker_state::{
-    Active, AssignedJob, Draining, TypedWorker, WorkerShared, stage_reserves_cpu_cores,
+    Active, AssignedJob, BuildSlotUse, Draining, TypedWorker, WorkerShared,
+    stage_reserves_cpu_cores,
 };
 pub use gradient_api_types::ExecOffer;
 
@@ -739,6 +741,16 @@ impl WorkerPool {
         self.remaining_capacity(worker_id, kind) > 0
     }
 
+    pub fn within_build_limit(&self, worker_id: &str) -> bool {
+        match self.workers.get(worker_id) {
+            Some(WorkerSlot::Active(worker)) if !worker.manages_workers => worker
+                .job_kind_limits
+                .get(&JobKind::Build)
+                .is_some_and(|limit| worker.build_jobs() <= *limit),
+            _ => false,
+        }
+    }
+
     pub fn has_free_build_slot(&self, worker_id: &str) -> bool {
         match self.workers.get(worker_id) {
             Some(WorkerSlot::Active(worker)) if !worker.manages_workers => {
@@ -846,6 +858,7 @@ impl WorkerPool {
                 devices: Vec::new(),
                 guest: GuestSize::default(),
                 waiting_for_input: false,
+                slot: BuildSlotUse::default(),
                 split_member: false,
                 assigned_at: gradient_types::now(),
                 expected_work: JobTotals::default(),
@@ -854,10 +867,11 @@ impl WorkerPool {
         );
     }
 
-    pub fn assign_slot_only_job(
+    pub fn assign_job_waiting_for_inputs(
         &mut self,
         worker_id: &str,
         job_id: &str,
+        slot: BuildSlotUse,
         reserved_ram_mb: u64,
         reserved_cpu_millicores: u32,
     ) {
@@ -880,6 +894,7 @@ impl WorkerPool {
                 devices: Vec::new(),
                 guest: GuestSize::default(),
                 waiting_for_input: true,
+                slot,
                 split_member: false,
                 assigned_at: gradient_types::now(),
                 expected_work: JobTotals::default(),
@@ -888,29 +903,32 @@ impl WorkerPool {
         );
     }
 
-    pub fn assigned_job_waiting_for_input(&self, worker_id: &str, job_id: &str) -> Option<bool> {
-        self.workers
-            .get(worker_id)
-            .and_then(|slot| slot.shared().assigned_jobs.get(job_id))
-            .map(|job| job.waiting_for_input)
+    pub fn assigned_job(&self, worker_id: &str, job_id: &str) -> Option<&AssignedJob> {
+        self.assigned_jobs(worker_id)?.get(job_id)
+    }
+
+    pub fn assigned_jobs(&self, worker_id: &str) -> Option<&JobsWithTotals> {
+        Some(&self.workers.get(worker_id)?.shared().assigned_jobs)
     }
 
     pub fn start_waiting_job(
         &mut self,
         worker_id: &str,
         job_id: &str,
+        slot: BuildSlotUse,
         reserved_ram_mb: u64,
         reserved_cpu_millicores: u32,
         expected_end: Option<Instant>,
     ) -> bool {
         self.workers
             .get_mut(worker_id)
-            .and_then(|slot| {
-                slot.shared_mut().assigned_jobs.update_job(job_id, |job| {
+            .and_then(|worker| {
+                worker.shared_mut().assigned_jobs.update_job(job_id, |job| {
                     if !job.waiting_for_input {
                         return false;
                     }
                     job.waiting_for_input = false;
+                    job.slot = slot;
                     job.assigned_at = gradient_types::now();
                     job.reserved_ram_mb = reserved_ram_mb;
                     job.initial_reserved_ram_mb = reserved_ram_mb;
@@ -949,6 +967,7 @@ impl WorkerPool {
                 devices: Vec::new(),
                 guest: GuestSize::default(),
                 waiting_for_input: false,
+                slot: BuildSlotUse::default(),
                 split_member: false,
                 assigned_at: gradient_types::now(),
                 expected_work: JobTotals::default(),
@@ -977,6 +996,7 @@ impl WorkerPool {
                 devices: Vec::new(),
                 guest: GuestSize::default(),
                 waiting_for_input: false,
+                slot: BuildSlotUse::default(),
                 split_member: false,
                 assigned_at: gradient_types::now(),
                 expected_work: JobTotals::default(),
@@ -1044,6 +1064,7 @@ impl WorkerPool {
                     devices: Vec::new(),
                     guest: GuestSize::default(),
                     waiting_for_input: false,
+                    slot: BuildSlotUse::default(),
                     split_member: false,
                     assigned_at: gradient_types::now(),
                     expected_work: JobTotals::default(),
@@ -1113,6 +1134,27 @@ impl WorkerPool {
                 .iter()
                 .map(|(job_id, job)| (job_id.as_str(), job.stage))
         })
+    }
+
+    pub fn release_job_resources(&mut self, worker_id: &str, job_id: &str) -> bool {
+        self.workers
+            .get_mut(worker_id)
+            .and_then(|worker| {
+                worker.shared_mut().assigned_jobs.update_job(job_id, |job| {
+                    job.slot = BuildSlotUse::SentBeforeInputs;
+                    job.reserved_ram_mb = 0;
+                    job.initial_reserved_ram_mb = 0;
+                    job.reserved_cpu_millicores = 0;
+                    job.expected_end = None;
+                    job.build_started_at = None;
+                    job.usage_phases = Vec::new();
+                    job.observed_ram_mb = 0;
+                    job.observed_current_ram_mb = None;
+                    job.observed_cpu_millicores = None;
+                    job.expected_work = JobTotals::default();
+                })
+            })
+            .is_some()
     }
 
     pub fn release_job(&mut self, worker_id: &str, job_id: &str) -> bool {
@@ -1234,6 +1276,12 @@ impl WorkerPool {
             .iter()
             .filter(|(_, slot)| slot.shared().proxy_worker_id.is_some())
             .map(|(id, _)| id.as_str())
+    }
+
+    pub fn worker_is_draining(&self, worker_id: &str) -> bool {
+        self.workers
+            .get(worker_id)
+            .is_some_and(WorkerSlot::is_draining)
     }
 
     pub fn non_draining_worker_ids(&self) -> impl Iterator<Item = &str> {
@@ -2335,7 +2383,8 @@ mod tests {
         let slots = pool.remaining_capacity("w1", &JobKind::Build);
         let cores = pool.free_build_slots("w1", 1_000);
 
-        pool.assign_slot_only_job("w1", "a", 2048, 4000);
+        let own_slot = || BuildSlotUse::WorkerBuildLimit;
+        pool.assign_job_waiting_for_inputs("w1", "a", own_slot(), 2048, 4000);
 
         let worker = pool.workers.get("w1").unwrap().shared();
         assert_eq!(worker.jobs_waiting_for_input(), 1);
@@ -2361,14 +2410,81 @@ mod tests {
                 .is_empty()
         );
 
-        assert!(pool.start_waiting_job("w1", "a", 3072, 6000, None));
-        assert!(!pool.start_waiting_job("w1", "a", 3072, 6000, None));
+        assert!(pool.start_waiting_job("w1", "a", own_slot(), 3072, 6000, None));
+        assert!(!pool.start_waiting_job("w1", "a", own_slot(), 3072, 6000, None));
         let worker = pool.workers.get("w1").unwrap().shared();
         assert_eq!(
             (worker.ram_reserved_mb(), worker.cpu_reserved_millicores()),
             (3072, 6000)
         );
         assert_eq!(worker.jobs_waiting_for_input(), 0);
+    }
+
+    #[test]
+    fn a_failed_early_build_frees_its_slot_and_resources_but_stays_assigned() {
+        let mut pool = pool_with_sixteen_core_worker(32);
+        pool.set_job_limit("w1", &JobKind::Build, 1);
+        let cores = pool.free_build_slots("w1", 1_000);
+        pool.assign_job_waiting_for_inputs("w1", "early", BuildSlotUse::SentBeforeInputs, 0, 0);
+        assert!(pool.start_waiting_job(
+            "w1",
+            "early",
+            BuildSlotUse::WorkerBuildLimit,
+            2048,
+            4000,
+            None
+        ));
+        assert_eq!(pool.remaining_capacity("w1", &JobKind::Build), 0);
+
+        assert!(pool.release_job_resources("w1", "early"));
+
+        assert_eq!(pool.remaining_capacity("w1", &JobKind::Build), 1);
+        assert_eq!(pool.free_build_slots("w1", 1_000), cores);
+        let jobs = pool.assigned_jobs("w1").unwrap();
+        assert_eq!(
+            (jobs.ram_reserved_mb(), jobs.cpu_reserved_millicores()),
+            (0, 0)
+        );
+        assert!(jobs.get("early").is_some());
+        assert!(!pool.release_job_resources("w1", "unknown"));
+    }
+
+    #[test]
+    fn a_build_in_the_slot_of_an_uploading_job_takes_that_slot_over_at_its_end() {
+        let mut pool = pool_with_sixteen_core_worker(32);
+        pool.set_job_limit("w1", &JobKind::Build, 1);
+        let soon = Instant::now() + Duration::from_secs(60);
+        pool.assign_job("w1", "input", JobKind::Build, 2048, 4000, Some(soon));
+        let cores = pool.free_build_slots("w1", 1_000);
+
+        pool.assign_job_waiting_for_inputs("w1", "next", BuildSlotUse::SentBeforeInputs, 0, 0);
+        assert_eq!(pool.free_build_slots("w1", 1_000), cores);
+        let now = Instant::now();
+        assert_eq!(pool.running_build_phase_timelines("w1", now).len(), 1);
+        assert_eq!(pool.expected_slot_releases("w1").len(), 1);
+
+        pool.enter_stage("w1", "input", BuildStage::Upload);
+        let shared_slot = BuildSlotUse::UploadResultSlot("input".to_owned());
+        assert!(pool.start_waiting_job("w1", "next", shared_slot, 1024, 6000, None));
+        let jobs = pool.assigned_jobs("w1").unwrap();
+        assert!(jobs.slot_taken_by_other("input"));
+        assert_eq!(jobs.count_of_kind(&JobKind::Build), 1);
+        assert_eq!(jobs.cpu_reserved_millicores(), 6000);
+        assert_eq!(jobs.ram_reserved_mb(), 1024 + 150);
+        assert!(jobs.next_build_to_finish(now).is_none());
+        assert!(pool.expected_slot_releases("w1").is_empty());
+
+        pool.release_job("w1", "input");
+        let jobs = pool.assigned_jobs("w1").unwrap();
+        assert_eq!(jobs.count_of_kind(&JobKind::Build), 1);
+        assert_eq!(
+            jobs.get("next").unwrap().slot,
+            BuildSlotUse::WorkerBuildLimit
+        );
+        assert_eq!(pool.remaining_capacity("w1", &JobKind::Build), 0);
+
+        pool.release_job("w1", "next");
+        assert_eq!(pool.remaining_capacity("w1", &JobKind::Build), 1);
     }
 
     #[test]

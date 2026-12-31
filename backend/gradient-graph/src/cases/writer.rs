@@ -18,7 +18,7 @@ use futures::future::join_all;
 use futures::stream::FuturesUnordered;
 use gradient_db::connection::find_sessions_with_transaction_older_than;
 use gradient_db::graph::can_start::{
-    ParentWithPendingInput, SWEEP_CHUNKS_PER_TRANSACTION, SWEEP_LOCK_CHUNK,
+    ParentWithPendingInputs, SWEEP_CHUNKS_PER_TRANSACTION, SWEEP_LOCK_CHUNK,
 };
 use gradient_db::graph::consistency::{
     BuildGraphConsistencyCheckStep, ConsistencyCheckRepairScopeChunkProgress,
@@ -2095,16 +2095,17 @@ async fn an_output_report_returns_the_parent_waiting_only_on_it() {
             metrics: None,
             substituted: false,
             used_compile_cache: false,
+            other_derivations_on_worker: Vec::new(),
         })
         .await
         .expect("the build output report is written");
 
     assert_eq!(
         reply.parent_builds_ready_to_assign,
-        vec![ParentWithPendingInput {
+        vec![ParentWithPendingInputs {
             derivation: a,
             derivation_build: a_build,
-            pending_input: b,
+            pending_inputs: vec![b],
         }]
     );
     case.finish().await;
@@ -2214,6 +2215,7 @@ async fn m14_a_thousand_output_reports_commit_in_batches() {
             metrics: None,
             substituted: false,
             used_compile_cache: false,
+            other_derivations_on_worker: Vec::new(),
         });
     }
     case.sql(NOTE_TRANSACTIONS).await;
@@ -2361,6 +2363,7 @@ async fn failing_claim_batch_keeps_output_reports() {
         metrics: None,
         substituted: false,
         used_compile_cache: false,
+        other_derivations_on_worker: Vec::new(),
     };
     let first_good = case.make_build_claim(e1, C, None).await;
     let mut failing = case.make_build_claim(e1, D, None).await;
@@ -2569,6 +2572,7 @@ async fn m_a_build_output_queued_behind_four_record_groups_commits_after_the_fir
         metrics: None,
         substituted: false,
         used_compile_cache: false,
+        other_derivations_on_worker: Vec::new(),
     };
     RECORD_ROW_BUDGET_OVERRIDE.set(Some(100));
 
@@ -2639,6 +2643,7 @@ pub(super) async fn output_report(
         metrics: None,
         substituted: false,
         used_compile_cache: false,
+        other_derivations_on_worker: Vec::new(),
     }
 }
 

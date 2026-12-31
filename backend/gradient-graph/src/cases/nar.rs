@@ -1821,6 +1821,7 @@ async fn m12_a_nar_commit_and_the_output_report_in_one_flush_complete_the_build(
         metrics: None,
         substituted: false,
         used_compile_cache: false,
+        other_derivations_on_worker: Vec::new(),
     };
 
     let (committed, reported) = together(

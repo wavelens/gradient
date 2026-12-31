@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use chrono::NaiveDateTime;
-use gradient_db::graph::can_start::ParentWithPendingInput;
+use gradient_db::graph::can_start::{ParentWithPendingInputs, find_startable_parent_builds};
 use gradient_db::lookup::{by_id, by_ids};
 use tracing::{info, warn};
 
@@ -35,7 +35,7 @@ use gradient_types::*;
 use gradient_wire::types::{BuildFailureKind, BuildMetrics, BuildOutput, FlakeSource, FlakeStep};
 
 use super::timeline::failed_job_outcome;
-use crate::actor::SchedulerMsg;
+use crate::actor::{AcceptedBuildOutput, SchedulerMsg, WaitingBuildsBehindDerivation};
 use crate::cluster::{Failure, MemberReport};
 use crate::exec_secrets::SecretResolutionError;
 use crate::jobs::{PendingComputeJob, PendingEvalJob, PendingJob, parse_eval_job_key};
@@ -61,6 +61,8 @@ pub(crate) async fn fail_sbom_evaluation(
 }
 
 const MAX_BUILD_PRODUCTS_PER_REPORT: usize = 1_000;
+
+const DEPENDENCY_CHAIN_BUILDS_IN_ADVANCE: usize = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DispatchedJobCompletion {
@@ -177,17 +179,22 @@ impl Scheduler {
                 reply,
             })
             .await?;
-        let Some((dispatched_job, shared_build, build)) =
-            accepted.and_then(|(dispatch, build)| Some((dispatch, build.derivation_build?, build)))
+        let Some((shared_build, accepted)) =
+            accepted.and_then(|accepted| Some((accepted.build.derivation_build?, accepted)))
         else {
             warn!(%worker_id, %job_id, "Ignoring a second report for a dispatch, or build output when this worker has no active dispatch.");
             return Ok(());
         };
+        let AcceptedBuildOutput {
+            dispatched_job,
+            build,
+            other_derivations_on_worker,
+        } = accepted;
         let metrics = self
             .request_limited_build_metrics(worker_id, job_id, metrics, build.job.build.build_cores)
             .await?;
         remove_unstorable_build_products(job_id, &mut outputs);
-        let uncommitted_input_paths: Vec<String> = outputs
+        let output_paths: Vec<String> = outputs
             .iter()
             .map(|output| output.store_path.clone())
             .collect();
@@ -200,16 +207,19 @@ impl Scheduler {
                 metrics,
                 substituted,
                 used_compile_cache,
+                other_derivations_on_worker,
             })
             .await;
         let logs = match recorded {
             Ok(reply) => {
                 self.assign_parents_during_upload(
                     worker_id,
-                    uncommitted_input_paths,
+                    build.derivation,
+                    output_paths.clone(),
                     reply.parent_builds_ready_to_assign,
                 )
                 .await;
+                self.assign_next_builds(worker_id, build.derivation, output_paths);
                 reply.substitute_logs
             }
             Err(e) => {
@@ -238,8 +248,9 @@ impl Scheduler {
     async fn assign_parents_during_upload(
         &self,
         reporting_worker: &str,
-        uncommitted_input_paths: Vec<String>,
-        parents: Vec<ParentWithPendingInput>,
+        reported: DerivationId,
+        reported_output_paths: Vec<String>,
+        parents: Vec<ParentWithPendingInputs>,
     ) {
         if parents.is_empty() {
             return;
@@ -271,12 +282,62 @@ impl Scheduler {
                 parents,
                 parent_input_closures,
                 parent_build_jobs,
-                uncommitted_input_paths,
+                reported,
+                reported_output_paths,
             })
             .await
         {
             warn!(error = %e, "Failed to send parent builds to the scheduler for assignment during the input upload");
         }
+    }
+
+    fn assign_next_builds(&self, worker: &str, reported: DerivationId, output_paths: Vec<String>) {
+        let scheduler = self.clone();
+        let worker = worker.to_owned();
+        self.db.shutdown.spawn(async move {
+            if let Err(e) = scheduler
+                .assign_builds_in_advance(worker, reported, output_paths)
+                .await
+            {
+                warn!(error = %e, "Failed to assign the next builds of a dependency chain in advance");
+            }
+        });
+    }
+
+    async fn assign_builds_in_advance(
+        &self,
+        worker: String,
+        reported: DerivationId,
+        output_paths: Vec<String>,
+    ) -> Result<()> {
+        let WaitingBuildsBehindDerivation {
+            waiting,
+            mut on_worker,
+        } = self
+            .call(|reply| SchedulerMsg::WaitingBuildsBehindDerivation {
+                worker: worker.clone(),
+                derivation: reported,
+                reply,
+            })
+            .await?;
+        if waiting.is_empty() || waiting.len() > DEPENDENCY_CHAIN_BUILDS_IN_ADVANCE / 2 {
+            return Ok(());
+        }
+        let free = DEPENDENCY_CHAIN_BUILDS_IN_ADVANCE - waiting.len();
+        let mut next_builds: Vec<ParentWithPendingInputs> = Vec::new();
+        let mut inputs = waiting;
+        while !inputs.is_empty() && next_builds.len() < free {
+            let mut parents =
+                find_startable_parent_builds(&self.db.worker_db, &inputs, &on_worker).await?;
+            parents.retain(|parent| !on_worker.contains(&parent.derivation));
+            parents.truncate(free - next_builds.len());
+            inputs = parents.iter().map(|parent| parent.derivation).collect();
+            on_worker.extend(&inputs);
+            next_builds.extend(parents);
+        }
+        self.assign_parents_during_upload(&worker, reported, output_paths, next_builds)
+            .await;
+        Ok(())
     }
 
     async fn load_created_build_jobs(

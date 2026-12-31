@@ -12,6 +12,7 @@ mod claims;
 mod clusters;
 mod compile_cache;
 mod control;
+mod dependency_chains;
 mod estimates;
 mod eval_queue;
 mod evaluation_retry_scheduler_test_cases;
@@ -381,19 +382,23 @@ impl SchedulerCase {
     }
 
     pub async fn last_abort_job_with_reason(&self, worker: &str) -> Option<(String, String)> {
+        self.withdrawn_waiting_jobs(worker)
+            .await
+            .into_iter()
+            .chain(self.sent_to(worker).aborts_with_reasons())
+            .last()
+    }
+
+    pub async fn withdrawn_waiting_jobs(&self, worker: &str) -> Vec<(String, String)> {
         self.scheduler
             .counts()
             .await
             .expect("the scheduler core counts");
         self.process_queued_dispatch(worker).await;
-        let withdrawn = lock(&self.sessions)
+        lock(&self.sessions)
             .get_mut(worker)
             .map(|session| std::mem::take(&mut session.withdrawn_waiting_job_reasons))
-            .unwrap_or_default();
-        withdrawn
-            .into_iter()
-            .chain(self.sent_to(worker).aborts_with_reasons())
-            .last()
+            .unwrap_or_default()
     }
 
     pub async fn last_assign_job(&self, worker: &str) -> AssignJob {
