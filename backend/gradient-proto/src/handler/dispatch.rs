@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use gradient_scheduler::cluster::Failure;
 use gradient_scheduler::jobs::{Assignment, AssignmentMessage, DispatchAction};
 use gradient_scheduler::{ReportedTimeline, Scheduler};
+use gradient_types::StorePathMapper;
 use gradient_types::ids::{DerivationBuildId, DispatchedJobId};
 use gradient_util::telemetry::{STATS, metric};
 use gradient_wire::messages::{BuildFailureKind, ClusterMembership, ServerMessage};
@@ -18,6 +19,7 @@ use gradient_wire::types::{CachedPath, GradientCapabilities, Job};
 use ractor::ActorRef;
 use sea_orm::DbErr;
 use tokio::sync::mpsc;
+use tokio::task::JoinSet;
 use tracing::{Instrument as _, debug_span, info, warn};
 
 use super::SessionHandles;
@@ -43,7 +45,25 @@ pub(super) async fn claim_and_assign_jobs(
     mut messages: mpsc::UnboundedReceiver<AssignmentMessage>,
     session: DispatchSession,
 ) {
-    while let Some(first) = messages.recv().await {
+    let mut committed_cache_retry_tasks = JoinSet::new();
+    loop {
+        let first = tokio::select! {
+            Some(retried) = committed_cache_retry_tasks.join_next() => {
+                let sent = match retried {
+                    Ok((builds, found)) => commit_batch_inputs(&session, builds, found).await,
+                    Err(_) => false,
+                };
+                if !sent {
+                    session.session_actor.stop(Some("write failed".into()));
+                    return;
+                }
+                continue;
+            }
+            message = messages.recv() => match message {
+                Some(message) => message,
+                None => return,
+            },
+        };
         let batch: Vec<AssignmentMessage> = std::iter::once(first)
             .chain(std::iter::from_fn(|| messages.try_recv().ok()))
             .collect();
@@ -52,7 +72,13 @@ pub(super) async fn claim_and_assign_jobs(
             match message {
                 AssignmentMessage::JobAssignment(assignment) => picked.push(assignment),
                 AssignmentMessage::CancelAssignmentAwaitingUpload { job_id, reason } => {
-                    if !claim_and_send_assignments(&session, std::mem::take(&mut picked)).await {
+                    if !claim_and_send_assignments(
+                        &session,
+                        &mut committed_cache_retry_tasks,
+                        std::mem::take(&mut picked),
+                    )
+                    .await
+                    {
                         return;
                     }
                     if !abort_and_remove_job(&session, job_id, reason).await {
@@ -65,7 +91,13 @@ pub(super) async fn claim_and_assign_jobs(
                     assignment_id,
                     reason,
                 } => {
-                    if !claim_and_send_assignments(&session, std::mem::take(&mut picked)).await {
+                    if !claim_and_send_assignments(
+                        &session,
+                        &mut committed_cache_retry_tasks,
+                        std::mem::take(&mut picked),
+                    )
+                    .await
+                    {
                         return;
                     }
                     if !abort_running_job(&session, job_id, assignment_id, reason).await {
@@ -75,13 +107,17 @@ pub(super) async fn claim_and_assign_jobs(
                 }
             }
         }
-        if !claim_and_send_assignments(&session, picked).await {
+        if !claim_and_send_assignments(&session, &mut committed_cache_retry_tasks, picked).await {
             return;
         }
     }
 }
 
-async fn claim_and_send_assignments(session: &DispatchSession, picked: Vec<Assignment>) -> bool {
+async fn claim_and_send_assignments(
+    session: &DispatchSession,
+    committed_cache_retry_tasks: &mut JoinSet<CommittedInputLookup>,
+    picked: Vec<Assignment>,
+) -> bool {
     if picked.is_empty() {
         return true;
     }
@@ -114,7 +150,13 @@ async fn claim_and_send_assignments(session: &DispatchSession, picked: Vec<Assig
         .await;
     record_step_duration_ms("check before send", started);
     let started = Instant::now();
-    let sent = send_claimed_assignments(session, claimed, build_probe_words).await;
+    let sent = send_claimed_assignments(
+        session,
+        committed_cache_retry_tasks,
+        claimed,
+        build_probe_words,
+    )
+    .await;
     record_step_duration_ms("send", started);
     sent
 }
@@ -136,6 +178,7 @@ fn assignment_needs_worker_capabilities(assignment: &Assignment) -> bool {
 
 async fn send_claimed_assignments(
     session: &DispatchSession,
+    committed_cache_retry_tasks: &mut JoinSet<CommittedInputLookup>,
     claimed: Vec<Assignment>,
     mut build_probe_words: HashMap<DerivationBuildId, Vec<[u64; 2]>>,
 ) -> bool {
@@ -147,18 +190,14 @@ async fn send_claimed_assignments(
     } else {
         None
     };
-    for assignment in claimed {
-        let job_id = assignment.job_id().to_owned();
-        if matches!(
+    let (committed, claimed): (Vec<_>, Vec<_>) = claimed.into_iter().partition(|assignment| {
+        matches!(
             assignment.assignment_kind,
             DispatchAction::EarlyAssignmentInputsCommitted { .. }
-        ) {
-            if !send_inputs_committed(session, assignment).await {
-                session.session_actor.stop(Some("write failed".into()));
-                return false;
-            }
-            continue;
-        }
+        )
+    });
+    for assignment in claimed {
+        let job_id = assignment.job_id().to_owned();
         let drv_probe_words = assignment
             .pending
             .derivation_build()
@@ -184,6 +223,10 @@ async fn send_claimed_assignments(
                     .send_message(SessionMsg::WithdrawAssignment { job_id, error });
             }
         }
+    }
+    if !send_batch_inputs_committed(session, committed_cache_retry_tasks, committed).await {
+        session.session_actor.stop(Some("write failed".into()));
+        return false;
     }
     true
 }
@@ -317,68 +360,152 @@ async fn send_assign_job_with_capabilities(
 const COMMITTED_INPUT_LOOKUP_DELAYS: [Duration; 2] =
     [Duration::from_millis(200), Duration::from_secs(1)];
 
-async fn query_build_input_cache_entries_with_retry(
-    handles: &SessionHandles,
-    request: &SharedBuildRequest,
-) -> Result<Vec<CachedPath>, DbErr> {
-    let requests = std::slice::from_ref(request);
-    let mut found = query_local_cache_entries_for_builds(handles, requests).await;
-    for delay in COMMITTED_INPUT_LOOKUP_DELAYS {
-        if found.is_ok() {
-            break;
-        }
-        tokio::time::sleep(delay).await;
-        found = query_local_cache_entries_for_builds(handles, requests).await;
-    }
-    Ok(found?.remove(&request.derivation_build).unwrap_or_default())
+struct InputsCommittedMessage {
+    job_id: String,
+    assignment_id: DispatchedJobId,
+    derivation_build: DerivationBuildId,
+    mapper: StorePathMapper,
 }
 
-async fn send_inputs_committed(session: &DispatchSession, assignment: Assignment) -> bool {
+#[derive(Default)]
+struct CommittedInputBuilds {
+    messages: Vec<InputsCommittedMessage>,
+    requests: Vec<SharedBuildRequest>,
+}
+
+type CommittedInputEntries = Result<HashMap<DerivationBuildId, Vec<CachedPath>>, DbErr>;
+type CommittedInputLookup = (CommittedInputBuilds, CommittedInputEntries);
+
+async fn send_batch_inputs_committed(
+    session: &DispatchSession,
+    committed_cache_retry_tasks: &mut JoinSet<CommittedInputLookup>,
+    committed: Vec<Assignment>,
+) -> bool {
     if session.writer.version() < gradient_wire::JOB_LIMITS_SINCE {
         return true;
     }
-    let job_id = assignment.job_id().to_owned();
-    let assignment_id = assignment.assignment_id();
-    let (
-        DispatchAction::EarlyAssignmentInputsCommitted {
-            committed_input_paths,
-        },
-        Some(derivation_build),
-    ) = (
-        assignment.assignment_kind,
-        assignment.pending.derivation_build(),
-    )
-    else {
-        return true;
-    };
-    let Some(mapper) = project_mapper(&session.handles.db, assignment.project_id).await else {
-        fail_unmappable(session, &job_id, assignment_id).await;
-        return abort_and_remove_job(session, job_id, UNMAPPABLE_STORE_PATHS.to_owned()).await;
-    };
-    let request = SharedBuildRequest {
-        derivation_build,
-        project: assignment.project_id,
-        paths: committed_input_paths,
-    };
-    let paths = match query_build_input_cache_entries_with_retry(&session.handles, &request).await {
-        Ok(paths) => paths,
-        Err(error) => {
-            warn!(peer_id = %session.peer_id, %job_id, %error, "The server can't look up the cache entries of the committed inputs. It takes the build back from the worker and queues it again.");
-            let sent = abort_and_remove_job(
-                session,
-                job_id.clone(),
-                COMMITTED_INPUT_LOOKUP_FAILED.to_owned(),
-            )
-            .await;
-            session
-                .scheduler
-                .withdraw_assignment(&session.peer_id, &job_id)
-                .await;
-            return sent;
+    let mut builds = CommittedInputBuilds::default();
+    for assignment in committed {
+        let job_id = assignment.job_id().to_owned();
+        let assignment_id = assignment.assignment_id();
+        let compile_cache_is_on = assignment
+            .job
+            .build_spec()
+            .is_some_and(|build| build.compile_cache.is_some());
+        let (
+            DispatchAction::EarlyAssignmentInputsCommitted {
+                committed_input_paths,
+            },
+            Some(derivation_build),
+        ) = (
+            assignment.assignment_kind,
+            assignment.pending.derivation_build(),
+        )
+        else {
+            continue;
+        };
+        if !compile_cache_is_on && session.active.sent_with_compile_cache(&job_id) {
+            if !requeue_build_without_attempt(session, job_id, CACHE_DISABLED_BEFORE_INPUT_COMMIT)
+                .await
+            {
+                return false;
+            }
+            continue;
         }
-    };
-    let committed = outbound_message(ServerMessage::InputsCommitted { job_id, paths }, &mapper);
-    send_server_msg(&session.writer, &committed).await.is_ok()
+        let Some(mapper) = project_mapper(&session.handles.db, assignment.project_id).await else {
+            fail_unmappable(session, &job_id, assignment_id).await;
+            if !abort_and_remove_job(session, job_id, UNMAPPABLE_STORE_PATHS.to_owned()).await {
+                return false;
+            }
+            continue;
+        };
+        builds.requests.push(SharedBuildRequest {
+            derivation_build,
+            project: assignment.project_id,
+            paths: committed_input_paths,
+        });
+        builds.messages.push(InputsCommittedMessage {
+            job_id,
+            assignment_id,
+            derivation_build,
+            mapper,
+        });
+    }
+    if builds.messages.is_empty() {
+        return true;
+    }
+    match query_local_cache_entries_for_builds(&session.handles, &builds.requests).await {
+        Ok(found) => commit_batch_inputs(session, builds, Ok(found)).await,
+        Err(error) => {
+            warn!(peer_id = %session.peer_id, builds = builds.messages.len(), %error, "Server can't find the cache entries for the committed inputs. Retrying.");
+            committed_cache_retry_tasks
+                .spawn(retry_committed_lookup(session.handles.clone(), builds));
+            true
+        }
+    }
+}
+
+async fn retry_committed_lookup(
+    handles: SessionHandles,
+    builds: CommittedInputBuilds,
+) -> CommittedInputLookup {
+    let [first_delay, second_delay] = COMMITTED_INPUT_LOOKUP_DELAYS;
+    tokio::time::sleep(first_delay).await;
+    let mut found = query_local_cache_entries_for_builds(&handles, &builds.requests).await;
+    if found.is_err() {
+        tokio::time::sleep(second_delay).await;
+        found = query_local_cache_entries_for_builds(&handles, &builds.requests).await;
+    }
+    (builds, found)
+}
+
+async fn commit_batch_inputs(
+    session: &DispatchSession,
+    builds: CommittedInputBuilds,
+    found: CommittedInputEntries,
+) -> bool {
+    let mut found = found
+        .inspect_err(|error| {
+            warn!(peer_id = %session.peer_id, builds = builds.messages.len(), %error, "The server can't look up the cache entries of the committed inputs. It takes the builds back from the worker and queues them again.");
+        })
+        .ok();
+    for build in builds.messages {
+        if session.active.assignment_id(&build.job_id) != Some(build.assignment_id) {
+            continue;
+        }
+        let sent = match &mut found {
+            Some(found) => {
+                let committed = ServerMessage::InputsCommitted {
+                    job_id: build.job_id,
+                    paths: found.remove(&build.derivation_build).unwrap_or_default(),
+                };
+                send_server_msg(&session.writer, &outbound_message(committed, &build.mapper))
+                    .await
+                    .is_ok()
+            }
+            None => {
+                requeue_build_without_attempt(session, build.job_id, COMMITTED_INPUT_LOOKUP_FAILED)
+                    .await
+            }
+        };
+        if !sent {
+            return false;
+        }
+    }
+    true
+}
+
+async fn requeue_build_without_attempt(
+    session: &DispatchSession,
+    job_id: String,
+    reason: &str,
+) -> bool {
+    let sent = abort_and_remove_job(session, job_id.clone(), reason.to_owned()).await;
+    session
+        .scheduler
+        .withdraw_assignment(&session.peer_id, &job_id)
+        .await;
+    sent
 }
 
 async fn abort_and_remove_job(session: &DispatchSession, job_id: String, reason: String) -> bool {
@@ -414,6 +541,9 @@ async fn abort_running_job(
 
 const COMMITTED_INPUT_LOOKUP_FAILED: &str =
     "The server can't look up the cache entries of the inputs";
+
+const CACHE_DISABLED_BEFORE_INPUT_COMMIT: &str =
+    "The task that waited on this build turned the compile cache off";
 
 const UNMAPPABLE_STORE_PATHS: &str = "the project's store paths cannot be mapped";
 
@@ -465,13 +595,13 @@ mod tests {
     use gradient_graph::Graph;
     use gradient_pool::ProjectAccess;
     use gradient_scheduler::ConnectionFacts;
-    use gradient_scheduler::jobs::Reattached;
+    use gradient_scheduler::jobs::{PendingComputeJob, PendingJob, Reattached};
     use gradient_test_support::state::TestState;
     use gradient_types::ids::{
         CacheId, DerivationBuildId, DerivationId, DispatchedJobId, EvaluationId, ProjectId,
     };
     use gradient_wire::PROTO_VERSIONS;
-    use gradient_wire::types::{BuildJob, BuildSpec};
+    use gradient_wire::types::{BuildJob, BuildSpec, CompileCache};
 
     use super::super::inbound::fixture::{decode, job_assignment, pending_build};
     use super::super::session_actor::tests::DecliningSession;
@@ -515,6 +645,33 @@ mod tests {
             committed_input_paths,
         };
         assignment
+    }
+
+    fn mark_assignment_active(session: &DispatchSession, job: &Assignment) {
+        session.active.insert(
+            job.job_id().to_owned(),
+            ActiveJob {
+                assignment_id: job.assignment_id(),
+                pending: job.pending.clone(),
+                cluster: None,
+                input_closure_set: Default::default(),
+                drv_probe_words: Vec::new(),
+                cache_full_refusal: false,
+            },
+        );
+    }
+
+    async fn send_and_commit_batch_inputs(
+        session: &DispatchSession,
+        jobs: Vec<Assignment>,
+    ) -> bool {
+        let mut retries = JoinSet::new();
+        let mut sent = send_batch_inputs_committed(session, &mut retries, jobs).await;
+        while let Some(retried) = retries.join_next().await {
+            let (builds, found) = retried.expect("the retry ends");
+            sent &= commit_batch_inputs(session, builds, found).await;
+        }
+        sent
     }
 
     #[tokio::test]
@@ -589,9 +746,14 @@ mod tests {
     async fn a_commit_without_a_store_path_mapping_aborts_the_job_on_the_worker() {
         let state = TestState::new().store_path_mapping(Arc::new(UnresolvableProjectMapping));
         let (session, mut sent) = make_dispatch_session(state, ActiveJobs::default()).await;
+        session
+            .scheduler
+            .spawn_core(None)
+            .await
+            .expect("core actor");
         let job = early_assignment_job(ProjectId::now_v7(), DerivationBuildId::now_v7(), vec![]);
 
-        assert!(send_inputs_committed(&session, job).await);
+        assert!(send_and_commit_batch_inputs(&session, vec![job]).await);
 
         assert!(matches!(
             decode(sent.recv().await.unwrap()),
@@ -642,7 +804,7 @@ mod tests {
         job.assignment_record.assignment_id = row.id;
         attach_worker_with_claimed_build(&session, &job).await;
 
-        assert!(send_inputs_committed(&session, job).await);
+        assert!(send_and_commit_batch_inputs(&session, vec![job]).await);
 
         let row = db.rows::<EDispatchedJob>().await.remove(0);
         assert!(row.finished_at.is_some());
@@ -680,8 +842,66 @@ mod tests {
             .expect("the worker registers");
     }
 
+    #[tokio::test]
+    async fn one_retry_looks_up_the_inputs_of_every_build_without_delaying_an_abort() {
+        let state = TestState::new().cache_db(sea_orm::DatabaseConnection::default());
+        let (session, mut sent) = make_dispatch_session(state, ActiveJobs::default()).await;
+        session
+            .scheduler
+            .spawn_core(None)
+            .await
+            .expect("core actor");
+        let jobs = ["build:a", "build:b"].map(|job_id| {
+            let input = format!("/nix/store/{EXAMPLE_STORED_HASH}-b");
+            let mut job = early_assignment_job(
+                ProjectId::now_v7(),
+                DerivationBuildId::now_v7(),
+                vec![input],
+            );
+            job.assignment_record.job_id = job_id.into();
+            mark_assignment_active(&session, &job);
+            job
+        });
+        let mut retries = JoinSet::new();
+
+        assert!(send_batch_inputs_committed(&session, &mut retries, jobs.into()).await);
+
+        assert_eq!(retries.len(), 1);
+        assert!(retries.try_join_next().is_none(), "the retry still waits");
+        assert!(abort_running_job(&session, "build:a".into(), None, "aborted".into()).await);
+        assert!(matches!(
+            decode(sent.try_recv().expect("the abort does not wait for the retry")),
+            ServerMessage::AbortJob { job_id, reason } if job_id == "build:a" && reason == "aborted"
+        ));
+        let (builds, _) = retries.join_next().await.unwrap().expect("the retry ends");
+        assert!(commit_batch_inputs(&session, builds, Ok(HashMap::new())).await);
+        assert!(matches!(
+            decode(sent.try_recv().unwrap()),
+            ServerMessage::InputsCommitted { job_id, .. } if job_id == "build:b"
+        ));
+        assert!(
+            sent.try_recv().is_err(),
+            "nothing is sent for the aborted build"
+        );
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn a_failed_lookup_of_the_committed_inputs_queues_the_build_again() {
+        assert_commit_queues_the_build_again(COMMITTED_INPUT_LOOKUP_FAILED, |_| {}).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_build_sent_with_a_compile_cache_that_was_turned_off_queues_again() {
+        assert_commit_queues_the_build_again(CACHE_DISABLED_BEFORE_INPUT_COMMIT, |pending| {
+            pending.job.build.compile_cache = Some(CompileCache::default());
+        })
+        .await;
+    }
+
+    async fn assert_commit_queues_the_build_again(
+        expected_reason: &str,
+        change_sent_build: impl FnOnce(&mut PendingComputeJob),
+    ) {
         let db = shape()
             .evaluation(EvaluationId::now_v7())
             .evaluation_status(EvaluationStatus::Building)
@@ -724,12 +944,17 @@ mod tests {
         job.assignment_record.assignment_id = row.id;
         job.assignment_record.job_id = row.job_id.clone().unwrap();
         attach_worker_with_claimed_build(&session, &job).await;
+        if let PendingJob::Compute(pending) = &mut job.pending {
+            change_sent_build(pending);
+        }
+        mark_assignment_active(&session, &job);
 
-        assert!(send_inputs_committed(&session, job).await);
+        assert!(send_and_commit_batch_inputs(&session, vec![job]).await);
 
         assert!(matches!(
             decode(sent.recv().await.unwrap()),
-            ServerMessage::AbortJob { job_id, .. } if Some(&job_id) == row.job_id.as_ref()
+            ServerMessage::AbortJob { job_id, reason }
+                if Some(&job_id) == row.job_id.as_ref() && reason == expected_reason
         ));
         assert!(
             sent.try_recv().is_err(),
@@ -791,11 +1016,15 @@ mod tests {
             .store_path_mapping(Arc::new(RotatedHashMapping));
         let (session, mut sent) = make_dispatch_session(state, ActiveJobs::default()).await;
 
-        let committed = |paths: Vec<String>| {
-            send_inputs_committed(
-                &session,
-                early_assignment_job(project, derivation_build, paths),
-            )
+        let committed = async |paths: Vec<String>| {
+            let mut job = early_assignment_job(project, derivation_build, paths);
+            let compile_cache = Some(CompileCache::default());
+            job.job.build_spec_mut().unwrap().compile_cache = compile_cache.clone();
+            if let PendingJob::Compute(pending) = &mut job.pending {
+                pending.job.build.compile_cache = compile_cache;
+            }
+            mark_assignment_active(&session, &job);
+            send_and_commit_batch_inputs(&session, vec![job]).await
         };
         assert!(committed(vec![b_out]).await);
         assert!(committed(vec![uncached]).await);
