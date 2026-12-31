@@ -415,6 +415,7 @@ impl InboundContext<'_> {
         is_final: bool,
         uploads: &mut UploadSession,
     ) {
+        let reject = |reason| UploadOutcome::Rejected { reason };
         let verdict = match uploads.table.granted_mut(request_id) {
             Some(Granted {
                 transfer: Transfer::Passthrough(writer),
@@ -425,24 +426,26 @@ impl InboundContext<'_> {
             }) => {
                 let bound = max_passthrough_upload_bytes_for_declared_size(*size);
                 if offset != writer.len() {
-                    Err(format!(
-                        "chunk at offset {offset} follows {} bytes",
-                        writer.len()
-                    ))
+                    let received = writer.len();
+                    Err(reject(format!(
+                        "chunk at offset {offset} follows {received} bytes"
+                    )))
                 } else if offset + data.len() as u64 > bound {
-                    Err(format!("upload exceeds {bound} bytes"))
+                    Err(reject(format!("upload exceeds {bound} bytes")))
                 } else {
                     lease.touch(Instant::now());
                     *final_seen |= is_final;
-                    writer
-                        .append(offset, data)
-                        .await
-                        .map_err(|e| format!("staging failed: {e:#}"))
+                    let appended = writer.append(offset, data).await;
+                    appended.map_err(|e| UploadOutcome::Retry {
+                        reason: format!("staging failed: {e:#}"),
+                    })
                 }
             }
-            _ => Err(format!("request {request_id} holds no passthrough grant")),
+            _ => Err(reject(format!(
+                "request {request_id} holds no passthrough grant"
+            ))),
         };
-        if let Err(reason) = verdict {
+        if let Err(outcome) = verdict {
             let outcome = match uploads.table.remove(request_id) {
                 Some(Granted {
                     transfer: Transfer::Passthrough(writer),
@@ -450,10 +453,11 @@ impl InboundContext<'_> {
                 }) => {
                     let resumed = writer.resumed();
                     discard_received_bytes(*writer).await;
-                    if resumed {
-                        UploadOutcome::Retry { reason }
-                    } else {
-                        UploadOutcome::Rejected { reason }
+                    match outcome {
+                        UploadOutcome::Rejected { reason } if resumed => {
+                            UploadOutcome::Retry { reason }
+                        }
+                        outcome => outcome,
                     }
                 }
                 removed => {
@@ -461,7 +465,7 @@ impl InboundContext<'_> {
                     if let Some(granted) = removed {
                         abandon_transfer(&self.handles.db, &granted.key, granted.transfer).await;
                     }
-                    UploadOutcome::Rejected { reason }
+                    outcome
                 }
             };
             return self.settle(request_id, outcome).await;
@@ -1047,6 +1051,48 @@ mod tests {
             let staged = writer.finish_without_fsync().await.unwrap();
             assert_eq!(staged.bytes.is_some(), kept);
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn received_bytes_that_the_disk_refuses_are_sent_again() {
+        use nix::fcntl::{FcntlArg, SealFlag, fcntl};
+        use nix::sys::memfd::{MFdFlags, memfd_create};
+        use std::os::fd::AsRawFd as _;
+
+        let state = test_state(unknown_path());
+        let (mut session, mut sent, mut admitted) = TestSession::new(&state).await;
+        let (mut ctx, uploads) = session.split();
+        let full = memfd_create(c"full", MFdFlags::MFD_ALLOW_SEALING).unwrap();
+        fcntl(&full, FcntlArg::F_ADD_SEALS(SealFlag::F_SEAL_GROW)).unwrap();
+        let received = uploads
+            .partials
+            .path(&format!("{}/{}", ctx.peer_id, "n".repeat(32)));
+        std::os::unix::fs::symlink(format!("/proc/self/fd/{}", full.as_raw_fd()), &received)
+            .unwrap();
+        ctx.on_upload_request(JOB.into(), 1, nar('n'), 2 << 20, uploads)
+            .await;
+        ctx.admit_upload_and_wait(admitted.recv().await.unwrap(), uploads)
+            .await;
+        assert!(matches!(
+            decode(sent.try_recv().unwrap()),
+            ServerMessage::UploadGrant { .. }
+        ));
+
+        ctx.on_upload_chunk(1, 0, b"nar", false, uploads).await;
+
+        let answer = decode(sent.try_recv().unwrap());
+        assert!(
+            matches!(
+                answer,
+                ServerMessage::UploadCommitted {
+                    request_id: 1,
+                    outcome: UploadOutcome::Retry { .. }
+                }
+            ),
+            "{answer:?}"
+        );
+        assert!(std::fs::symlink_metadata(&received).is_err());
     }
 
     #[tokio::test]

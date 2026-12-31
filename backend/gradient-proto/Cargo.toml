@@ -60,6 +60,7 @@ base64       = { workspace = true }
 ed25519-compact = { workspace = true }
 gradient-wire = { workspace = true, features = ["testing"] }
 gradient-entity = { workspace = true, features = ["testing"] }
+nix          = { workspace = true }
 tempfile     = { workspace = true }
 tokio        = { workspace = true, features = ["macros", "sync", "net", "rt-multi-thread", "test-util"] }
 zstd         = { workspace = true }
