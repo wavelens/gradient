@@ -39,16 +39,19 @@ pub(super) fn compile_cache_settings_for_build(
         evaluation, task, ..
     } = unfinished().find(|waiting| waiting.evaluation.id == driving)?;
     let task = (*task)?;
-    let merge_queue_target = branch_key::merge_queue_target_branch(&evaluation.branch);
-    let has_own_folder = merge_queue_target.is_none()
-        && (branch_key::is_branch(&evaluation.branch)
-            || branch_key::pull_request_number(&evaluation.branch).is_some());
-    let own_folder = (has_own_folder && !evaluation.is_from_fork_pull_request)
-        .then(|| branch_cache_folder_name(task, &evaluation.branch));
+    let saving_branch = branch_key::merge_queue_target_branch(&evaluation.branch)
+        .map(branch_key::branch)
+        .or_else(|| {
+            (branch_key::is_branch(&evaluation.branch)
+                || branch_key::pull_request_number(&evaluation.branch).is_some())
+            .then(|| evaluation.branch.clone())
+        });
+    let own_folder = saving_branch
+        .filter(|_| !evaluation.is_from_fork_pull_request)
+        .map(|branch| branch_cache_folder_name(task, &branch));
     let target_branch_folder = evaluation
         .pr_base_branch_name
         .as_deref()
-        .or(merge_queue_target)
         .map(|branch| branch_cache_folder_name(task, &branch_key::branch(branch)));
     let read_folder_names: Vec<String> = own_folder
         .iter()
@@ -168,14 +171,14 @@ mod tests {
     }
 
     #[test]
-    fn merge_queue_starts_from_the_target_branch_and_saves_nothing() {
+    fn merge_queue_uses_the_folder_of_the_target_branch() {
         let task = task_with_cache();
         let queued = branch_key::branch("gh-readonly-queue/main/pr-7-0a1b2c");
         assert_eq!(
             settings_of_one(&evaluation_of(&task, queued), &task),
             Some(CompileCache {
                 read_folder_names: vec![main_folder(&task)],
-                save_folder: None,
+                save_folder: Some(main_folder(&task)),
                 incremental: false,
             })
         );

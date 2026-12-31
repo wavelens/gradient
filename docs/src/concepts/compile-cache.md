@@ -55,13 +55,13 @@ Real failures take longer because both attempts have to fail. Builds that never 
 
 ## Branches and Pull Requests
 
-Files of unmerged code never reach another branch.
+Files from unmerged code never reach another branch, except for files from the merge queue. The merge queue can test approved code right before merge and keep the files of the target branch up to date.
 
 | Build | Start | Saved to |
 |---|---|---|
 | Branch | Files of the branch | Files of the branch |
 | Pull request from the same repository | Files of the pull request, otherwise files of the target branch | Files of the pull request |
-| Merge queue branch | Files of the target branch | Nothing |
+| Merge queue branch | Files of the target branch | Files of the target branch |
 | Pull request from a fork, also after an [approval](triggers.md#pull-request) | Files of the target branch | Nothing |
 
 ## Shared Builds
