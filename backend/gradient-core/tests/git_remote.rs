@@ -12,20 +12,31 @@ use gradient_sources::{SourceError, check_task_updates};
 use gradient_test_support::state::{TestState, test_state};
 use gradient_types::input::InputError;
 use std::net::TcpListener;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
+
+/// Creating a server state replaces the HTTP client that Git uses for the whole process, including
+/// its admin allowlist. So run these tests one at a time.
+static GIT_HTTP_CLIENT_LOCK: Mutex<()> = Mutex::new(());
+
+fn run_test_with_git_lock(test: impl Future<Output = ()>) {
+    let _guard = GIT_HTTP_CLIENT_LOCK
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("Build a tokio runtime for the test.")
+        .block_on(test);
+}
 
 /// The git:// URL can go through the git subtransport in libgit2. That subtransport can connect
 /// only to addresses in the admin allowlist. A loopback URL on port 1 can fail in one of two ways.
 /// The allowlist can reject it, or the connection attempt can fail.
 #[test]
 fn check_task_updates_propagates_unreachable_remote_error() {
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-    rt.block_on(async {
+    run_test_with_git_lock(async {
         let db = empty_db();
         let state = test_state(db);
         let task = task::Model {
@@ -76,11 +87,7 @@ fn spawn_loopback_tcp_listener_counting_accepted_connections() -> (u16, Arc<Atom
 #[test]
 fn test_git_task_update_for_127_0_0_1_and_localhost_with_empty_admin_allowlist_refuses_with_guarded_http_client_text_records_it_and_connects_to_no_listener()
  {
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-    rt.block_on(async {
+    run_test_with_git_lock(async {
         let (port, accepted) = spawn_loopback_tcp_listener_counting_accepted_connections();
         let state = TestState::new()
             .cli(|cli| cli.outbound.allowed_non_public_network_targets.clear())
@@ -134,11 +141,7 @@ fn test_git_task_update_for_127_0_0_1_and_localhost_with_empty_admin_allowlist_r
 
 #[test]
 fn check_task_updates_names_the_reason_for_a_refused_stored_repository_url() {
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-    rt.block_on(async {
+    run_test_with_git_lock(async {
         let state = test_state(empty_db());
         for (repository, reason) in [
             ("path:/x", InputError::InvalidRepositoryUrl),
