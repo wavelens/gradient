@@ -16,8 +16,10 @@ use crate::graph::predicates::{
 };
 use crate::sql::Query;
 use crate::store_path_content_variant_trust::{
-    active_public_cache_signature_sql, project_isolation_disabled_sql,
-    project_trusts_content_variant_exists_sql, query_input_closure_store_path_hashes_for_build,
+    active_public_cache_signature_sql,
+    derivation_has_direct_dependency_output_with_store_path_hash_sql,
+    project_isolation_disabled_sql, project_trusts_content_variant_exists_sql,
+    query_input_closure_store_path_hashes_for_build,
     query_input_closure_store_path_hashes_for_evaluation,
     shared_build_input_closure_store_path_hashes_sql, variant_rank,
 };
@@ -268,6 +270,29 @@ crate::sql_fn! {
         budget = crate::sql::Budget::hot().buffers(6_000).amplification(500)
             .because("Queries compare up to 64 store paths against every stored copy of each path. A path can have one copy per project.");
 
+    BEST_BUILD_READABLE_STORED_COPY_BY_SHARED_BUILD_PATH_HASH_QUERY = || format!(
+        r#"SELECT reader_build.id AS reader_build_id, {readable} AS readable_without_closure_walk, chosen.*
+FROM unnest($1::uuid[], $2::text[]) wanted(build, hash)
+JOIN derivation_build reader_build ON reader_build.id = wanted.build AND {live}
+CROSS JOIN LATERAL ({choice}) chosen"#,
+        readable =
+            stored_copy_in_input_closure_or_trusted_by_every_project_with_build_job_on_shared_build_sql_condition(
+                "chosen.id",
+                "reader_build",
+                &derivation_has_direct_dependency_output_with_store_path_hash_sql(
+                    "reader_build.derivation",
+                    "wanted.hash",
+                ),
+            ),
+        live = shared_build_has_build_job_not_aborted_and_evaluation_not_aborted_sql_predicate(
+            "reader_build"
+        ),
+        choice = cached_path_subquery_for_store_hash("wanted.hash"),
+    ),
+        params = [SharedBuildIds(64), CachedPathHashes(64)],
+        budget = crate::sql::Budget::hot().buffers(6_000).amplification(500)
+            .because("Queries compare up to 64 store paths against every stored copy of each path. A path can have one copy per project.");
+
     BEST_BUILD_INPUT_STORED_COPY_BY_SHARED_BUILD_PATH_HASH_IN_CLOSURE_QUERY = || format!(
         r#"WITH wanted AS MATERIALIZED (
     SELECT requested.build, requested.hash, allowed.build IS NOT NULL AS in_input_closure
@@ -479,6 +504,20 @@ async fn read_shared_build_stored_copies_for_each_store_path_hash_at_instant<C: 
     hashes: &[String],
     current_read_instant: Instant,
 ) -> Result<HashMap<String, MCachedPath>, DbErr> {
+    let wanted: Vec<(DerivationBuildId, String)> = hashes
+        .iter()
+        .map(|hash| (shared_build, hash.clone()))
+        .collect();
+    let direct = fetch_direct_read_copies_and_closure_walk_pairs(db, &wanted).await?;
+    let mut chosen = by_hash(direct.readable_copies.into_values().collect());
+    if direct.closure_walk_pairs.is_empty() {
+        return Ok(chosen);
+    }
+    let hashes: Vec<String> = direct
+        .closure_walk_pairs
+        .into_iter()
+        .map(|(_, hash)| hash)
+        .collect();
     let reader = Value::Uuid(Some(shared_build.into_inner()));
     let input_closure = input_closure_set
         .get_or_load_allowed_store_path_hashes(query_input_closure_store_path_hashes_for_build(
@@ -486,14 +525,15 @@ async fn read_shared_build_stored_copies_for_each_store_path_hash_at_instant<C: 
             shared_build,
         ))
         .await?;
-    let mut chosen = read_chosen_store_path_content_variant_rows_for_hashes_in_chunks(
+    let read_with_closure = read_chosen_store_path_content_variant_rows_for_hashes_in_chunks(
         db,
         &STORED_COPY_BY_STORE_PATH_HASH_USABLE_AS_SHARED_BUILD_BUILD_INPUT_QUERY,
         &reader,
         &input_closure,
-        hashes,
+        &hashes,
     )
     .await?;
+    chosen.extend(read_with_closure);
     let requested_hashes_missing_stored_copy_outside_input_closure: Vec<&String> = hashes
         .iter()
         .filter(|requested_store_path_hash| {
@@ -580,6 +620,54 @@ pub async fn get_stored_copy_readable_by_exec_job_for_each_store_path_hash<C: Co
 pub async fn fetch_best_stored_build_input_copies_for_shared_build_store_path_hashes<
     C: ConnectionTrait,
 >(
+    db: &C,
+    wanted: &[(DerivationBuildId, String)],
+) -> Result<HashMap<(DerivationBuildId, String), MCachedPath>, DbErr> {
+    let ContentVariantReaderChoice {
+        readable_copies: mut chosen,
+        closure_walk_pairs,
+    } = fetch_direct_read_copies_and_closure_walk_pairs(db, wanted).await?;
+    chosen.extend(choose_best_stored_copy_for_build_hash_pairs(db, &closure_walk_pairs).await?);
+    Ok(chosen)
+}
+
+#[derive(Default)]
+struct ContentVariantReaderChoice {
+    readable_copies: HashMap<(DerivationBuildId, String), MCachedPath>,
+    closure_walk_pairs: Vec<(DerivationBuildId, String)>,
+}
+
+async fn fetch_direct_read_copies_and_closure_walk_pairs<C: ConnectionTrait>(
+    db: &C,
+    wanted: &[(DerivationBuildId, String)],
+) -> Result<ContentVariantReaderChoice, DbErr> {
+    let mut choice = ContentVariantReaderChoice::default();
+    for chunk in wanted.chunks(crate::IN_CHUNK_SIZE) {
+        let (builds, hashes): (Vec<uuid::Uuid>, Vec<String>) = chunk
+            .iter()
+            .map(|(build, hash)| (build.into_inner(), hash.clone()))
+            .unzip();
+        let rows = db
+            .query_all_raw(
+                BEST_BUILD_READABLE_STORED_COPY_BY_SHARED_BUILD_PATH_HASH_QUERY
+                    .bind([builds.into(), hashes.into()]),
+            )
+            .await?;
+        for row in rows {
+            let build = DerivationBuildId::new(row.try_get::<uuid::Uuid>("", "reader_build_id")?);
+            let variant = MCachedPath::from_query_result(&row, "")?;
+            let pair = (build, variant.hash.clone());
+            if row.try_get("", "readable_without_closure_walk")? {
+                choice.readable_copies.insert(pair, variant);
+            } else {
+                choice.closure_walk_pairs.push(pair);
+            }
+        }
+    }
+    Ok(choice)
+}
+
+async fn choose_best_stored_copy_for_build_hash_pairs<C: ConnectionTrait>(
     db: &C,
     wanted: &[(DerivationBuildId, String)],
 ) -> Result<HashMap<(DerivationBuildId, String), MCachedPath>, DbErr> {
@@ -775,6 +863,9 @@ mod tests {
     use gradient_fixtures::store_path_content_variants::{
         FIRST_KEY, SECOND_KEY, SHARED, UNTRUSTED, two_variants_of_one_hash_and_one_untrusted_hash,
     };
+    use rand::rngs::StdRng;
+    use rand::{RngExt as _, SeedableRng as _};
+    use std::collections::{BTreeMap, BTreeSet};
 
     fn key_of(rows: &HashMap<String, MCachedPath>, hash: &str) -> Option<String> {
         rows.get(hash).map(|row| row.nar_object_storage_key.clone())
@@ -2703,6 +2794,281 @@ mod tests {
                 ]
             ),
             "Evaluation jobs keep the set of allowed hashes of store paths from the first load. A miss doesn't reload that set, so an import record can't make the imported output readable through the same set. Worker sessions create a new set when they relay a completed import. The reader can load that set again to read the imported output and the paths in the reference closure of that output."
+        );
+    }
+
+    #[tokio::test]
+    async fn trusted_inputs_answer_without_loading_closure_set() {
+        let [first, second, third] = ["1", "2", "3"].map(|digit| digit.repeat(32));
+        let drv = |name: &str| format!("/nix/store/{}-{name}.drv", name.repeat(32));
+        let evaluation = EvaluationId::now_v7();
+        let db = gradient_fixtures::shape::shape()
+            .evaluation(EvaluationId::now_v7())
+            .cached_path(&first, "first")
+            .cached_path(&second, "second")
+            .references(&[(&first, "first")])
+            .evaluation(evaluation)
+            .derivation(&drv("a"))
+            .output(&first)
+            .derivation(&drv("b"))
+            .output(&second)
+            .depends_on(&drv("a"))
+            .derivation(&drv("c"))
+            .output(&third)
+            .depends_on(&drv("b"))
+            .job()
+            .into_database()
+            .await;
+        let build = db.shared_build(&drv("c")).await.id;
+        let conn = db.connection();
+        let input_closure_set = StorePathInputClosureHashes::default();
+        let mut reads = Vec::new();
+        for hash in [second, first] {
+            let read =
+                fetch_stored_copy_usable_as_build_input_of_shared_build_for_each_store_path_hash(
+                    &conn,
+                    build,
+                    &input_closure_set,
+                    std::slice::from_ref(&hash),
+                )
+                .await
+                .expect("the reader of one build");
+            let loaded = input_closure_set.0.lock().await.is_some();
+            reads.push((read.contains_key(&hash), loaded));
+        }
+        db.finish().await;
+        assert_eq!(reads, [(true, false), (true, true)]);
+    }
+
+    const RANDOM_GRAPH_DERIVATIONS: usize = 16;
+
+    fn random_graph_hash(derivation: usize) -> String {
+        format!("{derivation:0>32}")
+    }
+
+    fn random_graph_copy_hash(derivation: usize, copy: usize) -> String {
+        format!("{:0>32}", format!("c{copy}d{derivation}"))
+    }
+
+    fn random_graph_derivation(derivation: usize) -> String {
+        format!(
+            "/nix/store/{:0>32}-step{derivation}.drv",
+            format!("d{derivation}")
+        )
+    }
+
+    fn random_earlier(random: &mut StdRng, derivation: usize, most: usize) -> Vec<usize> {
+        let mut earlier: Vec<usize> = (0..random.random_range(0..=most))
+            .filter(|_| derivation > 0)
+            .map(|_| random.random_range(derivation.saturating_sub(5)..derivation))
+            .collect();
+        earlier.sort_unstable();
+        earlier.dedup();
+        earlier
+    }
+
+    async fn random_graph_database(
+        random: &mut StdRng,
+    ) -> gradient_fixtures::database::TestDatabase {
+        let evaluations = [
+            EvaluationId::now_v7(),
+            EvaluationId::now_v7(),
+            EvaluationId::now_v7(),
+        ];
+        let caches = [CacheId::now_v7(), CacheId::now_v7(), CacheId::now_v7()];
+        let mut shape = gradient_fixtures::shape::shape();
+        let mut store_hashes_and_signatures = Vec::new();
+        for derivation in 0..RANDOM_GRAPH_DERIVATIONS {
+            shape = shape
+                .evaluation(evaluations[0])
+                .derivation(&random_graph_derivation(derivation))
+                .output(&random_graph_hash(derivation));
+            for dependency in random_earlier(random, derivation, 3) {
+                let outputs: &[&str] = if random.random_bool(0.9) {
+                    &["out"]
+                } else {
+                    &["doc"]
+                };
+                let path = random_graph_derivation(dependency);
+                shape = if random.random_bool(0.5) {
+                    shape.depends_on(&path)
+                } else {
+                    shape.depends_on_outputs(&path, outputs)
+                };
+            }
+            for evaluation in evaluations {
+                if random.random_bool(0.4) {
+                    shape = shape
+                        .evaluation(evaluation)
+                        .derivation(&random_graph_derivation(derivation))
+                        .job();
+                }
+            }
+            for copy in 0..random.random_range(0..=3) {
+                let references: Vec<(String, String)> = random_earlier(random, derivation, 3)
+                    .into_iter()
+                    .map(|reference| (random_graph_hash(reference), format!("step{reference}")))
+                    .collect();
+                let references: Vec<(&str, &str)> = references
+                    .iter()
+                    .map(|(hash, name)| (hash.as_str(), name.as_str()))
+                    .collect();
+                let owner = random.random_range(0..evaluations.len());
+                let hash = random_graph_copy_hash(derivation, copy);
+                shape = shape
+                    .evaluation(evaluations[owner])
+                    .into_cache(caches[owner])
+                    .cached_path(&hash, &format!("step{derivation}"))
+                    .references(&references);
+                if random.random_bool(0.5) {
+                    shape = shape.mark_uploaded_by_user();
+                }
+                let signature = random.random_bool(0.3).then_some(random.random_range(0..3));
+                store_hashes_and_signatures.push((hash, random_graph_hash(derivation), signature));
+            }
+        }
+        let db = shape.into_database().await;
+        db.execute(&format!(
+            "UPDATE cache SET public = true, active = true WHERE id = '{}'",
+            caches[2]
+        ))
+        .await;
+        for (hash, store_hash, signature) in store_hashes_and_signatures {
+            db.execute(&format!(
+                "UPDATE cached_path SET hash = '{store_hash}', nar_hash = 'sha256:{hash}', \
+                        created_at = created_at + interval '{} seconds' \
+                 WHERE hash = '{hash}'",
+                random.random_range(0..100)
+            ))
+            .await;
+            if let Some(signature) = signature {
+                let cache = caches[signature];
+                db.execute(&format!(
+                    "INSERT INTO cached_path_signature (id, cached_path, cache, signature, signing_allowed_at, fetch_count, created_at) \
+                     SELECT uuidv7(), id, '{cache}', convert_to('signature', 'UTF8'), now(), 0, now() \
+                     FROM cached_path WHERE nar_hash = 'sha256:{hash}' \
+                     ON CONFLICT DO NOTHING"
+                ))
+                .await;
+            }
+        }
+        db
+    }
+
+    #[derive(Debug, Default)]
+    struct RandomGraphAnswers {
+        best_copy: usize,
+        lower_ranked_copy: usize,
+        closure_walks: usize,
+        refused: usize,
+    }
+
+    async fn compare_with_full_walk<C: ConnectionTrait>(
+        db: &C,
+        wanted: &[(DerivationBuildId, String)],
+        answers: &mut RandomGraphAnswers,
+    ) {
+        let copies = |rows: HashMap<(DerivationBuildId, String), MCachedPath>| {
+            rows.into_iter()
+                .map(|(pair, copy)| (pair, copy.id))
+                .collect::<BTreeMap<_, _>>()
+        };
+        let hashes: Vec<String> = (0..RANDOM_GRAPH_DERIVATIONS)
+            .map(random_graph_hash)
+            .collect();
+        let best = get_best_ranked_stored_copy_in_any_cache_for_each_store_path_hash(db, &hashes)
+            .await
+            .expect("the best copies");
+        let expected = copies(
+            choose_best_stored_copy_for_build_hash_pairs(db, wanted)
+                .await
+                .expect("the full walk"),
+        );
+        let batch = copies(
+            fetch_best_stored_build_input_copies_for_shared_build_store_path_hashes(db, wanted)
+                .await
+                .expect("the batch reader"),
+        );
+        assert_eq!(batch, expected);
+        let mut single = BTreeMap::new();
+        for build in wanted
+            .iter()
+            .map(|(build, _)| *build)
+            .collect::<BTreeSet<_>>()
+        {
+            let read =
+                fetch_stored_copy_usable_as_build_input_of_shared_build_for_each_store_path_hash(
+                    db,
+                    build,
+                    &StorePathInputClosureHashes::default(),
+                    &hashes,
+                )
+                .await
+                .expect("the reader of one build");
+            single.extend(
+                read.into_iter()
+                    .map(|(hash, copy)| ((build, hash), copy.id)),
+            );
+        }
+        assert_eq!(single, expected);
+        for pair in wanted.iter().filter(|(_, hash)| best.contains_key(hash)) {
+            match expected.get(pair) {
+                Some(copy) if *copy == best[&pair.1].id => answers.best_copy += 1,
+                Some(_) => answers.lower_ranked_copy += 1,
+                None => answers.refused += 1,
+            }
+        }
+        answers.closure_walks += fetch_direct_read_copies_and_closure_walk_pairs(db, wanted)
+            .await
+            .expect("the direct reader")
+            .closure_walk_pairs
+            .iter()
+            .filter(|pair| expected.get(pair) == Some(&best[&pair.1].id))
+            .count();
+    }
+
+    #[tokio::test]
+    async fn reader_matches_full_walk() {
+        let mut answers = RandomGraphAnswers::default();
+        for seed in 0..12 {
+            let mut random = StdRng::seed_from_u64(seed);
+            let db = random_graph_database(&mut random).await;
+            let conn = db.connection();
+            let mut wanted = Vec::new();
+            for derivation in 0..RANDOM_GRAPH_DERIVATIONS {
+                let build = db
+                    .shared_build(&random_graph_derivation(derivation))
+                    .await
+                    .id;
+                wanted.extend(
+                    (0..RANDOM_GRAPH_DERIVATIONS).map(|input| (build, random_graph_hash(input))),
+                );
+            }
+            compare_with_full_walk(&conn, &wanted, &mut answers).await;
+            for _ in 0..3 {
+                let path = random_graph_hash(random.random_range(0..RANDOM_GRAPH_DERIVATIONS / 2));
+                db.execute(&format!(
+                    "UPDATE cached_path SET hash = 'withdrawn' WHERE hash = '{path}'"
+                ))
+                .await;
+                compare_with_full_walk(&conn, &wanted, &mut answers).await;
+                db.execute(&format!(
+                    "UPDATE cached_path SET hash = '{path}' WHERE hash = 'withdrawn'"
+                ))
+                .await;
+                compare_with_full_walk(&conn, &wanted, &mut answers).await;
+            }
+            let isolated = isolated_projects_transaction(&conn).await;
+            compare_with_full_walk(&isolated, &wanted, &mut RandomGraphAnswers::default()).await;
+            isolated.rollback().await.expect("a rollback");
+            db.finish().await;
+        }
+        assert!(
+            answers.best_copy > 100
+                && answers.lower_ranked_copy > 100
+                && answers.closure_walks > 100
+                && answers.refused > 100,
+            "The random graphs must contain every kind of answer: {answers:?}"
         );
     }
 }
