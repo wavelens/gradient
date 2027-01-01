@@ -807,6 +807,21 @@ fn build_shared_build_derivation_direct_build_time_dependency_output_store_path_
     )
 }
 
+pub(crate) fn derivation_has_direct_dependency_output_with_store_path_hash_sql(
+    derivation: &str,
+    store_path_hash: &str,
+) -> String {
+    format!(
+        "EXISTS (SELECT 1 FROM derivation_output direct_input_output \
+                 JOIN derivation_dependency direct_input \
+                   ON direct_input.dependency = direct_input_output.derivation \
+                  AND (direct_input.dependency_outputs IS NULL \
+                       OR direct_input_output.name = ANY(direct_input.dependency_outputs)) \
+                 WHERE direct_input.derivation = {derivation} \
+                   AND direct_input_output.hash = {store_path_hash})"
+    )
+}
+
 pub(crate) fn shared_build_input_closure_store_path_hashes_sql(
     shared_build_ids_sql: &str,
 ) -> String {
