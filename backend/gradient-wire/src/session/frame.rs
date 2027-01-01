@@ -189,7 +189,6 @@ impl WireMessage for ClientMessage {
                 self,
                 ClientMessage::UploadChunk { .. }
                     | ClientMessage::UploadOutputs { .. }
-                    | ClientMessage::NarRequestResume { .. }
                     | ClientMessage::LogChunk { .. }
             )
     }
@@ -1681,6 +1680,26 @@ mod writer_tests {
             }));
         }
         written
+    }
+
+    #[tokio::test]
+    async fn a_resumed_download_and_its_later_cancel_keep_their_order_before_large_messages() {
+        let (job_id, store_path) = ("early:1".to_owned(), "/nix/store/aaa-foo".to_owned());
+        let resume = ClientMessage::NarRequestResume {
+            job_id: job_id.clone(),
+            store_path: store_path.clone(),
+            received_bytes: 1,
+            stream_token: "t".into(),
+        };
+        let cancel = ClientMessage::CancelNarTransfer { job_id, store_path };
+        let mut sent = vec![upload_request("build", 1)];
+        sent.extend((0..8).map(|offset| upload_chunk(1, offset)));
+        sent.extend([resume.clone(), cancel.clone()]);
+
+        let written = written_order(&sent).await;
+
+        assert_eq!(written[..3], [upload_request("build", 1), resume, cancel]);
+        assert_eq!(written.len(), sent.len());
     }
 
     #[tokio::test]
