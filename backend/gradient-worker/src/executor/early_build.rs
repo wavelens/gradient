@@ -1310,6 +1310,31 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn normal_build_output_still_held_after_wait_limit_returns_error_not_failed_attempt() {
+        let test = EarlyBuildTest::new().await;
+        let untrusted_outputs = &test.executor.store.untrusted_outputs;
+        let _early_build = untrusted_outputs.claim(&[target_output()]).await.unwrap();
+        test.fixture.mark_store_path_valid(&target_output());
+        let build = build_of_target_with_input(B_OUT);
+        let (mut updater, mut gc_handles) = (test.updater(), Vec::new());
+        let mut abort = AbortSignal::never();
+
+        let result = test
+            .executor
+            .build_locally(&build, &mut updater, &mut abort, &mut gc_handles)
+            .await;
+
+        let error = result.map(|outputs| outputs.len()).unwrap_err();
+        assert!(
+            matches!(
+                ReturnJobError::find_error_in_chain(&error),
+                Some(ReturnJobError::StorePathStillHeld(path)) if *path == target_output()
+            ),
+            "{error:#}"
+        );
+    }
+
+    #[tokio::test]
     async fn connections_of_a_replaced_pool_close_as_soon_as_they_are_returned() {
         let test = EarlyBuildTest::new().await;
         test.stop_after_early_build().await;

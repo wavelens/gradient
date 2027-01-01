@@ -976,8 +976,8 @@ impl JobExecutor {
                 .store
                 .untrusted_outputs
                 .wait_for_unused_early_build_store_paths(&built_paths)
-                .await
-                .is_ok_and(|untrusted| untrusted.is_empty())
+                .await?
+                .is_empty()
         {
             return Err(build::BuildError::transient(anyhow::anyhow!(
                 "nix-daemon returned outputs from an earlier build that never committed its inputs. Rerun the build."
