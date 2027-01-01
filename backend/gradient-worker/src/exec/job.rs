@@ -103,13 +103,13 @@ pub trait ExecReport: Send {
 impl ExecReport for JobUpdater {
     fn output_upload(&self, path: String, file: PathBuf, size: u64) -> OutputUpload {
         let uploads = self.uploads.clone();
-        let job_id = self.job_id.clone();
+        let job = self.upload_job();
         Box::pin(async move {
             let object = UploadObject::ExecOutput {
-                job: exec_job_of(&job_id).to_owned(),
+                job: exec_job_of(&job.job_id).to_owned(),
                 path,
             };
-            push_exec_output(&uploads, &job_id, object, &file, size).await
+            push_exec_output(&uploads, &job, object, &file, size).await
         })
     }
 

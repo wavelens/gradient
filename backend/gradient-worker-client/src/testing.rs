@@ -14,15 +14,24 @@ use gradient_wire::messages::{
 use gradient_wire::session::handshake::HandshakeResult;
 use gradient_wire::testing::{MockProtoServer, MockServerConn, SCRIPT_TIMEOUT};
 use gradient_wire::types::UploadedNar;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 
 use crate::connection::handshake::perform_handshake;
 use crate::connection::reconnecting::ReconnectingWriter;
 use crate::connection::{ProtoConnection, ProtoReader, ProtoWriter, WriterFlush};
+use crate::correlation::AssignmentHandle;
 use crate::nar::{NarSource, upload_nar};
 use crate::nar_recv::NarReceiver;
-use crate::upload::UploadClient;
+use crate::upload::{UploadClient, UploadJob};
+
+pub fn upload_job(job_id: &str) -> UploadJob {
+    UploadJob {
+        job_id: job_id.to_owned(),
+        assignment_id: AssignmentHandle::new(String::new()),
+        output_reported: None,
+    }
+}
 
 pub struct PeerSpec {
     pub id: String,
@@ -170,11 +179,17 @@ impl ProtoPeer {
 
     pub async fn upload_outputs(
         &self,
-        job_id: &str,
+        assignment: &Assignment,
+        built_before_input_confirmation: bool,
         nars: Vec<UploadedNar>,
     ) -> Result<Vec<(String, String)>> {
         self.frames.to_server.fetch_add(1, Ordering::Relaxed);
-        self.uploads.upload_outputs(job_id, nars).await
+        let job = UploadJob {
+            job_id: assignment.job_id.clone(),
+            assignment_id: AssignmentHandle::new(assignment.assignment_id.clone()),
+            output_reported: built_before_input_confirmation.then(|| watch::channel(false).1),
+        };
+        self.uploads.upload_outputs(&job, nars).await
     }
 
     pub async fn recv_until<T>(
@@ -253,9 +268,15 @@ impl ProtoPeer {
             deriver: None,
             ca: None,
         };
-        upload_nar(&self.uploads, job_id, store_path, &source, &mut |_| {})
-            .await
-            .map(drop)
+        upload_nar(
+            &self.uploads,
+            &upload_job(job_id),
+            store_path,
+            &source,
+            &mut |_| {},
+        )
+        .await
+        .map(drop)
     }
 
     pub async fn pull_nar(&self, job_id: &str, store_path: &str) -> Result<Vec<u8>> {

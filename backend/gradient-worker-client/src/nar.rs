@@ -21,7 +21,7 @@ use crate::nar_send_compressed::{
     CompressionSemaphores, ExpectedUploadedNar, NarCompression, NarSourceError,
     UncompressedNarSource, spawn_nar_packing,
 };
-use crate::upload::{Upload, UploadClient};
+use crate::upload::{Upload, UploadClient, UploadJob};
 use gradient_wire::constants::BULK_CHUNK_SIZE;
 use gradient_wire::types::{
     CompletedMultipart, GrantTarget, JobPhase, NarUploadMetadata, UploadMetadata, UploadObject,
@@ -161,7 +161,7 @@ pub enum UploadEvent {
 
 pub async fn upload_nar(
     uploads: &UploadClient,
-    job_id: &str,
+    job: &UploadJob,
     store_path: &str,
     source: &NarSource<'_>,
     events: &mut (dyn FnMut(UploadEvent) + Send),
@@ -171,7 +171,7 @@ pub async fn upload_nar(
         nar.wait_until_upload_can_start().await?;
         events(UploadEvent::WaitForDownload(false));
         let start_count = nar.start_count();
-        let uploaded = upload_nar_once(uploads, job_id, store_path, source, events).await;
+        let uploaded = upload_nar_once(uploads, job, store_path, source, events).await;
         let Err(e) = uploaded else {
             return uploaded;
         };
@@ -190,7 +190,7 @@ pub async fn upload_nar(
             "The download took too long or restarted from its first byte during the upload. The upload can now restart from the complete file."
         );
     }
-    upload_nar_once(uploads, job_id, store_path, source, events).await
+    upload_nar_once(uploads, job, store_path, source, events).await
 }
 
 fn can_repeat_upload_from_file(error: &anyhow::Error, download_started_again: bool) -> bool {
@@ -204,7 +204,7 @@ fn can_repeat_upload_from_file(error: &anyhow::Error, download_started_again: bo
 
 async fn upload_nar_once(
     uploads: &UploadClient,
-    job_id: &str,
+    job: &UploadJob,
     store_path: &str,
     source: &NarSource<'_>,
     events: &mut (dyn FnMut(UploadEvent) + Send),
@@ -218,7 +218,7 @@ async fn upload_nar_once(
         Some(size) => size,
         None => measure_nar(&store_path).await?,
     };
-    let mut upload = uploads.start(job_id, object, nar_size).await?;
+    let mut upload = uploads.start(job, object, nar_size).await?;
     let mut before_grant = Some(uploads.spawn_nar_packing(nar.clone(), nar_size));
     while let Some((request_id, target)) = upload.next_grant().await? {
         events(UploadEvent::Granted);
@@ -545,6 +545,7 @@ mod tests {
         };
         Ok((compressed, meta))
     }
+    use crate::testing::upload_job;
     use gradient_wire::testing::MockProtoServer;
     use gradient_wire::testing::ServedUpload;
     use std::time::Duration;
@@ -633,7 +634,7 @@ mod tests {
             async |uploads| {
                 upload_nar(
                     uploads,
-                    "job-small-chunks",
+                    &upload_job("job-small-chunks"),
                     &path,
                     &NarSource::Path { meta: None },
                     &mut |_| {},
@@ -683,7 +684,7 @@ mod tests {
             async |uploads| {
                 upload_nar(
                     uploads,
-                    "job-123",
+                    &upload_job("job-123"),
                     &path,
                     &NarSource::Path { meta: Some(&meta) },
                     &mut |_| {},
@@ -714,7 +715,10 @@ mod tests {
             GrantTarget::Passthrough { resume_offset: 0 },
             async |uploads| {
                 let source = NarSource::Path { meta: None };
-                upload_nar(uploads, "job-read", &path, &source, &mut |e| events.push(e)).await
+                upload_nar(uploads, &upload_job("job-read"), &path, &source, &mut |e| {
+                    events.push(e)
+                })
+                .await
             },
         )
         .await;
@@ -745,7 +749,7 @@ mod tests {
             async |uploads| {
                 upload_nar(
                     uploads,
-                    "job-123",
+                    &upload_job("job-123"),
                     &path,
                     &NarSource::Path { meta: None },
                     &mut |_| {},
@@ -784,7 +788,7 @@ mod tests {
             async |uploads| {
                 upload_nar(
                     uploads,
-                    "job-tail",
+                    &upload_job("job-tail"),
                     &path,
                     &NarSource::Path { meta: None },
                     &mut |_| {},
@@ -830,7 +834,7 @@ mod tests {
                 };
                 upload_nar(
                     uploads,
-                    "job-resume",
+                    &upload_job("job-resume"),
                     &store_path("r"),
                     &source,
                     &mut |_| {},
@@ -897,7 +901,7 @@ mod tests {
             async |uploads| {
                 upload_nar(
                     uploads,
-                    "job-xyz",
+                    &upload_job("job-xyz"),
                     &path,
                     &NarSource::Path { meta: None },
                     &mut |_| {},
@@ -949,7 +953,7 @@ mod tests {
         let served = served(GrantTarget::Multipart(grant), async |uploads| {
             upload_nar(
                 uploads,
-                "job-multipart",
+                &upload_job("job-multipart"),
                 &path,
                 &NarSource::Path { meta: None },
                 &mut |_| {},
@@ -991,7 +995,7 @@ mod tests {
 
         let result = upload_nar(
             &uploads,
-            "job-meta",
+            &upload_job("job-meta"),
             &path,
             &NarSource::Path {
                 meta: Some(&Unreachable),
@@ -1018,7 +1022,14 @@ mod tests {
                     deriver: None,
                     ca: None,
                 };
-                upload_nar(uploads, "job-raw", &store_path("raw"), &source, &mut |_| {}).await
+                upload_nar(
+                    uploads,
+                    &upload_job("job-raw"),
+                    &store_path("raw"),
+                    &source,
+                    &mut |_| {},
+                )
+                .await
             },
         )
         .await;
@@ -1077,9 +1088,15 @@ mod tests {
             ca: None,
         };
 
-        let uploaded = upload_nar(&uploads, "job", &store_path("early"), &source, &mut |_| {})
-            .await
-            .unwrap();
+        let uploaded = upload_nar(
+            &uploads,
+            &upload_job("job"),
+            &store_path("early"),
+            &source,
+            &mut |_| {},
+        )
+        .await
+        .unwrap();
         pump.abort();
         let served = script.await.unwrap();
 
@@ -1162,9 +1179,15 @@ mod tests {
             ca: None,
         };
 
-        upload_nar(&uploads, "job", &store_path("slow"), &source, &mut |_| {})
-            .await
-            .unwrap();
+        upload_nar(
+            &uploads,
+            &upload_job("job"),
+            &store_path("slow"),
+            &source,
+            &mut |_| {},
+        )
+        .await
+        .unwrap();
         pump.abort();
 
         let served = script.await.unwrap();
@@ -1233,7 +1256,7 @@ mod tests {
 
         let uploaded = upload_nar(
             &uploads,
-            "job-sizes",
+            &upload_job("job-sizes"),
             &store_path("sizes"),
             &source,
             &mut |_| {},
@@ -1266,7 +1289,7 @@ mod tests {
                 };
                 upload_nar(
                     uploads,
-                    "job-ca",
+                    &upload_job("job-ca"),
                     &store_path("hello-2.12"),
                     &source,
                     &mut |_| {},
@@ -1297,7 +1320,7 @@ mod tests {
                 };
                 upload_nar(
                     uploads,
-                    "job-verbatim",
+                    &upload_job("job-verbatim"),
                     &store_path("verbatim"),
                     &source,
                     &mut |_| {},

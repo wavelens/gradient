@@ -26,7 +26,7 @@ use gradient_storage::eval_cache_segment::{
 };
 use gradient_storage::{PartialStore, PartialWriter, StorageTarget, exec_output_key, upload_lease};
 use gradient_types::exec::{ContinueFileError, MAX_CONTINUE_FILE_BYTES};
-use gradient_types::ids::{CacheId, ProjectId, WorkerConnectionId};
+use gradient_types::ids::{CacheId, DispatchedJobId, ProjectId, WorkerConnectionId};
 use gradient_types::{StorePath, StorePathMapper};
 use gradient_wire::messages::ServerMessage;
 use gradient_wire::types::{
@@ -38,7 +38,7 @@ use tracing::warn;
 use uuid::Uuid;
 
 use super::SessionHandles;
-use super::inbound::InboundContext;
+use super::inbound::{InboundContext, UploadAssignment};
 use super::socket::{ProtoWriter, send_server_msg};
 use super::store_paths::outbound_message;
 use output_bytes::{InFlightOutputBytes, OutputByteReservation};
@@ -79,14 +79,15 @@ fn partial_token(key: &ObjectKey) -> String {
 
 impl InboundContext<'_> {
     #[tracing::instrument(level = "debug", skip_all)]
-    pub(super) async fn on_upload_request(
+    pub(super) async fn on_assigned_upload_request(
         &mut self,
-        job_id: String,
+        assignment: UploadAssignment,
         request_id: u64,
         object: UploadObject,
         size: u64,
         uploads: &mut UploadSession,
     ) {
+        let job_id = assignment.job_id.clone();
         let Some(project) = self.active.session_project(&job_id) else {
             return self
                 .settle(
@@ -179,7 +180,7 @@ impl InboundContext<'_> {
                 }
             }
         };
-        let early_upload = if self.active.upload_waiter(&job_id).must_wait() {
+        let early_upload = if assignment.outputs_reported.must_wait() {
             let Some(reservation) = uploads.admission.reserve_early_upload(1, size) else {
                 let reason = EARLY_UPLOAD_LIMIT_REACHED.to_owned();
                 let refusal = UploadOutcome::EarlyUploadLimitReached { reason };
@@ -199,7 +200,7 @@ impl InboundContext<'_> {
         }
         let priority = gradient_wire::messages::is_small_upload(size);
         let queued = Queued {
-            job_id,
+            assignment,
             project,
             object,
             segment_cache,
@@ -282,7 +283,7 @@ impl InboundContext<'_> {
                     Granted {
                         key,
                         segment_cache: queued.segment_cache,
-                        job_id: queued.job_id,
+                        assignment: queued.assignment,
                         project: queued.project,
                         object: queued.object,
                         size: queued.size,
@@ -383,7 +384,7 @@ impl InboundContext<'_> {
         };
         if self
             .active
-            .unapproved_fork_evaluation_id(&queued.job_id)
+            .unapproved_fork_evaluation_id(&queued.assignment.job_id)
             .is_some()
         {
             return false;
@@ -520,6 +521,11 @@ impl InboundContext<'_> {
         let Some(metadata) = granted.finished else {
             return;
         };
+        let UploadAssignment {
+            job_id,
+            id,
+            outputs_reported,
+        } = granted.assignment;
         let c = commit::Commit {
             scheduler: Arc::clone(self.scheduler),
             writer: self.writer.clone(),
@@ -527,17 +533,16 @@ impl InboundContext<'_> {
             peer_id: self.peer_id.to_owned(),
             request_id,
             project: granted.project,
-            dispatched_job: self.active.assignment_id(&granted.job_id),
-            fork_evaluation_id: self.active.unapproved_fork_evaluation_id(&granted.job_id),
+            dispatched_job: id,
+            fork_evaluation_id: self.active.unapproved_fork_evaluation_id(&job_id),
             active: self.active.clone(),
-            job_id: granted.job_id.clone(),
             key: granted.key,
             segment_cache: granted.segment_cache,
             object: match granted.object {
                 UploadObject::Nar { store_path } => commit::CommittedUpload::Nar {
                     deriver_decision: self
                         .active
-                        .deriver_decision_for_job_upload(&granted.job_id, &store_path),
+                        .deriver_decision_for_job_upload(&job_id, &store_path),
                     store_path,
                 },
                 other => commit::CommittedUpload::Other(other),
@@ -548,7 +553,8 @@ impl InboundContext<'_> {
             permit: granted.permit,
             output_byte_reservation: granted.output_byte_reservation,
             early_upload: granted.early_upload,
-            outputs_reported: self.active.upload_waiter(&granted.job_id),
+            outputs_reported,
+            job_id,
         };
         self.handles.db.shutdown.spawn(commit::run(c));
     }
@@ -556,21 +562,30 @@ impl InboundContext<'_> {
     #[tracing::instrument(level = "debug", skip_all)]
     pub(super) async fn on_upload_outputs(
         &mut self,
-        job_id: String,
+        assignment: Result<UploadAssignment, UploadOutcome>,
         request_id: u64,
         nars: Vec<UploadedNar>,
         mapper: StorePathMapper,
         uploads: &mut UploadSession,
     ) {
         let writer = self.writer.clone();
-        let Some(project) = self.active.session_project(&job_id) else {
+        let assignment = match assignment {
+            Ok(assignment) => assignment,
+            Err(refusal) => {
+                let reason = upload_outputs::rejection_reason(refusal).unwrap_or_default();
+                let rejected = reject_outputs_with_reason(&nars, &reason);
+                return send_upload_path_results(&writer, request_id, rejected, &mapper).await;
+            }
+        };
+        let job_id = &assignment.job_id;
+        let Some(project) = self.active.session_project(job_id) else {
             let reason = format!("This session does not run job {job_id}.");
             let rejected = reject_outputs_with_reason(&nars, &reason);
             return send_upload_path_results(&writer, request_id, rejected, &mapper).await;
         };
-        let outputs_reported = self.active.upload_waiter(&job_id);
         let bytes = nars.iter().map(|nar| nar.data.len() as u64).sum();
-        let early_upload = outputs_reported
+        let early_upload = assignment
+            .outputs_reported
             .must_wait()
             .then(|| uploads.admission.reserve_early_upload(nars.len(), bytes));
         if matches!(early_upload, Some(None)) {
@@ -582,7 +597,7 @@ impl InboundContext<'_> {
         for nar in nars {
             let size = nar.data.len() as u64;
             match self
-                .admit_nar_upload_by_declared_size(&job_id, project, size, uploads)
+                .admit_nar_upload_by_declared_size(job_id, project, size, uploads)
                 .await
             {
                 Some(refusal) => rejected.extend(
@@ -601,7 +616,7 @@ impl InboundContext<'_> {
             mapper,
         };
         self.handles.db.shutdown.spawn(async move {
-            let refused = task.verify_and_store_nars(&job_id, admitted, outputs_reported);
+            let refused = task.verify_and_store_nars(assignment, admitted);
             rejected.extend(refused.await);
             drop(early_upload);
             send_upload_path_results(&writer, request_id, rejected, &task.mapper).await;
@@ -688,9 +703,14 @@ impl InboundContext<'_> {
         Ok(Some(in_flight_output_bytes.reserve_bytes(exec_job, size)))
     }
 
-    pub(super) async fn forget_uploads(&mut self, job_id: &str, uploads: &mut UploadSession) {
+    pub(super) async fn forget_uploads(
+        &mut self,
+        job_id: &str,
+        assignment_id: Option<DispatchedJobId>,
+        uploads: &mut UploadSession,
+    ) {
         uploads.upload_storage_by_job_id.remove(job_id);
-        for (id, granted) in uploads.table.forget_job(job_id) {
+        for (id, granted) in uploads.table.forget_job(job_id, assignment_id) {
             uploads.admission.cancel(id);
             if let Some(granted) = granted {
                 abandon_transfer(&self.handles.db, &granted.key, granted.transfer).await;
@@ -937,11 +957,11 @@ impl InboundContext<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::handler::inbound::ActiveJob;
     use crate::handler::inbound::fixture::{
-        JOB, TestSession, decode, pending_build,
+        JOB, TestSession, current_assignment, decode, job_waiting_for_output, pending_build,
         pending_build_job_for_project_with_output_store_paths, pending_exec,
     };
+    use crate::handler::inbound::{ActiveJob, UPLOAD_FROM_EARLIER_ASSIGNMENT};
     use gradient_fixtures::mock::{empty_db, mock_db};
     use gradient_scheduler::jobs::PendingJob;
     use gradient_test_support::state::test_state;
@@ -950,6 +970,21 @@ mod tests {
     use gradient_types::ids::ExecJobAttemptId;
     use gradient_wire::messages::{ClientMessage, SMALL_UPLOAD_BYTES};
     use gradient_wire::types::CONTINUE_OUTPUT;
+
+    impl InboundContext<'_> {
+        async fn on_upload_request(
+            &mut self,
+            job_id: String,
+            request_id: u64,
+            object: UploadObject,
+            size: u64,
+            uploads: &mut UploadSession,
+        ) {
+            let assignment = current_assignment(self.active, &job_id);
+            self.on_assigned_upload_request(assignment, request_id, object, size, uploads)
+                .await;
+        }
+    }
 
     fn nar(c: char) -> UploadObject {
         UploadObject::Nar {
@@ -1021,8 +1056,6 @@ mod tests {
 
     #[tokio::test]
     async fn an_early_upload_over_the_limit_is_refused_until_the_output_report() {
-        use crate::handler::inbound::fixture::job_waiting_for_output;
-        use gradient_types::ids::DispatchedJobId;
         use gradient_wire::types::NarUploadMetadata;
 
         let state = test_state(unknown_path());
@@ -1061,8 +1094,14 @@ mod tests {
         };
         let mapper =
             StorePathMapper::for_cache(Arc::new(gradient_types::IdentityMapping), CacheId::nil());
-        ctx.on_upload_outputs(JOB.into(), 3, vec![bundled], mapper, uploads)
-            .await;
+        ctx.on_upload_outputs(
+            Ok(current_assignment(ctx.active, JOB)),
+            3,
+            vec![bundled],
+            mapper,
+            uploads,
+        )
+        .await;
         let ServerMessage::UploadPathResults { rejected, .. } = decode(sent.try_recv().unwrap())
         else {
             panic!("the bundle gets its answer")
@@ -1077,8 +1116,162 @@ mod tests {
 
         let (other, _admitted) = state.memory.upload_admission.open_session("other");
         assert!(other.reserve_early_upload(1, u64::MAX / 2 + 2).is_none());
-        ctx.forget_uploads(JOB, uploads).await;
+        ctx.forget_uploads(JOB, Some(assignment), uploads).await;
         assert!(other.reserve_early_upload(1, u64::MAX / 2 + 2).is_some());
+    }
+
+    fn upload_request(assignment_id: &str, early: bool, request_id: u64) -> ClientMessage {
+        ClientMessage::UploadRequest {
+            job_id: JOB.into(),
+            assignment_id: assignment_id.to_owned(),
+            built_before_input_confirmation: early,
+            request_id,
+            object: nar('f'),
+            size: 64,
+        }
+    }
+
+    fn assigned_build(
+        assignment_id: DispatchedJobId,
+        project: ProjectId,
+        waits_for_output_report: bool,
+    ) -> ActiveJob {
+        let mut job = job_waiting_for_output(assignment_id).remove(JOB).unwrap();
+        let UploadObject::Nar { store_path } = nar('f') else {
+            unreachable!()
+        };
+        job.pending =
+            pending_build_job_for_project_with_output_store_paths(project, &[&store_path]);
+        job.outputs_reported = job.outputs_reported.filter(|_| waits_for_output_report);
+        job
+    }
+
+    #[tokio::test]
+    async fn an_early_upload_is_never_recorded_for_the_next_assignment_of_its_job() {
+        use super::commit::tests::{
+            build_upload_metadata_with_matching_nar_hash_and_size,
+            state_with_project_and_running_graph,
+        };
+        use sea_orm::EntityTrait as _;
+
+        let (db, state, project, _secret) = state_with_project_and_running_graph(|s| s).await;
+        let (mut session, mut sent, mut admitted) = TestSession::new(&state).await;
+        let withdrawn = DispatchedJobId::now_v7();
+        let early = assigned_build(withdrawn, project, true);
+        session.active.insert(JOB.into(), early);
+        let (mut ctx, uploads) = session.split();
+        let nar_bytes = gradient_util::nar::single_file_nar(b"early", false);
+        let (data, metadata) = build_upload_metadata_with_matching_nar_hash_and_size(&nar_bytes);
+        ctx.handle(upload_request(&withdrawn.to_string(), true, 1), uploads)
+            .await;
+        ctx.admit_upload_and_wait(admitted.recv().await.unwrap(), uploads)
+            .await;
+        let _grant = sent.try_recv().unwrap();
+
+        let next = assigned_build(DispatchedJobId::now_v7(), project, false);
+        ctx.active.insert(JOB.into(), next);
+        ctx.on_upload_chunk(1, 0, &data, true, uploads).await;
+        let finished = ClientMessage::UploadFinished {
+            request_id: 1,
+            metadata: metadata.clone(),
+        };
+        ctx.handle(finished, uploads).await;
+        let UploadMetadata::Nar(metadata) = metadata else {
+            unreachable!()
+        };
+        let bundle = ClientMessage::UploadOutputs {
+            job_id: JOB.into(),
+            assignment_id: withdrawn.to_string(),
+            built_before_input_confirmation: true,
+            request_id: 2,
+            nars: vec![UploadedNar {
+                store_path: format!("/nix/store/{}-p", "f".repeat(32)),
+                data: data.into(),
+                metadata: *metadata,
+            }],
+        };
+        ctx.handle(bundle, uploads).await;
+
+        for _ in 0..2 {
+            let answer = tokio::time::timeout(Duration::from_secs(60), sent.recv());
+            match decode(answer.await.expect("the server answers").unwrap()) {
+                ServerMessage::UploadCommitted {
+                    request_id: 1,
+                    outcome: UploadOutcome::Rejected { .. },
+                } => {}
+                ServerMessage::UploadPathResults {
+                    request_id: 2,
+                    rejected,
+                } => assert_eq!(rejected[0].1, UPLOAD_FROM_EARLIER_ASSIGNMENT),
+                other => panic!("{other:?}"),
+            }
+        }
+        let recorded = gradient_entity::cached_path::Entity::find()
+            .all(&state.db().worker_db)
+            .await
+            .unwrap();
+        assert_eq!(recorded.len(), 0);
+        db.finish().await;
+    }
+
+    #[tokio::test]
+    async fn only_upload_requests_of_the_current_assignment_are_accepted() {
+        enum Answer {
+            Admitted,
+            Retry,
+            UploadAfterOutputReport,
+        }
+        let current = DispatchedJobId::now_v7();
+        let (current_id, earlier_id) = (current.to_string(), DispatchedJobId::now_v7().to_string());
+        let requests = [
+            (current_id.as_str(), false, false, Answer::Admitted),
+            (current_id.as_str(), true, true, Answer::Admitted),
+            (earlier_id.as_str(), true, false, Answer::Retry),
+            (earlier_id.as_str(), true, true, Answer::Retry),
+            (earlier_id.as_str(), false, false, Answer::Retry),
+            ("", false, false, Answer::Admitted),
+            ("", false, true, Answer::Retry),
+            ("", true, true, Answer::Retry),
+            (
+                current_id.as_str(),
+                true,
+                false,
+                Answer::UploadAfterOutputReport,
+            ),
+        ];
+        for (stated, early, waits_for_output_report, expected) in requests {
+            let state = test_state(unknown_path());
+            let (mut session, mut sent, mut admitted) = TestSession::new(&state).await;
+            let job = assigned_build(current, ProjectId::now_v7(), waits_for_output_report);
+            session.active.insert(JOB.into(), job);
+            let (mut ctx, uploads) = session.split();
+
+            ctx.handle(upload_request(stated, early, 1), uploads).await;
+
+            let refusal = sent.try_recv().ok().map(decode);
+            let as_expected = match (&refusal, expected) {
+                (None, Answer::Admitted) => admitted.try_recv().is_ok(),
+                (
+                    Some(ServerMessage::UploadCommitted {
+                        outcome: UploadOutcome::Retry { reason },
+                        ..
+                    }),
+                    Answer::Retry,
+                ) => reason == UPLOAD_FROM_EARLIER_ASSIGNMENT,
+                (
+                    Some(ServerMessage::UploadCommitted {
+                        outcome: UploadOutcome::EarlyUploadLimitReached { .. },
+                        ..
+                    }),
+                    Answer::UploadAfterOutputReport,
+                ) => true,
+                _ => false,
+            };
+            assert!(
+                as_expected,
+                "{stated:?} early={early} waits={waits_for_output_report}: {refusal:?}"
+            );
+        }
     }
 
     async fn open_passthrough_for_nar_of_size(

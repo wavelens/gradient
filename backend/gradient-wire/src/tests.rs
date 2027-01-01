@@ -384,6 +384,8 @@ fn an_exec_output_upload_and_the_job_names_cross_the_wire() {
     let newest = *PROTO_VERSIONS.end();
     let request = ClientMessage::UploadRequest {
         job_id: "exec:x".into(),
+        assignment_id: "d-1".into(),
+        built_before_input_confirmation: true,
         request_id: 1,
         object: UploadObject::ExecOutput {
             job: "x".into(),
@@ -1839,6 +1841,8 @@ fn upload_outputs_round_trip_from_job_limits_since() {
     let since = JOB_LIMITS_SINCE;
     let upload = ClientMessage::UploadOutputs {
         job_id: "build:b".into(),
+        assignment_id: String::new(),
+        built_before_input_confirmation: false,
         request_id: 7,
         nars: vec![UploadedNar {
             store_path: "/nix/store/a-x".into(),

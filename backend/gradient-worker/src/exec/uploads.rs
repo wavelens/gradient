@@ -226,6 +226,7 @@ mod tests {
     use gradient_wire::messages::{ClientMessage, ServerMessage};
     use gradient_wire::types::{GrantTarget, UploadObject, UploadOutcome};
     use gradient_worker_client::connection::reconnecting::ReconnectingWriter;
+    use gradient_worker_client::testing::upload_job;
     use gradient_worker_client::upload::UploadClient;
 
     use crate::proto::job::push_exec_output;
@@ -350,7 +351,7 @@ mod tests {
                     job: "j".into(),
                     path,
                 };
-                push_exec_output(&client, "exec:j", object, &file, size).await
+                push_exec_output(&client, &upload_job("exec:j"), object, &file, size).await
             })
         });
 

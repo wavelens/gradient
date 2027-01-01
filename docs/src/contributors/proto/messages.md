@@ -84,11 +84,11 @@ The message definitions live in `backend/gradient-wire/src/messages` and cover e
 | `EvalCachePull` | Requests the evaluation cache segments not applied yet | `job_id`, `fingerprint`, `applied` (since 38) |
 | `CacheQuery` | Performs a bulk cache lookup | `job_id`, `query_id`, `paths`, `mode`, `nar_sizes`, `external` |
 | `QueryKnownDerivations` | Queries the `.drv` files the server knows to shorten the search. A query with `entry_point_attributes` (version 80 and later) queries the entry points of the evaluation the server saved | `job_id`, `query_id`, `drv_paths`, `entry_point_attributes` (since 80) |
-| `UploadRequest` | Requests an upload slot for a NAR (`UploadObject::Nar`) or an evaluation cache segment (`UploadObject::EvalCacheSegment`, since 38) | `job_id`, `request_id`, `object`, `size` |
+| `UploadRequest` | Requests an upload slot for a NAR (`UploadObject::Nar`) or an evaluation cache segment (`UploadObject::EvalCacheSegment`, since 38) | `job_id`, `assignment_id`, `built_before_input_confirmation` (since 80), `request_id`, `object`, `size` |
 | `UploadChunk` (bulk) | Streams upload bytes through the server | `request_id`, `data`, `offset`, `is_final` |
 | `UploadFinished` | Marks an upload done and carries NAR metadata | `request_id`, `metadata` |
 | `UploadCancel` | Cancels an upload in progress | `request_id` |
-| `UploadOutputs` (bulk) | Upload compressed output NARs in one message. Each NAR: 1 MiB limit. Whole message: 4 MiB limit (since 75). | `job_id`, `request_id`, `nars` |
+| `UploadOutputs` (bulk) | Upload compressed output NARs in one message. Each NAR: 1 MiB limit. Whole message: 4 MiB limit (since 75). | `job_id`, `assignment_id`, `built_before_input_confirmation` (since 80), `request_id`, `nars` |
 | `ImportRequest` (bulk) | Tell the server to build the listed derivations now for the evaluation. Uses the bulk lane. Reaches the server only after the earlier `EvalResult` batch that reported the same derivations. Sent again with the same `request_id` after 5 minutes without a reply | `job_id`, `request_id`, `drv_paths` |
 | `InputRequest` | Asks for an input missing from the store and the cache, because the evaluation needs the input | `job_id`, `request_id`, `request` |
 | `InputFetchProgress` | Reports download bytes of a `FetchInput` | `fetch_id`, `bytes_done`, `bytes_total` |

@@ -9,9 +9,10 @@ use std::time::{Duration, Instant};
 
 use gradient_storage::PartialWriter;
 use gradient_storage::admission::{ObjectKey, UploadPermit, UploadReservation};
-use gradient_types::ids::{CacheId, ProjectId};
+use gradient_types::ids::{CacheId, DispatchedJobId, ProjectId};
 use gradient_wire::types::{UploadMetadata, UploadObject};
 
+use super::super::inbound::UploadAssignment;
 use super::output_bytes::OutputByteReservation;
 
 pub(in crate::handler) enum Transfer {
@@ -82,7 +83,7 @@ pub(in crate::handler) enum UploadedStorePathDeriverChoice {
 }
 
 pub(in crate::handler) struct Queued {
-    pub job_id: String,
+    pub assignment: UploadAssignment,
     pub project: ProjectId,
     pub object: UploadObject,
     pub segment_cache: Option<CacheId>,
@@ -94,7 +95,7 @@ pub(in crate::handler) struct Queued {
 pub(in crate::handler) struct Granted {
     pub key: ObjectKey,
     pub segment_cache: Option<CacheId>,
-    pub job_id: String,
+    pub assignment: UploadAssignment,
     pub project: ProjectId,
     pub object: UploadObject,
     pub size: u64,
@@ -109,15 +110,15 @@ pub(in crate::handler) struct Granted {
 }
 
 enum Entry {
-    Queued(Queued),
+    Queued(Box<Queued>),
     Granted(Box<Granted>),
 }
 
 impl Entry {
-    fn job_id(&self) -> &str {
+    fn assignment(&self) -> &UploadAssignment {
         match self {
-            Entry::Queued(q) => &q.job_id,
-            Entry::Granted(g) => &g.job_id,
+            Entry::Queued(q) => &q.assignment,
+            Entry::Granted(g) => &g.assignment,
         }
     }
 }
@@ -132,7 +133,7 @@ impl UploadTable {
         if self.entries.contains_key(&id) {
             return false;
         }
-        self.entries.insert(id, Entry::Queued(queued));
+        self.entries.insert(id, Entry::Queued(Box::new(queued)));
         true
     }
 
@@ -145,7 +146,7 @@ impl UploadTable {
 
     pub(in crate::handler) fn take_queued(&mut self, id: u64) -> Option<Queued> {
         match self.entries.remove(&id)? {
-            Entry::Queued(q) => Some(q),
+            Entry::Queued(q) => Some(*q),
             granted => {
                 self.entries.insert(id, granted);
                 None
@@ -181,11 +182,19 @@ impl UploadTable {
         }
     }
 
-    pub(in crate::handler) fn forget_job(&mut self, job_id: &str) -> Vec<(u64, Option<Granted>)> {
+    pub(in crate::handler) fn forget_job(
+        &mut self,
+        job_id: &str,
+        assignment_id: Option<DispatchedJobId>,
+    ) -> Vec<(u64, Option<Granted>)> {
         let ids: Vec<u64> = self
             .entries
             .iter()
-            .filter(|(_, e)| e.job_id() == job_id)
+            .filter(|(_, e)| {
+                let assignment = e.assignment();
+                assignment.job_id == job_id
+                    && (assignment_id.is_none() || assignment.id == assignment_id)
+            })
             .map(|(id, _)| *id)
             .collect();
         ids.into_iter()
@@ -246,7 +255,10 @@ mod tests {
 
     fn build_queued_worker_upload_entry(job_id: &str, object: UploadObject, size: u64) -> Queued {
         Queued {
-            job_id: job_id.into(),
+            assignment: UploadAssignment {
+                job_id: job_id.into(),
+                ..Default::default()
+            },
             project: ProjectId::nil(),
             object,
             segment_cache: None,
@@ -286,7 +298,10 @@ mod tests {
             Granted {
                 key: ObjectKey::Nar("a".repeat(32)),
                 segment_cache: None,
-                job_id: "build:1".into(),
+                assignment: UploadAssignment {
+                    job_id: "build:1".into(),
+                    ..Default::default()
+                },
                 project: ProjectId::nil(),
                 object: nar(0),
                 size: 10,
@@ -332,7 +347,10 @@ mod tests {
             Granted {
                 key: ObjectKey::Nar("a".repeat(32)),
                 segment_cache: None,
-                job_id: "build:1".into(),
+                assignment: UploadAssignment {
+                    job_id: "build:1".into(),
+                    ..Default::default()
+                },
                 project: ProjectId::nil(),
                 object: nar(0),
                 size: 10,
@@ -370,12 +388,28 @@ mod tests {
         table.queue(2, build_queued_worker_upload_entry("build:2", nar(1), 1));
         table.queue(3, build_queued_worker_upload_entry("build:1", nar(2), 1));
         let mut ids: Vec<u64> = table
-            .forget_job("build:1")
+            .forget_job("build:1", None)
             .into_iter()
             .map(|(id, _)| id)
             .collect();
         ids.sort();
         assert_eq!(ids, vec![1, 3]);
+        assert!(table.take_queued(2).is_some());
+    }
+
+    #[test]
+    fn a_withdrawn_assignment_keeps_the_requests_of_the_next_one() {
+        let assignments = [DispatchedJobId::now_v7(), DispatchedJobId::now_v7()];
+        let mut table = UploadTable::default();
+        for (request_id, assignment) in (1..).zip(assignments) {
+            let mut queued = build_queued_worker_upload_entry("build:1", nar(0), 1);
+            queued.assignment.id = Some(assignment);
+            table.queue(request_id, queued);
+        }
+
+        assert_eq!(table.forget_job("build:1", Some(assignments[0])).len(), 1);
+
+        assert!(table.take_queued(1).is_none());
         assert!(table.take_queued(2).is_some());
     }
 }

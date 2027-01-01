@@ -15,9 +15,10 @@ use gradient_wire::messages::{
 use gradient_wire::session::frame::BULK_CHUNK_SIZE;
 use gradient_wire::types::{GrantTarget, UploadMetadata, UploadObject, UploadOutcome, UploadedNar};
 use tokio::sync::oneshot::error::RecvError;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot, watch};
 
 use crate::connection::reconnecting::{ReconnectingWriter, SessionLost};
+use crate::correlation::AssignmentHandle;
 use crate::nar_send_compressed::{
     CompressionSemaphores, NarCompression, UncompressedNarSource, spawn_nar_packing,
 };
@@ -31,6 +32,21 @@ struct Waiter {
 }
 
 type RejectedPathSender = oneshot::Sender<Vec<(String, String)>>;
+
+#[derive(Clone)]
+pub struct UploadJob {
+    pub job_id: String,
+    pub assignment_id: AssignmentHandle,
+    pub output_reported: Option<watch::Receiver<bool>>,
+}
+
+impl UploadJob {
+    pub fn is_output_reported(&self) -> bool {
+        self.output_reported
+            .as_ref()
+            .is_none_or(|reported| *reported.borrow())
+    }
+}
 
 #[derive(Default)]
 struct Inner {
@@ -132,11 +148,16 @@ impl UploadClient {
         }
     }
 
-    pub async fn start(&self, job_id: &str, object: UploadObject, size: u64) -> Result<Upload<'_>> {
+    pub async fn start(
+        &self,
+        job: &UploadJob,
+        object: UploadObject,
+        size: u64,
+    ) -> Result<Upload<'_>> {
         Ok(Upload {
             client: self,
-            slots: Some(self.acquire_slots(job_id, size).await?),
-            job_id: job_id.to_owned(),
+            slots: Some(self.acquire_slots(&job.job_id, size).await?),
+            job: job.clone(),
             object,
             size,
             attempts: 0,
@@ -174,7 +195,7 @@ impl UploadClient {
 
     pub async fn upload_outputs(
         &self,
-        job_id: &str,
+        job: &UploadJob,
         nars: Vec<UploadedNar>,
     ) -> Result<Vec<(String, String)>> {
         let session = self.writer.attached().await;
@@ -183,12 +204,14 @@ impl UploadClient {
             let mut inner = self.inner.lock();
             inner.next_id += 1;
             let id = inner.next_id;
-            inner.result_waiters.insert(id, (job_id.to_owned(), tx));
+            inner.result_waiters.insert(id, (job.job_id.clone(), tx));
             id
         };
         let store_paths: Vec<String> = nars.iter().map(|nar| nar.store_path.clone()).collect();
         let upload = ClientMessage::UploadOutputs {
-            job_id: job_id.to_owned(),
+            job_id: job.job_id.clone(),
+            assignment_id: job.assignment_id.get(),
+            built_before_input_confirmation: !job.is_output_reported(),
             request_id,
             nars,
         };
@@ -301,7 +324,7 @@ enum Answer {
 pub struct Upload<'a> {
     client: &'a UploadClient,
     slots: Option<Slots>,
-    job_id: String,
+    job: UploadJob,
     object: UploadObject,
     size: u64,
     attempts: u32,
@@ -312,7 +335,11 @@ pub struct Upload<'a> {
 impl Upload<'_> {
     pub async fn next_grant(&mut self) -> Result<Option<(u64, GrantTarget)>> {
         if self.slots.is_none() {
-            self.slots = Some(self.client.acquire_slots(&self.job_id, self.size).await?);
+            self.slots = Some(
+                self.client
+                    .acquire_slots(&self.job.job_id, self.size)
+                    .await?,
+            );
         }
         loop {
             if self.attempts == MAX_UPLOAD_ATTEMPTS {
@@ -322,7 +349,7 @@ impl Upload<'_> {
                 );
             }
             let session = self.client.writer.attached().await;
-            let (request_id, grant, outcome) = self.client.register(&self.job_id);
+            let (request_id, grant, outcome) = self.client.register(&self.job.job_id);
             self.waiting = Some(request_id);
             let answer = self.ask(request_id, session, grant, outcome).await;
             self.waiting = None;
@@ -362,7 +389,9 @@ impl Upload<'_> {
         mut outcome: oneshot::Receiver<UploadOutcome>,
     ) -> (Answer, oneshot::Receiver<UploadOutcome>) {
         let request = ClientMessage::UploadRequest {
-            job_id: self.job_id.clone(),
+            job_id: self.job.job_id.clone(),
+            assignment_id: self.job.assignment_id.get(),
+            built_before_input_confirmation: !self.job.is_output_reported(),
             request_id,
             object: self.object.clone(),
             size: self.size,
@@ -437,7 +466,7 @@ impl Upload<'_> {
             UploadOutcome::Ok => Ok(true),
             UploadOutcome::Retry { reason } => {
                 self.attempts += 1;
-                tracing::warn!(job_id = %self.job_id, object = ?self.object, attempt = self.attempts, %reason, "upload asked to retry");
+                tracing::warn!(job_id = %self.job.job_id, object = ?self.object, attempt = self.attempts, %reason, "upload asked to retry");
                 Ok(false)
             }
             UploadOutcome::Rejected { reason } => {
@@ -510,6 +539,7 @@ mod tests {
     )]
 
     use super::*;
+    use crate::testing::upload_job;
     use gradient_wire::testing::{MockProtoServer, MockServerConn};
     use std::time::Duration;
 
@@ -537,6 +567,61 @@ mod tests {
         (client, accept.await.unwrap(), pump)
     }
 
+    #[tokio::test]
+    async fn uploads_name_the_current_assignment_and_builds_before_input_confirmation() {
+        let (client, mut server, _pump) = connected(4).await;
+        let (reported, output_reported) = watch::channel(false);
+        let job = UploadJob {
+            job_id: "build:1".into(),
+            assignment_id: AssignmentHandle::new("d-1".into()),
+            output_reported: Some(output_reported),
+        };
+        let mut upload = client.start(&job, nar(), LARGE).await.unwrap();
+        job.assignment_id.set("d-2".into());
+
+        let ask = async |server: &mut gradient_wire::testing::MockServerConn| match server
+            .recv()
+            .await
+            .unwrap()
+        {
+            ClientMessage::UploadRequest {
+                assignment_id,
+                built_before_input_confirmation,
+                request_id,
+                ..
+            }
+            | ClientMessage::UploadOutputs {
+                assignment_id,
+                built_before_input_confirmation,
+                request_id,
+                ..
+            } => (assignment_id, built_before_input_confirmation, request_id),
+            other => panic!("{other:?}"),
+        };
+        let skip = |request_id| ServerMessage::UploadGrant {
+            request_id,
+            target: GrantTarget::Skip,
+        };
+        let (granted, ()) = tokio::join!(upload.next_grant(), async {
+            let (assignment, early, request_id) = ask(&mut server).await;
+            assert_eq!((assignment.as_str(), early), ("d-2", true));
+            server.send(skip(request_id)).await.unwrap();
+        });
+        granted.unwrap();
+
+        reported.send(true).unwrap();
+        let (stored, ()) = tokio::join!(client.upload_outputs(&job, Vec::new()), async {
+            let (assignment, early, request_id) = ask(&mut server).await;
+            assert_eq!((assignment.as_str(), early), ("d-2", false));
+            let results = ServerMessage::UploadPathResults {
+                request_id,
+                rejected: Vec::new(),
+            };
+            server.send(results).await.unwrap();
+        });
+        assert!(stored.unwrap().is_empty());
+    }
+
     fn nar() -> UploadObject {
         UploadObject::Nar {
             store_path: format!("/nix/store/{}-p", "a".repeat(32)),
@@ -550,7 +635,7 @@ mod tests {
     const LARGE: u64 = gradient_wire::messages::SMALL_UPLOAD_BYTES + 1;
 
     async fn run(client: &UploadClient) -> Result<()> {
-        let mut upload = client.start("build:1", nar(), LARGE).await?;
+        let mut upload = client.start(&upload_job("build:1"), nar(), LARGE).await?;
         while upload.next_grant().await?.is_some() {
             if upload.settle(Ok(meta())).await? {
                 break;
@@ -643,7 +728,7 @@ mod tests {
         let upload = tokio::spawn({
             let client = client.clone();
             async move {
-                let mut upload = client.start("build:1", nar(), 1).await?;
+                let mut upload = client.start(&upload_job("build:1"), nar(), 1).await?;
                 assert!(upload.next_grant().await?.is_none(), "no transfer on skip");
                 anyhow::Ok(())
             }
@@ -859,10 +944,14 @@ mod tests {
     #[tokio::test]
     async fn one_job_leaves_slots_for_the_others() {
         let (client, mut server, _pump) = connected(2).await;
-        for job in ["build:1", "build:1", "build:2"] {
+        for job_id in ["build:1", "build:1", "build:2"] {
             let client = client.clone();
             tokio::spawn(async move {
-                let _ = client.start(job, nar(), LARGE).await?.next_grant().await;
+                let _ = client
+                    .start(&upload_job(job_id), nar(), LARGE)
+                    .await?
+                    .next_grant()
+                    .await;
                 anyhow::Ok(())
             });
             tokio::task::yield_now().await;
@@ -882,7 +971,11 @@ mod tests {
         for _ in 0..2 {
             let client = client.clone();
             tokio::spawn(async move {
-                let _ = client.start("eval:1", nar(), 1).await?.next_grant().await;
+                let _ = client
+                    .start(&upload_job("eval:1"), nar(), 1)
+                    .await?
+                    .next_grant()
+                    .await;
                 anyhow::Ok(())
             });
         }
@@ -969,7 +1062,7 @@ mod tests {
         }
         let upload = tokio::spawn({
             let client = client.clone();
-            async move { client.upload_outputs("build:1", nars).await }
+            async move { client.upload_outputs(&upload_job("build:1"), nars).await }
         });
 
         let received = tokio::time::timeout(Duration::from_secs(5), server.recv())
@@ -994,7 +1087,7 @@ mod tests {
         let upload = tokio::spawn({
             let client = client.clone();
             async move {
-                let mut upload = client.start("build:1", nar(), LARGE).await?;
+                let mut upload = client.start(&upload_job("build:1"), nar(), LARGE).await?;
                 upload.next_grant().await
             }
         });
@@ -1024,7 +1117,7 @@ mod tests {
         let upload = tokio::spawn({
             let client = client.clone();
             async move {
-                let mut upload = client.start("build:1", nar(), LARGE).await?;
+                let mut upload = client.start(&upload_job("build:1"), nar(), LARGE).await?;
                 while upload.next_grant().await?.is_some() {
                     granted_tx.send(()).await?;
                     cut_rx.recv().await;
@@ -1069,7 +1162,7 @@ mod tests {
         let upload = tokio::spawn({
             let client = client.clone();
             async move {
-                let mut upload = client.start("build:1", nar(), LARGE).await?;
+                let mut upload = client.start(&upload_job("build:1"), nar(), LARGE).await?;
                 let granted = upload.next_grant().await?;
                 let _ = granted_tx.send(granted);
                 let _ = cut_rx.await;

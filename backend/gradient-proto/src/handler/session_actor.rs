@@ -76,6 +76,10 @@ pub enum SessionMsg {
         job_id: String,
         error: SendJobError,
     },
+    AssignmentTakenBack {
+        job_id: String,
+        assignment_id: DispatchedJobId,
+    },
 }
 
 pub(super) struct CoreRegistration {
@@ -484,6 +488,14 @@ impl Actor for SessionActor {
                 let (mut ctx, uploads) = split_uploads(st);
                 ctx.fail_or_requeue(&job_id, error, uploads).await;
             }
+            SessionMsg::AssignmentTakenBack {
+                job_id,
+                assignment_id,
+            } => {
+                let (mut ctx, uploads) = split_uploads(st);
+                ctx.forget_uploads(&job_id, Some(assignment_id), uploads)
+                    .await;
+            }
             SessionMsg::Signal(SessionSignal::Reauth) => {
                 if !reauthorize(st).await {
                     myself.stop(Some("authorization withdrawn".into()));
@@ -497,13 +509,14 @@ impl Actor for SessionActor {
                 }
             }
             SessionMsg::Signal(SessionSignal::Abort { job_id, reason }) => {
+                let assignment_id = st.active.assignment_id(&job_id);
                 {
                     let (mut ctx, uploads) = split_uploads(st);
                     ctx.end_takeover_wait(&job_id).await;
-                    ctx.forget_uploads(&job_id, uploads).await;
+                    ctx.forget_uploads(&job_id, assignment_id, uploads).await;
                 }
                 let cancel = AssignmentMessage::CancelJob {
-                    assignment_id: st.active.assignment_id(&job_id),
+                    assignment_id,
                     job_id,
                     reason,
                 };
@@ -633,7 +646,7 @@ impl Actor for SessionActor {
                     let (mut ctx, uploads) = split_uploads(st);
                     ctx.abort_cluster_attempt(id).await;
                     for job_id in &members {
-                        ctx.forget_uploads(job_id, uploads).await;
+                        ctx.forget_uploads(job_id, None, uploads).await;
                     }
                 }
                 let msg = ServerMessage::AbortCluster { attempt, reason };
@@ -1782,7 +1795,7 @@ pub(in crate::handler) mod tests {
 
     #[tokio::test]
     async fn uploads_that_wait_for_an_output_report_are_refused_once_the_session_ends() {
-        use super::super::inbound::fixture::{JOB, job_waiting_for_output};
+        use super::super::inbound::fixture::{JOB, current_assignment, job_waiting_for_output};
 
         let (socket, _client) = connected_pair().await;
         let state = test_state(worker_registration_db());
@@ -1808,7 +1821,7 @@ pub(in crate::handler) mod tests {
         let assignment = gradient_types::ids::DispatchedJobId::now_v7();
         let job = job_waiting_for_output(assignment).remove(JOB).unwrap();
         active.insert(JOB.into(), job);
-        let waiting = active.upload_waiter(JOB);
+        let waiting = current_assignment(&active, JOB).outputs_reported;
 
         drop(session_state);
 

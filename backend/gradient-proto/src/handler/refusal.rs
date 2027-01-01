@@ -203,6 +203,8 @@ mod tests {
 
         let outputs = ClientMessage::UploadOutputs {
             job_id: "j1".into(),
+            assignment_id: String::new(),
+            built_before_input_confirmation: false,
             request_id: 8,
             nars: vec![gradient_wire::types::UploadedNar {
                 store_path: "/nix/store/a".into(),

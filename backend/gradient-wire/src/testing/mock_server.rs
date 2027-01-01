@@ -243,6 +243,7 @@ impl MockServerConn {
                     request_id,
                     object,
                     size,
+                    ..
                 } => Some((job_id, request_id, object, size)),
                 _ => None,
             })
@@ -416,6 +417,8 @@ mod tests {
             socket
                 .send_client_msg(&ClientMessage::UploadRequest {
                     job_id: "j".into(),
+                    assignment_id: String::new(),
+                    built_before_input_confirmation: false,
                     request_id: 7,
                     object: UploadObject::Nar {
                         store_path: store_path.clone(),

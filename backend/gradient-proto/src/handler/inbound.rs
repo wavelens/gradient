@@ -32,7 +32,7 @@ use gradient_wire::messages::{
 };
 use gradient_wire::types::{
     BuildProgressPhase as WireBuildProgressPhase, BuildStage, EvalProgress as WireEvalProgress,
-    EvalShardOutcome, ExecMetrics, FinishedShard, ImportOutcome, check_phase,
+    EvalShardOutcome, ExecMetrics, FinishedShard, ImportOutcome, UploadOutcome, check_phase,
 };
 use gradient_wire::worker_store_path_bloom_filter::{
     BloomFilterBitArrayChunk, WorkerStorePathBloomFilterChunkCollector,
@@ -96,11 +96,21 @@ impl OutputWatch {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct UploadAssignment {
+    pub job_id: String,
+    pub id: Option<DispatchedJobId>,
+    pub outputs_reported: OutputWatch,
+}
+
 const MAX_HELD_WORKER_MESSAGE_BYTES_PER_JOB: usize = 8 * 1024 * 1024;
 const OWNERSHIP_ATTEMPTS: u32 = 3;
 const TAKEOVER_DEADLINE_FALLBACK_DELAY: Duration = Duration::from_secs(60);
 const UNTRANSLATABLE_STORE_PATH: &str = "failed to translate the store path for the project";
 const JOB_ENDED_BEFORE_OUTPUT_REPORT: &str = "The build job ended before the worker reported its outputs. The server does not record the uploaded output.";
+pub(super) const UPLOAD_FROM_EARLIER_ASSIGNMENT: &str =
+    "This upload was for an earlier assignment of this job. The server does not store it.";
+const EARLY_UPLOAD_WITHOUT_ASSIGNMENT: &str = "The server has no record that this build started before the inputs were stored. Send outputs after the report for the build output.";
 pub(super) const NODE_JOB_TAKEOVER_WAIT_ENDED_REFUSAL: &str =
     "the node job stopped waiting for its take-over after a server restart";
 
@@ -319,12 +329,35 @@ impl ActiveJobs {
         }
     }
 
-    pub(crate) fn upload_waiter(&self, job_id: &str) -> OutputWatch {
+    pub(crate) fn for_assignment(
+        &self,
+        job_id: String,
+        stated_assignment_id: &str,
+        built_before_input_confirmation: bool,
+    ) -> Result<UploadAssignment, UploadOutcome> {
         let jobs = self.0.lock();
-        let reported = jobs
-            .get(job_id)
-            .and_then(|job| job.outputs_reported.as_ref());
-        OutputWatch(reported.map(watch::Sender::subscribe))
+        let Some(job) = jobs.get(&job_id) else {
+            return Ok(UploadAssignment {
+                job_id,
+                ..Default::default()
+            });
+        };
+        let sent_by_older_worker =
+            stated_assignment_id.is_empty() && job.outputs_reported.is_none();
+        if !sent_by_older_worker && stated_assignment_id.parse() != Ok(job.assignment_id) {
+            let reason = UPLOAD_FROM_EARLIER_ASSIGNMENT.to_owned();
+            return Err(UploadOutcome::Retry { reason });
+        }
+        if built_before_input_confirmation && job.outputs_reported.is_none() {
+            let reason = EARLY_UPLOAD_WITHOUT_ASSIGNMENT.to_owned();
+            return Err(UploadOutcome::EarlyUploadLimitReached { reason });
+        }
+        let outputs_reported = job.outputs_reported.as_ref().map(watch::Sender::subscribe);
+        Ok(UploadAssignment {
+            job_id,
+            id: Some(job.assignment_id),
+            outputs_reported: OutputWatch(outputs_reported),
+        })
     }
 
     pub(crate) fn record_waiting_uploads(&self, job_id: &str, assignment_id: DispatchedJobId) {
@@ -852,7 +885,8 @@ impl<'a> InboundContext<'a> {
                 elapsed_ms,
             } => {
                 let report = ReportedTimeline::received(spans, elapsed_ms);
-                self.forget_uploads(&job_id, uploads).await;
+                self.forget_uploads(&job_id, assignment_id.parse().ok(), uploads)
+                    .await;
                 let logs_flushed = self.logs.finished(self.log_target(&job_id));
                 let assignment_id = match self.owned_final_job(&job_id, &assignment_id).await {
                     Ok(Some(assignment_id)) => assignment_id,
@@ -881,7 +915,8 @@ impl<'a> InboundContext<'a> {
                 metrics,
             } => {
                 let report = ReportedTimeline::received(spans, elapsed_ms);
-                self.forget_uploads(&job_id, uploads).await;
+                self.forget_uploads(&job_id, assignment_id.parse().ok(), uploads)
+                    .await;
                 let logs_flushed = self.logs.finished(self.log_target(&job_id));
                 let assignment_id = match self.owned_final_job(&job_id, &assignment_id).await {
                     Ok(Some(assignment_id)) => assignment_id,
@@ -1113,12 +1148,25 @@ impl<'a> InboundContext<'a> {
             }
             ClientMessage::UploadRequest {
                 job_id,
+                assignment_id,
+                built_before_input_confirmation,
                 request_id,
                 object,
                 size,
             } => {
-                self.on_upload_request(job_id, request_id, object, size, uploads)
-                    .await;
+                match self.active.for_assignment(
+                    job_id,
+                    &assignment_id,
+                    built_before_input_confirmation,
+                ) {
+                    Ok(assignment) => {
+                        self.on_assigned_upload_request(
+                            assignment, request_id, object, size, uploads,
+                        )
+                        .await;
+                    }
+                    Err(refusal) => self.settle(request_id, refusal).await,
+                }
                 true
             }
             ClientMessage::UploadCancel { request_id } => {
@@ -1144,11 +1192,18 @@ impl<'a> InboundContext<'a> {
             }
             ClientMessage::UploadOutputs {
                 job_id,
+                assignment_id,
+                built_before_input_confirmation,
                 request_id,
                 nars,
             } => {
                 if let Some(mapper) = mapper {
-                    self.on_upload_outputs(job_id, request_id, nars, mapper, uploads)
+                    let assignment = self.active.for_assignment(
+                        job_id,
+                        &assignment_id,
+                        built_before_input_confirmation,
+                    );
+                    self.on_upload_outputs(assignment, request_id, nars, mapper, uploads)
                         .await;
                 }
                 true
@@ -1899,7 +1954,8 @@ impl<'a> InboundContext<'a> {
         let Some(active) = self.active.remove(job_id) else {
             return;
         };
-        self.forget_uploads(job_id, uploads).await;
+        self.forget_uploads(job_id, Some(active.assignment_id), uploads)
+            .await;
 
         if active.pending.derivation_build().is_some() && active.cluster.is_none() {
             self.scheduler
@@ -3079,6 +3135,17 @@ pub(in crate::handler) mod fixture {
         }))
     }
 
+    pub(in crate::handler) fn current_assignment(
+        active: &ActiveJobs,
+        job_id: &str,
+    ) -> UploadAssignment {
+        let current = active.assignment_id(job_id);
+        let stated = current.map(|id| id.to_string()).unwrap_or_default();
+        active
+            .for_assignment(job_id.to_owned(), &stated, false)
+            .unwrap()
+    }
+
     pub(in crate::handler) fn job_waiting_for_output(assignment_id: DispatchedJobId) -> ActiveJobs {
         ActiveJobs::from(HashMap::from([(
             JOB.to_owned(),
@@ -3116,7 +3183,7 @@ pub(in crate::handler) mod fixture {
             substituted: false,
             used_compile_cache: false,
         };
-        let waiting = session.active.upload_waiter(JOB);
+        let waiting = current_assignment(&session.active, JOB).outputs_reported;
         let (mut ctx, uploads) = session.split();
 
         ctx.handle(
@@ -5449,6 +5516,8 @@ mod exec_report_tests {
     fn upload_request(node: &Reattached) -> ClientMessage {
         ClientMessage::UploadRequest {
             job_id: node.job_id.clone(),
+            assignment_id: String::new(),
+            built_before_input_confirmation: false,
             request_id: 7,
             object: gradient_wire::types::UploadObject::EvalCache {
                 fingerprint: "f".into(),

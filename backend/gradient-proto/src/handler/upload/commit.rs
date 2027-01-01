@@ -870,7 +870,7 @@ fn output_content_type(path: &str) -> String {
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
-    use crate::handler::inbound::fixture::{JOB, job_waiting_for_output};
+    use crate::handler::inbound::fixture::{JOB, current_assignment, job_waiting_for_output};
     use gradient_core::ServerState;
     use gradient_entity::{EXAMPLE_ORIGINAL_HASH, EXAMPLE_STORED_HASH};
     use gradient_fixtures::mock::{empty_db, mock_db};
@@ -1261,7 +1261,7 @@ pub(super) mod tests {
             permit,
             output_byte_reservation: None,
             early_upload: None,
-            outputs_reported: active.upload_waiter(JOB),
+            outputs_reported: current_assignment(active, JOB).outputs_reported,
         };
         (commit, sent, dir)
     }
@@ -1917,7 +1917,7 @@ pub(super) mod tests {
                 permit,
                 output_byte_reservation: None,
                 early_upload: None,
-                outputs_reported: active.upload_waiter(JOB),
+                outputs_reported: current_assignment(&active, JOB).outputs_reported,
             });
             tokio::time::timeout(std::time::Duration::from_secs(30), commit)
                 .await

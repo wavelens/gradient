@@ -187,6 +187,10 @@ pub enum ClientMessage {
 
     UploadRequest {
         job_id: String,
+        #[proto(80, default)]
+        assignment_id: String,
+        #[proto(80, default)]
+        built_before_input_confirmation: bool,
         request_id: u64,
         object: UploadObject,
         size: u64,
@@ -317,6 +321,10 @@ pub enum ClientMessage {
     #[proto(75)]
     UploadOutputs {
         job_id: String,
+        #[proto(80, default)]
+        assignment_id: String,
+        #[proto(80, default)]
+        built_before_input_confirmation: bool,
         request_id: u64,
         nars: Vec<UploadedNar>,
     },

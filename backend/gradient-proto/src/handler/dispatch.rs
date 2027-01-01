@@ -530,10 +530,21 @@ async fn requeue_build_without_attempt(
 
 async fn abort_and_remove_job(session: &DispatchSession, job_id: String, reason: String) -> bool {
     info!(peer_id = %session.peer_id, %job_id, %reason, "sending AbortJob to worker");
-    session.active.remove(&job_id);
+    if let Some(job) = session.active.remove(&job_id) {
+        forget_uploads(session, &job_id, job.assignment_id);
+    }
     send_server_msg(&session.writer, &ServerMessage::AbortJob { job_id, reason })
         .await
         .is_ok()
+}
+
+fn forget_uploads(session: &DispatchSession, job_id: &str, assignment_id: DispatchedJobId) {
+    let _ = session
+        .session_actor
+        .send_message(SessionMsg::AssignmentTakenBack {
+            job_id: job_id.to_owned(),
+            assignment_id,
+        });
 }
 
 async fn abort_running_job(
@@ -549,13 +560,20 @@ async fn abort_running_job(
     }
     info!(peer_id = %session.peer_id, %job_id, %reason, "sending AbortJob to worker");
     session.active.mark_job_aborted(&job_id);
-    let sent = send_server_msg(&session.writer, &ServerMessage::AbortJob { job_id, reason })
-        .await
-        .is_ok();
+    let abort = ServerMessage::AbortJob {
+        job_id: job_id.clone(),
+        reason,
+    };
+    let sent = send_server_msg(&session.writer, &abort).await.is_ok();
     session
         .active
         .remove_aborted_jobs(&session.scheduler, &session.peer_id)
         .await;
+    if let Some(assignment_id) = running
+        && session.active.assignment_id(&job_id) != running
+    {
+        forget_uploads(session, &job_id, assignment_id);
+    }
     sent
 }
 
@@ -623,7 +641,9 @@ mod tests {
     use gradient_wire::PROTO_VERSIONS;
     use gradient_wire::types::{BuildJob, BuildSpec, CompileCache};
 
-    use super::super::inbound::fixture::{decode, job_assignment, pending_build};
+    use super::super::inbound::fixture::{
+        current_assignment, decode, job_assignment, pending_build,
+    };
     use super::super::session_actor::tests::DecliningSession;
     use super::*;
 
@@ -765,6 +785,64 @@ mod tests {
         ));
     }
 
+    struct RecordingSession(mpsc::UnboundedSender<(String, DispatchedJobId)>);
+
+    impl ractor::Actor for RecordingSession {
+        type Msg = SessionMsg;
+        type State = ();
+        type Arguments = ();
+
+        async fn pre_start(
+            &self,
+            _myself: ractor::ActorRef<Self::Msg>,
+            _args: Self::Arguments,
+        ) -> Result<Self::State, ractor::ActorProcessingErr> {
+            Ok(())
+        }
+
+        async fn handle(
+            &self,
+            _myself: ractor::ActorRef<Self::Msg>,
+            msg: Self::Msg,
+            _st: &mut Self::State,
+        ) -> Result<(), ractor::ActorProcessingErr> {
+            if let SessionMsg::AssignmentTakenBack {
+                job_id,
+                assignment_id,
+            } = msg
+            {
+                self.0.send((job_id, assignment_id))?;
+            }
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn an_assignment_taken_back_drops_its_uploads() {
+        let job = early_assignment_job(ProjectId::now_v7(), DerivationBuildId::now_v7(), vec![]);
+        let (mut session, _sent) =
+            make_dispatch_session(TestState::new(), ActiveJobs::default()).await;
+        let (sender, mut taken_back) = mpsc::unbounded_channel();
+        (session.session_actor, _) = ractor::Actor::spawn(None, RecordingSession(sender), ())
+            .await
+            .expect("session actor");
+        session
+            .scheduler
+            .spawn_core(None)
+            .await
+            .expect("core actor");
+        let expected = Some((job.job_id().to_owned(), job.assignment_id()));
+
+        mark_assignment_active(&session, &job);
+        abort_and_remove_job(&session, "build:a".into(), "withdrawn".into()).await;
+        assert_eq!(taken_back.recv().await, expected);
+
+        mark_assignment_active(&session, &job);
+        let aborted = Some(job.assignment_id());
+        abort_running_job(&session, "build:a".into(), aborted, "aborted".into()).await;
+        assert_eq!(taken_back.recv().await, expected);
+    }
+
     #[tokio::test]
     async fn only_uploads_of_jobs_with_uncommitted_inputs_wait_for_the_output_report() {
         for (uncommitted, waits) in [
@@ -791,7 +869,12 @@ mod tests {
             );
 
             assert!(session.active.contains("build:a"));
-            assert_eq!(session.active.upload_waiter("build:a").must_wait(), waits);
+            assert_eq!(
+                current_assignment(&session.active, "build:a")
+                    .outputs_reported
+                    .must_wait(),
+                waits
+            );
         }
     }
 
