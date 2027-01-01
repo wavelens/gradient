@@ -42,6 +42,7 @@ let
           };
           nginx = {
             enableReload = true;
+            recommendedProxySettings = true;
             defaultHTTPListenPort = 8080;
             commonHttpConfig = "access_log off;";
           };

@@ -20,7 +20,7 @@ CLIENT = "203.0.113.7"
 class GradientServer(http.server.BaseHTTPRequestHandler):
     def answer(self):
         self.rfile.read(int(self.headers.get("Content-Length", 0)))
-        body = json.dumps(self.headers.get("X-Forwarded-For")).encode()
+        body = json.dumps(dict(self.headers.items())).encode()
         self.send_response(200)
         self.send_header("X-Answered-By", "gradient-server")
         self.send_header("Content-Length", str(len(body)))
@@ -45,10 +45,15 @@ def request(path, source="127.0.0.1", forwarded_for=None, body=None):
     return response.status, response.getheader("X-Answered-By"), response.read()
 
 
+def proxied_request_headers(path, source="127.0.0.1", forwarded_for=None):
+    status, answered_by, body = request(path, source, forwarded_for)
+    assert (status, answered_by) == (200, "gradient-server"), (path, status, body)
+    return json.loads(body)
+
+
 def client_addresses(source, forwarded_for):
-    status, answered_by, body = request("/api/v1/health", source, forwarded_for)
-    assert (status, answered_by) == (200, "gradient-server"), (status, body)
-    return [address.strip() for address in json.loads(body).split(",")]
+    headers = proxied_request_headers("/api/v1/health", source, forwarded_for)
+    return [address.strip() for address in headers["X-Forwarded-For"].split(",")]
 
 
 def start(proxy, config):
@@ -82,16 +87,31 @@ def wait_until_open(process):
     raise AssertionError("the proxy did not open port 8080")
 
 
-def check_paths():
+def check_forwarded_headers(proxy):
+    expected = {
+        "Host": "gradient.example.org",
+        "X-Forwarded-For": "127.0.0.1",
+        "X-Forwarded-Host": "gradient.example.org",
+        "X-Forwarded-Proto": "http",
+    }
+    if proxy == "nginx":
+        expected["X-Real-IP"] = "127.0.0.1"
     for path in (
         "/api/v1/health",
         "/cache/main/nix-cache-info",
+        "/cache/main/proto",
         "/channel/main/nixexprs.tar.xz",
         "/scim/v2/Users",
         "/proto",
     ):
-        status, answered_by, _ = request(path)
-        assert (status, answered_by) == (200, "gradient-server"), (path, status)
+        headers = {
+            name.lower(): value for name, value in proxied_request_headers(path).items()
+        }
+        seen = {name: headers.get(name.lower()) for name in expected}
+        assert seen == expected, (path, seen)
+
+
+def check_frontend():
     status, answered_by, body = request("/projects")
     assert (status, answered_by, body) == (200, None, b"frontend page"), body
 
@@ -107,7 +127,8 @@ def check(proxy, default_config, load_balancer_config):
     process = start(proxy, default_config)
     try:
         wait_until_open(process)
-        check_paths()
+        check_forwarded_headers(proxy)
+        check_frontend()
         check_body_limit()
         assert client_addresses("127.0.0.1", CLIENT) == ["127.0.0.1"]
         assert client_addresses(LOAD_BALANCER, CLIENT) == [LOAD_BALANCER]
