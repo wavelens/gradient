@@ -196,6 +196,7 @@
   }) // {
     lib = {
       mkWorkerImage = import ./nix/worker-image.nix { inherit self nixpkgs; };
+      mkWorkflowApp = import ./nix/workflow-app.nix { inherit self nixpkgs; };
 
       tests = {
         topologies.direct = import ./nix/tests/harness/topologies/direct.nix;

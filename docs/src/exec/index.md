@@ -45,6 +45,10 @@ flowchart LR
 
     A `nixosConfiguration` as the guest system of one app.
 
+-   :material-swap-horizontal: **[Migrate CI Workflows](migrate-ci-workflows.md)**
+
+    Existing workflow files of Gitea, Forgejo, GitLab and GitHub as exec jobs.
+
 -   :material-lan: **[Spread a Job over Workers](multi-node.md)**
 
     One guest per node, on workers of one zone.

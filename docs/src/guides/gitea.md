@@ -275,6 +275,7 @@ Products can attach their published SBOM files to the matching release on Gitea 
 
 ## Next Steps
 
+- [Migrate CI Workflows to Exec](../exec/migrate-ci-workflows.md) - existing workflow files as exec jobs
 - [Actions](actions.md) - send mail, make web requests and open flake update pull requests
 - [Declarative State](../reference/state.md) - every option for tasks, triggers and actions
 - [Connect GitLab](gitlab.md) - the same setup, adapted for GitLab

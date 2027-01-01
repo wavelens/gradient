@@ -296,5 +296,6 @@ Rate-limited responses from Git hosts follow the handling steps below.
 
 ## Next Steps
 
+- [Migrate CI Workflows to Exec](../exec/migrate-ci-workflows.md): existing workflow files as exec jobs
 - [Actions](actions.md): mail, web requests and more after an evaluation
 - [Projects and Tasks](../concepts/projects-and-tasks.md): triggers, actions and concurrency
