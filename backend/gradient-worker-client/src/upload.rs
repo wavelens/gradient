@@ -448,9 +448,25 @@ impl Upload<'_> {
                 reason,
             }
             .into()),
+            UploadOutcome::EarlyUploadLimitReached { reason } => {
+                Err(UploadBeforeOutputRefusal { reason }.into())
+            }
         }
     }
 }
+
+#[derive(Debug)]
+pub struct UploadBeforeOutputRefusal {
+    pub reason: String,
+}
+
+impl std::fmt::Display for UploadBeforeOutputRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.reason)
+    }
+}
+
+impl std::error::Error for UploadBeforeOutputRefusal {}
 
 #[derive(Debug)]
 pub struct CacheFullRefusal {

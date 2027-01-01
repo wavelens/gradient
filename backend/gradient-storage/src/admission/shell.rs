@@ -14,6 +14,7 @@ use gradient_wire::messages::is_small_upload;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 
 use super::core::{AdmissionCore, Limits, ObjectKey, Request, SessionId};
+use super::early_uploads::{UnrecordedUploadTotals, UploadReservation};
 
 pub struct Admitted {
     pub id: u64,
@@ -37,6 +38,7 @@ struct QueuedUpload {
 
 pub struct UploadAdmission {
     core: Mutex<AdmissionCore>,
+    early_uploads: Arc<UnrecordedUploadTotals>,
     sessions: Mutex<HashMap<SessionId, String>>,
     open_sessions_by_uploader: Mutex<HashMap<String, Weak<AdmissionSession>>>,
     queue_entries: Mutex<HashMap<(SessionId, u64), QueuedUpload>>,
@@ -63,6 +65,7 @@ impl UploadAdmission {
         let cores = std::thread::available_parallelism().map_or(1, usize::from);
         Arc::new(Self {
             core: Mutex::new(AdmissionCore::new(limits)),
+            early_uploads: UnrecordedUploadTotals::new(limits.bytes),
             sessions: Mutex::new(HashMap::new()),
             open_sessions_by_uploader: Mutex::new(HashMap::new()),
             queue_entries: Mutex::new(HashMap::new()),
@@ -234,6 +237,12 @@ pub struct AdmissionSession {
 impl AdmissionSession {
     pub fn request(&self, id: u64, object: ObjectKey, size: u64, priority: bool) -> bool {
         self.enqueue_upload(id, object, size, priority, self.grant_sender.clone())
+    }
+
+    pub fn reserve_early_upload(&self, uploads: usize, bytes: u64) -> Option<UploadReservation> {
+        self.admission
+            .early_uploads
+            .reserve_early_upload(self.id, uploads, bytes)
     }
 
     fn enqueue_upload(

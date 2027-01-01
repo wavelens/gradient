@@ -16,7 +16,7 @@ use gradient_types::{
     BuildProgress, BuildProgressPhase, EvaluationProgress, StorePath, StorePathMapper,
 };
 use ractor::ActorRef;
-use tokio::sync::{Semaphore, oneshot};
+use tokio::sync::{Semaphore, oneshot, watch};
 use tokio::task::JoinHandle;
 use tracing::{debug, info, trace, warn};
 
@@ -70,12 +70,37 @@ pub(crate) struct ActiveJob {
     pub input_closure_set: StorePathInputClosureHashes,
     pub drv_probe_words: Vec<[u64; 2]>,
     pub cache_full_refusal: bool,
+    pub outputs_reported: Option<watch::Sender<bool>>,
+}
+
+/// Uploads here belong to builds that started before the inputs were committed. The server can
+/// record uploaded output only once the worker has reported the build output. The worker can report
+/// that output after the worker has compared the committed inputs with the inputs that the build
+/// used. The wait can end with an error when the job has ended or the session has closed.
+#[derive(Default)]
+pub(crate) struct OutputWatch(Option<watch::Receiver<bool>>);
+
+impl OutputWatch {
+    pub(crate) fn must_wait(&self) -> bool {
+        self.0.as_ref().is_some_and(|reported| !*reported.borrow())
+    }
+
+    pub(crate) async fn wait_until_write_allowed(self) -> Result<(), String> {
+        let Some(mut reported) = self.0 else {
+            return Ok(());
+        };
+        match reported.wait_for(|reported| *reported).await {
+            Ok(_) => Ok(()),
+            Err(_) => Err(JOB_ENDED_BEFORE_OUTPUT_REPORT.to_owned()),
+        }
+    }
 }
 
 const MAX_HELD_WORKER_MESSAGE_BYTES_PER_JOB: usize = 8 * 1024 * 1024;
 const OWNERSHIP_ATTEMPTS: u32 = 3;
 const TAKEOVER_DEADLINE_FALLBACK_DELAY: Duration = Duration::from_secs(60);
 const UNTRANSLATABLE_STORE_PATH: &str = "failed to translate the store path for the project";
+const JOB_ENDED_BEFORE_OUTPUT_REPORT: &str = "The build job ended before the worker reported its outputs. The server does not record the uploaded output.";
 pub(super) const NODE_JOB_TAKEOVER_WAIT_ENDED_REFUSAL: &str =
     "the node job stopped waiting for its take-over after a server restart";
 
@@ -294,6 +319,29 @@ impl ActiveJobs {
         }
     }
 
+    pub(crate) fn upload_waiter(&self, job_id: &str) -> OutputWatch {
+        let jobs = self.0.lock();
+        let reported = jobs
+            .get(job_id)
+            .and_then(|job| job.outputs_reported.as_ref());
+        OutputWatch(reported.map(watch::Sender::subscribe))
+    }
+
+    pub(crate) fn record_waiting_uploads(&self, job_id: &str, assignment_id: DispatchedJobId) {
+        if let Some(job) = self.0.lock().get(job_id)
+            && job.assignment_id == assignment_id
+            && let Some(reported) = &job.outputs_reported
+        {
+            reported.send_replace(true);
+        }
+    }
+
+    pub(crate) fn cancel_waiting_uploads(&self) {
+        for job in self.0.lock().values_mut() {
+            job.outputs_reported = None;
+        }
+    }
+
     pub(crate) fn mark_cache_full(&self, job_id: &str, assignment_id: DispatchedJobId) {
         if let Some(job) = self.0.lock().get_mut(job_id)
             && job.assignment_id == assignment_id
@@ -499,6 +547,7 @@ impl ActiveJobs {
                     input_closure_set: Default::default(),
                     drv_probe_words: Vec::new(),
                     cache_full_refusal: false,
+                    outputs_reported: None,
                 },
             );
         }
@@ -755,8 +804,13 @@ impl<'a> InboundContext<'a> {
                     }
                 }
                 trace!(peer_id = %self.peer_id, %job_id, update = update.variant_name(), "JobUpdate");
+                let reported_outputs = matches!(update, JobUpdateKind::BuildOutput { .. })
+                    .then(|| (job_id.clone(), assignment_id.parse()));
                 self.on_job_update(job_id, update, update_number, message_size)
                     .await;
+                if let Some((job_id, Ok(assignment_id))) = reported_outputs {
+                    self.active.record_waiting_uploads(&job_id, assignment_id);
+                }
                 true
             }
             ClientMessage::BuildProgress {
@@ -2583,6 +2637,7 @@ mod full_cache_refusal_tests {
             input_closure_set: Default::default(),
             drv_probe_words: Vec::new(),
             cache_full_refusal: false,
+            outputs_reported: None,
         }
     }
 
@@ -2666,6 +2721,7 @@ pub(in crate::handler) mod fixture {
             input_closure_set: Default::default(),
             drv_probe_words: Vec::new(),
             cache_full_refusal: false,
+            outputs_reported: None,
         };
         let active = ActiveJobs::from(HashMap::from([
             ("member".to_owned(), job(Some(attempt))),
@@ -2688,6 +2744,7 @@ pub(in crate::handler) mod fixture {
             input_closure_set: Default::default(),
             drv_probe_words: Vec::new(),
             cache_full_refusal: false,
+            outputs_reported: None,
         };
         let active = ActiveJobs::from(HashMap::from([
             ("build".to_owned(), job(pending_build(shared_build))),
@@ -2711,6 +2768,7 @@ pub(in crate::handler) mod fixture {
             input_closure_set: Default::default(),
             drv_probe_words: Vec::new(),
             cache_full_refusal: false,
+            outputs_reported: None,
         };
         let input_closure_set_for_job_id = |active: &ActiveJobs, job_id: &str| match active
             .store_path_content_variant_reader_for_job(job_id, false)
@@ -2763,6 +2821,7 @@ pub(in crate::handler) mod fixture {
                 input_closure_set: Default::default(),
                 drv_probe_words: Vec::new(),
                 cache_full_refusal: false,
+                outputs_reported: None,
             },
         )]));
 
@@ -2786,6 +2845,7 @@ pub(in crate::handler) mod fixture {
             input_closure_set: Default::default(),
             drv_probe_words: Vec::new(),
             cache_full_refusal: false,
+            outputs_reported: None,
         };
         let active = ActiveJobs::from(HashMap::from([
             (JOB.to_owned(), job()),
@@ -2876,6 +2936,7 @@ pub(in crate::handler) mod fixture {
             input_closure_set: Default::default(),
             drv_probe_words: Vec::new(),
             cache_full_refusal: false,
+            outputs_reported: None,
         };
         let project = ProjectId::now_v7();
         let active = ActiveJobs::from(HashMap::from([
@@ -3018,6 +3079,64 @@ pub(in crate::handler) mod fixture {
         }))
     }
 
+    pub(in crate::handler) fn job_waiting_for_output(assignment_id: DispatchedJobId) -> ActiveJobs {
+        ActiveJobs::from(HashMap::from([(
+            JOB.to_owned(),
+            ActiveJob {
+                assignment_id,
+                pending: pending_eval(),
+                cluster: None,
+                input_closure_set: Default::default(),
+                drv_probe_words: Vec::new(),
+                cache_full_refusal: false,
+                outputs_reported: Some(watch::Sender::new(false)),
+            },
+        )]))
+    }
+
+    #[tokio::test]
+    async fn only_the_output_report_of_the_same_assignment_releases_waiting_uploads() {
+        use gradient_fixtures::mock::empty_db;
+        use gradient_test_support::state::test_state;
+
+        let state = test_state(empty_db());
+        let (mut session, _sent, _admitted) = TestSession::new(&state).await;
+        session.active = job_waiting_for_output(DispatchedJobId::now_v7());
+        let assignment_id = session.register_test_worker_with_job().await;
+        let report = |assignment_id: String, update| ClientMessage::JobUpdate {
+            job_id: JOB.into(),
+            assignment_id,
+            update,
+            update_number: 0,
+        };
+        let output = || JobUpdateKind::BuildOutput {
+            build_id: String::new(),
+            outputs: Vec::new(),
+            metrics: None,
+            substituted: false,
+            used_compile_cache: false,
+        };
+        let waiting = session.active.upload_waiter(JOB);
+        let (mut ctx, uploads) = session.split();
+
+        ctx.handle(
+            report(DispatchedJobId::now_v7().to_string(), output()),
+            uploads,
+        )
+        .await;
+        assert!(waiting.must_wait(), "another assignment reported");
+        ctx.handle(
+            report(assignment_id.clone(), JobUpdateKind::Fetching),
+            uploads,
+        )
+        .await;
+        assert!(waiting.must_wait(), "no output was reported");
+        ctx.handle(report(assignment_id, output()), uploads).await;
+        assert!(!waiting.must_wait());
+        drop(session.active.remove(JOB));
+        assert_eq!(waiting.wait_until_write_allowed().await, Ok(()));
+    }
+
     pub(in crate::handler) fn job_assignment(
         job_id: &str,
         job: gradient_wire::types::Job,
@@ -3116,6 +3235,7 @@ pub(in crate::handler) mod fixture {
                     input_closure_set: Default::default(),
                     drv_probe_words: Vec::new(),
                     cache_full_refusal: false,
+                    outputs_reported: None,
                 },
             )]));
             let (uploads, admitted) = make_empty_upload_session_for_test(state);
@@ -3241,6 +3361,7 @@ mod assignment_response_tests {
                 input_closure_set: Default::default(),
                 drv_probe_words: Vec::new(),
                 cache_full_refusal: false,
+                outputs_reported: None,
             },
         )]));
 
@@ -3309,6 +3430,7 @@ mod assignment_response_tests {
                 input_closure_set: Default::default(),
                 drv_probe_words: Vec::new(),
                 cache_full_refusal: false,
+                outputs_reported: None,
             },
         )]));
 
@@ -3423,6 +3545,7 @@ mod assignment_response_tests {
                 input_closure_set: Default::default(),
                 drv_probe_words: Vec::new(),
                 cache_full_refusal: false,
+                outputs_reported: None,
             },
         )]));
         let mut events = state.events.subscribe();
@@ -3560,6 +3683,7 @@ mod assignment_response_tests {
                 input_closure_set: Default::default(),
                 drv_probe_words: Vec::new(),
                 cache_full_refusal: false,
+                outputs_reported: None,
             },
         )]));
         let mut events = state.events.subscribe();
@@ -3628,6 +3752,7 @@ mod assignment_response_tests {
             input_closure_set: Default::default(),
             drv_probe_words: Vec::new(),
             cache_full_refusal: false,
+            outputs_reported: None,
         };
         let active = ActiveJobs::from(HashMap::from([
             ("member-a".to_owned(), member(pending.clone())),
@@ -3694,6 +3819,7 @@ mod assignment_response_tests {
                 input_closure_set: Default::default(),
                 drv_probe_words: Vec::new(),
                 cache_full_refusal: false,
+                outputs_reported: None,
             },
         )]));
 
@@ -4459,6 +4585,7 @@ mod assignment_response_tests {
                 input_closure_set: Default::default(),
                 drv_probe_words: Vec::new(),
                 cache_full_refusal: false,
+                outputs_reported: None,
             },
         )]));
         session.register_test_worker_with_job().await;
@@ -4751,6 +4878,7 @@ mod exec_report_tests {
                 input_closure_set: Default::default(),
                 drv_probe_words: Vec::new(),
                 cache_full_refusal: false,
+                outputs_reported: None,
             },
         );
 
@@ -4928,6 +5056,7 @@ mod exec_report_tests {
                     input_closure_set: Default::default(),
                     drv_probe_words: Vec::new(),
                     cache_full_refusal: false,
+                    outputs_reported: None,
                 },
             );
         }
@@ -5602,6 +5731,7 @@ mod eval_shard_request_tests {
             input_closure_set: Default::default(),
             drv_probe_words: Vec::new(),
             cache_full_refusal: false,
+            outputs_reported: None,
         };
         let open_assignment = std::collections::BTreeMap::from([(
             "id",
@@ -5816,6 +5946,7 @@ mod eval_cache_pull_tests {
                 input_closure_set: Default::default(),
                 drv_probe_words: Vec::new(),
                 cache_full_refusal: false,
+                outputs_reported: None,
             },
         );
         let (ctx, _uploads) = session.split();
@@ -5845,6 +5976,7 @@ mod eval_cache_pull_tests {
                 input_closure_set: Default::default(),
                 drv_probe_words: Vec::new(),
                 cache_full_refusal: false,
+                outputs_reported: None,
             },
         );
         let (ctx, _uploads) = session.split();

@@ -15,8 +15,9 @@ use gradient_db::store_path_content_variant_trust::{
     ProvenWorkerCredentialIds, find_worker_credentials_for_project_job,
 };
 use gradient_db::{DbContext, WorkerDb};
+use gradient_graph::{GcRequest, Graph};
 use gradient_scheduler::Scheduler;
-use gradient_storage::admission::{ObjectKey, UploadPermit};
+use gradient_storage::admission::{ObjectKey, UploadPermit, UploadReservation};
 use gradient_storage::eval_cache_segment::CheckedEvalCacheFingerprint;
 use gradient_storage::{
     ClientClaimedNarUploadHashesAndSizes, NarStore,
@@ -36,7 +37,7 @@ use sea_orm::EntityTrait;
 use tracing::warn;
 
 use super::super::SessionHandles;
-use super::super::inbound::ActiveJobs;
+use super::super::inbound::{ActiveJobs, OutputWatch};
 use super::super::nar::{NarUploadRecord, NarUploadWorkerSession, mark_nar_stored};
 use super::super::socket::{ProtoWriter, send_server_msg};
 use super::super::store_paths::{check_nar_upload_metadata, unmapped_project};
@@ -63,6 +64,8 @@ pub(super) struct Commit {
     pub server_granted_upload_size_bytes: u64,
     pub permit: UploadPermit,
     pub output_byte_reservation: Option<OutputByteReservation>,
+    pub early_upload: Option<UploadReservation>,
+    pub outputs_reported: OutputWatch,
 }
 
 pub(super) enum CommittedUpload {
@@ -111,10 +114,27 @@ pub(super) async fn run(c: Commit) {
         }
     };
     drop(verification_slot);
+    let mut permit = c.permit;
+    permit.release_budget();
+    let permit = (!c.outputs_reported.must_wait()).then_some(permit);
+    let placed = match placed {
+        Ok(placed) => match c.outputs_reported.wait_until_write_allowed().await {
+            Ok(()) => Ok(placed),
+            Err(reason) => {
+                if let (ObjectKey::Nar(hash), UploadPlacementResult::Nar(facts)) =
+                    (&c.key, &placed.1)
+                {
+                    let key = facts
+                        .object_storage_key_for_store_path_hash_and_compressed_file_sha256(hash);
+                    remove_orphan_nars(&c.handles.graph, vec![key]).await;
+                }
+                Err(rejected(reason))
+            }
+        },
+        Err(outcome) => Err(outcome),
+    };
     let outcome = match placed {
         Ok((stated, placement)) => {
-            let mut permit = c.permit;
-            permit.release_budget();
             let worker = NarUploadWorkerSession {
                 scheduler: &c.scheduler,
                 worker_id: &c.peer_id,
@@ -122,7 +142,7 @@ pub(super) async fn run(c: Commit) {
                 dispatched_job: c.dispatched_job,
                 fork_evaluation_id: c.fork_evaluation_id,
             };
-            let outcome = record(
+            record(
                 &c.handles,
                 c.segment_cache,
                 &object,
@@ -131,16 +151,13 @@ pub(super) async fn run(c: Commit) {
                 placement,
                 &worker,
             )
-            .await;
-            drop(permit);
-            outcome
+            .await
         }
-        Err(outcome) => {
-            drop(c.permit);
-            outcome
-        }
+        Err(outcome) => outcome,
     };
+    drop(permit);
     drop(c.output_byte_reservation);
+    drop(c.early_upload);
     if let (UploadOutcome::CacheFull { .. }, Some(assignment_id)) = (&outcome, c.dispatched_job) {
         c.active.mark_cache_full(&c.job_id, assignment_id);
     }
@@ -155,6 +172,15 @@ pub(super) async fn run(c: Commit) {
         },
     )
     .await;
+}
+
+pub(super) async fn remove_orphan_nars(graph: &Graph, object_storage_keys: Vec<String>) {
+    let request = GcRequest::OrphanObjects {
+        object_storage_keys,
+    };
+    if let Err(error) = graph.gc(request).await {
+        warn!(%error, "Failed to delete stored outputs of a build that ended before it reported them. Orphan cleanup can delete them later.");
+    }
 }
 
 async fn map_upload_metadata_to_stored_form_and_place_upload(
@@ -842,8 +868,9 @@ fn output_content_type(path: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
+    use crate::handler::inbound::fixture::{JOB, job_waiting_for_output};
     use gradient_core::ServerState;
     use gradient_entity::{EXAMPLE_ORIGINAL_HASH, EXAMPLE_STORED_HASH};
     use gradient_fixtures::mock::{empty_db, mock_db};
@@ -928,6 +955,7 @@ mod tests {
                 input_closure_set: Default::default(),
                 drv_probe_words: Vec::new(),
                 cache_full_refusal: false,
+                outputs_reported: None,
             },
         );
         let (_session, permit) = granted_permit(&state).await;
@@ -955,6 +983,8 @@ mod tests {
             server_granted_upload_size_bytes: 3,
             permit,
             output_byte_reservation: None,
+            early_upload: None,
+            outputs_reported: OutputWatch::default(),
         })
         .await;
 
@@ -1122,6 +1152,8 @@ mod tests {
             server_granted_upload_size_bytes: 3,
             permit,
             output_byte_reservation: None,
+            early_upload: None,
+            outputs_reported: OutputWatch::default(),
         }
     }
 
@@ -1149,7 +1181,7 @@ mod tests {
         assert_eq!(state.memory.upload_admission.in_flight(), 0);
     }
 
-    async fn state_with_project_and_running_graph(
+    pub(in crate::handler::upload) async fn state_with_project_and_running_graph(
         configure: impl FnOnce(TestState) -> TestState,
     ) -> (
         gradient_fixtures::database::TestDatabase,
@@ -1166,6 +1198,16 @@ mod tests {
             .into_database()
             .await;
         let project = db.project_of(evaluation).await;
+        let state = server_state_with_running_graph(&db, &secret_path, configure).await;
+        (db, state, project, secret)
+    }
+
+    async fn server_state_with_running_graph(
+        db: &gradient_fixtures::database::TestDatabase,
+        secret_path: &str,
+        configure: impl FnOnce(TestState) -> TestState,
+    ) -> Arc<ServerState> {
+        let secret_path = secret_path.to_owned();
         let graph = gradient_graph::Graph::new();
         let state = TestState::new()
             .worker_db(db.connection())
@@ -1175,7 +1217,191 @@ mod tests {
             .graph(Arc::clone(&graph));
         let state = configure(state).build();
         graph.spawn(state.db(), None, None).await.unwrap();
-        (db, state, project, secret)
+        state
+    }
+
+    async fn build_output_commit(
+        state: &Arc<ServerState>,
+        project: ProjectId,
+        active: &ActiveJobs,
+        content: &[u8],
+    ) -> (
+        Commit,
+        tokio::sync::mpsc::Receiver<bytes::Bytes>,
+        tempfile::TempDir,
+    ) {
+        let (_session, permit) = granted_permit(state).await;
+        let dir = tempfile::TempDir::new().unwrap();
+        let partials = gradient_storage::PartialStore::new(dir.path()).unwrap();
+        let mut writer = partials.open_writer("peer/c", "c", 0, 0).await.unwrap();
+        let (compressed, metadata) =
+            build_upload_metadata_with_matching_nar_hash_and_size(&single_file_nar(content, false));
+        writer.append(0, &compressed).await.unwrap();
+        let (writer_out, sent) = ProtoWriter::spy(std::time::Duration::from_secs(5));
+        let commit = Commit {
+            writer: writer_out,
+            scheduler: Arc::new(Scheduler::new(Arc::clone(state))),
+            handles: SessionHandles::from_state(state),
+            peer_id: "w1".into(),
+            request_id: 1,
+            project,
+            dispatched_job: None,
+            fork_evaluation_id: None,
+            active: active.clone(),
+            job_id: JOB.into(),
+            key: ObjectKey::Nar("c".repeat(32)),
+            segment_cache: None,
+            object: CommittedUpload::Nar {
+                store_path: format!("/nix/store/{}-p", "c".repeat(32)),
+                deriver_decision: Ok(test_build_job_output_deriver_decision()),
+            },
+            transfer: Transfer::Passthrough(Box::new(writer)),
+            metadata,
+            server_granted_upload_size_bytes: 3,
+            permit,
+            output_byte_reservation: None,
+            early_upload: None,
+            outputs_reported: active.upload_waiter(JOB),
+        };
+        (commit, sent, dir)
+    }
+
+    fn upload_outcome(sent: &mut tokio::sync::mpsc::Receiver<bytes::Bytes>) -> UploadOutcome {
+        let answer = gradient_wire::codec::from_bytes::<ServerMessage>(
+            sent.try_recv().unwrap(),
+            *gradient_wire::PROTO_VERSIONS.end(),
+        )
+        .unwrap();
+        let ServerMessage::UploadCommitted { outcome, .. } = answer else {
+            panic!("{answer:?}")
+        };
+        outcome
+    }
+
+    async fn stored_keys(state: &Arc<ServerState>) -> Vec<String> {
+        let listed = state.nar_storage.list_shard("cc").await.unwrap();
+        let mut keys: Vec<String> = listed.into_iter().map(|(key, _)| key).collect();
+        keys.sort_unstable();
+        keys
+    }
+
+    async fn wait_until_stored(state: &Arc<ServerState>, objects: usize) {
+        while stored_keys(state).await.len() != objects {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+
+    async fn saved_paths(state: &Arc<ServerState>) -> Vec<gradient_types::MCachedPath> {
+        gradient_entity::cached_path::Entity::find()
+            .all(&state.db().worker_db)
+            .await
+            .unwrap()
+    }
+
+    async fn commit_upload_before_output_reported(
+        finish: impl FnOnce(&ActiveJobs, gradient_types::ids::DispatchedJobId),
+    ) -> (UploadOutcome, usize) {
+        let (db, state, project, _secret) = state_with_project_and_running_graph(|s| s).await;
+        let assignment = gradient_types::ids::DispatchedJobId::now_v7();
+        let active = job_waiting_for_output(assignment);
+        let (commit, mut sent, _partials) =
+            build_output_commit(&state, project, &active, b"abc").await;
+        let mut commit = std::pin::pin!(run(commit));
+        tokio::select! {
+            () = &mut commit => panic!("the worker has not reported the output yet"),
+            () = wait_until_stored(&state, 1) => {}
+        }
+        assert_eq!(saved_paths(&state).await.len(), 0);
+        assert_eq!(state.memory.upload_admission.in_flight(), 0);
+        assert!(sent.try_recv().is_err());
+
+        finish(&active, assignment);
+        commit.await;
+
+        let saved = saved_paths(&state).await.len();
+        let stored = stored_keys(&state).await.len();
+        assert_eq!(stored, saved, "only saved uploads stay in the storage");
+        db.finish().await;
+        (upload_outcome(&mut sent), saved)
+    }
+
+    #[tokio::test]
+    async fn a_refused_early_upload_keeps_the_object_another_worker_committed() {
+        for (other_content, on_another_server) in [(b"abc", false), (b"xyz", false), (b"abc", true)]
+        {
+            let (db, state, project, secret) = state_with_project_and_running_graph(|s| s).await;
+            let other_state = if on_another_server {
+                server_state_with_running_graph(&db, secret.path().to_str().unwrap(), |other| {
+                    other.nar_storage(state.nar_storage.clone())
+                })
+                .await
+            } else {
+                Arc::clone(&state)
+            };
+            let active = job_waiting_for_output(gradient_types::ids::DispatchedJobId::now_v7());
+            let (early, mut early_sent, _early_partials) =
+                build_output_commit(&state, project, &active, b"abc").await;
+            let mut early = std::pin::pin!(run(early));
+            tokio::select! {
+                () = &mut early => panic!("the worker has not reported the output yet"),
+                () = wait_until_stored(&state, 1) => {}
+            }
+
+            let other_worker = ActiveJobs::default();
+            let (other, mut other_sent, _other_partials) =
+                build_output_commit(&other_state, project, &other_worker, other_content).await;
+            run(other).await;
+            assert_eq!(upload_outcome(&mut other_sent), UploadOutcome::Ok);
+            let committed = saved_paths(&state).await;
+            assert_eq!(committed.len(), 1);
+
+            drop(active.remove(JOB));
+            early.await;
+            let outcome = upload_outcome(&mut early_sent);
+            assert!(
+                matches!(outcome, UploadOutcome::Rejected { .. }),
+                "{outcome:?}"
+            );
+            let kept = saved_paths(&state).await;
+            assert_eq!(kept.len(), 1);
+            assert_eq!(kept[0].nar_hash, committed[0].nar_hash);
+            assert_eq!(stored_keys(&state).await.len(), 1);
+            let object = &kept[0].nar_object_storage_key;
+            assert!(state.nar_storage.exists(object).await.unwrap());
+            db.finish().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn an_early_upload_is_saved_after_the_output_report() {
+        let (outcome, saved) = commit_upload_before_output_reported(|active, assignment| {
+            active.record_waiting_uploads(JOB, assignment);
+        })
+        .await;
+        assert!(matches!(outcome, UploadOutcome::Ok), "{outcome:?}");
+        assert_eq!(saved, 1);
+    }
+
+    #[tokio::test]
+    async fn an_early_upload_of_an_ended_job_or_session_is_never_saved() {
+        let ends: [fn(&ActiveJobs); 3] = [
+            |active| drop(active.remove(JOB)),
+            |active| {
+                let next = job_waiting_for_output(gradient_types::ids::DispatchedJobId::now_v7());
+                active.insert(JOB.into(), next.remove(JOB).unwrap());
+            },
+            ActiveJobs::cancel_waiting_uploads,
+        ];
+        for end in ends {
+            let (outcome, saved) =
+                commit_upload_before_output_reported(|active, _| end(active)).await;
+            assert!(
+                matches!(outcome, UploadOutcome::Rejected { .. }),
+                "{outcome:?}"
+            );
+            assert_eq!(saved, 0);
+        }
     }
 
     #[tokio::test]
@@ -1218,6 +1444,8 @@ mod tests {
             server_granted_upload_size_bytes: 3,
             permit,
             output_byte_reservation: None,
+            early_upload: None,
+            outputs_reported: OutputWatch::default(),
         })
         .await;
 
@@ -1283,6 +1511,8 @@ mod tests {
             server_granted_upload_size_bytes: 3,
             permit,
             output_byte_reservation: None,
+            early_upload: None,
+            outputs_reported: OutputWatch::default(),
         })
         .await;
 
@@ -1396,7 +1626,7 @@ mod tests {
         );
     }
 
-    fn build_upload_metadata_with_matching_nar_hash_and_size(
+    pub(in crate::handler::upload) fn build_upload_metadata_with_matching_nar_hash_and_size(
         nar: &[u8],
     ) -> (Vec<u8>, UploadMetadata) {
         build_upload_metadata_with_mismatched_nar_hash_and_size(nar, nar)
@@ -1629,7 +1859,8 @@ mod tests {
 
         let nar = single_file_nar(&vec![0; 9 << 20], false);
         let (compressed, metadata) = build_upload_metadata_with_matching_nar_hash_and_size(&nar);
-        for (put_status, rows) in [(403, 0), (200, 1)] {
+        for (put_status, output_reported, rows) in [(403, true, 0), (403, false, 0), (200, true, 1)]
+        {
             let server = MockServer::start().await;
             let deleted = "<DeleteResult><Deleted><Key>nar</Key></Deleted></DeleteResult>";
             let object = ResponseTemplate::new(200)
@@ -1656,7 +1887,12 @@ mod tests {
             let (_session, permit) = granted_permit(&state).await;
             let (writer_out, mut sent) = ProtoWriter::spy(std::time::Duration::from_secs(5));
 
-            run(Commit {
+            let active = if output_reported {
+                ActiveJobs::default()
+            } else {
+                job_waiting_for_output(gradient_types::ids::DispatchedJobId::now_v7())
+            };
+            let commit = run(Commit {
                 writer: writer_out,
                 scheduler: Arc::new(Scheduler::new(Arc::clone(&state))),
                 handles: SessionHandles::from_state(&state),
@@ -1665,8 +1901,8 @@ mod tests {
                 project,
                 dispatched_job: None,
                 fork_evaluation_id: None,
-                active: ActiveJobs::default(),
-                job_id: "build:1".into(),
+                active: active.clone(),
+                job_id: JOB.into(),
                 key: ObjectKey::Nar("c".repeat(32)),
                 segment_cache: None,
                 object: CommittedUpload::Nar {
@@ -1680,8 +1916,12 @@ mod tests {
                 server_granted_upload_size_bytes: nar.len() as u64,
                 permit,
                 output_byte_reservation: None,
-            })
-            .await;
+                early_upload: None,
+                outputs_reported: active.upload_waiter(JOB),
+            });
+            tokio::time::timeout(std::time::Duration::from_secs(30), commit)
+                .await
+                .expect("a failed upload is answered at once");
 
             let msg = gradient_wire::codec::from_bytes::<ServerMessage>(
                 sent.try_recv().unwrap(),
@@ -2005,6 +2245,8 @@ mod tests {
             server_granted_upload_size_bytes: 3,
             permit,
             output_byte_reservation: None,
+            early_upload: None,
+            outputs_reported: OutputWatch::default(),
         });
         tokio::pin!(commit);
 
@@ -2070,6 +2312,8 @@ mod tests {
             server_granted_upload_size_bytes: 3,
             permit,
             output_byte_reservation: None,
+            early_upload: None,
+            outputs_reported: OutputWatch::default(),
         })
         .await;
 
@@ -2205,6 +2449,8 @@ mod tests {
             server_granted_upload_size_bytes,
             permit,
             output_byte_reservation: None,
+            early_upload: None,
+            outputs_reported: OutputWatch::default(),
         })
         .await;
 
@@ -2624,6 +2870,8 @@ mod tests {
             server_granted_upload_size_bytes: 3,
             permit,
             output_byte_reservation: None,
+            early_upload: None,
+            outputs_reported: OutputWatch::default(),
         })
         .await;
 

@@ -21,12 +21,13 @@ use gradient_wire::messages::{MAX_NAR_SIZE_IN_MULTI_NAR, MAX_PROTO_BATCH_BYTES};
 use gradient_wire::types::{UploadMetadata, UploadOutcome, UploadedNar};
 
 use super::super::SessionHandles;
-use super::super::inbound::ActiveJobs;
+use super::super::inbound::{ActiveJobs, OutputWatch};
 use super::super::nar::NarUploadWorkerSession;
 use super::commit::{
     CommittedUpload, borrow_client_claimed_nar_upload_fields, cache_index_record_failed_outcome,
     check_nar_upload_metadata_and_map_to_stored_form, ensure_nar_fits_free_storage,
-    record_nar_with_credentials, rejected, upload_outcome_for_nar_verification_error,
+    record_nar_with_credentials, rejected, remove_orphan_nars,
+    upload_outcome_for_nar_verification_error,
 };
 use super::nar_key;
 
@@ -52,6 +53,7 @@ impl UploadTask {
         &self,
         job_id: &str,
         nars: Vec<UploadedNar>,
+        outputs_reported: OutputWatch,
     ) -> Vec<(String, String)> {
         let mut rejected = Vec::new();
         let mut checked = Vec::with_capacity(nars.len());
@@ -66,7 +68,18 @@ impl UploadTask {
         }
         let storage = &self.handles.db.storage.nar_storage;
         let stored = store_bundle_nars(storage, checked, &mut rejected).await;
-        rejected.extend(self.index_bundle_nars(job_id, stored).await);
+        match outputs_reported.wait_until_write_allowed().await {
+            Ok(()) => rejected.extend(self.index_bundle_nars(job_id, stored).await),
+            Err(reason) => {
+                let keys = stored.iter().map(|nar| nar.key.clone()).collect();
+                remove_orphan_nars(&self.handles.graph, keys).await;
+                rejected.extend(
+                    stored
+                        .into_iter()
+                        .map(|nar| (nar.store_path, reason.clone())),
+                );
+            }
+        }
         rejected
     }
 
@@ -163,7 +176,7 @@ impl UploadTask {
 
 async fn store_bundle_nars(
     storage: &NarStore,
-    nars: Vec<CheckedNar>,
+    mut nars: Vec<CheckedNar>,
     rejected: &mut Vec<(String, String)>,
 ) -> Vec<CheckedNar> {
     let objects: HashMap<String, Bytes> = nars
@@ -178,8 +191,10 @@ async fn store_bundle_nars(
         rejected.extend(nars.into_iter().map(|nar| (nar.store_path, reason.clone())));
         return Vec::new();
     }
-    for nar in &nars {
-        storage.hot().insert(&nar.key, nar.data.clone());
+    for nar in &mut nars {
+        storage
+            .hot()
+            .insert(&nar.key, std::mem::take(&mut nar.data));
     }
     nars
 }
@@ -209,7 +224,8 @@ pub(super) fn rejection_reason(outcome: UploadOutcome) -> Option<String> {
         UploadOutcome::Ok => None,
         UploadOutcome::Retry { reason }
         | UploadOutcome::Rejected { reason }
-        | UploadOutcome::CacheFull { reason } => Some(reason),
+        | UploadOutcome::CacheFull { reason }
+        | UploadOutcome::EarlyUploadLimitReached { reason } => Some(reason),
     }
 }
 
@@ -273,6 +289,90 @@ mod tests {
             stated: check_nar_upload_metadata(&sent, &mapper).unwrap().unwrap(),
             verified,
         }
+    }
+
+    #[tokio::test]
+    async fn a_bundle_of_an_early_build_is_saved_only_after_the_output_report() {
+        use super::super::commit::tests::{
+            build_upload_metadata_with_matching_nar_hash_and_size,
+            state_with_project_and_running_graph,
+        };
+        use crate::handler::inbound::fixture::{JOB, job_waiting_for_output};
+        use gradient_types::ids::DispatchedJobId;
+        use sea_orm::EntityTrait as _;
+
+        let (db, state, project, _secret) = state_with_project_and_running_graph(|s| s).await;
+        let assignment = DispatchedJobId::now_v7();
+        let active = job_waiting_for_output(assignment);
+        let task = UploadTask {
+            scheduler: Arc::new(Scheduler::new(Arc::clone(&state))),
+            handles: SessionHandles::from_state(&state),
+            active: active.clone(),
+            peer_id: "w1".into(),
+            project,
+            mapper: StorePathMapper::for_cache(Arc::new(IdentityMapping), CacheId::nil()),
+        };
+        let bundled_nar = |letter: &str| {
+            let nar = gradient_util::nar::single_file_nar(letter.as_bytes(), false);
+            let (data, metadata) = build_upload_metadata_with_matching_nar_hash_and_size(&nar);
+            let UploadMetadata::Nar(metadata) = metadata else {
+                panic!("{metadata:?}")
+            };
+            UploadedNar {
+                store_path: format!("/nix/store/{}-p", letter.repeat(32)),
+                data: data.into(),
+                metadata: *metadata,
+            }
+        };
+        let saved = async || {
+            gradient_entity::cached_path::Entity::find()
+                .all(&state.db().worker_db)
+                .await
+                .unwrap()
+                .len()
+        };
+        let stored = async |letter: &str| {
+            while state
+                .nar_storage
+                .list_shard(&letter.repeat(2))
+                .await
+                .unwrap()
+                .is_empty()
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        };
+
+        let mut upload = std::pin::pin!(task.verify_and_store_nars(
+            JOB,
+            vec![bundled_nar("c")],
+            active.upload_waiter(JOB)
+        ));
+        tokio::select! {
+            rejected = &mut upload => panic!("no output was reported yet: {rejected:?}"),
+            () = stored("c") => assert_eq!(saved().await, 0),
+        }
+        active.record_waiting_uploads(JOB, assignment);
+        assert_eq!((upload.await, saved().await), (Vec::new(), 1));
+
+        active.insert(
+            JOB.into(),
+            job_waiting_for_output(assignment).remove(JOB).unwrap(),
+        );
+        let mut ended = std::pin::pin!(task.verify_and_store_nars(
+            JOB,
+            vec![bundled_nar("d")],
+            active.upload_waiter(JOB)
+        ));
+        tokio::select! {
+            rejected = &mut ended => panic!("no output was reported yet: {rejected:?}"),
+            () = stored("d") => drop(active.remove(JOB)),
+        }
+        assert_eq!((ended.await.len(), saved().await), (1, 1));
+        let left = state.nar_storage.list_shard("dd").await.unwrap();
+        assert_eq!(left.len(), 0, "the refused upload is deleted");
+        db.finish().await;
     }
 
     async fn upload_nars_to_fake_s3_with_status(put_status: u16) -> (Vec<String>, usize, usize) {
