@@ -128,6 +128,7 @@ mod m20270421_000000_add_worker_count_to_eval_split;
 mod m20270422_000000_add_compile_cache_columns;
 mod m20270422_000001_create_exec_job_comment_and_exec_app_comment;
 mod m20270423_000000_create_task_attribute_missed_failures;
+mod m20270424_000000_recompute_missing_runtime_deps_for_path_array;
 pub mod sql_on_one_connection;
 
 pub struct UpgradeFloor {
@@ -350,6 +351,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20270422_000000_add_compile_cache_columns::Migration),
             Box::new(m20270422_000001_create_exec_job_comment_and_exec_app_comment::Migration),
             Box::new(m20270423_000000_create_task_attribute_missed_failures::Migration),
+            Box::new(m20270424_000000_recompute_missing_runtime_deps_for_path_array::Migration),
         ]
     }
 }

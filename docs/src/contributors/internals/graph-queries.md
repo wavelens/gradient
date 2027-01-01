@@ -68,7 +68,7 @@ Every edge index covers its query, so walks read from indexes alone. For the GC 
 
 ## Counter Updates
 
-The SQL functions `recompute_missing_runtime_deps` and `adjust_unrecorded_input_counts` carry counter changes one level up the graph per step. The first one can move along `store_path_reference`, from a path to the paths referencing it. The second one can move `derivation.unrecorded_input_closure_count` along `derivation_dependency`. Each level has three steps.
+The SQL functions `recompute_missing_runtime_deps` and `adjust_unrecorded_input_counts` carry counter changes one level up the graph per step. The first one can move along `store_path_reference`, from a path to the paths referencing it. One step can count all passed paths, including paths that reference each other. The second one can move `derivation.unrecorded_input_closure_count` along `derivation_dependency`. Each level has three steps.
 
 ```mermaid
 flowchart LR
