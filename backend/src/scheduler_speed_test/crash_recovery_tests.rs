@@ -37,6 +37,8 @@ use super::server::{
 use super::server_heap_allocator::{ServerRuntime, build_counted_runtime};
 use super::workload::{TestGraphShape, make_synthetic_derivation_graph};
 
+mod early_uploads;
+
 const DEADLINE: Duration = Duration::from_secs(60);
 const FLAKE_SOURCE: &str = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-source";
 const JOB_ID_NOT_HELD_BY_SESSION: &str = "job-not-held-by-session";
@@ -141,7 +143,7 @@ impl ServerRestartState {
         let upstream_cache = FakeCacheServer::start().await.unwrap();
         let (secret_file, secret_path) = testing::secret_file();
         let evaluation = EvaluationId::now_v7();
-        let db = seed_scheduler_test_database(evaluation, &secret_path, &upstream_cache.url, 0)
+        let db = seed_scheduler_test_database(evaluation, &secret_path, &upstream_cache.url, 1)
             .await
             .unwrap();
         Self {
