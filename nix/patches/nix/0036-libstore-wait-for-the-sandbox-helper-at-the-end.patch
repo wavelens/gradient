@@ -1,0 +1,67 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Dennis Wuitz <dennis.wuitz@wavelens.io>
+Date: Fri, 1 Jan 2027 07:09:22 +0100
+Subject: [PATCH] libstore: wait for the sandbox helper at the end
+
+A short-lived helper process creates the sandbox process and sends the
+process ID of the sandbox to the daemon. The daemon waited for the
+helper to exit before it read this ID. It now reads the ID first,
+performs the remaining setup steps and waits for the helper at the end.
+Without an ID, the daemon waits for the helper immediately and reports
+the error.
+---
+ .../linux/build/linux-derivation-builder.cc     | 17 +++++++++++++----
+ 1 file changed, 13 insertions(+), 4 deletions(-)
+
+diff --git a/src/libstore/linux/build/linux-derivation-builder.cc b/src/libstore/linux/build/linux-derivation-builder.cc
+index 15fee08..3372886 100644
+--- a/src/libstore/linux/build/linux-derivation-builder.cc
++++ b/src/libstore/linux/build/linux-derivation-builder.cc
+@@ -605,7 +605,10 @@ void ChrootLinuxDerivationBuilder::startChild()
+             if (usingUserNamespace)
+                 options.cloneFlags |= CLONE_NEWUSER;
+ 
+-            auto runSandbox = [this, args = std::move(args)]() { runChild(std::move(args)); };
++            auto runSandbox = [this, &sendPid, args = std::move(args)]() {
++                sendPid.writeSide.close();
++                runChild(std::move(args));
++            };
+             pid_t child = unix::INVALID_PID;
+ 
+             if (cgroup) {
+@@ -636,7 +639,10 @@ void ChrootLinuxDerivationBuilder::startChild()
+ 
+     sendPid.writeSide.close();
+ 
+-    if (auto status = helper.wait(); !statusOk(status)) {
++    auto sandboxProcessLine = FdSource(sendPid.readSide.get()).readLine(true);
++    if (sandboxProcessLine.empty()) {
++        auto status = helper.wait();
++        userNamespaceSync.writeSide = -1;
+         processSandboxSetupMessages();
+         // Only reached if the child process didn't send an exception.
+         throw Error("unable to start build process: %s", statusToString(status));
+@@ -660,8 +666,7 @@ void ChrootLinuxDerivationBuilder::startChild()
+         userNamespaceSync.writeSide = -1;
+     });
+ 
+-    FdSource sendPidSource(sendPid.readSide.get());
+-    auto ss = tokenizeString<std::vector<std::string>>(sendPidSource.readLine());
++    auto ss = tokenizeString<std::vector<std::string>>(sandboxProcessLine);
+     assert(ss.size() == 2);
+     pid = string2Int<pid_t>(ss[0]).value();
+     bool createdInCgroup = ss[1] == "1";
+@@ -727,6 +732,10 @@ void ChrootLinuxDerivationBuilder::startChild()
+     /* Signal the builder that we've updated its user namespace. */
+     writeFull(userNamespaceSync.writeSide.get(), "1\n");
+     userNamespaceSyncDone = true;
++
++    /* The helper can take longer to exit than the steps above, so wait for it at the end. */
++    if (auto status = helper.wait(); !statusOk(status))
++        throw Error("unable to start build process: %s", statusToString(status));
+ }
+ 
+ void ChrootLinuxDerivationBuilder::enterChroot()
+-- 
+2.56.1
+
