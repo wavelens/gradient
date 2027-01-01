@@ -3470,11 +3470,14 @@ async fn two_concurrent_requests_same_derivation_commit_once() {
     case.eval_result(&key, vec![reported]).await.unwrap();
     let mut events = case.ctx.events.subscribe();
 
-    let requested = [base.as_str()];
-    tokio::join!(
-        request_drvs(&case, e1, &requested),
-        request_drvs(&case, e1, &requested)
-    );
+    let project = case.db.project_of(e1).await;
+    let mapper = case.ctx.project_mapper(project).await.unwrap();
+    let paths = [format!("/nix/store/{base}")];
+    let request =
+        || gradient_graph::write_drv_on_request(&case.graph, &case.ctx, &mapper, project, &paths);
+    let (first, second) = tokio::join!(request(), request());
+    first.unwrap();
+    second.unwrap();
 
     assert!(case.cached_path(&hash).await.is_some());
     let mut commits = 0;

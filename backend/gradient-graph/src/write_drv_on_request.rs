@@ -77,20 +77,25 @@ pub async fn write_drv_on_request(
     project: ProjectId,
     drv_paths: &[String],
 ) -> anyhow::Result<()> {
-    let files = TrustedDerivationFiles::lookup_trusted_copies(
-        &ctx.worker_db,
-        &ctx.storage.nar_storage,
-        mapper,
-        project,
-        drv_paths,
-    )
-    .await?;
-    let mut unsaved: Vec<&str> = files.readable_derivation_files(drv_paths).collect();
+    let mut unsaved: Vec<&str> = drv_paths.iter().map(String::as_str).collect();
     while !unsaved.is_empty() {
         let mut written_by_others = Vec::new();
         for chunk in unsaved.chunks(FILES_PER_CHUNK) {
-            let (reserved, others) = graph.drv_writes_in_progress.reserve_or_wait(chunk);
+            let (mut reserved, others) = graph.drv_writes_in_progress.reserve_or_wait(chunk);
             written_by_others.extend(others);
+            let reserved_paths: Vec<String> = reserved
+                .iter()
+                .map(|write| write.drv_path.to_owned())
+                .collect();
+            let files = TrustedDerivationFiles::lookup_trusted_copies(
+                &ctx.worker_db,
+                &ctx.storage.nar_storage,
+                mapper,
+                project,
+                &reserved_paths,
+            )
+            .await?;
+            reserved.retain(|write| files.is_derivation_readable(write.drv_path));
             write_reserved_drvs(graph, ctx, mapper, &files, reserved).await?;
         }
         unsaved.clear();
