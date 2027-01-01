@@ -889,6 +889,7 @@ impl Step for Build {
                 &mut job.abort,
                 early_inputs,
                 &mut job.gc_handles,
+                &mut job.output_upload,
             )
             .await?;
         Ok(())

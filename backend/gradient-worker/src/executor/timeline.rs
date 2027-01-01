@@ -193,12 +193,12 @@ pub(crate) struct PendingUpload {
 }
 
 impl PendingUpload {
-    pub(crate) fn set_waiting_for_download(&mut self, waiting: bool) {
+    pub(crate) fn set_waiting(&mut self, waiting: bool) {
         let was_waiting = std::mem::replace(&mut self.waiting, waiting);
         self.shared
             .uploads
             .lock()
-            .set_waiting_for_download(was_waiting, waiting, Instant::now());
+            .set_waiting(was_waiting, waiting, Instant::now());
     }
 }
 
@@ -314,12 +314,12 @@ mod tests {
         let push = t.enter(JobPhase::NarPush);
         let mut first = t.track_unfinished_upload();
         let mut second = t.track_unfinished_upload();
-        first.set_waiting_for_download(true);
+        first.set_waiting(true);
         std::thread::sleep(pause);
-        second.set_waiting_for_download(true);
+        second.set_waiting(true);
         std::thread::sleep(pause * 4);
         drop(first);
-        second.set_waiting_for_download(false);
+        second.set_waiting(false);
         std::thread::sleep(pause);
         drop((second, push, compress, fetch));
 

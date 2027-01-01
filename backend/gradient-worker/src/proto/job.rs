@@ -28,6 +28,7 @@ use gradient_worker_client::correlation::{
 };
 #[cfg(feature = "exec")]
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
+use tokio::sync::watch;
 use tracing::{debug, warn};
 
 use crate::count::clamp_to_u32;
@@ -66,6 +67,7 @@ pub struct JobUpdater {
     pub(crate) store: Option<Arc<LocalNixStore>>,
     pub(crate) timeline: Arc<JobTimeline>,
     pub(crate) uploads: UploadClient,
+    pub(crate) output_reported: Option<watch::Receiver<bool>>,
     pub(crate) log: JobLog,
     pub(crate) eval_result_batch_byte_limit: usize,
     pub(crate) http_client_for_user_urls: HttpClientForUserSuppliedUrls,
@@ -284,6 +286,7 @@ impl JobUpdater {
             store,
             timeline,
             uploads,
+            output_reported: None,
             log,
             eval_result_batch_byte_limit: gradient_wire::constants::BULK_CHUNK_SIZE,
             http_client_for_user_urls: HttpClientForUserSuppliedUrls::shared_public_only().clone(),
@@ -319,6 +322,7 @@ impl JobUpdater {
             store: self.store.clone(),
             timeline: self.timeline.concurrent(),
             uploads: self.uploads.clone(),
+            output_reported: self.output_reported.clone(),
             log: self.log.clone(),
             eval_result_batch_byte_limit: self.eval_result_batch_byte_limit,
             http_client_for_user_urls: self.http_client_for_user_urls.clone(),
@@ -741,11 +745,33 @@ impl JobUpdater {
     }
 
     async fn send_update_before_commit(&self, update: JobUpdateKind) -> Result<()> {
-        let version = self.writer.current_protocol_version();
-        if version.is_some_and(|version| version >= UNCOMMITTED_INPUTS_SINCE) {
+        if self.server_supports_uncommitted_inputs() {
             self.send_update(update).await?;
         }
         Ok(())
+    }
+
+    pub(crate) fn server_supports_uncommitted_inputs(&self) -> bool {
+        self.writer
+            .current_protocol_version()
+            .is_some_and(|version| version >= UNCOMMITTED_INPUTS_SINCE)
+    }
+
+    pub(crate) fn is_output_reported(&self) -> bool {
+        self.output_reported
+            .as_ref()
+            .is_none_or(|reported| *reported.borrow())
+    }
+
+    pub(crate) fn wait_for_output_report(&self) -> impl Future<Output = ()> + use<> {
+        let reported = self.output_reported.clone();
+        async move {
+            if let Some(mut reported) = reported
+                && reported.wait_for(|reported| *reported).await.is_err()
+            {
+                std::future::pending().await
+            }
+        }
     }
 
     pub async fn report_step_result(&self, result: StepResult) -> Result<()> {
