@@ -36,8 +36,9 @@ use crate::jobs::{
     AssignDecision, Assignment, AssignmentMessage, AssignmentRecord, AwaitingReclaim,
     BoardActiveJob, CandidateDetail, DispatchAction, HeldReclaim, HigherScoringWorker,
     JobHolderAnswer, JobTracker, LostMember, PendingComputeJob, PendingJob, PendingJobInfo,
-    Reattached, RefusedAndRevokedReattachedJobs, RevokedJobs, WorkerJobScore, outputs_present,
-    score_worker_job_by_missing_inputs, visible_to, worker_capability_flags_allow_job,
+    Reattached, RefusedAndRevokedReattachedJobs, RevokedJobs, ScoredCandidate, WorkerJobScore,
+    outputs_present, score_worker_job_by_missing_inputs, visible_to,
+    worker_capability_flags_allow_job,
 };
 use crate::loops::caps_of;
 use crate::missing_download_paths::{collect_missing_paths, missing_dependency_totals};
@@ -49,7 +50,7 @@ use crate::proxy_running_totals::{
 use crate::proxy_work_totals::{ProxyWorkTotals, ProxyWorkTotalsLastCalculationAndSend};
 use crate::storage_backlog::{AssignedJobTransfers, BuildTransfer};
 use crate::uncommitted_job_assignments::{
-    UncommittedJobAssignment, UncommittedJobAssignments, WorkerUncommittedBuilds,
+    HeldBuild, UncommittedJobAssignment, UncommittedJobAssignments, WorkerUncommittedBuilds,
 };
 use gradient_pool::session_port::{SessionPort, SessionSignal};
 use gradient_pool::worker_jobs::JobsWithTotals;
@@ -68,12 +69,8 @@ pub(crate) fn should_send_demand(last_sent: u64, ready: u64) -> bool {
             || ready.abs_diff(last_sent).saturating_mul(4) >= last_sent)
 }
 
-fn remove_rows_of_uploads(rows: &mut Vec<ClosureQueryRow>, uncommitted_input_paths: &[String]) {
-    let uploading_outputs: HashSet<(&str, &str)> = uncommitted_input_paths
-        .iter()
-        .filter_map(|path| path.rsplit('/').next()?.split_once('-'))
-        .collect();
-    rows.retain(|row| !uploading_outputs.contains(&(row.hash.as_str(), row.name.as_str())));
+fn held_build(job_id: String, job: &AssignedJob) -> HeldBuild {
+    HeldBuild::new(job_id, job.stage != Some(BuildStage::Upload))
 }
 
 fn estimated_end_instant(slot_busy_seconds: Option<f64>) -> Option<Instant> {
@@ -193,6 +190,12 @@ pub struct AcceptedBuildOutput {
     pub dispatched_job: DispatchedJobId,
     pub build: PendingComputeJob,
     pub worker_builds: WorkerUncommittedBuilds,
+}
+
+pub struct BuildBeforeInputStorage {
+    pub parent: ParentWithPendingInputs,
+    pub build: PendingComputeJob,
+    pub input_closure_rows: Vec<ClosureQueryRow>,
 }
 
 pub struct EnqueueManyEntry {
@@ -601,15 +604,10 @@ pub enum SchedulerMsg {
     },
     AssignDuringUpload {
         reporting_worker: String,
-        parents: Vec<ParentWithPendingInputs>,
-        parent_input_closures: Vec<ClosureQueryRow>,
-        parent_build_jobs: Vec<(String, PendingComputeJob)>,
+        builds: Vec<BuildBeforeInputStorage>,
+        input_job_ids_by_derivation: HashMap<DerivationId, String>,
         reported: DerivationId,
         reported_output_paths: Vec<String>,
-    },
-    UncommittedSnapshotForWorker {
-        worker: String,
-        reply: RpcReplyPort<WorkerUncommittedBuilds>,
     },
     StartLoadedWaitingJobs {
         job_ids: Vec<String>,
@@ -802,7 +800,6 @@ impl SchedulerMsg {
             Self::GetRunningJobsPerWorker { .. } => "GetRunningJobsPerWorker",
             Self::SetOtherInstanceStates { .. } => "SetOtherInstanceStates",
             Self::AssignDuringUpload { .. } => "AssignDuringUpload",
-            Self::UncommittedSnapshotForWorker { .. } => "UncommittedSnapshotForWorker",
             Self::StartLoadedWaitingJobs { .. } => "StartLoadedWaitingJobs",
             Self::CancelInputAssignments { .. } => "CancelInputAssignments",
             Self::AbortWaitingAssignment { .. } => "AbortWaitingAssignment",
@@ -1654,20 +1651,17 @@ impl SchedulerCore {
         reporting_worker: &str,
         reported: DerivationId,
         reported_output_paths: &[String],
-        parents: Vec<ParentWithPendingInputs>,
-        parent_input_closures: Vec<ClosureQueryRow>,
-        parent_build_jobs: Vec<(String, PendingComputeJob)>,
+        builds: Vec<BuildBeforeInputStorage>,
+        input_job_ids_by_derivation: HashMap<DerivationId, String>,
     ) {
-        let mut parent_build_jobs: HashMap<String, PendingComputeJob> =
-            parent_build_jobs.into_iter().collect();
-        let mut input_closure_rows_by_build: HashMap<DerivationId, Vec<ClosureQueryRow>> =
-            HashMap::new();
-        for row in parent_input_closures {
-            let rows = input_closure_rows_by_build.entry(row.build).or_default();
-            rows.push(row);
-        }
-        let mut worker_builds = self.uncommitted_snapshot_for_worker(reporting_worker);
-        for parent in parents {
+        let mut worker_builds = self
+            .uncommitted_snapshot_for_worker_jobs(reporting_worker, input_job_ids_by_derivation);
+        for BuildBeforeInputStorage {
+            parent,
+            build,
+            input_closure_rows,
+        } in builds
+        {
             let job_id = crate::jobs::build_job_key(parent.derivation_build);
             if !worker_builds.can_assign_parent(&parent, reported)
                 || self.tracker.contains_job(&job_id)
@@ -1679,14 +1673,11 @@ impl SchedulerCore {
                 continue;
             }
             let Some(uncommitted_input_paths) = self.uncommitted_input_paths(
-                &worker_builds.job_ids_by_derivation,
+                &worker_builds.builds_by_derivation,
                 reported,
                 reported_output_paths,
                 &parent.pending_inputs,
             ) else {
-                continue;
-            };
-            let Some(build) = parent_build_jobs.remove(&job_id) else {
                 continue;
             };
             let mut waiting = UncommittedJobAssignment {
@@ -1694,6 +1685,12 @@ impl SchedulerCore {
                 worker: reporting_worker.to_owned(),
                 assignment_id: DispatchedJobId::now_v7(),
                 pending_inputs: parent.pending_inputs.clone(),
+                pending_input_job_ids: parent
+                    .pending_inputs
+                    .iter()
+                    .filter_map(|input| worker_builds.builds_by_derivation.get(input))
+                    .map(|build| build.job_id.clone())
+                    .collect(),
                 uncommitted_input_paths,
                 job: PendingJob::Compute(build),
             };
@@ -1710,10 +1707,6 @@ impl SchedulerCore {
                 self.release_job(&worker, &waiting.job_id);
                 continue;
             };
-            let mut input_closure_rows = input_closure_rows_by_build
-                .remove(&parent.derivation)
-                .unwrap_or_default();
-            remove_rows_of_uploads(&mut input_closure_rows, &waiting.uncommitted_input_paths);
             let assignment = Assignment {
                 job: worker_job,
                 ram_need: waiting
@@ -1748,7 +1741,7 @@ impl SchedulerCore {
 
     fn uncommitted_input_paths(
         &self,
-        job_ids: &HashMap<DerivationId, String>,
+        builds_by_derivation: &HashMap<DerivationId, HeldBuild>,
         reported: DerivationId,
         reported_output_paths: &[String],
         pending_inputs: &[DerivationId],
@@ -1759,7 +1752,7 @@ impl SchedulerCore {
                 paths.extend(reported_output_paths.iter().cloned());
                 continue;
             }
-            let job_id = job_ids.get(input)?;
+            let job_id = &builds_by_derivation.get(input)?.job_id;
             let waiting = self
                 .uncommitted_assignments
                 .early_assignment_for_job(job_id);
@@ -1783,54 +1776,45 @@ impl SchedulerCore {
         }
     }
 
-    fn worker_job_ids_by_derivation(&self, worker: &str) -> HashMap<DerivationId, String> {
-        let waiting = self
-            .uncommitted_assignments
-            .early_assignments_for_worker(worker)
-            .filter_map(|waiting| Some((waiting.derivation()?, waiting.job_id.clone())));
-        self.pool
+    fn uncommitted_snapshot_for_worker(&self, worker: &str) -> WorkerUncommittedBuilds {
+        let builds = self
+            .pool
             .assigned_jobs(worker)
             .into_iter()
-            .flat_map(JobsWithTotals::keys)
-            .filter_map(|job_id| {
-                let build = self.tracker.active_build_job(job_id)?;
-                Some((build.derivation, job_id.clone()))
+            .flat_map(JobsWithTotals::iter)
+            .filter_map(|(job_id, job)| {
+                let build = self.build_for_job(job_id)?;
+                Some((build.derivation, held_build(job_id.clone(), job)))
             })
-            .chain(waiting)
-            .collect()
+            .collect();
+        WorkerUncommittedBuilds::new(
+            builds,
+            self.uncommitted_assignments
+                .early_assignments_for_worker(worker),
+        )
     }
 
-    fn uncommitted_snapshot_for_worker(&self, worker: &str) -> WorkerUncommittedBuilds {
-        let mut builds = WorkerUncommittedBuilds {
-            job_ids_by_derivation: self.worker_job_ids_by_derivation(worker),
-            ..WorkerUncommittedBuilds::default()
-        };
-        builds.next_build_waiting = builds
-            .job_ids_by_derivation
-            .iter()
-            .filter(|(_, job_id)| {
-                self.pool
-                    .assigned_job(worker, job_id)
-                    .is_some_and(|job| job.stage != Some(BuildStage::Upload))
+    fn uncommitted_snapshot_for_worker_jobs(
+        &self,
+        worker: &str,
+        job_ids_by_derivation: HashMap<DerivationId, String>,
+    ) -> WorkerUncommittedBuilds {
+        let builds: HashMap<DerivationId, HeldBuild> = job_ids_by_derivation
+            .into_iter()
+            .filter_map(|(derivation, job_id)| {
+                let job = self.pool.assigned_job(worker, &job_id)?;
+                Some((derivation, held_build(job_id, job)))
             })
-            .map(|(derivation, _)| (*derivation, false))
             .collect();
-        for waiting in self
-            .uncommitted_assignments
-            .early_assignments_for_worker(worker)
-        {
-            for input in &waiting.pending_inputs {
-                if let Some(next_build_waiting) = builds.next_build_waiting.get_mut(input) {
-                    *next_build_waiting = true;
-                }
-            }
-            if let Some(derivation) = waiting.derivation() {
-                builds
-                    .uncommitted_derivations
-                    .insert(derivation, waiting.pending_inputs.clone());
-            }
-        }
-        builds
+        let early_assignments: Vec<&UncommittedJobAssignment> = builds
+            .keys()
+            .flat_map(|input| {
+                self.uncommitted_assignments
+                    .early_assignments_waiting_for_input(*input)
+            })
+            .filter(|waiting| waiting.worker == worker)
+            .collect();
+        WorkerUncommittedBuilds::new(builds, early_assignments.into_iter())
     }
 
     fn waiting_build_inputs_present(&self, waiting: &UncommittedJobAssignment) -> bool {
@@ -1846,11 +1830,9 @@ impl SchedulerCore {
     fn jobs_of_pending_inputs<'a>(
         &'a self,
         waiting: &'a UncommittedJobAssignment,
-    ) -> impl Iterator<Item = (String, &'a AssignedJob)> {
-        let mut job_ids = self.worker_job_ids_by_derivation(&waiting.worker);
-        waiting.pending_inputs.iter().filter_map(move |input| {
-            let job_id = job_ids.remove(input)?;
-            let job = self.pool.assigned_job(&waiting.worker, &job_id)?;
+    ) -> impl Iterator<Item = (&'a String, &'a AssignedJob)> {
+        waiting.pending_input_job_ids.iter().filter_map(|job_id| {
+            let job = self.pool.assigned_job(&waiting.worker, job_id)?;
             Some((job_id, job))
         })
     }
@@ -1867,7 +1849,7 @@ impl SchedulerCore {
             return None;
         }
         let assigned = self
-            .try_assign_build_to_worker(waiting, &waiting.job, |_| true)
+            .try_assign_build_to_worker(waiting, &waiting.job)
             .ok()?;
         self.pool.assign_job_waiting_for_inputs(
             worker,
@@ -1926,11 +1908,9 @@ impl SchedulerCore {
         waiting: &UncommittedJobAssignment,
         job: &PendingJob,
     ) -> WorkerJobScore {
-        let job_ids = self.worker_job_ids_by_derivation(&waiting.worker);
-        let outputs_on_worker: HashSet<[u64; 2]> = waiting
-            .pending_inputs
-            .iter()
-            .filter_map(|input| self.build_for_job(job_ids.get(input)?))
+        let outputs_on_worker: HashSet<[u64; 2]> = self
+            .jobs_of_pending_inputs(waiting)
+            .filter_map(|(job_id, _)| self.build_for_job(job_id))
             .flat_map(|build| {
                 build
                     .output_path_bloom_filter_probe_words_after_store_path_mapping
@@ -1960,7 +1940,6 @@ impl SchedulerCore {
         &self,
         waiting: &UncommittedJobAssignment,
         job: &PendingJob,
-        fits: impl Fn(&str) -> bool,
     ) -> Result<(AssignmentRecord, WorkerJobScore), &'static str> {
         let (worker, job_id) = (waiting.worker.as_str(), waiting.job_id.as_str());
         let (authorized, caps) = self.auth_and_caps(worker);
@@ -1977,10 +1956,41 @@ impl SchedulerCore {
                 &*self.policy,
                 &self.latest_instance_snapshot,
                 |_| caps.clone(),
-                fits,
+                |_| true,
             )
             .ok_or(INSUFFICIENT_CAPACITY_REASON)?;
         Ok((record, score))
+    }
+
+    fn try_score_waiting_build(
+        &self,
+        waiting: &UncommittedJobAssignment,
+        job: &PendingJob,
+    ) -> Result<(ScoredCandidate, WorkerJobScore), &'static str> {
+        let (worker, job_id) = (waiting.worker.as_str(), waiting.job_id.as_str());
+        let instance = &self.latest_instance_snapshot;
+        let (authorized, caps) = self.auth_and_caps(worker);
+        if !visible_to(job, &authorized, caps.as_ref()) {
+            return Err(PROJECT_ACCESS_LOST_REASON);
+        }
+        let missing_inputs = self.missing_worker_downloads(waiting, job);
+        let scored = self
+            .tracker
+            .score_job_on_worker(
+                worker,
+                caps.as_ref(),
+                job_id,
+                job,
+                &missing_inputs,
+                &self.tracker.project_work_shares(&*self.policy, instance),
+                &*self.policy,
+                instance,
+            )
+            .filter(|_| {
+                self.worker_can_take_build_ignoring_own_reservation(worker, job_id, job, instance)
+            })
+            .ok_or(INSUFFICIENT_CAPACITY_REASON)?;
+        Ok((scored, missing_inputs))
     }
 
     fn start_or_withdraw_waiting_builds(&mut self, worker: &str, input_job_id: &str) {
@@ -1994,9 +2004,9 @@ impl SchedulerCore {
         };
         let startable: Vec<UncommittedJobAssignment> = self
             .uncommitted_assignments
-            .early_assignments_for_worker(worker)
+            .early_assignments_waiting_for_input(input)
             .filter(|waiting| {
-                waiting.pending_inputs.contains(&input)
+                waiting.worker == worker
                     && self
                         .pool
                         .assigned_job(worker, &waiting.job_id)
@@ -2016,14 +2026,14 @@ impl SchedulerCore {
         &mut self,
         waiting: &UncommittedJobAssignment,
         job: &PendingJob,
-    ) -> Result<(AssignmentRecord, WorkerJobScore), &'static str> {
+    ) -> Result<(), &'static str> {
         let (worker, job_id) = (waiting.worker.as_str(), waiting.job_id.as_str());
         let assigned = self
             .pool
             .assigned_job(worker, job_id)
             .ok_or(INSUFFICIENT_CAPACITY_REASON)?;
         if !assigned.waiting_for_input {
-            return self.try_assign_build_to_worker(waiting, job, |_| true);
+            return Ok(());
         }
         let slot = match assigned.slot {
             BuildSlotUse::SentBeforeInputs => self.choose_slot_before_inputs(waiting)?,
@@ -2032,23 +2042,22 @@ impl SchedulerCore {
             }
         };
         let instance = Arc::clone(&self.latest_instance_snapshot);
-        let (record, score) = self.try_assign_build_to_worker(waiting, job, |_| {
-            self.worker_can_take_build_ignoring_own_reservation(worker, job_id, job, &instance)
-        })?;
-        let ram_need = job.ram_need_with(record.choice.as_ref(), score.outputs_present);
+        let (scored, missing_inputs) = self.try_score_waiting_build(waiting, job)?;
+        let outputs_present = missing_inputs.outputs_present;
+        let ram_need = job.ram_need_with(scored.choice.as_ref(), outputs_present);
         let (reserved_ram_mb, reserved_cpu_millicores) =
-            self.reserved_ram_and_cpu(worker, job, &ram_need, score.outputs_present, &instance);
+            self.reserved_ram_and_cpu(worker, job, &ram_need, outputs_present, &instance);
         let usage_phases =
-            self.expected_usage_phases(worker, job, record.choice.as_ref(), reserved_ram_mb);
+            self.expected_usage_phases(worker, job, scored.choice.as_ref(), reserved_ram_mb);
         self.pool.start_waiting_job(
             worker,
             job_id,
             slot,
             reserved_ram_mb,
             reserved_cpu_millicores,
-            estimated_end_instant(record.slot_busy_seconds),
+            estimated_end_instant(scored.expected_slot_busy_seconds(job)),
         );
-        self.store_job_expected_work(worker, job_id, job, score.outputs_present);
+        self.store_job_expected_work(worker, job_id, job, outputs_present);
         if !usage_phases.is_empty() {
             self.pool
                 .set_job_predicted_resource_usage(worker, job_id, usage_phases);
@@ -2056,16 +2065,15 @@ impl SchedulerCore {
         if let Some(derivation) = waiting.derivation() {
             self.withdraw_lower_score_waiting_builds(worker, derivation);
         }
-        Ok((record, score))
+        Ok(())
     }
 
     fn withdraw_lower_score_waiting_builds(&mut self, worker: &str, started: DerivationId) {
         let next: Vec<UncommittedJobAssignment> = self
             .uncommitted_assignments
-            .early_assignments_for_worker(worker)
+            .early_assignments_waiting_for_input(started)
             .filter(|waiting| {
-                waiting.pending_inputs.contains(&started)
-                    && self.waiting_build_inputs_started(waiting)
+                waiting.worker == worker && self.waiting_build_inputs_started(waiting)
             })
             .cloned()
             .collect();
@@ -2123,7 +2131,8 @@ impl SchedulerCore {
         let uploading_input = self
             .jobs_of_pending_inputs(waiting)
             .map(|(job_id, _)| job_id)
-            .find(|job_id| jobs.is_some_and(|jobs| !jobs.slot_taken_by_other(job_id)));
+            .find(|job_id| jobs.is_some_and(|jobs| !jobs.slot_taken_by_other(job_id)))
+            .cloned();
         match uploading_input {
             Some(job_id) => Ok(BuildSlotUse::UploadResultSlot(job_id)),
             None if self.pool.remaining_capacity(worker, &JobKind::Build) > 0 => {
@@ -2339,7 +2348,8 @@ impl SchedulerCore {
         job: &mut PendingJob,
     ) -> Result<(), &'static str> {
         let worker = waiting.worker.as_str();
-        let (mut record, score) = self.try_start_early_build(waiting, job)?;
+        let (mut record, score) = self.try_assign_build_to_worker(waiting, job)?;
+        self.try_start_early_build(waiting, job)?;
         record.assignment_id = waiting.assignment_id;
         let caps = self.pool.worker_caps(worker);
         let worker_job = job
@@ -4019,22 +4029,17 @@ impl CoreActor {
             }
             SchedulerMsg::AssignDuringUpload {
                 reporting_worker,
-                parents,
-                parent_input_closures,
-                parent_build_jobs,
+                builds,
+                input_job_ids_by_derivation,
                 reported,
                 reported_output_paths,
             } => core.assign_during_upload(
                 &reporting_worker,
                 reported,
                 &reported_output_paths,
-                parents,
-                parent_input_closures,
-                parent_build_jobs,
+                builds,
+                input_job_ids_by_derivation,
             ),
-            SchedulerMsg::UncommittedSnapshotForWorker { worker, reply } => {
-                let _ = reply.send(core.uncommitted_snapshot_for_worker(&worker));
-            }
             SchedulerMsg::StartLoadedWaitingJobs { job_ids, reply } => {
                 let _ = reply.send(core.start_loaded_waiting_jobs(job_ids));
             }
@@ -5177,32 +5182,25 @@ mod tests {
         let derivation = DerivationId::now_v7();
         let first = DerivationBuildId::now_v7();
         let input = DerivationId::now_v7();
-        let parent = |derivation_build| ParentWithPendingInputs {
-            derivation,
-            derivation_build,
-            pending_inputs: vec![input],
-        };
-        let job_of = |derivation_build| {
-            (
-                crate::jobs::build_job_key(derivation_build),
-                PendingComputeJob {
-                    derivation,
-                    ..build_job(
-                        EvaluationId::now_v7(),
-                        ProjectId::now_v7(),
-                        derivation_build,
-                    )
-                },
-            )
+        let parent_build = || BuildBeforeInputStorage {
+            parent: ParentWithPendingInputs {
+                derivation,
+                derivation_build: first,
+                pending_inputs: vec![input],
+            },
+            build: PendingComputeJob {
+                derivation,
+                ..build_job(EvaluationId::now_v7(), ProjectId::now_v7(), first)
+            },
+            input_closure_rows: Vec::new(),
         };
 
         core.assign_during_upload(
             "w1",
             input,
             &[],
-            vec![parent(first), parent(first)],
-            Vec::new(),
-            vec![job_of(first)],
+            vec![parent_build(), parent_build()],
+            HashMap::new(),
         );
 
         assert_eq!(
@@ -5230,13 +5228,16 @@ mod tests {
             "w1",
             input.derivation,
             &[],
-            vec![ParentWithPendingInputs {
-                derivation: parent.derivation,
-                derivation_build: shared_build,
-                pending_inputs: vec![input.derivation],
+            vec![BuildBeforeInputStorage {
+                parent: ParentWithPendingInputs {
+                    derivation: parent.derivation,
+                    derivation_build: shared_build,
+                    pending_inputs: vec![input.derivation],
+                },
+                build: parent,
+                input_closure_rows: Vec::new(),
             }],
-            Vec::new(),
-            vec![(parent_key.clone(), parent)],
+            HashMap::new(),
         );
         assert_eq!(received(&mut receiver), vec![parent_key.clone()]);
 

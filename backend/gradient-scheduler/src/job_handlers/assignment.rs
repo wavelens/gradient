@@ -65,6 +65,12 @@ impl Scheduler {
             .claim_picked_build_assignments(worker_id, connection, builds)
             .await;
         for (position, mut assignment) in uncommitted {
+            if let DispatchAction::UncommittedInputAssignment {
+                uncommitted_input_paths,
+            } = &assignment.assignment_kind
+            {
+                remove_rows_of_uploads(&mut assignment.input_closure_rows, uncommitted_input_paths);
+            }
             missing_inputs
                 .path_rows
                 .append(&mut assignment.input_closure_rows);
@@ -962,6 +968,14 @@ fn closure_query_bloom_words(
         ),
         None => row.bloom_probe_words,
     }
+}
+
+fn remove_rows_of_uploads(rows: &mut Vec<ClosureQueryRow>, uncommitted_input_paths: &[String]) {
+    let uploading_outputs: HashSet<(&str, &str)> = uncommitted_input_paths
+        .iter()
+        .filter_map(|path| path.rsplit('/').next()?.split_once('-'))
+        .collect();
+    rows.retain(|row| !uploading_outputs.contains(&(row.hash.as_str(), row.name.as_str())));
 }
 
 fn assign_won_build_inputs(kept: &mut [(usize, Assignment)], rows: Vec<ClosureQueryRow>) {

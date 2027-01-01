@@ -686,7 +686,7 @@ impl From<&AssignmentRecord> for ClaimGate {
 pub(crate) struct ScoredCandidate {
     total: f64,
     vetoed: bool,
-    choice: Option<CoreChoice>,
+    pub(crate) choice: Option<CoreChoice>,
     rule_score_breakdown: ScoreBreakdown,
     store_bloom_filter_missing_inputs_and_outputs_present: WorkerJobScore,
     job_project_running_build_work_share: Option<f32>,
@@ -709,7 +709,7 @@ impl ScoredCandidate {
             .map_or(0.0, |estimate| estimate.start_delay_secs)
     }
 
-    fn expected_slot_busy_seconds(&self, job: &PendingJob) -> Option<f64> {
+    pub(crate) fn expected_slot_busy_seconds(&self, job: &PendingJob) -> Option<f64> {
         let estimate = self.rule_score_breakdown.estimate.as_ref()?;
         let outputs_present = self
             .store_bloom_filter_missing_inputs_and_outputs_present
@@ -1338,7 +1338,7 @@ fn assignment_record_for(
     }
 }
 
-struct ProjectWorkShare {
+pub(crate) struct ProjectWorkShare {
     by_project: HashMap<ProjectId, f64>,
     total: f64,
 }
@@ -3170,37 +3170,20 @@ impl JobTracker {
             .into_iter()
             .find_map(|(worker_id, missing_inputs)| {
                 let caps = caps_of(&worker_id);
-                let now = Instant::now();
-                let rejected: HashSet<String> = (self.worker_rejected_job(&worker_id, job_id, now)
-                    && self.has_other_capable_worker(&worker_id, job_id, job, now))
-                .then(|| job_id.to_owned())
-                .into_iter()
-                .collect();
-                let worker_ctx = WorkerContext {
-                    rejected_job_ids: Some(&rejected),
-                    ..worker_context_of(Some(&worker_id), caps.as_ref())
-                };
-                let sc = self.score_job(
-                    job_id,
-                    job,
-                    &missing_inputs,
-                    &shares,
-                    policy,
-                    instance,
-                    &worker_ctx,
-                    &[],
-                    gradient_types::now(),
-                );
-                let vetoed_beyond_resources = sc
-                    .rule_score_breakdown
-                    .vetoes
-                    .iter()
-                    .any(|veto| !is_resource_saturation_veto(veto));
-                if vetoed_beyond_resources || !fits(&worker_id) {
-                    return None;
-                }
+                let sc = self
+                    .score_job_on_worker(
+                        &worker_id,
+                        caps.as_ref(),
+                        job_id,
+                        job,
+                        &missing_inputs,
+                        &shares,
+                        policy,
+                        instance,
+                    )
+                    .filter(|_| fits(&worker_id))?;
                 let record = assignment_record_with_snapshots(
-                    &worker_ctx,
+                    &worker_context_of(Some(&worker_id), caps.as_ref()),
                     caps.as_ref(),
                     job_id,
                     job,
@@ -3211,7 +3194,51 @@ impl JobTracker {
             })
     }
 
-    fn project_work_shares(
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "arg-heavy; refactor tracked in #503"
+    )]
+    pub(crate) fn score_job_on_worker(
+        &self,
+        worker_id: &str,
+        caps: Option<&WorkerCaps>,
+        job_id: &str,
+        job: &PendingJob,
+        missing_inputs: &WorkerJobScore,
+        shares: &ProjectWorkShare,
+        policy: &dyn ScoringPolicy,
+        instance: &gradient_pool::score::InstanceContext,
+    ) -> Option<ScoredCandidate> {
+        let now = Instant::now();
+        let rejected: HashSet<String> = (self.worker_rejected_job(worker_id, job_id, now)
+            && self.has_other_capable_worker(worker_id, job_id, job, now))
+        .then(|| job_id.to_owned())
+        .into_iter()
+        .collect();
+        let worker_ctx = WorkerContext {
+            rejected_job_ids: Some(&rejected),
+            ..worker_context_of(Some(worker_id), caps)
+        };
+        let scored = self.score_job(
+            job_id,
+            job,
+            missing_inputs,
+            shares,
+            policy,
+            instance,
+            &worker_ctx,
+            &[],
+            gradient_types::now(),
+        );
+        scored
+            .rule_score_breakdown
+            .vetoes
+            .iter()
+            .all(|veto| is_resource_saturation_veto(veto))
+            .then_some(scored)
+    }
+
+    pub(crate) fn project_work_shares(
         &self,
         policy: &dyn ScoringPolicy,
         instance: &gradient_pool::score::InstanceContext,
