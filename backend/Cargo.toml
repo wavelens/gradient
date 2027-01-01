@@ -197,18 +197,18 @@ russh       = { version = "0.65", default-features = false, features = ["aws-lc-
 shell-words = { version = "1.1", default-features = false, features = ["std"] }
 socket2     = { version = "0.6", default-features = false }
 
-harmonia-daemon                = { git = "https://github.com/DerDennisOP/harmonia.git", branch = "build-resource-usage", default-features = false }
-harmonia-file-nar              = { git = "https://github.com/DerDennisOP/harmonia.git", branch = "build-resource-usage", default-features = false }
-harmonia-protocol              = { git = "https://github.com/DerDennisOP/harmonia.git", branch = "build-resource-usage", default-features = false }
-harmonia-store-aterm           = { git = "https://github.com/DerDennisOP/harmonia.git", branch = "build-resource-usage", default-features = false }
-harmonia-store-content-address = { git = "https://github.com/DerDennisOP/harmonia.git", branch = "build-resource-usage", default-features = false }
-harmonia-store-derivation      = { git = "https://github.com/DerDennisOP/harmonia.git", branch = "build-resource-usage", default-features = false }
-harmonia-store-db              = { git = "https://github.com/DerDennisOP/harmonia.git", branch = "build-resource-usage", default-features = false }
-harmonia-store-path            = { git = "https://github.com/DerDennisOP/harmonia.git", branch = "build-resource-usage", default-features = false }
-harmonia-store-path-info       = { git = "https://github.com/DerDennisOP/harmonia.git", branch = "build-resource-usage", default-features = false }
-harmonia-store-remote          = { git = "https://github.com/DerDennisOP/harmonia.git", branch = "build-resource-usage", default-features = false }
-harmonia-utils-hash            = { git = "https://github.com/DerDennisOP/harmonia.git", branch = "build-resource-usage", default-features = false }
-harmonia-utils-signature       = { git = "https://github.com/DerDennisOP/harmonia.git", branch = "build-resource-usage", default-features = false }
+harmonia-daemon                = { git = "https://github.com/DerDennisOP/harmonia.git", branch = "gradient-changes", default-features = false }
+harmonia-file-nar              = { git = "https://github.com/DerDennisOP/harmonia.git", branch = "gradient-changes", default-features = false }
+harmonia-protocol              = { git = "https://github.com/DerDennisOP/harmonia.git", branch = "gradient-changes", default-features = false }
+harmonia-store-aterm           = { git = "https://github.com/DerDennisOP/harmonia.git", branch = "gradient-changes", default-features = false }
+harmonia-store-content-address = { git = "https://github.com/DerDennisOP/harmonia.git", branch = "gradient-changes", default-features = false }
+harmonia-store-derivation      = { git = "https://github.com/DerDennisOP/harmonia.git", branch = "gradient-changes", default-features = false }
+harmonia-store-db              = { git = "https://github.com/DerDennisOP/harmonia.git", branch = "gradient-changes", default-features = false }
+harmonia-store-path            = { git = "https://github.com/DerDennisOP/harmonia.git", branch = "gradient-changes", default-features = false }
+harmonia-store-path-info       = { git = "https://github.com/DerDennisOP/harmonia.git", branch = "gradient-changes", default-features = false }
+harmonia-store-remote          = { git = "https://github.com/DerDennisOP/harmonia.git", branch = "gradient-changes", default-features = false }
+harmonia-utils-hash            = { git = "https://github.com/DerDennisOP/harmonia.git", branch = "gradient-changes", default-features = false }
+harmonia-utils-signature       = { git = "https://github.com/DerDennisOP/harmonia.git", branch = "gradient-changes", default-features = false }
 
 nix-bindings = { version = "0.2356", default-features = false }
 

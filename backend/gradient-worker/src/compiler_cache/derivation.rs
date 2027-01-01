@@ -77,9 +77,7 @@ pub fn with_post_hook(
                 serde_json::from_slice(&json)
                     .context("the structured attributes of the derivation are not a JSON object")?;
             attrs.insert("postHook".to_owned(), post_hook.into());
-            Some(StructuredAttrs::from_json_text_keeping_original_text(
-                serde_json::to_string(&attrs)?,
-            )?)
+            Some(StructuredAttrs::from(attrs))
         }
         None => {
             env.insert(bytes("postHook"), post_hook.into());
