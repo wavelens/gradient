@@ -2631,6 +2631,72 @@ async fn a_chain_link_assigned_at_its_inputs_build_output_carries_the_drv_file_o
 }
 
 #[tokio::test]
+async fn a_chain_link_assigned_at_its_inputs_build_output_leaves_out_the_drv_files_on_the_worker() {
+    let chain = chain_with_b_building_on(W1, 2).await;
+    let case = &chain.case;
+    let (b_drv_hash, _) = B
+        .rsplit('/')
+        .next()
+        .and_then(|name| name.split_once('-'))
+        .expect("a hash");
+    case.install_worker_local_store_bloom_filter(W1, &[b_drv_hash])
+        .await;
+
+    report_b_output(&chain, W1).await;
+    case.scheduler.counts().await.expect("the scheduler counts");
+    let assigned = case.process_queued_dispatch(W1).await;
+
+    let [a] = assigned.as_slice() else {
+        panic!("W1 gets A only, got {}", assigned.len());
+    };
+    assert_eq!(a.job_id(), chain.a);
+    assert!(
+        a.input_closure_rows
+            .iter()
+            .all(|row| row.derivation.is_none()),
+        "{:?}",
+        a.input_closure_rows
+    );
+    chain.case.finish().await;
+}
+
+#[tokio::test]
+async fn a_chain_link_whose_closure_read_fails_is_withdrawn_and_assigned_after_the_commit() {
+    let chain = chain_with_b_building_on(W1, 2).await;
+    let case = &chain.case;
+    report_b_output(&chain, W1).await;
+    case.scheduler.counts().await.expect("the scheduler counts");
+    case.db
+        .execute("ALTER TABLE derivation_input_source RENAME TO input_source_hidden")
+        .await;
+
+    let unsent = case.process_queued_dispatch(W1).await;
+
+    case.db
+        .execute("ALTER TABLE input_source_hidden RENAME TO derivation_input_source")
+        .await;
+    assert!(unsent.is_empty(), "{}", unsent.len());
+    assert_eq!(
+        case.scheduler
+            .counts()
+            .await
+            .expect("the scheduler counts")
+            .active,
+        1,
+        "only B is left on W1"
+    );
+    complete_input_build(&chain, W1).await;
+    case.admit_startable_moves().await;
+    let again = case
+        .request_job(W1, JobKind::Build)
+        .await
+        .expect("W1 gets the build of A after the commit of B");
+    assert_eq!(again.job_id(), chain.a);
+    case.check("after the commit of B").await;
+    chain.case.finish().await;
+}
+
+#[tokio::test]
 async fn c41_a_resync_admits_untracked_builds_without_waking_the_kick_pass() {
     let case = SchedulerCase::start(shape().one(EvaluationId::now_v7(), A, A_OUT)).await;
     let build_kick = case.scheduler.build_kick.clone();

@@ -10,7 +10,6 @@ use std::sync::atomic::AtomicI64;
 use std::time::{Duration, Instant};
 
 use gradient_db::graph::can_start::ParentWithPendingInputs;
-use gradient_db::scheduling::build_input_closure::ClosureQueryRow;
 use gradient_pool::estimate::{CoreChoice, scale_usage_phases};
 use gradient_pool::score::weights::{MAX_BUSY_WORKER_WAIT_SECONDS, REFERENCE_CORES};
 use gradient_pool::score::{
@@ -195,7 +194,6 @@ pub struct AcceptedBuildOutput {
 pub struct BuildBeforeInputStorage {
     pub parent: ParentWithPendingInputs,
     pub build: PendingComputeJob,
-    pub input_closure_rows: Vec<ClosureQueryRow>,
 }
 
 pub struct EnqueueManyEntry {
@@ -1656,12 +1654,7 @@ impl SchedulerCore {
     ) {
         let mut worker_builds = self
             .uncommitted_snapshot_for_worker_jobs(reporting_worker, input_job_ids_by_derivation);
-        for BuildBeforeInputStorage {
-            parent,
-            build,
-            input_closure_rows,
-        } in builds
-        {
+        for BuildBeforeInputStorage { parent, build } in builds {
             let job_id = crate::jobs::build_job_key(parent.derivation_build);
             if !worker_builds.can_assign_parent(&parent, reported)
                 || self.tracker.contains_job(&job_id)
@@ -1716,7 +1709,7 @@ impl SchedulerCore {
                 project_id: waiting.job.project_id(),
                 assignment_record: record,
                 pending: waiting.job.clone(),
-                input_closure_rows,
+                input_closure_rows: Vec::new(),
                 assignment_kind: DispatchAction::UncommittedInputAssignment {
                     uncommitted_input_paths: waiting.uncommitted_input_paths.clone(),
                 },
@@ -5184,7 +5177,6 @@ mod tests {
                 derivation,
                 ..build_job(EvaluationId::now_v7(), ProjectId::now_v7(), first)
             },
-            input_closure_rows: Vec::new(),
         };
 
         core.assign_during_upload(
@@ -5227,7 +5219,6 @@ mod tests {
                     pending_inputs: vec![input.derivation],
                 },
                 build: parent,
-                input_closure_rows: Vec::new(),
             }],
             HashMap::new(),
         );

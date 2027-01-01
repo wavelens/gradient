@@ -21,7 +21,6 @@ use gradient_db::scheduling::assignment_record::{
     SbomJobKeyParts, count_sbom_job_worker_assignments, exec_job_of_continuation_key,
     finish_dispatched_job, sbom_outputs_job_of_key,
 };
-use gradient_db::scheduling::build_input_closure::ClosureQueryRow;
 use gradient_db::status::{
     EvaluationFailure, update_evaluation_status, update_evaluation_status_with_error,
 };
@@ -291,18 +290,6 @@ impl Scheduler {
                 return;
             }
         };
-        let parent_derivations: Vec<DerivationId> =
-            build_jobs.values().map(|job| job.derivation).collect();
-        let Some(input_closure_rows) = self
-            .read_committed_input_closures(&parent_derivations)
-            .await
-        else {
-            return;
-        };
-        let mut rows_by_build: HashMap<DerivationId, Vec<ClosureQueryRow>> = HashMap::new();
-        for row in input_closure_rows {
-            rows_by_build.entry(row.build).or_default().push(row);
-        }
         let input_job_ids_by_derivation = worker_builds.input_job_ids_by_derivation(&parents);
         let builds = parents
             .into_iter()
@@ -310,9 +297,6 @@ impl Scheduler {
                 let job_id = crate::jobs::build_job_key(parent.derivation_build);
                 Some(BuildBeforeInputStorage {
                     build: build_jobs.remove(&job_id)?,
-                    input_closure_rows: rows_by_build
-                        .remove(&parent.derivation)
-                        .unwrap_or_default(),
                     parent,
                 })
             })
