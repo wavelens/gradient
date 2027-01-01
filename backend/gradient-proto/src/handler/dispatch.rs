@@ -910,19 +910,27 @@ mod tests {
             }
         }
 
+        fn pending(&self) -> PendingJob {
+            let mut pending = pending_build(DerivationBuildId::now_v7());
+            if let PendingJob::Compute(job) = &mut pending {
+                job.project_id = self.project;
+            }
+            pending
+        }
+
+        fn download(&self, download_id: &str) -> EarlyBuildInputDownload {
+            EarlyBuildInputDownload {
+                download_id: download_id.to_owned(),
+                pending: self.pending(),
+                input_closure_rows: Vec::new(),
+                pending_input_paths: vec![format!("/nix/store/{}-a", "a".repeat(32))],
+            }
+        }
+
         async fn prepare(&self, download_ids: &[&str]) -> Vec<(String, Option<ServerMessage>)> {
             let mut downloads = Vec::new();
             for download_id in download_ids {
-                let mut pending = pending_build(DerivationBuildId::now_v7());
-                if let PendingJob::Compute(job) = &mut pending {
-                    job.project_id = self.project;
-                }
-                let download = EarlyBuildInputDownload {
-                    download_id: (*download_id).to_owned(),
-                    pending,
-                    input_closure_rows: Vec::new(),
-                    pending_input_paths: vec![format!("/nix/store/{}-a", "a".repeat(32))],
-                };
+                let download = self.download(download_id);
                 insert_early_download(&self.session.active, &download);
                 downloads.push(download);
             }
@@ -958,6 +966,44 @@ mod tests {
         assert!(matches!(
             early.sent_messages().as_slice(),
             [ServerMessage::AbortJob { .. }]
+        ));
+        early.db.finish().await;
+    }
+
+    #[tokio::test]
+    async fn assignments_go_out_before_early_download_requests_of_the_same_batch() {
+        let mut early = EarlyDownloadSession::start().await;
+        let build = Job::Build(BuildJob {
+            build: BuildSpec::default(),
+            requirement: Default::default(),
+        });
+        let mut assignment = job_assignment("build:a", build, early.pending());
+        assignment.project_id = early.project;
+        assignment.assignment_kind = DispatchAction::UncommittedInputAssignment {
+            uncommitted_input_paths: Vec::new(),
+            uncommitted_indirect_input_paths: Default::default(),
+        };
+        let (messages, batch) = mpsc::unbounded_channel();
+        let download = Box::new(early.download("early-inputs-1"));
+        for message in [
+            AssignmentMessage::RequestEarlyInputDownload(download),
+            AssignmentMessage::JobAssignment(assignment),
+        ] {
+            assert!(messages.send(message).is_ok());
+        }
+
+        let sent = tokio::select! {
+            () = claim_and_assign_jobs(batch, early.session.clone()) => panic!("the session ended"),
+            sent = async { [early.sent.recv().await, early.sent.recv().await] } => sent,
+        };
+
+        let sent = sent.map(|message| decode(message.expect("both messages are sent")));
+        assert!(matches!(
+            &sent,
+            [
+                ServerMessage::AssignJob { job_id, .. },
+                ServerMessage::DownloadPendingInputs { download_id, .. },
+            ] if job_id == "build:a" && download_id == "early-inputs-1"
         ));
         early.db.finish().await;
     }

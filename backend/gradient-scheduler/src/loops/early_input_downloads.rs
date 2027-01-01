@@ -26,7 +26,7 @@ pub(crate) const DEPENDENT_BUILDS_RECHECK_INTERVAL: Duration = Duration::from_se
 const MAX_WAITING_BUILDS_PER_WORKER: usize = 16;
 const MAX_RUNNING_BUILDS_PER_QUERY: usize = 256;
 const MAX_WAITING_BUILDS_WITH_EARLY_INPUTS_PER_RUNNING_BUILD: usize = 4;
-const MAX_FAILED_SEARCHES_FOR_SPLIT: usize = 10;
+const MAX_FAILED_SEARCHES_PER_PASS: usize = 10;
 
 #[derive(Default)]
 pub(crate) struct SearchedRunningBuilds(
@@ -106,12 +106,12 @@ impl<'a> BuildSearchLists<'a> {
 
     fn requeue_failed_list(&mut self, list: &'a [DerivationId]) {
         const ONLY_SENT_DOWNLOADS: &[DerivationId] = &[];
-        if list.is_empty() {
+        self.failed_searches += 1;
+        if list.is_empty() || self.failed_searches >= MAX_FAILED_SEARCHES_PER_PASS {
             self.lists.clear();
             return;
         }
-        self.failed_searches += 1;
-        if list.len() > 1 && self.failed_searches < MAX_FAILED_SEARCHES_FOR_SPLIT {
+        if list.len() > 1 {
             let (first, second) = list.split_at(list.len() / 2);
             self.lists.extend([second, first]);
         }
@@ -422,7 +422,8 @@ mod tests {
         let (found, list_sizes) = search_all(&builds, |list| !list.is_empty());
 
         assert!(found.is_empty());
-        assert!(list_sizes.len() <= 2 * MAX_FAILED_SEARCHES_FOR_SPLIT);
+        let failed = list_sizes.iter().filter(|size| **size > 0).count();
+        assert_eq!(failed, MAX_FAILED_SEARCHES_PER_PASS);
     }
 
     #[test]
