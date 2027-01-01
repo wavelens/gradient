@@ -26,6 +26,7 @@ use gradient_wire::types::{BuildProgressPhase, JobPhase};
 use gradient_worker_client::download_reader::DownloadStateSender;
 use gradient_worker_client::http::download_binary_cache_file;
 use gradient_worker_client::nar_recv::{DownloadSink, NarPayload, NarReceiver};
+use gradient_worker_client::shared_download::{DownloadTiming, LowPriorityDownload};
 use gradient_worker_client::throughput::DOWNLOAD;
 use harmonia_store_path::StorePath;
 use tempfile::TempDir;
@@ -145,6 +146,8 @@ pub(crate) struct Staging<'a> {
     job_id: &'a str,
     http_client_for_user_urls: &'a HttpClientForUserSuppliedUrls,
     download_state_sender: Option<&'a DownloadStateSender>,
+    download_timing: DownloadTiming,
+    low_priority: Option<&'a LowPriorityDownload>,
 }
 
 impl<'a> From<&'a JobUpdater> for Staging<'a> {
@@ -154,6 +157,8 @@ impl<'a> From<&'a JobUpdater> for Staging<'a> {
             job_id: &updater.job_id,
             http_client_for_user_urls: &updater.http_client_for_user_urls,
             download_state_sender: None,
+            download_timing: updater.download_timing,
+            low_priority: None,
         }
     }
 }
@@ -170,6 +175,9 @@ impl<'a> Staging<'a> {
         let mut sink = self.nars.stage_download(self.job_id, store_path).await?;
         if let Some(sender) = self.download_state_sender {
             sink.announce_file_and_byte_counts(sender.clone()).await?;
+        }
+        if let Some(low_priority) = self.low_priority {
+            sink.set_low_priority(low_priority.clone());
         }
         Ok(sink)
     }
@@ -193,6 +201,8 @@ pub(crate) async fn download_one_presigned(
         job_id: "",
         http_client_for_user_urls,
         download_state_sender: None,
+        download_timing: DownloadTiming::default(),
+        low_priority: None,
     };
     let (path, fetched) = stage_one_presigned(cp, staging, progress).await?;
     Ok((
@@ -599,15 +609,19 @@ pub(super) async fn download_shared_archive(
 ) -> Result<Option<NarPayload>> {
     let mut counted = Progress::counting(tally.clone());
     let mut downloaded = false;
-    let download = async {
+    let download = async |low_priority: Option<LowPriorityDownload>| {
         downloaded = true;
+        let staging = Staging {
+            low_priority: low_priority.as_ref(),
+            ..staging
+        };
         let (_, fetched) = stage_one_presigned(entry.clone(), staging, &mut counted).await?;
         Ok(fetched.map(|(body, _)| body))
     };
     let Some(body) = staging
         .nars
         .shared_downloads()
-        .fetch(&entry.path, || download)
+        .fetch_with_timing(staging.download_timing, &entry.path, download)
         .await?
     else {
         return Ok(None);
@@ -642,6 +656,17 @@ pub async fn prefetch_committed_inputs(
     InputPrefetcher::new(store, task, updater, uncommitted_input_paths)
         .run(task, &mut Progress::silent())
         .await
+}
+
+pub async fn prefetch_pending_inputs(
+    store: &LocalNixStore,
+    task: &BuildSpec,
+    updater: &JobUpdater,
+    uncommitted_input_paths: &[String],
+) -> Result<HashSet<String>> {
+    let mut prefetcher = InputPrefetcher::new(store, task, updater, uncommitted_input_paths);
+    prefetcher.run(task, &mut Progress::silent()).await?;
+    prefetcher.enumerate_inputs().await
 }
 
 pub async fn ensure_path(
@@ -1145,6 +1170,8 @@ mod tests {
             job_id: "job",
             http_client_for_user_urls: HttpClientForUserSuppliedUrls::shared_public_only(),
             download_state_sender: None,
+            download_timing: DownloadTiming::default(),
+            low_priority: None,
         };
         let tally = progress.tally();
         let fetched = futures::future::join_all(

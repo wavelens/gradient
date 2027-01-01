@@ -19,6 +19,7 @@ use tokio_util::task::TaskTracker;
 use tracing::{debug, warn};
 
 use crate::download_reader::DownloadStateSender;
+use crate::shared_download::LowPriorityDownload;
 
 const STAGE_QUEUE_DEPTH: usize = 8;
 pub const MAX_OPEN_REQUESTS: usize = 32;
@@ -202,6 +203,7 @@ impl Sink {
 pub struct DownloadSink {
     sink: Option<Sink>,
     state: Option<DownloadStateSender>,
+    low_priority: Option<LowPriorityDownload>,
 }
 
 impl From<Sink> for DownloadSink {
@@ -209,6 +211,7 @@ impl From<Sink> for DownloadSink {
         Self {
             sink: Some(sink),
             state: None,
+            low_priority: None,
         }
     }
 }
@@ -216,6 +219,10 @@ impl From<Sink> for DownloadSink {
 impl DownloadSink {
     pub fn memory() -> Self {
         Sink::Memory(Vec::new()).into()
+    }
+
+    pub fn set_low_priority(&mut self, low_priority: LowPriorityDownload) {
+        self.low_priority = Some(low_priority);
     }
 
     pub async fn announce_file_and_byte_counts(
@@ -238,6 +245,9 @@ impl DownloadSink {
     }
 
     pub async fn append(&mut self, data: &[u8]) -> Result<()> {
+        if let Some(low_priority) = &mut self.low_priority {
+            low_priority.wait_for_no_download().await;
+        }
         let offset = self.len();
         if let Some(sink) = &mut self.sink {
             sink.append(offset, data).await?;

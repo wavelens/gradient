@@ -211,6 +211,7 @@ impl DownloadIo for JobUpdaterIo<'_> {
         output_path: &str,
         progress: &mut Progress<impl ProgressSink>,
     ) -> Result<Option<NarPayload>> {
+        let _running = self.0.nar_recv.shared_downloads().start_download();
         let response = self
             .0
             .http_client_for_user_urls

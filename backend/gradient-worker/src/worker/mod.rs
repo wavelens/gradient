@@ -5,6 +5,7 @@
  */
 
 pub(crate) mod cluster;
+mod early_input_download_worker;
 mod eval_limit;
 mod id;
 mod jobs;

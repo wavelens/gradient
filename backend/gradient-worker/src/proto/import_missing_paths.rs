@@ -15,6 +15,7 @@ use gradient_wire::types::{JobPhase, UrlWithSecretQuery};
 use gradient_wire::{MAX_NAR_SIZE_IN_MULTI_NAR, MAX_PROTO_BATCH_BYTES};
 use gradient_worker_client::compression::resolve_compression;
 use gradient_worker_client::nar_recv::{MAX_OPEN_REQUESTS, NarPayload};
+use gradient_worker_client::shared_download::DownloadTiming;
 use gradient_worker_client::throughput::DOWNLOAD;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tracing::{debug, error, warn};
@@ -194,6 +195,10 @@ impl<'a> PrefetchRun<'a> {
         build_id: &'a str,
         drv_path: &'a str,
     ) -> Self {
+        let max_websocket_downloads = match updater.download_timing {
+            DownloadTiming::ForRunningJob => MAX_OPEN_REQUESTS,
+            DownloadTiming::AdvanceLowPriority => 1,
+        };
         Self {
             store,
             updater,
@@ -212,7 +217,10 @@ impl<'a> PrefetchRun<'a> {
             lookup_running: false,
             waiting_downloads_by_transport: [
                 TransportWaitingDownloads::new(DownloadTransport::MultiArchiveWebSocket, 1),
-                TransportWaitingDownloads::new(DownloadTransport::WebSocket, MAX_OPEN_REQUESTS),
+                TransportWaitingDownloads::new(
+                    DownloadTransport::WebSocket,
+                    max_websocket_downloads,
+                ),
                 TransportWaitingDownloads::new(
                     DownloadTransport::PresignedUrl,
                     MAX_CONCURRENT_DOWNLOADS,
@@ -523,7 +531,8 @@ impl<'a> PrefetchRun<'a> {
         self.running_downloads.begin_step();
         let (updater, tally) = (self.updater, self.tally.clone());
         self.running.push(Box::pin(async move {
-            let transfer = DOWNLOAD.start_transfer();
+            let transfer = (updater.download_timing == DownloadTiming::ForRunningJob)
+                .then(|| DOWNLOAD.start_transfer());
             let (archives, no_archive_cache_entries) = match transport {
                 DownloadTransport::MultiArchiveWebSocket => {
                     request_archives_to_files(updater, downloads, &tally).await
@@ -540,7 +549,9 @@ impl<'a> PrefetchRun<'a> {
                     (archives, lost)
                 }
             };
-            transfer.finish(archives.iter().map(|archive| archive.bytes).sum());
+            if let Some(transfer) = transfer {
+                transfer.finish(archives.iter().map(|archive| archive.bytes).sum());
+            }
             Ok(StepResult::Download {
                 transport,
                 archives,

@@ -8,7 +8,7 @@ use crate::executor::input_fetch::{
     InputDownloader, InputFetchJob, SubprocessDownloader, UpdaterFetchReport, fetch_input,
 };
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -40,8 +40,10 @@ use gradient_util::error_cause_chain_formatting::redact_and_truncate;
 use gradient_util::http::HttpClientForUserSuppliedUrls;
 use gradient_worker_client::connection::{ProtoReader, ProtoWriter};
 use gradient_worker_client::correlation::{AssignmentHandle, CacheQueryError};
+use gradient_worker_client::shared_download::DownloadTiming;
 
 use super::cluster::{ClusterChannels, ClusterHolds, ClusterStart, HeldJob};
+use super::early_input_download_worker::EarlyInputDownloadWorker;
 use super::jobs::{GuestCommandDelivery, Readoption, WorkerJobs, report_when_drained};
 use super::local_store_path_bloom_filter_sender::BloomFilterRebuildLastStartAndRunningTaskHandle;
 use super::slots::{JOB_KINDS_BY_INDEX, SessionSlots, job_kind_index};
@@ -193,6 +195,7 @@ pub(super) struct MessageLoopState {
     downloader: Arc<dyn InputDownloader>,
     fetches: tokio::task::JoinSet<()>,
     download_abort_handles: HashMap<String, tokio::task::AbortHandle>,
+    early_downloads: EarlyInputDownloadWorker,
     config: WorkerConfig,
     disk_space: Option<WorkerDiskSpace>,
     running_disk_space_read: Option<tokio::task::JoinHandle<Option<WorkerDiskSpace>>>,
@@ -236,6 +239,10 @@ impl MessageLoopState {
             )),
             fetches: tokio::task::JoinSet::new(),
             download_abort_handles: HashMap::new(),
+            early_downloads: EarlyInputDownloadWorker::new([
+                PathBuf::from("/nix/store"),
+                config.base_dir.clone(),
+            ]),
             executor,
             config,
             disk_space: None,
@@ -346,6 +353,7 @@ impl MessageLoopState {
 
     async fn begin_drain(&mut self) -> Result<()> {
         self.draining = true;
+        self.early_downloads.stop_all();
         self.clear_unanswered_requests();
         self.session_slots.stop_taking_jobs();
         let held = self.holds.release_all();
@@ -657,6 +665,13 @@ impl MessageLoopState {
                     hide_other_evaluations,
                 });
             }
+            ServerMessage::DownloadPendingInputs {
+                download_id,
+                build,
+                pending_input_paths,
+            } => {
+                self.on_download_pending_inputs(download_id, build, pending_input_paths);
+            }
             ServerMessage::OpenGuestChannel {
                 job_id,
                 channel_id,
@@ -905,6 +920,9 @@ impl MessageLoopState {
             _ => {}
         }
         self.disk_space = disk_space;
+        if nearly_full(disk_space) {
+            self.early_downloads.stop_all();
+        }
     }
 
     /// A failed send is ending the session.
@@ -1229,6 +1247,35 @@ impl MessageLoopState {
         self.download_abort_handles.insert(fetch_id, download);
     }
 
+    fn on_download_pending_inputs(
+        &mut self,
+        download_id: String,
+        build: BuildSpec,
+        pending_input_paths: Vec<String>,
+    ) {
+        if self.draining || self.disk_space.is_some_and(|disk| disk.nearly_full) {
+            return;
+        }
+        let store = Arc::clone(&self.executor.store);
+        let updater = self
+            .jobs
+            .updater(
+                download_id.clone(),
+                AssignmentHandle::new(String::new()),
+                JobTimeline::new(),
+                self.jobs.log(&download_id),
+                Some(Arc::clone(&store)),
+            )
+            .with_download_timing(DownloadTiming::AdvanceLowPriority);
+        self.early_downloads.start(
+            updater,
+            store,
+            self.executor.gcroots.clone(),
+            build,
+            pending_input_paths,
+        );
+    }
+
     async fn on_start_cluster(&mut self, attempt: String, roster: Vec<ClusterPeer>) -> Result<()> {
         let Some((membership, held)) = self.holds.start(&attempt) else {
             warn!(%attempt, "StartCluster for an attempt this worker does not hold - ignoring");
@@ -1297,6 +1344,10 @@ impl MessageLoopState {
     }
 
     async fn on_abort_job(&mut self, job_id: String, reason: String) -> Result<()> {
+        if self.early_downloads.stop(&job_id) {
+            self.jobs.forget_job(&job_id);
+            return Ok(());
+        }
         warn!(%job_id, %reason, "job aborted by server");
         if let Some(held) = self.holds.drop_job(&job_id) {
             return self.report_released(vec![held], "aborted by server").await;
