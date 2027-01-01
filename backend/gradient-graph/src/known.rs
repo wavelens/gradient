@@ -10,7 +10,10 @@ use sea_orm::{ColumnTrait, ConnectionTrait, DbErr, EntityTrait, FromQueryResult,
 
 gradient_db::sql! {
     LOCK_AND_READ_COMPLETE_DERIVATIONS_SQL = r#"
-SELECT d.id, d.hash, d.name, o.outputs, i.dependency_ids, i.dependencies
+SELECT d.id, d.hash, d.name, o.outputs, i.dependency_ids, i.dependencies,
+       d.ifd AND EXISTS (
+           SELECT 1 FROM derivation_build b WHERE b.derivation = d.id AND b.fetchable
+       ) AS built_output_stored
 FROM derivation d
 CROSS JOIN LATERAL (
     SELECT COALESCE(array_agg(o.hash || '-' || o.package), '{}') AS outputs
@@ -77,6 +80,7 @@ pub(crate) struct CompleteDerivation {
     pub(crate) outputs: Vec<String>,
     pub(crate) dependency_ids: Vec<uuid::Uuid>,
     pub(crate) dependencies: Vec<String>,
+    pub(crate) built_output_stored: bool,
 }
 
 pub(crate) async fn load_complete_derivations(

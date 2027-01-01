@@ -727,3 +727,81 @@ async fn short_known_entry_point_gets_one_retry_and_ignores_duplicate_failure_re
     }
     case.finish().await;
 }
+
+async fn report_earlier_derivation(
+    earlier: EvaluationId,
+    later: EvaluationId,
+    ifd: bool,
+    output_stored: bool,
+) -> (Case, DiscoveredDerivation) {
+    let case = Case::start(two_evaluations(earlier, later)).await;
+    let import = DiscoveredDerivation {
+        ifd,
+        ..with_attr(with_output(drv(C, &[]), C_OUT), "other.x86_64-linux.source")
+    };
+    case.walk(case.tasked(earlier, vec![import.clone()]).await)
+        .await;
+    case.upstream_probed(&[C]).await;
+    if output_stored {
+        case.commit_nar(nar(C_OUT, "c")).await;
+        case.mark_building_and_complete(C).await;
+    }
+    let short = DiscoveredDerivation {
+        ifd: true,
+        ..already_stored(&import)
+    };
+    (case, short)
+}
+
+#[tokio::test]
+async fn an_import_of_an_earlier_evaluation_is_listed_only_while_its_output_is_stored() {
+    for (ifd, output_stored) in [(true, true), (true, false), (false, true)] {
+        let (earlier, later) = (EvaluationId::now_v7(), EvaluationId::now_v7());
+        let (case, import) = report_earlier_derivation(earlier, later, ifd, output_stored).await;
+        let before = (case.sb(C).await, case.derivation(C).await.ifd);
+
+        report(&case, later, Vec::new(), vec![import]).await;
+
+        let label = format!("import: {ifd}, output stored: {output_stored}");
+        let names = entry_point_names(&case, later).await;
+        if ifd && output_stored {
+            assert_eq!(names, ["other.x86_64-linux.source"], "{label}");
+            assert_eq!(case.sb(C).await.status, Completed, "{label}");
+        } else {
+            assert!(names.is_empty(), "{label}");
+            assert!(case.job(later, C).await.is_none(), "{label}");
+            assert_eq!(case.sb(C).await, before.0, "{label}");
+        }
+        assert_eq!(case.derivation(C).await.ifd, before.1, "{label}");
+        case.zero_drift(&label).await;
+        case.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn an_import_of_an_earlier_evaluation_that_runs_again_is_listed_once() {
+    let (earlier, later) = (EvaluationId::now_v7(), EvaluationId::now_v7());
+    let (case, import) = report_earlier_derivation(earlier, later, true, true).await;
+    let full = DiscoveredDerivation {
+        ifd: true,
+        ..with_attr(with_output(drv(C, &[]), C_OUT), &import.attr)
+    };
+    let same_name = DiscoveredDerivation {
+        ifd: true,
+        ..with_attr(with_output(drv(D, &[]), D_OUT), &import.attr)
+    };
+
+    report(&case, later, Vec::new(), vec![import]).await;
+    report(&case, later, vec![full, same_name], Vec::new()).await;
+
+    let hash = &case.derivation(D).await.hash[..8];
+    assert_eq!(
+        entry_point_names(&case, later).await,
+        [
+            "other.x86_64-linux.source".to_owned(),
+            format!("other.x86_64-linux.source-{hash}")
+        ]
+    );
+    case.zero_drift("the later evaluation").await;
+    case.finish().await;
+}

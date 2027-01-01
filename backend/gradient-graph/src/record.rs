@@ -748,6 +748,10 @@ impl BatchWriter<'_> {
                 debug!(evaluation = %self.evaluation_id, drv = %entry_point.drv_path, "known entry point is not completely recorded any more");
                 continue;
             };
+            if entry_point.ifd && !found.built_output_stored {
+                debug!(evaluation = %self.evaluation_id, drv = %entry_point.drv_path, "the output of an import from an earlier evaluation is not stored any more");
+                continue;
+            }
             ids.insert(entry_point.drv_path.clone(), DerivationId::new(found.id));
             ids.extend(
                 found
