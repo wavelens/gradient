@@ -4,6 +4,8 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+use std::time::{Duration, Instant};
+
 use chrono::NaiveDateTime;
 use gradient_pool::estimate::{DerivationTraits, Sample};
 use gradient_pool::score::weights::REFERENCE_CORE_SCORE;
@@ -13,7 +15,9 @@ use sea_orm::{ConnectionTrait, DbErr, FromQueryResult};
 
 use super::store::LoadedSample;
 
-const REFRESH_OVERLAP: chrono::Duration = chrono::Duration::minutes(5);
+pub(super) const REFRESH_OVERLAP: chrono::Duration = chrono::Duration::minutes(5);
+const SHORT_REFRESH_OVERLAP: chrono::Duration = chrono::Duration::seconds(5);
+const LONG_OVERLAP_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
 
 gradient_db::sql! {
     BUILD_SAMPLES_SINCE = r#"
@@ -73,10 +77,8 @@ struct SampleRow {
 
 pub(crate) async fn load_since(
     db: &impl ConnectionTrait,
-    newest: Option<NaiveDateTime>,
-    oldest_sample_creation_time: NaiveDateTime,
+    since: NaiveDateTime,
 ) -> Result<Vec<LoadedSample>, DbErr> {
-    let since = read_since(newest, oldest_sample_creation_time);
     let rows = SampleRow::find_by_statement(BUILD_SAMPLES_SINCE.bind([since.into()]))
         .all(db)
         .await?;
@@ -87,8 +89,21 @@ pub(crate) async fn load_since(
 pub(super) fn read_since(
     newest: Option<NaiveDateTime>,
     oldest_sample_creation_time: NaiveDateTime,
+    overlap: chrono::Duration,
 ) -> NaiveDateTime {
-    newest.map_or(oldest_sample_creation_time, |t| t - REFRESH_OVERLAP)
+    newest.map_or(oldest_sample_creation_time, |t| t - overlap)
+}
+
+pub(super) fn choose_next_refresh_overlap(
+    last_long_overlap_refresh_at: Option<Instant>,
+    now: Instant,
+) -> chrono::Duration {
+    match last_long_overlap_refresh_at {
+        Some(last) if now.duration_since(last) < LONG_OVERLAP_REFRESH_INTERVAL => {
+            SHORT_REFRESH_OVERLAP
+        }
+        _ => REFRESH_OVERLAP,
+    }
 }
 
 impl SampleRow {
@@ -157,10 +172,26 @@ mod tests {
         let newest = gradient_types::now();
         let kept_since = newest - chrono::Duration::days(30);
 
-        assert_eq!(read_since(None, kept_since), kept_since);
         assert_eq!(
-            read_since(Some(newest), kept_since),
+            read_since(None, kept_since, SHORT_REFRESH_OVERLAP),
+            kept_since
+        );
+        assert_eq!(
+            read_since(Some(newest), kept_since, REFRESH_OVERLAP),
             newest - REFRESH_OVERLAP
+        );
+    }
+
+    #[test]
+    fn the_long_overlap_is_read_again_after_its_interval() {
+        let last = Instant::now();
+        let overlap_after = |waited| choose_next_refresh_overlap(Some(last), last + waited);
+
+        assert_eq!(choose_next_refresh_overlap(None, last), REFRESH_OVERLAP);
+        assert_eq!(overlap_after(Duration::ZERO), SHORT_REFRESH_OVERLAP);
+        assert_eq!(
+            overlap_after(LONG_OVERLAP_REFRESH_INTERVAL),
+            REFRESH_OVERLAP
         );
     }
 

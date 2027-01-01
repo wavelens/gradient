@@ -5,6 +5,7 @@
  */
 
 use std::collections::{HashMap, HashSet};
+use std::time::Instant;
 
 use chrono::NaiveDateTime;
 use gradient_db::metrics::projects_trusting_worker_credentials::WorkerCredentialKey;
@@ -81,6 +82,7 @@ pub(crate) struct SampleStore {
     by_pname: HashMap<(String, String), Vec<usize>>,
     out_of_memory_sample_row_positions_by_derivation: HashMap<DerivationId, Vec<usize>>,
     pub newest: Option<NaiveDateTime>,
+    pub last_long_overlap_refresh_at: Option<Instant>,
     pub samples_changed_since_last_fit: bool,
     pub changes: Changes,
     pub worker_credentials_of_samples: HashSet<WorkerCredentialKey>,
