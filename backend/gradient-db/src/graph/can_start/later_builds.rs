@@ -18,7 +18,7 @@ use uuid::Uuid;
 use super::lock::ids;
 
 pub const MAX_LATER_BUILD_LEVELS: i64 = 4;
-pub const MAX_LATER_BUILDS_PER_DERIVATION: i64 = 4;
+const MAX_WAITING_BUILDS_PER_RUNNING_BUILD: i64 = 8;
 const MAX_PARENT_EDGES_READ: i64 = 64;
 const MAX_INPUT_CHECKS_PER_LEVEL: i64 = 16;
 
@@ -113,7 +113,7 @@ crate::sql_fn! {
             SharedBuildIds(16),
             Int(MAX_LATER_BUILD_LEVELS),
             Int(MAX_PARENT_EDGES_READ),
-            Int(MAX_LATER_BUILDS_PER_DERIVATION),
+            Int(MAX_WAITING_BUILDS_PER_RUNNING_BUILD),
             Int(MAX_INPUT_CHECKS_PER_LEVEL)
         ],
         tier = Bulk;
@@ -139,7 +139,7 @@ pub async fn find_later_builds_with_status(
             requested.into(),
             MAX_LATER_BUILD_LEVELS.into(),
             MAX_PARENT_EDGES_READ.into(),
-            MAX_LATER_BUILDS_PER_DERIVATION.into(),
+            MAX_WAITING_BUILDS_PER_RUNNING_BUILD.into(),
             MAX_INPUT_CHECKS_PER_LEVEL.into(),
         ]))
         .await?
@@ -163,7 +163,11 @@ pub async fn find_later_builds_with_status(
             pending_input_paths: row.try_get("", "paths")?,
         });
     }
-    later.sort_by_key(|build| (build.level, build.running_derivation, build.derivation));
+    later.sort_by_key(|build| {
+        let waits_for = build.pending_inputs.len();
+        let (running, derivation) = (build.running_derivation, build.derivation);
+        (build.level, running, waits_for, derivation)
+    });
     Ok((later, wanted_status))
 }
 
@@ -332,7 +336,7 @@ mod tests {
                     Vec::<Uuid>::new().into(),
                     MAX_LATER_BUILD_LEVELS.into(),
                     MAX_PARENT_EDGES_READ.into(),
-                    MAX_LATER_BUILDS_PER_DERIVATION.into(),
+                    MAX_WAITING_BUILDS_PER_RUNNING_BUILD.into(),
                     MAX_INPUT_CHECKS_PER_LEVEL.into(),
                 ],
             ))

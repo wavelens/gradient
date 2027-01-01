@@ -313,7 +313,7 @@ impl Scheduler {
         (assignments, missing_inputs)
     }
 
-    pub(crate) async fn read_missing_worker_inputs(
+    pub(crate) async fn read_missing_worker_build_inputs(
         &self,
         worker_id: &str,
         builds: &[&WaitingBuildWithInputs],

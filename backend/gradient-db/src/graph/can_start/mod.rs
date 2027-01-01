@@ -37,9 +37,7 @@ pub use fetchable::{
     advance_fetchable, became_fetchable, find_unblock_dependency_ids, lost_fetchability,
     queue_builds_for_stored_sources, seed_blocking_deps, unblock_parent_builds,
 };
-pub use later_builds::{
-    MAX_LATER_BUILDS_PER_DERIVATION, WaitingBuildWithInputs, find_later_builds_with_status,
-};
+pub use later_builds::{WaitingBuildWithInputs, find_later_builds_with_status};
 pub use lock::{
     SeedLock, SharedBuildLock, lock_seed_shared_builds, lock_shared_builds,
     lock_shared_builds_for_batch,
