@@ -10,6 +10,7 @@ use std::sync::atomic::AtomicI64;
 use std::time::{Duration, Instant};
 
 use gradient_db::graph::can_start::ParentWithPendingInputs;
+use gradient_entity::build::BuildStatus;
 use gradient_pool::estimate::{CoreChoice, scale_usage_phases};
 use gradient_pool::score::weights::{MAX_BUSY_WORKER_WAIT_SECONDS, REFERENCE_CORES};
 use gradient_pool::score::{
@@ -33,10 +34,10 @@ use crate::input_fetch_vm_needs::proxy_startable_fetches;
 use crate::input_waits::InputWaits;
 use crate::jobs::{
     AssignDecision, Assignment, AssignmentMessage, AssignmentRecord, AwaitingReclaim,
-    BoardActiveJob, CandidateDetail, DispatchAction, HeldReclaim, HigherScoringWorker,
-    JobHolderAnswer, JobTracker, LostMember, PendingComputeJob, PendingJob, PendingJobInfo,
-    Reattached, RefusedAndRevokedReattachedJobs, RevokedJobs, ScoredCandidate, WorkerJobScore,
-    outputs_present, score_worker_job_by_missing_inputs, visible_to,
+    BoardActiveJob, CandidateDetail, DispatchAction, EarlyBuildInputDownload, HeldReclaim,
+    HigherScoringWorker, JobHolderAnswer, JobTracker, LostMember, PendingComputeJob, PendingJob,
+    PendingJobInfo, Reattached, RefusedAndRevokedReattachedJobs, RevokedJobs, ScoredCandidate,
+    WorkerJobScore, outputs_present, score_worker_job_by_missing_inputs, visible_to,
     worker_capability_flags_allow_job,
 };
 use crate::loops::caps_of;
@@ -176,6 +177,10 @@ fn job_release_reason(
     }
 }
 
+const WAITING_BUILD_GONE_REASON: &str =
+    "The waiting build no longer needs its inputs on this worker.";
+const EARLY_DOWNLOAD_ACCESS_LOST_REASON: &str =
+    "The worker lost permission to run the build that these inputs belong to.";
 const PROJECT_ACCESS_LOST_REASON: &str = "The input uploads finished. The worker no longer had access to the project of that build, so the server withdrew the job and requeued the build.";
 const CLUSTER_JOB_WITHDRAWAL_REASON: &str =
     "The server withdrew the build from this worker because the build was part of a cluster job.";
@@ -526,13 +531,15 @@ pub enum SchedulerMsg {
     BuildsWithPendingInputs {
         reply: RpcReplyPort<Vec<(DerivationBuildId, Vec<DerivationId>)>>,
     },
-    LongRunningBuilds {
+    LocalWorkerStatus {
         min_build_age: Duration,
-        requested: Vec<(DerivationBuildId, String)>,
-        reply: RpcReplyPort<LongRunningBuildsReply>,
+        reply: RpcReplyPort<LocalWorkerStatusReply>,
     },
-    EarlyDownloadRequest {
-        messages: Vec<(String, AssignmentMessage)>,
+    SyncWaitingDownloads {
+        status: HashMap<DerivationBuildId, BuildStatus>,
+    },
+    RequestEarlyDownloads {
+        downloads: Vec<(String, EarlyBuildInputDownload)>,
     },
     AddPresentStorePaths {
         worker: String,
@@ -789,8 +796,9 @@ impl SchedulerMsg {
             Self::PendingJob { .. } => "PendingJob",
             Self::Untracked { .. } => "Untracked",
             Self::BuildsWithPendingInputs { .. } => "BuildsWithPendingInputs",
-            Self::LongRunningBuilds { .. } => "LongRunningBuilds",
-            Self::EarlyDownloadRequest { .. } => "EarlyDownloadRequest",
+            Self::LocalWorkerStatus { .. } => "LocalWorkerStatus",
+            Self::SyncWaitingDownloads { .. } => "SyncWaitingDownloads",
+            Self::RequestEarlyDownloads { .. } => "RequestEarlyDownloads",
             Self::AddPresentStorePaths { .. } => "AddPresentStorePaths",
             Self::PrunePendingBuilds { .. } => "PrunePendingBuilds",
             Self::RemoveMatchingPendingJobs { .. } => "RemoveMatchingPendingJobs",
@@ -905,6 +913,7 @@ pub struct SchedulerCore {
     transfers: AssignedJobTransfers,
     minute_stats: &'static MinuteStats,
     assignment_senders: HashMap<String, tokio::sync::mpsc::UnboundedSender<AssignmentMessage>>,
+    sent_early_input_downloads: HashMap<DerivationBuildId, SentEarlyInputDownload>,
     last_sent_ready_counts_by_worker: HashMap<String, HashMap<JobKind, u32>>,
     last_sent_work_totals_by_proxy: HashMap<String, ProxyWorkTotalsLastCalculationAndSend>,
     other_instance_states: Vec<WorkerLoadAndJobs>,
@@ -920,10 +929,18 @@ pub struct RunningBuild {
 }
 
 #[derive(Debug, Default)]
-pub struct LongRunningBuildsReply {
+pub struct LocalWorkerStatusReply {
     pub(crate) running: Vec<RunningBuild>,
     pub(crate) running_derivation_ids: HashSet<DerivationId>,
-    pub(crate) build_on_requested_worker: HashMap<DerivationBuildId, bool>,
+    pub(crate) access_and_caps: HashMap<String, (ProjectAccess, Option<WorkerCaps>)>,
+    pub(crate) sent_downloads: HashMap<DerivationBuildId, (DerivationId, String)>,
+}
+
+struct SentEarlyInputDownload {
+    download_id: String,
+    worker: String,
+    derivation: DerivationId,
+    pending: PendingJob,
 }
 
 impl SchedulerCore {
@@ -1133,12 +1150,8 @@ impl SchedulerCore {
             && !self.pool.worker_is_draining(worker)
     }
 
-    fn long_running_builds(
-        &self,
-        min_build_age: Duration,
-        requested: Vec<(DerivationBuildId, String)>,
-    ) -> LongRunningBuildsReply {
-        let mut reply = LongRunningBuildsReply::default();
+    fn local_worker_status(&self, min_build_age: Duration) -> LocalWorkerStatusReply {
+        let mut reply = LocalWorkerStatusReply::default();
         for (job_id, worker, job) in self.tracker.active_jobs() {
             let Some((_, build)) = job.derivation_build_job() else {
                 continue;
@@ -1154,33 +1167,92 @@ impl SchedulerCore {
                     derivation: build.derivation,
                     worker: worker.to_owned(),
                 });
+                if !reply.access_and_caps.contains_key(worker) {
+                    reply
+                        .access_and_caps
+                        .insert(worker.to_owned(), self.auth_and_caps(worker));
+                }
             }
         }
-        reply.build_on_requested_worker = requested
-            .into_iter()
-            .filter(|(_, worker)| self.can_download_inputs_early(worker))
-            .map(|(build, worker)| {
-                let job_id = crate::jobs::build_job_key(build);
-                (
-                    build,
-                    self.tracker.is_active_job_on_worker(&worker, &job_id),
-                )
-            })
+        reply.sent_downloads = self
+            .sent_early_input_downloads
+            .iter()
+            .map(|(build, sent)| (*build, (sent.derivation, sent.worker.clone())))
             .collect();
         reply
     }
 
-    fn send_early_download_messages(&mut self, messages: Vec<(String, AssignmentMessage)>) {
-        for (worker, message) in messages {
-            if let AssignmentMessage::RequestEarlyInputDownload(download) = &message {
-                let (authorized, caps) = self.auth_and_caps(&worker);
-                if !self.can_download_inputs_early(&worker)
-                    || !visible_to(&download.pending, &authorized, caps.as_ref())
-                {
-                    continue;
-                }
+    fn sync_waiting_downloads(&mut self, status: &HashMap<DerivationBuildId, BuildStatus>) {
+        self.stop_early_input_downloads(WAITING_BUILD_GONE_REASON, |core, build, sent| {
+            let needed = match status.get(&build) {
+                Some(BuildStatus::Created | BuildStatus::Queued) => true,
+                Some(BuildStatus::Building) => core
+                    .tracker
+                    .is_active_job_on_worker(&sent.worker, &crate::jobs::build_job_key(build)),
+                _ => false,
+            };
+            !needed || !core.can_download_inputs_early(&sent.worker)
+        });
+    }
+
+    fn stop_worker_early_input_downloads(&mut self, worker: &str) {
+        let (authorized, caps) = self.auth_and_caps(worker);
+        self.stop_early_input_downloads(EARLY_DOWNLOAD_ACCESS_LOST_REASON, |_, _, sent| {
+            sent.worker == worker && !visible_to(&sent.pending, &authorized, caps.as_ref())
+        });
+    }
+
+    fn stop_early_input_downloads(
+        &mut self,
+        reason: &str,
+        ended: impl Fn(&Self, DerivationBuildId, &SentEarlyInputDownload) -> bool,
+    ) {
+        let builds: Vec<DerivationBuildId> = self
+            .sent_early_input_downloads
+            .iter()
+            .filter(|(build, sent)| ended(self, **build, sent))
+            .map(|(build, _)| *build)
+            .collect();
+        for build in builds {
+            if let Some(sent) = self.sent_early_input_downloads.remove(&build) {
+                self.send_assignment(
+                    &sent.worker,
+                    AssignmentMessage::CancelAssignmentAwaitingUpload {
+                        job_id: sent.download_id,
+                        reason: reason.to_owned(),
+                    },
+                );
             }
-            self.send_assignment(&worker, message);
+        }
+    }
+
+    fn forget_early_input_downloads(&mut self, worker: &str) {
+        self.sent_early_input_downloads
+            .retain(|_, sent| sent.worker != worker);
+    }
+
+    fn request_early_downloads(&mut self, downloads: Vec<(String, EarlyBuildInputDownload)>) {
+        for (worker, download) in downloads {
+            let (authorized, caps) = self.auth_and_caps(&worker);
+            let Some((derivation_build, build)) = download.pending.derivation_build_job() else {
+                continue;
+            };
+            if !self.can_download_inputs_early(&worker)
+                || !visible_to(&download.pending, &authorized, caps.as_ref())
+            {
+                continue;
+            }
+            let sent = SentEarlyInputDownload {
+                download_id: download.download_id.clone(),
+                worker: worker.clone(),
+                derivation: build.derivation,
+                pending: download.pending.clone(),
+            };
+            let message = AssignmentMessage::RequestEarlyInputDownload(Box::new(download));
+            if self.send_assignment(&worker, message) {
+                self.sent_early_input_downloads
+                    .insert(derivation_build, sent);
+            }
         }
     }
 
@@ -1693,6 +1765,7 @@ impl SchedulerCore {
 
     fn update_capabilities(&mut self, worker: &str, caps: WorkerCapabilities) {
         self.pool.update_capabilities(worker, caps);
+        self.stop_worker_early_input_downloads(worker);
         self.recompute_running_build_cpu(|on| on == worker);
     }
 
@@ -2537,6 +2610,7 @@ impl SchedulerCore {
         );
         self.pool
             .replace_worker_authorization(worker, project_access, capabilities);
+        self.stop_worker_early_input_downloads(worker);
         self.release_cluster_reservation_if(|core, held| {
             held.seats_worker(worker)
                 && !core.every_seated_worker_can_run_its_assigned_member(&held.placement)
@@ -2661,6 +2735,7 @@ impl SchedulerCore {
         self.transfers.remove_worker_transfers(worker);
         let orphaned = self.pool.unregister(worker);
         self.assignment_senders.remove(worker);
+        self.forget_early_input_downloads(worker);
         self.last_sent_ready_counts_by_worker.remove(worker);
         self.last_sent_work_totals_by_proxy.remove(worker);
         self.release_cluster_reservation_if(|_, held| held.seats_worker(worker));
@@ -3204,6 +3279,7 @@ impl Actor for CoreActor {
             transfers: AssignedJobTransfers::default(),
             minute_stats: args.minute_stats,
             assignment_senders: HashMap::new(),
+            sent_early_input_downloads: HashMap::new(),
             last_sent_ready_counts_by_worker: HashMap::new(),
             last_sent_work_totals_by_proxy: HashMap::new(),
             other_instance_states: Vec::new(),
@@ -3259,6 +3335,7 @@ impl CoreActor {
                     let _ = reply.send(None);
                     return Ok(());
                 }
+                core.forget_early_input_downloads(&reg.worker);
                 core.assignment_senders
                     .insert(reg.worker.clone(), reg.assignment_sender);
                 core.request_one_worker_fill(&reg.worker);
@@ -3986,15 +4063,15 @@ impl CoreActor {
             SchedulerMsg::BuildsWithPendingInputs { reply } => {
                 let _ = reply.send(core.builds_with_pending_inputs());
             }
-            SchedulerMsg::LongRunningBuilds {
+            SchedulerMsg::LocalWorkerStatus {
                 min_build_age,
-                requested,
                 reply,
             } => {
-                let _ = reply.send(core.long_running_builds(min_build_age, requested));
+                let _ = reply.send(core.local_worker_status(min_build_age));
             }
-            SchedulerMsg::EarlyDownloadRequest { messages } => {
-                core.send_early_download_messages(messages);
+            SchedulerMsg::SyncWaitingDownloads { status } => core.sync_waiting_downloads(&status),
+            SchedulerMsg::RequestEarlyDownloads { downloads } => {
+                core.request_early_downloads(downloads);
             }
             SchedulerMsg::AddPresentStorePaths {
                 worker,
@@ -4973,6 +5050,7 @@ mod tests {
             transfers: AssignedJobTransfers::default(),
             minute_stats: Box::leak(Box::new(MinuteStats::default())),
             assignment_senders: HashMap::new(),
+            sent_early_input_downloads: HashMap::new(),
             last_sent_ready_counts_by_worker: HashMap::new(),
             last_sent_work_totals_by_proxy: HashMap::new(),
             other_instance_states: Vec::new(),

@@ -15,11 +15,11 @@ use gradient_wire::messages::EARLY_INPUT_DOWNLOADS_SINCE;
 use gradient_wire::types::{BuildFailureKind, JobKind};
 
 use super::{
-    A, A_OUT, B, B_OUT, C, C_OUT, D, D_OUT, N, N_OUT, P, P_OUT, S, S_OUT, SchedulerCase, attr_of,
-    failure, store_path, w_all,
+    A, A_OUT, ARM, B, B_OUT, C, C_OUT, D, D_OUT, N, N_OUT, P, P_OUT, S, S_OUT, SchedulerCase, X86,
+    attr_of, failure, store_path, w_all,
 };
 use crate::jobs::{AssignmentMessage, EarlyBuildInputDownload};
-use crate::loops::stop_and_request_downloads;
+use crate::loops::{DEPENDENT_BUILDS_RECHECK_INTERVAL, stop_and_request_downloads};
 
 const W1: &str = "w1";
 const W2: &str = "w2";
@@ -55,12 +55,19 @@ impl WorkerPassRequest {
 }
 
 async fn run_stop_and_request_pass(case: &SchedulerCase, worker: &str) -> WorkerPassRequest {
-    let request = stop_and_request_downloads(&case.scheduler, Duration::ZERO)
+    run_pass_for_builds_older_than(case, worker, Duration::ZERO).await
+}
+
+async fn run_pass_for_builds_older_than(
+    case: &SchedulerCase,
+    worker: &str,
+    min_build_age: Duration,
+) -> WorkerPassRequest {
+    let mut searched = case.scheduler.searched_running_builds.lock().await;
+    stop_and_request_downloads(&case.scheduler, &mut searched, min_build_age)
         .await
         .expect("the pass succeeds");
-    if let Some(request) = request {
-        request.await.expect("the request task ends");
-    }
+    drop(searched);
     case.wait_for_scheduler().await;
     let mut sent = WorkerPassRequest::default();
     for message in case.take_queued_scheduler_messages(worker) {
@@ -75,6 +82,16 @@ async fn run_stop_and_request_pass(case: &SchedulerCase, worker: &str) -> Worker
         }
     }
     sent
+}
+
+fn stopped_without_a_pass(case: &SchedulerCase, worker: &str) -> HashSet<String> {
+    case.take_queued_scheduler_messages(worker)
+        .into_iter()
+        .filter_map(|message| match message {
+            AssignmentMessage::CancelAssignmentAwaitingUpload { job_id, .. } => Some(job_id),
+            _ => None,
+        })
+        .collect()
 }
 
 fn builds(evaluation: EvaluationId, derivations: &[(&str, &str, &[&str])]) -> Shape {
@@ -171,9 +188,9 @@ async fn the_inputs_of_four_later_builds_are_requested_once_while_the_first_buil
 async fn a_build_that_started_just_now_requests_nothing() {
     let (case, _) = chain_with_running_first_build().await;
 
-    let request = stop_and_request_downloads(&case.scheduler, Duration::from_secs(600)).await;
+    let sent = run_pass_for_builds_older_than(&case, W1, Duration::from_secs(600)).await;
 
-    assert!(request.expect("the pass succeeds").is_none());
+    assert!(sent.requested.is_empty());
     case.finish().await;
 }
 
@@ -368,5 +385,123 @@ async fn a_draining_worker_gets_no_request() {
     let sent = run_stop_and_request_pass(&case, W1).await;
 
     assert!(sent.requested.is_empty());
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn lost_project_access_stops_requested_downloads() {
+    let (case, _) = chain_with_running_first_build().await;
+    let sent = run_stop_and_request_pass(&case, W1).await;
+    assert_eq!(sent.download_ids().len(), 4);
+
+    case.authorize(W1, &[ProjectId::now_v7()]).await;
+
+    assert_eq!(stopped_without_a_pass(&case, W1), sent.download_ids());
+    case.stop_actors_and_delete_test_database_without_final_checks()
+        .await;
+}
+
+#[tokio::test]
+async fn lost_capabilities_stop_requested_downloads() {
+    let (case, _) = chain_with_running_first_build().await;
+    let sent = run_stop_and_request_pass(&case, W1).await;
+    assert_eq!(sent.download_ids().len(), 4);
+
+    case.capabilities(W1, w_all().arch(&[ARM]).slots(1)).await;
+    case.wait_for_scheduler().await;
+
+    assert_eq!(stopped_without_a_pass(&case, W1), sent.download_ids());
+    case.stop_actors_and_delete_test_database_without_final_checks()
+        .await;
+}
+
+#[tokio::test]
+async fn a_worker_that_starts_to_drain_stops_requested_downloads() {
+    let (case, _) = chain_with_running_first_build().await;
+    let sent = run_stop_and_request_pass(&case, W1).await;
+    assert_eq!(sent.download_ids().len(), 4);
+
+    case.draining(W1).await;
+    let after = run_stop_and_request_pass(&case, W1).await;
+
+    assert_eq!(after.stopped_ids(), sent.download_ids());
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn a_step_the_first_worker_cannot_build_is_requested_from_the_second() {
+    for first_worker_systems in [&[X86, ARM][..], &[X86][..]] {
+        let case = SchedulerCase::start(two_builds_one_dependent()).await;
+        let d = case.sb(D).await;
+        case.db
+            .execute(&format!(
+                "UPDATE derivation SET architecture = '{ARM}' WHERE id = '{}'",
+                d.derivation
+            ))
+            .await;
+        case.connect(W1, w_all().arch(first_worker_systems).slots(1))
+            .await;
+        assert_eq!(start_builds(&case, W1, 1).await.len(), 1);
+        case.connect(W2, w_all().arch(&[X86, ARM]).slots(1)).await;
+        assert_eq!(start_builds(&case, W2, 1).await.len(), 1);
+
+        let first = run_stop_and_request_pass(&case, W1).await.requested.len();
+        let second = run_stop_and_request_pass(&case, W2).await.requested.len();
+
+        assert_eq!(first + second, 1, "W1 builds {first_worker_systems:?}");
+        case.stop_actors_and_delete_test_database_without_final_checks()
+            .await;
+    }
+}
+
+#[tokio::test]
+async fn a_running_build_is_searched_again_after_the_recheck_interval() {
+    let (case, _) = chain_with_running_first_build().await;
+    let b = case.sb(B).await.id;
+    let set_wanted =
+        |wanted: bool| format!("UPDATE derivation_build SET wanted = {wanted} WHERE id = '{b}'");
+    case.db.execute(&set_wanted(false)).await;
+    assert!(
+        run_stop_and_request_pass(&case, W1)
+            .await
+            .requested
+            .is_empty()
+    );
+
+    case.db.execute(&set_wanted(true)).await;
+    assert!(
+        run_stop_and_request_pass(&case, W1)
+            .await
+            .requested
+            .is_empty()
+    );
+
+    for (_, searched_at) in case
+        .scheduler
+        .searched_running_builds
+        .lock()
+        .await
+        .0
+        .values_mut()
+    {
+        *searched_at -= DEPENDENT_BUILDS_RECHECK_INTERVAL;
+    }
+    assert_eq!(
+        run_stop_and_request_pass(&case, W1).await.requested.len(),
+        4
+    );
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn the_timer_does_not_wait_for_a_running_search() {
+    let (case, _) = chain_with_running_first_build().await;
+    let running_search = case.scheduler.searched_running_builds.lock().await;
+
+    tokio::time::timeout(Duration::from_secs(60), case.build_timer_pass(true))
+        .await
+        .expect("the timer pass ends while a search runs");
+
+    drop(running_search);
     case.finish().await;
 }

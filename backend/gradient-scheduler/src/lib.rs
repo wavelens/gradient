@@ -143,7 +143,7 @@ pub struct Scheduler {
     pub(crate) maintenance_state: Arc<tokio::sync::Mutex<loops::GraphRefreshState>>,
     pub(crate) critical_path_recompute_state:
         Arc<gradient_util::sync::Mutex<loops::CriticalPathRecomputeState>>,
-    pub(crate) early_input_downloads: Arc<tokio::sync::Mutex<loops::InputDownloadState>>,
+    pub(crate) searched_running_builds: Arc<tokio::sync::Mutex<loops::SearchedRunningBuilds>>,
     #[cfg(test)]
     pub(crate) critical_path_recompute_count: Arc<std::sync::atomic::AtomicUsize>,
     #[cfg(test)]
@@ -200,7 +200,7 @@ impl Scheduler {
             timeline_batch_writer: TimelineBatchWriter::default(),
             maintenance_state: Arc::default(),
             critical_path_recompute_state: Arc::default(),
-            early_input_downloads: Arc::default(),
+            searched_running_builds: Arc::default(),
             #[cfg(test)]
             critical_path_recompute_count: Arc::default(),
             #[cfg(test)]
