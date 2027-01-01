@@ -250,6 +250,8 @@ impl Worker {
         let uploaded = build_uploaded_nar(path, &nar, stated);
         self.send(ClientMessage::UploadRequest {
             job_id: claimed.job_id.clone(),
+            assignment_id: String::new(),
+            built_before_input_confirmation: false,
             request_id,
             object: UploadObject::Nar {
                 store_path: uploaded.store_path,
@@ -1088,6 +1090,8 @@ async fn an_uploaded_nar_with_a_wrong_hash_is_rejected_and_the_others_are_stored
         .worker
         .send(ClientMessage::UploadOutputs {
             job_id: eval.job_id.clone(),
+            assignment_id: String::new(),
+            built_before_input_confirmation: false,
             request_id: 9,
             nars: vec![good_a, corrupt_b, good_c],
         })

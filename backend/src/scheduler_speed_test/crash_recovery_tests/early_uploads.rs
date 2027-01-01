@@ -138,7 +138,7 @@ async fn upload_and_complete(worker: &ProtoPeer, assignment: &Assignment) {
         .await
         .unwrap();
     let rejected = worker
-        .upload_outputs(&assignment.job_id, nars)
+        .upload_outputs(assignment, false, nars)
         .await
         .unwrap();
     assert!(rejected.is_empty(), "{rejected:?}");
@@ -169,15 +169,15 @@ impl WorkerChainWithEarlyUploads {
             let nars = compress_outputs_for_upload(build_of(&next), output_path_nar)
                 .await
                 .unwrap();
-            early_outputs.push((next.job_id.clone(), nars));
             send_update(&worker, &next, JobUpdateKind::Stage(BuildStage::Upload)).await;
-            builds.push(next);
+            builds.push(next.clone());
+            early_outputs.push((next, nars));
         }
         let worker = Arc::new(worker);
         let mut uploads = JoinSet::new();
-        for (job_id, nars) in early_outputs {
+        for (assignment, nars) in early_outputs {
             let worker = Arc::clone(&worker);
-            uploads.spawn(async move { worker.upload_outputs(&job_id, nars).await });
+            uploads.spawn(async move { worker.upload_outputs(&assignment, true, nars).await });
         }
         let chain = Self {
             setup,

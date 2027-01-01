@@ -1140,6 +1140,8 @@ mod tests {
         assert!(
             !ClientMessage::UploadRequest {
                 job_id: "build:1".into(),
+                assignment_id: String::new(),
+                built_before_input_confirmation: false,
                 request_id: 1,
                 object: crate::types::UploadObject::Nar {
                     store_path: "/nix/store/aaa-foo".into()
@@ -1644,6 +1646,8 @@ mod writer_tests {
     fn upload_request(job_id: &str, request_id: u64) -> ClientMessage {
         ClientMessage::UploadRequest {
             job_id: job_id.into(),
+            assignment_id: String::new(),
+            built_before_input_confirmation: false,
             request_id,
             object: crate::types::UploadObject::Nar {
                 store_path: "/nix/store/aaa-foo".into(),

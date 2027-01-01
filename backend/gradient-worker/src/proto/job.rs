@@ -51,7 +51,7 @@ use gradient_wire::types::{
 use gradient_wire::types::{EXEC_METRICS_SINCE, ExecMetrics};
 use gradient_worker_client::connection::reconnecting::ReconnectingWriter;
 use gradient_worker_client::nar_recv::{NarPayload, NarReceiver, NarUnavailable, PendingNar};
-use gradient_worker_client::upload::UploadClient;
+use gradient_worker_client::upload::{UploadClient, UploadJob};
 
 pub struct JobUpdater {
     pub(crate) job_id: String,
@@ -146,12 +146,12 @@ pub(crate) async fn passthrough_file(
 #[cfg(feature = "exec")]
 pub(crate) async fn push_exec_output(
     uploads: &UploadClient,
-    job_id: &str,
+    job: &UploadJob,
     object: UploadObject,
     file: &Path,
     size_bytes: u64,
 ) -> Result<()> {
-    let mut upload = uploads.start(job_id, object, size_bytes).await?;
+    let mut upload = uploads.start(job, object, size_bytes).await?;
     while let Some((request_id, target)) = upload.next_grant().await? {
         let sent = match target {
             GrantTarget::Passthrough { resume_offset } => {
@@ -386,7 +386,10 @@ impl JobUpdater {
         let object = UploadObject::EvalCacheSegment {
             fingerprint: fingerprint.to_owned(),
         };
-        let mut upload = self.uploads.start(&self.job_id, object, size_bytes).await?;
+        let mut upload = self
+            .uploads
+            .start(&self.upload_job(), object, size_bytes)
+            .await?;
         while let Some((request_id, target)) = upload.next_grant().await? {
             let sent = self
                 .send_eval_cache(request_id, &bytes, target)
@@ -757,10 +760,16 @@ impl JobUpdater {
             .is_some_and(|version| version >= UNCOMMITTED_INPUTS_SINCE)
     }
 
+    pub(crate) fn upload_job(&self) -> UploadJob {
+        UploadJob {
+            job_id: self.job_id.clone(),
+            assignment_id: self.assignment_id.clone(),
+            output_reported: self.output_reported.clone(),
+        }
+    }
+
     pub(crate) fn is_output_reported(&self) -> bool {
-        self.output_reported
-            .as_ref()
-            .is_none_or(|reported| *reported.borrow())
+        self.upload_job().is_output_reported()
     }
 
     pub(crate) fn wait_for_output_report(&self) -> impl Future<Output = ()> + use<> {

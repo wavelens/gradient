@@ -50,6 +50,8 @@ sequenceDiagram
     - The server can check the hash and size of each NAR in memory. The server can write the batch with one directory sync and record each path the same way as a completed single upload.
     - `UploadPathResults` messages list each path that the server did not store, with a reason. Workers then upload those paths one at a time through `UploadRequest`.
 - **Early Uploads:** See [Builds Before the Commit of Their Inputs](jobs.md#builds-before-the-commit-of-their-inputs) for outputs of builds with inputs that the server has not saved yet.
+    - Workers need to specify the job's `assignment_id` with `UploadRequest` and `UploadOutputs` (80 and later). The server can reject uploads for a previous assignment of the job.
+    - `built_before_input_confirmation` can indicate uploads for builds that started before the server stored inputs. The server can reject them with `EarlyUploadLimitReached` when it has no record of that early start, for example after a reconnect.
     - At most 256 uploads (`MAX_EARLY_UPLOADS`) and `upload.bytesBudget` bytes can wait for their record at once, for all workers together. One worker session can use at most half of the free capacity.
     - Uploads that exceed the limit receive `EarlyUploadLimitReached` before the worker can send a single byte. The worker can repeat the upload after the `BuildOutput` report. The server cannot make these uploads wait. Waiting uploads occupy the upload slot that earlier builds need.
     - The server can delete objects with no record after the end of a job or session. Objects shared with another build or upload remain, and so do objects of a build that is in the queue again. Deep garbage collection can remove remnants of server crashes.

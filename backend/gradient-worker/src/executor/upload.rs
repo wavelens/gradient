@@ -431,7 +431,7 @@ pub(crate) async fn upload_small_outputs_together<'a>(
         timing.set_waiting(waits_for_report);
         let rejected: HashMap<String, String> = updater
             .uploads
-            .upload_outputs(&updater.job_id, nars)
+            .upload_outputs(&updater.upload_job(), nars)
             .await?
             .into_iter()
             .collect();
@@ -1103,7 +1103,8 @@ mod tests {
             job: "other".into(),
             path: "other".into(),
         };
-        let free_slot = uploads.start("other", other_object, u64::MAX);
+        let other_job = gradient_worker_client::testing::upload_job("other");
+        let free_slot = uploads.start(&other_job, other_object, u64::MAX);
         let free_slot = tokio::time::timeout(Duration::from_secs(5), free_slot).await;
         drop(
             free_slot

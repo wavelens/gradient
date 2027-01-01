@@ -428,6 +428,8 @@ mod tests {
         assert!(
             rejection_for(&ClientMessage::UploadRequest {
                 job_id: "job".into(),
+                assignment_id: String::new(),
+                built_before_input_confirmation: false,
                 request_id: 1,
                 object: gradient_wire::types::UploadObject::Nar {
                     store_path: "/nix/store/x".into(),

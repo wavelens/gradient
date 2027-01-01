@@ -155,10 +155,11 @@ async fn upload_one_nar(
     let mut parts = ActiveUploadParts::new(spans);
     let mut timing = UploadTiming::start(updater);
     let mut refused_before_report = false;
+    let upload_job = updater.upload_job();
     let uploaded = loop {
         let uploaded = nar::upload_nar(
             &updater.uploads,
-            &updater.job_id,
+            &upload_job,
             &cp.path,
             &upload.source,
             &mut |event| match event {

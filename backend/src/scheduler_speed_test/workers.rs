@@ -642,7 +642,8 @@ async fn run_build_job(
     let step_started = Instant::now();
     let rejected = peer
         .upload_outputs(
-            &assignment.job_id,
+            &assignment,
+            false,
             compress_outputs_for_upload(build, nar_for_output).await?,
         )
         .await?;
