@@ -1,0 +1,306 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Wavelens GmbH <info@wavelens.io>
+ *
+ * SPDX-License-Identifier: AGPL-3.0-only
+ */
+
+use std::collections::HashMap;
+
+use gradient_storage::NarStore;
+use gradient_wire::types::{BuildSpec, BuildStage};
+use gradient_worker_client::testing::{Assignment, ProtoPeer};
+
+use super::super::server::build_worker_id;
+use super::super::workers::{
+    build_output_from_derivation_output, compress_outputs_for_upload, output_path_nar,
+    send_worker_metrics,
+};
+use super::*;
+
+const CHAIN_LENGTH: usize = 3;
+
+type RejectedPaths = Vec<(String, String)>;
+
+struct WorkerChainWithEarlyUploads {
+    setup: CrashRecoveryTestSetup,
+    worker: Option<Arc<ProtoPeer>>,
+    builds: Vec<Assignment>,
+    uploads: JoinSet<anyhow::Result<RejectedPaths>>,
+}
+
+fn build_of(assignment: &Assignment) -> &BuildSpec {
+    assignment.job.build_spec().expect("a build job")
+}
+
+fn output_path(assignment: &Assignment) -> &str {
+    &build_of(assignment).outputs[0].path
+}
+
+async fn connect_test_build_worker(setup: &CrashRecoveryTestSetup) -> ProtoPeer {
+    let capabilities = GradientCapabilities {
+        build: true,
+        ..Default::default()
+    };
+    let spec = worker_connection_settings(setup.test.project, build_worker_id(0), capabilities);
+    let worker = ProtoPeer::connect(&setup.server.proto_url, spec)
+        .await
+        .unwrap();
+    let no_running_jobs = ClientMessage::RunningJobs {
+        assignments: Vec::new(),
+    };
+    worker.send(no_running_jobs).await.unwrap();
+    send_worker_metrics(&worker, 0.0).await.unwrap();
+    let limit = ClientMessage::JobLimit {
+        kind: JobKind::Build,
+        limit: 1,
+    };
+    worker.send(limit).await.unwrap();
+    worker
+}
+
+fn assigned_job(message: ServerMessage) -> Option<(Assignment, bool)> {
+    let ServerMessage::AssignJob {
+        job_id,
+        assignment_id,
+        job,
+        uncommitted_input_paths,
+        ..
+    } = message
+    else {
+        return None;
+    };
+    let assignment = Assignment {
+        job_id,
+        assignment_id,
+        job,
+    };
+    Some((assignment, !uncommitted_input_paths.is_empty()))
+}
+
+async fn accept(worker: &ProtoPeer, assignment: &Assignment) {
+    let accepted = ClientMessage::AssignJobResponse {
+        job_id: assignment.job_id.clone(),
+        accepted: true,
+        reason: None,
+        endpoint: None,
+        job_limit_exceeded: false,
+    };
+    worker.send(accepted).await.unwrap();
+}
+
+async fn accept_next_job_with_unstored_inputs(worker: &mut ProtoPeer) -> (Assignment, bool) {
+    let (assignment, unstored_inputs) = worker.recv_until(assigned_job).await.unwrap();
+    accept(worker, &assignment).await;
+    (assignment, unstored_inputs)
+}
+
+async fn send_update(worker: &ProtoPeer, assignment: &Assignment, update: JobUpdateKind) {
+    let update = ClientMessage::JobUpdate {
+        job_id: assignment.job_id.clone(),
+        assignment_id: assignment.assignment_id.clone(),
+        update,
+        update_number: 0,
+    };
+    worker.send(update).await.unwrap();
+}
+
+async fn send_finished_build_reports(worker: &ProtoPeer, assignment: &Assignment) {
+    let build = build_of(assignment);
+    let building = JobUpdateKind::Building {
+        build_id: build.build_id.clone(),
+    };
+    send_update(worker, assignment, building).await;
+    let outputs = JobUpdateKind::BuildOutput {
+        build_id: build.build_id.clone(),
+        outputs: build
+            .outputs
+            .iter()
+            .map(build_output_from_derivation_output)
+            .collect(),
+        metrics: None,
+        substituted: false,
+        used_compile_cache: false,
+    };
+    send_update(worker, assignment, outputs).await;
+    send_update(worker, assignment, JobUpdateKind::Stage(BuildStage::Upload)).await;
+}
+
+async fn upload_and_complete(worker: &ProtoPeer, assignment: &Assignment) {
+    let nars = compress_outputs_for_upload(build_of(assignment), output_path_nar)
+        .await
+        .unwrap();
+    let rejected = worker
+        .upload_outputs(&assignment.job_id, nars)
+        .await
+        .unwrap();
+    assert!(rejected.is_empty(), "{rejected:?}");
+    worker.complete(assignment).await.unwrap();
+}
+
+impl WorkerChainWithEarlyUploads {
+    async fn start() -> Self {
+        let setup = CrashRecoveryTestSetup::with_claimed_evaluation().await;
+        setup.send_updates(evaluation_status_updates()).await;
+        setup
+            .send_updates(setup.results(0..setup.derivations.len()))
+            .await;
+        setup.send_final_report(JobOutcome::Completed).await;
+        tokio::time::timeout(DEADLINE, setup.test.wait_until_evaluation_job_ends())
+            .await
+            .expect("the evaluation job ends");
+
+        let mut worker = connect_test_build_worker(&setup).await;
+        let (first, unstored_inputs) = accept_next_job_with_unstored_inputs(&mut worker).await;
+        assert!(!unstored_inputs);
+        send_finished_build_reports(&worker, &first).await;
+        let mut builds = vec![first];
+        let mut early_outputs = Vec::new();
+        while builds.len() < CHAIN_LENGTH {
+            let (next, unstored_inputs) = accept_next_job_with_unstored_inputs(&mut worker).await;
+            assert!(unstored_inputs);
+            let nars = compress_outputs_for_upload(build_of(&next), output_path_nar)
+                .await
+                .unwrap();
+            early_outputs.push((next.job_id.clone(), nars));
+            send_update(&worker, &next, JobUpdateKind::Stage(BuildStage::Upload)).await;
+            builds.push(next);
+        }
+        let worker = Arc::new(worker);
+        let mut uploads = JoinSet::new();
+        for (job_id, nars) in early_outputs {
+            let worker = Arc::clone(&worker);
+            uploads.spawn(async move { worker.upload_outputs(&job_id, nars).await });
+        }
+        let chain = Self {
+            setup,
+            worker: Some(worker),
+            builds,
+            uploads,
+        };
+        chain.wait_until_counts([(0, 0), (0, 1), (0, 1)]).await;
+        chain
+    }
+
+    async fn path_row_and_object_counts(&self, output: &str) -> (usize, usize) {
+        let (hash, _) = output
+            .trim_start_matches("/nix/store/")
+            .split_once('-')
+            .unwrap();
+        let rows = format!("SELECT id::text FROM cached_path WHERE hash = '{hash}'");
+        let storage = NarStore::local(self.setup.test.nar_upload_dir.path()).unwrap();
+        let objects = storage.list_shard(&hash[..2]).await.unwrap();
+        (
+            self.setup.test.db.texts(&rows).await.len(),
+            objects
+                .iter()
+                .filter(|(key, _)| key.starts_with(hash))
+                .count(),
+        )
+    }
+
+    async fn wait_until_counts(&self, expected: [(usize, usize); CHAIN_LENGTH]) {
+        let mut counts = Vec::new();
+        let wait = async {
+            while counts != expected {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                counts.clear();
+                for build in &self.builds {
+                    counts.push(self.path_row_and_object_counts(output_path(build)).await);
+                }
+            }
+        };
+        let reached = tokio::time::timeout(DEADLINE, wait).await;
+        assert!(reached.is_ok(), "{counts:?} instead of {expected:?}");
+    }
+
+    async fn rejected_early_uploads(&mut self) -> usize {
+        let mut rejected = 0;
+        let uploads = async {
+            while let Some(upload) = self.uploads.join_next().await {
+                rejected += upload.unwrap().unwrap().len();
+            }
+        };
+        tokio::time::timeout(DEADLINE, uploads)
+            .await
+            .expect("the server answers the early uploads");
+        rejected
+    }
+
+    async fn second_worker_builds(&self) {
+        let mut worker = connect_test_build_worker(&self.setup).await;
+        let mut waiting: HashMap<String, Assignment> = HashMap::new();
+        let mut built = Vec::new();
+        while built.len() < CHAIN_LENGTH {
+            let (build, unstored_inputs) = worker
+                .recv_until(|message| match message {
+                    ServerMessage::InputsCommitted { job_id, .. } => {
+                        waiting.remove(&job_id).map(|build| (build, None))
+                    }
+                    message => {
+                        assigned_job(message).map(|(build, unstored)| (build, Some(unstored)))
+                    }
+                })
+                .await
+                .unwrap();
+            if unstored_inputs.is_some() {
+                accept(&worker, &build).await;
+            }
+            if unstored_inputs == Some(true) {
+                waiting.insert(build.job_id.clone(), build);
+                continue;
+            }
+            send_finished_build_reports(&worker, &build).await;
+            upload_and_complete(&worker, &build).await;
+            built.push(output_path(&build).to_owned());
+        }
+        let expected: Vec<_> = self.builds.iter().map(output_path).collect();
+        assert_eq!(built, expected);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_build_in_the_middle_of_a_chain_removes_the_finished_uploads_after_it() {
+    let mut chain = WorkerChainWithEarlyUploads::start().await;
+
+    let worker = chain.worker.take().unwrap();
+    upload_and_complete(&worker, &chain.builds[0]).await;
+    chain.wait_until_counts([(1, 1), (0, 1), (0, 1)]).await;
+    worker
+        .fail(&chain.builds[1], BuildFailureKind::Permanent)
+        .await
+        .unwrap();
+
+    assert_eq!(chain.rejected_early_uploads().await, 2);
+    chain.wait_until_counts([(1, 1), (0, 0), (0, 0)]).await;
+    drop(worker);
+    chain.setup.finish().await;
+}
+
+async fn check_early_uploads_are_rebuilt_after(loss: SessionLoss) {
+    let mut chain = WorkerChainWithEarlyUploads::start().await;
+
+    chain.uploads.shutdown().await;
+    match loss {
+        SessionLoss::ServerRestart => {
+            chain.setup.crash_and_restart_server().await;
+            chain.setup.reconnect().await;
+        }
+        SessionLoss::ConnectionClosed => {}
+    }
+    chain.worker = None;
+    chain.wait_until_counts([(0, 0), (0, 1), (0, 1)]).await;
+    chain.second_worker_builds().await;
+
+    chain.wait_until_counts([(1, 1), (1, 1), (1, 1)]).await;
+    chain.setup.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn early_uploads_of_a_lost_connection_are_never_recorded() {
+    check_early_uploads_are_rebuilt_after(SessionLoss::ConnectionClosed).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn early_uploads_before_a_server_crash_are_never_recorded() {
+    check_early_uploads_are_rebuilt_after(SessionLoss::ServerRestart).await;
+}

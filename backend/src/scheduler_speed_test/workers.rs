@@ -428,7 +428,10 @@ pub(crate) async fn send_heartbeat(peer: &ProtoPeer, simulated: &SimulatedWorker
     }
 }
 
-async fn send_worker_metrics(peer: &ProtoPeer, cpu_usage_pct: f32) -> anyhow::Result<()> {
+pub(crate) async fn send_worker_metrics(
+    peer: &ProtoPeer,
+    cpu_usage_pct: f32,
+) -> anyhow::Result<()> {
     peer.send(ClientMessage::WorkerMetrics {
         cpu_usage_pct,
         ram_free_mb: 1_000_000,
@@ -660,7 +663,7 @@ async fn run_build_job(
     Ok(())
 }
 
-fn build_output_from_derivation_output(
+pub(crate) fn build_output_from_derivation_output(
     output: &gradient_wire::types::DerivationOutput,
 ) -> BuildOutput {
     let hash = output
@@ -679,7 +682,7 @@ fn build_output_from_derivation_output(
     }
 }
 
-async fn compress_outputs_for_upload(
+pub(crate) async fn compress_outputs_for_upload(
     build: &BuildSpec,
     nar_for_output: NarForOutput,
 ) -> anyhow::Result<Vec<UploadedNar>> {
