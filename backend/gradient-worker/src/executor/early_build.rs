@@ -620,11 +620,12 @@ pub(crate) mod tests {
         pub(crate) async fn stop_after_early_build(&self) {
             let (early, _commit) = early_inputs(B_OUT);
             let mut updater = self.updater();
+            let built = [target_output()];
             tokio::select! {
                 result = self.run(&mut updater, build_of_target_with_input(B_OUT), Some(early)) => {
                     panic!("the job ended before the commit of its inputs: {result:?}")
                 }
-                () = self.wait_for_target_in_daemon(true) => {}
+                () = self.executor.worker_built_outputs.wait_for_all(&built) => {}
             }
         }
     }
