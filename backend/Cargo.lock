@@ -3993,7 +3993,7 @@ dependencies = [
 [[package]]
 name = "harmonia-daemon"
 version = "3.3.0"
-source = "git+https://github.com/DerDennisOP/harmonia.git?branch=gradient-changes#12945c2ea2b9e3a2b909afce2b5c409bdf619760"
+source = "git+https://github.com/DerDennisOP/harmonia.git?branch=gradient-changes#c65232909719fec1b2c71b814201b52fb98ab539"
 dependencies = [
  "futures-core",
  "futures-util",
@@ -4016,7 +4016,7 @@ dependencies = [
 [[package]]
 name = "harmonia-file-core"
 version = "3.3.0"
-source = "git+https://github.com/DerDennisOP/harmonia.git?branch=gradient-changes#12945c2ea2b9e3a2b909afce2b5c409bdf619760"
+source = "git+https://github.com/DerDennisOP/harmonia.git?branch=gradient-changes#c65232909719fec1b2c71b814201b52fb98ab539"
 dependencies = [
  "serde",
  "serde_json",
@@ -4026,7 +4026,7 @@ dependencies = [
 [[package]]
 name = "harmonia-file-nar"
 version = "3.3.0"
-source = "git+https://github.com/DerDennisOP/harmonia.git?branch=gradient-changes#12945c2ea2b9e3a2b909afce2b5c409bdf619760"
+source = "git+https://github.com/DerDennisOP/harmonia.git?branch=gradient-changes#c65232909719fec1b2c71b814201b52fb98ab539"
 dependencies = [
  "bstr",
  "bytes",
@@ -4050,7 +4050,7 @@ dependencies = [
 [[package]]
 name = "harmonia-protocol"
 version = "3.3.0"
-source = "git+https://github.com/DerDennisOP/harmonia.git?branch=gradient-changes#12945c2ea2b9e3a2b909afce2b5c409bdf619760"
+source = "git+https://github.com/DerDennisOP/harmonia.git?branch=gradient-changes#c65232909719fec1b2c71b814201b52fb98ab539"
 dependencies = [
  "async-stream",
  "bstr",
@@ -4084,7 +4084,7 @@ dependencies = [
 [[package]]
 name = "harmonia-protocol-derive"
 version = "3.3.0"
-source = "git+https://github.com/DerDennisOP/harmonia.git?branch=gradient-changes#12945c2ea2b9e3a2b909afce2b5c409bdf619760"
+source = "git+https://github.com/DerDennisOP/harmonia.git?branch=gradient-changes#c65232909719fec1b2c71b814201b52fb98ab539"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -4094,7 +4094,7 @@ dependencies = [
 [[package]]
 name = "harmonia-store-aterm"
 version = "0.0.0-alpha.0"
-source = "git+https://github.com/DerDennisOP/harmonia.git?branch=gradient-changes#12945c2ea2b9e3a2b909afce2b5c409bdf619760"
+source = "git+https://github.com/DerDennisOP/harmonia.git?branch=gradient-changes#c65232909719fec1b2c71b814201b52fb98ab539"
 dependencies = [
  "bytes",
  "harmonia-store-content-address",
@@ -4110,7 +4110,7 @@ dependencies = [
 [[package]]
 name = "harmonia-store-build-result"
 version = "3.3.0"
-source = "git+https://github.com/DerDennisOP/harmonia.git?branch=gradient-changes#12945c2ea2b9e3a2b909afce2b5c409bdf619760"
+source = "git+https://github.com/DerDennisOP/harmonia.git?branch=gradient-changes#c65232909719fec1b2c71b814201b52fb98ab539"
 dependencies = [
  "harmonia-store-derivation",
  "num_enum",
@@ -4120,7 +4120,7 @@ dependencies = [
 [[package]]
 name = "harmonia-store-content-address"
 version = "3.3.0"
-source = "git+https://github.com/DerDennisOP/harmonia.git?branch=gradient-changes#12945c2ea2b9e3a2b909afce2b5c409bdf619760"
+source = "git+https://github.com/DerDennisOP/harmonia.git?branch=gradient-changes#c65232909719fec1b2c71b814201b52fb98ab539"
 dependencies = [
  "data-encoding",
  "derive_more",
@@ -4133,7 +4133,7 @@ dependencies = [
 [[package]]
 name = "harmonia-store-db"
 version = "3.3.0"
-source = "git+https://github.com/DerDennisOP/harmonia.git?branch=gradient-changes#12945c2ea2b9e3a2b909afce2b5c409bdf619760"
+source = "git+https://github.com/DerDennisOP/harmonia.git?branch=gradient-changes#c65232909719fec1b2c71b814201b52fb98ab539"
 dependencies = [
  "foldhash 0.2.0",
  "harmonia-store-content-address",
@@ -4150,7 +4150,7 @@ dependencies = [
 [[package]]
 name = "harmonia-store-derivation"
 version = "0.0.0-alpha.0"
-source = "git+https://github.com/DerDennisOP/harmonia.git?branch=gradient-changes#12945c2ea2b9e3a2b909afce2b5c409bdf619760"
+source = "git+https://github.com/DerDennisOP/harmonia.git?branch=gradient-changes#c65232909719fec1b2c71b814201b52fb98ab539"
 dependencies = [
  "bytes",
  "data-encoding",
@@ -4170,7 +4170,7 @@ dependencies = [
 [[package]]
 name = "harmonia-store-path"
 version = "3.3.0"
-source = "git+https://github.com/DerDennisOP/harmonia.git?branch=gradient-changes#12945c2ea2b9e3a2b909afce2b5c409bdf619760"
+source = "git+https://github.com/DerDennisOP/harmonia.git?branch=gradient-changes#c65232909719fec1b2c71b814201b52fb98ab539"
 dependencies = [
  "derive_more",
  "harmonia-utils-base-encoding",
@@ -4183,7 +4183,7 @@ dependencies = [
 [[package]]
 name = "harmonia-store-path-info"
 version = "3.3.0"
-source = "git+https://github.com/DerDennisOP/harmonia.git?branch=gradient-changes#12945c2ea2b9e3a2b909afce2b5c409bdf619760"
+source = "git+https://github.com/DerDennisOP/harmonia.git?branch=gradient-changes#c65232909719fec1b2c71b814201b52fb98ab539"
 dependencies = [
  "harmonia-store-content-address",
  "harmonia-store-path",
@@ -4197,7 +4197,7 @@ dependencies = [
 [[package]]
 name = "harmonia-store-remote"
 version = "3.3.0"
-source = "git+https://github.com/DerDennisOP/harmonia.git?branch=gradient-changes#12945c2ea2b9e3a2b909afce2b5c409bdf619760"
+source = "git+https://github.com/DerDennisOP/harmonia.git?branch=gradient-changes#c65232909719fec1b2c71b814201b52fb98ab539"
 dependencies = [
  "async-stream",
  "futures-core",
@@ -4218,7 +4218,7 @@ dependencies = [
 [[package]]
 name = "harmonia-utils-base-encoding"
 version = "0.0.0-alpha.0"
-source = "git+https://github.com/DerDennisOP/harmonia.git?branch=gradient-changes#12945c2ea2b9e3a2b909afce2b5c409bdf619760"
+source = "git+https://github.com/DerDennisOP/harmonia.git?branch=gradient-changes#c65232909719fec1b2c71b814201b52fb98ab539"
 dependencies = [
  "data-encoding",
  "derive_more",
@@ -4228,7 +4228,7 @@ dependencies = [
 [[package]]
 name = "harmonia-utils-hash"
 version = "0.0.0-alpha.0"
-source = "git+https://github.com/DerDennisOP/harmonia.git?branch=gradient-changes#12945c2ea2b9e3a2b909afce2b5c409bdf619760"
+source = "git+https://github.com/DerDennisOP/harmonia.git?branch=gradient-changes#c65232909719fec1b2c71b814201b52fb98ab539"
 dependencies = [
  "aws-lc-rs",
  "blake3",
@@ -4246,7 +4246,7 @@ dependencies = [
 [[package]]
 name = "harmonia-utils-io"
 version = "0.0.0-alpha.0"
-source = "git+https://github.com/DerDennisOP/harmonia.git?branch=gradient-changes#12945c2ea2b9e3a2b909afce2b5c409bdf619760"
+source = "git+https://github.com/DerDennisOP/harmonia.git?branch=gradient-changes#c65232909719fec1b2c71b814201b52fb98ab539"
 dependencies = [
  "bytes",
  "futures-util",
@@ -4260,7 +4260,7 @@ dependencies = [
 [[package]]
 name = "harmonia-utils-signature"
 version = "3.3.0"
-source = "git+https://github.com/DerDennisOP/harmonia.git?branch=gradient-changes#12945c2ea2b9e3a2b909afce2b5c409bdf619760"
+source = "git+https://github.com/DerDennisOP/harmonia.git?branch=gradient-changes#c65232909719fec1b2c71b814201b52fb98ab539"
 dependencies = [
  "data-encoding",
  "ed25519-dalek",
