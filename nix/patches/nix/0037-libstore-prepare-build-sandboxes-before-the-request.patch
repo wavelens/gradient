@@ -1,0 +1,2227 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Dennis Wuitz <dennis.wuitz@wavelens.io>
+Date: Fri, 1 Jan 2027 12:35:12 +0100
+Subject: [PATCH] libstore: prepare build sandboxes before the request
+
+Short builds spend most of their time on the setup of their sandbox. A
+trusted client that already knows its next build can now announce it to
+the daemon through the new PrepareSandbox operation. The daemon then sets
+up the build user, cgroup, namespaces and mounts while the previous build
+still runs. The sandbox process waits before it switches to the build
+user and starts the builder.
+
+When the build starts on the same connection, the daemon mounts inputs
+that have become valid, removes paths that the build doesn't need and
+compares all mounted paths and the mounts below them with the build. It
+then renames the sandbox folder to its normal name. A sandbox serves only
+the build that it was prepared for. If anything is different, the daemon
+removes the sandbox and starts the build as usual.
+
+Fixed-output, content-addressed, impure and recursive builds and builds
+with structured attributes never use a prepared sandbox. The daemon
+deletes a waiting sandbox on request, after a timeout, when the client
+disconnects, or when another build needs its build user. Files in the
+state directory record the folders and cgroups, so that the next daemon
+can delete them after a daemon was killed.
+---
+ doc/manual/rl-next/prepare-build-sandboxes.md |  12 +
+ src/libstore-tests/daemon.cc                  | 103 ++++
+ .../build/derivation-building-goal.cc         |  44 +-
+ src/libstore/daemon.cc                        |  35 +-
+ .../nix/store/build/derivation-builder.hh     |   2 +
+ .../include/nix/store/local-settings.hh       |  25 +
+ .../include/nix/store/remote-store.hh         |   7 +
+ .../include/nix/store/worker-protocol.hh      |   7 +
+ .../build/chroot-linux-derivation-builder.hh  |  30 +
+ .../linux/build/linux-derivation-builder.cc   |  27 +-
+ src/libstore/linux/build/prepared-sandbox.cc  | 557 ++++++++++++++++++
+ .../linux/include/nix/store/meson.build       |   1 +
+ .../include/nix/store/prepared-sandbox.hh     |  30 +
+ src/libstore/linux/meson.build                |   1 +
+ src/libstore/remote-store.cc                  |  14 +
+ .../unix/build/chroot-derivation-builder.cc   |  18 +-
+ .../unix/build/chroot-derivation-builder.hh   |   4 +
+ .../build/unix-derivation-builder-impl.hh     |  34 +-
+ .../unix/build/unix-derivation-builder.cc     | 170 ++++--
+ src/libstore/worker-protocol.cc               |   1 +
+ .../unix/include/nix/util/signals-impl.hh     |  21 +
+ src/libutil/unix/signals.cc                   |   4 +-
+ src/nix/unix/daemon.cc                        |   6 +
+ tests/functional/announce-build.nix           |  55 ++
+ tests/functional/meson.build                  |  12 +
+ tests/functional/test-announce-build.sh       | 184 ++++++
+ tests/functional/test-announce-build/main.cc  |  54 ++
+ .../test-announce-build/meson.build           |   8 +
+ tests/nixos/announce-build.nix                |  12 +
+ tests/nixos/cgroups/default.nix               |  66 ++-
+ tests/nixos/user-sandboxing/default.nix       |  46 +-
+ 31 files changed, 1501 insertions(+), 89 deletions(-)
+ create mode 100644 doc/manual/rl-next/prepare-build-sandboxes.md
+ create mode 100644 src/libstore/linux/build/prepared-sandbox.cc
+ create mode 100644 src/libstore/linux/include/nix/store/prepared-sandbox.hh
+ create mode 100644 tests/functional/announce-build.nix
+ create mode 100755 tests/functional/test-announce-build.sh
+ create mode 100644 tests/functional/test-announce-build/main.cc
+ create mode 100644 tests/functional/test-announce-build/meson.build
+ create mode 100644 tests/nixos/announce-build.nix
+
+diff --git a/doc/manual/rl-next/prepare-build-sandboxes.md b/doc/manual/rl-next/prepare-build-sandboxes.md
+new file mode 100644
+index 0000000..01c330e
+--- /dev/null
++++ b/doc/manual/rl-next/prepare-build-sandboxes.md
+@@ -0,0 +1,12 @@
++---
++synopsis: "The daemon can prepare build sandboxes ahead of time"
++---
++
++On Linux, a trusted client can announce its next build to the daemon with the `PrepareSandbox` operation of the
++`prepare-sandbox` protocol feature. The daemon sets up a sandbox in advance and uses it when the next build on the
++same connection is exactly this build. Nix checks the inputs as before and only then makes them visible inside the
++sandbox. Each sandbox serves a single build. If anything is different, the daemon deletes the sandbox and starts the
++build as usual.
++
++The new settings `max-prepared-sandboxes` and `prepared-sandbox-timeout` limit the number of waiting sandboxes and how
++long they wait.
+diff --git a/src/libstore-tests/daemon.cc b/src/libstore-tests/daemon.cc
+index ba5fa12..77b747e 100644
+--- a/src/libstore-tests/daemon.cc
++++ b/src/libstore-tests/daemon.cc
+@@ -1,12 +1,21 @@
+ #if !defined(_WIN32) && !defined(__CYGWIN__)
+ 
++#  include <gmock/gmock.h>
+ #  include <gtest/gtest.h>
+ 
+ #  include "nix/store/daemon.hh"
+ #  include "nix/store/dummy-store.hh"
++#  include "nix/store/uds-remote-store.hh"
++#  include "nix/store/worker-protocol-connection.hh"
+ #  include "nix/util/file-descriptor.hh"
++#  include "nix/util/file-system.hh"
+ #  include "nix/util/finally.hh"
++#  include "nix/util/fun.hh"
+ #  include "nix/util/signals.hh"
++#  include "nix/util/unix-domain-socket.hh"
++
++#  include <sys/socket.h>
++#  include <thread>
+ 
+ namespace nix {
+ 
+@@ -37,6 +46,100 @@ TEST(DaemonConnection, interruptedHandshakeClearsInterrupt)
+     EXPECT_FALSE(getInterrupted());
+ }
+ 
++static std::string getPrepareSandboxError(fun<void(FdSource &&, FdSink &&)> serveConnection)
++{
++    AutoDelete tmpDir(createTempDir());
++    auto socketPath = tmpDir.path() / "socket";
++    auto listener = createUnixDomainSocket(socketPath, 0600);
++    std::thread server([&] {
++        AutoCloseFD connection = accept(listener.get(), nullptr, nullptr);
++        serveConnection(FdSource(connection.get()), FdSink(connection.get()));
++    });
++    Finally joinServer([&] { server.join(); });
++
++    auto store = make_ref<UDSRemoteStoreConfig>(socketPath, StoreReference::Params{})->openStore();
++    try {
++        dynamic_cast<RemoteStore &>(*store).prepareDerivationSandbox(
++            StorePath{"g1w7hy3qg1w7hy3qg1w7hy3qg1w7hy3q-foo.drv"});
++    } catch (Error & e) {
++        return e.what();
++    }
++    return "";
++}
++
++TEST(PrepareSandbox, clientReportsMissingFeature)
++{
++    EXPECT_THAT(
++        getPrepareSandboxError([](FdSource && from, FdSink && to) {
++            auto version = WorkerProto::latest;
++            version.features = {std::string{WorkerProto::featureDisableSetOptions}};
++            WorkerProto::BasicServerConnection conn;
++            conn.protoVersion = WorkerProto::BasicServerConnection::handshake(to, from, version);
++            conn.to = std::move(to);
++            conn.from = std::move(from);
++            conn.postHandshake(StoreDirConfig{"/nix/store"}, {.daemonNixVersion = "old", .remoteTrustsUs = Trusted});
++            conn.to << STDERR_LAST;
++            conn.to.flush();
++        }),
++        testing::HasSubstr("protocol feature needed to prepare build sandboxes"));
++}
++
++TEST(PrepareSandbox, daemonRefusesBuilders)
++{
++    auto store = make_ref<DummyStoreConfig>(StoreReference::Params{})->openStore();
++
++    EXPECT_THAT(
++        getPrepareSandboxError([&](FdSource && from, FdSink && to) {
++            daemon::processConnection(store, std::move(from), std::move(to), Trusted, daemon::RecursiveFlag::Recursive);
++        }),
++        testing::HasSubstr("not privileged to prepare build sandboxes"));
++}
++
++TEST(PrepareSandbox, daemonRefusesClientsWithoutFeature)
++{
++    auto store = make_ref<DummyStoreConfig>(StoreReference::Params{})->openStore();
++
++    int sockets[2];
++    ASSERT_EQ(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets), 0);
++    AutoCloseFD clientSocket = sockets[0], daemonSocket = sockets[1];
++
++    struct : WorkerProto::BasicClientConnection
++    {
++        void closeWrite() override
++        {
++            shutdown(to.fd, SHUT_WR);
++        }
++    } conn;
++
++    conn.to = FdSink(clientSocket.get());
++    conn.from = FdSource(clientSocket.get());
++
++    std::thread server([&] {
++        daemon::processConnection(
++            store,
++            FdSource(daemonSocket.get()),
++            FdSink(daemonSocket.get()),
++            Trusted,
++            daemon::RecursiveFlag::NotRecursive);
++    });
++    Finally joinServer([&] {
++        conn.closeWrite();
++        server.join();
++    });
++
++    auto version = WorkerProto::latest;
++    version.features.erase(std::string{WorkerProto::featurePrepareSandbox});
++    conn.protoVersion = WorkerProto::BasicClientConnection::handshake(conn.to, conn.from, version);
++    conn.postHandshake(*store);
++    bool daemonException = false;
++    conn.processStderr(&daemonException);
++
++    conn.to << WorkerProto::Op::PrepareSandbox << "";
++    EXPECT_THAT(
++        [&] { conn.processStderr(&daemonException); },
++        testing::ThrowsMessage<Error>(testing::HasSubstr("did not negotiate the protocol feature")));
++}
++
+ } // namespace nix
+ 
+ #endif
+diff --git a/src/libstore/build/derivation-building-goal.cc b/src/libstore/build/derivation-building-goal.cc
+index c0fc8cc..0c6cf65 100644
+--- a/src/libstore/build/derivation-building-goal.cc
++++ b/src/libstore/build/derivation-building-goal.cc
+@@ -861,6 +861,29 @@ Goal::Co<DerivationBuildingGoal::Result> DerivationBuildingGoal::buildWithHook(
+ #endif
+ }
+ 
++PathsInChroot getDefaultPathsInChroot(LocalStore & store)
++{
++    PathsInChroot paths = store.config->getLocalSettings().sandboxPaths.get();
++
++    /* Add the closure of store paths to the chroot. */
++    StorePathSet closure;
++    for (auto & i : paths)
++        try {
++            if (store.isInStore(i.second.source.string()))
++                store.computeFSClosure(store.toStorePath(i.second.source.string()).first, closure);
++        } catch (InvalidPath & e) {
++        } catch (Error & e) {
++            e.addTrace({}, "while processing sandbox path %s", PathFmt(i.second.source));
++            throw;
++        }
++    for (auto & i : closure) {
++        auto p = store.printStorePath(i);
++        paths.insert_or_assign(p, ChrootPath{.source = p});
++    }
++
++    return paths;
++}
++
+ Goal::Co<DerivationBuildingGoal::LocalBuildOutcome> DerivationBuildingGoal::buildLocally(
+     LocalBuildCapability localBuildCap,
+     const StorePathSet & inputPaths,
+@@ -967,27 +990,8 @@ Goal::Co<DerivationBuildingGoal::LocalBuildOutcome> DerivationBuildingGoal::buil
+                 }
+             };
+ 
+-            decltype(DerivationBuilderParams::defaultPathsInChroot) defaultPathsInChroot =
+-                localBuildCap.localStore.config->getLocalSettings().sandboxPaths.get();
+             DesugaredEnv desugaredEnv;
+ 
+-            /* Add the closure of store paths to the chroot. */
+-            StorePathSet closure;
+-            for (auto & i : defaultPathsInChroot)
+-                try {
+-                    if (worker.store.isInStore(i.second.source.string()))
+-                        worker.store.computeFSClosure(
+-                            worker.store.toStorePath(i.second.source.string()).first, closure);
+-                } catch (InvalidPath & e) {
+-                } catch (Error & e) {
+-                    e.addTrace({}, "while processing sandbox path %s", PathFmt(i.second.source));
+-                    throw;
+-                }
+-            for (auto & i : closure) {
+-                auto p = worker.store.printStorePath(i);
+-                defaultPathsInChroot.insert_or_assign(p, ChrootPath{.source = p});
+-            }
+-
+             try {
+                 desugaredEnv = DesugaredEnv::create(worker.store, *drv, drvOptions, inputPaths);
+             } catch (BuildError & e) {
+@@ -1003,7 +1007,7 @@ Goal::Co<DerivationBuildingGoal::LocalBuildOutcome> DerivationBuildingGoal::buil
+                 .inputPaths = inputPaths,
+                 .initialOutputs = initialOutputs,
+                 .buildMode = buildMode,
+-                .defaultPathsInChroot = std::move(defaultPathsInChroot),
++                .defaultPathsInChroot = getDefaultPathsInChroot(localBuildCap.localStore),
+                 .systemFeatures = worker.store.config.systemFeatures.get(),
+                 .desugaredEnv = std::move(desugaredEnv),
+             };
+diff --git a/src/libstore/daemon.cc b/src/libstore/daemon.cc
+index 711a0e1..28d7f50 100644
+--- a/src/libstore/daemon.cc
++++ b/src/libstore/daemon.cc
+@@ -30,6 +30,10 @@
+ #  include "nix/util/monitor-fd.hh"
+ #endif
+ 
++#ifdef __linux__
++#  include "nix/store/prepared-sandbox.hh"
++#endif
++
+ #include <sstream>
+ 
+ namespace nix::daemon {
+@@ -861,8 +865,12 @@ static void performOp(
+ 
+         // FIXME: use some setting in recursive mode. Will need to use
+         // non-global variables.
+-        if (recursive == RecursiveFlag::NotRecursive)
++        if (recursive == RecursiveFlag::NotRecursive) {
++#ifdef __linux__
++            removeUnusedPreparedSandbox();
++#endif
+             clientSettings.apply(trusted);
++        }
+ 
+         logger->stopWork();
+         break;
+@@ -1127,6 +1135,24 @@ static void performOp(
+         break;
+     }
+ 
++    case WorkerProto::Op::PrepareSandbox: {
++        auto drvPath = WorkerProto::Serialise<std::optional<StorePath>>::read(*store, rconn);
++        logger->startWork();
++        if (!trusted || recursive != RecursiveFlag::NotRecursive)
++            throw Error("you are not privileged to prepare build sandboxes");
++        if (!conn.protoVersion.features.contains(WorkerProto::featurePrepareSandbox))
++            throw Error(
++                "the client did not negotiate the protocol feature '%s' needed to prepare build sandboxes",
++                WorkerProto::featurePrepareSandbox);
++        bool prepared = false;
++#ifdef __linux__
++        prepared = prepareDerivationSandbox(*store, drvPath);
++#endif
++        logger->stopWork();
++        conn.to << prepared;
++        break;
++    }
++
+     default:
+         throw Error("invalid operation %1%", op);
+     }
+@@ -1209,6 +1235,13 @@ void processConnection(
+     /* Send startup error messages to the client. */
+     tunnelLogger->startWork();
+ 
++#ifdef __linux__
++    Finally removePreparedSandbox([&] {
++        if (recursive == RecursiveFlag::NotRecursive)
++            removeUnusedPreparedSandbox();
++    });
++#endif
++
+     try {
+ 
+         tunnelLogger->stopWork();
+diff --git a/src/libstore/include/nix/store/build/derivation-builder.hh b/src/libstore/include/nix/store/build/derivation-builder.hh
+index eedfc0c..fbc44cc 100644
+--- a/src/libstore/include/nix/store/build/derivation-builder.hh
++++ b/src/libstore/include/nix/store/build/derivation-builder.hh
+@@ -70,6 +70,8 @@ void from_json(const nlohmann::json & j, ChrootPath & cp);
+ 
+ typedef std::map<std::filesystem::path, ChrootPath> PathsInChroot; // maps target path to source path
+ 
++PathsInChroot getDefaultPathsInChroot(LocalStore & store);
++
+ /**
+  * Parameters by (mostly) `const` reference for `DerivationBuilder`.
+  */
+diff --git a/src/libstore/include/nix/store/local-settings.hh b/src/libstore/include/nix/store/local-settings.hh
+index 8f1ad68..b87f7e9 100644
+--- a/src/libstore/include/nix/store/local-settings.hh
++++ b/src/libstore/include/nix/store/local-settings.hh
+@@ -447,6 +447,31 @@ public:
+             description of the `size` option of `tmpfs` in mount(8). The default
+             is `50%`.
+         )"};
++
++    Setting<unsigned int> maxPreparedSandboxes{
++        this,
++        16,
++        "max-prepared-sandboxes",
++        R"(
++            *Linux only*
++
++            The maximum number of build sandboxes on this machine that wait for builds
++            announced by trusted clients. Set `0` to disable this. Waiting sandboxes
++            need about 1 MiB of memory each. With build users, waiting sandboxes also
++            take one build user each, but one user stays free. Nix deletes waiting
++            sandboxes when a build finds no free user.
++        )"};
++
++    Setting<unsigned int> preparedSandboxTimeout{
++        this,
++        60,
++        "prepared-sandbox-timeout",
++        R"(
++            *Linux only*
++
++            The number of seconds after which a prepared build sandbox is removed if its
++            build did not start.
++        )"};
+ #endif
+ 
+ #if defined(__linux__) || defined(__FreeBSD__)
+diff --git a/src/libstore/include/nix/store/remote-store.hh b/src/libstore/include/nix/store/remote-store.hh
+index 6c90de5..1a12d42 100644
+--- a/src/libstore/include/nix/store/remote-store.hh
++++ b/src/libstore/include/nix/store/remote-store.hh
+@@ -129,6 +129,13 @@ public:
+ 
+     void addTempRoots(const StorePathSet & paths) override;
+ 
++    /**
++     * Ask the daemon to set up the sandbox for the next build on this
++     * connection, or to delete that sandbox when `drvPath` is empty. Return
++     * whether a sandbox waits for the build.
++     */
++    bool prepareDerivationSandbox(const std::optional<StorePath> & drvPath);
++
+     void addTempRoot(const StorePath & path) override;
+ 
+     bool wasPathWrittenByConnection(const StorePath & path) override;
+diff --git a/src/libstore/include/nix/store/worker-protocol.hh b/src/libstore/include/nix/store/worker-protocol.hh
+index e73344e..3aa26f9 100644
+--- a/src/libstore/include/nix/store/worker-protocol.hh
++++ b/src/libstore/include/nix/store/worker-protocol.hh
+@@ -162,6 +162,12 @@ struct WorkerProto
+      */
+     static constexpr std::string_view featureBuildResourceUsage = "build-resource-usage";
+ 
++    /**
++     * Feature for the `PrepareSandbox` operation, which sets up the
++     * sandbox for a build that the client is about to request.
++     */
++    static constexpr std::string_view featurePrepareSandbox = "prepare-sandbox";
++
+     /**
+      * A unidirectional read connection, to be used by the read half of the
+      * canonical serializers below.
+@@ -288,6 +294,7 @@ enum struct WorkerProto::Op : uint64_t {
+     // QueryPathInfos = 50, // reserved for https://github.com/DeterminateSystems/nix-src/pull/539
+     SubmitOutput = 1000, // Only used within derivations with feature
+     AddToStoreScanning = 1001,
++    PrepareSandbox = 1002,
+ };
+ 
+ struct WorkerProto::ClientHandshakeInfo
+diff --git a/src/libstore/linux/build/chroot-linux-derivation-builder.hh b/src/libstore/linux/build/chroot-linux-derivation-builder.hh
+index 9b529fd..2dc9950 100644
+--- a/src/libstore/linux/build/chroot-linux-derivation-builder.hh
++++ b/src/libstore/linux/build/chroot-linux-derivation-builder.hh
+@@ -5,6 +5,9 @@
+ 
+ namespace nix {
+ 
++class PreparedSandboxLock;
++struct PreparedSandbox;
++
+ struct ChrootLinuxDerivationBuilder : ChrootDerivationBuilder, LinuxDerivationBuilder
+ {
+     /**
+@@ -64,6 +67,33 @@ struct ChrootLinuxDerivationBuilder : ChrootDerivationBuilder, LinuxDerivationBu
+     void killSandbox(bool getStats) override;
+ 
+     void addDependencyImpl(const StorePath & path) override;
++
++    void updateMounts(const PathsInChroot & added, const std::vector<std::filesystem::path> & removed);
++
++    /**
++     * Start the sandbox process, which waits until `tryTakeOverSandbox()`
++     * of the builder object for the real build takes it over. Return false
++     * when there aren't enough free build users.
++     */
++    bool setUpSandboxAndWait(std::shared_ptr<PreparedSandboxLock> lock);
++
++    std::optional<Descriptor> tryTakeOverSandbox() override;
++
++private:
++
++    friend struct PreparedSandbox;
++
++    std::shared_ptr<PreparedSandboxLock> preparedSandboxLock;
++
++    Strings mountInfoBeforeSandbox;
++
++    void emptyAndUnlockSandboxLock();
++
++    void swapSandbox(ChrootLinuxDerivationBuilder & other);
++
++    void checkSandboxMatchesBuild();
++
++    void renameSandboxToFinalChroot();
+ };
+ 
+ } // namespace nix
+diff --git a/src/libstore/linux/build/linux-derivation-builder.cc b/src/libstore/linux/build/linux-derivation-builder.cc
+index 3372886..256e4c1 100644
+--- a/src/libstore/linux/build/linux-derivation-builder.cc
++++ b/src/libstore/linux/build/linux-derivation-builder.cc
+@@ -484,7 +484,7 @@ void ChrootLinuxDerivationBuilder::prepareUser()
+             throw Error("expected cgroup directory %s", PathFmt(rootCgroupPath));
+ 
+         auto owner = buildUser ? std::to_string(buildUser->getUID()) : std::to_string(getpid());
+-        cgroup = rootCgroupPath / fmt("nix-build@%s-%s", drvPath.hashPart(), owner);
++        cgroup = rootCgroupPath / fmt("nix-build@%s-%s%s", drvPath.hashPart(), owner, preparedSandboxSuffix);
+ 
+         debug("using cgroup %s", PathFmt(*cgroup));
+ 
+@@ -1008,6 +1008,7 @@ void ChrootLinuxDerivationBuilder::cleanupBuild(bool force)
+     }
+ 
+     ChrootDerivationBuilder::cleanupBuild(force);
++    emptyAndUnlockSandboxLock();
+ }
+ 
+ void ChrootLinuxDerivationBuilder::killSandbox(bool getStats)
+@@ -1035,7 +1036,13 @@ void ChrootLinuxDerivationBuilder::addDependencyImpl(const StorePath & path)
+     auto [source, targetRelPath] = ChrootDerivationBuilder::addDependencyPrep(path);
+     assert(targetRelPath.is_relative()); /* The path is relative to the chroot. */
+ 
+-    /* Bind-mount the path into the sandbox. This requires
++    updateMounts({{"/" / targetRelPath, {.source = source}}}, {});
++}
++
++void ChrootLinuxDerivationBuilder::updateMounts(
++    const PathsInChroot & added, const std::vector<std::filesystem::path> & removed)
++{
++    /* Bind-mount the paths into the sandbox. This requires
+        entering its mount namespace, which is not possible
+        in multithreaded programs. So we do this in a
+        child process.*/
+@@ -1046,18 +1053,30 @@ void ChrootLinuxDerivationBuilder::addDependencyImpl(const StorePath & path)
+         if (setns(sandboxMountNamespace.get(), CLONE_NEWNS) == -1)
+             throw SysError("entering sandbox mount namespace");
+ 
++        for (auto & path : removed) {
++            auto target = chrootRootDir / path.relative_path();
++            if (!S_ISLNK(lstat(target).st_mode) && umount2(target.c_str(), MNT_DETACH | UMOUNT_NOFOLLOW) == -1)
++                throw SysError("unmounting %s", PathFmt(target));
++            if (::remove(target.c_str()) == -1)
++                throw SysError("removing %s", PathFmt(target));
++        }
++
+         /* We really do have to reopen the dirfd in the child, otherwise move_mount dies with EINVAL. */
+         auto chrootRootDirFd = valueOr(
+             openDirectory(chrootRootDir, FinalSymlink::DontFollow),
+             NIX_THROW_NATIVE_SYS_ERROR_HANDLER("opening directory %s", PathFmt(chrootRootDir)));
+-        doBind(source, chrootRootDirFd.get(), targetRelPath, chrootRootDir);
++        for (auto & [path, source] : added)
++            doBind(source.source, chrootRootDirFd.get(), path.relative_path(), chrootRootDir, source.optional);
+ 
+         _exit(0);
+     }));
+ 
+     int status = child.wait();
+     if (!statusOk(status))
+-        throw Error("could not add path '%s' to sandbox: %s", store->printStorePath(path), statusToString(status));
++        throw Error(
++            "failed to change the paths in the sandbox of '%s': %s",
++            store->printStorePath(drvPath),
++            statusToString(status));
+ }
+ 
+ } // namespace nix
+diff --git a/src/libstore/linux/build/prepared-sandbox.cc b/src/libstore/linux/build/prepared-sandbox.cc
+new file mode 100644
+index 0000000..25c3d1f
+--- /dev/null
++++ b/src/libstore/linux/build/prepared-sandbox.cc
+@@ -0,0 +1,557 @@
++#include "chroot-linux-derivation-builder.hh"
++
++#include "nix/store/derivations.hh"
++#include "nix/store/globals.hh"
++#include "nix/store/local-store.hh"
++#include "nix/store/pathlocks.hh"
++#include "nix/store/prepared-sandbox.hh"
++#include "nix/util/cgroup.hh"
++#include "nix/util/file-system.hh"
++#include "nix/util/linux-namespaces.hh"
++#include "nix/util/serialise.hh"
++#include "nix/util/signals.hh"
++#include "nix/util/users.hh"
++
++#include <chrono>
++#include <random>
++#include <thread>
++
++#include <fcntl.h>
++#include <poll.h>
++#include <sys/inotify.h>
++#include <sys/stat.h>
++
++namespace nix {
++
++static constexpr size_t maxUnbuiltInputsToFollow = 8;
++static constexpr auto maxWaitForRemoval = std::chrono::seconds(5);
++static constexpr std::string_view startedLine = "\nstarted\n";
++
++static std::filesystem::path getLockFolder()
++{
++    return std::filesystem::path{settings.nixStateDir} / "prepared-sandbox-locks";
++}
++
++static AutoCloseFD acquireFolderLock()
++{
++    auto fd = valueOr(
++        openDirectory(getLockFolder()),
++        NIX_THROW_NATIVE_SYS_ERROR_HANDLER("opening directory %s", PathFmt(getLockFolder())));
++    while (!lockFile(fd.get(), ltWrite, true))
++        ;
++    return fd;
++}
++
++static bool lockIsWaitingForBuild(Descriptor fd)
++{
++    return !lockFile(fd, ltRead, false) && readFile(fd).find(startedLine) == std::string::npos;
++}
++
++static unsigned int countPreparedSandboxesWaitingForBuild()
++{
++    unsigned int count = 0;
++    for (auto & entry : DirectoryIterator{getLockFolder()})
++        if (auto fd = openLockFile(entry.path(), false); fd && lockIsWaitingForBuild(fd.get()))
++            count++;
++    return count;
++}
++
++/* A locked file that lists the folders and the cgroup of a sandbox from its preparation to the end of its build.
++   Another daemon process can delete them if this one is killed. */
++class PreparedSandboxLock
++{
++    AutoCloseFD fd;
++
++    void append(std::string_view text)
++    {
++        writeFull(fd.get(), text);
++    }
++
++public:
++    std::string suffix = fmt("-%d-%d", getpid(), std::random_device{}());
++
++    explicit PreparedSandboxLock(AutoCloseFD fd)
++        : fd(std::move(fd))
++    {
++    }
++
++    static std::shared_ptr<PreparedSandboxLock> tryAcquire(unsigned int maxWaiting)
++    {
++        auto folderLock = acquireFolderLock();
++        if (countPreparedSandboxesWaitingForBuild() >= maxWaiting)
++            return nullptr;
++        for (unsigned int number = 0;; number++) {
++            auto fd = openLockFile(getLockFolder() / std::to_string(number), true);
++            if (lockFile(fd.get(), ltWrite, false) && getFileSize(fd.get()) == 0)
++                return std::make_shared<PreparedSandboxLock>(std::move(fd));
++        }
++    }
++
++    void recordPaths(const Strings & paths)
++    {
++        append(concatStringsSep("\n", paths) + "\n");
++    }
++
++    void recordStart(const Strings & chrootFolderAndOutputs)
++    {
++        append(std::string{startedLine} + concatStringsSep("\n", chrootFolderAndOutputs) + "\n");
++    }
++
++    void truncateLockFile()
++    {
++        if (ftruncate(fd.get(), 0) == -1)
++            throw SysError("clearing the list of sandbox paths");
++    }
++};
++
++static void deletePathsInLockFile(const std::filesystem::path & lockPath)
++{
++    auto fd = openLockFile(lockPath, false);
++    if (!fd || !lockFile(fd.get(), ltWrite, false))
++        return;
++    auto content = readFile(fd.get());
++    content.resize(content.rfind('\n') + 1);
++    auto lines = tokenizeString<std::vector<std::string>>(content, "\n");
++    auto started = std::ranges::find(lines, "started");
++    for (std::filesystem::path path : std::ranges::subrange(lines.begin(), started)) {
++        if (pathExists(path / "cgroup.procs"))
++            linux::destroyCgroup(path);
++        else
++            deletePath(path);
++    }
++    if (lines.end() - started > 2) {
++        PathLocks outputLocks;
++        if (!outputLocks.lockPaths({started + 2, lines.end()}, "", false))
++            return;
++        outputLocks.setDeletion(true);
++        deletePath(started[1]);
++    }
++    if (ftruncate(fd.get(), 0) == -1)
++        throw SysError("clearing %s", PathFmt(lockPath));
++}
++
++void deletePreparedSandboxesFromKilledDaemons(const std::filesystem::path & realStoreDir) noexcept
++{
++    try {
++        if (!pathExists(getLockFolder()))
++            return;
++        if (isRootUser())
++            remountReadOnlyWritable(realStoreDir);
++        auto folderLock = acquireFolderLock();
++        for (auto & entry : DirectoryIterator{getLockFolder()})
++            try {
++                deletePathsInLockFile(entry.path());
++            } catch (...) {
++                ignoreExceptionInDestructor(lvlWarn);
++            }
++    } catch (...) {
++        ignoreExceptionInDestructor(lvlWarn);
++    }
++}
++
++struct PreparedSandbox
++{
++    StorePath drvPath;
++    BasicDerivation drv;
++    DerivationOptions<StorePath> drvOptions;
++    StorePathSet inputPaths;
++    BuildResult buildResult;
++    BuildMode buildMode = bmNormal;
++    std::unique_ptr<ChrootLinuxDerivationBuilder> builder;
++
++    PreparedSandbox(
++        const StorePath & drvPath,
++        BasicDerivation drv,
++        DerivationOptions<StorePath> drvOptions,
++        StorePathSet inputPaths,
++        LocalStore & store)
++        : drvPath(drvPath)
++        , drv(std::move(drv))
++        , drvOptions(std::move(drvOptions))
++        , inputPaths(std::move(inputPaths))
++        , builder(
++              std::make_unique<ChrootLinuxDerivationBuilder>(
++                  makeBuildingStoreFromLocalStore(store),
++                  nullptr,
++                  DerivationBuilderParams{
++                      .drvPath = this->drvPath,
++                      .buildResult = buildResult,
++                      .drv = this->drv,
++                      .drvOptions = this->drvOptions,
++                      .inputPaths = this->inputPaths,
++                      .initialOutputs = {},
++                      .buildMode = buildMode,
++                      .defaultPathsInChroot = getDefaultPathsInChroot(store),
++                      .systemFeatures = store.config->systemFeatures.get(),
++                      .desugaredEnv = {},
++                  }))
++    {
++    }
++
++    PreparedSandbox(const PreparedSandbox &) = delete;
++    PreparedSandbox & operator=(const PreparedSandbox &) = delete;
++
++    ~PreparedSandbox()
++    {
++        unix::SuppressInterrupts suppressInterrupts;
++        try {
++            if (builder->pid) {
++                ::kill(builder->pid, SIGKILL);
++                builder->pid.wait();
++            }
++            auto lock = builder->preparedSandboxLock;
++            builder->cleanupBuild(true);
++            builder->buildUser.reset();
++        } catch (...) {
++            ignoreExceptionInDestructor();
++        }
++    }
++};
++
++static std::unique_ptr<PreparedSandbox> preparedSandbox;
++static std::thread removalThread;
++static Pipe stopRemovalThread;
++
++static std::unique_ptr<PreparedSandbox> takePreparedSandbox()
++{
++    if (removalThread.joinable()) {
++        stopRemovalThread.writeSide.close();
++        removalThread.join();
++    }
++    return std::move(preparedSandbox);
++}
++
++void removeUnusedPreparedSandbox() noexcept
++{
++    takePreparedSandbox();
++}
++
++static void waitAndRemovePreparedSandbox(AutoCloseFD removalRequests, std::chrono::seconds timeout)
++{
++    using namespace std::chrono;
++
++    auto deadline = steady_clock::now() + timeout;
++    struct pollfd fds[] = {
++        {.fd = stopRemovalThread.readSide.get(), .events = POLLIN},
++        {.fd = removalRequests.get(), .events = POLLIN},
++    };
++    while (true) {
++        auto remaining = duration_cast<milliseconds>(deadline - steady_clock::now());
++        auto ready = poll(fds, 2, std::clamp<int64_t>(remaining.count(), 0, std::numeric_limits<int>::max()));
++        if (ready > 0 && fds[0].revents)
++            return;
++        if (ready > 0 || remaining.count() <= 0)
++            break;
++    }
++    preparedSandbox.reset();
++}
++
++void removeOtherPreparedSandboxes(fun<bool()> enoughRemoved)
++{
++    using namespace std::chrono;
++
++    auto folder = getLockFolder();
++    if (!pathExists(folder))
++        return;
++
++    auto deadline = steady_clock::now() + maxWaitForRemoval;
++    bool waiting = countPreparedSandboxesWaitingForBuild();
++    while (waiting && steady_clock::now() < deadline) {
++        checkInterrupt();
++        if (utimensat(AT_FDCWD, folder.c_str(), nullptr, 0) == -1)
++            throw SysError("changing the time of %s", PathFmt(folder));
++        std::this_thread::sleep_for(milliseconds(5));
++        waiting = countPreparedSandboxesWaitingForBuild();
++        if (enoughRemoved())
++            return;
++    }
++}
++
++/* All mounts below these paths are in the sandbox. These lines need to match at build start. */
++static Strings getMountInfoLinesForPaths(const PathsInChroot & paths, const std::filesystem::path & storeDir)
++{
++    std::set<std::filesystem::path> folders{storeDir};
++    for (auto & [_, path] : paths)
++        if (!isInDir(path.source, storeDir)) {
++            auto folder = std::filesystem::weakly_canonical(path.source).string();
++            for (auto & [character, escaped] :
++                 {std::pair{"\\", "\\134"}, {" ", "\\040"}, {"\t", "\\011"}, {"\n", "\\012"}})
++                folder = replaceStrings(std::move(folder), character, escaped);
++            folders.insert(folder);
++        }
++
++    auto lines = tokenizeString<Strings>(readFile("/proc/self/mountinfo"), "\n");
++    std::erase_if(lines, [&](auto & line) {
++        std::filesystem::path mountPoint = tokenizeString<std::vector<std::string>>(line, " ").at(4);
++        return std::ranges::none_of(
++            folders, [&](auto & folder) { return isDirOrInDir(mountPoint, folder) || isInDir(folder, mountPoint); });
++    });
++    return lines;
++}
++
++static bool
++canPrepareSandbox(LocalStore & store, const BasicDerivation & drv, const DerivationOptions<StorePath> & options)
++{
++    auto & localSettings = store.config->getLocalSettings();
++    auto type = derivation::type(drv);
++    auto features = options.getRequiredSystemFeatures(drv);
++
++    return settings.getWorkerSettings().maxBuildJobs.get() != 0 && localSettings.sandboxMode != smDisabled
++           && localSettings.preBuildHook.get() == "" && store.storeDir == store.getRealStoreDir()
++           && mountAndPidNamespacesSupported() && type.isSandboxed() && !type.isFixed() && !type.isCA()
++           && !drv.isBuiltin()
++           && (drv.platform == settings.thisSystem.get() || settings.extraPlatforms.get().count(drv.platform))
++           && !settings.getLocalSettings().findExternalDerivationBuilderIfSupported(drv) && !drv.structuredAttrs
++           && !drv.env.count("exportReferencesGraph") && !options.noChroot && options.impureHostDeps.empty()
++           && !features.count("uid-range") && !features.count("recursive-nix")
++           && !features.count(drvFeatureBuilderRpcV0)
++           && std::ranges::all_of(
++               features, [&](auto & feature) { return store.config->systemFeatures.get().count(feature); })
++           && std::ranges::all_of(outputsAndOptPaths(drv, store), [&](auto & output) {
++                  return output.second.second && !store.isValidPath(*output.second.second);
++              });
++}
++
++/* An input that is not built yet can only refer to paths that it is built from, so these are mounted instead. The start
++   of the build removes those that it does not need. */
++static void collectSandboxInputPaths(
++    LocalStore & store, const Derivation & drv, StorePathSet & inputPaths, StorePathSet & unbuiltInputs)
++{
++    auto addIfValid = [&](const StorePath & path) {
++        store.addTempRoot(path);
++        if (!store.isValidPath(path))
++            return false;
++        store.computeFSClosure(path, inputPaths);
++        return true;
++    };
++
++    for (auto & input : drv.inputs) {
++        if (auto source = std::get_if<SingleDerivedPath::Opaque>(&input.raw())) {
++            addIfValid(source->path);
++            continue;
++        }
++        auto & built = std::get<SingleDerivedPath::Built>(input.raw());
++        auto inputDrvPath = std::get_if<SingleDerivedPath::Opaque>(&built.drvPath->raw());
++        if (!inputDrvPath || !store.isValidPath(inputDrvPath->path))
++            continue;
++        auto inputDrv = store.readDerivation(inputDrvPath->path);
++        auto outputs = outputsAndOptPaths(inputDrv, store);
++        auto output = outputs.find(built.output);
++        if (output == outputs.end() || !output->second.second || addIfValid(*output->second.second))
++            continue;
++        if (unbuiltInputs.size() < maxUnbuiltInputsToFollow && unbuiltInputs.insert(inputDrvPath->path).second)
++            collectSandboxInputPaths(store, inputDrv, inputPaths, unbuiltInputs);
++    }
++}
++
++bool prepareDerivationSandbox(Store & store, const std::optional<StorePath> & drvPath)
++{
++    removeUnusedPreparedSandbox();
++
++    auto localStore = dynamic_cast<LocalStore *>(&store);
++    if (!drvPath || !localStore)
++        return false;
++
++    try {
++        localStore->addTempRoot(*drvPath);
++        auto fullDrv = localStore->readDerivation(*drvPath);
++        auto drv = fullDrv.mapInputs([](const auto &) { return StorePathSet{}; });
++        auto drvOptions = derivationOptionsFromStructuredAttrs(*localStore, drv.env, get(drv.structuredAttrs));
++        if (!canPrepareSandbox(*localStore, drv, drvOptions))
++            return false;
++
++        StorePathSet inputPaths, unbuiltInputs;
++        collectSandboxInputPaths(*localStore, fullDrv, inputPaths, unbuiltInputs);
++
++        deletePreparedSandboxesFromKilledDaemons(localStore->config->realStoreDir.get());
++        auto & localSettings = localStore->config->getLocalSettings();
++        createDirs(getLockFolder());
++        auto lock = PreparedSandboxLock::tryAcquire(localSettings.maxPreparedSandboxes);
++        if (!lock)
++            return false;
++
++        AutoCloseFD removalRequests = inotify_init1(IN_CLOEXEC);
++        if (!removalRequests
++            || inotify_add_watch(removalRequests.get(), getLockFolder().c_str(), IN_ATTRIB | IN_ONLYDIR) == -1)
++            throw SysError("watching %s", PathFmt(getLockFolder()));
++
++        auto prepared = std::make_unique<PreparedSandbox>(
++            *drvPath, std::move(drv), std::move(drvOptions), std::move(inputPaths), *localStore);
++        if (!prepared->builder->setUpSandboxAndWait(std::move(lock)))
++            return false;
++
++        stopRemovalThread.create();
++        preparedSandbox = std::move(prepared);
++        removalThread = std::thread(
++            waitAndRemovePreparedSandbox,
++            std::move(removalRequests),
++            std::chrono::seconds(localSettings.preparedSandboxTimeout.get()));
++        return true;
++    } catch (Interrupted &) {
++        throw;
++    } catch (std::exception & e) {
++        warn("cannot prepare the sandbox of '%s': %s", store.printStorePath(*drvPath), e.what());
++        return false;
++    }
++}
++
++bool ChrootLinuxDerivationBuilder::setUpSandboxAndWait(std::shared_ptr<PreparedSandboxLock> lock)
++{
++    preparedSandboxLock = std::move(lock);
++
++    if (useBuildUsers(localSettings)) {
++        buildUser = getBuildUser();
++        if (!buildUser || !getBuildUser())
++            return false;
++    }
++
++    preparedSandboxSuffix = preparedSandboxLock->suffix;
++    prepareUser();
++
++    Strings paths{
++        getChrootParentDir().string(),
++        (store->getBuildDir() / ("nix" + preparedSandboxSuffix)).string(),
++    };
++    if (cgroup)
++        paths.push_front(cgroup->string());
++    preparedSandboxLock->recordPaths(paths);
++
++    createBuildTmpDir();
++    prepareSandbox();
++    openPtyMaster();
++    builderArgsPipe.create();
++    mountInfoBeforeSandbox = getMountInfoLinesForPaths(pathsInChroot, store->storeDir);
++    startChild();
++    pid.setSeparatePG(true);
++    builderArgsPipe.readSide.close();
++    return true;
++}
++
++void ChrootLinuxDerivationBuilder::swapSandbox(ChrootLinuxDerivationBuilder & other)
++{
++    using std::swap;
++    swap(preparedSandboxLock, other.preparedSandboxLock);
++    swap(pid, other.pid);
++    swap(buildUser, other.buildUser);
++    swap(topTmpDir, other.topTmpDir);
++    swap(tmpDir, other.tmpDir);
++    swap(tmpDirFd, other.tmpDirFd);
++    swap(builderOut, other.builderOut);
++    swap(builderArgsPipe, other.builderArgsPipe);
++    swap(chrootRootDir, other.chrootRootDir);
++    swap(autoDelChroot, other.autoDelChroot);
++    swap(pathsInChroot, other.pathsInChroot);
++    swap(cgroup, other.cgroup);
++    swap(createdCgroup, other.createdCgroup);
++    swap(usingUserNamespace, other.usingUserNamespace);
++    swap(sandboxMountNamespace, other.sandboxMountNamespace);
++    swap(sandboxUserNamespace, other.sandboxUserNamespace);
++}
++
++void ChrootLinuxDerivationBuilder::emptyAndUnlockSandboxLock()
++{
++    auto lock = std::exchange(preparedSandboxLock, nullptr);
++    if (lock && !(cgroup && pathExists(*cgroup)))
++        lock->truncateLockFile();
++}
++
++void ChrootLinuxDerivationBuilder::checkSandboxMatchesBuild()
++{
++    std::filesystem::path sandboxRoot = fmt("/proc/%d/root", (pid_t) pid);
++
++    for (auto & [path, wanted] : pathsInChroot) {
++        if (wanted.source == "/proc" || wanted.source == "__embedded_sandbox_shell__")
++            continue;
++        auto pathInSandbox = sandboxRoot / path.relative_path();
++        auto source = maybeLstat(wanted.source);
++        auto mounted = maybeLstat(pathInSandbox);
++        if (!source && !mounted && wanted.optional)
++            continue;
++        if (!source || !mounted || (source->st_mode & S_IFMT) != (mounted->st_mode & S_IFMT)
++            || (S_ISLNK(source->st_mode) ? readLink(wanted.source) != readLink(pathInSandbox)
++                                         : source->st_dev != mounted->st_dev || source->st_ino != mounted->st_ino))
++            throw Error("path %s in the sandbox does not match %s", PathFmt(path), PathFmt(wanted.source));
++    }
++
++    std::filesystem::path storeDir = store->storeDir;
++    for (auto & entry : DirectoryIterator{sandboxRoot / storeDir.relative_path()})
++        if (!pathsInChroot.count(storeDir / entry.path().filename()))
++            throw Error("path %s in the sandbox is not an input", PathFmt(entry.path().filename()));
++}
++
++void ChrootLinuxDerivationBuilder::renameSandboxToFinalChroot()
++{
++    auto folder = getChrootParentDir();
++    deletePath(folder);
++
++    Strings folderAndOutputs{folder.string()};
++    for (auto & [_, output] : outputsAndOptPaths(drv, *store))
++        folderAndOutputs.push_back(store->toRealPath(*output.second));
++    preparedSandboxLock->recordStart(folderAndOutputs);
++
++    std::filesystem::rename(chrootRootDir.parent_path(), folder);
++    autoDelChroot->cancel();
++    autoDelChroot.emplace(folder);
++    chrootRootDir = folder / "root";
++}
++
++std::optional<Descriptor> ChrootLinuxDerivationBuilder::tryTakeOverSandbox()
++{
++    auto prepared = takePreparedSandbox();
++    if (!prepared || prepared->drvPath != drvPath || buildMode != bmNormal || prepared->drvOptions != drvOptions
++        || prepared->drv != drv.mapInputs([](const auto &) { return StorePathSet{}; }))
++        return std::nullopt;
++
++    swapSandbox(*prepared->builder);
++    try {
++        processSandboxSetupMessages();
++
++        auto mountedPaths = std::exchange(pathsInChroot, getPathsToMount());
++        if (getMountInfoLinesForPaths(mountedPaths, store->storeDir) != prepared->builder->mountInfoBeforeSandbox)
++            throw Error("the mounts of the sandbox paths have changed");
++        PathsInChroot added;
++        std::vector<std::filesystem::path> removed;
++        auto checkInStoreDir = [&](const std::filesystem::path & path) {
++            if (path.parent_path() != store->storeDir)
++                throw Error("sandbox path %s was added or removed", PathFmt(path));
++        };
++        for (auto & [path, source] : pathsInChroot)
++            if (!mountedPaths.count(path)) {
++                checkInStoreDir(path);
++                added.insert_or_assign(path, source);
++            }
++        for (auto & [path, source] : mountedPaths)
++            if (!pathsInChroot.count(path)) {
++                checkInStoreDir(path);
++                removed.push_back(path);
++            }
++        if (!added.empty() || !removed.empty())
++            updateMounts(added, removed);
++        checkSandboxMatchesBuild();
++        renameSandboxToFinalChroot();
++
++        setScratchOutputs();
++        initEnv();
++        buildResult.startTime = time(nullptr);
++
++        auto invocation = computeBuilderCommand();
++        FdSink sink(builderArgsPipe.writeSide.get());
++        sink << invocation.args << invocation.envStrs;
++        sink.flush();
++        builderArgsPipe.writeSide.close();
++        processSandboxSetupMessages();
++    } catch (Interrupted &) {
++        swapSandbox(*prepared->builder);
++        throw;
++    } catch (std::exception & e) {
++        warn("not using the prepared sandbox of '%s': %s", store->printStorePath(drvPath), e.what());
++        swapSandbox(*prepared->builder);
++        return std::nullopt;
++    }
++
++    usingSubmitted = false;
++    miscMethods->openLogFile();
++    return builderOut.get();
++}
++
++} // namespace nix
+diff --git a/src/libstore/linux/include/nix/store/meson.build b/src/libstore/linux/include/nix/store/meson.build
+index a664aef..da76e62 100644
+--- a/src/libstore/linux/include/nix/store/meson.build
++++ b/src/libstore/linux/include/nix/store/meson.build
+@@ -2,4 +2,5 @@ include_dirs += include_directories('../..')
+ 
+ headers += files(
+   'personality.hh',
++  'prepared-sandbox.hh',
+ )
+diff --git a/src/libstore/linux/include/nix/store/prepared-sandbox.hh b/src/libstore/linux/include/nix/store/prepared-sandbox.hh
+new file mode 100644
+index 0000000..17c97a1
+--- /dev/null
++++ b/src/libstore/linux/include/nix/store/prepared-sandbox.hh
+@@ -0,0 +1,30 @@
++#pragma once
++///@file
++
++#include "nix/store/path.hh"
++#include "nix/util/fun.hh"
++
++#include <filesystem>
++#include <optional>
++
++namespace nix {
++
++struct Store;
++
++/**
++ * Set up the sandbox for the next build of this process, replacing the sandbox from a previous call. An empty `drvPath`
++ * only removes the previous sandbox. Return whether a sandbox is waiting. The build can also run without one.
++ */
++bool prepareDerivationSandbox(Store & store, const std::optional<StorePath> & drvPath);
++
++void removeUnusedPreparedSandbox() noexcept;
++
++/**
++ * Ask all daemon processes to remove their waiting sandboxes, until `enoughRemoved` returns true or a few seconds have
++ * passed.
++ */
++void removeOtherPreparedSandboxes(fun<bool()> enoughRemoved);
++
++void deletePreparedSandboxesFromKilledDaemons(const std::filesystem::path & realStoreDir) noexcept;
++
++} // namespace nix
+diff --git a/src/libstore/linux/meson.build b/src/libstore/linux/meson.build
+index 69885a9..6d5b564 100644
+--- a/src/libstore/linux/meson.build
++++ b/src/libstore/linux/meson.build
+@@ -2,6 +2,7 @@ include_dirs += [ include_directories('build') ]
+ 
+ sources += files(
+   'build/linux-derivation-builder.cc',
++  'build/prepared-sandbox.cc',
+   'personality.cc',
+ )
+ 
+diff --git a/src/libstore/remote-store.cc b/src/libstore/remote-store.cc
+index fb108fa..5a167ea 100644
+--- a/src/libstore/remote-store.cc
++++ b/src/libstore/remote-store.cc
+@@ -562,6 +562,20 @@ ref<const ValidPathInfo> RemoteStore::addToStoreScanning(
+     return make_ref<ValidPathInfo>(WorkerProto::Serialise<ValidPathInfo>::read(*this, *conn));
+ }
+ 
++bool RemoteStore::prepareDerivationSandbox(const std::optional<StorePath> & drvPath)
++{
++    auto conn(getConnection());
++    if (!conn->protoVersion.features.contains(WorkerProto::featurePrepareSandbox))
++        throw Error(
++            "the daemon doesn't have the '%s' protocol feature needed to prepare build sandboxes",
++            WorkerProto::featurePrepareSandbox);
++
++    conn->to << WorkerProto::Op::PrepareSandbox;
++    WorkerProto::write(*this, *conn, drvPath);
++    conn.processStderr();
++    return readInt(conn->from);
++}
++
+ void RemoteStore::queryRealisationUncached(
+     const DrvOutput & id, Callback<std::shared_ptr<const UnkeyedRealisation>> callback) noexcept
+ {
+diff --git a/src/libstore/unix/build/chroot-derivation-builder.cc b/src/libstore/unix/build/chroot-derivation-builder.cc
+index 22419de..95b0cd0 100644
+--- a/src/libstore/unix/build/chroot-derivation-builder.cc
++++ b/src/libstore/unix/build/chroot-derivation-builder.cc
+@@ -29,11 +29,18 @@ gid_t ChrootDerivationBuilder::sandboxGid()
+     return buildUser->getGID();
+ }
+ 
++std::filesystem::path ChrootDerivationBuilder::getChrootParentDir()
++{
++    if (preparedSandboxSuffix.empty())
++        return store->toRealPath(drvPath) + ".chroot";
++    return store->toRealPath(StorePath{fmt("%s-prepared%s.chroot", drvPath.hashPart(), preparedSandboxSuffix)});
++}
++
+ void ChrootDerivationBuilder::prepareSandbox()
+ {
+     // Set up chroot parameters
+     BuildChrootParams params{
+-        .chrootParentDir = store->toRealPath(drvPath) + ".chroot",
++        .chrootParentDir = getChrootParentDir(),
+         .useUidRange = drvOptions.useUidRange(drv),
+         .isSandboxed = derivationType.isSandboxed(),
+         .buildUser = buildUser.get(),
+@@ -46,8 +53,13 @@ void ChrootDerivationBuilder::prepareSandbox()
+     chrootRootDir = std::move(rootDir);
+     autoDelChroot.emplace(std::move(cleanup));
+ 
++    pathsInChroot = getPathsToMount();
++}
++
++PathsInChroot ChrootDerivationBuilder::getPathsToMount()
++{
+     // Start with the default sandbox paths
+-    pathsInChroot = getPathsInSandbox();
++    auto pathsInChroot = getPathsInSandbox();
+ 
+     for (auto & i : inputPaths) {
+         auto p = store->printStorePath(i);
+@@ -68,6 +80,8 @@ void ChrootDerivationBuilder::prepareSandbox()
+         if (i.second.second)
+             pathsInChroot.erase(store->printStorePath(*i.second.second));
+     }
++
++    return pathsInChroot;
+ }
+ 
+ Strings ChrootDerivationBuilder::getPreBuildHookArgs()
+diff --git a/src/libstore/unix/build/chroot-derivation-builder.hh b/src/libstore/unix/build/chroot-derivation-builder.hh
+index 54051e1..e6adee0 100644
+--- a/src/libstore/unix/build/chroot-derivation-builder.hh
++++ b/src/libstore/unix/build/chroot-derivation-builder.hh
+@@ -41,8 +41,12 @@ public:
+ 
+     virtual gid_t sandboxGid();
+ 
++    std::filesystem::path getChrootParentDir();
++
+     void prepareSandbox() override;
+ 
++    PathsInChroot getPathsToMount();
++
+     Strings getPreBuildHookArgs() override;
+ 
+     std::filesystem::path realPathInHost(const StorePath & p) override;
+diff --git a/src/libstore/unix/build/unix-derivation-builder-impl.hh b/src/libstore/unix/build/unix-derivation-builder-impl.hh
+index 8d291fc..dff4897 100644
+--- a/src/libstore/unix/build/unix-derivation-builder-impl.hh
++++ b/src/libstore/unix/build/unix-derivation-builder-impl.hh
+@@ -214,6 +214,38 @@ protected:
+      */
+     virtual void startChild();
+ 
++    /**
++     * Part of the names of the folders and the cgroup of a sandbox that was
++     * set up before the build request. Empty for all other builds.
++     */
++    std::string preparedSandboxSuffix;
++
++    /**
++     * Delivers the builder command to the process in a sandbox that was set
++     * up before the build request. Closed for all other builds.
++     */
++    Pipe builderArgsPipe;
++
++    struct BuilderInvocation
++    {
++        Strings args, envStrs;
++    };
++
++    BuilderInvocation computeBuilderCommand();
++
++    BuilderInvocation waitForBuildAndReadCommand();
++
++    virtual std::optional<Descriptor> tryTakeOverSandbox()
++    {
++        return std::nullopt;
++    }
++
++    void createBuildTmpDir();
++
++    void setScratchOutputs();
++
++    void openPtyMaster();
++
+ #if NIX_WITH_AWS_AUTH
+     /**
+      * Pre-resolve AWS credentials for S3 URLs in builtin:fetchurl.
+@@ -223,8 +255,6 @@ protected:
+     std::optional<AwsCredentials> preResolveAwsCredentials();
+ #endif
+ 
+-private:
+-
+     /**
+      * Fill in the environment for the builder.
+      */
+diff --git a/src/libstore/unix/build/unix-derivation-builder.cc b/src/libstore/unix/build/unix-derivation-builder.cc
+index d6e03d8..541aa13 100644
+--- a/src/libstore/unix/build/unix-derivation-builder.cc
++++ b/src/libstore/unix/build/unix-derivation-builder.cc
+@@ -50,6 +50,7 @@
+ 
+ #ifdef __linux__
+ #  include "chroot-linux-derivation-builder.hh"
++#  include "nix/store/prepared-sandbox.hh"
+ #endif
+ 
+ #ifdef __FreeBSD__
+@@ -248,10 +249,18 @@ static void checkNotWorldWritable(std::filesystem::path path)
+ 
+ std::optional<Descriptor> UnixDerivationBuilderImpl::startBuild()
+ {
++    if (auto fd = tryTakeOverSandbox())
++        return fd;
++
+     if (useBuildUsers(localSettings)) {
+         if (!buildUser)
+             buildUser = getBuildUser();
+ 
++#ifdef __linux__
++        if (!buildUser)
++            removeOtherPreparedSandboxes([&] { return bool(buildUser = getBuildUser()); });
++#endif
++
+         if (!buildUser)
+             return std::nullopt;
+     }
+@@ -261,6 +270,58 @@ std::optional<Descriptor> UnixDerivationBuilderImpl::startBuild()
+        calls. */
+     prepareUser();
+ 
++    createBuildTmpDir();
++
++    setScratchOutputs();
++
++    /* Construct the environment passed to the builder. */
++    initEnv();
++
++    prepareSandbox();
++
++    if (needsHashRewrite() && pathExists(homeDir))
++        throw Error(
++            "home directory %1% exists; please remove it to assure purity of builds without sandboxing",
++            PathFmt(homeDir));
++
++    /* Fire up a Nix daemon to process recursive Nix calls from the
++       builder. */
++    auto requiredFeatures = drvOptions.getRequiredSystemFeatures(drv);
++
++    usingSubmitted = requiredFeatures.count(drvFeatureBuilderRpcV0);
++
++    if (usingSubmitted && !type(drv).isCA()) {
++        throw Error("The builder-rpc-v0 feature may only be used with content-addressing derivations");
++    }
++
++    if (usingSubmitted || requiredFeatures.count("recursive-nix"))
++        startDaemon();
++
++    /* Run the builder. */
++    printMsg(lvlChatty, "executing builder '%1%'", drv.builder);
++    printMsg(lvlChatty, "using builder args '%1%'", concatStringsSep(" ", drv.args));
++    for (auto & i : drv.env)
++        printMsg(lvlVomit, "setting builder env variable '%1%'='%2%'", i.first, i.second);
++
++    /* Create the log file. */
++    miscMethods->openLogFile();
++
++    openPtyMaster();
++
++    buildResult.startTime = time(nullptr);
++
++    /* Start a child process to build the derivation. */
++    startChild();
++
++    pid.setSeparatePG(true);
++
++    processSandboxSetupMessages();
++
++    return builderOut.get();
++}
++
++void UnixDerivationBuilderImpl::createBuildTmpDir()
++{
+     auto buildDir = store->getBuildDir();
+ 
+     createDirs(buildDir);
+@@ -270,7 +331,12 @@ std::optional<Descriptor> UnixDerivationBuilderImpl::startBuild()
+ 
+     /* Create a temporary directory where the build will take
+        place. */
+-    topTmpDir = createTempDir(buildDir, "nix", 0700);
++    if (preparedSandboxSuffix.empty())
++        topTmpDir = createTempDir(buildDir, "nix", 0700);
++    else {
++        topTmpDir = buildDir / ("nix" + preparedSandboxSuffix);
++        createDir(topTmpDir, 0700);
++    }
+     setBuildTmpDir();
+     assert(!tmpDir.empty());
+ 
+@@ -281,7 +347,10 @@ std::optional<Descriptor> UnixDerivationBuilderImpl::startBuild()
+     });
+ 
+     chownToBuilder(tmpDirFd.get(), tmpDir);
++}
+ 
++void UnixDerivationBuilderImpl::setScratchOutputs()
++{
+     for (auto & [outputName, status] : initialOutputs) {
+         /* Set scratch path we'll actually use during the build.
+ 
+@@ -336,39 +405,10 @@ std::optional<Descriptor> UnixDerivationBuilderImpl::startBuild()
+ 
+         redirectedOutputs.insert_or_assign(std::move(fixedFinalPath), std::move(scratchPath));
+     }
++}
+ 
+-    /* Construct the environment passed to the builder. */
+-    initEnv();
+-
+-    prepareSandbox();
+-
+-    if (needsHashRewrite() && pathExists(homeDir))
+-        throw Error(
+-            "home directory %1% exists; please remove it to assure purity of builds without sandboxing",
+-            PathFmt(homeDir));
+-
+-    /* Fire up a Nix daemon to process recursive Nix calls from the
+-       builder. */
+-    auto requiredFeatures = drvOptions.getRequiredSystemFeatures(drv);
+-
+-    usingSubmitted = requiredFeatures.count(drvFeatureBuilderRpcV0);
+-
+-    if (usingSubmitted && !type(drv).isCA()) {
+-        throw Error("The builder-rpc-v0 feature may only be used with content-addressing derivations");
+-    }
+-
+-    if (usingSubmitted || requiredFeatures.count("recursive-nix"))
+-        startDaemon();
+-
+-    /* Run the builder. */
+-    printMsg(lvlChatty, "executing builder '%1%'", drv.builder);
+-    printMsg(lvlChatty, "using builder args '%1%'", concatStringsSep(" ", drv.args));
+-    for (auto & i : drv.env)
+-        printMsg(lvlVomit, "setting builder env variable '%1%'='%2%'", i.first, i.second);
+-
+-    /* Create the log file. */
+-    miscMethods->openLogFile();
+-
++void UnixDerivationBuilderImpl::openPtyMaster()
++{
+     /* Create a pseudoterminal to get the output of the builder. */
+     builderOut = posix_openpt(O_RDWR | O_NOCTTY);
+     if (!builderOut)
+@@ -390,17 +430,6 @@ std::optional<Descriptor> UnixDerivationBuilderImpl::startBuild()
+ 
+     if (unlockpt(builderOut.get()))
+         throw SysError("unlocking pseudoterminal");
+-
+-    buildResult.startTime = time(nullptr);
+-
+-    /* Start a child process to build the derivation. */
+-    startChild();
+-
+-    pid.setSeparatePG(true);
+-
+-    processSandboxSetupMessages();
+-
+-    return builderOut.get();
+ }
+ 
+ PathsInChroot UnixDerivationBuilderImpl::getPathsInSandbox()
+@@ -882,7 +911,11 @@ void UnixDerivationBuilderImpl::runChild(RunChildArgs args)
+             throw SysError("changing into %1%", PathFmt(tmpDir));
+ 
+         /* Close all other file descriptors. */
+-        unix::closeExtraFDs();
++        if (builderArgsPipe.readSide) {
++            Descriptor keep[] = {builderArgsPipe.readSide.get()};
++            unix::closeExtraFDs(keep);
++        } else
++            unix::closeExtraFDs();
+ 
+         /* Disable core dumps by default. */
+         struct rlimit limit = {0, RLIM_INFINITY};
+@@ -892,6 +925,10 @@ void UnixDerivationBuilderImpl::runChild(RunChildArgs args)
+          * rejects those as defense-in-depth. */
+         umask(0022);
+ 
++        std::optional<BuilderInvocation> invocation;
++        if (builderArgsPipe.readSide)
++            invocation = waitForBuildAndReadCommand();
++
+         // FIXME: set other limits to deterministic values?
+ 
+         setUser();
+@@ -924,17 +961,10 @@ void UnixDerivationBuilderImpl::runChild(RunChildArgs args)
+ 
+         /* It's not a builtin builder, so execute the program. */
+ 
+-        Strings args;
+-        args.push_back(std::string(baseNameOf(drv.builder)));
+-
+-        for (auto & i : drv.args)
+-            args.push_back(rewriteStrings(i, inputRewrites));
++        if (!invocation)
++            invocation = computeBuilderCommand();
+ 
+-        Strings envStrs;
+-        for (auto & i : env)
+-            envStrs.push_back(rewriteStrings(i.first + "=" + i.second, inputRewrites));
+-
+-        execBuilder(args, envStrs);
++        execBuilder(invocation->args, invocation->envStrs);
+ 
+         throw SysError("executing '%1%'", drv.builder);
+ 
+@@ -944,6 +974,36 @@ void UnixDerivationBuilderImpl::runChild(RunChildArgs args)
+     }
+ }
+ 
++UnixDerivationBuilderImpl::BuilderInvocation UnixDerivationBuilderImpl::computeBuilderCommand()
++{
++    BuilderInvocation invocation;
++    invocation.args.push_back(std::string(baseNameOf(drv.builder)));
++
++    for (auto & i : drv.args)
++        invocation.args.push_back(rewriteStrings(i, inputRewrites));
++
++    for (auto & i : env)
++        invocation.envStrs.push_back(rewriteStrings(i.first + "=" + i.second, inputRewrites));
++
++    return invocation;
++}
++
++UnixDerivationBuilderImpl::BuilderInvocation UnixDerivationBuilderImpl::waitForBuildAndReadCommand()
++{
++    writeFull(STDERR_FILENO, std::string("\2\n"));
++
++    BuilderInvocation invocation;
++    try {
++        FdSource source(builderArgsPipe.readSide.get());
++        invocation.args = readStrings<Strings>(source);
++        invocation.envStrs = readStrings<Strings>(source);
++    } catch (EndOfFile &) {
++        _exit(1);
++    }
++    builderArgsPipe.readSide.close();
++    return invocation;
++}
++
+ void UnixDerivationBuilderImpl::setUser()
+ {
+     /* If we are running in `build-users' mode, then switch to the
+diff --git a/src/libstore/worker-protocol.cc b/src/libstore/worker-protocol.cc
+index 256e4ce..6f2e18d 100644
+--- a/src/libstore/worker-protocol.cc
++++ b/src/libstore/worker-protocol.cc
+@@ -29,6 +29,7 @@ const WorkerProto::Version WorkerProto::latest = {
+             std::string{WorkerProto::featureDeleteDeadSpecificReferrers},
+             std::string{WorkerProto::featureAddTempRoots},
+             std::string{WorkerProto::featureBuildResourceUsage},
++            std::string{WorkerProto::featurePrepareSandbox},
+         },
+ };
+ 
+diff --git a/src/libutil/unix/include/nix/util/signals-impl.hh b/src/libutil/unix/include/nix/util/signals-impl.hh
+index e222682..f0b1d40 100644
+--- a/src/libutil/unix/include/nix/util/signals-impl.hh
++++ b/src/libutil/unix/include/nix/util/signals-impl.hh
+@@ -28,6 +28,7 @@
+ #include <map>
+ #include <sstream>
+ #include <optional>
++#include <utility>
+ 
+ namespace nix {
+ 
+@@ -41,6 +42,26 @@ extern thread_local std::function<bool()> interruptCheck;
+ 
+ void _interrupted();
+ 
++extern thread_local bool interruptsSuppressed;
++
++/**
++ * Suppress exceptions from `checkInterrupt()` on the current thread. Needed for cleanup that has to finish even after
++ * an interrupt.
++ */
++struct SuppressInterrupts
++{
++    bool previous = std::exchange(interruptsSuppressed, true);
++
++    SuppressInterrupts() = default;
++    SuppressInterrupts(const SuppressInterrupts &) = delete;
++    SuppressInterrupts & operator=(const SuppressInterrupts &) = delete;
++
++    ~SuppressInterrupts()
++    {
++        interruptsSuppressed = previous;
++    }
++};
++
+ /**
+  * Start a thread that handles various signals. Also block those signals
+  * on the current thread (and thus any threads created by it).
+diff --git a/src/libutil/unix/signals.cc b/src/libutil/unix/signals.cc
+index 64b4161..94cd05b 100644
+--- a/src/libutil/unix/signals.cc
++++ b/src/libutil/unix/signals.cc
+@@ -20,12 +20,14 @@ std::atomic<bool> unix::_isInterrupted = false;
+ 
+ thread_local std::function<bool()> unix::interruptCheck;
+ 
++thread_local bool unix::interruptsSuppressed = false;
++
+ void unix::_interrupted()
+ {
+     /* Block user interrupts while an exception is being handled.
+        Throwing an exception while another exception is being handled
+        kills the program! */
+-    if (!std::uncaught_exceptions()) {
++    if (!std::uncaught_exceptions() && !interruptsSuppressed) {
+         throw Interrupted("interrupted by the user");
+     }
+ }
+diff --git a/src/nix/unix/daemon.cc b/src/nix/unix/daemon.cc
+index c0494d4..dc5f14e 100644
+--- a/src/nix/unix/daemon.cc
++++ b/src/nix/unix/daemon.cc
+@@ -42,6 +42,7 @@
+ #endif
+ #ifdef __linux__
+ #  include "nix/util/cgroup.hh"
++#  include "nix/store/prepared-sandbox.hh"
+ #endif
+ 
+ namespace nix {
+@@ -352,6 +353,11 @@ static void daemonLoop(
+         throw Error("path to the current executable %1% is unexpectedly not absolute", PathFmt(*selfProgramPath));
+ #endif
+ 
++#ifdef __linux__
++    if (auto localStoreConfig = dynamic_cast<const LocalStoreConfig *>(&*storeConfig))
++        deletePreparedSandboxesFromKilledDaemons(localStoreConfig->realStoreDir.get());
++#endif
++
+     OsStringMap workerEnv = getEnvOs();
+     /* This will include the store reference for the worker to use. Don't use storeConfig.getReference()!
+        It doesn't actually roundtrip. Note that a relative path shorthand will be resolved by StoreReference::parse
+diff --git a/tests/functional/announce-build.nix b/tests/functional/announce-build.nix
+new file mode 100644
+index 0000000..fec7cc7
+--- /dev/null
++++ b/tests/functional/announce-build.nix
+@@ -0,0 +1,55 @@
++{
++  salt ? "",
++}:
++
++with import ./config.nix;
++
++let
++  recordSandbox = ''
++    used=new
++    for lock in /locks/*; do
++      while read -r line; do
++        if [ "$line" = started ]; then used=prepared; fi
++      done < "$lock"
++    done
++    while read -r line; do
++      case "$line" in *-prepared-*) exit 1 ;; esac
++    done < /proc/self/mountinfo
++    echo "$used" > $out
++  '';
++in
++rec {
++  input = mkDerivation {
++    name = "input";
++    inherit salt;
++    buildCommand = recordSandbox;
++  };
++
++  longName = mkDerivation {
++    name = builtins.concatStringsSep "" (builtins.genList (_: "long-name-") 20);
++    inherit salt;
++    buildCommand = recordSandbox;
++  };
++
++  dependent = mkDerivation {
++    name = "dependent";
++    inherit salt;
++    buildCommand = ''
++      read -r line < ${input}
++      ${recordSandbox}
++    '';
++  };
++
++  failing = mkDerivation {
++    name = "failing";
++    inherit salt;
++    buildCommand = "exit 1";
++  };
++
++  fixedOutput = mkDerivation {
++    name = "fixed-output";
++    inherit salt;
++    outputHash = "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=";
++    buildCommand = ": > $out";
++  };
++}
+diff --git a/tests/functional/meson.build b/tests/functional/meson.build
+index 1839549..4a2e3a8 100644
+--- a/tests/functional/meson.build
++++ b/tests/functional/meson.build
+@@ -210,6 +210,18 @@ if nix_store.found()
+     'workdir' : meson.current_source_dir(),
+   }
+ 
++  subdir('test-announce-build')
++  suites += {
++    'name' : 'announce-build',
++    'deps' : [
++      announce_build_tester,
++    ],
++    'tests' : [
++      'test-announce-build.sh',
++    ],
++    'workdir' : meson.current_source_dir(),
++  }
++
+ endif
+ 
+ subdir('suites')
+diff --git a/tests/functional/test-announce-build.sh b/tests/functional/test-announce-build.sh
+new file mode 100755
+index 0000000..316e17b
+--- /dev/null
++++ b/tests/functional/test-announce-build.sh
+@@ -0,0 +1,184 @@
++#!/usr/bin/env bash
++
++source common.sh
++
++TODO_NixOS
++
++requireSandboxSupport
++requiresUnprivilegedUserNamespaces
++
++if [[ ! $SHELL =~ /nix/store ]]; then skipTest "Shell is not from Nix store"; fi
++
++cat >> "$test_nix_conf" <<EOF
++sandbox = true
++sandbox-paths = /nix/store /locks=$NIX_STATE_DIR/prepared-sandbox-locks
++sandbox-build-dir = /build-in-sandbox
++max-prepared-sandboxes = 2
++EOF
++
++announceBuild() {
++    "${_NIX_TEST_BUILD_DIR}/test-announce-build/test-announce-build" "$@"
++}
++
++instantiate() {
++    nix-instantiate announce-build.nix --argstr salt "$2" -A "$1" 2> /dev/null
++}
++
++checkUsedSandbox() {
++    [[ "$(cat "$(nix-store --query --outputs "$1")")" == "$2" ]] || fail "$1 did not use a $2 sandbox"
++}
++
++listRemains() {
++    find "$NIX_STORE_DIR" "$NIX_STATE_DIR/builds" -maxdepth 1 -name '*-prepared-*'
++    find "$NIX_STATE_DIR/prepared-sandbox-locks" -type f -size +0
++}
++
++checkNothingRemains() {
++    for ((i = 0; i < 100; i++)); do
++        [[ -z "$(listRemains)" ]] && return
++        sleep 0.1
++    done
++    listRemains
++    fail "a prepared sandbox was not removed"
++}
++
++testAnnouncedBuild() {
++    local input
++    input=$(instantiate input used)
++    [[ "$(announceBuild announce="$input" build="$input")" == prepared ]]
++    checkUsedSandbox "$input" prepared
++    checkNothingRemains
++}
++
++testLongName() {
++    local longName
++    longName=$(instantiate longName long)
++    [[ "$(announceBuild announce="$longName" build="$longName")" == prepared ]]
++    checkUsedSandbox "$longName" prepared
++    checkNothingRemains
++}
++
++testOtherBuildFirst() {
++    local announced other
++    announced=$(instantiate input announced)
++    other=$(instantiate input other)
++    [[ "$(announceBuild announce="$announced" build="$other" build="$announced")" == prepared ]]
++    checkUsedSandbox "$other" new
++    checkUsedSandbox "$announced" new
++    checkNothingRemains
++}
++
++testInputBuiltAfterAnnouncement() {
++    local input dependent
++    input=$(instantiate input chain)
++    dependent=$(instantiate dependent chain)
++    [[ "$(announceBuild announce="$dependent" build-on-other-connection="$input" build="$dependent")" == prepared ]]
++    checkUsedSandbox "$input" new
++    checkUsedSandbox "$dependent" prepared
++    checkNothingRemains
++}
++
++testFailingBuild() {
++    local failing
++    failing=$(instantiate failing failing)
++    expectStderr 1 announceBuild announce="$failing" build="$failing" | grepQuiet "builder failed with exit code 1"
++    checkNothingRemains
++}
++
++testAnnouncementTakenBack() {
++    local input
++    input=$(instantiate input taken-back)
++    [[ "$(announceBuild announce="$input" take-back build="$input")" == $'prepared\nnot prepared' ]]
++    checkUsedSandbox "$input" new
++    checkNothingRemains
++}
++
++testClosedConnection() {
++    [[ "$(announceBuild announce="$(instantiate input closed)")" == prepared ]]
++    checkNothingRemains
++}
++
++testLimitAndKilledDaemon() {
++    local number daemonProcesses
++    for number in 1 2; do
++        announceBuild announce="$(instantiate input "waiting-$number")" wait-for-input \
++            <&5 > "$TEST_ROOT/waiting-$number" &
++    done
++    for number in 1 2; do
++        until [[ "$(cat "$TEST_ROOT/waiting-$number")" == prepared ]]; do sleep 0.1; done
++    done
++    [[ "$(announceBuild announce="$(instantiate input limited)")" == "not prepared" ]]
++
++    read -r -a daemonProcesses < "/proc/$_NIX_TEST_DAEMON_PID/task/$_NIX_TEST_DAEMON_PID/children" || true
++    kill -KILL "${daemonProcesses[@]}"
++    [[ -n "$(listRemains)" ]]
++    printf '\n\n' >&5
++    restartDaemon
++    checkNothingRemains
++}
++
++testLimitWithFreeLock() {
++    local number clients=()
++    for number in 1 2; do
++        mkfifo "$TEST_ROOT/finish-$number"
++        announceBuild announce="$(instantiate input "counted-$number")" wait-for-input \
++            < "$TEST_ROOT/finish-$number" > "$TEST_ROOT/counted-$number" &
++        clients+=($!)
++        eval "exec $((number + 5))> \"$TEST_ROOT/finish-$number\""
++        until [[ "$(cat "$TEST_ROOT/counted-$number")" == prepared ]]; do sleep 0.1; done
++    done
++    echo >&6
++    wait "${clients[0]}"
++    until [[ ! -s "$NIX_STATE_DIR/prepared-sandbox-locks/0" ]]; do sleep 0.1; done
++    [[ "$(NIX_CONFIG="max-prepared-sandboxes = 1" announceBuild announce="$(instantiate input counted)")" == "not prepared" ]]
++    [[ "$(announceBuild announce="$(instantiate input counted)")" == prepared ]]
++    echo >&7
++    wait "${clients[1]}"
++    checkNothingRemains
++}
++
++testFixedOutput() {
++    local fixedOutput
++    fixedOutput=$(instantiate fixedOutput fixed)
++    [[ "$(announceBuild announce="$fixedOutput" build="$fixedOutput")" == "not prepared" ]]
++}
++
++testTimeout() {
++    local input client
++    echo "prepared-sandbox-timeout = 1" >> "$test_nix_conf"
++    input=$(instantiate input timeout)
++    announceBuild announce="$input" wait-for-input build="$input" <&5 > "$TEST_ROOT/timeout" &
++    client=$!
++    until [[ "$(cat "$TEST_ROOT/timeout")" == prepared ]]; do sleep 0.1; done
++    checkNothingRemains
++    printf '\n' >&5
++    wait "$client"
++    checkUsedSandbox "$input" new
++}
++
++testUntrustedClient() {
++    killDaemon
++    sed -i -e '/^trusted-users =/d' "$test_nix_conf"
++    echo "trusted-users =" >> "$test_nix_conf"
++    startDaemon
++    expectStderr 1 announceBuild announce="$(instantiate input untrusted)" |
++        grepQuiet "you are not privileged to prepare build sandboxes"
++}
++
++mkdir -p "$NIX_STATE_DIR/prepared-sandbox-locks"
++mkfifo "$TEST_ROOT/continue"
++exec 5<> "$TEST_ROOT/continue"
++startDaemon
++
++testAnnouncedBuild
++testLongName
++testOtherBuildFirst
++testInputBuiltAfterAnnouncement
++testFailingBuild
++testAnnouncementTakenBack
++testClosedConnection
++testLimitWithFreeLock
++testLimitAndKilledDaemon
++testFixedOutput
++testTimeout
++testUntrustedClient
+diff --git a/tests/functional/test-announce-build/main.cc b/tests/functional/test-announce-build/main.cc
+new file mode 100644
+index 0000000..b894b9f
+--- /dev/null
++++ b/tests/functional/test-announce-build/main.cc
+@@ -0,0 +1,54 @@
++#include "nix/store/build.hh"
++#include "nix/store/globals.hh"
++#include "nix/store/remote-store.hh"
++#include "nix/store/store-open.hh"
++#include "nix/util/file-descriptor.hh"
++
++#include <iostream>
++
++using namespace nix;
++
++static void build(Store & store, const std::string & drvPath)
++{
++    store.getBuilder()->buildPaths({DerivedPath::Built{
++        .drvPath = makeConstantStorePathRef(store.parseStorePath(drvPath)), .outputs = OutputsSpec::All{}}});
++}
++
++static void announce(RemoteStore & store, const std::optional<StorePath> & drvPath)
++{
++    std::cout << (store.prepareDerivationSandbox(drvPath) ? "prepared" : "not prepared") << std::endl;
++}
++
++int main(int argc, char ** argv)
++{
++    try {
++        initLibStore();
++
++        auto store = openStore();
++        auto otherStore = openStore();
++        auto & remoteStore = dynamic_cast<RemoteStore &>(*store);
++
++        for (auto & step : std::vector<std::string>(argv + 1, argv + argc)) {
++            auto separator = step.find('=');
++            auto action = step.substr(0, separator);
++            auto drvPath = separator == step.npos ? "" : step.substr(separator + 1);
++
++            if (action == "announce")
++                announce(remoteStore, store->parseStorePath(drvPath));
++            else if (action == "take-back")
++                announce(remoteStore, std::nullopt);
++            else if (action == "build")
++                build(*store, drvPath);
++            else if (action == "build-on-other-connection")
++                build(*otherStore, drvPath);
++            else if (action == "wait-for-input")
++                readLine(STDIN_FILENO);
++            else
++                throw UsageError("unknown step '%s'", step);
++        }
++        return 0;
++    } catch (const std::exception & e) {
++        std::cerr << e.what() << "\n";
++        return 1;
++    }
++}
+diff --git a/tests/functional/test-announce-build/meson.build b/tests/functional/test-announce-build/meson.build
+new file mode 100644
+index 0000000..a758663
+--- /dev/null
++++ b/tests/functional/test-announce-build/meson.build
+@@ -0,0 +1,8 @@
++announce_build_tester = executable(
++  'test-announce-build',
++  'main.cc',
++  dependencies : deps_private_no_pkgconfig + [
++    dependency('nix-store'),
++  ],
++  build_by_default : false,
++)
+diff --git a/tests/nixos/announce-build.nix b/tests/nixos/announce-build.nix
+new file mode 100644
+index 0000000..a8de769
+--- /dev/null
++++ b/tests/nixos/announce-build.nix
+@@ -0,0 +1,12 @@
++{ pkgs, nix-store }:
++
++pkgs.runCommandCC "test-announce-build"
++  {
++    nativeBuildInputs = [ pkgs.pkg-config ];
++    buildInputs = [ nix-store ];
++  }
++  ''
++    mkdir -p $out/bin
++    $CXX -std=c++23 ${../functional/test-announce-build/main.cc} $(pkg-config --cflags --libs nix-store) \
++      -o $out/bin/test-announce-build
++  ''
+diff --git a/tests/nixos/cgroups/default.nix b/tests/nixos/cgroups/default.nix
+index 97f5378..60827c3 100644
+--- a/tests/nixos/cgroups/default.nix
++++ b/tests/nixos/cgroups/default.nix
+@@ -1,5 +1,16 @@
+-{ nixpkgs, ... }:
++{
++  config,
++  nixpkgs,
++  nixComponents,
++  ...
++}:
+ 
++let
++  announceBuild = import ../announce-build.nix {
++    inherit (config.nodes.host.nixpkgs) pkgs;
++    inherit (nixComponents) nix-store;
++  };
++in
+ {
+   name = "cgroups";
+ 
+@@ -13,6 +24,7 @@
+       }:
+       {
+         virtualisation.additionalPaths = [ pkgs.stdenvNoCC ];
++        environment.systemPackages = [ announceBuild ];
+         nix.settings.experimental-features = [
+           "nix-command"
+           "auto-allocate-uids"
+@@ -20,6 +32,7 @@
+         ];
+         nix.settings.extra-system-features = [ "uid-range" ];
+         nix.settings.use-cgroups = true;
++        nix.settings.extra-sandbox-paths = [ "/srv/shared?" ];
+         nix.settings.substituters = lib.mkForce [ ];
+         nix.nixPath = [ "nixpkgs=${nixpkgs}" ];
+       };
+@@ -53,6 +66,57 @@
+       host.succeed("pkill -x nix")
+       host.succeed(f"while [ -e {service}/nix-build@* ]; do sleep 1; done", timeout=30)
+ 
++      def instantiate(name, file="mountinfo", features=""):
++          expr = f'derivation {{ name = "{name}"; system = builtins.currentSystem; builder = "/bin/sh"; args = [ "-c" "while read -r line; do echo $line; done < /proc/self/{file} > $out" ]; requiredSystemFeatures = [ {features} ]; }}'
++          return host.succeed(f"nix-instantiate --expr '{expr}'").strip()
++
++      def announce(drv):
++          host.succeed("rm -f /tmp/continue /tmp/announced; touch /tmp/continue")
++          host.execute(f"tail -f /tmp/continue | NIX_REMOTE=daemon test-announce-build announce={drv} wait-for-input build={drv} > /tmp/announced 2>&1 &")
++          host.wait_until_succeeds("grep -x prepared /tmp/announced", timeout=30)
++
++      def finish(drv):
++          host.succeed("echo >> /tmp/continue")
++          host.wait_until_succeeds(f"nix-store --check-validity $(nix-store --query --outputs {drv})", timeout=30)
++          return host.succeed(f"cat $(nix-store --query --outputs {drv})")
++
++      remains = f"{service}/nix-build@* /nix/store/*.chroot /nix/var/nix/builds/*"
++
++      with subtest("A prepared sandbox has its own cgroup"):
++          drv = instantiate("announced")
++          announce(drv)
++          cgroup = host.succeed(f"ls -d {service}/nix-build@*").strip()
++          host.succeed(f"[ $(wc -l < {cgroup}/cgroup.procs) -eq 1 ]")
++          buildFolder = host.succeed("ls /nix/var/nix/builds").strip()
++          mounts = finish(drv)
++          assert buildFolder in mounts, mounts
++          assert "-prepared-" not in mounts, mounts
++          host.wait_until_succeeds(f"[ -z \"$(ls -d {remains})\" ]", timeout=30)
++
++      with subtest("A new mount below a sandbox path reaches the announced build"):
++          host.succeed("mkdir -p /srv/shared/data")
++          drv = instantiate("new-mount")
++          announce(drv)
++          host.succeed("mount -t tmpfs tmpfs /srv/shared/data")
++          mounts = finish(drv)
++          assert " /srv/shared/data " in mounts, mounts
++          host.succeed("grep 'mounts of the sandbox paths have changed' /tmp/announced")
++          host.wait_until_succeeds(f"[ -z \"$(ls -d {remains})\" ]", timeout=30)
++
++      with subtest("Builds with a range of user IDs start without a prepared sandbox"):
++          drv = instantiate("uid-range", "uid_map", '"uid-range"')
++          output = host.succeed(f"NIX_CONFIG='auto-allocate-uids = true' NIX_REMOTE=daemon test-announce-build announce={drv} build={drv}")
++          assert output.strip() == "not prepared", output
++          host.succeed(f"grep -E '^0 [0-9]+ 65536$' $(nix-store --query --outputs {drv})")
++          host.wait_until_succeeds(f"[ -z \"$(ls -d {remains})\" ]", timeout=30)
++
++      with subtest("The next daemon deletes the sandbox of a killed daemon"):
++          announce(instantiate("killed"))
++          host.succeed("systemctl kill --signal=KILL nix-daemon.service")
++          host.succeed("ls -d /nix/store/*-prepared-*.chroot /nix/var/nix/builds/nix-*")
++          host.succeed("systemctl restart nix-daemon.service")
++          host.wait_until_succeeds(f"[ -z \"$(ls -d {remains})\" ]", timeout=30)
++
+       # Check that a build whose process cannot be created leaves no cgroup behind.
+       host.succeed("sysctl user.max_net_namespaces=0")
+       output = host.fail("NIX_REMOTE=daemon nix build --auto-allocate-uids --file ${./hang.nix} 2>&1")
+diff --git a/tests/nixos/user-sandboxing/default.nix b/tests/nixos/user-sandboxing/default.nix
+index d689914..11eec17 100644
+--- a/tests/nixos/user-sandboxing/default.nix
++++ b/tests/nixos/user-sandboxing/default.nix
+@@ -1,4 +1,4 @@
+-{ config, ... }:
++{ config, nixComponents, ... }:
+ 
+ let
+   pkgs = config.nodes.machine.nixpkgs.pkgs;
+@@ -53,11 +53,19 @@ let
+     set +x
+   '';
+ 
++  announceBuild = import ../announce-build.nix {
++    inherit pkgs;
++    inherit (nixComponents) nix-store;
++  };
++
+ in
+ {
+   name = "sandbox-setuid-leak";
+ 
+-  nodes.machine =
++  nodes.machine.nix.nrBuildUsers = 1;
++  nodes.sandboxMachine.nix.nrBuildUsers = 2;
++
++  defaults =
+     {
+       config,
+       lib,
+@@ -67,7 +75,6 @@ in
+     {
+       virtualisation.writableStore = true;
+       nix.settings.substituters = lib.mkForce [ ];
+-      nix.nrBuildUsers = 1;
+       virtualisation.additionalPaths = [
+         pkgs.busybox-sandbox-shell
+         attacker
+@@ -75,6 +82,7 @@ in
+         create-hello-world
+         pkgs.socat
+       ];
++      environment.systemPackages = [ announceBuild ];
+       boot.kernelPackages = pkgs.linuxPackages_latest;
+       users.users.alice = {
+         isNormalUser = true;
+@@ -142,6 +150,38 @@ in
+             cat ./result
+             test "$(cat ./result)" = "hello, world"
+           """.strip())
++
++      def instantiate(node, name, script):
++          expr = f'derivation {{ name = "{name}"; system = builtins.currentSystem; builder = "/bin/sh"; args = [ "-c" "{script}" ]; }}'
++          return node.succeed(f"nix-instantiate --expr '{expr}'").strip()
++
++      with subtest("The daemon keeps the last build user for real builds"):
++          drv = instantiate(machine, "single-user", "echo > $out")
++          output = machine.succeed(f"NIX_REMOTE=daemon test-announce-build announce={drv} build={drv}")
++          assert output.strip() == "not prepared", output
++
++      with subtest("No user can access the folders of a prepared sandbox"):
++          drv = instantiate(sandboxMachine, "announced", "echo > $out")
++          sandboxMachine.succeed("touch /tmp/continue")
++          sandboxMachine.execute(f"tail -f /tmp/continue | NIX_REMOTE=daemon test-announce-build announce={drv} wait-for-input build={drv} > /tmp/announced 2>&1 &")
++          sandboxMachine.wait_until_succeeds("grep -x prepared /tmp/announced", timeout=30)
++          folders = sandboxMachine.succeed("ls -d /nix/var/nix/builds/nix-* /nix/store/*-prepared-*.chroot").split()
++          assert len(folders) == 2, folders
++          for folder in folders:
++              for user in ["alice", "nixbld1", "nixbld2"]:
++                  sandboxMachine.fail(f"su {user} --shell ${pkgs.busybox-sandbox-shell}/bin/sh -c 'ls {folder}'")
++                  sandboxMachine.fail(f"su {user} --shell ${pkgs.busybox-sandbox-shell}/bin/sh -c 'touch {folder}/foo'")
++
++      with subtest("Real builds get the build user of a prepared sandbox"):
++          for number in [1, 2]:
++              running = instantiate(sandboxMachine, f"running-{number}", "while :; do :; done")
++              sandboxMachine.execute(f"nix-store --realise {running} >&2 &")
++          sandboxMachine.wait_until_succeeds("pgrep -u nixbld1 && pgrep -u nixbld2", timeout=30)
++          for folder in folders:
++              sandboxMachine.fail(f"ls -d {folder}")
++          sandboxMachine.succeed("pkill -KILL -u nixbld1; pkill -KILL -u nixbld2")
++          sandboxMachine.succeed("echo >> /tmp/continue")
++          sandboxMachine.wait_until_succeeds(f"nix-store --check-validity $(nix-store --query --outputs {drv})", timeout=30)
+     '';
+ 
+ }
+-- 
+2.56.1
+
