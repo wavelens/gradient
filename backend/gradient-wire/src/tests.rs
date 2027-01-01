@@ -2422,9 +2422,12 @@ fn early_input_download_messages_round_trip_and_are_refused_below_their_version(
         ClientMessage::EarlyInputsDownloaded {
             download_id: "early-inputs-1".into(),
         },
-        ClientMessage::SetDownloadPaused {
+        ClientMessage::CancelNarTransfer {
+            job_id: "early-inputs-1".into(),
+            store_path: "/nix/store/a-x".into(),
+        },
+        ClientMessage::EarlyInputsDropped {
             download_id: "early-inputs-1".into(),
-            paused: true,
         },
     ] {
         assert_eq!(

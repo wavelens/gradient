@@ -50,9 +50,7 @@ use super::eval_split::{
 };
 use super::job_events::{JobEvent, JobEvents};
 use super::log_lane::{LogLane, LogTarget};
-use super::nar_serve::{
-    NarStreamResume, PausedServePermit, ServeSlot, serve_nar_batch_request, serve_nar_request,
-};
+use super::nar_serve::{NarStreamResume, ServeSlot, serve_nar_batch_request, serve_nar_request};
 use super::refusal::{refusal, refuse, refuse_waiting_requests};
 use super::session_actor::{CoreRegistration, SessionMsg};
 use super::socket::{ProtoWriter, SendJobError, send_error, send_server_msg};
@@ -110,12 +108,13 @@ pub(crate) struct EarlyInputDownload {
     pub pending: PendingJob,
     pub input_closure_set: StorePathInputClosureHashes,
     pub downloaded_probe_words: Vec<[u64; 2]>,
-    pub paused: watch::Sender<bool>,
+    pub transfer_stoppers: HashMap<String, oneshot::Sender<()>>,
 }
 
 const MAX_HELD_WORKER_MESSAGE_BYTES_PER_JOB: usize = 8 * 1024 * 1024;
 const OWNERSHIP_ATTEMPTS: u32 = 3;
 const TAKEOVER_DEADLINE_FALLBACK_DELAY: Duration = Duration::from_secs(60);
+const STOPPED_EARLY_TRANSFER: &str = "The server ended the transfer because the worker canceled it or the early input download ended.";
 const UNTRANSLATABLE_STORE_PATH: &str = "failed to translate the store path for the project";
 const JOB_ENDED_BEFORE_OUTPUT_REPORT: &str = "The build job ended before the worker reported its outputs. The server does not record the uploaded output.";
 pub(super) const UPLOAD_FROM_EARLIER_ASSIGNMENT: &str =
@@ -301,6 +300,10 @@ impl ActiveJobs {
         self.4.lock().remove(download_id).is_some()
     }
 
+    pub(crate) fn remove_early_downloads(&self) -> Vec<String> {
+        std::mem::take(&mut *self.4.lock()).into_keys().collect()
+    }
+
     fn take_downloaded_probe_words(&self, download_id: &str) -> Vec<[u64; 2]> {
         self.4
             .lock()
@@ -309,17 +312,23 @@ impl ActiveJobs {
             .unwrap_or_default()
     }
 
-    fn set_download_paused(&self, download_id: &str, paused: bool) {
-        if let Some(download) = self.4.lock().get(download_id) {
-            download.paused.send_replace(paused);
-        }
+    fn insert_early_archive_transfer(
+        &self,
+        download_id: &str,
+        store_path: String,
+    ) -> Option<oneshot::Receiver<()>> {
+        let mut downloads = self.4.lock();
+        let stoppers = &mut downloads.get_mut(download_id)?.transfer_stoppers;
+        stoppers.retain(|_, stopper| !stopper.is_closed());
+        let (stopper, stopped) = oneshot::channel();
+        stoppers.insert(store_path, stopper);
+        Some(stopped)
     }
 
-    fn early_download_paused(&self, download_id: &str) -> Option<watch::Receiver<bool>> {
-        let downloads = self.4.lock();
-        let paused = &downloads.get(download_id)?.paused;
-        paused.send_replace(false);
-        Some(paused.subscribe())
+    fn stop_transfer(&self, download_id: &str, store_path: &str) {
+        if let Some(download) = self.4.lock().get_mut(download_id) {
+            download.transfer_stoppers.remove(store_path);
+        }
     }
 
     pub(crate) fn read_access_project(&self, job_id: &str) -> Option<ProjectId> {
@@ -1010,7 +1019,8 @@ impl<'a> InboundContext<'a> {
             }
             ClientMessage::NarRequest { job_id, paths } => {
                 if let Some(mapper) = mapper {
-                    self.on_nar_request(job_id, paths, mapper).await;
+                    let requests = paths.into_iter().map(|path| (path, None)).collect();
+                    self.spawn_nar_archive_sends(&job_id, requests, &mapper);
                 }
                 true
             }
@@ -1027,14 +1037,12 @@ impl<'a> InboundContext<'a> {
                 stream_token,
             } => {
                 if let Some(mapper) = mapper {
-                    self.on_nar_request_resume(
-                        job_id,
-                        store_path,
+                    let resume = NarStreamResume {
                         received_bytes,
                         stream_token,
-                        mapper,
-                    )
-                    .await;
+                    };
+                    let requests = vec![(store_path, Some(resume))];
+                    self.spawn_nar_archive_sends(&job_id, requests, &mapper);
                 }
                 true
             }
@@ -1176,11 +1184,16 @@ impl<'a> InboundContext<'a> {
                     .await;
                 true
             }
-            ClientMessage::SetDownloadPaused {
-                download_id,
-                paused,
-            } => {
-                self.active.set_download_paused(&download_id, paused);
+            ClientMessage::CancelNarTransfer { job_id, store_path } => {
+                self.active.stop_transfer(&job_id, &store_path);
+                true
+            }
+            ClientMessage::EarlyInputsDropped { download_id } => {
+                if self.active.remove_early_download(&download_id) {
+                    self.scheduler
+                        .drop_early_download(self.peer_id, download_id)
+                        .await;
+                }
                 true
             }
             ClientMessage::InputFetchProgress {
@@ -2117,57 +2130,87 @@ impl<'a> InboundContext<'a> {
         });
     }
 
-    async fn on_nar_request(
-        &mut self,
-        job_id: String,
-        paths: Vec<String>,
-        mapper: StorePathMapper,
+    fn spawn_nar_archive_sends(
+        &self,
+        job_id: &str,
+        requests: Vec<(String, Option<NarStreamResume>)>,
+        mapper: &StorePathMapper,
     ) {
-        trace!(peer_id = %self.peer_id, %job_id, count = paths.len(), "NarRequest");
+        trace!(peer_id = %self.peer_id, %job_id, count = requests.len(), "NAR requests");
+        let transfers: Vec<_> = requests
+            .into_iter()
+            .map(|(store_path, resume)| {
+                let original = mapper
+                    .outbound_text(&store_path)
+                    .unwrap_or_else(|_| store_path.clone());
+                let stopped = self
+                    .active
+                    .insert_early_archive_transfer(job_id, original.clone());
+                (store_path, resume, original, stopped)
+            })
+            .collect();
         let Some((reader, project)) = self
             .active
-            .job_nar_read_target(&job_id, self.handles.db.config.trust.isolate_projects)
+            .job_nar_read_target(job_id, self.handles.db.config.trust.isolate_projects)
         else {
             return;
         };
-        let shutdown = self.handles.db.shutdown.clone();
-        let paused = self.active.early_download_paused(&job_id);
-        for store_path in paths {
-            let paused = paused.clone();
+        for (store_path, resume, original, stopped) in transfers {
             let handles = self.handles.clone();
             let writer = self.writer.clone();
-            let permit = Arc::clone(self.nar_serve_semaphore);
+            let limits = [
+                Arc::clone(self.nar_serve_semaphore),
+                Arc::clone(&self.handles.nar_downloads),
+            ];
             let peer_id = self.peer_id.to_owned();
-            let job_id = job_id.clone();
+            let job_id = job_id.to_owned();
             let mapper = mapper.clone();
             let reader = reader.clone();
-            shutdown.spawn(async move {
-                let server = Arc::clone(&handles.nar_downloads);
-                let Some(mut permit) = PausedServePermit::acquire([permit, server], paused).await
-                else {
-                    return;
+            self.handles.db.shutdown.spawn(async move {
+                let send = async {
+                    let _slot = ServeSlot::acquire(limits).await?;
+                    Some(
+                        serve_nar_request(
+                            &handles,
+                            &writer,
+                            &mapper,
+                            reader,
+                            &job_id,
+                            &store_path,
+                            resume,
+                        )
+                        .await,
+                    )
                 };
-
-                match serve_nar_request(
-                    &handles,
-                    &writer,
-                    &mapper,
-                    reader,
-                    &job_id,
-                    &store_path,
-                    None,
-                    &mut permit,
-                )
-                .await
-                {
-                    Ok(served) => {
+                let stopped = async {
+                    match stopped {
+                        Some(stopped) => drop(stopped.await),
+                        None => std::future::pending().await,
+                    }
+                };
+                let sent = tokio::select! {
+                    biased;
+                    sent = send => sent,
+                    () = stopped => {
+                        let abort = ServerMessage::NarAbort {
+                            job_id,
+                            store_path: original,
+                            reason: STOPPED_EARLY_TRANSFER.into(),
+                        };
+                        let _ = send_server_msg(&writer, &abort).await;
+                        return;
+                    }
+                };
+                match sent {
+                    Some(Ok(served)) => {
                         if let Some(project) = project {
                             served.record_worker_download(&handles, project);
                         }
                     }
-                    Err(e) => {
-                        warn!(%peer_id, %job_id, %store_path, error = %e, "NarRequest serve failed")
+                    Some(Err(e)) => {
+                        warn!(%peer_id, %job_id, %store_path, error = %e, "NAR request failed")
                     }
+                    None => {}
                 }
             });
         }
@@ -2211,61 +2254,6 @@ impl<'a> InboundContext<'a> {
                     }
                 }
                 Err(e) => warn!(%peer_id, %job_id, error = %e, "NarBatchRequest serve failed"),
-            }
-        });
-    }
-
-    async fn on_nar_request_resume(
-        &mut self,
-        job_id: String,
-        store_path: String,
-        received_bytes: u64,
-        stream_token: String,
-        mapper: StorePathMapper,
-    ) {
-        trace!(peer_id = %self.peer_id, %job_id, %store_path, received_bytes, "NarRequestResume");
-        let Some((reader, project)) = self
-            .active
-            .job_nar_read_target(&job_id, self.handles.db.config.trust.isolate_projects)
-        else {
-            return;
-        };
-        let handles = self.handles.clone();
-        let writer = self.writer.clone();
-        let permit = Arc::clone(self.nar_serve_semaphore);
-        let peer_id = self.peer_id.to_owned();
-        let shutdown = handles.db.shutdown.clone();
-        let paused = self.active.early_download_paused(&job_id);
-        shutdown.spawn(async move {
-            let server = Arc::clone(&handles.nar_downloads);
-            let Some(mut permit) = PausedServePermit::acquire([permit, server], paused).await
-            else {
-                return;
-            };
-
-            match serve_nar_request(
-                &handles,
-                &writer,
-                &mapper,
-                reader,
-                &job_id,
-                &store_path,
-                Some(NarStreamResume {
-                    received_bytes,
-                    stream_token: &stream_token,
-                }),
-                &mut permit,
-            )
-            .await
-            {
-                Ok(served) => {
-                    if let Some(project) = project {
-                        served.record_worker_download(&handles, project);
-                    }
-                }
-                Err(e) => {
-                    warn!(%peer_id, %job_id, %store_path, error = %e, "NarRequestResume serve failed")
-                }
             }
         });
     }
@@ -4809,7 +4797,6 @@ mod early_input_download_tests {
     use super::*;
     use gradient_fixtures::mock::empty_db;
     use gradient_test_support::prelude::*;
-    use std::time::Duration;
 
     const DOWNLOAD: &str = "early-inputs-1";
 
@@ -4818,7 +4805,7 @@ mod early_input_download_tests {
             pending: pending_build(DerivationBuildId::now_v7()),
             input_closure_set: Default::default(),
             downloaded_probe_words: vec![[1, 2]],
-            paused: watch::Sender::new(false),
+            transfer_stoppers: HashMap::new(),
         }
     }
 
@@ -4869,48 +4856,6 @@ mod early_input_download_tests {
                 .store_path_content_variant_reader_for_job(DOWNLOAD, false)
                 .is_none()
         );
-    }
-
-    #[tokio::test]
-    async fn a_paused_transfer_frees_its_permits_and_a_removed_one_ends() {
-        use gradient_storage::passthrough::SendChunkCheck as _;
-
-        let state = test_state(empty_db());
-        let (mut session, _sent, _admitted) = TestSession::new(&state).await;
-        session
-            .active
-            .insert_early_download(DOWNLOAD.to_owned(), early_input_download());
-        let limits = [Arc::new(Semaphore::new(1)), Arc::new(Semaphore::new(1))];
-        let paused = session.active.early_download_paused(DOWNLOAD);
-        let mut permit = PausedServePermit::acquire(limits.clone(), paused)
-            .await
-            .expect("the permits are free");
-        let set_paused = |paused| ClientMessage::SetDownloadPaused {
-            download_id: DOWNLOAD.into(),
-            paused,
-        };
-        let (mut ctx, uploads) = session.split();
-
-        assert!(ctx.handle(set_paused(true), uploads).await);
-        #[expect(clippy::disallowed_methods, reason = "ends with the test runtime")]
-        let next_chunk = tokio::spawn(async move {
-            let sends = permit.wait_for_chunk().await;
-            (sends, permit)
-        });
-        tokio::time::timeout(Duration::from_secs(5), limits[1].acquire())
-            .await
-            .expect("the paused transfer frees its permits")
-            .expect("open semaphore")
-            .forget();
-        assert!(!next_chunk.is_finished());
-        limits[1].add_permits(1);
-        assert!(ctx.handle(set_paused(false), uploads).await);
-        let (sends, mut permit) = next_chunk.await.expect("the transfer continues");
-        assert!(sends);
-
-        ctx.active.remove_early_download(DOWNLOAD);
-
-        assert!(!permit.wait_for_chunk().await);
     }
 
     #[tokio::test]

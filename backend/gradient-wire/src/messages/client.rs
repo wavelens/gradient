@@ -345,9 +345,14 @@ pub enum ClientMessage {
     },
 
     #[proto(80)]
-    SetDownloadPaused {
+    CancelNarTransfer {
+        job_id: String,
+        store_path: String,
+    },
+
+    #[proto(80)]
+    EarlyInputsDropped {
         download_id: String,
-        paused: bool,
     },
 }
 
@@ -364,6 +369,7 @@ impl ClientMessage {
             | ClientMessage::NarRequest { job_id, .. }
             | ClientMessage::NarBatchRequest { job_id, .. }
             | ClientMessage::NarRequestResume { job_id, .. }
+            | ClientMessage::CancelNarTransfer { job_id, .. }
             | ClientMessage::EvalCachePull { job_id, .. }
             | ClientMessage::CacheQuery { job_id, .. }
             | ClientMessage::EvalMessage { job_id, .. }
@@ -433,7 +439,8 @@ impl ClientMessage {
             ClientMessage::SupportedVmKinds { .. } => "SupportedVmKinds",
             ClientMessage::AddedWorkers { .. } => "AddedWorkers",
             ClientMessage::EarlyInputsDownloaded { .. } => "EarlyInputsDownloaded",
-            ClientMessage::SetDownloadPaused { .. } => "SetDownloadPaused",
+            ClientMessage::CancelNarTransfer { .. } => "CancelNarTransfer",
+            ClientMessage::EarlyInputsDropped { .. } => "EarlyInputsDropped",
         }
     }
 

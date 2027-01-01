@@ -19,7 +19,7 @@ use gradient_db::store_path_content_variant_reader_choice::{
 use gradient_graph::Demotion;
 use gradient_storage::NarSource;
 use gradient_storage::passthrough::{
-    PassthroughError, PassthroughLimits, PassthroughRequest, SendChunkCheck, send_nar,
+    PassthroughError, PassthroughLimits, PassthroughRequest, send_nar,
 };
 use gradient_types::ids::{CacheId, CachedPathId, ProjectId};
 use gradient_types::{MCachedPath, StorePath, StorePathMapper};
@@ -28,7 +28,7 @@ use gradient_wire::messages::{CompressedNar, ServerMessage};
 use gradient_wire::session::frame::send_server_msg;
 use gradient_wire::{MAX_NAR_SIZE_IN_MULTI_NAR, MAX_PROTO_BATCH_BYTES, chunk_by_encoded_size};
 use sea_orm::DbErr;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tracing::warn;
 
 use super::SessionHandles;
@@ -80,46 +80,6 @@ impl Drop for ServeSlot {
     }
 }
 
-pub(super) struct PausedServePermit {
-    limits: [Arc<Semaphore>; 2],
-    paused: Option<watch::Receiver<bool>>,
-    slot: Option<ServeSlot>,
-}
-
-impl PausedServePermit {
-    pub(super) async fn acquire(
-        limits: [Arc<Semaphore>; 2],
-        paused: Option<watch::Receiver<bool>>,
-    ) -> Option<Self> {
-        let mut permit = Self {
-            limits,
-            paused,
-            slot: None,
-        };
-        permit.wait_for_chunk().await.then_some(permit)
-    }
-}
-
-impl SendChunkCheck for PausedServePermit {
-    async fn wait_for_chunk(&mut self) -> bool {
-        if let Some(paused) = &mut self.paused {
-            if paused.has_changed().is_err() {
-                return false;
-            }
-            if *paused.borrow() {
-                self.slot = None;
-                if paused.wait_for(|paused| !paused).await.is_err() {
-                    return false;
-                }
-            }
-        }
-        if self.slot.is_none() {
-            self.slot = ServeSlot::acquire(self.limits.clone()).await;
-        }
-        self.slot.is_some()
-    }
-}
-
 pub(super) struct ServedNar {
     pub(super) bytes: u64,
     pub(super) content_variant: CachedPathId,
@@ -151,15 +111,11 @@ impl ServedNar {
     }
 }
 
-pub(super) struct NarStreamResume<'a> {
+pub(super) struct NarStreamResume {
     pub(super) received_bytes: u64,
-    pub(super) stream_token: &'a str,
+    pub(super) stream_token: String,
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "one argument per part of the request"
-)]
 pub(super) async fn serve_nar_request(
     handles: &SessionHandles,
     writer: &ProtoWriter,
@@ -167,8 +123,7 @@ pub(super) async fn serve_nar_request(
     reader: StorePathContentVariantReader,
     job_id: &str,
     store_path: &str,
-    resume: Option<NarStreamResume<'_>>,
-    check: &mut impl SendChunkCheck,
+    resume: Option<NarStreamResume>,
 ) -> anyhow::Result<ServedNar> {
     let nar_cfg = &handles.db.config.nar;
     let limits = PassthroughLimits {
@@ -200,10 +155,9 @@ pub(super) async fn serve_nar_request(
         store_path: &original,
         key: &content_variant.nar_object_storage_key,
         resume_from: resume.as_ref().map_or(0, |resume| resume.received_bytes),
-        client_token: resume.as_ref().map(|resume| resume.stream_token),
+        client_token: resume.as_ref().map(|resume| resume.stream_token.as_str()),
     };
-    let sent = send_nar(&handles.db.storage.nar_storage, writer, req, limits, check);
-    match sent.await {
+    match send_nar(&handles.db.storage.nar_storage, writer, req, limits).await {
         Ok(bytes) => Ok(ServedNar {
             bytes,
             content_variant: content_variant.id,
@@ -487,7 +441,6 @@ mod serve_nar_tests {
             "job-1",
             &store_path,
             None,
-            &mut (),
         )
         .await
         .expect("serve must succeed");
@@ -542,7 +495,6 @@ mod serve_nar_tests {
             "job-1",
             "/nix/store/zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-missing",
             None,
-            &mut (),
         )
         .await;
         assert!(res.is_err(), "missing path must surface as Err");
@@ -586,7 +538,6 @@ mod serve_nar_tests {
             "job-1",
             &store_path,
             None,
-            &mut (),
         )
         .await
         .expect("serve from RAM");
@@ -630,7 +581,6 @@ mod serve_nar_tests {
             "job-1",
             "not_a_store_path",
             None,
-            &mut (),
         )
         .await;
 
@@ -681,7 +631,6 @@ mod serve_nar_tests {
                 "job-1",
                 &store_path,
                 None,
-                &mut (),
             )
             .await
             .expect("serve the trusted variant");
@@ -750,7 +699,7 @@ mod serve_nar_tests {
             None,
             Some(NarStreamResume {
                 received_bytes: 0,
-                stream_token: "token-of-another-stream",
+                stream_token: "token-of-another-stream".into(),
             }),
         ] {
             let (writer, mut rx) = spy_writer(Duration::from_secs(5));
@@ -762,7 +711,6 @@ mod serve_nar_tests {
                 "j1",
                 &store_path,
                 resume,
-                &mut (),
             )
             .await;
             served.push(result.ok().map(|_| assembled_nar(&mut rx)));
@@ -940,6 +888,269 @@ mod serve_nar_tests {
         }
     }
 
+    const EARLY_DOWNLOAD: &str = "early-inputs-1";
+    const TEST_CHUNK_BYTES: usize = 4096;
+
+    struct EarlyArchiveTransfer {
+        db: gradient_fixtures::database::TestDatabase,
+        state: Arc<gradient_core::ServerState>,
+        session: super::super::inbound::fixture::TestSession,
+        sent: mpsc::Receiver<Bytes>,
+        store_path: String,
+        received: Vec<u8>,
+        stream_token: String,
+    }
+
+    impl EarlyArchiveTransfer {
+        async fn start(archive: &[u8]) -> Self {
+            use super::super::inbound::EarlyInputDownload;
+            use super::super::inbound::fixture::{TestSession, pending_build};
+            use gradient_scheduler::jobs::PendingJob;
+
+            let fixture = build_input_closure_reachability_fixture().await;
+            let state = TestState::new()
+                .worker_db(fixture.db.connection())
+                .web_db(fixture.db.connection())
+                .cache_db(fixture.db.connection())
+                .config(|config| config.nar.chunk_bytes = TEST_CHUNK_BYTES as u64)
+                .build();
+            let (mut session, sent, _admitted) = TestSession::new(&test_state(empty_db())).await;
+            session.handles = SessionHandles::from_state(&state);
+            let mut pending = pending_build(fixture.shared_build_id);
+            if let PendingJob::Compute(build) = &mut pending {
+                build.project_id =
+                    fixture.project_without_signing_cache_id_with_job_on_shared_build;
+            }
+            session.active.insert_early_download(
+                EARLY_DOWNLOAD.to_owned(),
+                EarlyInputDownload {
+                    pending,
+                    input_closure_set: Default::default(),
+                    downloaded_probe_words: Vec::new(),
+                    transfer_stoppers: HashMap::new(),
+                },
+            );
+            let hash = TEST_DIRECT_INPUT_UNSIGNED_STORE_PATH_HASH;
+            let transfer = Self {
+                db: fixture.db,
+                state,
+                session,
+                sent,
+                store_path: format!("/nix/store/{hash}-dependency"),
+                received: Vec::new(),
+                stream_token: String::new(),
+            };
+            transfer.store_archive(archive).await;
+            transfer
+        }
+
+        fn storage_key() -> String {
+            format!("{TEST_DIRECT_INPUT_UNSIGNED_STORE_PATH_HASH}-abc")
+        }
+
+        async fn store_archive(&self, archive: &[u8]) {
+            let storage = &self.state.nar_storage;
+            let stored = storage.put(&Self::storage_key(), archive.to_vec()).await;
+            stored.unwrap();
+        }
+
+        async fn handle(&mut self, message: gradient_wire::messages::ClientMessage) {
+            let (mut ctx, uploads) = self.session.split();
+            assert!(ctx.handle(message, uploads).await);
+        }
+
+        async fn request(&mut self) {
+            use gradient_wire::messages::ClientMessage;
+
+            let (job_id, store_path) = (EARLY_DOWNLOAD.to_owned(), self.store_path.clone());
+            let message = if self.received.is_empty() {
+                ClientMessage::NarRequest {
+                    job_id,
+                    paths: vec![store_path],
+                }
+            } else {
+                ClientMessage::NarRequestResume {
+                    job_id,
+                    store_path,
+                    received_bytes: self.received.len() as u64,
+                    stream_token: self.stream_token.clone(),
+                }
+            };
+            self.handle(message).await;
+        }
+
+        async fn cancel(&mut self) {
+            let message = gradient_wire::messages::ClientMessage::CancelNarTransfer {
+                job_id: EARLY_DOWNLOAD.to_owned(),
+                store_path: self.store_path.clone(),
+            };
+            self.handle(message).await;
+        }
+
+        async fn receive_up_to(&mut self, chunks: usize) -> Option<&'static str> {
+            let mut received_chunks = 0;
+            while received_chunks < chunks {
+                let frame = tokio::time::timeout(Duration::from_secs(20), self.sent.recv())
+                    .await
+                    .expect("the transfer sends or ends");
+                let message = decode(frame.expect("the session is open"));
+                match message {
+                    ServerMessage::NarStreamHeader { stream_token, .. } => {
+                        self.stream_token = stream_token;
+                    }
+                    ServerMessage::NarPush {
+                        data,
+                        offset,
+                        is_final,
+                        ..
+                    } => {
+                        let offset = usize::try_from(offset).unwrap();
+                        assert!(offset == 0 || offset == self.received.len());
+                        self.received.truncate(offset);
+                        self.received.extend_from_slice(&data);
+                        received_chunks += 1;
+                        if is_final {
+                            return Some("NarPush");
+                        }
+                    }
+                    end => return Some(end.variant_name()),
+                }
+            }
+            None
+        }
+
+        async fn receive_until_end(&mut self) -> &'static str {
+            let end = self.receive_up_to(usize::MAX).await;
+            end.expect("only an end stops this")
+        }
+
+        async fn start_and_pause(&mut self) {
+            self.request().await;
+            assert_eq!(self.receive_up_to(20).await, None);
+            self.cancel().await;
+            assert_eq!(self.receive_until_end().await, "NarAbort");
+        }
+
+        async fn assert_slot_is_free(&self) {
+            let slot = Arc::clone(&self.session.semaphore).acquire_owned();
+            let free = tokio::time::timeout(Duration::from_secs(20), slot).await;
+            drop(free.expect("a stopped transfer frees its slot").unwrap());
+        }
+    }
+
+    fn archive(chunks: usize, seed: u8) -> Vec<u8> {
+        let bytes =
+            (0..chunks * TEST_CHUNK_BYTES + 123).map(|i| u8::try_from(i / 7 % 251).unwrap() ^ seed);
+        bytes.collect()
+    }
+
+    #[tokio::test]
+    async fn a_transfer_with_several_pauses_continues_at_its_offset() {
+        let archive = archive(600, 0);
+        let mut transfer = EarlyArchiveTransfer::start(&archive).await;
+
+        let mut received = 0;
+        for _ in 0..3 {
+            transfer.start_and_pause().await;
+            transfer.assert_slot_is_free().await;
+            assert!(transfer.received.len() > received);
+            assert!(transfer.received.len() < archive.len());
+            received = transfer.received.len();
+        }
+        transfer.request().await;
+        assert_eq!(transfer.receive_up_to(1).await, None);
+        assert_eq!(transfer.received.len(), received + TEST_CHUNK_BYTES);
+        assert_eq!(transfer.receive_until_end().await, "NarPush");
+
+        assert!(transfer.received == archive);
+        transfer.db.finish().await;
+    }
+
+    #[tokio::test]
+    async fn a_canceled_request_waiting_for_a_slot_ends_without_data() {
+        let mut transfer = EarlyArchiveTransfer::start(&archive(4, 0)).await;
+        let slot = Arc::clone(&transfer.session.semaphore)
+            .acquire_owned()
+            .await
+            .unwrap();
+
+        transfer.request().await;
+        transfer.cancel().await;
+
+        assert_eq!(transfer.receive_until_end().await, "NarAbort");
+        assert!(transfer.received.is_empty());
+        drop(slot);
+        transfer.db.finish().await;
+    }
+
+    #[tokio::test]
+    async fn an_archive_replaced_during_a_pause_is_sent_from_the_start() {
+        let mut transfer = EarlyArchiveTransfer::start(&archive(300, 0)).await;
+        transfer.start_and_pause().await;
+
+        let replacement = archive(250, 0xff);
+        transfer.store_archive(&replacement).await;
+        transfer.request().await;
+
+        assert_eq!(transfer.receive_until_end().await, "NarPush");
+        assert!(transfer.received == replacement);
+        transfer.db.finish().await;
+    }
+
+    #[tokio::test]
+    async fn an_archive_deleted_during_a_pause_is_unavailable() {
+        let mut transfer = EarlyArchiveTransfer::start(&archive(300, 0)).await;
+        transfer.start_and_pause().await;
+        let received = transfer.received.len();
+
+        let key = EarlyArchiveTransfer::storage_key();
+        transfer.state.nar_storage.delete(&key).await.unwrap();
+        transfer.request().await;
+
+        assert_eq!(transfer.receive_until_end().await, "NarUnavailable");
+        assert_eq!(transfer.received.len(), received);
+        transfer.db.finish().await;
+    }
+
+    #[tokio::test]
+    async fn a_worker_without_the_download_cannot_resume_it() {
+        let mut transfer = EarlyArchiveTransfer::start(&archive(300, 0)).await;
+        transfer.start_and_pause().await;
+        let received = transfer.received.len();
+
+        assert!(
+            transfer
+                .session
+                .active
+                .remove_early_download(EARLY_DOWNLOAD)
+        );
+        transfer.request().await;
+
+        assert_eq!(transfer.receive_until_end().await, "NarUnavailable");
+        assert_eq!(transfer.received.len(), received);
+        transfer.db.finish().await;
+    }
+
+    #[tokio::test]
+    async fn the_end_of_an_early_download_stops_its_transfer() {
+        let archive = archive(600, 0);
+        let mut transfer = EarlyArchiveTransfer::start(&archive).await;
+        transfer.request().await;
+        assert_eq!(transfer.receive_up_to(20).await, None);
+
+        assert!(
+            transfer
+                .session
+                .active
+                .remove_early_download(EARLY_DOWNLOAD)
+        );
+
+        assert_eq!(transfer.receive_until_end().await, "NarAbort");
+        assert!(transfer.received.len() < archive.len());
+        transfer.assert_slot_is_free().await;
+        transfer.db.finish().await;
+    }
+
     fn active_jobs_map_with_shared_build_job_under_job_id(
         fixture: &ProjectWithoutSigningKeyLiveBuildOnSharedBuildFixture,
         job_ids: &[&str],
@@ -989,7 +1200,6 @@ mod serve_nar_tests {
             "j1",
             &store_path,
             None,
-            &mut (),
         )
         .await;
         match result {
@@ -1358,7 +1568,6 @@ mod serve_nar_tests {
             "job-1",
             &format!("/nix/store/{UNTRUSTED}-untrusted"),
             None,
-            &mut (),
         )
         .await;
 
@@ -1401,7 +1610,6 @@ mod serve_nar_tests {
             "job-1",
             &format!("/nix/store/{SHARED}-shared"),
             None,
-            &mut (),
         )
         .await;
 

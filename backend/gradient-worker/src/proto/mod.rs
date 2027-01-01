@@ -6,6 +6,7 @@
 
 pub(crate) mod compression;
 pub mod credentials;
+pub(crate) mod early_input_download;
 pub mod eval_cache_recv;
 pub mod eval_shard_replies;
 mod import_missing_paths;

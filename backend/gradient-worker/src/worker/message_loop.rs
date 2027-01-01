@@ -40,7 +40,6 @@ use gradient_util::error_cause_chain_formatting::redact_and_truncate;
 use gradient_util::http::HttpClientForUserSuppliedUrls;
 use gradient_worker_client::connection::{ProtoReader, ProtoWriter};
 use gradient_worker_client::correlation::{AssignmentHandle, CacheQueryError};
-use gradient_worker_client::shared_download::DownloadTiming;
 
 use super::cluster::{ClusterChannels, ClusterHolds, ClusterStart, HeldJob};
 use super::early_input_download_worker::EarlyInputDownloadWorker;
@@ -85,7 +84,7 @@ pub(super) async fn run_message_loop(
     #[cfg(feature = "exec")]
     let _vm_report = state.spawn_vm_report();
 
-    state.check_disk_space().await;
+    state.check_disk_space().await?;
     info!("entering dispatch loop");
 
     loop {
@@ -353,7 +352,7 @@ impl MessageLoopState {
 
     async fn begin_drain(&mut self) -> Result<()> {
         self.draining = true;
-        self.early_downloads.stop_all();
+        self.drop_early_downloads().await?;
         self.clear_unanswered_requests();
         self.session_slots.stop_taking_jobs();
         let held = self.holds.release_all();
@@ -670,7 +669,8 @@ impl MessageLoopState {
                 build,
                 pending_input_paths,
             } => {
-                self.on_download_pending_inputs(download_id, build, pending_input_paths);
+                self.on_download_pending_inputs(download_id, build, pending_input_paths)
+                    .await?;
             }
             ServerMessage::OpenGuestChannel {
                 job_id,
@@ -893,7 +893,7 @@ impl MessageLoopState {
         }
     }
 
-    async fn check_disk_space(&mut self) {
+    async fn check_disk_space(&mut self) -> Result<()> {
         let mut read = self.running_disk_space_read.take().unwrap_or_else(|| {
             let base_dir = self.config.base_dir.clone();
             tokio::task::spawn_blocking(move || {
@@ -904,7 +904,7 @@ impl MessageLoopState {
         else {
             warn!("Free disk space reads take too long. The last known value is still in use.");
             self.running_disk_space_read = Some(read);
-            return;
+            return Ok(());
         };
         let disk_space = disk_space.unwrap_or_default();
         let nearly_full = |disk: Option<WorkerDiskSpace>| disk.is_some_and(|disk| disk.nearly_full);
@@ -921,8 +921,19 @@ impl MessageLoopState {
         }
         self.disk_space = disk_space;
         if nearly_full(disk_space) {
-            self.early_downloads.stop_all();
+            self.drop_early_downloads().await?;
         }
+        Ok(())
+    }
+
+    async fn drop_early_downloads(&mut self) -> Result<()> {
+        for download_id in self.early_downloads.stop_all() {
+            self.jobs.forget_job(&download_id);
+            self.writer
+                .send(ClientMessage::EarlyInputsDropped { download_id })
+                .await?;
+        }
+        Ok(())
     }
 
     /// A failed send is ending the session.
@@ -930,7 +941,7 @@ impl MessageLoopState {
     /// A peer that stalled without closing is never ending the read half.
     /// Warning and carrying on left the worker building jobs it could no longer report.
     async fn on_heartbeat(&mut self) -> Result<()> {
-        self.check_disk_space().await;
+        self.check_disk_space().await?;
         send_live_metrics(
             &self.writer,
             self.config.system.clone(),
@@ -1247,26 +1258,24 @@ impl MessageLoopState {
         self.download_abort_handles.insert(fetch_id, download);
     }
 
-    fn on_download_pending_inputs(
+    async fn on_download_pending_inputs(
         &mut self,
         download_id: String,
         build: BuildSpec,
         pending_input_paths: Vec<String>,
-    ) {
+    ) -> Result<()> {
         if self.draining || self.disk_space.is_some_and(|disk| disk.nearly_full) {
-            return;
+            let refusal = ClientMessage::EarlyInputsDropped { download_id };
+            return self.writer.send(refusal).await;
         }
         let store = Arc::clone(&self.executor.store);
-        let updater = self
-            .jobs
-            .updater(
-                download_id.clone(),
-                AssignmentHandle::new(String::new()),
-                JobTimeline::new(),
-                self.jobs.log(&download_id),
-                Some(Arc::clone(&store)),
-            )
-            .with_download_timing(DownloadTiming::AdvanceLowPriority);
+        let updater = self.jobs.updater(
+            download_id.clone(),
+            AssignmentHandle::new(String::new()),
+            JobTimeline::new(),
+            self.jobs.log(&download_id),
+            Some(Arc::clone(&store)),
+        );
         self.early_downloads.start(
             updater,
             store,
@@ -1274,6 +1283,7 @@ impl MessageLoopState {
             build,
             pending_input_paths,
         );
+        Ok(())
     }
 
     async fn on_start_cluster(&mut self, attempt: String, roster: Vec<ClusterPeer>) -> Result<()> {
@@ -2150,7 +2160,7 @@ mod tests {
         let id = hanging.id();
         state.running_disk_space_read = Some(hanging);
 
-        state.check_disk_space().await;
+        state.check_disk_space().await.unwrap();
 
         assert_eq!(state.disk_space, last_value);
         assert_eq!(
@@ -2385,6 +2395,73 @@ mod tests {
                 .iter()
                 .all(|message| matches!(message, ClientMessage::JobLimit { limit: 0, .. }))
         );
+    }
+
+    fn download_request(download_id: &str) -> ServerMessage {
+        ServerMessage::DownloadPendingInputs {
+            download_id: download_id.to_owned(),
+            build: BuildSpec::default(),
+            pending_input_paths: Vec::new(),
+        }
+    }
+
+    async fn read_dropped_early_downloads(
+        state: &MessageLoopState,
+        server: &mut MockServerConn,
+    ) -> Vec<String> {
+        let messages = read_messages_until_end_marker(state, server).await;
+        let mut dropped: Vec<String> = messages
+            .into_iter()
+            .filter_map(|message| match message {
+                ClientMessage::EarlyInputsDropped { download_id } => Some(download_id),
+                _ => None,
+            })
+            .collect();
+        dropped.sort();
+        dropped
+    }
+
+    #[tokio::test]
+    async fn the_server_learns_about_every_dropped_early_download() {
+        let nearly_full = Some(WorkerDiskSpace {
+            nearly_full: true,
+            ..WorkerDiskSpace::default()
+        });
+        for drains in [true, false] {
+            let (mut state, mut server, _slot_counts, _gcroots) =
+                start_fake_protocol_server_connect_worker_and_make_message_loop_state(
+                    &[],
+                    *PROTO_VERSIONS.end(),
+                )
+                .await;
+            for download_id in ["early-1", "early-2"] {
+                state.route(download_request(download_id)).await.unwrap();
+            }
+            assert!(
+                read_dropped_early_downloads(&state, &mut server)
+                    .await
+                    .is_empty()
+            );
+
+            if drains {
+                state.begin_drain().await.unwrap();
+            } else {
+                state.running_disk_space_read =
+                    Some(tokio::task::spawn_blocking(move || nearly_full));
+                state.check_disk_space().await.unwrap();
+            }
+            assert_eq!(
+                read_dropped_early_downloads(&state, &mut server).await,
+                ["early-1", "early-2"]
+            );
+
+            state.route(download_request("early-3")).await.unwrap();
+            assert_eq!(
+                read_dropped_early_downloads(&state, &mut server).await,
+                ["early-3"],
+                "a refused request counts as dropped"
+            );
+        }
     }
 
     #[tokio::test]

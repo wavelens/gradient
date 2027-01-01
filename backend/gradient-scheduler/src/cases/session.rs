@@ -545,7 +545,7 @@ impl SchedulerCase {
         for message in self.take_queued_scheduler_messages(worker) {
             match message {
                 AssignmentMessage::JobAssignment(assignment) => picked.push(assignment),
-                cancel @ AssignmentMessage::CancelAssignmentAwaitingUpload { .. } => {
+                cancel @ AssignmentMessage::CancelUnstartedJob { .. } => {
                     claimed.extend(
                         self.claim_picked_assignments(worker, std::mem::take(&mut picked))
                             .await,
@@ -553,7 +553,8 @@ impl SchedulerCase {
                     self.apply_assignment_message(worker, cancel);
                 }
                 AssignmentMessage::CancelJob { .. }
-                | AssignmentMessage::RequestEarlyInputDownload(_) => {}
+                | AssignmentMessage::RequestEarlyInputDownload(_)
+                | AssignmentMessage::CancelEarlyInputDownloads => {}
             }
         }
         claimed.extend(self.claim_picked_assignments(worker, picked).await);
@@ -567,7 +568,7 @@ impl SchedulerCase {
     ) -> Option<Assignment> {
         match message {
             AssignmentMessage::JobAssignment(assignment) => Some(assignment),
-            AssignmentMessage::CancelAssignmentAwaitingUpload { job_id, reason } => {
+            AssignmentMessage::CancelUnstartedJob { job_id, reason } => {
                 self.forget(worker, &job_id);
                 if let Some(session) = lock(&self.sessions).get_mut(worker) {
                     session.withdrawn_waiting_job_reasons.push((job_id, reason));
@@ -575,7 +576,8 @@ impl SchedulerCase {
                 None
             }
             AssignmentMessage::CancelJob { .. }
-            | AssignmentMessage::RequestEarlyInputDownload(_) => None,
+            | AssignmentMessage::RequestEarlyInputDownload(_)
+            | AssignmentMessage::CancelEarlyInputDownloads => None,
         }
     }
 

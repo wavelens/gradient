@@ -541,6 +541,10 @@ pub enum SchedulerMsg {
     RequestEarlyDownloads {
         downloads: Vec<(String, EarlyBuildInputDownload)>,
     },
+    DropEarlyDownload {
+        worker: String,
+        download_id: String,
+    },
     AddPresentStorePaths {
         worker: String,
         probe_words: Vec<[u64; 2]>,
@@ -799,6 +803,7 @@ impl SchedulerMsg {
             Self::LocalWorkerStatus { .. } => "LocalWorkerStatus",
             Self::SyncWaitingDownloads { .. } => "SyncWaitingDownloads",
             Self::RequestEarlyDownloads { .. } => "RequestEarlyDownloads",
+            Self::DropEarlyDownload { .. } => "DropEarlyDownload",
             Self::AddPresentStorePaths { .. } => "AddPresentStorePaths",
             Self::PrunePendingBuilds { .. } => "PrunePendingBuilds",
             Self::RemoveMatchingPendingJobs { .. } => "RemoveMatchingPendingJobs",
@@ -1217,7 +1222,7 @@ impl SchedulerCore {
             if let Some(sent) = self.sent_early_input_downloads.remove(&build) {
                 self.send_assignment(
                     &sent.worker,
-                    AssignmentMessage::CancelAssignmentAwaitingUpload {
+                    AssignmentMessage::CancelUnstartedJob {
                         job_id: sent.download_id,
                         reason: reason.to_owned(),
                     },
@@ -2571,7 +2576,7 @@ impl SchedulerCore {
         // Workers never receive AbortJob before the matching AssignJob.
         self.send_assignment(
             &waiting.worker,
-            AssignmentMessage::CancelAssignmentAwaitingUpload {
+            AssignmentMessage::CancelUnstartedJob {
                 job_id: waiting.job_id.clone(),
                 reason: reason.to_owned(),
             },
@@ -3338,6 +3343,9 @@ impl CoreActor {
                 core.forget_early_input_downloads(&reg.worker);
                 core.assignment_senders
                     .insert(reg.worker.clone(), reg.assignment_sender);
+                if !reg.is_new_worker_connection {
+                    core.send_assignment(&reg.worker, AssignmentMessage::CancelEarlyInputDownloads);
+                }
                 core.request_one_worker_fill(&reg.worker);
                 core.transfers.remove_worker_transfers(&reg.worker);
                 let last_seen = core.pool.register(
@@ -4073,6 +4081,12 @@ impl CoreActor {
             SchedulerMsg::RequestEarlyDownloads { downloads } => {
                 core.request_early_downloads(downloads);
             }
+            SchedulerMsg::DropEarlyDownload {
+                worker,
+                download_id,
+            } => core
+                .sent_early_input_downloads
+                .retain(|_, sent| sent.worker != worker || sent.download_id != download_id),
             SchedulerMsg::AddPresentStorePaths {
                 worker,
                 probe_words,
@@ -5329,9 +5343,10 @@ mod tests {
     ) -> Option<Assignment> {
         match receiver.try_recv().ok()? {
             AssignmentMessage::JobAssignment(assignment) => Some(assignment),
-            AssignmentMessage::CancelAssignmentAwaitingUpload { .. }
+            AssignmentMessage::CancelUnstartedJob { .. }
             | AssignmentMessage::CancelJob { .. }
-            | AssignmentMessage::RequestEarlyInputDownload(_) => None,
+            | AssignmentMessage::RequestEarlyInputDownload(_)
+            | AssignmentMessage::CancelEarlyInputDownloads => None,
         }
     }
 
@@ -5343,9 +5358,10 @@ mod tests {
                 AssignmentMessage::JobAssignment(assignment) => {
                     Some(assignment.job_id().to_owned())
                 }
-                AssignmentMessage::CancelAssignmentAwaitingUpload { .. }
+                AssignmentMessage::CancelUnstartedJob { .. }
                 | AssignmentMessage::CancelJob { .. }
-                | AssignmentMessage::RequestEarlyInputDownload(_) => None,
+                | AssignmentMessage::RequestEarlyInputDownload(_)
+                | AssignmentMessage::CancelEarlyInputDownloads => None,
             })
             .collect()
     }

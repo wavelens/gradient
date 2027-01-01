@@ -593,7 +593,7 @@ pub struct Assignment {
 )]
 pub enum AssignmentMessage {
     JobAssignment(Assignment),
-    CancelAssignmentAwaitingUpload {
+    CancelUnstartedJob {
         job_id: String,
         reason: String,
     },
@@ -603,6 +603,7 @@ pub enum AssignmentMessage {
         reason: String,
     },
     RequestEarlyInputDownload(Box<EarlyBuildInputDownload>),
+    CancelEarlyInputDownloads,
 }
 
 pub struct EarlyBuildInputDownload {

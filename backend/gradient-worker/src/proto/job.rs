@@ -34,6 +34,7 @@ use tracing::{debug, warn};
 use crate::count::clamp_to_u32;
 use crate::executor::timeline::{JobTimeline, PhaseGuard};
 use crate::nix::store::LocalNixStore;
+use crate::proto::early_input_download::EarlyInputDownload;
 use crate::proto::eval_cache_recv::{EvalCacheReceiver, PendingPull};
 use crate::proto::eval_shard_replies::EvalShardReplies;
 use crate::proto::job_log::JobLog;
@@ -72,7 +73,14 @@ pub struct JobUpdater {
     pub(crate) log: JobLog,
     pub(crate) eval_result_batch_byte_limit: usize,
     pub(crate) http_client_for_user_urls: HttpClientForUserSuppliedUrls,
-    pub(crate) download_timing: DownloadTiming,
+    pub(crate) early_input_download: Option<Arc<EarlyInputDownload>>,
+}
+
+async fn wait_for_pause(low_priority: &mut Option<LowPriorityDownload>) {
+    match low_priority {
+        Some(low_priority) => low_priority.wait_for_running_download().await,
+        None => std::future::pending().await,
+    }
 }
 
 async fn passthrough_blob(
@@ -292,13 +300,20 @@ impl JobUpdater {
             log,
             eval_result_batch_byte_limit: gradient_wire::constants::BULK_CHUNK_SIZE,
             http_client_for_user_urls: HttpClientForUserSuppliedUrls::shared_public_only().clone(),
-            download_timing: DownloadTiming::default(),
+            early_input_download: None,
         }
     }
 
-    pub(crate) fn with_download_timing(mut self, timing: DownloadTiming) -> Self {
-        self.download_timing = timing;
+    pub(crate) fn with_early_input_download(mut self, download: Arc<EarlyInputDownload>) -> Self {
+        self.early_input_download = Some(download);
         self
+    }
+
+    pub(crate) fn download_timing(&self) -> DownloadTiming {
+        match self.early_input_download {
+            Some(_) => DownloadTiming::AdvanceLowPriority,
+            None => DownloadTiming::ForRunningJob,
+        }
     }
 
     pub fn with_http_client_for_user_urls(mut self, client: HttpClientForUserSuppliedUrls) -> Self {
@@ -334,7 +349,7 @@ impl JobUpdater {
             log: self.log.clone(),
             eval_result_batch_byte_limit: self.eval_result_batch_byte_limit,
             http_client_for_user_urls: self.http_client_for_user_urls.clone(),
-            download_timing: self.download_timing,
+            early_input_download: self.early_input_download.clone(),
         }
     }
 
@@ -598,7 +613,7 @@ impl JobUpdater {
             return Vec::new();
         };
         let downloads = self.nar_recv.shared_downloads();
-        let _running = match self.download_timing {
+        let _running = match self.download_timing() {
             DownloadTiming::ForRunningJob => Some(downloads.start_download()),
             DownloadTiming::AdvanceLowPriority => {
                 downloads.create_early_batch().wait_for_no_download().await;
@@ -636,7 +651,7 @@ impl JobUpdater {
         };
         let downloads = self.nar_recv.shared_downloads();
         let Some(body) = downloads
-            .fetch_with_timing(self.download_timing, store_path, request)
+            .fetch_with_timing(self.download_timing(), store_path, request)
             .await?
         else {
             return Ok(None);
@@ -648,36 +663,18 @@ impl JobUpdater {
         Ok(Some(body))
     }
 
-    async fn pause_transfer_for_jobs(&self, low_priority: &mut Option<LowPriorityDownload>) {
-        let Some(low_priority) = low_priority else {
-            return std::future::pending().await;
-        };
-        let set_paused = async |paused| {
-            let message = ClientMessage::SetDownloadPaused {
-                download_id: self.job_id.clone(),
-                paused,
-            };
-            if self.writer.send_now(message).await.is_err() {
-                std::future::pending::<()>().await;
-            }
-        };
-        loop {
-            low_priority.wait_for_running_download().await;
-            set_paused(true).await;
-            low_priority.wait_for_no_download().await;
-            set_paused(false).await;
-        }
-    }
-
     async fn request_nar(
         &self,
         store_path: &str,
         tally: Tally,
         mut low_priority: Option<LowPriorityDownload>,
     ) -> Result<Option<NarPayload>> {
-        let _permit = self.nar_recv.acquire_permit().await?;
         let mut pending = self.nar_recv.begin_download(&self.job_id, store_path);
         loop {
+            if let Some(low_priority) = &mut low_priority {
+                low_priority.wait_for_no_download().await;
+            }
+            let _permit = self.nar_recv.acquire_permit().await?;
             let session = self.writer.attached().await;
             let delivery = async {
                 self.nar_recv.register(&mut pending, session).await;
@@ -691,7 +688,14 @@ impl JobUpdater {
             let delivered = tokio::select! {
                 delivered = delivery => delivered,
                 () = self.writer.lost(session) => None,
-                () = self.pause_transfer_for_jobs(&mut low_priority) => None,
+                () = wait_for_pause(&mut low_priority) => {
+                    let cancel = ClientMessage::CancelNarTransfer {
+                        job_id: self.job_id.clone(),
+                        store_path: store_path.to_owned(),
+                    };
+                    let _ = self.writer.send_now(cancel).await;
+                    None
+                }
             };
             match delivered {
                 Some(Ok(body)) => return Ok(Some(body)),
@@ -1376,6 +1380,124 @@ pub(crate) mod tests {
             server_task.await.unwrap(),
             "the second job must take the transfer of the first"
         );
+        pump.abort();
+    }
+
+    #[tokio::test]
+    async fn an_early_transfer_ends_at_every_pause_and_resumes_at_its_offset() {
+        use gradient_wire::messages::ServerMessage;
+        use gradient_worker_client::nar_recv::MAX_OPEN_REQUESTS;
+        use std::time::Duration;
+        const PATH: &str = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-early";
+        const TOKEN: &str = "object-9";
+        const PARTS: [&[u8]; 3] = [b"abc", b"def", b"ghi"];
+
+        let canceled = Arc::new(tokio::sync::Notify::new());
+        let server_canceled = Arc::clone(&canceled);
+        let (conn, server_task, job_id) = server_then_client!("early-inputs-1", |sc| {
+            for (n, part) in PARTS.into_iter().enumerate() {
+                let offset = (n * 3) as u64;
+                let job_id = match sc.recv().await.unwrap() {
+                    ClientMessage::NarRequest { job_id, paths } if n == 0 => {
+                        assert_eq!(paths, [PATH]);
+                        job_id
+                    }
+                    ClientMessage::NarRequestResume {
+                        job_id,
+                        store_path,
+                        received_bytes,
+                        stream_token,
+                    } => {
+                        assert_eq!(
+                            (store_path.as_str(), received_bytes, stream_token.as_str()),
+                            (PATH, offset, TOKEN)
+                        );
+                        job_id
+                    }
+                    other => panic!("unexpected {other:?}"),
+                };
+                let store_path = PATH.to_owned();
+                sc.send(ServerMessage::NarStreamHeader {
+                    job_id: job_id.clone(),
+                    store_path: store_path.clone(),
+                    total_bytes: 9,
+                    stream_token: TOKEN.to_owned(),
+                })
+                .await
+                .unwrap();
+                let is_final = n + 1 == PARTS.len();
+                sc.send(ServerMessage::NarPush {
+                    job_id: job_id.clone(),
+                    store_path: store_path.clone(),
+                    data: Bytes::from_static(part),
+                    offset,
+                    is_final,
+                })
+                .await
+                .unwrap();
+                if is_final {
+                    break;
+                }
+                assert_eq!(
+                    sc.recv().await.unwrap(),
+                    ClientMessage::CancelNarTransfer {
+                        job_id: job_id.clone(),
+                        store_path: store_path.clone(),
+                    }
+                );
+                sc.send(ServerMessage::NarAbort {
+                    job_id,
+                    store_path,
+                    reason: "paused".to_owned(),
+                })
+                .await
+                .unwrap();
+                server_canceled.notify_one();
+            }
+        });
+
+        let (mut early, mut reader) = make_updater(job_id, conn);
+        let dir = tempfile::tempdir().unwrap();
+        early.nar_recv = NarReceiver::with_partial_store(
+            gradient_storage::PartialStore::new(dir.path()).unwrap(),
+        );
+        let early = early.with_early_input_download(
+            crate::proto::early_input_download::tests::download_without_store(),
+        );
+        let (received, mut received_parts) = tokio::sync::watch::channel(0);
+        let nars = early.nar_recv.clone();
+        let pump = tokio::spawn(async move {
+            while let Some(message) = reader.recv().await {
+                let is_part = matches!(message, ServerMessage::NarPush { .. });
+                nars.absorb(message).await;
+                received.send_modify(|parts| *parts += usize::from(is_part));
+            }
+        });
+
+        let nars = early.nar_recv.clone();
+        let pause_twice = async {
+            for parts in 1..PARTS.len() {
+                received_parts.wait_for(|n| *n == parts).await.unwrap();
+                let running_job = nars.shared_downloads().start_download();
+                canceled.notified().await;
+                let mut permits = Vec::new();
+                for _ in 0..MAX_OPEN_REQUESTS {
+                    permits.push(nars.acquire_permit().await.unwrap());
+                }
+                drop((permits, running_job));
+            }
+        };
+        let tally = Tally::default();
+        let download = early.request_nars(vec![PATH.to_owned()], &tally);
+        let (fetched, ()) = tokio::time::timeout(Duration::from_secs(30), async {
+            tokio::join!(download, pause_twice)
+        })
+        .await
+        .expect("every pause frees the permit and ends");
+
+        let (_, body) = fetched.unwrap().pop().unwrap();
+        assert_eq!(body.into_bytes().await.unwrap(), b"abcdefghi");
+        server_task.await.unwrap();
         pump.abort();
     }
 

@@ -103,7 +103,8 @@ fn refusal_for_waiting_request(msg: &ClientMessage, message: String) -> Option<V
         | ClientMessage::SupportedVmKinds { .. }
         | ClientMessage::AddedWorkers { .. }
         | ClientMessage::EarlyInputsDownloaded { .. }
-        | ClientMessage::SetDownloadPaused { .. } => return None,
+        | ClientMessage::CancelNarTransfer { .. }
+        | ClientMessage::EarlyInputsDropped { .. } => return None,
     };
     Some(replies)
 }

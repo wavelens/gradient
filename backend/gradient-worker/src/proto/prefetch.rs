@@ -9,6 +9,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use crate::nix::store::{LocalNixStore, referenced_store_paths};
+use crate::proto::early_input_download::EarlyInputDownload;
 use crate::proto::import_missing_paths::{PrefetchRun, RunInput, download_entry_nar};
 use crate::proto::job::JobUpdater;
 use crate::proto::nar_daemon_import::{extract_nar_to_folder, holds_claimed_nar};
@@ -157,7 +158,7 @@ impl<'a> From<&'a JobUpdater> for Staging<'a> {
             job_id: &updater.job_id,
             http_client_for_user_urls: &updater.http_client_for_user_urls,
             download_state_sender: None,
-            download_timing: updater.download_timing,
+            download_timing: updater.download_timing(),
             low_priority: None,
         }
     }
@@ -658,15 +659,20 @@ pub async fn prefetch_committed_inputs(
         .await
 }
 
-pub async fn prefetch_pending_inputs(
+pub(crate) async fn prefetch_pending_inputs(
     store: &LocalNixStore,
     task: &BuildSpec,
     updater: &JobUpdater,
+    download: &EarlyInputDownload,
     uncommitted_input_paths: &[String],
-) -> Result<HashSet<String>> {
+) -> Result<()> {
     let mut prefetcher = InputPrefetcher::new(store, task, updater, uncommitted_input_paths);
+    if let Ok(inputs) = prefetcher.enumerate_inputs().await {
+        download.root_existing_inputs(store, inputs).await?;
+    }
     prefetcher.run(task, &mut Progress::silent()).await?;
-    prefetcher.enumerate_inputs().await
+    let inputs = prefetcher.enumerate_inputs().await?;
+    download.root_existing_inputs(store, inputs).await
 }
 
 pub async fn ensure_path(
