@@ -254,6 +254,23 @@ def evaluation_duration_seconds(evaluation):
     )
 
 
+# Companions that fetch the source late can't find the remaining shards without this trigger. The primary can complete all shards within a few milliseconds after the common work. This trigger can keep the remaining shards in the queue until a companion can get one.
+def install_two_worker_trigger():
+    sql(
+        "CREATE FUNCTION skip_primary_third_shard_without_companion() RETURNS trigger LANGUAGE plpgsql AS $$\n"
+        "DECLARE primary_job text := 'eval:' || NEW.evaluation;\n"
+        "BEGIN\n"
+        "  IF NEW.taken_job = primary_job\n"
+        "    AND (SELECT count(*) FROM eval_shard WHERE evaluation = NEW.evaluation AND taken_job = primary_job) >= 2\n"
+        "    AND NOT EXISTS (SELECT FROM eval_shard WHERE evaluation = NEW.evaluation AND taken_job LIKE primary_job || ':%')\n"
+        "  THEN RETURN NULL; END IF;\n"
+        "  RETURN NEW;\n"
+        "END $$;\n"
+        "CREATE TRIGGER skip_primary_third_shard_without_companion BEFORE UPDATE ON eval_shard FOR EACH ROW\n"
+        "WHEN (OLD.state = 0 AND NEW.state = 1) EXECUTE FUNCTION skip_primary_third_shard_without_companion();"
+    )
+
+
 def assert_split_eval_complete(evaluation, expected):
     print(f"evaluated in {evaluation_duration_seconds(evaluation)} s, shards (seq, state, attempts, children, job, wait ms, run ms):")
     print(shard_entries_text(evaluation))
@@ -418,6 +435,7 @@ assert [count_worker_jobs(first), count_worker_jobs(second)] == [1, 1]
 _, workers, _ = task_evaluation_time_figures(common)
 assert workers == 0, workers
 
+install_two_worker_trigger()
 alone_ms = predict_a_gain(common)
 wait_workers_ready()
 forced = publish_changed_file_and_evaluate(common)
