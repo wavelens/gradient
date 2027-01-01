@@ -131,6 +131,10 @@ pub(crate) enum ReturnJobError {
         "The worker cannot delete old outputs of a build whose inputs were never committed. The worker returned the build to the server. {0:#}"
     )]
     EarlyOutputDeleteFailed(anyhow::Error),
+    #[error(
+        "The store path {0} is still in use by another build on this worker. That build started before the server committed its inputs. The worker returned the job to the server."
+    )]
+    StorePathStillHeld(String),
 }
 
 impl ReturnJobError {

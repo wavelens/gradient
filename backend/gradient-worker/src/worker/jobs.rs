@@ -626,6 +626,9 @@ impl WorkerJobs {
             .as_ref()
             .err()
             .and_then(ReturnJobError::find_error_in_chain);
+        if let Some(ReturnJobError::StorePathStillHeld(_)) = return_error {
+            return result;
+        }
         let reason = {
             let mut counts = self.returned_without_result_counts.lock();
             let count = counts.remove(&updater.job_id).unwrap_or_default();

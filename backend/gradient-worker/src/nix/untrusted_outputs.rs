@@ -7,13 +7,21 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::ErrorKind;
 use std::path::PathBuf;
+use std::pin::pin;
 use std::sync::Arc;
+use std::time::Duration;
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use gradient_util::store_path::{nix_store_path, strip_store_prefix};
 use gradient_util::sync::Mutex;
 use tokio::fs;
+use tokio::sync::Notify;
+use tokio::time::{Instant, timeout_at};
 use tracing::warn;
+
+use crate::executor::failure::ReturnJobError;
+
+const MAX_STORE_PATH_WAIT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 30 });
 
 /// Outputs of builds that ran before the server committed the inputs. Other parts of the worker treat these store paths as nonexistent. The worker can keep one file per path on disk so a crash won't lose the set. Each file can store the NAR hashes of the uncommitted inputs. Files that are empty or corrupt give an unknown hash and the worker can never use those outputs.
 #[derive(Clone, Default)]
@@ -25,6 +33,7 @@ pub(crate) struct UntrustedOutputs {
 struct Inner {
     dir: Option<PathBuf>,
     outputs: Mutex<HashMap<String, OutputState>>,
+    paths_freed: Notify,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -57,6 +66,7 @@ impl UntrustedOutputs {
             inner: Arc::new(Inner {
                 dir: Some(dir),
                 outputs: Mutex::new(outputs),
+                paths_freed: Notify::new(),
             }),
         })
     }
@@ -106,8 +116,23 @@ impl UntrustedOutputs {
     pub(crate) fn filter_store_paths_used_by_early_build(
         &self,
         store_paths: &[String],
-    ) -> Result<Vec<String>> {
+    ) -> Result<Vec<String>, ReturnJobError> {
         find_unused_early_build_outputs(&self.inner.outputs.lock(), store_paths)
+    }
+
+    pub(crate) async fn wait_for_unused_early_build_store_paths(
+        &self,
+        store_paths: &[String],
+    ) -> Result<Vec<String>, ReturnJobError> {
+        let deadline = Instant::now() + MAX_STORE_PATH_WAIT;
+        loop {
+            let mut freed = pin!(self.inner.paths_freed.notified());
+            freed.as_mut().enable();
+            let unused = self.filter_store_paths_used_by_early_build(store_paths);
+            if unused.is_ok() || timeout_at(deadline, freed).await.is_err() {
+                return unused;
+            }
+        }
     }
 
     pub(crate) async fn claim(&self, store_paths: &[String]) -> Result<EarlyBuildOutputClaim> {
@@ -192,7 +217,7 @@ impl UntrustedOutputs {
 fn find_unused_early_build_outputs(
     known: &HashMap<String, OutputState>,
     store_paths: &[String],
-) -> Result<Vec<String>> {
+) -> Result<Vec<String>, ReturnJobError> {
     let mut found = Vec::new();
     for path in store_paths {
         match known
@@ -201,12 +226,9 @@ fn find_unused_early_build_outputs(
         {
             None => {}
             Some(StorePathUse::Unused) => found.push(path.clone()),
-            Some(StorePathUse::EarlyBuild) => {
-                bail!("an early build on this worker is still using the store path {path}")
+            Some(StorePathUse::EarlyBuild | StorePathUse::Deletion) => {
+                return Err(ReturnJobError::StorePathStillHeld(path.clone()));
             }
-            Some(StorePathUse::Deletion) => bail!(
-                "The worker began deletion of the store path {path}. That path is an old output from an early build."
-            ),
         }
     }
     Ok(found)
@@ -248,10 +270,14 @@ impl EarlyBuildOutputClaim {
         Ok(())
     }
 
-    pub(crate) fn commit_inputs(self) {
-        let (outputs, names) = (self.outputs.clone(), self.names.clone());
-        drop(self);
-        outputs.remove_store_paths(&names);
+    pub(crate) fn commit_inputs(mut self) {
+        let names = std::mem::take(&mut self.names);
+        let inner = &self.outputs.inner;
+        let mut known = inner.outputs.lock();
+        for name in &names {
+            known.remove(name);
+            inner.remove_output_marker(name);
+        }
     }
 }
 
@@ -263,6 +289,7 @@ impl Drop for EarlyBuildOutputClaim {
                 output.used_by = StorePathUse::Unused;
             }
         }
+        self.outputs.inner.paths_freed.notify_waiters();
     }
 }
 
@@ -329,6 +356,25 @@ mod tests {
             paths()
         );
         assert!(outputs.claim(&paths()).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_wait_for_a_store_path_ends_with_the_build_that_uses_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let outputs = UntrustedOutputs::open(dir.path().to_owned()).unwrap();
+        for (committed, expected) in [(false, paths()), (true, Vec::new())] {
+            let early_build = outputs.claim(&paths()).await.unwrap();
+            let store_paths = paths();
+            let mut wait = pin!(outputs.wait_for_unused_early_build_store_paths(&store_paths));
+            assert!(futures::poll!(&mut wait).is_pending());
+
+            match committed {
+                true => early_build.commit_inputs(),
+                false => drop(early_build),
+            }
+
+            assert_eq!(wait.await.unwrap(), expected);
+        }
     }
 
     #[tokio::test]
