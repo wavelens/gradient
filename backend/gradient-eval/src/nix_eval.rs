@@ -5,13 +5,18 @@
  */
 
 use std::ffi::OsString;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use anyhow::{Context as _, Result};
 use nix_bindings::flake::{FetchersSettings, FlakeSettings, LockedFlake};
 use nix_bindings::{Context, EvalState, EvalStateBuilder, Store};
 
-pub use nix_bindings::{FetchHook, RealiseHook};
+pub use nix_bindings::FetchHook;
+
+pub type RealiseHook =
+    Box<dyn Fn(&[String], &[String]) -> std::result::Result<(), String> + Send + Sync>;
+
+pub(crate) type CurrentAttrPath = Arc<Mutex<Vec<String>>>;
 
 pub type FlakeLockCheckFn =
     fn(lock_file: &serde_json::Value, flake_dir: Option<&str>) -> std::result::Result<(), String>;
@@ -30,6 +35,7 @@ pub struct NixEvaluator {
     fetch_settings: FetchersSettings,
     state: EvalState,
     nix_computed_flake_lock_check: Option<FlakeLockCheckFn>,
+    current_attr_path: CurrentAttrPath,
 }
 
 const FETCH_REQUEST: &str = r#"json:
@@ -140,8 +146,16 @@ impl NixEvaluator {
         if let Some(directory) = derivation_directory {
             builder = builder.set_setting("derivation-directory", directory)?;
         }
+        let current_attr_path = CurrentAttrPath::default();
         if let Some(hook) = realise_hook {
-            builder = builder.set_realise_hook(hook)?;
+            let attr_path = Arc::clone(&current_attr_path);
+            builder = builder.set_realise_hook(Box::new(move |derived_paths| {
+                let attribute_path = attr_path
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .clone();
+                hook(derived_paths, &attribute_path)
+            }))?;
         }
         if let Some(hook) = fetch_hook {
             builder = builder.set_fetch_hook(hook)?;
@@ -155,6 +169,7 @@ impl NixEvaluator {
             fetch_settings,
             state,
             nix_computed_flake_lock_check,
+            current_attr_path,
         })
     }
 
@@ -206,7 +221,13 @@ impl NixEvaluator {
     ) -> Result<crate::flake_walk::FlakeWalker<'_>> {
         let locked = self
             .lock_flake_with_overrides_and_run_flake_lock_allowlist_check(flake_ref, overrides)?;
-        crate::flake_walk::FlakeWalker::open(&self.ctx, &self.flake_settings, &self.state, locked)
+        crate::flake_walk::FlakeWalker::open(
+            &self.ctx,
+            &self.flake_settings,
+            &self.state,
+            locked,
+            &self.current_attr_path,
+        )
     }
 
     pub fn fingerprint(
@@ -376,6 +397,18 @@ pub(crate) mod tests {
             .unwrap();
         assert!(output.status.success(), "{output:?}");
         String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    }
+
+    pub(crate) fn eval_cache_path(fingerprint: &str) -> std::path::PathBuf {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "These variables also let Nix find the cache directory."
+        )]
+        let cache_home = std::env::var_os("XDG_CACHE_HOME").map_or_else(
+            || std::path::Path::new(&std::env::var_os("HOME").unwrap()).join(".cache"),
+            Into::into,
+        );
+        cache_home.join(format!("nix/eval-cache-v6/{fingerprint}.sqlite"))
     }
 
     #[test]
@@ -834,5 +867,58 @@ pub(crate) mod tests {
 
         assert!(lock.unwrap().contains("./sub"));
         assert!(!is_lock_written);
+    }
+
+    #[test]
+    fn cached_attribute_runs_no_import() {
+        let directory = tempfile::tempdir().unwrap();
+        let (flake, imported) = (directory.path().join("flake"), directory.path().join("ifd"));
+        std::fs::create_dir(&flake).unwrap();
+        std::fs::write(&imported, format!("\"{}\"", flake.display())).unwrap();
+        let hash = nix_output(&["hash", "path"], &imported);
+        nix_output(&["store", "add-path", "--name", "ifd"], &imported);
+        std::fs::write(
+            flake.join("flake.nix"),
+            format!(
+                r#"{{
+                  outputs = _: let
+                    drv = attrs: derivation ({{ system = "x86_64-linux"; builder = "/bin/sh"; }} // attrs);
+                    ifd = drv {{ name = "ifd"; outputHashMode = "recursive"; outputHash = "{hash}"; }};
+                  in {{
+                    packages.importing = drv {{ name = "importing"; seed = import ifd; }};
+                  }};
+                }}"#
+            ),
+        )
+        .unwrap();
+        let flake_ref = format!("path:{}", flake.display());
+        let evaluate = || {
+            let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let seen = Arc::clone(&calls);
+            let hook: RealiseHook = Box::new(move |derived_paths, attribute_path| {
+                assert_eq!(derived_paths.len(), 1);
+                seen.lock().unwrap().push(attribute_path.join("."));
+                Ok(())
+            });
+            let evaluator =
+                NixEvaluator::new(EvalMode::PureEvalOn, Some(hook), None, None, None).unwrap();
+            let drv_path = evaluator
+                .walker(&flake_ref, &[])
+                .unwrap()
+                .resolve("packages.importing", None)
+                .unwrap()
+                .drv_path;
+            let fingerprint = evaluator.fingerprint(&flake_ref, &[]).unwrap().unwrap();
+            drop(evaluator);
+            let calls = calls.lock().unwrap().clone();
+            (drv_path, calls, eval_cache_path(&fingerprint))
+        };
+
+        let (drv_path, imports, cache) = evaluate();
+        let again = evaluate();
+        std::fs::remove_file(&cache).unwrap();
+
+        assert_eq!(imports, ["packages.importing"]);
+        assert_eq!(again, (drv_path, Vec::new(), cache));
     }
 }

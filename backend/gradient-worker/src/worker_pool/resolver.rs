@@ -43,8 +43,14 @@ struct SourceDependencies<'a> {
 
 #[async_trait]
 impl gradient_eval::pool::EvalDependencies for SourceDependencies<'_> {
-    async fn build_imports(&self, derived_paths: Vec<String>) -> Result<(), String> {
-        self.dependencies.build_imports(derived_paths).await
+    async fn build_imports(
+        &self,
+        derived_paths: Vec<String>,
+        attribute_path: Vec<String>,
+    ) -> Result<(), String> {
+        self.dependencies
+            .build_imports(derived_paths, attribute_path)
+            .await
     }
 
     async fn fetch_input(&self, request: String) -> Result<String, String> {

@@ -47,7 +47,7 @@ fn record_of<'a>(records: &'a [DiscoveredDerivation], attr: &str) -> &'a Discove
     record
 }
 
-fn is_full(record: &DiscoveredDerivation) -> bool {
+pub(super) fn is_full(record: &DiscoveredDerivation) -> bool {
     !record.already_stored && record.drv_bytes.is_some() && !record.outputs.is_empty()
 }
 
@@ -328,18 +328,27 @@ async fn evaluate(
     let mut abort = never_abort();
     if as_shard {
         let resolver = ListsGivenShards(resolver);
-        evaluate_shard_with(&resolver, reader, &job, None, reporter, &abort, vec![])
-            .await
-            .unwrap();
+        evaluate_shard_with(
+            &resolver,
+            reader,
+            &job,
+            None,
+            reporter,
+            &abort,
+            vec![],
+            None,
+        )
+        .await
+        .unwrap();
     } else {
-        evaluate_derivations_with(&resolver, reader, &job, None, reporter, &mut abort)
+        evaluate_derivations_with(&resolver, reader, &job, None, reporter, &mut abort, None)
             .await
             .unwrap();
     }
 }
 
 #[derive(Debug)]
-struct ListsGivenShards(FakeDerivationResolver);
+pub(super) struct ListsGivenShards(pub(super) FakeDerivationResolver);
 
 #[async_trait::async_trait]
 impl DerivationResolver for ListsGivenShards {

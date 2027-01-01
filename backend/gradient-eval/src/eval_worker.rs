@@ -46,9 +46,14 @@ impl<R: Read, W: Write> ParentPipe<R, W> {
         read_frame(&mut *self.reader.lock().unwrap_or_else(PoisonError::into_inner))
     }
 
-    pub(crate) fn request_build(&self, derived_paths: &[String]) -> Result<(), String> {
+    pub(crate) fn request_build(
+        &self,
+        derived_paths: &[String],
+        attribute_path: &[String],
+    ) -> Result<(), String> {
         let need = EvalResponse::NeedsBuild {
             derived_paths: derived_paths.to_vec(),
+            attribute_path: attribute_path.to_vec(),
         };
         match self.ask(&need, "a build")? {
             EvalRequest::BuildDone { error: None } => Ok(()),
@@ -155,7 +160,7 @@ where
     R: Read + Send + 'static,
     W: Write + Send + 'static,
 {
-    Box::new(move |derived_paths| pipe.request_build(derived_paths))
+    Box::new(move |derived_paths, attribute_path| pipe.request_build(derived_paths, attribute_path))
 }
 
 fn fetch_through<R, W>(pipe: Arc<ParentPipe<R, W>>) -> FetchHook
@@ -454,7 +459,7 @@ fn response_kind(resp: &EvalResponse) -> String {
         }
         EvalResponse::FetchOk { response } => format!("FetchOk({response})"),
         EvalResponse::Stats { delta } => format!("Stats({} thunks)", delta.nr_thunks),
-        EvalResponse::NeedsBuild { derived_paths } => {
+        EvalResponse::NeedsBuild { derived_paths, .. } => {
             format!("NeedsBuild({} paths)", derived_paths.len())
         }
         EvalResponse::NeedsInput { request } => format!("NeedsInput({request})"),
@@ -567,7 +572,7 @@ fn is_ignored_line(line: &str) -> bool {
 mod tests {
     use super::*;
     use crate::ipc::{decode_response, encode_request, write_frame};
-    use crate::nix_eval::tests::nix_output;
+    use crate::nix_eval::tests::{eval_cache_path, nix_output};
     use std::io::Cursor;
 
     fn queued(requests: &[EvalRequest]) -> Cursor<Vec<u8>> {
@@ -598,14 +603,17 @@ mod tests {
             error: Some("boom".into()),
         }]);
 
-        let built = pipe.request_build(&["/nix/store/aaaa-src.drv^out".to_string()]);
+        let built = pipe.request_build(
+            &["/nix/store/aaaa-src.drv^out".into()],
+            &["packages".into()],
+        );
 
         assert_eq!(built, Err("boom".to_string()));
         let sent = sent(pipe);
         assert_eq!(sent.len(), 1, "{sent:?}");
         assert!(
-            matches!(&sent[0], EvalResponse::NeedsBuild { derived_paths }
-                if derived_paths == &["/nix/store/aaaa-src.drv^out".to_string()]),
+            matches!(&sent[0], EvalResponse::NeedsBuild { derived_paths, attribute_path }
+                if derived_paths == &["/nix/store/aaaa-src.drv^out"] && attribute_path == &["packages"]),
             "{sent:?}"
         );
     }
@@ -618,7 +626,7 @@ mod tests {
         ]);
 
         assert_eq!(
-            pipe.request_build(&["/nix/store/aaaa-src.drv^out".into()]),
+            pipe.request_build(&["/nix/store/aaaa-src.drv^out".into()], &[]),
             Ok(())
         );
         let next = pipe.read_frame().unwrap().expect("the next request");
@@ -632,7 +640,7 @@ mod tests {
     fn an_unexpected_frame_during_a_build_wait_is_an_error() {
         let pipe = pipe_over(&[EvalRequest::Shutdown, EvalRequest::Shutdown]);
 
-        let built = pipe.request_build(&["/nix/store/aaaa-src.drv^out".into()]);
+        let built = pipe.request_build(&["/nix/store/aaaa-src.drv^out".into()], &[]);
 
         assert!(built.is_err(), "{built:?}");
         assert!(
@@ -646,7 +654,7 @@ mod tests {
         let pipe = pipe_over(&[]);
 
         assert_eq!(
-            pipe.request_build(&["/nix/store/aaaa-src.drv^out".into()]),
+            pipe.request_build(&["/nix/store/aaaa-src.drv^out".into()], &[]),
             Err("eval pipe closed while waiting for a build".to_string())
         );
     }
@@ -719,15 +727,7 @@ mod tests {
             })
             .unwrap();
 
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "These variables also let Nix find the cache directory."
-        )]
-        let cache_home = std::env::var_os("XDG_CACHE_HOME").map_or_else(
-            || std::path::Path::new(&std::env::var_os("HOME").unwrap()).join(".cache"),
-            Into::into,
-        );
-        let file = cache_home.join(format!("nix/eval-cache-v6/{fingerprint}.sqlite"));
+        let file = eval_cache_path(&fingerprint);
         let content = std::fs::read(&file).unwrap();
         drop(walkers);
         drop(evaluator);

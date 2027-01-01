@@ -4,14 +4,14 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use super::dependencies::{EvalDependencySource, Imports};
-use super::eval_cache_sharing::{EVAL_CACHE_FLUSH_INTERVAL, share_eval_cache};
+use super::eval_cache_sharing::{EVAL_CACHE_FLUSH_INTERVAL, EvalCacheSharing, share_eval_cache};
 use super::eval_derivation_report_batches::{
     DerivationRecordsWaitingForInputs, EVAL_BATCH_SIZE, discovered_derivation_encoded_size,
 };
@@ -263,7 +263,7 @@ pub async fn evaluate_derivations(
 ) -> Result<()> {
     let start = Instant::now();
     let eval_target = build_job_eval_target(job, local_flake_path).await?;
-    let mut sharing = match eval_cache_fingerprint(evaluator, &eval_target).await {
+    let sharing = match eval_cache_fingerprint(evaluator, &eval_target).await {
         Some(fingerprint) => {
             let path = PathBuf::from(eval_cache_path(evaluator, &fingerprint));
             share_eval_cache(path, updater, fingerprint).await
@@ -283,9 +283,10 @@ pub async fn evaluate_derivations(
             local_flake_path,
             updater,
             abort,
+            sharing.as_ref(),
         ),
     );
-    let evaluated = match sharing.as_mut() {
+    let evaluated = match sharing.as_ref() {
         Some(sharing) => {
             sharing
                 .beside_flusher(EVAL_CACHE_FLUSH_INTERVAL, evaluation)
@@ -317,7 +318,7 @@ pub async fn evaluate_derivations(
         }
     }
 
-    if let Some(sharing) = sharing.as_mut() {
+    if let Some(sharing) = sharing.as_ref() {
         sharing.flush().await;
     }
 
@@ -1296,25 +1297,28 @@ pub(super) fn build_eval_stats_report(
     }
 }
 
-pub async fn evaluate_derivations_with(
+async fn evaluate_derivations_with(
     resolver: &dyn DerivationResolver,
     drv_reader: &dyn DrvReader,
     job: &FlakeJob,
     local_flake_path: Option<&str>,
     updater: &mut dyn JobReporter,
     abort: &mut super::AbortSignal,
+    eval_cache: Option<&EvalCacheSharing>,
 ) -> Result<EvalOutcome> {
     if abort.is_aborted() {
         return Err(abort_err());
     }
     updater.report_evaluating_derivations().await?;
+    report_cached_ifd_builds(&*updater, eval_cache, &job.wildcards).await?;
 
+    let imports =
+        Imports::new(&*updater, drv_reader, abort.clone()).with_eval_cache_file(eval_cache);
     let streamed = discover_and_walk(
         resolver,
-        drv_reader,
+        imports,
         job,
         local_flake_path,
-        &*updater,
         abort,
         Listing::Wildcards,
     )
@@ -1338,6 +1342,46 @@ pub async fn evaluate_derivations_with(
     let outcome = finish_evaluation(updater, listed, found, streamed.rest).await?;
     report_missing_short_entries(&*updater, drv_reader, reported_roots, abort).await?;
     Ok(outcome)
+}
+
+async fn report_cached_ifd_builds(
+    reporter: &dyn JobReporter,
+    eval_cache: Option<&EvalCacheSharing>,
+    wildcards: &[String],
+) -> Result<()> {
+    let Some(eval_cache) = eval_cache.filter(|_| reporter.server_supports_short_entry_points())
+    else {
+        return Ok(());
+    };
+    let attr_by_drv_path: BTreeMap<String, String> = eval_cache
+        .import_from_derivation_builds()
+        .await
+        .into_iter()
+        .filter(|build| {
+            wildcard_walk::patterns_read_attribute_path(wildcards, &build.attribute_path)
+        })
+        .map(|build| (build.drv_path, build.entry_point))
+        .collect();
+    let entry_points = attr_by_drv_path
+        .into_iter()
+        .map(|(drv_path, attr)| DiscoveredDerivation {
+            attr,
+            drv_path,
+            ifd: true,
+            already_stored: true,
+            ..Default::default()
+        })
+        .collect();
+    for batch in chunk_by_encoded_size(
+        entry_points,
+        MAX_PROTO_BATCH_BYTES,
+        discovered_derivation_encoded_size,
+    ) {
+        reporter
+            .report_eval_result(batch, Vec::new(), Vec::new())
+            .await?;
+    }
+    Ok(())
 }
 
 async fn report_missing_short_entries(
@@ -1417,8 +1461,11 @@ pub(super) async fn plan_shards_with(
     local_flake_path: Option<&str>,
     reporter: &dyn JobReporter,
     abort: &super::AbortSignal,
+    eval_cache: Option<&EvalCacheSharing>,
 ) -> Result<EvaluationPlan> {
-    let imports = Imports::new(reporter, drv_reader, abort.clone());
+    report_cached_ifd_builds(reporter, eval_cache, &job.wildcards).await?;
+    let imports =
+        Imports::new(reporter, drv_reader, abort.clone()).with_eval_cache_file(eval_cache);
     let dependencies = EvalDependencySource::new(imports);
     let eval_target = build_job_eval_target(job, local_flake_path).await?;
     let planned = resolver.plan_shards(&eval_target, job.wildcards.clone(), &dependencies);
@@ -1432,6 +1479,10 @@ pub(super) async fn plan_shards_with(
     Ok(EvaluationPlan { shards, errors })
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Too many arguments. Issue #503 tracks the refactoring."
+)]
 pub(super) async fn evaluate_shard_with(
     resolver: &dyn DerivationResolver,
     drv_reader: &dyn DrvReader,
@@ -1440,18 +1491,13 @@ pub(super) async fn evaluate_shard_with(
     updater: &mut dyn JobReporter,
     abort: &super::AbortSignal,
     shards: Vec<ShardSpec>,
+    eval_cache: Option<&EvalCacheSharing>,
 ) -> Result<ShardOutcome> {
     let listing = Listing::Given(shards);
-    let streamed = discover_and_walk(
-        resolver,
-        drv_reader,
-        job,
-        local_flake_path,
-        &*updater,
-        abort,
-        listing,
-    )
-    .await?;
+    let imports =
+        Imports::new(&*updater, drv_reader, abort.clone()).with_eval_cache_file(eval_cache);
+    let streamed =
+        discover_and_walk(resolver, imports, job, local_flake_path, abort, listing).await?;
     let FlakeDiscovery {
         warnings,
         errors,
@@ -1481,16 +1527,15 @@ struct Streamed {
 
 async fn discover_and_walk(
     resolver: &dyn DerivationResolver,
-    drv_reader: &dyn DrvReader,
+    imports: Imports<'_>,
     job: &FlakeJob,
     local_flake_path: Option<&str>,
-    reporter: &dyn JobReporter,
     abort: &super::AbortSignal,
     listing: Listing,
 ) -> Result<Streamed> {
     let (found_tx, mut found_rx) = mpsc::unbounded_channel();
     let (flushes, published) = mpsc::channel(PUBLISH_BACKLOG);
-    let imports = Imports::new(reporter, drv_reader, abort.clone());
+    let reporter = imports.reporter;
     let discovery = async {
         Ok(discover(
             resolver,
@@ -1620,6 +1665,7 @@ async fn report_rest(
 
 #[cfg(test)]
 mod tests {
+    mod cached_eval_keeps_import_builds;
     mod short_entries;
 
     use super::*;
@@ -1717,6 +1763,7 @@ mod tests {
             None,
             &mut RecordingJobReporter::new(),
             &mut never_abort(),
+            None,
         )
         .await
         .expect("an error text that names the cache of another evaluation is an attribute error");
@@ -1728,6 +1775,7 @@ mod tests {
             None,
             &mut reporter,
             &mut never_abort(),
+            None,
         )
         .await
         .expect_err("a corrupt eval-cache must fail, not complete");
@@ -2096,6 +2144,7 @@ mod tests {
             None,
             &mut reporter,
             &mut never_abort(),
+            None,
         )
         .await
         .unwrap();
@@ -2129,6 +2178,7 @@ mod tests {
             None,
             &mut reporter,
             &mut never_abort(),
+            None,
         )
         .await
         .unwrap();
@@ -2151,6 +2201,7 @@ mod tests {
             None,
             &mut reporter,
             &mut never_abort(),
+            None,
         )
         .await
         .unwrap();
@@ -2191,6 +2242,7 @@ mod tests {
             None,
             &mut reporter,
             &mut never_abort(),
+            None,
         )
         .await
         .unwrap();
@@ -2250,6 +2302,7 @@ mod tests {
             None,
             &mut reporter,
             &mut never_abort(),
+            None,
         )
         .await
         .unwrap();
@@ -2420,6 +2473,7 @@ mod tests {
             None,
             &mut reporter,
             &mut never_abort(),
+            None,
         )
         .await
         .unwrap();
@@ -2457,6 +2511,7 @@ mod tests {
             None,
             &mut reporter,
             &mut never_abort(),
+            None,
         )
         .await
         .unwrap();
@@ -2485,6 +2540,7 @@ mod tests {
             None,
             &mut reporter,
             &mut never_abort(),
+            None,
         )
         .await
         .expect_err("missing .drv must abort the eval");
@@ -2518,6 +2574,7 @@ mod tests {
             None,
             &mut reporter,
             &mut abort,
+            None,
         )
         .await
         .expect_err("aborted eval must return Err");
@@ -2679,6 +2736,7 @@ mod tests {
             None,
             &mut reporter,
             &mut never_abort(),
+            None,
         )
         .await
         .expect_err("a failed listing must fail the job");
@@ -2708,6 +2766,7 @@ mod tests {
             None,
             &mut reporter,
             &mut abort,
+            None,
         );
         let fire = async {
             tokio::task::yield_now().await;
@@ -2737,6 +2796,7 @@ mod tests {
             None,
             &mut reporter,
             &mut never_abort(),
+            None,
         )
         .await
         .unwrap();
@@ -2811,6 +2871,7 @@ mod tests {
             None,
             &mut reporter,
             &mut never_abort(),
+            None,
         )
         .await
         .unwrap();
@@ -2917,6 +2978,7 @@ mod tests {
                 None,
                 &mut reporter,
                 &mut never_abort(),
+                None,
             ),
         )
         .await
@@ -2956,6 +3018,7 @@ mod tests {
             None,
             &mut reporter,
             &mut never_abort(),
+            None,
         )
         .await
         .unwrap();
@@ -3004,6 +3067,7 @@ mod tests {
             None,
             &mut RecordingJobReporter::new(),
             &mut never_abort(),
+            None,
         )
         .await
         .inspect_err(|error| drv_reader.exclude_folders_if_retryable(error))
@@ -3077,6 +3141,7 @@ mod tests {
             None,
             &mut reporter,
             &mut never_abort(),
+            None,
         )
         .await
         .unwrap();
@@ -3336,6 +3401,7 @@ mod tests {
             None,
             &mut reporter,
             &mut never_abort(),
+            None,
         )
         .await
         .unwrap();
@@ -3713,6 +3779,7 @@ mod tests {
             None,
             &mut reporter,
             &mut never_abort(),
+            None,
         )
         .await
         .unwrap();
@@ -3979,6 +4046,7 @@ mod tests {
             None,
             &mut reporter,
             &mut never_abort(),
+            None,
         )
         .await
         .unwrap();
