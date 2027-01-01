@@ -1,0 +1,10 @@
+# SPDX-FileCopyrightText: 2026 Wavelens GmbH <info@wavelens.io>
+#
+# SPDX-License-Identifier: AGPL-3.0-only
+
+on: push
+jobs:
+  test:
+    runs-on: windows-latest
+    steps:
+      - run: echo windows job

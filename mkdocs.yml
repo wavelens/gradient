@@ -106,6 +106,7 @@ nav:
       - Open a Terminal: exec/terminals.md
       - Run a Program from the CLI: exec/run.md
       - Boot a Custom Image: exec/custom-images.md
+      - Migrate CI Workflows: exec/migrate-ci-workflows.md
       - Spread a Job over Workers: exec/multi-node.md
       - Report Phases and Upload Outputs: exec/phases-and-outputs.md
       - Open Pull Requests: exec/pull-requests.md
