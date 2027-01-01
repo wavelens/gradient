@@ -13,8 +13,8 @@ use axum::Json;
 use gradient_api_types::{CommitAttributeEvaluation, DeployableOutput};
 use gradient_db::evaluations::newest_finished_build::{BranchCommitEvaluation, load_branch_runs};
 use gradient_entity::build::BuildStatus;
-use gradient_types::BaseResponse;
 use gradient_types::input::vec_to_hex;
+use gradient_types::{BaseResponse, StorePathMapper};
 use serde::Deserialize;
 
 #[derive(Deserialize, Debug, utoipa::IntoParams)]
@@ -26,9 +26,12 @@ pub struct DeployableBuildsQuery {
     pub branch: String,
 }
 
-fn commit_attribute_evaluation(run: BranchCommitEvaluation) -> CommitAttributeEvaluation {
+fn commit_attribute_evaluation(
+    mapper: &StorePathMapper,
+    run: BranchCommitEvaluation,
+) -> CommitAttributeEvaluation {
     CommitAttributeEvaluation {
-        store_path: run.store_path().map(|path| path.full()),
+        store_path: run.store_path().map(|path| mapper.outbound(&path).full()),
         evaluation: run.evaluation,
         evaluation_status: run.evaluation_status,
         commit: vec_to_hex(&run.commit),
@@ -51,10 +54,15 @@ pub async fn get_latest_deployable_output(
     Query(params): Query<DeployableBuildsQuery>,
 ) -> WebResult<Json<BaseResponse<DeployableOutput>>> {
     let found = load_branch_runs(&db.web_db, task.id, &params.branch, &params.attribute).await?;
+    let mapper = db.project_mapper(task.project).await?;
 
     Ok(ok_json(DeployableOutput {
-        newest: found.newest.map(commit_attribute_evaluation),
-        deployable: found.deployable.map(commit_attribute_evaluation),
+        newest: found
+            .newest
+            .map(|run| commit_attribute_evaluation(&mapper, run)),
+        deployable: found
+            .deployable
+            .map(|run| commit_attribute_evaluation(&mapper, run)),
         newer_run_in_progress: found.newer_run_in_progress,
     }))
 }
