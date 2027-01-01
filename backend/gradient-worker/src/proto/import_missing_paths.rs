@@ -881,10 +881,9 @@ mod tests {
     use tokio::sync::watch;
 
     use super::*;
-    use crate::proto::prefetch::fetch_missing_paths;
     use crate::proto::prefetch::multi_nar_tests::{
-        PrefetchTestFixture, SMALL, make_nar_with_cache_metadata, start_fake_daemon_and_updater,
-        store_path,
+        PrefetchTestFixture, SMALL, fetch_missing_paths, make_nar_with_cache_metadata,
+        start_fake_daemon_and_updater, store_path,
     };
 
     const ONLY_SINGLE_NARS: u16 = JOB_LIMITS_SINCE - 1;
