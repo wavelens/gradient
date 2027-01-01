@@ -6,6 +6,7 @@
 
 use std::collections::HashMap;
 
+use gradient_db::graph::can_start::ParentWithPendingInputs;
 use gradient_types::ids::{DerivationId, DispatchedJobId};
 
 use crate::jobs::PendingJob;
@@ -55,23 +56,6 @@ impl UncommittedJobAssignments {
             .filter(move |assignment| assignment.worker == worker)
     }
 
-    pub fn waiting_behind(&self, worker: &str, derivation: DerivationId) -> Vec<DerivationId> {
-        let mut inputs = vec![derivation];
-        let mut next = 0;
-        while let Some(input) = inputs.get(next).copied() {
-            next += 1;
-            for waiting in self.early_assignments_for_worker(worker) {
-                if let Some(derivation) = waiting.derivation()
-                    && waiting.pending_inputs.contains(&input)
-                    && !inputs.contains(&derivation)
-                {
-                    inputs.push(derivation);
-                }
-            }
-        }
-        inputs.split_off(1)
-    }
-
     pub fn take_assignments_for_input(
         &mut self,
         input: DerivationId,
@@ -101,5 +85,92 @@ impl UncommittedJobAssignments {
 
     pub fn remove(&mut self, job_id: &str) -> Option<UncommittedJobAssignment> {
         self.assignments_by_job_id.remove(job_id)
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct WorkerUncommittedBuilds {
+    pub job_ids_by_derivation: HashMap<DerivationId, String>,
+    pub next_build_waiting: HashMap<DerivationId, bool>,
+    pub uncommitted_derivations: HashMap<DerivationId, Vec<DerivationId>>,
+}
+
+impl WorkerUncommittedBuilds {
+    pub fn waiting_behind(&self, derivation: DerivationId) -> Vec<DerivationId> {
+        let mut inputs = vec![derivation];
+        let mut next = 0;
+        while let Some(input) = inputs.get(next).copied() {
+            next += 1;
+            for (waiting, pending_inputs) in &self.uncommitted_derivations {
+                if pending_inputs.contains(&input) && !inputs.contains(waiting) {
+                    inputs.push(*waiting);
+                }
+            }
+        }
+        inputs.split_off(1)
+    }
+
+    pub fn filter_without_waiting_next(
+        &self,
+        derivations: impl IntoIterator<Item = DerivationId>,
+    ) -> Vec<DerivationId> {
+        derivations
+            .into_iter()
+            .filter(|derivation| self.next_build_waiting.get(derivation) == Some(&false))
+            .collect()
+    }
+
+    pub fn assign_parents(
+        &mut self,
+        parents: Vec<ParentWithPendingInputs>,
+        reported: DerivationId,
+        limit: usize,
+    ) -> Vec<ParentWithPendingInputs> {
+        parents
+            .into_iter()
+            .filter(|parent| {
+                let can_assign = self.can_assign_parent(parent, reported);
+                if can_assign {
+                    self.record_parent_assignment(parent);
+                }
+                can_assign
+            })
+            .take(limit)
+            .collect()
+    }
+
+    pub fn can_assign_parent(
+        &self,
+        parent: &ParentWithPendingInputs,
+        reported: DerivationId,
+    ) -> bool {
+        let mut unfinished = parent
+            .pending_inputs
+            .iter()
+            .filter_map(|input| self.next_build_waiting.get(input))
+            .peekable();
+        !self
+            .uncommitted_derivations
+            .contains_key(&parent.derivation)
+            && parent
+                .pending_inputs
+                .iter()
+                .all(|input| *input == reported || self.job_ids_by_derivation.contains_key(input))
+            && (unfinished.peek().is_none() || unfinished.any(|waiting| !waiting))
+    }
+
+    pub fn record_parent_assignment(&mut self, parent: &ParentWithPendingInputs) {
+        for input in &parent.pending_inputs {
+            if let Some(waiting) = self.next_build_waiting.get_mut(input) {
+                *waiting = true;
+            }
+        }
+        self.job_ids_by_derivation.insert(
+            parent.derivation,
+            crate::jobs::build_job_key(parent.derivation_build),
+        );
+        self.next_build_waiting.insert(parent.derivation, false);
+        self.uncommitted_derivations
+            .insert(parent.derivation, parent.pending_inputs.clone());
     }
 }

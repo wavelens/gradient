@@ -35,7 +35,7 @@ use gradient_types::*;
 use gradient_wire::types::{BuildFailureKind, BuildMetrics, BuildOutput, FlakeSource, FlakeStep};
 
 use super::timeline::failed_job_outcome;
-use crate::actor::{AcceptedBuildOutput, SchedulerMsg, WaitingBuildsBehindDerivation};
+use crate::actor::{AcceptedBuildOutput, SchedulerMsg};
 use crate::cluster::{Failure, MemberReport};
 use crate::exec_secrets::SecretResolutionError;
 use crate::jobs::{PendingComputeJob, PendingEvalJob, PendingJob, parse_eval_job_key};
@@ -188,7 +188,7 @@ impl Scheduler {
         let AcceptedBuildOutput {
             dispatched_job,
             build,
-            other_derivations_on_worker,
+            mut worker_builds,
         } = accepted;
         let metrics = self
             .request_limited_build_metrics(worker_id, job_id, metrics, build.job.build.build_cores)
@@ -207,19 +207,31 @@ impl Scheduler {
                 metrics,
                 substituted,
                 used_compile_cache,
-                other_derivations_on_worker,
+                other_derivations_on_worker: worker_builds
+                    .job_ids_by_derivation
+                    .keys()
+                    .copied()
+                    .collect(),
             })
             .await;
         let logs = match recorded {
             Ok(reply) => {
+                let parents = worker_builds.assign_parents(
+                    reply.parent_builds_ready_to_assign,
+                    build.derivation,
+                    usize::MAX,
+                );
+                let chain_continues = !worker_builds.waiting_behind(build.derivation).is_empty();
                 self.assign_parents_during_upload(
                     worker_id,
                     build.derivation,
                     output_paths.clone(),
-                    reply.parent_builds_ready_to_assign,
+                    parents,
                 )
                 .await;
-                self.assign_next_builds(worker_id, build.derivation, output_paths);
+                if chain_continues {
+                    self.assign_next_builds(worker_id, build.derivation, output_paths);
+                }
                 reply.substitute_logs
             }
             Err(e) => {
@@ -310,30 +322,32 @@ impl Scheduler {
         reported: DerivationId,
         output_paths: Vec<String>,
     ) -> Result<()> {
-        let WaitingBuildsBehindDerivation {
-            waiting,
-            mut on_worker,
-        } = self
-            .call(|reply| SchedulerMsg::WaitingBuildsBehindDerivation {
+        let mut worker_builds = self
+            .call(|reply| SchedulerMsg::UncommittedSnapshotForWorker {
                 worker: worker.clone(),
-                derivation: reported,
                 reply,
             })
             .await?;
+        let waiting = worker_builds.waiting_behind(reported);
         if waiting.is_empty() || waiting.len() > DEPENDENCY_CHAIN_BUILDS_IN_ADVANCE / 2 {
             return Ok(());
         }
         let free = DEPENDENCY_CHAIN_BUILDS_IN_ADVANCE - waiting.len();
         let mut next_builds: Vec<ParentWithPendingInputs> = Vec::new();
-        let mut inputs = waiting;
+        let mut inputs = worker_builds.filter_without_waiting_next(waiting);
         while !inputs.is_empty() && next_builds.len() < free {
-            let mut parents =
+            let on_worker: Vec<DerivationId> = worker_builds
+                .job_ids_by_derivation
+                .keys()
+                .copied()
+                .collect();
+            let parents =
                 find_startable_parent_builds(&self.db.worker_db, &inputs, &on_worker).await?;
-            parents.retain(|parent| !on_worker.contains(&parent.derivation));
-            parents.truncate(free - next_builds.len());
-            inputs = parents.iter().map(|parent| parent.derivation).collect();
-            on_worker.extend(&inputs);
-            next_builds.extend(parents);
+            let assigned =
+                worker_builds.assign_parents(parents, reported, free - next_builds.len());
+            inputs = worker_builds
+                .filter_without_waiting_next(assigned.iter().map(|parent| parent.derivation));
+            next_builds.extend(assigned);
         }
         self.assign_parents_during_upload(&worker, reported, output_paths, next_builds)
             .await;

@@ -48,11 +48,13 @@ use crate::proxy_running_totals::{
 };
 use crate::proxy_work_totals::{ProxyWorkTotals, ProxyWorkTotalsLastCalculationAndSend};
 use crate::storage_backlog::{AssignedJobTransfers, BuildTransfer};
-use crate::uncommitted_job_assignments::{UncommittedJobAssignment, UncommittedJobAssignments};
+use crate::uncommitted_job_assignments::{
+    UncommittedJobAssignment, UncommittedJobAssignments, WorkerUncommittedBuilds,
+};
 use gradient_pool::session_port::{SessionPort, SessionSignal};
 use gradient_pool::worker_jobs::JobsWithTotals;
 use gradient_pool::worker_pool::{WorkerConnection, WorkerSlotFreeSoon};
-use gradient_pool::worker_state::BuildSlotUse;
+use gradient_pool::worker_state::{AssignedJob, BuildSlotUse};
 use gradient_pool::{ProjectAccess, WorkerCaps, WorkerInfo, WorkerPool};
 
 pub const CALL_TIMEOUT: Duration = Duration::from_secs(30);
@@ -190,13 +192,7 @@ pub(crate) const ABORTED_BUILD_REASON: &str = "Aborted before build start on thi
 pub struct AcceptedBuildOutput {
     pub dispatched_job: DispatchedJobId,
     pub build: PendingComputeJob,
-    pub other_derivations_on_worker: Vec<DerivationId>,
-}
-
-#[derive(Default)]
-pub struct WaitingBuildsBehindDerivation {
-    pub waiting: Vec<DerivationId>,
-    pub on_worker: Vec<DerivationId>,
+    pub worker_builds: WorkerUncommittedBuilds,
 }
 
 pub struct EnqueueManyEntry {
@@ -611,10 +607,9 @@ pub enum SchedulerMsg {
         reported: DerivationId,
         reported_output_paths: Vec<String>,
     },
-    WaitingBuildsBehindDerivation {
+    UncommittedSnapshotForWorker {
         worker: String,
-        derivation: DerivationId,
-        reply: RpcReplyPort<WaitingBuildsBehindDerivation>,
+        reply: RpcReplyPort<WorkerUncommittedBuilds>,
     },
     StartLoadedWaitingJobs {
         job_ids: Vec<String>,
@@ -807,7 +802,7 @@ impl SchedulerMsg {
             Self::GetRunningJobsPerWorker { .. } => "GetRunningJobsPerWorker",
             Self::SetOtherInstanceStates { .. } => "SetOtherInstanceStates",
             Self::AssignDuringUpload { .. } => "AssignDuringUpload",
-            Self::WaitingBuildsBehindDerivation { .. } => "WaitingBuildsBehindDerivation",
+            Self::UncommittedSnapshotForWorker { .. } => "UncommittedSnapshotForWorker",
             Self::StartLoadedWaitingJobs { .. } => "StartLoadedWaitingJobs",
             Self::CancelInputAssignments { .. } => "CancelInputAssignments",
             Self::AbortWaitingAssignment { .. } => "AbortWaitingAssignment",
@@ -1671,9 +1666,11 @@ impl SchedulerCore {
             let rows = input_closure_rows_by_build.entry(row.build).or_default();
             rows.push(row);
         }
+        let mut worker_builds = self.uncommitted_snapshot_for_worker(reporting_worker);
         for parent in parents {
             let job_id = crate::jobs::build_job_key(parent.derivation_build);
-            if self.tracker.contains_job(&job_id)
+            if !worker_builds.can_assign_parent(&parent, reported)
+                || self.tracker.contains_job(&job_id)
                 || self
                     .uncommitted_assignments
                     .early_assignment_for_job(&job_id)
@@ -1682,7 +1679,7 @@ impl SchedulerCore {
                 continue;
             }
             let Some(uncommitted_input_paths) = self.uncommitted_input_paths(
-                reporting_worker,
+                &worker_builds.job_ids_by_derivation,
                 reported,
                 reported_output_paths,
                 &parent.pending_inputs,
@@ -1696,7 +1693,7 @@ impl SchedulerCore {
                 job_id,
                 worker: reporting_worker.to_owned(),
                 assignment_id: DispatchedJobId::now_v7(),
-                pending_inputs: parent.pending_inputs,
+                pending_inputs: parent.pending_inputs.clone(),
                 uncommitted_input_paths,
                 job: PendingJob::Compute(build),
             };
@@ -1741,6 +1738,9 @@ impl SchedulerCore {
             waiting.assignment_id = assignment.assignment_id();
             waiting.worker.clone_from(&worker);
             self.uncommitted_assignments.insert(waiting);
+            if worker == reporting_worker {
+                worker_builds.record_parent_assignment(&parent);
+            }
             self.request_worker_fill();
             self.send_assignment_to_worker(&worker, assignment);
         }
@@ -1748,12 +1748,11 @@ impl SchedulerCore {
 
     fn uncommitted_input_paths(
         &self,
-        worker: &str,
+        job_ids: &HashMap<DerivationId, String>,
         reported: DerivationId,
         reported_output_paths: &[String],
         pending_inputs: &[DerivationId],
     ) -> Option<Vec<String>> {
-        let job_ids = self.worker_job_ids_by_derivation(worker);
         let mut paths = BTreeSet::new();
         for input in pending_inputs {
             if *input == reported {
@@ -1801,13 +1800,59 @@ impl SchedulerCore {
             .collect()
     }
 
-    fn waiting_build_inputs_present(&self, waiting: &UncommittedJobAssignment) -> bool {
-        let job_ids = self.worker_job_ids_by_derivation(&waiting.worker);
-        waiting
-            .pending_inputs
+    fn uncommitted_snapshot_for_worker(&self, worker: &str) -> WorkerUncommittedBuilds {
+        let mut builds = WorkerUncommittedBuilds {
+            job_ids_by_derivation: self.worker_job_ids_by_derivation(worker),
+            ..WorkerUncommittedBuilds::default()
+        };
+        builds.next_build_waiting = builds
+            .job_ids_by_derivation
             .iter()
-            .filter_map(|input| self.pool.assigned_job(&waiting.worker, job_ids.get(input)?))
-            .all(|job| job.stage == Some(BuildStage::Upload))
+            .filter(|(_, job_id)| {
+                self.pool
+                    .assigned_job(worker, job_id)
+                    .is_some_and(|job| job.stage != Some(BuildStage::Upload))
+            })
+            .map(|(derivation, _)| (*derivation, false))
+            .collect();
+        for waiting in self
+            .uncommitted_assignments
+            .early_assignments_for_worker(worker)
+        {
+            for input in &waiting.pending_inputs {
+                if let Some(next_build_waiting) = builds.next_build_waiting.get_mut(input) {
+                    *next_build_waiting = true;
+                }
+            }
+            if let Some(derivation) = waiting.derivation() {
+                builds
+                    .uncommitted_derivations
+                    .insert(derivation, waiting.pending_inputs.clone());
+            }
+        }
+        builds
+    }
+
+    fn waiting_build_inputs_present(&self, waiting: &UncommittedJobAssignment) -> bool {
+        self.jobs_of_pending_inputs(waiting)
+            .all(|(_, job)| job.stage == Some(BuildStage::Upload))
+    }
+
+    fn waiting_build_inputs_started(&self, waiting: &UncommittedJobAssignment) -> bool {
+        self.jobs_of_pending_inputs(waiting)
+            .all(|(_, job)| !job.waiting_for_input)
+    }
+
+    fn jobs_of_pending_inputs<'a>(
+        &'a self,
+        waiting: &'a UncommittedJobAssignment,
+    ) -> impl Iterator<Item = (String, &'a AssignedJob)> {
+        let mut job_ids = self.worker_job_ids_by_derivation(&waiting.worker);
+        waiting.pending_inputs.iter().filter_map(move |input| {
+            let job_id = job_ids.remove(input)?;
+            let job = self.pool.assigned_job(&waiting.worker, &job_id)?;
+            Some((job_id, job))
+        })
     }
 
     fn try_reserve_on_input_worker(
@@ -1831,8 +1876,14 @@ impl SchedulerCore {
             0,
             0,
         );
-        if self.waiting_build_inputs_present(waiting)
-            && self.try_start_early_build(waiting, &waiting.job).is_err()
+        let scored = if self.waiting_build_inputs_started(waiting) {
+            self.ensure_waiting_build_scores_highest(waiting)
+        } else {
+            Ok(())
+        };
+        if scored.is_err()
+            || self.waiting_build_inputs_present(waiting)
+                && self.try_start_early_build(waiting, &waiting.job).is_err()
         {
             self.release_job(worker, &waiting.job_id);
             return None;
@@ -1975,7 +2026,7 @@ impl SchedulerCore {
             return self.try_assign_build_to_worker(waiting, job, |_| true);
         }
         let slot = match assigned.slot {
-            BuildSlotUse::SentBeforeInputs => self.choose_slot_before_inputs(waiting, job)?,
+            BuildSlotUse::SentBeforeInputs => self.choose_slot_before_inputs(waiting)?,
             BuildSlotUse::WorkerBuildLimit | BuildSlotUse::UploadResultSlot(_) => {
                 assigned.slot.clone()
             }
@@ -2002,13 +2053,61 @@ impl SchedulerCore {
             self.pool
                 .set_job_predicted_resource_usage(worker, job_id, usage_phases);
         }
+        if let Some(derivation) = waiting.derivation() {
+            self.withdraw_lower_score_waiting_builds(worker, derivation);
+        }
         Ok((record, score))
+    }
+
+    fn withdraw_lower_score_waiting_builds(&mut self, worker: &str, started: DerivationId) {
+        let next: Vec<UncommittedJobAssignment> = self
+            .uncommitted_assignments
+            .early_assignments_for_worker(worker)
+            .filter(|waiting| {
+                waiting.pending_inputs.contains(&started)
+                    && self.waiting_build_inputs_started(waiting)
+            })
+            .cloned()
+            .collect();
+        for waiting in next {
+            if let Err(reason) = self.ensure_waiting_build_scores_highest(&waiting) {
+                self.abort_waiting_assignment(&waiting.job_id, reason);
+            }
+        }
+    }
+
+    fn ensure_waiting_build_scores_highest(
+        &self,
+        waiting: &UncommittedJobAssignment,
+    ) -> Result<(), &'static str> {
+        let worker = waiting.worker.as_str();
+        let input_job_id = self
+            .jobs_of_pending_inputs(waiting)
+            .max_by_key(|(_, job)| job.stage != Some(BuildStage::Upload))
+            .map(|(job_id, _)| job_id);
+        let caps = match &input_job_id {
+            Some(job_id) => self.pool.worker_caps_without_job(worker, job_id),
+            None => self.pool.worker_caps(worker),
+        };
+        if self.tracker.queued_build_scores_higher(
+            worker,
+            &waiting.job_id,
+            &waiting.job,
+            &self.missing_worker_downloads(waiting, &waiting.job),
+            &*self.policy,
+            &self.latest_instance_snapshot,
+            self.pool.worker_local_store_bloom_filter(worker),
+            &self.project_access(worker),
+            caps.as_ref(),
+        ) {
+            return Err(HIGHER_SCORE_REASON);
+        }
+        Ok(())
     }
 
     fn choose_slot_before_inputs(
         &self,
         waiting: &UncommittedJobAssignment,
-        job: &PendingJob,
     ) -> Result<BuildSlotUse, &'static str> {
         let worker = waiting.worker.as_str();
         let build_slot_kind = crate::cluster::SlotKind::from(&JobKind::Build);
@@ -2020,47 +2119,17 @@ impl SchedulerCore {
         {
             return Err(INSUFFICIENT_CAPACITY_REASON);
         }
-        if self.tracker.queued_build_scores_higher(
-            worker,
-            &waiting.job_id,
-            job,
-            &self.missing_worker_downloads(waiting, job),
-            &*self.policy,
-            &self.latest_instance_snapshot,
-            self.pool.worker_local_store_bloom_filter(worker),
-            &self.project_access(worker),
-            self.pool.worker_caps(worker).as_ref(),
-        ) {
-            return Err(HIGHER_SCORE_REASON);
-        }
-        let job_ids = self.worker_job_ids_by_derivation(worker);
-        let uploading_input = waiting.pending_inputs.iter().find_map(|input| {
-            let job_id = job_ids.get(input)?;
-            let jobs = self.pool.assigned_jobs(worker)?;
-            (jobs.contains_key(job_id) && !jobs.slot_taken_by_other(job_id)).then(|| job_id.clone())
-        });
+        let jobs = self.pool.assigned_jobs(worker);
+        let uploading_input = self
+            .jobs_of_pending_inputs(waiting)
+            .map(|(job_id, _)| job_id)
+            .find(|job_id| jobs.is_some_and(|jobs| !jobs.slot_taken_by_other(job_id)));
         match uploading_input {
             Some(job_id) => Ok(BuildSlotUse::UploadResultSlot(job_id)),
             None if self.pool.remaining_capacity(worker, &JobKind::Build) > 0 => {
                 Ok(BuildSlotUse::WorkerBuildLimit)
             }
             None => Err(INSUFFICIENT_CAPACITY_REASON),
-        }
-    }
-
-    fn waiting_builds_behind_derivation(
-        &self,
-        worker: &str,
-        derivation: DerivationId,
-    ) -> WaitingBuildsBehindDerivation {
-        WaitingBuildsBehindDerivation {
-            waiting: self
-                .uncommitted_assignments
-                .waiting_behind(worker, derivation),
-            on_worker: self
-                .worker_job_ids_by_derivation(worker)
-                .into_keys()
-                .collect(),
         }
     }
 
@@ -3776,14 +3845,15 @@ impl CoreActor {
                         &PendingJob::Compute(build.clone()),
                     );
                     core.enter_stage(&worker, &job_id, BuildStage::Upload);
-                    let other_derivations_on_worker =
-                        core.worker_job_ids_by_derivation(&worker).into_keys();
+                    let worker_builds = if core.worker_builds_on_uncommitted_inputs(&worker) {
+                        core.uncommitted_snapshot_for_worker(&worker)
+                    } else {
+                        WorkerUncommittedBuilds::default()
+                    };
                     AcceptedBuildOutput {
                         dispatched_job,
                         build,
-                        other_derivations_on_worker: other_derivations_on_worker
-                            .filter(|_| core.worker_builds_on_uncommitted_inputs(&worker))
-                            .collect(),
+                        worker_builds,
                     }
                 });
                 let _ = reply.send(accepted);
@@ -3962,12 +4032,8 @@ impl CoreActor {
                 parent_input_closures,
                 parent_build_jobs,
             ),
-            SchedulerMsg::WaitingBuildsBehindDerivation {
-                worker,
-                derivation,
-                reply,
-            } => {
-                let _ = reply.send(core.waiting_builds_behind_derivation(&worker, derivation));
+            SchedulerMsg::UncommittedSnapshotForWorker { worker, reply } => {
+                let _ = reply.send(core.uncommitted_snapshot_for_worker(&worker));
             }
             SchedulerMsg::StartLoadedWaitingJobs { job_ids, reply } => {
                 let _ = reply.send(core.start_loaded_waiting_jobs(job_ids));
