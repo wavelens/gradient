@@ -20,6 +20,7 @@ use super::lock::ids;
 pub const MAX_LATER_BUILD_LEVELS: i64 = 4;
 pub const MAX_LATER_BUILDS_PER_DERIVATION: i64 = 4;
 const MAX_PARENT_EDGES_READ: i64 = 64;
+const MAX_INPUT_CHECKS_PER_LEVEL: i64 = 16;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WaitingBuildWithInputs {
@@ -35,49 +36,67 @@ pub struct WaitingBuildWithInputs {
 crate::sql_fn! {
     DEPENDENT_BUILDS_EARLY_INPUT_STATUS_QUERY = || format!(
         "WITH RECURSIVE later AS (\
-           SELECT running.id AS running_derivation, running.id AS derivation, 0 AS level \
+           SELECT running.id AS running_derivation, 0 AS level, \
+             ARRAY[running.id] AS newest, '{{}}'::uuid[] AS found \
            FROM unnest($1::uuid[]) running(id) \
-           UNION \
-           SELECT later.running_derivation, parent.derivation, later.level + 1 \
-           FROM later CROSS JOIN LATERAL (\
+           UNION ALL \
+           SELECT later.running_derivation, later.level + 1, next.found, later.found || next.found \
+           FROM later CROSS JOIN LATERAL (SELECT ARRAY(\
              SELECT p.derivation \
-             FROM (SELECT e.derivation FROM derivation_dependency e \
-                   WHERE e.dependency = later.derivation \
-                   ORDER BY e.derivation LIMIT $4) edge \
-             JOIN derivation_build p ON p.derivation = edge.derivation \
-             WHERE p.status = {created} AND p.blocking_deps > 0 \
-               AND p.wanted AND p.probed AND NOT p.cache_available AND NOT {withdrawn} \
+             FROM (SELECT c.id, c.derivation, c.blocking_deps, c.probed, c.probed_at \
+                   FROM (SELECT DISTINCT e.derivation \
+                         FROM unnest(later.newest) input(id) CROSS JOIN LATERAL (\
+                           SELECT e.derivation FROM derivation_dependency e \
+                           WHERE e.dependency = input.id \
+                           ORDER BY e.derivation LIMIT $4) e) edge \
+                   JOIN derivation_build c ON c.derivation = edge.derivation \
+                   WHERE c.status = {created} AND c.blocking_deps > 0 \
+                     AND c.wanted AND c.probed AND NOT c.cache_available AND NOT {withdrawn} \
+                     AND c.derivation <> ALL(later.found) \
+                   ORDER BY c.blocking_deps, c.derivation \
+                   LIMIT $6) p \
+             WHERE NOT EXISTS (SELECT 1 FROM derivation_dependency i \
+                 JOIN derivation_build dep ON dep.derivation = i.dependency \
+                 WHERE i.derivation = p.derivation \
+                   AND NOT dep.fetchable AND NOT {unneeded_output} \
+                   AND dep.status <> {building} \
+                   AND dep.id <> ALL($2::uuid[]) \
+                   AND dep.derivation <> ALL(later.found)) \
                AND {inputs_recorded} \
                AND EXISTS (SELECT 1 FROM build_job bj WHERE bj.derivation = p.derivation AND NOT bj.aborted OFFSET 0) \
                AND NOT EXISTS (SELECT 1 FROM cluster_member m WHERE m.derivation_build = p.id) \
                AND {drv_present} \
              ORDER BY p.blocking_deps, p.derivation \
-             LIMIT $5) parent \
-           WHERE later.level < $3), \
+             LIMIT $5 - cardinality(later.found)) AS found OFFSET 0) next \
+           WHERE later.level < $3 AND cardinality(later.newest) > 0 \
+             AND cardinality(later.found) < $5), \
          nearest AS MATERIALIZED (\
-           SELECT running_derivation, derivation, min(level) AS level FROM later \
-           WHERE level > 0 GROUP BY running_derivation, derivation) \
-         SELECT nearest.running_derivation, nearest.derivation, p.id AS derivation_build, nearest.level, \
-           pending.inputs, pending.not_building, pending.paths, \
-           NULL::int AS status \
-         FROM nearest \
-         JOIN derivation_build p ON p.derivation = nearest.derivation \
-         CROSS JOIN LATERAL (\
-           SELECT array_agg(i.dependency ORDER BY i.dependency) AS inputs, \
-             coalesce(array_agg(i.dependency ORDER BY i.dependency) \
-               FILTER (WHERE dep.status <> {building}), '{{}}') AS not_building, \
-             bool_and(outputs.known) AS outputs_known, \
-             coalesce(string_to_array(string_agg(array_to_string(outputs.paths, ' '), ' '), ' '), '{{}}') AS paths \
-           FROM derivation_dependency i \
-           JOIN derivation_build dep ON dep.derivation = i.dependency \
+           SELECT later.running_derivation, later.level, build.derivation \
+           FROM later CROSS JOIN LATERAL unnest(later.newest) build(derivation) \
+           WHERE later.level > 0), \
+         waiting AS MATERIALIZED (\
+           SELECT build.derivation, p.id, pending.inputs, pending.not_building, pending.paths \
+           FROM (SELECT DISTINCT derivation FROM nearest) build \
+           JOIN derivation_build p ON p.derivation = build.derivation \
            CROSS JOIN LATERAL (\
-             SELECT array_agg('/nix/store/' || o.hash || '-' || o.package ORDER BY o.hash) AS paths, \
-               coalesce(bool_and(o.hash IS NOT NULL AND o.package IS NOT NULL), false) AS known \
-             FROM derivation_output o WHERE o.derivation = i.dependency) outputs \
-           WHERE i.derivation = nearest.derivation \
-             AND NOT dep.fetchable \
-             AND NOT {unneeded_output}) pending \
-         WHERE pending.outputs_known \
+             SELECT array_agg(i.dependency ORDER BY i.dependency) AS inputs, \
+               coalesce(array_agg(i.dependency ORDER BY i.dependency) \
+                 FILTER (WHERE dep.status <> {building}), '{{}}') AS not_building, \
+               bool_and(outputs.known) AS outputs_known, \
+               coalesce(string_to_array(string_agg(array_to_string(outputs.paths, ' '), ' '), ' '), '{{}}') AS paths \
+             FROM derivation_dependency i \
+             JOIN derivation_build dep ON dep.derivation = i.dependency \
+             CROSS JOIN LATERAL (\
+               SELECT array_agg('/nix/store/' || o.hash || '-' || o.package ORDER BY o.hash) AS paths, \
+                 coalesce(bool_and(o.hash IS NOT NULL AND o.package IS NOT NULL), false) AS known \
+               FROM derivation_output o WHERE o.derivation = i.dependency) outputs \
+             WHERE i.derivation = build.derivation \
+               AND NOT dep.fetchable \
+               AND NOT {unneeded_output}) pending \
+           WHERE pending.outputs_known) \
+         SELECT nearest.running_derivation, nearest.derivation, waiting.id AS derivation_build, \
+           nearest.level, waiting.inputs, waiting.not_building, waiting.paths, NULL::int AS status \
+         FROM nearest JOIN waiting ON waiting.derivation = nearest.derivation \
          UNION ALL \
          SELECT NULL, b.derivation, b.id, 0, '{{}}', '{{}}', '{{}}', b.status \
          FROM derivation_build b \
@@ -87,14 +106,15 @@ crate::sql_fn! {
         building = crate::sql::status::build(BuildStatus::Building),
         inputs_recorded = inputs_recorded_predicate("p"),
         drv_present = drv_present_predicate("p"),
-        withdrawn = probe_answer_withdrawn("p"),
+        withdrawn = probe_answer_withdrawn("c"),
     ),
         params = [
             DerivationIds(16),
             SharedBuildIds(16),
             Int(MAX_LATER_BUILD_LEVELS),
             Int(MAX_PARENT_EDGES_READ),
-            Int(MAX_LATER_BUILDS_PER_DERIVATION)
+            Int(MAX_LATER_BUILDS_PER_DERIVATION),
+            Int(MAX_INPUT_CHECKS_PER_LEVEL)
         ],
         tier = Bulk;
 }
@@ -120,6 +140,7 @@ pub async fn find_later_builds_with_status(
             MAX_LATER_BUILD_LEVELS.into(),
             MAX_PARENT_EDGES_READ.into(),
             MAX_LATER_BUILDS_PER_DERIVATION.into(),
+            MAX_INPUT_CHECKS_PER_LEVEL.into(),
         ]))
         .await?
     {
@@ -142,7 +163,7 @@ pub async fn find_later_builds_with_status(
             pending_input_paths: row.try_get("", "paths")?,
         });
     }
-    later.sort_by_key(|build| (build.running_derivation, build.level, build.derivation));
+    later.sort_by_key(|build| (build.level, build.running_derivation, build.derivation));
     Ok((later, wanted_status))
 }
 
@@ -312,6 +333,7 @@ mod tests {
                     MAX_LATER_BUILD_LEVELS.into(),
                     MAX_PARENT_EDGES_READ.into(),
                     MAX_LATER_BUILDS_PER_DERIVATION.into(),
+                    MAX_INPUT_CHECKS_PER_LEVEL.into(),
                 ],
             ))
             .await
