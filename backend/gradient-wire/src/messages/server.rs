@@ -272,6 +272,9 @@ pub enum ServerMessage {
         nars: Vec<CompressedNar>,
     },
 
+    /// Builds that still run or upload when the server saves their inputs need this message. The
+    /// server saves completed builds together with their inputs and compares the input hashes.
+    /// Servers below protocol 80 leave that comparison to the worker.
     #[proto(75)]
     InputsCommitted {
         job_id: String,

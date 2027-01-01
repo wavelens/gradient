@@ -9,6 +9,7 @@ mod build_changes;
 mod drv_file_and_input_source_retention;
 mod exec;
 mod failure;
+mod finished_builds;
 mod gc;
 mod nar;
 mod need;

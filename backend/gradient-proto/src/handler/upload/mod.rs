@@ -1138,7 +1138,7 @@ mod tests {
         };
         job.pending =
             pending_build_job_for_project_with_output_store_paths(project, &[&store_path]);
-        job.outputs_reported = job.outputs_reported.filter(|_| waits_for_output_report);
+        job.early_build_result = job.early_build_result.filter(|_| waits_for_output_report);
         job
     }
 
@@ -1600,7 +1600,7 @@ mod tests {
                 input_closure_set: Default::default(),
                 drv_probe_words: Vec::new(),
                 cache_full_refusal: false,
-                outputs_reported: None,
+                early_build_result: None,
             },
         );
         let (mut ctx, uploads) = session.split();
@@ -1635,7 +1635,7 @@ mod tests {
                 input_closure_set: Default::default(),
                 drv_probe_words: Vec::new(),
                 cache_full_refusal: false,
-                outputs_reported: None,
+                early_build_result: None,
             },
         );
         let (mut ctx, uploads) = session.split();
@@ -1765,7 +1765,7 @@ mod tests {
                 input_closure_set: Default::default(),
                 drv_probe_words: Vec::new(),
                 cache_full_refusal: false,
-                outputs_reported: None,
+                early_build_result: None,
             },
         );
         let (mut ctx, uploads) = session.split();
@@ -1902,7 +1902,7 @@ mod tests {
                 input_closure_set: Default::default(),
                 drv_probe_words: Vec::new(),
                 cache_full_refusal: false,
-                outputs_reported: None,
+                early_build_result: None,
             },
         );
         let (mut ctx, uploads) = session.split();
@@ -1979,7 +1979,7 @@ mod tests {
                 input_closure_set: Default::default(),
                 drv_probe_words: Vec::new(),
                 cache_full_refusal: false,
-                outputs_reported: None,
+                early_build_result: None,
             },
         );
         (key, job)
@@ -2380,7 +2380,7 @@ mod tests {
                 input_closure_set: Default::default(),
                 drv_probe_words: Vec::new(),
                 cache_full_refusal: false,
-                outputs_reported: None,
+                early_build_result: None,
             },
         );
         let (mut ctx, uploads) = session.split();

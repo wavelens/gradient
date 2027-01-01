@@ -4,13 +4,14 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::AtomicI64;
 use std::time::{Duration, Instant};
 
 use gradient_db::graph::can_start::ParentWithPendingInputs;
 use gradient_entity::build::BuildStatus;
+use gradient_graph::BuildSaveResult;
 use gradient_pool::estimate::{CoreChoice, scale_usage_phases};
 use gradient_pool::score::weights::{MAX_BUSY_WORKER_WAIT_SECONDS, REFERENCE_CORES};
 use gradient_pool::score::{
@@ -29,6 +30,7 @@ use ractor::{Actor, ActorProcessingErr, ActorRef, RpcReplyPort};
 use tracing::{info, warn};
 
 use crate::draining::Draining;
+use crate::early_build_result::{EarlyBuildResult, FinishedEarlyBuild, WorkerEarlyBuilds};
 use crate::fleet_state::WorkerLoadAndJobs;
 use crate::input_fetch_vm_needs::proxy_startable_fetches;
 use crate::input_waits::InputWaits;
@@ -189,6 +191,17 @@ pub(crate) const BUILD_ALREADY_TAKEN_REASON: &str =
 pub(crate) const DATABASE_ERROR_REASON: &str =
     "The server failed to record this worker's job. The build is back in the queue.";
 pub(crate) const ABORTED_BUILD_REASON: &str = "Aborted before build start on this worker.";
+
+pub(crate) const INPUTS_NOT_SENT_REASON: &str = "The build did not use exactly the inputs that the server sent to the worker. The build is back in the queue.";
+pub(crate) const INPUT_CONTENT_CHANGED_REASON: &str =
+    "The contents of the input differ from what this build used. The build went back to the queue.";
+
+#[derive(Default)]
+pub struct StartedBuildsAndFinishedBatches {
+    pub started: Vec<PendingComputeJob>,
+    pub saving: Vec<DerivationBuildId>,
+    pub finished: Vec<WorkerEarlyBuilds>,
+}
 
 pub struct AcceptedBuildOutput {
     pub dispatched_job: DispatchedJobId,
@@ -632,7 +645,18 @@ pub enum SchedulerMsg {
     },
     StartLoadedWaitingJobs {
         job_ids: Vec<String>,
-        reply: RpcReplyPort<Vec<PendingComputeJob>>,
+        reply: RpcReplyPort<StartedBuildsAndFinishedBatches>,
+    },
+    OutputsSavedBeforeInputs {
+        worker: String,
+        job_id: String,
+        assignment_id: DispatchedJobId,
+        result: Arc<EarlyBuildResult>,
+    },
+    BatchSaveDone {
+        worker: String,
+        results: Vec<(FinishedEarlyBuild, BuildSaveResult)>,
+        reply: RpcReplyPort<Option<WorkerEarlyBuilds>>,
     },
     CancelInputAssignments {
         input: DerivationId,
@@ -827,6 +851,8 @@ impl SchedulerMsg {
             Self::SetOtherInstanceStates { .. } => "SetOtherInstanceStates",
             Self::AssignDuringUpload { .. } => "AssignDuringUpload",
             Self::StartLoadedWaitingJobs { .. } => "StartLoadedWaitingJobs",
+            Self::OutputsSavedBeforeInputs { .. } => "OutputsSavedBeforeInputs",
+            Self::BatchSaveDone { .. } => "BatchSaveDone",
             Self::CancelInputAssignments { .. } => "CancelInputAssignments",
             Self::AbortWaitingAssignment { .. } => "AbortWaitingAssignment",
             Self::ClearEarlyAssignment { .. } => "ClearEarlyAssignment",
@@ -1853,6 +1879,9 @@ impl SchedulerCore {
                     .collect(),
                 uncommitted_input_paths,
                 job: PendingJob::Compute(build),
+                record: None,
+                finished: None,
+                saving: false,
             };
             let assigned = self
                 .try_reserve_on_input_worker(&waiting)
@@ -1867,6 +1896,7 @@ impl SchedulerCore {
                 self.release_job(&worker, &waiting.job_id);
                 continue;
             };
+            waiting.record = Some(record.clone());
             let assignment = Assignment {
                 job: worker_job,
                 ram_need: waiting
@@ -2295,8 +2325,13 @@ impl SchedulerCore {
         }
     }
 
-    fn start_loaded_waiting_jobs(&mut self, job_ids: Vec<String>) -> Vec<PendingComputeJob> {
+    fn start_loaded_waiting_jobs(
+        &mut self,
+        job_ids: Vec<String>,
+    ) -> StartedBuildsAndFinishedBatches {
         let mut started = Vec::new();
+        let mut saving = Vec::new();
+        let mut finished_jobs_by_worker: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for job_id in job_ids {
             let Some(waiting) = self
                 .uncommitted_assignments
@@ -2308,12 +2343,195 @@ impl SchedulerCore {
                 continue;
             };
             build.ready_at = gradient_types::now();
+            if waiting.saving || waiting.finished.is_some() {
+                finished_jobs_by_worker
+                    .entry(waiting.worker.clone())
+                    .or_default()
+                    .push(job_id);
+                saving.extend(build.derivation_build);
+                continue;
+            }
             let job = PendingJob::Compute(build.clone());
             if self.start_or_withdraw_waiting_job(&job_id, job).is_none() {
                 started.push(build);
             }
         }
-        started
+        let finished = finished_jobs_by_worker
+            .into_iter()
+            .filter_map(|(worker, job_ids)| {
+                let saved_inputs = job_ids
+                    .iter()
+                    .filter_map(|job_id| {
+                        self.uncommitted_assignments
+                            .early_assignment_for_job(job_id)
+                    })
+                    .flat_map(|waiting| waiting.pending_inputs.iter().copied())
+                    .collect();
+                self.collect_finished_builds(&worker, job_ids, saved_inputs)
+            })
+            .collect();
+        StartedBuildsAndFinishedBatches {
+            started,
+            saving,
+            finished,
+        }
+    }
+
+    fn add_finished_early_build(
+        &mut self,
+        worker: &str,
+        job_id: &str,
+        assignment_id: DispatchedJobId,
+        result: Arc<EarlyBuildResult>,
+    ) {
+        if self.tracker.contains_job(job_id) {
+            return;
+        }
+        let Some(waiting) = self
+            .uncommitted_assignments
+            .early_assignment_for_job_mut(job_id)
+            .filter(|waiting| waiting.is_dispatch(worker, assignment_id))
+        else {
+            return;
+        };
+        if result.used_exactly(&waiting.uncommitted_input_paths) {
+            waiting.finished = Some(result);
+        } else {
+            self.abort_waiting_assignment(job_id, INPUTS_NOT_SENT_REASON);
+        }
+    }
+
+    fn collect_finished_builds(
+        &mut self,
+        worker: &str,
+        job_ids: Vec<String>,
+        mut saved_inputs: HashSet<DerivationId>,
+    ) -> Option<WorkerEarlyBuilds> {
+        let caps = self.pool.worker_caps(worker);
+        let mut candidates = VecDeque::from(job_ids);
+        let mut builds = Vec::new();
+        while let Some(job_id) = candidates.pop_front() {
+            let Some(waiting) = self
+                .uncommitted_assignments
+                .early_assignment_for_job_mut(&job_id)
+                .filter(|waiting| {
+                    waiting.worker == worker
+                        && !waiting.saving
+                        && waiting
+                            .pending_inputs
+                            .iter()
+                            .all(|input| saved_inputs.contains(input))
+                })
+            else {
+                continue;
+            };
+            let (Some(result), Some(mut record), Some(derivation)) = (
+                waiting.finished.clone(),
+                waiting.record.clone(),
+                waiting.derivation(),
+            ) else {
+                continue;
+            };
+            record.assignment_id = waiting.assignment_id;
+            record.ready_at = gradient_types::now();
+            let Some(job) = waiting.job.assigned_job(caps.as_ref(), &mut record, None) else {
+                waiting.finished = None;
+                continue;
+            };
+            waiting.saving = true;
+            builds.push(FinishedEarlyBuild {
+                assignment: Assignment {
+                    job,
+                    ram_need: waiting.job.ram_need_with(record.choice.as_ref(), false),
+                    outputs_present: false,
+                    project_id: waiting.job.project_id(),
+                    assignment_record: record,
+                    pending: waiting.job.clone(),
+                    input_closure_rows: Vec::new(),
+                    assignment_kind: DispatchAction::EarlyAssignmentInputsCommitted {
+                        committed_input_paths: waiting.uncommitted_input_paths.clone(),
+                    },
+                },
+                derivation,
+                pending_inputs: waiting.pending_inputs.clone(),
+                result,
+            });
+            saved_inputs.insert(derivation);
+            candidates.extend(self.job_ids_waiting_for_input(derivation));
+        }
+        (!builds.is_empty()).then(|| WorkerEarlyBuilds {
+            worker: worker.to_owned(),
+            builds,
+            worker_builds: if self.worker_builds_on_uncommitted_inputs(worker) {
+                self.uncommitted_snapshot_for_worker(worker)
+            } else {
+                WorkerUncommittedBuilds::default()
+            },
+        })
+    }
+
+    fn job_ids_waiting_for_input(&self, input: DerivationId) -> Vec<String> {
+        self.uncommitted_assignments
+            .early_assignments_waiting_for_input(input)
+            .map(|waiting| waiting.job_id.clone())
+            .collect()
+    }
+
+    fn apply_batch_save_results(
+        &mut self,
+        worker: &str,
+        results: Vec<(FinishedEarlyBuild, BuildSaveResult)>,
+    ) -> Option<WorkerEarlyBuilds> {
+        let mut saved = Vec::new();
+        let mut saved_inputs = HashSet::new();
+        for (build, result) in results {
+            let job_id = build.assignment.job_id().to_owned();
+            let Some(waiting) = self
+                .uncommitted_assignments
+                .early_assignment_for_job_mut(&job_id)
+                .filter(|waiting| waiting.is_dispatch(worker, build.assignment.assignment_id()))
+            else {
+                continue;
+            };
+            let abort_reason = match result {
+                BuildSaveResult::Saved(_) => {
+                    self.uncommitted_assignments.remove(&job_id);
+                    self.pool.mark_worker_working(worker);
+                    self.release_job(worker, &job_id);
+                    self.add_build_store_paths_to_worker_bloom_filter(
+                        worker,
+                        &build.assignment.pending,
+                    );
+                    saved_inputs.insert(build.derivation);
+                    saved.push(build.assignment);
+                    continue;
+                }
+                BuildSaveResult::InputNotSaved => {
+                    waiting.saving = false;
+                    continue;
+                }
+                BuildSaveResult::EvaluationRecordsPending => {
+                    waiting.saving = false;
+                    waiting.finished = None;
+                    self.start_or_withdraw_waiting_job(&job_id, build.assignment.pending);
+                    continue;
+                }
+                BuildSaveResult::ClaimRejected => BUILD_ALREADY_TAKEN_REASON,
+                BuildSaveResult::BuildAborted => ABORTED_BUILD_REASON,
+                BuildSaveResult::InputsDiffer => INPUT_CONTENT_CHANGED_REASON,
+                BuildSaveResult::Failed(_) => DATABASE_ERROR_REASON,
+            };
+            self.abort_waiting_assignment(&job_id, abort_reason);
+        }
+        if saved.is_empty() {
+            return None;
+        }
+        self.send_assignment(worker, AssignmentMessage::AssignmentsSaved(saved));
+        let waiting_job_ids = saved_inputs
+            .iter()
+            .flat_map(|input| self.job_ids_waiting_for_input(*input))
+            .collect();
+        self.collect_finished_builds(worker, waiting_job_ids, saved_inputs)
     }
 
     fn pick_worker_for_uploading_input(
@@ -2486,8 +2704,19 @@ impl SchedulerCore {
         else {
             return Some(job);
         };
+        if waiting.saving {
+            return None;
+        }
         match self.commit_early_assignment(&waiting, &mut job) {
-            Ok(()) => None,
+            Ok(()) => {
+                if let Some(waiting) = self
+                    .uncommitted_assignments
+                    .early_assignment_for_job_mut(job_id)
+                {
+                    waiting.finished = None;
+                }
+                None
+            }
             Err(reason) => {
                 self.abort_waiting_assignment(job_id, reason);
                 Some(job)
@@ -2558,6 +2787,7 @@ impl SchedulerCore {
     fn builds_with_pending_inputs(&self) -> Vec<(DerivationBuildId, Vec<DerivationId>)> {
         self.uncommitted_assignments
             .iter()
+            .filter(|waiting| !waiting.saving)
             .filter(|waiting| {
                 !self
                     .tracker
@@ -4229,6 +4459,19 @@ impl CoreActor {
             SchedulerMsg::StartLoadedWaitingJobs { job_ids, reply } => {
                 let _ = reply.send(core.start_loaded_waiting_jobs(job_ids));
             }
+            SchedulerMsg::OutputsSavedBeforeInputs {
+                worker,
+                job_id,
+                assignment_id,
+                result,
+            } => core.add_finished_early_build(&worker, &job_id, assignment_id, result),
+            SchedulerMsg::BatchSaveDone {
+                worker,
+                results,
+                reply,
+            } => {
+                let _ = reply.send(core.apply_batch_save_results(&worker, results));
+            }
             SchedulerMsg::CancelInputAssignments { input } => {
                 core.abort_waiting_assignments_for_input(input);
             }
@@ -5344,6 +5587,7 @@ mod tests {
         match receiver.try_recv().ok()? {
             AssignmentMessage::JobAssignment(assignment) => Some(assignment),
             AssignmentMessage::CancelUnstartedJob { .. }
+            | AssignmentMessage::AssignmentsSaved(_)
             | AssignmentMessage::CancelJob { .. }
             | AssignmentMessage::RequestEarlyInputDownload(_)
             | AssignmentMessage::CancelEarlyInputDownloads => None,
@@ -5359,6 +5603,7 @@ mod tests {
                     Some(assignment.job_id().to_owned())
                 }
                 AssignmentMessage::CancelUnstartedJob { .. }
+                | AssignmentMessage::AssignmentsSaved(_)
                 | AssignmentMessage::CancelJob { .. }
                 | AssignmentMessage::RequestEarlyInputDownload(_)
                 | AssignmentMessage::CancelEarlyInputDownloads => None,

@@ -45,17 +45,20 @@ use crate::build_dispatch_writer::{
     BuildDispatchMsg, BuildDispatchWriter, BuildDispatchWriterArgs,
 };
 use crate::messages::{
-    BatchClaimResult, BuildClaim, BuildCompleted, BuildOutputReportReply, BuildStart,
-    CachedNarAddedToStore, ClusterClaim, ContinuationOutcome, DemoteReport, Demotion, GcReport,
-    GcRequest, NarCommit, NarCommitted, QueuedBuildOutput, RecordBatch, RecordReport, RequeueScope,
-    SubstituteLog, Transition, TransitionReport, UpstreamHit,
+    BatchClaimResult, BuildClaim, BuildCompleted, BuildOutputReportReply, BuildSaveResult,
+    BuildStart, CachedNarAddedToStore, ClusterClaim, ContinuationOutcome, DemoteReport, Demotion,
+    FinishedBuildSave, GcReport, GcRequest, NarCommit, NarCommitted, QueuedBuildOutput,
+    RecordBatch, RecordReport, RequeueScope, SubstituteLog, Transition, TransitionReport,
+    UpstreamHit,
 };
 use crate::record;
 use crate::record_writer::{
     EvaluationRecordWriter, EvaluationRecordWriterArgs, PendingWork, RecordWriteJob,
     RecordWriterMsg, job_store_path_hashes,
 };
-use crate::{build_output, claims, continuation, demote, gc, nar, requeue, transition};
+use crate::{
+    build_output, claims, continuation, demote, finished_builds, gc, nar, requeue, transition,
+};
 
 pub const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 /// This budget is the only bound on a caller waiting out the queue ahead of its message.
@@ -85,8 +88,8 @@ const RETRY_DELAYS: [Duration; 4] = [
     Duration::from_secs(10),
     Duration::from_secs(30),
 ];
-const FAILED_BATCH_REPORT_BUDGET: Duration = Duration::from_secs(120);
-const FAILED_BATCH_SINGLE_REPORT_BUDGET: Duration = Duration::from_secs(30);
+pub(crate) const FAILED_BATCH_REPORT_BUDGET: Duration = Duration::from_secs(120);
+pub(crate) const FAILED_BATCH_SINGLE_REPORT_BUDGET: Duration = Duration::from_secs(30);
 /// Half the minimum wait limit for other writers' locks, 2 seconds in `GraphWriterTransactionLimits::for_maintenance_unit`. Longer waits on a record transaction's rows make their statements fail.
 pub const RECORD_TRANSACTION_TIME_TARGET: Duration = Duration::from_secs(1);
 pub const RECORD_ROW_COUNT_RANGE: std::ops::RangeInclusive<usize> = 100..=5000;
@@ -240,6 +243,7 @@ pub enum GraphMsg {
     BuildStarted(BuildStart),
     BuildOutput(QueuedBuildOutput, Reply<BuildOutputReportReply>),
     BuildCompleted(BuildCompleted, Reply<Option<SubstituteLog>>),
+    FinishedBuilds(Vec<FinishedBuildSave>, Reply<Vec<BuildSaveResult>>),
     Flush,
     RunNextMaintenanceUnit,
     RecordWriterIdle,
@@ -264,6 +268,7 @@ impl GraphMsg {
             Self::BuildStarted(..) => "build_started",
             Self::BuildOutput(..) => "build_output",
             Self::BuildCompleted(..) => "build_completed",
+            Self::FinishedBuilds(..) => finished_builds::TRANSACTION_KIND,
             Self::Flush => "flush",
             Self::RunNextMaintenanceUnit => "run_next_maintenance_unit",
             Self::RecordWriterIdle => "record_writer_idle",
@@ -290,6 +295,7 @@ pub struct GraphState {
     build_starts: Vec<BuildStart>,
     build_outputs: Vec<(QueuedBuildOutput, Reply<BuildOutputReportReply>)>,
     build_completions: Vec<(BuildCompleted, Reply<Option<SubstituteLog>>)>,
+    finished_builds: Vec<(Vec<FinishedBuildSave>, Reply<Vec<BuildSaveResult>>)>,
     flush_pending: bool,
     maintenance_work_waiting_behind_foreground_messages: VecDeque<MaintenanceWorkQueueEntry>,
     run_next_maintenance_unit_message_is_queued: bool,
@@ -416,6 +422,7 @@ impl Actor for GraphWriter {
             build_starts: Vec::new(),
             build_outputs: Vec::new(),
             build_completions: Vec::new(),
+            finished_builds: Vec::new(),
             flush_pending: false,
             maintenance_work_waiting_behind_foreground_messages: VecDeque::new(),
             run_next_maintenance_unit_message_is_queued: false,
@@ -529,6 +536,10 @@ fn handle_graph_message(
             }
             GraphMsg::BuildCompleted(completed, reply) => {
                 st.build_completions.push((completed, reply));
+                queue_flush(&myself, st).await?;
+            }
+            GraphMsg::FinishedBuilds(builds, reply) => {
+                st.finished_builds.push((builds, reply));
                 queue_flush(&myself, st).await?;
             }
             GraphMsg::CachedNarAddedToStore(added, reply) => {
@@ -1148,7 +1159,31 @@ async fn flush(myself: &ActorRef<GraphMsg>, st: &mut GraphState) -> Result<(), A
     if !job_completed_reports.is_empty() {
         commit_queued_job_completed_reports(st, job_completed_reports).await;
     }
+    save_queued_finished_builds(st).await;
     Ok(())
+}
+
+async fn save_queued_finished_builds(st: &mut GraphState) {
+    let queued = std::mem::take(&mut st.finished_builds);
+    if queued.is_empty() {
+        return;
+    }
+
+    let (batches, replies): (Vec<_>, Vec<_>) = queued
+        .into_iter()
+        .map(|(builds, reply)| {
+            let count = builds.len();
+            (builds, (count, reply))
+        })
+        .unzip();
+    let builds: Vec<FinishedBuildSave> = batches.into_iter().flatten().collect();
+    let mut results =
+        finished_builds::save_build_batch(&st.ctx, st.health.as_deref(), &st.pending_work, &builds)
+            .await
+            .into_iter();
+    for (count, reply) in replies {
+        let _ = reply.send(Ok(results.by_ref().take(count).collect()));
+    }
 }
 
 fn split_pending_record_commits(
@@ -1689,6 +1724,17 @@ async fn commit_job_completed_reports(
     scoped: &DbContext,
     reports: &[BuildCompleted],
 ) -> anyhow::Result<Vec<SubstituteLog>> {
+    close_completed_dispatched_jobs(scoped, reports).await?;
+    let shared_builds: Vec<DerivationBuildId> =
+        reports.iter().map(|report| report.shared_build).collect();
+    sign_completed_outputs_again(scoped, &shared_builds).await?;
+    complete_or_fail_shared_builds(scoped, &shared_builds).await
+}
+
+pub(crate) async fn close_completed_dispatched_jobs(
+    scoped: &DbContext,
+    reports: &[BuildCompleted],
+) -> anyhow::Result<()> {
     let (dispatched_jobs, received_ats): (Vec<uuid::Uuid>, Vec<chrono::NaiveDateTime>) = reports
         .iter()
         .map(|report| (report.dispatched_job.into_inner(), report.received_at))
@@ -1700,11 +1746,7 @@ async fn commit_job_completed_reports(
                 .bind([dispatched_jobs.into(), received_ats.into()]),
         )
         .await?;
-
-    let shared_builds: Vec<DerivationBuildId> =
-        reports.iter().map(|report| report.shared_build).collect();
-    sign_completed_outputs_again(scoped, &shared_builds).await?;
-    complete_or_fail_shared_builds(scoped, &shared_builds).await
+    Ok(())
 }
 
 async fn sign_completed_outputs_again(
@@ -1744,21 +1786,34 @@ pub(crate) async fn complete_or_fail_shared_builds(
     )
     .await?;
 
-    let still_building: Vec<DerivationBuildId> = scoped
-        .worker_db
-        .query_all_raw(
-            COMMIT_QUEUED_JOB_COMPLETED_REPORTS_STILL_BUILDING.bind([shared_builds.into()]),
-        )
-        .await?
-        .iter()
-        .map(|row| Ok(DerivationBuildId::new(row.try_get::<uuid::Uuid>("", "id")?)))
-        .collect::<Result<_, sea_orm::DbErr>>()?;
+    let still_building = query_builds_still_building(
+        scoped,
+        shared_builds
+            .into_iter()
+            .map(DerivationBuildId::new)
+            .collect(),
+    )
+    .await?;
     let missing =
         find_needed_output_paths_missing_from_store_by_build(&scoped.worker_db, &still_building)
             .await?;
     transition::fail_builds_with_missing_outputs(scoped, missing).await?;
 
     Ok(substitute_logs)
+}
+
+pub(crate) async fn query_builds_still_building(
+    scoped: &DbContext,
+    builds: Vec<DerivationBuildId>,
+) -> Result<Vec<DerivationBuildId>, sea_orm::DbErr> {
+    let builds: Vec<uuid::Uuid> = builds.into_iter().map(|build| build.into_inner()).collect();
+    scoped
+        .worker_db
+        .query_all_raw(COMMIT_QUEUED_JOB_COMPLETED_REPORTS_STILL_BUILDING.bind([builds.into()]))
+        .await?
+        .iter()
+        .map(|row| Ok(DerivationBuildId::new(row.try_get::<uuid::Uuid>("", "id")?)))
+        .collect()
 }
 
 fn split_at_repeated_path(
@@ -1788,32 +1843,38 @@ async fn write_nar_batch(
     Ok((committed, substitute_logs))
 }
 
-async fn write_nar_batch_with_storage_check(
+pub(crate) async fn commit_with_object_check<T, F, Fut>(
     ctx: &DbContext,
+    limits: GraphWriterTransactionLimits,
     commits: &[NarCommit],
-) -> anyhow::Result<WrittenNarBatch> {
+    write: F,
+) -> anyhow::Result<T>
+where
+    F: Fn(DbContext, Arc<nar::UploadKeyExistence>) -> Fut,
+    Fut: Future<Output = anyhow::Result<T>>,
+{
     // Demotion, garbage collection, and the orphan pass of shard repair only run inside the graph writer, and only when the record writer is idle. Only the writer for the commit of a store path can remove the unused uploads of that store path. So the objects found here stay in place until the commit can write their key to a row. Storage can answer while the transaction writes. The transaction can commit only after storage confirms every object.
     let storage_answer = &nar::find_object_keys_in_storage_at_batch_start(ctx, commits)
         .map(Arc::new)
         .shared();
-    let all_uploads = &nar::UploadKeyExistence {
+    let all_uploads = &Arc::new(nar::UploadKeyExistence {
         existing_keys: nar::uploaded_nar_storage_keys(commits).collect(),
         ..Default::default()
-    };
-    let limits = GraphWriterTransactionLimits::for_message_kind("commit_nar");
-    let write = run_transaction_with_savepoint_retry(ctx, limits, move |scoped| async move {
-        let written = write_nar_batch(&scoped, commits, all_uploads).await?;
-        match tokio::time::timeout(MAX_UPLOAD_CONFIRM_WAIT, storage_answer.clone()).await {
-            Ok(found) if found.existing_keys == all_uploads.existing_keys => Ok(written),
-            _ => Err(NarExistenceUnconfirmed.into()),
-        }
     });
-    let (found, written) = futures::join!(storage_answer.clone(), write);
+    let write = &write;
+    let first_attempt =
+        run_transaction_with_savepoint_retry(ctx, limits, move |scoped| async move {
+            let written = write(scoped, Arc::clone(all_uploads)).await?;
+            match tokio::time::timeout(MAX_UPLOAD_CONFIRM_WAIT, storage_answer.clone()).await {
+                Ok(found) if found.existing_keys == all_uploads.existing_keys => Ok(written),
+                _ => Err(NarExistenceUnconfirmed.into()),
+            }
+        });
+    let (found, written) = futures::join!(storage_answer.clone(), first_attempt);
     match written {
         Err(e) if e.is::<NarExistenceUnconfirmed>() => {
-            let found = &found;
-            run_transaction_with_savepoint_retry(ctx, limits, move |scoped| async move {
-                write_nar_batch(&scoped, commits, found).await
+            run_transaction_with_savepoint_retry(ctx, limits, |scoped| {
+                write(scoped, Arc::clone(&found))
             })
             .await
         }
@@ -1829,7 +1890,12 @@ pub(crate) async fn commit_queued_nar_uploads(
     let repeated_path_commits = split_at_repeated_path(&mut queued);
     let (commits, commit_replies): (Vec<NarCommit>, Vec<Reply<NarCommitted>>) =
         queued.into_iter().unzip();
-    let committed = write_nar_batch_with_storage_check(ctx, &commits).await;
+    let limits = GraphWriterTransactionLimits::for_message_kind("commit_nar");
+    let uploads = &commits;
+    let committed = commit_with_object_check(ctx, limits, uploads, |scoped, existing| async move {
+        write_nar_batch(&scoped, uploads, &existing).await
+    })
+    .await;
     record_graph_health(health, &committed);
 
     match committed {
@@ -1837,18 +1903,11 @@ pub(crate) async fn commit_queued_nar_uploads(
             let mut landed: Vec<_> = commits.into_iter().zip(commit_replies).collect();
             let mut deferred = landed.split_off(committed.len());
             deferred.extend(repeated_path_commits);
-            let mut unreferenced = Vec::new();
-            for ((commit, _), outcome) in landed.iter().zip(&committed) {
-                if let Ok(done) = outcome {
-                    unreferenced.extend(
-                        nar::uploaded_object_key_if_unreferenced_and_same_content_kept(
-                            ctx, commit, done,
-                        )
-                        .await,
-                    );
-                }
-            }
-            nar::delete_unreferenced_objects(ctx, unreferenced).await;
+            let saved = landed
+                .iter()
+                .zip(&committed)
+                .filter_map(|((commit, _), outcome)| Some((commit, outcome.as_ref().ok()?)));
+            remove_unreferenced_uploads(ctx, saved).await;
             for (((commit, reply), mut outcome), logs) in
                 landed.into_iter().zip(committed).zip(substitute_logs)
             {
@@ -1865,6 +1924,19 @@ pub(crate) async fn commit_queued_nar_uploads(
             repeated_path_commits
         }
     }
+}
+
+pub(crate) async fn remove_unreferenced_uploads(
+    ctx: &DbContext,
+    saved: impl Iterator<Item = (&NarCommit, &NarCommitted)>,
+) {
+    let mut unreferenced = Vec::new();
+    for (commit, done) in saved {
+        unreferenced.extend(
+            nar::uploaded_object_key_if_unreferenced_and_same_content_kept(ctx, commit, done).await,
+        );
+    }
+    nar::delete_unreferenced_objects(ctx, unreferenced).await;
 }
 
 pub fn derivation_save_failure_user_message(err: &anyhow::Error) -> String {
@@ -1923,7 +1995,7 @@ async fn commit_nars(
     Ok(committed)
 }
 
-async fn record_signatures(
+pub(crate) async fn record_signatures(
     scoped: &DbContext,
     hashes: &[String],
 ) -> anyhow::Result<HashMap<String, Vec<CacheId>>> {
@@ -1944,7 +2016,7 @@ async fn record_signatures(
 }
 
 #[tracing::instrument(level = "debug", skip_all)]
-async fn claim_landed_paths(
+pub(crate) async fn claim_landed_paths(
     scoped: &DbContext,
     commits: &[NarCommit],
     committed: &mut [anyhow::Result<NarCommitted>],

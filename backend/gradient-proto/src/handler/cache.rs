@@ -10,7 +10,9 @@ use std::sync::Arc;
 
 use gradient_db::CacheDb;
 use gradient_db::metrics::cache_traffic::StorePathReader;
-use gradient_db::store_path_content_variant_reader_choice::StorePathContentVariantReader;
+use gradient_db::store_path_content_variant_reader_choice::{
+    SharedBuildProjectInputHashes, StorePathContentVariantReader, read_allowed_input_copies,
+};
 use gradient_pool::{AllowedJobs, WorkerJob};
 use gradient_storage::NarStore;
 use gradient_types::ids::{CacheId, CacheUpstreamId, CachedPathId, ProjectId};
@@ -910,41 +912,24 @@ async fn read_trusted_input_entries(
     requests: &[SharedBuildRequest],
     parsed: &[Vec<(StorePath, &str)>],
 ) -> Result<TrustedInputEntries, DbErr> {
-    let mut trusted = HashMap::new();
-    if handles.db.config.trust.isolate_projects {
-        for (request, paths) in requests.iter().zip(parsed) {
-            let hashes: Vec<String> = paths
+    let requests: Vec<SharedBuildProjectInputHashes> = requests
+        .iter()
+        .zip(parsed)
+        .map(|(request, paths)| SharedBuildProjectInputHashes {
+            derivation_build: request.derivation_build,
+            project: request.project,
+            hashes: paths
                 .iter()
                 .map(|(stored, _)| stored.hash().to_owned())
-                .collect();
-            trusted.extend(
-                gradient_db::store_path_content_variant_reader_choice::highest_ranked_trusted_content_variant_by_store_path_hash_for_project(
-                    &handles.cache_db,
-                    request.project,
-                    &hashes,
-                )
-                .await?
-                .into_iter()
-                .map(|(hash, row)| ((request.derivation_build, hash), row)),
-            );
-        }
-    } else {
-        let wanted: Vec<(DerivationBuildId, String)> = requests
-            .iter()
-            .zip(parsed)
-            .flat_map(|(request, paths)| {
-                paths
-                    .iter()
-                    .map(|(stored, _)| (request.derivation_build, stored.hash().to_owned()))
-            })
-            .collect();
-        trusted = gradient_db::store_path_content_variant_reader_choice::fetch_best_stored_build_input_copies_for_shared_build_store_path_hashes(
-            &handles.cache_db,
-            &wanted,
-        )
-        .await?;
-    }
-    Ok(trusted)
+                .collect(),
+        })
+        .collect();
+    read_allowed_input_copies(
+        &handles.cache_db,
+        handles.db.config.trust.isolate_projects,
+        &requests,
+    )
+    .await
 }
 
 pub(super) async fn query_committed_input_cache_paths_for_builds(

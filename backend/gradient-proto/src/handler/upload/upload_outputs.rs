@@ -23,10 +23,13 @@ use gradient_wire::types::{UploadMetadata, UploadOutcome, UploadedNar};
 use super::super::SessionHandles;
 use super::super::inbound::{ActiveJobs, UploadAssignment};
 use super::super::nar::NarUploadWorkerSession;
+use gradient_scheduler::early_build_result::OutputSaveState;
+
+use super::super::nar::announce_stored_nar;
 use super::commit::{
     CommittedUpload, borrow_client_claimed_nar_upload_fields, cache_index_record_failed_outcome,
     check_nar_upload_metadata_and_map_to_stored_form, ensure_nar_fits_free_storage,
-    record_nar_with_credentials, rejected, remove_orphan_nars,
+    record_nar_with_credentials, rejected, remove_orphan_nars, unrecorded_output,
     upload_outcome_for_nar_verification_error,
 };
 use super::nar_key;
@@ -73,8 +76,22 @@ impl UploadTask {
             outputs_reported,
             ..
         } = assignment;
+        let unrecorded = stored
+            .iter()
+            .map(|nar| unrecorded_output(&nar.store_path, &nar.stated, &nar.verified))
+            .collect();
+        if let (Some(result), Some(id)) = (outputs_reported.add_stored_outputs(unrecorded), id) {
+            self.scheduler
+                .outputs_saved_before_inputs(&self.peer_id, &job_id, id, result)
+                .await;
+        }
         match outputs_reported.wait_until_write_allowed().await {
-            Ok(()) => rejected.extend(self.index_bundle_nars(&job_id, id, stored).await),
+            Ok(save_state) => {
+                rejected.extend(
+                    self.index_bundle_nars(&job_id, id, stored, &save_state)
+                        .await,
+                );
+            }
             Err(reason) => {
                 let keys = stored.iter().map(|nar| nar.key.clone()).collect();
                 remove_orphan_nars(&self.handles.graph, keys).await;
@@ -93,10 +110,8 @@ impl UploadTask {
         job_id: &str,
         assignment_id: Option<DispatchedJobId>,
         stored: Vec<CheckedNar>,
+        save_state: &OutputSaveState,
     ) -> Vec<(String, String)> {
-        if stored.is_empty() {
-            return Vec::new();
-        }
         let worker = NarUploadWorkerSession {
             scheduler: &self.scheduler,
             worker_id: &self.peer_id,
@@ -104,6 +119,23 @@ impl UploadTask {
             dispatched_job: assignment_id,
             fork_evaluation_id: self.active.unapproved_fork_evaluation_id(job_id),
         };
+        let mut rejected = Vec::new();
+        let mut unrecorded = Vec::with_capacity(stored.len());
+        for nar in stored {
+            let Some(signed) = save_state.signed_caches(&nar.store_path) else {
+                unrecorded.push(nar);
+                continue;
+            };
+            let announced =
+                announce_stored_nar(&self.handles.db, &worker, &nar.store_path, signed).await;
+            if let Err(error) = announced {
+                let outcome = cache_index_record_failed_outcome(&nar.store_path, error);
+                rejected.extend(rejection_reason(outcome).map(|reason| (nar.store_path, reason)));
+            }
+        }
+        if unrecorded.is_empty() {
+            return rejected;
+        }
         let credentials = match find_worker_credentials_for_project_job(
             &self.handles.db.worker_db,
             worker.worker_id,
@@ -113,16 +145,14 @@ impl UploadTask {
         {
             Ok(credentials) => credentials,
             Err(e) => {
-                return stored
-                    .into_iter()
-                    .filter_map(|nar| {
-                        let outcome = cache_index_record_failed_outcome(&nar.store_path, &e);
-                        rejection_reason(outcome).map(|reason| (nar.store_path, reason))
-                    })
-                    .collect();
+                rejected.extend(unrecorded.into_iter().filter_map(|nar| {
+                    let outcome = cache_index_record_failed_outcome(&nar.store_path, &e);
+                    rejection_reason(outcome).map(|reason| (nar.store_path, reason))
+                }));
+                return rejected;
             }
         };
-        let records = stored.iter().map(|nar| {
+        let records = unrecorded.iter().map(|nar| {
             let (worker, credentials) = (&worker, credentials.clone());
             async move {
                 let outcome = record_nar_with_credentials(
@@ -137,11 +167,9 @@ impl UploadTask {
                 rejection_reason(outcome).map(|reason| (nar.store_path.clone(), reason))
             }
         });
-        futures::future::join_all(records)
-            .await
-            .into_iter()
-            .flatten()
-            .collect()
+        let refused = futures::future::join_all(records).await;
+        rejected.extend(refused.into_iter().flatten());
+        rejected
     }
 
     async fn verify_nar(

@@ -19,6 +19,7 @@ mod demote;
 pub mod derivation_closure_input_addressed_output_verification;
 mod exec;
 pub mod fill_library_store_paths;
+mod finished_builds;
 mod gc;
 mod known;
 mod nar;
@@ -439,6 +440,21 @@ impl Graph {
             return Ok(BuildOutputReportReply::default());
         }
         self.call(|reply| GraphMsg::BuildOutput(report, reply))
+            .await
+    }
+
+    pub async fn commit_builds(
+        &self,
+        builds: Vec<FinishedBuildSave>,
+    ) -> anyhow::Result<Vec<BuildSaveResult>> {
+        #[cfg(feature = "stub")]
+        if self.stub {
+            return Ok(builds
+                .iter()
+                .map(|_| BuildSaveResult::Saved(CommittedBuild { nars: Vec::new() }))
+                .collect());
+        }
+        self.call(|reply| GraphMsg::FinishedBuilds(builds, reply))
             .await
     }
 

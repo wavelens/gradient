@@ -5,7 +5,7 @@
  */
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use gradient_types::events::{build, evaluation};
@@ -23,6 +23,9 @@ use tracing::{debug, info, trace, warn};
 use gradient_pool::session_port::SessionSignal;
 use gradient_scheduler::actor::{WorkerCapabilities, WorkerMetrics};
 use gradient_scheduler::cluster::Failure;
+use gradient_scheduler::early_build_result::{
+    EarlyBuildResult, OutputSaveState, UnrecordedOutput, WorkerBuildReport,
+};
 use gradient_scheduler::jobs::{Assignment, PendingJob, Reattached};
 use gradient_scheduler::reclaim::JobWaitingForNodes;
 use gradient_scheduler::{ReportedTimeline, Scheduler};
@@ -71,23 +74,41 @@ pub(crate) struct ActiveJob {
     pub input_closure_set: StorePathInputClosureHashes,
     pub drv_probe_words: Vec<[u64; 2]>,
     pub cache_full_refusal: bool,
-    pub outputs_reported: Option<watch::Sender<bool>>,
+    pub early_build_result: Option<Arc<EarlyBuildResult>>,
+}
+
+impl ActiveJob {
+    fn is_saved_with_build(&self) -> bool {
+        self.early_build_result
+            .as_ref()
+            .is_some_and(|result| result.is_saved_with_build())
+    }
 }
 
 #[derive(Default)]
-pub(crate) struct OutputWatch(Option<watch::Receiver<bool>>);
+pub(crate) struct OutputWatch(Option<(Weak<EarlyBuildResult>, watch::Receiver<OutputSaveState>)>);
 
 impl OutputWatch {
     pub(crate) fn must_wait(&self) -> bool {
-        self.0.as_ref().is_some_and(|reported| !*reported.borrow())
+        self.0
+            .as_ref()
+            .is_some_and(|(_, save_state)| save_state.borrow().is_undecided())
     }
 
-    pub(crate) async fn wait_until_write_allowed(self) -> Result<(), String> {
-        let Some(mut reported) = self.0 else {
-            return Ok(());
+    pub(crate) fn add_stored_outputs(
+        &self,
+        outputs: Vec<UnrecordedOutput>,
+    ) -> Option<Arc<EarlyBuildResult>> {
+        let result = self.0.as_ref()?.0.upgrade()?;
+        result.add_outputs(outputs).then_some(result)
+    }
+
+    pub(crate) async fn wait_until_write_allowed(self) -> Result<OutputSaveState, String> {
+        let Some((_, mut save_state)) = self.0 else {
+            return Ok(OutputSaveState::RecordedByUpload);
         };
-        match reported.wait_for(|reported| *reported).await {
-            Ok(_) => Ok(()),
+        match save_state.wait_for(|state| !state.is_undecided()).await {
+            Ok(decided) => Ok(decided.clone()),
             Err(_) => Err(JOB_ENDED_BEFORE_OUTPUT_REPORT.to_owned()),
         }
     }
@@ -400,16 +421,19 @@ impl ActiveJobs {
             };
         };
         let sent_by_older_worker =
-            stated_assignment_id.is_empty() && job.outputs_reported.is_none();
+            stated_assignment_id.is_empty() && job.early_build_result.is_none();
         if !sent_by_older_worker && stated_assignment_id.parse() != Ok(job.assignment_id) {
             let reason = UPLOAD_FROM_EARLIER_ASSIGNMENT.to_owned();
             return Err(UploadOutcome::Retry { reason });
         }
-        if built_before_input_confirmation && job.outputs_reported.is_none() {
+        if built_before_input_confirmation && job.early_build_result.is_none() {
             let reason = EARLY_UPLOAD_WITHOUT_ASSIGNMENT.to_owned();
             return Err(UploadOutcome::EarlyUploadLimitReached { reason });
         }
-        let outputs_reported = job.outputs_reported.as_ref().map(watch::Sender::subscribe);
+        let outputs_reported = job
+            .early_build_result
+            .as_ref()
+            .map(|result| (Arc::downgrade(result), result.subscribe()));
         Ok(UploadAssignment {
             job_id,
             project: job.pending.project_id(),
@@ -421,15 +445,37 @@ impl ActiveJobs {
     pub(crate) fn record_waiting_uploads(&self, job_id: &str, assignment_id: DispatchedJobId) {
         if let Some(job) = self.0.lock().get(job_id)
             && job.assignment_id == assignment_id
-            && let Some(reported) = &job.outputs_reported
+            && let Some(result) = &job.early_build_result
         {
-            reported.send_replace(true);
+            result.record_by_upload();
         }
+    }
+
+    fn add_early_build_report(
+        &self,
+        job_id: &str,
+        assignment_id: DispatchedJobId,
+        report: WorkerBuildReport,
+    ) -> Option<Arc<EarlyBuildResult>> {
+        let result = self
+            .0
+            .lock()
+            .get(job_id)
+            .filter(|job| job.assignment_id == assignment_id)?
+            .early_build_result
+            .clone()?;
+        result.add_report(report).then_some(result)
+    }
+
+    fn is_saved_with_build(&self, job_id: &str, stated_assignment_id: &str) -> bool {
+        self.0.lock().get(job_id).is_some_and(|job| {
+            job.is_saved_with_build() && stated_assignment_id.parse() == Ok(job.assignment_id)
+        })
     }
 
     pub(crate) fn cancel_waiting_uploads(&self) {
         for job in self.0.lock().values_mut() {
-            job.outputs_reported = None;
+            job.early_build_result = None;
         }
     }
 
@@ -645,7 +691,7 @@ impl ActiveJobs {
                     input_closure_set: Default::default(),
                     drv_probe_words: Vec::new(),
                     cache_full_refusal: false,
-                    outputs_reported: None,
+                    early_build_result: None,
                 },
             );
         }
@@ -655,6 +701,7 @@ impl ActiveJobs {
         self.0
             .lock()
             .iter()
+            .filter(|(_, job)| !job.is_saved_with_build())
             .map(|(id, job)| gradient_scheduler::jobs::Reattached {
                 job_id: id.clone(),
                 assignment_id: job.assignment_id,
@@ -876,6 +923,29 @@ impl<'a> InboundContext<'a> {
                 update,
                 update_number,
             } => {
+                if self.active.is_saved_with_build(&job_id, &assignment_id) {
+                    return true;
+                }
+                let (update, finished_result) = match update {
+                    JobUpdateKind::EarlyBuildOutput {
+                        outputs,
+                        metrics,
+                        inputs,
+                    } => {
+                        let report = WorkerBuildReport {
+                            outputs,
+                            metrics,
+                            inputs,
+                            received_at: gradient_types::now(),
+                        };
+                        let result = assignment_id.parse().ok().and_then(|assignment_id| {
+                            self.active
+                                .add_early_build_report(&job_id, assignment_id, report)
+                        });
+                        (JobUpdateKind::Stage(BuildStage::Upload), result)
+                    }
+                    update => (update, None),
+                };
                 if update_number == 0 {
                     let succeeded = match update {
                         JobUpdateKind::Stage(BuildStage::Upload) => Some(true),
@@ -894,6 +964,16 @@ impl<'a> InboundContext<'a> {
                             )
                             .await
                     {
+                        if let Some(result) = finished_result {
+                            self.scheduler
+                                .outputs_saved_before_inputs(
+                                    self.peer_id,
+                                    &job_id,
+                                    assignment_id,
+                                    result,
+                                )
+                                .await;
+                        }
                         return true;
                     }
                     match self.owned(&job_id, &assignment_id).await {
@@ -922,7 +1002,9 @@ impl<'a> InboundContext<'a> {
                 paths_done,
                 paths_total,
             } => {
-                if self.owns(&job_id, &assignment_id).await {
+                if !self.active.is_saved_with_build(&job_id, &assignment_id)
+                    && self.owns(&job_id, &assignment_id).await
+                {
                     let progress = BuildProgress {
                         phase: build_progress_phase(phase),
                         bytes_done,
@@ -954,6 +1036,10 @@ impl<'a> InboundContext<'a> {
                 self.forget_uploads(&job_id, assignment_id.parse().ok(), uploads)
                     .await;
                 let logs_flushed = self.logs.finished(self.log_target(&job_id));
+                if self.active.is_saved_with_build(&job_id, &assignment_id) {
+                    self.on_saved_build_completed(&job_id, report);
+                    return true;
+                }
                 let assignment_id = match self.owned_final_job(&job_id, &assignment_id).await {
                     Ok(Some(assignment_id)) => assignment_id,
                     Ok(None) => return true,
@@ -984,6 +1070,10 @@ impl<'a> InboundContext<'a> {
                 self.forget_uploads(&job_id, assignment_id.parse().ok(), uploads)
                     .await;
                 let logs_flushed = self.logs.finished(self.log_target(&job_id));
+                if self.active.is_saved_with_build(&job_id, &assignment_id) {
+                    self.on_saved_build_completed(&job_id, report);
+                    return true;
+                }
                 let assignment_id = match self.owned_final_job(&job_id, &assignment_id).await {
                     Ok(Some(assignment_id)) => assignment_id,
                     Ok(None) => return true,
@@ -2064,6 +2154,13 @@ impl<'a> InboundContext<'a> {
         }
     }
 
+    fn on_saved_build_completed(&self, job_id: &str, report: ReportedTimeline) {
+        if let Some(job) = self.active.remove(job_id) {
+            self.scheduler
+                .handle_saved_build_completed(job.assignment_id, report);
+        }
+    }
+
     async fn on_draining(&mut self) {
         info!(peer_id = %self.peer_id, "worker draining");
         self.scheduler.mark_worker_draining(self.peer_id).await;
@@ -2777,7 +2874,7 @@ mod full_cache_refusal_tests {
             input_closure_set: Default::default(),
             drv_probe_words: Vec::new(),
             cache_full_refusal: false,
-            outputs_reported: None,
+            early_build_result: None,
         }
     }
 
@@ -2861,7 +2958,7 @@ pub(in crate::handler) mod fixture {
             input_closure_set: Default::default(),
             drv_probe_words: Vec::new(),
             cache_full_refusal: false,
-            outputs_reported: None,
+            early_build_result: None,
         };
         let active = ActiveJobs::from(HashMap::from([
             ("member".to_owned(), job(Some(attempt))),
@@ -2884,7 +2981,7 @@ pub(in crate::handler) mod fixture {
             input_closure_set: Default::default(),
             drv_probe_words: Vec::new(),
             cache_full_refusal: false,
-            outputs_reported: None,
+            early_build_result: None,
         };
         let active = ActiveJobs::from(HashMap::from([
             ("build".to_owned(), job(pending_build(shared_build))),
@@ -2908,7 +3005,7 @@ pub(in crate::handler) mod fixture {
             input_closure_set: Default::default(),
             drv_probe_words: Vec::new(),
             cache_full_refusal: false,
-            outputs_reported: None,
+            early_build_result: None,
         };
         let input_closure_set_for_job_id = |active: &ActiveJobs, job_id: &str| match active
             .store_path_content_variant_reader_for_job(job_id, false)
@@ -2961,7 +3058,7 @@ pub(in crate::handler) mod fixture {
                 input_closure_set: Default::default(),
                 drv_probe_words: Vec::new(),
                 cache_full_refusal: false,
-                outputs_reported: None,
+                early_build_result: None,
             },
         )]));
 
@@ -2985,7 +3082,7 @@ pub(in crate::handler) mod fixture {
             input_closure_set: Default::default(),
             drv_probe_words: Vec::new(),
             cache_full_refusal: false,
-            outputs_reported: None,
+            early_build_result: None,
         };
         let active = ActiveJobs::from(HashMap::from([
             (JOB.to_owned(), job()),
@@ -3076,7 +3173,7 @@ pub(in crate::handler) mod fixture {
             input_closure_set: Default::default(),
             drv_probe_words: Vec::new(),
             cache_full_refusal: false,
-            outputs_reported: None,
+            early_build_result: None,
         };
         let project = ProjectId::now_v7();
         let active = ActiveJobs::from(HashMap::from([
@@ -3239,7 +3336,7 @@ pub(in crate::handler) mod fixture {
                 input_closure_set: Default::default(),
                 drv_probe_words: Vec::new(),
                 cache_full_refusal: false,
-                outputs_reported: Some(watch::Sender::new(false)),
+                early_build_result: Some(Arc::default()),
             },
         )]))
     }
@@ -3284,7 +3381,10 @@ pub(in crate::handler) mod fixture {
         ctx.handle(report(assignment_id, output()), uploads).await;
         assert!(!waiting.must_wait());
         drop(session.active.remove(JOB));
-        assert_eq!(waiting.wait_until_write_allowed().await, Ok(()));
+        assert!(matches!(
+            waiting.wait_until_write_allowed().await,
+            Ok(OutputSaveState::RecordedByUpload)
+        ));
     }
 
     pub(in crate::handler) fn job_assignment(
@@ -3385,7 +3485,7 @@ pub(in crate::handler) mod fixture {
                     input_closure_set: Default::default(),
                     drv_probe_words: Vec::new(),
                     cache_full_refusal: false,
-                    outputs_reported: None,
+                    early_build_result: None,
                 },
             )]));
             let (uploads, admitted) = make_empty_upload_session_for_test(state);
@@ -3511,7 +3611,7 @@ mod assignment_response_tests {
                 input_closure_set: Default::default(),
                 drv_probe_words: Vec::new(),
                 cache_full_refusal: false,
-                outputs_reported: None,
+                early_build_result: None,
             },
         )]));
 
@@ -3580,7 +3680,7 @@ mod assignment_response_tests {
                 input_closure_set: Default::default(),
                 drv_probe_words: Vec::new(),
                 cache_full_refusal: false,
-                outputs_reported: None,
+                early_build_result: None,
             },
         )]));
 
@@ -3695,7 +3795,7 @@ mod assignment_response_tests {
                 input_closure_set: Default::default(),
                 drv_probe_words: Vec::new(),
                 cache_full_refusal: false,
-                outputs_reported: None,
+                early_build_result: None,
             },
         )]));
         let mut events = state.events.subscribe();
@@ -3833,7 +3933,7 @@ mod assignment_response_tests {
                 input_closure_set: Default::default(),
                 drv_probe_words: Vec::new(),
                 cache_full_refusal: false,
-                outputs_reported: None,
+                early_build_result: None,
             },
         )]));
         let mut events = state.events.subscribe();
@@ -3902,7 +4002,7 @@ mod assignment_response_tests {
             input_closure_set: Default::default(),
             drv_probe_words: Vec::new(),
             cache_full_refusal: false,
-            outputs_reported: None,
+            early_build_result: None,
         };
         let active = ActiveJobs::from(HashMap::from([
             ("member-a".to_owned(), member(pending.clone())),
@@ -3969,7 +4069,7 @@ mod assignment_response_tests {
                 input_closure_set: Default::default(),
                 drv_probe_words: Vec::new(),
                 cache_full_refusal: false,
-                outputs_reported: None,
+                early_build_result: None,
             },
         )]));
 
@@ -4735,7 +4835,7 @@ mod assignment_response_tests {
                 input_closure_set: Default::default(),
                 drv_probe_words: Vec::new(),
                 cache_full_refusal: false,
-                outputs_reported: None,
+                early_build_result: None,
             },
         )]));
         session.register_test_worker_with_job().await;
@@ -5106,7 +5206,7 @@ mod exec_report_tests {
                 input_closure_set: Default::default(),
                 drv_probe_words: Vec::new(),
                 cache_full_refusal: false,
-                outputs_reported: None,
+                early_build_result: None,
             },
         );
 
@@ -5284,7 +5384,7 @@ mod exec_report_tests {
                     input_closure_set: Default::default(),
                     drv_probe_words: Vec::new(),
                     cache_full_refusal: false,
-                    outputs_reported: None,
+                    early_build_result: None,
                 },
             );
         }
@@ -5961,7 +6061,7 @@ mod eval_shard_request_tests {
             input_closure_set: Default::default(),
             drv_probe_words: Vec::new(),
             cache_full_refusal: false,
-            outputs_reported: None,
+            early_build_result: None,
         };
         let open_assignment = std::collections::BTreeMap::from([(
             "id",
@@ -6176,7 +6276,7 @@ mod eval_cache_pull_tests {
                 input_closure_set: Default::default(),
                 drv_probe_words: Vec::new(),
                 cache_full_refusal: false,
-                outputs_reported: None,
+                early_build_result: None,
             },
         );
         let (ctx, _uploads) = session.split();
@@ -6206,7 +6306,7 @@ mod eval_cache_pull_tests {
                 input_closure_set: Default::default(),
                 drv_probe_words: Vec::new(),
                 cache_full_refusal: false,
-                outputs_reported: None,
+                early_build_result: None,
             },
         );
         let (ctx, _uploads) = session.split();

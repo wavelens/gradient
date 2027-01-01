@@ -47,6 +47,7 @@ use gradient_wire::types::{
     BuildProgressPhase, BuildStage, DerivationMetaReport, EvalShardOutcome, EvalShardSpec,
     FinishedShard, GrantTarget, ImportOutcome, InputOutcome, NixChannelInputPinned, Realisation,
     SegmentFetch, SegmentSource, UploadMetadata, UploadObject, UrlWithSecretQuery,
+    WorkerBuildInput,
 };
 #[cfg(feature = "exec")]
 use gradient_wire::types::{EXEC_METRICS_SINCE, ExecMetrics};
@@ -789,9 +790,18 @@ impl JobUpdater {
         self.send_update(JobUpdateKind::Stage(stage)).await
     }
 
-    pub(crate) async fn report_end_of_early_build(&self) -> Result<()> {
-        self.send_update_before_commit(JobUpdateKind::Stage(BuildStage::Upload))
-            .await
+    pub(crate) async fn report_early_build_output(
+        &self,
+        outputs: Vec<BuildOutput>,
+        metrics: BuildMetrics,
+        inputs: Vec<WorkerBuildInput>,
+    ) -> Result<()> {
+        self.send_update_before_commit(JobUpdateKind::EarlyBuildOutput {
+            outputs,
+            metrics: Some(metrics),
+            inputs,
+        })
+        .await
     }
 
     pub(crate) async fn report_early_build_failure(&self) -> Result<()> {

@@ -14,6 +14,7 @@ pub mod cluster;
 pub mod connection_failures;
 pub mod drained_workers;
 pub mod draining;
+pub mod early_build_result;
 pub mod eval;
 pub mod eval_split;
 pub mod exec_job;
@@ -74,7 +75,9 @@ use gradient_types::*;
 use gradient_util::telemetry::{MinuteStats, STATS};
 use ractor::{Actor, ActorCell, ActorRef, RpcReplyPort, SpawnErr};
 
-use actor::{CALL_TIMEOUT, CoreActor, CoreArgs, Counts, SchedulerMsg};
+use actor::{
+    CALL_TIMEOUT, CoreActor, CoreArgs, Counts, SchedulerMsg, StartedBuildsAndFinishedBatches,
+};
 use cluster::ClusterAttempts;
 use job_handlers::timeline::TimelineBatchWriter;
 use jobs::JobHolderAnswer;
@@ -596,10 +599,19 @@ impl Scheduler {
     pub(crate) async fn start_loaded_waiting_jobs(
         &self,
         job_ids: Vec<String>,
-    ) -> Vec<jobs::PendingComputeJob> {
-        self.call(|reply| SchedulerMsg::StartLoadedWaitingJobs { job_ids, reply })
+    ) -> (Vec<jobs::PendingComputeJob>, Vec<DerivationBuildId>) {
+        let StartedBuildsAndFinishedBatches {
+            started,
+            saving,
+            finished,
+        } = self
+            .call(|reply| SchedulerMsg::StartLoadedWaitingJobs { job_ids, reply })
             .await
-            .unwrap_or_default()
+            .unwrap_or_default();
+        for batch in finished {
+            self.save_finished_builds(batch);
+        }
+        (started, saving)
     }
 
     pub(crate) async fn abort_waiting_assignment(&self, job_id: &str, reason: &'static str) {

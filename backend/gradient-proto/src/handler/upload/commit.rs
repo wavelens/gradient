@@ -17,6 +17,7 @@ use gradient_db::store_path_content_variant_trust::{
 use gradient_db::{DbContext, WorkerDb};
 use gradient_graph::{GcRequest, Graph};
 use gradient_scheduler::Scheduler;
+use gradient_scheduler::early_build_result::UnrecordedOutput;
 use gradient_storage::admission::{ObjectKey, UploadPermit, UploadReservation};
 use gradient_storage::eval_cache_segment::CheckedEvalCacheFingerprint;
 use gradient_storage::{
@@ -38,7 +39,9 @@ use tracing::warn;
 
 use super::super::SessionHandles;
 use super::super::inbound::{ActiveJobs, OutputWatch};
-use super::super::nar::{NarUploadRecord, NarUploadWorkerSession, mark_nar_stored};
+use super::super::nar::{
+    NarUploadRecord, NarUploadWorkerSession, announce_stored_nar, mark_nar_stored,
+};
 use super::super::socket::{ProtoWriter, send_server_msg};
 use super::super::store_paths::{check_nar_upload_metadata, unmapped_project};
 use super::output_bytes::OutputByteReservation;
@@ -117,9 +120,20 @@ pub(super) async fn run(c: Commit) {
     let mut permit = c.permit;
     permit.release_budget();
     let permit = (!c.outputs_reported.must_wait()).then_some(permit);
+    if let Ok((Some(stated), UploadPlacementResult::Nar(verified))) = &placed
+        && let UploadObject::Nar { store_path } = &object
+        && let Some(assignment_id) = c.dispatched_job
+        && let Some(result) = c
+            .outputs_reported
+            .add_stored_outputs(vec![unrecorded_output(store_path, stated, verified)])
+    {
+        c.scheduler
+            .outputs_saved_before_inputs(&c.peer_id, &c.job_id, assignment_id, result)
+            .await;
+    }
     let placed = match placed {
         Ok(placed) => match c.outputs_reported.wait_until_write_allowed().await {
-            Ok(()) => Ok(placed),
+            Ok(save_state) => Ok((placed, save_state)),
             Err(reason) => {
                 if let (ObjectKey::Nar(hash), UploadPlacementResult::Nar(facts)) =
                     (&c.key, &placed.1)
@@ -134,7 +148,7 @@ pub(super) async fn run(c: Commit) {
         Err(outcome) => Err(outcome),
     };
     let outcome = match placed {
-        Ok((stated, placement)) => {
+        Ok(((stated, placement), save_state)) => {
             let worker = NarUploadWorkerSession {
                 scheduler: &c.scheduler,
                 worker_id: &c.peer_id,
@@ -142,16 +156,31 @@ pub(super) async fn run(c: Commit) {
                 dispatched_job: c.dispatched_job,
                 fork_evaluation_id: c.fork_evaluation_id,
             };
-            record(
-                &c.handles,
-                c.segment_cache,
-                &object,
-                &c.metadata,
-                stated.as_ref(),
-                placement,
-                &worker,
-            )
-            .await
+            let saved_nar = match &object {
+                UploadObject::Nar { store_path } => save_state
+                    .signed_caches(store_path)
+                    .map(|signed| (store_path, signed)),
+                _ => None,
+            };
+            if let Some((store_path, signed)) = saved_nar {
+                announce_stored_nar(&c.handles.db, &worker, store_path, signed)
+                    .await
+                    .map_or_else(
+                        |error| cache_index_record_failed_outcome(store_path, error),
+                        |()| UploadOutcome::Ok,
+                    )
+            } else {
+                record(
+                    &c.handles,
+                    c.segment_cache,
+                    &object,
+                    &c.metadata,
+                    stated.as_ref(),
+                    placement,
+                    &worker,
+                )
+                .await
+            }
         }
         Err(outcome) => outcome,
     };
@@ -172,6 +201,20 @@ pub(super) async fn run(c: Commit) {
         },
     )
     .await;
+}
+
+pub(super) fn unrecorded_output(
+    store_path: &str,
+    stated: &CheckedUploadedStorePathReferencesDeriverAndContentAddress,
+    verified: &ServerComputedNarAndCompressedFileHashesAndSizes,
+) -> UnrecordedOutput {
+    UnrecordedOutput {
+        store_path: store_path.to_owned(),
+        verified: verified.clone(),
+        references: stated.references().to_vec(),
+        deriver: stated.deriver().map(str::to_owned),
+        ca: stated.checked_content_address_text().map(str::to_owned),
+    }
 }
 
 pub(super) async fn remove_orphan_nars(graph: &Graph, object_storage_keys: Vec<String>) {
@@ -955,7 +998,7 @@ pub(super) mod tests {
                 input_closure_set: Default::default(),
                 drv_probe_words: Vec::new(),
                 cache_full_refusal: false,
-                outputs_reported: None,
+                early_build_result: None,
             },
         );
         let (_session, permit) = granted_permit(&state).await;

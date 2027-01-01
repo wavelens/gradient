@@ -1102,7 +1102,9 @@ impl SchedulerJobEvents {
                     error!(%peer_id, %job_id, error = %e, "handle_build_output failed");
                 }
             }
-            JobUpdateKind::Compressing | JobUpdateKind::EarlyBuildFailed => {}
+            JobUpdateKind::Compressing
+            | JobUpdateKind::EarlyBuildFailed
+            | JobUpdateKind::EarlyBuildOutput { .. } => {}
             JobUpdateKind::SbomEvalReport(reports) => {
                 scheduler
                     .persist_derivation_meta_reports(peer_id, job_id, &reports)

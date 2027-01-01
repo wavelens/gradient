@@ -20,7 +20,7 @@ use gradient_wire::messages::{BuildFailureKind, ClusterMembership, ServerMessage
 use gradient_wire::types::{BuildSpec, CachedPath, GradientCapabilities, Job};
 use ractor::ActorRef;
 use sea_orm::DbErr;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 use tracing::{Instrument as _, debug_span, info, warn};
 
@@ -92,6 +92,18 @@ pub(super) async fn claim_and_assign_jobs(
         for message in batch {
             match message {
                 AssignmentMessage::JobAssignment(assignment) => picked.push(assignment),
+                AssignmentMessage::AssignmentsSaved(saved) => {
+                    if !send_batch_inputs_committed(
+                        &session,
+                        &mut committed_cache_retry_tasks,
+                        saved,
+                    )
+                    .await
+                    {
+                        session.session_actor.stop(Some("write failed".into()));
+                        return;
+                    }
+                }
                 AssignmentMessage::CancelUnstartedJob { job_id, reason } => {
                     if !claim_and_send_assignments(
                         &session,
@@ -353,8 +365,7 @@ async fn send_assign_job_with_capabilities(
             input_closure_set: Default::default(),
             drv_probe_words,
             cache_full_refusal: false,
-            outputs_reported: (!uncommitted_input_paths.is_empty())
-                .then(|| watch::Sender::new(false)),
+            early_build_result: (!uncommitted_input_paths.is_empty()).then(Arc::default),
         },
     );
     let sent = send_job_with_credentials(
@@ -835,7 +846,7 @@ mod tests {
                 input_closure_set: Default::default(),
                 drv_probe_words: Vec::new(),
                 cache_full_refusal: false,
-                outputs_reported: None,
+                early_build_result: None,
             },
         );
     }
@@ -864,7 +875,7 @@ mod tests {
                 input_closure_set: Default::default(),
                 drv_probe_words: Vec::new(),
                 cache_full_refusal: false,
-                outputs_reported: None,
+                early_build_result: None,
             },
         )]));
         let (session, mut sent) = make_dispatch_session(TestState::new(), active).await;
@@ -1076,7 +1087,7 @@ mod tests {
                 input_closure_set: Default::default(),
                 drv_probe_words: Vec::new(),
                 cache_full_refusal: false,
-                outputs_reported: None,
+                early_build_result: None,
             },
         )]));
         let (session, mut sent) = make_dispatch_session(TestState::new(), active).await;

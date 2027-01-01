@@ -16,8 +16,8 @@ use gradient_types::ids::ProjectId;
 use gradient_types::{MappingError, StorePathMapper};
 use gradient_wire::messages::{BuildFailureKind, ClientMessage, ServerMessage};
 use gradient_wire::types::{
-    BuildSpec, CachedPath, EvalShardOutcome, FlakeSource, ImportOutcome, InputOutcome, Job,
-    JobUpdateKind, Realisation, StepResult, UploadMetadata, UploadObject,
+    BuildOutput, BuildSpec, CachedPath, EvalShardOutcome, FlakeSource, ImportOutcome, InputOutcome,
+    Job, JobUpdateKind, Realisation, StepResult, UploadMetadata, UploadObject,
 };
 use serde_json::Value;
 
@@ -138,6 +138,33 @@ fn retain_mapped<T>(items: &mut Vec<T>, mapped: &[bool]) {
     items.retain(|_| mapped.next().copied().unwrap_or(false));
 }
 
+fn inbound_build_outputs(
+    outputs: &mut [BuildOutput],
+    paths: &TextMapper<StorePathError>,
+) -> Result<(), StorePathError> {
+    for output in outputs {
+        paths.path(&mut output.store_path)?;
+        TextMapper {
+            mapper: paths.mapper,
+            map: StorePathMapper::stored_hash_text_from_inbound_hash_text,
+        }
+        .path(&mut output.hash)?;
+        output.products.retain_mut(|product| {
+            match paths.mapper.inbound_if_store_path(&product.path) {
+                Ok(stored) => {
+                    product.path = stored;
+                    true
+                }
+                Err(error) => {
+                    tracing::warn!(product = %product.path, %error, "Drop build product because the path has a segment that is empty, dot, backslash, or control character");
+                    false
+                }
+            }
+        });
+    }
+    Ok(())
+}
+
 fn inbound_update(
     update: &mut JobUpdateKind,
     paths: &TextMapper<StorePathError>,
@@ -170,26 +197,13 @@ fn inbound_update(
             flake_source: Some(flake_source),
             ..
         } => paths.path(flake_source)?,
-        JobUpdateKind::BuildOutput { outputs, .. } => {
-            for output in outputs {
-                paths.path(&mut output.store_path)?;
-                TextMapper {
-                    mapper: paths.mapper,
-                    map: StorePathMapper::stored_hash_text_from_inbound_hash_text,
-                }
-                .path(&mut output.hash)?;
-                output.products.retain_mut(|product| {
-                    match paths.mapper.inbound_if_store_path(&product.path) {
-                        Ok(stored) => {
-                            product.path = stored;
-                            true
-                        }
-                        Err(error) => {
-                            tracing::warn!(product = %product.path, %error, "Drop build product because the path has a segment that is empty, dot, backslash, or control character");
-                            false
-                        }
-                    }
-                });
+        JobUpdateKind::BuildOutput { outputs, .. } => inbound_build_outputs(outputs, paths)?,
+        JobUpdateKind::EarlyBuildOutput {
+            outputs, inputs, ..
+        } => {
+            inbound_build_outputs(outputs, paths)?;
+            for input in inputs {
+                paths.path(&mut input.store_path)?;
             }
         }
         JobUpdateKind::StepResult(result) => {
