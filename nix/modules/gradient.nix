@@ -80,6 +80,7 @@
   '';
 
   nginxWorkerConnections = 16384;
+  nginxWorkerOpenFiles = 2 * nginxWorkerConnections;
 
   proxyHeaders = import ./nginx-proxy-headers.nix;
 
@@ -724,7 +725,7 @@ in {
         };
 
         nginx = lib.mkIf cfg.reverseProxy.nginx.enable {
-          serviceConfig.LimitNOFILE = lib.mkDefault (2 * nginxWorkerConnections);
+          serviceConfig.LimitNOFILE = lib.mkDefault nginxWorkerOpenFiles;
         };
 
         gradient-local-worker-token = lib.mkIf localWorker {
@@ -906,13 +907,16 @@ in {
           }
         '' + lib.optionalString cfg.frontend.enable ''
           map $uri $gradient_content_security_policy {
+            default "";
             /index.html "${indexContentSecurityPolicy}";
           }
           map $uri $gradient_cache_control {
+            default "";
             /index.html "no-cache";
             "~${hashedAssetPathPattern}" "${hashedAssetCacheControl}";
           }
         '';
+        appendConfig = lib.mkDefault "worker_rlimit_nofile ${toString nginxWorkerOpenFiles};";
         eventsConfig = lib.mkDefault "worker_connections ${toString nginxWorkerConnections};";
         commonHttpConfig = lib.mkIf (cfg.reverseProxy.nginx.maxConnectionsPerAddress != null) ''
           limit_conn_zone $binary_remote_addr zone=gradient_conn_limit:10m;

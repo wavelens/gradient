@@ -248,6 +248,7 @@ GitHub can send the browser to `/admin/git-host-connections` after installation 
 - Signed-in users and API keys can hold up to 1024 live connections per account. The new option is `http.maxOpenConnectionsPerAccount`. All visitors without an account can hold up to 4096 together (`http.anonymousTotalConnectionLimit`).
 - All API keys of one user share the request limit of that user.
 - The NixOS module lets nginx hold 16384 connections per worker process instead of 512. A single client address can open 2048 requests and live connections at once (`reverseProxy.nginx.maxConnectionsPerAddress`). Requests over the limit receive a `429`. Raise the limit if another proxy forwards requests to nginx or many users share one address.
+- The NixOS module can set `worker_rlimit_nofile 32768;` to `services.nginx.appendConfig`. A higher `LimitNOFILE` for the nginx service cannot override this line. Custom `appendConfig` entries replace this line and must include their own `worker_rlimit_nofile`. New nixpkgs Gixy checks reject nginx configuration without that setting.
 - Live streams, terminals, gRPC store calls and SSH sessions stay open during short database outages. Access checks repeat for two minutes. After that, connections close. WebSocket clients receive close code `1013` instead of `1008`.
 - Streams of build logs end when callers lose access to the project. Clients then get an aborted response.
 - Events `cache.nar.fetched` and `cache.narinfo.served` no longer appear in the event stream. Download counts remain in the cache statistics.
