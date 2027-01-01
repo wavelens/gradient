@@ -25,6 +25,11 @@ wait_for_green_evaluation(machine, BASE, token, eval_id)
 assert_imported_derivation_built(machine, BASE, token, eval_id)
 assert_git_package_built_and_cached(machine, BASE, token, eval_id)
 
+repeated_eval_id = start_next_evaluation(machine, BASE, token)
+assert repeated_eval_id != eval_id
+wait_for_green_evaluation(machine, BASE, token, repeated_eval_id)
+assert_imported_derivation_built(machine, BASE, token, repeated_eval_id)
+
 
 def verify_git_cache_upload():
     machine.succeed(f"gradient config Server {BASE} && gradient config AuthToken {token}")
