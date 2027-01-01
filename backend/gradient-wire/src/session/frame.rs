@@ -762,12 +762,20 @@ impl<M> MsgWriter<M> {
 
     #[cfg(any(test, feature = "testing"))]
     pub fn spy(send_chunk_timeout: Duration) -> (Self, mpsc::Receiver<Bytes>) {
+        Self::spy_at_version(send_chunk_timeout, *PROTO_VERSIONS.end())
+    }
+
+    #[cfg(any(test, feature = "testing"))]
+    pub fn spy_at_version(
+        send_chunk_timeout: Duration,
+        version: u16,
+    ) -> (Self, mpsc::Receiver<Bytes>) {
         let (control_tx, rx) = mpsc::channel(64);
         let writer = Self {
             bulk_tx: None,
             control_tx,
             send_chunk_timeout,
-            version: *PROTO_VERSIONS.end(),
+            version,
             observer: None,
             _direction: PhantomData,
         };

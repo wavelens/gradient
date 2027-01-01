@@ -24,7 +24,10 @@ use tracing::{Instrument as _, debug_span, info, warn};
 
 use super::SessionHandles;
 use super::build_job_inputs::{BuildJobToFill, encoded_size, fill_build_jobs_from_closures};
-use super::cache::{SharedBuildRequest, query_local_cache_entries_for_builds};
+use super::cache::{
+    SharedBuildRequest, query_committed_input_cache_paths_for_builds,
+    query_local_cache_entries_for_builds,
+};
 use super::inbound::{ActiveJob, ActiveJobs, NODE_JOB_TAKEOVER_WAIT_ENDED_REFUSAL};
 use super::refusal::refuse_waiting_requests;
 use super::session_actor::SessionMsg;
@@ -373,6 +376,17 @@ struct InputsCommittedMessage {
 struct CommittedInputBuilds {
     messages: Vec<InputsCommittedMessage>,
     requests: Vec<SharedBuildRequest>,
+    worker_downloads_inputs: bool,
+}
+
+impl CommittedInputBuilds {
+    async fn read_cache_entries(&self, handles: &SessionHandles) -> CommittedInputEntries {
+        if self.worker_downloads_inputs {
+            query_local_cache_entries_for_builds(handles, &self.requests).await
+        } else {
+            query_committed_input_cache_paths_for_builds(handles, &self.requests).await
+        }
+    }
 }
 
 type CommittedInputEntries = Result<HashMap<DerivationBuildId, Vec<CachedPath>>, DbErr>;
@@ -386,7 +400,11 @@ async fn send_batch_inputs_committed(
     if session.writer.version() < gradient_wire::JOB_LIMITS_SINCE {
         return true;
     }
-    let mut builds = CommittedInputBuilds::default();
+    let mut builds = CommittedInputBuilds {
+        worker_downloads_inputs: session.writer.version()
+            < gradient_wire::messages::UNCOMMITTED_INPUTS_SINCE,
+        ..Default::default()
+    };
     for assignment in committed {
         let job_id = assignment.job_id().to_owned();
         let assignment_id = assignment.assignment_id();
@@ -436,7 +454,7 @@ async fn send_batch_inputs_committed(
     if builds.messages.is_empty() {
         return true;
     }
-    match query_local_cache_entries_for_builds(&session.handles, &builds.requests).await {
+    match builds.read_cache_entries(&session.handles).await {
         Ok(found) => commit_batch_inputs(session, builds, Ok(found)).await,
         Err(error) => {
             warn!(peer_id = %session.peer_id, builds = builds.messages.len(), %error, "Server can't find the cache entries for the committed inputs. Retrying.");
@@ -453,10 +471,10 @@ async fn retry_committed_lookup(
 ) -> CommittedInputLookup {
     let [first_delay, second_delay] = COMMITTED_INPUT_LOOKUP_DELAYS;
     tokio::time::sleep(first_delay).await;
-    let mut found = query_local_cache_entries_for_builds(&handles, &builds.requests).await;
+    let mut found = builds.read_cache_entries(&handles).await;
     if found.is_err() {
         tokio::time::sleep(second_delay).await;
-        found = query_local_cache_entries_for_builds(&handles, &builds.requests).await;
+        found = builds.read_cache_entries(&handles).await;
     }
     (builds, found)
 }
@@ -1049,20 +1067,20 @@ mod tests {
             .web_db(db.connection())
             .cache_db(db.connection())
             .store_path_mapping(Arc::new(RotatedHashMapping));
-        let (session, mut sent) = make_dispatch_session(state, ActiveJobs::default()).await;
+        let (mut session, mut sent) = make_dispatch_session(state, ActiveJobs::default()).await;
 
-        let committed = async |paths: Vec<String>| {
+        let committed = async |session: &DispatchSession, paths: Vec<String>| {
             let mut job = early_assignment_job(project, derivation_build, paths);
             let compile_cache = Some(CompileCache::default());
             job.job.build_spec_mut().unwrap().compile_cache = compile_cache.clone();
             if let PendingJob::Compute(pending) = &mut job.pending {
                 pending.job.build.compile_cache = compile_cache;
             }
-            mark_assignment_active(&session, &job);
-            send_and_commit_batch_inputs(&session, vec![job]).await
+            mark_assignment_active(session, &job);
+            send_and_commit_batch_inputs(session, vec![job]).await
         };
-        assert!(committed(vec![b_out]).await);
-        assert!(committed(vec![uncached]).await);
+        assert!(committed(&session, vec![b_out.clone()]).await);
+        assert!(committed(&session, vec![uncached]).await);
 
         let ServerMessage::InputsCommitted { job_id, paths } = decode(sent.recv().await.unwrap())
         else {
@@ -1075,11 +1093,25 @@ mod tests {
             format!("/nix/store/{EXAMPLE_ORIGINAL_HASH}-b")
         );
         assert!(paths[0].nar_hash.is_some(), "the worker compares contents");
+        assert_eq!(paths[0].nar_size, None);
         let ServerMessage::InputsCommitted { paths, .. } = decode(sent.recv().await.unwrap())
         else {
             panic!("a commit is sent as InputsCommitted")
         };
         assert!(paths.is_empty());
+
+        let version = gradient_wire::messages::UNCOMMITTED_INPUTS_SINCE - 1;
+        let (writer, mut sent) = ProtoWriter::spy_at_version(Duration::from_secs(5), version);
+        session.writer = writer;
+        assert!(committed(&session, vec![b_out]).await);
+        let message = gradient_wire::codec::from_bytes(sent.recv().await.unwrap(), version);
+        let Ok(ServerMessage::InputsCommitted { paths, .. }) = message else {
+            panic!("a commit is sent as InputsCommitted")
+        };
+        assert!(
+            paths[0].nar_size.is_some(),
+            "an older worker downloads the input"
+        );
         db.finish().await;
     }
 }

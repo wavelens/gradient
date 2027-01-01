@@ -155,19 +155,7 @@ async fn build_cached_entry(
     use gradient_wire::types::{CachedPath, QueryMode};
 
     if matches!(mode, QueryMode::Push) {
-        return CachedPath {
-            path: path.to_string(),
-            cached: true,
-            file_size: None,
-            nar_size: None,
-            url: None,
-            nar_hash: None,
-            file_hash: None,
-            references: None,
-            signatures: None,
-            deriver: None,
-            ca: None,
-        };
+        return cached_path_without_metadata(path, true);
     }
 
     let (url, fields) = match mode {
@@ -213,10 +201,10 @@ async fn build_cached_entry(
     }
 }
 
-fn uncached_push_entry(path: &str) -> gradient_wire::types::CachedPath {
+fn cached_path_without_metadata(path: &str, cached: bool) -> gradient_wire::types::CachedPath {
     gradient_wire::types::CachedPath {
         path: path.to_string(),
-        cached: false,
+        cached,
         file_size: None,
         nar_size: None,
         url: None,
@@ -781,7 +769,7 @@ async fn query(
                 .await,
             );
         } else if matches!(mode, QueryMode::Push) {
-            result.push(uncached_push_entry(path));
+            result.push(cached_path_without_metadata(path, false));
         }
     }
 
@@ -914,17 +902,17 @@ pub(super) struct SharedBuildRequest {
     pub(super) paths: Vec<String>,
 }
 
-pub(super) async fn query_local_cache_entries_for_builds(
+type TrustedInputEntries =
+    HashMap<(DerivationBuildId, String), gradient_entity::cached_path::Model>;
+
+async fn read_trusted_input_entries(
     handles: &SessionHandles,
     requests: &[SharedBuildRequest],
-) -> Result<HashMap<DerivationBuildId, Vec<gradient_wire::types::CachedPath>>, DbErr> {
-    let parsed: Vec<Vec<(StorePath, &str)>> = requests
-        .iter()
-        .map(|request| parse_stored_paths(&request.paths))
-        .collect();
+    parsed: &[Vec<(StorePath, &str)>],
+) -> Result<TrustedInputEntries, DbErr> {
     let mut trusted = HashMap::new();
     if handles.db.config.trust.isolate_projects {
-        for (request, paths) in requests.iter().zip(&parsed) {
+        for (request, paths) in requests.iter().zip(parsed) {
             let hashes: Vec<String> = paths
                 .iter()
                 .map(|(stored, _)| stored.hash().to_owned())
@@ -943,7 +931,7 @@ pub(super) async fn query_local_cache_entries_for_builds(
     } else {
         let wanted: Vec<(DerivationBuildId, String)> = requests
             .iter()
-            .zip(&parsed)
+            .zip(parsed)
             .flat_map(|(request, paths)| {
                 paths
                     .iter()
@@ -956,6 +944,47 @@ pub(super) async fn query_local_cache_entries_for_builds(
         )
         .await?;
     }
+    Ok(trusted)
+}
+
+pub(super) async fn query_committed_input_cache_paths_for_builds(
+    handles: &SessionHandles,
+    requests: &[SharedBuildRequest],
+) -> Result<HashMap<DerivationBuildId, Vec<gradient_wire::types::CachedPath>>, DbErr> {
+    let parsed: Vec<Vec<(StorePath, &str)>> = requests
+        .iter()
+        .map(|request| parse_stored_paths(&request.paths))
+        .collect();
+    let trusted = read_trusted_input_entries(handles, requests, &parsed).await?;
+    Ok(requests
+        .iter()
+        .zip(&parsed)
+        .map(|(request, paths)| {
+            let build = request.derivation_build;
+            let entries = paths
+                .iter()
+                .filter_map(|(stored, path)| {
+                    let row = trusted.get(&(build, stored.hash().to_owned()))?;
+                    Some(gradient_wire::types::CachedPath {
+                        nar_hash: Some(row.nar_hash.clone()),
+                        ..cached_path_without_metadata(path, true)
+                    })
+                })
+                .collect();
+            (build, entries)
+        })
+        .collect())
+}
+
+pub(super) async fn query_local_cache_entries_for_builds(
+    handles: &SessionHandles,
+    requests: &[SharedBuildRequest],
+) -> Result<HashMap<DerivationBuildId, Vec<gradient_wire::types::CachedPath>>, DbErr> {
+    let parsed: Vec<Vec<(StorePath, &str)>> = requests
+        .iter()
+        .map(|request| parse_stored_paths(&request.paths))
+        .collect();
+    let trusted = read_trusted_input_entries(handles, requests, &parsed).await?;
     if trusted.is_empty() {
         return Ok(HashMap::new());
     }
