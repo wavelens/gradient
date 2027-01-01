@@ -21,7 +21,8 @@ gradient build .#hello
 ```
 
 - The CLI uploads all tracked files, including uncommitted changes.
-- Symlinks to files in the repository upload the contents of those files, but only for files tracked by Git. Other symlinks to files in the repository trigger a warning and stay out of the upload. Symlinks that point outside the repository stop the build with an error. Symlinks to directories, Git submodules and broken symlinks stay out of the upload, with a warning.
+- Symlinks to files in the repository upload the contents of those files, but only for files tracked by Git. Other symlinks to files in the repository trigger a warning and stay out of the upload. Symlinks that point outside the repository stop the build with an error. Symlinks to directories and broken symlinks stay out of the upload, with a warning.
+- The upload includes the tracked files of checked-out Git submodules, at every nesting level. Submodules that are not checked out stay out of the upload, with a warning. `git submodule update --init --recursive` checks them out.
 - Uploads use the contents of the working tree. Files with Git filters such as git-crypt or Git LFS get uploaded in decrypted or expanded form, with a warning.
 - The CLI uploads the source as one archive on each build.
 - A worker evaluates the upload as the project's `build-request` task.

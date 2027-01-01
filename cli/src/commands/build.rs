@@ -128,10 +128,6 @@ pub(crate) async fn submit_build_request(
         normalized
     });
 
-    let index = repo.index().unwrap_or_else(|e| {
-        out.err(ExitKind::Api, format!("Failed to read git index: {}", e));
-    });
-
     let repo_root = workdir.canonicalize().unwrap_or_else(|e| {
         out.err(
             ExitKind::Api,
@@ -139,19 +135,18 @@ pub(crate) async fn submit_build_request(
         );
     });
 
-    let tracked: HashSet<PathBuf> = index
-        .iter()
-        .map(|entry| PathBuf::from(String::from_utf8_lossy(&entry.path).into_owned()))
-        .collect();
+    let files = list_tracked_files_with_submodules(&repo, &repo_root, "").unwrap_or_else(|e| {
+        out.err(
+            ExitKind::Api,
+            format!("Failed to read the files tracked by git: {e}"),
+        );
+    });
+    let tracked: HashSet<PathBuf> = files.iter().map(|file| PathBuf::from(&file.path)).collect();
     let mut entries: Vec<TrackedFile> = Vec::new();
-    for entry in index.iter() {
-        let path = match String::from_utf8(entry.path.clone()) {
-            Ok(p) => p,
-            Err(_) => continue,
-        };
-        let abs = workdir.join(&path);
-        match check_tracked_path_within_repo_root(&repo_root, &tracked, &abs) {
-            GitIndexPathUploadCheckResult::UploadFile => entries.push(TrackedFile { path, abs }),
+    for file in files {
+        let path = &file.path;
+        match check_tracked_path_within_repo_root(&repo_root, &tracked, &file.abs) {
+            GitIndexPathUploadCheckResult::UploadFile => entries.push(file),
             GitIndexPathUploadCheckResult::GitIndexPathDoesNotExistInWorkingTree => {
                 out.progress(format!("Skip {path}: deleted in the working tree."))
             }
@@ -159,8 +154,11 @@ pub(crate) async fn submit_build_request(
                 "Skip {path}: it points to {target} through a symlink and git does not track that file.",
                 target = target.display()
             )),
+            GitIndexPathUploadCheckResult::PathNotUploadableFile if file.is_submodule => out.progress(format!(
+                "Skipping {path}: the git submodule has no checkout. Run `git submodule update --init --recursive` to include its files."
+            )),
             GitIndexPathUploadCheckResult::PathNotUploadableFile => out.progress(format!(
-                "Skip {path}: not a regular file (directory symlink, git submodule, or broken symlink)."
+                "Skip {path}: not a regular file (directory symlink or broken symlink)."
             )),
             GitIndexPathUploadCheckResult::SymlinkTargetOutsideRepository(target) => out.err(
                 ExitKind::Usage,
@@ -172,11 +170,10 @@ pub(crate) async fn submit_build_request(
         }
     }
 
-    entries.dedup_by(|entry, previous| entry.path == previous.path);
     if entries.is_empty() {
         out.err(ExitKind::Api, "No tracked files to upload.");
     }
-    if let Some(warning) = warn_filtered_files(&repo, &entries) {
+    if let Some(warning) = warn_filtered_files(&entries) {
         out.progress(warning);
     }
 
@@ -185,22 +182,12 @@ pub(crate) async fn submit_build_request(
     (client, started)
 }
 
-fn warn_filtered_files(repo: &git2::Repository, entries: &[TrackedFile]) -> Option<String> {
+fn warn_filtered_files(entries: &[TrackedFile]) -> Option<String> {
     const NAMED_PATHS: usize = 10;
     let filtered: Vec<&str> = entries
         .iter()
+        .filter(|entry| entry.has_git_filter)
         .map(|entry| entry.path.as_str())
-        .filter(|path| {
-            let filter = repo.get_attr(
-                Path::new(path),
-                "filter",
-                git2::AttrCheckFlags::FILE_THEN_INDEX,
-            );
-            matches!(
-                filter.map(git2::AttrValue::from_string),
-                Ok(git2::AttrValue::String(_))
-            )
-        })
         .collect();
     let count = filtered.len();
     if count == 0 {
@@ -449,6 +436,53 @@ async fn download_result_dir(
 pub(crate) struct TrackedFile {
     pub(crate) path: String,
     pub(crate) abs: PathBuf,
+    has_git_filter: bool,
+    is_submodule: bool,
+}
+
+const GIT_SUBMODULE_MODE: u32 = 0o160000;
+
+fn list_tracked_files_with_submodules(
+    repo: &git2::Repository,
+    repo_root: &Path,
+    path_prefix: &str,
+) -> Result<Vec<TrackedFile>, git2::Error> {
+    let mut files = Vec::new();
+    for entry in repo.index()?.iter() {
+        let Ok(path_in_repo) = String::from_utf8(entry.path) else {
+            continue;
+        };
+        let path = format!("{path_prefix}{path_in_repo}");
+        let abs = repo_root.join(&path);
+        let is_submodule = entry.mode == GIT_SUBMODULE_MODE;
+        let is_real_directory = abs.canonicalize().is_ok_and(|resolved| resolved == abs);
+        if is_submodule
+            && is_real_directory
+            && let Ok(submodule) = git2::Repository::open(&abs)
+        {
+            let prefix = format!("{path}/");
+            files.extend(list_tracked_files_with_submodules(
+                &submodule, repo_root, &prefix,
+            )?);
+            continue;
+        }
+        let filter = repo.get_attr(
+            Path::new(&path_in_repo),
+            "filter",
+            git2::AttrCheckFlags::FILE_THEN_INDEX,
+        );
+        files.push(TrackedFile {
+            has_git_filter: matches!(
+                filter.map(git2::AttrValue::from_string),
+                Ok(git2::AttrValue::String(_))
+            ),
+            is_submodule,
+            path,
+            abs,
+        });
+    }
+    files.dedup_by(|file, previous| file.path == previous.path);
+    Ok(files)
 }
 
 #[derive(Debug, PartialEq)]
@@ -486,13 +520,14 @@ fn check_tracked_path_within_repo_root(
 mod tests {
     use super::{
         GitIndexPathUploadCheckResult, TrackedFile, check_tracked_path_within_repo_root,
-        failure_message, find_remote_commit_and_url, is_accepted_remote_url, normalize_installable,
-        normalize_target, result_link_name, strip_url_credentials, warn_filtered_files,
+        failure_message, find_remote_commit_and_url, is_accepted_remote_url,
+        list_tracked_files_with_submodules, normalize_installable, normalize_target,
+        result_link_name, strip_url_credentials, warn_filtered_files,
     };
     use connector::api::EvaluationStatus;
     use std::collections::HashSet;
     use std::os::unix::fs::symlink;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
     fn commit_file(repo: &git2::Repository, name: &str) -> git2::Oid {
         std::fs::write(repo.workdir().unwrap().join(name), name).unwrap();
@@ -642,19 +677,100 @@ mod tests {
     fn files_with_a_git_filter_are_named_before_the_upload() {
         let dir = tempfile::tempdir().unwrap();
         let repo = git2::Repository::init(dir.path()).unwrap();
+        std::fs::create_dir(dir.path().join("secrets")).unwrap();
+        for name in ["flake.nix", "secrets/key", "secrets/plain"] {
+            commit_file(&repo, name);
+        }
+        let attributes = dir.path().join(".gitattributes");
+
+        std::fs::write(&attributes, "other/* filter=git-crypt\n").unwrap();
+        assert_eq!(warn_filtered_files(&tracked_files(&repo)), None);
+
         std::fs::write(
-            dir.path().join(".gitattributes"),
+            &attributes,
             "secrets/* filter=git-crypt\nsecrets/plain -filter\n",
         )
         .unwrap();
-        let entries = ["flake.nix", "secrets/key", "secrets/plain"].map(|path| TrackedFile {
-            path: path.to_owned(),
-            abs: dir.path().join(path),
-        });
-
-        assert_eq!(warn_filtered_files(&repo, &entries[..1]), None);
-        let warning = warn_filtered_files(&repo, &entries).unwrap();
+        let warning = warn_filtered_files(&tracked_files(&repo)).unwrap();
         assert!(warning.ends_with(": secrets/key"), "{warning}");
+    }
+
+    fn tracked_files(repo: &git2::Repository) -> Vec<TrackedFile> {
+        let root = repo.workdir().unwrap().canonicalize().unwrap();
+        list_tracked_files_with_submodules(repo, &root, "").unwrap()
+    }
+
+    fn tracked_paths(repo: &git2::Repository) -> Vec<String> {
+        tracked_files(repo).into_iter().map(|f| f.path).collect()
+    }
+
+    fn add_submodule(repo: &git2::Repository, source: &git2::Repository, path: &str) {
+        let url = source.workdir().unwrap().to_str().unwrap();
+        let mut submodule = repo.submodule(url, Path::new(path), true).unwrap();
+        submodule.clone(None).unwrap();
+        submodule.add_finalize().unwrap();
+    }
+
+    #[test]
+    fn tracked_files_of_checked_out_submodules_are_listed_at_every_depth() {
+        let dirs = [(); 3].map(|()| tempfile::tempdir().unwrap());
+        let [inner, middle, outer] =
+            [0, 1, 2].map(|i| git2::Repository::init(dirs[i].path()).unwrap());
+        commit_file(&inner, "inner.nix");
+        add_submodule(&middle, &inner, "nested");
+        commit_file(&middle, "flake.nix");
+        commit_file(&outer, "flake.nix");
+        add_submodule(&outer, &middle, "lib/app");
+        let app = git2::Repository::open(dirs[2].path().join("lib/app")).unwrap();
+        std::fs::write(dirs[2].path().join("lib/app/untracked"), "").unwrap();
+
+        let without_nested_checkout = tracked_files(&outer);
+        for mut submodule in app.submodules().unwrap() {
+            submodule.update(true, None).unwrap();
+        }
+
+        let missing: Vec<&str> = without_nested_checkout
+            .iter()
+            .filter(|file| file.is_submodule)
+            .map(|file| file.path.as_str())
+            .collect();
+        assert_eq!(missing, ["lib/app/nested"]);
+        assert_eq!(
+            tracked_paths(&outer),
+            [
+                ".gitmodules",
+                "flake.nix",
+                "lib/app/.gitmodules",
+                "lib/app/flake.nix",
+                "lib/app/nested/inner.nix",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_symlink_in_place_of_a_submodule_is_not_followed() {
+        let dirs = [(); 2].map(|()| tempfile::tempdir().unwrap());
+        let [library, outer] = [0, 1].map(|i| git2::Repository::init(dirs[i].path()).unwrap());
+        commit_file(&library, "flake.nix");
+        add_submodule(&outer, &library, "lib");
+        let path = dirs[1].path().join("lib");
+        std::fs::remove_dir_all(&path).unwrap();
+        symlink(".", &path).unwrap();
+
+        assert_eq!(tracked_paths(&outer), [".gitmodules", "lib"]);
+    }
+
+    #[test]
+    fn git_filters_of_a_submodule_apply_to_its_files() {
+        let dirs = [(); 2].map(|()| tempfile::tempdir().unwrap());
+        let [library, outer] = [0, 1].map(|i| git2::Repository::init(dirs[i].path()).unwrap());
+        commit_file(&library, "key");
+        add_submodule(&outer, &library, "lib");
+        let attributes = dirs[1].path().join("lib/.gitattributes");
+        std::fs::write(attributes, "key filter=git-crypt\n").unwrap();
+
+        let warning = warn_filtered_files(&tracked_files(&outer)).unwrap();
+        assert!(warning.ends_with(": lib/key"), "{warning}");
     }
 
     #[test]
