@@ -155,6 +155,8 @@ Import from derivation (IFD) allow a flake to read a derivation's output during 
 - An imported build and all its unfinished dependencies below it receive a priority lift, see [Scheduler Policies](../reference/scheduler-policies.md).
 - When an import fail, every attribute that depend on it fail too, with the error `import from derivation '<name>' failed: build <build id> <status>`.
 - If no connected worker has the target system, the import fail after 5 minutes. A task can opt into waiting for workers instead.
+- Later evaluations of an unchanged flake list the same imported builds, even when those results come from the evaluation cache. Gradient doesn't run these imports again.
+- Imported builds without a saved output don't appear in that list. Gradient doesn't rebuild imports solely to populate the list.
 
 ## Restricted Evaluation
 
