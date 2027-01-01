@@ -333,6 +333,13 @@ if requires("the server restart reclaim", "distinct-upstream-workers"):
             break
         server.sleep(1)
     assert holder, "c1 never started building"
+    drv_hash = drv_of("server-restart", "c1").split("/")[-1].split("-")[0]
+    attempts_of_c1 = (
+        "SELECT ba.outcome || ':' || coalesce(ba.reason::text, '') FROM build_attempt ba "
+        "JOIN derivation_build db ON db.id = ba.derivation_build JOIN derivation d ON d.id = db.derivation "
+        f"WHERE d.hash = '{drv_hash}'"
+    )
+    retry(lambda _: sql(attempts_of_c1) != "", timeout_seconds=120)
     since = holder.succeed("date +%s").strip()
     server.succeed("systemctl restart gradient-server.service")
     server.wait_for_unit("gradient-server.service")
@@ -343,12 +350,7 @@ if requires("the server restart reclaim", "distinct-upstream-workers"):
     wait_evaluation(e, "Completed")
     assert [w.name for w, _ in builds_of("server-restart", "c1")] == [holder.name], "c1 was re-queued"
     BUILT = 1
-    drv_hash = drv_of("server-restart", "c1").split("/")[-1].split("-")[0]
-    attempts = sql(
-        "SELECT ba.outcome || ':' || coalesce(ba.reason::text, '') FROM build_attempt ba "
-        "JOIN derivation_build db ON db.id = ba.derivation_build JOIN derivation d ON d.id = db.derivation "
-        f"WHERE d.hash = '{drv_hash}'"
-    )
+    attempts = sql(attempts_of_c1)
     assert attempts.splitlines() == [f"{BUILT}:"], attempts
     assert_clean()
     latency_report("server-restart")
