@@ -61,7 +61,7 @@ An import from a derivation (IFD) requires a build in the middle of an evaluatio
 
 | Frame | Direction | Content |
 |---|---|---|
-| `NeedsBuild` | subprocess -> parent | `derived_paths`: `.drv` paths with their outputs (`/nix/store/<hash>-x.drv^out`) |
+| `NeedsBuild` | subprocess -> parent | `derived_paths`: `.drv` paths with their outputs (`/nix/store/<hash>-x.drv^out`). `attribute_path`: the attribute that Nix needs to read at that point |
 | `BuildDone` | parent -> subprocess | `error`: empty after a successful build |
 
 - The patched Nix of Gradient can hand an import to a realise hook instead of the local daemon.
@@ -201,6 +201,16 @@ flowchart LR
 | Compact | All listed segments merged into new segments of at most 8 MiB, without `Missing` rows under a complete attribute set. Then removal of only the listed keys. The other writable caches of the project each receive a copy of every new segment |
 | Pull | A listing of every readable cache. Segments sent as presigned URLs, or inline as `EvalCacheChunk` streams |
 | Heal | `CorruptEvalCache`: removal of the fingerprint's segments, `purged_at` set. A second corruption within one hour: evaluation `Failed`. A fingerprint without segments: up to `build.maxAttempts` attempts |
+
+### Imports in the Eval Cache
+
+Nix can skip an import when the result for that attribute is already present in the evaluation cache. The worker can keep a list of earlier imports for such attributes.
+
+- **Storage:** table `gradient_derivation_build` in the SQLite file of the evaluation cache. Rows store the attribute path, derivation path and the name of the entry point for one successful import.
+- **Sharing:** Workers upload these rows as separate segments with format byte `2`. Older workers and servers skip only those segments.
+- **Report:** Workers send stored imports that match the wildcards for this evaluation at evaluation start. Workers send them as entry points with `ifd` and `already_stored`. Workers send them during planning in a split evaluation.
+- **Server Check:** The server can list such entry points only for fully recorded derivations from earlier imports that have stored outputs. Isolated projects need access to that derivation as well.
+- **Limit:** Nix can reuse the value of one import for a second attribute in the same subprocess. The list can contain only the first attribute. Evaluating only the second attribute later doesn't show the import.
 
 ## Compared to nix-eval-jobs
 
