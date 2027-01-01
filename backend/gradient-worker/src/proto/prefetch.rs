@@ -644,31 +644,6 @@ pub async fn prefetch_committed_inputs(
         .await
 }
 
-pub async fn fetch_missing_paths(
-    store: &LocalNixStore,
-    committed: Vec<CachedPath>,
-    updater: &JobUpdater,
-) -> Result<Prefetched> {
-    let paths: Vec<String> = committed.iter().map(|cp| cp.path.clone()).collect();
-    let present = store.query_valid_paths(&paths).await?;
-    let missing: Vec<CachedPath> = committed
-        .into_iter()
-        .filter(|cp| !present.contains(&cp.path))
-        .collect();
-    if missing.is_empty() {
-        return Ok(Prefetched::default());
-    }
-    InputPrefetcher::for_path(store, "committed inputs".to_owned(), updater)
-        .fetch_closure_with_cached_paths(
-            missing,
-            Vec::new(),
-            paths.into_iter().collect(),
-            Vec::new(),
-            &mut Progress::silent(),
-        )
-        .await
-}
-
 pub async fn ensure_path(
     store: &LocalNixStore,
     path: &str,
@@ -1257,6 +1232,31 @@ pub(crate) mod multi_nar_tests {
     const BIG_OUT: &str = "/nix/store/dddddddddddddddddddddddddddddddd-big";
     pub(crate) const SMALL: usize = 10 * 1024;
     const BIG: usize = 2 * 1024 * 1024;
+
+    pub(crate) async fn fetch_missing_paths(
+        store: &LocalNixStore,
+        committed: Vec<CachedPath>,
+        updater: &JobUpdater,
+    ) -> Result<Prefetched> {
+        let paths: Vec<String> = committed.iter().map(|cp| cp.path.clone()).collect();
+        let present = store.query_valid_paths(&paths).await?;
+        let missing: Vec<CachedPath> = committed
+            .into_iter()
+            .filter(|cp| !present.contains(&cp.path))
+            .collect();
+        if missing.is_empty() {
+            return Ok(Prefetched::default());
+        }
+        InputPrefetcher::for_path(store, "committed inputs".to_owned(), updater)
+            .fetch_closure_with_cached_paths(
+                missing,
+                Vec::new(),
+                paths.into_iter().collect(),
+                Vec::new(),
+                &mut Progress::silent(),
+            )
+            .await
+    }
 
     #[derive(Default)]
     pub(crate) struct FakeDaemon {

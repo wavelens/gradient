@@ -174,12 +174,6 @@ impl JobExecutor {
             let local = self.store.query_valid_paths(uncommitted).await;
             let local: Vec<String> = local.unwrap_or_default().into_iter().collect();
             self.verify_committed_inputs(&local, &committed).await?;
-            if let Err(e) = prefetch::fetch_missing_paths(&self.store, committed, updater).await {
-                if ReturnJobError::find_error_in_chain(&e).is_some() {
-                    return Err(e);
-                }
-                debug!(build_id = %build.build_id, error = format!("{e:#}"), "fetch of the committed inputs failed; the build prefetch retries it");
-            }
         }
         if let Err(e) = self.reuse_early_build_outputs(build, updater).await {
             warn!(build_id = %build.build_id, error = format!("{e:#}"), "Workers can't compare the inputs of a completed early build with the committed inputs. They build the output again.");
@@ -391,7 +385,7 @@ pub(crate) mod tests {
     use crate::executor::timeline::JobTimeline;
     use crate::nix::worker_gc_roots::tests::sorted_gc_root_symlink_targets;
     use crate::proto::prefetch::multi_nar_tests::{
-        B_OUT, BuildReply, C_OUT, PrefetchTestFixture, SMALL, drv_file,
+        B_OUT, BuildReply, C_OUT, PrefetchTestFixture, SMALL, drv_file, fetch_missing_paths,
         make_nar_with_cache_metadata, start_fake_daemon_and_updater, store_path,
     };
     use futures::FutureExt as _;
@@ -450,8 +444,17 @@ pub(crate) mod tests {
     }
 
     fn commit(sender: oneshot::Sender<Vec<CachedPath>>) {
-        let entries = [B_OUT, C_OUT].map(|path| make_nar_with_cache_metadata(path, SMALL).0);
+        let entries = [B_OUT, C_OUT].map(committed_path_and_hash);
         sender.send(entries.into()).unwrap();
+    }
+
+    fn committed_path_and_hash(path: &str) -> CachedPath {
+        CachedPath {
+            path: path.to_owned(),
+            cached: true,
+            nar_hash: make_nar_with_cache_metadata(path, SMALL).0.nar_hash,
+            ..CachedPath::default()
+        }
     }
 
     fn phases(updater: &JobUpdater) -> Vec<(JobPhase, Option<u32>)> {
@@ -471,7 +474,14 @@ pub(crate) mod tests {
 
         async fn with_server_protocol(version: u16) -> Self {
             let nars = [B_OUT, C_OUT].map(|path| make_nar_with_cache_metadata(path, SMALL));
-            let fixture = start_fake_daemon_and_updater(version, nars.into()).await;
+            Self::with_server_protocol_and_cache(version, nars.into()).await
+        }
+
+        async fn with_server_protocol_and_cache(
+            version: u16,
+            nars: Vec<(CachedPath, Vec<u8>)>,
+        ) -> Self {
+            let fixture = start_fake_daemon_and_updater(version, nars).await;
             let gcroots = tempfile::tempdir().unwrap();
             let executor =
                 crate::worker::test_executor_with_store(gcroots.path(), fixture.store.clone());
@@ -1030,6 +1040,36 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn an_input_missing_after_the_commit_is_downloaded_with_its_references() {
+        let library = store_path('8', "library");
+        let mut input = make_nar_with_cache_metadata(C_OUT, SMALL);
+        input.0.references = Some(vec![library.clone()]);
+        let nars = vec![
+            make_nar_with_cache_metadata(B_OUT, SMALL),
+            input,
+            make_nar_with_cache_metadata(&library, SMALL),
+        ];
+        let test =
+            EarlyBuildTest::with_server_protocol_and_cache(*PROTO_VERSIONS.end(), nars).await;
+        let (early, sender) = early_inputs(C_OUT);
+        sender.send(vec![committed_path_and_hash(C_OUT)]).unwrap();
+
+        test.run(
+            &mut test.updater(),
+            build_of_target_with_input(C_OUT),
+            Some(early),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(test.build_requests(), 1);
+        for path in [C_OUT, &library] {
+            let downloaded = test.fixture.fake_daemon_holds_store_path_as_valid(path);
+            assert!(downloaded, "{path}");
+        }
+    }
+
+    #[tokio::test]
     async fn a_build_waits_for_an_input_that_is_gone_from_the_local_store() {
         let test = EarlyBuildTest::new().await;
         test.executor
@@ -1045,9 +1085,7 @@ pub(crate) mod tests {
         }
         assert_eq!(test.build_requests(), 0);
 
-        sender
-            .send(vec![make_nar_with_cache_metadata(C_OUT, SMALL).0])
-            .unwrap();
+        sender.send(vec![committed_path_and_hash(C_OUT)]).unwrap();
         run.await.unwrap();
         assert_eq!(test.build_requests(), 1);
     }
@@ -1445,7 +1483,7 @@ pub(crate) mod tests {
         test.fixture.mark_store_path_valid(C_OUT);
         add_referrer(test, C_OUT, referrer_has_uncommitted_inputs).await;
         let committed = vec![make_nar_with_cache_metadata(C_OUT, SMALL).0];
-        prefetch::fetch_missing_paths(store, committed, &test.updater())
+        fetch_missing_paths(store, committed, &test.updater())
             .await
             .map(drop)
     }
@@ -1494,7 +1532,7 @@ pub(crate) mod tests {
         test.fixture.mark_store_path_valid(C_OUT);
         let updater = test.updater();
         let committed = vec![make_nar_with_cache_metadata(C_OUT, SMALL).0];
-        let import = prefetch::fetch_missing_paths(store, committed, &updater);
+        let import = fetch_missing_paths(store, committed, &updater);
         let end = async {
             tokio::time::sleep(Duration::from_millis(300)).await;
             assert!(store.untrusted_outputs.contains(C_OUT));
@@ -1825,7 +1863,6 @@ pub(crate) mod tests {
             .server
             .wait_for_message_condition(|server| server.build_started())
             .await;
-        assert!(fixture.store.has_path(B_OUT).await.unwrap());
         assert_eq!(fixture.server.cache_query_paths(), Vec::<String>::new());
         assert!(
             phases(&fixture.updater)
