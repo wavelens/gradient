@@ -19,6 +19,7 @@ mod eval_queue;
 mod evaluation_retry_scheduler_test_cases;
 mod exec;
 mod exec_cluster;
+mod finished_builds;
 mod imports;
 mod inputs;
 mod invariants;
@@ -400,6 +401,13 @@ impl SchedulerCase {
         lock(&self.sessions)
             .get_mut(worker)
             .map(|session| std::mem::take(&mut session.withdrawn_waiting_job_reasons))
+            .unwrap_or_default()
+    }
+
+    pub fn take_saved_early_builds(&self, worker: &str) -> Vec<String> {
+        lock(&self.sessions)
+            .get_mut(worker)
+            .map(|session| std::mem::take(&mut session.saved_early_builds))
             .unwrap_or_default()
     }
 

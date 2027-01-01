@@ -25,7 +25,7 @@ use crate::actor::{HIGHER_SCORE_REASON, INSUFFICIENT_CAPACITY_REASON};
 
 const W1: &str = "w1";
 const W2: &str = "w2";
-const CHAIN: [(&str, &str); 6] = [
+pub(super) const CHAIN: [(&str, &str); 6] = [
     (A, A_OUT),
     (B, B_OUT),
     (C, C_OUT),
@@ -37,7 +37,8 @@ const CHAIN: [(&str, &str); 6] = [
 fn chain_shape(evaluation: EvaluationId) -> Shape {
     let mut shape = shape()
         .evaluation(evaluation)
-        .evaluation_status(EvaluationStatus::Building);
+        .evaluation_status(EvaluationStatus::Building)
+        .worker_registration(W1);
     for (position, (path, out)) in CHAIN.into_iter().enumerate() {
         shape = shape
             .derivation(path)
@@ -68,7 +69,7 @@ async fn report_output(case: &SchedulerCase, worker: &str, path: &str, out: &str
         .await;
 }
 
-async fn commit_and_complete(
+pub(super) async fn commit_and_complete(
     case: &SchedulerCase,
     worker: &str,
     (path, out): (&str, &str),
@@ -81,7 +82,7 @@ async fn commit_and_complete(
     case.process_queued_dispatch(worker).await;
 }
 
-async fn waits(case: &SchedulerCase, worker: &str, path: &str) -> Option<bool> {
+pub(super) async fn waits(case: &SchedulerCase, worker: &str, path: &str) -> Option<bool> {
     let key = case.key(path).await;
     case.job_waits_for_input_commit(worker, &key).await
 }
@@ -96,7 +97,7 @@ async fn wait_until_assigned(case: &SchedulerCase, worker: &str, path: &str) {
     .unwrap_or_else(|_| panic!("{path} is not assigned to {worker} in advance"));
 }
 
-async fn chain_with_four_builds_assigned_in_advance(
+pub(super) async fn chain_with_four_builds_assigned_in_advance(
     slots: u32,
 ) -> (SchedulerCase, DispatchedJobId) {
     let case = SchedulerCase::start(chain_shape(EvaluationId::now_v7())).await;
@@ -108,7 +109,7 @@ async fn chain_with_four_builds_assigned_in_advance(
     (case, first)
 }
 
-async fn assert_not_started(case: &SchedulerCase, paths: &[&str]) {
+pub(super) async fn assert_not_started(case: &SchedulerCase, paths: &[&str]) {
     for path in paths {
         let build = case.sb(path).await;
         assert_eq!((build.status, build.attempt), (BuildStatus::Created, 0));

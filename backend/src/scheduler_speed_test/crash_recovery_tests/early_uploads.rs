@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 
 use gradient_storage::NarStore;
-use gradient_wire::types::{BuildSpec, BuildStage};
+use gradient_wire::types::{BuildSpec, BuildStage, WorkerBuildInput};
 use gradient_worker_client::testing::{Assignment, ProtoPeer};
 
 use super::super::server::build_worker_id;
@@ -26,6 +26,12 @@ enum SecondWorkerServer {
     Same,
     RestartedBeforeSecondWorker,
     SecondWorkerSameDatabase,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum EarlyReport {
+    Missing,
+    WithUsedInputs,
 }
 
 struct WorkerChainWithEarlyUploads {
@@ -133,6 +139,37 @@ async fn send_finished_build_reports(worker: &ProtoPeer, assignment: &Assignment
     send_update(worker, assignment, JobUpdateKind::Stage(BuildStage::Upload)).await;
 }
 
+fn used_output(store_path: &str) -> WorkerBuildInput {
+    let nar = output_path_nar(store_path).unwrap();
+    let verified = gradient_storage::compress_nar_bytes_and_verify_stream(&nar);
+    WorkerBuildInput {
+        store_path: store_path.to_owned(),
+        nar_hash: verified.nar_hash().to_owned(),
+    }
+}
+
+fn committed_inputs(message: ServerMessage) -> Option<(String, Vec<WorkerBuildInput>)> {
+    let ServerMessage::InputsCommitted { job_id, paths } = message else {
+        return None;
+    };
+    let inputs = paths.into_iter().map(|entry| WorkerBuildInput {
+        store_path: entry.path,
+        nar_hash: entry.nar_hash.expect("the hash of the saved input"),
+    });
+    Some((job_id, inputs.collect()))
+}
+
+async fn send_early_report(worker: &ProtoPeer, input: &Assignment, assignment: &Assignment) {
+    let outputs = build_of(assignment).outputs.iter();
+    let inputs = build_of(input).outputs.iter();
+    let report = JobUpdateKind::EarlyBuildOutput {
+        outputs: outputs.map(build_output_from_derivation_output).collect(),
+        metrics: None,
+        inputs: inputs.map(|output| used_output(&output.path)).collect(),
+    };
+    send_update(worker, assignment, report).await;
+}
+
 async fn upload_and_complete(worker: &ProtoPeer, assignment: &Assignment) {
     let nars = compress_outputs_for_upload(build_of(assignment), output_path_nar)
         .await
@@ -146,7 +183,7 @@ async fn upload_and_complete(worker: &ProtoPeer, assignment: &Assignment) {
 }
 
 impl WorkerChainWithEarlyUploads {
-    async fn start() -> Self {
+    async fn start(report: EarlyReport) -> Self {
         let setup = CrashRecoveryTestSetup::with_claimed_evaluation().await;
         setup.send_updates(evaluation_status_updates()).await;
         setup
@@ -169,7 +206,14 @@ impl WorkerChainWithEarlyUploads {
             let nars = compress_outputs_for_upload(build_of(&next), output_path_nar)
                 .await
                 .unwrap();
-            send_update(&worker, &next, JobUpdateKind::Stage(BuildStage::Upload)).await;
+            match report {
+                EarlyReport::Missing => {
+                    send_update(&worker, &next, JobUpdateKind::Stage(BuildStage::Upload)).await;
+                }
+                EarlyReport::WithUsedInputs => {
+                    send_early_report(&worker, &builds[builds.len() - 1], &next).await;
+                }
+            }
             builds.push(next.clone());
             early_outputs.push((next, nars));
         }
@@ -268,7 +312,7 @@ impl WorkerChainWithEarlyUploads {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_failed_build_in_the_middle_of_a_chain_removes_the_finished_uploads_after_it() {
-    let mut chain = WorkerChainWithEarlyUploads::start().await;
+    let mut chain = WorkerChainWithEarlyUploads::start(EarlyReport::Missing).await;
 
     let worker = chain.worker.take().unwrap();
     upload_and_complete(&worker, &chain.builds[0]).await;
@@ -284,8 +328,37 @@ async fn a_failed_build_in_the_middle_of_a_chain_removes_the_finished_uploads_af
     chain.setup.finish().await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn reported_early_builds_are_saved_as_soon_as_their_input_is_saved() {
+    let mut chain = WorkerChainWithEarlyUploads::start(EarlyReport::WithUsedInputs).await;
+
+    let worker = chain.worker.take().unwrap();
+    upload_and_complete(&worker, &chain.builds[0]).await;
+    chain.wait_until_counts([(1, 1), (1, 1), (1, 1)]).await;
+
+    assert_eq!(chain.rejected_early_uploads().await, 0);
+    let mut worker = Arc::into_inner(worker).expect("every upload ended");
+    for steps in chain.builds.windows(2) {
+        let (job_id, paths) = worker.recv_until(committed_inputs).await.unwrap();
+        assert_eq!(job_id, steps[1].job_id);
+        assert_eq!(paths, [used_output(output_path(&steps[0]))]);
+        worker.complete(&steps[1]).await.unwrap();
+    }
+    drop(worker);
+    chain.setup.finish().await;
+}
+
 async fn check_early_uploads_are_rebuilt_on(server: SecondWorkerServer) {
-    let mut chain = WorkerChainWithEarlyUploads::start().await;
+    for report in [EarlyReport::Missing, EarlyReport::WithUsedInputs] {
+        check_reported_early_uploads_are_rebuilt_on(server, report).await;
+    }
+}
+
+async fn check_reported_early_uploads_are_rebuilt_on(
+    server: SecondWorkerServer,
+    report: EarlyReport,
+) {
+    let mut chain = WorkerChainWithEarlyUploads::start(report).await;
     let second_server = match server {
         SecondWorkerServer::SecondWorkerSameDatabase => Some(chain.setup.test.start_server().await),
         _ => None,
