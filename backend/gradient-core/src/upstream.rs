@@ -32,6 +32,8 @@ use gradient_util::http_base_url::ValidatedHttpBaseUrl;
 use gradient_util::http_validation::{DestinationUrlRejectedError, HostHasNoAllowedAddressError};
 use gradient_wire::types::CachedPath;
 
+use crate::upstream_source::send_failure_reason;
+
 const MAX_UPSTREAM_NARINFO_RESPONSE_BYTES: usize = 1024 * 1024;
 
 async fn read_upstream_narinfo_body(response: reqwest::Response) -> Option<String> {
@@ -70,9 +72,10 @@ struct Breaker {
     last_warned_outbound_address_refusal: Option<String>,
 }
 
-/// Transport failures and error statuses count toward a trip, a 404 never does. A cache that accepts
-/// connections but never answers is the costly case. Failures count only for requests sent after the
-/// last response, because slow requests on a healthy cache complete last, one after another.
+/// Transport failures and error statuses count toward a trip. 403, 404, and 410 never count. Caches
+/// that accept connections but never respond are the expensive case. Failures count only for
+/// requests that were sent after the last response. Slow requests on a healthy cache complete one at
+/// a time at the end.
 #[derive(Debug, Default)]
 pub struct UpstreamBreakers {
     inner: Mutex<HashMap<CacheUpstreamId, Breaker>>,
@@ -87,8 +90,8 @@ impl UpstreamBreakers {
         self.allows_at(id, Instant::now())
     }
 
-    pub fn record(&self, id: CacheUpstreamId, kind: SampleKind, sent_at: Instant) {
-        self.record_at(id, kind, sent_at, Instant::now());
+    pub fn record(&self, id: CacheUpstreamId, kind: SampleKind, sent_at: Instant) -> bool {
+        self.record_at(id, kind, sent_at, Instant::now())
     }
 
     pub fn allows_at(&self, id: CacheUpstreamId, now: Instant) -> bool {
@@ -123,7 +126,13 @@ impl UpstreamBreakers {
             .is_some_and(|since| now.saturating_duration_since(since) >= OFFLINE_AFTER)
     }
 
-    pub fn record_at(&self, id: CacheUpstreamId, kind: SampleKind, sent_at: Instant, now: Instant) {
+    pub fn record_at(
+        &self,
+        id: CacheUpstreamId,
+        kind: SampleKind,
+        sent_at: Instant,
+        now: Instant,
+    ) -> bool {
         let mut guard = self.inner.lock();
         let b = guard.entry(id).or_default();
         match kind {
@@ -133,14 +142,20 @@ impl UpstreamBreakers {
                 b.failing_since = None;
                 b.last_answer_at = Some(now);
                 b.last_warned_outbound_address_refusal = None;
+                false
             }
-            SampleKind::Error if b.last_answer_at.is_some_and(|answered| sent_at < answered) => {}
+            SampleKind::Error if b.last_answer_at.is_some_and(|answered| sent_at < answered) => {
+                false
+            }
             SampleKind::Error => {
                 b.consecutive_errors = b.consecutive_errors.saturating_add(1);
-                if b.consecutive_errors >= TRIP_AFTER {
-                    b.open_until = Some(now + BREAKER_COOLDOWN);
-                    b.failing_since.get_or_insert(now);
+                if b.consecutive_errors < TRIP_AFTER {
+                    return false;
                 }
+                b.open_until = Some(now + BREAKER_COOLDOWN);
+                let outage_started = b.failing_since.is_none();
+                b.failing_since.get_or_insert(now);
+                outage_started
             }
         }
     }
@@ -202,10 +217,7 @@ fn warn_once_per_upstream_until_refusal_reason_changes_that_outbound_address_rul
     if !breakers().record_refusal_reason_and_return_whether_it_is_new(upstream, &reason) {
         return;
     }
-    let host = reqwest::Url::parse(url.as_str())
-        .ok()
-        .and_then(|parsed| parsed.host_str().map(str::to_owned))
-        .unwrap_or_default();
+    let host = cache_url_host(url);
     match kind {
         UpstreamCacheFetchRefusalWarningKind::HostHasNoAllowedAddress => tracing::warn!(
             %upstream,
@@ -220,6 +232,55 @@ fn warn_once_per_upstream_until_refusal_reason_changes_that_outbound_address_rul
             "The server refused to fetch from this upstream cache. The URL or a redirect names a private address, an address of the server itself or `localhost`, or a redirect that the server does not follow; the field `reason` names which. An admin can add a trusted internal host to setting `outbound.allowed_non_public_network_targets` (NixOS module option `outbound.allowedNonPublicNetworkTargets`). The server logs this warning again only when the reason changes."
         ),
     }
+}
+
+fn cache_url_host(url: &ValidatedHttpBaseUrl) -> String {
+    reqwest::Url::parse(url.as_str())
+        .ok()
+        .and_then(|parsed| parsed.host_str().map(str::to_owned))
+        .unwrap_or_default()
+}
+
+pub(crate) fn record_request_outcome(
+    upstream: CacheUpstreamId,
+    url: &ValidatedHttpBaseUrl,
+    kind: SampleKind,
+    sent_at: Instant,
+    failure_reason: &str,
+) {
+    if breakers().record(upstream, kind, sent_at) {
+        tracing::warn!(
+            %upstream,
+            host = %cache_url_host(url),
+            reason = failure_reason,
+            "The server paused requests to this upstream cache after repeated failures. Builds that look for outputs in this cache wait for a cache response. The last failure is in field `reason`. The server can log this warning again, only after a cache response in the meantime."
+        );
+    }
+}
+
+async fn request_narinfo(
+    http: &HttpClientForUserSuppliedUrls,
+    upstream: CacheUpstreamId,
+    url: &ValidatedHttpBaseUrl,
+    http1_only: bool,
+    credential: Option<&HttpUpstreamCredential>,
+    hash: &str,
+    timeout: Duration,
+) -> Result<reqwest::Response, String> {
+    let request = http
+        .download_get_request_builder(
+            &url.append_api_path_to_base_url(&format!("{hash}.narinfo")),
+            HttpProtocolSelection::select_http_protocol_from_cache_row(http1_only),
+            credential,
+        )
+        .map_err(|error| {
+            warn_once_per_upstream_until_refusal_reason_changes_that_outbound_address_rule_refused_fetch(upstream, url, &error);
+            error.to_string()
+        })?;
+    request.timeout(timeout).send().await.map_err(|error| {
+        warn_once_per_upstream_until_refusal_reason_changes_that_outbound_address_rule_refused_fetch(upstream, url, &error);
+        send_failure_reason(&error.without_url())
+    })
 }
 
 pub fn breakers() -> &'static UpstreamBreakers {
@@ -398,71 +459,44 @@ async fn fetch_and_verify_upstream_narinfo(
             };
         }
     };
-    let narinfo_url = ep
-        .url
-        .append_api_path_to_base_url(&format!("{hash}.narinfo"));
     let started = Instant::now();
-    let resp = match http.download_get_request_builder(
-        &narinfo_url,
-        HttpProtocolSelection::select_http_protocol_from_cache_row(ep.http1_only),
+    let response = request_narinfo(
+        http,
+        ep.id,
+        &ep.url,
+        ep.http1_only,
         None,
-    ) {
-        Ok(request) => match request
-            .timeout(upstream_query_limits.narinfo_request_timeout)
-            .send()
-            .await
-        {
-            Ok(response) => Some(response),
-            Err(error) => {
-                warn_once_per_upstream_until_refusal_reason_changes_that_outbound_address_rule_refused_fetch(ep.id, &ep.url, &error);
-                None
-            }
-        },
-        Err(error) => {
-            warn_once_per_upstream_until_refusal_reason_changes_that_outbound_address_rule_refused_fetch(ep.id, &ep.url, &error);
-            None
-        }
-    };
+        hash,
+        upstream_query_limits.narinfo_request_timeout,
+    )
+    .await;
     let latency_ms = started.elapsed().as_secs_f64() * 1000.0;
 
-    let outcome = match resp {
-        Some(r) if r.status().is_success() => match read_upstream_narinfo_body(r).await {
-            Some(body) => match verified_narinfo(ep, hash, store_path, &body) {
-                Some(path) => SharedProbeOutcome {
-                    latency_ms,
-                    kind: SampleKind::Hit,
-                    hit: Some((path, body)),
-                    request_sent: true,
+    let (kind, hit, failure_reason) = match response {
+        Ok(r) => match (sample_kind_from_status(r.status()), r.status()) {
+            (SampleKind::Hit, status) => match read_upstream_narinfo_body(r).await {
+                Some(body) => match verified_narinfo(ep, hash, store_path, &body) {
+                    Some(path) => (SampleKind::Hit, Some((path, body)), String::new()),
+                    None => (SampleKind::Miss, None, String::new()),
                 },
-                None => SharedProbeOutcome {
-                    latency_ms,
-                    kind: SampleKind::Miss,
-                    hit: None,
-                    request_sent: true,
-                },
+                None => (
+                    SampleKind::Error,
+                    None,
+                    format!("HTTP {status}, unreadable narinfo"),
+                ),
             },
-            None => SharedProbeOutcome {
-                latency_ms,
-                kind: SampleKind::Error,
-                hit: None,
-                request_sent: true,
-            },
+            (SampleKind::Miss, _) => (SampleKind::Miss, None, String::new()),
+            (SampleKind::Error, status) => (SampleKind::Error, None, format!("HTTP {status}")),
         },
-        Some(r) if sample_kind_from_status(r.status()) == SampleKind::Miss => SharedProbeOutcome {
-            latency_ms,
-            kind: SampleKind::Miss,
-            hit: None,
-            request_sent: true,
-        },
-        Some(_) | None => SharedProbeOutcome {
-            latency_ms,
-            kind: SampleKind::Error,
-            hit: None,
-            request_sent: true,
-        },
+        Err(reason) => (SampleKind::Error, None, reason),
     };
-    breakers().record(ep.id, outcome.kind, started);
-    outcome
+    record_request_outcome(ep.id, &ep.url, kind, started, &failure_reason);
+    SharedProbeOutcome {
+        latency_ms,
+        kind,
+        hit,
+        request_sent: true,
+    }
 }
 
 async fn probe_one(
@@ -666,33 +700,27 @@ pub async fn find_first_signed_upstream_narinfo<C: ConnectionTrait>(
     let mut futs: FuturesUnordered<_> = asked
         .into_iter()
         .map(|u| async move {
-            let url = u
-                .url
-                .append_api_path_to_base_url(&format!("{path_hash}.narinfo"));
             let sent_at = Instant::now();
-            let resp = match http.download_get_request_builder(
-                &url,
-                HttpProtocolSelection::select_http_protocol_from_cache_row(u.http1_only),
+            let response = request_narinfo(
+                http,
+                u.id,
+                &u.url,
+                u.http1_only,
                 u.credential.as_deref(),
-            ) {
-                Ok(request) => match request.timeout(PROBE_TIMEOUT).send().await {
-                    Ok(response) => Some(response),
-                    Err(error) => {
-                        warn_once_per_upstream_until_refusal_reason_changes_that_outbound_address_rule_refused_fetch(u.id, &u.url, &error);
-                        None
-                    }
-                },
-                Err(error) => {
-                    warn_once_per_upstream_until_refusal_reason_changes_that_outbound_address_rule_refused_fetch(u.id, &u.url, &error);
-                    None
-                }
+                path_hash,
+                PROBE_TIMEOUT,
+            )
+            .await;
+            let (kind, failure_reason) = match &response {
+                Ok(response) => (
+                    sample_kind_from_status(response.status()),
+                    format!("HTTP {}", response.status()),
+                ),
+                Err(reason) => (SampleKind::Error, reason.clone()),
             };
-            let kind = resp.as_ref().map_or(SampleKind::Error, |response| {
-                sample_kind_from_status(response.status())
-            });
-            breakers().record(u.id, kind, sent_at);
-            let body = match (kind, resp) {
-                (SampleKind::Hit, Some(response)) => {
+            record_request_outcome(u.id, &u.url, kind, sent_at, &failure_reason);
+            let body = match (kind, response) {
+                (SampleKind::Hit, Ok(response)) => {
                     read_upstream_narinfo_body(response).await.map(Some)
                 }
                 (SampleKind::Miss, _) => Some(None),
@@ -1346,12 +1374,13 @@ mod tests {
 
         b.record_at(id, SampleKind::Error, t0, t0);
         assert!(!b.is_offline_at(id, later), "a single failure is no outage");
-        for _ in 1..TRIP_AFTER {
-            b.record_at(id, SampleKind::Error, t0, t0);
-        }
+        let outage_starts = (1..TRIP_AFTER)
+            .filter(|_| b.record_at(id, SampleKind::Error, t0, t0))
+            .count();
+        assert_eq!(outage_starts, 1);
         assert!(!b.is_offline_at(id, later - Duration::from_secs(1)));
 
-        b.record_at(id, SampleKind::Error, later, later);
+        assert!(!b.record_at(id, SampleKind::Error, later, later));
         assert!(b.is_offline_at(id, later), "a new failure keeps the start");
         assert!(
             b.allows_at(id, later + BREAKER_COOLDOWN),
@@ -1495,10 +1524,11 @@ mod tests {
 
     #[tokio::test]
     async fn a_miss_on_every_upstream_is_an_answer() {
-        let (_a, a) = upstream_answering(404).await;
+        let (_a, a) = upstream_answering(403).await;
         let (_b, b) = upstream_answering(404).await;
+        let (_c, c) = upstream_answering(410).await;
 
-        let result = lookup(vec![a, b]).await;
+        let result = lookup(vec![a, b, c]).await;
 
         assert!(result.best.is_none());
         assert!(result.unanswered.is_empty(), "{:?}", result.unanswered);
@@ -1591,6 +1621,31 @@ mod tests {
         .await;
 
         assert_eq!(logs.warning_lines().len(), 2, "{:#?}", logs.warning_lines());
+    }
+
+    #[tokio::test]
+    async fn repeated_error_statuses_log_one_warning_with_the_status() {
+        let logs = CapturedLogs::default();
+        let _guard = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_writer(logs.clone())
+                .with_ansi(false)
+                .finish(),
+        );
+        let (_server, failing) = upstream_answering(503).await;
+
+        for _ in 0..TRIP_AFTER + 1 {
+            lookup(vec![failing.clone()]).await;
+        }
+
+        let warnings = logs.warning_lines();
+        assert_eq!(warnings.len(), 1, "{warnings:#?}");
+        assert!(
+            warnings[0].contains("host=127.0.0.1")
+                && warnings[0].contains("HTTP 503 Service Unavailable"),
+            "{}",
+            warnings[0]
+        );
     }
 
     #[tokio::test]

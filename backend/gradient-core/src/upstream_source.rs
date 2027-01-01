@@ -32,7 +32,8 @@ use sea_orm::ConnectionTrait;
 use tokio::sync::{OnceCell, Semaphore};
 
 use crate::upstream::{
-    FileLookup, SampleKind, breakers, sample_kind_from_status, server_broken_from_status,
+    FileLookup, SampleKind, breakers, record_request_outcome, sample_kind_from_status,
+    server_broken_from_status,
 };
 pub use gradient_api_types::ProtocolProbe;
 
@@ -328,26 +329,41 @@ pub async fn fetch_from_upstream_caches(
         let url = source.url.append_api_path_to_base_url(path);
         let protocol =
             HttpProtocolSelection::select_http_protocol_from_cache_row(source.http1_only);
-        let Ok(request) =
-            http.download_get_request_builder(&url, protocol, source.credential.as_deref())
-        else {
-            breakers().record(source.id, SampleKind::Error, sent_at);
-            unanswered.push(source.id);
-            continue;
-        };
+        let request =
+            match http.download_get_request_builder(&url, protocol, source.credential.as_deref()) {
+                Ok(request) => request,
+                Err(refused) => {
+                    record_request_outcome(
+                        source.id,
+                        &source.url,
+                        SampleKind::Error,
+                        sent_at,
+                        &refused.to_string(),
+                    );
+                    unanswered.push(source.id);
+                    continue;
+                }
+            };
         let response = match timeout {
             Some(t) => request.timeout(t),
             None => request,
         }
         .send()
-        .await;
+        .await
+        .map_err(reqwest::Error::without_url);
         let status = response.as_ref().ok().map(reqwest::Response::status);
         let kind = status.map_or(SampleKind::Error, sample_kind_from_status);
         let answered = kind == SampleKind::Error && !status.is_none_or(server_broken_from_status);
-        breakers().record(
+        let failure_reason = match &response {
+            Ok(response) => format!("HTTP {}", response.status()),
+            Err(error) => send_failure_reason(error),
+        };
+        record_request_outcome(
             source.id,
+            &source.url,
             if answered { SampleKind::Miss } else { kind },
             sent_at,
+            &failure_reason,
         );
         match (kind, response) {
             (SampleKind::Hit, Ok(response)) => {
@@ -528,7 +544,7 @@ fn nix_cache_info_is_stale(endpoint: &UpstreamEndpoint, now: NaiveDateTime) -> b
         .is_none_or(|fetched_at| now - fetched_at > NIX_CACHE_INFO_MAX_AGE)
 }
 
-fn send_failure_reason(error: &reqwest::Error) -> String {
+pub(crate) fn send_failure_reason(error: &reqwest::Error) -> String {
     if error.is_timeout() {
         return "timed out".into();
     }
