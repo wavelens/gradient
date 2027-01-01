@@ -62,8 +62,8 @@ A miss count as final only after every upstream cache answered with `403`, `404`
 - The shared build keep `probed = false` and stay unbuildable.
 - The probe can query that shared build again after 5 seconds. Further errors double the delay, up to 60 seconds. Shared builds that wait only for a tripped upstream cache get a new query at the end of the earliest breaker cooldown.
 - The recovery check ask again within one `PROBE_SWEEP` interval.
-- The server log one warning per silent upstream cache and chunk.
-- The evaluation show that warning once per upstream cache, with `upstream-probe` as the source.
+- The server can log one warning with the reason at the first trip of a breaker. The next warning needs an answer of the upstream cache in between.
+- The evaluation can show one warning per silent upstream cache, with `upstream-probe` as the source.
 - An admin can deactivate a silent upstream cache. The next pass then ask only the remaining upstream caches.
 
 ## Applying a Hit
