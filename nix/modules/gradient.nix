@@ -81,7 +81,8 @@
 
   nginxWorkerConnections = 16384;
 
-  # Rate limiting and the audit log use X-Forwarded-For from this proxy. Replace the value from the client in nginx. Don't append to it.
+  proxyHeaders = import ./nginx-proxy-headers.nix;
+
   serverLocation = extraConfig: {
     proxyPass = "http://gradient_server";
     recommendedProxySettings = false;
@@ -89,8 +90,7 @@
       proxy_http_version 1.1;
       proxy_set_header Upgrade $http_upgrade;
       proxy_set_header Connection $gradient_connection_header;
-      proxy_set_header X-Forwarded-For $remote_addr;
-    '' + extraConfig;
+    '' + proxyHeaders + extraConfig;
   };
 
   frontendRoot = "${cfg.packages.frontend}/share/gradient-frontend";
