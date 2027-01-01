@@ -48,7 +48,8 @@ pub struct ExecArgs {
     pub guest_cpus: Option<u32>,
 
     /// Memory in MB the running and warm guests of this worker share. An exec job waits
-    /// until its `memoryMb` fits. `null` uses 80 % of the host memory.
+    /// until its `memoryMb` fits. `null` uses 80 % of the host memory, or of
+    /// {option}`services.gradient.worker.system.reportedRamLimitMb` when that is lower.
     pub guest_memory_mb: Option<u64>,
 
     /// The disk capacity (MB) that the {file}`/work` disks of running guests share. Exec jobs wait until that `diskMb` can fit. `null` can use 80 % of the free space on {file}`<services.gradient.worker.baseDir>/guests`. The system measures the free space again before each guest starts. Space already used by running guests can count as free.

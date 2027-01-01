@@ -400,6 +400,19 @@ mod tests {
     }
 
     #[test]
+    fn the_reported_ram_is_the_measured_ram_up_to_the_limit() {
+        let report = |args: &[&str], measured_mb| {
+            let config = parse(args).expect("valid flags");
+            config.system.ram_to_report(measured_mb)
+        };
+        let limited = ["--system-reported-ram-limit-mb", "32000"];
+
+        assert_eq!(report(&[], 64_000), 64_000);
+        assert_eq!(report(&limited, 64_000), 32_000);
+        assert_eq!(report(&limited, 8_000), 8_000);
+    }
+
+    #[test]
     fn both_memory_options_together_are_refused() {
         let mut config = WorkerConfig::default();
         config.system.min_free_ram_mb = 512;

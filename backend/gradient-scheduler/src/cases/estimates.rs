@@ -159,7 +159,7 @@ async fn e02_an_out_of_memory_kill_at_one_core_fails_the_build() {
     );
     assert_eq!(
         last_failure_message(&case, A).await,
-        Some(out_of_memory_text_at_one_core(8_000)),
+        Some(out_of_memory_text_at_one_core(100_000)),
         "after 2: failure message"
     );
     assert!(
@@ -668,7 +668,7 @@ async fn e17_build_predicted_larger_than_every_project_worker_is_dispatched_to_l
     );
     assert_eq!(
         last_failure_message(&case, A).await,
-        Some(out_of_memory_text_at_one_core(16_000)),
+        Some(out_of_memory_text_at_one_core(100_000)),
         "After 1: failure message"
     );
     case.check("step 1").await;
@@ -703,7 +703,7 @@ async fn run_out_of_memory_case_collect_dispatched_core_counts_and_assert_failed
     );
     assert_eq!(
         last_failure_message(&case, A).await,
-        Some(out_of_memory_text_at_one_core(64_000)),
+        Some(out_of_memory_text_at_one_core(100_000)),
         "After 1: failure message"
     );
     case.check("step 1").await;
@@ -772,7 +772,7 @@ async fn e20_zero_used_cores_with_oom_mark_spends_attempt_without_out_of_memory_
     );
     assert_ne!(
         last_failure_message(&case, A).await,
-        Some(out_of_memory_text_at_one_core(64_000)),
+        Some(out_of_memory_text_at_one_core(100_000)),
         "after 3: The reported 0 cores do not come from an out-of-memory kill at 1 core."
     );
     case.check("step 3").await;

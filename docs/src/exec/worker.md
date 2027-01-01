@@ -167,7 +167,7 @@ Workers provide a budget for guest CPUs, memory and disk. Both running guests an
 | Worker option | Default |
 |---|---|
 | `exec.guestCpus` | CPU count of the host |
-| `exec.guestMemoryMb` | 80 % of the host memory |
+| `exec.guestMemoryMb` | 80 % of the host memory, or of `system.reportedRamLimitMb` when that is lower |
 | `exec.guestDiskMb` | 80 % of the free space under `<worker.baseDir>/guests`, measured before each guest start |
 
 - Only workers with enough free budget start jobs. Jobs with no such worker stay queued, the same way jobs wait on busy devices.

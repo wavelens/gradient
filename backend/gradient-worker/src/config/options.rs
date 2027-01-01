@@ -251,6 +251,21 @@ pub struct SystemArgs {
     /// {option}`services.gradient.worker.eval.maxRss` still bounds steady-state memory.
     #[arg(default_value_t = 0)]
     pub min_free_ram_mb: u64,
+
+    /// The maximum RAM (in MiB) that workers report to the server, reported as total RAM and as
+    /// free RAM. The scheduler can leave the rest to other programs on the host. Setting `null`
+    /// makes the worker report all RAM. The default for
+    /// {option}`services.gradient.worker.exec.guestMemoryMb` is 80% of the reported RAM. This
+    /// limit doesn't stop evaluations or builds from using more. Set
+    /// {option}`services.gradient.worker.eval.maxMemory` to limit evaluation subprocesses.
+    pub reported_ram_limit_mb: Option<NonZeroU64>,
+}
+
+impl SystemArgs {
+    pub fn ram_to_report(&self, measured_mb: u64) -> u64 {
+        self.reported_ram_limit_mb
+            .map_or(measured_mb, |limit| measured_mb.min(limit.get()))
+    }
 }
 
 #[config_group("nix_daemon", env = "worker_nix_daemon")]

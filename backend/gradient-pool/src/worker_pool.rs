@@ -583,22 +583,20 @@ impl WorkerPool {
             .get(id)
             .map(|slot| (slot.shared().ram_total_mb, slot.shared().cpu_count))
             .unwrap_or_default();
-        let worker_reported_peak_ram_or_core_count_above_advertised =
-            metrics.peak_ram_mb.is_some_and(|peak| peak > ram_total_mb)
-                || metrics.build_cores.is_some_and(|cores| cores > cpu_count);
+        let worker_reported_core_count_above_advertised =
+            metrics.build_cores.is_some_and(|cores| cores > cpu_count);
         let clamped = BuildMetrics {
             peak_ram_mb: metrics
                 .peak_ram_mb
-                .filter(|&peak| ram_total_mb > 0 && peak > 0)
-                .map(|peak| peak.min(ram_total_mb)),
+                .filter(|&peak| ram_total_mb > 0 && peak > 0),
             build_cores: metrics
                 .build_cores
                 .filter(|&cores| cpu_count > 0 && cores > 0)
                 .map(|cores| cores.min(cpu_count)),
             ..metrics.clone()
         };
-        if worker_reported_peak_ram_or_core_count_above_advertised {
-            tracing::warn!(worker = %id, %job_id, ram_total_mb, cpu_count, "A worker reported values above the limits that the worker advertised. Build metrics stay clamped to the RAM and core count that the worker advertised.");
+        if worker_reported_core_count_above_advertised {
+            tracing::warn!(worker = %id, %job_id, cpu_count, "A worker reported more cores than it advertised. The server stores the advertised core count for this build.");
         }
         clamped
     }
