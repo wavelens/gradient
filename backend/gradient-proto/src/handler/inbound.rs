@@ -74,10 +74,6 @@ pub(crate) struct ActiveJob {
     pub outputs_reported: Option<watch::Sender<bool>>,
 }
 
-/// Uploads here belong to builds that started before the inputs were committed. The server can
-/// record uploaded output only once the worker has reported the build output. The worker can report
-/// that output after the worker has compared the committed inputs with the inputs that the build
-/// used. The wait can end with an error when the job has ended or the session has closed.
 #[derive(Default)]
 pub(crate) struct OutputWatch(Option<watch::Receiver<bool>>);
 
@@ -97,9 +93,9 @@ impl OutputWatch {
     }
 }
 
-#[derive(Default)]
 pub(crate) struct UploadAssignment {
     pub job_id: String,
+    pub project: ProjectId,
     pub id: Option<DispatchedJobId>,
     pub outputs_reported: OutputWatch,
 }
@@ -391,10 +387,17 @@ impl ActiveJobs {
     ) -> Result<UploadAssignment, UploadOutcome> {
         let jobs = self.0.lock();
         let Some(job) = jobs.get(&job_id) else {
-            return Ok(UploadAssignment {
-                job_id,
-                ..Default::default()
-            });
+            return match self.fetch_project(&job_id) {
+                Some(project) if !built_before_input_confirmation => Ok(UploadAssignment {
+                    job_id,
+                    project,
+                    id: None,
+                    outputs_reported: OutputWatch::default(),
+                }),
+                _ => Err(UploadOutcome::Rejected {
+                    reason: format!("This session does not run job {job_id}."),
+                }),
+            };
         };
         let sent_by_older_worker =
             stated_assignment_id.is_empty() && job.outputs_reported.is_none();
@@ -409,6 +412,7 @@ impl ActiveJobs {
         let outputs_reported = job.outputs_reported.as_ref().map(watch::Sender::subscribe);
         Ok(UploadAssignment {
             job_id,
+            project: job.pending.project_id(),
             id: Some(job.assignment_id),
             outputs_reported: OutputWatch(outputs_reported),
         })
@@ -3219,11 +3223,10 @@ pub(in crate::handler) mod fixture {
         active: &ActiveJobs,
         job_id: &str,
     ) -> UploadAssignment {
-        let current = active.assignment_id(job_id);
-        let stated = current.map(|id| id.to_string()).unwrap_or_default();
+        let stated = active.assignment_id(job_id).unwrap().to_string();
         active
             .for_assignment(job_id.to_owned(), &stated, false)
-            .unwrap()
+            .unwrap_or_else(|refusal| panic!("{refusal:?}"))
     }
 
     pub(in crate::handler) fn job_waiting_for_output(assignment_id: DispatchedJobId) -> ActiveJobs {

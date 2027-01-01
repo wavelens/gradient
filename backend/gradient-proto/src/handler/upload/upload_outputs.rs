@@ -71,6 +71,7 @@ impl UploadTask {
             job_id,
             id,
             outputs_reported,
+            ..
         } = assignment;
         match outputs_reported.wait_until_write_allowed().await {
             Ok(()) => rejected.extend(self.index_bundle_nars(&job_id, id, stored).await),

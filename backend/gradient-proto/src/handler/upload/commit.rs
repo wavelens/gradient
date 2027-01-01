@@ -1220,6 +1220,13 @@ pub(super) mod tests {
         state
     }
 
+    fn test_job_output_watch(active: &ActiveJobs) -> OutputWatch {
+        active
+            .assignment_id(JOB)
+            .map(|_| current_assignment(active, JOB).outputs_reported)
+            .unwrap_or_default()
+    }
+
     async fn build_output_commit(
         state: &Arc<ServerState>,
         project: ProjectId,
@@ -1261,7 +1268,7 @@ pub(super) mod tests {
             permit,
             output_byte_reservation: None,
             early_upload: None,
-            outputs_reported: current_assignment(active, JOB).outputs_reported,
+            outputs_reported: test_job_output_watch(active),
         };
         (commit, sent, dir)
     }
@@ -1917,7 +1924,7 @@ pub(super) mod tests {
                 permit,
                 output_byte_reservation: None,
                 early_upload: None,
-                outputs_reported: current_assignment(&active, JOB).outputs_reported,
+                outputs_reported: test_job_output_watch(&active),
             });
             tokio::time::timeout(std::time::Duration::from_secs(30), commit)
                 .await

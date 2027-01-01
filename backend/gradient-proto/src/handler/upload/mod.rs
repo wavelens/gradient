@@ -87,17 +87,7 @@ impl InboundContext<'_> {
         size: u64,
         uploads: &mut UploadSession,
     ) {
-        let job_id = assignment.job_id.clone();
-        let Some(project) = self.active.session_project(&job_id) else {
-            return self
-                .settle(
-                    request_id,
-                    UploadOutcome::Rejected {
-                        reason: format!("This session does not run job {job_id}."),
-                    },
-                )
-                .await;
-        };
+        let (job_id, project) = (assignment.job_id.clone(), assignment.project);
         let mut output_byte_reservation = None;
         let (key, segment_cache) = match &object {
             UploadObject::Nar { store_path } => match nar_key(store_path) {
@@ -201,7 +191,6 @@ impl InboundContext<'_> {
         let priority = gradient_wire::messages::is_small_upload(size);
         let queued = Queued {
             assignment,
-            project,
             object,
             segment_cache,
             size,
@@ -284,7 +273,6 @@ impl InboundContext<'_> {
                         key,
                         segment_cache: queued.segment_cache,
                         assignment: queued.assignment,
-                        project: queued.project,
                         object: queued.object,
                         size: queued.size,
                         permit,
@@ -398,13 +386,13 @@ impl InboundContext<'_> {
         let trusted: Vec<gradient_types::MCachedPath> =
             trusted_content_variants_for_project_by_store_path_hash_best_ranked_first_up_to_count_per_hash(
                 &self.handles.db.worker_db,
-                queued.project,
+                queued.assignment.project,
                 &[stored.hash().to_owned()],
                 1,
             )
             .await
             .inspect_err(|error| {
-                warn!(peer_id = %self.peer_id, project = %queued.project, %store_path, error = format!("{error:#}"), "trusted derivation file lookup failed");
+                warn!(peer_id = %self.peer_id, project = %queued.assignment.project, %store_path, error = format!("{error:#}"), "trusted derivation file lookup failed");
             })
             .map(|variants| variants.into_values().flatten().collect())
             .unwrap_or_default();
@@ -414,10 +402,15 @@ impl InboundContext<'_> {
         self.handles
             .db
             .queue_store_path_hashes_for_unsigned_signature_placeholder_insertion(
-                queued.project,
+                queued.assignment.project,
                 [stored.hash().to_owned()],
             );
-        super::nar::commit_existing_paths(self.handles, self.peer_id, queued.project, trusted);
+        super::nar::commit_existing_paths(
+            self.handles,
+            self.peer_id,
+            queued.assignment.project,
+            trusted,
+        );
         true
     }
 
@@ -523,6 +516,7 @@ impl InboundContext<'_> {
         };
         let UploadAssignment {
             job_id,
+            project,
             id,
             outputs_reported,
         } = granted.assignment;
@@ -532,7 +526,7 @@ impl InboundContext<'_> {
             handles: self.handles.clone(),
             peer_id: self.peer_id.to_owned(),
             request_id,
-            project: granted.project,
+            project,
             dispatched_job: id,
             fork_evaluation_id: self.active.unapproved_fork_evaluation_id(&job_id),
             active: self.active.clone(),
@@ -577,12 +571,7 @@ impl InboundContext<'_> {
                 return send_upload_path_results(&writer, request_id, rejected, &mapper).await;
             }
         };
-        let job_id = &assignment.job_id;
-        let Some(project) = self.active.session_project(job_id) else {
-            let reason = format!("This session does not run job {job_id}.");
-            let rejected = reject_outputs_with_reason(&nars, &reason);
-            return send_upload_path_results(&writer, request_id, rejected, &mapper).await;
-        };
+        let (job_id, project) = (&assignment.job_id, assignment.project);
         let bytes = nars.iter().map(|nar| nar.data.len() as u64).sum();
         let early_upload = assignment
             .outputs_reported
@@ -961,7 +950,7 @@ mod tests {
         JOB, TestSession, current_assignment, decode, job_waiting_for_output, pending_build,
         pending_build_job_for_project_with_output_store_paths, pending_exec,
     };
-    use crate::handler::inbound::{ActiveJob, UPLOAD_FROM_EARLIER_ASSIGNMENT};
+    use crate::handler::inbound::{ActiveJob, ActiveJobs, UPLOAD_FROM_EARLIER_ASSIGNMENT};
     use gradient_fixtures::mock::{empty_db, mock_db};
     use gradient_scheduler::jobs::PendingJob;
     use gradient_test_support::state::test_state;
@@ -980,9 +969,16 @@ mod tests {
             size: u64,
             uploads: &mut UploadSession,
         ) {
-            let assignment = current_assignment(self.active, &job_id);
-            self.on_assigned_upload_request(assignment, request_id, object, size, uploads)
-                .await;
+            let assignment_id = self.active.assignment_id(&job_id);
+            let request = ClientMessage::UploadRequest {
+                job_id,
+                assignment_id: assignment_id.map(|id| id.to_string()).unwrap_or_default(),
+                built_before_input_confirmation: false,
+                request_id,
+                object,
+                size,
+            };
+            self.handle(request, uploads).await;
         }
     }
 
@@ -1567,6 +1563,22 @@ mod tests {
             }
         ));
         assert_eq!(state.memory.upload_admission.in_flight(), 0);
+    }
+
+    #[test]
+    fn an_upload_gets_an_assignment_only_for_a_running_job_or_fetch() {
+        let active = ActiveJobs::default();
+        let project = ProjectId::now_v7();
+        active.insert_fetch("fetch:1".into(), project);
+        let assignment = |job_id: &str, early| active.for_assignment(job_id.into(), "", early);
+
+        assert!(assignment("fetch:1", false).is_ok_and(|found| found.project == project));
+        for (job_id, early) in [("fetch:1", true), (JOB, true), (JOB, false)] {
+            assert!(matches!(
+                assignment(job_id, early),
+                Err(UploadOutcome::Rejected { .. })
+            ));
+        }
     }
 
     #[tokio::test]

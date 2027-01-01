@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use gradient_storage::PartialWriter;
 use gradient_storage::admission::{ObjectKey, UploadPermit, UploadReservation};
-use gradient_types::ids::{CacheId, DispatchedJobId, ProjectId};
+use gradient_types::ids::{CacheId, DispatchedJobId};
 use gradient_wire::types::{UploadMetadata, UploadObject};
 
 use super::super::inbound::UploadAssignment;
@@ -84,7 +84,6 @@ pub(in crate::handler) enum UploadedStorePathDeriverChoice {
 
 pub(in crate::handler) struct Queued {
     pub assignment: UploadAssignment,
-    pub project: ProjectId,
     pub object: UploadObject,
     pub segment_cache: Option<CacheId>,
     pub size: u64,
@@ -96,7 +95,6 @@ pub(in crate::handler) struct Granted {
     pub key: ObjectKey,
     pub segment_cache: Option<CacheId>,
     pub assignment: UploadAssignment,
-    pub project: ProjectId,
     pub object: UploadObject,
     pub size: u64,
     pub permit: UploadPermit,
@@ -239,8 +237,10 @@ impl UploadTable {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::handler::inbound::OutputWatch;
     use gradient_storage::PartialStore;
     use gradient_storage::admission::{Admitted, Limits, UploadAdmission};
+    use gradient_types::ids::ProjectId;
     use std::sync::Arc;
     use std::time::Duration;
 
@@ -253,13 +253,18 @@ mod tests {
         }
     }
 
+    fn upload_assignment(job_id: &str) -> UploadAssignment {
+        UploadAssignment {
+            job_id: job_id.to_owned(),
+            project: ProjectId::nil(),
+            id: None,
+            outputs_reported: OutputWatch::default(),
+        }
+    }
+
     fn build_queued_worker_upload_entry(job_id: &str, object: UploadObject, size: u64) -> Queued {
         Queued {
-            assignment: UploadAssignment {
-                job_id: job_id.into(),
-                ..Default::default()
-            },
-            project: ProjectId::nil(),
+            assignment: upload_assignment(job_id),
             object,
             segment_cache: None,
             size,
@@ -298,11 +303,7 @@ mod tests {
             Granted {
                 key: ObjectKey::Nar("a".repeat(32)),
                 segment_cache: None,
-                assignment: UploadAssignment {
-                    job_id: "build:1".into(),
-                    ..Default::default()
-                },
-                project: ProjectId::nil(),
+                assignment: upload_assignment("build:1"),
                 object: nar(0),
                 size: 10,
                 permit,
@@ -347,11 +348,7 @@ mod tests {
             Granted {
                 key: ObjectKey::Nar("a".repeat(32)),
                 segment_cache: None,
-                assignment: UploadAssignment {
-                    job_id: "build:1".into(),
-                    ..Default::default()
-                },
-                project: ProjectId::nil(),
+                assignment: upload_assignment("build:1"),
                 object: nar(0),
                 size: 10,
                 permit,
