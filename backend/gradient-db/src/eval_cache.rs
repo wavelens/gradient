@@ -257,7 +257,7 @@ mod tests {
     use gradient_fixtures::mock::{exec_ok, mock_db, raw_statements};
     use gradient_fixtures::rows;
     use gradient_storage::eval_cache_segment::{
-        ATTR_PLACEHOLDER, EvalCacheRow, SEGMENT_MAX_BYTES, encode,
+        ATTR_IFD_BUILD, ATTR_PLACEHOLDER, EvalCacheRow, SEGMENT_MAX_BYTES, encode,
     };
     use gradient_types::{ECache, EProject, EUser};
     use sea_orm::{DatabaseConnection, Value};
@@ -355,6 +355,38 @@ mod tests {
         assert_eq!(
             decode(&bytes).unwrap(),
             vec![row("a", 2, "x"), row("b", 2, "y")]
+        );
+    }
+
+    #[tokio::test]
+    async fn compaction_keeps_builds_of_imports() {
+        let store = store_key(CacheId::now_v7(), ProjectId::now_v7());
+        let dir = tempfile::TempDir::new().unwrap();
+        let nar_storage = NarStore::local(dir.path()).unwrap();
+        let import = row("x.drv", ATTR_IFD_BUILD, "other.x86_64-linux.source");
+        for rows in [
+            [import.clone()],
+            [row("a", 2, "x")],
+            [import.clone()],
+            [row("b", 2, "y")],
+        ] {
+            put_segment(&nar_storage, &store, &rows).await;
+        }
+
+        let plan = plan_compaction(&nar_storage, &store).await.unwrap();
+        apply_compaction(&one_exec(), &nar_storage, &store, &[], plan)
+            .await
+            .unwrap();
+
+        let mut rows = Vec::new();
+        for key in listed(&nar_storage, &store).await {
+            let bytes = nar_storage.get_eval_cache(&key).await.unwrap().unwrap();
+            rows.push(decode(&bytes).unwrap());
+        }
+        rows.sort_by_key(Vec::len);
+        assert_eq!(
+            rows,
+            [vec![import], vec![row("a", 2, "x"), row("b", 2, "y")]]
         );
     }
 
