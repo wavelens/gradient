@@ -950,6 +950,59 @@ async fn gitea_fork_pull_request_from_untrusted_sender_waits_for_approval_then_q
     s.db.finish().await;
 }
 
+#[tokio::test]
+async fn skip_fork_approval_queues_a_fork_pull_request_without_project_credentials() {
+    let secret = "webhook-secret-plaintext";
+    let s =
+        set_up_test_database_and_mock_gitea_repository_for_pull_request_with_required_approval_and_write_permission(
+            secret, 0,
+        )
+        .await;
+    let conn = s.db.connection();
+    let crypt = write_content_to_new_temp_file("this-is-a-32-byte-crypt-key!!!!");
+    let server = TestState::new()
+        .web_db(conn.clone())
+        .worker_db(conn)
+        .cli(|cli| {
+            cli.secrets.crypt_file = crypt;
+            cli.pull_requests.skip_fork_approval = true;
+        })
+        .server();
+    insert_pending_approval_for_pull_request_7_with_commit_and_gradient_recorded_time(
+        &s,
+        "0123456789abcdef0123456789abcdef01234567",
+        test_date(),
+    )
+    .await;
+
+    let response = post_signed_gitea_webhook_with_event_name(
+        &server,
+        &format!("/api/v1/hooks/{}", s.connection.id),
+        "pull_request",
+        secret,
+        build_gitea_pull_request_webhook_json_body(
+            "opened",
+            "external",
+            "abcdef0123456789abcdef0123456789abcdef01",
+            &s.repository_clone_url,
+        )
+        .as_bytes(),
+    )
+    .await;
+
+    assert_webhook_queued_one_evaluation_and_evaluation_row_exists(&s.db, &response).await;
+    assert!(
+        !s.db.rows::<evaluation::Entity>().await[0]
+            .allows_project_credentials_and_privileged_actions
+    );
+    assert!(
+        read_stored_pull_request_approval_rows(&s.db)
+            .await
+            .is_empty()
+    );
+    s.db.finish().await;
+}
+
 fn build_gitea_pull_request_webhook_json_body(
     action: &str,
     sender: &str,

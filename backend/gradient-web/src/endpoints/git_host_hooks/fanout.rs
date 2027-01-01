@@ -537,6 +537,7 @@ where
                     &task.repository,
                     &commit_hash,
                     require_approval,
+                    ci.db.config.pull_requests.skip_fork_approval,
                     |owner: String, repo: String, login: String| {
                         let (task_id, commit_hash) = (task.id, commit_hash.as_slice());
                         async move {
@@ -594,6 +595,20 @@ where
                 EvaluationCodeTrust::ForkPullRequestCodeApprovedForHeadCommit
             }
         };
+
+        if code_trust == EvaluationCodeTrust::UntrustedForkPullRequestCodeWithoutApproval
+            && let Some(pr_number) = pr_number
+            && let Err(e) = gradient_db::fork_pull_request_approvals::delete_stale_commit_approvals(
+                &ci.db.web_db,
+                task.id,
+                pr_number,
+                &commit_hash,
+                gradient_types::now(),
+            )
+            .await
+        {
+            warn!(error = %e, task_id = %task.id, "Delete outdated approvals of the pull request");
+        }
 
         if let (Some(base), Some(filter)) = (
             path_filter_base_commit_description.as_ref(),
@@ -802,6 +817,7 @@ async fn decide_evaluation_code_trust_from_approval_context_repository_and_push_
     repository: &str,
     commit_hash: &[u8],
     require_approval: bool,
+    skip_fork_approval: bool,
     login_can_push_to_repo_lookup: impl Fn(String, String, String) -> CanPushToRepoLookupFuture,
 ) -> PullRequestCommitEvaluationStartDecision
 where
@@ -835,6 +851,7 @@ where
         ctx,
         commit_hash,
         require_approval,
+        skip_fork_approval,
         author_and_sender_can_push,
     )
 }
@@ -874,13 +891,14 @@ fn decide_evaluation_code_trust_for_pull_request_commit(
     ctx: &PullRequestApprovalContext,
     commit_hash: &[u8],
     require_approval: bool,
+    skip_fork_approval: bool,
     author_and_sender_can_push: bool,
 ) -> PullRequestCommitEvaluationStartDecision {
     let code_trust = if matches!(ctx.is_fork, Some(false)) || author_and_sender_can_push {
         EvaluationCodeTrust::CodeWithProjectCredentials
     } else if ctx.approved_head_commit_sha.as_deref() == Some(commit_hash) {
         EvaluationCodeTrust::ForkPullRequestCodeApprovedForHeadCommit
-    } else if !require_approval && !ctx.unknown_author_requires_approval {
+    } else if skip_fork_approval || (!require_approval && !ctx.unknown_author_requires_approval) {
         EvaluationCodeTrust::UntrustedForkPullRequestCodeWithoutApproval
     } else {
         return PullRequestCommitEvaluationStartDecision::ForkPullRequestAwaitingMaintainerApproval {
@@ -1090,7 +1108,7 @@ mod tests {
             ..fork_ctx()
         };
         assert_eq!(
-            decide_evaluation_code_trust_for_pull_request_commit(&ctx, &HEAD, true, false),
+            decide_evaluation_code_trust_for_pull_request_commit(&ctx, &HEAD, true, false, false),
             start_with_evaluation_code_trust_decision(
                 EvaluationCodeTrust::CodeWithProjectCredentials
             )
@@ -1104,7 +1122,7 @@ mod tests {
             ..fork_ctx()
         };
         assert_eq!(
-            decide_evaluation_code_trust_for_pull_request_commit(&ctx, &HEAD, true, false),
+            decide_evaluation_code_trust_for_pull_request_commit(&ctx, &HEAD, true, false, false),
             PullRequestCommitEvaluationStartDecision::ForkPullRequestAwaitingMaintainerApproval {
                 pr_number: None,
                 pr_author: "external".into(),
@@ -1116,7 +1134,13 @@ mod tests {
     fn fork_pull_request_author_without_push_rights_waits_for_maintainer_approval_even_when_maintainer_sends_update_branch_event()
      {
         assert_eq!(
-            decide_evaluation_code_trust_for_pull_request_commit(&fork_ctx(), &HEAD, true, false),
+            decide_evaluation_code_trust_for_pull_request_commit(
+                &fork_ctx(),
+                &HEAD,
+                true,
+                false,
+                false
+            ),
             awaiting_approval()
         );
     }
@@ -1124,7 +1148,13 @@ mod tests {
     #[test]
     fn fork_pull_request_author_with_push_rights_runs_with_project_credentials() {
         assert_eq!(
-            decide_evaluation_code_trust_for_pull_request_commit(&fork_ctx(), &HEAD, true, true),
+            decide_evaluation_code_trust_for_pull_request_commit(
+                &fork_ctx(),
+                &HEAD,
+                true,
+                false,
+                true
+            ),
             start_with_evaluation_code_trust_decision(
                 EvaluationCodeTrust::CodeWithProjectCredentials
             )
@@ -1135,7 +1165,13 @@ mod tests {
     fn untrusted_fork_pull_request_runs_without_project_credentials_when_approval_is_not_required()
     {
         let PullRequestCommitEvaluationStartDecision::StartWithEvaluationCodeTrust(trust) =
-            decide_evaluation_code_trust_for_pull_request_commit(&fork_ctx(), &HEAD, false, false)
+            decide_evaluation_code_trust_for_pull_request_commit(
+                &fork_ctx(),
+                &HEAD,
+                false,
+                false,
+                false,
+            )
         else {
             panic!("expected an evaluation start");
         };
@@ -1147,13 +1183,56 @@ mod tests {
     }
 
     #[test]
+    fn skip_fork_approval_starts_forks_untrusted_and_keeps_the_trust_of_other_commits() {
+        let gitlab_fork = PullRequestApprovalContext {
+            unknown_author_requires_approval: true,
+            ..fork_ctx()
+        };
+        let same_repository = PullRequestApprovalContext {
+            is_fork: Some(false),
+            ..fork_ctx()
+        };
+        let approved = PullRequestApprovalContext {
+            approved_head_commit_sha: Some(HEAD.to_vec()),
+            ..fork_ctx()
+        };
+        for (ctx, trust) in [
+            (
+                fork_ctx(),
+                EvaluationCodeTrust::UntrustedForkPullRequestCodeWithoutApproval,
+            ),
+            (
+                gitlab_fork,
+                EvaluationCodeTrust::UntrustedForkPullRequestCodeWithoutApproval,
+            ),
+            (
+                same_repository,
+                EvaluationCodeTrust::CodeWithProjectCredentials,
+            ),
+            (
+                approved,
+                EvaluationCodeTrust::ForkPullRequestCodeApprovedForHeadCommit,
+            ),
+        ] {
+            assert_eq!(
+                decide_evaluation_code_trust_for_pull_request_commit(
+                    &ctx, &HEAD, true, true, false
+                ),
+                start_with_evaluation_code_trust_decision(trust)
+            );
+        }
+    }
+
+    #[test]
     fn maintainer_approval_counts_only_for_given_head_commit() {
         let approved = PullRequestApprovalContext {
             approved_head_commit_sha: Some(HEAD.to_vec()),
             ..fork_ctx()
         };
         assert_eq!(
-            decide_evaluation_code_trust_for_pull_request_commit(&approved, &HEAD, true, false),
+            decide_evaluation_code_trust_for_pull_request_commit(
+                &approved, &HEAD, true, false, false
+            ),
             start_with_evaluation_code_trust_decision(
                 EvaluationCodeTrust::ForkPullRequestCodeApprovedForHeadCommit
             )
@@ -1163,6 +1242,7 @@ mod tests {
                 &approved,
                 &[0xcd; 20],
                 true,
+                false,
                 false
             ),
             awaiting_approval()
@@ -1176,7 +1256,7 @@ mod tests {
             ..fork_ctx()
         };
         assert_eq!(
-            decide_evaluation_code_trust_for_pull_request_commit(&ctx, &HEAD, true, false),
+            decide_evaluation_code_trust_for_pull_request_commit(&ctx, &HEAD, true, false, false),
             awaiting_approval()
         );
     }
@@ -1205,6 +1285,7 @@ mod tests {
             "https://github.com/org/repo",
             &HEAD,
             require_approval,
+            false,
             |owner: String, repo: String, login: String| {
                 looked_up
                     .lock()
@@ -1304,6 +1385,7 @@ mod tests {
             "https://github.com/org/repo",
             &HEAD,
             require_approval,
+            false,
             |owner: String, repo: String, login: String| {
                 looked_up
                     .lock()

@@ -17,14 +17,14 @@ pub async fn add_pending_approval_for_pull_request_commit_and_remove_older_pendi
     db: &C,
     approval: MForkPullRequestApproval,
 ) -> Result<MForkPullRequestApproval, DbErr> {
-    EForkPullRequestApproval::delete_many()
-        .filter(CForkPullRequestApproval::Task.eq(approval.task))
-        .filter(CForkPullRequestApproval::PrNumber.eq(approval.pr_number))
-        .filter(CForkPullRequestApproval::CommitHash.ne(approval.commit_hash.clone()))
-        .filter(CForkPullRequestApproval::ApprovedAt.is_null())
-        .filter(CForkPullRequestApproval::CreatedAt.lte(approval.created_at))
-        .exec(db)
-        .await?;
+    delete_stale_commit_approvals(
+        db,
+        approval.task,
+        approval.pr_number as u64,
+        &approval.commit_hash,
+        approval.created_at,
+    )
+    .await?;
 
     Ok(insert_row_or_return_stored_row_on_conflict(
         db,
@@ -37,6 +37,24 @@ pub async fn add_pending_approval_for_pull_request_commit_and_remove_older_pendi
     )
     .await?
     .stored_row)
+}
+
+pub async fn delete_stale_commit_approvals<C: ConnectionTrait>(
+    db: &C,
+    task: TaskId,
+    pr_number: u64,
+    commit_hash: &[u8],
+    recorded_until: chrono::NaiveDateTime,
+) -> Result<u64, DbErr> {
+    Ok(EForkPullRequestApproval::delete_many()
+        .filter(CForkPullRequestApproval::Task.eq(task))
+        .filter(CForkPullRequestApproval::PrNumber.eq(pr_number as i64))
+        .filter(CForkPullRequestApproval::CommitHash.ne(commit_hash.to_vec()))
+        .filter(CForkPullRequestApproval::ApprovedAt.is_null())
+        .filter(CForkPullRequestApproval::CreatedAt.lte(recorded_until))
+        .exec(db)
+        .await?
+        .rows_affected)
 }
 
 pub async fn is_commit_approved_by_maintainer_for_task<C: ConnectionTrait>(

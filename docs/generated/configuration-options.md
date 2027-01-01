@@ -282,6 +282,7 @@ SPDX-License-Identifier: AGPL-3.0-only
 |---|---|---|---|---|
 | `pullRequests.commitEmail` | null or string | `null` | `GRADIENT_PULL_REQUESTS_COMMIT_EMAIL` | Git author and committer email for commits of the `open_pr` action. Set it to `null` to use the default of the Git host, as listed for `pullRequests.commitName`. |
 | `pullRequests.commitName` | null or string | `null` | `GRADIENT_PULL_REQUESTS_COMMIT_NAME` | Git author and committer name for commits of the `open_pr` action. Set it to `null` to use the default of the Git host. - GitHub: the App bot, with the commit marked as verified. - Gitea, Forgejo and GitLab: the token owner, with `Gradient <gradient@users.noreply.HOST>` as fallback. Grant the token the `read:user` or `read_user` scope for the owner lookup. |
+| `pullRequests.skipForkApproval` | bool | `false` | `GRADIENT_PULL_REQUESTS_SKIP_FORK_APPROVAL` | Whether evaluations of pull requests from forks start without maintainer approval for all tasks of this server. GitLab merge requests and pull request triggers with `require_approval` on fall under this setting too. These evaluations run without the project's secrets until maintainer approval of the commit with `/gradient run <commit>`. |
 
 ## `registration`
 

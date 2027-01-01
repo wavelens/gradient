@@ -141,6 +141,7 @@ Pull request events from the Git host activate this trigger. Push events don't a
 - **Missing Event**: Webhooks without a pull request event, or `actions` without `synchronize`, block evaluation for a push to a branch with a pull request.
 - **Closed Pull Requests**: Gradient can cancel unfinished evaluations of a closed pull request and delete its approvals. Gradient doesn't run commands on closed pull requests. A reply gives the reason.
 - **Approval in the UI**: The task page can list each waiting commit with an **Approve** button. The button needs the `triggerEvaluation` permission and no account on the Git host.
+- **Approval Off for the Server**: Server option `pullRequests.skipForkApproval` can disable approval for all tasks on the server regardless of `require_approval`. Commits from forks then start immediately and run without project secrets. `/gradient run <commit>` can run the commit as approved code with secrets. Commits that already wait still need approval or a newer commit. A newer commit removes the old one from the list.
 - **Dismissed Reviews**: Gradient can cancel the evaluation of a commit after dismissal of an approving review on GitHub. The commit then waits for approval again. Gitea, Forgejo and GitLab don't send dismissal events.
 - **Other Actions**: Events with an action other than `actions` don't start an evaluation. The webhook response can list each skipped event with reason `pull_request_action_not_in_trigger`.
 
