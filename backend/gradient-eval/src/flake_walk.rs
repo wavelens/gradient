@@ -5,7 +5,7 @@
  */
 
 use std::cell::RefCell;
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError};
 
 use anyhow::{Context as _, Result, anyhow};
 use nix_bindings::eval_cache::{AttrCursor, EvalCache};
@@ -21,7 +21,7 @@ use crate::ipc::{
     AttrError, DependencyDescriptionQuery, DerivationMetaReport, DiscoveryShard, ExecApp, License,
 };
 use crate::license::licenses_of;
-use crate::nix_eval::FlakeLockCheckFn;
+use crate::nix_eval::{CurrentAttrPath, FlakeLockCheckFn};
 use crate::run_app::{RunProgram, read_plain_app, read_run_app};
 use crate::strip_nix_store_prefix;
 use crate::wildcard_walk::{self, WalkNode};
@@ -64,20 +64,24 @@ pub struct FlakeWalker<'a> {
     locked: LockedFlake,
     settings: &'a FlakeSettings,
     pub(crate) state: &'a EvalState,
+    current_attr_path: &'a CurrentAttrPath,
 }
 
 impl<'a> FlakeWalker<'a> {
     #[tracing::instrument(level = "debug", skip_all)]
-    pub fn open(
+    pub(crate) fn open(
         ctx: &Arc<Context>,
         settings: &'a FlakeSettings,
         state: &'a EvalState,
         locked: LockedFlake,
+        current_attr_path: &'a CurrentAttrPath,
     ) -> Result<Self> {
         let cache = EvalCache::open(ctx, state, &locked)?;
         let root = CursorNode {
             cursor: cache.root()?,
             state,
+            path: Vec::new(),
+            current_attr_path,
         };
 
         Ok(FlakeWalker {
@@ -86,6 +90,7 @@ impl<'a> FlakeWalker<'a> {
             locked,
             settings,
             state,
+            current_attr_path,
         })
     }
 
@@ -128,6 +133,8 @@ impl<'a> FlakeWalker<'a> {
         Ok(CursorNode {
             cursor: self.cache.root()?,
             state: self.state,
+            path: Vec::new(),
+            current_attr_path: self.current_attr_path,
         })
     }
 
@@ -182,16 +189,17 @@ impl<'a> FlakeWalker<'a> {
     #[tracing::instrument(level = "debug", skip_all, fields(attr = attr_path))]
     pub fn resolve(&self, attr_path: &str, run_overrides: Option<&str>) -> Result<Resolved> {
         let (_, segs) = wildcard_walk::parse_pattern(attr_path);
-        let CursorNode { cursor, .. } = self
+        let attribute = self
             .last_path_parents
             .borrow_mut()
             .open_attribute_at_path(&segs, attr_path)?;
+        let cursor = attribute.start_attr_read();
 
-        let licenses = licenses_of(&cursor, self.state);
-        let app = exec_app::app_kind(&cursor)?;
+        let licenses = licenses_of(cursor, self.state);
+        let app = exec_app::app_kind(cursor)?;
         if let Some(run_overrides) = run_overrides {
             let program = RunProgram::of(&segs, app);
-            let app = read_run_app(self, &cursor, program, run_overrides)?;
+            let app = read_run_app(self, cursor, program, run_overrides)?;
             return Ok(Resolved {
                 drv_path: app.program_drv.clone(),
                 licenses,
@@ -201,7 +209,7 @@ impl<'a> FlakeWalker<'a> {
 
         match app {
             Some(AppKind::Exec) => {
-                let app = exec_app::read_exec_app(self, &cursor)?;
+                let app = exec_app::read_exec_app(self, cursor)?;
                 return Ok(Resolved {
                     drv_path: app.program_drv.clone(),
                     licenses,
@@ -210,7 +218,7 @@ impl<'a> FlakeWalker<'a> {
             }
             Some(AppKind::Plain) => {
                 return Ok(Resolved {
-                    drv_path: read_plain_app(&cursor, self.state)?.program_drv,
+                    drv_path: read_plain_app(cursor, self.state)?.program_drv,
                     licenses,
                     exec: None,
                 });
@@ -316,36 +324,49 @@ impl<N: WalkNode> OpenedSetPath<N> {
 struct CursorNode<'a> {
     cursor: AttrCursor,
     state: &'a EvalState,
+    path: Vec<String>,
+    current_attr_path: &'a CurrentAttrPath,
 }
 
 impl CursorNode<'_> {
+    fn start_attr_read(&self) -> &AttrCursor {
+        self.current_attr_path
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone_from(&self.path);
+        &self.cursor
+    }
+
     fn has_attr(&self, name: &str) -> Result<bool> {
-        Ok(self.cursor.maybe_get_attr(name)?.is_some())
+        Ok(self.start_attr_read().maybe_get_attr(name)?.is_some())
     }
 }
 
 impl WalkNode for CursorNode<'_> {
     fn child_names(&self) -> Result<Vec<String>> {
-        self.cursor
+        self.start_attr_read()
             .attrs(self.state)
             .map_err(|e| anyhow!("listing attributes: {e}"))
     }
 
     fn child(&self, name: &str) -> Result<Option<Self>> {
-        Ok(self.cursor.maybe_get_attr(name)?.map(|cursor| CursorNode {
+        let cursor = self.start_attr_read().maybe_get_attr(name)?;
+        Ok(cursor.map(|cursor| CursorNode {
             cursor,
             state: self.state,
+            path: self.path.iter().cloned().chain([name.to_owned()]).collect(),
+            current_attr_path: self.current_attr_path,
         }))
     }
 
     fn is_derivation(&self) -> Result<bool> {
-        self.cursor
+        self.start_attr_read()
             .is_derivation()
             .map_err(|e| anyhow!("is_derivation: {e}"))
     }
 
     fn is_app(&self) -> Result<bool> {
-        Ok(exec_app::app_kind(&self.cursor)?.is_some())
+        Ok(exec_app::app_kind(self.start_attr_read())?.is_some())
     }
 
     fn is_opaque(&self) -> Result<bool> {

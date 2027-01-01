@@ -19,6 +19,8 @@ use gradient_wire::types::{ImportOutcome, InputOutcome, Realisation};
 
 use super::AbortSignal;
 use super::eval::{Root, walk_and_publish};
+use super::eval_cache_sharing::EvalCacheSharing;
+use super::eval_cache_sync::ImportedBuild;
 use super::locked_input_downloader::LockedInputDownloader;
 use crate::traits::{DrvReader, JobReporter};
 use gradient_wire::messages::QueryMode;
@@ -33,6 +35,7 @@ pub(super) struct Imports<'a> {
     pub(super) reporter: &'a dyn JobReporter,
     pub(super) drv_reader: &'a dyn DrvReader,
     abort: AbortSignal,
+    eval_cache: Option<EvalCacheSharing>,
     names: Arc<Mutex<HashMap<String, String>>>,
     in_flight: Weak<ImportsInFlight<'a>>,
     _in_flight_keepalive: Option<Arc<ImportsInFlight<'a>>>,
@@ -49,9 +52,37 @@ impl<'a> Imports<'a> {
             reporter,
             drv_reader,
             abort,
+            eval_cache: None,
             names: Arc::default(),
             in_flight: Arc::downgrade(&in_flight),
             _in_flight_keepalive: Some(in_flight),
+        }
+    }
+
+    pub(super) fn with_eval_cache_file(self, eval_cache: Option<&EvalCacheSharing>) -> Self {
+        Self {
+            eval_cache: eval_cache.cloned(),
+            ..self
+        }
+    }
+
+    async fn remember_import_build(&self, drv_path: String, attribute_path: Vec<String>) {
+        let Some(eval_cache) = &self.eval_cache else {
+            return;
+        };
+        let entry_point = self
+            .names
+            .lock()
+            .iter()
+            .find_map(|(attr, named)| (*named == drv_path).then(|| attr.clone()));
+        if let Some(entry_point) = entry_point {
+            eval_cache
+                .remember_import_build(ImportedBuild {
+                    attribute_path,
+                    drv_path,
+                    entry_point,
+                })
+                .await;
         }
     }
 
@@ -148,7 +179,11 @@ impl<'a> EvalDependencySource<'a> {
 
 #[async_trait]
 impl EvalDependencies for EvalDependencySource<'_> {
-    async fn build_imports(&self, derived_paths: Vec<String>) -> Result<(), String> {
+    async fn build_imports(
+        &self,
+        derived_paths: Vec<String>,
+        attribute_path: Vec<String>,
+    ) -> Result<(), String> {
         let mut drv_paths: Vec<String> = derived_paths
             .iter()
             .map(|p| {
@@ -160,14 +195,17 @@ impl EvalDependencies for EvalDependencySource<'_> {
         drv_paths.sort_unstable();
         drv_paths.dedup();
 
-        let imports: Vec<_> = drv_paths
-            .into_iter()
-            .map(|drv| self.imports.import(drv))
-            .collect();
-        join_all(imports)
-            .await
-            .into_iter()
-            .try_for_each(|imported| imported.map(drop))
+        let imports = drv_paths.into_iter().map(|drv_path| {
+            let attribute_path = attribute_path.clone();
+            async move {
+                self.imports.import(drv_path.clone()).await?;
+                self.imports
+                    .remember_import_build(drv_path, attribute_path)
+                    .await;
+                Ok(())
+            }
+        });
+        join_all(imports).await.into_iter().collect()
     }
 
     async fn fetch_input(&self, request: String) -> Result<String, String> {
@@ -232,9 +270,13 @@ impl<'a> InputSource<'a> {
 
 #[async_trait]
 impl EvalDependencies for InputSource<'_> {
-    async fn build_imports(&self, derived_paths: Vec<String>) -> Result<(), String> {
+    async fn build_imports(
+        &self,
+        derived_paths: Vec<String>,
+        attribute_path: Vec<String>,
+    ) -> Result<(), String> {
         RefuseDependencies("an input update")
-            .build_imports(derived_paths)
+            .build_imports(derived_paths, attribute_path)
             .await
     }
 
@@ -470,7 +512,7 @@ mod tests {
         let builder = EvalDependencySource::new(imports);
 
         let answer = builder
-            .build_imports(vec![format!("{SOURCE_A}^out")])
+            .build_imports(vec![format!("{SOURCE_A}^out")], vec![])
             .now_or_never();
         assert!(answer.is_none(), "{answer:?}");
         drop(builder);
@@ -486,8 +528,8 @@ mod tests {
             EvalDependencySource::new(Imports::new(&reporter, &reader, AbortSignal::never()));
 
         let (first, second) = tokio::join!(
-            builder.build_imports(vec![format!("{SOURCE_A}^out")]),
-            builder.build_imports(vec![format!("{SOURCE_A}^*")]),
+            builder.build_imports(vec![format!("{SOURCE_A}^out")], vec![]),
+            builder.build_imports(vec![format!("{SOURCE_A}^*")], vec![]),
         );
 
         assert!(first.is_err(), "{first:?}");
@@ -503,7 +545,7 @@ mod tests {
             EvalDependencySource::new(Imports::new(&reporter, &reader, AbortSignal::never()));
 
         builder
-            .build_imports(vec![format!("{SOURCE_A}^out")])
+            .build_imports(vec![format!("{SOURCE_A}^out")], vec![])
             .await
             .expect("a completed import");
 
@@ -537,7 +579,9 @@ mod tests {
         let builder =
             EvalDependencySource::new(Imports::new(&reporter, &reader, AbortSignal::never()));
 
-        let built = builder.build_imports(vec![format!("{SOURCE_A}^out")]).await;
+        let built = builder
+            .build_imports(vec![format!("{SOURCE_A}^out")], vec![])
+            .await;
 
         assert_eq!(
             built,
@@ -560,7 +604,10 @@ mod tests {
             EvalDependencySource::new(Imports::new(&reporter, &reader, AbortSignal::never()));
 
         builder
-            .build_imports(vec![format!("{SOURCE_A}^out"), format!("{SOURCE_B}^out")])
+            .build_imports(
+                vec![format!("{SOURCE_A}^out"), format!("{SOURCE_B}^out")],
+                vec![],
+            )
             .await
             .expect("both imports complete");
 

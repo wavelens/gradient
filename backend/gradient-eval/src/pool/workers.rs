@@ -1702,7 +1702,7 @@ pub(super) mod tests {
 
     #[async_trait::async_trait]
     impl crate::pool::EvalDependencies for ImportsBuiltTogether {
-        async fn build_imports(&self, _derived_paths: Vec<String>) -> Result<(), String> {
+        async fn build_imports(&self, _: Vec<String>, _: Vec<String>) -> Result<(), String> {
             self.pool.workers.push_for_test(worker_importing_a_build());
             self.waiting.wait().await;
             Ok(())
@@ -1720,6 +1720,7 @@ pub(super) mod tests {
         let answers = [
             EvalResponse::NeedsBuild {
                 derived_paths: vec!["/nix/store/aaaa-a.drv^out".into()],
+                attribute_path: vec![],
             },
             EvalResponse::ListOk {
                 items: vec![],

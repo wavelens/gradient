@@ -459,11 +459,18 @@ pub(super) struct EvalDependencyWaits<'a> {
 
 #[async_trait]
 impl EvalDependencies for EvalDependencyWaits<'_> {
-    async fn build_imports(&self, derived_paths: Vec<String>) -> Result<(), String> {
+    async fn build_imports(
+        &self,
+        derived_paths: Vec<String>,
+        attribute_path: Vec<String>,
+    ) -> Result<(), String> {
         lock(self.call_durations)
             .import_build_wait_starts
             .insert(self.pid, Instant::now());
-        let built = self.dependencies.build_imports(derived_paths).await;
+        let built = self
+            .dependencies
+            .build_imports(derived_paths, attribute_path)
+            .await;
         lock(self.call_durations)
             .import_build_wait_starts
             .remove(&self.pid);
@@ -937,7 +944,7 @@ mod tests {
 
     #[async_trait]
     impl EvalDependencies for SlowImports {
-        async fn build_imports(&self, _derived_paths: Vec<String>) -> Result<(), String> {
+        async fn build_imports(&self, _: Vec<String>, _: Vec<String>) -> Result<(), String> {
             tokio::time::sleep(self.0).await;
             Ok(())
         }
@@ -986,7 +993,10 @@ mod tests {
                     call_durations: calls,
                     pid,
                 };
-                dependencies.build_imports(Vec::new()).await.unwrap();
+                dependencies
+                    .build_imports(Vec::new(), Vec::new())
+                    .await
+                    .unwrap();
                 lock(idle).push(pid);
                 Ok(Vec::new())
             },
