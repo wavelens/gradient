@@ -209,7 +209,7 @@ async fn a_waiting_build_with_a_lower_score_leaves_the_slot_to_the_next_step() {
 }
 
 #[tokio::test]
-async fn a_later_build_with_a_higher_score_withdraws_the_steps_that_did_not_start() {
+async fn a_started_build_keeps_its_slot_when_a_higher_score_build_enters_the_queue() {
     let (case, _) = chain_with_four_builds_assigned_in_advance(1).await;
     case.seed(shape().one(EvaluationId::now_v7(), S, S_OUT))
         .await;
@@ -221,14 +221,55 @@ async fn a_later_build_with_a_higher_score_withdraws_the_steps_that_did_not_star
         .build_ended_before_commit(W1, b.job_id(), b.assignment_id(), true)
         .await;
 
-    let c = case.key(C).await;
-    assert_eq!(waits(&case, W1, B).await, Some(false), "B keeps its slot");
-    assert_not_started(&case, &[C, D, N]).await;
-    assert!(
-        case.withdrawn_waiting_jobs(W1)
-            .await
-            .contains(&(c, HIGHER_SCORE_REASON.to_owned()))
-    );
+    assert_eq!(waits(&case, W1, C).await, Some(false), "C already builds");
+    assert_not_started(&case, &[D, N]).await;
+    let d = case.key(D).await;
+    let withdrawn = case.withdrawn_waiting_jobs(W1).await;
+    assert_eq!(withdrawn[0], (d, HIGHER_SCORE_REASON.to_owned()));
+    assert_eq!(withdrawn.len(), 2, "{withdrawn:?}");
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn only_one_sibling_build_assigned_in_advance_and_none_withdrawn_when_input_ends() {
+    let mut shape = shape()
+        .evaluation(EvaluationId::now_v7())
+        .evaluation_status(EvaluationStatus::Building);
+    for (path, out) in [(A, A_OUT), (S, S_OUT), (B, B_OUT), (C, C_OUT), (D, D_OUT)] {
+        shape = shape
+            .derivation(path)
+            .inputs_recorded()
+            .probed()
+            .drv_cached()
+            .job()
+            .output(out);
+        shape = if [A, S].contains(&path) {
+            shape.build_status(BuildStatus::Queued)
+        } else {
+            shape
+                .depends_on(A)
+                .depends_on(S)
+                .entry_point(&attr_of(path))
+        };
+    }
+    let case = SchedulerCase::start(shape).await;
+    case.connect(W1, w_all().slots(2)).await;
+    case.admit_startable_moves().await;
+    for build in case.job_limit(W1, JobKind::Build, 2).await {
+        case.report_building(W1, build.job_id()).await;
+    }
+
+    report_output(&case, W1, A, A_OUT).await;
+    case.settled().await;
+    let mut assigned = Vec::new();
+    for path in [B, C, D] {
+        assigned.extend(waits(&case, W1, path).await);
+    }
+    assert_eq!(assigned, [true], "S passes on one build slot");
+
+    report_output(&case, W1, S, S_OUT).await;
+    case.settled().await;
+    assert_eq!(case.withdrawn_waiting_jobs(W1).await, vec![]);
     case.finish().await;
 }
 

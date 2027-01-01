@@ -282,6 +282,22 @@ impl WorkerPool {
             })
     }
 
+    pub fn worker_caps_without_job(&self, id: &str, job_id: &str) -> Option<crate::WorkerCaps> {
+        let metrics = self.metrics_without_job(id, job_id)?;
+        Some(crate::WorkerCaps {
+            metrics: Some(WorkerMetricsView {
+                cpu_usage_pct: None,
+                ..metrics
+            }),
+            running_build_phases: self.running_build_phase_timelines_except_job(
+                id,
+                Instant::now(),
+                Some(job_id),
+            ),
+            ..self.worker_caps(id)?
+        })
+    }
+
     pub fn capabilities_without_timelines(&self, id: &str) -> Option<crate::WorkerCaps> {
         self.workers.get(id).map(|slot| {
             let s = slot.shared();
