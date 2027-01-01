@@ -237,7 +237,7 @@ pub(crate) mod tests {
     pub(crate) fn sorted_gc_root_symlink_targets(gcroots_dir: &Path) -> Vec<PathBuf> {
         let mut paths: Vec<PathBuf> = std::fs::read_dir(gcroots_dir)
             .unwrap()
-            .map(|entry| std::fs::read_link(entry.unwrap().path()).unwrap())
+            .filter_map(|entry| std::fs::read_link(entry.unwrap().path()).ok())
             .collect();
         paths.sort_unstable();
         paths
