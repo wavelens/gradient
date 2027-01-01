@@ -21,6 +21,13 @@ const CHAIN_LENGTH: usize = 3;
 
 type RejectedPaths = Vec<(String, String)>;
 
+#[derive(Clone, Copy, PartialEq)]
+enum SecondWorkerServer {
+    Same,
+    RestartedBeforeSecondWorker,
+    SecondWorkerSameDatabase,
+}
+
 struct WorkerChainWithEarlyUploads {
     setup: CrashRecoveryTestSetup,
     worker: Option<Arc<ProtoPeer>>,
@@ -36,15 +43,16 @@ fn output_path(assignment: &Assignment) -> &str {
     &build_of(assignment).outputs[0].path
 }
 
-async fn connect_test_build_worker(setup: &CrashRecoveryTestSetup) -> ProtoPeer {
+async fn connect_test_build_worker(
+    setup: &CrashRecoveryTestSetup,
+    server: &RunningServer,
+) -> ProtoPeer {
     let capabilities = GradientCapabilities {
         build: true,
         ..Default::default()
     };
     let spec = worker_connection_settings(setup.test.project, build_worker_id(0), capabilities);
-    let worker = ProtoPeer::connect(&setup.server.proto_url, spec)
-        .await
-        .unwrap();
+    let worker = ProtoPeer::connect(&server.proto_url, spec).await.unwrap();
     let no_running_jobs = ClientMessage::RunningJobs {
         assignments: Vec::new(),
     };
@@ -149,7 +157,7 @@ impl WorkerChainWithEarlyUploads {
             .await
             .expect("the evaluation job ends");
 
-        let mut worker = connect_test_build_worker(&setup).await;
+        let mut worker = connect_test_build_worker(&setup, &setup.server).await;
         let (first, unstored_inputs) = accept_next_job_with_unstored_inputs(&mut worker).await;
         assert!(!unstored_inputs);
         send_finished_build_reports(&worker, &first).await;
@@ -226,8 +234,8 @@ impl WorkerChainWithEarlyUploads {
         rejected
     }
 
-    async fn second_worker_builds(&self) {
-        let mut worker = connect_test_build_worker(&self.setup).await;
+    async fn second_worker_builds(&self, server: &RunningServer) {
+        let mut worker = connect_test_build_worker(&self.setup, server).await;
         let mut waiting: HashMap<String, Assignment> = HashMap::new();
         let mut built = Vec::new();
         while built.len() < CHAIN_LENGTH {
@@ -276,31 +284,42 @@ async fn a_failed_build_in_the_middle_of_a_chain_removes_the_finished_uploads_af
     chain.setup.finish().await;
 }
 
-async fn check_early_uploads_are_rebuilt_after(loss: SessionLoss) {
+async fn check_early_uploads_are_rebuilt_on(server: SecondWorkerServer) {
     let mut chain = WorkerChainWithEarlyUploads::start().await;
+    let second_server = match server {
+        SecondWorkerServer::SecondWorkerSameDatabase => Some(chain.setup.test.start_server().await),
+        _ => None,
+    };
 
     chain.uploads.shutdown().await;
-    match loss {
-        SessionLoss::ServerRestart => {
-            chain.setup.crash_and_restart_server().await;
-            chain.setup.reconnect().await;
-        }
-        SessionLoss::ConnectionClosed => {}
+    if server == SecondWorkerServer::RestartedBeforeSecondWorker {
+        chain.setup.crash_and_restart_server().await;
+        chain.setup.reconnect().await;
     }
     chain.worker = None;
     chain.wait_until_counts([(0, 0), (0, 1), (0, 1)]).await;
-    chain.second_worker_builds().await;
+    let server = second_server.as_ref().unwrap_or(&chain.setup.server);
+    chain.second_worker_builds(server).await;
 
     chain.wait_until_counts([(1, 1), (1, 1), (1, 1)]).await;
+    if let Some(server) = second_server {
+        assert!(server.shutdown.cancel_and_drain(DEADLINE).await);
+        drop(server.runtime);
+    }
     chain.setup.finish().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn early_uploads_of_a_lost_connection_are_never_recorded() {
-    check_early_uploads_are_rebuilt_after(SessionLoss::ConnectionClosed).await;
+    check_early_uploads_are_rebuilt_on(SecondWorkerServer::Same).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn early_uploads_before_a_server_crash_are_never_recorded() {
-    check_early_uploads_are_rebuilt_after(SessionLoss::ServerRestart).await;
+    check_early_uploads_are_rebuilt_on(SecondWorkerServer::RestartedBeforeSecondWorker).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn early_uploads_survive_cleanup_on_another_server() {
+    check_early_uploads_are_rebuilt_on(SecondWorkerServer::SecondWorkerSameDatabase).await;
 }
