@@ -23,7 +23,7 @@ use gradient_wire::types::WorkerDiskSpace;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
-use crate::config::WorkerConfig;
+use crate::config::{SystemArgs, WorkerConfig};
 use crate::connection_state::Side;
 use crate::exec::exec_messages::{ExecInbox, GuestChannelCommand};
 #[cfg(feature = "exec")]
@@ -899,6 +899,7 @@ impl MessageLoopState {
         self.check_disk_space().await;
         send_live_metrics(
             &self.writer,
+            self.config.system.clone(),
             self.config.build.cgroup.clone(),
             self.config.exit_limits(),
             self.executor.exec_inventory(),
@@ -1385,6 +1386,7 @@ impl MessageLoopState {
 
 fn send_live_metrics(
     writer: &ProtoWriter,
+    system: SystemArgs,
     daemon_cgroup: Option<std::path::PathBuf>,
     limits: exit_clock::ExitLimits,
     exec: Option<gradient_wire::types::ExecInventory>,
@@ -1422,7 +1424,7 @@ fn send_live_metrics(
         if let Err(e) = writer
             .send(ClientMessage::WorkerMetrics {
                 cpu_usage_pct: m.cpu_usage_pct,
-                ram_free_mb: m.ram_free_mb,
+                ram_free_mb: system.ram_to_report(m.ram_free_mb),
                 disk_speed_mbps,
                 upload_speed_mbps: gradient_worker_client::throughput::UPLOAD.megabits_per_sec(),
                 download_speed_mbps: gradient_worker_client::throughput::DOWNLOAD

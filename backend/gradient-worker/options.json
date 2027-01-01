@@ -337,6 +337,16 @@
     "values": []
   },
   {
+    "group": "system",
+    "field": "reported_ram_limit_mb",
+    "flag": "system-reported-ram-limit-mb",
+    "env": "GRADIENT_WORKER_SYSTEM_REPORTED_RAM_LIMIT_MB",
+    "type": "Option<NonZeroU64>",
+    "description": "The maximum RAM (in MiB) that workers report to the server, reported as total RAM and as\nfree RAM. The scheduler can leave the rest to other programs on the host. Setting `null`\nmakes the worker report all RAM. The default for\n{option}`services.gradient.worker.exec.guestMemoryMb` is 80% of the reported RAM. This\nlimit doesn't stop evaluations or builds from using more. Set\n{option}`services.gradient.worker.eval.maxMemory` to limit evaluation subprocesses.",
+    "default": null,
+    "values": []
+  },
+  {
     "group": "nix_daemon",
     "field": "max_connections",
     "flag": "nix-daemon-max-connections",
@@ -661,7 +671,7 @@
     "flag": "exec-guest-memory-mb",
     "env": "GRADIENT_WORKER_EXEC_GUEST_MEMORY_MB",
     "type": "Option<u64>",
-    "description": "Memory in MB the running and warm guests of this worker share. An exec job waits\nuntil its `memoryMb` fits. `null` uses 80 % of the host memory.",
+    "description": "Memory in MB the running and warm guests of this worker share. An exec job waits\nuntil its `memoryMb` fits. `null` uses 80 % of the host memory, or of\n{option}`services.gradient.worker.system.reportedRamLimitMb` when that is lower.",
     "default": null,
     "values": []
   },

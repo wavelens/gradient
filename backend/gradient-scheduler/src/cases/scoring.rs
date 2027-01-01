@@ -549,11 +549,11 @@ async fn run_scheduler_case_build_a_then_oom_b_and_return_peak_ram_and_cores_pai
 }
 
 #[tokio::test]
-async fn m14_derivation_metric_row_holds_advertised_ram_and_cores_for_successful_build_and_keeps_out_of_memory_sample_unchanged()
+async fn m14_derivation_metric_row_holds_measured_ram_and_advertised_cores_for_successful_build_and_keeps_out_of_memory_sample_unchanged()
  {
     let (a, b) = run_scheduler_case_build_a_then_oom_b_and_return_peak_ram_and_cores_pairs(
         BuildMetrics {
-            peak_ram_mb: Some(TEST_WORKER_ADVERTISED_TOTAL_RAM_MB * 1_000),
+            peak_ram_mb: Some(2 * TEST_WORKER_ADVERTISED_TOTAL_RAM_MB),
             build_cores: Some(TEST_WORKER_CPU_CORE_COUNT * 64),
             ..Default::default()
         },
@@ -568,10 +568,10 @@ async fn m14_derivation_metric_row_holds_advertised_ram_and_cores_for_successful
     assert_eq!(
         a,
         vec![(
-            Some(TEST_WORKER_ADVERTISED_TOTAL_RAM_MB as i64),
+            Some(2 * TEST_WORKER_ADVERTISED_TOTAL_RAM_MB as i64),
             Some(TEST_WORKER_CPU_CORE_COUNT as i32)
         )],
-        "The nominal RAM and core count of W1 fill the metric row for A instead of the reported values."
+        "The metric row for A holds the measured RAM, which can exceed the RAM limit of W1 and the nominal core count of W1."
     );
     assert_eq!(
         b,
@@ -581,7 +581,7 @@ async fn m14_derivation_metric_row_holds_advertised_ram_and_cores_for_successful
 }
 
 #[tokio::test]
-async fn m15_out_of_memory_build_metric_row_limits_overreported_worker_peak_ram_and_build_core_count_to_advertised_total_and_keeps_honest_success_sample()
+async fn m15_out_of_memory_build_metric_row_holds_measured_ram_and_limits_build_core_count_to_advertised_total_and_keeps_honest_success_sample()
  {
     let (a, b) = run_scheduler_case_build_a_then_oom_b_and_return_peak_ram_and_cores_pairs(
         BuildMetrics {
@@ -590,7 +590,7 @@ async fn m15_out_of_memory_build_metric_row_limits_overreported_worker_peak_ram_
             ..Default::default()
         },
         BuildMetrics {
-            peak_ram_mb: Some(TEST_WORKER_ADVERTISED_TOTAL_RAM_MB * 1_000),
+            peak_ram_mb: Some(2 * TEST_WORKER_ADVERTISED_TOTAL_RAM_MB),
             build_cores: Some(TEST_WORKER_CPU_CORE_COUNT * 64),
             ..Default::default()
         },
@@ -600,10 +600,10 @@ async fn m15_out_of_memory_build_metric_row_limits_overreported_worker_peak_ram_
     assert_eq!(
         b,
         vec![(
-            Some(TEST_WORKER_ADVERTISED_TOTAL_RAM_MB as i64),
+            Some(2 * TEST_WORKER_ADVERTISED_TOTAL_RAM_MB as i64),
             Some(TEST_WORKER_CPU_CORE_COUNT as i32)
         )],
-        "The out-of-memory metric rows for B store the nominal RAM and core count of W1, not the reported values."
+        "The metric row for B holds the measured RAM, which can exceed the RAM limit of W1 and the nominal core count of W1."
     );
     assert_eq!(
         a,

@@ -68,6 +68,12 @@ Memory limits of the worker's own service or container apply as well, for exampl
 services.gradient.worker.system.minFreeRamMb = 16384;
 ```
 
+Use `system.reportedRamLimitMb` to limit the RAM that the worker can report to the server. The scheduler can then assign builds as if the host held only that much RAM. Other programs can use the rest. Running evaluations can still use more. Set `eval.maxMemory` to limit evaluation subprocesses.
+
+```nix
+services.gradient.worker.system.reportedRamLimitMb = 32768;
+```
+
 The `eval.maxConcurrent` setting is a per-worker limit on simultaneous evaluations. With the default `null`, an extra evaluation can run only when all of the conditions below hold.
 
 - `eval.forkWorkers` can give each evaluation at least 4 subprocesses, or 8 for two evaluations.

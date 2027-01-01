@@ -21,7 +21,7 @@ use super::job::WORK_DISK_IMAGE;
 use super::reattach::{ResumedJob, resumable};
 use super::run_agent_job::HostExecUnits;
 use super::sops::WorkerSecrets;
-use crate::config::{ExecArgs, HostResources, WorkerConfig, budget_share};
+use crate::config::{ExecArgs, HostResources, SystemArgs, WorkerConfig, budget_share};
 
 const BYTES_PER_MB: u64 = 1024 * 1024;
 
@@ -175,7 +175,9 @@ impl VmHostResources {
             &config.exec.nameservers,
         );
         let guests_dir = config.guests_dir();
-        let total = config.exec.guest_budget(&host_resources(&guests_dir)?);
+        let total = config
+            .exec
+            .guest_budget(&host_resources(&guests_dir, &config.system)?);
         let budget = match config.exec.guest_disk_mb {
             Some(_) => GuestBudget::new(total),
             None => GuestBudget::with_remeasured_total(total, move || disk_budget_mb(&guests_dir)),
@@ -236,14 +238,14 @@ fn is_path_missing_error(e: &std::io::Error) -> bool {
     )
 }
 
-fn host_resources(guests_dir: &Path) -> Result<HostResources> {
+fn host_resources(guests_dir: &Path, system: &SystemArgs) -> Result<HostResources> {
     std::fs::create_dir_all(guests_dir)
         .with_context(|| format!("create {}", guests_dir.display()))?;
     let free_bytes = gradient_storage::disk_space_of_dir(guests_dir)?.free_bytes;
     let host = crate::metrics::host_static();
     Ok(HostResources {
         cpus: host.cpu_count,
-        memory_mb: host.ram_total_mb,
+        memory_mb: system.ram_to_report(host.ram_total_mb),
         guests_dir_free_mb: free_bytes / BYTES_PER_MB,
     })
 }

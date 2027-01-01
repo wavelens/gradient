@@ -405,13 +405,14 @@ async fn perform_setup(
             config.system.features.clone()
         };
         let host = crate::metrics::host_static();
+        let ram_total_mb = config.system.ram_to_report(host.ram_total_mb);
         let cpu_core_score = config.cpu_core_score();
         info!(
             ?architectures,
             ?system_features,
             max_concurrent_builds = config.build.max_concurrent.get(),
             cpu_count = host.cpu_count,
-            ram_total_mb = host.ram_total_mb,
+            ram_total_mb,
             cpu_core_score,
             "advertising build capabilities"
         );
@@ -420,7 +421,7 @@ async fn perform_setup(
             system_features,
             max_concurrent_builds: config.build.max_concurrent.get(),
             cpu_count: host.cpu_count,
-            ram_total_mb: host.ram_total_mb,
+            ram_total_mb,
             cpu_core_score,
             zone: config.zone.clone().filter(|z| !z.is_empty()),
             endpoint: config.endpoint.clone().filter(|e| !e.is_empty()),
