@@ -984,10 +984,13 @@ pub(crate) mod tests {
             Box::pin(test.run(&mut updater, build_of_target_with_input(C_OUT), Some(early)));
         tokio::select! {
             result = &mut run => panic!("the job ended before the commit: {result:?}"),
-            () = tokio::time::sleep(Duration::from_millis(200)) => {}
+            () = async {
+                test.fixture.server.wait_for_message_condition(|_| {
+                    sorted_gc_root_symlink_targets(test.gcroots.path()).contains(&C_OUT.into())
+                }).await;
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            } => {}
         }
-        let roots = sorted_gc_root_symlink_targets(test.gcroots.path());
-        assert!(roots.contains(&C_OUT.into()), "{roots:?}");
         assert_eq!(test.build_requests(), 0);
 
         let built_outputs = &test.executor.worker_built_outputs;
