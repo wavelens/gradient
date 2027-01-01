@@ -10,6 +10,7 @@ mod store;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Instant;
 
 use arc_swap::ArcSwap;
 use gradient_db::metrics::projects_trusting_worker_credentials::load_project_ids_trusting_worker_credentials;
@@ -63,11 +64,21 @@ impl BuildHistory {
         db: &impl ConnectionTrait,
         slowdown_per_worker: &HashMap<String, f64>,
     ) -> Result<(), DbErr> {
-        let newest = self.store().newest;
-        let oldest = self.oldest_sample_creation_time();
-        let loaded = load::load_since(db, newest, oldest).await?;
+        let started = Instant::now();
+        let (newest, overlap) = {
+            let store = self.store();
+            (
+                store.newest,
+                load::choose_next_refresh_overlap(store.last_long_overlap_refresh_at, started),
+            )
+        };
+        let since = load::read_since(newest, self.oldest_sample_creation_time(), overlap);
+        let loaded = load::load_since(db, since).await?;
         let worker_credentials = {
             let mut store = self.store();
+            if overlap == load::REFRESH_OVERLAP {
+                store.last_long_overlap_refresh_at = Some(started);
+            }
             store.set_worker_slowdowns(slowdown_per_worker);
             store.add(loaded);
             store.worker_credentials_of_samples.clone()
@@ -342,6 +353,54 @@ mod tests {
             values_known_after_upload(),
             vec![(slow_upload.created_at, Some(4096)), (now, None)]
         );
+        db.finish().await;
+    }
+
+    #[tokio::test]
+    async fn a_sample_saved_late_is_found_by_the_next_refresh_with_the_long_overlap() {
+        use gradient_entity::derivation_metric;
+        use gradient_entity::ids::DerivationMetricId;
+
+        let db = gradient_fixtures::database::TestDatabase::create().await;
+        let conn = db.connection();
+        let now = gradient_types::now();
+        let insert_metric_created_at = async |created_at| {
+            let row = derivation_metric::Model {
+                id: DerivationMetricId::now_v7(),
+                derivation: DerivationId::now_v7(),
+                architecture: "x86_64-linux".into(),
+                worker_id: "worker".into(),
+                build_time_ms: Some(60_000),
+                output_count: 1,
+                created_at,
+                ..Default::default()
+            };
+            gradient_db::rows::insert::<derivation_metric::Entity, _>(&conn, row)
+                .await
+                .expect("the metric row is written");
+        };
+        let history = BuildHistory::new_with_retention_days(30);
+        let sample_count_after_refresh = async || {
+            history
+                .refresh(&conn, &HashMap::new())
+                .await
+                .expect("the refresh runs");
+            history.store().samples().len()
+        };
+
+        insert_metric_created_at(now).await;
+        assert_eq!(sample_count_after_refresh().await, 1);
+
+        insert_metric_created_at(now - chrono::Duration::minutes(1)).await;
+        insert_metric_created_at(now - chrono::Duration::seconds(1)).await;
+        assert_eq!(
+            sample_count_after_refresh().await,
+            2,
+            "the short overlap finds only the sample of the last seconds"
+        );
+
+        history.store().last_long_overlap_refresh_at = None;
+        assert_eq!(sample_count_after_refresh().await, 3);
         db.finish().await;
     }
 }
