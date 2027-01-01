@@ -94,6 +94,7 @@ pub const INITIAL_ROW_BUDGET: usize = 250;
 const MAX_MAINTENANCE_WAIT: Duration = Duration::from_secs(10);
 pub const NAR_COMMIT_BUDGET: usize = 128;
 pub const NAR_FLUSH_TIME: Duration = Duration::from_millis(100);
+const MAX_UPLOAD_CONFIRM_WAIT: Duration = Duration::from_millis(50);
 pub const CLAIM_TRANSACTION_KIND: &str = "claim_transaction_overhead";
 pub(crate) const MAX_REPAIR_STEP_RETRIES: u32 = 3;
 pub(crate) const MAX_BUILDS_PER_RECHECK: usize = 500;
@@ -1771,6 +1772,55 @@ fn split_at_repeated_path(
     queued.split_off(batch_len)
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("The object storage did not confirm in time that all uploaded objects exist.")]
+struct NarExistenceUnconfirmed;
+
+type WrittenNarBatch = (Vec<anyhow::Result<NarCommitted>>, Vec<Vec<SubstituteLog>>);
+
+async fn write_nar_batch(
+    scoped: &DbContext,
+    commits: &[NarCommit],
+    upload_key_existence: &nar::UploadKeyExistence,
+) -> anyhow::Result<WrittenNarBatch> {
+    let mut committed = commit_nars(scoped, commits, upload_key_existence).await?;
+    let substitute_logs = claim_landed_paths(scoped, commits, &mut committed).await?;
+    Ok((committed, substitute_logs))
+}
+
+async fn write_nar_batch_with_storage_check(
+    ctx: &DbContext,
+    commits: &[NarCommit],
+) -> anyhow::Result<WrittenNarBatch> {
+    // Demotion, garbage collection, and the orphan pass of shard repair only run inside the graph writer, and only when the record writer is idle. Only the writer for the commit of a store path can remove the unused uploads of that store path. So the objects found here stay in place until the commit can write their key to a row. Storage can answer while the transaction writes. The transaction can commit only after storage confirms every object.
+    let storage_answer = &nar::find_object_keys_in_storage_at_batch_start(ctx, commits)
+        .map(Arc::new)
+        .shared();
+    let all_uploads = &nar::UploadKeyExistence {
+        existing_keys: nar::uploaded_nar_storage_keys(commits).collect(),
+        ..Default::default()
+    };
+    let limits = GraphWriterTransactionLimits::for_message_kind("commit_nar");
+    let write = run_transaction_with_savepoint_retry(ctx, limits, move |scoped| async move {
+        let written = write_nar_batch(&scoped, commits, all_uploads).await?;
+        match tokio::time::timeout(MAX_UPLOAD_CONFIRM_WAIT, storage_answer.clone()).await {
+            Ok(found) if found.existing_keys == all_uploads.existing_keys => Ok(written),
+            _ => Err(NarExistenceUnconfirmed.into()),
+        }
+    });
+    let (found, written) = futures::join!(storage_answer.clone(), write);
+    match written {
+        Err(e) if e.is::<NarExistenceUnconfirmed>() => {
+            let found = &found;
+            run_transaction_with_savepoint_retry(ctx, limits, move |scoped| async move {
+                write_nar_batch(&scoped, commits, found).await
+            })
+            .await
+        }
+        written => written,
+    }
+}
+
 pub(crate) async fn commit_queued_nar_uploads(
     ctx: &DbContext,
     health: Option<&SupervisorHealth>,
@@ -1779,18 +1829,7 @@ pub(crate) async fn commit_queued_nar_uploads(
     let repeated_path_commits = split_at_repeated_path(&mut queued);
     let (commits, commit_replies): (Vec<NarCommit>, Vec<Reply<NarCommitted>>) =
         queued.into_iter().unzip();
-    // Demotion, garbage collection, and the orphan pass of shard repair only run inside the graph writer, and only when the record writer is idle. Only the writer for the commit of a store path can remove the unused uploads of that store path. So the objects found here stay in place until the commit can write their key to a row.
-    let upload_key_existence =
-        &nar::find_object_keys_in_storage_at_batch_start(ctx, &commits).await;
-    let commits_ref = &commits;
-    let limits = GraphWriterTransactionLimits::for_message_kind("commit_nar");
-    let committed = run_transaction_with_savepoint_retry(ctx, limits, move |scoped| async move {
-        let committed = commit_nars(&scoped, commits_ref, upload_key_existence).await?;
-        let mut committed = committed;
-        let substitute_logs = claim_landed_paths(&scoped, commits_ref, &mut committed).await?;
-        Ok((committed, substitute_logs))
-    })
-    .await;
+    let committed = write_nar_batch_with_storage_check(ctx, &commits).await;
     record_graph_health(health, &committed);
 
     match committed {

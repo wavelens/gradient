@@ -59,3 +59,4 @@ gradient-storage = { workspace = true, features = ["testing"] }
 clap     = { workspace = true }
 tempfile = { workspace = true }
 tokio    = { workspace = true, features = ["macros", "sync", "time", "rt-multi-thread", "test-util"] }
+wiremock = { workspace = true }
