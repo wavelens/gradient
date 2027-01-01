@@ -295,7 +295,7 @@ pkgs.testers.runNixOSTest ({ pkgs, lib, ... }: {
             locations = {
               "/upstream/" = {
                 alias = "/srv/upstream/";
-                extraConfig = "autoindex off;";
+                extraConfig = "autoindex off; log_not_found off;";
               };
               "= /nixpkgs.tar.gz".alias = nixpkgsTarball;
             };
