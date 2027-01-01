@@ -319,6 +319,14 @@ fn outbound_fields(
                 }
             }
         },
+        ServerMessage::DownloadPendingInputs {
+            build,
+            pending_input_paths,
+            ..
+        } => {
+            paths.paths(pending_input_paths)?;
+            rewrite_build_spec_paths(build, paths)?;
+        }
         ServerMessage::CacheStatus { cached, .. }
         | ServerMessage::InputsCommitted { paths: cached, .. } => {
             for entry in cached {

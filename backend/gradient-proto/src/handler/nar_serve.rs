@@ -19,7 +19,7 @@ use gradient_db::store_path_content_variant_reader_choice::{
 use gradient_graph::Demotion;
 use gradient_storage::NarSource;
 use gradient_storage::passthrough::{
-    PassthroughError, PassthroughLimits, PassthroughRequest, send_nar,
+    PassthroughError, PassthroughLimits, PassthroughRequest, SendChunkCheck, send_nar,
 };
 use gradient_types::ids::{CacheId, CachedPathId, ProjectId};
 use gradient_types::{MCachedPath, StorePath, StorePathMapper};
@@ -28,7 +28,7 @@ use gradient_wire::messages::{CompressedNar, ServerMessage};
 use gradient_wire::session::frame::send_server_msg;
 use gradient_wire::{MAX_NAR_SIZE_IN_MULTI_NAR, MAX_PROTO_BATCH_BYTES, chunk_by_encoded_size};
 use sea_orm::DbErr;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tracing::warn;
 
 use super::SessionHandles;
@@ -80,6 +80,46 @@ impl Drop for ServeSlot {
     }
 }
 
+pub(super) struct PausedServePermit {
+    limits: [Arc<Semaphore>; 2],
+    paused: Option<watch::Receiver<bool>>,
+    slot: Option<ServeSlot>,
+}
+
+impl PausedServePermit {
+    pub(super) async fn acquire(
+        limits: [Arc<Semaphore>; 2],
+        paused: Option<watch::Receiver<bool>>,
+    ) -> Option<Self> {
+        let mut permit = Self {
+            limits,
+            paused,
+            slot: None,
+        };
+        permit.wait_for_chunk().await.then_some(permit)
+    }
+}
+
+impl SendChunkCheck for PausedServePermit {
+    async fn wait_for_chunk(&mut self) -> bool {
+        if let Some(paused) = &mut self.paused {
+            if paused.has_changed().is_err() {
+                return false;
+            }
+            if *paused.borrow() {
+                self.slot = None;
+                if paused.wait_for(|paused| !paused).await.is_err() {
+                    return false;
+                }
+            }
+        }
+        if self.slot.is_none() {
+            self.slot = ServeSlot::acquire(self.limits.clone()).await;
+        }
+        self.slot.is_some()
+    }
+}
+
 pub(super) struct ServedNar {
     pub(super) bytes: u64,
     pub(super) content_variant: CachedPathId,
@@ -116,6 +156,10 @@ pub(super) struct NarStreamResume<'a> {
     pub(super) stream_token: &'a str,
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one argument per part of the request"
+)]
 pub(super) async fn serve_nar_request(
     handles: &SessionHandles,
     writer: &ProtoWriter,
@@ -124,6 +168,7 @@ pub(super) async fn serve_nar_request(
     job_id: &str,
     store_path: &str,
     resume: Option<NarStreamResume<'_>>,
+    check: &mut impl SendChunkCheck,
 ) -> anyhow::Result<ServedNar> {
     let nar_cfg = &handles.db.config.nar;
     let limits = PassthroughLimits {
@@ -157,7 +202,8 @@ pub(super) async fn serve_nar_request(
         resume_from: resume.as_ref().map_or(0, |resume| resume.received_bytes),
         client_token: resume.as_ref().map(|resume| resume.stream_token),
     };
-    match send_nar(&handles.db.storage.nar_storage, writer, req, limits).await {
+    let sent = send_nar(&handles.db.storage.nar_storage, writer, req, limits, check);
+    match sent.await {
         Ok(bytes) => Ok(ServedNar {
             bytes,
             content_variant: content_variant.id,
@@ -441,6 +487,7 @@ mod serve_nar_tests {
             "job-1",
             &store_path,
             None,
+            &mut (),
         )
         .await
         .expect("serve must succeed");
@@ -495,6 +542,7 @@ mod serve_nar_tests {
             "job-1",
             "/nix/store/zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-missing",
             None,
+            &mut (),
         )
         .await;
         assert!(res.is_err(), "missing path must surface as Err");
@@ -538,6 +586,7 @@ mod serve_nar_tests {
             "job-1",
             &store_path,
             None,
+            &mut (),
         )
         .await
         .expect("serve from RAM");
@@ -581,6 +630,7 @@ mod serve_nar_tests {
             "job-1",
             "not_a_store_path",
             None,
+            &mut (),
         )
         .await;
 
@@ -631,6 +681,7 @@ mod serve_nar_tests {
                 "job-1",
                 &store_path,
                 None,
+                &mut (),
             )
             .await
             .expect("serve the trusted variant");
@@ -711,6 +762,7 @@ mod serve_nar_tests {
                 "j1",
                 &store_path,
                 resume,
+                &mut (),
             )
             .await;
             served.push(result.ok().map(|_| assembled_nar(&mut rx)));
@@ -937,6 +989,7 @@ mod serve_nar_tests {
             "j1",
             &store_path,
             None,
+            &mut (),
         )
         .await;
         match result {
@@ -1305,6 +1358,7 @@ mod serve_nar_tests {
             "job-1",
             &format!("/nix/store/{UNTRUSTED}-untrusted"),
             None,
+            &mut (),
         )
         .await;
 
@@ -1347,6 +1401,7 @@ mod serve_nar_tests {
             "job-1",
             &format!("/nix/store/{SHARED}-shared"),
             None,
+            &mut (),
         )
         .await;
 

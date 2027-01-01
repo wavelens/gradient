@@ -14,6 +14,7 @@ use tokio::task::JoinHandle;
 use tracing::{Instrument as _, info, warn};
 
 use gradient_db::DbContext;
+use gradient_db::graph::can_start::WaitingBuildWithInputs;
 use gradient_db::scheduling::build_claim::query_builds_without_compile_cache;
 use gradient_db::scheduling::build_input_closure::{
     ClosureQueryRow, copy_input_store_paths_to_builds, read_derivation_closure_rows_for_builds,
@@ -33,6 +34,15 @@ use crate::cluster::Failure;
 use crate::jobs::{Assignment, AssignmentRecord, DispatchAction, PendingJob};
 use crate::missing_download_paths::stored_store_path_to_bloom_filter_probe_words;
 use crate::{ReportedTimeline, Scheduler};
+
+fn unfinished_path_hashes<'a>(
+    paths: impl IntoIterator<Item = &'a String>,
+) -> impl Iterator<Item = &'a str> {
+    paths.into_iter().filter_map(|path| {
+        let (hash, _) = path.rsplit('/').next()?.split_once('-')?;
+        Some(hash)
+    })
+}
 
 #[derive(Default)]
 struct MissingInputRows {
@@ -295,17 +305,54 @@ impl Scheduler {
                 )),
                 _ => None,
             })
-            .flat_map(|(build, paths)| {
-                paths.filter_map(move |path| {
-                    let (hash, _) = path.rsplit('/').next()?.split_once('-')?;
-                    Some((build, hash))
-                })
-            })
+            .flat_map(|(build, paths)| unfinished_path_hashes(paths).map(move |hash| (build, hash)))
             .collect();
         missing_inputs
             .path_rows
             .retain(|row| !uploading_outputs.contains(&(row.build, row.hash.as_str())));
         (assignments, missing_inputs)
+    }
+
+    pub(crate) async fn read_missing_worker_inputs(
+        &self,
+        worker_id: &str,
+        builds: &[&WaitingBuildWithInputs],
+        jobs: &HashMap<DerivationBuildId, PendingJob>,
+    ) -> Option<HashMap<DerivationId, Vec<ClosureQueryRow>>> {
+        let project_ids_by_derivation: HashMap<DerivationId, ProjectId> = builds
+            .iter()
+            .filter_map(|build| {
+                let job = jobs.get(&build.derivation_build)?;
+                Some((build.derivation, job.project_id()))
+            })
+            .collect();
+        let derivations: Vec<DerivationId> = project_ids_by_derivation.keys().copied().collect();
+        let MissingInputRows {
+            drv_rows,
+            mut path_rows,
+        } = self
+            .read_missing_inputs(worker_id, &derivations, &project_ids_by_derivation)
+            .await?;
+        let unfinished: HashMap<DerivationId, HashSet<&str>> = builds
+            .iter()
+            .map(|build| {
+                let hashes = unfinished_path_hashes(&build.pending_input_paths);
+                (build.derivation, hashes.collect())
+            })
+            .collect();
+        path_rows.retain(|row| {
+            !unfinished
+                .get(&row.build)
+                .is_some_and(|hashes| hashes.contains(row.hash.as_str()))
+        });
+        let path_rows = self
+            .missing_input_closure_rows(worker_id, path_rows, &project_ids_by_derivation)
+            .await;
+        let mut rows: HashMap<DerivationId, Vec<ClosureQueryRow>> = HashMap::new();
+        for row in drv_rows.into_iter().chain(path_rows) {
+            rows.entry(row.build).or_default().push(row);
+        }
+        Some(rows)
     }
 
     async fn read_missing_inputs(

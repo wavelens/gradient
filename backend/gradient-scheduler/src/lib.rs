@@ -143,6 +143,7 @@ pub struct Scheduler {
     pub(crate) maintenance_state: Arc<tokio::sync::Mutex<loops::GraphRefreshState>>,
     pub(crate) critical_path_recompute_state:
         Arc<gradient_util::sync::Mutex<loops::CriticalPathRecomputeState>>,
+    pub(crate) early_input_downloads: Arc<tokio::sync::Mutex<loops::InputDownloadState>>,
     #[cfg(test)]
     pub(crate) critical_path_recompute_count: Arc<std::sync::atomic::AtomicUsize>,
     #[cfg(test)]
@@ -199,6 +200,7 @@ impl Scheduler {
             timeline_batch_writer: TimelineBatchWriter::default(),
             maintenance_state: Arc::default(),
             critical_path_recompute_state: Arc::default(),
+            early_input_downloads: Arc::default(),
             #[cfg(test)]
             critical_path_recompute_count: Arc::default(),
             #[cfg(test)]
@@ -550,6 +552,16 @@ impl Scheduler {
         self.call(|reply| SchedulerMsg::BuildsWithPendingInputs { reply })
             .await
             .unwrap_or_default()
+    }
+
+    pub async fn add_present_paths(&self, worker_id: &str, probe_words: Vec<[u64; 2]>) {
+        let worker = worker_id.to_owned();
+        let _ = self
+            .cast(SchedulerMsg::AddPresentStorePaths {
+                worker,
+                probe_words,
+            })
+            .await;
     }
 
     pub async fn build_ended_before_commit(

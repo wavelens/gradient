@@ -602,6 +602,14 @@ pub enum AssignmentMessage {
         assignment_id: Option<DispatchedJobId>,
         reason: String,
     },
+    RequestEarlyInputDownload(Box<EarlyBuildInputDownload>),
+}
+
+pub struct EarlyBuildInputDownload {
+    pub download_id: String,
+    pub pending: PendingJob,
+    pub input_closure_rows: Vec<ClosureQueryRow>,
+    pub pending_input_paths: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -279,6 +279,7 @@ impl CacheSession {
                     &job_id,
                     &store_path,
                     None,
+                    &mut (),
                 )
                 .await
                 {

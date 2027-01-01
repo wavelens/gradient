@@ -39,6 +39,7 @@ The message definitions live in `backend/gradient-wire/src/messages` and cover e
 | `UploadCommitted` | Upload outcome: ok, retry, rejected, cache full, or over the limit for early uploads | `request_id`, `outcome` |
 | `UploadPathResults` | Reply to `UploadOutputs`: the paths that the server did not store, with the reason for each. Server versions since 75 store all other paths. | `request_id`, `rejected` |
 | `InputsCommitted` | Workers get a notification that the server stored these input paths for the assigned job (since 75). NAR hashes of the stored content appear in each entry. Workers compare this hash with the local copy that the build already used (since 80). | `job_id`, `paths` |
+| `DownloadPendingInputs` | Requests that the worker download the stored inputs of a build that waits for a build on this worker. This isn't an assignment (since 80). See [Early Download of Inputs](jobs.md#early-download-of-inputs). | `download_id`, `build`, `pending_input_paths` |
 | `ImportResult` | Reply to `ImportRequest`, sent after the imported derivations finished: completed, failed with the build, or unknown | `job_id`, `request_id`, `outcome` |
 | `InputResult` | Reply to `InputRequest`: the fetch answer with the store path, or the download error | `job_id`, `request_id`, `outcome` |
 | `InputProgress` | Download bytes of the input fetch an `InputRequest` waits for | `job_id`, `request_id`, `bytes_done`, `bytes_total` |
@@ -81,6 +82,8 @@ The message definitions live in `backend/gradient-wire/src/messages` and cover e
 | `NarRequest` | Pulls the given paths | `job_id`, `paths` |
 | `NarRequestResume` | Resumes a pull from a byte offset | `job_id`, `store_path`, `received_bytes`, `stream_token` |
 | `NarBatchRequest` | Fetch the NAR for the given paths in a single reply (each at most 1 MiB, version 75 and later) | `job_id`, `paths` |
+| `EarlyInputsDownloaded` | Notice that an early input download finished. The server can count these inputs as present on the worker (since 80). | `download_id` |
+| `SetDownloadPaused` | Pause or resume the transfer of an early input download while a job downloads its own inputs (since 80) | `download_id`, `paused` |
 | `EvalCachePull` | Requests the evaluation cache segments not applied yet | `job_id`, `fingerprint`, `applied` (since 38) |
 | `CacheQuery` | Performs a bulk cache lookup | `job_id`, `query_id`, `paths`, `mode`, `nar_sizes`, `external` |
 | `QueryKnownDerivations` | Queries the `.drv` files the server knows to shorten the search. A query with `entry_point_attributes` (version 80 and later) queries the entry points of the evaluation the server saved | `job_id`, `query_id`, `drv_paths`, `entry_point_attributes` (since 80) |

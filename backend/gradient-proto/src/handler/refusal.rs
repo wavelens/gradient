@@ -101,7 +101,9 @@ fn refusal_for_waiting_request(msg: &ClientMessage, message: String) -> Option<V
         | ClientMessage::WorkerLocalStoreBloomFilterChunk { .. }
         | ClientMessage::ExecMetrics { .. }
         | ClientMessage::SupportedVmKinds { .. }
-        | ClientMessage::AddedWorkers { .. } => return None,
+        | ClientMessage::AddedWorkers { .. }
+        | ClientMessage::EarlyInputsDownloaded { .. }
+        | ClientMessage::SetDownloadPaused { .. } => return None,
     };
     Some(replies)
 }

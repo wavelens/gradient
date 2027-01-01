@@ -47,6 +47,7 @@ enum Failure {
     StorageTimeout,
     StorageError,
     SendStalled,
+    Stopped,
 }
 
 impl Failure {
@@ -60,6 +61,7 @@ impl Failure {
             Self::StorageTimeout => "storage_timeout",
             Self::StorageError => "storage_error",
             Self::SendStalled => "send_stalled",
+            Self::Stopped => "stopped",
         }
     }
 }
@@ -90,11 +92,22 @@ async fn fail_transfer(
     PassthroughError::Aborted(reason)
 }
 
+pub trait SendChunkCheck: Send {
+    fn wait_for_chunk(&mut self) -> impl Future<Output = bool> + Send;
+}
+
+impl SendChunkCheck for () {
+    async fn wait_for_chunk(&mut self) -> bool {
+        true
+    }
+}
+
 pub async fn send_nar(
     store: &NarStore,
     writer: &ProtoWriter,
     req: PassthroughRequest<'_>,
     limits: PassthroughLimits,
+    check: &mut impl SendChunkCheck,
 ) -> Result<u64, PassthroughError> {
     let PassthroughRequest {
         job_id,
@@ -193,6 +206,10 @@ pub async fn send_nar(
     let mut chunks_sent: u64 = 0;
 
     loop {
+        if !check.wait_for_chunk().await {
+            let reason = format!("transfer of {store_path} stopped");
+            return Err(fail_transfer(writer, job_id, store_path, Failure::Stopped, reason).await);
+        }
         let next = tokio::time::timeout(chunk_read_timeout, stream.next()).await;
         let item = match next {
             Ok(Some(x)) => x,
@@ -352,7 +369,7 @@ mod tests {
             resume_from,
             client_token,
         };
-        let result = send_nar(store, &writer, req, limits).await;
+        let result = send_nar(store, &writer, req, limits, &mut ()).await;
         drop(writer);
         let mut frames = Vec::new();
         while let Some(bytes) = sent.recv().await {
@@ -373,7 +390,7 @@ mod tests {
             resume_from: 0,
             client_token: None,
         };
-        let result = send_nar(&store, &writer, req, limits()).await;
+        let result = send_nar(&store, &writer, req, limits(), &mut ()).await;
         drop(writer);
         assert_eq!(result.expect("sent"), 10);
         let header =

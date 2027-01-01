@@ -16,6 +16,7 @@
 
 mod early;
 mod fetchable;
+mod later_builds;
 mod lock;
 mod need;
 mod queue;
@@ -35,6 +36,9 @@ pub use fetchable::{
     FetchableStatusChangesAndNewlyMarkedDerivations, MAX_PARENT_EDGES_PER_UNBLOCK,
     advance_fetchable, became_fetchable, find_unblock_dependency_ids, lost_fetchability,
     queue_builds_for_stored_sources, seed_blocking_deps, unblock_parent_builds,
+};
+pub use later_builds::{
+    MAX_LATER_BUILDS_PER_DERIVATION, WaitingBuildWithInputs, find_later_builds_with_status,
 };
 pub use lock::{
     SeedLock, SharedBuildLock, lock_seed_shared_builds, lock_shared_builds,

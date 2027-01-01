@@ -13,6 +13,7 @@ mod clusters;
 mod compile_cache;
 mod control;
 mod dependency_chains;
+mod early_input_downloads;
 mod estimates;
 mod eval_queue;
 mod evaluation_retry_scheduler_test_cases;

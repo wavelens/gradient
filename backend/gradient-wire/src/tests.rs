@@ -2398,3 +2398,42 @@ fn job_totals_sum_saturates() {
         }
     );
 }
+
+#[test]
+fn early_input_download_messages_round_trip_and_are_refused_below_their_version() {
+    use crate::codec::{EncodeError, from_bytes, to_bytes};
+    use crate::messages::{ClientMessage, EARLY_INPUT_DOWNLOADS_SINCE, ServerMessage};
+
+    let since = EARLY_INPUT_DOWNLOADS_SINCE;
+    let request = ServerMessage::DownloadPendingInputs {
+        download_id: "early-inputs-1".into(),
+        build: Default::default(),
+        pending_input_paths: vec!["/nix/store/a-x".into()],
+    };
+    assert_eq!(
+        from_bytes::<ServerMessage>(to_bytes(&request, since).unwrap(), since).unwrap(),
+        request
+    );
+    assert!(matches!(
+        to_bytes(&request, since - 1),
+        Err(EncodeError::NewerThanPeer { .. })
+    ));
+    for reply in [
+        ClientMessage::EarlyInputsDownloaded {
+            download_id: "early-inputs-1".into(),
+        },
+        ClientMessage::SetDownloadPaused {
+            download_id: "early-inputs-1".into(),
+            paused: true,
+        },
+    ] {
+        assert_eq!(
+            from_bytes::<ClientMessage>(to_bytes(&reply, since).unwrap(), since).unwrap(),
+            reply
+        );
+        assert!(matches!(
+            to_bytes(&reply, since - 1),
+            Err(EncodeError::NewerThanPeer { .. })
+        ));
+    }
+}
