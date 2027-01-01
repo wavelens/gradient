@@ -160,6 +160,17 @@ Chain of dependent builds: a build can start on the worker that built its inputs
 - **Deletion:** The worker can delete those outputs together with other unconfirmed outputs that reference them. The worker can never delete confirmed paths. The worker can reject the assignment after a failed deletion. The server can return the build to the queue and not count a failed attempt.
 - **Compile Cache:** Builds that use the compile cache start only after `InputsCommitted`. Compiler files never come from an input that the server hasn't stored. Workers without `compile_cache_dir` ignore this setting and can start such builds early.
 
+### Early Download of Inputs
+
+Workers can download the stored inputs of later builds while they build an input of these builds. Applies to workers with protocol 80 and later.
+
+- **Request:** Every 5 seconds the server can search for builds that wait for a build running for at least 2 seconds. The search can cover up to 4 levels of waiting builds and select up to 4 builds per running build. The worker of the running build can receive one `DownloadPendingInputs` per waiting build. Two workers never get a request for the same build. A worker can have at most 16 open requests.
+- **Scheduling:** The request does not reserve anything. Any worker can still get a waiting build. The server can count the downloaded inputs as present on the worker after `EarlyInputsDownloaded`.
+- **Access:** Download IDs grant the same read access as the assignment of a pending build for the duration of the request. They never allow uploads or reports.
+- **Priority:** Early downloads pause while a job on the worker downloads its own inputs and continue afterwards. A path that the job itself needs can continue at normal speed.
+- **Disk Space:** Garbage collection can't remove downloaded inputs until the request ends. Early downloads on a worker can use at most 20 GiB in total. They start only while 10 % of the disk, at most 20 GiB, would stay free.
+- **End:** The server can end the request with `AbortJob` when waiting builds finish, fail, start on another worker, or become unnecessary. All requests end at connection loss. A failed early download doesn't cause the build to fail. The build downloads its inputs at start time.
+
 ## Reports
 
 | `JobUpdate` kind | Effect on the server |

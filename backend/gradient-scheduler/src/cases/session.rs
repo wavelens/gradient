@@ -552,7 +552,8 @@ impl SchedulerCase {
                     );
                     self.apply_assignment_message(worker, cancel);
                 }
-                AssignmentMessage::CancelJob { .. } => {}
+                AssignmentMessage::CancelJob { .. }
+                | AssignmentMessage::RequestEarlyInputDownload(_) => {}
             }
         }
         claimed.extend(self.claim_picked_assignments(worker, picked).await);
@@ -573,7 +574,8 @@ impl SchedulerCase {
                 }
                 None
             }
-            AssignmentMessage::CancelJob { .. } => None,
+            AssignmentMessage::CancelJob { .. }
+            | AssignmentMessage::RequestEarlyInputDownload(_) => None,
         }
     }
 

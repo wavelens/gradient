@@ -338,6 +338,17 @@ pub enum ClientMessage {
     AddedWorkers {
         workers: Vec<WorkerListEntry>,
     },
+
+    #[proto(80)]
+    EarlyInputsDownloaded {
+        download_id: String,
+    },
+
+    #[proto(80)]
+    SetDownloadPaused {
+        download_id: String,
+        paused: bool,
+    },
 }
 
 impl ClientMessage {
@@ -421,6 +432,8 @@ impl ClientMessage {
             ClientMessage::UploadOutputs { .. } => "UploadOutputs",
             ClientMessage::SupportedVmKinds { .. } => "SupportedVmKinds",
             ClientMessage::AddedWorkers { .. } => "AddedWorkers",
+            ClientMessage::EarlyInputsDownloaded { .. } => "EarlyInputsDownloaded",
+            ClientMessage::SetDownloadPaused { .. } => "SetDownloadPaused",
         }
     }
 

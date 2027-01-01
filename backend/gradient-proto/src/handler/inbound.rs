@@ -32,7 +32,8 @@ use gradient_wire::messages::{
 };
 use gradient_wire::types::{
     BuildProgressPhase as WireBuildProgressPhase, BuildStage, EvalProgress as WireEvalProgress,
-    EvalShardOutcome, ExecMetrics, FinishedShard, ImportOutcome, UploadOutcome, check_phase,
+    EvalShardOutcome, ExecMetrics, FinishedShard, ImportOutcome, QueryMode, UploadOutcome,
+    check_phase,
 };
 use gradient_wire::worker_store_path_bloom_filter::{
     BloomFilterBitArrayChunk, WorkerStorePathBloomFilterChunkCollector,
@@ -49,7 +50,9 @@ use super::eval_split::{
 };
 use super::job_events::{JobEvent, JobEvents};
 use super::log_lane::{LogLane, LogTarget};
-use super::nar_serve::{NarStreamResume, ServeSlot, serve_nar_batch_request, serve_nar_request};
+use super::nar_serve::{
+    NarStreamResume, PausedServePermit, ServeSlot, serve_nar_batch_request, serve_nar_request,
+};
 use super::refusal::{refusal, refuse, refuse_waiting_requests};
 use super::session_actor::{CoreRegistration, SessionMsg};
 use super::socket::{ProtoWriter, SendJobError, send_error, send_server_msg};
@@ -101,6 +104,13 @@ pub(crate) struct UploadAssignment {
     pub job_id: String,
     pub id: Option<DispatchedJobId>,
     pub outputs_reported: OutputWatch,
+}
+
+pub(crate) struct EarlyInputDownload {
+    pub pending: PendingJob,
+    pub input_closure_set: StorePathInputClosureHashes,
+    pub downloaded_probe_words: Vec<[u64; 2]>,
+    pub paused: watch::Sender<bool>,
 }
 
 const MAX_HELD_WORKER_MESSAGE_BYTES_PER_JOB: usize = 8 * 1024 * 1024;
@@ -174,6 +184,7 @@ pub(crate) struct ActiveJobs(
     Arc<gradient_util::sync::Mutex<HashMap<String, ProjectId>>>,
     Arc<gradient_util::sync::Mutex<HashMap<String, WaitingJob>>>,
     Arc<gradient_util::sync::Mutex<HashMap<String, DispatchedJobId>>>,
+    Arc<gradient_util::sync::Mutex<HashMap<String, EarlyInputDownload>>>,
 );
 
 impl ActiveJobs {
@@ -280,6 +291,40 @@ impl ActiveJobs {
 
     pub(crate) fn remove_fetch(&self, fetch_id: &str) -> Option<ProjectId> {
         self.1.lock().remove(fetch_id)
+    }
+
+    pub(crate) fn insert_early_download(&self, download_id: String, download: EarlyInputDownload) {
+        self.4.lock().insert(download_id, download);
+    }
+
+    pub(crate) fn remove_early_download(&self, download_id: &str) -> bool {
+        self.4.lock().remove(download_id).is_some()
+    }
+
+    fn take_downloaded_probe_words(&self, download_id: &str) -> Vec<[u64; 2]> {
+        self.4
+            .lock()
+            .get_mut(download_id)
+            .map(|download| std::mem::take(&mut download.downloaded_probe_words))
+            .unwrap_or_default()
+    }
+
+    fn set_download_paused(&self, download_id: &str, paused: bool) {
+        if let Some(download) = self.4.lock().get(download_id) {
+            download.paused.send_replace(paused);
+        }
+    }
+
+    fn early_download_paused(&self, download_id: &str) -> Option<watch::Receiver<bool>> {
+        let downloads = self.4.lock();
+        let paused = &downloads.get(download_id)?.paused;
+        paused.send_replace(false);
+        Some(paused.subscribe())
+    }
+
+    pub(crate) fn read_access_project(&self, job_id: &str) -> Option<ProjectId> {
+        self.session_project(job_id)
+            .or_else(|| Some(self.4.lock().get(job_id)?.pending.project_id()))
     }
 
     pub(crate) fn insert(&self, job_id: String, job: ActiveJob) {
@@ -459,42 +504,49 @@ impl ActiveJobs {
         job_id: &str,
         isolate_projects: bool,
     ) -> Option<StorePathContentVariantReader> {
-        let pending = self
-            .0
-            .lock()
-            .get(job_id)
-            .map(|active| match &active.pending {
+        let reader = |pending: &PendingJob, input_closure_set: &StorePathInputClosureHashes| {
+            let input_closure_set = input_closure_set.clone();
+            match pending {
                 PendingJob::Compute(compute) => match compute.derivation_build {
                     Some(shared_build) if !isolate_projects => {
-                        StorePathContentVariantReader::SharedBuild(
-                            shared_build,
-                            active.input_closure_set.clone(),
-                        )
+                        StorePathContentVariantReader::SharedBuild(shared_build, input_closure_set)
                     }
                     _ => StorePathContentVariantReader::Project(compute.project_id),
                 },
                 PendingJob::Exec(exec) => StorePathContentVariantReader::ExecJob(
                     exec.project_id,
                     exec.spec.program.clone(),
-                    active.input_closure_set.clone(),
+                    input_closure_set,
                 ),
                 PendingJob::Eval(eval) if eval.job.hide_other_evaluations => {
                     StorePathContentVariantReader::UnapprovedForkEvaluation(
                         eval.project_id,
                         eval.evaluation_id,
-                        active.input_closure_set.clone(),
+                        input_closure_set,
                     )
                 }
                 PendingJob::Eval(eval) => StorePathContentVariantReader::EvaluationJob(
                     eval.project_id,
                     eval.evaluation_id,
-                    active.input_closure_set.clone(),
+                    input_closure_set,
                 ),
-            });
-        pending.or_else(|| {
-            self.fetch_project(job_id)
-                .map(StorePathContentVariantReader::Project)
-        })
+            }
+        };
+        let active = self
+            .0
+            .lock()
+            .get(job_id)
+            .map(|active| reader(&active.pending, &active.input_closure_set));
+        active
+            .or_else(|| {
+                self.fetch_project(job_id)
+                    .map(StorePathContentVariantReader::Project)
+            })
+            .or_else(|| {
+                let downloads = self.4.lock();
+                let download = downloads.get(job_id)?;
+                Some(reader(&download.pending, &download.input_closure_set))
+            })
     }
 
     fn job_nar_read_target(
@@ -503,7 +555,7 @@ impl ActiveJobs {
         isolate_projects: bool,
     ) -> Option<(StorePathContentVariantReader, Option<ProjectId>)> {
         let reader = self.store_path_content_variant_reader_for_job(job_id, isolate_projects)?;
-        Some((reader, self.session_project(job_id)))
+        Some((reader, self.read_access_project(job_id)))
     }
 
     pub(crate) fn take_drv_probe_words(&self, job_id: &str) -> Vec<[u64; 2]> {
@@ -617,6 +669,7 @@ impl From<HashMap<String, ActiveJob>> for ActiveJobs {
     fn from(jobs: HashMap<String, ActiveJob>) -> Self {
         Self(
             Arc::new(gradient_util::sync::Mutex::new(jobs)),
+            Arc::default(),
             Arc::default(),
             Arc::default(),
             Arc::default(),
@@ -1116,6 +1169,20 @@ impl<'a> InboundContext<'a> {
                 }
                 true
             }
+            ClientMessage::EarlyInputsDownloaded { download_id } => {
+                let present = self.active.take_downloaded_probe_words(&download_id);
+                self.scheduler
+                    .add_present_paths(self.peer_id, present)
+                    .await;
+                true
+            }
+            ClientMessage::SetDownloadPaused {
+                download_id,
+                paused,
+            } => {
+                self.active.set_download_paused(&download_id, paused);
+                true
+            }
             ClientMessage::InputFetchProgress {
                 fetch_id,
                 bytes_done,
@@ -1396,9 +1463,6 @@ impl<'a> InboundContext<'a> {
             ClientMessage::InputFetched { fetch_id, .. } => self.active.fetch_project(fetch_id),
             ClientMessage::JobUpdate { job_id, .. }
             | ClientMessage::JobFailed { job_id, .. }
-            | ClientMessage::NarRequest { job_id, .. }
-            | ClientMessage::NarBatchRequest { job_id, .. }
-            | ClientMessage::NarRequestResume { job_id, .. }
             | ClientMessage::EvalCachePull { job_id, .. }
             | ClientMessage::EvalSourceReady { job_id, .. }
             | ClientMessage::ImportRequest { job_id, .. }
@@ -1406,6 +1470,16 @@ impl<'a> InboundContext<'a> {
             | ClientMessage::UploadRequest { job_id, .. }
             | ClientMessage::UploadOutputs { job_id, .. } => {
                 let project = self.active.session_project(job_id);
+                if project.is_none() {
+                    refuse(self.writer, &msg, "the job does not resolve to a project").await;
+                    return None;
+                }
+                project
+            }
+            ClientMessage::NarRequest { job_id, .. }
+            | ClientMessage::NarBatchRequest { job_id, .. }
+            | ClientMessage::NarRequestResume { job_id, .. } => {
+                let project = self.active.read_access_project(job_id);
                 if project.is_none() {
                     refuse(self.writer, &msg, "the job does not resolve to a project").await;
                     return None;
@@ -2057,7 +2131,9 @@ impl<'a> InboundContext<'a> {
             return;
         };
         let shutdown = self.handles.db.shutdown.clone();
+        let paused = self.active.early_download_paused(&job_id);
         for store_path in paths {
+            let paused = paused.clone();
             let handles = self.handles.clone();
             let writer = self.writer.clone();
             let permit = Arc::clone(self.nar_serve_semaphore);
@@ -2067,7 +2143,8 @@ impl<'a> InboundContext<'a> {
             let reader = reader.clone();
             shutdown.spawn(async move {
                 let server = Arc::clone(&handles.nar_downloads);
-                let Some(_slot) = ServeSlot::acquire([permit, server]).await else {
+                let Some(mut permit) = PausedServePermit::acquire([permit, server], paused).await
+                else {
                     return;
                 };
 
@@ -2079,6 +2156,7 @@ impl<'a> InboundContext<'a> {
                     &job_id,
                     &store_path,
                     None,
+                    &mut permit,
                 )
                 .await
                 {
@@ -2157,9 +2235,11 @@ impl<'a> InboundContext<'a> {
         let permit = Arc::clone(self.nar_serve_semaphore);
         let peer_id = self.peer_id.to_owned();
         let shutdown = handles.db.shutdown.clone();
+        let paused = self.active.early_download_paused(&job_id);
         shutdown.spawn(async move {
             let server = Arc::clone(&handles.nar_downloads);
-            let Some(_slot) = ServeSlot::acquire([permit, server]).await else {
+            let Some(mut permit) = PausedServePermit::acquire([permit, server], paused).await
+            else {
                 return;
             };
 
@@ -2174,6 +2254,7 @@ impl<'a> InboundContext<'a> {
                     received_bytes,
                     stream_token: &stream_token,
                 }),
+                &mut permit,
             )
             .await
             {
@@ -2232,12 +2313,23 @@ impl RpcContext {
         let job_id = msg.job_id().unwrap_or_default();
         if !is_query
             || self.active.keeps_messages_for_replay(job_id)
-            || self.active.session_project(job_id).is_none()
+            || self.query_project(&msg).is_none()
         {
             return Some(msg);
         }
         self.spawn_query_answer(msg);
         None
+    }
+
+    fn query_project(&self, msg: &ClientMessage) -> Option<ProjectId> {
+        let job_id = msg.job_id()?;
+        match msg {
+            ClientMessage::CacheQuery {
+                mode: QueryMode::Normal | QueryMode::Pull,
+                ..
+            } => self.active.read_access_project(job_id),
+            _ => self.active.session_project(job_id),
+        }
     }
 
     fn spawn_query_answer(&self, msg: ClientMessage) {
@@ -2346,7 +2438,7 @@ impl RpcContext {
             .unwrap_or(total_deadline);
         let job_id = msg.job_id().unwrap_or_default();
         let (Some(project_id), Some(content_variant_reader)) = (
-            self.active.session_project(job_id),
+            self.query_project(&msg),
             self.active.store_path_content_variant_reader_for_job(
                 job_id,
                 self.handles.db.config.trust.isolate_projects,
@@ -4708,6 +4800,127 @@ mod assignment_response_tests {
             map_derivation_paths_to_stored_paths(Arc::new(gradient_types::IdentityMapping)),
             asked
         );
+    }
+}
+
+#[cfg(test)]
+mod early_input_download_tests {
+    use super::fixture::{TestSession, decode, pending_build};
+    use super::*;
+    use gradient_fixtures::mock::empty_db;
+    use gradient_test_support::prelude::*;
+    use std::time::Duration;
+
+    const DOWNLOAD: &str = "early-inputs-1";
+
+    fn early_input_download() -> EarlyInputDownload {
+        EarlyInputDownload {
+            pending: pending_build(DerivationBuildId::now_v7()),
+            input_closure_set: Default::default(),
+            downloaded_probe_words: vec![[1, 2]],
+            paused: watch::Sender::new(false),
+        }
+    }
+
+    fn cache_query(mode: QueryMode) -> ClientMessage {
+        ClientMessage::CacheQuery {
+            job_id: DOWNLOAD.into(),
+            query_id: "q".into(),
+            paths: Vec::new(),
+            mode,
+            nar_sizes: Vec::new(),
+            external: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn an_early_download_reads_as_its_project_until_its_removal_and_never_uploads() {
+        let state = test_state(empty_db());
+        let (mut session, mut sent, _admitted) = TestSession::new(&state).await;
+        let download = early_input_download();
+        let project = download.pending.project_id();
+        session
+            .active
+            .insert_early_download(DOWNLOAD.to_owned(), download);
+        let (ctx, _) = session.split();
+        let rpc = ctx.rpc();
+
+        assert_eq!(ctx.active.read_access_project(DOWNLOAD), Some(project));
+        assert_eq!(ctx.active.session_project(DOWNLOAD), None);
+        for mode in [QueryMode::Normal, QueryMode::Pull] {
+            assert_eq!(rpc.query_project(&cache_query(mode)), Some(project));
+        }
+        assert_eq!(rpc.query_project(&cache_query(QueryMode::Push)), None);
+        let upload = ClientMessage::UploadOutputs {
+            job_id: DOWNLOAD.into(),
+            assignment_id: String::new(),
+            built_before_input_confirmation: false,
+            request_id: 1,
+            nars: Vec::new(),
+        };
+        assert!(ctx.admit(upload).await.is_none(), "uploads are refused");
+        decode(sent.try_recv().expect("the worker gets the refusal"));
+
+        assert!(ctx.active.remove_early_download(DOWNLOAD));
+
+        assert_eq!(ctx.active.read_access_project(DOWNLOAD), None);
+        assert!(
+            ctx.active
+                .store_path_content_variant_reader_for_job(DOWNLOAD, false)
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_paused_transfer_frees_its_permits_and_a_removed_one_ends() {
+        use gradient_storage::passthrough::SendChunkCheck as _;
+
+        let state = test_state(empty_db());
+        let (mut session, _sent, _admitted) = TestSession::new(&state).await;
+        session
+            .active
+            .insert_early_download(DOWNLOAD.to_owned(), early_input_download());
+        let limits = [Arc::new(Semaphore::new(1)), Arc::new(Semaphore::new(1))];
+        let paused = session.active.early_download_paused(DOWNLOAD);
+        let mut permit = PausedServePermit::acquire(limits.clone(), paused)
+            .await
+            .expect("the permits are free");
+        let set_paused = |paused| ClientMessage::SetDownloadPaused {
+            download_id: DOWNLOAD.into(),
+            paused,
+        };
+        let (mut ctx, uploads) = session.split();
+
+        assert!(ctx.handle(set_paused(true), uploads).await);
+        #[expect(clippy::disallowed_methods, reason = "ends with the test runtime")]
+        let next_chunk = tokio::spawn(async move {
+            let sends = permit.wait_for_chunk().await;
+            (sends, permit)
+        });
+        tokio::time::timeout(Duration::from_secs(5), limits[1].acquire())
+            .await
+            .expect("the paused transfer frees its permits")
+            .expect("open semaphore")
+            .forget();
+        assert!(!next_chunk.is_finished());
+        limits[1].add_permits(1);
+        assert!(ctx.handle(set_paused(false), uploads).await);
+        let (sends, mut permit) = next_chunk.await.expect("the transfer continues");
+        assert!(sends);
+
+        ctx.active.remove_early_download(DOWNLOAD);
+
+        assert!(!permit.wait_for_chunk().await);
+    }
+
+    #[tokio::test]
+    async fn downloaded_inputs_count_as_present_once() {
+        let active = ActiveJobs::default();
+        active.insert_early_download(DOWNLOAD.to_owned(), early_input_download());
+
+        assert_eq!(active.take_downloaded_probe_words(DOWNLOAD), [[1, 2]]);
+        assert!(active.take_downloaded_probe_words(DOWNLOAD).is_empty());
+        assert!(active.take_downloaded_probe_words("unknown").is_empty());
     }
 }
 

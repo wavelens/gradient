@@ -9,8 +9,8 @@ use gradient_secret::{SecretBytes, SecretString};
 
 use crate::codec::Proto;
 use crate::types::{
-    CachedPath, ClusterAddress, ClusterMembership, ClusterPeer, CompressedNar, CredentialKind,
-    CredentialScope, EvalCachePullOutcome, EvalShardOutcome, GitServerSshHostKey,
+    BuildSpec, CachedPath, ClusterAddress, ClusterMembership, ClusterPeer, CompressedNar,
+    CredentialKind, CredentialScope, EvalCachePullOutcome, EvalShardOutcome, GitServerSshHostKey,
     GradientCapabilities, GrantTarget, GuestChannelKind, HttpsGitCredential, ImportOutcome,
     InputOutcome, Job, JobKind, JobTotals, UploadOutcome, WarmGuests, WorkerAnswer,
 };
@@ -311,6 +311,13 @@ pub enum ServerMessage {
         job_id: String,
         update_number: u64,
     },
+
+    #[proto(80)]
+    DownloadPendingInputs {
+        download_id: String,
+        build: BuildSpec,
+        pending_input_paths: Vec<String>,
+    },
 }
 
 impl ServerMessage {
@@ -389,6 +396,7 @@ impl ServerMessage {
             ServerMessage::UploadPathResults { .. } => "UploadPathResults",
             ServerMessage::WorkerDecision { .. } => "WorkerDecision",
             ServerMessage::QueuedAndRunningWork { .. } => "QueuedAndRunningWork",
+            ServerMessage::DownloadPendingInputs { .. } => "DownloadPendingInputs",
         }
     }
 

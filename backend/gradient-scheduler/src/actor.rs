@@ -526,6 +526,18 @@ pub enum SchedulerMsg {
     BuildsWithPendingInputs {
         reply: RpcReplyPort<Vec<(DerivationBuildId, Vec<DerivationId>)>>,
     },
+    LongRunningBuilds {
+        min_build_age: Duration,
+        requested: Vec<(DerivationBuildId, String)>,
+        reply: RpcReplyPort<LongRunningBuildsReply>,
+    },
+    EarlyDownloadRequest {
+        messages: Vec<(String, AssignmentMessage)>,
+    },
+    AddPresentStorePaths {
+        worker: String,
+        probe_words: Vec<[u64; 2]>,
+    },
     PrunePendingBuilds {
         stale: Box<dyn Fn(&PendingComputeJob) -> bool + Send>,
         reply: RpcReplyPort<usize>,
@@ -777,6 +789,9 @@ impl SchedulerMsg {
             Self::PendingJob { .. } => "PendingJob",
             Self::Untracked { .. } => "Untracked",
             Self::BuildsWithPendingInputs { .. } => "BuildsWithPendingInputs",
+            Self::LongRunningBuilds { .. } => "LongRunningBuilds",
+            Self::EarlyDownloadRequest { .. } => "EarlyDownloadRequest",
+            Self::AddPresentStorePaths { .. } => "AddPresentStorePaths",
             Self::PrunePendingBuilds { .. } => "PrunePendingBuilds",
             Self::RemoveMatchingPendingJobs { .. } => "RemoveMatchingPendingJobs",
             Self::RetainSbomOutputsJobsForActiveEvaluations { .. } => {
@@ -896,6 +911,19 @@ pub struct SchedulerCore {
     input_waits: InputWaits,
     uncommitted_assignments: UncommittedJobAssignments,
     server_draining: Draining,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunningBuild {
+    pub(crate) derivation: DerivationId,
+    pub(crate) worker: String,
+}
+
+#[derive(Debug, Default)]
+pub struct LongRunningBuildsReply {
+    pub(crate) running: Vec<RunningBuild>,
+    pub(crate) running_derivation_ids: HashSet<DerivationId>,
+    pub(crate) build_on_requested_worker: HashMap<DerivationBuildId, bool>,
 }
 
 impl SchedulerCore {
@@ -1096,6 +1124,64 @@ impl SchedulerCore {
     fn worker_builds_on_uncommitted_inputs(&self, worker: &str) -> bool {
         self.pool.worker_protocol_version(worker)
             >= gradient_wire::messages::UNCOMMITTED_INPUTS_SINCE
+    }
+
+    fn can_download_inputs_early(&self, worker: &str) -> bool {
+        self.pool.worker_protocol_version(worker)
+            >= gradient_wire::messages::EARLY_INPUT_DOWNLOADS_SINCE
+            && self.assignment_senders.contains_key(worker)
+            && !self.pool.worker_is_draining(worker)
+    }
+
+    fn long_running_builds(
+        &self,
+        min_build_age: Duration,
+        requested: Vec<(DerivationBuildId, String)>,
+    ) -> LongRunningBuildsReply {
+        let mut reply = LongRunningBuildsReply::default();
+        for (job_id, worker, job) in self.tracker.active_jobs() {
+            let Some((_, build)) = job.derivation_build_job() else {
+                continue;
+            };
+            reply.running_derivation_ids.insert(build.derivation);
+            let runs_long = self
+                .pool
+                .assigned_jobs(worker)
+                .and_then(|jobs| jobs.get(job_id)?.build_started_at)
+                .is_some_and(|started| started.elapsed() >= min_build_age);
+            if runs_long && self.can_download_inputs_early(worker) {
+                reply.running.push(RunningBuild {
+                    derivation: build.derivation,
+                    worker: worker.to_owned(),
+                });
+            }
+        }
+        reply.build_on_requested_worker = requested
+            .into_iter()
+            .filter(|(_, worker)| self.can_download_inputs_early(worker))
+            .map(|(build, worker)| {
+                let job_id = crate::jobs::build_job_key(build);
+                (
+                    build,
+                    self.tracker.is_active_job_on_worker(&worker, &job_id),
+                )
+            })
+            .collect();
+        reply
+    }
+
+    fn send_early_download_messages(&mut self, messages: Vec<(String, AssignmentMessage)>) {
+        for (worker, message) in messages {
+            if let AssignmentMessage::RequestEarlyInputDownload(download) = &message {
+                let (authorized, caps) = self.auth_and_caps(&worker);
+                if !self.can_download_inputs_early(&worker)
+                    || !visible_to(&download.pending, &authorized, caps.as_ref())
+                {
+                    continue;
+                }
+            }
+            self.send_assignment(&worker, message);
+        }
     }
 
     fn update_worker_job_demand(&mut self) {
@@ -3900,6 +3986,26 @@ impl CoreActor {
             SchedulerMsg::BuildsWithPendingInputs { reply } => {
                 let _ = reply.send(core.builds_with_pending_inputs());
             }
+            SchedulerMsg::LongRunningBuilds {
+                min_build_age,
+                requested,
+                reply,
+            } => {
+                let _ = reply.send(core.long_running_builds(min_build_age, requested));
+            }
+            SchedulerMsg::EarlyDownloadRequest { messages } => {
+                core.send_early_download_messages(messages);
+            }
+            SchedulerMsg::AddPresentStorePaths {
+                worker,
+                probe_words,
+            } => {
+                core.pool
+                    .add_store_path_probe_words_to_worker_local_store_bloom_filter(
+                        &worker,
+                        probe_words,
+                    );
+            }
             SchedulerMsg::PendingSharedBuilds { reply } => {
                 let _ = reply.send(core.tracker.pending_shared_builds());
             }
@@ -5146,7 +5252,8 @@ mod tests {
         match receiver.try_recv().ok()? {
             AssignmentMessage::JobAssignment(assignment) => Some(assignment),
             AssignmentMessage::CancelAssignmentAwaitingUpload { .. }
-            | AssignmentMessage::CancelJob { .. } => None,
+            | AssignmentMessage::CancelJob { .. }
+            | AssignmentMessage::RequestEarlyInputDownload(_) => None,
         }
     }
 
@@ -5159,7 +5266,8 @@ mod tests {
                     Some(assignment.job_id().to_owned())
                 }
                 AssignmentMessage::CancelAssignmentAwaitingUpload { .. }
-                | AssignmentMessage::CancelJob { .. } => None,
+                | AssignmentMessage::CancelJob { .. }
+                | AssignmentMessage::RequestEarlyInputDownload(_) => None,
             })
             .collect()
     }
