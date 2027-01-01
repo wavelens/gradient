@@ -15,7 +15,7 @@ use gradient_util::sync::Mutex;
 use tokio::sync::oneshot;
 use tracing::warn;
 
-use super::eval_cache_sync::{self, EvalCacheFile, is_busy};
+use super::eval_cache_sync::{self, EvalCacheFile, ImportedBuild, is_busy};
 use crate::proto::job::{JobUpdater, PulledSegments};
 
 pub const EVAL_CACHE_FLUSH_INTERVAL: Duration = Duration::from_secs(30);
@@ -132,6 +132,21 @@ impl EvalCacheSharing {
             flushing: Arc::default(),
             download_lock: Arc::default(),
         }
+    }
+
+    pub(super) async fn remember_import_build(&self, build: ImportedBuild) {
+        if let Err(e) = on_file(&self.file, move |file| file.remember_import_build(&build)).await {
+            warn!(error = %e, "Failed to store the builds that import from derivation required. Nix can read results from the evaluation cache. Later evaluations of this flake don't list those builds.");
+        }
+    }
+
+    pub(super) async fn import_from_derivation_builds(&self) -> Vec<ImportedBuild> {
+        on_file(&self.file, |file| file.import_from_derivation_builds())
+            .await
+            .unwrap_or_else(|e| {
+                warn!(error = %e, "Failed to read the builds that imports from derivation needed in earlier evaluations. This evaluation does not list them.");
+                Vec::new()
+            })
     }
 
     pub(super) async fn pull(&self, updater: &JobUpdater, fingerprint: &str) {
@@ -261,6 +276,16 @@ mod tests {
                 failures_left: AtomicUsize::new(times),
                 ..Default::default()
             }
+        }
+    }
+
+    impl EvalCacheSharing {
+        pub(in crate::executor) fn open_without_upload(path: &Path) -> Self {
+            let file = eval_cache_sync::open(path).unwrap();
+            Self::new(
+                Arc::new(Mutex::new(file)),
+                Arc::new(RecordingSink::default()),
+            )
         }
     }
 

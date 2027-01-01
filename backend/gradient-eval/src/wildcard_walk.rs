@@ -491,6 +491,46 @@ pub fn parse_patterns(wildcards: &[String]) -> (Vec<Vec<String>>, Vec<Vec<String
     (includes, excludes)
 }
 
+pub fn patterns_read_attribute_path(wildcards: &[String], attribute_path: &[String]) -> bool {
+    let (includes, excludes) = parse_patterns(wildcards);
+    includes
+        .iter()
+        .any(|include| segments_read_path(&collapse_deep(include), attribute_path, 0, &excludes))
+}
+
+fn segments_read_path(
+    segs: &[String],
+    path: &[String],
+    depth: usize,
+    excludes: &[Vec<String>],
+) -> bool {
+    let Some(name) = path.get(depth) else {
+        return true;
+    };
+    let Some((seg, rest)) = segs.split_first() else {
+        return false;
+    };
+    let matches = match segment(seg) {
+        Seg::Any | Seg::Deep => true,
+        Seg::Glob(glob) => matches_pattern_with_only_star_wildcard(glob, name),
+        Seg::Literal => seg == name,
+    };
+    if !matches {
+        return false;
+    }
+
+    let depth = depth + 1;
+    let is_excluded = |depth: usize| excludes.iter().any(|exclude| *exclude == path[..depth]);
+    if !rest.is_empty() {
+        return segments_read_path(rest, path, depth, excludes);
+    }
+    let last_depth = match segment(seg) {
+        Seg::Deep => depth + 1,
+        _ => depth,
+    };
+    path.len() <= last_depth && !(depth..=path.len()).any(is_excluded)
+}
+
 pub fn plan_shards<N: WalkNode>(
     root: &N,
     includes: &[Vec<String>],
@@ -1178,6 +1218,113 @@ mod tests {
         );
     }
 
+    struct NodeWithRecordedReads<'a> {
+        node: &'a StubNode,
+        path: Vec<String>,
+        reads: &'a std::cell::RefCell<BTreeSet<Vec<String>>>,
+    }
+
+    impl<'a> NodeWithRecordedReads<'a> {
+        fn read(&self) -> &'a StubNode {
+            self.reads.borrow_mut().insert(self.path.clone());
+            self.node
+        }
+    }
+
+    impl WalkNode for NodeWithRecordedReads<'_> {
+        fn child_names(&self) -> Result<Vec<String>> {
+            self.read().child_names()
+        }
+
+        fn child(&self, name: &str) -> Result<Option<Self>> {
+            let child = self.read().child(name)?;
+            Ok(child.map(|node| Self {
+                node,
+                path: [self.path.clone(), vec![name.to_owned()]].concat(),
+                reads: self.reads,
+            }))
+        }
+
+        fn is_derivation(&self) -> Result<bool> {
+            self.read().is_derivation()
+        }
+
+        fn is_app(&self) -> Result<bool> {
+            self.read().is_app()
+        }
+
+        fn is_opaque(&self) -> Result<bool> {
+            self.read().is_opaque()
+        }
+    }
+
+    #[test]
+    fn patterns_read_matching_attributes_and_their_parents() {
+        for (wildcards, path, expected) in [
+            (vec!["packages.*.*"], vec![], true),
+            (vec!["packages.*.*"], vec!["packages"], true),
+            (
+                vec!["packages.*.*"],
+                vec!["packages", "x86_64-linux", "a"],
+                true,
+            ),
+            (
+                vec!["packages.*.*"],
+                vec!["packages", "x86_64-linux", "a", "b"],
+                false,
+            ),
+            (vec!["packages.*.*"], vec!["checks"], false),
+            (
+                vec!["packages.*-linux.a*"],
+                vec!["packages", "x86_64-linux", "ab"],
+                true,
+            ),
+            (
+                vec!["packages.*-linux.a*"],
+                vec!["packages", "x86_64-linux", "b"],
+                false,
+            ),
+            (
+                vec!["packages.**"],
+                vec!["packages", "x86_64-linux", "a"],
+                true,
+            ),
+            (
+                vec!["packages.**"],
+                vec!["packages", "x86_64-linux", "a", "b"],
+                false,
+            ),
+            (
+                vec!["packages.*.*", "!packages.x.a"],
+                vec!["packages", "x", "a"],
+                false,
+            ),
+            (
+                vec!["packages.*.*", "!packages.x.a"],
+                vec!["packages", "x", "b"],
+                true,
+            ),
+            (
+                vec!["packages.*.*", "!packages.x"],
+                vec!["packages", "x", "b"],
+                true,
+            ),
+            (
+                vec!["checks.*", "packages.\"a.b\""],
+                vec!["packages", "a.b"],
+                true,
+            ),
+            (vec!["!packages.*"], vec![], false),
+        ] {
+            let text: Vec<String> = wildcards.iter().map(|w| (*w).to_owned()).collect();
+            assert_eq!(
+                patterns_read_attribute_path(&text, &segs(&path)),
+                expected,
+                "{wildcards:?} {path:?}"
+            );
+        }
+    }
+
     fn random_attrset_tree_strategy() -> impl Strategy<Value = StubNode> {
         let leaf = prop_oneof![
             Just(StubNode::drv()),
@@ -1226,6 +1373,16 @@ mod tests {
                 names_per_call,
                 timed_out,
             );
+
+            let reads = std::cell::RefCell::default();
+            let node = NodeWithRecordedReads { node: &root, path: Vec::new(), reads: &reads };
+            discover(&node, &[segs(&pattern)], &excludes);
+            let wildcards: Vec<String> = std::iter::once(segments_to_pattern(&segs(&pattern)))
+                .chain(excludes.iter().map(|e| format!("!{}", segments_to_pattern(e))))
+                .collect();
+            for path in reads.into_inner() {
+                prop_assert!(patterns_read_attribute_path(&wildcards, &path), "{wildcards:?} {path:?}");
+            }
         }
     }
 

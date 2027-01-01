@@ -410,6 +410,7 @@ impl ShardWork for PoolShardWork<'_> {
             self.local_flake_path,
             &*self.updater,
             self.context.abort,
+            self.sharing().as_ref(),
         )
         .await?;
         report_failed_attrs(&mut *self.updater, &errors).await?;
@@ -439,6 +440,7 @@ impl ShardWork for PoolShardWork<'_> {
             &mut reporter,
             self.context.abort,
             vec![given],
+            self.sharing().as_ref(),
         )
         .await?;
         self.flake_nodes.lock().extend(outcome.flake_nodes);

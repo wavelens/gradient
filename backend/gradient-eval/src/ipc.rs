@@ -14,7 +14,7 @@ use crate::stats::{AttrCost, StatsDelta};
 
 /// The version must be bumped whenever the frame layout or a type's rkyv shape changes.
 /// A mismatch can only happen when the binary is replaced mid-run.
-pub const EVAL_IPC_VERSION: u8 = 23;
+pub const EVAL_IPC_VERSION: u8 = 24;
 
 pub const MAX_FRAME_BYTES: u32 = 64 * 1024 * 1024;
 
@@ -214,6 +214,7 @@ pub enum EvalResponse {
     },
     NeedsBuild {
         derived_paths: Vec<String>,
+        attribute_path: Vec<String>,
     },
     NeedsInput {
         request: String,
@@ -513,10 +514,12 @@ mod tests {
         let paths = vec!["/nix/store/aaaa-src.drv^out".to_string()];
         let needs = EvalResponse::NeedsBuild {
             derived_paths: paths.clone(),
+            attribute_path: vec!["packages".into(), "x86_64-linux".into()],
         };
         let back = decode_response(&encode_response(&needs).unwrap()).unwrap();
         assert!(
-            matches!(back, EvalResponse::NeedsBuild { derived_paths } if derived_paths == paths)
+            matches!(back, EvalResponse::NeedsBuild { derived_paths, attribute_path }
+                if derived_paths == paths && attribute_path == ["packages", "x86_64-linux"])
         );
 
         let done = EvalRequest::BuildDone {

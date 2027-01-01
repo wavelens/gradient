@@ -541,9 +541,12 @@ impl EvalWorker {
                 EvalResponse::Stats { delta } => {
                     self.thunks.tick(self.spawned_pid(), delta.nr_thunks)
                 }
-                EvalResponse::NeedsBuild { derived_paths } => {
+                EvalResponse::NeedsBuild {
+                    derived_paths,
+                    attribute_path,
+                } => {
                     let error = tokio::select! {
-                        built = dependencies.build_imports(derived_paths) => built.err(),
+                        built = dependencies.build_imports(derived_paths, attribute_path) => built.err(),
                         status = self.child.wait() => return Err(exited_during("an import", status).into()),
                     };
                     self.has_failed_import_or_fetch |= error.is_some();
@@ -941,7 +944,7 @@ mod tests {
 
     #[derive(Default)]
     struct RecordingDependencies {
-        builds: Mutex<Vec<Vec<String>>>,
+        builds: Mutex<Vec<(Vec<String>, Vec<String>)>>,
         inputs: Mutex<Vec<String>>,
     }
 
@@ -949,7 +952,7 @@ mod tests {
 
     #[async_trait::async_trait]
     impl EvalDependencies for SlowBuilds {
-        async fn build_imports(&self, _derived_paths: Vec<String>) -> Result<(), String> {
+        async fn build_imports(&self, _: Vec<String>, _: Vec<String>) -> Result<(), String> {
             tokio::time::sleep(self.0).await;
             Ok(())
         }
@@ -966,7 +969,7 @@ mod tests {
 
     #[async_trait::async_trait]
     impl EvalDependencies for SharedFolderList {
-        async fn build_imports(&self, _derived_paths: Vec<String>) -> Result<(), String> {
+        async fn build_imports(&self, _: Vec<String>, _: Vec<String>) -> Result<(), String> {
             unreachable!()
         }
 
@@ -1129,6 +1132,7 @@ mod tests {
             &plan_request(),
             &EvalResponse::NeedsBuild {
                 derived_paths: vec!["/nix/store/aaaa-src.drv^out".into()],
+                attribute_path: vec!["packages".into()],
             },
             framed(&encode_request(&answer).unwrap()).len(),
             &plan_ok(),
@@ -1149,8 +1153,12 @@ mod tests {
 
     #[async_trait::async_trait]
     impl EvalDependencies for RecordingDependencies {
-        async fn build_imports(&self, derived_paths: Vec<String>) -> Result<(), String> {
-            lock(&self.builds).push(derived_paths);
+        async fn build_imports(
+            &self,
+            derived_paths: Vec<String>,
+            attribute_path: Vec<String>,
+        ) -> Result<(), String> {
+            lock(&self.builds).push((derived_paths, attribute_path));
             Err("no builder here".into())
         }
 
@@ -1235,6 +1243,7 @@ mod tests {
             &plan_request(),
             &EvalResponse::NeedsBuild {
                 derived_paths: vec!["/nix/store/aaaa-src.drv^out".into()],
+                attribute_path: vec!["packages".into()],
             },
             framed(&encode_request(&expected_answer).unwrap()).len(),
             &plan_ok(),
@@ -1250,7 +1259,10 @@ mod tests {
         assert!(worker.has_failed_import_or_fetch);
         assert_eq!(
             dependencies.builds.into_inner().unwrap_or_default(),
-            vec![vec!["/nix/store/aaaa-src.drv^out".to_string()]]
+            vec![(
+                vec!["/nix/store/aaaa-src.drv^out".to_string()],
+                vec!["packages".to_string()]
+            )]
         );
         let written = std::fs::read(&answer).expect("the answer frame");
         let back = decode_request(&written[4..]).expect("a request frame");
