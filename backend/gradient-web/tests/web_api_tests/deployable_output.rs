@@ -7,10 +7,13 @@
 use gradient_entity::build::BuildStatus;
 use gradient_entity::evaluation::EvaluationStatus;
 use gradient_entity::ids::EvaluationId;
+use gradient_entity::{EXAMPLE_ORIGINAL_HASH, EXAMPLE_STORED_HASH, RotatedHashMapping};
 use gradient_fixtures::shape::shape;
-use gradient_test_support::web::{make_test_server, make_token};
+use gradient_test_support::state::TestState;
+use gradient_test_support::web::make_token;
 use gradient_types::SessionId;
 use serde_json::{Value, json};
+use std::sync::Arc;
 
 const SYSTEM: &str = "nixosConfigurations.web.config.system.build.toplevel";
 
@@ -19,7 +22,7 @@ async fn unmerged_pull_request_never_becomes_the_deployable_output() {
     let (merged, proposed) = (EvaluationId::now_v7(), EvaluationId::now_v7());
     let mut declared = shape();
     for (id, branch, output, minutes) in [
-        (merged, "refs/heads/main", "a".repeat(32), 0),
+        (merged, "refs/heads/main", EXAMPLE_STORED_HASH.to_owned(), 0),
         (proposed, "pull/1", "b".repeat(32), 1),
     ] {
         declared = declared
@@ -63,7 +66,10 @@ async fn unmerged_pull_request_never_becomes_the_deployable_output() {
     )
     .await
     .expect("session");
-    let server = make_test_server(db);
+    let server = TestState::new()
+        .web_db(db)
+        .store_path_mapping(Arc::new(RotatedHashMapping))
+        .server();
 
     let res = server
         .get(&format!(
@@ -83,7 +89,7 @@ async fn unmerged_pull_request_never_becomes_the_deployable_output() {
         "evaluation_status": "Completed",
         "commit": "11".repeat(20),
         "build_status": "Completed",
-        "store_path": format!("/nix/store/{}-system", "a".repeat(32)),
+        "store_path": format!("/nix/store/{EXAMPLE_ORIGINAL_HASH}-system"),
     });
     assert_eq!(
         body["message"],
