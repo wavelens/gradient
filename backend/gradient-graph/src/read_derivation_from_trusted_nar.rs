@@ -258,14 +258,9 @@ impl<'a, C: ConnectionTrait> TrustedDerivationFiles<'a, C> {
         }))
     }
 
-    pub(crate) fn readable_derivation_files<'p>(
-        &self,
-        drv_paths: &'p [String],
-    ) -> impl Iterator<Item = &'p str> {
-        drv_paths.iter().map(String::as_str).filter(|drv_path| {
-            StorePath::parse_stored(drv_path)
-                .is_ok_and(|stored| self.database_derivation(&stored).is_some())
-        })
+    pub(crate) fn is_derivation_readable(&self, drv_path: &str) -> bool {
+        StorePath::parse_stored(drv_path)
+            .is_ok_and(|stored| self.database_derivation(&stored).is_some())
     }
 
     pub(crate) async fn remove_mismatched_text(&self, drv_path: &str) -> anyhow::Result<bool> {
