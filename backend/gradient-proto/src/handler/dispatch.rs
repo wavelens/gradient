@@ -17,7 +17,7 @@ use gradient_types::StorePathMapper;
 use gradient_types::ids::{DerivationBuildId, DispatchedJobId};
 use gradient_util::telemetry::{STATS, metric};
 use gradient_wire::messages::{BuildFailureKind, ClusterMembership, ServerMessage};
-use gradient_wire::types::{CachedPath, GradientCapabilities, Job};
+use gradient_wire::types::{BuildSpec, CachedPath, GradientCapabilities, Job};
 use ractor::ActorRef;
 use sea_orm::DbErr;
 use tokio::sync::{mpsc, watch};
@@ -25,7 +25,9 @@ use tokio::task::JoinSet;
 use tracing::{Instrument as _, debug_span, info, warn};
 
 use super::SessionHandles;
-use super::build_job_inputs::{BuildJobToFill, encoded_size, fill_build_jobs_from_closures};
+use super::build_job_inputs::{
+    BuildJobToFill, encoded_size, fill_build_jobs_from_closures, mappers_by_project,
+};
 use super::cache::{
     SharedBuildRequest, query_committed_input_cache_paths_for_builds,
     query_local_cache_entries_for_builds,
@@ -37,6 +39,9 @@ use super::refusal::refuse_waiting_requests;
 use super::session_actor::SessionMsg;
 use super::socket::{ProtoWriter, SendJobError, send_job_with_credentials, send_server_msg};
 use super::store_paths::{outbound_message, project_mapper};
+
+const RESTARTED_SCHEDULER_LOST_DOWNLOAD: &str =
+    "the scheduler restarted and lost track of this download";
 
 #[derive(Clone)]
 pub(super) struct DispatchSession {
@@ -53,6 +58,7 @@ pub(super) async fn claim_and_assign_jobs(
     session: DispatchSession,
 ) {
     let mut committed_cache_retry_tasks = JoinSet::new();
+    let mut early_download_preparations = JoinSet::new();
     loop {
         let first = tokio::select! {
             Some(retried) = committed_cache_retry_tasks.join_next() => {
@@ -61,6 +67,13 @@ pub(super) async fn claim_and_assign_jobs(
                     Err(_) => false,
                 };
                 if !sent {
+                    session.session_actor.stop(Some("write failed".into()));
+                    return;
+                }
+                continue;
+            }
+            Some(prepared) = early_download_preparations.join_next() => {
+                if !send_early_download_requests(&session, prepared.unwrap_or_default()).await {
                     session.session_actor.stop(Some("write failed".into()));
                     return;
                 }
@@ -75,10 +88,11 @@ pub(super) async fn claim_and_assign_jobs(
             .chain(std::iter::from_fn(|| messages.try_recv().ok()))
             .collect();
         let mut picked = Vec::new();
+        let mut early_downloads = Vec::new();
         for message in batch {
             match message {
                 AssignmentMessage::JobAssignment(assignment) => picked.push(assignment),
-                AssignmentMessage::CancelAssignmentAwaitingUpload { job_id, reason } => {
+                AssignmentMessage::CancelUnstartedJob { job_id, reason } => {
                     if !claim_and_send_assignments(
                         &session,
                         &mut committed_cache_retry_tasks,
@@ -113,7 +127,11 @@ pub(super) async fn claim_and_assign_jobs(
                     }
                 }
                 AssignmentMessage::RequestEarlyInputDownload(download) => {
-                    if !send_download_pending_inputs(&session, *download).await {
+                    insert_early_download(&session.active, &download);
+                    early_downloads.push(*download);
+                }
+                AssignmentMessage::CancelEarlyInputDownloads => {
+                    if !abort_and_remove_early_input_downloads(&session).await {
                         session.session_actor.stop(Some("write failed".into()));
                         return;
                     }
@@ -122,6 +140,11 @@ pub(super) async fn claim_and_assign_jobs(
         }
         if !claim_and_send_assignments(&session, &mut committed_cache_retry_tasks, picked).await {
             return;
+        }
+        if !early_downloads.is_empty() {
+            let handles = session.handles.clone();
+            early_download_preparations
+                .spawn(prepare_early_download_requests(handles, early_downloads));
         }
     }
 }
@@ -538,57 +561,94 @@ async fn requeue_build_without_attempt(
     sent
 }
 
-async fn send_download_pending_inputs(
-    session: &DispatchSession,
-    download: EarlyBuildInputDownload,
-) -> bool {
-    let EarlyBuildInputDownload {
-        download_id,
-        pending,
-        input_closure_rows,
-        pending_input_paths,
-    } = download;
-    let Some((derivation_build, job)) = pending.derivation_build_job() else {
-        return true;
-    };
-    let project = job.project_id;
-    let mut build = job.job.build.clone();
-    let downloaded_probe_words = input_closure_rows
+fn insert_early_download(active: &ActiveJobs, download: &EarlyBuildInputDownload) {
+    let downloaded_probe_words = download
+        .input_closure_rows
         .iter()
         .filter(|row| row.derivation.is_none())
         .filter_map(|row| row.bloom_probe_words)
         .collect();
-    let job_bytes = encoded_size(&build);
-    let to_fill = BuildJobToFill {
-        project,
-        derivation_build,
-        spec: &mut build,
-        job_bytes,
-        rows: input_closure_rows,
-    };
-    if let Err(error) = fill_build_jobs_from_closures(&session.handles, vec![to_fill]).await {
-        warn!(peer_id = %session.peer_id, %derivation_build, error = format!("{error:#}"), "The server couldn't prepare an early input download for the pending build. The build downloads those inputs at start.");
-        return true;
-    }
-    let Some(mapper) = project_mapper(&session.handles.db, project).await else {
-        return true;
-    };
-    let request = ServerMessage::DownloadPendingInputs {
-        download_id: download_id.clone(),
-        build,
-        pending_input_paths,
-    };
-    let request = outbound_message(request, &mapper);
-    session.active.insert_early_download(
-        download_id,
+    active.insert_early_download(
+        download.download_id.clone(),
         EarlyInputDownload {
-            pending,
+            pending: download.pending.clone(),
             input_closure_set: Default::default(),
             downloaded_probe_words,
-            paused: watch::Sender::new(false),
+            transfer_stoppers: HashMap::new(),
         },
     );
-    send_server_msg(&session.writer, &request).await.is_ok()
+}
+
+async fn prepare_early_download_requests(
+    handles: SessionHandles,
+    mut downloads: Vec<EarlyBuildInputDownload>,
+) -> Vec<(String, Option<ServerMessage>)> {
+    let mut builds: Vec<Option<BuildSpec>> = downloads
+        .iter()
+        .map(|download| Some(download.pending.derivation_build_job()?.1.job.build.clone()))
+        .collect();
+    let to_fill: Vec<BuildJobToFill> = downloads
+        .iter_mut()
+        .zip(&mut builds)
+        .filter_map(|(download, build)| {
+            let spec = build.as_mut()?;
+            Some(BuildJobToFill {
+                project: download.pending.project_id(),
+                derivation_build: download.pending.derivation_build()?,
+                job_bytes: encoded_size(spec),
+                spec,
+                rows: std::mem::take(&mut download.input_closure_rows),
+            })
+        })
+        .collect();
+    let mappers = mappers_by_project(&handles, &to_fill).await;
+    let filled = fill_build_jobs_from_closures(&handles, to_fill).await;
+    if let Err(error) = &filled {
+        warn!(
+            error = format!("{error:#}"),
+            "The server failed to prepare an early input download for the pending build. The build downloads those inputs at start."
+        );
+    }
+    downloads
+        .into_iter()
+        .zip(builds)
+        .map(|(download, build)| {
+            let request = build
+                .filter(|_| filled.is_ok())
+                .zip(mappers.get(&download.pending.project_id()))
+                .map(|(build, mapper)| {
+                    let request = ServerMessage::DownloadPendingInputs {
+                        download_id: download.download_id.clone(),
+                        build,
+                        pending_input_paths: download.pending_input_paths,
+                    };
+                    outbound_message(request, mapper)
+                });
+            (download.download_id, request)
+        })
+        .collect()
+}
+
+async fn send_early_download_requests(
+    session: &DispatchSession,
+    prepared: Vec<(String, Option<ServerMessage>)>,
+) -> bool {
+    for (download_id, request) in prepared {
+        let Some(request) = request else {
+            session.active.remove_early_download(&download_id);
+            session
+                .scheduler
+                .drop_early_download(&session.peer_id, download_id)
+                .await;
+            continue;
+        };
+        if session.active.read_access_project(&download_id).is_some()
+            && send_server_msg(&session.writer, &request).await.is_err()
+        {
+            return false;
+        }
+    }
+    true
 }
 
 async fn abort_and_remove_job(session: &DispatchSession, job_id: String, reason: String) -> bool {
@@ -601,6 +661,19 @@ async fn abort_and_remove_job(session: &DispatchSession, job_id: String, reason:
     send_server_msg(&session.writer, &ServerMessage::AbortJob { job_id, reason })
         .await
         .is_ok()
+}
+
+async fn abort_and_remove_early_input_downloads(session: &DispatchSession) -> bool {
+    for job_id in session.active.remove_early_downloads() {
+        let abort = ServerMessage::AbortJob {
+            job_id,
+            reason: RESTARTED_SCHEDULER_LOST_DOWNLOAD.to_owned(),
+        };
+        if send_server_msg(&session.writer, &abort).await.is_err() {
+            return false;
+        }
+    }
+    true
 }
 
 fn forget_uploads(session: &DispatchSession, job_id: &str, assignment_id: DispatchedJobId) {
@@ -704,7 +777,7 @@ mod tests {
         CacheId, DerivationBuildId, DerivationId, DispatchedJobId, EvaluationId, ProjectId,
     };
     use gradient_wire::PROTO_VERSIONS;
-    use gradient_wire::types::{BuildJob, BuildSpec, CompileCache};
+    use gradient_wire::types::{BuildJob, CompileCache};
 
     use super::super::inbound::fixture::{
         current_assignment, decode, job_assignment, pending_build,
@@ -808,43 +881,141 @@ mod tests {
         ));
     }
 
+    struct EarlyDownloadSession {
+        db: gradient_fixtures::database::TestDatabase,
+        session: DispatchSession,
+        sent: mpsc::Receiver<Bytes>,
+        project: ProjectId,
+    }
+
+    impl EarlyDownloadSession {
+        async fn start() -> Self {
+            let evaluation = EvaluationId::now_v7();
+            let db = shape().evaluation(evaluation).into_database().await;
+            let project = db.project_of(evaluation).await;
+            let state = TestState::new()
+                .worker_db(db.connection())
+                .web_db(db.connection());
+            let (session, sent) = make_dispatch_session(state, ActiveJobs::default()).await;
+            session
+                .scheduler
+                .spawn_core(None)
+                .await
+                .expect("core actor");
+            Self {
+                db,
+                session,
+                sent,
+                project,
+            }
+        }
+
+        async fn prepare(&self, download_ids: &[&str]) -> Vec<(String, Option<ServerMessage>)> {
+            let mut downloads = Vec::new();
+            for download_id in download_ids {
+                let mut pending = pending_build(DerivationBuildId::now_v7());
+                if let PendingJob::Compute(job) = &mut pending {
+                    job.project_id = self.project;
+                }
+                let download = EarlyBuildInputDownload {
+                    download_id: (*download_id).to_owned(),
+                    pending,
+                    input_closure_rows: Vec::new(),
+                    pending_input_paths: vec![format!("/nix/store/{}-a", "a".repeat(32))],
+                };
+                insert_early_download(&self.session.active, &download);
+                downloads.push(download);
+            }
+            prepare_early_download_requests(self.session.handles.clone(), downloads).await
+        }
+
+        fn read_access(&self, download_id: &str) -> Option<ProjectId> {
+            self.session.active.read_access_project(download_id)
+        }
+
+        fn sent_messages(&mut self) -> Vec<ServerMessage> {
+            std::iter::from_fn(|| self.sent.try_recv().ok().map(decode)).collect()
+        }
+    }
+
     #[tokio::test]
     async fn an_early_input_download_is_sent_registered_and_ends_with_an_abort() {
-        let evaluation = EvaluationId::now_v7();
-        let db = shape().evaluation(evaluation).into_database().await;
-        let project = db.project_of(evaluation).await;
-        let state = TestState::new()
-            .worker_db(db.connection())
-            .web_db(db.connection());
-        let (session, mut sent) = make_dispatch_session(state, ActiveJobs::default()).await;
-        let mut pending = pending_build(DerivationBuildId::now_v7());
-        if let PendingJob::Compute(job) = &mut pending {
-            job.project_id = project;
-        }
-        let download = EarlyBuildInputDownload {
-            download_id: "early-inputs-1".into(),
-            pending,
-            input_closure_rows: Vec::new(),
-            pending_input_paths: vec![format!("/nix/store/{}-a", "a".repeat(32))],
-        };
+        let mut early = EarlyDownloadSession::start().await;
+        let prepared = early.prepare(&["early-inputs-1"]).await;
+        assert_eq!(early.read_access("early-inputs-1"), Some(early.project));
 
-        assert!(send_download_pending_inputs(&session, download).await);
+        assert!(send_early_download_requests(&early.session, prepared).await);
 
-        let frame = sent.recv().await.expect("the request is written");
         assert!(matches!(
-            decode(frame),
-            ServerMessage::DownloadPendingInputs { download_id, pending_input_paths, .. }
+            early.sent_messages().as_slice(),
+            [ServerMessage::DownloadPendingInputs { download_id, pending_input_paths, .. }]
                 if download_id == "early-inputs-1" && pending_input_paths.len() == 1
         ));
-        let access = || session.active.read_access_project("early-inputs-1");
-        assert_eq!(access(), Some(project));
 
-        assert!(abort_and_remove_job(&session, "early-inputs-1".into(), "stop".into()).await);
+        assert!(abort_and_remove_job(&early.session, "early-inputs-1".into(), "stop".into()).await);
 
-        assert_eq!(access(), None);
-        let frame = sent.recv().await.expect("the abort is written");
-        assert!(matches!(decode(frame), ServerMessage::AbortJob { .. }));
-        db.finish().await;
+        assert_eq!(early.read_access("early-inputs-1"), None);
+        assert!(matches!(
+            early.sent_messages().as_slice(),
+            [ServerMessage::AbortJob { .. }]
+        ));
+        early.db.finish().await;
+    }
+
+    #[tokio::test]
+    async fn a_download_canceled_before_its_request_is_ready_is_never_sent() {
+        let mut early = EarlyDownloadSession::start().await;
+        let prepared = early.prepare(&["early-inputs-1", "early-inputs-2"]).await;
+
+        assert!(abort_and_remove_job(&early.session, "early-inputs-1".into(), "stop".into()).await);
+        assert!(send_early_download_requests(&early.session, prepared).await);
+
+        assert!(matches!(
+            early.sent_messages().as_slice(),
+            [
+                ServerMessage::AbortJob { job_id, .. },
+                ServerMessage::DownloadPendingInputs { download_id, .. },
+            ] if job_id == "early-inputs-1" && download_id == "early-inputs-2"
+        ));
+        early.db.finish().await;
+    }
+
+    #[tokio::test]
+    async fn a_download_that_cannot_be_prepared_loses_its_read_access() {
+        let mut early = EarlyDownloadSession::start().await;
+        let mut prepared = early.prepare(&["early-inputs-1", "early-inputs-2"]).await;
+        prepared[0].1 = None;
+
+        assert!(send_early_download_requests(&early.session, prepared).await);
+
+        assert_eq!(early.read_access("early-inputs-1"), None);
+        assert_eq!(early.read_access("early-inputs-2"), Some(early.project));
+        assert_eq!(early.sent_messages().len(), 1);
+        early.db.finish().await;
+    }
+
+    #[tokio::test]
+    async fn a_restarted_scheduler_aborts_every_early_download_of_the_session() {
+        let mut early = EarlyDownloadSession::start().await;
+        let ids = ["early-inputs-1", "early-inputs-2"];
+        let prepared = early.prepare(&ids).await;
+
+        assert!(abort_and_remove_early_input_downloads(&early.session).await);
+
+        let mut aborted: Vec<String> = early
+            .sent_messages()
+            .into_iter()
+            .map(|message| match message {
+                ServerMessage::AbortJob { job_id, .. } => job_id,
+                other => panic!("unexpected {}", other.variant_name()),
+            })
+            .collect();
+        aborted.sort();
+        assert_eq!(aborted, ids);
+        assert!(ids.iter().all(|id| early.read_access(id).is_none()));
+        assert!(send_early_download_requests(&early.session, prepared).await);
+        assert!(early.sent_messages().is_empty());
+        early.db.finish().await;
     }
 
     #[tokio::test]

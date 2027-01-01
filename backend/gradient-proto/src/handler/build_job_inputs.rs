@@ -74,7 +74,7 @@ pub(super) async fn fill_build_jobs_from_closures(
     Ok(build_probe_words)
 }
 
-async fn mappers_by_project(
+pub(super) async fn mappers_by_project(
     handles: &SessionHandles,
     jobs: &[BuildJobToFill<'_>],
 ) -> HashMap<ProjectId, StorePathMapper> {

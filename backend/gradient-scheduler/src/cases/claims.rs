@@ -3180,7 +3180,7 @@ async fn c50_the_abort_of_a_still_queued_waiting_assignment_follows_it() {
             queued.as_slice(),
             [
                 AssignmentMessage::JobAssignment(assignment),
-                AssignmentMessage::CancelAssignmentAwaitingUpload { job_id, .. },
+                AssignmentMessage::CancelUnstartedJob { job_id, .. },
             ] if assignment.job_id() == chain.a && *job_id == chain.a
         ),
         "the cancel of A follows its assignment on the same channel"

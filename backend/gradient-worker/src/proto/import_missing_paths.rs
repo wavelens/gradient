@@ -195,7 +195,7 @@ impl<'a> PrefetchRun<'a> {
         build_id: &'a str,
         drv_path: &'a str,
     ) -> Self {
-        let max_websocket_downloads = match updater.download_timing {
+        let max_websocket_downloads = match updater.download_timing() {
             DownloadTiming::ForRunningJob => MAX_OPEN_REQUESTS,
             DownloadTiming::AdvanceLowPriority => 1,
         };
@@ -531,7 +531,14 @@ impl<'a> PrefetchRun<'a> {
         self.running_downloads.begin_step();
         let (updater, tally) = (self.updater, self.tally.clone());
         self.running.push(Box::pin(async move {
-            let transfer = (updater.download_timing == DownloadTiming::ForRunningJob)
+            if let Some(early_download) = &updater.early_input_download {
+                for download in &downloads {
+                    early_download
+                        .reserve_download_space(&download.entry)
+                        .await?;
+                }
+            }
+            let transfer = (updater.download_timing() == DownloadTiming::ForRunningJob)
                 .then(|| DOWNLOAD.start_transfer());
             let (archives, no_archive_cache_entries) = match transport {
                 DownloadTransport::MultiArchiveWebSocket => {
@@ -863,6 +870,11 @@ async fn import_content(
                     .then_some(archive.entry);
             }
             drop(archive.disk_space_permits);
+            if imported.is_ok()
+                && let Some(early_download) = &updater.early_input_download
+            {
+                early_download.keep_store_path_as_gc_root(&path).await;
+            }
             imported
         }
     }

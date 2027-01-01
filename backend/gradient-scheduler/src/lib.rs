@@ -554,6 +554,16 @@ impl Scheduler {
             .unwrap_or_default()
     }
 
+    pub async fn drop_early_download(&self, worker_id: &str, download_id: String) {
+        let worker = worker_id.to_owned();
+        let _ = self
+            .cast(SchedulerMsg::DropEarlyDownload {
+                worker,
+                download_id,
+            })
+            .await;
+    }
+
     pub async fn add_present_paths(&self, worker_id: &str, probe_words: Vec<[u64; 2]>) {
         let worker = worker_id.to_owned();
         let _ = self

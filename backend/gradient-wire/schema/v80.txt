@@ -46,7 +46,8 @@ client
 44:SupportedVmKinds{kinds:seq<{architectures:seq<str>,system_features:seq<str>,capabilities:{core:bool,federate:bool,eval:bool,build:bool,cache:bool,network:bool,secrets:bool,exec:bool},cores:u32,ram_mb:u64,slots:u32,exec:opt<{labels:seq<str>,devices:seq<{name:str,total:u32,free:u32}>,mounts:seq<str>,secrets:seq<str>,allow:{network:bool,ssh:bool,ports:seq<{first:u16,last:u16}>,nodes:u32,devices:seq<str>,mounts:seq<str>,custom_images:bool,timeout_secs:opt<u64>,max_silent_secs:opt<u64>,retries:u32},defaults:{network:bool,ssh:bool,mounts:seq<str>,max_silent_secs:opt<u64>},warm_guests:u32,guest_capacity:{cpus:{total:u64,free:u64},memory_mb:{total:u64,free:u64},disk_mb:{total:u64,free:u64}},warm_guest_size:{cpus:u32,memory_mb:u64,disk_mb:u64},warm_guest_sizes:seq<{size:{cpus:u32,memory_mb:u64,disk_mb:u64},count:u32}>,max_server_requested_warm_guests:opt<u32>,project_release_by_resource_name:{released_projects_by_worker_sops_secret_name:seq<(str,opt<seq<(u64,u64)>>)>,project_access_by_worker_mount:seq<(str,opt<seq<(u64,u64)>>)>,released_projects_by_device_class:seq<(str,opt<seq<(u64,u64)>>)>},pinned_exec_id:opt<uuid>}>}>}
 45:AddedWorkers{workers:seq<{worker_id:str,display_name:str,wants_signin:bool}>}
 46:EarlyInputsDownloaded{download_id:str}
-47:SetDownloadPaused{download_id:str,paused:bool}
+47:CancelNarTransfer{job_id:str,store_path:str}
+48:EarlyInputsDropped{download_id:str}
 server
 0:AuthChallenge{peers:seq<str>}
 1:InitAck{capabilities:{core:bool,federate:bool,eval:bool,build:bool,cache:bool,network:bool,secrets:bool,exec:bool},authorized_peers:seq<str>,failed_peers:seq<{peer_id:str,reason:str}>,user_url_destination_allowlist:seq<str>}

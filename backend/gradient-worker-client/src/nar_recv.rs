@@ -815,12 +815,13 @@ impl NarReceiver {
         let transfer = self.inner.lock().sending_transfers.remove(&key);
         match transfer.and_then(|transfer| transfer.waiter) {
             Some(waiter) => {
+                warn!(%job_id, %store_path, %reason, "the server cannot send this NAR");
                 if waiter.send(Err(failure)).is_err() {
                     debug!(%job_id, %store_path, "NAR failure waiter went away before delivery");
                 }
             }
             None => {
-                warn!(%job_id, %store_path, %reason, "NarUnavailable/NarAbort with no waiter - discarding");
+                debug!(%job_id, %store_path, %reason, "NarUnavailable/NarAbort with no waiter - discarding");
             }
         }
     }
@@ -883,7 +884,6 @@ impl NarReceiver {
                 store_path,
                 reason,
             } => {
-                warn!(%job_id, %store_path, %reason, "the cache cannot serve this NAR");
                 self.fail(&job_id, &store_path, TransferFailure::Unavailable(reason));
                 None
             }
@@ -892,7 +892,6 @@ impl NarReceiver {
                 store_path,
                 reason,
             } => {
-                warn!(%job_id, %store_path, %reason, "server aborted a NAR transfer");
                 self.fail(&job_id, &store_path, TransferFailure::Transient(reason));
                 None
             }

@@ -83,7 +83,8 @@ The message definitions live in `backend/gradient-wire/src/messages` and cover e
 | `NarRequestResume` | Resumes a pull from a byte offset | `job_id`, `store_path`, `received_bytes`, `stream_token` |
 | `NarBatchRequest` | Fetch the NAR for the given paths in a single reply (each at most 1 MiB, version 75 and later) | `job_id`, `paths` |
 | `EarlyInputsDownloaded` | Notice that an early input download finished. The server can count these inputs as present on the worker (since 80). | `download_id` |
-| `SetDownloadPaused` | Pause or resume the transfer of an early input download while a job downloads its own inputs (since 80) | `download_id`, `paused` |
+| `CancelNarTransfer` | End the transfer of one store path for an early input download while a job downloads its own inputs. The worker can continue later with `NarRequestResume` (since 80) | `job_id`, `store_path` |
+| `EarlyInputsDropped` | Notice that the worker dropped an early input download because of a nearly full disk or its own shutdown. The server can request the download again later (since 80) | `download_id` |
 | `EvalCachePull` | Requests the evaluation cache segments not applied yet | `job_id`, `fingerprint`, `applied` (since 38) |
 | `CacheQuery` | Performs a bulk cache lookup | `job_id`, `query_id`, `paths`, `mode`, `nar_sizes`, `external` |
 | `QueryKnownDerivations` | Queries the `.drv` files the server knows to shorten the search. A query with `entry_point_attributes` (version 80 and later) queries the entry points of the evaluation the server saved | `job_id`, `query_id`, `drv_paths`, `entry_point_attributes` (since 80) |

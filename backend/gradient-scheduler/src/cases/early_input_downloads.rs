@@ -75,7 +75,7 @@ async fn run_pass_for_builds_older_than(
             AssignmentMessage::RequestEarlyInputDownload(download) => {
                 sent.requested.push(*download);
             }
-            AssignmentMessage::CancelAssignmentAwaitingUpload { job_id, .. } => {
+            AssignmentMessage::CancelUnstartedJob { job_id, .. } => {
                 sent.stopped.push(job_id);
             }
             _ => {}
@@ -88,7 +88,7 @@ fn stopped_without_a_pass(case: &SchedulerCase, worker: &str) -> HashSet<String>
     case.take_queued_scheduler_messages(worker)
         .into_iter()
         .filter_map(|message| match message {
-            AssignmentMessage::CancelAssignmentAwaitingUpload { job_id, .. } => Some(job_id),
+            AssignmentMessage::CancelUnstartedJob { job_id, .. } => Some(job_id),
             _ => None,
         })
         .collect()
@@ -455,6 +455,128 @@ async fn a_step_the_first_worker_cannot_build_is_requested_from_the_second() {
 }
 
 #[tokio::test]
+async fn a_restarted_scheduler_core_cancels_the_early_downloads_of_open_sessions() {
+    let (case, _) = chain_with_running_first_build().await;
+    let sent = run_stop_and_request_pass(&case, W1).await;
+    assert_eq!(sent.download_ids().len(), 4);
+
+    case.respawn_core().await;
+    case.reattach(W1, &[]).await;
+    case.authorize(W1, &[ProjectId::now_v7()]).await;
+
+    let canceled = case
+        .take_queued_scheduler_messages(W1)
+        .into_iter()
+        .filter(|message| matches!(message, AssignmentMessage::CancelEarlyInputDownloads))
+        .count();
+    assert_eq!(canceled, 1);
+    case.stop_actors_and_delete_test_database_without_final_checks()
+        .await;
+}
+
+#[tokio::test]
+async fn a_new_connection_has_no_early_downloads_to_cancel() {
+    let (case, _) = chain_with_running_first_build().await;
+
+    let canceled = case
+        .take_queued_scheduler_messages(W1)
+        .into_iter()
+        .any(|message| matches!(message, AssignmentMessage::CancelEarlyInputDownloads));
+
+    assert!(!canceled);
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn unsuitable_builds_do_not_hide_a_suitable_one() {
+    for (unsuitable, expected) in [(0, 4), (3, 2), (4, 1)] {
+        let case = SchedulerCase::start(builds(
+            EvaluationId::now_v7(),
+            &[
+                (A, A_OUT, &[]),
+                (B, B_OUT, &[A]),
+                (C, C_OUT, &[A]),
+                (D, D_OUT, &[A]),
+                (N, N_OUT, &[A]),
+                (P, P_OUT, &[A]),
+                (S, S_OUT, &[B, C, D, N, P]),
+            ],
+        ))
+        .await;
+        let a = case.sb(A).await.derivation;
+        case.db
+            .execute(&format!(
+                "UPDATE derivation SET architecture = '{ARM}' WHERE id IN (SELECT derivation \
+                 FROM derivation_dependency WHERE dependency = '{a}' \
+                 ORDER BY derivation LIMIT {unsuitable})"
+            ))
+            .await;
+        case.connect(W1, w_all().arch(&[X86]).slots(1)).await;
+        assert_eq!(start_builds(&case, W1, 1).await.len(), 1);
+
+        let requested = run_stop_and_request_pass(&case, W1).await.requested.len();
+
+        assert_eq!(requested, expected, "{unsuitable} unsuitable builds");
+        case.stop_actors_and_delete_test_database_without_final_checks()
+            .await;
+    }
+}
+
+#[tokio::test]
+async fn a_dropped_early_download_is_requested_again() {
+    let (case, _) = chain_with_running_first_build().await;
+    let sent = run_stop_and_request_pass(&case, W1).await;
+    let dropped = sent.requested[0].pending.derivation_build();
+
+    let download_id = sent.requested[0].download_id.clone();
+    case.scheduler.drop_early_download(W1, download_id).await;
+    case.wait_for_scheduler().await;
+    expire_searches(&case).await;
+    let again = run_stop_and_request_pass(&case, W1).await;
+
+    assert!(again.stopped.is_empty());
+    assert_eq!(again.requested.len(), 1);
+    assert_eq!(again.requested[0].pending.derivation_build(), dropped);
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn a_failed_search_ends_soon_and_repeats_after_the_recheck_interval() {
+    let (case, _) = chain_with_running_first_build().await;
+    let lock = sea_orm::TransactionTrait::begin(&case.db.connection())
+        .await
+        .unwrap();
+    let statement = "LOCK TABLE derivation_dependency IN ACCESS EXCLUSIVE MODE";
+    sea_orm::ConnectionTrait::execute_unprepared(&lock, statement)
+        .await
+        .unwrap();
+
+    let mut searched = case.scheduler.searched_running_builds.lock().await;
+    let search = stop_and_request_downloads(&case.scheduler, &mut searched, Duration::ZERO);
+    let result = tokio::time::timeout(Duration::from_secs(60), search)
+        .await
+        .expect("a blocked search has a time limit");
+    assert!(result.is_err());
+    assert_eq!(searched.0.len(), 1, "the failed build counts as searched");
+    drop(searched);
+    lock.rollback().await.unwrap();
+
+    let sent = run_stop_and_request_pass(&case, W1).await;
+    assert!(sent.requested.is_empty());
+    expire_searches(&case).await;
+    let sent = run_stop_and_request_pass(&case, W1).await;
+    assert_eq!(sent.requested.len(), 4);
+    case.finish().await;
+}
+
+async fn expire_searches(case: &SchedulerCase) {
+    let mut searched = case.scheduler.searched_running_builds.lock().await;
+    for (_, searched_at) in searched.0.values_mut() {
+        *searched_at -= DEPENDENT_BUILDS_RECHECK_INTERVAL;
+    }
+}
+
+#[tokio::test]
 async fn a_running_build_is_searched_again_after_the_recheck_interval() {
     let (case, _) = chain_with_running_first_build().await;
     let b = case.sb(B).await.id;
@@ -476,16 +598,7 @@ async fn a_running_build_is_searched_again_after_the_recheck_interval() {
             .is_empty()
     );
 
-    for (_, searched_at) in case
-        .scheduler
-        .searched_running_builds
-        .lock()
-        .await
-        .0
-        .values_mut()
-    {
-        *searched_at -= DEPENDENT_BUILDS_RECHECK_INTERVAL;
-    }
+    expire_searches(&case).await;
     assert_eq!(
         run_stop_and_request_pass(&case, W1).await.requested.len(),
         4
