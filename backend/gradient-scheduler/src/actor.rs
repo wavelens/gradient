@@ -1753,15 +1753,7 @@ impl SchedulerCore {
                 continue;
             }
             let job_id = &builds_by_derivation.get(input)?.job_id;
-            let waiting = self
-                .uncommitted_assignments
-                .early_assignment_for_job(job_id);
             paths.extend(self.build_for_job(job_id)?.output_paths());
-            paths.extend(
-                waiting
-                    .iter()
-                    .flat_map(|waiting| waiting.uncommitted_input_paths.iter().cloned()),
-            );
         }
         (!paths.contains("")).then(|| paths.into_iter().collect())
     }

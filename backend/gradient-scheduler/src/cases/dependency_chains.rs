@@ -167,6 +167,22 @@ async fn four_builds_are_assigned_in_advance_and_only_the_next_one_uses_the_slot
 }
 
 #[tokio::test]
+async fn step_assigned_only_direct_input_paths() {
+    let (case, _) = chain_with_four_builds_assigned_in_advance(1).await;
+
+    let sent = case.process_queued_dispatch(W1).await;
+
+    assert_eq!(sent.len(), 4);
+    for (step, (out, name)) in
+        sent.iter()
+            .zip([(A_OUT, "a"), (B_OUT, "b"), (C_OUT, "c"), (D_OUT, "d")])
+    {
+        assert_eq!(step.uncommitted_input_paths(), [store_path(out, name)]);
+    }
+    case.finish().await;
+}
+
+#[tokio::test]
 async fn a_build_with_a_higher_score_takes_the_slot_of_the_next_step() {
     let evaluation = EvaluationId::now_v7();
     let shape = chain_shape(evaluation).one(EvaluationId::now_v7(), S, S_OUT);
@@ -587,7 +603,7 @@ async fn a_build_starts_after_both_of_its_uncommitted_inputs() {
     paths.sort_unstable();
     assert_eq!(
         paths,
-        [(A_OUT, "a"), (B_OUT, "b"), (C_OUT, "c")].map(|(out, name)| store_path(out, name))
+        [(B_OUT, "b"), (C_OUT, "c")].map(|(out, name)| store_path(out, name))
     );
     assert_eq!(waits(&case, W1, B).await, Some(false));
     assert_eq!(waits(&case, W1, C).await, Some(false));
