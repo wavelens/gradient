@@ -593,6 +593,7 @@ pub struct Assignment {
 )]
 pub enum AssignmentMessage {
     JobAssignment(Assignment),
+    AssignmentsSaved(Vec<Assignment>),
     CancelUnstartedJob {
         job_id: String,
         reason: String,

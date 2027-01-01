@@ -118,6 +118,7 @@ struct Session {
     work_totals: Vec<ProxyWorkTotals>,
     withdrawn_waiting_job_reasons: Vec<(String, String)>,
     received_inputs_committed_messages: Vec<InputsCommitted>,
+    saved_early_builds: Vec<String>,
     should_drop_inputs_committed: bool,
 }
 

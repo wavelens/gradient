@@ -1216,7 +1216,7 @@ async fn load_input_source_hashes(
     .await
 }
 
-async fn compute_closure_sizes(
+pub(crate) async fn compute_closure_sizes(
     db: &WorkerDb,
     graph: &DependencyGraph,
     derivations: &[DerivationId],
@@ -1506,9 +1506,9 @@ async fn start_loaded_waiting_builds(
         .map(|build| crate::jobs::build_job_key(*build))
         .filter(|job_id| matches!(membership.route(job_id), Route::Single))
         .collect();
-    let started = scheduler.start_loaded_waiting_jobs(single_jobs).await;
+    let (started, saving) = scheduler.start_loaded_waiting_jobs(single_jobs).await;
     if started.is_empty() {
-        return HashSet::new();
+        return saving.into_iter().collect();
     }
     let sizes_to_store: Vec<DerivationId> = started
         .iter()
@@ -1530,7 +1530,7 @@ async fn start_loaded_waiting_builds(
     scheduler
         .graph
         .queue_ready_stamp(started.clone(), closure_sizes);
-    started.into_iter().collect()
+    started.into_iter().chain(saving).collect()
 }
 
 async fn enqueue_build_slice(

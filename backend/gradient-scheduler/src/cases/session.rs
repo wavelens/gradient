@@ -352,6 +352,7 @@ impl SchedulerCase {
                 work_totals: Vec::new(),
                 withdrawn_waiting_job_reasons: Vec::new(),
                 received_inputs_committed_messages: Vec::new(),
+                saved_early_builds: Vec::new(),
                 should_drop_inputs_committed: false,
             }
         });
@@ -552,6 +553,9 @@ impl SchedulerCase {
                     );
                     self.apply_assignment_message(worker, cancel);
                 }
+                saved @ AssignmentMessage::AssignmentsSaved(_) => {
+                    self.apply_assignment_message(worker, saved);
+                }
                 AssignmentMessage::CancelJob { .. }
                 | AssignmentMessage::RequestEarlyInputDownload(_)
                 | AssignmentMessage::CancelEarlyInputDownloads => {}
@@ -572,6 +576,14 @@ impl SchedulerCase {
                 self.forget(worker, &job_id);
                 if let Some(session) = lock(&self.sessions).get_mut(worker) {
                     session.withdrawn_waiting_job_reasons.push((job_id, reason));
+                }
+                None
+            }
+            AssignmentMessage::AssignmentsSaved(saved) => {
+                if let Some(session) = lock(&self.sessions).get_mut(worker) {
+                    session
+                        .saved_early_builds
+                        .extend(saved.iter().map(|a| a.job_id().to_owned()));
                 }
                 None
             }

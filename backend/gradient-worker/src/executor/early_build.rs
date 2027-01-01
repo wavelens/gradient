@@ -15,6 +15,7 @@ use gradient_util::store_path::nix_store_path;
 use gradient_wire::messages::{
     BuildSpec, BuildSpecKind, BuildStage, CachedPath, JobPhase, QueryMode,
 };
+use gradient_wire::types::WorkerBuildInput;
 use tokio::sync::{oneshot, watch};
 use tracing::{debug, warn};
 
@@ -34,6 +35,11 @@ const MAX_REMEMBERED_OUTPUT_PATHS: usize = 1024;
 pub(crate) struct EarlyBuildInputs {
     pub(crate) uncommitted_input_paths: Vec<String>,
     pub(crate) committed: oneshot::Receiver<Vec<CachedPath>>,
+}
+
+struct CheckedEarlyBuildInputs {
+    used: Vec<WorkerBuildInput>,
+    committed: oneshot::Receiver<Vec<CachedPath>>,
 }
 
 #[derive(Clone, Default)]
@@ -146,18 +152,21 @@ impl JobExecutor {
                     }
                 }
                 if committed_inputs.is_none()
-                    && self
+                    && let Ok(used) = self
                         .check_and_record_uncommitted_inputs(uncommitted, &reserved.claim)
                         .await
-                        .is_ok()
                 {
+                    let checked_inputs = CheckedEarlyBuildInputs {
+                        used,
+                        committed: early_inputs.committed,
+                    };
                     let built = self
                         .build_and_wait_for_inputs_committed(
                             build,
                             updater,
                             abort,
                             reserved.claim,
-                            early_inputs,
+                            checked_inputs,
                             output_upload,
                         )
                         .await?;
@@ -263,19 +272,23 @@ impl JobExecutor {
         &self,
         store_paths: &[String],
         claim: &EarlyBuildOutputClaim,
-    ) -> Result<()> {
-        let nar_hashes = try_join_all(store_paths.iter().map(async |path| {
+    ) -> Result<Vec<WorkerBuildInput>> {
+        let used = try_join_all(store_paths.iter().map(async |path| {
             let nar_hash = self.store.nar_hash(path).await?;
-            anyhow::Ok((nix_store_path(path), normalize_nar_hash(&nar_hash)))
+            anyhow::Ok(WorkerBuildInput {
+                store_path: path.clone(),
+                nar_hash: normalize_nar_hash(&nar_hash),
+            })
         }));
-        let (valid, nar_hashes) = tokio::try_join!(
-            self.store.query_valid_early_build_inputs(store_paths),
-            nar_hashes,
-        )?;
+        let (valid, used) =
+            tokio::try_join!(self.store.query_valid_early_build_inputs(store_paths), used)?;
         ensure!(valid.len() == store_paths.len());
-        claim
-            .save_input_nar_hashes(nar_hashes.into_iter().collect())
-            .await
+        let nar_hashes = used
+            .iter()
+            .map(|input| (nix_store_path(&input.store_path), input.nar_hash.clone()))
+            .collect();
+        claim.save_input_nar_hashes(nar_hashes).await?;
+        Ok(used)
     }
 
     async fn build_and_wait_for_inputs_committed(
@@ -284,13 +297,15 @@ impl JobExecutor {
         updater: &JobUpdater,
         abort: &mut AbortSignal,
         claim: EarlyBuildOutputClaim,
-        early_inputs: EarlyBuildInputs,
+        checked_inputs: CheckedEarlyBuildInputs,
         output_upload: &mut OutputUploadState,
     ) -> Result<Option<LocalBuildResult>> {
-        let EarlyBuildInputs {
-            uncommitted_input_paths,
+        let CheckedEarlyBuildInputs {
+            used,
             mut committed,
-        } = early_inputs;
+        } = checked_inputs;
+        let uncommitted_input_paths: Vec<String> =
+            used.iter().map(|input| input.store_path.clone()).collect();
         let mut build_updater = updater.concurrent();
         let mut build_abort = abort.clone();
         let result = {
@@ -315,7 +330,13 @@ impl JobExecutor {
                             self.worker_built_outputs.record(built.output_paths());
                             self.locally_built_unuploaded_derivations
                                 .record_built_derivation(&build.drv_path, Some(built.metrics.clone()));
-                            updater.report_end_of_early_build().await?;
+                            updater
+                                .report_early_build_output(
+                                    built.outputs.clone(),
+                                    built.metrics.clone(),
+                                    used.clone(),
+                                )
+                                .await?;
                             output_upload.start_upload(
                                 Arc::clone(&self.store),
                                 &build.build_id,
@@ -352,6 +373,10 @@ impl JobExecutor {
         used_inputs: &[String],
         committed: &[CachedPath],
     ) -> Result<(), ReturnJobError> {
+        self.store
+            .untrusted_outputs
+            .wait_for_unused_early_build_store_paths(used_inputs)
+            .await?;
         for path in used_inputs {
             let committed_hash = committed
                 .iter()
@@ -455,6 +480,21 @@ pub(crate) mod tests {
             nar_hash: make_nar_with_cache_metadata(path, SMALL).0.nar_hash,
             ..CachedPath::default()
         }
+    }
+
+    fn assert_early_output_report(updates: &[JobUpdateKind]) {
+        let used = WorkerBuildInput {
+            store_path: B_OUT.to_owned(),
+            nar_hash: normalize_nar_hash(&committed_path_and_hash(B_OUT).nar_hash.unwrap()),
+        };
+        assert!(
+            matches!(
+                updates,
+                [JobUpdateKind::EarlyBuildOutput { outputs, metrics: Some(_), inputs }]
+                    if outputs[0].store_path == target_output() && *inputs == [used]
+            ),
+            "{updates:?}"
+        );
     }
 
     fn phases(updater: &JobUpdater) -> Vec<(JobPhase, Option<u32>)> {
@@ -673,10 +713,7 @@ pub(crate) mod tests {
                     tokio::time::sleep(Duration::from_millis(50)).await;
                 } => {}
             }
-            assert_eq!(
-                test.updates_of_target(1).await,
-                vec![JobUpdateKind::Stage(BuildStage::Upload)]
-            );
+            assert_early_output_report(&test.updates_of_target(1).await);
             assert_eq!(
                 test.fixture.server.sent_message_variant_names().len(),
                 sent_before.len() + 1
@@ -692,7 +729,7 @@ pub(crate) mod tests {
             matches!(
                 updates.as_slice(),
                 [
-                    JobUpdateKind::Stage(BuildStage::Upload),
+                    JobUpdateKind::EarlyBuildOutput { .. },
                     JobUpdateKind::Building { .. },
                     JobUpdateKind::BuildOutput { outputs, substituted: false, .. },
                 ] if outputs[0].store_path == target_output()
@@ -799,7 +836,7 @@ pub(crate) mod tests {
         let running = RunningUploadJob::start(*PROTO_VERSIONS.end()).await;
         running.wait_for_uploads(1).await;
         tokio::time::sleep(Duration::from_millis(500)).await;
-        assert_eq!(running.updates(), ["Stage"]);
+        assert_eq!(running.updates(), ["EarlyBuildOutput"]);
         assert_eq!(running.test.fixture.server.count("BuildProgress"), 0);
 
         let server = Arc::clone(&running.test.fixture.server);
@@ -813,7 +850,7 @@ pub(crate) mod tests {
             matches!(
                 updates.as_slice(),
                 [
-                    JobUpdateKind::Stage(BuildStage::Upload),
+                    JobUpdateKind::EarlyBuildOutput { .. },
                     JobUpdateKind::Building { .. },
                     JobUpdateKind::BuildOutput { .. },
                     JobUpdateKind::Stage(BuildStage::Upload),
@@ -846,10 +883,7 @@ pub(crate) mod tests {
         assert_eq!(server.count("UploadRequest"), 1);
         let updates = server.sent_job_update_kinds().split_off(UPDATES_OF_A_BUILD);
         assert!(
-            matches!(
-                updates.as_slice(),
-                [JobUpdateKind::Stage(BuildStage::Upload)]
-            ),
+            matches!(updates.as_slice(), [JobUpdateKind::EarlyBuildOutput { .. }]),
             "{updates:?}"
         );
     }
@@ -1000,6 +1034,79 @@ pub(crate) mod tests {
             () = test.wait_for_target_in_daemon(true) => {}
         }
         commit(sender);
+    }
+
+    #[tokio::test]
+    async fn committed_input_is_checked_after_the_job_that_built_it_has_its_own_inputs() {
+        let test = EarlyBuildTest::new().await;
+        let outputs = &test.executor.store.untrusted_outputs;
+        let used = [B_OUT.to_owned()];
+        let input_build = outputs.claim(&used).await.unwrap();
+        input_build
+            .save_input_nar_hashes(BTreeMap::new())
+            .await
+            .unwrap();
+        let committed = [make_nar_with_cache_metadata(B_OUT, SMALL).0];
+        let mut check = Box::pin(test.executor.verify_committed_inputs(&used, &committed));
+        assert!(check.as_mut().now_or_never().is_none());
+
+        input_build.commit_inputs();
+
+        check.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn steps_committed_together_end_well_in_any_order_of_their_messages() {
+        let test = EarlyBuildTest::new().await;
+        let target = build_of_target_with_input(B_OUT);
+        let last_output = store_path('8', "last");
+        let last_drv = drv_file("last", &last_output, &[&target.drv_path], &[]);
+        let target_drv = drv_file(
+            "target",
+            &target_output(),
+            &[&target.missing_drv_files[0].path],
+            &[],
+        );
+        let target_entry = committed_path_and_hash(&target_output());
+        test.fixture
+            .set_nar_hash(&target_output(), target_entry.nar_hash.as_deref().unwrap());
+        let reply = BuildReply {
+            output: last_output.clone(),
+            ..BuildReply::default()
+        };
+        test.set_reply(&last_drv.path, reply);
+        let last = BuildSpec {
+            build_id: "build-2".to_owned(),
+            drv_path: last_drv.path,
+            drv_bytes: Some(last_drv.drv_bytes),
+            missing_drv_files: vec![target_drv],
+            outputs: vec![DerivationOutput {
+                name: "out".to_owned(),
+                path: last_output.clone(),
+            }],
+            ..BuildSpec::default()
+        };
+        let (target_inputs, commit_target) = early_inputs(B_OUT);
+        let (last_inputs, commit_last) = early_inputs(&target_output());
+        let (mut target_updater, mut last_updater) = (test.updater(), test.updater());
+        let run_target = test.run(&mut target_updater, target, Some(target_inputs));
+        let mut run_last = Box::pin(test.run(&mut last_updater, last, Some(last_inputs)));
+        let commit_in_reverse_order = async {
+            let built = [last_output];
+            test.executor
+                .worker_built_outputs
+                .wait_for_all(&built)
+                .await;
+            commit_last.send(vec![target_entry]).unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            commit(commit_target);
+        };
+
+        let (target, last, ()) = tokio::join!(run_target, &mut run_last, commit_in_reverse_order);
+
+        target.unwrap();
+        last.unwrap();
+        assert_eq!(test.build_requests(), 2);
     }
 
     #[tokio::test]
@@ -1179,7 +1286,7 @@ pub(crate) mod tests {
         tokio::select! {
             result = &mut run => panic!("the job ended before the commit: {result:?}"),
             updates = test.updates_of_target(1) => {
-                assert_eq!(updates, vec![JobUpdateKind::Stage(BuildStage::Upload)]);
+                assert_early_output_report(&updates);
             }
         }
         sender.send(vec![committed]).unwrap();
@@ -1361,7 +1468,7 @@ pub(crate) mod tests {
         assert!(
             matches!(
                 ReturnJobError::find_error_in_chain(&error),
-                Some(ReturnJobError::InputContentMismatch(_))
+                Some(ReturnJobError::StorePathStillHeld(path)) if path == B_OUT
             ),
             "{error:#}"
         );

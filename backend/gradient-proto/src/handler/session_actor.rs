@@ -1239,7 +1239,7 @@ pub(in crate::handler) mod tests {
                 input_closure_set: Default::default(),
                 drv_probe_words: Vec::new(),
                 cache_full_refusal: false,
-                outputs_reported: None,
+                early_build_result: None,
             },
         )]));
         let (session, _) = Actor::spawn(None, DecliningSession, ())

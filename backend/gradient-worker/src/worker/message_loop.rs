@@ -3278,9 +3278,8 @@ mod tests {
         matches!(
             message,
             ClientMessage::JobUpdate {
-                update: gradient_wire::types::JobUpdateKind::Stage(
-                    gradient_wire::messages::BuildStage::Upload
-                ) | gradient_wire::types::JobUpdateKind::EarlyBuildFailed,
+                update: gradient_wire::types::JobUpdateKind::EarlyBuildOutput { .. }
+                    | gradient_wire::types::JobUpdateKind::EarlyBuildFailed,
                 update_number: 0,
                 ..
             }

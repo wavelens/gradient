@@ -1048,7 +1048,7 @@ fn assign_won_build_inputs(kept: &mut [(usize, Assignment)], rows: Vec<ClosureQu
     }
 }
 
-fn claim_from_assignment(
+pub(crate) fn claim_from_assignment(
     a: &Assignment,
     worker_id: &str,
     connection: WorkerConnectionId,

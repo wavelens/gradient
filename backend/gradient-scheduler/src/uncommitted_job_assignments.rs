@@ -6,11 +6,13 @@
 
 use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
+use std::sync::Arc;
 
 use gradient_db::graph::can_start::ParentWithPendingInputs;
 use gradient_types::ids::{DerivationId, DispatchedJobId};
 
-use crate::jobs::PendingJob;
+use crate::early_build_result::EarlyBuildResult;
+use crate::jobs::{AssignmentRecord, PendingJob};
 
 #[derive(Debug, Clone)]
 pub struct UncommittedJobAssignment {
@@ -21,9 +23,16 @@ pub struct UncommittedJobAssignment {
     pub pending_input_job_ids: Vec<String>,
     pub uncommitted_input_paths: Vec<String>,
     pub job: PendingJob,
+    pub record: Option<AssignmentRecord>,
+    pub finished: Option<Arc<EarlyBuildResult>>,
+    pub saving: bool,
 }
 
 impl UncommittedJobAssignment {
+    pub fn is_dispatch(&self, worker: &str, assignment_id: DispatchedJobId) -> bool {
+        self.worker == worker && self.assignment_id == assignment_id
+    }
+
     pub fn derivation(&self) -> Option<DerivationId> {
         let (_, build) = self.job.derivation_build_job()?;
         Some(build.derivation)
@@ -56,6 +65,13 @@ impl UncommittedJobAssignments {
 
     pub fn early_assignment_for_job(&self, job_id: &str) -> Option<&UncommittedJobAssignment> {
         self.assignments_by_job_id.get(job_id)
+    }
+
+    pub fn early_assignment_for_job_mut(
+        &mut self,
+        job_id: &str,
+    ) -> Option<&mut UncommittedJobAssignment> {
+        self.assignments_by_job_id.get_mut(job_id)
     }
 
     pub fn iter(&self) -> impl Iterator<Item = &UncommittedJobAssignment> {
@@ -162,7 +178,7 @@ fn remove_job_id<K: Eq + Hash>(index: &mut HashMap<K, HashSet<String>>, key: &K,
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct HeldBuild {
     pub job_id: String,
     pub unfinished: bool,
@@ -183,7 +199,7 @@ impl HeldBuild {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct WorkerUncommittedBuilds {
     pub builds_by_derivation: HashMap<DerivationId, HeldBuild>,
     uncommitted_derivations: HashMap<DerivationId, Vec<DerivationId>>,

@@ -270,8 +270,27 @@ fn assert_pinned_since_80<T: Proto + PartialEq + std::fmt::Debug>(value: T, expe
 }
 
 #[test]
-fn the_failure_report_of_an_early_build_keeps_its_bytes() {
-    assert_pinned_since_80(gradient_wire::types::JobUpdateKind::EarlyBuildFailed, "12");
+fn the_reports_of_an_early_build_keep_their_bytes() {
+    use gradient_wire::types::{BuildMetrics, BuildOutput, JobUpdateKind, WorkerBuildInput};
+
+    assert_pinned_since_80(JobUpdateKind::EarlyBuildFailed, "12");
+    let output = BuildOutput {
+        name: "o".into(),
+        store_path: "p".into(),
+        hash: "h".into(),
+        nar_size: Some(1),
+        nar_hash: None,
+        products: Vec::new(),
+    };
+    let report = JobUpdateKind::EarlyBuildOutput {
+        outputs: vec![output],
+        metrics: None::<BuildMetrics>,
+        inputs: vec![WorkerBuildInput {
+            store_path: "i".into(),
+            nar_hash: "n".into(),
+        }],
+    };
+    assert_pinned_since_80(report, "1301016f017001680102000000010169016e");
 }
 
 #[test]

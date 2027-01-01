@@ -26,6 +26,7 @@ mod test_rows;
 
 pub use early::{
     MAX_PARENT_BUILDS_PER_BATCH, ParentWithPendingInputs, find_startable_parent_builds,
+    queue_created_builds,
 };
 #[cfg(test)]
 pub(crate) use fetchable::tests::{

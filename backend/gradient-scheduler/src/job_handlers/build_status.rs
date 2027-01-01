@@ -132,7 +132,7 @@ impl Scheduler {
         .flatten()
     }
 
-    async fn request_limited_build_metrics(
+    pub(crate) async fn request_limited_build_metrics(
         &self,
         worker_id: &str,
         job_id: &str,
@@ -315,7 +315,7 @@ impl Scheduler {
         }
     }
 
-    fn assign_next_builds(
+    pub(crate) fn assign_next_builds(
         &self,
         worker: &str,
         reported: DerivationId,
@@ -342,12 +342,16 @@ impl Scheduler {
         mut worker_builds: WorkerUncommittedBuilds,
     ) -> Result<()> {
         let waiting = worker_builds.waiting_behind(reported);
-        if waiting.is_empty() || waiting.len() > DEPENDENCY_CHAIN_BUILDS_IN_ADVANCE / 2 {
+        if waiting.len() > DEPENDENCY_CHAIN_BUILDS_IN_ADVANCE / 2 {
             return Ok(());
         }
         let free = DEPENDENCY_CHAIN_BUILDS_IN_ADVANCE - waiting.len();
         let mut next_builds: Vec<ParentWithPendingInputs> = Vec::new();
-        let mut inputs = worker_builds.filter_without_waiting_next(waiting);
+        let mut inputs = if waiting.is_empty() {
+            vec![reported]
+        } else {
+            worker_builds.filter_without_waiting_next(waiting)
+        };
         while !inputs.is_empty() && next_builds.len() < free {
             let on_worker: Vec<DerivationId> =
                 worker_builds.builds_by_derivation.keys().copied().collect();
@@ -895,7 +899,7 @@ fn continuation_outcome(failure: &Failure) -> ContinuationOutcome {
     }
 }
 
-fn remove_unstorable_build_products(job_id: &str, outputs: &mut [BuildOutput]) {
+pub(crate) fn remove_unstorable_build_products(job_id: &str, outputs: &mut [BuildOutput]) {
     let is_storable = |text: &str| !text.contains(char::is_control);
     let mut removed = 0;
     let mut free = MAX_BUILD_PRODUCTS_PER_REPORT;

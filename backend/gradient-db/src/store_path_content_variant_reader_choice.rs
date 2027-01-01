@@ -631,6 +631,49 @@ pub async fn fetch_best_stored_build_input_copies_for_shared_build_store_path_ha
     Ok(chosen)
 }
 
+pub struct SharedBuildProjectInputHashes {
+    pub derivation_build: DerivationBuildId,
+    pub project: ProjectId,
+    pub hashes: Vec<String>,
+}
+
+pub async fn read_allowed_input_copies<C: ConnectionTrait>(
+    db: &C,
+    isolate_projects: bool,
+    requests: &[SharedBuildProjectInputHashes],
+) -> Result<HashMap<(DerivationBuildId, String), MCachedPath>, DbErr> {
+    if !isolate_projects {
+        let wanted: Vec<(DerivationBuildId, String)> = requests
+            .iter()
+            .flat_map(|request| {
+                request
+                    .hashes
+                    .iter()
+                    .map(|hash| (request.derivation_build, hash.clone()))
+            })
+            .collect();
+        return fetch_best_stored_build_input_copies_for_shared_build_store_path_hashes(
+            db, &wanted,
+        )
+        .await;
+    }
+
+    let mut allowed = HashMap::new();
+    for request in requests {
+        allowed.extend(
+            highest_ranked_trusted_content_variant_by_store_path_hash_for_project(
+                db,
+                request.project,
+                &request.hashes,
+            )
+            .await?
+            .into_iter()
+            .map(|(hash, row)| ((request.derivation_build, hash), row)),
+        );
+    }
+    Ok(allowed)
+}
+
 #[derive(Default)]
 struct ContentVariantReaderChoice {
     readable_copies: HashMap<(DerivationBuildId, String), MCachedPath>,

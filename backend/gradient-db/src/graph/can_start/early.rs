@@ -8,9 +8,12 @@ use crate::graph::predicates::{
     builds_with_unneeded_output_predicate, drv_present_predicate, inputs_cached_predicate,
     inputs_recorded_predicate, probe_answer_withdrawn,
 };
+use crate::graph::promotion::{returned_derivations, transitions_from};
+use crate::sql::StatusWrite;
+use crate::status::TransitionChange;
 use gradient_entity::build::BuildStatus;
 use gradient_types::{DerivationBuildId, DerivationId};
-use sea_orm::ConnectionTrait;
+use sea_orm::{ConnectionTrait, DbErr};
 use uuid::Uuid;
 
 use super::lock::ids;
@@ -25,12 +28,11 @@ pub struct ParentWithPendingInputs {
 }
 
 // The CTE fence can keep ORDER BY and LIMIT outside the join order. The query planner can scan the whole table in index order to return the first rows fast when the fence is absent.
-crate::sql_fn! {
-    STARTABLE_PARENT_BUILDS_QUERY = || format!(
+fn startable_builds_cte(candidates: &str) -> String {
+    format!(
         "WITH startable_parent_builds AS MATERIALIZED (\
          SELECT p.derivation, p.id AS derivation_build, pending.inputs AS pending_inputs \
-         FROM (SELECT DISTINCT e.derivation FROM derivation_dependency e \
-               WHERE e.dependency = ANY($1::uuid[])) parent \
+         FROM ({candidates}) parent \
          JOIN derivation_build p ON p.derivation = parent.derivation \
          CROSS JOIN LATERAL (\
            SELECT array_agg(i.dependency ORDER BY i.dependency) AS inputs \
@@ -49,16 +51,26 @@ crate::sql_fn! {
            AND EXISTS (SELECT 1 FROM build_job bj WHERE bj.derivation = p.derivation AND NOT bj.aborted OFFSET 0) \
            AND NOT EXISTS (SELECT 1 FROM cluster_member m WHERE m.derivation_build = p.id) \
            AND {drv_present} \
-           AND {inputs_cached}) \
-         SELECT derivation, derivation_build, pending_inputs FROM startable_parent_builds \
-         ORDER BY derivation \
-         LIMIT $3",
+           AND {inputs_cached})",
         unneeded_output = builds_with_unneeded_output_predicate("i", "dep"),
         created = crate::sql::status::build(BuildStatus::Created),
         inputs_recorded = inputs_recorded_predicate("p"),
         drv_present = drv_present_predicate("p"),
         inputs_cached = inputs_cached_predicate("p"),
         withdrawn = probe_answer_withdrawn("p"),
+    )
+}
+
+crate::sql_fn! {
+    STARTABLE_PARENT_BUILDS_QUERY = || format!(
+        "{startable} \
+         SELECT derivation, derivation_build, pending_inputs FROM startable_parent_builds \
+         ORDER BY derivation \
+         LIMIT $3",
+        startable = startable_builds_cte(
+            "SELECT DISTINCT e.derivation FROM derivation_dependency e \
+             WHERE e.dependency = ANY($1::uuid[])"
+        ),
     ),
         params = [
             DerivationIds(64),
@@ -96,6 +108,39 @@ pub async fn find_startable_parent_builds(
         })
     })
     .collect()
+}
+
+crate::sql_fn! {
+    QUEUE_CREATED_BUILDS_QUERY = || format!(
+        "{startable} \
+         UPDATE derivation_build db \
+         SET status = {queued}, queued_at = coalesce(db.queued_at, now() AT TIME ZONE 'UTC'), \
+             updated_at = (now() AT TIME ZONE 'UTC') \
+         FROM startable_parent_builds s \
+         WHERE db.id = s.derivation_build AND db.status = {created} \
+         RETURNING db.derivation",
+        startable = startable_builds_cte("SELECT unnest($1::uuid[]) AS derivation"),
+        queued = crate::sql::status::to(BuildStatus::QUEUE),
+        created = crate::sql::status::build(BuildStatus::Created),
+    ),
+        params = [DerivationIds(64), DerivationIds(64)],
+        tier = Bulk,
+        status_write = StatusWrite::build(BuildStatus::QUEUE);
+}
+
+pub async fn queue_created_builds(
+    txn: &impl ConnectionTrait,
+    derivations: &[DerivationId],
+) -> Result<Vec<TransitionChange>, DbErr> {
+    let rows = txn
+        .query_all_raw(QUEUE_CREATED_BUILDS_QUERY.bind([ids(derivations), ids(derivations)]))
+        .await?;
+
+    Ok(transitions_from(
+        returned_derivations(rows),
+        BuildStatus::Created,
+        BuildStatus::Queued,
+    ))
 }
 
 #[cfg(test)]

@@ -559,6 +559,18 @@ pub enum JobUpdateKind {
     SbomEvalReport(Vec<DerivationMetaReport>),
     #[proto(80)]
     EarlyBuildFailed,
+    #[proto(80)]
+    EarlyBuildOutput {
+        outputs: Vec<BuildOutput>,
+        metrics: Option<BuildMetrics>,
+        inputs: Vec<WorkerBuildInput>,
+    },
+}
+
+#[derive(Proto, Debug, Clone, PartialEq, Eq)]
+pub struct WorkerBuildInput {
+    pub store_path: String,
+    pub nar_hash: String,
 }
 
 #[derive(Proto, Debug, Clone, PartialEq, Eq, Default)]
@@ -612,6 +624,7 @@ impl JobUpdateKind {
             Self::StepResult(_) => "StepResult",
             Self::SbomEvalReport(_) => "SbomEvalReport",
             Self::EarlyBuildFailed => "EarlyBuildFailed",
+            Self::EarlyBuildOutput { .. } => "EarlyBuildOutput",
         }
     }
 }

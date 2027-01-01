@@ -24,10 +24,11 @@ use gradient_types::MCachedPath;
 use gradient_types::ids::{
     ApiId, BuildAttemptId, CacheId, CacheUpstreamId, CachedPathId, CommitId, DerivationBuildId,
     DerivationId, DispatchedJobId, EvaluationId, ExecJobAttemptId, ExecJobId, ProjectId, TaskId,
-    UserId,
+    UserId, WorkerConnectionId,
 };
 use gradient_wire::types::{
     BuildFailureKind, BuildMetrics, BuildOutput, DiscoveredDerivation, ExecSpec, License,
+    WorkerBuildInput,
 };
 
 use crate::derivation_closure_input_addressed_output_verification::VerifiedDerivationHashModulo;
@@ -227,6 +228,35 @@ pub struct BuildCompleted {
     pub shared_build: DerivationBuildId,
     pub dispatched_job: DispatchedJobId,
     pub received_at: NaiveDateTime,
+}
+
+#[derive(Debug, Clone)]
+pub struct FinishedBuildSave {
+    pub derivation: DerivationId,
+    pub pending_inputs: Vec<DerivationId>,
+    pub worker_id: String,
+    pub connection: WorkerConnectionId,
+    pub claim: BuildClaim,
+    pub output: QueuedBuildOutput,
+    pub nars: Vec<NarCommit>,
+    pub inputs: Vec<WorkerBuildInput>,
+    pub received_at: NaiveDateTime,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommittedBuild {
+    pub nars: Vec<NarCommitted>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BuildSaveResult {
+    Saved(CommittedBuild),
+    ClaimRejected,
+    BuildAborted,
+    InputsDiffer,
+    InputNotSaved,
+    EvaluationRecordsPending,
+    Failed(String),
 }
 
 #[derive(Debug, Clone)]

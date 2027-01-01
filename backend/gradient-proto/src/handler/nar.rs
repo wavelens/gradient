@@ -45,11 +45,11 @@ pub(super) async fn mark_nar_stored(
     store_path: &str,
     record: &NarUploadRecord<'_>,
 ) -> anyhow::Result<()> {
-    let Ok(path) = StorePath::parse_stored(store_path) else {
+    if StorePath::parse_stored(store_path).is_err() {
         return Ok(());
-    };
+    }
 
-    let mut committed = graph
+    let committed = graph
         .commit_nar(NarCommit {
             store_path: store_path.to_owned(),
             content: NarCommitContent::ServerComputedNarAndCompressedFileHashesAndSizes(
@@ -65,6 +65,21 @@ pub(super) async fn mark_nar_stored(
             },
         })
         .await?;
+    worker
+        .scheduler
+        .fetch_substitute_logs(committed.substitute_logs);
+    announce_stored_nar(db, worker, store_path, &committed.signed).await
+}
+
+pub(super) async fn announce_stored_nar(
+    db: &DbContext,
+    worker: &NarUploadWorkerSession<'_>,
+    store_path: &str,
+    signed: &[CacheId],
+) -> anyhow::Result<()> {
+    let Ok(path) = StorePath::parse_stored(store_path) else {
+        return Ok(());
+    };
     if let Some(evaluation) = worker.fork_evaluation_id {
         insert_missing_evaluation_paths(
             &db.worker_db,
@@ -75,15 +90,7 @@ pub(super) async fn mark_nar_stored(
         .await?;
     }
 
-    worker
-        .scheduler
-        .fetch_substitute_logs(std::mem::take(&mut committed.substitute_logs));
-    for event in signed_events(
-        &db.store_path_mapping,
-        &committed.signed,
-        &path,
-        worker.dispatched_job,
-    ) {
+    for event in signed_events(&db.store_path_mapping, signed, &path, worker.dispatched_job) {
         db.events.publish(event);
     }
 
