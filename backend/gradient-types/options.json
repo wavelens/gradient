@@ -394,6 +394,19 @@
     "values": []
   },
   {
+    "group": "pull_requests",
+    "field": "skip_fork_approval",
+    "flag": "pull-requests-skip-fork-approval",
+    "env": "GRADIENT_PULL_REQUESTS_SKIP_FORK_APPROVAL",
+    "type": "bool",
+    "description": "Whether evaluations of pull requests from forks start without maintainer approval for all\ntasks of this server. GitLab merge requests and pull request triggers with\n`require_approval` on fall under this setting too. These evaluations run without the\nproject's secrets until maintainer approval of the commit with `/gradient run <commit>`.",
+    "default": "false",
+    "values": [
+      "true",
+      "false"
+    ]
+  },
+  {
     "group": "database",
     "field": "url",
     "flag": "database-url",
