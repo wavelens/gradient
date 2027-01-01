@@ -28,7 +28,7 @@
       abort = app "abort" { labels = [ "stop" ]; };
       long-stop = app "long-stop" { labels = [ "stop" ]; };
       fail = app "fail" { labels = [ "keep" ]; retries = 1; };
-      long-keep = app "long-keep" { labels = [ "keep" ]; };
+      long-keep = app "long-keep" { labels = [ "keep" ]; mounts = [ "repos" ]; };
       lost = app "lost" { labels = [ "keep" ]; };
       interactive = app "interactive" { labels = [ "keep" ]; ssh = true; ports = [ 8080 ]; };
       terminal = app "terminal" { labels = [ "keep" ]; ssh = true; };
