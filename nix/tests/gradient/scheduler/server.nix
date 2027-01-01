@@ -119,7 +119,7 @@ in
       locations = {
         "/upstream/" = {
           alias = "${upstream}/";
-          extraConfig = "autoindex off;";
+          extraConfig = "autoindex off; log_not_found off;";
         };
         "/never-copy-upstream/" = {
           alias = "/var/lib/never-copy-upstream/";
