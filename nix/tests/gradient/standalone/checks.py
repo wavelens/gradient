@@ -61,6 +61,10 @@ def wait_for_green_evaluation(machine, base, token, eval_id, timeout=900):
         retry(completed, timeout_seconds=timeout)
 
 
+def start_next_evaluation(machine, base, token):
+    return api(machine, base, "POST", "tasks/personal/packages/evaluate", token)["id"]
+
+
 def assert_imported_derivation_built(machine, base, token, eval_id):
     page = api(machine, base, "GET",
                f"tasks/personal/packages/entry-points?evaluation_id={eval_id}&limit=100", token)
