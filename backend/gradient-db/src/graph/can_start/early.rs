@@ -46,7 +46,7 @@ crate::sql_fn! {
            AND pending.inputs && $1::uuid[] \
            AND p.wanted AND p.probed AND NOT p.cache_available AND NOT {withdrawn} \
            AND {inputs_recorded} \
-           AND EXISTS (SELECT 1 FROM build_job bj WHERE bj.derivation = p.derivation AND NOT bj.aborted) \
+           AND EXISTS (SELECT 1 FROM build_job bj WHERE bj.derivation = p.derivation AND NOT bj.aborted OFFSET 0) \
            AND NOT EXISTS (SELECT 1 FROM cluster_member m WHERE m.derivation_build = p.id) \
            AND {drv_present} \
            AND {inputs_cached}) \
@@ -310,6 +310,27 @@ mod tests {
             plan_nodes(&plan[0]["Plan"])
                 .iter()
                 .any(|node| node["Index Name"] == "idx-derivation_dependency-reverse-pair"),
+            "{plan}"
+        );
+        db.finish().await;
+    }
+
+    #[tokio::test]
+    async fn build_jobs_of_each_startable_parent_are_read_by_a_subplan() {
+        let db = one_reported_input_and_one_fetchable().await;
+        let plan = explain_startable_parent_builds_for_derivation(
+            &db,
+            &path('b', "b"),
+            "SET LOCAL plan_cache_mode = force_generic_plan",
+        )
+        .await;
+
+        assert!(
+            plan_nodes(&plan[0]["Plan"])
+                .into_iter()
+                .filter(|node| node["Parent Relationship"] == "SubPlan")
+                .flat_map(plan_nodes)
+                .any(|node| node["Relation Name"] == "build_job"),
             "{plan}"
         );
         db.finish().await;
