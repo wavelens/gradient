@@ -5,16 +5,27 @@
  */
 
 { lib
+, mimalloc
 , nixpkgs
 , nixVersions
 , runCommand
 , stdenv
 }:
 let
+  # mimalloc requests huge pages from the kernel with madvise(). On hosts with fragmented memory the
+  # kernel searches for a free 2 MB block, and that can delay each Nix startup by over 1 second. The
+  # documented CMake option MI_NO_THP turns off huge pages for the whole process with prctl(), and builds
+  # that the Nix daemon starts inherit it. The preprocessor definition MI_NO_THP only removes the madvise() call.
+  mimallocNoHugePages = mimalloc.overrideAttrs (previousAttrs: {
+    cmakeFlags = previousAttrs.cmakeFlags or [ ] ++ [ (lib.cmakeFeature "MI_EXTRA_CPPDEFS" "MI_NO_THP=1") ];
+  });
+
   patchedNixWithoutProfile = (nixVersions.nixComponents_2_36.appendPatches (
     # We would love someone getting this upstream!
     map (patch: ../patches/nix + "/${patch}") (builtins.attrNames (builtins.readDir ../patches/nix))
-  )).overrideScope (_: _: { withAWS = false; });
+  )).overrideScope (_: _: {
+    withAWS = false;
+  } // lib.optionalAttrs stdenv.hostPlatform.isLinux { mimalloc = mimallocNoHugePages; });
 
   canBuildWithProfile = stdenv.hostPlatform.isLinux
     && stdenv.cc.isGNU
