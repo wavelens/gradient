@@ -286,14 +286,17 @@ impl Scheduler {
             .filter_map(|(_, a)| match &a.assignment_kind {
                 DispatchAction::UncommittedInputAssignment {
                     uncommitted_input_paths,
+                    uncommitted_indirect_input_paths,
                 } => Some((
                     a.pending.derivation_build_job()?.1.derivation,
-                    uncommitted_input_paths,
+                    uncommitted_input_paths
+                        .iter()
+                        .chain(uncommitted_indirect_input_paths),
                 )),
                 _ => None,
             })
             .flat_map(|(build, paths)| {
-                paths.iter().filter_map(move |path| {
+                paths.filter_map(move |path| {
                     let (hash, _) = path.rsplit('/').next()?.split_once('-')?;
                     Some((build, hash))
                 })

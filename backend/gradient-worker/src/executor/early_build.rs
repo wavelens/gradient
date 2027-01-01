@@ -763,6 +763,49 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn worker_builds_output_when_input_is_unbuilt_and_server_has_older_copy() {
+        let test = EarlyBuildTest::new().await;
+        let unbuilt_input = store_path('7', "unbuilt");
+        let (early, _commit) = early_inputs(&unbuilt_input);
+        let mut updater = test.updater();
+        tokio::select! {
+            result = test.run(&mut updater, build_of_target_with_input(&unbuilt_input), Some(early)) => {
+                panic!("the job ended before the commit of its input: {result:?}")
+            }
+            () = tokio::time::sleep(Duration::from_millis(500)) => {}
+        }
+        assert!(!test.fixture.fake_daemon_holds_store_path_as_valid(C_OUT));
+        assert_eq!(test.build_requests(), 0);
+
+        let input_of_unbuilt_input = drv_file("indirect", C_OUT, &[], &[]);
+        test.set_reply(
+            &input_of_unbuilt_input.path,
+            BuildReply {
+                output: C_OUT.to_owned(),
+                ..BuildReply::default()
+            },
+        );
+        let build = BuildSpec {
+            build_id: "build-of-indirect-input".to_owned(),
+            drv_path: input_of_unbuilt_input.path,
+            drv_bytes: Some(input_of_unbuilt_input.drv_bytes),
+            outputs: vec![DerivationOutput {
+                name: "out".to_owned(),
+                path: C_OUT.to_owned(),
+            }],
+            ..BuildSpec::default()
+        };
+        let (early, _commit) = early_inputs(B_OUT);
+        let mut updater = test.updater();
+        tokio::select! {
+            result = test.run(&mut updater, build, Some(early)) => {
+                panic!("the job ended before the commit of its input: {result:?}")
+            }
+            () = test.wait_for_received_build_requests(1) => {}
+        }
+    }
+
+    #[tokio::test]
     async fn gc_root_of_uncommitted_input_exists_during_wait() {
         let test = EarlyBuildTest::new().await;
         test.fixture.mark_store_path_valid(C_OUT);

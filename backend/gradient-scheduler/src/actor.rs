@@ -1673,6 +1673,9 @@ impl SchedulerCore {
             ) else {
                 continue;
             };
+            let uncommitted_indirect_input_paths = self
+                .uncommitted_assignments
+                .uncommitted_indirect_input_paths(reporting_worker, &parent.pending_inputs);
             let mut waiting = UncommittedJobAssignment {
                 job_id,
                 worker: reporting_worker.to_owned(),
@@ -1712,6 +1715,7 @@ impl SchedulerCore {
                 input_closure_rows: Vec::new(),
                 assignment_kind: DispatchAction::UncommittedInputAssignment {
                     uncommitted_input_paths: waiting.uncommitted_input_paths.clone(),
+                    uncommitted_indirect_input_paths,
                 },
             };
             self.transfers.remove_job(&worker, &waiting.job_id);
