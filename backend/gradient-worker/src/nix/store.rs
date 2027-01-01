@@ -253,6 +253,10 @@ impl LocalNixStore {
             else {
                 return Ok(());
             };
+            let error = match error.downcast::<ReturnJobError>() {
+                Ok(still_held) => return Err(still_held),
+                Err(error) => error,
+            };
             debug!(
                 error = format!("{error:#}"),
                 "The worker failed to delete the outputs of a build that ran before the inputs were saved. The worker retries."
@@ -264,7 +268,11 @@ impl LocalNixStore {
         }
         self.try_delete_early_build_outputs_and_referrers(store_paths)
             .await
-            .map_err(ReturnJobError::EarlyOutputDeleteFailed)
+            .map_err(|error| {
+                error
+                    .downcast()
+                    .unwrap_or_else(ReturnJobError::EarlyOutputDeleteFailed)
+            })
     }
 
     async fn try_delete_early_build_outputs_and_referrers(
@@ -273,7 +281,8 @@ impl LocalNixStore {
     ) -> Result<()> {
         let untrusted = self
             .untrusted_outputs
-            .filter_store_paths_used_by_early_build(store_paths)?;
+            .wait_for_unused_early_build_store_paths(store_paths)
+            .await?;
         let valid = self.query_valid_paths_with_early_builds(&untrusted).await?;
         if valid.is_empty() {
             return Ok(());
@@ -292,8 +301,12 @@ impl LocalNixStore {
         let mut found = store_paths;
         while let Some(path) = unchecked.pop() {
             for referrer in self.query_referrers(&path).await? {
+                let unused = self
+                    .untrusted_outputs
+                    .wait_for_unused_early_build_store_paths(std::slice::from_ref(&referrer))
+                    .await?;
                 anyhow::ensure!(
-                    self.untrusted_outputs.is_from_stopped_build(&referrer),
+                    !unused.is_empty(),
                     "Note the reference from {referrer} to {path}. Another build can still use {path}."
                 );
                 if found.insert(referrer.clone()) {
@@ -540,8 +553,8 @@ impl LocalNixStore {
         let imported = std::slice::from_ref(&path);
         let untrusted = self
             .untrusted_outputs
-            .filter_store_paths_used_by_early_build(imported)
-            .unwrap_or_default();
+            .wait_for_unused_early_build_store_paths(imported)
+            .await?;
         if self
             .query_valid_paths_with_early_builds(&untrusted)
             .await?
@@ -553,15 +566,18 @@ impl LocalNixStore {
             self.delete_early_build_outputs(imported).await?;
             self.send_nar_to_daemon(info, nar).await?;
         }
-        if self.untrusted_outputs.contains(&path) {
+        let untrusted = self
+            .untrusted_outputs
+            .wait_for_unused_early_build_store_paths(imported)
+            .await?;
+        if !untrusted.is_empty() {
             let registered = self.query_path_record(&path).await?;
             if registered.nar_hash != info.info.nar_hash {
                 return Err(ReturnJobError::EarlyOutputDeleteFailed(anyhow::anyhow!("An early build whose inputs were never committed already registered different content at store path {path}. The worker can retry the download.")).into());
             }
             self.untrusted_outputs.remove_store_paths(imported);
             self.untrusted_outputs
-                .filter_store_paths_used_by_early_build(imported)
-                .map_err(ReturnJobError::EarlyOutputDeleteFailed)?;
+                .filter_store_paths_used_by_early_build(imported)?;
         }
         Ok(())
     }

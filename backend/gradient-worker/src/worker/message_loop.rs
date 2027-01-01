@@ -2975,6 +2975,80 @@ mod tests {
         }
     }
 
+    fn other_build_of_target_output() -> ServerMessage {
+        let mut assignment = target_assign_job_message(B_OUT, &[]);
+        if let ServerMessage::AssignJob { job_id, .. } = &mut assignment {
+            *job_id = "build:other".to_owned();
+        }
+        assignment
+    }
+
+    #[tokio::test]
+    async fn a_build_never_fails_because_an_early_build_uses_its_output_for_long() {
+        let test = EarlyBuildTest::new().await;
+        let (mut state, mut server, _gcroots) =
+            assign_target_before_input_commit(&test, B_OUT).await;
+        test.wait_for_target_in_daemon(true).await;
+        job_reports(&state, &mut server).await;
+
+        for _ in 0..=MAX_JOB_RETURN_COUNT {
+            let started = std::time::Instant::now();
+            state.route(other_build_of_target_output()).await.unwrap();
+            job_end(&mut state).await;
+            assert!(started.elapsed() > Duration::from_secs(1));
+            let reports = job_reports(&state, &mut server).await;
+            assert!(
+                matches!(
+                    reports.as_slice(),
+                    [ClientMessage::AssignJobResponse {
+                        accepted: false,
+                        ..
+                    }]
+                ),
+                "{reports:?}"
+            );
+        }
+        assert_eq!(test.fixture.daemon.count("collect_garbage"), 0);
+    }
+
+    async fn other_build_goes_on_after(
+        end_early_build: impl AsyncFnOnce(&mut MessageLoopState),
+        expected_builds: usize,
+    ) {
+        let test = EarlyBuildTest::new().await;
+        let (mut state, mut server, _gcroots) =
+            assign_target_before_input_commit(&test, B_OUT).await;
+        test.wait_for_target_in_daemon(true).await;
+        state.route(other_build_of_target_output()).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(test.build_requests(), 1);
+
+        end_early_build(&mut state).await;
+        job_end(&mut state).await;
+        job_end(&mut state).await;
+
+        let reports = job_reports(&state, &mut server).await;
+        assert!(
+            reports.iter().any(|message| matches!(
+                message,
+                ClientMessage::JobCompleted { job_id, .. } if job_id == "build:other"
+            )),
+            "{reports:?}"
+        );
+        assert_eq!(test.build_requests(), expected_builds);
+        assert!(test.store_has_target().await);
+    }
+
+    #[tokio::test]
+    async fn a_build_goes_on_after_the_commit_of_an_early_build_with_the_same_output() {
+        other_build_goes_on_after(async |state| commit_input(state, B_OUT).await, 1).await;
+    }
+
+    #[tokio::test]
+    async fn a_build_goes_on_after_the_abort_of_an_early_build_with_the_same_output() {
+        other_build_goes_on_after(abort_by_server, 2).await;
+    }
+
     #[tokio::test]
     async fn a_job_that_is_returned_again_and_again_fails_with_the_reason() {
         let test = EarlyBuildTest::new().await;

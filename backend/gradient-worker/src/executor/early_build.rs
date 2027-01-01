@@ -1234,6 +1234,80 @@ pub(crate) mod tests {
         );
     }
 
+    async fn import_input_used_by_early_build(
+        test: &EarlyBuildTest,
+        end_early_build: impl FnOnce(EarlyBuildOutputClaim),
+    ) -> Result<()> {
+        let store = &test.executor.store;
+        let input = [C_OUT.to_owned()];
+        let early_build = store.untrusted_outputs.claim(&input).await.unwrap();
+        test.fixture.mark_store_path_valid(C_OUT);
+        let updater = test.updater();
+        let committed = vec![make_nar_with_cache_metadata(C_OUT, SMALL).0];
+        let import = prefetch::fetch_missing_paths(store, committed, &updater);
+        let end = async {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert!(store.untrusted_outputs.contains(C_OUT));
+            end_early_build(early_build);
+        };
+        tokio::join!(import, end).0.map(drop)
+    }
+
+    #[tokio::test]
+    async fn an_import_goes_on_after_the_end_of_an_early_build_of_the_same_path() {
+        for end in [drop, EarlyBuildOutputClaim::commit_inputs] {
+            let test = EarlyBuildTest::new().await;
+
+            import_input_used_by_early_build(&test, end).await.unwrap();
+
+            assert!(test.executor.store.has_path(C_OUT).await.unwrap());
+            assert_eq!(test.fixture.daemon.count("collect_garbage"), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_import_returns_the_job_while_an_early_build_uses_the_path_for_long() {
+        let test = EarlyBuildTest::new().await;
+        let mut still_used = None;
+
+        let error = import_input_used_by_early_build(&test, |claim| still_used = Some(claim))
+            .await
+            .unwrap_err();
+
+        let classified = crate::executor::failure::classify_prefetch_error("build-1", error);
+        assert!(
+            matches!(
+                ReturnJobError::find_error_in_chain(&classified.into()),
+                Some(ReturnJobError::StorePathStillHeld(path)) if path == C_OUT
+            ),
+            "the job has to go back to the server"
+        );
+        assert!(!test.executor.store.has_path(C_OUT).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_build_that_receives_the_output_of_an_early_build_waits_for_its_commit() {
+        let test = EarlyBuildTest::new().await;
+        let untrusted_outputs = &test.executor.store.untrusted_outputs;
+        let early_build = untrusted_outputs.claim(&[target_output()]).await.unwrap();
+        test.fixture.mark_store_path_valid(&target_output());
+        let build = build_of_target_with_input(B_OUT);
+        let (mut updater, mut gc_handles) = (test.updater(), Vec::new());
+        let mut abort = AbortSignal::never();
+        let run = test
+            .executor
+            .build_locally(&build, &mut updater, &mut abort, &mut gc_handles);
+        let commit = async {
+            test.wait_for_received_build_requests(1).await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            early_build.commit_inputs();
+        };
+
+        let (built, ()) = tokio::join!(run, commit);
+
+        assert_eq!(built.unwrap().len(), 1);
+    }
+
     #[tokio::test]
     async fn connections_of_a_replaced_pool_close_as_soon_as_they_are_returned() {
         let test = EarlyBuildTest::new().await;
