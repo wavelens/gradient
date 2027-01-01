@@ -12,14 +12,16 @@
     while read -r _ _ _ address _; do echo "ipv6-link-local $address"; done < <(${pkgs.iproute2}/bin/ip -6 -o addr show scope link)
   '';
 
-  ticks = name: firstAttempt: pkgs.writeShellScript name ''
-    count=${toString firstAttempt}
-    [ "$GRADIENT_ATTEMPT" = 1 ] || count=5
-    for ((i = 1; i <= count; i++)); do
+  printTickUntilCondition = name: condition: pkgs.writeShellScript name ''
+    i=0
+    until ${condition}; do
+      i=$((i + 1))
       echo "tick $i"
       ${sleep} 1
     done
+    echo "printed $i ticks"
   '';
+  retryTickLimitReached = ''[ "$GRADIENT_ATTEMPT" -gt 1 ] && [ "$i" -ge 5 ]'';
 in {
   fetch = pkgs.writeShellScript "exec-fetch" ''
     echo "job=$GRADIENT_JOB attempt=$GRADIENT_ATTEMPT"
@@ -137,8 +139,8 @@ in {
 
   noagent = pkgs.writeShellScript "exec-noagent" "true";
 
-  abort = ticks "exec-abort" 600;
-  long-stop = ticks "exec-long-stop" 300;
-  long-keep = ticks "exec-long-keep" 150;
-  lost = ticks "exec-lost" 300;
+  abort = printTickUntilCondition "exec-abort" retryTickLimitReached;
+  long-stop = printTickUntilCondition "exec-long-stop" retryTickLimitReached;
+  long-keep = printTickUntilCondition "exec-long-keep" ''[ -e "$GRADIENT_MOUNT_REPOS/long-keep-done" ]'';
+  lost = printTickUntilCondition "exec-lost" retryTickLimitReached;
 }

@@ -287,6 +287,10 @@ def wait_running(name, tick):
     wait_for(f"{name} runs and prints tick {tick}", check)
 
 
+def last_tick(name):
+    return int(get_text_after_prefix_in_each_line(job_log(name), "tick ")[-1])
+
+
 def wait_started(name):
     def check():
         state = job(name)
@@ -598,11 +602,15 @@ keeper.succeed("systemctl start gradient-worker.service")
 keeper.wait_until_succeeds(
     "journalctl -u gradient-worker --no-pager | grep -q 'resuming an exec job in its guest'", timeout=60)
 assert get_main_pid(keeper, keep_guest) == pid, "the kept guest unit changed its main process"
+wait_running("long-keep", last_tick("long-keep") + 5)
+keeper.succeed("touch /srv/repos/long-keep-done")
 
 kept = wait_status("long-keep", "completed")
 assert end_reasons(kept) == ["completed"], json.dumps(kept)
 lines = job_log("long-keep").splitlines()
-uneven = [n for n in range(1, 151) if lines.count(f"tick {n}") != 1]
+total = last_tick("long-keep")
+assert f"printed {total} ticks" in lines, f"The log for long-keep ended with {lines[-1]!r}, but the last tick is {total}"
+uneven = [n for n in range(1, total + 1) if lines.count(f"tick {n}") != 1]
 assert not uneven, f"ticks missing or repeated after the replay: {uneven}"
 metrics = wait_for(
     "long-keep records usage metrics",
