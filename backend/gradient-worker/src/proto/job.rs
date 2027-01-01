@@ -51,6 +51,7 @@ use gradient_wire::types::{
 use gradient_wire::types::{EXEC_METRICS_SINCE, ExecMetrics};
 use gradient_worker_client::connection::reconnecting::ReconnectingWriter;
 use gradient_worker_client::nar_recv::{NarPayload, NarReceiver, NarUnavailable, PendingNar};
+use gradient_worker_client::shared_download::{DownloadTiming, LowPriorityDownload};
 use gradient_worker_client::upload::{UploadClient, UploadJob};
 
 pub struct JobUpdater {
@@ -71,6 +72,7 @@ pub struct JobUpdater {
     pub(crate) log: JobLog,
     pub(crate) eval_result_batch_byte_limit: usize,
     pub(crate) http_client_for_user_urls: HttpClientForUserSuppliedUrls,
+    pub(crate) download_timing: DownloadTiming,
 }
 
 async fn passthrough_blob(
@@ -290,7 +292,13 @@ impl JobUpdater {
             log,
             eval_result_batch_byte_limit: gradient_wire::constants::BULK_CHUNK_SIZE,
             http_client_for_user_urls: HttpClientForUserSuppliedUrls::shared_public_only().clone(),
+            download_timing: DownloadTiming::default(),
         }
+    }
+
+    pub(crate) fn with_download_timing(mut self, timing: DownloadTiming) -> Self {
+        self.download_timing = timing;
+        self
     }
 
     pub fn with_http_client_for_user_urls(mut self, client: HttpClientForUserSuppliedUrls) -> Self {
@@ -326,6 +334,7 @@ impl JobUpdater {
             log: self.log.clone(),
             eval_result_batch_byte_limit: self.eval_result_batch_byte_limit,
             http_client_for_user_urls: self.http_client_for_user_urls.clone(),
+            download_timing: self.download_timing,
         }
     }
 
@@ -588,6 +597,14 @@ impl JobUpdater {
         let Some(session) = self.writer.current_session() else {
             return Vec::new();
         };
+        let downloads = self.nar_recv.shared_downloads();
+        let _running = match self.download_timing {
+            DownloadTiming::ForRunningJob => Some(downloads.start_download()),
+            DownloadTiming::AdvanceLowPriority => {
+                downloads.create_early_batch().wait_for_no_download().await;
+                None
+            }
+        };
         let Some(pending) = self.nar_recv.try_register_batch_waiter(&self.job_id) else {
             return Vec::new();
         };
@@ -612,12 +629,16 @@ impl JobUpdater {
         tally: &Tally,
     ) -> Result<Option<NarPayload>> {
         let mut requested = false;
-        let request = async {
+        let request = async |low_priority| {
             requested = true;
-            self.request_nar(store_path, tally.clone()).await
+            self.request_nar(store_path, tally.clone(), low_priority)
+                .await
         };
         let downloads = self.nar_recv.shared_downloads();
-        let Some(body) = downloads.fetch(store_path, || request).await? else {
+        let Some(body) = downloads
+            .fetch_with_timing(self.download_timing, store_path, request)
+            .await?
+        else {
             return Ok(None);
         };
 
@@ -627,7 +648,33 @@ impl JobUpdater {
         Ok(Some(body))
     }
 
-    async fn request_nar(&self, store_path: &str, tally: Tally) -> Result<Option<NarPayload>> {
+    async fn pause_transfer_for_jobs(&self, low_priority: &mut Option<LowPriorityDownload>) {
+        let Some(low_priority) = low_priority else {
+            return std::future::pending().await;
+        };
+        let set_paused = async |paused| {
+            let message = ClientMessage::SetDownloadPaused {
+                download_id: self.job_id.clone(),
+                paused,
+            };
+            if self.writer.send_now(message).await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        };
+        loop {
+            low_priority.wait_for_running_download().await;
+            set_paused(true).await;
+            low_priority.wait_for_no_download().await;
+            set_paused(false).await;
+        }
+    }
+
+    async fn request_nar(
+        &self,
+        store_path: &str,
+        tally: Tally,
+        mut low_priority: Option<LowPriorityDownload>,
+    ) -> Result<Option<NarPayload>> {
         let _permit = self.nar_recv.acquire_permit().await?;
         let mut pending = self.nar_recv.begin_download(&self.job_id, store_path);
         loop {
@@ -644,6 +691,7 @@ impl JobUpdater {
             let delivered = tokio::select! {
                 delivered = delivery => delivered,
                 () = self.writer.lost(session) => None,
+                () = self.pause_transfer_for_jobs(&mut low_priority) => None,
             };
             match delivered {
                 Some(Ok(body)) => return Ok(Some(body)),

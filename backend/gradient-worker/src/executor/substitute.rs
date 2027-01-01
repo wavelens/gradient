@@ -208,6 +208,7 @@ impl UpstreamIo for JobUpdaterIo {
         progress: &mut Progress<impl ProgressSink + Send>,
     ) -> Result<Option<NarPayload>> {
         let mut fetch = self.0.phase(JobPhase::SubstituteFetch);
+        let _running = self.0.nar_recv.shared_downloads().start_download();
         let transfer = gradient_worker_client::throughput::DOWNLOAD.start_transfer();
         let staging = Staging::from(&self.0).report_to_sender(sender);
         let (_, body) = stage_one_presigned(upstream.clone(), staging, progress).await?;
