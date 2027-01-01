@@ -43,7 +43,7 @@ def create_personal_project(machine, base, token, repo):
     api(machine, base, "POST", "projects/personal/subscribe/main", token)
     api(machine, base, "PUT", "tasks/personal", token,
         {"name": "packages", "display_name": "Packages", "description": "standalone",
-         "repository": repo, "wildcard": "packages.*.*"})
+         "repository": repo, "wildcard": "packages.*.*", "concurrency": "skip"})
     started = request(machine, base, "POST", "tasks/personal/packages/evaluate", token)
     if started.get("error") is False:
         return started["message"]["id"]
