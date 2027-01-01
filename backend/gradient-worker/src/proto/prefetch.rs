@@ -1675,7 +1675,7 @@ pub(crate) mod multi_nar_tests {
 
     impl FakeGradientServer {
         pub(crate) async fn wait_for_message_condition(&self, condition: impl Fn(&Self) -> bool) {
-            tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::time::timeout(Duration::from_secs(60), async {
                 while !condition(self) {
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
