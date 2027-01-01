@@ -364,6 +364,7 @@ impl Scheduler {
                 drv_path: reported.drv_path,
                 licenses: reported.licenses,
                 exec: reported.exec,
+                ifd: reported.ifd,
                 already_stored: true,
                 ..Default::default()
             })
@@ -542,17 +543,18 @@ impl Scheduler {
         mapper: &StorePathMapper,
         entry_points: Vec<DiscoveredDerivation>,
     ) -> Vec<DiscoveredDerivation> {
-        if entry_points.is_empty() || job.walk_mode != WalkMode::Pruned {
-            return Vec::new();
-        }
         let mut hash_and_entry_point: Vec<(String, DiscoveredDerivation)> = entry_points
             .into_iter()
+            .filter(|entry_point| entry_point.ifd || job.walk_mode == WalkMode::Pruned)
             .filter_map(|entry_point| {
                 let path = StorePath::parse_stored(&entry_point.drv_path).ok()?;
                 let same_path_for_client = mapper.outbound(&path).full() == path.full();
                 same_path_for_client.then(|| (path.hash().to_owned(), entry_point))
             })
             .collect();
+        if hash_and_entry_point.is_empty() {
+            return Vec::new();
+        }
         if self.db.config.trust.isolate_projects {
             let hashes: HashSet<String> = hash_and_entry_point
                 .iter()
