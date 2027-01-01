@@ -16,8 +16,7 @@ use tracing::{Instrument as _, info, warn};
 use gradient_db::DbContext;
 use gradient_db::scheduling::build_claim::query_builds_without_compile_cache;
 use gradient_db::scheduling::build_input_closure::{
-    ClosureQueryRow, copy_input_store_paths_to_builds, input_closure_rows_after_commit,
-    read_derivation_closure_rows_for_builds,
+    ClosureQueryRow, copy_input_store_paths_to_builds, read_derivation_closure_rows_for_builds,
 };
 use gradient_graph::{
     BatchClaimResult, BuildClaim, BuildClaimResult, Graph, OrphanCause, Transition,
@@ -64,18 +63,16 @@ impl Scheduler {
         let (mut assignments_to_send, mut missing_inputs) = self
             .claim_picked_build_assignments(worker_id, connection, builds)
             .await;
-        for (position, mut assignment) in uncommitted {
-            if let DispatchAction::UncommittedInputAssignment {
-                uncommitted_input_paths,
-            } = &assignment.assignment_kind
-            {
-                remove_rows_of_uploads(&mut assignment.input_closure_rows, uncommitted_input_paths);
-            }
-            missing_inputs
-                .path_rows
-                .append(&mut assignment.input_closure_rows);
-            assignments_to_send.push((position, assignment));
-        }
+        let (uncommitted, missing_committed_inputs) = self
+            .read_missing_committed_inputs(worker_id, uncommitted)
+            .await;
+        assignments_to_send.extend(uncommitted);
+        missing_inputs
+            .drv_rows
+            .extend(missing_committed_inputs.drv_rows);
+        missing_inputs
+            .path_rows
+            .extend(missing_committed_inputs.path_rows);
         self.assign_missing_input_closure(worker_id, &mut assignments_to_send, missing_inputs)
             .await;
         self.remove_compile_cache_before_worker(&mut assignments_to_send)
@@ -263,6 +260,51 @@ impl Scheduler {
         }
     }
 
+    async fn read_missing_committed_inputs(
+        &self,
+        worker_id: &str,
+        assignments: Vec<(usize, Assignment)>,
+    ) -> (Vec<(usize, Assignment)>, MissingInputRows) {
+        let project_ids_by_derivation: HashMap<DerivationId, ProjectId> = assignments
+            .iter()
+            .filter_map(|(_, a)| a.pending.derivation_build_job())
+            .map(|(_, build)| (build.derivation, build.project_id))
+            .collect();
+        let builds: Vec<DerivationId> = project_ids_by_derivation.keys().copied().collect();
+        let Some(mut missing_inputs) = self
+            .read_missing_inputs(worker_id, &builds, &project_ids_by_derivation)
+            .await
+        else {
+            for (_, a) in &assignments {
+                self.abort_waiting_assignment(a.job_id(), DATABASE_ERROR_REASON)
+                    .await;
+            }
+            return (Vec::new(), MissingInputRows::default());
+        };
+        let uploading_outputs: HashSet<(DerivationId, &str)> = assignments
+            .iter()
+            .filter_map(|(_, a)| match &a.assignment_kind {
+                DispatchAction::UncommittedInputAssignment {
+                    uncommitted_input_paths,
+                } => Some((
+                    a.pending.derivation_build_job()?.1.derivation,
+                    uncommitted_input_paths,
+                )),
+                _ => None,
+            })
+            .flat_map(|(build, paths)| {
+                paths.iter().filter_map(move |path| {
+                    let (hash, _) = path.rsplit('/').next()?.split_once('-')?;
+                    Some((build, hash))
+                })
+            })
+            .collect();
+        missing_inputs
+            .path_rows
+            .retain(|row| !uploading_outputs.contains(&(row.build, row.hash.as_str())));
+        (assignments, missing_inputs)
+    }
+
     async fn read_missing_inputs(
         &self,
         worker_id: &str,
@@ -388,33 +430,6 @@ impl Scheduler {
             }
         }
         mappers
-    }
-
-    pub(crate) async fn read_committed_input_closures(
-        &self,
-        builds: &[DerivationId],
-    ) -> Option<Vec<ClosureQueryRow>> {
-        let budget = transition_budget(self.db.config.proto.worker_heartbeat_timeout_secs);
-        let read = input_closure_rows_after_commit(
-            &self.db.worker_db,
-            &self.db.memory.derivation_dependencies,
-            builds,
-        );
-        match tokio::time::timeout(budget, read).await {
-            Ok(Ok(rows)) => Some(rows),
-            Ok(Err(e)) => {
-                warn!(error = %e, builds = builds.len(), "The scheduler couldn't read the input closure of the started builds from the database. The builds go back to the queue. No build can reach a worker without its .drv files.");
-                None
-            }
-            Err(_) => {
-                warn!(
-                    builds = builds.len(),
-                    budget_ms = budget.as_millis(),
-                    "The read of input closures for a started build exceeded its time budget. The build is back in the queue, so no build can reach a worker without a `.drv` file."
-                );
-                None
-            }
-        }
     }
 
     async fn requeue_builds_without_closure(
@@ -968,14 +983,6 @@ fn closure_query_bloom_words(
         ),
         None => row.bloom_probe_words,
     }
-}
-
-fn remove_rows_of_uploads(rows: &mut Vec<ClosureQueryRow>, uncommitted_input_paths: &[String]) {
-    let uploading_outputs: HashSet<(&str, &str)> = uncommitted_input_paths
-        .iter()
-        .filter_map(|path| path.rsplit('/').next()?.split_once('-'))
-        .collect();
-    rows.retain(|row| !uploading_outputs.contains(&(row.hash.as_str(), row.name.as_str())));
 }
 
 fn assign_won_build_inputs(kept: &mut [(usize, Assignment)], rows: Vec<ClosureQueryRow>) {
