@@ -18,7 +18,7 @@ use gradient_wire::messages::{BuildFailureKind, ClusterMembership, ServerMessage
 use gradient_wire::types::{CachedPath, GradientCapabilities, Job};
 use ractor::ActorRef;
 use sea_orm::DbErr;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
 use tracing::{Instrument as _, debug_span, info, warn};
 
@@ -307,6 +307,7 @@ async fn send_assign_job_with_capabilities(
         return Ok(true);
     };
     let is_exec = matches!(assignment.job, Job::Exec(_));
+    let uncommitted_input_paths = assignment.uncommitted_input_paths().to_vec();
     session.active.insert(
         job_id.clone(),
         ActiveJob {
@@ -316,9 +317,10 @@ async fn send_assign_job_with_capabilities(
             input_closure_set: Default::default(),
             drv_probe_words,
             cache_full_refusal: false,
+            outputs_reported: (!uncommitted_input_paths.is_empty())
+                .then(|| watch::Sender::new(false)),
         },
     );
-    let uncommitted_input_paths = assignment.uncommitted_input_paths().to_vec();
     let sent = send_job_with_credentials(
         &session.writer,
         &session.handles.db,
@@ -657,6 +659,7 @@ mod tests {
                 input_closure_set: Default::default(),
                 drv_probe_words: Vec::new(),
                 cache_full_refusal: false,
+                outputs_reported: None,
             },
         );
     }
@@ -685,6 +688,7 @@ mod tests {
                 input_closure_set: Default::default(),
                 drv_probe_words: Vec::new(),
                 cache_full_refusal: false,
+                outputs_reported: None,
             },
         )]));
         let (session, mut sent) = make_dispatch_session(TestState::new(), active).await;
@@ -713,6 +717,7 @@ mod tests {
                 input_closure_set: Default::default(),
                 drv_probe_words: Vec::new(),
                 cache_full_refusal: false,
+                outputs_reported: None,
             },
         )]));
         let (session, mut sent) = make_dispatch_session(TestState::new(), active).await;
@@ -740,6 +745,36 @@ mod tests {
             decode(sent.recv().await.unwrap()),
             ServerMessage::AbortJob { job_id, .. } if job_id == "build:a"
         ));
+    }
+
+    #[tokio::test]
+    async fn only_uploads_of_jobs_with_uncommitted_inputs_wait_for_the_output_report() {
+        for (uncommitted, waits) in [
+            (vec![format!("/nix/store/{EXAMPLE_STORED_HASH}-b")], true),
+            (vec![], false),
+        ] {
+            let (session, _sent) =
+                make_dispatch_session(TestState::new(), ActiveJobs::default()).await;
+            let mut job =
+                early_assignment_job(ProjectId::now_v7(), DerivationBuildId::now_v7(), vec![]);
+            job.assignment_kind = if waits {
+                DispatchAction::UncommittedInputAssignment {
+                    uncommitted_input_paths: uncommitted,
+                    uncommitted_indirect_input_paths: Default::default(),
+                }
+            } else {
+                DispatchAction::ClaimAndAssign
+            };
+
+            assert!(
+                send_assign_job_with_capabilities(&session, job, None, Vec::new(), None)
+                    .await
+                    .is_ok()
+            );
+
+            assert!(session.active.contains("build:a"));
+            assert_eq!(session.active.upload_waiter("build:a").must_wait(), waits);
+        }
     }
 
     #[tokio::test]

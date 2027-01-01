@@ -48,6 +48,8 @@ pub(super) use table::{
 };
 pub(super) use upload_outputs::reject_outputs_with_reason;
 
+const EARLY_UPLOAD_LIMIT_REACHED: &str = "The server already has too many uploads of builds with uncommitted inputs. Send outputs after the build output report.";
+
 pub(super) struct UploadSession {
     pub admission: AdmissionSession,
     pub table: UploadTable,
@@ -177,6 +179,16 @@ impl InboundContext<'_> {
                 }
             }
         };
+        let early_upload = if self.active.upload_waiter(&job_id).must_wait() {
+            let Some(reservation) = uploads.admission.reserve_early_upload(1, size) else {
+                let reason = EARLY_UPLOAD_LIMIT_REACHED.to_owned();
+                let refusal = UploadOutcome::EarlyUploadLimitReached { reason };
+                return self.settle(request_id, refusal).await;
+            };
+            Some(reservation)
+        } else {
+            None
+        };
         let stored = estimate_stored_bytes(self.handles.db.config.nar_store_kind, size);
         if matches!(key, ObjectKey::Nar(_))
             && let Some(outcome) = self
@@ -193,6 +205,7 @@ impl InboundContext<'_> {
             segment_cache,
             size,
             output_byte_reservation,
+            early_upload,
         };
         let queued = uploads.table.queue(request_id, queued);
         if !queued || !uploads.admission.request(request_id, key, size, priority) {
@@ -275,6 +288,7 @@ impl InboundContext<'_> {
                         size: queued.size,
                         permit,
                         output_byte_reservation: queued.output_byte_reservation,
+                        early_upload: queued.early_upload,
                         transfer,
                         lease,
                         finished: None,
@@ -533,6 +547,8 @@ impl InboundContext<'_> {
             server_granted_upload_size_bytes: granted.size,
             permit: granted.permit,
             output_byte_reservation: granted.output_byte_reservation,
+            early_upload: granted.early_upload,
+            outputs_reported: self.active.upload_waiter(&granted.job_id),
         };
         self.handles.db.shutdown.spawn(commit::run(c));
     }
@@ -552,6 +568,15 @@ impl InboundContext<'_> {
             let rejected = reject_outputs_with_reason(&nars, &reason);
             return send_upload_path_results(&writer, request_id, rejected, &mapper).await;
         };
+        let outputs_reported = self.active.upload_waiter(&job_id);
+        let bytes = nars.iter().map(|nar| nar.data.len() as u64).sum();
+        let early_upload = outputs_reported
+            .must_wait()
+            .then(|| uploads.admission.reserve_early_upload(nars.len(), bytes));
+        if matches!(early_upload, Some(None)) {
+            let rejected = reject_outputs_with_reason(&nars, EARLY_UPLOAD_LIMIT_REACHED);
+            return send_upload_path_results(&writer, request_id, rejected, &mapper).await;
+        }
         let (nars, mut rejected) = upload_outputs::select_nars_by_size(nars);
         let mut admitted = Vec::with_capacity(nars.len());
         for nar in nars {
@@ -576,7 +601,9 @@ impl InboundContext<'_> {
             mapper,
         };
         self.handles.db.shutdown.spawn(async move {
-            rejected.extend(task.verify_and_store_nars(&job_id, admitted).await);
+            let refused = task.verify_and_store_nars(&job_id, admitted, outputs_reported);
+            rejected.extend(refused.await);
+            drop(early_upload);
             send_upload_path_results(&writer, request_id, rejected, &task.mapper).await;
         });
     }
@@ -992,6 +1019,68 @@ mod tests {
         assert_eq!(log.len(), 3, "{log:?}");
     }
 
+    #[tokio::test]
+    async fn an_early_upload_over_the_limit_is_refused_until_the_output_report() {
+        use crate::handler::inbound::fixture::job_waiting_for_output;
+        use gradient_types::ids::DispatchedJobId;
+        use gradient_wire::types::NarUploadMetadata;
+
+        let state = test_state(unknown_path());
+        let (mut session, mut sent, mut admitted) = TestSession::new(&state).await;
+        let assignment = DispatchedJobId::now_v7();
+        session.active = job_waiting_for_output(assignment);
+        let (mut ctx, uploads) = session.split();
+        let most_bytes_of_a_session = u64::MAX / 2;
+
+        ctx.on_upload_request(JOB.into(), 1, nar('a'), most_bytes_of_a_session, uploads)
+            .await;
+        assert_eq!(admitted.try_recv().unwrap().id, 1);
+
+        ctx.on_upload_request(JOB.into(), 2, nar('b'), 8, uploads)
+            .await;
+        assert!(matches!(
+            decode(sent.try_recv().unwrap()),
+            ServerMessage::UploadCommitted {
+                request_id: 2,
+                outcome: UploadOutcome::EarlyUploadLimitReached { .. }
+            }
+        ));
+        let bundled = UploadedNar {
+            store_path: format!("/nix/store/{}-p", "c".repeat(32)),
+            data: bytes::Bytes::from_static(b"nar"),
+            metadata: NarUploadMetadata {
+                file_hash: String::new(),
+                file_size: 3,
+                nar_size: 3,
+                nar_hash: String::new(),
+                references: Vec::new(),
+                deriver: None,
+                ca: None,
+                multipart: None,
+            },
+        };
+        let mapper =
+            StorePathMapper::for_cache(Arc::new(gradient_types::IdentityMapping), CacheId::nil());
+        ctx.on_upload_outputs(JOB.into(), 3, vec![bundled], mapper, uploads)
+            .await;
+        let ServerMessage::UploadPathResults { rejected, .. } = decode(sent.try_recv().unwrap())
+        else {
+            panic!("the bundle gets its answer")
+        };
+        assert_eq!(rejected[0].1, EARLY_UPLOAD_LIMIT_REACHED);
+        assert!(admitted.try_recv().is_err());
+
+        ctx.active.record_waiting_uploads(JOB, assignment);
+        ctx.on_upload_request(JOB.into(), 4, nar('b'), 8, uploads)
+            .await;
+        assert_eq!(admitted.try_recv().unwrap().id, 4);
+
+        let (other, _admitted) = state.memory.upload_admission.open_session("other");
+        assert!(other.reserve_early_upload(1, u64::MAX / 2 + 2).is_none());
+        ctx.forget_uploads(JOB, uploads).await;
+        assert!(other.reserve_early_upload(1, u64::MAX / 2 + 2).is_some());
+    }
+
     async fn open_passthrough_for_nar_of_size(
         state: &Arc<gradient_core::ServerState>,
         size: u64,
@@ -1306,6 +1395,7 @@ mod tests {
                 input_closure_set: Default::default(),
                 drv_probe_words: Vec::new(),
                 cache_full_refusal: false,
+                outputs_reported: None,
             },
         );
         let (mut ctx, uploads) = session.split();
@@ -1340,6 +1430,7 @@ mod tests {
                 input_closure_set: Default::default(),
                 drv_probe_words: Vec::new(),
                 cache_full_refusal: false,
+                outputs_reported: None,
             },
         );
         let (mut ctx, uploads) = session.split();
@@ -1469,6 +1560,7 @@ mod tests {
                 input_closure_set: Default::default(),
                 drv_probe_words: Vec::new(),
                 cache_full_refusal: false,
+                outputs_reported: None,
             },
         );
         let (mut ctx, uploads) = session.split();
@@ -1605,6 +1697,7 @@ mod tests {
                 input_closure_set: Default::default(),
                 drv_probe_words: Vec::new(),
                 cache_full_refusal: false,
+                outputs_reported: None,
             },
         );
         let (mut ctx, uploads) = session.split();
@@ -1681,6 +1774,7 @@ mod tests {
                 input_closure_set: Default::default(),
                 drv_probe_words: Vec::new(),
                 cache_full_refusal: false,
+                outputs_reported: None,
             },
         );
         (key, job)
@@ -2081,6 +2175,7 @@ mod tests {
                 input_closure_set: Default::default(),
                 drv_probe_words: Vec::new(),
                 cache_full_refusal: false,
+                outputs_reported: None,
             },
         );
         let (mut ctx, uploads) = session.split();

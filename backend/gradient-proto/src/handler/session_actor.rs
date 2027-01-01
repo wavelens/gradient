@@ -187,6 +187,12 @@ pub struct SessionState {
     dispatch_task: JoinHandle<()>,
 }
 
+impl Drop for SessionState {
+    fn drop(&mut self) {
+        self.active.cancel_waiting_uploads();
+    }
+}
+
 pub struct SessionActor;
 
 impl Actor for SessionActor {
@@ -1220,6 +1226,7 @@ pub(in crate::handler) mod tests {
                 input_closure_set: Default::default(),
                 drv_probe_words: Vec::new(),
                 cache_full_refusal: false,
+                outputs_reported: None,
             },
         )]));
         let (session, _) = Actor::spawn(None, DecliningSession, ())
@@ -1771,6 +1778,44 @@ pub(in crate::handler) mod tests {
         .await
         .unwrap();
         assert!(!second_server_state.shutdown.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn uploads_that_wait_for_an_output_report_are_refused_once_the_session_ends() {
+        use super::super::inbound::fixture::{JOB, job_waiting_for_output};
+
+        let (socket, _client) = connected_pair().await;
+        let state = test_state(worker_registration_db());
+        let scheduler = Arc::new(Scheduler::new(Arc::clone(&state)));
+        scheduler.spawn_core(None).await.unwrap();
+        let (session, _join) = Actor::spawn(None, DecliningSession, ()).await.unwrap();
+        let args = SessionArgs {
+            peer_id: "w1".into(),
+            handles: SessionHandles::from_state(&state),
+            scheduler,
+            socket,
+            advertised_capabilities: GradientCapabilities::default(),
+            capabilities: GradientCapabilities::default(),
+            authorized_peers: HashSet::new(),
+            proof: HandshakeProof::WorkerDialed {
+                proven_peer_token_hashes: Vec::new(),
+            },
+        };
+        let Ok(session_state) = SessionActor.pre_start(session, args).await else {
+            panic!("the session starts")
+        };
+        let active = session_state.active.clone();
+        let assignment = gradient_types::ids::DispatchedJobId::now_v7();
+        let job = job_waiting_for_output(assignment).remove(JOB).unwrap();
+        active.insert(JOB.into(), job);
+        let waiting = active.upload_waiter(JOB);
+
+        drop(session_state);
+
+        active.record_waiting_uploads(JOB, assignment);
+        let ended =
+            tokio::time::timeout(Duration::from_secs(5), waiting.wait_until_write_allowed());
+        assert!(ended.await.expect("the wait ends").is_err());
     }
 
     #[tokio::test]

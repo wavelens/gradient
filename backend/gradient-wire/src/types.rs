@@ -844,6 +844,10 @@ pub enum UploadOutcome {
     CacheFull {
         reason: String,
     },
+    #[proto(80, fallback = Retry)]
+    EarlyUploadLimitReached {
+        reason: String,
+    },
 }
 
 #[derive(Proto, Debug, Clone, Default, PartialEq)]

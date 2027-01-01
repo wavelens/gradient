@@ -68,7 +68,7 @@ server
 19:KnownDerivations{query_id:str,known:seq<str>}
 20:CacheError{query_id:str,message:str,answer_too_large:bool}
 21:UploadGrant{request_id:u64,target:[0:Skip{},1:Passthrough{resume_offset:u64},2:Put{url:str},3:Multipart{{upload_id:str,part_size:u64,part_urls:seq<str>}}]}
-22:UploadCommitted{request_id:u64,outcome:[0:Ok{},1:Retry{reason:str},2:Rejected{reason:str},3:CacheFull{reason:str}]}
+22:UploadCommitted{request_id:u64,outcome:[0:Ok{},1:Retry{reason:str},2:Rejected{reason:str},3:CacheFull{reason:str},4:EarlyUploadLimitReached{reason:str}]}
 23:Authenticate{worker_id:str,tokens:seq<(str,str)>}
 24:ImportResult{job_id:str,request_id:str,outcome:[0:Completed{realisations:seq<{drv_path:str,output:str,path:str}>},1:Failed{drv_path:str,build_id:str,status:str},2:Unknown{drv_path:str}]}
 25:InputResult{job_id:str,request_id:str,outcome:[0:Fetched{response:str},1:Failed{message:str},2:Unplaced{message:str}]}

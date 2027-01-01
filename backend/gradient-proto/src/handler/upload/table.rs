@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use gradient_storage::PartialWriter;
-use gradient_storage::admission::{ObjectKey, UploadPermit};
+use gradient_storage::admission::{ObjectKey, UploadPermit, UploadReservation};
 use gradient_types::ids::{CacheId, ProjectId};
 use gradient_wire::types::{UploadMetadata, UploadObject};
 
@@ -88,6 +88,7 @@ pub(in crate::handler) struct Queued {
     pub segment_cache: Option<CacheId>,
     pub size: u64,
     pub output_byte_reservation: Option<OutputByteReservation>,
+    pub early_upload: Option<UploadReservation>,
 }
 
 pub(in crate::handler) struct Granted {
@@ -99,6 +100,7 @@ pub(in crate::handler) struct Granted {
     pub size: u64,
     pub permit: UploadPermit,
     pub output_byte_reservation: Option<OutputByteReservation>,
+    pub early_upload: Option<UploadReservation>,
     pub transfer: Transfer,
     pub lease: Lease,
     /// An `UploadFinished` can overtake the final passed-through chunk.
@@ -250,6 +252,7 @@ mod tests {
             segment_cache: None,
             size,
             output_byte_reservation: None,
+            early_upload: None,
         }
     }
 
@@ -289,6 +292,7 @@ mod tests {
                 size: 10,
                 permit,
                 output_byte_reservation: None,
+                early_upload: None,
                 transfer: Transfer::Passthrough(Box::new(writer)),
                 lease: Lease::Idle {
                     last: start,
@@ -334,6 +338,7 @@ mod tests {
                 size: 10,
                 permit,
                 output_byte_reservation: None,
+                early_upload: None,
                 transfer: Transfer::Put,
                 lease: Lease::Idle {
                     last: start,
