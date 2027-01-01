@@ -54,9 +54,7 @@ use gradient_wire::types::{
 };
 
 use super::compile_cache::{AwaitingBuildEvaluation, compile_cache_settings_for_build};
-use super::early_input_downloads::{
-    EARLY_INPUT_DOWNLOAD_MIN_BUILD_AGE, stop_and_request_downloads,
-};
+use super::early_input_downloads::start_early_download_requests;
 use super::{
     ASSIGN_BUDGET, ASSIGN_TICK, MIN_DEPENDENCY_GRAPH_MAINTENANCE_INTERVAL,
     STARTABLE_ENQUEUE_BUDGET, STARTABLE_RESYNC,
@@ -81,7 +79,11 @@ pub(crate) async fn build_kick_pass(scheduler: &Scheduler) {
     settle_import_waits(scheduler).await;
 }
 
-async fn measure_pass_part<T>(stats: &MinuteStats, part: &str, work: impl Future<Output = T>) -> T {
+pub(super) async fn measure_pass_part<T>(
+    stats: &MinuteStats,
+    part: &str,
+    work: impl Future<Output = T>,
+) -> T {
     let started = Instant::now();
     let output = work.await;
     record_pass_duration(stats, part, started);
@@ -128,18 +130,7 @@ pub(crate) async fn build_timer_pass(scheduler: &Arc<Scheduler>, resync: bool) {
             "Failed to check the builds that wait for an input upload."
         );
     }
-    if let Err(e) = measure_pass_part(
-        stats,
-        "timer.early_input_downloads",
-        stop_and_request_downloads(scheduler, EARLY_INPUT_DOWNLOAD_MIN_BUILD_AGE),
-    )
-    .await
-    {
-        error!(
-            error = redact_and_truncate(&format!("{e:#}")),
-            "The search failed with an error. The search looked for builds that wait for running builds and whose inputs can be pre-downloaded. Retry attempts happen on the next pass in 5 seconds."
-        );
-    }
+    start_early_download_requests(scheduler);
     refresh_evaluation_graph(scheduler);
     if scheduler.scoring.policy.uses_history() {
         measure_pass_part(stats, "timer.reestimate", reestimate_pending(scheduler)).await;

@@ -57,9 +57,11 @@ pub(crate) use build::{
     child_spec as build_dispatch_child_spec, rerank_changed_evaluations, resync_startable_set,
     spawn_critical_path_refresh, withdraw_early_assignments,
 };
-pub(crate) use early_input_downloads::InputDownloadState;
+pub(crate) use early_input_downloads::SearchedRunningBuilds;
 #[cfg(test)]
-pub(crate) use early_input_downloads::stop_and_request_downloads;
+pub(crate) use early_input_downloads::{
+    DEPENDENT_BUILDS_RECHECK_INTERVAL, stop_and_request_downloads,
+};
 #[cfg(test)]
 pub(crate) use eval::assign_queued_evals;
 pub(crate) use eval::{
