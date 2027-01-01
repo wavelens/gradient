@@ -535,7 +535,7 @@ SPDX-License-Identifier: AGPL-3.0-only
 
 | Option | Type | Default | Env | Description |
 |---|---|---|---|---|
-| `worker.nixDaemon.maxConnections` | null or (positive int) | `null` | `GRADIENT_WORKER_NIX_DAEMON_MAX_CONNECTIONS` | Maximum number of connections to the local Nix daemon. The value for an unset option is 9 x `worker.build.maxConcurrent` + 16 if `worker.capabilities.build` is on and 16 otherwise. A build can keep one connection open for the whole run and open up to 8 more for parallel NAR imports. Short path lookups use up to 32 connections at once. The idle connections in the pool set the upper limit. |
+| `worker.nixDaemon.maxConnections` | null or (positive int) | `null` | `GRADIENT_WORKER_NIX_DAEMON_MAX_CONNECTIONS` | Maximum number of connections to the local Nix daemon. At most one quarter of these connections can hold sandboxes prepared for the next build, capped at 16. The value for an unset option is 9 x `worker.build.maxConcurrent` + 16 if `worker.capabilities.build` is on and 16 otherwise. A build can keep one connection open for the whole run and open up to 8 more for parallel NAR imports. Short path lookups use up to 32 connections at once. The idle connections in the pool set the upper limit. |
 
 ## `worker.packages`
 

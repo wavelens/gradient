@@ -25,6 +25,7 @@ use gradient_util::nar::single_file_nar;
 use gradient_util::store_path::{nix_store_path, strip_store_prefix};
 use gradient_util::sync::Mutex;
 use gradient_wire::content_addressed_store_path_from_name_address_references::path_for;
+use harmonia_protocol::FEATURE_PREPARE_SANDBOX;
 use harmonia_protocol::daemon::{DaemonError, DaemonResult};
 use harmonia_protocol::daemon_wire::types2::GCAction;
 use harmonia_protocol::types::ClientOptions;
@@ -39,8 +40,10 @@ use harmonia_utils_signature::SecretKey;
 use sha2::{Digest as _, Sha256};
 use tokio::io::{AsyncBufRead, AsyncRead, ReadBuf};
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
-use tokio::sync::{Semaphore, SemaphorePermit};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, SemaphorePermit, oneshot};
 use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
+use tokio_util::task::AbortOnDropHandle;
 use tracing::{debug, warn};
 
 use gradient_wire::traits::{NarStream, WorkerStore};
@@ -62,6 +65,12 @@ const POOL_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(600);
 const POOL_CONNECT_TIMEOUT: Duration = Duration::from_secs(600);
 
 const DAEMON_INACTIVITY_TIMEOUT: Duration = Duration::from_secs(600);
+
+const ORDINARY_CALL_CONNECTION_WAIT: Duration = Duration::from_millis(100);
+
+const MAX_PREPARED_SANDBOXES: usize = 16;
+
+const SANDBOX_REMOVAL_WAIT: Duration = Duration::from_millis(200);
 
 const DELETE_RETRY_WAIT_MILLISECONDS: [u64; 3] = if cfg!(test) {
     [50; 3]
@@ -186,6 +195,52 @@ impl Drop for PooledDaemonConnection {
     }
 }
 
+pub(crate) struct PreparedSandboxConnection {
+    connection: Option<PooledDaemonConnection>,
+    drv_path: StorePath,
+    _permit: OwnedSemaphorePermit,
+}
+
+impl PreparedSandboxConnection {
+    pub(crate) async fn take_daemon_connection(mut self) -> Option<PooledDaemonConnection> {
+        let connection = self.connection.as_mut()?;
+        let drv_path = &self.drv_path;
+        let is_open = connection
+            .execute(|client| async move { client.is_valid_path(drv_path).await })
+            .await
+            .is_ok();
+        is_open.then(|| self.connection.take()).flatten()
+    }
+}
+
+impl Drop for PreparedSandboxConnection {
+    fn drop(&mut self) {
+        if let Some(connection) = self.connection.take() {
+            connection.mark_broken();
+        }
+    }
+}
+
+pub(crate) struct SandboxPreparation {
+    build_start_signal: oneshot::Sender<()>,
+    connection: AbortOnDropHandle<Option<PreparedSandboxConnection>>,
+}
+
+impl SandboxPreparation {
+    pub(crate) async fn start_build_and_take_connection(
+        self,
+        max_wait: Duration,
+    ) -> Option<PreparedSandboxConnection> {
+        self.build_start_signal.send(()).ok()?;
+        let prepared = tokio::time::timeout(max_wait, self.connection).await;
+        prepared.ok()?.ok().flatten()
+    }
+}
+
+fn prepared_sandbox_limit(pool_size: usize) -> usize {
+    (pool_size / 4).min(MAX_PREPARED_SANDBOXES)
+}
+
 async fn close_idle_connections(pool: &ConnectionPool) {
     while pool.stats().await.0 > 0
         && let Ok(connection) = pool.acquire().await
@@ -200,6 +255,8 @@ pub struct LocalNixStore {
     pool_size: usize,
     pool: Arc<Mutex<Arc<ConnectionPool>>>,
     metadata_lookup_daemon_connection_semaphore: Arc<Semaphore>,
+    prepared_sandbox_connection_semaphore: Arc<Semaphore>,
+    sandbox_preparation_cancel_token: Arc<Mutex<CancellationToken>>,
     pub(crate) untrusted_outputs: UntrustedOutputs,
 }
 
@@ -225,6 +282,10 @@ impl LocalNixStore {
                 build_pool_config(pool_size),
             )))),
             metadata_lookup_daemon_connection_semaphore: Arc::new(Semaphore::new(DAEMON_LOOKUPS)),
+            prepared_sandbox_connection_semaphore: Arc::new(Semaphore::new(
+                prepared_sandbox_limit(pool_size),
+            )),
+            sandbox_preparation_cancel_token: Arc::default(),
             untrusted_outputs: UntrustedOutputs::default(),
         })
     }
@@ -291,6 +352,7 @@ impl LocalNixStore {
         let claim = self
             .untrusted_outputs
             .claim_for_deletion(&paths_to_delete)?;
+        let _no_new_preparations = self.stop_sandbox_preparations().await?;
         self.delete_store_paths(&paths_to_delete).await?;
         claim.commit_inputs();
         Ok(())
@@ -364,6 +426,7 @@ impl LocalNixStore {
     pub async fn reset_connection_pool(&self) {
         let pool = ConnectionPool::new(&self.socket_path, build_pool_config(self.pool_size));
         let replaced = std::mem::replace(&mut *self.pool.lock(), Arc::new(pool));
+        self.cancel_waiting_preparations();
         close_idle_connections(&replaced).await;
     }
 
@@ -388,7 +451,20 @@ impl LocalNixStore {
 
     pub async fn acquire(&self) -> Result<PooledDaemonConnection> {
         let pool = self.pool.lock().clone();
-        let guard = tokio::time::timeout(POOL_ACQUIRE_TIMEOUT, pool.acquire())
+        let acquired = async {
+            let mut guard = pin!(pool.acquire());
+            match tokio::time::timeout(ORDINARY_CALL_CONNECTION_WAIT, guard.as_mut()).await {
+                Ok(guard) => guard,
+                Err(_) => {
+                    let (_, active, capacity) = pool.stats().await;
+                    if active == capacity {
+                        self.cancel_waiting_preparations();
+                    }
+                    guard.await
+                }
+            }
+        };
+        let guard = tokio::time::timeout(POOL_ACQUIRE_TIMEOUT, acquired)
             .await
             .map_err(|_| {
                 anyhow::anyhow!(
@@ -396,10 +472,99 @@ impl LocalNixStore {
                 )
             })?
             .map_err(|e| anyhow::anyhow!("acquire daemon connection: {e}"))?;
-        Ok(PooledDaemonConnection {
+        Ok(self.connection_with_pool(Arc::clone(&pool), guard))
+    }
+
+    fn connection_with_pool(
+        &self,
+        pool: Arc<ConnectionPool>,
+        guard: PooledConnectionGuard,
+    ) -> PooledDaemonConnection {
+        PooledDaemonConnection {
             guard: Some(guard),
             pool,
             current_pool: Arc::clone(&self.pool),
+        }
+    }
+
+    fn cancel_waiting_preparations(&self) {
+        std::mem::take(&mut *self.sandbox_preparation_cancel_token.lock()).cancel();
+    }
+
+    async fn stop_sandbox_preparations(&self) -> Result<SemaphorePermit<'_>> {
+        let limit = prepared_sandbox_limit(self.pool_size);
+        let semaphore = &self.prepared_sandbox_connection_semaphore;
+        let had_sandbox_preparations = semaphore.available_permits() < limit;
+        let (permits, ()) = tokio::join!(
+            biased;
+            semaphore.acquire_many(u32::try_from(limit)?),
+            async { self.cancel_waiting_preparations() },
+        );
+        if had_sandbox_preparations {
+            tokio::time::sleep(SANDBOX_REMOVAL_WAIT).await;
+        }
+        Ok(permits?)
+    }
+
+    pub(crate) fn prepare_sandbox_and_hold(
+        &self,
+        drv_path: String,
+        options: ClientOptions,
+    ) -> SandboxPreparation {
+        let store = self.clone();
+        let cancelled = self.sandbox_preparation_cancel_token.lock().clone();
+        let (build_start_signal, build_started) = oneshot::channel();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "aborted together with its handle"
+        )]
+        let connection = tokio::spawn(async move {
+            let prepared = async {
+                let prepared = store.try_prepare_build_sandbox(&drv_path, options).await?;
+                build_started.await.ok()?;
+                Some(prepared)
+            };
+            cancelled.run_until_cancelled(prepared).await.flatten()
+        });
+        SandboxPreparation {
+            build_start_signal,
+            connection: AbortOnDropHandle::new(connection),
+        }
+    }
+
+    async fn try_prepare_build_sandbox(
+        &self,
+        drv_path: &str,
+        options: ClientOptions,
+    ) -> Option<PreparedSandboxConnection> {
+        let permits = Arc::clone(&self.prepared_sandbox_connection_semaphore);
+        let permit = permits.try_acquire_owned().ok()?;
+        let preparation = async {
+            let path = parse_store_path(drv_path)?;
+            let pool = self.pool.lock().clone();
+            let guard = pool.acquire().await?;
+            let mut connection = self.connection_with_pool(pool, guard);
+            let requested = &path;
+            let prepared = connection
+                .execute(|client| async move {
+                    if !client.has_feature(FEATURE_PREPARE_SANDBOX) {
+                        return Ok(false);
+                    }
+                    client.set_options(&options).await?;
+                    client.prepare_sandbox(Some(requested)).await
+                })
+                .await?;
+            anyhow::Ok(prepared.then_some((path, connection)))
+        };
+        let prepared = preparation.await.unwrap_or_else(|e| {
+            debug!(drv = %drv_path, error = format!("{e:#}"), "no sandbox prepared; the build starts without one");
+            None
+        });
+        let (drv_path, connection) = prepared?;
+        Some(PreparedSandboxConnection {
+            connection: Some(connection),
+            drv_path,
+            _permit: permit,
         })
     }
 
@@ -1272,6 +1437,12 @@ pub(crate) mod tests {
             .map(|r| info.info.store_dir.display(r).to_string())
             .collect();
         assert_eq!(references, vec![INPUT_DRV.to_owned(), SOURCE.to_owned()]);
+    }
+
+    #[test]
+    fn test_prepared_sandbox_limit_for_pool_size() {
+        let limits = [1, 3, 4, 25, 1000].map(prepared_sandbox_limit);
+        assert_eq!(limits, [0, 0, 1, 6, MAX_PREPARED_SANDBOXES]);
     }
 
     #[tokio::test]

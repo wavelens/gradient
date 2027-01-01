@@ -1251,6 +1251,7 @@ pub(crate) mod multi_nar_tests {
     use harmonia_protocol::log::LogMessage;
     use harmonia_protocol::types::ClientOptions;
     use harmonia_protocol::valid_path_info::{NarHash, UnkeyedValidPathInfo, ValidPathInfo};
+    use harmonia_protocol::version::FeatureSet;
     use harmonia_store_derivation::derivation::BasicDerivation;
     use harmonia_store_derivation::derived_path::{DerivedPath, SingleDerivedPath};
     use harmonia_store_derivation::realisation::UnkeyedRealisation;
@@ -1291,6 +1292,8 @@ pub(crate) mod multi_nar_tests {
             .await
     }
 
+    pub(crate) const TEST_STORE_CONNECTION_POOL_SIZE: usize = 4;
+
     #[derive(Default)]
     pub(crate) struct FakeDaemon {
         valid: Mutex<HashSet<String>>,
@@ -1306,10 +1309,23 @@ pub(crate) mod multi_nar_tests {
         pub(crate) compile_cache_untouched: AtomicBool,
         pub(crate) build_replies: Mutex<HashMap<String, BuildReply>>,
         pub(crate) refuse_delete: AtomicBool,
+        pub(crate) prepare_sandbox_reply: Mutex<SandboxPrepareReply>,
+        pub(crate) prepared_sandboxes: Mutex<HashMap<usize, String>>,
+        pub(crate) builds_in_prepared_sandbox: Mutex<Vec<String>>,
+        pub(crate) close_connections: tokio::sync::Notify,
         references: Mutex<HashSet<(String, String)>>,
         connection_protected_paths: Mutex<HashMap<usize, HashSet<String>>>,
         next_connection: AtomicUsize,
         at_next_referrer_query: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    }
+
+    #[derive(Clone, Copy, Debug, Default, PartialEq)]
+    pub(crate) enum SandboxPrepareReply {
+        #[default]
+        Prepared,
+        SandboxLimitReached,
+        DaemonError,
+        NeverAnswers,
     }
 
     #[derive(Clone, Default)]
@@ -1360,7 +1376,7 @@ pub(crate) mod multi_nar_tests {
             *self.at_next_referrer_query.lock() = Some(Box::new(action));
         }
 
-        fn protect_path(&self, connection: usize, name: &str) {
+        pub(crate) fn protect_path(&self, connection: usize, name: &str) {
             self.connection_protected_paths
                 .lock()
                 .entry(connection)
@@ -1425,7 +1441,17 @@ pub(crate) mod multi_nar_tests {
 
     impl Drop for RecordingDaemonConnection {
         fn drop(&mut self) {
-            self.0.connection_protected_paths.lock().remove(&self.1);
+            let daemon = Arc::clone(&self.0);
+            let number = self.1;
+            let close = move || drop(daemon.connection_protected_paths.lock().remove(&number));
+            let had_sandbox = self.0.prepared_sandboxes.lock().remove(&number).is_some();
+            match tokio::runtime::Handle::try_current() {
+                Ok(runtime) if had_sandbox => drop(runtime.spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    close();
+                })),
+                _ => close(),
+            }
         }
     }
 
@@ -1451,7 +1477,33 @@ pub(crate) mod multi_nar_tests {
             options: &'a ClientOptions,
         ) -> impl ResultLog<Output = DaemonResult<()>> + Send + 'a {
             self.0.client_options.lock().push(options.clone());
+            self.0.prepared_sandboxes.lock().remove(&self.1);
             std::future::ready(Ok(())).empty_logs()
+        }
+
+        fn prepare_sandbox<'a>(
+            &'a mut self,
+            drv_path: Option<&'a StorePath>,
+        ) -> impl ResultLog<Output = DaemonResult<bool>> + Send + 'a {
+            self.0.record("prepare_sandbox");
+            let reply = *self.0.prepare_sandbox_reply.lock();
+            let mut prepared = self.0.prepared_sandboxes.lock();
+            prepared.remove(&self.1);
+            if let (SandboxPrepareReply::Prepared, Some(drv_path)) = (reply, drv_path) {
+                prepared.insert(self.1, format!("/nix/store/{drv_path}"));
+            }
+            drop(prepared);
+            async move {
+                match reply {
+                    SandboxPrepareReply::Prepared => Ok(drv_path.is_some()),
+                    SandboxPrepareReply::SandboxLimitReached => Ok(false),
+                    SandboxPrepareReply::DaemonError => {
+                        Err(DaemonError::custom("the sandbox folder is missing"))
+                    }
+                    SandboxPrepareReply::NeverAnswers => std::future::pending().await,
+                }
+            }
+            .empty_logs()
         }
 
         fn add_temp_root<'a>(
@@ -1568,6 +1620,16 @@ pub(crate) mod multi_nar_tests {
                 })
             }));
             self.0.record("build_paths_with_results");
+            let is_valid = reply.as_ref().is_some_and(|reply| {
+                let valid = self.0.valid.lock();
+                valid.contains(strip_store_prefix(&reply.output))
+            });
+            if !is_valid
+                && let Some(prepared) = self.0.prepared_sandboxes.lock().remove(&self.1)
+                && prepared == format!("/nix/store/{drv_path}")
+            {
+                self.0.builds_in_prepared_sandbox.lock().push(prepared);
+            }
             let fixed_result = self
                 .0
                 .normal_build_result
@@ -2108,6 +2170,14 @@ pub(crate) mod multi_nar_tests {
         version: u16,
         entries: Vec<(CachedPath, Vec<u8>)>,
     ) -> PrefetchTestFixture {
+        start_fake_daemon_with_features(version, entries, FeatureSet::new()).await
+    }
+
+    pub(crate) async fn start_fake_daemon_with_features(
+        version: u16,
+        entries: Vec<(CachedPath, Vec<u8>)>,
+        features: FeatureSet,
+    ) -> PrefetchTestFixture {
         let dir = tempfile::tempdir().unwrap();
         let socket = dir.path().join("daemon.sock");
         let listener = tokio::net::UnixListener::bind(&socket).unwrap();
@@ -2115,17 +2185,24 @@ pub(crate) mod multi_nar_tests {
         let serving = Arc::clone(&daemon);
         tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
+                let daemon = Arc::clone(&serving);
                 let handler = RecordingDaemonConnection::open(Arc::clone(&serving));
+                let features = features.clone();
                 tokio::spawn(async move {
                     let (read, write) = tokio::io::split(stream);
-                    let _ = harmonia_daemon::server::Builder::new()
+                    let server = harmonia_daemon::server::Builder::new()
                         .set_store_dir(StoreDir::default())
-                        .serve_connection(read, write, handler)
-                        .await;
+                        .set_announced_features(features);
+                    tokio::select! {
+                        _ = server.serve_connection(read, write, handler) => {}
+                        () = daemon.close_connections.notified() => {}
+                    }
                 });
             }
         });
-        let store = LocalNixStore::connect_at(socket.to_str().unwrap(), 4).unwrap();
+        let store =
+            LocalNixStore::connect_at(socket.to_str().unwrap(), TEST_STORE_CONNECTION_POOL_SIZE)
+                .unwrap();
 
         let fake = Arc::new(FakeGradientServer {
             nars: entries

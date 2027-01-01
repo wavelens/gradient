@@ -998,6 +998,7 @@ impl JobExecutor {
             self.log_fetch_from_store,
             self.host,
             self.rust_output_folder.as_ref(),
+            None,
         )
         .await?;
         let built_paths = built.output_paths();

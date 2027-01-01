@@ -6,6 +6,7 @@
 
 use std::collections::{BTreeSet, VecDeque};
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Result, ensure};
 use futures::future::try_join_all;
@@ -20,7 +21,7 @@ use tokio::sync::{oneshot, watch};
 use tracing::{debug, warn};
 
 use crate::nix::gcroots::GcRootHandle;
-use crate::nix::store::LocalNixStore;
+use crate::nix::store::{LocalNixStore, SandboxPreparation};
 use crate::nix::untrusted_outputs::EarlyBuildOutputClaim;
 use crate::proto::job::JobUpdater;
 use crate::proto::prefetch;
@@ -31,6 +32,8 @@ use super::upload::OutputUploadState;
 use super::{AbortSignal, JobExecutor, failure, named_outputs};
 
 const MAX_REMEMBERED_OUTPUT_PATHS: usize = 1024;
+
+const MAX_SANDBOX_PREPARATION_WAIT: Duration = Duration::from_millis(50);
 
 pub(crate) struct EarlyBuildInputs {
     pub(crate) uncommitted_input_paths: Vec<String>,
@@ -113,6 +116,7 @@ async fn prefetch_committed_inputs(
 }
 
 struct ReservedOutputs {
+    sandbox_preparation: SandboxPreparation,
     claim: EarlyBuildOutputClaim,
     gc_handles: Vec<GcRootHandle>,
 }
@@ -133,7 +137,7 @@ impl JobExecutor {
                 prefetch_committed_inputs(&self.store, build, updater, uncommitted).await;
             let mut committed_inputs = None;
             if prefetched
-                && let Some(reserved) = self
+                && let Some(mut reserved) = self
                     .try_reserve_outputs(build, gc_handles)
                     .await
                     .unwrap_or_else(|e| {
@@ -156,6 +160,7 @@ impl JobExecutor {
                         .check_and_record_uncommitted_inputs(uncommitted, &reserved.claim)
                         .await
                 {
+                    let output_gc_handles = std::mem::take(&mut reserved.gc_handles);
                     let checked_inputs = CheckedEarlyBuildInputs {
                         used,
                         committed: early_inputs.committed,
@@ -165,12 +170,12 @@ impl JobExecutor {
                             build,
                             updater,
                             abort,
-                            reserved.claim,
+                            reserved,
                             checked_inputs,
                             output_upload,
                         )
                         .await?;
-                    gc_handles.extend(reserved.gc_handles);
+                    gc_handles.extend(output_gc_handles);
                     return Ok(built);
                 }
             }
@@ -259,6 +264,10 @@ impl JobExecutor {
         gc_handles.push(self.gcroots.add(&build.drv_path).await);
         let claim = self.store.untrusted_outputs.claim(&outputs).await?;
         let mut reserved = ReservedOutputs {
+            sandbox_preparation: self.store.prepare_sandbox_and_hold(
+                build.drv_path.clone(),
+                build::job_nix_client_options(build, self.host),
+            ),
             claim,
             gc_handles: Vec::new(),
         };
@@ -296,7 +305,7 @@ impl JobExecutor {
         build: &BuildSpec,
         updater: &JobUpdater,
         abort: &mut AbortSignal,
-        claim: EarlyBuildOutputClaim,
+        reserved: ReservedOutputs,
         checked_inputs: CheckedEarlyBuildInputs,
         output_upload: &mut OutputUploadState,
     ) -> Result<Option<LocalBuildResult>> {
@@ -304,6 +313,11 @@ impl JobExecutor {
             used,
             mut committed,
         } = checked_inputs;
+        let ReservedOutputs {
+            sandbox_preparation,
+            claim,
+            ..
+        } = reserved;
         let uncommitted_input_paths: Vec<String> =
             used.iter().map(|input| input.store_path.clone()).collect();
         let mut build_updater = updater.concurrent();
@@ -311,6 +325,9 @@ impl JobExecutor {
         let result = {
             let mut run = Box::pin(async {
                 let _build = build_updater.phase(JobPhase::Build);
+                let prepared_sandbox = sandbox_preparation
+                    .start_build_and_take_connection(MAX_SANDBOX_PREPARATION_WAIT)
+                    .await;
                 build::build_derivation(
                     &self.store,
                     build,
@@ -320,6 +337,7 @@ impl JobExecutor {
                     self.log_fetch_from_store,
                     self.host,
                     None,
+                    prepared_sandbox,
                 )
                 .await
             });
@@ -410,17 +428,20 @@ pub(crate) mod tests {
     use crate::executor::timeline::JobTimeline;
     use crate::nix::worker_gc_roots::tests::sorted_gc_root_symlink_targets;
     use crate::proto::prefetch::multi_nar_tests::{
-        B_OUT, BuildReply, C_OUT, PrefetchTestFixture, SMALL, drv_file, fetch_missing_paths,
-        make_nar_with_cache_metadata, start_fake_daemon_and_updater, store_path,
+        B_OUT, BuildReply, C_OUT, FakeDaemon, PrefetchTestFixture, SMALL, SandboxPrepareReply,
+        TEST_STORE_CONNECTION_POOL_SIZE, drv_file, fetch_missing_paths,
+        make_nar_with_cache_metadata, start_fake_daemon_and_updater,
+        start_fake_daemon_with_features, store_path,
     };
     use futures::FutureExt as _;
+    use gradient_util::store_path::strip_store_prefix;
     use gradient_wire::PROTO_VERSIONS;
     use gradient_wire::messages::{BuildFailureKind, DerivationOutput};
     use gradient_wire::types::{CompileCache, ComputeJob, ComputeStep, JobUpdateKind};
+    use harmonia_protocol::version::{FEATURE_PREPARE_SANDBOX, FeatureSet};
     use sha2::{Digest as _, Sha256};
     use std::collections::BTreeMap;
     use std::sync::atomic::Ordering;
-    use std::time::Duration;
     use tokio::sync::Notify;
 
     const UPDATES_OF_A_BUILD: usize = 4;
@@ -513,15 +534,32 @@ pub(crate) mod tests {
         }
 
         async fn with_server_protocol(version: u16) -> Self {
+            Self::with_protocol_and_daemon_features(version, FeatureSet::new()).await
+        }
+
+        async fn with_daemon_that_prepares_sandboxes() -> Self {
+            let features = [FEATURE_PREPARE_SANDBOX.to_owned()].into();
+            Self::with_protocol_and_daemon_features(*PROTO_VERSIONS.end(), features).await
+        }
+
+        async fn with_protocol_and_daemon_features(version: u16, features: FeatureSet) -> Self {
             let nars = [B_OUT, C_OUT].map(|path| make_nar_with_cache_metadata(path, SMALL));
-            Self::with_server_protocol_and_cache(version, nars.into()).await
+            Self::with_cached_nars(version, features, nars.into()).await
         }
 
         async fn with_server_protocol_and_cache(
             version: u16,
             nars: Vec<(CachedPath, Vec<u8>)>,
         ) -> Self {
-            let fixture = start_fake_daemon_and_updater(version, nars).await;
+            Self::with_cached_nars(version, FeatureSet::new(), nars).await
+        }
+
+        async fn with_cached_nars(
+            version: u16,
+            features: FeatureSet,
+            nars: Vec<(CachedPath, Vec<u8>)>,
+        ) -> Self {
+            let fixture = start_fake_daemon_with_features(version, nars, features).await;
             let gcroots = tempfile::tempdir().unwrap();
             let executor =
                 crate::worker::test_executor_with_store(gcroots.path(), fixture.store.clone());
@@ -746,6 +784,300 @@ pub(crate) mod tests {
                 (JobPhase::Build, None),
                 (JobPhase::LastInputCommitWait, None),
             ]
+        );
+    }
+
+    async fn run_early_build(test: &EarlyBuildTest) {
+        let (early, sender) = early_inputs(B_OUT);
+        commit(sender);
+        test.run(
+            &mut test.updater(),
+            build_of_target_with_input(B_OUT),
+            Some(early),
+        )
+        .await
+        .unwrap();
+        assert!(test.store_has_target().await);
+        assert_eq!(test.build_requests(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_waiting_build_gets_its_sandbox_before_its_input_is_built() {
+        let test = EarlyBuildTest::with_daemon_that_prepares_sandboxes().await;
+        let daemon = &test.fixture.daemon;
+        let drv_path = build_of_target_with_input(C_OUT).drv_path;
+        let (early, sender) = early_inputs(C_OUT);
+        let options_sent = daemon.client_options.lock().len();
+        let mut updater = test.updater();
+        let mut run =
+            Box::pin(test.run(&mut updater, build_of_target_with_input(C_OUT), Some(early)));
+        tokio::select! {
+            result = &mut run => panic!("the job ended before its input was built: {result:?}"),
+            () = wait_for_prepared_sandbox(daemon) => {}
+        }
+        assert_eq!(test.build_requests(), 0);
+
+        test.fixture.mark_store_path_valid(C_OUT);
+        test.executor
+            .worker_built_outputs
+            .record(vec![C_OUT.to_owned()]);
+        tokio::select! {
+            result = &mut run => panic!("the job ended before the commit: {result:?}"),
+            () = test.wait_for_received_build_requests(1) => {}
+        }
+        assert_eq!(*daemon.builds_in_prepared_sandbox.lock(), [drv_path]);
+        assert_eq!(daemon.client_options.lock().len(), options_sent + 1);
+        drop((run, sender));
+    }
+
+    #[tokio::test]
+    async fn a_build_starts_normally_if_the_daemon_prepares_no_sandbox() {
+        for reply in [
+            SandboxPrepareReply::SandboxLimitReached,
+            SandboxPrepareReply::DaemonError,
+        ] {
+            let test = EarlyBuildTest::with_daemon_that_prepares_sandboxes().await;
+            *test.fixture.daemon.prepare_sandbox_reply.lock() = reply;
+
+            run_early_build(&test).await;
+
+            assert_eq!(test.fixture.daemon.count("prepare_sandbox"), 1, "{reply:?}");
+            assert_eq!(
+                *test.fixture.daemon.builds_in_prepared_sandbox.lock(),
+                [""; 0]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn build_starts_quickly_when_sandbox_request_is_unanswered() {
+        let test = EarlyBuildTest::with_daemon_that_prepares_sandboxes().await;
+        *test.fixture.daemon.prepare_sandbox_reply.lock() = SandboxPrepareReply::NeverAnswers;
+        tokio::time::timeout(Duration::from_secs(2), run_early_build(&test))
+            .await
+            .unwrap();
+        assert!(
+            test.fixture
+                .daemon
+                .builds_in_prepared_sandbox
+                .lock()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_daemon_without_the_feature_gets_no_request_for_a_sandbox() {
+        let test = EarlyBuildTest::new().await;
+
+        run_early_build(&test).await;
+
+        assert_eq!(test.fixture.daemon.count("prepare_sandbox"), 0);
+    }
+
+    #[tokio::test]
+    async fn a_stopped_waiting_build_closes_the_connection_of_its_sandbox() {
+        for reply in [
+            SandboxPrepareReply::Prepared,
+            SandboxPrepareReply::NeverAnswers,
+        ] {
+            let test = EarlyBuildTest::with_daemon_that_prepares_sandboxes().await;
+            let daemon = &test.fixture.daemon;
+            *daemon.prepare_sandbox_reply.lock() = reply;
+            let (early, _sender) = early_inputs(C_OUT);
+            let mut updater = test.updater();
+            tokio::select! {
+                result = test.run(&mut updater, build_of_target_with_input(C_OUT), Some(early)) => {
+                    panic!("the job ended without its input: {result:?}")
+                }
+                () = async {
+                    while daemon.count("prepare_sandbox") == 0 {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                } => {}
+            }
+
+            wait_for_no_prepared_sandbox(daemon).await;
+            *daemon.prepare_sandbox_reply.lock() = SandboxPrepareReply::Prepared;
+            let _preparation = start_sandbox_preparation(&test).await;
+        }
+    }
+
+    async fn wait_for_prepared_sandbox(daemon: &FakeDaemon) {
+        while daemon.prepared_sandboxes.lock().is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    async fn wait_for_no_prepared_sandbox(daemon: &FakeDaemon) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !daemon.prepared_sandboxes.lock().is_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the daemon still holds a prepared sandbox");
+    }
+
+    async fn start_sandbox_preparation(test: &EarlyBuildTest) -> SandboxPreparation {
+        let drv_path = build_of_target_with_input(B_OUT).drv_path;
+        let store = &test.executor.store;
+        let preparation = store.prepare_sandbox_and_hold(drv_path, Default::default());
+        let daemon = &test.fixture.daemon;
+        tokio::time::timeout(Duration::from_secs(5), wait_for_prepared_sandbox(daemon))
+            .await
+            .expect("the daemon prepares a sandbox");
+        preparation
+    }
+
+    #[tokio::test]
+    async fn removes_unused_sandbox_after_build() {
+        let test = EarlyBuildTest::with_daemon_that_prepares_sandboxes().await;
+        let daemon = &test.fixture.daemon;
+        let (early, _sender) = early_inputs(C_OUT);
+        let mut updater = test.updater();
+        let mut run =
+            Box::pin(test.run(&mut updater, build_of_target_with_input(C_OUT), Some(early)));
+        tokio::select! {
+            result = &mut run => panic!("the job ended before its input was built: {result:?}"),
+            () = wait_for_prepared_sandbox(daemon) => {}
+        }
+
+        test.fixture.mark_store_path_valid(&target_output());
+        test.fixture.mark_store_path_valid(C_OUT);
+        test.executor
+            .worker_built_outputs
+            .record(vec![C_OUT.to_owned()]);
+
+        tokio::select! {
+            result = &mut run => panic!("the job ended before the commit: {result:?}"),
+            () = wait_for_no_prepared_sandbox(daemon) => {}
+        }
+        assert_eq!(test.build_requests(), 1);
+        assert_eq!(*daemon.builds_in_prepared_sandbox.lock(), [""; 0]);
+    }
+
+    #[tokio::test]
+    async fn successful_build_keeps_result_when_remove_request_unanswered() {
+        let test = EarlyBuildTest::with_daemon_that_prepares_sandboxes().await;
+        let daemon = &test.fixture.daemon;
+        let (early, sender) = early_inputs(C_OUT);
+        let mut updater = test.updater();
+        let mut run =
+            Box::pin(test.run(&mut updater, build_of_target_with_input(C_OUT), Some(early)));
+        tokio::select! {
+            result = &mut run => panic!("the job ended before its input was built: {result:?}"),
+            () = wait_for_prepared_sandbox(daemon) => {}
+        }
+
+        *daemon.prepare_sandbox_reply.lock() = SandboxPrepareReply::NeverAnswers;
+        test.fixture.mark_store_path_valid(C_OUT);
+        test.executor
+            .worker_built_outputs
+            .record(vec![C_OUT.to_owned()]);
+        commit(sender);
+
+        tokio::time::timeout(Duration::from_secs(10), run)
+            .await
+            .expect("the job waits for the removal of the sandbox")
+            .unwrap();
+        assert!(test.store_has_target().await);
+        assert_eq!(test.build_requests(), 1);
+        assert_eq!(daemon.builds_in_prepared_sandbox.lock().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn delete_outputs_after_waiting_build_closes_connection() {
+        let test = EarlyBuildTest::with_daemon_that_prepares_sandboxes().await;
+        test.stop_after_early_build().await;
+        test.executor.store.reset_connection_pool().await;
+        let preparation = start_sandbox_preparation(&test).await;
+        let daemon = &test.fixture.daemon;
+        let connection = *daemon.prepared_sandboxes.lock().keys().next().unwrap();
+        daemon.protect_path(connection, strip_store_prefix(&target_output()));
+
+        let store = &test.executor.store;
+        store
+            .delete_early_build_outputs(&[target_output()])
+            .await
+            .unwrap();
+
+        assert!(!test.target_in_daemon());
+        assert_eq!(daemon.count("collect_garbage"), 1);
+        let max_wait = Duration::from_secs(5);
+        let prepared = preparation.start_build_and_take_connection(max_wait).await;
+        assert!(prepared.is_none());
+        drop(start_sandbox_preparation(&test).await);
+    }
+
+    #[tokio::test]
+    async fn call_takes_connection_from_waiting_sandbox() {
+        let test = EarlyBuildTest::with_daemon_that_prepares_sandboxes().await;
+        let _preparation = start_sandbox_preparation(&test).await;
+        let store = &test.executor.store;
+        let used = try_join_all((1..TEST_STORE_CONNECTION_POOL_SIZE).map(|_| store.acquire()));
+        let _used = used.await.unwrap();
+        let daemon = &test.fixture.daemon;
+        assert_eq!(
+            daemon.open_connection_count(),
+            TEST_STORE_CONNECTION_POOL_SIZE
+        );
+
+        tokio::time::timeout(Duration::from_secs(5), store.acquire())
+            .await
+            .expect("the waiting build keeps its connection")
+            .unwrap();
+
+        wait_for_no_prepared_sandbox(daemon).await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while daemon.open_connection_count() > TEST_STORE_CONNECTION_POOL_SIZE {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the store has more connections than its pool allows");
+    }
+
+    #[tokio::test]
+    async fn a_closed_connection_leaves_the_build_without_a_prepared_sandbox() {
+        let test = EarlyBuildTest::with_daemon_that_prepares_sandboxes().await;
+        let prepared = start_sandbox_preparation(&test)
+            .await
+            .start_build_and_take_connection(Duration::from_secs(5))
+            .await
+            .unwrap();
+
+        test.fixture.daemon.close_connections.notify_waiters();
+
+        assert!(prepared.take_daemon_connection().await.is_none());
+        run_early_build(&test).await;
+    }
+
+    #[tokio::test]
+    async fn the_number_of_prepared_sandboxes_is_limited_and_free_again_after_use() {
+        let test = EarlyBuildTest::with_daemon_that_prepares_sandboxes().await;
+        let first = start_sandbox_preparation(&test).await;
+        let store = &test.executor.store;
+        let max_wait = Duration::from_secs(5);
+
+        let over_limit = store
+            .prepare_sandbox_and_hold(
+                build_of_target_with_input(C_OUT).drv_path,
+                Default::default(),
+            )
+            .start_build_and_take_connection(max_wait)
+            .await;
+        assert!(over_limit.is_none());
+        assert_eq!(test.fixture.daemon.count("prepare_sandbox"), 1);
+
+        drop(first);
+        wait_for_no_prepared_sandbox(&test.fixture.daemon).await;
+        let second = start_sandbox_preparation(&test).await;
+        assert!(
+            second
+                .start_build_and_take_connection(max_wait)
+                .await
+                .is_some()
         );
     }
 
