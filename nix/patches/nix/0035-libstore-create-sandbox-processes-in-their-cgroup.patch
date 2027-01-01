@@ -1,0 +1,214 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Dennis Wuitz <dennis.wuitz@wavelens.io>
+Date: Fri, 1 Jan 2027 07:09:22 +0100
+Subject: [PATCH] libstore: create sandbox processes in their cgroup
+
+Moving a process into a cgroup took 10 to 20 ms per build, depending on
+the host load, because that step had to wait for a kernel-wide lock.
+Sandbox processes now start directly in the build cgroup through
+clone3() (Linux 5.3) and the CLONE_INTO_CGROUP flag (Linux 5.7). If the
+kernel or a syscall filter refuses this call, the process starts outside
+the cgroup and moves there as before. Other errors fail the build.
+
+A failed or aborted build setup now also destroys the cgroup.
+Previously, the cgroup stayed behind.
+---
+ .../build/chroot-linux-derivation-builder.hh  |  3 ++
+ .../linux/build/linux-derivation-builder.cc   | 49 +++++++++++++++++--
+ src/libutil/include/nix/util/processes.hh     |  4 ++
+ src/libutil/unix/processes.cc                 | 15 ++++++
+ tests/nixos/cgroups/default.nix               | 10 ++++
+ 5 files changed, 76 insertions(+), 5 deletions(-)
+
+diff --git a/src/libstore/linux/build/chroot-linux-derivation-builder.hh b/src/libstore/linux/build/chroot-linux-derivation-builder.hh
+index a0cb629..9b529fd 100644
+--- a/src/libstore/linux/build/chroot-linux-derivation-builder.hh
++++ b/src/libstore/linux/build/chroot-linux-derivation-builder.hh
+@@ -29,6 +29,7 @@ struct ChrootLinuxDerivationBuilder : ChrootDerivationBuilder, LinuxDerivationBu
+      * The cgroup of the builder, if any.
+      */
+     std::optional<std::filesystem::path> cgroup;
++    bool createdCgroup = false;
+ 
+     ChrootLinuxDerivationBuilder(
+         std::shared_ptr<BuildingStore> store,
+@@ -58,6 +59,8 @@ struct ChrootLinuxDerivationBuilder : ChrootDerivationBuilder, LinuxDerivationBu
+ 
+     BuilderExit unprepareBuild() override;
+ 
++    void cleanupBuild(bool force) override;
++
+     void killSandbox(bool getStats) override;
+ 
+     void addDependencyImpl(const StorePath & path) override;
+diff --git a/src/libstore/linux/build/linux-derivation-builder.cc b/src/libstore/linux/build/linux-derivation-builder.cc
+index 36d8f55..15fee08 100644
+--- a/src/libstore/linux/build/linux-derivation-builder.cc
++++ b/src/libstore/linux/build/linux-derivation-builder.cc
+@@ -517,6 +517,7 @@ void ChrootLinuxDerivationBuilder::prepareSandbox()
+     if (cgroup) {
+         if (mkdir(cgroup->c_str(), 0755) != 0)
+             throw SysError("creating cgroup %s", PathFmt(*cgroup));
++        createdCgroup = true;
+         chownToBuilder(*cgroup);
+         chownToBuilder(*cgroup / "cgroup.procs");
+         chownToBuilder(*cgroup / "cgroup.threads");
+@@ -524,6 +525,11 @@ void ChrootLinuxDerivationBuilder::prepareSandbox()
+     }
+ }
+ 
++static bool clone3CgroupRefused(int errNo)
++{
++    return errNo == ENOSYS || errNo == E2BIG || errNo == EINVAL || errNo == EPERM;
++}
++
+ void ChrootLinuxDerivationBuilder::startChild()
+ {
+     RunChildArgs args{
+@@ -599,9 +605,28 @@ void ChrootLinuxDerivationBuilder::startChild()
+             if (usingUserNamespace)
+                 options.cloneFlags |= CLONE_NEWUSER;
+ 
+-            pid_t child = startProcess([this, args = std::move(args)]() { runChild(std::move(args)); }, options);
++            auto runSandbox = [this, args = std::move(args)]() { runChild(std::move(args)); };
++            pid_t child = unix::INVALID_PID;
++
++            if (cgroup) {
++                AutoCloseFD cgroupDirectory = open(cgroup->c_str(), O_PATH | O_DIRECTORY | O_CLOEXEC);
++                if (!cgroupDirectory)
++                    throw SysError("opening cgroup %s", PathFmt(*cgroup));
++                options.cgroupDirectoryFd = cgroupDirectory.get();
++                try {
++                    child = startProcess(runSandbox, options);
++                } catch (SysError & e) {
++                    if (!clone3CgroupRefused(e.errNo))
++                        throw;
++                }
++                options.cgroupDirectoryFd = INVALID_DESCRIPTOR;
++            }
++
++            bool createdInCgroup = child != unix::INVALID_PID;
++            if (!createdInCgroup)
++                child = startProcess(runSandbox, options);
+ 
+-            writeFull(sendPid.writeSide.get(), fmt("%d\n", child));
++            writeFull(sendPid.writeSide.get(), fmt("%d %d\n", child, createdInCgroup));
+             _exit(0);
+         } catch (...) {
+             handleChildException(true);
+@@ -637,8 +662,9 @@ void ChrootLinuxDerivationBuilder::startChild()
+ 
+     FdSource sendPidSource(sendPid.readSide.get());
+     auto ss = tokenizeString<std::vector<std::string>>(sendPidSource.readLine());
+-    assert(ss.size() == 1);
++    assert(ss.size() == 2);
+     pid = string2Int<pid_t>(ss[0]).value();
++    bool createdInCgroup = ss[1] == "1";
+     auto thisProcPath = procPath / std::to_string(static_cast<pid_t>(pid));
+ 
+     if (usingUserNamespace) {
+@@ -693,8 +719,9 @@ void ChrootLinuxDerivationBuilder::startChild()
+             throw SysError("getting sandbox user namespace");
+     }
+ 
+-    /* Move the child into its own cgroup. */
+-    if (cgroup)
++    /* Moving a process into a cgroup waits for a kernel-wide lock. Only move the child if the helper could not create
++       it in the cgroup. */
++    if (cgroup && !createdInCgroup)
+         writeFile(*cgroup / "cgroup.procs", fmt("%d", (pid_t) pid));
+ 
+     /* Signal the builder that we've updated its user namespace. */
+@@ -962,6 +989,18 @@ BuilderExit ChrootLinuxDerivationBuilder::unprepareBuild()
+     return UnixDerivationBuilderImpl::unprepareBuild();
+ }
+ 
++void ChrootLinuxDerivationBuilder::cleanupBuild(bool force)
++{
++    try {
++        if (createdCgroup)
++            linux::destroyCgroup(*cgroup);
++    } catch (...) {
++        ignoreExceptionInDestructor();
++    }
++
++    ChrootDerivationBuilder::cleanupBuild(force);
++}
++
+ void ChrootLinuxDerivationBuilder::killSandbox(bool getStats)
+ {
+     using namespace linux;
+diff --git a/src/libutil/include/nix/util/processes.hh b/src/libutil/include/nix/util/processes.hh
+index 272df81..9e5a10c 100644
+--- a/src/libutil/include/nix/util/processes.hh
++++ b/src/libutil/include/nix/util/processes.hh
+@@ -121,6 +121,10 @@ struct ProcessOptions
+      * use clone() with the specified flags (Linux only)
+      */
+     int cloneFlags = 0;
++    /**
++     * start the process in the cgroup of this directory, requires `cloneFlags` (Linux only)
++     */
++    Descriptor cgroupDirectoryFd = INVALID_DESCRIPTOR;
+ };
+ 
+ #ifndef _WIN32
+diff --git a/src/libutil/unix/processes.cc b/src/libutil/unix/processes.cc
+index 0fd167f..f525231 100644
+--- a/src/libutil/unix/processes.cc
++++ b/src/libutil/unix/processes.cc
+@@ -28,8 +28,10 @@
+ #endif
+ 
+ #ifdef __linux__
++#  include <linux/sched.h>
+ #  include <sys/prctl.h>
+ #  include <sys/mman.h>
++#  include <sys/syscall.h>
+ #endif
+ 
+ #include "util-unix-config-private.hh"
+@@ -297,6 +299,19 @@ pid_t startProcess(fun<void()> processMain, const ProcessOptions & options)
+         // Not supported, since then we don't know when to free the stack.
+         assert(!(options.cloneFlags & CLONE_VM));
+ 
++        if (options.cgroupDirectoryFd != INVALID_DESCRIPTOR) {
++            struct clone_args args = {};
++            args.flags = (options.cloneFlags & ~CSIGNAL) | CLONE_INTO_CGROUP;
++            args.exit_signal = options.cloneFlags & CLONE_PARENT ? 0 : SIGCHLD;
++            args.cgroup = options.cgroupDirectoryFd;
++            pid = ::syscall(SYS_clone3, &args, sizeof(args));
++            if (pid == 0)
++                wrapper();
++            if (pid == INVALID_PID)
++                throw SysError("unable to start a process in a cgroup");
++            return pid;
++        }
++
+         size_t stackSize = 1 * 1024 * 1024;
+         auto stack = static_cast<char *>(
+             mmap(0, stackSize, PROT_WRITE | PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS | MAP_STACK, -1, 0));
+diff --git a/tests/nixos/cgroups/default.nix b/tests/nixos/cgroups/default.nix
+index 23f9504..97f5378 100644
+--- a/tests/nixos/cgroups/default.nix
++++ b/tests/nixos/cgroups/default.nix
+@@ -48,6 +48,16 @@
+       # Check controllers.
+       host.succeed(f'[ -n "$(cat {service}/cgroup.subtree_control)" ]')
+       host.succeed(f'[ -n "$(cat {service}/nix-build@*/memory.peak)" ]')
++
++      # Check that an aborted build leaves no cgroup behind.
++      host.succeed("pkill -x nix")
++      host.succeed(f"while [ -e {service}/nix-build@* ]; do sleep 1; done", timeout=30)
++
++      # Check that a build whose process cannot be created leaves no cgroup behind.
++      host.succeed("sysctl user.max_net_namespaces=0")
++      output = host.fail("NIX_REMOTE=daemon nix build --auto-allocate-uids --file ${./hang.nix} 2>&1")
++      assert "No space left on device" in output, output
++      host.fail(f"ls -d {service}/nix-build@*")
+     '';
+ 
+ }
+-- 
+2.56.1
+
