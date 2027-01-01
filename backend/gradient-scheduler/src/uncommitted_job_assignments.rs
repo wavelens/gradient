@@ -86,6 +86,29 @@ impl UncommittedJobAssignments {
             .filter_map(|job_id| self.assignments_by_job_id.get(job_id))
     }
 
+    pub fn uncommitted_indirect_input_paths(
+        &self,
+        worker: &str,
+        inputs: &[DerivationId],
+    ) -> HashSet<String> {
+        let waiting_builds: HashMap<DerivationId, &UncommittedJobAssignment> = self
+            .early_assignments_for_worker(worker)
+            .filter_map(|waiting| Some((waiting.derivation()?, waiting)))
+            .collect();
+        let mut visited = HashSet::new();
+        let mut inputs = inputs.to_vec();
+        let mut paths = HashSet::new();
+        while let Some(input) = inputs.pop() {
+            if visited.insert(input)
+                && let Some(waiting) = waiting_builds.get(&input)
+            {
+                paths.extend(waiting.uncommitted_input_paths.iter().cloned());
+                inputs.extend(&waiting.pending_inputs);
+            }
+        }
+        paths
+    }
+
     pub fn take_assignments_for_input(
         &mut self,
         input: DerivationId,

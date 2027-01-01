@@ -9,7 +9,7 @@ use std::time::Duration;
 use gradient_db::status::build_change;
 use gradient_entity::build::BuildStatus;
 use gradient_entity::evaluation::EvaluationStatus;
-use gradient_entity::ids::{DispatchedJobId, EvaluationId};
+use gradient_entity::ids::{CacheId, DispatchedJobId, EvaluationId};
 use gradient_entity::transition::Transition;
 use gradient_fixtures::shape::{Shape, shape};
 use gradient_graph::{NarCommit, NarCommitContent};
@@ -178,6 +178,49 @@ async fn step_assigned_only_direct_input_paths() {
             .zip([(A_OUT, "a"), (B_OUT, "b"), (C_OUT, "c"), (D_OUT, "d")])
     {
         assert_eq!(step.uncommitted_input_paths(), [store_path(out, name)]);
+    }
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn no_assigned_build_downloads_user_uploaded_outputs() {
+    let mut shape = chain_shape(EvaluationId::now_v7())
+        .evaluation(EvaluationId::now_v7())
+        .into_cache(CacheId::now_v7())
+        .cached_path(B_OUT, "b")
+        .mark_uploaded_by_user();
+    for (input, (out, name)) in [((B_OUT, "b"), (C_OUT, "c")), ((C_OUT, "c"), (D_OUT, "d"))] {
+        shape = shape
+            .cached_path(out, name)
+            .references(&[input])
+            .mark_uploaded_by_user();
+    }
+    let case = SchedulerCase::start(shape).await;
+    super::claims::send_three_core_averages(&case).await;
+    case.connect(W1, w_all().slots(1).cpus(8)).await;
+    start_first_build(&case, W1, 1).await;
+    report_output(&case, W1, A, A_OUT).await;
+    wait_until_assigned(&case, W1, N).await;
+    case.install_worker_local_store_bloom_filter(W1, &["0".repeat(32).as_str()])
+        .await;
+
+    let sent = case.process_queued_dispatch(W1).await;
+
+    assert_eq!(sent.len(), 4, "B, C, D and N");
+    for step in &sent {
+        let downloads: Vec<&str> = step
+            .input_closure_rows
+            .iter()
+            .filter(|row| row.derivation.is_none())
+            .map(|row| row.hash.as_str())
+            .collect();
+        assert!(
+            [A_OUT, B_OUT, C_OUT, D_OUT]
+                .iter()
+                .all(|out| !downloads.contains(out)),
+            "{} downloads {downloads:?}",
+            step.job_id()
+        );
     }
     case.finish().await;
 }

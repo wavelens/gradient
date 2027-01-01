@@ -609,6 +609,7 @@ pub enum DispatchAction {
     ClaimAndAssign,
     UncommittedInputAssignment {
         uncommitted_input_paths: Vec<String>,
+        uncommitted_indirect_input_paths: HashSet<String>,
     },
     EarlyAssignmentInputsCommitted {
         committed_input_paths: Vec<String>,
@@ -630,6 +631,7 @@ impl Assignment {
             | DispatchAction::EarlyAssignmentInputsCommitted { .. } => &[],
             DispatchAction::UncommittedInputAssignment {
                 uncommitted_input_paths,
+                ..
             } => uncommitted_input_paths,
         }
     }
