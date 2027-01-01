@@ -4,10 +4,11 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeSet, VecDeque};
 use std::sync::Arc;
 
 use anyhow::{Result, ensure};
+use futures::future::try_join_all;
 use gradient_derivation::Derivation;
 use gradient_util::nix_hash::normalize_nar_hash;
 use gradient_util::store_path::nix_store_path;
@@ -132,6 +133,9 @@ impl JobExecutor {
                         None
                     })
             {
+                for path in uncommitted {
+                    gc_handles.push(self.gcroots.add(path).await);
+                }
                 tokio::select! {
                     biased;
                     () = self.worker_built_outputs.wait_for_all(uncommitted) => {}
@@ -140,11 +144,11 @@ impl JobExecutor {
                     }
                 }
                 if committed_inputs.is_none()
-                    && let Ok(input_gc_handles) = self
+                    && self
                         .check_and_record_uncommitted_inputs(uncommitted, &reserved.claim)
                         .await
+                        .is_ok()
                 {
-                    gc_handles.extend(input_gc_handles);
                     return self
                         .build_and_wait_for_inputs_committed(
                             build,
@@ -206,6 +210,7 @@ impl JobExecutor {
             inputs.extend(untrusted_outputs.uncommitted_input_hashes(path)?);
         }
         if inputs.is_empty() {
+            untrusted_outputs.remove_store_paths(&outputs);
             return Ok(());
         }
         let committed: BTreeSet<(String, String)> = updater
@@ -260,25 +265,19 @@ impl JobExecutor {
         &self,
         store_paths: &[String],
         claim: &EarlyBuildOutputClaim,
-    ) -> Result<Vec<GcRootHandle>> {
-        let mut gc_handles = Vec::new();
-        for path in store_paths {
-            gc_handles.push(self.gcroots.add(path).await);
-        }
-        let valid = self.store.query_valid_early_build_inputs(store_paths);
-        ensure!(valid.await?.len() == store_paths.len());
-        let mut hashes = BTreeMap::new();
-        for path in store_paths {
-            hashes.extend(
-                self.store
-                    .untrusted_outputs
-                    .uncommitted_input_hashes(path)?,
-            );
-            let nar_hash = normalize_nar_hash(&self.store.nar_hash(path).await?);
-            hashes.insert(nix_store_path(path), nar_hash);
-        }
-        claim.save_input_nar_hashes(hashes).await?;
-        Ok(gc_handles)
+    ) -> Result<()> {
+        let nar_hashes = try_join_all(store_paths.iter().map(async |path| {
+            let nar_hash = self.store.nar_hash(path).await?;
+            anyhow::Ok((nix_store_path(path), normalize_nar_hash(&nar_hash)))
+        }));
+        let (valid, nar_hashes) = tokio::try_join!(
+            self.store.query_valid_early_build_inputs(store_paths),
+            nar_hashes,
+        )?;
+        ensure!(valid.len() == store_paths.len());
+        claim
+            .save_input_nar_hashes(nar_hashes.into_iter().collect())
+            .await
     }
 
     async fn build_and_wait_for_inputs_committed(
@@ -363,6 +362,11 @@ impl JobExecutor {
             if same_content != Some(true) {
                 return Err(ReturnJobError::InputContentMismatch(path.clone()));
             }
+            if let Some(nar_hash) = committed_hash {
+                self.store
+                    .untrusted_outputs
+                    .remove_committed_input(path, &normalize_nar_hash(nar_hash));
+            }
         }
         Ok(())
     }
@@ -374,6 +378,7 @@ pub(crate) mod tests {
     use crate::compiler_cache::RustOutputFolder;
     use crate::executor::failure::wire_failure;
     use crate::executor::timeline::JobTimeline;
+    use crate::nix::worker_gc_roots::tests::sorted_gc_root_symlink_targets;
     use crate::proto::prefetch::multi_nar_tests::{
         B_OUT, BuildReply, C_OUT, PrefetchTestFixture, SMALL, drv_file,
         make_nar_with_cache_metadata, start_fake_daemon_and_updater, store_path,
@@ -383,6 +388,7 @@ pub(crate) mod tests {
     use gradient_wire::messages::{BuildFailureKind, DerivationOutput};
     use gradient_wire::types::{CompileCache, ComputeJob, ComputeStep, JobUpdateKind};
     use sha2::{Digest as _, Sha256};
+    use std::collections::BTreeMap;
     use std::sync::atomic::Ordering;
     use std::time::Duration;
     use tokio::sync::Notify;
@@ -754,6 +760,47 @@ pub(crate) mod tests {
         run.await.unwrap();
         assert_eq!(test.build_requests(), 1);
         assert!(test.store_has_target().await);
+    }
+
+    #[tokio::test]
+    async fn gc_root_of_uncommitted_input_exists_during_wait() {
+        let test = EarlyBuildTest::new().await;
+        test.fixture.mark_store_path_valid(C_OUT);
+        let (early, sender) = early_inputs(C_OUT);
+        let mut updater = test.updater();
+        let mut run =
+            Box::pin(test.run(&mut updater, build_of_target_with_input(C_OUT), Some(early)));
+        tokio::select! {
+            result = &mut run => panic!("the job ended before the commit: {result:?}"),
+            () = tokio::time::sleep(Duration::from_millis(200)) => {}
+        }
+        let roots = sorted_gc_root_symlink_targets(test.gcroots.path());
+        assert!(roots.contains(&C_OUT.into()), "{roots:?}");
+        assert_eq!(test.build_requests(), 0);
+
+        let built_outputs = &test.executor.worker_built_outputs;
+        built_outputs.record(vec![C_OUT.to_owned()]);
+        tokio::select! {
+            result = &mut run => panic!("the job ended before the commit: {result:?}"),
+            () = test.wait_for_target_in_daemon(true) => {}
+        }
+        commit(sender);
+    }
+
+    #[tokio::test]
+    async fn stopped_build_outputs_reused_when_inputs_committed_elsewhere() {
+        let test = EarlyBuildTest::new().await;
+        test.stop_after_early_build().await;
+        let input = make_nar_with_cache_metadata(B_OUT, SMALL).0;
+        test.executor
+            .verify_committed_inputs(&[B_OUT.to_owned()], &[input])
+            .await
+            .unwrap();
+
+        test.run_after_commit().await.unwrap();
+
+        assert!(test.store_has_target().await);
+        assert_eq!(test.build_requests(), 1);
     }
 
     #[tokio::test]

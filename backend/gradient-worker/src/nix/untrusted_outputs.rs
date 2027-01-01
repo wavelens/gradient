@@ -90,16 +90,17 @@ impl UntrustedOutputs {
         &self,
         store_path: &str,
     ) -> Result<BTreeMap<String, String>> {
-        match self
-            .inner
-            .outputs
-            .lock()
-            .get(strip_store_prefix(store_path))
-        {
-            None => Ok(BTreeMap::new()),
-            Some(output) => output.uncommitted_input_hashes.clone().with_context(|| {
-                format!("an early build on this worker did not record the content of the inputs of {store_path}")
-            }),
+        find_uncommitted_input_hashes(&self.inner.outputs.lock(), store_path)
+    }
+
+    pub(crate) fn remove_committed_input(&self, store_path: &str, nar_hash: &str) {
+        let store_path = nix_store_path(store_path);
+        for output in self.inner.outputs.lock().values_mut() {
+            if let Some(hashes) = &mut output.uncommitted_input_hashes
+                && hashes.get(&store_path).is_some_and(|hash| hash == nar_hash)
+            {
+                hashes.remove(&store_path);
+            }
         }
     }
 
@@ -214,6 +215,18 @@ impl UntrustedOutputs {
     }
 }
 
+fn find_uncommitted_input_hashes(
+    known: &HashMap<String, OutputState>,
+    store_path: &str,
+) -> Result<BTreeMap<String, String>> {
+    match known.get(strip_store_prefix(store_path)) {
+        None => Ok(BTreeMap::new()),
+        Some(output) => output.uncommitted_input_hashes.clone().with_context(|| {
+            format!("an early build on this worker did not record the content of the inputs of {store_path}")
+        }),
+    }
+}
+
 fn find_unused_early_build_outputs(
     known: &HashMap<String, OutputState>,
     store_paths: &[String],
@@ -255,16 +268,27 @@ pub(crate) struct EarlyBuildOutputClaim {
 impl EarlyBuildOutputClaim {
     pub(crate) async fn save_input_nar_hashes(
         &self,
-        hashes: BTreeMap<String, String>,
+        direct_inputs: BTreeMap<String, String>,
     ) -> Result<()> {
         let inner = &self.outputs.inner;
-        let content = serde_json::to_vec(&hashes)?;
-        for name in &self.names {
-            if let Some(dir) = &inner.dir {
-                fs::write(dir.join(name), &content).await?;
+        let hashes = {
+            let mut known = inner.outputs.lock();
+            let mut hashes = BTreeMap::new();
+            for store_path in direct_inputs.keys() {
+                hashes.extend(find_uncommitted_input_hashes(&known, store_path)?);
             }
-            if let Some(output) = inner.outputs.lock().get_mut(name) {
-                output.uncommitted_input_hashes = Some(hashes.clone());
+            hashes.extend(direct_inputs);
+            for name in &self.names {
+                if let Some(output) = known.get_mut(name) {
+                    output.uncommitted_input_hashes = Some(hashes.clone());
+                }
+            }
+            hashes
+        };
+        let content = serde_json::to_vec(&hashes)?;
+        if let Some(dir) = &inner.dir {
+            for name in &self.names {
+                fs::write(dir.join(name), &content).await?;
             }
         }
         Ok(())
@@ -437,6 +461,37 @@ mod tests {
         drop(outputs.claim(&paths()).await.unwrap());
         assert!(outputs.uncommitted_input_hashes(OUTPUT).is_err());
         assert!(open().uncommitted_input_hashes(OUTPUT).is_err());
+    }
+
+    #[tokio::test]
+    async fn commit_with_recorded_hash_drops_indirect_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let outputs = UntrustedOutputs::open(dir.path().to_owned()).unwrap();
+        let [first, second, third] =
+            ["1", "2", "3"].map(|digit| format!("/nix/store/{}-step", digit.repeat(32)));
+        let hash_of = |path: &String, hash: &str| BTreeMap::from([(path.clone(), hash.to_owned())]);
+        let build_of_second = outputs.claim(std::slice::from_ref(&second)).await.unwrap();
+        let used_by_second = hash_of(&first, "sha256:one");
+        build_of_second
+            .save_input_nar_hashes(used_by_second)
+            .await
+            .unwrap();
+        let build_of_third = outputs.claim(std::slice::from_ref(&third)).await.unwrap();
+        let used_by_third = hash_of(&second, "sha256:two");
+        build_of_third
+            .save_input_nar_hashes(used_by_third.clone())
+            .await
+            .unwrap();
+        let recorded = || outputs.uncommitted_input_hashes(&third).unwrap();
+        assert_eq!(recorded().len(), 2);
+
+        outputs.remove_committed_input(&first, "sha256:other");
+        assert_eq!(recorded().len(), 2);
+        outputs.remove_committed_input(&first, "sha256:one");
+        assert_eq!(recorded(), used_by_third);
+
+        let restarted = UntrustedOutputs::open(dir.path().to_owned()).unwrap();
+        assert_eq!(restarted.uncommitted_input_hashes(&third).unwrap().len(), 2);
     }
 
     #[tokio::test]
