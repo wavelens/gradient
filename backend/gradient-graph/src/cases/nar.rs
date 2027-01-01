@@ -36,7 +36,9 @@ use super::{
     commit_of, drv, drv_nar, nar, reported_output, together, transactions_writing, with_attr,
     with_output, with_verified_content_from_nar_bytes,
 };
-use crate::messages::{NarCommit, NarCommitContent, QueuedBuildOutput, StoredContentProducer};
+use crate::messages::{
+    NarCommit, NarCommitContent, NarCommitted, QueuedBuildOutput, StoredContentProducer,
+};
 use gradient_util::telemetry::metric::GRAPH_TRANSACTION_MS;
 
 fn chain_with_b_building(evaluation: EvaluationId) -> Shape {
@@ -1932,6 +1934,117 @@ async fn create_build_output_commits(
         commits.push(commit);
     }
     commits
+}
+
+async fn start_fake_s3_head_response(
+    response: wiremock::ResponseTemplate,
+) -> (wiremock::MockServer, gradient_storage::NarStore) {
+    let server = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::method("HEAD"))
+        .respond_with(response)
+        .mount(&server)
+        .await;
+    let store = gradient_storage::NarStore::s3(
+        "bucket",
+        "us-east-1",
+        Some(&server.uri()),
+        Some("key"),
+        Some("secret"),
+        "",
+        false,
+        gradient_storage::S3Timeouts::default(),
+    )
+    .expect("the S3 store opens");
+    (server, store)
+}
+
+async fn commit_uploaded_nar(
+    case: &Case,
+    nar_storage: gradient_storage::NarStore,
+    commit: NarCommit,
+) -> anyhow::Result<NarCommitted> {
+    let mut ctx = case.ctx.clone();
+    ctx.storage.nar_storage = nar_storage;
+    let (reply, answer) = tokio::sync::oneshot::channel();
+    let queued = vec![(commit, reply.into())];
+    let left = crate::writer::commit_queued_nar_uploads(&ctx, None, queued).await;
+    assert_eq!(left.len(), 0);
+    answer.await.expect("a reply")
+}
+
+async fn count_cached_output_rows(case: &Case) -> (usize, usize) {
+    let hash = test_output_hash(0);
+    let records = format!("SELECT id::text FROM cached_path WHERE hash = '{hash}'");
+    let signatures = format!(
+        "SELECT s.id::text FROM cached_path_signature s \
+         JOIN cached_path p ON p.id = s.cached_path WHERE p.hash = '{hash}'"
+    );
+    (
+        case.db.texts(&records).await.len(),
+        case.db.texts(&signatures).await.len(),
+    )
+}
+
+#[tokio::test]
+async fn missing_or_error_object_writes_nothing() {
+    let e1 = EvaluationId::now_v7();
+    let cache = gradient_entity::ids::CacheId::now_v7();
+    let case = Case::start(shape_with_stored_dependency_and_builders(e1, cache, 1)).await;
+    let commits = create_build_output_commits(&case, e1, 1).await;
+    for (status, expected) in [
+        (404, "didn't exist in storage"),
+        (403, "The storage gave no answer"),
+    ] {
+        let response = wiremock::ResponseTemplate::new(status);
+        let (_server, storage) = start_fake_s3_head_response(response).await;
+        let refused = commit_uploaded_nar(&case, storage, commits[0].clone())
+            .await
+            .expect_err("storage did not confirm the object");
+        assert!(refused.to_string().contains(expected), "{refused:#}");
+        assert_eq!(count_cached_output_rows(&case).await, (0, 0));
+    }
+    case.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn slow_existence_check_releases_locks_and_connection_until_answer() {
+    let e1 = EvaluationId::now_v7();
+    let cache = gradient_entity::ids::CacheId::now_v7();
+    let case = Case::start(shape_with_stored_dependency_and_builders(e1, cache, 1)).await;
+    let commits = create_build_output_commits(&case, e1, 1).await;
+    let storage_delay = Duration::from_secs(4);
+    let response = wiremock::ResponseTemplate::new(200)
+        .insert_header("ETag", "\"1\"")
+        .insert_header("Content-Length", "1")
+        .insert_header("Last-Modified", "Thu, 01 Jan 2026 00:00:00 GMT")
+        .set_delay(storage_delay);
+    let (server, storage) = start_fake_s3_head_response(response).await;
+
+    let start = std::time::Instant::now();
+    let commit = commit_uploaded_nar(&case, storage, commits[0].clone());
+    let other_work_on_the_database = async {
+        while server.received_requests().await.unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(storage_delay / 2).await;
+        let open_transactions = "SELECT pid::text FROM pg_stat_activity \
+             WHERE datname = current_database() AND xact_start IS NOT NULL \
+             AND pid <> pg_backend_pid()";
+        assert_eq!(case.db.texts(open_transactions).await.len(), 0);
+        case.db
+            .execute(
+                "DO $$ BEGIN LOCK TABLE cached_path, derivation_build \
+                 IN ACCESS EXCLUSIVE MODE NOWAIT; END $$",
+            )
+            .await;
+        assert_eq!(count_cached_output_rows(&case).await, (0, 0));
+        assert!(start.elapsed() < storage_delay, "storage still hangs");
+    };
+    let (committed, ()) = tokio::join!(commit, other_work_on_the_database);
+
+    committed.expect("the late answer confirms the object");
+    assert_eq!(count_cached_output_rows(&case).await, (1, 1));
+    case.finish().await;
 }
 
 #[tokio::test]

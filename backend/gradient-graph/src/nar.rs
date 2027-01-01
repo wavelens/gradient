@@ -581,22 +581,23 @@ pub(crate) fn after_commit(ctx: &DbContext, committed: &NarCommitted, store_path
     });
 }
 
+pub(crate) fn uploaded_nar_storage_keys(commits: &[NarCommit]) -> impl Iterator<Item = String> {
+    commits.iter().filter_map(|commit| {
+        let NarCommitContent::ServerComputedNarAndCompressedFileHashesAndSizes(facts) =
+            &commit.content
+        else {
+            return None;
+        };
+        let sp = StorePath::parse_stored(&commit.store_path).ok()?;
+        Some(facts.object_storage_key_for_store_path_hash_and_compressed_file_sha256(sp.hash()))
+    })
+}
+
 pub(crate) async fn find_object_keys_in_storage_at_batch_start(
     ctx: &DbContext,
     commits: &[NarCommit],
 ) -> UploadKeyExistence {
-    let keys = commits
-        .iter()
-        .filter_map(|commit| {
-            let NarCommitContent::ServerComputedNarAndCompressedFileHashesAndSizes(facts) =
-                &commit.content
-            else {
-                return None;
-            };
-            let sp = StorePath::parse_stored(&commit.store_path).ok()?;
-            Some(facts.object_storage_key_for_store_path_hash_and_compressed_file_sha256(sp.hash()))
-        })
-        .collect();
+    let keys = uploaded_nar_storage_keys(commits).collect();
     let nar_storage = &ctx.storage.nar_storage;
     find_existing_keys(keys, |key| async move {
         let found = nar_storage.exists(&key).await;

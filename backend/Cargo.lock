@@ -3082,6 +3082,7 @@ dependencies = [
  "tokio-util",
  "tracing",
  "uuid",
+ "wiremock",
  "zstd 0.14.3",
 ]
 
