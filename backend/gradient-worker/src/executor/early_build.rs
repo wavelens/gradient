@@ -26,6 +26,7 @@ use crate::proto::prefetch;
 
 use super::build::{self, LocalBuildResult, ParsedDerivation};
 use super::failure::ReturnJobError;
+use super::upload::OutputUploadState;
 use super::{AbortSignal, JobExecutor, failure, named_outputs};
 
 const MAX_REMEMBERED_OUTPUT_PATHS: usize = 1024;
@@ -118,6 +119,7 @@ impl JobExecutor {
         abort: &mut AbortSignal,
         early_inputs: Option<EarlyBuildInputs>,
         gc_handles: &mut Vec<GcRootHandle>,
+        output_upload: &mut OutputUploadState,
     ) -> Result<Option<LocalBuildResult>> {
         if let Some(mut early_inputs) = early_inputs {
             let uncommitted = &early_inputs.uncommitted_input_paths;
@@ -149,16 +151,18 @@ impl JobExecutor {
                         .await
                         .is_ok()
                 {
-                    return self
+                    let built = self
                         .build_and_wait_for_inputs_committed(
                             build,
                             updater,
                             abort,
-                            reserved,
+                            reserved.claim,
                             early_inputs,
-                            gc_handles,
+                            output_upload,
                         )
-                        .await;
+                        .await?;
+                    gc_handles.extend(reserved.gc_handles);
+                    return Ok(built);
                 }
             }
             let committed = match committed_inputs {
@@ -285,9 +289,9 @@ impl JobExecutor {
         build: &BuildSpec,
         updater: &JobUpdater,
         abort: &mut AbortSignal,
-        reserved: ReservedOutputs,
+        claim: EarlyBuildOutputClaim,
         early_inputs: EarlyBuildInputs,
-        gc_handles: &mut Vec<GcRootHandle>,
+        output_upload: &mut OutputUploadState,
     ) -> Result<Option<LocalBuildResult>> {
         let EarlyBuildInputs {
             uncommitted_input_paths,
@@ -318,6 +322,13 @@ impl JobExecutor {
                             self.locally_built_unuploaded_derivations
                                 .record_built_derivation(&build.drv_path, Some(built.metrics.clone()));
                             updater.report_end_of_early_build().await?;
+                            output_upload.start_upload(
+                                Arc::clone(&self.store),
+                                &build.build_id,
+                                built.output_paths(),
+                                updater,
+                                abort,
+                            );
                         }
                         Ok(_) => {}
                         Err(_) => updater.report_early_build_failure().await?,
@@ -338,8 +349,7 @@ impl JobExecutor {
                 }
             }
         };
-        gc_handles.extend(reserved.gc_handles);
-        reserved.claim.commit_inputs();
+        claim.commit_inputs();
         Ok(result.built_now.then_some(result))
     }
 
@@ -376,6 +386,7 @@ impl JobExecutor {
 pub(crate) mod tests {
     use super::*;
     use crate::compiler_cache::RustOutputFolder;
+    use crate::executor::compute::tests::store_path_from_process_maps;
     use crate::executor::failure::wire_failure;
     use crate::executor::timeline::JobTimeline;
     use crate::nix::worker_gc_roots::tests::sorted_gc_root_symlink_targets;
@@ -709,6 +720,154 @@ pub(crate) mod tests {
                 server.cache_query_paths().contains(&target_output())
             }) => {}
         }
+    }
+
+    struct RunningUploadJob {
+        test: EarlyBuildTest,
+        commit: oneshot::Sender<Vec<CachedPath>>,
+        job: tokio::task::JoinHandle<Result<()>>,
+        timeline: Arc<JobTimeline>,
+    }
+
+    impl RunningUploadJob {
+        #[expect(clippy::disallowed_methods, reason = "the test awaits the job by hand")]
+        async fn start(protocol: u16) -> Self {
+            let test = EarlyBuildTest::with_server_protocol(protocol).await;
+            let output = store_path_from_process_maps("/libc.so");
+            let nar_hash = make_nar_with_cache_metadata(&output, SMALL).0.nar_hash;
+            test.fixture.set_nar_hash(&output, &nar_hash.unwrap());
+            let input_drv = drv_file("input", B_OUT, &[], &[]);
+            let target = drv_file("target", &output, &[&input_drv.path], &[]);
+            test.set_reply(
+                &target.path,
+                BuildReply {
+                    output: output.clone(),
+                    ..BuildReply::default()
+                },
+            );
+            let mut build = build_of_target_with_input(B_OUT);
+            build.drv_path = target.path;
+            build.drv_bytes = Some(target.drv_bytes);
+            build.outputs[0].path = output;
+            let mut job = compute_job(build);
+            job.steps = ComputeStep::BUILD_JOB.into();
+            let (early, commit) = early_inputs(B_OUT);
+            let mut updater = test.updater();
+            let timeline = Arc::clone(&updater.timeline);
+            let executor = test.executor.clone();
+            let job = tokio::spawn(async move {
+                let abort = AbortSignal::never();
+                executor
+                    .execute_compute_job(job, &mut updater, abort, Some(early))
+                    .await
+            });
+            test.wait_for_received_build_requests(1).await;
+            Self {
+                test,
+                commit,
+                job,
+                timeline,
+            }
+        }
+
+        async fn wait_for_uploads(&self, count: usize) {
+            let server = &self.test.fixture.server;
+            server
+                .wait_for_message_condition(|server| server.count("UploadFinished") >= count)
+                .await;
+        }
+
+        fn updates(&self) -> Vec<&'static str> {
+            let sent = self.test.fixture.server.sent_job_update_kinds();
+            let updates = sent[UPDATES_OF_A_BUILD..].iter();
+            updates.map(JobUpdateKind::variant_name).collect()
+        }
+    }
+
+    #[tokio::test]
+    async fn the_output_is_uploaded_before_the_commit_and_the_job_ends_after_the_output_report() {
+        let running = RunningUploadJob::start(*PROTO_VERSIONS.end()).await;
+        running.wait_for_uploads(1).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(running.updates(), ["Stage"]);
+        assert_eq!(running.test.fixture.server.count("BuildProgress"), 0);
+
+        let server = Arc::clone(&running.test.fixture.server);
+        let timeline = Arc::clone(&running.timeline);
+        commit(running.commit);
+        running.job.await.unwrap().unwrap();
+
+        assert_eq!(server.count("UploadRequest"), 1);
+        let updates = server.sent_job_update_kinds().split_off(UPDATES_OF_A_BUILD);
+        assert!(
+            matches!(
+                updates.as_slice(),
+                [
+                    JobUpdateKind::Stage(BuildStage::Upload),
+                    JobUpdateKind::Building { .. },
+                    JobUpdateKind::BuildOutput { .. },
+                    JobUpdateKind::Stage(BuildStage::Upload),
+                ]
+            ),
+            "{updates:?}"
+        );
+        for span in timeline.snapshot().spans {
+            let waits_for_store = span.phase == JobPhase::NarStoreWait;
+            assert!(
+                !waits_for_store || span.end_ms - span.start_ms < 400,
+                "{span:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_early_upload_ends_without_an_output_report_if_the_committed_input_differs() {
+        let running = RunningUploadJob::start(*PROTO_VERSIONS.end()).await;
+        running.wait_for_uploads(1).await;
+        let server = Arc::clone(&running.test.fixture.server);
+        let differing = make_nar_with_cache_metadata(B_OUT, SMALL + 1).0;
+        running.commit.send(vec![differing]).unwrap();
+
+        let error = running.job.await.unwrap().unwrap_err();
+        assert!(
+            ReturnJobError::find_error_in_chain(&error).is_some(),
+            "{error:#}"
+        );
+        assert_eq!(server.count("UploadRequest"), 1);
+        let updates = server.sent_job_update_kinds().split_off(UPDATES_OF_A_BUILD);
+        assert!(
+            matches!(
+                updates.as_slice(),
+                [JobUpdateKind::Stage(BuildStage::Upload)]
+            ),
+            "{updates:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_output_is_uploaded_again_after_its_report_if_the_session_was_lost_before() {
+        let running = RunningUploadJob::start(*PROTO_VERSIONS.end()).await;
+        running.wait_for_uploads(1).await;
+        running.test.fixture.reconnect_to_server().await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let server = Arc::clone(&running.test.fixture.server);
+        assert_eq!(server.count("UploadRequest"), 1);
+
+        commit(running.commit);
+        running.job.await.unwrap().unwrap();
+        assert_eq!(server.count("UploadRequest"), 2);
+    }
+
+    #[tokio::test]
+    async fn a_server_with_protocol_79_gets_no_upload_before_the_commit() {
+        let running = RunningUploadJob::start(79).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let server = Arc::clone(&running.test.fixture.server);
+        assert_eq!(server.count("UploadRequest"), 0);
+
+        commit(running.commit);
+        running.job.await.unwrap().unwrap();
+        assert_eq!(server.count("UploadRequest"), 1);
     }
 
     #[tokio::test]
@@ -1643,12 +1802,14 @@ pub(crate) mod tests {
         let (early, sender) = early_inputs(B_OUT);
         let mut abort = AbortSignal::never();
         let mut gc_handles = Vec::new();
+        let mut output_upload = OutputUploadState::default();
         let mut run = Box::pin(executor.build_before_or_after_inputs_commit(
             &task,
             &fixture.updater,
             &mut abort,
             Some(early),
             &mut gc_handles,
+            &mut output_upload,
         ));
 
         tokio::select! {

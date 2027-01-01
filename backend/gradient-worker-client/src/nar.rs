@@ -163,15 +163,15 @@ pub async fn upload_nar(
     uploads: &UploadClient,
     job_id: &str,
     store_path: &str,
-    source: NarSource<'_>,
+    source: &NarSource<'_>,
     events: &mut (dyn FnMut(UploadEvent) + Send),
 ) -> Result<UploadedNar> {
-    if let NarSource::Stream { nar, .. } = &source {
+    if let NarSource::Stream { nar, .. } = source {
         events(UploadEvent::WaitForDownload(true));
         nar.wait_until_upload_can_start().await?;
         events(UploadEvent::WaitForDownload(false));
         let start_count = nar.start_count();
-        let uploaded = upload_nar_once(uploads, job_id, store_path, &source, events).await;
+        let uploaded = upload_nar_once(uploads, job_id, store_path, source, events).await;
         let Err(e) = uploaded else {
             return uploaded;
         };
@@ -190,7 +190,7 @@ pub async fn upload_nar(
             "The download took too long or restarted from its first byte during the upload. The upload can now restart from the complete file."
         );
     }
-    upload_nar_once(uploads, job_id, store_path, &source, events).await
+    upload_nar_once(uploads, job_id, store_path, source, events).await
 }
 
 fn can_repeat_upload_from_file(error: &anyhow::Error, download_started_again: bool) -> bool {
@@ -635,7 +635,7 @@ mod tests {
                     uploads,
                     "job-small-chunks",
                     &path,
-                    NarSource::Path { meta: None },
+                    &NarSource::Path { meta: None },
                     &mut |_| {},
                 )
                 .await
@@ -685,7 +685,7 @@ mod tests {
                     uploads,
                     "job-123",
                     &path,
-                    NarSource::Path { meta: Some(&meta) },
+                    &NarSource::Path { meta: Some(&meta) },
                     &mut |_| {},
                 )
                 .await
@@ -714,7 +714,7 @@ mod tests {
             GrantTarget::Passthrough { resume_offset: 0 },
             async |uploads| {
                 let source = NarSource::Path { meta: None };
-                upload_nar(uploads, "job-read", &path, source, &mut |e| events.push(e)).await
+                upload_nar(uploads, "job-read", &path, &source, &mut |e| events.push(e)).await
             },
         )
         .await;
@@ -747,7 +747,7 @@ mod tests {
                     uploads,
                     "job-123",
                     &path,
-                    NarSource::Path { meta: None },
+                    &NarSource::Path { meta: None },
                     &mut |_| {},
                 )
                 .await
@@ -786,7 +786,7 @@ mod tests {
                     uploads,
                     "job-tail",
                     &path,
-                    NarSource::Path { meta: None },
+                    &NarSource::Path { meta: None },
                     &mut |_| {},
                 )
                 .await
@@ -828,7 +828,14 @@ mod tests {
                     deriver: None,
                     ca: None,
                 };
-                upload_nar(uploads, "job-resume", &store_path("r"), source, &mut |_| {}).await
+                upload_nar(
+                    uploads,
+                    "job-resume",
+                    &store_path("r"),
+                    &source,
+                    &mut |_| {},
+                )
+                .await
             },
         )
         .await;
@@ -892,7 +899,7 @@ mod tests {
                     uploads,
                     "job-xyz",
                     &path,
-                    NarSource::Path { meta: None },
+                    &NarSource::Path { meta: None },
                     &mut |_| {},
                 )
                 .await
@@ -944,7 +951,7 @@ mod tests {
                 uploads,
                 "job-multipart",
                 &path,
-                NarSource::Path { meta: None },
+                &NarSource::Path { meta: None },
                 &mut |_| {},
             )
             .await
@@ -986,7 +993,7 @@ mod tests {
             &uploads,
             "job-meta",
             &path,
-            NarSource::Path {
+            &NarSource::Path {
                 meta: Some(&Unreachable),
             },
             &mut |_| {},
@@ -1011,7 +1018,7 @@ mod tests {
                     deriver: None,
                     ca: None,
                 };
-                upload_nar(uploads, "job-raw", &store_path("raw"), source, &mut |_| {}).await
+                upload_nar(uploads, "job-raw", &store_path("raw"), &source, &mut |_| {}).await
             },
         )
         .await;
@@ -1070,7 +1077,7 @@ mod tests {
             ca: None,
         };
 
-        let uploaded = upload_nar(&uploads, "job", &store_path("early"), source, &mut |_| {})
+        let uploaded = upload_nar(&uploads, "job", &store_path("early"), &source, &mut |_| {})
             .await
             .unwrap();
         pump.abort();
@@ -1155,7 +1162,7 @@ mod tests {
             ca: None,
         };
 
-        upload_nar(&uploads, "job", &store_path("slow"), source, &mut |_| {})
+        upload_nar(&uploads, "job", &store_path("slow"), &source, &mut |_| {})
             .await
             .unwrap();
         pump.abort();
@@ -1228,7 +1235,7 @@ mod tests {
             &uploads,
             "job-sizes",
             &store_path("sizes"),
-            source,
+            &source,
             &mut |_| {},
         )
         .await
@@ -1261,7 +1268,7 @@ mod tests {
                     uploads,
                     "job-ca",
                     &store_path("hello-2.12"),
-                    source,
+                    &source,
                     &mut |_| {},
                 )
                 .await
@@ -1292,7 +1299,7 @@ mod tests {
                     uploads,
                     "job-verbatim",
                     &store_path("verbatim"),
-                    source,
+                    &source,
                     &mut |_| {},
                 )
                 .await

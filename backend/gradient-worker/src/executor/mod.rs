@@ -53,6 +53,7 @@ use gradient_wire::messages::{
 };
 use gradient_wire::types::{ExecInventory, ExecJob, WarmGuests};
 use gradient_worker_client::throughput::{ActiveTransfer, UPLOAD};
+use gradient_worker_client::upload::UploadBeforeOutputRefusal;
 use tracing::instrument;
 
 use gradient_wire::messages::JobPhase;
@@ -152,30 +153,49 @@ async fn upload_one_nar(
     }
     let mut counted = Progress::counting(upload.tally);
     let mut parts = ActiveUploadParts::new(spans);
-    let mut timing = UploadTiming {
-        pending: updater.timeline.track_unfinished_upload(),
-        transfer: None,
-    };
-    let uploaded = nar::upload_nar(
-        &updater.uploads,
-        &updater.job_id,
-        &cp.path,
-        upload.source,
-        &mut |event| match event {
-            nar::UploadEvent::Granted => {
-                spans.granted();
-                timing
-                    .transfer
-                    .get_or_insert_with(|| UPLOAD.start_transfer());
-                parts.end_all();
+    let mut timing = UploadTiming::start(updater);
+    let mut refused_before_report = false;
+    let uploaded = loop {
+        let uploaded = nar::upload_nar(
+            &updater.uploads,
+            &updater.job_id,
+            &cp.path,
+            &upload.source,
+            &mut |event| match event {
+                nar::UploadEvent::Granted => {
+                    spans.granted();
+                    timing
+                        .transfer
+                        .get_or_insert_with(|| UPLOAD.start_transfer());
+                    parts.end_all();
+                }
+                nar::UploadEvent::Read(read) => counted.at(read),
+                nar::UploadEvent::PartStarted(part) => {
+                    parts.start(part);
+                    if part == JobPhase::NarStoreWait {
+                        timing.set_waiting(!updater.is_output_reported());
+                    }
+                }
+                nar::UploadEvent::PartEnded(part) => {
+                    parts.end(part);
+                    if part == JobPhase::NarStoreWait {
+                        timing.set_waiting(false);
+                    }
+                }
+                nar::UploadEvent::WaitForDownload(waiting) => timing.set_waiting(waiting),
+            },
+        )
+        .await;
+        match uploaded {
+            Err(refusal) if !refused_before_report && refusal.is::<UploadBeforeOutputRefusal>() => {
+                refused_before_report = true;
+                timing.set_waiting(true);
+                updater.wait_for_output_report().await;
+                timing.set_waiting(false);
             }
-            nar::UploadEvent::Read(read) => counted.at(read),
-            nar::UploadEvent::PartStarted(part) => parts.start(part),
-            nar::UploadEvent::PartEnded(part) => parts.end(part),
-            nar::UploadEvent::WaitForDownload(waiting) => timing.set_waiting_for_download(waiting),
-        },
-    )
-    .await?;
+            uploaded => break uploaded?,
+        }
+    };
     if let Some(transfer) = timing.transfer {
         transfer.finish(uploaded.file_size);
     }
@@ -189,10 +209,17 @@ struct UploadTiming {
 }
 
 impl UploadTiming {
-    fn set_waiting_for_download(&mut self, waiting: bool) {
-        self.pending.set_waiting_for_download(waiting);
+    fn start(updater: &JobUpdater) -> Self {
+        Self {
+            pending: updater.timeline.track_unfinished_upload(),
+            transfer: None,
+        }
+    }
+
+    fn set_waiting(&mut self, waiting: bool) {
+        self.pending.set_waiting(waiting);
         if let Some(transfer) = &mut self.transfer {
-            transfer.set_waiting_for_download(waiting);
+            transfer.set_waiting(waiting);
         }
     }
 }
@@ -852,7 +879,9 @@ impl JobExecutor {
 
         let lookup_wait = job.updater.phase(JobPhase::CacheQueryWait);
         let server_output_entries = job
-            .wait_for_output_cache()
+            .output_upload
+            .cache_query
+            .wait()
             .await
             .map_err(|e| failure::classify_substitute_failure(&build.build_id, e))?;
         drop(lookup_wait);

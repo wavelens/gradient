@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use anyhow::Result;
 use async_trait::async_trait;
 use gradient_util::store_path::strip_store_prefix;
-use gradient_wire::messages::{BuildSpec, CachedPath};
+use gradient_wire::messages::BuildSpec;
 use gradient_wire::types::{BuildProgressPhase, BuildSpecKind, ComputeJob, ComputeStep};
 use tempfile::TempDir;
 use tokio::task::JoinSet;
@@ -24,7 +24,7 @@ use super::build::{Build, LocalBuildResult};
 use super::hash::Hash;
 use super::prefetch::Prefetch;
 use super::read_outputs::ReadOutputFiles;
-use super::upload::{self, Upload};
+use super::upload::{self, OutputUploadState, Upload};
 use super::{
     AbortSignal, EarlyBuildInputs, JobExecutor, failure, named_outputs, split_already_realised,
 };
@@ -48,8 +48,7 @@ pub(super) struct RunningComputeJob<'a> {
     pub(super) outputs: Vec<upload::OutputNar<'a>>,
     pub(super) output_store_paths: Option<Vec<String>>,
     pub(super) download_tasks: JoinSet<()>,
-    output_cache_lookup: JoinSet<Result<Vec<CachedPath>>>,
-    output_cache_entries: Vec<CachedPath>,
+    pub(super) output_upload: OutputUploadState,
     presence: Option<(NamedOutputs, NamedOutputs)>,
     last_read_output: Option<OutputToRead>,
     output_download_progress: Progress<BuildProgressSink>,
@@ -71,18 +70,7 @@ impl RunningComputeJob<'_> {
             .into_iter()
             .map(|(_, path)| path)
             .collect();
-        if !paths.is_empty() && self.output_cache_lookup.is_empty() {
-            let updater = self.updater.concurrent();
-            self.output_cache_lookup
-                .spawn(async move { updater.query_cached_paths(paths, Vec::new()).await });
-        }
-    }
-
-    pub(super) async fn wait_for_output_cache(&mut self) -> Result<Vec<CachedPath>> {
-        if let Some(entries) = self.output_cache_lookup.join_next().await {
-            self.output_cache_entries = entries??;
-        }
-        Ok(self.output_cache_entries.clone())
+        self.output_upload.cache_query.start(self.updater, paths);
     }
 
     pub(super) fn read_output_paths(&self) -> Vec<String> {
@@ -212,8 +200,7 @@ impl JobExecutor {
             outputs: Vec::new(),
             output_store_paths: None,
             download_tasks: JoinSet::new(),
-            output_cache_lookup: JoinSet::new(),
-            output_cache_entries: Vec::new(),
+            output_upload: OutputUploadState::default(),
             presence: None,
             last_read_output: None,
             output_download_progress,
@@ -235,7 +222,7 @@ impl JobExecutor {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::executor::failure::wire_failure;
     use crate::proto::prefetch::multi_nar_tests::{
@@ -343,10 +330,11 @@ mod tests {
         }
     }
 
-    fn store_path_from_process_maps() -> String {
+    pub(crate) fn store_path_from_process_maps(library: &str) -> String {
         let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
         maps.lines()
             .filter_map(|line| line.split_whitespace().nth(5))
+            .filter(|path| path.contains(library))
             .find_map(|path| {
                 let name = path.strip_prefix("/nix/store/")?.split('/').next()?;
                 Some(format!("/nix/store/{name}"))
@@ -455,7 +443,7 @@ mod tests {
     #[tokio::test]
     async fn a_local_path_is_not_downloaded() {
         let mut fixture = start_fake_daemon_and_updater(*PROTO_VERSIONS.end(), vec![]).await;
-        let output = store_path_from_process_maps();
+        let output = store_path_from_process_maps("");
         fixture.mark_store_path_valid(&output);
         let gcroots = tempfile::tempdir().unwrap();
         let executor =
@@ -480,7 +468,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_cached_output_is_read_from_the_local_store_only_with_the_same_nar_hash() {
-        let output = store_path_from_process_maps();
+        let output = store_path_from_process_maps("");
         for is_same_nar in [true, false] {
             let (cached, nar) = make_nar_with_cache_metadata_for_contents(&output, b"cached copy");
             let cached_nar_hash = cached.nar_hash.clone().unwrap();
@@ -520,7 +508,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_output_of_a_build_with_uncommitted_inputs_is_read_from_the_cache() {
-        let output = store_path_from_process_maps();
+        let output = store_path_from_process_maps("");
         let entry = make_nar_with_cache_metadata_for_contents(&output, b"committed copy");
         let mut fixture = start_fake_daemon_and_updater(*PROTO_VERSIONS.end(), vec![entry]).await;
         fixture.mark_store_path_valid(&output);
@@ -839,7 +827,7 @@ mod tests {
     #[tokio::test]
     async fn hash_only_job_reports_output_hashes_without_uploads_or_building_update() {
         let mut fixture = start_fake_daemon_and_updater(*PROTO_VERSIONS.end(), vec![]).await;
-        let output = store_path_from_process_maps();
+        let output = store_path_from_process_maps("");
         fixture.mark_store_path_valid(&output);
         let gcroots = tempfile::tempdir().unwrap();
         let executor =

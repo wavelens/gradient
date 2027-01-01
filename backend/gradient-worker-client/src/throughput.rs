@@ -74,7 +74,7 @@ impl AllWaitingTimer {
         self.update(now);
     }
 
-    pub fn set_waiting_for_download(&mut self, was_waiting: bool, waiting: bool, now: Instant) {
+    pub fn set_waiting(&mut self, was_waiting: bool, waiting: bool, now: Instant) {
         self.waiting = self.waiting + usize::from(waiting) - usize::from(was_waiting);
         self.update(now);
     }
@@ -179,17 +179,17 @@ pub struct ActiveTransfer<'a> {
 }
 
 impl ActiveTransfer<'_> {
-    pub fn set_waiting_for_download(&mut self, waiting: bool) {
-        self.set_waiting_for_download_at(waiting, Instant::now());
+    pub fn set_waiting(&mut self, waiting: bool) {
+        self.set_waiting_at(waiting, Instant::now());
     }
 
-    fn set_waiting_for_download_at(&mut self, waiting: bool, now: Instant) {
+    fn set_waiting_at(&mut self, waiting: bool, now: Instant) {
         let was_waiting = std::mem::replace(&mut self.waiting, waiting);
         self.speed
             .state
             .lock()
             .transfers
-            .set_waiting_for_download(was_waiting, waiting, now);
+            .set_waiting(was_waiting, waiting, now);
     }
 
     pub fn finish(self, transferred_bytes: u64) {
@@ -255,10 +255,10 @@ mod tests {
         let start = Instant::now();
         let mut first = speed.start_transfer_at(start);
         let mut second = speed.start_transfer_at(start);
-        first.set_waiting_for_download_at(true, after(start, 1));
-        second.set_waiting_for_download_at(true, after(start, 2));
-        first.set_waiting_for_download_at(false, after(start, 100));
-        second.set_waiting_for_download_at(false, after(start, 101));
+        first.set_waiting_at(true, after(start, 1));
+        second.set_waiting_at(true, after(start, 2));
+        first.set_waiting_at(false, after(start, 100));
+        second.set_waiting_at(false, after(start, 101));
         speed.add_bytes_at(40 * MEGABYTE, after(start, 102));
         assert_eq!(speed.megabits_per_sec(), Some(80.0));
         drop((first, second));

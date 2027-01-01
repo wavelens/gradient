@@ -1226,7 +1226,9 @@ pub(crate) mod multi_nar_tests {
     use gradient_util::sync::Mutex;
     use gradient_wire::JOB_LIMITS_SINCE;
     use gradient_wire::messages::{ClientMessage, CompressedNar, ServerMessage};
-    use gradient_wire::types::InlineDrvFile;
+    use gradient_wire::types::{
+        GrantTarget, InlineDrvFile, JobUpdateKind, UploadObject, UploadOutcome,
+    };
     use gradient_worker_client::compression::parse_nar_hash_to_bytes;
     use gradient_worker_client::correlation::deliver_cache_reply;
     use gradient_worker_client::nar::sha256_nix32;
@@ -1754,7 +1756,7 @@ pub(crate) mod multi_nar_tests {
             self.corrupted.lock().insert(path.to_owned());
         }
 
-        fn count(&self, variant: &str) -> usize {
+        pub(crate) fn count(&self, variant: &str) -> usize {
             self.received
                 .lock()
                 .iter()
@@ -1819,12 +1821,21 @@ pub(crate) mod multi_nar_tests {
         fn replies_for_message(&self, msg: &ClientMessage) -> Vec<ServerMessage> {
             match msg {
                 ClientMessage::CacheQuery {
-                    query_id, paths, ..
+                    query_id,
+                    paths,
+                    mode,
+                    ..
                 } => vec![ServerMessage::CacheStatus {
                     query_id: query_id.clone(),
                     cached: paths
                         .iter()
-                        .filter_map(|path| self.nars.get(path).map(|(cp, _)| cp.clone()))
+                        .filter_map(|path| match self.nars.get(path) {
+                            Some((cp, _)) => Some(cp.clone()),
+                            None => (*mode == QueryMode::Push).then(|| CachedPath {
+                                path: path.clone(),
+                                ..CachedPath::default()
+                            }),
+                        })
                         .collect(),
                 }],
                 ClientMessage::NarBatchRequest { paths, .. }
@@ -1875,8 +1886,58 @@ pub(crate) mod multi_nar_tests {
                         })
                     })
                     .collect(),
+                ClientMessage::UploadRequest { request_id, .. } => {
+                    vec![ServerMessage::UploadGrant {
+                        request_id: *request_id,
+                        target: GrantTarget::Passthrough { resume_offset: 0 },
+                    }]
+                }
+                ClientMessage::UploadFinished { request_id, .. }
+                    if self
+                        .sent_job_update_kinds()
+                        .iter()
+                        .any(|update| self.reports_output_of_upload(update, *request_id)) =>
+                {
+                    vec![upload_committed(*request_id)]
+                }
+                ClientMessage::JobUpdate { update, .. } => {
+                    let received = self.received.lock().clone();
+                    received
+                        .iter()
+                        .filter_map(|msg| match msg {
+                            ClientMessage::UploadFinished { request_id, .. } => Some(*request_id),
+                            _ => None,
+                        })
+                        .filter(|request_id| self.reports_output_of_upload(update, *request_id))
+                        .map(upload_committed)
+                        .collect()
+                }
                 _ => Vec::new(),
             }
+        }
+
+        fn reports_output_of_upload(&self, update: &JobUpdateKind, upload: u64) -> bool {
+            let JobUpdateKind::BuildOutput { outputs, .. } = update else {
+                return false;
+            };
+            self.received.lock().iter().any(|msg| {
+                matches!(
+                    msg,
+                    ClientMessage::UploadRequest {
+                        request_id,
+                        object: UploadObject::Nar { store_path },
+                        ..
+                    } if *request_id == upload
+                        && outputs.iter().any(|output| output.store_path == *store_path)
+                )
+            })
+        }
+    }
+
+    fn upload_committed(request_id: u64) -> ServerMessage {
+        ServerMessage::UploadCommitted {
+            request_id,
+            outcome: UploadOutcome::Ok,
         }
     }
 
@@ -1933,12 +1994,15 @@ pub(crate) mod multi_nar_tests {
     ) {
         let nars = updater.nar_recv.clone();
         let cache_waiters = Arc::clone(&updater.cache_waiters);
+        let uploads = updater.uploads.clone();
         tokio::spawn(async move {
             while let Some(msg) = reader.recv().await {
-                if let Some(ServerMessage::CacheStatus { query_id, cached }) =
-                    nars.absorb(msg).await
-                {
-                    deliver_cache_reply(&cache_waiters, &query_id, Ok(cached));
+                match nars.absorb(msg).await {
+                    Some(ServerMessage::CacheStatus { query_id, cached }) => {
+                        deliver_cache_reply(&cache_waiters, &query_id, Ok(cached));
+                    }
+                    Some(msg) => uploads.deliver(msg),
+                    None => {}
                 }
             }
         });
@@ -1982,6 +2046,21 @@ pub(crate) mod multi_nar_tests {
                 .valid
                 .lock()
                 .contains(gradient_util::store_path::strip_store_prefix(path))
+        }
+
+        pub(crate) async fn reconnect_to_server(&self) {
+            let server = MockProtoServer::bind().await;
+            let (conn, client) = tokio::join!(
+                server.accept_worker_websocket_with_max_protocol_version(
+                    *gradient_wire::PROTO_VERSIONS.end()
+                ),
+                gradient_worker_client::connection::ProtoConnection::open(server.url()),
+            );
+            tokio::spawn(Arc::clone(&self.server).record_and_reply(conn));
+            let (writer, reader, _flush) = client.unwrap().split();
+            forward_worker_messages(reader, &self.updater);
+            self.updater.writer.detach();
+            self.updater.writer.attach(writer).await.unwrap();
         }
 
         pub(crate) fn list_downloaded_archive_files(&self) -> Vec<String> {

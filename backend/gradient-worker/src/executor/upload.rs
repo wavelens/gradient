@@ -21,10 +21,13 @@ use gradient_wire::messages::{
     chunk_by_encoded_size,
 };
 use gradient_wire::types::{JobPhase, UploadedNar as BundledNar};
+use tokio::sync::watch;
+use tokio::task::JoinSet;
 
 use super::NarUpload;
 use super::compute::{RunningComputeJob, Step};
 use crate::count::clamp_to_u32;
+use crate::nix::store::LocalNixStore;
 use crate::proto::job::JobUpdater;
 use crate::proto::progress::{BuildProgressSink, Progress, Tally, report_during};
 use gradient_worker_client::nar::{
@@ -54,7 +57,12 @@ pub async fn push_outputs(
         return Ok(UploadedNar::default());
     }
 
-    let mut downloads = std::pin::pin!(wait_for_nar_downloads(&outputs));
+    let reported = updater.wait_for_output_report();
+    let downloads = wait_for_nar_downloads(&outputs);
+    let mut downloads = std::pin::pin!(async {
+        reported.await;
+        downloads.await
+    });
     let downloaded = downloads.as_mut().now_or_never().transpose()?.is_some();
     if downloaded {
         updater.report_stage(BuildStage::Upload).await?;
@@ -105,6 +113,7 @@ async fn upload_unseen_closure(
     seen: HashSet<String>,
     abort: &super::AbortSignal,
 ) -> Result<UploadedNar> {
+    updater.wait_for_output_report().await;
     let (pending, resolved) = uncached_closure(updater, referenced, seen).await?;
     let uploads = pending
         .into_iter()
@@ -131,6 +140,105 @@ fn wait_for_nar_downloads(outputs: &[OutputNar<'_>]) -> impl Future<Output = Res
     }
 }
 
+#[derive(Default)]
+pub(super) struct OutputCacheQuery {
+    running: JoinSet<Result<Vec<CachedPath>>>,
+    entries: Vec<CachedPath>,
+}
+
+impl OutputCacheQuery {
+    pub(super) fn start(&mut self, updater: &JobUpdater, paths: Vec<String>) {
+        if !paths.is_empty() && self.running.is_empty() {
+            let updater = updater.concurrent();
+            self.running
+                .spawn(async move { updater.query_cached_paths(paths, Vec::new()).await });
+        }
+    }
+
+    pub(super) async fn wait(&mut self) -> Result<Vec<CachedPath>> {
+        if let Some(entries) = self.running.join_next().await {
+            self.entries = entries??;
+        }
+        Ok(self.entries.clone())
+    }
+}
+
+#[derive(Default)]
+pub(super) struct OutputUploadState {
+    pub(super) cache_query: OutputCacheQuery,
+    output_reported: watch::Sender<bool>,
+    upload_before_input_commit: JoinSet<Option<Result<UploadedNar>>>,
+}
+
+impl OutputUploadState {
+    pub(super) fn start_upload(
+        &mut self,
+        store: Arc<LocalNixStore>,
+        build_id: &str,
+        store_paths: Vec<String>,
+        updater: &JobUpdater,
+        abort: &super::AbortSignal,
+    ) {
+        let Some(session) = updater.writer.current_session() else {
+            return;
+        };
+        if self.cache_query.running.is_empty() || !updater.server_supports_uncommitted_inputs() {
+            return;
+        }
+        let mut updater = updater.concurrent();
+        updater.output_reported = Some(self.output_reported.subscribe());
+        let mut cache_query = std::mem::take(&mut self.cache_query);
+        let (build_id, abort) = (build_id.to_owned(), abort.clone());
+        self.upload_before_input_commit.spawn(async move {
+            let outputs = store_paths
+                .into_iter()
+                .map(|store_path| OutputNar {
+                    build_id: build_id.clone(),
+                    store_path,
+                    source: NarSource::Path {
+                        meta: Some(&*store),
+                    },
+                })
+                .collect();
+            let writer = updater.writer.clone();
+            tokio::select! {
+                biased;
+                () = writer.lost(session) => None,
+                uploaded = upload_outputs_and_count(&mut updater, outputs, &mut cache_query, &abort) => {
+                    Some(uploaded)
+                }
+            }
+        });
+    }
+
+    async fn finish_upload(
+        &mut self,
+        updater: &mut JobUpdater,
+        outputs: Vec<OutputNar<'_>>,
+        abort: &super::AbortSignal,
+    ) -> Result<UploadedNar> {
+        self.output_reported.send_replace(true);
+        match self.upload_before_input_commit.join_next().await {
+            Some(Ok(Some(uploaded))) => uploaded,
+            _ => upload_outputs_and_count(updater, outputs, &mut self.cache_query, abort).await,
+        }
+    }
+}
+
+async fn upload_outputs_and_count(
+    updater: &mut JobUpdater,
+    outputs: Vec<OutputNar<'_>>,
+    cache_query: &mut OutputCacheQuery,
+    abort: &super::AbortSignal,
+) -> Result<UploadedNar> {
+    let mut compress = updater.phase(JobPhase::Compress);
+    compress.record(clamp_to_u32(outputs.len()), 0);
+    let cache_entries = cache_query.wait().await.unwrap_or_default();
+    let uploaded = push_outputs(updater, outputs, cache_entries, abort).await?;
+    compress.record(0, uploaded.nar_size);
+    Ok(uploaded)
+}
+
 pub(super) struct Upload;
 
 #[async_trait]
@@ -142,13 +250,10 @@ impl Step for Upload {
 
     async fn run(&self, job: &mut RunningComputeJob<'_>) -> Result<()> {
         let outputs = std::mem::take(&mut job.outputs);
-        let mut compress = job.updater.phase(JobPhase::Compress);
-        compress.record(clamp_to_u32(outputs.len()), 0);
-        let output_cache_entries = job.wait_for_output_cache().await.unwrap_or_default();
-        let packed = push_outputs(job.updater, outputs, output_cache_entries, &job.abort)
+        job.output_upload
+            .finish_upload(job.updater, outputs, &job.abort)
             .await
             .map_err(|e| super::failure::classify_upload_build_failure(&job.build.build_id, e))?;
-        compress.record(0, packed.nar_size);
         job.executor
             .locally_built_unuploaded_derivations
             .remove_derivation_with_uploaded_outputs(&job.build.drv_path);
@@ -253,12 +358,12 @@ async fn split_outputs_for_compression<'a>(
         let mut pending = updater.timeline.track_unfinished_upload();
         let downloaded = match &upload.source {
             NarSource::Stream { nar, .. } => {
-                pending.set_waiting_for_download(true);
+                pending.set_waiting(true);
                 nar.wait_for_download().await
             }
             _ => Ok(()),
         };
-        pending.set_waiting_for_download(false);
+        pending.set_waiting(false);
         let nar_upload = match downloaded {
             Ok(()) => read_compress_nar(semaphores, &upload.cached.path, &upload.source).await,
             Err(e) => Err(e),
@@ -320,7 +425,10 @@ pub(crate) async fn upload_small_outputs_together<'a>(
             .map(|output| output.nar_upload.clone())
             .collect();
         let mut nar_push_guard = updater.phase(JobPhase::NarPush);
-        let transfer = gradient_worker_client::throughput::UPLOAD.start_transfer();
+        let waits_for_report = !updater.is_output_reported();
+        let mut timing = super::UploadTiming::start(updater);
+        timing.transfer = Some(gradient_worker_client::throughput::UPLOAD.start_transfer());
+        timing.set_waiting(waits_for_report);
         let rejected: HashMap<String, String> = updater
             .uploads
             .upload_outputs(&updater.job_id, nars)
@@ -347,7 +455,9 @@ pub(crate) async fn upload_small_outputs_together<'a>(
             }
         }
         if accepted_outputs > 0 {
-            transfer.finish(accepted_compressed_bytes);
+            if let Some(transfer) = timing.transfer.filter(|_| !waits_for_report) {
+                transfer.finish(accepted_compressed_bytes);
+            }
             nar_push_guard.record(clamp_to_u32(accepted_outputs), accepted_compressed_bytes);
         }
     }
@@ -928,6 +1038,157 @@ mod tests {
             ],
             "a cached reference is not followed"
         );
+        pump.abort();
+    }
+
+    #[tokio::test]
+    async fn an_early_upload_the_server_refuses_is_repeated_after_the_output_report() {
+        use gradient_worker_client::nar::{PathMeta, PathMetaSource};
+
+        struct Store;
+
+        #[async_trait::async_trait]
+        impl PathMetaSource for Store {
+            async fn path_meta(&self, _store_path: &str) -> Option<PathMeta> {
+                Some(PathMeta {
+                    nar_size: Some(MAX_NAR_SIZE_IN_MULTI_NAR + 1),
+                    ..Default::default()
+                })
+            }
+        }
+
+        let output = format!("/nix/store/{}-out", "y".repeat(32));
+        let session = gradient_worker_client::testing::mock_session().await;
+        let mut server = session.server;
+        let uploads = UploadClient::new(ReconnectingWriter::attached_to(session.writer.clone()), 1);
+        let cache_waiters: CacheWaiters = Arc::default();
+        let mut updater = updater(
+            "job-early-refused",
+            session.writer.clone(),
+            cache_waiters.clone(),
+            uploads.clone(),
+        );
+        let (reported, receiver) = tokio::sync::watch::channel(false);
+        updater.output_reported = Some(receiver);
+        let pump = pump(session.reader, cache_waiters, uploads.clone());
+        let output_to_push = OutputNar {
+            build_id: "b1".to_owned(),
+            store_path: output.clone(),
+            source: NarSource::Path { meta: Some(&Store) },
+        };
+        let push = tokio::spawn(async move {
+            let (_tx, abort) = crate::executor::AbortSignal::channel();
+            push_outputs(
+                &mut updater,
+                vec![output_to_push],
+                vec![uncached(&output)],
+                &abort,
+            )
+            .await
+        });
+
+        let ClientMessage::UploadRequest { request_id, .. } = server.recv().await.unwrap() else {
+            panic!("the upload starts before the output report")
+        };
+        server
+            .send(ServerMessage::UploadCommitted {
+                request_id,
+                outcome: UploadOutcome::EarlyUploadLimitReached {
+                    reason: "full".into(),
+                },
+            })
+            .await
+            .unwrap();
+        let other_object = UploadObject::ExecOutput {
+            job: "other".into(),
+            path: "other".into(),
+        };
+        let free_slot = uploads.start("other", other_object, u64::MAX);
+        let free_slot = tokio::time::timeout(Duration::from_secs(5), free_slot).await;
+        drop(
+            free_slot
+                .expect("a refused upload keeps no upload slot")
+                .unwrap(),
+        );
+        let early = tokio::time::timeout(Duration::from_millis(100), server.recv()).await;
+        assert!(early.is_err(), "{early:?}");
+        assert!(!push.is_finished());
+
+        reported.send_replace(true);
+        loop {
+            if let ClientMessage::UploadRequest { .. } = server.recv().await.unwrap() {
+                break;
+            }
+        }
+        push.abort();
+        pump.abort();
+    }
+
+    #[tokio::test]
+    async fn references_of_an_output_are_looked_up_only_after_the_output_report() {
+        use gradient_worker_client::nar::{PathMeta, PathMetaSource};
+
+        struct Store(String);
+
+        #[async_trait::async_trait]
+        impl PathMetaSource for Store {
+            async fn path_meta(&self, _store_path: &str) -> Option<PathMeta> {
+                Some(PathMeta {
+                    references: vec![self.0.clone()],
+                    nar_size: Some(1),
+                    ..Default::default()
+                })
+            }
+        }
+
+        let path = |name: &str| format!("/nix/store/{}-{name}", "y".repeat(32));
+        let (output, input) = (path("out"), path("input"));
+        let store: &'static Store = Box::leak(Box::new(Store(input.clone())));
+        let session = gradient_worker_client::testing::mock_session().await;
+        let mut server = session.server;
+        let uploads = UploadClient::new(ReconnectingWriter::attached_to(session.writer.clone()), 8);
+        let cache_waiters: CacheWaiters = Arc::default();
+        let mut updater = updater(
+            "job-early-references",
+            session.writer.clone(),
+            cache_waiters.clone(),
+            uploads.clone(),
+        );
+        let (reported, receiver) = tokio::sync::watch::channel(false);
+        updater.output_reported = Some(receiver);
+        let pump = pump(session.reader, cache_waiters, uploads);
+        let output_to_push = OutputNar {
+            build_id: "b1".to_owned(),
+            store_path: output.clone(),
+            source: NarSource::Path { meta: Some(store) },
+        };
+        let push = tokio::spawn(async move {
+            let (_tx, abort) = crate::executor::AbortSignal::channel();
+            let _ = push_outputs(
+                &mut updater,
+                vec![output_to_push],
+                vec![uncached(&output)],
+                &abort,
+            )
+            .await;
+        });
+
+        let first = server.recv().await.unwrap();
+        assert!(
+            matches!(first, ClientMessage::UploadRequest { .. }),
+            "{first:?}"
+        );
+        let early = tokio::time::timeout(Duration::from_millis(100), server.recv()).await;
+        assert!(early.is_err(), "{early:?}");
+
+        reported.send_replace(true);
+        let queried = loop {
+            if let ClientMessage::CacheQuery { paths, .. } = server.recv().await.unwrap() {
+                break paths;
+            }
+        };
+        assert_eq!(queried, [input]);
+        push.abort();
         pump.abort();
     }
 
