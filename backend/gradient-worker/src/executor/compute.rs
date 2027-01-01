@@ -200,7 +200,7 @@ impl JobExecutor {
             outputs: Vec::new(),
             output_store_paths: None,
             download_tasks: JoinSet::new(),
-            output_upload: OutputUploadState::default(),
+            output_upload: OutputUploadState::new(&job.steps),
             presence: None,
             last_read_output: None,
             output_download_progress,

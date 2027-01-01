@@ -20,7 +20,7 @@ use gradient_wire::messages::{
     BuildProgressPhase, BuildStage, CachedPath, MAX_NAR_SIZE_IN_MULTI_NAR, MAX_PROTO_BATCH_BYTES,
     chunk_by_encoded_size,
 };
-use gradient_wire::types::{JobPhase, UploadedNar as BundledNar};
+use gradient_wire::types::{ComputeStep, JobPhase, UploadedNar as BundledNar};
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 
@@ -165,12 +165,20 @@ impl OutputCacheQuery {
 
 #[derive(Default)]
 pub(super) struct OutputUploadState {
+    has_upload_step: bool,
     pub(super) cache_query: OutputCacheQuery,
     output_reported: watch::Sender<bool>,
     upload_before_input_commit: JoinSet<Option<Result<UploadedNar>>>,
 }
 
 impl OutputUploadState {
+    pub(super) fn new(steps: &[ComputeStep]) -> Self {
+        Self {
+            has_upload_step: steps.contains(&ComputeStep::Upload),
+            ..Self::default()
+        }
+    }
+
     pub(super) fn start_upload(
         &mut self,
         store: Arc<LocalNixStore>,
@@ -182,7 +190,7 @@ impl OutputUploadState {
         let Some(session) = updater.writer.current_session() else {
             return;
         };
-        if self.cache_query.running.is_empty() || !updater.server_supports_uncommitted_inputs() {
+        if !self.has_upload_step || !updater.server_supports_uncommitted_inputs() {
             return;
         }
         let mut updater = updater.concurrent();
