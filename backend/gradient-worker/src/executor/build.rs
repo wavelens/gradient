@@ -29,6 +29,7 @@ use std::num::NonZeroU32;
 use std::path::Path;
 use std::pin::{Pin, pin};
 use std::sync::Arc;
+use std::time::Duration;
 use tracing::{debug, info, warn};
 
 use crate::compiler_cache::{
@@ -36,7 +37,7 @@ use crate::compiler_cache::{
     hash_without_source_version, input_store_paths, is_valid_folder_name, with_post_hook,
 };
 use crate::executor::watchdog::{Watchdog, Watched};
-use crate::nix::store::LocalNixStore;
+use crate::nix::store::{LocalNixStore, PreparedSandboxConnection};
 use crate::proto::job::JobUpdater;
 
 use super::build_metrics::{
@@ -51,6 +52,8 @@ use super::failure::{classify_build_error, upload_to_cache_hint};
 use super::fully_realised;
 use crate::executor::unless_aborted;
 
+const SANDBOX_REMOVAL_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 5 });
+
 fn build_local_nix_daemon_client_options(build_cores: Option<NonZeroU32>) -> ClientOptions {
     let mut opts = ClientOptions::default();
     opts.verbose_build = Verbosity::Talkative;
@@ -60,6 +63,18 @@ fn build_local_nix_daemon_client_options(build_cores: Option<NonZeroU32>) -> Cli
     opts.other_settings.insert("builders".into(), "".into());
     opts.other_settings.insert("build-hook".into(), "".into());
     opts
+}
+
+fn job_core_count(task: &BuildSpec, host: BuildHost) -> u32 {
+    build_cores_for(
+        task.build_cores,
+        host.build_cores,
+        crate::metrics::host_static().cpu_count,
+    )
+}
+
+pub(super) fn job_nix_client_options(task: &BuildSpec, host: BuildHost) -> ClientOptions {
+    build_local_nix_daemon_client_options(NonZeroU32::new(job_core_count(task, host)))
 }
 
 pub(super) struct IncrementalBuildInputs {
@@ -112,9 +127,14 @@ impl ParsedDerivation {
         max_silent_secs: Option<u64>,
         abort: &mut super::AbortSignal,
         log_limits: crate::executor::log_limit::LogRateLimits,
-        build_cores: Option<NonZeroU32>,
+        options: &ClientOptions,
+        prepared_sandbox: Option<PreparedSandboxConnection>,
     ) -> Result<BuildResult, BuildError> {
-        let mut guard = store.acquire().await.map_err(BuildError::transient)?;
+        let has_prepared_sandbox = prepared_sandbox.is_some();
+        let prepared_connection = match prepared_sandbox {
+            Some(prepared) => prepared.take_daemon_connection().await,
+            None => None,
+        };
 
         debug!(
             drv = %drv_path,
@@ -127,18 +147,23 @@ impl ParsedDerivation {
             "asking nix-daemon to build derivation"
         );
 
-        let opts = build_local_nix_daemon_client_options(build_cores);
-
-        guard
-            .execute(|client| async move { client.set_options(&opts).await })
-            .await
-            .map_err(|e| {
-                BuildError::transient(anyhow::anyhow!(
-                    "set_options failed for {}: {}",
-                    drv_path,
-                    e
-                ))
-            })?;
+        let mut guard = match prepared_connection {
+            Some(connection) => connection,
+            None => {
+                let mut connection = store.acquire().await.map_err(BuildError::transient)?;
+                connection
+                    .execute(|client| async move { client.set_options(options).await })
+                    .await
+                    .map_err(|e| {
+                        BuildError::transient(anyhow::anyhow!(
+                            "set_options failed for {}: {}",
+                            drv_path,
+                            e
+                        ))
+                    })?;
+                connection
+            }
+        };
 
         // The connection is marked broken on abort or timeout. The nix-daemon is killing the
         // in-flight build only once its socket closes.
@@ -166,6 +191,12 @@ impl ParsedDerivation {
             })?;
         if !matches!(end, BuildEnd::Completed(_)) {
             guard.mark_broken();
+        } else if has_prepared_sandbox {
+            let removed = guard.execute(|client| async move { client.prepare_sandbox(None).await });
+            let removed = tokio::time::timeout(SANDBOX_REMOVAL_TIMEOUT, removed).await;
+            if !matches!(removed, Ok(Ok(_))) {
+                debug!(drv = %drv_path, ?removed, "the daemon did not confirm the removal of the unused sandbox; its connection is closed");
+            }
         }
         single_result(end.build_end_to_result(drv_path)?, drv_path)
     }
@@ -231,7 +262,7 @@ impl ParsedDerivation {
         max_silent_secs: Option<u64>,
         abort: &mut super::AbortSignal,
         log_limits: crate::executor::log_limit::LogRateLimits,
-        build_cores: Option<NonZeroU32>,
+        mut options: ClientOptions,
     ) -> Result<BuildResult, BuildError> {
         let IncrementalBuildInputs {
             drv_store_path,
@@ -239,7 +270,6 @@ impl ParsedDerivation {
             copy,
             ..
         } = inputs;
-        let mut options = build_local_nix_daemon_client_options(build_cores);
         options.other_settings.insert(
             "extra-sandbox-paths".into(),
             format!(
@@ -476,6 +506,7 @@ pub async fn build_derivation(
     log_fetch_from_store: bool,
     host: BuildHost,
     rust_output_folder: Option<&RustOutputFolder>,
+    prepared_sandbox: Option<PreparedSandboxConnection>,
 ) -> Result<LocalBuildResult, BuildError> {
     let parsed = ParsedDerivation::load(task)
         .await
@@ -489,7 +520,7 @@ pub async fn build_derivation(
         host,
         rust_output_folder,
     }
-    .build_with_cached_retry(updater, abort)
+    .build_with_cached_retry(prepared_sandbox, updater, abort)
     .await
 }
 
@@ -506,6 +537,7 @@ struct SharedLocalBuildInputs<'a> {
 impl SharedLocalBuildInputs<'_> {
     async fn build_with_cached_retry(
         &self,
+        prepared_sandbox: Option<PreparedSandboxConnection>,
         updater: &mut JobUpdater,
         abort: &mut super::AbortSignal,
     ) -> Result<LocalBuildResult, BuildError> {
@@ -513,7 +545,9 @@ impl SharedLocalBuildInputs<'_> {
         let (Some(output_folder), Some(cache)) =
             (self.rust_output_folder, &self.task.compile_cache)
         else {
-            return self.build_package_once(None, updater, abort).await;
+            return self
+                .build_package_once(None, prepared_sandbox, updater, abort)
+                .await;
         };
         let inputs = match self
             .parsed
@@ -527,10 +561,15 @@ impl SharedLocalBuildInputs<'_> {
             inputs => inputs?,
         };
         let Some(inputs) = inputs else {
-            return self.build_package_once(None, updater, abort).await;
+            return self
+                .build_package_once(None, prepared_sandbox, updater, abort)
+                .await;
         };
+        drop(prepared_sandbox);
 
-        let result = self.build_package_once(Some(&inputs), updater, abort).await;
+        let result = self
+            .build_package_once(Some(&inputs), None, updater, abort)
+            .await;
         let IncrementalBuildInputs { copy, save_to, .. } = inputs;
         let untouched = copy.compile_cache_untouched();
         match result {
@@ -557,7 +596,7 @@ impl SharedLocalBuildInputs<'_> {
         updater
             .send_log_chunk(LOG_SAVED_COMPILER_FILES_FAILED_REBUILD.to_vec())
             .await;
-        let built = self.build_package_once(None, updater, abort).await?;
+        let built = self.build_package_once(None, None, updater, abort).await?;
         if let Some(save_to) = save_to
             && let Err(error) = output_folder.delete_saved_output(&save_to).await
         {
@@ -569,15 +608,13 @@ impl SharedLocalBuildInputs<'_> {
     async fn build_package_once(
         &self,
         inputs: Option<&IncrementalBuildInputs>,
+        prepared_sandbox: Option<PreparedSandboxConnection>,
         updater: &mut JobUpdater,
         abort: &mut super::AbortSignal,
     ) -> Result<LocalBuildResult, BuildError> {
         let task = self.task;
-        let cores = build_cores_for(
-            task.build_cores,
-            self.host.build_cores,
-            crate::metrics::host_static().cpu_count,
-        );
+        let cores = job_core_count(task, self.host);
+        let options = job_nix_client_options(task, self.host);
         let running = RUNNING_BUILDS.start(&updater.job_id, &task.drv_path);
         let realize = async {
             match inputs {
@@ -591,7 +628,7 @@ impl SharedLocalBuildInputs<'_> {
                             task.max_silent_secs,
                             abort,
                             self.log_limits,
-                            NonZeroU32::new(cores),
+                            options,
                         )
                         .await
                 }
@@ -604,7 +641,8 @@ impl SharedLocalBuildInputs<'_> {
                             task.max_silent_secs,
                             abort,
                             self.log_limits,
-                            NonZeroU32::new(cores),
+                            &options,
+                            prepared_sandbox,
                         )
                         .await
                 }
@@ -1345,7 +1383,7 @@ mod tests {
                     },
                     rust_output_folder: Some(&self.output_folder),
                 }
-                .build_with_cached_retry(&mut self.daemon.updater, abort)
+                .build_with_cached_retry(None, &mut self.daemon.updater, abort)
                 .await
             }
 
