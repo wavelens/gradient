@@ -10,13 +10,13 @@ use std::sync::Arc;
 use gradient_entity::build::BuildStatus;
 use gradient_entity::dispatched_job::DispatchedJobOutcome;
 use gradient_entity::evaluation;
-use gradient_entity::ids::DispatchedJobId;
+use gradient_entity::ids::{DispatchedJobId, EvaluationId};
 use gradient_graph::{NarCommit, NarCommitContent, Transition};
 use gradient_wire::types::WorkerBuildInput;
 
 use super::dependency_chains::{
-    CHAIN, assert_not_started, chain_with_four_builds_assigned_in_advance, commit_and_complete,
-    waits,
+    CHAIN, assert_not_started, commit_and_complete, insert_derivation_chain, report_output,
+    start_case_with_four_builds_ahead, wait_until_assigned, waits,
 };
 use super::{
     A, A_OUT, B, C, C_OUT, D, N, P, SchedulerCase, build_output, output_nar, with_references,
@@ -27,6 +27,7 @@ use crate::early_build_result::{EarlyBuildResult, UnrecordedOutput, WorkerBuildR
 const W1: &str = "w1";
 
 struct ChainWithFinishedSteps {
+    chain: Vec<(&'static str, &'static str)>,
     case: SchedulerCase,
     first: DispatchedJobId,
     assignments: HashMap<&'static str, DispatchedJobId>,
@@ -55,21 +56,40 @@ fn used_input(out: &str, package: &str) -> WorkerBuildInput {
     }
 }
 
+fn chain_of_42_derivations() -> Vec<(&'static str, &'static str)> {
+    let further = (CHAIN.len()..42).map(|step| {
+        let path: &'static str = format!("{step:032}-step{step}.drv").leak();
+        let out: &'static str = format!("{:032}", 100 + step).leak();
+        (path, out)
+    });
+    CHAIN.into_iter().chain(further).collect()
+}
+
 impl ChainWithFinishedSteps {
     async fn start() -> Self {
-        let (case, first) = chain_with_four_builds_assigned_in_advance(1).await;
-        let mut assignments = HashMap::new();
-        for sent in case.process_queued_dispatch(W1).await {
-            for (path, _) in CHAIN {
-                if case.key(path).await == sent.job_id() {
-                    assignments.insert(path, sent.assignment_id());
-                }
-            }
-        }
-        Self {
+        Self::start_chain(CHAIN.to_vec()).await
+    }
+
+    async fn start_chain(chain: Vec<(&'static str, &'static str)>) -> Self {
+        let shape = insert_derivation_chain(EvaluationId::now_v7(), &chain);
+        let (case, first) = start_case_with_four_builds_ahead(shape, 1).await;
+        let mut started = Self {
+            chain,
             case,
             first,
-            assignments,
+            assignments: HashMap::new(),
+        };
+        started.record_sent_build_assignments().await;
+        started
+    }
+
+    async fn record_sent_build_assignments(&mut self) {
+        for sent in self.case.process_queued_dispatch(W1).await {
+            for (path, _) in &self.chain {
+                if self.case.key(path).await == sent.job_id() {
+                    self.assignments.insert(path, sent.assignment_id());
+                }
+            }
         }
     }
 
@@ -89,15 +109,16 @@ impl ChainWithFinishedSteps {
         step: usize,
         inputs: Vec<WorkerBuildInput>,
     ) -> Arc<EarlyBuildResult> {
-        let (path, out) = CHAIN[step];
-        let (_, input_out) = CHAIN[step - 1];
+        let (path, out) = self.chain[step];
+        let (input, input_out) = self.chain[step - 1];
         let case = &self.case;
         let key = case.key(path).await;
         let assignment = self.assignments[path];
         case.scheduler
             .build_ended_before_commit(W1, &key, assignment, true)
             .await;
-        let input_name = ["a", "b", "c", "d", "n", "p"][step - 1];
+        let input_path = output_nar(input, input_out).store_path;
+        let (_, input_name) = input_path.split_once('-').expect("a store path");
         let nar = with_references(output_nar(path, out), &[(input_out, input_name)]);
         gradient_graph::testing::write_commit_compressed_object_to_object_storage(&case.ctx, &nar)
             .await;
@@ -124,7 +145,7 @@ impl ChainWithFinishedSteps {
 
     async fn assert_saved(&self, steps: &[usize]) {
         for step in steps {
-            let (path, out) = CHAIN[*step];
+            let (path, out) = self.chain[*step];
             let build = self.case.sb(path).await;
             assert_eq!(build.status, BuildStatus::Completed, "{path}");
             assert!(build.ready_at.is_some(), "{path}");
@@ -139,7 +160,7 @@ impl ChainWithFinishedSteps {
 
     async fn assert_unrecorded(&self, steps: &[usize]) {
         for step in steps {
-            let (path, out) = CHAIN[*step];
+            let (path, out) = self.chain[*step];
             assert!(self.case.cached_path(out).await.is_none(), "{path}");
             assert_ne!(self.case.sb(path).await.status, BuildStatus::Completed);
         }
@@ -318,5 +339,36 @@ async fn a_result_of_a_replaced_assignment_is_ignored() {
     chain.save_first().await;
     assert_eq!(case.sb(B).await.status, BuildStatus::Building);
     chain.assert_unrecorded(&[1]).await;
+    chain.case.finish().await;
+}
+
+#[tokio::test]
+async fn worker_gets_no_builds_at_unsaved_limit() {
+    let mut chain = ChainWithFinishedSteps::start_chain(chain_of_42_derivations()).await;
+    let mut next = 1;
+    while chain.assignments.contains_key(chain.chain[next].0) {
+        let (input, input_out) = chain.chain[next - 1];
+        chain
+            .finish_step(next, vec![used_input(input_out, input)])
+            .await;
+        chain.case.settled().await;
+        chain.record_sent_build_assignments().await;
+        next += 1;
+    }
+    let finished: Vec<usize> = (1..next).collect();
+    assert!((32..36).contains(&finished.len()), "{}", finished.len());
+    chain.assert_unrecorded(&finished).await;
+    let (path, out) = chain.chain[next];
+    assert_not_started(&chain.case, &[path]).await;
+
+    chain.save_first().await;
+
+    chain.assert_saved(&finished).await;
+    let case = &chain.case;
+    assert_eq!(case.dispatched_jobs_of(path).await.len(), 1);
+    case.report_building(W1, &case.key(path).await).await;
+    report_output(case, W1, path, out).await;
+    wait_until_assigned(case, W1, chain.chain[next + 4].0).await;
+    case.check("after the chain continues").await;
     chain.case.finish().await;
 }
