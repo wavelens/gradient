@@ -2746,6 +2746,50 @@ async fn waiting_request_takes_no_shard_after_a_server_restart() {
 }
 
 #[tokio::test]
+async fn split_evaluation_reassigns_shard_after_lost_result_and_restart() {
+    let (c, e1, _) = cluster_ids();
+    let stopped = SchedulerCase::start(split_of_three(c, e1)).await;
+    let primary = eval_key(e1);
+    let seated = two_workers_accept_member_jobs(&stopped).await;
+    record_single_shard_eval(&stopped, &primary).await;
+    let companion = find_other_job(&seated, &primary);
+    let taken = send_shard_request_check_reply(&stopped, companion, true, &[]).await;
+    assert!(
+        matches!(taken, Some(EvalShardOutcome::Shard(_))),
+        "{taken:?}"
+    );
+
+    let case = stopped.second_instance().await;
+    stopped.write_stopped_instance_unlocked().await;
+    case.run_dead_instance_pass().await;
+    case.assign_queued_evals().await;
+    case.plan_clusters().await;
+    let seated = two_workers_accept_member_jobs(&case).await;
+    let companion = find_other_job(&seated, &primary);
+    let first = seated
+        .iter()
+        .find(|(_, key, _)| *key == primary)
+        .expect("a worker holds the first job");
+
+    let of_first = send_shard_request_check_reply(&case, first, true, &[]).await;
+    assert!(
+        matches!(of_first, Some(EvalShardOutcome::Wait { .. })),
+        "{of_first:?}"
+    );
+    let again = send_shard_request_check_reply(&case, companion, true, &[]).await;
+    assert!(
+        matches!(again, Some(EvalShardOutcome::Shard(_))),
+        "{again:?}"
+    );
+    assert_eq!(taken_shard_attempts(&case).await, [1]);
+    assert!(case.evaluation(e1).await.status.is_active());
+    case.signals(W1);
+    case.signals(W2);
+    case.finish().await;
+    stopped.finish().await;
+}
+
+#[tokio::test]
 async fn waiting_request_gets_a_shard_of_a_plan_that_another_server_instance_stored() {
     let (c, e1, _) = cluster_ids();
     let case = SchedulerCase::start(split_of_three(c, e1)).await;
