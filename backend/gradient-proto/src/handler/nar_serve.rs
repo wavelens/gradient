@@ -30,7 +30,7 @@ use gradient_wire::session::frame::{SendError, send_server_msg};
 use gradient_wire::{MAX_NAR_SIZE_IN_MULTI_NAR, MAX_PROTO_BATCH_BYTES, chunk_by_encoded_size};
 use sea_orm::DbErr;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
-use tracing::warn;
+use tracing::{debug, warn};
 
 use super::SessionHandles;
 use super::socket::ProtoWriter;
@@ -233,6 +233,20 @@ pub(super) async fn serve_nar_batch_request(
     paths: &[String],
     mut slot: ServeSlot,
 ) -> anyhow::Result<Vec<ServedNar>> {
+    let reply = |nars| ServerMessage::NarBatch {
+        job_id: job_id.to_owned(),
+        nars,
+        request_id,
+    };
+    let send_empty_reply = async || {
+        while send_server_msg(writer, &reply(Vec::new())).await == Err(SendError::Stalled) {}
+    };
+    let Ok(batch_permit) = Arc::clone(&handles.nar_batch_permits).try_acquire_owned() else {
+        drop(slot);
+        debug!(%job_id, "too many small NAR groups in memory");
+        send_empty_reply().await;
+        return Ok(Vec::new());
+    };
     let parsed: Vec<(&String, StorePath)> = paths
         .iter()
         .filter_map(|text| Some((text, StorePath::parse_stored(text).ok()?)))
@@ -256,14 +270,14 @@ pub(super) async fn serve_nar_batch_request(
         .into_iter()
         .unzip();
     slot.release_server_permit();
-    let reply = |nars| ServerMessage::NarBatch {
-        job_id: job_id.to_owned(),
-        nars,
-        request_id,
+    let frame = writer.encode(&reply(nars));
+    let sent = match frame {
+        Ok(frame) => writer.send_encoded(frame.attach(batch_permit)).await,
+        Err(error) => Err(error),
     };
-    if let Err(error) = send_server_msg(writer, &reply(nars)).await {
+    if let Err(error) = sent {
         drop(slot);
-        while send_server_msg(writer, &reply(Vec::new())).await == Err(SendError::Stalled) {}
+        send_empty_reply().await;
         return Err(error.into());
     }
     selected?;
@@ -416,6 +430,7 @@ mod serve_nar_tests {
     use super::*;
     use bytes::Bytes;
     use gradient_fixtures::mock::{empty_db, mock_db};
+    use gradient_storage::{NarStore, hot::HotNarCache};
     use gradient_test_support::state::TestState;
     use gradient_test_support::state::test_state;
     use gradient_wire::messages::ServerMessage;
@@ -1756,6 +1771,97 @@ mod serve_nar_tests {
 
         assert!(served.is_err());
         assert_eq!(answer, (0, 7));
+    }
+
+    async fn state_with_one_small_nar(nar: Bytes) -> (Arc<gradient_core::ServerState>, String) {
+        let hash = "a".repeat(32);
+        let row = MCachedPath {
+            hash: hash.clone(),
+            nar_object_storage_key: "object".into(),
+            nar_size: 3,
+            created_at: gradient_types::now() - chrono::Duration::days(1),
+            ..Default::default()
+        };
+        let db = mock_db().append_query_results(vec![vec![row]; 3]);
+        let dir = tempfile::TempDir::new().unwrap().keep();
+        let store = NarStore::local(&dir).unwrap();
+        let state = TestState::new()
+            .worker_db(db.into_connection())
+            .nar_storage(store.with_hot_cache(HotNarCache::new(1024, 1024)))
+            .build();
+        state.nar_storage.hot().insert("object", nar);
+        (state, format!("/nix/store/{hash}-pkg"))
+    }
+
+    #[tokio::test]
+    async fn a_waiting_nar_batch_keeps_only_its_encoded_reply_in_memory() {
+        let nar = Bytes::from(b"nar".to_vec());
+        let (state, path) = state_with_one_small_nar(nar.clone()).await;
+        let (writer, _rx) = spy_writer(Duration::from_secs(5));
+        for _ in 0..64 {
+            let filler = ServerMessage::Draining;
+            send_server_msg(&writer, &filler).await.unwrap();
+        }
+        let (handles, mapper) = (SessionHandles::from_state(&state), identity());
+        let (paths, slot) = ([path], serve_slot().await);
+        let request = ("job-1", 7);
+        let serve = serve_nar_batch_request(
+            &handles,
+            &writer,
+            &mapper,
+            any_cache(),
+            request,
+            &paths,
+            slot,
+        );
+        let waiting = tokio::time::timeout(Duration::from_millis(300), async {
+            tokio::pin!(serve);
+            tokio::select! {
+                _ = &mut serve => panic!("the reply waits for the connection"),
+                () = tokio::time::sleep(Duration::from_millis(200)) => {
+                    state.nar_storage.hot().invalidate("object");
+                    nar.is_unique()
+                }
+            }
+        });
+
+        assert!(waiting.await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_nar_batch_above_the_memory_limit_is_answered_without_nars() {
+        let (state, path) = state_with_one_small_nar(Bytes::from(b"nar".to_vec())).await;
+        let mut handles = SessionHandles::from_state(&state);
+        handles.nar_batch_permits = Arc::new(Semaphore::new(1));
+        let (writer, mut rx) = spy_writer(Duration::from_secs(5));
+        let (mapper, paths) = (identity(), [path]);
+        let serve = async || {
+            let slot = serve_slot().await;
+            let request = ("job-1", 7);
+            serve_nar_batch_request(
+                &handles,
+                &writer,
+                &mapper,
+                any_cache(),
+                request,
+                &paths,
+                slot,
+            )
+            .await
+            .unwrap()
+            .len()
+        };
+
+        let while_empty = serve().await;
+        let above_limit = serve().await;
+        drop(rx.recv().await);
+        let after_write = serve().await;
+
+        assert_eq!((while_empty, above_limit, after_write), (1, 0, 1));
+        let ServerMessage::NarBatch { nars, .. } = decode(rx.recv().await.unwrap()) else {
+            panic!("the request above the limit gets an answer");
+        };
+        assert!(nars.is_empty());
     }
 
     #[tokio::test]

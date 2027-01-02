@@ -70,6 +70,7 @@ pub struct InstanceMemory {
     pub cache_client_query_permits: Arc<Semaphore>,
     pub nar_downloads: Arc<Semaphore>,
     pub cache_nar_downloads: Arc<Semaphore>,
+    pub nar_batch_permits: Arc<Semaphore>,
     pub file_downloads: Arc<DownloadLimit>,
     pub dependency_closure_permits: Arc<Semaphore>,
     pub upload_body_read_limit: Arc<UploadBodyReadLimit>,
@@ -109,6 +110,10 @@ pub struct AppState {
 }
 
 pub type ServerState = AppState;
+
+/// A group counts until the connection wrote it. Groups over this limit get an empty response. The
+/// worker then requests the NARs one by one.
+pub const SMALL_NAR_GROUPS_IN_MEMORY: usize = 128;
 
 pub const MAX_OPEN_REQUESTS_PER_CALLER: usize = 256;
 

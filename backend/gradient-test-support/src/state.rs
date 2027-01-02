@@ -207,6 +207,7 @@ impl TestState {
                 cache_client_query_permits: Arc::new(tokio::sync::Semaphore::new(32)),
                 nar_downloads: Arc::new(tokio::sync::Semaphore::new(16)),
                 cache_nar_downloads: Arc::new(tokio::sync::Semaphore::new(8)),
+                nar_batch_permits: Arc::new(tokio::sync::Semaphore::new(32)),
                 file_downloads: Arc::new(DownloadLimit::new(16)),
                 dependency_closure_permits: Arc::new(tokio::sync::Semaphore::new(8)),
                 upload_body_read_limit: Arc::new(UploadBodyReadLimit::new(16)),
