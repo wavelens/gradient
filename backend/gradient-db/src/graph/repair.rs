@@ -102,12 +102,13 @@ pub fn log_repair_progress(scope: &RepairScope, report: &RepairReport) {
     }
 }
 
-async fn is_auto_repair_aborted<C: ConnectionTrait>(
+async fn is_repair_eval_aborted<C: ConnectionTrait>(
     db: &C,
     scope: &RepairScope,
 ) -> Result<bool, DbErr> {
-    let (RepairScope::Eval(evaluation) | RepairScope::RepairAfterContinuation { evaluation, .. }) =
-        scope
+    let (RepairScope::Eval(evaluation)
+    | RepairScope::RestartRequested { evaluation, .. }
+    | RepairScope::RepairAfterContinuation { evaluation, .. }) = scope
     else {
         return Ok(false);
     };
@@ -125,7 +126,7 @@ pub async fn next_repair_step(
     report: &mut RepairReport,
 ) -> Result<Option<RepairStep>, DbErr> {
     let db = &ctx.worker_db;
-    if is_auto_repair_aborted(db, scope).await? {
+    if is_repair_eval_aborted(db, scope).await? {
         return Ok(None);
     }
 
