@@ -64,8 +64,6 @@ pub(crate) async fn fail_sbom_evaluation(
 
 const MAX_BUILD_PRODUCTS_PER_REPORT: usize = 1_000;
 
-const DEPENDENCY_CHAIN_BUILDS_IN_ADVANCE: usize = 4;
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DispatchedJobCompletion {
     pub dispatched_job: DispatchedJobId,
@@ -342,10 +340,7 @@ impl Scheduler {
         mut worker_builds: WorkerUncommittedBuilds,
     ) -> Result<()> {
         let waiting = worker_builds.waiting_behind(reported);
-        if waiting.len() > DEPENDENCY_CHAIN_BUILDS_IN_ADVANCE / 2 {
-            return Ok(());
-        }
-        let free = DEPENDENCY_CHAIN_BUILDS_IN_ADVANCE - waiting.len();
+        let free = worker_builds.further_builds_allowed(&waiting);
         let mut next_builds: Vec<ParentWithPendingInputs> = Vec::new();
         let mut inputs = if waiting.is_empty() {
             vec![reported]

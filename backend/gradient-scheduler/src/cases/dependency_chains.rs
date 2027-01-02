@@ -168,6 +168,47 @@ async fn four_builds_are_assigned_in_advance_and_only_the_next_one_uses_the_slot
 }
 
 #[tokio::test]
+async fn finished_early_builds_bring_the_next_step_before_anything_is_stored() {
+    let (case, _) = chain_with_four_builds_assigned_in_advance(1).await;
+    let sent = case.process_queued_dispatch(W1).await;
+
+    for step in &sent[..2] {
+        assert_eq!(waits(&case, W1, P).await, None);
+        case.scheduler
+            .build_ended_before_commit(W1, step.job_id(), step.assignment_id(), true)
+            .await;
+    }
+
+    wait_until_assigned(&case, W1, P).await;
+    assert_eq!(case.sb(A).await.status, BuildStatus::Building);
+    for path in [B, C, D, N, P] {
+        assert_eq!(case.sb(path).await.status, BuildStatus::Created);
+        assert_eq!(case.dispatched_jobs_of(path).await, vec![]);
+    }
+    let sent = case.process_queued_dispatch(W1).await;
+    assert_eq!(sent.len(), 1, "only P is sent");
+    assert_eq!(sent[0].uncommitted_input_paths(), [store_path(N_OUT, "n")]);
+    case.check("after the second early build").await;
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn a_failed_early_build_brings_no_further_step() {
+    let (case, _) = chain_with_four_builds_assigned_in_advance(1).await;
+    let sent = case.process_queued_dispatch(W1).await;
+
+    for (step, succeeded) in [(&sent[0], true), (&sent[1], false)] {
+        case.scheduler
+            .build_ended_before_commit(W1, step.job_id(), step.assignment_id(), succeeded)
+            .await;
+    }
+
+    case.settled().await;
+    assert_not_started(&case, &[P]).await;
+    case.finish().await;
+}
+
+#[tokio::test]
 async fn step_assigned_only_direct_input_paths() {
     let (case, _) = chain_with_four_builds_assigned_in_advance(1).await;
 

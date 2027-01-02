@@ -14,6 +14,9 @@ use gradient_types::ids::{DerivationId, DispatchedJobId};
 use crate::early_build_result::EarlyBuildResult;
 use crate::jobs::{AssignmentRecord, PendingJob};
 
+const MAX_SENT_AHEAD_BUILDS: usize = 4;
+const MAX_UNSAVED_BUILDS: usize = 32;
+
 #[derive(Debug, Clone)]
 pub struct UncommittedJobAssignment {
     pub job_id: String,
@@ -254,6 +257,32 @@ impl WorkerUncommittedBuilds {
         inputs.split_off(1)
     }
 
+    pub fn further_builds_allowed(&self, waiting: &[DerivationId]) -> usize {
+        let unfinished = self.count_unfinished_derivations(waiting);
+        if unfinished > MAX_SENT_AHEAD_BUILDS / 2
+            || self.count_finished_uncommitted_builds() >= MAX_UNSAVED_BUILDS
+        {
+            return 0;
+        }
+        MAX_SENT_AHEAD_BUILDS - unfinished
+    }
+
+    fn count_unfinished_derivations(&self, derivations: &[DerivationId]) -> usize {
+        derivations
+            .iter()
+            .filter_map(|derivation| self.builds_by_derivation.get(derivation))
+            .filter(|build| build.unfinished)
+            .count()
+    }
+
+    fn count_finished_uncommitted_builds(&self) -> usize {
+        self.uncommitted_derivations
+            .keys()
+            .filter_map(|derivation| self.builds_by_derivation.get(derivation))
+            .filter(|build| !build.unfinished)
+            .count()
+    }
+
     pub fn filter_without_waiting_next(
         &self,
         derivations: impl IntoIterator<Item = DerivationId>,
@@ -324,5 +353,43 @@ impl WorkerUncommittedBuilds {
         }
         self.uncommitted_derivations
             .insert(derivation, pending_inputs.to_vec());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn chain(finished: usize, unfinished: usize) -> (WorkerUncommittedBuilds, Vec<DerivationId>) {
+        let waiting: Vec<DerivationId> = (0..finished + unfinished)
+            .map(|_| DerivationId::now_v7())
+            .collect();
+        let mut builds = WorkerUncommittedBuilds::default();
+        for (position, derivation) in waiting.iter().enumerate() {
+            builds.builds_by_derivation.insert(
+                *derivation,
+                HeldBuild::new(format!("job-{position}"), position >= finished),
+            );
+            builds.record_next_build(*derivation, &[]);
+        }
+        (builds, waiting)
+    }
+
+    #[test]
+    fn only_unfinished_builds_count_against_the_builds_sent_ahead() {
+        for (finished, unfinished, allowed) in [(0, 0, 4), (3, 2, 2), (9, 0, 4), (0, 3, 0)] {
+            let (builds, waiting) = chain(finished, unfinished);
+
+            assert_eq!(builds.further_builds_allowed(&waiting), allowed);
+        }
+    }
+
+    #[test]
+    fn a_worker_with_too_many_unsaved_builds_gets_no_further_ones() {
+        for (finished, allowed) in [(MAX_UNSAVED_BUILDS - 1, 4), (MAX_UNSAVED_BUILDS, 0)] {
+            let (builds, waiting) = chain(finished, 0);
+
+            assert_eq!(builds.further_builds_allowed(&waiting), allowed);
+        }
     }
 }
