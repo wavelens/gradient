@@ -116,12 +116,20 @@ async fn hosts_for_git_credentials_need_bare_host_names_and_the_ssh_key_permissi
     patch(json!(["https://github.com/acme"]))
         .await
         .assert_status_bad_request();
-    let project: Value = s
-        .server
-        .get(PROJECT_URL)
-        .add_header("authorization", s.auth.clone())
-        .await
-        .json();
+    let listed_hosts = async || {
+        let project: Value = s
+            .server
+            .get(PROJECT_URL)
+            .add_header("authorization", s.auth.clone())
+            .await
+            .json();
+        project["message"]["git_credential_hosts"].clone()
+    };
+    let replaced = listed_hosts().await;
+    patch(json!([])).await.assert_status_ok();
+    let emptied = listed_hosts().await;
+    patch(Value::Null).await.assert_status_ok();
+    let reset = listed_hosts().await;
     let mut settings_only = rows::view_role();
     settings_only.id = gradient_types::ids::RoleId::now_v7();
     settings_only.name = "settings".into();
@@ -140,10 +148,9 @@ async fn hosts_for_git_credentials_need_bare_host_names_and_the_ssh_key_permissi
         .json(&json!({ "git_credential_hosts": ["github.com"] }))
         .await;
 
-    assert_eq!(
-        project["message"]["git_credential_hosts"],
-        json!(["git.example:8443", "github.com"])
-    );
+    assert_eq!(replaced, json!(["git.example:8443", "github.com"]));
+    assert_eq!(emptied, json!([]));
+    assert_eq!(reset, Value::Null);
     refused.assert_status_forbidden();
     s.db.finish().await;
     without_ssh_key.db.finish().await;

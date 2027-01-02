@@ -29,7 +29,7 @@ fn state_with_channels(channels: Value) -> String {
 }
 
 #[tokio::test]
-async fn declared_git_credential_hosts_replace_the_hosts_of_the_https_credentials() {
+async fn declared_git_credential_hosts_are_stored_and_a_missing_list_stays_null() {
     let test_db = TestDatabase::create().await;
     let db = test_db.connection();
     rows::admin_role()
@@ -63,15 +63,23 @@ async fn declared_git_credential_hosts_replace_the_hosts_of_the_https_credential
         .await
         .unwrap();
     let without_list = test_db.rows::<EProject>().await.remove(0);
+    let exported_without_list = crate::export::export_state(&db).await.unwrap();
+    state.apply(&db, &declared(json!([])), true).await.unwrap();
+    let with_empty_list = test_db.rows::<EProject>().await.remove(0);
 
     let hosts = vec!["git.example:8443".to_owned(), "github.com".to_owned()];
-    assert_eq!(stored.git_credential_hosts, hosts);
+    assert_eq!(stored.git_credential_hosts, Some(hosts.clone()));
     assert_eq!(
         exported.configuration.projects["acme"].git_credential_hosts,
         Some(hosts)
     );
     assert!(refused.is_err());
-    assert_eq!(without_list.git_credential_hosts, Vec::<String>::new());
+    assert_eq!(without_list.git_credential_hosts, None);
+    assert_eq!(
+        exported_without_list.configuration.projects["acme"].git_credential_hosts,
+        None
+    );
+    assert_eq!(with_empty_list.git_credential_hosts, Some(Vec::new()));
     test_db.finish().await;
 }
 

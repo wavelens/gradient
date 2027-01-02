@@ -249,7 +249,7 @@ A wildcard, commit status settings and triggers for added tasks belong to each c
 
 Anonymous read requests to GitHub have a limit of 60 per hour per IP address. Tokens let Gradient authenticate repository polling, commit checks, and flake.lock input updates. Gradient can pick the first available source.
 
-1. HTTPS credentials for `github.com` in the project. Gradient can send the credentials for the repositories of tasks. Gradient can also send them for all other repositories when `github.com` is in **Hosts for Git Credentials**.
+1. HTTPS credentials for `github.com` in the project. Gradient can send the credentials for the repositories of tasks. Gradient can send them to all other repositories too when **Hosts for Git Credentials** is empty or contains `github.com`.
 2. A read token from the installation of the GitHub App for the task. This token can read only the contents of the task repository. The token is valid for 1 hour. Set up a connection and a repository grant on the task.
 3. Server-wide GitHub token from `services.gradient.github.accessTokenFile`. Only the server can use this token for its own requests. Workers don't receive it.
 4. No token.

@@ -21,19 +21,6 @@ use gradient_types::*;
 use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, IntoActiveModel, QueryFilter, Set};
 use std::collections::{HashMap, HashSet};
 
-fn git_credential_hosts(state_project: &StateProject) -> Vec<String> {
-    state_project
-        .git_credential_hosts
-        .clone()
-        .unwrap_or_else(|| {
-            state_project
-                .git_https_credentials
-                .iter()
-                .map(|credential| credential.host.clone())
-                .collect()
-        })
-}
-
 impl<'a> StateApplicator<'a> {
     /// Membership reconciliation is happening later in `apply_project_members`. It must run after
     /// `apply_roles` to resolve custom project roles inserted in the same pass.
@@ -102,9 +89,12 @@ impl<'a> StateApplicator<'a> {
                 existing_project.as_ref().map(|project| project.created_by),
             )?;
 
-            let git_credential_hosts =
-                normalize_git_credential_hosts(&git_credential_hosts(state_project))
-                    .map_err(|host| invalid_git_host_error_message(&host))?;
+            let git_credential_hosts = state_project
+                .git_credential_hosts
+                .as_deref()
+                .map(normalize_git_credential_hosts)
+                .transpose()
+                .map_err(|host| invalid_git_host_error_message(&host))?;
 
             let now = now();
 

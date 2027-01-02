@@ -123,10 +123,10 @@ async fn load_project_credential_scope<C: ConnectionTrait>(
     let hosts = EProject::find_by_id(project)
         .select_only()
         .column(CProject::GitCredentialHosts)
-        .into_tuple::<Vec<String>>()
+        .into_tuple::<Option<Vec<String>>>()
         .one(db)
         .await?
-        .unwrap_or_default();
+        .flatten();
     let mut tasks = ETask::find()
         .filter(CTask::Project.eq(project))
         .all(db)
@@ -140,18 +140,48 @@ async fn load_project_credential_scope<C: ConnectionTrait>(
             .await
     })
     .await?;
-    let mut repositories: Vec<String> = tasks
+    let urls: Vec<&str> = tasks
         .iter()
         .map(|task| task.repository.as_str())
         .chain(overrides.iter().filter_map(|row| row.url.as_deref()))
-        .filter_map(repository_text)
         .collect();
+    let mut repositories: Vec<String> = urls.iter().copied().filter_map(repository_text).collect();
     repositories.sort();
     repositories.dedup();
+    let hosts = match hosts {
+        Some(hosts) => hosts,
+        None => automatic_git_credential_hosts(db, project, &urls, repository_text).await?,
+    };
     Ok(CredentialScope {
         hosts,
         repositories,
     })
+}
+
+async fn automatic_git_credential_hosts<C: ConnectionTrait>(
+    db: &C,
+    project: ProjectId,
+    task_urls: &[&str],
+    repository_text: fn(&str) -> Option<String>,
+) -> Result<Vec<String>, DbErr> {
+    let mut hosts: Vec<String> = EProjectGitHttpsCredential::find()
+        .select_only()
+        .column(CProjectGitHttpsCredential::Host)
+        .filter(CProjectGitHttpsCredential::Project.eq(project))
+        .filter(CProjectGitHttpsCredential::TakenFromRepositoryAddress.eq(false))
+        .into_tuple()
+        .all(db)
+        .await?;
+    let ssh_hosts = task_urls
+        .iter()
+        .copied()
+        .filter(|url| check_repository_url_is_ssh(url))
+        .filter_map(repository_text)
+        .filter_map(|text| text.split_once('/').map(|(host, _)| host.to_owned()));
+    hosts.extend(ssh_hosts);
+    hosts.sort();
+    hosts.dedup();
+    Ok(hosts)
 }
 
 pub async fn set_public<C: ConnectionTrait>(
@@ -374,6 +404,86 @@ mod tests {
         .await;
         assert!(!can_start(true).await, "the only holder is deactivated");
         assert!(can_start(false).await, "the option is off");
+        db.finish().await;
+    }
+
+    #[tokio::test]
+    async fn projects_without_a_host_list_use_their_credentials_on_the_hosts_of_their_tasks() {
+        let db = TestDatabase::create().await;
+        let conn = db.connection();
+        crate::rows::insert::<EUser, _>(&conn, rows::user())
+            .await
+            .expect("the owner is written");
+        let project = MProject {
+            git_credential_hosts: None,
+            ..rows::project()
+        };
+        let project = crate::rows::insert::<EProject, _>(&conn, project)
+            .await
+            .expect("the project is written")
+            .id;
+        let mut build_request = rows::build_request_task(TaskId::now_v7());
+        build_request.repository = "git@build-request.example:acme/app".into();
+        let task_with_repository = |name: &str, repository: &str| MTask {
+            id: TaskId::now_v7(),
+            name: name.into(),
+            repository: repository.into(),
+            ..rows::task()
+        };
+        let ssh_task = task_with_repository("ssh", "ssh://git@Git.Example:2222/acme/app");
+        for task in [
+            ssh_task.clone(),
+            task_with_repository("same-host", "ssh://git@git.example:2222/acme/other"),
+            task_with_repository("https", "https://public.example/acme/app"),
+            build_request,
+        ] {
+            crate::rows::insert::<ETask, _>(&conn, task)
+                .await
+                .expect("the task is written");
+        }
+        crate::flake_input_overrides::insert(
+            &conn,
+            MTaskFlakeInputOverride {
+                id: FlakeInputOverrideId::now_v7(),
+                task: ssh_task.id,
+                input_name: "lib".into(),
+                url: Some("git+ssh://git@override.example/lib?ref=main".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("the override is written");
+        for (host, taken_from_repository_address) in
+            [("login.example:8443", false), ("address.example", true)]
+        {
+            crate::project_git_https_credentials::upsert(
+                &conn,
+                project,
+                host,
+                "ci",
+                "encrypted".into(),
+                None,
+                taken_from_repository_address,
+            )
+            .await
+            .expect("the credential is written");
+        }
+
+        let scope = load_project_allowed_hosts_and_repos(&conn, project)
+            .await
+            .expect("the scope loads");
+        db.execute("UPDATE project SET git_credential_hosts = '{}'")
+            .await;
+        let strict_scope = load_project_allowed_hosts_and_repos(&conn, project)
+            .await
+            .expect("the scope loads");
+
+        assert_eq!(
+            scope.hosts,
+            ["git.example:2222", "login.example:8443", "override.example"]
+        );
+        assert_eq!(strict_scope.hosts, Vec::<String>::new());
+        assert_eq!(strict_scope.repositories, scope.repositories);
         db.finish().await;
     }
 

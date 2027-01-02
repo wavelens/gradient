@@ -33,7 +33,7 @@ pub(crate) enum BuildRequestRefusal {
     #[error("Invalid repository URL: {reason}")]
     InvalidRepositoryUrl { reason: String },
     #[error(
-        "The project SSH key works for repositories in the project's tasks and for hosts in the project setting `git_credential_hosts` only. Add the host of this repository to the setting, or use an HTTPS URL for public repositories."
+        "The project SSH key works for repositories in the project's tasks and for hosts in the project setting `git_credential_hosts` only. Add the host of this repository to the setting, or use an HTTPS URL for a public repository. Explicit lists replace the automatic hosts, which are hosts with stored HTTPS credentials and SSH hosts of project tasks."
     )]
     SshRepositoryNotAllowed,
     #[error("Invalid multipart payload: {reason}")]
