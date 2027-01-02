@@ -781,7 +781,7 @@
     "flag": "nar-send-chunk-timeout-secs",
     "env": "GRADIENT_NAR_SEND_CHUNK_TIMEOUT_SECS",
     "type": "NonZeroU64",
-    "description": "Seconds an outbound `NarPush` chunk can wait for the WebSocket to drain before an abort\nof the transfer with `NarAbort`.",
+    "description": "Seconds an outbound `NarPush` chunk can wait while no queued message leaves the WebSocket.\nA longer wait stops the transfer with `NarAbort`. Large messages before the chunk extend\nthis wait by the same number of seconds for each 512 KiB.",
     "default": "30",
     "values": []
   },

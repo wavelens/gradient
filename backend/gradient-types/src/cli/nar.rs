@@ -31,8 +31,9 @@ pub struct NarArgs {
     #[arg(default_value = "60")]
     pub storage_open_timeout_secs: NonZeroU64,
 
-    /// Seconds an outbound `NarPush` chunk can wait for the WebSocket to drain before an abort
-    /// of the transfer with `NarAbort`.
+    /// Seconds an outbound `NarPush` chunk can wait while no queued message leaves the WebSocket.
+    /// A longer wait stops the transfer with `NarAbort`. Large messages before the chunk extend
+    /// this wait by the same number of seconds for each 512 KiB.
     #[arg(default_value = "30")]
     pub send_chunk_timeout_secs: NonZeroU64,
 

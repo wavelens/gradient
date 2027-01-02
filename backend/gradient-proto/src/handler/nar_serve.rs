@@ -25,7 +25,7 @@ use gradient_types::ids::{CacheId, CachedPathId, ProjectId};
 use gradient_types::{MCachedPath, StorePath, StorePathMapper};
 use gradient_util::telemetry::{GAUGES, Gauges};
 use gradient_wire::messages::{CompressedNar, ServerMessage};
-use gradient_wire::session::frame::send_server_msg;
+use gradient_wire::session::frame::{SendError, send_server_msg};
 use gradient_wire::{MAX_NAR_SIZE_IN_MULTI_NAR, MAX_PROTO_BATCH_BYTES, chunk_by_encoded_size};
 use sea_orm::DbErr;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -35,7 +35,7 @@ use super::SessionHandles;
 use super::socket::ProtoWriter;
 
 pub(super) struct ServeSlot {
-    _permits: Vec<OwnedSemaphorePermit>,
+    permits: Vec<OwnedSemaphorePermit>,
     gauges: &'static Gauges,
 }
 
@@ -67,10 +67,11 @@ impl ServeSlot {
         drop(waiting);
         gauges.serves_active.inc();
 
-        Some(Self {
-            _permits: permits,
-            gauges,
-        })
+        Some(Self { permits, gauges })
+    }
+
+    fn release_server_permit(&mut self) {
+        self.permits.truncate(1);
     }
 }
 
@@ -192,6 +193,7 @@ pub(super) async fn serve_nar_batch_request(
     reader: StorePathContentVariantReader,
     (job_id, request_id): (&str, u64),
     paths: &[String],
+    mut slot: ServeSlot,
 ) -> anyhow::Result<Vec<ServedNar>> {
     let parsed: Vec<(&String, StorePath)> = paths
         .iter()
@@ -215,12 +217,17 @@ pub(super) async fn serve_nar_batch_request(
         .unwrap_or_default()
         .into_iter()
         .unzip();
-    let reply = ServerMessage::NarBatch {
+    slot.release_server_permit();
+    let reply = |nars| ServerMessage::NarBatch {
         job_id: job_id.to_owned(),
         nars,
         request_id,
     };
-    send_server_msg(writer, &reply).await?;
+    if let Err(error) = send_server_msg(writer, &reply(nars)).await {
+        drop(slot);
+        while send_server_msg(writer, &reply(Vec::new())).await == Err(SendError::Stalled) {}
+        return Err(error.into());
+    }
     selected?;
     Ok(served)
 }
@@ -1646,6 +1653,73 @@ mod serve_nar_tests {
         nars
     }
 
+    async fn serve_slot() -> ServeSlot {
+        let permit = || Arc::new(Semaphore::new(1));
+        ServeSlot::acquire([permit(), permit()]).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_nar_batch_that_could_not_be_sent_is_answered_without_nars() {
+        let hash = "a".repeat(32);
+        let row = MCachedPath {
+            hash: hash.clone(),
+            nar_object_storage_key: "object".into(),
+            nar_size: 3,
+            created_at: gradient_types::now() - chrono::Duration::days(1),
+            ..Default::default()
+        };
+        let state = test_state(
+            mock_db()
+                .append_query_results([vec![row]])
+                .into_connection(),
+        );
+        state
+            .nar_storage
+            .put("object", b"nar".to_vec())
+            .await
+            .unwrap();
+        let (writer, mut rx) = spy_writer(Duration::from_millis(50));
+        while send_server_msg(&writer, &ServerMessage::Draining)
+            .await
+            .is_ok()
+        {}
+        let (connection, server) = (Arc::new(Semaphore::new(1)), Arc::new(Semaphore::new(1)));
+        let slot = ServeSlot::acquire([connection, Arc::clone(&server)])
+            .await
+            .unwrap();
+
+        let handles = SessionHandles::from_state(&state);
+        let mapper = identity();
+        let paths = [format!("/nix/store/{hash}-pkg")];
+        let request = ("job-1", 7);
+        let serve = serve_nar_batch_request(
+            &handles,
+            &writer,
+            &mapper,
+            any_cache(),
+            request,
+            &paths,
+            slot,
+        );
+        let worker = async {
+            let _server_permit = server.acquire().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            while let Some(frame) = rx.recv().await {
+                if let ServerMessage::NarBatch {
+                    nars, request_id, ..
+                } = decode(frame)
+                {
+                    return (nars.len(), request_id);
+                }
+            }
+            panic!("the worker never gets an answer");
+        };
+        let (served, answer) = tokio::join!(serve, worker);
+
+        assert!(served.is_err());
+        assert_eq!(answer, (0, 7));
+    }
+
     #[tokio::test]
     async fn a_nar_batch_serves_only_what_a_single_nar_request_may_read() {
         use gradient_fixtures::store_path_content_variants::{
@@ -1678,6 +1752,7 @@ mod serve_nar_tests {
             StorePathContentVariantReader::Project(readers.project_b),
             ("job-1", 7),
             &paths,
+            serve_slot().await,
         )
         .await
         .unwrap();
@@ -1735,6 +1810,7 @@ mod serve_nar_tests {
             any_cache(),
             ("job-1", 7),
             &paths,
+            serve_slot().await,
         )
         .await
         .unwrap();
@@ -1806,6 +1882,7 @@ mod serve_nar_tests {
             StorePathContentVariantReader::Cache(cache),
             ("job-1", 7),
             &paths,
+            serve_slot().await,
         )
         .await
         .unwrap();
