@@ -35,11 +35,15 @@ pub(super) const CHAIN: [(&str, &str); 6] = [
 ];
 
 fn chain_shape(evaluation: EvaluationId) -> Shape {
+    insert_derivation_chain(evaluation, &CHAIN)
+}
+
+pub(super) fn insert_derivation_chain(evaluation: EvaluationId, chain: &[(&str, &str)]) -> Shape {
     let mut shape = shape()
         .evaluation(evaluation)
         .evaluation_status(EvaluationStatus::Building)
         .worker_registration(W1);
-    for (position, (path, out)) in CHAIN.into_iter().enumerate() {
+    for (position, (path, out)) in chain.iter().enumerate() {
         shape = shape
             .derivation(path)
             .inputs_recorded()
@@ -48,11 +52,12 @@ fn chain_shape(evaluation: EvaluationId) -> Shape {
             .job()
             .output(out);
         shape = match position.checked_sub(1) {
-            Some(input) => shape.depends_on(CHAIN[input].0),
+            Some(input) => shape.depends_on(chain[input].0),
             None => shape.build_status(BuildStatus::Queued),
         };
     }
-    shape.entry_point(&attr_of(P))
+    let (last, _) = chain[chain.len() - 1];
+    shape.entry_point(&attr_of(last))
 }
 
 async fn start_first_build(case: &SchedulerCase, worker: &str, slots: u32) -> DispatchedJobId {
@@ -63,7 +68,7 @@ async fn start_first_build(case: &SchedulerCase, worker: &str, slots: u32) -> Di
     claimed[0].assignment_id()
 }
 
-async fn report_output(case: &SchedulerCase, worker: &str, path: &str, out: &str) {
+pub(super) async fn report_output(case: &SchedulerCase, worker: &str, path: &str, out: &str) {
     let key = case.key(path).await;
     case.report_build_output(worker, &key, vec![build_output(path, out)], false, None)
         .await;
@@ -87,7 +92,7 @@ pub(super) async fn waits(case: &SchedulerCase, worker: &str, path: &str) -> Opt
     case.job_waits_for_input_commit(worker, &key).await
 }
 
-async fn wait_until_assigned(case: &SchedulerCase, worker: &str, path: &str) {
+pub(super) async fn wait_until_assigned(case: &SchedulerCase, worker: &str, path: &str) {
     tokio::time::timeout(Duration::from_secs(5), async {
         while waits(case, worker, path).await.is_none() {
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -100,7 +105,14 @@ async fn wait_until_assigned(case: &SchedulerCase, worker: &str, path: &str) {
 pub(super) async fn chain_with_four_builds_assigned_in_advance(
     slots: u32,
 ) -> (SchedulerCase, DispatchedJobId) {
-    let case = SchedulerCase::start(chain_shape(EvaluationId::now_v7())).await;
+    start_case_with_four_builds_ahead(chain_shape(EvaluationId::now_v7()), slots).await
+}
+
+pub(super) async fn start_case_with_four_builds_ahead(
+    shape: Shape,
+    slots: u32,
+) -> (SchedulerCase, DispatchedJobId) {
+    let case = SchedulerCase::start(shape).await;
     super::claims::send_three_core_averages(&case).await;
     case.connect(W1, w_all().slots(slots).cpus(8)).await;
     let first = start_first_build(&case, W1, slots).await;
