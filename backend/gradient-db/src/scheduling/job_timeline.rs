@@ -23,9 +23,10 @@ WHERE dj.id = v.id AND dj.finished_at IS NULL AND "#, crate::lock_dispatched_job
         params = [NewUuids(256), Texts("2026-01-01 00:00:00", 256), Ints(0, 256), Ints(0, 256)];
 
     WRITE_FINISHED_TIMELINES_SET_ELAPSED = concat!(r#"
-UPDATE dispatched_job dj SET worker_elapsed_ms = v.worker_elapsed_ms
-FROM unnest($1::uuid[], $2::timestamp[], $4::bigint[]) AS v(id, received_at, worker_elapsed_ms)
-WHERE dj.id = v.id AND dj.finished_at = v.received_at AND dj.worker_elapsed_ms IS NULL AND "#, crate::lock_dispatched_job_in_id_order!()),
+UPDATE dispatched_job dj SET finished_at = v.received_at, worker_elapsed_ms = v.worker_elapsed_ms
+FROM unnest($1::uuid[], $2::timestamp[], $3::smallint[], $4::bigint[]) AS v(id, received_at, outcome, worker_elapsed_ms)
+WHERE dj.id = v.id AND (dj.finished_at = v.received_at OR (dj.outcome = 0 AND v.outcome = 0))
+  AND dj.worker_elapsed_ms IS NULL AND "#, crate::lock_dispatched_job_in_id_order!()),
         params = [NewUuids(256), Texts("2026-01-01 00:00:00", 256), Ints(0, 256), Ints(0, 256)];
 
     WRITE_FINISHED_TIMELINES_PHASES = r#"
@@ -330,6 +331,43 @@ mod tests {
         };
         assert_eq!((row.id, row.worker_elapsed_ms), (dispatched, Some(10_000)));
         db.finish().await;
+    }
+
+    #[tokio::test]
+    async fn final_report_keeps_times_after_early_row_close() {
+        for (outcome, stored) in [
+            (DispatchedJobOutcome::Completed, true),
+            (DispatchedJobOutcome::Abandoned, false),
+        ] {
+            let saved_at = received_at() - Duration::seconds(3);
+            let db = shape()
+                .evaluation(EvaluationId::now_v7())
+                .derivation(&path(1))
+                .build_status(BuildStatus::Building)
+                .attempt(AttemptOutcome::Running, None)
+                .open_assignment()
+                .closed(outcome, saved_at)
+                .into_database()
+                .await;
+            let conn = db.connection();
+            let dispatched = db.rows::<EDispatchedJob>().await.remove(0).id;
+
+            let closed = write_finished_timelines(&conn, &[build_timeline(dispatched)])
+                .await
+                .unwrap();
+
+            let row = db.rows::<EDispatchedJob>().await.remove(0);
+            let (finished_at, elapsed_ms) = if stored {
+                (received_at(), Some(10_000))
+            } else {
+                (saved_at, None)
+            };
+            assert_eq!(closed.len(), usize::from(stored), "{outcome:?}");
+            assert_eq!(row.outcome, Some(outcome));
+            assert_eq!(row.finished_at, Some(finished_at), "{outcome:?}");
+            assert_eq!(row.worker_elapsed_ms, elapsed_ms, "{outcome:?}");
+            db.finish().await;
+        }
     }
 
     #[tokio::test]
