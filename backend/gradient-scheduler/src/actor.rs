@@ -2081,7 +2081,12 @@ impl SchedulerCore {
         waiting: &UncommittedJobAssignment,
         reported: DerivationId,
     ) -> Option<(String, AssignmentRecord, WorkerJobScore)> {
-        if waiting.pending_inputs != [reported] {
+        let input_is_early = waiting.pending_input_job_ids.iter().any(|job_id| {
+            self.uncommitted_assignments
+                .early_assignment_for_job(job_id)
+                .is_some()
+        });
+        if waiting.pending_inputs != [reported] || input_is_early {
             return None;
         }
         let (worker, record, score) =
