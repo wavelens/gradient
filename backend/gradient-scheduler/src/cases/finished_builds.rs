@@ -21,7 +21,7 @@ use super::dependency_chains::{
 use super::{
     A, A_OUT, B, C, C_OUT, D, N, P, SchedulerCase, build_output, output_nar, with_references,
 };
-use crate::actor::{INPUT_CONTENT_CHANGED_REASON, INPUTS_NOT_SENT_REASON};
+use crate::actor::{INPUT_CONTENT_CHANGED_REASON, INPUTS_NOT_SENT_REASON, SchedulerMsg};
 use crate::early_build_result::{EarlyBuildResult, UnrecordedOutput, WorkerBuildReport};
 
 const W1: &str = "w1";
@@ -277,6 +277,27 @@ async fn results_of_a_lost_connection_are_dropped_and_their_steps_build_again() 
     case.admit_startable_moves().await;
     chain.assert_unrecorded(&[1]).await;
     assert_not_started(case, &[B, C, D, N, P]).await;
+    chain.case.finish().await;
+}
+
+#[tokio::test]
+async fn finished_build_is_saved_again_after_lost_reply() {
+    let chain = ChainWithFinishedSteps::with_finished(&[1, 2]).await;
+    let case = &chain.case;
+    let job_ids = vec![case.key(B).await];
+
+    let lost = case
+        .scheduler
+        .call(|reply| SchedulerMsg::StartLoadedWaitingJobs { job_ids, reply })
+        .await
+        .expect("the scheduler answers");
+    assert_eq!(lost.finished[0].builds.len(), 2);
+    assert_eq!(lost.saving.len(), 1);
+    drop(lost);
+    chain.save_first().await;
+
+    chain.assert_saved(&[1, 2]).await;
+    case.check("after the second save").await;
     chain.case.finish().await;
 }
 

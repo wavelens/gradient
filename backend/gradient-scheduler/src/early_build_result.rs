@@ -165,6 +165,7 @@ pub struct FinishedEarlyBuild {
     pub derivation: DerivationId,
     pub pending_inputs: Vec<DerivationId>,
     pub result: Arc<EarlyBuildResult>,
+    pub strong_ref: Arc<()>,
 }
 
 pub struct WorkerEarlyBuilds {
