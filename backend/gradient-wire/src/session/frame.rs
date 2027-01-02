@@ -14,7 +14,7 @@ use bytes::Bytes;
 use futures::stream::SplitStream;
 use futures::{Sink, SinkExt, StreamExt};
 use tokio::net::TcpStream;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::Message as TungsteniteMessage;
 use tokio_tungstenite::tungstenite::protocol::CloseFrame as TungsteniteCloseFrame;
@@ -666,7 +666,19 @@ pub trait MsgObserver<M>: Send + Sync {
 
 struct BulkFrame {
     bytes: Bytes,
+    _permit: FramePermit,
+}
+
+struct FramePermit {
     _slot: OwnedSemaphorePermit,
+    frame_bytes: usize,
+    last_taken_bytes: watch::Sender<usize>,
+}
+
+impl Drop for FramePermit {
+    fn drop(&mut self) {
+        self.last_taken_bytes.send_replace(self.frame_bytes);
+    }
 }
 
 type BulkReceiver = urgent_keyed_channel::Receiver<Option<String>, BulkFrame>;
@@ -676,6 +688,7 @@ pub(crate) struct BulkLaneSender {
     frames: KeyedUrgentSender<Option<String>, BulkFrame>,
     data_slots: Arc<Semaphore>,
     job_result_slots: Arc<Semaphore>,
+    last_taken_bytes: watch::Sender<usize>,
     job_ids_by_upload: Arc<Mutex<HashMap<u64, String>>>,
 }
 
@@ -686,6 +699,7 @@ impl BulkLaneSender {
             frames,
             data_slots: Arc::new(Semaphore::new(WRITER_QUEUE_DEPTH)),
             job_result_slots: Arc::new(Semaphore::new(WRITER_QUEUE_DEPTH)),
+            last_taken_bytes: watch::Sender::new(0),
             job_ids_by_upload: Arc::default(),
         };
         (bulk_tx, bulk_rx)
@@ -706,7 +720,15 @@ impl BulkLaneSender {
             .acquire_owned()
             .await
             .map_err(|_| SendError::Closed)?;
-        let frame = BulkFrame { bytes, _slot: slot };
+        let permit = FramePermit {
+            _slot: slot,
+            frame_bytes: bytes.len(),
+            last_taken_bytes: self.last_taken_bytes.clone(),
+        };
+        let frame = BulkFrame {
+            bytes,
+            _permit: permit,
+        };
         let queued = if is_job_result {
             self.frames.send_before_other_keys(job_id, frame)
         } else {
@@ -717,6 +739,27 @@ impl BulkLaneSender {
             .bulk_lane_peak
             .observe(fill_permille(slots.available_permits(), WRITER_QUEUE_DEPTH));
         Ok(())
+    }
+
+    /// A send over a slow connection can take longer than the timeout as long as frames keep
+    /// leaving the queue. The send can only fail when no frame leaves the queue within the time
+    /// that the last frame can need.
+    async fn send_with_stall_timeout(
+        &self,
+        per_chunk: Duration,
+        send: impl Future<Output = Result<(), SendError>>,
+    ) -> Result<(), SendError> {
+        let mut last_taken_bytes = self.last_taken_bytes.subscribe();
+        tokio::pin!(send);
+        loop {
+            let timeout = send_timeout_for_bytes(per_chunk, *last_taken_bytes.borrow_and_update());
+            tokio::select! {
+                biased;
+                sent = &mut send => return sent,
+                Ok(()) = last_taken_bytes.changed() => {}
+                () = tokio::time::sleep(timeout) => return Err(SendError::Stalled),
+            }
+        }
     }
 }
 
@@ -815,34 +858,37 @@ impl<M: WireMessage> MsgWriter<M> {
             job_id,
             ..
         } = frame;
-        let queue = async {
-            if let Some(bulk_tx) = &self.bulk_tx
-                && bulk
-            {
-                return bulk_tx.send(job_id, is_job_result, bytes).await;
+        let timeout = self.send_chunk_timeout;
+        let queued = match &self.bulk_tx {
+            Some(bulk_tx) if bulk => {
+                let send = bulk_tx.send(job_id, is_job_result, bytes);
+                bulk_tx.send_with_stall_timeout(timeout, send).await
             }
-            let lane = &self.control_tx;
-            lane.send(bytes).await.map_err(|_| SendError::Closed)?;
-            GAUGES
-                .control_lane_peak
-                .observe(fill_permille(lane.capacity(), lane.max_capacity()));
-            Ok(())
+            _ => {
+                let lane = &self.control_tx;
+                match tokio::time::timeout(timeout, lane.send(bytes)).await {
+                    Ok(Ok(())) => {
+                        GAUGES
+                            .control_lane_peak
+                            .observe(fill_permille(lane.capacity(), lane.max_capacity()));
+                        Ok(())
+                    }
+                    Ok(Err(_)) => Err(SendError::Closed),
+                    Err(_) => Err(SendError::Stalled),
+                }
+            }
         };
-
-        match tokio::time::timeout(self.send_chunk_timeout, queue).await {
-            Ok(queued) => queued,
-            Err(_) => {
-                let lane_name = if bulk { "bulk" } else { "control" };
-                STATS.record(metric::PROTO_SEND_STALLS, lane_name, 1.0);
-                warn!(
-                    timeout_secs = self.send_chunk_timeout.as_secs(),
-                    bulk,
-                    "{}",
-                    SendError::Stalled
-                );
-                Err(SendError::Stalled)
-            }
+        if queued == Err(SendError::Stalled) {
+            let lane_name = if bulk { "bulk" } else { "control" };
+            STATS.record(metric::PROTO_SEND_STALLS, lane_name, 1.0);
+            warn!(
+                timeout_secs = timeout.as_secs(),
+                bulk,
+                "{}",
+                SendError::Stalled
+            );
         }
+        queued
     }
 }
 
@@ -1001,7 +1047,10 @@ where
 
 /// The deadline can grow with batch size, so peers that read at least one 512 KiB chunk per send timeout can keep the connection.
 fn send_timeout_for_batch(per_chunk: Duration, batch: &[Bytes]) -> Duration {
-    let bytes: usize = batch.iter().map(Bytes::len).sum();
+    send_timeout_for_bytes(per_chunk, batch.iter().map(Bytes::len).sum())
+}
+
+fn send_timeout_for_bytes(per_chunk: Duration, bytes: usize) -> Duration {
     let chunks = u32::try_from(bytes.div_ceil(BULK_CHUNK_SIZE).max(1)).unwrap_or(u32::MAX);
     per_chunk.saturating_mul(chunks)
 }
@@ -1767,6 +1816,77 @@ mod writer_tests {
             Err(SendError::Stalled)
         );
         assert_eq!(writer.send_msg(&job_completed("fast")).await, Ok(()));
+    }
+
+    async fn failed_sends_over_slow_link(megabits_per_second: u64, jobs: usize) -> (usize, usize) {
+        const OPEN_GROUPS_PER_JOB: usize = 4;
+        const SERVES_PER_CONNECTION: usize = 32;
+        const LARGE_NAR_CHUNKS: usize = 20;
+
+        let (writer, control_rx, bulk_rx) = unwired_writer(8, Duration::from_secs(30));
+        let link = Box::pin(futures::sink::unfold(
+            (),
+            move |(), frame: Bytes| async move {
+                let bits = frame.len() as u64 * 8;
+                tokio::time::sleep(Duration::from_micros(bits / megabits_per_second)).await;
+                Ok::<_, Infallible>(())
+            },
+        ));
+        let mut writer_task = JoinSet::new();
+        writer_task.spawn(write_frame_batches_to_sink(
+            WriterLanes::new(control_rx, bulk_rx),
+            link,
+            std::convert::identity,
+            None,
+        ));
+
+        let serves = Semaphore::new(SERVES_PER_CONNECTION);
+        let full_group = Bytes::from(vec![7; 4 * 1024 * 1024 - 1024]);
+        let groups = (0..jobs * OPEN_GROUPS_PER_JOB).map(|group| {
+            let message = ServerMessage::NarBatch {
+                job_id: format!("job-{}", group % jobs),
+                nars: vec![crate::messages::CompressedNar {
+                    store_path: "/nix/store/x".into(),
+                    data: full_group.clone(),
+                }],
+                request_id: group as u64,
+            };
+            let (writer, serves) = (&writer, &serves);
+            async move {
+                let _serve = serves.acquire().await.unwrap();
+                writer.send_msg(&message).await.is_err()
+            }
+        });
+        let large_nar = async {
+            let mut failed = 0;
+            for chunk in 0..LARGE_NAR_CHUNKS {
+                let message = ServerMessage::NarPush {
+                    job_id: "large".into(),
+                    store_path: "/nix/store/large".into(),
+                    data: full_group.slice(..BULK_CHUNK_SIZE),
+                    offset: (chunk * BULK_CHUNK_SIZE) as u64,
+                    is_final: chunk + 1 == LARGE_NAR_CHUNKS,
+                };
+                failed += usize::from(writer.send_msg(&message).await.is_err());
+            }
+            failed
+        };
+        let (groups, failed_chunks) = tokio::join!(futures::future::join_all(groups), large_nar);
+        (
+            groups.into_iter().filter(|failed| *failed).count(),
+            failed_chunks,
+        )
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_link_loses_no_nar_while_it_keeps_sending() {
+        for (megabits_per_second, jobs) in [(1, 16), (5, 8), (10, 16), (20, 16), (50, 16)] {
+            assert_eq!(
+                failed_sends_over_slow_link(megabits_per_second, jobs).await,
+                (0, 0),
+                "{megabits_per_second} Mbit/s with {jobs} jobs"
+            );
+        }
     }
 
     #[tokio::test(start_paused = true)]

@@ -14,7 +14,7 @@ use gradient_wire::messages::{CachedPath, CompressedNar, QueryMode};
 use gradient_wire::types::{JobPhase, UrlWithSecretQuery};
 use gradient_wire::{MAX_NAR_SIZE_IN_MULTI_NAR, MAX_PROTO_BATCH_BYTES};
 use gradient_worker_client::compression::resolve_compression;
-use gradient_worker_client::nar_recv::{MAX_OPEN_REQUESTS, NarPayload};
+use gradient_worker_client::nar_recv::{MAX_OPEN_REQUESTS, NarBatchGuard, NarPayload};
 use gradient_worker_client::shared_download::DownloadTiming;
 use gradient_worker_client::throughput::DOWNLOAD;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -483,22 +483,39 @@ impl<'a> PrefetchRun<'a> {
     }
 
     fn start_queued_downloads(&mut self) {
-        while let Some((transport, downloads)) = self.take_fitting_download() {
-            self.start_download(transport, downloads);
+        while let Some((transport, downloads, batch_request)) = self.take_fitting_download() {
+            self.start_download(transport, downloads, batch_request);
         }
         if self.running.is_empty()
             && let Some((transport, download)) = self.take_download_over_limit()
         {
-            self.start_download(transport, vec![download]);
+            self.start_download(transport, vec![download], None);
         }
     }
 
-    fn take_fitting_download(&mut self) -> Option<(DownloadTransport, Vec<QueuedDownload>)> {
+    fn take_fitting_download(
+        &mut self,
+    ) -> Option<(
+        DownloadTransport,
+        Vec<QueuedDownload>,
+        Option<NarBatchGuard>,
+    )> {
         let limit = &self.archive_byte_permits;
+        let updater = self.updater;
+        let for_running_job = updater.download_timing() == DownloadTiming::ForRunningJob;
         self.waiting_downloads_by_transport
             .iter_mut()
+            .filter(|waiting| !waiting.queue.is_empty())
             .filter(|waiting| waiting.running < waiting.max_concurrent_downloads)
             .find_map(|waiting| {
+                let batch_request = match waiting.transport {
+                    DownloadTransport::MultiArchiveWebSocket if for_running_job => Some(
+                        updater
+                            .nar_recv
+                            .try_acquire_batch_request(waiting.running > 0)?,
+                    ),
+                    _ => None,
+                };
                 let mut downloads = Vec::new();
                 let mut message_bytes = 0;
                 loop {
@@ -521,7 +538,7 @@ impl<'a> PrefetchRun<'a> {
                         break;
                     }
                 }
-                (!downloads.is_empty()).then_some((waiting.transport, downloads))
+                (!downloads.is_empty()).then_some((waiting.transport, downloads, batch_request))
             })
     }
 
@@ -534,11 +551,17 @@ impl<'a> PrefetchRun<'a> {
         Some((transport, first.remove()))
     }
 
-    fn start_download(&mut self, transport: DownloadTransport, downloads: Vec<QueuedDownload>) {
+    fn start_download(
+        &mut self,
+        transport: DownloadTransport,
+        downloads: Vec<QueuedDownload>,
+        batch_request: Option<NarBatchGuard>,
+    ) {
         self.waiting_downloads_by_transport[transport as usize].running += 1;
         self.running_downloads.begin_step();
         let (updater, tally) = (self.updater, self.tally.clone());
         self.running.push(Box::pin(async move {
+            let _batch_request = batch_request;
             if let Some(early_download) = &updater.early_input_download {
                 for download in &downloads {
                     early_download

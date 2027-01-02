@@ -20,7 +20,7 @@ use gradient_wire::messages::{
     BuildMetrics, BuildOutput, CachedPath, ClientMessage, CompressedNar, DiscoveredDerivation,
     EvalCachePullOutcome, EvalMessageLevel, EvalStatsReport, GitSshHostKeyObservation,
     JOB_LIMITS_SINCE, JobPhase, JobUpdateKind, NAR_BATCH_REQUEST_NUMBER_SINCE, QueryMode,
-    SAVED_ENTRY_POINT_SHORT_FORM_SINCE, StepResult, TRANSFER_TIMEOUT, UNCOMMITTED_INPUTS_SINCE,
+    SAVED_ENTRY_POINT_SHORT_FORM_SINCE, StepResult, UNCOMMITTED_INPUTS_SINCE,
     WorkerReportAssignment,
 };
 use gradient_worker_client::correlation::{
@@ -629,7 +629,7 @@ impl JobUpdater {
             }
         };
         let numbered = self.supports_multiple_open_nar_requests();
-        let Some((request_id, pending)) = self
+        let Some(pending) = self
             .nar_recv
             .try_register_batch_waiter(&self.job_id, numbered)
         else {
@@ -638,15 +638,13 @@ impl JobUpdater {
         let request = ClientMessage::NarBatchRequest {
             job_id: self.job_id.clone(),
             paths,
-            request_id,
+            request_id: pending.request_id(),
         };
         if self.writer.send_now(request).await.is_err() {
             return Vec::new();
         }
         tokio::select! {
-            reply = tokio::time::timeout(TRANSFER_TIMEOUT, pending) => {
-                reply.ok().and_then(Result::ok).unwrap_or_default()
-            }
+            nars = pending.wait_for_reply() => nars,
             () = self.writer.lost(session) => Vec::new(),
         }
     }

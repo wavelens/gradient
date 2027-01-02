@@ -1240,6 +1240,7 @@ pub(crate) mod multi_nar_tests {
     use gradient_worker_client::compression::parse_nar_hash_to_bytes;
     use gradient_worker_client::correlation::deliver_cache_reply;
     use gradient_worker_client::nar::sha256_nix32;
+    use gradient_worker_client::nar_recv::MAX_OPEN_SMALL_NAR_REQUESTS;
     use harmonia_protocol::daemon::{
         DaemonError, DaemonResult, DaemonStore, FutureResultExt as _, HandshakeDaemonStore,
         ResultLog, ResultLogExt as _, TrustLevel,
@@ -2575,18 +2576,7 @@ pub(crate) mod multi_nar_tests {
 
     #[tokio::test]
     async fn groups_of_small_nars_are_requested_at_the_same_time() {
-        let paths: Vec<String> = ('1'..='9')
-            .map(|digit| store_path(digit, "incompressible"))
-            .collect();
-        let entries = paths
-            .iter()
-            .map(|path| make_nar_with_cache_metadata_for_contents(path, &incompressible(1_000_000)))
-            .collect();
-        let fixture = start_fake_daemon_and_updater(NAR_BATCH_REQUEST_NUMBER_SINCE, entries).await;
-        fixture
-            .server
-            .requests_before_answer
-            .store(3, Ordering::Relaxed);
+        let (fixture, paths) = three_groups_of_small_nars_answered_together().await;
 
         tokio::time::timeout(
             Duration::from_secs(30),
@@ -2604,6 +2594,40 @@ pub(crate) mod multi_nar_tests {
         assert_eq!(fixture.server.count("NarBatchRequest"), 3);
         assert_eq!(fixture.server.nar_batch_request_paths(), paths);
         assert!(fixture.server.single_nar_transfers().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_job_opens_one_group_request_while_other_jobs_use_the_shared_limit() {
+        let (fixture, paths) = three_groups_of_small_nars_answered_together().await;
+        let _open_requests_of_other_jobs: Vec<_> = (0..MAX_OPEN_SMALL_NAR_REQUESTS)
+            .map(|_| fixture.updater.nar_recv.try_acquire_batch_request(false))
+            .collect();
+
+        let mut progress = Progress::silent();
+        let pull = pull_cached(&fixture.store, paths, &fixture.updater, &mut progress);
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), pull)
+                .await
+                .is_err()
+        );
+
+        assert_eq!(fixture.server.count("NarBatchRequest"), 1);
+    }
+
+    async fn three_groups_of_small_nars_answered_together() -> (PrefetchTestFixture, Vec<String>) {
+        let paths: Vec<String> = ('1'..='9')
+            .map(|digit| store_path(digit, "incompressible"))
+            .collect();
+        let entries = paths
+            .iter()
+            .map(|path| make_nar_with_cache_metadata_for_contents(path, &incompressible(1_000_000)))
+            .collect();
+        let fixture = start_fake_daemon_and_updater(NAR_BATCH_REQUEST_NUMBER_SINCE, entries).await;
+        fixture
+            .server
+            .requests_before_answer
+            .store(3, Ordering::Relaxed);
+        (fixture, paths)
     }
 
     fn incompressible(bytes: usize) -> Vec<u8> {

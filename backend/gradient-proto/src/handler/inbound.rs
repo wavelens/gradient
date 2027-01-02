@@ -2373,31 +2373,32 @@ impl<'a> InboundContext<'a> {
         mapper: StorePathMapper,
     ) {
         trace!(peer_id = %self.peer_id, %job_id, count = paths.len(), "NarBatchRequest");
-        let Some((reader, project)) = self
+        let target = self
             .active
-            .job_nar_read_target(&job_id, self.handles.db.config.trust.isolate_projects)
-        else {
-            let empty = ServerMessage::NarBatch {
-                job_id,
-                nars: Vec::new(),
-                request_id,
-            };
-            let _ = send_server_msg(self.writer, &empty).await;
-            return;
-        };
+            .job_nar_read_target(&job_id, self.handles.db.config.trust.isolate_projects);
         let handles = self.handles.clone();
         let writer = self.writer.clone();
         let permit = Arc::clone(self.nar_serve_semaphore);
         let peer_id = self.peer_id.to_owned();
         let shutdown = handles.db.shutdown.clone();
         shutdown.spawn(async move {
+            let Some((reader, project)) = target else {
+                let empty = ServerMessage::NarBatch {
+                    job_id,
+                    nars: Vec::new(),
+                    request_id,
+                };
+                let _ = send_server_msg(&writer, &empty).await;
+                return;
+            };
             let server = Arc::clone(&handles.nar_downloads);
-            let Some(_slot) = ServeSlot::acquire([permit, server]).await else {
+            let Some(slot) = ServeSlot::acquire([permit, server]).await else {
                 return;
             };
             let request = (job_id.as_str(), request_id);
-            match serve_nar_batch_request(&handles, &writer, &mapper, reader, request, &paths).await
-            {
+            let serve =
+                serve_nar_batch_request(&handles, &writer, &mapper, reader, request, &paths, slot);
+            match serve.await {
                 Ok(served) => {
                     if let Some(project) = project {
                         for nar in &served {

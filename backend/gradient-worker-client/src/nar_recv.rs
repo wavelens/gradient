@@ -6,8 +6,9 @@
 
 use gradient_util::sync::Mutex;
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 
 use anyhow::Result;
@@ -23,6 +24,7 @@ use crate::shared_download::LowPriorityDownload;
 
 const STAGE_QUEUE_DEPTH: usize = 8;
 pub const MAX_OPEN_REQUESTS: usize = 32;
+pub const MAX_OPEN_SMALL_NAR_REQUESTS: usize = 8;
 
 static NEXT_TRANSFER_NUMBER: AtomicU64 = AtomicU64::new(0);
 
@@ -344,7 +346,51 @@ impl Inner {
     }
 }
 
-pub type PendingNarBatch = oneshot::Receiver<Vec<CompressedNar>>;
+pub struct PendingNarBatch {
+    inner: Arc<Mutex<Inner>>,
+    key: (String, u64),
+    reply: oneshot::Receiver<Vec<CompressedNar>>,
+    nar_part_sent: watch::Receiver<()>,
+}
+
+impl PendingNarBatch {
+    pub fn request_id(&self) -> u64 {
+        self.key.1
+    }
+
+    pub async fn wait_for_reply(mut self) -> Vec<CompressedNar> {
+        loop {
+            tokio::select! {
+                biased;
+                reply = &mut self.reply => return reply.unwrap_or_default(),
+                Ok(()) = self.nar_part_sent.changed() => {}
+                () = tokio::time::sleep(TRANSFER_TIMEOUT) => return Vec::new(),
+            }
+        }
+    }
+}
+
+impl Drop for PendingNarBatch {
+    fn drop(&mut self) {
+        self.reply.close();
+        let mut inner = self.inner.lock();
+        if inner
+            .batch_reply_senders
+            .get(&self.key)
+            .is_some_and(oneshot::Sender::is_closed)
+        {
+            inner.batch_reply_senders.remove(&self.key);
+        }
+    }
+}
+
+pub struct NarBatchGuard(Arc<AtomicUsize>);
+
+impl Drop for NarBatchGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
 
 #[derive(Clone)]
 pub struct NarReceiver {
@@ -353,6 +399,7 @@ pub struct NarReceiver {
     stagers: TaskTracker,
     downloads: crate::shared_download::SharedDownloads,
     request_slots: Arc<Semaphore>,
+    open_batch_requests: Arc<AtomicUsize>,
     nar_part_sent_tx: watch::Sender<()>,
 }
 
@@ -364,6 +411,7 @@ impl Default for NarReceiver {
             stagers: TaskTracker::default(),
             downloads: crate::shared_download::SharedDownloads::default(),
             request_slots: Arc::new(Semaphore::new(MAX_OPEN_REQUESTS)),
+            open_batch_requests: Arc::default(),
             nar_part_sent_tx: watch::Sender::new(()),
         }
     }
@@ -839,26 +887,38 @@ impl NarReceiver {
         g.batch_reply_senders.retain(|(job, _), _| job != job_id);
     }
 
+    /// Open requests of all jobs on a connection count together. Many jobs on a slow connection
+    /// therefore keep one open request each. A job with no open request can always open one.
+    pub fn try_acquire_batch_request(&self, job_has_open_request: bool) -> Option<NarBatchGuard> {
+        self.open_batch_requests
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |open| {
+                (!job_has_open_request || open < MAX_OPEN_SMALL_NAR_REQUESTS).then_some(open + 1)
+            })
+            .ok()
+            .map(|_| NarBatchGuard(Arc::clone(&self.open_batch_requests)))
+    }
+
     pub fn try_register_batch_waiter(
         &self,
         job_id: &str,
         numbered: bool,
-    ) -> Option<(u64, PendingNarBatch)> {
+    ) -> Option<PendingNarBatch> {
         let request_id = match numbered {
             true => NEXT_TRANSFER_NUMBER.fetch_add(1, Ordering::Relaxed),
             false => 0,
         };
         let key = (job_id.to_owned(), request_id);
-        let mut g = self.inner.lock();
-        if g.batch_reply_senders
-            .get(&key)
-            .is_some_and(|tx| !tx.is_closed())
-        {
-            return None;
-        }
-        let (tx, rx) = oneshot::channel();
-        g.batch_reply_senders.insert(key, tx);
-        Some((request_id, rx))
+        let (tx, reply) = oneshot::channel();
+        match self.inner.lock().batch_reply_senders.entry(key.clone()) {
+            Entry::Occupied(_) => return None,
+            Entry::Vacant(vacant) => vacant.insert(tx),
+        };
+        Some(PendingNarBatch {
+            inner: Arc::clone(&self.inner),
+            key,
+            reply,
+            nar_part_sent: self.nar_part_sent_tx.subscribe(),
+        })
     }
 
     pub async fn absorb(&self, msg: ServerMessage) -> Option<ServerMessage> {
@@ -1615,37 +1675,68 @@ mod tests {
     #[tokio::test]
     async fn unnumbered_nar_batches_allow_one_open_request_per_job() {
         let r = NarReceiver::new();
-        let (request_id, pending) = r.try_register_batch_waiter("j", false).unwrap();
-        assert_eq!(request_id, 0);
+        let pending = r.try_register_batch_waiter("j", false).unwrap();
+        assert_eq!(pending.request_id(), 0);
         assert!(r.try_register_batch_waiter("j", false).is_none());
         assert!(r.try_register_batch_waiter("other", false).is_some());
 
         let (reply, nar) = nar_batch(0, "/nix/store/p");
         assert!(r.absorb(reply).await.is_none());
-        assert_eq!(pending.await.unwrap(), vec![nar]);
+        assert_eq!(pending.wait_for_reply().await, vec![nar]);
 
         drop(r.try_register_batch_waiter("j", false).unwrap());
-        let (_, abandoned) = r.try_register_batch_waiter("j", false).unwrap();
+        let abandoned = r.try_register_batch_waiter("j", false).unwrap();
         r.forget_job("j");
-        assert!(abandoned.await.is_err());
+        assert!(abandoned.wait_for_reply().await.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_nar_batch_waits_while_other_nars_arrive_and_leaves_no_waiter_behind() {
+        let r = NarReceiver::new();
+        let begun = tokio::time::Instant::now();
+        let pending = r.try_register_batch_waiter("j", true).unwrap();
+        let reply = tokio::spawn(pending.wait_for_reply());
+        for _ in 0..3 {
+            tokio::time::sleep(TRANSFER_TIMEOUT * 2 / 3).await;
+            r.absorb(nar_batch(u64::MAX, "/nix/store/other").0).await;
+        }
+
+        assert!(reply.await.unwrap().is_empty());
+        assert_eq!(begun.elapsed(), TRANSFER_TIMEOUT * 3);
+        assert!(r.inner.lock().batch_reply_senders.is_empty());
+    }
+
+    #[test]
+    fn jobs_share_the_open_nar_batch_requests_and_each_job_can_always_open_one() {
+        let r = NarReceiver::new();
+        let mut open: Vec<_> = (0..MAX_OPEN_SMALL_NAR_REQUESTS)
+            .map(|request| r.try_acquire_batch_request(request > 0).unwrap())
+            .collect();
+
+        assert!(r.try_acquire_batch_request(true).is_none());
+        let first_of_other_job = r.try_acquire_batch_request(false).unwrap();
+        open.pop();
+        assert!(r.try_acquire_batch_request(true).is_none());
+        drop(first_of_other_job);
+        assert!(r.try_acquire_batch_request(true).is_some());
     }
 
     #[tokio::test]
     async fn numbered_nar_batches_of_a_job_get_their_own_reply_in_any_order() {
         let r = NarReceiver::new();
-        let (first_id, first) = r.try_register_batch_waiter("j", true).unwrap();
-        let (second_id, second) = r.try_register_batch_waiter("j", true).unwrap();
-        let (_, abandoned) = r.try_register_batch_waiter("j", true).unwrap();
+        let first = r.try_register_batch_waiter("j", true).unwrap();
+        let second = r.try_register_batch_waiter("j", true).unwrap();
+        let abandoned = r.try_register_batch_waiter("j", true).unwrap();
 
-        let (second_reply, second_nar) = nar_batch(second_id, "/nix/store/q");
-        let (first_reply, first_nar) = nar_batch(first_id, "/nix/store/p");
+        let (second_reply, second_nar) = nar_batch(second.request_id(), "/nix/store/q");
+        let (first_reply, first_nar) = nar_batch(first.request_id(), "/nix/store/p");
         assert!(r.absorb(second_reply).await.is_none());
         assert!(r.absorb(first_reply).await.is_none());
 
-        assert_eq!(first.await.unwrap(), vec![first_nar]);
-        assert_eq!(second.await.unwrap(), vec![second_nar]);
+        assert_eq!(first.wait_for_reply().await, vec![first_nar]);
+        assert_eq!(second.wait_for_reply().await, vec![second_nar]);
         r.forget_job("j");
-        assert!(abandoned.await.is_err());
+        assert!(abandoned.wait_for_reply().await.is_empty());
     }
 
     fn nar_batch(request_id: u64, store_path: &str) -> (ServerMessage, CompressedNar) {
