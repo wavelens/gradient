@@ -1909,7 +1909,9 @@ impl<'a> InboundContext<'a> {
         let handles = self.handles.clone();
         let writer = self.writer.clone();
         let peer_id = self.peer_id.to_owned();
-        let slot = self.limits.wait_for_serve_slot(&handles.nar_downloads);
+        let slot = self
+            .limits
+            .wait_for_eval_slot_and_download_permit(&handles.nar_downloads);
         self.handles.db.shutdown.spawn(async move {
             let Some(_slot) = slot.await else {
                 return;
@@ -6309,6 +6311,33 @@ mod eval_cache_pull_tests {
             panic!("the evaluation gets the segment of its project")
         };
         assert_eq!(keys, vec![mine]);
+    }
+
+    #[tokio::test]
+    async fn evaluation_cache_download_answered_while_nar_slots_full() {
+        let state = test_state(readable_cache(CacheId::now_v7()));
+        let (mut session, mut sent, _admitted) = TestSession::new(&state).await;
+        session.limits = ConnectionLimits::from(&state.config.nar);
+        let mut held_by_large_nars = Vec::new();
+        for limit in [
+            &session.limits.storage_download_semaphore,
+            &session.limits.nar_serve_semaphore,
+        ] {
+            while let Ok(permit) = Arc::clone(limit).try_acquire_owned() {
+                held_by_large_nars.push(permit);
+            }
+        }
+        let (ctx, _uploads) = session.split();
+
+        ctx.spawn_eval_cache_answer(JOB.into(), FINGERPRINT.into(), Vec::new());
+
+        let answer = tokio::time::timeout(Duration::from_secs(2), sent.recv())
+            .await
+            .expect("the evaluation cache waits for large NARs");
+        assert!(matches!(
+            pull_outcome(answer.unwrap()),
+            EvalCachePullOutcome::Miss
+        ));
     }
 
     #[tokio::test]

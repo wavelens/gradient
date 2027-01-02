@@ -96,7 +96,7 @@ Before any build work starts, workers fetch all inputs that the local store does
 | Condition | Delivered As |
 |---|---|
 | S3 store, NAR over `nar.smallBytes` (1 MiB) | Presigned GET URL |
-| Anything else | Stream over `/proto`, at most `nar.maxConcurrentServes` (32) paths per connection and `nar.maxConcurrentDownloads` (64) across all connections. One worker can hold a quarter of these (16) for single NARs |
+| Anything else | Stream over `/proto`, at most `nar.maxConcurrentServes` (32) paths per connection and `nar.maxConcurrentDownloads` (64) across all connections. One worker can hold a quarter of these (16) for single NARs and a sixteenth (4) for evaluation caches |
 
 - Small NARs come from an in-memory hot cache, `nar.hotCacheBytes` (512 MiB).
 - A `NarUnavailable` answer also removes the stale cache row on the server.
