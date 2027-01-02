@@ -23,8 +23,8 @@ pub const ATTR_IFD_BUILD: u8 = u8::MAX;
 
 pub const SEGMENT_MAX_BYTES: usize = 8 * 1024 * 1024;
 
-const SEGMENT_FORMAT: u8 = 1;
-const IFD_SEGMENT_FORMAT: u8 = 2;
+const SEGMENT_FORMAT: u8 = 2;
+const SEGMENT_FORMAT_WITHOUT_IFD_BUILDS: u8 = 1;
 
 const SEGMENT_ZSTD_LEVEL: i32 = 3;
 
@@ -130,47 +130,31 @@ pub fn merge(existing: &EvalCacheRow, incoming: &EvalCacheRow) -> Merge {
 }
 
 pub fn encode(rows: &[EvalCacheRow]) -> Result<Vec<u8>> {
-    compress(segment_format_for_rows(rows), &archive(rows)?)
-}
-
-fn segment_format_for_rows(rows: &[EvalCacheRow]) -> u8 {
-    if rows.iter().any(EvalCacheRow::is_ifd_build) {
-        IFD_SEGMENT_FORMAT
-    } else {
-        SEGMENT_FORMAT
-    }
+    compress(&archive(rows)?)
 }
 
 fn archive(rows: &[EvalCacheRow]) -> Result<rkyv::util::AlignedVec> {
     rkyv::to_bytes::<RkyvError>(&rows.to_vec()).context("archive eval cache rows")
 }
 
-fn compress(format: u8, archive: &[u8]) -> Result<Vec<u8>> {
+fn compress(archive: &[u8]) -> Result<Vec<u8>> {
     let compressed =
         zstd::bulk::compress(archive, SEGMENT_ZSTD_LEVEL).context("compress eval cache segment")?;
 
     let mut bytes = Vec::with_capacity(compressed.len() + 1);
-    bytes.push(format);
+    bytes.push(SEGMENT_FORMAT);
     bytes.extend_from_slice(&compressed);
     Ok(bytes)
 }
 
 pub fn encode_bounded(rows: &[EvalCacheRow]) -> Result<Vec<Vec<u8>>> {
     let mut segments = Vec::new();
-    for run in rows.chunk_by(|a, b| a.is_ifd_build() == b.is_ifd_build()) {
-        encode_row_run(run, &mut segments)?;
-    }
-
-    Ok(segments)
-}
-
-fn encode_row_run(rows: &[EvalCacheRow], segments: &mut Vec<Vec<u8>>) -> Result<()> {
     let mut start = 0;
     let mut chunk_size = 0;
     for (index, row) in rows.iter().enumerate() {
         let size = estimated_size(row);
         if index > start && chunk_size + size > SEGMENT_MAX_BYTES {
-            encode_within_limit(&rows[start..index], segments)?;
+            encode_within_limit(&rows[start..index], &mut segments)?;
             start = index;
             chunk_size = 0;
         }
@@ -179,10 +163,10 @@ fn encode_row_run(rows: &[EvalCacheRow], segments: &mut Vec<Vec<u8>>) -> Result<
     }
 
     if start < rows.len() {
-        encode_within_limit(&rows[start..], segments)?;
+        encode_within_limit(&rows[start..], &mut segments)?;
     }
 
-    Ok(())
+    Ok(segments)
 }
 
 fn estimated_size(row: &EvalCacheRow) -> usize {
@@ -195,7 +179,7 @@ fn estimated_size(row: &EvalCacheRow) -> usize {
 fn encode_within_limit(rows: &[EvalCacheRow], segments: &mut Vec<Vec<u8>>) -> Result<()> {
     let archive = archive(rows)?;
     if archive.len() <= DECOMPRESSED_MAX_BYTES {
-        let bytes = compress(segment_format_for_rows(rows), &archive)?;
+        let bytes = compress(&archive)?;
         if bytes.len() <= SEGMENT_MAX_BYTES {
             segments.push(bytes);
             return Ok(());
@@ -246,7 +230,7 @@ pub fn decode(bytes: &[u8]) -> Result<Vec<EvalCacheRow>> {
         bail!("empty eval cache segment");
     };
 
-    if ![SEGMENT_FORMAT, IFD_SEGMENT_FORMAT].contains(&format) {
+    if ![SEGMENT_FORMAT, SEGMENT_FORMAT_WITHOUT_IFD_BUILDS].contains(&format) {
         bail!("unknown eval cache segment format {format}");
     }
 
@@ -294,10 +278,7 @@ pub fn merge_segments(segments: impl IntoIterator<Item = Vec<EvalCacheRow>>) -> 
         rows.remove(path);
     }
 
-    let (mut merged, attributes): (Vec<_>, Vec<_>) =
-        rows.into_values().partition(EvalCacheRow::is_ifd_build);
-    merged.extend(attributes);
-    merged
+    rows.into_values().collect()
 }
 
 fn merge_into(existing: &mut EvalCacheRow, incoming: EvalCacheRow) {
@@ -458,34 +439,6 @@ mod tests {
         wrong[0] = 0xff;
         assert!(decode(&wrong).is_err());
         assert!(decode(&bytes[..bytes.len() / 2]).is_err());
-    }
-
-    #[test]
-    fn import_builds_get_their_own_segment_in_a_newer_format() {
-        let attribute = |name: &str| row(&["packages", name], 2, "x");
-        let import = |name: &str| {
-            row(
-                &["packages", name, "/nix/store/x.drv"],
-                ATTR_IFD_BUILD,
-                "other",
-            )
-        };
-        let merged = merge_segments([
-            vec![attribute("a"), attribute("b")],
-            vec![import("a"), import("b")],
-        ]);
-
-        let segments = encode_bounded(&merged).unwrap();
-
-        let formats: Vec<u8> = segments.iter().map(|segment| segment[0]).collect();
-        assert_eq!(formats, [IFD_SEGMENT_FORMAT, SEGMENT_FORMAT]);
-        assert_eq!(
-            segments
-                .iter()
-                .map(|s| decode(s).unwrap())
-                .collect::<Vec<_>>(),
-            [[import("a"), import("b")], [attribute("a"), attribute("b")]]
-        );
     }
 
     #[test]

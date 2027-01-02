@@ -363,7 +363,7 @@ mod tests {
         let store = store_key(CacheId::now_v7(), ProjectId::now_v7());
         let dir = tempfile::TempDir::new().unwrap();
         let nar_storage = NarStore::local(dir.path()).unwrap();
-        let import = row("x.drv", ATTR_IFD_BUILD, "other.x86_64-linux.source");
+        let import = row("x.drv", ATTR_IFD_BUILD, "");
         for rows in [
             [import.clone()],
             [row("a", 2, "x")],
@@ -383,11 +383,7 @@ mod tests {
             let bytes = nar_storage.get_eval_cache(&key).await.unwrap().unwrap();
             rows.push(decode(&bytes).unwrap());
         }
-        rows.sort_by_key(Vec::len);
-        assert_eq!(
-            rows,
-            [vec![import], vec![row("a", 2, "x"), row("b", 2, "y")]]
-        );
+        assert_eq!(rows, [vec![row("a", 2, "x"), row("b", 2, "y"), import]]);
     }
 
     #[tokio::test]
