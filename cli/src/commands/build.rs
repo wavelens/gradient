@@ -447,8 +447,10 @@ fn list_tracked_files_with_submodules(
     repo_root: &Path,
     path_prefix: &str,
 ) -> Result<Vec<TrackedFile>, git2::Error> {
+    let mut entries: Vec<git2::IndexEntry> = repo.index()?.iter().collect();
+    entries.dedup_by(|entry, previous| entry.path == previous.path);
     let mut files = Vec::new();
-    for entry in repo.index()?.iter() {
+    for entry in entries {
         let Ok(path_in_repo) = String::from_utf8(entry.path) else {
             continue;
         };
@@ -456,15 +458,18 @@ fn list_tracked_files_with_submodules(
         let abs = repo_root.join(&path);
         let is_submodule = entry.mode == GIT_SUBMODULE_MODE;
         let is_real_directory = abs.canonicalize().is_ok_and(|resolved| resolved == abs);
-        if is_submodule
-            && is_real_directory
-            && let Ok(submodule) = git2::Repository::open(&abs)
-        {
-            let prefix = format!("{path}/");
-            files.extend(list_tracked_files_with_submodules(
-                &submodule, repo_root, &prefix,
-            )?);
-            continue;
+        if is_submodule && is_real_directory {
+            match git2::Repository::open(&abs) {
+                Ok(submodule) => {
+                    let prefix = format!("{path}/");
+                    files.extend(list_tracked_files_with_submodules(
+                        &submodule, repo_root, &prefix,
+                    )?);
+                    continue;
+                }
+                Err(e) if e.code() == git2::ErrorCode::NotFound => {}
+                Err(e) => return Err(git2::Error::from_str(&format!("{path}: {}", e.message()))),
+            }
         }
         let filter = repo.get_attr(
             Path::new(&path_in_repo),
@@ -481,7 +486,6 @@ fn list_tracked_files_with_submodules(
             abs,
         });
     }
-    files.dedup_by(|file, previous| file.path == previous.path);
     Ok(files)
 }
 
@@ -758,6 +762,52 @@ mod tests {
         symlink(".", &path).unwrap();
 
         assert_eq!(tracked_paths(&outer), [".gitmodules", "lib"]);
+    }
+
+    #[test]
+    fn a_submodule_in_a_merge_conflict_is_listed_once() {
+        let dirs = [(); 2].map(|()| tempfile::tempdir().unwrap());
+        let [library, outer] = [0, 1].map(|i| git2::Repository::init(dirs[i].path()).unwrap());
+        commit_file(&library, "flake.nix");
+        commit_file(&library, "lib.nix");
+        add_submodule(&outer, &library, "lib");
+        let mut index = outer.index().unwrap();
+        let entry = index.get_path(Path::new("lib"), 0).unwrap();
+        index.remove_path(Path::new("lib")).unwrap();
+        for stage in 1..=3u16 {
+            index
+                .add(&git2::IndexEntry {
+                    flags: stage << 12,
+                    path: entry.path.clone(),
+                    ..entry
+                })
+                .unwrap();
+        }
+        assert!(index.has_conflicts());
+
+        assert_eq!(
+            tracked_paths(&outer),
+            [".gitmodules", "lib/flake.nix", "lib/lib.nix"]
+        );
+    }
+
+    #[test]
+    fn an_unreadable_submodule_is_an_error_with_its_path() {
+        let dirs = [(); 2].map(|()| tempfile::tempdir().unwrap());
+        let [library, outer] = [0, 1].map(|i| git2::Repository::init(dirs[i].path()).unwrap());
+        commit_file(&library, "flake.nix");
+        add_submodule(&outer, &library, "lib");
+        let submodule = git2::Repository::open(dirs[1].path().join("lib")).unwrap();
+        let mut config = submodule.config().unwrap();
+        config.set_i32("core.repositoryformatversion", 1).unwrap();
+        config.set_str("extensions.unknown", "true").unwrap();
+
+        let root = dirs[1].path().canonicalize().unwrap();
+        let error = list_tracked_files_with_submodules(&outer, &root, "")
+            .err()
+            .expect("the submodule cannot be opened");
+
+        assert!(error.message().starts_with("lib: "), "{error}");
     }
 
     #[test]
