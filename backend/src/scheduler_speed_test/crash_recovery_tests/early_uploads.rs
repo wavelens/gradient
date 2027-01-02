@@ -6,6 +6,8 @@
 
 use std::collections::HashMap;
 
+use gradient_entity::build::BuildStatus;
+use gradient_graph::GcRequest;
 use gradient_storage::NarStore;
 use gradient_storage::log_chunk::read_chunks;
 use gradient_wire::types::{BuildSpec, BuildStage, WorkerBuildInput};
@@ -37,7 +39,7 @@ enum EarlyReport {
 
 struct WorkerChainWithEarlyUploads {
     setup: CrashRecoveryTestSetup,
-    worker: Option<Arc<ProtoPeer>>,
+    worker: Option<ProtoPeer>,
     builds: Vec<Assignment>,
     uploads: JoinSet<anyhow::Result<RejectedPaths>>,
 }
@@ -48,6 +50,11 @@ fn build_of(assignment: &Assignment) -> &BuildSpec {
 
 fn output_path(assignment: &Assignment) -> &str {
     &build_of(assignment).outputs[0].path
+}
+
+fn output_hash(assignment: &Assignment) -> &str {
+    let name = output_path(assignment).trim_start_matches("/nix/store/");
+    name.split_once('-').unwrap().0
 }
 
 async fn connect_test_build_worker(
@@ -248,11 +255,9 @@ impl WorkerChainWithEarlyUploads {
             builds.push(next.clone());
             early_outputs.push((next, nars));
         }
-        let worker = Arc::new(worker);
         let mut uploads = JoinSet::new();
         for (assignment, nars) in early_outputs {
-            let worker = Arc::clone(&worker);
-            uploads.spawn(async move { worker.upload_outputs(&assignment, true, nars).await });
+            uploads.spawn(worker.upload_outputs(&assignment, true, nars));
         }
         let chain = Self {
             setup,
@@ -265,11 +270,10 @@ impl WorkerChainWithEarlyUploads {
     }
 
     async fn save_reported_builds(&mut self) -> ProtoPeer {
-        let worker = self.worker.take().unwrap();
+        let mut worker = self.worker.take().unwrap();
         upload_and_complete(&worker, &self.builds[0]).await;
         self.wait_until_counts([(1, 1), (1, 1), (1, 1)]).await;
         assert_eq!(self.rejected_early_uploads().await, 0);
-        let mut worker = Arc::into_inner(worker).expect("every upload ended");
         for steps in self.builds.windows(2) {
             let (job_id, paths) = worker.recv_until(committed_inputs).await.unwrap();
             assert_eq!(job_id, steps[1].job_id);
@@ -307,21 +311,47 @@ impl WorkerChainWithEarlyUploads {
         assert!(stored.is_ok(), "{log:?} instead of {expected:?}");
     }
 
-    async fn path_row_and_object_counts(&self, output: &str) -> (usize, usize) {
-        let (hash, _) = output
-            .trim_start_matches("/nix/store/")
-            .split_once('-')
-            .unwrap();
+    async fn path_row_and_object_counts(&self, hash: &str) -> (usize, usize) {
         let rows = format!("SELECT id::text FROM cached_path WHERE hash = '{hash}'");
-        let storage = NarStore::local(self.setup.test.nar_upload_dir.path()).unwrap();
-        let objects = storage.list_shard(&hash[..2]).await.unwrap();
         (
             self.setup.test.db.texts(&rows).await.len(),
-            objects
-                .iter()
-                .filter(|(key, _)| key.starts_with(hash))
-                .count(),
+            self.stored_object_keys(hash).await.len(),
         )
+    }
+
+    async fn stored_object_keys(&self, hash: &str) -> Vec<String> {
+        let storage = NarStore::local(self.setup.test.nar_upload_dir.path()).unwrap();
+        let objects = storage.list_shard(&hash[..2]).await.unwrap();
+        let keys = objects.into_iter().map(|(key, _)| key);
+        keys.filter(|key| key.starts_with(hash)).collect()
+    }
+
+    async fn wait_for_dependency_failed_build(&self, assignment: &Assignment) {
+        let (_, build) = assignment.job_id.split_once(':').unwrap();
+        let skipped = format!(
+            "SELECT id::text FROM derivation_build WHERE id = '{build}' AND status = {}",
+            BuildStatus::DependencyFailed as i32
+        );
+        let wait = async {
+            while self.setup.test.db.texts(&skipped).await.is_empty() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        tokio::time::timeout(DEADLINE, wait)
+            .await
+            .expect("the failure reaches the build");
+    }
+
+    async fn clean_orphan_objects(&self) {
+        let mut object_storage_keys = Vec::new();
+        for build in &self.builds {
+            object_storage_keys.extend(self.stored_object_keys(output_hash(build)).await);
+        }
+        let orphans = GcRequest::OrphanObjects {
+            object_storage_keys,
+        };
+        let graph = &self.setup.server.scheduler.graph;
+        graph.gc(orphans).await.unwrap();
     }
 
     async fn wait_until_counts(&self, expected: [(usize, usize); CHAIN_LENGTH]) {
@@ -331,7 +361,7 @@ impl WorkerChainWithEarlyUploads {
                 tokio::time::sleep(Duration::from_millis(20)).await;
                 counts.clear();
                 for build in &self.builds {
-                    counts.push(self.path_row_and_object_counts(output_path(build)).await);
+                    counts.push(self.path_row_and_object_counts(output_hash(build)).await);
                 }
             }
         };
@@ -388,8 +418,17 @@ impl WorkerChainWithEarlyUploads {
 async fn a_failed_build_in_the_middle_of_a_chain_removes_the_finished_uploads_after_it() {
     let mut chain = WorkerChainWithEarlyUploads::start(EarlyReport::Missing).await;
 
-    let worker = chain.worker.take().unwrap();
+    let mut worker = chain.worker.take().unwrap();
     upload_and_complete(&worker, &chain.builds[0]).await;
+    worker
+        .recv_until(|message| match message {
+            ServerMessage::InputsCommitted { job_id, .. } => {
+                (job_id == chain.builds[1].job_id).then_some(())
+            }
+            _ => None,
+        })
+        .await
+        .unwrap();
     chain.wait_until_counts([(1, 1), (0, 1), (0, 1)]).await;
     worker
         .fail(&chain.builds[1], BuildFailureKind::Permanent)
@@ -397,6 +436,10 @@ async fn a_failed_build_in_the_middle_of_a_chain_removes_the_finished_uploads_af
         .unwrap();
 
     assert_eq!(chain.rejected_early_uploads().await, 2);
+    chain
+        .wait_for_dependency_failed_build(&chain.builds[2])
+        .await;
+    chain.clean_orphan_objects().await;
     chain.wait_until_counts([(1, 1), (0, 0), (0, 0)]).await;
     drop(worker);
     chain.setup.finish().await;
