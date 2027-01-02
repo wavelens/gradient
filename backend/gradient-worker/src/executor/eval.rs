@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashSet, VecDeque};
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -1354,17 +1354,16 @@ async fn report_cached_ifd_builds(
         return Ok(());
     };
     let is_read = wildcard_walk::build_wildcard_read_predicate(wildcards);
-    let attr_by_drv_path: BTreeMap<String, String> = eval_cache
+    let drv_paths: BTreeSet<String> = eval_cache
         .import_from_derivation_builds()
         .await
         .into_iter()
         .filter(|build| is_read(&build.attribute_path))
-        .map(|build| (build.drv_path, build.entry_point))
+        .map(|build| build.drv_path)
         .collect();
-    let entry_points = attr_by_drv_path
+    let entry_points = drv_paths
         .into_iter()
-        .map(|(drv_path, attr)| DiscoveredDerivation {
-            attr,
+        .map(|drv_path| DiscoveredDerivation {
             drv_path,
             ifd: true,
             already_stored: true,

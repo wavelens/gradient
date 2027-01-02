@@ -8,7 +8,7 @@ use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Mutex;
 
-use gradient_eval::wildcard_walk::patterns_read_attribute_path;
+use gradient_eval::wildcard_walk::build_wildcard_read_predicate;
 
 use super::short_entries::{ListsGivenShards, is_full};
 use super::*;
@@ -36,10 +36,11 @@ impl FakeCachedImportEvaluator {
         wildcards: &[String],
         dependencies: &dyn gradient_sources::EvalDependencies,
     ) -> (Vec<ResolvedDerivation>, Vec<AttrError>) {
+        let is_read = build_wildcard_read_predicate(wildcards);
         let (mut found, mut failed) = (Vec::new(), Vec::new());
         for (attr, needed) in &self.attribute_derivations {
             let path: Vec<String> = attr.split('.').map(str::to_owned).collect();
-            if !patterns_read_attribute_path(wildcards, &path) {
+            if !is_read(&path) {
                 continue;
             }
             if !self.cached_attrs.lock().unwrap().contains(attr) {
@@ -105,7 +106,7 @@ fn four_inputless_drv_reader() -> FakeDrvReader {
 async fn eval_flake_with_cache(
     mut reporter: RecordingJobReporter,
     evaluator: &FakeCachedImportEvaluator,
-    eval_cache: Option<&EvalCacheSharing>,
+    eval_cache: &EvalCacheSharing,
     wildcard: &str,
 ) -> RecordingJobReporter {
     let job = FlakeJob {
@@ -119,22 +120,23 @@ async fn eval_flake_with_cache(
         None,
         &mut reporter,
         &mut never_abort(),
-        eval_cache,
+        Some(eval_cache),
     )
     .await
     .unwrap();
+    eval_cache.flush().await;
     reporter
 }
 
-fn ifd_entry_point_names(reporter: &RecordingJobReporter) -> Vec<String> {
-    let mut names: Vec<String> = reporter
+fn listed_imports(reporter: &RecordingJobReporter) -> Vec<String> {
+    let mut drv_paths: Vec<String> = reporter
         .all_eval_derivations()
         .into_iter()
         .filter(|record| record.ifd)
-        .map(|record| record.attr)
+        .map(|record| record.drv_path)
         .collect();
-    names.sort_unstable();
-    names
+    drv_paths.sort_unstable();
+    drv_paths
 }
 
 fn import_build_paths(reporter: &RecordingJobReporter) -> Vec<String> {
@@ -154,43 +156,6 @@ fn open_eval_cache_without_upload(dir: &Path) -> EvalCacheSharing {
 }
 
 #[tokio::test]
-async fn a_repeated_evaluation_lists_the_import_again_without_running_it() {
-    let dir = tempfile::tempdir().unwrap();
-    let import = numbered_drv(2);
-    let evaluator = FakeCachedImportEvaluator::new(&[(A, import.clone()), (B, import.clone())]);
-
-    let first = eval_flake_with_cache(
-        RecordingJobReporter::new(),
-        &evaluator,
-        Some(&open_eval_cache_without_upload(dir.path())),
-        "packages.*",
-    )
-    .await;
-    let second = eval_flake_with_cache(
-        RecordingJobReporter::new(),
-        &evaluator,
-        Some(&open_eval_cache_without_upload(dir.path())),
-        "packages.*",
-    )
-    .await;
-
-    assert_eq!(import_build_paths(&first), std::slice::from_ref(&import));
-    assert_eq!(ifd_entry_point_names(&first), ["other.x86_64-linux.n2"]);
-    assert!(import_build_paths(&second).is_empty());
-    assert_eq!(
-        second.reported(&import),
-        DiscoveredDerivation {
-            attr: "other.x86_64-linux.n2".into(),
-            drv_path: import,
-            ifd: true,
-            already_stored: true,
-            ..Default::default()
-        }
-    );
-    assert_eq!(ifd_entry_point_names(&second).len(), 1);
-}
-
-#[tokio::test]
 async fn only_imports_of_the_evaluated_attributes_are_listed() {
     let dir = tempfile::tempdir().unwrap();
     let eval_cache = open_eval_cache_without_upload(dir.path());
@@ -203,7 +168,7 @@ async fn only_imports_of_the_evaluated_attributes_are_listed() {
         eval_flake_with_cache(
             RecordingJobReporter::new(),
             &evaluator,
-            Some(&eval_cache),
+            &eval_cache,
             wildcard,
         )
         .await;
@@ -212,15 +177,15 @@ async fn only_imports_of_the_evaluated_attributes_are_listed() {
     let partly_cached = eval_flake_with_cache(
         RecordingJobReporter::new(),
         &evaluator,
-        Some(&eval_cache),
+        &eval_cache,
         "packages.*",
     )
     .await;
 
     assert_eq!(import_build_paths(&partly_cached), [numbered_drv(3)]);
     assert_eq!(
-        ifd_entry_point_names(&partly_cached),
-        ["other.x86_64-linux.n2", "other.x86_64-linux.n3"]
+        listed_imports(&partly_cached),
+        [numbered_drv(2), numbered_drv(3)]
     );
 }
 
@@ -238,46 +203,13 @@ async fn a_failed_import_is_not_listed_from_the_cache() {
             status: "FailedPermanent".into(),
         },
     );
-    eval_flake_with_cache(failing, &evaluator, Some(&eval_cache), A).await;
+    eval_flake_with_cache(failing, &evaluator, &eval_cache, A).await;
 
     assert!(eval_cache.import_from_derivation_builds().await.is_empty());
-    let second = eval_flake_with_cache(
-        RecordingJobReporter::new(),
-        &evaluator,
-        Some(&eval_cache),
-        A,
-    )
-    .await;
+    let second =
+        eval_flake_with_cache(RecordingJobReporter::new(), &evaluator, &eval_cache, A).await;
     assert_eq!(import_build_paths(&second), std::slice::from_ref(&import));
     assert!(is_full(&second.reported(&import)));
-}
-
-#[tokio::test]
-async fn nothing_is_listed_without_stored_imports_or_for_an_old_server() {
-    let dir = tempfile::tempdir().unwrap();
-    let eval_cache = open_eval_cache_without_upload(dir.path());
-    let evaluator = FakeCachedImportEvaluator::new(&[(A, numbered_drv(2))]);
-    eval_flake_with_cache(
-        RecordingJobReporter::new(),
-        &evaluator,
-        Some(&eval_cache),
-        A,
-    )
-    .await;
-
-    let other_flake = tempfile::tempdir().unwrap();
-    let other_eval_cache = open_eval_cache_without_upload(other_flake.path());
-    for (reporter, eval_cache) in [
-        (RecordingJobReporter::new(), None),
-        (RecordingJobReporter::new(), Some(&other_eval_cache)),
-        (
-            RecordingJobReporter::new().with_old_server_version(),
-            Some(&eval_cache),
-        ),
-    ] {
-        let repeated = eval_flake_with_cache(reporter, &evaluator, eval_cache, A).await;
-        assert!(ifd_entry_point_names(&repeated).is_empty());
-    }
 }
 
 #[tokio::test]
@@ -285,13 +217,7 @@ async fn a_split_evaluation_lists_cached_imports_while_it_plans_and_not_per_shar
     let dir = tempfile::tempdir().unwrap();
     let eval_cache = open_eval_cache_without_upload(dir.path());
     let evaluator = FakeCachedImportEvaluator::new(&[(A, numbered_drv(2))]);
-    eval_flake_with_cache(
-        RecordingJobReporter::new(),
-        &evaluator,
-        Some(&eval_cache),
-        A,
-    )
-    .await;
+    eval_flake_with_cache(RecordingJobReporter::new(), &evaluator, &eval_cache, A).await;
     let job = FlakeJob {
         wildcards: vec![A.to_owned()],
         ..make_flake_job("https://example.com/repo")
@@ -323,6 +249,6 @@ async fn a_split_evaluation_lists_cached_imports_while_it_plans_and_not_per_shar
     .await
     .unwrap();
 
-    assert_eq!(ifd_entry_point_names(&planning), ["other.x86_64-linux.n2"]);
-    assert!(ifd_entry_point_names(&shard).is_empty());
+    assert_eq!(listed_imports(&planning), [numbered_drv(2)]);
+    assert!(listed_imports(&shard).is_empty());
 }

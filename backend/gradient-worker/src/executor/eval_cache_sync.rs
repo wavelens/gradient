@@ -24,7 +24,7 @@ create table if not exists gradient_changed_attribute (attribute integer primary
 create table if not exists gradient_applying (one integer);
 create table if not exists gradient_applied_segment (key text primary key);
 create table if not exists gradient_unsent_segment (id integer primary key, bytes blob not null);
-create table if not exists gradient_derivation_build (attribute_path text not null, drv_path text not null, entry_point text not null, unsent integer not null, primary key (attribute_path, drv_path)) without rowid;
+create table if not exists gradient_imported_build (attribute_path text not null, drv_path text not null, primary key (attribute_path, drv_path)) without rowid;
 drop trigger if exists gradient_record_inserted_attribute;
 drop trigger if exists gradient_record_updated_attribute;
 create trigger gradient_record_inserted_attribute after insert on Attributes
@@ -47,17 +47,16 @@ order by a.rowid
 pub struct ImportedBuild {
     pub attribute_path: Vec<String>,
     pub drv_path: String,
-    pub entry_point: String,
 }
 
 impl ImportedBuild {
-    fn into_row(self) -> EvalCacheRow {
-        let mut path = self.attribute_path;
-        path.push(self.drv_path);
+    fn to_row(&self) -> EvalCacheRow {
+        let mut path = self.attribute_path.clone();
+        path.push(self.drv_path.clone());
         EvalCacheRow {
             path,
             kind: ATTR_IFD_BUILD,
-            value: Some(self.entry_point),
+            value: None,
             context: None,
         }
     }
@@ -67,7 +66,6 @@ impl ImportedBuild {
         Some(Self {
             attribute_path: attribute_path.to_vec(),
             drv_path: drv_path.clone(),
-            entry_point: row.value.clone()?,
         })
     }
 }
@@ -114,33 +112,40 @@ impl EvalCacheFile {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let mut rows: Vec<EvalCacheRow> = read_derivation_builds(&tx, " where unsent = 1")?
-            .into_iter()
-            .map(ImportedBuild::into_row)
-            .collect();
-        tx.execute(
-            "update gradient_derivation_build set unsent = 0 where unsent = 1",
-            [],
-        )?;
-        rows.extend(changed_rows(&tx)?);
+        let rows = changed_rows(&tx)?;
         tx.execute("delete from gradient_changed_attribute", [])?;
-        let mut unsent = Vec::new();
-        for segment in encode_bounded(&rows)? {
-            tx.prepare_cached("insert into gradient_unsent_segment (bytes) values (?1)")?
-                .execute([&segment])?;
-            unsent.push((tx.last_insert_rowid(), segment));
-        }
-
+        let unsent = store_cache_segments(&tx, &rows)?;
         tx.commit()?;
         Ok(unsent)
     }
 
-    pub fn remember_import_build(&self, build: &ImportedBuild) -> Result<()> {
-        insert_derivation_build(&self.conn, build, true)
+    pub fn remember_import_builds(&mut self, builds: &[ImportedBuild]) -> Result<()> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut added = Vec::new();
+        for build in builds {
+            if insert_imported_build(&tx, build)? {
+                added.push(build.to_row());
+            }
+        }
+        store_cache_segments(&tx, &added)?;
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn import_from_derivation_builds(&self) -> Result<Vec<ImportedBuild>> {
-        read_derivation_builds(&self.conn, "")
+        self.conn
+            .prepare("select attribute_path, drv_path from gradient_imported_build")?
+            .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get(1)?)))?
+            .map(|row| {
+                let (attribute_path, drv_path) = row?;
+                Ok(ImportedBuild {
+                    attribute_path: serde_json::from_str(&attribute_path)?,
+                    drv_path,
+                })
+            })
+            .collect()
     }
 
     pub fn unsent_segments(&self) -> Result<Vec<(i64, Vec<u8>)>> {
@@ -169,7 +174,7 @@ impl EvalCacheFile {
             if !row.is_ifd_build() {
                 apply_row(&tx, &mut rowids, row)?;
             } else if let Some(build) = ImportedBuild::from_row(row) {
-                insert_derivation_build(&tx, &build, false)?;
+                insert_imported_build(&tx, &build)?;
             }
         }
 
@@ -216,36 +221,29 @@ impl EvalCacheFile {
     }
 }
 
-fn insert_derivation_build(conn: &Connection, build: &ImportedBuild, unsent: bool) -> Result<()> {
-    conn.prepare_cached(
-        "insert or ignore into gradient_derivation_build (attribute_path, drv_path, entry_point, unsent) \
-         values (?1, ?2, ?3, ?4)",
-    )?
-    .execute(params![
-        serde_json::to_string(&build.attribute_path)?,
-        build.drv_path,
-        build.entry_point,
-        unsent
-    ])?;
-    Ok(())
+fn store_cache_segments(
+    tx: &Transaction<'_>,
+    rows: &[EvalCacheRow],
+) -> Result<Vec<(i64, Vec<u8>)>> {
+    let mut unsent = Vec::new();
+    for segment in encode_bounded(rows)? {
+        tx.prepare_cached("insert into gradient_unsent_segment (bytes) values (?1)")?
+            .execute([&segment])?;
+        unsent.push((tx.last_insert_rowid(), segment));
+    }
+    Ok(unsent)
 }
 
-fn read_derivation_builds(conn: &Connection, filter: &str) -> Result<Vec<ImportedBuild>> {
-    conn.prepare(&format!(
-        "select attribute_path, drv_path, entry_point from gradient_derivation_build{filter}"
-    ))?
-    .query_map([], |row| {
-        Ok((row.get::<_, String>(0)?, row.get(1)?, row.get(2)?))
-    })?
-    .map(|row| {
-        let (attribute_path, drv_path, entry_point) = row?;
-        Ok(ImportedBuild {
-            attribute_path: serde_json::from_str(&attribute_path)?,
-            drv_path,
-            entry_point,
-        })
-    })
-    .collect()
+fn insert_imported_build(tx: &Transaction<'_>, build: &ImportedBuild) -> Result<bool> {
+    let inserted = tx
+        .prepare_cached(
+            "insert or ignore into gradient_imported_build (attribute_path, drv_path) values (?1, ?2)",
+        )?
+        .execute(params![
+            serde_json::to_string(&build.attribute_path)?,
+            build.drv_path
+        ])?;
+    Ok(inserted > 0)
 }
 
 fn changed_rows(tx: &Transaction<'_>) -> Result<Vec<EvalCacheRow>> {
@@ -652,22 +650,15 @@ mod tests {
         let build = ImportedBuild {
             attribute_path: vec!["packages".into(), "with.dot".into()],
             drv_path: "/nix/store/x-source.drv".into(),
-            entry_point: "other.x86_64-linux.source".into(),
         };
 
-        first.remember_import_build(&build).unwrap();
-        first.remember_import_build(&build).unwrap();
-        let segments = first.export_changes().unwrap();
-
-        let rows: Vec<Vec<EvalCacheRow>> = segments
-            .iter()
-            .map(|(_, segment)| decode(segment).unwrap())
-            .collect();
-        assert_eq!(rows.len(), 2);
-        assert!(rows[0].iter().all(EvalCacheRow::is_ifd_build));
-        assert!(!rows[1].iter().any(EvalCacheRow::is_ifd_build));
-        for (key, rows) in rows.iter().enumerate() {
-            second.apply(&key.to_string(), rows).unwrap();
+        let twice = [build.clone(), build.clone()];
+        first.remember_import_builds(&twice).unwrap();
+        first.export_changes().unwrap();
+        for (id, segment) in first.unsent_segments().unwrap() {
+            let rows = decode(&segment).unwrap();
+            second.apply(&id.to_string(), &rows).unwrap();
+            first.mark_sent(id).unwrap();
         }
         for file in [&first, &second] {
             assert_eq!(
@@ -681,8 +672,8 @@ mod tests {
             "Nix sees no attribute for an import"
         );
         for file in [&mut first, &mut second] {
-            file.remember_import_build(&build).unwrap();
-            assert!(file.export_changes().unwrap().is_empty());
+            file.remember_import_builds(&twice).unwrap();
+            assert!(file.unsent_segments().unwrap().is_empty());
         }
     }
 
