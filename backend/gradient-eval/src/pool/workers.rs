@@ -270,15 +270,22 @@ impl EvalWorkerPool {
     }
 
     async fn shutdown_idle_evaluators(&self, ends: impl Fn(&EvalWorker) -> bool) {
-        let drained: Vec<EvalWorker> = lock(&self.idle)
-            .extract_if(.., |worker| ends(worker))
-            .collect();
+        let drained = self.take_idle_evaluators(ends);
         if drained.is_empty() {
             return;
         }
         debug!(count = drained.len(), "releasing idle eval workers");
         let mut tasks: FuturesUnordered<_> = drained.into_iter().map(|w| w.shutdown()).collect();
         while tasks.next().await.is_some() {}
+    }
+
+    pub(super) fn take_idle_evaluators(
+        &self,
+        ends: impl Fn(&EvalWorker) -> bool,
+    ) -> Vec<EvalWorker> {
+        lock(&self.idle)
+            .extract_if(.., |worker| ends(worker))
+            .collect()
     }
 
     fn take_idle_evaluator(&self, pid: u32) -> Option<EvalWorker> {

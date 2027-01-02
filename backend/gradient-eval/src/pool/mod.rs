@@ -78,6 +78,19 @@ pub struct EvalPool {
     thunks: Arc<LiveThunks>,
 }
 
+impl Drop for EvalPool {
+    fn drop(&mut self) {
+        let idle = self
+            .workers
+            .take_idle_evaluators(|worker| Arc::ptr_eq(&worker.thunks, &self.thunks));
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            for worker in idle {
+                runtime.spawn(worker.shutdown());
+            }
+        }
+    }
+}
+
 impl EvalPool {
     pub fn new(config: EvalPoolConfig) -> Arc<Self> {
         let workers = Arc::new(EvalWorkerPool::new(
@@ -784,6 +797,34 @@ mod tests {
             .await
             .expect("acquire");
         assert_eq!(next.spawned_pid(), kept_pid);
+    }
+
+    #[tokio::test]
+    async fn a_failed_input_upload_ends_idle_evaluators() {
+        let shared = pool(1);
+        shared.workers.push_for_test(silent_worker());
+        let handle = shared.new_handle_with_own_thunk_count();
+        let evaluator_idle = tokio::sync::Notify::new();
+        let evaluation = async {
+            let handle = handle;
+            let worker = handle
+                .workers
+                .acquire_with_retries(&handle.thunks, None)
+                .await?;
+            drop(worker);
+            assert_eq!(handle.workers.idle_count(), 1);
+            evaluator_idle.notify_one();
+            std::future::pending::<Result<()>>().await
+        };
+        let upload = async {
+            evaluator_idle.notified().await;
+            Err::<(), _>(anyhow::anyhow!("the input upload failed"))
+        };
+
+        let failed = tokio::try_join!(evaluation, upload);
+
+        assert!(failed.is_err());
+        assert_eq!(shared.workers.idle_count(), 0);
     }
 
     #[tokio::test]
