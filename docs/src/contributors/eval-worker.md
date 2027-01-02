@@ -71,7 +71,7 @@ An import from a derivation (IFD) requires a build in the middle of an evaluatio
 
 ### Import Builder (`gradient-worker/src/executor/dependencies.rs`)
 
-1. Record the closure, with the imported derivation as the entry point `other.<system>.<name>` and `ifd` set. Repeated names within an evaluation end with `-<first 8 hash characters>`.
+1. Record the closure, with the imported derivation as an entry point and `ifd` set. The server can build the name `other.<system>.<name>` from the recorded derivation. Two imports can have the same name. The import with the smaller hash can keep this name. The other import can use a name with `-<first 8 hash characters>` at the end.
 2. Send [`ImportRequest`](proto/messages.md) and wait for `ImportResult`.
 3. Pull the outputs and their closure from the Gradient cache.
 4. Answer `BuildDone`, with `import from derivation '<name>' failed: build <id> <status>` after a failure.
@@ -206,11 +206,10 @@ flowchart LR
 
 Nix can skip an import when the result for that attribute is already present in the evaluation cache. The worker can keep a list of earlier imports for such attributes.
 
-- **Storage:** table `gradient_derivation_build` in the SQLite file of the evaluation cache. Rows store the attribute path, derivation path and the name of the entry point for one successful import.
-- **Sharing:** Workers upload these rows as separate segments with format byte `2`. Older workers and servers skip only those segments.
+- **Storage:** table `gradient_imported_build` in the SQLite file of the evaluation cache. Rows store the attribute path and the derivation path of one successful import. Workers write new rows together with the next upload, or at the end of the evaluation. The answer to the subprocess doesn't wait for this.
 - **Report:** Workers send stored imports that match the wildcards for this evaluation at evaluation start. Workers send them as entry points with `ifd` and `already_stored`. Workers send them during planning in a split evaluation.
-- **Server Check:** The server can list such entry points only for fully recorded derivations from earlier imports that have stored outputs. Isolated projects need access to that derivation as well.
-- **Limit:** Nix can reuse the value of one import for a second attribute in the same subprocess. The list can contain only the first attribute. Evaluating only the second attribute later doesn't show the import.
+- **Server Check:** The server can list such entry points only for fully recorded derivations from earlier imports that have stored outputs. Isolated projects need access to that derivation as well. The server doesn't add build jobs for dependencies of those derivations. Incomplete dependencies can't change the evaluation result.
+- **Limit:** Nix can reuse the value of one import for a second attribute in the same subprocess. The list can contain only the first attribute. Evaluating only the second attribute later doesn't show the import. The list can't contain imports of derivations that another build produced (dynamic derivations).
 
 ## Compared to nix-eval-jobs
 
