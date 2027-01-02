@@ -8,6 +8,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use gradient_db::scheduling::cluster::SPLIT_PLACE_TIMEOUT;
 use gradient_types::ids::{ClusterAttemptId, ClusterJobId, DispatchedJobId};
 use gradient_util::sync::Mutex;
 use gradient_wire::types::{ClusterAddress, ClusterPeer};
@@ -19,7 +20,10 @@ use super::settlement::{
 };
 
 pub const CLUSTER_HOLD_MARGIN_SECS: u32 = 10;
-pub const CLUSTER_RETRY_BACKOFF: Duration = Duration::from_secs(30);
+
+pub fn cluster_retry_delay() -> Duration {
+    rand::random_range(SPLIT_PLACE_TIMEOUT / 3..=SPLIT_PLACE_TIMEOUT / 6 * 5)
+}
 
 #[derive(Debug, Clone)]
 pub struct AttemptMember {
@@ -490,6 +494,19 @@ impl AttemptBook {
 mod tests {
     use super::*;
     use gradient_types::ids::ClusterJobId;
+
+    #[test]
+    fn cluster_retry_delay_varies_within_range() {
+        let delays: Vec<Duration> = (0..100).map(|_| cluster_retry_delay()).collect();
+
+        assert!(
+            delays
+                .iter()
+                .all(|delay| *delay >= Duration::from_secs(10) && *delay < SPLIT_PLACE_TIMEOUT),
+            "{delays:?}"
+        );
+        assert!(delays.iter().any(|delay| *delay != delays[0]), "{delays:?}");
+    }
 
     fn member(job: &str, worker: &str, role: &str, index: u32) -> AttemptMember {
         AttemptMember {

@@ -46,6 +46,7 @@ serde      = { workspace = true }
 serde_json = { workspace = true }
 sha2       = { workspace = true }
 thiserror  = { workspace = true }
+rand       = { workspace = true }
 tokio      = { workspace = true, features = ["macros", "rt", "sync", "time"] }
 tracing    = { workspace = true }
 uuid       = { workspace = true }
@@ -60,7 +61,6 @@ gradient-migration = { workspace = true }
 gradient-storage = { workspace = true, features = ["testing"] }
 gradient-test-support = { workspace = true }
 proptest    = { workspace = true }
-rand        = { workspace = true }
 tokio       = { workspace = true, features = ["macros", "net", "sync", "time", "rt-multi-thread", "test-util"] }
 wiremock    = { workspace = true }
 zstd        = { workspace = true }
