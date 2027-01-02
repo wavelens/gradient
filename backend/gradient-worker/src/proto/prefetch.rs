@@ -1232,11 +1232,11 @@ pub(crate) mod multi_nar_tests {
     use gradient_test_support::content_address_and_store_path::compute_derivation_store_path_and_text_content_address;
     use gradient_test_support::prelude::{MockProtoServer, MockServerConn};
     use gradient_util::sync::Mutex;
-    use gradient_wire::JOB_LIMITS_SINCE;
     use gradient_wire::messages::{ClientMessage, CompressedNar, ServerMessage};
     use gradient_wire::types::{
         GrantTarget, InlineDrvFile, JobUpdateKind, UploadObject, UploadOutcome,
     };
+    use gradient_wire::{JOB_LIMITS_SINCE, NAR_BATCH_REQUEST_NUMBER_SINCE};
     use gradient_worker_client::compression::parse_nar_hash_to_bytes;
     use gradient_worker_client::correlation::deliver_cache_reply;
     use gradient_worker_client::nar::sha256_nix32;
@@ -1764,6 +1764,8 @@ pub(crate) mod multi_nar_tests {
         nars: HashMap<String, (CachedPath, Vec<u8>)>,
         corrupted: Mutex<HashSet<String>>,
         pub(crate) paths_without_batch_answer: Mutex<HashSet<String>>,
+        requests_before_answer: AtomicUsize,
+        unsent_replies: Mutex<Vec<ServerMessage>>,
         pub(crate) paths_with_truncated_archive: Mutex<HashSet<String>>,
         received: Mutex<Vec<ClientMessage>>,
     }
@@ -1940,7 +1942,11 @@ pub(crate) mod multi_nar_tests {
                 {
                     Vec::new()
                 }
-                ClientMessage::NarBatchRequest { job_id, paths } => {
+                ClientMessage::NarBatchRequest {
+                    job_id,
+                    paths,
+                    request_id,
+                } => {
                     let corrupted = self.corrupted.lock();
                     let nars = paths
                         .iter()
@@ -1957,10 +1963,16 @@ pub(crate) mod multi_nar_tests {
                             })
                         })
                         .collect();
-                    vec![ServerMessage::NarBatch {
+                    let mut unsent = self.unsent_replies.lock();
+                    unsent.push(ServerMessage::NarBatch {
                         job_id: job_id.clone(),
                         nars,
-                    }]
+                        request_id: *request_id,
+                    });
+                    if unsent.len() < self.requests_before_answer.load(Ordering::Relaxed) {
+                        return Vec::new();
+                    }
+                    unsent.drain(..).rev().collect()
                 }
                 ClientMessage::NarRequest { job_id, paths } => paths
                     .iter()
@@ -2559,6 +2571,51 @@ pub(crate) mod multi_nar_tests {
         let (bytes_done, bytes_total) = *recorded.0.lock().last().expect("a progress report");
         assert!(bytes_done > 0);
         assert_eq!(bytes_total, Some(bytes_done));
+    }
+
+    #[tokio::test]
+    async fn groups_of_small_nars_are_requested_at_the_same_time() {
+        let paths: Vec<String> = ('1'..='9')
+            .map(|digit| store_path(digit, "incompressible"))
+            .collect();
+        let entries = paths
+            .iter()
+            .map(|path| make_nar_with_cache_metadata_for_contents(path, &incompressible(1_000_000)))
+            .collect();
+        let fixture = start_fake_daemon_and_updater(NAR_BATCH_REQUEST_NUMBER_SINCE, entries).await;
+        fixture
+            .server
+            .requests_before_answer
+            .store(3, Ordering::Relaxed);
+
+        tokio::time::timeout(
+            Duration::from_secs(30),
+            pull_cached(
+                &fixture.store,
+                paths.clone(),
+                &fixture.updater,
+                &mut Progress::silent(),
+            ),
+        )
+        .await
+        .expect("the third request does not wait for the first reply")
+        .unwrap();
+
+        assert_eq!(fixture.server.count("NarBatchRequest"), 3);
+        assert_eq!(fixture.server.nar_batch_request_paths(), paths);
+        assert!(fixture.server.single_nar_transfers().is_empty());
+    }
+
+    fn incompressible(bytes: usize) -> Vec<u8> {
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        std::iter::repeat_with(|| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state.to_le_bytes()[0]
+        })
+        .take(bytes)
+        .collect()
     }
 
     #[tokio::test]

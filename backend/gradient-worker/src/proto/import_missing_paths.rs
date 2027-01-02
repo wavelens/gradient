@@ -33,6 +33,7 @@ use crate::proto::prefetch::{
 use crate::proto::progress::{Progress, ProgressSink, Tally};
 
 const MAX_CONCURRENT_DOWNLOADS: usize = 8;
+const MAX_BATCH_REQUESTS_PER_JOB: usize = 4;
 const MAX_CONCURRENT_NAR_IMPORTS_PER_JOB: usize = 8;
 const DOWNLOADED_ARCHIVE_BYTES_LIMIT: usize = 2 << 30;
 
@@ -199,6 +200,10 @@ impl<'a> PrefetchRun<'a> {
             DownloadTiming::ForRunningJob => MAX_OPEN_REQUESTS,
             DownloadTiming::AdvanceLowPriority => 1,
         };
+        let max_batch_requests = match updater.supports_multiple_open_nar_requests() {
+            true => max_websocket_downloads.min(MAX_BATCH_REQUESTS_PER_JOB),
+            false => 1,
+        };
         Self {
             store,
             updater,
@@ -216,7 +221,10 @@ impl<'a> PrefetchRun<'a> {
             missing_paths: Vec::new(),
             lookup_running: false,
             waiting_downloads_by_transport: [
-                TransportWaitingDownloads::new(DownloadTransport::MultiArchiveWebSocket, 1),
+                TransportWaitingDownloads::new(
+                    DownloadTransport::MultiArchiveWebSocket,
+                    max_batch_requests,
+                ),
                 TransportWaitingDownloads::new(
                     DownloadTransport::WebSocket,
                     max_websocket_downloads,

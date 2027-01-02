@@ -19,8 +19,9 @@ use gradient_util::http_base_url::presigned_url_without_signature_credential_use
 use gradient_wire::messages::{
     BuildMetrics, BuildOutput, CachedPath, ClientMessage, CompressedNar, DiscoveredDerivation,
     EvalCachePullOutcome, EvalMessageLevel, EvalStatsReport, GitSshHostKeyObservation,
-    JOB_LIMITS_SINCE, JobPhase, JobUpdateKind, QueryMode, SAVED_ENTRY_POINT_SHORT_FORM_SINCE,
-    StepResult, TRANSFER_TIMEOUT, UNCOMMITTED_INPUTS_SINCE, WorkerReportAssignment,
+    JOB_LIMITS_SINCE, JobPhase, JobUpdateKind, NAR_BATCH_REQUEST_NUMBER_SINCE, QueryMode,
+    SAVED_ENTRY_POINT_SHORT_FORM_SINCE, StepResult, TRANSFER_TIMEOUT, UNCOMMITTED_INPUTS_SINCE,
+    WorkerReportAssignment,
 };
 use gradient_worker_client::correlation::{
     AssignmentHandle, CacheWaiters, ImportWaiters, InputWaiters, KnownDerivationWaiters,
@@ -609,6 +610,12 @@ impl JobUpdater {
             .is_some_and(|version| version >= JOB_LIMITS_SINCE)
     }
 
+    pub(crate) fn supports_multiple_open_nar_requests(&self) -> bool {
+        self.writer
+            .current_protocol_version()
+            .is_some_and(|version| version >= NAR_BATCH_REQUEST_NUMBER_SINCE)
+    }
+
     pub(crate) async fn request_nar_batch(&self, paths: Vec<String>) -> Vec<CompressedNar> {
         let Some(session) = self.writer.current_session() else {
             return Vec::new();
@@ -621,12 +628,17 @@ impl JobUpdater {
                 None
             }
         };
-        let Some(pending) = self.nar_recv.try_register_batch_waiter(&self.job_id) else {
+        let numbered = self.supports_multiple_open_nar_requests();
+        let Some((request_id, pending)) = self
+            .nar_recv
+            .try_register_batch_waiter(&self.job_id, numbered)
+        else {
             return Vec::new();
         };
         let request = ClientMessage::NarBatchRequest {
             job_id: self.job_id.clone(),
             paths,
+            request_id,
         };
         if self.writer.send_now(request).await.is_err() {
             return Vec::new();

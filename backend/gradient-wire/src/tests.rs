@@ -1799,6 +1799,7 @@ fn nar_batch_round_trips_from_job_limits_since() {
     let request = ClientMessage::NarBatchRequest {
         job_id: "build:b".into(),
         paths: vec!["/nix/store/a-x".into(), "/nix/store/b-y".into()],
+        request_id: 0,
     };
     let batch = ServerMessage::NarBatch {
         job_id: "build:b".into(),
@@ -1806,6 +1807,7 @@ fn nar_batch_round_trips_from_job_limits_since() {
             store_path: "/nix/store/a-x".into(),
             data: bytes::Bytes::from_static(b"zstd"),
         }],
+        request_id: 0,
     };
 
     assert_eq!(

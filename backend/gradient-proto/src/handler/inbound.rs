@@ -1163,9 +1163,14 @@ impl<'a> InboundContext<'a> {
                 }
                 true
             }
-            ClientMessage::NarBatchRequest { job_id, paths } => {
+            ClientMessage::NarBatchRequest {
+                job_id,
+                paths,
+                request_id,
+            } => {
                 if let Some(mapper) = mapper {
-                    self.on_nar_batch_request(job_id, paths, mapper).await;
+                    self.on_nar_batch_request(job_id, paths, request_id, mapper)
+                        .await;
                 }
                 true
             }
@@ -2364,6 +2369,7 @@ impl<'a> InboundContext<'a> {
         &mut self,
         job_id: String,
         paths: Vec<String>,
+        request_id: u64,
         mapper: StorePathMapper,
     ) {
         trace!(peer_id = %self.peer_id, %job_id, count = paths.len(), "NarBatchRequest");
@@ -2374,6 +2380,7 @@ impl<'a> InboundContext<'a> {
             let empty = ServerMessage::NarBatch {
                 job_id,
                 nars: Vec::new(),
+                request_id,
             };
             let _ = send_server_msg(self.writer, &empty).await;
             return;
@@ -2388,7 +2395,8 @@ impl<'a> InboundContext<'a> {
             let Some(_slot) = ServeSlot::acquire([permit, server]).await else {
                 return;
             };
-            match serve_nar_batch_request(&handles, &writer, &mapper, reader, &job_id, &paths).await
+            let request = (job_id.as_str(), request_id);
+            match serve_nar_batch_request(&handles, &writer, &mapper, reader, request, &paths).await
             {
                 Ok(served) => {
                     if let Some(project) = project {

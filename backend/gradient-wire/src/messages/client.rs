@@ -316,6 +316,8 @@ pub enum ClientMessage {
     NarBatchRequest {
         job_id: String,
         paths: Vec<String>,
+        #[proto(80, default)]
+        request_id: u64,
     },
 
     #[proto(75)]
