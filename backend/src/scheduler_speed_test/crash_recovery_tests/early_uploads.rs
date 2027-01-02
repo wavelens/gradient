@@ -289,8 +289,9 @@ impl WorkerChainWithEarlyUploads {
         let chunks =
             format!("SELECT id::text FROM build_log_chunk WHERE build_attempt = '{attempt}'");
         let chunk_count = self.setup.test.db.texts(&chunks).await.len();
+        let chunk_count = u32::try_from(chunk_count).unwrap();
         let storage = self.setup.test.log_storage.as_ref();
-        let log = read_chunks(storage, attempt.parse().unwrap(), chunk_count as u32);
+        let log = read_chunks(storage, attempt.parse().unwrap(), chunk_count);
         (chunk_count > 0).then_some(log.await.unwrap())
     }
 
