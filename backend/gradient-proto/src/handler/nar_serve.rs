@@ -21,6 +21,7 @@ use gradient_storage::NarSource;
 use gradient_storage::passthrough::{
     PassthroughError, PassthroughLimits, PassthroughRequest, send_nar,
 };
+use gradient_types::cli::NarArgs;
 use gradient_types::ids::{CacheId, CachedPathId, ProjectId};
 use gradient_types::{MCachedPath, StorePath, StorePathMapper};
 use gradient_util::telemetry::{GAUGES, Gauges};
@@ -78,6 +79,43 @@ impl ServeSlot {
 impl Drop for ServeSlot {
     fn drop(&mut self) {
         self.gauges.serves_active.dec();
+    }
+}
+
+/// Workers on slow connections hold permits for a long time. Large NARs and the evaluation cache
+/// only release their server-wide permits after the final send. This limit leaves permits for
+/// other workers.
+pub(super) struct ConnectionLimits {
+    pub(super) nar_serve_semaphore: Arc<Semaphore>,
+    pub(super) storage_download_semaphore: Arc<Semaphore>,
+}
+
+impl ConnectionLimits {
+    pub(super) fn new(max_serves: usize, max_storage_downloads: usize) -> Self {
+        Self {
+            nar_serve_semaphore: Arc::new(Semaphore::new(max_serves)),
+            storage_download_semaphore: Arc::new(Semaphore::new(max_storage_downloads)),
+        }
+    }
+
+    pub(super) fn wait_for_serve_slot(
+        &self,
+        nar_downloads: &Arc<Semaphore>,
+    ) -> impl Future<Output = Option<ServeSlot>> + use<> {
+        ServeSlot::acquire([
+            Arc::clone(&self.storage_download_semaphore),
+            Arc::clone(&self.nar_serve_semaphore),
+            Arc::clone(nar_downloads),
+        ])
+    }
+}
+
+impl From<&NarArgs> for ConnectionLimits {
+    fn from(nar: &NarArgs) -> Self {
+        Self::new(
+            nar.max_concurrent_serves.get(),
+            nar.max_concurrent_downloads.get().div_ceil(4),
+        )
     }
 }
 
@@ -1040,7 +1078,7 @@ mod serve_nar_tests {
         }
 
         async fn assert_slot_is_free(&self) {
-            let slot = Arc::clone(&self.session.semaphore).acquire_owned();
+            let slot = Arc::clone(&self.session.limits.nar_serve_semaphore).acquire_owned();
             let free = tokio::time::timeout(Duration::from_secs(20), slot).await;
             drop(free.expect("a stopped transfer frees its slot").unwrap());
         }
@@ -1077,7 +1115,7 @@ mod serve_nar_tests {
     #[tokio::test]
     async fn a_canceled_request_waiting_for_a_slot_ends_without_data() {
         let mut transfer = EarlyArchiveTransfer::start(&archive(4, 0)).await;
-        let slot = Arc::clone(&transfer.session.semaphore)
+        let slot = Arc::clone(&transfer.session.limits.nar_serve_semaphore)
             .acquire_owned()
             .await
             .unwrap();

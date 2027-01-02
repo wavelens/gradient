@@ -31,8 +31,8 @@ pub fn enable_keepalive(stream: &TcpStream) {
 
 /// A lost network closes nothing. The kernel then keeps the connection for about fifteen minutes,
 /// and the worker keeps waiting on it. The server drops a silent worker after the same two minutes.
-/// Workers also wait up to this limit for a busy server to read queued job reports before the
-/// connection session ends.
+/// A worker with queued job reports for a busy server ends the session only when no queued message
+/// leaves the connection for this time, counted once for each started 512 KiB of the last message.
 pub const UNACKNOWLEDGED_DATA_LIMIT: Duration = Duration::from_secs(120);
 
 pub fn limit_unacknowledged_data(stream: &TcpStream) {
