@@ -636,6 +636,9 @@ pub async fn init_state(
             cache_query_tasks,
             nar_downloads: Arc::new(tokio::sync::Semaphore::new(nar_downloads)),
             cache_nar_downloads: Arc::new(tokio::sync::Semaphore::new(nar_downloads.div_ceil(2))),
+            nar_batch_permits: Arc::new(tokio::sync::Semaphore::new(
+                state_root::SMALL_NAR_GROUPS_IN_MEMORY,
+            )),
             file_downloads: Arc::new(DownloadLimit::new(64)),
             dependency_closure_permits: Arc::new(tokio::sync::Semaphore::new(8)),
             upload_body_read_limit: Arc::new(UploadBodyReadLimit::new(64)),
