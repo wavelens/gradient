@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use anyhow::Context as _;
@@ -27,7 +27,6 @@ use crate::early_build_result::{
     EarlyBuildResult, FinishedEarlyBuild, UnrecordedOutput, WorkerEarlyBuilds,
 };
 use crate::loops::compute_closure_sizes;
-use crate::uncommitted_job_assignments::WorkerUncommittedBuilds;
 use crate::{ReportedTimeline, Scheduler};
 
 const WORKER_DISCONNECTED: &str = "The worker disconnected before the server saved the build.";
@@ -73,12 +72,7 @@ impl Scheduler {
         &self,
         batch: WorkerEarlyBuilds,
     ) -> Option<WorkerEarlyBuilds> {
-        let WorkerEarlyBuilds {
-            worker,
-            builds,
-            worker_builds,
-        } = batch;
-        self.assign_builds_behind_batch(&worker, &builds, &worker_builds);
+        let WorkerEarlyBuilds { worker, builds } = batch;
         let saved = match self.finished_build_saves(&worker, &builds).await {
             Ok(saves) => self.graph.commit_builds(saves).await,
             Err(error) => Err(error),
@@ -152,37 +146,6 @@ impl Scheduler {
                 .graph
                 .queue_ready_stamp(Vec::new(), sizes.into_iter().collect());
         });
-    }
-
-    fn assign_builds_behind_batch(
-        &self,
-        worker: &str,
-        builds: &[FinishedEarlyBuild],
-        worker_builds: &WorkerUncommittedBuilds,
-    ) {
-        let inputs: HashSet<DerivationId> = builds
-            .iter()
-            .flat_map(|build| build.pending_inputs.iter().copied())
-            .collect();
-        for build in builds
-            .iter()
-            .filter(|build| !inputs.contains(&build.derivation))
-        {
-            let Some((report, _)) = build.result.report_with_stored_outputs() else {
-                continue;
-            };
-            let output_paths = report
-                .outputs
-                .into_iter()
-                .map(|output| output.store_path)
-                .collect();
-            self.assign_next_builds(
-                worker,
-                build.derivation,
-                output_paths,
-                worker_builds.clone(),
-            );
-        }
     }
 
     async fn finished_build_saves(

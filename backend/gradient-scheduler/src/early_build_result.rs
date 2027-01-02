@@ -16,7 +16,6 @@ use gradient_wire::types::{BuildMetrics, BuildOutput, WorkerBuildInput};
 use tokio::sync::watch;
 
 use crate::jobs::Assignment;
-use crate::uncommitted_job_assignments::WorkerUncommittedBuilds;
 
 #[derive(Debug, Clone)]
 pub struct WorkerBuildReport {
@@ -171,5 +170,4 @@ pub struct FinishedEarlyBuild {
 pub struct WorkerEarlyBuilds {
     pub worker: String,
     pub builds: Vec<FinishedEarlyBuild>,
-    pub worker_builds: WorkerUncommittedBuilds,
 }
