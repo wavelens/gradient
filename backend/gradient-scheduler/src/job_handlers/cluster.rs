@@ -46,8 +46,8 @@ use crate::Scheduler;
 use crate::actor::SchedulerMsg;
 use crate::cluster::{
     Acceptance, AgingPolicy, AgingStep, AttemptMember, AttemptState, CLUSTER_HOLD_MARGIN_SECS,
-    CLUSTER_RETRY_BACKOFF, ClusterSnapshot, CommittedSeat, Committing, ExecCluster, PendingCluster,
-    Placement, PreparedMember, Reservation, aging_step, hide_reserved,
+    ClusterSnapshot, CommittedSeat, Committing, ExecCluster, PendingCluster, Placement,
+    PreparedMember, Reservation, aging_step, cluster_retry_delay, hide_reserved,
 };
 use crate::eval_split::is_split_role;
 use crate::jobs::Assignment;
@@ -332,7 +332,7 @@ impl Scheduler {
             .map(|m| (m.worker.clone(), m.job_id.clone()))
             .collect();
         let mut cluster = state.parked;
-        cluster.not_before = Some(Instant::now() + CLUSTER_RETRY_BACKOFF);
+        cluster.not_before = Some(Instant::now() + cluster_retry_delay());
         if let Err(e) = self
             .call(|reply| SchedulerMsg::RestoreCluster {
                 cluster,

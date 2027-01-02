@@ -64,7 +64,7 @@ struct IncompleteSplitRow {
     elapsed_ms: f64,
 }
 
-const SPLIT_PLACE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+pub const SPLIT_PLACE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Requeue {
