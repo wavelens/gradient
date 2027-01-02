@@ -40,7 +40,7 @@ use sea_orm::{
 };
 
 use super::signing::add_waiting_build_that_depends_on_completed_build;
-use super::two_writers::{pause_before_commit, until_paused};
+use super::two_writers::{answer, ask, pause_before_commit, until_paused};
 use super::{
     A, A_OUT, B, B_OUT, C, C_OUT, Case, D, D_OUT, NOTE_TRANSACTIONS, SOURCE, Z, Z_OUT, batch,
     chain, drv, nar, reported_output, together, transactions_writing, walked_a_above_a_stub,
@@ -1915,6 +1915,76 @@ async fn a_stream_end_repair_step_failing_past_its_retries_falls_back_to_one_rep
         "evaluation(E1).status"
     );
     case.zero_drift("the fallback repair").await;
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn queued_repair_and_fallback_leave_shared_build_aborted() {
+    for failed_steps in [0, MAX_REPAIR_STEP_RETRIES + 1] {
+        let (e1, e2) = (EvaluationId::now_v7(), EvaluationId::now_v7());
+        let case = Case::start(
+            chain(e1)
+                .evaluation(e2)
+                .evaluation_status(EvaluationStatus::EvaluatingDerivation)
+                .derivation(B)
+                .job(),
+        )
+        .await;
+        let b = case.sb(B).await;
+        let release = pause_before_commit("need_recheck");
+        case.writer
+            .send_message(GraphMsg::RecheckNeed(vec![b.derivation]))
+            .expect("the graph writer takes the message");
+        until_paused().await;
+
+        REPAIR_STEP_FAIL_COUNT.set(failed_steps);
+        let completed = ask(&case, |reply| {
+            GraphMsg::Transition(build_evaluation_stream_completed_transition(e2), reply)
+        });
+        case.abort_evaluation_without_message(e2).await;
+        let aborted = ask(&case, |reply| {
+            let abort = Transition::AbortBuild {
+                evaluation: e1,
+                shared_build: b.id,
+            };
+            GraphMsg::Transition(abort, reply)
+        });
+        release.notify_one();
+
+        let report = answer(aborted, "the abort of B").await;
+        assert_eq!(report.aborted_shared_builds, [b.id]);
+        answer(completed, "the completion of E2").await;
+        assert_eq!(
+            case.status(B).await,
+            BuildStatus::Aborted,
+            "sb(B).status after {failed_steps} failed steps"
+        );
+        case.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn repair_aborted_between_steps_does_not_queue_unstarted_build() {
+    let e1 = EvaluationId::now_v7();
+    let case = chain_with_created_dependency(e1).await;
+    let release = pause_before_commit("repair_build_graph_chunk");
+
+    together(
+        case.transition(build_evaluation_stream_completed_transition(e1)),
+        async {
+            until_paused().await;
+            case.abort_evaluation_without_message(e1).await;
+            release.notify_one();
+        },
+    )
+    .await;
+
+    assert_eq!(case.status(B).await, BuildStatus::Created, "sb(B).status");
+    case.transition(Transition::AbortEvaluationSharedBuilds {
+        evaluation: e1,
+        hard: true,
+    })
+    .await;
     case.finish().await;
 }
 

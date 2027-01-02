@@ -934,6 +934,32 @@ async fn missing_abort_confirmation_drops_requeued_build() {
 }
 
 #[tokio::test]
+async fn shared_build_stays_aborted_after_evaluation_completion() {
+    let (e1, e2) = (EvaluationId::now_v7(), EvaluationId::now_v7());
+    let case = SchedulerCase::start(
+        shape()
+            .one(e1, B, B_OUT)
+            .evaluation(e2)
+            .evaluation_status(EvaluationStatus::EvaluatingDerivation)
+            .derivation(B)
+            .job(),
+    )
+    .await;
+    case.connect(W1, w_all()).await;
+
+    case.abort_evaluation(e2).await;
+    assert_eq!(case.abort_build(e1, B).await, Ok(()));
+    case.transition(Transition::EvalStreamCompleted { evaluation: e2 })
+        .await;
+    case.build_kick_pass().await;
+
+    assert_eq!(case.sb(B).await.status, BuildStatus::Aborted);
+    assert!(case.request_job(W1, JobKind::Build).await.is_none());
+    assert_eq!(case.evaluation(e2).await.status, EvaluationStatus::Aborted);
+    case.finish().await;
+}
+
+#[tokio::test]
 async fn a08_a_running_job_nobody_aborted_is_not_reaped_even_with_a_zero_grace() {
     let case = SchedulerCase::start(shape().one(EvaluationId::now_v7(), A, A_OUT)).await;
     case.connect(W1, w_all()).await;

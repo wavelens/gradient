@@ -21,8 +21,10 @@ use crate::status::TransitionChange;
 use super::transitions::returned_transitions;
 use gradient_entity::build::BuildStatus;
 use gradient_entity::build_attempt::{AttemptFailureReason, AttemptOutcome};
+use gradient_entity::evaluation::EvaluationStatus;
 use gradient_types::{DerivationId, EvaluationId};
 use sea_orm::{ConnectionTrait, DatabaseTransaction, DbErr, TransactionTrait, Value};
+use std::sync::LazyLock;
 
 /// Automatic repair must not requeue a failure that had no change. The builder exited with a
 /// non-zero status, the build reached its time limit, or a writable cache had no free output
@@ -221,12 +223,27 @@ const SKIP_KEPT: &str =
 const SKIP_BLOCKED: &str = "\n          AND NOT EXISTS \
      (SELECT 1 FROM requeue_skipped_rows x WHERE x.derivation = db.derivation)";
 
+/// The repair step can check the evaluation status before this update. Another server can abort the
+/// evaluation and its builds in between. The condition can read both statuses inside the snapshot
+/// of the update, so no row lock is necessary.
+static SKIP_ABORTED: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "\n          AND NOT EXISTS \
+         (SELECT 1 FROM evaluation ended WHERE ended.id = $1 AND ended.status = {aborted})",
+        aborted = crate::sql::status::eval(EvaluationStatus::Aborted),
+    )
+});
+
 fn requeue_failed_closure_fresh_sql() -> String {
     format!(
         "{},\n    {}\n{}",
         eval_closure_cte(),
         kept_failed_cte_body(),
-        requeue_closure_update(SKIP_KEPT, FORGET_STALE_UPSTREAM_MISS, "0"),
+        requeue_closure_update(
+            &format!("{SKIP_KEPT}{}", *SKIP_ABORTED),
+            FORGET_STALE_UPSTREAM_MISS,
+            "0",
+        ),
     )
 }
 
@@ -615,6 +632,22 @@ mod tests {
             .unwrap();
         db.execute("UPDATE task SET retry_failed_builds = true")
             .await;
+        let status = db
+            .find::<gradient_entity::evaluation::Entity>(evaluation)
+            .await
+            .unwrap()
+            .status;
+        let set_status = |status: EvaluationStatus| {
+            format!(
+                "UPDATE evaluation SET status = {} WHERE id = '{evaluation}'",
+                i32::from(status)
+            )
+        };
+        db.execute(&set_status(EvaluationStatus::Aborted)).await;
+        let after_abort = requeue_failed_closure(&db.connection(), &scope, 3)
+            .await
+            .unwrap();
+        db.execute(&set_status(status)).await;
         let changes = requeue_failed_closure(&db.connection(), &scope, 3)
             .await
             .unwrap();
@@ -633,6 +666,7 @@ mod tests {
         db.finish().await;
 
         assert!(without_retry.is_empty());
+        assert!(after_abort.is_empty());
         assert_eq!(changes.len(), 3);
         assert_eq!(
             statuses,
