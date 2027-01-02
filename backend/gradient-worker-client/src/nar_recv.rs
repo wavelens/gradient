@@ -326,7 +326,7 @@ struct RequestedNar {
 #[derive(Default)]
 struct Inner {
     sending_transfers: HashMap<Key, RequestedNar>,
-    batch_reply_senders: HashMap<String, oneshot::Sender<Vec<CompressedNar>>>,
+    batch_reply_senders: HashMap<(String, u64), oneshot::Sender<Vec<CompressedNar>>>,
 }
 
 impl Inner {
@@ -836,20 +836,29 @@ impl NarReceiver {
             transfer.stream = None;
             transfer.waiter = None;
         }
-        g.batch_reply_senders.remove(job_id);
+        g.batch_reply_senders.retain(|(job, _), _| job != job_id);
     }
 
-    pub fn try_register_batch_waiter(&self, job_id: &str) -> Option<PendingNarBatch> {
+    pub fn try_register_batch_waiter(
+        &self,
+        job_id: &str,
+        numbered: bool,
+    ) -> Option<(u64, PendingNarBatch)> {
+        let request_id = match numbered {
+            true => NEXT_TRANSFER_NUMBER.fetch_add(1, Ordering::Relaxed),
+            false => 0,
+        };
+        let key = (job_id.to_owned(), request_id);
         let mut g = self.inner.lock();
         if g.batch_reply_senders
-            .get(job_id)
+            .get(&key)
             .is_some_and(|tx| !tx.is_closed())
         {
             return None;
         }
         let (tx, rx) = oneshot::channel();
-        g.batch_reply_senders.insert(job_id.to_owned(), tx);
-        Some(rx)
+        g.batch_reply_senders.insert(key, tx);
+        Some((request_id, rx))
     }
 
     pub async fn absorb(&self, msg: ServerMessage) -> Option<ServerMessage> {
@@ -895,11 +904,16 @@ impl NarReceiver {
                 self.fail(&job_id, &store_path, TransferFailure::Transient(reason));
                 None
             }
-            ServerMessage::NarBatch { job_id, nars } => {
+            ServerMessage::NarBatch {
+                job_id,
+                nars,
+                request_id,
+            } => {
                 self.nar_part_sent_tx.send_replace(());
-                let waiter = self.inner.lock().batch_reply_senders.remove(&job_id);
+                let key = (job_id, request_id);
+                let waiter = self.inner.lock().batch_reply_senders.remove(&key);
                 if waiter.is_none_or(|tx| tx.send(nars).is_err()) {
-                    debug!(%job_id, "NarBatch with no waiter - discarding");
+                    debug!(job_id = %key.0, request_id, "NarBatch with no waiter - discarding");
                 }
                 None
             }
@@ -1599,27 +1613,52 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn one_nar_batch_per_job_is_in_flight_and_its_reply_reaches_it() {
+    async fn unnumbered_nar_batches_allow_one_open_request_per_job() {
         let r = NarReceiver::new();
-        let pending = r.try_register_batch_waiter("j").unwrap();
-        assert!(r.try_register_batch_waiter("j").is_none());
-        assert!(r.try_register_batch_waiter("other").is_some());
+        let (request_id, pending) = r.try_register_batch_waiter("j", false).unwrap();
+        assert_eq!(request_id, 0);
+        assert!(r.try_register_batch_waiter("j", false).is_none());
+        assert!(r.try_register_batch_waiter("other", false).is_some());
 
+        let (reply, nar) = nar_batch(0, "/nix/store/p");
+        assert!(r.absorb(reply).await.is_none());
+        assert_eq!(pending.await.unwrap(), vec![nar]);
+
+        drop(r.try_register_batch_waiter("j", false).unwrap());
+        let (_, abandoned) = r.try_register_batch_waiter("j", false).unwrap();
+        r.forget_job("j");
+        assert!(abandoned.await.is_err());
+    }
+
+    #[tokio::test]
+    async fn numbered_nar_batches_of_a_job_get_their_own_reply_in_any_order() {
+        let r = NarReceiver::new();
+        let (first_id, first) = r.try_register_batch_waiter("j", true).unwrap();
+        let (second_id, second) = r.try_register_batch_waiter("j", true).unwrap();
+        let (_, abandoned) = r.try_register_batch_waiter("j", true).unwrap();
+
+        let (second_reply, second_nar) = nar_batch(second_id, "/nix/store/q");
+        let (first_reply, first_nar) = nar_batch(first_id, "/nix/store/p");
+        assert!(r.absorb(second_reply).await.is_none());
+        assert!(r.absorb(first_reply).await.is_none());
+
+        assert_eq!(first.await.unwrap(), vec![first_nar]);
+        assert_eq!(second.await.unwrap(), vec![second_nar]);
+        r.forget_job("j");
+        assert!(abandoned.await.is_err());
+    }
+
+    fn nar_batch(request_id: u64, store_path: &str) -> (ServerMessage, CompressedNar) {
         let nar = CompressedNar {
-            store_path: "/nix/store/p".into(),
+            store_path: store_path.into(),
             data: Bytes::from_static(b"zst"),
         };
         let reply = ServerMessage::NarBatch {
             job_id: "j".into(),
             nars: vec![nar.clone()],
+            request_id,
         };
-        assert!(r.absorb(reply).await.is_none());
-        assert_eq!(pending.await.unwrap(), vec![nar]);
-
-        drop(r.try_register_batch_waiter("j").unwrap());
-        let abandoned = r.try_register_batch_waiter("j").unwrap();
-        r.forget_job("j");
-        assert!(abandoned.await.is_err());
+        (reply, nar)
     }
 
     #[tokio::test]

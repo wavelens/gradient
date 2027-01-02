@@ -190,7 +190,7 @@ pub(super) async fn serve_nar_batch_request(
     writer: &ProtoWriter,
     mapper: &StorePathMapper,
     reader: StorePathContentVariantReader,
-    job_id: &str,
+    (job_id, request_id): (&str, u64),
     paths: &[String],
 ) -> anyhow::Result<Vec<ServedNar>> {
     let parsed: Vec<(&String, StorePath)> = paths
@@ -218,13 +218,14 @@ pub(super) async fn serve_nar_batch_request(
     let reply = ServerMessage::NarBatch {
         job_id: job_id.to_owned(),
         nars,
+        request_id,
     };
     send_server_msg(writer, &reply).await?;
     selected?;
     Ok(served)
 }
 
-const BATCH_READ_CONCURRENCY: usize = 16;
+const BATCH_READ_CONCURRENCY: usize = 32;
 
 async fn read_small_readable_nars(
     handles: &SessionHandles,
@@ -1632,11 +1633,15 @@ mod serve_nar_tests {
     fn only_nar_batch(
         rx: &mut mpsc::Receiver<Bytes>,
     ) -> Vec<gradient_wire::messages::CompressedNar> {
-        let ServerMessage::NarBatch { job_id, nars } = decode(rx.try_recv().expect("one frame"))
+        let ServerMessage::NarBatch {
+            job_id,
+            nars,
+            request_id,
+        } = decode(rx.try_recv().expect("one frame"))
         else {
             panic!("expected a NarBatch");
         };
-        assert_eq!(job_id, "job-1");
+        assert_eq!((job_id.as_str(), request_id), ("job-1", 7));
         assert!(rx.try_recv().is_err(), "a batch request has one reply");
         nars
     }
@@ -1671,7 +1676,7 @@ mod serve_nar_tests {
             &writer,
             &identity(),
             StorePathContentVariantReader::Project(readers.project_b),
-            "job-1",
+            ("job-1", 7),
             &paths,
         )
         .await
@@ -1728,7 +1733,7 @@ mod serve_nar_tests {
             &writer,
             &identity(),
             any_cache(),
-            "job-1",
+            ("job-1", 7),
             &paths,
         )
         .await
@@ -1799,7 +1804,7 @@ mod serve_nar_tests {
             &writer,
             &identity(),
             StorePathContentVariantReader::Cache(cache),
-            "job-1",
+            ("job-1", 7),
             &paths,
         )
         .await

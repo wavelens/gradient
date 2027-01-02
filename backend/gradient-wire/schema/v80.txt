@@ -41,7 +41,7 @@ client
 39:WorkerLocalStoreBloomFilterChunk{bit_count:u64,probe_count:u8,offset:u64,bits:bytes,is_final:bool}
 40:ExecMetrics{job_id:str,metrics:{sequence:u32,window_ms:u32,cpu_avg:f32,cpu_max:f32,ram_avg_bytes:u64,ram_max_bytes:u64,ram_total_bytes:u64,disk_max_bytes:u64,disk_total_bytes:u64}}
 41:JobLimit{kind:[0:Flake{},1:Build{},2:Exec{}],limit:u32}
-42:NarBatchRequest{job_id:str,paths:seq<str>}
+42:NarBatchRequest{job_id:str,paths:seq<str>,request_id:u64}
 43:UploadOutputs{job_id:str,assignment_id:str,built_before_input_confirmation:bool,request_id:u64,nars:seq<{store_path:str,data:bytes,metadata:{file_hash:str,file_size:u64,nar_size:u64,nar_hash:str,references:seq<str>,deriver:opt<str>,ca:opt<str>,multipart:opt<{upload_id:str,etags:seq<str>}>}}>}
 44:SupportedVmKinds{kinds:seq<{architectures:seq<str>,system_features:seq<str>,capabilities:{core:bool,federate:bool,eval:bool,build:bool,cache:bool,network:bool,secrets:bool,exec:bool},cores:u32,ram_mb:u64,slots:u32,exec:opt<{labels:seq<str>,devices:seq<{name:str,total:u32,free:u32}>,mounts:seq<str>,secrets:seq<str>,allow:{network:bool,ssh:bool,ports:seq<{first:u16,last:u16}>,nodes:u32,devices:seq<str>,mounts:seq<str>,custom_images:bool,timeout_secs:opt<u64>,max_silent_secs:opt<u64>,retries:u32},defaults:{network:bool,ssh:bool,mounts:seq<str>,max_silent_secs:opt<u64>},warm_guests:u32,guest_capacity:{cpus:{total:u64,free:u64},memory_mb:{total:u64,free:u64},disk_mb:{total:u64,free:u64}},warm_guest_size:{cpus:u32,memory_mb:u64,disk_mb:u64},warm_guest_sizes:seq<{size:{cpus:u32,memory_mb:u64,disk_mb:u64},count:u32}>,max_server_requested_warm_guests:opt<u32>,project_release_by_resource_name:{released_projects_by_worker_sops_secret_name:seq<(str,opt<seq<(u64,u64)>>)>,project_access_by_worker_mount:seq<(str,opt<seq<(u64,u64)>>)>,released_projects_by_device_class:seq<(str,opt<seq<(u64,u64)>>)>},pinned_exec_id:opt<uuid>}>}>}
 45:AddedWorkers{workers:seq<{worker_id:str,display_name:str,wants_signin:bool}>}
@@ -87,7 +87,7 @@ server
 35:GuestChannelTotalOutputBytesRead{channel_id:u64,total:u64}
 36:DrainCancelled{}
 37:JobDemand{kind:[0:Flake{},1:Build{},2:Exec{}],ready:u32}
-38:NarBatch{job_id:str,nars:seq<{store_path:str,data:bytes}>}
+38:NarBatch{job_id:str,nars:seq<{store_path:str,data:bytes}>,request_id:u64}
 39:InputsCommitted{job_id:str,paths:seq<{path:str,cached:bool,file_size:opt<u64>,nar_size:opt<u64>,url:opt<str>,nar_hash:opt<str>,file_hash:opt<str>,references:opt<seq<str>>,signatures:opt<seq<str>>,deriver:opt<str>,ca:opt<str>}>}
 40:UploadPathResults{request_id:u64,rejected:seq<(str,str)>}
 41:StopJobAtPhaseEnd{job_id:str}

@@ -270,6 +270,8 @@ pub enum ServerMessage {
     NarBatch {
         job_id: String,
         nars: Vec<CompressedNar>,
+        #[proto(80, default)]
+        request_id: u64,
     },
 
     /// Builds that still run or upload when the server saves their inputs need this message. The
