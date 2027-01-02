@@ -177,19 +177,20 @@ impl ProtoPeer {
         )
     }
 
-    pub async fn upload_outputs(
+    pub fn upload_outputs(
         &self,
         assignment: &Assignment,
         built_before_input_confirmation: bool,
         nars: Vec<UploadedNar>,
-    ) -> Result<Vec<(String, String)>> {
+    ) -> impl Future<Output = Result<Vec<(String, String)>>> + use<> {
         self.frames.to_server.fetch_add(1, Ordering::Relaxed);
         let job = UploadJob {
             job_id: assignment.job_id.clone(),
             assignment_id: AssignmentHandle::new(assignment.assignment_id.clone()),
             output_reported: built_before_input_confirmation.then(|| watch::channel(false).1),
         };
-        self.uploads.upload_outputs(&job, nars).await
+        let uploads = self.uploads.clone();
+        async move { uploads.upload_outputs(&job, nars).await }
     }
 
     pub async fn recv_until<T>(
