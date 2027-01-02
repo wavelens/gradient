@@ -2739,14 +2739,16 @@ mod tests {
 
         let by_job_completed = by_job_completed.expect("the job-completed close commits");
         let by_timeline = by_timeline.expect("the timeline close commits");
-        assert_eq!(by_job_completed + by_timeline.len() as u64, 3);
+        assert!(matches!(by_job_completed, 0 | 3), "{by_job_completed}");
+        assert_eq!(by_timeline.len(), 3);
         assert_eq!(
             db.texts(&format!(
                 "SELECT count(*)::text FROM dispatched_job \
-                 WHERE id IN ('{first}', '{held}', '{last}') AND finished_at IS NULL"
+                 WHERE id IN ('{first}', '{held}', '{last}') \
+                 AND finished_at = '{timeline_at}' AND worker_elapsed_ms = 1000"
             ))
             .await,
-            ["0"]
+            ["3"]
         );
         db.finish().await;
     }
