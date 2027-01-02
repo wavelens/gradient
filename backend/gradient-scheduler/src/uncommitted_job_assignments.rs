@@ -6,7 +6,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use gradient_db::graph::can_start::ParentWithPendingInputs;
 use gradient_types::ids::{DerivationId, DispatchedJobId};
@@ -25,12 +25,16 @@ pub struct UncommittedJobAssignment {
     pub job: PendingJob,
     pub record: Option<AssignmentRecord>,
     pub finished: Option<Arc<EarlyBuildResult>>,
-    pub saving: bool,
+    pub save_ref: Weak<()>,
 }
 
 impl UncommittedJobAssignment {
     pub fn is_dispatch(&self, worker: &str, assignment_id: DispatchedJobId) -> bool {
         self.worker == worker && self.assignment_id == assignment_id
+    }
+
+    pub fn saves_build(&self) -> bool {
+        self.save_ref.strong_count() > 0
     }
 
     pub fn derivation(&self) -> Option<DerivationId> {

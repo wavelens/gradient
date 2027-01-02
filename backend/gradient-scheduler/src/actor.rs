@@ -5,8 +5,8 @@
  */
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
-use std::sync::Arc;
 use std::sync::atomic::AtomicI64;
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use gradient_db::graph::can_start::ParentWithPendingInputs;
@@ -1881,7 +1881,7 @@ impl SchedulerCore {
                 job: PendingJob::Compute(build),
                 record: None,
                 finished: None,
-                saving: false,
+                save_ref: Weak::new(),
             };
             let assigned = self
                 .try_reserve_on_input_worker(&waiting)
@@ -2343,7 +2343,7 @@ impl SchedulerCore {
                 continue;
             };
             build.ready_at = gradient_types::now();
-            if waiting.saving || waiting.finished.is_some() {
+            if waiting.saves_build() || waiting.finished.is_some() {
                 finished_jobs_by_worker
                     .entry(waiting.worker.clone())
                     .or_default()
@@ -2416,7 +2416,7 @@ impl SchedulerCore {
                 .early_assignment_for_job_mut(&job_id)
                 .filter(|waiting| {
                     waiting.worker == worker
-                        && !waiting.saving
+                        && !waiting.saves_build()
                         && waiting
                             .pending_inputs
                             .iter()
@@ -2438,7 +2438,8 @@ impl SchedulerCore {
                 waiting.finished = None;
                 continue;
             };
-            waiting.saving = true;
+            let strong_ref = Arc::new(());
+            waiting.save_ref = Arc::downgrade(&strong_ref);
             builds.push(FinishedEarlyBuild {
                 assignment: Assignment {
                     job,
@@ -2455,6 +2456,7 @@ impl SchedulerCore {
                 derivation,
                 pending_inputs: waiting.pending_inputs.clone(),
                 result,
+                strong_ref,
             });
             saved_inputs.insert(derivation);
             candidates.extend(self.job_ids_waiting_for_input(derivation));
@@ -2507,11 +2509,11 @@ impl SchedulerCore {
                     continue;
                 }
                 BuildSaveResult::InputNotSaved => {
-                    waiting.saving = false;
+                    waiting.save_ref = Weak::new();
                     continue;
                 }
                 BuildSaveResult::EvaluationRecordsPending => {
-                    waiting.saving = false;
+                    waiting.save_ref = Weak::new();
                     waiting.finished = None;
                     self.start_or_withdraw_waiting_job(&job_id, build.assignment.pending);
                     continue;
@@ -2704,7 +2706,7 @@ impl SchedulerCore {
         else {
             return Some(job);
         };
-        if waiting.saving {
+        if waiting.saves_build() {
             return None;
         }
         match self.commit_early_assignment(&waiting, &mut job) {
@@ -2787,7 +2789,7 @@ impl SchedulerCore {
     fn builds_with_pending_inputs(&self) -> Vec<(DerivationBuildId, Vec<DerivationId>)> {
         self.uncommitted_assignments
             .iter()
-            .filter(|waiting| !waiting.saving)
+            .filter(|waiting| !waiting.saves_build())
             .filter(|waiting| {
                 !self
                     .tracker
