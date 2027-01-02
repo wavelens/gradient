@@ -13,6 +13,7 @@ pub mod current_evaluation;
 pub mod dependency_descriptions;
 pub mod derivation_meta;
 pub mod draining;
+pub mod entry_point_comparison;
 pub mod expected_duration;
 pub mod expected_thunks;
 pub mod failed_attributes;

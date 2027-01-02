@@ -7,10 +7,11 @@
 use gradient_db::chunked::insert_in_chunks;
 use gradient_db::eval_costs::ROWS_PER_STATEMENT;
 use gradient_db::eval_reports::{fold_eval_reports, stage_eval_report};
+use gradient_db::evaluations::entry_point_comparison::compare_entry_points_with_previous;
 use gradient_db::pool::WorkerDb;
 use gradient_wire::types::{EvalAttrCost, EvalStatsReport, FlakeOutputNode};
 use sea_orm::IntoActiveModel;
-use tracing::warn;
+use tracing::{info, warn};
 
 use gradient_types::*;
 
@@ -60,6 +61,25 @@ impl Scheduler {
         .await
         {
             warn!(%evaluation, error = %e, "failed to fold eval stats");
+        }
+    }
+
+    pub(crate) async fn log_evaluation_reuse_counts(&self, evaluation: EvaluationId) {
+        match compare_entry_points_with_previous(&self.db.worker_db, evaluation).await {
+            Ok(Some(counts)) => info!(
+                evaluation_id = %evaluation,
+                entry_points = counts.entry_points,
+                same_as_previous = counts.same_as_previous,
+                previous_entry_points = counts.previous_entry_points,
+                same_result = counts.same_entry_points(),
+                "Compared the result of the evaluation with the previous evaluation of the task."
+            ),
+            Ok(None) => {}
+            Err(e) => warn!(
+                evaluation_id = %evaluation,
+                error = %e,
+                "The server failed to compare the evaluation results with the task's previous evaluation."
+            ),
         }
     }
 }
