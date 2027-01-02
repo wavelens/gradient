@@ -122,6 +122,7 @@ pub(super) struct EvalCacheSharing {
     sink: Arc<dyn SegmentSink>,
     flushing: Arc<tokio::sync::Mutex<()>>,
     download_lock: Arc<tokio::sync::Mutex<()>>,
+    unflushed_builds: Arc<Mutex<Vec<ImportedBuild>>>,
 }
 
 impl EvalCacheSharing {
@@ -131,12 +132,25 @@ impl EvalCacheSharing {
             sink,
             flushing: Arc::default(),
             download_lock: Arc::default(),
+            unflushed_builds: Arc::default(),
         }
     }
 
-    pub(super) async fn remember_import_build(&self, build: ImportedBuild) {
-        if let Err(e) = on_file(&self.file, move |file| file.remember_import_build(&build)).await {
-            warn!(error = %e, "Failed to store the builds that import from derivation required. Nix can read results from the evaluation cache. Later evaluations of this flake don't list those builds.");
+    pub(super) fn remember_import_build(&self, build: ImportedBuild) {
+        self.unflushed_builds.lock().push(build);
+    }
+
+    async fn write_unflushed_builds(&self) {
+        let builds = self.unflushed_builds.lock().clone();
+        if builds.is_empty() {
+            return;
+        }
+        let saved = builds.len();
+        match on_file(&self.file, move |file| file.remember_import_builds(&builds)).await {
+            Ok(()) => drop(self.unflushed_builds.lock().drain(..saved)),
+            Err(e) => {
+                warn!(error = %e, "Failed to store the builds that import from derivation required. Nix can read results from the evaluation cache. Later evaluations of this flake don't list those builds.")
+            }
         }
     }
 
@@ -173,7 +187,10 @@ impl EvalCacheSharing {
         loop {
             tokio::select! {
                 biased;
-                _ = &mut stopped => return,
+                _ = &mut stopped => {
+                    let _flushing = self.flushing.lock().await;
+                    return self.write_unflushed_builds().await;
+                }
                 () = tokio::time::sleep(interval) => self.flush().await,
             }
         }
@@ -181,6 +198,7 @@ impl EvalCacheSharing {
 
     pub(super) async fn flush(&self) {
         let _flushing = self.flushing.lock().await;
+        self.write_unflushed_builds().await;
         let mut unsent = on_file(&self.file, |file| file.unsent_segments())
             .await
             .unwrap_or_else(|e| {

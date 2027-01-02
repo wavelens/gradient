@@ -36,7 +36,6 @@ pub(super) struct Imports<'a> {
     pub(super) drv_reader: &'a dyn DrvReader,
     abort: AbortSignal,
     eval_cache: Option<EvalCacheSharing>,
-    names: Arc<Mutex<HashMap<String, String>>>,
     in_flight: Weak<ImportsInFlight<'a>>,
     _in_flight_keepalive: Option<Arc<ImportsInFlight<'a>>>,
 }
@@ -53,7 +52,6 @@ impl<'a> Imports<'a> {
             drv_reader,
             abort,
             eval_cache: None,
-            names: Arc::default(),
             in_flight: Arc::downgrade(&in_flight),
             _in_flight_keepalive: Some(in_flight),
         }
@@ -66,23 +64,12 @@ impl<'a> Imports<'a> {
         }
     }
 
-    async fn remember_import_build(&self, drv_path: String, attribute_path: Vec<String>) {
-        let Some(eval_cache) = &self.eval_cache else {
-            return;
-        };
-        let entry_point = self
-            .names
-            .lock()
-            .iter()
-            .find_map(|(attr, named)| (*named == drv_path).then(|| attr.clone()));
-        if let Some(entry_point) = entry_point {
-            eval_cache
-                .remember_import_build(ImportedBuild {
-                    attribute_path,
-                    drv_path,
-                    entry_point,
-                })
-                .await;
+    fn remember_import_build(&self, drv_path: String, attribute_path: Vec<String>) {
+        if let Some(eval_cache) = &self.eval_cache {
+            eval_cache.remember_import_build(ImportedBuild {
+                attribute_path,
+                drv_path,
+            });
         }
     }
 
@@ -91,23 +78,6 @@ impl<'a> Imports<'a> {
             _in_flight_keepalive: None,
             ..self.clone()
         }
-    }
-
-    pub(super) fn import_attr(
-        names: &mut HashMap<String, String>,
-        system: &str,
-        drv_path: &str,
-    ) -> String {
-        let (hash, name) = hash_and_name(drv_path);
-        let attr = format!("other.{system}.{name}");
-        let attr = match names.get(&attr) {
-            Some(known) if known != drv_path => {
-                format!("{attr}-{}", hash.get(..8).unwrap_or(hash))
-            }
-            _ => attr,
-        };
-        names.insert(attr.clone(), drv_path.to_owned());
-        attr
     }
 
     fn import(&self, drv_path: String) -> ImportFuture<'a> {
@@ -199,9 +169,7 @@ impl EvalDependencies for EvalDependencySource<'_> {
             let attribute_path = attribute_path.clone();
             async move {
                 self.imports.import(drv_path.clone()).await?;
-                self.imports
-                    .remember_import_build(drv_path, attribute_path)
-                    .await;
+                self.imports.remember_import_build(drv_path, attribute_path);
                 Ok(())
             }
         });
@@ -359,10 +327,9 @@ async fn import_derivation(
     drv_path: String,
 ) -> Result<Vec<Realisation>, String> {
     let drv = read_drv(imports.drv_reader, &drv_path).await?;
-    let attr = Imports::import_attr(&mut imports.names.lock(), &drv.system, &drv_path);
     let root = Root {
         drv_path: drv_path.clone(),
-        attr,
+        attr: String::new(),
         ifd: true,
         licenses: vec![],
         exec: None,
@@ -385,7 +352,7 @@ async fn import_derivation(
             drv_path, status, ..
         } => Err(format!(
             "import from derivation '{}' failed: {status}",
-            hash_and_name(&drv_path).1
+            derivation_name(&drv_path)
         )),
         ImportOutcome::Unknown { drv_path } => {
             Err(format!("the server does not know import '{drv_path}'"))
@@ -442,10 +409,10 @@ fn input_addressed_outputs(drv_path: &str, drv: &Derivation) -> Vec<Realisation>
         .collect()
 }
 
-fn hash_and_name(drv_path: &str) -> (&str, &str) {
+fn derivation_name(drv_path: &str) -> &str {
     let base = strip_store_prefix(drv_path);
     let base = base.strip_suffix(".drv").unwrap_or(base);
-    base.split_once('-').unwrap_or(("", base))
+    base.split_once('-').map_or(base, |(_, name)| name)
 }
 
 #[cfg(test)]
@@ -455,7 +422,6 @@ mod tests {
     use gradient_wire::traits::WorkerStore as _;
 
     const SOURCE_A: &str = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-source.drv";
-    const SOURCE_B: &str = "/nix/store/cccccccccccccccccccccccccccccccc-source.drv";
 
     fn drv_text(out: &str) -> Vec<u8> {
         format!(
@@ -465,15 +431,10 @@ mod tests {
     }
 
     fn reader() -> FakeDrvReader {
-        FakeDrvReader::new()
-            .with_drv(
-                SOURCE_A,
-                drv_text("/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-source"),
-            )
-            .with_drv(
-                SOURCE_B,
-                drv_text("/nix/store/dddddddddddddddddddddddddddddddd-source"),
-            )
+        FakeDrvReader::new().with_drv(
+            SOURCE_A,
+            drv_text("/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-source"),
+        )
     }
 
     fn import_requests(reporter: &RecordingJobReporter) -> Vec<Vec<String>> {
@@ -508,7 +469,7 @@ mod tests {
     fn an_abandoned_import_ends_with_its_evaluation() {
         let reporter = RecordingJobReporter::new();
         let imports = Imports::new(&reporter, &UnansweredDrvReader, AbortSignal::never());
-        let held_by_running_imports = Arc::downgrade(&imports.names);
+        let held_by_running_imports = imports.in_flight.clone();
         let builder = EvalDependencySource::new(imports);
 
         let answer = builder
@@ -554,8 +515,7 @@ mod tests {
             .iter()
             .position(|e| {
                 matches!(e, ReportedEvent::EvalResult { derivations, .. }
-                if derivations.iter().any(|d| d.drv_path == SOURCE_A
-                    && d.attr == "other.x86_64-linux.source" && d.ifd))
+                if derivations.iter().any(|d| d.drv_path == SOURCE_A && d.ifd))
             })
             .expect("the import is recorded as an imported entry point");
         let requested = events
@@ -593,53 +553,6 @@ mod tests {
                 .iter()
                 .any(|e| matches!(e, ReportedEvent::PathsPulled { .. })),
             "a failed import pulls nothing"
-        );
-    }
-
-    #[tokio::test]
-    async fn a_repeated_name_gets_a_hash_suffix() {
-        let reporter = RecordingJobReporter::new();
-        let reader = reader();
-        let builder =
-            EvalDependencySource::new(Imports::new(&reporter, &reader, AbortSignal::never()));
-
-        builder
-            .build_imports(
-                vec![format!("{SOURCE_A}^out"), format!("{SOURCE_B}^out")],
-                vec![],
-            )
-            .await
-            .expect("both imports complete");
-
-        let mut attrs: Vec<String> = reporter
-            .all_eval_derivations()
-            .into_iter()
-            .filter(|d| d.ifd)
-            .map(|d| d.attr)
-            .collect();
-        attrs.sort_unstable();
-        assert_eq!(
-            attrs,
-            vec![
-                "other.x86_64-linux.source".to_string(),
-                "other.x86_64-linux.source-cccccccc".to_string(),
-            ]
-        );
-    }
-
-    #[test]
-    fn import_attr_strips_hash_and_drv() {
-        let mut names = HashMap::new();
-        let drv = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-hello-2.12.drv";
-
-        assert_eq!(
-            Imports::import_attr(&mut names, "aarch64-linux", drv),
-            "other.aarch64-linux.hello-2.12"
-        );
-        assert_eq!(
-            Imports::import_attr(&mut names, "aarch64-linux", drv),
-            "other.aarch64-linux.hello-2.12",
-            "the same derivation keeps its attribute"
         );
     }
 
