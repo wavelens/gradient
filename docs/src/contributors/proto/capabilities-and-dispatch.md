@@ -74,6 +74,7 @@ A worker can publish a store summary. This summary is a Bloom filter over store 
 - The limit = jobs in progress + free slots. Draining workers send a limit of 0.
 - Workers send a limit only on a value change. Workers resend all limits right after ``RunningJobs`` on each reconnect.
 - Workers with connections to multiple servers split free slots between those sessions. Session shares follow the pending job count in that server's last ``JobDemand``.
+- Workers that evaluate one part of a split evaluation accept no other evaluations from any connected server until completion of that part. Builds can still start.
 - New limits lead to a fill for that worker at the end of a message from the scheduler core. Other events also lead to a fill. Jobs enter or return to pending work. Free slots open from completed, rejected or reclaimed jobs and from released input fetches. Capability changes and finished cluster reservations also lead to a fill.
 - A 1-second timer (`ASSIGN_PENDING_WORK_INTERVAL`) can fill every worker with free slots. This timer can also pick up jobs whose veto lifted without an event.
 - The server can fill workers with builds in order of their id. Pending evaluations go to the workers with the fewest running evaluations first.

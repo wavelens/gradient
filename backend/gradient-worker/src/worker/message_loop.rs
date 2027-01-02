@@ -276,6 +276,10 @@ impl MessageLoopState {
             self.session_slots
                 .set_used_job_count(kind, self.occupied(kind.clone()));
         }
+        let holds_split_member = self.holds.held(&JobKind::Flake) > 0
+            || self.jobs.registry.lock().is_unfinished_split_member();
+        self.session_slots
+            .set_has_split_evaluation_member(holds_split_member);
     }
 
     async fn send_job_limit_for_changed_kinds(&mut self) -> Result<()> {
@@ -2644,6 +2648,39 @@ mod tests {
             read_messages_until_end_marker(&state, &mut server).await,
             Vec::new()
         );
+    }
+
+    #[tokio::test]
+    async fn split_evaluation_keeps_slot_count_after_connection_loss() {
+        let (mut state, _server, slot_counts, _gcroots) =
+            start_fake_protocol_server_connect_worker_and_make_message_loop_state(
+                &[],
+                *PROTO_VERSIONS.end(),
+            )
+            .await;
+        slot_counts.set_max_from_running(|_| 3);
+        let other = slot_counts.register_session();
+        other.mark_connected();
+        other.set_ready_job_count(&JobKind::Flake, 2);
+        state.send_changed_job_limits().await.unwrap();
+        assert_eq!(other.job_limit_for_kind(&JobKind::Flake), 3);
+
+        let _running = state.jobs.register(
+            "eval:e1".to_owned(),
+            JobKind::Flake,
+            "dispatch-e1".to_owned(),
+            Some("attempt-1".to_owned()),
+            false,
+        );
+        state.send_changed_job_limits().await.unwrap();
+        assert_eq!(other.job_limit_for_kind(&JobKind::Flake), 0);
+
+        let jobs = Arc::clone(&state.jobs);
+        let _session_slots = state.disconnect_and_return_slots();
+        jobs.end_session();
+        assert_eq!(other.job_limit_for_kind(&JobKind::Flake), 0);
+        jobs.mark_work_ended("eval:e1");
+        assert_eq!(other.job_limit_for_kind(&JobKind::Flake), 3);
     }
 
     #[tokio::test]

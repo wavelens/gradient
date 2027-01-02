@@ -123,6 +123,12 @@ impl JobRegistry {
         )
     }
 
+    pub(super) fn is_unfinished_split_member(&self) -> bool {
+        self.running
+            .values()
+            .any(|j| j.kind == JobKind::Flake && j.cluster.is_some() && !j.work_finished)
+    }
+
     fn mark_work_ended(&mut self, job_id: &str) -> bool {
         let Some(job) = self.running.get_mut(job_id) else {
             return false;
@@ -660,6 +666,10 @@ impl WorkerJobs {
             self.slot_usage
                 .set_used_if_disconnected(kind, || self.registry.lock().count_unfinished(kind));
         }
+        self.slot_usage
+            .set_split_evaluation_member_if_disconnected(|| {
+                self.registry.lock().is_unfinished_split_member()
+            });
     }
 
     pub(super) fn abort_job(&self, job_id: &str) -> bool {
