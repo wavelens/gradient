@@ -643,8 +643,8 @@ Changes that give code or people access to project secrets need the new project 
 ### Hosts for Git Credentials
 
 - Gradient can only send project SSH keys and HTTPS credentials to the repositories of the project's tasks and to hosts in the new `git_credential_hosts` setting. This setting is **Hosts for Git Credentials** in the project settings. A repository in a task's flake input override is a repository of that task.
-- Database migrations populate the lists of existing projects with the hosts in use. Check each project's list after the upgrade and remove unknown hosts.
-- Projects in the state file use the hosts of `git_https_credentials` by default. Private submodules and flake inputs over SSH on other hosts need an entry in `git_credential_hosts`.
+- Database migrations populate the lists of existing projects with the hosts in use. Check each project's list after the upgrade and remove unknown hosts. Clear the list of a project to switch to the automatic hosts. New tasks on other SSH hosts then need no entry.
+- Projects without a list use automatic hosts. Automatic hosts are hosts with stored HTTPS credentials and the SSH hosts of the project's task repositories. Private submodules and flake inputs on other SSH hosts need an entry in `git_credential_hosts`. Lists replace automatic hosts.
 - Workers from earlier releases don't enforce the list for submodules. Upgrade all workers.
 
 ### GitHub App Installations

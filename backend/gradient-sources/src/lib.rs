@@ -135,7 +135,7 @@ pub enum SourceError {
     #[error("{reason}")]
     GitServerAddressRefusedByAdminAllowlist { reason: String },
     #[error(
-        "Input `{}` cannot use the project's Git credentials (the project's SSH key and the credentials stored for HTTPS Git). These credentials apply only to the repositories of the project's tasks and the hosts in the project setting `git_credential_hosts`. Add the input's host to this setting.",
+        "Input `{}` cannot use the project's Git credentials (the project's SSH key and the credentials stored for HTTPS Git). These credentials apply only to the repositories of the project's tasks and the hosts in the project setting `git_credential_hosts`. Add the host of the input to this setting. Explicit lists replace the automatic hosts, which are hosts with stored HTTPS credentials and SSH hosts of project tasks.",
         redact_credentials(.url)
     )]
     RepositoryNotInProjectTasksOrAllowedHosts { url: String },

@@ -231,7 +231,7 @@ export class ProjectSettingsComponent implements OnInit, CanComponentDeactivate 
           hide_build_requests: project.hide_build_requests,
           allow_exec_in_build_requests: project.allow_exec_in_build_requests,
           enable_nix_channels: project.enable_nix_channels,
-          git_credential_hosts: project.git_credential_hosts.join('\n'),
+          git_credential_hosts: project.git_credential_hosts?.join('\n') ?? '',
         };
         this.savedForm = { ...this.formData };
         this.unsaved.mark();
@@ -297,7 +297,8 @@ export class ProjectSettingsComponent implements OnInit, CanComponentDeactivate 
       Object.entries(fields).filter(([key, value]) => saved[key as keyof ProjectForm] !== value),
     );
     if (git_credential_hosts !== saved.git_credential_hosts) {
-      patch.git_credential_hosts = splitLines(git_credential_hosts);
+      const hosts = splitLines(git_credential_hosts);
+      patch.git_credential_hosts = hosts.length > 0 ? hosts : null;
     }
     const save = () => {
       this.saving.set(true);

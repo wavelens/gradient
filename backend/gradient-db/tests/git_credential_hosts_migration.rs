@@ -10,13 +10,14 @@ use gradient_fixtures::rows::{project, task, user};
 use gradient_migration::{Migrator, MigratorTrait};
 use sea_orm::{ActiveModelTrait, IntoActiveModel};
 
-const MIGRATION: &str = "m20270319_000000_git_hosts_add_git_credential_hosts_to_project";
+const ADD_COLUMN_MIGRATION: &str = "m20270319_000000_git_hosts_add_git_credential_hosts_to_project";
+const NULLABLE_COLUMN_MIGRATION: &str = "m20270425_000000_make_git_credential_hosts_nullable";
 
-async fn roll_back_to_before_migration(db: &TestDatabase) {
+async fn roll_back_to_before_migration(db: &TestDatabase, name: &str) {
     let migrations = Migrator::migrations();
     let position = migrations
         .iter()
-        .position(|migration| migration.name() == MIGRATION)
+        .position(|migration| migration.name() == name)
         .expect("the migration is registered");
     let steps = u32::try_from(migrations.len() - position).expect("few migrations");
     Migrator::down(&db.connection(), Some(steps))
@@ -63,7 +64,7 @@ async fn existing_projects_list_the_hosts_whose_credentials_are_in_use() {
         ))
         .await;
     }
-    roll_back_to_before_migration(&db).await;
+    roll_back_to_before_migration(&db, ADD_COLUMN_MIGRATION).await;
     db.execute(&format!(
         "INSERT INTO project_git_https_credential (id, project, host, username, password, updated_at) \
          VALUES (uuidv7(), '{with_hosts}', 'gitlab.example:8443', 'ci', 'encrypted', now())"
@@ -84,5 +85,37 @@ async fn existing_projects_list_the_hosts_whose_credentials_are_in_use() {
         ["default-port.example git.example gitlab.example:8443 ssh.example:2222"]
     );
     assert_eq!(db.texts(&hosts(without_hosts.id)).await, [""]);
+    db.finish().await;
+}
+
+#[tokio::test]
+async fn empty_host_lists_become_null_and_other_lists_stay() {
+    let db = TestDatabase::create().await;
+    let connection = db.connection();
+    user()
+        .into_active_model()
+        .insert(&connection)
+        .await
+        .unwrap();
+    for (name, hosts) in [
+        ("automatic", None),
+        ("listed", Some(vec!["git.example".to_owned()])),
+    ] {
+        let mut row = project();
+        row.id = ProjectId::now_v7();
+        row.name = name.into();
+        row.git_credential_hosts = hosts;
+        row.into_active_model().insert(&connection).await.unwrap();
+    }
+    let hosts = "SELECT coalesce(git_credential_hosts::text, 'null') FROM project ORDER BY name";
+
+    roll_back_to_before_migration(&db, NULLABLE_COLUMN_MIGRATION).await;
+    let before = db.texts(hosts).await;
+    Migrator::up(&connection, Some(1))
+        .await
+        .expect("the migration applies");
+
+    assert_eq!(before, ["{}", "{git.example}"]);
+    assert_eq!(db.texts(hosts).await, ["null", "{git.example}"]);
     db.finish().await;
 }

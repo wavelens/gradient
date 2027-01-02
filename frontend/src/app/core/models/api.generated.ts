@@ -3245,7 +3245,7 @@ export interface ProjectResponse {
   hide_build_requests: boolean;
   allow_exec_in_build_requests: boolean;
   enable_nix_channels: boolean;
-  git_credential_hosts: string[];
+  git_credential_hosts: string[] | null;
   has_products: boolean;
   managed: boolean;
   owner_team?: TeamNameAndDisplayName | null;

@@ -651,7 +651,10 @@ pub async fn patch_project(
             )
             .await?;
             Some(
-                normalize_git_credential_hosts(hosts)
+                hosts
+                    .as_deref()
+                    .map(normalize_git_credential_hosts)
+                    .transpose()
                     .map_err(|host| ProjectRefusal::GitCredentialHostIsNotBareHost { host })?,
             )
         }

@@ -88,8 +88,12 @@ pub struct PatchProjectRequest {
     pub allow_exec_in_build_requests: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enable_nix_channels: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub git_credential_hosts: Option<Vec<String>>,
+    #[serde(
+        default,
+        deserialize_with = "crate::deserialize_optional_field",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub git_credential_hosts: Option<Option<Vec<String>>>,
     #[serde(
         default,
         deserialize_with = "crate::deserialize_optional_field",
@@ -136,7 +140,7 @@ pub struct ProjectResponse {
     pub enable_nix_channels: bool,
     #[serde(default)]
     #[schema(required = true)]
-    pub git_credential_hosts: Vec<String>,
+    pub git_credential_hosts: Option<Vec<String>>,
     /// Whether any task of the project has a product.
     #[serde(default)]
     #[schema(required = true)]

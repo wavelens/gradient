@@ -88,7 +88,7 @@
       <gr-form-field
         label="Hosts for Git Credentials"
         for="git-credential-hosts"
-        hint="One host per line, with optional ports. Gradient can use this project's SSH key and HTTPS credentials for every repository on these hosts. Repositories of tasks in this project always work. Submodules, flake inputs and build requests from other hosts get fetched without credentials."
+        hint="One host per line. Ports are optional. Gradient can use this project's SSH key and HTTPS credentials for all repositories on these hosts. Repositories for tasks in this project always work. Gradient can fetch submodules, flake inputs and build requests from other hosts without credentials. Automatic hosts apply when the field is empty. They include hosts with HTTPS credentials for this project and SSH hosts for the task repositories of this project. Hosts in this field replace the automatic hosts."
       >
         <textarea
           grInput

@@ -2039,7 +2039,7 @@ async fn allow_git_credentials_for_hosts(case: &SchedulerCase, project: ProjectI
     let hosts = hosts.iter().map(|host| host.to_string()).collect();
     AProject {
         id: Set(project),
-        git_credential_hosts: Set(hosts),
+        git_credential_hosts: Set(Some(hosts)),
         ..Default::default()
     }
     .update(&case.db.connection())

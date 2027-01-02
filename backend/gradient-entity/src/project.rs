@@ -29,7 +29,7 @@ pub struct Model {
     pub managed: bool,
     pub owner_team: Option<TeamId>,
     pub enable_nix_channels: bool,
-    pub git_credential_hosts: Vec<String>,
+    pub git_credential_hosts: Option<Vec<String>>,
     pub deleting_server_instance: Option<ServerInstanceId>,
     pub deleting_run_id: Option<Uuid>,
 }

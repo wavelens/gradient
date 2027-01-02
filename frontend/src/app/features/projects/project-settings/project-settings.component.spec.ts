@@ -198,6 +198,17 @@ describe('ProjectSettingsComponent - validation and unsaved edits', () => {
     expect(writes.updateProject).toHaveBeenCalledWith('acme', { git_credential_hosts: ['github.com', 'git.example.com:8443'] });
   });
 
+  it('returns to the automatic hosts for Git credentials with an empty field', async () => {
+    const fixture = setup(admin);
+    const writes = spyOnWrites();
+    await settled(fixture);
+    const field = (fixture.nativeElement as HTMLElement).querySelector<HTMLTextAreaElement>('#git-credential-hosts')!;
+    field.value = '\n';
+    field.dispatchEvent(new Event('input'));
+    fixture.componentInstance.saveSettings();
+    expect(writes.updateProject).toHaveBeenCalledWith('acme', { git_credential_hosts: null });
+  });
+
   it('locks the hosts for Git credentials without the SSH key permission', async () => {
     const fixture = setup(admin, ['viewProject', 'manageProjectSettings']);
     await settled(fixture);
