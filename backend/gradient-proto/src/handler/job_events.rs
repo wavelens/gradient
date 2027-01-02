@@ -2019,6 +2019,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn failed_eval_save_drops_shard_finished_report() {
+        let (applied, mut applied_rx) = mpsc::unbounded_channel();
+        let (jobs_not_ended, _jobs_not_ended_rx) = mpsc::unbounded_channel();
+        let mut events = JobEvents::spawn(
+            &Shutdown::new(),
+            "w1",
+            PanicOnKeptUpdates {
+                applied,
+                jobs_not_ended,
+            },
+        );
+
+        let unsaved = events.push_budgeted_report(eval_result("j", 1), 1).await;
+        events
+            .queue_finished_shard_report_as_unapplied("j".into(), finished("x"))
+            .await;
+        events.finish().await;
+
+        assert!(unsaved.await.is_err());
+        let applied: Vec<_> = std::iter::from_fn(|| applied_rx.try_recv().ok()).collect();
+        assert!(!applied.contains(&"finished_shard_report"), "{applied:?}");
+    }
+
+    #[tokio::test]
     async fn finished_shard_report_to_closed_lane_is_dropped_and_shard_no_longer_counts_as_held() {
         let (mut events, _applied, _gate) = lane();
         events.finish().await;
