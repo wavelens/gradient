@@ -85,6 +85,12 @@ gradient build .#hello
 
 All commands: [CLI Reference](https://gradient.ci/docs/reference/cli/).
 
+## Benchmark
+
+<a href="https://wavelens.github.io/nix-perf/scheduler/index.html"><picture><source media="(prefers-color-scheme: dark)" srcset="https://wavelens.github.io/nix-perf/scheduler/summary-by-topic-dark.svg"><img alt="Scheduler Benchmark: summary by topic" src="https://wavelens.github.io/nix-perf/scheduler/summary-by-topic-light.svg"></picture></a>
+
+<a href="https://wavelens.github.io/nix-perf/cache/index.html"><picture><source media="(prefers-color-scheme: dark)" srcset="https://wavelens.github.io/nix-perf/cache/summary-by-topic-dark.svg"><img alt="Binary Cache Benchmark: summary by topic" src="https://wavelens.github.io/nix-perf/cache/summary-by-topic-light.svg"></picture></a>
+
 ## Compared to Hydra and GitHub Actions
 
 | | [Hydra](https://github.com/NixOS/hydra) | GitHub Actions + [Cachix](https://www.cachix.org) | Gradient |
