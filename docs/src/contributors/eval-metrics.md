@@ -57,6 +57,13 @@ Three estimate tables predict the cost for each flake part and task. Paths persi
 - Evaluations with less than half the thunks of a recent evaluation with the same worker count store no time. Most of their results came from the cache.
 - Tables take one statement per 1000 rows, never one per attribute.
 
+## Repeated Results
+
+- Successful evaluations write one log line each. The log lines compare entry points with the previous evaluation of the same task.
+- `same_as_previous` is the number of attributes with the same derivation in both evaluations.
+- `same_result=true` means that every attribute had the same derivation as before. That evaluation computed nothing new.
+- The first evaluation of a task and the evaluation after a wildcard change write no line.
+
 ## RAM Routing
 
 `EstimatedTimeRule` (see [Scoring](scheduler/scoring.md)) can use a rolling per-task p95 of `peak_rss_mb` from the last 24 h. Predicted RAM above a worker's free memory can add the expected time of a repeated evaluation to the score. Tasks with heavy memory needs then go to workers with large free memory. The prediction can improve on its own with every finished evaluation, with no manual thresholds.

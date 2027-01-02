@@ -516,6 +516,9 @@ impl Scheduler {
                 if worker_idle {
                     self.build_kick.kick();
                 }
+                if r.is_ok() {
+                    self.log_evaluation_reuse_counts(j.evaluation_id).await;
+                }
 
                 r
             }
