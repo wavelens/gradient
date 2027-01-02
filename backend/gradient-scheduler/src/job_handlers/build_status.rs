@@ -517,7 +517,7 @@ impl Scheduler {
                     self.build_kick.kick();
                 }
                 if r.is_ok() {
-                    self.log_evaluation_reuse_counts(j.evaluation_id).await;
+                    self.spawn_evaluation_reuse_count_log(j.evaluation_id);
                 }
 
                 r

@@ -3504,7 +3504,7 @@ async fn test_page_read_5s_signing_select_60s_statement_timeouts() {
         crate::claims::PARENT_BUILD_PAGE_READ_STATEMENT_TIMEOUT,
         crate::claims::DEPENDENCY_OUTPUT_SIGNING_SELECT_STATEMENT_TIMEOUT,
     ] {
-        let transaction = crate::claims::begin_read_only_transaction_and_set_statement_timeout(
+        let transaction = gradient_db::pool::begin_read_only_transaction_and_set_statement_timeout(
             &case.ctx.worker_db,
             statement_timeout,
         )

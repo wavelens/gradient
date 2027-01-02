@@ -8,18 +8,18 @@ use gradient_types::*;
 use sea_orm::{ConnectionTrait, DbErr, FromQueryResult};
 
 crate::sql! {
-    COMPARED_ENTRY_POINT_COUNTS = "WITH compared AS ( \
-            SELECT newer.id, older.id AS previous \
-            FROM evaluation newer JOIN evaluation older ON older.id = newer.previous \
-            WHERE newer.id = $1 AND older.task = newer.task AND older.wildcard = newer.wildcard), \
-        reported AS ( \
-            SELECT ep.eval, ep.derivation FROM compared c JOIN entry_point ep ON ep.evaluation = c.id), \
-        reported_before AS ( \
-            SELECT ep.eval, ep.derivation FROM compared c JOIN entry_point ep ON ep.evaluation = c.previous) \
-        SELECT count(reported.eval) AS entry_points, \
-            count(reported_before.eval) AS previous_entry_points, \
-            count(*) FILTER (WHERE reported.derivation = reported_before.derivation) AS same_as_previous \
-        FROM reported FULL JOIN reported_before ON reported_before.eval = reported.eval",
+    COMPARED_ENTRY_POINT_COUNTS = "SELECT coalesce(sum(entry_points), 0)::bigint AS entry_points, \
+            coalesce(sum(previous_entry_points), 0)::bigint AS previous_entry_points, \
+            count(*) FILTER (WHERE entry_points + previous_entry_points = 2) AS same_as_previous \
+        FROM ( \
+            SELECT count(*) FILTER (WHERE ep.evaluation = newer.id) AS entry_points, \
+                count(*) FILTER (WHERE ep.evaluation = older.id) AS previous_entry_points \
+            FROM evaluation newer \
+            JOIN evaluation older ON older.id = newer.previous \
+                AND older.task = newer.task AND older.wildcard = newer.wildcard \
+            JOIN entry_point ep ON ep.evaluation IN (newer.id, older.id) \
+            WHERE newer.id = $1 \
+            GROUP BY ep.derivation, ep.eval) AS per_derivation",
         params = [EvaluationId],
         tier = Bulk;
 }

@@ -35,6 +35,7 @@ use super::{
     w_network, w_network_eval, w_network_secrets, with_attr, with_output, with_references,
     x86_64_linux_vm_kind,
 };
+use crate::ReportedTimeline;
 use sea_orm::{ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, TransactionTrait};
 use std::sync::Arc;
 use std::time::Duration;
@@ -3298,6 +3299,70 @@ async fn eval_result_of_a_job_held_for_reclaim_is_applied() {
         );
     }
     case.check("step 2").await;
+
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn completion_returns_before_comparison_log_and_timeout_warns_nothing() {
+    const COMPARED: &str =
+        "Compared the result of the evaluation with the previous evaluation of the task.";
+    const NOT_COMPARED: &str = "evaluation not compared with the previous one";
+    let (older, newer) = (EvaluationId::now_v7(), EvaluationId::now_v7());
+    let case = SchedulerCase::start(
+        shape()
+            .evaluation(older)
+            .evaluation_status(EvaluationStatus::Completed)
+            .derivation(A)
+            .entry_point(&attr_of(A))
+            .evalq(newer)
+            .same_task_as(older)
+            .evaluation_option(|row| row.previous = Some(older))
+            .worker_registration(W1),
+    )
+    .await;
+    let key = evaluating_derivations_on(&case, W1, newer).await;
+    let assignment = case.assignments(&key).await[0].id;
+    let reported = drv_file(B, B_OUT);
+    let reported = with_inline_bytes(&reported, &reported.text);
+    case.eval_result(&key, vec![reported]).await.unwrap();
+    let events = crate::waiting_state::tests::TestLogEventRecorder::default();
+    let _subscriber = tracing::subscriber::set_default(events.clone());
+    let wait_for_log = async |level, message: &str| {
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while events.count(level, message) == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the comparison of the evaluations ends")
+    };
+
+    case.scheduler
+        .handle_job_completed(
+            W1,
+            &key,
+            assignment,
+            ReportedTimeline::received(Vec::new(), 0),
+        )
+        .await
+        .unwrap();
+    assert_eq!(events.count(tracing::Level::INFO, COMPARED), 0);
+    wait_for_log(tracing::Level::INFO, COMPARED).await;
+    let counts = events.fields(tracing::Level::INFO, COMPARED);
+    assert!(
+        counts[0].contains("entry_points=1 same_as_previous=0 previous_entry_points=1"),
+        "{counts:?}"
+    );
+
+    let entry_point_lock = case.db.connection().begin().await.unwrap();
+    entry_point_lock
+        .execute_unprepared("LOCK TABLE entry_point IN ACCESS EXCLUSIVE MODE")
+        .await
+        .unwrap();
+    case.scheduler.spawn_evaluation_reuse_count_log(newer);
+    wait_for_log(tracing::Level::DEBUG, NOT_COMPARED).await;
+    entry_point_lock.rollback().await.unwrap();
 
     case.finish().await;
 }

@@ -8,14 +8,17 @@ use gradient_db::chunked::insert_in_chunks;
 use gradient_db::eval_costs::ROWS_PER_STATEMENT;
 use gradient_db::eval_reports::{fold_eval_reports, stage_eval_report};
 use gradient_db::evaluations::entry_point_comparison::compare_entry_points_with_previous;
-use gradient_db::pool::WorkerDb;
+use gradient_db::pool::{WorkerDb, begin_read_only_transaction_and_set_statement_timeout};
 use gradient_wire::types::{EvalAttrCost, EvalStatsReport, FlakeOutputNode};
 use sea_orm::IntoActiveModel;
-use tracing::{info, warn};
+use std::time::Duration;
+use tracing::{debug, info, warn};
 
 use gradient_types::*;
 
 use crate::Scheduler;
+
+const PREVIOUS_EVAL_QUERY_TIMEOUT: Duration = Duration::from_secs(2);
 
 impl Scheduler {
     pub async fn record_eval_metrics(
@@ -64,23 +67,36 @@ impl Scheduler {
         }
     }
 
-    pub(crate) async fn log_evaluation_reuse_counts(&self, evaluation: EvaluationId) {
-        match compare_entry_points_with_previous(&self.db.worker_db, evaluation).await {
-            Ok(Some(counts)) => info!(
-                evaluation_id = %evaluation,
-                entry_points = counts.entry_points,
-                same_as_previous = counts.same_as_previous,
-                previous_entry_points = counts.previous_entry_points,
-                same_result = counts.same_entry_points(),
-                "Compared the result of the evaluation with the previous evaluation of the task."
-            ),
-            Ok(None) => {}
-            Err(e) => warn!(
-                evaluation_id = %evaluation,
-                error = %e,
-                "The server failed to compare the evaluation results with the task's previous evaluation."
-            ),
-        }
+    pub(crate) fn spawn_evaluation_reuse_count_log(&self, evaluation: EvaluationId) {
+        self.db.shutdown.spawn(log_evaluation_reuse_counts(
+            self.db.worker_db.clone(),
+            evaluation,
+        ));
+    }
+}
+
+async fn log_evaluation_reuse_counts(db: WorkerDb, evaluation: EvaluationId) {
+    let compared = async {
+        let transaction =
+            begin_read_only_transaction_and_set_statement_timeout(&db, PREVIOUS_EVAL_QUERY_TIMEOUT)
+                .await?;
+        compare_entry_points_with_previous(&transaction, evaluation).await
+    };
+    match compared.await {
+        Ok(Some(counts)) => info!(
+            evaluation_id = %evaluation,
+            entry_points = counts.entry_points,
+            same_as_previous = counts.same_as_previous,
+            previous_entry_points = counts.previous_entry_points,
+            same_result = counts.same_entry_points(),
+            "Compared the result of the evaluation with the previous evaluation of the task."
+        ),
+        Ok(None) => {}
+        Err(e) => debug!(
+            evaluation_id = %evaluation,
+            error = %e,
+            "evaluation not compared with the previous one"
+        ),
     }
 }
 
