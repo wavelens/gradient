@@ -2982,18 +2982,20 @@ impl SchedulerCore {
     ) -> crate::jobs::Disconnected {
         let observed_peak_ram_mb = self.pool.observed_build_ram(worker);
         let reclaims_jobs = self.pool.reclaims_jobs(worker);
-        let dropped_waiting_job_ids: HashSet<String> = self
+        let dropped_assignments = self
             .uncommitted_assignments
-            .remove_worker_assignments(worker)
-            .into_iter()
-            .map(|waiting| waiting.job_id)
-            .collect();
+            .remove_worker_assignments(worker);
         let disconnected_worker_build_ids: Vec<DerivationId> = self
             .tracker
             .active_jobs()
             .filter(|(_, on, _)| *on == worker)
             .filter_map(|(_, _, job)| job.derivation_build_job())
             .map(|(_, build)| build.derivation)
+            .chain(
+                dropped_assignments
+                    .iter()
+                    .filter_map(UncommittedJobAssignment::derivation),
+            )
             .collect();
         for input in disconnected_worker_build_ids {
             self.abort_waiting_assignments_for_input(input);
@@ -3020,6 +3022,10 @@ impl SchedulerCore {
             held_attempts,
         );
         self.return_to_pending(&gone.requeued_keys);
+        let dropped_waiting_job_ids: HashSet<String> = dropped_assignments
+            .into_iter()
+            .map(|waiting| waiting.job_id)
+            .collect();
         let requeued_job_count = orphaned
             .iter()
             .filter(|job_id| !dropped_waiting_job_ids.contains(*job_id))
@@ -5675,6 +5681,53 @@ mod tests {
         assert_eq!(
             received(&mut receiver),
             vec![crate::jobs::build_job_key(first)]
+        );
+    }
+
+    fn make_uncommitted_assignment(
+        worker: &str,
+        build: PendingComputeJob,
+        pending_inputs: Vec<DerivationId>,
+    ) -> UncommittedJobAssignment {
+        UncommittedJobAssignment {
+            job_id: build.job_key(),
+            worker: worker.to_owned(),
+            assignment_id: DispatchedJobId::now_v7(),
+            pending_inputs,
+            pending_input_job_ids: Vec::new(),
+            uncommitted_input_paths: Vec::new(),
+            job: PendingJob::Compute(build),
+            record: None,
+            finished: None,
+            save_ref: Weak::new(),
+        }
+    }
+
+    #[test]
+    fn disconnect_withdraws_build_waiting_for_early_build() {
+        let mut core = core_with_a_128_gb_worker();
+        let new_build = || {
+            build_job(
+                EvaluationId::now_v7(),
+                ProjectId::now_v7(),
+                DerivationBuildId::now_v7(),
+            )
+        };
+        let (early, next) = (new_build(), new_build());
+        let (early_derivation, next_key) = (early.derivation, next.job_key());
+        for assignment in [
+            make_uncommitted_assignment("w1", early, vec![DerivationId::now_v7()]),
+            make_uncommitted_assignment("w2", next, vec![early_derivation]),
+        ] {
+            core.uncommitted_assignments.insert(assignment);
+        }
+
+        core.unregister("w1", Duration::ZERO, &HashSet::new());
+
+        assert!(
+            core.uncommitted_assignments
+                .early_assignment_for_job(&next_key)
+                .is_none()
         );
     }
 
