@@ -491,11 +491,16 @@ pub fn parse_patterns(wildcards: &[String]) -> (Vec<Vec<String>>, Vec<Vec<String
     (includes, excludes)
 }
 
-pub fn patterns_read_attribute_path(wildcards: &[String], attribute_path: &[String]) -> bool {
-    let (includes, excludes) = parse_patterns(wildcards);
-    includes
-        .iter()
-        .any(|include| segments_read_path(&collapse_deep(include), attribute_path, 0, &excludes))
+pub fn build_wildcard_read_predicate(wildcards: &[String]) -> impl Fn(&[String]) -> bool + use<> {
+    let (mut includes, excludes) = parse_patterns(wildcards);
+    for include in &mut includes {
+        *include = collapse_deep(include);
+    }
+    move |attribute_path| {
+        includes
+            .iter()
+            .any(|include| segments_read_path(include, attribute_path, 0, &excludes))
+    }
 }
 
 fn segments_read_path(
@@ -1318,7 +1323,7 @@ mod tests {
         ] {
             let text: Vec<String> = wildcards.iter().map(|w| (*w).to_owned()).collect();
             assert_eq!(
-                patterns_read_attribute_path(&text, &segs(&path)),
+                build_wildcard_read_predicate(&text)(&segs(&path)),
                 expected,
                 "{wildcards:?} {path:?}"
             );
@@ -1380,8 +1385,9 @@ mod tests {
             let wildcards: Vec<String> = std::iter::once(segments_to_pattern(&segs(&pattern)))
                 .chain(excludes.iter().map(|e| format!("!{}", segments_to_pattern(e))))
                 .collect();
+            let is_read = build_wildcard_read_predicate(&wildcards);
             for path in reads.into_inner() {
-                prop_assert!(patterns_read_attribute_path(&wildcards, &path), "{wildcards:?} {path:?}");
+                prop_assert!(is_read(&path), "{wildcards:?} {path:?}");
             }
         }
     }

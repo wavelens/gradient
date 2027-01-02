@@ -1353,13 +1353,12 @@ async fn report_cached_ifd_builds(
     else {
         return Ok(());
     };
+    let is_read = wildcard_walk::build_wildcard_read_predicate(wildcards);
     let attr_by_drv_path: BTreeMap<String, String> = eval_cache
         .import_from_derivation_builds()
         .await
         .into_iter()
-        .filter(|build| {
-            wildcard_walk::patterns_read_attribute_path(wildcards, &build.attribute_path)
-        })
+        .filter(|build| is_read(&build.attribute_path))
         .map(|build| (build.drv_path, build.entry_point))
         .collect();
     let entry_points = attr_by_drv_path
