@@ -1128,7 +1128,7 @@ impl JobExecutor {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::proto::prefetch::multi_nar_tests::{
         B_OUT, SMALL, make_nar_with_cache_metadata, start_fake_daemon_and_updater,
@@ -1220,7 +1220,7 @@ mod tests {
         assert_eq!(missing, wanted);
     }
 
-    fn cached_source_job() -> FlakeJob {
+    pub(crate) fn cached_source_job() -> FlakeJob {
         FlakeJob {
             steps: vec![FlakeStep::EvaluateDependencyDescriptions(Default::default())],
             source: gradient_wire::messages::FlakeSource::Cached {
@@ -1238,6 +1238,60 @@ mod tests {
             hide_other_evaluations: false,
             project_id: None,
         }
+    }
+
+    #[tokio::test]
+    async fn aborted_job_ends_evaluator_process() {
+        use gradient_eval::ipc::{EvalResponse, encode_response, write_frame};
+
+        let source = make_nar_with_cache_metadata(B_OUT, SMALL);
+        let mut fixture =
+            start_fake_daemon_and_updater(*gradient_wire::PROTO_VERSIONS.end(), vec![source]).await;
+        let folder = tempfile::tempdir().unwrap();
+        let answer = EvalResponse::FingerprintOk { fingerprint: None };
+        let mut frame = Vec::new();
+        write_frame(&mut frame, &encode_response(&answer).unwrap()).unwrap();
+        std::fs::write(folder.path().join("answer"), frame).unwrap();
+        let mut evaluator = tokio::process::Command::new("sh");
+        evaluator
+            .current_dir(folder.path())
+            .args(["-c", "cat answer; cat > /dev/null; touch ended"]);
+
+        let mut executor =
+            crate::worker::test_executor_with_store(folder.path(), fixture.store.clone());
+        let share_eval_cache = true;
+        executor.evaluator = Arc::new(WorkerEvaluator::new(
+            std::num::NonZeroUsize::MIN,
+            u64::MAX,
+            gradient_eval::pool::MemoryGuard::None,
+            String::new(),
+            share_eval_cache,
+            false,
+            None,
+        ));
+        let pool = &executor.evaluator.resolver().pool;
+        pool.start_idle_for_test(evaluator).unwrap();
+        let (abort_sender, abort) = AbortSignal::channel();
+        abort_sender.send_replace(true);
+
+        let job = FlakeJob {
+            steps: vec![FlakeStep::EvaluateDerivations],
+            ..cached_source_job()
+        };
+        let error = executor
+            .evaluate_steps(&job, None, &mut fixture.updater, &abort)
+            .await
+            .unwrap_err();
+
+        assert!(error.is::<failure::JobAborted>(), "{error:#}");
+        let process_end = async {
+            while !folder.path().join("ended").exists() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(10), process_end)
+            .await
+            .expect("the evaluator process ends");
     }
 
     #[tokio::test]
