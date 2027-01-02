@@ -361,6 +361,30 @@ async fn a_step_with_an_invalid_report_keeps_the_steps_before_it() {
 }
 
 #[tokio::test]
+async fn three_finished_builds_without_evaluation_records_report_first_waiting_others_input_not_saved()
+ {
+    let case = Case::start(chain_of_three(EvaluationId::now_v7())).await;
+    let chain = finished_chain(&case).await;
+    let pending_records = PendingWork::default();
+    pending_records.add_queued_message(&[C_OUT, B_OUT, A_OUT].map(str::to_owned));
+
+    let results = save_build_batch(&case.ctx, None, &pending_records, &chain).await;
+
+    assert!(
+        matches!(
+            results.as_slice(),
+            [
+                BuildSaveResult::EvaluationRecordsPending,
+                BuildSaveResult::InputNotSaved,
+                BuildSaveResult::InputNotSaved
+            ]
+        ),
+        "{results:?}"
+    );
+    case.finish().await;
+}
+
+#[tokio::test]
 async fn a_step_without_its_stored_object_is_not_saved() {
     let case = Case::start(chain_of_three(EvaluationId::now_v7())).await;
     let chain = finished_chain(&case).await;
