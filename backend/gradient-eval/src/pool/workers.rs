@@ -342,7 +342,7 @@ impl EvalWorkerPool {
         self.shutting_down.load(Ordering::SeqCst)
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-functions"))]
     pub(super) fn push_for_test(&self, worker: EvalWorker) {
         lock(&self.idle).push(worker);
     }

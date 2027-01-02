@@ -19,6 +19,9 @@ name = "gradient_eval"
 path = "src/lib.rs"
 doctest = false
 
+[features]
+test-functions = []
+
 [dependencies]
 gradient-api-types = { path = "../gradient-api-types" }
 gradient-wildcard = { path = "../gradient-wildcard" }

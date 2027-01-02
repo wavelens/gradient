@@ -139,6 +139,13 @@ impl EvalPool {
         })
     }
 
+    #[cfg(any(test, feature = "test-functions"))]
+    pub fn start_idle_for_test(&self, command: tokio::process::Command) -> Result<()> {
+        self.workers
+            .push_for_test(transport::EvalWorker::from_command(command)?);
+        Ok(())
+    }
+
     pub fn workers(&self) -> usize {
         self.workers.max()
     }

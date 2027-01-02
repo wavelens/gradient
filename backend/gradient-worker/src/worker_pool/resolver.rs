@@ -30,7 +30,7 @@ use crate::traits::FsDrvReader;
 
 #[derive(Debug)]
 pub struct WorkerPoolResolver {
-    pool: Arc<EvalPool>,
+    pub(crate) pool: Arc<EvalPool>,
     config: EvalPoolConfig,
     stats: Mutex<EvalStatsAccumulator>,
     drv_reader: Option<Arc<FsDrvReader>>,
