@@ -325,6 +325,15 @@ pub async fn evaluate_derivations(
     Ok(())
 }
 
+pub(super) async fn release_evaluators_after_evaluation<T>(
+    resolver: &dyn DerivationResolver,
+    evaluation: impl Future<Output = Result<T>>,
+) -> Result<T> {
+    let result = evaluation.await;
+    resolver.release_evaluators().await;
+    result
+}
+
 pub async fn evaluate_dependency_descriptions(
     evaluator: &WorkerEvaluator,
     drv_reader: &FsDrvReader,
@@ -1811,6 +1820,17 @@ mod tests {
         assert!(!std::path::Path::new(&file).exists());
         assert!(!std::path::Path::new(&format!("{file}-wal")).exists());
         assert_eq!(resolver.release_all_idle_evaluators_call_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn evaluator_processes_end_after_evaluation_fails() {
+        let resolver = FakeDerivationResolver::new();
+        let evaluation = async { Err::<(), _>(anyhow::anyhow!("the evaluation failed")) };
+
+        let result = release_evaluators_after_evaluation(&resolver, evaluation).await;
+
+        assert!(result.is_err());
+        assert_eq!(resolver.releases(), 1);
     }
 
     #[test]
