@@ -1014,10 +1014,14 @@ impl MessageLoopState {
 
         let occupied = self.occupied(kind.clone());
         let own_demand = (!self.speaks_job_limits()).then_some(1);
+        let split_evaluation_member = kind == JobKind::Flake && cluster.is_some();
         if uncommitted_input_paths.is_empty()
-            && let Err(limit) = self
-                .session_slots
-                .try_reserve_job_slot(&kind, occupied, own_demand)
+            && let Err(limit) = self.session_slots.try_reserve_job_slot(
+                &kind,
+                occupied,
+                own_demand,
+                split_evaluation_member,
+            )
         {
             warn!(%job_id, ?kind, occupied, limit, "rejecting assigned job - at capacity");
             return self
@@ -2681,6 +2685,46 @@ mod tests {
         assert_eq!(other.job_limit_for_kind(&JobKind::Flake), 0);
         jobs.mark_work_ended("eval:e1");
         assert_eq!(other.job_limit_for_kind(&JobKind::Flake), 3);
+    }
+
+    #[tokio::test]
+    async fn split_evaluation_slot_blocks_other_session() {
+        let (mut state, _server, slot_counts, _gcroots) =
+            start_fake_protocol_server_connect_worker_and_make_message_loop_state(
+                &[],
+                *PROTO_VERSIONS.end(),
+            )
+            .await;
+        slot_counts.set_max_from_running(|_| 3);
+        let other = slot_counts.register_session();
+        other.mark_connected();
+        other.set_ready_job_count(&JobKind::Flake, 2);
+        state.session_slots.set_ready_job_count(&JobKind::Flake, 1);
+        state.send_changed_job_limits().await.unwrap();
+
+        let membership = ClusterMembership {
+            attempt: "attempt-1".to_owned(),
+            role: "primary".to_owned(),
+            index: 0,
+            hold_secs: 40,
+        };
+        state
+            .on_assign_job(
+                "eval:e1".to_owned(),
+                "dispatch-e1".to_owned(),
+                Job::Flake(Box::new(crate::executor::tests::cached_source_job())),
+                Some(membership),
+                JobCredentials::default(),
+                Vec::new(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(state.holds.held(&JobKind::Flake), 1);
+        assert_eq!(
+            other.try_reserve_job_slot(&JobKind::Flake, 0, None, false),
+            Err(0)
+        );
     }
 
     #[tokio::test]

@@ -202,6 +202,7 @@ impl SessionSlots {
         kind: &JobKind,
         occupied: u32,
         own_demand: Option<u32>,
+        split_evaluation_member: bool,
     ) -> Result<(), u32> {
         let SessionSlotUsage {
             shared_counts,
@@ -226,6 +227,9 @@ impl SessionSlots {
         }
         if reserved {
             set_used(&mut sessions, occupied + 1);
+            if let Some(own) = sessions.get_mut(session_id) {
+                own.split_evaluation_member |= split_evaluation_member;
+            }
         }
         let max_changed =
             index == EVALUATION_INDEX && shared_counts.refresh_evaluation_max(&sessions);
@@ -412,17 +416,17 @@ mod tests {
     fn an_evaluation_after_an_ended_one_waits_for_a_fresh_memory_check() {
         let (counts, memory_free) = counts_on_a_host_with_free_memory();
         let session = connected_session(&counts);
-        assert_eq!(session.try_reserve_job_slot(&Flake, 0, None), Ok(()));
-        assert_eq!(session.try_reserve_job_slot(&Flake, 1, None), Err(1));
+        assert_eq!(session.try_reserve_job_slot(&Flake, 0, None, false), Ok(()));
+        assert_eq!(session.try_reserve_job_slot(&Flake, 1, None, false), Err(1));
         counts.set_max_from_running(|running| running + 1);
-        assert_eq!(session.try_reserve_job_slot(&Flake, 1, None), Ok(()));
+        assert_eq!(session.try_reserve_job_slot(&Flake, 1, None, false), Ok(()));
         assert_eq!(session.job_limit_for_kind(&Flake), 2);
 
         memory_free.store(false, Ordering::Relaxed);
         session.set_used_job_count(&Flake, 1);
 
         assert_eq!(session.job_limit_for_kind(&Flake), 1);
-        assert_eq!(session.try_reserve_job_slot(&Flake, 1, None), Err(1));
+        assert_eq!(session.try_reserve_job_slot(&Flake, 1, None, false), Err(1));
     }
 
     #[test]
@@ -435,7 +439,7 @@ mod tests {
 
         memory_free.store(false, Ordering::Relaxed);
 
-        assert_eq!(session.try_reserve_job_slot(&Flake, 1, None), Err(1));
+        assert_eq!(session.try_reserve_job_slot(&Flake, 1, None, false), Err(1));
         assert_eq!(session.job_limit_for_kind(&Flake), 1);
         assert_eq!(session.used_slot_count(&Flake), 1);
     }
@@ -459,14 +463,14 @@ mod tests {
     fn a_fixed_evaluation_number_ignores_started_and_ended_evaluations() {
         let counts = JobSlotCounts::new(2, 8, 0);
         let session = connected_session(&counts);
-        assert_eq!(session.try_reserve_job_slot(&Flake, 0, None), Ok(()));
-        assert_eq!(session.try_reserve_job_slot(&Flake, 1, None), Ok(()));
-        assert_eq!(session.try_reserve_job_slot(&Flake, 2, None), Err(2));
+        assert_eq!(session.try_reserve_job_slot(&Flake, 0, None, false), Ok(()));
+        assert_eq!(session.try_reserve_job_slot(&Flake, 1, None, false), Ok(()));
+        assert_eq!(session.try_reserve_job_slot(&Flake, 2, None, false), Err(2));
 
         session.set_used_job_count(&Flake, 1);
 
         assert_eq!(session.job_limit_for_kind(&Flake), 2);
-        assert_eq!(session.try_reserve_job_slot(&Flake, 1, None), Ok(()));
+        assert_eq!(session.try_reserve_job_slot(&Flake, 1, None, false), Ok(()));
     }
 
     #[test]
@@ -491,10 +495,10 @@ mod tests {
         a.set_request_job_unanswered(&Build, true);
         b.set_request_job_unanswered(&Build, true);
 
-        assert_eq!(a.try_reserve_job_slot(&Build, 7, Some(1)), Ok(()));
+        assert_eq!(a.try_reserve_job_slot(&Build, 7, Some(1), false), Ok(()));
         a.set_request_job_unanswered(&Build, false);
 
-        assert_eq!(b.try_reserve_job_slot(&Build, 0, Some(1)), Err(0));
+        assert_eq!(b.try_reserve_job_slot(&Build, 0, Some(1), false), Err(0));
         assert_eq!(a.used_slot_count(&Build) + b.used_slot_count(&Build), 8);
     }
 
@@ -510,7 +514,7 @@ mod tests {
 
         assert_eq!(split.job_limit_for_kind(&Flake), 1);
         assert_eq!(other.job_limit_for_kind(&Flake), 0);
-        assert_eq!(other.try_reserve_job_slot(&Flake, 0, None), Err(0));
+        assert_eq!(other.try_reserve_job_slot(&Flake, 0, None, false), Err(0));
         assert_eq!(other.job_limit_for_kind(&Build), 8);
 
         split.set_used_job_count(&Flake, 0);
