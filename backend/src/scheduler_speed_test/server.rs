@@ -19,6 +19,8 @@ use gradient_fixtures::database::TestDatabase;
 use gradient_fixtures::shape::shape;
 use gradient_graph::{Graph, testing};
 use gradient_scheduler::Scheduler;
+use gradient_storage::LogStorage;
+use gradient_test_support::log_storage::NoopLogStorage;
 use gradient_test_support::state::TestState;
 use gradient_types::ids::{CacheId, CacheUpstreamId, EvaluationId, ProjectId};
 use gradient_types::secret::SecretString;
@@ -89,6 +91,7 @@ impl SpeedTestServer {
             secret_path,
             connection_limit,
             &nar_upload_dir,
+            Arc::new(NoopLogStorage),
         )?;
         let (_, proto_url) = start_worker_server(&state).await?;
         let counting_connection = TransactionCountingConnection::connect(db.name()).await?;
@@ -151,6 +154,7 @@ pub(crate) fn build_test_server_state(
     secret_path: String,
     connection_limit: NonZeroUsize,
     nar_upload_dir: &TempDir,
+    log_storage: Arc<dyn LogStorage>,
 ) -> anyhow::Result<Arc<ServerState>> {
     Ok(TestState::new()
         .worker_db(connection.clone())
@@ -166,6 +170,7 @@ pub(crate) fn build_test_server_state(
             config.outbound.allowed_non_public_network_targets = vec!["127.0.0.0/8".into()];
         })
         .nar_storage(gradient_storage::NarStore::local(nar_upload_dir.path())?)
+        .log_storage(log_storage)
         .graph(Graph::new())
         .build())
 }

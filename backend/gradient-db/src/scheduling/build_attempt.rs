@@ -190,6 +190,24 @@ pub async fn running_attempt_id<C: ConnectionTrait>(
         .map(|attempt| attempt.id))
 }
 
+pub async fn log_writable_attempt_id<C: ConnectionTrait>(
+    db: &C,
+    dispatched_job: DispatchedJobId,
+) -> Result<Option<BuildAttemptId>, DbErr> {
+    Ok(Entity::find()
+        .filter(Column::DispatchedJob.eq(dispatched_job))
+        .order_by_desc(Column::CreatedAt)
+        .one(db)
+        .await?
+        .filter(|attempt| {
+            matches!(
+                attempt.outcome,
+                AttemptOutcome::Running | AttemptOutcome::Built
+            )
+        })
+        .map(|attempt| attempt.id))
+}
+
 pub async fn latest_attempt_id<C: ConnectionTrait>(
     db: &C,
     derivation_build: DerivationBuildId,
