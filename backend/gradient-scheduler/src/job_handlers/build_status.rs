@@ -216,11 +216,8 @@ impl Scheduler {
             .await;
         let logs = match recorded {
             Ok(reply) => {
-                let parents = worker_builds.assign_parents(
-                    reply.parent_builds_ready_to_assign,
-                    build.derivation,
-                    usize::MAX,
-                );
+                let parents =
+                    worker_builds.assign_parents(reply.parent_builds_ready_to_assign, usize::MAX);
                 let chain_continues = !worker_builds.waiting_behind(build.derivation).is_empty();
                 self.assign_parents_during_upload(
                     worker_id,
@@ -352,8 +349,7 @@ impl Scheduler {
                 worker_builds.builds_by_derivation.keys().copied().collect();
             let parents =
                 find_startable_parent_builds(&self.db.worker_db, &inputs, &on_worker).await?;
-            let assigned =
-                worker_builds.assign_parents(parents, reported, free - next_builds.len());
+            let assigned = worker_builds.assign_parents(parents, free - next_builds.len());
             inputs = worker_builds
                 .filter_without_waiting_next(assigned.iter().map(|parent| parent.derivation));
             next_builds.extend(assigned);

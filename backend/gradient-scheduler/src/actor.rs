@@ -1852,7 +1852,7 @@ impl SchedulerCore {
             .uncommitted_snapshot_for_worker_jobs(reporting_worker, input_job_ids_by_derivation);
         for BuildBeforeInputStorage { parent, build } in builds {
             let job_id = crate::jobs::build_job_key(parent.derivation_build);
-            if !worker_builds.can_assign_parent(&parent, reported)
+            if !worker_builds.can_assign_parent(&parent)
                 || self.tracker.contains_job(&job_id)
                 || self
                     .uncommitted_assignments
@@ -4285,15 +4285,10 @@ impl CoreActor {
                         &PendingJob::Compute(build.clone()),
                     );
                     core.enter_stage(&worker, &job_id, BuildStage::Upload);
-                    let worker_builds = if core.worker_builds_on_uncommitted_inputs(&worker) {
-                        core.uncommitted_snapshot_for_worker(&worker)
-                    } else {
-                        WorkerUncommittedBuilds::default()
-                    };
                     AcceptedBuildOutput {
                         dispatched_job,
                         build,
-                        worker_builds,
+                        worker_builds: core.uncommitted_snapshot_for_worker(&worker),
                     }
                 });
                 let _ = reply.send(accepted);
@@ -5670,12 +5665,14 @@ mod tests {
             },
         };
 
+        core.pool
+            .assign_job("w1", "build:input", JobKind::Build, 0, 0, None);
         core.assign_during_upload(
             "w1",
             input,
             &[],
             vec![parent_build(), parent_build()],
-            HashMap::new(),
+            HashMap::from([(input, "build:input".to_owned())]),
         );
 
         assert_eq!(
@@ -5746,6 +5743,8 @@ mod tests {
         let shared_build = DerivationBuildId::now_v7();
         let parent = build_job(EvaluationId::now_v7(), project, shared_build);
         let parent_key = parent.job_key();
+        core.pool
+            .assign_job("w1", "build:input", JobKind::Build, 0, 0, None);
         core.assign_during_upload(
             "w1",
             input.derivation,
@@ -5758,7 +5757,7 @@ mod tests {
                 },
                 build: parent,
             }],
-            HashMap::new(),
+            HashMap::from([(input.derivation, "build:input".to_owned())]),
         );
         assert_eq!(received(&mut receiver), vec![parent_key.clone()]);
 
