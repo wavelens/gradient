@@ -18,7 +18,7 @@ use gradient_entity::evaluation::{EvaluationKind, EvaluationStatus};
 use gradient_entity::evaluation_message::MessageLevel;
 use gradient_entity::exec_job::{self, ExecJobStatus};
 use gradient_entity::exec_job_attempt::{self, AttemptEndReason};
-use gradient_entity::ids::{DispatchedJobId, EvaluationId, ProjectId};
+use gradient_entity::ids::{CacheId, DispatchedJobId, EvaluationId, ProjectId};
 use gradient_entity::task_flake_input_source;
 use gradient_entity::worker_connection::ConnectionCloseReason;
 use gradient_entity::worker_sample::WorkerSampleState;
@@ -34,16 +34,18 @@ use gradient_wire::types::{
     FlakeInputSourceWire, FlakeStep, Job, JobKind,
 };
 
-use super::eval_queue::{drv_file, with_inline_bytes};
+use super::eval_queue::{drv_file, evaluating_derivations_on, with_inline_bytes};
 use super::exec::{inventory, spec, with_queued_job};
 use super::inputs::SSH_REQUEST;
 use super::{
     A, A_OUT, B, B_OUT, C, C_OUT, CaseShapes, D, D_OUT, N, N_OUT, SchedulerCase, Totals, ago,
-    attr_of, drv, drv_path, eval_key, failure, is_recent, output_nar, w_all, w_build, w_eval,
-    w_exec, w_network_build, w_network_eval, with_attr, with_output, x86_64_linux_vm_kind,
+    attr_of, computed_out_output_path_hash, drv, drv_path, eval_key, failure, is_recent,
+    output_nar, test_derivation_store_file_name, w_all, w_build, w_eval, w_exec, w_network_build,
+    w_network_eval, with_attr, with_output, x86_64_linux_vm_kind,
 };
 use crate::fleet_state::WorkerConnectionStateWrite;
 use crate::jobs::{Assignment, RevokedJobs};
+use crate::proxy_work_totals::ProxyWorkTotals;
 use crate::reclaim::Reclaimed;
 
 const W1: &str = "w1";
@@ -4304,6 +4306,43 @@ async fn an_exec_job_taken_by_another_instance_leaves_the_queue() {
     assert!(!case.pending(taken.job_id()).await);
     drain_signals(&second, &[W1]);
     second.finish().await;
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn a_proxy_gets_queued_work_from_a_running_evaluation_but_not_from_a_cached_build() {
+    let (e1, cache) = (EvaluationId::now_v7(), CacheId::now_v7());
+    let cached = with_attr(with_output(drv(B, &[]), B_OUT), &attr_of(B));
+    let missing = with_attr(with_output(drv(A, &[]), A_OUT), &attr_of(A));
+    let given = shape()
+        .evalq(e1)
+        .into_cache(cache)
+        .cached_path(&computed_out_output_path_hash(&cached), "b");
+    let case = SchedulerCase::start(given).await;
+    case.connect_proxy_with_vm_kinds(PROXY, vec![x86_64_linux_vm_kind()])
+        .await;
+    let key = evaluating_derivations_on(&case, W1, e1).await;
+    let jobs = |totals: &ProxyWorkTotals| -> u32 {
+        totals.queued.iter().map(|(_, totals)| totals.jobs).sum()
+    };
+
+    let mut pending = Vec::new();
+    for reported in [cached, missing] {
+        let path = test_derivation_store_file_name(&reported);
+        case.report_eval_result(W1, &key, vec![reported]).await;
+        case.probe_round(&[&path]).await;
+        case.admit_startable_moves().await;
+        pending.push(case.pending(&case.key(&path).await).await);
+    }
+    assert_eq!(pending, [false, true]);
+
+    case.wait_for_work_totals(PROXY, |totals| jobs(totals) == 1)
+        .await;
+    assert_eq!(
+        case.evaluation(e1).await.status,
+        EvaluationStatus::EvaluatingDerivation
+    );
+    drain_signals(&case, &[W1, PROXY]);
     case.finish().await;
 }
 
