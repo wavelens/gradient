@@ -1335,10 +1335,16 @@ pub(super) mod tests {
         keys
     }
 
-    async fn wait_until_stored(state: &Arc<ServerState>, objects: usize) {
-        while stored_keys(state).await.len() != objects {
-            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-        }
+    async fn wait_until_upload_awaits_report(state: &Arc<ServerState>) {
+        let budget_returned = async {
+            while state.memory.upload_admission.in_flight() != 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(60), budget_returned)
+            .await
+            .expect("Saved uploads wait for the output report");
+        assert_eq!(stored_keys(state).await.len(), 1);
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     }
 
@@ -1360,10 +1366,9 @@ pub(super) mod tests {
         let mut commit = std::pin::pin!(run(commit));
         tokio::select! {
             () = &mut commit => panic!("the worker has not reported the output yet"),
-            () = wait_until_stored(&state, 1) => {}
+            () = wait_until_upload_awaits_report(&state) => {}
         }
         assert_eq!(saved_paths(&state).await.len(), 0);
-        assert_eq!(state.memory.upload_admission.in_flight(), 0);
         assert!(sent.try_recv().is_err());
 
         finish(&active, assignment);
@@ -1395,7 +1400,7 @@ pub(super) mod tests {
             let mut early = std::pin::pin!(run(early));
             tokio::select! {
                 () = &mut early => panic!("the worker has not reported the output yet"),
-                () = wait_until_stored(&state, 1) => {}
+                () = wait_until_upload_awaits_report(&state) => {}
             }
 
             let other_worker = ActiveJobs::default();
