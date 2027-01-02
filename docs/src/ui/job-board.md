@@ -55,7 +55,7 @@ The **Storage** tab pulls its data from the metric keys below. Each bucket keeps
 | `nar.serve_failures` | `not_found`, `storage_timeout`, `storage_error`, `send_stalled` | count | NAR serves (bars) |
 
 - A `cancelled` call is a dropped request. A timeout on a hung backend usually cut it off.
-- Lane fill and send stalls cover every protocol session, worker and cache alike. A stall is a send that waited past `send_chunk_timeout` for lane capacity.
+- Lane fill and send stalls cover every protocol session, worker and cache alike. A stall is a failed send after a wait without any queued message leaving the connection. The limit is `nar.sendChunkTimeoutSecs` (30 s) for each started 512 KiB of the last message. A NAR chunk has a limit of 60 s and a full group of small NARs up to 270 s.
 - Build log objects on S3 go through the same store and share the storage operation labels.
 
 ## Job Inspection

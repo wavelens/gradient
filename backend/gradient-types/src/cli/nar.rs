@@ -32,8 +32,9 @@ pub struct NarArgs {
     pub storage_open_timeout_secs: NonZeroU64,
 
     /// Seconds an outbound `NarPush` chunk can wait while no queued message leaves the WebSocket.
-    /// A longer wait stops the transfer with `NarAbort`. Large messages before the chunk extend
-    /// this wait by the same number of seconds for each 512 KiB.
+    /// A longer wait stops the transfer with `NarAbort`. The wait counts once for each started
+    /// 512 KiB of the last message. The default of 30 seconds can detect a stopped connection after
+    /// 60 seconds for a default chunk and after up to 270 seconds for a full group of small NARs.
     #[arg(default_value = "30")]
     pub send_chunk_timeout_secs: NonZeroU64,
 
@@ -52,8 +53,9 @@ pub struct NarArgs {
 
     /// NAR downloads from storage that can run at once across all connections, keeping the
     /// storage near its best total throughput. Sessions of cache clients can use at most half.
-    /// This value can also delay builds. A build with large downloads can wait while that many
-    /// other large downloads take place.
+    /// Large NARs and evaluation caches for one worker can use at most a quarter. A slow worker
+    /// then leaves downloads for other workers. This value can also delay builds. A build with
+    /// large downloads can wait while that many other large downloads take place.
     #[arg(default_value = "64")]
     pub max_concurrent_downloads: NonZeroUsize,
 

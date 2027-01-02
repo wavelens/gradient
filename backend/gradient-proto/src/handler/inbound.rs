@@ -16,7 +16,7 @@ use gradient_types::{
     BuildProgress, BuildProgressPhase, EvaluationProgress, StorePath, StorePathMapper,
 };
 use ractor::ActorRef;
-use tokio::sync::{Semaphore, oneshot, watch};
+use tokio::sync::{oneshot, watch};
 use tokio::task::JoinHandle;
 use tracing::{debug, info, trace, warn};
 
@@ -53,7 +53,9 @@ use super::eval_split::{
 };
 use super::job_events::{JobEvent, JobEvents};
 use super::log_lane::{LogLane, LogTarget};
-use super::nar_serve::{NarStreamResume, ServeSlot, serve_nar_batch_request, serve_nar_request};
+use super::nar_serve::{
+    ConnectionLimits, NarStreamResume, ServeSlot, serve_nar_batch_request, serve_nar_request,
+};
 use super::refusal::{refusal, refuse, refuse_waiting_requests};
 use super::session_actor::{CoreRegistration, SessionMsg};
 use super::socket::{ProtoWriter, SendJobError, send_error, send_server_msg};
@@ -781,7 +783,7 @@ pub(super) struct InboundContext<'a> {
     pub handles: &'a SessionHandles,
     pub scheduler: &'a Arc<Scheduler>,
     pub peer_id: &'a str,
-    pub nar_serve_semaphore: &'a Arc<Semaphore>,
+    pub limits: &'a ConnectionLimits,
     pub active: &'a ActiveJobs,
     pub job_events: &'a JobEvents,
     pub logs: &'a LogLane,
@@ -1907,10 +1909,9 @@ impl<'a> InboundContext<'a> {
         let handles = self.handles.clone();
         let writer = self.writer.clone();
         let peer_id = self.peer_id.to_owned();
-        let session = Arc::clone(self.nar_serve_semaphore);
+        let slot = self.limits.wait_for_serve_slot(&handles.nar_downloads);
         self.handles.db.shutdown.spawn(async move {
-            let server = Arc::clone(&handles.nar_downloads);
-            let Some(_slot) = ServeSlot::acquire([session, server]).await else {
+            let Some(_slot) = slot.await else {
                 return;
             };
             let readable = match evaluation_project {
@@ -2307,17 +2308,14 @@ impl<'a> InboundContext<'a> {
         for (store_path, resume, original, stopped) in transfers {
             let handles = self.handles.clone();
             let writer = self.writer.clone();
-            let limits = [
-                Arc::clone(self.nar_serve_semaphore),
-                Arc::clone(&self.handles.nar_downloads),
-            ];
+            let slot = self.limits.wait_for_serve_slot(&handles.nar_downloads);
             let peer_id = self.peer_id.to_owned();
             let job_id = job_id.to_owned();
             let mapper = mapper.clone();
             let reader = reader.clone();
             self.handles.db.shutdown.spawn(async move {
                 let send = async {
-                    let _slot = ServeSlot::acquire(limits).await?;
+                    let _slot = slot.await?;
                     Some(
                         serve_nar_request(
                             &handles,
@@ -2378,7 +2376,7 @@ impl<'a> InboundContext<'a> {
             .job_nar_read_target(&job_id, self.handles.db.config.trust.isolate_projects);
         let handles = self.handles.clone();
         let writer = self.writer.clone();
-        let permit = Arc::clone(self.nar_serve_semaphore);
+        let permit = Arc::clone(&self.limits.nar_serve_semaphore);
         let peer_id = self.peer_id.to_owned();
         let shutdown = handles.db.shutdown.clone();
         shutdown.spawn(async move {
@@ -3482,7 +3480,7 @@ pub(in crate::handler) mod fixture {
         pub writer: ProtoWriter,
         pub handles: SessionHandles,
         pub scheduler: Arc<Scheduler>,
-        pub semaphore: Arc<Semaphore>,
+        pub limits: ConnectionLimits,
         pub job_events: JobEvents,
         pub logs: LogLane,
         pub active: ActiveJobs,
@@ -3545,7 +3543,7 @@ pub(in crate::handler) mod fixture {
                 writer,
                 handles: SessionHandles::from_state(state),
                 scheduler,
-                semaphore: Arc::new(Semaphore::new(1)),
+                limits: ConnectionLimits::new(1, 1),
                 job_events,
                 logs: LogLane::spawn(&state.shutdown, |_, _| async {}),
                 active,
@@ -3592,7 +3590,7 @@ pub(in crate::handler) mod fixture {
                     handles: &self.handles,
                     scheduler: &self.scheduler,
                     peer_id: "w1",
-                    nar_serve_semaphore: &self.semaphore,
+                    limits: &self.limits,
                     active: &self.active,
                     job_events: &self.job_events,
                     logs: &self.logs,
@@ -3625,6 +3623,7 @@ mod assignment_response_tests {
     use gradient_types::events::Event;
     use sea_orm::MockExecResult;
     use std::time::Duration;
+    use tokio::sync::Semaphore;
 
     fn detached_writer() -> ProtoWriter {
         ProtoWriter::spy(Duration::from_secs(1)).0
@@ -3643,7 +3642,7 @@ mod assignment_response_tests {
         let scheduler = Arc::new(Scheduler::new(Arc::clone(&state)));
         scheduler.spawn_core(None).await.expect("core actor");
         let writer = detached_writer();
-        let semaphore = Arc::new(Semaphore::new(1));
+        let limits = ConnectionLimits::new(1, 1);
         let job_events = JobEvents::spawn(
             &state.shutdown,
             "w1",
@@ -3672,7 +3671,7 @@ mod assignment_response_tests {
             handles: &SessionHandles::from_state(&state),
             scheduler: &scheduler,
             peer_id: "w1",
-            nar_serve_semaphore: &semaphore,
+            limits: &limits,
             active: &active,
             job_events: &job_events,
             logs: &LogLane::spawn(&state.shutdown, |_, _| async {}),
@@ -3713,7 +3712,7 @@ mod assignment_response_tests {
         let scheduler = Arc::new(Scheduler::new(Arc::clone(&state)));
         scheduler.spawn_core(None).await.expect("core actor");
         let writer = detached_writer();
-        let semaphore = Arc::new(Semaphore::new(1));
+        let limits = ConnectionLimits::new(1, 1);
         let job_events = JobEvents::spawn(
             &state.shutdown,
             "w1",
@@ -3741,7 +3740,7 @@ mod assignment_response_tests {
             handles: &SessionHandles::from_state(&state),
             scheduler: &scheduler,
             peer_id: "w1",
-            nar_serve_semaphore: &semaphore,
+            limits: &limits,
             active: &active,
             job_events: &job_events,
             logs: &LogLane::spawn(&state.shutdown, |_, _| async {}),
@@ -3765,7 +3764,7 @@ mod assignment_response_tests {
         let scheduler = Arc::new(Scheduler::new(Arc::clone(&state)));
         scheduler.spawn_core(None).await.expect("core actor");
         let writer = detached_writer();
-        let semaphore = Arc::new(Semaphore::new(1));
+        let limits = ConnectionLimits::new(1, 1);
         let job_events = JobEvents::spawn(
             &state.shutdown,
             "w1",
@@ -3782,7 +3781,7 @@ mod assignment_response_tests {
             handles: &SessionHandles::from_state(&state),
             scheduler: &scheduler,
             peer_id: "w1",
-            nar_serve_semaphore: &semaphore,
+            limits: &limits,
             active: &active,
             job_events: &job_events,
             logs: &LogLane::spawn(&state.shutdown, |_, _| async {}),
@@ -3827,7 +3826,7 @@ mod assignment_response_tests {
         let state = test_state(db);
         let scheduler = Arc::new(Scheduler::new(Arc::clone(&state)));
         let writer = detached_writer();
-        let semaphore = Arc::new(Semaphore::new(1));
+        let limits = ConnectionLimits::new(1, 1);
         let job_events = JobEvents::spawn(
             &state.shutdown,
             "w1",
@@ -3864,7 +3863,7 @@ mod assignment_response_tests {
             handles: &SessionHandles::from_state(&state),
             scheduler: &scheduler,
             peer_id: "w1",
-            nar_serve_semaphore: &semaphore,
+            limits: &limits,
             active: &active,
             job_events: &job_events,
             logs: &LogLane::spawn(&state.shutdown, |_, _| async {}),
@@ -3902,7 +3901,7 @@ mod assignment_response_tests {
         let state = test_state(empty_db());
         let scheduler = Arc::new(Scheduler::new(Arc::clone(&state)));
         let writer = detached_writer();
-        let semaphore = Arc::new(Semaphore::new(1));
+        let limits = ConnectionLimits::new(1, 1);
         let job_events = JobEvents::spawn(
             &state.shutdown,
             "w1",
@@ -3918,7 +3917,7 @@ mod assignment_response_tests {
             handles: &SessionHandles::from_state(&state),
             scheduler: &scheduler,
             peer_id: "w1",
-            nar_serve_semaphore: &semaphore,
+            limits: &limits,
             active: &active,
             job_events: &job_events,
             logs: &LogLane::spawn(&state.shutdown, |_, _| async {}),
@@ -3961,7 +3960,7 @@ mod assignment_response_tests {
         let state = test_state(db);
         let scheduler = Arc::new(Scheduler::new(Arc::clone(&state)));
         let writer = detached_writer();
-        let semaphore = Arc::new(Semaphore::new(1));
+        let limits = ConnectionLimits::new(1, 1);
         let job_events = JobEvents::spawn(
             &state.shutdown,
             "w1",
@@ -3995,7 +3994,7 @@ mod assignment_response_tests {
             handles: &SessionHandles::from_state(&state),
             scheduler: &scheduler,
             peer_id: "w1",
-            nar_serve_semaphore: &semaphore,
+            limits: &limits,
             active: &active,
             job_events: &job_events,
             logs: &LogLane::spawn(&state.shutdown, |_, _| async {}),
@@ -4031,7 +4030,7 @@ mod assignment_response_tests {
         let state = test_state(empty_db());
         let scheduler = Arc::new(Scheduler::new(Arc::clone(&state)));
         let writer = detached_writer();
-        let semaphore = Arc::new(Semaphore::new(1));
+        let limits = ConnectionLimits::new(1, 1);
         let job_events = JobEvents::spawn(
             &state.shutdown,
             "w1",
@@ -4066,7 +4065,7 @@ mod assignment_response_tests {
             handles: &SessionHandles::from_state(&state),
             scheduler: &scheduler,
             peer_id: "w1",
-            nar_serve_semaphore: &semaphore,
+            limits: &limits,
             active: &active,
             job_events: &job_events,
             logs: &LogLane::spawn(&state.shutdown, |_, _| async {}),
@@ -4102,7 +4101,7 @@ mod assignment_response_tests {
         let state = test_state(empty_db());
         let scheduler = Arc::new(Scheduler::new(Arc::clone(&state)));
         let (writer, mut sent) = ProtoWriter::spy(Duration::from_secs(1));
-        let semaphore = Arc::new(Semaphore::new(1));
+        let limits = ConnectionLimits::new(1, 1);
         let job_events = JobEvents::spawn(
             &state.shutdown,
             "w1",
@@ -4130,7 +4129,7 @@ mod assignment_response_tests {
             handles: &SessionHandles::from_state(&state),
             scheduler: &scheduler,
             peer_id: "w1",
-            nar_serve_semaphore: &semaphore,
+            limits: &limits,
             active: &active,
             job_events: &job_events,
             logs: &LogLane::spawn(&state.shutdown, |_, _| async {}),
@@ -5189,6 +5188,7 @@ mod exec_report_tests {
     use gradient_types::ids::ExecJobAttemptId;
     use gradient_wire::types::MAX_PHASE_PAYLOAD;
     use std::collections::HashSet;
+    use tokio::sync::Semaphore;
 
     type Recorded = Arc<gradient_util::sync::Mutex<Vec<(String, usize)>>>;
 
@@ -6998,4 +6998,73 @@ fn record_cache_query_step_ms(step: &str, started: Instant) {
         step,
         started.elapsed().as_secs_f64() * 1000.0,
     );
+}
+
+#[cfg(test)]
+mod nar_download_limit_tests {
+    use super::fixture::{JOB, TestSession, decode};
+    use super::*;
+    use gradient_fixtures::mock::mock_db;
+    use gradient_test_support::state::TestState;
+    use gradient_types::MCachedPath;
+    use gradient_wire::messages::ClientMessage;
+
+    const HASH: &str = "0123456789abcdfghijklmnpqrsvwxyz";
+
+    async fn request_nars(session: &mut TestSession, count: usize) {
+        let message = ClientMessage::NarRequest {
+            job_id: JOB.into(),
+            paths: vec![format!("/nix/store/{HASH}-large"); count],
+        };
+        let (mut ctx, uploads) = session.split();
+        assert!(ctx.handle(message, uploads).await);
+    }
+
+    #[tokio::test]
+    async fn two_slow_workers_leave_nar_downloads_for_other_workers() {
+        let row = MCachedPath {
+            hash: HASH.into(),
+            nar_object_storage_key: "object".into(),
+            nar_size: 3,
+            created_at: gradient_types::now() - chrono::Duration::days(1),
+            ..Default::default()
+        };
+        let db = mock_db()
+            .append_query_results(vec![vec![row]; 200])
+            .into_connection();
+        let state = TestState::new()
+            .worker_db(db)
+            .config(|config| {
+                config.nar.max_concurrent_downloads = 16.try_into().unwrap();
+            })
+            .build();
+        let nar = b"nar".to_vec();
+        state.nar_storage.put("object", nar).await.unwrap();
+        let mut slow_workers = Vec::new();
+        for _ in 0..2 {
+            let mut slow = TestSession::new(&state).await;
+            slow.0.limits = ConnectionLimits::from(&state.config.nar);
+            for _ in 0..64 {
+                let filler = ServerMessage::Draining;
+                send_server_msg(&slow.0.writer, &filler).await.unwrap();
+            }
+            request_nars(&mut slow.0, 32).await;
+            slow_workers.push(slow);
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        let (mut fast, mut sent, _admitted) = TestSession::new(&state).await;
+        request_nars(&mut fast, 1).await;
+        let first = tokio::time::timeout(Duration::from_secs(2), sent.recv())
+            .await
+            .expect("slow workers hold every download");
+
+        assert!(
+            matches!(
+                decode(first.unwrap()),
+                ServerMessage::NarStreamHeader { .. }
+            ),
+            "the worker gets its NAR"
+        );
+    }
 }

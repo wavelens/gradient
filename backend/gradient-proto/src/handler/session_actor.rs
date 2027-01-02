@@ -25,7 +25,7 @@ use gradient_util::shutdown::Shutdown;
 use gradient_util::sync::Mutex;
 use ractor::{Actor, ActorId, ActorProcessingErr, ActorRef, MessagingErr, RpcReplyPort};
 use sea_orm::DbErr;
-use tokio::sync::{Semaphore, oneshot};
+use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use tracing::{debug, info, warn};
@@ -37,6 +37,7 @@ use super::guest_channel::outbound_guest_channel;
 use super::inbound::{ActiveJobs, InboundContext, RpcContext};
 use super::job_events::{JobEvents, SchedulerJobEvents};
 use super::log_lane::LogLane;
+use super::nar_serve::ConnectionLimits;
 use super::proxy_session::{ProxySessionLists, remove_all_workers_of_proxy};
 use super::session_authorization::{
     HandshakeProof, SessionAuthorization, derive_session_authorization,
@@ -178,7 +179,7 @@ pub struct SessionState {
     must_delete_proxy_workers: bool,
     worker_connection_id: Option<WorkerConnectionId>,
     uploads: UploadSession,
-    nar_serve_semaphore: Arc<Semaphore>,
+    limits: ConnectionLimits,
     worker_store_path_bloom_filter_chunk_collector: WorkerStorePathBloomFilterChunkCollector,
     active: ActiveJobs,
     job_events: JobEvents,
@@ -281,7 +282,7 @@ impl Actor for SessionActor {
 
         let nar_cfg = &handles.db.config.nar;
         let send_chunk_timeout = Duration::from_secs(nar_cfg.send_chunk_timeout_secs.get());
-        let max_serves = nar_cfg.max_concurrent_serves.get();
+        let limits = ConnectionLimits::from(nar_cfg);
         let (reader, writer, _) = socket.split(send_chunk_timeout, None, &handles.db.shutdown);
         let tap = Arc::new(super::tap::ProtoTap {
             bus: handles.db.events.clone(),
@@ -361,7 +362,7 @@ impl Actor for SessionActor {
             must_delete_proxy_workers,
             worker_connection_id,
             uploads,
-            nar_serve_semaphore: Arc::new(Semaphore::new(max_serves)),
+            limits,
             worker_store_path_bloom_filter_chunk_collector: Default::default(),
             active,
             logs,
@@ -439,7 +440,7 @@ impl Actor for SessionActor {
                         handles: &st.handles,
                         scheduler: &st.scheduler,
                         peer_id: &st.peer_id,
-                        nar_serve_semaphore: &st.nar_serve_semaphore,
+                        limits: &st.limits,
                         active: &st.active,
                         job_events: &st.job_events,
                         logs: &st.logs,
@@ -1186,7 +1187,7 @@ fn split_uploads(st: &mut SessionState) -> (InboundContext<'_>, &mut UploadSessi
             handles: &st.handles,
             scheduler: &st.scheduler,
             peer_id: &st.peer_id,
-            nar_serve_semaphore: &st.nar_serve_semaphore,
+            limits: &st.limits,
             active: &st.active,
             job_events: &st.job_events,
             logs: &st.logs,
