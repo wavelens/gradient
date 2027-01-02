@@ -765,13 +765,15 @@ impl BatchWriter<'_> {
                 continue;
             }
             ids.insert(entry_point.drv_path.clone(), DerivationId::new(found.id));
-            ids.extend(
-                found
-                    .dependencies
-                    .iter()
-                    .cloned()
-                    .zip(found.dependency_ids.iter().copied().map(DerivationId::new)),
-            );
+            if !entry_point.ifd {
+                ids.extend(
+                    found
+                        .dependencies
+                        .iter()
+                        .cloned()
+                        .zip(found.dependency_ids.iter().copied().map(DerivationId::new)),
+                );
+            }
             resolved.push(DiscoveredDerivation {
                 architecture: found.architecture.clone(),
                 outputs: found
@@ -880,8 +882,8 @@ impl BatchWriter<'_> {
                     build_dependency_ids: d
                         .dependencies
                         .iter()
-                        .filter_map(|dependency| ids.get(dependency).copied())
-                        .collect(),
+                        .map(|dependency| ids.get(dependency).copied())
+                        .collect::<Option<_>>()?,
                 })
             })
             .collect();

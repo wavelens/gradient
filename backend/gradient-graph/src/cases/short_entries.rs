@@ -8,7 +8,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 
 use gradient_db::graph::walk_completeness::clear_inputs_recorded;
-use gradient_entity::build::BuildStatus::{Building, Completed, FailedPermanent, FailedTransient};
+use gradient_entity::build::BuildStatus::{
+    Aborted, Building, Completed, FailedPermanent, FailedTransient,
+};
 use gradient_entity::dispatched_job::DispatchedJobOutcome;
 use gradient_entity::evaluation::EvaluationStatus;
 use gradient_entity::ids::{DerivationId, EvaluationId};
@@ -825,5 +827,23 @@ async fn a_stored_import_cannot_take_the_name_of_an_attribute() {
         ["other.x86_64-linux.c", "pkg.real"]
     );
     case.zero_drift("the later evaluation").await;
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn unfinished_dependencies_of_a_stored_import_do_not_change_the_result() {
+    let (earlier, later) = (EvaluationId::now_v7(), EvaluationId::now_v7());
+    let (case, import) = report_earlier_derivation(earlier, later, true, true, &[A, B]).await;
+    case.override_sb(B, |build| build.status = Aborted).await;
+    assert_ne!(case.status(A).await, Completed);
+
+    report(&case, later, Vec::new(), vec![import]).await;
+    case.stream_completed(later).await;
+
+    assert_eq!(case.jobs(later).await.len(), 1);
+    assert_eq!(
+        case.evaluation(later).await.status,
+        EvaluationStatus::Completed
+    );
     case.finish().await;
 }
