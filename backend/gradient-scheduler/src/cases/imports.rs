@@ -152,10 +152,7 @@ async fn f02_an_import_without_an_entry_point_in_the_evaluation_answers_failed()
     evaluating(
         &case,
         e1,
-        vec![with_ifd(with_output(
-            drv(&X_DERIVATION_STORE_FILE_NAME, &[]),
-            X_OUT,
-        ))],
+        vec![with_output(drv(&X_DERIVATION_STORE_FILE_NAME, &[]), X_OUT)],
     )
     .await;
 
