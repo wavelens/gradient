@@ -22,6 +22,7 @@ struct SessionJobSlotDemand {
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
 struct SessionSlotEntry {
     connected: bool,
+    split_evaluation_member: bool,
     kinds: [SessionJobSlotDemand; 3],
 }
 
@@ -122,6 +123,17 @@ impl SessionSlotUsage {
         });
     }
 
+    pub(crate) fn set_split_evaluation_member_if_disconnected(
+        &self,
+        is_member: impl FnOnce() -> bool,
+    ) {
+        self.change_entry_and_notify(|entry| {
+            if !entry.connected {
+                entry.split_evaluation_member = is_member();
+            }
+        });
+    }
+
     fn change_entry_and_notify<T>(
         &self,
         change: impl FnOnce(&mut SessionSlotEntry) -> T,
@@ -154,6 +166,11 @@ impl SessionSlots {
 
     pub(crate) fn set_used_job_count(&self, kind: &JobKind, used: u32) {
         self.change_kind_counts_and_notify(kind, |counts| counts.used = used);
+    }
+
+    pub(crate) fn set_has_split_evaluation_member(&self, is_member: bool) {
+        self.slot_usage
+            .change_entry_and_notify(|entry| entry.split_evaluation_member = is_member);
     }
 
     pub(crate) fn set_ready_job_count(&self, kind: &JobKind, ready: u32) {
@@ -296,6 +313,9 @@ fn job_limit(
         return 0;
     };
     let own_used = own.kinds[index].used;
+    if index == EVALUATION_INDEX && sessions.values().any(|entry| entry.split_evaluation_member) {
+        return own_used;
+    }
     let max_jobs = shared_counts.max_jobs_per_kind[index].load(Ordering::Relaxed);
     let free = max_jobs.saturating_sub(sum_used_for_kind(sessions, index));
     let connected: Vec<(u64, u32)> = sessions
@@ -476,6 +496,26 @@ mod tests {
 
         assert_eq!(b.try_reserve_job_slot(&Build, 0, Some(1)), Err(0));
         assert_eq!(a.used_slot_count(&Build) + b.used_slot_count(&Build), 8);
+    }
+
+    #[test]
+    fn split_evaluation_blocks_other_sessions_allows_builds_then_releases_slot() {
+        let counts = JobSlotCounts::new(4, 8, 0);
+        let split = connected_session(&counts);
+        let other = connected_session(&counts);
+        other.set_ready_job_count(&Flake, 5);
+        other.set_ready_job_count(&Build, 5);
+        split.set_used_job_count(&Flake, 1);
+        split.set_has_split_evaluation_member(true);
+
+        assert_eq!(split.job_limit_for_kind(&Flake), 1);
+        assert_eq!(other.job_limit_for_kind(&Flake), 0);
+        assert_eq!(other.try_reserve_job_slot(&Flake, 0, None), Err(0));
+        assert_eq!(other.job_limit_for_kind(&Build), 8);
+
+        split.set_used_job_count(&Flake, 0);
+        split.set_has_split_evaluation_member(false);
+        assert_eq!(other.job_limit_for_kind(&Flake), 4);
     }
 
     #[test]
