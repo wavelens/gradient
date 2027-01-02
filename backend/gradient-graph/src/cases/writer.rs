@@ -1920,6 +1920,26 @@ async fn a_stream_end_repair_step_failing_past_its_retries_falls_back_to_one_rep
 
 #[tokio::test]
 async fn queued_repair_and_fallback_leave_shared_build_aborted() {
+    assert_queued_transition_leaves_build_aborted(|evaluation, _| {
+        build_evaluation_stream_completed_transition(evaluation)
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn queued_build_restart_and_fallback_leave_shared_build_aborted() {
+    assert_queued_transition_leaves_build_aborted(|evaluation, derivation| {
+        Transition::BuildRequestDerivationsSaved {
+            evaluation,
+            requested: vec![derivation],
+        }
+    })
+    .await;
+}
+
+async fn assert_queued_transition_leaves_build_aborted(
+    transition: impl Fn(EvaluationId, DerivationId) -> Transition,
+) {
     for failed_steps in [0, MAX_REPAIR_STEP_RETRIES + 1] {
         let (e1, e2) = (EvaluationId::now_v7(), EvaluationId::now_v7());
         let case = Case::start(
@@ -1938,8 +1958,8 @@ async fn queued_repair_and_fallback_leave_shared_build_aborted() {
         until_paused().await;
 
         REPAIR_STEP_FAIL_COUNT.set(failed_steps);
-        let completed = ask(&case, |reply| {
-            GraphMsg::Transition(build_evaluation_stream_completed_transition(e2), reply)
+        let queued = ask(&case, |reply| {
+            GraphMsg::Transition(transition(e2, b.derivation), reply)
         });
         case.abort_evaluation_without_message(e2).await;
         let aborted = ask(&case, |reply| {
@@ -1953,7 +1973,7 @@ async fn queued_repair_and_fallback_leave_shared_build_aborted() {
 
         let report = answer(aborted, "the abort of B").await;
         assert_eq!(report.aborted_shared_builds, [b.id]);
-        answer(completed, "the completion of E2").await;
+        answer(queued, "the queued transition of E2").await;
         assert_eq!(
             case.status(B).await,
             BuildStatus::Aborted,

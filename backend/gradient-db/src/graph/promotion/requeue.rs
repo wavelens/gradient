@@ -256,7 +256,11 @@ fn reset_failed_in_closure_sql() -> String {
             ClosureDirection::Dependencies,
         ),
         kept_failed_cte_body(),
-        requeue_closure_update(SKIP_KEPT, FORGET_STALE_UPSTREAM_MISS, "0"),
+        requeue_closure_update(
+            &format!("{SKIP_KEPT}{}", *SKIP_ABORTED),
+            FORGET_STALE_UPSTREAM_MISS,
+            "0",
+        ),
     )
 }
 
@@ -644,9 +648,18 @@ mod tests {
             )
         };
         db.execute(&set_status(EvaluationStatus::Aborted)).await;
-        let after_abort = requeue_failed_closure(&db.connection(), &scope, 3)
-            .await
-            .unwrap();
+        let restart = RepairScope::RestartRequested {
+            evaluation,
+            requested: vec![db.id_of(&path(failed)).await],
+        };
+        let mut after_abort = Vec::new();
+        for scope in [&scope, &restart] {
+            after_abort.extend(
+                requeue_failed_closure(&db.connection(), scope, 3)
+                    .await
+                    .unwrap(),
+            );
+        }
         db.execute(&set_status(status)).await;
         let changes = requeue_failed_closure(&db.connection(), &scope, 3)
             .await
