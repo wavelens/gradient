@@ -724,3 +724,28 @@ async fn a_build_starts_after_both_of_its_uncommitted_inputs() {
     case.check("after both commits").await;
     case.finish().await;
 }
+
+#[tokio::test]
+async fn next_dependency_build_not_reserved_before_early_worker_disconnects() {
+    let (case, _) = chain_with_four_builds_assigned_in_advance(1).await;
+    let b = case.process_queued_dispatch(W1).await.remove(0);
+    case.connect(W2, w_all().slots(1).cpus(8)).await;
+    case.job_limit(W2, JobKind::Build, 1).await;
+    case.job_limit(W1, JobKind::Build, 0).await;
+
+    case.scheduler
+        .build_ended_before_commit(W1, b.job_id(), b.assignment_id(), true)
+        .await;
+    case.settled().await;
+
+    assert_eq!(waits(&case, W2, C).await, None);
+    assert_eq!(case.pool_reserved_cores(W2).await, 0);
+    case.disconnect(W1).await;
+    case.settled().await;
+    case.admit_startable_moves().await;
+    let sent = case.process_queued_dispatch(W2).await;
+    assert_eq!(sent.len(), 1, "only A is sent");
+    assert_eq!(sent[0].job_id(), case.key(A).await);
+    case.check("after the first worker is lost").await;
+    case.finish().await;
+}
