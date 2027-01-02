@@ -589,6 +589,16 @@ mod tests {
         }
     }
 
+    async fn poll_until_true(condition: impl Fn() -> bool) {
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while !condition() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the condition is true in time");
+    }
+
     fn counting_pass(calls: Arc<AtomicU32>, panic_on: Option<u32>) -> ChildSpec {
         ChildSpec::pass(Counting { calls, panic_on })
     }
@@ -622,13 +632,9 @@ mod tests {
             .supervise_now(counting_pass(Arc::clone(&calls), Some(2)))
             .await
             .expect("supervise");
-        tokio::time::sleep(Duration::from_millis(1500)).await;
+        poll_until_true(|| calls.load(Ordering::SeqCst) > 3).await;
         let h = shutdown.supervision_health().expect("tree").get("t");
         assert_eq!(h.restarts, 1, "one restart after the panic: {h:?}");
-        assert!(
-            calls.load(Ordering::SeqCst) > 3,
-            "ticking resumed after the restart"
-        );
         assert!(h.last_ok_at.is_some());
         shutdown.cancel_and_drain(Duration::from_secs(2)).await;
     }
@@ -783,7 +789,7 @@ mod tests {
             ))
             .await
             .expect("supervise");
-        tokio::time::sleep(Duration::from_millis(1500)).await;
+        poll_until_true(|| calls.load(Ordering::SeqCst) > 3).await;
         let health = shutdown.supervision_health().expect("tree");
         assert_eq!(
             health.get("t").restarts,
@@ -792,7 +798,6 @@ mod tests {
         );
         let names: Vec<_> = health.snapshot().into_iter().map(|(n, _)| n).collect();
         assert_eq!(names, vec!["t"], "the node name is not a health row");
-        assert!(calls.load(Ordering::SeqCst) > 3, "ticking resumed");
         assert!(shutdown.cancel_and_drain(Duration::from_secs(5)).await);
         let after = calls.load(Ordering::SeqCst);
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -817,10 +822,9 @@ mod tests {
             },
         );
         shutdown.supervise_now(spec).await.expect("supervise");
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        let h = shutdown.supervision_health().expect("tree").get("slow");
-        assert!(h.pass_timeouts >= 2, "{h:?}");
-        assert_eq!(h.restarts, 0);
+        let health = || shutdown.supervision_health().expect("tree").get("slow");
+        poll_until_true(|| health().pass_timeouts >= 2).await;
+        assert_eq!(health().restarts, 0);
         shutdown.cancel_and_drain(Duration::from_secs(2)).await;
     }
 
@@ -1019,13 +1023,11 @@ mod tests {
             .expect("supervise");
 
         running.lock().unwrap().take().expect("child").kill();
-        tokio::time::sleep(Duration::from_secs(4)).await;
+        poll_until_true(|| running.lock().unwrap().is_some()).await;
 
         assert_eq!(starts.load(Ordering::SeqCst), 3);
-        assert!(running.lock().unwrap().is_some());
         let before = sibling_calls.load(Ordering::SeqCst);
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        assert!(sibling_calls.load(Ordering::SeqCst) > before);
+        poll_until_true(|| sibling_calls.load(Ordering::SeqCst) > before).await;
         shutdown.cancel_and_drain(Duration::from_secs(2)).await;
     }
 
