@@ -59,10 +59,11 @@ Three estimate tables predict the cost for each flake part and task. Paths persi
 
 ## Repeated Results
 
-- Successful evaluations write one log line each. The log lines compare entry points with the previous evaluation of the same task.
+- An evaluation can write one log line on success. That line can compare entry points with the previous evaluation of the same task.
+- Entry points and the same wildcard in the previous evaluation are necessary for that line.
+- The comparison timeout is 2 seconds. Comparisons that exceed 2 seconds write no log line.
 - `same_as_previous` is the number of attributes with the same derivation in both evaluations.
 - `same_result=true` means that every attribute had the same derivation as before. That evaluation computed nothing new.
-- The first evaluation of a task and the evaluation after a wildcard change write no line.
 
 ## RAM Routing
 

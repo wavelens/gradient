@@ -5,6 +5,7 @@
  */
 
 use anyhow::Context as _;
+use gradient_db::pool::begin_read_only_transaction_and_set_statement_timeout;
 use gradient_db::store_path_content_variant_trust::{
     SQL_SELECT_STORED_CONTENT_VARIANTS_WITH_REFERENCE_CLOSURE_FOR_PROJECT_CACHE_SIGNING,
     build_sql_for_content_variants_needing_signature_from_store_hash_project_seeds,
@@ -19,8 +20,7 @@ use gradient_types::ids::{CacheId, CachedPathId, CachedPathSignatureId};
 use gradient_types::*;
 use gradient_util::nix_hash::normalize_nar_hash;
 use sea_orm::{
-    AccessMode, ColumnTrait, ConnectionTrait, DatabaseTransaction, EntityTrait, FromQueryResult,
-    QueryFilter, Statement, TransactionTrait, Value,
+    ColumnTrait, ConnectionTrait, EntityTrait, FromQueryResult, QueryFilter, Statement, Value,
 };
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
@@ -200,22 +200,6 @@ impl PublishFailurePageSizeAndWaitingParentBuilds {
             })
             .collect()
     }
-}
-
-pub(crate) async fn begin_read_only_transaction_and_set_statement_timeout(
-    db: &WorkerDb,
-    statement_timeout: Duration,
-) -> anyhow::Result<DatabaseTransaction> {
-    let transaction = db
-        .begin_with_config(None, Some(AccessMode::ReadOnly))
-        .await?;
-    transaction
-        .execute_unprepared(&format!(
-            "SET LOCAL statement_timeout = {}",
-            statement_timeout.as_millis()
-        ))
-        .await?;
-    Ok(transaction)
 }
 
 pub(crate) async fn read_page_of_parent_builds_with_dependency_outputs_to_publish(

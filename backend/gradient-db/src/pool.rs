@@ -7,6 +7,7 @@
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::time::Duration;
 
 use sea_orm::{
     AccessMode, ConnectionTrait, DatabaseConnection, DatabaseConnectionType, DatabaseTransaction,
@@ -116,6 +117,22 @@ impl WorkerDb {
             WorkerConn::Transaction { .. } => panic!("not a pool"),
         }
     }
+}
+
+pub async fn begin_read_only_transaction_and_set_statement_timeout(
+    db: &WorkerDb,
+    statement_timeout: Duration,
+) -> Result<DatabaseTransaction, DbErr> {
+    let transaction = db
+        .begin_with_config(None, Some(AccessMode::ReadOnly))
+        .await?;
+    transaction
+        .execute_unprepared(&format!(
+            "SET LOCAL statement_timeout = {}",
+            statement_timeout.as_millis()
+        ))
+        .await?;
+    Ok(transaction)
 }
 
 impl CacheDb {
