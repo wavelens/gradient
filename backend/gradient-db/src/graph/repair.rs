@@ -9,8 +9,9 @@
 
 use crate::DbContext;
 use crate::status::{TransitionChange, emit_transition_effects};
-use gradient_types::{DerivationId, EvaluationId, ExecJobId};
-use sea_orm::DbErr;
+use gradient_entity::evaluation::EvaluationStatus;
+use gradient_types::{CEvaluation, DerivationId, EEvaluation, EvaluationId, ExecJobId};
+use sea_orm::{ColumnTrait, ConnectionTrait, DbErr, EntityTrait, QueryFilter};
 use tracing::debug;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -101,6 +102,22 @@ pub fn log_repair_progress(scope: &RepairScope, report: &RepairReport) {
     }
 }
 
+async fn is_auto_repair_aborted<C: ConnectionTrait>(
+    db: &C,
+    scope: &RepairScope,
+) -> Result<bool, DbErr> {
+    let (RepairScope::Eval(evaluation) | RepairScope::RepairAfterContinuation { evaluation, .. }) =
+        scope
+    else {
+        return Ok(false);
+    };
+    let aborted = EEvaluation::find_by_id(*evaluation)
+        .filter(CEvaluation::Status.eq(EvaluationStatus::Aborted))
+        .one(db)
+        .await?;
+    Ok(aborted.is_some())
+}
+
 pub async fn next_repair_step(
     ctx: &DbContext,
     scope: &RepairScope,
@@ -108,6 +125,10 @@ pub async fn next_repair_step(
     report: &mut RepairReport,
 ) -> Result<Option<RepairStep>, DbErr> {
     let db = &ctx.worker_db;
+    if is_auto_repair_aborted(db, scope).await? {
+        return Ok(None);
+    }
+
     let evaluation = scope.evaluation();
     match step {
         RepairStep::RequeueFailedClosureBuilds => {
@@ -202,9 +223,9 @@ mod tests {
         };
         let db = mock_db()
             .append_exec_results([exec(0), exec(0)])
-            .append_query_results([empty.clone(), empty.clone()])
+            .append_query_results(vec![empty.clone(); 4])
             .append_exec_results([exec(0)])
-            .append_query_results([empty.clone()])
+            .append_query_results(vec![empty.clone(); 3])
             .append_exec_results([exec(0)])
             .append_query_results([vec![BTreeMap::from([
                 ("evaluation".to_owned(), Value::from(eval.into_inner())),
@@ -216,7 +237,7 @@ mod tests {
                 ("root_build_is_open".to_owned(), Value::from(true)),
                 ("has_open_dependency".to_owned(), Value::from(false)),
             ])]])
-            .append_query_results([empty.clone()])
+            .append_query_results([empty.clone(), empty.clone()])
             .append_exec_results([exec(1)])
             .append_exec_results([exec(0)])
             .append_query_results([empty])
@@ -265,13 +286,15 @@ mod tests {
 
     #[tokio::test]
     async fn a_failed_heal_fails_the_repair_and_starts_nothing_after_it() {
-        use sea_orm::{DbErr, MockExecResult};
+        use sea_orm::{DbErr, MockExecResult, Value};
+        use std::collections::BTreeMap;
 
         let db = mock_db()
             .append_exec_results([MockExecResult {
                 last_insert_id: 0,
                 rows_affected: 0,
             }])
+            .append_query_results([Vec::<BTreeMap<String, Value>>::new()])
             .append_query_errors([DbErr::Custom("deadlock detected".into())])
             .into_connection();
 

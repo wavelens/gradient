@@ -209,6 +209,7 @@ Rules for retries:
 - Retries never reopen a finished evaluation. Build retries for an evaluation in `Completed`, `Failed`, or `Aborted` receive `EvaluationFinished`. Evaluation retries create a new evaluation of kind `Retry` with `previous` set. The graph can reuse finished builds.
 - Retries wait until the worker confirmed the earlier abort. A late abort report can move a retried build back to `Aborted`.
 - The `Eval` and `Unstick` thaws of the [repair pass](repair-pass.md) skip the aborted build and everything above the build in the closure.
+- The repairs for `Eval` and `RepairAfterContinuation` leave an aborted evaluation unchanged. The repair steps check the evaluation status.
 - Retry thaws skip the block on repeated failures (builder exit and full cache). The user asked for the rebuild.
 - Automatic requeues (`Unstick`, imports, producers of a missing cached output) skip a failed build out of attempts and add one attempt to the rest.
 

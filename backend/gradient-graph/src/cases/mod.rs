@@ -37,6 +37,7 @@ use std::sync::{Arc, Mutex};
 use gradient_db::DbContext;
 use gradient_db::evaluations::counters::eval_counters;
 use gradient_db::graph::consistency::ConsistencyReport;
+use gradient_db::status::EvaluationAbortReasonWithUserIdAndReplacementId;
 use gradient_entity::StorePathMapping;
 use gradient_entity::build::BuildStatus;
 use gradient_entity::dispatched_job::DispatchedJobOutcome;
@@ -956,6 +957,17 @@ impl Case {
         }
 
         self.transition(worker_loss(shared_builds, cause)).await
+    }
+
+    pub async fn abort_evaluation_without_message(&self, evaluation: EvaluationId) {
+        let evaluation = gradient_db::status::mark_evaluation_aborted(
+            &self.ctx,
+            self.evaluation(evaluation).await,
+            EvaluationAbortReasonWithUserIdAndReplacementId::by_user(None),
+        )
+        .await
+        .expect("the status is written");
+        assert_eq!(evaluation.status, EvaluationStatus::Aborted);
     }
 
     pub async fn abort_build(&self, evaluation: EvaluationId, path: &str) -> TransitionReport {

@@ -61,7 +61,7 @@ pub(super) async fn until_paused() {
     .expect("the transaction pauses after its last statement");
 }
 
-fn ask<T>(
+pub(super) fn ask<T>(
     case: &Case,
     message: impl FnOnce(RpcReplyPort<anyhow::Result<T>>) -> GraphMsg,
 ) -> oneshot::Receiver<anyhow::Result<T>> {
@@ -72,7 +72,7 @@ fn ask<T>(
     replied
 }
 
-async fn answer<T>(replied: oneshot::Receiver<anyhow::Result<T>>, what: &str) -> T {
+pub(super) async fn answer<T>(replied: oneshot::Receiver<anyhow::Result<T>>, what: &str) -> T {
     tokio::time::timeout(Duration::from_secs(30), replied)
         .await
         .unwrap_or_else(|_| panic!("{what} has no reply"))

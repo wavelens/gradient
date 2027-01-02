@@ -6,6 +6,7 @@
 
 use gradient_db::exec_jobs::phases::MAX_PHASE_ROWS_PER_ATTEMPT;
 use gradient_db::exec_jobs::{continuations, outputs};
+use gradient_entity::build::BuildStatus;
 use gradient_entity::evaluation::EvaluationStatus;
 use gradient_entity::exec_job::ExecJobStatus;
 use gradient_entity::exec_job_attempt::AttemptEndReason;
@@ -1331,6 +1332,34 @@ async fn an_unsaved_continuation_counts_its_attempt_and_a_later_attempt_ends_it(
         "after 2: the evaluation"
     );
     case.finish().await;
+}
+
+#[tokio::test]
+async fn abort_with_open_continuation_does_not_requeue_aborted_build() {
+    let (case, e1, exec_job) = continued_case().await;
+    case.walk(crate::messages::RecordBatch {
+        continuation: Some(exec_job),
+        ..case
+            .tasked(e1, vec![exec_root(), entry_point(B, B_OUT, B_ATTR)])
+            .await
+    })
+    .await;
+    case.override_sb(B, |build| build.status = BuildStatus::Aborted)
+        .await;
+    case.abort_evaluation_without_message(e1).await;
+
+    case.transition(Transition::ContinuationEnded {
+        exec_job,
+        outcome: ContinuationOutcome::Done,
+    })
+    .await;
+
+    assert_eq!(case.status(B).await, BuildStatus::Aborted);
+    assert_eq!(
+        continuation_rows(&case).await[0].status,
+        ContinuationStatus::Done
+    );
+    case.finish_with_drift().await;
 }
 
 #[tokio::test]
