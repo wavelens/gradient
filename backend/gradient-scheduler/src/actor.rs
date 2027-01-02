@@ -2493,11 +2493,6 @@ impl SchedulerCore {
         (!builds.is_empty()).then(|| WorkerEarlyBuilds {
             worker: worker.to_owned(),
             builds,
-            worker_builds: if self.worker_builds_on_uncommitted_inputs(worker) {
-                self.uncommitted_snapshot_for_worker(worker)
-            } else {
-                WorkerUncommittedBuilds::default()
-            },
         })
     }
 
