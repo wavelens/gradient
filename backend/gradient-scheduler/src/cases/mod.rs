@@ -333,10 +333,16 @@ impl SchedulerCase {
                 SessionSignal::SendJobDemand { kind, ready } => {
                     session.sent_ready_jobs.insert(kind, ready);
                 }
-                SessionSignal::WorkTotals { queued, running } => {
-                    session
-                        .work_totals
-                        .push(ProxyWorkTotals { queued, running });
+                SessionSignal::WorkTotals {
+                    queued,
+                    running,
+                    queued_by_job_size,
+                } => {
+                    session.work_totals.push(ProxyWorkTotals {
+                        queued,
+                        running,
+                        queued_by_job_size,
+                    });
                 }
                 other => signals.push(other),
             }

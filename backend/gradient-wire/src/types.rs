@@ -166,6 +166,14 @@ pub struct JobTotals {
     pub ram_mb: u64,
 }
 
+#[derive(Proto, Debug, Clone, PartialEq, Eq)]
+pub struct JobSizeTotals {
+    pub architecture: String,
+    pub max_job_cores: u32,
+    pub job_ram_mb: u64,
+    pub totals: JobTotals,
+}
+
 impl AddAssign for JobTotals {
     fn add_assign(&mut self, other: Self) {
         self.jobs = self.jobs.saturating_add(other.jobs);

@@ -30,7 +30,7 @@ pub use crate::types::{
     ExecJob, ExecLimits, ExecRequirement, ExecSpec, JobContext, Phase, RepositoryCommit, SopsFile,
     exec_image_attr,
 };
-pub use crate::types::{JobTotals, VmKind, WorkerAnswer, WorkerListEntry};
+pub use crate::types::{JobSizeTotals, JobTotals, VmKind, WorkerAnswer, WorkerListEntry};
 pub use client::ClientMessage;
 pub use server::{FailedPeer, ServerMessage};
 

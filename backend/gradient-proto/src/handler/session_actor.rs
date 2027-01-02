@@ -681,11 +681,19 @@ impl Actor for SessionActor {
                     myself.stop(Some("write failed".into()));
                 }
             }
-            SessionMsg::Signal(SessionSignal::WorkTotals { queued, running }) => {
+            SessionMsg::Signal(SessionSignal::WorkTotals {
+                queued,
+                running,
+                queued_by_job_size,
+            }) => {
                 if st.writer.version() < gradient_wire::JOB_PROXY_WORKERS_TOTALS_SINCE {
                     return Ok(());
                 }
-                let msg = ServerMessage::QueuedAndRunningWork { queued, running };
+                let msg = ServerMessage::QueuedAndRunningWork {
+                    queued,
+                    running,
+                    queued_by_job_size,
+                };
                 if send_server_msg(&st.writer, &msg).await.is_err() {
                     myself.stop(Some("write failed".into()));
                 }

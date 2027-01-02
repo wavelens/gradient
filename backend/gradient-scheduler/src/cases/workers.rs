@@ -4115,14 +4115,23 @@ async fn the_report_is_sent_when_the_queue_becomes_empty() {
         .await;
     case.admit_startable_moves().await;
     case.wait_for_work_totals(PROXY, |totals| {
-        matches!(totals.queued.as_slice(), [(system, queued)] if system == "x86_64-linux" && queued.jobs == 1)
+        matches!(
+            (totals.queued.as_slice(), totals.queued_by_job_size.as_slice()),
+            ([(system, queued)], [size])
+                if system == "x86_64-linux"
+                    && queued.jobs == 1
+                    && size.architecture == *system
+                    && size.totals == *queued
+        )
     })
     .await;
 
     case.abort_evaluation(evaluation).await;
 
-    case.wait_for_work_totals(PROXY, |totals| totals.queued.is_empty())
-        .await;
+    case.wait_for_work_totals(PROXY, |totals| {
+        totals.queued.is_empty() && totals.queued_by_job_size.is_empty()
+    })
+    .await;
     drain_signals(&case, &[PROXY]);
     case.finish().await;
 }

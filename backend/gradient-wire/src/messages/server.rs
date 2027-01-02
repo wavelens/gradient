@@ -12,7 +12,7 @@ use crate::types::{
     BuildSpec, CachedPath, ClusterAddress, ClusterMembership, ClusterPeer, CompressedNar,
     CredentialKind, CredentialScope, EvalCachePullOutcome, EvalShardOutcome, GitServerSshHostKey,
     GradientCapabilities, GrantTarget, GuestChannelKind, HttpsGitCredential, ImportOutcome,
-    InputOutcome, Job, JobKind, JobTotals, UploadOutcome, WarmGuests, WorkerAnswer,
+    InputOutcome, Job, JobKind, JobSizeTotals, JobTotals, UploadOutcome, WarmGuests, WorkerAnswer,
 };
 
 #[derive(Proto, Debug, Clone, PartialEq)]
@@ -303,6 +303,8 @@ pub enum ServerMessage {
     QueuedAndRunningWork {
         queued: Vec<(String, JobTotals)>,
         running: Vec<(String, JobTotals)>,
+        #[proto(81, default)]
+        queued_by_job_size: Vec<JobSizeTotals>,
     },
 
     #[proto(80)]

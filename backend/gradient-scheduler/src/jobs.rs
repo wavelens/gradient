@@ -27,7 +27,7 @@ use gradient_types::memory_kill_retries::{
 use gradient_wire::JOB_COMPUTE_SINCE;
 use gradient_wire::types::{
     BuildJob, BuildSpecKind, ComputeJob, FlakeJob, FlakeSource, FlakeStep, GradientCapabilities,
-    Job, JobKind, JobTotals,
+    Job, JobKind, JobSizeTotals, JobTotals,
 };
 use gradient_wire::worker_store_path_bloom_filter::WorkerStorePathBloomFilter;
 
@@ -1920,6 +1920,14 @@ impl JobTracker {
         proxy_worker_id: &str,
     ) -> Vec<(String, JobTotals)> {
         self.proxy_queue_totals.totals_of(proxy_worker_id)
+    }
+
+    pub(crate) fn proxy_queued_work_by_architecture_and_job_size(
+        &self,
+        proxy_worker_id: &str,
+    ) -> Vec<JobSizeTotals> {
+        self.proxy_queue_totals
+            .queued_work_by_arch_size(proxy_worker_id)
     }
 
     fn update_proxy_queued_totals(&mut self, job_id: &str) {

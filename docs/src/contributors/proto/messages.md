@@ -51,7 +51,7 @@ The message definitions live in `backend/gradient-wire/src/messages` and cover e
 | `CloseGuestChannel` | Close a guest channel (since 44) | `channel_id` |
 | `GuestChannelTotalOutputBytesRead` | Total output bytes a client has read from a guest channel. The guest can send up to `max_unread_output_bytes` beyond that (since 60). | `channel_id`, `total` |
 | `WorkerDecision` | Server response for each worker the proxy listed, either accepted or refused with a reason (since 79). Accepted workers can obtain a requested single-use sign-in token, except in sessions that the server opened to the proxy. | `answers` |
-| `QueuedAndRunningWork` | Totals of the queued work per architecture and of the running work per worker ID, sent to a proxy (since 79) | `queued`, `running` |
+| `QueuedAndRunningWork` | Total queued work per architecture and total running work per worker ID. The proxy is the recipient (since 79). Field `queued_by_job_size` can split queued work by per-job CPU cores and RAM (since 81). See [Work Totals](federation.md#work-totals). | `queued`, `running`, `queued_by_job_size` (since 81) |
 | `SetJobLogPaused` | Pause or resume the log of one job (since 80). The worker can store paused log lines on disk and send them in order after the end of the pause. | `job_id`, `hold_logs_back` |
 | `JobUpdateAcknowledged` | The server processed exactly one numbered job update for good, or marked its evaluation as failed (since 80). Workers keep an update until this message and send it again after a reconnect. A worker can have at most 128 `EvalResult` updates per job without this acknowledgement. | `job_id`, `update_number` (the number from the `JobUpdate`) |
 

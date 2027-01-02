@@ -14,7 +14,8 @@ use gradient_pool::score::weights::REFERENCE_CORES;
 use gradient_pool::score::{BYTES_PER_MB, InstanceContext, Windowed, WorkerMetricsView};
 use gradient_pool::{AllowedJobs, ProjectAccess, WorkerCaps, WorkerInfo, WorkerJobPolicy};
 use gradient_types::BUILTIN_ARCH;
-use gradient_wire::types::JobTotals;
+use gradient_types::memory_kill_retries::next_attempt_limits;
+use gradient_wire::types::{JobSizeTotals, JobTotals};
 
 use crate::input_fetch_vm_needs::UnassignedFetchWithProxyWorkers;
 use crate::jobs::{PendingComputeJob, PendingJob, visible_to};
@@ -26,6 +27,7 @@ pub(crate) const DEFAULT_JOB_DURATION_SECONDS: u64 = 60;
 const MILLICORES_PER_CORE: u32 = 1000;
 const MIN_VM_TOTAL_RAM_PERCENT_OF_SIZE: u64 = 75;
 const THOUSANDTHS: u128 = 1000;
+const MIN_RAM_STEP_MB: u64 = 2048;
 
 #[derive(Debug)]
 pub(crate) struct ProxyWithVmKinds {
@@ -192,16 +194,41 @@ impl SubAssign for ScaledJobTotals {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct JobResourceKey {
+    architecture: String,
+    max_job_cores: u32,
+    job_ram_mb: u64,
+}
+
+impl JobResourceKey {
+    fn of_one_job(architecture: &str, job: ScaledJobTotals, min_ram_mb: u64) -> Self {
+        let JobTotals {
+            millicores, ram_mb, ..
+        } = job.rounded_up();
+        let cores = round_up_power_of_two_or_max(millicores.div_ceil(MILLICORES_PER_CORE.into()));
+        Self {
+            architecture: architecture.to_owned(),
+            max_job_cores: u32::try_from(cores).unwrap_or(u32::MAX),
+            job_ram_mb: round_up_power_of_two_or_max(ram_mb.max(min_ram_mb).max(MIN_RAM_STEP_MB)),
+        }
+    }
+}
+
+fn round_up_power_of_two_or_max(amount: u64) -> u64 {
+    amount.checked_next_power_of_two().unwrap_or(u64::MAX)
+}
+
 #[derive(Debug)]
 struct QueuedJobProxyAmounts {
     proxy_worker_ids: Vec<String>,
-    architecture: String,
+    resource_key: JobResourceKey,
     amounts: ScaledJobTotals,
 }
 
 #[derive(Debug, Default)]
 pub(crate) struct ProxyQueueTotals {
-    by_proxy: HashMap<String, BTreeMap<String, ScaledJobTotals>>,
+    by_proxy: HashMap<String, BTreeMap<JobResourceKey, ScaledJobTotals>>,
     by_job: HashMap<String, QueuedJobProxyAmounts>,
     input_fetches: Vec<String>,
 }
@@ -227,6 +254,7 @@ impl ProxyQueueTotals {
             job_id,
             counted_architecture(job),
             expected_work(job, averages, false),
+            min_next_attempt_ram_mb(job, proxies),
             proxy_worker_ids,
         );
     }
@@ -240,6 +268,7 @@ impl ProxyQueueTotals {
                 &fetch.job_id,
                 BUILTIN_ARCH,
                 expected_fetch_work(),
+                0,
                 fetch.proxy_worker_ids,
             );
             self.input_fetches.push(fetch.job_id);
@@ -251,6 +280,7 @@ impl ProxyQueueTotals {
         job_id: &str,
         architecture: &str,
         work: ScaledJobTotals,
+        min_ram_mb: u64,
         proxy_worker_ids: Vec<String>,
     ) {
         if proxy_worker_ids.is_empty() {
@@ -258,7 +288,7 @@ impl ProxyQueueTotals {
         }
         let added = QueuedJobProxyAmounts {
             amounts: work.divide_by_proxy_count(proxy_worker_ids.len()),
-            architecture: architecture.to_owned(),
+            resource_key: JobResourceKey::of_one_job(architecture, work, min_ram_mb),
             proxy_worker_ids,
         };
         for proxy in &added.proxy_worker_ids {
@@ -266,7 +296,7 @@ impl ProxyQueueTotals {
                 .by_proxy
                 .entry(proxy.clone())
                 .or_default()
-                .entry(added.architecture.clone())
+                .entry(added.resource_key.clone())
                 .or_default() += added.amounts;
         }
         self.by_job.insert(job_id.to_owned(), added);
@@ -277,26 +307,55 @@ impl ProxyQueueTotals {
             return;
         };
         for proxy in &added.proxy_worker_ids {
-            let Some(by_architecture) = self.by_proxy.get_mut(proxy) else {
+            let Some(by_resources) = self.by_proxy.get_mut(proxy) else {
                 continue;
             };
-            if let Some(sum) = by_architecture.get_mut(&added.architecture) {
+            if let Some(sum) = by_resources.get_mut(&added.resource_key) {
                 *sum -= added.amounts;
                 if *sum == ScaledJobTotals::default() {
-                    by_architecture.remove(&added.architecture);
+                    by_resources.remove(&added.resource_key);
                 }
             }
         }
     }
 
     pub fn totals_of(&self, proxy_worker_id: &str) -> Vec<(String, JobTotals)> {
+        let mut by_architecture: BTreeMap<&str, ScaledJobTotals> = BTreeMap::new();
+        for (key, sum) in self.by_proxy.get(proxy_worker_id).into_iter().flatten() {
+            *by_architecture.entry(&key.architecture).or_default() += *sum;
+        }
+        by_architecture
+            .into_iter()
+            .map(|(architecture, sum)| (architecture.to_owned(), sum.rounded_up()))
+            .collect()
+    }
+
+    pub fn queued_work_by_arch_size(&self, proxy_worker_id: &str) -> Vec<JobSizeTotals> {
         self.by_proxy
             .get(proxy_worker_id)
             .into_iter()
             .flatten()
-            .map(|(architecture, sum)| (architecture.clone(), sum.rounded_up()))
+            .map(|(key, sum)| JobSizeTotals {
+                architecture: key.architecture.clone(),
+                max_job_cores: key.max_job_cores,
+                job_ram_mb: key.job_ram_mb,
+                totals: sum.rounded_up(),
+            })
             .collect()
     }
+}
+
+fn min_next_attempt_ram_mb(job: &PendingJob, proxies: &[ProxyWithVmKinds]) -> u64 {
+    let kills = job.attempts_killed_for_memory();
+    if kills.is_empty() || !job.is_derivation_build(false) {
+        return 0;
+    }
+    let largest_vm_mb = proxies
+        .iter()
+        .flat_map(|proxy| proxy.vm_memory_offers(job))
+        .max()
+        .unwrap_or(0);
+    next_attempt_limits(kills, largest_vm_mb).min_build_memory_mb
 }
 
 fn runs_on_several_nodes(job: &PendingJob) -> bool {
@@ -450,6 +509,7 @@ mod tests {
     use gradient_pool::EveryJobAllowed;
     use gradient_pool::score::{BuildEstimate, TransferTimings, WorkerTransferCosts};
     use gradient_types::ids::{DerivationBuildId, DispatchedJobId, EvaluationId, ProjectId};
+    use gradient_types::memory_kill_retries::AttemptKilledForMemory;
     use gradient_wire::types::{DerivationOutput, GradientCapabilities, GuestSize, VmKind};
 
     use super::*;
@@ -680,6 +740,120 @@ mod tests {
         for proxy in ["p1", "p2"] {
             assert_eq!(totals.totals_of(proxy), vec![(X86.to_owned(), both)]);
         }
+    }
+
+    #[test]
+    fn queued_jobs_are_grouped_by_the_next_larger_core_and_ram_step() {
+        for (ram_mb, avg_cores, expected) in [
+            (0, 0.2, (1, 2_048)),
+            (2_048, 1.0, (1, 2_048)),
+            (2_049, 1.1, (2, 4_096)),
+            (30_000, 5.0, (8, 32_768)),
+            (70_000, 16.0, (16, 131_072)),
+        ] {
+            let mut totals = ProxyQueueTotals::default();
+            totals.add(
+                "job",
+                &estimated_build(ram_mb, 60_000, avg_cores),
+                &[proxy_for_all_projects("p1")],
+                &InstanceContext::default(),
+            );
+            let sizes = totals.queued_work_by_arch_size("p1");
+            assert_eq!(sizes.len(), 1);
+            assert_eq!(
+                (sizes[0].max_job_cores, sizes[0].job_ram_mb),
+                expected,
+                "{ram_mb} MB, {avg_cores} cores"
+            );
+        }
+        assert_eq!(round_up_power_of_two_or_max(u64::MAX), u64::MAX);
+    }
+
+    #[test]
+    fn a_memory_killed_build_counts_in_larger_ram_size_with_same_queued_work() {
+        let large_vm = VmKind {
+            ram_mb: 32_768,
+            ..vm_kind()
+        };
+        let proxies = [proxy(
+            "p1",
+            ProjectAccess::AllProjects,
+            vec![vm_kind(), large_vm],
+        )];
+        let reported = |kills| {
+            let mut job = estimated_build(1_000, 60_000, 1.0);
+            if let PendingJob::Compute(build) = &mut job {
+                build.estimate.attempts_killed_for_memory = kills;
+            }
+            let mut totals = ProxyQueueTotals::default();
+            totals.add("job", &job, &proxies, &InstanceContext::default());
+            let ram_sizes: Vec<u64> = totals
+                .queued_work_by_arch_size("p1")
+                .iter()
+                .map(|size| size.job_ram_mb)
+                .collect();
+            (ram_sizes, totals.totals_of("p1"))
+        };
+        let killed_on_small_vm = AttemptKilledForMemory {
+            cores: 4,
+            ram_available_mb: Some(7_800),
+            ram_without_jobs_mb: Some(7_800),
+            ..AttemptKilledForMemory::default()
+        };
+
+        let (ram_sizes, queued) = reported(Vec::new());
+        assert_eq!(ram_sizes, [2_048]);
+        assert_eq!(reported(vec![killed_on_small_vm]), (vec![16_384], queued));
+    }
+
+    #[test]
+    fn job_sizes_split_the_total_of_their_architecture() {
+        let proxies = ["p1", "p2"].map(proxy_for_all_projects);
+        let averages = InstanceContext::default();
+        let mut totals = ProxyQueueTotals::default();
+        for (job_id, job) in [
+            ("small 1", estimated_build(1_000, 60_000, 1.0)),
+            ("small 2", estimated_build(2_000, 60_000, 1.0)),
+            ("large 1", estimated_build(60_000, 600_000, 8.0)),
+            ("large 2", estimated_build(50_000, 600_000, 8.0)),
+        ] {
+            totals.add(job_id, &job, &proxies, &averages);
+        }
+
+        let of_size = |max_job_cores, job_ram_mb, core_seconds, millicores, ram_mb| JobSizeTotals {
+            architecture: X86.into(),
+            max_job_cores,
+            job_ram_mb,
+            totals: JobTotals {
+                jobs: 1,
+                exec_jobs: 0,
+                core_seconds,
+                millicores,
+                ram_mb,
+            },
+        };
+        for proxy in ["p1", "p2"] {
+            let sizes = totals.queued_work_by_arch_size(proxy);
+            assert_eq!(
+                sizes,
+                [
+                    of_size(1, 2_048, 60, 1_000, 1_500),
+                    of_size(8, 65_536, 4_800, 8_000, 55_000),
+                ],
+                "a job shared by two proxies keeps its full size"
+            );
+            assert_eq!(
+                totals.totals_of(proxy),
+                [(X86.to_owned(), sizes.iter().map(|size| size.totals).sum())]
+            );
+        }
+
+        totals.remove("large 1");
+        totals.remove("large 2");
+        assert_eq!(
+            totals.queued_work_by_arch_size("p1"),
+            [of_size(1, 2_048, 60, 1_000, 1_500)]
+        );
     }
 
     #[test]
