@@ -83,11 +83,12 @@ impl Drop for ServeSlot {
 }
 
 /// Workers on slow connections hold permits for a long time. Large NARs and the evaluation cache
-/// only release their server-wide permits after the final send. This limit leaves permits for
-/// other workers.
+/// only release their server-wide permits after the final send. These limits leave permits
+/// for other workers.
 pub(super) struct ConnectionLimits {
     pub(super) nar_serve_semaphore: Arc<Semaphore>,
     pub(super) storage_download_semaphore: Arc<Semaphore>,
+    eval_cache_download_semaphore: Arc<Semaphore>,
 }
 
 impl ConnectionLimits {
@@ -95,6 +96,9 @@ impl ConnectionLimits {
         Self {
             nar_serve_semaphore: Arc::new(Semaphore::new(max_serves)),
             storage_download_semaphore: Arc::new(Semaphore::new(max_storage_downloads)),
+            eval_cache_download_semaphore: Arc::new(Semaphore::new(
+                max_storage_downloads.div_ceil(4),
+            )),
         }
     }
 
@@ -105,6 +109,16 @@ impl ConnectionLimits {
         ServeSlot::acquire([
             Arc::clone(&self.storage_download_semaphore),
             Arc::clone(&self.nar_serve_semaphore),
+            Arc::clone(nar_downloads),
+        ])
+    }
+
+    pub(super) fn wait_for_eval_slot_and_download_permit(
+        &self,
+        nar_downloads: &Arc<Semaphore>,
+    ) -> impl Future<Output = Option<ServeSlot>> + use<> {
+        ServeSlot::acquire([
+            Arc::clone(&self.eval_cache_download_semaphore),
             Arc::clone(nar_downloads),
         ])
     }
