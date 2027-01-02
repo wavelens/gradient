@@ -209,6 +209,12 @@ pub struct AcceptedBuildOutput {
     pub worker_builds: WorkerUncommittedBuilds,
 }
 
+pub struct UncommittedBuildOutput {
+    pub derivation: DerivationId,
+    pub output_paths: Vec<String>,
+    pub worker_builds: WorkerUncommittedBuilds,
+}
+
 pub struct BuildBeforeInputStorage {
     pub parent: ParentWithPendingInputs,
     pub build: PendingComputeJob,
@@ -341,7 +347,7 @@ pub enum SchedulerMsg {
         job_id: String,
         assignment_id: DispatchedJobId,
         succeeded: bool,
-        reply: RpcReplyPort<bool>,
+        reply: RpcReplyPort<(bool, Option<UncommittedBuildOutput>)>,
     },
     EnterStage {
         worker: String,
@@ -1957,6 +1963,20 @@ impl SchedulerCore {
             Some(waiting) => Some(waiting.job.derivation_build_job()?.1),
             None => self.tracker.active_build_job(job_id),
         }
+    }
+
+    fn uncommitted_build_output(
+        &self,
+        worker: &str,
+        job_id: &str,
+    ) -> Option<UncommittedBuildOutput> {
+        let build = self.build_for_job(job_id)?;
+        self.worker_builds_on_uncommitted_inputs(worker)
+            .then(|| UncommittedBuildOutput {
+                derivation: build.derivation,
+                output_paths: build.output_paths(),
+                worker_builds: self.uncommitted_snapshot_for_worker(worker),
+            })
     }
 
     fn uncommitted_snapshot_for_worker(&self, worker: &str) -> WorkerUncommittedBuilds {
@@ -3882,7 +3902,10 @@ impl CoreActor {
                     core.pool.release_job_resources(&worker, &job_id);
                     core.request_one_worker_fill(&worker);
                 }
-                let _ = reply.send(waits_for_commit);
+                let output = (waits_for_commit && succeeded)
+                    .then(|| core.uncommitted_build_output(&worker, &job_id))
+                    .flatten();
+                let _ = reply.send((waits_for_commit, output));
             }
             SchedulerMsg::Enqueue { job_id, job, reply } => {
                 core.tracker.add_pending(job_id, job);

@@ -585,15 +585,25 @@ impl Scheduler {
         succeeded: bool,
     ) -> bool {
         let (worker, job_id) = (worker_id.to_owned(), job_id.to_owned());
-        self.call(|reply| SchedulerMsg::BuildEndedBeforeCommit {
-            worker,
-            job_id,
-            assignment_id,
-            succeeded,
-            reply,
-        })
-        .await
-        .unwrap_or_default()
+        let (waits_for_commit, output) = self
+            .call(|reply| SchedulerMsg::BuildEndedBeforeCommit {
+                worker,
+                job_id,
+                assignment_id,
+                succeeded,
+                reply,
+            })
+            .await
+            .unwrap_or_default();
+        if let Some(output) = output {
+            self.assign_next_builds(
+                worker_id,
+                output.derivation,
+                output.output_paths,
+                output.worker_builds,
+            );
+        }
+        waits_for_commit
     }
 
     pub(crate) async fn start_loaded_waiting_jobs(
