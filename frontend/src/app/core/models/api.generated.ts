@@ -3928,6 +3928,7 @@ export interface ServerConfig {
   public_listing: boolean;
   max_keep_evaluations_per_task?: number | null;
   max_cached_nar_storage_gb?: number | null;
+  min_poll_interval_secs: number;
 }
 
 export type ServerOptionValueSource = "flag" | "env" | "default" | "unset";

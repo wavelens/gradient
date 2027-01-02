@@ -74,6 +74,7 @@
 
     services.gradient = {
       enable = true;
+      scheduler.minPollIntervalSecs = 10;
       domain = "server";
       listenAddr = "0.0.0.0";
       reverseProxy.nginx.enable = false;

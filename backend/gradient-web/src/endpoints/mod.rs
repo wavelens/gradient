@@ -209,6 +209,7 @@ pub async fn get_config(
     let res = BaseResponse {
         error: false,
         message: ServerConfig {
+            min_poll_interval_secs: state.config.scheduler.min_poll_interval_secs.get(),
             version: env!("CARGO_PKG_VERSION").to_string(),
             commit: state.config.server.source_commit_hash.clone(),
             oidc_enabled: state.config.oidc.is_some(),

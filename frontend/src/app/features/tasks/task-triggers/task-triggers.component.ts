@@ -50,6 +50,7 @@ import { TasksService } from '@core/services/tasks.service';
 import { TaskRepositoryStatusCheckSummaryComponent } from '@shared/git-host-connections/task-repository-status-check-summary.component';
 import { dialogFormChangesSinceOpen, splitList } from '@shared/forms';
 import { getCiTriggerTypeLabel, getNextPollTime, nextPollText } from '@shared/evaluation';
+import { ConfigService } from '@core/services/config.service';
 import { cronExpressionToPlainEnglish } from './cron-expression-description';
 import { TaskSettingsNavigationComponent } from '../task-settings-navigation/task-settings-navigation.component';
 
@@ -170,6 +171,7 @@ export class TaskTriggersComponent implements OnInit {
   private notify = inject(NotifyService);
   private confirm = inject(ConfirmService);
   private clock = inject(CurrentTimeSignal);
+  protected serverConfig = inject(ConfigService);
 
   private taskAccess = injectTaskAccess();
   protected taskAccessData = injectTaskAccessData();
@@ -298,9 +300,9 @@ export class TaskTriggersComponent implements OnInit {
 
   get intervalError(): string | null {
     const interval = this.form.interval_secs;
-    return interval !== null && /^\d+$/.test(String(interval)) && interval >= 10
+    return interval !== null && /^\d+$/.test(String(interval)) && interval >= 1
       ? null
-      : 'Enter an integer of at least 10 seconds.';
+      : 'Enter an integer of at least 1 second.';
   }
 
   get triggerWordError(): string | null {
@@ -558,7 +560,7 @@ export class TaskTriggersComponent implements OnInit {
   }
 
   nextPoll(trigger: TriggerOut): string | null {
-    return nextPollText(getNextPollTime(trigger), this.clock.currentTimeMilliseconds());
+    return nextPollText(getNextPollTime(trigger, this.serverConfig.minPollIntervalSecs), this.clock.currentTimeMilliseconds());
   }
 
   makeDefault(id: string): void {
@@ -595,7 +597,7 @@ export class TaskTriggersComponent implements OnInit {
     const cfg = trigger.config as any;
     switch (trigger.type) {
       case 'polling': {
-        let summary = `every ${this.formatSeconds(getPollingIntervalSecondsOrDefault(trigger))}`;
+        let summary = `every ${this.formatSeconds(this.effectivePollInterval(getPollingIntervalSecondsOrDefault(trigger)))}`;
         if (cfg.branch) summary += `, branch ${cfg.branch}`;
         return [summary, ...getPathFilterSummaryParts(cfg)].join(', ');
       }
@@ -629,10 +631,14 @@ export class TaskTriggersComponent implements OnInit {
       case 'post_request':
         return [...(cfg.branch ? [`branch ${cfg.branch}`] : []), ...getPathFilterSummaryParts(cfg)].join(', ');
       case 'nix_channel_polling': {
-        const summary = `every ${this.formatSeconds(cfg.interval_secs ?? secondsInOneHour)}`;
+        const summary = `every ${this.formatSeconds(this.effectivePollInterval(cfg.interval_secs ?? secondsInOneHour))}`;
         return cfg.branch ? `${summary}, branch ${cfg.branch}` : summary;
       }
     }
+  }
+
+  private effectivePollInterval(secs: number): number {
+    return Math.max(secs, this.serverConfig.minPollIntervalSecs);
   }
 
   private formatSeconds(secs: number): string {

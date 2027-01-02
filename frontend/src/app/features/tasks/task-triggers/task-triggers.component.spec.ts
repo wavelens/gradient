@@ -408,14 +408,20 @@ describe('TaskTriggersComponent - validation', () => {
     return { fixture, component: fixture.componentInstance, create, update };
   }
 
-  it.each([5, null, 12.5])('refuses a polling interval of %s without sending it', (interval) => {
+  it.each([0, null, 12.5])('refuses a polling interval of %s without sending it', (interval) => {
     const { fixture, component, create } = withCreate();
     component.startCreate();
     component.form.interval_secs = interval;
     component.saveCreate();
     fixture.detectChanges();
-    expect(fieldError()).toContain('at least 10 seconds');
+    expect(fieldError()).toContain('at least 1 second');
     expect(create).not.toHaveBeenCalled();
+  });
+
+  it('shows the server minimum for a shorter saved interval', () => {
+    const fixture = setup(writer, [trigger]);
+    const short = { ...trigger, config: { interval_secs: 10, branch: null } };
+    expect(fixture.componentInstance.configSummary(short as any)).toBe('every 1 min');
   });
 
   it('creates a push trigger without more fields', () => {

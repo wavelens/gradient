@@ -33142,6 +33142,7 @@ components:
       - serve_url
       - exec_enabled
       - public_listing
+      - min_poll_interval_secs
       properties:
         version:
           type: string
@@ -33218,6 +33219,11 @@ components:
           - 'null'
           format: int32
           description: Limit for cached NAR storage across the instance, in GB (`cache.maxStorageGb`). This field does not exist when the limit is off.
+          minimum: 0
+        min_poll_interval_secs:
+          type: integer
+          format: int32
+          description: Smallest number of seconds between two polls of a trigger (`scheduler.minPollIntervalSecs`).
           minimum: 0
     ServerOptionValueSource:
       type: string
@@ -34893,7 +34899,7 @@ components:
             interval_secs:
               type: integer
               format: int32
-              minimum: 0
+              minimum: 1
             branch:
               type:
               - string
@@ -34991,7 +34997,7 @@ components:
           interval_secs:
             type: integer
             format: int32
-            minimum: 0
+            minimum: 1
           branch:
             type:
             - string

@@ -45,6 +45,7 @@ export class ConfigService {
   execEnabled = false;
   publicListing = true;
   maxKeepEvaluationsPerTask: number | null = null;
+  minPollIntervalSecs = 60;
   maxCachedNarStorageGb: number | null = null;
 
   get apiBaseUrl(): string {
@@ -100,6 +101,7 @@ export class ConfigService {
           this.publicListing = res.message.public_listing;
           this.maxKeepEvaluationsPerTask = res.message.max_keep_evaluations_per_task ?? null;
           this.maxCachedNarStorageGb = res.message.max_cached_nar_storage_gb ?? null;
+          this.minPollIntervalSecs = res.message.min_poll_interval_secs ?? this.minPollIntervalSecs;
         }
       })
       .catch(() => this.fetchFailed.set(true));

@@ -1150,6 +1150,16 @@
     "values": []
   },
   {
+    "group": "scheduler",
+    "field": "min_poll_interval_secs",
+    "flag": "scheduler-min-poll-interval-secs",
+    "env": "GRADIENT_SCHEDULER_MIN_POLL_INTERVAL_SECS",
+    "type": "NonZeroU32",
+    "description": "Minimum seconds between two polls of a repository polling trigger or a Nix channel polling\ntrigger. This value is the poll interval for triggers with a shorter interval. Scans for due\ntriggers happen every 5 seconds.",
+    "default": "60",
+    "values": []
+  },
+  {
     "group": "metrics",
     "field": "token_file",
     "flag": "metrics-token-file",

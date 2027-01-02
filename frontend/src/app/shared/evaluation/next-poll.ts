@@ -7,11 +7,11 @@
 import type { TriggerOut } from '@core/models';
 import { serverTime } from '@shared/text';
 
-export function getNextPollTime(trigger: Pick<TriggerOut, 'type' | 'active' | 'created_at' | 'last_fired_at' | 'config'>): number | null {
+export function getNextPollTime(trigger: Pick<TriggerOut, 'type' | 'active' | 'created_at' | 'last_fired_at' | 'config'>, minPollIntervalSecs: number): number | null {
   const intervalSecs = (trigger.config as { interval_secs?: number } | null)?.interval_secs;
   if (!trigger.active || (trigger.type !== 'polling' && trigger.type !== 'nix_channel_polling') || !intervalSecs) return null;
   const since = serverTime(trigger.last_fired_at ?? trigger.created_at).getTime();
-  return Number.isNaN(since) ? null : since + intervalSecs * 1000;
+  return Number.isNaN(since) ? null : since + Math.max(intervalSecs, minPollIntervalSecs) * 1000;
 }
 
 export function nextPollText(nextPollAt: string | number | null | undefined, now = Date.now()): string | null {

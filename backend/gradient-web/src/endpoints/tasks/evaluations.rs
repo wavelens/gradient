@@ -688,6 +688,7 @@ pub async fn get_task_details(
         evaluation_summaries,
         &triggers,
         permissions,
+        state.config.scheduler.min_poll_interval_secs.get(),
     );
 
     let res = BaseResponse {

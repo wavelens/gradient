@@ -190,6 +190,7 @@ pub async fn get(
         ..
     }: ProjectScope<Readable>,
     Query(params): Query<PaginationParams>,
+    state: State<Arc<ServerState>>,
 ) -> WebResult<Json<BaseResponse<Paginated<TaskResponse>>>> {
     let permissions = caller_project_mask(
         &db.web_db,
@@ -229,6 +230,7 @@ pub async fn get(
             recent_evaluations,
             &triggers,
             permissions,
+            state.config.scheduler.min_poll_interval_secs.get(),
         )
     });
 
@@ -455,6 +457,7 @@ pub async fn get_task(
         db,
         ..
     }: TaskScope<Readable>,
+    state: State<Arc<ServerState>>,
 ) -> WebResult<Json<BaseResponse<TaskResponse>>> {
     let permissions = caller_project_mask(
         &db.web_db,
@@ -487,6 +490,7 @@ pub async fn get_task(
         recent_evaluations,
         &triggers,
         permissions,
+        state.config.scheduler.min_poll_interval_secs.get(),
     )))
 }
 

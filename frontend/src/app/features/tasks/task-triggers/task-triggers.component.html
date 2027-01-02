@@ -243,13 +243,14 @@
 
   @if (form.type === 'polling' || form.type === 'nix_channel_polling') {
     <gr-form-field label="Interval (seconds)" for="trig-interval" required
-      [hint]="form.type === 'nix_channel_polling' ? 'Minimum 10 seconds. Example: 3600 = every hour. All checks send a request to every Nix channel of the project for the latest tarball.' : 'Minimum 10 seconds. Example: 300 = every 5 minutes.'"
+      [hint]="form.type === 'nix_channel_polling' ? 'Example: 3600 = every hour. All checks send a request to every Nix channel of the project for the latest tarball.' : 'Example: 300 = every 5 minutes.'"
       [invalid]="(submitAttempted() || intervalModel.dirty) && !!intervalError" [error]="intervalError ?? ''">
+      <gr-label-help slot="label" doc="concepts/triggers/" [title]="'This server polls at most every ' + serverConfig.minPollIntervalSecs + ' seconds. Shorter intervals count as ' + serverConfig.minPollIntervalSecs + ' seconds.'" />
       <input
         grInput
         id="trig-interval"
         type="number"
-        min="10"
+        min="1"
         step="1"
         [(ngModel)]="form.interval_secs"
         #intervalModel="ngModel"

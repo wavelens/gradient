@@ -1043,7 +1043,7 @@ mod trigger_helper_tests {
 
     #[test]
     fn build_polling_rejects_too_small_interval() {
-        let t = polling_trigger(5);
+        let t = polling_trigger(0);
         let err = build_trigger_config(&t).unwrap_err();
         let full = format!("{err:#}");
         assert!(

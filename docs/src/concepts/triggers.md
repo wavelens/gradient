@@ -32,8 +32,9 @@ The **Triggers** page of a task and the last step of **Connect repository** also
 
 ## Polling
 
-- **Interval**: `interval_secs`, at least 10, default 300. Each round can include a random delay of up to 10% of the interval to spread load across many tasks.
+- **Interval**: `interval_secs`, at least 1, default 300. Each round can include a random delay of up to 10% of the interval to spread load across many tasks.
 - **First Round**: Immediately after creation or enabling.
+- **Server Minimum**: Server option `scheduler.minPollIntervalSecs` (default 60, minimum 1) is the minimum time between two polls for polling triggers and for triggers on Nix channels. The server stores shorter intervals, but polling uses this value. The server checks due triggers every 5 seconds.
 - **Branch**: `branch`, or the remote default branch if that branch is absent.
 - **Requested Branches**: Gradient can ask the Git server for only the polled branch, through version 2 of the Git protocol over HTTPS or SSH. Lookups of the default branch request `HEAD` and all branches, without tags and pull requests.
 - **Older Git Servers**: Servers without version 2 of the Git protocol send the full list of branches, tags and pull requests. The found commit is the same. OpenSSH servers need `AcceptEnv GIT_PROTOCOL` in `sshd_config` for the short list.
@@ -79,7 +80,7 @@ The **Triggers** page of a task and the last step of **Connect repository** also
 ## Nix Channel
 
 - **Requirement**: Projects need Nix channels turned on. The API, declarative state and UI reject this type otherwise. Projects with the setting disabled stop the trigger.
-- **Interval**: `interval_secs`, minimum 10, default 3600. Each round can include the same random delay as polling.
+- **Interval**: `interval_secs`, minimum 1, default 3600. Each round can include the same random delay as polling.
 - **Branch**: `branch`, or the remote default branch if that branch is absent.
 - **Check**: Each round can send a `HEAD` request to the tarball URL of every [project channel](../guides/nix-channels.md) and follow redirects. The final URL, `ETag` and `Last-Modified` form the channel version.
 - **First Round**: First versions of channels go into storage without evaluation.
