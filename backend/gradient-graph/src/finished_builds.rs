@@ -51,22 +51,12 @@ pub(crate) async fn save_build_batch(
     pending_records: &PendingWork,
     builds: &[FinishedBuildSave],
 ) -> Vec<BuildSaveResult> {
-    let mut results: HashMap<DerivationId, BuildSaveResult> = builds
-        .iter()
-        .filter(|build| {
-            build
-                .nars
-                .iter()
-                .filter_map(|nar| store_path_hash(&nar.store_path))
-                .any(|hash| pending_records.has_hash(&hash))
-        })
-        .map(|build| (build.derivation, BuildSaveResult::EvaluationRecordsPending))
-        .collect();
+    let mut results: HashMap<DerivationId, BuildSaveResult> = HashMap::new();
     let mut max_builds = MAX_BUILDS_PER_TRANSACTION;
     let mut limits = GraphWriterTransactionLimits::for_message_kind(TRANSACTION_KIND);
     let started = Instant::now();
     loop {
-        let batch = select_next_builds(builds, &mut results, max_builds);
+        let batch = select_next_builds(builds, pending_records, &mut results, max_builds);
         if batch.is_empty() {
             break;
         }
@@ -124,6 +114,7 @@ pub(crate) async fn save_build_batch(
 
 fn select_next_builds<'a>(
     builds: &'a [FinishedBuildSave],
+    pending_records: &PendingWork,
     results: &mut HashMap<DerivationId, BuildSaveResult>,
     max_builds: usize,
 ) -> Vec<&'a FinishedBuildSave> {
@@ -140,6 +131,15 @@ fn select_next_builds<'a>(
         });
         if input_not_saved {
             results.insert(build.derivation, BuildSaveResult::InputNotSaved);
+            continue;
+        }
+        let records_pending = build
+            .nars
+            .iter()
+            .filter_map(|nar| store_path_hash(&nar.store_path))
+            .any(|hash| pending_records.has_hash(&hash));
+        if records_pending {
+            results.insert(build.derivation, BuildSaveResult::EvaluationRecordsPending);
             continue;
         }
 
