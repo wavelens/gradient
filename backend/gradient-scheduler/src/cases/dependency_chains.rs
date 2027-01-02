@@ -21,7 +21,7 @@ use super::{
     A, A_OUT, B, B_OUT, C, C_OUT, CaseShapes, D, D_OUT, N, N_OUT, P, P_OUT, S, S_OUT,
     SchedulerCase, attr_of, build_output, failure, output_nar, store_path, w_all,
 };
-use crate::actor::{HIGHER_SCORE_REASON, INSUFFICIENT_CAPACITY_REASON};
+use crate::actor::{HIGHER_SCORE_REASON, INSUFFICIENT_CAPACITY_REASON, SchedulerMsg};
 
 const W1: &str = "w1";
 const W2: &str = "w2";
@@ -747,5 +747,50 @@ async fn next_dependency_build_not_reserved_before_early_worker_disconnects() {
     assert_eq!(sent.len(), 1, "only A is sent");
     assert_eq!(sent[0].job_id(), case.key(A).await);
     case.check("after the first worker is lost").await;
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn assign_next_build_after_withdrawal() {
+    let (case, first) = chain_with_four_builds_assigned_in_advance(1).await;
+    let mut ended = None;
+    for step in case.process_queued_dispatch(W1).await {
+        (_, ended) = case
+            .scheduler
+            .call(|reply| SchedulerMsg::BuildEndedBeforeCommit {
+                worker: W1.to_owned(),
+                job_id: step.job_id().to_owned(),
+                assignment_id: step.assignment_id(),
+                succeeded: true,
+                reply,
+            })
+            .await
+            .expect("the scheduler answers");
+    }
+    let ended = ended.expect("N brings the next build");
+    let a = case.key(A).await;
+    case.fail(W1, &a, first, failure(BuildFailureKind::Transient))
+        .await;
+    case.settled().await;
+
+    case.scheduler.assign_next_builds(
+        W1,
+        ended.derivation,
+        ended.output_paths,
+        ended.worker_builds,
+    );
+    case.settled().await;
+
+    assert_not_started(&case, &[B, C, D, N, P]).await;
+    assert_eq!(case.pool_reserved_cores(W1).await, 0);
+    case.process_queued_dispatch(W1).await;
+    case.backdate_shared_build(A, gradient_types::now() - chrono::Duration::hours(2))
+        .await;
+    assert_eq!(case.requeue_transient_retries().await, 1);
+    case.admit_startable_moves().await;
+    let sent = case.process_queued_dispatch(W1).await;
+    assert_eq!(sent.len(), 1, "only A is sent");
+    assert_eq!(sent[0].job_id(), a);
+    case.check("after the second attempt starts").await;
     case.finish().await;
 }

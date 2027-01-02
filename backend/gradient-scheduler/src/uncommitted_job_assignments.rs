@@ -300,13 +300,12 @@ impl WorkerUncommittedBuilds {
     pub fn assign_parents(
         &mut self,
         parents: Vec<ParentWithPendingInputs>,
-        reported: DerivationId,
         limit: usize,
     ) -> Vec<ParentWithPendingInputs> {
         parents
             .into_iter()
             .filter(|parent| {
-                let can_assign = self.can_assign_parent(parent, reported);
+                let can_assign = self.can_assign_parent(parent);
                 if can_assign {
                     self.record_parent_assignment(parent);
                 }
@@ -316,11 +315,7 @@ impl WorkerUncommittedBuilds {
             .collect()
     }
 
-    pub fn can_assign_parent(
-        &self,
-        parent: &ParentWithPendingInputs,
-        reported: DerivationId,
-    ) -> bool {
+    pub fn can_assign_parent(&self, parent: &ParentWithPendingInputs) -> bool {
         let mut unfinished = parent
             .pending_inputs
             .iter()
@@ -333,7 +328,7 @@ impl WorkerUncommittedBuilds {
             && parent
                 .pending_inputs
                 .iter()
-                .all(|input| *input == reported || self.builds_by_derivation.contains_key(input))
+                .all(|input| self.builds_by_derivation.contains_key(input))
             && (unfinished.peek().is_none() || unfinished.any(HeldBuild::can_get_next_build))
     }
 
